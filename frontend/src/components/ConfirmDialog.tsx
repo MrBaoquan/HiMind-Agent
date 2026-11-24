@@ -14,6 +14,7 @@ export type ConfirmOptions = {
   title: string;
   /** 后果说明：一句话讲清「点了会发生什么 / 不会发生什么」。 */
   description?: string;
+  details?: ReactNode;
   confirmText?: string;
   cancelText?: string;
   /** 默认按危险操作展示；只有确实不可逆时才需要显式写 true。 */
@@ -69,6 +70,7 @@ export function ConfirmProvider({ children }: { children: ReactNode }) {
             <button type="button" className="btn btn-icon" title="关闭" aria-label="关闭" onClick={() => settle(false)}><X size={16} /></button>
           </div>
           <div className="modal-body">
+            {pending.options.details ? <div className="confirm-modal-details">{pending.options.details}</div> : null}
             <div className="modal-actions">
               {/* 焦点默认落在取消上：破坏性动作不该被一次回车确认掉。 */}
               <button type="button" className="btn" data-initial-focus onClick={() => settle(false)}>{pending.options.cancelText || '取消'}</button>

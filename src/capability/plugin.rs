@@ -356,6 +356,8 @@ pub(crate) struct PluginDependencyManifest {
 
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 pub(crate) struct PluginContributions {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub help: Option<crate::help::HelpContribution>,
     #[serde(default)]
     pub views: Vec<PluginViewContribution>,
     #[serde(default)]
@@ -3609,6 +3611,7 @@ mod tests {
             plugin_dependencies: Vec::new(),
             capability_dependencies: Vec::new(),
             contributes: PluginContributions {
+                help: None,
                 views: vec![PluginViewContribution {
                     id: "demo.view.main".to_string(),
                     title: "Demo".to_string(),
@@ -3789,6 +3792,7 @@ mod tests {
             plugin_dependencies: Vec::new(),
             capability_dependencies: Vec::new(),
             contributes: PluginContributions {
+                help: None,
                 views: vec![PluginViewContribution {
                     id: "demo.view.main".to_string(),
                     title: "Demo".to_string(),
@@ -3839,6 +3843,7 @@ mod tests {
             plugin_dependencies: Vec::new(),
             capability_dependencies: Vec::new(),
             contributes: PluginContributions {
+                help: None,
                 views: vec![PluginViewContribution {
                     id: "demo.view.main".to_string(),
                     title: "Demo".to_string(),
@@ -4161,6 +4166,33 @@ mod tests {
 const VIEW_EXTERNAL_CAPABILITY_PREFIXES: &[&str] =
     &["media.", "audio.", "visual.", "asset.", "render."];
 
+// Legacy media integrations expose stable IDs outside the media namespace.
+// Permit only the operations used by the workbench; no management wildcards.
+const MEDIA_INTEGRATION_CAPABILITIES: &[&str] = &[
+    "media-library.repository.list",
+    "media-library.asset.search",
+    "media-library.asset.preview",
+    "media-library.asset.adopt",
+    "mcp.davinci_resolve.get_resolve_status",
+    "mcp.davinci_resolve.run_script",
+    "mcp.davinci_resolve.get_image",
+    "mcp.davinci_resolve.get_thumbnails",
+    "mcp.davinci_resolve.describe_grade",
+];
+
+// Fixed-version asset access is performed by the consuming plugin backend.
+// Keep these broker-only: views submit selections through their own backend.
+const MEDIA_ASSET_BROKER_CAPABILITIES: &[&str] = &[
+    "media-library.asset.get",
+    "media-library.asset.verify",
+    "media-library.asset.resolve",
+    "media-library.asset.materialize",
+    "media-library.asset.usage.record",
+    "media-library.ingest.start",
+    "media-library.ingest.status",
+    "media-library.ingest.retry",
+];
+
 fn valid_capability_segment(segment: &str) -> bool {
     !segment.is_empty()
         && segment
@@ -4171,9 +4203,10 @@ fn valid_capability_segment(segment: &str) -> bool {
 pub(crate) fn validate_external_capability_pattern(pattern: &str) -> Result<(), Box<dyn Error>> {
     validate_capability_pattern_shape(pattern)?;
     let value = pattern.trim();
-    if !VIEW_EXTERNAL_CAPABILITY_PREFIXES
-        .iter()
-        .any(|prefix| value.starts_with(prefix))
+    if !MEDIA_INTEGRATION_CAPABILITIES.contains(&value)
+        && !VIEW_EXTERNAL_CAPABILITY_PREFIXES
+            .iter()
+            .any(|prefix| value.starts_with(prefix))
     {
         return Err(format!(
             "external capability namespace is not allowed for plugin views: {value}"
@@ -4198,9 +4231,11 @@ fn validate_broker_capability_pattern(pattern: &str) -> Result<(), Box<dyn Error
             | "workspace.registry.context.get"
             | "workspace.registry.project.upsert"
             | "workspace.registry.path.bind"
-    ) || VIEW_EXTERNAL_CAPABILITY_PREFIXES
-        .iter()
-        .any(|prefix| value.starts_with(prefix))
+    ) || MEDIA_INTEGRATION_CAPABILITIES.contains(&value)
+        || MEDIA_ASSET_BROKER_CAPABILITIES.contains(&value)
+        || VIEW_EXTERNAL_CAPABILITY_PREFIXES
+            .iter()
+            .any(|prefix| value.starts_with(prefix))
     {
         return Ok(());
     }
@@ -4365,6 +4400,12 @@ mod view_external_capability_tests {
             "workflow.run.start",
             "skill.run",
             "market.install",
+            "media-library.*",
+            "media-library.account.disconnect",
+            "mcp.*",
+            "mcp.davinci_resolve.*",
+            "mcp.other.run_script",
+            "ai.text.generate",
             "*",
             "audio.*.speech",
             "audio speech",
@@ -4391,6 +4432,37 @@ mod view_external_capability_tests {
                 validate_external_capability_pattern(pattern).is_ok(),
                 "pattern should be accepted: {pattern}"
             );
+        }
+    }
+
+    #[test]
+    fn media_integrations_require_exact_declarations_for_both_brokers() {
+        for capability in MEDIA_INTEGRATION_CAPABILITIES {
+            assert!(validate_external_capability_pattern(capability).is_ok());
+            assert!(validate_broker_capability_pattern(capability).is_ok());
+            assert!(view_can_invoke_external(&view(&[capability]), capability));
+        }
+        for denied in [
+            "media-library.*",
+            "mcp.davinci_resolve.*",
+            "ai.text.generate",
+        ] {
+            assert!(validate_broker_capability_pattern(denied).is_err());
+        }
+        assert!(!view_can_invoke_external(
+            &view(&["media-library.asset.search"]),
+            "media-library.asset.adopt"
+        ));
+    }
+
+    #[test]
+    fn fixed_media_asset_access_is_explicit_and_backend_only() {
+        for capability in MEDIA_ASSET_BROKER_CAPABILITIES {
+            assert!(validate_broker_capability_pattern(capability).is_ok());
+            assert!(validate_external_capability_pattern(capability).is_err());
+        }
+        for denied in ["media-library.asset.*", "media-library.asset.delete"] {
+            assert!(validate_broker_capability_pattern(denied).is_err());
         }
     }
 

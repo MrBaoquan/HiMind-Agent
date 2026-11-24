@@ -46,14 +46,14 @@ pub(crate) fn input_schema() -> Value {
     },"required":["idempotency_key","source_client","source_reference","title","objective","workspace"],"additionalProperties":false})
 }
 
-fn fingerprint(input: &MissionIntentInput) -> Result<String, Box<dyn Error>> {
+pub(crate) fn fingerprint(input: &MissionIntentInput) -> Result<String, Box<dyn Error>> {
     let mut hash = Sha256::new();
     hash.update(b"mission_intent.v1\0");
     hash.update(serde_json::to_vec(input)?);
     Ok(format!("{:x}", hash.finalize()))
 }
 
-fn validate(input: &MissionIntentInput) -> Result<(), Box<dyn Error>> {
+pub(crate) fn validate(input: &MissionIntentInput) -> Result<(), Box<dyn Error>> {
     super::contract::validate_create(&MissionCreateInput {
         title: input.title.clone(),
         objective: input.objective.clone(),
@@ -101,8 +101,8 @@ fn team_package(
         "schema_version":"workflow_package.v1", "id":"com.himind.workflow.team-template",
         "version":"1.0.0", "name":"按需求组建的专家团队", "description":"从真实专家目录推荐的可复用职责方法。每次运行重新生成计划并确认环境和权限。",
         "min_agent_version":crate::VERSION, "roles":roles, "steps":steps,
-        "supported_runtimes":["himind.builtin"],
-        "optional_providers":["personal.codex","personal.github-copilot","acp.claude","acp.opencode"],
+        "supported_runtimes":["personal.codex"],
+        "optional_providers":["personal.github-copilot","acp.claude","acp.opencode"],
         "execution_policy":"segmented",
         "ui":{"mode":"standard","entry":"","surfaces":["agent"]},
         "entrypoints":[{"id":"start","at_step":"duty-1","label":"按需求生成计划"}], "default_entrypoint":"start",
@@ -159,10 +159,23 @@ fn recommended_team_package(
     team_package(&duties)
 }
 
+fn scheduled_package(
+    recommendation: &super::team::TeamRecommendation,
+) -> Result<crate::workflow::WorkflowPackage, Box<dyn Error>> {
+    let package = recommended_team_package(recommendation)?;
+    // Scheduled and interactive intents share the same external-only method.
+    // Assignments are reviewed before either path can execute a plan.
+    identify_team_template(package)
+}
+
 pub(crate) fn create(input: &MissionIntentInput) -> Result<MissionView, Box<dyn Error>> {
     let store = MissionStore::open_default()?;
     let workflows = crate::workflow::WorkflowStore::open_default()?;
     create_with_stores(input, &store, &workflows)
+}
+
+pub(crate) fn replay(input: &MissionIntentInput) -> Result<Option<MissionView>, Box<dyn Error>> {
+    MissionStore::open_default()?.handoff_replay(&input.idempotency_key, &fingerprint(input)?)
 }
 
 fn create_with_stores(
@@ -177,7 +190,11 @@ fn create_with_stores(
     }
     let experts = crate::expert::list_team_candidates()?;
     let recommendation = super::team::recommend_team(&input.objective, &experts);
-    let package = recommended_team_package(&recommendation)?;
+    let package = if input.source_client == "scheduler" {
+        scheduled_package(&recommendation)?
+    } else {
+        recommended_team_package(&recommendation)?
+    };
     // Generated definitions live in the Mission-private method store. They
     // become ordinary capabilities only after an explicit reusable export.
     let staging = crate::store::paths::agent_home()
@@ -238,7 +255,8 @@ mod tests {
         .unwrap();
         let serialized = serde_json::to_string(&package).unwrap();
         assert!(package.accepts_provider("personal.codex"));
-        assert!(package.accepts_provider("himind.builtin"));
+        assert!(!package.accepts_provider("himind.builtin"));
+        assert!(package.accepts_provider("personal.codex"));
         assert!(package
             .roles
             .values()
@@ -394,6 +412,16 @@ mod tests {
             )
             .unwrap();
         assert!(method.roles.contains_key("reviewer"));
+        let scheduled_method = scheduled_package(&super::super::team::recommend_team(
+            &input.objective,
+            &crate::expert::list_team_candidates().unwrap(),
+        ))
+        .unwrap();
+        assert_eq!(scheduled_method.supported_runtimes, vec!["personal.codex"]);
+        assert!(!scheduled_method.accepts_provider("himind.builtin"));
+        assert!(scheduled_method.accepts_provider("personal.codex"));
+        assert!(scheduled_method.roles.contains_key("reviewer"));
+        assert_eq!(scheduled_method.id, method.id);
         let recommendation = super::super::team::recommend_team(
             &input.objective,
             &crate::expert::list_team_candidates().unwrap(),

@@ -11,6 +11,8 @@ MCP 工具接入与模型来源独立；切换原生账号无需断开 Agent MCP
 
 MCP 使用同一能力网关：先调用 ai.client.status 读取 source.capabilities，再调用 ai.client.source.plan，确认计划后将返回的 revision 作为 expected_revision 传给 ai.client.source.apply。action 支持 native_account、restore_previous、set_default；set_default 的 model 为已登记目录中的完整模型 ID。模型 ID 可以包含斜杠。只有接受当前计划中的漂移变更时才传 accept_drift=true。旧计划、未知参数、不支持的操作、损坏配置会拒绝写入。
 
+DeepSeek Harness 普通模型来源通过 `ai.client.import.plan` / `ai.client.remove.plan` 预览。预览同时列出受管来源文件和 Agent 登记簿记，以及实际需要备份的文件；确认后将返回的 `revision` 作为 `ai.client.import` / `ai.client.remove` 的可选 `expected_revision` 传回。任一配置变化都会使该预览失效，需要重新预览。此修订号为 64 位小写十六进制摘要，聚合来源沿用自己的确认流程。
+
 状态分别展示登记、托管、配置来源；auth_status=unknown 和 effective_status=not_verified 表示没有认证或实际会话生效证据。环境提示只显示变量名，不显示密钥；不会修改全局环境或组织设置。当前源操作绑定检测到的配置路径，不提供任意路径写入或通用多账号中心。
 
 ## 实施与验证（2026-11-17）

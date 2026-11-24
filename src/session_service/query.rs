@@ -60,6 +60,84 @@ struct Cursor {
 }
 
 pub(crate) fn capability_schema(operation: &str) -> Value {
+    match operation {
+        "managed_create" => {
+            return json!({"type":"object","properties":{
+                "workspace_root":{"type":"string","minLength":1,"maxLength":4096},
+                "runtime_provider":{"type":"string","enum":["personal.codex","personal.claude",super::runtime::deepseek_harness::PROVIDER]},
+                "execution_access":{"type":"string","enum":["text_suggestions","workspace_tools","workspace_tools_unelevated"],"description":"Codex only; immutable creation choice. Omitted keeps text-only. Unelevated is an explicit Windows compatibility backend; never full access."},
+                "project_id":{"type":"string","minLength":1,"maxLength":256}
+                ,"request_id":{"type":"string","minLength":8,"maxLength":128,"pattern":"^[A-Za-z0-9_.:-]+$"}
+            },"required":["workspace_root"],"additionalProperties":false});
+        }
+        "managed_get" | "managed_settings" | "managed_snapshot" | "managed_reconcile" => {
+            return json!({"type":"object","properties":{
+                "session_id":{"type":"string","minLength":44,"maxLength":44}
+            },"required":["session_id"],"additionalProperties":false});
+        }
+        "managed_model_update" => {
+            return json!({"type":"object","properties":{
+                "session_id":{"type":"string","minLength":44,"maxLength":44},
+                "model_id":{"type":"string","minLength":1,"maxLength":2048}
+            },"required":["session_id","model_id"],"additionalProperties":false});
+        }
+        "managed_interrupt" => {
+            return json!({"type":"object","properties":{
+                "session_id":{"type":"string","minLength":44,"maxLength":44},
+                "expected_turn_id":{"type":"string","minLength":1,"maxLength":512}
+            },"required":["session_id"],"additionalProperties":false});
+        }
+        "managed_request_get" | "managed_request_reconcile" => {
+            return json!({"type":"object","properties":{
+                "request_id":{"type":"string","minLength":8,"maxLength":128,"pattern":"^[A-Za-z0-9_.:-]+$"}
+            },"required":["request_id"],"additionalProperties":false});
+        }
+        "managed_list" => {
+            return json!({"type":"object","properties":{
+                "cursor":{"type":"string","maxLength":16},
+                "limit":{"type":"integer","minimum":1,"maximum":200},
+                "project_id":{"type":"string","minLength":1,"maxLength":256},
+                "include_children":{"type":"boolean"},
+                "query":{"type":"string","maxLength":200},
+                "archived":{"type":"boolean"},
+                "workspace_root":{"type":"string","minLength":1,"maxLength":4096}
+            },"additionalProperties":false});
+        }
+        "managed_update" => {
+            return json!({"type":"object","properties":{
+                "session_id":{"type":"string","minLength":44,"maxLength":44},
+                "title":{"type":"string","maxLength":120,"description":"Empty restores the automatic title"},
+                "pinned":{"type":"boolean"},
+                "archived":{"type":"boolean"}
+            },"required":["session_id"],"anyOf":[{"required":["title"]},{"required":["pinned"]},{"required":["archived"]}],"additionalProperties":false});
+        }
+        "managed_steer" => {
+            return json!({"type":"object","properties":{
+                "session_id":{"type":"string","minLength":44,"maxLength":44},
+                "content":{"type":"string","minLength":1,"maxLength":32000},
+                "request_id":{"type":"string","minLength":8,"maxLength":128,"pattern":"^[A-Za-z0-9_.:-]+$"},
+                "expected_turn_id":{"type":"string","minLength":1,"maxLength":512}
+            },"required":["session_id","content","request_id","expected_turn_id"],"additionalProperties":false});
+        }
+        "managed_send" => {
+            return json!({"type":"object","properties":{
+                "session_id":{"type":"string","minLength":44,"maxLength":44},
+                "content":{"type":"string","minLength":1,"maxLength":32000}
+                ,"request_id":{"type":"string","minLength":8,"maxLength":128,"pattern":"^[A-Za-z0-9_.:-]+$"}
+                ,"file_grant_id":{"type":"string","minLength":36,"maxLength":36,"description":"One-turn Claude Code file selection issued by the local desktop picker."}
+                ,"image_grant_id":{"type":"string","minLength":36,"maxLength":36,"description":"One-turn Codex image selection issued by the local desktop picker."}
+            },"required":["session_id","content"],"additionalProperties":false});
+        }
+        "managed_events" => {
+            return json!({"type":"object","properties":{
+                "session_id":{"type":"string","minLength":44,"maxLength":44},
+                "cursor":{"type":"string","maxLength":64},
+                "direction":{"type":"string","enum":["after","before","latest"]},
+                "limit":{"type":"integer","minimum":1,"maximum":200}
+            },"required":["session_id"],"additionalProperties":false});
+        }
+        _ => {}
+    }
     let mut properties = json!({
         "scope":{"type":"string","enum":["all","project","unassigned"]},
         "project_id":{"type":"string","minLength":1},
@@ -607,6 +685,107 @@ mod tests {
         SessionCapabilities, SessionTranscriptMessage, SourceAvailability,
     };
     use crate::workspace_registry::RegistryProject;
+
+    #[test]
+    fn harness_activity_keeps_offline_identity_page_boundaries_and_unknown_times() {
+        use crate::session_service::runtime::{
+            control::SessionRuntimeReference, events::SessionRuntimeEvent,
+        };
+        let root = std::env::temp_dir().join(format!("harness-activity-{}", rand::random::<u64>()));
+        std::fs::create_dir_all(&root).unwrap();
+        let ledger = crate::store::local_runs::LocalRunLedger::new(root.join("ledger.sqlite3"));
+        let provider = crate::session_service::runtime::deepseek_harness::PROVIDER;
+        let reference = SessionRuntimeReference::new_managed(
+            provider,
+            "native-activity",
+            Some(root.to_string_lossy().into()),
+            None,
+        )
+        .unwrap();
+        ledger.register_session_binding(&reference).unwrap();
+        let date = chrono::DateTime::parse_from_rfc3339("2026-11-20T00:00:00Z")
+            .unwrap()
+            .timestamp_millis();
+        let mut event = SessionRuntimeEvent {
+            runtime_provider: provider.into(),
+            provider_session_id: reference.provider_session_id.clone(),
+            provider_event_id: String::new(),
+            provider_sequence: None,
+            turn_id: Some("turn".into()),
+            event_type: "message.user".into(),
+            occurred_at_ms: Some(date),
+            payload: json!({"content":"first request"}),
+        };
+        for (index, kind, content, time) in [
+            (1, "message.user", "first request", Some(date)),
+            (2, "message.assistant", "first result", Some(date + 1000)),
+            (3, "message.user", "unknown time", None),
+        ] {
+            event.provider_event_id = format!("event-{index}");
+            event.event_type = kind.into();
+            event.payload = json!({"content":content});
+            event.occurred_at_ms = time;
+            ledger.append_session_event(&event).unwrap();
+        }
+        let registry = Registry::default();
+        let scan = crate::session_service::managed_history::scan_with(&ledger, &registry).unwrap();
+        let mut request: Request = serde_json::from_value(json!({
+            "sources":["deepseek-harness"],"from":"2026-11-20T00:00:00Z","to":"2026-11-21T00:00:00Z","limit":1,
+        })).unwrap();
+        let mut rows = Vec::new();
+        let mut undated = 0;
+        for iteration in 0..4 {
+            let reopened = crate::store::local_runs::LocalRunLedger::new(ledger.path());
+            let value = project(
+                &registry,
+                "activity",
+                &request,
+                scan.sessions.clone(),
+                vec![scan.status.clone()],
+                |session, cursor| {
+                    crate::session_service::managed_history::transcript_with(
+                        &reopened,
+                        &registry,
+                        None,
+                        &session.native_id,
+                        cursor.as_deref(),
+                        32,
+                    )
+                },
+            )
+            .unwrap();
+            undated += value["undated_messages"].as_u64().unwrap();
+            rows.extend(value["activities"].as_array().unwrap().clone());
+            if iteration == 0 {
+                // A later append cannot shift the frozen body page on resume.
+                event.provider_event_id = "late".into();
+                event.occurred_at_ms = Some(date + 2000);
+                event.payload = json!({"content":"not part of this page"});
+                ledger.append_session_event(&event).unwrap();
+            }
+            request.cursor = value["next_cursor"].as_str().map(str::to_string);
+            if request.cursor.is_none() {
+                break;
+            }
+        }
+        assert!(request.cursor.is_none());
+        assert_eq!(
+            undated, 1,
+            "observation time must never become message activity time"
+        );
+        assert_eq!(rows.len(), 2);
+        assert!(rows
+            .iter()
+            .all(|row| row["session"]["source"] == "deepseek-harness"
+                && row["session"]["native_id"] == "native-activity"));
+        let content: Vec<_> = rows
+            .iter()
+            .map(|row| row["message"]["content"].as_str().unwrap())
+            .collect();
+        assert_eq!(content, vec!["first request", "first result"]);
+        drop(ledger);
+        std::fs::remove_dir_all(root).unwrap();
+    }
 
     fn registry() -> Registry {
         Registry {

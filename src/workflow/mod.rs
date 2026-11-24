@@ -9,6 +9,8 @@ use std::path::{Component, Path, PathBuf};
 use crate::extension_contracts::DistributionTarget;
 
 mod activation;
+mod ai_service;
+pub(crate) use ai_service::{generate_text_attempt, text_schema};
 mod authoring;
 mod candidate;
 mod condition;
@@ -70,6 +72,7 @@ pub(crate) use runner::{
     WorkflowArtifactVerification, WorkflowRunOutcome, WorkflowRunVerification, WorkflowRunner,
     WorkflowStepExecution, WorkflowStepExecutor,
 };
+pub(crate) use runtime::execute_readonly_codex;
 pub(crate) use runtime::execute_runtime_step;
 pub(crate) use runtime::execute_runtime_step_with_resources;
 pub(crate) use store::{package_digest, InstalledWorkflow, WorkflowStore};
@@ -286,7 +289,8 @@ pub(crate) fn capability_is_usable(
 /// 其余 Provider（personal.codex / personal.github-copilot / ACP）由外部 CLI 掌管
 /// 工具面，Agent 只能提要求、不能强制，所以拒绝而不是静默降级——
 /// 「审查角色读不到实现过程」是这个策略存在的唯一理由，做不到就不该假装做到。
-pub(crate) const TOOL_NONE_CAPABLE_RUNTIMES: &[&str] = &["himind.builtin", "himind.fixture"];
+pub(crate) const TOOL_NONE_CAPABLE_RUNTIMES: &[&str] =
+    &["himind.builtin", "himind.fixture", ai_service::PROVIDER];
 
 /// 这个 Runtime 能否执行 `tool_policy = "none"`。
 pub(crate) fn runtime_supports_tool_none(provider: &str) -> bool {
@@ -1953,6 +1957,9 @@ fn validate_runtime_step(step: &WorkflowStep) -> Result<(), String> {
         .as_ref()
         .ok_or_else(|| format!("workflow runtime step {} requires runtime", step.id))?;
     validate_runtime_permission_mode(&runtime.provider, &runtime.permission_mode)?;
+    if runtime.provider.trim() == ai_service::PROVIDER {
+        ai_service::validate_step(step, runtime, runtime.tool_policy.trim())?;
+    }
     if runtime.provider.trim().is_empty() {
         return Err(format!(
             "workflow runtime step {} provider is required",

@@ -1,3 +1,8 @@
+use std::error::Error;
+use std::ffi::{OsStr, OsString};
+use std::fs;
+use std::path::Path;
+
 const AGENT_LOCAL_EXCLUDES: [&str; 3] = [
     ":(exclude).himind/checkpoints/**",
     ":(exclude).himind/handoffs/**",
@@ -16,27 +21,81 @@ pub(crate) fn status_arguments() -> Vec<&'static str> {
     arguments
 }
 
-pub(crate) fn stage_arguments() -> Vec<&'static str> {
-    let mut arguments = vec!["add", "-A", "--", "."];
-    arguments.extend(AGENT_LOCAL_EXCLUDES);
-    arguments
+pub(crate) fn worktree_tree_digest(repository: &Path) -> Result<String, Box<dyn Error>> {
+    let directory = std::env::temp_dir().join(format!("hi-idx-{:016x}", rand::random::<u64>()));
+    fs::create_dir(&directory)?;
+    let index = directory.join("index");
+    let pathspec = directory.join("paths");
+    let result = (|| {
+        let git = |args: &[&OsStr]| -> Result<Vec<u8>, Box<dyn Error>> {
+            let output = crate::runtime::process::hidden_command("git")
+                .current_dir(repository)
+                .env("GIT_INDEX_FILE", &index)
+                .args(args)
+                .output()?;
+            if !output.status.success() {
+                return Err(format!(
+                    "Git temporary index command failed: {}",
+                    String::from_utf8_lossy(&output.stderr).trim()
+                )
+                .into());
+            }
+            Ok(output.stdout)
+        };
+        git(&["read-tree", "HEAD"].map(OsStr::new))?;
+
+        // Passing an exclusion pathspec directly to "git add ." can make Git
+        // reject an ignored parent directory. Enumerate eligible paths first.
+        let mut args = vec![
+            "ls-files",
+            "-z",
+            "--modified",
+            "--deleted",
+            "--others",
+            "--exclude-standard",
+            "--",
+            ".",
+        ];
+        args.extend(AGENT_LOCAL_EXCLUDES);
+        let args = args.into_iter().map(OsStr::new).collect::<Vec<_>>();
+        let paths = git(&args)?;
+        if !paths.is_empty() {
+            fs::write(&pathspec, paths)?;
+            let mut from_file = OsString::from("--pathspec-from-file=");
+            from_file.push(&pathspec);
+            git(&[
+                OsStr::new("--literal-pathspecs"),
+                OsStr::new("add"),
+                OsStr::new("-A"),
+                &from_file,
+                OsStr::new("--pathspec-file-nul"),
+            ])?;
+        }
+
+        Ok(String::from_utf8(git(&[OsStr::new("write-tree")])?)?
+            .trim()
+            .to_owned())
+    })();
+    let _ = fs::remove_file(pathspec);
+    let _ = fs::remove_file(index);
+    let _ = fs::remove_file(directory.join("index.lock"));
+    let _ = fs::remove_dir(directory);
+    result
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{stage_arguments, status_arguments};
+    use super::status_arguments;
 
     #[test]
     fn agent_audit_metadata_is_excluded_from_source_identity() {
         let status = status_arguments();
-        let stage = stage_arguments();
         for path in [
             ":(exclude).himind/checkpoints/**",
             ":(exclude).himind/handoffs/**",
             ":(exclude).himind/artifacts/**",
         ] {
             assert!(status.contains(&path));
-            assert!(stage.contains(&path));
         }
     }
 }

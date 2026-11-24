@@ -435,6 +435,48 @@ impl MissionStore {
             }
             None => format!("{:x}", Sha256::digest(serde_json::to_vec(input)?)),
         };
+        self.persist_handoff(input, request_sha256, false)
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn create_host_personal_index_handoff(
+        &self,
+        intent: &super::entry::MissionIntentInput,
+        workflow: MissionWorkflowPin,
+        workflows: &crate::workflow::WorkflowStore,
+    ) -> Result<MissionView, Box<dyn Error>> {
+        super::entry::validate(intent)?;
+        let input = MissionHandoffInput {
+            idempotency_key: intent.idempotency_key.clone(),
+            source_client: intent.source_client.clone(),
+            source_reference: intent.source_reference.clone(),
+            source_message_refs: intent.source_message_refs.clone(),
+            context_summary: intent.context_summary.clone(),
+            title: intent.title.clone(),
+            objective: intent.objective.clone(),
+            workspace: intent.workspace.clone(),
+            acceptance_criteria: intent.acceptance_criteria.clone(),
+            workflow,
+            plan_mode: MissionPlanMode::Imported,
+            imported_plan: Some(crate::store::local_runs::personal_index_workflow::fixed_plan()),
+        };
+        crate::store::local_runs::personal_index_workflow::validate_fixed_handoff(
+            &input, workflows,
+        )?;
+        self.persist_handoff(&input, super::entry::fingerprint(intent)?, true)
+    }
+
+    fn persist_handoff(
+        &self,
+        input: &MissionHandoffInput,
+        request_sha256: String,
+        fixed_host: bool,
+    ) -> Result<MissionView, Box<dyn Error>> {
+        let initial_status = if fixed_host {
+            MissionStatus::AwaitingConfirmation
+        } else {
+            MissionStatus::AwaitingAssignment
+        };
         let mission_id = new_mission_id();
         let now = now_stamp();
         let handoff = MissionHandoff {
@@ -488,7 +530,7 @@ impl MissionStore {
              ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, NULL, ?10, ?11, ?12, ?13, ?14, NULL, ?15, ?16)",
             params![
                 mission_id, input.title.trim(), input.objective.trim(),
-                MissionStatus::AwaitingAssignment.as_str(),
+                initial_status.as_str(),
                 serde_json::to_string(&input.workspace)?, serde_json::to_string(&input.acceptance_criteria)?,
                 revision, plan_sha256,
                 serde_json::to_string(&proposal)?, proposal.as_ref().map(|p| serde_json::to_string(&p.budget)).transpose()?,
@@ -501,10 +543,14 @@ impl MissionStore {
             &mission_id,
             "mission_handoff_received",
             "",
-            format!(
-                "已接收来自 {} 的协作任务交接，等待角色与服务指派",
-                handoff.source_client
-            ),
+            if fixed_host {
+                "已收到个人微信索引请求，等待在桌面审查计划".to_string()
+            } else {
+                format!(
+                    "已接收来自 {} 的协作任务交接，等待角色与服务指派",
+                    handoff.source_client
+                )
+            },
             serde_json::json!({
                 "source_client": handoff.source_client,
                 "source_reference": handoff.source_reference,
@@ -520,7 +566,11 @@ impl MissionStore {
                 &mission_id,
                 "plan_proposed",
                 "",
-                "已导入来源客户端方案，等待指派后确认",
+                if fixed_host {
+                    "已生成固定本机计划，等待在桌面确认"
+                } else {
+                    "已导入来源客户端方案，等待指派后确认"
+                },
                 serde_json::json!({"plan_sha256": plan_sha256}),
                 &now,
             )?;
@@ -1480,12 +1530,163 @@ impl MissionStore {
         approved_absolute_write_paths: &[String],
         confirmed_by: &str,
     ) -> Result<MissionView, Box<dyn Error>> {
+        self.confirm_plan_with_authorization(
+            mission_id,
+            expected_plan_sha256,
+            selected_task_ids,
+            approved_paths,
+            approved_absolute_read_paths,
+            approved_absolute_write_paths,
+            confirmed_by,
+            None,
+            None,
+        )
+    }
+
+    pub(crate) fn confirm_plan_from_desktop(
+        &self,
+        mission_id: &str,
+        expected_plan_sha256: &str,
+        selected_task_ids: &[String],
+        approved_paths: &[String],
+        approved_absolute_read_paths: &[String],
+        approved_absolute_write_paths: &[String],
+        confirmed_by: &str,
+    ) -> Result<MissionView, Box<dyn Error>> {
+        self.confirm_plan_from_desktop_with_store(
+            &crate::workflow::WorkflowStore::open_default_read_only()?,
+            mission_id,
+            expected_plan_sha256,
+            selected_task_ids,
+            approved_paths,
+            approved_absolute_read_paths,
+            approved_absolute_write_paths,
+            confirmed_by,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn confirm_plan_from_desktop_with_store(
+        &self,
+        workflows: &crate::workflow::WorkflowStore,
+        mission_id: &str,
+        expected_plan_sha256: &str,
+        selected_task_ids: &[String],
+        approved_paths: &[String],
+        approved_absolute_read_paths: &[String],
+        approved_absolute_write_paths: &[String],
+        confirmed_by: &str,
+    ) -> Result<MissionView, Box<dyn Error>> {
+        self.confirm_plan_with_authorization(
+            mission_id,
+            expected_plan_sha256,
+            selected_task_ids,
+            approved_paths,
+            approved_absolute_read_paths,
+            approved_absolute_write_paths,
+            confirmed_by,
+            None,
+            Some(workflows),
+        )
+    }
+
+    /// Only the host scheduler may reuse a purpose-bound human approval. The
+    /// public confirmation surface cannot manufacture this authority via text.
+    pub(crate) fn confirm_scheduled_candidate_plan(
+        &self,
+        mission_id: &str,
+        expected_plan_sha256: &str,
+        authorization_id: &str,
+    ) -> Result<MissionView, Box<dyn Error>> {
+        let mission = self.get(mission_id)?;
+        let binding = crate::scheduler::authorization::for_mission(mission_id)?
+            .ok_or("scheduled candidate binding is missing")?;
+        if binding.authorization.id != authorization_id
+            || binding.plan_sha256 != expected_plan_sha256
+            || !crate::workspace_registry::paths_equal(
+                &binding.candidate_root,
+                &mission.workspace.root,
+            )
+        {
+            return Err(
+                "scheduled candidate authority does not match the plan or workspace".into(),
+            );
+        }
+        let now = chrono::Utc::now().timestamp().max(0) as u64;
+        let authority = crate::scheduler::authorization::active(&binding.authorization, now)?;
+        let proposal = self
+            .proposed_plan(mission_id)?
+            .ok_or("scheduled candidate plan is missing")?;
+        authority.policy.validate_plan(&mission, &proposal)?;
+        let tasks = proposal
+            .tasks
+            .iter()
+            .map(|task| task.id.clone())
+            .collect::<Vec<_>>();
+        self.confirm_plan_with_authorization(
+            mission_id,
+            expected_plan_sha256,
+            &tasks,
+            &authority.policy.write_paths,
+            &[],
+            &[],
+            &format!("schedule-authorization:{authorization_id}"),
+            Some(authorization_id),
+            None,
+        )
+    }
+
+    fn confirm_plan_with_authorization(
+        &self,
+        mission_id: &str,
+        expected_plan_sha256: &str,
+        selected_task_ids: &[String],
+        approved_paths: &[String],
+        approved_absolute_read_paths: &[String],
+        approved_absolute_write_paths: &[String],
+        confirmed_by: &str,
+        authorization_id: Option<&str>,
+        desktop_workflows: Option<&crate::workflow::WorkflowStore>,
+    ) -> Result<MissionView, Box<dyn Error>> {
         require_sha256(expected_plan_sha256)?;
         require_text("confirmed_by", confirmed_by, 160)?;
         if selected_task_ids.is_empty() {
             return Err("plan confirmation must select at least one task".into());
         }
         let (mission, proposal) = self.get_with_plan(mission_id)?;
+        let fixed_host = crate::store::local_runs::personal_mission_request_store::require_generic_mission_runtime(&mission).is_err();
+        if fixed_host {
+            #[cfg(windows)]
+            if let Some(workflows) = desktop_workflows {
+                crate::store::local_runs::personal_index_workflow::validate_confirmation(
+                    workflows,
+                    &mission,
+                    &proposal,
+                    selected_task_ids,
+                    approved_paths,
+                    approved_absolute_read_paths,
+                    approved_absolute_write_paths,
+                )?;
+            } else {
+                return Err("PERSONAL_INDEX_DESKTOP_CONFIRMATION_REQUIRED".into());
+            }
+            #[cfg(not(windows))]
+            {
+                let _ = desktop_workflows;
+                return Err("PERSONAL_INDEX_DESKTOP_CONFIRMATION_REQUIRED".into());
+            }
+        }
+        let scheduled = mission
+            .handoff
+            .as_ref()
+            .is_some_and(|handoff| handoff.source_client == "scheduler-candidate");
+        if authorization_id.is_none()
+            && (scheduled || confirmed_by.starts_with("schedule-authorization:"))
+        {
+            return Err(
+                "scheduled candidate confirmation requires its purpose-bound human approval".into(),
+            );
+        }
         if mission.status != MissionStatus::AwaitingConfirmation {
             return Err("mission plan is not awaiting confirmation".into());
         }
@@ -1515,15 +1716,19 @@ impl MissionStore {
         let confirmation = MissionConfirmation {
             plan_sha256: mission.plan_sha256.clone(),
             selected_task_ids: selected.iter().cloned().collect(),
-            approved_read_paths: normalized_paths(
-                &proposal
-                    .tasks
-                    .iter()
-                    .filter(|task| selected.contains(&task.id))
-                    .flat_map(|task| task.read_paths.iter().cloned())
-                    .chain(mission.workspace.read_scope.iter().cloned())
-                    .collect::<Vec<_>>(),
-            ),
+            approved_read_paths: if fixed_host {
+                mission.workspace.read_scope.clone()
+            } else {
+                normalized_paths(
+                    &proposal
+                        .tasks
+                        .iter()
+                        .filter(|task| selected.contains(&task.id))
+                        .flat_map(|task| task.read_paths.iter().cloned())
+                        .chain(mission.workspace.read_scope.iter().cloned())
+                        .collect::<Vec<_>>(),
+                )
+            },
             approved_paths: normalized_paths(approved_paths),
             approved_absolute_read_paths: normalized_paths(approved_absolute_read_paths),
             approved_absolute_write_paths: normalized_paths(approved_absolute_write_paths),
@@ -1532,6 +1737,27 @@ impl MissionStore {
         };
         let mut connection = self.connection()?;
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if authorization_id.is_some() {
+            let current = load_mission(&transaction, mission_id)?.ok_or("mission not found")?;
+            if current != mission {
+                return Err(
+                    "scheduled candidate changed during authorization; reload before confirming"
+                        .into(),
+                );
+            }
+            let binding = crate::scheduler::authorization::for_mission(mission_id)?
+                .ok_or("scheduled candidate binding is missing")?;
+            if Some(binding.authorization.id.as_str()) != authorization_id
+                || binding.plan_sha256 != expected_plan_sha256
+            {
+                return Err("scheduled candidate authorization changed before confirmation".into());
+            }
+            let authority = crate::scheduler::authorization::active(
+                &binding.authorization,
+                chrono::Utc::now().timestamp().max(0) as u64,
+            )?;
+            authority.policy.validate_plan(&current, &proposal)?;
+        }
         let changed = transaction.execute(
             "UPDATE mission_runs SET status = ?2, confirmation_json = ?3, updated_at = ?4
              WHERE mission_id = ?1 AND status = ?5 AND plan_sha256 = ?6",
@@ -3910,6 +4136,95 @@ impl MissionStore {
         Ok(total as usize)
     }
 
+    /// Reconcile only a completed Mission created by the exact schedule occurrence.
+    pub(crate) fn scheduled_completion_event_id(
+        &self,
+        mission_id: &str,
+        occurrence_id: &str,
+    ) -> Result<Option<String>, Box<dyn Error>> {
+        let mut connection = self.connection()?;
+        let tx = connection.transaction()?;
+        let Some(mission) = load_mission(&tx, mission_id)? else {
+            return Ok(None);
+        };
+        if mission.status != MissionStatus::Completed
+            || !mission.handoff.as_ref().is_some_and(|handoff| {
+                handoff.source_client == "scheduler"
+                    && handoff.source_reference == occurrence_id
+                    && handoff.idempotency_key == occurrence_id
+            })
+        {
+            return Ok(None);
+        }
+        let event = decision_event(
+            &tx,
+            "mission_id=?1 AND event_type='mission_completed'",
+            params![mission_id],
+            false,
+        )?;
+        tx.commit()?;
+        Ok(event.map(|event| event.event_id))
+    }
+
+    /// Link a checked scheduled result before its occurrence becomes terminal.
+    /// An interrupted scheduler can replay the same link, but cannot replace it.
+    pub(crate) fn record_scheduled_candidate_result(
+        &self,
+        mission_id: &str,
+        occurrence_id: &str,
+        plan_sha256: &str,
+        authorization_id: &str,
+        result_path: &str,
+        source_manifest_sha256: &str,
+    ) -> Result<(), Box<dyn Error>> {
+        let mut connection = self.connection()?;
+        let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let mission = load_mission(&tx, mission_id)?.ok_or("mission not found")?;
+        let confirmed_by = format!("schedule-authorization:{authorization_id}");
+        if mission.status != MissionStatus::Completed
+            || mission.plan_sha256 != plan_sha256
+            || !mission.handoff.as_ref().is_some_and(|handoff| {
+                handoff.source_client == "scheduler-candidate"
+                    && handoff.source_reference == occurrence_id
+            })
+            || !mission.confirmation.as_ref().is_some_and(|confirmation| {
+                confirmation.confirmed_by == confirmed_by && confirmation.plan_sha256 == plan_sha256
+            })
+        {
+            return Err("scheduled candidate result does not match the completed Mission".into());
+        }
+        let payload = serde_json::json!({
+            "result": result_path,
+            "source_manifest_sha256": source_manifest_sha256,
+            "applied_to_source": false,
+        });
+        let existing = decision_event(
+            &tx,
+            "mission_id=?1 AND event_type='scheduled_candidate_ready'",
+            params![mission_id],
+            false,
+        )?;
+        if let Some(existing) = existing {
+            if existing.payload != payload {
+                return Err(
+                    "scheduled candidate result conflicts with its existing Mission link".into(),
+                );
+            }
+        } else {
+            append_event_tx(
+                &tx,
+                mission_id,
+                "scheduled_candidate_ready",
+                "",
+                "代码候选已生成，等待人工应用；项目脚本未执行",
+                payload,
+                &now_stamp(),
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
     pub(crate) fn append_event(
         &self,
         mission_id: &str,
@@ -4093,13 +4408,16 @@ impl MissionStore {
         mission_id: &str,
     ) -> Result<Option<MissionPlanProposal>, Box<dyn Error>> {
         let connection = self.connection()?;
-        let raw: String = connection.query_row(
-            "SELECT plan_json FROM mission_runs WHERE mission_id = ?1",
+        let (raw, hash): (String, String) = connection.query_row(
+            "SELECT plan_json, plan_sha256 FROM mission_runs WHERE mission_id = ?1",
             params![mission_id],
-            |row| row.get(0),
+            |row| Ok((row.get(0)?, row.get(1)?)),
         )?;
         let value: serde_json::Value = serde_json::from_str(&raw)?;
-        if value.as_object().is_some_and(|object| object.is_empty()) {
+        // Unplanned handoffs store the absent proposal as null, and direct drafts store {}.
+        if hash.is_empty()
+            && (value.is_null() || value.as_object().is_some_and(|object| object.is_empty()))
+        {
             return Ok(None);
         }
         Ok(Some(serde_json::from_value(value)?))
@@ -6935,6 +7253,268 @@ mod budget_remediation_tests;
 mod tests {
     use super::*;
     use crate::mission::contract::{ExecutionBinding, MissionBudget, MissionWorkspace};
+
+    fn scheduled_result_fixture(name: &str) -> (MissionStore, String) {
+        let store = store(name);
+        let mission = store.create(&create_input()).unwrap();
+        // Inject the durable state immediately before result publication. No
+        // model, approval singleton or production Agent home is opened.
+        let handoff = serde_json::json!({
+            "idempotency_key":"publication-occurrence",
+            "source_client":"scheduler-candidate",
+            "source_reference":"publication-occurrence",
+            "source_message_refs":[],"context_summary":"publication fixture",
+            "request_sha256":"fixture-request","received_at":now_stamp()
+        });
+        let confirmation = serde_json::json!({
+            "plan_sha256":"publication-plan","selected_task_ids":[],
+            "approved_read_paths":[],"approved_paths":[],
+            "approved_absolute_read_paths":[],"approved_absolute_write_paths":[],
+            "confirmed_by":"schedule-authorization:publication-authorization",
+            "confirmed_at":now_stamp()
+        });
+        store
+            .connection()
+            .unwrap()
+            .execute(
+                "UPDATE mission_runs SET status='completed',plan_sha256=?2,
+                handoff_json=?3,confirmation_json=?4 WHERE mission_id=?1",
+                params![
+                    mission.mission_id,
+                    "publication-plan",
+                    handoff.to_string(),
+                    confirmation.to_string()
+                ],
+            )
+            .unwrap();
+        (store, mission.mission_id)
+    }
+
+    fn publish_scheduled_result(
+        store: &MissionStore,
+        mission_id: &str,
+    ) -> Result<(), Box<dyn Error>> {
+        store.record_scheduled_candidate_result(
+            mission_id,
+            "publication-occurrence",
+            "publication-plan",
+            "publication-authorization",
+            "E:/managed-candidate/result.json",
+            "publication-source-manifest",
+        )
+    }
+
+    #[test]
+    fn scheduled_candidate_publication_reopens_and_replays_one_result_link() {
+        let (store, mission_id) = scheduled_result_fixture("candidate-result-reopen");
+        let baseline = store.snapshot(&mission_id, 0).unwrap();
+        // Simulate a restart at the store publication boundary. The caller has
+        // checked its files; no Mission result link has been committed yet.
+        let database = store.path.clone();
+        drop(store);
+        let reopened = MissionStore::new(database.clone());
+        publish_scheduled_result(&reopened, &mission_id).unwrap();
+        let published = reopened.snapshot(&mission_id, 0).unwrap();
+        assert_eq!(published.events.len(), baseline.events.len() + 1);
+        let result = published.events.last().unwrap();
+        assert_eq!(result.event_type, "scheduled_candidate_ready");
+        assert_eq!(result.payload["result"], "E:/managed-candidate/result.json");
+        assert_eq!(result.payload["applied_to_source"], false);
+        // Simulate exit after the event committed but before the scheduler's
+        // separate terminal binding. Exact replay must preserve its event ID.
+        drop(reopened);
+        let recovered = MissionStore::new(database);
+        publish_scheduled_result(&recovered, &mission_id).unwrap();
+        publish_scheduled_result(&recovered, &mission_id).unwrap();
+        assert_eq!(recovered.snapshot(&mission_id, 0).unwrap(), published);
+    }
+
+    #[test]
+    fn scheduled_candidate_publication_failed_insert_rolls_back_and_recovers() {
+        let (store, mission_id) = scheduled_result_fixture("candidate-result-rollback");
+        let baseline = store.snapshot(&mission_id, 0).unwrap();
+        store
+            .connection()
+            .unwrap()
+            .execute_batch(
+                "CREATE TRIGGER reject_candidate_result BEFORE INSERT ON mission_events
+             WHEN NEW.event_type='scheduled_candidate_ready'
+             BEGIN SELECT RAISE(ABORT,'candidate publication fault'); END;",
+            )
+            .unwrap();
+        assert!(publish_scheduled_result(&store, &mission_id)
+            .unwrap_err()
+            .to_string()
+            .contains("candidate publication fault"));
+        // Both the event and global sequence reservation must roll back.
+        assert_eq!(store.snapshot(&mission_id, 0).unwrap(), baseline);
+        store
+            .connection()
+            .unwrap()
+            .execute_batch("DROP TRIGGER reject_candidate_result")
+            .unwrap();
+        let path = store.path.clone();
+        drop(store);
+        let reopened = MissionStore::new(path);
+        publish_scheduled_result(&reopened, &mission_id).unwrap();
+        let recovered = reopened.snapshot(&mission_id, 0).unwrap();
+        assert_eq!(recovered.events.len(), baseline.events.len() + 1);
+        assert_eq!(
+            recovered.events.last().unwrap().sequence,
+            baseline.events.last().unwrap().sequence + 1
+        );
+        publish_scheduled_result(&reopened, &mission_id).unwrap();
+        assert_eq!(reopened.snapshot(&mission_id, 0).unwrap(), recovered);
+    }
+
+    #[test]
+    fn scheduled_candidate_publication_concurrent_replay_has_one_result_link() {
+        let (store, mission_id) = scheduled_result_fixture("candidate-result-concurrent");
+        let baseline = store.snapshot(&mission_id, 0).unwrap();
+        let start = std::sync::Arc::new(std::sync::Barrier::new(3));
+        let workers = (0..2)
+            .map(|_| {
+                let path = store.path.clone();
+                let mission_id = mission_id.clone();
+                let start = start.clone();
+                std::thread::spawn(move || {
+                    let own_store = MissionStore::new(path);
+                    start.wait();
+                    publish_scheduled_result(&own_store, &mission_id)
+                        .map_err(|error| error.to_string())
+                })
+            })
+            .collect::<Vec<_>>();
+        start.wait();
+        for worker in workers {
+            worker.join().unwrap().unwrap();
+        }
+        let current = store.snapshot(&mission_id, 0).unwrap();
+        assert_eq!(current.events.len(), baseline.events.len() + 1);
+        assert_eq!(
+            current
+                .events
+                .iter()
+                .filter(|event| event.event_type == "scheduled_candidate_ready")
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn scheduled_candidate_publication_rejects_changed_bindings_and_result() {
+        let (store, mission_id) = scheduled_result_fixture("candidate-result-rejection");
+        let baseline = store.snapshot(&mission_id, 0).unwrap();
+        for (occurrence, plan, authority) in [
+            (
+                "other-occurrence",
+                "publication-plan",
+                "publication-authorization",
+            ),
+            (
+                "publication-occurrence",
+                "other-plan",
+                "publication-authorization",
+            ),
+            (
+                "publication-occurrence",
+                "publication-plan",
+                "other-authorization",
+            ),
+        ] {
+            assert!(store
+                .record_scheduled_candidate_result(
+                    &mission_id,
+                    occurrence,
+                    plan,
+                    authority,
+                    "E:/managed-candidate/result.json",
+                    "publication-source-manifest",
+                )
+                .is_err());
+            assert_eq!(store.snapshot(&mission_id, 0).unwrap(), baseline);
+        }
+        let handoff = serde_json::to_value(baseline.mission.handoff.as_ref().unwrap()).unwrap();
+        let confirmation =
+            serde_json::to_value(baseline.mission.confirmation.as_ref().unwrap()).unwrap();
+        let mut ordinary_handoff = handoff.clone();
+        ordinary_handoff["source_client"] = serde_json::json!("codex");
+        let mut ordinary_confirmation = confirmation.clone();
+        ordinary_confirmation["confirmed_by"] = serde_json::json!("fixture-person");
+        for (handoff_value, confirmation_value) in [
+            (None, Some(confirmation.to_string())),
+            (Some(handoff.to_string()), None),
+            (
+                Some(ordinary_handoff.to_string()),
+                Some(confirmation.to_string()),
+            ),
+            (
+                Some(handoff.to_string()),
+                Some(ordinary_confirmation.to_string()),
+            ),
+        ] {
+            store.connection().unwrap().execute(
+                "UPDATE mission_runs SET handoff_json=?2,confirmation_json=?3 WHERE mission_id=?1",
+                params![mission_id, handoff_value, confirmation_value],
+            ).unwrap();
+            assert!(publish_scheduled_result(&store, &mission_id).is_err());
+        }
+        store
+            .connection()
+            .unwrap()
+            .execute(
+                "UPDATE mission_runs SET handoff_json=?2,confirmation_json=?3 WHERE mission_id=?1",
+                params![mission_id, handoff.to_string(), confirmation.to_string()],
+            )
+            .unwrap();
+        assert_eq!(store.snapshot(&mission_id, 0).unwrap(), baseline);
+        for status in ["draft", "active", "waiting", "failed", "canceled"] {
+            store
+                .connection()
+                .unwrap()
+                .execute(
+                    "UPDATE mission_runs SET status=?2 WHERE mission_id=?1",
+                    params![mission_id, status],
+                )
+                .unwrap();
+            assert!(
+                publish_scheduled_result(&store, &mission_id).is_err(),
+                "{status}"
+            );
+        }
+        store
+            .connection()
+            .unwrap()
+            .execute(
+                "UPDATE mission_runs SET status='completed' WHERE mission_id=?1",
+                [&mission_id],
+            )
+            .unwrap();
+        assert_eq!(store.snapshot(&mission_id, 0).unwrap(), baseline);
+        publish_scheduled_result(&store, &mission_id).unwrap();
+        let published = store.snapshot(&mission_id, 0).unwrap();
+        for (result, source) in [
+            (
+                "E:/other-candidate/result.json",
+                "publication-source-manifest",
+            ),
+            ("E:/managed-candidate/result.json", "other-source-manifest"),
+        ] {
+            assert!(store
+                .record_scheduled_candidate_result(
+                    &mission_id,
+                    "publication-occurrence",
+                    "publication-plan",
+                    "publication-authorization",
+                    result,
+                    source,
+                )
+                .unwrap_err()
+                .to_string()
+                .contains("conflicts"));
+            assert_eq!(store.snapshot(&mission_id, 0).unwrap(), published);
+        }
+    }
 
     #[test]
     fn snapshot_pagination_keeps_delivery_cursor_lossless_after_10000_events() {

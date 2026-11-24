@@ -33,6 +33,22 @@ const onClient = changeExecutor(role, client);
 assert.equal(onClient.model, ''); assert.equal(onClient.service_id, '');
 assert.deepEqual(onClient.expert, role.expert);
 assert.equal(assignmentProblem(onClient, options), '');
+const nativeClient = { ...client, models: [
+  { alias:'cli:codex:native-b', label:'Native B', service_id:'', service_label:'Codex 当前账号' },
+  { alias:'cli:codex:native-a', label:'Native A', service_id:'', service_label:'Codex 当前账号' },
+] };
+const nativeOptions = { ...options, executors:[executor, nativeClient] };
+const nativeRole = changeExecutor(role, nativeClient);
+assert.equal(nativeRole.model, 'cli:codex:native-b');
+assert.equal(nativeRole.service_id, '');
+assert.equal(assignmentProblem(nativeRole, nativeOptions), '');
+assert.equal(assignmentProblem(onClient, nativeOptions), '', 'historical empty native model remains valid');
+assert.ok(assignmentProblem({...nativeRole,model:'cli:codex:unknown'}, nativeOptions));
+assert.ok(assignmentProblem({...nativeRole,service_id:'foreign'}, nativeOptions));
+assert.ok(assignmentProblem(nativeRole, options), 'unavailable explicit model must fail closed');
+const catalogDown={...nativeOptions,executors:[{...nativeClient,models:[],reason:'Codex 模型目录暂时不可用，请重新加载'}]};
+assert.equal(assignmentProblem(nativeRole,catalogDown),'Codex 模型目录暂时不可用，请重新加载');
+assert.equal(assignmentProblem(onClient,catalogDown),'','legacy defaults remain usable during discovery failure');
 assert.ok(assignmentProblem({...role, model:'', service_id:''}, {...options, executors:[{...executor, models:[]}]}));
 console.log('mission directory behavior checks passed');
 
@@ -83,7 +99,7 @@ const role={role_id:'reviewer',label:'审查',brief:'依据真实证据审查',r
 const optional={...role,role_id:'designer',label:'设计',optional:true,recommended_expert:null,recommendation_reason:'未命中可用设计专家，请按需手动指派'};
 const options={workflow_id:'com.himind.workflow.test',workflow_version:'1.0.0',workflow_sha256:'digest',source:'workflow',roles:[role,optional],recommendation_warnings:['推荐基于关键词；缺少设计专业时请手动补充专家。'],
  experts:[{id:pin.expert_id,version:pin.expert_version,digest:'sha256:other',name:'同版本其他摘要'},{id:pin.expert_id,version:pin.expert_version,digest:pin.expert_digest,name:'审查专家'},{id:manualPin.expert_id,version:manualPin.expert_version,digest:manualPin.expert_digest,name:'手选专家'}],
- executors:[{executor:'himind.builtin',label:'HiMind AI',available:true,reason:'',models:[model('svc-a','one'),model('svc-a','two'),model('svc-b','three')]},{executor:'personal.codex',label:'Codex CLI',available:true,reason:'',models:[]},{executor:'personal.github-copilot',label:'Copilot',available:false,reason:'未安装',models:[]}]};
+ executors:[{executor:'himind.builtin',label:'HiMind AI',available:true,reason:'',models:[model('svc-a','one'),model('svc-a','two'),model('svc-b','three')]},{executor:'personal.codex',label:'Codex CLI',available:true,reason:'',models:scenario==='native-codex'?[{alias:'cli:codex:native-b',label:'Native B',service_id:'',service_label:'Codex 当前账号'},{alias:'cli:codex:native-a',label:'Native A',service_id:'',service_label:'Codex 当前账号'}]:[]},{executor:'personal.github-copilot',label:'Copilot',available:false,reason:'未安装',models:[]}]};
 const task={id:'design',title:'设计任务',objective:'完成设计',depends_on:[],read_paths:[],write_paths:[],acceptance_criteria:[],required_checks:[],execution:{role_id:'designer',executor:'himind.builtin',service_id:'svc-a',model:'himind:svc-a:one'},repair_of:''};
 let mission={schema_version:'mission.v1',mission_id:'mission_ui_fixture',title:'浏览器测试协作任务',objective:'验证专家指派',status:'awaiting_assignment',workspace:{root:'F:/fixture',permission_mode:'workspace_write',read_scope:['.'],write_scope:[]},acceptance_criteria:[],plan_revision:0,plan_sha256:'',plan_summary:'',required_acceptance:[],proposed_tasks:scenario==='referenced'?[task]:[],budget:null,usage:null,handoff:null,workflow:{workflow_id:options.workflow_id,workflow_version:'1.0.0',workflow_sha256:'digest',entrypoint:''},assignment:scenario==='manual'?{roles:[{role_id:'reviewer',label:'审查',expert:manualPin,executor:'personal.codex',service_id:'',model:''}],task_roles:[],applied_at:'2026-11-16',applied_by:'user',recommended:false}:null,plan_mode:'generated',confirmation:null,tasks:[],created_at:'2026-11-16T00:00:00Z',updated_at:'2026-11-16T00:00:00Z'};
 if(scenario.startsWith('header-')){
@@ -94,12 +110,24 @@ if(scenario.startsWith('header-')){
   ...(scenario.endsWith('-recorded')?recorded:{}),
   tasks:scenario.startsWith('header-progress-')?[{spec:task,status:'ready',checks:[],artifacts:[],evidence_refs:[]}]:[]};
 }
+if(['native-reload','native-default-unavailable'].includes(scenario)){
+ mission.assignment={roles:[{role_id:'reviewer',label:'审查',expert:manualPin,executor:'personal.codex',service_id:'',model:scenario==='native-reload'?'cli:codex:native-a':''}],task_roles:[],applied_at:'2026-11-16',applied_by:'user',recommended:false};
+}
 window.fixtureActions=[];
 window.fixtureWorkflowReads=0;
+window.fixtureCatalogState='down';
 agentApi.listMissions=async()=>[mission];
 agentApi.localActivity=async()=>[];
 agentApi.missionSnapshot=async()=>({mission:{...mission},events:[],cursor:0});
-agentApi.missionAssignmentOptions=async()=>options;
+agentApi.missionAssignmentOptions=async()=>{
+ if(scenario==='catalog-error'&&window.fixtureCatalogState==='down')throw new Error('指派选项读取失败');
+ if(!['native-reload','native-default-unavailable'].includes(scenario))return options;
+ await new Promise(resolve=>setTimeout(resolve,200));
+ const next=structuredClone(options);const codex=next.executors.find(item=>item.executor==='personal.codex');
+ codex.reason=window.fixtureCatalogState==='down'?'Codex 模型目录暂时不可用，请重新加载':'';
+ codex.models=window.fixtureCatalogState==='down'?[]:[{alias:'cli:codex:native-b',label:'Native B',service_id:'',service_label:'Codex 当前账号'},{alias:'cli:codex:native-a',label:'Native A',service_id:'',service_label:'Codex 当前账号'}];
+ return next;
+};
 agentApi.workflowCenter=async()=>{window.fixtureWorkflowReads++;if(scenario==='workflow-error')throw new Error('工作流目录暂不可用');return {workflows:[{enabled:true,development:false,package_digest:'digest',package:{id:options.workflow_id,version:'1.0.0',name:'固定协作流程',roles:{reviewer:{}},steps:[]}}]};};
 agentApi.assignMissionRoles=async(id,input)=>{window.fixtureActions.push({kind:'assignment',input});mission={...mission,status:'planned',assignment:{...input,applied_at:'2026-11-16'}};return mission;};
 const create=async(kind,input)=>{window.fixtureActions.push({kind,input});mission={...mission,mission_id:'mission_created',title:input.title,objective:input.objective,workspace:input.workspace,status:'awaiting_assignment',assignment:null,proposed_tasks:[],workflow:input.workflow||mission.workflow};return mission;};
@@ -229,6 +257,49 @@ createRoot(document.getElementById('root')).render(<React.StrictMode><App/></Rea
 
     await load('manual');assert.equal(await page.getByLabel('审查专家',{exact:true}).inputValue(),manualKey);assert.equal(await page.getByLabel('审查执行器',{exact:true}).inputValue(),'personal.codex');
     await page.getByRole('button',{name:'使用推荐服务与模型'}).click();assert.equal(await page.getByLabel('审查专家',{exact:true}).inputValue(),manualKey);
+    await load('native-codex');
+    await page.getByLabel('审查执行器',{exact:true}).selectOption('personal.codex');
+    assert.equal(await page.getByLabel('审查服务',{exact:true}).isDisabled(),true);
+    assert.equal(await page.getByLabel('审查服务',{exact:true}).inputValue(),'');
+    assert.equal(await page.getByLabel('审查模型',{exact:true}).isEnabled(),true,'native model must not require a service id');
+    assert.equal(await page.getByLabel('审查模型',{exact:true}).inputValue(),'cli:codex:native-b');
+    await page.getByLabel('审查模型',{exact:true}).selectOption('');assert.equal(await apply.isEnabled(),true);
+    await page.getByLabel('审查模型',{exact:true}).selectOption('cli:codex:native-a');
+    await apply.click();await dialog.waitFor({state:'detached'});
+    const nativeSaved=(await actions())[0].input.roles[0];
+    assert.equal(nativeSaved.model,'cli:codex:native-a');assert.equal(nativeSaved.service_id,'');
+    await load('native-default-unavailable');
+    await page.getByText('默认模型可用于普通任务；自动代码候选需固定模型。',{exact:true}).waitFor();
+    assert.equal(await page.getByLabel('审查模型',{exact:true}).inputValue(),'');
+    assert.equal(await apply.isEnabled(),true,'legacy default remains available while native catalog is down');
+    await load('native-reload');
+    const reload=page.getByRole('button',{name:'重新加载目录',exact:true});
+    assert.equal(await page.getByLabel('审查模型',{exact:true}).inputValue(),'cli:codex:native-a','discovery failure must not silently erase an explicit pin');
+    assert.equal(await page.getByLabel('审查专家',{exact:true}).inputValue(),manualKey);
+    assert.equal(await apply.isDisabled(),true);
+    await optionalSwitch.click();await page.getByLabel('设计专家',{exact:true}).selectOption(manualKey);
+    await checkWidth();
+    const catalogEvidence=process.env.MISSION_CATALOG_EVIDENCE_DIR;
+    if(catalogEvidence){mkdirSync(catalogEvidence,{recursive:true});await dialog.screenshot({path:resolve(catalogEvidence,'catalog-unavailable.png')});}
+    await page.evaluate(()=>(window as any).fixtureCatalogState='ready');await reload.click();
+    await page.getByText('正在重新加载目录',{exact:true}).waitFor();
+    assert.equal(await apply.isDisabled(),true,'cannot submit using a catalog refresh in flight');
+    await page.getByText('正在重新加载目录',{exact:true}).waitFor({state:'detached'});
+    assert.equal(await page.getByLabel('审查模型',{exact:true}).inputValue(),'cli:codex:native-a');
+    assert.equal(await page.getByLabel('审查模型',{exact:true}).isEnabled(),true);
+    assert.equal(await page.getByLabel('审查专家',{exact:true}).inputValue(),manualKey);
+    assert.equal(await optionalSwitch.getAttribute('aria-checked'),'true');
+    assert.equal(await page.getByLabel('设计专家',{exact:true}).inputValue(),manualKey,'retry preserves unsaved optional role choices');
+    assert.equal(await apply.isEnabled(),true);assert.deepEqual(await actions(),[],'catalog retry must not save or execute');
+    if(catalogEvidence)await dialog.screenshot({path:resolve(catalogEvidence,'catalog-recovered.png')});
+    await apply.click();await dialog.waitFor({state:'detached'});
+    const recovered=(await actions())[0].input.roles;
+    assert.equal(recovered[0].model,'cli:codex:native-a');assert.equal(recovered.length,2);
+    await page.goto(`${url}?scenario=catalog-error`);await dialog.waitFor();
+    await page.getByRole('alert').filter({hasText:'指派选项读取失败'}).waitFor();
+    assert.equal(await page.getByText('正在读取职责目录',{exact:true}).count(),0,'failed initial load must stop its loading indicator');
+    await page.evaluate(()=>(window as any).fixtureCatalogState='ready');await reload.click();
+    await page.getByLabel('审查专家',{exact:true}).waitFor();assert.equal(await apply.isEnabled(),true);
     await load('legacy');assert.equal(await page.getByLabel('审查专家',{exact:true}).inputValue(),'');assert.equal(await apply.isDisabled(),true);
     await page.getByLabel('审查专家',{exact:true}).selectOption(manualKey);assert.equal(await apply.isEnabled(),true,'老工作流可以手选');
     await load('referenced');assert.equal(await optionalSwitch.getAttribute('aria-checked'),'true');assert.equal(await apply.isDisabled(),true,'任务引用职责必须有专家');

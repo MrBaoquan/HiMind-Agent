@@ -216,6 +216,10 @@ fn deliver_projection(
     access_token: &str,
     record: &ProjectionOutboxRecord,
 ) -> Result<(), DeliveryError> {
+    // Validate before touching the network, including records queued by older
+    // or alternate producers. The current endpoint has no channel-v2 contract.
+    crate::agent_core_contracts::require_dashboard_v1_projection(&record.payload)
+        .map_err(DeliveryError::Permanent)?;
     if !record.next_attempt_at.is_empty() {
         if let Ok(next_attempt_at) = record.next_attempt_at.parse::<u64>() {
             if next_attempt_at > unix_timestamp() {
@@ -328,14 +332,10 @@ mod tests {
             projection_type: "run_projection".to_string(),
             aggregate_id: "run-1".to_string(),
             dedupe_key: "projection:run-1".to_string(),
-            payload: json!({
-                "schema_version": "run_projection.v1",
-                "projection_id": "projection-1",
-                "idempotency_key": "projection-idem-1",
-                "sent_at": "1",
-                "interaction": {},
-                "run": {}
-            }),
+            payload: serde_json::from_str(include_str!(
+                "../contracts/agent-core/v1/examples/run-projection.example.json"
+            ))
+            .unwrap(),
             status: "pending".to_string(),
             attempts: 0,
             next_attempt_at: String::new(),
@@ -348,5 +348,35 @@ mod tests {
         assert!(normalized.contains("authorization: bearer test-token"));
         assert!(normalized.contains("x-himind-agent-id: agent-1"));
         assert!(normalized.contains("content-type: application/json"));
+    }
+
+    #[test]
+    fn channel_projection_is_rejected_without_a_network_request() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let options = crate::Options {
+            api_base: crate::api_base_cell(format!("http://{}", listener.local_addr().unwrap())),
+            ..crate::Options::from_env()
+        };
+        let client = Client::builder().no_proxy().build().unwrap();
+        let record = ProjectionOutboxRecord {
+            id: 1,
+            projection_type: "run_projection".into(),
+            aggregate_id: "run-example".into(),
+            dedupe_key: "projection:channel".into(),
+            payload: serde_json::to_value(crate::agent_core_contracts::channel_test_projection())
+                .unwrap(),
+            status: "pending".into(),
+            attempts: 0,
+            next_attempt_at: String::new(),
+            last_error: String::new(),
+        };
+        assert!(
+            matches!(deliver_projection(&client, &options, "agent-1", "test-token", &record), Err(DeliveryError::Permanent(code)) if code == "CHANNEL_PROJECTION_LOCAL_ONLY")
+        );
+        assert_eq!(
+            listener.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
     }
 }

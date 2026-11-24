@@ -472,11 +472,24 @@ function Get-BuildImpact {
     return Get-AgentVerificationImpact $Changed
 }
 
+function Get-AgentRuntimePolicy {
+    return [ordered]@{ schema = 'himind.agent-runtime-policy.v1'; mode = 'external-clients'; bundled = $false }
+}
+
+function Assert-AgentRuntimePolicy {
+    param([object]$Policy)
+    if ((Get-BuildHash $Policy) -ne (Get-BuildHash (Get-AgentRuntimePolicy))) {
+        throw 'Unsupported Agent runtime policy: rebuild with external-clients; bundled or legacy receipts are not accepted'
+    }
+}
+
 function Read-BuildManifest {
     param([string]$Path, [switch]$RequireVerification, [switch]$AllowLocalVerification)
     $manifestPath = Assert-BuildPath $Path
     $manifest = Get-Content -LiteralPath $manifestPath -Raw | ConvertFrom-Json
     if ($manifest.schema -ne 'himind.build-manifest.v1') { throw 'Unsupported build manifest' }
+    $runtimeProperty = $manifest.PSObject.Properties['runtime']
+    Assert-AgentRuntimePolicy $(if ($runtimeProperty) { $runtimeProperty.Value } else { $null })
     $directory = Split-Path -Parent $manifestPath
     $required = @('himind-agent.exe','himind-agent-mcp.exe','himind-agent-launcher.exe','himind-agent-updater.exe')
     if (@($manifest.artifacts).Count -ne $required.Count) { throw 'Incomplete artifact inventory' }

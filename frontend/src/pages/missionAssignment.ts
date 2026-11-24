@@ -60,6 +60,8 @@ export function assignmentProblem(role: MissionRoleAssignment, options: MissionA
   if (!pin || !options.experts.some(expert => expert.id === pin.expert_id && expert.version === pin.expert_version && expert.digest === pin.expert_digest)) return '请选择已安装专家';
   const executor = options.executors.find(option => option.executor === role.executor);
   if (!executor?.available) return executor?.reason || '所选执行器不可用';
+  if (role.executor === 'personal.codex' && !role.model && !role.service_id) return '';
+  if (role.executor === 'personal.codex' && executor.models.length === 0 && executor.reason) return executor.reason;
   if ((role.executor === 'himind.builtin' || executor.models.length > 0) && !executor.models.some(model => model.alias === role.model && model.service_id === role.service_id)) return '请选择可用服务与模型';
   if (executor.models.length === 0 && (role.model || role.service_id)) return '该执行器不接受服务或模型覆盖';
   return '';

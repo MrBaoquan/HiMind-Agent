@@ -40,6 +40,8 @@ decision, the alternatives that were rejected, and what the decision costs.
 | [0032](0032-sustainable-coordination-and-dynamic-mission-workbench.md) | Sustainable coordination, incremental Mission changes and a collaboration workbench | accepted | 2026-11-17 |
 | [0033](0033-capability-driven-ai-client-source-lifecycle.md) | Capability-driven AI client source lifecycle | accepted | 2026-11-17 |
 | [0034](0034-inference-protocol-and-route-isolation.md) | Protocol compatibility and route-isolation resilience | accepted | 2026-11-18 |
+| [0035](0035-project-centered-conversations-and-native-agent-adapters.md) | Project-centered conversations and native agent adapters | accepted | 2026-11-18 |
+| [0036](0036-native-im-channels-and-optional-workbench-integration.md) | Extensible native IM channels and optional workbench integration | accepted | 2026-11-21 |
 
 ## How these relate
 
@@ -100,6 +102,19 @@ already shipped.
 Mission execution. It preserves one writer to a shared source directory while
 allowing isolated task workspaces, explicit resource claims and verified candidate
 integration. See [the implementation and acceptance plan](../collaboration-architecture-implementation.md).
+
+0035 makes mature shared conversations and real DSH/Codex/Claude Code adapters
+the first implementation priority. It retains 0027's application ownership,
+0028/0032's Mission and Workflow lifecycle, and 0033's separate client source
+configuration boundary. T3 Code is a reference for familiar interactions and
+native-agent behavior; HiMind keeps its existing services and project context.
+
+0036 adds extensible native IM surfaces, with personal WeChat first, while
+preserving Dashboard as an optional organizational provider and office DingTalk
+as its channel. It reuses 0035 conversations and 0028/0032 execution ownership,
+refines the project-entry default for personal questions, and extends 0008/0013
+with explicit channel-instance, principal and workbench-context boundaries.
+Implementation phases and live acceptance are tracked separately from the ADR.
 
 ## Adding a record
 

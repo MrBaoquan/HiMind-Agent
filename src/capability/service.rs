@@ -127,6 +127,12 @@ enum CapabilityHandler {
     ScheduleList,
     ScheduleSet,
     ScheduleDelete,
+    ScheduleOccurrences,
+    ScheduleTrigger,
+    ScheduleAuthorizationRequest,
+    ScheduleAuthorizationGet,
+    ScheduleAuthorizationEnable,
+    ScheduleAuthorizationRevoke,
     WorkflowPresetList,
     WorkflowPresetSet,
     WorkflowPresetDelete,
@@ -138,6 +144,9 @@ enum CapabilityHandler {
     WorkflowCandidateFreeze,
     CapabilityCatalogSearch,
     CapabilityCatalogDescribe,
+    HelpSearch,
+    HelpGet,
+    HelpRender,
     AIClientList,
     AIClientStatus,
     AIClientImport,
@@ -294,6 +303,7 @@ enum CapabilityHandler {
     MediaAudioSpeechLocal,
     MediaAudioTranscribeLocal,
     MediaAIDescribe,
+    MediaTextGenerateLocal,
     MediaImageRead,
     MediaAITagBatchStart,
     MediaAITagBatchStatus,
@@ -731,6 +741,41 @@ impl CapabilityGateway {
                 CapabilityHandler::CapabilityCatalogDescribe,
             ),
             registration(
+                "system.help.search",
+                "搜索任务指南与手册",
+                "按用户任务搜索已安装扩展和 Agent 手册，返回轻量摘要与前置状态，不执行任务。",
+                "read_only",
+                json!({"type":"object","properties":{
+                    "query":{"type":"string","maxLength":2000},
+                    "kind":{"type":"string","enum":["","task","topic"]},
+                    "source":{"type":"string","maxLength":200},
+                    "limit":{"type":"integer","minimum":1,"maximum":200},
+                    "offset":{"type":"integer","minimum":0}
+                },"additionalProperties":false}),
+                CapabilityHandler::HelpSearch,
+            ),
+            registration(
+                "system.help.get",
+                "读取使用指南",
+                "读取指南正文、模板参数、来源版本与依赖状态，不调用业务能力。",
+                "read_only",
+                json!({"type":"object","properties":{"id":{"type":"string","minLength":1,"maxLength":300}},
+                    "required":["id"],"additionalProperties":false}),
+                CapabilityHandler::HelpGet,
+            ),
+            registration(
+                "system.help.render",
+                "生成任务提示词",
+                "校验模板参数和可选指南摘要并生成请求文字，不发送、不执行、不授予权限。",
+                "read_only",
+                json!({"type":"object","properties":{
+                    "id":{"type":"string","minLength":1,"maxLength":300},
+                    "arguments":{"type":"object"},
+                    "expected_sha256":{"type":"string","pattern":"^[a-f0-9]{64}$"}
+                },"required":["id","arguments"],"additionalProperties":false}),
+                CapabilityHandler::HelpRender,
+            ),
+            registration(
                 "mcp.server.list",
                 "MCP 服务列表",
                 "读取本机 MCP Registry 中配置的服务摘要，不返回环境变量和请求头明文。",
@@ -772,7 +817,8 @@ impl CapabilityGateway {
                             "type": "boolean",
                             "default": false,
                             "description": "目标客户端已注册其它 AI 服务时，先撤销旧注册再写入当前服务"
-                        }
+                        },
+                        "expected_revision": { "type": "string", "pattern": "^[a-f0-9]{64}$", "description": "Harness 如提供此预览修订号，来源变化后会拒绝写入。" }
                     },
                     "required": ["target"],
                     "additionalProperties": false
@@ -787,7 +833,8 @@ impl CapabilityGateway {
                 json!({
                     "type": "object",
                     "properties": {
-                        "target": { "type": "string", "enum": ai_client_targets.clone() }
+                        "target": { "type": "string", "enum": ai_client_targets.clone() },
+                        "expected_revision": { "type": "string", "pattern": "^[a-f0-9]{64}$", "description": "Harness 如提供此预览修订号，来源变化后会拒绝移除。" }
                     },
                     "required": ["target"],
                     "additionalProperties": false
@@ -2449,7 +2496,7 @@ impl CapabilityGateway {
             registration(
                 "schedule.set",
                 "设置定时任务",
-                "创建或更新一条定时任务；目前支持 workflow 目标，到点由 Agent 调度器启动同一条 Run 路径。",
+                "创建或更新定时任务。协作任务目标使用已登记工作区 ID，到点创建待指派的任务，执行前仍需计划确认。",
                 "local_write",
                 json!({
                     "type": "object",
@@ -2458,6 +2505,7 @@ impl CapabilityGateway {
                         "name": { "type": "string", "maxLength": 80 },
                         "kind": { "type": "string", "minLength": 1 },
                         "target_id": { "type": "string", "minLength": 1 },
+                        "preset_id": { "type": "string" },
                         "cron": { "type": "string", "minLength": 1 },
                         "input": { "type": "object" },
                         "execution": {
@@ -2489,6 +2537,87 @@ impl CapabilityGateway {
                     "additionalProperties": false
                 }),
                 CapabilityHandler::ScheduleDelete,
+            ),
+            registration(
+                "schedule.occurrences",
+                "查看协作任务触发记录",
+                "按时间倒序查看一个计划的自动或手动触发记录与对应协作任务状态。",
+                "read_only",
+                json!({
+                    "type": "object",
+                    "properties": {
+                        "id": { "type": "string", "minLength": 1, "maxLength": 64 },
+                        "before": { "type": "integer", "minimum": 1 }
+                    },
+                    "required": ["id"],
+                    "additionalProperties": false
+                }),
+                CapabilityHandler::ScheduleOccurrences,
+            ),
+            registration(
+                "schedule.trigger",
+                "立即触发协作任务计划",
+                "从已保存的计划创建待指派的协作任务。重试使用同一 request_id。",
+                "local_write",
+                json!({
+                    "type": "object",
+                    "properties": {
+                        "id": { "type": "string", "minLength": 1, "maxLength": 64 },
+                        "request_id": { "type": "string", "minLength": 1, "maxLength": 80 }
+                    },
+                    "required": ["id", "request_id"],
+                    "additionalProperties": false
+                }),
+                CapabilityHandler::ScheduleTrigger,
+            ),
+            registration(
+                "schedule.mission.authorization.request",
+                "审阅定时协作授权合同",
+                "从此计划已确认的历史协作任务生成冻结合同，进入本机人工审批队列；此请求本身不授权执行。",
+                "local_write",
+                json!({"type":"object","additionalProperties":false,
+                    "required":["schedule_id","template_mission_id","read_paths","write_paths","max_tasks","budget","expires_at","max_occurrences"],
+                    "properties":{
+                        "schedule_id":{"type":"string","minLength":1,"maxLength":64},
+                        "template_mission_id":{"type":"string","minLength":1,"maxLength":160},
+                        "read_paths":{"type":"array","minItems":1,"maxItems":128,"uniqueItems":true,"items":{"type":"string","minLength":1}},
+                        "write_paths":{"type":"array","minItems":1,"maxItems":128,"uniqueItems":true,"items":{"type":"string","minLength":1}},
+                        "max_tasks":{"type":"integer","minimum":1,"maximum":16},
+                        "budget":{"type":"object","additionalProperties":false,"required":["max_rounds","max_minutes","max_repair_attempts"],
+                            "properties":{"max_rounds":{"type":"integer","minimum":1,"maximum":64},
+                            "max_minutes":{"type":"integer","minimum":1,"maximum":240},
+                            "max_repair_attempts":{"type":"integer","const":0},
+                            "max_total_tokens":{"anyOf":[{"type":"integer","minimum":1},{"type":"null"}]}}},
+                        "expires_at":{"type":"integer","minimum":1},
+                        "max_occurrences":{"type":"integer","minimum":1,"maximum":1000}
+                    }}),
+                CapabilityHandler::ScheduleAuthorizationRequest,
+            ),
+            registration(
+                "schedule.mission.authorization.get",
+                "查看定时协作授权",
+                "读取冻结合同、人工审批状态、运行次数和停用原因。",
+                "read_only",
+                json!({"type":"object","additionalProperties":false,
+                    "properties":{"id":{"type":"string","minLength":1,"maxLength":160},"schedule_id":{"type":"string","minLength":1,"maxLength":64}},
+                    "oneOf":[{"required":["id"]},{"required":["schedule_id"]}]}),
+                CapabilityHandler::ScheduleAuthorizationGet,
+            ),
+            registration(
+                "schedule.mission.authorization.enable",
+                "启用已批准的定时协作授权",
+                "仅在人工审批事实与冻结合同完全匹配时启用隔离代码候选；不自动应用源目录。",
+                "local_write",
+                json!({"type":"object","additionalProperties":false,"required":["id"],"properties":{"id":{"type":"string","minLength":1,"maxLength":160}}}),
+                CapabilityHandler::ScheduleAuthorizationEnable,
+            ),
+            registration(
+                "schedule.mission.authorization.revoke",
+                "撤销定时协作授权",
+                "停止此合同的自动运行，保留已有代码候选和证据；撤销不需要再次批准。",
+                "local_write",
+                json!({"type":"object","additionalProperties":false,"required":["id"],"properties":{"id":{"type":"string","minLength":1,"maxLength":160}}}),
+                CapabilityHandler::ScheduleAuthorizationRevoke,
             ),
             registration(
                 "workflow.preset.list",
@@ -3750,6 +3879,7 @@ impl CapabilityGateway {
             local_media_registration("media.image.generate", "生成图片（本机）", "使用本机配置的 OpenAI 兼容 AI 服务直接生图：图片保存到本机并返回文件路径，可选地内联返回图片；不依赖 AI 工作台，未连接时同样可用。", "local_write", crate::store::ai_selection::extend_schema(media_image_generate_local_schema()), CapabilityHandler::MediaImageGenerateLocal),
             local_media_registration("media.image.edit", "编辑图片（本机）", "用本机配置的图片模型按参考图改图（图生图）：参考图可以是工作区内的图片路径或上一轮生成结果的 media:<id>；结果落盘并登记 media_id，便于继续多轮修改。不依赖 AI 工作台。", "local_write", crate::store::ai_selection::extend_schema(media_image_edit_local_schema()), CapabilityHandler::MediaImageEditLocal),
             local_media_registration("media.video.generate", "生成视频（本机）", "用本机配置的生视频模型提交文生视频 / 图生视频任务（可选参考图，来源同改图）；视频为异步任务，立即返回 job_id，用 media.job.get / media.job.wait 查询、media.job.cancel 取消。不依赖 AI 工作台。", "local_write", crate::store::ai_selection::extend_schema(media_video_generate_local_schema()), CapabilityHandler::MediaVideoGenerateLocal),
+            local_media_registration("media.text.generate", "生成创作文字", "通过已配置的对话服务生成一次文字结果；不执行工具，不修改全局路由，截断或工具调用结果明确失败。", "local_action", crate::store::ai_selection::extend_schema(crate::workflow::text_schema()), CapabilityHandler::MediaTextGenerateLocal),
             local_media_registration("media.provider.catalog", "媒体 Provider 目录", "列出本机 AI 服务、媒体适配器、能力绑定、路由和默认服务；供领域插件按声明式能力依赖读取 Provider 元数据。", "read_only", media_provider_catalog_schema(), CapabilityHandler::MediaProviderCatalogLocal),
             local_media_registration("media.route.plan", "预检媒体服务选择", "按能力、服务与模型选择生成本地路由计划，可附带 payload 预检；不发起上游请求、不产生模型费用、不修改全局默认路由。", "read_only", media_route_plan_schema(), CapabilityHandler::MediaRoutePlanLocal),
             local_media_registration(
@@ -3801,6 +3931,20 @@ impl CapabilityGateway {
             registration_versioned("workspace.session.list", "1.1.0", "查询跨客户端会话", "按项目、子项目、全部或未归属范围分页列出本机历史会话。", "read_only", crate::session_service::capability_schema("list"), CapabilityHandler::WorkspaceSession("list")),
             registration_versioned("workspace.session.messages", "1.1.0", "读取会话消息页", "读取已校验范围内的会话正文；使用与快照绑定的可恢复游标。", "read_only", crate::session_service::capability_schema("messages"), CapabilityHandler::WorkspaceSession("messages")),
             registration_versioned("workspace.session.activity", "1.1.0", "查询会话活动素材", "按带时区的时间区间读取有限批次的活动和证据引用；缺时间不伪造，游标可跨进程恢复。", "read_only", crate::session_service::capability_schema("activity"), CapabilityHandler::WorkspaceSession("activity")),
+            registration_versioned("workspace.session.managed.create", "1.0.0", "创建受管会话", "在指定工作区使用 DeepSeek Harness、Codex 或 Claude Code 创建会话，并登记稳定的本机托管身份。", "local_write", crate::session_service::capability_schema("managed_create"), CapabilityHandler::WorkspaceSession("managed_create")),
+            registration_versioned("workspace.session.managed.get", "1.0.0", "读取受管会话", "按稳定托管 ID 读取本机保存的运行时和工作区绑定。", "read_only", crate::session_service::capability_schema("managed_get"), CapabilityHandler::WorkspaceSession("managed_get")),
+            registration_versioned("workspace.session.managed.settings", "1.0.0", "读取会话设置", "按需读取执行器报告的会话模型与新对话默认，不修改客户端配置。", "read_only", crate::session_service::capability_schema("managed_settings"), CapabilityHandler::WorkspaceSession("managed_settings")),
+            registration_versioned("workspace.session.managed.model.set", "1.0.0", "设置会话模型", "仅在空闲 DeepSeek Harness 会话中选择当前官方模型列表中的明确选项；不修改客户端默认、凭据或工作区权限。", "local_write", crate::session_service::capability_schema("managed_model_update"), CapabilityHandler::WorkspaceSession("managed_model_update")),
+            registration_versioned("workspace.session.managed.list", "1.0.0", "列出受管会话", "按项目、子项目或目录分页列出本机受管会话与安全消息标题。", "read_only", crate::session_service::capability_schema("managed_list"), CapabilityHandler::WorkspaceSession("managed_list")),
+            registration_versioned("workspace.session.managed.update", "1.0.0", "整理受管会话", "重命名、置顶、归档或恢复本机会话；保留原生绑定和消息历史。", "local_write", crate::session_service::capability_schema("managed_update"), CapabilityHandler::WorkspaceSession("managed_update")),
+            registration_versioned("workspace.session.managed.send", "1.0.0", "向受管会话发送消息", "按持久工作区与原生会话绑定投递消息；支持请求回执去重。", "network_write", crate::session_service::capability_schema("managed_send"), CapabilityHandler::WorkspaceSession("managed_send")),
+            registration_versioned("workspace.session.managed.steer", "1.0.0", "追加到当前轮次", "仅向明确匹配的当前 Codex 轮次追加文字；不新建轮次，不重放不确定的请求。", "network_write", crate::session_service::capability_schema("managed_steer"), CapabilityHandler::WorkspaceSession("managed_steer")),
+            registration_versioned("workspace.session.managed.snapshot", "1.0.0", "读取受管会话快照", "按持久绑定读取执行器的有限可见消息快照。", "read_only", crate::session_service::capability_schema("managed_snapshot"), CapabilityHandler::WorkspaceSession("managed_snapshot")),
+            registration_versioned("workspace.session.managed.interrupt", "1.0.0", "停止受管会话", "向该受管会话发送停止请求；回执不代表运行已经结束。", "network_write", crate::session_service::capability_schema("managed_interrupt"), CapabilityHandler::WorkspaceSession("managed_interrupt")),
+            registration_versioned("workspace.session.managed.events", "1.0.0", "读取受管会话事件", "分页读取本机已记录的会话观察事件；游标绑定会话，支持追加后继续读取。", "read_only", crate::session_service::capability_schema("managed_events"), CapabilityHandler::WorkspaceSession("managed_events")),
+            registration_versioned("workspace.session.managed.reconcile", "1.0.0", "补读受管会话事件", "被动读取执行器有限历史并补入本地安全事件记录；超出预算或历史异常时明确失败。", "local_write", crate::session_service::capability_schema("managed_reconcile"), CapabilityHandler::WorkspaceSession("managed_reconcile")),
+            registration_versioned("workspace.session.managed.request.get", "1.0.0", "读取会话请求状态", "查询本机保存的创建、发送或追加请求状态和接受回执。", "read_only", crate::session_service::capability_schema("managed_request_get"), CapabilityHandler::WorkspaceSession("managed_request_get")),
+            registration_versioned("workspace.session.managed.request.reconcile", "1.0.0", "核对会话请求", "核对已记录消息，或完成已确认创建的本地登记；不重新投递不确定的请求。", "local_write", crate::session_service::capability_schema("managed_request_reconcile"), CapabilityHandler::WorkspaceSession("managed_request_reconcile")),
             // 工作区登记表：10 条能力全部由内核实现，并作为内置插件
             // com.himind.workspace-registry 对外暴露。数据落 data/ 而不是
             // plugin-data/，因为后者不进备份包（见 app::backup 与 ADR 0002）。
@@ -4214,6 +4358,77 @@ impl CapabilityGateway {
         self.invoke_internal(context, capability_id, input, Some(execution))
     }
 
+    fn invoke_personal_channel_chat(
+        &self,
+        ledger: &crate::store::local_runs::LocalRunLedger,
+        context: &InvocationContext,
+        capability_id: &str,
+        chat: &crate::channels::chat_dispatch::AuthorizedChannelChat,
+    ) -> Result<Value, Box<dyn Error>> {
+        use crate::agent_core_contracts::{InteractionSource, LocalRunStatus};
+        let recorder = crate::agent_core_service::AgentCoreRunRecorder::with_ledger(ledger.clone());
+        let run_id = format!("run_{}", context.request_id);
+        let run = if let Some(run) = ledger.get_run(&run_id)? {
+            let interaction = ledger
+                .get_interaction(&run.interaction_id)?
+                .ok_or("CHANNEL_AUDIT_CONTEXT_MISSING")?;
+            if run.source != InteractionSource::Channel
+                || interaction.channel_origin()?.as_ref() != context.channel_origin.as_ref()
+                || interaction.principal.local_principal_id != context.principal
+                || !run
+                    .steps
+                    .first()
+                    .is_some_and(|step| step.capability_id == capability_id)
+            {
+                return Err("CHANNEL_AUDIT_CONTEXT_MISMATCH".into());
+            }
+            run
+        } else {
+            let agent_id = crate::api::client::load_agent_state(&self.options.state_path)
+                .map(|state| state.agent_id)
+                .unwrap_or_else(|_| "local-agent".into());
+            recorder.begin(&agent_id, context, capability_id)?
+        };
+        if run.status != LocalRunStatus::Running {
+            if run.status == LocalRunStatus::Succeeded {
+                let receipt = ledger
+                    .session_request(&context.request_id)?
+                    .filter(|receipt| receipt.operation == "send" && receipt.state == "accepted")
+                    .ok_or("CHANNEL_SEND_RECEIPT_UNAVAILABLE")?;
+                return Ok(receipt.payload);
+            }
+            return Err("CHANNEL_SEND_ALREADY_TERMINAL".into());
+        }
+        let result = crate::session_service::personal_chat::send(
+            ledger,
+            &chat.profile,
+            &context.request_id,
+            &chat.content,
+        );
+        match result {
+            Ok(value) => {
+                recorder
+                    .complete(run, &value)
+                    .map_err(|_| "CHANNEL_AUDIT_COMPLETION_FAILED")?;
+                Ok(value)
+            }
+            Err(error)
+                if matches!(
+                    error.as_str(),
+                    "PERSONAL_CHAT_RETRY_BUSY" | "DEEPSEEK_HARNESS_REQUEST_BUSY"
+                ) =>
+            {
+                Err("PERSONAL_CHAT_RETRY_BUSY".into())
+            }
+            Err(_) => {
+                recorder
+                    .fail(run, "CHANNEL_CHAT_SEND_FAILED")
+                    .map_err(|_| "CHANNEL_AUDIT_COMPLETION_FAILED")?;
+                Err("CHANNEL_CHAT_SEND_FAILED".into())
+            }
+        }
+    }
+
     fn invoke_internal(
         &self,
         context: &InvocationContext,
@@ -4221,6 +4436,36 @@ impl CapabilityGateway {
         input: Value,
         mut execution: Option<&mut CapabilityExecutionContext<'_>>,
     ) -> Result<Value, Box<dyn Error>> {
+        // Channel-origin calls are host-created, single-purpose chat dispatches.
+        // Do this before registry/policy lookup so they cannot reach plugin,
+        // workflow, arbitrary capabilities or another managed session.
+        if context.source == crate::capability::types::InvocationSource::Channel {
+            let origin = context
+                .channel_origin
+                .as_ref()
+                .ok_or("CHANNEL_ORIGIN_REQUIRED")?;
+            origin.validate().map_err(std::io::Error::other)?;
+            if origin.request_id != context.request_id
+                || context.transport != crate::capability::types::InvocationTransport::Internal
+                || capability_id.trim() != "workspace.session.managed.send"
+            {
+                return Err("CHANNEL_CAPABILITY_NOT_ALLOWED".into());
+            }
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)?
+                .as_secs()
+                .try_into()?;
+            let ledger = crate::store::local_runs::LocalRunLedger::open_default()?;
+            let chat = crate::channels::chat_dispatch::authorize(&ledger, context, &input, now)?;
+            return self.invoke_personal_channel_chat(
+                &ledger,
+                context,
+                capability_id.trim(),
+                &chat,
+            );
+        } else if context.channel_origin.is_some() {
+            return Err("CHANNEL_ORIGIN_SOURCE_MISMATCH".into());
+        }
         // 工作台媒体能力已从 `media.*` 迁移到 `workbench.media.*`；旧 ID 只在调用
         // 侧解析，不再进入能力目录，避免把废弃命名继续当成公开契约。
         let original_capability_id = capability_id.trim();
@@ -4397,7 +4642,21 @@ impl CapabilityGateway {
         );
         let audit_risk_level =
             policy::effective_risk_level(capability_id, &registration.descriptor.risk_level);
-        let agent_core_recording = if context.record_agent_core_run
+        let agent_core_recording = if context.source
+            == crate::capability::types::InvocationSource::Channel
+        {
+            if !context.record_agent_core_run
+                || !should_record_agent_core_run(capability_id, audit_risk_level, context.source)
+            {
+                return Err("CHANNEL_AUDIT_REQUIRED".into());
+            }
+            let recorder = crate::agent_core_service::AgentCoreRunRecorder::open_default()?;
+            let agent_id = crate::api::client::load_agent_state(&self.options.state_path)
+                .map(|state| state.agent_id)
+                .unwrap_or_else(|_| "local-agent".to_string());
+            let run = recorder.begin(&agent_id, context, capability_id)?;
+            Some((recorder, run))
+        } else if context.record_agent_core_run
             && should_record_agent_core_run(capability_id, audit_risk_level, context.source)
         {
             match crate::agent_core_service::AgentCoreRunRecorder::open_default() {
@@ -4843,6 +5102,45 @@ impl CapabilityGateway {
             CapabilityHandler::ScheduleSet => {
                 crate::scheduler::set(&input, crate::scheduler::now_epoch())
             }
+            CapabilityHandler::ScheduleOccurrences => {
+                let id = input["id"]
+                    .as_str()
+                    .ok_or("schedule.occurrences requires id")?;
+                crate::scheduler::mission_occurrences(id, input["before"].as_i64())
+            }
+            CapabilityHandler::ScheduleTrigger => {
+                let id = input["id"].as_str().ok_or("schedule.trigger requires id")?;
+                let request_id = input["request_id"]
+                    .as_str()
+                    .ok_or("schedule.trigger requires request_id")?;
+                crate::scheduler::trigger_mission(id, request_id, crate::scheduler::now_epoch())
+            }
+            CapabilityHandler::ScheduleAuthorizationRequest => {
+                crate::scheduler::authorization::request(
+                    &input,
+                    crate::scheduler::now_epoch().max(0) as u64,
+                )
+            }
+            CapabilityHandler::ScheduleAuthorizationGet => {
+                let now = crate::scheduler::now_epoch().max(0) as u64;
+                if let Some(id) = input["id"].as_str() {
+                    crate::scheduler::authorization::get(id, now)
+                } else {
+                    crate::scheduler::authorization::latest(
+                        input["schedule_id"].as_str().ok_or("需要计划 ID")?,
+                        now,
+                    )
+                }
+            }
+            CapabilityHandler::ScheduleAuthorizationEnable => {
+                crate::scheduler::authorization::enable(
+                    input["id"].as_str().ok_or("需要授权 ID")?,
+                    crate::scheduler::now_epoch().max(0) as u64,
+                )
+            }
+            CapabilityHandler::ScheduleAuthorizationRevoke => {
+                crate::scheduler::authorization::revoke(input["id"].as_str().ok_or("需要授权 ID")?)
+            }
             CapabilityHandler::ScheduleDelete => {
                 let id = input
                     .get("id")
@@ -5056,6 +5354,15 @@ impl CapabilityGateway {
             CapabilityHandler::CapabilityCatalogDescribe => {
                 Ok(self.describe_capability(context, &input)?)
             }
+            CapabilityHandler::HelpSearch => {
+                crate::help::search(&self.list_capabilities(context)?, &input)
+            }
+            CapabilityHandler::HelpGet => {
+                crate::help::get(&self.list_capabilities(context)?, &input)
+            }
+            CapabilityHandler::HelpRender => {
+                crate::help::render(&self.list_capabilities(context)?, &input)
+            }
             CapabilityHandler::MarketSearch => {
                 let agent_id = self.paired_agent_id();
                 Ok(crate::app::market::search(
@@ -5079,6 +5386,18 @@ impl CapabilityGateway {
                 )?)
             }
             CapabilityHandler::WorkspaceSession(operation) => {
+                if operation == "managed_send"
+                    && input.get("file_grant_id").is_some()
+                    && context.source != crate::capability::types::InvocationSource::Tauri
+                {
+                    return Err("CLAUDE_FILE_DESKTOP_REQUIRED".into());
+                }
+                if operation == "managed_send"
+                    && input.get("image_grant_id").is_some()
+                    && context.source != crate::capability::types::InvocationSource::Tauri
+                {
+                    return Err("CODEX_IMAGE_DESKTOP_REQUIRED".into());
+                }
                 crate::session_service::invoke(operation, &input)
             }
             // ---- 工作区登记表 ----
@@ -5219,6 +5538,7 @@ impl CapabilityGateway {
                 crate::app::ai_provider_import::status(&self.options),
             )?),
             CapabilityHandler::AIClientImport => {
+                let revision = input["expected_revision"].as_str().map(str::to_owned);
                 let request: crate::app::ai_provider_import::AIProviderImportRequest =
                     serde_json::from_value(input)?;
                 // managed 服务源凭据来自 Dashboard，需绑定 Dashboard 用户；
@@ -5228,6 +5548,19 @@ impl CapabilityGateway {
                 } else {
                     self.dashboard_user_id(context).unwrap_or_default()
                 };
+                if let Some(revision) = revision.as_deref() {
+                    if request.target != crate::runtime::acp::deepseek_harness::TARGET {
+                        return Err("此目标不支持登记预览修订号".into());
+                    }
+                    return Ok(serde_json::to_value(
+                        crate::app::ai_provider_import::deepseek_harness::import_from_preview(
+                            &self.options,
+                            &user_id,
+                            &request,
+                            Some(revision),
+                        )?,
+                    )?);
+                }
                 let matrix = crate::app::ai_compatibility::CapabilityMatrixV1::builtin();
                 let default_gateway = matrix
                     .client(request.target.as_str())
@@ -5245,8 +5578,20 @@ impl CapabilityGateway {
                 Ok(serde_json::to_value(result)?)
             }
             CapabilityHandler::AIClientRemove => {
+                let revision = input["expected_revision"].as_str().map(str::to_owned);
                 let request: crate::app::ai_provider_import::AIProviderImportRequest =
                     serde_json::from_value(input)?;
+                if let Some(revision) = revision.as_deref() {
+                    if request.target != crate::runtime::acp::deepseek_harness::TARGET {
+                        return Err("此目标不支持登记预览修订号".into());
+                    }
+                    return Ok(serde_json::to_value(
+                        crate::app::ai_provider_import::deepseek_harness::cancel_registration(
+                            &self.options,
+                            Some(revision),
+                        )?,
+                    )?);
+                }
                 Ok(serde_json::to_value(
                     crate::app::ai_provider_import::cancel(&self.options, &request.target)?,
                 )?)
@@ -6130,6 +6475,12 @@ impl CapabilityGateway {
                     &input,
                 )
             }
+            CapabilityHandler::MediaTextGenerateLocal => {
+                crate::app::ai_capability_bus::execute_media(
+                    crate::store::ai_services::CAP_CHAT,
+                    &input,
+                )
+            }
             CapabilityHandler::MediaAIDescribe => crate::app::vision_describe::describe(&input),
             CapabilityHandler::MediaImageRead => crate::app::vision_describe::read_image(&input),
             CapabilityHandler::MediaAITagBatchStart => crate::app::vision_batch::start(&input),
@@ -6302,6 +6653,10 @@ impl CapabilityGateway {
                 Ok(value) => recorder.complete(run, value),
                 Err(error) => recorder.fail(run, &error.to_string()),
             };
+            if context.source == crate::capability::types::InvocationSource::Channel {
+                recording_result.map_err(|_| "CHANNEL_AUDIT_COMPLETION_FAILED")?;
+                return result;
+            }
             if let Err(error) = recording_result {
                 eprintln!("local run completion failed for {capability_id}: {error}");
             }
@@ -7419,6 +7774,9 @@ impl CapabilityGateway {
                     parent_context.request_id, parent_capability, child_capability
                 );
                 child_context.record_agent_core_run = false;
+                if parent_context.source == crate::capability::types::InvocationSource::Channel {
+                    return Err("CHANNEL_PLUGIN_DELEGATION_NOT_ALLOWED".to_string());
+                }
                 child_context.capability_chain = parent_context.capability_chain.clone();
                 child_context
                     .capability_chain
@@ -10453,6 +10811,31 @@ mod tests {
     use crate::capability::types::{InvocationSource, InvocationTransport};
 
     #[test]
+    fn schedule_authorization_actual_browser_request_matches_gateway_schema() {
+        let gateway = CapabilityGateway::new(
+            Options::from_env(),
+            Arc::new(Mutex::new(LocalWorkerStatus::default())),
+        );
+        let registry = gateway.build_registry_scoped(false).unwrap();
+        let schema = &registry
+            .get("schedule.mission.authorization.request")
+            .unwrap()
+            .descriptor
+            .input_schema;
+        let input = match std::env::var_os("HIMIND_SCHEDULE_BROWSER_REQUEST") {
+            Some(path) => serde_json::from_slice::<Value>(&std::fs::read(path).unwrap()).unwrap(),
+            None => json!({"schedule_id":"browser-plan","template_mission_id":"confirmed-template",
+                "read_paths":["."],"write_paths":["frontend/src"],"max_tasks":4,
+                "budget":{"max_rounds":8,"max_minutes":30,"max_repair_attempts":0,"max_total_tokens":null},
+                "expires_at":1900000000,"max_occurrences":2}),
+        };
+        validate_capability_input_schema(schema, &input).unwrap();
+        let mut old_payload = input;
+        old_payload["budget"]["max_cost"] = Value::Null;
+        assert!(validate_capability_input_schema(schema, &old_payload).is_err());
+    }
+
+    #[test]
     fn extension_library_capabilities_are_local_and_use_host_approval() {
         let gateway = CapabilityGateway::new(
             Options::from_env(),
@@ -10596,26 +10979,64 @@ mod tests {
     }
 
     #[test]
-    fn workspace_session_capabilities_are_read_only_and_have_strict_schemas() {
+    fn workspace_session_capabilities_have_strict_schemas_and_scoped_risk() {
         let gateway = CapabilityGateway::new(
             Options::from_env(),
             Arc::new(Mutex::new(LocalWorkerStatus::default())),
         );
         let registry = gateway.build_registry_scoped(false).unwrap();
-        for operation in ["sources", "list", "messages", "activity"] {
+        for operation in [
+            "sources",
+            "list",
+            "messages",
+            "activity",
+            "managed.create",
+            "managed.get",
+            "managed.list",
+            "managed.send",
+            "managed.steer",
+            "managed.snapshot",
+            "managed.interrupt",
+            "managed.events",
+            "managed.reconcile",
+            "managed.request.get",
+            "managed.request.reconcile",
+        ] {
             let id = format!("workspace.session.{operation}");
             let item = registry.get(&id).unwrap();
             assert!(matches!(
                 item.handler,
                 CapabilityHandler::WorkspaceSession(_)
             ));
-            assert_eq!(item.descriptor.risk_level, "read_only");
+            let expected_risk = match operation {
+                "managed.create" | "managed.reconcile" | "managed.request.reconcile" => {
+                    "local_write"
+                }
+                "managed.send" | "managed.steer" | "managed.interrupt" => "network_write",
+                _ => "read_only",
+            };
+            assert_eq!(item.descriptor.risk_level, expected_risk);
             let valid = match operation {
                 "messages" => {
                     json!({"scope":"unassigned","session_id":"codex:synthetic","limit":1})
                 }
                 "activity" => {
                     json!({"scope":"all","from":"2026-11-16T00:00:00-07:00","to":"2026-11-17T00:00:00-07:00"})
+                }
+                "managed.create" => json!({"workspace_root":"C:/work/demo"}),
+                "managed.request.get" | "managed.request.reconcile" => {
+                    json!({"request_id":"fixture-request-01"})
+                }
+                "managed.get" | "managed.snapshot" | "managed.interrupt" | "managed.events"
+                | "managed.reconcile" => {
+                    json!({"session_id":"managed:00000000-0000-4000-8000-000000000000"})
+                }
+                "managed.list" => json!({"limit":20,"cursor":"0"}),
+                "managed.send" => {
+                    json!({"session_id":"managed:00000000-0000-4000-8000-000000000000","content":"continue"})
+                }
+                "managed.steer" => {
+                    json!({"session_id":"managed:00000000-0000-4000-8000-000000000000","content":"continue","request_id":"fixture-steer-request","expected_turn_id":"fixture-turn"})
                 }
                 _ => json!({"scope":"project","project_id":"synthetic","include_children":true}),
             };
@@ -10625,11 +11046,37 @@ mod tests {
             assert!(
                 validate_capability_input_schema(&item.descriptor.input_schema, &invalid).is_err()
             );
-            invalid = valid.clone();
-            invalid["limit"] = json!(201);
-            assert!(
-                validate_capability_input_schema(&item.descriptor.input_schema, &invalid).is_err()
-            );
+            if operation == "managed.steer" {
+                for key in ["expected_turn_id", "request_id"] {
+                    let mut missing = valid.clone();
+                    missing.as_object_mut().unwrap().remove(key);
+                    assert!(validate_capability_input_schema(
+                        &item.descriptor.input_schema,
+                        &missing
+                    )
+                    .is_err());
+                }
+                for key in ["execution_access", "file_grant_id", "image_grant_id"] {
+                    let mut expanded = valid.clone();
+                    expanded[key] = json!("not-allowed");
+                    assert!(validate_capability_input_schema(
+                        &item.descriptor.input_schema,
+                        &expanded
+                    )
+                    .is_err());
+                }
+            }
+            if matches!(
+                operation,
+                "sources" | "list" | "messages" | "activity" | "managed.list" | "managed.events"
+            ) {
+                invalid = valid.clone();
+                invalid["limit"] = json!(201);
+                assert!(
+                    validate_capability_input_schema(&item.descriptor.input_schema, &invalid)
+                        .is_err()
+                );
+            }
         }
         assert!(crate::session_service::invoke(
             "activity",
@@ -12014,7 +12461,8 @@ mod tests {
                             "type": "boolean",
                             "default": false,
                             "description": "目标客户端已注册其它 AI 服务时，先撤销旧注册再写入当前服务"
-                        }
+                        },
+                        "expected_revision": { "type": "string", "pattern": "^[a-f0-9]{64}$", "description": "Harness 如提供此预览修订号，来源变化后会拒绝写入。" }
                     },
                     "required": ["target"],
                     "additionalProperties": false
@@ -12026,7 +12474,8 @@ mod tests {
                 json!({
                     "type": "object",
                     "properties": {
-                        "target": { "type": "string", "enum": target_enum() }
+                        "target": { "type": "string", "enum": target_enum() },
+                        "expected_revision": { "type": "string", "pattern": "^[a-f0-9]{64}$", "description": "Harness 如提供此预览修订号，来源变化后会拒绝移除。" }
                     },
                     "required": ["target"],
                     "additionalProperties": false

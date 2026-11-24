@@ -215,29 +215,6 @@ pub(crate) fn start_background_services(
                 reconcile_vscode_import(&reconcile_options);
                 std::thread::sleep(std::time::Duration::from_secs(60));
             });
-        // 已登录且 DSH 会话已启动时，周期对账 Dashboard 分发的 AI 服务：
-        // 模型目录变更 live 更新；凭据/路由变更自动重启 DSH 会话使用新环境。
-        // 会话未启动属预期（用户尚未打开 HiMind AI），静默跳过，不刷错误日志。
-        let sync_options = options.clone();
-        let _ = thread::Builder::new()
-            .name("himind-builtin-ai-sync-loop".to_string())
-            .spawn(move || loop {
-                std::thread::sleep(std::time::Duration::from_secs(120));
-                match crate::app::ui::sync_builtin_ai_models(&sync_options) {
-                    Ok(result) => {
-                        if result.status == "restarted" {
-                            eprintln!(
-                                "builtin AI model sync restarted DSH session with new credential"
-                            );
-                        }
-                    }
-                    Err(error) => {
-                        if !error.contains("尚未启动") {
-                            eprintln!("builtin AI model sync failed: {error}");
-                        }
-                    }
-                }
-            });
     }
     let listener = match TcpListener::bind(("127.0.0.1", options.local_port)) {
         Ok(listener) => listener,
@@ -255,9 +232,7 @@ pub(crate) fn start_background_services(
     }
     crate::app::media_stream::set_local_port(options.local_port);
 
-    // GitHub extension sources and DSH presets are local Agent concerns. Run
-    // this loop for both modes so a connected Dashboard Worker outage cannot
-    // block local extension refresh or preset installation.
+    // Refresh local extension sources independently of Dashboard availability.
     let source_reconcile_options = options.clone();
     let _ = thread::Builder::new()
         .name("himind-extension-source-reconcile-loop".to_string())
@@ -372,9 +347,7 @@ pub(crate) fn start_background_services(
         thread::sleep(Duration::from_secs(60));
         let (delivered, dropped) = crate::notification_channels::retry_due();
         if delivered > 0 || dropped > 0 {
-            eprintln!(
-                "notification retry: delivered={delivered} dropped={dropped}"
-            );
+            eprintln!("notification retry: delivered={delivered} dropped={dropped}");
         }
     });
 

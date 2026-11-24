@@ -6,7 +6,7 @@ use std::collections::HashSet;
 use std::error::Error;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 use tauri::{AppHandle, Emitter, Manager, State, WebviewWindow};
@@ -204,83 +204,6 @@ pub(crate) fn submit_expert_draft(
         .map_err(|error| error.to_string())
 }
 
-#[derive(Clone, serde::Serialize)]
-pub(crate) struct BuiltinAIRuntimeInstallationStatus {
-    pub state: String,
-    pub operation: String,
-    pub stage: String,
-    pub progress_percent: u8,
-    pub message: String,
-    pub error: String,
-    pub runtime: crate::runtime::builtin::BuiltinAIRuntimeStatus,
-    pub update_available: bool,
-    pub available_version: String,
-    pub release_notes: String,
-    pub mandatory_update: bool,
-}
-
-static BUILTIN_AI_RUNTIME_INSTALLATION: OnceLock<Mutex<BuiltinAIRuntimeInstallationStatus>> =
-    OnceLock::new();
-
-fn builtin_ai_runtime_installation() -> &'static Mutex<BuiltinAIRuntimeInstallationStatus> {
-    BUILTIN_AI_RUNTIME_INSTALLATION.get_or_init(|| {
-        let runtime = crate::runtime::builtin::status();
-        let ready = runtime.compatible;
-        Mutex::new(BuiltinAIRuntimeInstallationStatus {
-            state: if ready { "ready" } else { "idle" }.to_string(),
-            operation: "none".to_string(),
-            stage: if ready { "ready" } else { "idle" }.to_string(),
-            progress_percent: if ready { 100 } else { 0 },
-            message: if ready {
-                "HiMind AI 运行时已就绪".to_string()
-            } else {
-                "尚未安装 HiMind AI 运行时".to_string()
-            },
-            error: String::new(),
-            runtime,
-            update_available: false,
-            available_version: String::new(),
-            release_notes: String::new(),
-            mandatory_update: false,
-        })
-    })
-}
-
-fn builtin_ai_runtime_installation_snapshot() -> BuiltinAIRuntimeInstallationStatus {
-    builtin_ai_runtime_installation()
-        .lock()
-        .map(|status| status.clone())
-        .unwrap_or_else(|_| BuiltinAIRuntimeInstallationStatus {
-            state: "failed".to_string(),
-            operation: "none".to_string(),
-            stage: "failed".to_string(),
-            progress_percent: 0,
-            message: "无法读取 HiMind AI 运行时安装状态".to_string(),
-            error: "运行时安装状态不可用".to_string(),
-            runtime: crate::runtime::builtin::status(),
-            update_available: false,
-            available_version: String::new(),
-            release_notes: String::new(),
-            mandatory_update: false,
-        })
-}
-
-fn update_builtin_ai_runtime_installation(
-    operation: &str,
-    stage: &str,
-    progress_percent: u8,
-    message: &str,
-) {
-    if let Ok(mut status) = builtin_ai_runtime_installation().lock() {
-        status.state = "working".to_string();
-        status.operation = operation.to_string();
-        status.stage = stage.to_string();
-        status.progress_percent = progress_percent.min(100);
-        status.message = message.to_string();
-        status.error.clear();
-    }
-}
-
 fn dashboard_agent_user_client(
     state: &AgentState,
     required_scope: &str,
@@ -389,7 +312,6 @@ pub(crate) fn start_dashboard_authorization(
         state
             .options
             .set_mode(crate::app::runtime_mode::AgentMode::Connected);
-        crate::app::ui::stop_builtin_ai_process();
         state
             .approval_manager
             .add_log("info", "已启用 AI 工作台对接，等待账号授权");
@@ -463,7 +385,6 @@ pub(crate) async fn revoke_dashboard_authorization(
     state
         .options
         .set_mode(crate::app::runtime_mode::AgentMode::Independent);
-    crate::app::ui::stop_builtin_ai_process();
     let _ = crate::app::identity::cancel_authorization(&state.dashboard_authorization);
 
     let mut local_cleared = true;
@@ -601,9 +522,6 @@ pub(crate) async fn save_workspace_instruction_selection(
     let workspace = crate::extension_workspace::validate_authoring_root(workspace_root.trim())?;
     let result = crate::instruction_pack::save_workspace_selection(&workspace, selected)
         .map_err(|error| error.to_string())?;
-    // Instruction context is immutable for a running DSH process. Stop only
-    // this workspace so other open workspaces keep their sessions untouched.
-    crate::app::ui::stop_builtin_ai_session(&workspace);
     state.approval_manager.add_log(
         "info",
         &format!(
@@ -886,17 +804,12 @@ pub(crate) fn set_agent_mode(
     state: State<'_, AgentState>,
     mode: String,
 ) -> Result<AgentModeSettings, String> {
-    let previous = state.options.mode();
     let mode = crate::app::runtime_mode::AgentMode::parse(&mode)
         .ok_or_else(|| "AI 工作台开关只能是 connected 或 independent".to_string())?;
     crate::app::runtime_mode::save(&state.state_path, mode).map_err(|error| error.to_string())?;
     // 立即作用于运行时：Worker、投影与能力可见性都读同一个共享状态，
     // 因此不需要重启 Agent。
     state.options.set_mode(mode);
-    if previous != mode {
-        // 切换对接状态时收掉按旧策略启动的会话，避免它继续沿用旧的身份。
-        crate::app::ui::stop_builtin_ai_process();
-    }
     state.approval_manager.add_log(
         "info",
         if mode.dashboard_enabled() {
@@ -1260,279 +1173,6 @@ pub(crate) async fn get_builtin_ai_runtime_status(
 }
 
 #[tauri::command]
-pub(crate) fn pick_runtime_manifest() -> Result<serde_json::Value, String> {
-    let path = rfd::FileDialog::new()
-        .set_title("选择 Runtime 发布清单")
-        .add_filter("Runtime Release Manifest", &["json"])
-        .pick_file()
-        .map(|value| value.to_string_lossy().to_string());
-    Ok(json!({ "path": path }))
-}
-
-#[tauri::command]
-pub(crate) async fn get_builtin_ai_runtime_installation_status(
-    _state: State<'_, AgentState>,
-) -> Result<BuiltinAIRuntimeInstallationStatus, String> {
-    let installation = builtin_ai_runtime_installation();
-    let mut status = installation
-        .lock()
-        .map_err(|_| "HiMind AI 运行时安装状态不可用".to_string())?;
-    if status.state != "working" && status.state != "failed" {
-        status.runtime = crate::runtime::builtin::status();
-        if status.runtime.compatible {
-            status.state = "ready".to_string();
-            status.operation = "none".to_string();
-            status.stage = "ready".to_string();
-            status.progress_percent = 100;
-            status.message = "HiMind AI 运行时已就绪".to_string();
-            status.error.clear();
-        } else {
-            status.state = "idle".to_string();
-            status.operation = "none".to_string();
-            status.stage = "idle".to_string();
-            status.progress_percent = 0;
-            status.message = "尚未安装 HiMind AI 运行时".to_string();
-        }
-    }
-    Ok(status.clone())
-}
-
-#[tauri::command]
-pub(crate) async fn start_builtin_ai_runtime_install(
-    state: State<'_, AgentState>,
-    operation: Option<String>,
-    manifest_path: Option<String>,
-) -> Result<BuiltinAIRuntimeInstallationStatus, String> {
-    let operation = operation
-        .unwrap_or_else(|| "install".to_string())
-        .trim()
-        .to_ascii_lowercase();
-    if !matches!(
-        operation.as_str(),
-        "install" | "update" | "repair" | "local" | "uninstall"
-    ) {
-        return Err("不支持的 HiMind AI 运行时操作".to_string());
-    }
-    let local_manifest_guard = if operation == "local" {
-        let manifest_path = manifest_path
-            .as_deref()
-            .filter(|value| !value.trim().is_empty())
-            .ok_or("本地安装需要选择 Runtime 发布清单")?;
-        Some(
-            crate::runtime::distribution::use_local_manifest_scoped(manifest_path)
-                .map_err(|error| error.to_string())?,
-        )
-    } else if manifest_path.is_some() {
-        return Err("只有本地安装可以指定 Runtime 发布清单".to_string());
-    } else {
-        None
-    };
-    let installation = builtin_ai_runtime_installation();
-    {
-        let mut current = installation
-            .lock()
-            .map_err(|_| "HiMind AI 运行时安装状态不可用".to_string())?;
-        if current.state == "working" {
-            return Ok(current.clone());
-        }
-        current.runtime = crate::runtime::builtin::status();
-        if operation == "install" && current.runtime.compatible {
-            current.state = "ready".to_string();
-            current.operation = "none".to_string();
-            current.stage = "ready".to_string();
-            current.progress_percent = 100;
-            current.message = "HiMind AI 运行时已就绪".to_string();
-            current.error.clear();
-            return Ok(current.clone());
-        }
-        if operation == "update" && !current.runtime.compatible {
-            return Err("HiMind AI 运行时尚未安装，请先安装运行时".to_string());
-        }
-        current.state = "working".to_string();
-        current.operation = operation.clone();
-        current.stage = if operation == "uninstall" {
-            "uninstalling".to_string()
-        } else {
-            "resolving".to_string()
-        };
-        current.progress_percent = if operation == "uninstall" { 10 } else { 5 };
-        current.message = match operation.as_str() {
-            "update" => "正在检查 HiMind AI 运行时更新".to_string(),
-            "repair" => "正在准备修复 HiMind AI 运行时".to_string(),
-            "local" => "正在读取本地 Runtime 发布清单".to_string(),
-            "uninstall" => "正在准备卸载 HiMind AI 运行时".to_string(),
-            _ => "正在检查可用的 HiMind AI 运行时".to_string(),
-        };
-        current.error.clear();
-        current.update_available = false;
-        current.available_version.clear();
-        current.release_notes.clear();
-        current.mandatory_update = false;
-    }
-
-    crate::app::ui::stop_builtin_ai_process();
-    let options = state.options.clone();
-    let client_instance_id = local_worker_snapshot(&state.worker_status)
-        .get("dashboard_agent_id")
-        .and_then(|value| value.as_str())
-        .filter(|value| !value.trim().is_empty())
-        .map(str::to_string)
-        .unwrap_or_else(|| format!("himind-agent-{}", crate::store::paths::profile_name()));
-    let logs = Arc::clone(&state.approval_manager);
-    let operation_for_thread = operation.clone();
-    thread::spawn(move || {
-        let _local_manifest_guard = local_manifest_guard;
-        let mut report_progress = |stage: &str, progress_percent: u8, message: &str| {
-            update_builtin_ai_runtime_installation(
-                &operation_for_thread,
-                stage,
-                progress_percent,
-                message,
-            );
-        };
-        let result = match operation_for_thread.as_str() {
-            "update" => crate::runtime::builtin::update_with_progress(
-                &options,
-                &client_instance_id,
-                &mut report_progress,
-            ),
-            "uninstall" => crate::runtime::builtin::uninstall_with_progress(&mut report_progress),
-            _ => crate::runtime::builtin::install_with_progress(
-                &options,
-                &client_instance_id,
-                &mut report_progress,
-            ),
-        };
-        if let Ok(mut current) = builtin_ai_runtime_installation().lock() {
-            match result {
-                Ok(runtime) => {
-                    current.state = if operation_for_thread == "uninstall" {
-                        "idle".to_string()
-                    } else {
-                        "ready".to_string()
-                    };
-                    current.operation = operation_for_thread.clone();
-                    current.stage = if operation_for_thread == "uninstall" {
-                        "idle".to_string()
-                    } else {
-                        "ready".to_string()
-                    };
-                    current.progress_percent = if operation_for_thread == "uninstall" {
-                        0
-                    } else {
-                        100
-                    };
-                    current.message = match operation_for_thread.as_str() {
-                        "update" => "HiMind AI 运行时已更新".to_string(),
-                        "repair" => "HiMind AI 运行时已修复".to_string(),
-                        "local" => "HiMind AI 运行时本地安装完成".to_string(),
-                        "uninstall" => "HiMind AI 运行时已卸载".to_string(),
-                        _ => "HiMind AI 运行时已就绪".to_string(),
-                    };
-                    current.error.clear();
-                    current.runtime = runtime;
-                    current.update_available = false;
-                    current.available_version.clear();
-                    current.release_notes.clear();
-                    current.mandatory_update = false;
-                    logs.add_log("info", &current.message);
-                }
-                Err(error) => {
-                    current.state = "failed".to_string();
-                    current.operation = operation_for_thread.clone();
-                    current.stage = "failed".to_string();
-                    current.message = format!(
-                        "HiMind AI 运行时{}失败",
-                        runtime_operation_label(&operation_for_thread)
-                    );
-                    current.error = error.clone();
-                    current.runtime = crate::runtime::builtin::status();
-                    logs.add_log("error", &format!("{}: {error}", current.message));
-                }
-            }
-        }
-    });
-    Ok(builtin_ai_runtime_installation_snapshot())
-}
-
-fn runtime_operation_label(operation: &str) -> &'static str {
-    match operation {
-        "update" => "更新",
-        "repair" => "修复",
-        "local" => "本地安装",
-        "uninstall" => "卸载",
-        _ => "安装",
-    }
-}
-
-#[tauri::command]
-pub(crate) async fn check_builtin_ai_runtime_update(
-    state: State<'_, AgentState>,
-) -> Result<BuiltinAIRuntimeInstallationStatus, String> {
-    let current = builtin_ai_runtime_installation_snapshot();
-    if current.state == "working" {
-        return Ok(current);
-    }
-    if !current.runtime.compatible {
-        return Err("HiMind AI 运行时尚未安装".to_string());
-    }
-    let options = state.options.clone();
-    let client_instance_id = local_worker_snapshot(&state.worker_status)
-        .get("dashboard_agent_id")
-        .and_then(|value| value.as_str())
-        .filter(|value| !value.trim().is_empty())
-        .map(str::to_string)
-        .unwrap_or_else(|| format!("himind-agent-{}", crate::store::paths::profile_name()));
-    let update = tauri::async_runtime::spawn_blocking(move || {
-        crate::runtime::builtin::check_update(&options, &client_instance_id)
-    })
-    .await
-    .map_err(|error| error.to_string())??;
-    let mut status = builtin_ai_runtime_installation()
-        .lock()
-        .map_err(|_| "HiMind AI 运行时安装状态不可用".to_string())?;
-    status.runtime = crate::runtime::builtin::status();
-    status.state = "ready".to_string();
-    status.operation = "none".to_string();
-    status.stage = "ready".to_string();
-    status.progress_percent = 100;
-    status.update_available = update.update_available;
-    status.available_version = update.available_version;
-    status.release_notes = update.release_notes;
-    status.mandatory_update = update.mandatory;
-    status.message = if status.update_available {
-        format!("有新的 HiMind AI 运行时版本 v{}", status.available_version)
-    } else {
-        "HiMind AI 运行时已是最新版本".to_string()
-    };
-    status.error.clear();
-    Ok(status.clone())
-}
-
-#[tauri::command]
-pub(crate) async fn install_builtin_ai_runtime(
-    state: State<'_, AgentState>,
-) -> Result<crate::runtime::builtin::BuiltinAIRuntimeStatus, String> {
-    let options = state.options.clone();
-    let client_instance_id = local_worker_snapshot(&state.worker_status)
-        .get("dashboard_agent_id")
-        .and_then(|value| value.as_str())
-        .filter(|value| !value.trim().is_empty())
-        .map(str::to_string)
-        .unwrap_or_else(|| format!("himind-agent-{}", crate::store::paths::profile_name()));
-    let result = tauri::async_runtime::spawn_blocking(move || {
-        crate::runtime::builtin::install(&options, &client_instance_id)
-    })
-    .await
-    .map_err(|error| error.to_string())?
-    .map_err(|error| error.to_string())?;
-    state
-        .approval_manager
-        .add_log("info", "HiMind AI 运行时已完成安装或修复");
-    Ok(result)
-}
-
-#[tauri::command]
 pub(crate) fn set_approval_rule(
     state: State<'_, AgentState>,
     request_type: String,
@@ -1607,95 +1247,26 @@ pub(crate) async fn start_builtin_ai_session(
     project_id: Option<String>,
     workspace_root: Option<String>,
 ) -> Result<String, String> {
-    if !crate::runtime::builtin::status().compatible {
-        return Err("HiMind AI 运行时尚未安装，请先安装 HiMind AI 运行时".to_string());
-    }
-    if project_id.is_some() && workspace_root.is_some() {
-        return Err("不能同时指定扩展项目和扩展工作区目录".to_string());
-    }
-    let project = project_id
-        .as_deref()
-        .map(crate::extension_projects::get)
-        .transpose()
-        .map_err(|error| error.to_string())?;
-    if project
-        .as_ref()
-        .is_some_and(|item| !item.workspace_available)
-    {
-        return Err("扩展项目目录当前不可用".to_string());
-    }
-    // 工作区按目录寻址：调用方说得出目录就用它，不再读「当前工作区」这个全局
-    // 单值 —— 那正是并发场景下 A 会话把 B 会话的目录传下去的原因。
-    let requested_root = workspace_root
-        .as_deref()
-        .map(str::trim)
-        .filter(|value| !value.is_empty());
-    let workspace = if let Some(root) = requested_root {
-        Some(crate::extension_workspace::validate_authoring_root(root)?)
-    } else {
-        project
-            .as_ref()
-            .map(|item| PathBuf::from(&item.workspace_path))
-    };
-    let project_name = project.as_ref().map(|item| item.name.clone());
-    let options = state.options.clone();
-    let logs = Arc::clone(&state.approval_manager);
-    let log_workspace = workspace.clone();
-    let result = tauri::async_runtime::spawn_blocking(move || {
-        crate::app::ui::start_builtin_ai_session(&options, workspace.as_deref())
-    })
-    .await
-    .map_err(|error| error.to_string())?;
-    match result {
-        Ok(session_url) => {
-            logs.add_log(
-                "info",
-                &project_name
-                    .map(|name| format!("HiMind AI 已进入扩展项目: {name}"))
-                    .unwrap_or_else(|| match log_workspace.as_deref() {
-                        Some(root) => format!(
-                            "HiMind AI 已进入扩展工作区: {}",
-                            crate::extension_workspace::display_path(root)
-                        ),
-                        None => "HiMind AI 会话已启动".to_string(),
-                    }),
-            );
-            if let Some(notice) = log_workspace
-                .as_deref()
-                .and_then(|root| crate::app::ui::current_builtin_ai_notice(Some(root)))
-            {
-                logs.add_log("warn", &notice);
-            }
-            Ok(session_url)
-        }
-        Err(error) => {
-            logs.add_log("error", &format!("HiMind AI 会话启动失败: {error}"));
-            Err(present_builtin_ai_start_error(&error))
-        }
-    }
+    // Keep the legacy IPC arguments for callers from older frontends.
+    let _ = (state, project_id, workspace_root);
+    Err(crate::runtime::deepseek_harness::RETIRED.into())
 }
 
 #[tauri::command]
 pub(crate) fn get_builtin_ai_session_notice(workspace_root: Option<String>) -> Option<String> {
-    let requested = workspace_root
-        .as_deref()
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .map(PathBuf::from);
-    crate::app::ui::current_builtin_ai_notice(requested.as_deref())
+    let _ = workspace_root;
+    None
 }
 
-/// 当前在跑的 HiMind AI 会话（按工作区各一条），界面用来恢复标签页。
 #[tauri::command]
 pub(crate) fn list_builtin_ai_sessions() -> Vec<crate::app::ui::BuiltinAiSessionSnapshot> {
-    crate::app::ui::builtin_ai_session_snapshots()
+    Vec::new()
 }
 
-/// 关闭一个工作区的会话，其它工作区的会话继续跑。
 #[tauri::command]
 pub(crate) fn stop_builtin_ai_session(workspace_root: String) -> Result<bool, String> {
-    let root = crate::extension_workspace::validate_authoring_root(&workspace_root)?;
-    Ok(crate::app::ui::stop_builtin_ai_session(&root))
+    let _ = workspace_root;
+    Ok(false)
 }
 
 #[tauri::command]
@@ -1704,47 +1275,24 @@ pub(crate) async fn open_builtin_ai_web(
     project_id: Option<String>,
     workspace_root: Option<String>,
 ) -> Result<String, String> {
-    let session_url = start_builtin_ai_session(state, project_id, workspace_root).await?;
-    open_url(&session_url).map_err(|error| error.to_string())?;
-    Ok(session_url)
+    start_builtin_ai_session(state, project_id, workspace_root).await
 }
 
 #[tauri::command]
 pub(crate) async fn open_builtin_ai_window(
-    app: AppHandle,
     state: State<'_, AgentState>,
     project_id: Option<String>,
     workspace_root: Option<String>,
 ) -> Result<String, String> {
-    let session_url = start_builtin_ai_session(state, project_id, workspace_root).await?;
-    crate::app::ui::open_builtin_ai_session_window(&app, &session_url)?;
-    Ok(session_url)
+    start_builtin_ai_session(state, project_id, workspace_root).await
 }
 
 #[tauri::command]
 pub(crate) async fn sync_builtin_ai_models(
     state: State<'_, AgentState>,
 ) -> Result<crate::app::builtin_ai_model_sync::BuiltinAiModelSyncResult, String> {
-    require_dashboard(&state)?;
-    let options = state.options.clone();
-    let result = tauri::async_runtime::spawn_blocking(move || {
-        crate::app::ui::sync_builtin_ai_models(&options)
-    })
-    .await
-    .map_err(|error| error.to_string())?;
-    match &result {
-        Ok(value) => state.approval_manager.add_log(
-            "info",
-            &format!(
-                "HiMind AI 模型同步完成：{} 个模型，状态={}",
-                value.model_count, value.status
-            ),
-        ),
-        Err(error) => state
-            .approval_manager
-            .add_log("warn", &format!("HiMind AI 模型同步失败：{error}")),
-    }
-    result
+    let _ = state;
+    Err(crate::runtime::deepseek_harness::RETIRED.into())
 }
 
 #[tauri::command]
@@ -1773,7 +1321,6 @@ pub(crate) fn save_builtin_ai_mcp_server(
 ) -> Result<crate::app::mcp_registry::McpServerConfig, String> {
     let server = crate::app::mcp_registry::upsert_config(&state.state_path, server)
         .map_err(|error| error.to_string())?;
-    crate::app::ui::stop_builtin_ai_process();
     state.approval_manager.add_log(
         "info",
         &format!("已保存 HiMind AI MCP 服务: {}", server.server_name),
@@ -1789,7 +1336,6 @@ pub(crate) fn delete_builtin_ai_mcp_server(
     let removed = crate::app::mcp_registry::remove_config(&state.state_path, &server_name)
         .map_err(|error| error.to_string())?;
     if removed {
-        crate::app::ui::stop_builtin_ai_process();
         state
             .approval_manager
             .add_log("info", &format!("已删除 HiMind AI MCP 服务: {server_name}"));
@@ -1833,7 +1379,6 @@ pub(crate) fn install_mcp_catalog_entry(
     request: crate::app::mcp_catalog::InstallRequest,
 ) -> Result<crate::app::mcp_registry::McpServerConfig, String> {
     let config = crate::app::mcp_catalog::install(&state.state_path, &request)?;
-    crate::app::ui::stop_builtin_ai_process();
     state.approval_manager.add_log(
         "info",
         &format!("已从目录安装 HiMind AI MCP 服务: {}", config.server_name),
@@ -1842,88 +1387,7 @@ pub(crate) fn install_mcp_catalog_entry(
 }
 
 #[tauri::command]
-pub(crate) fn reload_builtin_ai_tool_context(state: State<'_, AgentState>) {
-    crate::app::ui::stop_builtin_ai_process();
-    state
-        .approval_manager
-        .add_log("info", "HiMind AI 工具上下文已更新");
-}
-
-fn present_builtin_ai_start_error(error: &str) -> String {
-    let (headline, keep_detail) = present_builtin_ai_start_headline(error);
-    let detail = error
-        .trim()
-        .strip_prefix("无法进入扩展项目工作区：")
-        .unwrap_or(error.trim());
-    if !keep_detail || detail.is_empty() || detail == headline {
-        return headline.to_string();
-    }
-    // 结论用换行和原始错误分开：界面把第一行当结论、后面放进可展开的原始错误，
-    // 排查时不用再去翻事件日志。
-    format!(
-        "{headline}\n{}",
-        crate::runtime::process::summarize_output(detail, 1_200)
-    )
-}
-
-/// 会话启动失败的一句话结论，以及是否值得把原始错误附在后面。
-///
-/// 早期版本在这里把原始错误整段收成一句「HiMind AI 暂时无法启动，请稍后重试」，
-/// 界面又不认识这句话，最终显示成「服务暂时不可用，请稍后重试」——spawn 的系统
-/// 错误码和 Runtime 的诊断输出全被丢掉，这就是这类问题长期无法远程定位的原因。
-///
-/// 返回值第二项是「原文有没有额外信息」：前几类的原始错误本身就是给用户看的
-/// 结论，附上去只是噪音；启动失败、目录注册失败和兜底这几类才必须带上原文。
-fn present_builtin_ai_start_headline(error: &str) -> (&'static str, bool) {
-    let normalized = error.to_lowercase();
-    if normalized.contains("运行时尚未安装")
-        || normalized.contains("runtime is not installed")
-        || normalized.contains("runtime is unavailable")
-    {
-        return ("请先安装 HiMind AI 运行时，再开始对话。", false);
-    }
-    if normalized.contains("请先登录")
-        || normalized.contains("授权已失效")
-        || normalized.contains("授权已过期")
-        || normalized.contains("missing scope")
-    {
-        return ("需要登录 HiMind 账号后才能开始对话", false);
-    }
-    if normalized.contains("尚未生成 ai 凭证")
-        || normalized.contains("没有可用的 ai 服务")
-        || normalized.contains("没有可用渠道")
-    {
-        return ("当前账号暂未分配可用模型服务", false);
-    }
-    if normalized.contains("尚未安装") || normalized.contains("组件状态") {
-        return ("HiMind AI 运行时需要修复，请在设置中处理", false);
-    }
-    // 下面几条是 start_builtin_ai_session 自己拼出来的结论，必须排在
-    // 「dsh / workspace / session」兜底之前：否则诊断输出里出现这些词，
-    // 真实的启动失败会被误判成工作区目录问题。
-    let process_never_started =
-        normalized.contains("无法启动 himind ai") || normalized.contains("没有返回启动输出");
-    if process_never_started {
-        return ("HiMind AI 进程没有启动", true);
-    }
-    if normalized.contains("启动超时") {
-        return ("HiMind AI 启动超时", true);
-    }
-    if normalized.contains("页面认证失败") {
-        return ("HiMind AI 页面认证失败", true);
-    }
-    if normalized.contains("启动失败") {
-        return ("HiMind AI 启动失败", true);
-    }
-    if normalized.contains("扩展项目工作区")
-        || normalized.contains("dsh")
-        || normalized.contains("workspace")
-        || normalized.contains("session")
-    {
-        return ("无法进入项目工作区", true);
-    }
-    ("HiMind AI 暂时无法启动", true)
-}
+pub(crate) fn reload_builtin_ai_tool_context() {}
 
 #[tauri::command]
 pub(crate) fn open_inner_admin_page() -> Result<(), String> {
@@ -2000,7 +1464,6 @@ pub(crate) fn window_close(window: WebviewWindow) -> Result<(), String> {
 
 #[tauri::command]
 pub(crate) fn quit_agent(app: AppHandle) -> Result<(), String> {
-    crate::app::ui::stop_builtin_ai_process();
     app.exit(0);
     Ok(())
 }
@@ -2462,7 +1925,6 @@ pub(crate) async fn add_extension_source(
             verification.as_deref(),
         )
         .map_err(|error| error.to_string())?;
-        let _ = crate::app::extension_source::reconcile_dsh_presets_now();
         Ok(settings)
     })
     .await
@@ -2479,7 +1941,6 @@ pub(crate) async fn add_local_extension_source(
         let settings =
             crate::app::extension_source::add_local_source(&name, &root, catalog_path.as_deref())
                 .map_err(|error| error.to_string())?;
-        let _ = crate::app::extension_source::reconcile_dsh_presets_now();
         Ok(settings)
     })
     .await
@@ -2511,7 +1972,6 @@ pub(crate) async fn update_extension_source(
             verification.as_deref(),
         )
         .map_err(|error| error.to_string())?;
-        let _ = crate::app::extension_source::reconcile_dsh_presets_now();
         Ok(settings)
     })
     .await
@@ -2525,7 +1985,6 @@ pub(crate) async fn remove_extension_source(
     tauri::async_runtime::spawn_blocking(move || {
         let settings = crate::app::extension_source::remove_source(&source_id)
             .map_err(|error| error.to_string())?;
-        let _ = crate::app::extension_source::reconcile_dsh_presets_now();
         Ok(settings)
     })
     .await
@@ -2580,7 +2039,6 @@ pub(crate) async fn install_extension_unit(
                 crate::skill::sync_record_to_supported_clients(&record, VERSION, &capability_facts);
         }
     }
-    let _ = crate::app::extension_source::reconcile_dsh_presets_now();
     Ok(report)
 }
 
@@ -2643,7 +2101,6 @@ pub(crate) async fn apply_extension_updates(
                 crate::skill::sync_record_to_supported_clients(&record, VERSION, &capability_facts);
         }
     }
-    let _ = crate::app::extension_source::reconcile_dsh_presets_now();
     Ok(report)
 }
 
@@ -3168,7 +2625,7 @@ pub(crate) fn set_capability_routes(
             crate::store::ai_services::CapabilityRouteEntry::new(service_id, model)
         })
         .collect::<Vec<_>>();
-    // 对话主选是 DSH 的入口：写之前先记住旧值，只有真变了才需要同步。
+    // Notify source configuration changes without touching active conversations.
     let previous_chat = current_chat_selection();
     crate::store::ai_services::set_capability_routes(&capability, entries)
         .map_err(|error| error.to_string())?;
@@ -3199,12 +2656,8 @@ fn current_chat_selection() -> Option<(String, String)> {
     Some((service.id, model?))
 }
 
-/// 对话路由变了以后，把已经启动的 DSH 会话切到新模型。
-///
-/// 与旧 `set_active_ai_service` 的语义一致，但比较单位是「服务 + 模型」：
-/// 只要 DSH 该用的别名变了，就要重新选中模型（目录本身随 overlay 下发，
-/// 没有需要刷新的设置项）；新别名不在运行中会话的目录里时会话会被停掉，
-/// 界面据此丢弃旧 iframe；清空主选则同样停掉会话，让 DSH 回到原生配置。
+/// Publish route changes. External conversations keep their explicit provider
+/// and model binding; changing a gateway route never restarts a client.
 fn sync_chat_route(
     app: &AppHandle,
     state: &State<'_, AgentState>,
@@ -3214,35 +2667,17 @@ fn sync_chat_route(
     if current == previous {
         return;
     }
-    let restarted = match current.as_ref() {
-        None => {
-            crate::app::ui::stop_builtin_ai_process();
-            state
-                .approval_manager
-                .add_log("info", "已取消 HiMind AI 本机默认服务，恢复 DSH 原生设置");
-            true
-        }
-        Some(_) => {
-            let restarted = match crate::app::ui::activate_builtin_ai_local_service() {
-                Ok(restarted) => restarted,
-                Err(error) => {
-                    state.approval_manager.add_log("warn", &error);
-                    false
-                }
-            };
-            state
-                .approval_manager
-                .add_log("info", "已将本机模型服务设为 HiMind AI 对话默认服务");
-            restarted
-        }
-    };
+    state.approval_manager.add_log(
+        "info",
+        "对话服务路由已更新；客户端模型来源需在 AI 服务中显式注册。",
+    );
     let _ = app.emit(
         "himind:ai-service-changed",
         json!({
             "reason": "active_service_changed",
             "service_id": current.as_ref().map(|(id, _)| id.clone()).unwrap_or_default(),
             "model": current.as_ref().map(|(_, model)| model.clone()).unwrap_or_default(),
-            "restart_required": restarted,
+            "restart_required": false,
         }),
     );
 }
@@ -3584,28 +3019,13 @@ pub(crate) fn save_ai_service(
         }),
     );
     let active_service_id = crate::store::ai_services::active_id().map_err(|e| e.to_string())?;
-    let mut restarted = false;
-    // 目录随 overlay 下发，运行中的进程改不了它：只要目录变了（新增 / 修改 /
-    // 删除任意服务）就必须换进程，否则下一次对话会拿着进程里那份旧目录去解析
-    // 新别名。会话按需重建，这里只停掉旧的。
-    match crate::app::ui::restart_builtin_ai_sessions_if_catalog_changed() {
-        Ok(did_restart) => {
-            restarted = did_restart;
-            if did_restart {
-                state
-                    .approval_manager
-                    .add_log("info", "模型目录已变化，HiMind AI 会话将按新目录重新启动");
-            }
-        }
-        Err(error) => state.approval_manager.add_log("warn", &error),
-    }
-    if restarted || active_service_id.as_deref() == Some(service.id.as_str()) {
+    if active_service_id.as_deref() == Some(service.id.as_str()) {
         let _ = app.emit(
             "himind:ai-service-changed",
             json!({
                 "reason": "active_service_edited",
                 "service_id": service.id.clone(),
-                "restart_required": restarted,
+                "restart_required": false,
             }),
         );
     }
@@ -3664,35 +3084,14 @@ pub(crate) fn remove_ai_service(
     let removed = crate::store::ai_services::remove(&id).map_err(|e| e.to_string())?;
     if removed {
         if was_active {
-            crate::app::ui::stop_builtin_ai_process();
             let _ = app.emit(
                 "himind:ai-service-changed",
                 json!({
                     "reason": "active_service_removed",
                     "service_id": id.clone(),
-                    "restart_required": true,
+                    "restart_required": false,
                 }),
             );
-        } else {
-            // 目录少了一个别名，运行中的会话仍可用（它没在用这个服务），
-            // 但下次对话前必须换进程才能读到新目录。
-            let restarted = match crate::app::ui::refresh_builtin_ai_local_catalog() {
-                Ok(restarted) => restarted,
-                Err(error) => {
-                    state.approval_manager.add_log("warn", &error);
-                    false
-                }
-            };
-            if restarted {
-                let _ = app.emit(
-                    "himind:ai-service-changed",
-                    json!({
-                        "reason": "ai_service_removed",
-                        "service_id": id.clone(),
-                        "restart_required": true,
-                    }),
-                );
-            }
         }
         state
             .approval_manager
@@ -3747,13 +3146,19 @@ pub(crate) fn import_ai_client(
     target: String,
     service: Option<String>,
     replace: Option<bool>,
+    expected_revision: Option<String>,
 ) -> Result<serde_json::Value, String> {
     let gateway = state.capability_gateway.clone();
-    let request = serde_json::json!({
+    let mut request = serde_json::json!({
         "target": target,
         "service": service.unwrap_or_else(|| "managed".to_string()),
         "replace": replace.unwrap_or(false),
     });
+    if target == crate::runtime::acp::deepseek_harness::TARGET {
+        request["expected_revision"] = expected_revision
+            .ok_or("请先预览 Harness 的登记变更")?
+            .into();
+    }
     let result = gateway
         .invoke(&InvocationContext::tauri(), "ai.client.import", request)
         .map_err(|e| e.to_string())?;
@@ -3767,19 +3172,44 @@ pub(crate) fn import_ai_client(
 pub(crate) fn remove_ai_client(
     state: State<'_, AgentState>,
     target: String,
+    expected_revision: Option<String>,
 ) -> Result<serde_json::Value, String> {
     let gateway = state.capability_gateway.clone();
+    let mut request = serde_json::json!({ "target": target });
+    if target == crate::runtime::acp::deepseek_harness::TARGET {
+        request["expected_revision"] = expected_revision
+            .ok_or("请先预览 Harness 的移除变更")?
+            .into();
+    }
     let result = gateway
-        .invoke(
-            &InvocationContext::tauri(),
-            "ai.client.remove",
-            serde_json::json!({ "target": target }),
-        )
+        .invoke(&InvocationContext::tauri(), "ai.client.remove", request)
         .map_err(|e| e.to_string())?;
     state
         .approval_manager
         .add_log("info", "已取消 AI 客户端注册");
     Ok(result)
+}
+
+#[tauri::command]
+pub(crate) fn plan_ai_client_registration(
+    state: State<'_, AgentState>,
+    target: String,
+    action: String,
+    service: Option<String>,
+) -> Result<serde_json::Value, String> {
+    let capability = match action.as_str() {
+        "import" => "ai.client.import.plan",
+        "remove" => "ai.client.remove.plan",
+        _ => return Err("不支持的 AI 客户端登记操作".into()),
+    };
+    let mut input = serde_json::json!({ "target": target });
+    if let Some(service) = service {
+        input["service"] = service.into();
+    }
+    state
+        .capability_gateway
+        .invoke(&InvocationContext::tauri(), capability, input)
+        .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -5825,7 +5255,6 @@ fn install_organization_skill_at(
             clients.as_deref(),
         )
         .map_err(|error| error.to_string())?;
-        let _ = crate::app::extension_source::reconcile_dsh_presets_now();
         return Ok(serde_json::json!({
             "catalog_item": catalog_item,
             "record": record,
@@ -6920,9 +6349,7 @@ pub(crate) fn install_plugin(
             public_source_id,
             sha256.as_deref(),
         )
-        .map(|_| {
-            let _ = crate::app::extension_source::reconcile_dsh_presets_now();
-        })
+        .map(|_| ())
         .map_err(|error| error.to_string());
     }
     require_dashboard(&state)?;
@@ -7343,6 +6770,70 @@ pub(crate) fn set_schedule(input: serde_json::Value) -> Result<serde_json::Value
 #[tauri::command]
 pub(crate) fn delete_schedule(id: String) -> Result<serde_json::Value, String> {
     crate::scheduler::delete(&id).map_err(|error| error.to_string())
+}
+
+#[tauri::command]
+pub(crate) async fn list_mission_schedule_occurrences(
+    id: String,
+    before: Option<i64>,
+) -> Result<Value, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        crate::scheduler::mission_occurrences(&id, before).map_err(|error| error.to_string())
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
+#[tauri::command]
+pub(crate) async fn trigger_mission_schedule(
+    state: State<'_, AgentState>,
+    id: String,
+    request_id: String,
+) -> Result<Value, String> {
+    let gateway = state.capability_gateway.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let context = InvocationContext::new(
+            crate::capability::types::InvocationSource::Tauri,
+            "schedule-ui",
+        );
+        gateway
+            .invoke(
+                &context,
+                "schedule.trigger",
+                json!({"id": id, "request_id": request_id}),
+            )
+            .map_err(|error| error.to_string())
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
+/// This surface can request/revoke a contract, but never decide its approval.
+#[tauri::command]
+pub(crate) async fn invoke_mission_schedule_authorization(
+    state: State<'_, AgentState>,
+    operation: String,
+    input: Value,
+) -> Result<Value, String> {
+    let capability_id = match operation.as_str() {
+        "request" => "schedule.mission.authorization.request",
+        "get" => "schedule.mission.authorization.get",
+        "enable" => "schedule.mission.authorization.enable",
+        "revoke" => "schedule.mission.authorization.revoke",
+        _ => return Err("不支持的定时协作授权操作".into()),
+    };
+    let gateway = state.capability_gateway.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let context = InvocationContext::new(
+            crate::capability::types::InvocationSource::Tauri,
+            "schedule-authorization-ui",
+        );
+        gateway
+            .invoke(&context, capability_id, input)
+            .map_err(|error| error.to_string())
+    })
+    .await
+    .map_err(|error| error.to_string())?
 }
 
 /// 启动预设：把一套启动参数存下来，跨工作区复用时只改工作区。
@@ -9861,8 +9352,7 @@ mod tests {
 
     use super::{
         dedupe_workflow_catalog, extension_activation_receipts_for_profile,
-        present_builtin_ai_start_error, validate_credential_fields,
-        workflow_canvas_package_summary,
+        validate_credential_fields, workflow_canvas_package_summary,
     };
     use crate::api::distribution::WorkflowCatalogItem;
     use serde_json::json;
@@ -10073,43 +9563,6 @@ mod tests {
         assert!(candidates
             .iter()
             .any(|item| item.artifact_id == "artifact-1"));
-    }
-
-    #[test]
-    fn connected_ai_errors_keep_existing_login_guidance() {
-        assert_eq!(
-            present_builtin_ai_start_error("AI credential missing scope"),
-            "需要登录 HiMind 账号后才能开始对话"
-        );
-    }
-
-    #[test]
-    fn workspace_start_errors_keep_dsh_diagnostics() {
-        assert_eq!(
-            present_builtin_ai_start_error(
-                "无法进入扩展项目工作区：注册 DSH 工作区失败（workspace-invalid-path）：path is invalid"
-            ),
-            "无法进入项目工作区\n注册 DSH 工作区失败（workspace-invalid-path）：path is invalid"
-        );
-    }
-
-    /// 结论行和原始错误分两行：界面上的「会话没有启动」必须能展开看到真实原因。
-    #[test]
-    fn startup_failure_keeps_the_original_error() {
-        let presented =
-            present_builtin_ai_start_error("无法启动 HiMind AI：拒绝访问。 (os error 5)");
-        assert_eq!(presented.lines().next().unwrap(), "HiMind AI 进程没有启动");
-        assert!(presented.contains("os error 5"));
-    }
-
-    /// Runtime 诊断里带 dsh 字样时不能把结论劫持成「无法进入项目工作区」；
-    /// 页面认证失败才是这一场的真实结论。
-    #[test]
-    fn page_probe_failure_is_not_reported_as_a_workspace_problem() {
-        let presented = present_builtin_ai_start_error(
-            "HiMind AI 页面认证失败：HTTP 502 Bad Gateway: dsh session workspace storage unavailable",
-        );
-        assert_eq!(presented.lines().next().unwrap(), "HiMind AI 页面认证失败");
     }
 
     /// 计划面是"加法"：老界面依赖的原字段必须原样保留，计划只能作为附加字段出现，

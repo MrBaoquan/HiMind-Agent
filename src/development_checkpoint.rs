@@ -85,7 +85,7 @@ pub(crate) fn create(input: &Value) -> Result<Value, Box<dyn Error>> {
     let status = git_output(&workspace, &crate::worktree_identity::status_arguments())?;
     let dirty = !status.trim().is_empty();
     let tree_digest = if dirty {
-        worktree_tree_digest(&workspace)?
+        crate::worktree_identity::worktree_tree_digest(&workspace)?
     } else {
         git_output(&workspace, &["rev-parse", "HEAD^{tree}"])?
             .trim()
@@ -161,54 +161,6 @@ pub(crate) fn create(input: &Value) -> Result<Value, Box<dyn Error>> {
         "checkpoint": checkpoint,
         "artifacts": [artifact],
     }))
-}
-
-fn worktree_tree_digest(workspace: &Path) -> Result<String, Box<dyn Error>> {
-    let unique = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|value| value.as_nanos())
-        .unwrap_or_default();
-    let index_path = std::env::temp_dir().join(format!(
-        "himind-development-index-{}-{unique}",
-        std::process::id()
-    ));
-    let lock_path = PathBuf::from(format!("{}.lock", index_path.to_string_lossy()));
-    let _ = std::fs::remove_file(&index_path);
-    let _ = std::fs::remove_file(&lock_path);
-    let result = (|| -> Result<String, Box<dyn Error>> {
-        git_with_index(workspace, &index_path, &["read-tree", "HEAD"])?;
-        git_with_index(
-            workspace,
-            &index_path,
-            &crate::worktree_identity::stage_arguments(),
-        )?;
-        Ok(git_with_index(workspace, &index_path, &["write-tree"])?
-            .trim()
-            .to_string())
-    })();
-    let _ = std::fs::remove_file(index_path);
-    let _ = std::fs::remove_file(lock_path);
-    result
-}
-
-fn git_with_index(
-    workspace: &Path,
-    index_path: &Path,
-    args: &[&str],
-) -> Result<String, Box<dyn Error>> {
-    let output = crate::runtime::process::hidden_command("git")
-        .current_dir(workspace)
-        .env("GIT_INDEX_FILE", index_path)
-        .args(args)
-        .output()?;
-    if !output.status.success() {
-        return Err(format!(
-            "Git checkpoint index command failed: {}",
-            String::from_utf8_lossy(&output.stderr).trim()
-        )
-        .into());
-    }
-    Ok(String::from_utf8_lossy(&output.stdout).to_string())
 }
 
 fn git_output(workspace: &Path, args: &[&str]) -> Result<String, Box<dyn Error>> {
@@ -310,6 +262,48 @@ mod tests {
         assert_eq!(
             result["checkpoint"]["tree_digest"],
             second["checkpoint"]["tree_digest"]
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn dirty_checkpoint_matches_candidate_without_touching_staging() {
+        let root = std::env::temp_dir().join(format!("hc{:016x}", rand::random::<u64>()));
+        std::fs::create_dir_all(root.join(".himind/checkpoints")).unwrap();
+        git(&root, &["init", "--quiet"]);
+        git(&root, &["config", "core.autocrlf", "false"]);
+        git(&root, &["config", "user.email", "test@example.com"]);
+        git(&root, &["config", "user.name", "Test"]);
+        std::fs::write(root.join(".gitignore"), "/.himind/\n").unwrap();
+        std::fs::write(root.join("app.js"), "initial\n").unwrap();
+        git(&root, &["add", "--", ".gitignore", "app.js"]);
+        git(&root, &["commit", "--quiet", "-m", "initial"]);
+        std::fs::write(root.join(".himind/checkpoints/stale.json"), "{}").unwrap();
+        std::fs::write(root.join("app.js"), "staged\n").unwrap();
+        git(&root, &["add", "--", "app.js"]);
+        std::fs::remove_file(root.join("app.js")).unwrap();
+        std::fs::write(root.join("新文件 notes.txt"), "replacement\n").unwrap();
+
+        let index_before = std::fs::read(root.join(".git/index")).unwrap();
+        let checkpoint = create(&json!({"workspace_root":root,"project_id":"demo"})).unwrap();
+        let candidate = crate::workflow::current_candidate_identity(&json!({
+            "workspace_root":root, "allow_dirty":true,
+            "development_checkpoint":checkpoint["checkpoint"]
+        }))
+        .unwrap();
+        let tree = candidate["candidate"]["tree_digest"].as_str().unwrap();
+        let paths = git_output(
+            &root,
+            &["-c", "core.quotePath=false", "ls-tree", "--name-only", tree],
+        )
+        .unwrap();
+        assert_eq!(
+            paths.lines().collect::<Vec<_>>(),
+            [".gitignore", "新文件 notes.txt"]
+        );
+        assert_eq!(
+            index_before,
+            std::fs::read(root.join(".git/index")).unwrap()
         );
         let _ = std::fs::remove_dir_all(root);
     }

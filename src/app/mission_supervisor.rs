@@ -45,6 +45,18 @@ pub(crate) fn dispatchable_ids(missions: &[MissionView]) -> Vec<String> {
 /// fingerprint prevents a deterministic generation failure from being retried
 /// on every supervisor tick; a later task run changes the fingerprint.
 fn failed_follow_up_fingerprint(mission: &MissionView) -> Option<String> {
+    if mission
+        .handoff
+        .as_ref()
+        .is_some_and(|handoff| handoff.source_client == "scheduler-candidate")
+        || mission.confirmation.as_ref().is_some_and(|confirmation| {
+            confirmation
+                .confirmed_by
+                .starts_with("schedule-authorization:")
+        })
+    {
+        return None;
+    }
     if mission.status != MissionStatus::Active || mission.confirmation.is_none() {
         return None;
     }

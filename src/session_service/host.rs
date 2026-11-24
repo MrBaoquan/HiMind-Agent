@@ -136,7 +136,7 @@ pub(super) fn controls() -> Result<Vec<(String, BuiltinAiProxyControl)>, String>
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::io::{Read, Write};
+    use std::io::Read;
     use std::process::{Command, Stdio};
     use std::time::{Duration, Instant};
 
@@ -147,21 +147,22 @@ mod tests {
             return;
         };
         let url = std::env::var("HIMIND_HISTORY_TEST_URL").unwrap();
-        publish_at(
-            std::path::Path::new(&root),
-            "synthetic",
-            &[("G:/synthetic".into(), url)],
-        )
-        .unwrap();
+        let workspace = std::env::var("HIMIND_HISTORY_TEST_WORKSPACE")
+            .unwrap_or_else(|_| "G:/synthetic".into());
+        let profile =
+            std::env::var("HIMIND_HISTORY_TEST_PROFILE").unwrap_or_else(|_| "synthetic".into());
+        publish_at(std::path::Path::new(&root), &profile, &[(workspace, url)]).unwrap();
         let _ = std::io::stdin().read(&mut [0u8; 1]);
     }
 
     #[test]
-    fn history_host_cross_process_discovery_authentication_and_stale_identity() {
-        let root = std::env::current_dir()
-            .unwrap()
-            .join(".himind")
-            .join(format!("history-host-test-{}", std::process::id()));
+    fn retired_history_host_records_stay_protected_and_never_reconnect() {
+        let _lock = crate::store::paths::test_env_lock();
+        let root = std::env::temp_dir().join(format!(
+            "history-host-retirement-{}-{:016x}",
+            std::process::id(),
+            rand::random::<u64>()
+        ));
         std::fs::create_dir_all(&root).unwrap();
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!(
@@ -176,6 +177,8 @@ mod tests {
             ])
             .env("HIMIND_HISTORY_TEST_DIRECTORY", &root)
             .env("HIMIND_HISTORY_TEST_URL", &url)
+            .env("HIMIND_HISTORY_TEST_PROFILE", "synthetic")
+            .env("HIMIND_HISTORY_TEST_WORKSPACE", "G:/synthetic")
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -186,45 +189,66 @@ mod tests {
         while !path.is_file() && Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(10));
         }
-        let mut controls = discover_at(&root, "synthetic", std::process::id());
-        // Ensure a failed assertion cannot leave a live helper process behind.
-        if controls.is_empty() {
-            let _ = child.kill();
-            let _ = child.wait();
-            panic!("synthetic host was not discovered")
+        // Always reap the helper, including an assertion or publisher failure.
+        struct Publisher(std::process::Child);
+        impl Drop for Publisher {
+            fn drop(&mut self) {
+                drop(self.0.stdin.take());
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+            }
         }
+        let mut child = Publisher(child);
+        assert!(
+            path.is_file(),
+            "protected legacy host record was not published"
+        );
         let raw = std::fs::read_to_string(&path).unwrap();
         assert!(!raw.contains("synthetic-token"));
+        let record: Host = serde_json::from_str(&raw).unwrap();
+        assert_eq!(record.profile, "synthetic");
+        assert!(crate::store::credentials::protected_secret_is_current(
+            &record.protected_controls
+        ));
+        assert!(crate::mcp_ipc::process_is_alive(record.pid));
+        assert_eq!(
+            crate::mcp_ipc::process_started_at_unix(record.pid),
+            Some(record.started_at)
+        );
+        let protected = crate::store::credentials::unprotect_secret_for_current_user(
+            &record.protected_controls,
+        )
+        .unwrap();
+        let legacy: Vec<(String, String)> = serde_json::from_str(&protected).unwrap();
+        assert_eq!(legacy, vec![("G:/synthetic".into(), url.clone())]);
+        // The publisher is alive and its record is authentic, but the retired
+        // embedded transport cannot be revived from a protected control URL.
+        assert!(discover_at(&root, "synthetic", std::process::id()).is_empty());
         assert!(discover_at(&root, "different-profile", std::process::id()).is_empty());
-        let server = std::thread::spawn(move || {
-            let (mut stream, _) = listener.accept().unwrap();
-            stream
-                .set_read_timeout(Some(Duration::from_secs(5)))
-                .unwrap();
-            let mut bytes = vec![0u8; 16384];
-            let count = stream.read(&mut bytes).unwrap();
-            let request = String::from_utf8_lossy(&bytes[..count]);
-            assert!(request.starts_with("POST /api/session/list "));
-            assert!(request.contains("synthetic-token"));
-            let body = r#"{"result":{"ok":true,"value":{"sessions":[]}}}"#;
-            write!(stream,"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",body.len(),body).unwrap();
-        });
-        let response = controls
-            .pop()
-            .unwrap()
-            .1
-            .call_runtime_api("session/list", serde_json::json!({"_request":{}}))
-            .unwrap();
-        assert_eq!(response["result"]["ok"], true);
-        server.join().unwrap();
-        drop(child.stdin.take());
-        assert!(child.wait().unwrap().success());
+        listener.set_nonblocking(true).unwrap();
+        let no_connection = match listener.accept() {
+            Err(error) => error.kind() == std::io::ErrorKind::WouldBlock,
+            Ok(_) => false,
+        };
+        assert!(
+            no_connection,
+            "retired discovery opened a TCP/HTTP/WebSocket connection"
+        );
+        // Offline history/binding readability is separately covered by the
+        // public retired_embedded_sessions_remain_readable... integration test.
+        assert!(!super::super::runtime::controller::is_available(
+            crate::runtime::PROVIDER_BUILTIN,
+            "G:/synthetic"
+        ));
+        drop(child.0.stdin.take());
+        assert!(child.0.wait().unwrap().success());
         assert!(discover_at(&root, "synthetic", std::process::id()).is_empty());
         let mut record: Host = serde_json::from_str(&raw).unwrap();
         record.pid = std::process::id();
         record.started_at = 0;
         std::fs::write(&path, serde_json::to_vec(&record).unwrap()).unwrap();
         assert!(discover_at(&root, "synthetic", 0).is_empty());
+        drop(child);
         std::fs::remove_dir_all(root).unwrap();
     }
 

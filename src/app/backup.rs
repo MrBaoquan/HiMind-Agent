@@ -85,6 +85,7 @@ const EXCLUDED_DIRS: &[(&str, &str)] = &[
     ("skill-runs", "技能运行记录"),
     ("versions", "可重新下载的版本目录"),
     ("runtimes", "可重新下载的运行时"),
+    ("runtime", "绑定本机进程的临时控制引用"),
     ("staging", "更新暂存目录"),
     ("previous", "上一版本程序文件"),
     ("resources", "随安装包分发的资源"),
@@ -97,7 +98,14 @@ const EXCLUDED_DIRS: &[(&str, &str)] = &[
 ];
 
 /// 顶层单文件规则之外的已知文件。
-const NAMED_FILES: &[(&str, &str)] = &[("agent-state.device-id", "设备身份，默认不进包")];
+const NAMED_FILES: &[(&str, &str)] = &[
+    ("agent-state.device-id", "设备身份，默认不进包"),
+    ("channel-secrets.json", "个人消息凭据只在本机使用"),
+    (
+        "personal-channel-identity.sealed",
+        "个人消息身份只在本机使用",
+    ),
+];
 
 /// `data/` 下的已知子目录。三种情况：发布暂存、事务日志、本地缓存。
 /// 它们都能在本机重建，进包只会让"换台机器接着用"带上过期状态。
@@ -1272,6 +1280,17 @@ mod tests {
     fn exports_configuration_and_refuses_to_carry_device_identity_by_default() {
         let (root, _guard) = temp_home("export");
         sample_home(&root);
+        let weixin_secrets = "fixture-weixin-backup-secret";
+        let weixin_identity = "fixture-weixin-backup-identity";
+        write_json(
+            &root.join("channel-secrets.json"),
+            serde_json::json!({ "value": weixin_secrets }),
+        );
+        fs::write(
+            root.join("personal-channel-identity.sealed"),
+            weixin_identity,
+        )
+        .unwrap();
         let destination = root
             .parent()
             .unwrap()
@@ -1291,6 +1310,11 @@ mod tests {
         assert!(paths.contains(&"data/agent-state.json"), "{paths:?}");
         assert!(paths.contains(&"local-runs.sqlite3"), "{paths:?}");
         assert!(paths.contains(&"plugins"), "{paths:?}");
+        assert!(paths.contains(&"channel-secrets.json"), "{paths:?}");
+        assert!(
+            paths.contains(&"personal-channel-identity.sealed"),
+            "{paths:?}"
+        );
         assert_eq!(report.credentials, 1, "只有 SVN 密码会被封装");
 
         let package = open_package(&destination).unwrap();
@@ -1301,6 +1325,22 @@ mod tests {
         assert!(raw.contains(CREDENTIAL_MARKER));
         assert!(!raw.contains("dpapi:v1:"));
 
+        let mut archive = zip::ZipArchive::new(fs::File::open(&destination).unwrap()).unwrap();
+        for index in 0..archive.len() {
+            let mut entry = archive.by_index(index).unwrap();
+            let mut bytes = Vec::new();
+            entry.read_to_end(&mut bytes).unwrap();
+            for marker in [weixin_secrets, weixin_identity] {
+                assert!(
+                    !bytes
+                        .windows(marker.len())
+                        .any(|part| part == marker.as_bytes()),
+                    "synthetic WeChat marker appeared in {}",
+                    entry.name()
+                );
+            }
+        }
+        drop(archive);
         let _ = fs::remove_file(&destination);
         let _ = fs::remove_dir_all(&root);
     }

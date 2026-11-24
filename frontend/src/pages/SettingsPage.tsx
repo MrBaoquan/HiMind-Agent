@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState, type ReactNode } from 'react';
 import { NotificationChannelsPanel } from '../components/NotificationChannelsPanel';
-import { agentApi, type AgentBackupExportReport, type AgentBackupInspectReport, type AgentBackupRestoreReport, type AgentBackupScope, type AgentUpdateStatus, type ApprovalSettings, type BuiltinAIRuntimeInstallationStatus, type BuiltinAIRuntimeStatus, type ConnectorStateItem, type DashboardAuthorizationProgress, type DashboardIdentityStatus, type EngineInstallation, type GithubAccountStatus, type GithubAppAuthorization, type GithubAppInstallation, type LogItem, type LoginState, type RemoteClientOverview, type RemoteClientStatus, type RemoteClientVendor, type RemoteExecutionSettings, type SvnConnection, type SvnConnectionInput, type UnityEditorSettings, type WorkbenchConnection, type WorkbenchConnectionsSnapshot, type WorkbenchProbe } from '../services/agentApi';
+import { PersonalImPanel } from '../components/PersonalImPanel';
+import { agentApi, type AgentBackupExportReport, type AgentBackupInspectReport, type AgentBackupRestoreReport, type AgentBackupScope, type AgentUpdateStatus, type ApprovalSettings, type ConnectorStateItem, type DashboardAuthorizationProgress, type DashboardIdentityStatus, type EngineInstallation, type GithubAccountStatus, type GithubAppAuthorization, type GithubAppInstallation, type LogItem, type LoginState, type RemoteClientOverview, type RemoteClientStatus, type RemoteClientVendor, type RemoteExecutionSettings, type SvnConnection, type SvnConnectionInput, type UnityEditorSettings, type WorkbenchConnection, type WorkbenchConnectionsSnapshot, type WorkbenchProbe } from '../services/agentApi';
 import { Bell, BellOff, Bot, Check, CheckCircle2, ChevronDown, Clock3, Database, Download, ExternalLink, FolderOpen, Github, Globe2, Inbox, KeyRound, Link2, LockKeyhole, LogIn, Monitor, MoreHorizontal, PencilLine, PlugZap, Power, RefreshCw, RotateCcw, ScanSearch, Search, ShieldAlert, ShieldCheck, ShieldX, Trash2, UnlockKeyhole, Wrench, X } from 'lucide-react';
 import { BusyIndicator } from '../components/BusyIndicator';
 import { copyText } from '../lib/clipboard';
@@ -189,11 +190,6 @@ export function SettingsPage({
   onToggleExtensionAutoInstall: (next: boolean) => void;
 }) {
   const confirm = useConfirm();
-  const [builtinAIRuntimeStatus, setBuiltinAIRuntimeStatus] = useState<BuiltinAIRuntimeStatus | null>(null);
-  const [builtinAIRuntimeInstallation, setBuiltinAIRuntimeInstallation] = useState<BuiltinAIRuntimeInstallationStatus | null>(null);
-  const [builtinAIRuntimeBusy, setBuiltinAIRuntimeBusy] = useState(false);
-  const [builtinAIRuntimeCheckBusy, setBuiltinAIRuntimeCheckBusy] = useState(false);
-  const [builtinAIRuntimeFeedback, setBuiltinAIRuntimeFeedback] = useState('');
   const [connectorStates, setConnectorStates] = useState<ConnectorStateItem[]>([]);
   const [connectorBusy, setConnectorBusy] = useState('');
   const [githubAccount, setGithubAccount] = useState<GithubAccountStatus | null>(null);
@@ -205,7 +201,6 @@ export function SettingsPage({
   const [githubDevice, setGithubDevice] = useState<(GithubAppAuthorization & { client_id: string }) | null>(null);
   const [githubInstallations, setGithubInstallations] = useState<GithubAppInstallation[]>([]);
   const [connectorFeedback, setConnectorFeedback] = useState('');
-  const [pendingRuntimeUninstall, setPendingRuntimeUninstall] = useState(false);
   const [backupScope, setBackupScope] = useState<AgentBackupScope | null>(null);
   const [backupPassphrase, setBackupPassphrase] = useState('');
   const [backupIncludeDeviceIdentity, setBackupIncludeDeviceIdentity] = useState(false);
@@ -218,93 +213,6 @@ export function SettingsPage({
   const [approvalCapabilityId, setApprovalCapabilityId] = useState('');
   const [approvalCapabilityMode, setApprovalCapabilityMode] = useState<Exclude<ApprovalRuleMode, 'inherit'>>('manual');
   const exactApprovalRules = Object.entries(settings?.rules || {}).filter(([requestType]) => !BUILTIN_APPROVAL_RULES.has(requestType));
-  const runtimeWorking = builtinAIRuntimeInstallation?.state === 'working';
-  const runtimeReady = builtinAIRuntimeStatus?.status === 'ready';
-  useEffect(() => {
-    let disposed = false;
-    const load = async () => {
-      try {
-        const installation = await agentApi.builtinAiRuntimeInstallationStatus();
-        if (disposed) return;
-        setBuiltinAIRuntimeInstallation(installation);
-        setBuiltinAIRuntimeStatus(installation.runtime);
-      } catch {
-        if (!disposed) setBuiltinAIRuntimeStatus(null);
-      }
-    };
-    void load();
-    return () => { disposed = true; };
-  }, []);
-  useEffect(() => {
-    if (!runtimeWorking) return;
-    const timer = window.setInterval(async () => {
-      try {
-        const next = await agentApi.builtinAiRuntimeInstallationStatus();
-        setBuiltinAIRuntimeInstallation(next);
-        setBuiltinAIRuntimeStatus(next.runtime);
-        if (next.state === 'ready' || next.state === 'idle') setBuiltinAIRuntimeFeedback(presentRuntimeMessage(next.message));
-        if (next.state === 'failed') setBuiltinAIRuntimeFeedback(next.error || 'HiMind AI 安装失败，请重试');
-      } catch {
-        setBuiltinAIRuntimeFeedback('暂时无法读取安装进度，请稍后重试');
-      }
-    }, 700);
-    return () => window.clearInterval(timer);
-  }, [runtimeWorking]);
-  const refreshBuiltinAIRuntime = async () => {
-    setBuiltinAIRuntimeFeedback('');
-    try {
-      const installation = await agentApi.builtinAiRuntimeInstallationStatus();
-      setBuiltinAIRuntimeInstallation(installation);
-      setBuiltinAIRuntimeStatus(installation.runtime);
-      if (installation.runtime.status === 'ready') await checkBuiltinAIRuntimeUpdate();
-    } catch {
-      setBuiltinAIRuntimeFeedback('暂时无法检查 HiMind AI，请稍后重试');
-    }
-  };
-  const checkBuiltinAIRuntimeUpdate = async () => {
-    if (builtinAIRuntimeCheckBusy || runtimeWorking) return;
-    setBuiltinAIRuntimeCheckBusy(true);
-      setBuiltinAIRuntimeFeedback('正在检查 HiMind AI 更新');
-    try {
-      const installation = await agentApi.checkBuiltinAiRuntimeUpdate();
-      setBuiltinAIRuntimeInstallation(installation);
-      setBuiltinAIRuntimeStatus(installation.runtime);
-      setBuiltinAIRuntimeFeedback(presentRuntimeMessage(installation.message));
-    } catch (error) {
-      const message = error instanceof Error ? error.message : String(error || '');
-      setBuiltinAIRuntimeFeedback(message.includes('尚未安装') ? '请先安装 HiMind AI' : '暂时无法检查更新，请稍后重试');
-    } finally {
-      setBuiltinAIRuntimeCheckBusy(false);
-    }
-  };
-  const startBuiltinAIRuntimeOperation = async (operation: BuiltinAIRuntimeInstallationStatus['operation'], manifestPath?: string) => {
-    if (builtinAIRuntimeBusy || runtimeWorking) return;
-    setBuiltinAIRuntimeBusy(true);
-    setBuiltinAIRuntimeFeedback('');
-    try {
-      const installation = await agentApi.startBuiltinAiRuntimeInstall(operation, manifestPath);
-      setBuiltinAIRuntimeInstallation(installation);
-      setBuiltinAIRuntimeStatus(installation.runtime);
-      setBuiltinAIRuntimeFeedback(presentRuntimeMessage(installation.message));
-    } catch (error) {
-      const message = error instanceof Error ? error.message : String(error || '');
-      setBuiltinAIRuntimeFeedback(message.includes('没有可用') || message.includes('发布')
-        ? '当前没有可用的 HiMind AI 安装包'
-        : `HiMind AI${runtimeActionLabel(operation)}失败，请稍后重试`);
-    } finally {
-      setBuiltinAIRuntimeBusy(false);
-    }
-  };
-  const installLocalBuiltinAIRuntime = async () => {
-    if (builtinAIRuntimeBusy || runtimeWorking) return;
-    try {
-      const picked = await agentApi.pickRuntimeManifest();
-      if (!picked.path) return;
-      await startBuiltinAIRuntimeOperation('local', picked.path);
-    } catch {
-      setBuiltinAIRuntimeFeedback('未选择或无法读取本地安装包');
-    }
-  };
   const refreshConnectors = async () => {
     setConnectorFeedback('');
     try {
@@ -446,11 +354,6 @@ export function SettingsPage({
     } finally {
       setConnectorBusy('');
     }
-  };
-  const primaryRuntimeAction = async () => {
-    if (!runtimeReady) return startBuiltinAIRuntimeOperation('install');
-    if (builtinAIRuntimeInstallation?.update_available) return startBuiltinAIRuntimeOperation('update');
-    return checkBuiltinAIRuntimeUpdate();
   };
   const [unityEditorPath, setUnityEditorPath] = useState('');
   const [unityEditorSettings, setUnityEditorSettings] = useState<UnityEditorSettings | null>(null);
@@ -790,49 +693,14 @@ export function SettingsPage({
                   </select>
                 </SettingRow>
                 <SettingRow title="执行工具" description={remoteExecutionSettings.enabled ? '新任务的默认值；自动模式需解析可用工具' : '启用远程任务后生效；不覆盖任务显式选择'}>
-                  <select aria-label="远程任务执行工具" disabled={!remoteExecutionSettings.enabled} value={remoteExecutionSettings.default_provider} onChange={event => updateRemoteExecution({ default_provider: event.target.value as RemoteExecutionSettings['default_provider'] })}>
-                    <option value="himind.builtin">{localRuntimeMeta('himind.builtin').name}（推荐）</option><option value="auto">自动选择可用工具</option><option value="personal.codex">{localRuntimeMeta('personal.codex').name}</option><option value="personal.github-copilot">{localRuntimeMeta('personal.github-copilot').name}</option>
+                  <select aria-label="远程任务执行工具" value={remoteExecutionSettings.default_provider} onChange={event => updateRemoteExecution({ default_provider: event.target.value as RemoteExecutionSettings['default_provider'] })}>
+                    {remoteExecutionSettings.default_provider === 'himind.builtin' ? <option value="himind.builtin" disabled>{localRuntimeMeta('himind.builtin').name}（已退役，请重新选择）</option> : null}
+                    <option value="personal.codex">{localRuntimeMeta('personal.codex').name}（推荐）</option>
+                    <option value="auto">自动选择可用工具</option>
+                    <option value="personal.github-copilot">{localRuntimeMeta('personal.github-copilot').name}</option>
                   </select>
                 </SettingRow>
-              </div>
-            </section>
-            <section className="card settings-section builtin-ai-runtime-card">
-              <div className="card-header">
-                <span>HiMind AI</span>
-                <Pill kind={runtimeReady ? 'success' : builtinAIRuntimeStatus ? 'warn' : 'neutral'}>
-                  {runtimeWorking ? `${runtimeActionLabel(builtinAIRuntimeInstallation?.operation || 'install')}中` : builtinAIRuntimeInstallation?.update_available ? '有可用更新' : runtimeReady ? '已就绪' : builtinAIRuntimeStatus ? '需要安装' : '检测中'}
-                </Pill>
-              </div>
-              <div className="runtime-summary">
-                <div className="runtime-summary-main">
-                  <div>
-                    <strong>HiMind AI</strong>
-                   <span>{presentRuntimeMessage(builtinAIRuntimeInstallation?.message || builtinAIRuntimeStatus?.message) || '正在检查 HiMind AI 状态。'}</span>
-                  </div>
-                  <div className="actions-row runtime-actions">
-                    <button className="btn btn-primary" disabled={builtinAIRuntimeBusy || builtinAIRuntimeCheckBusy || runtimeWorking} onClick={() => void primaryRuntimeAction()}>
-                      {builtinAIRuntimeBusy || builtinAIRuntimeCheckBusy || runtimeWorking ? <BusyIndicator size={15} /> : runtimeReady && builtinAIRuntimeInstallation?.update_available ? <Download size={15} /> : runtimeReady ? <RefreshCw size={15} /> : <Download size={15} />}
-                      {runtimeWorking ? `${runtimeActionLabel(builtinAIRuntimeInstallation?.operation || 'install')}中 ${builtinAIRuntimeInstallation?.progress_percent || 0}%` : !runtimeReady ? '安装 HiMind AI' : builtinAIRuntimeInstallation?.update_available ? `更新到 v${builtinAIRuntimeInstallation.available_version}` : builtinAIRuntimeCheckBusy ? '检查中' : '检查更新'}
-                    </button>
-                    <ActionMenu label="更多" icon={<MoreHorizontal size={16} />} title="HiMind AI 运行时的更多操作">{close => <>
-                      <ActionMenuItem icon={<FolderOpen size={15} />} label="从本地安装包安装" disabled={builtinAIRuntimeBusy || runtimeWorking} onClick={() => { void installLocalBuiltinAIRuntime(); close(); }} />
-                      {runtimeReady ? <ActionMenuItem icon={<Wrench size={15} />} label="修复 HiMind AI" disabled={builtinAIRuntimeBusy || runtimeWorking} onClick={() => { void startBuiltinAIRuntimeOperation('repair'); close(); }} /> : null}
-                      {runtimeReady ? <ActionMenuItem danger icon={<Trash2 size={15} />} label="卸载 HiMind AI" disabled={builtinAIRuntimeBusy || runtimeWorking} onClick={() => { setPendingRuntimeUninstall(true); close(); }} /> : <ActionMenuItem icon={<ScanSearch size={15} />} label="重新检测" disabled={builtinAIRuntimeBusy || runtimeWorking} onClick={() => { void refreshBuiltinAIRuntime(); close(); }} />}
-                    </>}</ActionMenu>
-                  </div>
-                </div>
-                {runtimeWorking ? <div className="runtime-install-progress" role="status" aria-label={`${runtimeActionLabel(builtinAIRuntimeInstallation?.operation || 'install')}进度 ${builtinAIRuntimeInstallation?.progress_percent || 0}%`}><span style={{ width: `${builtinAIRuntimeInstallation?.progress_percent || 0}%` }} /></div> : null}
-                {builtinAIRuntimeInstallation?.update_available ? <div className="runtime-update-notice"><strong>v{builtinAIRuntimeInstallation.available_version}</strong><span>{runtimeReleaseSummary(builtinAIRuntimeInstallation.release_notes)}</span></div> : null}
-                {builtinAIRuntimeFeedback ? <div className="inline-feedback visible runtime-feedback" role="status">{builtinAIRuntimeFeedback}</div> : null}
-                <details className="runtime-details">
-                  <summary>开发者诊断</summary>
-                  <div className="runtime-facts">
-                    <div><span>契约版本</span><strong>v{builtinAIRuntimeStatus?.diagnostics.contract_version || 1}</strong></div>
-                    <div><span>引擎</span><code>{builtinAIRuntimeStatus?.diagnostics.engine_id || '等待安装'}</code></div>
-                    <div><span>引擎版本</span><strong>{builtinAIRuntimeStatus?.version || '未安装'}</strong></div>
-                    <div><span>执行入口</span><code>{builtinAIRuntimeStatus?.diagnostics.executable_path || '等待安装'}</code></div>
-                  </div>
-                </details>
+                {remoteExecutionSettings.default_provider === 'himind.builtin' ? <p className="inline-feedback visible" role="status">旧版内置执行器已退役，请选择新的执行工具。</p> : null}
               </div>
             </section>
           </> : null}
@@ -1053,6 +921,8 @@ export function SettingsPage({
             </div>
           </section> : null}
 
+          {section === 'services' && activeTab === 'personal-im' ? <PersonalImPanel /> : null}
+
           {section === 'tooling' && activeTab === 'skills' ? <section className="card settings-section">
             <div className="card-header">技能写入方式</div>
             <div className="card-body skill-settings-body">
@@ -1244,33 +1114,9 @@ export function SettingsPage({
       {svnModalOpen ? <SvnConnectionModal draft={svnDraft} exists={svnConnections.length > 0} onClose={onCloseSvnModal} onChange={onSvnDraftChange} onSave={onSaveSvnConnection} /> : null}
       {pendingApprovalProfile ? <ApprovalTrustConfirmation profile={pendingApprovalProfile} onClose={() => setPendingApprovalProfile(null)} onConfirm={(durationSeconds) => { onApprovalProfileChange(pendingApprovalProfile, true, durationSeconds); setPendingApprovalProfile(null); }} /> : null}
       {pendingRemoteRuntimeUnrestricted ? <RemoteRuntimeUnrestrictedConfirmation onClose={() => setPendingRemoteRuntimeUnrestricted(null)} onConfirm={() => { onRemoteExecutionChange(pendingRemoteRuntimeUnrestricted, true); setPendingRemoteRuntimeUnrestricted(null); }} /> : null}
-      {pendingRuntimeUninstall ? <RuntimeUninstallConfirmation onClose={() => setPendingRuntimeUninstall(false)} onConfirm={() => { setPendingRuntimeUninstall(false); void startBuiltinAIRuntimeOperation('uninstall'); }} /> : null}
       {pendingBackupRestore ? <BackupRestoreConfirmation onClose={() => setPendingBackupRestore(false)} onConfirm={() => void restoreBackup()} /> : null}
     </>
   );
-}
-
-function runtimeActionLabel(operation: string) {
-  if (operation === 'update') return '更新';
-  if (operation === 'repair') return '修复';
-  if (operation === 'local') return '本地安装';
-  if (operation === 'uninstall') return '卸载';
-  return '安装';
-}
-
-function presentRuntimeMessage(message?: string) {
-  const value = (message || '').trim();
-  if (!value) return '';
-  return value
-    .replace(/HiMind AI\s*运行时/g, 'HiMind AI')
-    .replace(/本机\s*组件/g, 'HiMind AI')
-    .replace(/运行时/g, 'HiMind AI')
-    .replace(/组件/g, 'HiMind AI');
-}
-
-function runtimeReleaseSummary(releaseNotes: string) {
-  const summary = releaseNotes.replace(/\s+/g, ' ').trim() || '包含稳定性和兼容性改进。';
-  return summary.length > 180 ? `${summary.slice(0, 180)}...` : summary;
 }
 
 function formatUpdateTime(timestamp?: number) {
@@ -1374,17 +1220,6 @@ function BackupRestoreConfirmation({ onClose, onConfirm }: { onClose: () => void
           <div className="full-access-warning"><LockKeyhole size={20} /><div><strong>凭据按当前 Windows 账号重新加密</strong><span>包内凭据会用你填的口令改写成只对本机生效。<br />口令不对时不覆盖任何文件。</span></div></div>
           <div className="modal-actions"><span /><div className="actions-row"><button className="btn" onClick={onClose}>取消</button><button className="btn btn-danger" onClick={onConfirm}><RotateCcw size={15} />选择备份包并恢复</button></div></div>
         </div>
-      </div>
-    </div>
-  );
-}
-
-function RuntimeUninstallConfirmation({ onClose, onConfirm }: { onClose: () => void; onConfirm: () => void }) {
-  return (
-    <div className="modal-backdrop" role="presentation">
-      <div className="modal" role="dialog" aria-modal="true" aria-labelledby="runtime-uninstall-title">
-        <div className="modal-header"><div><h3 id="runtime-uninstall-title">卸载 HiMind AI？</h3><p>HiMind AI 将暂时不可用，本机模型来源、技能、插件和用户数据会保留。</p></div><IconButton icon={X} label="关闭" onClick={onClose} /></div>
-        <div className="modal-body"><div className="modal-actions"><span /><div className="actions-row"><button className="btn" onClick={onClose}>取消</button><button className="btn btn-danger" onClick={onConfirm}><Trash2 size={15} />确认卸载</button></div></div></div>
       </div>
     </div>
   );

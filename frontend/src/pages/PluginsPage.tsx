@@ -41,7 +41,7 @@ export function userInstalledPlugins(pluginItems: PluginItem[], desired: Extensi
     : local.filter(item => item.availability !== 'control_plane');
 }
 
-export function PluginsPage({ loading, registry, catalog, desired, capabilities, dashboardEnabled, catalogEnabled, onLoadVersions, onPlanInstall, onInstall, onUninstall, onRollback, onRepair, onSetEnabled, onOpenView, onCreateShortcut, onImportLocal, onImportGithub, onOpenExtensions, onBatchUpdateFinished }: {
+export function PluginsPage({ loading, registry, catalog, desired, capabilities, dashboardEnabled, catalogEnabled, onLoadVersions, onPlanInstall, onInstall, onUninstall, onRollback, onRepair, onSetEnabled, onOpenView, onOpenHelp, onCreateShortcut, onImportLocal, onImportGithub, onOpenExtensions, onBatchUpdateFinished }: {
   loading: boolean;
   registry: PluginRegistry | null;
   catalog: PluginCatalogItem[];
@@ -57,6 +57,7 @@ export function PluginsPage({ loading, registry, catalog, desired, capabilities,
   onRepair: (pluginId: string) => void;
   onSetEnabled: (pluginId: string, enabled: boolean) => void;
   onOpenView: (pluginId: string, viewId: string) => void;
+  onOpenHelp?: (pluginId: string) => void;
   onCreateShortcut: (pluginId: string, viewId: string, title: string) => void;
   onImportLocal: () => void;
   onImportGithub: (sourceUrl: string) => Promise<void>;
@@ -157,7 +158,7 @@ export function PluginsPage({ loading, registry, catalog, desired, capabilities,
         </aside>
       <main className="plugin-detail">
           <button className="workspace-back" onClick={() => setDetailOpen(false)}><ArrowLeft size={15} />返回插件列表</button>
-           {selectedPlugin ? <PluginDetail key={selectedPlugin.id} item={selectedPlugin} capabilities={selectedCapabilities} catalog={catalog} catalogEnabled={catalogEnabled} onLoadVersions={onLoadVersions} onPlanVersion={(version) => void openInstallPlan(selectedPlugin.id, version)} onUninstall={onUninstall} onRollback={onRollback} onRepair={onRepair} onSetEnabled={onSetEnabled} onOpenView={onOpenView} onCreateShortcut={onCreateShortcut} /> : <EmptyState icon={Blocks} title="选择插件" text="查看功能、依赖和版本。" />}
+           {selectedPlugin ? <PluginDetail key={selectedPlugin.id} item={selectedPlugin} capabilities={selectedCapabilities} catalog={catalog} catalogEnabled={catalogEnabled} onLoadVersions={onLoadVersions} onPlanVersion={(version) => void openInstallPlan(selectedPlugin.id, version)} onUninstall={onUninstall} onRollback={onRollback} onRepair={onRepair} onSetEnabled={onSetEnabled} onOpenView={onOpenView} onOpenHelp={onOpenHelp} onCreateShortcut={onCreateShortcut} /> : <EmptyState icon={Blocks} title="选择插件" text="查看功能、依赖和版本。" />}
         </main>
        </div>
       {installPlan || planError ? <PluginInstallPlanDialog plan={installPlan} error={planError} currentVersion={installPlan ? installedById.get(installPlan.plugin.plugin_id)?.version : undefined} onClose={() => { setInstallPlan(null); setPlanError(''); }} onInstall={() => { if (installPlan) onInstall(installPlan.plugin.plugin_id, installPlan.plugin.version); setInstallPlan(null); }} /> : null}
@@ -191,7 +192,7 @@ function PluginInstallPlanDialog({ plan, error, currentVersion, onClose, onInsta
   return <div className="skill-dialog-backdrop"><div className="skill-dialog skill-plan-dialog" role="dialog" aria-modal="true"><div className="skill-dialog-head"><strong>{title}</strong><button className="btn btn-icon" onClick={onClose} aria-label="关闭"><X size={16} /></button></div>{error ? <div className="skill-dialog-warning">{error}</div> : null}{plan ? <><div className="skill-plan-summary"><strong>{plan.plugin.name} v{plan.plugin.version}</strong><span>{plan.ready ? '可以安装' : '当前无法安装'}</span></div>{plan.plan ? <OperationPlanCard plan={plan.plan} heading="这次会做什么" showDependencies={false} /> : null}<div className="skill-plan-actions">{plan.dependency_actions.map(action => <div className={`plugin-plan-row ${['blocked', 'unavailable'].includes(action.action) ? 'blocked' : ''}`} key={action.plugin_id}><span className={`status-dot ${action.action === 'satisfied' ? 'success' : ['blocked', 'unavailable'].includes(action.action) ? 'danger' : ''}`} /><span><strong>{action.plugin_name || readablePluginID(action.plugin_id)}</strong><small>{pluginInstallActionDescription(action.action)}</small></span><strong>{action.target_version ? `v${action.target_version}` : '—'}</strong></div>)}{!plan.dependency_actions.length ? <span className="skill-section-empty">无依赖</span> : null}</div></> : null}<div className="skill-dialog-actions"><button className="btn" onClick={onClose}>取消</button><button className="btn btn-primary" disabled={!plan?.ready} onClick={onInstall}><Download size={15} />确认{action}</button></div></div></div>;
 }
 
-function PluginDetail({ item, capabilities, catalog, catalogEnabled, onLoadVersions, onPlanVersion, onUninstall, onRollback, onRepair, onSetEnabled, onOpenView, onCreateShortcut }: {
+function PluginDetail({ item, capabilities, catalog, catalogEnabled, onLoadVersions, onPlanVersion, onUninstall, onRollback, onRepair, onSetEnabled, onOpenView, onOpenHelp, onCreateShortcut }: {
   item: PluginItem;
   capabilities: CapabilityItem[];
   catalog: PluginCatalogItem[];
@@ -203,6 +204,7 @@ function PluginDetail({ item, capabilities, catalog, catalogEnabled, onLoadVersi
   onRepair: (pluginId: string) => void;
   onSetEnabled: (pluginId: string, enabled: boolean) => void;
   onOpenView: (pluginId: string, viewId: string) => void;
+  onOpenHelp?: (pluginId: string) => void;
   onCreateShortcut: (pluginId: string, viewId: string, title: string) => void;
 }) {
   const [pendingAction, setPendingAction] = useState<{ title: string; description: string; confirmText: string; run: () => void } | null>(null);
@@ -275,7 +277,7 @@ function PluginDetail({ item, capabilities, catalog, catalogEnabled, onLoadVersi
        {!item.development && catalogEnabled && tab === 'versions' ? <PluginVersionList versions={versions.length ? versions : catalogItem ? [catalogItem] : []} currentVersion={item.version} lockedLabel={item.governance === 'blocked' ? '不可安装' : managed ? '组织管理' : undefined} loading={versionsLoading} error={versionsError} onSelect={onPlanVersion} /> : <>
         {item.development ? <div className="plugin-meta-grid"><div><span>当前运行</span><strong>v{item.version || '--'}</strong></div>{item.overrides_installed_version ? <div><span>已安装</span><strong>v{item.overrides_installed_version}</strong></div> : null}<div><span>构建时间</span><strong>{formatBuildTime(item.entry_modified_at)}</strong></div><div><span>入口大小</span><strong>{formatFileSize(item.entry_size)}</strong></div></div> : null}
         <section className="plugin-detail-section">
-          <div className="plugin-section-heading"><div><h4>功能</h4></div></div>
+          <div className="plugin-section-heading"><div><h4>功能</h4></div>{onOpenHelp ? <button type="button" className="btn" onClick={() => onOpenHelp(item.id)}>查看使用指南</button> : null}</div>
           <div className="plugin-view-list">
             {item.views?.map(view => <div className="plugin-view-row" key={view.id}><MonitorUp size={17} /><div><strong>{view.title}</strong></div><div className="actions-row"><button className="btn btn-primary" onClick={() => onOpenView(item.id, view.id)}><ExternalLink size={15} />打开</button><button className="btn" onClick={() => onCreateShortcut(item.id, view.id, view.title)}>创建快捷方式</button></div></div>)}
             {capabilities.length ? <div className="plugin-view-row"><Bot size={17} /><div><strong>AI 工具</strong><small>{capabilities.length} 个能力可供 AI 使用</small></div></div> : null}

@@ -1,0 +1,49 @@
+.personal-im-execution-choice {
+  display: grid;
+  grid-template-columns: minmax(150px, 1fr) minmax(190px, min(320px, 45%));
+  align-items: center;
+  gap: var(--space-2) var(--space-4);
+  margin-block: var(--space-2);
+  padding: var(--space-3);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--surface-muted);
+}
+
+.personal-im-execution-choice label {
+  color: var(--text);
+  font-size: var(--fs-body);
+  font-weight: 600;
+}
+
+.personal-im-execution-choice select {
+  box-sizing: border-box;
+  width: 100%;
+  min-width: 0;
+  min-height: var(--control-h-lg);
+}
+
+.personal-im-execution-choice p {
+  grid-column: 1 / -1;
+  margin: 0;
+  color: var(--text-muted);
+  font-size: var(--fs-meta);
+  line-height: 1.5;
+}
+
+.personal-im-bound-provider,
+.personal-im-provider-warning {
+  margin-block-start: var(--space-1);
+  color: var(--text-muted);
+  font-size: var(--fs-meta);
+}
+
+.personal-im-provider-warning {
+  color: var(--warning-strong);
+}
+
+@media (max-width: 640px) {
+  .personal-im-execution-choice {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}

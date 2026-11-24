@@ -51,6 +51,13 @@ pub(crate) fn capabilities(target: &str) -> ClientSourceCapabilities {
             "添加来源后在 OpenCode 用 /connect 登录、/models 选择；也可在此显式设置默认模型。",
             "启动新会话后核对 /models；项目配置和会话选择可能覆盖默认值。",
         ),
+        "deepseek-harness" => (
+            "managed_conversation",
+            false,
+            false,
+            "仅登记 HiMind 对话的来源；独立客户端在官方程序中配置。",
+            "下一轮对话生效；当前执行中的回复使用原来源。",
+        ),
         "vscode" | "continue" | "workbuddy" => (
             "additive",
             false,
@@ -254,6 +261,12 @@ pub(super) fn observe(
                 result.warnings.push(
                     "只观察用户级设置；项目设置、启动参数及组织策略由 Claude Code 决定。".into(),
                 );
+            }
+            "deepseek-harness" => {
+                result.scope = "himind_managed_conversation".into();
+                if result.registered {
+                    result.configured_source = "agent".into();
+                }
             }
             _ => {}
         }

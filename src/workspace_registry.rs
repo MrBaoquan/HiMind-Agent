@@ -168,6 +168,9 @@ pub(crate) struct RegistryProject {
     pub description: String,
     #[serde(default)]
     pub context: RegistryContext,
+    /// Preserve links written by earlier versions when updating the registry.
+    #[serde(default, skip_serializing_if = "Value::is_null")]
+    pub links: Value,
     #[serde(default)]
     pub created_at: String,
     #[serde(default)]

@@ -46,6 +46,7 @@ function sourceLabel(source: string): string {
     case 'codex': return 'Codex';
     case 'open_code':
     case 'opencode': return 'OpenCode';
+    case 'deepseek-harness': return 'DeepSeek Harness';
     case 'claude-desktop': return 'Claude Desktop';
     case 'github-copilot': return 'GitHub Copilot';
     case 'vscode': return 'VS Code Chat';
@@ -56,6 +57,7 @@ function sourceLabel(source: string): string {
 
 function sourceStatusText(source: WorkspaceSessionHistory['sources'][number]): string {
   const label = sourceLabel(source.source);
+  if (source.error_code === 'runtime_retired') return `${label} · 已退役`;
   if (source.availability === 'available') return `${label} · ${source.session_count}`;
   if (source.availability === 'partial') return `${label} · 部分不可用`;
   if (source.availability === 'unavailable') return `${label} · 未检测到`;
@@ -63,6 +65,7 @@ function sourceStatusText(source: WorkspaceSessionHistory['sources'][number]): s
 }
 
 function sourceRecoveryHint(source: WorkspaceSessionHistory['sources'][number]): string {
+  if (source.error_code === 'runtime_retired') return '旧版内置对话已退役；已保存的内容可在原会话中查看。';
   if (source.error_code === 'runtime_not_running') return '请启动本地客户端后重新读取。';
   if (source.availability === 'unavailable') return '请确认本机已安装并使用该客户端。';
   if (source.availability === 'partial') return '可浏览已读取的会话；请检查本地会话文件后重试。';

@@ -225,8 +225,14 @@ pub(crate) fn overview(days: i64) -> Value {
         .collect::<Vec<u64>>();
     let p95_latency_ms = percentile(&mut latencies, 0.95);
     recent_failures.sort_by(|left, right| {
-        let left = left.get("occurred_at").and_then(Value::as_str).unwrap_or_default();
-        let right = right.get("occurred_at").and_then(Value::as_str).unwrap_or_default();
+        let left = left
+            .get("occurred_at")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        let right = right
+            .get("occurred_at")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
         right.cmp(left)
     });
     recent_failures.truncate(20);

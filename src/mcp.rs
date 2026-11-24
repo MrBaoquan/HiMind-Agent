@@ -604,6 +604,9 @@ fn handle_request_with_session(
             let facts = mcp_capability_facts(gateway)?;
             let mut result = crate::skill::mcp_prompts_json(VERSION, &facts)?;
             if let Some(items) = result.get_mut("prompts").and_then(Value::as_array_mut) {
+                items.extend(crate::help::mcp_prompts(
+                    &gateway.list_capabilities(&mcp_invocation_context_for_session(session))?,
+                )?);
                 if let Some(experts) = crate::expert::mcp_prompts_json()?
                     .get("prompts")
                     .and_then(Value::as_array)
@@ -621,6 +624,13 @@ fn handle_request_with_session(
                 .and_then(Value::as_str)
                 .ok_or("MCP prompt name is required")?;
             let facts = mcp_capability_facts(gateway)?;
+            if name.starts_with("help:") {
+                return crate::help::mcp_prompt_get(
+                    &gateway.list_capabilities(&mcp_invocation_context_for_session(session))?,
+                    name,
+                    params.get("arguments").unwrap_or(&json!({})),
+                );
+            }
             if name.starts_with("expert.") {
                 return crate::expert::mcp_prompt_get(name);
             }
@@ -916,7 +926,10 @@ fn catalog_invoke_tool() -> Value {
             "type": "object",
             "properties": {
                 "id": { "type": "string", "minLength": 1 },
-                "arguments": {}
+                "arguments": {
+                    "type": "object",
+                    "description": "能力的 JSON 参数对象；无参数时省略或传入空对象。"
+                }
             },
             "required": ["id"],
             "additionalProperties": false
@@ -978,7 +991,7 @@ fn mcp_tool_call_error(error: &dyn Error) -> Value {
     // Authoring operations expose a JSON diagnostic envelope so external AI
     // clients can branch on stable blocker codes. Legacy errors remain plain
     // text while still using the standard MCP error shape.
-    if let Ok(payload) = serde_json::from_str::<Value>(&text) {
+    if let Ok(payload) = serde_json::from_str::<serde_json::Map<String, Value>>(&text) {
         return json!({
             "content": [{ "type": "text", "text": text }],
             "structuredContent": payload,
@@ -995,8 +1008,9 @@ fn mcp_tool_call_result(result: Value) -> Result<Value, Box<dyn Error>> {
     // A projected downstream MCP result may already contain standard
     // `content`, `structuredContent`, and `isError` fields. Preserve those
     // fields instead of stringifying the entire result a second time. Built-in
-    // Gateway capabilities continue to receive a text representation plus the
-    // complete value under `structuredContent`.
+    // Gateway capabilities also get a text representation. MCP requires
+    // structuredContent to be an object; use a result field for other JSON
+    // values without changing the capability's own response contract.
     let is_error = result
         .get("isError")
         .and_then(Value::as_bool)
@@ -1015,6 +1029,11 @@ fn mcp_tool_call_result(result: Value) -> Result<Value, Box<dyn Error>> {
         .get("structuredContent")
         .cloned()
         .unwrap_or_else(|| result.clone());
+    let structured = if structured.is_object() {
+        structured
+    } else {
+        json!({ "result": structured })
+    };
     let projected = json!({
         "content": &content,
         "structuredContent": &structured,
@@ -1026,11 +1045,7 @@ fn mcp_tool_call_result(result: Value) -> Result<Value, Box<dyn Error>> {
     {
         return Err(format!("MCP tool result exceeds {MAX_MCP_TOOL_RESULT_BYTES} bytes").into());
     }
-    Ok(json!({
-        "content": content,
-        "structuredContent": structured,
-        "isError": is_error
-    }))
+    Ok(projected)
 }
 
 pub(crate) fn read_bounded_line<R: BufRead>(
@@ -1105,6 +1120,7 @@ fn mcp_registry_generation(gateway: &CapabilityGateway) -> Result<String, Box<dy
         .list_capabilities(&context)
         .map_err(|error| format!("list capabilities for MCP registry generation: {error}"))?;
     let mut hasher = Sha256::new();
+    hasher.update(crate::help::catalog(&capabilities)?.generation.as_bytes());
     for capability in &capabilities {
         // Hash the contract fields individually. This preserves changes to
         // a Schema while avoiding construction of one large registry JSON
@@ -3015,6 +3031,45 @@ mod tests {
     }
 
     #[test]
+    fn help_prompts_share_read_only_catalog_and_rendering() {
+        let gateway = test_gateway();
+        let prompts = handle_request(&gateway, "prompts/list", json!({})).unwrap();
+        let prompt = prompts["prompts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|item| item["name"] == "help:core:agent-health")
+            .unwrap();
+        assert_eq!(prompt["_meta"]["himind"]["sourceId"], "core");
+        let preview = handle_request(
+            &gateway,
+            "prompts/get",
+            json!({
+                "name":"help:core:agent-health", "arguments":{}
+            }),
+        )
+        .unwrap();
+        assert_eq!(preview["messages"][0]["role"], "user");
+        let rendered = gateway
+            .invoke(
+                &crate::capability::types::InvocationContext::tauri(),
+                "system.help.render",
+                json!({"id":"help:core:agent-health","arguments":{}}),
+            )
+            .unwrap();
+        assert_eq!(rendered["executed"], false);
+        assert_eq!(preview["messages"][0]["content"]["text"], rendered["text"]);
+        assert!(handle_request(
+            &gateway,
+            "prompts/get",
+            json!({
+                "name":"help:core:agent-health", "arguments":{"undeclared":"x"}
+            })
+        )
+        .is_err());
+    }
+
+    #[test]
     fn optional_mcp_discovery_lists_are_empty_and_well_formed() {
         let gateway = test_gateway();
         let resources = handle_request(&gateway, "resources/list", json!({})).unwrap();
@@ -3059,6 +3114,36 @@ mod tests {
         .unwrap();
         assert_eq!(response["isError"], true);
         assert_eq!(response["content"][0]["text"], "downstream failed");
+    }
+
+    #[test]
+    fn expert_list_is_a_valid_mcp_result_through_both_invocation_routes() {
+        let gateway = test_gateway();
+        let id = "extension.expert.list";
+        let mut session = McpSessionState {
+            default_activated: [id.to_string()].into_iter().collect(),
+            ..McpSessionState::default()
+        };
+        let direct = handle_request_with_session(
+            &gateway,
+            "tools/call",
+            json!({ "name": id, "arguments": {} }),
+            &mut session,
+        )
+        .unwrap();
+        assert_eq!(direct["isError"], false, "{direct}");
+        let raw: Value =
+            serde_json::from_str(direct["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert!(raw.is_array(), "{raw}");
+        assert_eq!(direct["structuredContent"], json!({ "result": raw }));
+        let wrapped = handle_request_with_session(
+            &gateway,
+            "tools/call",
+            json!({ "name": "system.capability.invoke", "arguments": { "id": id, "arguments": {} } }),
+            &mut session,
+        )
+        .unwrap();
+        assert_eq!(wrapped, direct);
     }
 
     #[test]

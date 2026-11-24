@@ -8,6 +8,7 @@ const clientLabels: Record<string, string> = {
   'claude-code': 'Claude Code',
   'claude-desktop': 'Claude Desktop',
   opencode: 'OpenCode',
+  'deepseek-harness': 'DeepSeek Harness',
   continue: 'Continue',
   aider: 'Aider',
   crush: 'Crush',

@@ -77,7 +77,9 @@ fn observation_key(provider: &str, protocol: &str, feature: &str) -> String {
 
 /// 记录一次“兼容回退后上游成功”的观测。调用方只在最终响应成功时调用。
 pub(crate) fn record_success(provider: &str, protocol: &str, feature: &str) -> Result<(), String> {
-    let mut cache = cache().lock().map_err(|_| "能力观测缓存不可用".to_string())?;
+    let mut cache = cache()
+        .lock()
+        .map_err(|_| "能力观测缓存不可用".to_string())?;
     let store = cache.get_or_insert_with(load_store);
     let key = observation_key(provider, protocol, feature);
     let now = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
@@ -127,7 +129,9 @@ fn observation_is_recent(last_seen: &str) -> bool {
 
 /// 状态页/诊断用：按成功次数倒序返回最近的能力观测。
 pub(crate) fn list() -> Result<Vec<CapabilityObservation>, String> {
-    let mut cache = cache().lock().map_err(|_| "能力观测缓存不可用".to_string())?;
+    let mut cache = cache()
+        .lock()
+        .map_err(|_| "能力观测缓存不可用".to_string())?;
     let store = cache.get_or_insert_with(load_store);
     let mut items = store.observations.values().cloned().collect::<Vec<_>>();
     items.sort_by(|left, right| {

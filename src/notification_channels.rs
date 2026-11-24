@@ -198,7 +198,10 @@ fn render_body(kind: &str, note: &Notification) -> Value {
 /// 单次投递。
 ///
 /// 同步阻塞但调用方会把它放到独立线程里；超时 8 秒，绝不拖住审批线程。
-fn deliver_once(cfg: &NotificationChannelConfig, note: &Notification) -> Result<(), Box<dyn Error>> {
+fn deliver_once(
+    cfg: &NotificationChannelConfig,
+    note: &Notification,
+) -> Result<(), Box<dyn Error>> {
     let url = resolve_webhook(&cfg.webhook_handle)?;
     let payload = render_body(&cfg.kind, note);
     let client = reqwest::blocking::Client::builder()
@@ -339,15 +342,19 @@ pub(crate) fn retry_due() -> (usize, usize) {
                     dropped += 1;
                     crate::approval::append_event_log(
                         "warn",
-                        &format!("通知放弃投递（{}，{} 次）: {}", cfg.id, item.attempts, item.last_error),
+                        &format!(
+                            "通知放弃投递（{}，{} 次）: {}",
+                            cfg.id, item.attempts, item.last_error
+                        ),
                     );
                     continue;
                 }
-                item.next_attempt_at = now + match item.attempts {
-                    1 => 60,
-                    2 => 300,
-                    _ => 900,
-                };
+                item.next_attempt_at = now
+                    + match item.attempts {
+                        1 => 60,
+                        2 => 300,
+                        _ => 900,
+                    };
                 remaining.push(item);
             }
         }
@@ -388,11 +395,7 @@ pub(crate) fn run_failed_notification(
         // 同一条运行的同一处失败只推一次；重试后再次失败是新事件，用 attempt 区分由调用方保证。
         dedupe_key: format!("run-failed:{run_id}:{step_title}"),
         title: format!("运行失败：{workflow_name}"),
-        body: format!(
-            "{}\n{}",
-            step_title,
-            truncate(error, MAX_ERROR_CHARS)
-        ),
+        body: format!("{}\n{}", step_title, truncate(error, MAX_ERROR_CHARS)),
         risk_level: String::new(),
         run_ref: run_ref_from_id(run_id),
         created_at: now_seconds(),
@@ -460,8 +463,14 @@ mod tests {
     fn empty_events_means_subscribe_all() {
         // 新加通道时不填 events 也要能收到，否则用户会以为功能坏了。
         assert!(accepts(&channel("dingtalk", &[], ""), &note("R4")));
-        assert!(accepts(&channel("dingtalk", &["approval.requested"], ""), &note("R4")));
-        assert!(!accepts(&channel("dingtalk", &["run.failed"], ""), &note("R4")));
+        assert!(accepts(
+            &channel("dingtalk", &["approval.requested"], ""),
+            &note("R4")
+        ));
+        assert!(!accepts(
+            &channel("dingtalk", &["run.failed"], ""),
+            &note("R4")
+        ));
     }
 
     #[test]
@@ -511,7 +520,10 @@ mod tests {
     fn approval_notification_uses_a_stable_dedupe_key() {
         let first = approval_notification("workflow:run:STEP", "标题", "说明", "r4");
         let second = approval_notification("workflow:run:STEP", "标题", "说明", "R4");
-        assert_eq!(first.dedupe_key, second.dedupe_key, "同一审批的重推必须去重");
+        assert_eq!(
+            first.dedupe_key, second.dedupe_key,
+            "同一审批的重推必须去重"
+        );
         assert_eq!(first.risk_level, "R4", "风险等级统一大写");
     }
 }

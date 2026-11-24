@@ -23,6 +23,7 @@ use std::os::windows::process::CommandExt;
 use crate::api::ai::{fetch_client_credential, fetch_managed_service_revision, AIClientCredential};
 
 pub(crate) mod client_source;
+pub(crate) mod deepseek_harness;
 use crate::app::ai_clients::{backup_and_write, workbuddy_executable_exists};
 use crate::store::ai_services::{AIServiceEndpoint, AIServiceProtocolFamily, CustomAIService};
 use crate::Options;
@@ -542,6 +543,7 @@ pub(crate) fn adapter_for(target: &str) -> Option<&'static dyn AIClientAdapter> 
         "claude-code" => Some(&ClaudeCodeAdapter),
         "claude-desktop" => Some(&ClaudeDesktopAdapter),
         "opencode" => Some(&OpenCodeAdapter),
+        "deepseek-harness" => Some(&deepseek_harness::DeepSeekHarnessAdapter),
         // 声明式适配表：新增同类客户端只加一行数据。
         _ => declarative_provider_adapters()
             .into_iter()
@@ -560,6 +562,7 @@ pub(crate) fn known_adapters() -> Vec<&'static dyn AIClientAdapter> {
         &ClaudeCodeAdapter,
         &ClaudeDesktopAdapter,
         &OpenCodeAdapter,
+        &deepseek_harness::DeepSeekHarnessAdapter,
     ];
     adapters.extend(declarative_provider_adapters());
     adapters
@@ -984,6 +987,10 @@ pub(crate) struct AIProviderImportPlan {
     pub will_write: Vec<String>,
     pub will_backup: Vec<String>,
     pub detail: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub revision: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub current_service: String,
 }
 
 #[derive(Debug, Serialize, Default)]
@@ -1051,6 +1058,9 @@ pub(crate) fn plan_with_service(
     action: &str,
     service: &str,
 ) -> Result<AIProviderImportPlan, Box<dyn Error>> {
+    if target.trim() == crate::runtime::acp::deepseek_harness::TARGET {
+        return deepseek_harness::plan_registration(options, action, service);
+    }
     let adapter = adapter_for(target).ok_or_else(|| format!("不支持的 AI 客户端：{target}"))?;
     let status = status(options)
         .targets
@@ -1083,6 +1093,8 @@ fn plan_for(target: &str, action: &str, status: &AIProviderImportStatus) -> AIPr
         will_write,
         will_backup,
         detail: status.detail.clone(),
+        revision: String::new(),
+        current_service: String::new(),
     }
 }
 
@@ -1222,6 +1234,9 @@ pub(crate) fn import(
     expected_user_id: &str,
     request: &AIProviderImportRequest,
 ) -> Result<AIProviderImportResult, Box<dyn Error>> {
+    if request.target.trim() == crate::runtime::acp::deepseek_harness::TARGET {
+        return deepseek_harness::import_registered(options, expected_user_id, request);
+    }
     let adapter = adapter_for(&request.target)
         .ok_or_else(|| format!("不支持的 AI 客户端：{}", request.target))?;
     let target = request.target.trim();
@@ -1403,7 +1418,7 @@ fn adapter_projection_schema(target: &str) -> String {
 }
 
 fn adapter_requires_restart(target: &str) -> bool {
-    !matches!(target.trim(), "vscode" | "cc-switch")
+    !matches!(target.trim(), "vscode" | "cc-switch" | "deepseek-harness")
 }
 
 fn profile_projection_revision(
@@ -3227,13 +3242,23 @@ pub(crate) fn sync_binding_with_drift_consent(
     let Some(binding) = bindings.clients.get_mut(target) else {
         return Err("同步后绑定簿记丢失".into());
     };
-    record_applied_fields(options, target, binding);
+    // Harness registration already persists applied metadata in its rollback scope.
+    // A second binding save would create an unprotected failure after commit.
+    let already_recorded = target == crate::runtime::acp::deepseek_harness::TARGET
+        && binding.mode != BINDING_MODE_GATEWAY;
+    if !already_recorded {
+        record_applied_fields(options, target, binding);
+    }
     let desired = desired_state_for_binding(options, target, binding);
-    mark_binding_applied(binding, &desired);
+    if !already_recorded {
+        mark_binding_applied(binding, &desired);
+    }
     let desired_revision = desired.desired_revision;
     let applied_revision = binding.applied_revision.clone();
     let restart_required = desired.restart_required;
-    save_import_bindings(options, &bindings)?;
+    if !already_recorded {
+        save_import_bindings(options, &bindings)?;
+    }
     Ok(AIProviderSyncResult {
         ok: true,
         target: target.to_string(),
@@ -3289,6 +3314,9 @@ pub(crate) fn cancel(
     options: &Options,
     target: &str,
 ) -> Result<AIProviderImportCancelResult, Box<dyn Error>> {
+    if target.trim() == crate::runtime::acp::deepseek_harness::TARGET {
+        return deepseek_harness::cancel_registration(options, None);
+    }
     let adapter = adapter_for(target).ok_or_else(|| format!("不支持的 AI 客户端：{target}"))?;
     let bindings = load_import_bindings(options);
     let restore = bindings
@@ -10458,7 +10486,7 @@ mod tests {
             assert!(ids.insert(id), "duplicate adapter id: {id}");
             assert!(!adapter.display_name().trim().is_empty());
         }
-        assert_eq!(adapters.len(), 15);
+        assert_eq!(adapters.len(), 16);
         for target in [
             "vscode",
             "cc-switch",
@@ -10469,6 +10497,7 @@ mod tests {
             "claude-code",
             "claude-desktop",
             "opencode",
+            "deepseek-harness",
             "continue",
             "aider",
             "crush",

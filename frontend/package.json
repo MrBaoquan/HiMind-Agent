@@ -1,5 +1,9 @@
 {
   "scripts": {
+    "check:help-center": "node --experimental-strip-types scripts/check-help-center.mts",
+    "check:help-center-browser": "node scripts/check-help-center.browser.mjs",
+    "check:managed-conversation": "node --experimental-strip-types scripts/check-managed-conversation.mts",
+    "check:managed-conversation-browser": "node scripts/check-managed-conversation.browser.mjs",
     "build": "node scripts/remediation/service-ui-build.mjs",
     "dev": "vite --host 127.0.0.1",
     "check:start-form": "node --experimental-strip-types scripts/check-start-form.mts",
@@ -40,7 +44,7 @@
     "check:workspace-project-model": "node --experimental-strip-types scripts/check-workspace-project-model.mts",
     "check:workspace-hierarchy-browser": "node scripts/check-workspace-hierarchy.browser.mjs",
     "check:session-history-browser": "node scripts/check-session-history.browser.mjs",
-    "check:ui": "npm run check:start-form && npm run check:workflow-option-sources && npm run check:run-view && npm run check:workflow-approval && npm run check:interaction-form && npm run check:notification-channels && npm run check:workflow-graph && npm run check:workflow-process && npm run check:market-catalog && npm run check:task-view && npm run check:workspace-project-model && npm run check:task-center-model && npm run check:mission-deep-link && npm run check:mission-assignment-ui && npm run check:shell-structure && npm run check:icon-version && npm run check:quick-access && npm run check:status-copy && npm run check:extension-activation-status && npm run check:development-local-only && npm run check:ai-service-presets && npm run check:ai-service-onboarding && npm run check:ai-balance-matching && npm run check:ai-service-routing && npm run check:gateway-profile-ui && npm run check:text-layout && npm run check:operation-plan && npm run check:projection-requeue && npm run check:acp-profiles && npm run check:runtime-providers && npm run check:mcp-servers && npm run check:settings-ia && npm run check:engine && npm run check:copy && npm run check:design-tokens",
+    "check:ui": "npm run check:start-form && npm run check:workflow-option-sources && npm run check:run-view && npm run check:workflow-approval && npm run check:interaction-form && npm run check:notification-channels && npm run check:workflow-graph && npm run check:workflow-process && npm run check:market-catalog && npm run check:task-view && npm run check:workspace-project-model && npm run check:task-center-model && npm run check:mission-deep-link && npm run check:mission-assignment-ui && npm run check:shell-structure && npm run check:icon-version && npm run check:quick-access && npm run check:status-copy && npm run check:extension-activation-status && npm run check:development-local-only && npm run check:ai-service-presets && npm run check:ai-service-onboarding && npm run check:ai-balance-matching && npm run check:ai-service-routing && npm run check:gateway-profile-ui && npm run check:text-layout && npm run check:operation-plan && npm run check:projection-requeue && npm run check:acp-profiles && npm run check:runtime-providers && npm run check:mcp-servers && npm run check:settings-ia && npm run check:engine && npm run check:copy && npm run check:design-tokens && npm run check:help-center",
     "check:workflow-approval": "node --experimental-strip-types scripts/check-workflow-approval.mts",
     "check:interaction-form": "node --experimental-strip-types scripts/check-interaction-form.mts",
     "check:notification-channels": "node --experimental-strip-types scripts/check-notification-channels.mts",
@@ -54,8 +58,11 @@
     "lucide": "^0.468.0",
     "lucide-react": "^0.468.0",
     "morphicons": "^1.7.1",
+    "qrcode.react": "4.2.0",
     "react": "latest",
-    "react-dom": "latest"
+    "react-dom": "latest",
+    "react-markdown": "^10.1.0",
+    "remark-gfm": "^4.0.1"
   },
   "devDependencies": {
     "@types/react": "latest",

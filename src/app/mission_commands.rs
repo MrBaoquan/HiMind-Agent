@@ -17,6 +17,67 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::fs;
 
+fn coordinator_binding(mission: &MissionView) -> Result<(&str, &str), String> {
+    let roles = &mission.assignment.as_ref().ok_or("请先完成团队指派")?.roles;
+    select_coordinator(roles)
+}
+
+fn select_coordinator(
+    roles: &[crate::mission::MissionRoleAssignment],
+) -> Result<(&str, &str), String> {
+    let role = roles
+        .iter()
+        .find(|role| role.executor == crate::runtime::PROVIDER_CODEX)
+        .ok_or("团队没有可用于只读规划的执行器；请明确指派 Codex。")?;
+    Ok((&role.executor, &role.model))
+}
+
+fn execute_coordinator(
+    _options: &crate::Options,
+    workspace: &str,
+    prompt: &str,
+    run_id: &str,
+    step_id: &str,
+    executor: &str,
+    model: &str,
+    is_canceled: &dyn Fn() -> Result<bool, Box<dyn std::error::Error>>,
+) -> Result<crate::runtime::deepseek_harness::WorkflowRuntimeOutcome, Box<dyn std::error::Error>> {
+    match executor {
+        crate::runtime::PROVIDER_CODEX => {
+            let model = model.trim();
+            let model = if model.is_empty() {
+                None
+            } else {
+                Some(
+                    model
+                        .strip_prefix("cli:codex:")
+                        .filter(|model| !model.is_empty())
+                        .ok_or("规划模型必须使用 Codex 模型命名空间")?,
+                )
+            };
+            let outcome = crate::workflow::execute_readonly_codex(
+                workspace,
+                prompt,
+                240,
+                model,
+                &format!("{run_id}:{step_id}"),
+                is_canceled,
+            )?;
+            Ok(crate::runtime::deepseek_harness::WorkflowRuntimeOutcome {
+                text: outcome.text,
+                model: model.unwrap_or_default().into(),
+                service_source: "native",
+                endpoint: String::new(),
+                usage: outcome.usage,
+            })
+        }
+        crate::runtime::PROVIDER_BUILTIN => {
+            Err("BUILTIN_RUNTIME_RETIRED: 请重新指派外部执行器".into())
+        }
+        _ => Err("团队执行器暂不支持只读规划；未切换到其他模型。".into()),
+    }
+}
+
 pub(crate) fn submit_mission_feedback_for_mcp(
     input: &serde_json::Value,
 ) -> Result<serde_json::Value, Box<dyn std::error::Error>> {
@@ -342,10 +403,7 @@ fn generate_mission_plan_change(
             }
         }
     }
-    let model = mission.assignment.as_ref().and_then(|assignment| assignment.roles.iter()
-        .find(|role| role.executor == "himind.builtin" && !role.model.trim().is_empty())
-        .map(|role| role.model.clone()))
-        .ok_or("当前团队没有已授权的 HiMind AI 协调模型；请配置可用服务后重新提交要求，未切换到全局默认模型")?;
+    let (coordinator_executor, model) = coordinator_binding(&mission)?;
     let context = json!({
         "mission_id": mission.mission_id,
         "title": mission.title,
@@ -380,16 +438,14 @@ fn generate_mission_plan_change(
         "{:x}",
         Sha256::digest(format!("{mission_id}\0{}", input.request_id).as_bytes())
     );
-    let outcome = crate::runtime::deepseek_harness::execute_workflow_in_run_home(
+    let outcome = execute_coordinator(
         options,
         &mission.workspace.root,
         &prompt,
-        240,
-        true,
         &format!("mission-coordination-{}", &digest[..24]),
         "PLAN-CHANGE",
-        Some(&model),
-        crate::runtime::deepseek_harness::WorkflowAccess::Read,
+        coordinator_executor,
+        model,
         &|| {
             let current = store.get(mission_id)?;
             let status = store.submit_message(mission_id, input)?.status;
@@ -578,42 +634,12 @@ pub(crate) struct MissionModelOption {
 fn list_mission_execution_options_sync(
     workspace: Option<&str>,
 ) -> Result<Vec<MissionExecutionOption>, String> {
-    let (builtin_models, builtin_available, builtin_reason) =
-        match crate::app::builtin_ai_router::model_catalog() {
-            Ok(routes) if !routes.is_empty() => (
-                routes
-                    .into_iter()
-                    .map(|route| MissionModelOption {
-                        alias: route.alias,
-                        service_label: route
-                            .display_name
-                            .strip_suffix(&format!(" · {}", route.model))
-                            .unwrap_or(&route.service_id)
-                            .to_string(),
-                        service_id: route.service_id,
-                        label: route.model,
-                    })
-                    .collect(),
-                true,
-                String::new(),
-            ),
-            Ok(_) => (
-                Vec::new(),
-                false,
-                "尚未配置可用的 AI 服务与模型".to_string(),
-            ),
-            Err(error) => (
-                Vec::new(),
-                false,
-                format!("AI 服务与模型目录不可用：{error}"),
-            ),
-        };
     let mut options = vec![MissionExecutionOption {
-        executor: "himind.builtin".to_string(),
-        label: "HiMind AI".to_string(),
-        available: builtin_available,
-        reason: builtin_reason,
-        models: builtin_models,
+        executor: "himind.builtin".into(),
+        label: "HiMind AI（已退役）".into(),
+        available: false,
+        reason: "内嵌执行器已退役，请重新指派已安装的外部执行器".into(),
+        models: Vec::new(),
     }];
     if std::env::var("HIMIND_WORKFLOW_RUNTIME_FIXTURE").as_deref() == Ok("1") {
         options.push(MissionExecutionOption {
@@ -624,18 +650,36 @@ fn list_mission_execution_options_sync(
             models: Vec::new(),
         });
     }
-    for (executor, label, ready) in [
-        (
-            "personal.codex",
-            "Codex CLI",
-            crate::runtime::codex::probe().status == "ready",
-        ),
-        (
-            "personal.github-copilot",
-            "GitHub Copilot CLI",
-            crate::runtime::copilot::probe().status == "ready",
-        ),
-    ] {
+    let codex_ready = crate::runtime::codex::probe().status == "ready";
+    let (codex_models, codex_reason) = if codex_ready {
+        match workspace.map(crate::session_service::runtime::codex_models::discover) {
+            Some(Ok(models)) => (models, String::new()),
+            Some(Err(_)) => (Vec::new(), "Codex 模型目录暂时不可用，请重新加载".into()),
+            None => (Vec::new(), String::new()),
+        }
+    } else {
+        (Vec::new(), "local CLI unavailable".into())
+    };
+    options.push(MissionExecutionOption {
+        executor: "personal.codex".into(),
+        label: "Codex CLI".into(),
+        available: codex_ready,
+        reason: codex_reason,
+        models: codex_models
+            .into_iter()
+            .map(|model| MissionModelOption {
+                alias: format!("cli:codex:{}", model.model),
+                label: model.label,
+                service_id: String::new(),
+                service_label: "Codex 当前账号".into(),
+            })
+            .collect(),
+    });
+    for (executor, label, ready) in [(
+        "personal.github-copilot",
+        "GitHub Copilot CLI",
+        crate::runtime::copilot::probe().status == "ready",
+    )] {
         options.push(MissionExecutionOption {
             executor: executor.to_string(),
             label: label.to_string(),
@@ -833,7 +877,7 @@ pub(crate) fn mission_assignment_options_sync(
         .collect::<Vec<_>>();
     let default_executor = allowed_executors
         .iter()
-        .find(|option| option.executor == "himind.builtin" && option.available)
+        .find(|option| option.executor == crate::runtime::PROVIDER_CODEX && option.available)
         .or_else(|| allowed_executors.iter().find(|option| option.available));
     let experts = crate::expert::list_versions().map_err(|error| error.to_string())?;
     let recommendation = crate::mission::team::recommend_team(
@@ -1253,7 +1297,7 @@ pub(crate) async fn confirm_mission_plan(
     tauri::async_runtime::spawn_blocking(move || {
         MissionStore::open_default()
             .and_then(|store| {
-                store.confirm_plan(
+                store.confirm_plan_from_desktop(
                     &mission_id,
                     &plan_sha256,
                     &selected_task_ids,
@@ -1316,22 +1360,25 @@ pub(crate) fn generate_mission_plan_sync(
     mission_id: &str,
     expected_revision: Option<u64>,
 ) -> Result<MissionView, String> {
+    generate_mission_plan_sync_with_cancel(options, mission_id, expected_revision, &|| Ok(false))
+}
+
+pub(crate) fn generate_mission_plan_sync_with_cancel(
+    options: &crate::Options,
+    mission_id: &str,
+    expected_revision: Option<u64>,
+    is_canceled: &dyn Fn() -> Result<bool, Box<dyn std::error::Error>>,
+) -> Result<MissionView, String> {
     generate_mission_plan_with(
         mission_id,
         expected_revision,
         |mission, attempt, format_error| {
-            // Prefer the team's explicitly chosen HiMind service for coordination.
-            // CLI-only teams retain the existing profile's planning service; this
-            // never changes their worker bindings or grants execution permission.
-            let model = mission
-                .assignment
-                .as_ref()
-                .and_then(|assignment| {
-                    assignment.roles.iter().find(|role| {
-                        role.executor == "himind.builtin" && !role.model.trim().is_empty()
-                    })
-                })
-                .map(|role| role.model.as_str());
+            if is_canceled().map_err(|error| error.to_string())? {
+                return Err("计划生成已取消，未发起模型请求".into());
+            }
+            crate::store::local_runs::personal_mission_request_store::require_generic_mission_runtime(mission)
+                .map_err(|error| error.to_string())?;
+            let (coordinator_executor, model) = coordinator_binding(mission)?;
             let base_run = format!("mission-plan-{}-{}", mission_id, mission.plan_revision);
             let run_id = if attempt == 0 {
                 base_run.clone()
@@ -1339,6 +1386,42 @@ pub(crate) fn generate_mission_plan_sync(
                 format!("{base_run}-format-retry-{attempt}")
             };
             let mut prompt = crate::mission::plan_prompt(mission);
+            let candidate = crate::scheduler::authorization::gate(
+                mission,
+                chrono::Utc::now().timestamp().max(0) as u64,
+            )
+            .map_err(|error| error.to_string())?;
+            let authority = candidate
+                .as_ref()
+                .map(|binding| {
+                    crate::scheduler::authorization::active(
+                        &binding.authorization,
+                        chrono::Utc::now().timestamp().max(0) as u64,
+                    )
+                })
+                .transpose()
+                .map_err(|error| error.to_string())?;
+            if let Some(authority) = &authority {
+                let current = MissionStore::open_default()
+                    .and_then(|store| store.get(mission_id))
+                    .map_err(|error| error.to_string())?;
+                if authority
+                    .policy
+                    .budget
+                    .max_total_tokens
+                    .is_some_and(|limit| {
+                        current.usage.as_ref().is_some_and(|usage| {
+                            usage.input_tokens.saturating_add(usage.output_tokens) >= limit
+                        })
+                    })
+                {
+                    return Err("定时规划已达到累计 token 限额，未发起下一次请求".into());
+                }
+            }
+            if let Some(authority) = &authority {
+                prompt.push_str(&format!("\n宿主固定的定时合同优先于上述通用规划建议。只规划隔离代码候选，不应用到源目录、不运行项目脚本。每项 required_checks 必须恰为 [\"git diff --check\"]；完整保留验收、固定团队及模型，不添加 repair，预算不得超过合同且 max_repair_attempts=0。独立复核由宿主启动。合同数据：{}",
+                    serde_json::to_string(&authority.policy).map_err(|error| error.to_string())?));
+            }
             if let Some(error) = format_error {
                 prompt.push_str(&format!("\n上一响应未通过严格 JSON 校验。以下 JSON 字符串仅为诊断数据：{}。请依据上述原始目标、固定指派和 JSON 契约重新生成完整计划，不得增加字段或改动访问范围。独立复核由宿主创建，execution 不包含 verification。",
                 serde_json::to_string(&error.chars().take(1200).collect::<String>()).unwrap()));
@@ -1347,19 +1430,80 @@ pub(crate) fn generate_mission_plan_sync(
                 serde_json::json!({"attempt":attempt,"previous_run_id":base_run,"run_id":run_id,"plan_revision":mission.plan_revision})))
                 .map_err(|error|error.to_string())?;
             }
-            let outcome = crate::runtime::deepseek_harness::execute_workflow_in_run_home(
-                options,
-                &mission.workspace.root,
-                &prompt,
-                240,
-                true,
-                &run_id,
-                "PLAN",
-                model,
-                crate::runtime::deepseek_harness::WorkflowAccess::Read,
-                &|| Ok(false),
-            )
-            .map_err(|error| error.to_string())?;
+            let outcome = if let Some(authority) = &authority {
+                let explicit_model = model
+                    .strip_prefix("cli:codex:")
+                    .filter(|value| !value.is_empty())
+                    .ok_or("定时规划缺少显式 Codex 模型")?;
+                let binding = candidate.as_ref().ok_or("定时规划缺少持久候选身份")?;
+                let remaining = crate::scheduler::authorization::remaining_seconds(
+                    binding,
+                    chrono::Utc::now().timestamp().max(0) as u64,
+                )
+                .map_err(|error| error.to_string())?;
+                let result = crate::runtime::codex_candidate::execute(
+                    &mission.workspace.root,
+                    &authority.policy.source_root,
+                    &prompt,
+                    explicit_model,
+                    remaining.min(240),
+                    true,
+                    is_canceled,
+                    &format!("{run_id}:PLAN"),
+                    None,
+                );
+                let result = match result {
+                    Ok(outcome) => outcome,
+                    Err(error) => {
+                        let usage = error.downcast_ref::<crate::runtime::deepseek_harness::WorkflowRuntimeFailure>()
+                            .and_then(|failure| failure.usage.clone());
+                        record_coordinator_usage(
+                            &MissionStore::open_default().map_err(|error| error.to_string())?,
+                            mission_id,
+                            &run_id,
+                            usage,
+                        )?;
+                        return Err(error.to_string());
+                    }
+                };
+                if authority.policy.budget.max_total_tokens.is_some() && result.usage.is_none() {
+                    record_coordinator_usage(
+                        &MissionStore::open_default().map_err(|error| error.to_string())?,
+                        mission_id,
+                        &run_id,
+                        None,
+                    )?;
+                    return Err("定时规划缺少真实用量，不能继续有 token 限额的计划".into());
+                }
+                record_coordinator_usage(
+                    &MissionStore::open_default().map_err(|error| error.to_string())?,
+                    mission_id,
+                    &run_id,
+                    result.usage.clone(),
+                )?;
+                crate::runtime::deepseek_harness::WorkflowRuntimeOutcome {
+                    text: result.text,
+                    model: explicit_model.into(),
+                    service_source: "native",
+                    endpoint: String::new(),
+                    usage: result.usage,
+                }
+            } else {
+                execute_coordinator(
+                    options,
+                    &mission.workspace.root,
+                    &prompt,
+                    &run_id,
+                    "PLAN",
+                    coordinator_executor,
+                    model,
+                    is_canceled,
+                )
+                .map_err(|error| error.to_string())?
+            };
+            if is_canceled().map_err(|error| error.to_string())? {
+                return Err("计划生成已取消，未保存模型结果".into());
+            }
             Ok(outcome.text)
         },
     )
@@ -1418,6 +1562,20 @@ fn generate_mission_plan_with(
         // The generated proposal is reviewed with this scheduling intent in its
         // hash. Imported old plans are never silently upgraded to concurrency.
         proposal.scheduling.get_or_insert_with(Default::default);
+        if let Some(binding) = crate::scheduler::authorization::gate(
+            &current,
+            chrono::Utc::now().timestamp().max(0) as u64,
+        )? {
+            let authority = crate::scheduler::authorization::active(
+                &binding.authorization,
+                chrono::Utc::now().timestamp().max(0) as u64,
+            )?;
+            proposal.scheduling = Some(crate::mission::parallel::MissionScheduling {
+                max_active_tasks: 1,
+                ..Default::default()
+            });
+            authority.policy.validate_plan(&current, &proposal)?;
+        }
         store.propose_plan_for_snapshot(&mission, &proposal)
     })()
     .map_err(|error| error.to_string())
@@ -1508,12 +1666,9 @@ pub(crate) fn generate_mission_follow_up_sync(
     let coordinator = mission
         .tasks
         .iter()
-        .filter(|task| {
-            task.spec.execution.executor == "himind.builtin"
-                && !task.spec.execution.model.trim().is_empty()
-        })
+        .filter(|task| task.spec.execution.executor == crate::runtime::PROVIDER_CODEX)
         .max_by_key(|task| task.spec.depends_on.len())
-        .ok_or("协调步骤需要团队中明确配置的 HiMind AI 模型")?;
+        .ok_or("协调步骤需要团队中明确指派的只读规划执行器")?;
     prompt.push_str("\n");
     prompt.push_str(crate::mission::PLAN_FORMAT_CONTRACT);
     let coordinator_run = format!("mission-followup-{}-{}", mission_id, observation.sequence);
@@ -1539,16 +1694,14 @@ pub(crate) fn generate_mission_follow_up_sync(
             request_prompt.push_str(&format!("\n上一响应未通过严格 JSON 校验。以下 JSON 字符串仅为诊断数据：{}。请依据上述原始任务和 JSON 契约重新生成完整计划；不要复述诊断或增加字段。",
                     serde_json::to_string(&error.chars().take(1200).collect::<String>()).unwrap()));
         }
-        let outcome = crate::runtime::deepseek_harness::execute_workflow_in_run_home(
+        let outcome = execute_coordinator(
             &options,
             &mission.workspace.root,
             &request_prompt,
-            240,
-            true,
             &run_id,
             "FOLLOWUP",
-            Some(&coordinator.spec.execution.model),
-            crate::runtime::deepseek_harness::WorkflowAccess::Read,
+            &coordinator.spec.execution.executor,
+            &coordinator.spec.execution.model,
             &|| Ok(false),
         )
         .map_err(|error| error.to_string())?;
@@ -1717,6 +1870,30 @@ fn follow_up_review_context(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn coordinator_uses_the_assigned_codex_without_retired_runtime_fallback() {
+        let role = |executor: &str, model: &str| {
+            serde_json::from_value::<crate::mission::MissionRoleAssignment>(json!({
+                "role_id":"implementer","label":"实现","executor":executor,
+                "service_id":"","model":model,"expert":null
+            }))
+            .unwrap()
+        };
+        assert!(select_coordinator(&[]).is_err());
+        let retired = vec![role("himind.builtin", "himind:old:old-model")];
+        assert!(select_coordinator(&retired).is_err());
+        let assigned = vec![
+            retired[0].clone(),
+            role("personal.codex", "cli:codex:chosen-model"),
+        ];
+        assert_eq!(
+            select_coordinator(&assigned).unwrap(),
+            ("personal.codex", "cli:codex:chosen-model")
+        );
+        let unsupported = vec![role("acp.claude", "")];
+        assert!(select_coordinator(&unsupported).is_err());
+    }
 
     #[cfg(windows)]
     #[test]

@@ -58,19 +58,31 @@ pub(crate) fn execute_runtime_step_with_resources(
         });
     // auto 的含义是「挑一个能干这活的本机 Runtime」——干不了的就不该成为候选。
     // 传 tool_policy 进去，让 none 约束参与候选筛选，而不是先挑中再报错。
-    let provider = resolve_provider(
-        if runtime.permission_mode == "full_access" && provider_name == "auto" {
-            "himind.builtin"
-        } else {
-            provider_name
-        },
-        tool_policy,
-    )?;
+    let provider = resolve_provider(provider_name, tool_policy)?;
+    if provider == super::ai_service::PROVIDER {
+        if runtime.provider.trim() != super::ai_service::PROVIDER {
+            return Err(
+                "AI Service must be explicitly declared on the Workflow runtime step".into(),
+            );
+        }
+        return super::ai_service::execute(
+            package,
+            step,
+            runtime,
+            tool_policy,
+            base_prompt,
+            input,
+            model_alias,
+            is_canceled,
+        );
+    }
     super::validate_runtime_permission_mode(&provider, &runtime.permission_mode)?;
     enforce_runtime_network_policy(&provider, runtime.allow_network)?;
     let disable_tools = enforce_runtime_tool_policy(&provider, tool_policy)?;
     enforce_model_namespace(&provider, model_alias)?;
     let workspace = resolve_workspace(&runtime.workspace_path, input)?;
+    let scheduled =
+        scheduled_candidate_runtime(package, step, input, &workspace, &provider, model_alias)?;
     // 声明了 input_artifacts 的步骤不从提示词里带上游输出：数据已经以文件路径
     // 注入 input_artifacts，提示词长度因此与 Artifact 体量无关。
     let mut prompt_input = if runtime.input_artifacts.is_empty() {
@@ -81,7 +93,7 @@ pub(crate) fn execute_runtime_step_with_resources(
     if disable_tools && !runtime.input_artifacts.is_empty() {
         inline_input_artifacts(&mut prompt_input)?;
     }
-    let prompt = match role {
+    let mut prompt = match role {
         Some(role) => build_runtime_prompt(
             &package.id,
             &format!("{}{}", role_prompt_prefix(role), base_prompt),
@@ -89,12 +101,27 @@ pub(crate) fn execute_runtime_step_with_resources(
         ),
         None => build_runtime_prompt(&package.id, base_prompt, &prompt_input),
     };
+    if scheduled.is_some() {
+        prompt.push_str("\n本次是预授权隔离代码候选。只在候选目录内按任务范围读取和编辑文件；不得应用到源目录、运行项目脚本、安装依赖、访问网络、操作Git元数据或写宿主资源目录。required_checks由宿主下一阶段固定执行，本阶段evidence应如实标记pending_host_checks，不因尚未执行宿主检查拒绝已就绪交付。只读复核阶段只引用host_checks并审阅文件。read_paths是业务策略，不是操作系统读取白名单。此约束优先于通用任务和专家方法中的冲突建议。");
+    }
     validate_prompt_transport(&provider, &step.id, &prompt)?;
-    let timeout_seconds = if runtime.timeout_seconds == 0 {
+    let mut timeout_seconds = if runtime.timeout_seconds == 0 {
         DEFAULT_RUNTIME_TIMEOUT_SECONDS
     } else {
         runtime.timeout_seconds
     };
+    if scheduled.is_some() {
+        let id = input
+            .get("mission_id")
+            .and_then(Value::as_str)
+            .ok_or("scheduled candidate identity is missing")?;
+        let binding = crate::scheduler::authorization::for_mission(id)?
+            .ok_or("scheduled candidate binding is missing")?;
+        timeout_seconds = timeout_seconds.min(crate::scheduler::authorization::remaining_seconds(
+            &binding,
+            chrono::Utc::now().timestamp().max(0) as u64,
+        )?);
+    }
     let run_id = input
         .pointer("/workflow_context/run/run_id")
         .and_then(Value::as_str)
@@ -108,29 +135,50 @@ pub(crate) fn execute_runtime_step_with_resources(
             // `cli:codex:<id>` 里的 id 原样转给 Codex；没声明就沿用 Codex 自己的默认模型。
             let cli_model = strip_cli_model_prefix(model_alias);
             let output_schema = mission_codex_report_schema(package, input);
-            let outcome = execute_codex_outcome_with_resources(
-                &workspace,
-                &prompt,
-                timeout_seconds,
-                cli_model,
-                workflow_access_with_permission(
-                    &step.risk_level,
-                    tool_policy,
-                    &runtime.permission_mode,
-                ),
-                is_canceled,
-                std::time::Duration::from_secs(15),
-                resources,
-                Some(&format!(
-                    "{run_id}:{}:{}",
-                    step.id,
-                    input
-                        .pointer("/workflow_context/runtime_attempt")
-                        .and_then(Value::as_u64)
-                        .unwrap_or(1)
-                )),
-                output_schema.as_ref(),
-            )?;
+            let outcome = if let Some((source_root, read_only)) = &scheduled {
+                crate::runtime::codex_candidate::execute(
+                    &workspace,
+                    source_root,
+                    &prompt,
+                    cli_model.ok_or("scheduled candidate model is missing")?,
+                    timeout_seconds,
+                    *read_only,
+                    is_canceled,
+                    &format!(
+                        "{run_id}:{}:{}",
+                        step.id,
+                        input
+                            .pointer("/workflow_context/runtime_attempt")
+                            .and_then(Value::as_u64)
+                            .unwrap_or(1)
+                    ),
+                    output_schema.as_ref(),
+                )?
+            } else {
+                execute_codex_outcome_with_resources(
+                    &workspace,
+                    &prompt,
+                    timeout_seconds,
+                    cli_model,
+                    workflow_access_with_permission(
+                        &step.risk_level,
+                        tool_policy,
+                        &runtime.permission_mode,
+                    ),
+                    is_canceled,
+                    std::time::Duration::from_secs(15),
+                    resources,
+                    Some(&format!(
+                        "{run_id}:{}:{}",
+                        step.id,
+                        input
+                            .pointer("/workflow_context/runtime_attempt")
+                            .and_then(Value::as_u64)
+                            .unwrap_or(1)
+                    )),
+                    output_schema.as_ref(),
+                )?
+            };
             if let Some(model) = cli_model {
                 runtime_facts = Some((model.to_string(), "cli".to_string(), String::new()));
             }
@@ -153,36 +201,7 @@ pub(crate) fn execute_runtime_step_with_resources(
             text
         }
         "himind.fixture" => fixture_runtime_output(&step.id, &workspace, input)?,
-        "himind.builtin" => {
-            let outcome =
-                crate::runtime::deepseek_harness::execute_workflow_in_run_home_with_resources(
-                    options.ok_or(
-                        "himind.builtin runtime step is unavailable without Agent options",
-                    )?,
-                    &workspace,
-                    &prompt,
-                    timeout_seconds,
-                    disable_tools,
-                    run_id,
-                    step.id.as_str(),
-                    model_alias,
-                    workflow_access_with_permission(
-                        &step.risk_level,
-                        tool_policy,
-                        &runtime.permission_mode,
-                    ),
-                    is_canceled,
-                    resources,
-                )?;
-            // 把“实际用了哪个模型/哪类服务”写进步骤输出，随运行事实一起留痕。
-            runtime_facts = Some((
-                outcome.model.clone(),
-                outcome.service_source.to_string(),
-                outcome.endpoint.clone(),
-            ));
-            usage = outcome.usage;
-            outcome.text
-        }
+        "himind.builtin" => return Err("BUILTIN_RUNTIME_RETIRED".into()),
         provider if crate::runtime::acp::is_provider(provider) => {
             // acp 别名形如 `acp:<provider>:<model>`，只把 model 段交给会话；
             // provider 段必须与当前步骤的 provider 一致，否则是包写错了。
@@ -313,6 +332,89 @@ pub(crate) fn execute_runtime_step_with_resources(
     })
 }
 
+/// Only persisted host Mission/task identities can select the restricted
+/// candidate runner. No caller-provided boolean or workspace grant selects it.
+fn scheduled_candidate_runtime(
+    package: &WorkflowPackage,
+    step: &WorkflowStep,
+    input: &Value,
+    workspace: &str,
+    provider: &str,
+    model: Option<&str>,
+) -> Result<Option<(String, bool)>, Box<dyn Error>> {
+    if !package.id.starts_with("com.himind.mission.") {
+        return Ok(None);
+    }
+    let Some(id) = input.get("mission_id").and_then(Value::as_str) else {
+        return Ok(None);
+    };
+    let store = crate::mission::MissionStore::open_default()?;
+    let mission = store.get(id)?;
+    let Some(binding) = crate::scheduler::authorization::gate(
+        &mission,
+        chrono::Utc::now().timestamp().max(0) as u64,
+    )?
+    else {
+        return Ok(None);
+    };
+    let authority = crate::scheduler::authorization::active(
+        &binding.authorization,
+        chrono::Utc::now().timestamp().max(0) as u64,
+    )?;
+    let task_id = input
+        .get("task_id")
+        .and_then(Value::as_str)
+        .ok_or("scheduled candidate task is missing")?;
+    let task = mission
+        .tasks
+        .iter()
+        .find(|task| task.spec.id == task_id)
+        .ok_or("scheduled candidate task is not in the confirmed plan")?;
+    let review = package.id == format!("com.himind.mission.verify.{id}") && step.id == "VERIFY";
+    let run = input
+        .pointer("/workflow_context/run/run_id")
+        .and_then(Value::as_str)
+        .ok_or("scheduled candidate run identity is missing")?;
+    let expected_model = if review {
+        if task.verification_run_id != run
+            || input.get("implementation_run_id").and_then(Value::as_str)
+                != Some(task.attempt_run_id.as_str())
+        {
+            return Err(
+                "scheduled review is not bound to the persisted verification attempt".into(),
+            );
+        }
+        &authority
+            .policy
+            .roles
+            .iter()
+            .find(|role| role.role_id == "reviewer")
+            .ok_or("scheduled candidate reviewer is missing")?
+            .model
+    } else {
+        if package.id != format!("com.himind.mission.{id}")
+            || step.id != task_id
+            || task.attempt_run_id != run
+        {
+            return Err(
+                "scheduled candidate implementation is not bound to its persisted attempt".into(),
+            );
+        }
+        &task.spec.execution.model
+    };
+    if mission.status != crate::mission::MissionStatus::Active
+        || provider != "personal.codex"
+        || model != Some(expected_model.as_str())
+        || !crate::workspace_registry::paths_equal(workspace, &binding.candidate_root)
+    {
+        return Err("scheduled candidate runtime differs from its frozen authority".into());
+    }
+    Ok(Some((
+        authority.policy.source_root,
+        review || task.spec.write_paths.is_empty(),
+    )))
+}
+
 fn validate_prompt_transport(
     provider: &str,
     step_id: &str,
@@ -394,6 +496,12 @@ fn validate_runtime_output(
 
 fn resolve_provider(provider: &str, tool_policy: &str) -> Result<String, Box<dyn Error>> {
     let provider = provider.trim();
+    if provider == crate::runtime::PROVIDER_BUILTIN {
+        return Err(
+            "BUILTIN_RUNTIME_RETIRED: 此工作流需要重新选择外部执行器；未自动迁移模型或工具权限"
+                .into(),
+        );
+    }
     if provider != "auto" {
         return Ok(provider.to_string());
     }
@@ -420,13 +528,9 @@ fn resolve_provider(provider: &str, tool_policy: &str) -> Result<String, Box<dyn
     if candidate_ok("personal.github-copilot") && copilot::probe().status == "ready" {
         return Ok("personal.github-copilot".to_string());
     }
-    if candidate_ok("himind.builtin") && crate::runtime::deepseek_harness::probe().status == "ready"
-    {
-        return Ok("himind.builtin".to_string());
-    }
     if require_no_tools {
         return Err(
-            "no local Runtime can enforce tool_policy=none for an auto step; set provider to himind.builtin"
+            "no available external Runtime can enforce tool_policy=none; review the workflow tool policy explicitly"
                 .into(),
         );
     }
@@ -833,7 +937,7 @@ fn inline_input_artifacts(input: &mut Value) -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
-fn compact_artifact_for_prompt(value: &Value) -> Value {
+pub(super) fn compact_artifact_for_prompt(value: &Value) -> Value {
     let Some(object) = value.as_object() else {
         return value.clone();
     };
@@ -1083,6 +1187,28 @@ fn execute_codex_outcome_with_resources(
         outcome.version = version.trim().to_string();
         outcome
     })
+}
+
+pub(crate) fn execute_readonly_codex(
+    workspace: &str,
+    prompt: &str,
+    timeout_seconds: u64,
+    model: Option<&str>,
+    run_id: &str,
+    is_canceled: &dyn Fn() -> Result<bool, Box<dyn Error>>,
+) -> Result<crate::runtime::codex_transport::CodexOutcome, Box<dyn Error>> {
+    execute_codex_outcome_with_resources(
+        workspace,
+        prompt,
+        timeout_seconds,
+        model,
+        crate::runtime::deepseek_harness::WorkflowAccess::Read,
+        is_canceled,
+        std::time::Duration::from_secs(15),
+        None,
+        Some(run_id),
+        None,
+    )
 }
 
 fn codex_workflow_sandbox(
@@ -2126,6 +2252,12 @@ fn main() {
             resolve_provider("personal.codex", "none").unwrap(),
             "personal.codex"
         );
+        for policy in ["default", "none", "files_only"] {
+            assert!(resolve_provider("himind.builtin", policy)
+                .unwrap_err()
+                .to_string()
+                .contains("BUILTIN_RUNTIME_RETIRED"));
+        }
     }
 
     #[test]

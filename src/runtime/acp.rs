@@ -36,6 +36,8 @@ use crate::runtime::{execute_managed, AgentRunEnvelope};
 use crate::Options;
 
 mod catalog;
+pub(crate) mod deepseek_chat_only;
+pub(crate) mod deepseek_harness;
 pub(crate) use catalog::session_catalog;
 
 const ACP_PROTOCOL_VERSION: i64 = 1;
@@ -577,10 +579,13 @@ pub(crate) fn probe_installations() -> Vec<RuntimeInstallationReport> {
             }]
         }
     };
-    profiles
+    let mut reports: Vec<_> = profiles
         .into_iter()
+        .filter(|(provider, _)| provider != deepseek_harness::PROVIDER)
         .map(|(provider, profile)| installation_report(&provider, &profile))
-        .collect()
+        .collect();
+    reports.push(deepseek_harness::installation_report());
+    reports
 }
 
 fn installation_report(provider: &str, profile: &AcpProfile) -> RuntimeInstallationReport {
@@ -883,8 +888,11 @@ impl AcpProcess {
         // Discovery must use an installed adapter. An npx bootstrap otherwise
         // retries registry downloads while its inherited pipes keep cleanup
         // waiting, blocking every executor's assignment directory.
-        if plan.probe_only && executable.file_stem().and_then(std::ffi::OsStr::to_str)
-            .is_some_and(|name| name.eq_ignore_ascii_case("npx"))
+        if plan.probe_only
+            && executable
+                .file_stem()
+                .and_then(std::ffi::OsStr::to_str)
+                .is_some_and(|name| name.eq_ignore_ascii_case("npx"))
         {
             command.env("npm_config_offline", "true");
         }
@@ -927,7 +935,9 @@ impl AcpProcess {
                         reader_trace.record("in", &value);
                         // Usage comes from the ACP response, never from the agent's prose.
                         if let Some(usage) = value.pointer("/result/usage").and_then(acp_usage) {
-                            if let Ok(mut state) = reader_shared.state.lock() { state.usage = Some(usage); }
+                            if let Ok(mut state) = reader_shared.state.lock() {
+                                state.usage = Some(usage);
+                            }
                         }
                     }
                     if inbound_tx.unbounded_send(Ok(line)).is_err() {
@@ -1233,7 +1243,6 @@ impl AcpProcess {
     }
 }
 
-
 impl Drop for AcpProcess {
     fn drop(&mut self) {
         self.terminate();
@@ -1242,8 +1251,13 @@ impl Drop for AcpProcess {
 
 fn session_failure(process: AcpProcess, message: &str) -> String {
     let stderr = process.finish().unwrap_or_else(|error| error.to_string());
-    let stderr = crate::approval::manager::redact_message(&process::summarize_output(stderr.trim(), 2_000));
-    if stderr.is_empty() { message.to_string() } else { format!("{message}; ACP stderr: {stderr}") }
+    let stderr =
+        crate::approval::manager::redact_message(&process::summarize_output(stderr.trim(), 2_000));
+    if stderr.is_empty() {
+        message.to_string()
+    } else {
+        format!("{message}; ACP stderr: {stderr}")
+    }
 }
 
 /// 权限结果 → SDK 的类型化回包。落库沿用自研时期的形状：
@@ -1327,9 +1341,17 @@ async fn drive_session(
         .as_ref()
         .map(|option| option.current.clone())
         .unwrap_or_default();
-    let model_choices = model_config.as_ref().map(|config| config.choices.clone()).unwrap_or_default();
+    let model_choices = model_config
+        .as_ref()
+        .map(|config| config.choices.clone())
+        .unwrap_or_default();
     if plan.probe_only {
-        return Ok(AcpSessionOutcome { session_id, stop_reason: "catalog".into(), model: effective_model, model_choices });
+        return Ok(AcpSessionOutcome {
+            session_id,
+            stop_reason: "catalog".into(),
+            model: effective_model,
+            model_choices,
+        });
     }
     // 克隆一份：`plan` 是引用，而 `send_request(...).await` 要求参数不借自函数栈。
     if let Some(requested) = plan.requested_model.clone() {
@@ -1395,11 +1417,19 @@ fn acp_usage(value: &Value) -> Option<crate::agent_core_contracts::LocalRunUsage
     let output = value.get("outputTokens")?.as_u64()?;
     // ACP inputTokens excludes cached reads for some agents. Preserve the reported
     // total without counting cache fields twice when they are already included.
-    let total = value.get("totalTokens").and_then(Value::as_u64).unwrap_or(input.saturating_add(output));
-    if total < output || total < input { return None; }
+    let total = value
+        .get("totalTokens")
+        .and_then(Value::as_u64)
+        .unwrap_or(input.saturating_add(output));
+    if total < output || total < input {
+        return None;
+    }
     Some(crate::agent_core_contracts::LocalRunUsage {
-        input_tokens: total - output, output_tokens: output,
-        estimated_cost: 0.0, currency: String::new(), billing_owner: "user".into(),
+        input_tokens: total - output,
+        output_tokens: output,
+        estimated_cost: 0.0,
+        currency: String::new(),
+        billing_owner: "user".into(),
     })
 }
 
@@ -1549,7 +1579,8 @@ fn select_model_config_option(
         .find(|(option, _)| {
             matches!(
                 option.category,
-                Some(SessionConfigOptionCategory::Model) | Some(SessionConfigOptionCategory::ModelConfig)
+                Some(SessionConfigOptionCategory::Model)
+                    | Some(SessionConfigOptionCategory::ModelConfig)
             )
         })
         .or_else(|| {
@@ -1725,11 +1756,17 @@ mod tests {
     #[test]
     #[ignore = "requires a configured ACP executor; handshake only, no model prompt"]
     fn real_acp_catalog_probe() {
-        let provider = std::env::var("HIMIND_ACP_SMOKE_PROVIDER").expect("explicit provider required");
-        let workspace = std::env::var("HIMIND_ACP_SMOKE_ROOT").expect("explicit workspace required");
+        let provider =
+            std::env::var("HIMIND_ACP_SMOKE_PROVIDER").expect("explicit provider required");
+        let workspace =
+            std::env::var("HIMIND_ACP_SMOKE_ROOT").expect("explicit workspace required");
         let started = std::time::Instant::now();
         let result = super::session_catalog(&provider, Some(&workspace));
-        eprintln!("catalog provider={provider} elapsed_ms={} models={:?}", started.elapsed().as_millis(), result.as_ref().map(|catalog| catalog.models.len()));
+        eprintln!(
+            "catalog provider={provider} elapsed_ms={} models={:?}",
+            started.elapsed().as_millis(),
+            result.as_ref().map(|catalog| catalog.models.len())
+        );
         assert!(result.is_ok(), "{result:?}");
     }
     #[test]
@@ -1737,7 +1774,10 @@ mod tests {
         let usage = super::acp_usage(&serde_json::json!({"inputTokens":57058,"outputTokens":207,"totalTokens":83058,"cachedReadTokens":25728})).unwrap();
         assert_eq!(usage.input_tokens + usage.output_tokens, 83058);
         assert!(usage.currency.is_empty());
-        assert!(super::acp_usage(&serde_json::json!({"inputTokens":100,"outputTokens":20,"totalTokens":50})).is_none());
+        assert!(super::acp_usage(
+            &serde_json::json!({"inputTokens":100,"outputTokens":20,"totalTokens":50})
+        )
+        .is_none());
         assert!(super::acp_usage(&serde_json::json!({"used":100})).is_none());
     }
 
@@ -1746,10 +1786,17 @@ mod tests {
     #[test]
     #[ignore = "requires installed/authenticated ACP executor and incurs model usage"]
     fn real_acp_executor_smoke() {
-        let provider = std::env::var("HIMIND_ACP_SMOKE_PROVIDER").expect("explicit provider required");
+        let provider =
+            std::env::var("HIMIND_ACP_SMOKE_PROVIDER").expect("explicit provider required");
         let model = std::env::var("HIMIND_ACP_SMOKE_MODEL").expect("explicit model required");
-        let workspace = std::env::var("HIMIND_ACP_SMOKE_ROOT").expect("explicit isolated directory required");
-        assert!(std::path::Path::new(&workspace).join(".himind-acp-smoke").is_file(), "isolated smoke marker required");
+        let workspace =
+            std::env::var("HIMIND_ACP_SMOKE_ROOT").expect("explicit isolated directory required");
+        assert!(
+            std::path::Path::new(&workspace)
+                .join(".himind-acp-smoke")
+                .is_file(),
+            "isolated smoke marker required"
+        );
         let catalog = super::session_catalog(&provider, Some(&workspace)).unwrap();
         assert!(catalog.models.contains(&model) || catalog.current_model == model);
         let result = super::execute_workflow(&provider, &workspace,
@@ -1758,20 +1805,28 @@ mod tests {
         assert_eq!(result.model, model);
         assert!(!result.session_id.is_empty());
         assert!(result.tool_call_count > 0);
-        assert!(result.denied_client_methods.is_empty(), "{:?}", result.denied_client_methods);
+        assert!(
+            result.denied_client_methods.is_empty(),
+            "{:?}",
+            result.denied_client_methods
+        );
         assert!(result.usage.is_some(), "real usage required");
-        assert!(std::process::Command::new("node").arg("test.mjs").current_dir(&workspace).status().unwrap().success());
+        assert!(std::process::Command::new("node")
+            .arg("test.mjs")
+            .current_dir(&workspace)
+            .status()
+            .unwrap()
+            .success());
         std::fs::write(std::path::Path::new(&workspace).join("host-result.json"), serde_json::to_vec_pretty(&serde_json::json!({
             "provider":provider,"model":model,"session_id":result.session_id,"tools":result.tool_call_count,
             "permissions":result.permission_requests.len(),"usage":result.usage,"host_check":"passed","log_path":result.log_path
         })).unwrap()).unwrap();
     }
     use super::{
-        mcp_server_stdio, permission_outcome, select_model_config_option, AcpAttribution,
-        AcpTrace, HimindMcpSpec, PermissionPolicy, ACP_TRACE_ENVIRONMENT,
+        mcp_server_stdio, permission_outcome, select_model_config_option, AcpAttribution, AcpTrace,
+        HimindMcpSpec, PermissionPolicy, ACP_TRACE_ENVIRONMENT,
     };
     use agent_client_protocol::schema::v1::{McpServer, NewSessionRequest};
-    use std::path::PathBuf;
     use agent_client_protocol::schema::v1::{
         SessionConfigKind, SessionConfigOption, SessionConfigOptionCategory, SessionConfigSelect,
         SessionConfigSelectOption, SessionConfigSelectOptions, SessionConfigValueId,
@@ -1780,8 +1835,13 @@ mod tests {
     use std::env;
     use std::ffi::OsString;
     use std::fs;
+    use std::path::PathBuf;
 
-    fn model_option(current: &str, choices: &[&str], category: Option<SessionConfigOptionCategory>) -> SessionConfigOption {
+    fn model_option(
+        current: &str,
+        choices: &[&str],
+        category: Option<SessionConfigOptionCategory>,
+    ) -> SessionConfigOption {
         let mut option = SessionConfigOption::select(
             "model",
             "Model",
@@ -1791,7 +1851,10 @@ mod tests {
                     .iter()
                     .map(|value| {
                         let value = value.to_string();
-                        SessionConfigSelectOption::new(SessionConfigValueId::new(value.clone()), value)
+                        SessionConfigSelectOption::new(
+                            SessionConfigValueId::new(value.clone()),
+                            value,
+                        )
                     })
                     .collect(),
             ),
@@ -1807,7 +1870,11 @@ mod tests {
         let spec = HimindMcpSpec {
             name: "himind-agent".to_string(),
             command: PathBuf::from("C:/agent/himind-agent-mcp.exe"),
-            args: vec!["--mcp".to_string(), "--mode".to_string(), "independent".to_string()],
+            args: vec![
+                "--mcp".to_string(),
+                "--mode".to_string(),
+                "independent".to_string(),
+            ],
             env: vec![
                 ("HIMIND_AI_CLIENT_ID".to_string(), "himind-ai".to_string()),
                 (
@@ -1819,7 +1886,9 @@ mod tests {
         let request = NewSessionRequest::new(PathBuf::from("F:/WebProjects/demo"))
             .mcp_servers(vec![McpServer::Stdio(mcp_server_stdio(&spec))]);
         let payload = serde_json::to_value(&request).unwrap();
-        let servers = payload["mcpServers"].as_array().expect("mcpServers 必须出现");
+        let servers = payload["mcpServers"]
+            .as_array()
+            .expect("mcpServers 必须出现");
         assert_eq!(servers.len(), 1, "{payload}");
         assert_eq!(servers[0]["name"], "himind-agent");
         assert!(

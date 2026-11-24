@@ -126,14 +126,26 @@ pub(crate) fn read_projection_usage(
         let Some(totals) = value.pointer("/record/rows/tokenUsage/val/totals") else {
             continue;
         };
-        let Some(input) = totals.get("uncachedInputTokens").and_then(serde_json::Value::as_u64) else {
+        let Some(input) = totals
+            .get("uncachedInputTokens")
+            .and_then(serde_json::Value::as_u64)
+        else {
             continue;
         };
-        let Some(output) = totals.get("outputTokens").and_then(serde_json::Value::as_u64) else {
+        let Some(output) = totals
+            .get("outputTokens")
+            .and_then(serde_json::Value::as_u64)
+        else {
             continue;
         };
-        let cache_read = totals.get("cacheReadTokens").and_then(serde_json::Value::as_u64).unwrap_or(0);
-        let cache_write = totals.get("cacheWriteTokens").and_then(serde_json::Value::as_u64).unwrap_or(0);
+        let cache_read = totals
+            .get("cacheReadTokens")
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(0);
+        let cache_write = totals
+            .get("cacheWriteTokens")
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(0);
         // The hard token budget must use the same conservative accounting as the
         // Runtime total. Cached reads are still consumed input and must not be
         // silently excluded from a limit the user believes is complete.
@@ -187,7 +199,11 @@ fn run_check(
     };
     command
         .args(&words[1..])
-        .current_dir(process::canonical_workspace(workspace.to_str().ok_or("check workspace must be Unicode")?)?)
+        .current_dir(process::canonical_workspace(
+            workspace
+                .to_str()
+                .ok_or("check workspace must be Unicode")?,
+        )?)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -195,7 +211,7 @@ fn run_check(
     if let Some(resources) = resources {
         resources.apply_for_workspace(workspace, &mut command)?;
     }
-    let (mut child,tree) = crate::runtime::owned_tree::OwnedTree::spawn(&mut command)?;
+    let (mut child, tree) = crate::runtime::owned_tree::OwnedTree::spawn(&mut command)?;
     let stdout = child.stdout.take().map(process::capture_output);
     let stderr = child.stderr.take().map(process::capture_output);
     let status = process::wait_for_child_until_with_cancel(
@@ -225,7 +241,8 @@ fn run_check(
                     fields[1],
                     "tests" | "suites" | "pass" | "fail" | "cancelled" | "skipped" | "todo"
                 )
-                && fields[2].parse::<u64>().is_ok()) || safe_remediation_diagnostic(line)
+                && fields[2].parse::<u64>().is_ok())
+                || safe_remediation_diagnostic(line)
         })
         .take(16)
         .collect::<Vec<_>>()
@@ -233,14 +250,29 @@ fn run_check(
     Ok((status.code().unwrap_or(-1), digest, summary))
 }
 
-fn safe_remediation_diagnostic(line:&str)->bool {
-    let fields=line.split_whitespace().collect::<Vec<_>>();
-    fields.len()==4 && fields[0]=="#" && fields[1]=="remediation"
-        && matches!(fields[2],"missing_preparation"|"candidate_mismatch"|"product_regression_failed"|
-            "live_evidence_missing"|"check_deadline"|"prepare_failed"|"unexpected_failure")
-        && fields[3].len()<=180 && fields[3].starts_with("executor-lifecycle-repair/")
-        && fields[3].split('/').all(|p|!p.is_empty() && p!="." && p!="..")
-        && fields[3].bytes().all(|b|b.is_ascii_alphanumeric() || b"/._-".contains(&b))
+fn safe_remediation_diagnostic(line: &str) -> bool {
+    let fields = line.split_whitespace().collect::<Vec<_>>();
+    fields.len() == 4
+        && fields[0] == "#"
+        && fields[1] == "remediation"
+        && matches!(
+            fields[2],
+            "missing_preparation"
+                | "candidate_mismatch"
+                | "product_regression_failed"
+                | "live_evidence_missing"
+                | "check_deadline"
+                | "prepare_failed"
+                | "unexpected_failure"
+        )
+        && fields[3].len() <= 180
+        && fields[3].starts_with("executor-lifecycle-repair/")
+        && fields[3]
+            .split('/')
+            .all(|p| !p.is_empty() && p != "." && p != "..")
+        && fields[3]
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"/._-".contains(&b))
 }
 
 fn command_words(text: &str) -> Result<Vec<String>, Box<dyn Error>> {
@@ -258,7 +290,9 @@ fn command_words(text: &str) -> Result<Vec<String>, Box<dyn Error>> {
             // We execute argv directly, without a shell. Operators inside a
             // quoted argument are literal program input (e.g. python -c).
             (None, '|' | '&' | ';' | '<' | '>' | '`' | '$') => {
-                return Err("required checks must be direct commands without shell operators".into());
+                return Err(
+                    "required checks must be direct commands without shell operators".into(),
+                );
             }
             (None, '\'' | '"') => {
                 quote = Some(c);
@@ -287,26 +321,45 @@ fn command_words(text: &str) -> Result<Vec<String>, Box<dyn Error>> {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
     use super::super::runtime_resources::test_support::Fixture;
+    use super::*;
 
     #[test]
     fn remediation_diagnostics_are_bounded_allowlisted_and_relative() {
-        assert!(safe_remediation_diagnostic("# remediation missing_preparation executor-lifecycle-repair/checks-123.json"));
-        for line in ["# remediation secret executor-lifecycle-repair/checks.json",
-            "# remediation candidate_mismatch C:/private/file", "# remediation candidate_mismatch executor-lifecycle-repair/../secret",
+        assert!(safe_remediation_diagnostic(
+            "# remediation missing_preparation executor-lifecycle-repair/checks-123.json"
+        ));
+        for line in [
+            "# remediation secret executor-lifecycle-repair/checks.json",
+            "# remediation candidate_mismatch C:/private/file",
+            "# remediation candidate_mismatch executor-lifecycle-repair/../secret",
             "# remediation candidate_mismatch executor-lifecycle-repair/a?token=secret",
-            "# remediation candidate_mismatch executor-lifecycle-repair/a extra"] {assert!(!safe_remediation_diagnostic(line));}
-        assert!(!safe_remediation_diagnostic(&format!("# remediation candidate_mismatch executor-lifecycle-repair/{}","a".repeat(180))));
+            "# remediation candidate_mismatch executor-lifecycle-repair/a extra",
+        ] {
+            assert!(!safe_remediation_diagnostic(line));
+        }
+        assert!(!safe_remediation_diagnostic(&format!(
+            "# remediation candidate_mismatch executor-lifecycle-repair/{}",
+            "a".repeat(180)
+        )));
     }
 
     #[test]
     fn resources_reach_real_node_before_script_and_preserve_candidate() {
-        assert!(crate::runtime::process::resolve_executable("node").is_some(), "Node is required for this test");
+        assert!(
+            crate::runtime::process::resolve_executable("node").is_some(),
+            "Node is required for this test"
+        );
         let fixture = Fixture::new();
         let keys = [
-            "HIMIND_MISSION_CHECK_ROOT", "SERVICE_UI_RUNTIME_ROOT", "TEMP", "TMP", "TMPDIR",
-            "npm_config_cache", "npm_config_update_notifier", "PYTHONDONTWRITEBYTECODE",
+            "HIMIND_MISSION_CHECK_ROOT",
+            "SERVICE_UI_RUNTIME_ROOT",
+            "TEMP",
+            "TMP",
+            "TMPDIR",
+            "npm_config_cache",
+            "npm_config_update_notifier",
+            "PYTHONDONTWRITEBYTECODE",
         ];
         let parent_env = keys.map(std::env::var_os);
         let resources = fixture.prepare();
@@ -333,29 +386,53 @@ mod tests {
             fs.writeFileSync(p.join(root,'env-evidence.json'),JSON.stringify({root,cwd:process.cwd()}));
             console.log('# tests 1');console.log('# pass 1');
         "#;
-        let command = format!("node -e \"{}\"", script.lines().map(str::trim).collect::<Vec<_>>().join(" "));
+        let command = format!(
+            "node -e \"{}\"",
+            script.lines().map(str::trim).collect::<Vec<_>>().join(" ")
+        );
         let results = run_required_checks_with_resources(
-            &fixture.workspace, &[command.clone()], Duration::from_secs(10), &|| Ok(false), &resources,
+            &fixture.workspace,
+            &[command.clone()],
+            Duration::from_secs(10),
+            &|| Ok(false),
+            &resources,
         );
         assert_eq!(results[0].exit_code, 0, "{:?}", results[0]);
         assert_eq!(results[0].command, command);
         assert_eq!(results[0].test_summary, "# tests 1\n# pass 1");
         assert_eq!(results[0].output_sha256.len(), 64);
-        assert_eq!(candidate, super::super::scoped_candidate_identity(&fixture.workspace, ["."]).unwrap());
+        assert_eq!(
+            candidate,
+            super::super::scoped_candidate_identity(&fixture.workspace, ["."]).unwrap()
+        );
         assert_eq!(parent_env, keys.map(std::env::var_os));
         let input = resources.input();
         let root = Path::new(input["root"].as_str().unwrap());
-        for relative in ["screenshot.png", "build.js", "tmp/temp.txt", "npm-cache/cache.txt", "env-evidence.json"] {
+        for relative in [
+            "screenshot.png",
+            "build.js",
+            "tmp/temp.txt",
+            "npm-cache/cache.txt",
+            "env-evidence.json",
+        ] {
             assert!(root.join(relative).is_file(), "{relative}");
         }
-        let evidence: serde_json::Value = serde_json::from_slice(&std::fs::read(root.join("env-evidence.json")).unwrap()).unwrap();
+        let evidence: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(root.join("env-evidence.json")).unwrap())
+                .unwrap();
         assert_eq!(evidence["root"], input["root"]);
-        assert_eq!(std::fs::canonicalize(evidence["cwd"].as_str().unwrap()).unwrap(), std::fs::canonicalize(&fixture.workspace).unwrap());
+        assert_eq!(
+            std::fs::canonicalize(evidence["cwd"].as_str().unwrap()).unwrap(),
+            std::fs::canonicalize(&fixture.workspace).unwrap()
+        );
     }
 
     #[test]
     fn resources_preserve_real_node_failure_exit_code() {
-        assert!(crate::runtime::process::resolve_executable("node").is_some(), "Node is required for this test");
+        assert!(
+            crate::runtime::process::resolve_executable("node").is_some(),
+            "Node is required for this test"
+        );
         let fixture = Fixture::new();
         let resources = fixture.prepare();
         let results = run_required_checks_with_resources(
@@ -366,16 +443,31 @@ mod tests {
         assert_eq!(results[0].exit_code, 7, "{:?}", results[0]);
         assert!(results[0].error.is_empty());
         assert_eq!(results[0].output_sha256.len(), 64);
-        assert!(Path::new(resources.input()["root"].as_str().unwrap()).join("failure.txt").is_file());
+        assert!(Path::new(resources.input()["root"].as_str().unwrap())
+            .join("failure.txt")
+            .is_file());
     }
 
     #[test]
     fn legacy_checks_keep_inherited_environment_without_enabling_resources() {
-        assert!(crate::runtime::process::resolve_executable("node").is_some(), "Node is required for this test");
+        assert!(
+            crate::runtime::process::resolve_executable("node").is_some(),
+            "Node is required for this test"
+        );
         let fixture = Fixture::new();
-        let keys = ["HIMIND_MISSION_CHECK_ROOT", "SERVICE_UI_RUNTIME_ROOT", "TEMP", "TMP", "TMPDIR",
-            "npm_config_cache", "npm_config_update_notifier", "PYTHONDONTWRITEBYTECODE"];
-        let expected = keys.iter().filter_map(|key| std::env::var(key).ok().map(|value| (*key, value)))
+        let keys = [
+            "HIMIND_MISSION_CHECK_ROOT",
+            "SERVICE_UI_RUNTIME_ROOT",
+            "TEMP",
+            "TMP",
+            "TMPDIR",
+            "npm_config_cache",
+            "npm_config_update_notifier",
+            "PYTHONDONTWRITEBYTECODE",
+        ];
+        let expected = keys
+            .iter()
+            .filter_map(|key| std::env::var(key).ok().map(|value| (*key, value)))
             .collect::<std::collections::BTreeMap<_, _>>();
         let expected = serde_json::to_string(&expected).unwrap();
         let script = format!(
@@ -386,9 +478,12 @@ mod tests {
         // Long task resource paths can make encoded env fixtures exceed the
         // real 4096-byte command boundary. Keep the boundary and run a script
         // from this generated fixture workspace instead.
-        std::fs::write(fixture.workspace.join("legacy-env.js"),script).unwrap();
+        std::fs::write(fixture.workspace.join("legacy-env.js"), script).unwrap();
         let results = run_required_checks(
-            &fixture.workspace, &["node legacy-env.js".into()], Duration::from_secs(10), &|| Ok(false),
+            &fixture.workspace,
+            &["node legacy-env.js".into()],
+            Duration::from_secs(10),
+            &|| Ok(false),
         );
         assert_eq!(results[0].exit_code, 0, "{:?}", results[0]);
         assert!(!fixture.cache.exists());
@@ -396,14 +491,20 @@ mod tests {
 
     #[test]
     fn resources_for_another_workspace_fail_before_node_spawn() {
-        assert!(crate::runtime::process::resolve_executable("node").is_some(), "Node is required for this test");
+        assert!(
+            crate::runtime::process::resolve_executable("node").is_some(),
+            "Node is required for this test"
+        );
         let fixture = Fixture::new();
         let resources = fixture.prepare();
         let other = fixture.root.join("other-workspace");
         std::fs::create_dir(&other).unwrap();
         let results = run_required_checks_with_resources(
-            &other, &[r#"node -e "require('node:fs').writeFileSync('must-not-run','bad')""#.to_owned()],
-            Duration::from_secs(10), &|| Ok(false), &resources,
+            &other,
+            &[r#"node -e "require('node:fs').writeFileSync('must-not-run','bad')""#.to_owned()],
+            Duration::from_secs(10),
+            &|| Ok(false),
+            &resources,
         );
         assert_eq!(results[0].exit_code, -1);
         assert!(results[0].error.contains("different workspace"));
@@ -416,8 +517,17 @@ mod tests {
             command_words(r#"cargo test "two words""#).unwrap(),
             vec!["cargo", "test", "two words"]
         );
-        assert_eq!(command_words(r#"python -c "import json;json.load(open('reports/visual.json',encoding='utf-8'))""#).unwrap(),
-            vec!["python", "-c", "import json;json.load(open('reports/visual.json',encoding='utf-8'))"]);
+        assert_eq!(
+            command_words(
+                r#"python -c "import json;json.load(open('reports/visual.json',encoding='utf-8'))""#
+            )
+            .unwrap(),
+            vec![
+                "python",
+                "-c",
+                "import json;json.load(open('reports/visual.json',encoding='utf-8'))"
+            ]
+        );
         for text in [
             "cargo test && echo ok",
             "cargo test | cat",
@@ -440,30 +550,38 @@ mod tests {
         );
         assert_eq!(results[0].exit_code, 7);
         assert_eq!(results[0].output_sha256.len(), 64);
-        let checks = run_required_checks(Path::new("."),
+        let checks = run_required_checks(
+            Path::new("."),
             &[r#"node -e "const a=1;process.exit(a > 0 ? 0 : 9)""#.to_string()],
-            Duration::from_secs(10), &|| Ok(false));
+            Duration::from_secs(10),
+            &|| Ok(false),
+        );
         assert_eq!(checks[0].exit_code, 0, "{:?}", checks[0]);
     }
     #[test]
     fn projection_usage_reads_only_aggregate_token_totals() {
         let root = std::env::temp_dir().join(format!(
             "himind-mission-usage-{}-{}",
-            std::process::id(), rand::random::<u64>()
+            std::process::id(),
+            rand::random::<u64>()
         ));
         let sessions = root.join("storages/session_projcache/sessions");
         std::fs::create_dir_all(&sessions).unwrap();
-        std::fs::write(sessions.join("session-a.json"), serde_json::json!({
-            "record": {"rows": {"tokenUsage": {"val": {"totals": {
-                "uncachedInputTokens": 120, "outputTokens": 30,
-                "cacheReadTokens": 500, "cacheWriteTokens": 4
-            }}}}, "private": "must not be returned"}
-        }).to_string()).unwrap();
+        std::fs::write(
+            sessions.join("session-a.json"),
+            serde_json::json!({
+                "record": {"rows": {"tokenUsage": {"val": {"totals": {
+                    "uncachedInputTokens": 120, "outputTokens": 30,
+                    "cacheReadTokens": 500, "cacheWriteTokens": 4
+                }}}}, "private": "must not be returned"}
+            })
+            .to_string(),
+        )
+        .unwrap();
         let usage = read_projection_usage(&root).unwrap().unwrap();
         assert_eq!(usage.input_tokens, 624);
         assert_eq!(usage.output_tokens, 30);
         assert_eq!(usage.estimated_cost, 0.0);
         let _ = std::fs::remove_dir_all(root);
     }
-
 }

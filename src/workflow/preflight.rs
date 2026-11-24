@@ -404,6 +404,7 @@ pub(crate) fn preflight(
 
     let runtime_reports = workflow_runtime_reports_for(package);
     let runtimes = evaluate_runtime_preflight(package, &runtime_reports, &mut diagnostics);
+    validate_configured_ai_service_steps(package, &package.steps, &mut diagnostics);
     // tool_policy 与 provider 的兼容性单独一关：它不属于「Runtime 装没装」，
     // 而是「装了的 Runtime 能不能满足这个步骤的约束」。
     validate_tool_policy_support(package, &runtime_reports, &mut diagnostics);
@@ -1145,10 +1146,7 @@ fn tool_none_steps(steps: &[super::WorkflowStep]) -> Vec<(String, String)> {
         for step in steps {
             if let Some(runtime) = step.runtime.as_ref() {
                 if runtime.tool_policy.trim() == "none" {
-                    out.push((
-                        step.id.clone(),
-                        runtime.provider.trim().to_string(),
-                    ));
+                    out.push((step.id.clone(), runtime.provider.trim().to_string()));
                 }
             }
             if let Some(loop_config) = step.loop_config.as_ref() {
@@ -1195,7 +1193,10 @@ fn validate_tool_policy_support(
             let capable = package
                 .supported_runtimes
                 .iter()
-                .filter(|runtime| super::runtime_supports_tool_none(runtime))
+                .filter(|runtime| {
+                    runtime.as_str() != super::ai_service::PROVIDER
+                        && super::runtime_supports_tool_none(runtime)
+                })
                 .cloned()
                 .collect::<Vec<_>>();
             if capable.is_empty() {
@@ -1206,7 +1207,7 @@ fn validate_tool_policy_support(
                     format!(
                         "workflow step {step_id} declares tool_policy=none but provider is auto, and no supported runtime can enforce it"
                     ),
-                    "把该步骤的 provider 改成 himind.builtin，或在 supported_runtimes 中声明一个支持 none 的 Runtime。",
+                    "显式选择可兑现 none 的外部执行器；若需调整工具策略，先重新确认权限与模型来源。旧版内置执行器已退役。",
                     true,
                 );
             } else {
@@ -1242,7 +1243,7 @@ fn validate_tool_policy_support(
                 format!(
                     "workflow step {step_id} declares tool_policy=none but runtime {provider} cannot enforce it"
                 ),
-                "把该步骤的 provider 改成 himind.builtin，或去掉 tool_policy=none 并接受该步骤可以使用工具。",
+                "显式选择可兑现 none 的外部执行器；若需调整工具策略，先重新确认权限与模型来源。旧版内置执行器已退役。",
                 true,
             );
         }
@@ -1259,16 +1260,39 @@ fn validate_files_only_support(
 ) {
     let mut check = |id: &str, role_id: &str, runtime: &super::WorkflowRuntimeStep| {
         let role = package.roles.get(role_id.trim());
-        let policy = role.map(|role| role.tool_policy.trim()).filter(|value| !value.is_empty()).unwrap_or(runtime.tool_policy.trim());
-        if policy != "files_only" && runtime.permission_mode != "full_access" { return; }
-        let provider = role.map(|role| role.runtime_provider.trim()).filter(|value| !value.is_empty()).unwrap_or(runtime.provider.trim());
-        if policy != "files_only" && runtime.permission_mode == "full_access" && (provider == "personal.codex" || crate::runtime::acp::is_provider(provider)) {
-            if !runtime_reports.iter().any(|report| report.provider == provider && report.status == "ready") {
-                push_blocker(diagnostics, "runtime.full_access_unsupported", "runtime", format!("executor {provider} is unavailable for step {id}"), "请检查所选执行器的安装和配置。", true);
+        let policy = role
+            .map(|role| role.tool_policy.trim())
+            .filter(|value| !value.is_empty())
+            .unwrap_or(runtime.tool_policy.trim());
+        if policy != "files_only" && runtime.permission_mode != "full_access" {
+            return;
+        }
+        let provider = role
+            .map(|role| role.runtime_provider.trim())
+            .filter(|value| !value.is_empty())
+            .unwrap_or(runtime.provider.trim());
+        if policy != "files_only"
+            && runtime.permission_mode == "full_access"
+            && (provider == "personal.codex" || crate::runtime::acp::is_provider(provider))
+        {
+            if !runtime_reports
+                .iter()
+                .any(|report| report.provider == provider && report.status == "ready")
+            {
+                push_blocker(
+                    diagnostics,
+                    "runtime.full_access_unsupported",
+                    "runtime",
+                    format!("executor {provider} is unavailable for step {id}"),
+                    "请检查所选执行器的安装和配置。",
+                    true,
+                );
             }
             return;
         }
-        let builtin_ready = runtime_reports.iter().any(|report| report.provider == "himind.builtin" && report.status == "ready");
+        let builtin_ready = runtime_reports
+            .iter()
+            .any(|report| report.provider == "himind.builtin" && report.status == "ready");
         if !matches!(provider, "auto" | "himind.builtin") || !builtin_ready {
             push_blocker(diagnostics, if runtime.permission_mode == "full_access" { "runtime.full_access_unsupported" } else { "runtime.files_only_unsupported" }, "runtime",
                 format!("workflow step {id} requires built-in permission/tool enforcement but provider {provider} cannot enforce it or HiMind AI is unavailable"),
@@ -1276,15 +1300,25 @@ fn validate_files_only_support(
         }
     };
     for step in steps {
-        if let Some(runtime) = &step.runtime { check(&step.id, &step.role_id, runtime); }
+        if let Some(runtime) = &step.runtime {
+            check(&step.id, &step.role_id, runtime);
+        }
         if let Some(delegate) = &step.delegate {
             for branch in &delegate.branches {
-                if let Some(runtime) = &branch.runtime { check(&format!("{}:{}", step.id, branch.id), &branch.role_id, runtime); }
+                if let Some(runtime) = &branch.runtime {
+                    check(
+                        &format!("{}:{}", step.id, branch.id),
+                        &branch.role_id,
+                        runtime,
+                    );
+                }
             }
         }
     }
     for step in steps {
-        if let Some(config) = &step.loop_config { validate_files_only_support(package, &config.steps, runtime_reports, diagnostics); }
+        if let Some(config) = &step.loop_config {
+            validate_files_only_support(package, &config.steps, runtime_reports, diagnostics);
+        }
     }
 }
 
@@ -1325,12 +1359,83 @@ fn runtime_tool_access(report: &RuntimeInstallationReport) -> String {
         .to_string()
 }
 
+fn validate_configured_ai_service_steps(
+    package: &WorkflowPackage,
+    steps: &[super::WorkflowStep],
+    diagnostics: &mut Vec<WorkflowDiagnostic>,
+) {
+    for step in steps {
+        if let Some(runtime) = step.runtime.as_ref() {
+            let role = package.roles.get(&step.role_id);
+            let provider = role
+                .map(|role| role.runtime_provider.trim())
+                .filter(|provider| !provider.is_empty())
+                .unwrap_or(runtime.provider.trim());
+            if provider == super::ai_service::PROVIDER {
+                let tool_policy = role
+                    .map(|role| role.tool_policy.trim())
+                    .filter(|policy| !policy.is_empty())
+                    .unwrap_or(runtime.tool_policy.trim());
+                let alias = role
+                    .map(|role| role.model.trim())
+                    .filter(|alias| !alias.is_empty())
+                    .or_else(|| (!runtime.model.trim().is_empty()).then(|| runtime.model.trim()));
+                let result = if runtime.provider.trim() != super::ai_service::PROVIDER {
+                    Err("An AI Service runtime must be declared explicitly on the step".into())
+                } else {
+                    super::ai_service::validate_step(step, runtime, tool_policy)
+                        .map_err(|message| -> Box<dyn Error> { message.into() })
+                        .and_then(|_| super::ai_service::preflight_model(alias))
+                };
+                if let Err(error) = result {
+                    push_blocker(
+                        diagnostics,
+                        "runtime.ai_service_route_unavailable",
+                        "runtime",
+                        format!("workflow step {}: {error}", step.id),
+                        "选择对应的 AI 服务和模型，并确认该步骤仅使用工作流声明的素材和无工具权限。",
+                        true,
+                    );
+                }
+            }
+        }
+        if let Some(loop_config) = step.loop_config.as_ref() {
+            validate_configured_ai_service_steps(package, &loop_config.steps, diagnostics);
+        }
+        if let Some(delegate) = step.delegate.as_ref() {
+            for branch in &delegate.branches {
+                if branch
+                    .runtime
+                    .as_ref()
+                    .is_some_and(|runtime| runtime.provider.trim() == super::ai_service::PROVIDER)
+                {
+                    push_blocker(
+                        diagnostics,
+                        "runtime.ai_service_delegate_unsupported",
+                        "runtime",
+                        format!(
+                            "workflow step {}:{} declares AI Service on a delegated branch",
+                            step.id, branch.id
+                        ),
+                        "将无工具推理声明为独立的工作流步骤。",
+                        true,
+                    );
+                }
+            }
+        }
+    }
+}
+
 fn workflow_runtime_reports_for(package: &WorkflowPackage) -> Vec<RuntimeInstallationReport> {
     let (explicit, auto) = runtime_requirements(&package.steps);
     if package.dependencies.runtimes.is_empty() && explicit.is_empty() && !auto {
         return Vec::new();
     }
-    workflow_runtime_reports()
+    let mut reports = workflow_runtime_reports();
+    if explicit.contains(super::ai_service::PROVIDER) {
+        reports.push(super::ai_service::probe());
+    }
+    reports
 }
 
 fn evaluate_runtime_preflight(
@@ -1384,14 +1489,20 @@ fn evaluate_runtime_preflight(
                 .find(|report| report.provider == *runtime_id);
             let network_isolated = report.is_some_and(runtime_is_network_isolated);
             let available = report.is_some_and(|report| {
-                report.status == "ready" && (!requires_network_isolation || network_isolated)
+                runtime_id != crate::runtime::PROVIDER_BUILTIN
+                    && report.status == "ready"
+                    && (!requires_network_isolation || network_isolated)
             });
             WorkflowRuntimePreflight {
                 id: runtime_id.clone(),
                 available,
-                status: report
-                    .map(|report| report.status.clone())
-                    .unwrap_or_else(|| "unavailable".to_string()),
+                status: if runtime_id == crate::runtime::PROVIDER_BUILTIN {
+                    "retired".to_string()
+                } else {
+                    report
+                        .map(|report| report.status.clone())
+                        .unwrap_or_else(|| "unavailable".to_string())
+                },
                 version: report
                     .map(|report| report.version.clone())
                     .unwrap_or_default(),
@@ -1402,6 +1513,17 @@ fn evaluate_runtime_preflight(
         .collect::<Vec<_>>();
 
     for runtime_id in &explicit_runtimes {
+        if runtime_id == crate::runtime::PROVIDER_BUILTIN {
+            push_blocker(
+                diagnostics,
+                "runtime.retired",
+                "runtime",
+                "旧版内置 DSH 执行器已退役，此工作流不会自动迁移模型来源或工具权限。",
+                "重新确认工具策略与模型来源后，在工作流声明范围内显式选择兼容的外部执行器；不要安装旧版 Runtime。",
+                true,
+            );
+            continue;
+        }
         // 只声明为 optional 的 provider 未就绪不阻断：它本来就只是「可用则更好」。
         if optional_runtimes.contains(runtime_id)
             && !package
@@ -1428,17 +1550,32 @@ fn evaluate_runtime_preflight(
                 true,
             );
         } else if !report.is_some_and(|report| report.status == "ready") {
-            push_blocker(
-                diagnostics,
-                "runtime.unavailable",
-                "runtime",
-                format!("required workflow runtime is unavailable: {runtime_id}"),
-                "安装并启用该 Runtime，或把 Step provider 改为已安装的 Runtime。",
-                true,
-            );
+            if runtime_id == super::ai_service::PROVIDER {
+                push_blocker(
+                    diagnostics,
+                    "runtime.ai_service_unconfigured",
+                    "runtime",
+                    "工作流所需的 AI 服务未就绪。",
+                    "在 AI 服务中配置该工作流使用的对话服务及模型。",
+                    true,
+                );
+            } else {
+                push_blocker(
+                    diagnostics,
+                    "runtime.unavailable",
+                    "runtime",
+                    format!("required workflow runtime is unavailable: {runtime_id}"),
+                    "安装并启用该 Runtime，或把 Step provider 改为已安装的 Runtime。",
+                    true,
+                );
+            }
         }
     }
-    if auto_runtime && !runtimes.iter().any(|runtime| runtime.available) {
+    if auto_runtime
+        && !runtimes
+            .iter()
+            .any(|runtime| runtime.available && runtime.id != super::ai_service::PROVIDER)
+    {
         if requires_network_isolation {
             push_blocker(
                 diagnostics,
@@ -1753,7 +1890,8 @@ mod tests {
         // 1) 显式声明 builtin + none：合法，不产生诊断。
         let mut ok = package(Vec::new());
         ok.steps.clear();
-        ok.steps.push(step_with_policy("STEP", "himind.builtin", "none"));
+        ok.steps
+            .push(step_with_policy("STEP", "himind.builtin", "none"));
         let mut diagnostics = Vec::new();
         validate_tool_policy_support(&ok, &[], &mut diagnostics);
         assert!(
@@ -1764,7 +1902,8 @@ mod tests {
         // 2) 显式声明 codex + none 且 codex 可用：blocker。
         let mut bad = package(Vec::new());
         bad.steps.clear();
-        bad.steps.push(step_with_policy("STEP", "personal.codex", "none"));
+        bad.steps
+            .push(step_with_policy("STEP", "personal.codex", "none"));
         let available = vec![runtime_report("personal.codex", "ready")];
         let mut diagnostics = Vec::new();
         validate_tool_policy_support(&bad, &available, &mut diagnostics);
@@ -1779,7 +1918,12 @@ mod tests {
         // 3) 委派分支声明 none：必须被扫到（审查角色正是在分支里）。
         let mut delegated = package(Vec::new());
         delegated.steps.clear();
-        delegated.steps.push(delegate_with_branch_policy("GATE", "BRANCH", "personal.codex", "none"));
+        delegated.steps.push(delegate_with_branch_policy(
+            "GATE",
+            "BRANCH",
+            "personal.codex",
+            "none",
+        ));
         let mut diagnostics = Vec::new();
         validate_tool_policy_support(&delegated, &available, &mut diagnostics);
         assert_eq!(
@@ -1790,17 +1934,24 @@ mod tests {
         assert!(diagnostics[0].message.contains("GATE:BRANCH"));
     }
 
-    fn step_with_policy(id: &str, provider: &str, tool_policy: &str) -> crate::workflow::WorkflowStep {
+    fn step_with_policy(
+        id: &str,
+        provider: &str,
+        tool_policy: &str,
+    ) -> crate::workflow::WorkflowStep {
         crate::workflow::WorkflowStep {
             id: id.to_string(),
             title: id.to_string(),
             kind: "runtime".to_string(),
             capability_id: String::new(),
-            runtime: Some(serde_json::from_value(serde_json::json!({
-                "provider": provider,
-                "prompt": "do it",
-                "tool_policy": tool_policy
-            })).unwrap()),
+            runtime: Some(
+                serde_json::from_value(serde_json::json!({
+                    "provider": provider,
+                    "prompt": "do it",
+                    "tool_policy": tool_policy
+                }))
+                .unwrap(),
+            ),
             delegate: None,
             loop_config: None,
             when: None,
@@ -1833,10 +1984,13 @@ mod tests {
             kind: "delegate".to_string(),
             capability_id: String::new(),
             runtime: None,
-            delegate: Some(Box::new(serde_json::from_value(serde_json::json!({
-                "min_succeeded": 1,
-                "branches": [branch]
-            })).unwrap())),
+            delegate: Some(Box::new(
+                serde_json::from_value(serde_json::json!({
+                    "min_succeeded": 1,
+                    "branches": [branch]
+                }))
+                .unwrap(),
+            )),
             loop_config: None,
             when: None,
             fail_when: None,
@@ -1910,20 +2064,30 @@ mod tests {
     fn files_only_preflight_checks_inherited_role_provider_and_builtin_availability() {
         let mut package = package(Vec::new());
         package.steps[0].role_id = "editor".into();
-        package.steps[0].runtime = Some(serde_json::from_value(json!({
-            "provider":"personal.codex", "prompt":"Edit the file"
-        })).unwrap());
-        package.roles.insert("editor".into(), serde_json::from_value(json!({"tool_policy":"files_only"})).unwrap());
+        package.steps[0].runtime = Some(
+            serde_json::from_value(json!({
+                "provider":"personal.codex", "prompt":"Edit the file"
+            }))
+            .unwrap(),
+        );
+        package.roles.insert(
+            "editor".into(),
+            serde_json::from_value(json!({"tool_policy":"files_only"})).unwrap(),
+        );
         let ready = vec![runtime_report("himind.builtin", "ready")];
         let mut diagnostics = Vec::new();
         validate_tool_policy_support(&package, &ready, &mut diagnostics);
-        assert!(diagnostics.iter().any(|diagnostic| diagnostic.code == "runtime.files_only_unsupported"));
+        assert!(diagnostics
+            .iter()
+            .any(|diagnostic| diagnostic.code == "runtime.files_only_unsupported"));
         package.roles.get_mut("editor").unwrap().runtime_provider = "auto".into();
         diagnostics.clear();
         validate_tool_policy_support(&package, &ready, &mut diagnostics);
         assert!(diagnostics.is_empty());
         validate_tool_policy_support(&package, &[], &mut diagnostics);
-        assert!(diagnostics.iter().any(|diagnostic| diagnostic.code == "runtime.files_only_unsupported"));
+        assert!(diagnostics
+            .iter()
+            .any(|diagnostic| diagnostic.code == "runtime.files_only_unsupported"));
     }
 
     fn capability(id: &str) -> CapabilityDescriptor {
@@ -2034,7 +2198,8 @@ mod tests {
         package.steps[0].capability_id.clear();
         package.steps[0].kind = "runtime".to_string();
         package.steps[0].runtime = Some(crate::workflow::WorkflowRuntimeStep {
-            permission_mode: String::new(), provider: "auto".to_string(),
+            permission_mode: String::new(),
+            provider: "auto".to_string(),
             prompt: "Do work.".to_string(),
             workspace_path: String::new(),
             result_schema: String::new(),
@@ -2059,21 +2224,49 @@ mod tests {
     fn codex_full_access_preflight_requires_ready_provider_and_still_rejects_files_only() {
         let mut package = package(Vec::new());
         package.steps[0].role_id = "implementer".into();
-        package.roles.insert("implementer".into(), crate::workflow::WorkflowRole {
-            runtime_provider: "personal.codex".into(), tool_policy: "default".into(), ..Default::default()
-        });
-        package.steps[0].runtime = Some(serde_json::from_value(json!({
-            "provider":"auto", "permission_mode":"full_access", "prompt":"Implement"
-        })).unwrap());
+        package.roles.insert(
+            "implementer".into(),
+            crate::workflow::WorkflowRole {
+                runtime_provider: "personal.codex".into(),
+                tool_policy: "default".into(),
+                ..Default::default()
+            },
+        );
+        package.steps[0].runtime = Some(
+            serde_json::from_value(json!({
+                "provider":"auto", "permission_mode":"full_access", "prompt":"Implement"
+            }))
+            .unwrap(),
+        );
         let mut diagnostics = Vec::new();
-        validate_files_only_support(&package, &package.steps, &[runtime_report("personal.codex", "ready")], &mut diagnostics);
+        validate_files_only_support(
+            &package,
+            &package.steps,
+            &[runtime_report("personal.codex", "ready")],
+            &mut diagnostics,
+        );
         assert!(diagnostics.is_empty(), "{diagnostics:?}");
-        validate_files_only_support(&package, &package.steps, &[runtime_report("personal.codex", "unavailable")], &mut diagnostics);
-        assert!(diagnostics.iter().any(|item| item.code == "runtime.full_access_unsupported"));
+        validate_files_only_support(
+            &package,
+            &package.steps,
+            &[runtime_report("personal.codex", "unavailable")],
+            &mut diagnostics,
+        );
+        assert!(diagnostics
+            .iter()
+            .any(|item| item.code == "runtime.full_access_unsupported"));
         package.roles.get_mut("implementer").unwrap().tool_policy = "files_only".into();
         diagnostics.clear();
-        validate_files_only_support(&package, &package.steps, &[runtime_report("personal.codex", "ready")], &mut diagnostics);
-        assert!(diagnostics.iter().any(|item| item.code == "runtime.full_access_unsupported" || item.code == "runtime.files_only_unsupported"));
+        validate_files_only_support(
+            &package,
+            &package.steps,
+            &[runtime_report("personal.codex", "ready")],
+            &mut diagnostics,
+        );
+        assert!(diagnostics
+            .iter()
+            .any(|item| item.code == "runtime.full_access_unsupported"
+                || item.code == "runtime.files_only_unsupported"));
     }
 
     #[test]
@@ -2081,7 +2274,8 @@ mod tests {
         let mut package = package(Vec::new());
         package.supported_runtimes = vec!["personal.codex".to_string()];
         package.steps[0].runtime = Some(crate::workflow::WorkflowRuntimeStep {
-            permission_mode: String::new(), provider: "personal.codex".to_string(),
+            permission_mode: String::new(),
+            provider: "personal.codex".to_string(),
             prompt: "Implement.".to_string(),
             workspace_path: String::new(),
             result_schema: String::new(),
@@ -2122,7 +2316,8 @@ mod tests {
         let mut package = package(Vec::new());
         package.supported_runtimes = vec!["personal.codex".to_string()];
         package.steps[0].runtime = Some(crate::workflow::WorkflowRuntimeStep {
-            permission_mode: String::new(), provider: "personal.codex".to_string(),
+            permission_mode: String::new(),
+            provider: "personal.codex".to_string(),
             prompt: "Implement.".to_string(),
             workspace_path: String::new(),
             result_schema: String::new(),
@@ -2161,12 +2356,90 @@ mod tests {
     /// 只声明为 optional 的 provider 未安装时不能阻断启动：
     /// 一个包只要主 provider 可用就该能跑。
     #[test]
+    fn retired_explicit_runtime_never_recommends_installation_or_accepts_stale_ready_report() {
+        let mut package = package(Vec::new());
+        package.steps = vec![step_with_policy("SUMMARIZE", "himind.builtin", "none")];
+        for reports in [
+            vec![],
+            vec![runtime_report("himind.builtin", "retired")],
+            vec![runtime_report("himind.builtin", "ready")],
+        ] {
+            let mut diagnostics = Vec::new();
+            let runtimes = evaluate_runtime_preflight(&package, &reports, &mut diagnostics);
+            assert!(!runtimes[0].available);
+            assert_eq!(runtimes[0].status, "retired");
+            let retired = diagnostics
+                .iter()
+                .find(|item| item.code == "runtime.retired")
+                .unwrap();
+            assert_eq!(retired.severity, "blocker");
+            assert!(retired.message.contains("不会自动迁移"));
+            assert!(retired.remediation.contains("显式选择"));
+            assert!(retired.remediation.contains("工具策略与模型来源"));
+            assert!(!diagnostics
+                .iter()
+                .any(|item| item.code == "runtime.unavailable"));
+            assert_eq!(
+                package.steps[0].runtime.as_ref().unwrap().provider,
+                "himind.builtin"
+            );
+            assert_eq!(
+                package.steps[0].runtime.as_ref().unwrap().tool_policy,
+                "none"
+            );
+        }
+        package.steps[0].runtime.as_mut().unwrap().provider = "auto".into();
+        let mut diagnostics = Vec::new();
+        let runtimes = evaluate_runtime_preflight(
+            &package,
+            &[runtime_report("himind.builtin", "ready")],
+            &mut diagnostics,
+        );
+        assert!(!runtimes.iter().any(|item| item.available));
+        assert!(diagnostics
+            .iter()
+            .any(|item| item.code == "runtime.auto_unavailable"));
+    }
+
+    #[test]
+    fn explicitly_configured_ai_service_never_makes_an_auto_step_ready() {
+        let mut package = package(Vec::new());
+        let provider = super::super::ai_service::PROVIDER;
+        package.steps = vec![
+            step_with_policy("SUMMARIZE", provider, "none"),
+            step_with_policy("IMPLEMENT", "auto", "default"),
+        ];
+        let mut diagnostics = Vec::new();
+        let runtimes = evaluate_runtime_preflight(
+            &package,
+            &[runtime_report(provider, "ready")],
+            &mut diagnostics,
+        );
+        assert!(runtimes
+            .iter()
+            .any(|item| item.id == provider && item.available));
+        assert!(diagnostics
+            .iter()
+            .any(|item| item.code == "runtime.auto_unavailable"));
+
+        let mut diagnostics = Vec::new();
+        evaluate_runtime_preflight(&package, &[], &mut diagnostics);
+        let unavailable = diagnostics
+            .iter()
+            .find(|item| item.code == "runtime.ai_service_unconfigured")
+            .unwrap();
+        assert!(unavailable.remediation.contains("AI 服务"));
+        assert!(!unavailable.remediation.contains("安装"));
+    }
+
+    #[test]
     fn optional_provider_not_ready_does_not_block_the_run() {
         let mut package = package(Vec::new());
-        package.supported_runtimes = vec!["himind.builtin".to_string()];
+        package.supported_runtimes = vec!["personal.codex".to_string()];
         package.optional_providers = vec!["acp.claude".to_string()];
         package.steps[0].runtime = Some(crate::workflow::WorkflowRuntimeStep {
-            permission_mode: String::new(), provider: "himind.builtin".to_string(),
+            permission_mode: String::new(),
+            provider: "personal.codex".to_string(),
             prompt: "Implement.".to_string(),
             workspace_path: String::new(),
             result_schema: String::new(),
@@ -2184,7 +2457,7 @@ mod tests {
         let runtimes = evaluate_runtime_preflight(
             &package,
             &[
-                runtime_report("himind.builtin", "ready"),
+                runtime_report("personal.codex", "ready"),
                 // 可选客户端没装：status 不是 ready。
                 runtime_report("acp.claude", "unavailable"),
             ],
@@ -2216,7 +2489,8 @@ mod tests {
             "personal.github-copilot".to_string(),
         ];
         package.steps[0].runtime = Some(crate::workflow::WorkflowRuntimeStep {
-            permission_mode: String::new(), provider: "auto".to_string(),
+            permission_mode: String::new(),
+            provider: "auto".to_string(),
             prompt: "Implement.".to_string(),
             workspace_path: String::new(),
             result_schema: String::new(),
@@ -2248,7 +2522,8 @@ mod tests {
         let mut package = package(Vec::new());
         package.supported_runtimes = vec!["personal.codex".to_string()];
         package.steps[0].runtime = Some(crate::workflow::WorkflowRuntimeStep {
-            permission_mode: String::new(), provider: "personal.codex".to_string(),
+            permission_mode: String::new(),
+            provider: "personal.codex".to_string(),
             prompt: "Implement.".to_string(),
             workspace_path: String::new(),
             result_schema: String::new(),

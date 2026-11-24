@@ -163,6 +163,8 @@ pub(crate) enum InvocationSource {
     Plugin,
     /// Workflow 定时策略到点后由 Agent 自己发起的 Run。
     Scheduler,
+    /// Trusted host admission from an IM connector; never caller-controlled input.
+    Channel,
 }
 
 /// The protocol/client that reached the Gateway is independent from the
@@ -201,6 +203,7 @@ impl InvocationSource {
             Self::Workflow => "workflow",
             Self::Plugin => "plugin",
             Self::Scheduler => "scheduler",
+            Self::Channel => "channel",
         }
     }
 }
@@ -221,6 +224,12 @@ pub(crate) struct InvocationContext {
     /// Registered capabilities already traversed in this invocation chain.
     /// The plugin capability broker uses it to reject cycles and excessive nesting.
     pub capability_chain: Vec<String>,
+    /// Typed audit provenance from a host-owned durable admission. Never an
+    /// authorization proof and never accepted directly from a caller payload.
+    pub channel_origin: Option<crate::agent_core_contracts::ChannelOriginReference>,
+    /// Frozen target/runtime authority used only by the host channel dispatcher.
+    pub managed_session_id: String,
+    pub managed_workspace_ref: Option<String>,
 }
 
 impl InvocationContext {
@@ -235,6 +244,7 @@ impl InvocationContext {
             InvocationSource::Workflow => InvocationTransport::Internal,
             InvocationSource::Plugin => InvocationTransport::Internal,
             InvocationSource::Scheduler => InvocationTransport::Internal,
+            InvocationSource::Channel => InvocationTransport::Internal,
         };
         Self::with_transport(source, transport, principal)
     }
@@ -266,7 +276,29 @@ impl InvocationContext {
             request_id: next_request_id(),
             record_agent_core_run: true,
             capability_chain: Vec::new(),
+            channel_origin: None,
+            managed_session_id: String::new(),
+            managed_workspace_ref: None,
         }
+    }
+
+    pub(crate) fn from_channel_admission(
+        request: &crate::channels::contracts::AdmittedRequest,
+    ) -> Result<Self, String> {
+        let origin = crate::agent_core_contracts::ChannelOriginReference::from(request);
+        origin.validate()?;
+        let mut context = Self::new(
+            InvocationSource::Channel,
+            request.local_principal_id.clone(),
+        );
+        context.transport = InvocationTransport::Internal;
+        context.delegated_user_id = request.delegated_user_id.clone().unwrap_or_default();
+        context.workspace_ref = request.workspace_ref.clone().unwrap_or_default();
+        context.request_id = request.request_id.clone();
+        context.channel_origin = Some(origin);
+        context.managed_session_id = request.managed_session_id.clone();
+        context.managed_workspace_ref = request.workspace_ref.clone();
+        Ok(context)
     }
 
     pub(crate) fn with_ai_client_id(mut self, value: impl Into<String>) -> Self {

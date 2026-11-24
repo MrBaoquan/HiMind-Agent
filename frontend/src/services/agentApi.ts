@@ -841,7 +841,7 @@ export type WorkflowCenterItem = {
 
 /**
  * 平台级定时计划：一条计划描述“什么时候、对什么目标做什么”。
- * 目前 `kind` 只有 `workflow`，新增目标类型由平台侧扩展，前端按 kind 渲染。
+ * 前端按目标类型展示工作流、技能或协作任务。
  */
 export type ScheduleExecution = {
     entrypoint?: string;
@@ -856,6 +856,7 @@ export type Schedule = {
     /** Workflow 启动预设来源；input 是保存时的不可变快照。 */
     preset_id?: string;
     input: Record<string, unknown>;
+    mission_workspace_root?: string;
     execution?: ScheduleExecution;
     cron: string;
     enabled: boolean;
@@ -874,6 +875,25 @@ export type ScheduleList = {
     timezone: string;
     target_kinds: string[];
     schedules: Schedule[];
+};
+
+export type MissionScheduleOccurrence = {
+    cursor: number;
+    id: string;
+    trigger: 'automatic' | 'manual';
+    scheduled_at: number | null;
+    recorded_at: number;
+    covered_until: number | null;
+    status: 'pending' | 'dispatching' | 'created' | 'failed' | 'missed' | 'skipped' | 'canceled';
+    mission_id?: string;
+    mission_status?: string;
+    mission_unavailable?: boolean;
+    error?: string;
+};
+
+export type MissionScheduleHistory = {
+    occurrences: MissionScheduleOccurrence[];
+    next_before?: number | null;
 };
 
 /** 一次技能运行：结果落在 Agent 的 skill-runs 记录里，可回看、可定位。 */
@@ -1188,20 +1208,6 @@ export type AcpRuntimeProfileInput = {
     version: string;
     permissionPolicy: 'deny' | 'allow_once' | 'prompt';
     enabled: boolean;
-};
-
-export type BuiltinAIRuntimeInstallationStatus = {
-    state: 'idle' | 'working' | 'ready' | 'failed' | string;
-    operation: 'none' | 'install' | 'update' | 'repair' | 'local' | 'uninstall' | string;
-    stage: 'idle' | 'resolving' | 'downloading' | 'verifying' | 'installing' | 'uninstalling' | 'ready' | 'failed' | string;
-    progress_percent: number;
-    message: string;
-    error: string;
-    runtime: BuiltinAIRuntimeStatus;
-    update_available: boolean;
-    available_version: string;
-    release_notes: string;
-    mandatory_update: boolean;
 };
 
 export type BuiltinAIToolContextSummary = {
@@ -3604,6 +3610,19 @@ export type AIProviderImportStatus = {
     direct_risk_reason?: string;
 };
 
+export type AIClientRegistrationPlan = {
+    target: string;
+    action: 'import' | 'remove';
+    service?: string;
+    current_service?: string;
+    revision?: string;
+    client_detected: boolean;
+    already_imported: boolean;
+    will_write: string[];
+    will_backup: string[];
+    detail: string;
+};
+
 export type AIProviderSyncPlan = {
     ok: boolean;
     target: string;
@@ -4057,9 +4076,6 @@ export const agentApi = {
     configureRemoteClient: (vendor: RemoteClientVendor, path: string) => invoke<RemoteClientOverview>('configure_remote_client', { vendor, path }),
     pickRemoteClient: (vendor: RemoteClientVendor) => invoke<{ path?: string | null }>('pick_remote_client', { vendor }),
     builtinAiRuntimeStatus: () => invoke<BuiltinAIRuntimeStatus>('get_builtin_ai_runtime_status'),
-    pickRuntimeManifest: () => invoke<{ path?: string | null }>('pick_runtime_manifest'),
-    builtinAiRuntimeInstallationStatus: () => invoke<BuiltinAIRuntimeInstallationStatus>('get_builtin_ai_runtime_installation_status'),
-    checkBuiltinAiRuntimeUpdate: () => invoke<BuiltinAIRuntimeInstallationStatus>('check_builtin_ai_runtime_update'),
     builtinAiToolContextSummary: () => invoke<BuiltinAIToolContextSummary>('get_builtin_ai_tool_context_summary'),
     builtinAiMcpServers: () => invoke<BuiltinAIMcpServer[]>('get_builtin_ai_mcp_servers'),
     saveBuiltinAiMcpServer: (server: BuiltinAIMcpServer) => invoke<BuiltinAIMcpServer>('save_builtin_ai_mcp_server', { server }),
@@ -4074,8 +4090,6 @@ export const agentApi = {
     /** 从目录装一条：写入的仍然是 himind-ai-mcp.json，没有第二个存储。 */
     installMcpCatalogEntry: (request: McpCatalogInstallRequest) => invoke<BuiltinAIMcpServer>('install_mcp_catalog_entry', { request }),
     reloadBuiltinAiToolContext: () => invoke<void>('reload_builtin_ai_tool_context'),
-    installBuiltinAiRuntime: () => invoke<BuiltinAIRuntimeStatus>('install_builtin_ai_runtime'),
-    startBuiltinAiRuntimeInstall: (operation: BuiltinAIRuntimeInstallationStatus['operation'] = 'install', manifestPath?: string) => invoke<BuiltinAIRuntimeInstallationStatus>('start_builtin_ai_runtime_install', { operation, manifestPath }),
     /** 每个工作区各一条会话，重复调用同一个工作区只会复用已有会话。 */
     startBuiltinAiSession: (target?: { projectId?: string; workspaceRoot?: string }) => invoke<string>('start_builtin_ai_session', target || {}),
     builtinAiSessionNotice: (workspaceRoot?: string) => invoke<string | null>('get_builtin_ai_session_notice', { workspaceRoot: workspaceRoot ?? null }),
@@ -4106,6 +4120,8 @@ export const agentApi = {
     workflowCenter: (light = false) => invoke<WorkflowCenterSnapshot>('get_workflow_center', { light }),
     resolveWorkflowOptionSource: (workflowId: string, fieldId: string) => invoke<WorkflowOptionSourceResult>('resolve_workflow_option_source', { workflowId, fieldId }),
     schedules: () => invoke<ScheduleList>('list_schedules'),
+    missionScheduleHistory: (id: string, before?: number | null) => invoke<MissionScheduleHistory>('list_mission_schedule_occurrences', { id, before: before ?? null }),
+    triggerMissionSchedule: (id: string, requestId: string) => invoke<{ occurrence: MissionScheduleOccurrence; replayed: boolean }>('trigger_mission_schedule', { id, requestId }),
     workflowPresets: (workflowId?: string) => invoke<{ store_path: string; total: number; presets: WorkflowRunPreset[] }>('list_workflow_presets', { workflowId: workflowId ?? null }),
     setWorkflowPreset: (input: WorkflowRunPresetInput) => invoke<{ saved: boolean; preset: WorkflowRunPreset }>('set_workflow_preset', { input }),
     deleteWorkflowPreset: (id: string) => invoke<{ removed: boolean; id: string }>('delete_workflow_preset', { id }),
@@ -4385,8 +4401,12 @@ export const agentApi = {
         }),
     cloneAIService: (id: string) => invoke<CustomAIService>('clone_ai_service', { id }),
     removeAIService: (id: string) => invoke<boolean>('remove_ai_service', { id }),
-    importAIClient: (target: string, service?: string, replace = false) => invoke<Record<string, unknown>>('import_ai_client', { target, service, replace }),
-    removeAIClient: (target: string) => invoke<Record<string, unknown>>('remove_ai_client', { target }),
+    planAIClientRegistration: (target: string, action: 'import' | 'remove', service?: string) =>
+      invoke<AIClientRegistrationPlan>('plan_ai_client_registration', { target, action, service }),
+    importAIClient: (target: string, service?: string, replace = false, expectedRevision?: string) =>
+      invoke<Record<string, unknown>>('import_ai_client', { target, service, replace, expectedRevision }),
+    removeAIClient: (target: string, expectedRevision?: string) =>
+      invoke<Record<string, unknown>>('remove_ai_client', { target, expectedRevision }),
     planAIClientSource: (input: AIClientSourceRequest) => invoke<AIClientSourcePlan>('plan_ai_client_source', { input }),
     applyAIClientSource: (input: AIClientSourceRequest) => invoke<AIClientSourceResult>('apply_ai_client_source', { input }),
     planAIClientSync: (target: string) => invoke<AIProviderSyncPlan>('plan_ai_client_sync', { target }),

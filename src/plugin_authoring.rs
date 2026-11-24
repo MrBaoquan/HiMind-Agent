@@ -701,6 +701,7 @@ fn activate_draft_with_paths(
         .ok_or("插件候选没有可启动的开发目录")?;
     verify_plugin_checksums(source)?;
     validate_manifest_contributions(source, &draft.manifest)?;
+    crate::help::validate_plugin_help(source, &draft.manifest)?;
     validate_development_entry(source, &draft.manifest)?;
 
     let slot = versions_root
@@ -717,6 +718,7 @@ fn activate_draft_with_paths(
         copy_directory(source, &staging)?;
         verify_plugin_checksums(&staging)?;
         validate_manifest_contributions(&staging, &draft.manifest)?;
+        crate::help::validate_plugin_help(&staging, &draft.manifest)?;
         validate_development_entry(&staging, &draft.manifest)?;
         if slot_existed {
             verify_plugin_checksums(&slot)?;
@@ -920,6 +922,7 @@ fn extract_and_validate(
         return Err("插件候选包 Manifest 在测试期间发生变化".into());
     }
     validate_manifest_contributions(root, &parsed)?;
+    crate::help::validate_plugin_help(root, &parsed)?;
     validate_development_entry(root, &parsed)?;
     Ok(())
 }

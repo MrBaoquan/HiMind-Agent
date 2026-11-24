@@ -8,8 +8,6 @@ param(
     [switch]$SkipDependencyInstall,
     [switch]$SkipTests,
     [switch]$SkipIntegration,
-    [string]$RuntimeReleaseDirectory,
-    [switch]$SkipRuntimeBundle,
     [switch]$EnableIncremental,
     [switch]$UseSccache,
     [string]$BuildChannel = 'local',
@@ -22,6 +20,5 @@ if ($EnableIncremental) { Write-Warning 'Candidate builds use the fixed verify s
 $result = Invoke-AgentBuildPipeline -Repository (Split-Path -Parent $PSScriptRoot) -Mode $Mode -BaseRef $BaseRef -BaselineManifest $BaselineManifest -Build `
     -Configuration $Configuration -BuildRoot $BuildRoot -BuildChannel $BuildChannel `
     -SkipDependencyInstall:$SkipDependencyInstall -SkipTests:$SkipTests -SkipIntegration:$SkipIntegration `
-    -RuntimeReleaseDirectory $RuntimeReleaseDirectory -SkipRuntimeBundle:$SkipRuntimeBundle `
     -UseSccache:$UseSccache -Explain:$Explain -DryRun:$DryRun
 $result | ConvertTo-Json -Depth 20

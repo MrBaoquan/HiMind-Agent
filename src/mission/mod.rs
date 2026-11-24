@@ -24,6 +24,7 @@ pub(crate) use checks::{
 };
 pub(crate) mod executor_handoff;
 mod runtime_resources;
+pub(crate) mod schedule_authorization;
 pub(crate) use runtime_resources::{
     configure_runtime_storage, runtime_storage_status, CheckRuntimeResources,
 };

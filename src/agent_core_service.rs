@@ -6,8 +6,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use crate::agent_core_contracts::{
     InteractionEnvelope, InteractionPrincipal, InteractionSource, InteractionTransport, LocalRun,
     LocalRunParentKind, LocalRunStatus, LocalRunStep, LocalStepStatus, RunProjection, RuntimeEvent,
-    RuntimeEventType, INTERACTION_ENVELOPE_SCHEMA_VERSION, LOCAL_RUN_SCHEMA_VERSION,
-    RUNTIME_EVENT_SCHEMA_VERSION, RUN_PROJECTION_SCHEMA_VERSION,
+    RuntimeEventType, CHANNEL_INTERACTION_SCHEMA_VERSION, CHANNEL_LOCAL_RUN_SCHEMA_VERSION,
+    CHANNEL_RUN_PROJECTION_SCHEMA_VERSION, INTERACTION_ENVELOPE_SCHEMA_VERSION,
+    LOCAL_RUN_SCHEMA_VERSION, RUNTIME_EVENT_SCHEMA_VERSION, RUN_PROJECTION_SCHEMA_VERSION,
 };
 use crate::capability::types::{InvocationContext, InvocationSource, InvocationTransport};
 use crate::store::local_runs::LocalRunLedger;
@@ -66,11 +67,23 @@ impl AgentCoreRunRecorder {
         context: &InvocationContext,
         capability_id: &str,
     ) -> Result<LocalRun, Box<dyn Error>> {
-        let interaction = self.interaction(agent_id, context);
-        let now = unix_timestamp_string();
+        let mut interaction = self.interaction(agent_id, context)?;
+        // A channel request can be recovered after the interaction insert but
+        // before the run insert. Preserve its original timestamp.
+        if context.source == InvocationSource::Channel {
+            if let Some(existing) = self.ledger.get_interaction(&interaction.interaction_id)? {
+                interaction.created_at = existing.created_at;
+                interaction.agent_id = existing.agent_id;
+            }
+        }
+        let now = interaction.created_at.clone();
         let step_id = "capability".to_string();
         let run = LocalRun {
-            schema_version: LOCAL_RUN_SCHEMA_VERSION.to_string(),
+            schema_version: if context.source == InvocationSource::Channel {
+                CHANNEL_LOCAL_RUN_SCHEMA_VERSION.to_string()
+            } else {
+                LOCAL_RUN_SCHEMA_VERSION.to_string()
+            },
             run_id: format!("run_{}", context.request_id),
             interaction_id: interaction.interaction_id.clone(),
             parent_run_id: String::new(),
@@ -224,12 +237,21 @@ impl AgentCoreRunRecorder {
     }
 
     pub(crate) fn project(&self, run: &LocalRun) -> Result<(), Box<dyn Error>> {
+        // Channel v2 records stay local until Dashboard negotiation and explicit
+        // organization egress consent exist. Personal channels never opt in here.
+        if run.source == InteractionSource::Channel {
+            return Ok(());
+        }
         let interaction = self
             .ledger
             .get_interaction(&run.interaction_id)?
             .ok_or("local run interaction is missing")?;
         let projection = RunProjection {
-            schema_version: RUN_PROJECTION_SCHEMA_VERSION.to_string(),
+            schema_version: if run.source == InteractionSource::Channel {
+                CHANNEL_RUN_PROJECTION_SCHEMA_VERSION.to_string()
+            } else {
+                RUN_PROJECTION_SCHEMA_VERSION.to_string()
+            },
             projection_id: format!("projection_{}_{}", run.run_id, run.updated_at),
             idempotency_key: format!("projection:{}:{}", run.run_id, run.updated_at),
             sent_at: unix_timestamp_string(),
@@ -248,7 +270,27 @@ impl AgentCoreRunRecorder {
         Ok(())
     }
 
-    fn interaction(&self, agent_id: &str, context: &InvocationContext) -> InteractionEnvelope {
+    fn interaction(
+        &self,
+        agent_id: &str,
+        context: &InvocationContext,
+    ) -> Result<InteractionEnvelope, Box<dyn Error>> {
+        let channel_origin = if context.source == InvocationSource::Channel {
+            let origin = context
+                .channel_origin
+                .clone()
+                .ok_or("CHANNEL_ORIGIN_REQUIRED")?;
+            origin.validate().map_err(std::io::Error::other)?;
+            if origin.request_id != context.request_id {
+                return Err("CHANNEL_ORIGIN_CORRELATION_MISMATCH".into());
+            }
+            Some(origin)
+        } else {
+            if context.channel_origin.is_some() {
+                return Err("CHANNEL_ORIGIN_SOURCE_MISMATCH".into());
+            }
+            None
+        };
         let source = match context.source {
             InvocationSource::LocalHttp => InteractionSource::Local,
             InvocationSource::Tauri => InteractionSource::Tauri,
@@ -259,6 +301,7 @@ impl AgentCoreRunRecorder {
             InvocationSource::Workflow => InteractionSource::Workflow,
             InvocationSource::Plugin => InteractionSource::Workflow,
             InvocationSource::Scheduler => InteractionSource::Cron,
+            InvocationSource::Channel => InteractionSource::Channel,
         };
         let transport = match context.transport {
             InvocationTransport::LocalHttp => InteractionTransport::Http,
@@ -267,8 +310,12 @@ impl AgentCoreRunRecorder {
             InvocationTransport::Cli => InteractionTransport::Local,
             InvocationTransport::Internal => InteractionTransport::Queue,
         };
-        InteractionEnvelope {
-            schema_version: INTERACTION_ENVELOPE_SCHEMA_VERSION.to_string(),
+        Ok(InteractionEnvelope {
+            schema_version: if channel_origin.is_some() {
+                CHANNEL_INTERACTION_SCHEMA_VERSION.to_string()
+            } else {
+                INTERACTION_ENVELOPE_SCHEMA_VERSION.to_string()
+            },
             interaction_id: format!("int_{}", context.request_id),
             correlation_id: context.request_id.clone(),
             idempotency_key: format!("interaction:{}", context.request_id),
@@ -285,10 +332,12 @@ impl AgentCoreRunRecorder {
             business_context: context.business_context.clone(),
             reply_target: Value::Object(serde_json::Map::new()),
             attachments: Vec::new(),
-            policy_context: Value::Object(serde_json::Map::new()),
+            policy_context: channel_origin
+                .map(|origin| serde_json::json!({"channel_origin": origin}))
+                .unwrap_or_else(|| Value::Object(serde_json::Map::new())),
             runtime_hint: "himind.agent".to_string(),
             created_at: unix_timestamp_string(),
-        }
+        })
     }
 }
 
@@ -302,7 +351,9 @@ fn unix_timestamp_string() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::agent_core_contracts::LocalRunStatus;
+    use crate::agent_core_contracts::{
+        ChannelOriginReference, LocalRunStatus, CHANNEL_ORIGIN_SCHEMA_VERSION,
+    };
     use rusqlite::{Connection, TransactionBehavior};
     use std::time::{Duration, Instant};
 
@@ -406,6 +457,51 @@ mod tests {
         assert_eq!(interaction.principal.local_principal_id, "ai-client:codex");
         assert_eq!(interaction.principal.ai_client_id, "mcp:codex");
         assert_eq!(interaction.device_id, "dev-test");
+    }
+
+    #[test]
+    fn channel_admission_writes_v2_local_audit_without_dashboard_projection() {
+        let ledger = ledger("channel-local-audit");
+        let recorder = AgentCoreRunRecorder::with_ledger(ledger.clone());
+        let mut context = InvocationContext::new(InvocationSource::Channel, "personal-owner");
+        context.request_id = format!("im:{}", "a".repeat(64));
+        context.channel_origin = Some(ChannelOriginReference {
+            schema_version: CHANNEL_ORIGIN_SCHEMA_VERSION.into(),
+            request_id: context.request_id.clone(),
+            provider_id: "org.example.weixin".into(),
+            instance_id: "personal-instance".into(),
+            instance_generation: 1,
+            principal_binding_id: "owner-binding".into(),
+            principal_binding_revision: 1,
+            endpoint_revision: 1,
+            realm: crate::channels::contracts::ChannelRealm::Personal,
+        });
+        context.managed_session_id = "managed:personal".into();
+
+        let run = recorder
+            .begin("agent-1", &context, "workspace.session.managed.send")
+            .unwrap();
+        assert_eq!(run.schema_version, CHANNEL_LOCAL_RUN_SCHEMA_VERSION);
+        assert_eq!(run.source, InteractionSource::Channel);
+        let interaction = ledger
+            .get_interaction(&run.interaction_id)
+            .unwrap()
+            .unwrap();
+        interaction.validate().unwrap();
+        assert_eq!(
+            interaction.schema_version,
+            CHANNEL_INTERACTION_SCHEMA_VERSION
+        );
+        assert_eq!(
+            interaction.channel_origin().unwrap().unwrap().instance_id,
+            "personal-instance"
+        );
+
+        let completed = recorder
+            .complete(run, &serde_json::json!({"accepted": true}))
+            .unwrap();
+        assert_eq!(completed.status, LocalRunStatus::Succeeded);
+        assert_eq!(ledger.pending_projections(10).unwrap().len(), 0);
     }
 
     #[test]

@@ -1,15 +1,11 @@
 use std::{
-    collections::{hash_map::DefaultHasher, HashMap, HashSet},
-    hash::{Hash, Hasher},
-    io::{BufRead, BufReader},
     path::{Path, PathBuf},
-    process::{Child, Stdio},
     sync::{
         atomic::{AtomicU8, Ordering},
         Arc, Mutex, OnceLock,
     },
     thread,
-    time::{Duration, Instant},
+    time::Duration,
 };
 use tauri::http::{Request, Response, StatusCode};
 use tauri::{
@@ -18,82 +14,14 @@ use tauri::{
     Emitter, Manager, PhysicalPosition, WebviewUrl, WebviewWindowBuilder, WindowEvent,
 };
 
-use crate::app::builtin_ai_gateway::BuiltinAiCommandGateway;
-use crate::app::builtin_ai_model_sync::{
-    BuiltinAiModelSync, BuiltinAiModelSyncResult, ModelSyncSnapshot,
-};
-use crate::app::builtin_ai_proxy::{BuiltinAiProxy, BuiltinAiProxyControl};
-use crate::app::builtin_ai_sync::BuiltinAiEventSync;
+use crate::app::builtin_ai_proxy::BuiltinAiProxyControl;
 use crate::app::commands::AgentState;
 use crate::approval::manager::ApprovalManager;
 use crate::store::types::LocalWorkerStatus;
 use crate::Options;
 
-/// Owns the DSH process until the session is handed over to the session map.
-///
-/// Startup has several failure points that run after the child is spawned
-/// (page verification, rail preparation, capability probing). Each of them used
-/// to `return Err` and leave the Runtime host running: those orphans kept their
-/// loopback ports, MCP bridges and `DSH_HOME` locks for the life of the Agent.
-/// Termination now follows ownership instead of being repeated at every exit.
-struct BuiltinAiChild(Option<Child>);
-
-impl BuiltinAiChild {
-    fn new(child: Child) -> Self {
-        Self(Some(child))
-    }
-
-    /// Hand the process to the session map; the guard then stops touching it.
-    fn into_child(mut self) -> Child {
-        self.0.take().expect("child taken once")
-    }
-}
-
-impl std::ops::Deref for BuiltinAiChild {
-    type Target = Child;
-
-    fn deref(&self) -> &Child {
-        self.0.as_ref().expect("child taken once")
-    }
-}
-
-impl std::ops::DerefMut for BuiltinAiChild {
-    fn deref_mut(&mut self) -> &mut Child {
-        self.0.as_mut().expect("child taken once")
-    }
-}
-
-impl Drop for BuiltinAiChild {
-    fn drop(&mut self) {
-        if let Some(mut child) = self.0.take() {
-            crate::runtime::process::terminate_process_tree(&mut child);
-        }
-    }
-}
-
-struct BuiltinAiSession {
-    child: Child,
-    home: PathBuf,
-    workspace: PathBuf,
-    focus_workspace: bool,
-    /// 本会话的降级提示。多会话并发之后提示必须跟着会话走，否则 B 会话的
-    /// 「模型凭据来自本机 AI 服务」会盖到 A 会话的头部。
-    notice: Option<String>,
-    proxy: BuiltinAiProxy,
-    event_sync: BuiltinAiEventSync,
-    model_sync: Arc<BuiltinAiModelSync>,
-    command_gateway: Option<BuiltinAiCommandGateway>,
-}
-
-/// 一个 Agent 进程同时服务多个工作区的 HiMind AI 会话。
-///
-/// 用户的实际场景是「同时用 AI 开发两个扩展」：两个工作区各有一个 DSH 进程，
-/// 各自的 MCP 伴生进程带着自己的 `HIMIND_AI_WORKSPACE`。旧实现把会话存成
-/// `Option<BuiltinAiSession>` 单例，开第二个工作区必须先杀掉第一个 —— 正在跑的
-/// 那一轮就没了。现在按工作区目录索引，增删一个会话不碰其它会话。
-static BUILTIN_AI_SESSIONS: OnceLock<Mutex<HashMap<String, BuiltinAiSession>>> = OnceLock::new();
-/// 正在启动的工作区集合，避免同一个目录被并发启动两次。
-static BUILTIN_AI_STARTING: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+#[path = "managed_sessions.rs"]
+mod managed_sessions;
 
 /// WebView2 页面加载阶段。静态配置窗口由 Tauri 在 setup 之前创建，创建失败时
 /// 旧版本只有一个永远存在的 `WebviewWindow` 句柄，既没有错误也没有页面事件。
@@ -106,36 +34,6 @@ static MAIN_PAGE_STATE: OnceLock<Arc<AtomicU8>> = OnceLock::new();
 /// 创建”这个启动阶段事实。
 static TRAY_ICON_HANDLE: OnceLock<Mutex<Option<tauri::tray::TrayIcon<tauri::Wry>>>> =
     OnceLock::new();
-
-fn builtin_ai_sessions() -> &'static Mutex<HashMap<String, BuiltinAiSession>> {
-    BUILTIN_AI_SESSIONS.get_or_init(|| Mutex::new(HashMap::new()))
-}
-
-fn builtin_ai_starting() -> &'static Mutex<HashSet<String>> {
-    BUILTIN_AI_STARTING.get_or_init(|| Mutex::new(HashSet::new()))
-}
-
-/// 会话身份就是工作区目录本身：一个目录一个 DSH 进程，不同目录互不干扰。
-/// Windows 路径大小写不敏感，统一按小写收敛，避免同一个目录开出两个会话。
-fn builtin_ai_session_key(workspace: &Path) -> String {
-    workspace
-        .canonicalize()
-        .unwrap_or_else(|_| workspace.to_path_buf())
-        .to_string_lossy()
-        .to_lowercase()
-}
-
-/// 会话的降级提示：控制面本该提供模型凭据但拿不到时，说明真实原因。
-/// 会话本身正常启动，提示只是把「模型凭据从哪来」这件事说清楚。
-pub(crate) fn current_builtin_ai_notice(workspace: Option<&Path>) -> Option<String> {
-    let sessions = builtin_ai_sessions().lock().ok()?;
-    match workspace {
-        Some(path) => sessions
-            .get(&builtin_ai_session_key(path))
-            .and_then(|session| session.notice.clone()),
-        None => sessions.values().find_map(|session| session.notice.clone()),
-    }
-}
 
 pub(crate) fn run_tauri_app(options: Options) -> Result<(), Box<dyn std::error::Error>> {
     let port = options.local_port;
@@ -256,7 +154,8 @@ pub(crate) fn run_tauri_app(options: Options) -> Result<(), Box<dyn std::error::
         }
     }
 
-    let builder = tauri::Builder::default();
+    let builder = tauri::Builder::default()
+        .plugin(super::personal_im::plugin(state.capability_gateway.clone()));
     // 单实例键 = identifier + profile（见 app::single_instance）：生产 profile 与
     // 历史键逐字一致，其它 profile 各占一个键，开发实例与已安装产品互不顶替。
     // HIMIND_AGENT_ALLOW_PARALLEL_INSTANCE=1 只留给并行验证脚本，跳过守卫。
@@ -353,6 +252,7 @@ pub(crate) fn run_tauri_app(options: Options) -> Result<(), Box<dyn std::error::
             _ => {}
         })
         .invoke_handler(tauri::generate_handler![
+            managed_sessions::invoke_managed_session,
             super::commands::get_agent_status,
             super::commands::get_agent_mode,
             super::commands::set_agent_mode,
@@ -438,9 +338,6 @@ pub(crate) fn run_tauri_app(options: Options) -> Result<(), Box<dyn std::error::
             super::commands::configure_remote_client,
             super::commands::pick_remote_client,
             super::commands::get_builtin_ai_runtime_status,
-            super::commands::pick_runtime_manifest,
-            super::commands::get_builtin_ai_runtime_installation_status,
-            super::commands::check_builtin_ai_runtime_update,
             super::commands::get_builtin_ai_tool_context_summary,
             super::commands::get_builtin_ai_mcp_servers,
             super::commands::save_builtin_ai_mcp_server,
@@ -451,8 +348,6 @@ pub(crate) fn run_tauri_app(options: Options) -> Result<(), Box<dyn std::error::
             super::commands::refresh_mcp_catalog,
             super::commands::install_mcp_catalog_entry,
             super::commands::reload_builtin_ai_tool_context,
-            super::commands::install_builtin_ai_runtime,
-            super::commands::start_builtin_ai_runtime_install,
             super::commands::start_builtin_ai_session,
             super::commands::get_builtin_ai_session_notice,
             super::commands::list_builtin_ai_sessions,
@@ -530,6 +425,9 @@ pub(crate) fn run_tauri_app(options: Options) -> Result<(), Box<dyn std::error::
             super::commands::list_schedules,
             super::commands::set_schedule,
             super::commands::delete_schedule,
+            super::commands::list_mission_schedule_occurrences,
+            super::commands::trigger_mission_schedule,
+            super::commands::invoke_mission_schedule_authorization,
             super::commands::list_skill_runs,
             super::commands::list_workflow_presets,
             super::commands::set_workflow_preset,
@@ -625,6 +523,7 @@ pub(crate) fn run_tauri_app(options: Options) -> Result<(), Box<dyn std::error::
             super::commands::set_plugin_enabled,
             super::commands::repair_plugin,
             super::commands::get_agent_capabilities,
+            crate::help::help_request,
             super::commands::get_projection_sync_status,
             super::commands::requeue_projection_dead_letters,
             super::commands::list_ai_services,
@@ -642,6 +541,7 @@ pub(crate) fn run_tauri_app(options: Options) -> Result<(), Box<dyn std::error::
             super::commands::remove_ai_service,
             super::commands::import_ai_client,
             super::commands::remove_ai_client,
+            super::commands::plan_ai_client_registration,
             super::commands::plan_ai_client_source,
             super::commands::apply_ai_client_source,
             super::commands::plan_ai_client_sync,
@@ -768,6 +668,7 @@ pub(crate) fn run_tauri_app(options: Options) -> Result<(), Box<dyn std::error::
             super::commands::open_plugin_view,
             super::commands::create_plugin_view_shortcut,
             super::commands::close_plugin_view,
+            super::plugin_view_shell::plugin_view_window_action,
             super::commands::get_plugin_view_context,
             super::commands::get_plugin_view_schedule_reference_counts,
             super::commands::pick_workspace_directory,
@@ -850,10 +751,6 @@ pub(crate) fn run_tauri_app(options: Options) -> Result<(), Box<dyn std::error::
                     },
                 );
             start_pending_updater_repair(Arc::clone(&service_approval_manager));
-            start_runtime_self_heal(
-                service_options.clone(),
-                Arc::clone(&service_approval_manager),
-            );
             service_approval_manager
                 .add_log("info", &format!("Agent 已启动，本地服务: 127.0.0.1:{port}"));
             println!("local agent app service listening on http://127.0.0.1:{port}");
@@ -1102,18 +999,6 @@ fn start_mcp_catalog_refresh(state_path: std::path::PathBuf) {
     });
 }
 
-/// 启动后台确认本机运行时可用：安装期不再因环境问题中止安装（见
-/// `verify_staged_runtime`），代价是磁盘上的运行时可能缺失或已损坏。这里用
-/// 随安装包留下的签名归档做一次离线自愈——健康时几乎不花时间，所以每次启动
-/// 都跑。修复失败只记日志，不挡窗口。
-fn start_runtime_self_heal(options: crate::Options, approval_manager: Arc<ApprovalManager>) {
-    thread::spawn(move || {
-        if let Some(reason) = crate::runtime::builtin::ensure_installed_runtime_matches(&options) {
-            approval_manager.add_log("warn", &reason);
-        }
-    });
-}
-
 fn start_pending_updater_repair(approval_manager: Arc<ApprovalManager>) {
     let Ok(executable) = std::env::current_exe() else {
         return;
@@ -1225,7 +1110,6 @@ fn setup_tray(app: &tauri::App, port: u16) -> Result<(), Box<dyn std::error::Err
                 }
             }
             "quit" => {
-                stop_builtin_ai_process();
                 app.exit(0);
             }
             "check-update" => {
@@ -1522,6 +1406,7 @@ pub(crate) fn open_settings_window(
                 *value,
                 "connectors"
                     | "remote-clients"
+                    | "personal-im"
                     | "tools"
                     | "skills"
                     | "backup"
@@ -1552,6 +1437,7 @@ pub(crate) fn open_settings_window(
     // single signal.
     let bootstrap = serde_json::to_string(&payload).map_err(|error| error.to_string())?;
     WebviewWindowBuilder::new(app, "settings", WebviewUrl::App("index.html".into()))
+        .on_navigation(super::personal_im::is_settings_document)
         .initialization_script(format!("window.__HIMIND_SETTINGS_WINDOW__ = {bootstrap};"))
         .title("HiMind Agent 设置")
         .inner_size(980.0, 720.0)
@@ -1663,8 +1549,14 @@ pub(crate) fn open_plugin_view(
         &label,
         WebviewUrl::CustomProtocol(resource.parse().map_err(|_| "plugin view URL is invalid")?),
     )
-    .title(view.title)
+    .title(&view.title)
     .inner_size(1100.0, 760.0)
+    .min_inner_size(480.0, 360.0)
+    .decorations(false)
+    .background_color(tauri::window::Color(245, 246, 244, 255))
+    .initialization_script(super::plugin_view_shell::initialization_script(
+        &plugin, &view,
+    ))
     .resizable(true)
     .on_navigation(crate::capability::plugin::is_plugin_ui_navigation)
     .on_page_load(move |window, payload| {
@@ -1684,430 +1576,8 @@ pub(crate) fn open_plugin_view(
     .map_err(|error| error.to_string())
 }
 
-pub(crate) fn start_builtin_ai_session(
-    options: &Options,
-    workspace: Option<&Path>,
-) -> Result<String, String> {
-    let focus_workspace = workspace.is_some();
-    let workspace = requested_builtin_ai_workspace(workspace)?;
-    let key = builtin_ai_session_key(&workspace);
-    if let Some(url) = reuse_builtin_ai_session(&key, focus_workspace)? {
-        return Ok(url);
-    }
-    {
-        let mut starting = builtin_ai_starting()
-            .lock()
-            .map_err(|_| "HiMind AI 会话状态不可用")?;
-        if !starting.insert(key.clone()) {
-            return Err("HiMind AI 正在启动，请稍后重试".to_string());
-        }
-    }
-
-    let result = start_builtin_ai_session_inner(options, &workspace, focus_workspace);
-    if let Ok(mut starting) = builtin_ai_starting().lock() {
-        starting.remove(&key);
-    }
-    let session = result?;
-    let session_url = session.proxy.url().to_string();
-    builtin_ai_sessions()
-        .lock()
-        .map_err(|_| "HiMind AI 会话状态不可用")?
-        .insert(key, session);
-    publish_builtin_ai_history_host();
-    Ok(session_url)
-}
-
-/// Open the live DSH entry in a standalone Tauri window. The URL is already
-/// the authenticated local proxy, so the window shares the same DSH process
-/// instead of starting another session.
-pub(crate) fn open_builtin_ai_session_window(
-    app: &tauri::AppHandle,
-    session_url: &str,
-) -> Result<(), String> {
-    let url = url::Url::parse(session_url).map_err(|_| "HiMind AI 会话地址无效".to_string())?;
-    let mut hasher = DefaultHasher::new();
-    session_url.hash(&mut hasher);
-    let label = format!("builtin-ai-{:x}", hasher.finish());
-    if let Some(window) = app.get_webview_window(&label) {
-        let _ = window.unminimize();
-        let _ = window.show();
-        let _ = window.set_focus();
-        return Ok(());
-    }
-    WebviewWindowBuilder::new(app, &label, WebviewUrl::External(url))
-        .title("HiMind AI")
-        .inner_size(1280.0, 820.0)
-        .min_inner_size(860.0, 600.0)
-        .resizable(true)
-        .center()
-        .on_new_window(|url, _features| {
-            if matches!(url.scheme(), "http" | "https") {
-                let _ = crate::app::system::open_external_url_once(url.as_str());
-            }
-            tauri::webview::NewWindowResponse::Deny
-        })
-        .build()
-        .map(|_| ())
-        .map_err(|error| error.to_string())
-}
-
-/// 这个工作区已经在跑就复用它，而不是重启进程。
-///
-/// 项目入口要求「进入后落在该项目」时，才需要把分组里的会话行补上；补失败只是
-/// 分组不好看，不影响这个已经能用的会话。
-fn reuse_builtin_ai_session(key: &str, focus_workspace: bool) -> Result<Option<String>, String> {
-    let mut sessions = builtin_ai_sessions()
-        .lock()
-        .map_err(|_| "HiMind AI 会话状态不可用")?;
-    let Some(session) = sessions.get_mut(key) else {
-        return Ok(None);
-    };
-    if focus_workspace && !session.focus_workspace {
-        let prepared =
-            session
-                .proxy
-                .control()
-                .prepare_rail(&session.home, &session.workspace, true);
-        match prepared {
-            Ok(_) => session.focus_workspace = true,
-            Err(error) => session.notice = Some(error),
-        }
-    }
-    Ok(Some(session.proxy.url().to_string()))
-}
-
-/// 启动一条会话要现起一个完整的 DSH host：解包运行时、起本地服务、再把地址打到
-/// stdout。机器忙或同时在开多条会话时，冷启动十几秒是常态。
-///
-/// 固定预算会把「慢」误判成「坏」——超时分支会直接杀掉进程，用户看到的是
-/// 「启动失败」而不是「还在启动」。所以预算随已运行的会话数增长：并发越多，
-/// 每条新会话允许的等待越宽，同时仍保留上限，避免真卡死时无限等下去。
-/// 真崩溃仍由 `child.try_wait()` 立即返回，不靠超时兜底。
-fn builtin_ai_startup_budget(active_sessions: usize) -> Duration {
-    const BASE_SECONDS: u64 = 45;
-    const PER_SESSION_SECONDS: u64 = 30;
-    const MAX_SECONDS: u64 = 180;
-    let seconds = BASE_SECONDS
-        .saturating_add(PER_SESSION_SECONDS.saturating_mul(active_sessions as u64))
-        .min(MAX_SECONDS);
-    Duration::from_secs(seconds)
-}
-
-/// 已经在跑的会话条数。键被锁住读不到时按 0 处理：预算退化成最保守的基础值，
-/// 不会因为统计失败而放宽限制。
-fn active_builtin_ai_session_count() -> usize {
-    builtin_ai_sessions()
-        .lock()
-        .map(|sessions| sessions.len())
-        .unwrap_or(0)
-}
-
-fn start_builtin_ai_session_inner(
-    options: &Options,
-    workspace: &Path,
-    focus_workspace: bool,
-) -> Result<BuiltinAiSession, String> {
-    let started = Instant::now();
-    if let Some(reason) = crate::runtime::builtin::ensure_installed_runtime_matches(options) {
-        return Err(reason);
-    }
-    let startup_budget = builtin_ai_startup_budget(active_builtin_ai_session_count());
-    let launch = crate::runtime::builtin::prepare_interactive_launch_allow_degraded(
-        options,
-        Some(workspace),
-    )?;
-    // 沙箱写权限的第一笔开销是"按工作区一次性"的：ACE 落地要向整棵树传播，实测
-    // 十几万文件的工作区要 90 秒。它会算进用户的第一条命令里，所以在这里就用
-    // 后台线程先付掉——会话启动本身不等它。
-    crate::app::sandbox_warmup::spawn(&launch.executable, &launch.workspace);
-    let notice = (!launch.control_plane_notice.trim().is_empty())
-        .then(|| launch.control_plane_notice.clone());
-    // Use Runtime's own node.exe directly when available. The old cmd.exe hop
-    // added a process and console translation for every cold start.
-    let mut command = crate::runtime::deepseek_harness::interactive_command(&launch.executable);
-    command
-        .args(["--profile", "himind", "--patch"])
-        .arg(&launch.agent_patch)
-        .args(["--host", "127.0.0.1", "--port", "0", "--no-open"])
-        .current_dir(&launch.workspace)
-        .env("DSH_HOME", &launch.home)
-        .env("DSH_TELEMETRY_MODE", "DISABLED")
-        .env("DSH_PERMISSION_MODE", launch.permission_mode)
-        .env("NO_COLOR", "1")
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    crate::runtime::process::remove_himind_secret_environment(&mut command);
-    // 空值也会覆盖子进程环境：把 `""` 写进 `DEEPSEEK_API_KEY` 会让 Runtime
-    // 报「凭据缺失」，而它本来可以读自己 settings.yaml / .credentials.yaml 里
-    // 的配置。没有密钥时就不要设置这个变量。
-    if !launch.api_key.trim().is_empty() {
-        if let Some(api_key_env) = launch.api_key_env.as_deref() {
-            command.env(api_key_env, &launch.api_key);
-        }
-    }
-    if !launch.base_url.trim().is_empty() {
-        command.env("DEEPSEEK_BASE_URL", &launch.base_url);
-    }
-    crate::runtime::process::configure_hidden_process(&mut command);
-    let mut child = BuiltinAiChild::new(
-        command
-            .spawn()
-            .map_err(|error| format!("无法启动 HiMind AI：{error}"))?,
-    );
-    let Some(stdout) = child.stdout.take() else {
-        return Err("HiMind AI 没有返回启动输出".to_string());
-    };
-    let stderr = child.stderr.take();
-    let (url_sender, url_receiver) = std::sync::mpsc::channel::<String>();
-    let diagnostics = Arc::new(Mutex::new(Vec::<String>::new()));
-    let stdout_diagnostics = Arc::clone(&diagnostics);
-    thread::spawn(move || {
-        for line in BufReader::new(stdout).lines().flatten() {
-            append_builtin_ai_diagnostic(&stdout_diagnostics, &line);
-            if let Some(url) = line
-                .split_whitespace()
-                .find(|value| value.starts_with("http://127.0.0.1:"))
-            {
-                let _ = url_sender.send(url.trim_end_matches(')').to_string());
-            }
-        }
-    });
-    if let Some(stderr) = stderr {
-        let stderr_diagnostics = Arc::clone(&diagnostics);
-        thread::spawn(move || {
-            for line in BufReader::new(stderr).lines().flatten() {
-                append_builtin_ai_diagnostic(&stderr_diagnostics, &line);
-            }
-        });
-    }
-    let deadline = Instant::now() + startup_budget;
-    let url = loop {
-        if let Ok(url) = url_receiver.recv_timeout(Duration::from_millis(200)) {
-            break url;
-        }
-        if Instant::now() >= deadline {
-            return Err(builtin_ai_startup_error(
-                &format!(
-                    "HiMind AI 启动超时（等待 {} 秒），请检查运行时状态",
-                    startup_budget.as_secs()
-                ),
-                &diagnostics,
-                &launch.api_key,
-            ));
-        }
-        if let Ok(Some(status)) = child.try_wait() {
-            return Err(builtin_ai_startup_error(
-                &format!("HiMind AI 启动失败（退出码 {:?}）", status.code()),
-                &diagnostics,
-                &launch.api_key,
-            ));
-        }
-    };
-    let (event_sync, observer) = BuiltinAiEventSync::start(
-        options.clone(),
-        crate::app::builtin_ai_gateway::RuntimeCapabilities::conservative(),
-    );
-    let origin_key = launch.home.to_string_lossy().to_string();
-    let mut proxy = BuiltinAiProxy::start(&url, Some(observer), Some(&origin_key))?;
-    // Browser verification and rail preparation are independent once the
-    // proxy is listening. Run them together so project entries do not pay two
-    // serial round trips before the iframe is allowed to load.
-    let control = proxy.control();
-    let verify_control = control.clone();
-    let rail_control = control.clone();
-    let rail_home = launch.home.clone();
-    let rail_workspace = launch.workspace.clone();
-    let (verify_result, rail_result) = std::thread::scope(|scope| {
-        let verify = scope.spawn(move || verify_control.verify_browser_entry());
-        let rail = scope
-            .spawn(move || rail_control.prepare_rail(&rail_home, &rail_workspace, focus_workspace));
-        (
-            verify
-                .join()
-                .map_err(|_| "HiMind AI 页面验证线程异常".to_string())
-                .and_then(|result| result),
-            rail.join()
-                .map_err(|_| "HiMind AI 导航准备线程异常".to_string())
-                .and_then(|result| result),
-        )
-    });
-    if let Err(error) = verify_result {
-        proxy.stop();
-        // 页面验证失败的原因几乎都在 Runtime 的启动输出里（例如不受信的会话
-        // 目录联接会让会话持久化插件起不来、Web 入口回 502）。只报一句「认证
-        // 失败」等于把证据丢掉，所以这里和启动超时一样带上 Runtime 诊断。
-        return Err(builtin_ai_startup_error(
-            &format!("HiMind AI 页面认证失败：{error}"),
-            &diagnostics,
-            &launch.api_key,
-        ));
-    }
-    // The rail groups Sessions by Workspace and paints nothing for a closed
-    // group, so the entry registers its own directory and opens the recorded
-    // groups before the page's own scripts boot. Only an explicit project entry
-    // claims a Session row in its group; the default entry reuses whatever the
-    // rail already remembers. A refused Workspace is a degraded rail, not a
-    // reason to keep the user out of HiMind AI.
-    if let Err(error) = rail_result {
-        append_builtin_ai_diagnostic(&diagnostics, &error);
-    }
-    // Provider 目录不再经 Settings API 写入。DSH 会把 `llm-pi-ai` 的 settings
-    // 写入回落到 profile patch，而这次会话的 `--patch` overlay 优先级更高，
-    // 写回校验必然判「被 overlay 覆盖」并抛错（config-editor 的行为），
-    // 从而把一个本该无关紧要的目录同步放大成会话启动失败。
-    // 目录本身已随 overlay 下发，会话内换模型只需要 `session/selectModel`。
-    if launch.service_source == "custom" {
-        // 本机路由模式的两条行（`llm-pi-ai` / `agent-default-model`）由本次会话
-        // 的 overlay 拥有：DSH 的 settings 编辑接口会把「被 home patch 或命令行
-        // overlay 覆盖」的写入判为冲突并整体拒绝。启动时拿这条写入当失败会让会话
-        // 根本起不来（报 `Configuration for "llm-pi-ai" is overridden ...`），而
-        // 目录本身已经在 overlay 里了，所以这里只把最新的对话模型选进当前会话。
-        if let Err(error) =
-            control.select_latest_session_model(&launch.workspace, &launch.default_model)
-        {
-            append_builtin_ai_diagnostic(&diagnostics, &error);
-        }
-    }
-    // Capability probing is only consumed by the optional control-plane
-    // bridge. It must not delay rendering the local conversation UI.
-    if crate::app::control_plane_provider::available(options) {
-        let capability_control = control.clone();
-        let capabilities = event_sync.capabilities_state();
-        thread::spawn(move || {
-            let probed =
-                crate::app::builtin_ai_gateway::probe_builtin_ai_capabilities(&capability_control);
-            if let Ok(mut current) = capabilities.lock() {
-                *current = probed;
-            }
-        });
-    }
-    // 托管路由的 `llm-pi-ai` / `agent-default-model` 行由本次会话的 overlay 写死
-    // （见 `append_managed_model_profile`）。DSH 会把任何被 home patch 或
-    // `--patch` overlay 覆盖的 namespace 的 settings 写入判为冲突并整条拒绝，
-    // 所以启动后不再补一次目录同步：目录变了就走 `restart_required` 重建会话。
-    let model_sync = BuiltinAiModelSync::start(ModelSyncSnapshot {
-        user_id: launch.user_id,
-        models: launch.models,
-        credential_fingerprint: launch.credential_fingerprint,
-        catalog_fingerprint: launch.catalog_fingerprint,
-    });
-    let command_gateway = crate::app::control_plane_provider::available(&options).then(|| {
-        BuiltinAiCommandGateway::start(
-            options.clone(),
-            proxy.control(),
-            event_sync.capabilities_state(),
-        )
-    });
-    crate::approval::manager::append_event_log(
-        "info",
-        &format!(
-            "HiMind AI 冷启动完成：{} ms（workspace={}）",
-            started.elapsed().as_millis(),
-            crate::extension_workspace::display_path(&launch.workspace)
-        ),
-    );
-    Ok(BuiltinAiSession {
-        child: child.into_child(),
-        home: launch.home.clone(),
-        workspace: launch.workspace.clone(),
-        focus_workspace,
-        notice,
-        proxy,
-        event_sync,
-        model_sync: Arc::new(model_sync),
-        command_gateway,
-    })
-}
-
-fn requested_builtin_ai_workspace(workspace: Option<&Path>) -> Result<PathBuf, String> {
-    let workspace = match workspace {
-        Some(path) => path.to_path_buf(),
-        // 主入口没有指定目录时，先复用 DSH 上次使用的工作区，再退到进程当前目录，
-        // 避免每次都在启动器的 `logs` 目录里新开工作区、让历史会话看起来消失。
-        None => crate::runtime::builtin::recent_interactive_workspace()
-            .or_else(|| std::env::current_dir().ok())
-            .ok_or_else(|| "无法确定 HiMind AI 工作目录".to_string())?,
-    };
-    let workspace = workspace
-        .canonicalize()
-        .map_err(|error| format!("HiMind AI 工作目录不可用: {error}"))?;
-    if !workspace.is_dir() {
-        return Err("HiMind AI 工作目录必须是本机目录".to_string());
-    }
-    Ok(workspace)
-}
-
-fn append_builtin_ai_diagnostic(diagnostics: &Arc<Mutex<Vec<String>>>, line: &str) {
-    let line = line.trim();
-    if line.is_empty() {
-        return;
-    }
-    if let Ok(mut lines) = diagnostics.lock() {
-        if lines.len() == 24 {
-            lines.remove(0);
-        }
-        lines.push(line.to_string());
-    }
-}
-
-fn builtin_ai_startup_error(
-    summary: &str,
-    diagnostics: &Arc<Mutex<Vec<String>>>,
-    api_key: &str,
-) -> String {
-    let detail = diagnostics
-        .lock()
-        .map(|lines| lines.join("\n"))
-        .unwrap_or_default();
-    if detail.is_empty() {
-        return summary.to_string();
-    }
-    let detail = if api_key.is_empty() {
-        detail
-    } else {
-        detail.replace(api_key, "[redacted]")
-    };
-    format!(
-        "{summary}: {}",
-        crate::runtime::process::summarize_output(&detail, 1_200)
-    )
-}
-
-/// 关掉全部会话。用于退出应用、卸载/更新运行时、切换对接模式这类「会话基座
-/// 变了」的场景 —— 单个工作区的开关不要走这里，用 `stop_builtin_ai_session`。
-pub(crate) fn stop_builtin_ai_process() {
-    stop_builtin_ai_sessions(None);
-}
-
-/// 关掉一个工作区的会话，其它工作区的会话继续跑。返回是否真的关掉了一个。
-pub(crate) fn stop_builtin_ai_session(workspace: &Path) -> bool {
-    stop_builtin_ai_sessions(Some(builtin_ai_session_key(workspace)))
-}
-
-fn stop_builtin_ai_sessions(key: Option<String>) -> bool {
-    let stopped: Vec<BuiltinAiSession> = {
-        let Ok(mut sessions) = builtin_ai_sessions().lock() else {
-            return false;
-        };
-        match key {
-            Some(key) => sessions.remove(&key).into_iter().collect(),
-            None => sessions.drain().map(|(_, session)| session).collect(),
-        }
-    };
-    publish_builtin_ai_history_host();
-    let stopped_any = !stopped.is_empty();
-    for mut session in stopped {
-        if let Some(command_gateway) = session.command_gateway.as_mut() {
-            command_gateway.stop();
-        }
-        session.proxy.stop();
-        session.event_sync.stop();
-        crate::runtime::process::terminate_process_tree(&mut session.child);
-        let _ = session.child.wait();
-    }
-    stopped_any
-}
+/// Compatibility for host paths that used to stop the embedded runtime.
+pub(crate) fn stop_builtin_ai_process() {}
 
 #[derive(serde::Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -2118,206 +1588,9 @@ pub(crate) struct BuiltinAiSessionSnapshot {
     pub notice: Option<String>,
 }
 
-/// 当前在跑的 HiMind AI 会话，按工作区各一条。界面用它恢复标签页。
-pub(crate) fn builtin_ai_session_snapshots() -> Vec<BuiltinAiSessionSnapshot> {
-    let Ok(sessions) = builtin_ai_sessions().lock() else {
-        return Vec::new();
-    };
-    let mut snapshots: Vec<BuiltinAiSessionSnapshot> = sessions
-        .values()
-        .map(|session| BuiltinAiSessionSnapshot {
-            workspace_root: crate::extension_workspace::display_path(&session.workspace),
-            url: session.proxy.url().to_string(),
-            focus_workspace: session.focus_workspace,
-            notice: session.notice.clone(),
-        })
-        .collect();
-    snapshots.sort_by(|left, right| left.workspace_root.cmp(&right.workspace_root));
-    snapshots
-}
-
-fn publish_builtin_ai_history_host() {
-    let snapshots = builtin_ai_session_snapshots();
-    let references = snapshots
-        .into_iter()
-        .map(|s| (s.workspace_root, s.url))
-        .collect::<Vec<_>>();
-    if let Err(error) = crate::session_service::host::publish(&references) {
-        crate::app::crash::record_event("warn", &error);
-    }
-}
-
 pub(crate) fn builtin_ai_history_controls() -> Result<Vec<(String, BuiltinAiProxyControl)>, String>
 {
-    let sessions = builtin_ai_sessions()
-        .lock()
-        .map_err(|_| "HiMind AI 会话状态不可用".to_string())?;
-    let mut controls = sessions
-        .values()
-        .map(|session| {
-            (
-                crate::extension_workspace::display_path(&session.workspace),
-                session.proxy.control(),
-            )
-        })
-        .collect::<Vec<_>>();
-    controls.sort_by(|left, right| left.0.cmp(&right.0));
-    Ok(controls)
-}
-
-fn first_builtin_ai_session_url() -> Option<String> {
-    let sessions = builtin_ai_sessions().lock().ok()?;
-    sessions
-        .values()
-        .next()
-        .map(|session| session.proxy.url().to_string())
-}
-
-/// Reconcile the active DSH process with the current Dashboard AI service.
-/// Model catalog changes are applied live; credential/route changes request a
-/// clean process restart so the new environment is used.
-pub(crate) fn sync_builtin_ai_models(
-    options: &Options,
-) -> Result<BuiltinAiModelSyncResult, String> {
-    // 模型目录是全网关共享的：一次同步要把每个在跑的工作区会话都刷一遍，
-    // 否则后开的会话看不到新模型。
-    let plan: Vec<(String, PathBuf, bool)> = {
-        let sessions = builtin_ai_sessions()
-            .lock()
-            .map_err(|_| "HiMind AI 会话状态不可用")?;
-        if sessions.is_empty() {
-            return Err("HiMind AI 会话尚未启动".to_string());
-        }
-        sessions
-            .iter()
-            .map(|(key, session)| {
-                (
-                    key.clone(),
-                    session.workspace.clone(),
-                    session.focus_workspace,
-                )
-            })
-            .collect()
-    };
-    let mut model_count = 0usize;
-    let mut restart_required = false;
-    for (key, _, _) in &plan {
-        let Some(model_sync) = builtin_ai_sessions()
-            .lock()
-            .map_err(|_| "HiMind AI 会话状态不可用")?
-            .get(key)
-            .map(|session| Arc::clone(&session.model_sync))
-        else {
-            continue;
-        };
-        // 远程凭据/模型目录读取不在会话总锁内执行，否则网络抖动会阻塞
-        // 其它工作区的启动、停止和状态读取。
-        let result = model_sync.sync_now(options)?;
-        model_count = model_count.max(result.model_count);
-        restart_required |= result.status == "restart_required";
-    }
-    if restart_required {
-        stop_builtin_ai_process();
-        for (_, workspace, focus_workspace) in &plan {
-            start_builtin_ai_session(options, focus_workspace.then_some(workspace.as_path()))?;
-        }
-        return Ok(BuiltinAiModelSyncResult {
-            status: "restarted".to_string(),
-            model_count,
-            restarted: true,
-            session_url: first_builtin_ai_session_url().unwrap_or_default(),
-        });
-    }
-    Ok(BuiltinAiModelSyncResult {
-        status: "unchanged".to_string(),
-        model_count,
-        restarted: false,
-        session_url: first_builtin_ai_session_url()
-            .ok_or_else(|| "HiMind AI 会话尚未启动".to_string())?,
-    })
-}
-
-/// Point every running DSH Session at the alias of the newly selected local
-/// service.
-///
-/// The whole alias catalog travels with the per-session `--patch` overlay,
-/// which outranks DSH's profile patch. Writing the catalog back through the
-/// Settings API is therefore impossible: DSH verifies the write by recomposing
-/// the layers, sees the overlay win, and rejects it. A service switch only has
-/// to move the Session's selected model — and only an alias the running
-/// Session was never launched with forces a restart. The returned flag tells
-/// the UI to drop its now-dead iframe.
-fn sync_builtin_ai_local_catalog(activate_default: bool) -> Result<bool, String> {
-    let plan = {
-        let sessions = builtin_ai_sessions()
-            .lock()
-            .map_err(|_| "HiMind AI 会话状态不可用".to_string())?;
-        sessions
-            .values()
-            .map(|session| (session.proxy.control(), session.workspace.clone()))
-            .collect::<Vec<_>>()
-    };
-    if plan.is_empty() || !activate_default {
-        return Ok(false);
-    }
-    let model_alias = crate::app::builtin_ai_router::active_model_alias()?;
-    for (control, workspace) in plan {
-        if control
-            .select_latest_session_model(&workspace, &model_alias)
-            .is_err()
-        {
-            // 新别名不在这个会话启动时的目录里，只能换进程重新读 overlay。
-            stop_builtin_ai_process();
-            return Ok(true);
-        }
-    }
-    Ok(false)
-}
-
-/// 目录随 overlay 下发，运行中的会话读不到新目录；返回会话是否因此被停掉。
-pub(crate) fn refresh_builtin_ai_local_catalog() -> Result<bool, String> {
-    restart_builtin_ai_sessions_if_catalog_changed()
-}
-
-/// 切换对话默认服务，返回会话是否因此被重启。
-pub(crate) fn activate_builtin_ai_local_service() -> Result<bool, String> {
-    sync_builtin_ai_local_catalog(true)
-}
-
-/// 本机服务的模型目录变了（改了服务、增删了服务）以后，让已经启动的会话换成
-/// 能读到新目录的进程。
-///
-/// overlay 在启动时就固定了 `llm-pi-ai`，DSH 又拒绝把 settings 写入落到被
-/// overlay 覆盖的层，所以进程内没有第二条路：宁可在用户还停在设置页时先停掉
-/// 会话，也不要让下一次对话撞上「模型不可用」。会话按需重建，这里不预热，
-/// 用户下次进入 HiMind AI 时用新目录启动。
-pub(crate) fn restart_builtin_ai_sessions_if_catalog_changed() -> Result<bool, String> {
-    let expected = crate::app::builtin_ai_router::model_catalog()?
-        .into_iter()
-        .map(|route| route.alias)
-        .collect::<HashSet<String>>();
-    let stale = {
-        let sessions = builtin_ai_sessions()
-            .lock()
-            .map_err(|_| "HiMind AI 会话状态不可用".to_string())?;
-        if sessions.is_empty() {
-            return Ok(false);
-        }
-        sessions.values().any(|session| {
-            session
-                .model_sync
-                .launched_models()
-                .into_iter()
-                .filter(|alias| alias.starts_with("himind:"))
-                .collect::<HashSet<String>>()
-                != expected
-        })
-    };
-    if !stale {
-        return Ok(false);
-    }
-    stop_builtin_ai_process();
-    Ok(true)
+    Ok(Vec::new())
 }
 
 pub(crate) fn plugin_view_window_label(plugin_id: &str, view_id: &str) -> String {
@@ -2393,7 +1666,13 @@ fn plugin_ui_response(request: Request<Vec<u8>>) -> Response<Vec<u8>> {
                 )
                 .into());
             }
-            (std::fs::read(path)?, content_type)
+            let bytes = std::fs::read(path)?;
+            let bytes = if content_type.starts_with("text/css") {
+                super::plugin_view_shell::adapt_stylesheet(bytes)
+            } else {
+                bytes
+            };
+            (bytes, content_type)
         };
         Ok(Response::builder()
             .status(StatusCode::OK)
@@ -2456,37 +1735,5 @@ mod internal_window_filter_tests {
     fn preserves_tao_event_target_used_by_app_exit() {
         assert!(!should_hide_internal_window("Tao Thread Event Target"));
         assert!(should_hide_internal_window("internal-sic"));
-    }
-}
-
-#[cfg(test)]
-mod builtin_ai_startup_tests {
-    use super::{builtin_ai_startup_budget, builtin_ai_startup_error};
-    use std::sync::{Arc, Mutex};
-    use std::time::Duration;
-
-    /// 并发越多，单条会话的启动预算越宽；同时必须有上限，不能无限等。
-    #[test]
-    fn startup_budget_grows_with_concurrency_and_stays_bounded() {
-        let idle = builtin_ai_startup_budget(0);
-        let two = builtin_ai_startup_budget(2);
-        let many = builtin_ai_startup_budget(12);
-
-        assert_eq!(idle, Duration::from_secs(45));
-        assert_eq!(two, Duration::from_secs(105));
-        assert!(many <= Duration::from_secs(180));
-        assert!(many > two && two > idle);
-    }
-
-    #[test]
-    fn startup_diagnostics_redact_the_runtime_api_key() {
-        let diagnostics = Arc::new(Mutex::new(vec![
-            "runtime failed with api_key=secret-value".to_string()
-        ]));
-
-        let error = builtin_ai_startup_error("HiMind AI 启动失败", &diagnostics, "secret-value");
-
-        assert!(error.contains("[redacted]"));
-        assert!(!error.contains("secret-value"));
     }
 }

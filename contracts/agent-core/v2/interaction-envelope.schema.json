@@ -1,0 +1,197 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://himind.dev/contracts/agent-core/v2/interaction-envelope.schema.json",
+  "title": "HiMind Interaction Envelope v2",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "interaction_id",
+    "correlation_id",
+    "idempotency_key",
+    "source",
+    "transport",
+    "principal",
+    "agent_id",
+    "created_at",
+    "policy_context"
+  ],
+  "properties": {
+    "schema_version": {
+      "const": "interaction_envelope.v2"
+    },
+    "interaction_id": {
+      "type": "string",
+      "minLength": 1
+    },
+    "correlation_id": {
+      "type": "string",
+      "minLength": 1
+    },
+    "idempotency_key": {
+      "type": "string",
+      "minLength": 1
+    },
+    "source": {
+      "enum": [
+        "channel"
+      ]
+    },
+    "transport": {
+      "enum": [
+        "http",
+        "websocket",
+        "stdio",
+        "local",
+        "queue"
+      ]
+    },
+    "principal": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "local_principal_id"
+      ],
+      "properties": {
+        "local_principal_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "delegated_user_id": {
+          "type": "string",
+          "maxLength": 240
+        },
+        "ai_client_id": {
+          "type": "string",
+          "maxLength": 160
+        }
+      }
+    },
+    "agent_id": {
+      "type": "string",
+      "minLength": 1
+    },
+    "device_id": {
+      "type": "string",
+      "maxLength": 240
+    },
+    "workspace_ref": {
+      "type": "string"
+    },
+    "business_context": {
+      "type": "object"
+    },
+    "reply_target": {
+      "type": "object"
+    },
+    "attachments": {
+      "type": "array",
+      "items": {
+        "type": "object"
+      }
+    },
+    "policy_context": {
+      "type": "object",
+      "properties": {
+        "channel_origin": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "schema_version",
+            "request_id",
+            "provider_id",
+            "instance_id",
+            "instance_generation",
+            "principal_binding_id",
+            "principal_binding_revision",
+            "endpoint_revision",
+            "realm"
+          ],
+          "properties": {
+            "endpoint_revision": {
+              "type": "integer",
+              "minimum": 1
+            },
+            "request_id": {
+              "maxLength": 128,
+              "type": "string",
+              "minLength": 8,
+              "pattern": "^[A-Za-z0-9._:-]+$"
+            },
+            "instance_generation": {
+              "type": "integer",
+              "minimum": 1
+            },
+            "provider_id": {
+              "maxLength": 512,
+              "type": "string",
+              "minLength": 1
+            },
+            "schema_version": {
+              "const": "himind.channel-origin.v1"
+            },
+            "principal_binding_revision": {
+              "type": "integer",
+              "minimum": 1
+            },
+            "instance_id": {
+              "maxLength": 512,
+              "type": "string",
+              "minLength": 1
+            },
+            "principal_binding_id": {
+              "maxLength": 512,
+              "type": "string",
+              "minLength": 1
+            },
+            "realm": {
+              "oneOf": [
+                {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": [
+                    "kind"
+                  ],
+                  "properties": {
+                    "kind": {
+                      "const": "personal"
+                    }
+                  }
+                },
+                {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": [
+                    "kind",
+                    "connection_id"
+                  ],
+                  "properties": {
+                    "connection_id": {
+                      "maxLength": 512,
+                      "type": "string",
+                      "minLength": 1
+                    },
+                    "kind": {
+                      "const": "organization"
+                    }
+                  }
+                }
+              ]
+            }
+          }
+        }
+      },
+      "required": [
+        "channel_origin"
+      ],
+      "additionalProperties": false
+    },
+    "runtime_hint": {
+      "type": "string"
+    },
+    "created_at": {
+      "type": "string",
+      "minLength": 1
+    }
+  }
+}

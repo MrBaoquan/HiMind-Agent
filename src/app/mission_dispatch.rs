@@ -239,7 +239,7 @@ pub(crate) async fn dispatch_next_mission_task(
     std::thread::Builder::new()
         .name(format!("mission-dispatch-{mission_id}"))
         .spawn(move || {
-            if let Err(error) = dispatch_next(&gateway, &options, &thread_mission_id) {
+            if let Err(error) = dispatch_next_from_desktop(&gateway, &options, &thread_mission_id) {
                 let message = error.to_string();
                 let _ = MissionStore::open_default().and_then(|store| {
                     store.append_event(
@@ -397,6 +397,22 @@ impl Drop for CanceledClaimCleanup {
     }
 }
 
+fn dispatch_next_from_desktop(
+    gateway: &CapabilityGateway,
+    options: &Options,
+    mission_id: &str,
+) -> Result<Value, Box<dyn Error>> {
+    #[cfg(windows)]
+    {
+        let store = MissionStore::open_default()?;
+        let mission = store.get(mission_id)?;
+        if crate::store::local_runs::personal_index_workflow::is_personal_source(&mission) {
+            return crate::store::local_runs::personal_index_workflow::dispatch(&store, mission_id);
+        }
+    }
+    dispatch_next(gateway, options, mission_id)
+}
+
 pub(crate) fn dispatch_next(
     _gateway: &CapabilityGateway,
     options: &Options,
@@ -404,6 +420,7 @@ pub(crate) fn dispatch_next(
 ) -> Result<Value, Box<dyn Error>> {
     let store = MissionStore::open_default()?;
     let mission = store.get(mission_id)?;
+    scheduled_candidate_gate(&mission)?;
     if mission.status != crate::mission::MissionStatus::Active {
         return Ok(json!({"dispatched": false, "reason": "mission is not active"}));
     }
@@ -464,6 +481,7 @@ fn dispatch_task_with_executor(
     isolation: Option<&crate::mission::isolation::TaskIsolation>,
     executor: Option<&dyn WorkflowStepExecutor>,
 ) -> Result<Value, Box<dyn Error>> {
+    scheduled_candidate_gate(&store.get(&mission.mission_id)?)?;
     let mission_id = &mission.mission_id;
     if let Some((owner_mission, owner_task, _)) = store.workspace_claim(&mission.workspace.root)? {
         if mission.scheduling.is_none() || owner_mission != *mission_id {
@@ -875,6 +893,15 @@ fn defer_dispatch(
 }
 
 fn mission_time_remaining(mission: &crate::mission::MissionView) -> std::time::Duration {
+    if let Ok(Some(binding)) = crate::scheduler::authorization::for_mission(&mission.mission_id) {
+        return std::time::Duration::from_secs(
+            crate::scheduler::authorization::remaining_seconds(
+                &binding,
+                chrono::Utc::now().timestamp().max(0) as u64,
+            )
+            .unwrap_or(0),
+        );
+    }
     let Some(budget) = &mission.budget else {
         return std::time::Duration::ZERO;
     };
@@ -942,7 +969,8 @@ fn mission_should_stop(id: &str, _original: &crate::mission::MissionView) -> boo
     MissionStore::open_default()
         .and_then(|store| store.get(id))
         .map(|mission| {
-            mission_time_remaining(&mission).is_zero()
+            scheduled_candidate_gate(&mission).is_err()
+                || mission_time_remaining(&mission).is_zero()
                 || matches!(
                     mission.status,
                     crate::mission::MissionStatus::Canceled
@@ -951,6 +979,15 @@ fn mission_should_stop(id: &str, _original: &crate::mission::MissionView) -> boo
                 )
         })
         .unwrap_or(true)
+}
+
+fn scheduled_candidate_gate(
+    mission: &crate::mission::MissionView,
+) -> Result<Option<crate::scheduler::authorization::Binding>, Box<dyn Error>> {
+    crate::store::local_runs::personal_mission_request_store::require_generic_mission_runtime(
+        mission,
+    )?;
+    crate::scheduler::authorization::gate(mission, chrono::Utc::now().timestamp().max(0) as u64)
 }
 
 fn mission_executor<'a>(
@@ -1279,6 +1316,9 @@ fn integrate_task_candidate(
     run_id: &str,
 ) -> Result<bool, Box<dyn Error>> {
     let source = store.get(&mission.mission_id)?;
+    if let Some(binding) = scheduled_candidate_gate(&source)? {
+        crate::scheduler::authorization::verify_source_unchanged(&binding)?;
+    }
     let Some(execution_root) = store.attempt_workspace(run_id)? else {
         return Ok(true);
     };
@@ -1331,6 +1371,9 @@ fn integrate_task_candidate(
             );
         }
         let integrated = isolation.integrate(&task.write_paths)?;
+        if let Some(binding) = scheduled_candidate_gate(&store.get(&source.mission_id)?)? {
+            crate::scheduler::authorization::verify_source_unchanged(&binding)?;
+        }
         store.record_task_integration(
             &source.mission_id,
             &task.id,
@@ -1517,6 +1560,7 @@ fn run_verification_with_executor(
     pending: &crate::mission::MissionTaskView,
     executor: &dyn WorkflowStepExecutor,
 ) -> Result<Value, Box<dyn Error>> {
+    let scheduled_binding = scheduled_candidate_gate(&store.get(&mission.mission_id)?)?;
     let task = &pending.spec;
     // Integration and review share the candidate freeze. Recheck ownership
     // even for saved/queued verifier runs, before any required command runs.
@@ -1628,13 +1672,21 @@ fn run_verification_with_executor(
             &mission.mission_id,
             &task.id,
         )?;
-        let mut host_checks = crate::mission::run_required_checks_with_resources(
-            Path::new(&mission.workspace.root),
-            &task.required_checks,
-            mission_time_remaining(mission).min(std::time::Duration::from_secs(300)),
-            &|| Ok(mission_should_stop(&mission.mission_id, mission)),
-            &resources,
-        );
+        let mut host_checks = if scheduled_binding.is_some() {
+            vec![crate::scheduler::candidate::run_diff_check(
+                Path::new(&mission.workspace.root),
+                mission_time_remaining(mission),
+                &|| Ok(mission_should_stop(&mission.mission_id, mission)),
+            )?]
+        } else {
+            crate::mission::run_required_checks_with_resources(
+                Path::new(&mission.workspace.root),
+                &task.required_checks,
+                mission_time_remaining(mission).min(std::time::Duration::from_secs(300)),
+                &|| Ok(mission_should_stop(&mission.mission_id, mission)),
+                &resources,
+            )
+        };
         let post_check = candidate_identity(mission, task)?;
         let boundary = host_check_boundary(&pre_check, &post_check);
         if boundary["matches"] != true {
@@ -1745,6 +1797,7 @@ fn run_verification_with_executor(
         );
     }
     store.begin_verification_attempt(&mission.mission_id, &task.id, &run.run_id)?;
+    scheduled_candidate_gate(&store.get(&mission.mission_id)?)?;
     if matches!(
         run.status,
         crate::agent_core_contracts::LocalRunStatus::Running
@@ -1827,6 +1880,9 @@ fn run_verification_with_executor(
     }
     let run_succeeded =
         outcome.run.status == crate::agent_core_contracts::LocalRunStatus::Succeeded;
+    if let Some(binding) = scheduled_candidate_gate(&store.get(&mission.mission_id)?)? {
+        crate::scheduler::authorization::verify_source_unchanged(&binding)?;
+    }
     let verification_output = verification_events_output(&outcome.run.run_id)?;
     let candidate_after = candidate_identity(mission, task);
     let negative_review = verification_output.as_ref().is_some_and(|output| {
@@ -2265,11 +2321,35 @@ fn verification_package(
     mission: &crate::mission::MissionView,
     task: &MissionTaskSpec,
 ) -> Result<WorkflowPackage, Box<dyn Error>> {
+    let scheduled = scheduled_candidate_gate(mission)?;
+    let reviewer = scheduled
+        .as_ref()
+        .map(|binding| -> Result<_, Box<dyn Error>> {
+            let authority = crate::scheduler::authorization::active(
+                &binding.authorization,
+                chrono::Utc::now().timestamp().max(0) as u64,
+            )?;
+            authority
+                .policy
+                .roles
+                .into_iter()
+                .find(|role| role.role_id == "reviewer")
+                .ok_or_else(|| "scheduled candidate reviewer is missing".into())
+        })
+        .transpose()?;
+    let executor = reviewer
+        .as_ref()
+        .map(|role| role.executor.as_str())
+        .unwrap_or(&task.execution.executor);
+    let model = reviewer
+        .as_ref()
+        .map(|role| role.model.as_str())
+        .unwrap_or(&task.execution.model);
     let prompt = format!(
         "你是独立验证 Agent，不得修改代码，不得相信开发 Agent 自报通过。检查任务 {} 的实际改动、验收标准和必需检查。只读审查。输入 host_checks 是宿主在当前候选上实际执行的独立检查记录，含退出码、输出哈希和经脱敏的测试摘要；它是宿主证据，不是 worker 自报。你必须在输出 checks 中逐条引用这些宿主记录：command 与 exit_code 原样复制，detail 注明 source=host 并引用对应输出哈希。本阶段不安装依赖、不构建、不重跑测试；不得伪造 worker 执行，也不得因未重跑而拒绝宿主已核验且与当前 candidate 绑定的全绿检查。仍须独立检查代码、授权范围和完成标准；宿主检查全绿不自动代表全部标准满足。只输出 JSON：{{\"passed\":true|false,\"verified_task_ids\":[\"{}\"],\"plan_sha256\":\"复制输入中的 expected_plan_sha256\",\"candidate\":{{\"candidate_id\":\"复制输入 candidate_before.candidate_id\",\"commit_sha\":\"复制输入 candidate_before.commit_sha\",\"tree_digest\":\"复制输入 candidate_before.tree_digest\",\"status_digest\":\"复制输入 candidate_before.status_digest\"}},\"checks\":[{{\"command\":\"宿主检查命令原样\",\"exit_code\":0,\"detail\":\"source=host; output_sha256=...\"}}],\"reasons\":[]}}。每一条 checks 必须能追溯到宿主记录，保留实际 exit_code；只有全部 exit_code 为 0 才可 passed=true；没有任务覆盖、当前计划 hash 或 candidate identity 时 passed 必须为 false。",
         task.id, task.id
     );
-    let tools = if task.execution.executor == "personal.codex" {
+    let tools = if executor == "personal.codex" {
         "核验工具边界（personal.codex）：允许 exec_command 执行只读文件读取、检索和哈希命令，例如 Get-Content、Get-ChildItem、Select-String、rg、Get-FileHash。只读 shell 用于审阅文件，不能写入或删除文件（包括重定向、生成报告）、安装依赖、构建、重跑测试、访问网络或请求提权；不使用 Git，不加载技能，不重试权限失败。必需检查只能引用输入 host_checks 中与 candidate_before 绑定的宿主记录，不额外执行检查。"
     } else {
         "核验工具边界：用 read/glob/grep 等文件工具读取授权范围内的代码和测试，不加载技能，不调用Shell/Git，不请求提权、不重试权限失败。必需检查已由宿主执行，请引用输入的 host_checks 与 candidate_before。"
@@ -2278,6 +2358,19 @@ fn verification_package(
     let prompt = format!("{prompt}\n输入 host_runtime_resources 是宿主分配的本任务生成输出资源，其根内被报告明确引用的测试日志和截图可只读审阅，不属于扩大业务源码范围。核验期间仍禁止写生成物、重跑检查或读取其他宿主目录。该资源无需另行 approved_absolute_*，但不能把任意报告绝对路径当成宿主资源授权。");
     let prompt = format!("{tools}读取范围以输入 read_paths 和 approved_paths 的原任务路径为限；绝对路径还须满足输入的 approved_absolute_read_paths/approved_absolute_write_paths 确认边界，不得把 workspace_root 或整个 Mission 目录当作新增读取授权。任务原路径声明：{scope}。输入 host_check_boundary 是宿主必需检查前后的候选对照；candidate_before 是实际送审的检查后候选。host:candidate-integrity 是追加的宿主完整性 guard，不是原检查命令；matches=false 或存在非零 guard 时必须 passed=false，逐条保留原命令结果并在 reasons 请求返工，不能接受这次候选改写。测试输出应写范围外独立可清理 cache/host-owned 目录，不能通过验收重写交付候选。输入 protected_file_check 对照执行前基线检查只读文件；provenance=host_before_execution 是宿主执行前记录，source_client_pre_run_attestation 是来源客户端启动前记录的明确署名声明，宿主仅验证本次对照一致，不得称其为宿主历史观测。matches=true 可作为该来源范围内的文件未改证据，仍需独立检查实现和标准。matches=false 或基线缺失必须不通过。本阶段仅检查当前任务 required_checks，不将尚未执行的后续任务交付物当成本阶段失败项。完成文件审阅后直接返回核验JSON。\n{prompt}");
     let prompt = format!("{prompt}\n{}", crate::mission::FEEDBACK_CONTEXT_POLICY);
+    let prompt = if let Some(reviewer) = &reviewer {
+        format!(
+            "{prompt}\n固定复核专家方法：{}",
+            reviewer
+                .expert
+                .as_ref()
+                .map(crate::mission::expert_instructions)
+                .transpose()?
+                .unwrap_or_default()
+        )
+    } else {
+        prompt
+    };
     let value = json!({
         "schema_version": "workflow_package.v1",
         "id": format!("com.himind.mission.verify.{}", mission.mission_id),
@@ -2285,12 +2378,12 @@ fn verification_package(
         "name": "Mission verification",
         "description": "Independent verification attempt",
         "min_agent_version": "0.3.90",
-        "supported_runtimes": [task.execution.executor.clone()],
+        "supported_runtimes": [executor],
         "roles": { "verifier": {
             "label": "独立验证",
             "brief": "你是独立验证 Agent，只读核验实现结果，不继承实现职责的方法约束，不得相信开发 Agent 自报通过。",
-            "runtime_provider": task.execution.executor,
-            "model": task.execution.model,
+            "runtime_provider": executor,
+            "model": model,
             "tool_policy": "default"
         } },
         "steps": [{
@@ -2301,10 +2394,10 @@ fn verification_package(
             "risk_level": "read_only",
             "execution_mode": "long_running",
             "runtime": {
-                "provider": task.execution.executor,
+                "provider": executor,
                 "prompt": prompt,
                 "workspace_path": mission.workspace.root,
-                "model": task.execution.model,
+                "model": model,
                 "tool_policy": "default",
                 "timeout_seconds": mission_step_timeout(mission)
             }

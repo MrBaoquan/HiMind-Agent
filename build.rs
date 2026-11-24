@@ -37,7 +37,38 @@ fn main() {
         fs::create_dir_all("icons").expect("failed to create icons dir");
         fs::write(icon_path, generate_ico()).expect("failed to write icon.ico");
     }
-    tauri_build::build();
+    let attributes = tauri_build::Attributes::new().plugin(
+        "personal-im",
+        tauri_build::InlinedPlugin::new().commands(&["pairing", "chat", "workspace"]),
+    );
+    let attributes = if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
+        attributes.windows_attributes(octop_notice_resources())
+    } else {
+        attributes
+    };
+    tauri_build::try_build(attributes).expect("failed to build Agent Tauri resources");
+}
+
+fn octop_notice_resources() -> tauri_build::WindowsAttributes {
+    // Every Windows package carries the Agent executable, including self-updates.
+    // Keep the notice with the code when the updater replaces only the binaries.
+    let root = PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").expect("missing crate root"));
+    let mut resources = tauri_build::WindowsAttributes::new();
+    for (name, file) in [
+        (
+            "HIMIND_OCTOP_GATEWAY_MIT",
+            "third-party/octop-gateway/MIT-LICENSE.txt",
+        ),
+        (
+            "HIMIND_OCTOP_GATEWAY_ATTRIBUTION",
+            "third-party/octop-gateway/README.md",
+        ),
+    ] {
+        println!("cargo:rerun-if-changed={file}");
+        let path = root.join(file).display().to_string().replace('\\', "\\\\");
+        resources = resources.append_rc_content(format!("{name} RCDATA \"{path}\""));
+    }
+    resources
 }
 
 /// 内嵌官方扩展签名公钥。

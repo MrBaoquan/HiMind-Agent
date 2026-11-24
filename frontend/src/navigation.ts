@@ -97,6 +97,7 @@ export function pageLabel(page: PageKey) {
       extensions: '市场',
       installed: '我的能力',
       development: '扩展开发',
+      help: '帮助',
     } as Partial<Record<PageKey, string>>)[page]
     || page;
 }

@@ -9,7 +9,6 @@ function Invoke-AgentBuildPipeline {
         [ValidateSet('debug','release')][string]$Configuration = 'release',
         [string]$BuildChannel = 'local', [switch]$Build,
         [switch]$SkipTests, [switch]$SkipIntegration, [switch]$SkipDependencyInstall,
-        [string]$RuntimeReleaseDirectory, [switch]$SkipRuntimeBundle,
         [switch]$UseSccache, [switch]$Explain, [switch]$DryRun
     )
     $Repository = Assert-BuildPath $Repository
@@ -21,7 +20,7 @@ function Invoke-AgentBuildPipeline {
     $development = $Mode -in @('affected','quick')
     $slot = if ($development) { 'dev' } else { 'verify' }
     $machine = $null
-    $runtime = $null
+    $runtime = Get-AgentRuntimePolicy
     $source = Get-BuildSource $Repository
     $previousSource = Join-Path $storageRoot "state\source-$slot.json"
     $oldFiles = @{}
@@ -72,14 +71,6 @@ function Invoke-AgentBuildPipeline {
         } finally { $docsLock.Dispose() }
     }
     $machine = Assert-BuildMachineReady $Repository $storageRoot
-    if ($Build -and -not $SkipRuntimeBundle) {
-        . (Join-Path $PSScriptRoot 'runtime-bundle.ps1')
-        $Root = $Repository
-        $runtimeInfo = Resolve-RuntimeReleaseDirectory $RuntimeReleaseDirectory -RequireExactPackage
-        $runtime = [ordered]@{ directory=$runtimeInfo.Directory; manifest_sha256=Get-BuildFileHash $runtimeInfo.ManifestPath;
-            package=$runtimeInfo.PackageName; package_sha256=$runtimeInfo.Manifest.sha256;
-            signature_sha256=Get-BuildFileHash (Join-Path $runtimeInfo.Directory "$($runtimeInfo.PackageName).signature.json") }
-    }
     $lock = Enter-BuildLock $storageRoot
     $environment = @{}; $toolchainEnvironment = @{}
     $run = [DateTime]::UtcNow.ToString('yyyyMMddTHHmmssfff') + '-' + [Guid]::NewGuid().ToString('N').Substring(0,8)
@@ -105,9 +96,9 @@ function Invoke-AgentBuildPipeline {
             $result['baseline'] = Assert-LocalVerificationBaseline $source.files $tools $BuildChannel $Configuration $runtime $baseline
             $plan.coverage = 'complete-baseline-plus-current-ui-adapter'
         }
-        $rustFiles = Select-BuildSource $source.files '^(src/|Cargo\.(toml|lock)$|build\.rs$|\.cargo/|tauri\.conf\.json$|icons/|capabilities/|contracts/|resources/)'
+        $rustFiles = Select-BuildSource $source.files '^(src/|Cargo\.(toml|lock)$|build\.rs$|\.cargo/|tauri\.conf\.json$|icons/|capabilities/|contracts/|resources/|third-party/octop-gateway/)'
         $frontendFiles = Select-BuildSource $source.files '^frontend/'
-        $supportFiles = Select-BuildSource $source.files '^scripts/(build|verify|verification-plan|runtime-bundle|check-build)'
+        $supportFiles = Select-BuildSource $source.files '^scripts/(build|verify|verification-plan|check-build)'
         $rustIdentity = [ordered]@{ repository=$Repository; files=$rustFiles; tools=$tools; support=$supportFiles; channel=$BuildChannel; commit=$source.commit }
         $frontDirectory = Join-Path $Repository 'frontend'
         $dependencyDirectory = Join-Path $frontDirectory 'node_modules'
@@ -154,7 +145,7 @@ function Invoke-AgentBuildPipeline {
         }
         }
         $oldInputHash = [Environment]::GetEnvironmentVariable('HIMIND_BUILD_INPUT_HASH','Process')
-        $env:HIMIND_BUILD_INPUT_HASH = Get-BuildHash ([ordered]@{files=$rustFiles;tools=$tools;channel=$BuildChannel;commit=$source.commit;frontend=$frontOutputHash})
+        $env:HIMIND_BUILD_INPUT_HASH = Get-BuildHash ([ordered]@{files=$rustFiles;tools=$tools;channel=$BuildChannel;commit=$source.commit;frontend=$frontOutputHash;runtime=$runtime})
         if ($plan.rust) {
         # Existing repository code has inherited formatting differences.
         # Include the selected file list in cache identity: another BaseRef can

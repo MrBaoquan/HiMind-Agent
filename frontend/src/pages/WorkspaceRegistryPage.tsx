@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { CircleAlert, ChevronDown, ChevronRight, Copy, FolderOpen, FolderTree, Pencil, Plus, RefreshCw, Search, Trash2, X } from 'lucide-react';
+import { ArrowLeft, CircleAlert, ChevronDown, ChevronRight, Copy, FolderOpen, FolderTree, Pencil, Plus, RefreshCw, Search, Trash2, X } from 'lucide-react';
 import {
   agentApi,
   type WorkspaceRegistryBinding,
@@ -11,10 +11,12 @@ import {
   type WorkspaceSubprojectPreview,
 } from '../services/agentApi';
 import { BusyIndicator } from '../components/BusyIndicator';
+import { managedSessions } from '../services/managedSessions';
 import { useConfirm } from '../components/ConfirmDialog';
 import { Pill } from '../components/Common';
 import './WorkspaceRegistryPage.css';
 import { WorkspaceSessionHistoryPanel } from './WorkspaceSessionHistoryPanel';
+import { WorkspaceConversationPanel } from './WorkspaceConversationPanel';
 import { ModalSurface } from '../components/ModalSurface';
 import { WorkspaceSubprojectsDialog } from './WorkspaceSubprojectsDialog';
 import { WorkspaceFeedback, workspaceIssue, type WorkspaceIssue } from './WorkspaceFeedback';
@@ -98,14 +100,19 @@ export function WorkspaceRegistryPage() {
   const loadInFlight = useRef(false);
   const pageHeading = useRef<HTMLHeadingElement>(null);
   const [candidateProjects, setCandidateProjects] = useState<Record<string, string>>({});
-  const [projectViews, setProjectViews] = useState<Record<string, 'children' | 'history' | 'directories'>>(() => {
+  const [projectViews, setProjectViews] = useState<Record<string, 'children' | 'history' | 'directories' | 'conversations'>>(() => {
     try {
       const stored = JSON.parse(localStorage.getItem('workspace-project-views.v1') || '{}');
       if (!stored || typeof stored !== 'object' || Array.isArray(stored)) return {};
-      return Object.fromEntries(Object.entries(stored).filter((entry): entry is [string, 'children' | 'history' | 'directories'] => entry[1] === 'children' || entry[1] === 'history' || entry[1] === 'directories'));
+      return Object.fromEntries(Object.entries(stored).filter((entry): entry is [string, 'children' | 'history' | 'directories' | 'conversations'] => ['children', 'history', 'directories', 'conversations'].includes(String(entry[1]))));
     } catch { return {}; }
   });
   const [projectScopes, setProjectScopes] = useState<Record<string, boolean>>({});
+  const previousProjectViews = useRef<Record<string, 'children' | 'history' | 'directories'>>({});
+  const chatBack = useRef<HTMLButtonElement>(null);
+  const chatProjectPicker = useRef<HTMLSelectElement>(null);
+  const projectChatEntry = useRef<HTMLButtonElement>(null);
+  const focusChatNavigation = useRef<'chat' | 'picker' | 'entry' | null>(null);
   const historyVisited = useRef(new Set<string>());
   const initializedTree = useRef(false);
   const treeRef = useRef<HTMLUListElement>(null);
@@ -171,9 +178,10 @@ export function WorkspaceRegistryPage() {
   const savedView = projectViews[selectedProjectId];
   const projectView = savedView === 'children' && !selectedChildren.length ? 'history' : savedView ?? (selectedChildren.length ? 'children' : 'history');
   if (projectView === 'history') historyVisited.current.add(selectedProjectId);
-  const setProjectView = (view: 'children' | 'history' | 'directories') => {
+  const showProjectChat = tab === 'projects' && Boolean(selectedProject) && projectView === 'conversations' && !edit && !organize;
+  const setProjectView = (view: 'children' | 'history' | 'directories' | 'conversations', projectId = selectedProjectId) => {
     setProjectViews(current => {
-      const next = { ...current, [selectedProjectId]: view };
+      const next = { ...current, [projectId]: view };
       try { localStorage.setItem('workspace-project-views.v1', JSON.stringify(next)); } catch { /* private storage */ }
       return next;
     });
@@ -182,6 +190,14 @@ export function WorkspaceRegistryPage() {
     setSelectedProjectId(id);
     setExpandedProjectIds(current => new Set([...current, ...projectAncestors(projects, id).map(project => project.id)]));
   }
+  useEffect(() => {
+    const target = focusChatNavigation.current;
+    if (!target) return;
+    focusChatNavigation.current = null;
+    if (target === 'chat') chatBack.current?.focus();
+    if (target === 'picker') chatProjectPicker.current?.focus();
+    if (target === 'entry') projectChatEntry.current?.focus();
+  }, [showProjectChat, selectedProjectId]);
   useEffect(() => {
     const tree = treeRef.current;
     const item = tree?.querySelector<HTMLElement>('.workspace-registry-node.selected');
@@ -447,6 +463,33 @@ export function WorkspaceRegistryPage() {
     ['pending', '待确认目录', candidates.length],
   ];
 
+  if (showProjectChat && selectedProject) {
+    const projectChoices = projects.map(project => ({ id: project.id, name: projectQualifiedName(projects, project) }))
+      .sort((left, right) => left.name.localeCompare(right.name, 'zh-CN'));
+    const context = <>
+      <button ref={chatBack} type="button" className="btn" onClick={() => {
+        focusChatNavigation.current = 'entry';
+        const previous = previousProjectViews.current[selectedProjectId];
+        setProjectView(previous && (previous !== 'children' || selectedChildren.length) ? previous : 'directories');
+      }}><ArrowLeft size={16} aria-hidden="true" />返回工作区</button>
+      <label className="workspace-conversations-context-select"><span>项目</span><select ref={chatProjectPicker} aria-label="切换项目" value={selectedProjectId} onChange={event => {
+        const id = event.target.value;
+        const previous = projectViews[id];
+        if (previous && previous !== 'conversations') previousProjectViews.current[id] = previous;
+        focusChatNavigation.current = 'picker';
+        selectProject(id);
+        setProjectView('conversations', id);
+      }}>{projectChoices.map(project => <option key={project.id} value={project.id}>{project.name}</option>)}</select></label>
+      {selectedChildren.length > 0 ? <label className="workspace-conversations-context-select"><span>范围</span><select aria-label="项目数据范围" value={includeChildren ? 'descendants' : 'self'} onChange={event => {
+        const include = event.target.value === 'descendants';
+        setProjectScopes(current => ({ ...current, [selectedProjectId]: include }));
+      }}><option value="self">仅此项目</option><option value="descendants">包含子项目</option></select></label> : null}
+    </>;
+    return <section className="workspace-registry workspace-registry-chat">
+      <WorkspaceConversationPanel key={`${selectedProjectId}:${includeChildren}`} projectId={selectedProjectId} includeChildren={includeChildren} paths={scopedPaths} projectLabels={new Map(projectChoices.map(({ id, name }) => [id, name]))} context={context} onRevealResult={(path, sessionId) => managedSessions.revealResult(sessionId, path).then(() => undefined)} />
+    </section>;
+  }
+
   return (
     <section className="workspace-registry" aria-busy={loading}>
       <header className="workspace-registry-head">
@@ -566,6 +609,11 @@ export function WorkspaceRegistryPage() {
 
                     <nav className="workspace-registry-detail-tabs" aria-label="项目内容">
                       {selectedChildren.length ? <button type="button" className={projectView === 'children' ? 'active' : ''} aria-pressed={projectView === 'children'} onClick={() => setProjectView('children')}>子项目 <span>{selectedChildren.length}</span></button> : null}
+                      <button ref={projectChatEntry} type="button" aria-pressed={projectView === 'conversations'} onClick={() => {
+                        if (projectView !== 'conversations') previousProjectViews.current[selectedProjectId] = projectView;
+                        focusChatNavigation.current = 'chat';
+                        setProjectView('conversations');
+                      }}>对话</button>
                       <button type="button" className={projectView === 'history' ? 'active' : ''} aria-pressed={projectView === 'history'} onClick={() => setProjectView('history')}>会话历史</button>
                       <button type="button" className={projectView === 'directories' ? 'active' : ''} aria-pressed={projectView === 'directories'} onClick={() => setProjectView('directories')}>项目目录 <span>{scopedPaths.length}</span></button>
                     {projectView !== 'children' && selectedChildren.length ? <label className="workspace-registry-scope">

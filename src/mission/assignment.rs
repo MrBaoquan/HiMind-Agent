@@ -312,12 +312,20 @@ pub(crate) fn validate_execution_catalog(
         .iter()
         .find(|option| option.executor == execution.executor && option.available)
         .ok_or("所选执行器不可用或不受该工作流支持")?;
-    // Existing ACP bindings may intentionally keep the client's current model.
-    if crate::runtime::acp::is_provider(&execution.executor)
+    // Existing ACP and Codex bindings may keep the client's current model.
+    // Scheduled candidate policy independently requires a discovered explicit pin.
+    if (crate::runtime::acp::is_provider(&execution.executor)
+        || execution.executor == "personal.codex")
         && execution.model.is_empty()
         && execution.service_id.is_empty()
     {
         return Ok(());
+    }
+    if execution.executor == "personal.codex"
+        && executor.models.is_empty()
+        && !executor.reason.is_empty()
+    {
+        return Err(executor.reason.clone().into());
     }
     if execution.executor == "himind.builtin" || !executor.models.is_empty() {
         if !executor
@@ -856,6 +864,40 @@ mod tests {
         empty_model.roles[0].model.clear();
         empty_model.roles[0].service_id.clear();
         assert!(validate_catalog_choices(&empty_model, &empty_catalog).is_err());
+    }
+
+    #[test]
+    fn native_codex_directory_accepts_discovered_pins_and_legacy_default_only() {
+        let (mut input, mut catalog) = directory_fixture();
+        input.roles[0].executor = "personal.codex".into();
+        input.roles[0].service_id.clear();
+        input.roles[0].model = "cli:codex:native-model".into();
+        catalog.executors[0].executor = "personal.codex".into();
+        catalog.executors[0].models[0].alias = input.roles[0].model.clone();
+        catalog.executors[0].models[0].service_id.clear();
+        validate_catalog_choices(&input, &catalog).unwrap();
+        let mut unknown = input.clone();
+        unknown.roles[0].model = "cli:codex:unknown".into();
+        assert!(validate_catalog_choices(&unknown, &catalog).is_err());
+        let mut foreign_service = input.clone();
+        foreign_service.roles[0].service_id = "foreign".into();
+        assert!(validate_catalog_choices(&foreign_service, &catalog).is_err());
+        let mut legacy = input.clone();
+        legacy.roles[0].model.clear();
+        validate_catalog_choices(&legacy, &catalog).unwrap();
+        catalog.executors[0].models.clear();
+        validate_catalog_choices(&legacy, &catalog).unwrap();
+        assert!(validate_catalog_choices(&input, &catalog).is_err());
+        catalog.executors[0].reason = "Codex 模型目录暂时不可用，请重新加载".into();
+        validate_catalog_choices(&legacy, &catalog).unwrap();
+        assert_eq!(
+            validate_catalog_choices(&input, &catalog)
+                .unwrap_err()
+                .to_string(),
+            catalog.executors[0].reason
+        );
+        catalog.executors[0].available = false;
+        assert!(validate_catalog_choices(&legacy, &catalog).is_err());
     }
 
     #[test]

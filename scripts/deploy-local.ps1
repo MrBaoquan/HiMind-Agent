@@ -8,8 +8,6 @@ param(
     # 官方信任根：不设置时更新校验与扩展签名在本地构建里都会失效。
     [string]$UpdatePublicKeyPath = "",
     [string]$ExtensionPublicKeyPath = "",
-    # 与 Agent 固定清单匹配的已签名 Runtime 发布目录；留空时自动解析。
-    [string]$RuntimeReleaseDirectory = "",
     [string]$ArtifactManifest,
     [string]$BuildRoot,
     [string]$AgentHome,
@@ -21,7 +19,6 @@ param(
 
 $ErrorActionPreference = "Stop"
 
-. (Join-Path $PSScriptRoot "runtime-bundle.ps1")
 . (Join-Path $PSScriptRoot "build-support.ps1")
 $Root = Split-Path -Parent $PSScriptRoot
 $buildLock = $null
@@ -30,7 +27,6 @@ if (-not $AgentHome) { $AgentHome = Join-Path $env:LOCALAPPDATA "HiMindAgent" }
 $AgentHome = Assert-BuildPath $AgentHome
 $oldAgentProfile = [Environment]::GetEnvironmentVariable('HIMIND_AGENT_PROFILE','Process')
 if (-not $AgentProfile) { $AgentProfile = if ($AgentHome -eq (Join-Path $env:LOCALAPPDATA 'HiMindAgent')) { 'production' } else { 'build-acceptance' } }
-$ReuseRuntime = $false
 $deploymentManifest = $null
 
 $Root = Split-Path -Parent $PSScriptRoot
@@ -62,8 +58,7 @@ $InstalledExe = Join-Path $VersionDir "himind-agent.exe"
 $InstalledMcp = Join-Path $VersionDir "himind-agent-mcp.exe"
 $InstalledLauncher = Join-Path $AgentHome "himind-agent-launcher.exe"
 $InstalledUpdater = Join-Path $AgentHome "himind-agent-updater.exe"
-$RuntimeBundleDestination = Join-Path $AgentHome "resources\runtime"
-foreach ($path in @($InstalledExe,$InstalledMcp,$InstalledLauncher,$InstalledUpdater,$RuntimeBundleDestination)) { [void](Assert-BuildPath $path -Within $AgentHome) }
+foreach ($path in @($InstalledExe,$InstalledMcp,$InstalledLauncher,$InstalledUpdater)) { [void](Assert-BuildPath $path -Within $AgentHome) }
 
 function Resolve-DeploymentStatePath([string]$RequestedPath, [string]$AgentDirectory) {
     if (-not $RequestedPath) { $RequestedPath = Join-Path $AgentDirectory 'data/agent-state.json' }
@@ -84,9 +79,6 @@ foreach ($key in @($UpdatePublicKeyPath, $ExtensionPublicKeyPath)) {
     if (-not (Test-Path $key)) { throw "找不到官方公钥：$key（没有它本地构建会丢掉更新与扩展签名信任根）" }
 }
 
-$RuntimeRelease = Resolve-RuntimeReleaseDirectory -RequestedDirectory $RuntimeReleaseDirectory -RequireExactPackage -ExcludeInstalledBundle
-"已锁定 Runtime：version=$($RuntimeRelease.Manifest.version) sha256=$($RuntimeRelease.Manifest.sha256)"
-
 # Manifest deployments never invoke Cargo, rustc or npm. The build-root lock
 # protects the frozen artifact and pins against concurrent maintenance.
 if ($ArtifactManifest) {
@@ -100,7 +92,6 @@ if ($ArtifactManifest) {
     foreach ($pair in @(@('HIMIND_SIGNING_PUBLIC_KEY_PATH',$UpdatePublicKeyPath),@('HIMIND_EXTENSION_SIGNING_PUBLIC_KEY_PATH',$ExtensionPublicKeyPath))) {
         if ($deploymentManifest.tools.environment.($pair[0]) -ne (Get-BuildFileHash $pair[1])) { throw "Artifact trust root mismatch: $($pair[0])" }
     }
-    if (-not $deploymentManifest.runtime -or $deploymentManifest.runtime.manifest_sha256 -ne (Get-BuildFileHash $RuntimeRelease.ManifestPath) -or $deploymentManifest.runtime.package_sha256 -ne $RuntimeRelease.Manifest.sha256 -or $deploymentManifest.runtime.signature_sha256 -ne (Get-BuildFileHash (Join-Path $RuntimeRelease.Directory "$($RuntimeRelease.PackageName).signature.json"))) { throw 'Artifact Runtime identity mismatch' }
 }
 
 function Get-ListenerPid([int]$port) {
@@ -202,79 +193,6 @@ function Wait-AgentHealthy([int]$timeoutSeconds = 40) {
     return $null
 }
 
-function Assert-InstalledRuntime([Parameter(Mandatory = $true)][object]$Manifest) {
-    $runtimeStatePath = Join-Path $AgentHome "runtimes\deepseek-harness\state.json"
-    if (-not (Test-Path -LiteralPath $runtimeStatePath -PathType Leaf)) {
-        throw "Runtime 状态文件不存在：$runtimeStatePath"
-    }
-    $runtimeState = Get-Content -LiteralPath $runtimeStatePath -Raw -Encoding UTF8 | ConvertFrom-Json
-    $expectedPackage = [string]$Manifest.version
-    $expectedEngine = [string]$Manifest.engine_version
-    if ([string]::IsNullOrWhiteSpace($expectedEngine)) {
-        $expectedEngine = $expectedPackage
-    }
-    if ([string]$runtimeState.version -ne $expectedPackage) {
-        throw "Runtime 包版本不一致：期望 $expectedPackage，实际 $($runtimeState.version)"
-    }
-    $runtimeExecutable = [string]$runtimeState.executable_path
-    if ([string]::IsNullOrWhiteSpace($runtimeExecutable) -or -not (Test-Path -LiteralPath $runtimeExecutable -PathType Leaf)) {
-        throw "Runtime 可执行文件不可用：$runtimeExecutable"
-    }
-    $reportedVersion = @(& $runtimeExecutable --version 2>&1 | ForEach-Object { [string]$_ }) -join "`n"
-    if ($LASTEXITCODE -ne 0) {
-        throw "Runtime 版本探测失败（exit=$LASTEXITCODE）：$reportedVersion"
-    }
-    if ($reportedVersion -notmatch [Regex]::Escape($expectedEngine)) {
-        throw "Runtime 引擎版本不一致：期望 $expectedEngine，实际 $reportedVersion"
-    }
-    return $runtimeState
-}
-
-function Install-RuntimeBundle([Parameter(Mandatory = $true)][object]$Manifest) {
-    $manifestPath = Join-Path $RuntimeBundleDestination "himind-runtime-release.json"
-    "正在安装已验证的 Runtime：$($Manifest.version)"
-    $token = [Guid]::NewGuid().ToString("N")
-    $stdoutPath = Join-Path $env:TEMP "himind-runtime-install-$token.out.log"
-    $stderrPath = Join-Path $env:TEMP "himind-runtime-install-$token.err.log"
-    try {
-        # Native installers write progress to stderr. Do not pipe those lines
-        # through PowerShell with ErrorActionPreference=Stop, or the first
-        # progress message becomes a false terminating error.
-        $process = Start-Process -FilePath $InstalledExe `
-            -ArgumentList @("--state", "`"$StatePath`"", "runtime", "install", "--manifest", "`"$manifestPath`"") `
-            -Wait -PassThru -WindowStyle Hidden `
-            -RedirectStandardOutput $stdoutPath -RedirectStandardError $stderrPath
-        $exitCode = [int]$process.ExitCode
-        $output = @(
-            Get-Content -LiteralPath $stdoutPath -ErrorAction SilentlyContinue
-            Get-Content -LiteralPath $stderrPath -ErrorAction SilentlyContinue
-        ) | ForEach-Object { [string]$_ }
-        $detail = $output -join "`n"
-        if ($exitCode -notin @(0, 2)) {
-            throw "Runtime 安装失败（exit=$exitCode）：$detail"
-        }
-        if ($exitCode -eq 2) {
-            Write-Warning "Runtime 已安装，但部分能力降级：`n$detail"
-        }
-    }
-    finally {
-        [IO.File]::Delete($stdoutPath)
-        [IO.File]::Delete($stderrPath)
-    }
-    Assert-InstalledRuntime $Manifest | Out-Null
-}
-
-function Remove-RuntimeDirectorySafely([Parameter(Mandatory = $true)][string]$Directory) {
-    if (-not (Test-Path -LiteralPath $Directory)) { return }
-    $resourcesRoot = [IO.Path]::GetFullPath((Join-Path $AgentHome "resources"))
-    $target = [IO.Path]::GetFullPath($Directory)
-    $prefix = $resourcesRoot.TrimEnd([IO.Path]::DirectorySeparatorChar, [IO.Path]::AltDirectorySeparatorChar) + [IO.Path]::DirectorySeparatorChar
-    if (-not $target.StartsWith($prefix, [StringComparison]::OrdinalIgnoreCase)) {
-        throw "拒绝删除 Runtime 目录以外的路径：$target"
-    }
-    Remove-Item -LiteralPath $target -Recurse -Force
-}
-
 if (-not $ArtifactManifest) {
     if ($SkipFrontend -or $SkipTests) { throw 'Local deployment requires verified artifacts; use build.ps1 for explicit unverified development builds' }
     . (Join-Path $PSScriptRoot 'build-pipeline.ps1')
@@ -285,7 +203,7 @@ if (-not $ArtifactManifest) {
         $env:HIMIND_SIGNING_KEY_ID = 'himind-production-2026'
         $env:HIMIND_EXTENSION_SIGNING_PUBLIC_KEY_PATH = $ExtensionPublicKeyPath
         $env:HIMIND_EXTENSION_SIGNING_KEY_ID = 'himind-extension-production-2026'
-        $built = Invoke-AgentBuildPipeline -Repository $RepoRoot -BuildRoot $BuildRoot -Mode candidate -Build -RuntimeReleaseDirectory $RuntimeRelease.Directory
+        $built = Invoke-AgentBuildPipeline -Repository $RepoRoot -BuildRoot $BuildRoot -Mode candidate -Build
         $ArtifactManifest = $built.manifest
     }
     finally { Exit-BuildEnvironment $savedKeys }
@@ -298,42 +216,16 @@ $BuiltExe = Join-Path $artifactDirectory 'himind-agent.exe'
 $BuiltMcp = Join-Path $artifactDirectory 'himind-agent-mcp.exe'
 $BuiltLauncher = Join-Path $artifactDirectory 'himind-agent-launcher.exe'
 $BuiltUpdater = Join-Path $artifactDirectory 'himind-agent-updater.exe'
-$runtimeIdentityPath = Join-Path $AgentHome 'deploy/runtime-identity.json'
-function Get-InstalledRuntimeIdentity {
-    $state = Assert-InstalledRuntime $RuntimeRelease.Manifest
-    $directory = Split-Path -Parent (Split-Path -Parent $state.executable_path)
-    [void](Assert-BuildPath $directory -Within (Join-Path $AgentHome 'runtimes'))
-    return [ordered]@{package_sha256=$RuntimeRelease.Manifest.sha256; signature_sha256=Get-BuildFileHash (Join-Path $RuntimeRelease.Directory "$($RuntimeRelease.PackageName).signature.json"); installed_tree_hash=Get-BuildHash (Get-BuildTree $directory); executable_path=$state.executable_path}
-}
-try {
-    if (Test-Path -LiteralPath $runtimeIdentityPath) {
-        $priorRuntimeIdentity = Get-Content -LiteralPath $runtimeIdentityPath -Raw | ConvertFrom-Json -AsHashtable
-        $ReuseRuntime = (Get-BuildHash (Get-InstalledRuntimeIdentity)) -eq (Get-BuildHash $priorRuntimeIdentity)
-        if ($ReuseRuntime) { Write-Host 'REUSED installed Runtime: package, installation contents and health match' }
-    }
-}
-catch { Write-Warning "Runtime reuse rejected; install required: $($_.Exception.Message)" }
-# Account for binaries, backups, package staging and uncompressed installation
-# on their actual volume. Never stop a running process before this check.
+# Account for Agent binaries, backup copies and replacement headroom on their
+# actual volume. Never stop a running process before this check.
 $binaryBytes = [long](($deploymentManifest.artifacts | Measure-Object bytes -Sum).Sum)
-$runtimeBytes = [long]((Get-ChildItem -LiteralPath $RuntimeRelease.Directory -File | Measure-Object Length -Sum).Sum)
-$runtimeExpandedBytes = 0L
-if (-not $ReuseRuntime) {
-    $zip = [IO.Compression.ZipFile]::OpenRead((Join-Path $RuntimeRelease.Directory $RuntimeRelease.PackageName))
-    try { foreach ($entry in $zip.Entries) { $runtimeExpandedBytes += $entry.Length } } finally { $zip.Dispose() }
-}
-Assert-BuildCapacity @(@{Path=$AgentHome;Bytes=($binaryBytes*3 + $(if($ReuseRuntime){0}else{$runtimeBytes*2+$runtimeExpandedBytes*2}))},@{Path=$env:TEMP;Bytes=32MB}) | Out-Host
+Assert-BuildCapacity @(@{Path=$AgentHome;Bytes=($binaryBytes*3)},@{Path=$env:TEMP;Bytes=32MB}) | Out-Host
 
 # 3) 预备、停服、替换、校验和失败恢复都由同一脚本执行，不依赖调用方会话。
 function Invoke-LocalDeployment {
-    $runtimeStatePath = Join-Path $AgentHome 'runtimes/deepseek-harness/state.json'
-    $priorRuntimeState = if (Test-Path -LiteralPath $runtimeStatePath) { [IO.File]::ReadAllBytes($runtimeStatePath) } else { $null }
     $runningPid = Get-ListenerPid $LocalPort
     $wasRunning = [bool]$runningPid
     $stamp = (Get-Date -Format "yyyyMMdd-HHmmss") + "-" + [Guid]::NewGuid().ToString("N").Substring(0, 8)
-    $runtimeStaging = "$RuntimeBundleDestination.staging-$stamp"
-    $runtimeBackup = "$RuntimeBundleDestination.bak-$stamp"
-    $hadRuntimeBundle = Test-Path -LiteralPath $RuntimeBundleDestination -PathType Container
     $hadActiveVersion = Test-Path -LiteralPath $versionFile -PathType Leaf
     $previousActiveVersion = if ($hadActiveVersion) { [IO.File]::ReadAllBytes($versionFile) } else { $null }
     $recoveryExe = $InstalledExe
@@ -358,15 +250,12 @@ function Invoke-LocalDeployment {
         @{ Source = $BuiltUpdater; Target = $InstalledUpdater; Backup = "$InstalledUpdater.bak-$stamp"; Touched = $false }
     )
     $stopAttempted = $false
-    $runtimeTouched = $false
     $versionTouched = $false
     $process = $null
     $rollbackErrors = [System.Collections.Generic.List[string]]::new()
-    $runtimeIdentityTouched = $false
     $pinTouched = $false
     $pinPath = $null
     $priorPinBytes = $null
-    $priorRuntimeIdentityBytes = if ($deploymentManifest -and (Test-Path -LiteralPath $runtimeIdentityPath -PathType Leaf)) { [IO.File]::ReadAllBytes($runtimeIdentityPath) } else { $null }
     try {
         # All large copies and backups finish while the gateway is still available.
         foreach ($artifact in $artifacts) {
@@ -376,7 +265,6 @@ function Invoke-LocalDeployment {
                 Copy-Item -LiteralPath $artifact.Target -Destination $artifact.Backup -ErrorAction Stop
             }
         }
-        if (-not $ReuseRuntime) { Copy-RuntimeBundle -RuntimeReleaseDirectory $RuntimeRelease.Directory -DestinationDirectory $runtimeStaging -RequireExactPackage | Out-Null }
 
         $stopAttempted = $true
         if ($runningPid) {
@@ -387,13 +275,6 @@ function Invoke-LocalDeployment {
         Stop-InstalledAgentProcesses
 
         New-Item -ItemType Directory -Path $VersionDir -Force | Out-Null
-        if (-not $ReuseRuntime) {
-            if ($hadRuntimeBundle) {
-                Move-Item -LiteralPath $RuntimeBundleDestination -Destination $runtimeBackup -ErrorAction Stop
-            }
-            $runtimeTouched = $true
-            Move-Item -LiteralPath $runtimeStaging -Destination $RuntimeBundleDestination -ErrorAction Stop
-        }
         foreach ($artifact in $artifacts) {
             $artifact.Touched = $true
             Copy-InstalledExeWithRetry -Source $artifact.Source -Destination $artifact.Target
@@ -404,7 +285,6 @@ function Invoke-LocalDeployment {
             Write-Host "已安装：$($artifact.Target) sha256=$installedHash（备份 $($artifact.Backup)）"
         }
 
-        if (-not $ReuseRuntime) { Install-RuntimeBundle $RuntimeRelease.Manifest }
         $versionTouched = $true
         Set-Content -LiteralPath $versionFile -Value $ActiveVersion -Encoding ASCII -NoNewline
 
@@ -422,10 +302,7 @@ function Invoke-LocalDeployment {
             }
             if ($deploymentManifest -and (-not $health.build.commit -or -not $deploymentManifest.commit.StartsWith([string]$health.build.commit))) { throw 'Installed Git identity differs from artifact manifest' }
         }
-        $runtimeState = Assert-InstalledRuntime $RuntimeRelease.Manifest
         if ($deploymentManifest) {
-            $runtimeIdentityTouched = $true
-            Write-BuildJson $runtimeIdentityPath (Get-InstalledRuntimeIdentity)
             $pinPath = Join-Path $managedRoot ('pins/' + (Get-BuildHash $AgentHome.ToLowerInvariant()) + '.json')
             $previousManifest = $null
             if (Test-Path -LiteralPath $pinPath) {
@@ -436,9 +313,9 @@ function Invoke-LocalDeployment {
             $pinTouched = $true
             Write-BuildJson $pinPath @{current_manifest=$ArtifactManifest;previous_manifest=$previousManifest;agent_home=$AgentHome}
         }
-        Write-Host "部署完成：version=$ActiveVersion runtime=$($runtimeState.version) port=$LocalPort started=$(-not $NoStart)"
+        Write-Host "部署完成：version=$ActiveVersion runtime_policy=external-clients port=$LocalPort started=$(-not $NoStart)"
         # Keep backups for explicit rollback; cleanup must never trigger rollback.
-        Write-Host "Agent 备份：$($artifacts[0].Backup)；Runtime 备份：$runtimeBackup"
+        Write-Host "Agent 备份：$($artifacts[0].Backup)"
     }
     catch {
         $deploymentError = $_
@@ -472,28 +349,10 @@ function Invoke-LocalDeployment {
                 }
             }
         }
-        if ($runtimeTouched) {
-            Invoke-RecoveryStep "恢复 Runtime 包" {
-                Remove-RuntimeDirectorySafely $RuntimeBundleDestination
-                if ($hadRuntimeBundle) {
-                    Move-Item -LiteralPath $runtimeBackup -Destination $RuntimeBundleDestination -ErrorAction Stop
-                }
-            }
-            Invoke-RecoveryStep '恢复 Runtime 状态指针' {
-                if ($null -ne $priorRuntimeState) { [IO.File]::WriteAllBytes($runtimeStatePath,$priorRuntimeState) }
-                elseif (Test-Path -LiteralPath $runtimeStatePath) { Remove-Item -LiteralPath $runtimeStatePath -Force }
-            }
-        }
         if ($versionTouched) {
             Invoke-RecoveryStep "恢复 active-version" {
                 if ($hadActiveVersion) { [IO.File]::WriteAllBytes($versionFile, $previousActiveVersion) }
                 elseif (Test-Path -LiteralPath $versionFile -PathType Leaf) { Remove-Item -LiteralPath $versionFile -Force }
-            }
-        }
-        if ($runtimeIdentityTouched) {
-            Invoke-RecoveryStep '恢复 Runtime 身份收据' {
-                if ($null -ne $priorRuntimeIdentityBytes) { [IO.File]::WriteAllBytes($runtimeIdentityPath, $priorRuntimeIdentityBytes) }
-                elseif (Test-Path -LiteralPath $runtimeIdentityPath -PathType Leaf) { Remove-Item -LiteralPath $runtimeIdentityPath -Force }
             }
         }
         if ($pinTouched) {
@@ -521,12 +380,6 @@ function Invoke-LocalDeployment {
         }
         $detail = if ($rollbackErrors.Count) { "；恢复尚有错误：$($rollbackErrors -join '；')" } else { "；已恢复部署前状态" }
         throw "本地部署失败：$($deploymentError.Exception.Message)$detail"
-    }
-    finally {
-        if (Test-Path -LiteralPath $runtimeStaging -PathType Container) {
-            try { Remove-RuntimeDirectorySafely $runtimeStaging }
-            catch { Write-Warning "清理 Runtime 暂存失败：$($_.Exception.Message)" }
-        }
     }
 }
 

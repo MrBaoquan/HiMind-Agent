@@ -1,3 +1,5 @@
 .modal-surface { padding: 0; color: var(--text); background: var(--surface); }
 .modal-surface::backdrop { background: var(--modal-scrim); }
 .modal-surface.confirm-modal { max-width: calc(100vw - var(--space-6)); max-height: calc(100dvh - var(--space-6)); overflow: auto; }
+.confirm-modal-details { margin-bottom: var(--space-4); overflow-wrap: anywhere; }
+.confirm-modal-details ul { margin: var(--space-1) 0 var(--space-3); padding-inline-start: var(--space-5); }

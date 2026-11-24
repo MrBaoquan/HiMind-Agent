@@ -395,7 +395,7 @@ mod tests {
         SessionHistorySnapshot {
             sessions,
             sources: vec![],
-            total: 5,
+            total: SessionSource::ALL.len(),
             next_cursor: None,
         }
     }
@@ -436,7 +436,7 @@ mod tests {
         cancel("root", &token).unwrap();
     }
     #[test]
-    fn session_history_search_visits_five_sources_and_cross_page_location() {
+    fn session_history_search_visits_legacy_and_official_sources_across_pages() {
         let token = start("p".into(), snapshot(), None, "needle".into(), "text".into()).unwrap();
         let mut hits = vec![];
         loop {
@@ -463,9 +463,17 @@ mod tests {
                 break;
             }
         }
-        assert_eq!(hits.len(), 10);
-        assert_eq!(hits[1].cursor.as_deref(), Some("50"));
-        assert_eq!(hits[1].previous, vec![None]);
+        assert_eq!(hits.len(), SessionSource::ALL.len() * 2);
+        for source in SessionSource::ALL {
+            let matches = hits
+                .iter()
+                .filter(|hit| hit.session.source == source)
+                .collect::<Vec<_>>();
+            assert_eq!(matches.len(), 2, "{}", source.id());
+            assert_eq!(matches[0].cursor, None);
+            assert_eq!(matches[1].cursor.as_deref(), Some("50"));
+            assert_eq!(matches[1].previous, vec![None]);
+        }
         assert!(step("p", &token, |_, _| panic!()).is_err());
     }
     #[test]

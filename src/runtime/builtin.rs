@@ -109,6 +109,10 @@ pub(crate) struct BuiltinAIRuntimeEvent {
     pub label: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub outcome: String,
+    /// Provider-native activity identity used only to pair a tool start with
+    /// its completion. It is never interpreted as a command or tool payload.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub activity_id: String,
     /// The original DSH server-request correlation. It is only present for
     /// approval/question waits and is echoed verbatim by a later response.
     #[serde(default, skip_serializing_if = "String::is_empty")]
@@ -177,6 +181,18 @@ pub(crate) struct BuiltinAIEventProjector {
 }
 
 impl BuiltinAIEventProjector {
+    pub(crate) fn current_turn(&self, session_id: &str) -> String {
+        self.inner.current_turn(session_id).to_string()
+    }
+
+    pub(crate) fn checkpoint(&self, session_id: &str) -> Result<Value, String> {
+        self.inner.checkpoint(session_id)
+    }
+
+    pub(crate) fn restore(&mut self, session_id: &str, value: &Value) -> Result<(), String> {
+        self.inner.restore(session_id, value)
+    }
+
     pub(crate) fn project(&mut self, message: &Value) -> Option<BuiltinAIRuntimeEvent> {
         self.inner.project(message)
     }
@@ -418,14 +434,23 @@ fn from_engine_status(
     let ready = engine.status == "ready" && engine.cli_compatible;
     BuiltinAIRuntimeStatus {
         provider: PROVIDER_BUILTIN.to_string(),
-        status: if ready { "ready" } else { "unavailable" }.to_string(),
+        status: if engine.status == "retired" {
+            "retired"
+        } else if ready {
+            "ready"
+        } else {
+            "unavailable"
+        }
+        .to_string(),
         version: engine.version,
         compatible: ready,
         compatible_with_agent: engine.compatible_with_agent,
         min_agent_version: engine.min_agent_version,
         max_agent_version: engine.max_agent_version,
         capabilities: engine.capabilities,
-        message: if ready {
+        message: if engine.status == "retired" {
+            "内嵌 DSH 已退役，请选择已安装的官方执行器。".to_string()
+        } else if ready {
             "HiMind AI 已就绪。".to_string()
         } else if !engine.compatible_with_agent {
             "HiMind AI 运行时与当前 Agent 版本不兼容。".to_string()
@@ -436,7 +461,7 @@ fn from_engine_status(
             engine_id: ENGINE_ID.to_string(),
             executable_path: engine.executable_path,
             contract_version: CONTRACT_VERSION,
-            update_mode: "managed-distribution".to_string(),
+            update_mode: "retired".to_string(),
         },
     }
 }

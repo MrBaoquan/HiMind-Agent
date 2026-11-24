@@ -1,8 +1,7 @@
 //! 平台级定时任务。
 //!
 //! 定时是底座原语，不是某个能力的附属功能：一条计划描述“什么时候、对什么目标做什么”，
-//! 目前支持的目标类型是 Workflow Run，后续新增目标类型只需扩展 `dispatch` 与校验，
-//! 不需要再长一套计划存储、调度线程和 UI。
+//! Workflow 和技能目标派发运行，协作任务目标先记录触发，再创建待指派的任务。
 //!
 //! 平台只负责到点启动，不改变被执行者的语义：Workflow 目标走的是与手动启动完全相同的
 //! `schedule_workflow_with_gateway`，因此 Ledger、事件、Artifact、审批、`on_failure`
@@ -10,7 +9,7 @@
 
 use crate::capability::service::CapabilityGateway;
 use crate::capability::types::{InvocationContext, InvocationSource};
-use crate::store::atomic_file::atomic_write;
+use crate::store::atomic_file::{atomic_write, lock};
 use crate::store::paths::agent_home;
 use chrono::{Datelike, Local, TimeZone, Timelike};
 use serde::{Deserialize, Serialize};
@@ -21,13 +20,18 @@ use std::path::PathBuf;
 use std::thread;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+pub(crate) mod authorization;
+pub(crate) mod candidate;
+pub(crate) mod mission_runner;
+mod scheduled_mission;
+
 const STORE_FILE: &str = "schedules.json";
 /// 上一版把计划存在 workflow-schedules.json，且只支持 Workflow 目标；读到就迁移成通用结构。
 const LEGACY_STORE_FILE: &str = "workflow-schedules.json";
 /// 一条 cron 最多向前搜索一年，足够覆盖闰年和“每 4 年一次”这类表达式。
 const MAX_SEARCH_MINUTES: i64 = 366 * 24 * 60;
 /// 目前实现的定时目标类型。新增类型要同时补 `validate_target` 与 `dispatch`。
-const SUPPORTED_TARGET_KINDS: &[&str] = &["workflow", "skill"];
+const SUPPORTED_TARGET_KINDS: &[&str] = &["workflow", "skill", "mission"];
 /// 收尾僵尸运行前的宽限期：避开刚启动、还没取到租约的运行。
 const STALE_RUN_GRACE_SECONDS: i64 = 120;
 /// 调度触发可能与 UI 查询或运行收尾同时写本地 SQLite；短暂锁冲突应自动重试，
@@ -60,6 +64,9 @@ pub(crate) struct Schedule {
     pub preset_id: String,
     #[serde(default)]
     pub input: Value,
+    /// Resolved by the host when the user saves the Mission plan.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    mission_workspace_root: String,
     #[serde(default)]
     pub execution: ScheduleExecution,
     pub cron: String,
@@ -131,18 +138,14 @@ fn legacy_store_path() -> PathBuf {
 
 pub(crate) fn load() -> Result<Vec<Schedule>, Box<dyn Error>> {
     let path = store_path();
-    if path.is_file() {
-        let body = fs::read_to_string(&path)?;
-        // 计划文件损坏时宁可返回空列表也不要让 Agent 起不来；文件本身有 .bak 备份。
-        return Ok(serde_json::from_str(&body).unwrap_or_default());
+    if let Some(items) = read_store(&path)? {
+        return Ok(items);
     }
     let legacy = legacy_store_path();
-    if !legacy.is_file() {
+    let Some(items) = read_store::<Vec<LegacySchedule>>(&legacy)? else {
         return Ok(Vec::new());
-    }
-    let body = fs::read_to_string(&legacy)?;
-    let migrated = serde_json::from_str::<Vec<LegacySchedule>>(&body)
-        .unwrap_or_default()
+    };
+    let migrated = items
         .into_iter()
         .map(|item| Schedule {
             id: item.id,
@@ -151,6 +154,7 @@ pub(crate) fn load() -> Result<Vec<Schedule>, Box<dyn Error>> {
             target_id: item.workflow_id,
             preset_id: String::new(),
             input: item.input,
+            mission_workspace_root: String::new(),
             execution: ScheduleExecution {
                 entrypoint: item.entrypoint,
                 exitpoint: item.exitpoint,
@@ -168,6 +172,31 @@ pub(crate) fn load() -> Result<Vec<Schedule>, Box<dyn Error>> {
         .collect::<Vec<_>>();
     save(&migrated)?;
     Ok(migrated)
+}
+
+/// Only an absent store means an empty schedule list. Never restore an older
+/// backup automatically: its cron cursors and authorization may be stale.
+fn read_store<T: serde::de::DeserializeOwned>(
+    path: &std::path::Path,
+) -> Result<Option<T>, Box<dyn Error>> {
+    let body = match fs::read(path) {
+        Ok(body) => body,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => {
+            return Err(format!(
+                "无法读取定时计划，调度已暂停。请检查 {} 后重试：{error}",
+                path.display()
+            )
+            .into())
+        }
+    };
+    serde_json::from_slice(&body).map(Some).map_err(|error| {
+        format!(
+            "定时计划文件损坏，调度已暂停。请修复 {} 后重试：{error}",
+            path.display()
+        )
+        .into()
+    })
 }
 
 pub(crate) fn save(items: &[Schedule]) -> Result<(), Box<dyn Error>> {
@@ -374,6 +403,7 @@ fn schedule_json(item: &Schedule) -> Value {
         "target_id": item.target_id,
         "preset_id": item.preset_id,
         "input": item.input,
+        "mission_workspace_root": item.mission_workspace_root,
         "execution": {
             "entrypoint": item.execution.entrypoint,
             "exitpoint": item.execution.exitpoint,
@@ -469,6 +499,9 @@ fn sync_last_run_states(items: &mut [Schedule]) -> Result<bool, Box<dyn Error>> 
     let ledger = crate::store::local_runs::LocalRunLedger::open_default()?;
     let mut changed = false;
     for item in items.iter_mut() {
+        if item.kind == "mission" {
+            continue;
+        }
         if item.last_run_id.trim().is_empty() {
             continue;
         }
@@ -502,6 +535,7 @@ fn sync_last_run_states(items: &mut [Schedule]) -> Result<bool, Box<dyn Error>> 
 
 /// 列出计划，并按需要补齐 `next_run_at`（例如计划写入后 Agent 重启过）。
 pub(crate) fn list(now: i64) -> Result<Value, Box<dyn Error>> {
+    let _lock = lock(&store_path())?;
     let mut items = load()?;
     let mut changed = false;
     for item in items.iter_mut() {
@@ -517,6 +551,14 @@ pub(crate) fn list(now: i64) -> Result<Value, Box<dyn Error>> {
     changed |= sync_last_run_states(&mut items)?;
     if changed {
         save(&items)?;
+    }
+    for item in items.iter_mut().filter(|item| item.kind == "mission") {
+        if let Some(occurrence) = scheduled_mission::latest(&item.id)? {
+            item.last_run_at = occurrence.recorded_at.to_string();
+            item.last_run_id = occurrence.mission_id;
+            item.last_status = occurrence.status;
+            item.last_error = occurrence.error;
+        }
     }
     Ok(json!({
         "now": now.to_string(),
@@ -605,29 +647,70 @@ pub(crate) fn set(input: &Value, now: i64) -> Result<Value, Box<dyn Error>> {
         .map_err(|_| "schedule.set 的 execution 结构不合法")?
         .unwrap_or_default();
 
+    let _lock = lock(&store_path())?;
     let mut items = load()?;
-    let mut record = items
-        .iter()
-        .find(|item| item.id == id)
-        .cloned()
-        .unwrap_or_else(|| Schedule {
-            id: id.clone(),
-            name: name.clone(),
-            kind: kind.clone(),
-            target_id: target_id.clone(),
-            preset_id: preset_id.clone(),
-            input: json!({}),
-            execution: ScheduleExecution::default(),
-            cron: cron.to_string(),
-            enabled: true,
-            created_at: now.to_string(),
-            updated_at: String::new(),
-            last_run_at: String::new(),
-            last_run_id: String::new(),
-            last_status: String::new(),
-            last_error: String::new(),
-            next_run_at: String::new(),
+    let previous = items.iter().find(|item| item.id == id);
+    // Turning off the exact saved plan never grants or changes authority.
+    // Compare under the store lock so a stale edit cannot disable a new plan.
+    let disabling_unchanged_mission = !enabled
+        && kind == "mission"
+        && previous.is_some_and(|saved| {
+            saved.kind == kind
+                && saved.name == name
+                && saved.target_id == target_id
+                && saved.preset_id == preset_id
+                && saved.cron == cron
+                && saved.input == run_input
+                && saved.execution == execution
         });
+    let mut record = previous.cloned().unwrap_or_else(|| Schedule {
+        id: id.clone(),
+        name: name.clone(),
+        kind: kind.clone(),
+        target_id: target_id.clone(),
+        preset_id: preset_id.clone(),
+        input: json!({}),
+        mission_workspace_root: String::new(),
+        execution: ScheduleExecution::default(),
+        cron: cron.to_string(),
+        enabled: true,
+        created_at: now.to_string(),
+        updated_at: String::new(),
+        last_run_at: String::new(),
+        last_run_id: String::new(),
+        last_status: String::new(),
+        last_error: String::new(),
+        next_run_at: String::new(),
+    });
+    let mission_workspace_root = if kind == "mission" {
+        if !preset_id.is_empty() || execution != ScheduleExecution::default() {
+            return Err("协作任务计划不接受工作流预设或执行入口".into());
+        }
+        if disabling_unchanged_mission {
+            // Unavailable or moved workspaces should never prevent pausing a plan.
+            record.mission_workspace_root.clone()
+        } else {
+            let workspace_root = scheduled_mission::validate_target(&target_id, &run_input)?;
+            if record.kind == "mission"
+                && record.target_id == target_id
+                && !record.mission_workspace_root.is_empty()
+                && !crate::workspace_registry::paths_equal(
+                    &workspace_root,
+                    &record.mission_workspace_root,
+                )
+            {
+                return Err("登记工作区的实际路径已变化，请新建计划并核对工作区".into());
+            }
+            workspace_root
+        }
+    } else {
+        String::new()
+    };
+    if record.kind != kind || record.target_id != target_id {
+        record.last_run_id.clear();
+        record.last_run_at.clear();
+        record.last_status.clear();
+    }
     record.name = name;
     record.kind = kind;
     record.target_id = target_id;
@@ -635,10 +718,14 @@ pub(crate) fn set(input: &Value, now: i64) -> Result<Value, Box<dyn Error>> {
     record.cron = cron.to_string();
     record.enabled = enabled;
     record.input = run_input;
+    record.mission_workspace_root = mission_workspace_root;
     record.execution = execution;
     record.updated_at = now.to_string();
     record.next_run_at = next_run_at.to_string();
     record.last_error.clear();
+    if record.kind == "mission" && !disabling_unchanged_mission {
+        authorization::validate_prospective_schedule(&record, now.max(0) as u64)?;
+    }
     items.retain(|item| item.id != record.id);
     items.push(record.clone());
     items.sort_by(|left, right| left.id.cmp(&right.id));
@@ -655,12 +742,14 @@ pub(crate) fn delete(id: &str) -> Result<Value, Box<dyn Error>> {
     if !is_valid_schedule_id(id) {
         return Err("计划 id 不合法".into());
     }
+    let _lock = lock(&store_path())?;
     let mut items = load()?;
     let before = items.len();
     items.retain(|item| item.id != id);
     let removed = before != items.len();
     if removed {
         save(&items)?;
+        scheduled_mission::cancel_queued(id)?;
     }
     Ok(json!({ "removed": removed, "id": id }))
 }
@@ -770,6 +859,31 @@ fn busy_run_in(
 
 /// 触发所有到点的计划：派发目标、记录结果、推进下一次时间。
 pub(crate) fn run_due(gateway: CapabilityGateway, now: i64) -> Result<Value, Box<dyn Error>> {
+    let _tick = lock(&store_path().with_file_name("schedules-tick"))?;
+    let (mut fired, pending) = {
+        let _lock = lock(&store_path())?;
+        (prepare_schedules(now)?, scheduled_mission::pending()?)
+    };
+    fired.extend(run_due_workflows_and_skills(gateway.clone(), now)?);
+    for occurrence in pending {
+        let result = scheduled_mission::dispatch(occurrence)?;
+        if let Some(item) = result.get("occurrence") {
+            fired.push(item.clone());
+        }
+    }
+    mission_runner::kick(gateway.clone())?;
+    // Notification reconciliation has no authority over execution or its recovery.
+    if let Err(error) = scheduled_mission::reconcile_notices(now) {
+        eprintln!("scheduled result notification reconciliation deferred: {error}");
+    }
+    Ok(json!({
+        "now": now.to_string(),
+        "fired": fired,
+        "store_path": store_path().to_string_lossy().to_string(),
+    }))
+}
+
+fn prepare_schedules(now: i64) -> Result<Vec<Value>, Box<dyn Error>> {
     let mut items = load()?;
     let mut fired = Vec::new();
     let mut changed = false;
@@ -781,9 +895,47 @@ pub(crate) fn run_due(gateway: CapabilityGateway, now: i64) -> Result<Value, Box
             }
             continue;
         }
-        if !due_at(item, now) {
+        if item.kind != "mission" || !due_at(item, now) {
             continue;
         }
+        match schedule_next_after(&item.cron, now) {
+            Ok(next) => {
+                let scheduled_at = item.next_run_at.parse()?;
+                // Persist the trigger and full input before advancing the cursor.
+                let result = scheduled_mission::enqueue_automatic(item, scheduled_at, now)?;
+                if result.status == "missed" {
+                    fired.push(serde_json::to_value(result)?);
+                }
+                item.next_run_at = next.to_string();
+            }
+            Err(error) => {
+                item.next_run_at.clear();
+                item.last_status = "failed".into();
+                item.last_error = error;
+            }
+        }
+        changed = true;
+    }
+    if changed {
+        save(&items)?;
+    }
+    Ok(fired)
+}
+
+fn run_due_workflows_and_skills(
+    gateway: CapabilityGateway,
+    now: i64,
+) -> Result<Vec<Value>, Box<dyn Error>> {
+    let items = {
+        let _lock = lock(&store_path())?;
+        load()?
+    };
+    let mut fired = Vec::new();
+    for mut item in items
+        .into_iter()
+        .filter(|item| item.kind != "mission" && due_at(item, now))
+    {
+        let snapshot = item.clone();
         let mut run_input = item.input.clone();
         if !run_input.is_object() {
             run_input = json!({});
@@ -848,7 +1000,7 @@ pub(crate) fn run_due(gateway: CapabilityGateway, now: i64) -> Result<Value, Box
                     // 同一条提示只写一次：每 30 秒 tick 重写一次文件没有意义。
                     if item.last_error != note {
                         item.last_error = note;
-                        changed = true;
+                        save_run_state(&snapshot, &item)?;
                     }
                     continue;
                 }
@@ -865,7 +1017,7 @@ pub(crate) fn run_due(gateway: CapabilityGateway, now: i64) -> Result<Value, Box
             item.last_status = "failed".to_string();
             item.last_error = skip_reason;
         } else {
-            let outcome = dispatch_with_retry(gateway.clone(), item, run_input, context);
+            let outcome = dispatch_with_retry(gateway.clone(), &item, run_input, context);
             match outcome {
                 Ok(value) => {
                     item.last_run_id = value
@@ -892,17 +1044,43 @@ pub(crate) fn run_due(gateway: CapabilityGateway, now: i64) -> Result<Value, Box
                 item.last_error = error;
             }
         }
-        fired.push(schedule_json(item));
-        changed = true;
+        save_run_state(&snapshot, &item)?;
+        fired.push(schedule_json(&item));
     }
-    if changed {
+    Ok(fired)
+}
+
+fn save_run_state(previous: &Schedule, updated: &Schedule) -> Result<(), Box<dyn Error>> {
+    let _lock = lock(&store_path())?;
+    let mut items = load()?;
+    if let Some(item) = items.iter_mut().find(|item| *item == previous) {
+        *item = updated.clone();
         save(&items)?;
     }
-    Ok(json!({
-        "now": now.to_string(),
-        "fired": fired,
-        "store_path": store_path().to_string_lossy().to_string(),
-    }))
+    Ok(())
+}
+
+pub(crate) fn mission_occurrences(id: &str, before: Option<i64>) -> Result<Value, Box<dyn Error>> {
+    if !is_valid_schedule_id(id) {
+        return Err("计划 id 不合法".into());
+    }
+    scheduled_mission::history(id, before)
+}
+
+pub(crate) fn trigger_mission(
+    id: &str,
+    request_id: &str,
+    now: i64,
+) -> Result<Value, Box<dyn Error>> {
+    if !is_valid_schedule_id(id) {
+        return Err("计划 id 不合法".into());
+    }
+    let occurrence = {
+        let _lock = lock(&store_path())?;
+        let schedules = load()?;
+        scheduled_mission::enqueue_manual(&schedules, id, request_id, now)?
+    };
+    scheduled_mission::dispatch(occurrence)
 }
 
 /// 启动 Agent 内置调度线程。
@@ -1027,7 +1205,7 @@ mod tests {
         assert!(validate_target("http", "https://example.com").is_err());
         assert!(validate_target("shell", "ls").is_err());
         assert!(validate_target("", "anything").is_err());
-        assert_eq!(SUPPORTED_TARGET_KINDS, &["workflow", "skill"]);
+        assert_eq!(SUPPORTED_TARGET_KINDS, &["workflow", "skill", "mission"]);
     }
 
     fn preset(
@@ -1056,6 +1234,7 @@ mod tests {
             target_id: "wf.demo".to_string(),
             preset_id: "preset-1".to_string(),
             input,
+            mission_workspace_root: String::new(),
             execution: ScheduleExecution {
                 entrypoint: entrypoint.to_string(),
                 exitpoint: exitpoint.to_string(),

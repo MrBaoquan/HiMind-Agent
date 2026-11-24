@@ -1,6 +1,6 @@
 # GitHub 发布
 
-不对接 AI 工作台时，Agent 从 GitHub Release 获取自更新包，首次安装使用 GitHub Release 中的独立安装器；运行时仍可访问 GitHub、第三方 AI 服务和已发布的首方 Runtime Release。
+不对接 AI 工作台时，Agent 从 GitHub Release 获取自更新包，首次安装使用 GitHub Release 中的独立安装器；Agent 仍可访问 GitHub 与已配置的 AI 服务。
 
 ## Release 契约
 
@@ -23,79 +23,13 @@ himind-ai.vsix       # 可选
 
 Release 还必须发布 `himind-agent-update.json`，其 `product` 为 `himind-agent`、`package_type` 为 `directory-zip`、`file_name` 为 `himind-agent-update.zip`，并包含包大小、SHA-256、渠道和签名元数据。标签必须是 `v<version>`，且与索引中的版本一致。
 
-## Runtime 安装
+## 外部 AI 客户端
 
-Runtime 是 Agent 发行制品的一部分，不再作为安装后的可选下载项。仓库内的
-`resources/runtime/himind-runtime-release.json` 固定精确版本和 SHA-256；构建、
-便携包和安装器都必须携带同一份签名 Runtime ZIP。当前固定为
-`0.2.1-rc.2`（`cf10a0b39e10…`）。
+Agent 构建和分发使用 `external-clients` 制品策略。安装器、自更新包和便携包不携带、安装或更新内置 DSH。需要 DeepSeek Harness、Codex 或 Claude Code 时，请先在本机安装并登录对应的官方客户端，然后在项目对话中选择执行器。DeepSeek Harness 的 AI 服务来源注册与会话执行器配置各自独立，操作见 [AI 客户端来源管理](ai-client-source-lifecycle.zh-CN.md)。
 
-Runtime 二进制安装在机器级
-`%LOCALAPPDATA%\HiMindAgent\runtimes\deepseek-harness`，所有 profile 共用同一版本；
-profile 只隔离 `homes/`、会话、设置快照和工作区数据。Agent 启动时不仅检查
-`status=ready`，还要求实际版本等于内置清单；不匹配时从随包签名归档重新安装。
-Agent 自更新会保留旧 Runtime 归档直到新版本通过启动健康检查；若更新回滚，
-旧 Agent 与旧 Runtime 归档一起恢复。
+已有 `himind.builtin` 会话保留历史读取；该执行器不能开始或继续运行。显式使用该执行器的 Workflow 会在预检中被阻止，迁移时须选择适用的 AI 服务或外部执行器，并核对模型、权限和检查项。
 
-HiMind AI Runtime 与 Agent Release 解耦，使用独立标签和制品：
-
-| 制品 | 文件 | 用途 |
-| --- | --- | --- |
-| Runtime 安装索引 | `himind-runtime-release.json` | Runtime 版本、兼容区间、大小、SHA-256 和签名 |
-| Runtime 包 | `deepseek-harness-runtime-<version>-windows-x64.zip` | 隔离安装到 Agent 本机 Runtime 目录 |
-
-Runtime Release 标签为 `runtime-v<runtime-version>`。为了避免旧版 Agent 的 `/releases/latest` 自更新逻辑把 Runtime Release 误判为 Agent 版本，Runtime Release 在 GitHub 上统一标记为 prerelease；新版 Agent 不再只看 latest，而是扫描 Release 列表并按 `himind-runtime-release.json` 资产识别 Runtime。Agent Release 与 Runtime Release 因而可以在同一仓库独立发布。
-
-Runtime 可被独立发现的前提是 Agent 自身包含产品资产扫描逻辑。已发布旧版 Agent 如果仍只读取 `/releases/latest`，不会自动获得该能力；需要先发布包含该逻辑的 Agent 版本。
-
-未对接 AI 工作台时的安装路径：
-
-1. 从 GitHub Release 安装 `himind-agent-<version>-setup.exe`，安装器默认写入 `independent`。
-2. 首次启动 Agent。设置页中 HiMind AI 显示“需要安装”时，点击“安装运行时”。
-3. `auto` 来源选择 GitHub Provider，下载 Runtime Release 的签名清单和 ZIP，校验大小、SHA-256、RSA-PSS-SHA256、Agent 兼容区间后执行隔离安装。
-4. 已安装 Runtime 后，同一入口显示“检查更新”或“更新到 vX”，无需 Dashboard。
-
-命令行等价入口：
-
-```powershell
-himind-agent --mode independent runtime install
-himind-agent --mode independent runtime check-update
-himind-agent --mode independent runtime update
-```
-
-企业内网或离线环境继续使用本地签名发布清单：
-
-```powershell
-himind-agent runtime install --manifest .\himind-runtime-release.json
-```
-
-### 安装预检、降级与日志
-
-`runtime install` 在写入安装目录前会做完整预检：制品大小、SHA-256、RSA-PSS 签名、解压内容、`runtime.json` 契约，然后跑 CLI 与能力自检。
-
-- **预检不会让安装失败。** 载荷检查（Office helper 与随包 MSVC 运行库、`dsh-computer-use-win` 控制包文件）缺失时只把那项能力从 `capabilities` 里**降级摘掉**，安装继续——文件不在，那项能力在任何机器上都不能用，降级是准确的。
-- **CLI 探测失败只记录。** `--version` / `--help` / `--dump-default-config` 能否跑起来取决于这台机器：杀软、AppLocker、锁屏、断开的远程桌面都会让它失败，而那不代表包有问题。失败写入安装日志，不改变结果。
-- **只有包完整性会中止安装**（签名、大小、SHA-256、`runtime.json` 契约），这些在预检之前完成校验。
-- 安装之后若运行时缺失或损坏，**首次启动会用随安装包留下的签名归档离线自愈**，不需要 Dashboard 或网络；修复失败只记日志，不挡窗口。
-- 每次执行都会把进度、降级项与结果逐行写入 `<agent_home>/logs/runtime-install.log`（最后一行始终是原因），退出码：`0` 完全就绪、`2` 已安装但能力降级、其它为失败。Windows 安装器据此在失败弹窗里直接显示日志最后一行，并把完整日志留在安装目录。
-
-屏幕控制自检走 `WINDOWS_CU_POWERSHELL`（默认 `powershell.exe`）启动持久后端进程。
-
-Runtime Release 通过主仓库脚本发布：
-
-```powershell
-./scripts/release/sign-artifact.ps1 `
-  -ArtifactPath .\manual-releases\deepseek-harness-runtime\deepseek-harness-runtime-0.1.5-rc.2-windows-x64.zip `
-  -PrivateKeyPath C:\keys\himind-runtime-private.pem `
-  -KeyId himind-production-2026 `
-  -PackageType directory-zip
-
-./scripts/runtime/publish-github-runtime-release.ps1 `
-  -PackagePath .\manual-releases\deepseek-harness-runtime\deepseek-harness-runtime-0.1.5-rc.2-windows-x64.zip `
-  -SignatureMetadataPath .\manual-releases\deepseek-harness-runtime\deepseek-harness-runtime-0.1.5-rc.2-windows-x64.zip.signature.json
-```
-
-脚本会生成并交叉校验 `himind-runtime-release.json`，然后创建 `runtime-v<version>` GitHub Release。正式发布要求签名材料；`-SkipGhRelease` 只用于本地暂存和自动化验证。
+从仍要求随包 Runtime 的旧版 Agent 首次迁移时，使用新版独立安装器或按 [本机部署说明](fast-build.md) 部署已经验证的制品。历史 Runtime 发布和程序数据留作旧版回退；官方客户端的安装和数据归该客户端管理。
 
 ## 本地发布
 
@@ -105,7 +39,7 @@ Runtime Release 通过主仓库脚本发布：
 ./scripts/publish-github-release.ps1
 ```
 
-脚本会构建前端和 Rust 二进制、生成完整便携包和严格自更新包、生成 Independent 安装器、签名更新包、生成清单和校验文件，并通过本机 `gh release create` 发布到 `MrBaoquan/HiMind-Agent`。发布前会执行安装器/自更新包配对校验；缺少签名材料时正式流程会失败。仅本地联调可显式使用 `-AllowUnsigned -SkipGhRelease`。
+脚本使用通过仓库门禁的正式渠道制品、生成完整便携包和严格自更新包、生成 Independent 安装器、签名更新包、生成清单和校验文件，并通过本机 `gh release create` 发布到 `MrBaoquan/HiMind-Agent`。发布前会执行安装器/自更新包配对校验；缺少签名材料时正式流程会失败。仅本地联调可显式使用 `-AllowUnsigned -SkipGhRelease`。
 
 签名材料通过进程环境变量或参数提供：
 

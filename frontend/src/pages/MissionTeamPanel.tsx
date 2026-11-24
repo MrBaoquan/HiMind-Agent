@@ -717,7 +717,9 @@ export function CollaborationTaskDetail({ missionId, openAssignmentRevision = 0,
       {mission.status === 'active' && !verificationRunLive && mission.tasks.some(task => task.status === 'running' || task.status === 'awaiting_verification') ? (
         <div className="mission-recovery-control">
           <p>{mission.tasks.some(task => task.status === 'awaiting_verification')
-            ? '宿主自动派发独立验收；立即检查只核对交付，不重做。'
+            ? mission.workflow?.workflow_id === 'com.himind.workflow.personal-markdown-index'
+              ? '点击检查验收。通过后可在原微信会话领取 index.csv 和 summary.md。'
+              : '宿主自动派发独立验收；立即检查只核对交付，不重做。'
             : '继续原运行，避免重复执行。'}</p>
           <button type="button" className="btn" disabled={dispatching} onClick={() => void dispatchNext()}>
             {dispatching ? <BusyIndicator size={14} /> : <Activity size={14} />}
@@ -862,20 +864,29 @@ function CollaborationAssignmentDialog({ mission, onClose, onAssigned }: { missi
   const [error, setError] = useState('');
   const [recommended, setRecommended] = useState(true);
   const inactiveRoles = useRef(new Map<string, MissionRoleAssignment>());
+  const initializedMission = useRef('');
+  const [catalogRevision, setCatalogRevision] = useState(0);
+  const [reloading, setReloading] = useState(true);
 
   useEffect(() => {
     let active = true;
+    setReloading(true); setError('');
+    if (initializedMission.current !== mission.mission_id) setOptions(null);
     void agentApi.missionAssignmentOptions(mission.mission_id).then(next => {
       if (!active) return;
       setOptions(next);
-      const initial = initialAssignmentRoles(mission, next);
-      setRoles(initial);
-      setTaskRoles(initialTaskRoles(mission, initial));
-      setRecommended(mission.assignment?.recommended ?? true);
-      inactiveRoles.current.clear();
-    }).catch(cause => setError(formatError(cause, '指派选项读取失败')));
+      if (initializedMission.current !== mission.mission_id) {
+        const initial = initialAssignmentRoles(mission, next);
+        setRoles(initial);
+        setTaskRoles(initialTaskRoles(mission, initial));
+        setRecommended(mission.assignment?.recommended ?? true);
+        inactiveRoles.current.clear();
+        initializedMission.current = mission.mission_id;
+      }
+    }).catch(cause => { if (active) setError(formatError(cause, '指派选项读取失败')); })
+      .finally(() => { if (active) setReloading(false); });
     return () => { active = false; };
-  }, [mission.mission_id]);
+  }, [mission.mission_id, catalogRevision]);
 
   function useRecommended() {
     if (!options) return;
@@ -906,7 +917,7 @@ function CollaborationAssignmentDialog({ mission, onClose, onAssigned }: { missi
   }
 
   async function submit() {
-    if (!options || busy) return;
+    if (!options || busy || reloading) return;
     const problems = roles.map(role => assignmentProblem(role, options)).filter(Boolean);
     const missingTaskRole = hasMissingTaskAssignment(mission, taskRoles, roles);
     if (problems.length) {
@@ -934,14 +945,16 @@ function CollaborationAssignmentDialog({ mission, onClose, onAssigned }: { missi
 
   return (
     <CollaborationDialog titleId="mission-assignment-title" onClose={onClose}>
-      <section className="collaboration-create-dialog collaboration-assignment-dialog" aria-labelledby="mission-assignment-title">
+      <section className="collaboration-create-dialog collaboration-assignment-dialog" aria-labelledby="mission-assignment-title" aria-busy={reloading}>
         <header>
-          <div><span>需求对应的协作职责</span><h2 id="mission-assignment-title">选择协作专家</h2><small>{options ? `${options.workflow_id}@${options.workflow_version}` : '正在读取职责与推荐'}</small></div>
+          <div><span>需求对应的协作职责</span><h2 id="mission-assignment-title">选择协作专家</h2><small>{options ? `${options.workflow_id}@${options.workflow_version}` : reloading ? '正在读取职责与推荐' : '职责目录未就绪'}</small></div>
           <button type="button" className="btn" onClick={onClose}>关闭</button>
         </header>
         <p>核对推荐专家与配置，应用后确认计划和访问范围。</p>
         {options?.recommendation_warnings?.length ? <div role="status"><strong>推荐说明与局限</strong><ul>{options.recommendation_warnings.map((warning, index) => <li key={index}>{warning}</li>)}</ul></div> : null}
         {error ? <p className="error" role="alert">{error}</p> : null}
+        {options?.executors.some(executor => executor.available && executor.reason) ? <div role="status">{options.executors.filter(executor => executor.available && executor.reason).map(executor => <p key={executor.executor}>{executor.reason}</p>)}<small>默认模型可用于普通任务；自动代码候选需固定模型。</small></div> : null}
+        {options && reloading ? <p role="status"><BusyIndicator size={14} />正在重新加载目录</p> : null}
         {options ? <div className="collaboration-assignment-list">{options.roles.map(option => {
           const assigned = roles.find(role => role.role_id === option.role_id);
           const enabled = !!assigned;
@@ -956,13 +969,13 @@ function CollaborationAssignmentDialog({ mission, onClose, onAssigned }: { missi
             <div className="collaboration-assignment-role-heading"><strong>{option.label || option.role_id}{option.optional ? '（可选）' : ''}</strong><small>{option.brief || option.role_id}</small>{option.recommendation_reason ? <small>推荐理由：{option.recommendation_reason}</small> : <small>暂无专家推荐，请手动选择。</small>}<em className={`collaboration-assignment-availability is-${option.availability}`}>{option.availability === 'available' ? '执行配置可用' : option.unavailable_reason || '推荐配置不可用，可更换执行器'}</em>{option.optional ? <button type="button" className="btn" role="switch" aria-label={`${option.label || option.role_id}职责`} aria-checked={enabled} onClick={() => toggleRole(option.role_id)}>{enabled ? '已启用' : '未启用'}</button> : null}{problem ? <em className="collaboration-assignment-problem" role="status">{problem}</em> : null}</div>
             <label><span>专家 *</span><select aria-label={`${option.label || option.role_id}专家`} value={selectedExpertKey} disabled={!enabled} onChange={event => { setRecommended(false); const expert = options.experts.find(item => expertKey(item) === event.target.value); setRoles(current => current.map(role => role.role_id === option.role_id ? bindExpert(role, expert) : role)); }}><option value="">请选择已安装专家</option>{value.expert && !selectedExpert ? <option value={selectedExpertKey} disabled>所选专家已不在目录，请重新选择</option> : null}{options.experts.map(expert => <option key={expertKey(expert)} value={expertKey(expert)}>{expert.name} · {expert.version}</option>)}</select><small>{selectedExpert ? `摘要 ${selectedExpert.digest.slice(0, 12)}…` : enabled ? '提交前必须选择专家版本' : '启用此职责后可选择专家'}</small></label>
             <label><span>执行器 *</span><select aria-label={`${option.label || option.role_id}执行器`} value={value.executor} disabled={!enabled} onChange={event => { const executor = options.executors.find(item => item.executor === event.target.value); if (!executor) return; setRecommended(false); setRoles(current => current.map(role => role.role_id === option.role_id ? changeExecutor(role, executor) : role)); }}><option value="">请选择宿主执行器</option>{options.executors.map(executor => <option key={executor.executor} value={executor.executor} disabled={!executor.available}>{executor.label}{executor.available ? '' : ` · ${executor.reason || '不可用'}`}</option>)}</select></label>
-            <label><span>服务 *</span><select aria-label={`${option.label || option.role_id}服务`} value={value.service_id} disabled={!enabled || !selectedExecutor || selectedExecutor.models.length === 0} onChange={event => { setRecommended(false); setRoles(current => current.map(role => role.role_id === option.role_id ? changeService(role, selectedExecutor, event.target.value) : role)); }}><option value="">{services.length ? '请选择服务' : '由执行器自身配置'}</option>{services.map(service => <option key={service.id} value={service.id}>{service.label || service.id}</option>)}</select></label>
-            <label><span>模型 *</span><select aria-label={`${option.label || option.role_id}模型`} value={value.model} disabled={!enabled || !selectedExecutor || selectedExecutor.models.length === 0 || !value.service_id} onChange={event => { setRecommended(false); setRoles(current => current.map(role => role.role_id === option.role_id ? { ...role, model: event.target.value } : role)); }}><option value="">{models.length ? '请选择模型' : '由执行器自身配置'}</option>{models.map(model => <option key={model.alias} value={model.alias}>{model.label || model.alias}</option>)}</select></label>
+            <label><span>服务 *</span><select aria-label={`${option.label || option.role_id}服务`} value={value.service_id} disabled={!enabled || !selectedExecutor || selectedExecutor.models.length === 0 || value.executor === 'personal.codex'} onChange={event => { setRecommended(false); setRoles(current => current.map(role => role.role_id === option.role_id ? changeService(role, selectedExecutor, event.target.value) : role)); }}><option value="">{value.executor === 'personal.codex' ? 'Codex 当前账号' : services.length ? '请选择服务' : '由执行器自身配置'}</option>{services.filter(service => service.id).map(service => <option key={service.id} value={service.id}>{service.label || service.id}</option>)}</select></label>
+            <label><span>模型 *</span><select aria-label={`${option.label || option.role_id}模型`} value={value.model} disabled={!enabled || !selectedExecutor || selectedExecutor.models.length === 0 || (!value.service_id && value.executor !== 'personal.codex')} onChange={event => { setRecommended(false); setRoles(current => current.map(role => role.role_id === option.role_id ? { ...role, model: event.target.value } : role)); }}><option value="">{value.executor === 'personal.codex' ? '使用客户端默认模型' : models.length ? '请选择模型' : '由执行器自身配置'}</option>{value.model && !models.some(model => model.alias === value.model) ? <option value={value.model} disabled>已固定：{value.model}</option> : null}{models.map(model => <option key={model.alias} value={model.alias}>{model.label || model.alias}</option>)}</select></label>
           </article>;
-        })}</div> : <div className="collaboration-task-loading"><BusyIndicator size={16} />正在读取职责目录</div>}
+        })}</div> : reloading ? <div className="collaboration-task-loading"><BusyIndicator size={16} />正在读取职责目录</div> : <p role="status">指派目录尚未读取，可重新加载。</p>}
         {mission.proposed_tasks.length ? <div className="collaboration-task-role-map"><strong>任务与职责映射 *</strong>{mission.proposed_tasks.map(task => <label key={task.id}><span>{task.title}</span><select aria-label={`${task.title}承担专家`} value={taskRoles[task.id] || ''} onChange={event => { setRecommended(false); setTaskRoles(current => ({ ...current, [task.id]: event.target.value })); }}><option value="">请选择承担专家</option>{taskRoles[task.id] && !roles.some(role => role.role_id === taskRoles[task.id]) ? <option value={taskRoles[task.id]} disabled>原职责未启用，请重新选择</option> : null}{roles.map(role => <option key={role.role_id} value={role.role_id}>{role.label || role.role_id}</option>)}</select></label>)}</div> : null}
         {missingTaskRole ? <p className="error" role="status">请为每项计划任务选择已启用且有指派的职责。</p> : null}
-        <footer className="collaboration-assignment-actions"><small>推荐按钮仅填入配置，不会启动；专家版本与摘要随指派固定。</small><button type="button" className="btn" disabled={!options || busy} onClick={useRecommended}>使用推荐服务与模型</button><button type="button" className="btn btn-primary" disabled={!options || busy || roles.length === 0 || problems.length > 0 || missingTaskRole} onClick={() => void submit()}>{busy ? <BusyIndicator size={14} /> : <ShieldCheck size={14} />}{busy ? '应用中' : '应用角色指派'}</button></footer>
+        <footer className="collaboration-assignment-actions"><small>推荐按钮仅填入配置，不会启动；专家版本与摘要随指派固定。</small><button type="button" className="btn" disabled={busy || reloading} onClick={() => setCatalogRevision(value => value + 1)}>重新加载目录</button><button type="button" className="btn" disabled={!options || busy || reloading} onClick={useRecommended}>使用推荐服务与模型</button><button type="button" className="btn btn-primary" disabled={!options || busy || reloading || roles.length === 0 || problems.length > 0 || missingTaskRole} onClick={() => void submit()}>{busy ? <BusyIndicator size={14} /> : <ShieldCheck size={14} />}{busy ? '应用中' : '应用角色指派'}</button></footer>
       </section>
     </CollaborationDialog>
   );

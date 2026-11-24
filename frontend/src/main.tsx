@@ -16,6 +16,7 @@ import type { AiConnectionsTab } from './pages/aiConnectionsTabs';
 import { clientLabel } from './utils/clientLabels';
 import { BuiltinAiPage } from './pages/BuiltinAiPage';
 const DashboardPage = lazyNamed(() => import('./pages/DashboardPage'), 'DashboardPage');
+const HelpCenterPage = lazyNamed(() => import('./pages/HelpCenterPage'), 'HelpCenterPage');
 import { PluginsPage, userInstalledPlugins } from './pages/PluginsPage';
 import { SkillsWorkspacePage, installedSkills, skillClientDescriptors, targetForSkillClient } from './pages/SkillsWorkspacePage';
 const InstalledPage = lazyNamed(() => import('./pages/InstalledPage'), 'InstalledPage');
@@ -35,7 +36,7 @@ import type { WorkbenchConnectionDraft } from './components/WorkbenchConnections
 const TaskCenterPage = lazyNamed(() => import('./pages/TaskCenterPage'), 'TaskCenterPage');
 const WorkflowsPage = lazyNamed(() => import('./pages/WorkflowsPage'), 'WorkflowsPage');
 const SchedulesPage = lazyNamed(() => import('./pages/SchedulesPage'), 'SchedulesPage');
-import { agentApi, type AIServiceListResult, type AIServiceTemplateListResult, type AcpRuntimeProfileSnapshot, type AgentStatus, type AgentUpdateStatus, type AiUsageRange, type ApprovalFact, type ApprovalItem, type ApprovalSettings, type BuiltinAIToolContextSummary, type BuiltinAiWorkspaceTarget, type CapabilityItem, type ClientCapabilityMatrix, type CodexSkillStatusResponse, type CreateExtensionProjectInput, type DashboardAuthorizationProgress, type DashboardIdentityStatus, type ExpertCatalogItem, type ExpertSummary, type ExtensionActivationReceipt, type ExtensionCollaborationInvitation, type ExtensionProject, type ExtensionProjectKind, type ExtensionProjectSourceInput, type ExtensionRemoteProject, type ExtensionSourceAcquisition, type ExtensionSourceConfig, type ExtensionSourceSettings, type ExtensionSourceSnapshot, type ExtensionWorkspaceEntry, type ExtensionWorkspaceSettings, type InferenceGatewayStatus, type GatewayProfile, type GatewayProfileInput, type InstructionPackCatalogItem, type InstructionPackDraft, type LocalUsageOverview, type McpConnectionTestResult, type McpTargetDescriptor, type ProjectionSyncStatus, type SkillCatalogResponse, type OrganizationSkillCatalogItem, type AuthoringPluginDraft, type AuthoringSkillDraft, type AuthoringWorkflowDraft, type PluginSubmissionStatus, type SkillSubmissionStatus, type LogItem, type LoginState, type PluginQuickAccessView, type PluginRegistry, type RemoteClientOverview, type RemoteExecutionSettings, type SkillSyncSettings, type SkillWorkspaceStatus, type SvnConnection, type SvnConnectionInput, type WorkbenchConnection, type WorkbenchConnectionsSnapshot, type WorkbenchProbe, type WorkflowCenterSnapshot, type WorkflowRunSnapshot, type WorkflowRunVerification } from './services/agentApi';
+import { agentApi, type AIServiceListResult, type AIServiceTemplateListResult, type AcpRuntimeProfileSnapshot, type AgentStatus, type AgentUpdateStatus, type AiUsageRange, type ApprovalFact, type ApprovalItem, type ApprovalSettings, type BuiltinAiWorkspaceTarget, type CapabilityItem, type ClientCapabilityMatrix, type CodexSkillStatusResponse, type CreateExtensionProjectInput, type DashboardAuthorizationProgress, type DashboardIdentityStatus, type ExpertCatalogItem, type ExpertSummary, type ExtensionActivationReceipt, type ExtensionCollaborationInvitation, type ExtensionProject, type ExtensionProjectKind, type ExtensionProjectSourceInput, type ExtensionRemoteProject, type ExtensionSourceAcquisition, type ExtensionSourceConfig, type ExtensionSourceSettings, type ExtensionSourceSnapshot, type ExtensionWorkspaceEntry, type ExtensionWorkspaceSettings, type InferenceGatewayStatus, type GatewayProfile, type GatewayProfileInput, type InstructionPackCatalogItem, type InstructionPackDraft, type LocalUsageOverview, type McpConnectionTestResult, type McpTargetDescriptor, type ProjectionSyncStatus, type SkillCatalogResponse, type OrganizationSkillCatalogItem, type AuthoringPluginDraft, type AuthoringSkillDraft, type AuthoringWorkflowDraft, type PluginSubmissionStatus, type SkillSubmissionStatus, type LogItem, type LoginState, type PluginQuickAccessView, type PluginRegistry, type RemoteClientOverview, type RemoteExecutionSettings, type SkillSyncSettings, type SkillWorkspaceStatus, type SvnConnection, type SvnConnectionInput, type WorkbenchConnection, type WorkbenchConnectionsSnapshot, type WorkbenchProbe, type WorkflowCenterSnapshot, type WorkflowRunSnapshot, type WorkflowRunVerification } from './services/agentApi';
 
 import { hydrateWorkflowOptionSources } from './pages/workflowOptionSources';
 import { useMissionCatalog } from './pages/useMissionCatalog';
@@ -195,6 +196,7 @@ function AgentApp() {
   // 破坏性操作统一走站内确认弹窗，不再用 WebView 自带的 window.confirm。
   const confirm = useConfirm();
   const [page, setPage] = useState<PageKey>(initialPage);
+  const [helpSource, setHelpSource] = useState('');
   const [installedKind, setInstalledKind] = useState<InstalledKind>(initialInstalledKind);
   const [settingsSection, setSettingsSection] = useState<SettingsSection>(settingsWindow?.section || (legacyLogsLanding() ? 'diagnostics' : 'general'));
   const [settingsTab, setSettingsTab] = useState<SettingsTab | null>(settingsWindow?.tab ?? (legacyLogsLanding() ? 'logs' : null));
@@ -211,7 +213,6 @@ function AgentApp() {
   const [workbenchConnectionsError, setWorkbenchConnectionsError] = useState('');
   // 一次只允许一个连接类操作：切换/登记/移除都会动到同一份本机身份文件。
   const [workbenchBusyId, setWorkbenchBusyId] = useState('');
-  const [builtinAiToolContext, setBuiltinAiToolContext] = useState<BuiltinAIToolContextSummary | null>(null);
   // 首屏可能直接落在 HiMind AI 上，激活标记必须跟着初始页走，否则内容区是空的。
   const [builtinAiActivated, setBuiltinAiActivated] = useState(page === 'builtin-ai');
   const [builtinAiWorkspaceRequest, setBuiltinAiWorkspaceRequest] = useState<{ target: BuiltinAiWorkspaceTarget; revision: number }>({ target: null, revision: 0 });
@@ -222,7 +223,6 @@ function AgentApp() {
   const mcp = useMcpManager({
     active: page === 'extensions' || page === 'installed',
     withCatalog: page === 'extensions',
-    onChanged: invalidateBuiltinAiToolContext,
   });
   // 「浏览 MCP 工具」是一次性跳转请求：市场消费掉之后清零，否则每次进市场都会再切一次页签。
   const [openMcpRequest, setOpenMcpRequest] = useState(0);
@@ -587,15 +587,6 @@ function AgentApp() {
       setAcpRuntimeProfiles(await agentApi.acpRuntimeProfiles());
     });
   }
-  async function refreshBuiltinAiToolContext() {
-    return singleFlight('builtin-ai-tool-context', async () => {
-      try {
-        setBuiltinAiToolContext(await agentApi.builtinAiToolContextSummary());
-      } catch {
-        setBuiltinAiToolContext(null);
-      }
-    });
-  }
   async function refreshApprovals() {
     return singleFlight('approvals', async () => {
       const [pending, history] = await Promise.all([agentApi.approvals(), agentApi.approvalHistory()]);
@@ -636,7 +627,7 @@ function AgentApp() {
         if (remoteExecutionResult.status === 'fulfilled') setRemoteExecutionSettings(remoteExecutionResult.value);
         else {
           if (independent) {
-            setRemoteExecutionSettings({ enabled: false, access_mode: 'exhibit_linked', default_provider: 'himind.builtin' });
+            setRemoteExecutionSettings({ enabled: false, access_mode: 'exhibit_linked', default_provider: 'personal.codex' });
           } else {
             setRemoteExecutionSettings(null);
             errors.push(formatError(remoteExecutionResult.reason, '远程任务设置读取失败'));
@@ -1307,7 +1298,7 @@ function AgentApp() {
     const operation = page === 'dashboard'
       ? Promise.all([refreshDashboardIdentity(), refreshMcpTargets(), refreshRemoteExecutionSettings(), refreshProjectionSyncStatus(), refreshLocalUsage()])
       : page === 'ai'
-        ? Promise.all([refreshDashboardIdentity(), refreshMcpTargets(), refreshAIServices(), refreshGatewayProfiles(), refreshAcpRuntimeProfiles(), refreshBuiltinAiToolContext(), refreshInferenceGateway()])
+        ? Promise.all([refreshDashboardIdentity(), refreshMcpTargets(), refreshAIServices(), refreshGatewayProfiles(), refreshAcpRuntimeProfiles(), refreshInferenceGateway()])
         : page === 'inbox'
           ? Promise.all([refreshApprovals(), refreshWorkflowCenter()])
         : page === 'approvals'
@@ -1344,7 +1335,7 @@ function AgentApp() {
       if (page === 'settings' && settingsTab === 'logs') tasks.push(refreshLogs());
       if (page === 'dashboard' || page === 'ai') tasks.push(refreshDashboardIdentity(), refreshMcpTargets(), refreshRemoteExecutionSettings());
       if (page === 'dashboard') tasks.push(refreshLocalUsage({ force: true }));
-      if (page === 'ai') tasks.push(refreshAIServices(), refreshGatewayProfiles(), refreshAIServiceTemplates(), refreshAcpRuntimeProfiles(), refreshBuiltinAiToolContext());
+      if (page === 'ai') tasks.push(refreshAIServices(), refreshGatewayProfiles(), refreshAIServiceTemplates(), refreshAcpRuntimeProfiles());
       if (page === 'ai') tasks.push(refreshInferenceGateway());
       if (page === 'installed') tasks.push(refreshPlugins(), refreshSkills(), refreshExtensionDesiredState());
       if (page === 'extensions') tasks.push(refreshExtensionSurfaces(), refreshExtensionDesiredState());
@@ -1565,15 +1556,6 @@ function AgentApp() {
     notify('success', `已移除工作区：${workspaceLabel(root)}`);
   }
 
-  async function invalidateBuiltinAiToolContext() {
-    try {
-      await agentApi.reloadBuiltinAiToolContext();
-    } catch (error) {
-      console.error('HiMind AI 工具上下文刷新失败', error);
-    }
-    setBuiltinAiWorkspaceRequest(current => ({ ...current, revision: current.revision + 1 }));
-  }
-
   async function openExtensionWorkspaceAi(root: string) {
     const target = root.trim();
     if (!target) {
@@ -1687,7 +1669,6 @@ function AgentApp() {
         refreshPlugins(),
         refreshSkills(),
         refreshWorkflowCenter(false, true),
-        refreshBuiltinAiToolContext(),
       ]);
     }
   }
@@ -1738,7 +1719,6 @@ function AgentApp() {
       refreshPlugins(),
       refreshSkills(),
       refreshWorkflowCenter(false, true),
-      refreshBuiltinAiToolContext(),
     ]);
   }
 
@@ -2101,25 +2081,13 @@ function AgentApp() {
     setLoginModalOpen(true);
   }
 
-  // Keep the embedded AI page mounted while navigating elsewhere. Destroying
-  // the iframe on every navigation loses the runtime's browser state and
-  // forces a full session reload when the user comes back.
+  // The unified conversation page keeps project selection; drafts and reading
+  // positions are restored per session when returning from another page.
   const builtinAiContent = <BuiltinAiPage
-      independentMode={!dashboardEnabled()}
-      identity={dashboardIdentity}
-      authorization={dashboardAuthorization}
-      authorizationBusy={aiOperation === 'identity'}
-      onStartAuthorization={startDashboardAuthorization}
-      onCancelAuthorization={cancelDashboardAuthorization}
-      onOpenAuthorization={() => run(agentApi.openDashboardAuthorizationPage)}
-      onOpenSettings={() => openSettingsWindow('settings')}
-      onOpenAiConnections={() => openSettingsWindow('ai', undefined, undefined, 'services')}
-      onOpenCapabilities={() => openInstalled('skill')}
-      onOpenMcpTools={openMcpTools}
-      onToolContextChanged={() => { void refreshBuiltinAiToolContext(); void invalidateBuiltinAiToolContext(); }}
-      skillCount={builtinAiToolContext?.skills ?? null}
+      active={page === 'builtin-ai'}
       workspaceTarget={builtinAiWorkspaceRequest.target}
       workspaceRequestRevision={builtinAiWorkspaceRequest.revision}
+      onOpenHelp={() => navigate('help')}
     />;
 
   const workflowUserTodos = (workflowCenter?.runs || []).filter(workflowNeedsUser);
@@ -2169,6 +2137,7 @@ function AgentApp() {
       setMissionTarget(current => ({ missionId: '', revision: current.revision + 1 }));
     }
     if (typeof target !== 'string' && target.kind) setInstalledKind(target.kind);
+    if (nextPage === 'help') setHelpSource(typeof target === 'string' ? '' : target.helpSource || '');
     // 从侧栏/「查看」菜单进入 AI 对话时必须同时点亮激活标记：页面内容由
     // builtinAiActivated 门控，只有 openBuiltinAi() 系列入口会设置它。
     // 漏掉这一步，当应用上次停在别的页面（标记初值为 false）时，从菜单进来
@@ -2200,6 +2169,12 @@ function AgentApp() {
   }
   const content = (() => {
     if (page === 'builtin-ai') return null;
+    if (page === 'help') return <HelpCenterPage source={helpSource} onClearSource={() => setHelpSource('')}
+      onOpenConversation={(projectId, name, path) => {
+        setBuiltinAiWorkspaceRequest(current => ({ target: { kind: 'project', projectId, name, path }, revision: current.revision + 1 }));
+        setBuiltinAiActivated(true);
+        setPage('builtin-ai');
+      }} />;
     if (page === 'dashboard') return <DashboardPage
       status={status}
       projectionSyncStatus={projectionSyncStatus}
@@ -2426,11 +2401,11 @@ function AgentApp() {
       onInstallUnit={installExtensionUnit}
       onOpenKind={(kind) => openInstalled(kind === 'plugin' ? 'plugin' : kind === 'skill' ? 'skill' : kind === 'expert' ? 'expert' : 'workflow')}
       onPlanPlugin={agentApi.planPluginInstall}
-      onInstallPlugin={async (pluginId, version, source, artifactId, sha256) => { try { await agentApi.installPlugin(pluginId, version, source, artifactId, sha256); await refreshExtensionSurfaces(); await invalidateBuiltinAiToolContext(); notify('success', `已安装插件${version ? ` v${version}` : ''}`); } catch (error) { notify('error', formatError(error, '安装插件失败')); } }}
+      onInstallPlugin={async (pluginId, version, source, artifactId, sha256) => { try { await agentApi.installPlugin(pluginId, version, source, artifactId, sha256); await refreshExtensionSurfaces(); notify('success', `已安装插件${version ? ` v${version}` : ''}`); } catch (error) { notify('error', formatError(error, '安装插件失败')); } }}
       onPlanSkill={agentApi.planOrganizationSkillInstall}
       installTargets={installTargets}
       onPickSkillLocation={agentApi.pickSkillLocation}
-      onInstallSkill={async (skillId, version, optionalPluginIds, source, artifactId, sha256, clients, location) => { try { const result = await agentApi.installOrganizationSkill(skillId, version, optionalPluginIds, source, artifactId, sha256, clients, location); await refreshExtensionSurfaces(); await invalidateBuiltinAiToolContext(); notify('success', `已安装 ${result.record.manifest.name} v${result.record.manifest.version}`); } catch (error) { notify('error', formatError(error, '安装技能失败')); } }}
+      onInstallSkill={async (skillId, version, optionalPluginIds, source, artifactId, sha256, clients, location) => { try { const result = await agentApi.installOrganizationSkill(skillId, version, optionalPluginIds, source, artifactId, sha256, clients, location); await refreshExtensionSurfaces(); notify('success', `已安装 ${result.record.manifest.name} v${result.record.manifest.version}`); } catch (error) { notify('error', formatError(error, '安装技能失败')); } }}
       onLoadPluginVersions={agentApi.pluginVersions}
       onLoadSkillVersions={agentApi.skillVersions}
       onLoadWorkflowVersions={agentApi.workflowVersions}
@@ -2443,7 +2418,7 @@ function AgentApp() {
           notify('error', formatError(error, '导入项目规则失败'));
         }
       }}
-      onBatchUpdateFinished={async () => { await refreshExtensionSurfaces(); await refreshExtensionDesiredState(); await invalidateBuiltinAiToolContext(); }}
+      onBatchUpdateFinished={async () => { await refreshExtensionSurfaces(); await refreshExtensionDesiredState(); }}
     />;
     if (page === 'workflows') return <WorkflowsPage
       snapshot={workflowCenter}
@@ -2487,6 +2462,12 @@ function AgentApp() {
       skills={(skillCatalog?.items || []).map(item => ({ id: item.record.manifest.id, name: item.record.manifest.name, version: item.record.manifest.version }))}
       onRefreshWorkflows={() => { void refreshWorkflowCenter(); }}
       onLoadSchedules={agentApi.schedules}
+      onLoadWorkspaceRegistry={agentApi.workspaceRegistry}
+      onLoadMissionHistory={agentApi.missionScheduleHistory}
+      onTriggerMission={agentApi.triggerMissionSchedule}
+      onOpenMission={(missionId) => navigate({ page: 'tasks', missionId })}
+      onOpenWorkspaces={() => navigate({ page: 'workspaces' })}
+      onOpenApprovals={() => navigate('approvals')}
       // 计划页要拿到保存后的句柄（名称留空时后端按目标生成），并且要能就地显示失败原因，
       // 所以这里不用 run() 兜住异常，而是抛回去给表单。
       onSaveSchedule={async input => {
@@ -2555,17 +2536,18 @@ function AgentApp() {
       desired={extensionDesiredState}
       onLoadVersions={agentApi.pluginVersions}
       onPlanInstall={agentApi.planPluginInstall}
-      onImportLocal={() => run(async () => { const registry = await agentApi.importLocalPlugin(); setPluginRegistry(registry); await invalidateBuiltinAiToolContext(); }, '本地插件已导入', '导入本地插件失败')}
-      onImportGithub={async (sourceUrl) => { const registry = await agentApi.importGithubPlugin(sourceUrl); setPluginRegistry(registry); await invalidateBuiltinAiToolContext(); notify('success', 'GitHub 插件已导入'); }}
-      onInstall={(pluginId, version) => run(async () => { await agentApi.installPlugin(pluginId, version); await refreshPlugins(); await invalidateBuiltinAiToolContext(); }, `已安装插件${version ? ` v${version}` : ''}`, '安装插件失败')}
-      onUninstall={(pluginId) => run(async () => { await agentApi.uninstallPlugin(pluginId); await refreshPlugins(); await invalidateBuiltinAiToolContext(); }, '插件已卸载', '卸载插件失败')}
-      onRollback={(pluginId) => run(async () => { await agentApi.rollbackPlugin(pluginId); await refreshPlugins(); await invalidateBuiltinAiToolContext(); }, '插件已回滚', '插件回滚失败')}
-      onRepair={(pluginId) => run(async () => { await agentApi.repairPlugin(pluginId); await refreshPlugins(); await invalidateBuiltinAiToolContext(); }, '插件已修复，正在重试', '修复插件失败')}
-      onSetEnabled={(pluginId, enabled) => run(async () => { await agentApi.setPluginEnabled(pluginId, enabled); await refreshPlugins(); await invalidateBuiltinAiToolContext(); }, enabled ? '插件已启用' : '插件已停用', '更新插件状态失败')}
+      onImportLocal={() => run(async () => { const registry = await agentApi.importLocalPlugin(); setPluginRegistry(registry); }, '本地插件已导入', '导入本地插件失败')}
+      onImportGithub={async (sourceUrl) => { const registry = await agentApi.importGithubPlugin(sourceUrl); setPluginRegistry(registry); notify('success', 'GitHub 插件已导入'); }}
+      onInstall={(pluginId, version) => run(async () => { await agentApi.installPlugin(pluginId, version); await refreshPlugins(); }, `已安装插件${version ? ` v${version}` : ''}`, '安装插件失败')}
+      onUninstall={(pluginId) => run(async () => { await agentApi.uninstallPlugin(pluginId); await refreshPlugins(); }, '插件已卸载', '卸载插件失败')}
+      onRollback={(pluginId) => run(async () => { await agentApi.rollbackPlugin(pluginId); await refreshPlugins(); }, '插件已回滚', '插件回滚失败')}
+      onRepair={(pluginId) => run(async () => { await agentApi.repairPlugin(pluginId); await refreshPlugins(); }, '插件已修复，正在重试', '修复插件失败')}
+      onSetEnabled={(pluginId, enabled) => run(async () => { await agentApi.setPluginEnabled(pluginId, enabled); await refreshPlugins(); }, enabled ? '插件已启用' : '插件已停用', '更新插件状态失败')}
+      onOpenHelp={(pluginId) => navigate({ page: 'help', helpSource: pluginId })}
       onOpenView={(pluginId, viewId) => run(() => agentApi.openPluginView(pluginId, viewId), '插件窗口已打开', '打开插件窗口失败')}
       onCreateShortcut={(pluginId, viewId, title) => run(() => agentApi.createPluginViewShortcut(pluginId, viewId, title), '桌面快捷方式已创建', '创建桌面快捷方式失败')}
       onOpenExtensions={() => setPage('extensions')}
-      onBatchUpdateFinished={async () => { await Promise.all([refreshPlugins(), refreshSkills(), refreshExtensionDesiredState()]); await invalidateBuiltinAiToolContext(); }}
+      onBatchUpdateFinished={async () => { await Promise.all([refreshPlugins(), refreshSkills(), refreshExtensionDesiredState()]); }}
     />
       : installedKind === 'skill' ? <SkillsWorkspacePage
       catalog={skillCatalog}
@@ -2583,7 +2565,6 @@ function AgentApp() {
       onSyncAll={() => runSkillOperation('sync-all', async () => {
         const result = await agentApi.syncCodexSkills();
         await refreshSkills();
-        await invalidateBuiltinAiToolContext();
         const blocked = result.clients
           ? Object.values(result.clients).reduce((count, client) => count + client.blocked.length, 0)
           : result.blocked.length;
@@ -2593,13 +2574,11 @@ function AgentApp() {
       onSyncSkill={(skillId) => runSkillOperation(`sync:${skillId}`, async () => {
         const result = await agentApi.syncCodexSkill(skillId);
         await refreshSkills();
-        await invalidateBuiltinAiToolContext();
         return result.rendered.state === 'skipped' ? '技能已同步' : '技能同步完成';
       }, '同步技能失败')}
       onUpdateWorkspace={(skillId) => runSkillOperation(`workspace-update:${skillId}`, async () => {
         const result = await agentApi.updateSkillWorkspace(skillId);
         await refreshSkills();
-        await invalidateBuiltinAiToolContext();
         return result.rendered?.state === 'skipped' ? '当前项目已是最新版本' : '当前项目技能已更新';
       }, '更新当前项目技能失败')}
       onInstallToLocation={(skillId) => runSkillOperation(`install-location:${skillId}`, async () => {
@@ -2613,7 +2592,6 @@ function AgentApp() {
         }
         await agentApi.deploySkillToLocation(skillId, location);
         await refreshSkills();
-        await invalidateBuiltinAiToolContext();
         return `已安装到 ${location}`;
       }, '安装到位置失败')}
       onUpdateLocation={(skillId, location) => runSkillOperation(`update-location:${skillId}`, async () => {
@@ -2640,13 +2618,11 @@ function AgentApp() {
       onSetWorkspaceEnabled={(skillId, enabled) => runSkillOperation(`workspace-enabled:${skillId}`, async () => {
         await agentApi.setSkillWorkspaceEnabled(skillId, enabled);
         await refreshSkills();
-        await invalidateBuiltinAiToolContext();
         return enabled ? '当前项目技能已启用' : '当前项目技能已停用';
       }, '更新当前项目技能状态失败')}
       onSyncSkillClient={(skillId, clientId) => runSkillOperation(`register:${clientId}:${skillId}`, async () => {
         const result = await agentApi.syncSkillClient(skillId, clientId);
         await refreshSkills();
-        await invalidateBuiltinAiToolContext();
         return result.rendered?.state === 'skipped' ? '技能已是最新版本' : '技能已同步';
       }, '同步技能失败')}
       onPlanMarketplace={agentApi.planOrganizationSkillInstall}
@@ -2657,38 +2633,33 @@ function AgentApp() {
       onInstallMarketplace={(skillId, version, optionalPluginIds, clients, location) => runSkillOperation(`market:${skillId}`, async () => {
         const result = await agentApi.installOrganizationSkill(skillId, version, optionalPluginIds, undefined, undefined, undefined, clients, location || undefined);
         await refreshSkills();
-        await invalidateBuiltinAiToolContext();
         return `已安装 ${result.record.manifest.name} v${result.record.manifest.version}`;
       }, '安装技能失败')}
       onRepair={(skillId) => runSkillOperation(`repair:${skillId}`, async () => {
         const result = await agentApi.repairCodexSkill(skillId, true);
         await refreshSkills();
-        await invalidateBuiltinAiToolContext();
         return result.backup_root ? '技能已修复，原修改已保留为备份' : '技能已重新安装';
       }, '修复技能失败')}
       onUnregisterClient={(skillId, clientId) => runSkillOperation(`unregister:${clientId}:${skillId}`, async () => {
         const result = await agentApi.unregisterSkillClient(skillId, clientId);
         await refreshSkills();
-        await invalidateBuiltinAiToolContext();
         return result.removed.removed ? `已停止同步到 ${result.client_name || clientId}` : `${result.client_name || clientId} 当前未同步`;
       }, '停止同步失败')}
       onUnregisterClients={(skillId) => runSkillOperation(`unregister-all:${skillId}`, async () => {
         const result = await agentApi.unregisterSkillClients(skillId);
         await refreshSkills();
-        await invalidateBuiltinAiToolContext();
         const failures = Object.keys(result.failures || {}).length;
         return failures ? `已停止 ${result.removed_count} 个同步，${failures} 个需处理` : `已停止 ${result.removed_count} 个同步`;
       }, '停止同步失败')}
       onUninstall={(skillId) => runSkillOperation(`uninstall:${skillId}`, async () => {
         const result = await agentApi.uninstallCodexSkill(skillId);
         await refreshSkills();
-        await invalidateBuiltinAiToolContext();
         if (result.target_kind === 'workspace') return result.removed.removed ? `已从当前项目移除 ${result.removed.skill_id}` : `${result.removed.skill_id} 不在当前项目中`;
         return result.removed.removed ? `已卸载 ${result.removed.skill_id}` : `未卸载 ${result.removed.skill_id}`;
       }, '卸载技能失败')}
       onOpenDirectory={(path) => run(() => agentApi.openFolder(path), '目录已打开', '打开目录失败')}
-       onImportLocal={() => run(async () => { const result = await agentApi.importLocalSkill(); await refreshSkills(); await invalidateBuiltinAiToolContext(); return result.record; }, skillWorkspace.valid ? '本地技能已导入到当前项目' : '本地技能已导入', '导入本地技能失败')}
-      onImportGithub={async (sourceUrl) => { await agentApi.importGithubSkill(sourceUrl); await refreshSkills(); await invalidateBuiltinAiToolContext(); notify('success', skillWorkspace.valid ? 'GitHub 技能已导入到当前项目' : 'GitHub 技能已导入'); }}
+       onImportLocal={() => run(async () => { const result = await agentApi.importLocalSkill(); await refreshSkills(); return result.record; }, skillWorkspace.valid ? '本地技能已导入到当前项目' : '本地技能已导入', '导入本地技能失败')}
+      onImportGithub={async (sourceUrl) => { await agentApi.importGithubSkill(sourceUrl); await refreshSkills(); notify('success', skillWorkspace.valid ? 'GitHub 技能已导入到当前项目' : 'GitHub 技能已导入'); }}
      onOpenExtensions={() => setPage('extensions')}
       />
       : installedKind === 'workflow' ? <WorkflowsPage
@@ -2731,7 +2702,7 @@ function AgentApp() {
         // 这些工具是 HiMind AI 在对话里调用的本机能力，和其他已安装能力的口吻保持一致。
         note="这些工具会在对话里提供给 HiMind AI 调用，停用后不再加载。"
       /></div>
-      : <ManagedCapabilitiesPanel assetKind="all" desired={extensionDesiredState} loading={extensionDesiredLoading} error={extensionDesiredError} registry={pluginRegistry} skillStatus={skillStatus} workflows={workflowCenter?.workflows || []} onRepairPlugin={(pluginId: string) => run(async () => { await agentApi.repairPlugin(pluginId); await refreshPlugins(); await invalidateBuiltinAiToolContext(); }, '插件已修复，正在重试', '修复插件失败')} />}
+      : <ManagedCapabilitiesPanel assetKind="all" desired={extensionDesiredState} loading={extensionDesiredLoading} error={extensionDesiredError} registry={pluginRegistry} skillStatus={skillStatus} workflows={workflowCenter?.workflows || []} onRepairPlugin={(pluginId: string) => run(async () => { await agentApi.repairPlugin(pluginId); await refreshPlugins(); }, '插件已修复，正在重试', '修复插件失败')} />}
     </InstalledPage>;
     if (page === 'development') return <ExtensionDevelopmentPage
       dashboardEnabled={dashboardEnabled()}
@@ -2807,7 +2778,6 @@ function AgentApp() {
             refreshPlugins(),
             refreshSkills(),
             refreshWorkflowCenter(false, true),
-            refreshBuiltinAiToolContext(),
           ]);
           if (failures.length) {
             notify('error', `构建完成：${succeeded.size}/${projects.length} 成功，${failures.length} 项失败，${skipped.length} 项跳过`);

@@ -1,0 +1,26 @@
+// Isolated component regression; production acceptance uses the real Agent.
+import { createRoot } from 'react-dom/client';
+import { useState } from 'react';
+import '../../styles.css';
+import { Shell } from '../../src/components/Shell';
+import type { PageKey } from '../../src/types';
+
+function Fixture() {
+  const [page, setPage] = useState<PageKey>('workspaces');
+  const [count, setCount] = useState(0);
+  const [dashboardTask, setDashboardTask] = useState(false);
+  return <Shell currentPage={page} approvalCount={0} workflowApprovalCount={0} identity={null}
+    dashboardEnabled={false} agentVersion="fixture" updateBusy={false}
+    currentTask={dashboardTask ? { task_id: 'fixture', task_type: 'command', execution_id: 'fixture', status: 'running' } : null}
+    activeRunCount={count} activeRun={null} quickPluginViews={[]}
+    onNavigate={target => setPage(typeof target === 'string' ? target : target.page)}
+    onOpenPluginView={() => {}} onOpenSettings={() => {}} onOpenDashboard={() => {}} onOpenBuiltinAi={() => {}}
+    onCheckUpdate={() => {}} onOpenAgentDirectory={() => {}} onQuit={() => {}}>
+    <h1>{page}</h1>
+    <button onClick={() => setCount(1)}>启动一项</button>
+    <button onClick={() => setCount(12)}>启动多项</button>
+    <button onClick={() => { setCount(0); setDashboardTask(false); }}>结束任务</button>
+    <button onClick={() => setDashboardTask(true)}>工作台任务</button>
+  </Shell>;
+}
+createRoot(document.getElementById('root')!).render(<Fixture />);

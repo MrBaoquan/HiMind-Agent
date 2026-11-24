@@ -11,7 +11,7 @@ export type SettingsWindowPanel = 'settings' | 'ai';
 export type SettingsSection = 'accounts' | 'services' | 'automation' | 'approval' | 'general' | 'tooling' | 'diagnostics';
 
 /** 页内页签：一个条目里并列的几个板块，互相之间没有先后关系。 */
-export type SettingsTab = 'connectors' | 'remote-clients' | 'tools' | 'skills' | 'backup' | 'storage' | 'logs';
+export type SettingsTab = 'connectors' | 'remote-clients' | 'personal-im' | 'tools' | 'skills' | 'backup' | 'storage' | 'logs';
 
 /** Rail key: a settings section, or the standalone AI-connections surface. */
 export type SettingsRailKey = SettingsSection | 'ai';
@@ -39,7 +39,7 @@ export const SETTINGS_RAIL_GROUPS: Array<{ label: string; items: SettingsRailIte
     items: [
       { key: 'accounts', label: '账号与凭据', description: '查看并管理本机需要的账号和凭据；缺失或待验证项目会优先显示。', keywords: ['himind', '内网', 'svn', 'git', 'github', '凭据', '登录', '授权'], icon: KeyRound, panel: 'settings' },
       { key: 'ai', label: 'AI 连接', description: AI_CONNECTIONS_DESCRIPTION, keywords: ['ai', 'mcp', '模型', '模型来源', '服务', '运行环境', '执行环境', '客户端', '注册', 'acp'], icon: Cable, panel: 'ai' },
-      { key: 'services', label: '本机服务', description: '管理本机工作流连接器与远程控制客户端。', keywords: ['连接器', '远程控制', '客户端', '本机服务', 'codex', 'copilot'], icon: PlugZap, panel: 'settings' },
+      { key: 'services', label: '本机服务', description: '管理工作流连接器、远程控制和个人消息。', keywords: ['连接器', '远程控制', '客户端', '本机服务', 'codex', 'copilot', '微信', '个人消息'], icon: PlugZap, panel: 'settings' },
     ],
   },
   {
@@ -66,6 +66,7 @@ const SETTINGS_SECTION_TABS: Partial<Record<SettingsSection, Array<{ key: Settin
   services: [
     { key: 'connectors', label: '工作流连接器' },
     { key: 'remote-clients', label: '远程控制' },
+    { key: 'personal-im', label: '个人消息' },
   ],
   tooling: [
     { key: 'tools', label: '开发工具' },
@@ -94,7 +95,7 @@ const LEGACY_SETTINGS_SECTIONS: Record<string, { section: SettingsSection; tab?:
 
 export const SETTINGS_SECTIONS: SettingsSection[] = ['accounts', 'services', 'automation', 'approval', 'general', 'tooling', 'diagnostics'];
 
-export const SETTINGS_TABS: SettingsTab[] = ['connectors', 'remote-clients', 'tools', 'skills', 'backup', 'storage', 'logs'];
+export const SETTINGS_TABS: SettingsTab[] = ['connectors', 'remote-clients', 'personal-im', 'tools', 'skills', 'backup', 'storage', 'logs'];
 
 export function isSettingsSection(value: string): value is SettingsSection {
   return (SETTINGS_SECTIONS as string[]).includes(value);

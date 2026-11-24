@@ -1,10 +1,6 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, type MouseEvent as ReactMouseEvent, type ReactNode, type RefObject } from 'react';
-import { Activity, AppWindow, Blocks, BookOpen, Cable, CalendarDays, CheckCircle2, ChevronDown, CircleAlert, CircleUserRound, Clapperboard, Clock3, Database, Download, ExternalLink, Eye, EyeOff, FileCode2, FileText, FolderOpen, Info, LayoutDashboard, LayoutGrid, LogOut, MessageCircle, Minus, MonitorPlay, Music, Package, PanelLeftClose, PanelLeftOpen, Puzzle, Radar, RefreshCw, Search, Settings, Sparkles, Square, Star, Terminal, Video, Workflow, Wrench, X, type LucideIcon } from 'lucide-react';
-// 形变吃的是图标数据，静态图标仍走 lucide-react 组件；两边的图标集版本必须一致，
-// 否则同一个图标在「形变端点」和「静态渲染」下长得不一样（由 check:icon-version 守住）。
-import { Activity as activityIconData, LoaderCircle as loaderCircleIconData } from 'lucide';
+import { Activity, AppWindow, Blocks, BookOpen, Cable, CalendarDays, CheckCircle2, ChevronDown, CircleAlert, CircleHelp, CircleUserRound, Clapperboard, Clock3, Database, Download, ExternalLink, Eye, EyeOff, FileCode2, FileText, FolderOpen, Info, LayoutDashboard, LayoutGrid, LogOut, MessageCircle, Minus, MonitorPlay, Music, Package, PanelLeftClose, PanelLeftOpen, Puzzle, Radar, RefreshCw, Search, Settings, Sparkles, Square, Star, Terminal, Video, Workflow, Wrench, X, type LucideIcon } from 'lucide-react';
 import { BusyIndicator } from './BusyIndicator';
-import { MorphIcon } from './MorphIcon';
 import { useModalFocus } from './useModalFocus';
 import type { NavigationTarget, PageKey } from '../types';
 import { pageLabel, visibleNavigationSections, type NavigationItem } from '../navigation';
@@ -434,23 +430,36 @@ function AppMenuBar({ currentPage, inboxCount, agentVersion, updateBusy, dashboa
           </button>
           {openMenu === 'help' ? (
             <div className="app-menu-dropdown" role="menu">
+              <button type="button" role="menuitem" onClick={() => runAction(() => onNavigate('help'))}><BookOpen size={16} /><span>使用帮助</span></button>
               <button type="button" role="menuitem" onClick={() => { setOpenMenu(null); setAboutOpen(true); }}><Info size={16} /><span>关于 HiMind</span></button>
             </div>
           ) : null}
         </div>
         <div className="app-menu-drag-space" aria-hidden="true" data-tauri-drag-region />
-        <button
-          type="button"
-          className={`app-status-chip${busyLabel ? ' running' : ''}${currentPage === 'tasks' ? ' active' : ''}`}
-          onClick={() => runAction(() => onNavigate('tasks'))}
-          title={statusTitle}
-          aria-label={busyLabel ? `${taskCenterLabel}，${busyLabel}` : taskCenterLabel}
-        >
-          <span className={`app-status-chip-icon${busyLabel ? ' is-live' : ''}`} aria-hidden="true">
-            <MorphIcon icon={busyLabel ? loaderCircleIconData : activityIconData} size={15} strokeWidth={1.9} />
-          </span>
-          {busyLabel ? <span>{busyLabel}</span> : null}
-        </button>
+        <div className="app-title-actions" aria-label="任务与帮助">
+          <button
+            type="button"
+            className={`app-status-chip${busyLabel ? ' running' : ''}${currentPage === 'tasks' ? ' active' : ''}`}
+            onClick={() => runAction(() => onNavigate('tasks'))}
+            title={statusTitle}
+            aria-label={busyLabel ? `${taskCenterLabel}，${busyLabel}` : taskCenterLabel}
+            aria-current={currentPage === 'tasks' ? 'page' : undefined}
+          >
+            <Activity size={16} strokeWidth={1.9} aria-hidden="true" />
+            {busyLabel ? <span className="app-status-chip-state"><BusyIndicator size={12} /><span>{busyLabel}</span></span> : null}
+          </button>
+          <span className="app-task-status-announcement" role="status" aria-atomic="true">{statusTitle}</span>
+          <button
+            type="button"
+            className={`app-help-button${currentPage === 'help' ? ' active' : ''}`}
+            onClick={() => runAction(() => onNavigate('help'))}
+            title="帮助中心 · 查看能做什么"
+            aria-label="帮助中心"
+            aria-current={currentPage === 'help' ? 'page' : undefined}
+          >
+            <CircleHelp size={16} strokeWidth={1.9} aria-hidden="true" />
+          </button>
+        </div>
         <div className="app-window-controls" aria-label="窗口控制">
           <button type="button" className="app-window-control" title="最小化" aria-label="最小化" onClick={() => { void invoke('window_minimize').catch(error => console.error('窗口最小化失败', error)); }}><Minus size={14} /></button>
           <button type="button" className="app-window-control" title="最大化或还原" aria-label="最大化或还原" onClick={() => { void invoke('window_toggle_maximize').catch(error => console.error('窗口最大化失败', error)); }}><Square size={11} /></button>

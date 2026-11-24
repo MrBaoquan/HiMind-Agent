@@ -2,6 +2,15 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::HashSet;
 
+mod channel_versions;
+pub(crate) use channel_versions::{
+    channel_projection_is_local, require_dashboard_v1_projection, ChannelOriginReference,
+    CHANNEL_INTERACTION_SCHEMA_VERSION, CHANNEL_LOCAL_RUN_SCHEMA_VERSION,
+    CHANNEL_RUN_PROJECTION_SCHEMA_VERSION,
+};
+#[cfg(test)]
+pub(crate) use channel_versions::{channel_test_projection, CHANNEL_ORIGIN_SCHEMA_VERSION};
+
 pub(crate) const INTERACTION_ENVELOPE_SCHEMA_VERSION: &str = "interaction_envelope.v1";
 pub(crate) const LOCAL_RUN_SCHEMA_VERSION: &str = "local_run.v1";
 pub(crate) const RUNTIME_EVENT_SCHEMA_VERSION: &str = "runtime_event.v1";
@@ -55,6 +64,8 @@ pub(crate) enum InteractionSource {
     Tauri,
     Local,
     Workflow,
+    /// Generic IM origin, valid only in the explicit v2 contracts.
+    Channel,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -106,12 +117,14 @@ pub(crate) struct InteractionEnvelope {
 }
 
 impl InteractionEnvelope {
+    pub(crate) fn decode_persisted(payload: &str) -> Result<Self, Box<dyn std::error::Error>> {
+        let interaction: Self = serde_json::from_str(payload)?;
+        interaction.validate().map_err(std::io::Error::other)?;
+        Ok(interaction)
+    }
+
     pub(crate) fn validate(&self) -> Result<(), String> {
-        require_schema_version(
-            "interaction envelope",
-            &self.schema_version,
-            INTERACTION_ENVELOPE_SCHEMA_VERSION,
-        )?;
+        channel_versions::validate_interaction(self)?;
         require_text("interaction_id", &self.interaction_id)?;
         require_text("correlation_id", &self.correlation_id)?;
         require_text("idempotency_key", &self.idempotency_key)?;
@@ -373,8 +386,14 @@ pub(crate) struct LocalRun {
 }
 
 impl LocalRun {
+    pub(crate) fn decode_persisted(payload: &str) -> Result<Self, Box<dyn std::error::Error>> {
+        let run: Self = serde_json::from_str(payload)?;
+        run.validate().map_err(std::io::Error::other)?;
+        Ok(run)
+    }
+
     pub(crate) fn validate(&self) -> Result<(), String> {
-        require_schema_version("local run", &self.schema_version, LOCAL_RUN_SCHEMA_VERSION)?;
+        channel_versions::validate_run_version(&self.schema_version, &self.source)?;
         require_text("run_id", &self.run_id)?;
         require_text("interaction_id", &self.interaction_id)?;
         require_text("created_at", &self.created_at)?;
@@ -530,11 +549,7 @@ pub(crate) struct RunProjection {
 
 impl RunProjection {
     pub(crate) fn validate(&self) -> Result<(), String> {
-        require_schema_version(
-            "run projection",
-            &self.schema_version,
-            RUN_PROJECTION_SCHEMA_VERSION,
-        )?;
+        channel_versions::validate_projection_version(self)?;
         require_text("projection_id", &self.projection_id)?;
         require_text("idempotency_key", &self.idempotency_key)?;
         require_text("sent_at", &self.sent_at)?;

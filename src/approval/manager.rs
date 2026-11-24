@@ -12,6 +12,10 @@ const MAX_PENDING_APPROVALS: usize = 256;
 const APPROVAL_FACT_POLL_INTERVAL: Duration = Duration::from_secs(1);
 pub(super) const MAX_APPROVAL_TEXT_BYTES: usize = 16 * 1024;
 
+#[cfg(test)]
+#[path = "bound_tests.rs"]
+mod bound_tests;
+
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct LogEntry {
     pub time: String,
@@ -35,6 +39,98 @@ pub struct ApprovalManager {
 }
 
 impl ApprovalManager {
+    /// Queue a purpose-bound manual review without holding a worker thread.
+    /// Profile/rule auto-approval is intentionally unavailable for a new grant.
+    pub(crate) fn begin_subject_approval(
+        &self,
+        subject: ApprovalSubject,
+        title: String,
+        description: String,
+    ) -> Result<ApprovalFact, String> {
+        use sha2::{Digest, Sha256};
+        validate_approval_subject(&subject)?;
+        if title.is_empty() || title.len() > 512 || description.len() > MAX_APPROVAL_TEXT_BYTES {
+            return Err("审批标题或合同说明长度不合法".into());
+        }
+        if self._instance_lock.is_none() {
+            return Err("审批进程身份未建立，不能申请定时授权".into());
+        }
+        let bytes = serde_json::to_vec(&subject).map_err(|error| error.to_string())?;
+        let id = format!("subject:{:x}", Sha256::digest(bytes));
+        let _lock = crate::store::atomic_file::lock(&self.facts_path)
+            .map_err(|error| format!("锁定审批事实失败: {error}"))?;
+        let mut facts = load_subject_facts(&self.facts_path)?;
+        if let Some(existing) = facts.iter().rev().find(|fact| fact.id == id) {
+            if existing.subject.as_ref() != Some(&subject)
+                || existing.request_type != "schedule.mission.authorize"
+            {
+                return Err("审批合同绑定不匹配，不能复用已有审批".into());
+            }
+            // A rejection, interruption or old owner's pending request is not
+            // silently replaced. Editing the contract creates a new revision.
+            return Ok(existing.clone());
+        }
+        if facts
+            .iter()
+            .filter(|fact| fact.status == ApprovalFactStatus::Pending)
+            .count()
+            >= MAX_PENDING_APPROVALS
+        {
+            return Err("审批队列已满，请稍后重试".into());
+        }
+        let fact = ApprovalFact {
+            schema_version: 2,
+            id,
+            request_type: "schedule.mission.authorize".into(),
+            title,
+            description,
+            status: ApprovalFactStatus::Pending,
+            created_at_unix: unix_now(),
+            expires_at_unix: 0,
+            resolved_at_unix: 0,
+            resolution_reason: String::new(),
+            owner_instance_id: self.instance_id.clone(),
+            subject: Some(subject),
+        };
+        facts.push(fact.clone());
+        persist_facts_locked(&self.facts_path, &facts)?;
+        if let Ok(mut cached) = self.facts.lock() {
+            *cached = facts;
+        }
+        drop(_lock);
+        self.add_log("info", &format!("等待定时任务合同审批: {}", fact.title));
+        // The existing global queue discovers this durable fact; there is no
+        // detached request thread or receiver whose lifetime controls the grant.
+        Ok(fact)
+    }
+
+    pub(crate) fn verify_subject_approval(
+        &self,
+        approval_id: &str,
+        subject: &ApprovalSubject,
+    ) -> Result<ApprovalFact, String> {
+        validate_approval_subject(subject)?;
+        let _lock = crate::store::atomic_file::lock(&self.facts_path)
+            .map_err(|error| format!("锁定审批事实失败: {error}"))?;
+        let facts = load_subject_facts(&self.facts_path)?;
+        let fact = facts
+            .into_iter()
+            .rev()
+            .find(|fact| fact.id == approval_id)
+            .ok_or("定时授权审批不存在")?;
+        if fact.schema_version < 2
+            || fact.subject.as_ref() != Some(subject)
+            || fact.request_type != "schedule.mission.authorize"
+            || fact.status != ApprovalFactStatus::Approved
+            || fact.resolution_reason != "user_approved"
+            || fact.resolved_at_unix == 0
+            || (fact.expires_at_unix != 0 && fact.expires_at_unix <= unix_now())
+        {
+            return Err("定时授权需要人工批准完全匹配的合同版本".into());
+        }
+        Ok(fact)
+    }
+
     /// All invocation adapters share one local queue so the desktop popup can
     /// approve requests raised by MCP, Tauri, local HTTP, or a worker.
     pub fn global() -> Arc<Self> {
@@ -945,11 +1041,9 @@ impl ApprovalManager {
             resolved_at_unix: 0,
             resolution_reason: String::new(),
             owner_instance_id: self.instance_id.clone(),
+            subject: None,
         });
-        if facts.len() > 1000 {
-            let remove = facts.len() - 1000;
-            facts.drain(0..remove);
-        }
+        retain_recent_and_bound_facts(&mut facts);
         persist_facts_locked(&self.facts_path, &facts)?;
         if let Ok(mut cached) = self.facts.lock() {
             *cached = facts;
@@ -982,11 +1076,9 @@ impl ApprovalManager {
             resolved_at_unix: now,
             resolution_reason: reason.to_string(),
             owner_instance_id: self.instance_id.clone(),
+            subject: None,
         });
-        if facts.len() > 1000 {
-            let remove = facts.len() - 1000;
-            facts.drain(0..remove);
-        }
+        retain_recent_and_bound_facts(&mut facts);
         persist_facts_locked(&self.facts_path, &facts)?;
         if let Ok(mut cached) = self.facts.lock() {
             *cached = facts;
@@ -1237,6 +1329,52 @@ fn load_persisted_facts(path: &std::path::Path) -> Vec<ApprovalFact> {
         .unwrap_or_default()
 }
 
+fn validate_approval_subject(subject: &ApprovalSubject) -> Result<(), String> {
+    if subject.kind != "schedule.mission.authorization"
+        || subject.id.is_empty()
+        || subject.id.len() > 160
+        || !subject
+            .id
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"._:-".contains(&byte))
+        || subject.revision == 0
+        || subject.sha256.len() != 64
+        || !subject
+            .sha256
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+    {
+        return Err("定时授权合同需要有效的标识、版本及 SHA-256".into());
+    }
+    Ok(())
+}
+
+/// Grants must not resurrect a stale backup after corruption or deletion.
+fn load_subject_facts(path: &std::path::Path) -> Result<Vec<ApprovalFact>, String> {
+    match fs::read(path) {
+        Ok(bytes) => serde_json::from_slice(&bytes)
+            .map_err(|error| format!("审批事实已损坏，定时授权保持停用: {error}")),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+        Err(error) => Err(format!("无法读取审批事实，定时授权保持停用: {error}")),
+    }
+}
+
+fn retain_recent_and_bound_facts(facts: &mut Vec<ApprovalFact>) {
+    let mut discard = facts
+        .iter()
+        .filter(|fact| fact.subject.is_none())
+        .count()
+        .saturating_sub(1000);
+    facts.retain(|fact| {
+        if discard > 0 && fact.subject.is_none() {
+            discard -= 1;
+            false
+        } else {
+            true
+        }
+    });
+}
+
 fn recover_abandoned_facts(
     agent_home: &std::path::Path,
     path: &std::path::Path,
@@ -1336,12 +1474,7 @@ fn reset_identity_sensitive_rules(settings: &mut ApprovalSettings) {
 ///
 /// 单独起线程有三个理由：投递是网络操作、失败不能影响审批、
 /// 用户没配通道时开销为零（子线程里读配置为空就直接返回）。
-fn spawn_notification(
-    approval_id: String,
-    title: String,
-    description: String,
-    risk_level: String,
-) {
+fn spawn_notification(approval_id: String, title: String, description: String, risk_level: String) {
     let risk = risk_level.clone();
     let _ = std::thread::Builder::new()
         .name("himind-notify".to_string())

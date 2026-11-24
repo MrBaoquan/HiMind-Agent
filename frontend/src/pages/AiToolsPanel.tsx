@@ -532,6 +532,9 @@ function ToolRow(props: {
   const summary = toolSummary(item, customServices, managed, gatewayClientSet);
   const activeSource = gatewayProfile?.profile_id ? `profile:${gatewayProfile.profile_id}` : (item.model?.service ?? '');
   const rowState = item.state;
+  const isHarness = item.key === 'deepseek-harness';
+  const [registrationIssue, setRegistrationIssue] = useState('');
+  const [registrationNotice, setRegistrationNotice] = useState('');
 
   const sourceOptions: Array<{ value: string; label: string; disabled?: boolean }> = [
     { value: 'managed', label: managedLabel, disabled: !managed.available },
@@ -541,6 +544,49 @@ function ToolRow(props: {
   // 一条可用来源都没有时，这一格不能只留一个禁用下拉：说清缺什么并给出下一步。
   const hasUsableSource = sourceOptions.some((option) => !option.disabled);
 
+  async function previewHarness(action: 'import' | 'remove', service?: string) {
+    setRegistrationIssue('');
+    setRegistrationNotice('');
+    try {
+      await onRunRow(item.key, async () => {
+        const plan = await agentApi.planAIClientRegistration(item.key, action, service);
+        if (plan.target !== item.key || plan.action !== action || (action === 'import' && plan.service !== service)
+          || !plan.revision || !/^[a-f0-9]{64}$/.test(plan.revision)) {
+          throw new Error('登记预览与选定操作不一致，请重新预览。');
+        }
+        if (action === 'import' && !plan.client_detected) throw new Error('请先安装官方 DeepSeek Harness。');
+        const replacing = action === 'import' && (plan.already_imported || Boolean(plan.current_service));
+        const title = action === 'remove' ? '移除 Harness 模型来源？'
+          : replacing ? '更换 Harness 模型来源？' : '登记 Harness 模型来源？';
+        const accepted = await confirm({
+          title,
+          description: plan.detail,
+          details: <>
+            {plan.current_service ? <p>当前来源：{modelSourceLabel(plan.current_service, customServices, managed)}</p> : null}
+            {service ? <p>选定来源：{modelSourceLabel(service, customServices, managed)}</p> : null}
+            {plan.will_write.length ? <>
+              <strong>{action === 'remove' ? '将移除或更新' : '将写入'}</strong>
+              <ul>{plan.will_write.map(path => <li key={path}>{path}</li>)}</ul>
+            </> : <p>当前没有需要更新的配置。</p>}
+            {plan.will_backup.length ? <>
+              <strong>将备份的现存文件</strong>
+              <ul>{plan.will_backup.map(path => <li key={path}>{path}</li>)}</ul>
+            </> : null}
+          </>,
+          confirmText: action === 'remove' ? '确认移除' : replacing ? '确认更换' : '确认登记',
+          danger: false,
+        });
+        if (!accepted) return;
+        if (action === 'remove') await agentApi.removeAIClient(item.key, plan.revision);
+        else await agentApi.importAIClient(item.key, service, replacing, plan.revision);
+        setRegistrationNotice(action === 'remove' ? '模型来源已移除。' : '模型来源已登记。');
+        onSourceChanged();
+      });
+    } catch (error) {
+      setRegistrationIssue(String(error).replace(/^Error:\s*/, ''));
+    }
+  }
+
   async function changeSource(next: string) {
     if (!next || next === activeSource) return;
     if (next.startsWith('profile:')) {
@@ -549,6 +595,8 @@ function ToolRow(props: {
     }
     if (gatewayMode) {
       await onRunRow(item.key, () => onSetBindingMode(item.key, 'gateway', next));
+    } else if (isHarness) {
+      await previewHarness('import', next);
     } else {
       await onRunRow(item.key, () => onImportAIClient(item.key, next, true));
     }
@@ -572,6 +620,8 @@ function ToolRow(props: {
     if (!sourceDraft) return;
     if (sourceDraft.startsWith('profile:')) {
       await onRunRow(item.key, () => onSetBindingMode(item.key, 'gateway', undefined, sourceDraft.slice('profile:'.length)));
+    } else if (isHarness) {
+      await previewHarness('import', sourceDraft);
     } else {
       await onRunRow(item.key, () => onImportAIClient(item.key, sourceDraft));
     }
@@ -648,14 +698,22 @@ function ToolRow(props: {
                 ) : modelImported ? <>
                   {needsSync ? <button type="button" className="btn btn-primary ai-service-tool-btn" disabled={rowBusy} title={syncReasonText(clientStatus)} onClick={onSyncClient}>{rowBusy ? <BusyIndicator size={11} /> : <RefreshCw size={14} />}{isDrifted(clientStatus) ? '查看差异' : '更新配置'}</button> : null}
                   <button type="button" className="btn ai-service-tool-btn" disabled={rowBusy} title={gatewayMode ? '切回直连：真实地址与密钥会写回工具' : '切到网关：密钥留在 Agent'} onClick={() => void switchBindingMode(gatewayMode ? 'direct' : 'gateway')}>{rowBusy ? <BusyIndicator size={11} /> : null}{gatewayMode ? '切回直连' : '切到网关'}</button>
-                  <button type="button" className="btn ai-service-tool-btn" disabled={rowBusy} onClick={() => { void confirm({ title: `取消分发到 ${item.name}？`, description: '移除 Agent 配置；有快照时恢复原字段，无快照时仅清理可识别字段。恢复结果可能是其他第三方服务。', confirmText: '移除 Agent 来源' }).then((accepted) => { if (accepted) void onRunRow(item.key, () => onRemoveAIClient(item.key)); }); }}>{rowBusy ? <BusyIndicator size={11} /> : null}移除 Agent 来源</button>
+                  <button type="button" className="btn ai-service-tool-btn" disabled={rowBusy} onClick={() => {
+                    if (isHarness) {
+                      void previewHarness('remove');
+                      return;
+                    }
+                    void confirm({ title: `取消分发到 ${item.name}？`, description: '移除 Agent 配置；有快照时恢复原字段，无快照时仅清理可识别字段。恢复结果可能是其他第三方服务。', confirmText: '移除 Agent 来源' }).then((accepted) => { if (accepted) void onRunRow(item.key, () => onRemoveAIClient(item.key)); });
+                  }}>{rowBusy ? <BusyIndicator size={11} /> : null}移除 Agent 来源</button>
                 </> : (
-                  <button type="button" className="btn btn-primary ai-service-tool-btn" disabled={rowBusy || !sourceDraft || (sourceDraft === 'managed' && !managed.available)} onClick={() => void distributeSource()}>{rowBusy ? <BusyIndicator size={11} /> : null}{item.model?.source?.capabilities.registration_effect === 'additive' ? '添加模型来源' : '使用此服务'}</button>
+                  <button type="button" className="btn btn-primary ai-service-tool-btn" disabled={rowBusy || !sourceDraft || (sourceDraft === 'managed' && !managed.available)} onClick={() => void distributeSource()}>{rowBusy ? <BusyIndicator size={11} /> : null}{isHarness ? (sourceDraft.startsWith('profile:') ? '使用聚合入口' : '预览模型来源') : item.model?.source?.capabilities.registration_effect === 'additive' ? '添加模型来源' : '使用此服务'}</button>
                 )}
               </span>
             </div>
           ) : null}
 
+          {registrationIssue ? <p className="warning-text" role="alert">{registrationIssue}</p> : null}
+          {registrationNotice ? <p role="status">{registrationNotice}</p> : null}
           {item.model ? <AIClientSourceControls status={clientStatus ?? item.model} disabled={rowBusy} onRun={onRunRow} onChanged={onSourceChanged} /> : null}
 
           {item.capabilities.exec ? <ExecWire item={item} acpProfiles={acpProfiles} rowBusy={rowBusy} onRunRow={onRunRow} onSaveAcpProfile={onSaveAcpProfile} onSetAcpProfileEnabled={onSetAcpProfileEnabled} onRemoveAcpProfile={onRemoveAcpProfile} confirm={confirm} /> : null}

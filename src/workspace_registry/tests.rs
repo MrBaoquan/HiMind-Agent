@@ -200,9 +200,13 @@ fn replacing_project_paths_preserves_unchanged_binding_identity() {
 /// 遇到就换到工作区的 `.himind/` 下，而不是让 20 个用例一起变红。
 fn temp_registry() -> (PathBuf, PathBuf) {
     let name = format!(
-        "himind-workspace-registry-{}-{}",
+        "himind-workspace-registry-{}-{}-{}",
         std::process::id(),
-        NEXT_TEST_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        NEXT_TEST_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
     );
     let candidates = [
         std::env::temp_dir().join(&name),
@@ -555,6 +559,41 @@ fn bind_path_rejects_conflict_and_unbind_removes() {
     .unwrap();
     let registry = Registry::load_from(&path).unwrap();
     assert!(registry.workspaces_of(&sub_id).is_empty());
+}
+
+#[test]
+fn unrelated_project_update_preserves_legacy_links() {
+    let (_dir, path) = temp_registry();
+    let links = serde_json::json!([{"url":"https://example.invalid/project","label":"Legacy"}]);
+    let project = RegistryProject {
+        id: "prj-example".into(),
+        name: "Legacy Project".into(),
+        links: links.clone(),
+        ..Default::default()
+    };
+    let registry = Registry {
+        projects: vec![project],
+        ..Default::default()
+    };
+    fs::write(&path, serde_json::to_vec(&registry).unwrap()).unwrap();
+
+    Registry::update_at(&path, |registry| {
+        upsert_project(
+            registry,
+            ProjectInput {
+                name: "New Project".into(),
+                ..Default::default()
+            },
+        )
+        .map(|_| ())
+    })
+    .unwrap();
+    let reloaded = Registry::load_from(&path).unwrap();
+    assert_eq!(reloaded.projects.len(), 2);
+    assert_eq!(
+        reloaded.find_project("Legacy Project").unwrap().links,
+        links
+    );
 }
 
 #[test]

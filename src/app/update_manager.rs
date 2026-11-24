@@ -20,27 +20,18 @@ const BACKGROUND_CHECK_JITTER_SECONDS: u64 = 30 * 60;
 // The MCP companion is part of the Agent runtime contract. VSIX remains
 // optional, but every directory package must carry the console companion so a
 // release cannot silently regress stdio MCP clients.
-const RUNTIME_BUNDLE_MANIFEST: &str = "himind-runtime-manifest.json";
-const RUNTIME_BUNDLE_PACKAGE: &str = "himind-runtime-package.zip";
-const RUNTIME_BUNDLE_SIGNATURE: &str = "himind-runtime-package.signature.json";
-const DIRECTORY_PACKAGE_FILES: [&str; 8] = [
+const DIRECTORY_PACKAGE_FILES: [&str; 5] = [
     "himind-agent.exe",
     "himind-agent-mcp.exe",
     "himind-agent-updater.exe",
     "himind-agent-launcher.exe",
     "himind-ai.vsix",
-    RUNTIME_BUNDLE_MANIFEST,
-    RUNTIME_BUNDLE_PACKAGE,
-    RUNTIME_BUNDLE_SIGNATURE,
 ];
-const REQUIRED_DIRECTORY_PACKAGE_FILES: [&str; 7] = [
+const REQUIRED_DIRECTORY_PACKAGE_FILES: [&str; 4] = [
     "himind-agent.exe",
     "himind-agent-mcp.exe",
     "himind-agent-updater.exe",
     "himind-agent-launcher.exe",
-    RUNTIME_BUNDLE_MANIFEST,
-    RUNTIME_BUNDLE_PACKAGE,
-    RUNTIME_BUNDLE_SIGNATURE,
 ];
 const MAX_EXTRACTED_FILE_BYTES: u64 = 512 * 1024 * 1024;
 const MAX_EXTRACTED_PACKAGE_BYTES: u64 = 1024 * 1024 * 1024;
@@ -100,12 +91,14 @@ pub(crate) struct AgentUpdateStatus {
     pub staged_launcher_path: String,
     #[serde(default)]
     pub staged_vscode_extension_path: String,
-    #[serde(default)]
-    pub staged_runtime_manifest_path: String,
-    #[serde(default)]
-    pub staged_runtime_package_path: String,
-    #[serde(default)]
-    pub staged_runtime_signature_path: String,
+    // Decode-only migration markers invalidate old staged bundled packages.
+    // They are never returned to the UI or written into new update receipts.
+    #[serde(default, skip_serializing)]
+    staged_runtime_manifest_path: String,
+    #[serde(default, skip_serializing)]
+    staged_runtime_package_path: String,
+    #[serde(default, skip_serializing)]
+    staged_runtime_signature_path: String,
     #[serde(default)]
     pub last_checked_at: u64,
     #[serde(default)]
@@ -684,18 +677,9 @@ fn prepare_staged_payload(
     } else {
         String::new()
     };
-    status.staged_runtime_manifest_path = package_dir
-        .join(RUNTIME_BUNDLE_MANIFEST)
-        .to_string_lossy()
-        .to_string();
-    status.staged_runtime_package_path = package_dir
-        .join(RUNTIME_BUNDLE_PACKAGE)
-        .to_string_lossy()
-        .to_string();
-    status.staged_runtime_signature_path = package_dir
-        .join(RUNTIME_BUNDLE_SIGNATURE)
-        .to_string_lossy()
-        .to_string();
+    status.staged_runtime_manifest_path.clear();
+    status.staged_runtime_package_path.clear();
+    status.staged_runtime_signature_path.clear();
     Ok(())
 }
 
@@ -809,9 +793,9 @@ fn staged_payload_available(status: &AgentUpdateStatus) -> bool {
         && Path::new(&status.staged_launcher_path).is_file()
         && (status.staged_vscode_extension_path.is_empty()
             || Path::new(&status.staged_vscode_extension_path).is_file())
-        && Path::new(&status.staged_runtime_manifest_path).is_file()
-        && Path::new(&status.staged_runtime_package_path).is_file()
-        && Path::new(&status.staged_runtime_signature_path).is_file()
+        && status.staged_runtime_manifest_path.is_empty()
+        && status.staged_runtime_package_path.is_empty()
+        && status.staged_runtime_signature_path.is_empty()
 }
 
 fn clear_staged_paths(status: &mut AgentUpdateStatus) {
@@ -847,10 +831,6 @@ pub(crate) fn install(options: &Options) -> Result<AgentUpdateStatus, Box<dyn Er
     status.status = "installing".to_string();
     status.last_error.clear();
     save(&options.state_path, &status)?;
-    // DSH runs as a child process and may reconnect its MCP bridge while the
-    // updater replaces the Agent executable. Stop it before the Agent exits
-    // so it cannot survive as an orphan and keep the current binary locked.
-    crate::app::ui::stop_builtin_ai_process();
     if let Err(error) = crate::app::system::schedule_agent_replace_and_restart(
         Path::new(&status.staged_agent_path),
         Path::new(&status.staged_mcp_path),
@@ -859,9 +839,6 @@ pub(crate) fn install(options: &Options) -> Result<AgentUpdateStatus, Box<dyn Er
         Path::new(&status.staged_launcher_path),
         (!status.staged_vscode_extension_path.is_empty())
             .then(|| Path::new(&status.staged_vscode_extension_path)),
-        Path::new(&status.staged_runtime_manifest_path),
-        Path::new(&status.staged_runtime_package_path),
-        Path::new(&status.staged_runtime_signature_path),
         &current_executable,
         options,
         &status.available_version,
@@ -986,8 +963,7 @@ fn unix_now() -> u64 {
 mod tests {
     use super::{
         apply_update_check, extract_directory_package, load, safe_version_segment, save,
-        status_path, AgentUpdateStatus, DIRECTORY_PACKAGE_FILES, RUNTIME_BUNDLE_MANIFEST,
-        RUNTIME_BUNDLE_PACKAGE, RUNTIME_BUNDLE_SIGNATURE,
+        status_path, AgentUpdateStatus, DIRECTORY_PACKAGE_FILES, REQUIRED_DIRECTORY_PACKAGE_FILES,
     };
     use crate::api::distribution::UpdateCheckResponse;
     use std::fs::{self, File};
@@ -1106,25 +1082,6 @@ mod tests {
                 _ => status.staged_launcher_path = value,
             }
         }
-        for name in [
-            RUNTIME_BUNDLE_MANIFEST,
-            RUNTIME_BUNDLE_PACKAGE,
-            RUNTIME_BUNDLE_SIGNATURE,
-        ] {
-            fs::write(staging.join(name), b"runtime").unwrap();
-        }
-        status.staged_runtime_manifest_path = staging
-            .join(RUNTIME_BUNDLE_MANIFEST)
-            .to_string_lossy()
-            .to_string();
-        status.staged_runtime_package_path = staging
-            .join(RUNTIME_BUNDLE_PACKAGE)
-            .to_string_lossy()
-            .to_string();
-        status.staged_runtime_signature_path = staging
-            .join(RUNTIME_BUNDLE_SIGNATURE)
-            .to_string_lossy()
-            .to_string();
         save(&state_path, &status).unwrap();
 
         let loaded = load(&state_path).unwrap();
@@ -1171,25 +1128,6 @@ mod tests {
                 _ => status.staged_launcher_path = value,
             }
         }
-        for name in [
-            RUNTIME_BUNDLE_MANIFEST,
-            RUNTIME_BUNDLE_PACKAGE,
-            RUNTIME_BUNDLE_SIGNATURE,
-        ] {
-            fs::write(staging.join(name), b"runtime").unwrap();
-        }
-        status.staged_runtime_manifest_path = staging
-            .join(RUNTIME_BUNDLE_MANIFEST)
-            .to_string_lossy()
-            .to_string();
-        status.staged_runtime_package_path = staging
-            .join(RUNTIME_BUNDLE_PACKAGE)
-            .to_string_lossy()
-            .to_string();
-        status.staged_runtime_signature_path = staging
-            .join(RUNTIME_BUNDLE_SIGNATURE)
-            .to_string_lossy()
-            .to_string();
         save(&state_path, &status).unwrap();
 
         let loaded = load(&state_path).unwrap();
@@ -1266,6 +1204,40 @@ mod tests {
         for name in DIRECTORY_PACKAGE_FILES {
             assert_eq!(fs::read(extracted.join(name)).unwrap(), name.as_bytes());
         }
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn extracts_four_binaries_without_a_bundled_runtime_or_optional_vsix() {
+        let root = temporary_test_root("external-clients");
+        fs::create_dir_all(&root).unwrap();
+        let archive_path = root.join("agent.zip");
+        write_test_archive(&archive_path, &REQUIRED_DIRECTORY_PACKAGE_FILES).unwrap();
+        let extracted = root.join("payload");
+        extract_directory_package(&archive_path, &extracted).unwrap();
+        assert_eq!(fs::read_dir(&extracted).unwrap().count(), 4);
+        assert!(!extracted.join("resources").exists());
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn rejects_legacy_bundled_runtime_without_replacing_the_staged_payload() {
+        let root = temporary_test_root("legacy-bundle");
+        fs::create_dir_all(root.join("payload")).unwrap();
+        fs::write(root.join("payload/keep"), b"previous staging").unwrap();
+        let archive_path = root.join("agent.zip");
+        let mut entries = REQUIRED_DIRECTORY_PACKAGE_FILES.to_vec();
+        entries.extend([
+            "himind-runtime-manifest.json",
+            "himind-runtime-package.zip",
+            "himind-runtime-package.signature.json",
+        ]);
+        write_test_archive(&archive_path, &entries).unwrap();
+        assert!(extract_directory_package(&archive_path, &root.join("payload")).is_err());
+        assert_eq!(
+            fs::read(root.join("payload/keep")).unwrap(),
+            b"previous staging"
+        );
         let _ = fs::remove_dir_all(root);
     }
 

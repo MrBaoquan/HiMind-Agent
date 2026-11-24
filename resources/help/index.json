@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "entries": [
+    {"id":"getting-started","kind":"topic","title":"开始使用","summary":"选择项目，找到任务并发起对话。","keywords":["入门","怎么用"],"content_path":"getting-started.md"},
+    {"id":"projects","kind":"topic","title":"项目与对话","summary":"了解目录、项目、对话和草稿的关系。","keywords":["工作区","目录","草稿"],"content_path":"projects.md"},
+    {"id":"ai-and-plugins","kind":"topic","title":"AI 与插件","summary":"配置执行器并了解插件、技能和工作流。","keywords":["模型","接入","安装","能力"],"content_path":"ai-and-plugins.md"},
+    {"id":"approvals-and-results","kind":"topic","title":"审批与结果","summary":"查看待处理请求、运行进度和交付结果。","keywords":["权限","审批","任务","产物"],"content_path":"approvals-and-results.md"},
+    {"id":"troubleshooting","kind":"topic","title":"排查不可用功能","summary":"检查会话、插件和运行条件。","keywords":["报错","失败","不能用","缺少"],"content_path":"troubleshooting.md"},
+    {"id":"agent-health","kind":"task","title":"检查 Agent 状态","summary":"查看本机网关状态并解释异常。","keywords":["健康","诊断","连接不上"],"content_path":"troubleshooting.md","prompt_template":"检查本机 HiMind Agent 的健康状态，解释能力网关和本地服务的状态，区分当前连接方式下的正常情况与异常，并给出需要我处理的事项。","required_capabilities":["system.health"],"expected_output":"状态摘要、异常原因和处理建议"},
+    {"id":"installed-capabilities","kind":"task","title":"了解本机能力","summary":"按使用场景整理已安装的扩展。","keywords":["能做什么","有什么功能","插件清单"],"content_path":"ai-and-plugins.md","prompt_template":"查看本机已安装的技能、插件和工作流，按我能完成的任务分类介绍，并给出几个可以直接使用的请求示例。区分已安装、未启用和需要配置的情况，不执行安装或配置修改。","required_capabilities":["market.installed"],"expected_output":"任务分类、当前条件和请求示例"}
+  ]
+}

@@ -2,7 +2,6 @@
 param([string]$FixtureRoot)
 $ErrorActionPreference = "Stop"
 . (Join-Path $PSScriptRoot 'build-support.ps1')
-$ReuseRuntime = $false
 $deploymentManifest = $null
 $repoRoot = Split-Path -Parent $PSScriptRoot
 $sourcePath = Join-Path $PSScriptRoot "deploy-local.ps1"
@@ -10,7 +9,7 @@ $errors = $null
 $ast = [Management.Automation.Language.Parser]::ParseFile($sourcePath, [ref]$null, [ref]$errors)
 if ($errors.Count) { throw ($errors -join "`n") }
 # Load actual functions without executing the build or touching the real installation.
-$names = @("Start-Agent", "Stop-Agent", "Invoke-LocalDeployment", "Remove-RuntimeDirectorySafely", "Resolve-DeploymentStatePath")
+$names = @("Start-Agent", "Stop-Agent", "Invoke-LocalDeployment", "Resolve-DeploymentStatePath")
 foreach ($name in $names) {
     $definition = $ast.Find({ param($node)
         $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq $name
@@ -65,7 +64,7 @@ Remove-Item Function:\Start-Process
 # Fault injection uses actual on-disk artifact copies in an isolated workspace.
 $cases = @(
     "success", "no-start-success", "preflight-failure", "stop-failure",
-    "companion-stop-failure", "partial-copy-failure", "runtime-install-failure",
+    "companion-stop-failure", "partial-copy-failure", "launcher-copy-failure",
     "health-failure", "rollback-copy-failure", "no-start-failure", "foreign-port",
     "previous-version-failure", "metadata-commit-failure"
 )
@@ -84,7 +83,6 @@ foreach ($case in $cases) {
     $BuiltMcp = Join-Path $caseRoot "build/mcp.exe"
     $BuiltLauncher = Join-Path $caseRoot "build/launcher.exe"
     $BuiltUpdater = Join-Path $caseRoot "build/updater.exe"
-    $RuntimeRelease = [pscustomobject]@{ Directory = "fixture-runtime"; Manifest = [pscustomobject]@{ version = "runtime-fixture" } }
     $ActiveVersion = "0.3.92"
     $NoStart = $case -in @("no-start-success", "no-start-failure")
     foreach ($directory in @($VersionDir, $RuntimeBundleDestination, (Split-Path $BuiltExe))) {
@@ -124,7 +122,6 @@ foreach ($case in $cases) {
             & $actualWriteJson $Path $Value
             if ($Path -eq $fixturePinPath) { throw 'injected metadata commit failure after write' }
         }
-        function Get-InstalledRuntimeIdentity { return @{identity='new'} }
     }
     function Get-ListenerPid([int]$port) { if ($script:listening) { return $script:listenPid }; return 0 }
     function Invoke-RestMethod {
@@ -141,27 +138,19 @@ foreach ($case in $cases) {
     function Stop-InstalledAgentProcesses {
         if ($case -eq "companion-stop-failure" -and $script:starts -eq 0) { throw "injected companion failure" }
     }
-    function Copy-RuntimeBundle {
-        param($RuntimeReleaseDirectory, $DestinationDirectory, [switch]$RequireExactPackage)
-        if ($case -eq "preflight-failure") { throw "injected staging failure" }
-        New-Item -ItemType Directory -Path $DestinationDirectory -Force | Out-Null
-        [IO.File]::WriteAllText((Join-Path $DestinationDirectory "marker"), "new-runtime")
-    }
     function Copy-InstalledExeWithRetry {
         param($Source, $Destination)
         if ($case -eq "rollback-copy-failure" -and $Source -like "*.bak-*" -and $Destination -eq $InstalledMcp) {
             throw "injected restore failure"
         }
         Copy-Item -LiteralPath $Source -Destination $Destination -Force
+        if (($case -eq 'launcher-copy-failure' -and $Source -eq $BuiltLauncher) -or
+            ($case -in @('no-start-failure','previous-version-failure') -and $Source -eq $BuiltUpdater)) {
+            throw 'injected Agent helper copy failure'
+        }
         if ($case -in @("partial-copy-failure", "rollback-copy-failure") -and $Source -eq $BuiltMcp -and -not $script:copyFailure) {
             $script:copyFailure = $true
             throw "injected partial copy"
-        }
-    }
-    function Install-RuntimeBundle {
-        param($Manifest)
-        if ($case -in @("runtime-install-failure", "no-start-failure", "previous-version-failure")) {
-            throw "injected runtime install failure"
         }
     }
     function Start-Agent {
@@ -177,10 +166,13 @@ foreach ($case in $cases) {
             status = "online"; version = $ActiveVersion; build = @{ channel = "local"; commit='fixture' }; executable_path = $InstalledExe
         }
     }
-    function Assert-InstalledRuntime { param($Manifest) return $Manifest }
+    # A missing source fails the real hash preflight, before any running process is stopped.
+    if ($case -eq 'preflight-failure') { Remove-Item -LiteralPath $BuiltUpdater }
+    $runtimeBefore = Get-BuildHash (Get-BuildTree $RuntimeBundleDestination)
     $failure = $null
     try { Invoke-LocalDeployment }
     catch { $failure = $_.Exception.Message }
+    Assert-True ((Get-BuildHash (Get-BuildTree $RuntimeBundleDestination)) -eq $runtimeBefore) "$case modified independent Runtime assets"
     $success = $case -in @("success", "no-start-success")
     Assert-True (($null -eq $failure) -eq $success) "Unexpected outcome for ${case}: $failure"
     if ($success) {
@@ -190,7 +182,7 @@ foreach ($case in $cases) {
     else {
         Assert-True $script:listening "$case left the original service offline"
         Assert-True ([IO.File]::ReadAllText($InstalledExe) -eq "old") "$case did not restore Agent"
-        Assert-True ([IO.File]::ReadAllText((Join-Path $RuntimeBundleDestination "marker")) -eq "old-runtime") "$case did not restore Runtime"
+        Assert-True ([IO.File]::ReadAllText((Join-Path $RuntimeBundleDestination "marker")) -eq "old-runtime") "$case modified independent Runtime"
         $expectedVersion = if ($case -eq "previous-version-failure") { "0.3.91" } else { $ActiveVersion }
         Assert-True ([IO.File]::ReadAllText($versionFile) -eq $expectedVersion) "$case changed active-version"
         if ($case -eq "rollback-copy-failure") {

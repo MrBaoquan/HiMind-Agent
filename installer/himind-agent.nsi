@@ -23,17 +23,8 @@ Unicode true
 !ifndef VSCODE_EXTENSION_VSIX
   !error "VSCODE_EXTENSION_VSIX is required"
 !endif
-!ifndef RUNTIME_DIR
-  !error "RUNTIME_DIR is required: installer must carry the signed HiMind AI Runtime"
-!endif
-!ifndef RUNTIME_PACKAGE
-  !error "RUNTIME_PACKAGE is required: installer must carry the signed HiMind AI Runtime"
-!endif
-
-; Staging the bundled Runtime and extracting it both live under $INSTDIR, so the
-; installer requires real headroom instead of failing half way through. Roughly:
-; staged package + agent binaries (~560 MB) plus the extracted Runtime (~456 MB).
-!define MIN_FREE_SPACE_MB 1536
+; Only Agent binaries and supporting assets are bundled.
+!define MIN_FREE_SPACE_MB 512
 
 !define PRODUCT_NAME "HiMind Agent"
 !define PRODUCT_PUBLISHER "HiMind"
@@ -147,6 +138,14 @@ Function OptionsPageLeave
 FunctionEnd
 
 Section "HiMind Agent 核心组件" SEC_AGENT
+  ${GetRoot} "$INSTDIR" $R8
+  ${DriveSpace} "$R8" "/D=F /S=M" $R9
+  StrCmp $R9 "" agent_space_checked
+  ${If} $R9 < ${MIN_FREE_SPACE_MB}
+    MessageBox MB_ICONSTOP|MB_OK "磁盘可用空间不足，无法安装 HiMind Agent。$\r$\n请至少释放 ${MIN_FREE_SPACE_MB} MB 后重试。"
+    Abort
+  ${EndIf}
+  agent_space_checked:
   SectionIn RO
 
   nsExec::Exec /TIMEOUT=10000 'taskkill /IM himind-agent.exe /T /F'
@@ -184,17 +183,6 @@ Section "HiMind Agent 核心组件" SEC_AGENT
   SetOutPath "$INSTDIR\resources\vscode"
   File /oname=himind-ai.vsix "${VSCODE_EXTENSION_VSIX}"
 
-  ; Runtime is shipped with the installer. First launch does not depend on
-  ; Dashboard availability or a separate Node/Office installation.
-  ; Clear the directory first: the package from an earlier install is kept for
-  ; offline repair, so without this an upgrade would leave the old version's
-  ; archive behind next to the new one.
-  RMDir /r "$INSTDIR\resources\runtime"
-  SetOutPath "$INSTDIR\resources\runtime"
-  File "${RUNTIME_DIR}\himind-runtime-release.json"
-  File "${RUNTIME_DIR}\${RUNTIME_PACKAGE}"
-  File "${RUNTIME_DIR}\${RUNTIME_PACKAGE}.signature.json"
-
   SetOutPath "$INSTDIR\data"
   ; Installation source only selects the first-run default. Reinstall and
   ; update must preserve the user's persisted mode choice.
@@ -203,75 +191,6 @@ Section "HiMind Agent 核心组件" SEC_AGENT
   FileWrite $0 "{$\r$\n  $\"mode$\": $\"${DEFAULT_MODE}$\"$\r$\n}$\r$\n"
   FileClose $0
   mode_preferences_done:
-
-  ; Reserve disk space before staging the Runtime.
-  ${GetRoot} "$INSTDIR" $R8
-  ${DriveSpace} "$R8" "/D=F /S=M" $R9
-  StrCmp $R9 "" runtime_space_checked
-  ${If} $R9 < ${MIN_FREE_SPACE_MB}
-    MessageBox MB_ICONSTOP|MB_OK "磁盘可用空间不足，无法安装 HiMind Agent。$\r$\n$\r$\n$INSTDIR 所在磁盘剩余约 $R9 MB，需要至少 ${MIN_FREE_SPACE_MB} MB。$\r$\n请清理磁盘空间后重新运行安装程序。"
-    Abort
-  ${EndIf}
-  runtime_space_checked:
-
-  ; Import the bundled signed Runtime before installation reports success.
-  ; Agent verifies size, SHA-256, RSA-PSS and the package contents, then runs the
-  ; CLI / Office / screen-control preflight. Capabilities that depend on this
-  ; machine (screen control) degrade instead of aborting and are reported with
-  ; exit code 2; an unusable Runtime still fails closed.
-  SetOutPath "$INSTDIR"
-  nsExec::ExecToLog /TIMEOUT=900000 '"$INSTDIR\versions\${PRODUCT_VERSION}\himind-agent.exe" runtime install --manifest "$INSTDIR\resources\runtime\himind-runtime-release.json"'
-  Pop $0
-
-  ; The Agent mirrors its output into runtime-install.log. Read the last
-  ; non-empty line so the dialog can name the real reason: the NSIS details pane
-  ; is not persisted, which previously left field failures undiagnosable.
-  StrCpy $R7 ""
-  ${If} ${FileExists} "$INSTDIR\logs\runtime-install.log"
-    FileOpen $R6 "$INSTDIR\logs\runtime-install.log" r
-    ${Do}
-      ClearErrors
-      FileRead $R6 $R5
-      ${If} ${Errors}
-        ${Break}
-      ${EndIf}
-      ${If} $R5 != ""
-        StrCpy $R7 $R5
-      ${EndIf}
-    ${Loop}
-    FileClose $R6
-  ${EndIf}
-  StrCmp $R7 "" 0 runtime_reason_ready
-  StrCpy $R7 "未生成安装日志，请展开本页的「详细信息」查看 Agent 输出。"
-  runtime_reason_ready:
-
-  ; On any failure, collect a diagnostics bundle before showing the dialog, so
-  ; the user has something to send without being walked through it by hand. This
-  ; does not change the outcome - it only produces a file - and a failure to
-  ; collect is ignored, because the dialog still names the reason below.
-  StrCmp $0 "0" runtime_bundle_skipped
-  StrCmp $0 "2" runtime_bundle_skipped
-  nsExec::ExecToLog '"$INSTDIR\versions\${PRODUCT_VERSION}\himind-agent.exe" diagnostics export'
-  Pop $R3
-  runtime_bundle_skipped:
-
-  ${If} $0 == "error"
-    MessageBox MB_ICONSTOP|MB_OK "无法启动 HiMind AI 运行时安装程序，安装已中止，Agent 未启动。$\r$\n$\r$\n请检查安全软件是否拦截了 $INSTDIR 下的程序，然后重新运行安装程序。$\r$\n$\r$\n诊断包目录：$LOCALAPPDATA\HiMindAgent\diagnostics"
-    Abort
-  ${ElseIf} $0 == 2
-    MessageBox MB_ICONEXCLAMATION|MB_OK "HiMind Agent 已安装，但部分本机能力暂不可用。$\r$\n$\r$\n原因：$R7$\r$\n$\r$\n完整日志：$INSTDIR\logs\runtime-install.log$\r$\n诊断包目录：$LOCALAPPDATA\HiMindAgent\diagnostics"
-  ${ElseIf} $0 != 0
-    MessageBox MB_ICONSTOP|MB_OK "HiMind AI 运行时安装失败，安装已中止，Agent 未启动。$\r$\n$\r$\n原因：$R7$\r$\n$\r$\n完整日志：$INSTDIR\logs\runtime-install.log$\r$\n$\r$\n诊断包（可直接发给技术支持）：$LOCALAPPDATA\HiMindAgent\diagnostics"
-    Abort
-  ${EndIf}
-  ; Keep the staged Runtime package. The Runtime is already imported into
-  ; $INSTDIR\runtimes\ above, but the signed archive stays here as the offline
-  ; repair source: if a later launch finds the Runtime missing or unusable
-  ; (antivirus quarantining a file, a half-finished copy, a corrupt state.json)
-  ; the Agent reinstalls from this package without needing the Dashboard or the
-  ; network. Agent backups deliberately exclude `resources/` and `runtimes/`
-  ; (see src/app/backup.rs), so keeping it does not inflate them, and a reinstall
-  ; overwrites it with the current version.
 
   SetOutPath "$INSTDIR\previous"
   SetOutPath "$INSTDIR\logs"

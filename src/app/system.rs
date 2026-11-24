@@ -370,9 +370,6 @@ pub(crate) fn schedule_agent_replace_and_restart(
     staged_updater: &Path,
     staged_launcher: &Path,
     staged_vscode_extension: Option<&Path>,
-    staged_runtime_manifest: &Path,
-    staged_runtime_package: &Path,
-    staged_runtime_signature: &Path,
     current_executable: &Path,
     options: &Options,
     target_version: &str,
@@ -397,7 +394,9 @@ pub(crate) fn schedule_agent_replace_and_restart(
     {
         return Err("Agent directory update package is unavailable".into());
     }
-    let updater = crate::install_layout::updater_path(&installation_root);
+    // The package has just passed SHA-256 and RSA-PSS validation and was re-extracted.
+    // Run its updater so an installed legacy updater cannot reintroduce bundled Runtime requirements.
+    let updater = staged_updater;
     let arguments = agent_restart_arguments(options);
     let payload = serde_json::json!({
         "current_executable": current_executable,
@@ -407,9 +406,6 @@ pub(crate) fn schedule_agent_replace_and_restart(
         "staged_updater": staged_updater,
         "staged_launcher": staged_launcher,
         "staged_vscode_extension": staged_vscode_extension,
-        "staged_runtime_manifest": staged_runtime_manifest,
-        "staged_runtime_package": staged_runtime_package,
-        "staged_runtime_signature": staged_runtime_signature,
         "api_base": options.api_base(),
         "from_version": crate::VERSION,
         "target_version": target_version,

@@ -2191,6 +2191,42 @@
           "type": "string",
           "const": "core:window:deny-unminimize",
           "markdownDescription": "Denies the unminimize command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the chat command without any pre-configured scope.",
+          "type": "string",
+          "const": "personal-im:allow-chat",
+          "markdownDescription": "Enables the chat command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the pairing command without any pre-configured scope.",
+          "type": "string",
+          "const": "personal-im:allow-pairing",
+          "markdownDescription": "Enables the pairing command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the workspace command without any pre-configured scope.",
+          "type": "string",
+          "const": "personal-im:allow-workspace",
+          "markdownDescription": "Enables the workspace command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the chat command without any pre-configured scope.",
+          "type": "string",
+          "const": "personal-im:deny-chat",
+          "markdownDescription": "Denies the chat command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the pairing command without any pre-configured scope.",
+          "type": "string",
+          "const": "personal-im:deny-pairing",
+          "markdownDescription": "Denies the pairing command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the workspace command without any pre-configured scope.",
+          "type": "string",
+          "const": "personal-im:deny-workspace",
+          "markdownDescription": "Denies the workspace command without any pre-configured scope."
         }
       ]
     },

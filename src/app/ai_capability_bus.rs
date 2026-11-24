@@ -345,6 +345,7 @@ fn with_attempt(input: &Value, service_id: &str, model: &str) -> Value {
 
 fn invoke(capability: &str, payload: &Value) -> Result<Value, Box<dyn Error>> {
     match capability {
+        CAP_CHAT => crate::workflow::generate_text_attempt(payload),
         CAP_IMAGE_GENERATE => crate::app::local_image::generate(payload),
         CAP_IMAGE_EDIT => crate::app::local_image::edit(payload),
         CAP_VIDEO_GENERATE => crate::app::local_video::generate(payload),

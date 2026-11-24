@@ -162,10 +162,7 @@ fn normalize_image_object(
         } else {
             format!(
                 "图片尺寸 {}×{} 超过 {} 像素上限，已仅保留原图引用：{}",
-                dimensions.0,
-                dimensions.1,
-                MAX_IMAGE_PIXELS,
-                record.id
+                dimensions.0, dimensions.1, MAX_IMAGE_PIXELS, record.id
             )
         };
         state.warnings.push(warning);

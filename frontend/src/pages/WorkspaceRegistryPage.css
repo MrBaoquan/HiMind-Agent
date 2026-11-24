@@ -2,6 +2,7 @@
 .workspace-registry { container: workspace-registry / inline-size; min-width: 0; min-height: 0; display: flex; flex: 1 1 0; flex-direction: column; gap: var(--space-3); }
 /* Scroll ownership: the shell stays still; each workspace column owns its content. */
 .main-content:has(> .workspace-registry) { overflow: hidden; }
+.main-content:has(> .workspace-registry-chat) { padding: 0; background: var(--surface); }
 .main-content:has(> .workspace-registry) > :not(.workspace-registry) { flex-shrink: 0; }
 .workspace-registry > :not(.workspace-registry-view) { flex-shrink: 0; }
 .workspace-registry [hidden] { display: none !important; }

@@ -780,7 +780,8 @@ mod tests {
             "sandbox_permissions":{"type":"string","enum":["workspace-write","danger-full-access"]},
             "justification":{"type":"string"}
         },"required":["file_path"]});
-        let mut tool = json!({"type":"function","function":{"name":"write","parameters":parameters}});
+        let mut tool =
+            json!({"type":"function","function":{"name":"write","parameters":parameters}});
         let translated = chat_tool_to_responses(&tool).unwrap();
         assert_eq!(translated["strict"], false);
         assert_eq!(translated["parameters"], parameters);

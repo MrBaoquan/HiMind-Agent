@@ -8,6 +8,7 @@ param(
 )
 
 $ErrorActionPreference = "Stop"
+. (Join-Path $PSScriptRoot "build-support.ps1")
 $release = (Resolve-Path -LiteralPath $ReleaseDirectory).Path
 $required = @(
     "himind-agent-$Version-setup.exe",
@@ -25,6 +26,8 @@ foreach ($name in $required) {
 
 $manifestPath = Join-Path $release "manifest.json"
 $manifest = Get-Content -LiteralPath $manifestPath -Raw -Encoding UTF8 | ConvertFrom-Json
+$runtimeProperty = $manifest.PSObject.Properties['runtime_policy']
+Assert-AgentRuntimePolicy $(if ($runtimeProperty) { $runtimeProperty.Value } else { $null })
 if ([int]$manifest.schema_version -ne 1 -or [string]$manifest.product -ne "himind-agent") {
     throw "Release manifest has an unexpected product or schema version."
 }
@@ -86,10 +89,7 @@ try {
         "himind-agent.exe",
         "himind-agent-mcp.exe",
         "himind-agent-updater.exe",
-        "himind-agent-launcher.exe",
-        "himind-runtime-manifest.json",
-        "himind-runtime-package.zip",
-        "himind-runtime-package.signature.json"
+        "himind-agent-launcher.exe"
     )
     $allowedEntries = $requiredEntries + @("himind-ai.vsix")
     $unexpected = @($names | Where-Object { $allowedEntries -notcontains $_ })
