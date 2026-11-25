@@ -4,6 +4,7 @@
 //! 网关启动或绑定解析时再通过 `ai_services` 读取真实上游配置和 DPAPI 凭据。
 
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashSet};
 use std::error::Error;
 use std::fs;
@@ -32,6 +33,8 @@ pub(crate) struct GatewayModelRoute {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct GatewayProfile {
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub revision: String,
     pub id: String,
     pub name: String,
     pub entry_protocol: AIServiceProtocol,
@@ -59,6 +62,8 @@ pub(crate) struct GatewayModelRouteInput {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct GatewayProfileInput {
+    #[serde(default)]
+    pub expected_revision: String,
     #[serde(default)]
     pub id: String,
     pub name: String,
@@ -89,11 +94,17 @@ pub(crate) fn store_path() -> Result<PathBuf, Box<dyn Error>> {
 }
 
 fn load_store() -> Result<PersistedGatewayProfiles, Box<dyn Error>> {
+    let _registry = super::ai_registry::lock()?;
     let path = store_path()?;
-    if !path.exists() {
-        return Ok(PersistedGatewayProfiles::default());
-    }
-    let mut store: PersistedGatewayProfiles = serde_json::from_slice(&fs::read(path)?)?;
+    let bytes = match fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(PersistedGatewayProfiles::default())
+        }
+        Err(error) => return Err(error.into()),
+    };
+    let mut store: PersistedGatewayProfiles =
+        serde_json::from_slice(&bytes).map_err(|_| "聚合入口配置不可读，已停止操作")?;
     if store.schema_version > SCHEMA_VERSION {
         return Err(format!(
             "网关聚合配置版本 {} 高于当前 Agent 支持的版本 {}",
@@ -106,14 +117,34 @@ fn load_store() -> Result<PersistedGatewayProfiles, Box<dyn Error>> {
         if profile.entry_protocols.is_empty() {
             profile.entry_protocols.push(profile.entry_protocol.clone());
         }
+        profile.revision = profile_revision(profile)?;
     }
     Ok(store)
 }
 
 fn save_store(store: &PersistedGatewayProfiles) -> Result<(), Box<dyn Error>> {
     let path = store_path()?;
-    crate::store::atomic_file::atomic_write(&path, &serde_json::to_vec_pretty(store)?)?;
+    // Revisions are response metadata; keep the v1 disk schema readable by the
+    // rollback binary, whose profile parser rejects unknown fields.
+    let mut value = serde_json::to_value(store)?;
+    if let Some(profiles) = value
+        .get_mut("profiles")
+        .and_then(serde_json::Value::as_object_mut)
+    {
+        for profile in profiles.values_mut() {
+            if let Some(profile) = profile.as_object_mut() {
+                profile.remove("revision");
+            }
+        }
+    }
+    crate::store::atomic_file::atomic_write(&path, &serde_json::to_vec_pretty(&value)?)?;
     Ok(())
+}
+
+fn profile_revision(profile: &GatewayProfile) -> Result<String, Box<dyn Error>> {
+    let mut value = profile.clone();
+    value.revision.clear();
+    Ok(format!("{:x}", Sha256::digest(serde_json::to_vec(&value)?)))
 }
 
 fn now_stamp() -> String {
@@ -280,6 +311,7 @@ pub(crate) fn get(id: &str) -> Result<GatewayProfile, Box<dyn Error>> {
 }
 
 pub(crate) fn save(input: GatewayProfileInput) -> Result<GatewayProfile, Box<dyn Error>> {
+    let _registry = super::ai_registry::lock()?;
     let id = normalize_profile_id(&input.id)?;
     let name = input.name.trim().to_string();
     if name.is_empty() || name.len() > 80 {
@@ -351,12 +383,19 @@ pub(crate) fn save(input: GatewayProfileInput) -> Result<GatewayProfile, Box<dyn
 
     let now = now_stamp();
     let mut store = load_store()?;
+    let current_revision = store.profiles.get(&id).map(|p| p.revision.as_str());
+    if current_revision != Some(input.expected_revision.as_str())
+        && (current_revision.is_some() || !input.expected_revision.is_empty())
+    {
+        return Err("聚合入口已被其他操作修改，请刷新后重试".into());
+    }
     let created_at = store
         .profiles
         .get(&id)
         .map(|profile| profile.created_at.clone())
         .unwrap_or_else(|| now.clone());
-    let profile = GatewayProfile {
+    let mut profile = GatewayProfile {
+        revision: String::new(),
         id: id.clone(),
         name,
         entry_protocol,
@@ -367,6 +406,7 @@ pub(crate) fn save(input: GatewayProfileInput) -> Result<GatewayProfile, Box<dyn
         created_at,
         updated_at: now,
     };
+    profile.revision = profile_revision(&profile)?;
     store.schema_version = SCHEMA_VERSION;
     store.profiles.insert(id, profile.clone());
     save_store(&store)?;
@@ -374,6 +414,7 @@ pub(crate) fn save(input: GatewayProfileInput) -> Result<GatewayProfile, Box<dyn
 }
 
 pub(crate) fn remove(id: &str) -> Result<bool, Box<dyn Error>> {
+    let _registry = super::ai_registry::lock()?;
     let id = normalize_profile_id(id)?;
     let mut store = load_store()?;
     let removed = store.profiles.remove(&id).is_some();
@@ -448,6 +489,7 @@ mod tests {
 
     fn profile_input(id: &str, routes: Vec<GatewayModelRouteInput>) -> GatewayProfileInput {
         GatewayProfileInput {
+            expected_revision: String::new(),
             id: id.to_string(),
             name: "编码模型聚合".to_string(),
             entry_protocol: "openai-responses".to_string(),
@@ -480,6 +522,100 @@ mod tests {
             assert_eq!(saved.default_model, "deepseek/deepseek-v4-pro");
             assert_eq!(get("coding").unwrap(), saved);
             assert_eq!(list().unwrap().len(), 1);
+            let disk: serde_json::Value =
+                serde_json::from_slice(&fs::read(store_path().unwrap()).unwrap()).unwrap();
+            assert!(disk["profiles"]["coding"].get("revision").is_none());
+        });
+    }
+
+    fn concurrency_input(id: &str) -> GatewayProfileInput {
+        profile_input(
+            id,
+            vec![GatewayModelRouteInput {
+                exposed_model: "public".into(),
+                service_id: "fixture".into(),
+                upstream_model: "model".into(),
+                enabled: true,
+            }],
+        )
+    }
+
+    #[test]
+    fn stale_profile_revision_is_rejected_without_replacing_current_routes() {
+        with_isolated_home(|| {
+            add_service("fixture", AIServiceProtocol::OpenaiResponses, &["model"]);
+            let original = save(concurrency_input("coding")).unwrap();
+            let mut changed = concurrency_input("coding");
+            changed.expected_revision = original.revision.clone();
+            changed.name = "new name".into();
+            let current = save(changed).unwrap();
+            assert_ne!(original.revision, current.revision);
+            let mut stale = concurrency_input("coding");
+            stale.expected_revision = original.revision;
+            assert!(save(stale).is_err());
+            assert_eq!(get("coding").unwrap(), current);
+        });
+    }
+
+    #[test]
+    fn missing_revision_cannot_overwrite_an_existing_profile() {
+        with_isolated_home(|| {
+            add_service("fixture", AIServiceProtocol::OpenaiResponses, &["model"]);
+            let original = save(concurrency_input("coding")).unwrap();
+            let before = fs::read(store_path().unwrap()).unwrap();
+            let mut blind_update = concurrency_input("coding");
+            blind_update.name = "blind overwrite".into();
+            assert!(save(blind_update).unwrap_err().to_string().contains("刷新"));
+            assert_eq!(fs::read(store_path().unwrap()).unwrap(), before);
+            assert_eq!(get("coding").unwrap(), original);
+        });
+    }
+
+    #[test]
+    fn revision_for_a_deleted_profile_cannot_recreate_it() {
+        with_isolated_home(|| {
+            add_service("fixture", AIServiceProtocol::OpenaiResponses, &["model"]);
+            let original = save(concurrency_input("coding")).unwrap();
+            assert!(remove("coding").unwrap());
+            let before = fs::read(store_path().unwrap()).unwrap();
+            let mut stale = concurrency_input("coding");
+            stale.expected_revision = original.revision;
+            assert!(save(stale).is_err());
+            assert_eq!(fs::read(store_path().unwrap()).unwrap(), before);
+            assert!(get("coding").is_err());
+        });
+    }
+
+    #[test]
+    fn concurrent_profile_process_helper() {
+        let Ok(id) = std::env::var("HIMIND_PROFILE_CONCURRENCY_ID") else {
+            return;
+        };
+        save(concurrency_input(&id)).unwrap();
+    }
+
+    #[test]
+    fn two_processes_preserve_different_profiles() {
+        with_isolated_home(|| {
+            add_service("fixture", AIServiceProtocol::OpenaiResponses, &["model"]);
+            let mut children = ["first", "second"].map(|id| {
+                std::process::Command::new(std::env::current_exe().unwrap())
+                    .args([
+                        "--exact",
+                        "store::gateway_profiles::tests::concurrent_profile_process_helper",
+                        "--test-threads=1",
+                    ])
+                    .env("HIMIND_PROFILE_CONCURRENCY_ID", id)
+                    .stdout(std::process::Stdio::null())
+                    .spawn()
+                    .unwrap()
+            });
+            for child in &mut children {
+                assert!(child.wait().unwrap().success());
+            }
+            assert_eq!(list().unwrap().len(), 2);
+            assert!(get("first").is_ok());
+            assert!(get("second").is_ok());
         });
     }
 

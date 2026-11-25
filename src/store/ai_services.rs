@@ -6,6 +6,14 @@ use std::path::PathBuf;
 
 use super::credentials::{protect_secret_for_current_user, unprotect_secret_for_current_user};
 
+#[cfg(test)]
+static TEST_DIRECTORY_READS: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+#[cfg(test)]
+pub(crate) fn test_directory_reads() -> usize {
+    TEST_DIRECTORY_READS.load(std::sync::atomic::Ordering::SeqCst)
+}
+
 const STORE_FILE: &str = "ai-services.json";
 const SELECTION_FILE: &str = "ai-service-selection.json";
 pub(crate) const SUPPORTED_BALANCE_PROFILES: &[&str] = &[
@@ -539,8 +547,17 @@ pub(crate) fn test_service_with_endpoints(
 
 // One lock identity covers the directory AND its route selection. Never acquire
 // it inside the unlocked helpers: callers hold it over the complete read/modify/write.
-fn directory_lock() -> Result<super::atomic_file::AtomicFileLock, Box<dyn Error>> {
-    Ok(super::atomic_file::lock(&store_path()?)?)
+struct DirectoryLock {
+    _file: super::atomic_file::AtomicFileLock,
+    _registry: super::ai_registry::RegistryGuard,
+}
+
+fn directory_lock() -> Result<DirectoryLock, Box<dyn Error>> {
+    let registry = super::ai_registry::lock()?;
+    Ok(DirectoryLock {
+        _file: super::atomic_file::lock(&store_path()?)?,
+        _registry: registry,
+    })
 }
 
 fn load_all() -> Result<BTreeMap<String, CustomAIService>, Box<dyn Error>> {
@@ -549,6 +566,8 @@ fn load_all() -> Result<BTreeMap<String, CustomAIService>, Box<dyn Error>> {
 }
 
 fn load_all_unlocked() -> Result<BTreeMap<String, CustomAIService>, Box<dyn Error>> {
+    #[cfg(test)]
+    TEST_DIRECTORY_READS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     let path = store_path()?;
     if !path.exists() {
         return Ok(BTreeMap::new());
@@ -1468,7 +1487,14 @@ pub(crate) fn duplicate(id: &str) -> Result<CustomAIService, Box<dyn Error>> {
     Ok(copy)
 }
 
-pub(crate) fn remove(id: &str) -> Result<bool, Box<dyn Error>> {
+pub(crate) fn remove(
+    id: &str,
+    _permit: &crate::app::ai_service_registry::DeletePermit,
+) -> Result<bool, Box<dyn Error>> {
+    remove_unchecked(id)
+}
+
+fn remove_unchecked(id: &str) -> Result<bool, Box<dyn Error>> {
     let id = id.trim();
     let _lock = directory_lock()?;
     let mut services = load_all_unlocked()?;
@@ -2828,7 +2854,7 @@ mod tests {
             assert_eq!(api_key, "sk-test-secret-123");
             assert_eq!(loaded.base_url, "https://ai.example.com/v1");
 
-            assert!(super::remove("my-gateway").expect("remove"));
+            assert!(super::remove_unchecked("my-gateway").expect("remove"));
             assert!(
                 super::load_secret("my-gateway").is_err(),
                 "removed service must not resolve"
@@ -2868,7 +2894,7 @@ mod tests {
                 super::upsert(remediation_input("new")).unwrap();
             }
             "delete" => {
-                super::remove("old").unwrap();
+                super::remove_unchecked("old").unwrap();
             }
             _ => panic!("unknown child operation"),
         }
@@ -2937,13 +2963,13 @@ mod tests {
                         before,
                         std::fs::read(super::selection_path().unwrap()).unwrap()
                     );
-                    assert!(!super::remove("old").unwrap());
-                    assert!(!super::remove("old").unwrap());
+                    assert!(!super::remove_unchecked("old").unwrap());
+                    assert!(!super::remove_unchecked("old").unwrap());
                     assert_eq!(
                         super::capability_routes(CAP_CHAT).unwrap(),
                         vec![super::CapabilityRouteEntry::new("keep", "")]
                     );
-                    super::remove("keep").unwrap();
+                    super::remove_unchecked("keep").unwrap();
                     assert!(super::active_id().unwrap().is_none());
                     assert!(super::public_snapshot().unwrap()["consistency_diagnostics"]
                         .as_array()
@@ -3216,7 +3242,7 @@ mod tests {
             assert_eq!(active.id, "first");
             assert_eq!(api_key, "sk-first");
 
-            assert!(super::remove("first").unwrap());
+            assert!(super::remove_unchecked("first").unwrap());
             assert_eq!(super::active_id().unwrap(), None);
 
             super::set_active("second").unwrap();
@@ -3262,7 +3288,7 @@ mod tests {
             .unwrap();
 
             // 删掉同时被两个能力引用的备用服务：两处引用都要清掉，不留悬空项。
-            assert!(super::remove("backup").unwrap());
+            assert!(super::remove_unchecked("backup").unwrap());
             assert_eq!(
                 super::capability_routes(CAP_CHAT).unwrap(),
                 vec![CapabilityRouteEntry::new("chat", "")]
@@ -3273,7 +3299,7 @@ mod tests {
             );
 
             // 删掉主选：该能力整条路由清空，其它能力不受影响。
-            assert!(super::remove("image").unwrap());
+            assert!(super::remove_unchecked("image").unwrap());
             assert!(super::capability_routes(CAP_IMAGE_GENERATE)
                 .unwrap()
                 .is_empty());

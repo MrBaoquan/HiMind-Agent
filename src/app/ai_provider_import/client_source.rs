@@ -2,8 +2,6 @@
 //! No account tokens are read, copied, or inferred from a provider configuration.
 use super::*;
 
-static SOURCE_ACTION_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
 #[derive(Debug, Clone, Serialize, Default)]
 pub(crate) struct ClientSourceCapabilities {
     pub registration_effect: String,
@@ -409,6 +407,7 @@ fn prepare(options: &Options, request: &SourceRequest) -> Result<Prepared, Box<d
     if request.target != adapter.id() {
         return Err("客户端标识必须与登记名称一致".into());
     }
+    let snapshot = bindings_store::read(&import_bindings_path(options))?;
     let caps = adapter.source_capabilities();
     let status = adapter.status(options);
     let path = match adapter.id() {
@@ -417,13 +416,8 @@ fn prepare(options: &Options, request: &SourceRequest) -> Result<Prepared, Box<d
         "opencode" => opencode_config_path(),
         _ => PathBuf::from(&status.config_path),
     };
-    let bindings_text = read_text(&import_bindings_path(options))?;
-    // Invalid bookkeeping must not silently turn into an empty binding set.
-    let bindings: AIProviderImportBindings = if bindings_text.trim().is_empty() {
-        Default::default()
-    } else {
-        serde_json::from_str(&bindings_text)?
-    };
+    let bindings_revision = snapshot.revision;
+    let bindings = snapshot.bindings;
     let binding = bindings.clients.get(adapter.id());
     let original = if matches!(adapter.id(), "codex" | "claude-code" | "opencode") {
         read_text(&path)?
@@ -511,7 +505,7 @@ fn prepare(options: &Options, request: &SourceRequest) -> Result<Prepared, Box<d
     }
     let revision = projection_digest(&json!({
         "request": {"target": request.target, "action": request.action, "model": request.model},
-        "path": path, "config": original, "bindings": bindings_text,
+        "path": path, "config": original, "bindings_revision": bindings_revision,
         "snapshot": adapter.owned_snapshot(options), "warnings": warnings,
         "transformation": updated, "contract": "ai.client.source.v1",
     }));
@@ -543,46 +537,48 @@ pub(crate) fn plan(
 }
 
 pub(crate) fn apply(options: &Options, request: &SourceRequest) -> Result<Value, Box<dyn Error>> {
-    let _guard = SOURCE_ACTION_LOCK
-        .lock()
-        .map_err(|_| "来源切换锁不可用，请重试")?;
-    let prepared = prepare(options, request)?;
-    if request.expected_revision.is_empty() || request.expected_revision != prepared.plan.revision {
-        return Err("来源切换计划已过期或缺失，请重新预览后应用".into());
-    }
-    if prepared.plan.conflict && !request.accept_drift {
-        return Err("存在外部修改，请核对来源切换计划并明确确认覆盖".into());
-    }
-    let existed = prepared.path.exists();
-    let backup = backup_and_write(&prepared.path, prepared.updated.as_bytes())?;
-    let mut bindings = prepared.bindings;
-    if matches!(request.action, SourceAction::SetDefault) {
-        if let Some(binding) = bindings.clients.get_mut(&request.target) {
-            if binding.restore.is_none() {
-                let original = json_object(&prepared.original)?;
-                binding.restore = Some(json!({"model": original.get("model")}));
+    client_transaction::run(&import_bindings_path(options), || {
+        let _registry = crate::store::ai_registry::lock()?;
+        let prepared = prepare(options, request)?;
+        if request.expected_revision.is_empty()
+            || request.expected_revision != prepared.plan.revision
+        {
+            return Err("来源切换计划已过期或缺失，请重新预览后应用".into());
+        }
+        if prepared.plan.conflict && !request.accept_drift {
+            return Err("存在外部修改，请核对来源切换计划并明确确认覆盖".into());
+        }
+        let existed = prepared.path.exists();
+        let backup = backup_and_write(&prepared.path, prepared.updated.as_bytes())?;
+        let mut bindings = prepared.bindings;
+        if matches!(request.action, SourceAction::SetDefault) {
+            if let Some(binding) = bindings.clients.get_mut(&request.target) {
+                if binding.restore.is_none() {
+                    let original = json_object(&prepared.original)?;
+                    binding.restore = Some(json!({"model": original.get("model")}));
+                }
             }
-        }
-    } else {
-        bindings.clients.remove(&request.target);
-    }
-    if let Err(error) = save_import_bindings(options, &bindings) {
-        if existed {
-            backup_and_write(&prepared.path, prepared.original.as_bytes())?;
         } else {
-            fs::remove_file(&prepared.path)?;
+            bindings.clients.remove(&request.target);
         }
-        return Err(format!("同步绑定保存失败，已回退客户端配置：{error}").into());
-    }
-    let backup = backup
-        .map(|p| p.to_string_lossy().to_string())
-        .unwrap_or_default();
-    Ok(
-        json!({"ok": true, "target": request.target, "action": request.action,
+        if let Err(error) = save_import_bindings(options, &bindings) {
+            if existed {
+                backup_and_write(&prepared.path, prepared.original.as_bytes())?;
+            } else {
+                remove_client_file(&prepared.path)?;
+            }
+            return Err(format!("同步绑定保存失败，已回退客户端配置：{error}").into());
+        }
+        let backup = backup
+            .map(|p| p.to_string_lossy().to_string())
+            .unwrap_or_default();
+        Ok(
+            json!({"ok": true, "target": request.target, "action": request.action,
         "config_written": true, "effective_status": "not_verified", "auth_status": "unknown",
         "backup_path": backup, "detail": prepared.plan.detail, "load_hint": prepared.plan.load_hint,
         "warnings": prepared.plan.warnings}),
-    )
+        )
+    })
 }
 
 #[cfg(test)]
@@ -608,6 +604,11 @@ mod tests {
             fs::create_dir_all(&root).unwrap();
             let mut previous = Vec::new();
             for (key, path) in [
+                ("HOME", root.join("home")),
+                ("USERPROFILE", root.join("home")),
+                ("APPDATA", root.join("roaming")),
+                ("LOCALAPPDATA", root.join("local")),
+                ("XDG_CONFIG_HOME", root.join("config")),
                 ("CODEX_HOME", root.join("codex")),
                 ("CLAUDE_CONFIG_DIR", root.join("claude")),
                 ("OPENCODE_CONFIG", root.join("opencode.json")),
@@ -637,7 +638,7 @@ mod tests {
         }
 
         fn bind(&self, target: &str, restore: Option<Value>) {
-            let mut bindings = AIProviderImportBindings::default();
+            let mut bindings = load_import_bindings(&self.options).unwrap();
             bindings.clients.insert(
                 target.into(),
                 AIProviderImportBinding {
@@ -797,7 +798,7 @@ mod tests {
             fs::read_to_string(auth).unwrap(),
             "fixture-account-do-not-read"
         );
-        assert!(binding_service(&f.options, "codex").is_none());
+        assert!(binding_service(&f.options, "codex").unwrap().is_none());
         assert!(sync_binding(&f.options, "", "codex", None).is_err());
         assert_eq!(
             fs::read_to_string(path)
@@ -922,25 +923,26 @@ mod tests {
     }
 
     #[test]
-    fn failed_binding_write_rolls_back_client_configuration() {
+    fn unavailable_binding_lock_rejects_before_client_configuration_changes() {
         let f = Fixture::new();
         let original = "model_provider='himind'\nforced_login_method='api'\n";
         let path = f.config("codex", original);
         let mut request = f.request("codex", SourceAction::NativeAccount);
         request.expected_revision = plan(&f.options, &request).unwrap().revision;
-        fs::create_dir_all(crate::store::atomic_file::lock_path(&import_bindings_path(
-            &f.options,
-        )))
-        .unwrap();
+        let lock_path = crate::store::atomic_file::lock_path(&import_bindings_path(&f.options));
+        fs::remove_file(&lock_path).unwrap();
+        fs::create_dir_all(lock_path).unwrap();
         assert!(apply(&f.options, &request)
             .unwrap_err()
             .to_string()
-            .contains("已回退"));
+            .contains("binding_store_lock_unavailable"));
         assert_eq!(fs::read_to_string(path).unwrap(), original);
     }
 
     #[test]
+    #[cfg(windows)]
     fn failed_history_restore_rolls_back_config_and_keeps_binding() {
+        use std::os::windows::fs::OpenOptionsExt;
         let f = Fixture::new();
         let original = "model_provider='himind'\nforced_login_method='api'\n";
         let path = f.config("codex", original);
@@ -950,15 +952,18 @@ mod tests {
         );
         let mut request = f.request("codex", SourceAction::RestorePrevious);
         request.expected_revision = plan(&f.options, &request).unwrap().revision;
-        let lock_path = crate::store::atomic_file::lock_path(&import_bindings_path(&f.options));
-        fs::remove_file(&lock_path).unwrap();
-        fs::create_dir_all(lock_path).unwrap();
+        // Allow strict preflight reads, then fail the final primary replacement.
+        let _lease = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(1)
+            .open(import_bindings_path(&f.options))
+            .unwrap();
         assert!(apply(&f.options, &request)
             .unwrap_err()
             .to_string()
             .contains("已回退"));
         assert_eq!(fs::read_to_string(path).unwrap(), original);
-        assert!(binding_service(&f.options, "codex").is_some());
+        assert!(binding_service(&f.options, "codex").unwrap().is_some());
     }
 
     #[test]
@@ -975,7 +980,7 @@ mod tests {
         ] {
             f.config(target, config);
             f.bind(target, Some(invalid));
-            let bindings = load_import_bindings(&f.options);
+            let bindings = load_import_bindings(&f.options).unwrap();
             let adapter = adapter_for(target).unwrap();
             assert!(
                 !observe(
@@ -1012,7 +1017,9 @@ mod tests {
         assert!(root["env"].get("ANTHROPIC_BASE_URL").is_none());
         assert_eq!(root["env"]["HTTP_PROXY"], "keep");
         assert_eq!(root["permissions"]["allow"], json!(["Read"]));
-        assert!(binding_service(&f.options, "claude-code").is_none());
+        assert!(binding_service(&f.options, "claude-code")
+            .unwrap()
+            .is_none());
         assert_eq!(
             fs::read_to_string(auth).unwrap(),
             "fixture-credentials-untouched"
@@ -1084,6 +1091,99 @@ mod tests {
     }
 
     #[test]
+    fn desktop_and_mcp_share_service_deletion_rules_for_every_reference_kind() {
+        use crate::capability::service::CapabilityGateway;
+        use crate::capability::types::{InvocationContext, InvocationSource};
+        use crate::store::{ai_services, gateway_profiles};
+        use std::sync::{Arc, Mutex};
+
+        for scenario in [
+            "unbound_profile",
+            "bound_backup",
+            "direct_client",
+            "unreadable_bindings",
+            "free",
+        ] {
+            let mut results = Vec::new();
+            for via_mcp in [false, true] {
+                let mut f = Fixture::new();
+                f.options
+                    .set_mode(crate::app::runtime_mode::AgentMode::Independent);
+                for id in ["primary", "fixture"] {
+                    ai_services::upsert(
+                        serde_json::from_value(json!({
+                            "id": id, "display_name": id, "base_url": "https://fixture.invalid/v1",
+                            "protocol": "openai-responses", "model": "model", "models": ["model"],
+                            "api_key": "synthetic-fixture-secret"
+                        }))
+                        .unwrap(),
+                    )
+                    .unwrap();
+                }
+                if matches!(scenario, "unbound_profile" | "bound_backup") {
+                    let mut routes = vec![
+                        json!({"service_id":"fixture","upstream_model":"model","exposed_model":"public"}),
+                    ];
+                    if scenario == "bound_backup" {
+                        routes.insert(0, json!({"service_id":"primary","upstream_model":"model","exposed_model":"public"}));
+                    }
+                    gateway_profiles::save(serde_json::from_value(json!({
+                        "id":"coding", "name":"coding", "entry_protocol":"openai-responses", "routes":routes
+                    })).unwrap()).unwrap();
+                }
+                if matches!(scenario, "direct_client" | "bound_backup") {
+                    f.config("codex", "model_provider='himind'\n");
+                    f.bind("codex", None);
+                    if scenario == "bound_backup" {
+                        let mut bindings = load_import_bindings(&f.options).unwrap();
+                        let binding = bindings.clients.get_mut("codex").unwrap();
+                        binding.service = "custom:primary".into();
+                        binding.mode = "gateway".into();
+                        binding.gateway = Some(
+                            serde_json::from_value(json!({
+                                "token_protected":"fixture-not-used", "profile_id":"coding"
+                            }))
+                            .unwrap(),
+                        );
+                        save_import_bindings(&f.options, &bindings).unwrap();
+                    }
+                }
+                if scenario == "unreadable_bindings" {
+                    fs::write(import_bindings_path(&f.options), b"broken-fixture").unwrap();
+                }
+                let result = if via_mcp {
+                    let gateway = CapabilityGateway::new(
+                        f.options.clone(),
+                        Arc::new(Mutex::new(crate::store::types::LocalWorkerStatus::default())),
+                    );
+                    let context = InvocationContext::new(InvocationSource::Mcp, "local-user")
+                        .without_agent_core_run();
+                    gateway
+                        .invoke(
+                            &context,
+                            "ai.service.custom.remove",
+                            json!({"id":"fixture"}),
+                        )
+                        .map(|v| v == json!(true))
+                        .map_err(|e| e.to_string())
+                } else {
+                    crate::app::ai_service_registry::remove(&f.options, "fixture")
+                        .map(|r| r.removed)
+                        .map_err(|e| e.to_string())
+                };
+                assert_eq!(result.is_ok(), scenario == "free", "{scenario}: {result:?}");
+                assert_eq!(ai_services::exists("fixture").unwrap(), scenario != "free");
+                assert!(ai_services::exists("primary").unwrap());
+                results.push(result);
+            }
+            assert_eq!(
+                results[0], results[1],
+                "desktop/MCP mismatch for {scenario}"
+            );
+        }
+    }
+
+    #[test]
     fn malformed_binding_bookkeeping_never_silently_discards_other_clients() {
         let f = Fixture::new();
         let path = f.config("codex", "model_provider='himind'\n");
@@ -1091,6 +1191,138 @@ mod tests {
         assert!(plan(&f.options, &f.request("codex", SourceAction::NativeAccount)).is_err());
         assert_eq!(
             fs::read_to_string(path).unwrap(),
+            "model_provider='himind'\n"
+        );
+    }
+
+    #[test]
+    fn unreadable_bindings_block_management_without_touching_client_files() {
+        let f = Fixture::new();
+        let original = "model_provider='himind'\n";
+        let path = f.config("codex", original);
+        let binding_path = import_bindings_path(&f.options);
+        for bad in ["", "{bad-json", "{}", r#"{"clients":null}"#] {
+            fs::write(&binding_path, bad).unwrap();
+            assert!(import(
+                &f.options,
+                "",
+                &AIProviderImportRequest {
+                    target: "codex".into(),
+                    service: "custom:missing".into(),
+                    replace: true,
+                }
+            )
+            .unwrap_err()
+            .to_string()
+            .contains("binding_store"));
+            assert!(cancel(&f.options, "codex").is_err());
+            assert!(enable_gateway_binding(&f.options, "", "codex", "custom:missing").is_err());
+            assert!(
+                enable_gateway_profile_binding(&f.options, "", "codex", "missing", None).is_err()
+            );
+            assert!(disable_gateway_binding(&f.options, "", "codex", true).is_err());
+            assert!(plan(&f.options, &f.request("codex", SourceAction::NativeAccount)).is_err());
+            assert!(apply(&f.options, &f.request("codex", SourceAction::NativeAccount)).is_err());
+            assert!(sync_plan(&f.options, "codex").is_err());
+            assert!(sync_binding(&f.options, "", "codex", None).is_err());
+            assert!(refresh_all_binding_sync_states(&f.options).is_err());
+            assert!(clients_bound_to_profile(&f.options, "missing").is_err());
+            assert!(bound_client_protocols_for_profile(&f.options, "missing").is_err());
+            assert!(clients_bound_to_gateway(&f.options).is_err());
+            assert!(clients_bound_to_service(&f.options, "missing").is_err());
+            assert!(ensure_service_not_in_use(&f.options, "missing").is_err());
+            assert!(binding_service(&f.options, "codex").is_err());
+            assert!(direct_bound_clients(&f.options).is_err());
+            assert!(gateway_bindings(&f.options).is_err());
+            assert!(heartbeat_ai_client_bindings(&f.options).is_null());
+            assert!(!sync_all(&f.options, "").ok);
+            assert!(deepseek_harness::plan_registration(&f.options, "remove", "").is_err());
+            assert!(deepseek_harness::cancel_registration(&f.options, None).is_err());
+            assert_eq!(fs::read_to_string(&path).unwrap(), original);
+            assert!(!crate::store::atomic_file::backup_path(&path).exists());
+            assert_eq!(fs::read_to_string(&binding_path).unwrap(), bad);
+            assert!(!crate::store::atomic_file::backup_path(&binding_path).exists());
+        }
+    }
+
+    #[test]
+    fn status_reports_unreadable_and_recovered_instead_of_unregistered() {
+        let f = Fixture::new();
+        f.config("codex", "model_provider='himind'\n");
+        let path = import_bindings_path(&f.options);
+        fs::write(&path, "bad-private-fixture").unwrap();
+        let overview = status(&f.options);
+        assert_eq!(
+            overview.binding_store_state,
+            bindings_store::ReadState::Unreadable
+        );
+        assert!(!overview.binding_store_error.contains("bad-private-fixture"));
+        assert!(!overview.targets.is_empty());
+        assert!(overview
+            .targets
+            .iter()
+            .all(|target| target.sync_state == SYNC_STATE_BLOCKED
+                && target.state == "error"
+                && target.source.configured_source == "unknown"));
+        fs::write(
+            crate::store::atomic_file::backup_path(&path),
+            br#"{"clients":{"codex":{"service":"custom:fixture"}}}"#,
+        )
+        .unwrap();
+        let overview = status(&f.options);
+        assert_eq!(
+            overview.binding_store_state,
+            bindings_store::ReadState::Recovered
+        );
+        assert!(overview.binding_store_error.is_empty());
+        assert!(overview
+            .targets
+            .iter()
+            .all(|target| target.warning.contains("有效备份恢复")));
+        assert_eq!(
+            binding_service(&f.options, "codex").unwrap().as_deref(),
+            Some("custom:fixture")
+        );
+        assert_eq!(
+            heartbeat_ai_client_bindings(&f.options)[0]["target"],
+            "codex"
+        );
+    }
+
+    #[test]
+    fn unresolved_gateway_credentials_still_protect_port_and_stop_guards() {
+        let f = Fixture::new();
+        fs::write(import_bindings_path(&f.options),
+            br#"{"clients":{"codex":{"service":"custom:fixture","mode":"gateway","gateway":{"token_protected":"not-a-valid-dpapi-secret"}}}}"#).unwrap();
+        assert!(gateway_bindings(&f.options).unwrap().is_empty());
+        assert_eq!(clients_bound_to_gateway(&f.options).unwrap(), vec!["codex"]);
+    }
+
+    #[test]
+    fn registration_previews_require_readable_bookkeeping_without_hiding_first_use() {
+        let f = Fixture::new();
+        let client = f.config("codex", "model_provider='himind'\n");
+        let path = import_bindings_path(&f.options);
+        for action in ["import", "remove"] {
+            assert!(super::super::plan(&f.options, "codex", action).is_ok());
+        }
+        assert!(
+            !path.exists(),
+            "first-use preview must not invent a binding directory"
+        );
+        fs::write(&path, br#"{"clients":{}}"#).unwrap();
+        for action in ["import", "remove"] {
+            assert!(super::super::plan(&f.options, "codex", action).is_ok());
+        }
+        fs::write(&path, b"broken-private-fixture").unwrap();
+        for action in ["import", "remove"] {
+            let error = super::super::plan(&f.options, "codex", action).unwrap_err();
+            assert!(error.to_string().contains("binding_store"));
+            assert!(!error.to_string().contains("broken-private-fixture"));
+        }
+        assert_eq!(fs::read(&path).unwrap(), b"broken-private-fixture");
+        assert_eq!(
+            fs::read_to_string(client).unwrap(),
             "model_provider='himind'\n"
         );
     }

@@ -7,7 +7,7 @@ import react from '@vitejs/plugin-react';
 import { chromium } from 'playwright';
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
-const evidence = resolve(root, '../.himind/long-tasks/20261117-ai-client-source-lifecycle/evidence/browser');
+const evidence = process.env.HIMIND_SOURCE_EVIDENCE ? resolve(process.env.HIMIND_SOURCE_EVIDENCE) : resolve(root, '../.himind/long-tasks/20261117-ai-client-source-lifecycle/evidence/browser');
 mkdirSync(evidence, { recursive: true });
 const fixture = `
 import React from 'react';import{createRoot}from'react-dom/client';
@@ -23,9 +23,12 @@ window.__TAURI_INTERNALS__={invoke:async(command,args)=>{
 const isOpen=mode==='opencode',isDesktop=mode==='desktop';
 const target=isOpen?'opencode':isDesktop?'claude-desktop':'codex';
 const status={target,state:isOpen?'imported':'not_imported',client_detected:true,detail:'fixture',models:isOpen?['service/model','second']:[],service:isOpen?'custom:fixture':'',source:{capabilities:{registration_effect:isOpen?'additive':isDesktop?'configuration_profile':'changes_default',native_account:!isOpen&&!isDesktop,select_default:isOpen,selection_hint:isOpen?'添加来源不改变默认模型；用 /models 选择':'原生账号由客户端登录',load_hint:'重启客户端后核对来源'},registered:isOpen,managed:isOpen,configured_source:isOpen?'other_provider':'native_provider',default_model:isOpen?'openai/previous':'',auth_status:'unknown',effective_status:'not_verified',scope:'config_directory',config_path:'isolated/client-config',can_restore:isOpen,warnings:[]}};
+const unavailable=mode==='unreadable';
+if(unavailable)Object.assign(status,{state:'error',sync_state:'blocked',sync_reason_codes:['binding_store_no_valid_backup'],last_error:'绑定记录不可用，请恢复有效备份',source:{...status.source,configured_source:'unknown',effective_status:'unknown'}});
+const bookkeeping={targets:[status],binding_store_state:unavailable?'unreadable':mode==='recovered'?'recovered':mode==='empty'?'ready':'missing',binding_store_error:unavailable?'绑定记录不可用，请恢复有效备份':''};
 const noop=async()=>{};
 const service={id:'fixture',display_name:'Fixture API',base_url:'https://fixture.invalid/v1',protocol:'openai-responses',model:'service/model',models:['service/model'],enabled_capabilities:['chat']};
-createRoot(document.getElementById('root')).render(<ConfirmProvider><main style={{padding:20}}><AiToolsPanel targets={[]} aiServices={{managed:{available:false},custom:{services:isOpen?[service]:[],capability_routes:{},balances:{}},clients:{targets:[status]}}} acpProfiles={{profiles:[],local_providers:[]}} gatewayStatus={null} gatewayProfiles={[]} dashboardEnabled={false} identity={null} busyAction={null} testResult={null} onRefresh={()=>window.refreshes++} onApplyTarget={noop} onApplyAll={noop} onRemoveAll={noop} onRemoveTarget={noop} onOpenDirectory={noop} onTest={noop} onOpenAccount={noop} onImportAIClient={noop} onRemoveAIClient={noop} onOpenModelSources={noop} onSetBindingMode={noop} onRestartGateway={noop} onStopGateway={noop} onSetGatewayPort={noop} onSaveAcpProfile={noop} onSetAcpProfileEnabled={noop} onRemoveAcpProfile={noop}/></main></ConfirmProvider>);
+createRoot(document.getElementById('root')).render(<ConfirmProvider><main style={{padding:20}}><AiToolsPanel targets={[]} aiServices={{managed:{available:false},custom:{services:isOpen||unavailable?[service]:[],capability_routes:{},balances:{}},clients:bookkeeping}} acpProfiles={{profiles:[],local_providers:[]}} gatewayStatus={null} gatewayProfiles={[]} dashboardEnabled={false} identity={null} busyAction={null} testResult={null} onRefresh={()=>window.refreshes++} onApplyTarget={noop} onApplyAll={noop} onRemoveAll={noop} onRemoveTarget={noop} onOpenDirectory={noop} onTest={noop} onOpenAccount={noop} onImportAIClient={noop} onRemoveAIClient={noop} onOpenModelSources={noop} onSetBindingMode={noop} onRestartGateway={noop} onStopGateway={noop} onSetGatewayPort={noop} onSaveAcpProfile={noop} onSetAcpProfileEnabled={noop} onRemoveAcpProfile={noop}/></main></ConfirmProvider>);
 `;
 const virtual = resolve(root, '__source-fixture.tsx').replaceAll('\\', '/');
 const server = await createServer({ root, configFile: false, cacheDir: resolve(evidence, 'vite-cache'), plugins: [react(), {
@@ -112,6 +115,35 @@ try {
   assert.equal(await page.getByRole('button', { name: '使用原生账号', exact: true }).count(), 0);
   assert.equal(await page.getByRole('button', { name: '使用 ChatGPT 账号', exact: true }).count(), 0);
   passed.push('unsupported surface exposes no native-account switch');
+  await page.setViewportSize({ width: 1100, height: 950 });
+  await fresh('unreadable');
+  await page.getByRole('alert').filter({ hasText: '已暂停来源变更' }).waitFor();
+  assert.equal(await page.getByRole('button', { name: '使用 ChatGPT 账号', exact: true }).isEnabled(), false);
+  assert.equal(await page.getByRole('button', { name: '使用此服务', exact: true }).count(), 0);
+  assert.equal(await page.getByRole('button', { name: '切到网关', exact: true }).count(), 0);
+  assert.equal(await page.getByText('未由 Agent 托管', { exact: true }).count(), 0);
+  await page.locator('.ai-gateway-advanced > summary').click();
+  assert.equal(await page.getByRole('button', { name: '应用端口', exact: true }).isEnabled(), false);
+  assert.equal(await page.getByRole('button', { name: '停用', exact: true }).isEnabled(), false);
+  assert.equal((await hostCalls()).length, 0);
+  const blockedGeometry = await page.locator('.ai-tool-wire').filter({ has: page.getByText('模型', { exact: true }) }).locator('.ai-tool-wire-state').evaluate(element => ({ width: element.clientWidth, scroll: element.scrollWidth }));
+  assert.ok(blockedGeometry.scroll <= blockedGeometry.width + 1);
+  await page.screenshot({ path: resolve(evidence, 'bindings-unreadable.png'), fullPage: true });
+  await page.getByRole('button', { name: '重新检查', exact: true }).click();
+  assert.equal(await page.evaluate(() => window.refreshes), 1);
+  assert.equal((await hostCalls()).length, 0);
+  passed.push('unreadable bookkeeping is explicit, blocks source/port/stop actions, and refresh submits no mutation');
+
+  await fresh('recovered');
+  await page.getByRole('status').filter({ hasText: '绑定记录已从有效备份恢复' }).waitFor();
+  assert.equal(await page.getByRole('button', { name: '使用 ChatGPT 账号', exact: true }).isEnabled(), true);
+  await page.screenshot({ path: resolve(evidence, 'bindings-recovered.png'), fullPage: true });
+  passed.push('recovered bookkeeping has a visible notice and permits valid source actions');
+
+  await fresh('empty');
+  assert.equal(await page.getByRole('alert').count(), 0);
+  assert.equal(await page.getByRole('button', { name: '使用 ChatGPT 账号', exact: true }).isEnabled(), true);
+  passed.push('valid empty bookkeeping remains distinct from unreadable bookkeeping');
   assert.deepEqual(errors, []);
   writeFileSync(resolve(evidence, 'result.json'), JSON.stringify({ passed, errors, provenance: 'Actual React tools panel; mocked Tauri capability responses, no production account changes' }, null, 2));
   console.log(`${passed.length} client-source browser scenarios passed`);

@@ -4459,6 +4459,13 @@ tr:last-child td { border-bottom: 0; }
 .ai-tool-wire-actions { display: flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: 6px; }
 .ai-tool-source-select { min-height: 28px; max-width: 220px; padding: 0 8px; border: 1px solid var(--border-strong); border-radius: var(--radius); color: var(--text); background: var(--surface); font-size: 12px; }
 .ai-gateway-advanced-dot { display: grid; place-items: center; }
+.ai-gateway-compatibility { padding: var(--space-3); border-top: 1px solid var(--border); font-size: 12px; }
+.ai-gateway-compatibility-heading { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: var(--space-2); }
+.ai-gateway-compatibility p { margin: var(--space-2) 0; overflow-wrap: anywhere; }
+.ai-gateway-compatibility-list { display: grid; gap: var(--space-2); padding: 0; margin: var(--space-2) 0 0; list-style: none; }
+.ai-gateway-compatibility-list li { min-width: 0; display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: var(--space-2); }
+.ai-gateway-compatibility-list li > div { min-width: 0; flex: 1 1 220px; display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px var(--space-2); overflow-wrap: anywhere; }
+.ai-gateway-compatibility-list small { flex-basis: 100%; color: var(--text-muted); }
 .ai-gateway-advanced-body { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2); padding: var(--space-2) var(--space-3); border-top: 1px solid var(--border); }
 /* 本机推理网关是「工具 → 模型」的共享上游，不是列表的脚注：运行中给它一块独立的淡色底，
    与「未检测到 / 连接诊断」的普通折叠区分开。 */

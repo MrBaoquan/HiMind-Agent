@@ -45,7 +45,7 @@ pub(crate) fn ensure_started() -> Result<(), String> {
     if state.is_some() {
         return Ok(());
     }
-    let gateway = InferenceGateway::start(Some(0), Box::new(gateway_bindings), false)?;
+    let gateway = InferenceGateway::start(Some(0), Box::new(try_gateway_bindings), false)?;
     *state = Some(gateway);
     Ok(())
 }
@@ -62,12 +62,25 @@ pub(crate) fn api_base_url() -> Result<String, String> {
 }
 
 pub(crate) fn gateway_bindings() -> Vec<GatewayBinding> {
+    try_gateway_bindings().unwrap_or_default()
+}
+
+fn try_gateway_bindings() -> Result<Vec<GatewayBinding>, String> {
+    use crate::app::inference_gateway::route_snapshot;
+    let paths =
+        route_snapshot::source_paths(ai_services::store_path().map_err(|_| "AI 服务目录不可用。")?);
+    route_snapshot::resolve(b"builtin-gateway", &paths, || Ok(build_gateway_bindings()))
+}
+
+fn build_gateway_bindings() -> (Vec<GatewayBinding>, bool) {
     let mut bindings = Vec::new();
+    let mut complete = true;
     let Ok(services) = ai_services::list() else {
-        return bindings;
+        return (bindings, false);
     };
     for service in services {
         let Ok((service, api_key)) = ai_services::load_secret(&service.id) else {
+            complete = false;
             continue;
         };
         let mut models = Vec::with_capacity(service.models.len() + 1);
@@ -87,7 +100,7 @@ pub(crate) fn gateway_bindings() -> Vec<GatewayBinding> {
             ));
         }
     }
-    bindings
+    (bindings, complete)
 }
 
 pub(crate) fn model_alias(service_id: &str, model: &str) -> String {
@@ -155,6 +168,7 @@ fn binding_from_parts(
         base_url: base_url.trim().to_string(),
         api_key: api_key.to_string(),
         token: token().to_string(),
+        allow_legacy_tokenless: false,
         platform_metered: false,
     }
 }

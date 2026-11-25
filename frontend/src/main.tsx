@@ -547,7 +547,7 @@ function AgentApp() {
    * 连不上上游的客户端，而用户看不出这两件事的因果关系。
    */
   async function stopGatewayAndUnbind() {
-    const affected = inferenceGateway?.gateway_clients.length ?? 0;
+    const affected = inferenceGateway?.gateway_clients?.length ?? 0;
     const accepted = await confirm({
       title: '停用本机推理网关？',
       description: affected

@@ -6,8 +6,24 @@
 //!
 //! P1 只做直通：入口协议与上游协议一致时原样转发。协议互译属 P2（见 0113）。
 
+pub(crate) mod access_policy;
+mod connection_control;
+mod downstream;
+mod persistence;
+mod request_guard;
+mod request_policy;
+mod request_runtime;
+mod request_trace;
+pub(crate) mod route_snapshot;
+mod service_admission;
+mod transport_dns;
+mod transport_pool;
+mod transport_runtime;
+use persistence::Event as GatewayEvent;
+use request_guard::{parse_head, Rejection as RequestRejection};
+use request_runtime::{send_request, RequestScope, UpstreamError, UpstreamResponse};
+
 use serde_json::{json, Value};
-use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap};
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -19,7 +35,9 @@ use std::time::{Duration, Instant};
 
 use crate::app::reasoning_tags::{sanitize_reasoning_tags, ReasoningTagSanitizer};
 use crate::store::ai_services::{upstream_endpoint_url, AIServiceProtocol, UpstreamEndpoint};
-use crate::store::local_usage::{self, LocalUsageRecord};
+#[cfg(test)]
+use crate::store::local_usage;
+use crate::store::local_usage::LocalUsageRecord;
 
 const HEADER_LIMIT: usize = 64 * 1024;
 /// 本机是受信任的规格化边界：入口允许容纳客户端已经生成的大历史，
@@ -53,7 +71,7 @@ fn inbound_body_limit_bytes() -> usize {
     inbound_body_limit_mib() * 1024 * 1024
 }
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
-const REQUEST_TIMEOUT: Duration = Duration::from_secs(600);
+const REQUEST_TIMEOUT: Duration = request_policy::DEFAULT_REQUEST_LIMIT;
 const SSE_LINE_LIMIT: usize = 1024 * 1024;
 const ANTHROPIC_VERSION: &str = "2023-06-01";
 /// 默认端口：客户端配置里写死的地址必须跨重启稳定，否则每次启动都要重写配置。
@@ -66,12 +84,6 @@ pub(crate) const GATEWAY_PORT_ENV: &str = "HIMIND_AGENT_GATEWAY_PORT";
 
 /// 网关端口的持久化设置文件（与注入簿记同目录，随 profile 隔离）。
 const GATEWAY_CONFIG_FILE: &str = "gateway.json";
-
-#[derive(Debug, Default, serde::Serialize, serde::Deserialize)]
-struct GatewayConfig {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    port: Option<u16>,
-}
 
 fn gateway_config_path(state_path: &Path) -> PathBuf {
     state_path
@@ -92,16 +104,25 @@ fn resolve_gateway_port(env_override: Option<u16>, stored: Option<u16>) -> u16 {
         .unwrap_or(DEFAULT_GATEWAY_PORT)
 }
 
+/// Best-effort gateway persistence counters; no filesystem access.
+pub(crate) fn persistence_diagnostics() -> Value {
+    persistence::diagnostics()
+}
+
 /// 当前生效的网关端口。
 pub(crate) fn configured_port(state_path: &Path) -> u16 {
-    let env_override = std::env::var(GATEWAY_PORT_ENV)
+    let env_override = environment_port();
+    let stored = access_policy::read(state_path)
         .ok()
-        .and_then(|value| value.trim().parse::<u16>().ok());
-    let stored = std::fs::read(gateway_config_path(state_path))
-        .ok()
-        .and_then(|content| serde_json::from_slice::<GatewayConfig>(&content).ok())
-        .and_then(|config| config.port);
+        .and_then(|snapshot| snapshot.port());
     resolve_gateway_port(env_override, stored)
+}
+
+pub(crate) fn environment_port() -> Option<u16> {
+    std::env::var(GATEWAY_PORT_ENV)
+        .ok()
+        .and_then(|value| value.trim().parse::<u16>().ok())
+        .filter(|port| *port != 0)
 }
 
 /// 持久化网关端口。`0` 不合法。
@@ -109,14 +130,7 @@ pub(crate) fn configured_port(state_path: &Path) -> u16 {
 /// 调用方必须保证改端口不会留下指向死端口的客户端配置——见
 /// `commands::set_inference_gateway_port` 的前置检查。
 pub(crate) fn set_configured_port(state_path: &Path, port: u16) -> Result<(), String> {
-    if port == 0 {
-        return Err("端口必须在 1-65535 之间。".to_string());
-    }
-    let path = gateway_config_path(state_path);
-    let _lock = crate::store::atomic_file::lock(&path).map_err(|error| error.to_string())?;
-    let bytes = serde_json::to_vec_pretty(&GatewayConfig { port: Some(port) })
-        .map_err(|error| error.to_string())?;
-    crate::store::atomic_file::atomic_write(&path, &bytes).map_err(|error| error.to_string())
+    access_policy::set_port(state_path, port)
 }
 
 /// 已启动网关的地址。客户端注入与状态查询都从这里取，避免各处各自猜端口。
@@ -189,21 +203,26 @@ pub(crate) fn status() -> (bool, String, u16, String, String) {
 
 pub(crate) fn ensure_started(
     preferred_port: Option<u16>,
-    resolver: Box<dyn Fn() -> Vec<GatewayBinding> + Send + Sync>,
+    resolver: Box<dyn Fn() -> BindingResolution + Send + Sync>,
+    require_preferred_port: bool,
 ) -> Result<(), String> {
     let mut state = gateway_state()
         .lock()
         .map_err(|_| "本机推理网关状态不可用".to_string())?;
-    if state.gateway.is_some() {
+    if let Some(gateway) = &state.gateway {
+        if require_preferred_port && preferred_port != Some(gateway.port) {
+            return Err("当前网关端口与已有绑定或指定端口不一致，请核对后重启。".into());
+        }
         return Ok(());
     }
-    start_locked(&mut state, preferred_port, resolver)
+    start_locked(&mut state, preferred_port, resolver, require_preferred_port)
 }
 
 /// 重启：先停监听再起。用于端口被释放、异常退出后的恢复。
 pub(crate) fn restart(
     preferred_port: Option<u16>,
-    resolver: Box<dyn Fn() -> Vec<GatewayBinding> + Send + Sync>,
+    resolver: Box<dyn Fn() -> BindingResolution + Send + Sync>,
+    require_preferred_port: bool,
 ) -> Result<(), String> {
     let mut state = gateway_state()
         .lock()
@@ -211,7 +230,7 @@ pub(crate) fn restart(
     if let Some(mut gateway) = state.gateway.take() {
         gateway.stop();
     }
-    start_locked(&mut state, preferred_port, resolver)
+    start_locked(&mut state, preferred_port, resolver, require_preferred_port)
 }
 
 /// 停止监听。返回此前是否在运行。绑定数据不动，由调用方决定要不要一并解除。
@@ -228,13 +247,24 @@ pub(crate) fn stop() -> bool {
     }
 }
 
+pub(crate) fn report_start_failure(error: &str) {
+    if let Ok(mut state) = gateway_state().lock() {
+        if state.gateway.is_none() {
+            state.last_error = error.to_owned();
+            state.notice.clear();
+        }
+    }
+}
+
 fn start_locked(
     state: &mut GatewayState,
     preferred_port: Option<u16>,
-    resolver: Box<dyn Fn() -> Vec<GatewayBinding> + Send + Sync>,
+    resolver: Box<dyn Fn() -> BindingResolution + Send + Sync>,
+    require_preferred_port: bool,
 ) -> Result<(), String> {
-    let has_bindings = !resolver().is_empty();
-    match InferenceGateway::start(preferred_port, resolver, has_bindings) {
+    // Raw registration occupancy was checked under the outer registry lease.
+    // Never resolve/decrypt while holding gateway_state (opposite lock order).
+    match InferenceGateway::start(preferred_port, resolver, require_preferred_port) {
         Ok(gateway) => {
             state.notice = gateway.notice.clone();
             state.last_error.clear();
@@ -261,7 +291,7 @@ pub(crate) struct GatewayBinding {
     pub entry_protocol: String,
     /// 客户端看到的稳定模型别名。
     pub exposed_model: String,
-    /// 该服务声明的模型目录，用于没有令牌时的模型名兜底归属。
+    /// 该服务声明的模型目录；不作为免令牌归属的模糊兜底。
     pub models: Vec<String>,
     /// 绑定的默认模型：翻译请求时作为模型名的兜底。
     pub default_model: String,
@@ -273,6 +303,8 @@ pub(crate) struct GatewayBinding {
     pub base_url: String,
     pub api_key: String,
     pub token: String,
+    /// 显式绑定当前凭据与路由集合的旧客户端兼容；默认关闭。
+    pub allow_legacy_tokenless: bool,
     /// 上游是平台托管服务：以平台口径为准，本机合计里排除。
     pub platform_metered: bool,
 }
@@ -296,25 +328,28 @@ impl std::fmt::Debug for GatewayBinding {
             .field("base_url", &self.base_url)
             .field("api_key", &"<redacted>")
             .field("token", &"<redacted>")
+            .field("allow_legacy_tokenless", &self.allow_legacy_tokenless)
             .field("platform_metered", &self.platform_metered)
             .finish()
     }
 }
 
 fn route_health_identity(binding: &GatewayBinding) -> String {
-    format!(
-        "{}|{}|{}|{}",
-        binding.service.trim(),
-        binding.base_url.trim().trim_end_matches('/'),
-        binding.upstream_model.trim(),
-        binding.protocol.trim()
+    crate::store::ai_route_health::identity(
+        &binding.service,
+        &binding.base_url,
+        &binding.upstream_model,
+        &binding.protocol,
+        &binding.api_key,
     )
 }
 
-type BindingResolver = Arc<dyn Fn() -> Vec<GatewayBinding> + Send + Sync>;
+pub(crate) type BindingResolution = Result<Vec<GatewayBinding>, String>;
+type BindingResolver = Arc<dyn Fn() -> BindingResolution + Send + Sync>;
 
 #[derive(Debug, PartialEq, Eq)]
 enum GatewayError {
+    ConfigurationUnavailable,
     UnknownToken,
     AmbiguousModel,
     UnknownModel,
@@ -327,6 +362,7 @@ enum GatewayError {
 impl GatewayError {
     fn code(&self) -> &'static str {
         match self {
+            Self::ConfigurationUnavailable => "himind_gateway_configuration_unavailable",
             Self::UnknownToken => "himind_gateway_unknown_token",
             Self::AmbiguousModel => "himind_gateway_ambiguous_binding",
             Self::UnknownModel => "himind_gateway_unknown_model",
@@ -338,6 +374,9 @@ impl GatewayError {
 
     fn message(&self) -> &'static str {
         match self {
+            Self::ConfigurationUnavailable => {
+                "AI 客户端绑定记录不可用，请检查文件权限或恢复有效备份后重试"
+            }
             Self::UnknownToken => "本机令牌无效，请在 AI 连接页重新注入",
             Self::AmbiguousModel => "请求没有携带可识别的本机令牌，且模型名对应多个绑定",
             Self::UnknownModel => "请求的模型不在当前聚合入口中",
@@ -366,9 +405,12 @@ impl InferenceGateway {
     /// 只有在还没有任何绑定时才允许退到临时端口，并把这件事记成提示。
     pub(crate) fn start(
         preferred_port: Option<u16>,
-        resolver: Box<dyn Fn() -> Vec<GatewayBinding> + Send + Sync>,
+        resolver: Box<dyn Fn() -> BindingResolution + Send + Sync>,
         require_preferred_port: bool,
     ) -> Result<Self, String> {
+        if require_preferred_port && preferred_port.filter(|port| *port != 0).is_none() {
+            return Err("已有绑定或指定端口时必须使用有效的固定端口。".into());
+        }
         let mut notice = String::new();
         let listener = match preferred_port {
             Some(port) if port > 0 => match TcpListener::bind(("127.0.0.1", port)) {
@@ -392,6 +434,9 @@ impl InferenceGateway {
             _ => TcpListener::bind("127.0.0.1:0")
                 .map_err(|error| format!("无法启动本机推理网关：{error}"))?,
         };
+        persistence::initialize();
+        let persistence_destination = persistence::Destination::capture();
+        persistence::prime_observations(persistence_destination.clone());
         listener
             .set_nonblocking(true)
             .map_err(|error| format!("无法配置本机推理网关：{error}"))?;
@@ -400,51 +445,46 @@ impl InferenceGateway {
             .map_err(|error| format!("无法读取本机推理网关地址：{error}"))?
             .port();
         let shutdown = Arc::new(AtomicBool::new(false));
-        let active = Arc::new(AtomicUsize::new(0));
         let worker_shutdown = Arc::clone(&shutdown);
-        let worker_active = Arc::clone(&active);
         let resolver: BindingResolver = Arc::from(resolver);
         let worker = thread::Builder::new()
             .name("himind-inference-gateway".to_string())
             .spawn(move || {
+                let mut connections = connection_control::Connections::new();
                 while !worker_shutdown.load(Ordering::Acquire) {
+                    connections.sweep();
                     match listener.accept() {
                         Ok((stream, _)) => {
-                            if worker_active
-                                .fetch_update(Ordering::AcqRel, Ordering::Acquire, |current| {
-                                    (current < MAX_CONNECTIONS).then_some(current + 1)
-                                })
-                                .is_err()
-                            {
-                                let mut stream = stream;
-                                let _ = write_json_error(
-                                    &mut stream,
-                                    503,
-                                    "himind_gateway_busy",
-                                    "本机推理网关连接数已满",
-                                );
-                                continue;
-                            }
-                            let connection_active = Arc::clone(&worker_active);
+                            let accepted = Instant::now();
+                            let limit = upstream_request_timeout();
+                            let connection = match connections.track_at(&stream, accepted, limit) {
+                                Ok(Some(connection)) => connection,
+                                Ok(None) => {
+                                    connection_control::reject_overload(stream);
+                                    continue;
+                                }
+                                Err(_) => continue,
+                            };
                             let connection_resolver = Arc::clone(&resolver);
-                            let spawn = thread::Builder::new()
+                            let persistence_destination = persistence_destination.clone();
+                            let _ = thread::Builder::new()
                                 .name("himind-inference-gateway-connection".to_string())
                                 .spawn(move || {
-                                    if let Err(error) =
-                                        handle_connection(stream, &connection_resolver)
-                                    {
+                                    if let Err(error) = handle_connection(
+                                        stream,
+                                        &connection_resolver,
+                                        Arc::clone(&connection.lifetime),
+                                        persistence_destination,
+                                    ) {
                                         let kind = error.kind();
                                         if kind != std::io::ErrorKind::ConnectionReset
                                             && kind != std::io::ErrorKind::BrokenPipe
+                                            && !connection.cancelled.load(Ordering::Acquire)
                                         {
                                             eprintln!("本机推理网关连接已关闭：{error}");
                                         }
                                     }
-                                    connection_active.fetch_sub(1, Ordering::AcqRel);
                                 });
-                            if spawn.is_err() {
-                                worker_active.fetch_sub(1, Ordering::AcqRel);
-                            }
                         }
                         Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
                             thread::sleep(Duration::from_millis(25));
@@ -501,18 +541,36 @@ enum RequestRead {
     Request(RequestHead, Vec<u8>),
     Empty,
     TooLarge { actual: usize, limit: usize },
+    Rejected(RequestRejection),
 }
 
-fn handle_connection(stream: TcpStream, resolver: &BindingResolver) -> std::io::Result<()> {
+fn handle_connection(
+    stream: TcpStream,
+    resolver: &BindingResolver,
+    lifetime: Arc<connection_control::Lifetime>,
+    persistence_destination: Option<Arc<persistence::Destination>>,
+) -> std::io::Result<()> {
+    let started = lifetime.started;
+    let _request_scope = RequestScope::enter_with_lifetime(
+        lifetime,
+        request_policy::DEFAULT_MAX_ATTEMPTS,
+        persistence_destination,
+    );
     let mut stream = stream;
-    // Windows 上 accept 出来的套接字会继承 listener 的非阻塞标志；本模块的
-    // 读写是阻塞语义，所以必须显式切回阻塞，否则会拿到 WSAEWOULDBLOCK。
-    stream.set_nonblocking(false)?;
+    // Wire uses bounded nonblocking waits for both ingress and delivery, so
+    // cancellation does not depend on shutdown interrupting a pending OS call.
     let _ = stream.set_nodelay(true);
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(60)));
-    let _ = stream.set_write_timeout(Some(Duration::from_secs(60)));
-    let (head, body) = match read_request(&mut stream)? {
+    let mut stream = downstream::Wire::new(&mut stream);
+    let (head, body) = match read_gateway_request(&mut stream)? {
         RequestRead::Empty => return Ok(()),
+        RequestRead::Rejected(rejection) => {
+            return write_json_error(
+                &mut stream,
+                rejection.status(),
+                rejection.code(),
+                rejection.message(),
+            );
+        }
         RequestRead::TooLarge { actual, limit } => {
             let message = format!(
                 "请求体约 {:.1} MiB，超过本机网关 {} MiB 入站上限。请新建会话或减少图片/附件后重试。",
@@ -528,9 +586,15 @@ fn handle_connection(stream: TcpStream, resolver: &BindingResolver) -> std::io::
         }
         RequestRead::Request(head, body) => (head, body),
     };
-    match route(&mut stream, resolver, &head, &body) {
+    match route(&mut stream, resolver, &head, &body, started) {
         Ok(()) => Ok(()),
         Err(GatewayError::Answered) => Ok(()),
+        Err(GatewayError::ConfigurationUnavailable) => write_json_error(
+            &mut stream,
+            503,
+            GatewayError::ConfigurationUnavailable.code(),
+            GatewayError::ConfigurationUnavailable.message(),
+        ),
         Err(GatewayError::UnsupportedPath) => write_json_error(
             &mut stream,
             404,
@@ -547,31 +611,75 @@ fn handle_connection(stream: TcpStream, resolver: &BindingResolver) -> std::io::
     }
 }
 
+#[cfg(test)]
 fn read_request(stream: &mut TcpStream) -> std::io::Result<RequestRead> {
+    read_request_inner(&mut downstream::Wire::fixture(stream), false)
+}
+
+fn read_gateway_request(stream: &mut downstream::Wire<'_>) -> std::io::Result<RequestRead> {
+    read_request_inner(stream, true)
+}
+
+fn read_request_chunk(
+    stream: &mut downstream::Wire<'_>,
+    buffer: &mut [u8],
+    guarded: bool,
+) -> std::io::Result<usize> {
+    if guarded {
+        request_runtime::remaining_read_timeout()?;
+    }
+    stream.read(buffer)
+}
+
+fn read_request_inner(
+    stream: &mut downstream::Wire<'_>,
+    guarded: bool,
+) -> std::io::Result<RequestRead> {
     let mut buffer = Vec::<u8>::with_capacity(8192);
     let mut chunk = [0_u8; 8192];
     let head_end = loop {
         if let Some(position) = find_head_end(&buffer) {
+            if position > HEADER_LIMIT {
+                return Ok(RequestRead::Rejected(RequestRejection::HeaderTooLarge));
+            }
             break position;
         }
         if buffer.len() > HEADER_LIMIT {
-            return Ok(RequestRead::Empty);
+            return Ok(RequestRead::Rejected(RequestRejection::HeaderTooLarge));
         }
-        let read = stream.read(&mut chunk)?;
+        let read = read_request_chunk(stream, &mut chunk, guarded)?;
         if read == 0 {
             return Ok(RequestRead::Empty);
         }
         buffer.extend_from_slice(&chunk[..read]);
     };
-    let head_text = String::from_utf8_lossy(&buffer[..head_end]).to_string();
-    let head =
-        parse_head(&head_text).ok_or_else(|| std::io::Error::other("malformed request head"))?;
-    let content_length = head
-        .headers
-        .get("content-length")
-        .and_then(|value| value.trim().parse::<usize>().ok())
-        .unwrap_or(0);
-    // 超限请求在发送 100 Continue 之前直接拒绝，避免客户端继续上传几十 MiB。
+    let head = match std::str::from_utf8(&buffer[..head_end])
+        .ok()
+        .and_then(parse_head)
+    {
+        Some(head) => head,
+        None => return Ok(RequestRead::Rejected(RequestRejection::Malformed)),
+    };
+    if guarded {
+        if let Err(rejection) = request_guard::validate(&head, stream.local_addr()?) {
+            return Ok(RequestRead::Rejected(rejection));
+        }
+    }
+    // No request dechunker exists. Do not guess framing or authorize a partial
+    // body when Transfer-Encoding competes with Content-Length.
+    if head.headers.contains_key("transfer-encoding") {
+        return Ok(RequestRead::Rejected(RequestRejection::TransferEncoding));
+    }
+    let content_length = match head.headers.get("content-length") {
+        None => 0,
+        Some(value) if !value.is_empty() && value.bytes().all(|byte| byte.is_ascii_digit()) => {
+            match value.parse::<usize>() {
+                Ok(length) => length,
+                Err(_) => return Ok(RequestRead::Rejected(RequestRejection::Malformed)),
+            }
+        }
+        Some(_) => return Ok(RequestRead::Rejected(RequestRejection::Malformed)),
+    };
     let inbound_limit = inbound_body_limit_bytes();
     if content_length > inbound_limit {
         return Ok(RequestRead::TooLarge {
@@ -579,49 +687,30 @@ fn read_request(stream: &mut TcpStream) -> std::io::Result<RequestRead> {
             limit: inbound_limit,
         });
     }
-    // .NET 系客户端（HttpClient 默认）会先发 `Expect: 100-continue` 再等应答；
-    // 不回 100 就会被判定为连接错误，请求根本到不了转发逻辑。
-    if head
-        .headers
-        .get("expect")
-        .is_some_and(|value| value.eq_ignore_ascii_case("100-continue"))
-    {
+    if let Some(expectation) = head.headers.get("expect") {
+        if !expectation.eq_ignore_ascii_case("100-continue") {
+            return Ok(RequestRead::Rejected(RequestRejection::Expectation));
+        }
+        // Host, Origin, browser metadata, method, media type and framing have
+        // already passed; rejected browser calls never receive 100 Continue.
         stream.write_all(b"HTTP/1.1 100 Continue\r\n\r\n")?;
         stream.flush()?;
     }
     let mut body = buffer[head_end + 4..].to_vec();
     while body.len() < content_length {
-        let read = stream.read(&mut chunk)?;
+        let remaining = (content_length - body.len()).min(chunk.len());
+        let read = read_request_chunk(stream, &mut chunk[..remaining], guarded)?;
         if read == 0 {
-            break;
+            return Ok(RequestRead::Rejected(RequestRejection::Malformed));
         }
         body.extend_from_slice(&chunk[..read]);
     }
     body.truncate(content_length);
     Ok(RequestRead::Request(head, body))
 }
+
 fn find_head_end(buffer: &[u8]) -> Option<usize> {
     buffer.windows(4).position(|window| window == b"\r\n\r\n")
-}
-
-fn parse_head(text: &str) -> Option<RequestHead> {
-    let mut lines = text.split("\r\n");
-    let request_line = lines.next()?;
-    let mut parts = request_line.split_whitespace();
-    let method = parts.next()?.to_ascii_uppercase();
-    let target = parts.next()?;
-    let path = target.split('?').next().unwrap_or(target).to_string();
-    let mut headers = HashMap::new();
-    for line in lines {
-        if let Some((name, value)) = line.split_once(':') {
-            headers.insert(name.trim().to_ascii_lowercase(), value.trim().to_string());
-        }
-    }
-    Some(RequestHead {
-        method,
-        path,
-        headers,
-    })
 }
 
 /// 入口路径 → 该路径要求的协议族。互译属 P2，因此这里只接受同族请求。
@@ -641,23 +730,43 @@ fn path_protocol(path: &str) -> Option<&'static str> {
     }
 }
 
+fn token_matches(expected: &str, presented: &str) -> bool {
+    !expected.is_empty()
+        && expected.len() == presented.len()
+        && expected
+            .bytes()
+            .zip(presented.bytes())
+            .fold(0u8, |diff, (left, right)| diff | (left ^ right))
+            == 0
+}
+
 fn token_from_headers(headers: &HashMap<String, String>) -> Option<String> {
-    if let Some(value) = headers.get("authorization") {
-        let value = value.trim();
-        if let Some(token) = value
-            .strip_prefix("Bearer ")
-            .or_else(|| value.strip_prefix("bearer "))
-        {
-            let token = token.trim();
-            if !token.is_empty() {
-                return Some(token.to_string());
-            }
-        }
+    fn valid(value: &str) -> Option<&str> {
+        let value = value.trim_matches([' ', '\t']);
+        (!value.is_empty()
+            && value.len() <= 512
+            && value.bytes().all(|byte| byte.is_ascii_graphic()))
+        .then_some(value)
     }
-    headers
-        .get("x-api-key")
-        .map(|value| value.trim().to_string())
-        .filter(|value| !value.is_empty())
+    let bearer = match headers.get("authorization") {
+        None => None,
+        Some(value) => {
+            let (scheme, value) = value.split_once(' ')?;
+            if !scheme.eq_ignore_ascii_case("Bearer") {
+                return None;
+            }
+            Some(valid(value)?)
+        }
+    };
+    let api_key = match headers.get("x-api-key") {
+        None => None,
+        Some(value) => Some(valid(value)?),
+    };
+    match (bearer, api_key) {
+        (Some(left), Some(right)) if !token_matches(left, right) => None,
+        (Some(token), _) | (_, Some(token)) => Some(token.to_string()),
+        _ => None,
+    }
 }
 
 fn model_from_body(body: &[u8]) -> Option<String> {
@@ -672,8 +781,8 @@ fn model_from_body(body: &[u8]) -> Option<String> {
 /// 令牌优先定位客户端/Profile，再按请求模型选择具体路由。
 ///
 /// 同一 Profile 的多个模型共享同一个令牌，因此不能再像单服务绑定那样
-/// “令牌命中第一个 binding 就返回”。没有令牌时只保留旧的模型名兜底，
-/// 且仍然要求全局唯一。
+/// “令牌命中第一个 binding 就返回”。没有令牌时默认拒绝；仅显式授权的旧兼容
+/// 可按精确别名在单一客户端/令牌作用域内匹配，并拒绝浏览器来源。
 /// 客户端声明的接入表面。Claude Desktop 的选择器只保留 Anthropic 形态的模型名，
 /// 所以网关必须对这一个表面把聚合模型名换成 `claude-himind-*` 别名，并在请求
 /// 进来时按别名反查回原始绑定。只写不读的标记头等于没实现。
@@ -718,11 +827,12 @@ const ONE_MILLION_SUFFIX: &str = "[1m]";
 /// 不能拿去做绑定匹配，否则会误报 UnknownModel。
 fn trim_context_suffix(model: &str) -> &str {
     let trimmed = model.trim();
-    if trimmed.len() >= ONE_MILLION_SUFFIX.len()
-        && trimmed[trimmed.len() - ONE_MILLION_SUFFIX.len()..]
-            .eq_ignore_ascii_case(ONE_MILLION_SUFFIX)
+    let suffix_start = trimmed.len().saturating_sub(ONE_MILLION_SUFFIX.len());
+    if trimmed
+        .get(suffix_start..)
+        .is_some_and(|suffix| suffix.eq_ignore_ascii_case(ONE_MILLION_SUFFIX))
     {
-        return trimmed[..trimmed.len() - ONE_MILLION_SUFFIX.len()].trim();
+        return trimmed[..suffix_start].trim();
     }
     trimmed
 }
@@ -758,33 +868,48 @@ fn authorize_candidates(
     bindings: &[GatewayBinding],
     headers: &HashMap<String, String>,
     body: &[u8],
-    _required_protocol: &str,
+    required_protocol: &str,
 ) -> Result<Vec<GatewayBinding>, GatewayError> {
     let model = model_from_body(body);
-    let token = token_from_headers(headers);
-    let scoped = if let Some(token) = token.as_deref() {
-        let matched = bindings
-            .iter()
-            .filter(|binding| binding.token == token)
-            .collect::<Vec<_>>();
-        if matched.is_empty() {
+    let Some(token) = token_from_headers(headers) else {
+        // An attempted but invalid credential is never an opt-in to weaker auth.
+        // Browser calls, even same-origin, cannot use the native legacy grant.
+        if headers.keys().any(|name| {
+            matches!(name.as_str(), "authorization" | "x-api-key" | "origin")
+                || name.starts_with("sec-fetch-")
+        }) {
             return Err(GatewayError::UnknownToken);
         }
-        matched
-    } else {
         let model = model.as_deref().ok_or(GatewayError::UnknownToken)?;
         let matched = bindings
             .iter()
             .filter(|binding| {
-                binding_has_model(binding, model) || is_claude_desktop_alias(binding, model)
+                binding_exposed_model(binding) == model || is_claude_desktop_alias(binding, model)
             })
             .collect::<Vec<_>>();
-        if matched.is_empty() {
+        let first = matched.first().ok_or(GatewayError::UnknownToken)?;
+        if matched.iter().any(|binding| {
+            binding.client != first.client || !token_matches(&binding.token, &first.token)
+        }) {
+            return Err(GatewayError::AmbiguousModel);
+        }
+        if matched.iter().any(|binding| {
+            !binding.allow_legacy_tokenless || binding.entry_protocol != required_protocol
+        }) {
             return Err(GatewayError::UnknownToken);
         }
-        matched
+        return Ok(matched
+            .into_iter()
+            .map(|binding| with_requested_alias(binding.clone(), model))
+            .collect());
     };
-
+    let scoped = bindings
+        .iter()
+        .filter(|binding| token_matches(&binding.token, &token))
+        .collect::<Vec<_>>();
+    if scoped.is_empty() {
+        return Err(GatewayError::UnknownToken);
+    }
     if let Some(model) = model.as_deref() {
         let exact = scoped
             .iter()
@@ -792,21 +917,13 @@ fn authorize_candidates(
                 binding_exposed_model(binding) == model || is_claude_desktop_alias(binding, model)
             })
             .collect::<Vec<_>>();
-        if token.is_some() {
-            if exact.is_empty() {
-                return Err(GatewayError::UnknownModel);
-            }
-            return Ok(exact
-                .into_iter()
-                .map(|binding| with_requested_alias((*binding).clone(), model))
-                .collect());
+        if exact.is_empty() {
+            return Err(GatewayError::UnknownModel);
         }
-        if exact.len() == 1 {
-            return Ok(vec![with_requested_alias((*exact[0]).clone(), model)]);
-        }
-        if exact.len() > 1 {
-            return Err(GatewayError::AmbiguousModel);
-        }
+        return Ok(exact
+            .into_iter()
+            .map(|binding| with_requested_alias((*binding).clone(), model))
+            .collect());
     }
     if scoped.len() == 1 {
         return Ok(vec![scoped[0].clone()]);
@@ -829,14 +946,6 @@ fn binding_exposed_model(binding: &GatewayBinding) -> &str {
     }
 }
 
-/// 绑定的模型目录来自服务定义；旧绑定用模型列表判定，新绑定使用 exposed_model。
-fn binding_has_model(binding: &GatewayBinding, model: &str) -> bool {
-    binding_exposed_model(binding) == trim_context_suffix(model)
-        || binding
-            .models
-            .iter()
-            .any(|candidate| candidate.trim() == model)
-}
 /// 绑定里的上游协议字符串来自持久化数据；解析失败按 OpenAI Chat 兜底。
 fn upstream_protocol(protocol: &str) -> AIServiceProtocol {
     AIServiceProtocol::parse(protocol).unwrap_or(AIServiceProtocol::OpenaiChat)
@@ -999,31 +1108,16 @@ fn response_unsupported_tools_fallback(body: &[u8]) -> Option<Vec<u8>> {
 }
 
 struct ResponsesFallbackOutcome {
-    response: reqwest::blocking::Response,
+    response: UpstreamResponse,
     /// 仅在真正执行过回退时返回改写后的请求体；调用方用它做诊断。
     body: Option<Vec<u8>>,
     applied: Vec<&'static str>,
 }
 
-/// 路由健康只根据“上游是否可用”判断：401/403/429/5xx/网络失败进入冷却，
-/// 2xx 立即恢复。400/422 是兼容性问题，不应把整条路由判死。
-fn mark_route_outcome(binding: &GatewayBinding, status: u16) {
-    if matches!(status, 401 | 403 | 408 | 429 | 500 | 502 | 503 | 504) {
-        let failures = crate::store::ai_route_health::mark_failure(&route_health_identity(binding));
-        crate::approval::manager::append_event_log(
-            "warn",
-            &format!(
-                "本机网关路由进入冷却：id={} model={} status={status} failures={failures}",
-                binding.id, binding.upstream_model
-            ),
-        );
-    } else if status < 400 {
-        crate::store::ai_route_health::mark_success(&route_health_identity(binding));
-    }
-}
-
+#[cfg(test)]
 fn route_status_is_retryable(status: u16) -> bool {
-    matches!(status, 401 | 403 | 408 | 429 | 500 | 502 | 503 | 504)
+    request_policy::FailureClass::from_http(status, &[])
+        .is_some_and(request_policy::FailureClass::permits_failover)
 }
 
 /// 首次写出前的同请求路由切换：按候选顺序发送，遇到可重试状态/网络错误就换下一条。
@@ -1032,51 +1126,99 @@ fn send_with_route_failover<F>(
     candidates: &[GatewayBinding],
     active: &std::cell::Cell<usize>,
     send: &mut F,
-) -> reqwest::Result<reqwest::blocking::Response>
+) -> Result<UpstreamResponse, UpstreamError>
 where
-    F: FnMut(&GatewayBinding) -> reqwest::Result<reqwest::blocking::Response>,
+    F: FnMut(&GatewayBinding) -> Result<UpstreamResponse, UpstreamError>,
 {
+    use crate::store::ai_route_health::{self, Outcome};
+    let mut last = None;
     for (index, candidate) in candidates.iter().enumerate() {
-        let has_next = index + 1 < candidates.len();
+        request_runtime::remaining_time()?;
+        let identity = route_health_identity(candidate);
+        // Observe cooling before joining a service queue, but reserve the unique
+        // half-open probe only after service occupancy is available.
+        let cooling = !ai_route_health::is_healthy(&identity);
+        request_runtime::trace_route(&identity, cooling);
+        if cooling {
+            continue;
+        }
+        let service_permit =
+            request_runtime::acquire_service(&candidate.service, &candidate.api_key)?;
+        let Ok(permit) = ai_route_health::admit(&identity) else {
+            request_runtime::trace_route(&identity, true);
+            continue;
+        };
         match send(candidate) {
-            Ok(response) => {
-                let status = response.status().as_u16();
-                if has_next && route_status_is_retryable(status) {
-                    let next = &candidates[index + 1];
-                    crate::approval::manager::append_event_log(
-                        "warn",
-                        &format!(
-                            "本机网关路由切换：from={} to={} model={} status={status}",
-                            candidate.id, next.id, candidate.upstream_model
-                        ),
-                    );
-                    mark_route_outcome(candidate, status);
-                    let _ = read_error_body(response);
-                    continue;
+            Ok(mut response) => {
+                if response.status().is_success() {
+                    // Successful headers only pin the lease. The validated body
+                    // and protocol terminal event decide the final outcome.
+                    request_runtime::defer_route_outcome(identity, permit)?;
+                    response.hold_service_permit(service_permit);
+                    active.set(index);
+                    return Ok(response);
                 }
-                active.set(index);
-                return Ok(response);
+                let class = response.failure_class();
+                request_runtime::remaining_time()?;
+                let cooldown = class.and_then(|class| class.cooldown(response.retry_after()));
+                permit.finish(cooldown.map_or(Outcome::Healthy, Outcome::Failure));
+                let can_switch = class.is_some_and(request_policy::FailureClass::permits_failover);
+                if !can_switch {
+                    response.hold_service_permit(service_permit);
+                    active.set(index);
+                    return Ok(response);
+                }
+                // Keep the most recent real rejection if every later route is
+                // denied by its circuit; never replace it with a synthetic error.
+                last = Some((index, Ok(response)));
             }
             Err(error) => {
-                if has_next {
-                    let next = &candidates[index + 1];
-                    crate::approval::manager::append_event_log(
-                        "warn",
-                        &format!(
-                            "本机网关路由切换：from={} to={} model={} network_error={error}",
-                            candidate.id, next.id, candidate.upstream_model
-                        ),
-                    );
+                if !error.permits_failover() {
+                    permit.finish(Outcome::Abandoned);
+                    return Err(error);
                 }
-                mark_route_outcome(candidate, 503);
-                if has_next {
-                    continue;
-                }
-                return Err(error);
+                let class = error.failure_class().expect("transport failure class");
+                permit.finish(Outcome::Failure(
+                    class.cooldown(None).expect("transport cooldown"),
+                ));
+                last = Some((index, Err(error)));
             }
         }
     }
-    unreachable!("route candidates are never empty")
+    match last {
+        Some((index, response)) => {
+            active.set(index);
+            response
+        }
+        None => Err(UpstreamError::CircuitUnavailable),
+    }
+}
+
+/// Retain only the diagnostic request body for the HTTP outcome returned by
+/// route failover. A later admitted send supersedes it even if transport fails;
+/// cooling candidates do not enter the callback, preserving the last rejection.
+fn send_with_route_failover_details<F>(
+    candidates: &[GatewayBinding],
+    active: &std::cell::Cell<usize>,
+    send: &mut F,
+) -> Result<ResponsesFallbackOutcome, UpstreamError>
+where
+    F: FnMut(&GatewayBinding) -> Result<ResponsesFallbackOutcome, UpstreamError>,
+{
+    let mut details = None;
+    let response = send_with_route_failover(candidates, active, &mut |candidate| {
+        // Release the previous potentially large request before building another.
+        details = None;
+        let outcome = send(candidate)?;
+        details = Some((outcome.body, outcome.applied));
+        Ok(outcome.response)
+    })?;
+    let (body, applied) = details.unwrap_or_default();
+    Ok(ResponsesFallbackOutcome {
+        response,
+        body,
+        applied,
+    })
 }
 
 /// 能力观测的 Provider 键。已知 Provider 用矩阵 ID；未知 Provider 必须带 host，
@@ -1091,7 +1233,7 @@ fn capability_provider_key(binding: &GatewayBinding) -> (String, String) {
         let host = url::Url::parse(binding.base_url.trim())
             .ok()
             .and_then(|url| url.host_str().map(str::to_ascii_lowercase))
-            .unwrap_or_else(|| binding.base_url.clone());
+            .unwrap_or_else(|| "<invalid-host>".to_string());
         format!("unknown@{host}")
     } else {
         provider.id.clone()
@@ -1106,8 +1248,7 @@ fn apply_observed_responses_fallbacks(
     body: &[u8],
 ) -> (Vec<u8>, Vec<&'static str>) {
     let (provider, protocol) = capability_provider_key(binding);
-    let observed =
-        crate::store::ai_capability_observations::observed_features(&provider, &protocol);
+    let observed = persistence::observed_features(&provider, &protocol);
     if observed.is_empty() {
         return (body.to_vec(), Vec::new());
     }
@@ -1149,20 +1290,14 @@ fn apply_observed_responses_fallbacks(
         }
     }
     if !applied.is_empty() {
-        crate::approval::manager::append_event_log(
-            "info",
-            &format!(
-                "能力观测预降级：provider={provider} protocol={protocol} features={}",
-                applied.join(",")
-            ),
-        );
+        persistence::event(GatewayEvent::ObservedPredegrade);
     }
     (current, applied)
 }
 
 #[derive(Debug)]
 enum ResponsesFallbackFailure {
-    Upstream(reqwest::Error),
+    Upstream(UpstreamError),
     /// 降级改写后的请求体反而超过出站预算；必须在发出前拒绝。
     TooLarge(usize),
 }
@@ -1180,7 +1315,7 @@ fn send_responses_with_compatibility_fallback<F>(
     send: &mut F,
 ) -> Result<ResponsesFallbackOutcome, ResponsesFallbackFailure>
 where
-    F: FnMut(&[u8]) -> reqwest::Result<reqwest::blocking::Response>,
+    F: FnMut(&[u8]) -> Result<UpstreamResponse, UpstreamError>,
 {
     let mut fallback_body = outgoing_body.to_vec();
     if fallback_body.len() > OUTBOUND_BODY_LIMIT {
@@ -1189,7 +1324,7 @@ where
     let mut applied = Vec::new();
     let mut response = send_with_transient_retry(binding, &mut || send(&fallback_body))
         .map_err(ResponsesFallbackFailure::Upstream)?;
-    if !matches!(response.status().as_u16(), 400 | 422) {
+    if response.failure_class() != Some(request_policy::FailureClass::InvalidRequest) {
         return Ok(ResponsesFallbackOutcome {
             response,
             body: None,
@@ -1202,33 +1337,27 @@ where
     if let Some(reasoning_body) = response_reasoning_history_fallback(&fallback_body) {
         fallback_body = reasoning_body;
         applied.push("reasoning_history");
-        crate::approval::manager::append_event_log(
-            "info",
-            "本机网关 Responses 协议兼容：已移除不可重放的历史推理条目后重试",
-        );
+        persistence::event(GatewayEvent::ReasoningHistoryFallback);
         response = send_with_transient_retry(binding, &mut || send(&fallback_body))
             .map_err(ResponsesFallbackFailure::Upstream)?;
     }
 
     // Then try tool-result media convergence.
-    if matches!(response.status().as_u16(), 400 | 422) {
+    if response.failure_class() == Some(request_policy::FailureClass::InvalidRequest) {
         if let Some(media_body) = response_tool_output_media_fallback(&fallback_body) {
             fallback_body = media_body;
             if fallback_body.len() > OUTBOUND_BODY_LIMIT {
                 return Err(ResponsesFallbackFailure::TooLarge(fallback_body.len()));
             }
             applied.push("tool_result_media");
-            crate::approval::manager::append_event_log(
-                "info",
-                "本机网关兼容回退：已移除工具结果中的图片/文件附件后重试",
-            );
+            persistence::event(GatewayEvent::ToolMediaFallback);
             response = send_with_transient_retry(binding, &mut || send(&fallback_body))
                 .map_err(ResponsesFallbackFailure::Upstream)?;
         }
     }
 
     // 仍失败时再降级整个工具历史，并移除上游不支持的扩展工具。
-    if matches!(response.status().as_u16(), 400 | 422) {
+    if response.failure_class() == Some(request_policy::FailureClass::InvalidRequest) {
         let mut changes = Vec::new();
         if let Some(history_body) = response_tool_history_fallback(&fallback_body) {
             fallback_body = history_body;
@@ -1244,10 +1373,7 @@ where
             if fallback_body.len() > OUTBOUND_BODY_LIMIT {
                 return Err(ResponsesFallbackFailure::TooLarge(fallback_body.len()));
             }
-            crate::approval::manager::append_event_log(
-                "info",
-                &format!("本机网关兼容回退：{}后重试", changes.join("；")),
-            );
+            persistence::event(GatewayEvent::ToolHistoryFallback);
             response = send_with_transient_retry(binding, &mut || send(&fallback_body))
                 .map_err(ResponsesFallbackFailure::Upstream)?;
         }
@@ -1256,19 +1382,9 @@ where
     if !applied.is_empty() && response.status().is_success() {
         let (provider, protocol) = capability_provider_key(binding);
         for feature in &applied {
-            if let Err(error) = crate::store::ai_capability_observations::record_success(
-                &provider, &protocol, feature,
-            ) {
-                eprintln!("能力观测写入失败：{error}");
-            }
+            persistence::observation_success(&provider, &protocol, feature);
         }
-        crate::approval::manager::append_event_log(
-            "info",
-            &format!(
-                "能力观测：provider={provider} protocol={protocol} features={}",
-                applied.join(",")
-            ),
-        );
+        persistence::event(GatewayEvent::ObservedCompatibilitySuccess);
     }
     let body = (!applied.is_empty()).then_some(fallback_body);
     Ok(ResponsesFallbackOutcome {
@@ -1364,11 +1480,11 @@ fn opencode_session_for_value(
 
 /// 把会话头挂到上游请求上：非 OpenCode 上游原样返回，不额外发送陌生头。
 fn with_opencode_session(
-    request: reqwest::blocking::RequestBuilder,
+    request: reqwest::RequestBuilder,
     binding: &GatewayBinding,
     client_session: Option<&str>,
     body: &[u8],
-) -> reqwest::blocking::RequestBuilder {
+) -> reqwest::RequestBuilder {
     match opencode_session_for(binding, client_session, body) {
         Some(session) => request.header(OPENCODE_SESSION_HEADER, session),
         None => request,
@@ -1445,24 +1561,16 @@ fn anchor_text(value: &Value) -> String {
 #[cfg(test)]
 static TEST_UPSTREAM_TIMEOUT_MS: AtomicU64 = AtomicU64::new(0);
 
-fn upstream_client(base_url: &str) -> reqwest::Result<reqwest::blocking::Client> {
-    let mut builder = reqwest::blocking::Client::builder()
-        .connect_timeout(CONNECT_TIMEOUT)
-        .timeout(REQUEST_TIMEOUT);
+fn upstream_request_timeout() -> Duration {
     #[cfg(test)]
     if TEST_UPSTREAM_TIMEOUT_MS.load(Ordering::Relaxed) > 0 {
-        builder = builder.timeout(Duration::from_millis(
-            TEST_UPSTREAM_TIMEOUT_MS.load(Ordering::Relaxed),
-        ));
+        return Duration::from_millis(TEST_UPSTREAM_TIMEOUT_MS.load(Ordering::Relaxed));
     }
-    let loopback = url::Url::parse(base_url)
-        .ok()
-        .and_then(|url| url.host_str().map(str::to_ascii_lowercase))
-        .is_some_and(|host| matches!(host.as_str(), "localhost" | "127.0.0.1" | "::1"));
-    if loopback {
-        builder = builder.no_proxy();
-    }
-    builder.build()
+    REQUEST_TIMEOUT
+}
+
+fn upstream_client(base_url: &str) -> reqwest::Result<reqwest::Client> {
+    transport_pool::client(base_url, upstream_request_timeout())
 }
 /// OpenAI Chat 的流式响应默认不带用量，必须显式要求上游在末尾补一个 usage 块。
 fn inject_stream_usage_flag(body: &[u8]) -> Vec<u8> {
@@ -1591,21 +1699,24 @@ fn usage_from_sse_line(protocol: &str, line: &str) -> Option<Usage> {
 }
 
 fn route(
-    stream: &mut TcpStream,
+    stream: &mut impl Write,
     resolver: &BindingResolver,
     head: &RequestHead,
     body: &[u8],
+    started: Instant,
 ) -> Result<(), GatewayError> {
-    let started = Instant::now();
-    let gateway_request_id = new_request_id();
-    set_current_request_id(&gateway_request_id);
-    let bindings = resolver();
+    let bindings = {
+        let _registry_wait = request_runtime::registry_lock_scope()
+            .map_err(|_| GatewayError::ConfigurationUnavailable)?;
+        resolver().map_err(|_| GatewayError::ConfigurationUnavailable)?
+    };
+    request_runtime::remaining_time().map_err(|_| GatewayError::ConfigurationUnavailable)?;
     // 聚合模型目录由本机生成，不依赖任一上游 `/v1/models` 是否可用。
     if head.method == "GET" && normalize_api_path(&head.path) == "/models" {
         let token = token_from_headers(&head.headers).ok_or(GatewayError::UnknownToken)?;
         let scoped = bindings
             .iter()
-            .filter(|binding| binding.token == token)
+            .filter(|binding| token_matches(&binding.token, &token))
             .collect::<Vec<_>>();
         if scoped.is_empty() {
             return Err(GatewayError::UnknownToken);
@@ -1739,7 +1850,7 @@ fn models_payload(bindings: &[&GatewayBinding], claude_desktop: bool) -> String 
 }
 
 fn write_models_response(
-    stream: &mut TcpStream,
+    stream: &mut impl Write,
     bindings: &[&GatewayBinding],
     claude_desktop: bool,
 ) -> Result<(), GatewayError> {
@@ -1961,30 +2072,36 @@ fn bounded_route_candidates(
         .collect()
 }
 
-/// 上游在开始流式输出前返回的瞬时 5xx 可以安全透明重试：此时客户端还没有收到
-/// 任何字节，模型请求也没有执行工具。只重试一次，避免把真实故障放大成重试风暴。
+/// Recovery is bounded, but a provider may already have charged or performed
+/// work before an error. No retry is permitted after consuming a successful body.
 fn send_with_transient_retry<F>(
     binding: &GatewayBinding,
     send: &mut F,
-) -> reqwest::Result<reqwest::blocking::Response>
+) -> Result<UpstreamResponse, UpstreamError>
 where
-    F: FnMut() -> reqwest::Result<reqwest::blocking::Response>,
+    F: FnMut() -> Result<UpstreamResponse, UpstreamError>,
 {
     for attempt in 1..=TRANSIENT_UPSTREAM_MAX_ATTEMPTS {
-        let response = send()?;
-        let status = response.status().as_u16();
-        let transient = matches!(status, 500 | 502 | 503 | 504);
-        if transient && attempt < TRANSIENT_UPSTREAM_MAX_ATTEMPTS {
-            crate::approval::manager::append_event_log(
-                "info",
-                &format!(
-                    "本机网关上游瞬时失败，透明重试：client={} service={} status={status} attempt={attempt}",
-                    binding.client, binding.service
-                ),
-            );
-            let _ = read_error_body(response);
-            thread::sleep(Duration::from_millis(250));
-            continue;
+        let mut response = send()?;
+        let class = response.failure_class();
+        let delay = class.and_then(|class| {
+            request_policy::retry_delay(
+                class,
+                attempt,
+                response.retry_after(),
+                request_runtime::retry_seed(),
+            )
+        });
+        if let Some(delay) = delay.filter(|_| attempt < TRANSIENT_UPSTREAM_MAX_ATTEMPTS) {
+            if request_runtime::permits_retry_wait(delay).is_ok() {
+                persistence::event(GatewayEvent::TransientRetry {
+                    status: response.status().as_u16(),
+                    attempt,
+                });
+                drop(response);
+                thread::sleep(delay);
+                continue;
+            }
         }
         return Ok(response);
     }
@@ -1995,15 +2112,15 @@ fn send_upstream_with_transient_retry<F>(
     binding: &GatewayBinding,
     payload: &[u8],
     send: &mut F,
-) -> reqwest::Result<reqwest::blocking::Response>
+) -> Result<UpstreamResponse, UpstreamError>
 where
-    F: FnMut(&[u8]) -> reqwest::Result<reqwest::blocking::Response>,
+    F: FnMut(&[u8]) -> Result<UpstreamResponse, UpstreamError>,
 {
     send_with_transient_retry(binding, &mut || send(payload))
 }
 
 fn forward(
-    stream: &mut TcpStream,
+    stream: &mut impl Write,
     binding: &GatewayBinding,
     retry_candidates: &[GatewayBinding],
     head: &RequestHead,
@@ -2050,34 +2167,15 @@ fn forward(
         let normalized = crate::app::responses_media::normalize_request(request)
             .map_err(|error| media_normalize_error(stream, &error))?;
         if normalized.stats.images_total > 0 {
-            let message = format!(
-                "本机网关媒体规格化：images={} offloaded={} referenced={} inline={}->{} bytes request={}->{} bytes",
-                normalized.stats.images_total,
-                normalized.stats.images_offloaded,
-                normalized.stats.images_replaced_with_reference,
-                normalized.stats.inline_bytes_before,
-                normalized.stats.inline_bytes_after,
-                normalized.stats.request_bytes_before,
-                normalized.stats.request_bytes_after,
-            );
-            crate::approval::manager::append_event_log("info", &message);
+            persistence::event(GatewayEvent::MediaNormalized);
         }
-        for warning in normalized.warnings {
-            crate::approval::manager::append_event_log(
-                "warn",
-                &format!("本机网关媒体规格化警告：{warning}"),
-            );
+        for _warning in normalized.warnings {
+            persistence::event(GatewayEvent::MediaWarning);
         }
         let mut request = normalized.request;
         let removed = sanitize_responses_request_input(&mut request);
         if removed > 0 {
-            crate::approval::manager::append_event_log(
-                "warn",
-                &format!(
-                    "本机网关已清洗 Responses 历史中的推理控制标签：count={removed} client={}",
-                    binding.client
-                ),
-            );
+            persistence::event(GatewayEvent::InputTagsSanitized { count: removed });
         }
         Some(request)
     } else {
@@ -2138,74 +2236,76 @@ fn forward(
     let method =
         reqwest::Method::from_bytes(head.method.as_bytes()).unwrap_or(reqwest::Method::POST);
     let active_index = std::cell::Cell::new(0usize);
-    let mut send_upstream = |payload: &[u8]| {
-        let mut route_send = |candidate: &GatewayBinding| {
-            let protocol = upstream_protocol(&candidate.protocol);
-            let upstream_url =
-                upstream_endpoint_url(&candidate.base_url, &protocol, protocol_endpoint(&protocol));
-            let client = upstream_client(&upstream_url)?;
-            let mut request = client
-                .request(method.clone(), &upstream_url)
-                .header("accept-encoding", "identity");
-            for (name, value) in &head.headers {
-                if is_forwarded_request_header(name) {
-                    request = request.header(name.as_str(), value.as_str());
+    let response =
+        send_with_route_failover_details(retry_candidates, &active_index, &mut |candidate| {
+            let mut send_upstream = |payload: &[u8]| {
+                let protocol = upstream_protocol(&candidate.protocol);
+                let upstream_url = upstream_endpoint_url(
+                    &candidate.base_url,
+                    &protocol,
+                    protocol_endpoint(&protocol),
+                );
+                let client = upstream_client(&upstream_url)?;
+                let mut request = client
+                    .request(method.clone(), &upstream_url)
+                    .header("accept-encoding", "identity");
+                for (name, value) in &head.headers {
+                    if is_forwarded_request_header(name) {
+                        request = request.header(name.as_str(), value.as_str());
+                    }
                 }
-            }
-            // Anthropic 只用 `x-api-key`；同时发 Authorization 会被部分上游判为无效凭据。
-            request = if candidate.protocol == "anthropic" {
-                request
-                    .header("x-api-key", candidate.api_key.as_str())
-                    .header("anthropic-version", ANTHROPIC_VERSION)
+                // Anthropic 只用 `x-api-key`；同时发 Authorization 会被部分上游判为无效凭据。
+                request = if candidate.protocol == "anthropic" {
+                    request
+                        .header("x-api-key", candidate.api_key.as_str())
+                        .header("anthropic-version", ANTHROPIC_VERSION)
+                } else {
+                    request.header("authorization", format!("Bearer {}", candidate.api_key))
+                };
+                request = with_opencode_session(
+                    request,
+                    candidate,
+                    head.headers
+                        .get(OPENCODE_SESSION_HEADER)
+                        .map(String::as_str),
+                    body,
+                );
+                if kind != "models" {
+                    request = request.body(payload.to_vec());
+                }
+                send_request(request)
+            };
+            let outcome = if responses_entry {
+                send_responses_with_compatibility_fallback(
+                    candidate,
+                    &outgoing_body,
+                    &mut send_upstream,
+                )
+                .map_err(|error| match error {
+                    ResponsesFallbackFailure::TooLarge(actual) => {
+                        UpstreamError::PayloadTooLarge(actual)
+                    }
+                    ResponsesFallbackFailure::Upstream(error) => error,
+                })?
             } else {
-                request.header("authorization", format!("Bearer {}", candidate.api_key))
-            };
-            request = with_opencode_session(
-                request,
-                candidate,
-                head.headers
-                    .get(OPENCODE_SESSION_HEADER)
-                    .map(String::as_str),
-                body,
-            );
-            if kind != "models" {
-                request = request.body(payload.to_vec());
-            }
-            request.send()
-        };
-        send_with_route_failover(retry_candidates, &active_index, &mut route_send)
-    };
-    let responses_fallback_applies =
-        kind == "openai-responses" && binding.protocol == "openai-responses";
-    let fallback_outcome = if responses_fallback_applies {
-        match send_responses_with_compatibility_fallback(
-            binding,
-            &outgoing_body,
-            &mut send_upstream,
-        ) {
-            Ok(outcome) => outcome,
-            Err(ResponsesFallbackFailure::TooLarge(actual)) => {
-                return enforce_outbound_body_limit(stream, actual);
-            }
-            Err(ResponsesFallbackFailure::Upstream(error)) => {
-                mark_route_outcome(binding, 503);
-                return Err(write_upstream_failure(stream, &error.to_string()));
-            }
-        }
-    } else {
-        let response =
-            match send_upstream_with_transient_retry(binding, &outgoing_body, &mut send_upstream) {
-                Ok(response) => response,
-                Err(error) => {
-                    mark_route_outcome(binding, 503);
-                    return Err(write_upstream_failure(stream, &error.to_string()));
+                ResponsesFallbackOutcome {
+                    response: send_upstream_with_transient_retry(
+                        candidate,
+                        &outgoing_body,
+                        &mut send_upstream,
+                    )?,
+                    body: None,
+                    applied: Vec::new(),
                 }
             };
-        ResponsesFallbackOutcome {
-            response,
-            body: None,
-            applied: Vec::new(),
+            Ok(outcome)
+        });
+    let fallback_outcome = match response {
+        Ok(outcome) => outcome,
+        Err(UpstreamError::PayloadTooLarge(actual)) => {
+            return enforce_outbound_body_limit(stream, actual)
         }
+        Err(error) => return Err(write_upstream_failure(stream, &error)),
     };
     // 运行时回退也是“已经降级过”的事实，必须进诊断；否则最终仍 400 时
     // 用户会被告知去排查早已被移除的字段。
@@ -2216,7 +2316,6 @@ fn forward(
     let final_request_body = fallback_outcome.body;
     let response_binding = retry_candidates.get(active_index.get()).unwrap_or(binding);
     let status = response.status();
-    mark_route_outcome(response_binding, status.as_u16());
     let content_type = response
         .headers()
         .get("content-type")
@@ -2333,16 +2432,17 @@ fn forward(
             },
         );
         if content_sanitizer.removed() > 0 {
-            crate::approval::manager::append_event_log(
-                "warn",
-                &format!(
-                    "本机网关已清洗原生 Responses 流式输出中的推理控制标签：count={} model={}",
-                    content_sanitizer.removed(),
-                    display_model
-                ),
-            );
+            persistence::event(GatewayEvent::OutputTagsSanitized {
+                count: content_sanitizer.removed(),
+            });
         }
         let usage = scanner.usage;
+        if kind == "models" {
+            request_runtime::finish_route_outcome(
+                &route_health_identity(response_binding),
+                if complete { status.as_u16() } else { 502 },
+            );
+        }
         if kind != "models" {
             record_usage(
                 response_binding,
@@ -2377,18 +2477,22 @@ fn forward(
         }
     };
     let output_raw = rewrite_json_model(&raw, &display_model);
-    write_buffered_head(
+    let delivered = write_buffered_head(
         stream,
         status.as_u16(),
         &content_type,
         &response_binding.id,
         output_raw.len(),
     )
-    .map_err(|_| GatewayError::Answered)?;
-    let delivered = stream
-        .write_all(&output_raw)
-        .and_then(|_| stream.flush())
-        .is_ok();
+    .and_then(|_| stream.write_all(&output_raw))
+    .and_then(|_| stream.flush())
+    .is_ok();
+    if kind == "models" {
+        request_runtime::finish_route_outcome(
+            &route_health_identity(response_binding),
+            if delivered { status.as_u16() } else { 502 },
+        );
+    }
     if !delivered {
         log_transport_outcome("himind_gateway_client_io", true);
     }
@@ -2402,7 +2506,7 @@ fn forward(
             false,
             if delivered { status.as_u16() } else { 502 },
             usage,
-            !delivered || usage.is_empty(),
+            usage.is_empty(),
             started.elapsed().as_millis() as u64,
         );
     }
@@ -2411,7 +2515,7 @@ fn forward(
 
 /// Anthropic 入口 → OpenAI 上游：请求翻译、响应翻译，用量照记。
 fn forward_translated(
-    stream: &mut TcpStream,
+    stream: &mut impl Write,
     binding: &GatewayBinding,
     retry_candidates: &[GatewayBinding],
     body: &[u8],
@@ -2456,20 +2560,19 @@ fn forward_translated(
             .header("authorization", format!("Bearer {}", candidate.api_key))
             .header("content-type", "application/json")
             .header("accept-encoding", "identity");
-        with_opencode_session(request, candidate, None, body)
-            .body(openai_payload.clone())
-            .send()
+        send_request(
+            with_opencode_session(request, candidate, None, body).body(openai_payload.clone()),
+        )
     };
     let mut response =
         send_with_route_failover(non_empty_candidates, &active_index, &mut |candidate| {
             send_with_transient_retry(candidate, &mut || send(candidate))
         })
-        .map_err(|error| write_upstream_failure(stream, &error.to_string()))?;
+        .map_err(|error| write_upstream_failure(stream, &error))?;
     let binding = non_empty_candidates
         .get(active_index.get())
         .unwrap_or(binding);
     let status = response.status();
-    mark_route_outcome(binding, status.as_u16());
     if !status.is_success() {
         // 上游错误原样翻成 Anthropic 的错误体，客户端才能显示真实原因。
         let upstream_headers = response.headers().clone();
@@ -2536,9 +2639,10 @@ fn forward_translated(
             gateway_response_head(status.as_u16(), "application/json", &binding.id),
             payload.len()
         );
-        let _ = stream.write_all(head.as_bytes());
-        let _ = stream.write_all(payload.as_bytes());
-        let _ = stream.flush();
+        let _ = stream
+            .write_all(head.as_bytes())
+            .and_then(|_| stream.write_all(payload.as_bytes()))
+            .and_then(|_| stream.flush());
         record_usage(
             binding,
             &display_model,
@@ -2560,11 +2664,14 @@ fn forward_translated(
         let mut failed = !complete || translator.failed();
         if !failed {
             let tail = translator.finish().concat();
-            failed = stream
+            let delivered = stream
                 .write_all(tail.as_bytes())
                 .and_then(|_| stream.flush())
-                .is_err()
-                || translator.failed();
+                .is_ok();
+            if !delivered {
+                request_runtime::abandon_route_outcome();
+            }
+            failed = !delivered || translator.failed();
         }
         let (input, output) = translator.usage();
         record_usage(
@@ -2629,7 +2736,7 @@ fn forward_translated(
         false,
         if delivered { status.as_u16() } else { 502 },
         usage,
-        !delivered || usage.is_empty(),
+        usage.is_empty(),
         started.elapsed().as_millis() as u64,
     );
     Ok(())
@@ -2638,7 +2745,7 @@ fn forward_translated(
 /// Anthropic 入口 → Responses 上游：参考 cc-switch 的直接转换边界，
 /// 把命名事件 SSE 转换为 Anthropic message/content_block 生命周期。
 fn forward_anthropic_responses_translated(
-    stream: &mut TcpStream,
+    stream: &mut impl Write,
     binding: &GatewayBinding,
     retry_candidates: &[GatewayBinding],
     body: &[u8],
@@ -2688,21 +2795,20 @@ fn forward_anthropic_responses_translated(
             .header("authorization", format!("Bearer {}", candidate.api_key))
             .header("content-type", "application/json")
             .header("accept-encoding", "identity");
-        with_opencode_session(request_builder, candidate, None, body)
-            .body(payload.to_vec())
-            .send()
+        send_request(
+            with_opencode_session(request_builder, candidate, None, body).body(payload.to_vec()),
+        )
     };
     let mut response =
         send_with_route_failover(non_empty_candidates, &active_index, &mut |candidate| {
             send_with_transient_retry(candidate, &mut || send(candidate, &payload))
         })
-        .map_err(|error| write_upstream_failure(stream, &error.to_string()))?;
+        .map_err(|error| write_upstream_failure(stream, &error))?;
     let binding = non_empty_candidates
         .get(active_index.get())
         .unwrap_or(binding);
     let final_request_body = Some(payload.clone());
     let status = response.status();
-    mark_route_outcome(binding, status.as_u16());
     if !status.is_success() {
         let upstream_headers = response.headers().clone();
         let raw_error = read_error_body(response);
@@ -2770,9 +2876,10 @@ fn forward_anthropic_responses_translated(
             gateway_response_head(status.as_u16(), "application/json", &binding.id),
             payload.len()
         );
-        let _ = stream.write_all(head.as_bytes());
-        let _ = stream.write_all(payload.as_bytes());
-        let _ = stream.flush();
+        let _ = stream
+            .write_all(head.as_bytes())
+            .and_then(|_| stream.write_all(payload.as_bytes()))
+            .and_then(|_| stream.flush());
         record_usage(
             binding,
             &display_model,
@@ -2804,11 +2911,14 @@ fn forward_anthropic_responses_translated(
         let mut failed = !complete || translator.failed();
         if !failed {
             let tail = translator.finish().concat();
-            failed = stream
+            let delivered = stream
                 .write_all(tail.as_bytes())
                 .and_then(|_| stream.flush())
-                .is_err()
-                || translator.failed();
+                .is_ok();
+            if !delivered {
+                request_runtime::abandon_route_outcome();
+            }
+            failed = !delivered || translator.failed();
         }
         let (input, output) = translator.usage();
         record_usage(
@@ -2857,10 +2967,8 @@ fn forward_anthropic_responses_translated(
             Ok(payload) => payload,
             Err(error) => return Err(translate_error(stream, &error)),
         };
-        write_stream_head(stream, status.as_u16(), "text/event-stream", &binding.id)
-            .map_err(|_| GatewayError::Answered)?;
-        delivered &= stream
-            .write_all(payload.as_bytes())
+        delivered &= write_stream_head(stream, status.as_u16(), "text/event-stream", &binding.id)
+            .and_then(|_| stream.write_all(payload.as_bytes()))
             .and_then(|_| stream.flush())
             .is_ok();
     } else {
@@ -2875,9 +2983,9 @@ fn forward_anthropic_responses_translated(
             gateway_response_head(status.as_u16(), "application/json", &binding.id),
             payload.len()
         );
-        delivered &= stream.write_all(head.as_bytes()).is_ok();
         delivered &= stream
-            .write_all(payload.as_bytes())
+            .write_all(head.as_bytes())
+            .and_then(|_| stream.write_all(payload.as_bytes()))
             .and_then(|_| stream.flush())
             .is_ok();
     }
@@ -2890,7 +2998,7 @@ fn forward_anthropic_responses_translated(
         streaming,
         if delivered { status.as_u16() } else { 502 },
         usage,
-        !delivered || usage.is_empty(),
+        usage.is_empty(),
         started.elapsed().as_millis() as u64,
     );
     Ok(())
@@ -2901,7 +3009,7 @@ fn forward_anthropic_responses_translated(
 /// Codex 0.150 起只讲 Responses（`wire_api = "chat"` 已被移除），所以这条路
 /// 是它接任何 Chat 类上游的唯一入口。
 fn forward_responses_translated(
-    stream: &mut TcpStream,
+    stream: &mut impl Write,
     binding: &GatewayBinding,
     retry_candidates: &[GatewayBinding],
     request: &Value,
@@ -2954,7 +3062,7 @@ fn forward_responses_translated(
             (binding.id.clone(), (payload.clone(), attempted.clone()))
         })
         .collect::<std::collections::HashMap<_, _>>();
-    let mut send = |candidate: &GatewayBinding| -> reqwest::Result<reqwest::blocking::Response> {
+    let mut send = |candidate: &GatewayBinding| -> Result<UpstreamResponse, UpstreamError> {
         let (payload, attempted) = prepared.get(&candidate.id).expect("prepared candidate");
         candidate_attempted = attempted.clone();
         let client = upstream_client(&candidate.base_url)?;
@@ -2971,20 +3079,19 @@ fn forward_responses_translated(
         if let Some(session) = opencode_session.as_deref() {
             upstream_request = upstream_request.header(OPENCODE_SESSION_HEADER, session);
         }
-        upstream_request.body(payload.clone()).send()
+        send_request(upstream_request.body(payload.clone()))
     };
     let mut response =
         send_with_route_failover(&candidate_bindings, &active_index, &mut |candidate| {
             send_with_transient_retry(candidate, &mut || send(candidate))
         })
-        .map_err(|error| write_upstream_failure(stream, &error.to_string()))?;
+        .map_err(|error| write_upstream_failure(stream, &error))?;
     let binding = candidate_bindings
         .get(active_index.get())
         .unwrap_or(binding);
     let display_model = binding_exposed_model(binding).to_string();
     let attempted_normalizations = candidate_attempted;
     let status = response.status();
-    mark_route_outcome(binding, status.as_u16());
     if !status.is_success() {
         let upstream_headers = response.headers().clone();
         let raw_error = read_error_body(response);
@@ -3046,9 +3153,10 @@ fn forward_responses_translated(
             gateway_response_head(status.as_u16(), "application/json", &binding.id),
             payload.len()
         );
-        let _ = stream.write_all(head.as_bytes());
-        let _ = stream.write_all(payload.as_bytes());
-        let _ = stream.flush();
+        let _ = stream
+            .write_all(head.as_bytes())
+            .and_then(|_| stream.write_all(payload.as_bytes()))
+            .and_then(|_| stream.flush());
         record_usage(
             binding,
             &display_model,
@@ -3070,11 +3178,14 @@ fn forward_responses_translated(
         let mut failed = !complete || translator.failed();
         if !failed {
             let tail = translator.finish().concat();
-            failed = stream
+            let delivered = stream
                 .write_all(tail.as_bytes())
                 .and_then(|_| stream.flush())
-                .is_err()
-                || translator.failed();
+                .is_ok();
+            if !delivered {
+                request_runtime::abandon_route_outcome();
+            }
+            failed = !delivered || translator.failed();
         }
         let (input, output) = translator.usage();
         record_usage(
@@ -3135,7 +3246,7 @@ fn forward_responses_translated(
         false,
         if delivered { status.as_u16() } else { 502 },
         usage,
-        !delivered || usage.is_empty(),
+        usage.is_empty(),
         started.elapsed().as_millis() as u64,
     );
     Ok(())
@@ -3146,7 +3257,7 @@ fn forward_responses_translated(
 /// OpenCode 等通用客户端只讲 Chat Completions，而上游服务可能只声明
 /// `openai-responses`；没有这条路，这些上游在 Chat 入口里就是不可用的。
 fn forward_chat_responses_translated(
-    stream: &mut TcpStream,
+    stream: &mut impl Write,
     binding: &GatewayBinding,
     retry_candidates: &[GatewayBinding],
     body: &[u8],
@@ -3194,21 +3305,20 @@ fn forward_chat_responses_translated(
             .header("authorization", format!("Bearer {}", candidate.api_key))
             .header("content-type", "application/json")
             .header("accept-encoding", "identity");
-        with_opencode_session(upstream_request, candidate, None, body)
-            .body(payload.to_vec())
-            .send()
+        send_request(
+            with_opencode_session(upstream_request, candidate, None, body).body(payload.to_vec()),
+        )
     };
     let mut response =
         send_with_route_failover(non_empty_candidates, &active_index, &mut |candidate| {
             send_with_transient_retry(candidate, &mut || send(candidate, &payload))
         })
-        .map_err(|error| write_upstream_failure(stream, &error.to_string()))?;
+        .map_err(|error| write_upstream_failure(stream, &error))?;
     let binding = non_empty_candidates
         .get(active_index.get())
         .unwrap_or(binding);
     let final_request_body = Some(payload.clone());
     let status = response.status();
-    mark_route_outcome(binding, status.as_u16());
     if !status.is_success() {
         let upstream_headers = response.headers().clone();
         let raw_error = read_error_body(response);
@@ -3272,9 +3382,10 @@ fn forward_chat_responses_translated(
             gateway_response_head(status.as_u16(), "application/json", &binding.id),
             payload.len()
         );
-        let _ = stream.write_all(head.as_bytes());
-        let _ = stream.write_all(payload.as_bytes());
-        let _ = stream.flush();
+        let _ = stream
+            .write_all(head.as_bytes())
+            .and_then(|_| stream.write_all(payload.as_bytes()))
+            .and_then(|_| stream.flush());
         record_usage(
             binding,
             &display_model,
@@ -3299,11 +3410,14 @@ fn forward_chat_responses_translated(
         let mut failed = !complete || translator.failed();
         if !failed {
             let tail = translator.finish().concat();
-            failed = stream
+            let delivered = stream
                 .write_all(tail.as_bytes())
                 .and_then(|_| stream.flush())
-                .is_err()
-                || translator.failed();
+                .is_ok();
+            if !delivered {
+                request_runtime::abandon_route_outcome();
+            }
+            failed = !delivered || translator.failed();
         }
         let (input, output) = translator.usage();
         record_usage(
@@ -3346,6 +3460,7 @@ fn forward_chat_responses_translated(
     let payload = match crate::app::chat_responses::response_to_chat(&upstream, &display_model) {
         Ok(payload) => payload.to_string(),
         Err(error) => {
+            request_runtime::fail_route_outcome();
             let _ = write_json_error(stream, 502, "himind_gateway_translation_failed", &error);
             return Err(GatewayError::Answered);
         }
@@ -3369,13 +3484,14 @@ fn forward_chat_responses_translated(
         false,
         if delivered { status.as_u16() } else { 502 },
         usage,
-        !delivered || usage.is_empty(),
+        usage.is_empty(),
         started.elapsed().as_millis() as u64,
     );
     Ok(())
 }
 
-fn translate_error(stream: &mut TcpStream, detail: &str) -> GatewayError {
+fn translate_error(stream: &mut impl Write, detail: &str) -> GatewayError {
+    request_runtime::fail_route_outcome();
     let _ = write_json_error(
         stream,
         400,
@@ -3419,22 +3535,12 @@ fn normalize_compatibility_candidate(
 }
 
 fn compatibility_normalize_error(
-    stream: &mut TcpStream,
+    stream: &mut impl Write,
     binding: &GatewayBinding,
     protocol: &str,
     error: &crate::app::ai_compatibility::CompatibilityNormalizationError,
 ) -> GatewayError {
-    crate::approval::manager::append_event_log(
-        "warn",
-        &format!(
-            "本机网关兼容矩阵拒绝发送：request_id={} client={} provider={} protocol={} feature={}",
-            current_request_id(),
-            binding.client,
-            binding.service,
-            protocol,
-            error.feature.as_str()
-        ),
-    );
+    persistence::event(GatewayEvent::CompatibilityRejected);
     let provider_protocol = crate::store::ai_services::AIServiceProtocol::parse(protocol)
         .unwrap_or(crate::store::ai_services::AIServiceProtocol::OpenaiChat);
     let matrix = crate::app::ai_compatibility::CapabilityMatrixV1::builtin();
@@ -3493,9 +3599,9 @@ fn compatibility_normalize_error(
         "application/json; charset=utf-8",
         &binding.id,
         payload.len(),
-    );
-    let _ = stream.write_all(payload.as_bytes());
-    let _ = stream.flush();
+    )
+    .and_then(|_| stream.write_all(payload.as_bytes()))
+    .and_then(|_| stream.flush());
     GatewayError::Answered
 }
 
@@ -3503,7 +3609,7 @@ fn compatibility_normalize_error(
 /// 上游随后返回 400 时，诊断里要写清"已经试着降级过什么"，否则用户会把
 /// 早已被降级的字段（比如工具结果图片）当成真正的诱因。
 fn normalize_compatibility_request(
-    stream: &mut TcpStream,
+    stream: &mut impl Write,
     binding: &GatewayBinding,
     protocol: &str,
     request: Value,
@@ -3526,14 +3632,8 @@ fn normalize_compatibility_request(
         &protocol, request, client, provider, model_rule,
     )
     .map_err(|error| compatibility_normalize_error(stream, binding, protocol.as_str(), &error))?;
-    for change in &normalized.changes {
-        crate::approval::manager::append_event_log(
-            "info",
-            &format!(
-                "本机网关兼容矩阵：client={} provider={} feature={} action={:?} {}",
-                binding.client, provider.id, change.feature, change.action, change.detail
-            ),
-        );
+    for _change in &normalized.changes {
+        persistence::event(GatewayEvent::CompatibilityNormalized);
     }
     let attempted = normalized
         .changes
@@ -3565,7 +3665,7 @@ struct CompatibilityDiagnosticInput<'a> {
 }
 
 fn write_upstream_compatibility_diagnostic(
-    stream: &mut TcpStream,
+    stream: &mut impl Write,
     input: CompatibilityDiagnosticInput<'_>,
 ) -> Result<(), GatewayError> {
     let CompatibilityDiagnosticInput {
@@ -3624,25 +3724,10 @@ fn write_upstream_compatibility_diagnostic(
         upstream_detail: upstream_profile.clone(),
         request_detail: request_profile.clone(),
     };
-    crate::approval::manager::append_event_log(
-        "warn",
-        &format!(
-            "本机网关兼容诊断：gateway_request_id={} client={} provider={} feature={} status={} request_id={}",
-            gateway_request_id,
-            binding.client,
-            provider.id,
-            unsupported_feature,
-            status.as_u16(),
-            request_id.as_deref().unwrap_or("none")
-        ),
-    );
-    crate::approval::manager::append_event_log(
-        "warn",
-        &format!(
-            "本机网关兼容诊断明细：gateway_request_id={} client_request=[{}] attempted=[{}] upstream=[{}]",
-            gateway_request_id, request_profile, attempted_profile, upstream_profile
-        ),
-    );
+    persistence::event(GatewayEvent::CompatibilityDiagnostic {
+        status: status.as_u16(),
+    });
+    persistence::event(GatewayEvent::CompatibilityDetail);
     let payload = if client_protocol == "anthropic" {
         json!({
             "type": "error",
@@ -3674,9 +3759,10 @@ fn write_upstream_compatibility_diagnostic(
         payload.len(),
     )
     .map_err(|_| GatewayError::Answered)?;
-    let _ = stream.write_all(payload.as_bytes());
-    let _ = stream.flush();
-    Ok(())
+    stream
+        .write_all(payload.as_bytes())
+        .and_then(|_| stream.flush())
+        .map_err(|_| GatewayError::Answered)
 }
 
 /// 请求结构画像：只列字段名与内容块类型，不含任何用户文本。
@@ -4208,7 +4294,7 @@ fn sanitize_request_id(raw: &str) -> Option<String> {
         None
     }
 }
-fn media_normalize_error(stream: &mut TcpStream, detail: &str) -> GatewayError {
+fn media_normalize_error(stream: &mut impl Write, detail: &str) -> GatewayError {
     let _ = write_json_error(
         stream,
         400,
@@ -4221,7 +4307,7 @@ fn media_normalize_error(stream: &mut TcpStream, detail: &str) -> GatewayError {
     GatewayError::Answered
 }
 
-fn enforce_outbound_body_limit(stream: &mut TcpStream, actual: usize) -> Result<(), GatewayError> {
+fn enforce_outbound_body_limit(stream: &mut impl Write, actual: usize) -> Result<(), GatewayError> {
     if actual <= OUTBOUND_BODY_LIMIT {
         return Ok(());
     }
@@ -4247,9 +4333,14 @@ fn reason_phrase(status: u16) -> &'static str {
         401 => "Unauthorized",
         403 => "Forbidden",
         404 => "Not Found",
+        405 => "Method Not Allowed",
         409 => "Conflict",
+        411 => "Length Required",
         413 => "Payload Too Large",
+        415 => "Unsupported Media Type",
+        417 => "Expectation Failed",
         429 => "Too Many Requests",
+        431 => "Request Header Fields Too Large",
         500 => "Internal Server Error",
         502 => "Bad Gateway",
         503 => "Service Unavailable",
@@ -4258,6 +4349,7 @@ fn reason_phrase(status: u16) -> &'static str {
 }
 
 fn gateway_response_head(status: u16, content_type: &str, binding_id: &str) -> String {
+    request_runtime::trace_result(status);
     format!(
         "HTTP/1.1 {status} {reason}\r\ncontent-type: {content_type}\r\ncache-control: no-store\r\nconnection: close\r\nx-himind-gateway: {binding_id}\r\n",
         reason = reason_phrase(status),
@@ -4265,7 +4357,7 @@ fn gateway_response_head(status: u16, content_type: &str, binding_id: &str) -> S
 }
 
 fn write_stream_head(
-    stream: &mut TcpStream,
+    stream: &mut impl Write,
     status: u16,
     content_type: &str,
     binding_id: &str,
@@ -4278,7 +4370,7 @@ fn write_stream_head(
 }
 
 fn write_buffered_head(
-    stream: &mut TcpStream,
+    stream: &mut impl Write,
     status: u16,
     content_type: &str,
     binding_id: &str,
@@ -4305,7 +4397,7 @@ fn is_forwarded_request_header(name: &str) -> bool {
     )
 }
 
-fn read_error_body(response: reqwest::blocking::Response) -> Vec<u8> {
+fn read_error_body(response: impl Read) -> Vec<u8> {
     let mut raw = Vec::new();
     let mut reader = response.take(ERROR_BODY_LIMIT as u64 + 1);
     let _ = reader.read_to_end(&mut raw);
@@ -4355,7 +4447,7 @@ fn classify_read_error(error: &std::io::Error) -> BodyFailure {
         BodyFailure::Io
     }
 }
-fn read_success_body(response: reqwest::blocking::Response) -> Result<Vec<u8>, BodyFailure> {
+fn read_success_body(response: impl Read) -> Result<Vec<u8>, BodyFailure> {
     let mut raw = Vec::new();
     response
         .take(RESPONSE_BODY_LIMIT as u64 + 1)
@@ -4369,17 +4461,30 @@ fn read_success_body(response: reqwest::blocking::Response) -> Result<Vec<u8>, B
     if value.get("error").is_some() {
         return Err(BodyFailure::Truncated);
     }
+    request_runtime::trace_buffered_complete();
     Ok(raw)
 }
 
-fn write_upstream_failure(stream: &mut TcpStream, _detail: &str) -> GatewayError {
-    let request_id = current_request_id();
-    crate::approval::manager::append_event_log(
-        "warn",
-        &format!(
-            "本机网关上游请求失败：request_id={request_id} code=himind_gateway_upstream_failed"
-        ),
-    );
+fn write_upstream_failure(stream: &mut impl Write, error: &UpstreamError) -> GatewayError {
+    if matches!(error, UpstreamError::ServiceBusy(_)) {
+        let _ = write_json_error(
+            stream,
+            503,
+            "himind_gateway_service_busy",
+            "路由暂不可用，请稍后重试。",
+        );
+        return GatewayError::Answered;
+    }
+    if matches!(error, UpstreamError::CircuitUnavailable) {
+        let _ = write_json_error(
+            stream,
+            503,
+            "himind_gateway_routes_unavailable",
+            "路由暂不可用，请稍后重试。",
+        );
+        return GatewayError::Answered;
+    }
+    persistence::event(GatewayEvent::UpstreamRequestFailed);
     let _ = write_json_error(
         stream,
         502,
@@ -4389,49 +4494,18 @@ fn write_upstream_failure(stream: &mut TcpStream, _detail: &str) -> GatewayError
     GatewayError::Answered
 }
 
-/// 上游失败日志行：必须带上实际上游 URL，否则 404 只能看到客户端路径。
-fn upstream_failure_log_line(
-    binding: &GatewayBinding,
-    upstream_url: &str,
-    status: u16,
-    raw: &[u8],
-    request_summary: &str,
-    request_profile: &str,
-) -> String {
-    let detail = summarize_upstream_error(&String::from_utf8_lossy(raw));
-    format!(
-        "本机网关上游返回失败：request_id={} client={} service={} binding={} status={} upstream={} bytes={} request={} structure={} upstream_detail=[{detail}]",
-        current_request_id(),
-        binding.client,
-        binding.service,
-        binding.id,
-        status,
-        upstream_url,
-        raw.len(),
-        request_summary,
-        request_profile,
-    )
-}
-
 fn log_upstream_failure(
-    binding: &GatewayBinding,
-    upstream_url: &str,
+    _binding: &GatewayBinding,
+    _upstream_url: &str,
     status: u16,
     raw: &[u8],
-    request_summary: &str,
-    request_profile: &str,
+    _request_summary: &str,
+    _request_profile: &str,
 ) {
-    crate::approval::manager::append_event_log(
-        "warn",
-        &upstream_failure_log_line(
-            binding,
-            upstream_url,
-            status,
-            raw,
-            request_summary,
-            request_profile,
-        ),
-    );
+    persistence::event(GatewayEvent::UpstreamRejected {
+        status,
+        bytes: raw.len(),
+    });
 }
 
 /// 上游 404 的可读错误体。不能把上游原文直接丢给客户端：
@@ -4474,7 +4548,7 @@ fn upstream_not_found_payload(
 }
 
 fn write_upstream_not_found_diagnostic(
-    stream: &mut TcpStream,
+    stream: &mut impl Write,
     client_protocol: &str,
     binding: &GatewayBinding,
     upstream_url: &str,
@@ -4490,16 +4564,17 @@ fn write_upstream_not_found_diagnostic(
         payload.len(),
     )
     .map_err(|_| GatewayError::Answered)?;
-    let _ = stream.write_all(payload.as_bytes());
-    let _ = stream.flush();
-    Ok(())
+    stream
+        .write_all(payload.as_bytes())
+        .and_then(|_| stream.flush())
+        .map_err(|_| GatewayError::Answered)
 }
 
 /// No retry is permitted once an upstream 200 body is being consumed. A clean
 /// socket EOF without a protocol terminal marker is still an interrupted stream.
 fn relay_stream<F: FnMut(&str) -> String>(
-    stream: &mut TcpStream,
-    response: &mut reqwest::blocking::Response,
+    stream: &mut impl Write,
+    response: &mut impl Read,
     binding_id: &str,
     protocol: &str,
     mut translate: F,
@@ -4624,6 +4699,9 @@ fn relay_stream<F: FnMut(&str) -> String>(
             // to one data field for the existing line-oriented protocol adapters;
             // its decoded payload (including embedded newlines) is unchanged.
             let canonical = serde_json::from_str::<Value>(&data).ok();
+            if let Some(value) = canonical.as_ref() {
+                request_runtime::trace_content(protocol, event_kind, value);
+            }
             let mut output = String::new();
             if let Some(value) = canonical {
                 for field in &event {
@@ -4643,6 +4721,7 @@ fn relay_stream<F: FnMut(&str) -> String>(
             // No raw fields from a rejected or unfinished event reach this point.
             if !written {
                 if write_stream_head(stream, 200, "text/event-stream", binding_id).is_err() {
+                    request_runtime::abandon_route_outcome();
                     return false;
                 }
                 written = true;
@@ -4676,8 +4755,13 @@ fn relay_stream<F: FnMut(&str) -> String>(
     false
 }
 fn log_transport_outcome(code: &str, written: bool) {
-    crate::approval::manager::append_event_log("warn", &format!(
-        "gateway transport_outcome={code} request_id={} response_started={written} usage_complete=false replay=false", current_request_id()));
+    if code == "himind_gateway_client_io" {
+        request_runtime::abandon_route_outcome();
+    }
+    persistence::event(GatewayEvent::TransportOutcome {
+        response_started: written,
+        client_io: code == "himind_gateway_client_io",
+    });
 }
 
 /// SSE 行扫描：只在行边界解析，避免把半个 JSON 当成用量。
@@ -4713,10 +4797,6 @@ impl StreamScanner {
 
 static REQUEST_SEQ: AtomicU64 = AtomicU64::new(0);
 
-thread_local! {
-    static CURRENT_REQUEST_ID: RefCell<String> = const { RefCell::new(String::new()) };
-}
-
 /// 本机请求 ID。上游没有 request id 时，日志和用量台账靠它关联。
 /// 每个 TCP 连接只处理一个请求，因此线程局部足够，且不引入跨请求状态。
 fn new_request_id() -> String {
@@ -4725,14 +4805,8 @@ fn new_request_id() -> String {
     format!("req_himind_{millis:x}_{sequence:x}")
 }
 
-fn set_current_request_id(request_id: &str) {
-    CURRENT_REQUEST_ID.with(|current| {
-        *current.borrow_mut() = request_id.to_string();
-    });
-}
-
 fn current_request_id() -> String {
-    CURRENT_REQUEST_ID.with(|current| current.borrow().clone())
+    request_runtime::request_id()
 }
 
 static INFLIGHT_BY_CLIENT: OnceLock<Mutex<HashMap<String, usize>>> = OnceLock::new();
@@ -4781,16 +4855,18 @@ fn record_usage(
     unreported: bool,
     latency_ms: u64,
 ) {
+    request_runtime::finish_route_outcome(&route_health_identity(binding), status);
+    request_runtime::trace_result(status);
     let record = LocalUsageRecord {
         occurred_at: chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
         request_id: current_request_id(),
-        binding_id: binding.id.clone(),
-        client: binding.client.clone(),
-        service: binding.service.clone(),
-        profile_id: binding.profile_id.clone(),
-        model: model.to_string(),
-        upstream_model: binding.upstream_model.clone(),
-        protocol: binding.protocol.clone(),
+        binding_id: persistence::metadata(&binding.id),
+        client: persistence::metadata(&binding.client),
+        service: persistence::metadata(&binding.service),
+        profile_id: persistence::metadata(&binding.profile_id),
+        model: persistence::metadata(model),
+        upstream_model: persistence::metadata(&binding.upstream_model),
+        protocol: persistence::metadata(&binding.protocol),
         stream: streaming,
         input_tokens: usage.input,
         output_tokens: usage.output,
@@ -4801,17 +4877,16 @@ fn record_usage(
         latency_ms,
         platform_metered: binding.platform_metered,
     };
-    if let Err(error) = local_usage::append(&record) {
-        eprintln!("本机用量台账写入失败：{error}");
-    }
+    persistence::usage(&record);
 }
 
 fn write_json_error(
-    stream: &mut TcpStream,
+    stream: &mut impl Write,
     status: u16,
     code: &str,
     message: &str,
 ) -> std::io::Result<()> {
+    request_runtime::trace_result(status);
     let safe_message = if code.contains("translation") || code.contains("upstream") {
         "上游请求或协议处理失败；请凭 request_id 查询安全诊断。"
     } else {
@@ -4849,7 +4924,7 @@ mod tests {
         false
     }
 
-    fn binding(client: &str, protocol: &str, token: &str) -> GatewayBinding {
+    pub(super) fn binding(client: &str, protocol: &str, token: &str) -> GatewayBinding {
         GatewayBinding {
             id: format!("{client}:svc"),
             client: client.to_string(),
@@ -4865,6 +4940,7 @@ mod tests {
             base_url: "https://api.example.com/v1".to_string(),
             api_key: "real-secret".to_string(),
             token: token.to_string(),
+            allow_legacy_tokenless: false,
             platform_metered: false,
         }
     }
@@ -4964,17 +5040,19 @@ mod tests {
     }
 
     #[test]
-    fn authorize_falls_back_to_model_only_when_unambiguous() {
-        let bindings = vec![binding("codex", "openai-chat", "tok-1")];
+    fn authorize_defaults_to_token_and_requires_explicit_legacy_grant() {
+        let mut route = binding("codex", "openai-chat", "tok-1");
         let body = br#"{"model":"deepseek-v4-flash"}"#;
-        assert!(authorize(&bindings, &HashMap::new(), body, "openai-chat").is_ok());
-
-        let ambiguous = vec![
-            binding("codex", "openai-chat", "tok-1"),
-            binding("claude", "openai-chat", "tok-2"),
-        ];
         assert_eq!(
-            authorize(&ambiguous, &HashMap::new(), body, "openai-chat").unwrap_err(),
+            authorize(&[route.clone()], &HashMap::new(), body, "openai-chat").unwrap_err(),
+            GatewayError::UnknownToken
+        );
+        route.allow_legacy_tokenless = true;
+        assert!(authorize(&[route.clone()], &HashMap::new(), body, "openai-chat").is_ok());
+        let mut other = binding("claude", "openai-chat", "tok-2");
+        other.allow_legacy_tokenless = true;
+        assert_eq!(
+            authorize(&[route, other], &HashMap::new(), body, "openai-chat").unwrap_err(),
             GatewayError::AmbiguousModel
         );
     }
@@ -5018,7 +5096,6 @@ mod tests {
         );
     }
 
-    #[test]
     #[test]
     fn aggregated_models_payload_uses_exposed_aliases() {
         let mut first = binding("codex", "openai-chat", "tok-1");
@@ -5618,10 +5695,20 @@ mod tests {
     fn oversized_declared_body_returns_structured_413() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let address = listener.local_addr().unwrap();
-        let resolver: BindingResolver = Arc::new(Vec::new);
+        let resolver: BindingResolver = Arc::new(|| Ok(Vec::new()));
         let server = thread::spawn(move || {
             let (stream, _) = listener.accept().unwrap();
-            handle_connection(stream, &resolver).unwrap();
+            handle_connection(
+                stream,
+                &resolver,
+                Arc::new(connection_control::Lifetime::new(
+                    Instant::now(),
+                    upstream_request_timeout(),
+                    Arc::new(AtomicBool::new(false)),
+                )),
+                persistence::Destination::capture(),
+            )
+            .unwrap();
         });
         let mut client = TcpStream::connect(address).unwrap();
         let head = format!(
@@ -5636,6 +5723,64 @@ mod tests {
         assert!(response.contains("himind_gateway_request_too_large"));
         assert!(response.contains(&format!("{} MiB", inbound_body_limit_mib())));
     }
+
+    #[test]
+    fn unavailable_binding_store_returns_503_before_upstream_for_all_endpoints() {
+        let upstream = TcpListener::bind("127.0.0.1:0").unwrap();
+        upstream.set_nonblocking(true).unwrap();
+        let mut configured = binding("codex", "openai-chat", "fixture-token");
+        configured.base_url = format!("http://{}", upstream.local_addr().unwrap());
+        let available = Arc::new(AtomicBool::new(true));
+        let resolver_available = Arc::clone(&available);
+        let resolver = Box::new(move || {
+            if resolver_available.load(Ordering::Acquire) {
+                Ok(vec![configured.clone()])
+            } else {
+                Err("private-fixture-must-not-appear".into())
+            }
+        });
+        let mut gateway = InferenceGateway::start(Some(0), resolver, false).unwrap();
+        let request = |endpoint: &str| {
+            let body = r#"{"model":"fixture-model","messages":[],"input":"hi"}"#;
+            let method = if endpoint.ends_with("models") {
+                "GET"
+            } else {
+                "POST"
+            };
+            let mut client = TcpStream::connect(("127.0.0.1", gateway.port())).unwrap();
+            client
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            write!(client, "{method} {endpoint} HTTP/1.1\r\nhost: 127.0.0.1\r\nauthorization: Bearer fixture-token\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}", body.len()).unwrap();
+            let mut response = String::new();
+            client.read_to_string(&mut response).unwrap();
+            response
+        };
+        assert!(request("/v1/models").starts_with("HTTP/1.1 200"));
+        // A store failure after a successful request must not keep authorizing
+        // through the previous route or fall back to an empty token directory.
+        available.store(false, Ordering::Release);
+        for endpoint in [
+            "/v1/models",
+            "/v1/chat/completions",
+            "/v1/responses",
+            "/v1/messages",
+        ] {
+            let response = request(endpoint);
+            assert!(
+                response.starts_with("HTTP/1.1 503 Service Unavailable"),
+                "{response}"
+            );
+            assert!(response.contains("himind_gateway_configuration_unavailable"));
+            assert!(!response.contains("private-fixture-must-not-appear"));
+            assert_eq!(
+                upstream.accept().unwrap_err().kind(),
+                std::io::ErrorKind::WouldBlock
+            );
+        }
+        gateway.stop();
+    }
+
     #[test]
     fn outbound_budget_exceeded_returns_structured_413() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -5694,10 +5839,12 @@ mod tests {
                 base_url: format!("http://{upstream_address}"),
                 api_key: "upstream-key".to_string(),
                 token: resolver_token.clone(),
+                allow_legacy_tokenless: false,
                 platform_metered: false,
             }]
         });
-        let mut gateway = InferenceGateway::start(Some(0), resolver, false).unwrap();
+        let mut gateway =
+            InferenceGateway::start(Some(0), Box::new(move || Ok(resolver())), false).unwrap();
         let request_body =
             br#"{"model":"service/model-a","messages":[{"role":"user","content":"hi"}]}"#;
         let mut client = TcpStream::connect(("127.0.0.1", gateway.port())).unwrap();
@@ -5762,10 +5909,12 @@ mod tests {
                 base_url: resolver_base.clone(),
                 api_key: "upstream-key".to_string(),
                 token: resolver_token.clone(),
+                allow_legacy_tokenless: false,
                 platform_metered: false,
             }]
         });
-        let mut gateway = InferenceGateway::start(Some(0), resolver, false).unwrap();
+        let mut gateway =
+            InferenceGateway::start(Some(0), Box::new(move || Ok(resolver())), false).unwrap();
         let request_body = br#"{"model":"vector-tide-k2/deepseek-v4.1-flash-1017","max_tokens":8,"messages":[{"role":"user","content":"hi"}]}"#;
         let mut client = TcpStream::connect(("127.0.0.1", gateway.port())).unwrap();
         let head = format!(
@@ -5842,10 +5991,12 @@ mod tests {
                 base_url: format!("http://{upstream_address}"),
                 api_key: "upstream-key".to_string(),
                 token: resolver_token.clone(),
+                allow_legacy_tokenless: false,
                 platform_metered: false,
             }]
         });
-        let mut gateway = InferenceGateway::start(Some(0), resolver, false).unwrap();
+        let mut gateway =
+            InferenceGateway::start(Some(0), Box::new(move || Ok(resolver())), false).unwrap();
         let request_body = json!({
             "model": "service/model-a",
             "temperature": 0.2,
@@ -5952,10 +6103,12 @@ mod tests {
                 base_url: format!("http://{upstream_address}/zen/go/v1"),
                 api_key: "upstream-key".to_string(),
                 token: resolver_token.clone(),
+                allow_legacy_tokenless: false,
                 platform_metered: false,
             }]
         });
-        let mut gateway = InferenceGateway::start(Some(0), resolver, false).unwrap();
+        let mut gateway =
+            InferenceGateway::start(Some(0), Box::new(move || Ok(resolver())), false).unwrap();
         let request_body = json!({
             "model": "opencode-go/deepseek-v4.1-flash",
             "input": [
@@ -6040,10 +6193,12 @@ mod tests {
                 base_url: format!("http://{upstream_address}"),
                 api_key: "upstream-key".to_string(),
                 token: resolver_token.clone(),
+                allow_legacy_tokenless: false,
                 platform_metered: false,
             }]
         });
-        let mut gateway = InferenceGateway::start(Some(0), resolver, false).unwrap();
+        let mut gateway =
+            InferenceGateway::start(Some(0), Box::new(move || Ok(resolver())), false).unwrap();
 
         let image: ImageBuffer<Rgb<u8>, Vec<u8>> = ImageBuffer::from_fn(512, 512, |x, y| {
             let value = (x.wrapping_mul(31) ^ y.wrapping_mul(17)) as u8;
@@ -6113,10 +6268,49 @@ mod tests {
     /// 已有客户端走网关时，优先端口被占用必须失败：换端口会让那些客户端
     /// 配置里的地址立刻失效，而且界面上看不出来。
     #[test]
+    fn startup_uses_raw_presence_without_calling_resolver_while_state_is_locked() {
+        for occupied_registration in [true, false] {
+            let occupied = TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = occupied.local_addr().unwrap().port();
+            let calls = Arc::new(AtomicUsize::new(0));
+            let observed = Arc::clone(&calls);
+            let mut state = GatewayState {
+                gateway: None,
+                last_error: String::new(),
+                notice: String::new(),
+            };
+            let result = start_locked(
+                &mut state,
+                Some(port),
+                Box::new(move || {
+                    observed.fetch_add(1, Ordering::SeqCst);
+                    Err("private-unavailable-routes".into())
+                }),
+                occupied_registration,
+            );
+            assert_eq!(calls.load(Ordering::SeqCst), 0);
+            if occupied_registration {
+                assert!(result.is_err());
+                assert!(state.gateway.is_none());
+            } else {
+                result.unwrap();
+                assert_ne!(state.gateway.as_ref().unwrap().port(), port);
+            }
+        }
+    }
+
+    #[test]
+    fn strict_start_requires_a_valid_fixed_port_even_when_routes_are_empty() {
+        for preferred in [None, Some(0)] {
+            assert!(InferenceGateway::start(preferred, Box::new(|| Ok(Vec::new())), true).is_err());
+        }
+    }
+
+    #[test]
     fn occupied_preferred_port_fails_when_clients_are_bound() {
         let occupied = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = occupied.local_addr().unwrap().port();
-        let result = InferenceGateway::start(Some(port), Box::new(Vec::new), true);
+        let result = InferenceGateway::start(Some(port), Box::new(|| Ok(Vec::new())), true);
         let error = result.err().expect("端口被占用时不应静默换端口");
         assert!(
             error.contains("不换端口"),
@@ -6129,7 +6323,8 @@ mod tests {
     fn occupied_preferred_port_falls_back_only_without_bindings() {
         let occupied = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = occupied.local_addr().unwrap().port();
-        let gateway = InferenceGateway::start(Some(port), Box::new(Vec::new), false).unwrap();
+        let gateway =
+            InferenceGateway::start(Some(port), Box::new(|| Ok(Vec::new())), false).unwrap();
         assert_ne!(gateway.port(), port);
         assert!(
             gateway.url().starts_with("http://localhost:"),
@@ -6151,11 +6346,24 @@ mod tests {
     /// 持久化端口写到 `gateway.json`，`configured_port` 能原样读回。
     #[test]
     fn gateway_port_round_trips_through_settings_file() {
+        let _env_guard = crate::store::paths::test_env_lock();
+        struct RestoreHome(Option<std::ffi::OsString>);
+        impl Drop for RestoreHome {
+            fn drop(&mut self) {
+                if let Some(value) = &self.0 {
+                    std::env::set_var("HIMIND_AGENT_HOME", value);
+                } else {
+                    std::env::remove_var("HIMIND_AGENT_HOME");
+                }
+            }
+        }
+        let _home = RestoreHome(std::env::var_os("HIMIND_AGENT_HOME"));
         std::env::remove_var(GATEWAY_PORT_ENV);
         let dir = std::env::temp_dir().join(format!("himind-gateway-port-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("data")).unwrap();
         let state_path = dir.join("data").join("state.json");
+        std::env::set_var("HIMIND_AGENT_HOME", dir.join("agent"));
 
         assert_eq!(configured_port(&state_path), DEFAULT_GATEWAY_PORT);
         set_configured_port(&state_path, 19_250).unwrap();
@@ -6204,10 +6412,12 @@ mod tests {
                 base_url: format!("http://{upstream_address}"),
                 api_key: "upstream-secret".to_string(),
                 token: resolver_token.clone(),
+                allow_legacy_tokenless: false,
                 platform_metered: false,
             }]
         });
-        let mut gateway = InferenceGateway::start(Some(0), resolver, false).unwrap();
+        let mut gateway =
+            InferenceGateway::start(Some(0), Box::new(move || Ok(resolver())), false).unwrap();
         let request_body = json!({
             "model": "model-a",
             "max_tokens": 32000,
@@ -6306,10 +6516,12 @@ mod tests {
                 base_url: format!("http://{upstream_address}"),
                 api_key: "upstream-key".to_string(),
                 token: resolver_token.clone(),
+                allow_legacy_tokenless: false,
                 platform_metered: false,
             }]
         });
-        let mut gateway = InferenceGateway::start(Some(0), resolver, false).unwrap();
+        let mut gateway =
+            InferenceGateway::start(Some(0), Box::new(move || Ok(resolver())), false).unwrap();
         let request_body = r#"{"model":"service/model-a","max_tokens":8,"system":"系统提示","messages":[{"role":"user","content":"你好"}],"tools":[{"name":"read","input_schema":{"type":"object","properties":{"path":{"type":"string"}}}}]}"#.as_bytes();
         let mut client = TcpStream::connect(("127.0.0.1", gateway.port())).unwrap();
         let head = format!(
@@ -6384,10 +6596,12 @@ mod tests {
                 base_url: format!("http://{upstream_address}"),
                 api_key: "upstream-key".to_string(),
                 token: resolver_token.clone(),
+                allow_legacy_tokenless: false,
                 platform_metered: false,
             }]
         });
-        let mut gateway = InferenceGateway::start(Some(0), resolver, false).unwrap();
+        let mut gateway =
+            InferenceGateway::start(Some(0), Box::new(move || Ok(resolver())), false).unwrap();
         let request_body = r#"{"model":"service/model-a","max_tokens":8,"messages":[{"role":"system","content":"系统提示"},{"role":"user","content":"你好"}],"tools":[{"type":"function","function":{"name":"read","parameters":{"type":"object"}}}]}"#.as_bytes();
         let mut client = TcpStream::connect(("127.0.0.1", gateway.port())).unwrap();
         let head = format!(
@@ -6521,27 +6735,6 @@ mod tests {
         let value: Value = serde_json::from_str(&openai).unwrap();
         assert!(value.get("type").is_none());
         assert_eq!(value["error"]["code"], "himind_gateway_upstream_not_found");
-    }
-
-    #[test]
-    fn upstream_failure_log_line_includes_url_and_redacts_credentials() {
-        let binding = binding("claude-desktop", "anthropic", "local-token");
-        let line = upstream_failure_log_line(
-            &binding,
-            "https://vectide.cn/v1/messages",
-            404,
-            br#"{"error":{"message":"bad","code":"X","authorization":"Bearer sk-secret"}}"#,
-            "",
-            "",
-        );
-        assert!(line.contains("status=404"), "{line}");
-        assert!(
-            line.contains("upstream=https://vectide.cn/v1/messages"),
-            "{line}"
-        );
-        assert!(!line.contains("real-secret"), "{line}");
-        assert!(!line.contains("local-token"), "{line}");
-        assert!(!line.contains("sk-secret"), "{line}");
     }
 
     #[test]
@@ -6692,10 +6885,12 @@ mod tests {
                 base_url: format!("http://{upstream_address}"),
                 api_key: "upstream-secret".to_string(),
                 token: resolver_token.clone(),
+                allow_legacy_tokenless: false,
                 platform_metered: false,
             }]
         });
-        let mut gateway = InferenceGateway::start(Some(0), resolver, false).unwrap();
+        let mut gateway =
+            InferenceGateway::start(Some(0), Box::new(move || Ok(resolver())), false).unwrap();
         let request_body = json!({
             "model": "model-a",
             "tool_choice": "auto",
@@ -6782,10 +6977,12 @@ mod tests {
                 base_url: format!("http://{upstream_address}"),
                 api_key: "upstream-key".to_string(),
                 token: resolver_token.clone(),
+                allow_legacy_tokenless: false,
                 platform_metered: false,
             }]
         });
-        let mut gateway = InferenceGateway::start(Some(0), resolver, false).unwrap();
+        let mut gateway =
+            InferenceGateway::start(Some(0), Box::new(move || Ok(resolver())), false).unwrap();
         let request_body = json!({
             "model": "service/model-a",
             "stream": false,
@@ -6824,6 +7021,17 @@ mod tests {
     }
 
     #[test]
+    fn invalid_provider_url_is_never_used_as_observation_identity() {
+        let mut binding = binding("codex", "openai-responses", "FAKE_token");
+        binding.base_url = "not-a-url?key=FAKE_query_secret".to_string();
+        let (provider, protocol) = capability_provider_key(&binding);
+        assert!(!provider.contains("FAKE_"));
+        assert!(!crate::store::ai_capability_observations::valid_identity(
+            &provider, &protocol
+        ));
+    }
+
+    #[test]
     fn observed_fallbacks_predegrade_future_requests() {
         let _guard = crate::store::paths::test_env_lock();
         let root = std::env::temp_dir().join(format!(
@@ -6837,7 +7045,18 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
         let previous = std::env::var_os("HIMIND_AGENT_HOME");
         std::env::set_var("HIMIND_AGENT_HOME", &root);
-        crate::store::ai_capability_observations::reset_cache_for_test();
+        persistence::initialize();
+        persistence::flush_for_test();
+        let destination = persistence::Destination::capture();
+        persistence::prime_observations(destination.clone());
+        persistence::flush_for_test();
+        let scope = request_runtime::RequestScope::enter_with_destination(
+            Instant::now(),
+            Duration::from_secs(5),
+            8,
+            Arc::new(AtomicBool::new(false)),
+            destination,
+        );
 
         let mut binding = binding("codex", "openai-responses", "observed-token");
         binding.base_url = "https://vectide.cn/v1".to_string();
@@ -6851,13 +7070,13 @@ mod tests {
         })
         .to_string();
         for _ in 0..2 {
-            crate::store::ai_capability_observations::record_success(
+            persistence::observation_success(
                 "vectide_responses",
                 "openai-responses",
                 "tool_history",
-            )
-            .unwrap();
+            );
         }
+        persistence::flush_for_test();
         let (next, applied) = apply_observed_responses_fallbacks(&binding, body.as_bytes());
         assert_eq!(applied, vec!["tool_history"]);
         let next: Value = serde_json::from_slice(&next).unwrap();
@@ -6870,7 +7089,8 @@ mod tests {
             "next={next}"
         );
 
-        crate::store::ai_capability_observations::reset_cache_for_test();
+        drop(scope);
+        persistence::flush_for_test();
         match previous {
             Some(value) => std::env::set_var("HIMIND_AGENT_HOME", value),
             None => std::env::remove_var("HIMIND_AGENT_HOME"),
@@ -6911,9 +7131,11 @@ mod tests {
     fn route_health_identity_contains_no_api_key() {
         let binding = binding("codex", "openai-chat", "local-token");
         let identity = route_health_identity(&binding);
-        assert!(identity.contains(&binding.service));
-        assert!(identity.contains(&binding.upstream_model));
-        assert!(identity.contains(&binding.protocol));
+        assert_eq!(identity.len(), 70);
+        assert!(identity.starts_with("route:"));
+        let mut rotated = binding.clone();
+        rotated.api_key = "rotated-secret".into();
+        assert_ne!(identity, route_health_identity(&rotated));
         assert!(!identity.contains("real-secret"));
         assert!(!identity.contains("local-token"));
     }
@@ -6932,8 +7154,9 @@ mod tests {
         let first = new_request_id();
         let second = new_request_id();
         assert_ne!(first, second);
-        set_current_request_id(&first);
-        assert_eq!(current_request_id(), first);
+        let _scope = RequestScope::enter(Instant::now(), REQUEST_TIMEOUT, 8);
+        assert!(!current_request_id().is_empty());
+        assert_eq!(current_request_id(), request_runtime::request_id());
         assert!(first.starts_with("req_himind_"));
     }
 
@@ -6978,29 +7201,15 @@ mod tests {
     }
 
     #[test]
-    fn route_health_marks_403_and_429_as_cooling_down() {
-        let mut binding = binding("codex", "openai-responses", "health-token");
-        binding.base_url = "https://route-health.example/v1".to_string();
-        binding.upstream_model = "route-health-model".to_string();
-        assert!(crate::store::ai_route_health::is_healthy(
-            &route_health_identity(&binding)
-        ));
-        mark_route_outcome(&binding, 403);
-        assert!(!crate::store::ai_route_health::is_healthy(
-            &route_health_identity(&binding)
-        ));
-        mark_route_outcome(&binding, 200);
-        assert!(crate::store::ai_route_health::is_healthy(
-            &route_health_identity(&binding)
-        ));
-        mark_route_outcome(&binding, 429);
-        assert!(!crate::store::ai_route_health::is_healthy(
-            &route_health_identity(&binding)
-        ));
-        mark_route_outcome(&binding, 200);
-        assert!(crate::store::ai_route_health::is_healthy(
-            &route_health_identity(&binding)
-        ));
+    fn route_health_generation_protects_new_failure_from_old_success() {
+        use crate::store::ai_route_health::{admit, is_healthy, Outcome};
+        let binding = binding("codex", "openai-responses", "health-token");
+        let key = route_health_identity(&binding);
+        let old = admit(&key).unwrap();
+        let failed = admit(&key).unwrap();
+        failed.finish(Outcome::Failure(Duration::from_secs(30)));
+        assert!(!old.finish(Outcome::Healthy));
+        assert!(!is_healthy(&key));
     }
 
     fn assert_route_failover_for_status(status_line: &'static str, good_body: &'static str) {
@@ -7045,7 +7254,8 @@ mod tests {
                 vec![primary, secondary]
             }
         });
-        let mut gateway = InferenceGateway::start(Some(0), resolver, false).unwrap();
+        let mut gateway =
+            InferenceGateway::start(Some(0), Box::new(move || Ok(resolver())), false).unwrap();
         let request_body = json!({
             "model": "deepseek-v4-flash",
             "input": [{"type": "message", "role": "user", "content": [
@@ -7115,7 +7325,8 @@ mod tests {
                 vec![primary, backup]
             }
         });
-        let mut gateway = InferenceGateway::start(Some(0), resolver, false).unwrap();
+        let mut gateway =
+            InferenceGateway::start(Some(0), Box::new(move || Ok(resolver())), false).unwrap();
         let request_body = json!({
             "model": "shared",
             "stream": true,
@@ -7196,7 +7407,8 @@ mod tests {
                 vec![primary, secondary]
             }
         });
-        let mut gateway = InferenceGateway::start(Some(0), resolver, false).unwrap();
+        let mut gateway =
+            InferenceGateway::start(Some(0), Box::new(move || Ok(resolver())), false).unwrap();
         let request_body = json!({
             "model": "deepseek-v4-flash",
             "input": [{"type": "message", "role": "user", "content": [{"type": "input_text", "text": "hi"}]}]
@@ -7256,7 +7468,8 @@ mod tests {
                 vec![binding]
             }
         });
-        let mut gateway = InferenceGateway::start(Some(0), resolver, false).unwrap();
+        let mut gateway =
+            InferenceGateway::start(Some(0), Box::new(move || Ok(resolver())), false).unwrap();
         let request_body = json!({
             "model": "deepseek-v4-flash",
             "input": [
@@ -7307,6 +7520,7 @@ mod tests {
 
     #[test]
     fn translated_send_helper_retries_transient_500_once() {
+        let _scope = RequestScope::enter(Instant::now(), REQUEST_TIMEOUT, 8);
         let upstream = TcpListener::bind("127.0.0.1:0").unwrap();
         let address = upstream.local_addr().unwrap();
         let thread = thread::spawn(move || {
@@ -7328,12 +7542,12 @@ mod tests {
             }
         });
 
-        let client = reqwest::blocking::Client::builder()
+        let client = reqwest::Client::builder()
             .timeout(Duration::from_secs(5))
             .build()
             .unwrap();
         let url = format!("http://{address}/v1/chat/completions");
-        let mut send = || client.post(&url).body("{}").send();
+        let mut send = || send_request(client.post(&url).body("{}"));
         let binding = binding("codex", "openai-chat", "retry-token");
         let response = send_with_transient_retry(&binding, &mut send).unwrap();
         let status = response.status();
@@ -7345,6 +7559,7 @@ mod tests {
 
     #[test]
     fn responses_dialect_removes_only_reasoning_history_before_retry() {
+        let _scope = RequestScope::enter(Instant::now(), REQUEST_TIMEOUT, 8);
         let upstream = TcpListener::bind("127.0.0.1:0").unwrap();
         let address = upstream.local_addr().unwrap();
         let seen = Arc::new(Mutex::new(Vec::<Value>::new()));
@@ -7384,12 +7599,12 @@ mod tests {
             "tools": [{"type": "function", "name": "read", "parameters": {"type": "object"}}],
             "tool_choice": "auto"
         }).to_string();
-        let client = reqwest::blocking::Client::builder()
+        let client = reqwest::Client::builder()
             .timeout(Duration::from_secs(5))
             .build()
             .unwrap();
         let url = format!("http://{address}/v1/responses");
-        let mut send = |payload: &[u8]| client.post(&url).body(payload.to_vec()).send();
+        let mut send = |payload: &[u8]| send_request(client.post(&url).body(payload.to_vec()));
         let binding = binding("codex", "openai-responses", "reasoning-token");
         let outcome =
             send_responses_with_compatibility_fallback(&binding, body.as_bytes(), &mut send)
@@ -7420,6 +7635,7 @@ mod tests {
 
     #[test]
     fn responses_fallback_removes_tool_media_then_history() {
+        let _scope = RequestScope::enter(Instant::now(), REQUEST_TIMEOUT, 8);
         let upstream = TcpListener::bind("127.0.0.1:0").unwrap();
         let address = upstream.local_addr().unwrap();
         let seen = Arc::new(Mutex::new(Vec::<Vec<u8>>::new()));
@@ -7463,12 +7679,12 @@ mod tests {
         })
         .to_string();
 
-        let client = reqwest::blocking::Client::builder()
+        let client = reqwest::Client::builder()
             .timeout(Duration::from_secs(5))
             .build()
             .unwrap();
         let url = format!("http://{address}/v1/responses");
-        let mut send = |payload: &[u8]| client.post(&url).body(payload.to_vec()).send();
+        let mut send = |payload: &[u8]| send_request(client.post(&url).body(payload.to_vec()));
         let binding = binding("codex", "openai-responses", "fallback-token");
         let outcome =
             send_responses_with_compatibility_fallback(&binding, body.as_bytes(), &mut send)
@@ -7588,7 +7804,7 @@ mod tests {
         b.base_url = format!("http://{address}");
         b.api_key = "FAKE_BEARER_unpatterned_secret".into();
         let mut gateway =
-            InferenceGateway::start(Some(0), Box::new(move || vec![b.clone()]), false).unwrap();
+            InferenceGateway::start(Some(0), Box::new(move || Ok(vec![b.clone()])), false).unwrap();
         let path = match entry {
             "anthropic" => "/v1/messages",
             "openai-responses" => "/v1/responses",
@@ -7604,6 +7820,7 @@ mod tests {
         client.read_to_string(&mut result).unwrap();
         gateway.stop();
         let count = worker.join().unwrap();
+        persistence::flush_for_test();
         let (records, _) = local_usage::read_all().unwrap();
         let record = records
             .iter()
@@ -7611,8 +7828,31 @@ mod tests {
             .find(|r| r.client == "remediation")
             .expect("real gateway usage record");
         assert!(!record.request_id.is_empty());
-        let failed =
-            status != 200 || result.starts_with("HTTP/1.1 502") || result.contains("event: error");
+        let failed = status != 200
+            || result.is_empty()
+            || result.starts_with("HTTP/1.1 502")
+            || result.contains("event: error");
+        if result.is_empty() {
+            // EOF is not success. The original whole-request budget forbids a
+            // fresh error response after expiry; require the matching facts.
+            let traces = std::fs::read_to_string(
+                crate::store::paths::agent_home().join("logs/ai-gateway-traces.jsonl"),
+            )
+            .unwrap();
+            let trace = traces
+                .lines()
+                .rev()
+                .map(|line| serde_json::from_str::<Value>(line).unwrap())
+                .find(|value| value["trace"]["request_id"] == record.request_id)
+                .unwrap()["trace"]
+                .clone();
+            assert_eq!(trace["outcome"], "deadline");
+            assert_eq!(trace["last_upstream_status"], status);
+            assert_eq!(trace["downstream"]["bytes_accepted"], 0);
+            assert_eq!(trace["downstream"]["failure"]["operation"], "prepare");
+            assert_eq!(trace["downstream"]["failure"]["kind"], "timeout");
+            assert_eq!(trace["attempts"].as_array().unwrap().len(), 1);
+        }
         assert_eq!(record.status, if failed { "failure" } else { "success" });
         if failed {
             assert!(
@@ -7624,12 +7864,17 @@ mod tests {
             assert_eq!(record.input_tokens, 3);
             assert_eq!(record.output_tokens, 1);
         }
-        let logs = std::fs::read_to_string(
-            crate::store::paths::agent_home().join("logs/agent-events.jsonl"),
-        )
-        .unwrap_or_default();
-        assert!(!logs.contains("FAKE_BEARER_unpatterned_secret"));
-        assert!(!logs.contains("FAKE_XAPI_unpatterned_secret"));
+        for relative in [
+            "logs/ai-gateway-events.jsonl",
+            "logs/ai-gateway-traces.jsonl",
+            "data/ai-usage-local.jsonl",
+        ] {
+            let captured =
+                std::fs::read_to_string(crate::store::paths::agent_home().join(relative))
+                    .unwrap_or_default();
+            assert!(!captured.contains("FAKE_BEARER_unpatterned_secret"));
+            assert!(!captured.contains("FAKE_XAPI_unpatterned_secret"));
+        }
         if status == 200 {
             assert_eq!(count, 1, "body failure must not replay");
         }
@@ -7736,6 +7981,7 @@ mod tests {
             result.contains("[DONE]") && !result.contains("event: error"),
             "{result}"
         );
+        persistence::flush_for_test();
         let (records, _) = local_usage::read_all().unwrap();
         let record = records
             .iter()
@@ -7774,6 +8020,32 @@ mod tests {
     }
     #[test]
     fn remediation_stream_multidata_error_no_leak() {
+        let _env = crate::store::paths::test_env_lock();
+        let root = std::env::temp_dir().join(format!(
+            "gateway-multidata-{}-{}",
+            std::process::id(),
+            rand::random::<u64>()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        struct Restore {
+            previous: Option<std::ffi::OsString>,
+            root: std::path::PathBuf,
+        }
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                persistence::flush_for_test();
+                match self.previous.take() {
+                    Some(value) => std::env::set_var("HIMIND_AGENT_HOME", value),
+                    None => std::env::remove_var("HIMIND_AGENT_HOME"),
+                }
+                let _ = std::fs::remove_dir_all(&self.root);
+            }
+        }
+        let _restore = Restore {
+            previous: std::env::var_os("HIMIND_AGENT_HOME"),
+            root: root.clone(),
+        };
+        std::env::set_var("HIMIND_AGENT_HOME", &root);
         for (entry, protocol) in [
             ("openai-chat", "openai-chat"),
             ("openai-responses", "openai-responses"),
@@ -7871,22 +8143,95 @@ mod tests {
             result.starts_with("HTTP/1.1 502") && result.contains("response_too_large"),
             "{result}"
         );
-        let logs = std::fs::read_to_string(
-            crate::store::paths::agent_home().join("logs/agent-events.jsonl"),
-        )
-        .expect("captured gateway logs");
-        for secret in [
-            "FAKE_BEARER_unpatterned_secret",
-            "unpatterned_secret",
-            "FAKE_BEARER",
-            "FAKE_XAPI",
-        ] {
+        // Seven protocol pairs, sixteen failures and one success per pair,
+        // plus the oversized event: never satisfy this from ambient old logs.
+        const REQUESTS: usize = 7 * (16 + 1) + 1;
+        const FAILURES: usize = 7 * 16 + 1;
+        let until = Instant::now() + Duration::from_secs(2);
+        let trace_text = loop {
+            persistence::flush_for_test();
+            let text = std::fs::read_to_string(root.join("logs/ai-gateway-traces.jsonl"))
+                .unwrap_or_default();
+            if text.lines().count() >= REQUESTS {
+                break text;
+            }
             assert!(
-                !logs.contains(secret),
-                "captured logs leaked secret fragment"
+                Instant::now() < until,
+                "missing request finalization traces"
             );
+            thread::sleep(Duration::from_millis(5));
+        };
+        let event_text = std::fs::read_to_string(root.join("logs/ai-gateway-events.jsonl"))
+            .expect("actual captured gateway events");
+        let usage_text = std::fs::read_to_string(root.join("data/ai-usage-local.jsonl"))
+            .expect("actual captured gateway usage");
+        for text in [&trace_text, &event_text, &usage_text] {
+            for secret in [
+                "FAKE_BEARER_unpatterned_secret",
+                "unpatterned_secret",
+                "FAKE_BEARER",
+                "FAKE_XAPI",
+                "local-fixture-token",
+            ] {
+                assert!(
+                    !text.contains(secret),
+                    "captured sink leaked secret fragment"
+                );
+            }
         }
-        assert!(logs.contains("request_id=") && logs.contains("usage_complete=false"));
+        let (records, skipped) = local_usage::read_all().unwrap();
+        assert_eq!(skipped, 0);
+        assert_eq!(records.len(), REQUESTS);
+        let usage_by_id: std::collections::HashMap<_, _> = records
+            .iter()
+            .map(|record| (record.request_id.as_str(), record))
+            .collect();
+        assert_eq!(usage_by_id.len(), REQUESTS);
+        let failed_ids: std::collections::HashSet<_> = records
+            .iter()
+            .filter(|record| record.status == "failure")
+            .map(|record| record.request_id.as_str())
+            .collect();
+        assert_eq!(failed_ids.len(), FAILURES);
+        for record in &records {
+            assert_eq!(record.client, "remediation");
+            assert!(record.stream);
+            assert_eq!(record.usage_unreported, record.status == "failure");
+        }
+        let mut traced_ids = std::collections::HashSet::new();
+        for line in trace_text.lines() {
+            let row: Value = serde_json::from_str(line).unwrap();
+            let trace = &row["trace"];
+            assert_eq!(trace["schema"], 1);
+            let id = trace["request_id"].as_str().unwrap();
+            assert!(id.starts_with("req_himind_"));
+            assert!(traced_ids.insert(id.to_string()), "duplicate request trace");
+            let record = usage_by_id.get(id).expect("trace has matching usage");
+            let failed = record.status == "failure";
+            assert_eq!(trace["status"], if failed { 502 } else { 200 });
+            assert_eq!(
+                trace["outcome"],
+                if failed { "rejected" } else { "completed" }
+            );
+            assert_eq!(trace["last_upstream_status"], 200);
+            assert_eq!(trace["attempts"].as_array().unwrap().len(), 1);
+        }
+        assert_eq!(traced_ids.len(), REQUESTS);
+        let mut event_ids = std::collections::HashSet::new();
+        for line in event_text.lines() {
+            let row: Value = serde_json::from_str(line).unwrap();
+            assert_eq!(row["schema"], 1);
+            let id = row["request_id"].as_str().unwrap();
+            assert!(failed_ids.contains(id), "event has matching failed usage");
+            assert!(
+                event_ids.insert(id.to_string()),
+                "duplicate transport event"
+            );
+            assert_eq!(row["event"]["code"], "transport_outcome");
+            assert_eq!(row["event"]["client_io"], false);
+            assert!(row["event"]["response_started"].is_boolean());
+        }
+        assert_eq!(event_ids.len(), FAILURES);
     }
 
     #[test]
@@ -7912,7 +8257,14 @@ mod tests {
             BodyFailure::Timeout
         );
         worker.join().unwrap();
-        TEST_UPSTREAM_TIMEOUT_MS.store(80, Ordering::Relaxed);
+        struct RestoreTimeout(u64);
+        impl Drop for RestoreTimeout {
+            fn drop(&mut self) {
+                TEST_UPSTREAM_TIMEOUT_MS.store(self.0, Ordering::SeqCst);
+            }
+        }
+        // Restore even when an assertion in the real exchange unwinds.
+        let timeout = RestoreTimeout(TEST_UPSTREAM_TIMEOUT_MS.swap(80, Ordering::SeqCst));
         let result = remediation_exchange(
             "openai-chat",
             "openai-chat",
@@ -7921,10 +8273,10 @@ mod tests {
             100,
             false,
         );
-        TEST_UPSTREAM_TIMEOUT_MS.store(0, Ordering::Relaxed);
+        drop(timeout);
         assert!(
-            result.starts_with("HTTP/1.1 502") && result.contains("upstream_timeout"),
-            "{result}"
+            result.is_empty(),
+            "expired original budget cannot authorize fresh error output: {result}"
         );
         let raw = vec![b' '; RESPONSE_BODY_LIMIT + 1];
         let result = remediation_exchange(
@@ -7954,6 +8306,527 @@ mod tests {
                 "fake secret"
             )),
             BodyFailure::Io
+        );
+    }
+    fn guarded_denials(cases: Vec<(String, u16, &'static str)>) {
+        let upstream = TcpListener::bind("127.0.0.1:0").unwrap();
+        upstream.set_nonblocking(true).unwrap();
+        let mut configured = binding("guard-fixture", "openai-chat", "guard-private-token");
+        configured.base_url = format!("http://{}", upstream.local_addr().unwrap());
+        let resolutions = Arc::new(AtomicUsize::new(0));
+        let observed = Arc::clone(&resolutions);
+        let mut gateway = InferenceGateway::start(
+            Some(0),
+            Box::new(move || {
+                observed.fetch_add(1, Ordering::SeqCst);
+                Ok(vec![configured.clone()])
+            }),
+            false,
+        )
+        .unwrap();
+        for (request, status, code) in cases {
+            let request = request.replace("{port}", &gateway.port().to_string());
+            let mut client = TcpStream::connect(("127.0.0.1", gateway.port())).unwrap();
+            client
+                .set_read_timeout(Some(Duration::from_secs(3)))
+                .unwrap();
+            client.write_all(request.as_bytes()).unwrap();
+            client.shutdown(std::net::Shutdown::Write).unwrap();
+            let mut bytes = Vec::new();
+            let read = client.read_to_end(&mut bytes);
+            if let Err(error) = read {
+                assert!(
+                    error.kind() == std::io::ErrorKind::ConnectionReset && !bytes.is_empty(),
+                    "{error}"
+                );
+            }
+            let response = String::from_utf8(bytes).unwrap();
+            assert!(
+                response.starts_with(&format!("HTTP/1.1 {status} ")),
+                "{response}"
+            );
+            assert!(response.contains(code), "{response}");
+            assert!(!response.contains("100 Continue"));
+            assert!(!response.contains("guard-private-token"));
+            assert!(!response.contains("guard-private-query"));
+            let payload: Value =
+                serde_json::from_str(response.split_once("\r\n\r\n").unwrap().1).unwrap();
+            assert!(payload["error"]["request_id"]
+                .as_str()
+                .unwrap()
+                .starts_with("req_himind_"));
+            assert_eq!(resolutions.load(Ordering::SeqCst), 0);
+            assert_eq!(
+                upstream.accept().unwrap_err().kind(),
+                std::io::ErrorKind::WouldBlock
+            );
+        }
+        gateway.stop();
+    }
+
+    #[test]
+    fn request_guard_browser_and_host_attacks_never_resolve_or_reach_upstream() {
+        let mut cases = Vec::new();
+        for path in [
+            "/v1/models",
+            "/v1/responses",
+            "/v1/chat/completions",
+            "/v1/messages",
+        ] {
+            let method = if path.ends_with("models") {
+                "GET"
+            } else {
+                "POST"
+            };
+            for (host, extra, code) in [
+                ("evil.test:{port}", "", "himind_gateway_invalid_host"),
+                ("localhost.evil:{port}", "", "himind_gateway_invalid_host"),
+                ("evil.localhost:{port}", "", "himind_gateway_invalid_host"),
+                ("localhost:1", "", "himind_gateway_invalid_host"),
+                (
+                    "localhost:{port}",
+                    "origin: https://foreign.invalid?guard-private-query\r\n",
+                    "himind_gateway_origin_forbidden",
+                ),
+                (
+                    "localhost:{port}",
+                    "origin: null\r\n",
+                    "himind_gateway_origin_forbidden",
+                ),
+                (
+                    "localhost:{port}",
+                    "origin: http://localhost:1\r\n",
+                    "himind_gateway_origin_forbidden",
+                ),
+                (
+                    "localhost:{port}",
+                    "sec-fetch-site: cross-site\r\n",
+                    "himind_gateway_origin_forbidden",
+                ),
+                (
+                    "localhost:{port}",
+                    "sec-fetch-mode: no-cors\r\n",
+                    "himind_gateway_origin_forbidden",
+                ),
+            ] {
+                cases.push((format!("{method} {path} HTTP/1.1\r\nhost: {host}\r\nauthorization: Bearer guard-private-token\r\ncontent-type: application/json\r\ncontent-length: 2\r\n{extra}\r\n{{}}"), 403, code));
+            }
+        }
+        guarded_denials(cases);
+    }
+
+    #[test]
+    fn request_guard_simple_posts_framing_and_expectations_fail_before_body_or_resolution() {
+        let mut cases = Vec::new();
+        for media_type in [
+            "text/plain",
+            "application/x-www-form-urlencoded",
+            "multipart/form-data; boundary=x",
+        ] {
+            cases.push((format!("POST /v1/responses HTTP/1.1\r\nhost: localhost:{{port}}\r\ncontent-type: {media_type}\r\ncontent-length: 2\r\nexpect: 100-continue\r\n\r\n"), 415, "himind_gateway_json_required"));
+        }
+        let base = "POST /v1/responses HTTP/1.1\r\nhost: localhost:{port}\r\ncontent-type: application/json\r\n";
+        for (extra, status, code) in [
+            (
+                "content-length: 2\r\norigin: null\r\nexpect: 100-continue\r\n\r\n",
+                403,
+                "himind_gateway_origin_forbidden",
+            ),
+            ("\r\n", 411, "himind_gateway_content_length_required"),
+            (
+                "content-length: -1\r\n\r\n",
+                400,
+                "himind_gateway_invalid_request",
+            ),
+            (
+                "content-length: 9999999999999999999999999999999999999999\r\n\r\n",
+                400,
+                "himind_gateway_invalid_request",
+            ),
+            (
+                "content-length: 2\r\ncontent-length: 2\r\n\r\n",
+                400,
+                "himind_gateway_invalid_request",
+            ),
+            (
+                "content-length: 2\r\ntransfer-encoding: chunked\r\n\r\n",
+                400,
+                "himind_gateway_transfer_encoding_unsupported",
+            ),
+            (
+                "content-length: 2\r\nhost: evil.test\r\n\r\n",
+                400,
+                "himind_gateway_invalid_request",
+            ),
+            (
+                "content-length: 2\r\nexpect: something-else\r\n\r\n",
+                417,
+                "himind_gateway_expectation_unsupported",
+            ),
+            (
+                "content-length: 10\r\n\r\n{}",
+                400,
+                "himind_gateway_invalid_request",
+            ),
+        ] {
+            cases.push((format!("{base}{extra}"), status, code));
+        }
+        cases.push((
+            "GET /v1/responses HTTP/1.1\r\nhost: localhost:{port}\r\n\r\n".into(),
+            405,
+            "himind_gateway_method_not_allowed",
+        ));
+        cases.push((
+            "OPTIONS /v1/models HTTP/1.1\r\nhost: localhost:{port}\r\n\r\n".into(),
+            405,
+            "himind_gateway_method_not_allowed",
+        ));
+        cases.push((
+            "GET /v1/models HTTP/1.1\r\n\r\n".into(),
+            403,
+            "himind_gateway_invalid_host",
+        ));
+        cases.push((
+            "POST http://localhost:{port}/v1/responses HTTP/1.1\r\nhost: localhost:{port}\r\n\r\n"
+                .into(),
+            400,
+            "himind_gateway_invalid_request",
+        ));
+        guarded_denials(cases);
+    }
+
+    #[test]
+    fn request_guard_header_terminator_after_limit_is_still_rejected() {
+        let raw = format!(
+            "GET /v1/models HTTP/1.1\r\nhost: localhost:{{port}}\r\nx-padding: {}\r\n\r\n",
+            "a".repeat(HEADER_LIMIT)
+        );
+        guarded_denials(vec![(raw, 431, "himind_gateway_headers_too_large")]);
+    }
+
+    #[test]
+    fn request_guard_native_and_exact_same_origin_still_discover_token_scoped_models() {
+        let configured = binding("guard-fixture", "openai-chat", "guard-private-token");
+        let resolutions = Arc::new(AtomicUsize::new(0));
+        let observed = Arc::clone(&resolutions);
+        let mut gateway = InferenceGateway::start(
+            Some(0),
+            Box::new(move || {
+                observed.fetch_add(1, Ordering::SeqCst);
+                Ok(vec![configured.clone()])
+            }),
+            false,
+        )
+        .unwrap();
+        for origin in [
+            String::new(),
+            format!(
+                "origin: http://localhost:{}\r\nsec-fetch-site: same-origin\r\n",
+                gateway.port()
+            ),
+        ] {
+            let mut client = TcpStream::connect(("127.0.0.1", gateway.port())).unwrap();
+            client
+                .set_read_timeout(Some(Duration::from_secs(3)))
+                .unwrap();
+            write!(client, "GET /v1/models HTTP/1.1\r\nhost: localhost:{}\r\nauthorization: Bearer guard-private-token\r\n{origin}\r\n", gateway.port()).unwrap();
+            let mut response = String::new();
+            client.read_to_string(&mut response).unwrap();
+            assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+            assert!(response.contains("deepseek-v4-flash"));
+        }
+        assert_eq!(resolutions.load(Ordering::SeqCst), 2);
+        gateway.stop();
+    }
+    #[test]
+    fn token_validation_rejects_empty_malformed_and_conflicting_authorities() {
+        let invalid = [
+            vec![("authorization", "")],
+            vec![("authorization", "Bearer ")],
+            vec![("authorization", "Basic tok-1")],
+            vec![("x-api-key", "")],
+            vec![("authorization", "Bearer tok 1")],
+            vec![("x-api-key", "tok\t1")],
+            vec![("authorization", "Basic bad"), ("x-api-key", "tok-1")],
+            vec![("authorization", "Bearer tok-1"), ("x-api-key", "tok-2")],
+            vec![("authorization", "Bearer tok-1"), ("x-api-key", "")],
+        ];
+        for values in invalid {
+            assert!(
+                token_from_headers(&headers(&values)).is_none(),
+                "{values:?}"
+            );
+        }
+        assert_eq!(
+            token_from_headers(&headers(&[
+                ("authorization", "bEaReR tok-1"),
+                ("x-api-key", "tok-1")
+            ])),
+            Some("tok-1".into())
+        );
+        let long = "x".repeat(513);
+        assert!(token_from_headers(&headers(&[("x-api-key", &long)])).is_none());
+        assert!(!token_matches("", ""));
+        assert!(!token_matches("tok", "toK"));
+        assert!(token_matches("tok", "tok"));
+    }
+
+    #[test]
+    fn legacy_grant_never_accepts_invalid_credentials_or_browser_metadata() {
+        let mut route = binding("codex", "openai-chat", "tok-1");
+        route.allow_legacy_tokenless = true;
+        for values in [
+            vec![("authorization", "")],
+            vec![("authorization", "Bearer wrong")],
+            vec![("authorization", "Basic tok-1")],
+            vec![("x-api-key", "")],
+            vec![("authorization", "Bearer tok-1"), ("x-api-key", "wrong")],
+            vec![("origin", "http://localhost:18150")],
+            vec![("sec-fetch-site", "same-origin")],
+            vec![("sec-fetch-user", "?1")],
+        ] {
+            assert_eq!(
+                authorize_candidates(
+                    &[route.clone()],
+                    &headers(&values),
+                    br#"{"model":"deepseek-v4-flash"}"#,
+                    "openai-chat"
+                )
+                .unwrap_err(),
+                GatewayError::UnknownToken
+            );
+        }
+    }
+
+    #[test]
+    fn legacy_grant_only_selects_exact_entry_alias_in_one_client_and_token_scope() {
+        let mut route = binding("codex", "openai-chat", "tok-1");
+        route.allow_legacy_tokenless = true;
+        route.models.push("not-the-exposed-alias".into());
+        for body in [br#"{"model":"not-the-exposed-alias"}"#.as_slice(), b"{}"] {
+            assert_eq!(
+                authorize_candidates(&[route.clone()], &HashMap::new(), body, "openai-chat")
+                    .unwrap_err(),
+                GatewayError::UnknownToken
+            );
+        }
+        assert_eq!(
+            authorize_candidates(
+                &[route.clone()],
+                &HashMap::new(),
+                br#"{"model":"deepseek-v4-flash"}"#,
+                "anthropic"
+            )
+            .unwrap_err(),
+            GatewayError::UnknownToken
+        );
+        let body = br#"{"model":"deepseek-v4-flash"}"#;
+        let mut backup = route.clone();
+        backup.service = "backup".into();
+        assert_eq!(
+            authorize_candidates(
+                &[route.clone(), backup.clone()],
+                &HashMap::new(),
+                body,
+                "openai-chat"
+            )
+            .unwrap()
+            .len(),
+            2
+        );
+        backup.client = "other-client".into();
+        assert_eq!(
+            authorize_candidates(
+                &[route.clone(), backup.clone()],
+                &HashMap::new(),
+                body,
+                "openai-chat"
+            )
+            .unwrap_err(),
+            GatewayError::AmbiguousModel
+        );
+        backup.client = route.client.clone();
+        backup.token = "other-token".into();
+        assert_eq!(
+            authorize_candidates(
+                &[route.clone(), backup.clone()],
+                &HashMap::new(),
+                body,
+                "openai-chat"
+            )
+            .unwrap_err(),
+            GatewayError::AmbiguousModel
+        );
+        backup.token = route.token.clone();
+        backup.allow_legacy_tokenless = false;
+        assert_eq!(
+            authorize_candidates(&[route, backup], &HashMap::new(), body, "openai-chat")
+                .unwrap_err(),
+            GatewayError::UnknownToken
+        );
+        let mut claude = binding("claude-desktop", "anthropic", "claude-token");
+        claude.allow_legacy_tokenless = true;
+        let alias = format!(
+            r#"{{"model":"{}[1m]"}}"#,
+            claude_desktop_model_alias(&claude.exposed_model)
+        );
+        // Existing Claude Desktop [1m] aliases retain their explicit mapping.
+        assert!(
+            authorize_candidates(&[claude], &HashMap::new(), alias.as_bytes(), "anthropic").is_ok()
+        );
+    }
+
+    #[test]
+    fn three_protocols_reject_missing_empty_or_bad_tokens_without_upstream_calls() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let upstream = TcpListener::bind("127.0.0.1:0").unwrap();
+        upstream.set_nonblocking(true).unwrap();
+        let address = upstream.local_addr().unwrap();
+        let resolved = Arc::new(AtomicUsize::new(0));
+        let resolution_count = Arc::clone(&resolved);
+        let mut gateway = InferenceGateway::start(
+            Some(0),
+            Box::new(move || {
+                resolution_count.fetch_add(1, Ordering::SeqCst);
+                let mut route = binding("codex", "openai-chat", "tok-1");
+                route.base_url = format!("http://{address}");
+                Ok(vec![route])
+            }),
+            false,
+        )
+        .unwrap();
+        let body = r#"{"model":"deepseek-v4-flash","messages":[{"role":"user","content":"private-prompt-sentinel"}]}"#;
+        let mut denied = 0;
+        for path in ["/v1/chat/completions", "/v1/responses", "/v1/messages"] {
+            for auth in [
+                "",
+                "authorization: Bearer \r\n",
+                "authorization: Basic tok-1\r\n",
+                "authorization: Bearer invalid-private-token\r\n",
+                "x-api-key: \r\n",
+                "authorization: Bearer tok-1\r\nx-api-key: invalid-private-token\r\n",
+            ] {
+                let mut client = TcpStream::connect(("127.0.0.1", gateway.port())).unwrap();
+                client
+                    .set_read_timeout(Some(Duration::from_secs(3)))
+                    .unwrap();
+                write!(client, "POST {path} HTTP/1.1\r\nhost: localhost:{}\r\ncontent-type: application/json\r\ncontent-length: {}\r\n{auth}\r\n{body}", gateway.port(), body.len()).unwrap();
+                let mut response = String::new();
+                client.read_to_string(&mut response).unwrap();
+                assert!(response.starts_with("HTTP/1.1 401"), "{response}");
+                for secret in [
+                    "invalid-private-token",
+                    "private-prompt-sentinel",
+                    "real-secret",
+                ] {
+                    assert!(!response.contains(secret));
+                }
+                assert!(response.contains("request_id"));
+                denied += 1;
+            }
+        }
+        // Directory discovery always requires a credential, even for a grant.
+        gateway.stop();
+        let mut allowed = binding("codex", "openai-chat", "tok-1");
+        allowed.allow_legacy_tokenless = true;
+        let mut gateway =
+            InferenceGateway::start(Some(0), Box::new(move || Ok(vec![allowed.clone()])), false)
+                .unwrap();
+        for auth in [
+            "",
+            "authorization: Bearer \r\n",
+            "authorization: Bearer invalid-private-token\r\n",
+        ] {
+            let mut client = TcpStream::connect(("127.0.0.1", gateway.port())).unwrap();
+            client
+                .set_read_timeout(Some(Duration::from_secs(3)))
+                .unwrap();
+            write!(
+                client,
+                "GET /v1/models HTTP/1.1\r\nhost: localhost:{}\r\n{auth}\r\n",
+                gateway.port()
+            )
+            .unwrap();
+            let mut response = String::new();
+            client.read_to_string(&mut response).unwrap();
+            assert!(response.starts_with("HTTP/1.1 401"), "{response}");
+            denied += 1;
+        }
+        assert_eq!(denied, 21);
+        assert_eq!(resolved.load(Ordering::SeqCst), 18);
+        assert_eq!(
+            upstream.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+        gateway.stop();
+    }
+    #[test]
+    fn model_suffix_handles_every_utf8_boundary_without_panicking() {
+        for model in ["", "a", "é", "中文", "模型A", "你好世界", "😀中", "中[1x]"] {
+            assert_eq!(trim_context_suffix(model), model);
+            assert_eq!(trim_context_suffix(&format!(" {model}[1m] ")), model.trim());
+            assert_eq!(trim_context_suffix(&format!("{model}[1M]")), model);
+            let mut route = binding("codex", "openai-chat", "tok-1");
+            route.allow_legacy_tokenless = true;
+            let body = json!({"model": model}).to_string();
+            assert!(authorize_candidates(
+                &[route.clone()],
+                &HashMap::new(),
+                body.as_bytes(),
+                "openai-chat"
+            )
+            .is_err());
+            if !model.is_empty() {
+                route.exposed_model = model.into();
+                assert!(authorize_candidates(
+                    &[route],
+                    &HashMap::new(),
+                    body.as_bytes(),
+                    "openai-chat"
+                )
+                .is_ok());
+            }
+        }
+    }
+
+    #[test]
+    fn unicode_model_denials_return_structured_errors_without_upstream_connections() {
+        let upstream = TcpListener::bind("127.0.0.1:0").unwrap();
+        upstream.set_nonblocking(true).unwrap();
+        let address = upstream.local_addr().unwrap();
+        let mut gateway = InferenceGateway::start(
+            Some(0),
+            Box::new(move || {
+                let mut route = binding("codex", "openai-chat", "tok-1");
+                route.allow_legacy_tokenless = true;
+                route.base_url = format!("http://{address}");
+                Ok(vec![route])
+            }),
+            false,
+        )
+        .unwrap();
+        let mut denied = 0;
+        for path in ["/v1/chat/completions", "/v1/responses", "/v1/messages"] {
+            for model in ["中文", "模型A", "你好世界", "é模型", "😀中", "中[1x]"] {
+                let body = json!({"model":model}).to_string();
+                let mut client = TcpStream::connect(("127.0.0.1", gateway.port())).unwrap();
+                client
+                    .set_read_timeout(Some(Duration::from_secs(3)))
+                    .unwrap();
+                write!(client,"POST {path} HTTP/1.1\r\nhost: localhost:{}\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\r\n{body}",gateway.port(),body.len()).unwrap();
+                let mut response = String::new();
+                client.read_to_string(&mut response).unwrap();
+                assert!(response.starts_with("HTTP/1.1 401"), "{response}");
+                assert!(response.contains("request_id"));
+                assert!(!response.contains(model));
+                denied += 1;
+            }
+        }
+        gateway.stop();
+        assert_eq!(denied, 18);
+        assert_eq!(
+            upstream.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
         );
     }
 }

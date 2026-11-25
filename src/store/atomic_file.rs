@@ -1,3 +1,6 @@
+mod lock_wait;
+pub(crate) use lock_wait::LockWaitScope;
+
 use fs4::fs_std::FileExt;
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
@@ -21,6 +24,7 @@ pub(crate) fn lock_path(path: &Path) -> PathBuf {
 }
 
 pub(crate) fn lock(path: &Path) -> io::Result<AtomicFileLock> {
+    lock_wait::checkpoint()?;
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
@@ -29,7 +33,7 @@ pub(crate) fn lock(path: &Path) -> io::Result<AtomicFileLock> {
         .read(true)
         .write(true)
         .open(lock_path(path))?;
-    file.lock_exclusive()?;
+    lock_wait::acquire_exclusive(&file)?;
     Ok(AtomicFileLock(file))
 }
 

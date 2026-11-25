@@ -241,7 +241,7 @@ pub(crate) fn run_loop(
                 Some(&runtime_installations),
                 Some(&remote_execution),
                 crate::svn::service::local_svn_username().as_deref(),
-                Some(&ai_client_bindings),
+                (!ai_client_bindings.is_null()).then_some(&ai_client_bindings),
             ) {
                 Ok(true) => {
                     heartbeat_failures = 0;

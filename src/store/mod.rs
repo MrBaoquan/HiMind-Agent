@@ -1,6 +1,7 @@
 pub(crate) mod acp_profiles;
 pub(crate) mod acp_sessions;
 pub(crate) mod ai_capability_observations;
+pub(crate) mod ai_registry;
 pub(crate) mod ai_route_health;
 pub(crate) mod ai_selection;
 pub(crate) mod ai_service_balances;

@@ -4,10 +4,11 @@ import { Pill } from '../components/Common';
 import { BusyIndicator } from '../components/BusyIndicator';
 import { useConfirm } from '../components/ConfirmDialog';
 import { acpPresets, acpProfileStatus, presetCommand, presetVersion, splitCommandLine, type AcpPreset } from './acpProfileView';
-import { buildToolConnections, modelSourceLabel, type ToolConnection } from './aiToolConnections';
+import { buildToolConnections, isBindingStoreUnavailable, modelSourceLabel, type ToolConnection } from './aiToolConnections';
 import { primaryRouteServiceId, serviceSupportsCapability } from './aiServiceCapabilities';
 import { agentApi } from '../services/agentApi';
 import { AIClientSourceControls, configuredSourceLabel } from './AIClientSourceControls';
+import { GatewayLegacyCompatibility } from './GatewayLegacyCompatibility';
 import type {
   AIProviderImportStatus,
   AIProviderSyncResult,
@@ -162,7 +163,9 @@ export function AiToolsPanel({
     ? '接入、模型、执行在这里一次管好。'
     : `${idle.length} 个未接入；可运行与需行动可同时成立。`;
 
-  const gatewayPortEditable = gatewayClients.length === 0;
+  const bindingStoreUnavailable = aiServices?.clients.binding_store_state === 'unreadable'
+    || gatewayStatus?.bindings_available === false;
+  const gatewayPortEditable = !bindingStoreUnavailable && gatewayClients.length === 0;
   const [portDraft, setPortDraft] = useState('');
   useEffect(() => {
     setPortDraft(gatewayStatus ? String(gatewayStatus.preferred_port) : '');
@@ -243,6 +246,10 @@ export function AiToolsPanel({
 
   return (
     <div className="ai-tools-view">
+      {bindingStoreUnavailable ? <div className="ai-client-sync-banner" role="alert">
+        <div><strong>绑定记录不可用，已暂停来源变更</strong><span>{aiServices?.clients.binding_store_error || gatewayStatus?.binding_store_error}</span></div>
+        <button type="button" className="btn ai-service-tool-btn" onClick={onRefresh}><RefreshCw size={12} />重新检查</button>
+      </div> : aiServices?.clients.binding_store_state === 'recovered' ? <div className="ai-client-sync-banner" role="status"><span>绑定记录已从有效备份恢复，请核对工具的分发状态。</span></div> : null}
       <section className={`ai-overview ${attention.length ? 'attention' : 'ready'}`}>
         <div className="ai-overview-main">
           <div className="ai-overview-icon">{attention.length ? <CircleAlert size={20} /> : <ShieldCheck size={20} />}</div>
@@ -288,7 +295,7 @@ export function AiToolsPanel({
           <div className="ai-gateway-advanced-dot"><span className={`status-dot ${gatewayStatus?.running ? 'success' : ''}`} aria-hidden="true" /></div>
           <span>
             <strong>本机推理网关</strong>
-            <small>{gatewayStatus?.running ? `运行中 · ${gatewayStatus.url} · ${gatewayClients.length} 个工具经此转发` : gatewayStatus?.last_error || '未启动'}</small>
+            <small>{bindingStoreUnavailable ? '绑定记录不可用，工具数量未知' : gatewayStatus?.running ? `运行中 · ${gatewayStatus.url} · ${gatewayClients.length} 个工具经此转发` : gatewayStatus?.last_error || '未启动'}</small>
           </span>
         </summary>
         <div className="ai-gateway-advanced-body">
@@ -297,10 +304,11 @@ export function AiToolsPanel({
             <input type="number" min={1} max={65535} inputMode="numeric" value={portDraft} disabled={gatewayBusy || !gatewayPortEditable} onChange={(event) => setPortDraft(event.target.value)} />
           </label>
           <button type="button" className="btn ai-service-tool-btn" disabled={gatewayBusy || !gatewayPortEditable || !portChanged} onClick={() => void onSetGatewayPort(parsedPort)}>应用端口</button>
-          {gatewayPortEditable ? null : <span className="ai-gateway-port-note">有工具走网关，端口已锁定</span>}
+          {gatewayPortEditable ? null : <span className="ai-gateway-port-note">{bindingStoreUnavailable ? '绑定状态未知，端口已锁定' : '有工具走网关，端口已锁定'}</span>}
           <button type="button" className="btn ai-service-tool-btn" disabled={gatewayBusy} aria-busy={gatewayBusy} onClick={onRestartGateway}>{gatewayBusy ? <BusyIndicator size={11} /> : null}重启</button>
-          <button type="button" className="btn ai-service-tool-btn" disabled={gatewayBusy || !gatewayStatus?.running} onClick={onStopGateway}>停用</button>
+          <button type="button" className="btn ai-service-tool-btn" disabled={gatewayBusy || bindingStoreUnavailable || !gatewayStatus?.running} onClick={onStopGateway}>停用</button>
         </div>
+        <GatewayLegacyCompatibility status={gatewayStatus?.legacy_compatibility} disabled={gatewayBusy} onRefresh={onRefresh} />
       </details>
 
       <section className="ai-client-section">
@@ -489,7 +497,7 @@ function ToolRow(props: {
   managed: ManagedAIServiceSummary;
   managedLabel: string;
   gatewayClientSet: Set<string>;
-  gatewayProfile?: InferenceGatewayStatus['gateway_clients'][number];
+  gatewayProfile?: NonNullable<InferenceGatewayStatus['gateway_clients']>[number];
   clientStatus?: AIProviderImportStatus;
   onSyncClient: () => void;
   onSourceChanged: () => void;
@@ -525,6 +533,7 @@ function ToolRow(props: {
 
   const mcpPending = busyAction === `target:${item.key}` || busyAction === `remove:${item.key}`;
   const modelState = item.model?.state ?? '';
+  const bindingUnavailable = isBindingStoreUnavailable(clientStatus ?? item.model);
   const modelImported = modelState === 'imported' && (item.model?.source?.managed ?? true);
   const gatewayMode = gatewayClientSet.has(item.key);
   const needsSync = item.model?.state === 'imported'
@@ -672,7 +681,7 @@ function ToolRow(props: {
             <div className="ai-tool-wire">
               <span className="ai-tool-wire-kind">模型</span>
               <span className="ai-tool-wire-state">
-                {!hasUsableSource ? <>
+                {bindingUnavailable ? <span className="warning-text" role="alert">绑定记录不可用，当前来源未知</span> : !hasUsableSource ? <>
                   <span className="status-dot" />
                   <span className="muted">还没有 Agent 模型来源</span>
                 </> : modelImported ? <>
@@ -693,7 +702,7 @@ function ToolRow(props: {
                 </>}
               </span>
               <span className="ai-tool-wire-actions">
-                {!hasUsableSource ? (
+                {bindingUnavailable ? <span className="muted">修复绑定记录后重试</span> : !hasUsableSource ? (
                   <button type="button" className="btn btn-primary ai-service-tool-btn" onClick={onOpenModelSources}><PlugZap size={14} />新增 AI 服务</button>
                 ) : modelImported ? <>
                   {needsSync ? <button type="button" className="btn btn-primary ai-service-tool-btn" disabled={rowBusy} title={syncReasonText(clientStatus)} onClick={onSyncClient}>{rowBusy ? <BusyIndicator size={11} /> : <RefreshCw size={14} />}{isDrifted(clientStatus) ? '查看差异' : '更新配置'}</button> : null}

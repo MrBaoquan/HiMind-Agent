@@ -587,7 +587,29 @@ pub(crate) fn protect_bytes_for_current_user(
     crypt_protect_bytes(bytes, description)
 }
 
+#[cfg(test)]
+static TEST_UNPROTECT_CALLS: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+#[cfg(test)]
+pub(crate) fn test_unprotect_calls() -> usize {
+    TEST_UNPROTECT_CALLS.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+#[cfg(test)]
+static TEST_FAIL_NEXT_UNPROTECT: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+#[cfg(test)]
+pub(crate) fn test_fail_next_unprotect() {
+    TEST_FAIL_NEXT_UNPROTECT.store(true, std::sync::atomic::Ordering::SeqCst);
+}
+
 pub(crate) fn unprotect_secret_for_current_user(secret: &str) -> Result<String, Box<dyn Error>> {
+    #[cfg(test)]
+    TEST_UNPROTECT_CALLS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    #[cfg(test)]
+    if TEST_FAIL_NEXT_UNPROTECT.swap(false, std::sync::atomic::Ordering::SeqCst) {
+        return Err("fixture unprotect unavailable".into());
+    }
     let blob = if let Some(encoded) = secret.strip_prefix(DPAPI_PREFIX) {
         STANDARD.decode(encoded.trim())?
     } else {

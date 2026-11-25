@@ -129,13 +129,7 @@ pub(crate) fn run_tauri_app(options: Options) -> Result<(), Box<dyn std::error::
 
     // 本机推理网关（ADR 0113）：进程级单例，绑定在每次请求时解析，
     // 因此客户端切换注入模式后无需重启网关。
-    let gateway_options = options.clone();
-    match crate::app::inference_gateway::ensure_started(
-        Some(crate::app::inference_gateway::configured_port(
-            &options.state_path,
-        )),
-        Box::new(move || crate::app::ai_provider_import::gateway_bindings(&gateway_options)),
-    ) {
+    match crate::app::ai_provider_import::start_registered_gateway(&options, false) {
         Ok(()) => println!(
             "inference gateway listening on {}",
             crate::app::inference_gateway::url().unwrap_or_default()
@@ -146,11 +140,15 @@ pub(crate) fn run_tauri_app(options: Options) -> Result<(), Box<dyn std::error::
     // ADR 0122 §5：启动时做一次只读漂移检查——只刷新簿记状态，不改任何客户端文件。
     // 放在网关启动之后：漂移判定要读绑定簿记，而绑定簿记与网关是否在跑无关，但
     // 让「网关先就绪」保证用户打开界面时看到的状态与网关事实一致。
-    if let Ok(refreshed) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+    if let Ok(result) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         crate::app::ai_provider_import::refresh_all_binding_sync_states(&options)
     })) {
-        if !refreshed.is_empty() {
-            println!("AI 客户端状态已刷新：{}", refreshed.join(", "));
+        match result {
+            Ok(refreshed) if !refreshed.is_empty() => {
+                println!("AI 客户端状态已刷新：{}", refreshed.join(", "))
+            }
+            Err(error) => eprintln!("AI 客户端状态刷新失败：{error}"),
+            _ => {}
         }
     }
 
@@ -273,6 +271,7 @@ pub(crate) fn run_tauri_app(options: Options) -> Result<(), Box<dyn std::error::
             super::commands::get_builtin_ai_activity,
             super::commands::get_local_usage_overview,
             super::commands::get_inference_gateway_status,
+            super::commands::set_gateway_legacy_compatibility,
             super::commands::list_gateway_profiles,
             super::commands::save_gateway_profile,
             super::commands::remove_gateway_profile,

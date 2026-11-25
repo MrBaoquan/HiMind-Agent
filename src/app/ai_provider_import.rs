@@ -1,5 +1,5 @@
 use rand::{distributions::Alphanumeric, Rng, RngCore};
-use rusqlite::{backup::Backup, params, Connection, TransactionBehavior};
+use rusqlite::{backup::Backup, params, Connection, OptionalExtension, TransactionBehavior};
 use semver::Version;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -22,11 +22,24 @@ use std::os::windows::process::CommandExt;
 
 use crate::api::ai::{fetch_client_credential, fetch_managed_service_revision, AIClientCredential};
 
+mod bindings_store;
 pub(crate) mod client_source;
+mod client_sqlite;
+mod client_transaction;
 pub(crate) mod deepseek_harness;
-use crate::app::ai_clients::{backup_and_write, workbuddy_executable_exists};
+mod gateway_access;
+mod gateway_registration;
+mod route_priority;
+use crate::app::ai_clients::workbuddy_executable_exists;
 use crate::store::ai_services::{AIServiceEndpoint, AIServiceProtocolFamily, CustomAIService};
 use crate::Options;
+pub(crate) use gateway_access::{
+    gateway_legacy_compatibility_status, set_gateway_legacy_compatibility,
+    GatewayLegacyCompatibilityInput,
+};
+pub(crate) use gateway_registration::{
+    set_registered_gateway_port, start_registered_gateway, stop_registered_gateway_if_unbound,
+};
 
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x08000000;
@@ -81,6 +94,7 @@ pub(crate) struct VSCodeEnrollmentCredential {
 
 struct PendingVSCodeEnrollment {
     credential: VSCodeEnrollmentCredential,
+    ready: bool,
 }
 
 #[derive(Serialize)]
@@ -816,6 +830,7 @@ fn describe_drift(
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(deny_unknown_fields)]
 struct AIProviderImportBinding {
     service: String,
     /// 注入模式：空串 = 直连（旧格式与默认）；`gateway` = 走本机推理网关。
@@ -872,9 +887,12 @@ struct AIProviderImportBinding {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(deny_unknown_fields)]
 struct AIProviderImportBindings {
-    #[serde(default)]
     clients: HashMap<String, AIProviderImportBinding>,
+    /// Digest of the exact bytes read; never persisted in the legacy document.
+    #[serde(skip)]
+    store_revision: Option<String>,
 }
 
 /// ADR 0118 P1b：心跳上报的客户端注册事实投影。只带「登记了什么」，不带任何凭据；
@@ -962,6 +980,11 @@ struct VSCodeImportStatusFile {
 #[derive(Debug, Serialize)]
 pub(crate) struct AIProviderImportStatusOverview {
     pub targets: Vec<AIProviderImportStatus>,
+    pub binding_store_state: bindings_store::ReadState,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub binding_store_error: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub binding_store_revision: String,
 }
 
 #[derive(Debug, Serialize)]
@@ -1058,6 +1081,7 @@ pub(crate) fn plan_with_service(
     action: &str,
     service: &str,
 ) -> Result<AIProviderImportPlan, Box<dyn Error>> {
+    ensure_binding_store_available(options)?;
     if target.trim() == crate::runtime::acp::deepseek_harness::TARGET {
         return deepseek_harness::plan_registration(options, action, service);
     }
@@ -1234,103 +1258,110 @@ pub(crate) fn import(
     expected_user_id: &str,
     request: &AIProviderImportRequest,
 ) -> Result<AIProviderImportResult, Box<dyn Error>> {
-    if request.target.trim() == crate::runtime::acp::deepseek_harness::TARGET {
-        return deepseek_harness::import_registered(options, expected_user_id, request);
-    }
-    let adapter = adapter_for(&request.target)
-        .ok_or_else(|| format!("不支持的 AI 客户端：{}", request.target))?;
-    let target = request.target.trim();
-    // 一个客户端只能绑定一个来源：相同来源再次执行即为同步；不同来源需要
-    // 显式请求切换（`replace`），否则先返回错误，由调用方决定是否切换。
-    let service_source = request.service_source();
-    // Claude Desktop 启动即调用 `/v1/models`。Agent Plan 这类目录型套餐没有发现
-    // 端点，直连会把模型选择器留空；注册阶段自动改走本机聚合网关，由网关生成目录。
-    // 网关模式内部会带 override 再次调用 import，不能在此递归。
-    if target == "claude-desktop"
-        && gateway_override_for(&service_source).is_none()
-        && custom_service_requires_gateway(&service_source)?
-    {
-        return enable_gateway_binding(options, expected_user_id, target, &service_source);
-    }
-    let current = status(options)
-        .targets
-        .into_iter()
-        .find(|item| item.target == target);
-    // `Some(prior_restore)` 表示本次是「同一来源的重复导入」：沿用首次导入时保存的
-    // 原始快照，不要重新采集——此时目标文件已经含 HiMind 内容，重新采集会把原始
-    // 快照覆盖成 HiMind 状态，导致取消时无法还原用户在导入前的配置。
-    let mut prior_binding_restore: Option<Option<Value>> = None;
-    if current
-        .as_ref()
-        .is_some_and(|item| item.state == "imported")
-    {
-        let bindings = load_import_bindings(options);
-        let existing_binding = bindings.clients.get(target);
-        let existing = existing_binding.map(|binding| binding.service.clone());
-        if existing.as_deref() != Some(service_source) {
-            if !request.replace {
-                return Err(match existing {
-                    Some(_) => {
-                        format!("客户端 {target} 已注册其他模型服务，请先取消分发后再切换").into()
-                    }
-                    None => {
-                        format!("客户端 {target} 的注册来源未知，请先取消注册后再重新注册").into()
-                    }
-                });
-            }
-            // 切换来源：先按旧快照撤销旧注册（会写回客户端的原始配置并留下备份），
-            // 再按新来源写入。撤销后立刻落盘簿记，避免中途失败留下错误的归属。
-            let previous_restore = existing_binding.and_then(|binding| binding.restore.clone());
-            adapter.cancel(options, previous_restore.as_ref())?;
-            let mut bindings = load_import_bindings(options);
-            bindings.clients.remove(target);
-            save_import_bindings(options, &bindings)?;
-        } else {
-            prior_binding_restore =
-                Some(existing_binding.and_then(|binding| binding.restore.clone()));
+    let mut result = client_transaction::run(&import_bindings_path(options), || {
+        let _registry = crate::store::ai_registry::lock()?;
+        // Refuse before any client file or credential resolution is touched.
+        load_import_bindings(options)?;
+        if request.target.trim() == crate::runtime::acp::deepseek_harness::TARGET {
+            return deepseek_harness::import_registered(options, expected_user_id, request);
         }
-    }
-    // 快照在写入前采集，且排在「切换来源」的还原之后：此时客户端已是用户原始配置。
-    // 同一来源重复导入时沿用首次快照（见上），否则重新采集。
-    let snapshot = match prior_binding_restore {
-        Some(restore) => restore,
-        None => adapter.owned_snapshot(options),
-    };
-    let mut result = adapter.import(options, expected_user_id, service_source)?;
-    // ADR 0114 §2：写入后按内容判定 `file_written` / `file_unchanged`（重复导入同一
-    // 来源时客户端配置逐字节不变，应报「已是最新」而不是又写了一次）。
-    result.sync_status = if import_was_noop(&result) {
-        "file_unchanged".to_string()
-    } else {
-        "file_written".to_string()
-    };
-    // ADR 0114：写入不是完成，回读目标确认 HiMind 标记实际落盘才算 `file_verified`。
-    // 客户端是否「已加载」外部无法可靠证明（有些客户端是异步完成注册的），
-    // 缺省只能到 `client_load_unverified`。
-    let verification_status = if client_config_verified(options, target) {
-        FILE_VERIFIED.to_string()
-    } else {
-        CLIENT_LOAD_UNVERIFIED.to_string()
-    };
-    result.verification_status = verification_status.clone();
-    let mut bindings = load_import_bindings(options);
-    let mut binding = AIProviderImportBinding {
-        service: service_source.to_string(),
-        // 走现有导入路径就是直连：真实凭据写进客户端，用量不计入本机口径。
-        mode: String::new(),
-        gateway: None,
-        updated_at: now_rfc3339(),
-        restore: snapshot,
-        verification_status,
-        service_revision: resolve_service_revision(options, expected_user_id, service_source),
-        ..Default::default()
-    };
-    let desired = desired_state_for_binding(options, target, &binding);
-    mark_binding_applied(&mut binding, &desired);
-    let desired = desired_state_for_binding(options, target, &binding);
-    apply_desired_state(&mut binding, &desired);
-    bindings.clients.insert(target.to_string(), binding);
-    save_import_bindings(options, &bindings)?;
+        let adapter = adapter_for(&request.target)
+            .ok_or_else(|| format!("不支持的 AI 客户端：{}", request.target))?;
+        let target = request.target.trim();
+        // 一个客户端只能绑定一个来源：相同来源再次执行即为同步；不同来源需要
+        // 显式请求切换（`replace`），否则先返回错误，由调用方决定是否切换。
+        let service_source = request.service_source();
+        // Claude Desktop 启动即调用 `/v1/models`。Agent Plan 这类目录型套餐没有发现
+        // 端点，直连会把模型选择器留空；注册阶段自动改走本机聚合网关，由网关生成目录。
+        // 网关模式内部会带 override 再次调用 import，不能在此递归。
+        if target == "claude-desktop"
+            && gateway_override_for(&service_source).is_none()
+            && custom_service_requires_gateway(&service_source)?
+        {
+            return enable_gateway_binding(options, expected_user_id, target, &service_source);
+        }
+        let current = status(options)
+            .targets
+            .into_iter()
+            .find(|item| item.target == target);
+        // `Some(prior_restore)` 表示本次是「同一来源的重复导入」：沿用首次导入时保存的
+        // 原始快照，不要重新采集——此时目标文件已经含 HiMind 内容，重新采集会把原始
+        // 快照覆盖成 HiMind 状态，导致取消时无法还原用户在导入前的配置。
+        let mut prior_binding_restore: Option<Option<Value>> = None;
+        if current
+            .as_ref()
+            .is_some_and(|item| item.state == "imported")
+        {
+            let bindings = load_import_bindings(options)?;
+            let existing_binding = bindings.clients.get(target);
+            let existing = existing_binding.map(|binding| binding.service.clone());
+            if existing.as_deref() != Some(service_source) {
+                if !request.replace {
+                    return Err(match existing {
+                        Some(_) => {
+                            format!("客户端 {target} 已注册其他模型服务，请先取消分发后再切换")
+                                .into()
+                        }
+                        None => format!("客户端 {target} 的注册来源未知，请先取消注册后再重新注册")
+                            .into(),
+                    });
+                }
+                // 切换来源：先按旧快照撤销旧注册（会写回客户端的原始配置并留下备份），
+                // 再按新来源写入。撤销后立刻落盘簿记，避免中途失败留下错误的归属。
+                let previous_restore = existing_binding.and_then(|binding| binding.restore.clone());
+                adapter.cancel(options, previous_restore.as_ref())?;
+                let mut bindings = load_import_bindings(options)?;
+                bindings.clients.remove(target);
+                save_import_bindings(options, &bindings)?;
+            } else {
+                prior_binding_restore =
+                    Some(existing_binding.and_then(|binding| binding.restore.clone()));
+            }
+        }
+        // 快照在写入前采集，且排在「切换来源」的还原之后：此时客户端已是用户原始配置。
+        // 同一来源重复导入时沿用首次快照（见上），否则重新采集。
+        let snapshot = match prior_binding_restore {
+            Some(restore) => restore,
+            None => adapter.owned_snapshot(options),
+        };
+        let mut result = adapter.import(options, expected_user_id, service_source)?;
+        // ADR 0114 §2：写入后按内容判定 `file_written` / `file_unchanged`（重复导入同一
+        // 来源时客户端配置逐字节不变，应报「已是最新」而不是又写了一次）。
+        result.sync_status = if import_was_noop(&result) {
+            "file_unchanged".to_string()
+        } else {
+            "file_written".to_string()
+        };
+        // ADR 0114：写入不是完成，回读目标确认 HiMind 标记实际落盘才算 `file_verified`。
+        // 客户端是否「已加载」外部无法可靠证明（有些客户端是异步完成注册的），
+        // 缺省只能到 `client_load_unverified`。
+        let verification_status = if target != "vscode" && client_config_verified(options, target) {
+            FILE_VERIFIED.to_string()
+        } else {
+            CLIENT_LOAD_UNVERIFIED.to_string()
+        };
+        result.verification_status = verification_status.clone();
+        let mut bindings = load_import_bindings(options)?;
+        let mut binding = AIProviderImportBinding {
+            service: service_source.to_string(),
+            // 走现有导入路径就是直连：真实凭据写进客户端，用量不计入本机口径。
+            mode: String::new(),
+            gateway: None,
+            updated_at: now_rfc3339(),
+            restore: snapshot,
+            verification_status,
+            service_revision: resolve_service_revision(options, expected_user_id, service_source),
+            ..Default::default()
+        };
+        let desired = desired_state_for_binding(options, target, &binding);
+        mark_binding_applied(&mut binding, &desired);
+        let desired = desired_state_for_binding(options, target, &binding);
+        apply_desired_state(&mut binding, &desired);
+        bindings.clients.insert(target.to_string(), binding);
+        save_import_bindings(options, &bindings)?;
+        Ok(result)
+    })?;
+    confirm_persisted_gateway_binding(options, &request.target, &mut result);
     Ok(result)
 }
 
@@ -1362,6 +1393,48 @@ fn import_was_noop(result: &AIProviderImportResult) -> bool {
     }
 }
 
+fn backup_and_write(path: &Path, content: &[u8]) -> Result<Option<PathBuf>, Box<dyn Error>> {
+    client_transaction::record(path, Some(content))?;
+    let result = crate::app::ai_clients::backup_and_write(path, content)?;
+    #[cfg(test)]
+    crate::store::atomic_file::interruption_point("client_file_written");
+    Ok(result)
+}
+
+fn remove_client_file(path: &Path) -> Result<(), Box<dyn Error>> {
+    client_transaction::record(path, None)?;
+    fs::remove_file(path)?;
+    #[cfg(test)]
+    crate::store::atomic_file::interruption_point("client_file_written");
+    Ok(())
+}
+
+fn confirm_persisted_gateway_binding(
+    options: &Options,
+    target: &str,
+    result: &mut AIProviderImportResult,
+) {
+    if client_transaction::is_active() {
+        return;
+    }
+    let Ok(bindings) = load_import_bindings(options) else {
+        return;
+    };
+    let Some(gateway) = bindings
+        .clients
+        .get(target.trim())
+        .and_then(|b| b.gateway.as_ref())
+    else {
+        return;
+    };
+    let Ok(token) =
+        crate::store::credentials::unprotect_secret_for_current_user(&gateway.token_protected)
+    else {
+        return;
+    };
+    confirm_gateway_binding(options, target, &gateway.gateway_endpoint, &token, result);
+}
+
 /// 簿记时间戳。用 UTC 秒级 RFC 3339，跨时区显示交给 UI。
 fn now_rfc3339() -> String {
     chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
@@ -1375,11 +1448,13 @@ fn import_bindings_path(options: &Options) -> PathBuf {
         .join(IMPORT_BINDINGS_FILE)
 }
 
-fn load_import_bindings(options: &Options) -> AIProviderImportBindings {
-    fs::read(import_bindings_path(options))
-        .ok()
-        .and_then(|content| serde_json::from_slice(&content).ok())
-        .unwrap_or_default()
+fn load_import_bindings(options: &Options) -> Result<AIProviderImportBindings, Box<dyn Error>> {
+    Ok(bindings_store::read(&import_bindings_path(options))?.bindings)
+}
+
+pub(crate) fn ensure_binding_store_available(options: &Options) -> Result<(), Box<dyn Error>> {
+    load_import_bindings(options)?;
+    Ok(())
 }
 
 #[derive(Debug, Clone, Default)]
@@ -1716,8 +1791,11 @@ fn mark_binding_applied(binding: &mut AIProviderImportBinding, desired: &Binding
 }
 
 /// 重新计算并持久化所有绑定的同步状态。只在只读状态检查和变更落盘后调用。
-pub(crate) fn refresh_all_binding_sync_states(options: &Options) -> Vec<String> {
-    let mut bindings = load_import_bindings(options);
+pub(crate) fn refresh_all_binding_sync_states(
+    options: &Options,
+) -> Result<Vec<String>, Box<dyn Error>> {
+    let _registry = crate::store::ai_registry::lock()?;
+    let mut bindings = load_import_bindings(options)?;
     let mut changed = Vec::new();
     for (target, binding) in bindings.clients.iter_mut() {
         let desired = desired_state_for_binding(options, target, binding);
@@ -1731,18 +1809,20 @@ pub(crate) fn refresh_all_binding_sync_states(options: &Options) -> Vec<String> 
         }
     }
     if !changed.is_empty() {
-        let _ = save_import_bindings(options, &bindings);
+        save_import_bindings(options, &bindings)?;
     }
-    changed
+    Ok(changed)
 }
 
-pub(crate) fn clients_bound_to_service(options: &Options, service_id: &str) -> Vec<String> {
+pub(crate) fn clients_bound_to_service(
+    options: &Options,
+    service_id: &str,
+) -> Result<Vec<String>, Box<dyn Error>> {
     let source = format!("custom:{}", service_id.trim());
-    let profiles = crate::store::gateway_profiles::profiles_referencing_service(service_id)
-        .unwrap_or_default()
+    let profiles = crate::store::gateway_profiles::profiles_referencing_service(service_id)?
         .into_iter()
         .collect::<HashSet<_>>();
-    let mut clients = load_import_bindings(options)
+    let mut clients = load_import_bindings(options)?
         .clients
         .into_iter()
         .filter(|(_, binding)| {
@@ -1755,26 +1835,28 @@ pub(crate) fn clients_bound_to_service(options: &Options, service_id: &str) -> V
         .map(|(target, _)| target)
         .collect::<Vec<_>>();
     clients.sort();
-    clients
+    Ok(clients)
 }
 
-pub(crate) fn clients_bound_to_gateway(options: &Options) -> Vec<String> {
-    let mut clients = load_import_bindings(options)
+pub(crate) fn clients_bound_to_gateway(options: &Options) -> Result<Vec<String>, Box<dyn Error>> {
+    let mut clients = load_import_bindings(options)?
         .clients
         .into_iter()
         .filter(|(_, binding)| binding.mode == BINDING_MODE_GATEWAY || binding.gateway.is_some())
         .map(|(target, _)| target)
         .collect::<Vec<_>>();
     clients.sort();
-    clients
+    Ok(clients)
 }
 
 /// ADR 0118 P1b：把簿记投影成心跳上报的客户端注册事实（不含凭据）。
 /// 工作台在没有 loopback 通道时据此只读展示「本机登记了哪些客户端」，
-/// 让事实态不再依赖工作台与本机 Agent 同机可达。失败退化为空数组，
-/// 不会因为读不到簿记就让心跳失败。
+/// 让事实态不再依赖工作台与本机 Agent 同机可达。不可读返回 null（未知），
+/// 心跳应省略该字段，不能把未知上报为已确认的空清单。
 pub(crate) fn heartbeat_ai_client_bindings(options: &Options) -> Value {
-    let bindings = load_import_bindings(options);
+    let Ok(bindings) = load_import_bindings(options) else {
+        return Value::Null;
+    };
     let mut reports: Vec<AIClientBindingReport> = bindings
         .clients
         .into_iter()
@@ -1796,14 +1878,13 @@ fn save_import_bindings(
     options: &Options,
     bindings: &AIProviderImportBindings,
 ) -> Result<(), Box<dyn Error>> {
-    let path = import_bindings_path(options);
-    let _lock = crate::store::atomic_file::lock(&path)?;
-    crate::store::atomic_file::atomic_write(&path, &serde_json::to_vec_pretty(bindings)?)?;
+    bindings_store::save(&import_bindings_path(options), bindings)?;
     Ok(())
 }
 
 /// 网关模式的上游事实：真实凭据只在 Agent 内保存（DPAPI 保护），客户端只拿到本机令牌。
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(deny_unknown_fields)]
 struct AIProviderGatewayBinding {
     #[serde(default, skip_serializing_if = "String::is_empty")]
     token_protected: String,
@@ -2048,91 +2129,101 @@ pub(crate) fn enable_gateway_binding(
     target: &str,
     service: &str,
 ) -> Result<AIProviderImportResult, Box<dyn Error>> {
-    let target = target.trim();
-    let adapter = adapter_for(target).ok_or_else(|| format!("不支持的 AI 客户端：{target}"))?;
-    let gateway_url = local_gateway_url(options).ok_or("本机推理网关未启动，无法切换到网关模式")?;
-    let credential = resolve_credential(options, expected_user_id, "gateway-binding", service)?;
-    let models = available_models(&credential)?;
-    let preferred = preferred_model(&credential)?;
-    let mut model_metadata = credential.model_metadata.clone();
-    fill_known_model_metadata(&models, &mut model_metadata);
-    let token = new_binding_token();
-    // 客户端看到的是网关，网关再按上游真实协议转发或互译。
-    let proxy_protocol = gateway_proxy_protocol(adapter.id(), &credential.access.protocol)?;
-    let mut client_access = credential.access.clone();
-    client_access.base_url = gateway_url.clone();
-    client_access.protocol = proxy_protocol.to_string();
-    let client_credential = AIClientCredential {
-        access: client_access,
-        api_key: token.clone(),
-        model_metadata,
-    };
-    let service_source = if service.trim().is_empty() {
-        "managed".to_string()
-    } else {
-        service.trim().to_string()
-    };
-    // 走客户端自己的写入面：把「客户端看到的凭据」临时替换成网关凭据，
-    // 各适配器的协议校验、备份、合并与还原逻辑全部原样复用。
-    let mut result = {
-        let _guard = set_gateway_override(&service_source, client_credential);
-        import(
-            options,
-            expected_user_id,
-            &AIProviderImportRequest {
-                target: target.to_string(),
-                service: if service_source == "managed" {
-                    String::new()
-                } else {
-                    service_source.clone()
+    let mut result = client_transaction::run(&import_bindings_path(options), || {
+        let _registry = crate::store::ai_registry::lock()?;
+        load_import_bindings(options)?;
+        let target = target.trim();
+        let adapter = adapter_for(target).ok_or_else(|| format!("不支持的 AI 客户端：{target}"))?;
+        let gateway_url =
+            local_gateway_url(options).ok_or("本机推理网关未启动，无法切换到网关模式")?;
+        let credential = resolve_credential(options, expected_user_id, "gateway-binding", service)?;
+        let models = available_models(&credential)?;
+        let preferred = preferred_model(&credential)?;
+        let mut model_metadata = credential.model_metadata.clone();
+        fill_known_model_metadata(&models, &mut model_metadata);
+        let token = new_binding_token();
+        // 客户端看到的是网关，网关再按上游真实协议转发或互译。
+        let proxy_protocol = gateway_proxy_protocol(adapter.id(), &credential.access.protocol)?;
+        let mut client_access = credential.access.clone();
+        client_access.base_url = gateway_url.clone();
+        client_access.protocol = proxy_protocol.to_string();
+        let client_credential = AIClientCredential {
+            access: client_access,
+            api_key: token.clone(),
+            model_metadata,
+        };
+        let service_source = if service.trim().is_empty() {
+            "managed".to_string()
+        } else {
+            service.trim().to_string()
+        };
+        // 走客户端自己的写入面：把「客户端看到的凭据」临时替换成网关凭据，
+        // 各适配器的协议校验、备份、合并与还原逻辑全部原样复用。
+        let mut result = {
+            let _guard = set_gateway_override(&service_source, client_credential);
+            import(
+                options,
+                expected_user_id,
+                &AIProviderImportRequest {
+                    target: target.to_string(),
+                    service: if service_source == "managed" {
+                        String::new()
+                    } else {
+                        service_source.clone()
+                    },
+                    replace: true,
                 },
-                replace: true,
-            },
-        )?
-    };
-    // 网关模式的意义就是请求真的经过本机网关。探针必须放在绑定落盘之后：
-    // 网关每次请求都从绑定文件重建令牌表，先探后存只会稳定得到 401，
-    // 让状态永远停在 file_verified（ADR 0114）。
-    let verification_status = result.verification_status.clone();
+            )?
+        };
+        // 网关模式的意义就是请求真的经过本机网关。探针必须放在绑定落盘之后：
+        // 网关每次请求都从绑定文件重建令牌表，先探后存只会稳定得到 401，
+        // 让状态永远停在 file_verified（ADR 0114）。
+        let verification_status = result.verification_status.clone();
 
-    // 客户端配置已写好，再把绑定事实改成网关模式：真实凭据只留在 Agent。
-    let mut bindings = load_import_bindings(options);
-    let mut binding = AIProviderImportBinding {
-        service: service_source.clone(),
-        mode: BINDING_MODE_GATEWAY.to_string(),
-        gateway: Some(AIProviderGatewayBinding {
-            token_protected: crate::store::credentials::protect_secret_for_current_user(&token)?,
-            profile_id: String::new(),
-            base_url: credential.access.base_url.clone(),
-            api_key_protected: crate::store::credentials::protect_secret_for_current_user(
-                &credential.api_key,
-            )?,
-            protocol: credential.access.protocol.clone(),
-            models: models.clone(),
-            default_model: preferred.clone(),
-            gateway_endpoint: gateway_url.clone(),
-            profile_revision: String::new(),
-        }),
-        updated_at: now_rfc3339(),
-        // 保留 import 刚写下的「用户原始配置」快照，切回直连时用它还原。
-        restore: bindings
-            .clients
-            .get(target)
-            .and_then(|binding| binding.restore.clone()),
-        verification_status,
-        service_revision: resolve_service_revision(options, expected_user_id, &service_source),
-        ..Default::default()
-    };
-    record_applied_fields(options, target, &mut binding);
-    let desired = desired_state_for_binding(options, target, &binding);
-    mark_binding_applied(&mut binding, &desired);
-    // applied_revision 写入后再计算一次，否则首次绑定会永久残留
-    // `binding_metadata_missing`，界面误报“需要同步”。
-    let desired = desired_state_for_binding(options, target, &binding);
-    apply_desired_state(&mut binding, &desired);
-    bindings.clients.insert(target.to_string(), binding);
-    save_import_bindings(options, &bindings)?;
-    confirm_gateway_binding(options, target, &gateway_url, &token, &mut result);
+        // 客户端配置已写好，再把绑定事实改成网关模式：真实凭据只留在 Agent。
+        let mut bindings = load_import_bindings(options)?;
+        let mut binding = AIProviderImportBinding {
+            service: service_source.clone(),
+            mode: BINDING_MODE_GATEWAY.to_string(),
+            gateway: Some(AIProviderGatewayBinding {
+                token_protected: crate::store::credentials::protect_secret_for_current_user(
+                    &token,
+                )?,
+                profile_id: String::new(),
+                base_url: credential.access.base_url.clone(),
+                api_key_protected: crate::store::credentials::protect_secret_for_current_user(
+                    &credential.api_key,
+                )?,
+                protocol: credential.access.protocol.clone(),
+                models: models.clone(),
+                default_model: preferred.clone(),
+                gateway_endpoint: gateway_url.clone(),
+                profile_revision: String::new(),
+            }),
+            updated_at: now_rfc3339(),
+            // 保留 import 刚写下的「用户原始配置」快照，切回直连时用它还原。
+            restore: bindings
+                .clients
+                .get(target)
+                .and_then(|binding| binding.restore.clone()),
+            verification_status,
+            service_revision: resolve_service_revision(options, expected_user_id, &service_source),
+            ..Default::default()
+        };
+        record_applied_fields(options, target, &mut binding);
+        let desired = desired_state_for_binding(options, target, &binding);
+        mark_binding_applied(&mut binding, &desired);
+        // applied_revision 写入后再计算一次，否则首次绑定会永久残留
+        // `binding_metadata_missing`，界面误报“需要同步”。
+        let desired = desired_state_for_binding(options, target, &binding);
+        apply_desired_state(&mut binding, &desired);
+        bindings.clients.insert(target.to_string(), binding);
+        save_import_bindings(options, &bindings)?;
+        drop(_registry);
+        // Gateway confirmation runs after the outer transaction releases its lease.
+        Ok(result)
+    })?;
+    confirm_persisted_gateway_binding(options, target, &mut result);
     Ok(result)
 }
 
@@ -2166,128 +2257,139 @@ pub(crate) fn enable_gateway_profile_binding(
     profile_id: &str,
     direct_service: Option<&str>,
 ) -> Result<AIProviderImportResult, Box<dyn Error>> {
-    let target = target.trim();
-    let adapter = adapter_for(target).ok_or_else(|| format!("不支持的 AI 客户端：{target}"))?;
-    let profile = crate::store::gateway_profiles::get(profile_id)?;
-    if !profile.enabled {
-        return Err(format!("聚合入口已停用：{}", profile.name).into());
-    }
-    let entry_protocol = profile_client_entry_protocol(adapter.id(), &profile)?;
-    let service_protocols = crate::store::ai_services::list()?
-        .into_iter()
-        .map(|service| (service.id, service.protocol))
-        .collect::<BTreeMap<_, _>>();
-    let routes = enabled_profile_routes_for_entry(&profile, &entry_protocol, &service_protocols);
-    if routes.is_empty() {
-        return Err(format!(
-            "客户端协议 {} 在聚合入口中没有兼容的启用模型",
-            entry_protocol.as_str()
-        )
-        .into());
-    }
-    let gateway_url = local_gateway_url(options).ok_or("本机推理网关未启动，无法切换到网关模式")?;
-    let service_source = direct_service
-        .filter(|value| !value.trim().is_empty())
-        .map(str::to_string)
-        .or_else(|| crate::app::ai_provider_import::binding_service(options, target))
-        .unwrap_or_else(|| format!("custom:{}", routes[0].service_id));
-    let credential = resolve_credential(
-        options,
-        expected_user_id,
-        "gateway-profile-binding",
-        &service_source,
-    )?;
-    let models = routes
-        .iter()
-        .map(|route| route.exposed_model.clone())
-        .collect::<Vec<_>>();
-    let default_model = if !profile.default_model.trim().is_empty()
-        && models.iter().any(|model| model == &profile.default_model)
-    {
-        profile.default_model.clone()
-    } else {
-        models.first().cloned().unwrap_or_default()
-    };
-    let token = new_binding_token();
-    let mut client_access = credential.access.clone();
-    client_access.base_url = gateway_url.clone();
-    client_access.protocol = entry_protocol.as_str().to_string();
-    client_access.model = default_model.clone();
-    client_access.models = models.clone();
-    let mut model_metadata = BTreeMap::new();
-    for route in &routes {
-        let mut metadata = credential
-            .model_metadata
-            .get(&route.upstream_model)
-            .cloned()
-            .unwrap_or_default();
-        crate::api::ai::merge_known_model_metadata(&route.upstream_model, &mut metadata);
-        model_metadata.insert(
-            route.exposed_model.clone(),
-            crate::api::ai::normalize_model_reasoning_metadata(metadata),
-        );
-    }
-    let client_credential = AIClientCredential {
-        access: client_access,
-        api_key: token.clone(),
-        model_metadata,
-    };
-    let mut result = {
-        let _guard = set_gateway_override(&service_source, client_credential);
-        import(
+    let mut result = client_transaction::run(&import_bindings_path(options), || {
+        let _registry = crate::store::ai_registry::lock()?;
+        load_import_bindings(options)?;
+        let target = target.trim();
+        let adapter = adapter_for(target).ok_or_else(|| format!("不支持的 AI 客户端：{target}"))?;
+        let profile = crate::store::gateway_profiles::get(profile_id)?;
+        if !profile.enabled {
+            return Err(format!("聚合入口已停用：{}", profile.name).into());
+        }
+        let entry_protocol = profile_client_entry_protocol(adapter.id(), &profile)?;
+        let service_protocols = crate::store::ai_services::list()?
+            .into_iter()
+            .map(|service| (service.id, service.protocol))
+            .collect::<BTreeMap<_, _>>();
+        let routes =
+            enabled_profile_routes_for_entry(&profile, &entry_protocol, &service_protocols);
+        if routes.is_empty() {
+            return Err(format!(
+                "客户端协议 {} 在聚合入口中没有兼容的启用模型",
+                entry_protocol.as_str()
+            )
+            .into());
+        }
+        let gateway_url =
+            local_gateway_url(options).ok_or("本机推理网关未启动，无法切换到网关模式")?;
+        let service_source = direct_service
+            .filter(|value| !value.trim().is_empty())
+            .map(str::to_string)
+            .or(binding_service(options, target)?)
+            .unwrap_or_else(|| format!("custom:{}", routes[0].service_id));
+        let credential = resolve_credential(
             options,
             expected_user_id,
-            &AIProviderImportRequest {
-                target: target.to_string(),
-                service: if service_source == "managed" {
-                    String::new()
-                } else {
-                    service_source.clone()
+            "gateway-profile-binding",
+            &service_source,
+        )?;
+        let models = routes
+            .iter()
+            .map(|route| route.exposed_model.clone())
+            .collect::<Vec<_>>();
+        let default_model = if !profile.default_model.trim().is_empty()
+            && models.iter().any(|model| model == &profile.default_model)
+        {
+            profile.default_model.clone()
+        } else {
+            models.first().cloned().unwrap_or_default()
+        };
+        let token = new_binding_token();
+        let mut client_access = credential.access.clone();
+        client_access.base_url = gateway_url.clone();
+        client_access.protocol = entry_protocol.as_str().to_string();
+        client_access.model = default_model.clone();
+        client_access.models = models.clone();
+        let mut model_metadata = BTreeMap::new();
+        for route in &routes {
+            let mut metadata = credential
+                .model_metadata
+                .get(&route.upstream_model)
+                .cloned()
+                .unwrap_or_default();
+            crate::api::ai::merge_known_model_metadata(&route.upstream_model, &mut metadata);
+            model_metadata.insert(
+                route.exposed_model.clone(),
+                crate::api::ai::normalize_model_reasoning_metadata(metadata),
+            );
+        }
+        let client_credential = AIClientCredential {
+            access: client_access,
+            api_key: token.clone(),
+            model_metadata,
+        };
+        let mut result = {
+            let _guard = set_gateway_override(&service_source, client_credential);
+            import(
+                options,
+                expected_user_id,
+                &AIProviderImportRequest {
+                    target: target.to_string(),
+                    service: if service_source == "managed" {
+                        String::new()
+                    } else {
+                        service_source.clone()
+                    },
+                    replace: true,
                 },
-                replace: true,
-            },
-        )?
-    };
-    result.model = default_model.clone();
-    result.model_count = models.len();
-    // 探针排在绑定落盘之后（见 confirm_gateway_binding）：这里先沿用 import 的
-    // 文件级结论，网关真的认这枚令牌时再升级。
-    let verification_status = result.verification_status.clone();
+            )?
+        };
+        result.model = default_model.clone();
+        result.model_count = models.len();
+        // 探针排在绑定落盘之后（见 confirm_gateway_binding）：这里先沿用 import 的
+        // 文件级结论，网关真的认这枚令牌时再升级。
+        let verification_status = result.verification_status.clone();
 
-    let mut bindings = load_import_bindings(options);
-    let mut binding = AIProviderImportBinding {
-        service: service_source.clone(),
-        mode: BINDING_MODE_GATEWAY.to_string(),
-        gateway: Some(AIProviderGatewayBinding {
-            token_protected: crate::store::credentials::protect_secret_for_current_user(&token)?,
-            profile_id: profile.id.clone(),
-            base_url: String::new(),
-            api_key_protected: String::new(),
-            protocol: entry_protocol.as_str().to_string(),
-            models,
-            default_model,
-            gateway_endpoint: gateway_url.clone(),
-            profile_revision: String::new(),
-        }),
-        updated_at: now_rfc3339(),
-        restore: bindings
-            .clients
-            .get(target)
-            .and_then(|binding| binding.restore.clone()),
-        verification_status,
-        service_revision: resolve_service_revision(options, expected_user_id, &service_source),
-        ..Default::default()
-    };
-    record_applied_fields(options, target, &mut binding);
-    let desired = desired_state_for_binding(options, target, &binding);
-    mark_binding_applied(&mut binding, &desired);
-    // applied_revision 写入后再计算一次，否则首次绑定会永久残留
-    // `binding_metadata_missing`，界面误报“需要同步”。
-    let desired = desired_state_for_binding(options, target, &binding);
-    apply_desired_state(&mut binding, &desired);
-    bindings.clients.insert(target.to_string(), binding);
-    save_import_bindings(options, &bindings)?;
-    confirm_gateway_binding(options, target, &gateway_url, &token, &mut result);
+        let mut bindings = load_import_bindings(options)?;
+        let mut binding = AIProviderImportBinding {
+            service: service_source.clone(),
+            mode: BINDING_MODE_GATEWAY.to_string(),
+            gateway: Some(AIProviderGatewayBinding {
+                token_protected: crate::store::credentials::protect_secret_for_current_user(
+                    &token,
+                )?,
+                profile_id: profile.id.clone(),
+                base_url: String::new(),
+                api_key_protected: String::new(),
+                protocol: entry_protocol.as_str().to_string(),
+                models,
+                default_model,
+                gateway_endpoint: gateway_url.clone(),
+                profile_revision: String::new(),
+            }),
+            updated_at: now_rfc3339(),
+            restore: bindings
+                .clients
+                .get(target)
+                .and_then(|binding| binding.restore.clone()),
+            verification_status,
+            service_revision: resolve_service_revision(options, expected_user_id, &service_source),
+            ..Default::default()
+        };
+        record_applied_fields(options, target, &mut binding);
+        let desired = desired_state_for_binding(options, target, &binding);
+        mark_binding_applied(&mut binding, &desired);
+        // applied_revision 写入后再计算一次，否则首次绑定会永久残留
+        // `binding_metadata_missing`，界面误报“需要同步”。
+        let desired = desired_state_for_binding(options, target, &binding);
+        apply_desired_state(&mut binding, &desired);
+        bindings.clients.insert(target.to_string(), binding);
+        save_import_bindings(options, &bindings)?;
+        drop(_registry);
+        // Gateway confirmation runs after the outer transaction releases its lease.
+        Ok(result)
+    })?;
+    confirm_persisted_gateway_binding(options, target, &mut result);
     Ok(result)
 }
 
@@ -2369,7 +2471,7 @@ fn build_profile_binding_projection(
     let service_source = direct_service
         .filter(|value| !value.trim().is_empty())
         .map(str::to_string)
-        .or_else(|| binding_service(options, target))
+        .or(binding_service(options, target)?)
         .unwrap_or_else(|| format!("custom:{}", routes[0].service_id));
     let credential = resolve_credential(
         options,
@@ -2416,8 +2518,11 @@ fn build_profile_binding_projection(
 }
 
 /// 哪些客户端正在使用某个聚合 Profile。删除前必须为空。
-pub(crate) fn clients_bound_to_profile(options: &Options, profile_id: &str) -> Vec<String> {
-    let mut clients = load_import_bindings(options)
+pub(crate) fn clients_bound_to_profile(
+    options: &Options,
+    profile_id: &str,
+) -> Result<Vec<String>, Box<dyn Error>> {
+    let mut clients = load_import_bindings(options)?
         .clients
         .into_iter()
         .filter(|(_, binding)| {
@@ -2429,13 +2534,13 @@ pub(crate) fn clients_bound_to_profile(options: &Options, profile_id: &str) -> V
         .map(|(client, _)| client)
         .collect::<Vec<_>>();
     clients.sort();
-    clients
+    Ok(clients)
 }
 pub(crate) fn bound_client_protocols_for_profile(
     options: &Options,
     profile_id: &str,
-) -> Vec<(String, String)> {
-    let mut clients = load_import_bindings(options)
+) -> Result<Vec<(String, String)>, Box<dyn Error>> {
+    let mut clients = load_import_bindings(options)?
         .clients
         .into_iter()
         .filter_map(|(target, binding)| {
@@ -2446,14 +2551,14 @@ pub(crate) fn bound_client_protocols_for_profile(
         })
         .collect::<Vec<_>>();
     clients.sort();
-    clients
+    Ok(clients)
 }
 
 pub(crate) fn validate_profile_update_for_bound_clients(
     options: &Options,
     input: &crate::store::gateway_profiles::GatewayProfileInput,
 ) -> Result<(), Box<dyn Error>> {
-    let bound = bound_client_protocols_for_profile(options, input.id.trim());
+    let bound = bound_client_protocols_for_profile(options, input.id.trim())?;
     if bound.is_empty() {
         return Ok(());
     }
@@ -2541,14 +2646,32 @@ fn confirm_gateway_binding(
     if !gateway_binding_reachable(gateway_url, token) {
         return;
     }
-    result.sync_status = "file_written".to_string();
-    result.verification_status = CLIENT_LOAD_VERIFIED.to_string();
-    let mut bindings = load_import_bindings(options);
+    let Ok(_registry) = crate::store::ai_registry::lock() else {
+        return;
+    };
+    let Ok(mut bindings) = load_import_bindings(options) else {
+        return;
+    };
     let Some(binding) = bindings.clients.get_mut(target) else {
         return;
     };
+    if binding
+        .gateway
+        .as_ref()
+        .and_then(|gateway| {
+            crate::store::credentials::unprotect_secret_for_current_user(&gateway.token_protected)
+                .ok()
+        })
+        .as_deref()
+        != Some(token)
+    {
+        return;
+    }
     binding.verification_status = CLIENT_LOAD_VERIFIED.to_string();
-    let _ = save_import_bindings(options, &bindings);
+    if save_import_bindings(options, &bindings).is_ok() {
+        result.sync_status = "file_written".to_string();
+        result.verification_status = CLIENT_LOAD_VERIFIED.to_string();
+    }
 }
 
 /// 客户端要求的入口协议与上游真实协议的组合是否有互译实现。
@@ -2637,59 +2760,119 @@ pub(crate) fn disable_gateway_binding(
     target: &str,
     allow_direct_risk: bool,
 ) -> Result<AIProviderImportResult, Box<dyn Error>> {
-    let target = target.trim();
-    let bindings = load_import_bindings(options);
-    let service = bindings
-        .clients
-        .get(target)
-        .map(|binding| binding.service.clone())
-        .unwrap_or_else(|| "managed".to_string());
-    // 先过治理闸门，再动客户端配置：未确认的风险不能留下半切状态。
-    let direct_risk = require_direct_risk_acknowledgement(target, &service, allow_direct_risk)?;
-    let result = import(
-        options,
-        expected_user_id,
-        &AIProviderImportRequest {
-            target: target.to_string(),
-            service: if service == "managed" {
-                String::new()
-            } else {
-                service
+    let mut result = client_transaction::run(&import_bindings_path(options), || {
+        let _registry = crate::store::ai_registry::lock()?;
+        let target = target.trim();
+        let bindings = load_import_bindings(options)?;
+        let service = bindings
+            .clients
+            .get(target)
+            .map(|binding| binding.service.clone())
+            .unwrap_or_else(|| "managed".to_string());
+        // 先过治理闸门，再动客户端配置：未确认的风险不能留下半切状态。
+        let direct_risk = require_direct_risk_acknowledgement(target, &service, allow_direct_risk)?;
+        let result = import(
+            options,
+            expected_user_id,
+            &AIProviderImportRequest {
+                target: target.to_string(),
+                service: if service == "managed" {
+                    String::new()
+                } else {
+                    service
+                },
+                replace: true,
             },
-            replace: true,
-        },
-    )?;
-    let mut bindings = load_import_bindings(options);
-    if let Some(binding) = bindings.clients.get_mut(target) {
-        binding.mode.clear();
-        binding.gateway = None;
-        if direct_risk.is_empty() {
-            binding.direct_risk_acknowledged_at.clear();
-            binding.direct_risk_reason.clear();
-        } else {
-            let service_label = binding.service.clone();
-            binding.direct_risk_acknowledged_at = now_rfc3339();
-            binding.direct_risk_reason = direct_risk.clone();
-            crate::approval::manager::append_event_log(
-                "warn",
-                &format!(
+        )?;
+        let mut bindings = load_import_bindings(options)?;
+        if let Some(binding) = bindings.clients.get_mut(target) {
+            binding.mode.clear();
+            binding.gateway = None;
+            if direct_risk.is_empty() {
+                binding.direct_risk_acknowledged_at.clear();
+                binding.direct_risk_reason.clear();
+            } else {
+                let service_label = binding.service.clone();
+                binding.direct_risk_acknowledged_at = now_rfc3339();
+                binding.direct_risk_reason = direct_risk.clone();
+                crate::approval::manager::append_event_log(
+                    "warn",
+                    &format!(
                     "直连风险已确认：client={target} service={service_label} reason={direct_risk}"
                 ),
-            );
+                );
+            }
         }
-    }
-    save_import_bindings(options, &bindings)?;
+        save_import_bindings(options, &bindings)?;
+        Ok(result)
+    })?;
+    confirm_persisted_gateway_binding(options, target, &mut result);
     Ok(result)
 }
 
-/// 网关启动时解析所有网关模式绑定。真实凭据在此解密，随后只留在内存。
+/// Resolve one effective static revision; policy and health stay per-request.
 pub(crate) fn gateway_bindings(
     options: &Options,
-) -> Vec<crate::app::inference_gateway::GatewayBinding> {
-    use crate::app::inference_gateway::GatewayBinding;
+) -> Result<Vec<crate::app::inference_gateway::GatewayBinding>, String> {
+    use crate::app::inference_gateway::{access_policy, route_snapshot};
+    let _registry =
+        crate::store::ai_registry::lock().map_err(|_| "AI 服务注册锁不可用，无法读取网关路由。")?;
+    let policy = access_policy::read(&options.state_path)?;
+    let mut paths = route_snapshot::source_paths(import_bindings_path(options));
+    paths.extend(route_snapshot::source_paths(
+        crate::store::gateway_profiles::store_path().map_err(|_| "聚合入口目录不可用。")?,
+    ));
+    paths.extend(route_snapshot::source_paths(
+        crate::store::ai_services::store_path().map_err(|_| "AI 服务目录不可用。")?,
+    ));
+    let routes = route_snapshot::resolve(b"imported-gateway", &paths, || {
+        build_gateway_bindings(options)
+    })?;
+    let identities = routes
+        .iter()
+        .map(|binding| {
+            crate::store::ai_route_health::identity(
+                &binding.service,
+                &binding.base_url,
+                &binding.upstream_model,
+                &binding.protocol,
+                &binding.api_key,
+            )
+        })
+        .collect::<Vec<_>>();
+    let eligible = crate::store::ai_route_health::eligibility_snapshot(&identities);
+    let mut routes = route_priority::stable_by_model(
+        routes
+            .into_iter()
+            .zip(eligible)
+            .map(|(binding, healthy)| {
+                let group = serde_json::to_string(&(
+                    &binding.client,
+                    &binding.profile_id,
+                    &binding.entry_protocol,
+                    &binding.exposed_model,
+                ))
+                .expect("string route group");
+                let healthy = binding.profile_id.is_empty() || healthy;
+                (group, healthy, binding)
+            })
+            .collect(),
+    );
+    // Always read/apply current grants, including revocations and invalid policy.
+    policy.apply(&mut routes);
+    Ok(routes)
+}
 
+fn build_gateway_bindings(
+    options: &Options,
+) -> Result<(Vec<crate::app::inference_gateway::GatewayBinding>, bool), String> {
+    use crate::app::inference_gateway::GatewayBinding;
     let mut result = Vec::new();
-    for (client, binding) in load_import_bindings(options).clients {
+    let mut complete = true;
+    for (client, binding) in load_import_bindings(options)
+        .map_err(|error| error.to_string())?
+        .clients
+    {
         if binding.mode != BINDING_MODE_GATEWAY {
             continue;
         }
@@ -2699,11 +2882,16 @@ pub(crate) fn gateway_bindings(
         let Ok(token) =
             crate::store::credentials::unprotect_secret_for_current_user(&gateway.token_protected)
         else {
+            complete = false;
             continue;
         };
 
+        if token.trim().is_empty() {
+            continue;
+        }
         if !gateway.profile_id.trim().is_empty() {
             let Ok(profile) = crate::store::gateway_profiles::get(&gateway.profile_id) else {
+                complete = false;
                 continue;
             };
             if !profile.enabled {
@@ -2720,6 +2908,7 @@ pub(crate) fn gateway_bindings(
                 let Ok((service, api_key)) =
                     crate::store::ai_services::load_secret(&route.service_id)
                 else {
+                    complete = false;
                     continue;
                 };
                 if !crate::store::gateway_profiles::service_supports_entry(
@@ -2730,29 +2919,6 @@ pub(crate) fn gateway_bindings(
                 }
                 routes.push((route, service, api_key));
             }
-            // 同一 exposed model 的多条路由：健康路由优先；冷却中的路由排到后面。
-            // 比较器对不同模型返回 Equal，稳定排序因此保留 Profile 原有的模型顺序，
-            // 只在同模型组内做健康切换。
-            routes.sort_by(|(left, left_service, _), (right, right_service, _)| {
-                if left.exposed_model != right.exposed_model {
-                    return std::cmp::Ordering::Equal;
-                }
-                let identity = |service: &crate::store::ai_services::CustomAIService,
-                                route: &crate::store::gateway_profiles::GatewayModelRoute| {
-                    format!(
-                        "custom:{}|{}|{}|{}",
-                        service.id,
-                        gateway_upstream_base_url(service, &entry_protocol).trim_end_matches('/'),
-                        route.upstream_model,
-                        gateway_upstream_protocol(service, &entry_protocol)
-                    )
-                };
-                let left_healthy =
-                    crate::store::ai_route_health::is_healthy(&identity(left_service, left));
-                let right_healthy =
-                    crate::store::ai_route_health::is_healthy(&identity(right_service, right));
-                right_healthy.cmp(&left_healthy)
-            });
             let default_model = routes
                 .iter()
                 .find(|(route, _, _)| route.exposed_model == profile.default_model)
@@ -2780,6 +2946,7 @@ pub(crate) fn gateway_bindings(
                     base_url: gateway_upstream_base_url(&service, &entry_protocol),
                     api_key,
                     token: token.clone(),
+                    allow_legacy_tokenless: false,
                     platform_metered: false,
                 });
             }
@@ -2789,6 +2956,7 @@ pub(crate) fn gateway_bindings(
         let Ok(api_key) = crate::store::credentials::unprotect_secret_for_current_user(
             &gateway.api_key_protected,
         ) else {
+            complete = false;
             continue;
         };
         let default_model = if gateway.default_model.trim().is_empty() {
@@ -2830,32 +2998,36 @@ pub(crate) fn gateway_bindings(
                 base_url: gateway.base_url.clone(),
                 api_key: api_key.clone(),
                 token: token.clone(),
+                allow_legacy_tokenless: false,
                 platform_metered: binding.service == "managed",
             });
         }
     }
-    result
+    Ok((result, complete))
 }
 
 /// 直连注入的客户端清单：其用量不计入本机口径，面板据此点名。
-pub(crate) fn direct_bound_clients(options: &Options) -> Vec<String> {
-    let mut clients = load_import_bindings(options)
+pub(crate) fn direct_bound_clients(options: &Options) -> Result<Vec<String>, Box<dyn Error>> {
+    let mut clients = load_import_bindings(options)?
         .clients
         .into_iter()
         .filter(|(_, binding)| binding.mode != BINDING_MODE_GATEWAY)
         .map(|(client, _)| client)
         .collect::<Vec<_>>();
     clients.sort();
-    clients
+    Ok(clients)
 }
 
 /// 某客户端当前绑定的服务源；未绑定时为 `None`。
-pub(crate) fn binding_service(options: &Options, target: &str) -> Option<String> {
-    load_import_bindings(options)
+pub(crate) fn binding_service(
+    options: &Options,
+    target: &str,
+) -> Result<Option<String>, Box<dyn Error>> {
+    Ok(load_import_bindings(options)?
         .clients
         .get(target.trim())
         .map(|binding| binding.service.clone())
-        .filter(|service| !service.trim().is_empty())
+        .filter(|service| !service.trim().is_empty()))
 }
 
 /// 删除自定义 AI 服务前的占用检查。
@@ -2871,7 +3043,7 @@ pub(crate) fn ensure_service_not_in_use(
     service_id: &str,
 ) -> Result<(), Box<dyn Error>> {
     let source = format!("custom:{}", service_id.trim());
-    let bindings = load_import_bindings(options);
+    let bindings = load_import_bindings(options)?;
     let clients = bindings
         .clients
         .iter()
@@ -2889,8 +3061,45 @@ pub(crate) fn ensure_service_not_in_use(
 }
 
 pub(crate) fn status(options: &Options) -> AIProviderImportStatusOverview {
-    let bindings = load_import_bindings(options);
+    let snapshot = match bindings_store::read(&import_bindings_path(options)) {
+        Ok(snapshot) => snapshot,
+        Err(error) => {
+            let detail = error.to_string();
+            return AIProviderImportStatusOverview {
+                binding_store_state: error.state(),
+                binding_store_error: detail.clone(),
+                binding_store_revision: String::new(),
+                targets: known_adapters()
+                    .into_iter()
+                    .map(|adapter| {
+                        let mut status = adapter.status(options);
+                        status.state = "error".into();
+                        status.sync_state = SYNC_STATE_BLOCKED.into();
+                        status.sync_reason_codes = vec![error.code.into()];
+                        status.detail = detail.clone();
+                        status.warning = detail.clone();
+                        status.last_error = detail.clone();
+                        status.source = client_source::ClientSourceStatus {
+                            capabilities: adapter.source_capabilities(),
+                            configured_source: "unknown".into(),
+                            auth_status: "unknown".into(),
+                            effective_status: "unknown".into(),
+                            config_path: status.config_path.clone(),
+                            warnings: vec![detail.clone()],
+                            ..Default::default()
+                        };
+                        status
+                    })
+                    .collect(),
+            };
+        }
+    };
+    let recovered = snapshot.state == bindings_store::ReadState::Recovered;
+    let bindings = snapshot.bindings;
     AIProviderImportStatusOverview {
+        binding_store_state: snapshot.state,
+        binding_store_error: String::new(),
+        binding_store_revision: snapshot.revision,
         targets: known_adapters()
             .into_iter()
             .map(|adapter| {
@@ -2941,6 +3150,14 @@ pub(crate) fn status(options: &Options) -> AIProviderImportStatusOverview {
                     &status,
                     bindings.clients.get(status.target.as_str()),
                 );
+                if recovered {
+                    let warning = "AI 客户端绑定记录已从有效备份恢复，请核对分发状态";
+                    if !status.warning.is_empty() {
+                        status.warning.push('；');
+                    }
+                    status.warning.push_str(warning);
+                    status.source.warnings.push(warning.into());
+                }
                 status
             })
             .collect(),
@@ -2948,7 +3165,12 @@ pub(crate) fn status(options: &Options) -> AIProviderImportStatusOverview {
 }
 
 fn mark_binding_sync_failure(options: &Options, target: &str, error: &str) {
-    let mut bindings = load_import_bindings(options);
+    let Ok(_registry) = crate::store::ai_registry::lock() else {
+        return;
+    };
+    let Ok(mut bindings) = load_import_bindings(options) else {
+        return;
+    };
     if let Some(binding) = bindings.clients.get_mut(target.trim()) {
         binding.sync_state = SYNC_STATE_FAILED.to_string();
         binding.last_error = error.to_string();
@@ -2962,7 +3184,7 @@ pub(crate) fn sync_plan(
 ) -> Result<AIProviderSyncPlan, Box<dyn Error>> {
     let target = target.trim();
     let adapter = adapter_for(target).ok_or_else(|| format!("不支持的 AI 客户端：{target}"))?;
-    let bindings = load_import_bindings(options);
+    let bindings = load_import_bindings(options)?;
     let binding = bindings
         .clients
         .get(target)
@@ -3048,7 +3270,7 @@ fn sync_profile_binding(
     };
     result.model = projection.default_model.clone();
     result.model_count = projection.models.len();
-    let mut bindings = load_import_bindings(options);
+    let mut bindings = load_import_bindings(options)?;
     let binding = bindings
         .clients
         .get_mut(target)
@@ -3134,7 +3356,7 @@ fn sync_legacy_gateway_binding(
             },
         )?
     };
-    let mut bindings = load_import_bindings(options);
+    let mut bindings = load_import_bindings(options)?;
     let binding = bindings
         .clients
         .get_mut(target)
@@ -3181,102 +3403,115 @@ pub(crate) fn sync_binding_with_drift_consent(
     expected_revision: Option<&str>,
     accept_drift: bool,
 ) -> Result<AIProviderSyncResult, Box<dyn Error>> {
-    let target = target.trim();
-    let bindings = load_import_bindings(options);
-    let binding = bindings
-        .clients
-        .get(target)
-        .cloned()
-        .ok_or_else(|| format!("客户端 {target} 尚未注册"))?;
-    let desired = desired_state_for_binding(options, target, &binding);
-    if let Some(expected) = expected_revision.filter(|value| !value.trim().is_empty()) {
-        if expected != desired.desired_revision {
-            return Err("同步计划已过期，请重新读取客户端状态后再同步".into());
+    client_transaction::run(&import_bindings_path(options), || {
+        let _registry = crate::store::ai_registry::lock()?;
+        let target = target.trim();
+        let bindings = load_import_bindings(options)?;
+        let binding = bindings
+            .clients
+            .get(target)
+            .cloned()
+            .ok_or_else(|| format!("客户端 {target} 尚未注册"))?;
+        let desired = desired_state_for_binding(options, target, &binding);
+        if let Some(expected) = expected_revision.filter(|value| !value.trim().is_empty()) {
+            if expected != desired.desired_revision {
+                return Err("同步计划已过期，请重新读取客户端状态后再同步".into());
+            }
         }
-    }
-    // 漂移拦截排在 `blocked` 之前：文件已不是我们的，先说清楚这一点，比先报
-    // 「聚合入口不可用」更能让用户找对方向。
-    if desired.sync_state == SYNC_STATE_CONFLICT && !accept_drift {
-        return Err(format!(
-            "{}；已停止写入。请在界面上确认「覆盖外部修改」后重试。",
-            desired.detail
-        )
-        .into());
-    }
-    if desired.sync_state == SYNC_STATE_BLOCKED {
-        return Err(desired.detail.into());
-    }
-    let outcome = if binding.mode == BINDING_MODE_GATEWAY {
-        if binding
-            .gateway
-            .as_ref()
-            .is_some_and(|gateway| !gateway.profile_id.trim().is_empty())
-        {
-            sync_profile_binding(options, expected_user_id, target, &binding)
+        // 漂移拦截排在 `blocked` 之前：文件已不是我们的，先说清楚这一点，比先报
+        // 「聚合入口不可用」更能让用户找对方向。
+        if desired.sync_state == SYNC_STATE_CONFLICT && !accept_drift {
+            return Err(format!(
+                "{}；已停止写入。请在界面上确认「覆盖外部修改」后重试。",
+                desired.detail
+            )
+            .into());
+        }
+        if desired.sync_state == SYNC_STATE_BLOCKED {
+            return Err(desired.detail.into());
+        }
+        let outcome = if binding.mode == BINDING_MODE_GATEWAY {
+            if binding
+                .gateway
+                .as_ref()
+                .is_some_and(|gateway| !gateway.profile_id.trim().is_empty())
+            {
+                sync_profile_binding(options, expected_user_id, target, &binding)
+            } else {
+                sync_legacy_gateway_binding(options, expected_user_id, target, &binding)
+            }
         } else {
-            sync_legacy_gateway_binding(options, expected_user_id, target, &binding)
-        }
-    } else {
-        import(
-            options,
-            expected_user_id,
-            &AIProviderImportRequest {
-                target: target.to_string(),
-                service: if binding.service == "managed" {
-                    String::new()
-                } else {
-                    binding.service.clone()
+            import(
+                options,
+                expected_user_id,
+                &AIProviderImportRequest {
+                    target: target.to_string(),
+                    service: if binding.service == "managed" {
+                        String::new()
+                    } else {
+                        binding.service.clone()
+                    },
+                    replace: true,
                 },
-                replace: true,
-            },
-        )
-    };
-    let result = match outcome {
-        Ok(result) => result,
-        Err(error) => {
-            mark_binding_sync_failure(options, target, &error.to_string());
-            return Err(error);
+            )
+        };
+        let result = match outcome {
+            Ok(result) => result,
+            Err(error) => {
+                mark_binding_sync_failure(options, target, &error.to_string());
+                return Err(error);
+            }
+        };
+        let mut bindings = load_import_bindings(options)?;
+        let Some(binding) = bindings.clients.get_mut(target) else {
+            return Err("同步后绑定簿记丢失".into());
+        };
+        // Harness registration already persists applied metadata in its rollback scope.
+        // A second binding save would create an unprotected failure after commit.
+        let already_recorded = target == crate::runtime::acp::deepseek_harness::TARGET
+            && binding.mode != BINDING_MODE_GATEWAY;
+        if !already_recorded {
+            record_applied_fields(options, target, binding);
         }
-    };
-    let mut bindings = load_import_bindings(options);
-    let Some(binding) = bindings.clients.get_mut(target) else {
-        return Err("同步后绑定簿记丢失".into());
-    };
-    // Harness registration already persists applied metadata in its rollback scope.
-    // A second binding save would create an unprotected failure after commit.
-    let already_recorded = target == crate::runtime::acp::deepseek_harness::TARGET
-        && binding.mode != BINDING_MODE_GATEWAY;
-    if !already_recorded {
-        record_applied_fields(options, target, binding);
-    }
-    let desired = desired_state_for_binding(options, target, binding);
-    if !already_recorded {
-        mark_binding_applied(binding, &desired);
-    }
-    let desired_revision = desired.desired_revision;
-    let applied_revision = binding.applied_revision.clone();
-    let restart_required = desired.restart_required;
-    if !already_recorded {
-        save_import_bindings(options, &bindings)?;
-    }
-    Ok(AIProviderSyncResult {
-        ok: true,
-        target: target.to_string(),
-        sync_state: SYNC_STATE_SYNCED.to_string(),
-        desired_revision,
-        applied_revision,
-        model_count: result.model_count,
-        model: result.model,
-        config_path: result.config_path,
-        backup_path: result.backup_path,
-        restart_required,
-        detail: "客户端配置已同步；客户端加载状态需另行验证".to_string(),
+        let desired = desired_state_for_binding(options, target, binding);
+        if !already_recorded {
+            mark_binding_applied(binding, &desired);
+        }
+        let desired_revision = desired.desired_revision;
+        let applied_revision = binding.applied_revision.clone();
+        let restart_required = desired.restart_required;
+        if !already_recorded {
+            save_import_bindings(options, &bindings)?;
+        }
+        Ok(AIProviderSyncResult {
+            ok: true,
+            target: target.to_string(),
+            sync_state: SYNC_STATE_SYNCED.to_string(),
+            desired_revision,
+            applied_revision,
+            model_count: result.model_count,
+            model: result.model,
+            config_path: result.config_path,
+            backup_path: result.backup_path,
+            restart_required,
+            detail: "客户端配置已同步；客户端加载状态需另行验证".to_string(),
+        })
     })
 }
 
 pub(crate) fn sync_all(options: &Options, expected_user_id: &str) -> AIProviderSyncAllResult {
-    refresh_all_binding_sync_states(options);
-    let registered = load_import_bindings(options).clients;
+    let registered = match refresh_all_binding_sync_states(options)
+        .and_then(|_| load_import_bindings(options))
+    {
+        Ok(bindings) => bindings.clients,
+        Err(error) => {
+            return AIProviderSyncAllResult {
+                ok: false,
+                failed: vec![json!({"target": "binding_store", "error": error.to_string()})],
+                ..Default::default()
+            }
+        }
+    };
     let statuses = status(options).targets;
     let mut result = AIProviderSyncAllResult::default();
     for status in statuses {
@@ -3314,22 +3549,25 @@ pub(crate) fn cancel(
     options: &Options,
     target: &str,
 ) -> Result<AIProviderImportCancelResult, Box<dyn Error>> {
-    if target.trim() == crate::runtime::acp::deepseek_harness::TARGET {
-        return deepseek_harness::cancel_registration(options, None);
-    }
-    let adapter = adapter_for(target).ok_or_else(|| format!("不支持的 AI 客户端：{target}"))?;
-    let bindings = load_import_bindings(options);
-    let restore = bindings
-        .clients
-        .get(target.trim())
-        .and_then(|binding| binding.restore.clone());
-    let result = adapter.cancel(options, restore.as_ref())?;
-    // 取消后客户端已回到用户原始配置：托管字段快照随之失效，留着会在下次重新
-    // 注册前造成一个假 conflict。
-    let mut bindings = load_import_bindings(options);
-    bindings.clients.remove(target.trim());
-    save_import_bindings(options, &bindings)?;
-    Ok(result)
+    client_transaction::run(&import_bindings_path(options), || {
+        let _registry = crate::store::ai_registry::lock()?;
+        if target.trim() == crate::runtime::acp::deepseek_harness::TARGET {
+            return deepseek_harness::cancel_registration(options, None);
+        }
+        let adapter = adapter_for(target).ok_or_else(|| format!("不支持的 AI 客户端：{target}"))?;
+        let bindings = load_import_bindings(options)?;
+        let restore = bindings
+            .clients
+            .get(target.trim())
+            .and_then(|binding| binding.restore.clone());
+        let result = adapter.cancel(options, restore.as_ref())?;
+        // 取消后客户端已回到用户原始配置：托管字段快照随之失效，留着会在下次重新
+        // 注册前造成一个假 conflict。
+        let mut bindings = load_import_bindings(options)?;
+        bindings.clients.remove(target.trim());
+        save_import_bindings(options, &bindings)?;
+        Ok(result)
+    })
 }
 
 /// 解析服务源对应的 AI 凭据。
@@ -3920,7 +4158,8 @@ fn import_vscode(
     expected_user_id: &str,
     service: &str,
 ) -> Result<AIProviderImportResult, Box<dyn Error>> {
-    let vscode_cli = ensure_vscode_extension()?;
+    let vscode_cli = locate_vscode_cli().ok_or("未检测到 VS Code，请先安装后重试")?;
+    ensure_supported_vscode_version(&vscode_cli)?;
     let credential = resolve_credential(options, expected_user_id, "vscode-import", service)?;
     ensure_openai_compatible(&credential, "VS Code 扩展")?;
     let models = available_models(&credential)?;
@@ -3934,8 +4173,14 @@ fn import_vscode(
             .to_string(),
     )?;
     let enrollment_url = build_vscode_enrollment_url(options.local_port, &code)?;
-    write_vscode_enrollment_handoff(options, &code)?;
-    launch_vscode(&vscode_cli, &enrollment_url)?;
+    let handoff = write_vscode_enrollment_handoff(options, &code)?;
+    client_transaction::after_commit("vscode", move || {
+        // Installation and the optional product allowlist are external setup
+        // effects too. A failed root transaction must never start them.
+        let vscode_cli = ensure_vscode_extension()?;
+        handoff.publish()?;
+        launch_vscode(&vscode_cli, &enrollment_url)
+    })?;
     Ok(AIProviderImportResult {
         ok: true,
         target: "vscode".to_string(),
@@ -3949,25 +4194,76 @@ fn import_vscode(
     })
 }
 
-fn write_vscode_enrollment_handoff(options: &Options, code: &str) -> Result<(), Box<dyn Error>> {
+struct PreparedVSCodeHandoff {
+    path: PathBuf,
+    staging: PathBuf,
+    bytes: Vec<u8>,
+    code: String,
+}
+
+impl PreparedVSCodeHandoff {
+    fn publish(self) -> Result<(), Box<dyn Error>> {
+        let _registry = crate::store::ai_registry::lock()?;
+        if fs::read(&self.staging).map_err(|_| "vscode_handoff_staging_unavailable")? != self.bytes
+        {
+            return Err("vscode_handoff_staging_changed".into());
+        }
+        let mut enrollments = VSCODE_ENROLLMENTS
+            .get_or_init(|| Mutex::new(HashMap::new()))
+            .lock()
+            .map_err(|_| "vscode_enrollment_unavailable")?;
+        let status_path = enrollments
+            .get(&self.code)
+            .ok_or("vscode_enrollment_expired")?
+            .credential
+            .import_status_path
+            .clone();
+        enrollments.retain(|code, pending| {
+            code == &self.code || pending.credential.import_status_path != status_path
+        });
+        enrollments
+            .get_mut(&self.code)
+            .ok_or("vscode_enrollment_expired")?
+            .ready = true;
+        drop(enrollments);
+        crate::store::atomic_file::write_without_backup(&self.path, &self.bytes)?;
+        // Once published the extension may claim it immediately. That external
+        // effect is intentionally never part of file compensation.
+        fs::remove_file(&self.staging)?;
+        Ok(())
+    }
+}
+
+fn write_vscode_enrollment_handoff(
+    options: &Options,
+    code: &str,
+) -> Result<PreparedVSCodeHandoff, Box<dyn Error>> {
+    if !client_transaction::is_active() {
+        return Err("client_transaction_scope_required".into());
+    }
     let directory = options
         .state_path
         .parent()
         .ok_or("HiMind Agent state directory is unavailable")?;
     fs::create_dir_all(directory)?;
     let path = directory.join(VSCODE_ENROLLMENT_HANDOFF_FILE);
-    let temporary = directory.join("vscode-enrollment-v2.tmp");
+    let staging = directory.join("vscode-enrollment-prepared.json");
     let handoff = VSCodeEnrollmentHandoff {
         port: options.local_port,
         code,
         expires_at: unix_now_seconds().saturating_add(VSCODE_ENROLLMENT_TTL_SECONDS),
     };
-    fs::write(&temporary, serde_json::to_vec(&handoff)?)?;
-    if path.exists() {
-        fs::remove_file(&path)?;
-    }
-    fs::rename(temporary, path)?;
-    Ok(())
+    let bytes = serde_json::to_vec(&handoff)?;
+    client_transaction::record(&staging, Some(&bytes))?;
+    crate::store::atomic_file::write_without_backup(&staging, &bytes)?;
+    #[cfg(test)]
+    crate::store::atomic_file::interruption_point("vscode_handoff_staged");
+    Ok(PreparedVSCodeHandoff {
+        path,
+        staging,
+        bytes,
+        code: code.to_string(),
+    })
 }
 
 fn create_vscode_enrollment(
@@ -3983,6 +4279,7 @@ fn create_vscode_enrollment(
         .collect();
     let now = unix_now_seconds();
     let pending = PendingVSCodeEnrollment {
+        ready: !client_transaction::is_active(),
         credential: VSCodeEnrollmentCredential {
             base_url: normalized_base_url(&credential.access.base_url)?,
             api_key: credential.api_key,
@@ -4015,6 +4312,9 @@ pub(crate) fn consume_vscode_enrollment(
     let mut enrollments = enrollments
         .lock()
         .map_err(|_| "VS Code 授权状态暂时不可用")?;
+    if enrollments.get(code).is_some_and(|pending| !pending.ready) {
+        return Err("VS Code 授权尚未提交，请稍后重试".into());
+    }
     let pending = enrollments
         .remove(code)
         .ok_or("VS Code 授权码无效或已使用")?;
@@ -4054,13 +4354,13 @@ fn import_cc_switch(
     ensure_openai_compatible(&credential, "CC Switch")?;
     let models = available_models(&credential)?;
     let preferred = preferred_model(&credential)?;
-    let existing = read_cc_switch_managed_settings(&path)?;
-    let settings =
-        build_cc_switch_provider_settings(&credential, &models, &preferred, existing.as_ref())?;
     let website = Url::parse(&credential.access.base_url)
         .map(|url| url.origin().ascii_serialization())
         .unwrap_or_default();
-    let backup = write_cc_switch_provider(&path, &settings, &website)?;
+    let backup = write_cc_switch_provider_with(&path, &website, |connection| {
+        let existing = read_cc_switch_settings_from(connection)?;
+        build_cc_switch_provider_settings(&credential, &models, &preferred, existing.as_ref())
+    })?;
     Ok(AIProviderImportResult {
         ok: true,
         target: "cc-switch".to_string(),
@@ -4185,7 +4485,7 @@ fn import_codex(
         None => {
             // 切回官方模型目录时清掉旧的 HiMind 目录，避免留下误导状态。
             if models_path.is_file() {
-                fs::remove_file(&models_path)?;
+                remove_client_file(&models_path)?;
             }
             None
         }
@@ -4618,7 +4918,7 @@ fn cancel_codex(
         backup_and_write(&config_file, updated.as_bytes())?;
     }
     if models_present {
-        fs::remove_file(&models_path)?;
+        remove_client_file(&models_path)?;
     }
     let removed = changed || models_present;
     Ok(AIProviderImportCancelResult {
@@ -4908,8 +5208,11 @@ fn managed_workbuddy_model_ids(root: &Value) -> Vec<String> {
 
 fn cancel_vscode(options: &Options) -> Result<AIProviderImportCancelResult, Box<dyn Error>> {
     let path = vscode_import_status_path(options);
+    let directory = path.parent().ok_or("vscode_status_directory_unavailable")?;
+    let staged = directory.join("vscode-enrollment-prepared.json");
+    let published = directory.join(VSCODE_ENROLLMENT_HANDOFF_FILE);
     let client_detected = locate_vscode_cli().is_some();
-    if !path.is_file() {
+    if !path.is_file() && !staged.is_file() && !published.is_file() {
         return Ok(AIProviderImportCancelResult {
             ok: true,
             target: "vscode".to_string(),
@@ -4921,14 +5224,46 @@ fn cancel_vscode(options: &Options) -> Result<AIProviderImportCancelResult, Box<
         });
     }
     let cli = locate_vscode_cli().ok_or("未检测到 VS Code，无法取消导入")?;
-    launch_vscode(&cli, "vscode://himind.himind-ai/disconnect")?;
+    client_transaction::record(&staged, None)?;
+    match fs::remove_file(&staged) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error.into()),
+    }
+    let binding_path = import_bindings_path(options);
+    client_transaction::after_commit("vscode", move || {
+        {
+            let _registry = crate::store::ai_registry::lock()?;
+            // Another committed registration supersedes this cancellation.
+            if bindings_store::read(&binding_path)?
+                .bindings
+                .clients
+                .contains_key("vscode")
+            {
+                return Err("vscode_cancellation_superseded".into());
+            }
+            VSCODE_ENROLLMENTS
+                .get_or_init(|| Mutex::new(HashMap::new()))
+                .lock()
+                .map_err(|_| "vscode_enrollment_unavailable")?
+                .retain(|_, pending| {
+                    pending.credential.import_status_path != path.to_string_lossy()
+                });
+            match fs::remove_file(&published) {
+                Ok(()) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(_) => return Err("vscode_handoff_remove_failed".into()),
+            }
+        }
+        launch_vscode(&cli, "vscode://himind.himind-ai/disconnect")
+    })?;
     Ok(AIProviderImportCancelResult {
         ok: true,
         target: "vscode".to_string(),
         status: "cancellation_opened".to_string(),
         changed: true,
         client_detected: true,
-        detail: "已通知 VS Code 扩展清除 HiMind 凭据".to_string(),
+        detail: "已发起 VS Code 凭据清除，客户端完成状态尚未验证".to_string(),
         backup_path: String::new(),
     })
 }
@@ -6643,7 +6978,7 @@ fn cancel_claude_desktop_in(
                     changed = true;
                 }
                 None if entry_path.is_file() => {
-                    fs::remove_file(&entry_path)?;
+                    remove_client_file(&entry_path)?;
                     changed = true;
                 }
                 None => {}
@@ -6687,7 +7022,7 @@ fn cancel_claude_desktop_in(
         }
         let entry_path = library_dir.join(format!("{id}.json"));
         if entry_path.is_file() {
-            fs::remove_file(&entry_path)?;
+            remove_client_file(&entry_path)?;
             changed = true;
         }
     } else {
@@ -8935,12 +9270,22 @@ fn open_cc_switch_database(path: &Path) -> Result<Connection, Box<dyn Error>> {
     Ok(connection)
 }
 
+#[cfg(test)]
 fn write_cc_switch_provider(
     path: &Path,
     settings: &str,
     website: &str,
 ) -> Result<PathBuf, Box<dyn Error>> {
-    let connection = open_cc_switch_database(path)?;
+    write_cc_switch_provider_with(path, website, |_| Ok(settings.to_string()))
+}
+
+fn write_cc_switch_provider_with(
+    path: &Path,
+    website: &str,
+    build: impl FnOnce(&Connection) -> Result<String, Box<dyn Error>>,
+) -> Result<PathBuf, Box<dyn Error>> {
+    let _registry = crate::store::ai_registry::lock()?;
+    let mut connection = open_cc_switch_database(path)?;
     let has_table: bool = connection.query_row(
         "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='providers')",
         [],
@@ -8950,7 +9295,9 @@ fn write_cc_switch_provider(
         return Err("CC Switch 数据库结构未就绪，请先打开一次 CC Switch".into());
     }
     let backup = backup_sqlite_database(&connection, path)?;
-    let transaction = connection.unchecked_transaction()?;
+    let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let before = client_sqlite::snapshot(&transaction)?;
+    let settings = build(&transaction)?;
     let was_current: bool = transaction.query_row(
         "SELECT EXISTS(SELECT 1 FROM providers WHERE app_type = 'codex' AND id LIKE 'himind-%' AND is_current = 1)",
         [],
@@ -8962,11 +9309,12 @@ fn write_cc_switch_provider(
         .query_row(
             "SELECT id FROM providers WHERE app_type = 'codex' AND id LIKE 'himind-%'
              ORDER BY CASE WHEN is_current = 1 THEN 0 ELSE 1 END,
-                      CASE WHEN id = ?1 THEN 0 ELSE 1 END LIMIT 1",
+                      CASE WHEN id = ?1 THEN 0 ELSE 1 END, id LIMIT 1",
             params![CC_SWITCH_PROVIDER_ID],
             |row| row.get(0),
         )
-        .unwrap_or_else(|_| CC_SWITCH_PROVIDER_ID.to_string());
+        .optional()?
+        .unwrap_or_else(|| CC_SWITCH_PROVIDER_ID.to_string());
     transaction.execute(
         "DELETE FROM provider_endpoints WHERE app_type = 'codex' AND provider_id IN (SELECT id FROM providers WHERE app_type = 'codex' AND id LIKE 'himind-%' AND id <> ?1)",
         params![target_id],
@@ -8991,12 +9339,20 @@ fn write_cc_switch_provider(
             was_current
         ],
     )?;
+    let after = client_sqlite::snapshot(&transaction)?;
+    client_transaction::record_sqlite(path, &before, &after)?;
     transaction.commit()?;
+    #[cfg(test)]
+    crate::store::atomic_file::interruption_point("client_sqlite_committed");
     Ok(backup)
 }
 
 fn read_cc_switch_managed_settings(path: &Path) -> Result<Option<Value>, Box<dyn Error>> {
     let connection = open_cc_switch_database(path)?;
+    read_cc_switch_settings_from(&connection)
+}
+
+fn read_cc_switch_settings_from(connection: &Connection) -> Result<Option<Value>, Box<dyn Error>> {
     let has_table: bool = connection.query_row(
         "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='providers')",
         [],
@@ -9007,11 +9363,11 @@ fn read_cc_switch_managed_settings(path: &Path) -> Result<Option<Value>, Box<dyn
     }
     let settings: Option<String> = connection
         .query_row(
-            "SELECT settings_config FROM providers WHERE app_type = 'codex' AND id LIKE 'himind-%' ORDER BY CASE WHEN id = 'himind-codex' THEN 0 ELSE 1 END LIMIT 1",
+            "SELECT settings_config FROM providers WHERE app_type = 'codex' AND id LIKE 'himind-%' ORDER BY CASE WHEN is_current = 1 THEN 0 ELSE 1 END, CASE WHEN id = 'himind-codex' THEN 0 ELSE 1 END, id LIMIT 1",
             [],
             |row| row.get(0),
         )
-        .ok();
+        .optional()?;
     match settings {
         Some(text) => Ok(Some(
             serde_json::from_str(&text).map_err(|_| "CC Switch 中的 HiMind 供应商配置无法解析")?,
@@ -9211,11 +9567,17 @@ fn migrate_workbuddy_sessions(
         return Ok(0);
     };
     let database_path = config_directory.join("workbuddy.db");
-    if !database_path.is_file() {
-        return Ok(0);
+    match fs::metadata(&database_path) {
+        Ok(metadata) if metadata.is_file() => {}
+        Ok(_) => return Err("client_workbuddy_database_not_file".into()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+        Err(_) => return Err("client_workbuddy_database_unavailable".into()),
     }
 
-    let mut connection = Connection::open(&database_path)?;
+    // Never create a replacement if the client removes its database after stat.
+    let mut connection =
+        Connection::open_with_flags(&database_path, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE)
+            .map_err(|_| "client_workbuddy_database_unavailable")?;
     let has_sessions_table: bool = connection.query_row(
         "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='sessions')",
         [],
@@ -9240,6 +9602,7 @@ fn migrate_workbuddy_sessions(
 
     backup_workbuddy_database(&connection, &database_path)?;
     let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let before = client_sqlite::snapshot_workbuddy(&transaction, &mappings)?;
     let mut migrated = 0usize;
     for (legacy, current) in mappings {
         migrated += transaction.execute(
@@ -9252,7 +9615,11 @@ fn migrate_workbuddy_sessions(
             ],
         )?;
     }
+    let after = client_sqlite::reread_workbuddy(&transaction, &before)?;
+    client_transaction::record_sqlite(&database_path, &before, &after)?;
     transaction.commit()?;
+    #[cfg(test)]
+    crate::store::atomic_file::interruption_point("workbuddy_sqlite_committed");
     Ok(migrated)
 }
 
@@ -9583,6 +9950,7 @@ fn cc_switch_managed_provider_count(path: &Path) -> Result<usize, Box<dyn Error>
 }
 
 fn cancel_cc_switch() -> Result<AIProviderImportCancelResult, Box<dyn Error>> {
+    let _registry = crate::store::ai_registry::lock()?;
     let path = cc_switch_database_path();
     let client_detected =
         cc_switch_protocol_registered() || running_cc_switch_executable().is_some();
@@ -9609,9 +9977,10 @@ fn cancel_cc_switch() -> Result<AIProviderImportCancelResult, Box<dyn Error>> {
             backup_path: String::new(),
         });
     }
-    let connection = open_cc_switch_database(&path)?;
+    let mut connection = open_cc_switch_database(&path)?;
     let backup = backup_sqlite_database(&connection, &path)?;
-    let transaction = connection.unchecked_transaction()?;
+    let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let before = client_sqlite::snapshot(&transaction)?;
     transaction.execute(
         "DELETE FROM provider_endpoints WHERE app_type = 'codex' AND provider_id IN (SELECT id FROM providers WHERE app_type = 'codex' AND name = 'HiMind' AND id LIKE 'himind-%')",
         [],
@@ -9620,7 +9989,11 @@ fn cancel_cc_switch() -> Result<AIProviderImportCancelResult, Box<dyn Error>> {
         "DELETE FROM providers WHERE app_type = 'codex' AND name = 'HiMind' AND id LIKE 'himind-%'",
         [],
     )?;
+    let after = client_sqlite::snapshot(&transaction)?;
+    client_transaction::record_sqlite(&path, &before, &after)?;
     transaction.commit()?;
+    #[cfg(test)]
+    crate::store::atomic_file::interruption_point("client_sqlite_committed");
     Ok(AIProviderImportCancelResult {
         ok: true,
         target: "cc-switch".to_string(),
@@ -9776,14 +10149,11 @@ fn ensure_vscode_chat_provider_allowlist(cli: &Path) -> Result<(), Box<dyn Error
             "product.json.himind-backup-{}.json",
             unix_now_millis()
         ));
-        fs::copy(&product_path, &backup)?;
-        let temporary = product_path.with_file_name("product.json.himind.tmp");
-        fs::write(&temporary, serde_json::to_vec_pretty(&product)?)?;
-        if let Err(error) =
-            fs::remove_file(&product_path).and_then(|_| fs::rename(&temporary, &product_path))
-        {
-            let _ = fs::remove_file(&temporary);
-            let _ = fs::copy(&backup, &product_path);
+        crate::store::atomic_file::write_without_backup(&backup, &original)?;
+        if let Err(error) = crate::store::atomic_file::write_without_backup(
+            &product_path,
+            &serde_json::to_vec_pretty(&product)?,
+        ) {
             return Err(format!(
                 "无法更新 VS Code product.json（备份位于 {}）：{error}",
                 backup.display()
@@ -10747,6 +11117,7 @@ mod tests {
         use crate::store::gateway_profiles::{GatewayModelRoute, GatewayProfile};
         use std::collections::BTreeMap;
         let mut profile = GatewayProfile {
+            revision: String::new(),
             id: "coding".to_string(),
             name: "编码入口".to_string(),
             entry_protocol: AIServiceProtocol::OpenaiResponses,
@@ -10820,6 +11191,7 @@ mod tests {
         .unwrap();
         let profile = crate::store::gateway_profiles::save(
             crate::store::gateway_profiles::GatewayProfileInput {
+                expected_revision: String::new(),
                 id: "coding".to_string(),
                 name: "编码入口".to_string(),
                 entry_protocol: "openai-responses".to_string(),
@@ -10860,6 +11232,7 @@ mod tests {
         super::save_import_bindings(&options, &bindings).unwrap();
 
         let mut disabled = crate::store::gateway_profiles::GatewayProfileInput {
+            expected_revision: String::new(),
             id: profile.id.clone(),
             name: profile.name.clone(),
             entry_protocol: "openai-responses".to_string(),
@@ -10895,6 +11268,7 @@ mod tests {
         .unwrap();
         let changed_profile = crate::store::gateway_profiles::save(
             crate::store::gateway_profiles::GatewayProfileInput {
+                expected_revision: profile.revision.clone(),
                 id: profile.id.clone(),
                 name: profile.name.clone(),
                 entry_protocol: "openai-responses".to_string(),
@@ -10912,6 +11286,7 @@ mod tests {
         .unwrap();
         assert_eq!(changed_profile.id, profile.id);
         let current = super::load_import_bindings(&options)
+            .unwrap()
             .clients
             .get("codex")
             .cloned()
@@ -11007,7 +11382,7 @@ mod tests {
         );
         super::save_import_bindings(&options, &bindings).unwrap();
 
-        let routes = super::gateway_bindings(&options);
+        let routes = super::gateway_bindings(&options).unwrap();
         assert_eq!(routes.len(), 2);
         assert!(routes.iter().all(|route| route.profile_id.is_empty()));
         assert!(routes
@@ -11033,6 +11408,7 @@ mod tests {
         use crate::store::gateway_profiles::{GatewayModelRoute, GatewayProfile};
 
         let profile = GatewayProfile {
+            revision: String::new(),
             id: "mixed".to_string(),
             name: "混合入口".to_string(),
             entry_protocol: AIServiceProtocol::OpenaiChat,
@@ -11145,6 +11521,7 @@ mod tests {
         }
         let profile = crate::store::gateway_profiles::save(
             crate::store::gateway_profiles::GatewayProfileInput {
+                expected_revision: String::new(),
                 id: "coding".to_string(),
                 name: "编码聚合".to_string(),
                 entry_protocol: "openai-responses".to_string(),
@@ -11239,7 +11616,7 @@ mod tests {
         );
         super::save_import_bindings(&options, &bindings).unwrap();
 
-        let routes = super::gateway_bindings(&options);
+        let routes = super::gateway_bindings(&options).unwrap();
         assert_eq!(routes.len(), 7);
         assert!(routes.iter().all(|route| route.profile_id == "coding"));
         let codex_routes = routes
@@ -12538,6 +12915,198 @@ command = "uvx.exe"
         assert!(consume_vscode_enrollment(&code).is_err());
     }
 
+    struct HandoffFixture {
+        root: std::path::PathBuf,
+        options: crate::Options,
+    }
+
+    impl HandoffFixture {
+        fn new() -> Self {
+            let root = std::env::temp_dir().join(format!(
+                "vscode-commit-{}-{}",
+                std::process::id(),
+                rand::random::<u64>()
+            ));
+            std::fs::create_dir_all(&root).unwrap();
+            let mut options = crate::Options::from_env();
+            options.state_path = root.join("state.json");
+            Self { root, options }
+        }
+
+        fn code(&self) -> String {
+            super::create_vscode_enrollment(
+                credential(&["fixture-model"]),
+                "fixture-model".into(),
+                vec!["fixture-model".into()],
+                super::vscode_import_status_path(&self.options)
+                    .to_string_lossy()
+                    .into_owned(),
+            )
+            .unwrap()
+        }
+
+        fn bind(&self) {
+            let mut bindings = super::load_import_bindings(&self.options).unwrap();
+            bindings.clients.insert(
+                "vscode".into(),
+                super::AIProviderImportBinding {
+                    service: "custom:vscode-fixture".into(),
+                    verification_status: super::CLIENT_LOAD_UNVERIFIED.into(),
+                    ..Default::default()
+                },
+            );
+            super::save_import_bindings(&self.options, &bindings).unwrap();
+        }
+
+        fn published(&self) -> std::path::PathBuf {
+            self.root.join(super::VSCODE_ENROLLMENT_HANDOFF_FILE)
+        }
+        fn staged(&self) -> std::path::PathBuf {
+            self.root.join("vscode-enrollment-prepared.json")
+        }
+        fn bindings(&self) -> std::path::PathBuf {
+            super::import_bindings_path(&self.options)
+        }
+    }
+
+    impl Drop for HandoffFixture {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.root);
+        }
+    }
+
+    #[test]
+    fn vscode_handoff_is_private_until_commit_and_launch_failure_keeps_prepared_state() {
+        let f = HandoffFixture::new();
+        let mut committed_code = String::new();
+        let result = super::client_transaction::run(&f.bindings(), || {
+            let code = f.code();
+            committed_code = code.clone();
+            assert!(super::consume_vscode_enrollment(&code).is_err());
+            let handoff = super::write_vscode_enrollment_handoff(&f.options, &code)?;
+            assert!(f.staged().is_file());
+            assert!(!f.published().exists());
+            f.bind();
+            super::client_transaction::after_commit("vscode", move || {
+                handoff.publish()?;
+                Err("private-cli-error-with-credential".into())
+            })
+        });
+        let message = result.unwrap_err().to_string();
+        assert!(message.contains("配置已提交") && message.contains("尚未验证"));
+        assert!(!message.contains("private-cli-error"));
+        assert!(f.published().is_file());
+        assert!(!f.staged().exists());
+        assert!(super::load_import_bindings(&f.options)
+            .unwrap()
+            .clients
+            .contains_key("vscode"));
+        assert!(super::consume_vscode_enrollment(&committed_code).is_ok());
+    }
+
+    #[test]
+    fn vscode_rollback_never_publishes_or_activates_the_pending_enrollment() {
+        let f = HandoffFixture::new();
+        std::fs::write(f.published(), b"previous-committed-handoff").unwrap();
+        let mut pending_code = String::new();
+        let result: Result<(), Box<dyn std::error::Error>> =
+            super::client_transaction::run(&f.bindings(), || {
+                let code = f.code();
+                pending_code = code.clone();
+                let handoff = super::write_vscode_enrollment_handoff(&f.options, &code)?;
+                super::client_transaction::after_commit("vscode", move || handoff.publish())?;
+                f.bind();
+                Err("fixture-rollback".into())
+            });
+        assert!(result.is_err());
+        assert_eq!(
+            std::fs::read(f.published()).unwrap(),
+            b"previous-committed-handoff"
+        );
+        assert!(!f.staged().exists());
+        assert!(super::consume_vscode_enrollment(&pending_code).is_err());
+        assert!(!super::load_import_bindings(&f.options)
+            .unwrap()
+            .clients
+            .contains_key("vscode"));
+    }
+
+    #[test]
+    fn vscode_handoff_crash_process_helper() {
+        let Ok(root) = std::env::var("HIMIND_VSCODE_COMMIT_ROOT") else {
+            return;
+        };
+        let mut f = HandoffFixture::new();
+        let disposable = f.root.clone();
+        f.root = root.into();
+        f.options.state_path = f.root.join("state.json");
+        std::fs::remove_dir_all(disposable).unwrap();
+        // The parent owns this directory even when this child exits normally.
+        let f = std::mem::ManuallyDrop::new(f);
+        super::client_transaction::run(&f.bindings(), || {
+            let code = f.code();
+            let handoff = super::write_vscode_enrollment_handoff(&f.options, &code)?;
+            f.bind();
+            let marker = f.root.join("external-launch");
+            super::client_transaction::after_commit("vscode", move || {
+                handoff.publish()?;
+                std::fs::write(marker, b"launched")?;
+                Ok(())
+            })
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn vscode_restart_boundaries_never_launch_uncommitted_authorization_and_allow_retry() {
+        for point in [
+            "vscode_handoff_staged",
+            "client_binding_written",
+            "client_before_commit",
+            "client_after_commit",
+        ] {
+            let f = HandoffFixture::new();
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "app::ai_provider_import::tests::vscode_handoff_crash_process_helper",
+                    "--test-threads=1",
+                ])
+                .env("HIMIND_VSCODE_COMMIT_ROOT", &f.root)
+                .env("HIMIND_AGENT_HOME", &f.root)
+                .env("HIMIND_CONFIG_INTERRUPT", point)
+                .stdout(std::process::Stdio::null())
+                .status()
+                .unwrap();
+            assert_eq!(status.code(), Some(86));
+            assert!(!f.published().exists());
+            assert!(!f.root.join("external-launch").exists());
+            let bindings = super::load_import_bindings(&f.options).unwrap();
+            assert_eq!(
+                bindings.clients.contains_key("vscode"),
+                point == "client_after_commit"
+            );
+            if point == "client_after_commit" {
+                let stale: serde_json::Value =
+                    serde_json::from_slice(&std::fs::read(f.staged()).unwrap()).unwrap();
+                // Codes live only in the old process, so restart cannot replay them.
+                assert!(super::consume_vscode_enrollment(stale["code"].as_str().unwrap()).is_err());
+            } else {
+                assert!(!f.staged().exists());
+            }
+            let code = super::client_transaction::run(&f.bindings(), || {
+                let code = f.code();
+                let handoff = super::write_vscode_enrollment_handoff(&f.options, &code)?;
+                f.bind();
+                super::client_transaction::after_commit("vscode", move || handoff.publish())?;
+                Ok(code)
+            })
+            .unwrap();
+            assert!(f.published().exists());
+            assert!(super::consume_vscode_enrollment(&code).is_ok());
+        }
+    }
+
     #[test]
     fn parses_vscode_extension_versions() {
         let output = "other.publisher@2.0.0\nhimind.himind-ai@0.1.8\n";
@@ -12653,6 +13222,39 @@ command = "uvx.exe"
             serde_json::json!([VSCODE_CHAT_PROVIDER_PROPOSAL])
         );
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn vscode_product_replace_failure_preserves_original_bytes_and_backup() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let f = HandoffFixture::new();
+        let product = f.root.join("resources/app/product.json");
+        let cli = f.root.join("bin/code.cmd");
+        std::fs::create_dir_all(product.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(cli.parent().unwrap()).unwrap();
+        let original = br#"{"quality":"stable","unrelated":{"keep":true}}"#;
+        std::fs::write(&product, original).unwrap();
+        let lease = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(1)
+            .open(&product)
+            .unwrap();
+        assert!(ensure_vscode_chat_provider_allowlist(&cli).is_err());
+        assert_eq!(std::fs::read(&product).unwrap(), original);
+        let backups = std::fs::read_dir(product.parent().unwrap())
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .filter(|path| {
+                path.file_name()
+                    .unwrap()
+                    .to_string_lossy()
+                    .starts_with("product.json.himind-backup-")
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(backups.len(), 1);
+        assert_eq!(std::fs::read(&backups[0]).unwrap(), original);
+        drop(lease);
     }
 
     #[test]
@@ -13945,6 +14547,7 @@ command = "uvx.exe"
         use crate::store::gateway_profiles::GatewayProfile;
 
         let profile = GatewayProfile {
+            revision: String::new(),
             id: "multi".to_string(),
             name: "多协议入口".to_string(),
             entry_protocol: AIServiceProtocol::OpenaiResponses,
@@ -13982,6 +14585,7 @@ command = "uvx.exe"
         use crate::store::gateway_profiles::GatewayProfile;
 
         let profile = GatewayProfile {
+            revision: String::new(),
             id: "chat-only".to_string(),
             name: "Chat 入口".to_string(),
             entry_protocol: AIServiceProtocol::OpenaiChat,

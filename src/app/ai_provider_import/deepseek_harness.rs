@@ -5,6 +5,73 @@ use crate::runtime::acp::deepseek_harness::{runtime_home, Installation, CREDENTI
 
 const SOURCE_SCHEMA: u32 = 1;
 
+/// The source is shared across profiles, while its compensation journal is
+/// beside the actual binding store. Persist that location before touching the
+/// source so launch does not have to guess an Options/state path after restart.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SourceOwner {
+    version: u32,
+    bindings_path: PathBuf,
+}
+
+fn owner_path(source: &Path) -> PathBuf {
+    source.with_extension("transaction-owner.json")
+}
+
+/// Must run under the registry lease, before taking any source/binding lock.
+fn recover_source_owner(source: &Path) -> Result<Option<SourceOwner>, Box<dyn Error>> {
+    let Some(bytes) = read_optional(&owner_path(source))? else {
+        // Legacy sources have no journal created by the new write paths.
+        return Ok(None);
+    };
+    let owner: SourceOwner = serde_json::from_slice(&bytes)
+        .map_err(|_| "harness_source_owner_invalid: 模型来源归属记录无效，已停止读取和变更")?;
+    if owner.version != 1 || !owner.bindings_path.is_absolute() {
+        return Err("harness_source_owner_invalid: 模型来源归属记录无效，已停止读取和变更".into());
+    }
+    client_transaction::recover(&owner.bindings_path)?;
+    Ok(Some(owner))
+}
+
+fn check_source_owner(
+    source: &Path,
+    bindings: &Path,
+    owner: Option<&SourceOwner>,
+) -> Result<PathBuf, Box<dyn Error>> {
+    let bindings = std::path::absolute(bindings)?;
+    if owner.is_some_and(|owner| owner.bindings_path != bindings)
+        && read_optional(source)?.is_some()
+    {
+        return Err(
+            "harness_source_owner_conflict: 模型来源属于另一份注册记录，请从原配置中处理后重试"
+                .into(),
+        );
+    }
+    Ok(bindings)
+}
+
+fn ensure_source_owner(source: &Path, bindings: &Path) -> Result<(), Box<dyn Error>> {
+    let owner = recover_source_owner(source)?;
+    let bindings = check_source_owner(source, bindings, owner.as_ref())?;
+    if owner.is_some_and(|owner| owner.bindings_path == bindings) {
+        return Ok(());
+    }
+    if let Some(parent) = source.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    // This pointer is intentionally outside the compensation set: rollback and
+    // cancellation must leave enough information for the next direct reader.
+    crate::store::atomic_file::write_without_backup(
+        &owner_path(source),
+        &serde_json::to_vec(&SourceOwner {
+            version: 1,
+            bindings_path: bindings,
+        })?,
+    )?;
+    Ok(())
+}
+
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RegisteredSource {
@@ -30,6 +97,8 @@ fn read_source() -> Result<Option<RegisteredSource>, Box<dyn Error>> {
 }
 
 fn read_source_at(path: &Path) -> Result<Option<RegisteredSource>, Box<dyn Error>> {
+    let _registry = crate::store::ai_registry::lock()?;
+    recover_source_owner(path)?;
     let bytes = match fs::read(path) {
         Ok(bytes) => bytes,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -172,18 +241,12 @@ fn checked_revision(
     Ok(())
 }
 
-fn parse_bindings(bytes: Option<&[u8]>) -> Result<AIProviderImportBindings, Box<dyn Error>> {
-    match bytes {
-        Some(bytes) => Ok(serde_json::from_slice(bytes)?),
-        None => Ok(Default::default()),
-    }
-}
-
 pub(super) fn plan_registration(
     options: &Options,
     action: &str,
     service: &str,
 ) -> Result<AIProviderImportPlan, Box<dyn Error>> {
+    let _registry = crate::store::ai_registry::lock()?;
     let service = match (action, service.trim()) {
         ("import", "") => "managed",
         ("import", service) => service,
@@ -192,17 +255,28 @@ pub(super) fn plan_registration(
     };
     let source_path = config_path();
     let bindings_path = import_bindings_path(options);
+    let owner = recover_source_owner(&source_path)?;
+    check_source_owner(&source_path, &bindings_path, owner.as_ref())?;
+    client_transaction::recover(&bindings_path)?;
+    let _source_lock = crate::store::atomic_file::lock(&source_path)?;
+    let binding_store = bindings_store::lock(&bindings_path)?;
+    let snapshot = binding_store.read()?;
     let source = read_optional(&source_path)?;
     let bindings = read_optional(&bindings_path)?;
-    let current_service = parse_bindings(bindings.as_deref())?
+    let current_service = snapshot
+        .bindings
         .clients
-        .remove(TARGET)
-        .map(|binding| binding.service);
+        .get(TARGET)
+        .map(|binding| binding.service.clone());
     let mut will_write = Vec::new();
     let mut will_backup = Vec::new();
     for (path, present, touched) in [
         (source_path, source.is_some(), source.is_some()),
-        (bindings_path, bindings.is_some(), current_service.is_some()),
+        (
+            bindings_path.clone(),
+            bindings.is_some(),
+            current_service.is_some(),
+        ),
     ] {
         if action == "import" || touched {
             let path = path.to_string_lossy().into_owned();
@@ -280,180 +354,105 @@ fn import_registered_with_revision(
     expected_revision: Option<&str>,
     persist_bindings: impl FnOnce(&Path, &[u8]) -> Result<(), Box<dyn Error>>,
 ) -> Result<AIProviderImportResult, Box<dyn Error>> {
-    if Installation::discover().is_err() {
-        return Err("请先安装官方 DeepSeek Harness".into());
-    }
-    let service = request.service_source();
-    let path = config_path();
-    let bindings_path = import_bindings_path(options);
-    if expected_revision.is_some() {
+    client_transaction::run(&import_bindings_path(options), || {
+        let _registry = crate::store::ai_registry::lock()?;
+        if Installation::discover().is_err() {
+            return Err("请先安装官方 DeepSeek Harness".into());
+        }
+        let service = request.service_source();
+        let path = config_path();
+        let bindings_path = import_bindings_path(options);
+        let owner = recover_source_owner(&path)?;
+        check_source_owner(&path, &bindings_path, owner.as_ref())?;
+        bindings_store::read(&bindings_path)?;
+        if expected_revision.is_some() {
+            checked_revision(
+                expected_revision,
+                "import",
+                service,
+                read_optional(&path)?.as_deref(),
+                read_optional(&bindings_path)?.as_deref(),
+            )?;
+        }
+        let credential = resolve_credential(options, user, "deepseek-harness-import", service)?;
+        let source = build_source(&credential)?;
+        let bytes = serde_json::to_vec_pretty(&source)?;
+        let service_revision = resolve_service_revision(options, user, service);
+        ensure_source_owner(&path, &bindings_path)?;
+        let _source_lock = crate::store::atomic_file::lock(&path)?;
+        let binding_store = bindings_store::lock(&bindings_path)?;
+        let snapshot = binding_store.read()?;
+        let previous_source = read_optional(&path)?;
+        let previous_bindings = read_optional(&bindings_path)?;
         checked_revision(
             expected_revision,
             "import",
             service,
-            read_optional(&path)?.as_deref(),
-            read_optional(&bindings_path)?.as_deref(),
+            previous_source.as_deref(),
+            previous_bindings.as_deref(),
         )?;
-    }
-    let credential = resolve_credential(options, user, "deepseek-harness-import", service)?;
-    let source = build_source(&credential)?;
-    let bytes = serde_json::to_vec_pretty(&source)?;
-    let service_revision = resolve_service_revision(options, user, service);
-    let _source_lock = crate::store::atomic_file::lock(&path)?;
-    let _bindings_lock = crate::store::atomic_file::lock(&bindings_path)?;
-    let previous_source = read_optional(&path)?;
-    let previous_bindings = read_optional(&bindings_path)?;
-    checked_revision(
-        expected_revision,
-        "import",
-        service,
-        previous_source.as_deref(),
-        previous_bindings.as_deref(),
-    )?;
-    // Unreadable bookkeeping cannot silently become an empty set of clients.
-    let mut bindings = parse_bindings(previous_bindings.as_deref())?;
-    if previous_source.is_some()
-        && bindings
-            .clients
-            .get(TARGET)
-            .map(|binding| binding.service.as_str())
-            != Some(service)
-        && !request.replace
-    {
-        return Err("DeepSeek Harness 已注册其他模型服务，请确认切换来源后重试".into());
-    }
-    if read_optional(&path)? != previous_source {
-        return Err("模型来源已被其他操作修改，请重新核对".into());
-    }
-    let backup = backup_and_write(&path, &bytes)?;
-    let mut written_bindings = None;
-    let outcome: Result<(), Box<dyn Error>> = (|| {
-        if read_optional(&path)?.as_deref() != Some(bytes.as_slice()) {
-            return Err("模型来源已被其他操作修改，请重新核对".into());
-        }
-        let mut binding = AIProviderImportBinding {
-            service: service.into(),
-            updated_at: now_rfc3339(),
-            verification_status: FILE_VERIFIED.into(),
-            service_revision,
-            ..Default::default()
-        };
-        record_applied_fields(options, TARGET, &mut binding);
-        let desired = desired_state_for_binding(options, TARGET, &binding);
-        mark_binding_applied(&mut binding, &desired);
-        let desired = desired_state_for_binding(options, TARGET, &binding);
-        apply_desired_state(&mut binding, &desired);
-        bindings.clients.insert(TARGET.into(), binding);
-        let binding_bytes = serde_json::to_vec_pretty(&bindings)?;
-        if read_optional(&bindings_path)? != previous_bindings
-            || read_optional(&path)?.as_deref() != Some(bytes.as_slice())
+        // Unreadable bookkeeping cannot silently become an empty set of clients.
+        let mut bindings = snapshot.bindings;
+        if previous_source.is_some()
+            && bindings
+                .clients
+                .get(TARGET)
+                .map(|binding| binding.service.as_str())
+                != Some(service)
+            && !request.replace
         {
-            return Err("模型来源或注册绑定已被其他操作修改，请重新核对".into());
+            return Err("DeepSeek Harness 已注册其他模型服务，请确认切换来源后重试".into());
         }
-        written_bindings = Some(binding_bytes.clone());
-        persist_bindings(&bindings_path, &binding_bytes)?;
-        if read_optional(&path)?.as_deref() != Some(bytes.as_slice()) {
+        if read_optional(&path)? != previous_source {
             return Err("模型来源已被其他操作修改，请重新核对".into());
         }
-        Ok(())
-    })();
-    if let Err(error) = outcome {
-        let source_rollback = restore_if_unchanged(&path, &bytes, previous_source.as_deref());
-        let binding_rollback = match written_bindings.as_deref() {
-            Some(written) => {
-                restore_if_unchanged(&bindings_path, written, previous_bindings.as_deref())
+        let backup = backup_and_write(&path, &bytes)?;
+        let mut written_bindings = None;
+        let outcome: Result<(), Box<dyn Error>> = (|| {
+            if read_optional(&path)?.as_deref() != Some(bytes.as_slice()) {
+                return Err("模型来源已被其他操作修改，请重新核对".into());
             }
-            None => Ok(()),
-        };
-        return Err(match (source_rollback, binding_rollback) {
-            (Ok(()), Ok(())) => format!("模型来源登记失败，原配置与绑定已保留：{error}"),
-            (source, binding) => format!(
-                "模型来源登记失败：{error}；恢复来源：{}；恢复绑定：{}",
-                source
-                    .err()
-                    .map(|error| error.to_string())
-                    .unwrap_or_else(|| "已恢复".into()),
-                binding
-                    .err()
-                    .map(|error| error.to_string())
-                    .unwrap_or_else(|| "已恢复".into()),
-            ),
-        }
-        .into());
-    }
-    Ok(AIProviderImportResult {
-        ok: true,
-        target: TARGET.into(),
-        status: "imported".into(),
-        model_count: source.models.len(),
-        model: source.default_model,
-        config_path: path.to_string_lossy().into_owned(),
-        backup_path: backup
-            .map(|path| path.to_string_lossy().into_owned())
-            .unwrap_or_default(),
-        client_detected: true,
-        sync_status: if previous_source.as_deref() == Some(bytes.as_slice()) {
-            "file_unchanged"
-        } else {
-            "file_written"
-        }
-        .into(),
-        verification_status: FILE_VERIFIED.into(),
-    })
-}
-
-pub(crate) fn cancel_registration(
-    options: &Options,
-    expected_revision: Option<&str>,
-) -> Result<AIProviderImportCancelResult, Box<dyn Error>> {
-    let source_path = config_path();
-    let bindings_path = import_bindings_path(options);
-    let _source_lock = crate::store::atomic_file::lock(&source_path)?;
-    let _bindings_lock = crate::store::atomic_file::lock(&bindings_path)?;
-    let previous_source = read_optional(&source_path)?;
-    let previous_bindings = read_optional(&bindings_path)?;
-    checked_revision(
-        expected_revision,
-        "remove",
-        "",
-        previous_source.as_deref(),
-        previous_bindings.as_deref(),
-    )?;
-    let mut bindings = parse_bindings(previous_bindings.as_deref())?;
-    let binding_update = bindings
-        .clients
-        .remove(TARGET)
-        .map(|_| serde_json::to_vec_pretty(&bindings))
-        .transpose()?;
-    let mut backup_path = String::new();
-    if let Some(source) = previous_source.as_deref() {
-        let backup = crate::store::atomic_file::backup_path(&source_path);
-        crate::store::atomic_file::write_without_backup(&backup, source)?;
-        if read_optional(&source_path)? != previous_source {
-            return Err("模型来源已被其他操作修改，请重新预览。".into());
-        }
-        fs::remove_file(&source_path)?;
-        backup_path = backup.to_string_lossy().into_owned();
-    }
-    if let Some(bytes) = binding_update.as_deref() {
-        let update = (|| -> Result<(), Box<dyn Error>> {
+            let mut binding = AIProviderImportBinding {
+                service: service.into(),
+                updated_at: now_rfc3339(),
+                verification_status: FILE_VERIFIED.into(),
+                service_revision,
+                ..Default::default()
+            };
+            record_applied_fields(options, TARGET, &mut binding);
+            let desired = desired_state_for_binding(options, TARGET, &binding);
+            mark_binding_applied(&mut binding, &desired);
+            let desired = desired_state_for_binding(options, TARGET, &binding);
+            apply_desired_state(&mut binding, &desired);
+            bindings.clients.insert(TARGET.into(), binding);
+            let binding_bytes = serde_json::to_vec_pretty(&bindings)?;
             if read_optional(&bindings_path)? != previous_bindings
-                || read_optional(&source_path)?.is_some()
+                || read_optional(&path)?.as_deref() != Some(bytes.as_slice())
             {
-                return Err("模型来源或登记簿记已变化，请重新预览。".into());
+                return Err("模型来源或注册绑定已被其他操作修改，请重新核对".into());
             }
-            crate::store::atomic_file::atomic_write(&bindings_path, bytes)?;
+            written_bindings = Some(binding_bytes.clone());
+            client_transaction::record(&bindings_path, Some(&binding_bytes))?;
+            persist_bindings(&bindings_path, &binding_bytes)?;
+            #[cfg(test)]
+            crate::store::atomic_file::interruption_point("harness_binding_written");
+            if read_optional(&path)?.as_deref() != Some(bytes.as_slice()) {
+                return Err("模型来源已被其他操作修改，请重新核对".into());
+            }
             Ok(())
         })();
-        if let Err(error) = update {
-            let source_rollback =
-                restore_snapshot_if_unchanged(&source_path, None, previous_source.as_deref());
-            let binding_rollback =
-                restore_if_unchanged(&bindings_path, bytes, previous_bindings.as_deref());
+        if let Err(error) = outcome {
+            let source_rollback = restore_if_unchanged(&path, &bytes, previous_source.as_deref());
+            let binding_rollback = match written_bindings.as_deref() {
+                Some(written) => {
+                    restore_if_unchanged(&bindings_path, written, previous_bindings.as_deref())
+                }
+                None => Ok(()),
+            };
             return Err(match (source_rollback, binding_rollback) {
-                (Ok(()), Ok(())) => error,
+                (Ok(()), Ok(())) => format!("模型来源登记失败，原配置与绑定已保留：{error}"),
                 (source, binding) => format!(
-                    "模型来源移除失败：{error}。来源恢复：{}。登记簿记恢复：{}。",
+                    "模型来源登记失败：{error}；恢复来源：{}；恢复绑定：{}",
                     source
                         .err()
                         .map(|error| error.to_string())
@@ -462,19 +461,114 @@ pub(crate) fn cancel_registration(
                         .err()
                         .map(|error| error.to_string())
                         .unwrap_or_else(|| "已恢复".into()),
-                )
-                .into(),
-            });
+                ),
+            }
+            .into());
         }
-    }
-    Ok(AIProviderImportCancelResult {
-        ok: true,
-        target: TARGET.into(),
-        status: "not_imported".into(),
-        changed: previous_source.is_some() || binding_update.is_some(),
-        client_detected: Installation::discover().is_ok(),
-        detail: registration_detail("remove").into(),
-        backup_path,
+        Ok(AIProviderImportResult {
+            ok: true,
+            target: TARGET.into(),
+            status: "imported".into(),
+            model_count: source.models.len(),
+            model: source.default_model,
+            config_path: path.to_string_lossy().into_owned(),
+            backup_path: backup
+                .map(|path| path.to_string_lossy().into_owned())
+                .unwrap_or_default(),
+            client_detected: true,
+            sync_status: if previous_source.as_deref() == Some(bytes.as_slice()) {
+                "file_unchanged"
+            } else {
+                "file_written"
+            }
+            .into(),
+            verification_status: FILE_VERIFIED.into(),
+        })
+    })
+}
+
+pub(crate) fn cancel_registration(
+    options: &Options,
+    expected_revision: Option<&str>,
+) -> Result<AIProviderImportCancelResult, Box<dyn Error>> {
+    client_transaction::run(&import_bindings_path(options), || {
+        let _registry = crate::store::ai_registry::lock()?;
+        let source_path = config_path();
+        let bindings_path = import_bindings_path(options);
+        ensure_source_owner(&source_path, &bindings_path)?;
+        client_transaction::recover(&bindings_path)?;
+        let _source_lock = crate::store::atomic_file::lock(&source_path)?;
+        let binding_store = bindings_store::lock(&bindings_path)?;
+        let snapshot = binding_store.read()?;
+        let previous_source = read_optional(&source_path)?;
+        let previous_bindings = read_optional(&bindings_path)?;
+        checked_revision(
+            expected_revision,
+            "remove",
+            "",
+            previous_source.as_deref(),
+            previous_bindings.as_deref(),
+        )?;
+        let mut bindings = snapshot.bindings;
+        let binding_update = bindings
+            .clients
+            .remove(TARGET)
+            .map(|_| serde_json::to_vec_pretty(&bindings))
+            .transpose()?;
+        let mut backup_path = String::new();
+        if let Some(source) = previous_source.as_deref() {
+            let backup = crate::store::atomic_file::backup_path(&source_path);
+            crate::store::atomic_file::write_without_backup(&backup, source)?;
+            if read_optional(&source_path)? != previous_source {
+                return Err("模型来源已被其他操作修改，请重新预览。".into());
+            }
+            remove_client_file(&source_path)?;
+            backup_path = backup.to_string_lossy().into_owned();
+        }
+        if let Some(bytes) = binding_update.as_deref() {
+            let update = (|| -> Result<(), Box<dyn Error>> {
+                if read_optional(&bindings_path)? != previous_bindings
+                    || read_optional(&source_path)?.is_some()
+                {
+                    return Err("模型来源或登记簿记已变化，请重新预览。".into());
+                }
+                client_transaction::record(&bindings_path, Some(bytes))?;
+                crate::store::atomic_file::atomic_write(&bindings_path, bytes)?;
+                #[cfg(test)]
+                crate::store::atomic_file::interruption_point("harness_binding_written");
+                Ok(())
+            })();
+            if let Err(error) = update {
+                let source_rollback =
+                    restore_snapshot_if_unchanged(&source_path, None, previous_source.as_deref());
+                let binding_rollback =
+                    restore_if_unchanged(&bindings_path, bytes, previous_bindings.as_deref());
+                return Err(match (source_rollback, binding_rollback) {
+                    (Ok(()), Ok(())) => error,
+                    (source, binding) => format!(
+                        "模型来源移除失败：{error}。来源恢复：{}。登记簿记恢复：{}。",
+                        source
+                            .err()
+                            .map(|error| error.to_string())
+                            .unwrap_or_else(|| "已恢复".into()),
+                        binding
+                            .err()
+                            .map(|error| error.to_string())
+                            .unwrap_or_else(|| "已恢复".into()),
+                    )
+                    .into(),
+                });
+            }
+        }
+        Ok(AIProviderImportCancelResult {
+            ok: true,
+            target: TARGET.into(),
+            status: "not_imported".into(),
+            changed: previous_source.is_some() || binding_update.is_some(),
+            client_detected: Installation::discover().is_ok(),
+            detail: registration_detail("remove").into(),
+            backup_path,
+        })
     })
 }
 
@@ -532,50 +626,23 @@ impl AIClientAdapter for DeepSeekHarnessAdapter {
         user: &str,
         service: &str,
     ) -> Result<AIProviderImportResult, Box<dyn Error>> {
-        if Installation::discover().is_err() {
-            return Err("请先安装官方 DeepSeek Harness".into());
-        }
-        let credential = resolve_credential(options, user, "deepseek-harness-import", service)?;
-        let source = build_source(&credential)?;
-        let path = config_path();
-        let _lock = crate::store::atomic_file::lock(&path)?;
-        let backup = backup_and_write(&path, &serde_json::to_vec_pretty(&source)?)?;
-        Ok(AIProviderImportResult {
-            ok: true,
-            target: TARGET.into(),
-            status: "imported".into(),
-            model_count: source.models.len(),
-            model: source.default_model,
-            config_path: path.to_string_lossy().into_owned(),
-            backup_path: backup
-                .map(|path| path.to_string_lossy().into_owned())
-                .unwrap_or_default(),
-            client_detected: true,
-            ..Default::default()
-        })
+        import_registered(
+            options,
+            user,
+            &AIProviderImportRequest {
+                target: TARGET.into(),
+                service: service.into(),
+                replace: false,
+            },
+        )
     }
 
     fn cancel(
         &self,
-        _options: &Options,
+        options: &Options,
         _restore: Option<&Value>,
     ) -> Result<AIProviderImportCancelResult, Box<dyn Error>> {
-        let path = config_path();
-        let _lock = crate::store::atomic_file::lock(&path)?;
-        let changed = match fs::remove_file(&path) {
-            Ok(()) => true,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
-            Err(error) => return Err(error.into()),
-        };
-        Ok(AIProviderImportCancelResult {
-            ok: true,
-            target: TARGET.into(),
-            status: "not_imported".into(),
-            changed,
-            client_detected: Installation::discover().is_ok(),
-            detail: "已撤销 HiMind 对话模型来源；官方客户端设置和历史保留。".into(),
-            backup_path: String::new(),
-        })
+        cancel_registration(options, None)
     }
 
     fn managed_fields(&self, options: &Options) -> Option<ManagedFields> {
@@ -618,6 +685,10 @@ mod tests {
                 std::process::id(),
                 rand::random::<u64>()
             ));
+            Self::at(root)
+        }
+
+        fn at(root: PathBuf) -> Self {
             fs::create_dir_all(&root).unwrap();
             let mut previous = Vec::new();
             for (key, path) in [
@@ -690,6 +761,26 @@ mod tests {
             )
         }
 
+        fn journal(&self) -> PathBuf {
+            import_bindings_path(&self.options).with_extension("transaction.json")
+        }
+
+        fn crash(&self, mode: &str, point: &str) {
+            let status = std::process::Command::new(env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "app::ai_provider_import::deepseek_harness::tests::harness_crash_process_helper",
+                    "--test-threads=1",
+                ])
+                .env("HIMIND_HARNESS_COMMIT_ROOT", &self.root)
+                .env("HIMIND_HARNESS_COMMIT_MODE", mode)
+                .env("HIMIND_CONFIG_INTERRUPT", point)
+                .stdout(std::process::Stdio::null())
+                .status()
+                .unwrap();
+            assert_eq!(status.code(), Some(86), "{mode}: {point}");
+        }
+
         fn assert_native_unchanged(&self) {
             assert_eq!(
                 fs::read(self.root.join("native/.dsh/settings.json")).unwrap(),
@@ -710,6 +801,222 @@ mod tests {
             }
             let _ = fs::remove_dir_all(&self.root);
         }
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn harness_crash_process_helper() {
+        let Ok(root) = env::var("HIMIND_HARNESS_COMMIT_ROOT") else {
+            return;
+        };
+        let fixture = std::mem::ManuallyDrop::new(RegistrationFixture::at(root.into()));
+        match env::var("HIMIND_HARNESS_COMMIT_MODE").as_deref() {
+            Ok("read") => {
+                launch_source().unwrap();
+            }
+            Ok("cancel") => {
+                cancel_registration(&fixture.options, None).unwrap();
+            }
+            _ => {
+                fixture.register("custom:next", "next-model");
+            }
+        }
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn direct_launch_recovers_exact_custom_binding_owner_after_every_write_boundary() {
+        for mode in ["import", "cancel"] {
+            for point in [
+                "client_intent_saved",
+                "client_file_written",
+                "harness_binding_written",
+                "client_before_commit",
+            ] {
+                let fixture = RegistrationFixture::new();
+                fixture.register("custom:old", "old-model");
+                let original = fixture.snapshot();
+                fixture.crash(mode, point);
+                assert!(fixture.journal().exists());
+                // No binding read (or Options inference) precedes this launch.
+                let source = launch_source().unwrap().unwrap();
+                assert_eq!(source.default_model, "old-model");
+                assert_eq!(source.token, "synthetic-harness-registration-secret");
+                assert_eq!(fixture.snapshot(), original);
+                assert!(!fixture.journal().exists());
+                let owner: SourceOwner =
+                    serde_json::from_slice(&fs::read(owner_path(&config_path())).unwrap()).unwrap();
+                assert_eq!(owner.bindings_path, import_bindings_path(&fixture.options));
+                fixture.assert_native_unchanged();
+            }
+        }
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn direct_launch_recovery_can_restart_and_initial_failure_keeps_owner_without_source() {
+        let fixture = RegistrationFixture::new();
+        fixture.register("custom:old", "old-model");
+        let original = fixture.snapshot();
+        fixture.crash("import", "harness_binding_written");
+        fixture.crash("read", "client_recovery_file_restored");
+        assert!(fixture.journal().is_file());
+        assert_eq!(launch_source().unwrap().unwrap().default_model, "old-model");
+        assert_eq!(fixture.snapshot(), original);
+        assert!(!fixture.journal().exists());
+        cancel_registration(&fixture.options, None).unwrap();
+        let previous_bindings = fs::read(import_bindings_path(&fixture.options)).unwrap();
+        fixture.crash("import", "client_file_written");
+        assert!(launch_source().unwrap().is_none());
+        assert!(owner_path(&config_path()).is_file());
+        assert!(!config_path().exists());
+        assert_eq!(
+            fs::read(import_bindings_path(&fixture.options)).unwrap(),
+            previous_bindings
+        );
+        assert!(!fixture.journal().exists());
+        drop(fixture);
+        let initial = RegistrationFixture::new();
+        assert!(!owner_path(&config_path()).exists());
+        initial.crash("import", "client_file_written");
+        assert!(launch_source().unwrap().is_none());
+        assert!(owner_path(&config_path()).is_file());
+        assert!(!config_path().exists());
+        assert!(!import_bindings_path(&initial.options).exists());
+        assert!(!initial.journal().exists());
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn source_owner_blocks_cross_profile_takeover_and_recovers_old_owner_first() {
+        let fixture = RegistrationFixture::new();
+        fixture.register("custom:old", "old-model");
+        let original = fixture.snapshot();
+        let owner_bytes = fs::read(owner_path(&config_path())).unwrap();
+        fixture.crash("cancel", "harness_binding_written");
+        assert!(!config_path().exists());
+        let mut other = fixture.options.clone();
+        other.state_path = fixture.root.join("another-profile/state.json");
+        let _override =
+            set_gateway_override("custom:next", RegistrationFixture::credential("next-model"));
+        let plan = plan_registration(&other, "import", "custom:next");
+        assert!(plan
+            .unwrap_err()
+            .to_string()
+            .contains("harness_source_owner_conflict"));
+        assert_eq!(fixture.snapshot(), original);
+        assert!(!fixture.journal().exists());
+        assert!(
+            import_registered(&other, "", &RegistrationFixture::request("custom:next"))
+                .unwrap_err()
+                .to_string()
+                .contains("harness_source_owner_conflict")
+        );
+        assert!(cancel_registration(&other, None)
+            .unwrap_err()
+            .to_string()
+            .contains("harness_source_owner_conflict"));
+        assert_eq!(fs::read(owner_path(&config_path())).unwrap(), owner_bytes);
+        assert!(!import_bindings_path(&other).exists());
+        cancel_registration(&fixture.options, None).unwrap();
+        import_registered(&other, "", &RegistrationFixture::request("custom:next")).unwrap();
+        assert_eq!(
+            launch_source().unwrap().unwrap().default_model,
+            "next-model"
+        );
+        let owner: SourceOwner =
+            serde_json::from_slice(&fs::read(owner_path(&config_path())).unwrap()).unwrap();
+        assert_eq!(owner.bindings_path, import_bindings_path(&other));
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn invalid_source_owner_refuses_launch_preview_and_mutation_without_overwriting() {
+        let fixture = RegistrationFixture::new();
+        fixture.register("custom:old", "old-model");
+        let original = fixture.snapshot();
+        let _override =
+            set_gateway_override("custom:next", RegistrationFixture::credential("next-model"));
+        for bytes in [
+            b"{broken-private-value".to_vec(),
+            serde_json::to_vec(&json!({"version":2,"bindings_path":import_bindings_path(&fixture.options)})).unwrap(),
+            br#"{"version":1,"bindings_path":"relative.json"}"#.to_vec(),
+            serde_json::to_vec(&json!({"version":1,"bindings_path":import_bindings_path(&fixture.options),"unknown":true})).unwrap(),
+        ] {
+            fs::write(owner_path(&config_path()), &bytes).unwrap();
+            assert!(launch_source().is_err());
+            assert!(plan_registration(&fixture.options, "remove", "").is_err());
+            assert!(cancel_registration(&fixture.options, None).is_err());
+            let error = import_registered(&fixture.options, "", &RegistrationFixture::request("custom:next")).unwrap_err().to_string();
+            assert!(error.contains("harness_source_owner_invalid"));
+            assert!(!error.contains("private-value"));
+            assert_eq!(fixture.snapshot(), original);
+            assert_eq!(fs::read(owner_path(&config_path())).unwrap(), bytes);
+        }
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn direct_launch_preserves_external_source_edit_and_retains_recovery_journal() {
+        let fixture = RegistrationFixture::new();
+        fixture.register("custom:old", "old-model");
+        fixture.crash("import", "harness_binding_written");
+        let bindings = fs::read(import_bindings_path(&fixture.options)).unwrap();
+        let external = serde_json::to_vec(
+            &build_source(&RegistrationFixture::credential("external-model")).unwrap(),
+        )
+        .unwrap();
+        fs::write(config_path(), &external).unwrap();
+        assert!(launch_source().is_err());
+        assert_eq!(fs::read(config_path()).unwrap(), external);
+        assert_eq!(
+            fs::read(import_bindings_path(&fixture.options)).unwrap(),
+            bindings
+        );
+        assert!(fixture.journal().exists());
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn legacy_source_reads_and_adapter_mutations_use_registered_owner_and_bookkeeping() {
+        let fixture = RegistrationFixture::new();
+        fs::create_dir_all(config_path().parent().unwrap()).unwrap();
+        fs::write(
+            config_path(),
+            serde_json::to_vec(
+                &build_source(&RegistrationFixture::credential("old-model")).unwrap(),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(launch_source().unwrap().unwrap().default_model, "old-model");
+        assert!(!owner_path(&config_path()).exists());
+        let _override =
+            set_gateway_override("custom:old", RegistrationFixture::credential("old-model"));
+        import_registered(
+            &fixture.options,
+            "",
+            &RegistrationFixture::request("custom:old"),
+        )
+        .unwrap();
+        DeepSeekHarnessAdapter
+            .import(&fixture.options, "", "custom:old")
+            .unwrap();
+        assert_eq!(
+            load_import_bindings(&fixture.options).unwrap().clients[TARGET].service,
+            "custom:old"
+        );
+        assert!(owner_path(&config_path()).is_file());
+        DeepSeekHarnessAdapter
+            .cancel(&fixture.options, None)
+            .unwrap();
+        assert!(launch_source().unwrap().is_none());
+        assert!(!load_import_bindings(&fixture.options)
+            .unwrap()
+            .clients
+            .contains_key(TARGET));
+        assert!(owner_path(&config_path()).is_file());
+        fixture.assert_native_unchanged();
     }
 
     #[test]
@@ -744,6 +1051,7 @@ mod tests {
         assert!(!config_path().exists());
         assert!(crate::store::atomic_file::backup_path(&config_path()).is_file());
         assert!(!load_import_bindings(&fixture.options)
+            .unwrap()
             .clients
             .contains_key(TARGET));
         fixture.assert_native_unchanged();
@@ -768,7 +1076,7 @@ mod tests {
         assert!(error.to_string().contains("重新预览"));
         assert_eq!(fixture.snapshot(), (source, old.1.clone()));
         fs::write(config_path(), &old.0).unwrap();
-        let mut bindings = load_import_bindings(&fixture.options);
+        let mut bindings = load_import_bindings(&fixture.options).unwrap();
         bindings.clients.insert(
             "opencode".into(),
             AIProviderImportBinding {
@@ -789,7 +1097,7 @@ mod tests {
         assert_eq!(fixture.snapshot(), held);
         cancel_registration(&fixture.options, Some(&new_remove.revision)).unwrap();
         assert_eq!(
-            load_import_bindings(&fixture.options).clients["opencode"].service,
+            load_import_bindings(&fixture.options).unwrap().clients["opencode"].service,
             "custom:other"
         );
         fixture.assert_native_unchanged();
@@ -878,14 +1186,14 @@ mod tests {
             assert_eq!(result.model, "sync-model");
             assert_eq!(read_source().unwrap().unwrap().default_model, "sync-model");
             assert_eq!(
-                load_import_bindings(&fixture.options).clients[TARGET].service,
+                load_import_bindings(&fixture.options).unwrap().clients[TARGET].service,
                 "custom:old"
             );
         }
         fixture.register("custom:new", "new-model");
         assert_eq!(read_source().unwrap().unwrap().default_model, "new-model");
         assert_eq!(
-            load_import_bindings(&fixture.options).clients[TARGET].service,
+            load_import_bindings(&fixture.options).unwrap().clients[TARGET].service,
             "custom:new"
         );
         fixture.assert_native_unchanged();
@@ -938,7 +1246,7 @@ mod tests {
     fn harness_replacement_requires_consent_and_preserves_other_clients() {
         let fixture = RegistrationFixture::new();
         fixture.register("custom:old", "old-model");
-        let mut bindings = load_import_bindings(&fixture.options);
+        let mut bindings = load_import_bindings(&fixture.options).unwrap();
         bindings.clients.insert(
             "unrelated-client".into(),
             AIProviderImportBinding {
@@ -956,7 +1264,7 @@ mod tests {
         assert_eq!(fixture.snapshot(), previous);
         request.replace = true;
         super::super::import(&fixture.options, "", &request).unwrap();
-        let bindings = load_import_bindings(&fixture.options);
+        let bindings = load_import_bindings(&fixture.options).unwrap();
         assert_eq!(bindings.clients[TARGET].service, "custom:new");
         assert_eq!(
             bindings.clients["unrelated-client"].service,

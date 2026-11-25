@@ -10,7 +10,7 @@ use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::error::Error;
 use std::fs::{File, OpenOptions};
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::PathBuf;
 
 use super::atomic_file;
@@ -19,6 +19,7 @@ use super::paths;
 const LEDGER_FILE: &str = "ai-usage-local.jsonl";
 /// 台账只保留有界历史：超限时最旧的行在写入时被丢弃，避免无限增长。
 const MAX_LEDGER_BYTES: u64 = 32 * 1024 * 1024;
+const RETAINED_LEDGER_BYTES: usize = 16 * 1024 * 1024;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub(crate) struct LocalUsageRecord {
@@ -74,38 +75,78 @@ pub(crate) fn ledger_path() -> PathBuf {
 
 /// 追加一条记录。台账只增不改，因此用文件锁串行化后直接 append。
 pub(crate) fn append(record: &LocalUsageRecord) -> Result<(), Box<dyn Error>> {
-    let path = ledger_path();
+    let mut line = serde_json::to_vec(record)?;
+    line.push(b'\n');
+    append_serialized_at(&ledger_path(), &line)
+}
+
+/// Captured-path append for the bounded gateway persistence worker. The caller
+/// owns serialization/size limits and an independent bounded lock-wait scope.
+pub(crate) fn append_serialized_at(
+    path: &std::path::Path,
+    line: &[u8],
+) -> Result<(), Box<dyn Error>> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
     let _guard = atomic_file::lock(&path)?;
     trim_if_oversized(&path)?;
     let mut file = OpenOptions::new().create(true).append(true).open(&path)?;
-    let mut line = serde_json::to_vec(record)?;
-    line.push(b'\n');
-    file.write_all(&line)?;
+    file.write_all(line)?;
     file.flush()?;
     Ok(())
 }
 
-/// 超过上限时整体重写为最近一半行。台账可重建，允许这种粗粒度回收。
+/// Derived history retains complete recent JSONL rows from a bounded byte tail.
+/// Never read/copy an externally oversized old ledger just to rotate it.
 fn trim_if_oversized(path: &std::path::Path) -> Result<(), Box<dyn Error>> {
     let metadata = match std::fs::metadata(path) {
         Ok(metadata) => metadata,
-        Err(_) => return Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error.into()),
     };
     if metadata.len() <= MAX_LEDGER_BYTES {
         return Ok(());
     }
-    let lines = read_lines(path)?;
-    let keep = lines.len() / 2;
-    let mut content = Vec::new();
-    for line in lines.into_iter().skip(keep) {
-        content.extend_from_slice(line.as_bytes());
-        content.push(b'\n');
-    }
-    atomic_file::atomic_write(path, &content)?;
+    let mut file = File::open(path)?;
+    let content = complete_tail(&mut file, metadata.len(), RETAINED_LEDGER_BYTES)?;
+    drop(file); // Windows replacement must not retain our old file handle.
+                // This is rebuildable derived telemetry, not authoritative configuration.
+                // atomic_write would read the entire old ledger again to make its backup.
+    atomic_file::write_without_backup(path, &content)?;
     Ok(())
+}
+
+fn complete_tail(
+    file: &mut (impl Read + Seek),
+    length: u64,
+    keep: usize,
+) -> std::io::Result<Vec<u8>> {
+    let start = length.saturating_sub(keep as u64);
+    let at_boundary = if start == 0 {
+        true
+    } else {
+        file.seek(SeekFrom::Start(start - 1))?;
+        let mut previous = [0];
+        file.read_exact(&mut previous)?;
+        previous[0] == b'\n'
+    };
+    file.seek(SeekFrom::Start(start))?;
+    let mut tail = Vec::with_capacity(keep);
+    file.take(keep as u64).read_to_end(&mut tail)?;
+    if !at_boundary {
+        match tail.iter().position(|byte| *byte == b'\n') {
+            Some(offset) => {
+                tail.drain(..=offset);
+            }
+            None => tail.clear(),
+        }
+    }
+    match tail.iter().rposition(|byte| *byte == b'\n') {
+        Some(offset) => tail.truncate(offset + 1),
+        None => tail.clear(),
+    }
+    Ok(tail)
 }
 
 fn read_lines(path: &std::path::Path) -> Result<Vec<String>, Box<dyn Error>> {
@@ -491,5 +532,106 @@ mod tests {
             assert_eq!(records.len(), 1);
             assert_eq!(skipped, 1);
         });
+    }
+
+    #[test]
+    fn bounded_tail_keeps_only_complete_utf8_rows_and_never_reads_the_whole_source() {
+        struct Counted {
+            file: std::io::Cursor<Vec<u8>>,
+            read: usize,
+        }
+        impl Read for Counted {
+            fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+                let count = self.file.read(buffer)?;
+                self.read += count;
+                Ok(count)
+            }
+        }
+        impl Seek for Counted {
+            fn seek(&mut self, position: SeekFrom) -> std::io::Result<u64> {
+                self.file.seek(position)
+            }
+        }
+        let original =
+            "old\n中中中\n{\"input_tokens\":13}\n{\"output_tokens\":7}\npartial".as_bytes();
+        for keep in 1..=original.len() + 10 {
+            let mut file = Counted {
+                file: std::io::Cursor::new(original.to_vec()),
+                read: 0,
+            };
+            let result = complete_tail(&mut file, original.len() as u64, keep).unwrap();
+            let start = original.len().saturating_sub(keep);
+            let mut expected = Vec::new();
+            let mut begin = 0;
+            for (offset, byte) in original.iter().enumerate() {
+                if *byte == b'\n' {
+                    if begin >= start {
+                        expected.extend_from_slice(&original[begin..=offset]);
+                    }
+                    begin = offset + 1;
+                }
+            }
+            assert_eq!(result, expected, "keep={keep}");
+            assert!(result.len() <= keep);
+            assert!(file.read <= keep + 1, "keep={keep} read={}", file.read);
+            assert!(std::str::from_utf8(&result).is_ok());
+        }
+        let mut long = Counted {
+            file: std::io::Cursor::new(vec![b'x'; 100_000]),
+            read: 0,
+        };
+        assert!(complete_tail(&mut long, 100_000, 1024).unwrap().is_empty());
+        assert!(long.read <= 1025);
+    }
+
+    #[test]
+    fn oversized_actual_ledger_keeps_recent_records_without_copying_oversized_backup() {
+        let root = std::env::temp_dir().join(format!(
+            "usage-bounded-tail-{}-{}",
+            std::process::id(),
+            rand::random::<u64>()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        struct Cleanup(std::path::PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let _cleanup = Cleanup(root.clone());
+        let path = root.join("usage.jsonl");
+        let mut file = File::create(&path).unwrap();
+        file.set_len(MAX_LEDGER_BYTES + 4096).unwrap();
+        file.seek(SeekFrom::End(0)).unwrap();
+        file.write_all(b"\n").unwrap();
+        let first = record("2026-11-25", "retained", 13, 7);
+        let mut first_line = serde_json::to_vec(&first).unwrap();
+        first_line.push(b'\n');
+        file.write_all(&first_line).unwrap();
+        file.write_all(b"{incomplete old final row").unwrap();
+        file.flush().unwrap();
+        drop(file);
+        let second = record("2026-11-25", "new", 17, 3);
+        let mut second_line = serde_json::to_vec(&second).unwrap();
+        second_line.push(b'\n');
+        append_serialized_at(&path, &second_line).unwrap();
+        assert!(
+            std::fs::metadata(&path).unwrap().len()
+                <= RETAINED_LEDGER_BYTES as u64 + second_line.len() as u64
+        );
+        assert!(
+            !atomic_file::backup_path(&path).exists(),
+            "derived retention must not read/copy entire old ledger for backup"
+        );
+        let rows = read_lines(&path).unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(
+            serde_json::from_str::<LocalUsageRecord>(&rows[0]).unwrap(),
+            first
+        );
+        assert_eq!(
+            serde_json::from_str::<LocalUsageRecord>(&rows[1]).unwrap(),
+            second
+        );
     }
 }

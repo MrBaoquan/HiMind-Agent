@@ -5677,10 +5677,9 @@ impl CapabilityGateway {
                     .get("id")
                     .and_then(serde_json::Value::as_str)
                     .ok_or("id is required")?;
-                crate::app::ai_provider_import::ensure_service_not_in_use(&self.options, id)?;
-                Ok(serde_json::to_value(crate::store::ai_services::remove(
-                    id,
-                )?)?)
+                Ok(serde_json::to_value(
+                    crate::app::ai_service_registry::remove(&self.options, id)?.removed,
+                )?)
             }
             CapabilityHandler::AIServiceCustomListModels => {
                 let id = input

@@ -46,6 +46,10 @@ export type ToolConnection = {
 
 export const BUILTIN_TOOL_KEY = 'himind-ai';
 
+export function isBindingStoreUnavailable(status?: AIProviderImportStatus | null): boolean {
+  return status?.sync_reason_codes?.some(code => code.startsWith('binding_store_')) ?? false;
+}
+
 /** ACP 预设里的 providerId 就是工具身份（codex / opencode / github-copilot …）。 */
 const execPresetKeys = new Set(acpPresets.map((preset) => preset.providerId));
 
@@ -59,6 +63,7 @@ function displayName(key: string, mcp: McpTargetDescriptor | null, exec: AcpRunt
 }
 
 export function toolState(item: ToolConnection): ToolState {
+  if (isBindingStoreUnavailable(item.model)) return 'attention';
   if (item.model?.state === 'imported' && ['needs_update', 'failed', 'conflict'].includes(item.model.sync_state ?? '')) return 'attention';
   if (item.builtin) return 'ready';
   const mcp = item.mcp;

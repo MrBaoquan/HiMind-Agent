@@ -11,8 +11,8 @@ import {
   serviceSupportsCapability,
   suggestedServiceId,
 } from '../src/pages/aiServiceCapabilities.ts';
-import { buildToolConnections } from '../src/pages/aiToolConnections.ts';
-import type { CustomAIService, McpTargetDescriptor } from '../src/services/agentApi.ts';
+import { buildToolConnections, isBindingStoreUnavailable } from '../src/pages/aiToolConnections.ts';
+import type { AIProviderImportStatus, CustomAIService, McpTargetDescriptor } from '../src/services/agentApi.ts';
 
 function service(
   id: string,
@@ -166,4 +166,15 @@ const withBuiltin = buildToolConnections({
 });
 assert.equal(withBuiltin[0].key, 'himind-ai', '内置工具必须永远排第一');
 
+const unavailableBinding = {
+  target: 'codex', state: 'error', client_detected: true,
+  detail: '绑定记录不可用', sync_state: 'blocked',
+  sync_reason_codes: ['binding_store_no_valid_backup'],
+} as AIProviderImportStatus;
+assert.equal(isBindingStoreUnavailable(unavailableBinding), true);
+assert.equal(isBindingStoreUnavailable({ ...unavailableBinding, sync_reason_codes: ['gateway_profile_unavailable'] }), false);
+assert.equal(isBindingStoreUnavailable(null), false);
+const unavailableTools = buildToolConnections({ targets: [], clients: [unavailableBinding], acp: null });
+assert.equal(unavailableTools[0].state, 'attention', '不可读绑定必须进入待处理，不能当作未接入');
+assert.equal(unavailableTools[0].ready, false);
 console.log('AI service routing checks passed');

@@ -80,6 +80,11 @@ export function LocalUsagePanel({ overview, gateway, range, busy, onRangeChange,
     if (!overview) {
       return <div className="ai-usage-loading">{busy ? <><BusyIndicator size={14} />正在读取本机用量</> : <span>尚未读取本机用量</span>}</div>;
     }
+    if (gateway?.bindings_available === false) {
+      return <div className="ai-usage-notice" role="alert">
+        <span>{gateway.binding_store_error || '绑定记录不可用，暂时无法确认哪些工具经过本机网关。'}</span>
+      </div>;
+    }
     if (gatewayClients.length === 0) {
       return (
         <div className="ai-usage-notice neutral">

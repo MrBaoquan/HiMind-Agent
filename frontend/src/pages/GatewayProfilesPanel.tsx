@@ -73,6 +73,7 @@ function profileToInput(profile: GatewayProfile): GatewayProfileInput {
   const entryProtocols = gatewayProfileProtocols(profile);
   return {
     id: profile.id,
+    expected_revision: profile.revision,
     name: profile.name,
     entry_protocol: entryProtocols[0] ?? profile.entry_protocol,
     entry_protocols: entryProtocols,

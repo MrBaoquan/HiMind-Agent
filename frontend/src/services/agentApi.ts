@@ -3520,6 +3520,7 @@ export type GatewayModelRoute = {
 };
 
 export type GatewayProfile = {
+    revision?: string;
     id: string;
     name: string;
     /** 兼容旧版客户端的主协议；新代码应以 entry_protocols 为准。 */
@@ -3534,6 +3535,7 @@ export type GatewayProfile = {
 };
 
 export type GatewayProfileInput = {
+    expected_revision?: string;
     id: string;
     name: string;
     /** 旧版单协议字段；保存时后端会以 entry_protocols[0] 回填。 */
@@ -3661,6 +3663,9 @@ export type AIProviderSyncAllResult = {
 
 export type AIProviderImportOverview = {
     targets: AIProviderImportStatus[];
+    binding_store_state?: 'missing' | 'ready' | 'recovered' | 'unreadable';
+    binding_store_error?: string;
+    binding_store_revision?: string;
 };
 
 export type ManagedAIServiceSummary = {
@@ -3881,6 +3886,22 @@ export type LocalUsageOverview = {
     breakdowns: Partial<Record<LocalUsageDimension, LocalUsageGroup[]>>;
 };
 
+export type GatewayLegacyCompatibilityStatus = {
+    available: boolean;
+    policy_revision: string | null;
+    bindings_revision: string | null;
+    clients: Array<{ target: string; display_name: string; enabled: boolean; granted: boolean; can_enable: boolean; route_scope: string | null; models: string[] }> | null;
+    error: string;
+};
+
+export type GatewayLegacyCompatibilityInput = {
+    target: string;
+    enabled: boolean;
+    expected_policy_revision: string;
+    expected_bindings_revision: string;
+    expected_route_scope: string | null;
+};
+
 export type InferenceGatewayStatus = {
     running: boolean;
     url: string;
@@ -3891,6 +3912,9 @@ export type InferenceGatewayStatus = {
     last_error: string;
     /** 不足以失败、但用户该知道的事实（例如临时换了端口）。 */
     notice: string;
+    bindings_available?: boolean;
+    legacy_compatibility?: GatewayLegacyCompatibilityStatus;
+    binding_store_error?: string;
     gateway_clients: Array<{
         client: string;
         profile_id: string;
@@ -3899,7 +3923,7 @@ export type InferenceGatewayStatus = {
         protocol: string;
         upstream_protocols: string[];
         models: string[];
-    }>;
+    }> | null;
     capability_observations?: Array<{
         provider: string;
         protocol: string;
@@ -3908,7 +3932,7 @@ export type InferenceGatewayStatus = {
         last_seen: string;
     }>;
     /** 直连注入的客户端：其用量不计入本机口径。 */
-    direct_clients: string[];
+    direct_clients: string[] | null;
 };
 
 export type InferenceGatewayStopReport = {
@@ -3992,6 +4016,7 @@ export const agentApi = {
     localUsageOverview: (range: AiUsageRange) => invoke<LocalUsageOverview>('get_local_usage_overview', { range }),
     cleanupInferenceMediaCache: () => invoke<{ removed_files: number; removed_records: number }>('cleanup_inference_media_cache'),
     inferenceGatewayStatus: () => invoke<InferenceGatewayStatus>('get_inference_gateway_status'),
+    setGatewayLegacyCompatibility: (input: GatewayLegacyCompatibilityInput) => invoke<InferenceGatewayStatus>('set_gateway_legacy_compatibility', { input }),
     restartInferenceGateway: () => invoke<InferenceGatewayStatus>('restart_inference_gateway'),
     setInferenceGatewayPort: (port: number) => invoke<InferenceGatewayStatus>('set_inference_gateway_port', { port }),
     stopInferenceGatewayAndUnbind: () => invoke<InferenceGatewayStopReport>('stop_inference_gateway_and_unbind'),

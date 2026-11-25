@@ -3,6 +3,7 @@ pub(crate) mod ai_clients;
 pub(crate) mod ai_compatibility;
 pub(crate) mod ai_provider_import;
 pub(crate) mod ai_service_balance;
+pub(crate) mod ai_service_registry;
 pub(crate) mod ai_service_templates;
 pub(crate) mod anthropic_openai;
 pub(crate) mod anthropic_responses;

@@ -2273,12 +2273,36 @@ pub(crate) async fn get_local_usage_overview(
 pub(crate) fn get_inference_gateway_status(
     state: State<'_, AgentState>,
 ) -> Result<serde_json::Value, String> {
-    Ok(inference_gateway_status_value(&state.options))
+    inference_gateway_status_value(&state.options)
 }
 
-fn inference_gateway_status_value(options: &Options) -> serde_json::Value {
+fn inference_gateway_status_value(options: &Options) -> Result<serde_json::Value, String> {
     let (running, url, port, last_error, notice) = crate::app::inference_gateway::status();
-    let bindings = crate::app::ai_provider_import::gateway_bindings(options);
+    let _registry =
+        crate::store::ai_registry::lock().map_err(|_| "AI 服务注册锁不可用，网关状态未知。")?;
+    let legacy_compatibility =
+        crate::app::ai_provider_import::gateway_legacy_compatibility_status(options);
+    // Preserve listener identity even when the binding directory is unavailable.
+    // Null means unknown; an empty array would incorrectly claim no clients.
+    let unavailable = |error: String| {
+        Ok(json!({
+            "running": running, "url": url, "port": port,
+            "preferred_port": crate::app::inference_gateway::configured_port(&options.state_path),
+            "last_error": last_error, "notice": notice,
+            "bindings_available": false, "binding_store_error": error,
+            "legacy_compatibility": legacy_compatibility,
+            "gateway_clients": null, "direct_clients": null,
+            "capability_observations": [],
+        }))
+    };
+    let bindings = match crate::app::ai_provider_import::gateway_bindings(options) {
+        Ok(bindings) => bindings,
+        Err(error) => return unavailable(error),
+    };
+    let direct_clients = match crate::app::ai_provider_import::direct_bound_clients(options) {
+        Ok(clients) => clients,
+        Err(error) => return unavailable(error.to_string()),
+    };
     let mut seen = HashSet::new();
     let mut gateway_clients = Vec::new();
     for binding in &bindings {
@@ -2324,17 +2348,41 @@ fn inference_gateway_status_value(options: &Options) -> serde_json::Value {
             "models": models,
         }));
     }
-    json!({
+    Ok(json!({
         "running": running,
         "url": url,
         "port": port,
         "preferred_port": crate::app::inference_gateway::configured_port(&options.state_path),
         "last_error": last_error,
         "notice": notice,
+        "bindings_available": true,
+        "legacy_compatibility": legacy_compatibility,
         "gateway_clients": gateway_clients,
-        "direct_clients": crate::app::ai_provider_import::direct_bound_clients(options),
+        "direct_clients": direct_clients,
         "capability_observations": crate::store::ai_capability_observations::list().unwrap_or_default(),
+        "persistence": crate::app::inference_gateway::persistence_diagnostics(),
+    }))
+}
+
+#[tauri::command]
+pub(crate) async fn set_gateway_legacy_compatibility(
+    app: AppHandle,
+    state: State<'_, AgentState>,
+    input: crate::app::ai_provider_import::GatewayLegacyCompatibilityInput,
+) -> Result<serde_json::Value, String> {
+    let options = state.options.clone();
+    let target = input.target.clone();
+    let result = tauri::async_runtime::spawn_blocking(move || {
+        crate::app::ai_provider_import::set_gateway_legacy_compatibility(&options, &input)?;
+        inference_gateway_status_value(&options)
     })
+    .await
+    .map_err(|error| error.to_string())??;
+    let _ = app.emit(
+        "himind:ai-client-sync-changed",
+        json!({"reason":"gateway_security_changed", "clients":[target]}),
+    );
+    Ok(result)
 }
 
 /// 清理本机网关自动外置的图片缓存；只动 `media-inbox` 与对应登记记录。
@@ -2359,13 +2407,15 @@ pub(crate) fn save_gateway_profile(
     state: State<'_, AgentState>,
     input: crate::store::gateway_profiles::GatewayProfileInput,
 ) -> Result<crate::store::gateway_profiles::GatewayProfile, String> {
+    let _registry = crate::store::ai_registry::lock().map_err(|error| error.to_string())?;
     crate::app::ai_provider_import::validate_profile_update_for_bound_clients(
         &state.options,
         &input,
     )
     .map_err(|error| error.to_string())?;
     let profile = crate::store::gateway_profiles::save(input).map_err(|error| error.to_string())?;
-    let affected = crate::app::ai_provider_import::refresh_all_binding_sync_states(&state.options);
+    let affected = crate::app::ai_provider_import::refresh_all_binding_sync_states(&state.options)
+        .map_err(|error| error.to_string())?;
     let _ = app.emit(
         "himind:ai-client-sync-changed",
         json!({
@@ -2382,7 +2432,9 @@ pub(crate) fn remove_gateway_profile(
     state: State<'_, AgentState>,
     id: String,
 ) -> Result<bool, String> {
-    let clients = crate::app::ai_provider_import::clients_bound_to_profile(&state.options, &id);
+    let _registry = crate::store::ai_registry::lock().map_err(|error| error.to_string())?;
+    let clients = crate::app::ai_provider_import::clients_bound_to_profile(&state.options, &id)
+        .map_err(|error| error.to_string())?;
     if !clients.is_empty() {
         return Err(format!(
             "聚合入口仍被这些 AI 工具使用：{}。请先切回直连或改用其它入口。",
@@ -2398,15 +2450,8 @@ pub(crate) async fn restart_inference_gateway(
 ) -> Result<serde_json::Value, String> {
     let options = state.options.clone();
     tauri::async_runtime::spawn_blocking(move || {
-        let resolver_options = options.clone();
-        crate::app::inference_gateway::restart(
-            Some(crate::app::inference_gateway::configured_port(
-                &options.state_path,
-            )),
-            Box::new(move || crate::app::ai_provider_import::gateway_bindings(&resolver_options)),
-        )
-        .map_err(|error| error.to_string())?;
-        Ok(inference_gateway_status_value(&options))
+        crate::app::ai_provider_import::start_registered_gateway(&options, true)?;
+        inference_gateway_status_value(&options)
     })
     .await
     .map_err(|error| error.to_string())?
@@ -2423,10 +2468,8 @@ pub(crate) async fn stop_inference_gateway_and_unbind(
     let options = state.options.clone();
     tauri::async_runtime::spawn_blocking(move || {
         let user_id = crate::app::identity::identity_status(&options).user_id;
-        let mut clients = crate::app::ai_provider_import::gateway_bindings(&options)
-            .into_iter()
-            .map(|binding| binding.client)
-            .collect::<Vec<String>>();
+        let mut clients = crate::app::ai_provider_import::clients_bound_to_gateway(&options)
+            .map_err(|error| error.to_string())?;
         clients.sort();
         clients.dedup();
         let mut switched = Vec::new();
@@ -2444,7 +2487,13 @@ pub(crate) async fn stop_inference_gateway_and_unbind(
             }
         }
         let stopped = if failures.is_empty() {
-            crate::app::inference_gateway::stop()
+            match crate::app::ai_provider_import::stop_registered_gateway_if_unbound(&options) {
+                Ok(stopped) => stopped,
+                Err(error) => {
+                    failures.push(json!({ "client": "gateway", "error": error }));
+                    false
+                }
+            }
         } else {
             false
         };
@@ -2470,26 +2519,8 @@ pub(crate) async fn set_inference_gateway_port(
 ) -> Result<serde_json::Value, String> {
     let options = state.options.clone();
     tauri::async_runtime::spawn_blocking(move || {
-        let bound = crate::app::ai_provider_import::gateway_bindings(&options);
-        if !bound.is_empty() {
-            let clients = bound
-                .iter()
-                .map(|binding| binding.client.clone())
-                .collect::<Vec<_>>()
-                .join("、");
-            return Err(format!(
-                "还有工具走网关（{clients}）。改端口会让它们的配置指向死端口，请先切回直连再改。"
-            ));
-        }
-        crate::app::inference_gateway::set_configured_port(&options.state_path, port)?;
-        let resolver_options = options.clone();
-        crate::app::inference_gateway::restart(
-            Some(crate::app::inference_gateway::configured_port(
-                &options.state_path,
-            )),
-            Box::new(move || crate::app::ai_provider_import::gateway_bindings(&resolver_options)),
-        )?;
-        Ok(inference_gateway_status_value(&options))
+        crate::app::ai_provider_import::set_registered_gateway_port(&options, port)?;
+        inference_gateway_status_value(&options)
     })
     .await
     .map_err(|error| error.to_string())?
@@ -2522,9 +2553,10 @@ pub(crate) async fn set_provider_binding_mode(
                 } else {
                     let service = service
                         .filter(|value| !value.trim().is_empty())
-                        .or_else(|| {
+                        .or(
                             crate::app::ai_provider_import::binding_service(&options, &target)
-                        })
+                                .map_err(|error| error.to_string())?,
+                        )
                         .unwrap_or_else(|| "managed".to_string());
                     crate::app::ai_provider_import::enable_gateway_binding(
                         &options, &user_id, &target, &service,
@@ -3000,6 +3032,8 @@ pub(crate) fn save_ai_service(
         media,
         api_key,
     };
+    crate::app::ai_provider_import::ensure_binding_store_available(&state.options)
+        .map_err(|error| error.to_string())?;
     let service = crate::store::ai_services::upsert_with_settings(
         input,
         balance_profile_id.as_deref(),
@@ -3009,7 +3043,8 @@ pub(crate) fn save_ai_service(
     )
     .map_err(|e| e.to_string())?;
     let affected_clients =
-        crate::app::ai_provider_import::refresh_all_binding_sync_states(&state.options);
+        crate::app::ai_provider_import::refresh_all_binding_sync_states(&state.options)
+            .map_err(|error| error.to_string())?;
     let _ = app.emit(
         "himind:ai-client-sync-changed",
         json!({
@@ -3042,9 +3077,12 @@ pub(crate) fn clone_ai_service(
     state: State<'_, AgentState>,
     id: String,
 ) -> Result<serde_json::Value, String> {
+    crate::app::ai_provider_import::ensure_binding_store_available(&state.options)
+        .map_err(|error| error.to_string())?;
     let service = crate::store::ai_services::duplicate(&id).map_err(|e| e.to_string())?;
     let affected_clients =
-        crate::app::ai_provider_import::refresh_all_binding_sync_states(&state.options);
+        crate::app::ai_provider_import::refresh_all_binding_sync_states(&state.options)
+            .map_err(|error| error.to_string())?;
     let _ = app.emit(
         "himind:ai-client-sync-changed",
         json!({
@@ -3067,21 +3105,10 @@ pub(crate) fn remove_ai_service(
     state: State<'_, AgentState>,
     id: String,
 ) -> Result<bool, String> {
-    let was_active = crate::store::ai_services::active_id()
-        .map_err(|error| error.to_string())?
-        .as_deref()
-        == Some(id.trim());
-    let profiles = crate::store::gateway_profiles::profiles_referencing_service(&id)
+    let removal = crate::app::ai_service_registry::remove(&state.options, &id)
         .map_err(|error| error.to_string())?;
-    if !profiles.is_empty() {
-        return Err(format!(
-            "该服务仍被聚合入口引用：{}。请先修改或删除相关聚合入口。",
-            profiles.join("、")
-        ));
-    }
-    crate::app::ai_provider_import::ensure_service_not_in_use(&state.options, &id)
-        .map_err(|error| error.to_string())?;
-    let removed = crate::store::ai_services::remove(&id).map_err(|e| e.to_string())?;
+    let removed = removal.removed;
+    let was_active = removal.was_active;
     if removed {
         if was_active {
             let _ = app.emit(
@@ -9065,6 +9092,67 @@ pub(crate) async fn validate_workspace_registry() -> Result<serde_json::Value, S
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn gateway_status_keeps_listener_identity_and_reports_unknown_bindings() {
+        let _env = crate::store::paths::test_env_lock();
+        let home = WorkflowResumeHome::new();
+        use std::fs;
+        let root = std::env::temp_dir().join(format!(
+            "gateway-status-{}-{:016x}",
+            std::process::id(),
+            rand::random::<u64>()
+        ));
+        fs::create_dir_all(&root).unwrap();
+        let mut options = Options::from_env();
+        options.state_path = root.join("state.json");
+        let path = root.join("ai-provider-import-bindings.json");
+        fs::write(&path, b"private-broken-fixture").unwrap();
+        let (running, url, port, _, _) = crate::app::inference_gateway::status();
+        let snapshot = inference_gateway_status_value(&options).unwrap();
+        assert_eq!(snapshot["running"], running);
+        assert_eq!(snapshot["url"], url);
+        assert_eq!(snapshot["port"], port);
+        assert_eq!(snapshot["bindings_available"], false);
+        assert!(snapshot["gateway_clients"].is_null());
+        assert!(snapshot["direct_clients"].is_null());
+        assert_eq!(snapshot["legacy_compatibility"]["available"], false);
+        assert!(snapshot["legacy_compatibility"]["clients"].is_null());
+        assert!(snapshot["legacy_compatibility"]["policy_revision"].is_null());
+        assert!(snapshot["legacy_compatibility"]["bindings_revision"].is_null());
+        assert!(snapshot["binding_store_error"]
+            .as_str()
+            .unwrap()
+            .contains("binding_store"));
+        assert!(!snapshot.to_string().contains("private-broken-fixture"));
+        assert_eq!(fs::read(&path).unwrap(), b"private-broken-fixture");
+        fs::remove_dir_all(root).unwrap();
+        fs::remove_dir_all(&home.root).unwrap();
+    }
+
+    #[test]
+    fn gateway_status_distinguishes_valid_empty_security_from_unreadable_policy() {
+        let _env = crate::store::paths::test_env_lock();
+        let home = WorkflowResumeHome::new();
+        let mut options = Options::from_env();
+        options.state_path = home.root.join("state.json");
+        let status = inference_gateway_status_value(&options).unwrap();
+        assert_eq!(status["legacy_compatibility"]["available"], true);
+        assert_eq!(status["legacy_compatibility"]["clients"], json!([]));
+        assert_eq!(status["legacy_compatibility"]["policy_revision"], "missing");
+        std::fs::write(
+            home.root.join("gateway.json"),
+            b"private-invalid-policy-fixture",
+        )
+        .unwrap();
+        let status = inference_gateway_status_value(&options).unwrap();
+        assert_eq!(status["legacy_compatibility"]["available"], false);
+        assert!(status["legacy_compatibility"]["clients"].is_null());
+        assert!(!status
+            .to_string()
+            .contains("private-invalid-policy-fixture"));
+        std::fs::remove_dir_all(&home.root).unwrap();
+    }
 
     struct WorkflowResumeHome {
         root: PathBuf,
