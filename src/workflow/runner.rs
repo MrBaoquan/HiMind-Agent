@@ -19,6 +19,15 @@ use crate::agent_core_contracts::{
 use crate::store::local_runs::LocalRunLedger;
 
 pub(crate) trait WorkflowStepExecutor {
+    /// Freeze the concrete execution target before requesting human approval.
+    fn approval_target(
+        &self,
+        _package: &WorkflowPackage,
+        _step: &WorkflowStep,
+        _input: &Value,
+    ) -> Result<Value, Box<dyn Error>> {
+        Ok(Value::Null)
+    }
     fn execute(
         &self,
         package: &WorkflowPackage,
@@ -241,6 +250,25 @@ impl WorkflowRunner {
         self.start_with_parent(agent_id, package, request_id, input, "")
     }
 
+    pub(crate) fn start_in_workspace(
+        &self,
+        agent_id: &str,
+        package: &WorkflowPackage,
+        request_id: &str,
+        input: &Value,
+        trusted_workspace: &str,
+    ) -> Result<LocalRun, Box<dyn Error>> {
+        self.start_with_parent_kind(
+            agent_id,
+            package,
+            request_id,
+            input,
+            "",
+            LocalRunParentKind::Retry,
+            trusted_workspace,
+        )
+    }
+
     /// 起一个从属运行。默认按「重做」记账：loop 迭代是现有唯一的子运行来源，
     /// 角色委派必须显式用 `start_delegated` 声明，否则会被算进返工率。
     pub(crate) fn start_with_parent(
@@ -258,6 +286,7 @@ impl WorkflowRunner {
             input,
             parent_run_id,
             LocalRunParentKind::Retry,
+            "",
         )
     }
 
@@ -277,6 +306,7 @@ impl WorkflowRunner {
             input,
             parent_run_id,
             LocalRunParentKind::Delegate,
+            "",
         )
     }
 
@@ -288,6 +318,7 @@ impl WorkflowRunner {
         input: &Value,
         parent_run_id: &str,
         parent_kind: LocalRunParentKind,
+        trusted_workspace: &str,
     ) -> Result<LocalRun, Box<dyn Error>> {
         // 运行期覆盖先落到包上：它只影响本次运行，且只允许收紧风险边界。
         // 必须在 build_execution_plan 之前应用，否则计划会按未覆盖的图算出来。
@@ -341,7 +372,7 @@ impl WorkflowRunner {
             },
             agent_id: agent_id.to_string(),
             device_id: String::new(),
-            workspace_ref: String::new(),
+            workspace_ref: trusted_workspace.to_string(),
             business_context: serde_json::json!({
                 "workflow": workflow_context,
                 "input": input,
@@ -743,6 +774,14 @@ impl WorkflowRunner {
             if step.approval_required
                 && approval_status(&run, &step.id) != Some(LocalApprovalStatus::Approved)
             {
+                let approval_input = execution_input_from_context(
+                    package,
+                    &run,
+                    workflow_input,
+                    &condition_context,
+                    step,
+                )?;
+                let frozen_target = executor.approval_target(package, step, &approval_input)?;
                 if let Some(run_step) = run
                     .steps
                     .iter_mut()
@@ -762,6 +801,7 @@ impl WorkflowRunner {
                     serde_json::json!({
                         "risk_level": step.risk_level,
                         "evidence": approval_dependency_outputs(step, &condition_context),
+                        "execution_target": frozen_target,
                     }),
                 )?;
                 return Ok(outcome(run, step.id.clone(), completed_steps));
@@ -3810,6 +3850,16 @@ mod tests {
     }
 
     impl WorkflowStepExecutor for RecordingExecutor {
+        fn approval_target(
+            &self,
+            _package: &WorkflowPackage,
+            step: &WorkflowStep,
+            _input: &Value,
+        ) -> Result<Value, Box<dyn Error>> {
+            Ok(
+                serde_json::json!({"capability_id":step.capability_id,"arguments":{"resource":"actual","binding_revision":"revision-1"},"args_digest":"frozen-digest"}),
+            )
+        }
         fn execute(
             &self,
             _package: &WorkflowPackage,
@@ -3847,6 +3897,14 @@ mod tests {
         assert_eq!(
             approval_event.payload["evidence"]["STEP-2"]["step"], "STEP-2",
             "approval must carry the declared direct prerequisite output"
+        );
+        assert_eq!(
+            approval_event.payload["execution_target"]["arguments"]["resource"],
+            "actual"
+        );
+        assert_eq!(
+            approval_event.payload["execution_target"]["arguments"]["binding_revision"],
+            "revision-1"
         );
         assert!(
             approval_event.payload["evidence"].get("STEP-1").is_none(),
@@ -5370,7 +5428,7 @@ mod tests {
             .start(
                 "agent-1",
                 &package,
-                "model-facts",
+                &format!("model-facts-{}", rand::random::<u64>()),
                 &serde_json::json!({"workspace_root": "C:/w"}),
             )
             .unwrap();
@@ -6380,7 +6438,12 @@ mod tests {
         }
 
         let run = runner
-            .start("agent-1", &workflow, "delegate-run", &serde_json::json!({}))
+            .start(
+                "agent-1",
+                &workflow,
+                &format!("delegate-run-{}", rand::random::<u64>()),
+                &serde_json::json!({}),
+            )
             .unwrap();
         let outcome = runner
             .run_ready(&workflow, run, &serde_json::json!({}), &OkExecutor)
@@ -6470,7 +6533,7 @@ mod tests {
             .start(
                 "agent-1",
                 &workflow,
-                "delegate-plan",
+                &format!("delegate-plan-{}", rand::random::<u64>()),
                 &serde_json::json!({}),
             )
             .unwrap();
@@ -6537,7 +6600,7 @@ mod tests {
             .start(
                 "agent-1",
                 &workflow,
-                "delegate-concurrent",
+                &format!("delegate-concurrent-{}", rand::random::<u64>()),
                 &serde_json::json!({}),
             )
             .unwrap();
@@ -6598,7 +6661,7 @@ mod tests {
             .start(
                 "agent-1",
                 &workflow,
-                "delegate-sequential",
+                &format!("delegate-sequential-{}", rand::random::<u64>()),
                 &serde_json::json!({}),
             )
             .unwrap();
@@ -6812,7 +6875,7 @@ mod tests {
             .start(
                 "agent-1",
                 &workflow,
-                "delegate-fail",
+                &format!("delegate-fail-{}", rand::random::<u64>()),
                 &serde_json::json!({}),
             )
             .unwrap();

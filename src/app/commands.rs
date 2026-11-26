@@ -189,7 +189,7 @@ pub(crate) fn activate_expert_draft(
 }
 
 #[tauri::command]
-pub(crate) fn submit_expert_draft(
+pub(crate) async fn submit_expert_draft(
     expert_id: String,
     version: String,
     state: State<'_, AgentState>,
@@ -200,8 +200,13 @@ pub(crate) fn submit_expert_draft(
         .and_then(|value| value.as_str())
         .unwrap_or_default()
         .to_string();
-    crate::expert_authoring::submit(&state.options, &agent_id, &expert_id, &version)
-        .map_err(|error| error.to_string())
+    let options = state.options.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        crate::expert_authoring::submit(&options, &agent_id, &expert_id, &version)
+            .map_err(|error| error.to_string())
+    })
+    .await
+    .map_err(|error| error.to_string())?
 }
 
 fn dashboard_agent_user_client(
@@ -4054,10 +4059,11 @@ fn plugin_credential_request(
     if item.source == "builtin" {
         return Err("内置集成的凭据由 Agent 适配器管理".to_string());
     }
+    let descriptor_id = credential_id.trim().split('@').next().unwrap_or_default();
     let request = item
         .credentials
         .iter()
-        .find(|request| request.id == credential_id.trim())
+        .find(|request| request.id == descriptor_id)
         .cloned()
         .ok_or_else(|| format!("插件未声明凭据: {plugin_id}/{credential_id}"))?;
     let fingerprint =
@@ -4119,6 +4125,9 @@ pub(crate) fn save_plugin_credential_profile(
     public_fields: std::collections::BTreeMap<String, String>,
     secret_fields: std::collections::BTreeMap<String, String>,
 ) -> Result<(), String> {
+    if credential_id.contains('@') {
+        return Err("已导入凭证请通过安全导入通道重新验证身份及服务地址".into());
+    }
     let (_item, request, fingerprint) = plugin_credential_request(&plugin_id, &credential_id)?;
     let existing = crate::store::plugin_credentials::statuses_with_fingerprints(
         plugin_id.trim(),
@@ -4469,10 +4478,11 @@ pub(crate) fn preview_extension_distribution(
 
 /// 按生效目标发布。与 CLI 共用同一编排，失败也会写入分发台账。
 #[tauri::command]
-pub(crate) fn publish_extension_distribution(
+pub(crate) async fn publish_extension_distribution(
     kind: String,
     extension_id: String,
     version: String,
+    scope: Option<crate::api::distribution::WorkbenchSubmissionScope>,
     state: State<'_, AgentState>,
 ) -> Result<serde_json::Value, String> {
     let kind = crate::extension_projects::ExtensionProjectKind::parse(&kind)
@@ -4482,14 +4492,20 @@ pub(crate) fn publish_extension_distribution(
         .and_then(|value| value.as_str())
         .unwrap_or_default()
         .to_string();
-    crate::app::distribution_publish::publish(
-        &state.options,
-        &agent_id,
-        kind,
-        &extension_id,
-        &version,
-    )
-    .map_err(|error| error.to_string())
+    let options = state.options.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        crate::app::distribution_publish::publish_with_scope(
+            &options,
+            &agent_id,
+            kind,
+            &extension_id,
+            &version,
+            scope.as_ref(),
+        )
+        .map_err(|error| error.to_string())
+    })
+    .await
+    .map_err(|error| error.to_string())?
 }
 
 #[tauri::command]
@@ -4873,9 +4889,10 @@ pub(crate) fn confirm_workflow_draft(
 }
 
 #[tauri::command]
-pub(crate) fn submit_workflow_draft(
+pub(crate) async fn submit_workflow_draft(
     workflow_id: String,
     version: String,
+    scope: Option<crate::api::distribution::WorkbenchSubmissionScope>,
     state: State<'_, AgentState>,
 ) -> Result<crate::workflow::WorkflowDraft, String> {
     require_dashboard(&state)?;
@@ -4887,8 +4904,19 @@ pub(crate) fn submit_workflow_draft(
     if agent_id.is_empty() {
         return Err("HiMind 账号尚未授权".to_string());
     }
-    crate::workflow::submit_authoring_candidate(&state.options, &agent_id, &workflow_id, &version)
+    let options = state.options.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        crate::workflow::submit_authoring_candidate_with_scope(
+            &options,
+            &agent_id,
+            &workflow_id,
+            &version,
+            scope.as_ref(),
+        )
         .map_err(|error| error.to_string())
+    })
+    .await
+    .map_err(|error| error.to_string())?
 }
 
 #[tauri::command]
@@ -4952,29 +4980,41 @@ pub(crate) fn list_plugin_submissions(
 }
 
 #[tauri::command]
-pub(crate) fn submit_plugin_draft(
+pub(crate) async fn submit_plugin_draft(
     plugin_id: String,
     version: String,
+    scope: Option<crate::api::distribution::WorkbenchSubmissionScope>,
     state: State<'_, AgentState>,
 ) -> Result<crate::plugin_authoring::PluginDraft, String> {
     require_dashboard(&state)?;
-    let draft =
-        crate::plugin_authoring::read(&plugin_id, &version).map_err(|error| error.to_string())?;
-    if !confirm_authoring_submission(
-        "插件",
-        &draft.manifest.name,
-        &version,
-        &draft.candidate_sha256,
-    ) {
-        return Err("用户取消了插件提审".to_string());
-    }
     let agent_id = local_worker_snapshot(&state.worker_status)
         .get("dashboard_agent_id")
         .and_then(|value| value.as_str())
         .unwrap_or_default()
         .to_string();
-    crate::plugin_authoring::submit(&state.options, &agent_id, &plugin_id, &version)
+    let options = state.options.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let draft = crate::plugin_authoring::read(&plugin_id, &version)
+            .map_err(|error| error.to_string())?;
+        if !confirm_authoring_submission(
+            "插件",
+            &draft.manifest.name,
+            &version,
+            &draft.candidate_sha256,
+        ) {
+            return Err("用户取消了插件提审".to_string());
+        }
+        crate::plugin_authoring::submit_with_scope(
+            &options,
+            &agent_id,
+            &plugin_id,
+            &version,
+            scope.as_ref(),
+        )
         .map_err(|error| error.to_string())
+    })
+    .await
+    .map_err(|error| error.to_string())?
 }
 
 #[tauri::command]
@@ -5067,31 +5107,45 @@ pub(crate) fn activate_skill_draft(
 }
 
 #[tauri::command]
-pub(crate) fn submit_skill_draft(
+pub(crate) async fn submit_skill_draft(
     skill_id: String,
     version: String,
+    scope: Option<crate::api::distribution::WorkbenchSubmissionScope>,
     state: State<'_, AgentState>,
 ) -> Result<crate::skill::authoring::AuthoringDraft, String> {
     require_dashboard(&state)?;
-    let draft =
-        crate::skill::authoring::read(&skill_id, &version).map_err(|error| error.to_string())?;
-    if !confirm_authoring_submission(
-        "Skill",
-        &draft.manifest.name,
-        &version,
-        &draft.candidate_sha256,
-    ) {
-        return Err("用户取消了 Skill 提审".to_string());
-    }
     let agent_id = local_worker_snapshot(&state.worker_status)
         .get("dashboard_agent_id")
         .and_then(|value| value.as_str())
         .unwrap_or_default()
         .to_string();
-    crate::skill::authoring::submit(&state.options, &agent_id, &skill_id, &version)
+    let options = state.options.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let draft = crate::skill::authoring::read(&skill_id, &version)
+            .map_err(|error| error.to_string())?;
+        if !confirm_authoring_submission(
+            "Skill",
+            &draft.manifest.name,
+            &version,
+            &draft.candidate_sha256,
+        ) {
+            return Err("用户取消了 Skill 提审".to_string());
+        }
+        crate::skill::authoring::submit_with_scope(
+            &options,
+            &agent_id,
+            &skill_id,
+            &version,
+            scope.as_ref(),
+        )
         .map_err(|error| error.to_string())
+    })
+    .await
+    .map_err(|error| error.to_string())?
 }
 
+// Call on a blocking worker. On Windows the native dialog runs a modal message
+// loop and opening it in a synchronous Tauri command stalls main-window IPC.
 fn confirm_authoring_submission(kind: &str, name: &str, version: &str, sha256: &str) -> bool {
     matches!(
         rfd::MessageDialog::new()
@@ -7669,10 +7723,14 @@ pub(crate) async fn resume_workflow_run(
 
 #[tauri::command]
 pub(crate) async fn start_workflow_run(
+    window: WebviewWindow,
     state: State<'_, AgentState>,
     package_id: String,
     input: serde_json::Value,
 ) -> Result<serde_json::Value, String> {
+    if window.label() != "main" {
+        return Err("Workflow launch requires the native user surface".into());
+    }
     let gateway = state.capability_gateway.clone();
     tauri::async_runtime::spawn_blocking(move || {
         start_workflow_with_gateway(gateway, &package_id, input).map_err(|error| error.to_string())
@@ -7955,7 +8013,8 @@ pub(crate) fn resume_workflow_with_gateway(
     let context = InvocationContext::new(
         crate::capability::types::InvocationSource::Workflow,
         "workflow-ui",
-    );
+    )
+    .with_trusted_workspace(interaction.workspace_ref.clone());
     let capabilities = gateway.list_capabilities(&context)?;
     let probe_context = context.clone().without_agent_core_run();
     let report = crate::workflow::preflight_with_connector_probes(
@@ -8075,7 +8134,16 @@ fn start_workflow_with_gateway(
     let context = InvocationContext::new(
         crate::capability::types::InvocationSource::Workflow,
         "workflow-ui",
+    )
+    .with_trusted_workspace(
+        input
+            .get("workspace_root")
+            .or_else(|| input.get("project_root"))
+            .and_then(Value::as_str)
+            .unwrap_or_default(),
     );
+    // This function is only reached from the native main-window launch form.
+    // Model/API scheduling receives its session context in a separate function.
     let (package, run) =
         prepare_workflow_run(gateway.clone(), package_id, input.clone(), &context)?;
     dispatch_run_in_background(gateway, context, package, run.run_id.clone(), input)?;
@@ -8186,7 +8254,13 @@ fn prepare_workflow_run(
     }
     let runner = crate::workflow::WorkflowRunner::open_default()?;
     let request_id = format!("{}:{}", context.request_id, crate::workflow_request_id());
-    let run = runner.start("local-agent", &package, &request_id, &input)?;
+    let run = runner.start_in_workspace(
+        "local-agent",
+        &package,
+        &request_id,
+        &input,
+        &context.trusted_workspace_ref,
+    )?;
     Ok((package, run))
 }
 
@@ -8489,7 +8563,8 @@ fn workflow_interaction_request(
             "step_id": run.current_step_id,
             "kind": "approval",
             "title": format!("{}等待审批", step_title),
-            "description": if risk_level.is_empty() { "确认后继续执行此步骤".to_string() } else { format!("风险等级 {}，确认后继续执行此步骤", risk_level) },
+            "description": if let Some(target) = event.payload.get("execution_target").filter(|v| !v.is_null()) { format!("风险等级 {}，执行目标：{}",risk_level,target) } else if risk_level.is_empty() { "确认后继续执行此步骤".to_string() } else { format!("风险等级 {}，确认后继续执行此步骤", risk_level) },
+            "execution_target": event.payload.get("execution_target"),
             "required_action": "approve_or_reject",
             "status": "pending",
             "source_event_id": event.event_id,
@@ -9739,6 +9814,9 @@ mod tests {
             description: String::new(),
             docs_url: String::new(),
             verify_capability: String::new(),
+            broker_capabilities: Vec::new(),
+            secure_import: None,
+            workspace_binding: None,
         };
         let existing = crate::store::plugin_credentials::PluginCredentialStatus {
             id: request.id.clone(),
@@ -9762,4 +9840,34 @@ mod tests {
         missing.remove("username");
         assert!(validate_credential_fields(&request, &missing, &secret, &existing).is_err());
     }
+}
+
+#[tauri::command]
+pub(crate) async fn workbench_submission_request(
+    operation: String,
+    params: Vec<(String, String)>,
+    payload: Option<serde_json::Value>,
+    submission_id: Option<String>,
+    state: State<'_, AgentState>,
+) -> Result<serde_json::Value, String> {
+    require_dashboard(&state)?;
+    let options = state.options.clone();
+    let agent_id = local_worker_snapshot(&state.worker_status)
+        .get("dashboard_agent_id")
+        .and_then(|value| value.as_str())
+        .unwrap_or_default()
+        .to_string();
+    tauri::async_runtime::spawn_blocking(move || {
+        crate::api::distribution::workbench_submission_request(
+            &options,
+            &agent_id,
+            &operation,
+            &params,
+            payload.as_ref(),
+            submission_id.as_deref(),
+        )
+        .map_err(|error| error.to_string())
+    })
+    .await
+    .map_err(|error| error.to_string())?
 }

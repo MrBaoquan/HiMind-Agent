@@ -441,7 +441,7 @@ fn agent_run_invocation_context(
         InvocationSource::DashboardWorker,
         format!("dashboard-user:{}", claim.run.created_by_user_id.trim()),
     )
-    .with_workspace_ref(claim.workspace_path.clone())
+    .with_trusted_workspace(claim.workspace_path.clone())
     .with_device_id(crate::agent_core_service::current_device_id(
         &options.state_path,
     ))
