@@ -17,12 +17,16 @@ pub(crate) async fn invoke_managed_session(
             | "settings"
             | "model.set"
             | "result.reveal"
+            | "artifact.list"
+            | "artifact.link"
+            | "artifact.source"
             | "list"
             | "update"
             | "send"
             | "steer"
             | "select_files"
             | "select_image"
+            | "paste_image"
             | "release_image"
             | "snapshot"
             | "interrupt"
@@ -35,6 +39,25 @@ pub(crate) async fn invoke_managed_session(
     }
     let gateway = state.capability_gateway.clone();
     tauri::async_runtime::spawn_blocking(move || {
+        if matches!(
+            operation.as_str(),
+            "artifact.list" | "artifact.link" | "artifact.source"
+        ) {
+            let id = input["session_id"].as_str().ok_or("SESSION_NOT_FOUND")?;
+            let session = gateway
+                .invoke(
+                    &InvocationContext::tauri(),
+                    "workspace.session.managed.get",
+                    json!({"session_id":id}),
+                )
+                .map_err(|error| error.to_string())?;
+            let reference = serde_json::from_value(session["session"].clone())
+                .map_err(|error| error.to_string())?;
+            return crate::session_service::workflow_artifacts::invoke(
+                &operation, input, reference,
+            )
+            .map_err(|error| error.to_string());
+        }
         if operation == "result.reveal" {
             #[derive(serde::Deserialize)]
             #[serde(deny_unknown_fields)]
@@ -99,16 +122,20 @@ pub(crate) async fn invoke_managed_session(
                 writable,
             );
         }
-        if matches!(operation.as_str(), "select_image" | "release_image") {
+        if matches!(
+            operation.as_str(),
+            "select_image" | "paste_image" | "release_image"
+        ) {
+            use crate::session_service::runtime::codex_images;
             let id = input["session_id"].as_str().ok_or("SESSION_NOT_FOUND")?;
-            let session = gateway
+            let status = gateway
                 .invoke(
                     &InvocationContext::tauri(),
                     "workspace.session.managed.get",
                     json!({"session_id":id}),
                 )
                 .map_err(|error| error.to_string())?;
-            let session = &session["session"];
+            let session = &status["session"];
             if session["runtime_provider"] != crate::runtime::PROVIDER_CODEX {
                 return Err("SESSION_RUNTIME_PROVIDER_UNSUPPORTED".into());
             }
@@ -117,13 +144,26 @@ pub(crate) async fn invoke_managed_session(
                     .as_str()
                     .filter(|grant| grant.len() == 36)
                     .ok_or("CODEX_IMAGE_SELECTION_EXPIRED")?;
-                crate::session_service::runtime::codex_images::revoke(id, grant)
-                    .map_err(str::to_owned)?;
+                codex_images::revoke(id, grant).map_err(str::to_owned)?;
                 return Ok(json!({"released":true}));
+            }
+            if status["deleted"] == true {
+                return Err("SESSION_DELETED".into());
+            }
+            if status.pointer("/runtime_capabilities/supports_image_context")
+                != Some(&Value::Bool(true))
+            {
+                return Err("SESSION_RUNTIME_PROVIDER_UNSUPPORTED".into());
             }
             let workspace = session["workspace_ref"]
                 .as_str()
                 .ok_or("SESSION_WORKSPACE_REQUIRED")?;
+            if operation == "paste_image" {
+                let encoded = input["image_base64"]
+                    .as_str()
+                    .ok_or("CODEX_IMAGE_INVALID")?;
+                return codex_images::paste(id, encoded).map_err(str::to_owned);
+            }
             let Some(path) = rfd::FileDialog::new()
                 .set_title("选择本轮发送给 Codex 的图片")
                 .add_filter("PNG 或 JPEG", &["png", "jpg", "jpeg"])
@@ -132,12 +172,8 @@ pub(crate) async fn invoke_managed_session(
             else {
                 return Ok(Value::Null);
             };
-            return crate::session_service::runtime::codex_images::select_file(
-                id,
-                std::path::Path::new(workspace),
-                &path,
-            )
-            .map_err(str::to_owned);
+            return codex_images::select_file(id, std::path::Path::new(workspace), &path)
+                .map_err(str::to_owned);
         }
         let include_preview = input["direction"] != "before";
         let mut result = gateway
@@ -161,6 +197,13 @@ pub(crate) async fn invoke_managed_session(
                     }
                     Some(deepseek_harness::PROVIDER) => {
                         deepseek_harness::read_preview(session["workspace_ref"].as_str()?, id)
+                    }
+                    Some(crate::runtime::acp::managed::OPENCODE_PROVIDER) => {
+                        deepseek_harness::read_preview_for(
+                            crate::runtime::acp::managed::Backend::OpenCode,
+                            session["workspace_ref"].as_str()?,
+                            id,
+                        )
                     }
                     _ => None,
                 }

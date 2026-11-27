@@ -7,6 +7,7 @@ import { BusyIndicator } from './components/BusyIndicator';
 import { ConfirmProvider, useConfirm } from './components/ConfirmDialog';
 import { NotificationCenter, PageHeader } from './components/Common';
 import { Shell, type ActiveRunSummary } from './components/Shell';
+import { workflowActivity } from './pages/workflowActivity';
 import { SettingsWindow } from './components/SettingsWindow';
 import { isSettingsRailKey, settingsRailKey, settingsRailNavigation, settingsRoute, type SettingsSection, type SettingsTab, type SettingsWindowPanel } from './settingsModel';
 import { lazyNamed } from './utils/lazyNamed';
@@ -41,7 +42,7 @@ import { agentApi, type AIServiceListResult, type AIServiceTemplateListResult, t
 
 import { hydrateWorkflowOptionSources } from './pages/workflowOptionSources';
 import { useMissionCatalog } from './pages/useMissionCatalog';
-import { EMPTY_TASK_CONTEXT, missionTodo, workflowNeedsUser, type TaskListContext } from './pages/taskCenterModel';
+import { EMPTY_TASK_CONTEXT, missionTodo, workflowNeedsUser, workflowWaitingNotification, type TaskListContext } from './pages/taskCenterModel';
 import { MISSION_OPEN_EVENT, missionIdFromBootstrap, type MissionOpenBootstrap } from './pages/missionDeepLink';
 import { errorDetail, formatError, type InstalledKind, type NavigationTarget, type PageKey, type UiMessage } from './types';
 import { listen } from '@tauri-apps/api/event';
@@ -583,10 +584,10 @@ function AgentApp() {
       }
     });
   }
-  async function refreshAcpRuntimeProfiles() {
+  async function refreshAcpRuntimeProfiles(options?: { force?: boolean }) {
     return singleFlight('acp-runtime-profiles', async () => {
       setAcpRuntimeProfiles(await agentApi.acpRuntimeProfiles());
-    });
+    }, options);
   }
   async function refreshApprovals() {
     return singleFlight('approvals', async () => {
@@ -1236,11 +1237,13 @@ function AgentApp() {
 
   useEffect(() => {
     if (!workflowCenter) return;
-    for (const item of workflowCenter.runs.filter(run => run.run.status === 'waiting')) {
+    for (const item of workflowCenter.runs) {
+      const message = workflowWaitingNotification(item);
+      if (!message) continue;
       const notificationKey = `${item.run.run_id}:${item.run.current_step_id}`;
       if (notifiedWorkflowApprovals.current.has(notificationKey)) continue;
       notifiedWorkflowApprovals.current.add(notificationKey);
-      notify('info', `工作流“${item.workflow_name || item.workflow_id}”正在等待${item.waiting_kind === 'feedback' ? '反馈' : '审批'}，请前往“待处理”处理。`);
+      notify('info', message);
     }
   }, [workflowCenter]);
 
@@ -1621,7 +1624,7 @@ function AgentApp() {
   async function buildOneProject(
     projectId: string,
     onProgress?: (stage: 'building' | 'activating' | 'refreshing') => void,
-    deferCapabilityRefresh = false,
+    deferDerivedRefresh = false,
   ) {
     onProgress?.('building');
     const candidate = await agentApi.buildExtensionProject(projectId);
@@ -1663,9 +1666,7 @@ function AgentApp() {
       }
     }
     onProgress?.('refreshing');
-    if (deferCapabilityRefresh) {
-      await refreshDevelopment(true);
-    } else {
+    if (!deferDerivedRefresh) {
       await Promise.all([
         refreshDevelopment(true),
         refreshPlugins(),
@@ -1679,11 +1680,11 @@ function AgentApp() {
   async function buildOneProjectAutomatically(
     projectId: string,
     onProgress?: (stage: ExtensionBuildStage) => void,
-    deferCapabilityRefresh = false,
+    deferDerivedRefresh = false,
   ) {
     for (let attempt = 0; ; attempt += 1) {
       try {
-        await buildOneProject(projectId, onProgress, deferCapabilityRefresh);
+        await buildOneProject(projectId, onProgress, deferDerivedRefresh);
         return;
       } catch (error) {
         const message = formatError(error, '');
@@ -1706,22 +1707,35 @@ function AgentApp() {
       throw new Error(`依赖无法自动解析：${plan.blockers.map(blocker => blocker.message).join('；')}`);
     }
     if (!plan.order.length) throw new Error('没有可构建的扩展项目');
+    let buildFailure: Error | null = null;
     for (let index = 0; index < plan.order.length; index += 1) {
       const node = plan.nodes.find(item => item.project_id === plan.order[index]);
       try {
-        await buildOneProjectAutomatically(plan.order[index], undefined, true);
+        const currentProjectId = plan.order[index];
+        await buildOneProjectAutomatically(currentProjectId, currentProjectId === projectId ? onProgress : undefined, true);
       } catch (error) {
         const prefix = node ? `${node.name}：` : '';
-        throw new Error(`自动构建依赖链失败，${prefix}${formatError(error, '构建失败')}`);
+        buildFailure = new Error(`自动构建依赖链失败，${prefix}${formatError(error, '构建失败')}`);
+        break;
       }
     }
     onProgress?.('refreshing');
-    await Promise.all([
-      refreshDevelopment(true),
-      refreshPlugins(),
-      refreshSkills(),
-      refreshWorkflowCenter(false, true),
-    ]);
+    let refreshFailure: unknown;
+    try {
+      await Promise.all([
+        refreshDevelopment(true),
+        refreshPlugins(),
+        refreshSkills(),
+        refreshWorkflowCenter(false, true),
+      ]);
+    } catch (error) {
+      refreshFailure = error;
+    }
+    if (buildFailure && refreshFailure) {
+      throw new Error(`${buildFailure.message}；构建状态刷新失败：${formatError(refreshFailure, '刷新失败')}`);
+    }
+    if (buildFailure) throw buildFailure;
+    if (refreshFailure) throw refreshFailure;
   }
 
   const availablePlugins = useMemo(() => {
@@ -2090,26 +2104,15 @@ function AgentApp() {
       workspaceTarget={builtinAiWorkspaceRequest.target}
       workspaceRequestRevision={builtinAiWorkspaceRequest.revision}
       onOpenHelp={() => navigate('help')}
+      onOpenWorkflowRun={runId => navigate({ page: 'workflows', runId })}
     />;
 
   const workflowUserTodos = (workflowCenter?.runs || []).filter(workflowNeedsUser);
   const missionTodos = missionCatalog.missions.flatMap(mission => { const todo = missionTodo(mission, missionCatalog.activities); return todo ? [todo] : []; });
   const workflowApprovalCount = workflowUserTodos.length + missionTodos.length;
-  // 顶栏状态入口、侧栏徽标、常驻运行条共用同一份口径：排队、运行、等待处理的运行都算「在跑」。
-  const activeRuns = (workflowCenter?.runs || []).filter(item => ['queued', 'running', 'waiting'].includes(item.run.status));
-  const activeRunCount = activeRuns.length;
-  // 常驻运行条只需要一条代表：第一条在跑的运行 + 同时在跑的总数。
-  const primaryRun = activeRuns[0] || null;
-  const activeRunSummary: ActiveRunSummary | null = primaryRun ? {
-    title: `工作流 · ${primaryRun.workflow_name || primaryRun.workflow_id || '本机运行'}`,
-    runId: primaryRun.run.run_id,
-    // 等待交互的运行要点名「等待你的处理」，让常驻条和「待处理」对得上。
-    stage: primaryRun.waiting_kind && primaryRun.waiting_kind !== 'external_wait'
-      ? '等待你的处理'
-      : primaryRun.current_step_title || primaryRun.business_stage || '运行中',
-    startedAt: primaryRun.run.created_at,
-    count: activeRuns.length,
-  } : null;
+  const workflowStatus = workflowActivity(workflowCenter?.runs || []);
+  const activeRunCount = workflowStatus.runningCount;
+  const activeRunSummary: ActiveRunSummary | null = workflowStatus.summary;
 
   /// 「我的能力」的类型页签：切换时记住选择，跨页跳转（市场"管理"、快捷工具"更多"）也落到指定页签。
   function openInstalled(kind?: InstalledKind) {
@@ -2313,9 +2316,9 @@ function AgentApp() {
           setAiOperation(null);
         }
       }}
-      onSaveAcpProfile={async (input) => { try { await agentApi.saveAcpRuntimeProfile(input); await refreshAcpRuntimeProfiles(); notify('success', '运行环境已保存'); } catch (error) { notify('error', formatError(error, '保存运行环境失败')); throw error; } }}
-      onSetAcpProfileEnabled={(providerId, enabled) => run(async () => { await agentApi.setAcpRuntimeProfileEnabled(providerId, enabled); await refreshAcpRuntimeProfiles(); }, enabled ? '运行环境已启用' : '运行环境已停用', '更新运行环境状态失败')}
-      onRemoveAcpProfile={(providerId) => run(async () => { await agentApi.removeAcpRuntimeProfile(providerId); await refreshAcpRuntimeProfiles(); }, '运行环境已删除', '删除运行环境失败')}
+      onSaveAcpProfile={async (input) => { try { await agentApi.saveAcpRuntimeProfile(input); await refreshAcpRuntimeProfiles({ force: true }); notify('success', '运行环境已保存'); } catch (error) { notify('error', formatError(error, '保存运行环境失败')); throw error; } }}
+      onSetAcpProfileEnabled={(providerId, enabled) => run(async () => { await agentApi.setAcpRuntimeProfileEnabled(providerId, enabled); await refreshAcpRuntimeProfiles({ force: true }); }, enabled ? '运行环境已启用' : '运行环境已停用', '更新运行环境状态失败')}
+      onRemoveAcpProfile={(providerId) => run(async () => { await agentApi.removeAcpRuntimeProfile(providerId); await refreshAcpRuntimeProfiles({ force: true }); }, '运行环境已删除', '删除运行环境失败')}
     />;
     if (page === 'inbox') return <InboxPage
       approvals={approvals}
@@ -2513,7 +2516,7 @@ function AgentApp() {
     />;
     // 「我的能力」：自己装的 + 组织配发的。类型是页内页签，页面标题归容器，
     // 所以三个类型视图都按"只出内容与动作区"的方式嵌进来。
-    if (page === 'workspaces') return <WorkspaceRegistryPage />;
+    if (page === 'workspaces') return <WorkspaceRegistryPage onOpenWorkflowRun={runId => navigate({ page: 'workflows', runId })} />;
     if (page === 'installed') return <InstalledPage
       kind={installedKind}
       dashboardEnabled={dashboardEnabled()}
@@ -2759,7 +2762,13 @@ function AgentApp() {
           const succeeded = new Set<string>();
           for (let index = 0; index < projects.length; index += 1) {
             const project = projects[index];
-            onProgress?.({ done: index + 1, total: projects.length, name: project.name });
+            const reportProgress = (stage: ExtensionBuildStage) => onProgress?.({
+              done: index + 1,
+              total: projects.length,
+              name: project.name,
+              stage,
+            });
+            reportProgress('building');
             const missing = project.dependencies.filter(
               dependency => projects.some(item => item.extensionId === dependency) && !succeeded.has(dependency),
             );
@@ -2768,13 +2777,19 @@ function AgentApp() {
               continue;
             }
             try {
-              await buildOneProjectAutomatically(project.id, undefined, true);
+              await buildOneProjectAutomatically(project.id, reportProgress, true);
               succeeded.add(project.extensionId);
             } catch (error) {
               failures.push({ name: project.name, message: formatError(error, '构建失败') });
             }
           }
           // 派生视图整批刷一次：逐项各刷一遍，在 28 项的批次里就是上百次全量刷新。
+          onProgress?.({
+            done: projects.length,
+            total: projects.length,
+            name: projects.length ? projects[projects.length - 1].name : '',
+            stage: 'refreshing',
+          });
           await Promise.all([
             refreshDevelopment(true),
             refreshPlugins(),

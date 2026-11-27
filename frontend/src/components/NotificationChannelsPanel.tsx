@@ -7,7 +7,7 @@ import { formatError } from '../types';
 /**
  * 通知通道设置面板。
  *
- * 定位：把「审批卡住 / 运行失败」这类执行侧事实推到人手上，而不是等人来开界面。
+ * 把审批请求、运行失败和定时协作结果推给用户。
  * 明确不做的：这里不接收消息、不承载会话——入站渠道归工作台，Agent 只负责出站。
  */
 
@@ -23,6 +23,7 @@ const KIND_OPTIONS: Array<{ value: string; label: string; hint: string }> = [
 const EVENT_OPTIONS: Array<{ value: string; label: string }> = [
   { value: 'approval.requested', label: '需要审批' },
   { value: 'run.failed', label: '运行失败' },
+  { value: 'scheduled_mission.terminal', label: '定时协作结束' },
 ];
 
 const RISK_OPTIONS: Array<{ value: string; label: string }> = [
@@ -123,7 +124,7 @@ export function NotificationChannelsPanel() {
         <div>
           <strong>外部通知</strong>
           {/* 只写后果，不介绍功能：这里最需要讲清的是「发出去的是什么、收不到的后果」。 */}
-          <span>审批和运行失败时推送到群里。只推摘要，不含代码、产物路径或凭据。</span>
+          <span>接收审批、运行失败和定时协作结果。只推摘要，不含代码、产物路径或凭据。</span>
         </div>
         <button type="button" className="btn" onClick={() => setDraft({ ...EMPTY_DRAFT, id: `channel-${Date.now().toString(36)}` })}>
           <Plus size={14} />添加通道
@@ -137,7 +138,7 @@ export function NotificationChannelsPanel() {
       ) : channels.length === 0 ? (
         <div className="notification-channels-empty">
           <Bell size={18} aria-hidden="true" />
-          <span>还没有配置通道。添加后，审批请求和运行失败会主动推给你。</span>
+          <span>还没有配置通道。添加后可选择接收哪些通知。</span>
         </div>
       ) : (
         <ul className="notification-channels-list">

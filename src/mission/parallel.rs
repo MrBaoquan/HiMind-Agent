@@ -619,6 +619,7 @@ mod tests {
                 acceptance_criteria: Vec::new(),
                 required_checks: vec!["cargo test".into()],
                 execution: ExecutionBinding {
+                    runtime_instance_id: None,
                     expert: None,
                     executor: "himind.builtin".into(),
                     model: String::new(),
@@ -629,6 +630,7 @@ mod tests {
             },
             status: TaskStatus::Ready,
             attempt_run_id: String::new(),
+            attempt_resolution: None,
             verification_run_id: String::new(),
             verification_passed: None,
             evidence_refs: Vec::new(),

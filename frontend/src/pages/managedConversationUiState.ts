@@ -4,9 +4,11 @@ export type ConversationReadingPosition = { top: number; follow: boolean; anchor
 export type ManagedSubmission = { requestId: string; turnId?: string; providerRequestId?: string; hadAttachments?: boolean };
 export type ManagedConversationUiState = {
   selectedSessionId: string | null;
+  firstDrafts?: Record<string, string>;
   drafts: Record<string, string>;
   reading: Record<string, ConversationReadingPosition>;
   defaultProvider?: ManagedProvider;
+  defaultOpenCodeInstance?: string;
   lastSubmission?: Record<string, ManagedSubmission>;
 };
 
@@ -55,12 +57,16 @@ export function readManagedConversationUiState(projectId: string, storage: Stora
     const defaultProvider = typeof value.defaultProvider === 'string' && Object.prototype.hasOwnProperty.call(managedProviderNames, value.defaultProvider)
       ? value.defaultProvider as ManagedProvider
       : undefined;
+    const defaultOpenCodeInstance = typeof value.defaultOpenCodeInstance === 'string'
+      && /^acp\.[A-Za-z0-9._-]{1,64}$/.test(value.defaultOpenCodeInstance)
+      && value.defaultOpenCodeInstance.trim() === value.defaultOpenCodeInstance ? value.defaultOpenCodeInstance : undefined;
     const lastSubmission = boundedEntries(value.lastSubmission, item => {
       if (!isRecord(item) || typeof item.requestId !== 'string' || !/^[A-Za-z0-9_.:-]{8,128}$/.test(item.requestId)) return null;
       const identity = (value: unknown) => typeof value === 'string' && value.length > 0 && value.length <= 512 && !/[\u0000-\u001f\u007f]/.test(value) ? value : undefined;
       return { requestId: item.requestId, ...(identity(item.turnId) ? { turnId: identity(item.turnId) } : {}), ...(identity(item.providerRequestId) ? { providerRequestId: identity(item.providerRequestId) } : {}), ...(item.hadAttachments === true ? { hadAttachments: true } : {}) };
     });
-    return { selectedSessionId, drafts, reading, ...(defaultProvider ? { defaultProvider } : {}), ...(Object.keys(lastSubmission).length ? { lastSubmission } : {}) };
+    const firstDrafts = boundedEntries(value.firstDrafts, item => typeof item === 'string' && item ? item.slice(0, MAX_DRAFT_LENGTH) : null);
+    return { selectedSessionId, drafts, reading, ...(Object.keys(firstDrafts).length ? { firstDrafts } : {}), ...(defaultProvider ? { defaultProvider } : {}), ...(defaultOpenCodeInstance ? { defaultOpenCodeInstance } : {}), ...(Object.keys(lastSubmission).length ? { lastSubmission } : {}) };
   } catch {
     return emptyState();
   }
@@ -74,7 +80,9 @@ export function writeManagedConversationUiState(
   const bounded = {
     version: 1,
     selectedSessionId: state.selectedSessionId,
+    ...(state.firstDrafts ? { firstDrafts: boundedEntries(state.firstDrafts, item => typeof item === 'string' && item ? item.slice(0, MAX_DRAFT_LENGTH) : null) } : {}),
     ...(state.defaultProvider ? { defaultProvider: state.defaultProvider } : {}),
+    ...(state.defaultOpenCodeInstance ? { defaultOpenCodeInstance: state.defaultOpenCodeInstance } : {}),
     drafts: Object.fromEntries(Object.entries(state.drafts).slice(-MAX_SESSIONS)),
     reading: Object.fromEntries(Object.entries(state.reading).slice(-MAX_SESSIONS)),
     ...(state.lastSubmission ? { lastSubmission: Object.fromEntries(Object.entries(state.lastSubmission).slice(-MAX_SESSIONS)) } : {}),

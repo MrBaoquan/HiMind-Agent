@@ -79,7 +79,7 @@ pub(super) fn take(session_id: &str, id: &str) -> Result<Grant, &'static str> {
 pub(super) struct Scope {
     entries: Vec<Entry>,
     writable: bool,
-    // The lease follows the open handles, including through cancellation.
+    // Standalone file scopes own the lease until the owned bridge takes it.
     _lease: Option<crate::workspace_lease::RuntimeLeaseGuard>,
 }
 
@@ -203,6 +203,12 @@ impl Scope {
             writable: grant.writable,
             _lease: lease,
         })
+    }
+
+    pub(super) fn take_runtime_lease(
+        &mut self,
+    ) -> Option<crate::workspace_lease::RuntimeLeaseGuard> {
+        self._lease.take()
     }
 
     pub(super) fn writable(&self) -> bool {

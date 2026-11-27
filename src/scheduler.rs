@@ -23,7 +23,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 pub(crate) mod authorization;
 pub(crate) mod candidate;
 pub(crate) mod mission_runner;
-mod scheduled_mission;
+pub(crate) mod result_refs;
+pub(crate) mod scheduled_mission;
 
 const STORE_FILE: &str = "schedules.json";
 /// 上一版把计划存在 workflow-schedules.json，且只支持 Workflow 目标；读到就迁移成通用结构。
@@ -137,6 +138,12 @@ fn legacy_store_path() -> PathBuf {
 }
 
 pub(crate) fn load() -> Result<Vec<Schedule>, Box<dyn Error>> {
+    load_snapshot(true)
+}
+
+// Read capabilities may project a legacy store without migrating it. The host
+// tick and explicit mutations retain ownership of durable maintenance.
+fn load_snapshot(persist_migration: bool) -> Result<Vec<Schedule>, Box<dyn Error>> {
     let path = store_path();
     if let Some(items) = read_store(&path)? {
         return Ok(items);
@@ -170,7 +177,9 @@ pub(crate) fn load() -> Result<Vec<Schedule>, Box<dyn Error>> {
             next_run_at: item.next_run_at,
         })
         .collect::<Vec<_>>();
-    save(&migrated)?;
+    if persist_migration {
+        save(&migrated)?;
+    }
     Ok(migrated)
 }
 
@@ -475,7 +484,7 @@ fn scalar_text(value: &Value) -> String {
 }
 
 /// 把所有计划的冗余覆盖项清一遍；返回是否有改动。
-/// 读路径只做这一种无损改写，写完文件里留下的才是「真正需要覆盖的东西」。
+/// 仅在宿主 tick 中持久整理，不由只读列表请求触发。
 fn compact_overrides(items: &mut [Schedule]) -> bool {
     let presets = crate::workflow::load_run_presets().unwrap_or_default();
     let mut changed = false;
@@ -494,8 +503,14 @@ fn compact_overrides(items: &mut [Schedule]) -> bool {
 }
 
 /// 计划文件只记录派发结果；真实执行状态以本地 Run 台账为准。
-/// 读计划时同步一次，避免 UI 长期显示 accepted 而运行早已失败或完成。
+/// 宿主 tick 同步后保存，读取列表只返回上次已提交的投影。
 fn sync_last_run_states(items: &mut [Schedule]) -> Result<bool, Box<dyn Error>> {
+    if !items
+        .iter()
+        .any(|item| item.kind != "mission" && !item.last_run_id.trim().is_empty())
+    {
+        return Ok(false);
+    }
     let ledger = crate::store::local_runs::LocalRunLedger::open_default()?;
     let mut changed = false;
     for item in items.iter_mut() {
@@ -533,24 +548,16 @@ fn sync_last_run_states(items: &mut [Schedule]) -> Result<bool, Box<dyn Error>> 
     Ok(changed)
 }
 
-/// 列出计划，并按需要补齐 `next_run_at`（例如计划写入后 Agent 重启过）。
+/// Read a snapshot. Derive a missing next time for display without changing
+/// cron cursors, migrating stores, reconciling Missions or sending notifications.
 pub(crate) fn list(now: i64) -> Result<Value, Box<dyn Error>> {
-    let _lock = lock(&store_path())?;
-    let mut items = load()?;
-    let mut changed = false;
+    let mut items = load_snapshot(false)?;
     for item in items.iter_mut() {
         if item.next_run_at.is_empty() {
             if let Ok(next) = schedule_next_after(&item.cron, now) {
                 item.next_run_at = next.to_string();
-                changed = true;
             }
         }
-    }
-    // 顺手把「抄自预设」的键清掉：这样用户改一次预设，所有引用它的计划都跟上。
-    changed |= compact_overrides(&mut items);
-    changed |= sync_last_run_states(&mut items)?;
-    if changed {
-        save(&items)?;
     }
     for item in items.iter_mut().filter(|item| item.kind == "mission") {
         if let Some(occurrence) = scheduled_mission::latest(&item.id)? {
@@ -570,6 +577,15 @@ pub(crate) fn list(now: i64) -> Result<Value, Box<dyn Error>> {
 }
 
 pub(crate) fn set(input: &Value, now: i64) -> Result<Value, Box<dyn Error>> {
+    set_inner(input, now, false)
+}
+
+#[cfg(test)]
+fn set_historical_fixture(input: &Value, now: i64) -> Result<Value, Box<dyn Error>> {
+    set_inner(input, now, true)
+}
+
+fn set_inner(input: &Value, now: i64, historical_fixture: bool) -> Result<Value, Box<dyn Error>> {
     let kind = input
         .get("kind")
         .and_then(Value::as_str)
@@ -629,7 +645,6 @@ pub(crate) fn set(input: &Value, now: i64) -> Result<Value, Box<dyn Error>> {
             return Err(format!("Workflow 启动预设不存在或不属于目标：{preset_id}").into());
         }
     }
-    let next_run_at = schedule_next_after(cron, now)?;
     let enabled = input
         .get("enabled")
         .and_then(Value::as_bool)
@@ -649,60 +664,77 @@ pub(crate) fn set(input: &Value, now: i64) -> Result<Value, Box<dyn Error>> {
 
     let _lock = lock(&store_path())?;
     let mut items = load()?;
-    let previous = items.iter().find(|item| item.id == id);
-    // Turning off the exact saved plan never grants or changes authority.
-    // Compare under the store lock so a stale edit cannot disable a new plan.
-    let disabling_unchanged_mission = !enabled
-        && kind == "mission"
-        && previous.is_some_and(|saved| {
-            saved.kind == kind
-                && saved.name == name
-                && saved.target_id == target_id
-                && saved.preset_id == preset_id
-                && saved.cron == cron
-                && saved.input == run_input
-                && saved.execution == execution
+    let existing = items.iter().position(|item| item.id == id);
+    if kind == "mission" && !enabled {
+        if let Some(index) = existing {
+            let record = &mut items[index];
+            if record.kind == kind
+                && record.name == name
+                && record.target_id == target_id
+                && record.preset_id == preset_id
+                && record.cron == cron
+                && record.execution == execution
+                && record.input == run_input
+            {
+                // A pure pause keeps the frozen input and historical receipts.
+                // Neither a missing workspace nor expired approval blocks it.
+                if record.enabled {
+                    record.enabled = false;
+                    record.updated_at = now.to_string();
+                    save(&items)?;
+                }
+                return Ok(json!({
+                    "saved": true,
+                    "schedule": schedule_json(&items[index]),
+                    "store_path": store_path().to_string_lossy().to_string(),
+                }));
+            }
+        }
+    }
+    if kind == "mission"
+        && !historical_fixture
+        && !scheduled_mission::has_native_development_scope(&run_input)
+    {
+        return Err(scheduled_mission::NATIVE_DEVELOPMENT_REQUIRED.into());
+    }
+    let next_run_at = schedule_next_after(cron, now)?;
+    let mut record = existing
+        .map(|index| items[index].clone())
+        .unwrap_or_else(|| Schedule {
+            id: id.clone(),
+            name: name.clone(),
+            kind: kind.clone(),
+            target_id: target_id.clone(),
+            preset_id: preset_id.clone(),
+            input: json!({}),
+            mission_workspace_root: String::new(),
+            execution: ScheduleExecution::default(),
+            cron: cron.to_string(),
+            enabled: true,
+            created_at: now.to_string(),
+            updated_at: String::new(),
+            last_run_at: String::new(),
+            last_run_id: String::new(),
+            last_status: String::new(),
+            last_error: String::new(),
+            next_run_at: String::new(),
         });
-    let mut record = previous.cloned().unwrap_or_else(|| Schedule {
-        id: id.clone(),
-        name: name.clone(),
-        kind: kind.clone(),
-        target_id: target_id.clone(),
-        preset_id: preset_id.clone(),
-        input: json!({}),
-        mission_workspace_root: String::new(),
-        execution: ScheduleExecution::default(),
-        cron: cron.to_string(),
-        enabled: true,
-        created_at: now.to_string(),
-        updated_at: String::new(),
-        last_run_at: String::new(),
-        last_run_id: String::new(),
-        last_status: String::new(),
-        last_error: String::new(),
-        next_run_at: String::new(),
-    });
     let mission_workspace_root = if kind == "mission" {
         if !preset_id.is_empty() || execution != ScheduleExecution::default() {
             return Err("协作任务计划不接受工作流预设或执行入口".into());
         }
-        if disabling_unchanged_mission {
-            // Unavailable or moved workspaces should never prevent pausing a plan.
-            record.mission_workspace_root.clone()
-        } else {
-            let workspace_root = scheduled_mission::validate_target(&target_id, &run_input)?;
-            if record.kind == "mission"
-                && record.target_id == target_id
-                && !record.mission_workspace_root.is_empty()
-                && !crate::workspace_registry::paths_equal(
-                    &workspace_root,
-                    &record.mission_workspace_root,
-                )
-            {
-                return Err("登记工作区的实际路径已变化，请新建计划并核对工作区".into());
-            }
-            workspace_root
+        let workspace_root = scheduled_mission::validate_target(&target_id, &run_input)?;
+        if record.kind == "mission"
+            && record.target_id == target_id
+            && !record.mission_workspace_root.is_empty()
+            && !crate::workspace_registry::paths_equal(
+                &workspace_root,
+                &record.mission_workspace_root,
+            )
+        {
+            return Err("登记工作区的实际路径已变化，请新建计划并核对工作区".into());
         }
+        workspace_root
     } else {
         String::new()
     };
@@ -723,7 +755,7 @@ pub(crate) fn set(input: &Value, now: i64) -> Result<Value, Box<dyn Error>> {
     record.updated_at = now.to_string();
     record.next_run_at = next_run_at.to_string();
     record.last_error.clear();
-    if record.kind == "mission" && !disabling_unchanged_mission {
+    if record.kind == "mission" {
         authorization::validate_prospective_schedule(&record, now.max(0) as u64)?;
     }
     items.retain(|item| item.id != record.id);
@@ -860,6 +892,12 @@ fn busy_run_in(
 /// 触发所有到点的计划：派发目标、记录结果、推进下一次时间。
 pub(crate) fn run_due(gateway: CapabilityGateway, now: i64) -> Result<Value, Box<dyn Error>> {
     let _tick = lock(&store_path().with_file_name("schedules-tick"))?;
+    // Recover committed Mission results before loading or dispatching schedules.
+    // A missing/disabled schedule or a damaged schedule file must not make
+    // terminal recovery depend on a UI query or a successful dispatch.
+    if let Err(error) = scheduled_mission::reconcile_tracked() {
+        eprintln!("scheduled Mission reconciliation failed: {error}");
+    }
     let (mut fired, pending) = {
         let _lock = lock(&store_path())?;
         (prepare_schedules(now)?, scheduled_mission::pending()?)
@@ -886,7 +924,11 @@ pub(crate) fn run_due(gateway: CapabilityGateway, now: i64) -> Result<Value, Box
 fn prepare_schedules(now: i64) -> Result<Vec<Value>, Box<dyn Error>> {
     let mut items = load()?;
     let mut fired = Vec::new();
-    let mut changed = false;
+    let mut changed = compact_overrides(&mut items);
+    match sync_last_run_states(&mut items) {
+        Ok(run_states_changed) => changed |= run_states_changed,
+        Err(error) => eprintln!("scheduler run-state refresh failed: {error}"),
+    }
     for item in items.iter_mut() {
         if item.next_run_at.trim().is_empty() {
             if let Ok(next) = schedule_next_after(&item.cron, now) {
@@ -903,7 +945,7 @@ fn prepare_schedules(now: i64) -> Result<Vec<Value>, Box<dyn Error>> {
                 let scheduled_at = item.next_run_at.parse()?;
                 // Persist the trigger and full input before advancing the cursor.
                 let result = scheduled_mission::enqueue_automatic(item, scheduled_at, now)?;
-                if result.status == "missed" {
+                if matches!(result.status.as_str(), "missed" | "skipped") {
                     fired.push(serde_json::to_value(result)?);
                 }
                 item.next_run_at = next.to_string();
@@ -1077,15 +1119,19 @@ pub(crate) fn trigger_mission(
     }
     let occurrence = {
         let _lock = lock(&store_path())?;
-        let schedules = load()?;
-        scheduled_mission::enqueue_manual(&schedules, id, request_id, now)?
+        if let Some(record) = scheduled_mission::manual_replay(id, request_id)? {
+            record
+        } else {
+            let schedules = load()?;
+            scheduled_mission::enqueue_manual(&schedules, id, request_id, now)?
+        }
     };
     scheduled_mission::dispatch(occurrence)
 }
 
 /// 启动 Agent 内置调度线程。
 ///
-/// 每 30 秒检查一次计划文件；没有到点的计划时只做一次文件读取，开销可以忽略。
+/// 每 30 秒维护计划状态并恢复已提交的结果；没有到点计划也会执行恢复。
 /// 只有桌面 Agent 会启动它，MCP 伴生进程不重复调度。
 pub(crate) fn start_scheduler(gateway: CapabilityGateway) {
     let _ = std::thread::Builder::new()

@@ -297,7 +297,12 @@ mod tests {
             forged.call(json!({})).unwrap_err(),
             "SESSION_CONTROLLER_REJECTED"
         );
-        let origin = reqwest::blocking::Client::new()
+        // Exercise the local controller, regardless of host proxy settings.
+        let origin = reqwest::blocking::Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_secs(5))
+            .build()
+            .unwrap()
             .post(format!("http://127.0.0.1:{}/v1/control", client.port))
             .bearer_auth(&client.token)
             .header("Origin", "http://untrusted.example")

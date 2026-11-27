@@ -280,6 +280,7 @@ fn second_provider_queries_owned_mission_and_replays_frozen_status() -> TestResu
         title: "A14 fixture title outside the query projection".into(),
         objective: "Read the approved sample file".into(),
         workspace: MissionWorkspace {
+            execution_mode: String::new(),
             root: draft.canonical_root().into(),
             permission_mode: "workspace_write".into(),
             adjustment_mode: MissionAdjustmentMode::ConfirmChanges,

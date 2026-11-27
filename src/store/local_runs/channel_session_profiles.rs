@@ -953,12 +953,21 @@ mod tests {
         assert!(reopened.get_public_session_binding(ID).unwrap().is_none());
         assert_eq!(
             reopened
-                .session_catalog(10, 0, None, None, None, None)
+                .session_catalog(10, 0, None, None, None, None, false)
+                .unwrap()["total"],
+            0
+        );
+        assert_eq!(
+            reopened
+                .session_catalog(10, 0, None, None, None, None, true)
                 .unwrap()["total"],
             0
         );
         assert!(reopened
-            .update_session_organization(ID, Some("public rename"), None, None)
+            .update_session_organization(ID, Some("public rename"), None, None, None)
+            .is_err());
+        assert!(reopened
+            .update_session_organization(ID, None, None, None, Some(true))
             .is_err());
         assert!(reopened
             .managed_history_page(deepseek_harness::PROVIDER, NATIVE, None, None, 10)

@@ -1,4 +1,4 @@
-//! Task-owned model/list fixture for the full assignment and scheduler path.
+//! Task-owned model catalog fixture for the full assignment and scheduler path.
 //! The executable rejects every inference invocation and unknown RPC method.
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
@@ -95,6 +95,11 @@ fn main() {
  if args.iter().any(|a|a=="--version") {println!("codex-cli 0.167.0-fixture");return;}
  if !args.iter().any(|a|a=="app-server") {
   let mut log=fs::OpenOptions::new().append(true).create(true).open(env::var_os("HIMIND_CATALOG_TEST_LOG").unwrap()).unwrap();
+  if args[1..]==["debug", "models", "--bundled"] {
+   writeln!(log,"{{\"method\":\"bundled-model-catalog\"}}").unwrap();
+   println!("{{\"models\":[{{\"slug\":\"fixture\",\"tool_mode\":\"direct\"}}]}}");
+   return;
+  }
   if args.len()==3 && args[1]=="exec" && args[2]=="--help" {
    writeln!(log,"{{\"method\":\"exec-help-rejected-by-fixture\"}}").unwrap();
    std::process::exit(61);

@@ -1,6 +1,7 @@
 import type { AgentActivityItem, MissionEvent, MissionTaskView, MissionView } from '../services/agentApi';
 import { BusyIndicator } from '../components/BusyIndicator';
-import { eventLabel, missionNextAction, missionResponsibility, missionResumeAction, missionRunningTasks, missionRunningVerifications, missionSchedulingWait, missionTaskActivity, missionTaskExecutionLabel, missionWait, taskFailureReason, taskTitle } from './missionView';
+import { RunExecutorFacts } from '../components/WorkflowExecutorFacts';
+import { eventLabel, missionDeliveryUncertain, missionManualTakeoverRequired, missionNextAction, missionResponsibility, missionResumeAction, missionRunningTasks, missionRunningVerifications, missionSchedulingWait, missionTaskActivity, missionTaskAttemptResolution, missionTaskDeliveryUncertain, missionTaskExecutionLabel, missionWait, taskFailureReason, taskTitle } from './missionView';
 
 const normalizeEvent = (event: MissionEvent) => event.event_type.replace(/\./g, '_');
 
@@ -17,8 +18,10 @@ export function executionEventLabel(event: MissionEvent) {
 }
 
 export function missionWaitingReason(mission: MissionView) {
-  if (mission.status !== 'waiting') return '';
   const wait = missionWait(mission);
+  if (missionManualTakeoverRequired(mission)) return `回执待核对；需要人工接管，不自动重试${wait?.budget_reason ? `；预算限制：${wait.budget_reason}` : ''}`;
+  if (missionDeliveryUncertain(mission)) return '送达状态未知；先核对原执行与候选变更，不自动重试';
+  if (mission.status !== 'waiting') return '';
   if (!wait) return '等待原因未确认，请刷新状态';
   if (wait.budget_reason) return wait.budget_reason;
   return ({ budget_exhausted: '预算已用尽', environment_blocked: '命令环境需要处理', manual_pause: '已暂停后续派发',
@@ -44,6 +47,12 @@ function taskSituation(mission: MissionView, task: MissionTaskView, verification
   const dependencyReason = pendingDependencies.length ? `等待依赖通过验收：${pendingDependencies.map(id => taskTitle(mission, id)).join('、')}` : '';
   switch (task.status) {
     case 'running': {
+      if (['active', 'waiting'].includes(mission.status) && missionTaskAttemptResolution(task)) return {
+        status: '等待接管', wait: '回执待核对（送达状态未知）', next: '核对原轮次回执并人工接管；不自动重试',
+      };
+      if (missionTaskDeliveryUncertain(mission, task, activities)) return {
+        status: '执行回执待核对', wait: '送达状态未知；任务仍占用原执行位置', next: '查看原执行记录与候选变更；核对前不重试',
+      };
       const activity = missionTaskActivity(mission, task, activities);
       return { status: missionTaskExecutionLabel(mission, task, activities),
         wait: activity?.status === 'running' ? '无' : activity?.status === 'waiting' ? '执行器等待恢复或外部条件'
@@ -107,7 +116,8 @@ export function MissionExecutionOverview({ mission, events, activities = [] }: {
       const situation = taskSituation(mission, task, verificationLive, activities);
       const role = mission.assignment?.roles.find(value => value.role_id === task.spec.execution.role_id);
       const executor = executorLabels[task.spec.execution.executor] || task.spec.execution.executor;
-      const owner = task.status === 'awaiting_verification' ? '系统与独立核验专家' : `${role?.label || task.spec.execution.role_id || '未指派职责'}${executor ? ` · ${executor}` : ''}`;
+      const owner = ['active', 'waiting'].includes(mission.status) && missionTaskAttemptResolution(task) ? '你 · 回执核对与人工接管'
+        : task.status === 'awaiting_verification' ? '系统与独立核验专家' : `${role?.label || task.spec.execution.role_id || '未指派职责'}${executor ? ` · ${executor}` : ''}`;
       const taskEvent = latestEvent(events.filter(event => event.mission_id === mission.mission_id && event.task_id === task.spec.id));
       const schedulingReason = ['ready', 'blocked'].includes(task.status) ? missionSchedulingWait(mission, task.spec.id, events) : '';
       const live = running.some(value => value.spec.id === task.spec.id) || verificationLive;
@@ -115,10 +125,14 @@ export function MissionExecutionOverview({ mission, events, activities = [] }: {
         <span className="mission-task-status">{live ? <BusyIndicator size={12}/> : null}{situation.status}</span>
         <div><strong>{task.spec.title}</strong><dl className="task-facts">
           <div><dt>责任者</dt><dd>{owner}</dd></div>
+          <div><dt>计划配置实例</dt><dd><code>{task.spec.execution.runtime_instance_id ?? '执行器默认配置（未固定）'}</code></dd></div>
           <div><dt>等待原因</dt><dd>{task.status === 'failed' ? taskFailureReason(events, task.spec.id) || situation.wait : situation.wait}{schedulingReason ? <small>最近调度记录：{schedulingReason}</small> : null}</dd></div>
           <div><dt>最近活动</dt><dd><RecentEvent event={taskEvent}/></dd></div>
           <div><dt>下一步</dt><dd>{situation.next}</dd></div>
-        </dl></div>
+        </dl>
+        {task.attempt_run_id ? <RunExecutorFacts key={task.attempt_run_id} runId={task.attempt_run_id} title="实现运行实例记录" /> : null}
+        {task.verification_run_id && task.verification_run_id !== task.attempt_run_id ? <RunExecutorFacts key={task.verification_run_id} runId={task.verification_run_id} title="核验运行实例记录" /> : null}
+        </div>
       </article>;
     })}</div> : <p>尚无实际执行任务；确认计划后显示任务状态。</p>}
     <p>下一步：{missionNextAction(mission, events, activities)}</p>

@@ -1,0 +1,809 @@
+{
+  "sources": {
+    "himind-composer-v03.html": "db8c0c3874930ffe2df92eb19277bb48b2b03a70756bd63f688b0f5c92fc0779",
+    "himind-visual-style-v03.md": "f74b0c3089b9556512d34ce3300f7ae5aa8333861f37401f816fb75931417b7c"
+  },
+  "browser": "Microsoft Edge 150.0.4078.48",
+  "deviceScaleFactor": 1,
+  "pointer": "fine",
+  "screenshots": [
+    {
+      "png": "reference-desktop-light.png",
+      "sha256": "6008c07662e2563334e7af0390d98e4cc325bb35f0184aef11c2cdc10244b235",
+      "theme": "light",
+      "scenario": "desktop",
+      "metrics": {
+        "viewport": [
+          1440,
+          900
+        ],
+        "document": [
+          1440,
+          900
+        ],
+        "frame": {
+          "x": 0,
+          "y": 0,
+          "width": 1440,
+          "height": 900
+        },
+        "history": {
+          "x": 1,
+          "y": 1,
+          "width": 208,
+          "height": 898
+        },
+        "main": {
+          "x": 209,
+          "y": 1,
+          "width": 1230,
+          "height": 898
+        },
+        "messages": {
+          "x": 464,
+          "y": 55,
+          "width": 720,
+          "height": 717
+        },
+        "composer": {
+          "x": 464,
+          "y": 772,
+          "width": 720,
+          "height": 108
+        },
+        "add": {
+          "x": 477,
+          "y": 829,
+          "width": 40,
+          "height": 40
+        },
+        "sendOrStop": {
+          "x": 1131,
+          "y": 829,
+          "width": 40,
+          "height": 40
+        },
+        "thumbnail": null,
+        "composerBorder": "1px",
+        "composerRadius": "24px",
+        "canvasColor": "rgb(254, 254, 255)",
+        "sidebarColor": "rgb(245, 245, 248)",
+        "composerColor": "rgb(255, 255, 255)",
+        "actionColor": "rgb(240, 239, 245)",
+        "actionName": "发送消息"
+      }
+    },
+    {
+      "png": "reference-narrow-light.png",
+      "sha256": "db68c62488d8a8371917d98b079fd25b9de071eab14284073b885710bf2b8c97",
+      "theme": "light",
+      "scenario": "narrow",
+      "metrics": {
+        "viewport": [
+          360,
+          680
+        ],
+        "document": [
+          360,
+          680
+        ],
+        "frame": {
+          "x": 0,
+          "y": 0,
+          "width": 360,
+          "height": 680
+        },
+        "history": null,
+        "main": {
+          "x": 1,
+          "y": 1,
+          "width": 358,
+          "height": 678
+        },
+        "messages": {
+          "x": 15,
+          "y": 55,
+          "width": 330,
+          "height": 497
+        },
+        "composer": {
+          "x": 15,
+          "y": 552,
+          "width": 330,
+          "height": 108
+        },
+        "add": {
+          "x": 28,
+          "y": 609,
+          "width": 40,
+          "height": 40
+        },
+        "sendOrStop": {
+          "x": 292,
+          "y": 609,
+          "width": 40,
+          "height": 40
+        },
+        "thumbnail": null,
+        "composerBorder": "1px",
+        "composerRadius": "24px",
+        "canvasColor": "rgb(254, 254, 255)",
+        "sidebarColor": "rgb(245, 245, 248)",
+        "composerColor": "rgb(255, 255, 255)",
+        "actionColor": "rgb(240, 239, 245)",
+        "actionName": "发送消息"
+      }
+    },
+    {
+      "png": "reference-empty-light.png",
+      "sha256": "065cd3bfe94797326bd5af32197e14feac73591acc61d410550d60ea0a169fde",
+      "theme": "light",
+      "scenario": "empty",
+      "metrics": {
+        "viewport": [
+          1440,
+          900
+        ],
+        "document": [
+          1440,
+          900
+        ],
+        "frame": {
+          "x": 0,
+          "y": 0,
+          "width": 1440,
+          "height": 900
+        },
+        "history": {
+          "x": 1,
+          "y": 1,
+          "width": 208,
+          "height": 898
+        },
+        "main": {
+          "x": 209,
+          "y": 1,
+          "width": 1230,
+          "height": 898
+        },
+        "messages": {
+          "x": 464,
+          "y": 55,
+          "width": 720,
+          "height": 717
+        },
+        "composer": {
+          "x": 464,
+          "y": 772,
+          "width": 720,
+          "height": 108
+        },
+        "add": {
+          "x": 477,
+          "y": 829,
+          "width": 40,
+          "height": 40
+        },
+        "sendOrStop": {
+          "x": 1131,
+          "y": 829,
+          "width": 40,
+          "height": 40
+        },
+        "thumbnail": null,
+        "composerBorder": "1px",
+        "composerRadius": "24px",
+        "canvasColor": "rgb(254, 254, 255)",
+        "sidebarColor": "rgb(245, 245, 248)",
+        "composerColor": "rgb(255, 255, 255)",
+        "actionColor": "rgb(240, 239, 245)",
+        "actionName": "发送消息"
+      }
+    },
+    {
+      "png": "reference-pasted-light.png",
+      "sha256": "a3309f5e3add8d95eda17541425c354d2aa4329063b7b5a97bb91aa13a0f16cb",
+      "theme": "light",
+      "scenario": "pasted",
+      "metrics": {
+        "viewport": [
+          1440,
+          900
+        ],
+        "document": [
+          1440,
+          900
+        ],
+        "frame": {
+          "x": 0,
+          "y": 0,
+          "width": 1440,
+          "height": 900
+        },
+        "history": {
+          "x": 1,
+          "y": 1,
+          "width": 208,
+          "height": 898
+        },
+        "main": {
+          "x": 209,
+          "y": 1,
+          "width": 1230,
+          "height": 898
+        },
+        "messages": {
+          "x": 464,
+          "y": 55,
+          "width": 720,
+          "height": 641
+        },
+        "composer": {
+          "x": 464,
+          "y": 696,
+          "width": 720,
+          "height": 184
+        },
+        "add": {
+          "x": 477,
+          "y": 829,
+          "width": 40,
+          "height": 40
+        },
+        "sendOrStop": {
+          "x": 1131,
+          "y": 829,
+          "width": 40,
+          "height": 40
+        },
+        "thumbnail": {
+          "x": 481,
+          "y": 709,
+          "width": 76,
+          "height": 68
+        },
+        "composerBorder": "1px",
+        "composerRadius": "24px",
+        "canvasColor": "rgb(254, 254, 255)",
+        "sidebarColor": "rgb(245, 245, 248)",
+        "composerColor": "rgb(255, 255, 255)",
+        "actionColor": "rgb(83, 57, 232)",
+        "actionName": "发送消息"
+      }
+    },
+    {
+      "png": "reference-generating-light.png",
+      "sha256": "a41bfabc6156c96c65c5bb59e46dffa20556ed286c04bfc11b6f1c2bd62a4c19",
+      "theme": "light",
+      "scenario": "generating",
+      "metrics": {
+        "viewport": [
+          1440,
+          900
+        ],
+        "document": [
+          1440,
+          900
+        ],
+        "frame": {
+          "x": 0,
+          "y": 0,
+          "width": 1440,
+          "height": 900
+        },
+        "history": {
+          "x": 1,
+          "y": 1,
+          "width": 208,
+          "height": 898
+        },
+        "main": {
+          "x": 209,
+          "y": 1,
+          "width": 1230,
+          "height": 898
+        },
+        "messages": {
+          "x": 464,
+          "y": 55,
+          "width": 720,
+          "height": 717
+        },
+        "composer": {
+          "x": 464,
+          "y": 772,
+          "width": 720,
+          "height": 108
+        },
+        "add": {
+          "x": 477,
+          "y": 829,
+          "width": 40,
+          "height": 40
+        },
+        "sendOrStop": {
+          "x": 1131,
+          "y": 829,
+          "width": 40,
+          "height": 40
+        },
+        "thumbnail": null,
+        "composerBorder": "1px",
+        "composerRadius": "24px",
+        "canvasColor": "rgb(254, 254, 255)",
+        "sidebarColor": "rgb(245, 245, 248)",
+        "composerColor": "rgb(255, 255, 255)",
+        "actionColor": "rgb(83, 57, 232)",
+        "actionName": "停止生成"
+      }
+    },
+    {
+      "png": "reference-pasted-narrow-light.png",
+      "sha256": "d01fd1ac7af699536056b9a2a525e22f1f0407db4f7e0e1be377dda037aea74d",
+      "theme": "light",
+      "scenario": "pasted-narrow",
+      "metrics": {
+        "viewport": [
+          360,
+          680
+        ],
+        "document": [
+          360,
+          680
+        ],
+        "frame": {
+          "x": 0,
+          "y": 0,
+          "width": 360,
+          "height": 680
+        },
+        "history": null,
+        "main": {
+          "x": 1,
+          "y": 1,
+          "width": 358,
+          "height": 678
+        },
+        "messages": {
+          "x": 15,
+          "y": 55,
+          "width": 330,
+          "height": 421
+        },
+        "composer": {
+          "x": 15,
+          "y": 476,
+          "width": 330,
+          "height": 184
+        },
+        "add": {
+          "x": 28,
+          "y": 609,
+          "width": 40,
+          "height": 40
+        },
+        "sendOrStop": {
+          "x": 292,
+          "y": 609,
+          "width": 40,
+          "height": 40
+        },
+        "thumbnail": {
+          "x": 32,
+          "y": 489,
+          "width": 76,
+          "height": 68
+        },
+        "composerBorder": "1px",
+        "composerRadius": "24px",
+        "canvasColor": "rgb(254, 254, 255)",
+        "sidebarColor": "rgb(245, 245, 248)",
+        "composerColor": "rgb(255, 255, 255)",
+        "actionColor": "rgb(83, 57, 232)",
+        "actionName": "发送消息"
+      }
+    },
+    {
+      "png": "reference-desktop-dark.png",
+      "sha256": "c61b329579711602fe4a904637250ec579404375a819c57ed5982dca465babf5",
+      "theme": "dark",
+      "scenario": "desktop",
+      "metrics": {
+        "viewport": [
+          1440,
+          900
+        ],
+        "document": [
+          1440,
+          900
+        ],
+        "frame": {
+          "x": 0,
+          "y": 0,
+          "width": 1440,
+          "height": 900
+        },
+        "history": {
+          "x": 1,
+          "y": 1,
+          "width": 208,
+          "height": 898
+        },
+        "main": {
+          "x": 209,
+          "y": 1,
+          "width": 1230,
+          "height": 898
+        },
+        "messages": {
+          "x": 464,
+          "y": 55,
+          "width": 720,
+          "height": 717
+        },
+        "composer": {
+          "x": 464,
+          "y": 772,
+          "width": 720,
+          "height": 108
+        },
+        "add": {
+          "x": 477,
+          "y": 829,
+          "width": 40,
+          "height": 40
+        },
+        "sendOrStop": {
+          "x": 1131,
+          "y": 829,
+          "width": 40,
+          "height": 40
+        },
+        "thumbnail": null,
+        "composerBorder": "1px",
+        "composerRadius": "24px",
+        "canvasColor": "rgb(23, 23, 27)",
+        "sidebarColor": "rgb(30, 30, 36)",
+        "composerColor": "rgb(34, 33, 40)",
+        "actionColor": "rgb(43, 42, 51)",
+        "actionName": "发送消息"
+      }
+    },
+    {
+      "png": "reference-narrow-dark.png",
+      "sha256": "7edbdc169938c1fad0f2ee21d31390138f2f46d7819c0814e2f3b2c36aa1152e",
+      "theme": "dark",
+      "scenario": "narrow",
+      "metrics": {
+        "viewport": [
+          360,
+          680
+        ],
+        "document": [
+          360,
+          680
+        ],
+        "frame": {
+          "x": 0,
+          "y": 0,
+          "width": 360,
+          "height": 680
+        },
+        "history": null,
+        "main": {
+          "x": 1,
+          "y": 1,
+          "width": 358,
+          "height": 678
+        },
+        "messages": {
+          "x": 15,
+          "y": 55,
+          "width": 330,
+          "height": 497
+        },
+        "composer": {
+          "x": 15,
+          "y": 552,
+          "width": 330,
+          "height": 108
+        },
+        "add": {
+          "x": 28,
+          "y": 609,
+          "width": 40,
+          "height": 40
+        },
+        "sendOrStop": {
+          "x": 292,
+          "y": 609,
+          "width": 40,
+          "height": 40
+        },
+        "thumbnail": null,
+        "composerBorder": "1px",
+        "composerRadius": "24px",
+        "canvasColor": "rgb(23, 23, 27)",
+        "sidebarColor": "rgb(30, 30, 36)",
+        "composerColor": "rgb(34, 33, 40)",
+        "actionColor": "rgb(43, 42, 51)",
+        "actionName": "发送消息"
+      }
+    },
+    {
+      "png": "reference-empty-dark.png",
+      "sha256": "3e498f8fe6942c7cb74ed7aa762ad4a9897b3ca730537fed79478f7e1f62a575",
+      "theme": "dark",
+      "scenario": "empty",
+      "metrics": {
+        "viewport": [
+          1440,
+          900
+        ],
+        "document": [
+          1440,
+          900
+        ],
+        "frame": {
+          "x": 0,
+          "y": 0,
+          "width": 1440,
+          "height": 900
+        },
+        "history": {
+          "x": 1,
+          "y": 1,
+          "width": 208,
+          "height": 898
+        },
+        "main": {
+          "x": 209,
+          "y": 1,
+          "width": 1230,
+          "height": 898
+        },
+        "messages": {
+          "x": 464,
+          "y": 55,
+          "width": 720,
+          "height": 717
+        },
+        "composer": {
+          "x": 464,
+          "y": 772,
+          "width": 720,
+          "height": 108
+        },
+        "add": {
+          "x": 477,
+          "y": 829,
+          "width": 40,
+          "height": 40
+        },
+        "sendOrStop": {
+          "x": 1131,
+          "y": 829,
+          "width": 40,
+          "height": 40
+        },
+        "thumbnail": null,
+        "composerBorder": "1px",
+        "composerRadius": "24px",
+        "canvasColor": "rgb(23, 23, 27)",
+        "sidebarColor": "rgb(30, 30, 36)",
+        "composerColor": "rgb(34, 33, 40)",
+        "actionColor": "rgb(43, 42, 51)",
+        "actionName": "发送消息"
+      }
+    },
+    {
+      "png": "reference-pasted-dark.png",
+      "sha256": "163871ca7aa904dae083bb9dc7cabf720b6d3983545be312e307c475ddb577ae",
+      "theme": "dark",
+      "scenario": "pasted",
+      "metrics": {
+        "viewport": [
+          1440,
+          900
+        ],
+        "document": [
+          1440,
+          900
+        ],
+        "frame": {
+          "x": 0,
+          "y": 0,
+          "width": 1440,
+          "height": 900
+        },
+        "history": {
+          "x": 1,
+          "y": 1,
+          "width": 208,
+          "height": 898
+        },
+        "main": {
+          "x": 209,
+          "y": 1,
+          "width": 1230,
+          "height": 898
+        },
+        "messages": {
+          "x": 464,
+          "y": 55,
+          "width": 720,
+          "height": 641
+        },
+        "composer": {
+          "x": 464,
+          "y": 696,
+          "width": 720,
+          "height": 184
+        },
+        "add": {
+          "x": 477,
+          "y": 829,
+          "width": 40,
+          "height": 40
+        },
+        "sendOrStop": {
+          "x": 1131,
+          "y": 829,
+          "width": 40,
+          "height": 40
+        },
+        "thumbnail": {
+          "x": 481,
+          "y": 709,
+          "width": 76,
+          "height": 68
+        },
+        "composerBorder": "1px",
+        "composerRadius": "24px",
+        "canvasColor": "rgb(23, 23, 27)",
+        "sidebarColor": "rgb(30, 30, 36)",
+        "composerColor": "rgb(34, 33, 40)",
+        "actionColor": "rgb(184, 169, 255)",
+        "actionName": "发送消息"
+      }
+    },
+    {
+      "png": "reference-generating-dark.png",
+      "sha256": "3883fe28f1ab0ba780a50bd75b4d8684d8210d90eaa0bf6b4984541a9b119f66",
+      "theme": "dark",
+      "scenario": "generating",
+      "metrics": {
+        "viewport": [
+          1440,
+          900
+        ],
+        "document": [
+          1440,
+          900
+        ],
+        "frame": {
+          "x": 0,
+          "y": 0,
+          "width": 1440,
+          "height": 900
+        },
+        "history": {
+          "x": 1,
+          "y": 1,
+          "width": 208,
+          "height": 898
+        },
+        "main": {
+          "x": 209,
+          "y": 1,
+          "width": 1230,
+          "height": 898
+        },
+        "messages": {
+          "x": 464,
+          "y": 55,
+          "width": 720,
+          "height": 717
+        },
+        "composer": {
+          "x": 464,
+          "y": 772,
+          "width": 720,
+          "height": 108
+        },
+        "add": {
+          "x": 477,
+          "y": 829,
+          "width": 40,
+          "height": 40
+        },
+        "sendOrStop": {
+          "x": 1131,
+          "y": 829,
+          "width": 40,
+          "height": 40
+        },
+        "thumbnail": null,
+        "composerBorder": "1px",
+        "composerRadius": "24px",
+        "canvasColor": "rgb(23, 23, 27)",
+        "sidebarColor": "rgb(30, 30, 36)",
+        "composerColor": "rgb(34, 33, 40)",
+        "actionColor": "rgb(184, 169, 255)",
+        "actionName": "停止生成"
+      }
+    },
+    {
+      "png": "reference-pasted-narrow-dark.png",
+      "sha256": "f58c9aa26c2ff01655b2026e20c6c4a168eec8e0af6ae1469e2df2bf84b25750",
+      "theme": "dark",
+      "scenario": "pasted-narrow",
+      "metrics": {
+        "viewport": [
+          360,
+          680
+        ],
+        "document": [
+          360,
+          680
+        ],
+        "frame": {
+          "x": 0,
+          "y": 0,
+          "width": 360,
+          "height": 680
+        },
+        "history": null,
+        "main": {
+          "x": 1,
+          "y": 1,
+          "width": 358,
+          "height": 678
+        },
+        "messages": {
+          "x": 15,
+          "y": 55,
+          "width": 330,
+          "height": 421
+        },
+        "composer": {
+          "x": 15,
+          "y": 476,
+          "width": 330,
+          "height": 184
+        },
+        "add": {
+          "x": 28,
+          "y": 609,
+          "width": 40,
+          "height": 40
+        },
+        "sendOrStop": {
+          "x": 292,
+          "y": 609,
+          "width": 40,
+          "height": 40
+        },
+        "thumbnail": {
+          "x": 32,
+          "y": 489,
+          "width": 76,
+          "height": 68
+        },
+        "composerBorder": "1px",
+        "composerRadius": "24px",
+        "canvasColor": "rgb(23, 23, 27)",
+        "sidebarColor": "rgb(30, 30, 36)",
+        "composerColor": "rgb(34, 33, 40)",
+        "actionColor": "rgb(184, 169, 255)",
+        "actionName": "发送消息"
+      }
+    }
+  ],
+  "sample": {
+    "filename": "sample-build.png",
+    "width": 388,
+    "height": 238,
+    "sha256": "89ed5c117e5c7df8ed74b98e2bc15b6926435d37339ef0735bde5d6fca96ad25"
+  }
+}

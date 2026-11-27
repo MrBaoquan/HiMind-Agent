@@ -39,10 +39,33 @@ export function missionWait(mission: MissionView) {
     && Number.isSafeInteger(wait.cursor) && wait.cursor >= 0 ? wait : null;
 }
 
+/** A receipt applies only to the occupied slot for this exact attempt. It is
+ * evidence of uncertainty, never admission to retry or resume the attempt. */
+export function missionTaskAttemptResolution(task: MissionTaskView) {
+  const resolution = task.attempt_resolution;
+  return task.status === 'running' && Boolean(task.attempt_run_id)
+    && resolution?.contract_version === 'mission.attempt_resolution.v1'
+    && resolution.state === 'manual_takeover_required' && resolution.delivery_state === 'unknown'
+    && resolution.automatic_retry_allowed === false && resolution.run_id === task.attempt_run_id
+    ? resolution : null;
+}
+
+export function missionManualTakeoverRequired(mission: MissionView) {
+  return ['active', 'waiting'].includes(mission.status)
+    && (missionWait(mission)?.reason === 'manual_takeover_required'
+      || (mission.tasks || []).some(task => Boolean(missionTaskAttemptResolution(task))));
+}
+
+export function missionDeliveryUncertain(mission: MissionView) {
+  return ['active', 'waiting'].includes(mission.status)
+    && missionWait(mission)?.reason === 'executor_reconciliation_required';
+}
+
 /** Task Running records an occupied dispatch slot. Only the current attempt's
  * explicitly owned ledger activity can establish live execution or waiting. */
 export function missionTaskActivity(mission: MissionView, task: MissionTaskView, activities: AgentActivityItem[] = []) {
-  if (!['active', 'waiting'].includes(mission.status) || task.status !== 'running' || !task.attempt_run_id) return undefined;
+  if (!['active', 'waiting'].includes(mission.status) || task.status !== 'running' || !task.attempt_run_id
+      || missionTaskAttemptResolution(task)) return undefined;
   return activities.find(item => item.mission_id === mission.mission_id && item.mission_task_id === task.spec.id
     && item.workflow_run_id === task.attempt_run_id);
 }
@@ -51,8 +74,15 @@ export function missionRunningTasks(mission: MissionView, activities: AgentActiv
   return mission.tasks.filter(task => missionTaskActivity(mission, task, activities)?.status === 'running');
 }
 
+export function missionTaskDeliveryUncertain(mission: MissionView, task: MissionTaskView, activities: AgentActivityItem[] = []) {
+  const activity = missionTaskActivity(mission, task, activities);
+  return activity?.status === 'waiting' && Boolean(activity.error?.startsWith('MISSION_EXECUTOR_DELIVERY_UNCERTAIN'));
+}
+
 export function missionTaskExecutionLabel(mission: MissionView, task: MissionTaskView, activities: AgentActivityItem[] = []) {
   if (task.status !== 'running') return MISSION_TASK_STATUS_LABELS[task.status];
+  if (['active', 'waiting'].includes(mission.status) && missionTaskAttemptResolution(task)) return '等待接管';
+  if (missionTaskDeliveryUncertain(mission, task, activities)) return '执行回执待核对';
   const activity = missionTaskActivity(mission, task, activities);
   return activity?.status === 'running' ? '执行中' : activity?.status === 'waiting' ? '执行等待中' : '已派发，等待运行状态';
 }
@@ -73,7 +103,7 @@ export function missionRunningVerifications(mission: MissionView, activities: Ag
 
 export function missionResumeAction(mission: MissionView, activities: AgentActivityItem[] = []) {
   const wait = missionWait(mission);
-  if (mission.status !== 'waiting' || wait?.can_resume !== true || wait.environment_blocked
+  if (missionManualTakeoverRequired(mission) || missionDeliveryUncertain(mission) || mission.status !== 'waiting' || wait?.can_resume !== true || wait.environment_blocked
       || mission.tasks.some(task => task.status === 'running') || missionRunningVerifications(mission, activities).length) return null;
   const pending = mission.tasks.some(task => task.status === 'awaiting_verification');
   const verificationActor = wait.reason === 'system_verification'
@@ -94,11 +124,15 @@ export function missionResumeAction(mission: MissionView, activities: AgentActiv
 }
 
 export function missionActionActor(mission: MissionView, activities: AgentActivityItem[] = []) {
+  if (missionDeliveryUncertain(mission)) return 'user';
+  if (missionManualTakeoverRequired(mission)) return 'user';
   return missionRunningVerifications(mission, activities).length ? 'system' : missionResumeAction(mission, activities) ? 'user' : missionWait(mission)?.actor;
 }
 
 export function missionResponsibility(mission: MissionView, activities: AgentActivityItem[] = []) {
   const wait = missionWait(mission);
+  if (missionManualTakeoverRequired(mission)) return '需要人工接管 · 先核对回执，不自动重试';
+  if (missionDeliveryUncertain(mission)) return '需要核对执行回执 · 不自动重试';
   if (mission.status === 'waiting' && wait?.reason === 'manual_pause' && mission.tasks.some(task => task.status === 'running')) {
     return '当前工作正在收尾 · 后续派发已暂停 · 暂不可继续';
   }
@@ -160,6 +194,8 @@ export function taskFailureReason(events: MissionEvent[], taskId: string) {
 
 export function missionStage(mission: MissionView): keyof typeof MISSION_STAGE_LABELS {
   if (['completed', 'failed', 'canceled'].includes(mission.status)) return mission.status as 'completed' | 'failed' | 'canceled';
+  if (missionManualTakeoverRequired(mission)) return 'waiting';
+  if (missionDeliveryUncertain(mission)) return 'waiting';
   if (mission.status === 'waiting') return 'waiting';
   if (mission.status === 'awaiting_assignment') return 'assignment';
   if (mission.status === 'draft' || mission.status === 'planned') return 'plan';
@@ -212,6 +248,8 @@ export function missionRuntimeBlocked(mission: MissionView, _events: MissionEven
 }
 
 export function missionStatusLabel(mission: MissionView, _events: MissionEvent[] = [], activities: AgentActivityItem[] = []) {
+  if (missionDeliveryUncertain(mission)) return '执行回执待核对';
+  if (missionManualTakeoverRequired(mission)) return '等待接管';
   if (mission.status === 'waiting' && missionWait(mission)?.reason === 'manual_pause' && mission.tasks.some(task => task.status === 'running')) {
     return '已暂停后续派发 · 当前工作收尾中';
   }
@@ -338,6 +376,8 @@ export function progressDisclosure(mission: MissionView, events: MissionEvent[])
 
 /** One sentence the list can show without opening the task. */
 export function missionNextAction(mission: MissionView, _events: MissionEvent[] = [], activities: AgentActivityItem[] = []) {
+  if (missionDeliveryUncertain(mission)) return '查看原执行记录与候选变更；核对前不重试';
+  if (missionManualTakeoverRequired(mission)) return '核对原轮次回执并人工接管；不自动重试或重新派发';
   if (mission.status === 'waiting' && missionWait(mission)?.reason === 'manual_pause' && mission.tasks.some(task => task.status === 'running')) {
     return '等待当前工作收尾后，再选择继续；后续派发已暂停';
   }
@@ -394,7 +434,7 @@ export function legacyVerificationOverrideForTask(
   task: MissionView['tasks'][number],
 ) {
   const wait = missionWait(mission);
-  if (!wait || mission.status !== 'waiting' || task.status !== 'failed' || task.verification_passed !== false
+  if (!wait || missionManualTakeoverRequired(mission) || mission.status !== 'waiting' || task.status !== 'failed' || task.verification_passed !== false
       || !task.attempt_run_id || !task.verification_run_id || missionRuntimeBlocked(mission, events)
       || mission.confirmation?.plan_sha256 !== mission.plan_sha256
       || mission.tasks.some(item => ['running','ready','awaiting_verification'].includes(item.status))
@@ -451,7 +491,7 @@ export function legacyVerificationOverrideForTask(
 
 /** UI affordance only; the Store re-reads the full ledger under its write lock. */
 export function canRetryWaitingVerification(mission: MissionView, events: MissionEvent[], task: MissionView['tasks'][number]) {
-  if (mission.status !== 'waiting' || task.status !== 'failed' || task.verification_passed !== false
+  if (missionManualTakeoverRequired(mission) || mission.status !== 'waiting' || task.status !== 'failed' || task.verification_passed !== false
     || !task.attempt_run_id || !task.verification_run_id || missionRuntimeBlocked(mission, events)
     || mission.confirmation?.plan_sha256 !== mission.plan_sha256
     || mission.tasks.some(item => ['running','ready','awaiting_verification'].includes(item.status))

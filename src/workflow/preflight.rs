@@ -1,6 +1,6 @@
 use semver::Version;
 use serde::Serialize;
-use serde_json::Value;
+use serde_json::{json, Value};
 use std::error::Error;
 use std::path::PathBuf;
 
@@ -417,7 +417,7 @@ pub(crate) fn preflight(
         })
         .collect::<Vec<_>>();
 
-    let runtime_reports = workflow_runtime_reports_for(package);
+    let runtime_reports = selected_instance_reports(package, workflow_runtime_reports_for(package));
     let runtimes = evaluate_runtime_preflight(package, &runtime_reports, &mut diagnostics);
     validate_configured_ai_service_steps(package, &package.steps, &mut diagnostics);
     // tool_policy 与 provider 的兼容性单独一关：它不属于「Runtime 装没装」，
@@ -1576,6 +1576,98 @@ fn workflow_runtime_reports_for(package: &WorkflowPackage) -> Vec<RuntimeInstall
     reports
 }
 
+/// Keep provider authority semantic while replacing default availability with
+/// the actual selected profiles. Mixed pinned/default steps require all of them.
+fn selected_instance_reports(
+    package: &WorkflowPackage,
+    mut reports: Vec<RuntimeInstallationReport>,
+) -> Vec<RuntimeInstallationReport> {
+    use std::collections::{BTreeMap, BTreeSet};
+    fn walk(
+        package: &WorkflowPackage,
+        steps: &[super::WorkflowStep],
+        out: &mut BTreeMap<String, BTreeSet<Option<String>>>,
+    ) {
+        let mut add = |role_id: &str, runtime: &super::WorkflowRuntimeStep| {
+            let provider = package
+                .roles
+                .get(role_id.trim())
+                .map(|role| role.runtime_provider.trim())
+                .filter(|p| !p.is_empty())
+                .unwrap_or(runtime.provider.trim());
+            out.entry(provider.to_string())
+                .or_default()
+                .insert(runtime.runtime_instance_id.clone());
+        };
+        for step in steps {
+            if let Some(runtime) = &step.runtime {
+                add(&step.role_id, runtime);
+            }
+            if let Some(delegate) = &step.delegate {
+                for branch in &delegate.branches {
+                    if let Some(runtime) = &branch.runtime {
+                        add(&branch.role_id, runtime);
+                    }
+                }
+            }
+        }
+        for step in steps {
+            if let Some(config) = &step.loop_config {
+                walk(package, &config.steps, out);
+            }
+        }
+    }
+    let mut selections = BTreeMap::new();
+    walk(package, &package.steps, &mut selections);
+    for (provider, instances) in selections {
+        if !instances.iter().any(Option::is_some) {
+            continue;
+        }
+        let mut selected = Vec::new();
+        for instance in instances.iter().flatten() {
+            let report = if crate::runtime::acp::is_provider(&provider) {
+                crate::runtime::acp::workflow_instance_report(&provider, instance)
+            } else {
+                super::validate_runtime_instance(&provider, Some(instance)).and_then(|_| {
+                    reports
+                        .iter()
+                        .find(|r| r.provider == provider)
+                        .cloned()
+                        .ok_or_else(|| "WORKFLOW_EXECUTOR_UNAVAILABLE".into())
+                })
+            };
+            selected.push(report.unwrap_or_else(|reason| RuntimeInstallationReport {
+                provider: provider.clone(),
+                version: String::new(),
+                status: "unavailable".into(),
+                capabilities: json!({"instance_id":instance,"error":reason}),
+            }));
+        }
+        if instances.contains(&None) {
+            selected.push(
+                reports
+                    .iter()
+                    .find(|r| r.provider == provider)
+                    .cloned()
+                    .unwrap_or_else(|| RuntimeInstallationReport {
+                        provider: provider.clone(),
+                        version: String::new(),
+                        status: "unavailable".into(),
+                        capabilities: json!({}),
+                    }),
+            );
+        }
+        let mut combined = selected[0].clone();
+        if selected.iter().any(|r| r.status != "ready") {
+            combined.status = "unavailable".into();
+        }
+        combined.capabilities["selected_instances"] = json!(selected);
+        reports.retain(|r| r.provider != provider);
+        reports.push(combined);
+    }
+    reports
+}
+
 fn evaluate_runtime_preflight(
     package: &WorkflowPackage,
     runtime_reports: &[RuntimeInstallationReport],
@@ -2336,6 +2428,7 @@ mod tests {
         package.steps[0].capability_id.clear();
         package.steps[0].kind = "runtime".to_string();
         package.steps[0].runtime = Some(crate::workflow::WorkflowRuntimeStep {
+            runtime_instance_id: None,
             permission_mode: String::new(),
             provider: "auto".to_string(),
             prompt: "Do work.".to_string(),
@@ -2412,6 +2505,7 @@ mod tests {
         let mut package = package(Vec::new());
         package.supported_runtimes = vec!["personal.codex".to_string()];
         package.steps[0].runtime = Some(crate::workflow::WorkflowRuntimeStep {
+            runtime_instance_id: None,
             permission_mode: String::new(),
             provider: "personal.codex".to_string(),
             prompt: "Implement.".to_string(),
@@ -2454,6 +2548,7 @@ mod tests {
         let mut package = package(Vec::new());
         package.supported_runtimes = vec!["personal.codex".to_string()];
         package.steps[0].runtime = Some(crate::workflow::WorkflowRuntimeStep {
+            runtime_instance_id: None,
             permission_mode: String::new(),
             provider: "personal.codex".to_string(),
             prompt: "Implement.".to_string(),
@@ -2576,6 +2671,7 @@ mod tests {
         package.supported_runtimes = vec!["personal.codex".to_string()];
         package.optional_providers = vec!["acp.claude".to_string()];
         package.steps[0].runtime = Some(crate::workflow::WorkflowRuntimeStep {
+            runtime_instance_id: None,
             permission_mode: String::new(),
             provider: "personal.codex".to_string(),
             prompt: "Implement.".to_string(),
@@ -2627,6 +2723,7 @@ mod tests {
             "personal.github-copilot".to_string(),
         ];
         package.steps[0].runtime = Some(crate::workflow::WorkflowRuntimeStep {
+            runtime_instance_id: None,
             permission_mode: String::new(),
             provider: "auto".to_string(),
             prompt: "Implement.".to_string(),
@@ -2660,6 +2757,7 @@ mod tests {
         let mut package = package(Vec::new());
         package.supported_runtimes = vec!["personal.codex".to_string()];
         package.steps[0].runtime = Some(crate::workflow::WorkflowRuntimeStep {
+            runtime_instance_id: None,
             permission_mode: String::new(),
             provider: "personal.codex".to_string(),
             prompt: "Implement.".to_string(),
@@ -3280,5 +3378,69 @@ mod tests {
         });
         let report = preflight(&package, "0.3.47", &[capability], &json!({}));
         assert!(report.ready, "{:?}", report.blockers);
+    }
+
+    #[test]
+    fn selected_instance_preflight_does_not_borrow_default_readiness() {
+        let _lock = crate::store::paths::test_env_lock();
+        let env = crate::runtime::process::codex_test_support::Environment::new();
+        struct Restore(Option<std::ffi::OsString>);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                match &self.0 {
+                    Some(value) => std::env::set_var("HIMIND_ACP_STDIO_PROFILES_JSON", value),
+                    None => std::env::remove_var("HIMIND_ACP_STDIO_PROFILES_JSON"),
+                }
+            }
+        }
+        let _restore = Restore(std::env::var_os("HIMIND_ACP_STDIO_PROFILES_JSON"));
+        let executable = env.root.join(if cfg!(windows) {
+            "opencode.exe"
+        } else {
+            "opencode"
+        });
+        // Passive configuration checks only: this fixture is never launched.
+        std::fs::write(&executable, "synthetic passive fixture").unwrap();
+        std::env::set_var(
+            "HIMIND_ACP_STDIO_PROFILES_JSON",
+            json!({"selected":{
+                "executable":executable,"args":["acp"],"permission_policy":"deny"
+            }})
+            .to_string(),
+        );
+        let mut package = package(Vec::new());
+        package.steps[0].runtime = Some(
+            serde_json::from_value(json!({
+                "provider":"acp.opencode","runtime_instance_id":"acp.selected","prompt":"Fixture"
+            }))
+            .unwrap(),
+        );
+        let reports = selected_instance_reports(
+            &package,
+            vec![runtime_report("acp.opencode", "unavailable")],
+        );
+        assert_eq!(
+            reports
+                .iter()
+                .find(|r| r.provider == "acp.opencode")
+                .unwrap()
+                .status,
+            "ready"
+        );
+        package.steps[0]
+            .runtime
+            .as_mut()
+            .unwrap()
+            .runtime_instance_id = Some("acp.missing".into());
+        let reports =
+            selected_instance_reports(&package, vec![runtime_report("acp.opencode", "ready")]);
+        assert_eq!(
+            reports
+                .iter()
+                .find(|r| r.provider == "acp.opencode")
+                .unwrap()
+                .status,
+            "unavailable"
+        );
     }
 }

@@ -1,11 +1,15 @@
-import type { ExpertSummary, MissionAssignmentOptions, MissionExecutionOption, MissionRoleAssignment, MissionRoleOption, MissionView } from '../services/agentApi';
+import type { ExpertSummary, MissionAssignmentOptions, MissionExecutionBinding, MissionExecutionOption, MissionRoleAssignment, MissionRoleOption, MissionView } from '../services/agentApi';
 
 export function expertKey(expert: { id: string; version: string; digest: string }) {
   return `${expert.id}@${expert.version}:${expert.digest}`;
 }
 
 export function bindExpert(role: MissionRoleAssignment, expert: ExpertSummary | undefined): MissionRoleAssignment {
-  return { ...role, expert: expert ? { expert_id: expert.id, expert_version: expert.version, expert_digest: expert.digest } : null };
+  return {
+    ...role,
+    expert: expert ? { expert_id: expert.id, expert_version: expert.version, expert_digest: expert.digest } : null,
+    expert_selection: expert ? 'specialized' : 'generic',
+  };
 }
 
 export function recommendedRole(option: MissionRoleOption, options: MissionAssignmentOptions): MissionRoleAssignment {
@@ -24,11 +28,15 @@ export function initialAssignmentRoles(mission: MissionView, options: MissionAss
     mission.assignment?.task_roles.find(mapping => mapping.task_id === task.id)?.role_id || task.execution.role_id));
   return options.roles.flatMap(option => {
     const existing = mission.assignment?.roles.find(role => role.role_id === option.role_id);
-    if (existing) return [{ ...existing, label: option.label }];
+    if (existing) return [{
+      ...existing,
+      label: option.label,
+      expert_selection: existing.expert_selection ?? (existing.expert ? 'specialized' : 'generic'),
+    }];
     const role = recommendedRole(option, options);
     // An omitted optional role in a saved assignment is a deliberate choice.
     if (option.optional && !referenced.has(option.role_id) && (mission.assignment || !role.expert)) return [];
-    return [role];
+    return [bindExpert(role, undefined)];
   });
 }
 
@@ -42,27 +50,59 @@ export function hasMissingTaskAssignment(mission: MissionView, taskRoles: Record
   return mission.proposed_tasks.some(task => !roles.some(role => role.role_id === taskRoles[task.id]));
 }
 
-export function serviceOptions(executor: MissionExecutionOption | undefined) {
-  return [...new Map((executor?.models || []).map(model => [model.service_id, { id: model.service_id, label: model.service_label }])).values()];
+export function executionCatalog(executor: MissionExecutionOption | undefined, instanceId?: string | null) {
+  return instanceId == null ? executor : executor?.instances?.find(instance => instance.runtime_instance_id === instanceId);
+}
+
+export function canChooseExecutor(executor: MissionExecutionOption) {
+  return executor.available || !!executor.instances?.some(instance => instance.available);
+}
+
+export function serviceOptions(executor: MissionExecutionOption | undefined, instanceId?: string | null) {
+  return [...new Map((executionCatalog(executor, instanceId)?.models || []).map(model => [model.service_id, { id: model.service_id, label: model.service_label }])).values()];
 }
 
 export function changeExecutor(role: MissionRoleAssignment, executor: MissionExecutionOption): MissionRoleAssignment {
+  if (role.executor === executor.executor) return role;
+  const { runtime_instance_id: _instance, ...unbound } = role;
   const first = executor.models[0];
-  return { ...role, executor: executor.executor, service_id: first?.service_id || '', model: first?.alias || '' };
+  return { ...unbound, executor: executor.executor, service_id: first?.service_id || '', model: first?.alias || '' };
+}
+
+export function changeRuntimeInstance(role: MissionRoleAssignment, executor: MissionExecutionOption | undefined, instanceId: string): MissionRoleAssignment {
+  const requested = instanceId || undefined;
+  if ((role.runtime_instance_id ?? undefined) === requested) return role;
+  const { runtime_instance_id: _instance, ...unbound } = role;
+  const first = executionCatalog(executor, requested)?.models[0];
+  return { ...unbound, ...(requested ? { runtime_instance_id: requested } : {}), service_id: first?.service_id || '', model: first?.alias || '' };
+}
+
+export function recommendedAssignment(role: MissionRoleAssignment, option: MissionRoleOption, options: MissionAssignmentOptions): MissionRoleAssignment {
+  const defaults = recommendedRole(option, options);
+  const { runtime_instance_id: _instance, ...unbound } = role;
+  return { ...unbound, executor: defaults.executor, service_id: defaults.service_id, model: defaults.model };
+}
+
+export function taskExecutionForRole(role: MissionRoleAssignment): MissionExecutionBinding {
+  return { role_id: role.role_id, executor: role.executor, ...(role.runtime_instance_id == null ? {} : { runtime_instance_id: role.runtime_instance_id }), service_id: role.service_id, model: role.model, expert: role.expert };
 }
 
 export function changeService(role: MissionRoleAssignment, executor: MissionExecutionOption | undefined, serviceId: string): MissionRoleAssignment {
-  return { ...role, service_id: serviceId, model: executor?.models.find(model => model.service_id === serviceId)?.alias || '' };
+  if (role.service_id === serviceId) return role;
+  return { ...role, service_id: serviceId, model: executionCatalog(executor, role.runtime_instance_id)?.models.find(model => model.service_id === serviceId)?.alias || '' };
 }
 
 export function assignmentProblem(role: MissionRoleAssignment, options: MissionAssignmentOptions): string {
   const pin = role.expert;
-  if (!pin || !options.experts.some(expert => expert.id === pin.expert_id && expert.version === pin.expert_version && expert.digest === pin.expert_digest)) return '请选择已安装专家';
+  if ((role.expert_selection === 'generic' && pin) || (role.expert_selection === 'specialized' && !pin)) return '专家选择记录与固定版本不一致，请重新选择';
+  if (pin && !options.experts.some(expert => expert.id === pin.expert_id && expert.version === pin.expert_version && expert.digest === pin.expert_digest)) return '所选专家不在当前目录，请重新加载或改用通用专家';
   const executor = options.executors.find(option => option.executor === role.executor);
-  if (!executor?.available) return executor?.reason || '所选执行器不可用';
-  if (role.executor === 'personal.codex' && !role.model && !role.service_id) return '';
-  if (role.executor === 'personal.codex' && executor.models.length === 0 && executor.reason) return executor.reason;
-  if ((role.executor === 'himind.builtin' || executor.models.length > 0) && !executor.models.some(model => model.alias === role.model && model.service_id === role.service_id)) return '请选择可用服务与模型';
-  if (executor.models.length === 0 && (role.model || role.service_id)) return '该执行器不接受服务或模型覆盖';
+  const selected = executionCatalog(executor, role.runtime_instance_id);
+  if (executor && role.runtime_instance_id != null && !selected) return '所选执行器配置不在当前目录中，请重新加载或重新选择';
+  if (!selected?.available) return selected?.reason || '所选执行器不可用';
+  if ((role.executor === 'personal.codex' || role.executor.startsWith('acp.')) && !role.model && !role.service_id) return '';
+  if (role.executor === 'personal.codex' && selected.models.length === 0 && selected.reason) return selected.reason;
+  if ((role.executor === 'himind.builtin' || selected.models.length > 0) && !selected.models.some(model => model.alias === role.model && model.service_id === role.service_id)) return '请选择可用服务与模型';
+  if (selected.models.length === 0 && (role.model || role.service_id)) return '该执行器不接受服务或模型覆盖';
   return '';
 }

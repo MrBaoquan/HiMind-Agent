@@ -7,6 +7,10 @@ use std::path::Path;
 use std::process::Stdio;
 use std::time::{Duration, Instant};
 
+pub(super) const REQUIRED_CHECK_PROGRAMS: &[&str] = &[
+    "cargo", "npm", "node", "python", "python3", "pytest", "dotnet", "ctest", "git",
+];
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct HostCheck {
     pub command: String,
@@ -80,10 +84,7 @@ fn run_required_checks_inner(
 pub(crate) fn validate_required_check(text: &str) -> Result<(), Box<dyn Error>> {
     let words = command_words(text)?;
     let program = words.first().ok_or("required check command is empty")?;
-    if !matches!(
-        program.as_str(),
-        "cargo" | "npm" | "node" | "python" | "python3" | "pytest" | "dotnet" | "ctest" | "git"
-    ) {
+    if !REQUIRED_CHECK_PROGRAMS.contains(&program.as_str()) {
         return Err(format!("unsupported required check executable: {program}").into());
     }
     if program == "git"
@@ -93,6 +94,16 @@ pub(crate) fn validate_required_check(text: &str) -> Result<(), Box<dyn Error>> 
         return Err("only git diff --check is supported as a Git required check".into());
     }
     Ok(())
+}
+
+/// Classify the same argv that the host will execute. A Git whitespace check
+/// supplements functional checks; spelling and extra flags do not make it one.
+/// A non-Git command still needs real execution evidence, not this classification,
+/// before its task can be accepted as functionally verified.
+pub(crate) fn is_functional_required_check(text: &str) -> Result<bool, Box<dyn Error>> {
+    validate_required_check(text)?;
+    let words = command_words(text)?;
+    Ok(words.first().is_some_and(|program| program != "git"))
 }
 
 /// Read only aggregate usage from a DSH run-scoped session projection.
@@ -174,14 +185,19 @@ fn run_check(
     resources: Option<&CheckRuntimeResources>,
 ) -> Result<(i32, String, String), Box<dyn Error>> {
     use crate::runtime::process;
+    let started = Instant::now();
     if is_canceled()? || timeout.is_zero() {
         return Err("Mission check canceled or timed out".into());
     }
     validate_required_check(text)?;
     let words = command_words(text)?;
     let program = &words[0];
-    let executable = process::resolve_executable(program)
-        .ok_or_else(|| format!("check executable unavailable: {program}"))?;
+    let executable = if matches!(program.as_str(), "python" | "python3") {
+        super::host_python::resolve_python(workspace, timeout, is_canceled)?
+    } else {
+        process::resolve_executable(program)
+            .ok_or_else(|| format!("check executable unavailable: {program}"))?
+    };
     let mut command = if cfg!(windows) && program == "npm" {
         let node = process::resolve_executable("node").ok_or("node is required for npm checks")?;
         let npm_cli = executable
@@ -195,8 +211,18 @@ fn run_check(
         cmd.arg(npm_cli);
         cmd
     } else {
-        process::hidden_command(executable)
+        process::hidden_command(&executable)
     };
+    if matches!(program.as_str(), "python" | "python3") {
+        super::host_python::configure_python_command(&mut command, &executable);
+    }
+    // Match the candidate/isolation Git helpers: host-owned candidate paths
+    // can put loose objects beyond MAX_PATH. Keep this child-scoped so checks
+    // neither depend on nor modify the user's repository/global settings.
+    #[cfg(windows)]
+    if program == "git" {
+        command.args(["-c", "core.longpaths=true"]);
+    }
     command
         .args(&words[1..])
         .current_dir(process::canonical_workspace(
@@ -211,22 +237,75 @@ fn run_check(
     if let Some(resources) = resources {
         resources.apply_for_workspace(workspace, &mut command)?;
     }
-    let (mut child, tree) = crate::runtime::owned_tree::OwnedTree::spawn(&mut command)?;
-    let stdout = child.stdout.take().map(process::capture_output);
-    let stderr = child.stderr.take().map(process::capture_output);
-    let status = process::wait_for_child_until_with_cancel(
-        &mut child,
-        timeout,
-        "Mission required check",
-        &mut || is_canceled(),
-    );
-    if status.is_err() {
-        process::terminate_process_tree(&mut child);
+    let timeout = timeout
+        .checked_sub(started.elapsed())
+        .filter(|duration| !duration.is_zero())
+        .ok_or("Mission required check execution exceeded its time budget before starting")?;
+    if is_canceled()? {
+        return Err("Mission required check execution was canceled before starting".into());
     }
+    let (mut child, tree) = crate::runtime::owned_tree::OwnedTree::spawn(&mut command)?;
+    let stdout = child
+        .stdout
+        .take()
+        .map(|pipe| process::capture_runtime_output(pipe, false, |_| true));
+    let stderr = child
+        .stderr
+        .take()
+        .map(|pipe| process::capture_runtime_output(pipe, false, |_| true));
+    let result = (|| -> Result<std::process::ExitStatus, Box<dyn Error>> {
+        let started = Instant::now();
+        let status = loop {
+            if is_canceled()? {
+                return Err("Mission required check execution was canceled".into());
+            }
+            if let Some(status) = child.try_wait()? {
+                break status;
+            }
+            if started.elapsed() >= timeout {
+                return Err("Mission required check execution exceeded its time budget".into());
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        };
+
+        // Require both clean pipe EOF and an exited process tree before
+        // accepting the root's exit status.
+        let draining = Instant::now();
+        loop {
+            if is_canceled()? {
+                return Err("Mission required check execution was canceled".into());
+            }
+            if stdout.as_ref().is_none_or(|pipe| pipe.finished())
+                && stderr.as_ref().is_none_or(|pipe| pipe.finished())
+                && !tree.has_active_processes()?
+            {
+                return Ok(status);
+            }
+            if draining.elapsed() >= Duration::from_secs(2) {
+                return Err("Mission required check process tree or output did not close before its drain deadline".into());
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+    })();
+    let status = match result {
+        Ok(status) => status,
+        Err(error) => {
+            tree.terminate(&mut child).map_err(|cleanup| {
+                format!("{error}. Stopping the owned check process tree failed: {cleanup}")
+            })?;
+            return Err(error);
+        }
+    };
     drop(tree);
-    let out = process::join_output(stdout);
-    let err = process::join_output(stderr);
-    let status = status?;
+    let out = stdout
+        .map(|pipe| pipe.finish())
+        .transpose()?
+        .unwrap_or_default();
+    let err = stderr
+        .map(|pipe| pipe.finish())
+        .transpose()?
+        .unwrap_or_default();
+    let (out, err) = (out.trim(), err.trim());
     let digest = format!("{:x}", Sha256::digest(format!("{out}\n{err}").as_bytes()));
     // Numeric TAP and fixed, nonsecret remediation diagnostics only. Never
     // expose arbitrary stdout/stderr, exception messages or absolute paths.
@@ -324,6 +403,53 @@ mod tests {
     use super::super::runtime_resources::test_support::Fixture;
     use super::*;
 
+    #[cfg(windows)]
+    #[test]
+    fn git_checks_read_long_object_paths_without_changing_repository_config() {
+        let fixture = Fixture::new();
+        let base =
+            crate::runtime::process::canonical_workspace(fixture.workspace.to_str().unwrap())
+                .unwrap();
+        let base = base.to_string_lossy();
+        let padding = 220usize.saturating_sub(base.len() + 1);
+        assert!(padding > 0 && padding < 240);
+        let workspace = Path::new(base.as_ref()).join("w".repeat(padding));
+        // Old Git for Windows can read long object paths with longpaths, but
+        // cannot create its temporary object there. Stage a real index at a
+        // short sibling, then move it exactly as host candidate preparation does.
+        let staging = fixture.workspace.join("git-source");
+        std::fs::create_dir(&staging).unwrap();
+        let git = |args: &[&str]| {
+            let output = crate::runtime::process::hidden_command("git")
+                .args(["-c", "core.longpaths=true"])
+                .args(args)
+                .current_dir(&staging)
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{output:?}");
+        };
+        git(&["init", "--quiet"]);
+        git(&["config", "core.longpaths", "false"]);
+        std::fs::write(staging.join("tracked.txt"), "tracked content\n").unwrap();
+        git(&["add", "tracked.txt"]);
+        std::fs::rename(&staging, &workspace).unwrap();
+        let config = std::fs::read(workspace.join(".git/config")).unwrap();
+        let checks = ["git diff --check".to_string()];
+        let run =
+            || run_required_checks(&workspace, &checks, Duration::from_secs(10), &|| Ok(false));
+        let clean = run();
+        assert_eq!(clean[0].exit_code, 0, "{clean:?}");
+        assert_eq!(clean[0].command, checks[0]);
+        assert_eq!(clean[0].output_sha256.len(), 64);
+        std::fs::write(workspace.join("tracked.txt"), "tracked content \n").unwrap();
+        let whitespace = run();
+        assert_eq!(whitespace[0].exit_code, 2, "{whitespace:?}");
+        assert_eq!(
+            std::fs::read(workspace.join(".git/config")).unwrap(),
+            config
+        );
+    }
+
     #[test]
     fn remediation_diagnostics_are_bounded_allowlisted_and_relative() {
         assert!(safe_remediation_diagnostic(
@@ -342,6 +468,25 @@ mod tests {
             "# remediation candidate_mismatch executor-lifecycle-repair/{}",
             "a".repeat(180)
         )));
+    }
+
+    #[test]
+    fn host_python_executes_nested_checks_with_the_same_interpreter() {
+        let fixture = Fixture::new();
+        let results = run_required_checks(
+            &fixture.workspace,
+            &[
+                r#"python -c "import os, subprocess, sys; assert os.path.samefile(sys.executable, os.environ['HIMIND_HOST_PYTHON']); assert sys.flags.optimize == sys.flags.inspect == 0; child = subprocess.run([sys.executable, '-c', 'import sqlite3; print(chr(20013))'], capture_output=True, check=True); assert child.stdout.decode('utf-8').strip() == chr(20013); print('# pass 1')""#.to_owned(),
+                r#"python3 -c "import os, sys; assert os.path.samefile(sys.executable, os.environ['HIMIND_HOST_PYTHON']); assert sys.flags.utf8_mode and sys.flags.no_user_site and sys.dont_write_bytecode; print('# pass 1')""#.to_owned(),
+            ],
+            Duration::from_secs(15),
+            &|| Ok(false),
+        );
+        assert_eq!(results.len(), 2);
+        for result in results {
+            assert_eq!(result.exit_code, 0, "{result:?}");
+            assert_eq!(result.test_summary, "# pass 1");
+        }
     }
 
     #[test]
@@ -472,8 +617,16 @@ mod tests {
         let expected = serde_json::to_string(&expected).unwrap();
         let script = format!(
             "const assert=require('node:assert/strict');const expected=JSON.parse(String.fromCharCode({}));for(const key of String.fromCharCode({}).split(',')){{assert.equal(process.env[key],expected[key]);}}",
-            expected.encode_utf16().map(|unit| unit.to_string()).collect::<Vec<_>>().join(","),
-            keys.join(",").bytes().map(|b| b.to_string()).collect::<Vec<_>>().join(","),
+            expected
+                .encode_utf16()
+                .map(|unit| unit.to_string())
+                .collect::<Vec<_>>()
+                .join(","),
+            keys.join(",")
+                .bytes()
+                .map(|b| b.to_string())
+                .collect::<Vec<_>>()
+                .join(","),
         );
         // Long task resource paths can make encoded env fixtures exceed the
         // real 4096-byte command boundary. Keep the boundary and run a script
@@ -487,6 +640,84 @@ mod tests {
         );
         assert_eq!(results[0].exit_code, 0, "{:?}", results[0]);
         assert!(!fixture.cache.exists());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn required_check_cancels_only_its_job_and_fails_if_a_child_outlives_the_root() {
+        use crate::runtime::process::codex_test_support::ProcessProbe;
+        use crate::runtime::{owned_tree::OwnedTree, process};
+        use std::cell::RefCell;
+
+        let node = process::resolve_executable("node").expect("Node is required for this test");
+        let mut independent = process::hidden_command(node);
+        independent
+            .args(["-e", "setInterval(() => {}, 1000)"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        let (mut unrelated, _unrelated_job) = OwnedTree::spawn(&mut independent).unwrap();
+
+        for cancel in [true, false] {
+            let fixture = Fixture::new();
+            std::fs::write(
+                fixture.workspace.join("parent.cjs"),
+                r#"
+const fs = require('node:fs');
+const {spawn} = require('node:child_process');
+fs.writeFileSync('root.tmp', String(process.pid));
+fs.renameSync('root.tmp', 'root.pid');
+// Windows Node owns a default child's lifetime in its own Job. Detach it from
+// Node's cleanup while retaining the outer Rust-owned Job and inherited pipes.
+// The parent-exit branch must leave a real descendant alive for drain handling.
+spawn(process.execPath, ['child.cjs'], {stdio: 'inherit', windowsHide: true, detached: true});
+setInterval(() => { if (fs.existsSync('exit-parent')) process.exit(0); }, 20);
+"#,
+            )
+            .unwrap();
+            std::fs::write(
+                fixture.workspace.join("child.cjs"),
+                r#"
+const fs = require('node:fs');
+fs.writeFileSync('child.tmp', String(process.pid));
+fs.renameSync('child.tmp', 'child.pid');
+setInterval(() => {}, 1000);
+"#,
+            )
+            .unwrap();
+            let observed = RefCell::new(None);
+            let started = Instant::now();
+            let checks = run_required_checks(
+                &fixture.workspace,
+                &["node parent.cjs".into()],
+                Duration::from_secs(15),
+                &|| {
+                    if observed.borrow().is_none()
+                        && fixture.workspace.join("root.pid").is_file()
+                        && fixture.workspace.join("child.pid").is_file()
+                    {
+                        let root = ProcessProbe::open(&fixture.workspace.join("root.pid"));
+                        let child = ProcessProbe::open(&fixture.workspace.join("child.pid"));
+                        assert!(root.is_alive() && child.is_alive());
+                        *observed.borrow_mut() = Some((root, child));
+                        if !cancel {
+                            std::fs::write(fixture.workspace.join("exit-parent"), b"")?;
+                        }
+                    }
+                    Ok(cancel && observed.borrow().is_some())
+                },
+            );
+            let elapsed = started.elapsed();
+            let (root, child) = observed.into_inner().expect("both check processes started");
+            root.assert_exited();
+            child.assert_exited();
+            assert!(unrelated.try_wait().unwrap().is_none());
+            assert_eq!(checks[0].exit_code, -1);
+            assert!(checks[0].output_sha256.is_empty());
+            let expected = if cancel { "canceled" } else { "drain deadline" };
+            assert!(checks[0].error.contains(expected), "{:?}", checks[0]);
+            assert!(elapsed < Duration::from_secs(10), "{elapsed:?}");
+        }
     }
 
     #[test]
@@ -535,6 +766,29 @@ mod tests {
             "cargo 'test",
         ] {
             assert!(command_words(text).is_err(), "{text}");
+        }
+    }
+
+    #[test]
+    fn functional_check_classification_uses_validated_argv() {
+        for command in [
+            "git diff --check",
+            "  git  diff  --check  ",
+            "git diff --check --color=never",
+            "\"git\" \"diff\" \"--check\"",
+        ] {
+            assert!(!is_functional_required_check(command).unwrap(), "{command}");
+        }
+        for command in ["node --test test/example.mjs", "cargo test", "npm test"] {
+            assert!(is_functional_required_check(command).unwrap(), "{command}");
+        }
+        for command in [
+            "",
+            "git status",
+            "pwsh test.ps1",
+            "node test.mjs && echo ok",
+        ] {
+            assert!(is_functional_required_check(command).is_err(), "{command}");
         }
     }
     #[test]

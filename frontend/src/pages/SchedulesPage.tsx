@@ -208,11 +208,31 @@ function missionCriteria(input: Record<string, unknown> | undefined) {
   return Array.isArray(criteria) ? criteria.filter((value): value is string => typeof value === 'string') : [];
 }
 
-function MissionScheduleHistoryPanel({ id, refresh, onLoad, onOpen }: {
+const MISSION_PERMISSION_LABELS = {
+  legacy: '原有受限模式',
+  workspace_write: '工作区开发（原生工具）',
+  full_access: '完全访问（原生工具）',
+};
+type MissionSchedulePermission = keyof typeof MISSION_PERMISSION_LABELS;
+
+function storedMissionPermission(input: Record<string, unknown>): MissionSchedulePermission {
+  if (input.execution_mode !== 'native_tools') return 'legacy';
+  if (input.permission_mode === 'full_access' || input.permission_mode === 'workspace_write') {
+    return input.permission_mode;
+  }
+  return 'legacy';
+}
+
+function isLegacyMissionSchedule(schedule: Schedule) {
+  return schedule.kind === 'mission' && storedMissionPermission(schedule.input) === 'legacy';
+}
+
+function MissionScheduleHistoryPanel({ id, refresh, onLoad, onOpen, canTrigger }: {
   id: string;
   refresh: number;
   onLoad: SchedulesPageProps['onLoadMissionHistory'];
   onOpen: SchedulesPageProps['onOpenMission'];
+  canTrigger: boolean;
 }) {
   const [page, setPage] = useState<MissionScheduleHistory | null>(null);
   const [before, setBefore] = useState<number | null>(null);
@@ -250,23 +270,27 @@ function MissionScheduleHistoryPanel({ id, refresh, onLoad, onOpen }: {
         <div className="workflow-start-empty" role="status"><BusyIndicator size={14} />正在读取触发记录</div>
       ) : page?.occurrences.length ? (
         <div className="workflow-run-artifacts">
-          {page.occurrences.map(item => (
+          {page.occurrences.map(item => {
+            const candidate = (item as MissionScheduleOccurrence & CandidateOccurrence).candidate;
+            return (
             <div key={item.id}>
               <CalendarClock size={14} aria-hidden="true" />
               <span>
-                <strong>{(item as MissionScheduleOccurrence & CandidateOccurrence).candidate?.phase === 'candidate_ready' ? '代码候选待应用' : (item.mission_status && MISSION_STATUS[item.mission_status]) || OCCURRENCE_STATUS[item.status]}</strong>
+                <strong>{candidate?.phase === 'needs_attention' ? '需要处理' : candidate?.phase === 'candidate_ready' ? '代码候选待应用' : (item.mission_status && MISSION_STATUS[item.mission_status]) || OCCURRENCE_STATUS[item.status]}</strong>
                 <small>{item.trigger === 'manual' ? '手动触发' : '定时触发'} · {formatStamp(item.scheduled_at ?? item.recorded_at)}{item.covered_until !== null ? ` 至 ${formatStamp(item.covered_until)}` : ''}</small>
                 {item.error ? <small>{item.error}</small> : null}
+                {candidate?.error && candidate.error !== item.error ? <small>{candidate.error}</small> : null}
                 {item.mission_unavailable ? <small>暂时无法读取对应的协作任务。</small> : null}
-                {(item as MissionScheduleOccurrence & CandidateOccurrence).candidate ? <small>隔离代码候选 · 原工作区未应用 · 项目脚本未执行</small> : null}
+                {candidate ? <small>隔离代码候选 · 尚未应用到源工作区</small> : null}
               </span>
               {item.mission_id && !item.mission_unavailable ? (
                 <button type="button" className="btn" onClick={() => onOpen(item.mission_id!)}>查看协作任务</button>
               ) : null}
             </div>
-          ))}
+            );
+          })}
         </div>
-      ) : <div className="workflow-start-empty">还没有触发记录。可以现在创建一次协作任务。</div>}
+      ) : <div className="workflow-start-empty">{canTrigger ? '还没有触发记录。可以现在创建一次协作任务。' : '还没有触发记录。'}</div>}
       {!loading && (before !== null || page?.next_before) ? (
         <div className="schedule-actions">
           {before !== null ? <button type="button" className="btn" onClick={() => goTo(null)}>查看最新</button> : null}
@@ -494,6 +518,17 @@ export function SchedulesPage({ snapshot, skills, onRefreshWorkflows, onLoadSche
   const selected = useMemo(() => (list?.schedules || []).find(item => item.id === selectedId) || null, [list, selectedId]);
   const shouldLoadRegistry = selected?.kind === 'mission' || (editMode && draft.kind === 'mission');
   const missionProjectId = missionText(draft.form, 'project_id');
+  const storedMission = selected && selected.id === storedId && selected.kind === 'mission' ? selected : null;
+  const storedPermission = storedMission ? storedMissionPermission(storedMission.input) : null;
+  const requiresUpgrade = Boolean(selected && isLegacyMissionSchedule(selected));
+  const permissionChoice = missionText(draft.form, 'permission_mode');
+  const missionPermission = permissionChoice === 'full_access' || permissionChoice === 'workspace_write'
+    ? permissionChoice
+    : storedPermission === 'legacy' ? '' : storedPermission ?? 'workspace_write';
+  const permissionSelect = useRef<HTMLSelectElement>(null);
+  useEffect(() => {
+    if (editMode && requiresUpgrade && draft.kind === 'mission') permissionSelect.current?.focus();
+  }, [editMode, requiresUpgrade, draft.kind]);
   const missionWorkspaces = registry?.workspaces.filter(item => item.project_id === missionProjectId) || [];
   useEffect(() => {
     if (!shouldLoadRegistry) return;
@@ -667,6 +702,7 @@ export function SchedulesPage({ snapshot, skills, onRefreshWorkflows, onLoadSche
         title: missionText(input, 'title'),
         objective: missionText(input, 'objective'),
         criteria: missionCriteria(input).join('\n'),
+        permission_mode: storedMissionPermission(input),
       } : fields.length ? jsonToFormValues(fields, input) : {},
       presetId: item.preset_id || '',
     };
@@ -872,7 +908,8 @@ export function SchedulesPage({ snapshot, skills, onRefreshWorkflows, onLoadSche
       const projectId = missionText(draft.form, 'project_id');
       const title = missionText(draft.form, 'title').trim();
       const objective = missionText(draft.form, 'objective').trim();
-      const invalid = !projectId ? ['project_id', '请选择登记项目']
+      const invalid = !missionPermission ? ['permission_mode', '请选择原生执行权限']
+        : !projectId ? ['project_id', '请选择登记项目']
         : !draft.targetId ? ['target_id', '请选择登记工作区']
         : !title ? ['title', '请输入任务标题']
         : !objective ? ['objective', '请输入任务需求'] : null;
@@ -881,12 +918,26 @@ export function SchedulesPage({ snapshot, skills, onRefreshWorkflows, onLoadSche
         document.getElementById(`schedule-mission-${invalid[0]}`)?.focus();
         throw new Error(invalid[1]);
       }
+      const criteria = missionText(draft.form, 'criteria');
+      if (storedMission
+        && projectId === missionText(storedMission.input, 'project_id')
+        && draft.targetId === storedMission.target_id
+        && missionText(draft.form, 'title') === missionText(storedMission.input, 'title')
+        && missionText(draft.form, 'objective') === missionText(storedMission.input, 'objective')
+        && criteria === missionCriteria(storedMission.input).join('\n')
+        && draft.cron.trim() === storedMission.cron
+        && missionPermission === storedPermission) {
+        // Name and enablement are not part of the approved execution contract.
+        return storedMission.input;
+      }
       return {
         project_id: projectId,
         title,
         objective,
-        acceptance_criteria: missionText(draft.form, 'criteria').split('\n').map(line => line.trim()).filter(Boolean),
+        acceptance_criteria: criteria.split('\n').map(line => line.trim()).filter(Boolean),
         approval_policy: 'human_confirm',
+        execution_mode: 'native_tools',
+        permission_mode: missionPermission,
       };
     }
     if (draft.kind === 'workflow' && draft.inputMode === 'form' && workflowFields.length) {
@@ -971,7 +1022,8 @@ export function SchedulesPage({ snapshot, skills, onRefreshWorkflows, onLoadSche
     try {
       parsed = buildInput();
     } catch (inputError) {
-      setError(inputError instanceof Error ? inputError.message : '请检查运行输入');
+      setError(draft.kind === 'mission' && !missionPermission
+        ? '' : inputError instanceof Error ? inputError.message : '请检查运行输入');
       return;
     }
     if (!draft.targetId) {
@@ -1032,6 +1084,7 @@ export function SchedulesPage({ snapshot, skills, onRefreshWorkflows, onLoadSche
   }
 
   async function toggleSchedule(item: Schedule) {
+    if (!item.enabled && isLegacyMissionSchedule(item)) return;
     setBusy(`toggle:${item.id}`);
     setError('');
     try {
@@ -1069,6 +1122,7 @@ export function SchedulesPage({ snapshot, skills, onRefreshWorkflows, onLoadSche
   }
 
   async function runNow(item: Schedule) {
+    if (isLegacyMissionSchedule(item)) return;
     setBusy(`run:${item.id}`);
     setError('');
     try {
@@ -1237,6 +1291,7 @@ export function SchedulesPage({ snapshot, skills, onRefreshWorkflows, onLoadSche
           <div className="workflow-list">
             {filteredSchedules.map(item => {
               const liveState = liveRuns.get(item.last_run_id);
+              const legacy = isLegacyMissionSchedule(item);
               // 正在跑的计划，「下次」暂时没有意义，那一行改说「已运行多久」——它是走动的，最能说明现在是活的。
               const liveSeconds = liveState && liveState.startedAt !== null
                 ? Math.max(0, Math.floor(nowMs / 1000) - liveState.startedAt)
@@ -1262,7 +1317,9 @@ export function SchedulesPage({ snapshot, skills, onRefreshWorkflows, onLoadSche
                         停用行改说状态 + 周期，「停用」这个词也就不必再占一枚胶囊。 */}
                     <small>{liveState
                       ? (liveSeconds !== null ? `已运行 ${formatElapsedCn(liveSeconds)}` : liveState.label)
-                      : item.enabled
+                      : legacy && item.enabled
+                        ? `待升级 · ${cronDescription(item.cron) || item.cron}`
+                        : item.enabled
                         ? `${cronDescription(item.cron) || item.cron} · 下次 ${formatCompactStamp(item.next_run_at, nowMs)}`
                         : `已停用 · ${cronDescription(item.cron) || item.cron}`}</small>
                   </span>
@@ -1290,12 +1347,12 @@ export function SchedulesPage({ snapshot, skills, onRefreshWorkflows, onLoadSche
                     ? '正在编辑这条计划，状态以表单里的「启用该任务」为准'
                     : item.enabled
                       ? '停用计划（停用后不再按周期自动运行）'
-                      : '启用计划（按周期自动运行）'}
+                      : legacy ? '升级执行权限后可启用' : '启用计划（按周期自动运行）'}
                 >
                   <input
                     type="checkbox"
                     checked={item.enabled}
-                    disabled={Boolean(busy) || (editMode && storedId === item.id)}
+                    disabled={Boolean(busy) || (editMode && storedId === item.id) || (legacy && !item.enabled)}
                     aria-label={`${item.enabled ? '停用' : '启用'}计划 ${item.id}`}
                     onChange={() => void toggleSchedule(item)}
                   />
@@ -1361,14 +1418,14 @@ export function SchedulesPage({ snapshot, skills, onRefreshWorkflows, onLoadSche
                   删除和启停不同，是真的会把这条计划从存储里拿掉，所以按下先过一遍确认弹窗。 */}
               {!editMode && selected ? (
                 <>
-                  <button type="button" className="btn btn-primary" disabled={Boolean(busy)} onClick={() => void runNow(selected)}>
+                  {!requiresUpgrade ? <button type="button" className="btn btn-primary" disabled={Boolean(busy)} onClick={() => void runNow(selected)}>
                     {busy.startsWith('run:') ? <BusyIndicator size={14} /> : <Play size={14} />}
                     {selected.kind === 'mission'
                       ? busy.startsWith('run:') ? '正在创建' : selected.input.approval_policy === 'preauthorized' ? '立即生成候选' : '立即创建任务'
                       : busy.startsWith('run:') ? '启动中' : '立即运行'}
-                  </button>
-                  <button type="button" className="btn" title="改这套计划的周期或参数" disabled={Boolean(busy)} onClick={beginEdit}><Pencil size={14} />编辑</button>
-                  <button
+                  </button> : null}
+                  <button type="button" className={requiresUpgrade ? 'btn btn-primary' : 'btn'} disabled={Boolean(busy)} onClick={beginEdit}><Pencil size={14} />{requiresUpgrade ? '升级执行权限' : '编辑'}</button>
+                  {!requiresUpgrade ? <button
                     type="button"
                     className="btn btn-danger-quiet"
                     title="删除这条计划"
@@ -1383,7 +1440,7 @@ export function SchedulesPage({ snapshot, skills, onRefreshWorkflows, onLoadSche
                     }}
                   >
                     <Trash2 size={14} />{busy.startsWith('delete:') ? '删除中' : '删除计划'}
-                  </button>
+                  </button> : null}
                 </>
               ) : null}
             </div>
@@ -1436,7 +1493,7 @@ export function SchedulesPage({ snapshot, skills, onRefreshWorkflows, onLoadSche
                 </label> : null}
                 <label>
                   <span>目标类型</span>
-                  <select value={draft.kind} onChange={event => {
+                  <select value={draft.kind} disabled={requiresUpgrade} onChange={event => {
                     const kind = event.target.value;
                     const targetId = kind === 'mission' ? '' : kind === 'skill' ? (skills[0]?.id || '') : (workflows[0]?.package.id || '');
                     const fields = kind === 'workflow' ? fieldsFor(targetId) : [];
@@ -1649,7 +1706,26 @@ export function SchedulesPage({ snapshot, skills, onRefreshWorkflows, onLoadSche
                     <span>验收标准（可选，每行一项）</span>
                     <textarea className="workflow-start-json" value={missionText(draft.form, 'criteria')} rows={3} onChange={event => editMissionField('criteria', event.target.value)} />
                   </label>
-                  <div className="workflow-start-empty workflow-start-field-wide">到点创建任务，人工确认计划后执行。超时 5 分钟跳过。</div>
+                  <label htmlFor="schedule-mission-permission_mode" className="workflow-start-field-wide">
+                    <span>执行权限</span>
+                    <select ref={permissionSelect} id="schedule-mission-permission_mode" value={missionPermission} aria-invalid={Boolean(fieldErrors.permission_mode)} aria-describedby="schedule-mission-permission-hint" onChange={event => editMissionField('permission_mode', event.target.value)}>
+                      {requiresUpgrade ? <option value="" disabled>选择原生执行权限</option> : null}
+                      <option value="workspace_write">{MISSION_PERMISSION_LABELS.workspace_write}</option>
+                      <option value="full_access">{MISSION_PERMISSION_LABELS.full_access}</option>
+                    </select>
+                  </label>
+                  <small id="schedule-mission-permission-hint" className={`workflow-start-field-wide ${fieldErrors.permission_mode ? 'workflow-start-field-error' : 'workflow-start-hint'}`}>
+                    {fieldErrors.permission_mode || (missionPermission === 'full_access'
+                      ? '可访问账户有权访问的文件并运行命令。工作区不是沙箱。'
+                      : missionPermission === 'workspace_write'
+                        ? '按执行器的规则在登记工作区内开发。'
+                        : '选择权限并保存后，才能恢复触发。')}
+                  </small>
+                  <div className="workflow-start-empty workflow-start-field-wide">
+                    {storedMission?.input.approval_policy === 'preauthorized'
+                      ? '改需求、权限、工作区或周期，需重新人工确认。'
+                      : '到点创建任务，人工确认计划后执行。超时 5 分钟跳过。'}
+                  </div>
                 </div>
               </section>
             ) : (
@@ -1772,6 +1848,9 @@ export function SchedulesPage({ snapshot, skills, onRefreshWorkflows, onLoadSche
               <section className="workflow-section">
                 <div className="workflow-section-title"><strong>协作要求</strong></div>
                 <p>{missionText(selected.input, 'objective')}</p>
+                <dl className="task-facts">
+                  <div><dt>执行权限</dt><dd>{MISSION_PERMISSION_LABELS[storedMissionPermission(selected.input)]}</dd></div>
+                </dl>
                 {missionCriteria(selected.input).length ? <ul aria-label="验收标准">
                   {missionCriteria(selected.input).map((criterion, index) => <li key={index}>{criterion}</li>)}
                 </ul> : null}
@@ -1784,10 +1863,10 @@ export function SchedulesPage({ snapshot, skills, onRefreshWorkflows, onLoadSche
                   {/* 停用的计划不会再跑，next_run_at 也不再推进：这一格说状态，不说一个不会发生的时刻。 */}
                   <div>
                     <span>{selected.kind === 'mission' ? '下次触发' : '下次执行'}</span>
-                    <strong>{selected.enabled ? formatCompactStamp(selected.next_run_at, nowMs) : '已停用'}</strong>
+                    <strong>{requiresUpgrade ? (selected.enabled ? '待升级' : '已停用') : selected.enabled ? formatCompactStamp(selected.next_run_at, nowMs) : '已停用'}</strong>
                     {/* 出路跟着状态写在这里，而不是再占一行说明：启停控件只在左侧列表行尾，
                         详情不再挂第二枚按钮，也没有第二处说「已停用」。 */}
-                    <small>{selected.enabled ? formatCountdown(selected.next_run_at, nowMs) : '打开左侧的开关后恢复自动运行'}</small>
+                    <small>{requiresUpgrade ? '旧计划需升级执行权限后才能启用或立即创建任务。' : selected.enabled ? formatCountdown(selected.next_run_at, nowMs) : '打开左侧的开关后恢复自动运行'}</small>
                   </div>
                   <div><span>{selected.kind === 'mission' ? '上次触发' : '上次执行'}</span><strong>{formatStamp(selected.last_run_at)}</strong></div>
                   <div><span>上次结果</span><strong>{lastResultLabel(selected)}</strong></div>
@@ -1807,11 +1886,11 @@ export function SchedulesPage({ snapshot, skills, onRefreshWorkflows, onLoadSche
             ) : null}
             {!editMode && selected?.kind === 'mission' ? (
               <>
-                <ScheduleAuthorizationPanel key={selected.id} schedule={selected} onLoadHistory={onLoadMissionHistory}
+                {!requiresUpgrade ? <ScheduleAuthorizationPanel key={selected.id} schedule={selected} onLoadHistory={onLoadMissionHistory}
                   onLoadScheduleAuthorization={onLoadScheduleAuthorization} onRequestScheduleAuthorization={onRequestScheduleAuthorization}
                   onEnableScheduleAuthorization={onEnableScheduleAuthorization} onRevokeScheduleAuthorization={onRevokeScheduleAuthorization}
-                  onOpenApprovals={onOpenApprovals} onChanged={() => { void onLoadSchedules().then(setList); setHistoryRefresh(value => value + 1); }} />
-                <MissionScheduleHistoryPanel key={`${selected.id}:${historyRefresh}`} id={selected.id} refresh={historyRefresh} onLoad={onLoadMissionHistory} onOpen={onOpenMission} />
+                  onOpenApprovals={onOpenApprovals} onChanged={() => { void onLoadSchedules().then(setList); setHistoryRefresh(value => value + 1); }} /> : null}
+                <MissionScheduleHistoryPanel key={`${selected.id}:${historyRefresh}`} id={selected.id} refresh={historyRefresh} onLoad={onLoadMissionHistory} onOpen={onOpenMission} canTrigger={!requiresUpgrade} />
               </>
             ) : null}
             {!editMode && selected?.kind === 'skill' ? (

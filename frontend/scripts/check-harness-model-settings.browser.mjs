@@ -32,8 +32,41 @@ async function open(suffix = '') {
   return page;
 }
 const writes = page => page.evaluate(() => window.modelFixture.calls.filter(call => call.operation === 'setModel'));
-const choice = page => page.getByRole('combobox', { name: '当前对话模型', exact: true });
+const choice = page => page.getByRole('combobox', { name: '切换当前对话模型', exact: true });
 const apply = page => page.getByRole('button', { name: '应用模型', exact: true });
+async function measureFeedback(locator) {
+  return locator.evaluate(element => {
+    const panel = element.closest('.workspace-conversation-settings');
+    const rect = element.getBoundingClientRect();
+    const bounds = panel.getBoundingClientRect();
+    const body = panel.querySelector('.workspace-conversation-settings-body').getBoundingClientRect();
+    const result = panel.querySelector('.workspace-conversation-settings-result').getBoundingClientRect();
+    const label = panel.querySelector('.workspace-conversation-model label').getBoundingClientRect();
+    const controls = panel.querySelector('.workspace-conversation-model-controls').getBoundingClientRect();
+    const canvas = document.createElement('canvas').getContext('2d', { willReadFrequently: true });
+    const luminance = color => {
+      canvas.fillStyle = color;
+      canvas.fillRect(0, 0, 1, 1);
+      const rgb = [...canvas.getImageData(0, 0, 1, 1).data].slice(0, 3).map(value => {
+        const channel = value / 255;
+        return channel <= .04045 ? channel / 12.92 : ((channel + .055) / 1.055) ** 2.4;
+      });
+      return .2126 * rgb[0] + .7152 * rgb[1] + .0722 * rgb[2];
+    };
+    const text = luminance(getComputedStyle(element).color);
+    const surface = luminance(getComputedStyle(panel).backgroundColor);
+    return {
+      contrast: (Math.max(text, surface) + .05) / (Math.min(text, surface) + .05),
+      visible: rect.top >= bounds.top && rect.bottom <= Math.min(bounds.bottom, innerHeight)
+        && element.contains(document.elementFromPoint(rect.left + 2, rect.bottom - 2)),
+      controlsVisible: label.top >= body.top && controls.bottom <= Math.min(body.bottom, result.top) + 1,
+      bodyBottom: body.bottom,
+      resultTop: result.top,
+      labelTop: label.top,
+      controlsBottom: controls.bottom,
+    };
+  });
+}
 try {
   const page = await open();
   await choice(page).waitFor();
@@ -43,10 +76,10 @@ try {
   await choice(page).selectOption('account:official');
   assert.deepEqual(await writes(page), []);
   assert.equal(await apply(page).isEnabled(), true);
-  await page.getByText('执行器能做什么', { exact: true }).click();
-  await page.getByText(/当前工作区只读；不允许写文件或执行命令，未启用图片附件。/).waitFor();
-  await page.getByText('执行器能做什么', { exact: true }).click();
-  await page.locator('.workspace-conversation-settings').evaluate(element => { element.scrollTop = 0; });
+  await page.getByText('详细能力', { exact: true }).click();
+  await page.getByText('使用 Harness 原生只读策略；不可修改文件或执行命令。', { exact: true }).waitFor();
+  await page.getByText('详细能力', { exact: true }).click();
+  await page.locator('.workspace-conversation-settings-body').evaluate(element => { element.scrollTop = 0; });
   const initialControls = await apply(page).evaluate(element => {
     const panel = element.closest('.workspace-conversation-settings').getBoundingClientRect();
     const rect = element.getBoundingClientRect();
@@ -56,7 +89,7 @@ try {
   await page.screenshot({ path: resolve(evidence, 'explicit-model-selection-1013x675.png') });
   await apply(page).focus();
   await page.keyboard.press('Enter');
-  await page.getByRole('status').filter({ hasText: '已应用模型：DeepSeek 官方账号' }).waitFor();
+  await page.getByRole('status').filter({ hasText: '模型已应用' }).waitFor();
   assert.equal((await writes(page)).length, 1);
   assert.equal(await choice(page).inputValue(), 'account:official');
   assert.equal(await apply(page).isDisabled(), true);
@@ -64,9 +97,9 @@ try {
   assert.deepEqual(await page.evaluate(() => window.storageCalls), []);
   cases.push('opening-and-selection-never-write', 'unchanged-current-model-cannot-apply', 'explicit-account-source-applies-once-and-echoes', 'harness-is-read-only', 'model-selection-does-not-touch-browser-storage-or-draft');
 
-  for (const [width, height] of [[360, 768], [768, 800], [1013, 675], [1024, 768], [1376, 862], [1440, 900]]) {
+  for (const [width, height] of [[320, 680], [360, 768], [768, 800], [1013, 675], [1024, 768], [1376, 862], [1440, 900]]) {
     await page.setViewportSize({ width, height });
-    await choice(page).scrollIntoViewIfNeeded();
+    await apply(page).scrollIntoViewIfNeeded();
     const measurement = await choice(page).evaluate(element => {
       const select = element.getBoundingClientRect();
       const form = element.closest('form').getBoundingClientRect();
@@ -78,10 +111,13 @@ try {
     assert.ok(measurement.select.top >= measurement.panel.top && measurement.select.bottom <= measurement.panel.bottom + 1);
     assert.ok(measurement.button.top >= measurement.panel.top && measurement.button.bottom <= measurement.panel.bottom + 1);
     assert.equal(measurement.overflow, false);
-    geometry.push({ width, height, ...measurement });
+    const success = await measureFeedback(page.getByRole('status').filter({ hasText: '模型已应用' }));
+    assert.ok(success.visible && success.contrast >= 4.5 && success.controlsVisible,
+      'model result and model controls stay visible without overlap');
+    geometry.push({ width, height, ...measurement, success });
     await page.screenshot({ path: resolve(evidence, `model-applied-${width}x${height}.png`) });
   }
-  cases.push('model-controls-fit-six-window-sizes');
+  cases.push('model-controls-fit-seven-window-sizes');
   await page.close();
 
   for (const mode of ['failed', 'mismatched-model', 'mismatched-session', 'mismatched-provider']) {
@@ -92,10 +128,19 @@ try {
     await failure.getByRole('alert').filter({ hasText: '当前选择已保留' }).waitFor();
     assert.equal(await choice(failure).inputValue(), 'account:official');
     assert.equal(await apply(failure).isEnabled(), true);
-    assert.equal(await failure.getByRole('status').filter({ hasText: '已应用模型' }).count(), 0);
+    assert.equal(await failure.getByRole('status').filter({ hasText: '模型已应用' }).count(), 0);
     assert.equal((await writes(failure)).length, 1);
     if (mode === 'failed') await failure.screenshot({ path: resolve(evidence, 'model-apply-error-1013x675.png') });
     if (mode === 'failed') {
+      await failure.setViewportSize({ width: 320, height: 680 });
+      for (const colorScheme of ['light', 'dark']) {
+        await failure.emulateMedia({ colorScheme });
+        const feedback = await measureFeedback(failure.getByRole('alert').filter({ hasText: '当前选择已保留' }));
+        assert.ok(feedback.visible && feedback.contrast >= 4.5 && feedback.controlsVisible,
+          `${colorScheme} model error and controls remain visible at 320px`);
+        geometry.push({ width: 320, height: 680, colorScheme, failure: feedback });
+        await failure.screenshot({ path: resolve(evidence, `model-apply-error-${colorScheme}-320x680.png`) });
+      }
       await failure.getByRole('button', { name: '刷新设置', exact: true }).click();
       await choice(failure).waitFor();
       assert.equal(await choice(failure).inputValue(), 'account:official');
@@ -120,7 +165,7 @@ try {
   await pending.evaluate(() => window.modelFixture.settle());
   await pending.waitForTimeout(75);
   assert.equal(await choice(pending).inputValue(), 'service:api');
-  assert.equal(await pending.getByRole('status').filter({ hasText: '已应用模型' }).count(), 0);
+  assert.equal(await pending.getByRole('status').filter({ hasText: '模型已应用' }).count(), 0);
   cases.push('busy-blocks-duplicate-apply-and-refresh', 'late-model-result-cannot-cross-sessions');
   await pending.close();
 
@@ -135,8 +180,13 @@ try {
     const unavailable = await open(suffix);
     assert.equal(await choice(unavailable).count(), 0);
     assert.deepEqual(await writes(unavailable), []);
+    if (suffix.includes('read-only')) {
+      await unavailable.getByText('此会话不支持切换模型。', { exact: true }).waitFor();
+      await unavailable.getByText('详细能力', { exact: true }).click();
+      await unavailable.getByText('HiMind 会取消 Harness 的权限请求。此处无法回应协作提问。', { exact: true }).waitFor();
+    }
     if (suffix.includes('no-models')) {
-      await unavailable.getByText('执行器暂未提供可选模型，可刷新设置后重试。', { exact: true }).waitFor();
+      await unavailable.getByText('执行器暂未提供可选模型。', { exact: true }).waitFor();
       await unavailable.screenshot({ path: resolve(evidence, 'model-options-empty-1013x675.png') });
     }
     await unavailable.close();

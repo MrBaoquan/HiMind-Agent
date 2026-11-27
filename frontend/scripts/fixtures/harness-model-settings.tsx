@@ -25,7 +25,7 @@ const settings = (session: string): ManagedSettings => ({
   can_change_model: !query.has('read-only'),
   available_models: query.has('no-models') ? [] : options,
   current_model_id: current,
-  execution_access: 'workspace_read_only',
+  execution_access: query.has('codex') ? 'text_suggestions' : 'read_only',
   observed_at: '1795017600',
 });
 managedSessions.settings = async session => {
@@ -58,13 +58,19 @@ function Fixture() {
     <aside style={{ padding: 20, background: 'var(--surface-muted)', borderRight: '1px solid var(--border)' }}>HiMind</aside>
     <main className="workspace-conversations" style={{ minWidth: 0, minHeight: 0 }}>
       <header className="workspace-conversations-toolbar"><strong>项目对话</strong><span>{sessionId}</span></header>
-      <section className="workspace-conversation" style={{ flex: 1, minHeight: 0 }}>
+      <div className="workspace-conversation-stage" style={{ flex: 1 }}>
+      <div className="workspace-conversation-stage-grid has-session-settings">
+      <ManagedConversationSettings id="fixture-settings" session={session}
+        capabilities={{ execution_access: query.has('codex') ? 'text_suggestions' : 'read_only', supports_turn_interrupt: true }}
+        onClose={() => {}} />
+      <section className="workspace-conversation">
         <div className="workspace-conversation-content">
-          <ManagedConversationSettings session={session} capabilities={{ execution_access: 'workspace_read_only', supports_turn_interrupt: true } as any} />
           <div className="workspace-conversation-messages"><div className="workspace-conversation-transcript"><p>选择当前对话使用的模型与来源。</p></div></div>
         </div>
         <form className="workspace-conversation-compose"><div className="workspace-conversation-composer-card"><textarea aria-label="消息" defaultValue="保留的草稿" rows={1} /><button type="button" className="btn btn-primary">发送</button></div></form>
       </section>
+      </div>
+      </div>
     </main>
   </div>;
 }

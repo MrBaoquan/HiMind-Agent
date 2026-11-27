@@ -63,10 +63,27 @@ type WorkspaceBuildProgress = {
   done: number;
   total: number;
   name: string;
+  stage?: 'planning' | ExtensionBuildStage;
   targetCount?: number;
   dependencyCount?: number;
   scope?: 'incremental' | 'full';
 };
+
+function workspaceBuildStatus(progress: WorkspaceBuildProgress) {
+  const scope = progress.scope === 'full' ? '全量' : '增量';
+  const item = progress.name ? ` · ${progress.name}` : '';
+  if (progress.stage === 'planning') return `正在解析${scope}构建计划${item}`;
+  if (progress.stage === 'activating') return `正在启用 ${progress.done}/${progress.total}${item}`;
+  if (progress.stage === 'refreshing') return `正在刷新项目状态${item}`;
+  return `正在${scope}构建 ${progress.done}/${progress.total}${item}`;
+}
+
+function workspaceBuildButtonLabel(progress: WorkspaceBuildProgress) {
+  if (progress.stage === 'planning') return '分析依赖';
+  if (progress.stage === 'activating') return `启用 ${progress.done}/${progress.total}`;
+  if (progress.stage === 'refreshing') return '刷新状态';
+  return `构建 ${progress.done}/${progress.total}`;
+}
 
 /// 工作区构建里失败的那条扩展及其原因，由父层跑完整批后一次性交回。
 type WorkspaceBuildFailure = { name: string; message: string };
@@ -242,7 +259,7 @@ export function ExtensionDevelopmentPage(props: DevelopmentPageProps) {
     }
     return list.sort((left, right) => left.label.localeCompare(right.label, 'zh-CN'));
   }, [models, props.sources, props.workspace.error, props.workspace.extension_count, props.workspace.root, props.workspace.valid, props.workspaces, runningSessions]);
-  const busy = Boolean(props.busyAction) || props.loading;
+  const busy = Boolean(props.busyAction) || props.loading || Boolean(workspaceBuild);
   // 没有手动选过时：优先有扩展的那个工作区，其次看后端当前绑定的目录
   // （「添加工作区」和「在扩展开发中打开」都会更新绑定，于是刚加完就落在它上面）。
   const boundKey = workspaceItems.find(item => item.key === normalizeFsPath(props.workspace.root))?.key || '';
@@ -344,6 +361,15 @@ export function ExtensionDevelopmentPage(props: DevelopmentPageProps) {
     setActionError('');
     setActionWarning('');
     setFailedBatch([]);
+    setWorkspaceBuild({
+      done: 0,
+      total: pool.length,
+      name: pool[0].name,
+      targetCount: pool.length,
+      dependencyCount: 0,
+      scope,
+      stage: 'planning',
+    });
     try {
       const plan = await agentApi.planExtensionBuild(pool.map(project => project.local!.id));
       const items: WorkspaceBuildItem[] = plan.nodes.map(node => ({
@@ -359,12 +385,13 @@ export function ExtensionDevelopmentPage(props: DevelopmentPageProps) {
       }
       const dependencyCount = Math.max(0, items.length - pool.length);
       setWorkspaceBuild({
-        done: 1,
+        done: 0,
         total: items.length,
         name: items[0].name,
         targetCount: pool.length,
         dependencyCount,
         scope,
+        stage: 'building',
       });
       const outcome = await props.onBuildWorkspace(items, progress => {
         setWorkspaceBuild(current => current ? { ...current, ...progress } : progress);
@@ -477,15 +504,15 @@ export function ExtensionDevelopmentPage(props: DevelopmentPageProps) {
           <div className="development-workspace-copy">
             <strong>{props.loading ? '正在读取…' : activeItem?.label || '还没有工作区'}</strong>
             <small className={headProblem ? 'is-problem' : undefined} title={headPath || undefined}>{headMeta}</small>
-            {workspaceBuild ? <small role="status" title={workspaceBuild.name}>{`正在${workspaceBuild.scope === 'full' ? '全量构建' : '增量构建'} ${workspaceBuild.done}/${workspaceBuild.total}${workspaceBuild.dependencyCount ? `（本工作区 ${workspaceBuild.targetCount} + 自动依赖 ${workspaceBuild.dependencyCount}）` : ''}${workspaceBuild.name ? ` · ${workspaceBuild.name}` : ''}`}</small> : null}
+            {workspaceBuild ? <small role="status" title={workspaceBuild.name}>{`${workspaceBuildStatus(workspaceBuild)}${workspaceBuild.dependencyCount ? `（本工作区 ${workspaceBuild.targetCount} + 自动依赖 ${workspaceBuild.dependencyCount}）` : ''}`}</small> : null}
           </div>
           {activeItem ? <div className="development-workspace-actions">
             {/* 构建是这一页最高频的动作，直接给主按钮；范围放在右侧下拉里，
                 默认增量构建，避免每次一键都把所有扩展重跑一遍。 */}
             <div className="development-build-split">
-              <button type="button" className="btn btn-primary" title={!buildableProjects.length ? '当前工作区没有可构建的扩展' : unbuiltProjects.length ? `增量构建：只构建 ${unbuiltProjects.length} 个未构建或版本已变化的扩展` : `全量构建：构建全部 ${buildableProjects.length} 个扩展`} disabled={busy || !buildableProjects.length || Boolean(workspaceBuild)} onClick={() => void buildWorkspace(unbuiltProjects.length ? 'incremental' : 'full')}>
+                <button type="button" className="btn btn-primary development-build-button" title={!buildableProjects.length ? '当前工作区没有可构建的扩展' : unbuiltProjects.length ? `增量构建：只构建 ${unbuiltProjects.length} 个未构建或版本已变化的扩展` : `全量构建：构建全部 ${buildableProjects.length} 个扩展`} aria-busy={Boolean(workspaceBuild)} disabled={busy || !buildableProjects.length || Boolean(workspaceBuild)} onClick={() => void buildWorkspace(unbuiltProjects.length ? 'incremental' : 'full')}>
                 {workspaceBuild ? <BusyIndicator size={15} /> : <Hammer size={15} />}
-                {workspaceBuild ? `构建 ${workspaceBuild.done}/${workspaceBuild.total}` : buildPrimaryLabel}
+                {workspaceBuild ? workspaceBuildButtonLabel(workspaceBuild) : buildPrimaryLabel}
               </button>
               <ActionMenu variant="primary" icon={<ChevronDown size={15} />} title="选择构建方式" disabled={busy || !buildableProjects.length || Boolean(workspaceBuild)} panelWidth={224}>
                 {close => <>
@@ -671,7 +698,7 @@ function ProjectDetail({ project, activation, dashboardEnabled, accountAuthorize
       <div className="development-detail-actions">
         {project.local?.workspace_available ? <>
           {/* 构建是最高频动作，放在第一位并保持主按钮；「打开目录」这类辅助动作收进 ⋯。 */}
-          <button className="btn btn-primary" title={buildStage ? '正在构建项目' : '构建并生成测试制品'} disabled={busy} onClick={() => void buildProject()}>{buildStage ? <BusyIndicator size={15} /> : <Hammer size={15} />}{buildStage ? '构建中' : '构建'}</button>
+          <button type="button" className="btn btn-primary development-build-button" title={buildStage ? '正在构建项目' : '构建并生成测试制品'} aria-busy={Boolean(buildStage)} disabled={busy || Boolean(buildStage)} onClick={() => void buildProject()}>{buildStage ? <BusyIndicator size={15} /> : <Hammer size={15} />}{buildStage ? '构建中' : '构建'}</button>
           <button className="btn" title="在这个项目目录里开一条 AI 会话" disabled={busy} onClick={() => onDevelopWithAi(project.local!)}><MessageCircle size={15} />用 AI 开发</button>
           <ActionMenu variant="icon" icon={<MoreHorizontal size={16} />} title={`${project.name} · 更多操作`} disabled={busy} panelWidth={196}>
             {close => <ActionMenuItem icon={<FolderOpen size={15} />} label="打开目录" onClick={() => { close(); onOpenFolder(project.local!.workspace_path); }} />}

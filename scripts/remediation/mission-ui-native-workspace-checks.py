@@ -87,9 +87,9 @@ def execute(command):
     # Preserve the exact Python -c payload without cmd.exe's additional quoting
     # layer. COMMANDS still records the original required command verbatim.
     if command == COMMANDS[3]:
-        argv = ['python', '-c', REPORT_CHECK_1]
+        argv = [sys.executable, '-c', REPORT_CHECK_1]
     elif command == COMMANDS[5]:
-        argv = ['python', '-c', REPORT_CHECK_2]
+        argv = [sys.executable, '-c', REPORT_CHECK_2]
     else:
         argv = ['cmd', '/d', '/s', '/c', command]
     return subprocess.run(argv, cwd=ROOT, capture_output=True)

@@ -75,6 +75,7 @@ assert.ok(!isAcpProvider('himind.builtin'));
 assert.deepEqual(localRuntimeStatus('ready'), { label: '已就绪', kind: 'success' });
 assert.deepEqual(localRuntimeStatus('incompatible'), { label: '需要更新', kind: 'warn' });
 assert.deepEqual(localRuntimeStatus('unsupported'), { label: '不可用', kind: 'danger' });
+assert.deepEqual(localRuntimeStatus('retired'), { label: '已退役', kind: 'neutral' });
 assert.deepEqual(localRuntimeStatus('unavailable'), { label: '未安装', kind: 'neutral' });
 for (const status of ['ready', 'incompatible', 'unsupported', 'unavailable', '', 'nonsense']) {
   assert.ok(localRuntimeStatus(status).label.trim(), `状态 ${status} 必须有可读文案`);
@@ -104,6 +105,8 @@ for (const brand of ['HiMind AI', 'GitHub Copilot']) {
 }
 // 本机清单必须排除 acp.*：它们是「已接入」，跟着登记表显示，不是探测出来的本机后端。
 assert.ok(/!isAcpProvider\(/.test(panel), '本机已安装列表要用 isAcpProvider 排除 acp.*');
+assert.ok(panel.includes("candidate.provider !== 'himind.builtin'"), '活动目录要排除退役内置身份，包括陈旧 ready 报告');
+assert.ok(panel.includes("candidate.status !== 'retired'"), '活动目录不能把其他退役后端显示成未安装');
 // 三段标题是「已装 / 可接 / 已接」这套心智的骨架，改名要连着改这里的断言。
 for (const heading of ['本机已安装', '可接入的运行环境', '已接入的运行环境']) {
   assert.ok(panel.includes(heading), `AI 连接页缺少分区标题「${heading}」`);

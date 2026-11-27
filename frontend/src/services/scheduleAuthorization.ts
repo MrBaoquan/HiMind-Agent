@@ -3,6 +3,7 @@ import { invoke } from '@tauri-apps/api/core';
 export type CandidateBudget = { max_rounds: number; max_minutes: number; max_repair_attempts: 0; max_total_tokens: number | null; max_cost: null };
 export type CandidateBudgetRequest = Omit<CandidateBudget, 'max_cost'>;
 export type ScheduleAuthorizationRequest = {
+  contract_version: 'scheduled_candidate_policy.v2';
   schedule_id: string; template_mission_id: string; read_paths: string[]; write_paths: string[];
   max_tasks: number; budget: CandidateBudgetRequest; expires_at: number; max_occurrences: number;
 };

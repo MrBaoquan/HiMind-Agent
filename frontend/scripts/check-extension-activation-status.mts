@@ -8,6 +8,34 @@ const page = readFileSync(join(root, 'src/pages/ExtensionDevelopmentPage.tsx'), 
 const main = readFileSync(join(root, 'src/main.tsx'), 'utf8');
 const css = readFileSync(join(root, 'styles.css'), 'utf8');
 
+// A frozen indeterminate spinner looks like a stalled build. Keep its
+// 0.8-second rotation even when the rest of the interface reduces motion.
+const reducedMotionSelector = css.indexOf('.nav-live-dot, .workflow-run-pulse');
+const reducedMotionStart = css.lastIndexOf('@media (prefers-reduced-motion: reduce)', reducedMotionSelector);
+assert.ok(reducedMotionSelector >= 0 && reducedMotionStart >= 0, 'busy-indicator must remain inside the reduced-motion policy');
+const reducedMotionOpen = css.indexOf('{', reducedMotionStart);
+let reducedMotionDepth = 0;
+let reducedMotionEnd = -1;
+for (let index = reducedMotionOpen; index < css.length; index += 1) {
+  if (css[index] === '{') reducedMotionDepth += 1;
+  if (css[index] === '}' && --reducedMotionDepth === 0) {
+    reducedMotionEnd = index;
+    break;
+  }
+}
+assert.ok(reducedMotionEnd > reducedMotionOpen, 'reduced-motion policy must have a closed CSS block');
+const reducedMotionCss = css.slice(reducedMotionOpen + 1, reducedMotionEnd);
+assert.match(reducedMotionCss, /\.busy-indicator\s*\{\s*animation:\s*spin \.8s linear infinite !important;\s*\}/,
+  'indeterminate build feedback must keep rotating when reduced motion is enabled');
+assert.match(page, /function workspaceBuildStatus\(progress: WorkspaceBuildProgress\)[\s\S]*?progress\.stage === 'activating'[\s\S]*?正在启用[\s\S]*?progress\.stage === 'refreshing'[\s\S]*?正在刷新项目状态/,
+  'workspace status must distinguish activation and final refresh from compilation');
+assert.match(page, /function workspaceBuildButtonLabel\(progress: WorkspaceBuildProgress\)[\s\S]*?progress\.stage === 'activating'[\s\S]*?启用 \$\{progress\.done\}\/\$\{progress\.total\}[\s\S]*?progress\.stage === 'refreshing'[\s\S]*?刷新状态/,
+  'the primary action must keep a truthful phase label while a batch build is running');
+assert.match(main, /const reportProgress = \(stage: ExtensionBuildStage\)[\s\S]*?stage,[\s\S]*?await buildOneProjectAutomatically\(project\.id, reportProgress, true\)/,
+  'workspace build must relay the actual compile/activation/refresh stage from each project');
+assert.match(main, /onProgress\?\.\(\{[\s\S]*?done: projects\.length,[\s\S]*?stage: 'refreshing'/,
+  'batch build must announce its final derived-state refresh');
+
 // 状态事实条现在是「字段名 + 值」的纯文本（<em> 承载字段名），不再是四枚药丸。
 // 保留的断言是语义：可见性/发布必须始终出现，候选只在未确认时补一句，
 // 且这行不能退回药丸（不许有 999px 圆角与底色）。

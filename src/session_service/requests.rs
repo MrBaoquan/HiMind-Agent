@@ -233,11 +233,7 @@ fn reserve_and_send(
                     | "PERSONAL_CHAT_EXECUTION_ACCESS_DENIED"
                     | "PERSONAL_CHAT_SCOPE_DENIED"
                     | "PERSONAL_CHAT_PROFILE_INVALID"
-                    | "CODEX_AUTH_REQUIRED"
-                    | "CODEX_THREAD_UNAVAILABLE"
-                    | "CODEX_RUNTIME_UNAVAILABLE"
                     | "CODEX_EXECUTION_ACCESS_INVALID"
-                    | "CODEX_EXECUTION_ACCESS_UNAVAILABLE"
                     | "CLAUDE_RUNTIME_UNAVAILABLE"
                     | "CLAUDE_OWNER_BUSY"
                     | "CLAUDE_TURN_RECOVERY_REQUIRED"
@@ -254,6 +250,22 @@ fn reserve_and_send(
                     | "CODEX_IMAGE_MESSAGE_TOO_LONG"
                     | "SESSION_WORKSPACE_MISMATCH"
                     | "SESSION_RUNTIME_PROVIDER_UNSUPPORTED"
+                    | "CODEX_WORKSPACE_WRITE_BUSY"
+                    | "CODEX_CONTROL_CLOSED"
+                    | "OPENCODE_RUNTIME_UNAVAILABLE"
+                    | "OPENCODE_PROFILE_UNAVAILABLE"
+                    | "CLAUDE_EXECUTION_ACCESS_INVALID"
+                    | "CLAUDE_EXECUTION_ACCESS_UNAVAILABLE"
+                    | "CLAUDE_FILE_GRANT_MODE_MISMATCH"
+                    | "DEEPSEEK_HARNESS_EXECUTION_ACCESS_INVALID"
+                    | "DEEPSEEK_HARNESS_EXECUTION_ACCESS_UNAVAILABLE"
+                    | "DEEPSEEK_HARNESS_WORKSPACE_WRITE_BUSY"
+                    | "SESSION_EXECUTION_ACCESS_IMMUTABLE"
+                    | "SESSION_EXECUTOR_UNBOUND"
+                    | "SESSION_EXECUTOR_BINDING_INVALID"
+                    | "SESSION_EXECUTOR_BINDING_CONFLICT"
+                    | "SESSION_EXECUTOR_EXECUTABLE_UNAVAILABLE"
+                    | "SESSION_EXECUTOR_EXECUTABLE_CHANGED"
             );
             ledger
                 .update_session_request(
@@ -405,13 +417,32 @@ fn finish_create(ledger: &LocalRunLedger, id: &str, payload: &Value) -> Result<V
         .get("runtime_provider")
         .and_then(Value::as_str)
         .unwrap_or(crate::runtime::PROVIDER_BUILTIN);
-    let reference = super::register_managed_session(
+    let executor: Option<crate::store::local_runs::session_executor::SessionExecutorBinding> =
+        payload
+            .get("executor_binding")
+            .map(|value| {
+                serde_json::from_value(value.clone())
+                    .map_err(|_| "SESSION_EXECUTOR_BINDING_INVALID")
+            })
+            .transpose()?;
+    if let Some(instance) = payload.get("runtime_instance_id").and_then(Value::as_str) {
+        super::provider::validate_instance(provider, Some(instance))?;
+        if executor
+            .as_ref()
+            .map(|binding| binding.instance.instance_id.as_str())
+            != Some(instance)
+        {
+            return Err("SESSION_EXECUTOR_BINDING_CONFLICT".into());
+        }
+    }
+    let reference = super::register_managed_session_with_executor(
         ledger,
         provider,
         workspace,
         project,
         native,
         payload.get("execution_access").and_then(Value::as_str),
+        executor.as_ref(),
     )?;
     let response = json!({"session":reference,"request_id":id});
     ledger
@@ -428,17 +459,38 @@ pub(super) fn create(
     provider: &str,
     execution_access: Option<&str>,
 ) -> Result<Value, String> {
+    create_for_instance(
+        ledger,
+        workspace,
+        project,
+        supplied,
+        provider,
+        execution_access,
+        None,
+    )
+}
+
+pub(super) fn create_for_instance(
+    ledger: &LocalRunLedger,
+    workspace: &str,
+    project: Option<String>,
+    supplied: Option<&str>,
+    provider: &str,
+    execution_access: Option<&str>,
+    instance: Option<&str>,
+) -> Result<Value, String> {
+    super::provider::validate_instance(provider, instance)?;
     let id = request_id(supplied)?;
     let mut intent = json!({"workspace_ref":workspace,"project_id":project});
     if provider != crate::runtime::PROVIDER_BUILTIN {
         intent["runtime_provider"] = json!(provider);
     }
-    if let Some(access) = execution_access {
-        if provider != crate::runtime::PROVIDER_CODEX {
-            return Err("SESSION_RUNTIME_PROVIDER_UNSUPPORTED".into());
-        }
-        // Validate before reserving an intent or invoking a native create.
-        super::runtime::codex::creation_access(Some(access))?;
+    // Omission deliberately leaves the pre-upgrade fingerprint unchanged.
+    if let Some(instance) = instance {
+        intent["runtime_instance_id"] = json!(instance);
+    }
+    // Validate before reserving an intent or invoking a native create.
+    if let Some(access) = super::provider::creation_access(provider, execution_access)? {
         intent["execution_access"] = json!(access);
     }
     let hash = fingerprint(&json!({"operation":"create","intent":intent}))?;
@@ -451,7 +503,7 @@ pub(super) fn create(
         }
         return prior(&record);
     }
-    let prepared = match super::provider::prepare(provider, workspace) {
+    let prepared = match super::provider::prepare_instance(provider, workspace, instance) {
         Ok(value) => value,
         Err(error) => {
             ledger
@@ -461,9 +513,12 @@ pub(super) fn create(
         }
     };
     match super::provider::create(prepared, execution_access) {
-        Ok(native) => {
+        Ok(created) => {
             let mut payload = intent;
-            payload["provider_session_id"] = json!(native);
+            payload["provider_session_id"] = json!(created.native_id);
+            if let Some(executor) = created.executor {
+                payload["executor_binding"] = json!(executor);
+            }
             ledger
                 .update_session_request(&id, "prepared", "external_created", &payload)
                 .map_err(|e| e.to_string())?;
@@ -1056,5 +1111,215 @@ mod recovery_tests {
             ))
             .unwrap();
         assert!(recovery_message(&ledger, &record).unwrap().is_none());
+    }
+}
+
+#[cfg(test)]
+mod native_access_tests {
+    use super::*;
+
+    #[test]
+    fn recovered_host_executor_binding_is_immutable_and_external_input_cannot_supply_it() {
+        let _lock = crate::store::paths::test_env_lock();
+        let root =
+            std::env::temp_dir().join(format!("executor-create-receipt-{}", rand::random::<u64>()));
+        std::fs::create_dir_all(&root).unwrap();
+        let registry = root.join("registry.json");
+        std::fs::write(
+            &registry,
+            serde_json::to_vec(&crate::workspace_registry::Registry::default()).unwrap(),
+        )
+        .unwrap();
+        struct Restore(Option<std::ffi::OsString>);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                if let Some(value) = &self.0 {
+                    std::env::set_var("HIMIND_WORKSPACE_REGISTRY_FILE", value);
+                } else {
+                    std::env::remove_var("HIMIND_WORKSPACE_REGISTRY_FILE");
+                }
+            }
+        }
+        let _restore = Restore(std::env::var_os("HIMIND_WORKSPACE_REGISTRY_FILE"));
+        std::env::set_var("HIMIND_WORKSPACE_REGISTRY_FILE", &registry);
+        let workspace = crate::workspace_registry::normalize_path(&root.to_string_lossy()).unwrap();
+        let executor = json!({"schema_version":"session_executor.v1","instance":{"provider_id":"acp.opencode","instance_id":"acp.opencode","execution_type":"acp","configuration_source":"synthetic-host-observation","configuration_sha256":"a".repeat(64),"executable":root.join("absent-after-create.exe"),"executable_sha256":"b".repeat(64),"executable_hash_scope":"launcher_file_only"},"version":{"configured":"user-configured","reported_name":"OpenCode","reported_version":"observed-v1","source":"acp_initialize"},"observed_at":"2026-11-25T12:00:00Z"});
+        let rejected = crate::session_service::invoke("managed_create",&json!({"workspace_root":workspace,"runtime_provider":"acp.opencode","execution_access":"read_only","request_id":"external-cannot-bind","executor_binding":executor})).unwrap_err().to_string();
+        assert!(rejected.contains("unknown field") && rejected.contains("executor_binding"));
+        let ledger = LocalRunLedger::new(root.join("ledger.sqlite3"));
+        assert!(ledger
+            .session_request("external-cannot-bind")
+            .unwrap()
+            .is_none());
+        let id = "host-created-receipt";
+        let intent = json!({"workspace_ref":workspace,"project_id":null,"runtime_provider":"acp.opencode","execution_access":"read_only"});
+        let hash = fingerprint(&json!({"operation":"create","intent":intent})).unwrap();
+        ledger
+            .reserve_session_request(id, "create", &hash, &intent)
+            .unwrap();
+        let mut payload = intent;
+        payload["provider_session_id"] = json!("native-observed");
+        payload["executor_binding"] = executor.clone();
+        ledger
+            .update_session_request(id, "prepared", "external_created", &payload)
+            .unwrap();
+        let recovered = reconcile(&LocalRunLedger::new(ledger.path()), id).unwrap();
+        let managed = recovered["session"]["session_id"].as_str().unwrap();
+        let stored = ledger.session_executor_binding(managed).unwrap().unwrap();
+        assert_eq!(serde_json::to_value(&stored).unwrap(), executor);
+        assert_eq!(
+            create(
+                &ledger,
+                &workspace,
+                None,
+                Some(id),
+                "acp.opencode",
+                Some("read_only")
+            )
+            .unwrap(),
+            recovered
+        );
+        assert_eq!(ledger.list_session_bindings(10, 0).unwrap().1, 1);
+        assert_eq!(
+            ledger.session_execution_access(managed).unwrap().as_deref(),
+            Some("read_only")
+        );
+        let bad = "bad-host-created-receipt";
+        let mut corrupted = payload;
+        corrupted["provider_session_id"] = json!("native-corrupted");
+        corrupted["executor_binding"]["unexpected"] = json!(true);
+        ledger
+            .reserve_session_request(bad, "create", &fingerprint(&json!({})).unwrap(), &json!({}))
+            .unwrap();
+        ledger
+            .update_session_request(bad, "prepared", "external_created", &corrupted)
+            .unwrap();
+        assert_eq!(
+            reconcile(&ledger, bad).unwrap_err(),
+            "SESSION_EXECUTOR_BINDING_INVALID"
+        );
+        assert_eq!(
+            ledger.session_request(bad).unwrap().unwrap().state,
+            "external_created"
+        );
+        assert_eq!(ledger.list_session_bindings(10, 0).unwrap().1, 1);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn recovered_native_create_keeps_original_permission_and_request_identity() {
+        let _lock = crate::store::paths::test_env_lock();
+        let root =
+            std::env::temp_dir().join(format!("native-session-receipt-{}", rand::random::<u64>()));
+        std::fs::create_dir_all(&root).unwrap();
+        let registry = root.join("registry.json");
+        std::fs::write(
+            &registry,
+            serde_json::to_vec(&crate::workspace_registry::Registry::default()).unwrap(),
+        )
+        .unwrap();
+        struct Restore(Option<std::ffi::OsString>);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                if let Some(value) = &self.0 {
+                    std::env::set_var("HIMIND_WORKSPACE_REGISTRY_FILE", value);
+                } else {
+                    std::env::remove_var("HIMIND_WORKSPACE_REGISTRY_FILE");
+                }
+            }
+        }
+        let _restore = Restore(std::env::var_os("HIMIND_WORKSPACE_REGISTRY_FILE"));
+        std::env::set_var("HIMIND_WORKSPACE_REGISTRY_FILE", &registry);
+        let workspace = crate::workspace_registry::normalize_path(&root.to_string_lossy()).unwrap();
+        let ledger = LocalRunLedger::new(root.join("local-runs.sqlite3"));
+        for provider in [
+            crate::runtime::PROVIDER_CODEX,
+            super::super::runtime::deepseek_harness::PROVIDER,
+            crate::runtime::acp::managed::OPENCODE_PROVIDER,
+        ] {
+            let modes = if provider == super::super::runtime::deepseek_harness::PROVIDER {
+                vec![
+                    None,
+                    Some("read_only"),
+                    Some("workspace_write"),
+                    Some("full_access"),
+                ]
+            } else if provider == crate::runtime::acp::managed::OPENCODE_PROVIDER {
+                vec![None, Some("read_only"), Some("full_access")]
+            } else {
+                vec![
+                    Some("read_only"),
+                    Some("workspace_write"),
+                    Some("full_access"),
+                ]
+            };
+            for access in modes {
+                let name = access.unwrap_or("legacy-default");
+                let id = format!("{provider}-create-native-{name}");
+                let mut intent = json!({"workspace_ref":workspace,"project_id":null,
+                "runtime_provider":provider});
+                if let Some(access) = access {
+                    intent["execution_access"] = json!(access);
+                }
+                let hash = fingerprint(&json!({"operation":"create","intent":intent})).unwrap();
+                assert!(
+                    ledger
+                        .reserve_session_request(&id, "create", &hash, &intent)
+                        .unwrap()
+                        .0
+                );
+                let mut external = intent;
+                external["provider_session_id"] = json!(format!("{provider}-native-{name}"));
+                ledger
+                    .update_session_request(&id, "prepared", "external_created", &external)
+                    .unwrap();
+                let reopened = LocalRunLedger::new(ledger.path().to_path_buf());
+                let recovered = reconcile(&reopened, &id).unwrap();
+                let managed = recovered["session"]["session_id"].as_str().unwrap();
+                assert_eq!(
+                    reopened
+                        .session_execution_access(managed)
+                        .unwrap()
+                        .as_deref(),
+                    access
+                );
+                assert_eq!(
+                    create(
+                        &reopened,
+                        &workspace,
+                        None,
+                        Some(&id),
+                        provider,
+                        super::super::provider::creation_access(provider, access)
+                            .unwrap()
+                            .as_deref()
+                    )
+                    .unwrap(),
+                    recovered
+                );
+                let changed = if access == Some("full_access") {
+                    "read_only"
+                } else {
+                    "full_access"
+                };
+                assert!(create(
+                    &reopened,
+                    &workspace,
+                    None,
+                    Some(&id),
+                    provider,
+                    Some(changed)
+                )
+                .is_err());
+                assert_eq!(
+                    reopened
+                        .session_execution_access(managed)
+                        .unwrap()
+                        .as_deref(),
+                    access
+                );
+            }
+        }
+        assert_eq!(ledger.list_session_bindings(10, 0).unwrap().1, 10);
     }
 }

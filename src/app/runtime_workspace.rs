@@ -153,11 +153,23 @@ pub(crate) fn resolve(input: &WorkspaceResolution) -> Result<Value, Box<dyn Erro
     let store = crate::mission::MissionStore::open_default()?;
     if !input.mission_id.is_empty() {
         let mission = store.get(&input.mission_id)?;
+        if crate::mission::is_human_scheduled(&mission) {
+            store.require_confirmed_draft_workspace(&mission)?;
+            if matches!(input.action.as_str(), "full_access" | "files_only") {
+                return Err("定时协作恢复必须保留已确认的候选权限与执行器".into());
+            }
+        }
         if canonical_workspace(&mission.workspace.root)? != workspace
             || mission.plan_sha256 != input.expected_plan_sha256
         {
             return Err("工作区或任务计划已变化，请重新检查后确认".into());
         }
+        validate_recovery_executors(
+            mission
+                .tasks
+                .iter()
+                .map(|task| task.spec.execution.executor.as_str()),
+        )?;
         if mission.status != crate::mission::MissionStatus::Waiting
             || !store.runtime_blocked(&input.mission_id)?
         {
@@ -169,7 +181,7 @@ pub(crate) fn resolve(input: &WorkspaceResolution) -> Result<Value, Box<dyn Erro
                 .iter()
                 .any(|task| !crate::workflow::supports_full_access(&task.spec.execution.executor))
         {
-            return Err("完全访问模式需要所有任务选择 HiMind AI、Codex 或 ACP 执行器".into());
+            return Err("完全访问模式需要所有任务选择 Codex 或 ACP 执行器".into());
         }
     }
     let lock_root = crate::store::paths::agent_home().join("runtime-workspace-locks");
@@ -250,6 +262,21 @@ pub(crate) fn resolve(input: &WorkspaceResolution) -> Result<Value, Box<dyn Erro
         json!({"resolved": true, "workspace": workspace, "mode": if input.action == "files_only" { "files_only" } else if input.action == "full_access" { "full_access" } else { "default" },
         "permission_prepared": matches!(input.action.as_str(), "repair" | "retry"), "shell_verified": matches!(input.action.as_str(), "repair" | "retry"), "repair": repair, "mission": mission}),
     )
+}
+
+fn validate_recovery_executors<'a>(
+    executors: impl Iterator<Item = &'a str>,
+) -> Result<(), Box<dyn Error>> {
+    if executors
+        .into_iter()
+        .any(|provider| provider == crate::runtime::PROVIDER_BUILTIN)
+    {
+        return Err(
+            "BUILTIN_RUNTIME_RETIRED: 旧版内置执行器已退役，请重新选择外部执行器并确认新计划"
+                .into(),
+        );
+    }
+    Ok(())
 }
 
 /// Exercise the real restricted token and Runtime-selected PowerShell,
@@ -435,6 +462,20 @@ pub(crate) async fn resolve_runtime_workspace(input: WorkspaceResolution) -> Res
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn retired_mission_cannot_reenter_any_workspace_recovery_action() {
+        for executors in [
+            vec!["himind.builtin"],
+            vec!["personal.codex", "himind.builtin"],
+        ] {
+            let error = validate_recovery_executors(executors.into_iter()).unwrap_err();
+            assert!(error.to_string().starts_with("BUILTIN_RUNTIME_RETIRED:"));
+        }
+        assert!(validate_recovery_executors(
+            ["personal.codex", "acp.deepseek-harness", "acp.opencode"].into_iter()
+        )
+        .is_ok());
+    }
     #[cfg(windows)]
     #[test]
     #[ignore = "requires an explicitly selected isolated workspace and installed signed Runtime"]

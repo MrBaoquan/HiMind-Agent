@@ -108,6 +108,94 @@ fn change_apply(change: &MissionPlanChangeProposal) -> MissionPlanChangeApply {
 }
 
 #[test]
+fn incremental_change_preserves_manual_pause_through_confirmed_ancestry_and_reopen() {
+    let _lock = crate::store::paths::test_env_lock();
+    let (store, active, catalog, _home) = runtime_change_fixture("delta-paused", true);
+    let paused = store.control(&active.mission_id, "pause").unwrap();
+    assert_eq!(
+        paused.effective_wait.as_ref().unwrap().reason,
+        "manual_pause"
+    );
+    let change = runtime_change(&store, &paused, "paused");
+    store
+        .record_plan_change_proposal(&change, &catalog)
+        .unwrap();
+    let request = change_apply(&change);
+    store
+        .apply_plan_change(&request, &catalog, Some("test-user"))
+        .unwrap();
+    let reopened = MissionStore::new(store.path.clone());
+    let current = reopened.get(&active.mission_id).unwrap();
+    assert_eq!(
+        current.effective_wait.as_ref().unwrap().reason,
+        "manual_pause"
+    );
+    assert!(current.effective_wait.as_ref().unwrap().can_resume);
+    let before = reopened.snapshot(&active.mission_id, 0).unwrap();
+    reopened
+        .apply_plan_change(&request, &catalog, Some("test-user"))
+        .unwrap();
+    reopened.control(&active.mission_id, "pause").unwrap();
+    assert_eq!(
+        reopened.snapshot(&active.mission_id, 0).unwrap().events,
+        before.events
+    );
+    let mut unrelated = current.clone();
+    unrelated.plan_sha256 = "f".repeat(64);
+    unrelated.confirmation.as_mut().unwrap().plan_sha256 = unrelated.plan_sha256.clone();
+    assert!(!manual_pause_on(&reopened.connection().unwrap(), &unrelated).unwrap());
+    let resumed = reopened.control(&active.mission_id, "resume").unwrap();
+    assert!(!manual_pause_on(&reopened.connection().unwrap(), &resumed).unwrap());
+    assert_eq!(
+        resumed.effective_wait.as_ref().unwrap().reason,
+        "not_waiting"
+    );
+}
+
+#[test]
+fn incremental_change_does_not_promote_automatic_or_stale_pause_to_user_intent() {
+    let _lock = crate::store::paths::test_env_lock();
+    let (store, active, catalog, _home) = runtime_change_fixture("delta-auto-pause", true);
+    store.control(&active.mission_id, "pause").unwrap();
+    let change = runtime_change(&store, &active, "auto-pause");
+    store
+        .record_plan_change_proposal(&change, &catalog)
+        .unwrap();
+    store
+        .apply_plan_change(&change_apply(&change), &catalog, Some("test-user"))
+        .unwrap();
+    store.append_event(&active.mission_id, "mission_pause", "", "automatic verification wait",
+        serde_json::json!({"action":"pause","plan_sha256":active.plan_sha256,"verification_run_id":"verify-run"})).unwrap();
+    let current = store.get(&active.mission_id).unwrap();
+    assert_eq!(current.effective_wait.as_ref().unwrap().reason, "unknown");
+    store
+        .append_event(
+            &active.mission_id,
+            "mission_pause",
+            "",
+            "stale pause identity",
+            serde_json::json!({"action":"pause","plan_sha256":active.plan_sha256}),
+        )
+        .unwrap();
+    assert_eq!(
+        store
+            .get(&active.mission_id)
+            .unwrap()
+            .effective_wait
+            .as_ref()
+            .unwrap()
+            .reason,
+        "unknown"
+    );
+    // An explicit current pause is still admitted and creates one new intent.
+    let paused = store.control(&active.mission_id, "pause").unwrap();
+    assert_eq!(
+        paused.effective_wait.as_ref().unwrap().reason,
+        "manual_pause"
+    );
+}
+
+#[test]
 fn incremental_change_preserves_running_branch_budget_and_restart_idempotency() {
     let _lock = crate::store::paths::test_env_lock();
     let (store, active, catalog, _home) = runtime_change_fixture("delta-running", false);
@@ -326,6 +414,92 @@ fn incremental_change_rejects_unselected_dependencies_and_finalized_cancellation
     assert_eq!(
         store.get(&active.mission_id).unwrap().plan_revision,
         active.plan_revision
+    );
+}
+
+#[test]
+fn incremental_change_accepts_ui_request_keys_through_revision_and_replay() {
+    let _lock = crate::store::paths::test_env_lock();
+    let (store, active, catalog, _home) = runtime_change_fixture("delta-ui-key", true);
+    let mut change = runtime_change(&store, &active, "ui-key-template");
+    let input = MissionMessageInput {
+        request_id: "agent-ui:communication:6ef3ee82-4bb1-422f-a4e5-e488ec72995b".into(),
+        expected_plan_revision: active.plan_revision,
+        expected_plan_sha256: active.plan_sha256.clone(),
+        kind: MissionMessageKind::Instruction,
+        message: "请增加离线检查".into(),
+        target_task_ids: vec!["verify".into()],
+    };
+    store.submit_message(&active.mission_id, &input).unwrap();
+    assert!(store
+        .admit_instruction_analysis(&active.mission_id, &input.request_id)
+        .unwrap());
+    store
+        .record_instruction_status(
+            &active.mission_id,
+            &input.request_id,
+            "analyzing",
+            "正在分析",
+        )
+        .unwrap();
+    change.instruction_request_id = input.request_id.clone();
+    store
+        .record_plan_change_proposal(&change, &catalog)
+        .unwrap();
+    let request = change_apply(&change);
+    let applied = store
+        .apply_plan_change(&request, &catalog, Some("agent-ui-user"))
+        .unwrap();
+    assert_eq!(applied.plan_revision, active.plan_revision + 1);
+    let reopened = MissionStore::new(store.path.clone());
+    assert_eq!(
+        reopened
+            .apply_plan_change(&request, &catalog, Some("agent-ui-user"))
+            .unwrap(),
+        applied
+    );
+    assert_eq!(
+        reopened
+            .submit_message(&active.mission_id, &input)
+            .unwrap()
+            .status,
+        "applied"
+    );
+    let mut stale = input.clone();
+    stale.request_id = "agent-ui:clarification:stale".into();
+    assert!(reopened
+        .submit_message(&active.mission_id, &stale)
+        .unwrap_err()
+        .to_string()
+        .contains("stale"));
+    // Admission without an analyzing event must also be closable after restart.
+    let mut interrupted = input;
+    interrupted.request_id = "agent-ui:communication:interrupted".into();
+    interrupted.expected_plan_revision = applied.plan_revision;
+    interrupted.expected_plan_sha256 = applied.plan_sha256;
+    reopened
+        .submit_message(&active.mission_id, &interrupted)
+        .unwrap();
+    assert!(reopened
+        .admit_instruction_analysis(&active.mission_id, &interrupted.request_id)
+        .unwrap());
+    assert!(!reopened
+        .admit_instruction_analysis(&active.mission_id, &interrupted.request_id)
+        .unwrap());
+    reopened
+        .record_instruction_status(
+            &active.mission_id,
+            &interrupted.request_id,
+            "not_applied",
+            "中断后未重复模型调用",
+        )
+        .unwrap();
+    assert_eq!(
+        reopened
+            .submit_message(&active.mission_id, &interrupted)
+            .unwrap()
+            .status,
+        "not_applied"
     );
 }
 
@@ -698,6 +872,28 @@ fn incremental_change_invalidates_completed_downstream_but_keeps_unrelated_evide
     assert!(current.tasks[1].attempt_run_id.is_empty());
     assert!(current.tasks[1].evidence_refs.is_empty());
     assert_eq!(current.tasks[2], active.tasks[2]);
+    let implementation = store
+        .implementation_request_id(&active.mission_id, "fix")
+        .unwrap();
+    let verification = store
+        .implementation_request_id(&active.mission_id, "verify")
+        .unwrap();
+    assert!(implementation.contains("_change_"));
+    assert!(verification.contains("_change_"));
+    assert_ne!(implementation, verification);
+    assert_eq!(
+        store
+            .implementation_request_id(&active.mission_id, "design")
+            .unwrap(),
+        format!("mission_{}_design", active.mission_id)
+    );
+    let reopened = MissionStore::new(store.path.clone());
+    assert_eq!(
+        reopened
+            .implementation_request_id(&active.mission_id, "fix")
+            .unwrap(),
+        implementation
+    );
     let events = store.snapshot(&active.mission_id, 0).unwrap().events;
     assert_eq!(
         events
@@ -709,6 +905,33 @@ fn incremental_change_invalidates_completed_downstream_but_keeps_unrelated_evide
     assert!(events
         .iter()
         .any(|event| event.event_type == "task_completed" && event.task_id == "verify"));
+}
+
+#[test]
+fn incremental_change_native_attempt_requires_terminal_known_receipt() {
+    use crate::agent_core_contracts::{LocalRun, LocalRunStatus};
+    let _lock = crate::store::paths::test_env_lock();
+    let (_store, active, _catalog, _home) = runtime_change_fixture("delta-unknown-attempt", false);
+    let ledger = crate::store::local_runs::LocalRunLedger::open_default().unwrap();
+    let mut run: LocalRun = serde_json::from_value(serde_json::json!({"schema_version":"local_run.v1",
+        "run_id":"retained-failed","interaction_id":"fixture-interaction","source":"workflow","transport":"local",
+        "status":"failed","runtime_provider":"personal.codex","created_at":"1","updated_at":"2"})).unwrap();
+    ledger.save_run(&run).unwrap();
+    let mut task = active.tasks[0].clone();
+    task.attempt_run_id = run.run_id.clone();
+    assert!(require_native_attempt_drained(&task).is_ok());
+    run.error = LocalRun::DELIVERY_UNCERTAIN.into();
+    ledger.save_run(&run).unwrap();
+    assert!(require_native_attempt_drained(&task).is_err());
+    run.error.clear();
+    run.run_id = "retained-running".into();
+    run.status = LocalRunStatus::Running;
+    ledger.save_run(&run).unwrap();
+    task.attempt_run_id = run.run_id.clone();
+    assert!(require_native_attempt_drained(&task).is_err());
+    task.attempt_run_id = "missing-run".into();
+    assert!(require_native_attempt_drained(&task).is_err());
+    assert_eq!(ledger.get_run(&run.run_id).unwrap().unwrap(), run);
 }
 
 #[test]
@@ -742,6 +965,108 @@ fn incremental_change_canceled_coordination_usage_is_metered_without_reactivatio
     let current = store.get(&active.mission_id).unwrap();
     assert_eq!(current.status, MissionStatus::Canceled);
     assert_eq!(current.usage.unwrap().input_tokens, 123);
+}
+
+#[test]
+fn current_attempt_uncertainty_projects_readonly_without_retry_or_takeover() {
+    use crate::agent_core_contracts::{LocalRun, LocalRunStatus};
+    let _lock = crate::store::paths::test_env_lock();
+    let (store, active, _catalog, _home) = runtime_change_fixture("wait-projection", false);
+    let task_id = active.tasks[0].spec.id.clone();
+    let run_id = "bound-uncertain-run";
+    let ledger_path = store
+        .path
+        .parent()
+        .unwrap()
+        .join(crate::store::local_runs::LOCAL_RUN_DB_FILE);
+    assert!(!ledger_path.exists());
+    store
+        .begin_task_attempt(&active.mission_id, &task_id, run_id)
+        .unwrap();
+    assert!(
+        !ledger_path.exists(),
+        "Reading a Mission must not initialize its LocalRun ledger"
+    );
+    let ledger = crate::store::local_runs::LocalRunLedger::new(&ledger_path);
+    let mut run: LocalRun = serde_json::from_value(serde_json::json!({
+        "schema_version":"local_run.v1", "run_id":run_id, "interaction_id":"fixture",
+        "source":"workflow", "transport":"local", "status":"waiting", "pause_kind":"external",
+        "runtime_provider":"personal.codex", "created_at":"1", "updated_at":"2",
+        "error":LocalRun::DELIVERY_UNCERTAIN, "current_step_id":task_id,
+        "steps":[{"step_id":task_id,"title":"Implement","status":"waiting","attempt":1}],
+        "execution_plan":{"workflow_id":format!("com.himind.mission.{}", active.mission_id),
+          "execution_policy":"strict","entrypoint":"full","exitpoint":"full",
+          "entry_step_id":task_id,"exit_step_id":task_id,"active_step_ids":[task_id],"plan_digest":format!("sha256:{}", "a".repeat(64))}
+    })).unwrap();
+    ledger.save_run(&run).unwrap();
+    let event_count = store.snapshot(&active.mission_id, 0).unwrap().cursor;
+    let projected = store.get(&active.mission_id).unwrap();
+    let wait = projected.effective_wait.as_ref().unwrap();
+    assert_eq!(wait.reason, "executor_reconciliation_required");
+    assert_eq!(wait.actor, "user");
+    assert!(!wait.can_resume && !wait.can_increase_budget);
+    assert_eq!(projected.status, MissionStatus::Active);
+    assert_eq!(projected.tasks[0].status, TaskStatus::Running);
+    assert!(projected.tasks[0].attempt_resolution.is_none());
+    assert_eq!(
+        store.snapshot(&active.mission_id, 0).unwrap().cursor,
+        event_count
+    );
+    assert_eq!(ledger.get_run(run_id).unwrap().unwrap(), run);
+    assert_eq!(
+        store.list(10).unwrap()[0].effective_wait,
+        projected.effective_wait
+    );
+    let original = run.clone();
+    for mismatch in ["workflow", "step", "known", "terminal", "pause"] {
+        run = original.clone();
+        run.run_id = format!("boundary-{mismatch}");
+        match mismatch {
+            "workflow" => run
+                .execution_plan
+                .as_mut()
+                .unwrap()
+                .workflow_id
+                .push_str("-foreign"),
+            "step" => run.current_step_id.clear(),
+            "known" => run.error.clear(),
+            "terminal" => run.status = LocalRunStatus::Canceled,
+            "pause" => run.pause_kind = crate::agent_core_contracts::RunPauseKind::User,
+            _ => unreachable!(),
+        }
+        ledger.save_run(&run).unwrap();
+        let mut observed = projected.clone();
+        observed.tasks[0].attempt_run_id = run.run_id.clone();
+        assert_ne!(
+            effective_wait_on(&store.connection().unwrap(), &observed)
+                .unwrap()
+                .reason,
+            "executor_reconciliation_required",
+            "{mismatch}"
+        );
+    }
+    // The separate verification run has a different workflow/step identity.
+    let mut verifying = projected.clone();
+    verifying.tasks[0].status = TaskStatus::AwaitingVerification;
+    run = original;
+    run.run_id = "bound-uncertain-verification".into();
+    verifying.tasks[0].verification_run_id = run.run_id.clone();
+    run.execution_plan.as_mut().unwrap().workflow_id =
+        format!("com.himind.mission.verify.{}", active.mission_id);
+    run.current_step_id = "VERIFY".into();
+    run.steps[0].step_id = "VERIFY".into();
+    let plan = run.execution_plan.as_mut().unwrap();
+    plan.entry_step_id = "VERIFY".into();
+    plan.exit_step_id = "VERIFY".into();
+    plan.active_step_ids = vec!["VERIFY".into()];
+    ledger.save_run(&run).unwrap();
+    assert!(
+        attempt_activity::delivery_uncertain(&store.connection().unwrap(), &verifying).unwrap()
+    );
+    verifying.tasks[0].verification_run_id = "unbound".into();
+    assert!(
+        !attempt_activity::delivery_uncertain(&store.connection().unwrap(), &verifying).unwrap()
+    );
 }
 #[test]
 fn incremental_change_unified_message_routing_is_conservative_and_idempotent() {

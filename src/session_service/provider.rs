@@ -1,5 +1,6 @@
 //! Provider routing shared by workspace, MCP and extension session consumers.
 use super::runtime;
+use crate::runtime::acp::managed::{Backend, OPENCODE_PROVIDER};
 use serde_json::{json, Value};
 
 pub(super) fn supported(provider: &str) -> bool {
@@ -9,13 +10,19 @@ pub(super) fn supported(provider: &str) -> bool {
             | crate::runtime::PROVIDER_CODEX
             | runtime::claude::PROVIDER
             | runtime::deepseek_harness::PROVIDER
+            | OPENCODE_PROVIDER
     )
 }
 
 pub(super) enum Prepared {
     Codex(String),
-    Claude,
-    DeepSeekHarness(String),
+    Claude(String),
+    Acp(Backend, String, String),
+}
+
+pub(super) struct Created {
+    pub native_id: String,
+    pub executor: Option<crate::store::local_runs::session_executor::SessionExecutorBinding>,
 }
 
 fn codex_request(
@@ -78,6 +85,7 @@ fn deepseek_request(
         request_id: string("request_id"),
         expected_turn_id: string("expected_turn_id"),
         model_id: string("model_id"),
+        execution_access: string("execution_access"),
     }
 }
 
@@ -85,10 +93,10 @@ pub(super) fn set_model(
     reference: &runtime::control::SessionRuntimeReference,
     model_id: &str,
 ) -> Result<Value, String> {
-    if reference.runtime_provider != runtime::deepseek_harness::PROVIDER {
-        return Err("SESSION_RUNTIME_PROVIDER_UNSUPPORTED".into());
-    }
-    runtime::deepseek_harness::call(
+    let backend = Backend::for_provider(&reference.runtime_provider)
+        .ok_or("SESSION_RUNTIME_PROVIDER_UNSUPPORTED")?;
+    runtime::deepseek_harness::call_for(
+        backend,
         reference
             .workspace_ref
             .as_deref()
@@ -102,6 +110,29 @@ pub(super) fn set_model(
 }
 
 pub(super) fn prepare(provider: &str, workspace: &str) -> Result<Prepared, String> {
+    prepare_instance(provider, workspace, None)
+}
+
+pub(super) fn validate_instance(provider: &str, instance: Option<&str>) -> Result<(), String> {
+    let Some(instance) = instance else {
+        return Ok(());
+    };
+    if let Some(backend) = Backend::for_provider(provider) {
+        crate::runtime::acp::managed::selected_instance(backend, Some(instance))?;
+        Ok(())
+    } else if supported(provider) && instance == provider {
+        Ok(())
+    } else {
+        Err("SESSION_EXECUTOR_INSTANCE_UNSUPPORTED".into())
+    }
+}
+
+pub(super) fn prepare_instance(
+    provider: &str,
+    workspace: &str,
+    instance: Option<&str>,
+) -> Result<Prepared, String> {
+    validate_instance(provider, instance)?;
     match provider {
         crate::runtime::PROVIDER_BUILTIN => Err("SESSION_RUNTIME_RETIRED".into()),
         crate::runtime::PROVIDER_CODEX => {
@@ -110,44 +141,109 @@ pub(super) fn prepare(provider: &str, workspace: &str) -> Result<Prepared, Strin
         }
         runtime::claude::PROVIDER => {
             runtime::claude::call(workspace, claude_request("probe", None, &Value::Null))?;
-            Ok(Prepared::Claude)
+            Ok(Prepared::Claude(workspace.into()))
         }
-        runtime::deepseek_harness::PROVIDER => {
-            runtime::deepseek_harness::call(
+        runtime::deepseek_harness::PROVIDER | OPENCODE_PROVIDER => {
+            let backend =
+                Backend::for_provider(provider).ok_or("SESSION_RUNTIME_PROVIDER_UNSUPPORTED")?;
+            let instance = crate::runtime::acp::managed::selected_instance(backend, instance)?;
+            runtime::deepseek_harness::call_for_instance(
+                backend,
                 workspace,
                 deepseek_request("probe", None, &Value::Null),
+                Some(&instance),
             )?;
-            Ok(Prepared::DeepSeekHarness(workspace.into()))
+            Ok(Prepared::Acp(backend, workspace.into(), instance))
         }
         _ => Err("SESSION_RUNTIME_PROVIDER_UNSUPPORTED".into()),
     }
 }
 
-pub(super) fn create(prepared: Prepared, execution_access: Option<&str>) -> Result<String, String> {
+pub(super) fn creation_access(
+    provider: &str,
+    value: Option<&str>,
+) -> Result<Option<String>, String> {
+    match provider {
+        crate::runtime::PROVIDER_CODEX => runtime::codex::creation_access(value),
+        runtime::claude::PROVIDER => runtime::claude::creation_access(value),
+        runtime::deepseek_harness::PROVIDER => runtime::deepseek_harness::creation_access(value),
+        OPENCODE_PROVIDER => {
+            runtime::deepseek_harness::creation_access_for(Backend::OpenCode, value)
+        }
+        _ if value.is_none() => Ok(None),
+        _ => Err("SESSION_RUNTIME_PROVIDER_UNSUPPORTED".into()),
+    }
+}
+
+pub(super) fn create(
+    prepared: Prepared,
+    execution_access: Option<&str>,
+) -> Result<Created, String> {
     match prepared {
-        Prepared::Codex(workspace) => runtime::codex::call(
-            &workspace,
-            codex_request(
-                "create",
-                None,
-                &json!({"execution_access":execution_access}),
-            ),
-        )?
-        .get("provider_session_id")
-        .and_then(Value::as_str)
-        .map(str::to_string)
-        .ok_or_else(|| "CODEX_THREAD_INVALID".into()),
+        Prepared::Codex(workspace) => {
+            let value = runtime::codex::call(
+                &workspace,
+                codex_request(
+                    "create",
+                    None,
+                    &json!({"execution_access":execution_access}),
+                ),
+            )?;
+            let native_id = value["provider_session_id"]
+                .as_str()
+                .ok_or("CODEX_THREAD_INVALID")?
+                .to_owned();
+            let executor: crate::store::local_runs::session_executor::SessionExecutorBinding =
+                serde_json::from_value(value["executor_binding"].clone())
+                    .map_err(|_| "SESSION_EXECUTOR_BINDING_INVALID")?;
+            executor.validate(crate::runtime::PROVIDER_CODEX)?;
+            Ok(Created {
+                native_id,
+                executor: Some(executor),
+            })
+        }
         // Claude's first native input uses the reserved UUID. Creation itself
         // sends no model request and does not import an existing transcript.
-        Prepared::Claude => runtime::claude::new_native_id(),
-        Prepared::DeepSeekHarness(workspace) => runtime::deepseek_harness::call(
-            &workspace,
-            deepseek_request("create", None, &Value::Null),
-        )?
-        .get("provider_session_id")
-        .and_then(Value::as_str)
-        .map(str::to_owned)
-        .ok_or_else(|| "DEEPSEEK_HARNESS_SESSION_INVALID".into()),
+        Prepared::Claude(workspace) => {
+            let value = runtime::claude::create(&workspace, execution_access)?;
+            let native_id = value["provider_session_id"]
+                .as_str()
+                .ok_or("CLAUDE_REQUEST_INVALID")?
+                .to_owned();
+            let executor: crate::store::local_runs::session_executor::SessionExecutorBinding =
+                serde_json::from_value(value["executor_binding"].clone())
+                    .map_err(|_| "SESSION_EXECUTOR_BINDING_INVALID")?;
+            executor.validate(runtime::claude::PROVIDER)?;
+            Ok(Created {
+                native_id,
+                executor: Some(executor),
+            })
+        }
+        Prepared::Acp(backend, workspace, instance) => {
+            let value = runtime::deepseek_harness::call_for_instance(
+                backend,
+                &workspace,
+                deepseek_request(
+                    "create",
+                    None,
+                    &json!({"execution_access":execution_access}),
+                ),
+                Some(&instance),
+            )?;
+            let native_id = value
+                .get("provider_session_id")
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+                .ok_or_else(|| backend.error("DEEPSEEK_HARNESS_SESSION_INVALID".into()))?;
+            let executor: crate::store::local_runs::session_executor::SessionExecutorBinding =
+                serde_json::from_value(value["executor_binding"].clone())
+                    .map_err(|_| "SESSION_EXECUTOR_BINDING_INVALID")?;
+            executor.validate(backend.provider())?;
+            Ok(Created {
+                native_id,
+                executor: Some(executor),
+            })
+        }
     }
 }
 
@@ -226,13 +322,15 @@ pub(super) fn command(
                 claude_request(operation, Some(reference.session_id.clone()), payload),
             )
         }
-        runtime::deepseek_harness::PROVIDER => {
+        runtime::deepseek_harness::PROVIDER | OPENCODE_PROVIDER => {
             let operation = match command_type {
                 "message.inject" => "send",
                 "session.interrupt" => "interrupt",
                 _ => return Err("SESSION_COMMAND_UNSUPPORTED".into()),
             };
-            runtime::deepseek_harness::call(
+            runtime::deepseek_harness::call_for(
+                Backend::for_provider(&reference.runtime_provider)
+                    .ok_or("SESSION_RUNTIME_PROVIDER_UNSUPPORTED")?,
                 workspace,
                 deepseek_request(operation, Some(reference.session_id.clone()), payload),
             )
@@ -263,14 +361,18 @@ pub(super) fn reconcile(
                 &Value::Null,
             ),
         ),
-        runtime::deepseek_harness::PROVIDER => runtime::deepseek_harness::call(
-            workspace,
-            deepseek_request(
-                "reconcile",
-                Some(reference.session_id.clone()),
-                &Value::Null,
-            ),
-        ),
+        runtime::deepseek_harness::PROVIDER | OPENCODE_PROVIDER => {
+            runtime::deepseek_harness::call_for(
+                Backend::for_provider(&reference.runtime_provider)
+                    .ok_or("SESSION_RUNTIME_PROVIDER_UNSUPPORTED")?,
+                workspace,
+                deepseek_request(
+                    "reconcile",
+                    Some(reference.session_id.clone()),
+                    &Value::Null,
+                ),
+            )
+        }
         _ => Err("SESSION_RUNTIME_PROVIDER_UNSUPPORTED".into()),
     }
 }

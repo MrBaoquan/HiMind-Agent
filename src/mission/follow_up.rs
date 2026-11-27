@@ -23,7 +23,55 @@ pub(crate) struct MissionFollowUpAdd {
     pub reason: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub read_scope_extension: Option<ReadScopeExtension>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scheduled_continuation: Option<ScheduledContinuation>,
     pub tasks: Vec<MissionFollowUpTask>,
+}
+
+/// An explicitly reviewed new execution decision. These expected identities
+/// are checked against host state; authorized_by alone is never host proof.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ScheduledContinuation {
+    pub expected_occurrence_id: String,
+    pub expected_prepared_workspace_sha256: String,
+    pub expected_pause_event_id: String,
+    pub failed_task_id: String,
+    pub failed_run_id: String,
+    pub authorized_by: String,
+}
+
+impl ScheduledContinuation {
+    fn validate(&self, mission_id: &str) -> Result<(), Box<dyn Error>> {
+        require_text(
+            "scheduled_continuation.expected_occurrence_id",
+            &self.expected_occurrence_id,
+            300,
+        )?;
+        require_sha256(&self.expected_prepared_workspace_sha256)?;
+        // Host event IDs are <mission_id>:<positive sequence>, unlike task IDs.
+        // Bind the prefix here as well as the exact persisted event in Store.
+        let sequence = self
+            .expected_pause_event_id
+            .strip_prefix(&format!("{mission_id}:"))
+            .and_then(|suffix| suffix.parse::<u64>().ok())
+            .filter(|sequence| *sequence > 0)
+            .ok_or("scheduled continuation pause ID must be a host event for this Mission")?;
+        if self.expected_pause_event_id != format!("{mission_id}:{sequence}") {
+            return Err("scheduled continuation pause ID must use a canonical sequence".into());
+        }
+        require_id(
+            "scheduled_continuation.failed_task_id",
+            &self.failed_task_id,
+        )?;
+        require_id("scheduled_continuation.failed_run_id", &self.failed_run_id)?;
+        require_text(
+            "scheduled_continuation.authorized_by",
+            &self.authorized_by,
+            160,
+        )?;
+        Ok(())
+    }
 }
 
 /// Explicit human authorization, reviewed with the entire R3 request. This is
@@ -144,6 +192,18 @@ impl MissionFollowUpAdd {
         if let Some(extension) = &self.read_scope_extension {
             extension.validate()?;
         }
+        if let Some(continuation) = &self.scheduled_continuation {
+            continuation.validate(&self.mission_id)?;
+            if self.tasks.len() != 1
+                || self.read_scope_extension.is_some()
+                || self.tasks[0].repair_of != continuation.failed_task_id
+            {
+                return Err(
+                    "scheduled continuation requires one failed-parent child and no read extension"
+                        .into(),
+                );
+            }
+        }
         if !(1..=8).contains(&self.tasks.len()) {
             return Err("follow-up tasks must contain 1..8 tasks".into());
         }
@@ -195,6 +255,7 @@ impl MissionFollowUpAdd {
             }
             // Reuse the authoritative path validator before any approval or DB open.
             let spec = task.bind(ExecutionBinding {
+                runtime_instance_id: None,
                 expert: None,
                 executor: String::new(),
                 model: String::new(),
@@ -238,6 +299,18 @@ pub(crate) fn input_schema() -> Value {
                     "description":"Nonblank human authority from existing explicit user permission; text alone does not bypass R3 approval. No controls."},
                 "reason":{"type":"string","minLength":1,"maxLength":2000,
                     "description":"Nonblank bounded explanation of the read-only authorization; no controls."}
+            }},
+        "scheduled_continuation":{"type":["object","null"],"additionalProperties":false,
+            "description":"Explicit new execution decision for one unchanged human-scheduled failed implementation, not replay or evidence of non-delivery. Requires current manual pause receipt, same occurrence/plan/prepared candidate, drained dispatch/claims/leases and terminal failed LocalRun. Title/objective/dependencies/read/write/checks/criteria must exactly match parent; execution inherited. No read_scope_extension. All fields and reason are included in R3 review; authorized_by alone is not authority.",
+            "required":["expected_occurrence_id","expected_prepared_workspace_sha256","expected_pause_event_id","failed_task_id","failed_run_id","authorized_by"],
+            "properties":{
+                "expected_occurrence_id":{"type":"string","minLength":1,"maxLength":300},
+                "expected_prepared_workspace_sha256":{"type":"string","pattern":"^[0-9a-fA-F]{64}$"},
+                "expected_pause_event_id":{"type":"string","minLength":3,"maxLength":181,
+                    "pattern":"^[A-Za-z0-9_.-]+:[1-9][0-9]*$",
+                    "description":"Exact host event ID <this mission_id>:<positive u64 sequence>; prefix must match mission_id."},
+                "failed_task_id":id,"failed_run_id":id,
+                "authorized_by":{"type":"string","minLength":1,"maxLength":160}
             }},
         "tasks":{"type":"array","minItems":1,"maxItems":8,"items":{
             "type":"object","additionalProperties":false,
@@ -380,6 +453,122 @@ mod tests {
             .validate()
             .unwrap();
     }
+    #[test]
+    fn scheduled_continuation_contract_preserves_legacy_missing_and_null_receipts() {
+        let original = request_value();
+        let parsed: MissionFollowUpAdd = serde_json::from_value(original.clone()).unwrap();
+        assert!(parsed.scheduled_continuation.is_none());
+        assert_eq!(serde_json::to_value(&parsed).unwrap(), original);
+        let mut null = original.clone();
+        null["scheduled_continuation"] = Value::Null;
+        assert_eq!(
+            serde_json::from_value::<MissionFollowUpAdd>(null).unwrap(),
+            parsed
+        );
+        let mut explicit = original;
+        explicit["scheduled_continuation"] = json!({
+            "expected_occurrence_id":"schedule:manual:fixture","expected_prepared_workspace_sha256":"b".repeat(64),
+            "expected_pause_event_id":"mission_test:8","failed_task_id":"repair-5","failed_run_id":"failed-run",
+            "authorized_by":"user:existing-explicit-permission"});
+        let parsed: MissionFollowUpAdd = serde_json::from_value(explicit.clone()).unwrap();
+        parsed.validate().unwrap();
+        assert_eq!(serde_json::to_value(parsed).unwrap(), explicit);
+    }
+
+    #[test]
+    fn scheduled_continuation_pause_id_matches_host_event_grammar_and_mission() {
+        let mut request = request_value();
+        request["scheduled_continuation"] = json!({
+            "expected_occurrence_id":"schedule:manual:fixture","expected_prepared_workspace_sha256":"b".repeat(64),
+            "expected_pause_event_id":"mission_test:8","failed_task_id":"repair-5","failed_run_id":"failed-run",
+            "authorized_by":"user:existing-explicit-permission"});
+        let valid: MissionFollowUpAdd = serde_json::from_value(request.clone()).unwrap();
+        valid.validate().unwrap();
+        let schema = input_schema();
+        let event_schema = &schema["properties"]["scheduled_continuation"]["properties"]
+            ["expected_pause_event_id"];
+        let validator = jsonschema::validator_for(event_schema).unwrap();
+        assert!(validator.is_valid(&json!("mission_test:8")));
+        for invalid in [
+            "pause-fixture",
+            "mission_other:8",
+            "mission_test:0",
+            "mission_test:08",
+            "mission_test:-1",
+            "mission_test:+8",
+            "mission_test:8:1",
+            "mission_test:8/1",
+            "mission_test:18446744073709551616",
+            "mission_test:8\n",
+            "mission_test:",
+        ] {
+            let mut changed = request.clone();
+            changed["scheduled_continuation"]["expected_pause_event_id"] = json!(invalid);
+            assert!(
+                serde_json::from_value::<MissionFollowUpAdd>(changed)
+                    .unwrap()
+                    .validate()
+                    .is_err(),
+                "{invalid:?}"
+            );
+        }
+        assert!(!validator.is_valid(&json!("pause-fixture")));
+        assert!(!validator.is_valid(&json!("mission_test:0")));
+    }
+
+    #[test]
+    fn scheduled_continuation_contract_rejects_overrides_and_multiple_children() {
+        let mut valid = request_value();
+        valid["scheduled_continuation"] = json!({
+            "expected_occurrence_id":"schedule:manual:fixture","expected_prepared_workspace_sha256":"b".repeat(64),
+            "expected_pause_event_id":"mission_test:8","failed_task_id":"repair-5","failed_run_id":"failed-run",
+            "authorized_by":"user:existing-explicit-permission"});
+        for case in [
+            "unknown",
+            "hash",
+            "occurrence",
+            "pause",
+            "run",
+            "authorizer",
+            "parent",
+            "batch",
+            "read-extension",
+        ] {
+            let mut invalid = valid.clone();
+            match case {
+                "unknown" => invalid["scheduled_continuation"]["host_verified"] = json!(true),
+                "hash" => {
+                    invalid["scheduled_continuation"]["expected_prepared_workspace_sha256"] =
+                        json!("bad")
+                }
+                "occurrence" => {
+                    invalid["scheduled_continuation"]["expected_occurrence_id"] = json!(" ")
+                }
+                "pause" => invalid["scheduled_continuation"]["expected_pause_event_id"] = json!(""),
+                "run" => invalid["scheduled_continuation"]["failed_run_id"] = json!("../run"),
+                "authorizer" => invalid["scheduled_continuation"]["authorized_by"] = json!(" "),
+                "parent" => {
+                    invalid["scheduled_continuation"]["failed_task_id"] = json!("different-parent")
+                }
+                "batch" => {
+                    let mut other = invalid["tasks"][0].clone();
+                    other["id"] = json!("other-child");
+                    invalid["tasks"].as_array_mut().unwrap().push(other);
+                }
+                _ => {
+                    invalid["read_scope_extension"] =
+                        json!({"paths":["contracts"],"authorized_by":"user","reason":"not allowed"})
+                }
+            }
+            assert!(
+                serde_json::from_value::<MissionFollowUpAdd>(invalid)
+                    .map(|request| request.validate().is_err())
+                    .unwrap_or(true),
+                "{case}"
+            );
+        }
+    }
+
     #[test]
     fn mission_follow_up_read_extension_is_optional_and_does_not_change_old_receipts() {
         let original = request_value();

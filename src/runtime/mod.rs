@@ -14,6 +14,8 @@ pub(crate) mod artifacts;
 pub(crate) mod builtin;
 pub(crate) mod codex;
 pub(crate) mod codex_candidate;
+pub(crate) mod codex_native_events;
+pub(crate) mod codex_policy;
 pub(crate) mod codex_transport;
 pub(crate) mod codex_usage;
 pub(crate) mod codex_usage_delivery;

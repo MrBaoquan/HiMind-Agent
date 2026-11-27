@@ -3,7 +3,7 @@ use super::*;
 use crate::session_service::runtime::events::SessionEventRecord;
 use serde_json::json;
 
-fn head(connection: &Connection, id: &str) -> Result<u64, Box<dyn Error>> {
+pub(super) fn head(connection: &Connection, id: &str) -> Result<u64, Box<dyn Error>> {
     if !connection.query_row(
         "SELECT EXISTS(SELECT 1 FROM managed_sessions WHERE session_id=?1)",
         params![id],
@@ -18,7 +18,11 @@ fn head(connection: &Connection, id: &str) -> Result<u64, Box<dyn Error>> {
     )?)
 }
 
-fn turn_state(connection: &Connection, id: &str, head: u64) -> Result<Value, Box<dyn Error>> {
+pub(super) fn turn_state(
+    connection: &Connection,
+    id: &str,
+    head: u64,
+) -> Result<Value, Box<dyn Error>> {
     let start: Option<(u64, Option<String>)> = connection.query_row(
         "SELECT sequence,json_extract(payload_json,'$.turn_id') FROM managed_session_events
          WHERE session_id=?1 AND sequence<=?2 AND json_extract(payload_json,'$.event_type')='turn.started'

@@ -54,7 +54,7 @@ P1/P2/P3 的接口先固定再并行开发各自模块；没有依赖的测试�
 整合暂拒绝删除，保留隔离目录供恢复。上述边界是本次交付限制，不计为已支持场景。
 
 MCP 自然语言入口顺序为 `mission.intent.create` → `mission.assignment.options/apply` →
-`mission.plan.generate`（当前 `expected_plan_revision`）→ 查看提案 → `mission.plan.confirm`。
+`mission.plan.generate`（当前 `expected_plan_revision`，可传每次生成唯一的 `request_id` 以便失败后显式重试）→ 查看提案 → `mission.plan.confirm`。
 同一幂等键重用原任务，生成/推荐均不启动；原有精确 Workflow pin 的 `mission.handoff.create`
 继续支持导入计划。运行授权以用户已有明确指令及所确认的计划摘要、选集和范围为准。
 

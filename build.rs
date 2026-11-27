@@ -3,7 +3,9 @@ use std::path::{Path, PathBuf};
 
 fn main() {
     // The wrapper hashes content, including edits with preserved timestamps.
-    // Make that identity visible to Cargo's timestamp-based freshness checks.
+    // Track it when compiling this script as well as when running it. Rerunning
+    // an old script does not recompile edits whose timestamps were preserved.
+    let _ = option_env!("HIMIND_BUILD_INPUT_HASH");
     println!("cargo:rerun-if-env-changed=HIMIND_BUILD_INPUT_HASH");
     println!("cargo:rerun-if-env-changed=HIMIND_SIGNING_PUBLIC_KEY_PATH");
     println!("cargo:rerun-if-env-changed=HIMIND_SIGNING_KEY_ID");

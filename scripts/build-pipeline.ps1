@@ -70,9 +70,10 @@ function Invoke-AgentBuildPipeline {
             return [pscustomobject]$docsResult
         } finally { $docsLock.Dispose() }
     }
-    $machine = Assert-BuildMachineReady $Repository $storageRoot
+    $requiresPython = $plan.rust -and (-not $SkipTests -or $Mode -eq 'local')
+    $machine = Assert-BuildMachineReady $Repository $storageRoot -RequirePython:$requiresPython
     $lock = Enter-BuildLock $storageRoot
-    $environment = @{}; $toolchainEnvironment = @{}
+    $environment = @{}; $toolchainEnvironment = @{}; $pythonEnvironment = @{}
     $run = [DateTime]::UtcNow.ToString('yyyyMMddTHHmmssfff') + '-' + [Guid]::NewGuid().ToString('N').Substring(0,8)
     $context = [pscustomobject]@{ root = $storageRoot; evidence = Join-Path $storageRoot "evidence\$run"; steps = [Collections.Generic.List[object]]::new(); provenance=@{commit=$source.commit;source_hash=$source.hash} }
     $timer = [Diagnostics.Stopwatch]::StartNew()
@@ -84,7 +85,8 @@ function Invoke-AgentBuildPipeline {
         $environment = Enter-BuildEnvironment $storageRoot $slot -UseSccache:$UseSccache
         $oldChannel = [Environment]::GetEnvironmentVariable('HIMIND_BUILD_CHANNEL','Process')
         $env:HIMIND_BUILD_CHANNEL = $BuildChannel
-        $tools = Get-BuildTools
+        if ($machine.python) { $pythonEnvironment = Enter-BuildPythonEnvironment -Executable $machine.python.path }
+        $tools = Get-BuildTools -Python $machine.python
         $toolsHash = Get-BuildHash $tools
         if ($development -and $plan.rust -and $toolsHash -ne $previousToolsHash) {
             $plan.full_tests_required = $true
@@ -283,6 +285,7 @@ function Invoke-AgentBuildPipeline {
         finally {
             if (Get-Variable oldChannel -ErrorAction SilentlyContinue) { Exit-BuildEnvironment @{HIMIND_BUILD_CHANNEL=$oldChannel} }
             if (Get-Variable oldInputHash -ErrorAction SilentlyContinue) { Exit-BuildEnvironment @{HIMIND_BUILD_INPUT_HASH=$oldInputHash} }
+            Exit-BuildEnvironment $pythonEnvironment
             Exit-BuildEnvironment $environment
             Exit-BuildEnvironment $toolchainEnvironment
             $lock.Dispose()

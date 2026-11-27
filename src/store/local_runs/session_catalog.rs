@@ -2,7 +2,22 @@
 use super::*;
 use serde_json::json;
 
+pub(super) fn session_is_deleted_in(
+    connection: &Connection,
+    session_id: &str,
+) -> rusqlite::Result<bool> {
+    connection.query_row(
+        "SELECT EXISTS(SELECT 1 FROM managed_session_deletions WHERE session_id=?1)",
+        params![session_id],
+        |row| row.get(0),
+    )
+}
+
 impl LocalRunLedger {
+    pub(crate) fn session_is_deleted(&self, session_id: &str) -> Result<bool, Box<dyn Error>> {
+        Ok(session_is_deleted_in(&self.connection()?, session_id)?)
+    }
+
     pub(crate) fn session_catalog(
         &self,
         limit: usize,
@@ -11,6 +26,7 @@ impl LocalRunLedger {
         workspace: Option<&str>,
         query: Option<&str>,
         archived: Option<bool>,
+        deleted: bool,
     ) -> Result<Value, Box<dyn Error>> {
         if !(1..=200).contains(&limit) || offset > 1_000_000 {
             return Err("SESSION_LIMIT_INVALID".into());
@@ -49,7 +65,8 @@ impl LocalRunLedger {
         let filter = "(?1 IS NULL OR s.project_id IN (SELECT value FROM json_each(?1)))
             AND (?2 IS NULL OR s.workspace_ref IN (SELECT value FROM json_each(?2)))
             AND (?3 IS NULL OR COALESCE(o.archived,0)=?3)
-            AND NOT EXISTS (SELECT 1 FROM managed_personal_chat_profiles p WHERE p.session_id=s.session_id)";
+            AND NOT EXISTS (SELECT 1 FROM managed_personal_chat_profiles p WHERE p.session_id=s.session_id)
+            AND (d.session_id IS NOT NULL)=?4";
         let mut statement = connection.prepare(&format!(
             "SELECT s.session_id,s.runtime_provider,s.provider_session_id,s.history_session_id,
                 s.workspace_ref,s.project_id,s.created_at,s.updated_at,
@@ -59,11 +76,13 @@ impl LocalRunLedger {
                  ORDER BY e.sequence ASC LIMIT 1)),
                 COALESCE(o.pinned,0),COALESCE(o.archived,0),o.title
              FROM managed_sessions s LEFT JOIN managed_session_organization o ON o.session_id=s.session_id
+             LEFT JOIN managed_session_deletions d ON d.session_id=s.session_id
              WHERE {filter}
              ORDER BY COALESCE(o.pinned,0) DESC,CAST(s.updated_at AS INTEGER) DESC,s.session_id ASC"
         ))?;
-        let rows =
-            statement.query_map(params![projects, matching_workspaces, archived], |row| {
+        let rows = statement.query_map(
+            params![projects, matching_workspaces, archived, deleted],
+            |row| {
                 let reference = crate::session_service::runtime::control::SessionRuntimeReference {
                     session_id: row.get(0)?,
                     runtime_provider: row.get(1)?,
@@ -85,7 +104,8 @@ impl LocalRunLedger {
                     row.get::<_, bool>(10)?,
                     row.get::<_, Option<String>>(11)?,
                 ))
-            })?;
+            },
+        )?;
         let mut sessions = Vec::new();
         let mut summaries = serde_json::Map::new();
         let mut total = 0usize;
@@ -109,7 +129,7 @@ impl LocalRunLedger {
             reference.validate().map_err(std::io::Error::other)?;
             summaries.insert(
                 reference.session_id.clone(),
-                json!({"title":title,"created_at":created,"updated_at":updated,"pinned":pinned,"archived":archived,"custom_title":custom_title}),
+                json!({"title":title,"created_at":created,"updated_at":updated,"pinned":pinned,"archived":archived,"deleted":deleted,"custom_title":custom_title}),
             );
             sessions.push(reference);
         }
@@ -123,8 +143,9 @@ impl LocalRunLedger {
         title: Option<&str>,
         pinned: Option<bool>,
         archived: Option<bool>,
+        deleted: Option<bool>,
     ) -> Result<Value, Box<dyn Error>> {
-        if title.is_none() && pinned.is_none() && archived.is_none() {
+        if title.is_none() && pinned.is_none() && archived.is_none() && deleted.is_none() {
             return Err("SESSION_UPDATE_EMPTY".into());
         }
         if title
@@ -135,14 +156,57 @@ impl LocalRunLedger {
         let title = title.map(str::trim);
         let mut connection = self.connection()?;
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let exists: bool = transaction.query_row(
+        let (exists, was_deleted): (bool, bool) = transaction.query_row(
             "SELECT EXISTS(SELECT 1 FROM managed_sessions s WHERE s.session_id=?1
-               AND NOT EXISTS (SELECT 1 FROM managed_personal_chat_profiles p WHERE p.session_id=s.session_id))",
+               AND NOT EXISTS (SELECT 1 FROM managed_personal_chat_profiles p WHERE p.session_id=s.session_id)),
+                    EXISTS(SELECT 1 FROM managed_session_deletions WHERE session_id=?1)",
             params![session_id],
-            |row| row.get(0),
+            |row| Ok((row.get(0)?, row.get(1)?)),
         )?;
         if !exists {
             return Err("SESSION_NOT_FOUND".into());
+        }
+        let is_deleted = deleted.unwrap_or(was_deleted);
+        if is_deleted && archived == Some(true) {
+            return Err("SESSION_VISIBILITY_CONFLICT".into());
+        }
+        // The catalogue flag is independent from native data and scoped
+        // result links. Restoring returns to the unarchived list by default.
+        let archived = if is_deleted { Some(false) } else { archived };
+        match deleted {
+            Some(true) => {
+                if !was_deleted {
+                    let head = session_window::head(&transaction, session_id)?;
+                    let turn = session_window::turn_state(&transaction, session_id, head)?;
+                    let unresolved_send = transaction.query_row(
+                        "SELECT EXISTS(
+                            SELECT 1 FROM managed_session_requests WHERE operation='send'
+                            AND state IN ('prepared','indeterminate')
+                            AND json_extract(payload_json,'$.session_id')=?1
+                        )",
+                        params![session_id],
+                        |row| row.get::<_, bool>(0),
+                    )?;
+                    if unresolved_send
+                        || turn["active_turn"]
+                            .as_str()
+                            .is_some_and(|id| !id.is_empty())
+                    {
+                        return Err("SESSION_DELETE_BUSY".into());
+                    }
+                }
+                transaction.execute(
+                    "INSERT OR IGNORE INTO managed_session_deletions(session_id) VALUES(?1)",
+                    params![session_id],
+                )?;
+            }
+            Some(false) => {
+                transaction.execute(
+                    "DELETE FROM managed_session_deletions WHERE session_id=?1",
+                    params![session_id],
+                )?;
+            }
+            None => {}
         }
         transaction.execute(
             "INSERT INTO managed_session_organization(session_id,title,pinned,archived,updated_at)
@@ -161,7 +225,7 @@ impl LocalRunLedger {
         )?;
         let organization = transaction.query_row(
             "SELECT title,pinned,archived FROM managed_session_organization WHERE session_id=?1",
-            params![session_id], |row| Ok(json!({"custom_title":row.get::<_,Option<String>>(0)?,"pinned":row.get::<_,bool>(1)?,"archived":row.get::<_,bool>(2)?})),
+            params![session_id], |row| Ok(json!({"custom_title":row.get::<_,Option<String>>(0)?,"pinned":row.get::<_,bool>(1)?,"archived":row.get::<_,bool>(2)?,"deleted":is_deleted})),
         )?;
         transaction.commit()?;
         Ok(json!({"session_id":session_id,"organization":organization}))
@@ -215,7 +279,7 @@ mod tests {
             "C:/工作区/Été/project"
         };
         let local = reopened
-            .session_catalog(20, 0, None, Some(workspace), None, None)
+            .session_catalog(20, 0, None, Some(workspace), None, None, false)
             .unwrap();
         assert_eq!(local["total"], 3);
         let ids: std::collections::HashSet<_> = local["sessions"]
@@ -236,6 +300,7 @@ mod tests {
                 Some("//server/share/工作区/project"),
                 None,
                 None,
+                false,
             )
             .unwrap();
         assert_eq!(unc["total"], 2);
@@ -290,49 +355,65 @@ mod tests {
         let first = &sessions[0].session_id;
         let events = ledger.list_session_events(first, 0, 100).unwrap();
         ledger
-            .update_session_organization(first, Some("  ÉTÉ 中文标题  "), Some(true), None)
+            .update_session_organization(first, Some("  ÉTÉ 中文标题  "), Some(true), None, None)
             .unwrap();
         ledger
-            .update_session_organization(first, None, None, Some(true))
+            .update_session_organization(first, None, None, Some(true), None)
             .unwrap();
         let projects = vec!["project-a".to_owned()];
         assert_eq!(
             ledger
-                .session_catalog(10, 0, Some(&projects), None, None, Some(false))
+                .session_catalog(10, 0, Some(&projects), None, None, Some(false), false)
                 .unwrap()["total"],
             1
         );
         let archived = ledger
-            .session_catalog(10, 0, Some(&projects), None, Some("été 中文"), Some(true))
+            .session_catalog(
+                10,
+                0,
+                Some(&projects),
+                None,
+                Some("été 中文"),
+                Some(true),
+                false,
+            )
             .unwrap();
         assert_eq!(archived["sessions"][0]["session_id"], *first);
         assert_eq!(archived["summaries"][first]["pinned"], true);
         assert_eq!(archived["total"], 1);
         assert_eq!(
             ledger
-                .session_catalog(10, 0, Some(&["project-b".into()]), None, Some("été"), None)
+                .session_catalog(
+                    10,
+                    0,
+                    Some(&["project-b".into()]),
+                    None,
+                    Some("été"),
+                    None,
+                    false
+                )
                 .unwrap()["total"],
             0
         );
         let reopened = LocalRunLedger::new(ledger.path().to_owned());
         reopened
-            .update_session_organization(first, None, None, Some(false))
+            .update_session_organization(first, None, None, Some(false), None)
             .unwrap();
         let page = reopened
-            .session_catalog(1, 0, Some(&projects), None, None, Some(false))
+            .session_catalog(1, 0, Some(&projects), None, None, Some(false), false)
             .unwrap();
         assert_eq!(page["sessions"][0]["session_id"], *first);
         assert_eq!(page["next_cursor"], "1");
         let next = reopened
-            .session_catalog(1, 1, Some(&projects), None, None, Some(false))
+            .session_catalog(1, 1, Some(&projects), None, None, Some(false), false)
             .unwrap();
         assert_eq!(next["sessions"][0]["session_id"], sessions[1].session_id);
         assert!(next["next_cursor"].is_null());
         reopened
-            .update_session_organization(first, Some(""), Some(false), None)
+            .update_session_organization(first, Some(""), Some(false), None, None)
             .unwrap();
         let reset = reopened
-            .session_catalog(10, 0, None, None, Some("自动标题 one"), None)
+            .session_catalog(10, 0, None, None, Some("自动标题 one"), None, false)
             .unwrap();
         assert_eq!(reset["total"], 1);
         assert_eq!(reset["summaries"][first]["custom_title"], Value::Null);
@@ -343,25 +424,25 @@ mod tests {
         assert_eq!(reopened.list_session_events(first, 0, 100).unwrap(), events);
         assert_eq!(
             reopened
-                .session_catalog(10, 0, None, None, None, None)
+                .session_catalog(10, 0, None, None, None, None, false)
                 .unwrap()["total"],
             3,
             "legacy list includes archived sessions when no filter is requested"
         );
         assert!(reopened
-            .update_session_organization(first, None, None, None)
+            .update_session_organization(first, None, None, None, None)
             .is_err());
         assert!(reopened
-            .update_session_organization(first, Some("bad\ntitle"), None, None)
+            .update_session_organization(first, Some("bad\ntitle"), None, None, None)
             .is_err());
         assert!(reopened
-            .update_session_organization(first, Some(&"中".repeat(121)), None, None)
+            .update_session_organization(first, Some(&"中".repeat(121)), None, None, None)
             .is_err());
         assert!(reopened
-            .update_session_organization("managed:missing", Some("title"), None, None)
+            .update_session_organization("managed:missing", Some("title"), None, None, None)
             .is_err());
         assert!(reopened
-            .session_catalog(10, 0, None, None, Some(&"中".repeat(201)), None)
+            .session_catalog(10, 0, None, None, Some(&"中".repeat(201)), None, false)
             .is_err());
         std::fs::remove_dir_all(root).unwrap();
     }

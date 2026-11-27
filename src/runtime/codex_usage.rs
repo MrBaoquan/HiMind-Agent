@@ -266,6 +266,82 @@ pub(crate) fn increment(receipt: &Value) -> Option<crate::agent_core_contracts::
     })
 }
 
+// Read-only migration guard; neither creates/changes usage DB nor recovers text.
+pub(crate) fn legacy_plan_reservations(
+    root: &Path,
+    mission_id: &str,
+    revision: u64,
+) -> Result<Vec<Value>, Box<dyn Error>> {
+    crate::mission::require_id("mission_id", mission_id)?;
+    let path = root.join("usage.sqlite3");
+    if !path.try_exists()? {
+        return Ok(Vec::new());
+    }
+    let metadata = std::fs::symlink_metadata(&path)?;
+    if !metadata.is_file() || metadata.file_type().is_symlink() {
+        return Err("planner legacy usage store is not an ordinary file".into());
+    }
+    let db =
+        rusqlite::Connection::open_with_flags(&path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    db.busy_timeout(std::time::Duration::from_secs(5))?;
+    let has_table: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='receipts')",
+        [],
+        |row| row.get(0),
+    )?;
+    if !has_table {
+        return Err(
+            "existing usage store lacks planner receipt schema; manual review required".into(),
+        );
+    }
+    let prefix = format!("mission-plan-{mission_id}-{revision}");
+    // String prefix rather than LIKE avoids interpreting user-derived _ or %.
+    let mut query = db.prepare(
+        "SELECT run,resume,result FROM receipts WHERE substr(run,1,?1)=?2
+         AND substr(run,?1+1,1) IN (':','-') ORDER BY run LIMIT 65",
+    )?;
+    let rows = query.query_map(params![prefix.len() as i64, prefix], |row| {
+        Ok((
+            row.get::<_, String>(0)?,
+            row.get::<_, String>(1)?,
+            row.get::<_, Option<String>>(2)?,
+        ))
+    })?;
+    let mut evidence = Vec::new();
+    for row in rows {
+        let (run, resume, result) = row?;
+        let tail = run
+            .strip_prefix(&prefix)
+            .ok_or("planner receipt prefix mismatch")?;
+        // Includes legacy no-request and hashed request IDs plus format retries.
+        // Excludes revision 10 when looking up revision 1. An unexpected suffix
+        // in this revision is a conservative hold, never an excuse to resend.
+        if !tail.starts_with(':') && !tail.starts_with('-') {
+            continue;
+        }
+        if evidence.len() >= 64 {
+            return Err("too many legacy planner reservations; manual review required".into());
+        }
+        let receipt: Option<Value> = result
+            .as_ref()
+            .map(|text| serde_json::from_str(text))
+            .transpose()?;
+        if receipt.as_ref().is_some_and(|value| value["run_id"] != run) {
+            return Err("legacy planner receipt identity conflict".into());
+        }
+        evidence.push(json!({
+            "run_id":run,
+            "resume_session":resume,
+            "meter_state":if receipt.is_some(){"settled"}else{"reserved_unknown"},
+            "provider_session_id":receipt.as_ref().and_then(|value|value.get("provider_session_id")),
+            "source":"host_usage_store",
+            "business_completion":"unknown",
+            "raw_reply_available":false,
+        }));
+    }
+    Ok(evidence)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

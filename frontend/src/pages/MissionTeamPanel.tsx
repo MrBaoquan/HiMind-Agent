@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState, useLayoutEffect } from 'react';
-import { Activity, CheckCircle2, ClipboardList, Clock3, Download, MessageCircle, PackageCheck, Plus, ShieldCheck, Users, X } from 'lucide-react';
+import { Copy, Activity, CheckCircle2, ClipboardList, Clock3, Download, MessageCircle, PackageCheck, Plus, ShieldCheck, Users, X } from 'lucide-react';
 import { BusyIndicator } from '../components/BusyIndicator';
 import { EmptyState } from '../components/Common';
 import { agentApi, type AgentActivityItem, type MissionAssignmentInput, type MissionAssignmentOptions, type WorkflowCenterItem, type MissionBudgetIncrease, type MissionEvent, type MissionExecutionOption, type MissionMessageInput, type MissionPlanChangeProposal, type MissionRoleAssignment, type MissionSnapshot, type MissionTaskSpec, type MissionView } from '../services/agentApi';
@@ -8,18 +8,24 @@ import { formatRelativeStamp, useNowTick } from '../timeFormat';
 import { ENDED_STATUSES, executionTodoId, missionTodo, clientLabel, activityStatusLabel } from './taskCenterModel';
 import { taskStatusLabel } from './taskView';
 import { MissionEvidence, MissionTaskEvidence } from './MissionEvidence';
+import { MissionScheduledDeliveryEvidence } from './MissionScheduledDeliveryEvidence';
 import { MissionBudgetSummary } from './MissionBudgetSummary';
 import { MissionExecutionOverview, executionEventLabel as eventLabel } from './MissionExecutionOverview';
 import { readMissionSnapshot } from './missionSnapshot';
+import { missionWorkspaceReview } from './missionPlanReview';
 import { pendingBudgetRequest, retainBudgetRequest, clearBudgetRequest } from './missionBudgetRequest';
+import { pendingContinuationRequest, retainContinuationRequest, clearContinuationRequest, type MissionContinuationRequest } from './missionContinuationRequest';
 import { RuntimeWorkspaceDialog } from './RuntimeWorkspaceDialog';
+import { MissionNativeAttemptDialog } from './MissionNativeAttemptDialog';
+import { nativeAbandonReceipt, nativeTakeoverReceipt } from '../services/missionNativeAttempt';
 import { CollaborationDialog } from './CollaborationDialog';
-import { assignmentProblem, bindExpert, changeExecutor, changeService, expertKey, hasMissingTaskAssignment, initialAssignmentRoles, initialTaskRoles, recommendedRole, serviceOptions } from './missionAssignment';
+import { assignmentProblem, bindExpert, canChooseExecutor, changeExecutor, changeRuntimeInstance, changeService, executionCatalog, expertKey, hasMissingTaskAssignment, initialAssignmentRoles, initialTaskRoles, recommendedAssignment, recommendedRole, serviceOptions, taskExecutionForRole } from './missionAssignment';
 import {
   canRetryWaitingVerification,
   legacyBudgetExtensionAction,
   legacyVerificationOverrideForTask,
   missionNextAction,
+  missionDeliveryUncertain,
   missionRunningTasks,
   missionTaskActivity,
   missionRunningVerifications,
@@ -144,10 +150,60 @@ function MissionCoordination({ mission, events, busy, message, onMessageChange, 
   </section>;
 }
 
+function MissionPlanFingerprint({ value }: { value: string }) {
+  const [copyState, setCopyState] = useState<'idle' | 'copied' | 'failed'>('idle');
+  return <div className="mission-plan-fingerprint">
+    <div><span>计划 SHA-256</span><button type="button" className="btn" aria-label="复制完整计划 SHA-256" onClick={async () => {
+      try { await navigator.clipboard.writeText(value); setCopyState('copied'); }
+      catch { setCopyState('failed'); }
+    }}><Copy size={14} aria-hidden="true"/>{copyState === 'copied' ? '已复制' : '复制'}</button></div>
+    <code tabIndex={0} aria-label="完整计划 SHA-256">{value}</code>
+    {copyState !== 'idle' ? <small role="status">{copyState === 'copied' ? '完整摘要已复制' : '复制失败，请选中完整摘要后复制。'}</small> : null}
+  </div>;
+}
+
+function MissionWorkspaceIdentity({ mission, events }: { mission: MissionView; events: MissionEvent[] }) {
+  const recorded = missionWorkspaceReview(mission, events);
+  const [scheduled, setScheduled] = useState<{proof?: unknown; loading?: boolean; error?: string}>({});
+  useEffect(() => {
+    if (recorded || mission.handoff?.source_client !== 'scheduler-candidate') {
+      setScheduled({});
+      return;
+    }
+    let active = true;
+    setScheduled({loading: true});
+    void agentApi.missionScheduledDelivery(mission.mission_id, true).then(delivery => {
+      if (!active) return;
+      if (delivery && (delivery.mission_id !== mission.mission_id || delivery.occurrence_id !== mission.handoff?.source_reference)) {
+        setScheduled({error: '准备记录与当前任务不匹配'});
+      } else setScheduled({proof: delivery?.workspace_preparation});
+    }).catch(cause => { if (active) setScheduled({error: formatError(cause, '候选准备记录读取失败')}); });
+    return () => { active = false; };
+  }, [mission.mission_id, mission.workspace.root, mission.handoff?.source_client, mission.handoff?.source_reference, recorded?.receiptSha256]);
+  const prepared = recorded || missionWorkspaceReview(mission, events, scheduled.proof);
+  return <section className="mission-detail-panel mission-plan-workspace" aria-label="计划工作区身份">
+    <h3>工作区</h3>
+    <dl>
+      <div><dt>{prepared ? '独立候选' : '工作目录'}</dt><dd><code>{mission.workspace.root || '未记录'}</code></dd></div>
+      {prepared ? <>
+        <div><dt>源目录</dt><dd><code>{prepared.sourceRoot}</code></dd></div>
+        <div><dt>项目 / 工作区</dt><dd><code>{prepared.projectId} / {prepared.workspaceId}</code></dd></div>
+      </> : null}
+    </dl>
+    {prepared ? <details><summary>准备收据与基线</summary><dl>
+      <div><dt>源 HEAD</dt><dd><code>{prepared.sourceHead || '未记录'}</code></dd></div>
+      <div><dt>候选基线</dt><dd><code>{prepared.baselineHead || '未记录'}</code></dd></div>
+      <div><dt>准备收据 SHA-256</dt><dd><code>{prepared.receiptSha256}</code></dd></div>
+    </dl><small>来自当前工作区匹配的宿主准备记录；准备收据不代表执行授权。</small></details>
+      : <small>{scheduled.loading ? '正在读取候选准备记录' : scheduled.error || '未取得匹配当前目录的独立候选准备收据，不能据此确认源目录与候选隔离。'}</small>}
+  </section>;
+}
+
 function MissionPermissionPanel({ mission, events, onSaved }: { mission: MissionView; events: MissionEvent[]; onSaved: (mission: MissionView) => void }) {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
-  const editable = ['draft','awaiting_assignment','planned','awaiting_confirmation'].includes(mission.status);
+  const scheduled = mission.handoff?.source_client === 'scheduler';
+  const editable = !scheduled && ['draft','awaiting_assignment','planned','awaiting_confirmation'].includes(mission.status);
   const recovery = [...events].reverse().find(event => event.event_type === 'runtime_workspace_resolved' && event.payload?.plan_sha256 === mission.plan_sha256);
   const full = recovery ? recovery.payload?.mode === 'full_access' : mission.workspace.permission_mode === 'full_access';
   async function save(mode: 'workspace_write' | 'full_access') {
@@ -159,7 +215,8 @@ function MissionPermissionPanel({ mission, events, onSaved }: { mission: Mission
   return <section className="mission-detail-panel"><h3>执行权限</h3>
     {editable ? <label><span>任务访问模式</span><select value={full ? 'full_access' : 'workspace_write'} disabled={busy} onChange={event => void save(event.target.value as 'workspace_write' | 'full_access')}><option value="workspace_write">工作区访问</option><option value="full_access">完全访问</option></select></label> : <strong>{full ? '完全访问' : recovery?.payload?.mode === 'files_only' ? '仅文件工具' : '工作区访问'}</strong>}
     <p>运行中计划调整：{mission.workspace.adjustment_mode === 'confirm_changes' ? '每次变更前确认' : '已授权范围内自动调整'}</p>
-    <p>{full ? <>按当前用户权限访问工作区外文件；ACP 请求自动批准。<br />目标与验收标准仍有效。</> : 'HiMind AI 隔离工作区；外部执行器自行控制访问。受阻时可调整权限。'}</p>
+    <p>{scheduled ? '权限不可在此调整；准备独立候选并确认计划后才可派发。' : full ? <>按当前用户权限访问工作区外文件；ACP 请求自动批准。<br />目标与验收标准仍有效。</> : <>按已确认路径执行；文件、命令与审批由执行器适配器落实。<br />授权不等同系统沙箱。</>}</p>
+    {scheduled ? <small>相对路径以独立候选为准。</small> : null}
     {editable ? <small>确认计划后生效，无需逐次确认；不会自动提权。</small> : null}
     {error ? <p role="alert" className="error">{error}</p> : null}
   </section>;
@@ -260,7 +317,7 @@ function TaskExecutionEditor({ mission, task, onSaved }: {
     <button type="button" className="btn" disabled={saving || !roleId || roleId === task.execution.role_id} onClick={async () => {
       const role = roles.find(item => item.role_id === roleId); if (!role) return;
       setSaving(true); setError('');
-      try { onSaved(await agentApi.updateMissionTaskExecution(mission.mission_id, task.id, mission.plan_sha256, { role_id: role.role_id, executor: role.executor, service_id: role.service_id, model: role.model, expert: role.expert })); }
+      try { onSaved(await agentApi.updateMissionTaskExecution(mission.mission_id, task.id, mission.plan_sha256, taskExecutionForRole(role))); }
       catch (cause) { setError(formatError(cause, '任务指派更新失败')); } finally { setSaving(false); }
     }}>保存任务指派</button>
     {error ? <small className="error">{error}</small> : null}
@@ -282,12 +339,42 @@ export function CollaborationTaskDetail({ missionId, openAssignmentRevision = 0,
   const [busy, setBusy] = useState(false);
   const [confirming, setConfirming] = useState(false);
   const [notice, setNotice] = useState('');
+  useEffect(() => { setNotice(''); }, [missionId, mission?.status]);
+  const actionsRef = useRef<HTMLDetailsElement>(null);
+  useEffect(() => {
+    const dismissOutside = (event: PointerEvent) => {
+      const actions = actionsRef.current;
+      if (actions?.open && event.target instanceof Node && !actions.contains(event.target)) actions.open = false;
+    };
+    const dismissWithEscape = (event: KeyboardEvent) => {
+      const actions = actionsRef.current;
+      if (event.key !== 'Escape' || !actions?.open) return;
+      actions.open = false;
+      actions.querySelector('summary')?.focus();
+      event.preventDefault();
+    };
+    document.addEventListener('pointerdown', dismissOutside);
+    document.addEventListener('keydown', dismissWithEscape);
+    return () => {
+      document.removeEventListener('pointerdown', dismissOutside);
+      document.removeEventListener('keydown', dismissWithEscape);
+    };
+  }, []);
+  const [continuationId, setContinuationId] = useState('');
+  const continuationRequest = useRef<MissionContinuationRequest | null>(null);
+  const continuationBudgetKey = JSON.stringify(mission?.budget);
+  useEffect(() => {
+    setContinuationId('');
+    continuationRequest.current = pendingContinuationRequest(missionId, mission?.plan_sha256 || '', continuationBudgetKey);
+  }, [missionId, mission?.plan_sha256, continuationBudgetKey]);
   const [dispatching, setDispatching] = useState(false);
   const [planning, setPlanning] = useState(false);
   const [followingUp, setFollowingUp] = useState(false);
   const [rechecking, setRechecking] = useState('');
   const [controlling, setControlling] = useState(false);
   const [runtimeWorkspaceOpen, setRuntimeWorkspaceOpen] = useState(false);
+  const [nativeAttemptOpen, setNativeAttemptOpen] = useState(false);
+  useEffect(() => { setNativeAttemptOpen(false); }, [missionId]);
   const [budgetExtensionOpen, setBudgetExtensionOpen] = useState(false);
   const [assignmentOpen, setAssignmentOpen] = useState(false);
   const [contextPanel, setContextPanel] = useState<'none' | 'coordination' | 'detail'>('none');
@@ -385,7 +472,10 @@ export function CollaborationTaskDetail({ missionId, openAssignmentRevision = 0,
   const verificationStarted = progress.awaitingVerification > 0 && progress.startedVerification > 0;
   const verificationQueued = mission.status === 'active' && progress.awaitingVerification > 0 && !verificationStarted;
   const liveWork = !connectionFailed && lastReceivedAt > 0 && now-lastReceivedAt < 20000 && (runningTasks.length > 0 || verificationRunLive);
-  const detailStatusLabel = missionStatusLabel(mission, events, relatedActivities);
+  const nativeUnknown = mission.workspace.execution_mode === 'native_tools' && missionDeliveryUncertain(mission);
+  const abandonedUnknown = mission.status === 'canceled' && events.some(event => Boolean(nativeAbandonReceipt(event, mission.mission_id)));
+  const nativeTakeover = events.some(event => Boolean(nativeTakeoverReceipt(event, mission.mission_id)));
+  const detailStatusLabel = abandonedUnknown ? '已放弃编排' : missionStatusLabel(mission, events, relatedActivities);
   const runtimeBlocked = missionRuntimeBlocked(mission, events);
   const wait = missionWait(mission);
   const resumeAction = missionResumeAction(mission, relatedActivities);
@@ -419,7 +509,7 @@ export function CollaborationTaskDetail({ missionId, openAssignmentRevision = 0,
         mission.mission_id,
         mission.plan_sha256,
         selectedIds,
-        mission.workspace.write_scope.filter(path => !isAbsoluteMissionPath(path)),
+        [...new Set(selected.flatMap(task => task.write_paths.filter(path => !isAbsoluteMissionPath(path))))],
         readApprovals,
         writeApprovals,
         '本机用户',
@@ -441,6 +531,42 @@ export function CollaborationTaskDetail({ missionId, openAssignmentRevision = 0,
       await poll(true);
       await onRefresh();
     } catch (cause) { setError(formatError(cause, '任务状态更新失败')); }
+    finally { setControlling(false); }
+  }
+
+  async function reviewCandidateContinuation() {
+    if (!mission || controlling) return;
+    setControlling(true); setError('');
+    try {
+      if (!continuationRequest.current || continuationRequest.current.mission_id !== missionId
+          || continuationRequest.current.expected_plan_sha256 !== mission.plan_sha256) {
+        continuationRequest.current = { mission_id: missionId, request_id: `agent-ui:continuation:${crypto.randomUUID()}`,
+          expected_plan_sha256: mission.plan_sha256, expires_at: Math.floor(Date.now()/1000) + 60 * 60 };
+        retainContinuationRequest(continuationRequest.current, continuationBudgetKey);
+      }
+      const receipt = await agentApi.requestScheduledMissionContinuation(continuationRequest.current);
+      if (['expired', 'approval_rejected', 'revoked'].includes(receipt.status)) {
+        clearContinuationRequest(missionId, mission.plan_sha256, continuationBudgetKey);
+        continuationRequest.current = null; setContinuationId('');
+        setNotice('原续跑申请已关闭；再次审阅可重新申请。');
+        return;
+      }
+      setContinuationId(receipt.id);
+      setNotice(receipt.status === 'active' ? '候选续跑授权已生效，可核对任务当前状态。'
+        : receipt.status === 'approved' ? '原候选续跑审批已批准，可以应用授权。'
+        : '请在「待处理」批准后应用候选续跑授权。');
+    } catch (cause) { setError(formatError(cause, '候选续跑授权未创建')); }
+    finally { setControlling(false); }
+  }
+
+  async function enableCandidateContinuation() {
+    if (!continuationId || controlling) return;
+    setControlling(true); setError('');
+    try {
+      await agentApi.enableScheduledMissionContinuation(continuationId);
+      setNotice('候选续跑授权已生效，任务保持暂停。核对后可恢复未完成工作。');
+      await poll(true);
+    } catch (cause) { setError(formatError(cause, '候选续跑授权未生效')); }
     finally { setControlling(false); }
   }
 
@@ -491,11 +617,13 @@ export function CollaborationTaskDetail({ missionId, openAssignmentRevision = 0,
   }
 
   async function generatePlan() {
-    if (planning) return;
+    if (planning || !mission) return;
+    const expectedRevision = mission.plan_revision;
+    const requestId = `plan-ui-${expectedRevision}`;
     setPlanning(true);
     setError('');
     try {
-      await agentApi.generateMissionPlan(missionId);
+      await agentApi.generateMissionPlan(missionId, expectedRevision, requestId);
       await poll(true);
       await onRefresh();
     } catch (cause) {
@@ -567,22 +695,27 @@ export function CollaborationTaskDetail({ missionId, openAssignmentRevision = 0,
     && pendingPlanChange.proposal.expected_plan_sha256 === mission.plan_sha256);
   return (
     <section className="mission-detail mission-workbench" data-mission-id={mission.mission_id} data-todo-id={todo?.id} data-snapshot-cursor={wait?.cursor} data-wait-reason={wait?.reason} data-wait-actor={missionActionActor(mission, relatedActivities)}>
-      <div className="mission-detail-head"><button type="button" className="btn" onClick={onBack}>返回我的任务</button><span className={'collaboration-task-status status-'+mission.status}>{fresh ? detailStatusLabel : '状态待核实'}</span>        <details className="mission-more-actions"><summary>任务操作</summary>
+      <div className="mission-detail-head"><button type="button" className="btn" onClick={onBack}>返回我的任务</button><span className={'collaboration-task-status status-'+mission.status}>{fresh ? detailStatusLabel : '状态待核实'}</span>        <details className="mission-more-actions" ref={actionsRef} onClick={event => { if (event.target instanceof Element && event.target.closest('button')) event.currentTarget.open = false; }}><summary>任务操作</summary><div className="mission-actions-menu">
           {pendingBudget || wait?.can_increase_budget ? <button className="btn" onClick={()=>setBudgetExtensionOpen(true)}>{pendingBudget ? '重试原增额申请' : '主动增加预算并续跑'}</button> : null}
+          {mission.status==='waiting' && mission.handoff?.source_client==='scheduler-candidate' && mission.workspace.execution_mode==='native_tools' ? <>
+            <button className="btn" disabled={controlling} onClick={()=>void reviewCandidateContinuation()}>审阅候选续跑授权</button>
+            {continuationId ? <button className="btn" disabled={controlling} onClick={()=>void enableCandidateContinuation()}>应用已批准的候选授权</button> : null}
+          </> : null}
           <p>续跑继续未完成任务；重核只检查同一实现。<br />重做按方案修改交付，保留历史。</p>
           {mission.status==='active'?<button className="btn" disabled={controlling} onClick={()=>void controlMission('pause')}>暂停后续执行</button>:null}
-          {COLLAB_ACTIVE_STATUSES.has(mission.status)?<button className="btn" disabled={controlling} onClick={()=>void controlMission('cancel')}>取消任务</button>:null}
+          {COLLAB_ACTIVE_STATUSES.has(mission.status) && !nativeUnknown && !nativeTakeover?<button className="btn" disabled={controlling} onClick={()=>void controlMission('cancel')}>取消任务</button>:null}
           <button className="btn" onClick={()=>{setBusy(true);void poll(true).finally(()=>setBusy(false));}}>{busy?'刷新中':'刷新任务'}</button>
-        </details></div>
+        </div></details></div>
       <header className="mission-detail-hero"><div className="mission-detail-hero-copy"><h2>{mission.title}</h2><p>{fresh ? missionResponsibility(mission, relatedActivities) : '状态连接中断或快照过期，正在核实当前执行；请稍候或刷新。'}</p></div>
-        <div className="mission-detail-progress"><strong>{progress.total || cardTasks.length ? `${progress.done}/${progress.total || cardTasks.length}` : '待规划'}</strong><span>已完成 · {actualConcurrency === null ? '待核实' : `${actualConcurrency} 项实际执行`} · {lastEvent ? `最近：${eventLabel(lastEvent)} ${formatRelativeStamp(lastEvent.occurred_at, now)}` : '尚无活动记录'}</span></div>
+        <div className="mission-detail-progress"><strong>{progress.total || cardTasks.length ? `${progress.done}/${progress.total || cardTasks.length}` : '待规划'}</strong><span>{progress.total || cardTasks.length ? '已完成' : '待规划'} · {actualConcurrency === null ? '当前执行待核实' : `当前执行 ${actualConcurrency} 项`} · {lastEvent ? `最近：${eventLabel(lastEvent)} ${formatRelativeStamp(lastEvent.occurred_at, now)}` : '尚无活动记录'}</span></div>
       </header>
       {error ? <p className="error" role="alert">{error}</p> : null}
       {!fresh ? <p className="mission-connection-status" role="status">{connectionFailed ? '连接中断' : '快照已过期'} · 保留上次记录，当前运行情况待核实。</p> : null}
       {notice ? <p role="status">{notice}</p> : null}
-      {(pendingPlanChange || todo || mission.status === 'waiting' || mission.status === 'failed' || missionStalled(mission) || verificationExplanation) ? <div className="mission-current-action" role="status" aria-live="polite" aria-atomic="true">
-        <div><strong>{pendingPlanChange ? '计划变更待你确认' : <>{missionNextAction(mission, events, relatedActivities)}</>}</strong><p>{pendingPlanChange ? `${pendingPlanChange.proposal.summary}${pendingChangeIsCurrent ? '。请查看影响和新增授权范围。' : '。计划已变化，此提案需按最新状态重新分析。'}` : ''}</p>{verificationExplanation ? <p>{verificationExplanation}</p> : ['waiting','failed'].includes(mission.status) || missionStalled(mission) ? <p>{wait?.budget_reason || (runtimeBlocked ? '命令环境需要处理；授权范围由你选择。' : '以当前快照为准，活动记录仅供追溯。')}</p> : null}</div>
-        {pendingPlanChange ? <button className="btn btn-primary" onClick={()=>{setFocusChange({id:pendingPlanChange.proposal.request_id,revision:Date.now()});setContextPanel('coordination');}}>{pendingChangeIsCurrent ? '查看并确认变更' : '查看变更冲突'}</button>
+      {(nativeUnknown || abandonedUnknown || nativeTakeover || pendingPlanChange || todo || mission.status === 'waiting' || mission.status === 'failed' || missionStalled(mission) || verificationExplanation) ? <div className="mission-current-action" role="status" aria-live="polite" aria-atomic="true">
+        <div><strong>{abandonedUnknown ? '已放弃后续编排' : nativeTakeover ? '已登记人工接管' : pendingPlanChange ? '计划变更待你确认' : <>{missionNextAction(mission, events, relatedActivities)}</>}</strong><p>{pendingPlanChange ? `${pendingPlanChange.proposal.summary}${pendingChangeIsCurrent ? '。请查看影响和新增授权范围。' : '。计划已变化，此提案需按最新状态重新分析。'}` : ''}</p>{nativeTakeover ? <><p>后续编排已暂停，等待人工核对。</p><p>回执仍未知；原生停止与业务完成未证实，工作区占用保留。</p></> : abandonedUnknown ? <p>执行回执仍未知；原生停止与业务完成未证实，工作区占用保留。</p> : verificationExplanation ? <p>{verificationExplanation}</p> : ['waiting','failed'].includes(mission.status) || missionStalled(mission) ? <p>{wait?.budget_reason || (runtimeBlocked ? '命令环境需要处理；授权范围由你选择。' : '以当前快照为准，活动记录仅供追溯。')}</p> : null}</div>
+        {nativeUnknown || abandonedUnknown || nativeTakeover ? <button type="button" className="btn btn-primary" onClick={()=>setNativeAttemptOpen(true)}>{abandonedUnknown ? '查看放弃收据' : nativeTakeover ? '查看接管收据' : '审阅未知执行'}</button>
+        : pendingPlanChange ? <button className="btn btn-primary" onClick={()=>{setFocusChange({id:pendingPlanChange.proposal.request_id,revision:Date.now()});setContextPanel('coordination');}}>{pendingChangeIsCurrent ? '查看并确认变更' : '查看变更冲突'}</button>
         : mission.status==='awaiting_assignment' ? <button className="btn btn-primary" onClick={()=>setAssignmentOpen(true)}>选择协作专家</button>
         : ['draft','planned'].includes(mission.status) ? <button className="btn btn-primary" disabled={planning} onClick={()=>void generatePlan()}>{planning?'生成中':'生成执行计划'}</button>
         : mission.status==='awaiting_confirmation' ? <button className="btn btn-primary" onClick={()=>setTab('plan')}>审查计划与访问范围</button>
@@ -613,13 +746,20 @@ export function CollaborationTaskDetail({ missionId, openAssignmentRevision = 0,
       <div className="mission-workspace-main">
       {viewTab==='collaboration'?<div className="mission-collaboration-view" role="tabpanel" aria-label="协作">
         <section className="mission-work-section"><div className="mission-work-section-head"><h3>当前工作</h3><span>{actualConcurrency===null ? '并发状态待核实' : `${actualConcurrency} 项正在执行`}</span></div>
-          {activeCards.length ? <div className="mission-work-grid">{activeCards.map(task=><MissionWorkCard key={task.spec.id} activities={relatedActivities} fresh={fresh} event={cardEvent(task.spec.id)} mission={mission} task={task as MissionView['tasks'][number]} onSelect={()=>openTask(task.spec.id)}/>)}</div> : !upcomingCards.length ? <div className="mission-work-empty">{completedCards.length ? '工作已交付，可在交付页查看成果和验收。' : '计划尚未生成，将按需求推荐专家团队。'}</div> : null}
+          {activeCards.length ? <div className="mission-work-grid">{activeCards.map(task=><MissionWorkCard key={task.spec.id} activities={relatedActivities} fresh={fresh} event={cardEvent(task.spec.id)} mission={mission} task={task as MissionView['tasks'][number]} onSelect={()=>openTask(task.spec.id)}/>)}</div> : !upcomingCards.length ? <div className="mission-work-empty">{abandonedUnknown ? '后续编排已停止；原生停止未证实，工作区占用保留。' : completedCards.length ? '工作已交付，可在交付页查看成果和验收。' : '计划尚未生成，将按需求推荐专家团队。'}</div> : null}
         </section>
         {upcomingCards.length ? upcomingCards.length > 4 ? <details className="mission-upcoming-work"><summary>待派发与等待依赖 · {upcomingCards.length} 项</summary><div className="mission-work-grid">{upcomingCards.map(task=><MissionWorkCard key={task.spec.id} activities={relatedActivities} fresh={fresh} event={cardEvent(task.spec.id)} mission={mission} task={task as MissionView['tasks'][number]} onSelect={()=>openTask(task.spec.id)}/>)}</div></details>
           : <section className="mission-work-section"><div className="mission-work-section-head"><h3>下一步与交接</h3><span>等待中的工作不计入并发</span></div><div className="mission-work-grid">{upcomingCards.map(task=><MissionWorkCard key={task.spec.id} activities={relatedActivities} fresh={fresh} event={cardEvent(task.spec.id)} mission={mission} task={task as MissionView['tasks'][number]} onSelect={()=>openTask(task.spec.id)}/>)}</div></section> : null}
         {completedCards.length ? <details className="mission-completed-work"><summary>已完成的工作 · {completedCards.length} 项</summary><div className="mission-work-grid">{completedCards.map(task=><MissionWorkCard key={task.spec.id} activities={relatedActivities} fresh={fresh} event={cardEvent(task.spec.id)} mission={mission} task={task as MissionView['tasks'][number]} onSelect={()=>openTask(task.spec.id)}/>)}</div></details> : null}
       </div>:null}
       {viewTab==='delivery'?<div className="mission-delivery-view" role="tabpanel" aria-label="交付">
+        {mission.mission_id === missionId && (mission.handoff?.source_client === 'scheduler' || mission.handoff?.source_client === 'scheduler-candidate') ? (
+          <MissionScheduledDeliveryEvidence
+            key={JSON.stringify([missionId, mission.handoff.source_reference])}
+            missionId={missionId}
+            occurrenceId={mission.handoff.source_reference}
+          />
+        ) : null}
         <MissionEvidence mission={mission} events={events}/>
         <section className="mission-detail-panel"><h3>验收状态</h3><p>{verificationExplanation || (mission.status==='completed'?'当前交付已完成。':'当前交付尚未通过全部验收，可先查看已有证据。')}</p><p>{progress.done}/{progress.total || cardTasks.length} 项已通过 · {progress.awaitingVerification} 项待验收</p></section>
         {mission.status==='completed'?<details className="mission-workflow-save mission-optional-export"><summary>保存为可复用工作流</summary><p>保存后进入“我的能力”，移除本次路径、授权与私有记录。</p><CollaborationWorkflowExportPanel mission={mission}/></details>:null}
@@ -638,6 +778,7 @@ export function CollaborationTaskDetail({ missionId, openAssignmentRevision = 0,
       </nav> : null}
       <div className="mission-detail-foot"><span>计划 {mission.plan_sha256 || '尚未生成'}</span><span>快照 {wait ? `${wait.contract_version} · ${wait.cursor}` : '关联未确认'}</span></div><MissionExecutionOverview mission={mission} events={events} activities={relatedActivities}/><MissionBudgetSummary mission={mission} events={events} historyComplete={historyComplete} now={now}/><dl className="task-facts"><div><dt>工作区</dt><dd>{mission.workspace.root || '未记录'}</dd></div><div><dt>来源</dt><dd>{clientLabel(mission.handoff?.source_client || '')}</dd></div><div><dt>当前阶段</dt><dd>{detailStageLabel}</dd></div><div><dt>更新时间</dt><dd>{new Date(mission.updated_at).toLocaleString()}</dd></div></dl></>:null}
       {tab==='plan'?<div role="tabpanel" aria-label="执行计划">
+      <MissionWorkspaceIdentity mission={mission} events={events} />
       <MissionPermissionPanel mission={mission} events={events} onSaved={next => { setMission(next); void poll(true); void onRefresh(); }} />
       {mission.status === 'awaiting_confirmation' ? <CollaborationAuthorizationPanel
         mission={mission}
@@ -648,7 +789,7 @@ export function CollaborationTaskDetail({ missionId, openAssignmentRevision = 0,
         onToggleWritePath={path => setApprovedAbsoluteWritePaths(current => togglePath(current, path))}
       /> : null}
       <div className="mission-detail-grid">
-        <section className="mission-detail-panel"><div className="mission-detail-panel-head"><h3>计划与确认</h3><span>r{mission.plan_revision || 0}</span></div>{mission.plan_summary ? <p>{mission.plan_summary}</p> : <p className="muted">还没有执行计划，确认前不会派发写任务。</p>}{(mission.status === 'draft' || mission.status === 'planned') ? <button type="button" className="btn" disabled={planning} onClick={() => void generatePlan()}>{planning ? <BusyIndicator size={14} /> : <ShieldCheck size={14} />}{planning ? '协调中' : '生成执行计划'}</button> : null}{mission.confirmation ? <div className="mission-confirmation"><strong>已确认</strong><small>{mission.confirmation.confirmed_by} · 相对写入：{mission.confirmation.approved_paths.join('、') || '无'} · 绝对读取：{mission.confirmation.approved_absolute_read_paths.join('、') || '无'} · 绝对写入：{mission.confirmation.approved_absolute_write_paths.join('、') || '无'}</small><code title={mission.confirmation.plan_sha256}>{mission.confirmation.plan_sha256.slice(0, 16)}…</code></div> : mission.plan_sha256 ? <div className="mission-confirmation is-pending"><strong>等待确认</strong><small>计划摘要 {mission.plan_sha256.slice(0, 16)}…</small></div> : null}{mission.status === 'awaiting_confirmation' && mission.plan_sha256 ? <button type="button" className="btn btn-primary" disabled={confirming || eligibleMissionTasks(mission.proposed_tasks, approvedAbsoluteReadPaths, approvedAbsoluteWritePaths, selectedTaskIds).length === 0} onClick={() => void confirmPlan()}>{confirming ? <BusyIndicator size={14} /> : <CheckCircle2 size={14} />}{confirming ? '确认中' : '确认计划并允许派发'}</button> : null}</section>
+        <section className="mission-detail-panel mission-plan-approval"><div className="mission-detail-panel-head"><h3>计划与确认</h3><span>r{mission.plan_revision || 0}</span></div>{mission.plan_summary ? <p>{mission.plan_summary}</p> : <p className="muted">还没有执行计划，确认前不会派发写任务。</p>}{(mission.status === 'draft' || mission.status === 'planned') ? <button type="button" className="btn" disabled={planning} onClick={() => void generatePlan()}>{planning ? <BusyIndicator size={14} /> : <ShieldCheck size={14} />}{planning ? '协调中' : '生成执行计划'}</button> : null}{mission.confirmation ? <div className="mission-confirmation"><strong>已确认</strong><small>{mission.confirmation.confirmed_by} · 相对写入：{mission.confirmation.approved_paths.join('、') || '无'} · 绝对读取：{mission.confirmation.approved_absolute_read_paths.join('、') || '无'} · 绝对写入：{mission.confirmation.approved_absolute_write_paths.join('、') || '无'}</small><MissionPlanFingerprint key={mission.confirmation.plan_sha256} value={mission.confirmation.plan_sha256} /></div> : mission.plan_sha256 ? <div className="mission-confirmation is-pending"><strong>等待确认</strong><MissionPlanFingerprint key={mission.plan_sha256} value={mission.plan_sha256} /></div> : null}{mission.status === 'awaiting_confirmation' && mission.plan_sha256 ? <button type="button" className="btn btn-primary" disabled={confirming || eligibleMissionTasks(mission.proposed_tasks, approvedAbsoluteReadPaths, approvedAbsoluteWritePaths, selectedTaskIds).length === 0} onClick={() => void confirmPlan()}>{confirming ? <BusyIndicator size={14} /> : <CheckCircle2 size={14} />}{confirming ? '确认中' : '确认计划并允许派发'}</button> : null}</section>
         <section className="mission-detail-panel">
           <div className="mission-detail-panel-head">
             <h3>{mission.status === 'awaiting_confirmation' ? '待确认任务' : selectedWorkId ? '当前任务详情' : '执行子任务'}</h3>{selectedWorkId ? <button className="btn" onClick={()=>setSelectedWorkId('')}>查看全部任务</button> : null}
@@ -667,7 +808,7 @@ export function CollaborationTaskDetail({ missionId, openAssignmentRevision = 0,
                     <small>{task.execution.role_id || '未指派专家'} · {task.execution.executor}{task.execution.model ? ` · ${task.execution.model}` : ''}</small>
                     <TaskExecutionEditor mission={mission} task={task} onSaved={next => { setMission(next); void poll(true); void onRefresh(); }} />
                     {task.depends_on.length ? <em>依赖：{task.depends_on.join('、')}</em> : null}
-                    {task.write_paths.length ? <em>写入：{task.write_paths.join('、')}</em> : null}
+                    <div className="mission-task-scope" aria-label="任务路径范围"><span>读取：{task.read_paths.length ? task.read_paths.join('、') : '未声明读取路径'}</span><span>写入：{task.write_paths.length ? task.write_paths.join('、') : '无（只读任务）'}</span></div>
                     {task.acceptance_criteria.length ? <em>验收：{task.acceptance_criteria.join('；')}</em> : null}
                     {task.required_checks.length ? <em>宿主检查：{task.required_checks.map(check => <code key={check}>{check}</code>)}</em> : null}
                   </div>
@@ -737,7 +878,7 @@ export function CollaborationTaskDetail({ missionId, openAssignmentRevision = 0,
           {['awaiting_assignment', 'planned', 'awaiting_confirmation'].includes(mission.status) ? <button type="button" className="btn btn-primary" onClick={() => setAssignmentOpen(true)}>{mission.assignment ? '调整专家指派' : '选择协作专家'}</button> : null}
         </div>
         {mission.assignment ? <ul className="mission-assignment-summary-list">{mission.assignment.roles.map(role => <li key={role.role_id}>
-          <strong>{role.label || role.role_id}</strong><span>{role.expert ? `${role.expert.expert_id} · ${role.expert.expert_version}` : '历史指派 · 未固定专家版本'}</span>
+          <strong>{role.label || role.role_id}</strong><span>{role.expert ? `${role.expert.expert_id} · ${role.expert.expert_version}` : role.expert_selection === 'generic' ? '通用协作专家 · 未固定专门专家' : '历史指派 · 未固定专家版本'}</span>
           <small>{role.executor}{role.service_id ? ` · ${role.service_id}` : ''}{role.model ? ` · ${role.model}` : ''}</small>
         </li>)}</ul> : null}
       </section> : null}
@@ -748,6 +889,7 @@ export function CollaborationTaskDetail({ missionId, openAssignmentRevision = 0,
       </section> : null}
       </aside> : null}
       </div>
+      {nativeAttemptOpen ? <MissionNativeAttemptDialog key={missionId} mission={mission} onClose={() => setNativeAttemptOpen(false)} onUpdated={() => { void poll(true); void onRefresh(); }} /> : null}
       {assignmentOpen ? <CollaborationAssignmentDialog mission={mission} onClose={() => setAssignmentOpen(false)} onAssigned={next => { setMission(next); onMissionChanged?.(next); setAssignmentOpen(false); setTab('experts'); void poll(true); void onRefresh(); }} /> : null}
       {runtimeWorkspaceOpen ? <RuntimeWorkspaceDialog mission={mission} onClose={() => setRuntimeWorkspaceOpen(false)} onResolved={next => { setMission(next); onMissionChanged?.(next); setRuntimeWorkspaceOpen(false); void poll(true); void onRefresh(); }} /> : null}
       {budgetExtensionOpen ? <MissionBudgetExtensionDialog mission={mission} events={events} historyComplete={historyComplete} now={now} reason={wait?.budget_reason || ''} onClose={() => setBudgetExtensionOpen(false)} onUpdated={next => { setMission(next); onMissionChanged?.(next); setBudgetExtensionOpen(false); setNotice(next.status === 'waiting' ? '预算已更新；任务仍在等待，请按当前原因处理。' : '预算已更新；继续尚未完成的任务，交付结果仍需检查与独立验收。'); void poll(true); void onRefresh(); }} /> : null}
@@ -892,13 +1034,13 @@ function CollaborationAssignmentDialog({ mission, onClose, onAssigned }: { missi
     if (!options) return;
     setRecommended(roles.every(role => {
       const pin = options.roles.find(option => option.role_id === role.role_id)?.recommended_expert;
-      return !!pin && role.expert?.expert_id === pin.expert_id && role.expert?.expert_version === pin.expert_version && role.expert?.expert_digest === pin.expert_digest;
+      return !role.expert || (role.expert.expert_id === pin?.expert_id
+        && role.expert.expert_version === pin.expert_version && role.expert.expert_digest === pin.expert_digest);
     }));
     setRoles(current => current.map(role => {
       const option = options.roles.find(value => value.role_id === role.role_id);
       if (!option) return role;
-      const defaults = recommendedRole(option, options);
-      return { ...role, executor: defaults.executor, service_id: defaults.service_id, model: defaults.model };
+      return recommendedAssignment(role, option, options);
     }));
   }
 
@@ -911,7 +1053,7 @@ function CollaborationAssignmentDialog({ mission, onClose, onAssigned }: { missi
       inactiveRoles.current.set(roleId, existing);
       setRoles(current => current.filter(role => role.role_id !== roleId));
     } else {
-      const restored = inactiveRoles.current.get(roleId) || recommendedRole(option, options);
+      const restored = inactiveRoles.current.get(roleId) || bindExpert(recommendedRole(option, options), undefined);
       setRoles(current => [...current, restored]);
     }
   }
@@ -950,7 +1092,7 @@ function CollaborationAssignmentDialog({ mission, onClose, onAssigned }: { missi
           <div><span>需求对应的协作职责</span><h2 id="mission-assignment-title">选择协作专家</h2><small>{options ? `${options.workflow_id}@${options.workflow_version}` : reloading ? '正在读取职责与推荐' : '职责目录未就绪'}</small></div>
           <button type="button" className="btn" onClick={onClose}>关闭</button>
         </header>
-        <p>核对推荐专家与配置，应用后确认计划和访问范围。</p>
+        <p>核对执行配置，也可为职责选择专门专家。</p>
         {options?.recommendation_warnings?.length ? <div role="status"><strong>推荐说明与局限</strong><ul>{options.recommendation_warnings.map((warning, index) => <li key={index}>{warning}</li>)}</ul></div> : null}
         {error ? <p className="error" role="alert">{error}</p> : null}
         {options?.executors.some(executor => executor.available && executor.reason) ? <div role="status">{options.executors.filter(executor => executor.available && executor.reason).map(executor => <p key={executor.executor}>{executor.reason}</p>)}<small>默认模型可用于普通任务；自动代码候选需固定模型。</small></div> : null}
@@ -962,20 +1104,24 @@ function CollaborationAssignmentDialog({ mission, onClose, onAssigned }: { missi
           const selectedExpert = value.expert ? options.experts.find(expert => expert.id === value.expert?.expert_id && expert.version === value.expert?.expert_version && expert.digest === value.expert?.expert_digest) : undefined;
           const selectedExpertKey = value.expert ? `${value.expert.expert_id}@${value.expert.expert_version}:${value.expert.expert_digest}` : '';
           const selectedExecutor = options.executors.find(executor => executor.executor === value.executor);
-          const services = serviceOptions(selectedExecutor);
-          const models = (selectedExecutor?.models || []).filter(model => model.service_id === value.service_id);
+          const selectedCatalog = executionCatalog(selectedExecutor, value.runtime_instance_id);
+          const instances = selectedExecutor?.instances || [];
+          const services = serviceOptions(selectedExecutor, value.runtime_instance_id);
+          const models = (selectedCatalog?.models || []).filter(model => model.service_id === value.service_id);
+          const nativeDefault = value.executor === 'personal.codex' || value.executor.startsWith('acp.');
           const problem = enabled ? assignmentProblem(value, options) : '';
           return <article className="collaboration-assignment-role" key={option.role_id}>
             <div className="collaboration-assignment-role-heading"><strong>{option.label || option.role_id}{option.optional ? '（可选）' : ''}</strong><small>{option.brief || option.role_id}</small>{option.recommendation_reason ? <small>推荐理由：{option.recommendation_reason}</small> : <small>暂无专家推荐，请手动选择。</small>}<em className={`collaboration-assignment-availability is-${option.availability}`}>{option.availability === 'available' ? '执行配置可用' : option.unavailable_reason || '推荐配置不可用，可更换执行器'}</em>{option.optional ? <button type="button" className="btn" role="switch" aria-label={`${option.label || option.role_id}职责`} aria-checked={enabled} onClick={() => toggleRole(option.role_id)}>{enabled ? '已启用' : '未启用'}</button> : null}{problem ? <em className="collaboration-assignment-problem" role="status">{problem}</em> : null}</div>
-            <label><span>专家 *</span><select aria-label={`${option.label || option.role_id}专家`} value={selectedExpertKey} disabled={!enabled} onChange={event => { setRecommended(false); const expert = options.experts.find(item => expertKey(item) === event.target.value); setRoles(current => current.map(role => role.role_id === option.role_id ? bindExpert(role, expert) : role)); }}><option value="">请选择已安装专家</option>{value.expert && !selectedExpert ? <option value={selectedExpertKey} disabled>所选专家已不在目录，请重新选择</option> : null}{options.experts.map(expert => <option key={expertKey(expert)} value={expertKey(expert)}>{expert.name} · {expert.version}</option>)}</select><small>{selectedExpert ? `摘要 ${selectedExpert.digest.slice(0, 12)}…` : enabled ? '提交前必须选择专家版本' : '启用此职责后可选择专家'}</small></label>
-            <label><span>执行器 *</span><select aria-label={`${option.label || option.role_id}执行器`} value={value.executor} disabled={!enabled} onChange={event => { const executor = options.executors.find(item => item.executor === event.target.value); if (!executor) return; setRecommended(false); setRoles(current => current.map(role => role.role_id === option.role_id ? changeExecutor(role, executor) : role)); }}><option value="">请选择宿主执行器</option>{options.executors.map(executor => <option key={executor.executor} value={executor.executor} disabled={!executor.available}>{executor.label}{executor.available ? '' : ` · ${executor.reason || '不可用'}`}</option>)}</select></label>
-            <label><span>服务 *</span><select aria-label={`${option.label || option.role_id}服务`} value={value.service_id} disabled={!enabled || !selectedExecutor || selectedExecutor.models.length === 0 || value.executor === 'personal.codex'} onChange={event => { setRecommended(false); setRoles(current => current.map(role => role.role_id === option.role_id ? changeService(role, selectedExecutor, event.target.value) : role)); }}><option value="">{value.executor === 'personal.codex' ? 'Codex 当前账号' : services.length ? '请选择服务' : '由执行器自身配置'}</option>{services.filter(service => service.id).map(service => <option key={service.id} value={service.id}>{service.label || service.id}</option>)}</select></label>
-            <label><span>模型 *</span><select aria-label={`${option.label || option.role_id}模型`} value={value.model} disabled={!enabled || !selectedExecutor || selectedExecutor.models.length === 0 || (!value.service_id && value.executor !== 'personal.codex')} onChange={event => { setRecommended(false); setRoles(current => current.map(role => role.role_id === option.role_id ? { ...role, model: event.target.value } : role)); }}><option value="">{value.executor === 'personal.codex' ? '使用客户端默认模型' : models.length ? '请选择模型' : '由执行器自身配置'}</option>{value.model && !models.some(model => model.alias === value.model) ? <option value={value.model} disabled>已固定：{value.model}</option> : null}{models.map(model => <option key={model.alias} value={model.alias}>{model.label || model.alias}</option>)}</select></label>
+            <label><span>专门专家（可选）</span><select aria-label={`${option.label || option.role_id}专门专家`} value={selectedExpertKey} disabled={!enabled} onChange={event => { setRecommended(false); const expert = options.experts.find(item => expertKey(item) === event.target.value); setRoles(current => current.map(role => role.role_id === option.role_id ? bindExpert(role, expert) : role)); }}><option value="">使用通用协作专家</option>{value.expert && !selectedExpert ? <option value={selectedExpertKey} disabled>所选专家已不在目录，请重新选择</option> : null}{options.experts.map(expert => <option key={expertKey(expert)} value={expertKey(expert)}>{expert.name} · {expert.version}</option>)}</select><small>{selectedExpert ? `已固定版本 · 摘要 ${selectedExpert.digest.slice(0, 12)}…` : enabled ? '负责人将结合任务提示词、工作区上下文和验收标准执行' : '启用此职责后可选择专门专家，或使用通用协作专家'}</small></label>
+            <label><span>执行器 *</span><select aria-label={`${option.label || option.role_id}执行器`} value={value.executor} disabled={!enabled} onChange={event => { const executor = options.executors.find(item => item.executor === event.target.value); if (!executor) return; setRecommended(false); setRoles(current => current.map(role => role.role_id === option.role_id ? changeExecutor(role, executor) : role)); }}><option value="">请选择宿主执行器</option>{value.executor && !selectedExecutor ? <option value={value.executor} disabled>已固定：{value.executor}</option> : null}{options.executors.map(executor => <option key={executor.executor} value={executor.executor} disabled={!canChooseExecutor(executor)}>{executor.label}{canChooseExecutor(executor) ? '' : ` · ${executor.reason || '不可用'}`}</option>)}</select></label>
+            <label><span>配置实例</span><select aria-label={`${option.label || option.role_id}配置实例`} value={value.runtime_instance_id ?? ''} disabled={!enabled || !selectedExecutor || (!instances.length && value.runtime_instance_id == null)} onChange={event => { setRecommended(false); setRoles(current => current.map(role => role.role_id === option.role_id ? changeRuntimeInstance(role, selectedExecutor, event.target.value) : role)); }}><option value="">使用默认配置{selectedExecutor && !selectedExecutor.available ? ' · 不可用' : ''}</option>{value.runtime_instance_id != null && !instances.some(instance => instance.runtime_instance_id === value.runtime_instance_id) ? <option value={value.runtime_instance_id} disabled>已固定：{value.runtime_instance_id} · 不在目录中</option> : null}{instances.map(instance => <option key={instance.runtime_instance_id} value={instance.runtime_instance_id} disabled={!instance.available}>{instance.label || instance.runtime_instance_id} · {instance.runtime_instance_id}{instance.available ? '' : ` · ${instance.reason || '不可用'}`}</option>)}</select><small>{value.runtime_instance_id != null ? `固定实例：${value.runtime_instance_id}；不可用时需重新选择` : '未固定实例，沿用执行器默认配置'}</small></label>
+            <label><span>服务 *</span><select aria-label={`${option.label || option.role_id}服务`} value={value.service_id} disabled={!enabled || !selectedCatalog?.available || selectedCatalog.models.length === 0 || value.executor === 'personal.codex'} onChange={event => { setRecommended(false); setRoles(current => current.map(role => role.role_id === option.role_id ? changeService(role, selectedExecutor, event.target.value) : role)); }}><option value="">{value.executor === 'personal.codex' ? 'Codex 当前账号' : services.length ? '请选择服务' : '由执行器自身配置'}</option>{value.service_id && !services.some(service => service.id === value.service_id) ? <option value={value.service_id} disabled>已固定：{value.service_id}</option> : null}{services.filter(service => service.id).map(service => <option key={service.id} value={service.id}>{service.label || service.id}</option>)}</select></label>
+            <label><span>模型 *</span><select aria-label={`${option.label || option.role_id}模型`} value={value.model} disabled={!enabled || !selectedCatalog?.available || selectedCatalog.models.length === 0 || (!value.service_id && value.executor !== 'personal.codex')} onChange={event => { setRecommended(false); setRoles(current => current.map(role => role.role_id === option.role_id ? { ...role, model: event.target.value } : role)); }}><option value="">{nativeDefault ? '使用客户端默认模型' : models.length ? '请选择模型' : '由执行器自身配置'}</option>{value.model && !models.some(model => model.alias === value.model) ? <option value={value.model} disabled>已固定：{value.model}</option> : null}{models.map(model => <option key={model.alias} value={model.alias}>{model.label || model.alias}</option>)}</select></label>
           </article>;
         })}</div> : reloading ? <div className="collaboration-task-loading"><BusyIndicator size={16} />正在读取职责目录</div> : <p role="status">指派目录尚未读取，可重新加载。</p>}
         {mission.proposed_tasks.length ? <div className="collaboration-task-role-map"><strong>任务与职责映射 *</strong>{mission.proposed_tasks.map(task => <label key={task.id}><span>{task.title}</span><select aria-label={`${task.title}承担专家`} value={taskRoles[task.id] || ''} onChange={event => { setRecommended(false); setTaskRoles(current => ({ ...current, [task.id]: event.target.value })); }}><option value="">请选择承担专家</option>{taskRoles[task.id] && !roles.some(role => role.role_id === taskRoles[task.id]) ? <option value={taskRoles[task.id]} disabled>原职责未启用，请重新选择</option> : null}{roles.map(role => <option key={role.role_id} value={role.role_id}>{role.label || role.role_id}</option>)}</select></label>)}</div> : null}
         {missingTaskRole ? <p className="error" role="status">请为每项计划任务选择已启用且有指派的职责。</p> : null}
-        <footer className="collaboration-assignment-actions"><small>推荐按钮仅填入配置，不会启动；专家版本与摘要随指派固定。</small><button type="button" className="btn" disabled={busy || reloading} onClick={() => setCatalogRevision(value => value + 1)}>重新加载目录</button><button type="button" className="btn" disabled={!options || busy || reloading} onClick={useRecommended}>使用推荐服务与模型</button><button type="button" className="btn btn-primary" disabled={!options || busy || reloading || roles.length === 0 || problems.length > 0 || missingTaskRole} onClick={() => void submit()}>{busy ? <BusyIndicator size={14} /> : <ShieldCheck size={14} />}{busy ? '应用中' : '应用角色指派'}</button></footer>
+        <footer className="collaboration-assignment-actions"><small>应用指派后可继续确认计划与访问范围。</small><button type="button" className="btn" disabled={busy || reloading} onClick={() => setCatalogRevision(value => value + 1)}>重新加载目录</button><button type="button" className="btn" disabled={!options || busy || reloading} onClick={useRecommended}>使用推荐服务与模型</button><button type="button" className="btn btn-primary" disabled={!options || busy || reloading || roles.length === 0 || problems.length > 0 || missingTaskRole} onClick={() => void submit()}>{busy ? <BusyIndicator size={14} /> : <ShieldCheck size={14} />}{busy ? '应用中' : '应用角色指派'}</button></footer>
       </section>
     </CollaborationDialog>
   );

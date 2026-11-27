@@ -1217,20 +1217,23 @@ fn run_mission_cli(options: &Options, arguments: &[String]) -> Result<(), Box<dy
         }
         [action, mission_id, input] if action == "plan" => {
             let payload: mission::MissionPlanProposal = serde_json::from_str(&std::fs::read_to_string(input)?)?;
-            let store = mission::MissionStore::open_default()?;
-            println!("{}", serde_json::to_string_pretty(&store.propose_plan(mission_id, &payload)?)?);
+            let planned = app::mission_commands::propose_mission_plan_compat_sync(mission_id, &payload, "cli")?;
+            println!("{}", serde_json::to_string_pretty(&planned)?);
         }
         [action, mission_id] if action == "generate-plan" => {
-            let store = mission::MissionStore::open_default()?;
-            let mission = store.get(mission_id)?;
-            let prompt = mission::plan_prompt(&mission);
-            let outcome = crate::runtime::deepseek_harness::execute_workflow_in_run_home(
-                options, &mission.workspace.root, &prompt, 240, true,
-                &format!("mission-plan-{}", mission_id), "PLAN", None,
-                crate::runtime::deepseek_harness::WorkflowAccess::Read, &|| Ok(false),
+            let planned = app::mission_commands::generate_mission_plan_sync_with_request_id(
+                options,
+                mission_id,
+                None,
+                None,
             )?;
-            let proposal = mission::parse_plan_json(&outcome.text)?;
-            println!("{}", serde_json::to_string_pretty(&store.propose_plan(mission_id, &proposal)?)?);
+            println!("{}", serde_json::to_string_pretty(&planned)?);
+        }
+        [action, mission_id, revision, request_id] if action == "generate-plan" => {
+            let planned = app::mission_commands::generate_mission_plan_sync_with_request_id(
+                options, mission_id, Some(revision.parse::<u64>()?), Some(request_id),
+            )?;
+            println!("{}", serde_json::to_string_pretty(&planned)?);
         }
         [action, mission_id, plan_sha256, task_ids, approved_paths, absolute_read_paths, absolute_write_paths] if action == "confirm" => {
             let store = mission::MissionStore::open_default()?;
@@ -1276,7 +1279,7 @@ fn run_mission_cli(options: &Options, arguments: &[String]) -> Result<(), Box<dy
                 &gateway, options, mission_id
             )?)?);
         }
-        _ => return Err("usage: himind-agent mission <list|create json|snapshot id|plan id proposal.json|generate-plan id|confirm id sha task_ids approved_paths absolute_read_paths absolute_write_paths|dispatch id>".into()),
+        _ => return Err("usage: himind-agent mission <list|create json|snapshot id|plan id proposal.json|generate-plan id [revision request_id]|confirm id sha task_ids approved_paths absolute_read_paths absolute_write_paths|dispatch id>".into()),
     }
     Ok(())
 }
@@ -2200,12 +2203,12 @@ fn dispatch_pending_workflows(
 ) -> Result<Vec<Value>, Box<dyn Error>> {
     let ledger = store::local_runs::LocalRunLedger::open_default()?;
     let store = workflow::WorkflowStore::open_default()?;
-    let runs = ledger.list_runs(limit)?;
+    let runs = ledger.list_queued_workflow_runs(limit)?;
     let mut dispatched = Vec::new();
-    for run in runs
-        .into_iter()
-        .filter(|run| run.status == agent_core_contracts::LocalRunStatus::Queued)
-    {
+    for run in runs.into_iter().filter(|run| {
+        run.source == agent_core_contracts::InteractionSource::Workflow
+            && run.status == agent_core_contracts::LocalRunStatus::Queued
+    }) {
         let interaction = match ledger.get_interaction(&run.interaction_id)? {
             Some(interaction) => interaction,
             None => {
@@ -2235,11 +2238,11 @@ fn dispatch_pending_workflows(
             .unwrap_or_else(|| json!({}));
         match run_workflow_package(options, &package, input, &run.run_id, None) {
             Ok(()) => dispatched.push(json!({"run_id": run.run_id, "status": "executed"})),
-            Err(error) if error.to_string().contains("leased by another process") => {
+            Err(error) if error.is::<workflow::WorkflowRunLeaseBusy>() => {
                 dispatched.push(json!({
                     "run_id": run.run_id,
                     "status": "skipped",
-                    "reason": "leased by another process",
+                    "reason": "leased by another worker",
                 }));
             }
             Err(error) => dispatched.push(json!({

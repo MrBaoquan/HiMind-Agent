@@ -78,12 +78,21 @@ fn acquire_inner(
     let now = unix_now();
     let path = lease_path();
     let _lock = crate::store::atomic_file::lock(&path)?;
-    let mut leases = load_leases(&path);
-    leases.retain(|lease| lease_is_active(lease, now));
+    let mut leases = load_leases(&path)?;
+    // Revocation/expiry removes execution authority immediately, but an owned
+    // process may still be draining. Its live OS lock keeps the write fence.
+    leases.retain(|lease| lease_blocks_writer(lease, now));
 
     for existing in &leases {
         if existing.mode != "write" || existing.workspace_root != display_path(&workspace) {
             continue;
+        }
+        if existing.runtime_managed {
+            return Err(format!(
+                "workspace runtime owner has not drained: {}",
+                existing.lease_id
+            )
+            .into());
         }
         if existing.owner_client == owner_client && existing.owner_session == owner_session {
             if !runtime_managed && existing.mode == mode {
@@ -199,6 +208,10 @@ impl RuntimeLeaseGuard {
         command.env("HIMIND_RUNTIME_WORKSPACE_LEASE", &self.lease.lease_id);
         command.env("HIMIND_RUNTIME_LEASE_WORKSPACE", &self.lease.workspace_root);
     }
+
+    pub(crate) fn lease_id(&self) -> &str {
+        &self.lease.lease_id
+    }
 }
 
 impl Drop for RuntimeLeaseGuard {
@@ -215,13 +228,17 @@ fn runtime_lock_path(id: &str) -> PathBuf {
         .join(format!("{id}.lock"))
 }
 
-fn lease_is_active(lease: &WorkspaceLease, now: u64) -> bool {
+fn lease_is_active(lease: &WorkspaceLease, now: u64) -> Result<bool, Box<dyn Error>> {
     if lease.expires_at_unix <= now {
-        return false;
+        return Ok(false);
     }
     if !lease.runtime_managed {
-        return true;
+        return Ok(true);
     }
+    runtime_owner_is_live(lease)
+}
+
+fn runtime_owner_is_live(lease: &WorkspaceLease) -> Result<bool, Box<dyn Error>> {
     // Missing or unlocked means the owner has exited. Other IO errors remain
     // conservative: never clear a potentially live owner due to an ACL error.
     match fs::OpenOptions::new()
@@ -229,8 +246,19 @@ fn lease_is_active(lease: &WorkspaceLease, now: u64) -> bool {
         .write(true)
         .open(runtime_lock_path(&lease.lease_id))
     {
-        Ok(file) => !file.try_lock_exclusive().unwrap_or(false),
-        Err(error) => error.kind() != std::io::ErrorKind::NotFound,
+        Ok(file) => Ok(!file.try_lock_exclusive()?),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error.into()),
+    }
+}
+
+fn lease_blocks_writer(lease: &WorkspaceLease, now: u64) -> bool {
+    if lease.runtime_managed {
+        // An unknown lock state withholds authority but cannot establish that
+        // the previous writer exited. Keep the fence until that is known.
+        runtime_owner_is_live(lease).unwrap_or(true)
+    } else {
+        lease.expires_at_unix > now
     }
 }
 
@@ -279,15 +307,29 @@ pub(crate) fn release(input: &Value) -> Result<Value, Box<dyn Error>> {
         .ok_or("workspace lease release requires lease_id")?;
     let path = lease_path();
     let _lock = crate::store::atomic_file::lock(&path)?;
-    let mut leases = load_leases(&path);
-    let before = leases.len();
-    leases.retain(|lease| lease.lease_id != lease_id);
-    let released = leases.len() != before;
+    let mut leases = load_leases(&path)?;
+    let mut released = false;
+    let mut pending_runtime_drain = false;
+    leases.retain_mut(|lease| {
+        if lease.lease_id != lease_id {
+            return true;
+        }
+        released = true;
+        if lease.runtime_managed && runtime_owner_is_live(lease).unwrap_or(true) {
+            // Reuse the existing expiry field; no new grant or renewable
+            // authority is created. validate_active rejects this tombstone.
+            lease.expires_at_unix = 0;
+            pending_runtime_drain = true;
+            return true;
+        }
+        false
+    });
     persist_leases(&path, &leases)?;
     Ok(json!({
         "ok": true,
         "released": released,
         "lease_id": lease_id,
+        "pending_runtime_drain": pending_runtime_drain,
     }))
 }
 
@@ -304,18 +346,31 @@ pub(crate) fn list(input: &Value) -> Result<Value, Box<dyn Error>> {
                 .unwrap_or_else(|_| value.to_string())
         });
     let now = unix_now();
-    let leases = load_leases(&lease_path())
+    let leases = load_leases(&lease_path())?
         .into_iter()
-        .filter(|lease| lease_is_active(lease, now))
+        .filter(|lease| lease_blocks_writer(lease, now))
         .filter(|lease| {
             workspace_filter
                 .as_ref()
                 .is_none_or(|workspace| lease.workspace_root == *workspace)
         })
         .collect::<Vec<_>>();
+    let mut execution_authorized_lease_ids = Vec::new();
+    let mut release_pending_lease_ids = Vec::new();
+    for lease in &leases {
+        // Probe once per listed lease: an owner exiting between two passes
+        // must not put the same identity in both observation categories.
+        if lease_is_active(lease, now).unwrap_or(false) {
+            execution_authorized_lease_ids.push(lease.lease_id.as_str());
+        } else {
+            release_pending_lease_ids.push(lease.lease_id.as_str());
+        }
+    }
     Ok(json!({
         "ok": true,
         "leases": leases,
+        "execution_authorized_lease_ids": execution_authorized_lease_ids,
+        "release_pending_lease_ids": release_pending_lease_ids,
     }))
 }
 
@@ -326,11 +381,11 @@ pub(crate) fn validate_active(
 ) -> Result<WorkspaceLease, Box<dyn Error>> {
     let now = unix_now();
     let workspace = display_path(&workspace_root.canonicalize()?);
-    let lease = load_leases(&lease_path())
+    let lease = load_leases(&lease_path())?
         .into_iter()
         .find(|lease| lease.lease_id == lease_id.trim())
         .ok_or_else(|| format!("workspace lease was not found: {lease_id}"))?;
-    if !lease_is_active(&lease, now) {
+    if !lease_is_active(&lease, now)? {
         return Err(format!("workspace lease has expired: {lease_id}").into());
     }
     if lease.workspace_root != workspace {
@@ -367,11 +422,12 @@ fn lease_path() -> PathBuf {
         .join("workspace-leases.json")
 }
 
-fn load_leases(path: &Path) -> Vec<WorkspaceLease> {
-    fs::read(path)
-        .ok()
-        .and_then(|content| serde_json::from_slice(&content).ok())
-        .unwrap_or_default()
+fn load_leases(path: &Path) -> Result<Vec<WorkspaceLease>, Box<dyn Error>> {
+    match fs::read(path) {
+        Ok(content) => Ok(serde_json::from_slice(&content)?),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+        Err(error) => Err(error.into()),
+    }
 }
 
 fn persist_leases(path: &Path, leases: &[WorkspaceLease]) -> Result<(), Box<dyn Error>> {
@@ -395,6 +451,253 @@ fn unix_now() -> u64 {
 mod tests {
     use super::{acquire, list, release};
     use serde_json::json;
+
+    #[test]
+    fn expired_runtime_lease_keeps_new_and_existing_owners_out_until_drain() {
+        let workspace =
+            std::env::temp_dir().join(format!("expired-runtime-lease-{}", rand::random::<u64>()));
+        std::fs::create_dir_all(&workspace).unwrap();
+        let guard = super::RuntimeLeaseGuard::acquire(&workspace, "expired/run", 60).unwrap();
+        let expired_at = super::unix_now().saturating_sub(1);
+        assert!(
+            expired_at > 0,
+            "exercise expiry separately from explicit revocation"
+        );
+        {
+            let path = super::lease_path();
+            let _lock = crate::store::atomic_file::lock(&path).unwrap();
+            let mut leases = super::load_leases(&path).unwrap();
+            let lease = leases
+                .iter_mut()
+                .find(|lease| lease.lease_id == guard.lease_id())
+                .unwrap();
+            lease.expires_at_unix = expired_at;
+            super::persist_leases(&path, &leases).unwrap();
+        }
+        assert!(super::runtime_owner_is_live(&guard.lease).unwrap());
+        assert!(super::validate_active(guard.lease_id(), &workspace, "write").is_err());
+        assert!(super::RuntimeLeaseGuard::acquire(&workspace, "expired/run", 60).is_err());
+        for (owner, session) in [
+            ("himind-runtime", "expired/run"),
+            ("replacement", "new/run"),
+        ] {
+            for mode in ["read", "write"] {
+                assert!(
+                    acquire(&json!({"workspace_root":workspace,"owner_client":owner,
+                    "owner_session":session,"mode":mode}))
+                    .is_err(),
+                    "{owner}/{session}/{mode}"
+                );
+            }
+        }
+        let listed = list(&json!({"workspace_root":workspace})).unwrap();
+        assert_eq!(listed["leases"].as_array().unwrap().len(), 1);
+        assert_eq!(listed["leases"][0]["expires_at_unix"], expired_at);
+        assert_eq!(listed["execution_authorized_lease_ids"], json!([]));
+        assert_eq!(
+            listed["release_pending_lease_ids"],
+            json!([guard.lease_id()])
+        );
+        drop(guard);
+        let replacement = acquire(&json!({"workspace_root":workspace,
+            "owner_client":"replacement","mode":"write"}))
+        .unwrap();
+        release(&json!({"lease_id":replacement["lease"]["lease_id"]})).unwrap();
+        let _ = std::fs::remove_dir_all(workspace);
+    }
+
+    #[test]
+    fn revoked_runtime_lease_rejects_inherited_borrow_and_detach_without_fallback() {
+        let workspace =
+            std::env::temp_dir().join(format!("revoked-inherited-lease-{}", rand::random::<u64>()));
+        std::fs::create_dir_all(&workspace).unwrap();
+        let guard = super::RuntimeLeaseGuard::acquire(&workspace, "inherited/run", 60).unwrap();
+        let inherited = (
+            guard.lease.lease_id.clone(),
+            guard.lease.workspace_root.clone(),
+        );
+        assert!(super::inherited_call(
+            "engineering.workspace.lease.acquire",
+            &json!({"workspace_root":workspace}),
+            Some(&inherited)
+        )
+        .unwrap()
+        .is_ok());
+        release(&json!({"lease_id":guard.lease_id()})).unwrap();
+        for (capability, input) in [
+            (
+                "engineering.workspace.lease.acquire",
+                json!({"workspace_root":workspace}),
+            ),
+            (
+                "engineering.workspace.lease.release",
+                json!({"lease_id":guard.lease_id()}),
+            ),
+        ] {
+            assert!(super::inherited_call(capability, &input, Some(&inherited))
+                .expect("a revoked inherited lease must not fall through to ordinary lease handling")
+                .is_err(), "{capability}");
+        }
+        let listed = list(&json!({"workspace_root":workspace})).unwrap();
+        assert_eq!(listed["leases"].as_array().unwrap().len(), 1);
+        assert_eq!(listed["leases"][0]["expires_at_unix"], 0);
+        assert_eq!(listed["execution_authorized_lease_ids"], json!([]));
+        assert_eq!(
+            listed["release_pending_lease_ids"],
+            json!([guard.lease_id()])
+        );
+        let lease_id = guard.lease.lease_id.clone();
+        drop(guard);
+        release(&json!({"lease_id":lease_id})).unwrap();
+        let _ = std::fs::remove_dir_all(workspace);
+    }
+
+    #[test]
+    fn repeated_runtime_release_is_idempotent_and_never_recreates_authority() {
+        let workspace = std::env::temp_dir().join(format!(
+            "repeated-runtime-release-{}",
+            rand::random::<u64>()
+        ));
+        std::fs::create_dir_all(&workspace).unwrap();
+        let guard = super::RuntimeLeaseGuard::acquire(&workspace, "repeat/run", 60).unwrap();
+        let input = json!({"lease_id":guard.lease_id()});
+        let first = release(&input).unwrap();
+        let revoked_ledger = std::fs::read(super::lease_path()).unwrap();
+        assert_eq!(first["released"], true);
+        assert_eq!(first["pending_runtime_drain"], true);
+        assert_eq!(release(&input).unwrap(), first);
+        assert_eq!(std::fs::read(super::lease_path()).unwrap(), revoked_ledger);
+        let listed = list(&json!({"workspace_root":workspace})).unwrap();
+        assert_eq!(listed["leases"].as_array().unwrap().len(), 1);
+        assert_eq!(listed["leases"][0]["expires_at_unix"], 0);
+        assert_eq!(listed["execution_authorized_lease_ids"], json!([]));
+        assert!(super::validate_active(guard.lease_id(), &workspace, "write").is_err());
+        drop(guard);
+        assert_eq!(release(&input).unwrap()["pending_runtime_drain"], false);
+        let absent = release(&input).unwrap();
+        assert_eq!(absent["released"], false);
+        assert_eq!(absent["pending_runtime_drain"], false);
+        assert_eq!(release(&input).unwrap(), absent);
+        assert!(
+            list(&json!({"workspace_root":workspace})).unwrap()["leases"]
+                .as_array()
+                .unwrap()
+                .is_empty()
+        );
+        let _ = std::fs::remove_dir_all(workspace);
+    }
+
+    #[test]
+    fn unknown_runtime_lock_io_withholds_authority_but_preserves_the_write_fence() {
+        let workspace =
+            std::env::temp_dir().join(format!("unknown-runtime-lock-{}", rand::random::<u64>()));
+        std::fs::create_dir_all(&workspace).unwrap();
+        let now = super::unix_now();
+        let lease = super::WorkspaceLease {
+            schema_version: "workspace_lease.v1".to_string(),
+            lease_id: format!("lease_unknown_{}", rand::random::<u64>()),
+            workspace_root: super::display_path(&workspace.canonicalize().unwrap()),
+            project_id: String::new(),
+            target_id: String::new(),
+            mode: "write".to_string(),
+            owner_client: "himind-runtime".to_string(),
+            owner_session: "unknown/run".to_string(),
+            created_at_unix: now,
+            heartbeat_at_unix: now,
+            expires_at_unix: now.saturating_add(600),
+            runtime_managed: true,
+        };
+        // Opening a directory for read+write deterministically fails without
+        // changing ACLs, global configuration or another invocation's lock.
+        let lock_path = super::runtime_lock_path(&lease.lease_id);
+        std::fs::create_dir_all(&lock_path).unwrap();
+        {
+            let path = super::lease_path();
+            let _lock = crate::store::atomic_file::lock(&path).unwrap();
+            let mut leases = super::load_leases(&path).unwrap();
+            leases.push(lease.clone());
+            super::persist_leases(&path, &leases).unwrap();
+        }
+        assert!(super::runtime_owner_is_live(&lease).is_err());
+        assert!(super::lease_is_active(&lease, now).is_err());
+        assert!(super::lease_blocks_writer(&lease, now));
+        assert!(super::validate_active(&lease.lease_id, &workspace, "write").is_err());
+        for (owner, session) in [
+            ("himind-runtime", "unknown/run"),
+            ("replacement", "new/run"),
+        ] {
+            assert!(
+                acquire(&json!({"workspace_root":workspace,"owner_client":owner,
+                "owner_session":session,"mode":"write"}))
+                .is_err(),
+                "{owner}/{session}"
+            );
+        }
+        assert!(super::RuntimeLeaseGuard::acquire(&workspace, "unknown/run", 60).is_err());
+        let listed = list(&json!({"workspace_root":workspace})).unwrap();
+        assert_eq!(listed["leases"].as_array().unwrap().len(), 1);
+        assert_eq!(listed["execution_authorized_lease_ids"], json!([]));
+        assert_eq!(listed["release_pending_lease_ids"], json!([lease.lease_id]));
+        let revoked = release(&json!({"lease_id":lease.lease_id})).unwrap();
+        assert_eq!(revoked["pending_runtime_drain"], true);
+        let listed = list(&json!({"workspace_root":workspace})).unwrap();
+        assert_eq!(listed["leases"].as_array().unwrap().len(), 1);
+        assert_eq!(listed["leases"][0]["expires_at_unix"], 0);
+        std::fs::remove_dir(&lock_path).unwrap();
+        let cleared = release(&json!({"lease_id":lease.lease_id})).unwrap();
+        assert_eq!(cleared["released"], true);
+        assert_eq!(cleared["pending_runtime_drain"], false);
+        let replacement = acquire(&json!({"workspace_root":workspace,
+            "owner_client":"replacement","mode":"write"}))
+        .unwrap();
+        release(&json!({"lease_id":replacement["lease"]["lease_id"]})).unwrap();
+        let _ = std::fs::remove_dir_all(workspace);
+    }
+
+    #[test]
+    fn revoked_runtime_lease_keeps_the_write_fence_until_its_owner_drains() {
+        let workspace =
+            std::env::temp_dir().join(format!("revoked-runtime-lease-{}", rand::random::<u64>()));
+        std::fs::create_dir_all(&workspace).unwrap();
+        let guard = super::RuntimeLeaseGuard::acquire(&workspace, "original/run", 60).unwrap();
+        let released = release(&json!({"lease_id":guard.lease_id()})).unwrap();
+        assert_eq!(released["released"], true);
+        assert_eq!(released["pending_runtime_drain"], true);
+        assert!(super::validate_active(guard.lease_id(), &workspace, "write").is_err());
+        let listed = list(&json!({"workspace_root":workspace})).unwrap();
+        assert_eq!(listed["leases"].as_array().unwrap().len(), 1);
+        assert_eq!(listed["execution_authorized_lease_ids"], json!([]));
+        assert_eq!(
+            listed["release_pending_lease_ids"],
+            json!([guard.lease_id()])
+        );
+        assert!(super::RuntimeLeaseGuard::acquire(&workspace, "original/run", 60).is_err());
+        assert!(acquire(
+            &json!({"workspace_root":workspace,"owner_client":"replacement",
+            "mode":"write"})
+        )
+        .is_err());
+        drop(guard);
+        let replacement = acquire(&json!({"workspace_root":workspace,
+            "owner_client":"replacement","mode":"write"}))
+        .unwrap();
+        release(&json!({"lease_id":replacement["lease"]["lease_id"]})).unwrap();
+        let _ = std::fs::remove_dir_all(workspace);
+    }
+
+    #[test]
+    fn existing_corrupt_or_unreadable_lease_records_never_become_an_empty_grant_set() {
+        let root =
+            std::env::temp_dir().join(format!("invalid-lease-ledger-{}", rand::random::<u64>()));
+        std::fs::create_dir_all(&root).unwrap();
+        let path = root.join("leases.json");
+        assert!(super::load_leases(&path).unwrap().is_empty());
+        std::fs::write(&path, b"[{truncated").unwrap();
+        assert!(super::load_leases(&path).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), b"[{truncated");
+        assert!(super::load_leases(&root).is_err());
+        let _ = std::fs::remove_dir_all(root);
+    }
 
     #[test]
     fn runtime_lease_releases_on_return_and_recovers_after_owner_exit() {

@@ -54,6 +54,8 @@ pub(crate) mod mcp_targets;
 pub(crate) mod media_stream;
 pub(crate) mod mission_commands;
 pub(crate) mod mission_dispatch;
+pub(crate) mod mission_host_checks;
+pub(crate) mod mission_native_attempt;
 pub(crate) mod mission_supervisor;
 pub(crate) mod operation_plan;
 mod personal_im;

@@ -43,6 +43,7 @@ pub(crate) fn destructive_request_type(capability_id: &str) -> Option<RequestTyp
         | "workbench.business.exhibit.crew.replace"
         | "workbench.business.exhibit.crew.remove"
         | "workbench.business.project.exhibit.detach" => Some(RequestType::DestructiveAction),
+        "mission.attempt.abandon" => Some(RequestType::DestructiveAction),
         "mcp.server.remove" | "mcp.registration.remove" | "mcp.registration.remove-all" => {
             Some(RequestType::DestructiveAction)
         }
@@ -83,6 +84,7 @@ pub(crate) fn effective_risk_level(capability_id: &str, declared: &str) -> &'sta
                 | "mission.follow_up.add"
                 | "mission.task.cancel-pending"
                 | "mission.task.cancel_pending"
+                | "mission.attempt.takeover"
                 | "mission.budget.extend"
                 | "mission.verification.retry"
                 | "mission.control"
@@ -91,6 +93,14 @@ pub(crate) fn effective_risk_level(capability_id: &str, declared: &str) -> &'sta
         )
     {
         "R3"
+    } else if capability_id == "mission.attempt.history" {
+        // Business state is read-only; starting the retained native host can
+        // still have profile/process side effects and requires local review.
+        match declared.trim().to_ascii_uppercase().as_str() {
+            "R3" => "R3",
+            "R4" => "R4",
+            _ => "R2",
+        }
     } else if capability_id == "extension.plugin.build"
         && declared.trim().eq_ignore_ascii_case("process")
     {
@@ -173,6 +183,18 @@ pub(crate) fn target_description(capability_id: &str, input: &serde_json::Value)
         return mission_budget_extension_target(input)
             .unwrap_or_else(|_| "预算调整信息无效或超出显示限制".to_string());
     }
+    if capability_id == "mission.attempt.abandon" {
+        return mission_attempt_abandon_target(input)
+            .unwrap_or_else(|_| "人工放弃请求无效或超出审批显示限制".to_string());
+    }
+    if capability_id == "mission.attempt.takeover" {
+        return mission_attempt_takeover_target(input)
+            .unwrap_or_else(|_| "接管请求无效或超出审批显示限制".to_string());
+    }
+    if capability_id == "mission.attempt.history" {
+        return mission_attempt_history_target(input)
+            .unwrap_or_else(|_| "历史观察请求无效或超出审批显示限制".to_string());
+    }
     let key = if capability_id.contains("project") {
         "project_id"
     } else if capability_id.contains("exhibit") {
@@ -211,6 +233,43 @@ pub(crate) fn mission_pending_repair_cancellation_target(
     let target = serde_json::to_string_pretty(input).map_err(|error| error.to_string())?;
     if target.len() > super::manager::MAX_APPROVAL_TEXT_BYTES - 2 * 1024 {
         return Err("pending repair cancellation exceeds the approval display limit".to_string());
+    }
+    Ok(target)
+}
+
+pub(crate) fn mission_attempt_abandon_target(input: &serde_json::Value) -> Result<String, String> {
+    let request: crate::mission::MissionAttemptAbandon =
+        serde_json::from_value(input.clone()).map_err(|error| error.to_string())?;
+    request.validate().map_err(|error| error.to_string())?;
+    let target = serde_json::to_string_pretty(input).map_err(|error| error.to_string())?;
+    if target.len() > super::manager::MAX_APPROVAL_TEXT_BYTES - 2 * 1024 {
+        return Err("native abandonment exceeds the approval display limit".into());
+    }
+    Ok(target)
+}
+
+pub(crate) fn mission_attempt_takeover_target(input: &serde_json::Value) -> Result<String, String> {
+    let request: crate::mission::MissionAttemptTakeoverInput =
+        serde_json::from_value(input.clone()).map_err(|error| error.to_string())?;
+    request.validate().map_err(|error| error.to_string())?;
+    // Keep every reviewed identity and the reason visible. The Gateway calls
+    // this fallible validator before approval and retains this exact target.
+    let target = serde_json::to_string_pretty(input).map_err(|error| error.to_string())?;
+    if target.len() > super::manager::MAX_APPROVAL_TEXT_BYTES - 2 * 1024 {
+        return Err("attempt takeover exceeds the approval display limit".to_string());
+    }
+    Ok(target)
+}
+
+pub(crate) fn mission_attempt_history_target(input: &serde_json::Value) -> Result<String, String> {
+    let request: crate::mission::MissionAttemptHistoryRequest =
+        serde_json::from_value(input.clone()).map_err(|error| error.to_string())?;
+    request.validate().map_err(|error| error.to_string())?;
+    // Every identity is part of the approved observation. Caller-supplied
+    // paths, host/session bindings and authority claims never enter this gate.
+    let target = serde_json::to_string_pretty(input).map_err(|error| error.to_string())?;
+    if target.len() > super::manager::MAX_APPROVAL_TEXT_BYTES - 2 * 1024 {
+        return Err("attempt history exceeds the approval display limit".to_string());
     }
     Ok(target)
 }
@@ -288,7 +347,9 @@ fn mission_follow_up_target_with_root(
     let payload = serde_json::to_vec(input).map_err(|error| error.to_string())?;
     let digest = args_digest(input).map_err(|error| error.to_string())?;
     let binding = "store inherits the complete repair_of execution binding; no caller override";
-    let scope_policy = if request.read_scope_extension.is_some() {
+    let scope_policy = if request.scheduled_continuation.is_some() {
+        "Explicit new human-scheduled implementation continuation: same plan/occurrence/prepared candidate and current manual pause; terminal failed prior implementation, drained dispatch/claims/leases, unchanged initial snapshot; exactly one child with identical title/objective/dependencies/paths/checks/criteria and inherited execution. Preserve unknown prior delivery; never replay or reclassify it. authorized_by must refer to existing explicit user permission and is not proof by itself."
+    } else if request.read_scope_extension.is_some() {
         "Explicit user read-only extension, bound to this R3 request: paths must exactly equal new reads outside parent scope; waiting with no running/awaiting_verification work; no write, execution, original-check, workspace or confirmation expansion"
     } else {
         "store rejects wider parent read/write paths and missing original required_checks"
@@ -737,6 +798,201 @@ mod tests {
         .unwrap();
         assert!(target.contains("mission_test"));
         assert!(target.contains("1000"));
+    }
+
+    #[test]
+    fn mission_attempt_history_requires_r2_and_full_exact_target() {
+        for declared in ["R1", "read_only", "local_write", "R2"] {
+            assert_eq!(
+                effective_risk_level("mission.attempt.history", declared),
+                "R2"
+            );
+        }
+        assert_eq!(effective_risk_level("mission.attempt.history", "R3"), "R3");
+        assert_eq!(effective_risk_level("mission.attempt.history", "R4"), "R4");
+        let input = serde_json::json!({"schema_version":"mission.attempt.history.v1",
+            "mission_id":"mission_test","expected_plan_revision":1,
+            "expected_plan_sha256":"a".repeat(64),"task_id":"fix","run_id":"original-run",
+            "step_id":"fix","attempt":1,"expected_proposal_binding_sha256":"b".repeat(64)});
+        let target = mission_attempt_history_target(&input).unwrap();
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&target).unwrap(),
+            input
+        );
+        assert_eq!(
+            target_description("mission.attempt.history", &input),
+            target
+        );
+        assert!(target.len() <= super::super::manager::MAX_APPROVAL_TEXT_BYTES - 2 * 1024);
+        for (field, value) in [
+            ("mission_id", serde_json::json!("mission_other")),
+            ("expected_plan_revision", serde_json::json!(2)),
+            ("expected_plan_sha256", serde_json::json!("c".repeat(64))),
+            ("task_id", serde_json::json!("other-task")),
+            ("run_id", serde_json::json!("other-run")),
+            ("step_id", serde_json::json!("other-step")),
+            ("attempt", serde_json::json!(2)),
+            (
+                "expected_proposal_binding_sha256",
+                serde_json::json!("d".repeat(64)),
+            ),
+        ] {
+            let mut changed = input.clone();
+            changed[field] = value;
+            assert_ne!(
+                args_digest(&input).unwrap(),
+                args_digest(&changed).unwrap(),
+                "{field}"
+            );
+            assert_ne!(
+                target,
+                mission_attempt_history_target(&changed).unwrap(),
+                "{field}"
+            );
+        }
+    }
+
+    #[test]
+    fn mission_attempt_history_target_rejects_forged_host_and_execution_authority() {
+        let input = serde_json::json!({"schema_version":"mission.attempt.history.v1",
+            "mission_id":"mission_test","expected_plan_revision":1,
+            "expected_plan_sha256":"a".repeat(64),"task_id":"fix","run_id":"original-run",
+            "step_id":"fix","attempt":1,"expected_proposal_binding_sha256":"b".repeat(64)});
+        for field in [
+            "workspace_root",
+            "descriptor_path",
+            "host_descriptor_sha256",
+            "native_session_id",
+            "native_input_id",
+            "accepted_turn_id",
+            "host_verified",
+            "stopped",
+            "confirmed_by",
+            "authorized",
+            "approved_paths",
+            "execution",
+            "deadline",
+            "automatic_retry_allowed",
+        ] {
+            let mut invalid = input.clone();
+            invalid[field] = serde_json::json!(true);
+            assert!(mission_attempt_history_target(&invalid).is_err(), "{field}");
+        }
+        for (field, value) in [
+            (
+                "schema_version",
+                serde_json::json!("mission.attempt.history.v2"),
+            ),
+            ("expected_plan_revision", serde_json::json!(0)),
+            ("expected_plan_revision", serde_json::json!(1.5)),
+            ("attempt", serde_json::json!(0)),
+            ("attempt", serde_json::json!(4_294_967_296u64)),
+            ("run_id", serde_json::json!("../other")),
+            ("mission_id", serde_json::json!(" ")),
+            ("step_id", serde_json::json!("fix\nother")),
+            ("expected_proposal_binding_sha256", serde_json::json!("bad")),
+        ] {
+            let mut invalid = input.clone();
+            invalid[field] = value;
+            assert!(mission_attempt_history_target(&invalid).is_err(), "{field}");
+        }
+    }
+
+    #[test]
+    fn mission_attempt_takeover_requires_r3_and_full_exact_target() {
+        for declared in ["R1", "read_only", "local_write"] {
+            assert_eq!(
+                effective_risk_level("mission.attempt.takeover", declared),
+                "R3"
+            );
+        }
+        let input = serde_json::json!({"schema_version":"mission.attempt.takeover.v1",
+            "mission_id":"mission_test","request_id":"takeover-1","expected_plan_revision":1,
+            "expected_plan_sha256":"a".repeat(64),"task_id":"fix","run_id":"original-run",
+            "step_id":"fix","attempt":1,"expected_proposal_binding_sha256":"b".repeat(64),
+            "reason":"记录原尝试接管，保留未知送达，不重发或应用文件"});
+        let target = mission_attempt_takeover_target(&input).unwrap();
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&target).unwrap(),
+            input
+        );
+        assert_eq!(
+            target_description("mission.attempt.takeover", &input),
+            target
+        );
+        assert!(target.len() <= super::super::manager::MAX_APPROVAL_TEXT_BYTES - 2 * 1024);
+        for (field, value) in [
+            ("mission_id", serde_json::json!("mission_other")),
+            ("request_id", serde_json::json!("takeover-2")),
+            ("expected_plan_revision", serde_json::json!(2)),
+            ("expected_plan_sha256", serde_json::json!("c".repeat(64))),
+            ("task_id", serde_json::json!("other-task")),
+            ("run_id", serde_json::json!("other-run")),
+            ("step_id", serde_json::json!("other-step")),
+            ("attempt", serde_json::json!(2)),
+            (
+                "expected_proposal_binding_sha256",
+                serde_json::json!("d".repeat(64)),
+            ),
+            ("reason", serde_json::json!("A different reviewed decision")),
+        ] {
+            let mut changed = input.clone();
+            changed[field] = value;
+            assert_ne!(
+                args_digest(&input).unwrap(),
+                args_digest(&changed).unwrap(),
+                "{field}"
+            );
+            assert_ne!(
+                target,
+                mission_attempt_takeover_target(&changed).unwrap(),
+                "{field}"
+            );
+        }
+    }
+
+    #[test]
+    fn mission_attempt_takeover_target_rejects_forged_authority_and_invalid_identity() {
+        let input = serde_json::json!({"schema_version":"mission.attempt.takeover.v1",
+            "mission_id":"mission_test","request_id":"takeover-1","expected_plan_revision":1,
+            "expected_plan_sha256":"a".repeat(64),"task_id":"fix","run_id":"original-run",
+            "step_id":"fix","attempt":1,"expected_proposal_binding_sha256":"b".repeat(64),
+            "reason":"Acknowledge one original attempt"});
+        for field in [
+            "host_verified",
+            "stopped",
+            "confirmed_by",
+            "approved_paths",
+            "execution",
+            "deadline",
+        ] {
+            let mut invalid = input.clone();
+            invalid[field] = serde_json::json!(true);
+            assert!(
+                mission_attempt_takeover_target(&invalid).is_err(),
+                "{field}"
+            );
+        }
+        for (field, value) in [
+            (
+                "schema_version",
+                serde_json::json!("mission.attempt.takeover.v2"),
+            ),
+            ("expected_plan_revision", serde_json::json!(0)),
+            ("attempt", serde_json::json!(0)),
+            ("attempt", serde_json::json!(4_294_967_296u64)),
+            ("run_id", serde_json::json!("../other")),
+            ("expected_proposal_binding_sha256", serde_json::json!("bad")),
+            ("reason", serde_json::json!("a\nb")),
+            ("reason", serde_json::json!(" ")),
+        ] {
+            let mut invalid = input.clone();
+            invalid[field] = value;
+            assert!(
+                mission_attempt_takeover_target(&invalid).is_err(),
+                "{field}"
+            );
+        }
     }
 
     #[test]

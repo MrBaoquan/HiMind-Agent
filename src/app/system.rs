@@ -1400,7 +1400,7 @@ fn wait_for_workspace_build(job_id: &str, timeout_seconds: u64) -> Result<Value,
 }
 
 #[cfg(windows)]
-fn command_path(path: &Path) -> PathBuf {
+pub(crate) fn command_path(path: &Path) -> PathBuf {
     let value = path.to_string_lossy();
     if let Some(stripped) = value.strip_prefix(r"\\?\UNC\") {
         return PathBuf::from(format!(r"\\{stripped}"));
@@ -1412,7 +1412,7 @@ fn command_path(path: &Path) -> PathBuf {
 }
 
 #[cfg(not(windows))]
-fn command_path(path: &Path) -> PathBuf {
+pub(crate) fn command_path(path: &Path) -> PathBuf {
     path.to_path_buf()
 }
 

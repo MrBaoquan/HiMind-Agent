@@ -5,7 +5,7 @@ use std::io::{self, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::process::Command;
 use std::sync::atomic::{AtomicU8, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -16,12 +16,56 @@ const PENDING: u8 = 0;
 const ACTIVE: u8 = 1;
 const REVOKED: u8 = 2;
 
+/// Close admission immediately, then drain any file operation that had
+/// already acquired a permit. The permit also covers its durable result.
+struct FileAuthority {
+    phase: AtomicU8,
+    in_flight: Mutex<()>,
+}
+
+impl FileAuthority {
+    fn pending() -> Self {
+        Self {
+            phase: AtomicU8::new(PENDING),
+            in_flight: Mutex::new(()),
+        }
+    }
+
+    fn phase(&self) -> u8 {
+        self.phase.load(Ordering::Acquire)
+    }
+
+    fn activate(&self) {
+        let _ = self
+            .phase
+            .compare_exchange(PENDING, ACTIVE, Ordering::AcqRel, Ordering::Acquire);
+    }
+
+    fn permit(&self) -> Option<MutexGuard<'_, ()>> {
+        if self.phase() != ACTIVE {
+            return None;
+        }
+        let guard = self.in_flight.lock().ok()?;
+        (self.phase() == ACTIVE).then_some(guard)
+    }
+
+    fn revoke(&self) {
+        self.phase.store(REVOKED, Ordering::Release);
+        // Even a poisoned mutex must be acquired before returning. Poison
+        // leaves the phase revoked and the worker cannot admit another call.
+        drop(self.in_flight.lock());
+    }
+}
+
 pub(super) struct Bridge {
     endpoint: String,
     token: String,
     tools: &'static [&'static str],
-    state: Arc<AtomicU8>,
+    state: Arc<FileAuthority>,
     worker: Option<JoinHandle<()>>,
+    // Only the bridge owner releases the lease. A revoked worker may exit
+    // before the native process is reaped.
+    _lease: Option<crate::workspace_lease::RuntimeLeaseGuard>,
 }
 
 impl Bridge {
@@ -49,12 +93,13 @@ impl Bridge {
         } else {
             &[READ][..]
         };
-        let state = Arc::new(AtomicU8::new(PENDING));
+        let lease = scope.take_runtime_lease();
+        let state = Arc::new(FileAuthority::pending());
         let status = state.clone();
         let worker = thread::Builder::new()
             .spawn(move || {
                 let mut calls = 0;
-                while status.load(Ordering::Acquire) != REVOKED {
+                while status.phase() != REVOKED {
                     match listener.accept() {
                         Ok((mut stream, peer)) if peer.ip().is_loopback() => {
                             let _ = respond(
@@ -81,6 +126,7 @@ impl Bridge {
             tools,
             state,
             worker: Some(worker),
+            _lease: lease,
         })
     }
 
@@ -101,12 +147,20 @@ impl Bridge {
         self.tools
     }
     pub(super) fn activate(&self) {
-        let _ = self
-            .state
-            .compare_exchange(PENDING, ACTIVE, Ordering::AcqRel, Ordering::Acquire);
+        self.state.activate();
     }
     pub(super) fn revoke(&self) {
-        self.state.store(REVOKED, Ordering::Release);
+        self.state.revoke();
+    }
+
+    pub(super) fn revoke_on_drop(&self) -> impl Drop + '_ {
+        struct Revoke<'a>(&'a Bridge);
+        impl Drop for Revoke<'_> {
+            fn drop(&mut self) {
+                self.0.revoke();
+            }
+        }
+        Revoke(self)
     }
 }
 
@@ -122,7 +176,7 @@ impl Drop for Bridge {
 fn respond(
     stream: &mut TcpStream,
     expected: &str,
-    state: &AtomicU8,
+    state: &FileAuthority,
     scope: &mut Scope,
     calls: &mut u32,
     record: &impl Fn(&str, &str, Value) -> Result<(), String>,
@@ -132,7 +186,7 @@ fn respond(
     let Some(body) = read_request(stream, expected)? else {
         return reply(stream, "403 Forbidden", None);
     };
-    if state.load(Ordering::Acquire) == REVOKED {
+    if state.phase() == REVOKED {
         return reply(stream, "403 Forbidden", None);
     }
     let request: Value = match serde_json::from_slice(&body) {
@@ -184,10 +238,10 @@ fn respond(
             // The wire reader must first durably confirm delivery. A fast
             // tool call can reach this listener before its stdout event.
             let deadline = Instant::now() + Duration::from_secs(2);
-            while state.load(Ordering::Acquire) == PENDING && Instant::now() < deadline {
+            while state.phase() == PENDING && Instant::now() < deadline {
                 thread::sleep(Duration::from_millis(10));
             }
-            if state.load(Ordering::Acquire) != ACTIVE || *calls >= 32 {
+            if state.phase() != ACTIVE || *calls >= 32 {
                 tool_error("CLAUDE_FILE_TOOLS_UNAVAILABLE")
             } else {
                 *calls += 1;
@@ -218,7 +272,7 @@ fn respond(
 
 fn perform(
     scope: &mut Scope,
-    state: &AtomicU8,
+    state: &FileAuthority,
     params: &Value,
     activity: &str,
     record: &impl Fn(&str, &str, Value) -> Result<(), String>,
@@ -238,10 +292,13 @@ fn perform(
     };
     let mut payload =
         json!({"activity_id":activity,"label":format!("{label} · {path}"),"path":path});
+    let Some(_permit) = state.permit() else {
+        return tool_error("CLAUDE_FILE_TOOLS_UNAVAILABLE");
+    };
     if record("tool.started", activity, payload.clone()).is_err() {
         return tool_error("CLAUDE_LEDGER_UNAVAILABLE");
     }
-    let result = if state.load(Ordering::Acquire) != ACTIVE {
+    let result = if state.phase() != ACTIVE {
         Err("CLAUDE_FILE_TOOLS_UNAVAILABLE")
     } else if tool == "read_file" {
         scope
@@ -380,6 +437,68 @@ mod tests {
     use std::cell::RefCell;
 
     #[test]
+    fn revocation_denies_new_calls_and_drains_an_in_flight_call() {
+        use std::sync::mpsc::{self, TryRecvError};
+
+        let state = FileAuthority::pending();
+        assert!(state.permit().is_none());
+        state.activate();
+        let in_flight = state.permit().expect("active operation");
+        let (done, revoked) = mpsc::channel();
+
+        thread::scope(|scope| {
+            scope.spawn(|| {
+                state.revoke();
+                done.send(()).unwrap();
+            });
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while state.phase() != REVOKED && Instant::now() < deadline {
+                thread::sleep(Duration::from_millis(2));
+            }
+            // Release the permit before asserting so a failure cannot hang
+            // the scoped worker. Record observations while it is still held.
+            let closed = state.phase() == REVOKED;
+            let drained_early = revoked.try_recv() != Err(TryRecvError::Empty);
+            let denied = closed && state.permit().is_none();
+            drop(in_flight);
+            assert!(closed && denied && !drained_early);
+            revoked.recv_timeout(Duration::from_secs(3)).unwrap();
+        });
+
+        state.activate();
+        assert!(state.permit().is_none());
+    }
+
+    #[test]
+    fn revoked_listener_cannot_release_the_owner_write_lease() {
+        use crate::workspace_lease::RuntimeLeaseGuard;
+
+        let root = std::env::temp_dir().join(format!("himind-mcp-lease-{}", rand::random::<u64>()));
+        std::fs::create_dir_all(&root).unwrap();
+        let path = root.join("file.txt");
+        std::fs::write(&path, "fixture\n").unwrap();
+        let scope = Scope::open(
+            &root,
+            &Grant {
+                files: vec![path],
+                writable: true,
+            },
+            "first-turn",
+        )
+        .unwrap();
+        let mut bridge = Bridge::start(scope, |_, _, _| Ok(())).unwrap();
+        bridge.revoke();
+        bridge.worker.take().unwrap().join().unwrap();
+        assert!(RuntimeLeaseGuard::acquire(&root, "new-owner", 60).is_err());
+
+        drop(bridge);
+        let replacement = RuntimeLeaseGuard::acquire(&root, "new-owner", 60).unwrap();
+        drop(replacement);
+        std::fs::remove_file(root.join("file.txt")).unwrap();
+        std::fs::remove_dir(root).unwrap();
+    }
+
+    #[test]
     fn durable_tool_results_only_contain_evidence_after_a_verified_write() {
         let root =
             std::env::temp_dir().join(format!("himind-mcp-review-{}", rand::random::<u64>()));
@@ -395,7 +514,8 @@ mod tests {
             "review",
         )
         .unwrap();
-        let state = AtomicU8::new(ACTIVE);
+        let state = FileAuthority::pending();
+        state.activate();
         let events = RefCell::new(Vec::<Value>::new());
         let record = |kind: &str, activity: &str, payload: Value| {
             events

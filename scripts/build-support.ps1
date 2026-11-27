@@ -3,6 +3,7 @@
 # source worktrees and installed Agent homes are never cleanup targets.
 Set-StrictMode -Version 3.0
 . (Join-Path $PSScriptRoot 'verification-plan.ps1')
+. (Join-Path $PSScriptRoot 'build-python.ps1')
 
 function Get-BuildHash {
     param([Parameter(Mandatory)][AllowNull()][object]$Value)
@@ -138,7 +139,7 @@ function Get-BuildRoot {
 }
 
 function Get-BuildMachineReport {
-    param([Parameter(Mandatory)][string]$Repository, [Parameter(Mandatory)][string]$BuildRoot)
+    param([Parameter(Mandatory)][string]$Repository, [Parameter(Mandatory)][string]$BuildRoot, [switch]$RequirePython)
     $issues = [Collections.Generic.List[string]]::new()
     if (-not $IsWindows) { $issues.Add('The Agent build pipeline currently supports Windows hosts only.') }
     if ($PSVersionTable.PSVersion -lt [version]'7.0') { $issues.Add('Install PowerShell 7 or newer (pwsh).') }
@@ -225,8 +226,14 @@ function Get-BuildMachineReport {
         }
     }
 
+    $python = $null
+    if ($RequirePython) {
+        try { $python = Resolve-BuildPython -Repository $Repository }
+        catch { $issues.Add($_.Exception.Message) }
+    }
     return [pscustomobject]@{
         ready = ($issues.Count -eq 0)
+        python = $python
         host = [ordered]@{ os = [Environment]::OSVersion.VersionString; architecture = [Runtime.InteropServices.RuntimeInformation]::OSArchitecture.ToString(); powershell = $PSVersionTable.PSVersion.ToString() }
         repository = [IO.Path]::GetFullPath($Repository)
         build_root = $absoluteRoot
@@ -240,8 +247,8 @@ function Get-BuildMachineReport {
 }
 
 function Assert-BuildMachineReady {
-    param([Parameter(Mandatory)][string]$Repository, [Parameter(Mandatory)][string]$BuildRoot)
-    $report = Get-BuildMachineReport $Repository $BuildRoot
+    param([Parameter(Mandatory)][string]$Repository, [Parameter(Mandatory)][string]$BuildRoot, [switch]$RequirePython)
+    $report = Get-BuildMachineReport $Repository $BuildRoot -RequirePython:$RequirePython
     if (-not $report.ready) { throw "Build machine is not ready:`n - $($report.issues -join "`n - ")`nRun scripts/check-build-machine.ps1 after installing/configuring the missing prerequisites." }
     return $report
 }
@@ -377,6 +384,7 @@ function Exit-BuildEnvironment {
 }
 
 function Get-BuildTools {
+    param([System.Collections.IDictionary]$Python)
     $rust = @(& rustc -vV) -join "`n"
     if ($LASTEXITCODE) { throw 'rustc identity failed' }
     $cargo = @(& cargo -V) -join "`n"
@@ -406,7 +414,7 @@ function Get-BuildTools {
     $linker = Get-Command link.exe -ErrorAction SilentlyContinue
     $linkerIdentity = if ($linker) { Get-BuildFileHash $linker.Source } else { 'RUSTC_AUTO_DISCOVERY' }
     foreach ($config in @('config','config.toml')) { $environment["cargo-home-$config"] = Get-BuildFileHash (Join-Path $env:CARGO_HOME $config) }
-    return [ordered]@{ rustc = $rust; cargo = $cargo; node = $node; npm = $npm; os = [Environment]::OSVersion.VersionString; arch = [Runtime.InteropServices.RuntimeInformation]::OSArchitecture.ToString(); linker = $linkerIdentity; environment = $environment }
+    return [ordered]@{ rustc = $rust; cargo = $cargo; node = $node; npm = $npm; python = $Python; os = [Environment]::OSVersion.VersionString; arch = [Runtime.InteropServices.RuntimeInformation]::OSArchitecture.ToString(); linker = $linkerIdentity; environment = $environment }
 }
 
 function Invoke-BuildCommand {

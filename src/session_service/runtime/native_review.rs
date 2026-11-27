@@ -120,6 +120,7 @@ pub(super) fn valid_result(value: &Value, provider: &str, outcome: &str) -> bool
                 && match provider {
                     crate::runtime::PROVIDER_CODEX => origin == "codex" && cwd.is_some(),
                     crate::runtime::PROVIDER_BUILTIN => origin == "dsh" && exit_code.is_none(),
+                    "personal.claude" => origin == "claude" && cwd.is_none() && exit_code.is_none(),
                     _ => false,
                 }
                 && cwd
@@ -156,6 +157,35 @@ pub(super) fn valid_result(value: &Value, provider: &str, outcome: &str) -> bool
                 })
         }
     }
+}
+
+pub(super) fn claude_command(command: &str, content: &Value, outcome: &str) -> Option<Value> {
+    let mut truncated = false;
+    let output = if let Some(text) = content.as_str() {
+        text.to_string()
+    } else if let Some(blocks) = content.as_array() {
+        truncated = blocks.iter().any(|v| v["type"] != "text");
+        blocks
+            .iter()
+            .filter(|v| v["type"] == "text")
+            .filter_map(|v| v["text"].as_str())
+            .collect::<Vec<_>>()
+            .join("\n")
+    } else {
+        return None;
+    };
+    let value = serde_json::to_value(ResultReview::CommandResult {
+        version: 1,
+        origin: "claude".into(),
+        cwd: None,
+        command: display_text(command, COMMAND_BYTES, &mut truncated),
+        output: display_text(&output, DETAIL_BYTES, &mut truncated),
+        // CLI tool_result is not a structured shell exit-code receipt.
+        exit_code: None,
+        truncated,
+    })
+    .ok()?;
+    valid_result(&value, "personal.claude", outcome).then_some(value)
 }
 
 pub(super) fn codex(workspace: &str, raw: &Value, event: &mut SessionRuntimeEvent) {

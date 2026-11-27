@@ -2,12 +2,202 @@ use serde_json::{json, Value};
 use std::error::Error;
 use std::process::{Command, Stdio};
 
-use super::{WorkflowPackage, WorkflowStep, WorkflowStepExecution};
+use super::{WorkflowPackage, WorkflowStep, WorkflowStepAttempt, WorkflowStepExecution};
 use crate::runtime::{codex, copilot, process};
 use crate::Options;
 
+mod mission_codex_authority;
+#[cfg(windows)]
+mod mission_codex_review;
+mod mission_native_authority;
+#[cfg(windows)]
+pub(crate) use mission_codex_authority::ConfirmedCodexImplementation;
+#[cfg(windows)]
+pub(crate) use mission_codex_review::ConfirmedCodexReview;
+
 const RUNTIME_OUTPUT_LIMIT: usize = 64 * 1024;
 const DEFAULT_RUNTIME_TIMEOUT_SECONDS: u64 = 2 * 60 * 60;
+
+/// A host-observed native request without an accepted result. This routes to
+/// the existing LocalRun uncertainty hold; it cannot authorize a replacement.
+#[derive(Debug)]
+pub(super) struct NativeDeliveryUncertain {
+    pub(super) provider: String,
+    pub(super) identity: String,
+    pub(super) failure: crate::runtime::deepseek_harness::WorkflowRuntimeFailure,
+}
+
+impl std::fmt::Display for NativeDeliveryUncertain {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Display::fmt(&self.failure, formatter)
+    }
+}
+
+impl Error for NativeDeliveryUncertain {}
+
+fn acp_workflow_failure(
+    provider: &str,
+    error: Box<dyn Error>,
+    observation: Option<&crate::runtime::acp::workflow_events::Binding>,
+    native_tools: bool,
+) -> Box<dyn Error> {
+    let Some(failure) = error.downcast_ref::<crate::runtime::acp::AcpWorkflowFailure>() else {
+        return error;
+    };
+    let report = crate::runtime::deepseek_harness::WorkflowRuntimeFailure {
+        message: failure.message.clone(),
+        report: None,
+        usage: failure.usage.clone(),
+        provenance: Some(json!({"provider":provider,"session_id":failure.session_id,
+            "native_events":failure.native_events,"prompt_dispatched":failure.prompt_dispatched,
+            "installation":failure.installation,
+            "native_stop_proven":false,"automatic_retry_allowed":false})),
+    };
+    if failure.prompt_dispatched && native_tools {
+        if let Some(observation) = observation.filter(|binding| binding.provider == provider) {
+            return Box::new(NativeDeliveryUncertain {
+                provider: provider.into(),
+                identity: observation.identity.clone(),
+                failure: report,
+            });
+        }
+    }
+    Box::new(report)
+}
+
+/// Pure ACP declaration check used by the existing native-event/uncertainty
+/// guards. It must not probe or broaden those guards to another transport.
+pub(super) fn declared_acp_provider<'a>(
+    package: &'a WorkflowPackage,
+    step: &'a WorkflowStep,
+) -> Option<&'a str> {
+    let runtime = step.runtime.as_ref()?;
+    let provider = resolve_role(package, step)
+        .map(|role| role.runtime_provider.trim())
+        .filter(|value| !value.is_empty())
+        .unwrap_or(runtime.provider.trim());
+    crate::runtime::acp::is_provider(provider).then_some(provider)
+}
+
+/// The same role-over-step precedence used by execution. Resolve auto only for
+/// prelaunch provenance; execution still validates availability and authority.
+pub(super) fn declared_executor_provider(
+    package: &WorkflowPackage,
+    step: &WorkflowStep,
+) -> Option<String> {
+    let runtime = step.runtime.as_ref()?;
+    let provider = resolve_role(package, step)
+        .map(|role| role.runtime_provider.trim())
+        .filter(|value| !value.is_empty())
+        .unwrap_or(runtime.provider.trim());
+    let tool_policy = resolve_role(package, step)
+        .map(|role| role.tool_policy.trim())
+        .filter(|value| !value.is_empty())
+        .unwrap_or(runtime.tool_policy.trim());
+    let provider = if provider == "auto" {
+        resolve_provider(provider, tool_policy).ok()?
+    } else {
+        provider.to_owned()
+    };
+    (crate::runtime::acp::is_provider(&provider) || provider == "personal.codex")
+        .then_some(provider)
+}
+
+/// Only the host-held active reservation can name a durable ACP attempt.
+/// Unbound legacy callers retain their previous, non-journalled execution.
+fn acp_observation_binding(
+    provider: &str,
+    package: &WorkflowPackage,
+    step: &WorkflowStep,
+    input: &Value,
+    attempt: Option<&WorkflowStepAttempt<'_>>,
+) -> Result<Option<crate::runtime::acp::workflow_events::Binding>, Box<dyn Error>> {
+    if !matches!(
+        provider,
+        "acp.opencode" | "acp.claude" | "acp.deepseek-harness"
+    ) {
+        return Ok(None);
+    }
+    let Some(attempt) = attempt else {
+        return Ok(None);
+    };
+    if declared_acp_provider(package, step) != Some(provider) {
+        return Err("ACP_NATIVE_EVENTS_PROVIDER_MISMATCH".into());
+    }
+    let ledger = attempt.original_ledger();
+    let run = attempt.require_active(ledger, package, step, input)?;
+    let row = run
+        .steps
+        .iter()
+        .find(|row| row.step_id == step.id)
+        .ok_or("ACP_NATIVE_EVENTS_STEP_MISSING")?;
+    if row.runtime_provider != provider {
+        return Err("ACP_NATIVE_EVENTS_PROVIDER_MISMATCH".into());
+    }
+    if package.id.starts_with("com.himind.mission.") {
+        let mission_id = input
+            .get("mission_id")
+            .and_then(Value::as_str)
+            .ok_or("native Mission event binding is missing its Mission identity")?;
+        let store = crate::mission::MissionStore::open_default()?;
+        let mission = store.get(mission_id)?;
+        if mission.workspace.execution_mode == "native_tools" {
+            let task_id = input
+                .get("task_id")
+                .and_then(Value::as_str)
+                .ok_or("native Mission event binding is missing its task identity")?;
+            let task = mission
+                .tasks
+                .iter()
+                .find(|task| task.spec.id == task_id)
+                .ok_or("native Mission event task is absent from its plan")?;
+            let runtime = step
+                .runtime
+                .as_ref()
+                .ok_or("native Mission runtime is missing")?;
+            let model = resolve_role(package, step)
+                .map(|role| role.model.trim())
+                .filter(|model| !model.is_empty())
+                .unwrap_or(runtime.model.trim());
+            mission_native_authority::check_task(
+                package,
+                step,
+                input,
+                &mission,
+                task,
+                provider,
+                Some(model),
+                mission
+                    .assignment
+                    .as_ref()
+                    .map(|assignment| assignment.roles.as_slice())
+                    .unwrap_or_default(),
+            )?;
+            mission_native_authority::require_original_localrun(
+                crate::mission::native_runtime::Provider::from_id(provider)
+                    .ok_or("native Mission executor is unsupported")?,
+                ledger,
+                &run,
+                package,
+                step,
+                mission_id,
+                task_id,
+                &mission.workspace.root,
+            )?;
+        }
+    }
+    Ok(Some(crate::runtime::acp::workflow_events::Binding::new(
+        provider,
+        &run.run_id,
+        &step.id,
+        row.attempt,
+    )?))
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static BEFORE_NATIVE_RESULT_ACCEPT: std::cell::RefCell<Option<Box<dyn FnMut()>>> = const { std::cell::RefCell::new(None) };
+}
 
 pub(crate) fn execute_runtime_step(
     package: &WorkflowPackage,
@@ -27,6 +217,29 @@ pub(crate) fn execute_runtime_step_with_resources(
     is_canceled: &dyn Fn() -> Result<bool, Box<dyn Error>>,
     resources: Option<&crate::mission::CheckRuntimeResources>,
 ) -> Result<WorkflowStepExecution, Box<dyn Error>> {
+    execute_runtime_step_with_mission_lease(
+        package,
+        step,
+        input,
+        options,
+        is_canceled,
+        resources,
+        None,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn execute_runtime_step_with_mission_lease(
+    package: &WorkflowPackage,
+    step: &WorkflowStep,
+    input: &Value,
+    options: Option<&Options>,
+    is_canceled: &dyn Fn() -> Result<bool, Box<dyn Error>>,
+    resources: Option<&crate::mission::CheckRuntimeResources>,
+    mission_lease_id: Option<&str>,
+    step_attempt: Option<&WorkflowStepAttempt<'_>>,
+) -> Result<WorkflowStepExecution, Box<dyn Error>> {
     let runtime = step
         .runtime
         .as_ref()
@@ -38,6 +251,7 @@ pub(crate) fn execute_runtime_step_with_resources(
         .map(|role| role.runtime_provider.trim())
         .filter(|value| !value.is_empty())
         .unwrap_or(runtime.provider.trim());
+    super::validate_runtime_instance(provider_name, runtime.runtime_instance_id.as_deref())?;
     let tool_policy = role
         .map(|role| role.tool_policy.trim())
         .filter(|value| !value.is_empty())
@@ -58,7 +272,43 @@ pub(crate) fn execute_runtime_step_with_resources(
         });
     // auto 的含义是「挑一个能干这活的本机 Runtime」——干不了的就不该成为候选。
     // 传 tool_policy 进去，让 none 约束参与候选筛选，而不是先挑中再报错。
-    let provider = resolve_provider(provider_name, tool_policy)?;
+    // Mission admission precedes both provider auto-discovery and the AI
+    // Service fast path. A generic Workflow call does not carry a host lease.
+    let scheduled = scheduled_candidate_runtime(
+        package,
+        step,
+        input,
+        provider_name,
+        model_alias,
+        tool_policy,
+        mission_lease_id,
+        step_attempt,
+    )?;
+    let provider = if let Some(binding) = &scheduled {
+        binding.provider.id().to_owned()
+    } else if provider_name == "auto" && step_attempt.is_some() {
+        let attempt = step_attempt.unwrap();
+        let ledger = attempt.original_ledger();
+        let run = attempt.require_active(ledger, package, step, input)?;
+        // Auto is an initial selection policy, not authority to replace an
+        // already bound executor after an environment/availability change.
+        match ledger.workflow_executor_binding(&run.run_id, &step.id)? {
+            Some(binding) => binding.instance.provider_id,
+            None => resolve_provider(provider_name, tool_policy)?,
+        }
+    } else {
+        resolve_provider(provider_name, tool_policy)?
+    };
+    if let Some(attempt) = step_attempt {
+        let ledger = attempt.original_ledger();
+        let run = attempt.require_active(ledger, package, step, input)?;
+        if ledger
+            .workflow_executor_binding(&run.run_id, &step.id)?
+            .is_some_and(|binding| binding.instance.provider_id != provider)
+        {
+            return Err("WORKFLOW_EXECUTOR_BINDING_CONFLICT".into());
+        }
+    }
     if provider == super::ai_service::PROVIDER {
         if runtime.provider.trim() != super::ai_service::PROVIDER {
             return Err(
@@ -77,12 +327,18 @@ pub(crate) fn execute_runtime_step_with_resources(
         );
     }
     super::validate_runtime_permission_mode(&provider, &runtime.permission_mode)?;
-    enforce_runtime_network_policy(&provider, runtime.allow_network)?;
+    if !scheduled.as_ref().is_some_and(|binding| {
+        !binding.native_tools
+            && binding.admission == crate::runtime::codex_candidate::Admission::HumanConfirmed
+    }) {
+        enforce_runtime_network_policy(&provider, runtime.allow_network)?;
+    }
     let disable_tools = enforce_runtime_tool_policy(&provider, tool_policy)?;
     enforce_model_namespace(&provider, model_alias)?;
-    let workspace = resolve_workspace(&runtime.workspace_path, input)?;
-    let scheduled =
-        scheduled_candidate_runtime(package, step, input, &workspace, &provider, model_alias)?;
+    let workspace = match &scheduled {
+        Some(binding) => binding.workspace.clone(),
+        None => resolve_workspace(&runtime.workspace_path, input)?,
+    };
     // 声明了 input_artifacts 的步骤不从提示词里带上游输出：数据已经以文件路径
     // 注入 input_artifacts，提示词长度因此与 Artifact 体量无关。
     let mut prompt_input = if runtime.input_artifacts.is_empty() {
@@ -101,8 +357,17 @@ pub(crate) fn execute_runtime_step_with_resources(
         ),
         None => build_runtime_prompt(&package.id, base_prompt, &prompt_input),
     };
-    if scheduled.is_some() {
+    if scheduled
+        .as_ref()
+        .is_some_and(|binding| binding.native_tools)
+    {
+        prompt.push_str("\n本次是使用执行器原生工具的定时开发任务。按已确认的工作区、权限模式和任务目标自行读取项目、开发并运行真实检查；检查失败时只在任务预算和策略内处理。最终 JSON 是真实工作结果报告，不是由宿主代写文件的补丁。独立复核阶段只读审查已有变更与真实检查证据，不得修改交付。完全访问使用当前用户的原生权限，候选目录用于组织交付和运行归属，不是文件系统沙箱；不要把模型自报当作宿主复核、发布或通知成功。");
+    } else if scheduled.as_ref().is_some_and(|binding| {
+        binding.admission == crate::runtime::codex_candidate::Admission::Preauthorized
+    }) {
         prompt.push_str("\n本次是预授权隔离代码候选。只在候选目录内按任务范围读取和编辑文件；不得应用到源目录、运行项目脚本、安装依赖、访问网络、操作Git元数据或写宿主资源目录。required_checks由宿主下一阶段固定执行，本阶段evidence应如实标记pending_host_checks，不因尚未执行宿主检查拒绝已就绪交付。只读复核阶段只引用host_checks并审阅文件。read_paths是业务策略，不是操作系统读取白名单。此约束优先于通用任务和专家方法中的冲突建议。");
+    } else if scheduled.is_some() {
+        prompt.push_str("\n本次定时任务已人工确认，只在已确认的候选工作区按任务范围操作。不得写回源工作区、操作 Git 元数据、安装依赖或访问网络。宿主会独立运行 required_checks，报告尚未执行的检查时标记 pending_host_checks。独立审阅仅查看候选和宿主检查证据。此运行配置不授予外部宿主资源目录写权限。read_paths 是业务策略，不是操作系统读取白名单。此约束优先于通用任务说明。");
     }
     validate_prompt_transport(&provider, &step.id, &prompt)?;
     let mut timeout_seconds = if runtime.timeout_seconds == 0 {
@@ -110,17 +375,8 @@ pub(crate) fn execute_runtime_step_with_resources(
     } else {
         runtime.timeout_seconds
     };
-    if scheduled.is_some() {
-        let id = input
-            .get("mission_id")
-            .and_then(Value::as_str)
-            .ok_or("scheduled candidate identity is missing")?;
-        let binding = crate::scheduler::authorization::for_mission(id)?
-            .ok_or("scheduled candidate binding is missing")?;
-        timeout_seconds = timeout_seconds.min(crate::scheduler::authorization::remaining_seconds(
-            &binding,
-            chrono::Utc::now().timestamp().max(0) as u64,
-        )?);
+    if let Some(binding) = &scheduled {
+        timeout_seconds = timeout_seconds.min(binding.remaining_seconds);
     }
     let run_id = input
         .pointer("/workflow_context/run/run_id")
@@ -130,30 +386,80 @@ pub(crate) fn execute_runtime_step_with_resources(
     let mut acp_facts: Option<Value> = None;
     let mut codex_facts: Option<Value> = None;
     let mut usage = None;
+    // The same host-held authority stays live before spawn, during transport
+    // polling and at result acceptance. This neither reacquires a lease nor
+    // turns the persisted attempt locator into a replacement reservation.
+    let native_is_canceled = || -> Result<bool, Box<dyn Error>> {
+        if is_canceled()? {
+            return Ok(true);
+        }
+        if let Some(binding) = scheduled.as_ref().filter(|binding| binding.native_tools) {
+            recheck_native_runtime_authority(binding, package, step, input, step_attempt)?;
+        }
+        Ok(false)
+    };
+    let transport_is_canceled: &dyn Fn() -> Result<bool, Box<dyn Error>> = if scheduled
+        .as_ref()
+        .is_some_and(|binding| binding.native_tools)
+    {
+        &native_is_canceled
+    } else {
+        is_canceled
+    };
     let output = match provider.as_str() {
         "personal.codex" => {
+            let executor = step_attempt
+                .map(|attempt| attempt.executor_context(package, step, input))
+                .transpose()?;
             // `cli:codex:<id>` 里的 id 原样转给 Codex；没声明就沿用 Codex 自己的默认模型。
             let cli_model = strip_cli_model_prefix(model_alias);
             let output_schema = mission_codex_report_schema(package, input);
-            let outcome = if let Some((source_root, read_only)) = &scheduled {
-                crate::runtime::codex_candidate::execute(
-                    &workspace,
-                    source_root,
-                    &prompt,
-                    cli_model.ok_or("scheduled candidate model is missing")?,
-                    timeout_seconds,
-                    *read_only,
-                    is_canceled,
-                    &format!(
-                        "{run_id}:{}:{}",
-                        step.id,
-                        input
-                            .pointer("/workflow_context/runtime_attempt")
-                            .and_then(Value::as_u64)
-                            .unwrap_or(1)
-                    ),
-                    output_schema.as_ref(),
-                )?
+            let outcome = if let Some(binding) = &scheduled {
+                let attempt = step_attempt
+                    .ok_or("scheduled Codex requires its host WorkflowRunner attempt")?;
+                attempt.require_active(attempt.original_ledger(), package, step, input)?;
+                if binding.native_tools {
+                    execute_codex_outcome_with_resources(
+                        &workspace,
+                        &prompt,
+                        timeout_seconds,
+                        cli_model,
+                        binding.native_access,
+                        transport_is_canceled,
+                        std::time::Duration::from_secs(15),
+                        resources,
+                        Some(&format!(
+                            "{run_id}:{}:{}",
+                            step.id,
+                            input
+                                .pointer("/workflow_context/runtime_attempt")
+                                .and_then(Value::as_u64)
+                                .ok_or("scheduled native Codex attempt identity is missing")?
+                        )),
+                        output_schema.as_ref(),
+                        executor.as_ref(),
+                    )?
+                } else {
+                    crate::runtime::codex_candidate::execute_with_admission(
+                        binding.admission,
+                        &workspace,
+                        &binding.source_root,
+                        &prompt,
+                        cli_model.ok_or("scheduled candidate model is missing")?,
+                        timeout_seconds,
+                        binding.read_only,
+                        is_canceled,
+                        &format!(
+                            "{run_id}:{}:{}",
+                            step.id,
+                            input
+                                .pointer("/workflow_context/runtime_attempt")
+                                .and_then(Value::as_u64)
+                                .unwrap_or(1)
+                        ),
+                        output_schema.as_ref(),
+                    )?
+                }
             } else {
                 execute_codex_outcome_with_resources(
                     &workspace,
@@ -177,18 +483,41 @@ pub(crate) fn execute_runtime_step_with_resources(
                             .unwrap_or(1)
                     )),
                     output_schema.as_ref(),
+                    executor.as_ref(),
                 )?
             };
             if let Some(model) = cli_model {
                 runtime_facts = Some((model.to_string(), "cli".to_string(), String::new()));
             }
             usage = outcome.usage;
-            codex_facts = Some(
-                json!({"provider":"personal.codex","session_id":outcome.session_id,
+            let mut facts = json!({"provider":"personal.codex","session_id":outcome.session_id,
                 "version":outcome.version,"usage_receipt":outcome.usage_receipt,
                 "model_source":if cli_model.is_some() {"explicit_cli"} else {"personal_cli_config"},
-                "cost":null,"cost_status":"unknown"}),
-            );
+                "cost":null,"cost_status":"unknown"});
+            if let Some(binding) = &scheduled {
+                facts["model_source"] = json!(binding.admission.model_source());
+                facts["execution_profile"] = json!(if binding.native_tools {
+                    "codex_native_tools.v1"
+                } else {
+                    "codex_candidate.v1"
+                });
+                facts["sandbox_mode"] = json!(if binding.native_tools {
+                    codex_workflow_sandbox(binding.native_access)?
+                } else if binding.read_only {
+                    "read-only"
+                } else {
+                    "workspace-write"
+                });
+                facts["provider_source"] = json!(if binding.native_tools {
+                    "native_cli_config"
+                } else {
+                    "native_config_projection"
+                });
+            }
+            if let Some(policy) = outcome.execution_provenance {
+                facts["candidate_policy"] = policy;
+            }
+            codex_facts = Some(facts);
             outcome.text
         }
         "personal.github-copilot" => {
@@ -206,17 +535,38 @@ pub(crate) fn execute_runtime_step_with_resources(
             // acp 别名形如 `acp:<provider>:<model>`，只把 model 段交给会话；
             // provider 段必须与当前步骤的 provider 一致，否则是包写错了。
             let acp_model = strip_acp_model_prefix(provider, model_alias)?;
-            let execution = crate::runtime::acp::execute_workflow(
+            let observation =
+                acp_observation_binding(provider, package, step, input, step_attempt)?;
+            let executor = step_attempt
+                .map(|attempt| attempt.executor_context(package, step, input))
+                .transpose()?;
+            let execution = crate::runtime::acp::execute_workflow_observed(
                 provider,
                 &workspace,
                 &prompt,
                 timeout_seconds,
                 run_id,
                 acp_model,
-                &runtime.permission_mode,
+                acp_permission_mode(&step.risk_level, &runtime.permission_mode),
                 options,
-                is_canceled,
-            )?;
+                transport_is_canceled,
+                observation.clone(),
+                executor,
+                runtime.runtime_instance_id.as_deref(),
+                scheduled
+                    .as_ref()
+                    .and_then(|binding| binding.native_profile),
+            )
+            .map_err(|error| {
+                acp_workflow_failure(
+                    provider,
+                    error,
+                    observation.as_ref(),
+                    scheduled
+                        .as_ref()
+                        .is_some_and(|binding| binding.native_tools),
+                )
+            })?;
             // ACP 步骤把真实会话事实留痕：工作台需要能回答“这一步由哪个 ACP 会话
             // 执行、真实 Agent 发起了多少次工具调用与权限请求”，否则链路不可审计。
             if !execution.model.trim().is_empty() {
@@ -225,6 +575,8 @@ pub(crate) fn execute_runtime_step_with_resources(
             acp_facts = Some(json!({
                 "provider": provider,
                 "model": execution.model,
+                "native_permission_mode": execution.native_permission_mode,
+                "model_source": (!execution.model.is_empty()).then_some("acp_session_config"),
                 "session_id": execution.session_id,
                 "stop_reason": execution.stop_reason,
                 "update_count": execution.update_count,
@@ -232,7 +584,24 @@ pub(crate) fn execute_runtime_step_with_resources(
                 "permission_request_count": execution.permission_requests.len(),
                 "denied_client_methods": execution.denied_client_methods,
                 "log_path": execution.log_path,
+                "native_events": execution.native_events,
+                "installation": execution.installation,
             }));
+            if let Some(binding) = scheduled.as_ref().filter(|binding| binding.native_tools) {
+                mission_native_authority::require_acp_model_receipt(
+                    binding.provider,
+                    model_alias,
+                    &execution.model,
+                )
+                .map_err(|error| {
+                    Box::new(crate::runtime::deepseek_harness::WorkflowRuntimeFailure {
+                        message: error.to_string(),
+                        report: None,
+                        usage: execution.usage.clone(),
+                        provenance: acp_facts.clone(),
+                    }) as Box<dyn Error>
+                })?;
+            }
             usage = execution.usage;
             execution.final_text
         }
@@ -246,7 +615,7 @@ pub(crate) fn execute_runtime_step_with_resources(
         if report.is_none() {
             return Err(Box::new(
                 crate::runtime::deepseek_harness::WorkflowRuntimeFailure {
-                    provenance: codex_facts,
+                    provenance: codex_facts.clone().or_else(|| acp_facts.clone()),
                     message:
                         "Mission runtime requires one complete JSON report with boolean passed"
                             .into(),
@@ -266,7 +635,7 @@ pub(crate) fn execute_runtime_step_with_resources(
     {
         return Err(Box::new(
             crate::runtime::deepseek_harness::WorkflowRuntimeFailure {
-                provenance: codex_facts,
+                provenance: codex_facts.clone().or_else(|| acp_facts.clone()),
                 message: "Runtime returned an invalid structured result or passed=false".into(),
                 usage,
                 report: structured,
@@ -325,8 +694,44 @@ pub(crate) fn execute_runtime_step_with_resources(
     validate_runtime_output(package, runtime.result_schema.trim(), &result).map_err(|error|
         Box::new(crate::runtime::deepseek_harness::WorkflowRuntimeFailure {
             message:error.to_string(),report:None,usage:usage.clone(),
-            provenance:Some(json!({"provider":provider,"codex":result.get("codex"),"model":result.get("model")})),
+            provenance:Some({
+                let mut facts = json!({"provider":provider,"codex":result.get("codex"),"model":result.get("model")});
+                if let Some(acp) = result.get("acp") { facts["acp"] = acp.clone(); }
+                facts
+            }),
         }) as Box<dyn Error>)?;
+    if scheduled
+        .as_ref()
+        .is_some_and(|binding| binding.native_tools)
+    {
+        #[cfg(test)]
+        BEFORE_NATIVE_RESULT_ACCEPT.with(|hook| {
+            if let Some(hook) = hook.borrow_mut().as_mut() {
+                hook();
+            }
+        });
+        let acceptance = (|| -> Result<(), Box<dyn Error>> {
+            if transport_is_canceled()? {
+                return Err("scheduled native Codex result was stopped before acceptance".into());
+            }
+            Ok(())
+        })();
+        acceptance.map_err(|error| {
+            Box::new(crate::runtime::deepseek_harness::WorkflowRuntimeFailure {
+                message: error.to_string(),
+                report: None,
+                usage: usage.clone(),
+                provenance: Some({
+                    let mut facts = json!({"provider":provider,"codex":result.get("codex"),
+                        "native_result_acceptance":"rejected"});
+                    if let Some(acp) = result.get("acp") {
+                        facts["acp"] = acp.clone();
+                    }
+                    facts
+                }),
+            }) as Box<dyn Error>
+        })?;
+    }
     Ok(WorkflowStepExecution {
         output: result,
         artifacts: Vec::new(),
@@ -334,35 +739,208 @@ pub(crate) fn execute_runtime_step_with_resources(
     })
 }
 
+struct ScheduledCandidateRuntime {
+    provider: crate::mission::native_runtime::Provider,
+    workspace: String,
+    source_root: String,
+    read_only: bool,
+    remaining_seconds: u64,
+    admission: crate::runtime::codex_candidate::Admission,
+    native_tools: bool,
+    native_access: crate::runtime::deepseek_harness::WorkflowAccess,
+    native_profile: Option<crate::runtime::acp::opencode_policy::NativeProfile>,
+    native_lease: Option<crate::workspace_lease::WorkspaceLease>,
+    native_authority: Option<NativeAuthority>,
+}
+
+struct NativeAuthority {
+    mission: crate::mission::MissionView,
+    source: NativeAuthoritySource,
+}
+
+enum NativeAuthoritySource {
+    Prepared(Box<crate::mission::draft_workspace::PreparedWorkspace>),
+    Preauthorized(crate::scheduler::authorization::Binding),
+}
+
+/// Check the original live reservation as well as the Mission/runtime lease.
+/// Reading a run by ID alone would miss an expired/replaced Runner owner, a
+/// different step attempt, or substituted durable provider/workspace input.
+fn recheck_native_runtime_authority(
+    binding: &ScheduledCandidateRuntime,
+    package: &WorkflowPackage,
+    step: &WorkflowStep,
+    input: &Value,
+    step_attempt: Option<&WorkflowStepAttempt<'_>>,
+) -> Result<(), Box<dyn Error>> {
+    mission_codex_authority::recheck_runtime_lease(
+        binding
+            .native_lease
+            .as_ref()
+            .ok_or("scheduled native runtime has no original workspace lease")?,
+    )?;
+    recheck_native_authority(binding, input)?;
+    let ledger = crate::store::local_runs::LocalRunLedger::open_default()?;
+    let run = step_attempt
+        .ok_or("scheduled native runtime has no original WorkflowRunner attempt")?
+        .require_active(&ledger, package, step, input)?;
+    mission_native_authority::require_original_localrun(
+        binding.provider,
+        &ledger,
+        &run,
+        package,
+        step,
+        input
+            .get("mission_id")
+            .and_then(Value::as_str)
+            .ok_or("scheduled native runtime has no original Mission identity")?,
+        input
+            .get("task_id")
+            .and_then(Value::as_str)
+            .ok_or("scheduled native runtime has no original task identity")?,
+        &binding.workspace,
+    )
+}
+
+/// Rechecking never reacquires a lease or resets a deadline. Native tools may
+/// have edited the candidate, so this checks authority, not its initial bytes.
+fn recheck_native_authority(
+    binding: &ScheduledCandidateRuntime,
+    input: &Value,
+) -> Result<(), Box<dyn Error>> {
+    let authority = binding
+        .native_authority
+        .as_ref()
+        .ok_or("native scheduled Codex authority snapshot is missing")?;
+    let task_id = input
+        .get("task_id")
+        .and_then(Value::as_str)
+        .ok_or("native scheduled Codex task identity is missing")?;
+    let task = authority
+        .mission
+        .tasks
+        .iter()
+        .find(|task| task.spec.id == task_id)
+        .ok_or("native scheduled Codex task is absent from its original Mission")?;
+    let store = crate::mission::MissionStore::open_default()?;
+    match &authority.source {
+        NativeAuthoritySource::Prepared(prepared) => {
+            store.require_scheduled_claim_authority(&authority.mission, prepared, task)?;
+        }
+        NativeAuthoritySource::Preauthorized(original) => {
+            store.require_native_candidate_claim_authority(
+                &authority.mission,
+                task,
+                &binding.workspace,
+                &original.occurrence_id,
+            )?;
+            let current = crate::scheduler::authorization::gate(
+                &authority.mission,
+                chrono::Utc::now().timestamp().max(0) as u64,
+            )?
+            .ok_or("native scheduled Codex authorization binding disappeared")?;
+            if current.authorization != original.authorization
+                || current.occurrence_id != original.occurrence_id
+                || current.schedule_id != original.schedule_id
+                || current.mission_id != original.mission_id
+                || current.candidate_root != original.candidate_root
+                || current.source_manifest_sha256 != original.source_manifest_sha256
+                || current.plan_sha256 != original.plan_sha256
+                || current.deadline_at != original.deadline_at
+                || current.continuation_id != original.continuation_id
+            {
+                return Err("native scheduled Codex original authorization binding changed".into());
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Only persisted host Mission/task identities can select the restricted
 /// candidate runner. No caller-provided boolean or workspace grant selects it.
+#[allow(clippy::too_many_arguments)]
 fn scheduled_candidate_runtime(
     package: &WorkflowPackage,
     step: &WorkflowStep,
     input: &Value,
-    workspace: &str,
     provider: &str,
     model: Option<&str>,
-) -> Result<Option<(String, bool)>, Box<dyn Error>> {
+    tool_policy: &str,
+    mission_lease_id: Option<&str>,
+    step_attempt: Option<&WorkflowStepAttempt<'_>>,
+) -> Result<Option<ScheduledCandidateRuntime>, Box<dyn Error>> {
     if !package.id.starts_with("com.himind.mission.") {
+        if mission_lease_id.is_some() {
+            return Err("scheduled lease requires its host Mission workflow package".into());
+        }
         return Ok(None);
     }
     let Some(id) = input.get("mission_id").and_then(Value::as_str) else {
+        if mission_lease_id.is_some() {
+            return Err("scheduled Mission input is missing its Mission identity".into());
+        }
         return Ok(None);
     };
+    if package.id != format!("com.himind.mission.{id}")
+        && package.id != format!("com.himind.mission.verify.{id}")
+    {
+        return Err("Mission workflow package does not match the supplied Mission identity".into());
+    }
     let store = crate::mission::MissionStore::open_default()?;
     let mission = store.get(id)?;
-    let Some(binding) = crate::scheduler::authorization::gate(
-        &mission,
-        chrono::Utc::now().timestamp().max(0) as u64,
-    )?
-    else {
+    if let Some(receipt) = store.require_confirmed_draft_workspace(&mission)? {
+        return human_confirmed_candidate_runtime(
+            package,
+            step,
+            input,
+            &store,
+            &mission,
+            &receipt,
+            provider,
+            model,
+            tool_policy,
+            mission_lease_id,
+            step_attempt,
+        )
+        .map(Some);
+    }
+    let now = chrono::Utc::now().timestamp().max(0) as u64;
+    let Some(binding) = crate::scheduler::authorization::gate(&mission, now)? else {
+        if mission_lease_id.is_some() || !mission.workspace.execution_mode.is_empty() {
+            return Err(
+                "scheduled runtime lease does not match a persisted scheduled Mission".into(),
+            );
+        }
         return Ok(None);
     };
-    let authority = crate::scheduler::authorization::active(
-        &binding.authorization,
-        chrono::Utc::now().timestamp().max(0) as u64,
-    )?;
+    let authority = crate::scheduler::authorization::authority_for_binding(&binding, now)?;
+    let native_tools = authority.policy.is_native();
+    // The immutable policy selects the transport. A runtime declaration cannot
+    // replace that provider, and historical v1 authority remains Codex-only.
+    let pinned_provider = match authority.policy.native.as_ref().filter(|_| native_tools) {
+        Some(native) => native.provider()?,
+        None => crate::mission::native_runtime::Provider::Codex,
+    };
+    let native_profile = authority
+        .policy
+        .native
+        .as_ref()
+        .filter(|_| native_tools)
+        .and_then(|native| native.opencode_profile());
+    if pinned_provider == crate::mission::native_runtime::Provider::OpenCode
+        && native_tools
+        && native_profile.is_none()
+    {
+        return Err("native scheduled OpenCode policy profile is unsupported".into());
+    }
+    if !mission.workspace.execution_mode.is_empty() && !authority.policy.is_native() {
+        return Err("legacy scheduled authority cannot grant native Codex tools".into());
+    }
+    let runtime = step
+        .runtime
+        .as_ref()
+        .ok_or("scheduled Codex step is missing its runtime")?;
+    let workspace = resolve_workspace(&runtime.workspace_path, input)?;
     let task_id = input
         .get("task_id")
         .and_then(Value::as_str)
@@ -405,18 +983,182 @@ fn scheduled_candidate_runtime(
         &task.spec.execution.model
     };
     if mission.status != crate::mission::MissionStatus::Active
-        || provider != "personal.codex"
+        || resolve_provider(provider, tool_policy)? != pinned_provider.id()
+        || !pinned_provider.scheduled_admitted()
         || model != Some(expected_model.as_str())
-        || !crate::workspace_registry::paths_equal(workspace, &binding.candidate_root)
+        || !mission_codex_authority::same_candidate(&workspace, &binding.candidate_root)?
     {
         return Err("scheduled candidate runtime differs from its frozen authority".into());
     }
-    Ok(Some((
-        authority.policy.source_root,
-        review || task.spec.write_paths.is_empty(),
-    )))
+    let read_only = review || task.spec.write_paths.is_empty();
+    let mut remaining_seconds = crate::scheduler::authorization::remaining_seconds(&binding, now)?;
+    let (native_access, native_lease) = if native_tools {
+        mission_native_authority::check_task(
+            package,
+            step,
+            input,
+            &mission,
+            task,
+            provider,
+            model,
+            &authority.policy.roles,
+        )?;
+        if runtime.provider != pinned_provider.id()
+            || runtime.model != *expected_model
+            || tool_policy != "default"
+            || !runtime.input_artifacts.is_empty()
+            || binding.schedule_id != authority.policy.schedule_id
+            || !mission.handoff.as_ref().is_some_and(|handoff| {
+                handoff.source_client == "scheduler-candidate"
+                    && handoff.source_reference == binding.occurrence_id
+            })
+            || !mission_codex_authority::same_candidate(
+                input
+                    .get("workspace_root")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default(),
+                &binding.candidate_root,
+            )?
+        {
+            return Err("native scheduled Codex runtime profile differs from its authority".into());
+        }
+        crate::workflow::validate_native_pinned_model(pinned_provider, expected_model, "")?;
+        if review {
+            if step.role_id != "verifier"
+                || step.risk_level != "read_only"
+                || task.status != crate::mission::TaskStatus::AwaitingVerification
+                || input.get("expected_plan_sha256").and_then(Value::as_str)
+                    != Some(mission.plan_sha256.as_str())
+            {
+                return Err(
+                    "native scheduled Codex review differs from its original attempt".into(),
+                );
+            }
+            store.assert_verification_ownership(id, task_id, &task.attempt_run_id)?;
+        } else if step.role_id != task.spec.execution.role_id
+            || step.risk_level
+                != if read_only {
+                    "read_only"
+                } else {
+                    "local_write"
+                }
+            || task.status != crate::mission::TaskStatus::Running
+            || task.spec.execution.executor != pinned_provider.id()
+        {
+            return Err(
+                "native scheduled Codex implementation differs from its original attempt".into(),
+            );
+        }
+        let lease = mission_codex_authority::runtime_lease(
+            &workspace,
+            &binding.occurrence_id,
+            id,
+            task_id,
+            mission_lease_id
+                .ok_or("native scheduled Codex requires its host-held runtime lease")?,
+        )?;
+        let access = pinned_provider
+            .permissions(
+                &mission.workspace.execution_mode,
+                &mission.workspace.permission_mode,
+                &runtime.permission_mode,
+                review,
+                read_only,
+            )?
+            .ok_or("native scheduled Codex requires its persisted execution mode")?;
+        let ledger = crate::store::local_runs::LocalRunLedger::open_default()?;
+        let original_run = step_attempt
+            .ok_or("native scheduled Codex requires its original WorkflowRunner attempt")?
+            .require_active(&ledger, package, step, input)?;
+        mission_native_authority::require_original_localrun(
+            pinned_provider,
+            &ledger,
+            &original_run,
+            package,
+            step,
+            id,
+            task_id,
+            &workspace,
+        )?;
+        store.require_native_candidate_claim_authority(
+            &mission,
+            task,
+            &workspace,
+            &binding.occurrence_id,
+        )?;
+        remaining_seconds = remaining_seconds.min(mission_codex_authority::remaining_seconds(
+            &mission, &lease,
+        )?);
+        if remaining_seconds == 0 {
+            return Err("native scheduled Codex runtime lease has expired".into());
+        }
+        (access, Some(lease))
+    } else {
+        (crate::runtime::deepseek_harness::WorkflowAccess::Read, None)
+    };
+    Ok(Some(ScheduledCandidateRuntime {
+        provider: pinned_provider,
+        workspace,
+        source_root: authority.policy.source_root,
+        read_only,
+        remaining_seconds,
+        admission: crate::runtime::codex_candidate::Admission::Preauthorized,
+        native_tools,
+        native_access,
+        native_profile,
+        native_lease,
+        native_authority: native_tools.then(|| NativeAuthority {
+            mission: mission.clone(),
+            source: NativeAuthoritySource::Preauthorized(binding),
+        }),
+    }))
 }
 
+#[allow(clippy::too_many_arguments)]
+fn human_confirmed_candidate_runtime(
+    package: &WorkflowPackage,
+    step: &WorkflowStep,
+    input: &Value,
+    store: &crate::mission::MissionStore,
+    mission: &crate::mission::MissionView,
+    receipt: &crate::mission::draft_workspace::PreparedWorkspace,
+    provider: &str,
+    model: Option<&str>,
+    tool_policy: &str,
+    mission_lease_id: Option<&str>,
+    step_attempt: Option<&WorkflowStepAttempt<'_>>,
+) -> Result<ScheduledCandidateRuntime, Box<dyn Error>> {
+    let checked = mission_codex_authority::check_confirmed_candidate(
+        package,
+        step,
+        input,
+        store,
+        mission,
+        receipt,
+        provider,
+        model,
+        tool_policy,
+        mission_lease_id,
+    )?;
+    let ledger = crate::store::local_runs::LocalRunLedger::open_default()?;
+    let run = step_attempt
+        .ok_or("scheduled Codex requires its host WorkflowRunner attempt")?
+        .require_active(&ledger, package, step, input)?;
+    mission_native_authority::require_original_localrun(
+        checked.runtime.provider,
+        &ledger,
+        &run,
+        package,
+        step,
+        &mission.mission_id,
+        &checked.task.spec.id,
+        &checked.runtime.workspace,
+    )?;
+    if checked.continuation && !checked.review && !checked.runtime.native_tools {
+        crate::mission::draft_workspace::validate_initial_prepared_workspace(receipt)?;
+    }
+    Ok(checked.runtime)
+}
 fn validate_prompt_transport(
     provider: &str,
     step_id: &str,
@@ -556,7 +1298,7 @@ fn resolve_provider(provider: &str, tool_policy: &str) -> Result<String, Box<dyn
 ///
 /// provider 段的比对归一化：`acp:claude:...` 与步骤写 `acp.claude` 视为同一家，
 /// 因为 profile id 带点、别名写法带冒号，两种都出现在包作者的自然写法里。
-fn strip_acp_model_prefix<'a>(
+pub(super) fn strip_acp_model_prefix<'a>(
     provider: &str,
     model_alias: Option<&'a str>,
 ) -> Result<Option<&'a str>, Box<dyn Error>> {
@@ -606,7 +1348,7 @@ fn enforce_model_namespace(
 }
 
 /// 从 `cli:<target>:<model>` 取出要原样转给 CLI 的模型 id。
-fn strip_cli_model_prefix<'a>(alias: Option<&'a str>) -> Option<&'a str> {
+pub(super) fn strip_cli_model_prefix<'a>(alias: Option<&'a str>) -> Option<&'a str> {
     let alias = alias.map(str::trim).filter(|value| !value.is_empty())?;
     alias
         .strip_prefix("cli:")
@@ -651,6 +1393,18 @@ fn workflow_access_with_permission(
     match workflow_access_for_policy(risk_level, tool_policy) {
         WorkflowAccess::Write if permission_mode == "full_access" => WorkflowAccess::Full,
         access => access,
+    }
+}
+
+fn acp_permission_mode<'a>(risk_level: &str, declared: &'a str) -> &'a str {
+    // Mission VERIFY deliberately leaves permission_mode empty. Honor its
+    // read-only risk before the ACP driver can inherit a profile/native default.
+    if workflow_access_for_risk(risk_level)
+        == crate::runtime::deepseek_harness::WorkflowAccess::Read
+    {
+        "read_only"
+    } else {
+        declared
     }
 }
 
@@ -1090,6 +1844,7 @@ fn execute_codex_with_resources(
         resources,
         None,
         None,
+        None,
     )
     .map(|outcome| outcome.text)
 }
@@ -1133,18 +1888,78 @@ fn execute_codex_outcome_with_resources(
     resources: Option<&crate::mission::CheckRuntimeResources>,
     run_identity: Option<&str>,
     output_schema: Option<&Value>,
+    executor: Option<&super::runner::WorkflowExecutorContext>,
 ) -> Result<crate::runtime::codex_transport::CodexOutcome, Box<dyn Error>> {
-    let (executable, version) = codex::resolve_codex_executable_with_cancel(is_canceled)?;
+    let installation = codex::resolve_codex_installation_with_cancel(is_canceled)?;
+    let sandbox = codex_workflow_sandbox(access)?;
+    let approval = crate::runtime::codex_policy::approval_policy();
+    let model = model.map(str::trim).filter(|value| !value.is_empty());
+    let observed = executor
+        .map(
+            |executor| -> Result<
+                crate::store::local_runs::session_executor::SessionExecutorBinding,
+                Box<dyn Error>,
+            > {
+                use crate::store::local_runs::session_executor::*;
+                use sha2::Digest;
+                // Stable invocation contract only. Native personal config is opaque;
+                // random output paths and per-attempt resource ports are not installs.
+                let workspace = std::path::Path::new(workspace).canonicalize()?;
+                let binding = SessionExecutorBinding {
+                    schema_version: BindingSchema::V1,
+                    instance: ExecutorInstance {
+                        provider_id: "personal.codex".into(),
+                        instance_id: "personal.codex".into(),
+                        execution_type: ExecutionType::Cli,
+                        configuration_source: "codex_workflow_cli".into(),
+                        configuration_sha256: format!(
+                            "{:x}",
+                            sha2::Sha256::digest(serde_json::to_vec(&(
+                                "codex_workflow_cli.v1",
+                                &workspace,
+                                sandbox,
+                                approval,
+                                model,
+                                output_schema
+                            ))?)
+                        ),
+                        executable: installation.executable.path().to_owned(),
+                        executable_sha256: installation.executable.sha256().into(),
+                        executable_hash_scope: ExecutableHashScope::LauncherFileOnly,
+                    },
+                    version: ExecutorVersion {
+                        configured: None,
+                        reported_name: None,
+                        reported_version: Some(installation.version.trim().into()),
+                        source: Some(VersionSource::CliVersion),
+                    },
+                    observed_at: chrono::Utc::now().to_rfc3339(),
+                };
+                executor.observe(&binding, false).map_err(Into::into)
+            },
+        )
+        .transpose()?;
+    let (prompt, review_invocation) = match (executor, observed.as_ref()) {
+        (Some(executor), Some(binding)) => executor.review_prompt(
+            prompt,
+            binding,
+            super::ReviewInvocation::Codex {
+                model,
+                sandbox,
+                approval,
+            },
+        )?,
+        _ => (prompt.to_owned(), None),
+    };
     let result_path = process::safe_temp_path(
         &format!("workflow-codex-{}", rand::random::<u64>()),
         "result.txt",
     )?;
     process::remove_file_if_present(&result_path);
     let schema_path = result_path.with_extension("schema.json");
-    let sandbox = codex_workflow_sandbox(access)?;
-    let mut command = Command::new(executable);
-    command.args(["-C", workspace, "-s", sandbox, "-a", "never"]);
-    if let Some(model) = model.map(str::trim).filter(|value| !value.is_empty()) {
+    let mut command = codex::standalone_command(installation.executable.path());
+    command.args(["-C", workspace, "-s", sandbox, "-a", approval]);
+    if let Some(model) = model {
         command.arg("--model").arg(model);
     }
     command
@@ -1174,12 +1989,31 @@ fn execute_codex_outcome_with_resources(
     if let Some(schema) = output_schema {
         crate::store::atomic_file::atomic_write(&schema_path, &serde_json::to_vec(schema)?)?;
     }
+    let launch_checked = std::cell::Cell::new(false);
+    let guarded_cancel = || -> Result<bool, Box<dyn Error>> {
+        if is_canceled()? {
+            return Ok(true);
+        }
+        // Recheck the same file and live original lease at the transport's
+        // prelaunch callback, without rehashing the launcher on every poll.
+        if !launch_checked.get() {
+            installation
+                .executable
+                .validate()
+                .map_err(|_| "CODEX_EXECUTABLE_CHANGED")?;
+            if let (Some(executor), Some(binding)) = (executor, observed.as_ref()) {
+                executor.observe(binding, false)?;
+            }
+            launch_checked.set(true);
+        }
+        Ok(false)
+    };
     let outcome = crate::runtime::codex_transport::execute(
         &mut command,
-        prompt,
+        &prompt,
         &result_path,
         timeout_seconds,
-        is_canceled,
+        &guarded_cancel,
         shutdown_limit,
         run_identity.unwrap_or(
             result_path
@@ -1192,10 +2026,29 @@ fn execute_codex_outcome_with_resources(
     if output_schema.is_some() {
         process::remove_file_if_present(&schema_path);
     }
-    outcome.map(|mut outcome| {
-        outcome.version = version.trim().to_string();
-        outcome
-    })
+    match outcome {
+        Ok(mut outcome) => {
+            outcome.version = installation.version.trim().to_string();
+            if let Some(observation) = review_invocation {
+                outcome
+                    .execution_provenance
+                    .get_or_insert_with(|| json!({}))["current_review_invocation"] = observation;
+            }
+            Ok(outcome)
+        }
+        Err(error) => {
+            match error.downcast::<crate::runtime::deepseek_harness::WorkflowRuntimeFailure>() {
+                Ok(mut failure) => {
+                    if let Some(observation) = review_invocation {
+                        failure.provenance.get_or_insert_with(|| json!({}))
+                            ["current_review_invocation"] = observation;
+                    }
+                    Err(failure)
+                }
+                Err(error) => Err(error),
+            }
+        }
+    }
 }
 
 pub(crate) fn execute_readonly_codex(
@@ -1217,19 +2070,21 @@ pub(crate) fn execute_readonly_codex(
         None,
         Some(run_id),
         None,
+        None,
     )
 }
 
 fn codex_workflow_sandbox(
     access: crate::runtime::deepseek_harness::WorkflowAccess,
 ) -> Result<&'static str, Box<dyn Error>> {
-    use crate::runtime::deepseek_harness::WorkflowAccess;
-    match access {
-        WorkflowAccess::Read => Ok("read-only"),
-        WorkflowAccess::Write => Ok("workspace-write"),
-        WorkflowAccess::Full => Ok("danger-full-access"),
-        WorkflowAccess::FilesOnly => Err("Codex cannot enforce files_only access".into()),
+    use crate::runtime::{codex_policy::Sandbox, deepseek_harness::WorkflowAccess};
+    Ok(match access {
+        WorkflowAccess::Read => Sandbox::ReadOnly,
+        WorkflowAccess::Write => Sandbox::WorkspaceWrite,
+        WorkflowAccess::Full => Sandbox::FullAccess,
+        WorkflowAccess::FilesOnly => return Err("Codex cannot enforce files_only access".into()),
     }
+    .cli_sandbox())
 }
 
 fn execute_copilot(
@@ -1288,6 +2143,188 @@ mod tests {
     use super::*;
 
     #[test]
+    fn acp_native_failure_routes_only_original_observed_post_dispatch_identity() {
+        for provider in ["acp.opencode", "acp.claude", "acp.deepseek-harness"] {
+            let binding =
+                crate::runtime::acp::workflow_events::Binding::new(provider, "run", "STEP", 2)
+                    .unwrap();
+            for (dispatched, observed, native) in [
+                (false, true, true),
+                (true, false, true),
+                (true, true, false),
+                (true, true, true),
+            ] {
+                let error = acp_workflow_failure(
+                    provider,
+                    Box::new(crate::runtime::acp::AcpWorkflowFailure {
+                        message: "original transport failure".into(),
+                        prompt_dispatched: dispatched,
+                        session_id: Some("original-session".into()),
+                        native_events: Some(json!({"last_sequence":2})),
+                        usage: None,
+                        installation: Some(
+                            json!({"schema_version":"runtime_launch.v1","instance_id":provider,"executable":"synthetic-original.exe"}),
+                        ),
+                    }),
+                    observed.then_some(&binding),
+                    native,
+                );
+                assert_eq!(error.to_string(), "original transport failure");
+                let report = if dispatched && observed && native {
+                    let held = error.downcast_ref::<NativeDeliveryUncertain>().unwrap();
+                    assert_eq!(held.provider, provider);
+                    assert_eq!(held.identity, "run:STEP:2");
+                    &held.failure
+                } else {
+                    assert!(!error.is::<NativeDeliveryUncertain>());
+                    error
+                        .downcast_ref::<crate::runtime::deepseek_harness::WorkflowRuntimeFailure>()
+                        .unwrap()
+                };
+                let facts = report.provenance.as_ref().unwrap();
+                assert_eq!(facts["prompt_dispatched"], dispatched);
+                assert_eq!(facts["session_id"], "original-session");
+                assert_eq!(facts["native_events"]["last_sequence"], 2);
+                assert_eq!(facts["installation"]["instance_id"], provider);
+                assert_eq!(
+                    facts["installation"]["executable"],
+                    "synthetic-original.exe"
+                );
+                assert_eq!(facts["native_stop_proven"], false);
+                assert_eq!(facts["automatic_retry_allowed"], false);
+            }
+        }
+        let error = acp_workflow_failure("acp.opencode", "preprocess failure".into(), None, true);
+        assert_eq!(error.to_string(), "preprocess failure");
+        assert!(!error.is::<NativeDeliveryUncertain>());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn acp_event_binding_uses_original_runner_attempt_and_role_provider_before_transport() {
+        use crate::store::local_runs::LocalRunLedger;
+        use crate::workflow::{WorkflowRunner, WorkflowStepExecutor};
+        struct Inspect;
+        impl WorkflowStepExecutor for Inspect {
+            fn execute(
+                &self,
+                _: &WorkflowPackage,
+                _: &WorkflowStep,
+                _: &Value,
+            ) -> Result<WorkflowStepExecution, Box<dyn Error>> {
+                panic!("runner must supply its host-held attempt");
+            }
+            fn execute_attempt(
+                &self,
+                package: &WorkflowPackage,
+                step: &WorkflowStep,
+                input: &Value,
+                attempt: &WorkflowStepAttempt<'_>,
+            ) -> Result<WorkflowStepExecution, Box<dyn Error>> {
+                let provider = declared_acp_provider(package, step).unwrap();
+                let ledger = LocalRunLedger::open_default()?;
+                let active = attempt.require_active(&ledger, package, step, input)?;
+                assert_eq!(active.runtime_provider, "personal.codex");
+                assert_eq!(active.steps[0].runtime_provider, provider);
+                let binding =
+                    acp_observation_binding(provider, package, step, input, Some(attempt))?
+                        .unwrap();
+                assert_eq!(binding.provider, provider);
+                assert_eq!(binding.identity, format!("{}:STEP:1", active.run_id));
+                // Merely constructing the locator must never create a journal.
+                assert!(!crate::store::paths::agent_home()
+                    .join("acp-native-events")
+                    .exists());
+                for (pointer, value) in [
+                    ("/workflow_context/runtime_attempt", json!(2)),
+                    ("/workflow_context/run/run_id", json!("foreign-run")),
+                ] {
+                    let mut substituted = input.clone();
+                    *substituted.pointer_mut(pointer).unwrap() = value;
+                    assert!(acp_observation_binding(
+                        provider,
+                        package,
+                        step,
+                        &substituted,
+                        Some(attempt)
+                    )
+                    .is_err());
+                }
+                let other = if provider == "acp.opencode" {
+                    "acp.claude"
+                } else {
+                    "acp.opencode"
+                };
+                assert!(
+                    acp_observation_binding(other, package, step, input, Some(attempt)).is_err()
+                );
+                assert!(acp_observation_binding(provider, package, step, input, None)?.is_none());
+                let db = rusqlite::Connection::open(ledger.path())?;
+                let expiry: i64 = db.query_row(
+                    "SELECT expires_at FROM local_run_leases WHERE run_id=?1",
+                    [&active.run_id],
+                    |row| row.get(0),
+                )?;
+                db.execute(
+                    "UPDATE local_run_leases SET expires_at=0 WHERE run_id=?1",
+                    [&active.run_id],
+                )?;
+                assert!(
+                    acp_observation_binding(provider, package, step, input, Some(attempt)).is_err()
+                );
+                db.execute(
+                    "UPDATE local_run_leases SET expires_at=?2 WHERE run_id=?1",
+                    rusqlite::params![active.run_id, expiry],
+                )?;
+                WorkflowRunner::with_ledger(ledger).cancel(active, "fixture cancellation")?;
+                assert!(
+                    acp_observation_binding(provider, package, step, input, Some(attempt)).is_err()
+                );
+                Ok(WorkflowStepExecution::output(Value::Null))
+            }
+        }
+        let _lock = crate::store::paths::test_env_lock();
+        let _env = crate::runtime::process::codex_test_support::Environment::new();
+        for (index, provider) in ["acp.opencode", "acp.claude"].iter().enumerate() {
+            let role = super::super::WorkflowRole {
+                runtime_provider: (*provider).into(),
+                ..Default::default()
+            };
+            let mut package = role_package(&[("worker", role)]);
+            package.supported_runtimes = vec!["personal.codex".into(), (*provider).into()];
+            package.steps = vec![role_step(
+                "worker",
+                "personal.codex",
+                "default",
+                "Synthetic inspection only",
+            )];
+            let ledger = LocalRunLedger::open_default().unwrap();
+            let runner = WorkflowRunner::with_ledger(ledger);
+            let input = json!({});
+            let run = runner
+                .start("fixture", &package, &format!("acp-bound-{index}"), &input)
+                .unwrap();
+            let outcome = runner.run_ready(&package, run, &input, &Inspect).unwrap();
+            assert_eq!(
+                outcome.run.status,
+                crate::agent_core_contracts::LocalRunStatus::Canceled
+            );
+        }
+        let package = role_package(&[]);
+        assert_eq!(
+            declared_acp_provider(
+                &package,
+                &role_step("", " acp.opencode ", "default", "fixture")
+            ),
+            Some("acp.opencode")
+        );
+        assert_eq!(
+            declared_acp_provider(&package, &role_step("", "auto", "default", "fixture")),
+            None
+        );
+    }
+
+    #[test]
     fn executor_prompt_transport_and_strict_payload() {
         let prompt = "中文😀\"$()\\shell\n".repeat(9000);
         assert!(prompt.encode_utf16().count() > 32767);
@@ -1302,6 +2339,792 @@ mod tests {
         ] {
             assert!(parse_runtime_payload(bad).is_none());
         }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn workflow_codex_original_attempt_pins_custom_ledger_before_exec_and_refuses_drift() {
+        use crate::store::local_runs::{session_executor::VersionSource, LocalRunLedger};
+        use crate::workflow::{WorkflowRunner, WorkflowStepExecutor};
+        use std::io::Write;
+        struct Inspect {
+            mode: &'static str,
+            ledger: LocalRunLedger,
+        }
+        impl WorkflowStepExecutor for Inspect {
+            fn execute(
+                &self,
+                _: &WorkflowPackage,
+                _: &WorkflowStep,
+                _: &Value,
+            ) -> Result<WorkflowStepExecution, Box<dyn Error>> {
+                panic!("original Runner reservation required")
+            }
+            fn execute_attempt(
+                &self,
+                package: &WorkflowPackage,
+                step: &WorkflowStep,
+                input: &Value,
+                attempt: &WorkflowStepAttempt<'_>,
+            ) -> Result<WorkflowStepExecution, Box<dyn Error>> {
+                let run = attempt.require_active(&self.ledger, package, step, input)?;
+                let workspace =
+                    std::path::Path::new(&step.runtime.as_ref().unwrap().workspace_path);
+                let file =
+                    std::path::PathBuf::from(std::env::var_os("HIMIND_CODEX_EXECUTABLE").unwrap());
+                let root = file.parent().unwrap().parent().unwrap();
+                let connection = rusqlite::Connection::open(self.ledger.path())?;
+                if self.mode == "storage" {
+                    connection.execute_batch("CREATE TRIGGER reject_executor BEFORE INSERT ON workflow_step_executors BEGIN SELECT RAISE(ABORT,'synthetic storage failure'); END;")?;
+                }
+                let mutated = std::cell::Cell::new(false);
+                let canceled = || -> Result<bool, Box<dyn Error>> {
+                    if self.mode.ends_with("before-spawn")
+                        && !mutated.get()
+                        && self
+                            .ledger
+                            .workflow_executor_binding(&run.run_id, &step.id)?
+                            .is_some()
+                    {
+                        if self.mode == "file-before-spawn" {
+                            std::fs::OpenOptions::new()
+                                .append(true)
+                                .open(&file)?
+                                .write_all(b"changed")?;
+                        } else {
+                            connection.execute(
+                                "UPDATE local_run_leases SET expires_at=0 WHERE run_id=?1",
+                                [&run.run_id],
+                            )?;
+                        }
+                        mutated.set(true);
+                    }
+                    Ok(false)
+                };
+                let execute = |step: &WorkflowStep| {
+                    execute_runtime_step_with_mission_lease(
+                        package,
+                        step,
+                        input,
+                        None,
+                        &canceled,
+                        None,
+                        None,
+                        Some(attempt),
+                    )
+                };
+                if self.mode == "auto-runner-retry"
+                    && run
+                        .steps
+                        .iter()
+                        .any(|row| row.step_id == step.id && row.attempt == 2)
+                {
+                    assert_eq!(
+                        run.steps.iter().find(|row| row.step_id == step.id).unwrap().runtime_provider,
+                        "personal.codex",
+                        "R374-F1: auto retry must retain the original bound provider before execution"
+                    );
+                    let original = self
+                        .ledger
+                        .workflow_executor_binding(&run.run_id, &step.id)?
+                        .unwrap();
+                    let error = execute(step)
+                        .err()
+                        .expect("missing original Codex must fail closed")
+                        .to_string();
+                    assert!(error.contains("CODEX_EXECUTABLE_UNAVAILABLE"), "{error}");
+                    assert_eq!(
+                        self.ledger
+                            .workflow_executor_binding(&run.run_id, &step.id)?,
+                        Some(original)
+                    );
+                    return Err(error.into());
+                }
+                let first = execute(step);
+                if self.mode == "storage" || self.mode.ends_with("before-spawn") {
+                    let error = first.err().expect("must refuse before work").to_string();
+                    assert!(
+                        error.contains(match self.mode {
+                            "storage" => "synthetic storage failure",
+                            "file-before-spawn" => "CODEX_EXECUTABLE_CHANGED",
+                            _ => "WORKFLOW_EXECUTOR_LIVE_ATTEMPT_REQUIRED",
+                        }),
+                        "{}: {error}",
+                        self.mode
+                    );
+                    assert!(!workspace.join("provider.invocations").exists());
+                    if self.mode == "storage" {
+                        assert!(self
+                            .ledger
+                            .workflow_executor_binding(&run.run_id, &step.id)?
+                            .is_none());
+                    } else {
+                        assert!(mutated.get());
+                    }
+                    connection.execute(
+                        "UPDATE local_run_leases SET expires_at=?2 WHERE run_id=?1",
+                        rusqlite::params![run.run_id, chrono::Utc::now().timestamp() + 300],
+                    )?;
+                    return Err(error.into());
+                }
+                let first = first?;
+                let original = self
+                    .ledger
+                    .workflow_executor_binding(&run.run_id, &step.id)?
+                    .unwrap();
+                assert_eq!(original.instance.executable, file.canonicalize()?);
+                assert_eq!(original.instance.instance_id, "personal.codex");
+                assert_eq!(original.version.source, Some(VersionSource::CliVersion));
+                assert_eq!(
+                    original.version.reported_version.as_deref(),
+                    Some("codex-cli 0.167.0-fixture")
+                );
+                assert!(LocalRunLedger::open_default()?
+                    .workflow_executor_binding(&run.run_id, &step.id)?
+                    .is_none());
+                if self.mode == "review" {
+                    let observation =
+                        &first.output["codex"]["candidate_policy"]["current_review_invocation"];
+                    assert_eq!(observation["run_id"], run.run_id);
+                    assert_eq!(observation["step_id"], "VERIFY");
+                    assert_eq!(observation["attempt"], 1);
+                    assert_eq!(
+                        observation["executor_binding"],
+                        serde_json::to_value(&original)?
+                    );
+                    assert_eq!(
+                        observation["selection"]["selected_model"],
+                        "selected-review-model"
+                    );
+                    assert_eq!(observation["selection"]["sandbox_mode"], "read-only");
+                    let prompt = std::fs::read_to_string(workspace.join("provider.prompt"))?;
+                    assert!(prompt.contains(&serde_json::to_string(observation)?));
+                }
+                if self.mode == "auto-runner-retry" {
+                    return Ok(first);
+                }
+                let mut changed_step = step.clone();
+                match self.mode {
+                    "path" => {
+                        let other = workspace.join("other.exe");
+                        std::fs::copy(&file, &other)?;
+                        std::env::set_var("HIMIND_CODEX_EXECUTABLE", other);
+                    }
+                    "launcher" => std::fs::OpenOptions::new()
+                        .append(true)
+                        .open(&file)?
+                        .write_all(b"changed")?,
+                    "version" => {
+                        std::fs::write(root.join("version.txt"), "codex-cli 0.168.0-fixture")?
+                    }
+                    "configuration" => {
+                        changed_step.runtime.as_mut().unwrap().model = "cli:codex:other".into()
+                    }
+                    "provider" => {
+                        changed_step.runtime.as_mut().unwrap().provider =
+                            "personal.github-copilot".into()
+                    }
+                    "ai-service" => {
+                        changed_step.runtime.as_mut().unwrap().provider =
+                            super::super::ai_service::PROVIDER.into()
+                    }
+                    "auto-missing" => {
+                        std::env::set_var("HIMIND_CODEX_EXECUTABLE", workspace.join("missing.exe"))
+                    }
+                    "lease" => {
+                        connection.execute(
+                            "UPDATE local_run_leases SET expires_at=0 WHERE run_id=?1",
+                            [&run.run_id],
+                        )?;
+                    }
+                    _ => {}
+                }
+                let error = execute(&changed_step)
+                    .err()
+                    .expect("must not repeat work")
+                    .to_string();
+                assert!(
+                    error.contains(match self.mode {
+                        "review" | "replay" | "mixed" | "auto" =>
+                            "refusing duplicate provider execution",
+                        "auto-missing" => "CODEX_EXECUTABLE_UNAVAILABLE",
+                        "lease" => "WORKFLOW_ACTIVE_ATTEMPT_LEASE_REQUIRED",
+                        _ => "WORKFLOW_EXECUTOR_BINDING_CONFLICT",
+                    }),
+                    "{}: {error}",
+                    self.mode
+                );
+                assert_eq!(
+                    std::fs::read_to_string(workspace.join("provider.invocations"))?
+                        .lines()
+                        .count(),
+                    1
+                );
+                assert_eq!(
+                    self.ledger
+                        .workflow_executor_binding(&run.run_id, &step.id)?,
+                    Some(original)
+                );
+                connection.execute(
+                    "UPDATE local_run_leases SET expires_at=?2 WHERE run_id=?1",
+                    rusqlite::params![run.run_id, chrono::Utc::now().timestamp() + 300],
+                )?;
+                Ok(first)
+            }
+        }
+        let _lock = crate::store::paths::test_env_lock();
+        let env = crate::runtime::process::codex_test_support::Environment::new();
+        struct RestoreCopilot(Option<std::ffi::OsString>);
+        impl Drop for RestoreCopilot {
+            fn drop(&mut self) {
+                match &self.0 {
+                    Some(value) => std::env::set_var("HIMIND_GITHUB_COPILOT_EXECUTABLE", value),
+                    None => std::env::remove_var("HIMIND_GITHUB_COPILOT_EXECUTABLE"),
+                }
+            }
+        }
+        let _restore_copilot = RestoreCopilot(std::env::var_os("HIMIND_GITHUB_COPILOT_EXECUTABLE"));
+        let source = env.root.join("binding-cli.rs");
+        std::fs::write(&source, r##"
+use std::{env,fs,io::{Read,Write}};
+fn main(){
+ let args:Vec<String>=env::args().collect();
+ if args.iter().any(|a|a=="help" || a=="--help"){
+  fs::write(env::current_exe().unwrap().parent().unwrap().join("copilot.probed"),b"probe").unwrap();
+  println!("GitHub Copilot -p -s --no-ask-user --allow-all-tools");return;
+ }
+ if args.iter().any(|a|a=="--version"){
+  let root=std::path::PathBuf::from(env::var_os("HIMIND_AGENT_HOME").unwrap()).parent().unwrap().to_path_buf();
+  println!("{}",fs::read_to_string(root.join("version.txt")).unwrap());return;
+ }
+ let root=env::current_dir().unwrap();
+ writeln!(fs::OpenOptions::new().append(true).create(true).open(root.join("provider.invocations")).unwrap(),"exec").unwrap();
+ let mut input=String::new();std::io::stdin().read_to_string(&mut input).unwrap();fs::write(root.join("provider.prompt"),&input).unwrap();
+ let result=&args.windows(2).find(|a|a[0]=="-o").unwrap()[1];fs::write(result,"{\"passed\":true}").unwrap();
+ let session=root.file_name().unwrap().to_string_lossy();
+ println!("{{\"type\":\"thread.started\",\"thread_id\":\"binding-fixture-{session}\"}}");
+ println!("{{\"type\":\"item.completed\",\"item\":{{\"id\":\"final\",\"type\":\"agent_message\",\"text\":\"{{\\\"passed\\\":true}}\"}}}}");
+ println!("{{\"type\":\"turn.completed\",\"usage\":{{\"input_tokens\":1,\"output_tokens\":1}}}}");
+}
+"##).unwrap();
+        let binary = env.root.join("synthetic.exe");
+        let output = process::hidden_command("rustc")
+            .arg(&source)
+            .args(["--edition=2021", "-C", "debuginfo=0", "-o"])
+            .arg(&binary)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        for mode in [
+            "review",
+            "replay",
+            "mixed",
+            "auto",
+            "auto-missing",
+            "storage",
+            "path",
+            "launcher",
+            "version",
+            "configuration",
+            "provider",
+            "ai-service",
+            "lease",
+            "file-before-spawn",
+            "lease-before-spawn",
+            "auto-runner-retry",
+        ] {
+            let workspace = env.root.join(mode);
+            std::fs::create_dir_all(&workspace).unwrap();
+            let file = workspace.join("Codex 测试 launcher.exe");
+            std::fs::copy(&binary, &file).unwrap();
+            std::env::set_var("HIMIND_CODEX_EXECUTABLE", &file);
+            std::fs::write(env.root.join("version.txt"), "codex-cli 0.167.0-fixture").unwrap();
+            let ledger = LocalRunLedger::new(workspace.join("original.sqlite3"));
+            let runner = WorkflowRunner::with_ledger(ledger.clone());
+            let mut package = role_package(&[]);
+            let mut step = role_step("", "personal.codex", "default", "Synthetic CLI only");
+            if mode == "review" {
+                package.id = "com.himind.mission.verify.synthetic-current-review".into();
+                step.id = "VERIFY".into();
+                step.risk_level = "read_only".into();
+                step.runtime.as_mut().unwrap().model = "cli:codex:selected-review-model".into();
+            }
+            if mode.starts_with("auto") {
+                step.runtime.as_mut().unwrap().provider = "auto".into();
+            }
+            step.runtime.as_mut().unwrap().workspace_path =
+                workspace.to_string_lossy().into_owned();
+            package.supported_runtimes = if mode == "mixed" || mode.starts_with("auto") {
+                vec!["personal.github-copilot".into(), "personal.codex".into()]
+            } else {
+                vec!["personal.codex".into()]
+            };
+            package.steps = vec![step];
+            if mode == "auto-runner-retry" {
+                package.steps[0].on_failure = "continue".into();
+                let mut approve = package.steps[0].clone();
+                approve.id = "APPROVE".into();
+                approve.kind = "manual".into();
+                approve.capability_id.clear();
+                approve.runtime = None;
+                approve.approval_required = true;
+                approve.risk_level = "R3".into();
+                approve.on_failure.clear();
+                approve.depends_on = vec![package.steps[0].id.clone()];
+                package.steps.push(approve);
+            }
+            let input = json!({});
+            let run = runner
+                .start(
+                    "fixture",
+                    &package,
+                    &format!("codex-binding-{mode}"),
+                    &input,
+                )
+                .unwrap();
+            let outcome = runner
+                .run_ready(
+                    &package,
+                    run,
+                    &input,
+                    &Inspect {
+                        mode,
+                        ledger: ledger.clone(),
+                    },
+                )
+                .unwrap();
+            assert_eq!(
+                outcome.run.status,
+                if mode == "storage" || mode.ends_with("before-spawn") {
+                    crate::agent_core_contracts::LocalRunStatus::Failed
+                } else if mode == "auto-runner-retry" {
+                    crate::agent_core_contracts::LocalRunStatus::Waiting
+                } else {
+                    crate::agent_core_contracts::LocalRunStatus::Succeeded
+                },
+                "{mode}: {:?}",
+                outcome.run
+            );
+            if mode == "auto-runner-retry" {
+                let step_id = &package.steps[0].id;
+                let original = ledger
+                    .workflow_executor_binding(&outcome.run.run_id, step_id)
+                    .unwrap()
+                    .unwrap();
+                let copilot = workspace.join("synthetic-copilot.exe");
+                std::fs::copy(&binary, &copilot).unwrap();
+                std::env::set_var("HIMIND_CODEX_EXECUTABLE", workspace.join("missing.exe"));
+                std::env::set_var("HIMIND_GITHUB_COPILOT_EXECUTABLE", &copilot);
+                assert_eq!(
+                    resolve_provider("auto", "default").unwrap(),
+                    "personal.github-copilot"
+                );
+                std::fs::remove_file(workspace.join("copilot.probed")).unwrap();
+                let retry = runner.retry_step(outcome.run, step_id).unwrap();
+                let reopened = WorkflowRunner::with_ledger(LocalRunLedger::new(ledger.path()));
+                let retried = reopened
+                    .run_ready(
+                        &package,
+                        retry,
+                        &input,
+                        &Inspect {
+                            mode,
+                            ledger: ledger.clone(),
+                        },
+                    )
+                    .unwrap();
+                assert_eq!(
+                    retried.run.status,
+                    crate::agent_core_contracts::LocalRunStatus::Waiting
+                );
+                assert_eq!(retried.run.steps[0].attempt, 2);
+                assert_eq!(retried.run.steps[0].runtime_provider, "personal.codex");
+                assert!(retried.run.steps[0]
+                    .error
+                    .contains("CODEX_EXECUTABLE_UNAVAILABLE"));
+                assert_eq!(
+                    ledger
+                        .workflow_executor_binding(&retried.run.run_id, step_id)
+                        .unwrap(),
+                    Some(original)
+                );
+                let records =
+                    serde_json::to_value(ledger.workflow_executor_records(&retried.run)).unwrap();
+                assert_eq!(records[step_id]["state"], "bound");
+                assert_eq!(
+                    std::fs::read_to_string(workspace.join("provider.invocations"))
+                        .unwrap()
+                        .lines()
+                        .count(),
+                    1
+                );
+                assert!(
+                    !workspace.join("copilot.probed").exists(),
+                    "bound retry must not probe an alternative provider"
+                );
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn workflow_acp_original_attempt_pins_custom_profile_before_spawn_and_peer_before_new_session()
+    {
+        use crate::store::local_runs::LocalRunLedger;
+        use crate::workflow::{WorkflowRunner, WorkflowStepExecutor};
+        fn provider(mode: &str) -> &'static str {
+            match mode {
+                "unsupported" | "custom-ledger-claude" => "acp.claude",
+                "selected-opencode" | "selected-opencode-invalid" | "custom-ledger-opencode" => {
+                    "acp.opencode"
+                }
+                _ => "acp.workflow-binding-test",
+            }
+        }
+        struct Inspect {
+            mode: &'static str,
+            ledger: LocalRunLedger,
+        }
+        impl WorkflowStepExecutor for Inspect {
+            fn execute(
+                &self,
+                _: &WorkflowPackage,
+                _: &WorkflowStep,
+                _: &Value,
+            ) -> Result<WorkflowStepExecution, Box<dyn Error>> {
+                panic!("original host attempt required");
+            }
+            fn execute_attempt(
+                &self,
+                package: &WorkflowPackage,
+                step: &WorkflowStep,
+                input: &Value,
+                attempt: &WorkflowStepAttempt<'_>,
+            ) -> Result<WorkflowStepExecution, Box<dyn Error>> {
+                let ledger = self.ledger.clone();
+                let run = attempt.require_active(&ledger, package, step, input)?;
+                let workspace =
+                    std::path::Path::new(&step.runtime.as_ref().unwrap().workspace_path);
+                let provider = provider(self.mode);
+                assert_eq!(run.steps[0].runtime_provider, provider);
+                assert!(ledger
+                    .workflow_executor_binding(&run.run_id, &step.id)?
+                    .is_none());
+                let execute = || {
+                    execute_runtime_step_with_mission_lease(
+                        package,
+                        step,
+                        input,
+                        None,
+                        &|| Ok(false),
+                        None,
+                        None,
+                        Some(attempt),
+                    )
+                };
+                if self.mode == "storage" {
+                    let connection = rusqlite::Connection::open(ledger.path())?;
+                    connection.execute_batch("CREATE TRIGGER reject_executor BEFORE INSERT ON workflow_step_executors BEGIN SELECT RAISE(ABORT,'synthetic storage failure'); END;")?;
+                    assert!(execute()
+                        .unwrap_err()
+                        .to_string()
+                        .contains("synthetic storage failure"));
+                    assert!(!workspace.join("methods.jsonl").exists());
+                    connection.execute_batch("DROP TRIGGER reject_executor")?;
+                }
+                if self.mode == "selected-opencode-invalid" {
+                    let error = execute().unwrap_err();
+                    assert!(
+                        error
+                            .to_string()
+                            .contains("OPENCODE_NATIVE_EXECUTABLE_REQUIRED"),
+                        "{error}"
+                    );
+                    assert!(!workspace.join("methods.jsonl").exists());
+                    assert!(ledger
+                        .workflow_executor_binding(&run.run_id, &step.id)?
+                        .is_none());
+                    return Err(error);
+                }
+                if self.mode == "unsupported" {
+                    let error = execute().unwrap_err();
+                    assert!(
+                        error.to_string().contains("ACP_CLAUDE_ADAPTER_UNSUPPORTED"),
+                        "{error}"
+                    );
+                    let retained = ledger
+                        .workflow_executor_binding(&run.run_id, &step.id)?
+                        .unwrap();
+                    assert_eq!(
+                        retained.version.reported_name.as_deref(),
+                        Some("Synthetic ACP")
+                    );
+                    assert_eq!(
+                        retained.version.reported_version.as_deref(),
+                        Some("peer-one")
+                    );
+                    let methods = std::fs::read_to_string(workspace.join("methods.jsonl"))?;
+                    assert_eq!(methods.lines().collect::<Vec<_>>(), vec!["initialize"]);
+                    return Err(error);
+                }
+                let original = execute()?;
+                let bound = ledger
+                    .workflow_executor_binding(&run.run_id, &step.id)?
+                    .unwrap();
+                assert_eq!(bound.instance.provider_id, provider);
+                if self.mode == "review" {
+                    let observation =
+                        &original.output["acp"]["installation"]["current_review_invocation"];
+                    assert_eq!(observation["run_id"], run.run_id);
+                    assert_eq!(
+                        observation["executor_binding"],
+                        serde_json::to_value(&bound)?
+                    );
+                    assert_eq!(
+                        observation["executor_binding"]["version"]["reported_version"],
+                        "peer-one"
+                    );
+                    assert_eq!(
+                        observation["stage"],
+                        "after_acp_configuration_before_prompt"
+                    );
+                    assert_eq!(observation["selection"]["selected_model"], "fixture-model");
+                    assert_eq!(observation["selection"]["permission_policy"], "deny");
+                    let prompt = std::fs::read_to_string(workspace.join("provider.prompt"))?;
+                    assert!(prompt.contains(&serde_json::to_string(observation)?));
+                }
+                assert_eq!(
+                    bound.instance.instance_id,
+                    if self.mode == "selected-opencode" {
+                        "acp.selected-opencode"
+                    } else {
+                        provider
+                    }
+                );
+                if self.mode == "selected-opencode" {
+                    assert_eq!(
+                        original.output["acp"]["installation"]["instance_id"],
+                        "acp.selected-opencode"
+                    );
+                }
+                assert!(bound.instance.executable.is_absolute());
+                assert_eq!(
+                    bound.version.reported_version.as_deref(),
+                    if self.mode == "unknown" {
+                        None
+                    } else {
+                        Some("peer-one")
+                    }
+                );
+                let initial = std::fs::read_to_string(workspace.join("methods.jsonl"))?;
+                assert_eq!(
+                    initial
+                        .lines()
+                        .filter(|line| *line == "session/prompt")
+                        .count(),
+                    1
+                );
+                match self.mode {
+                    "selected-opencode" => {
+                        std::env::set_var("HIMIND_ACP_STDIO_PROFILES_JSON", "{}")
+                    }
+                    "configuration" => {
+                        let mut profiles: Value = serde_json::from_str(&std::env::var(
+                            "HIMIND_ACP_STDIO_PROFILES_JSON",
+                        )?)?;
+                        profiles["workflow-binding-test"]["version"] =
+                            json!("changed-configured-version");
+                        std::env::set_var("HIMIND_ACP_STDIO_PROFILES_JSON", profiles.to_string());
+                    }
+                    "peer" => std::fs::write(workspace.join("peer-version.txt"), "peer-two")?,
+                    "lease" => {
+                        rusqlite::Connection::open(ledger.path())?.execute(
+                            "UPDATE local_run_leases SET expires_at=0 WHERE run_id=?1",
+                            [&run.run_id],
+                        )?;
+                    }
+                    _ => return Ok(original),
+                }
+                let error = execute().unwrap_err().to_string();
+                assert!(
+                    error.contains(if self.mode == "selected-opencode" {
+                        "OPENCODE_PROFILE_UNAVAILABLE"
+                    } else if self.mode == "lease" {
+                        "WORKFLOW_ACTIVE_ATTEMPT_LEASE_REQUIRED"
+                    } else {
+                        "WORKFLOW_EXECUTOR_BINDING_CONFLICT"
+                    }),
+                    "{error}"
+                );
+                let methods = std::fs::read_to_string(workspace.join("methods.jsonl"))?;
+                assert_eq!(
+                    methods
+                        .lines()
+                        .filter(|line| *line == "session/new")
+                        .count(),
+                    1
+                );
+                assert_eq!(
+                    methods
+                        .lines()
+                        .filter(|line| *line == "session/prompt")
+                        .count(),
+                    1
+                );
+                assert_eq!(
+                    methods.lines().filter(|line| *line == "initialize").count(),
+                    if self.mode == "peer" { 2 } else { 1 }
+                );
+                assert_eq!(
+                    ledger.workflow_executor_binding(&run.run_id, &step.id)?,
+                    Some(bound)
+                );
+                if self.mode == "lease" {
+                    rusqlite::Connection::open(ledger.path())?.execute(
+                        "UPDATE local_run_leases SET expires_at=?2 WHERE run_id=?1",
+                        rusqlite::params![run.run_id, chrono::Utc::now().timestamp() + 300],
+                    )?;
+                }
+                Ok(original)
+            }
+        }
+        let _lock = crate::store::paths::test_env_lock();
+        let env = crate::runtime::process::codex_test_support::Environment::new();
+        struct ProfileEnv(Option<std::ffi::OsString>);
+        impl Drop for ProfileEnv {
+            fn drop(&mut self) {
+                match &self.0 {
+                    Some(value) => std::env::set_var("HIMIND_ACP_STDIO_PROFILES_JSON", value),
+                    None => std::env::remove_var("HIMIND_ACP_STDIO_PROFILES_JSON"),
+                }
+            }
+        }
+        let _profile = ProfileEnv(std::env::var_os("HIMIND_ACP_STDIO_PROFILES_JSON"));
+        for mode in [
+            "review",
+            "selected-opencode",
+            "selected-opencode-invalid",
+            "custom-ledger-claude",
+            "custom-ledger-opencode",
+            "storage",
+            "configuration",
+            "peer",
+            "lease",
+            "unknown",
+            "unsupported",
+            "custom-ledger",
+        ] {
+            let workspace = env.root.join(mode);
+            std::fs::create_dir_all(&workspace).unwrap();
+            let script = workspace.join(if mode.starts_with("selected-opencode") {
+                "acp"
+            } else {
+                "peer.mjs"
+            });
+            std::fs::write(
+                workspace.join("peer-version.txt"),
+                if mode == "unknown" {
+                    "unknown"
+                } else {
+                    "peer-one"
+                },
+            )
+            .unwrap();
+            std::fs::write(&script,r#"import fs from 'node:fs';import readline from 'node:readline';
+const emit=v=>process.stdout.write(JSON.stringify(v)+'\n');
+for await(const line of readline.createInterface({input:process.stdin})){const r=JSON.parse(line);fs.appendFileSync('methods.jsonl',r.method+'\n');let result;
+if(r.method==='initialize'){const version=fs.readFileSync('peer-version.txt','utf8');result={protocolVersion:1,agentCapabilities:{},...(version==='unknown'?{}:{agentInfo:{name:'Synthetic ACP',version}})};}
+else if(r.method==='session/new')result={sessionId:'fixture-session',...(process.cwd().endsWith('review')?{configOptions:[{id:'model',name:'Model',category:'model',type:'select',currentValue:'fixture-model',options:[{value:'fixture-model',name:'Fixture'}]}]}:{})};
+else if(r.method==='session/prompt'){fs.writeFileSync('provider.prompt',r.params.prompt[0].text);emit({jsonrpc:'2.0',method:'session/update',params:{sessionId:'fixture-session',update:{sessionUpdate:'agent_message_chunk',content:{type:'text',text:'{"passed":true}'}}}});result={stopReason:'end_turn'};}
+else continue;emit({jsonrpc:'2.0',id:r.id,result});}"#).unwrap();
+            let key = provider(mode).strip_prefix("acp.").unwrap();
+            std::env::set_var("HIMIND_ACP_STDIO_PROFILES_JSON",json!({(key):{"executable":"node","args":[script],"version":"configured-only","permission_policy":"deny"}}).to_string());
+            if mode.starts_with("selected-opencode") {
+                let node = crate::runtime::process::resolve_executable("node").unwrap();
+                let executable = workspace.join(if cfg!(windows) {
+                    "opencode.exe"
+                } else {
+                    "opencode"
+                });
+                std::fs::copy(node, &executable).unwrap();
+                let selected_executable = if mode.ends_with("invalid") {
+                    "node".to_string()
+                } else {
+                    executable.to_string_lossy().into_owned()
+                };
+                std::env::set_var("HIMIND_ACP_STDIO_PROFILES_JSON", json!({
+                    "opencode":{"executable":"missing-default-opencode","args":["acp"],"permission_policy":"deny"},
+                    "selected-opencode":{"executable":selected_executable,"args":["acp"],"version":"configured-only","permission_policy":"deny"}
+                }).to_string());
+            }
+            let mut package = role_package(&[]);
+            let mut step = role_step("", provider(mode), "default", "Synthetic protocol only");
+            if mode == "review" {
+                package.id = "com.himind.mission.verify.synthetic-acp-review".into();
+                step.id = "VERIFY".into();
+                step.risk_level = "read_only".into();
+                step.runtime.as_mut().unwrap().model =
+                    "acp:workflow-binding-test:fixture-model".into();
+            }
+            step.runtime.as_mut().unwrap().workspace_path =
+                workspace.to_string_lossy().into_owned();
+            if mode.starts_with("selected-opencode") {
+                step.runtime.as_mut().unwrap().runtime_instance_id =
+                    Some("acp.selected-opencode".into());
+            }
+            if mode == "unsupported" {
+                step.runtime.as_mut().unwrap().permission_mode = "full_access".into();
+            }
+            package.supported_runtimes = vec![step.runtime.as_ref().unwrap().provider.clone()];
+            package.steps = vec![step];
+            let ledger = if mode.starts_with("custom-ledger") {
+                LocalRunLedger::new(workspace.join("workflow.sqlite3"))
+            } else {
+                LocalRunLedger::open_default().unwrap()
+            };
+            let runner = WorkflowRunner::with_ledger(ledger.clone());
+            let input = json!({});
+            let run = runner
+                .start("fixture", &package, &format!("workflow-pin-{mode}"), &input)
+                .unwrap();
+            let outcome = runner
+                .run_ready(&package, run, &input, &Inspect { mode, ledger })
+                .unwrap();
+            assert_eq!(
+                outcome.run.status,
+                if mode == "unsupported" || mode == "selected-opencode-invalid" {
+                    crate::agent_core_contracts::LocalRunStatus::Failed
+                } else {
+                    crate::agent_core_contracts::LocalRunStatus::Succeeded
+                },
+                "{mode}: {:?}",
+                outcome.run
+            );
+        }
+    }
+
+    #[test]
+    fn ai_service_cannot_bypass_a_mismatched_mission_workflow_identity() {
+        let mut package = role_package(&[]);
+        package.id = "com.himind.mission.verify.expected-mission".to_owned();
+        let step = role_step("", super::super::ai_service::PROVIDER, "default", "Review");
+
+        let result = execute_runtime_step(
+            &package,
+            &step,
+            &json!({"mission_id":"unrelated-mission"}),
+            None,
+            &|| Ok(false),
+        );
+
+        assert_eq!(
+            result.err().unwrap().to_string(),
+            "Mission workflow package does not match the supplied Mission identity"
+        );
     }
 
     #[test]
@@ -2366,6 +4189,21 @@ fn main() {
     }
 
     #[test]
+    fn acp_readonly_risk_cannot_inherit_empty_or_full_access_declaration() {
+        for risk in ["read_only", "READ_ONLY", "R1"] {
+            for declared in ["", "full_access", "workspace_write", "read_only"] {
+                assert_eq!(super::acp_permission_mode(risk, declared), "read_only");
+            }
+        }
+        // Ordinary unmarked workflows retain their configured legacy policy.
+        assert_eq!(super::acp_permission_mode("R2", ""), "");
+        assert_eq!(
+            super::acp_permission_mode("R2", "full_access"),
+            "full_access"
+        );
+    }
+
+    #[test]
     fn acp_model_alias_is_split_and_provider_matched() {
         let extracted =
             strip_acp_model_prefix("acp.claude", Some("acp:claude:claude-sonnet-4-5")).unwrap();
@@ -2520,7 +4358,7 @@ fn main() {
 
     #[cfg(windows)]
     #[test]
-    fn mission_codex_native_schema_reaches_cli_and_is_cleaned_up() {
+    fn mission_codex_native_schema_and_standalone_identity_reach_cli() {
         use crate::runtime::process::codex_test_support::Environment;
         let _lock = crate::store::paths::test_env_lock();
         let env = Environment::new();
@@ -2530,6 +4368,9 @@ use std::{env,fs,io::{Read,Write}};
 fn main(){
  let args:Vec<String>=env::args().collect();
  if args.iter().any(|a|a=="--version"){println!("codex-cli 0.169.0-schema-fixture");return;}
+ assert!(env::var_os("CODEX_WINDOWS_REGISTERED_CORE").is_none(),"inherited Desktop Core identity");
+ assert!(env::var_os("CODEX_WINDOWS_SANDBOX_PACKAGE_FAMILY").is_none(),"inherited Desktop package identity");
+ assert!(args.windows(2).any(|a|a[0]=="-s" && a[1]=="read-only"),"native read-only sandbox changed");
  let root=env::current_dir().unwrap();
  let schema=&args.windows(2).find(|a|a[0]=="--output-schema").expect("native schema argument missing")[1];
  fs::copy(schema,root.join("schema-seen.json")).unwrap();
@@ -2560,6 +4401,14 @@ fn main(){
         let mut package = role_package(&[]);
         package.id = "com.himind.mission.schema-test".into();
         let schema = mission_codex_report_schema(&package, &json!({})).unwrap();
+        let desktop_identity = [
+            "CODEX_WINDOWS_REGISTERED_CORE",
+            "CODEX_WINDOWS_SANDBOX_PACKAGE_FAMILY",
+        ]
+        .map(|key| (key, std::env::var_os(key)));
+        for (key, _) in &desktop_identity {
+            std::env::set_var(key, "desktop-parent-fixture");
+        }
         let result = execute_codex_outcome_with_resources(
             env.root.to_str().unwrap(),
             "native schema fixture",
@@ -2571,8 +4420,15 @@ fn main(){
             None,
             Some("schema-fixture-attempt"),
             Some(&schema),
-        )
-        .unwrap();
+            None,
+        );
+        for (key, value) in desktop_identity {
+            match value {
+                Some(value) => std::env::set_var(key, value),
+                None => std::env::remove_var(key),
+            }
+        }
+        let result = result.unwrap();
         assert_eq!(
             serde_json::from_str::<Value>(&result.text).unwrap()["passed"],
             true

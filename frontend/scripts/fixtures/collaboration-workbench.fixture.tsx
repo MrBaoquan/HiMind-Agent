@@ -11,10 +11,10 @@ const binding={role_id:'software',expert:pin,executor:'personal.codex',service_i
 const makeTask=(id,title,depends_on=[],executor='personal.codex')=>({spec:{id,title,objective:'完成当前已确认的职责，交付可验证结果。',depends_on,read_paths:['src'],write_paths:['src/'+id],acceptance_criteria:['必需检查与独立验收通过'],required_checks:[],execution:{...binding,executor},repair_of:''},status:'running',attempt_run_id:'run-'+id,verification_run_id:'',verification_passed:null,evidence_refs:[]});
 let tasks=[makeTask('ui','界面导航与交互反馈',[],'himind.builtin'),makeTask('data','内容数据适配与存储'),makeTask('qa','整合与独立验收',['ui','data'])];tasks[2].status='blocked';
 let mission={schema_version:'mission.v1',mission_id:'fixture-workbench',title:'展项体验升级 · 桌面协作工作台',objective:'优化界面与内容读取，交付实际验证成果。',status:'active',workspace:{root:'F:/fixture/exhibit',read_scope:['.'],write_scope:['src'],permission_mode:'full_access',adjustment_mode:'automatic'},acceptance_criteria:['界面和内容读取通过验收'],plan_revision:3,plan_sha256:'plan3',plan_summary:'两个独立分支并行，依赖满足后整合验收。',required_acceptance:[],proposed_tasks:tasks.map(t=>t.spec),budget:null,usage:null,handoff:{source_client:'codex',context_summary:''},workflow:null,assignment:{roles:[{...binding,label:'软件工程专家'}],task_roles:[],applied_by:'fixture',applied_at:new Date().toISOString(),recommended:false},confirmation:{plan_sha256:'plan3',selected_task_ids:['ui','data','qa'],approved_paths:['src'],approved_absolute_read_paths:[],approved_absolute_write_paths:[],confirmed_by:'fixture',confirmed_at:new Date().toISOString()},tasks,created_at:new Date().toISOString(),updated_at:new Date().toISOString()};
-let events=[],offline=false;
+let events=[],offline=false,continuationError=false;
 const event=(type,payload={},summary='Fixture event',task_id=null)=>{const sequence=events.length+1;const e={event_id:'event-'+sequence,mission_id:mission.mission_id,sequence,event_type:type,payload,summary,task_id,occurred_at:new Date().toISOString()};events.push(e);return e};
 const proposal={mission_id:mission.mission_id,request_id:'change-offline',instruction_request_id:'request-offline',expected_plan_revision:3,expected_plan_sha256:'plan3',summary:'新增离线运行支持；界面工作继续',rationale:'增加存储与离线验收，只确认新增范围。',added_roles:[],added_tasks:[{...tasks[1].spec,id:'offline',title:'实现离线存储和恢复',depends_on:[]}],updates:[{task_id:'qa',depends_on:['ui','data','offline'],acceptance_criteria:['原界面与离线恢复均通过'],required_checks:['node --test']}],cancel_task_ids:[],required_acceptance:['断网后仍能读取已保存内容']};
-const wait=()=>({contract_version:'mission.wait.v1',plan_sha256:mission.plan_sha256,cursor:events.length,reason:'not_waiting',actor:'none',can_increase_budget:false,can_resume:false,environment_blocked:false});
+const wait=()=>({contract_version:'mission.wait.v1',plan_sha256:mission.plan_sha256,cursor:events.length,reason:mission.status==='waiting'?'manual_pause':'not_waiting',actor:mission.status==='waiting'?'user':'none',can_increase_budget:false,can_resume:mission.status==='waiting',environment_blocked:false});
 const snapshot=()=>({...mission,effective_wait:wait()});
 const activities=()=>mission.tasks.filter(t=>t.status==='running'||(t.status==='awaiting_verification'&&t.verification_run_id)).map(t=>({id:t.status==='running'?t.attempt_run_id:t.verification_run_id,workflow_run_id:t.status==='running'?t.attempt_run_id:t.verification_run_id,mission_id:mission.mission_id,mission_task_id:t.spec.id,source:'workflow',title:t.spec.title,status:'running',created_at:mission.created_at,updated_at:new Date().toISOString(),workspace_root:mission.workspace.root}));
 agentApi.missionSnapshot=async()=>{if(offline)throw new Error('Fixture connection disconnected');return {mission:snapshot(),events:[...events],cursor:events.length,requires_snapshot:false}};
@@ -25,15 +25,23 @@ agentApi.withdrawMissionInstruction=async()=>({status:'not_applied'});
 agentApi.getMediaProviderCatalog=async()=>({providers:[]});
 agentApi.saveMissionWorkflow=async(id,workflowId,version,name)=>{window.workbenchFixture.savedWorkflow={missionId:id,workflowId,version,name};return {package:{id:workflowId,version,name},package_digest:'saved-fixture-digest'};};
 const forbidden=async()=>{throw new Error('Only explicit in-memory fixture mutations permitted')};
-for(const method of ['dispatchNextMissionTask','generateMissionPlan','createMissionHandoff','assignMissionRoles','controlMission'])agentApi[method]=forbidden;
+for(const method of ['dispatchNextMissionTask','generateMissionPlan','createMissionHandoff','assignMissionRoles'])agentApi[method]=forbidden;
+agentApi.controlMission=async(id,action)=>{if(action!=='resume')return forbidden();mission.status='active';event('mission_resumed');return snapshot();};
+agentApi.requestScheduledMissionContinuation=async()=>{if(continuationError)throw new Error('Fixture continuation contract rejected');return {id:'fixture-continuation',status:'approved'};};
+agentApi.enableScheduledMissionContinuation=async()=>({status:'active'});
 function App(){
  const [version,setVersion]=useState(0);
  const [page,setPage]=useState('tasks');
  const catalog={missions:[snapshot()],activities:activities(),loading:false,error:'',refresh,upsert:noop};
  window.workbenchFixture={...(window.workbenchFixture||{submissions:[]}),setScene(scene){
   offline=scene==='disconnected';
+  continuationError=scene==='continuation-error';
+  mission.handoff.source_client='codex';
   mission.status=scene==='completed'?'completed':'active';
   mission.tasks=tasks.map(t=>({...t,spec:{...t.spec}}));
+  if(scene==='long-content')for(const task of mission.tasks){task.spec.title+=' · 长任务标题'.repeat(6);task.spec.objective='保留既有任务及实际检查证据，仅完成当前已批准的剩余工作。'.repeat(12)+' request_'+ 'a'.repeat(180);}
+  if(scene==='empty'){mission.status='draft';mission.tasks=[];}
+  if(scene==='continuation'||scene==='continuation-error'){mission.status='waiting';mission.handoff.source_client='scheduler-candidate';mission.workspace.execution_mode='native_tools';mission.tasks=mission.tasks.map(t=>({...t,status:'ready'}));}
   if(scene==='waiting')mission.tasks[1].status='ready';
   if(scene==='failed')mission.tasks[1].status='failed';
   if(scene==='verification'){mission.tasks[0].status='completed';mission.tasks[1].status='completed';mission.tasks[2]={...mission.tasks[2],status:'awaiting_verification',verification_run_id:'verify-qa'};}

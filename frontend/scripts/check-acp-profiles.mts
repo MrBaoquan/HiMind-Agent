@@ -6,6 +6,7 @@ import {
   acpPolicyOptions,
   acpPresets,
   acpProfileStatus,
+  acpInstallationView,
   bareProviderId,
   executableName,
   formatCommand,
@@ -106,9 +107,9 @@ assert.deepEqual(acpProfileStatus({ ...baseProfile, enabled: false }, { provider
   reason: '',
 });
 assert.deepEqual(acpProfileStatus(baseProfile, { provider: 'acp.codex', status: 'ready' }), {
-  tone: 'success',
-  label: '已就绪',
-  reason: '',
+  tone: 'neutral',
+  label: '待验证',
+  reason: '未提供有效安装诊断。',
 });
 
 // 任何「不可用 / 配置异常」都必须给得出原因，否则用户只看到一个红色标签。
@@ -187,4 +188,73 @@ assert.equal(presetVersion(opencodePreset, { opencode: { available: true, path: 
 assert.equal(presetVersion(opencodePreset, {}), opencodePreset.version);
 assert.equal(presetVersion(acpPresets[0], {}), '1.12.0');
 
-console.log('acp profile checks passed（命令解析 / ID 派生 / 状态判读 / 4 个预设）');
+const passiveInstallation = {
+  schema_version: 'runtime_installation.v1', provider_id: baseProfile.provider_id,
+  instance_id: baseProfile.provider_id, execution_type: 'acp', configuration_source: 'agent',
+  configured_executable: 'npx', resolved_executable: 'C:\\Program Files\\nodejs\\npx.cmd',
+  executable_kind: 'bootstrap', configured_version: 'user-version', detected_version: null,
+  detected_version_source: null, checked_at: '2026-11-25T13:00:00Z', readiness_scope: 'configuration_only',
+  checks: {
+    configuration: { status: 'passed', reason: 'permission_policy_valid' },
+    executable: { status: 'found', reason: 'absolute_file_resolved' },
+    process: { status: 'not_probed', reason: 'configuration_refresh_does_not_launch_commands' },
+    adapter: { status: 'not_probed', reason: 'launcher_presence_does_not_verify_adapter' },
+    authentication: { status: 'not_probed', reason: 'no_authentication_observation' },
+    protocol: { status: 'not_probed', reason: 'no_acp_initialize_observation' },
+    inference: { status: 'not_probed', reason: 'no_prompt_sent' },
+  },
+};
+const installationProvider = (installation: unknown) => ({ provider: baseProfile.provider_id, status: 'ready', capabilities: { installation } });
+const passive = acpInstallationView(baseProfile, installationProvider(passiveInstallation));
+assert.equal(passive.available, true);
+assert.equal(passive.launchable, true);
+assert.equal(passive.summary.label, '启动项可用');
+assert.equal(passive.summary.tone, 'neutral');
+assert.equal(passive.checks.length, 7);
+assert.equal(passive.checks.filter(check => check.state === 'not_probed').length, 5);
+assert.equal(passive.fields.find(field => field.label === '填写版本')?.value, 'user-version');
+assert.equal(passive.fields.find(field => field.label === '实测适配器版本')?.value, '未测得');
+assert.equal(passive.fields.find(field => field.label === '解析路径')?.value, passiveInstallation.resolved_executable);
+assert.equal(acpProfileStatus(baseProfile, installationProvider(passiveInstallation)).label, '启动项可用');
+
+// initialize-only is a handshake observation, never authentication or inference.
+const initialized = { ...passiveInstallation, readiness_scope: 'initialize_only', detected_version: 'actual-2.0', detected_version_source: 'acp_initialize', checks: {
+  ...passiveInstallation.checks, process: { status: 'started', reason: 'owned_process_spawned' },
+  protocol: { status: 'passed', reason: 'initialize_accepted' }, adapter: { status: 'reported', reason: 'initialize_agent_info' },
+} };
+const initializedView = acpInstallationView(baseProfile, installationProvider(initialized));
+assert.equal(initializedView.summary.label, '握手通过');
+assert.equal(initializedView.fields.find(field => field.label === '实测适配器版本')?.value, 'actual-2.0');
+assert.equal(initializedView.checks.find(check => check.id === 'authentication')?.state, 'not_probed');
+assert.equal(initializedView.checks.find(check => check.id === 'inference')?.state, 'not_probed');
+for (const [scope, field, state, label] of [
+  ['configuration_only', 'configuration', 'failed', '配置异常'],
+  ['configuration_only', 'executable', 'unavailable', '程序未找到'],
+  ['initialize_only', 'process', 'failed', '启动失败'],
+  ['initialize_only', 'adapter', 'failed', '适配器异常'],
+  ['initialize_only', 'protocol', 'failed', '握手失败'],
+]) {
+  const report = { ...passiveInstallation, readiness_scope: scope, checks: { ...passiveInstallation.checks, [field]: { status: state, reason: 'PRIVATE_REMOTE_ERROR' } } };
+  const result = acpInstallationView(baseProfile, installationProvider(report));
+  assert.equal(result.summary.label, label);
+  assert.equal(result.summary.tone, 'danger');
+  assert.ok(!JSON.stringify(result).includes('PRIVATE_REMOTE_ERROR'));
+}
+for (const report of [null, [], 'broken', {}, { ...passiveInstallation, schema_version: 'future' },
+  { ...passiveInstallation, instance_id: 'acp.other' }, { ...passiveInstallation, provider_id: 'acp.other' },
+  { ...passiveInstallation, execution_type: 'native_cli' }, { ...passiveInstallation, checks: [] },
+  { ...passiveInstallation, readiness_scope: 'unknown' },
+]) {
+  assert.equal(acpInstallationView(baseProfile, installationProvider(report)).available, false);
+  assert.equal(acpProfileStatus(baseProfile, installationProvider(report)).label, '待验证');
+}
+assert.equal(acpInstallationView(baseProfile, { ...installationProvider(passiveInstallation), provider: 'acp.other' }).available, false);
+assert.equal(acpInstallationView(baseProfile, installationProvider({ ...passiveInstallation, resolved_executable: 'relative/path' })).launchable, false);
+assert.equal(acpInstallationView(baseProfile, installationProvider({ ...initialized, detected_version_source: 'user' })).fields.find(field => field.label === '实测适配器版本')?.value, '未测得');
+const forged = acpInstallationView(baseProfile, installationProvider({ ...passiveInstallation, detected_version: 'configured-is-not-detected', detected_version_source: 'acp_initialize', checks: { ...initialized.checks, authentication: { status: 'passed' }, inference: { status: 'passed' } } }));
+assert.equal(forged.summary.label, '启动项可用');
+assert.equal(forged.checks.filter(check => check.state === 'not_probed').length, 5);
+assert.equal(forged.fields.find(field => field.label === '实测适配器版本')?.value, '未测得');
+assert.equal(acpProfileStatus({ ...baseProfile, enabled: false }, installationProvider(passiveInstallation)).label, '已停用');
+assert.equal(acpInstallationView(baseProfile, installationProvider({ ...passiveInstallation, checks: { ...passiveInstallation.checks, configuration: { status: 'future' } } })).launchable, false);
+console.log('acp profile checks passed（命令解析 / ID 派生 / 状态判读 / 4 个预设 / 安装身份与七层诊断）');

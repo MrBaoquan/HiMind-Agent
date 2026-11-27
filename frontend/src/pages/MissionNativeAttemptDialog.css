@@ -1,0 +1,19 @@
+.native-attempt-dialog { min-width: 0; }
+.native-attempt-dialog header > div { min-width: 0; }
+.native-attempt-dialog header > .btn { flex-shrink: 0; }
+.native-attempt-dialog p { margin-block: 8px; overflow-wrap: anywhere; }
+.native-attempt-dialog h3 { margin-block: 0 8px; font-size: var(--fs-body); }
+.native-attempt-facts { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px 16px; margin: 0; padding-block: 12px; border-block: 1px solid var(--border); }
+.native-attempt-facts dt, .native-attempt-events time { color: var(--text-muted); font-size: var(--fs-meta); }
+.native-attempt-facts dd { margin: 4px 0 0; overflow-wrap: anywhere; }
+.native-attempt-confirm { display: grid; gap: 12px; }
+.native-attempt-confirm > label { display: flex; gap: 8px; align-items: center; min-height: 32px; }
+.native-attempt-confirm input { flex-shrink: 0; }
+.native-attempt-events { display: grid; gap: 8px; padding-left: 24px; max-height: 240px; overflow: auto; }
+.native-attempt-events li { padding-block: 4px; overflow-wrap: anywhere; }
+.native-attempt-events small, .native-attempt-events time { display: block; }
+.native-attempt-request, .native-attempt-receipt code { display: block; overflow-wrap: anywhere; }
+@media (max-width: 600px) { .native-attempt-facts { grid-template-columns: minmax(0, 1fr); } }
+
+.native-attempt-kind { display: flex; flex-wrap: wrap; gap: 8px 16px; min-width: 0; margin: 0; padding: 8px 12px; border: 1px solid var(--border); }
+.native-attempt-kind label { display: flex; align-items: center; gap: 8px; min-height: 32px; }

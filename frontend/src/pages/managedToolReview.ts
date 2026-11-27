@@ -23,14 +23,15 @@ export function readManagedFileReview(value: unknown): ManagedToolReview | null 
   }
   const command = value as Partial<ManagedCommandReview>;
   if (command.kind === 'command_result') {
-    if (command.version !== 1 || (command.origin !== 'codex' && command.origin !== 'dsh')
+    if (command.version !== 1 || (command.origin !== 'codex' && command.origin !== 'dsh' && command.origin !== 'claude')
       || !exact(command, ['version', 'kind', 'origin', 'cwd', 'command', 'output', 'exit_code', 'truncated'])
       || typeof command.truncated !== 'boolean'
       || (command.cwd !== null && command.cwd !== '.' && !relative(command.cwd))
       || (command.origin === 'codex' && command.cwd === null)
+      || (command.origin === 'claude' && command.cwd !== null)
       || !text(command.command) || !command.command.trim() || bytes(command.command) > 2048
       || !text(command.output) || bytes(command.output) > 8192
-      || (command.exit_code !== null && (command.origin === 'dsh' || typeof command.exit_code !== 'number'
+      || (command.exit_code !== null && (command.origin === 'dsh' || command.origin === 'claude' || typeof command.exit_code !== 'number'
         || !Number.isInteger(command.exit_code) || command.exit_code < -2147483648 || command.exit_code > 2147483647))) return null;
     return command as ManagedCommandReview;
   }

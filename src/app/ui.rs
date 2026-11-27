@@ -35,6 +35,11 @@ static MAIN_PAGE_STATE: OnceLock<Arc<AtomicU8>> = OnceLock::new();
 static TRAY_ICON_HANDLE: OnceLock<Mutex<Option<tauri::tray::TrayIcon<tauri::Wry>>>> =
     OnceLock::new();
 
+const MAIN_WINDOW_MIN_WIDTH: f64 = 360.0;
+const MAIN_WINDOW_MIN_HEIGHT: f64 = 680.0;
+const APPROVAL_POPUP_SIZE: tauri::LogicalSize<f64> = tauri::LogicalSize::new(390.0, 280.0);
+const APPROVAL_POPUP_MARGIN: f64 = 18.0;
+
 pub(crate) fn run_tauri_app(options: Options) -> Result<(), Box<dyn std::error::Error>> {
     let port = options.local_port;
     // Repair legacy Low-integrity data before Tauri asks WebView2 to open its
@@ -490,13 +495,21 @@ pub(crate) fn run_tauri_app(options: Options) -> Result<(), Box<dyn std::error::
             super::runtime_workspace::set_mission_permission_mode,
             super::runtime_workspace::resolve_runtime_workspace,
             super::mission_commands::control_mission,
+            super::mission_native_attempt::read_mission_executor_events,
+            super::mission_native_attempt::get_mission_attempt_disposition,
+            super::mission_native_attempt::abandon_mission_attempt,
+            super::mission_native_attempt::takeover_mission_attempt,
             super::mission_commands::increase_mission_budget,
+            super::mission_commands::request_scheduled_mission_continuation,
+            super::mission_commands::enable_scheduled_mission_continuation,
             super::mission_commands::list_missions,
             super::mission_commands::get_mission,
             super::mission_commands::propose_mission_plan,
             super::mission_commands::confirm_mission_plan,
             super::mission_commands::add_mission_follow_up_tasks,
             super::mission_commands::get_mission_snapshot,
+            super::mission_commands::get_mission_scheduled_delivery,
+            super::mission_commands::read_mission_scheduled_delivery_artifact,
             super::mission_commands::submit_mission_message_ui,
             super::mission_commands::apply_mission_plan_change_ui,
             super::mission_commands::withdraw_mission_instruction_ui,
@@ -532,6 +545,7 @@ pub(crate) fn run_tauri_app(options: Options) -> Result<(), Box<dyn std::error::
             super::commands::set_capability_routes,
             super::commands::list_ai_service_templates,
             super::commands::list_acp_runtime_profiles,
+            super::commands::probe_acp_runtime_profile,
             super::commands::save_acp_runtime_profile,
             super::commands::set_acp_runtime_profile_enabled,
             super::commands::remove_acp_runtime_profile,
@@ -821,7 +835,7 @@ fn create_main_window(
         WebviewWindowBuilder::new(app, "main", WebviewUrl::App("index.html".into()))
             .title("HiMind Agent")
             .inner_size(1280.0, 820.0)
-            .min_inner_size(1024.0, 680.0)
+            .min_inner_size(MAIN_WINDOW_MIN_WIDTH, MAIN_WINDOW_MIN_HEIGHT)
             .visible(false)
             .decorations(false)
             .resizable(true)
@@ -1102,8 +1116,8 @@ fn setup_tray(app: &tauri::App, port: u16) -> Result<(), Box<dyn std::error::Err
             }
             "approvals" => {
                 if let Some(window) = app.get_webview_window("approval-popup") {
-                    let _ = window.show();
                     let _ = window.unminimize();
+                    show_approval_popup(app, &window);
                     let _ = window.set_focus();
                 } else {
                     show_main_window(app);
@@ -1225,7 +1239,7 @@ fn setup_approval_popup(app: &tauri::App) -> Result<(), Box<dyn std::error::Erro
         return Ok(());
     }
 
-    let window = WebviewWindowBuilder::new(
+    WebviewWindowBuilder::new(
         handle,
         "approval-popup",
         WebviewUrl::App("approval-popup.html".into()),
@@ -1233,13 +1247,12 @@ fn setup_approval_popup(app: &tauri::App) -> Result<(), Box<dyn std::error::Erro
     .title("审批提醒")
     .visible(false)
     .decorations(false)
+    .shadow(false)
     .resizable(false)
     .always_on_top(true)
     .skip_taskbar(true)
-    .inner_size(390.0, 280.0)
+    .inner_size(APPROVAL_POPUP_SIZE.width, APPROVAL_POPUP_SIZE.height)
     .build()?;
-
-    position_approval_popup(&app.handle(), &window);
     Ok(())
 }
 
@@ -1270,8 +1283,9 @@ fn start_approval_popup_watcher(app: tauri::AppHandle, approval_manager: Arc<App
                 .unwrap_or_default();
             let signature = format!("{}:{}", pending.len(), latest);
             if !popup_visible || signature != last_signature {
-                position_approval_popup(&app, &window);
-                let _ = window.show();
+                // Keep the monitor move, DPI resize and show ordered on the UI thread.
+                let handle = app.clone();
+                let _ = app.run_on_main_thread(move || show_approval_popup(&handle, &window));
                 popup_visible = true;
                 last_signature = signature;
             }
@@ -1281,19 +1295,95 @@ fn start_approval_popup_watcher(app: tauri::AppHandle, approval_manager: Arc<App
     });
 }
 
-fn position_approval_popup(manager: &tauri::AppHandle, window: &tauri::WebviewWindow) {
-    let Ok(Some(monitor)) = manager.primary_monitor() else {
-        return;
-    };
+fn show_approval_popup(app: &tauri::AppHandle, window: &tauri::WebviewWindow) {
+    let monitor = app
+        .get_webview_window("main")
+        .filter(|main| main.is_visible().unwrap_or(false) && !main.is_minimized().unwrap_or(true))
+        .and_then(|main| main.current_monitor().ok().flatten())
+        .or_else(|| {
+            let cursor = app.cursor_position().ok()?;
+            app.monitor_from_point(cursor.x, cursor.y).ok().flatten()
+        })
+        .or_else(|| app.primary_monitor().ok().flatten());
+    if let Some(monitor) = monitor.filter(|monitor| {
+        let size = monitor.work_area().size;
+        size.width > 0 && size.height > 0
+    }) {
+        let work = *monitor.work_area();
+        let scale = monitor.scale_factor();
+        let desired = APPROVAL_POPUP_SIZE.to_physical::<u32>(scale);
+        let margin = (APPROVAL_POPUP_MARGIN * scale).round() as u32;
+        let (x, width) =
+            fit_approval_popup_axis(work.position.x, work.size.width, desired.width, margin);
+        let (y, height) =
+            fit_approval_popup_axis(work.position.y, work.size.height, desired.height, margin);
 
-    let monitor_position = monitor.position();
-    let monitor_size = monitor.size();
-    let popup_width: i32 = 390;
-    let popup_height: i32 = 280;
-    let margin: i32 = 18;
-    let x = monitor_position.x + monitor_size.width as i32 - popup_width - margin;
-    let y = monitor_position.y + monitor_size.height as i32 - popup_height - margin;
-    let _ = window.set_position(tauri::Position::Physical(PhysicalPosition::new(x, y)));
+        // Enter the target monitor before sizing: Windows can apply its own
+        // rectangle on a DPI transition. The old rectangle might straddle
+        // the old monitor if moved directly to the new bottom-right edge.
+        if window
+            .current_monitor()
+            .ok()
+            .flatten()
+            .is_none_or(|current| current.position() != monitor.position())
+        {
+            let _ = window.set_position(work.position);
+        }
+        let _ = window.set_size(tauri::PhysicalSize::new(width, height));
+        let _ = window.set_position(PhysicalPosition::new(x, y));
+    }
+    let _ = window.show();
+}
+
+/// Anchor at the trailing edge of one physical work-area axis. On very
+/// small displays, give the window the full usable span before clipping it.
+fn fit_approval_popup_axis(origin: i32, available: u32, desired: u32, margin: u32) -> (i32, u32) {
+    let inset = margin.min(available.saturating_sub(desired) / 2);
+    let size = desired.min(available).max(1);
+    let offset = available.saturating_sub(size).saturating_sub(inset);
+    ((i64::from(origin) + i64::from(offset)) as i32, size)
+}
+
+#[cfg(test)]
+mod approval_popup_geometry_tests {
+    use super::fit_approval_popup_axis;
+
+    fn assert_fits(
+        origin: i32,
+        available: u32,
+        desired: u32,
+        margin: u32,
+        expected_position: i32,
+        expected_size: u32,
+    ) {
+        let (position, size) = fit_approval_popup_axis(origin, available, desired, margin);
+        assert_eq!((position, size), (expected_position, expected_size));
+
+        let start = i64::from(position);
+        let end = start + i64::from(size);
+        let work_start = i64::from(origin);
+        let work_end = work_start + i64::from(available);
+        assert!(start >= work_start, "window starts before the work area");
+        assert!(end <= work_end, "window extends past the work area");
+    }
+
+    #[test]
+    fn anchors_200_percent_window_to_work_area_instead_of_display_bounds() {
+        // 390 logical pixels at 200% is 780 physical pixels; the 96 physical
+        // taskbar makes the work area's bottom edge 1824 rather than 1920.
+        assert_fits(0, 3072, 780, 36, 2256, 780);
+    }
+
+    #[test]
+    fn preserves_negative_monitor_origins_and_centers_an_unavailable_inset() {
+        assert_fits(-1920, 2560, 780, 36, -176, 780);
+        assert_fits(1000, 844, 780, 36, 1032, 780);
+    }
+
+    #[test]
+    fn small_work_area_clips_window_without_crossing_its_origin() {
+        assert_fits(-1280, 600, 780, 36, -1280, 600);
+    }
 }
 
 fn show_main_window(app: &tauri::AppHandle) {
@@ -1345,8 +1435,7 @@ fn open_agent_open_target(app: &tauri::AppHandle, target: crate::AgentOpenTarget
     }
 }
 
-/// 默认窗口按 1280×820 设计；屏幕更小时收进可用区域，最小不低于
-/// 1024×680（与 tauri.conf.json 的 minWidth/minHeight 一致）。
+/// 默认窗口按 1280×820 打开，在小屏幕上按主窗口的尺寸限制收进可用区域。
 fn fit_main_window_to_monitor(app: &tauri::App) {
     let Some(window) = app.get_webview_window("main") else {
         return;
@@ -1358,8 +1447,8 @@ fn fit_main_window_to_monitor(app: &tauri::App) {
     let available_width = monitor.size().width as f64 / scale;
     let available_height = monitor.size().height as f64 / scale;
     // 预留任务栏与窗口边缘，避免默认尺寸刚好压在屏幕边界上。
-    let width = (available_width - 120.0).clamp(1024.0, 1280.0);
-    let height = (available_height - 120.0).clamp(680.0, 820.0);
+    let width = (available_width - 120.0).clamp(MAIN_WINDOW_MIN_WIDTH, 1280.0);
+    let height = (available_height - 120.0).clamp(MAIN_WINDOW_MIN_HEIGHT, 820.0);
     let _ = window.set_size(tauri::LogicalSize::new(width, height));
     let _ = window.center();
 }

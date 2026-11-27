@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import {spawn,execFileSync} from 'node:child_process';
+import {spawn} from 'node:child_process';
 import {createInterface} from 'node:readline';
 import {readFileSync,writeFileSync,appendFileSync,mkdirSync} from 'node:fs';
 import {resolve} from 'node:path';
@@ -8,11 +8,7 @@ import react from '@vitejs/plugin-react';
 import {chromium} from 'playwright';
 import {createRuntime,workspace} from './remediation/service-ui-runtime.mjs';
 
-const runtime=createRuntime('browser');
-// Use the Windows short alias of the same authorized directory. Chromium profile
-// names exceed MAX_PATH under the host's two content-hash directory components.
-const shortTemporary=execFileSync('python',['-c','import ctypes,sys; b=ctypes.create_unicode_buffer(32768); assert ctypes.windll.kernel32.GetShortPathNameW(sys.argv[1],b,len(b)); print(b.value)',runtime.temporary],{encoding:'utf8',windowsHide:true}).trim();
-Object.assign(process.env,{TEMP:shortTemporary,TMP:shortTemporary,TMPDIR:shortTemporary});
+const runtime=createRuntime('browser', { shortTemporary: true });
 const evidence=runtime.directory;
 const state=resolve(evidence,'state');mkdirSync(state);
 const executable=resolve(process.env.SERVICE_UI_RUNTIME_ROOT,'probe/t/debug/mission-ui-store-probe.exe');

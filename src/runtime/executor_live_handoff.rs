@@ -59,6 +59,24 @@ impl LiveHandoff {
         candidate: &str,
         nonce: &str,
     ) -> Result<Self, Box<dyn Error>> {
+        Self::with_executors(
+            workspace,
+            candidate,
+            nonce,
+            [
+                "himind.builtin",
+                "personal.codex",
+                "himind.builtin",
+                "personal.codex",
+            ],
+        )
+    }
+    fn with_executors(
+        workspace: &Path,
+        candidate: &str,
+        nonce: &str,
+        executors: [&str; 4],
+    ) -> Result<Self, Box<dyn Error>> {
         let data = workspace.with_extension("helper-ledgers");
         std::fs::create_dir_all(&data)?;
         let store = MissionStore::new(data.join("mission.sqlite3"));
@@ -81,8 +99,8 @@ impl LiveHandoff {
         let tasks:Vec<Value>=(0..4).map(|i|json!({"id":TASKS[i],"title":TASKS[i],"objective":"Actual runtime dependency transformation, deterministic helper validation only",
             "depends_on":if i==0 {vec![]}else{vec![TASKS[i-1]]},"read_paths":[INPUTS[i],format!("accepted-handoff-{}.json",TASKS[i])],"write_paths":[OUTPUTS[i]],
             "acceptance_criteria":["Fresh nonce and dependency value plus one"],"required_checks":[format!("python handoff-check.py {} {} {}",OUTPUTS[i],41+i,nonce)],
-            "execution":{"executor":if i%2==0 {"himind.builtin"}else{"personal.codex"},"service_id":if i%2==0 {"lucen"}else{""},
-                "model":if i%2==0 {"himind:lucen:gpt-6.1-sol"}else{""},"role_id":"remediation.executor",
+            "execution":{"executor":executors[i],"service_id":if executors[i]=="himind.builtin" {"lucen"}else{""},
+                "model":if executors[i]=="himind.builtin" {"himind:lucen:gpt-6.1-sol"}else{""},"role_id":"remediation.executor",
                 "expert":expert_pin}})).collect();
         let planned=store.propose_plan(&created.mission_id,&serde_json::from_value(json!({"summary":"Isolated live helper handoff","tasks":tasks,
             "required_acceptance":[],"budget":{"max_rounds":20,"max_minutes":10,"max_repair_attempts":2}}))?)?;
@@ -285,7 +303,24 @@ fn executor_live_helper_accepted_scope_baseline_and_checks_are_bound() {
         json!({"value":40,"nonce":nonce}).to_string(),
     )
     .unwrap();
-    let mut helper = LiveHandoff::new(&root, &"a".repeat(64), &nonce).unwrap();
+    let retired_root = root.join("retired");
+    std::fs::create_dir_all(&retired_root).unwrap();
+    let retired = LiveHandoff::new(&retired_root, &"a".repeat(64), &nonce)
+        .err()
+        .expect("the legacy builtin Full Access helper must remain rejected");
+    assert!(retired.to_string().contains("Codex 或 ACP"));
+    let mut helper = LiveHandoff::with_executors(
+        &root,
+        &"a".repeat(64),
+        &nonce,
+        [
+            "acp.deepseek-harness",
+            "personal.codex",
+            "acp.deepseek-harness",
+            "personal.codex",
+        ],
+    )
+    .unwrap();
     let run = helper.begin(0).unwrap();
     std::fs::write(
         root.join("himind-first.json"),

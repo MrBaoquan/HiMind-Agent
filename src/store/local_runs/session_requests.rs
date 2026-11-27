@@ -125,6 +125,16 @@ impl LocalRunLedger {
                 },
             ));
         }
+        // Check visibility in the same write transaction as the intent insert.
+        // Existing receipts still support idempotent reads after soft deletion.
+        if operation == "send"
+            && session_catalog::session_is_deleted_in(
+                &transaction,
+                intent["session_id"].as_str().unwrap_or_default(),
+            )?
+        {
+            return Err("SESSION_DELETED".into());
+        }
         let time = unix_now_string().parse::<i64>()?;
         let payload = serde_json::to_string(intent)?;
         if payload.len() > 65_536 {

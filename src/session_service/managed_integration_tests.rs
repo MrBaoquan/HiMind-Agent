@@ -12,6 +12,128 @@ use std::time::{Duration, Instant};
 const PROFILE: &str = "managed-public-protocol-fixture";
 
 #[test]
+fn recorded_executor_settings_remain_available_offline_without_launch_or_backfill() {
+    let environment = Environment::new();
+    let workspace = crate::extension_workspace::display_path(&environment.root);
+    let ledger = crate::store::local_runs::LocalRunLedger::open_default().unwrap();
+    for (index, provider) in [
+        "personal.codex",
+        "personal.claude",
+        "acp.deepseek-harness",
+        "acp.opencode",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let acp = provider.starts_with("acp.");
+        let value = json!({"schema_version":"session_executor.v1","instance":{
+            "provider_id":provider,"instance_id":format!("recorded-instance-{index}"),
+            "execution_type":if acp {"acp"} else if provider=="personal.codex" {"app_server"} else {"cli"},
+            "configuration_source":"synthetic-host-observation","configuration_sha256":"a".repeat(64),
+            "executable":environment.root.join(format!("absent executable {index}.exe")),
+            "executable_sha256":"b".repeat(64),"executable_hash_scope":"launcher_file_only"},
+            "version":{"configured":"user-entered-version","reported_name":"observed-executor","reported_version":"actual-version",
+                "source":if acp {"acp_initialize"} else {"cli_version"}},"observed_at":"2026-11-25T12:00:00Z"});
+        let executor = serde_json::from_value(value.clone()).unwrap();
+        let session = super::register_managed_session_with_executor(
+            &ledger,
+            provider,
+            &workspace,
+            None,
+            &format!("offline-record-{index}"),
+            Some("read_only"),
+            Some(&executor),
+        )
+        .unwrap();
+        let reopened = crate::store::local_runs::LocalRunLedger::new(ledger.path().to_path_buf());
+        for operation in ["managed_get", "managed_settings", "managed_settings"] {
+            let result = invoke(operation, &json!({"session_id":session.session_id})).unwrap();
+            assert_eq!(result["executor"], json!({"state":"bound","binding":value}));
+            if operation == "managed_settings" {
+                assert_eq!(result["state"], "unavailable");
+            }
+            assert!(!super::runtime::controller::is_available(
+                provider, &workspace
+            ));
+        }
+        assert_eq!(
+            reopened
+                .session_executor_binding(&session.session_id)
+                .unwrap(),
+            Some(executor)
+        );
+        assert!(reopened
+            .list_session_events(&session.session_id, 0, 10)
+            .unwrap()
+            .0
+            .is_empty());
+    }
+    let legacy = super::register_managed_session(
+        &ledger,
+        "personal.codex",
+        &workspace,
+        None,
+        "legacy-no-observation",
+        None,
+    )
+    .unwrap();
+    for operation in ["managed_get", "managed_settings"] {
+        assert_eq!(
+            invoke(operation, &json!({"session_id":legacy.session_id})).unwrap()["executor"],
+            json!({"state":"unbound"})
+        );
+    }
+    assert!(ledger
+        .session_executor_binding(&legacy.session_id)
+        .unwrap()
+        .is_none());
+}
+
+#[test]
+fn malformed_executor_record_is_unavailable_without_exposing_or_repairing_it() {
+    let environment = Environment::new();
+    let workspace = crate::extension_workspace::display_path(&environment.root);
+    let ledger = crate::store::local_runs::LocalRunLedger::open_default().unwrap();
+    let value = json!({"schema_version":"session_executor.v1","instance":{"provider_id":"personal.codex","instance_id":"fixture-instance","execution_type":"app_server","configuration_source":"fixture","configuration_sha256":"a".repeat(64),"executable":environment.root.join("never-launch.exe"),"executable_sha256":"b".repeat(64),"executable_hash_scope":"launcher_file_only"},"version":{"configured":null,"reported_name":"synthetic","reported_version":"v1","source":"cli_version"},"observed_at":"2026-11-25T12:00:00Z"});
+    let executor = serde_json::from_value(value).unwrap();
+    let session = super::register_managed_session_with_executor(
+        &ledger,
+        "personal.codex",
+        &workspace,
+        None,
+        "malformed-record",
+        Some("read_only"),
+        Some(&executor),
+    )
+    .unwrap();
+    let connection = rusqlite::Connection::open(ledger.path()).unwrap();
+    let malformed = r#"{"unexpected":"private-corrupt-marker"}"#;
+    connection
+        .execute(
+            "UPDATE managed_session_executors SET binding_json=?1 WHERE session_id=?2",
+            rusqlite::params![malformed, session.session_id],
+        )
+        .unwrap();
+    for operation in ["managed_get", "managed_settings"] {
+        let result = invoke(operation, &json!({"session_id":session.session_id})).unwrap();
+        assert_eq!(result["executor"], json!({"state":"unavailable"}));
+        assert!(!result.to_string().contains("private-corrupt-marker"));
+        assert!(!super::runtime::controller::is_available(
+            "personal.codex",
+            &workspace
+        ));
+    }
+    let retained: String = connection
+        .query_row(
+            "SELECT binding_json FROM managed_session_executors WHERE session_id=?1",
+            [&session.session_id],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(retained, malformed);
+}
+
+#[test]
 fn retired_embedded_sessions_remain_readable_without_restarting_their_transport() {
     let environment = Environment::new();
     // Keep the native display spelling, as stored by managed_create and old
@@ -209,6 +331,183 @@ fn external_dsh_offline_binding_keeps_legacy_history_independent_and_read_only()
     .unwrap();
     assert_eq!(settings["execution_access"], "read_only");
     assert_eq!(settings["state"], "unavailable");
+    assert!(!super::runtime::controller::is_available(
+        provider, &workspace
+    ));
+}
+
+#[test]
+fn external_dsh_offline_settings_and_status_use_the_same_immutable_native_access() {
+    let mut environment = Environment::new();
+    let absent = environment.root.join("no-official-installation");
+    for name in ["LOCALAPPDATA", "ProgramFiles"] {
+        environment.set(name, absent.clone().into_os_string());
+    }
+    let workspace =
+        crate::workspace_registry::normalize_path(&environment.root.to_string_lossy()).unwrap();
+    let provider = super::runtime::deepseek_harness::PROVIDER;
+    let ledger = crate::store::local_runs::LocalRunLedger::open_default().unwrap();
+    for mode in ["read_only", "workspace_write", "full_access"] {
+        assert_eq!(
+            super::provider::creation_access(provider, Some(mode))
+                .unwrap()
+                .as_deref(),
+            Some(mode)
+        );
+        let reference = super::register_managed_session(
+            &ledger,
+            provider,
+            &workspace,
+            None,
+            &format!("offline-dsh-{mode}"),
+            Some(mode),
+        )
+        .unwrap();
+        for _ in 0..2 {
+            let state = invoke("managed_get", &json!({"session_id":reference.session_id})).unwrap();
+            let settings = invoke(
+                "managed_settings",
+                &json!({"session_id":reference.session_id}),
+            )
+            .unwrap();
+            assert_eq!(state["runtime_capabilities"]["execution_access"], mode);
+            assert_eq!(settings["execution_access"], mode);
+            assert_eq!(settings["state"], "unavailable");
+            assert_eq!(state["turn_state"]["as_of_sequence"], 0);
+        }
+        assert!(!super::runtime::controller::is_available(
+            provider, &workspace
+        ));
+    }
+    let invalid = invoke(
+        "managed_create",
+        &json!({"workspace_root":workspace,"runtime_provider":provider,"execution_access":"workspace_tools","request_id":"dsh-invalid-native-mode"}),
+    );
+    assert!(invalid
+        .unwrap_err()
+        .to_string()
+        .contains("DEEPSEEK_HARNESS_EXECUTION_ACCESS_UNAVAILABLE"));
+    assert_eq!(ledger.list_session_bindings(10, 0).unwrap().1, 3);
+}
+
+#[test]
+fn claude_native_permissions_are_projected_from_durable_binding_without_a_controller() {
+    let environment = Environment::new();
+    let workspace = crate::extension_workspace::display_path(&environment.root);
+    let ledger = crate::store::local_runs::LocalRunLedger::open_default().unwrap();
+    for mode in [None, Some("read_only"), Some("full_access")] {
+        let native = super::runtime::claude::new_native_id().unwrap();
+        let reference = super::register_managed_session(
+            &ledger,
+            "personal.claude",
+            &workspace,
+            None,
+            &native,
+            mode,
+        )
+        .unwrap();
+        let expected = mode.unwrap_or(super::runtime::claude::EXECUTION_ACCESS);
+        for _ in 0..2 {
+            let status =
+                invoke("managed_get", &json!({"session_id":reference.session_id})).unwrap();
+            let settings = invoke(
+                "managed_settings",
+                &json!({"session_id":reference.session_id}),
+            )
+            .unwrap();
+            assert_eq!(status["runtime_capabilities"]["execution_access"], expected);
+            assert_eq!(settings["execution_access"], expected);
+            assert_eq!(status["turn_state"]["as_of_sequence"], 0);
+            assert!(!super::runtime::controller::is_available(
+                "personal.claude",
+                &workspace
+            ));
+        }
+        let other = if mode == Some("full_access") {
+            "read_only"
+        } else {
+            "full_access"
+        };
+        assert!(super::register_managed_session(
+            &ledger,
+            "personal.claude",
+            &workspace,
+            None,
+            &native,
+            Some(other)
+        )
+        .is_err());
+    }
+    let invalid = invoke(
+        "managed_create",
+        &json!({"workspace_root":workspace,"runtime_provider":"personal.claude","execution_access":"workspace_write","request_id":"claude-unsupported-mode"}),
+    );
+    assert!(invalid
+        .unwrap_err()
+        .to_string()
+        .contains("CLAUDE_EXECUTION_ACCESS_UNAVAILABLE"));
+    assert!(ledger
+        .session_request("claude-unsupported-mode")
+        .unwrap()
+        .is_none());
+}
+
+#[test]
+fn opencode_binding_access_history_and_unavailable_runtime_stay_provider_scoped() {
+    let mut environment = Environment::new();
+    let missing = environment.root.join("missing-opencode.exe");
+    environment.set(
+        "HIMIND_ACP_STDIO_PROFILES_JSON",
+        json!({"opencode":{"executable":missing,"args":["acp"]}})
+            .to_string()
+            .into(),
+    );
+    let provider = crate::runtime::acp::managed::OPENCODE_PROVIDER;
+    let workspace =
+        crate::workspace_registry::normalize_path(&environment.root.to_string_lossy()).unwrap();
+    let ledger = crate::store::local_runs::LocalRunLedger::open_default().unwrap();
+    assert!(super::provider::supported(provider));
+    for mode in [None, Some("read_only"), Some("full_access")] {
+        assert_eq!(
+            super::provider::creation_access(provider, mode)
+                .unwrap()
+                .as_deref(),
+            mode
+        );
+        let native = format!("offline-opencode-{}", mode.unwrap_or("legacy"));
+        let reference =
+            super::register_managed_session(&ledger, provider, &workspace, None, &native, mode)
+                .unwrap();
+        assert_eq!(
+            reference.history_session_id.as_deref(),
+            Some(format!("opencode:{native}").as_str())
+        );
+        let state = invoke("managed_get", &json!({"session_id":reference.session_id})).unwrap();
+        let settings = invoke(
+            "managed_settings",
+            &json!({"session_id":reference.session_id}),
+        )
+        .unwrap();
+        for value in [&state["runtime_capabilities"], &settings] {
+            assert_eq!(value["execution_access"], mode.unwrap_or("read_only"));
+        }
+        assert_eq!(
+            state["runtime_capabilities"]["supports_turn_interrupt"],
+            false
+        );
+        assert_eq!(settings["state"], "unavailable");
+        assert_eq!(settings["runtime_provider"], provider);
+        assert_eq!(state["turn_state"]["as_of_sequence"], 0);
+    }
+    for mode in ["workspace_write", "workspace_tools", "text_suggestions"] {
+        let error = invoke("managed_create", &json!({"workspace_root":workspace,"runtime_provider":provider,"execution_access":mode})).unwrap_err().to_string();
+        assert!(error.contains(if mode == "workspace_write" {
+            "OPENCODE_WORKSPACE_SANDBOX_UNAVAILABLE"
+        } else {
+            "OPENCODE_EXECUTION_ACCESS_UNAVAILABLE"
+        }));
+    }
+    assert_eq!(ledger.list_session_bindings(10, 0).unwrap().1, 3);
     assert!(!super::runtime::controller::is_available(
         provider, &workspace
     ));
@@ -565,6 +864,16 @@ fn public_codex_sessions_reuse_protected_cross_process_owner_and_persist_native_
         .as_array()
         .unwrap();
     assert_eq!(messages.len(), 5);
+    let request = invoke(
+        "managed_request_get",
+        &json!({"request_id":"cross-client-first"}),
+    )
+    .unwrap();
+    // Recovery projects failed deliveries only. This first turn was canceled,
+    // so the public contract must include an explicit empty recovery result.
+    assert!(request.get("recovery_message").is_some());
+    assert!(request["recovery_message"].is_null());
+    assert_eq!(request["request"]["payload"], first);
     for content in [&steer["content"], &uncertain["content"]] {
         let matching: Vec<_> = messages
             .iter()
@@ -604,6 +913,105 @@ fn public_codex_sessions_reuse_protected_cross_process_owner_and_persist_native_
         unavailable_capabilities["supports_image_context"],
         cfg!(windows)
     );
+}
+
+#[test]
+fn public_codex_foreign_write_lease_is_rejected_persisted_and_not_replayed() {
+    let environment = Environment::new();
+    let workspace = environment.root.join("Codex public write lease workspace");
+    std::fs::create_dir_all(&workspace).unwrap();
+    let workspace_ref = crate::extension_workspace::display_path(&workspace);
+    let mut owner = PublishedHost(
+        Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "session_service::runtime::codex::tests::controller_fixture_child",
+                "--nocapture",
+            ])
+            .env("HIMIND_CODEX_CONTROLLER_TEST_WORKSPACE", &workspace_ref)
+            .env("HIMIND_CODEX_FIXTURE_ACCESS", "full_access")
+            .env("HIMIND_CODEX_CONTROLLER_TEST_FOREIGN_LEASE", "1")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while !super::runtime::controller::is_available(crate::runtime::PROVIDER_CODEX, &workspace_ref)
+    {
+        assert!(owner.0.try_wait().unwrap().is_none());
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let created = invoke(
+        "managed_create",
+        &json!({"workspace_root":workspace_ref,
+        "runtime_provider":"personal.codex","execution_access":"full_access",
+        "request_id":"codex-lease-create"}),
+    )
+    .unwrap();
+    let id = created["session"]["session_id"].as_str().unwrap();
+    let ledger = crate::store::local_runs::LocalRunLedger::open_default().unwrap();
+    let rejected =
+        json!({"session_id":id,"content":"must not dispatch","request_id":"codex-lease-rejected"});
+    assert_eq!(
+        invoke("managed_send", &rejected).unwrap_err().to_string(),
+        "CODEX_WORKSPACE_WRITE_BUSY"
+    );
+    assert_eq!(
+        ledger
+            .session_request("codex-lease-rejected")
+            .unwrap()
+            .unwrap()
+            .state,
+        "rejected"
+    );
+    assert!(
+        invoke("managed_events", &json!({"session_id":id})).unwrap()["events"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+    owner.0.stdin.as_mut().unwrap().write_all(b"r").unwrap();
+    let release_deadline = Instant::now() + Duration::from_secs(5);
+    while !workspace.join("fixture-foreign-lease-released").is_file() {
+        assert!(owner.0.try_wait().unwrap().is_none());
+        assert!(Instant::now() < release_deadline);
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(
+        invoke("managed_send", &rejected).unwrap_err().to_string(),
+        "SESSION_REQUEST_REJECTED"
+    );
+    assert_eq!(
+        invoke(
+            "managed_request_reconcile",
+            &json!({"request_id":"codex-lease-rejected"})
+        )
+        .unwrap()["request"]["state"],
+        "rejected"
+    );
+    assert!(
+        invoke("managed_events", &json!({"session_id":id})).unwrap()["events"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+    let accepted = invoke(
+        "managed_send",
+        &json!({"session_id":id,"content":"first allowed request",
+        "request_id":"codex-lease-after-release"}),
+    )
+    .unwrap();
+    assert_eq!(accepted["turn_id"], "native-turn-1");
+    invoke(
+        "managed_interrupt",
+        &json!({"session_id":id,"expected_turn_id":"native-turn-1"}),
+    )
+    .unwrap();
+    owner.0.stdin.as_mut().unwrap().write_all(b"x").unwrap();
+    assert!(owner.0.wait().unwrap().success());
 }
 
 #[test]
@@ -780,4 +1188,98 @@ fn public_managed_events_cursor_is_session_bound_and_reads_later_appends_offline
     ] {
         assert!(invoke("managed_events", &input).is_err(), "{input}");
     }
+}
+
+#[test]
+fn public_request_lookup_hides_private_create_records() {
+    let _environment = Environment::new();
+    let ledger = crate::store::local_runs::LocalRunLedger::open_default().unwrap();
+    let request_id = "private-create-lookup-fixture";
+    let (_, before) = ledger
+        .reserve_session_request(
+            request_id,
+            crate::store::local_runs::channel_session_profiles::PERSONAL_CHAT_CREATE_OPERATION,
+            &"a".repeat(64),
+            &json!({"private_fixture_payload":true}),
+        )
+        .unwrap();
+    assert!(ledger.session_request(request_id).unwrap().is_some());
+    assert_eq!(
+        invoke("managed_request_get", &json!({"request_id":request_id}))
+            .unwrap_err()
+            .to_string(),
+        "SESSION_REQUEST_NOT_FOUND"
+    );
+    assert_eq!(
+        serde_json::to_value(ledger.session_request(request_id).unwrap().unwrap()).unwrap(),
+        serde_json::to_value(before).unwrap()
+    );
+}
+
+#[test]
+fn managed_delete_waits_for_send_and_turn_resolution_then_blocks_new_delivery() {
+    let environment = Environment::new();
+    let workspace = crate::extension_workspace::display_path(&environment.root);
+    let ledger = crate::store::local_runs::LocalRunLedger::open_default().unwrap();
+    let reference = super::register_managed_session(
+        &ledger,
+        crate::runtime::PROVIDER_CODEX,
+        &workspace,
+        None,
+        "delete-protection",
+        None,
+    )
+    .unwrap();
+    let id = &reference.session_id;
+    let delete = || invoke("managed_update", &json!({"session_id":id,"deleted":true}));
+    let intent = json!({"session_id":id});
+    let prepared = "catalog-send-prepared";
+    ledger
+        .reserve_session_request(prepared, "send", &"0".repeat(64), &intent)
+        .unwrap();
+    assert_eq!(delete().unwrap_err().to_string(), "SESSION_DELETE_BUSY");
+    ledger
+        .update_session_request(prepared, "prepared", "indeterminate", &intent)
+        .unwrap();
+    assert_eq!(delete().unwrap_err().to_string(), "SESSION_DELETE_BUSY");
+    ledger
+        .update_session_request(prepared, "indeterminate", "accepted", &intent)
+        .unwrap();
+    let event = |kind: &str| {
+        ledger
+            .append_session_event(&super::runtime::events::SessionRuntimeEvent {
+                runtime_provider: reference.runtime_provider.clone(),
+                provider_session_id: reference.provider_session_id.clone(),
+                provider_event_id: kind.into(),
+                provider_sequence: None,
+                turn_id: Some("in-flight-turn".into()),
+                event_type: kind.into(),
+                occurred_at_ms: None,
+                payload: json!({}),
+            })
+            .unwrap()
+            .unwrap()
+    };
+    event("turn.started");
+    assert_eq!(delete().unwrap_err().to_string(), "SESSION_DELETE_BUSY");
+    event("turn.completed");
+    assert_eq!(delete().unwrap()["organization"]["deleted"], true);
+    let request_id = "catalog-send-after-delete";
+    assert_eq!(
+        invoke(
+            "managed_send",
+            &json!({"session_id":id,"content":"No delivery","request_id":request_id}),
+        )
+        .unwrap_err()
+        .to_string(),
+        "SESSION_DELETED"
+    );
+    assert!(ledger.session_request(request_id).unwrap().is_none());
+    assert_eq!(
+        ledger.session_request(prepared).unwrap().unwrap().state,
+        "accepted"
+    );
+    let page = invoke("managed_events", &json!({"session_id":id})).unwrap();
+    assert_eq!(page["turn_state"]["outcome"], "turn.completed");
+    assert_eq!(page["events"].as_array().unwrap().len(), 2);
 }

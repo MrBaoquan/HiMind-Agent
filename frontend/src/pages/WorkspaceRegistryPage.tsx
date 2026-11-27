@@ -79,7 +79,7 @@ function splitList(value: string): string[] {
   return value.split(/[,，]/).map(part => part.trim()).filter(Boolean);
 }
 
-export function WorkspaceRegistryPage() {
+export function WorkspaceRegistryPage({ onOpenWorkflowRun }: { onOpenWorkflowRun?: (id: string) => void }) {
   const confirm = useConfirm();
   const [tab, setTab] = useState<Tab>('projects');
   const [snapshot, setSnapshot] = useState<WorkspaceRegistrySnapshot | null>(null);
@@ -486,7 +486,7 @@ export function WorkspaceRegistryPage() {
       }}><option value="self">仅此项目</option><option value="descendants">包含子项目</option></select></label> : null}
     </>;
     return <section className="workspace-registry workspace-registry-chat">
-      <WorkspaceConversationPanel key={`${selectedProjectId}:${includeChildren}`} projectId={selectedProjectId} includeChildren={includeChildren} paths={scopedPaths} projectLabels={new Map(projectChoices.map(({ id, name }) => [id, name]))} context={context} onRevealResult={(path, sessionId) => managedSessions.revealResult(sessionId, path).then(() => undefined)} />
+      <WorkspaceConversationPanel key={`${selectedProjectId}:${includeChildren}`} projectId={selectedProjectId} includeChildren={includeChildren} paths={scopedPaths} projectLabels={new Map(projectChoices.map(({ id, name }) => [id, name]))} context={context} onRevealResult={(path, sessionId) => managedSessions.revealResult(sessionId, path).then(() => undefined)} onOpenWorkflowRun={onOpenWorkflowRun} />
     </section>;
   }
 

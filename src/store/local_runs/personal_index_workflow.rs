@@ -63,6 +63,7 @@ pub(super) fn task() -> MissionTaskSpec {
         acceptance_criteria: vec![CRITERION.into()],
         required_checks: Vec::new(),
         execution: ExecutionBinding {
+            runtime_instance_id: None,
             expert: None,
             executor: EXECUTOR.into(),
             model: String::new(),
@@ -252,6 +253,7 @@ impl LocalRunLedger {
                 title: TITLE.into(),
                 objective: CRITERION.into(),
                 workspace: MissionWorkspace {
+                    execution_mode: String::new(),
                     root,
                     permission_mode: "workspace_write".into(),
                     adjustment_mode: MissionAdjustmentMode::ConfirmChanges,
@@ -626,6 +628,7 @@ mod tests {
             title: TITLE.into(),
             objective: CRITERION.into(),
             workspace: MissionWorkspace {
+                execution_mode: String::new(),
                 root: fixture_workspace.to_string_lossy().into_owned(),
                 permission_mode: "workspace_write".into(),
                 adjustment_mode: MissionAdjustmentMode::ConfirmChanges,

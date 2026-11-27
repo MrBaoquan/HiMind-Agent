@@ -6,7 +6,7 @@ import { createServer } from 'vite';
 import react from '@vitejs/plugin-react';
 import { chromium } from 'playwright';
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
-const evidence = resolve(root, '../target/conversation-ui/retirement-settings/browser');
+const evidence = process.env.RETIREMENT_UI_EVIDENCE || resolve(root, '../target/conversation-ui/retirement-settings/browser');
 mkdirSync(evidence, { recursive: true });
 const server = await createServer({ root, cacheDir: resolve(evidence, 'vite-cache'), configFile: false, plugins: [react(), {
   name: 'retirement-settings-fixture',
@@ -60,6 +60,34 @@ try {
   assert.deepEqual(await page.evaluate(() => window.retirementFixture.writes), []);
   assert.deepEqual(await page.evaluate(() => window.retirementFixture.deprecatedCalls), []);
   checks.push('new-default-is-codex-without-writing-on-open');
+  for (const query of ['', '?stale=1', '?empty=1']) {
+    await page.goto(url + query);
+    await page.getByRole('button', { name: '运行环境目录', exact: true }).click();
+    assert.equal(await page.getByText('HiMind AI', { exact: true }).count(), 0);
+    assert.equal(await page.getByText('other.retired', { exact: true }).count(), 0);
+    const empty = query.includes('empty');
+    assert.equal(await page.getByRole('heading', { name: '本机已安装', exact: true }).count(), empty ? 0 : 1);
+    if (!empty) {
+      assert.equal(await page.locator('.ai-client-row').filter({ has: page.getByText('Codex', { exact: true }) }).count(), 1);
+      assert.equal(await page.getByText('官方 Harness', { exact: true }).count(), 1);
+    }
+    assert.deepEqual(await page.evaluate(() => window.retirementFixture.writes), []);
+    assert.deepEqual(await page.evaluate(() => window.retirementFixture.deprecatedCalls), []);
+    for (const width of [1280, 360, 320]) {
+      await page.setViewportSize({ width, height: 900 });
+      const name = `runtime-${query.includes('stale') ? 'stale' : empty ? 'empty' : 'retired'}-${width}`;
+      const geometry = await page.evaluate(() => ({ width: innerWidth, documentWidth: document.documentElement.scrollWidth,
+        overflow: [...document.querySelectorAll('main *')].flatMap(element => {
+          const r = element.getBoundingClientRect();
+          return r.width && (r.right > innerWidth + 1 || r.left < -1 || element.scrollWidth > element.clientWidth + 1)
+            ? [{ tag: element.tagName, className: element.className, left: r.left, right: r.right, client: element.clientWidth, scroll: element.scrollWidth, text: element.textContent?.slice(0, 100) }] : [];
+        }).slice(0, 30) }));
+      writeFileSync(resolve(evidence, name + '-geometry.json'), JSON.stringify(geometry, null, 2));
+      await page.screenshot({ path: resolve(evidence, name + '.png') });
+      assert.ok(geometry.documentWidth <= width + 1, name + ': ' + JSON.stringify(geometry));
+    }
+    checks.push(`active-runtime-catalog-excludes-retired-and-preserves-official-adapter${query}`);
+  }
   assert.deepEqual(errors, []);
   writeFileSync(resolve(evidence, 'result.json'), JSON.stringify({ kind: 'browser-fixture-only', checks, errors }, null, 2));
   console.log('builtin retirement browser fixture: ' + checks.length + ' checks passed');

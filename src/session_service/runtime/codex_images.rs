@@ -1,5 +1,5 @@
-//! One-turn image selection for desktop-owned Codex sessions. Pixel data is
-//! kept only in this process until the selected grant is consumed or expires.
+//! One-turn image attachments for desktop-owned Codex sessions. The desktop
+//! receives a small preview and a grant ID. The image for the model stays here until use.
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use image::{codecs::jpeg::JpegEncoder, DynamicImage, ImageFormat, ImageReader};
 use serde_json::{json, Value};
@@ -12,6 +12,8 @@ use std::{
 };
 
 const MAX_SOURCE_BYTES: usize = 8 * 1024 * 1024;
+const MAX_ENCODED_SOURCE_BYTES: usize = MAX_SOURCE_BYTES.div_ceil(3) * 4;
+const COMPOSER_PREVIEW_BOUND: u32 = 152;
 const MAX_TEXT_CHARS: usize = 16_000;
 const MAX_IMAGE_BYTES: usize = 96 * 1024;
 const MAX_WIRE_IMAGE_BYTES: usize = 128 * 1024 + 32;
@@ -34,36 +36,39 @@ pub(crate) fn select_file(
     workspace: &Path,
     path: &Path,
 ) -> Result<Value, &'static str> {
-    let bytes = super::read_selected_image(workspace, path, MAX_SOURCE_BYTES)?;
-    let data = normalize(&bytes)?;
-    let id = super::claude_wire::session_uuid().map_err(|_| INVALID)?;
     let name = path
         .file_name()
         .and_then(|name| name.to_str())
         .filter(|name| !name.is_empty() && name.len() <= 255 && !name.chars().any(char::is_control))
         .ok_or(INVALID)?;
-    let mut all = GRANTS
-        .get_or_init(Default::default)
-        .lock()
-        .map_err(|_| INVALID)?;
-    let now = Instant::now();
-    all.retain(|_, grant| grant.expires > now && grant.session != session);
-    if all.len() >= 32 {
-        return Err(INVALID);
-    }
-    all.insert(
-        id.clone(),
-        Grant {
-            session: session.into(),
-            expires: now + TTL,
-            data,
-        },
-    );
-    Ok(json!({"id":id,"name":name}))
+    let bytes = super::read_selected_image(workspace, path, MAX_SOURCE_BYTES)?;
+    let (decoded, format) = decode(&bytes)?;
+    issue_grant(session, name, &decoded, format)
 }
 
-pub(crate) fn select(session: &str, name: &str, bytes: &[u8]) -> Result<Value, &'static str> {
-    let data = normalize(bytes)?;
+pub(crate) fn paste(session: &str, encoded: &str) -> Result<Value, &'static str> {
+    if encoded.is_empty() || encoded.len() > MAX_ENCODED_SOURCE_BYTES {
+        return Err(INVALID);
+    }
+    let bytes = STANDARD.decode(encoded).map_err(|_| INVALID)?;
+    let (decoded, format) = decode(&bytes)?;
+    let name = match format {
+        ImageFormat::Png => "截图.png",
+        ImageFormat::Jpeg => "截图.jpg",
+        _ => return Err(INVALID),
+    };
+    issue_grant(session, name, &decoded, format)
+}
+
+fn issue_grant(
+    session: &str,
+    name: &str,
+    decoded: &DynamicImage,
+    format: ImageFormat,
+) -> Result<Value, &'static str> {
+    let data = normalize(decoded, format)?;
+    let preview = DynamicImage::ImageRgba8(thumbnail(decoded, COMPOSER_PREVIEW_BOUND).to_rgba8());
+    let preview_url = format!("{PNG_URI}{}", STANDARD.encode(encode_png(&preview)?));
     let id = super::claude_wire::session_uuid().map_err(|_| INVALID)?;
     let mut all = GRANTS
         .get_or_init(Default::default)
@@ -82,7 +87,7 @@ pub(crate) fn select(session: &str, name: &str, bytes: &[u8]) -> Result<Value, &
             data,
         },
     );
-    Ok(json!({"id":id,"name":name}))
+    Ok(json!({"id":id,"name":name,"preview_url":preview_url}))
 }
 
 pub(crate) fn take(session: &str, id: &str) -> Result<String, &'static str> {
@@ -105,7 +110,7 @@ pub(crate) fn revoke(session: &str, id: &str) -> Result<(), &'static str> {
     Ok(())
 }
 
-fn normalize(bytes: &[u8]) -> Result<String, &'static str> {
+fn decode(bytes: &[u8]) -> Result<(DynamicImage, ImageFormat), &'static str> {
     if bytes.is_empty() || bytes.len() > MAX_SOURCE_BYTES {
         return Err(INVALID);
     }
@@ -128,19 +133,26 @@ fn normalize(bytes: &[u8]) -> Result<String, &'static str> {
     limits.max_image_height = Some(8192);
     limits.max_alloc = Some(128 * 1024 * 1024);
     reader.limits(limits);
-    let decoded = reader.decode().map_err(|_| INVALID)?;
-    let preview = thumbnail(&decoded, 1280);
+    Ok((reader.decode().map_err(|_| INVALID)?, format))
+}
+
+fn encode_png(image: &DynamicImage) -> Result<Vec<u8>, &'static str> {
+    let mut output = Cursor::new(Vec::new());
+    image
+        .write_to(&mut output, ImageFormat::Png)
+        .map_err(|_| INVALID)?;
+    Ok(output.into_inner())
+}
+
+fn normalize(decoded: &DynamicImage, format: ImageFormat) -> Result<String, &'static str> {
     if format == ImageFormat::Png {
-        let mut png = Cursor::new(Vec::new());
-        preview
-            .write_to(&mut png, ImageFormat::Png)
-            .map_err(|_| INVALID)?;
-        if png.get_ref().len() <= MAX_IMAGE_BYTES {
-            return Ok(format!("{PNG_URI}{}", STANDARD.encode(png.into_inner())));
+        let png = encode_png(&thumbnail(decoded, 1280))?;
+        if png.len() <= MAX_IMAGE_BYTES {
+            return Ok(format!("{PNG_URI}{}", STANDARD.encode(png)));
         }
     }
     for (bound, quality) in [(1280, 86), (1024, 78), (768, 70), (512, 65)] {
-        let image = thumbnail(&decoded, bound).to_rgb8();
+        let image = thumbnail(decoded, bound).to_rgb8();
         let mut jpeg = Vec::new();
         JpegEncoder::new_with_quality(&mut jpeg, quality)
             .encode_image(&image)
@@ -196,18 +208,20 @@ pub(crate) fn image_count(parts: &Value) -> u64 {
 mod tests {
     use super::*;
 
-    fn png() -> Vec<u8> {
-        let image =
-            DynamicImage::ImageRgb8(image::RgbImage::from_pixel(8, 9, image::Rgb([23, 75, 110])));
-        let mut output = Cursor::new(Vec::new());
-        image.write_to(&mut output, ImageFormat::Png).unwrap();
-        output.into_inner()
+    fn png(width: u32, height: u32) -> Vec<u8> {
+        let image = DynamicImage::ImageRgb8(image::RgbImage::from_pixel(
+            width,
+            height,
+            image::Rgb([23, 75, 110]),
+        ));
+        encode_png(&image).unwrap()
     }
 
     #[test]
-    fn selected_pixels_are_bound_to_one_session_and_consumed_once() {
-        let selected = select("codex-image-test-a", "diagram.png", &png()).unwrap();
-        assert_eq!(selected.as_object().unwrap().len(), 2);
+    fn pasted_pixels_are_bound_to_one_session_and_consumed_once() {
+        let selected = paste("codex-image-test-a", &STANDARD.encode(png(8, 9))).unwrap();
+        assert_eq!(selected.as_object().unwrap().len(), 3);
+        assert_eq!(selected["name"], "截图.png");
         let id = selected["id"].as_str().unwrap();
         assert_eq!(take("codex-image-test-b", id), Err(EXPIRED));
         let image = take("codex-image-test-a", id).unwrap();
@@ -224,7 +238,15 @@ mod tests {
 
     #[test]
     fn malformed_external_and_oversized_inputs_are_rejected() {
-        assert_eq!(normalize(b"fake PNG"), Err(INVALID));
+        assert_eq!(paste("codex-image-invalid", "<bad base64>"), Err(INVALID));
+        assert_eq!(
+            paste("codex-image-invalid", &STANDARD.encode(b"fake PNG")),
+            Err(INVALID)
+        );
+        for len in [MAX_ENCODED_SOURCE_BYTES, MAX_ENCODED_SOURCE_BYTES + 1] {
+            // The first length fits the text limit but decodes to more than 8 MiB.
+            assert_eq!(paste("codex-image-invalid", &"A".repeat(len)), Err(INVALID));
+        }
         assert_eq!(
             turn_input("describe", Some("https://example.com/image.png")),
             Err(INVALID)
@@ -233,17 +255,52 @@ mod tests {
             turn_input("describe", Some("data:image/png;base64,<>")),
             Err(INVALID)
         );
-        assert_eq!(normalize(&vec![0; MAX_SOURCE_BYTES + 1]), Err(INVALID));
+    }
+
+    #[test]
+    fn receipt_preview_contains_only_thumbnail_pixels() {
+        let selected = paste("codex-image-preview", &STANDARD.encode(png(400, 200))).unwrap();
+        let preview = selected["preview_url"].as_str().unwrap();
+        let bytes = STANDARD
+            .decode(preview.strip_prefix(PNG_URI).unwrap())
+            .unwrap();
+        let decoded = image::load_from_memory(&bytes).unwrap().to_rgba8();
+        assert_eq!(
+            decoded.dimensions(),
+            (COMPOSER_PREVIEW_BOUND, COMPOSER_PREVIEW_BOUND / 2)
+        );
+        assert_eq!(*decoded.get_pixel(75, 37), image::Rgba([23, 75, 110, 255]));
+        let image = take("codex-image-preview", selected["id"].as_str().unwrap()).unwrap();
+        let full = STANDARD
+            .decode(image.strip_prefix(PNG_URI).unwrap())
+            .unwrap();
+        let decoded = image::load_from_memory(&full).unwrap();
+        assert_eq!((decoded.width(), decoded.height()), (400, 200));
+    }
+
+    #[test]
+    fn invalid_paste_keeps_existing_grant_and_successful_paste_replaces_it() {
+        let session = "codex-image-replace";
+        let source = STANDARD.encode(png(8, 9));
+        let first = paste(session, &source).unwrap();
+        assert_eq!(paste(session, "invalid"), Err(INVALID));
+        assert!(take(session, first["id"].as_str().unwrap()).is_ok());
+
+        let old = paste(session, &source).unwrap();
+        let new = paste(session, &source).unwrap();
+        assert_eq!(take(session, old["id"].as_str().unwrap()), Err(EXPIRED));
+        assert!(take(session, new["id"].as_str().unwrap()).is_ok());
     }
 
     #[test]
     fn clear_releases_only_a_matching_session_grant() {
-        let selected = select("codex-image-clear-a", "diagram.png", &png()).unwrap();
+        let source = STANDARD.encode(png(8, 9));
+        let selected = paste("codex-image-clear-a", &source).unwrap();
         let id = selected["id"].as_str().unwrap();
         revoke("codex-image-clear-b", id).unwrap();
         assert!(take("codex-image-clear-a", id).is_ok());
 
-        let selected = select("codex-image-clear-a", "diagram.png", &png()).unwrap();
+        let selected = paste("codex-image-clear-a", &source).unwrap();
         let id = selected["id"].as_str().unwrap();
         revoke("codex-image-clear-a", id).unwrap();
         assert_eq!(take("codex-image-clear-a", id), Err(EXPIRED));

@@ -1,7 +1,7 @@
 //! Owned Claude Code turns over the native stream-json CLI.
 use super::{
-    claude_files, claude_mcp, claude_wire as wire, control::SessionRuntimeReference, controller,
-    events::SessionRuntimeEvent, preview,
+    claude_access::Access, claude_files, claude_mcp, claude_native, claude_wire as wire,
+    control::SessionRuntimeReference, controller, events::SessionRuntimeEvent, preview,
 };
 use crate::{
     channels::contracts::require_identifier,
@@ -37,6 +37,11 @@ pub(crate) const EXECUTION_ACCESS: &str = if cfg!(windows) {
 const READY_TIMEOUT: Duration = Duration::from_secs(25);
 const TURN_TIMEOUT: Duration = Duration::from_secs(900);
 
+mod binding;
+use binding::Launch;
+#[cfg(all(test, windows))]
+mod executor_binding_tests;
+
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Request {
@@ -62,14 +67,27 @@ pub(crate) fn select_files(
 }
 
 pub(crate) fn call(workspace: &str, request: Request) -> Result<Value, String> {
+    call_value(
+        workspace,
+        serde_json::to_value(request).map_err(|_| "CLAUDE_REQUEST_INVALID")?,
+    )
+}
+
+pub(crate) fn create(workspace: &str, execution_access: Option<&str>) -> Result<Value, String> {
+    call_value(
+        workspace,
+        json!({"operation":"create","execution_access":execution_access}),
+    )
+}
+
+fn call_value(workspace: &str, request: Value) -> Result<Value, String> {
     let workspace = crate::workspace_registry::normalize_path(workspace)?;
     if !Path::new(&workspace).is_dir() {
         return Err("SESSION_WORKSPACE_INVALID".into());
     }
-    if request.operation == "interrupt" {
+    if request["operation"] == "interrupt" {
         if let Some(owner) = controller::existing(PROVIDER, &workspace) {
-            return owner
-                .call(serde_json::to_value(request).map_err(|_| "CLAUDE_REQUEST_INVALID")?);
+            return owner.call(request);
         }
         return Err("CLAUDE_TURN_NOT_OWNED".into());
     }
@@ -77,7 +95,7 @@ pub(crate) fn call(workspace: &str, request: Request) -> Result<Value, String> {
     let owner = controller::resolve(PROVIDER, &workspace, move |listener, token, stop, ready| {
         thread::spawn(move || serve(listener, token, scope, stop, ready));
     })?;
-    owner.call(serde_json::to_value(request).map_err(|_| "CLAUDE_REQUEST_INVALID")?)
+    owner.call(request)
 }
 
 pub(crate) fn read_preview(workspace: &str, managed: &str) -> Option<preview::Preview> {
@@ -120,6 +138,10 @@ pub(crate) fn personal_chat_executable_identity() -> Result<(PathBuf, String), S
         return Err("CLAUDE_RUNTIME_UNAVAILABLE".into());
     }
     Ok((executable, version))
+}
+
+pub(crate) fn creation_access(value: Option<&str>) -> Result<Option<String>, String> {
+    Ok(Access::parse(value)?.persisted().map(str::to_string))
 }
 
 struct Live {
@@ -388,9 +410,32 @@ impl Owner {
     }
 
     fn dispatch(self: &Arc<Self>, payload: Value) -> Result<Value, String> {
+        if payload["operation"] == "create" {
+            #[derive(Deserialize)]
+            #[serde(deny_unknown_fields)]
+            struct Create {
+                #[serde(rename = "operation")]
+                _operation: String,
+                execution_access: Option<String>,
+            }
+            let request: Create =
+                serde_json::from_value(payload).map_err(|_| "CLAUDE_REQUEST_INVALID")?;
+            let access = Access::parse(request.execution_access.as_deref())?;
+            let launch =
+                Launch::capture(&self.executable, Path::new(&self.workspace), access, None)?;
+            return Ok(
+                json!({"provider_session_id":new_native_id()?,"executor_binding":launch.binding}),
+            );
+        }
         let request: Request =
             serde_json::from_value(payload).map_err(|_| "CLAUDE_REQUEST_INVALID")?;
         if request.operation == "probe" {
+            Launch::capture(
+                &self.executable,
+                Path::new(&self.workspace),
+                Access::Legacy,
+                None,
+            )?;
             return Ok(json!({"available":true}));
         }
         let session = self.binding(request.session_id.as_deref())?;
@@ -453,6 +498,44 @@ impl Owner {
             let resume = status["as_of_sequence"]
                 .as_u64()
                 .is_some_and(|value| value > 0);
+            let stored_access = self
+                .ledger
+                .session_execution_access(&session_id)
+                .map_err(|_| "CLAUDE_EXECUTION_ACCESS_INVALID")?;
+            let access = Access::parse(stored_access.as_deref())?;
+            if access != Access::Legacy && request.file_grant_id.is_some() {
+                return Err("CLAUDE_FILE_GRANT_MODE_MISMATCH".into());
+            }
+            // Personal IM retains its own pinned provider and scratch cwd.
+            // It is never upgraded through the workspace execution binding.
+            let launch = if personal_profile.is_some() {
+                if access != Access::Legacy {
+                    return Err("PERSONAL_CHAT_EXECUTION_ACCESS_DENIED".into());
+                }
+                None
+            } else {
+                let expected = self
+                    .ledger
+                    .session_executor_binding(&session_id)
+                    .map_err(|error| error.to_string())?
+                    .ok_or("SESSION_EXECUTOR_UNBOUND")?;
+                Some(Launch::capture(
+                    &self.executable,
+                    Path::new(&self.workspace),
+                    access,
+                    Some(&expected),
+                )?)
+            };
+            let native_lease = (access == Access::Full)
+                .then(|| {
+                    crate::workspace_lease::RuntimeLeaseGuard::acquire(
+                        Path::new(&self.workspace),
+                        &turn,
+                        900,
+                    )
+                })
+                .transpose()
+                .map_err(|_| "CLAUDE_WORKSPACE_WRITE_BUSY")?;
             let scope = request
                 .file_grant_id
                 .as_deref()
@@ -486,7 +569,13 @@ impl Owner {
                     control,
                     &delivered,
                     scope,
+                    access,
+                    native_lease.as_ref(),
+                    launch,
                 );
+                // run drops the entire owned process tree before releasing the
+                // workspace write fence, including on uncertain delivery.
+                drop(native_lease);
                 if let Err(error) = outcome {
                     // run has dropped the owned process tree and file bridge.
                     // This closes the host activity, not the unknown native
@@ -575,8 +664,14 @@ impl Owner {
         control: mpsc::Receiver<mpsc::Sender<Result<(), String>>>,
         delivered: &mpsc::Sender<Result<(), String>>,
         scope: Option<claude_files::Scope>,
+        access: Access,
+        native_lease: Option<&crate::workspace_lease::RuntimeLeaseGuard>,
+        launch: Option<Launch>,
     ) -> Result<(), String> {
         let native = &s.provider_session_id;
+        if let Some(launch) = &launch {
+            launch.validate_file()?;
+        }
         let bridge = scope
             .map(|scope| {
                 let owner = self.clone();
@@ -587,8 +682,29 @@ impl Owner {
                 })
             })
             .transpose()?;
-        let executable = self.execution_executable(&s.session_id)?;
-        let mut process = OwnedClaude::start(&executable, &cwd, native, resume, bridge.as_ref())?;
+        let executable = match &launch {
+            Some(launch) => launch.path().to_path_buf(),
+            None => self.execution_executable(&s.session_id)?,
+        };
+        let mut process = OwnedClaude::start(
+            &executable,
+            &cwd,
+            native,
+            resume,
+            bridge.as_ref(),
+            access,
+            native_lease,
+        )?;
+        // On early exit, revoke and drain tools before the owned process
+        // drops. The bridge retains its workspace lease through teardown.
+        let revoke_on_exit = bridge.as_ref().map(claude_mcp::Bridge::revoke_on_drop);
+        // All identity errors above and here precede the first native input.
+        // Once write starts, preserve the original uncertain-delivery path.
+        if let Some(launch) = &launch {
+            launch.validate_file()?;
+        }
+        let launch_pid = process.child.id();
+        let launch_observed_at = chrono::Utc::now().to_rfc3339();
         process.write(wire::message(native, turn, content))?;
         let started = Instant::now();
         let deadline = started + TURN_TIMEOUT;
@@ -598,6 +714,7 @@ impl Owner {
         let mut stop_confirmed = false;
         let mut terminal = None;
         let mut authentication_failed = false;
+        let mut native_tools = claude_native::Tools::default();
         while Instant::now() < deadline {
             if !accepted && started.elapsed() >= READY_TIMEOUT {
                 break;
@@ -636,11 +753,19 @@ impl Owner {
                 _ => break,
             };
             let tools = bridge.as_ref().map_or(&[][..], |bridge| bridge.tools());
-            let frame = match wire::decode_scoped(&row, native, turn, tools) {
+            let decoded = if access == Access::Legacy {
+                wire::decode_scoped(&row, native, turn, tools)
+            } else {
+                wire::decode_native(&row, native, turn, access, &mut native_tools)
+            };
+            let frame = match decoded {
                 Ok(frame) => frame,
                 Err(error) if !accepted => return Err(error),
                 Err(_) => break,
             };
+            if let Some(denial) = wire::deny_interactive(&row)? {
+                process.write(denial)?;
+            }
             match frame {
                 wire::Frame::Ready => init = true,
                 // A resumed Claude process can withhold the replay until the
@@ -654,7 +779,16 @@ impl Owner {
                     } else {
                         "exclusive_native_response"
                     };
-                    self.record(s, turn, "turn.started", turn, json!({}))?;
+                    self.record(
+                        s,
+                        turn,
+                        "turn.started",
+                        turn,
+                        launch.as_ref().map_or_else(|| json!({}), |launch| json!({
+                            "executor_binding":launch.binding,
+                            "executor_launch":{"pid":launch_pid,"observed_at":launch_observed_at}
+                        })),
+                    )?;
                     self.record(
                         s,
                         turn,
@@ -705,6 +839,11 @@ impl Owner {
                 }
                 _ => {}
             }
+            if accepted && access != Access::Legacy {
+                for event in native_tools.project(&row)? {
+                    self.record(s, turn, event.kind, &event.id, event.payload)?;
+                }
+            }
         }
         if let Some(bridge) = &bridge {
             bridge.revoke();
@@ -725,6 +864,8 @@ impl Owner {
             }
         };
         process.finish();
+        drop(revoke_on_exit);
+        drop(process);
         drop(bridge);
         self.record(s, turn, kind, turn, json!({"outcome":outcome}))
     }
@@ -744,6 +885,8 @@ impl OwnedClaude {
         native: &str,
         resume: bool,
         bridge: Option<&claude_mcp::Bridge>,
+        access: Access,
+        native_lease: Option<&crate::workspace_lease::RuntimeLeaseGuard>,
     ) -> Result<Self, String> {
         #[cfg(test)]
         let mut command = if executable
@@ -792,12 +935,15 @@ impl OwnedClaude {
                 .current_dir(scope);
             command
         } else {
-            wire::command(executable, scope, native, resume, bridge)
+            wire::command(executable, scope, native, resume, bridge, access)
         };
         #[cfg(not(test))]
-        let mut command = wire::command(executable, scope, native, resume, bridge);
+        let mut command = wire::command(executable, scope, native, resume, bridge, access);
         if let Some(bridge) = bridge {
             bridge.configure(&mut command);
+        }
+        if let Some(lease) = native_lease {
+            lease.configure_child(&mut command);
         }
         command
             .stdin(Stdio::piped())
@@ -878,7 +1024,9 @@ fn serve(
     ready: mpsc::Sender<Result<(), String>>,
 ) {
     let owner = (|| -> Result<Arc<Owner>, String> {
-        let (executable, _) = personal_chat_executable_identity()?;
+        let executable = wire::executable()?;
+        // Probe/create still check --version. Send must compare the persisted
+        // file before executing even --version on a rediscovered installation.
         let ledger =
             LocalRunLedger::open_default_best_effort().map_err(|_| "CLAUDE_LEDGER_UNAVAILABLE")?;
         Ok(Arc::new(Owner {
@@ -1071,6 +1219,56 @@ foreach ($frame in $frames) { [Console]::Out.WriteLine(($frame | ConvertTo-Json 
         let path = log.to_string_lossy().replace('\'', "''");
         std::fs::write(&script, source.replace("__LOG__", &path)).unwrap();
         script
+    }
+
+    #[test]
+    fn native_sessions_reject_legacy_file_grants_before_spawn_or_lease_acquisition() {
+        let root =
+            std::env::temp_dir().join(format!("himind-claude-access-{}", new_native_id().unwrap()));
+        std::fs::create_dir_all(&root).unwrap();
+        let workspace = crate::workspace_registry::normalize_path(
+            &crate::extension_workspace::display_path(&root),
+        )
+        .unwrap();
+        let owner = Arc::new(Owner {
+            executable: PathBuf::from("unused-test-executable"),
+            workspace: workspace.clone(),
+            personal: None,
+            ledger: LocalRunLedger::new(root.join("ledger.sqlite3")),
+            active: Mutex::default(),
+        });
+        for mode in ["read_only", "full_access"] {
+            let reference = SessionRuntimeReference::new_managed(
+                PROVIDER,
+                &new_native_id().unwrap(),
+                Some(workspace.clone()),
+                None,
+            )
+            .unwrap();
+            owner
+                .ledger
+                .register_session_binding_with_access(&reference, Some(mode))
+                .unwrap();
+            let request = json!({"operation":"send","session_id":reference.session_id,"content":"synthetic input","request_id":"test-request-one","file_grant_id":"not-a-real-grant"});
+            assert_eq!(
+                owner.dispatch(request),
+                Err("CLAUDE_FILE_GRANT_MODE_MISMATCH".into())
+            );
+            assert!(owner.active.lock().unwrap().is_empty());
+            assert_eq!(
+                owner
+                    .ledger
+                    .session_turn_state(&reference.session_id)
+                    .unwrap()["as_of_sequence"],
+                0
+            );
+            assert!(serde_json::from_value::<Request>(
+                json!({"operation":"send","execution_access":"full_access"})
+            )
+            .is_err());
+        }
+        drop(owner);
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -1383,7 +1581,17 @@ foreach ($frame in $frames) { [Console]::Out.WriteLine(($frame | ConvertTo-Json 
             SessionRuntimeReference::new_managed(PROVIDER, &native_id, Some(workspace), None)
                 .unwrap();
         let id = &session.session_id;
-        owner.ledger.register_session_binding(&session).unwrap();
+        let executor = Launch::capture(
+            &owner.executable,
+            Path::new(&owner.workspace),
+            Access::Legacy,
+            None,
+        )
+        .unwrap();
+        owner
+            .ledger
+            .register_session_binding_with_executor(&session, None, Some(&executor.binding))
+            .unwrap();
         let grant = select_files(id, &fixture, vec![path.clone()], true).unwrap();
         let submitted = owner.dispatch(json!({
             "operation":"send","session_id":id,"request_id":"fixture-file-r22",
@@ -1471,7 +1679,17 @@ foreach ($frame in $frames) { [Console]::Out.WriteLine(($frame | ConvertTo-Json 
         let session =
             SessionRuntimeReference::new_managed(PROVIDER, &native_id, Some(workspace), None)
                 .unwrap();
-        owner.ledger.register_session_binding(&session).unwrap();
+        let executor = Launch::capture(
+            &owner.executable,
+            Path::new(&owner.workspace),
+            Access::Legacy,
+            None,
+        )
+        .unwrap();
+        owner
+            .ledger
+            .register_session_binding_with_executor(&session, None, Some(&executor.binding))
+            .unwrap();
         let id = &session.session_id;
         let send =
             |request: &str, content: &str| {

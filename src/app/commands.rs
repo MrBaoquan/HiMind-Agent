@@ -2748,6 +2748,22 @@ pub(crate) async fn list_acp_runtime_profiles() -> Result<serde_json::Value, Str
 }
 
 #[tauri::command]
+pub(crate) async fn probe_acp_runtime_profile(
+    provider_id: String,
+) -> Result<serde_json::Value, String> {
+    // Explicit desktop action only; listing profiles remains passive. The
+    // existing probe freezes this exact profile and owns/reaps its process.
+    if !provider_id.starts_with("acp.") || provider_id.len() > 68 {
+        return Err("ACP_PROFILE_UNAVAILABLE".into());
+    }
+    tauri::async_runtime::spawn_blocking(move || {
+        crate::runtime::acp::probe_installation(&provider_id)
+    })
+    .await
+    .map_err(|_| "ACP_INSTALLATION_PROBE_UNAVAILABLE".to_string())?
+}
+
+#[tauri::command]
 pub(crate) async fn get_projection_sync_status(
     state: State<'_, AgentState>,
 ) -> Result<crate::agent_core_projection::ProjectionSyncStatus, String> {
@@ -4218,17 +4234,25 @@ pub(crate) fn set_extension_dev_settings(
 }
 
 #[tauri::command]
-pub(crate) fn build_extension_project(
+pub(crate) async fn build_extension_project(
     project_id: String,
 ) -> Result<crate::extension_projects::ExtensionCandidate, String> {
-    crate::extension_projects::build(&project_id).map_err(|error| error.to_string())
+    tauri::async_runtime::spawn_blocking(move || {
+        crate::extension_projects::build(&project_id).map_err(|error| error.to_string())
+    })
+    .await
+    .map_err(|error| error.to_string())?
 }
 
 #[tauri::command]
-pub(crate) fn plan_extension_build(
+pub(crate) async fn plan_extension_build(
     project_ids: Vec<String>,
 ) -> Result<crate::extension_build::ExtensionBuildPlan, String> {
-    crate::extension_build::plan(&project_ids).map_err(|error| error.to_string())
+    tauri::async_runtime::spawn_blocking(move || {
+        crate::extension_build::plan(&project_ids).map_err(|error| error.to_string())
+    })
+    .await
+    .map_err(|error| error.to_string())?
 }
 
 /// 构建后一键装到本机：把刚构建出的候选包按类型安装（插件额外确保启用）。
@@ -7508,26 +7532,22 @@ pub(crate) fn reveal_workflow_artifact(run_id: String, artifact_id: String) -> R
         .get_interaction(&run.interaction_id)
         .map_err(|error| error.to_string())?
         .ok_or_else(|| "workflow run interaction is missing".to_string())?;
-    let package = crate::workflow::WorkflowStore::open_default()
-        .and_then(|store| store.load_for_run_interaction(&interaction))
+    let verification = crate::app::workflow_manager::verify_historical_run(&interaction, &run)
         .map_err(|error| error.to_string())?;
-    let verification =
-        crate::workflow::verify_run(&package, &run).map_err(|error| error.to_string())?;
     let artifact = verification
         .artifacts
         .iter()
         .find(|artifact| artifact.artifact_id == artifact_id)
         .ok_or_else(|| format!("workflow artifact not found: {artifact_id}"))?;
-    if artifact.uri.trim().is_empty() {
-        return Err("workflow artifact has no local file location".to_string());
-    }
-    let path = PathBuf::from(artifact.uri.trim())
+    let path = crate::workflow::artifact_path(&artifact.uri)
+        .ok_or_else(|| "workflow artifact has no local file location".to_string())?
         .canonicalize()
         .map_err(|error| format!("workflow artifact file is unavailable: {error}"))?;
     if !path.is_file() {
         return Err("workflow artifact location is not a file".to_string());
     }
-    open_system_folder(&path.to_string_lossy()).map_err(|error| error.to_string())
+    open_system_folder(&super::system::command_path(&path).to_string_lossy())
+        .map_err(|error| error.to_string())
 }
 
 #[tauri::command]
@@ -8093,6 +8113,7 @@ pub(crate) fn dispatch_run_in_background(
             }));
             match result {
                 Ok(Ok(())) => {}
+                Ok(Err(error)) if error.is::<crate::workflow::WorkflowRunLeaseBusy>() => {}
                 Ok(Err(error)) => {
                     eprintln!("workflow run {run_id} failed: {error}");
                     record_background_workflow_failure(&run_id, &error.to_string());
@@ -8751,6 +8772,8 @@ pub(crate) fn workflow_run_snapshot(
         .transpose()?;
     // 结构化证据按步骤归拢后一并给出：前端不必再从事件流里自己拼。
     let evidence = crate::workflow::collect_step_evidence(run_id, &ledger).unwrap_or_default();
+    // Trusted ledger provenance is separate from executor-declared evidence.
+    let executors = ledger.workflow_executor_records(&run);
     Ok(json!({
         "run": run,
         "interaction": interaction,
@@ -8759,6 +8782,7 @@ pub(crate) fn workflow_run_snapshot(
         "interaction_request": workflow_interaction_request(&run, &events),
         "workflow": workflow,
         "step_evidence": evidence,
+        "step_executors": executors,
     }))
 }
 
@@ -8779,11 +8803,9 @@ fn workflow_run_verification(
     let interaction = ledger
         .get_interaction(&run.interaction_id)?
         .ok_or("workflow run interaction is missing")?;
-    let package =
-        crate::workflow::WorkflowStore::open_default()?.load_for_run_interaction(&interaction)?;
-    Ok(serde_json::to_value(crate::workflow::verify_run(
-        &package, &run,
-    )?)?)
+    Ok(serde_json::to_value(
+        crate::app::workflow_manager::verify_historical_run(&interaction, &run)?,
+    )?)
 }
 
 // ---------------------------------------------------------------------------
@@ -9227,6 +9249,38 @@ mod tests {
             .to_string()
             .contains("private-invalid-policy-fixture"));
         std::fs::remove_dir_all(&home.root).unwrap();
+    }
+
+    #[test]
+    fn workflow_snapshot_keeps_original_executor_observations_separate_from_event_evidence() {
+        let _lock = crate::store::paths::test_env_lock();
+        let _home = WorkflowResumeHome::new();
+        let ledger = crate::store::local_runs::LocalRunLedger::open_default().unwrap();
+        let run: crate::agent_core_contracts::LocalRun = serde_json::from_value(json!({
+            "schema_version":crate::agent_core_contracts::LOCAL_RUN_SCHEMA_VERSION,
+            "run_id":"observation-snapshot", "interaction_id":"missing-interaction", "source":"workflow", "transport":"local",
+            "status":"succeeded", "runtime_provider":"acp.custom", "current_step_id":"STEP",
+            "steps":[{"step_id":"STEP","title":"ACP","status":"succeeded","runtime_provider":"acp.custom","attempt":1}],
+            "created_at":"2026-11-26T00:00:00Z","updated_at":"2026-11-26T00:00:00Z"
+        })).unwrap();
+        ledger.save_run(&run).unwrap();
+        ledger.append_event(&crate::agent_core_contracts::RuntimeEvent {
+            schema_version: crate::agent_core_contracts::RUNTIME_EVENT_SCHEMA_VERSION.into(),
+            event_id: "synthetic-executor-claim".into(), run_id: run.run_id.clone(), step_id: "STEP".into(),
+            capability_id: String::new(), sequence: 1, occurred_at: run.updated_at.clone(), provider: "acp.custom".into(),
+            event_type: crate::agent_core_contracts::RuntimeEventType::ToolCompleted,
+            payload: json!({"evidence":{"step_executors":{"STEP":{"state":"bound","claimed_instance":"untrusted-event"}}}}),
+        }).unwrap();
+        let snapshot = workflow_run_snapshot(&run.run_id).unwrap();
+        assert_eq!(
+            snapshot["step_executors"],
+            json!({"STEP":{"state":"unbound"}})
+        );
+        assert!(snapshot["step_evidence"]["STEP"]
+            .to_string()
+            .contains("untrusted-event"));
+        assert_eq!(snapshot["run"], serde_json::to_value(&run).unwrap());
+        assert_eq!(ledger.list_events(&run.run_id).unwrap().len(), 1);
     }
 
     struct WorkflowResumeHome {

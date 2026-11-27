@@ -1,10 +1,26 @@
 import assert from 'node:assert/strict';
-import { boundedManagedEvents, managedConversation, mergeManagedEvents, pairManagedActivities } from '../src/pages/managedConversationModel.ts';
+import { boundedManagedEvents, managedConversation, managedError, mergeManagedEvents, pairManagedActivities } from '../src/pages/managedConversationModel.ts';
 import { readManagedFileReview } from '../src/pages/managedToolReview.ts';
 import { readManagedConversationUiState, updateManagedConversationUiState } from '../src/pages/managedConversationUiState.ts';
 import type { ManagedEvent } from '../src/services/managedSessions.ts';
 import { managedLocalFilePath, managedLocalResultPath } from '../src/pages/managedLocalResults.ts';
 import { acceptedManagedSubmission, failedManagedSubmission, recoveredManagedMessage, retryDraft } from '../src/pages/managedConversationRetry.ts';
+for (const [code, message] of [
+  ['DEEPSEEK_HARNESS_EXECUTION_ACCESS_INVALID', 'Harness 会话权限记录无效，请刷新核对；已有会话不会自动提权。'],
+  ['DEEPSEEK_HARNESS_EXECUTION_ACCESS_UNAVAILABLE', 'Harness 不支持所选权限，请核对权限模式后新建对话。'],
+  ['DEEPSEEK_HARNESS_WORKSPACE_WRITE_BUSY', '有其他任务正在修改此工作区，消息未发送。请稍后再试。'],
+  ['CODEX_WORKSPACE_WRITE_BUSY', '有其他任务正在修改此工作区，消息未发送。请稍后再试。'],
+  ['OPENCODE_PROFILE_UNAVAILABLE', '所选 OpenCode 配置不可用，请到「AI 连接 → 运行环境」核对。'],
+  ['SESSION_EXECUTOR_INSTANCE_INVALID', '执行器配置标识无效，请刷新配置后重新选择。'],
+  ['SESSION_EXECUTOR_INSTANCE_UNSUPPORTED', '此执行器暂不支持所选配置实例，请重新选择。'],
+  ['SESSION_EXECUTOR_INSTANCE_IMMUTABLE', '已有对话的执行器实例不能切换，请按所需配置新建对话。'],
+  ['SESSION_EXECUTOR_BINDING_CONFLICT', '执行器配置或程序已变化，请核对原配置后重连，或新建对话。'],
+  ['OPENCODE_WORKSPACE_SANDBOX_UNAVAILABLE', 'OpenCode 未提供工作区写入沙箱，请新建只读或完全访问会话。'],
+  ['OPENCODE_EXECUTION_ACCESS_INVALID', 'OpenCode 会话权限记录无效，请刷新核对；已有会话不会自动提权。'],
+  ['OPENCODE_NATIVE_MODE_UNCONFIRMED', '无法确认 OpenCode 原生执行模式，请在原客户端核对会话后重新连接。'],
+  ['SESSION_EXECUTION_ACCESS_IMMUTABLE', '已有对话不能切换工具权限，请按所需权限新建对话。'],
+]) assert.deepEqual(managedError(new Error(code)), { message, detail: code });
+console.log('managed conversation: Harness access refusals preserve precise reasons');
 const event = (sequence: number, event_type: string, turn_id: string): ManagedEvent => ({ session_id: 'managed:fixture', sequence, observed_at: '1', event: { provider_event_id: `event-${sequence}`, event_type, turn_id, payload: {} } });
 const first = [event(1, 'turn.started', 'one'), event(2, 'message.user', 'one')];
 const merged = mergeManagedEvents(first, [first[1], event(4, 'turn.completed', 'one'), event(3, 'turn.started', 'two')]);
@@ -43,6 +59,12 @@ assert.equal(boundedManagedEvents([],long,'newer')[0].sequence,1001);
 assert.equal(boundedManagedEvents(long.slice(-200),long.slice(900,1000),'older')[199].sequence,1100);
 const anchored=updateManagedConversationUiState('anchored',current=>({...current,defaultProvider:'personal.codex',reading:{long:{top:1500,follow:false,anchor:1002,offset:-30}}}),storage);
 assert.deepEqual(readManagedConversationUiState('anchored',storage),anchored);
+const instancePreference=updateManagedConversationUiState('instance',current=>({...current,defaultOpenCodeInstance:'acp.custom-a'}),storage);
+assert.deepEqual(readManagedConversationUiState('instance',storage),instancePreference);
+for(const invalid of ['', 'acp.', 'acp.a/b', ' acp.a', 'acp.a ', 'acp.a\n', 'acp.'+'a'.repeat(65)]) {
+  storage.setItem('workspace-conversation-ui.v1:invalid-instance', JSON.stringify({version:1,defaultOpenCodeInstance:invalid,drafts:{},reading:{}}));
+  assert.equal(readManagedConversationUiState('invalid-instance',storage).defaultOpenCodeInstance,undefined);
+}
 console.log('managed conversation: bounded history windows, anchor and creation-default roundtrip passed');
 const hash = 'a'.repeat(64);
 const review = { version: 1, kind: 'file_change', origin: 'host_file_tool', path: 'src/合成.py',
@@ -80,6 +102,24 @@ for (const invalid of [{ ...nativeReview, origin: 'model_claim' }, { ...nativeRe
 }
 console.log('managed conversation: bounded native edit fragments reject invalid scope and unsupported check claims');
 
+const claudeCommand = { version: 1, kind: 'command_result', origin: 'claude', cwd: null,
+  command: 'printf test', output: '[exit code: 0]\n<img src=x>', exit_code: null, truncated: false };
+assert.deepEqual(readManagedFileReview(claudeCommand), claudeCommand);
+for (const invalid of [{ ...claudeCommand, exit_code: 0 }, { ...claudeCommand, exit_code: 7 },
+  { ...claudeCommand, cwd: '.' }, { ...claudeCommand, cwd: 'src' },
+  { ...claudeCommand, output: '合'.repeat(3000) }, { ...claudeCommand, command: 'bad\rcommand' },
+  { ...claudeCommand, check: { outcome: 'succeeded' } }]) assert.equal(readManagedFileReview(invalid), null);
+for (const [code, hint] of [
+  ['CLAUDE_EXECUTION_ACCESS_UNAVAILABLE', '暂未提供工作区写入沙箱'],
+  ['CLAUDE_EXECUTION_ACCESS_INVALID', '已有会话不会自动提权'],
+  ['CLAUDE_FILE_GRANT_MODE_MISMATCH', '不能混用本轮指定文件授权'],
+]) {
+  const error = managedError(new Error(code));
+  assert.ok(error.message.includes(hint));
+  assert.equal(error.detail, code);
+}
+console.log('managed conversation: Claude command evidence keeps unknown exit/cwd and precise permission errors');
+
 assert.equal(managedLocalResultPath('src/result%20file.md#L12-L20'), 'src/result file.md');
 assert.equal(managedLocalResultPath('C:\\workspace\\result.md:12:4'), 'C:/workspace/result.md');
 assert.equal(managedLocalResultPath('reports/a%2520b.md'), 'reports/a%20b.md');
@@ -104,7 +144,7 @@ retryUser.event.payload = { content: '修复这一个功能', request_id: submis
 const retryTerminal = event(3, 'turn.failed', 'failed-turn');
 retryTerminal.event.payload = { outcome: 'failed' };
 const failedEvents = [event(1, 'turn.started', 'failed-turn'), retryUser, retryTerminal];
-assert.equal(failedManagedSubmission('managed:fixture', failedEvents, null, submission)?.message?.sequence, 2);
+assert.equal(failedManagedSubmission('managed:fixture', failedEvents, null, submission)?.message.sequence, 2);
 assert.equal(failedManagedSubmission('managed:fixture', failedEvents, { as_of_sequence: 3, outcome: 'turn.failed', active_turn: '', turn_id: 'failed-turn', outcome_detail: 'unknown' }, submission), null);
 assert.equal(failedManagedSubmission('managed:fixture', [...failedEvents, event(4, 'turn.started', 'next-turn')], null, submission), null);
 assert.equal(failedManagedSubmission('managed:other', failedEvents, null, submission), null);
@@ -132,6 +172,7 @@ for (const message of [
 const shortCandidate = failedManagedSubmission('managed:fixture', failedEvents, null, submission)!;
 assert.equal(recoveredManagedMessage(acceptedState, 'managed:fixture', shortCandidate), retryUser, 'visible-event legacy host path remains supported');
 assert.equal(recoveredManagedMessage({ ...acceptedState, recovery_message: null }, 'managed:fixture', shortCandidate), null, 'explicit host rejection cannot fall back to visible events');
+
 assert.deepEqual(retryDraft('现有草稿', '原消息', false), { state: 'choose' });
 assert.deepEqual(retryDraft('现有草稿', '原消息', true), { state: 'ready', content: '现有草稿\n\n原消息' });
 assert.deepEqual(retryDraft('原消息', '原消息', true), { state: 'ready', content: '原消息' });

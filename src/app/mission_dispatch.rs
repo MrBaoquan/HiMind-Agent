@@ -11,14 +11,22 @@ use std::sync::Arc;
 use crate::capability::service::CapabilityGateway;
 use crate::mission::{MissionStore, MissionTaskSpec};
 use crate::workflow::{
-    execute_runtime_step_with_resources, WorkflowPackage, WorkflowRunner, WorkflowStep,
-    WorkflowStepExecution, WorkflowStepExecutor,
+    execute_runtime_step_with_mission_lease, WorkflowPackage, WorkflowRunner, WorkflowStep,
+    WorkflowStepAttempt, WorkflowStepExecution, WorkflowStepExecutor,
 };
 use crate::Options;
+
+#[cfg(windows)]
+mod codex_implementation;
+#[cfg(windows)]
+mod codex_review;
+mod verification_execution_evidence;
+mod verification_report_evidence;
 
 struct RuntimeStepExecutor<'a> {
     options: &'a Options,
     canceled: Arc<dyn Fn() -> bool + Send + Sync>,
+    mission_lease_id: Option<String>,
 }
 
 impl WorkflowStepExecutor for RuntimeStepExecutor<'_> {
@@ -27,6 +35,28 @@ impl WorkflowStepExecutor for RuntimeStepExecutor<'_> {
         package: &WorkflowPackage,
         step: &WorkflowStep,
         input: &Value,
+    ) -> Result<WorkflowStepExecution, Box<dyn Error>> {
+        self.execute_bound(package, step, input, None)
+    }
+
+    fn execute_attempt(
+        &self,
+        package: &WorkflowPackage,
+        step: &WorkflowStep,
+        input: &Value,
+        attempt: &WorkflowStepAttempt<'_>,
+    ) -> Result<WorkflowStepExecution, Box<dyn Error>> {
+        self.execute_bound(package, step, input, Some(attempt))
+    }
+}
+
+impl RuntimeStepExecutor<'_> {
+    fn execute_bound(
+        &self,
+        package: &WorkflowPackage,
+        step: &WorkflowStep,
+        input: &Value,
+        attempt: Option<&WorkflowStepAttempt<'_>>,
     ) -> Result<WorkflowStepExecution, Box<dyn Error>> {
         // WorkflowRunner supplies the bound run here. Do not use a task's last
         // attempt (or another run) as the cancellation identity.
@@ -79,13 +109,15 @@ impl WorkflowStepExecutor for RuntimeStepExecutor<'_> {
         } else {
             None
         };
-        let execution = execute_runtime_step_with_resources(
+        let execution = execute_runtime_step_with_mission_lease(
             package,
             step,
             &prompt_input,
             Some(self.options),
             &is_canceled,
             resources.as_ref(),
+            self.mission_lease_id.as_deref(),
+            attempt,
         )?;
         if is_canceled()? {
             return Err("Mission runtime execution was canceled".into());
@@ -201,6 +233,7 @@ fn verification_prompt_input(input: &Value) -> Value {
             check.insert("current_manifest".into(), manifest_summary(&files));
         }
     }
+    verification_report_evidence::project(input, &mut projected);
     for field in ["implementation_output", "implementation_evidence"] {
         if let Some(value) = projected.get_mut(field) {
             let serialized = serde_json::to_string(value).unwrap_or_default();
@@ -283,6 +316,9 @@ pub(crate) fn control_mission(
     };
     if action == "resume" {
         let current = store.get(mission_id)?;
+        if crate::mission::is_retired_scheduled_execution(&current) {
+            return Err("原有定时任务执行方式已退役，请在定时计划中选择原生执行权限".into());
+        }
         for task in current
             .tasks
             .iter()
@@ -333,7 +369,7 @@ pub(crate) fn control_mission(
             }
         }
     }
-    if action == "cancel" {
+    if action == "cancel" && store.native_abandonment_receipt(mission_id)?.is_none() {
         let ledger = crate::store::local_runs::LocalRunLedger::open_default()?;
         let runner = WorkflowRunner::open_default()?;
         for task in &mission.tasks {
@@ -418,6 +454,7 @@ pub(crate) fn dispatch_next(
     options: &Options,
     mission_id: &str,
 ) -> Result<Value, Box<dyn Error>> {
+    crate::mission::require_id("mission_id", mission_id)?;
     let store = MissionStore::open_default()?;
     let mission = store.get(mission_id)?;
     scheduled_candidate_gate(&mission)?;
@@ -438,6 +475,20 @@ pub(crate) fn dispatch_next(
     if !dispatch_lock.try_lock_exclusive()? {
         return Ok(json!({"dispatched": false, "reason": "mission dispatch is already active"}));
     }
+    let mission = store.get(mission_id)?;
+    if mission.status != crate::mission::MissionStatus::Active {
+        return Ok(json!({"dispatched": false, "reason": "mission is not active"}));
+    }
+    if crate::mission::is_retired_scheduled_execution(&mission) {
+        return Ok(json!({
+            "dispatched": false,
+            "reason_code": "scheduled_execution_retired",
+            "reason": "原有定时任务执行方式已退役，请在定时计划中选择原生执行权限"
+        }));
+    }
+    scheduled_candidate_gate(&mission)?;
+    store.require_confirmed_draft_workspace(&mission)?;
+    crate::mission::validate_mission_workflow_binding(&mission)?;
     reconcile_prestart_workspace_claim(
         &store,
         mission_id,
@@ -499,6 +550,18 @@ fn dispatch_task_with_executor(
             );
         }
     }
+    let runtime_lease = match scheduled_runtime_lease(mission, &task.id) {
+        Ok(lease) => lease,
+        Err(error) => {
+            return defer_dispatch(
+                store,
+                mission_id,
+                &task.id,
+                "等待该工作区的运行租约释放后再执行",
+                json!({"lease_error": error.to_string()}),
+            );
+        }
+    };
     let source_mission = mission;
     let mut worker_mission = mission.clone();
     if let Some(isolation) = isolation {
@@ -511,7 +574,7 @@ fn dispatch_task_with_executor(
     }
     let package = mission_task_package(&store, &mission, &task)?;
     let runner = WorkflowRunner::open_default()?;
-    let request_id = format!("mission_{}_{}", mission.mission_id, task.id);
+    let request_id = store.implementation_request_id(&mission.mission_id, &task.id)?;
     let expected_run_id = format!("workflow_run_{request_id}");
     let input = implementation_input(&store, &mission, &task)?;
     if let Err(error) = store.begin_task_attempt_in_workspace(
@@ -588,7 +651,22 @@ fn dispatch_task_with_executor(
             json!({"run_id": run.run_id}),
         );
     }
-    let host_executor = mission_executor(options, mission);
+    // The persisted task is Running now. Selection and authority must not use
+    // the Ready view from before begin_task_attempt_in_workspace.
+    let current_mission = store.get(mission_id)?;
+    let host_executor = if executor.is_none() {
+        Some(implementation_executor(
+            options,
+            &current_mission,
+            &task.id,
+            runtime_lease.as_ref(),
+        )?)
+    } else {
+        None
+    };
+    let implementation = executor
+        .or_else(|| host_executor.as_ref().map(|value| value.as_ref()))
+        .ok_or("Mission implementation has no executor")?;
     execute_implementation_attempt_with_executor(
         &store,
         &mission,
@@ -597,7 +675,7 @@ fn dispatch_task_with_executor(
         &input,
         &runner,
         run,
-        executor.unwrap_or(&host_executor),
+        implementation,
     )
 }
 
@@ -713,8 +791,8 @@ fn dispatch_parallel_wave_with_executor(
             continue;
         }
         let run_id = format!(
-            "workflow_run_mission_{}_{}",
-            mission.mission_id, task.spec.id
+            "workflow_run_{}",
+            store.implementation_request_id(&mission.mission_id, &task.spec.id)?
         );
         match crate::mission::isolation::prepare(
             Path::new(&mission.workspace.root),
@@ -857,7 +935,7 @@ fn prepare_task_environment(
     if runtime_mode == "full_access"
         && !crate::workflow::supports_full_access(&task.execution.executor)
     {
-        return Err("完全访问模式需要选择 HiMind AI、Codex 或 ACP 执行器".into());
+        return Err("完全访问模式需要选择 Codex 或 ACP 执行器".into());
     }
     if task.execution.executor == "himind.builtin"
         && !task.write_paths.is_empty()
@@ -967,7 +1045,7 @@ fn reconcile_prestart_workspace_claim(
 
 fn mission_should_stop(id: &str, _original: &crate::mission::MissionView) -> bool {
     MissionStore::open_default()
-        .and_then(|store| store.get(id))
+        .and_then(|store| store.get_existing_snapshot(id))
         .map(|mission| {
             scheduled_candidate_gate(&mission).is_err()
                 || mission_time_remaining(&mission).is_zero()
@@ -998,7 +1076,82 @@ fn mission_executor<'a>(
     RuntimeStepExecutor {
         options,
         canceled: Arc::new(move || mission_should_stop(&mission.mission_id, &mission)),
+        mission_lease_id: None,
     }
+}
+
+impl RuntimeStepExecutor<'_> {
+    fn with_lease(mut self, lease: Option<&crate::workspace_lease::RuntimeLeaseGuard>) -> Self {
+        self.mission_lease_id = lease.map(|lease| lease.lease_id().to_string());
+        self
+    }
+}
+
+fn implementation_executor<'a>(
+    options: &'a Options,
+    mission: &crate::mission::MissionView,
+    task_id: &str,
+    lease: Option<&'a crate::workspace_lease::RuntimeLeaseGuard>,
+) -> Result<Box<dyn WorkflowStepExecutor + 'a>, Box<dyn Error>> {
+    #[cfg(windows)]
+    if codex_implementation::selected(mission, task_id)? {
+        // A matching scheduled implementation cannot fall back to direct CLI
+        // writes when its prepared workspace or live lease is unavailable.
+        return Ok(Box::new(codex_implementation::Executor::new(
+            mission, task_id, lease,
+        )?));
+    }
+    #[cfg(not(windows))]
+    let _ = task_id;
+    Ok(Box::new(
+        mission_executor(options, mission).with_lease(lease),
+    ))
+}
+
+fn verification_executor<'a>(
+    options: &'a Options,
+    mission: &crate::mission::MissionView,
+    task_id: &str,
+    lease: Option<&'a crate::workspace_lease::RuntimeLeaseGuard>,
+) -> Result<Box<dyn WorkflowStepExecutor + 'a>, Box<dyn Error>> {
+    #[cfg(windows)]
+    if codex_review::selected(mission)? {
+        return Ok(Box::new(codex_review::Executor::new(
+            mission, task_id, lease,
+        )?));
+    }
+    #[cfg(not(windows))]
+    let _ = task_id;
+    Ok(Box::new(
+        mission_executor(options, mission).with_lease(lease),
+    ))
+}
+
+fn scheduled_runtime_lease(
+    mission: &crate::mission::MissionView,
+    task_id: &str,
+) -> Result<Option<crate::workspace_lease::RuntimeLeaseGuard>, Box<dyn Error>> {
+    let Some(handoff) = mission.handoff.as_ref().filter(|handoff| {
+        matches!(
+            handoff.source_client.as_str(),
+            "scheduler" | "scheduler-candidate"
+        )
+    }) else {
+        return Ok(None);
+    };
+    let remaining = mission_time_remaining(mission);
+    if remaining.is_zero() {
+        return Err("scheduled Mission has no execution time remaining".into());
+    }
+    let session = format!(
+        "{}:{}:{}",
+        handoff.source_reference, mission.mission_id, task_id
+    );
+    Ok(Some(crate::workspace_lease::RuntimeLeaseGuard::acquire(
+        Path::new(&mission.workspace.root),
+        &session,
+        remaining.as_secs().max(60),
+    )?))
 }
 
 fn implementation_input(
@@ -1088,12 +1241,12 @@ fn execute_implementation_attempt_with_executor(
     let outcome = match runner.run_ready(package, run, input, executor) {
         Ok(outcome) => outcome,
         Err(error) => {
-            if error.to_string().contains("leased by another process") {
+            if error.is::<crate::workflow::WorkflowRunLeaseBusy>() {
                 return defer_dispatch(
                     store,
                     &mission.mission_id,
                     &task.id,
-                    "LocalRun is owned by another process",
+                    "LocalRun is owned by another worker",
                     json!({"run_id": run_id}),
                 );
             }
@@ -1105,6 +1258,9 @@ fn execute_implementation_attempt_with_executor(
                 .get_run(&run_id)?
                 .filter(|run| run.status == crate::agent_core_contracts::LocalRunStatus::Canceled)
             {
+                if canceled_private_delivery_requires_reconciliation(&ledger, &canceled)? {
+                    return Ok(uncertain_delivery_report(&canceled));
+                }
                 let reason = if canceled.error.trim().is_empty() {
                     "LocalRun was canceled"
                 } else {
@@ -1122,9 +1278,27 @@ fn execute_implementation_attempt_with_executor(
                     "run_id":run_id,"run_status":canceled.status,"verification_pending":false,"mission":updated}));
             }
             let _ = ledger.mark_run_failed(&run_id, &error.to_string());
+            // The error path can itself recover a durable send boundary
+            // (for example after an interrupted runner write). Surface that
+            // held attempt instead of reporting an ordinary dispatch failure.
+            if let Some(held) = ledger
+                .get_run(&run_id)?
+                .filter(|run| run.awaits_delivery_reconciliation())
+            {
+                return Ok(uncertain_delivery_report(&held));
+            }
             return Err(error);
         }
     };
+    if outcome.run.awaits_delivery_reconciliation()
+        || (outcome.run.status == crate::agent_core_contracts::LocalRunStatus::Canceled
+            && canceled_private_delivery_requires_reconciliation(
+                &crate::store::local_runs::LocalRunLedger::open_default()?,
+                &outcome.run,
+            )?)
+    {
+        return Ok(uncertain_delivery_report(&outcome.run));
+    }
     let usage_result = record_or_require_usage(
         store,
         mission,
@@ -1205,10 +1379,34 @@ fn resume_or_reconcile_attempt(
     mission: &crate::mission::MissionView,
     pending: &crate::mission::MissionTaskView,
 ) -> Result<Value, Box<dyn Error>> {
+    // Re-read the durable hold before acquiring resources or observing the
+    // native provider. A Running task is only a retained claim in this state.
+    let current = store.get(&mission.mission_id)?;
+    if current
+        .effective_wait
+        .as_ref()
+        .is_some_and(|wait| wait.reason == "manual_takeover_required")
+    {
+        return Ok(json!({"dispatched":false,"recovered":false,
+            "reason":"manual_takeover_required","delivery_state":"unknown",
+            "automatic_retry_allowed":false,"mission":current}));
+    }
     let task = &pending.spec;
+    let runtime_lease = match scheduled_runtime_lease(mission, &task.id) {
+        Ok(lease) => lease,
+        Err(error) => {
+            return defer_dispatch(
+                store,
+                &mission.mission_id,
+                &task.id,
+                "等待该工作区的运行租约释放后再恢复",
+                json!({"lease_error": error.to_string(), "run_id": pending.attempt_run_id.clone()}),
+            );
+        }
+    };
     let run_id = &pending.attempt_run_id;
     let ledger = crate::store::local_runs::LocalRunLedger::open_default()?;
-    let Some(run) = ledger.get_run(run_id)? else {
+    let Some(mut run) = ledger.get_run(run_id)? else {
         let updated = store.complete_task_attempt(
             &mission.mission_id,
             &task.id,
@@ -1221,6 +1419,24 @@ fn resume_or_reconcile_attempt(
             json!({"dispatched": false, "recovered": true, "reason": "bound LocalRun is missing", "mission": updated}),
         );
     };
+    if canceled_private_delivery_requires_reconciliation(&ledger, &run)? {
+        return Ok(uncertain_delivery_report(&run));
+    }
+    if run.awaits_delivery_reconciliation() {
+        #[cfg(windows)]
+        match codex_implementation::reconcile(store, mission, pending, &run, runtime_lease.as_ref())
+        {
+            Ok(Some(recovered)) => run = recovered,
+            Ok(None) => return Ok(uncertain_delivery_report(&run)),
+            Err(error) => {
+                let mut report = uncertain_delivery_report(&run);
+                report["reconciliation_error"] = json!(error.to_string());
+                return Ok(report);
+            }
+        }
+        #[cfg(not(windows))]
+        return Ok(uncertain_delivery_report(&run));
+    }
     match run.status {
         crate::agent_core_contracts::LocalRunStatus::Queued => {
             validate_execution_binding(task)?;
@@ -1242,8 +1458,22 @@ fn resume_or_reconcile_attempt(
                 );
             }
             let runner = WorkflowRunner::open_default()?;
-            execute_implementation_attempt(
-                store, options, mission, task, &package, &input, &runner, run,
+            let current_mission = store.get(&mission.mission_id)?;
+            let executor = implementation_executor(
+                options,
+                &current_mission,
+                &task.id,
+                runtime_lease.as_ref(),
+            )?;
+            execute_implementation_attempt_with_executor(
+                store,
+                mission,
+                task,
+                &package,
+                &input,
+                &runner,
+                run,
+                executor.as_ref(),
             )
         }
         crate::agent_core_contracts::LocalRunStatus::Running
@@ -1309,6 +1539,43 @@ fn resume_or_reconcile_attempt(
     }
 }
 
+fn canceled_private_delivery_requires_reconciliation(
+    ledger: &crate::store::local_runs::LocalRunLedger,
+    run: &crate::agent_core_contracts::LocalRun,
+) -> Result<bool, Box<dyn Error>> {
+    if run.status != crate::agent_core_contracts::LocalRunStatus::Canceled
+        || !run.is_mission_workflow()
+    {
+        return Ok(false);
+    }
+    // An operator can cancel the run, but that does not prove a reserved
+    // native request was stopped or never sent. Do not expose it as a failed
+    // implementation eligible for another attempt.
+    if ledger.requires_mission_delivery_reconciliation(run)? {
+        return Ok(true);
+    }
+    for step in run.steps.iter().filter(|step| step.attempt != 0) {
+        if ledger
+            .observe_mission_proposal_by_attempt(&run.run_id, &step.step_id, step.attempt)?
+            .is_some()
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn uncertain_delivery_report(run: &crate::agent_core_contracts::LocalRun) -> Value {
+    json!({
+        "dispatched": false,
+        "run_id": run.run_id,
+        "run_status": run.status,
+        "reason_code": crate::agent_core_contracts::LocalRun::DELIVERY_UNCERTAIN,
+        "reason": run.error,
+        "manual_takeover_required": true,
+    })
+}
+
 fn integrate_task_candidate(
     store: &MissionStore,
     mission: &crate::mission::MissionView,
@@ -1346,8 +1613,8 @@ fn integrate_task_candidate(
             &pending.attempt_run_id,
         )?;
         let expected = format!(
-            "workflow_run_mission_{}_{}_verify{suffix}",
-            source.mission_id, pending.spec.id
+            "workflow_run_{}_verify{suffix}",
+            store.implementation_request_id(&source.mission_id, &pending.spec.id)?
         );
         if ledger.get_run(&expected)?.is_some() {
             return Ok(false);
@@ -1550,8 +1817,7 @@ fn run_verification(
     mission: &crate::mission::MissionView,
     pending: &crate::mission::MissionTaskView,
 ) -> Result<Value, Box<dyn Error>> {
-    let executor = mission_executor(options, mission);
-    run_verification_with_executor(store, mission, pending, &executor)
+    run_verification_inner(store, mission, pending, Some(options), None)
 }
 
 fn run_verification_with_executor(
@@ -1560,8 +1826,36 @@ fn run_verification_with_executor(
     pending: &crate::mission::MissionTaskView,
     executor: &dyn WorkflowStepExecutor,
 ) -> Result<Value, Box<dyn Error>> {
+    run_verification_inner(store, mission, pending, None, Some(executor))
+}
+
+fn run_verification_inner(
+    store: &MissionStore,
+    mission: &crate::mission::MissionView,
+    pending: &crate::mission::MissionTaskView,
+    options: Option<&Options>,
+    executor: Option<&dyn WorkflowStepExecutor>,
+) -> Result<Value, Box<dyn Error>> {
     let scheduled_binding = scheduled_candidate_gate(&store.get(&mission.mission_id)?)?;
     let task = &pending.spec;
+    let runtime_lease = match scheduled_runtime_lease(mission, &task.id) {
+        Ok(lease) => lease,
+        Err(error) => {
+            return defer_dispatch(
+                store,
+                &mission.mission_id,
+                &task.id,
+                "等待该工作区的运行租约释放后再验证",
+                json!({"lease_error": error.to_string()}),
+            );
+        }
+    };
+    let host_executor = options
+        .map(|options| verification_executor(options, mission, &task.id, runtime_lease.as_ref()))
+        .transpose()?;
+    let executor = executor
+        .or(host_executor.as_ref().map(|value| value.as_ref()))
+        .ok_or("Mission verification has no executor")?;
     // Integration and review share the candidate freeze. Recheck ownership
     // even for saved/queued verifier runs, before any required command runs.
     let _candidate_lock = candidate_integration_lock(&mission.mission_id)?;
@@ -1618,11 +1912,31 @@ fn run_verification_with_executor(
         integration.as_ref(),
     )?;
     let expected_verification_id = format!(
-        "workflow_run_mission_{}_{}_verify{suffix}",
-        mission.mission_id, task.id
+        "workflow_run_{}_verify{suffix}",
+        store.implementation_request_id(&mission.mission_id, &task.id)?
     );
-    let existing = ledger.get_run(&expected_verification_id)?;
+    let mut existing = ledger.get_run(&expected_verification_id)?;
+    #[cfg(windows)]
+    if options.is_some()
+        && existing
+            .as_ref()
+            .is_some_and(|run| run.awaits_delivery_reconciliation())
+    {
+        let original = existing.as_ref().ok_or("original review run missing")?;
+        match codex_review::reconcile(store, mission, pending, original, runtime_lease.as_ref()) {
+            Ok(Some(recovered)) => existing = Some(recovered),
+            Ok(None) => return Ok(uncertain_delivery_report(original)),
+            Err(error) => {
+                let mut report = uncertain_delivery_report(original);
+                report["reconciliation_error"] = json!(error.to_string());
+                return Ok(report);
+            }
+        }
+    }
     if let Some(current) = &existing {
+        if current.awaits_delivery_reconciliation() {
+            return Ok(uncertain_delivery_report(current));
+        }
         if matches!(
             current.status,
             crate::agent_core_contracts::LocalRunStatus::Running
@@ -1642,9 +1956,43 @@ fn run_verification_with_executor(
             json!({"dispatched": false, "reason": "Mission paused or canceled before host checks"}),
         );
     }
+    let request_id = format!(
+        "{}_verify{suffix}",
+        store.implementation_request_id(&mission.mission_id, &task.id)?
+    );
+    let current_candidate = candidate_identity(mission, task)?;
+    let scope = crate::app::mission_host_checks::ReviewScope {
+        request_id: &request_id,
+        mission_id: &mission.mission_id,
+        task_id: &task.id,
+        implementation_run_id: &pending.attempt_run_id,
+        plan_sha256: &mission.plan_sha256,
+        workspace_root: &mission.workspace.root,
+        required_checks: &task.required_checks,
+    };
+    let admission = if existing.is_some() {
+        crate::app::mission_host_checks::begin_with_legacy_history(
+            &scope,
+            &current_candidate,
+            true,
+        )?
+    } else {
+        crate::app::mission_host_checks::begin(&scope, &current_candidate)?
+    };
+    let admission = match admission {
+        crate::app::mission_host_checks::Admission::NeedsAttention(reason) => {
+            return defer_dispatch(
+                store,
+                &mission.mission_id,
+                &task.id,
+                reason,
+                json!({"reason_code":"host_check_receipt_requires_attention","request_id":request_id}),
+            );
+        }
+        admission => admission,
+    };
     let package = verification_package(mission, task)?;
     let runner = WorkflowRunner::open_default()?;
-    let request_id = format!("mission_{}_{}_verify{suffix}", mission.mission_id, task.id);
     let (run, input) = if let Some(run) = existing {
         // Recovery resumes the immutable prepared verification. Re-executing a
         // check here could mutate the candidate a second time and misbind the
@@ -1657,48 +2005,101 @@ fn run_verification_with_executor(
             .get("input")
             .cloned()
             .ok_or("verification input is missing")?;
+        let crate::app::mission_host_checks::Admission::Reuse(preparation) = admission else {
+            return Err(
+                "terminal verification did not reuse its durable host-check receipt".into(),
+            );
+        };
+        let saved_preparation = crate::app::mission_host_checks::Preparation {
+            checks: serde_json::from_value(
+                saved_input
+                    .get("host_checks")
+                    .cloned()
+                    .ok_or("saved verification has no host checks")?,
+            )?,
+            host_check_boundary: saved_input
+                .get("host_check_boundary")
+                .cloned()
+                .ok_or("saved verification has no host-check boundary")?,
+            host_runtime_resources: saved_input
+                .get("host_runtime_resources")
+                .cloned()
+                .ok_or("saved verification has no host runtime resources")?,
+        };
+        if serde_json::to_value(&saved_preparation)? != serde_json::to_value(&preparation)? {
+            return defer_dispatch(
+                store,
+                &mission.mission_id,
+                &task.id,
+                "保存的复核输入与宿主检查收据不一致，需要人工核对",
+                json!({"reason_code":"host_check_receipt_input_mismatch","request_id":request_id}),
+            );
+        }
         (run, saved_input)
     } else {
-        store.append_event(
-            &mission.mission_id,
-            "verification_preparing",
-            &task.id,
-            "系统正在冻结任务文件并运行必需检查，随后交给另一位专家核验",
-            json!({"implementation_run_id": pending.attempt_run_id}),
-        )?;
-        let pre_check = candidate_identity(mission, task)?;
-        let resources = crate::mission::CheckRuntimeResources::prepare(
-            Path::new(&mission.workspace.root),
-            &mission.mission_id,
-            &task.id,
-        )?;
-        let mut host_checks = if scheduled_binding.is_some() {
-            vec![crate::scheduler::candidate::run_diff_check(
-                Path::new(&mission.workspace.root),
-                mission_time_remaining(mission),
-                &|| Ok(mission_should_stop(&mission.mission_id, mission)),
-            )?]
-        } else {
-            crate::mission::run_required_checks_with_resources(
-                Path::new(&mission.workspace.root),
-                &task.required_checks,
-                mission_time_remaining(mission).min(std::time::Duration::from_secs(300)),
-                &|| Ok(mission_should_stop(&mission.mission_id, mission)),
-                &resources,
-            )
+        let (preparation, post_check, started_checks) = match admission {
+            crate::app::mission_host_checks::Admission::Start(attempt) => {
+                store.append_event(
+                    &mission.mission_id,
+                    "verification_preparing",
+                    &task.id,
+                    "系统正在冻结任务文件并运行必需检查，随后交给另一位专家核验",
+                    json!({"implementation_run_id": pending.attempt_run_id}),
+                )?;
+                let resources = crate::mission::CheckRuntimeResources::prepare(
+                    Path::new(&mission.workspace.root),
+                    &mission.mission_id,
+                    &task.id,
+                )?;
+                // gate() binds execution_mode to the exact approved policy.
+                // Only historical v1 candidates are diff-only; native v2 must
+                // execute every frozen functional check before verification.
+                let mut host_checks = if scheduled_binding.is_some()
+                    && mission.workspace.execution_mode.is_empty()
+                {
+                    vec![crate::scheduler::candidate::run_diff_check(
+                        Path::new(&mission.workspace.root),
+                        mission_time_remaining(mission),
+                        &|| Ok(mission_should_stop(&mission.mission_id, mission)),
+                    )?]
+                } else {
+                    crate::mission::run_required_checks_with_resources(
+                        Path::new(&mission.workspace.root),
+                        &task.required_checks,
+                        mission_time_remaining(mission).min(std::time::Duration::from_secs(300)),
+                        &|| Ok(mission_should_stop(&mission.mission_id, mission)),
+                        &resources,
+                    )
+                };
+                let post_check = candidate_identity(mission, task)?;
+                let boundary = host_check_boundary(&current_candidate, &post_check);
+                if boundary["matches"] != true {
+                    use sha2::{Digest, Sha256};
+                    host_checks.push(crate::mission::HostCheck {
+                        command: "host:candidate-integrity".into(), exit_code: 1,
+                        output_sha256: format!("{:x}", Sha256::digest(serde_json::to_vec(&boundary)?)),
+                        test_summary: "Required checks changed the frozen delivery candidate".into(),
+                        elapsed_ms: 0,
+                        error: "必需检查改写交付候选；测试输出应写入范围外独立可清理的 cache/host-owned 目录，不能在验收中重写交付候选".into(),
+                    });
+                }
+                let preparation = attempt.complete(
+                    &post_check,
+                    crate::app::mission_host_checks::Preparation {
+                        checks: host_checks,
+                        host_check_boundary: boundary,
+                        host_runtime_resources: resources.input(),
+                    },
+                )?;
+                (preparation, post_check, true)
+            }
+            crate::app::mission_host_checks::Admission::Reuse(preparation) => {
+                (preparation, current_candidate, false)
+            }
+            crate::app::mission_host_checks::Admission::NeedsAttention(_) => {
+                unreachable!("attention admission was returned before preparation")
+            }
         };
-        let post_check = candidate_identity(mission, task)?;
-        let boundary = host_check_boundary(&pre_check, &post_check);
-        if boundary["matches"] != true {
-            use sha2::{Digest, Sha256};
-            host_checks.push(crate::mission::HostCheck {
-                command: "host:candidate-integrity".into(), exit_code: 1,
-                output_sha256: format!("{:x}", Sha256::digest(serde_json::to_vec(&boundary)?)),
-                test_summary: "Required checks changed the frozen delivery candidate".into(),
-                elapsed_ms: 0,
-                error: "必需检查改写交付候选；测试输出应写入范围外独立可清理的 cache/host-owned 目录，不能在验收中重写交付候选".into(),
-            });
-        }
         let protected_current =
             crate::mission::protected_files(Path::new(&mission.workspace.root), &protection_task)?;
         let protected_files_match =
@@ -1719,6 +2120,9 @@ fn run_verification_with_executor(
             "implementation_status": implementation_run.status,
             "implementation_output": implementation_output,
             "implementation_evidence": implementation_evidence,
+            "host_execution_evidence": verification_execution_evidence::build(
+                mission, task, &implementation_run, &implementation_events, &ledger,
+            )?,
             // Rebuild dependency acceptance from host records, separately from
             // the implementation's untrusted self-report. Saved preparations
             // stay immutable; a retry creates a new evidence-bound review.
@@ -1729,20 +2133,22 @@ fn run_verification_with_executor(
             // The reviewer inspects the actual post-check candidate, while the
             // separate host guard permanently denies acceptance of mutations.
             "candidate_before": post_check.get("candidate"),
-            "host_check_boundary": boundary,
-            "host_checks": host_checks,
-            "host_runtime_resources": resources.input(),
+            "host_check_boundary": preparation.host_check_boundary,
+            "host_checks": preparation.checks,
+            "host_runtime_resources": preparation.host_runtime_resources,
             "protected_file_check": {"baseline": protected_baseline, "current_files": protected_current,
                 "matches": protected_files_match, "source": "host_comparison"},
         });
-        store.append_event(
-            &mission.mission_id,
-            "verification_checks_completed",
-            &task.id,
-            "宿主必需检查完成，检查前后候选及完整性结果已记录",
-            json!({"implementation_run_id":pending.attempt_run_id,
-                "host_check_boundary":boundary,"checks":host_checks}),
-        )?;
+        if started_checks {
+            store.append_event(
+                &mission.mission_id,
+                "verification_checks_completed",
+                &task.id,
+                "宿主必需检查完成，检查前后候选及完整性结果已记录",
+                json!({"implementation_run_id":pending.attempt_run_id,
+                    "host_check_boundary":preparation.host_check_boundary,"checks":preparation.checks}),
+            )?;
+        }
         // Persist the preparation even if pause happened during the checks.
         // The gate below prevents execution; resume must not rerun a mutating
         // check and replace its failed integrity guard with a clean baseline.
@@ -1815,12 +2221,12 @@ fn run_verification_with_executor(
     let outcome = match runner.run_ready(&package, run, &input, executor) {
         Ok(outcome) => outcome,
         Err(error) => {
-            if error.to_string().contains("leased by another process") {
+            if error.is::<crate::workflow::WorkflowRunLeaseBusy>() {
                 return defer_dispatch(
                     store,
                     &mission.mission_id,
                     &task.id,
-                    "LocalRun is owned by another process",
+                    "LocalRun is owned by another worker",
                     json!({"run_id": run_id}),
                 );
             }
@@ -1850,6 +2256,9 @@ fn run_verification_with_executor(
             return Err(error);
         }
     };
+    if outcome.run.awaits_delivery_reconciliation() {
+        return Ok(uncertain_delivery_report(&outcome.run));
+    }
     let usage_result = record_or_require_usage(
         store,
         mission,
@@ -1951,7 +2360,49 @@ fn run_verification_with_executor(
         }),
     )?;
     final_evidence.push(format!("mission-event:{}", host_event.event_id));
-    let updated = store.record_verification_result(
+    // Freeze the candidate while this verifier still owns the write lease.
+    // The final verification transaction stores this preparation with Completed.
+    let checkpoint = if passed && crate::mission::completion::is_scheduled(mission) {
+        let current = store.get(&mission.mission_id)?;
+        let handoff = current
+            .handoff
+            .as_ref()
+            .ok_or("scheduled Mission has no handoff")?;
+        let lease = runtime_lease
+            .as_ref()
+            .ok_or("scheduled verification has no runtime lease")?;
+        let project_id = crate::scheduler::scheduled_mission::project_id_for_occurrence(
+            &handoff.source_reference,
+            &mission.mission_id,
+        )?;
+        let proof = store.require_confirmed_draft_workspace(&current)?;
+        let native_origin = crate::mission::completion::native_candidate_origin(&current)?;
+        let target_id = proof
+            .as_ref()
+            .map(|value| value.target.workspace_id.as_str())
+            .or_else(|| native_origin.as_ref().map(|value| value.target_id.as_str()))
+            .unwrap_or_default();
+        let checkpoint_input = json!({
+            "workspace_root": current.workspace.root, "project_id": project_id,
+            "target_id": target_id,
+            "created_by":{"client":"scheduler", "session_id":current.mission_id,
+                "lease_id":lease.lease_id()},
+            "tests":crate::mission::completion::check_commands(&current, &task.id),
+        });
+        Some(if let Some(proof) = proof.as_ref() {
+            crate::development_checkpoint::prepare_isolated_mission(&checkpoint_input, proof)?
+        } else if let Some(origin) = native_origin.as_ref() {
+            crate::development_checkpoint::prepare_isolated(
+                &checkpoint_input,
+                origin.checkpoint_origin(),
+            )?
+        } else {
+            crate::development_checkpoint::prepare(&checkpoint_input)?
+        })
+    } else {
+        None
+    };
+    let updated = store.record_verification_result_with_checkpoint(
         &mission.mission_id,
         &task.id,
         &pending.attempt_run_id,
@@ -1959,6 +2410,7 @@ fn run_verification_with_executor(
         passed,
         &final_evidence,
         &reason,
+        checkpoint.as_ref(),
     )?;
     let updated = if !run_succeeded && !negative_review {
         // A verifier that never ran is a runtime failure, not a request for the
@@ -1972,6 +2424,22 @@ fn run_verification_with_executor(
     } else {
         updated
     };
+    if updated.status == crate::mission::MissionStatus::Completed {
+        if let (Some(lease), Some(handoff)) = (runtime_lease.as_ref(), mission.handoff.as_ref()) {
+            if crate::mission::completion::is_scheduled(&updated) {
+                let prepared = store
+                    .scheduled_completion_preparation(&mission.mission_id)?
+                    .ok_or("completed scheduled Mission has no frozen result evidence")?;
+                let result =
+                    crate::mission::completion::publish(&updated, &prepared, lease.lease_id())?;
+                crate::scheduler::scheduled_mission::persist_terminal_result(
+                    &handoff.source_reference,
+                    &mission.mission_id,
+                    &result,
+                )?;
+            }
+        }
+    }
     Ok(json!({
         "dispatched": true,
         "verification": true,
@@ -2166,10 +2634,14 @@ fn validate_execution_binding(task: &MissionTaskSpec) -> Result<(), Box<dyn Erro
         return Err("mission task executor personal.github-copilot is unavailable; binding was not replaced".into());
     }
     if crate::runtime::acp::is_provider(executor) {
-        let ready = crate::runtime::acp::probe_installations()
-            .into_iter()
-            .find(|report| report.provider == executor)
-            .is_some_and(|report| report.status == "ready");
+        let ready = if let Some(instance) = task.execution.runtime_instance_id.as_deref() {
+            crate::runtime::acp::workflow_instance_report(executor, instance)?.status == "ready"
+        } else {
+            crate::runtime::acp::probe_installations()
+                .into_iter()
+                .find(|report| report.provider == executor)
+                .is_some_and(|report| report.status == "ready")
+        };
         if !ready {
             return Err(format!("mission task executor {executor} failed ACP capability negotiation; binding was not replaced").into());
         }
@@ -2234,6 +2706,7 @@ fn mission_task_package(
     mission: &crate::mission::MissionView,
     task: &MissionTaskSpec,
 ) -> Result<WorkflowPackage, Box<dyn Error>> {
+    let expert_context = mission_expert_context(mission, task)?;
     let mut package = task_package(
         &mission.mission_id,
         &mission.title,
@@ -2243,6 +2716,27 @@ fn mission_task_package(
     for step in &mut package.steps {
         if let Some(runtime) = &mut step.runtime {
             runtime.timeout_seconds = mission_step_timeout(mission);
+            if !expert_context.is_empty() {
+                runtime
+                    .prompt
+                    .push_str("\n任务负责人专家选择与工作方法：\n");
+                runtime.prompt.push_str(&expert_context);
+            }
+            if mission.workspace.execution_mode == "native_tools" {
+                if let Some(provider) =
+                    crate::mission::native_runtime::Provider::from_id(&task.execution.executor)
+                {
+                    provider.permissions(
+                        &mission.workspace.execution_mode,
+                        &mission.workspace.permission_mode,
+                        &mission.workspace.permission_mode,
+                        false,
+                        task.write_paths.is_empty(),
+                    )?;
+                }
+                runtime.permission_mode = mission.workspace.permission_mode.clone();
+                runtime.prompt.push_str("\n本轮使用原生开发工具：自行探索任务相关项目文件，按已确认的工作区或模块范围修改和新增文件，实际运行功能测试并在预算内修复。不得仅返回补丁让宿主代写，不得伪造工具或测试记录。完全访问下 cwd 仅为开发组织位置，不是文件系统沙箱；仍应遵守本任务目标和已确认范围。最终 JSON 只是结果报告，宿主独立复核、检查点与发布另行执行。");
+            }
         }
     }
     if crate::workflow::supports_full_access(&task.execution.executor) {
@@ -2284,9 +2778,11 @@ fn task_package(
         task.required_checks.join("；"),
         readiness,
     );
-    let prompt = format!("{prompt}\n宿主输入 host_runtime_resources 是已分配的生成输出资源，与业务源码授权分开：可以在该专用根内写本任务测试、构建、截图和临时缓存并读取所引用证据；执行器已预置其环境，SERVICE_UI_RUNTIME_ROOT 是兼容配置，无须再请求用户批准该根。不能据此读取其他宿主路径或扩大源码修改范围。生成物应保留在资源根，只有明确交付报告写入原获准范围；原必需检查不得在验收期改写交付候选。");
+    let prompt = format!(
+        "{prompt}\n宿主输入 host_runtime_resources 是已分配的生成输出资源，与业务源码授权分开：可以在该专用根内写本任务测试、构建、截图和临时缓存并读取所引用证据；执行器已预置其环境，SERVICE_UI_RUNTIME_ROOT 是兼容配置，无须再请求用户批准该根。不能据此读取其他宿主路径或扩大源码修改范围。生成物应保留在资源根，只有明确交付报告写入原获准范围；原必需检查不得在验收期改写交付候选。"
+    );
     let prompt = format!("{prompt}\n{}", crate::mission::FEEDBACK_CONTEXT_POLICY);
-    let value = json!({
+    let mut value = json!({
         "schema_version": "workflow_package.v1",
         "id": format!("com.himind.mission.{}", mission_id),
         "version": "1.0.0",
@@ -2314,7 +2810,46 @@ fn task_package(
         "artifacts": [],
         "ui": { "mode": "standard" }
     });
+    if let Some(instance) = task.execution.runtime_instance_id.as_ref() {
+        value["steps"][0]["runtime"]["runtime_instance_id"] = json!(instance);
+    }
     Ok(serde_json::from_value(value)?)
+}
+
+fn mission_expert_context(
+    mission: &crate::mission::MissionView,
+    task: &MissionTaskSpec,
+) -> Result<String, Box<dyn Error>> {
+    let role = mission.assignment.as_ref().and_then(|assignment| {
+        assignment
+            .roles
+            .iter()
+            .find(|role| role.role_id == task.execution.role_id)
+    });
+    let Some(role) = role else {
+        return if task.execution.expert.is_some() {
+            Ok(String::new())
+        } else {
+            crate::mission::mission_expert_instructions(None)
+        };
+    };
+    if role.executor != task.execution.executor
+        || role.runtime_instance_id != task.execution.runtime_instance_id
+        || role.service_id != task.execution.service_id
+        || role.model != task.execution.model
+        || role.expert != task.execution.expert
+    {
+        return Err("任务执行绑定与已保存的团队专家选择不一致".into());
+    }
+    match (role.expert_selection, role.expert.as_ref()) {
+        (Some(crate::mission::MissionExpertSelection::Generic), None) | (None, None) => {
+            crate::mission::mission_expert_instructions(None)
+        }
+        (Some(crate::mission::MissionExpertSelection::Specialized), Some(_)) | (None, Some(_)) => {
+            Ok(String::new())
+        }
+        _ => Err("已保存的团队专家选择与专家绑定不一致".into()),
+    }
 }
 
 fn verification_package(
@@ -2325,8 +2860,8 @@ fn verification_package(
     let reviewer = scheduled
         .as_ref()
         .map(|binding| -> Result<_, Box<dyn Error>> {
-            let authority = crate::scheduler::authorization::active(
-                &binding.authorization,
+            let authority = crate::scheduler::authorization::authority_for_binding(
+                binding,
                 chrono::Utc::now().timestamp().max(0) as u64,
             )?;
             authority
@@ -2337,6 +2872,11 @@ fn verification_package(
                 .ok_or_else(|| "scheduled candidate reviewer is missing".into())
         })
         .transpose()?;
+    let reviewer = if crate::mission::is_human_scheduled(mission) {
+        Some(crate::mission::human_scheduled_reviewer(mission)?.clone())
+    } else {
+        reviewer
+    };
     let executor = reviewer
         .as_ref()
         .map(|role| role.executor.as_str())
@@ -2349,15 +2889,29 @@ fn verification_package(
         "你是独立验证 Agent，不得修改代码，不得相信开发 Agent 自报通过。检查任务 {} 的实际改动、验收标准和必需检查。只读审查。输入 host_checks 是宿主在当前候选上实际执行的独立检查记录，含退出码、输出哈希和经脱敏的测试摘要；它是宿主证据，不是 worker 自报。你必须在输出 checks 中逐条引用这些宿主记录：command 与 exit_code 原样复制，detail 注明 source=host 并引用对应输出哈希。本阶段不安装依赖、不构建、不重跑测试；不得伪造 worker 执行，也不得因未重跑而拒绝宿主已核验且与当前 candidate 绑定的全绿检查。仍须独立检查代码、授权范围和完成标准；宿主检查全绿不自动代表全部标准满足。只输出 JSON：{{\"passed\":true|false,\"verified_task_ids\":[\"{}\"],\"plan_sha256\":\"复制输入中的 expected_plan_sha256\",\"candidate\":{{\"candidate_id\":\"复制输入 candidate_before.candidate_id\",\"commit_sha\":\"复制输入 candidate_before.commit_sha\",\"tree_digest\":\"复制输入 candidate_before.tree_digest\",\"status_digest\":\"复制输入 candidate_before.status_digest\"}},\"checks\":[{{\"command\":\"宿主检查命令原样\",\"exit_code\":0,\"detail\":\"source=host; output_sha256=...\"}}],\"reasons\":[]}}。每一条 checks 必须能追溯到宿主记录，保留实际 exit_code；只有全部 exit_code 为 0 才可 passed=true；没有任务覆盖、当前计划 hash 或 candidate identity 时 passed 必须为 false。",
         task.id, task.id
     );
-    let tools = if executor == "personal.codex" {
+    let tools = if executor == "personal.codex"
+        && mission.workspace.execution_mode == "native_tools"
+    {
+        "核验工具边界（原生 Codex 只读）：使用原生只读文件工具与 shell 检索、查看文件、git diff/status/show 和哈希，独立核对实际改动。不得修改文件、提交、安装依赖、重跑构建或测试；检查结果引用输入中与同一候选绑定的 host_checks，不能把工具可用等同于已执行或已通过。"
+    } else if executor == "personal.codex" && crate::mission::is_human_scheduled(mission) {
+        "核验工具边界（受管 personal.codex）：本轮未授予任何文件、命令、MCP 或插件能力，也不得调用执行器内建工具。宿主提供原实现的冻结改动、当前候选的授权文件片段、candidate identity 和必需检查回执；仅根据这些真实输入独立审阅，不能声称自行读取其他文件或执行检查。材料不足时必须明确 passed=false 并列明缺少的证据，不得请求扩大权限。"
+    } else if executor == "personal.codex" {
         "核验工具边界（personal.codex）：允许 exec_command 执行只读文件读取、检索和哈希命令，例如 Get-Content、Get-ChildItem、Select-String、rg、Get-FileHash。只读 shell 用于审阅文件，不能写入或删除文件（包括重定向、生成报告）、安装依赖、构建、重跑测试、访问网络或请求提权；不使用 Git，不加载技能，不重试权限失败。必需检查只能引用输入 host_checks 中与 candidate_before 绑定的宿主记录，不额外执行检查。"
     } else {
         "核验工具边界：用 read/glob/grep 等文件工具读取授权范围内的代码和测试，不加载技能，不调用Shell/Git，不请求提权、不重试权限失败。必需检查已由宿主执行，请引用输入的 host_checks 与 candidate_before。"
     };
     let scope = verification_read_scope(task);
-    let prompt = format!("{prompt}\n输入 host_runtime_resources 是宿主分配的本任务生成输出资源，其根内被报告明确引用的测试日志和截图可只读审阅，不属于扩大业务源码范围。核验期间仍禁止写生成物、重跑检查或读取其他宿主目录。该资源无需另行 approved_absolute_*，但不能把任意报告绝对路径当成宿主资源授权。");
-    let prompt = format!("{tools}读取范围以输入 read_paths 和 approved_paths 的原任务路径为限；绝对路径还须满足输入的 approved_absolute_read_paths/approved_absolute_write_paths 确认边界，不得把 workspace_root 或整个 Mission 目录当作新增读取授权。任务原路径声明：{scope}。输入 host_check_boundary 是宿主必需检查前后的候选对照；candidate_before 是实际送审的检查后候选。host:candidate-integrity 是追加的宿主完整性 guard，不是原检查命令；matches=false 或存在非零 guard 时必须 passed=false，逐条保留原命令结果并在 reasons 请求返工，不能接受这次候选改写。测试输出应写范围外独立可清理 cache/host-owned 目录，不能通过验收重写交付候选。输入 protected_file_check 对照执行前基线检查只读文件；provenance=host_before_execution 是宿主执行前记录，source_client_pre_run_attestation 是来源客户端启动前记录的明确署名声明，宿主仅验证本次对照一致，不得称其为宿主历史观测。matches=true 可作为该来源范围内的文件未改证据，仍需独立检查实现和标准。matches=false 或基线缺失必须不通过。本阶段仅检查当前任务 required_checks，不将尚未执行的后续任务交付物当成本阶段失败项。完成文件审阅后直接返回核验JSON。\n{prompt}");
-    let prompt = format!("{prompt}\n{}", crate::mission::FEEDBACK_CONTEXT_POLICY);
+    let prompt = format!(
+        "{prompt}\n输入 host_runtime_resources 是宿主分配的本任务生成输出资源，其根内被报告明确引用的测试日志和截图可只读审阅，不属于扩大业务源码范围。核验期间仍禁止写生成物、重跑检查或读取其他宿主目录。该资源无需另行 approved_absolute_*，但不能把任意报告绝对路径当成宿主资源授权。implementation_report_evidence 单独保留实现者报告的有界证据摘录，避免正文压缩丢失引用；它及其引用文件仍是待核实的实现者材料，不是宿主过程观测、审批或通过证明，也不增加读取权限。摘录标记 truncated 时不得把不完整路径或叙述当作完整证据；仅在既有读取边界内核对被引用材料，无法独立核实的标准继续如实拒绝。"
+    );
+    let prompt = format!(
+        "{tools}读取范围以输入 read_paths 和 approved_paths 的原任务路径为限；绝对路径还须满足输入的 approved_absolute_read_paths/approved_absolute_write_paths 确认边界，不得把 workspace_root 或整个 Mission 目录当作新增读取授权。任务原路径声明：{scope}。输入 host_check_boundary 是宿主必需检查前后的候选对照；candidate_before 是实际送审的检查后候选。host:candidate-integrity 是追加的宿主完整性 guard，不是原检查命令；matches=false 或存在非零 guard 时必须 passed=false，逐条保留原命令结果并在 reasons 请求返工，不能接受这次候选改写。测试输出应写范围外独立可清理 cache/host-owned 目录，不能通过验收重写交付候选。输入 protected_file_check 对照执行前基线检查只读文件；provenance=host_before_execution 是宿主执行前记录，source_client_pre_run_attestation 是来源客户端启动前记录的明确署名声明，宿主仅验证本次对照一致，不得称其为宿主历史观测。matches=true 可作为该来源范围内的文件未改证据，仍需独立检查实现和标准。matches=false 或基线缺失必须不通过。本阶段仅检查当前任务 required_checks，不将尚未执行的后续任务交付物当成本阶段失败项。完成文件审阅后直接返回核验JSON。\n{prompt}"
+    );
+    let prompt = format!(
+        "{prompt}\n{}\n{}",
+        verification_execution_evidence::POLICY,
+        crate::mission::FEEDBACK_CONTEXT_POLICY
+    );
     let prompt = if let Some(reviewer) = &reviewer {
         format!(
             "{prompt}\n固定复核专家方法：{}",
@@ -2371,7 +2925,7 @@ fn verification_package(
     } else {
         prompt
     };
-    let value = json!({
+    let mut value = json!({
         "schema_version": "workflow_package.v1",
         "id": format!("com.himind.mission.verify.{}", mission.mission_id),
         "version": "1.0.0",
@@ -2405,8 +2959,27 @@ fn verification_package(
         "artifacts": [],
         "ui": { "mode": "standard" }
     });
+    if let Some(instance) = reviewer
+        .as_ref()
+        .map(|role| role.runtime_instance_id.as_ref())
+        .unwrap_or(task.execution.runtime_instance_id.as_ref())
+    {
+        value["steps"][0]["runtime"]["runtime_instance_id"] = json!(instance);
+    }
     Ok(serde_json::from_value(value)?)
 }
+
+#[cfg(all(test, windows))]
+#[path = "mission_dispatch/attempt_abandon_tests.rs"]
+mod attempt_abandon_tests;
+
+#[cfg(all(test, windows))]
+#[path = "mission_dispatch/attempt_takeover_tests.rs"]
+mod attempt_takeover_tests;
+
+#[cfg(all(test, windows))]
+#[path = "mission_dispatch/native_dispatch_tests.rs"]
+mod native_dispatch_tests;
 
 #[cfg(test)]
 mod tests {
@@ -3894,8 +4467,21 @@ mod tests {
     }
 
     #[cfg(windows)]
-    fn cli_mission(
+    pub(super) fn cli_mission(
         root: &std::path::Path,
+    ) -> (
+        crate::mission::MissionStore,
+        crate::mission::MissionView,
+        crate::mission::MissionTaskSpec,
+        crate::workflow::WorkflowPackage,
+    ) {
+        cli_mission_with_mode(root, false)
+    }
+
+    #[cfg(windows)]
+    pub(super) fn cli_mission_with_mode(
+        root: &std::path::Path,
+        native: bool,
     ) -> (
         crate::mission::MissionStore,
         crate::mission::MissionView,
@@ -3904,10 +4490,15 @@ mod tests {
     ) {
         let store = crate::mission::MissionStore::open_default().unwrap();
         std::fs::write(root.join("read.txt"), "fixture").unwrap();
+        let mut workspace = json!({"root":root,"read_scope":["read.txt"],"write_scope":[]});
+        if native {
+            workspace["execution_mode"] = json!("native_tools");
+            workspace["permission_mode"] = json!("full_access");
+        }
         let created = store
             .create(
                 &serde_json::from_value(json!({"title":"CLI cancellation fixture",
-            "workspace":{"root":root,"read_scope":["read.txt"],"write_scope":[]}}))
+            "workspace":workspace}))
                 .unwrap(),
             )
             .unwrap();
@@ -4308,7 +4899,66 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
-    fn mission_runtime_local_run_cancel_reaps_cli_tree_and_finishes_attempt() {
+    fn canceled_private_send_stays_bound_to_the_original_mission_attempt() {
+        use crate::agent_core_contracts::{LocalRun, LocalRunStatus};
+        super::attempt_takeover_tests::with_canceled_private_send(|fixture| {
+            let mut invalid = fixture.package.clone();
+            invalid.version.clear();
+            let runner_error = super::execute_implementation_attempt_with_executor(
+                &fixture.store,
+                &fixture.mission,
+                &fixture.task,
+                &invalid,
+                &fixture.input,
+                &fixture.runner,
+                fixture.queued.clone(),
+                &fixture.executor,
+            )
+            .unwrap();
+            let current = fixture.store.get(&fixture.mission.mission_id).unwrap();
+            let pending = fixture
+                .store
+                .running_task(&fixture.mission.mission_id)
+                .unwrap()
+                .unwrap();
+            let resume = super::resume_or_reconcile_attempt(
+                &fixture.store,
+                &crate::Options::from_env(),
+                &current,
+                &pending,
+            )
+            .unwrap();
+            for report in [fixture.first, runner_error, resume] {
+                assert_eq!(report["reason_code"], LocalRun::DELIVERY_UNCERTAIN);
+                assert_eq!(report["run_id"], fixture.queued.run_id);
+                assert_eq!(report["run_status"], "canceled");
+                assert_eq!(report["dispatched"], false);
+            }
+            assert_eq!(fixture.executor.calls.get(), 1);
+            assert_eq!(
+                fixture
+                    .ledger
+                    .get_run(&fixture.queued.run_id)
+                    .unwrap()
+                    .unwrap()
+                    .status,
+                LocalRunStatus::Canceled,
+            );
+            assert_eq!(
+                fixture
+                    .store
+                    .running_task(&fixture.mission.mission_id)
+                    .unwrap()
+                    .unwrap()
+                    .attempt_run_id,
+                fixture.queued.run_id
+            );
+        });
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn mission_runtime_cancel_reaps_cli_tree_but_keeps_unsettled_attempt() {
         use crate::runtime::process::codex_test_support::{Environment, ProcessProbe};
         let _lock = crate::store::paths::test_env_lock();
         let env = Environment::new();
@@ -4349,21 +4999,26 @@ mod tests {
             &package,
             &json!({}),
             &runner,
-            run,
+            run.clone(),
         )
         .unwrap();
         cancel.join().unwrap();
         assert_eq!(result["run_status"], "canceled");
+        assert_eq!(
+            result["reason_code"],
+            crate::agent_core_contracts::LocalRun::DELIVERY_UNCERTAIN
+        );
+        assert_eq!(result["dispatched"], false);
         let final_mission = store.get(&mission.mission_id).unwrap();
         assert_eq!(final_mission.status, crate::mission::MissionStatus::Waiting);
         assert_eq!(
             final_mission.tasks[0].status,
-            crate::mission::TaskStatus::Failed
+            crate::mission::TaskStatus::Running
         );
         assert!(store
             .workspace_claim(&mission.workspace.root)
             .unwrap()
-            .is_none());
+            .is_some());
         let ledger = crate::store::local_runs::LocalRunLedger::open_default().unwrap();
         let canceled = ledger
             .get_run(result["run_id"].as_str().unwrap())
@@ -4374,6 +5029,45 @@ mod tests {
             crate::agent_core_contracts::LocalRunStatus::Canceled
         );
         assert_eq!(canceled.error, "fixture per-run cancel");
+        // A paused Mission is excluded from active dispatch queries, while its
+        // persisted task and original claim still bind the unsettled attempt.
+        assert!(store.running_task(&mission.mission_id).unwrap().is_none());
+        assert_eq!(
+            final_mission
+                .tasks
+                .iter()
+                .find(|pending| pending.spec.id == task.id)
+                .unwrap()
+                .attempt_run_id,
+            run.run_id
+        );
+        assert_eq!(
+            store.workspace_claim(&mission.workspace.root).unwrap(),
+            Some((
+                mission.mission_id.clone(),
+                task.id.clone(),
+                run.run_id.clone()
+            ))
+        );
+        let events = ledger.list_events(&run.run_id).unwrap();
+        let repeated = super::execute_implementation_attempt(
+            &store,
+            &options,
+            &mission,
+            &task,
+            &package,
+            &json!({}),
+            &runner,
+            canceled,
+        )
+        .unwrap();
+        assert_eq!(
+            repeated["reason_code"],
+            crate::agent_core_contracts::LocalRun::DELIVERY_UNCERTAIN
+        );
+        assert_eq!(repeated["dispatched"], false);
+        assert_eq!(repeated["run_id"], run.run_id);
+        assert_eq!(ledger.list_events(&run.run_id).unwrap(), events);
         assert!(
             !env.root.join("emitted").exists(),
             "cancellation must interrupt the CLI, not wait for its final"
@@ -4433,6 +5127,93 @@ mod tests {
             store.get(&mission.mission_id).unwrap().status,
             crate::mission::MissionStatus::Waiting
         );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn canceled_native_delivery_reconciliation_uses_original_boundary() {
+        use crate::agent_core_contracts::{LocalRunStatus, RuntimeEvent, RuntimeEventType};
+        use crate::runtime::process::codex_test_support::Environment;
+        let _lock = crate::store::paths::test_env_lock();
+        let env = Environment::new();
+        let (_, _, _, package) = cli_mission(&env.root);
+        let runner = crate::workflow::WorkflowRunner::open_default().unwrap();
+        let ledger = crate::store::local_runs::LocalRunLedger::open_default().unwrap();
+        for (case, start_attempt, end_payload, expected) in [
+            ("unmatched", Some(1), None, true),
+            ("legacy", None, None, true),
+            ("foreign-attempt", Some(2), None, false),
+            (
+                "uncertain",
+                Some(1),
+                Some(json!({"runtime_attempt":1,"delivery_state":"uncertain"})),
+                true,
+            ),
+            (
+                "recovery-only",
+                Some(1),
+                Some(json!({"runtime_attempt":1,"receipt_recovery_only":true})),
+                true,
+            ),
+            (
+                "settled",
+                Some(1),
+                Some(json!({"runtime_attempt":1})),
+                false,
+            ),
+            (
+                "completed",
+                Some(1),
+                Some(json!({"runtime_attempt":1})),
+                false,
+            ),
+            (
+                "foreign-outcome",
+                Some(1),
+                Some(json!({"runtime_attempt":2})),
+                true,
+            ),
+        ] {
+            let mut run = runner.start("fixture", &package, case, &json!({})).unwrap();
+            run.steps[0].attempt = 1;
+            ledger.save_run(&run).unwrap();
+            let mut start = RuntimeEvent {
+                schema_version: crate::agent_core_contracts::RUNTIME_EVENT_SCHEMA_VERSION.into(),
+                event_id: format!("{}:start", run.run_id),
+                run_id: run.run_id.clone(),
+                step_id: run.steps[0].step_id.clone(),
+                capability_id: String::new(),
+                sequence: ledger.next_runtime_sequence(&run.run_id).unwrap(),
+                occurred_at: "1".into(),
+                provider: "acp.opencode".into(),
+                event_type: RuntimeEventType::ToolStarted,
+                payload: start_attempt
+                    .map(|attempt| json!({"runtime_attempt":attempt}))
+                    .unwrap_or(json!({})),
+            };
+            ledger.append_event(&start).unwrap();
+            if let Some(payload) = end_payload {
+                start.event_id.push_str("-end");
+                start.sequence = ledger.next_runtime_sequence(&run.run_id).unwrap();
+                start.event_type = if case == "completed" {
+                    RuntimeEventType::ToolCompleted
+                } else {
+                    RuntimeEventType::Error
+                };
+                start.payload = payload;
+                ledger.append_event(&start).unwrap();
+            }
+            let canceled = runner.cancel(run, "operator cancellation").unwrap();
+            let before = ledger.list_events(&canceled.run_id).unwrap();
+            assert_eq!(
+                super::canceled_private_delivery_requires_reconciliation(&ledger, &canceled)
+                    .unwrap(),
+                expected,
+                "{case}"
+            );
+            assert_eq!(canceled.status, LocalRunStatus::Canceled);
+            assert_eq!(ledger.list_events(&canceled.run_id).unwrap(), before);
+        }
     }
 
     #[cfg(windows)]
@@ -5120,8 +5901,55 @@ mod tests {
                 package.steps[0].runtime.as_ref().unwrap().permission_mode,
                 "full_access"
             );
+            assert!(package.steps[0].runtime.as_ref().unwrap().prompt.contains(
+                "通用协作专家：结合当前任务提示词、Mission 目标、工作区上下文和验收标准"
+            ));
         }
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn native_packages_validate_acp_permissions_before_any_transport_or_runtime_override() {
+        crate::mission::draft_workspace::with_native_codex_dispatch_fixture(
+            |store, original, source, fixture| {
+                let before = store.get(&original.mission_id).unwrap();
+                for provider in ["personal.codex", "acp.claude", "acp.opencode"] {
+                    let mut mission = original.clone();
+                    mission.assignment = None;
+                    let mut task = mission.tasks[0].spec.clone();
+                    task.execution.executor = provider.into();
+                    task.execution.expert = None;
+                    let package = super::mission_task_package(store, &mission, &task).unwrap();
+                    let runtime = package.steps[0].runtime.as_ref().unwrap();
+                    assert_eq!(runtime.provider, provider);
+                    assert_eq!(runtime.permission_mode, "full_access");
+
+                    task.write_paths.clear();
+                    let readonly = super::mission_task_package(store, &mission, &task).unwrap();
+                    assert_eq!(readonly.steps[0].risk_level, "read_only");
+                    mission.workspace.permission_mode = "workspace_write".into();
+                    let result = super::mission_task_package(store, &mission, &task);
+                    if provider == "personal.codex" {
+                        assert!(result.is_ok());
+                    } else {
+                        assert!(result
+                            .unwrap_err()
+                            .to_string()
+                            .contains("WORKSPACE_SANDBOX_UNAVAILABLE"));
+                    }
+                }
+                assert_eq!(
+                    serde_json::to_value(store.get(&original.mission_id).unwrap()).unwrap(),
+                    serde_json::to_value(before).unwrap()
+                );
+                assert!(!fixture.join("calls.txt").exists());
+                assert_eq!(
+                    std::fs::read_to_string(source.join("tracked.txt")).unwrap(),
+                    "user dirty edit\n"
+                );
+            },
+        );
     }
 
     #[test]
@@ -5393,5 +6221,111 @@ mod tests {
         )
         .unwrap_err()
         .contains("未覆盖当前任务"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn generated_implementation_and_verification_packages_preserve_selected_instance() {
+        let _lock = crate::store::paths::test_env_lock();
+        let env = crate::runtime::process::codex_test_support::Environment::new();
+        let (_, mission, mut task, _) = cli_mission(&env.root);
+        task.execution.executor = "acp.opencode".into();
+        task.execution.model = "acp:opencode:fixture-model".into();
+        task.execution.runtime_instance_id = Some("acp.selected".into());
+        let package = super::task_package(
+            &mission.mission_id,
+            &mission.title,
+            &task,
+            env.root.to_str().unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            package.steps[0]
+                .runtime
+                .as_ref()
+                .unwrap()
+                .runtime_instance_id
+                .as_deref(),
+            Some("acp.selected")
+        );
+        let package = super::verification_package(&mission, &task).unwrap();
+        assert_eq!(
+            package.steps[0]
+                .runtime
+                .as_ref()
+                .unwrap()
+                .runtime_instance_id
+                .as_deref(),
+            Some("acp.selected")
+        );
+        task.execution.runtime_instance_id = None;
+        let package = super::task_package(
+            &mission.mission_id,
+            &mission.title,
+            &task,
+            env.root.to_str().unwrap(),
+        )
+        .unwrap();
+        assert!(
+            serde_json::to_value(package).unwrap()["steps"][0]["runtime"]
+                .get("runtime_instance_id")
+                .is_none()
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn formal_reviewer_package_preserves_own_or_omitted_instance_without_implementation_fallback() {
+        let _lock = crate::store::paths::test_env_lock();
+        let env = crate::runtime::process::codex_test_support::Environment::new();
+        let (_, mut mission, mut task, _) = cli_mission_with_mode(&env.root, true);
+        task.execution.executor = "acp.opencode".into();
+        task.execution.model = "acp:opencode:route/implementation".into();
+        task.execution.runtime_instance_id = Some("acp.implementation".into());
+        mission.handoff = Some(
+            serde_json::from_value(json!({
+                "idempotency_key":"reviewer-instance-fixture", "source_client":"scheduler",
+                "source_reference":"reviewer-instance-fixture", "request_sha256":"0".repeat(64),
+                "received_at":"fixture"
+            }))
+            .unwrap(),
+        );
+        for instance in [Some("acp.reviewer"), None] {
+            mission.assignment = Some(
+                serde_json::from_value(json!({
+                    "roles":[{"role_id":"reviewer", "executor":"acp.opencode",
+                        "model":"acp:opencode:route/reviewer", "service_id":"acp.opencode:route",
+                        "runtime_instance_id":instance}],
+                    "applied_by":"fixture", "applied_at":"fixture"
+                }))
+                .unwrap(),
+            );
+            let package = super::verification_package(&mission, &task).unwrap();
+            let runtime = package.steps[0].runtime.as_ref().unwrap();
+            assert_eq!(runtime.provider, "acp.opencode");
+            assert_eq!(runtime.model, "acp:opencode:route/reviewer");
+            assert_eq!(runtime.runtime_instance_id.as_deref(), instance);
+            assert_eq!(package.steps[0].risk_level, "read_only");
+            if instance.is_none() {
+                assert!(
+                    serde_json::to_value(package).unwrap()["steps"][0]["runtime"]
+                        .get("runtime_instance_id")
+                        .is_none()
+                );
+            }
+        }
+        mission.assignment = None;
+        assert!(super::verification_package(&mission, &task).is_err());
+        mission.handoff = None;
+        let package = super::verification_package(&mission, &task).unwrap();
+        assert_eq!(
+            package.steps[0]
+                .runtime
+                .as_ref()
+                .unwrap()
+                .runtime_instance_id
+                .as_deref(),
+            Some("acp.implementation")
+        );
     }
 }

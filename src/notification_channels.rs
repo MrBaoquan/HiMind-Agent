@@ -19,11 +19,13 @@ use crate::store::connector_credentials as credentials;
 const STORE_FILE: &str = "notification-channels.json";
 const OUTBOX_FILE: &str = "notification-outbox.json";
 const DELIVERY_TIMEOUT_SECONDS: u64 = 8;
-/// 通知通道凭据在 credentials store 里的归属 id。
-const NOTIFICATION_CREDENTIAL_OWNER: &str = "notification";
 const MAX_ATTEMPTS: u32 = 3;
 const MAX_DESCRIPTION_CHARS: usize = 200;
+// A validated Mission ID may contain 160 characters. Keep its local deep link
+// intact in terminal messages, including when rendered for a webhook channel.
+const MAX_SCHEDULED_DESCRIPTION_CHARS: usize = 384;
 const MAX_ERROR_CHARS: usize = 120;
+const SCHEDULED_MISSION_TERMINAL: &str = "scheduled_mission.terminal";
 
 /// 一个已配置的通知通道。
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -39,7 +41,7 @@ pub(crate) struct NotificationChannelConfig {
     /// 凭据句柄。真实 webhook 地址存在 credentials 里，这里只存句柄。
     #[serde(default)]
     pub webhook_handle: String,
-    /// 订阅的事件类型：approval.requested / run.failed
+    /// 订阅的事件类型，空列表表示全部。
     #[serde(default)]
     pub events: Vec<String>,
     /// 最低风险等级；低于它的事件不推。空表示不按风险过滤。
@@ -100,9 +102,7 @@ pub(crate) fn set_webhook(handle: &str, url: &str) -> Result<(), Box<dyn Error>>
     if !(url.starts_with("https://") || url.starts_with("http://")) {
         return Err("webhook 地址必须是 http(s) 链接".into());
     }
-    // connector_credentials 要求 handle + 归属 id；通知通道统一归在
-    // `notification` 这个虚拟归属下，与真实 connector 的凭据分开管理。
-    credentials::set_secret(handle, NOTIFICATION_CREDENTIAL_OWNER, url).map(|_| ())
+    credentials::set_notification_webhook(handle, url)
 }
 
 /// 凭据里是否已经存了 webhook 地址（供界面显示「已配置」）。
@@ -112,13 +112,12 @@ pub(crate) fn has_webhook(handle: &str) -> bool {
 
 /// 删除通道时一并清掉它的 webhook 凭据。
 pub(crate) fn forget_webhook(handle: &str) -> Result<(), Box<dyn Error>> {
-    credentials::remove(handle).map(|_| ()).or(Ok(()))
+    credentials::remove_notification_webhook(handle)
 }
 
 /// 读取通道的 webhook 地址。
 fn resolve_webhook(handle: &str) -> Result<String, Box<dyn Error>> {
-    credentials::resolve(handle)?
-        .map(|resolved| resolved.value)
+    credentials::resolve_notification_webhook(handle)?
         .filter(|value| !value.trim().is_empty())
         .ok_or_else(|| format!("通知通道缺少 webhook 配置: {handle}").into())
 }
@@ -160,10 +159,22 @@ fn render_body(kind: &str, note: &Notification) -> Value {
     } else {
         format!(" · {}", note.run_ref.trim())
     };
-    let body = truncate(&note.body, MAX_DESCRIPTION_CHARS);
+    let body = truncate(
+        &note.body,
+        if note.event == SCHEDULED_MISSION_TERMINAL {
+            MAX_SCHEDULED_DESCRIPTION_CHARS
+        } else {
+            MAX_DESCRIPTION_CHARS
+        },
+    );
+    let destination = if note.event == SCHEDULED_MISSION_TERMINAL {
+        "请在 HiMind Agent 的计划任务中查看结果。"
+    } else {
+        "请在 HiMind Agent 的审批中心处理。"
+    };
     let text = format!(
-        "{}\n{}{}{}\n\n请在 HiMind Agent 的审批中心处理。",
-        note.title, body, risk, run_ref
+        "{}\n{}{}{}\n\n{}",
+        note.title, body, risk, run_ref, destination
     );
 
     match kind {
@@ -204,10 +215,34 @@ fn deliver_once(
 ) -> Result<(), Box<dyn Error>> {
     let url = resolve_webhook(&cfg.webhook_handle)?;
     let payload = render_body(&cfg.kind, note);
-    let client = reqwest::blocking::Client::builder()
-        .timeout(Duration::from_secs(DELIVERY_TIMEOUT_SECONDS))
-        .build()?;
-    let response = client.post(&url).json(&payload).send()?;
+    post_webhook(
+        reqwest::blocking::Client::builder(),
+        &url,
+        &payload,
+        &note.event,
+    )
+}
+
+fn post_webhook(
+    client: reqwest::blocking::ClientBuilder,
+    url: &str,
+    payload: &Value,
+    event: &str,
+) -> Result<(), Box<dyn Error>> {
+    let mut client = client.timeout(Duration::from_secs(DELIVERY_TIMEOUT_SECONDS));
+    if event == SCHEDULED_MISSION_TERMINAL {
+        // The occurrence ledger owns the attempt. The transport must not
+        // issue a second POST after a redirect or protocol error.
+        client = client
+            .redirect(reqwest::redirect::Policy::none())
+            .retry(reqwest::retry::never());
+    }
+    let response = client
+        .build()?
+        .post(url)
+        .json(payload)
+        .send()
+        .map_err(reqwest::Error::without_url)?;
     if !response.status().is_success() {
         return Err(format!("通知投递返回 HTTP {}", response.status().as_u16()).into());
     }
@@ -247,8 +282,11 @@ pub(crate) fn dispatch(note: &Notification) -> (usize, usize) {
             Ok(()) => delivered += 1,
             Err(error) => {
                 failed += 1;
-                // 失败记进 outbox，由后台重试；同时写日志便于排查。
-                let _ = enqueue_retry(cfg, note, &error.to_string());
+                // Scheduled sends already have a durable attempt in the
+                // occurrence ledger. An error is not proof of non-delivery.
+                if note.event != SCHEDULED_MISSION_TERMINAL {
+                    let _ = enqueue_retry(cfg, note, &error.to_string());
+                }
                 crate::approval::append_event_log(
                     "warn",
                     &format!("通知投递失败（{}）: {error}", cfg.id),
@@ -324,7 +362,8 @@ pub(crate) fn retry_due() -> (usize, usize) {
     let mut dropped = 0usize;
     let mut remaining = Vec::new();
     for mut item in items.drain(..) {
-        if item.next_attempt_at > now {
+        // Keep legacy scheduled records for reconciliation without resending.
+        if item.note.event == SCHEDULED_MISSION_TERMINAL || item.next_attempt_at > now {
             remaining.push(item);
             continue;
         }
@@ -400,6 +439,49 @@ pub(crate) fn run_failed_notification(
         run_ref: run_ref_from_id(run_id),
         created_at: now_seconds(),
     }
+}
+
+/// 定时协作任务的终态推送文案。只接受产品定义的状态，并且只发送本机界面的引用。
+pub(crate) fn scheduled_mission_notification(
+    occurrence_id: &str,
+    mission_id: &str,
+    status: &str,
+) -> Option<Notification> {
+    if occurrence_id.trim().is_empty() || mission_id.trim().is_empty() {
+        return None;
+    }
+    let (title, summary) = match status {
+        "candidate_ready" => ("定时协作任务已生成候选", "候选结果和项目检查已就绪"),
+        "needs_attention" => ("定时协作任务需要处理", "任务已暂停，等待人工检查或接管"),
+        "failed" => ("定时协作任务失败", "任务未能完成，请检查失败原因后恢复"),
+        "skipped" => ("定时协作任务已跳过", "任务未运行，请检查计划状态"),
+        "canceled" => ("定时协作任务已取消", "任务已取消，未生成新的候选结果"),
+        _ => return None,
+    };
+    let occurrence_ref = run_ref_from_id(occurrence_id);
+    let mission_ref = run_ref_from_id(mission_id);
+    let mut body = format!(
+        "{} · 触发 {} · 协作任务 {}。",
+        summary, occurrence_ref, mission_ref
+    );
+    if mission_id.len() <= 160
+        && mission_id
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-')
+    {
+        body.push_str(&format!(
+            "查看协作任务 himind-agent://open?open=mission&mission_id={mission_id}"
+        ));
+    }
+    Some(Notification {
+        event: SCHEDULED_MISSION_TERMINAL.to_string(),
+        dedupe_key: format!("scheduled-mission:{occurrence_id}:{status}"),
+        title: title.to_string(),
+        body: truncate(&body, MAX_SCHEDULED_DESCRIPTION_CHARS),
+        risk_level: String::new(),
+        run_ref: occurrence_ref,
+        created_at: now_seconds(),
+    })
 }
 
 /// 从审批/运行 ID 里取可读尾号，与界面上的 `#319541` 口径一致。
@@ -525,5 +607,237 @@ mod tests {
             "同一审批的重推必须去重"
         );
         assert_eq!(first.risk_level, "R4", "风险等级统一大写");
+    }
+
+    #[test]
+    fn scheduled_mission_notification_is_allowlisted_and_contains_only_local_references() {
+        let note = scheduled_mission_notification(
+            "schedule:utc:20261120T123000Z",
+            "mission_20261120_ABC123",
+            "candidate_ready",
+        )
+        .unwrap();
+        assert_eq!(note.event, "scheduled_mission.terminal");
+        assert_eq!(
+            note.dedupe_key,
+            "scheduled-mission:schedule:utc:20261120T123000Z:candidate_ready"
+        );
+        assert!(note.body.contains("#23000Z"));
+        assert!(note.body.contains("#ABC123"));
+        assert!(!note.body.contains("candidate.patch"));
+        assert!(!note.body.contains("C:\\"));
+        assert!(scheduled_mission_notification("occ-1", "mission-1", "unknown").is_none());
+        assert!(scheduled_mission_notification("", "mission-1", "failed").is_none());
+
+        let text = render_body("dingtalk", &note)["text"]["content"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert!(text.contains("计划任务中查看结果"));
+        assert!(!text.contains("审批中心"));
+    }
+
+    #[test]
+    fn every_scheduled_terminal_keeps_its_validated_mission_link_on_the_wire() {
+        for mission_id in [
+            "mission_1795437847708_1b80ff77".to_string(),
+            "m".repeat(160),
+        ] {
+            let link = format!("himind-agent://open?open=mission&mission_id={mission_id}");
+            for status in [
+                "candidate_ready",
+                "needs_attention",
+                "failed",
+                "skipped",
+                "canceled",
+            ] {
+                let note =
+                    scheduled_mission_notification("schedule:slot:1", &mission_id, status).unwrap();
+                let wire = render_body("generic", &note);
+                assert!(wire["body"].as_str().unwrap().ends_with(&link), "{status}");
+                let text = render_body("dingtalk", &note);
+                assert!(text["text"]["content"].as_str().unwrap().contains(&link));
+                assert_eq!(
+                    note.dedupe_key,
+                    format!("scheduled-mission:schedule:slot:1:{status}")
+                );
+            }
+        }
+        for invalid in ["mission_1&open=settings".to_string(), "m".repeat(161)] {
+            let note =
+                scheduled_mission_notification("schedule:slot:1", &invalid, "canceled").unwrap();
+            assert!(!note.body.contains("himind-agent://"));
+        }
+    }
+
+    #[test]
+    fn failed_scheduled_webhook_and_legacy_outbox_do_not_retry() {
+        let _lock = crate::store::paths::test_env_lock();
+        let root = std::env::temp_dir().join(format!("notification-{}", rand::random::<u64>()));
+        struct RestoreAgentHome(Option<std::ffi::OsString>);
+        impl Drop for RestoreAgentHome {
+            fn drop(&mut self) {
+                match &self.0 {
+                    Some(value) => std::env::set_var("HIMIND_AGENT_HOME", value),
+                    None => std::env::remove_var("HIMIND_AGENT_HOME"),
+                }
+            }
+        }
+        let _restore = RestoreAgentHome(std::env::var_os("HIMIND_AGENT_HOME"));
+        std::env::set_var("HIMIND_AGENT_HOME", &root);
+        std::fs::create_dir_all(&root).unwrap();
+        // The missing test credential takes the real delivery error path without a network call.
+        let cfg = channel("generic", &[], "");
+        save(std::slice::from_ref(&cfg)).unwrap();
+        let scheduled = scheduled_mission_notification("occ-1", "mission-1", "failed").unwrap();
+        assert_eq!(dispatch(&scheduled), (0, 1));
+        assert!(!outbox_path().exists());
+        let approval = note("R4");
+        assert_eq!(dispatch(&approval), (0, 1));
+        assert_eq!(load_outbox()[0].note, approval);
+
+        save_outbox(&[RetryRecord {
+            channel_id: cfg.id,
+            note: scheduled,
+            attempts: 1,
+            last_error: "delivery could not be confirmed".into(),
+            next_attempt_at: 0,
+        }])
+        .unwrap();
+        let before = std::fs::read(outbox_path()).unwrap();
+        assert_eq!(retry_due(), (0, 0));
+        assert_eq!(std::fs::read(outbox_path()).unwrap(), before);
+    }
+
+    #[test]
+    fn scheduled_webhook_posts_once_on_success_redirect_or_lost_response() {
+        use std::io::{BufRead, BufReader, Read, Write};
+        use std::net::TcpListener;
+        use std::sync::{atomic::AtomicBool, atomic::Ordering, Arc};
+
+        let success = "HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n";
+        let redirect = |status| {
+            format!("HTTP/1.1 {status}\r\nLocation: /redirected\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+        };
+        let temporary = redirect("307 Temporary Redirect");
+        let permanent = redirect("308 Permanent Redirect");
+        let payload = json!({"event_sample":"local fixture"});
+        for (event, first_response, expected_status, expected_paths) in [
+            (
+                SCHEDULED_MISSION_TERMINAL,
+                Some(success),
+                Some(204),
+                &["/start"][..],
+            ),
+            (
+                SCHEDULED_MISSION_TERMINAL,
+                Some(temporary.as_str()),
+                Some(307),
+                &["/start"][..],
+            ),
+            (
+                SCHEDULED_MISSION_TERMINAL,
+                Some(permanent.as_str()),
+                Some(308),
+                &["/start"][..],
+            ),
+            (SCHEDULED_MISSION_TERMINAL, None, None, &["/start"][..]),
+            (
+                "approval.requested",
+                Some(temporary.as_str()),
+                Some(204),
+                &["/start", "/redirected"][..],
+            ),
+        ] {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let url = format!("http://{}/start", listener.local_addr().unwrap());
+            listener.set_nonblocking(true).unwrap();
+            let done = Arc::new(AtomicBool::new(false));
+            let server_done = Arc::clone(&done);
+            let first_response = first_response.map(str::to_owned);
+            let server = std::thread::spawn(move || {
+                let deadline = std::time::Instant::now() + Duration::from_secs(12);
+                let mut observed = Vec::new();
+                loop {
+                    let stream = match listener.accept() {
+                        Ok((stream, _)) => stream,
+                        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                            if server_done.load(Ordering::Acquire) {
+                                return observed;
+                            }
+                            assert!(
+                                std::time::Instant::now() < deadline,
+                                "webhook test exceeded deadline"
+                            );
+                            std::thread::sleep(Duration::from_millis(5));
+                            continue;
+                        }
+                        Err(error) => panic!("accept webhook: {error}"),
+                    };
+                    stream.set_nonblocking(false).unwrap();
+                    stream
+                        .set_read_timeout(Some(Duration::from_secs(3)))
+                        .unwrap();
+                    let mut request = BufReader::new(stream);
+                    let mut line = String::new();
+                    assert_ne!(request.read_line(&mut line).unwrap(), 0);
+                    let mut words = line.split_ascii_whitespace();
+                    assert_eq!(words.next(), Some("POST"));
+                    let path = words.next().unwrap().to_owned();
+                    let mut length = None;
+                    loop {
+                        line.clear();
+                        assert_ne!(request.read_line(&mut line).unwrap(), 0);
+                        if line == "\r\n" {
+                            break;
+                        }
+                        if let Some((name, value)) = line.split_once(':') {
+                            if name.eq_ignore_ascii_case("content-length") {
+                                length = Some(value.trim().parse::<usize>().unwrap());
+                            }
+                        }
+                    }
+                    let mut body = vec![0; length.expect("JSON POST length")];
+                    request.read_exact(&mut body).unwrap();
+                    let response = if observed.is_empty() {
+                        first_response.as_deref()
+                    } else {
+                        Some(success)
+                    };
+                    observed.push((path, serde_json::from_slice::<Value>(&body).unwrap()));
+                    if let Some(response) = response {
+                        request.get_mut().write_all(response.as_bytes()).unwrap();
+                    }
+                }
+            });
+            // Keep the fixture on the local socket even on hosts with an OS proxy.
+            let result = post_webhook(
+                reqwest::blocking::Client::builder().no_proxy(),
+                &url,
+                &payload,
+                event,
+            );
+            done.store(true, Ordering::Release);
+            let expected: Vec<_> = expected_paths
+                .iter()
+                .map(|path| (path.to_string(), payload.clone()))
+                .collect();
+            assert_eq!(server.join().unwrap(), expected);
+            match expected_status {
+                Some(204) => result.unwrap(),
+                Some(code) => assert_eq!(
+                    result.unwrap_err().to_string(),
+                    format!("通知投递返回 HTTP {code}")
+                ),
+                None => {
+                    let error = result.unwrap_err();
+                    let error = error.downcast_ref::<reqwest::Error>().unwrap();
+                    assert!(
+                        error.url().is_none(),
+                        "delivery errors must omit webhook URLs"
+                    );
+                }
+            }
+        }
     }
 }

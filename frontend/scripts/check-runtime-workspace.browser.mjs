@@ -16,16 +16,20 @@ const fixture = `
 import React from 'react';
 import {createRoot} from 'react-dom/client';
 import {CollaborationTaskDetail} from '/src/pages/MissionTeamPanel';
+import {RuntimeWorkspaceDialog} from '/src/pages/RuntimeWorkspaceDialog';
 import {agentApi} from '/src/services/agentApi';
 import '/styles.css';
 let mission={schema_version:'mission.v1',mission_id:'runtime_fixture',title:'命令环境恢复测试',objective:'验证明确的恢复选择',status:'waiting',workspace:{root:'F:/fixture/workspace',read_scope:['.'],write_scope:['src']},acceptance_criteria:[],plan_revision:1,plan_sha256:'plan-one',plan_summary:'',required_acceptance:[],proposed_tasks:[],budget:null,usage:null,handoff:null,workflow:null,assignment:null,plan_mode:'generated',confirmation:null,tasks:[],created_at:'2026-11-11T00:00:00Z',updated_at:'2026-11-11T00:00:00Z'};
 let events=[{sequence:1,event_type:'runtime_workspace_blocked',task_id:'',summary:'命令环境待处理，专家尚未开始',payload:{plan_sha256:'plan-one'},occurred_at:'2026-11-11T00:00:00Z'}];
 window.fixtureActions=[];
-agentApi.missionSnapshot=async()=>({mission:{...mission},events,cursor:events.length});
+agentApi.missionSnapshot=async()=>({mission:{...mission,confirmation:{plan_sha256:mission.plan_sha256},effective_wait:{contract_version:'mission.wait.v1',plan_sha256:mission.plan_sha256,cursor:events.length,reason:mission.status==='waiting'?'environment_blocked':'running',environment_blocked:mission.status==='waiting',can_resume:false,can_increase_budget:false}},events,cursor:events.length});
 agentApi.checkRuntimeWorkspace=async(workspace)=>{window.fixtureActions.push({action:'check'});return {workspace,status:'permission_missing',fingerprint:'fresh-fingerprint',repairable:true,message:'当前用户缺少配置沙箱标签的权限',shell_verified:false};};
 agentApi.resolveRuntimeWorkspace=async(input)=>{window.fixtureActions.push(input);if(input.action==='repair')throw new Error(JSON.stringify({message:'管道自检未通过，可仅用文件工具继续'}));mission={...mission,status:'active'};events=[...events,{sequence:2,event_type:'runtime_workspace_resolved',payload:{plan_sha256:'plan-one',mode:'files_only'},occurred_at:'2026-11-11T00:01:00Z'}];return {resolved:true,mission};};
 agentApi.controlMission=async()=>{throw new Error('Generic resume must never be called');};
-createRoot(document.getElementById('root')).render(<CollaborationTaskDetail missionId='runtime_fixture' onBack={()=>{}} onRefresh={async()=>{}}/>);
+const providers=new URLSearchParams(location.search).get('provider');
+createRoot(document.getElementById('root')).render(providers
+  ? <RuntimeWorkspaceDialog mission={{...mission,tasks:providers.split(',').map(executor=>({spec:{execution:{executor}}}))}} onClose={()=>{}} onResolved={()=>{}}/>
+  : <CollaborationTaskDetail missionId='runtime_fixture' onBack={()=>{}} onRefresh={async()=>{}}/>);
 `;
 const virtualPath = resolve(root,'__runtime-workspace-fixture.tsx').replaceAll('\\','/');
 const server = await createServer({root, configFile:false, plugins:[react(),{
@@ -33,7 +37,7 @@ const server = await createServer({root, configFile:false, plugins:[react(),{
   resolveId(id){if(id==='/__runtime-workspace-fixture.tsx' || id===virtualPath)return virtualPath;},
   load(id){if(id===virtualPath)return fixture;},
   configureServer(server){server.middlewares.use('/__runtime-workspace-fixture',async(req,res,next)=>{
-    if(req.url && req.url!=='/' && req.url!=='')return next();
+    if(new URL(req.url || '/', 'http://localhost').pathname!=='/')return next();
     const html=await server.transformIndexHtml('/__runtime-workspace-fixture','<!doctype html><html lang="zh"><body><div id="root"></div><script type="module" src="/__runtime-workspace-fixture.tsx"></script></body></html>');
     res.setHeader('Content-Type','text/html');res.end(html);
   });}
@@ -81,7 +85,29 @@ try {
  assert.equal(actions.filter(action=>action.action==='full_access').length,1);
  assert.equal(actions.some(action=>action.action==='repair'),false);
  assert.equal(actions.find(action=>action.action==='full_access').expected_plan_sha256,'plan-one');
+ for(const provider of ['himind.builtin','personal.codex','acp.deepseek-harness','acp.opencode','personal.codex,himind.builtin']) {
+  const capabilityPage=await browser.newPage();capabilityPage.on('pageerror',error=>errors.push(error.message));
+  await capabilityPage.goto('http://127.0.0.1:'+server.httpServer.address().port+'/__runtime-workspace-fixture?provider='+encodeURIComponent(provider));
+  const button=capabilityPage.getByRole('button',{name:'授予完全访问并继续'});
+  const retired=provider.includes('himind.builtin');
+  if(retired){
+   await capabilityPage.getByRole('heading',{name:'执行器已退役',exact:true}).waitFor();
+   assert.equal(await button.count(),0);
+   assert.equal(await capabilityPage.getByRole('button',{name:/仅用文件工具继续|授权此目录并继续|重新检查并继续/}).count(),0);
+   assert.deepEqual(await capabilityPage.evaluate(()=>window.fixtureActions),[]);
+  }else{await button.waitFor();assert.equal(await button.isDisabled(),false);}
+  assert.equal(await capabilityPage.getByText(/完全访问支持 HiMind AI/).count(),0);
+  assert.deepEqual(await capabilityPage.evaluate(()=>window.fixtureActions.filter(x=>x.action!=='check')),[]);
+  if(provider==='himind.builtin')await capabilityPage.screenshot({path:resolve(evidence,'retired-recovery-readonly.png')});
+  await capabilityPage.close();
+ }
  assert.deepEqual(errors,[]);
- writeFileSync(resolve(evidence,'runtime-workspace-browser.json'),JSON.stringify({passed:true,checks:['modal','cancel-no-mutation','failure-stays-waiting','mobile-overflow','fresh-fingerprint','files-only-resumes']},null,2));
+ writeFileSync(resolve(evidence,'runtime-workspace-browser.json'),JSON.stringify({passed:true,checks:['modal','cancel-no-mutation','failure-stays-waiting','mobile-overflow','fresh-fingerprint','files-only-resumes','native-full-access-resumes','retired-builtin-and-mixed-task-recovery-blocked','codex-official-harness-opencode-grants-retained']},null,2));
  console.log('runtime workspace browser checks passed');
+} catch(error) {
+ const pages=[];for(const [index,page]of browser.contexts().flatMap(context=>context.pages()).entries()){
+  pages.push({url:page.url(),text:(await page.locator('body').innerText().catch(()=>'' )).slice(0,3000)});
+  await page.screenshot({path:resolve(evidence,`failure-page-${index}.png`)}).catch(()=>{});
+ }
+ writeFileSync(resolve(evidence,'failure.json'),JSON.stringify({error:String(error),stack:error.stack,errors,pages},null,2));throw error;
 } finally {await browser.close();await server.close();}

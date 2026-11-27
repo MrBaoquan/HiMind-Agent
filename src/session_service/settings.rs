@@ -75,6 +75,19 @@ fn dsh(catalog: Option<&Value>, session: Option<&Value>) -> Value {
     projection(current, last, default, source)
 }
 
+/// Persisted host observations only. Reading never discovers, launches or
+/// rebinds an executable, and does not claim present availability or login.
+pub(super) fn executor_record(
+    ledger: &crate::store::local_runs::LocalRunLedger,
+    session_id: &str,
+) -> Value {
+    match ledger.session_executor_binding(session_id) {
+        Ok(Some(binding)) => json!({"state":"bound","binding":binding}),
+        Ok(None) => json!({"state":"unbound"}),
+        Err(_) => json!({"state":"unavailable"}),
+    }
+}
+
 pub(super) fn read(reference: &SessionRuntimeReference) -> Value {
     let workspace = reference.workspace_ref.as_deref().unwrap_or_default();
     let mut result = match reference.runtime_provider.as_str() {
@@ -85,20 +98,41 @@ pub(super) fn read(reference: &SessionRuntimeReference) -> Value {
         super::runtime::deepseek_harness::PROVIDER => {
             super::runtime::deepseek_harness::read_settings(workspace, &reference.session_id).ok()
         }
+        crate::runtime::acp::managed::OPENCODE_PROVIDER => {
+            super::runtime::deepseek_harness::read_settings_for(
+                crate::runtime::acp::managed::Backend::OpenCode,
+                workspace,
+                &reference.session_id,
+            )
+            .ok()
+        }
         _ => None,
     }
     .unwrap_or_else(|| projection(None, None, None, "unknown"));
     result["session_id"] = json!(reference.session_id);
     result["runtime_provider"] = json!(reference.runtime_provider);
+    result["executor"] = crate::store::local_runs::LocalRunLedger::open_default()
+        .map(|ledger| executor_record(&ledger, &reference.session_id))
+        .unwrap_or_else(|_| json!({"state":"unavailable"}));
     result["observed_at"] = json!(crate::app::builtin_ai_proxy::unix_millis().to_string());
     result["execution_access"] = json!(match reference.runtime_provider.as_str() {
         crate::runtime::PROVIDER_CODEX => crate::store::local_runs::LocalRunLedger::open_default()
             .and_then(|ledger| ledger.session_execution_access(&reference.session_id))
             .map(|access| access.unwrap_or_else(|| "text_suggestions".into()))
             .unwrap_or_else(|_| "unavailable".into()),
-        super::runtime::claude::PROVIDER => super::runtime::claude::EXECUTION_ACCESS.into(),
-        super::runtime::deepseek_harness::PROVIDER =>
-            super::runtime::deepseek_harness::EXECUTION_ACCESS.into(),
+        super::runtime::claude::PROVIDER =>
+            crate::store::local_runs::LocalRunLedger::open_default()
+                .and_then(|ledger| ledger.session_execution_access(&reference.session_id))
+                .map(|access| access
+                    .unwrap_or_else(|| super::runtime::claude::EXECUTION_ACCESS.into()))
+                .unwrap_or_else(|_| "unavailable".into()),
+        super::runtime::deepseek_harness::PROVIDER
+        | crate::runtime::acp::managed::OPENCODE_PROVIDER =>
+            crate::store::local_runs::LocalRunLedger::open_default()
+                .and_then(|ledger| ledger.session_execution_access(&reference.session_id))
+                .map(|access| access
+                    .unwrap_or_else(|| super::runtime::deepseek_harness::EXECUTION_ACCESS.into()))
+                .unwrap_or_else(|_| "unavailable".into()),
         crate::runtime::PROVIDER_BUILTIN => "read_only_history".into(),
         _ => "native_runtime".into(),
     });

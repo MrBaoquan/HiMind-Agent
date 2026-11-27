@@ -1,125 +1,138 @@
 # ADR-0035: Project-centered conversations and native agent adapters
 
-Status: accepted (2026-11-18; implementation and acceptance tracked separately)
+Status: accepted (2026-11-18; priority re-baselined 2026-11-21; native-executor direction clarified 2026-11-23)
 Deciders: Product owner and HiMind architecture
 
 ## Context
 
-The product owner has made mature conversation UX and integration with DSH,
-Codex and Claude the first implementation priority. HiMind already has project
-registration, managed-session identities, request receipts, native turn identity,
-LocalRun records and real DSH/Codex foundation acceptance. That foundation is not
-yet a mature daily conversation client: the workspace view is basic, tool and
-human-interaction events are incomplete, and managed Codex is text-only.
+HiMind Agent is the project and workspace substrate for capabilities, MCP,
+Skills, scheduled missions, and cross-executor orchestration. ChatGPT and Claude
+are the user's primary daily conversation clients. DSH, Codex, Claude Code, and OpenCode
+are executors that HiMind may discover, manage, call, or coordinate. A scheduled
+mission must remain useful when the user is away from the computer: it needs a
+durable request identity, isolated workspace, real execution, persisted events,
+checks, checkpoint, diff/artifact links, and notification with recovery after
+failure or restart.
 
-T3 Code demonstrates a useful implementation reference: streaming rich messages,
-native provider adapters, tool/approval/question activity, drafts, thread controls,
-recovery, changes and verification results. HiMind should match those familiar
-interactions while retaining its project, capability and application ownership.
-This decision accepts that direction; it does not claim those features have
-shipped or that every provider supports every operation.
+The active implementation contract is the long task
+`20261119-conversation-mission-dsh-maturity`. The original HiMind-Agent
+extension build-animation pilot remains a tracked recovery case. The first
+native-development milestone is a fresh natural scheduled success, which may
+use an independently authorized small project; the original pilot is not its
+sole gate. Source, fixtures, isolated installations, and production runs are
+separate evidence tiers; none may stand in for a production occurrence.
+
+The ordinary conversation surface remains important, but it is a later closeout
+after the autonomous collaboration path is reliable. The accepted v0.3 preview
+and specification define the remaining UI work. HiMind should not become a
+copy of ChatGPT, Claude, or T3 Code.
 
 ## Decision
 
-1. **Make the shared conversation experience the first priority.** Deliver a
-   mature common conversation surface and real DSH, Codex and Claude Code
-   adapters before deep media-session integration. Claude means Claude Code's
-   native agent runtime in this initial scope. Additional clients use the same
-   adapter boundary after these three pass acceptance. Existing A19 evidence is
-   a foundation; A17/A18/A20 and other unfinished work remain open.
-2. **Keep the experience project-centered.** A conversation belongs to a
-   workspace/project and an explicitly chosen executor. Show its actual executor,
-   model and access mode; keep creation defaults distinct from the active
-   conversation's settings. Preserve HiMind's Chinese desktop language, semantic
-   tokens and restrained visual style, with sufficient transcript reading space
-   and a stable composer instead of nested management cards.
-3. **Share interaction and state across entry points.** Reuse transcript,
-   composer, activity rendering, drafts, selection and recovery logic between
-   the main AI and workspace views. Render Markdown, code with copy controls,
-   incremental text, tools, approvals, questions and linked artifacts. Maintain
-   per-conversation drafts, reading positions and bounded history rendering.
-   Add search, rename, pin and archive without silently deleting native history.
-   Preserve the DSH runtime and existing skills, experts, Office and application
-   capabilities; retire a legacy surface only after its needed capability parity
-   has been demonstrated.
-4. **Adapt real native agents.** Reuse DSH's existing runtime and evolve the
-   owned Codex app-server adapter beyond text-only suggestions. Probe Claude
-   Code's installed version and supported public SDK/protocol, including ACP
-   where suitable, before selecting its control transport. Keep authentication
-   owned by the client/provider and use approved credential boundaries. History
-   discovery, client configuration registration and controllable native sessions
-   are different capabilities. Do not simulate control by editing private client
-   databases or interpreting imported transcripts as live sessions.
-5. **Keep identity and capability semantics explicit.** Project, managed
-   conversation, provider/profile, native thread, native turn, request, Attempt
-   and LocalRun identities are related records, not interchangeable IDs. An
-   adapter declares and version-checks its actual streaming, tools, attachments,
-   models, permissions, approvals, questions, queue/steer, stop, resume, edit/fork
-   and rewind capabilities. Enable only operations with a verified implementation.
-   Distinguish native resume from a portable handoff containing bounded,
-   attributable history and references. A handoff cannot promise hidden
-   reasoning, tool state or attachments that the transport does not transfer.
-6. **Normalize events without flattening agent behavior.** Common conversation
-   events retain provider and source identities, ordering and tool/human-request
-   correlation. Separate transient display deltas from durable final state and
-   reconcile final messages without duplication. Persist pending human actions;
-   route responses to the correct session and turn. Keep provider execution
-   completion distinct from host finalization when reconciliation or artifact
-   publication is still pending. Unknown events remain diagnosable rather than
-   silently marking an unsupported native action successful.
-7. **Make submission and recovery trustworthy.** Extend the existing request
-   receipt and event-checkpoint substrate instead of creating a second session
-   store or scheduler. Persist intent before dispatch, reconcile uncertain
-   acknowledgements and protect against duplicate sends. Never automatically
-   replay an indeterminate prompt without evidence it was not accepted. Scope
-   cancellation to its native turn; do not let a delayed stop cancel a newer
-   turn. Reconcile disconnects, host restarts and lost native processes, and show
-   uncertainty or required recovery explicitly. Do not claim exactly-once native
-   execution where a provider protocol cannot prove it.
-8. **Preserve authorization and real results.** Reuse the host capability,
-   approval, workspace grant and audit boundaries. Native tools must expose the
-   real access mode and human actions rather than bypassing permission checks.
-   Show actual file changes/diffs, verification outcomes and artifact links where
-   available. Conversation rewind and file rollback are separate operations;
-   check scope, shared work and native capability before offering either. Never
-   imply that external side effects are undone by rewinding a conversation.
-9. **Keep domain state and long-running ownership in their existing layers.**
-   Ordinary questions remain conversations. Explicit multi-step work may link an
-   existing host-owned Mission/Task/Workflow under ADR-0028/0032, not an automatic
-   Mission for every prompt. Domain tools own their documents, assets, selections,
-   versions and Timeline. A later media assistant proposes reviewable changes
-   against those versions with preview/apply/undo and result links; it does not
-   introduce another media engine. Reusable methods require explicit save and
-   fresh grants on reuse. The Mission coordination dock remains governed by
-   ADR-0032 rather than forcing every workbench into a full-page chat layout.
-10. **Use T3 Code as a behavioral and architectural reference.** Reference its
-    provider contracts, event projection, recovery and coding-result flows.
-    Implement within HiMind's Rust/Tauri/React and Capability Gateway services;
-    do not embed an independent Effect/server/session lifecycle. Start from the
-    reviewed release v0.1.10 and main commit
-    `8cf97b5f06f30a872ce30ab8a888f2ff012365a2`; re-check version-sensitive behavior
-    before reuse. If source is reused, retain the applicable license notices.
-    Full T3 worktree/PR automation, remote multi-device delivery and all-provider
-    parity are later scope, not prerequisites hidden inside this first task.
+1. **Make autonomous collaboration reliability P0.** Complete and verify the
+   vertical path `schedule trigger -> project/workspace resolution -> isolated
+   worktree and lease -> actual executor -> durable events and replay -> tests
+   -> checkpoint -> diff/artifacts -> notification`. Persist intent before
+   dispatch, reconcile uncertain receipts by stable request/occurrence ID,
+   scope stop to the current turn, and fail closed when evidence is missing.
+   Pause, resume, retry, approval, pending questions, human takeover, and
+   restart recovery must preserve the original request and must not repeat a
+   send or workspace mutation without proof it is safe.
+2. **Keep product and executor identities separate.** A project, workspace,
+   scheduled occurrence, Mission, managed conversation, provider/profile,
+   native session, native turn, request, Attempt, and LocalRun are related but
+   non-interchangeable records. A provider declares its verified streaming,
+   tools, attachments, models, permissions, approvals, questions, queue/steer,
+   stop, resume, edit/fork, and rewind capabilities. Enable only operations
+   backed by a real adapter. Distinguish native session resume from a bounded
+   history/file-reference handoff and from creating a new session; a handoff
+   does not transfer hidden reasoning, tool state, or unsupported attachments.
+3. **Connect ChatGPT and Claude through a capability bridge.** They remain the
+   preferred everyday conversation clients. HiMind is the primary Mission workbench
+   under [ADR-0037](0037-himind-primary-mission-workbench.md).
+   Project/workspace context, Skills, MCP, files, tasks, checkpoints, diffs,
+   tests, artifacts, and result backlinks may be projected to those clients.
+   Native opening and bounded handoff are supported where proven. The bridge
+   must report the actual executor state and must never describe a partial
+   handoff as full hidden-context migration.
+4. **Retire the HiMind-built-in DSH conversation entry, retain the official
+   DSH execution adapter.** New product navigation and new-session paths must
+   not create the retired embedded DSH conversation. Keep provider/ACP
+   integration, external-program discovery and version probing, native session
+   binding, project/Skills/MCP projection, events, approvals, stop, resume, and
+   result backlinks. Existing history may remain readable for compatibility.
+   This retirement does not remove the official DSH installation or its managed
+   execution capability.
+5. **Keep recovery and authorization in the existing host layers.** Extend the
+   request-receipt, event-checkpoint, Mission, workspace-grant, approval, and
+   audit stores instead of introducing a second scheduler/session lifecycle.
+   Keep provider completion distinct from host finalization while checks,
+   checkpoint, artifact publication, or notification are pending. Unknown
+   events and uncertain acknowledgements remain diagnosable and require
+   reconciliation; do not claim exactly-once native execution where the
+   protocol cannot prove it. Show actual file changes, verification outcomes,
+   and artifact links. Conversation rewind and file rollback are separate
+   operations with independent scope and capability checks.
+6. **Finish the conversation UI as P2 closeout.** Use the accepted v0.3
+   specification and preview to repair final-candidate, installed-build, and
+   production evidence gaps: conversation-first hierarchy, readable history,
+   stable composer, mature activity/error states, and truthful executor
+   settings. Do not expand this phase into a full ChatGPT, Claude, or T3 clone,
+   and do not reintroduce the retired DSH entry.
+7. **Use [T3 Code][t3-provider-reference] as an implementation reference.**
+   For Codex, Claude Code, and OpenCode, reuse the design distinctions between
+   provider type, configured instance, advertised operations, and operations
+   verified for that instance. Map host permission ceilings to each native
+   protocol. Bind control requests to the instance, session, and active turn;
+   resume from observed checkpoints and surface lost approval callbacks.
+   Use each native executor's real tools for scheduled development as well as
+   interactive execution; a separate scheduling grant must not silently turn
+   Full Access into read-only JSON patch generation and host-applied edits.
+   Preserve exact attempt ownership without making per-file patch application
+   the general execution model. Distinguish Claude Code from Claude Agent ACP, and prefer OpenCode's ACP
+   route where the installed version supports it. T3 is not a
+   first-wave client integration or product dependency. Do not embed a second
+   server, Effect/session lifecycle, or promise T3's provider parity, remote
+   delivery, or PR automation.
+   See the [adapter mapping and evidence](../reviews/t3-provider-adapter-reference-20261121.md)
+   for the protocol details to reuse and the checks that still gate enablement.
+8. **Implement the confirmed native-executor contract.** The
+   [2026-11-23 contract](../native-executor-mission-contract.md) supersedes the
+   historical restricted scheduled-candidate route as the target for new work.
+   Offer explicit native permission modes, including Full Access, and persist
+   bounded workspace/schedule authorization without requiring a new per-file
+   approval for every generated plan inside that authorization. HiMind owns
+   orchestration, leases, durable events, independent verification and delivery;
+   executors own native development and test operations. Prove one fresh natural
+   scheduled success path first; retain the original r060 recovery as a separate
+   reliability case. This decision is not an implementation or acceptance claim.
+
+[t3-provider-reference]: https://github.com/pingdotgg/t3code/tree/d51d8c4766f6c8760d5db9428596b98c4f81eab1
 
 ## Acceptance and rollout
 
-Track implementation in the workspace long task
-`20261118-agent-conversation-maturity`. Establish a current source/runtime baseline
-and capability matrix first, then deliver shared UX and the three native adapters
-through testable vertical slices. Each milestone gets a subsequent evidence
-review. A missing login or unsupported provider operation remains visible in the
-matrix and cannot be counted as a passing live integration.
+Track implementation and evidence in
+`C:/Users/mrma6/Documents/HiMindExtensions/.himind/long-tasks/20261119-conversation-mission-dsh-maturity/`.
+First prove a fresh natural scheduled occurrence using Codex native Full Access
+in an authorized workspace, with reviewable native tool execution, functional
+tests, independent review, checkpoint, diff, artifacts, and notification.
+Then prove stop, interruption/restart recovery, and retry without duplicate
+dispatch, modification, or publication for the same execution contract. P0
+requires both the normal-success and reliability evidence; the original r060
+pilot remains an honest separate recovery record rather than the sole gate
+before normal-success validation. P1 records the ChatGPT/Claude bridge
+boundaries and DSH entry retirement; P2 records only the remaining v0.3 UI gaps.
 
-Run the repository's affected static and integration gates, then build the actual
-changed product before real production-interface acceptance. Cover entry points,
-normal interaction, empty/error states, long histories and recovery. Reuse the
-existing production instance and official verified-manifest deployment path;
-preserve user data and configuration. Do not start another Agent, restart merely
-to obtain debugging access, or substitute fixtures for real native-agent proof.
-Record process/port/build identity and leave the accepted instance running.
-When DOM geometry is unavailable, record it as unverified rather than infer it
-from screenshots. The existing validation policy governs evidence reuse.
+Run the repository's affected static and integration gates before building the
+changed product. For production acceptance, verify the actual installed
+process, build/runtime identity, executor capability, and occurrence evidence;
+do not substitute fixtures, screenshots, source inspection, or historical
+install records. Record each result as `source`, `fixture`, `isolated_install`,
+`production`, or `human`, and keep missing production or human evidence open.
+The repository validation policy governs reuse, build roots, locks, and
+deployment. Do not start an unrelated Agent, modify user credentials, or write
+the pilot workspace without applicable task or persistent workspace/schedule
+authorization.
 
 ## Relationship to earlier records
 

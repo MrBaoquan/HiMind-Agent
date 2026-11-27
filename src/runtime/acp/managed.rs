@@ -1,0 +1,555 @@
+//! Small launch/contract differences for the existing managed ACP owner.
+//! OpenCode v2.4.0 (MIT) references and actual lifecycle receipts are recorded
+//! in the native-executor long task R193/R198. No transport or ledger lives here.
+use super::{deepseek_harness, profile_for, resolve_executable, AcpProfile};
+use serde_json::{json, Value};
+use std::{path::Path, path::PathBuf, process::Command};
+
+pub(crate) mod binding;
+
+pub(crate) use deepseek_harness::ExecutionAccess;
+pub(crate) const OPENCODE_PROVIDER: &str = "acp.opencode";
+
+/// The protocol adapter and the selected configuration instance are distinct.
+/// Only OpenCode currently supports multiple managed ACP launch profiles.
+pub(crate) fn selected_instance(
+    backend: Backend,
+    selected: Option<&str>,
+) -> Result<String, String> {
+    let instance = selected.unwrap_or(backend.provider());
+    if backend != Backend::OpenCode {
+        return if instance == backend.provider() {
+            Ok(instance.into())
+        } else {
+            Err("SESSION_EXECUTOR_INSTANCE_UNSUPPORTED".into())
+        };
+    }
+    let valid = instance.strip_prefix("acp.").is_some_and(|suffix| {
+        !suffix.is_empty()
+            && suffix.len() <= 64
+            && suffix
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
+    });
+    if !valid {
+        return Err("SESSION_EXECUTOR_INSTANCE_INVALID".into());
+    }
+    Ok(instance.into())
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Backend {
+    Harness,
+    OpenCode,
+}
+
+impl Backend {
+    pub(crate) fn for_provider(provider: &str) -> Option<Self> {
+        match provider {
+            deepseek_harness::PROVIDER => Some(Self::Harness),
+            OPENCODE_PROVIDER => Some(Self::OpenCode),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn provider(self) -> &'static str {
+        match self {
+            Self::Harness => deepseek_harness::PROVIDER,
+            Self::OpenCode => OPENCODE_PROVIDER,
+        }
+    }
+
+    pub(crate) fn namespace(self) -> &'static str {
+        match self {
+            Self::Harness => "deepseek",
+            Self::OpenCode => "opencode",
+        }
+    }
+
+    pub(crate) fn error(self, error: String) -> String {
+        if self == Self::OpenCode {
+            if let Some(suffix) = error.strip_prefix("DEEPSEEK_HARNESS_") {
+                return format!("OPENCODE_{suffix}");
+            }
+        }
+        error
+    }
+
+    pub(crate) fn access(self, value: Option<&str>) -> Result<ExecutionAccess, String> {
+        let access = ExecutionAccess::parse(value).map_err(|error| self.error(error))?;
+        if self == Self::OpenCode && access == ExecutionAccess::WorkspaceWrite {
+            // File globs and cwd cannot confine arbitrary native shell commands.
+            return Err("OPENCODE_WORKSPACE_SANDBOX_UNAVAILABLE".into());
+        }
+        Ok(access)
+    }
+
+    pub(crate) fn handshake_matches(self, reply: &Value) -> bool {
+        let name = match self {
+            Self::Harness => "deepseek-harness-acp",
+            Self::OpenCode => "OpenCode",
+        };
+        reply["protocolVersion"] == 1
+            && reply["agentInfo"]["name"] == name
+            && reply["agentCapabilities"]["sessionCapabilities"]["resume"].is_object()
+            && reply["agentCapabilities"]["sessionCapabilities"]["close"].is_object()
+    }
+
+    pub(crate) fn close_after_create(self) -> bool {
+        // OpenCode explicitly discards sessions that were created but never
+        // prompted when close is sent by their creating ACP service instance.
+        self == Self::Harness
+    }
+
+    pub(crate) fn model_parts(self, value: &str) -> Option<[String; 2]> {
+        let route = match self {
+            Self::Harness => {
+                let route: Vec<String> = serde_json::from_str(value).ok()?;
+                <[String; 2]>::try_from(route).ok()?
+            }
+            Self::OpenCode => {
+                let (provider, model) = value.split_once('/')?;
+                [provider.to_owned(), model.to_owned()]
+            }
+        };
+        route
+            .iter()
+            .all(|part| {
+                !part.is_empty() && part.len() <= 256 && !part.chars().any(char::is_control)
+            })
+            .then_some(route)
+    }
+
+    pub(crate) fn permission_outcome(
+        self,
+        access: ExecutionAccess,
+        active_session: Option<&str>,
+        params: &Value,
+    ) -> Value {
+        if self == Self::OpenCode
+            && access == ExecutionAccess::FullAccess
+            && active_session.is_some()
+            && params["sessionId"].as_str() == active_session
+        {
+            if let Some(option) = params["options"].as_array().and_then(|options| {
+                options.iter().find(|option| {
+                    option["kind"] == "allow_once"
+                        && option["optionId"].as_str().is_some_and(|id| {
+                            !id.is_empty() && id.len() <= 512 && !id.chars().any(char::is_control)
+                        })
+                })
+            }) {
+                return json!({"outcome":"selected","optionId":option["optionId"]});
+            }
+        }
+        json!({"outcome":"cancelled"})
+    }
+}
+
+/// Only a directory candidate; discovery still resolves and validates the exact
+/// executable before any selected instance is used. This does not prove readiness.
+pub(crate) fn opencode_profile_candidate(executable: &Path, args: &[String]) -> bool {
+    args == ["acp"]
+        && executable
+            .file_stem()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| {
+                ["opencode", "opencode-cli"]
+                    .iter()
+                    .any(|allowed| name.eq_ignore_ascii_case(allowed))
+            })
+}
+
+#[derive(Clone)]
+pub(crate) struct Installation(Installed);
+
+#[derive(Clone)]
+enum Installed {
+    Harness(deepseek_harness::Installation),
+    OpenCode {
+        instance_id: String,
+        executable: PathBuf,
+        profile: AcpProfile,
+    },
+    #[cfg(test)]
+    ProtocolFixture {
+        backend: Backend,
+        instance_id: String,
+        executable: PathBuf,
+        args: Vec<String>,
+    },
+}
+
+impl Installation {
+    #[cfg(test)]
+    pub(crate) fn protocol_fixture(
+        backend: Backend,
+        executable: PathBuf,
+        args: Vec<String>,
+    ) -> Self {
+        Self(Installed::ProtocolFixture {
+            backend,
+            instance_id: backend.provider().into(),
+            executable,
+            args,
+        })
+    }
+
+    pub(crate) fn discover(backend: Backend) -> Result<Self, String> {
+        Self::discover_instance(backend, None)
+    }
+
+    pub(crate) fn discover_instance(
+        backend: Backend,
+        selected: Option<&str>,
+    ) -> Result<Self, String> {
+        let instance_id = selected_instance(backend, selected)?;
+        match backend {
+            Backend::Harness => deepseek_harness::Installation::discover()
+                .map(|installation| Self(Installed::Harness(installation))),
+            Backend::OpenCode => {
+                let profile =
+                    profile_for(&instance_id).map_err(|_| "OPENCODE_PROFILE_UNAVAILABLE")?;
+                let executable = resolve_executable(&profile.executable)
+                    .map_err(|_| "OPENCODE_RUNTIME_UNAVAILABLE")?;
+                if !opencode_profile_candidate(&executable, &profile.args)
+                    || (cfg!(windows)
+                        && executable.extension().and_then(|ext| ext.to_str()) != Some("exe"))
+                {
+                    return Err("OPENCODE_NATIVE_EXECUTABLE_REQUIRED".into());
+                }
+                Ok(Self(Installed::OpenCode {
+                    instance_id,
+                    executable,
+                    profile,
+                }))
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn fixture() -> Self {
+        Self(Installed::Harness(deepseek_harness::Installation::fixture()))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn opencode_fixture() -> Self {
+        Self(Installed::OpenCode {
+            instance_id: OPENCODE_PROVIDER.into(),
+            executable: PathBuf::from("unused-opencode-fixture"),
+            profile: AcpProfile {
+                executable: String::new(),
+                args: vec!["acp".into()],
+                env: Default::default(),
+                version: String::new(),
+                permission_policy: String::new(),
+                source: String::new(),
+            },
+        })
+    }
+
+    pub(crate) fn backend(&self) -> Backend {
+        match &self.0 {
+            Installed::Harness(_) => Backend::Harness,
+            Installed::OpenCode { .. } => Backend::OpenCode,
+            #[cfg(test)]
+            Installed::ProtocolFixture { backend, .. } => *backend,
+        }
+    }
+
+    pub(crate) fn workflow_profile(&self) -> Result<AcpProfile, String> {
+        match &self.0 {
+            Installed::OpenCode {
+                executable,
+                profile,
+                ..
+            } => {
+                let mut frozen = profile.clone();
+                frozen.executable = executable.to_string_lossy().into_owned();
+                Ok(frozen)
+            }
+            _ => Err("WORKFLOW_EXECUTOR_INSTANCE_UNSUPPORTED".into()),
+        }
+    }
+
+    pub(crate) fn instance_id(&self) -> &str {
+        match &self.0 {
+            Installed::Harness(_) => deepseek_harness::PROVIDER,
+            Installed::OpenCode { instance_id, .. } => instance_id,
+            #[cfg(test)]
+            Installed::ProtocolFixture { instance_id, .. } => instance_id,
+        }
+    }
+
+    pub(crate) fn current(&self) -> Result<Self, String> {
+        match &self.0 {
+            // Read the same selected profile again. A removed, disabled or
+            // changed profile never falls back to another configured program.
+            Installed::OpenCode { instance_id, .. } => {
+                Self::discover_instance(Backend::OpenCode, Some(instance_id))
+            }
+            _ => Ok(self.clone()),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_fixture_instance(mut self, instance: &str) -> Self {
+        let instance = selected_instance(self.backend(), Some(instance)).unwrap();
+        match &mut self.0 {
+            Installed::ProtocolFixture { instance_id, .. } => *instance_id = instance,
+            _ => panic!("Only synthetic protocol fixtures may override their test instance"),
+        }
+        self
+    }
+
+    pub(crate) fn acp_command_with_access(
+        &self,
+        workspace: &Path,
+        access: ExecutionAccess,
+    ) -> Result<Command, String> {
+        match &self.0 {
+            Installed::Harness(installation) => {
+                installation.acp_command_with_access(workspace, access)
+            }
+            Installed::OpenCode {
+                executable,
+                profile,
+                ..
+            } => {
+                Backend::OpenCode.access(Some(access.as_str()))?;
+                let mut profile = profile.clone();
+                apply_opencode_profile_access(&mut profile, access)?;
+                let mut command = Command::new(executable);
+                command.args(&profile.args).current_dir(workspace);
+                crate::runtime::process::remove_himind_secret_environment(&mut command);
+                command.envs(&profile.env);
+                crate::runtime::process::configure_hidden_process(&mut command);
+                Ok(command)
+            }
+            #[cfg(test)]
+            Installed::ProtocolFixture {
+                executable, args, ..
+            } => {
+                let mut command = Command::new(executable);
+                command.args(args).current_dir(workspace);
+                crate::runtime::process::remove_himind_secret_environment(&mut command);
+                crate::runtime::process::configure_hidden_process(&mut command);
+                Ok(command)
+            }
+        }
+    }
+}
+
+/// Shared native agent-mode contract; permission policy remains independent.
+pub(crate) fn opencode_build_mode(config: &Value) -> Result<bool, String> {
+    let options = config["configOptions"]
+        .as_array()
+        .ok_or("OPENCODE_NATIVE_MODE_UNAVAILABLE")?;
+    let mut modes = options.iter().filter(|option| option["id"] == "mode");
+    let mode = modes.next().ok_or("OPENCODE_NATIVE_MODE_UNAVAILABLE")?;
+    if modes.next().is_some() {
+        return Err("OPENCODE_NATIVE_MODE_UNAVAILABLE".into());
+    }
+    if mode["currentValue"] == "build" {
+        return Ok(true);
+    }
+    if mode["options"].as_array().is_some_and(|options| {
+        options
+            .iter()
+            .filter(|option| option["value"] == "build")
+            .count()
+            == 1
+    }) {
+        Ok(false)
+    } else {
+        Err("OPENCODE_NATIVE_MODE_UNAVAILABLE".into())
+    }
+}
+
+/// Shared by managed sessions and Workflow ACP. Only the launch-local copy is
+/// changed; profile files and the parent process environment are never written.
+pub(super) fn apply_opencode_profile_access(
+    profile: &mut AcpProfile,
+    access: ExecutionAccess,
+) -> Result<(), String> {
+    // Command environment keys are case-insensitive on Windows. Workflow ACP
+    // also trims profile keys at launch. Reject ambiguous aliases and replace
+    // the single effective key, so env iteration can never widen the overlay.
+    let is_config_key = |key: &str| key.trim().eq_ignore_ascii_case("OPENCODE_CONFIG_CONTENT");
+    let mut configured = profile.env.iter().filter(|(key, _)| is_config_key(key));
+    let inherited = configured.next().map(|(_, value)| value.clone());
+    if configured.next().is_some() {
+        return Err("OPENCODE_PROFILE_INVALID".into());
+    }
+    let inherited = inherited.or_else(|| std::env::var("OPENCODE_CONFIG_CONTENT").ok());
+    let overlay = permission_overlay(inherited.as_deref(), access)?;
+    profile.env.retain(|key, _| !is_config_key(key));
+    profile
+        .env
+        .insert("OPENCODE_CONFIG_CONTENT".into(), overlay);
+    Ok(())
+}
+
+fn permission_overlay(content: Option<&str>, access: ExecutionAccess) -> Result<String, String> {
+    Backend::OpenCode.access(Some(access.as_str()))?;
+    let mut config = match content.filter(|value| !value.trim().is_empty()) {
+        Some(value) if value.len() <= 1024 * 1024 => {
+            serde_json::from_str::<Value>(value).map_err(|_| "OPENCODE_PROFILE_INVALID")?
+        }
+        Some(_) => return Err("OPENCODE_PROFILE_INVALID".into()),
+        None => json!({}),
+    };
+    let object = config.as_object_mut().ok_or("OPENCODE_PROFILE_INVALID")?;
+    object.insert(
+        "permissions".into(),
+        match access {
+            ExecutionAccess::ReadOnly => json!([
+                {"action":"*","resource":"*","effect":"deny"},
+                {"action":"read","resource":"*","effect":"allow"}
+            ]),
+            ExecutionAccess::FullAccess => json!([{"action":"*","resource":"*","effect":"allow"}]),
+            ExecutionAccess::WorkspaceWrite => unreachable!("workspace access was rejected above"),
+        },
+    );
+    serde_json::to_string(&config).map_err(|_| "OPENCODE_PROFILE_INVALID".into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn opencode_build_mode_contract_rejects_missing_or_ambiguous_mode() {
+        let build = json!({"id":"mode","currentValue":"build"});
+        let plan = json!({"id":"mode","currentValue":"plan","options":[{"value":"plan"},{"value":"build"}]});
+        assert!(opencode_build_mode(&json!({"configOptions":[build.clone()]})).unwrap());
+        assert!(!opencode_build_mode(&json!({"configOptions":[plan.clone()]})).unwrap());
+        for config in [
+            Value::Null,
+            json!({"configOptions":[]}),
+            json!({"configOptions":[build.clone(),build]}),
+            json!({"configOptions":[{"id":"mode","currentValue":"plan","options":[{"value":"build"},{"value":"build"}]}]}),
+            json!({"configOptions":[{"id":"mode","currentValue":"plan"}]}),
+        ] {
+            assert_eq!(
+                opencode_build_mode(&config).unwrap_err(),
+                "OPENCODE_NATIVE_MODE_UNAVAILABLE"
+            );
+        }
+    }
+
+    #[test]
+    fn modes_and_empty_session_policy_never_silently_promote_or_discard() {
+        assert_eq!(
+            Backend::OpenCode.access(None).unwrap(),
+            ExecutionAccess::ReadOnly
+        );
+        assert!(Backend::Harness.access(Some("workspace_write")).is_ok());
+        assert_eq!(
+            Backend::OpenCode
+                .access(Some("workspace_write"))
+                .unwrap_err(),
+            "OPENCODE_WORKSPACE_SANDBOX_UNAVAILABLE"
+        );
+        assert_eq!(
+            Backend::OpenCode
+                .access(Some("danger-full-access"))
+                .unwrap_err(),
+            "OPENCODE_EXECUTION_ACCESS_UNAVAILABLE"
+        );
+        assert!(!Backend::OpenCode.close_after_create());
+        assert!(Backend::Harness.close_after_create());
+    }
+
+    #[test]
+    fn handshake_and_model_encodings_are_backend_specific() {
+        let mut reply = json!({"protocolVersion":1,"agentInfo":{"name":"OpenCode"},"agentCapabilities":{"sessionCapabilities":{"resume":{},"close":{}}}});
+        assert!(Backend::OpenCode.handshake_matches(&reply));
+        assert!(!Backend::Harness.handshake_matches(&reply));
+        reply["agentInfo"]["name"] = json!("deepseek-harness-acp");
+        assert!(Backend::Harness.handshake_matches(&reply));
+        reply["agentCapabilities"]["sessionCapabilities"]["resume"] = Value::Null;
+        assert!(!Backend::Harness.handshake_matches(&reply));
+        assert_eq!(
+            Backend::OpenCode.model_parts("himind/deepseek-xlcx/deepseek-v4.1"),
+            Some(["himind".into(), "deepseek-xlcx/deepseek-v4.1".into()])
+        );
+        assert_eq!(
+            Backend::Harness.model_parts(r#"["route","model"]"#),
+            Some(["route".into(), "model".into()])
+        );
+        assert_eq!(
+            Backend::Harness.model_parts(r#"["路由 名称","模型 名称"]"#),
+            Some(["路由 名称".into(), "模型 名称".into()])
+        );
+        assert!(Backend::Harness.model_parts("himind/model").is_none());
+        assert!(Backend::OpenCode
+            .model_parts(r#"["route","model"]"#)
+            .is_none());
+    }
+
+    #[test]
+    fn process_overlay_preserves_integrations_and_changes_only_native_permissions() {
+        let original = json!({"provider":{"test":{"name":"preserve"}},"plugins":["kept"],"mcp":{"test":{"enabled":true}},"permissions":[{"action":"*","resource":"*","effect":"allow"}]});
+        let readonly: Value = serde_json::from_str(
+            &permission_overlay(Some(&original.to_string()), ExecutionAccess::ReadOnly).unwrap(),
+        )
+        .unwrap();
+        for key in ["provider", "plugins", "mcp"] {
+            assert_eq!(readonly[key], original[key]);
+        }
+        assert_eq!(
+            readonly["permissions"],
+            json!([{"action":"*","resource":"*","effect":"deny"},{"action":"read","resource":"*","effect":"allow"}])
+        );
+        let full: Value = serde_json::from_str(
+            &permission_overlay(Some(&original.to_string()), ExecutionAccess::FullAccess).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(full, original);
+        for value in ["{broken", "[]", "null"] {
+            assert_eq!(
+                permission_overlay(Some(value), ExecutionAccess::ReadOnly).unwrap_err(),
+                "OPENCODE_PROFILE_INVALID"
+            );
+        }
+        assert!(permission_overlay(None, ExecutionAccess::WorkspaceWrite).is_err());
+    }
+
+    #[test]
+    fn full_access_native_asks_require_the_exact_active_session_and_allow_once_option() {
+        let request = json!({"sessionId":"native-a","options":[{"kind":"allow_always","optionId":"persistent"},{"kind":"allow_once","optionId":"once"}]});
+        assert_eq!(
+            Backend::OpenCode.permission_outcome(
+                ExecutionAccess::FullAccess,
+                Some("native-a"),
+                &request
+            ),
+            json!({"outcome":"selected","optionId":"once"})
+        );
+        for (backend, access, session) in [
+            (
+                Backend::Harness,
+                ExecutionAccess::FullAccess,
+                Some("native-a"),
+            ),
+            (
+                Backend::OpenCode,
+                ExecutionAccess::ReadOnly,
+                Some("native-a"),
+            ),
+            (
+                Backend::OpenCode,
+                ExecutionAccess::FullAccess,
+                Some("native-b"),
+            ),
+            (Backend::OpenCode, ExecutionAccess::FullAccess, None),
+        ] {
+            assert_eq!(
+                backend.permission_outcome(access, session, &request),
+                json!({"outcome":"cancelled"})
+            );
+        }
+        assert_eq!(Backend::OpenCode.permission_outcome(ExecutionAccess::FullAccess,Some("native-a"),&json!({"sessionId":"native-a","options":[{"kind":"allow_always","optionId":"persistent"}]})),json!({"outcome":"cancelled"}));
+    }
+}

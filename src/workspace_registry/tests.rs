@@ -21,6 +21,50 @@ fn chinese_display_name_is_explicit_or_unambiguous() {
 }
 
 #[test]
+fn legacy_project_links_survive_registry_updates() {
+    let (_dir, path) = temp_registry();
+    let legacy_links = serde_json::json!({
+        "work_log_project_id": "work-log-project-7",
+        "work_log_project_name": "扩展仓库",
+        "workbench_project_id": "workbench-project-2",
+        "future_reference": {"provider": "legacy", "id": "opaque-9"}
+    });
+    let legacy = serde_json::json!({
+        "schema_version": SCHEMA_VERSION,
+        "updated_at": "2026-11-18T09:50:08Z",
+        "projects": [{
+            "id": "project-legacy",
+            "name": "扩展仓库",
+            "kind": "product",
+            "status": "active",
+            "context": {},
+            "links": legacy_links,
+            "created_at": "2026-11-18T09:50:08Z",
+            "updated_at": "2026-11-18T09:50:08Z"
+        }],
+        "workspaces": [],
+        "candidates": []
+    });
+    std::fs::write(&path, serde_json::to_vec(&legacy).unwrap()).unwrap();
+
+    let loaded = Registry::load_from(&path).unwrap();
+    assert_eq!(loaded.projects[0].id, "project-legacy");
+    assert_eq!(loaded.projects[0].links, legacy["projects"][0]["links"]);
+    Registry::update_at(&path, |_| Ok(())).unwrap();
+
+    let persisted: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    assert_eq!(
+        persisted["projects"][0]["links"],
+        legacy["projects"][0]["links"]
+    );
+    assert_eq!(
+        Registry::load_from(&path).unwrap().projects[0].links,
+        legacy["projects"][0]["links"]
+    );
+}
+
+#[test]
 fn renaming_preserves_technical_lookup_and_rejects_another_identity() {
     let mut registry = Registry::default();
     let original = upsert_project(

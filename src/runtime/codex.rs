@@ -240,8 +240,20 @@ fn build_prompt(claim: &AgentRunClaim) -> Result<String, Box<dyn Error>> {
     Ok(prompt)
 }
 
+pub(crate) fn standalone_command(executable: impl AsRef<OsStr>) -> Command {
+    let mut command = Command::new(executable);
+    // A standalone child has no Desktop MSIX identity. These inherited markers
+    // would make the native Windows sandbox require that unrelated identity.
+    // Keep the selected native sandbox and personal configuration unchanged.
+    #[cfg(windows)]
+    command
+        .env_remove("CODEX_WINDOWS_REGISTERED_CORE")
+        .env_remove("CODEX_WINDOWS_SANDBOX_PACKAGE_FAMILY");
+    command
+}
+
 fn codex_command(invocation: &CodexInvocation) -> Command {
-    let mut command = Command::new(&invocation.executable);
+    let mut command = standalone_command(&invocation.executable);
     command
         .args(&invocation.args)
         .current_dir(&invocation.workspace)
@@ -319,12 +331,26 @@ pub(crate) fn resolve_codex_executable() -> Result<(OsString, String), Box<dyn E
 pub(crate) fn resolve_codex_executable_with_cancel(
     is_canceled: &dyn Fn() -> Result<bool, Box<dyn Error>>,
 ) -> Result<(OsString, String), Box<dyn Error>> {
+    let installation = resolve_codex_installation_with_cancel(is_canceled)?;
+    // Keep the original selector spelling for existing callers and cache tests.
+    Ok((installation.program, installation.version))
+}
+
+pub(crate) struct CodexInstallation {
+    program: OsString,
+    pub(crate) executable: crate::runtime::acp::Executable,
+    pub(crate) version: String,
+}
+
+pub(crate) fn resolve_codex_installation_with_cancel(
+    is_canceled: &dyn Fn() -> Result<bool, Box<dyn Error>>,
+) -> Result<CodexInstallation, Box<dyn Error>> {
     if let Some(executable) =
         env::var_os("HIMIND_CODEX_EXECUTABLE").filter(|value| !value.is_empty())
     {
-        let version = verify_codex_available(&executable, is_canceled)?;
-        remember_codex_selection(&executable, &version);
-        return Ok((executable, version));
+        let installation = verify_codex_available(&executable, is_canceled)?;
+        remember_codex_selection(&executable, &installation.version);
+        return Ok(installation);
     }
     let mut candidates = Vec::new();
     // Persist a validated Desktop selection in the Agent cache (never personal
@@ -376,9 +402,9 @@ pub(crate) fn resolve_codex_executable_with_cancel(
     let mut failures = Vec::new();
     for candidate in candidates {
         match verify_codex_available(&candidate, is_canceled) {
-            Ok(version) => {
-                remember_codex_selection(&candidate, &version);
-                return Ok((candidate, version));
+            Ok(installation) => {
+                remember_codex_selection(&candidate, &installation.version);
+                return Ok(installation);
             }
             Err(error) => failures.push(error.to_string()),
         }
@@ -391,20 +417,31 @@ pub(crate) fn resolve_codex_executable_with_cancel(
 }
 
 fn verify_codex_available(
-    executable: &OsStr,
+    program: &OsStr,
     is_canceled: &dyn Fn() -> Result<bool, Box<dyn Error>>,
-) -> Result<String, Box<dyn Error>> {
+) -> Result<CodexInstallation, Box<dyn Error>> {
+    let executable = crate::runtime::acp::Executable::capture(
+        program.to_str().ok_or("CODEX_EXECUTABLE_UNAVAILABLE")?,
+    )
+    .map_err(|_| "CODEX_EXECUTABLE_UNAVAILABLE")?;
     let output = process::verify_command_with_cancel(
-        executable,
+        executable.path().as_os_str(),
         &["--version"],
         std::time::Duration::from_secs(5),
         is_canceled,
     )?;
+    executable
+        .validate()
+        .map_err(|_| "CODEX_EXECUTABLE_CHANGED")?;
     if !output.to_ascii_lowercase().contains("codex") {
         return Err("configured executable did not identify itself as Codex CLI".into());
     }
     validate_codex_version(&output)?;
-    Ok(output)
+    Ok(CodexInstallation {
+        program: program.to_owned(),
+        executable,
+        version: output,
+    })
 }
 
 fn remember_codex_selection(executable: &OsStr, version: &str) {
@@ -477,6 +514,37 @@ mod tests {
     use std::ffi::OsString;
     use std::fs;
     use std::{path::PathBuf, process::Stdio};
+
+    #[cfg(windows)]
+    #[test]
+    fn frozen_codex_installation_keeps_measured_canonical_file_and_detects_later_drift() {
+        use crate::runtime::process::codex_test_support::Environment;
+        use std::io::Write;
+        let _lock = crate::store::paths::test_env_lock();
+        let env = Environment::new();
+        let selected = env.root.join("Codex 测试 launcher.exe");
+        fs::copy(
+            std::env::var_os("HIMIND_CODEX_EXECUTABLE").unwrap(),
+            &selected,
+        )
+        .unwrap();
+        std::env::set_var("HIMIND_CODEX_EXECUTABLE", &selected);
+        let installation = super::resolve_codex_installation_with_cancel(&|| Ok(false)).unwrap();
+        assert_eq!(installation.program, selected.as_os_str());
+        assert_eq!(
+            installation.executable.path(),
+            selected.canonicalize().unwrap()
+        );
+        assert!(installation.version.contains("0.167.0-fixture"));
+        installation.executable.validate().unwrap();
+        fs::OpenOptions::new()
+            .append(true)
+            .open(&selected)
+            .unwrap()
+            .write_all(b"changed")
+            .unwrap();
+        assert!(installation.executable.validate().is_err());
+    }
 
     #[cfg(windows)]
     #[test]
@@ -682,6 +750,10 @@ mod tests {
                 );
                 if let Some(probes) = probes {
                     probes.join().unwrap();
+                    assert!(
+                        started.elapsed() < std::time::Duration::from_secs(4),
+                        "{mode}"
+                    );
                 }
                 let elapsed = started.elapsed();
                 assert!(
@@ -698,7 +770,8 @@ mod tests {
                 assert_eq!(args.contains("resume"), resume);
                 assert!(!args.contains("--model"));
                 if mode == "positive" {
-                    let result = result.unwrap();
+                    let result =
+                        result.unwrap_or_else(|error| panic!("{mode}, resume={resume}: {error}"));
                     assert_eq!(
                         result["session_id"],
                         if resume {

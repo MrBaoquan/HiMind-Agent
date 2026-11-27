@@ -46,7 +46,9 @@ impl LocalRunLedger {
         }
         if let Some(event) = event {
             event.validate().map_err(std::io::Error::other)?;
-            if event.runtime_provider != reference.runtime_provider
+            if event.event_type.starts_with("host.")
+                || event.provider_event_id.starts_with("host:")
+                || event.runtime_provider != reference.runtime_provider
                 || event.provider_session_id != reference.provider_session_id
                 || event.provider_sequence != Some(sequence)
             {

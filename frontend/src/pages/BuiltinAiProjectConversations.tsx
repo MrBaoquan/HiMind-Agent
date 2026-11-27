@@ -9,11 +9,12 @@ import { descendantProjectIds, projectQualifiedName } from './workspaceProjectMo
 import { conversationPathKey, conversationWorkspaceBinding } from './conversationWorkspaceTarget';
 import './BuiltinAiProjectConversations.css';
 
-export function BuiltinAiProjectConversations({ projectId, workspacePath, onProjectChange, onOpenHelp }: {
+export function BuiltinAiProjectConversations({ projectId, workspacePath, onProjectChange, onOpenHelp, onOpenWorkflowRun }: {
   projectId: string;
   workspacePath?: string;
   onProjectChange: (id: string) => void;
   onOpenHelp?: () => void;
+  onOpenWorkflowRun?: (id: string) => void;
 }) {
   const [registry, setRegistry] = useState<WorkspaceRegistrySnapshot | null>(null);
   const [issue, setIssue] = useState<WorkspaceIssue | null>(null);
@@ -51,7 +52,7 @@ export function BuiltinAiProjectConversations({ projectId, workspacePath, onProj
   const unresolvedDirectory = Boolean(workspacePath) && !targetBinding;
   const initialPath = targetBinding && workspacePath ? paths.find(binding => conversationPathKey(binding.path) === conversationPathKey(workspacePath))?.path : undefined;
 
-  const picker = <>
+  const picker = <div className="conversation-context-picker">
     <label className="workspace-conversations-context-select"><span>项目</span><select aria-label="项目" value={selected ? activeProjectId : ''} onChange={event => onProjectChange(event.target.value)}>
       <option value="">请选择项目</option>
       {projects.map(project => <option key={project.id} value={project.id}>{project.name}</option>)}
@@ -63,17 +64,18 @@ export function BuiltinAiProjectConversations({ projectId, workspacePath, onProj
       <option value="self">仅此项目</option>
       <option value="descendants">包含子项目</option>
     </select></label> : null}
-  </>;
+  </div>;
 
-  return <div className="builtin-ai-project-conversations" aria-label="AI 项目对话">
+  return <div className="builtin-ai-project-conversations conversation-first-page" aria-label="AI 项目对话">
     {issue ? <WorkspaceFeedback issue={issue} onRetry={() => { setIssue(null); setRetry(value => value + 1); }} /> :
       !registry ? <p className="workspace-conversation-empty" role="status"><BusyIndicator />正在读取项目…</p> :
       selected && !unresolvedDirectory ? <WorkspaceConversationPanel
         key={JSON.stringify([activeProjectId, includeChildren, initialPath])}
         projectId={activeProjectId} includeChildren={includeChildren} paths={paths}
-        onOpenHelp={onOpenHelp}
         initialPath={initialPath} projectLabels={projectLabels} context={picker}
         onRevealResult={(path, sessionId) => managedSessions.revealResult(sessionId, path).then(() => undefined)}
+        onOpenHelp={onOpenHelp}
+        onOpenWorkflowRun={onOpenWorkflowRun}
       /> : <>
         {projects.length ? <div className="workspace-conversations-toolbar builtin-ai-project-picker">{picker}</div> : null}
         <div className="builtin-ai-project-welcome">

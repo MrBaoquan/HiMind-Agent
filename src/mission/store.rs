@@ -1,3 +1,22 @@
+#[path = "attempt_abandon.rs"]
+mod attempt_abandon;
+pub(crate) use attempt_abandon::MissionAttemptAbandon;
+#[path = "attempt_takeover.rs"]
+mod attempt_takeover;
+pub(crate) use attempt_takeover::{
+    MissionAttemptResolution, MissionAttemptTakeover, MissionAttemptTakeoverInput,
+};
+#[path = "attempt_history.rs"]
+mod attempt_history;
+pub(crate) use attempt_history::{MissionAttemptHistoryRequest, RetainedAttemptHistory};
+#[path = "attempt_activity.rs"]
+mod attempt_activity;
+#[path = "planning_store.rs"]
+mod planning_store;
+#[path = "scheduled_continuation_store.rs"]
+mod scheduled_continuation_store;
+pub(crate) use planning_store::{PlanningAdmission, PlanningReply};
+
 use chrono::{SecondsFormat, Utc};
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use serde::{Deserialize, Serialize};
@@ -6,6 +25,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::error::Error;
 use std::fs;
 use std::path::PathBuf;
+
+use crate::store::local_runs::mission_proposals::MissionProposalTokenTotals;
 
 use super::contract::{
     absolute_path_approved, apply_assignment_to_plan, is_absolute_path, normalized_paths,
@@ -362,6 +383,30 @@ impl MissionStore {
         Ok(Self::new(root.join(MISSION_DB_FILE)))
     }
 
+    /// Read only the committed fields needed by schedule history. Never create
+    /// a Mission database, enable WAL or migrate a legacy schema from a query.
+    pub(crate) fn status_snapshot_default(
+        mission_id: &str,
+    ) -> Result<Option<(MissionStatus, String)>, Box<dyn Error>> {
+        require_id("mission_id", mission_id)?;
+        let path = crate::store::paths::agent_home().join(MISSION_DB_FILE);
+        if !path.is_file() {
+            return Ok(None);
+        }
+        let connection =
+            Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        connection.busy_timeout(std::time::Duration::from_secs(5))?;
+        let row: Option<(String, String)> = connection
+            .query_row(
+                "SELECT status, updated_at FROM mission_runs WHERE mission_id=?1",
+                [mission_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?;
+        row.map(|(status, updated_at)| Ok((MissionStatus::parse(&status)?, updated_at)))
+            .transpose()
+    }
+
     pub(crate) fn new(path: impl Into<PathBuf>) -> Self {
         Self { path: path.into() }
     }
@@ -392,26 +437,23 @@ impl MissionStore {
         key: &str,
         fingerprint: &str,
     ) -> Result<Option<MissionView>, Box<dyn Error>> {
-        let connection = self.connection()?;
-        let existing = connection
-            .query_row(
-                "SELECT mission_id, handoff_json FROM mission_runs WHERE idempotency_key = ?1",
-                params![key.trim()],
-                |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
-            )
-            .optional()?;
-        match existing {
-            Some((id, raw)) => {
-                let handoff: MissionHandoff = serde_json::from_str(&raw)?;
-                if handoff.request_sha256 != fingerprint {
-                    return Err(
-                        "idempotency key was already used by a different handoff request".into(),
-                    );
-                }
-                Ok(Some(self.get(&id)?))
-            }
-            None => Ok(None),
+        let mut connection = self.connection()?;
+        let snapshot = connection.transaction_with_behavior(TransactionBehavior::Deferred)?;
+        handoff_replay_on(&snapshot, key, fingerprint)
+    }
+
+    /// Resolve a committed handoff without opening a writer or initializing an absent store.
+    pub(crate) fn handoff_replay_snapshot_default(
+        key: &str,
+        fingerprint: &str,
+    ) -> Result<Option<MissionView>, Box<dyn Error>> {
+        let path = crate::store::paths::agent_home().join(MISSION_DB_FILE);
+        if !path.try_exists()? {
+            return Ok(None);
         }
+        let mut connection = Self::new(path).authority_connection()?;
+        let snapshot = connection.transaction_with_behavior(TransactionBehavior::Deferred)?;
+        handoff_replay_on(&snapshot, key, fingerprint)
     }
 
     pub(crate) fn create_handoff_with_fingerprint(
@@ -605,8 +647,9 @@ impl MissionStore {
         let input = &resolved_input;
         validate_assignment(input)?;
         for role in &input.roles {
-            let pin = role.expert.as_ref().ok_or("请为每项职责选择已安装专家")?;
-            crate::mission::validate_expert_pin(pin)?;
+            if let Some(pin) = role.expert.as_ref() {
+                crate::mission::validate_expert_pin(pin)?;
+            }
         }
         let (mission, proposal) = self.get_with_optional_plan(mission_id)?;
         if !matches!(
@@ -703,12 +746,14 @@ impl MissionStore {
         }
         if let Some(plan) = proposal.as_ref().filter(|plan| !plan.tasks.is_empty()) {
             let proposal = apply_assignment_to_plan(plan, input)?;
-            let hash = plan_hash(
-                &mission_id,
-                &mission.workspace,
-                &mission.acceptance_criteria,
-                &proposal,
-            )?;
+            let mut reassigned = mission.clone();
+            reassigned.assignment = Some(assignment.clone());
+            if is_human_scheduled(&mission)
+                && load_mission(&transaction, mission_id)?.as_ref() != Some(&mission)
+            {
+                return Err("scheduled Mission changed while assigning roles".into());
+            }
+            let hash = plan_hash_with_prepared_workspace_on(&transaction, &reassigned, &proposal)?;
             transaction.execute(
                 "UPDATE mission_runs SET assignment_json = ?2, status = ?3, plan_sha256 = ?4, plan_json = ?5,
                     confirmation_json = NULL, plan_revision = plan_revision + 1, updated_at = ?6 WHERE mission_id = ?1",
@@ -817,6 +862,83 @@ impl MissionStore {
             .ok_or_else(|| format!("mission not found: {mission_id}").into())
     }
 
+    /// Existing committed runtime snapshot only. Never create, enable WAL,
+    /// migrate schema, or repair legacy claims from cancellation/authority reads.
+    pub(crate) fn get_existing_snapshot(
+        &self,
+        mission_id: &str,
+    ) -> Result<MissionView, Box<dyn Error>> {
+        require_id("mission_id", mission_id)?;
+        let mut connection = self.authority_connection()?;
+        let snapshot = connection.transaction_with_behavior(TransactionBehavior::Deferred)?;
+        load_mission(&snapshot, mission_id)?
+            .ok_or_else(|| format!("mission not found: {mission_id}").into())
+    }
+
+    pub(crate) fn prepared_workspace(
+        &self,
+        mission_id: &str,
+    ) -> Result<Option<super::draft_workspace::PreparedWorkspace>, Box<dyn Error>> {
+        prepared_workspace_on(&self.connection()?, mission_id)
+    }
+
+    pub(crate) fn require_unplanned_workspace_draft(
+        &self,
+        mission_id: &str,
+    ) -> Result<(), Box<dyn Error>> {
+        require_unplanned_workspace_draft_on(&self.connection()?, mission_id)
+    }
+
+    pub(crate) fn adopt_prepared_workspace(
+        &self,
+        original: &MissionView,
+        proof: &super::draft_workspace::PreparedWorkspace,
+    ) -> Result<MissionView, Box<dyn Error>> {
+        let mission_id = &original.mission_id;
+        let mut connection = self.connection()?;
+        let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let current = load_mission(&tx, mission_id)?
+            .ok_or("Mission disappeared during workspace preparation")?;
+        if let Some(existing) = prepared_workspace_on(&tx, mission_id)? {
+            if &existing == proof && current.workspace.root == proof.candidate.candidate_root {
+                return Ok(current);
+            }
+            return Err("Mission workspace preparation already has a different receipt".into());
+        }
+        if &current != original
+            || proof.mission_id != *mission_id
+            || proof.expected_plan_revision != 0
+        {
+            return Err(
+                "Mission changed during workspace preparation; candidate retained without adoption"
+                    .into(),
+            );
+        }
+        super::draft_workspace::validate_fresh(&current, &proof.target)?;
+        require_unplanned_workspace_draft_on(&tx, mission_id)?;
+        let mut workspace = current.workspace.clone();
+        workspace.root = proof.candidate.candidate_root.clone();
+        let now = now_stamp();
+        if tx.execute(
+            "UPDATE mission_runs SET workspace_json=?2,updated_at=?3 WHERE mission_id=?1 AND plan_revision=0 AND plan_sha256='' AND confirmation_json IS NULL",
+            params![mission_id, serde_json::to_string(&workspace)?, now],
+        )? != 1 {
+            return Err("Mission changed during workspace preparation".into());
+        }
+        append_event_tx(
+            &tx,
+            mission_id,
+            "mission_workspace_prepared",
+            "",
+            "已准备独立协作工作区，等待提出计划并人工确认",
+            serde_json::json!({"workspace_receipt":proof, "workspace_receipt_sha256":super::draft_workspace::prepared_workspace_sha256(proof)?}),
+            &now,
+        )?;
+        let adopted = load_mission(&tx, mission_id)?.ok_or("adopted Mission is missing")?;
+        tx.commit()?;
+        Ok(adopted)
+    }
+
     pub(crate) fn set_permission_mode(
         &self,
         mission_id: &str,
@@ -827,6 +949,9 @@ impl MissionStore {
             return Err("不支持的执行权限模式".into());
         }
         let (mission, proposal) = self.get_with_optional_plan(mission_id)?;
+        if is_human_scheduled(&mission) {
+            return Err("scheduled Mission permission is fixed to its isolated workspace".into());
+        }
         if !matches!(
             mission.status,
             MissionStatus::Draft
@@ -1021,6 +1146,16 @@ impl MissionStore {
         let mut connection = self.connection()?;
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let mission = load_mission(&transaction, mission_id)?.ok_or("mission not found")?;
+        if action == "cancel"
+            && mission.workspace.execution_mode == "native_tools"
+            && attempt_activity::delivery_uncertain(&transaction, &mission)?
+        {
+            return Err("原生执行回执未知；请核对精确尝试后通过 mission.attempt.abandon 正式放弃，原生停止与占用不会自动解除".into());
+        }
+        if action == "resume" {
+            attempt_takeover::require_no_unresolved_takeover(&transaction, mission_id)?;
+            confirmed_draft_workspace_on(&transaction, &mission)?;
+        }
         if action == "resume" && runtime_blocked_on(&transaction, &mission)? {
             return Err("命令环境尚未处理，请先选择工作区授权、重新检查或仅用文件工具继续".into());
         }
@@ -1061,14 +1196,11 @@ impl MissionStore {
                 return Err(reason.into());
             }
         }
-        let mut runtime_retry_wait = false;
-        if action == "pause" && mission.status == MissionStatus::Waiting {
-            for task in &mission.tasks {
-                runtime_retry_wait |=
-                    waiting_runtime_verification_retry_on(&transaction, &mission, task)?
-                        || waiting_review_retry_at_repair_cap_on(&transaction, &mission, task)?;
-            }
-        }
+        // Waiting can mean budget/environment/retry wait rather than a user
+        // pause. Persist explicit intent once, even when status stays Waiting.
+        let waiting_pause_needs_intent = action == "pause"
+            && mission.status == MissionStatus::Waiting
+            && !manual_pause_on(&transaction, &mission)?;
         let next = match (action, mission.status) {
             ("pause", MissionStatus::Active) => MissionStatus::Waiting,
             ("resume", MissionStatus::Waiting) => MissionStatus::Active,
@@ -1093,7 +1225,9 @@ impl MissionStore {
             {
                 MissionStatus::Active
             }
-            ("pause", MissionStatus::Waiting) if runtime_retry_wait => MissionStatus::Waiting,
+            ("pause", MissionStatus::Waiting) if waiting_pause_needs_intent => {
+                MissionStatus::Waiting
+            }
             ("pause", MissionStatus::Waiting)
             | ("resume", MissionStatus::Active)
             | ("cancel", MissionStatus::Canceled) => {
@@ -1103,17 +1237,7 @@ impl MissionStore {
             _ => return Err("invalid mission control transition".into()),
         };
         let now = now_stamp();
-        transaction.execute(
-            "UPDATE mission_runs SET status = ?2, updated_at = ?3 WHERE mission_id = ?1",
-            params![mission_id, next.as_str(), now],
-        )?;
-        if next == MissionStatus::Canceled {
-            transaction.execute(
-                "UPDATE mission_tasks SET status = 'canceled', updated_at = ?2
-                WHERE mission_id = ?1 AND status NOT IN ('completed', 'failed', 'canceled')",
-                params![mission_id, now],
-            )?;
-        }
+        apply_control_status_tx(&transaction, mission_id, next, &now)?;
         append_event_tx(
             &transaction,
             mission_id,
@@ -1124,7 +1248,7 @@ impl MissionStore {
                 "resume" => "用户恢复任务",
                 _ => "用户取消任务",
             },
-            serde_json::json!({"action": action}),
+            serde_json::json!({"action": action,"plan_sha256":mission.plan_sha256}),
             &now,
         )?;
         transaction.commit()?;
@@ -1188,6 +1312,7 @@ impl MissionStore {
             }
         }
 
+        attempt_takeover::require_no_unresolved_takeover(&transaction, mission_id)?;
         if mission.status != MissionStatus::Waiting {
             return Err("budget can only be increased while the mission is waiting".into());
         }
@@ -1316,11 +1441,33 @@ impl MissionStore {
         if budget == previous_budget {
             return Err("provide at least one budget increase".into());
         }
+        // Extending a manually paused native mission may fund an explicit
+        // plan revision without authorizing automatic repair or retry. Keep
+        // failed attempts intact and reject uncertain execution first.
+        let manual_native_revision = mission.workspace.execution_mode == "native_tools"
+            && input.additional_repair_attempts == 0
+            && mission
+                .tasks
+                .iter()
+                .any(|task| task.status == TaskStatus::Failed)
+            && manual_pause_on(&transaction, &mission)?;
+        if manual_native_revision {
+            for task in mission
+                .tasks
+                .iter()
+                .filter(|task| task.status == TaskStatus::Failed)
+            {
+                require_native_attempt_drained(task)?;
+            }
+        }
         let remaining_reason = if verification_retry_time_only {
             resource_budget_exhaustion_reason_with_budget(&transaction, &mission, &budget)?
         } else {
-            budget_exhaustion_reason_with_budget(&transaction, &mission, &budget)?
-                .or_else(|| repair_exhaustion_reason(&mission, &budget))
+            budget_exhaustion_reason_with_budget(&transaction, &mission, &budget)?.or_else(|| {
+                (!manual_native_revision)
+                    .then(|| repair_exhaustion_reason(&mission, &budget))
+                    .flatten()
+            })
         };
         if let Some(remaining_reason) = remaining_reason {
             return Err(format!(
@@ -1331,7 +1478,8 @@ impl MissionStore {
 
         let remains_waiting = runtime_blocked_on(&transaction, &mission)?
             || manually_paused_on(&transaction, &mission)?
-            || verification_retry_time_only;
+            || verification_retry_time_only
+            || manual_native_revision;
         let now = now_stamp();
         transaction.execute(
             "UPDATE mission_runs SET budget_json = ?2, status = ?3, updated_at = ?4 WHERE mission_id = ?1",
@@ -1372,7 +1520,8 @@ impl MissionStore {
         let connection = self.connection()?;
         connection.execute(
             "DELETE FROM mission_workspace_claims WHERE mission_id = ?1
-            AND EXISTS (SELECT 1 FROM mission_runs WHERE mission_id = ?1 AND status = 'canceled')",
+            AND EXISTS (SELECT 1 FROM mission_runs WHERE mission_id = ?1 AND status = 'canceled')
+            AND NOT EXISTS (SELECT 1 FROM mission_events WHERE mission_id=?1 AND event_type='mission_attempt_abandoned')",
             params![mission_id],
         )?;
         Ok(())
@@ -1418,106 +1567,11 @@ impl MissionStore {
         mission: &MissionView,
         proposal: &MissionPlanProposal,
     ) -> Result<MissionView, Box<dyn Error>> {
-        let mission_id = &mission.mission_id;
-        validate_proposal(proposal)?;
-        let assigned = if mission.workflow.is_some() {
-            let assignment = mission
-                .assignment
-                .as_ref()
-                .ok_or("mission roles must be assigned before planning")?;
-            apply_assignment_to_plan(
-                proposal,
-                &MissionAssignmentInput {
-                    roles: assignment.roles.clone(),
-                    task_roles: assignment.task_roles.clone(),
-                    applied_by: assignment.applied_by.clone(),
-                    recommended: assignment.recommended,
-                },
-            )?
-        } else {
-            proposal.clone()
-        };
-        let proposal = &assigned;
-        if mission.plan_mode == MissionPlanMode::Imported && !mission.plan_sha256.is_empty() {
-            return Err("an imported plan cannot be silently replaced by a generated plan".into());
-        }
-        validate_task_paths(&proposal.tasks, &mission.workspace.root)?;
-        if matches!(
-            mission.status,
-            MissionStatus::Completed | MissionStatus::Canceled
-        ) {
-            return Err("completed or canceled mission cannot accept a new plan".into());
-        }
-        if mission.tasks.iter().any(|task| {
-            matches!(
-                task.status,
-                TaskStatus::Running | TaskStatus::AwaitingVerification
-            )
-        }) {
-            return Err(
-                "cannot replace a plan with an active implementation or verification attempt"
-                    .into(),
-            );
-        }
-        let plan_sha256 = plan_hash(
-            &mission.mission_id,
-            &mission.workspace,
-            &mission.acceptance_criteria,
-            proposal,
-        )?;
-        let revision = mission.plan_revision.saturating_add(1);
-        let now = now_stamp();
         let mut connection = self.connection()?;
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let current = load_mission(&transaction, mission_id)?.ok_or("mission missing")?;
-        if current.plan_revision != mission.plan_revision
-            || current.plan_sha256 != mission.plan_sha256
-            || current.status != mission.status
-            || current.assignment != mission.assignment
-            || current.workspace != mission.workspace
-            || current.confirmation != mission.confirmation
-            || current.tasks.iter().any(|task| {
-                matches!(
-                    task.status,
-                    TaskStatus::Running | TaskStatus::AwaitingVerification
-                )
-            })
-        {
-            return Err("mission changed while preparing the plan; read the current revision before retrying".into());
-        }
-        transaction.execute(
-            "UPDATE mission_runs SET status = ?2, plan_revision = ?3,
-                plan_sha256 = ?4, plan_json = ?5, confirmation_json = NULL,
-                budget_json = ?6, updated_at = ?7
-             WHERE mission_id = ?1",
-            params![
-                mission_id,
-                MissionStatus::AwaitingConfirmation.as_str(),
-                revision as i64,
-                plan_sha256,
-                serde_json::to_string(proposal)?,
-                serde_json::to_string(&proposal.budget)?,
-                now,
-            ],
-        )?;
-        append_event_tx(
-            &transaction,
-            mission_id,
-            "plan_proposed",
-            "",
-            format!(
-                "计划修订 r{revision} 已生成，等待确认 {} 项任务",
-                proposal.tasks.len()
-            ),
-            serde_json::json!({
-                "plan_revision": revision,
-                "plan_sha256": plan_sha256,
-                "task_ids": proposal.tasks.iter().map(|task| task.id.clone()).collect::<Vec<_>>()
-            }),
-            &now,
-        )?;
+        planning_store::propose_plan_tx(&transaction, mission, proposal)?;
         transaction.commit()?;
-        self.get(mission_id)
+        self.get(&mission.mission_id)
     }
 
     pub(crate) fn confirm_plan(
@@ -1703,7 +1757,9 @@ impl MissionStore {
                     && !crate::workflow::supports_full_access(&task.execution.executor)
             })
         {
-            return Err("完全访问模式需要选择 HiMind AI、Codex 或 ACP 执行器，请调整专家指派或改用工作区访问".into());
+            return Err(
+                "完全访问模式需要选择 Codex 或 ACP 执行器，请调整专家指派或改用工作区访问".into(),
+            );
         }
         validate_selection_with_scopes(
             &proposal,
@@ -1737,6 +1793,38 @@ impl MissionStore {
         };
         let mut connection = self.connection()?;
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let human_scheduled = is_human_scheduled(&mission);
+        let prepared_workspace_sha256 = if human_scheduled {
+            let current = load_mission(&transaction, mission_id)?.ok_or("mission not found")?;
+            if current != mission
+                || plan_hash_with_prepared_workspace_on(&transaction, &current, &proposal)?
+                    != expected_plan_sha256
+            {
+                return Err(
+                    "scheduled Mission's workspace or plan changed before confirmation".into(),
+                );
+            }
+            if !approved_absolute_read_paths.is_empty()
+                || !approved_absolute_write_paths.is_empty()
+                || !approved_paths.iter().all(|path| {
+                    proposal
+                        .tasks
+                        .iter()
+                        .any(|task| selected.contains(&task.id) && task.write_paths.contains(path))
+                })
+            {
+                return Err(
+                    "scheduled Mission confirmation requires the reviewed relative write paths"
+                        .into(),
+                );
+            }
+            let proof = prepared_workspace_on(&transaction, mission_id)?
+                .ok_or("scheduled Mission requires an independent workspace")?;
+            super::draft_workspace::validate_initial_prepared_workspace(&proof)?;
+            Some(super::draft_workspace::prepared_workspace_sha256(&proof)?)
+        } else {
+            None
+        };
         if authorization_id.is_some() {
             let current = load_mission(&transaction, mission_id)?.ok_or("mission not found")?;
             if current != mission {
@@ -1815,6 +1903,7 @@ impl MissionStore {
                 "approved_absolute_read_paths": confirmation.approved_absolute_read_paths,
                 "approved_absolute_write_paths": confirmation.approved_absolute_write_paths,
                 "confirmed_by": confirmation.confirmed_by,
+                "prepared_workspace_sha256": prepared_workspace_sha256,
             }),
             &now,
         )?;
@@ -1853,6 +1942,7 @@ impl MissionStore {
                 .find(|role| role.role_id == execution.role_id)
                 .ok_or("task must select an assigned expert role")?;
             let expected = crate::mission::ExecutionBinding {
+                runtime_instance_id: role.runtime_instance_id.clone(),
                 executor: role.executor.clone(),
                 model: role.model.clone(),
                 role_id: role.role_id.clone(),
@@ -1867,16 +1957,11 @@ impl MissionStore {
         crate::mission::validate_execution_binding(task)?;
         validate_proposal(&proposal)?;
         validate_task_paths(&proposal.tasks, &mission.workspace.root)?;
-        let plan_sha256 = plan_hash(
-            &mission.mission_id,
-            &mission.workspace,
-            &mission.acceptance_criteria,
-            &proposal,
-        )?;
         let revision = mission.plan_revision.saturating_add(1);
         let now = now_stamp();
         let mut connection = self.connection()?;
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let plan_sha256 = plan_hash_with_prepared_workspace_on(&transaction, &mission, &proposal)?;
         let changed = transaction.execute(
             "UPDATE mission_runs SET plan_revision = ?2, plan_sha256 = ?3,
                 plan_json = ?4, confirmation_json = NULL, updated_at = ?5
@@ -1924,7 +2009,7 @@ impl MissionStore {
         let mut connection = self.connection()?;
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let mission = load_mission(&transaction, mission_id)?.ok_or("mission not found")?;
-        Self::add_follow_up_tasks_tx(&transaction, &mission, tasks, reason, None)?;
+        Self::add_follow_up_tasks_tx(&transaction, &mission, tasks, reason, None, None)?;
         transaction.commit()?;
         self.get(mission_id)
     }
@@ -2013,6 +2098,10 @@ impl MissionStore {
             tx.commit()?;
             return Ok(mission);
         }
+        // Receipt replay above stays read-only. A new request must stop before
+        // scheduled admission can acquire even a temporary runtime lease.
+        attempt_takeover::require_no_unresolved_takeover(&tx, &request.mission_id)?;
+        let continuation = scheduled_continuation_store::admit(&tx, &mission, request, &tasks)?;
         let continued = withdrawn_review_roots(&tx, &mission, &tasks)?;
         // Validation only: these roots still require the same ordered rework
         // and independent review as a completed delivery. Their real Failed
@@ -2104,7 +2193,14 @@ impl MissionStore {
             }
             validate_follow_up_read_extension_paths(&mission.workspace.root, &extension.paths)?;
         }
-        Self::add_follow_up_tasks_tx(&tx, &mission, &tasks, &request.reason, Some(request))?;
+        Self::add_follow_up_tasks_tx(
+            &tx,
+            &mission,
+            &tasks,
+            &request.reason,
+            Some(request),
+            continuation.as_ref(),
+        )?;
         let current = load_mission(&tx, &request.mission_id)?.ok_or("mission disappeared")?;
         tx.commit()?;
         Ok(current)
@@ -2119,7 +2215,14 @@ impl MissionStore {
         tasks: &[MissionTaskSpec],
         reason: &str,
         request: Option<&super::follow_up::MissionFollowUpAdd>,
+        continuation: Option<&scheduled_continuation_store::Admission>,
     ) -> Result<(), Box<dyn Error>> {
+        attempt_takeover::require_no_unresolved_takeover(transaction, &mission.mission_id)?;
+        if is_human_scheduled(mission) && continuation.is_none() {
+            return Err(
+                "scheduled Mission follow-up work needs its own reviewed occurrence".into(),
+            );
+        }
         let mission_id = mission.mission_id.as_str();
         let confirmation = mission
             .confirmation
@@ -2145,6 +2248,7 @@ impl MissionStore {
                     .find(|role| role.role_id == parent.spec.execution.role_id)
                     .ok_or("follow-up target has no assigned expert role")?;
                 task.execution = crate::mission::ExecutionBinding {
+                    runtime_instance_id: role.runtime_instance_id.clone(),
                     role_id: role.role_id.clone(),
                     executor: role.executor.clone(),
                     model: role.model.clone(),
@@ -2295,6 +2399,9 @@ impl MissionStore {
         });
         if let Some(request) = request {
             payload["follow_up_request"] = serde_json::to_value(request)?;
+        }
+        if let Some(continuation) = continuation {
+            payload["scheduled_continuation_receipt"] = continuation.receipt.clone();
         }
         append_event_tx(
             transaction,
@@ -2603,9 +2710,12 @@ impl MissionStore {
             {
                 return Err("request_id already has a different communication payload".into());
             }
-            let progress = decision_event(&tx,
+            let progress = decision_event(
+                &tx,
                 "mission_id=?1 AND event_type='mission_instruction_status_changed' AND json_extract(payload_json,'$.request_id')=?2",
-                params![mission_id,input.request_id], true)?;
+                params![mission_id, input.request_id],
+                true,
+            )?;
             let status = progress
                 .as_ref()
                 .and_then(|item| item.payload["status"].as_str())
@@ -2761,9 +2871,12 @@ impl MissionStore {
         for raw in raws {
             let value: serde_json::Value = serde_json::from_str(&raw)?;
             let input: MissionMessageInput = serde_json::from_value(value["input"].clone())?;
-            let latest=decision_event(&connection,
+            let latest = decision_event(
+                &connection,
                 "mission_id=?1 AND event_type='mission_instruction_status_changed' AND json_extract(payload_json,'$.request_id')=?2",
-                params![mission_id,input.request_id],true)?;
+                params![mission_id, input.request_id],
+                true,
+            )?;
             if latest.as_ref().is_none_or(|event| {
                 matches!(
                     event.payload["status"].as_str(),
@@ -2809,7 +2922,9 @@ impl MissionStore {
         answer: &str,
     ) -> Result<u64, Box<dyn Error>> {
         require_id("mission_id", mission_id)?;
-        require_id("request_id", request_id)?;
+        // Message request keys are opaque client identifiers, not task IDs.
+        // Keep the same contract as MissionMessageInput (including UI colons).
+        require_text("request_id", request_id, 200)?;
         require_text("status", status, 40)?;
         if !matches!(
             status,
@@ -2840,24 +2955,47 @@ impl MissionStore {
                 "instruction status cannot be attached to a question or observation".into(),
             );
         }
-        if let Some(previous) = decision_event(&tx,
+        if let Some(previous) = decision_event(
+            &tx,
             "mission_id=?1 AND event_type='mission_instruction_status_changed' AND json_extract(payload_json,'$.request_id')=?2",
-            params![mission_id, request_id], true)? {
+            params![mission_id, request_id],
+            true,
+        )? {
             if previous.payload["status"] == status && previous.payload["answer"] == answer {
                 tx.commit()?;
                 return Ok(previous.sequence);
             }
             let old = previous.payload["status"].as_str().unwrap_or_default();
-            let terminal = matches!(old, "applied" | "partially_applied" | "not_applied" | "failed");
+            let terminal = matches!(
+                old,
+                "applied" | "partially_applied" | "not_applied" | "failed"
+            );
             let allowed = match old {
-                "analyzing" => matches!(status, "analyzing" | "awaiting_checkpoint" | "awaiting_confirmation" | "awaiting_authorization" | "applied" | "not_applied" | "failed"),
-                "awaiting_checkpoint" | "awaiting_confirmation" | "awaiting_authorization" | "ready_to_apply" => matches!(status, "applied" | "partially_applied" | "not_applied" | "failed"),
+                "analyzing" => matches!(
+                    status,
+                    "analyzing"
+                        | "awaiting_checkpoint"
+                        | "awaiting_confirmation"
+                        | "awaiting_authorization"
+                        | "applied"
+                        | "not_applied"
+                        | "failed"
+                ),
+                "awaiting_checkpoint"
+                | "awaiting_confirmation"
+                | "awaiting_authorization"
+                | "ready_to_apply" => matches!(
+                    status,
+                    "applied" | "partially_applied" | "not_applied" | "failed"
+                ),
                 _ => false,
             };
             if terminal || !allowed {
-                return Err(format!("instruction status cannot move from {old} to {status}").into());
+                return Err(
+                    format!("instruction status cannot move from {old} to {status}").into(),
+                );
             }
-        } else if !matches!(status,"analyzing" | "not_applied") {
+        } else if !matches!(status, "analyzing" | "not_applied") {
             return Err("instruction must enter analysis before it can change status".into());
         }
         let sequence = append_event_tx(
@@ -2890,17 +3028,26 @@ impl MissionStore {
         let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let encoded = serde_json::to_value(proposal)?;
         let mission_id = proposal.mission_id.as_str();
-        if let Some(previous) = decision_event(&tx,
+        if let Some(previous) = decision_event(
+            &tx,
             "mission_id=?1 AND event_type IN ('mission_plan_change_proposed','mission_plan_change_applied') AND json_extract(payload_json,'$.request_id')=?2",
-            params![mission_id, proposal.request_id], true)? {
+            params![mission_id, proposal.request_id],
+            true,
+        )? {
             if previous.payload["proposal"] != encoded {
                 return Err("plan change request_id already has a different proposal".into());
             }
             let mut result = Self::plan_change_result_from_event(&previous)?;
-            if let Some(latest)=decision_event(&tx,
+            if let Some(latest) = decision_event(
+                &tx,
                 "mission_id=?1 AND event_type='mission_instruction_status_changed' AND json_extract(payload_json,'$.request_id')=?2",
-                params![mission_id,proposal.instruction_request_id],true)? {
-                result.status=latest.payload["status"].as_str().unwrap_or(&result.status).to_string();
+                params![mission_id, proposal.instruction_request_id],
+                true,
+            )? {
+                result.status = latest.payload["status"]
+                    .as_str()
+                    .unwrap_or(&result.status)
+                    .to_string();
             }
             tx.commit()?;
             return Ok(result);
@@ -3020,19 +3167,30 @@ impl MissionStore {
         let mission_id = request.mission_id.as_str();
         let event = Self::find_plan_change_event(&tx, mission_id, &request.request_id)?
             .ok_or("plan change proposal not found")?;
-        if let Some(applied) = decision_event(&tx,
+        if let Some(applied) = decision_event(
+            &tx,
             "mission_id=?1 AND event_type='mission_plan_change_applied' AND json_extract(payload_json,'$.request_id')=?2",
-            params![mission_id, request.request_id], false)? {
+            params![mission_id, request.request_id],
+            false,
+        )? {
             let request_json = serde_json::to_value(request)?;
-            if applied.payload["apply_request"] != request_json { return Err("plan change replay has a different authorization payload".into()); }
+            if applied.payload["apply_request"] != request_json {
+                return Err("plan change replay has a different authorization payload".into());
+            }
             let result = Self::plan_change_result_from_event(&applied)?;
             tx.commit()?;
             return Ok(result);
         }
+        attempt_takeover::require_no_unresolved_takeover(&tx, mission_id)?;
         let proposal: MissionPlanChangeProposal =
             serde_json::from_value(event.payload["proposal"].clone())?;
         proposal.validate()?;
         let mission = load_mission(&tx, mission_id)?.ok_or("mission not found")?;
+        if is_human_scheduled(&mission) {
+            return Err(
+                "scheduled Mission cannot alter its confirmed plan during execution".into(),
+            );
+        }
         if mission.plan_revision != request.expected_plan_revision
             || mission.plan_sha256 != request.expected_plan_sha256
             || mission.plan_revision != proposal.expected_plan_revision
@@ -3137,9 +3295,12 @@ impl MissionStore {
                 )
         }) {
             let apply_json = serde_json::to_value(request)?;
-            let previous=decision_event(&tx,
+            let previous = decision_event(
+                &tx,
                 "mission_id=?1 AND event_type='mission_plan_change_checkpoint' AND json_extract(payload_json,'$.request_id')=?2",
-                params![mission_id,request.request_id],false)?;
+                params![mission_id, request.request_id],
+                false,
+            )?;
             if let Some(previous) = previous {
                 if previous.payload["apply_request"] != apply_json {
                     return Err("checkpoint request conflicts with its approved input".into());
@@ -3249,6 +3410,9 @@ impl MissionStore {
             .iter()
             .filter(|task| affected.contains(&task.spec.id) && !task.attempt_run_id.is_empty())
         {
+            if mission.workspace.execution_mode == "native_tools" {
+                require_native_attempt_drained(task)?;
+            }
             let claims: i64 = tx.query_row(
                 "SELECT COUNT(*) FROM mission_workspace_claims WHERE mission_id=?1 AND task_id=?2",
                 params![mission_id, task.spec.id],
@@ -3414,9 +3578,12 @@ impl MissionStore {
             let id = value["request_id"]
                 .as_str()
                 .ok_or("instruction identity missing")?;
-            let latest=decision_event(&tx,
+            let latest = decision_event(
+                &tx,
                 "mission_id=?1 AND event_type='mission_instruction_status_changed' AND json_extract(payload_json,'$.request_id')=?2",
-                params![mission_id,id],true)?;
+                params![mission_id, id],
+                true,
+            )?;
             if latest.as_ref().is_none_or(|event| {
                 !matches!(
                     event.payload["status"].as_str(),
@@ -3467,9 +3634,12 @@ impl MissionStore {
         request_id: &str,
     ) -> Result<Option<(MissionPlanChangeApply, Option<String>)>, Box<dyn Error>> {
         let connection = self.connection()?;
-        let event=decision_event(&connection,
+        let event = decision_event(
+            &connection,
             "mission_id=?1 AND event_type='mission_plan_change_checkpoint' AND json_extract(payload_json,'$.request_id')=?2",
-            params![mission_id,request_id],false)?;
+            params![mission_id, request_id],
+            false,
+        )?;
         event
             .map(|event| {
                 Ok((
@@ -3484,9 +3654,12 @@ impl MissionStore {
         connection: &Connection,
         proposal: &MissionPlanChangeProposal,
     ) -> Result<(), Box<dyn Error>> {
-        let status = decision_event(connection,
+        let status = decision_event(
+            connection,
             "mission_id=?1 AND event_type='mission_instruction_status_changed' AND json_extract(payload_json,'$.request_id')=?2",
-            params![proposal.mission_id, proposal.instruction_request_id], true)?;
+            params![proposal.mission_id, proposal.instruction_request_id],
+            true,
+        )?;
         if status.as_ref().is_none_or(|event| {
             !matches!(
                 event.payload["status"].as_str(),
@@ -3602,6 +3775,7 @@ impl MissionStore {
                 .ok_or("added task must select an assigned expert")?;
             super::validate_runtime_role_assignment(role, catalog)?;
             let expected = super::ExecutionBinding {
+                runtime_instance_id: role.runtime_instance_id.clone(),
                 expert: role.expert.clone(),
                 role_id: role.role_id.clone(),
                 executor: role.executor.clone(),
@@ -3667,9 +3841,12 @@ impl MissionStore {
         mission_id: &str,
         request_id: &str,
     ) -> Result<Option<MissionEvent>, Box<dyn Error>> {
-        decision_event(connection,
-        "mission_id=?1 AND event_type='mission_plan_change_proposed' AND json_extract(payload_json,'$.request_id')=?2",
-        params![mission_id,request_id], false)
+        decision_event(
+            connection,
+            "mission_id=?1 AND event_type='mission_plan_change_proposed' AND json_extract(payload_json,'$.request_id')=?2",
+            params![mission_id, request_id],
+            false,
+        )
     }
 
     fn plan_change_result_from_event(
@@ -3754,6 +3931,7 @@ impl MissionStore {
                 .get(role_id.as_str())
                 .ok_or("updated task role is not assigned")?;
             task.execution = super::ExecutionBinding {
+                runtime_instance_id: role.runtime_instance_id.clone(),
                 expert: role.expert.clone(),
                 role_id: role.role_id.clone(),
                 executor: role.executor.clone(),
@@ -4435,6 +4613,28 @@ impl MissionStore {
         self.begin_task_attempt_in_workspace(mission_id, task_id, run_id, None)
     }
 
+    /// An explicit plan revision archives the old attempt. Its implementation
+    /// and independent review must use new durable Runner request identities;
+    /// replay of that same revision must select exactly those identities.
+    pub(crate) fn implementation_request_id(
+        &self,
+        mission_id: &str,
+        task_id: &str,
+    ) -> Result<String, Box<dyn Error>> {
+        require_id("mission_id", mission_id)?;
+        require_id("task_id", task_id)?;
+        let event = decision_event(
+            &self.authority_connection()?,
+            "mission_id=?1 AND task_id=?2 AND event_type='mission_task_evidence_invalidated'",
+            params![mission_id, task_id],
+            true,
+        )?;
+        let base = format!("mission_{mission_id}_{task_id}");
+        Ok(event
+            .map(|e| format!("{base}_change_{}", e.sequence))
+            .unwrap_or(base))
+    }
+
     pub(crate) fn begin_task_attempt_in_workspace(
         &self,
         mission_id: &str,
@@ -4452,19 +4652,32 @@ impl MissionStore {
         let workspace_key = workspace_claim_key(&mission.workspace.root);
         let mut connection = self.connection()?;
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let mission_status: String = transaction.query_row(
-            "SELECT status FROM mission_runs WHERE mission_id = ?1",
-            params![mission_id],
-            |row| row.get(0),
-        )?;
-        if mission_status != MissionStatus::Active.as_str() {
+        let current = load_mission(&transaction, mission_id)?.ok_or("mission missing")?;
+        if current.status != MissionStatus::Active || current.workspace != mission.workspace {
             return Err("mission must be active before dispatching a task".into());
+        }
+        if let Some(proof) = confirmed_draft_workspace_on(&transaction, &current)? {
+            if execution_root.is_some_and(|root| {
+                !crate::workspace_registry::paths_equal(root, &proof.candidate.candidate_root)
+            }) {
+                return Err(
+                    "scheduled Mission cannot dispatch outside its prepared workspace".into(),
+                );
+            }
+            if current
+                .tasks
+                .iter()
+                .all(|task| task.attempt_run_id.is_empty())
+            {
+                super::draft_workspace::validate_initial_prepared_workspace(&proof)?;
+            }
         }
         let (status, bound_run): (String, String) = transaction.query_row(
             "SELECT status, attempt_run_id FROM mission_tasks WHERE mission_id = ?1 AND task_id = ?2",
             params![mission_id, task_id],
             |row| Ok((row.get(0)?, row.get(1)?)),
         )?;
+        attempt_takeover::require_no_unresolved_takeover(&transaction, mission_id)?;
         if status == TaskStatus::Running.as_str() && bound_run == run_id {
             let claim: Option<(String, String, String)> = transaction.query_row(
                 "SELECT mission_id, task_id, run_id FROM mission_workspace_claims WHERE run_id = ?1 AND (source_key = ?2 OR workspace_key = ?2)",
@@ -4490,7 +4703,6 @@ impl MissionStore {
         if status != TaskStatus::Ready.as_str() {
             return Err(format!("task {task_id} is not ready (status={status})").into());
         }
-        let current = load_mission(&transaction, mission_id)?.ok_or("mission missing")?;
         if pending_plan_change_tasks_on(&transaction, mission_id, &current.plan_sha256)?
             .contains(task_id)
         {
@@ -4644,6 +4856,7 @@ impl MissionStore {
         )?;
         if matches!(status.as_str(), "completed" | "failed") && bound_run == run_id {
             if status == next.as_str() && stored_passed == Some(if passed { 1 } else { 0 }) {
+                attempt_takeover::require_no_unresolved_takeover(&transaction, mission_id)?;
                 transaction.execute(
                     "DELETE FROM mission_workspace_claims WHERE run_id = ?1",
                     params![run_id],
@@ -4656,6 +4869,7 @@ impl MissionStore {
             )
             .into());
         }
+        attempt_takeover::require_no_unresolved_takeover(&transaction, mission_id)?;
         if status != TaskStatus::Running.as_str() || bound_run != run_id {
             return Err(format!("task {task_id} is not running on attempt {run_id}").into());
         }
@@ -4748,6 +4962,7 @@ impl MissionStore {
             transaction.commit()?;
             return self.get(mission_id);
         }
+        attempt_takeover::require_no_unresolved_takeover(&transaction, mission_id)?;
         if status != TaskStatus::Running.as_str() || bound_run != run_id {
             return Err(format!("task {task_id} is not running on attempt {run_id}").into());
         }
@@ -4800,6 +5015,9 @@ impl MissionStore {
             }
             tx.commit()?;
             return self.get(mission_id);
+        }
+        if is_retired_scheduled_execution(&mission) {
+            return Err("原有定时任务执行方式已退役，请在定时计划中选择原生执行权限".into());
         }
         if !matches!(
             mission.status,
@@ -5175,6 +5393,46 @@ impl MissionStore {
         evidence_refs: &[String],
         reason: &str,
     ) -> Result<MissionView, Box<dyn Error>> {
+        self.record_verification_result_with_checkpoint(
+            mission_id,
+            task_id,
+            implementation_run_id,
+            verification_run_id,
+            passed,
+            evidence_refs,
+            reason,
+            None,
+        )
+    }
+
+    pub(crate) fn scheduled_completion_preparation(
+        &self,
+        mission_id: &str,
+    ) -> Result<Option<serde_json::Value>, Box<dyn Error>> {
+        let connection = self.connection()?;
+        let raw: Option<String> = connection
+            .query_row(
+                "SELECT payload_json FROM mission_events WHERE mission_id=?1
+             AND event_type='scheduled_completion_prepared' ORDER BY sequence DESC LIMIT 1",
+                [mission_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        raw.map(|value| serde_json::from_str(&value).map_err(Into::into))
+            .transpose()
+    }
+
+    pub(crate) fn record_verification_result_with_checkpoint(
+        &self,
+        mission_id: &str,
+        task_id: &str,
+        implementation_run_id: &str,
+        verification_run_id: &str,
+        passed: bool,
+        evidence_refs: &[String],
+        reason: &str,
+        checkpoint: Option<&crate::development_checkpoint::DevelopmentCheckpoint>,
+    ) -> Result<MissionView, Box<dyn Error>> {
         require_id("task_id", task_id)?;
         require_id("implementation_run_id", implementation_run_id)?;
         require_id("verification_run_id", verification_run_id)?;
@@ -5215,6 +5473,31 @@ impl MissionStore {
             if stored_passed == Some(if passed { 1 } else { 0 })
                 && stored_evidence == expected_evidence
             {
+                if let Some(checkpoint) = checkpoint {
+                    let existing: Option<String> = transaction.query_row(
+                        "SELECT payload_json FROM mission_events WHERE mission_id=?1
+                         AND event_type='scheduled_completion_prepared' ORDER BY sequence DESC LIMIT 1",
+                        [mission_id], |row| row.get(0),
+                    ).optional()?;
+                    if let Some(existing) = existing {
+                        let existing: serde_json::Value = serde_json::from_str(&existing)?;
+                        let mut frozen: crate::development_checkpoint::DevelopmentCheckpoint =
+                            serde_json::from_value(existing["checkpoint"].clone())?;
+                        let mission =
+                            load_mission(&transaction, mission_id)?.ok_or("mission missing")?;
+                        let receipt =
+                            super::completion::validate_checkpoint_diff(&mission, &frozen)?;
+                        if receipt.is_some() && checkpoint.artifacts.is_empty() {
+                            frozen.artifacts.clear();
+                        }
+                        if &frozen != checkpoint {
+                            return Err(
+                                "scheduled completion was finalized with a different checkpoint"
+                                    .into(),
+                            );
+                        }
+                    }
+                }
                 transaction.execute(
                     "DELETE FROM mission_workspace_claims WHERE run_id = ?1",
                     params![implementation_run_id],
@@ -5357,20 +5640,49 @@ impl MissionStore {
             ],
             |row| row.get(0),
         )?;
-        if passed && remaining == 0 && !has_pending_mission_instruction(&transaction, mission_id)? {
-            transaction.execute(
-                "UPDATE mission_runs SET status = ?2, updated_at = ?3 WHERE mission_id = ?1",
-                params![mission_id, MissionStatus::Completed.as_str(), now],
-            )?;
-            append_event_tx(
-                &transaction,
-                mission_id,
-                "mission_completed",
-                "",
-                "全部任务已通过独立验收",
-                serde_json::json!({}),
-                &now,
-            )?;
+        if passed && remaining == 0 {
+            let mut completed = load_mission(&transaction, mission_id)?.ok_or("mission missing")?;
+            completed.status = MissionStatus::Completed;
+            if super::completion::is_scheduled(&completed) {
+                let mut checkpoint = checkpoint
+                    .ok_or("scheduled completion requires a prepared checkpoint")?
+                    .clone();
+                crate::workspace_lease::validate_active(
+                    &checkpoint.created_by.lease_id,
+                    std::path::Path::new(&completed.workspace.root),
+                    "write",
+                )?;
+                if let Some(proof) = confirmed_draft_workspace_on(&transaction, &completed)? {
+                    super::completion::freeze_prepared_diff(&completed, &proof, &mut checkpoint)?;
+                } else {
+                    super::completion::freeze_native_candidate_diff(&completed, &mut checkpoint)?;
+                }
+                let prepared = super::completion::prepare(&completed, &checkpoint)?;
+                append_event_tx(
+                    &transaction,
+                    mission_id,
+                    "scheduled_completion_prepared",
+                    "",
+                    "定时协作完成证据已冻结，等待幂等发布",
+                    prepared,
+                    &now,
+                )?;
+            }
+            if !has_pending_mission_instruction(&transaction, mission_id)? {
+                transaction.execute(
+                    "UPDATE mission_runs SET status = ?2, updated_at = ?3 WHERE mission_id = ?1",
+                    params![mission_id, MissionStatus::Completed.as_str(), now],
+                )?;
+                append_event_tx(
+                    &transaction,
+                    mission_id,
+                    "mission_completed",
+                    "",
+                    "全部任务已通过独立验收",
+                    serde_json::json!({}),
+                    &now,
+                )?;
+            }
         }
         transaction.commit()?;
         self.get(mission_id)
@@ -5404,6 +5716,16 @@ impl MissionStore {
         Ok((mission, proposal))
     }
 
+    /// Runtime authority already refers to an initialized, confirmed Mission.
+    /// Fail closed if the existing database/schema cannot be read. In WAL mode
+    /// this snapshot does not contend for a writer lock just to initialize.
+    fn authority_connection(&self) -> Result<Connection, Box<dyn Error>> {
+        let connection =
+            Connection::open_with_flags(&self.path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        connection.busy_timeout(std::time::Duration::from_secs(30))?;
+        Ok(connection)
+    }
+
     fn connection(&self) -> Result<Connection, Box<dyn Error>> {
         if let Some(parent) = self.path.parent() {
             fs::create_dir_all(parent)?;
@@ -5414,6 +5736,41 @@ impl MissionStore {
         connection.pragma_update(None, "foreign_keys", "ON")?;
         initialize_schema(&connection)?;
         Ok(connection)
+    }
+
+    /// Refuse recovery against one read-only budget/usage snapshot. This is an
+    /// observation check, not an execution grant or a persisted usage correction.
+    /// Callers must still revalidate Mission and workspace authority at apply.
+    pub(crate) fn require_recovered_run_usage_budget(
+        &self,
+        mission_id: &str,
+        run_id: &str,
+        totals: MissionProposalTokenTotals,
+    ) -> Result<(), Box<dyn Error>> {
+        require_id("mission_id", mission_id)?;
+        require_id("run_id", run_id)?;
+        // Do not call connection(): a refusal check must not create a database,
+        // migrate its schema, or write Mission facts while opening a snapshot.
+        let mut connection =
+            Connection::open_with_flags(&self.path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        connection.busy_timeout(std::time::Duration::from_secs(30))?;
+        let transaction = connection.transaction_with_behavior(TransactionBehavior::Deferred)?;
+        let budget_json: Option<String> = transaction
+            .query_row(
+                "SELECT budget_json FROM mission_runs WHERE mission_id=?1",
+                [mission_id],
+                |row| row.get(0),
+            )
+            .optional()?
+            .ok_or("mission not found")?;
+        let budget = budget_json
+            .as_deref()
+            .map(serde_json::from_str::<crate::mission::MissionBudget>)
+            .transpose()?;
+        let payloads = effective_usage_payloads(&transaction, mission_id)?;
+        require_recovered_run_usage_budget_with_budget(budget.as_ref(), run_id, totals, &payloads)?;
+        transaction.commit()?;
+        Ok(())
     }
 
     pub(crate) fn budget_exhaustion_reason(
@@ -5949,6 +6306,7 @@ fn assert_verification_ownership_on(
     task_id: &str,
     run_id: &str,
 ) -> Result<(), Box<dyn Error>> {
+    confirmed_draft_workspace_on(connection, mission)?;
     if mission.status != MissionStatus::Active
         || !mission.tasks.iter().any(|task| {
             task.spec.id == task_id
@@ -5978,6 +6336,313 @@ fn assert_verification_ownership_on(
         return Err(format!("named resource {name} is occupied by {holder}").into());
     }
     Ok(())
+}
+
+pub(crate) fn is_human_scheduled(mission: &MissionView) -> bool {
+    mission
+        .handoff
+        .as_ref()
+        .is_some_and(|handoff| handoff.source_client == "scheduler")
+}
+
+pub(crate) fn is_retired_scheduled_execution(mission: &MissionView) -> bool {
+    if mission.workspace.execution_mode == "native_tools" {
+        return false;
+    }
+    let scheduled_handoff = mission.handoff.as_ref().is_some_and(|handoff| {
+        matches!(
+            handoff.source_client.as_str(),
+            "scheduler" | "scheduler-candidate"
+        )
+    });
+    let scheduled_approval = mission.confirmation.as_ref().is_some_and(|confirmation| {
+        confirmation
+            .confirmed_by
+            .starts_with("schedule-authorization:")
+    });
+    scheduled_handoff || scheduled_approval
+}
+
+pub(crate) fn human_scheduled_reviewer(
+    mission: &MissionView,
+) -> Result<&super::MissionRoleAssignment, Box<dyn Error>> {
+    let role = mission
+        .assignment
+        .as_ref()
+        .and_then(|assignment| {
+            assignment
+                .roles
+                .iter()
+                .find(|role| role.role_id == "reviewer")
+        })
+        .ok_or("scheduled Mission requires an assigned reviewer")?;
+    if mission.workspace.execution_mode == "native_tools" {
+        if mission.assignment.as_ref().is_some_and(|assignment| {
+            assignment
+                .roles
+                .iter()
+                .filter(|role| role.role_id == "reviewer")
+                .count()
+                != 1
+        }) {
+            return Err("native scheduled Mission reviewer is ambiguous".into());
+        }
+        validate_native_scheduled_executor(
+            &mission.workspace,
+            &role.executor,
+            &role.model,
+            &role.service_id,
+            true,
+        )?;
+        return Ok(role);
+    }
+    if role.executor != crate::runtime::PROVIDER_CODEX
+        || !role.service_id.is_empty()
+        || !role
+            .model
+            .strip_prefix("cli:codex:")
+            .is_some_and(|name| !name.is_empty())
+    {
+        return Err("scheduled Mission requires a pinned Codex reviewer".into());
+    }
+    Ok(role)
+}
+
+/// Validate the frozen adapter contract before consulting admission. Supporting
+/// a model/permission mapping does not admit that provider to scheduled work.
+fn validate_native_scheduled_executor(
+    workspace: &super::MissionWorkspace,
+    executor: &str,
+    model: &str,
+    service_id: &str,
+    review: bool,
+) -> Result<(), Box<dyn Error>> {
+    if workspace.execution_mode != "native_tools"
+        || !matches!(
+            workspace.permission_mode.as_str(),
+            "workspace_write" | "full_access"
+        )
+    {
+        return Err(
+            "native scheduled execution requires an explicit native workspace permission".into(),
+        );
+    }
+    let provider = super::native_runtime::Provider::from_id(executor)
+        .ok_or("native scheduled executor is unsupported")?;
+    crate::workflow::validate_native_pinned_model(provider, model, service_id)?;
+    provider.permissions(
+        &workspace.execution_mode,
+        &workspace.permission_mode,
+        if review {
+            ""
+        } else {
+            &workspace.permission_mode
+        },
+        review,
+        review,
+    )?;
+    if !provider.scheduled_admitted() {
+        return Err("native scheduled executor is not yet admitted".into());
+    }
+    Ok(())
+}
+
+/// Native development grants a workspace/module policy, not a list of patch
+/// bytes. The original scoped schedule contract remains unchanged below.
+fn validate_native_scheduled_plan(
+    workspace: &super::MissionWorkspace,
+    proposal: &MissionPlanProposal,
+) -> Result<(), Box<dyn Error>> {
+    validate_proposal(proposal)?;
+    super::contract::validate_approved_paths("workspace.read_scope", &workspace.read_scope)?;
+    super::contract::validate_approved_paths("workspace.write_scope", &workspace.write_scope)?;
+    validate_task_paths(&proposal.tasks, &workspace.root)?;
+    if workspace.execution_mode != "native_tools"
+        || !matches!(
+            workspace.permission_mode.as_str(),
+            "workspace_write" | "full_access"
+        )
+        || workspace.read_scope.is_empty()
+        || workspace.write_scope.is_empty()
+        || workspace
+            .read_scope
+            .iter()
+            .chain(&workspace.write_scope)
+            .any(|p| is_absolute_path(p))
+        || proposal
+            .scheduling
+            .as_ref()
+            .is_some_and(|p| p.max_active_tasks != 1)
+    {
+        return Err("native scheduled development requires an explicit native permission, workspace scopes and one active writer".into());
+    }
+    for task in &proposal.tasks {
+        let mut has_functional_check = false;
+        for check in &task.required_checks {
+            has_functional_check |= super::checks::is_functional_required_check(check)?;
+        }
+        if task
+            .read_paths
+            .iter()
+            .any(|path| !path_allowed(path, &workspace.read_scope))
+            || task
+                .write_paths
+                .iter()
+                .any(|path| !path_allowed(path, &workspace.write_scope))
+        {
+            return Err("native task scope exceeds the frozen workspace/module policy".into());
+        }
+        validate_native_scheduled_executor(
+            workspace,
+            &task.execution.executor,
+            &task.execution.model,
+            &task.execution.service_id,
+            false,
+        )?;
+        if task.read_paths.is_empty()
+            || task
+                .read_paths
+                .iter()
+                .chain(&task.write_paths)
+                .any(|p| is_absolute_path(p))
+            || !has_functional_check
+            || task.acceptance_criteria.is_empty()
+        {
+            return Err("native scheduled tasks require a supported pinned executor, workspace/module scopes and functional checks".into());
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+#[path = "native_scheduled_plan_tests.rs"]
+mod native_scheduled_plan_tests;
+
+fn plan_hash_with_prepared_workspace_on(
+    connection: &Connection,
+    mission: &MissionView,
+    proposal: &MissionPlanProposal,
+) -> Result<String, Box<dyn Error>> {
+    let plan_sha256 = plan_hash(
+        &mission.mission_id,
+        &mission.workspace,
+        &mission.acceptance_criteria,
+        proposal,
+    )?;
+    if !is_human_scheduled(mission) {
+        return Ok(plan_sha256);
+    }
+    let proof = prepared_workspace_on(connection, &mission.mission_id)?
+        .ok_or("prepare the scheduled Mission's independent workspace before proposing a plan")?;
+    super::draft_workspace::validate_prepared_workspace(mission, &proof)?;
+    if mission.workspace.execution_mode == "native_tools" {
+        validate_native_scheduled_plan(&mission.workspace, proposal)?;
+        let reviewer = human_scheduled_reviewer(mission)?;
+        return super::schedule_authorization::sha256(&serde_json::json!({
+            "schema_version":"native_scheduled_mission_plan.v1",
+            "plan_sha256":plan_sha256,
+            "prepared_workspace_sha256":super::draft_workspace::prepared_workspace_sha256(&proof)?,
+            "workspace":mission.workspace,
+            "reviewer":reviewer,
+            "scheduling":proposal.scheduling,
+        }));
+    }
+    if mission.workspace.permission_mode != "workspace_write"
+        || !mission.workspace.write_scope.is_empty()
+        || mission
+            .workspace
+            .read_scope
+            .iter()
+            .any(|path| is_absolute_path(path))
+        || proposal
+            .scheduling
+            .as_ref()
+            .is_some_and(|policy| policy.max_active_tasks != 1)
+        || proposal.budget.max_repair_attempts != 0
+    {
+        return Err("scheduled Mission requires workspace access, serial execution and no automatic repairs".into());
+    }
+    let reviewer = human_scheduled_reviewer(mission)?;
+    for task in &proposal.tasks {
+        if task.execution.executor != crate::runtime::PROVIDER_CODEX
+            || !task.execution.service_id.is_empty()
+            || !task
+                .execution
+                .model
+                .strip_prefix("cli:codex:")
+                .is_some_and(|name| !name.is_empty())
+            || !task.repair_of.is_empty()
+            || task.read_paths.iter().any(|path| is_absolute_path(path))
+            || task.required_checks.is_empty()
+            || task.acceptance_criteria.is_empty()
+        {
+            return Err("scheduled tasks require explicit Codex models, relative scopes and independent checks".into());
+        }
+        if !task.write_paths.is_empty() {
+            super::schedule_authorization::validate_scopes(&task.write_paths, false)?;
+        }
+    }
+    super::schedule_authorization::sha256(&serde_json::json!({
+        "schema_version":"human_scheduled_mission_plan.v1",
+        "plan_sha256":plan_sha256,
+        "prepared_workspace_sha256":super::draft_workspace::prepared_workspace_sha256(&proof)?,
+        "workspace":mission.workspace,
+        "reviewer":reviewer,
+        "scheduling":proposal.scheduling,
+    }))
+}
+
+fn confirmed_draft_workspace_on(
+    connection: &Connection,
+    mission: &MissionView,
+) -> Result<Option<super::draft_workspace::PreparedWorkspace>, Box<dyn Error>> {
+    if !is_human_scheduled(mission) {
+        return Ok(None);
+    }
+    let confirmation = mission
+        .confirmation
+        .as_ref()
+        .ok_or("scheduled Mission needs human confirmation")?;
+    let proof = prepared_workspace_on(connection, &mission.mission_id)?
+        .ok_or("scheduled Mission has no prepared independent workspace")?;
+    super::draft_workspace::validate_prepared_workspace(mission, &proof)?;
+    if confirmation.plan_sha256 != mission.plan_sha256
+        || if mission.workspace.execution_mode == "native_tools" {
+            !matches!(
+                mission.workspace.permission_mode.as_str(),
+                "workspace_write" | "full_access"
+            )
+        } else {
+            mission.workspace.permission_mode != "workspace_write"
+        }
+        || !confirmation.approved_absolute_read_paths.is_empty()
+        || !confirmation.approved_absolute_write_paths.is_empty()
+    {
+        return Err(
+            "scheduled workspace no longer matches the confirmed plan and access scope".into(),
+        );
+    }
+    let confirmation_event = decision_event(
+        connection,
+        "event.mission_id=?1 AND event.event_type='plan_confirmed' AND json_extract(event.payload_json,'$.plan_sha256')=?2",
+        params![mission.mission_id, mission.plan_sha256],
+        true,
+    )?.ok_or("scheduled Mission has no confirmation event for the current plan")?;
+    if confirmation_event.payload["prepared_workspace_sha256"]
+        != super::draft_workspace::prepared_workspace_sha256(&proof)?
+    {
+        return Err("scheduled Mission confirmation is not bound to the prepared workspace".into());
+    }
+    Ok(Some(proof))
+}
+
+impl MissionStore {
+    pub(crate) fn require_confirmed_draft_workspace(
+        &self,
+        mission: &MissionView,
+    ) -> Result<Option<super::draft_workspace::PreparedWorkspace>, Box<dyn Error>> {
+        confirmed_draft_workspace_on(&self.authority_connection()?, mission)
+    }
 }
 
 fn initialize_schema(connection: &Connection) -> Result<(), Box<dyn Error>> {
@@ -6283,6 +6948,70 @@ fn resource_budget_exhaustion_reason_with_budget(
     Ok(None)
 }
 
+/// Substitute the exact recovered total for every earlier observation of this
+/// run. Payloads are already the newest effective measurement per other run.
+fn require_recovered_run_usage_budget_with_budget(
+    budget: Option<&crate::mission::MissionBudget>,
+    run_id: &str,
+    totals: MissionProposalTokenTotals,
+    effective_payloads: &[String],
+) -> Result<(), Box<dyn Error>> {
+    if !totals.is_valid() {
+        return Err("recovered Mission token usage is not a valid exact total".into());
+    }
+    let Some(budget) = budget else {
+        return Ok(());
+    };
+    // A token-only native readback is not a cost report. Neither a default zero
+    // nor an older prefix's price can stand in for this recovered completion.
+    if budget.max_cost.is_some() {
+        return Err("声明了成本上限，但恢复用量未上报可信成本，已拒绝恢复应用".into());
+    }
+    let Some(limit) = budget.max_total_tokens else {
+        return Ok(());
+    };
+    let mut total_tokens = totals.total_tokens;
+    for raw in effective_payloads {
+        let value: serde_json::Value = serde_json::from_str(raw)?;
+        let observed_run_id = value
+            .get("run_id")
+            .and_then(serde_json::Value::as_str)
+            .ok_or("other Mission run has no token usage identity")?;
+        if observed_run_id == run_id {
+            continue;
+        }
+        require_id("run_id", observed_run_id)?;
+        // Cost trust is intentionally separate: a measured token count may
+        // have no currency, but incomplete/unreported usage is never zero.
+        if value.get("complete").and_then(serde_json::Value::as_bool) != Some(true)
+            || value
+                .get("billing_owner")
+                .and_then(serde_json::Value::as_str)
+                .is_none_or(|owner| owner.trim().is_empty() || owner.trim() == "unreported")
+        {
+            return Err("other Mission run has incomplete token usage evidence".into());
+        }
+        let input_tokens = value
+            .get("input_tokens")
+            .and_then(serde_json::Value::as_u64)
+            .ok_or("other Mission run has invalid input token usage")?;
+        let output_tokens = value
+            .get("output_tokens")
+            .and_then(serde_json::Value::as_u64)
+            .ok_or("other Mission run has invalid output token usage")?;
+        let run_tokens = input_tokens
+            .checked_add(output_tokens)
+            .ok_or("other Mission run token usage overflow")?;
+        total_tokens = total_tokens
+            .checked_add(run_tokens)
+            .ok_or("recovered Mission token usage overflow")?;
+    }
+    if total_tokens >= limit {
+        return Err(format!("达到 Token 上限：恢复后合计 {total_tokens}/{limit}").into());
+    }
+    Ok(())
+}
+
 fn workspace_claim_key(workspace_root: &str) -> String {
     let path = PathBuf::from(workspace_root.trim());
     let path = fs::canonicalize(&path).unwrap_or(path);
@@ -6292,6 +7021,34 @@ fn workspace_claim_key(workspace_root: &str) -> String {
         normalized.to_ascii_lowercase()
     } else {
         normalized.to_string()
+    }
+}
+
+fn handoff_replay_on(
+    connection: &Connection,
+    key: &str,
+    fingerprint: &str,
+) -> Result<Option<MissionView>, Box<dyn Error>> {
+    let existing = connection
+        .query_row(
+            "SELECT mission_id, handoff_json FROM mission_runs WHERE idempotency_key = ?1",
+            params![key.trim()],
+            |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+        )
+        .optional()?;
+    match existing {
+        Some((id, raw)) => {
+            let handoff: MissionHandoff = serde_json::from_str(&raw)?;
+            if handoff.request_sha256 != fingerprint {
+                return Err(
+                    "idempotency key was already used by a different handoff request".into(),
+                );
+            }
+            load_mission(connection, &id)?
+                .map(Some)
+                .ok_or_else(|| format!("mission not found: {id}").into())
+        }
+        None => Ok(None),
     }
 }
 
@@ -6369,8 +7126,11 @@ fn load_mission(
         })?
         .map(|row| {
             let (status, spec, run_id, verification_run_id, verified, evidence) = row?;
+            let spec: MissionTaskSpec = serde_json::from_str(&spec)?;
+            let attempt_resolution = attempt_takeover::project(connection, &id, &spec.id, &run_id)?;
             Ok(MissionTaskView {
-                spec: serde_json::from_str(&spec)?,
+                spec,
+                attempt_resolution,
                 status: TaskStatus::parse(&status)?,
                 attempt_run_id: run_id,
                 verification_run_id,
@@ -6522,6 +7282,25 @@ fn maybe_complete_mission_tx(
         [mission_id],|row|row.get(0))?;
     if complete && !has_pending_mission_instruction(tx, mission_id)? {
         let now = now_stamp();
+        let mut completed = load_mission(tx, mission_id)?.ok_or("mission missing")?;
+        if super::completion::is_scheduled(&completed) {
+            // An instruction may defer the final state after verification has
+            // frozen the delivery. Reuse only that exact evidence; never derive
+            // a new snapshot from files when the instruction is acknowledged.
+            let raw: Option<String> = tx
+                .query_row(
+                    "SELECT payload_json FROM mission_events WHERE mission_id=?1
+                 AND event_type='scheduled_completion_prepared' ORDER BY sequence DESC LIMIT 1",
+                    [mission_id],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            let prepared = serde_json::from_str(
+                &raw.ok_or("scheduled completion requires frozen verification evidence")?,
+            )?;
+            completed.status = MissionStatus::Completed;
+            super::completion::validate_preparation(&completed, &prepared)?;
+        }
         if tx.execute("UPDATE mission_runs SET status='completed',updated_at=?2 WHERE mission_id=?1 AND status IN ('active','waiting')",
             params![mission_id,now])?==1 {
             append_event_tx(tx,mission_id,"mission_completed","","全部任务已验收，沟通要求均已处理",serde_json::json!({}),&now)?;
@@ -6561,9 +7340,12 @@ fn pending_plan_change_tasks_on(
     for raw in messages {
         let value: serde_json::Value = serde_json::from_str(&raw)?;
         let input: MissionMessageInput = serde_json::from_value(value["input"].clone())?;
-        let latest=decision_event(connection,
+        let latest = decision_event(
+            connection,
             "mission_id=?1 AND event_type='mission_instruction_status_changed' AND json_extract(payload_json,'$.request_id')=?2",
-            params![mission_id,input.request_id],true)?;
+            params![mission_id, input.request_id],
+            true,
+        )?;
         if latest.as_ref().is_some_and(|event| {
             matches!(
                 event.payload["status"].as_str(),
@@ -6573,12 +7355,16 @@ fn pending_plan_change_tasks_on(
             continue;
         }
         held.extend(input.target_task_ids);
-        if let Some(event)=decision_event(connection,
+        if let Some(event) = decision_event(
+            connection,
             "mission_id=?1 AND event_type='mission_plan_change_proposed' AND json_extract(payload_json,'$.instruction_request_id')=?2",
-            params![mission_id,input.request_id],false)? {
-            let proposal: MissionPlanChangeProposal=serde_json::from_value(event.payload["proposal"].clone())?;
-            let mission=load_mission(connection,mission_id)?.ok_or("mission missing")?;
-            held.extend(plan_change_affected(&mission,&proposal));
+            params![mission_id, input.request_id],
+            false,
+        )? {
+            let proposal: MissionPlanChangeProposal =
+                serde_json::from_value(event.payload["proposal"].clone())?;
+            let mission = load_mission(connection, mission_id)?.ok_or("mission missing")?;
+            held.extend(plan_change_affected(&mission, &proposal));
             held.extend(proposal.cancel_task_ids);
         }
     }
@@ -6670,6 +7456,27 @@ fn append_event_tx(
     Ok(sequence)
 }
 
+/// Shared orchestration transition; neither caller changes native run state.
+fn apply_control_status_tx(
+    connection: &Connection,
+    mission_id: &str,
+    next: MissionStatus,
+    now: &str,
+) -> Result<(), Box<dyn Error>> {
+    connection.execute(
+        "UPDATE mission_runs SET status = ?2, updated_at = ?3 WHERE mission_id = ?1",
+        params![mission_id, next.as_str(), now],
+    )?;
+    if next == MissionStatus::Canceled {
+        connection.execute(
+            "UPDATE mission_tasks SET status = 'canceled', updated_at = ?2
+            WHERE mission_id = ?1 AND status NOT IN ('completed', 'failed', 'canceled')",
+            params![mission_id, now],
+        )?;
+    }
+    Ok(())
+}
+
 /// Every caller supplies a fixed predicate and bound values; only one event is
 /// materialized. `latest=false` preserves first-writer request id semantics.
 fn decision_event(
@@ -6712,6 +7519,74 @@ fn decision_event(
         },
     )
     .transpose()
+}
+
+pub(super) fn prepared_workspace_on(
+    connection: &Connection,
+    mission_id: &str,
+) -> Result<Option<super::draft_workspace::PreparedWorkspace>, Box<dyn Error>> {
+    let Some(event) = decision_event(
+        connection,
+        "event.mission_id=?1 AND event.event_type='mission_workspace_prepared'",
+        [mission_id],
+        false,
+    )?
+    else {
+        return Ok(None);
+    };
+    let receipt: super::draft_workspace::PreparedWorkspace =
+        serde_json::from_value(event.payload["workspace_receipt"].clone())?;
+    if receipt.mission_id != mission_id
+        || event.payload["workspace_receipt_sha256"]
+            != super::draft_workspace::prepared_workspace_sha256(&receipt)?
+    {
+        return Err("stored Mission workspace receipt failed its identity hash".into());
+    }
+    Ok(Some(receipt))
+}
+
+fn require_unplanned_workspace_draft_on(
+    connection: &Connection,
+    mission_id: &str,
+) -> Result<(), Box<dyn Error>> {
+    let (revision, plan_hash, plan_json, has_confirmation, has_tasks, has_claims): (
+        i64,
+        String,
+        String,
+        bool,
+        bool,
+        bool,
+    ) = connection.query_row(
+        "SELECT plan_revision,plan_sha256,plan_json,confirmation_json IS NOT NULL,
+         EXISTS(SELECT 1 FROM mission_tasks WHERE mission_id=?1),
+         EXISTS(SELECT 1 FROM mission_workspace_claims WHERE mission_id=?1)
+         FROM mission_runs WHERE mission_id=?1",
+        [mission_id],
+        |row| {
+            Ok((
+                row.get(0)?,
+                row.get(1)?,
+                row.get(2)?,
+                row.get(3)?,
+                row.get(4)?,
+                row.get(5)?,
+            ))
+        },
+    )?;
+    let plan: serde_json::Value = serde_json::from_str(&plan_json)?;
+    if revision != 0
+        || !plan_hash.is_empty()
+        || !(plan.is_null() || plan.as_object().is_some_and(|object| object.is_empty()))
+        || has_confirmation
+        || has_tasks
+        || has_claims
+    {
+        return Err(
+            "workspace preparation requires no plan, confirmation, tasks or workspace claims"
+                .into(),
+        );
+    }
+    Ok(())
 }
 
 /// Legacy retry events carry `previous_verification_run_id`, not an
@@ -6782,10 +7657,13 @@ fn list_events(
                 event_id,
                 mission_id: mission_id.to_string(),
                 sequence: sequence.max(0) as u64,
+                payload: planning_store::public_plan_event_payload(
+                    &event_type,
+                    serde_json::from_str(&payload)?,
+                ),
                 event_type,
                 task_id,
                 summary,
-                payload: serde_json::from_str(&payload)?,
                 occurred_at,
             })
         })
@@ -6918,6 +7796,101 @@ fn now_stamp() -> String {
     Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true)
 }
 
+fn require_native_attempt_drained(task: &MissionTaskView) -> Result<(), Box<dyn Error>> {
+    let ledger = crate::store::local_runs::LocalRunLedger::open_default()?;
+    let connection =
+        Connection::open_with_flags(ledger.path(), rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    for id in [&task.attempt_run_id, &task.verification_run_id]
+        .into_iter()
+        .filter(|id| !id.is_empty())
+    {
+        let run = ledger
+            .get_run(id)?
+            .ok_or("原生执行记录缺失，请先对账再调整计划")?;
+        let leased: bool = connection.query_row(
+            "SELECT EXISTS(SELECT 1 FROM local_run_leases WHERE run_id=?1)",
+            [id],
+            |row| row.get(0),
+        )?;
+        if !run.status.is_terminal()
+            || leased
+            || run
+                .error
+                .starts_with(crate::agent_core_contracts::LocalRun::DELIVERY_UNCERTAIN)
+        {
+            return Err("原生执行仍在运行或回执待核对，暂不能调整计划".into());
+        }
+        if run.status == crate::agent_core_contracts::LocalRunStatus::Canceled {
+            for step in run.steps.iter().filter(|step| step.attempt != 0) {
+                if ledger
+                    .observe_mission_proposal_by_attempt(id, &step.step_id, step.attempt)?
+                    .is_some()
+                {
+                    return Err("原生执行的取消回执待核对，暂不能调整计划".into());
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+// A confirmed incremental change preserves user control intent. Walk its
+// persisted ancestry back to a real confirmation instead of inventing a new
+// confirmation event or treating an unrelated old pause as current intent.
+fn manual_pause_on(connection: &Connection, mission: &MissionView) -> Result<bool, Box<dyn Error>> {
+    if mission
+        .confirmation
+        .as_ref()
+        .is_none_or(|c| c.plan_sha256 != mission.plan_sha256)
+    {
+        return Ok(false);
+    }
+    let Some(pause) = decision_event(
+        connection,
+        "mission_id=?1 AND event_type IN ('mission_pause','mission_resume','budget_exhausted')",
+        params![mission.mission_id],
+        true,
+    )?
+    else {
+        return Ok(false);
+    };
+    if pause.event_type != "mission_pause"
+        || pause.payload["action"] != "pause"
+        || pause.payload.get("verification_run_id").is_some()
+    {
+        return Ok(false);
+    }
+    let mut hash = mission.plan_sha256.clone();
+    let mut revision = mission.plan_revision;
+    let mut before = i64::MAX;
+    let mut pause_matches = false;
+    loop {
+        let Some(event) = decision_event(connection,
+            "mission_id=?1 AND sequence<?3 AND event_type IN ('plan_confirmed','mission_plan_change_applied')
+             AND json_extract(payload_json,'$.plan_sha256')=?2",
+            params![mission.mission_id, hash, before], true)? else { return Ok(false) };
+        if pause.sequence < before as u64 && pause.sequence > event.sequence {
+            pause_matches = pause.payload["plan_sha256"] == hash;
+        }
+        if event.event_type == "plan_confirmed" {
+            return Ok(event.sequence < pause.sequence && pause_matches);
+        }
+        let previous_revision = event.payload["previous_plan_revision"].as_u64();
+        let previous_hash = event.payload["previous_plan_sha256"]
+            .as_str()
+            .unwrap_or_default();
+        if event.payload["plan_revision"].as_u64() != Some(revision)
+            || previous_revision.and_then(|r| r.checked_add(1)) != Some(revision)
+            || super::require_sha256(previous_hash).is_err()
+        {
+            return Ok(false);
+        }
+        before = event.sequence as i64;
+        hash = previous_hash.to_string();
+        revision = previous_revision.unwrap();
+    }
+}
+
 fn effective_wait_on(
     connection: &Connection,
     mission: &MissionView,
@@ -6958,14 +7931,14 @@ fn effective_wait_on(
     // A user pause stops later dispatch, not the admitted work still draining.
     // Bind intent to this confirmation; automatic verification pauses carry a
     // verification_run_id and must not be presented as a user's pause.
-    let manual_pause = waiting && associated && decision_event(connection,
-        "event.mission_id=?1 AND event.event_type IN ('mission_pause','mission_resume','budget_exhausted')
-         AND event.sequence > (SELECT MAX(sequence) FROM mission_events WHERE mission_id=?1
-             AND event_type='plan_confirmed' AND json_extract(payload_json,'$.plan_sha256')=?2)",
-        params![mission.mission_id, mission.plan_sha256], true)?
-        .is_some_and(|event| event.event_type == "mission_pause" && event.payload["action"] == "pause"
-            && event.payload.get("verification_run_id").is_none());
-    let reason = if !waiting {
+    let manual_pause = waiting && associated && manual_pause_on(connection, mission)?;
+    let takeover = attempt_takeover::has_unresolved_takeover(connection, &mission.mission_id)?;
+    let uncertain = associated && attempt_activity::delivery_uncertain(connection, mission)?;
+    let reason = if takeover {
+        "manual_takeover_required"
+    } else if uncertain {
+        "executor_reconciliation_required"
+    } else if !waiting {
         if mission.status == MissionStatus::Active && associated && verifying {
             "system_verification"
         } else {
@@ -6999,6 +7972,8 @@ fn effective_wait_on(
         "budget_exhausted"
         | "environment_blocked"
         | "manual_pause"
+        | "manual_takeover_required"
+        | "executor_reconciliation_required"
         | "verification_resume_required" => "user",
         "system_verification" => "system",
         "not_waiting" => "none",
@@ -7012,12 +7987,16 @@ fn effective_wait_on(
         actor: actor.into(),
         budget_reason: budget_reason.clone(),
         environment_blocked: environment,
-        can_increase_budget: waiting
+        can_increase_budget: !takeover
+            && !uncertain
+            && waiting
             && associated
             && !running
             && !verifying
             && mission.budget.is_some(),
-        can_resume: waiting
+        can_resume: !takeover
+            && !uncertain
+            && waiting
             && associated
             && !running
             && !environment
@@ -7039,9 +8018,15 @@ fn waiting_runtime_verification_retry_on(
     {
         return Ok(false);
     }
-    let Some(runtime) = decision_event(connection,
+    let Some(runtime) = decision_event(
+        connection,
         "mission_id=?1 AND event_type IN ('mission_pause','mission_resume','budget_exhausted','verification_runtime_failed')",
-        params![mission.mission_id], true)? else { return Ok(false); };
+        params![mission.mission_id],
+        true,
+    )?
+    else {
+        return Ok(false);
+    };
     if runtime.event_type != "verification_runtime_failed"
         || runtime.task_id != task.spec.id
         || runtime.payload["verification_run_id"] != task.verification_run_id
@@ -7049,9 +8034,15 @@ fn waiting_runtime_verification_retry_on(
     {
         return Ok(false);
     }
-    let Some(pause) = decision_event(connection,
+    let Some(pause) = decision_event(
+        connection,
         "mission_id=?1 AND sequence<?2 AND event_type IN ('mission_pause','mission_resume','budget_exhausted')",
-        params![mission.mission_id,runtime.sequence as i64], true)? else { return Ok(false); };
+        params![mission.mission_id, runtime.sequence as i64],
+        true,
+    )?
+    else {
+        return Ok(false);
+    };
     if pause.event_type != "mission_pause" {
         return Ok(false);
     }
@@ -7099,15 +8090,27 @@ fn waiting_review_retry_at_repair_cap_on(
     else {
         return Ok(false);
     };
-    let Some(stop) = decision_event(connection,
+    let Some(stop) = decision_event(
+        connection,
         "mission_id=?1 AND event_type IN ('budget_exhausted','mission_pause','mission_resume','verification_failed','verification_runtime_failed','plan_confirmed')",
-        params![mission.mission_id],true)? else { return Ok(false); };
+        params![mission.mission_id],
+        true,
+    )?
+    else {
+        return Ok(false);
+    };
     if stop.event_type != "budget_exhausted" || stop.payload["reason"] != reason {
         return Ok(false);
     }
-    let Some(failure) = decision_event(connection,
+    let Some(failure) = decision_event(
+        connection,
         "mission_id=?1 AND event_type IN ('mission_pause','mission_resume','verification_failed','verification_runtime_failed','plan_confirmed')",
-        params![mission.mission_id],true)? else { return Ok(false); };
+        params![mission.mission_id],
+        true,
+    )?
+    else {
+        return Ok(false);
+    };
     if failure.event_type != "verification_failed"
         || failure.task_id != task.spec.id
         || failure.payload["implementation_run_id"] != task.attempt_run_id
@@ -7524,6 +8527,7 @@ mod tests {
                 title: "Pagination".into(),
                 objective: "Preserve every event".into(),
                 workspace: super::super::MissionWorkspace {
+                    execution_mode: String::new(),
                     permission_mode: String::new(),
                     adjustment_mode: Default::default(),
                     root: "F:/pagination-fixture".into(),
@@ -7590,6 +8594,7 @@ mod tests {
             title: "Interleaved".into(),
             objective: "Global event sequence".into(),
             workspace: super::super::MissionWorkspace {
+                execution_mode: String::new(),
                 permission_mode: String::new(),
                 adjustment_mode: Default::default(),
                 root: "F:/pagination-fixture".into(),
@@ -7704,6 +8709,7 @@ mod tests {
             expected_plan_sha256: planned.plan_sha256,
             reason: "Explicit user correction".into(),
             read_scope_extension: None,
+            scheduled_continuation: None,
             tasks: plan
                 .tasks
                 .iter()
@@ -8201,6 +9207,7 @@ mod tests {
             expected_plan_sha256: planned.plan_sha256,
             reason: "Explicit assigned follow-up".into(),
             read_scope_extension: None,
+            scheduled_continuation: None,
             tasks: vec![super::super::follow_up::MissionFollowUpTask {
                 id: "native-assigned-repair".into(),
                 title: "Precise correction".into(),
@@ -9621,6 +10628,7 @@ mod tests {
             title: "Handoff mission".to_string(),
             objective: "Implement reviewed plan".to_string(),
             workspace: MissionWorkspace {
+                execution_mode: String::new(),
                 permission_mode: String::new(),
                 adjustment_mode: Default::default(),
                 root: "F:/repo".to_string(),
@@ -9780,7 +10788,9 @@ mod tests {
                 .roles
                 .keys()
                 .map(|role_id| crate::mission::MissionRoleAssignment {
+                    runtime_instance_id: None,
                     expert: Some(expert_pin.clone()),
+                    expert_selection: Some(crate::mission::MissionExpertSelection::Specialized),
                     role_id: role_id.clone(),
                     label: role_id.clone(),
                     executor: "himind.builtin".into(),
@@ -10042,6 +11052,7 @@ mod tests {
             title: "修复登录页焦点".to_string(),
             objective: "完成可验证的 UI 修复".to_string(),
             workspace: MissionWorkspace {
+                execution_mode: String::new(),
                 permission_mode: String::new(),
                 adjustment_mode: Default::default(),
                 root: "F:/repo".to_string(),
@@ -10063,6 +11074,7 @@ mod tests {
             acceptance_criteria: vec!["检查通过".to_string()],
             required_checks: vec!["npm test".to_string()],
             execution: ExecutionBinding {
+                runtime_instance_id: None,
                 expert: None,
                 executor: "himind.builtin".to_string(),
                 model: String::new(),
@@ -10836,12 +11848,49 @@ mod tests {
     }
 
     #[test]
+    fn full_access_confirmation_rejects_retired_builtin_without_mutating_plan() {
+        for mixed in [false, true] {
+            let store = store("runtime-full-access-retired");
+            let created = store.create(&create_input()).unwrap();
+            let mut plan = proposal();
+            if mixed {
+                plan.tasks[0].execution.executor = "personal.codex".into();
+            }
+            let planned = store.propose_plan(&created.mission_id, &plan).unwrap();
+            let full = store
+                .set_permission_mode(&created.mission_id, &planned.plan_sha256, "full_access")
+                .unwrap();
+            let before =
+                serde_json::to_value(store.snapshot(&created.mission_id, 0).unwrap()).unwrap();
+            let error = store
+                .confirm_plan(
+                    &created.mission_id,
+                    &full.plan_sha256,
+                    &["fix".into(), "verify".into()],
+                    &["frontend/src".into()],
+                    &[],
+                    &[],
+                    "user",
+                )
+                .unwrap_err();
+            assert!(error.to_string().contains("Codex 或 ACP"));
+            assert!(!error.to_string().contains("HiMind AI"));
+            assert_eq!(
+                serde_json::to_value(store.snapshot(&created.mission_id, 0).unwrap()).unwrap(),
+                before
+            );
+        }
+    }
+
+    #[test]
     fn runtime_full_access_requires_plan_confirmation_and_persists_recovery_choice() {
         let store = store("runtime-full-access");
         let created = store.create(&create_input()).unwrap();
-        let planned = store
-            .propose_plan(&created.mission_id, &proposal())
-            .unwrap();
+        let mut plan = proposal();
+        for task in &mut plan.tasks {
+            task.execution.executor = "personal.codex".into();
+        }
+        let planned = store.propose_plan(&created.mission_id, &plan).unwrap();
         let full = store
             .set_permission_mode(&created.mission_id, &planned.plan_sha256, "full_access")
             .unwrap();
@@ -11590,6 +12639,7 @@ mod tests {
             .propose_plan(&created.mission_id, &proposal())
             .unwrap();
         let execution = crate::mission::ExecutionBinding {
+            runtime_instance_id: None,
             expert: None,
             executor: "himind.builtin".to_string(),
             model: "himind:service:model".to_string(),
@@ -11793,6 +12843,347 @@ mod tests {
     }
 
     #[test]
+    fn scheduled_completion_is_atomic_and_recovers_only_frozen_evidence() {
+        scheduled_completion_fixture(false);
+    }
+
+    #[test]
+    fn scheduled_completion_after_pending_instruction_uses_frozen_evidence() {
+        scheduled_completion_fixture(true);
+    }
+
+    fn scheduled_completion_fixture(pending_instruction: bool) {
+        let _env = crate::store::paths::test_env_lock();
+        let store = store("scheduled-completion-atomic");
+        let agent_home = store.path.parent().unwrap();
+        let _profile = ExpertTestHome::new(agent_home);
+        let root = agent_home.join("workspace");
+        fs::create_dir_all(root.join("frontend/src")).unwrap();
+        let git = |args: &[&str]| {
+            let output = crate::runtime::process::hidden_command("git")
+                .arg("-C")
+                .arg(&root)
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        };
+        git(&["init", "--quiet"]);
+        git(&["config", "user.email", "test@example.com"]);
+        git(&["config", "user.name", "Test"]);
+        fs::write(root.join("frontend/src/app.js"), "initial\n").unwrap();
+        git(&["add", "."]);
+        git(&[
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "--quiet",
+            "-m",
+            "initial",
+        ]);
+        let mut input = create_input();
+        let canonical_source = root.canonicalize().unwrap();
+        input.workspace.root = if cfg!(windows) {
+            crate::workspace_registry::normalize_path(&canonical_source.to_string_lossy()).unwrap()
+        } else {
+            canonical_source.to_string_lossy().into_owned()
+        };
+        input.workspace.permission_mode = "workspace_write".into();
+        input.workspace.adjustment_mode = super::super::MissionAdjustmentMode::ConfirmChanges;
+        input.workspace.read_scope.clear();
+        input.workspace.write_scope.clear();
+        let created = store.create(&input).unwrap();
+        let id = &created.mission_id;
+        let registry_path = crate::workspace_registry::registry_path();
+        assert!(
+            registry_path.starts_with(agent_home),
+            "fixture registry must be isolated"
+        );
+        fs::create_dir_all(registry_path.parent().unwrap()).unwrap();
+        let registry = crate::workspace_registry::Registry {
+            projects: vec![crate::workspace_registry::RegistryProject {
+                id: "test-project".into(),
+                name: "测试项目".into(),
+                ..Default::default()
+            }],
+            workspaces: vec![crate::workspace_registry::RegistryWorkspace {
+                id: "test-workspace".into(),
+                project_id: "test-project".into(),
+                path: input.workspace.root.clone(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        fs::write(registry_path, serde_json::to_vec(&registry).unwrap()).unwrap();
+        let occurrence = Connection::open(agent_home.join("schedule-occurrences.sqlite3")).unwrap();
+        occurrence.execute_batch("CREATE TABLE scheduled_mission(id TEXT PRIMARY KEY,schedule_id TEXT,status TEXT,frozen_target TEXT,mission_id TEXT)").unwrap();
+        occurrence.execute("INSERT INTO scheduled_mission VALUES('occurrence-atomic','schedule-atomic','created',?1,?2)", params![
+            serde_json::json!({"workspace_root":input.workspace.root,"workspace_id":"test-workspace","input":{
+                "project_id":"test-project","title":input.title,"objective":input.objective,
+                "acceptance_criteria":input.acceptance_criteria,"approval_policy":"human_confirm",
+            }}).to_string(), id]).unwrap();
+        let handoff = serde_json::json!({"idempotency_key":"occurrence-atomic","source_client":"scheduler",
+            "source_reference":"occurrence-atomic","request_sha256":"0".repeat(64),"received_at":now_stamp()});
+        let assignment = serde_json::json!({"roles":[{"role_id":"reviewer","executor":crate::runtime::PROVIDER_CODEX,
+            "model":"cli:codex:gpt-6.1-sol"}],"applied_by":"fixture","applied_at":now_stamp()});
+        store.connection().unwrap().execute("UPDATE mission_runs SET status='planned',handoff_json=?2,assignment_json=?3 WHERE mission_id=?1", params![id, handoff.to_string(), assignment.to_string()]).unwrap();
+        let prepared_workspace =
+            super::super::draft_workspace::prepare(id, 0, "fixture-atomic-workspace").unwrap();
+        let proof =
+            super::super::draft_workspace::require_prepared_workspace(&store, &prepared_workspace)
+                .unwrap();
+        let root = PathBuf::from(&prepared_workspace.workspace.root);
+        let mut plan = proposal();
+        plan.tasks.truncate(1);
+        plan.budget.max_repair_attempts = 0;
+        plan.tasks[0].execution.executor = crate::runtime::PROVIDER_CODEX.into();
+        plan.tasks[0].execution.model = "cli:codex:gpt-6.1-sol".into();
+        let planned = store.propose_plan(id, &plan).unwrap();
+        store
+            .confirm_plan(
+                id,
+                &planned.plan_sha256,
+                &["fix".into()],
+                &["frontend/src".into()],
+                &[],
+                &[],
+                "test-user",
+            )
+            .unwrap();
+        store.begin_task_attempt(id, "fix", "impl").unwrap();
+        store
+            .await_task_verification(id, "fix", "impl", "ready")
+            .unwrap();
+        store
+            .begin_verification_attempt(id, "fix", "review")
+            .unwrap();
+        let event = store
+            .append_event(
+                id,
+                "host_verification_checked",
+                "fix",
+                "fixture evidence",
+                serde_json::json!({
+                    "passed":true, "plan_sha256":planned.plan_sha256,
+                    "implementation_run_id":"impl", "verification_run_id":"review",
+                }),
+            )
+            .unwrap();
+        let evidence = vec![
+            format!("mission-event:{}", event.event_id),
+            "local-run:review".into(),
+        ];
+        if pending_instruction {
+            store
+                .submit_message(
+                    id,
+                    &MissionMessageInput {
+                        request_id: "completion-instruction".into(),
+                        expected_plan_revision: planned.plan_revision,
+                        expected_plan_sha256: planned.plan_sha256.clone(),
+                        kind: MissionMessageKind::Instruction,
+                        target_task_ids: vec![],
+                        message: "保留当前计划，稍后核对".into(),
+                    },
+                )
+                .unwrap();
+        }
+        let error = store
+            .record_verification_result(id, "fix", "impl", "review", true, &evidence, "")
+            .unwrap_err();
+        assert!(error.to_string().contains("prepared checkpoint"));
+        assert_eq!(
+            store.get(id).unwrap().tasks[0].status,
+            TaskStatus::AwaitingVerification
+        );
+        assert!(store
+            .workspace_claim(&root.to_string_lossy())
+            .unwrap()
+            .is_some());
+        assert!(store
+            .scheduled_completion_preparation(id)
+            .unwrap()
+            .is_none());
+
+        let lease = crate::workspace_lease::RuntimeLeaseGuard::acquire(&root, "atomic-source", 120)
+            .unwrap();
+        fs::write(root.join("frontend/src/app.js"), "verified delivery\n").unwrap();
+        let checkpoint = crate::development_checkpoint::prepare_isolated_mission(&serde_json::json!({
+            "workspace_root":root, "project_id":"test-project", "target_id":"test-workspace", "tests":["npm test"],
+            "created_by":{"client":"scheduler", "session_id":id, "lease_id":lease.lease_id()},
+        }), &proof)
+        .unwrap();
+        let completed = store
+            .record_verification_result_with_checkpoint(
+                id,
+                "fix",
+                "impl",
+                "review",
+                true,
+                &evidence,
+                "",
+                Some(&checkpoint),
+            )
+            .unwrap();
+        assert_eq!(
+            completed.status,
+            if pending_instruction {
+                MissionStatus::Active
+            } else {
+                MissionStatus::Completed
+            }
+        );
+        let prepared = store.scheduled_completion_preparation(id).unwrap().unwrap();
+        let mut frozen_without_diff = prepared["checkpoint"].clone();
+        frozen_without_diff["artifacts"] = serde_json::json!([]);
+        assert_eq!(
+            frozen_without_diff,
+            serde_json::to_value(&checkpoint).unwrap()
+        );
+        assert_eq!(
+            prepared["checkpoint"]["artifacts"][0]["workspace_receipt_sha256"],
+            super::super::draft_workspace::prepared_workspace_sha256(&proof).unwrap()
+        );
+        assert!(
+            !root.join(".himind/checkpoints").exists(),
+            "completion transaction must not write the result file"
+        );
+        drop(lease);
+        if pending_instruction {
+            assert!(super::super::completion::validate_preparation(&completed, &prepared).is_err());
+            // A new plan/evidence identity cannot reuse a previous delivery.
+            store
+                .connection()
+                .unwrap()
+                .execute(
+                    "UPDATE mission_runs SET plan_sha256=?2 WHERE mission_id=?1",
+                    params![id, "f".repeat(64)],
+                )
+                .unwrap();
+            assert!(store
+                .record_instruction_status(
+                    id,
+                    "completion-instruction",
+                    "not_applied",
+                    "保留原方案"
+                )
+                .is_err());
+            store
+                .connection()
+                .unwrap()
+                .execute(
+                    "UPDATE mission_runs SET plan_sha256=?2 WHERE mission_id=?1",
+                    params![id, planned.plan_sha256],
+                )
+                .unwrap();
+            store
+                .record_instruction_status(
+                    id,
+                    "completion-instruction",
+                    "not_applied",
+                    "保留原方案",
+                )
+                .unwrap();
+        }
+        // Simulate restart: reopen the DB and acquire a different runtime lease.
+        let reopened = MissionStore::new(store.path.clone());
+        let recovered = reopened.get(id).unwrap();
+        assert_eq!(recovered.status, MissionStatus::Completed);
+        let mut unverified = recovered.clone();
+        unverified.tasks[0].verification_passed = None;
+        assert!(super::super::completion::prepare(&unverified, &checkpoint).is_err());
+        unverified.tasks.clear();
+        assert!(super::super::completion::prepare(&unverified, &checkpoint).is_err());
+        let mut repaired = recovered.clone();
+        repaired.tasks[0].verification_run_id = "old-failed-review".into();
+        let mut repair = repaired.tasks[0].clone();
+        repair.spec.id = "repair-fix".into();
+        repair.spec.repair_of = "fix".into();
+        repair.verification_run_id = "accepted-repair-review".into();
+        repaired.tasks.push(repair);
+        let repaired_preparation =
+            super::super::completion::prepare(&repaired, &checkpoint).unwrap();
+        assert_eq!(
+            repaired_preparation["result"]["checks"][0]["verified_by_task_id"],
+            "repair-fix"
+        );
+        assert_eq!(
+            repaired_preparation["result"]["checks"][0]["verification_run_id"],
+            "accepted-repair-review"
+        );
+        let preparation = reopened
+            .scheduled_completion_preparation(id)
+            .unwrap()
+            .unwrap();
+        let lease =
+            crate::workspace_lease::RuntimeLeaseGuard::acquire(&root, "atomic-recovery", 120)
+                .unwrap();
+        let published =
+            super::super::completion::publish(&recovered, &preparation, lease.lease_id()).unwrap();
+        let repeated =
+            super::super::completion::publish(&recovered, &preparation, lease.lease_id()).unwrap();
+        assert_eq!(published, repeated);
+        assert_eq!(
+            published["checkpoint"]["created_by"]["lease_id"],
+            checkpoint.created_by.lease_id
+        );
+        assert_eq!(
+            fs::read_dir(root.join(".himind/checkpoints"))
+                .unwrap()
+                .filter_map(Result::ok)
+                .filter(|entry| entry.path().extension().is_some_and(|ext| ext == "json"))
+                .count(),
+            1
+        );
+        let mut conflicting = checkpoint.clone();
+        conflicting.created_at = "different".into();
+        assert!(reopened
+            .record_verification_result_with_checkpoint(
+                id,
+                "fix",
+                "impl",
+                "review",
+                true,
+                &evidence,
+                "",
+                Some(&conflicting)
+            )
+            .unwrap_err()
+            .to_string()
+            .contains("different checkpoint"));
+        fs::write(
+            root.join("frontend/src/app.js"),
+            "changed after completion\n",
+        )
+        .unwrap();
+        assert!(
+            super::super::completion::publish(&recovered, &preparation, lease.lease_id())
+                .unwrap_err()
+                .to_string()
+                .contains("workspace identity")
+        );
+        assert_eq!(
+            reopened
+                .scheduled_completion_preparation(id)
+                .unwrap()
+                .unwrap(),
+            prepared
+        );
+        let count = reopened
+            .snapshot(id, 0)
+            .unwrap()
+            .events
+            .iter()
+            .filter(|event| event.event_type == "scheduled_completion_prepared")
+            .count();
+        assert_eq!(count, 1);
+    }
+
+    #[test]
     fn follow_up_validation_requires_confirmed_scope() {
         let store = store("followup-ok");
         let created = confirmed_single_task(&store, "followup-ok");
@@ -11834,6 +13225,7 @@ mod tests {
         fs::write(root.join("readonly.txt"), "protected").unwrap();
         let mut input = create_input();
         input.workspace = MissionWorkspace {
+            execution_mode: String::new(),
             root: root.to_string_lossy().into_owned(),
             permission_mode: String::new(),
             adjustment_mode: Default::default(),
@@ -12323,6 +13715,7 @@ mod tests {
             fs::write(root.join("read.txt"), "immutable").unwrap();
             let mut input = create_input();
             input.workspace = MissionWorkspace {
+                execution_mode: String::new(),
                 root: root.to_string_lossy().into_owned(),
                 permission_mode: String::new(),
                 adjustment_mode: Default::default(),
@@ -12984,6 +14377,7 @@ mod tests {
                 title: "recheck".into(),
                 objective: String::new(),
                 workspace: MissionWorkspace {
+                    execution_mode: String::new(),
                     permission_mode: String::new(),
                     adjustment_mode: Default::default(),
                     root: root.to_string_lossy().into(),
@@ -13724,6 +15118,351 @@ mod tests {
         assert_eq!(resumed.budget.unwrap().max_total_tokens, None);
     }
 
+    fn recovered_budget_totals(total_tokens: u64) -> MissionProposalTokenTotals {
+        MissionProposalTokenTotals {
+            input_tokens: total_tokens,
+            output_tokens: 0,
+            cached_input_tokens: 0,
+            reasoning_output_tokens: 0,
+            total_tokens,
+        }
+    }
+
+    fn recovered_budget_payload(
+        run_id: &str,
+        input_tokens: u64,
+        output_tokens: u64,
+    ) -> serde_json::Value {
+        serde_json::json!({
+            "run_id": run_id,
+            "input_tokens": input_tokens,
+            "output_tokens": output_tokens,
+            "estimated_cost": null,
+            "currency": "",
+            "billing_owner": "native",
+            "trusted": false,
+            "complete": true,
+        })
+    }
+
+    #[test]
+    fn recovered_budget_replaces_all_same_run_prefixes_with_exact_total() {
+        let mut budget = proposal().budget;
+        budget.max_total_tokens = Some(101);
+        let mut incomplete_prefix = recovered_budget_payload("recovered", u64::MAX, u64::MAX);
+        incomplete_prefix["complete"] = serde_json::json!(false);
+        let payloads = vec![
+            incomplete_prefix.to_string(),
+            recovered_budget_payload("recovered", 70, 20).to_string(),
+            recovered_budget_payload("other", 15, 5).to_string(),
+        ];
+        require_recovered_run_usage_budget_with_budget(
+            Some(&budget),
+            "recovered",
+            recovered_budget_totals(80),
+            &payloads,
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn recovered_budget_counts_other_runs_and_refuses_at_or_above_token_limit() {
+        let mut budget = proposal().budget;
+        budget.max_total_tokens = Some(100);
+        let payloads = vec![recovered_budget_payload("other", 15, 5).to_string()];
+        require_recovered_run_usage_budget_with_budget(
+            Some(&budget),
+            "recovered",
+            recovered_budget_totals(79),
+            &payloads,
+        )
+        .unwrap();
+        for total_tokens in [80, 81] {
+            assert!(require_recovered_run_usage_budget_with_budget(
+                Some(&budget),
+                "recovered",
+                recovered_budget_totals(total_tokens),
+                &payloads,
+            )
+            .unwrap_err()
+            .to_string()
+            .contains("Token"));
+        }
+    }
+
+    #[test]
+    fn recovered_budget_refuses_per_run_and_aggregate_token_overflow() {
+        let mut budget = proposal().budget;
+        budget.max_total_tokens = Some(u64::MAX);
+        for output_tokens in [0, 1] {
+            let payloads =
+                vec![recovered_budget_payload("other", u64::MAX, output_tokens).to_string()];
+            assert!(require_recovered_run_usage_budget_with_budget(
+                Some(&budget),
+                "recovered",
+                recovered_budget_totals(1),
+                &payloads,
+            )
+            .unwrap_err()
+            .to_string()
+            .contains("overflow"));
+        }
+    }
+
+    #[test]
+    fn recovered_budget_refuses_unknown_other_usage_instead_of_counting_zero() {
+        let mut budget = proposal().budget;
+        budget.max_total_tokens = Some(1_000);
+        let valid = recovered_budget_payload("other", 0, 0);
+        let mut incomplete = valid.clone();
+        incomplete["complete"] = serde_json::json!(false);
+        let mut unreported = valid.clone();
+        unreported["billing_owner"] = serde_json::json!("unreported");
+        let mut missing_input = valid.clone();
+        missing_input
+            .as_object_mut()
+            .unwrap()
+            .remove("input_tokens");
+        let mut negative_output = valid.clone();
+        negative_output["output_tokens"] = serde_json::json!(-1);
+        let mut missing_identity = valid.clone();
+        missing_identity.as_object_mut().unwrap().remove("run_id");
+        let mut missing_complete = valid;
+        missing_complete.as_object_mut().unwrap().remove("complete");
+        for raw in [
+            incomplete.to_string(),
+            unreported.to_string(),
+            missing_input.to_string(),
+            negative_output.to_string(),
+            missing_identity.to_string(),
+            missing_complete.to_string(),
+            "not-json".to_string(),
+        ] {
+            assert!(require_recovered_run_usage_budget_with_budget(
+                Some(&budget),
+                "recovered",
+                recovered_budget_totals(1),
+                &[raw],
+            )
+            .is_err());
+        }
+    }
+
+    #[test]
+    fn recovered_budget_accepts_measured_tokens_without_a_cost_report() {
+        let mut budget = proposal().budget;
+        budget.max_total_tokens = Some(10);
+        let payloads = vec![recovered_budget_payload("other", 1, 2).to_string()];
+        require_recovered_run_usage_budget_with_budget(
+            Some(&budget),
+            "recovered",
+            recovered_budget_totals(3),
+            &payloads,
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn recovered_budget_cannot_reuse_an_old_cost_report_for_the_completion() {
+        let mut budget = proposal().budget;
+        budget.max_cost = Some(1.0);
+        budget.currency = Some("CNY".into());
+        let mut prefix = recovered_budget_payload("recovered", 1, 0);
+        prefix["estimated_cost"] = serde_json::json!(0.001);
+        prefix["currency"] = serde_json::json!("CNY");
+        prefix["trusted"] = serde_json::json!(true);
+        for payloads in [vec![], vec![prefix.to_string()]] {
+            assert!(require_recovered_run_usage_budget_with_budget(
+                Some(&budget),
+                "recovered",
+                recovered_budget_totals(2),
+                &payloads,
+            )
+            .unwrap_err()
+            .to_string()
+            .contains("成本"));
+        }
+    }
+
+    #[test]
+    fn recovered_budget_requires_valid_exact_totals_even_without_a_cap() {
+        require_recovered_run_usage_budget_with_budget(
+            None,
+            "recovered",
+            recovered_budget_totals(1),
+            &[],
+        )
+        .unwrap();
+        for totals in [
+            recovered_budget_totals(0),
+            MissionProposalTokenTotals {
+                total_tokens: 2,
+                ..recovered_budget_totals(1)
+            },
+        ] {
+            assert!(
+                require_recovered_run_usage_budget_with_budget(None, "recovered", totals, &[],)
+                    .is_err()
+            );
+        }
+    }
+
+    #[test]
+    fn recovered_budget_store_uses_current_mission_snapshot_without_writes() {
+        let store = store("recovered-budget-read-only");
+        let created = store.create(&create_input()).unwrap();
+        let mut plan = proposal();
+        plan.tasks.truncate(1);
+        plan.budget.max_total_tokens = Some(101);
+        let planned = store.propose_plan(&created.mission_id, &plan).unwrap();
+        store
+            .confirm_plan(
+                &created.mission_id,
+                &planned.plan_sha256,
+                &["fix".into()],
+                &["frontend/src".into()],
+                &[],
+                &[],
+                "test-user",
+            )
+            .unwrap();
+        for (kind, payload) in [
+            (
+                "run_usage_recorded",
+                recovered_budget_payload("recovered", 10, 10),
+            ),
+            (
+                "run_usage_reconciled",
+                recovered_budget_payload("recovered", 30, 20),
+            ),
+            (
+                "run_usage_recorded",
+                recovered_budget_payload("other", 15, 5),
+            ),
+        ] {
+            store
+                .append_event(&created.mission_id, kind, "fix", "existing usage", payload)
+                .unwrap();
+        }
+        let unrelated = confirmed_single_task(&store, "recovered-budget-unrelated");
+        store
+            .append_event(
+                &unrelated.mission_id,
+                "run_usage_recorded",
+                "fix",
+                "unrelated usage",
+                recovered_budget_payload("unrelated", u64::MAX, u64::MAX),
+            )
+            .unwrap();
+        let before = store.snapshot(&created.mission_id, 0).unwrap();
+        assert_eq!(before.mission.usage.as_ref().unwrap().input_tokens, 45);
+        for _ in 0..2 {
+            store
+                .require_recovered_run_usage_budget(
+                    &created.mission_id,
+                    "recovered",
+                    recovered_budget_totals(80),
+                )
+                .unwrap();
+            assert!(store
+                .require_recovered_run_usage_budget(
+                    &created.mission_id,
+                    "recovered",
+                    recovered_budget_totals(81),
+                )
+                .unwrap_err()
+                .to_string()
+                .contains("Token"));
+        }
+        assert_eq!(store.snapshot(&created.mission_id, 0).unwrap(), before);
+        store.control(&created.mission_id, "pause").unwrap();
+        store
+            .increase_budget(
+                &created.mission_id,
+                &MissionBudgetIncrease {
+                    request_id: "recovered-budget-extension".into(),
+                    expected_plan_sha256: before.mission.plan_sha256,
+                    additional_rounds: 0,
+                    additional_minutes: 0,
+                    additional_repair_attempts: 0,
+                    additional_tokens: Some(1),
+                    unlimited_tokens: false,
+                    additional_cost: None,
+                    legacy_verification_override: None,
+                },
+                "test-user",
+            )
+            .unwrap();
+        store
+            .require_recovered_run_usage_budget(
+                &created.mission_id,
+                "recovered",
+                recovered_budget_totals(81),
+            )
+            .unwrap();
+    }
+
+    #[test]
+    fn recovered_budget_store_refuses_cost_cap_without_recording_recovered_usage() {
+        let store = store("recovered-budget-cost-read-only");
+        let created = store.create(&create_input()).unwrap();
+        let mut plan = proposal();
+        plan.tasks.truncate(1);
+        plan.budget.max_cost = Some(1.0);
+        plan.budget.currency = Some("CNY".into());
+        let planned = store.propose_plan(&created.mission_id, &plan).unwrap();
+        store
+            .confirm_plan(
+                &created.mission_id,
+                &planned.plan_sha256,
+                &["fix".into()],
+                &["frontend/src".into()],
+                &[],
+                &[],
+                "test-user",
+            )
+            .unwrap();
+        let mut prefix = recovered_budget_payload("recovered", 1, 0);
+        prefix["estimated_cost"] = serde_json::json!(0.001);
+        prefix["currency"] = serde_json::json!("CNY");
+        prefix["trusted"] = serde_json::json!(true);
+        store
+            .append_event(
+                &created.mission_id,
+                "run_usage_recorded",
+                "fix",
+                "existing priced prefix",
+                prefix,
+            )
+            .unwrap();
+        let before = store.snapshot(&created.mission_id, 0).unwrap();
+        assert!(store
+            .require_recovered_run_usage_budget(
+                &created.mission_id,
+                "recovered",
+                recovered_budget_totals(2),
+            )
+            .unwrap_err()
+            .to_string()
+            .contains("成本"));
+        assert_eq!(store.snapshot(&created.mission_id, 0).unwrap(), before);
+    }
+
+    #[test]
+    fn recovered_budget_store_never_creates_a_missing_database() {
+        let existing = store("recovered-budget-missing-database");
+        let missing_parent = existing.path.parent().unwrap().join("must-not-create");
+        let missing = MissionStore::new(missing_parent.join(MISSION_DB_FILE));
+        assert!(missing
+            .require_recovered_run_usage_budget(
+                "missing-mission",
+                "recovered",
+                recovered_budget_totals(1),
+            )
+            .is_err());
+        assert!(!missing_parent.exists());
+    }
+
     #[test]
     fn token_budget_fails_closed_without_usage_evidence() {
         let store = store("token-unreported");
@@ -14417,7 +16156,10 @@ mod tests {
                 }
                 let file = root.join("handoff-contract.json");
                 std::fs::write(&file, serde_json::to_vec_pretty(&envelope).unwrap()).unwrap();
-                println!("native_fixture_handoff {upstream} -> {downstream} stale={stale_verification}: {}",file.display());
+                println!(
+                    "native_fixture_handoff {upstream} -> {downstream} stale={stale_verification}: {}",
+                    file.display()
+                );
             }
         }
     }
@@ -14457,6 +16199,7 @@ mod tests {
                 spec,
                 status,
                 attempt_run_id: String::new(),
+                attempt_resolution: None,
                 verification_run_id: String::new(),
                 verification_passed: None,
                 evidence_refs: vec![],
@@ -14596,6 +16339,7 @@ mod tests {
                 mission_id: created.mission_id.clone(),
                 expected_plan_sha256: planned.plan_sha256.clone(),
                 read_scope_extension: None,
+                scheduled_continuation: None,
                 reason: reason.into(),
                 tasks: tasks
                     .iter()

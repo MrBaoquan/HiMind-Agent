@@ -16,6 +16,7 @@ mod requests;
 pub(crate) mod runtime;
 mod settings;
 mod snapshots;
+pub(crate) mod workflow_artifacts;
 pub(crate) use query::capability_schema;
 
 #[cfg(test)]
@@ -28,6 +29,7 @@ struct ManagedCreateRequest {
     project_id: Option<String>,
     request_id: Option<String>,
     runtime_provider: Option<String>,
+    runtime_instance_id: Option<String>,
     execution_access: Option<String>,
 }
 
@@ -48,6 +50,8 @@ struct ManagedListRequest {
     workspace_root: Option<String>,
     query: Option<String>,
     archived: Option<bool>,
+    #[serde(default)]
+    deleted: bool,
 }
 
 #[derive(Deserialize)]
@@ -57,6 +61,7 @@ struct ManagedUpdateRequest {
     title: Option<String>,
     pinned: Option<bool>,
     archived: Option<bool>,
+    deleted: Option<bool>,
 }
 
 #[derive(Deserialize)]
@@ -112,11 +117,32 @@ fn register_managed_session(
     provider_session_id: &str,
     execution_access: Option<&str>,
 ) -> Result<runtime::control::SessionRuntimeReference, String> {
+    register_managed_session_with_executor(
+        ledger,
+        provider,
+        workspace_ref,
+        project_id,
+        provider_session_id,
+        execution_access,
+        None,
+    )
+}
+
+fn register_managed_session_with_executor(
+    ledger: &crate::store::local_runs::LocalRunLedger,
+    provider: &str,
+    workspace_ref: &str,
+    project_id: Option<String>,
+    provider_session_id: &str,
+    execution_access: Option<&str>,
+    executor: Option<&crate::store::local_runs::session_executor::SessionExecutorBinding>,
+) -> Result<runtime::control::SessionRuntimeReference, String> {
     use crate::session_history::SessionSource;
     let source = match provider {
         crate::runtime::PROVIDER_BUILTIN => Some(SessionSource::Dsh),
         crate::runtime::PROVIDER_CODEX => Some(SessionSource::Codex),
         runtime::claude::PROVIDER => Some(SessionSource::ClaudeCode),
+        crate::runtime::acp::managed::OPENCODE_PROVIDER => Some(SessionSource::OpenCode),
         runtime::deepseek_harness::PROVIDER => None,
         _ => return Err("SESSION_RUNTIME_PROVIDER_UNSUPPORTED".into()),
     };
@@ -131,7 +157,7 @@ fn register_managed_session(
         .transpose()?;
     reference.validate()?;
     ledger
-        .register_session_binding_with_access(&reference, execution_access)
+        .register_session_binding_with_executor(&reference, execution_access, executor)
         .map_err(|error| error.to_string())
 }
 
@@ -181,13 +207,8 @@ fn invoke_managed(operation: &str, input: &Value) -> Result<Value, Box<dyn std::
             if !provider::supported(runtime_provider) {
                 return Err("SESSION_RUNTIME_PROVIDER_UNSUPPORTED".into());
             }
-            let execution_access = if runtime_provider == crate::runtime::PROVIDER_CODEX {
-                runtime::codex::creation_access(request.execution_access.as_deref())?
-            } else if request.execution_access.is_some() {
-                return Err("SESSION_RUNTIME_PROVIDER_UNSUPPORTED".into());
-            } else {
-                None
-            };
+            let execution_access =
+                provider::creation_access(runtime_provider, request.execution_access.as_deref())?;
             let raw_workspace = request.workspace_root.trim();
             let path = Path::new(raw_workspace);
             if raw_workspace.is_empty()
@@ -218,13 +239,14 @@ fn invoke_managed(operation: &str, input: &Value) -> Result<Value, Box<dyn std::
                     return Err("SESSION_PROJECT_WORKSPACE_MISMATCH".into());
                 }
             }
-            let response = requests::create(
+            let response = requests::create_for_instance(
                 &managed_ledger().map_err(std::io::Error::other)?,
                 &workspace_ref,
                 project_id,
                 request.request_id.as_deref(),
                 runtime_provider,
                 execution_access.as_deref(),
+                request.runtime_instance_id.as_deref(),
             )
             .map_err(std::io::Error::other)?;
             Ok(response)
@@ -254,11 +276,11 @@ fn invoke_managed(operation: &str, input: &Value) -> Result<Value, Box<dyn std::
             if !request.session_id.starts_with("managed:") {
                 return Err("SESSION_MANAGED_ID_REQUIRED".into());
             }
-            let reference = managed_ledger()
-                .map_err(std::io::Error::other)?
+            let ledger = managed_ledger().map_err(std::io::Error::other)?;
+            let reference = ledger
                 .get_public_session_binding(&request.session_id)?
                 .ok_or_else(|| std::io::Error::other("SESSION_NOT_FOUND"))?;
-            let ledger = managed_ledger().map_err(std::io::Error::other)?;
+            let deleted = ledger.session_is_deleted(&reference.session_id)?;
             let pending_input = pending_input::read(&reference);
             let subscription = ledger.session_stream_state(&reference.session_id)?;
             let turn_state = ledger.session_turn_state(&reference.session_id)?;
@@ -267,17 +289,31 @@ fn invoke_managed(operation: &str, input: &Value) -> Result<Value, Box<dyn std::
                 crate::runtime::PROVIDER_CODEX
                     | runtime::claude::PROVIDER
                     | runtime::deepseek_harness::PROVIDER
+                    | crate::runtime::acp::managed::OPENCODE_PROVIDER
             ) && reference.workspace_ref.as_deref().is_some_and(|workspace| {
-                runtime::controller::is_available(&reference.runtime_provider, workspace)
+                if let Some(backend) =
+                    crate::runtime::acp::managed::Backend::for_provider(&reference.runtime_provider)
+                {
+                    runtime::deepseek_harness::owner_available(
+                        backend,
+                        workspace,
+                        &reference.session_id,
+                    )
+                } else {
+                    runtime::controller::is_available(&reference.runtime_provider, workspace)
+                }
             });
             let access = match reference.runtime_provider.as_str() {
                 crate::runtime::PROVIDER_CODEX => ledger
                     .session_execution_access(&reference.session_id)?
                     .unwrap_or_else(|| "text_suggestions".into()),
-                runtime::claude::PROVIDER => runtime::claude::EXECUTION_ACCESS.into(),
-                runtime::deepseek_harness::PROVIDER => {
-                    runtime::deepseek_harness::EXECUTION_ACCESS.into()
-                }
+                runtime::claude::PROVIDER => ledger
+                    .session_execution_access(&reference.session_id)?
+                    .unwrap_or_else(|| runtime::claude::EXECUTION_ACCESS.into()),
+                runtime::deepseek_harness::PROVIDER
+                | crate::runtime::acp::managed::OPENCODE_PROVIDER => ledger
+                    .session_execution_access(&reference.session_id)?
+                    .unwrap_or_else(|| runtime::deepseek_harness::EXECUTION_ACCESS.into()),
                 crate::runtime::PROVIDER_BUILTIN => "read_only_history".into(),
                 _ => "native_runtime".into(),
             };
@@ -288,8 +324,9 @@ fn invoke_managed(operation: &str, input: &Value) -> Result<Value, Box<dyn std::
                     .workspace_ref
                     .as_deref()
                     .is_some_and(runtime::codex::supports_steer);
+            let executor = settings::executor_record(&ledger, &reference.session_id);
             Ok(
-                json!({"session": reference,"subscription":subscription,"turn_state":turn_state,"pending_input":pending_input,"runtime_capabilities":{"supports_turn_interrupt":turn_interrupt,"supports_turn_steer":supports_turn_steer,"supports_message_queue":false,"supports_image_context":supports_image_context,"execution_access":access}}),
+                json!({"session": reference,"executor":executor,"deleted":deleted,"subscription":subscription,"turn_state":turn_state,"pending_input":pending_input,"runtime_capabilities":{"supports_turn_interrupt":turn_interrupt,"supports_turn_steer":supports_turn_steer,"supports_message_queue":false,"supports_image_context":supports_image_context,"execution_access":access}}),
             )
         }
         "managed_list" => {
@@ -344,6 +381,7 @@ fn invoke_managed(operation: &str, input: &Value) -> Result<Value, Box<dyn std::
                     workspace.as_deref(),
                     request.query.as_deref(),
                     request.archived,
+                    request.deleted,
                 )
         }
         "managed_update" => {
@@ -355,6 +393,7 @@ fn invoke_managed(operation: &str, input: &Value) -> Result<Value, Box<dyn std::
                     request.title.as_deref(),
                     request.pinned,
                     request.archived,
+                    request.deleted,
                 )
         }
         "managed_steer" => {

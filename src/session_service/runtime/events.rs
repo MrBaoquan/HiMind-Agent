@@ -26,6 +26,61 @@ impl SessionRuntimeEvent {
         if self == incoming {
             return true;
         }
+        if self.runtime_provider == crate::runtime::PROVIDER_CODEX
+            && self.event_type == "turn.started"
+        {
+            // Native history has no launch observation. Compare its exact source
+            // projection without inventing provenance or rewriting stored bytes.
+            let without_launch = |plain: &Self, observed: &Self| {
+                if plain.payload.get("executor_binding").is_some()
+                    || plain.payload.get("executor_launch").is_some()
+                {
+                    return false;
+                }
+                let Some(binding) = observed.payload.get("executor_binding") else {
+                    return false;
+                };
+                let Ok(binding) = serde_json::from_value::<
+                    crate::store::local_runs::session_executor::SessionExecutorBinding,
+                >(binding.clone()) else {
+                    return false;
+                };
+                use crate::store::local_runs::session_executor::{ExecutionType, VersionSource};
+                if binding.validate(crate::runtime::PROVIDER_CODEX).is_err()
+                    || binding.instance.execution_type != ExecutionType::AppServer
+                    || binding.version.source != Some(VersionSource::CliVersion)
+                    || binding.version.reported_name.is_none()
+                    || binding.version.reported_version.is_none()
+                {
+                    return false;
+                }
+                let Some(launch) = observed
+                    .payload
+                    .get("executor_launch")
+                    .and_then(Value::as_object)
+                else {
+                    return false;
+                };
+                if launch.len() != 2
+                    || !launch
+                        .get("pid")
+                        .and_then(Value::as_u64)
+                        .is_some_and(|pid| pid > 0 && pid <= u32::MAX as u64)
+                    || !launch
+                        .get("observed_at")
+                        .and_then(Value::as_str)
+                        .is_some_and(|at| chrono::DateTime::parse_from_rfc3339(at).is_ok())
+                {
+                    return false;
+                }
+                let mut source = observed.clone();
+                let payload = source.payload.as_object_mut().unwrap();
+                payload.remove("executor_binding");
+                payload.remove("executor_launch");
+                *plain == source
+            };
+            return without_launch(self, incoming) || without_launch(incoming, self);
+        }
         if !matches!(self.event_type.as_str(), "tool.started" | "tool.completed") {
             return false;
         }

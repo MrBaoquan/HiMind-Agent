@@ -1,4 +1,9 @@
-//! Managed conversations backed by the separately installed DeepSeek Harness ACP profile.
+//! Shared managed ACP owner. Harness keeps its existing public entrypoints;
+//! backend launch, handshake, empty-session and model differences are explicit.
+pub(in crate::session_service) use super::deepseek_harness_personal::{
+    create_personal_chat_native, PersonalChatRuntime,
+};
+
 use super::{
     control::SessionRuntimeReference,
     controller,
@@ -6,12 +11,11 @@ use super::{
     preview,
 };
 use crate::{
-    channels::contracts::require_identifier,
     runtime::{
-        acp::{deepseek_chat_only, deepseek_harness::Installation},
+        acp::managed::{binding::Launch, Backend, ExecutionAccess, Installation},
         owned_tree::OwnedTree,
     },
-    store::local_runs::{channel_session_profiles::PersonalChatExecutionProfile, LocalRunLedger},
+    store::local_runs::{session_executor::SessionExecutorBinding, LocalRunLedger},
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -20,11 +24,11 @@ use std::{
     collections::HashMap,
     io::{BufRead, BufReader, Read, Write},
     net::TcpListener,
-    path::{Path, PathBuf},
+    path::Path,
     process::{Child, ChildStdin, Stdio},
     sync::{
         atomic::{AtomicBool, AtomicUsize, Ordering},
-        mpsc, Arc, Mutex, MutexGuard, OnceLock, TryLockError, Weak,
+        mpsc, Arc, Mutex, MutexGuard, TryLockError,
     },
     thread,
     time::{Duration, Instant},
@@ -32,6 +36,43 @@ use std::{
 
 pub(crate) use crate::runtime::acp::deepseek_harness::PROVIDER;
 pub(crate) const EXECUTION_ACCESS: &str = "read_only";
+
+#[cfg(test)]
+mod executor_binding_tests;
+#[cfg(test)]
+mod instance_tests;
+
+pub(crate) fn creation_access(value: Option<&str>) -> Result<Option<String>, String> {
+    creation_access_for(Backend::Harness, value)
+}
+
+pub(crate) fn creation_access_for(
+    backend: Backend,
+    value: Option<&str>,
+) -> Result<Option<String>, String> {
+    // Missing access is the old immutable read-only contract. Preserve its
+    // absent durable-intent field so retries of pre-upgrade requests match.
+    value
+        .map(|value| {
+            backend
+                .access(Some(value))
+                .map(|access| access.as_str().into())
+        })
+        .transpose()
+}
+
+fn native_write_lease(
+    workspace: &Path,
+    turn: &str,
+    access: ExecutionAccess,
+) -> Result<Option<crate::workspace_lease::RuntimeLeaseGuard>, String> {
+    access
+        .writable()
+        .then(|| crate::workspace_lease::RuntimeLeaseGuard::acquire(workspace, turn, 900))
+        .transpose()
+        .map_err(|_| "DEEPSEEK_HARNESS_WORKSPACE_WRITE_BUSY".into())
+}
+
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(12);
 const PROMPT_TIMEOUT: Duration = Duration::from_secs(900);
 const CANCEL_TIMEOUT: Duration = Duration::from_secs(7);
@@ -55,19 +96,132 @@ pub(crate) struct Request {
     pub request_id: Option<String>,
     pub expected_turn_id: Option<String>,
     pub model_id: Option<String>,
+    pub execution_access: Option<String>,
+}
+
+impl Request {
+    fn validate_access(&self) -> Result<(), String> {
+        self.validate_access_for(Backend::Harness)
+    }
+
+    fn validate_access_for(&self, backend: Backend) -> Result<(), String> {
+        if self.operation == "create" {
+            backend.access(self.execution_access.as_deref())?;
+        } else if self.execution_access.is_some() {
+            return Err("SESSION_EXECUTION_ACCESS_IMMUTABLE".into());
+        }
+        Ok(())
+    }
 }
 
 pub(crate) fn call(workspace: &str, request: Request) -> Result<Value, String> {
+    call_for(Backend::Harness, workspace, request)
+}
+
+pub(crate) fn call_for(
+    backend: Backend,
+    workspace: &str,
+    request: Request,
+) -> Result<Value, String> {
+    call_for_instance(backend, workspace, request, None)
+}
+
+pub(crate) fn call_for_instance(
+    backend: Backend,
+    workspace: &str,
+    request: Request,
+    instance: Option<&str>,
+) -> Result<Value, String> {
+    call_inner(backend, workspace, request, instance).map_err(|error| backend.error(error))
+}
+
+fn controller_key(backend: Backend, instance: &str) -> String {
+    if instance == backend.provider() {
+        // Keep pre-upgrade owner discovery and its protected record unchanged.
+        backend.provider().into()
+    } else {
+        format!("{}@{instance}", backend.provider())
+    }
+}
+
+fn recorded_instance(
+    ledger: &LocalRunLedger,
+    backend: Backend,
+    workspace: &str,
+    session_id: &str,
+) -> Result<String, String> {
+    let reference = ledger
+        .get_session_binding(session_id)
+        .map_err(|_| "SESSION_EXECUTOR_BINDING_INVALID")?
+        .ok_or("DEEPSEEK_HARNESS_SESSION_NOT_FOUND")?;
+    if reference.runtime_provider != backend.provider()
+        || !reference
+            .workspace_ref
+            .as_deref()
+            .is_some_and(|scope| crate::workspace_registry::paths_equal(scope, workspace))
+    {
+        return Err("SESSION_WORKSPACE_MISMATCH".into());
+    }
+    let stored = ledger
+        .session_executor_binding(session_id)
+        .map_err(|_| "SESSION_EXECUTOR_BINDING_INVALID")?;
+    crate::runtime::acp::managed::selected_instance(
+        backend,
+        stored
+            .as_ref()
+            .map(|binding| binding.instance.instance_id.as_str()),
+    )
+}
+
+pub(crate) fn owner_available(backend: Backend, workspace: &str, session_id: &str) -> bool {
+    LocalRunLedger::open_default()
+        .ok()
+        .and_then(|ledger| recorded_instance(&ledger, backend, workspace, session_id).ok())
+        .is_some_and(|instance| {
+            controller::is_available(&controller_key(backend, &instance), workspace)
+        })
+}
+
+fn call_inner(
+    backend: Backend,
+    workspace: &str,
+    request: Request,
+    selected: Option<&str>,
+) -> Result<Value, String> {
+    request.validate_access_for(backend)?;
+    let mut instance = crate::runtime::acp::managed::selected_instance(backend, selected)?;
     let workspace = crate::workspace_registry::normalize_path(workspace)?;
     if !Path::new(&workspace).is_dir() {
         return Err("SESSION_WORKSPACE_INVALID".into());
     }
-    let owner = if request.operation == "interrupt" {
-        controller::existing(PROVIDER, &workspace).ok_or("DEEPSEEK_HARNESS_TURN_NOT_OWNED")?
+    if !matches!(request.operation.as_str(), "create" | "probe") {
+        if selected.is_some() {
+            return Err("SESSION_EXECUTOR_INSTANCE_IMMUTABLE".into());
+        }
+        let ledger =
+            LocalRunLedger::open_default().map_err(|_| "DEEPSEEK_HARNESS_LEDGER_UNAVAILABLE")?;
+        instance = recorded_instance(
+            &ledger,
+            backend,
+            &workspace,
+            request
+                .session_id
+                .as_deref()
+                .ok_or("DEEPSEEK_HARNESS_REQUEST_INVALID")?,
+        )?;
+    }
+    let route = controller_key(backend, &instance);
+    let owner = if matches!(request.operation.as_str(), "interrupt" | "settings") {
+        // Passive settings reads must not discover or publish a new owner.
+        controller::existing(&route, &workspace).ok_or(if request.operation == "interrupt" {
+            "DEEPSEEK_HARNESS_TURN_NOT_OWNED"
+        } else {
+            "SESSION_SETTINGS_OFFLINE"
+        })?
     } else {
         let scope = workspace.clone();
-        controller::resolve(PROVIDER, &workspace, move |listener, token, stop, ready| {
-            thread::spawn(move || serve(listener, token, scope, stop, ready));
+        controller::resolve(&route, &workspace, move |listener, token, stop, ready| {
+            thread::spawn(move || serve(backend, instance, listener, token, scope, stop, ready));
         })?
     };
     let timeout = controller_timeout(&request.operation);
@@ -78,10 +232,20 @@ pub(crate) fn call(workspace: &str, request: Request) -> Result<Value, String> {
 }
 
 pub(crate) fn read_preview(workspace: &str, managed_id: &str) -> Option<preview::Preview> {
+    read_preview_for(Backend::Harness, workspace, managed_id)
+}
+
+pub(crate) fn read_preview_for(
+    backend: Backend,
+    workspace: &str,
+    managed_id: &str,
+) -> Option<preview::Preview> {
     if let Some(snapshot) = preview::snapshot(managed_id) {
         return Some(snapshot);
     }
-    let value = controller::existing(PROVIDER, workspace)?
+    let ledger = LocalRunLedger::open_default().ok()?;
+    let instance = recorded_instance(&ledger, backend, workspace, managed_id).ok()?;
+    let value = controller::existing(&controller_key(backend, &instance), workspace)?
         .call_with_timeout(
             json!({"operation":"preview","session_id":managed_id}),
             Duration::from_millis(350),
@@ -91,7 +255,16 @@ pub(crate) fn read_preview(workspace: &str, managed_id: &str) -> Option<preview:
 }
 
 pub(crate) fn read_settings(workspace: &str, managed_id: &str) -> Result<Value, String> {
-    call(
+    read_settings_for(Backend::Harness, workspace, managed_id)
+}
+
+pub(crate) fn read_settings_for(
+    backend: Backend,
+    workspace: &str,
+    managed_id: &str,
+) -> Result<Value, String> {
+    call_for(
+        backend,
         workspace,
         Request {
             operation: "settings".into(),
@@ -100,40 +273,9 @@ pub(crate) fn read_settings(workspace: &str, managed_id: &str) -> Result<Value, 
             request_id: None,
             expected_turn_id: None,
             model_id: None,
+            execution_access: None,
         },
     )
-}
-
-pub(in crate::session_service) fn create_personal_chat_native(
-    workspace: &Path,
-    policy_version: u16,
-    policy_sha256: &str,
-    expected_provider: &crate::store::local_runs::channel_session_profiles::PersonalChatExecutionProviderPin,
-) -> Result<String, String> {
-    let installation = Installation::discover()?;
-    if installation.personal_chat_provider_pin()? != *expected_provider {
-        return Err("PERSONAL_CHAT_EXECUTION_PROVIDER_VERSION_DRIFT".into());
-    }
-    let mut process =
-        Process::connect_chat_only(&installation, workspace, policy_version, policy_sha256)?;
-    create_native(
-        &mut process,
-        &crate::extension_workspace::display_path(workspace),
-    )
-}
-
-fn create_native(process: &mut Process, cwd: &str) -> Result<String, String> {
-    let made = process.rpc(
-        "session/new",
-        json!({"cwd":cwd,"mcpServers":[]}),
-        CONNECT_TIMEOUT,
-    )?;
-    let native_id = made["sessionId"]
-        .as_str()
-        .and_then(native_item_id)
-        .ok_or("DEEPSEEK_HARNESS_SESSION_INVALID")?;
-    process.close_session(native_id)?;
-    Ok(native_id.to_owned())
 }
 
 type Reply = mpsc::Sender<Result<(), String>>;
@@ -144,186 +286,105 @@ struct ActiveTurn {
     cancel: Control,
 }
 
-enum OwnerScope {
-    Workspace {
-        installation: Installation,
-        workspace: String,
-    },
-    Personal {
-        installation_id: String,
-        local_principal_id: String,
-    },
-}
-
 struct Owner {
-    scope: OwnerScope,
+    installation: Installation,
+    workspace: String,
     ledger: LocalRunLedger,
     active: Mutex<HashMap<String, ActiveTurn>>,
-}
-
-#[derive(Clone, Hash, Eq, PartialEq)]
-struct PersonalOwnerKey {
-    ledger: PathBuf,
-    installation_id: String,
-    local_principal_id: String,
-}
-
-/// Native control for trusted local host code. The caller verifies channel
-/// admission or the desktop identity before resolving this owner.
-#[derive(Clone)]
-pub(in crate::session_service) struct PersonalChatRuntime(Arc<Owner>);
-
-impl PersonalChatRuntime {
-    pub(in crate::session_service) fn new(
-        ledger: LocalRunLedger,
-        installation_id: &str,
-        local_principal_id: &str,
-    ) -> Result<Self, String> {
-        require_identifier("INSTALLATION_ID", installation_id)?;
-        require_identifier("LOCAL_PRINCIPAL_ID", local_principal_id)?;
-        if !ledger.path().is_absolute() {
-            return Err("PERSONAL_CHAT_SCRATCH_ROOT_INVALID".into());
-        }
-        let ledger_root = ledger
-            .path()
-            .parent()
-            .and_then(|path| std::fs::canonicalize(path).ok())
-            .ok_or("PERSONAL_CHAT_SCRATCH_ROOT_INVALID")?;
-        let ledger_file = ledger
-            .path()
-            .file_name()
-            .ok_or("PERSONAL_CHAT_SCRATCH_ROOT_INVALID")?;
-        static OWNERS: OnceLock<Mutex<HashMap<PersonalOwnerKey, Weak<Owner>>>> = OnceLock::new();
-        let key = PersonalOwnerKey {
-            ledger: ledger_root.join(ledger_file),
-            installation_id: installation_id.into(),
-            local_principal_id: local_principal_id.into(),
-        };
-        let mut owners = OWNERS
-            .get_or_init(Mutex::default)
-            .lock()
-            .map_err(|_| "DEEPSEEK_HARNESS_OWNER_UNAVAILABLE")?;
-        owners.retain(|_, owner| owner.strong_count() > 0);
-        if let Some(owner) = owners.get(&key).and_then(Weak::upgrade) {
-            return Ok(Self(owner));
-        }
-        let owner = Arc::new(Owner {
-            scope: OwnerScope::Personal {
-                installation_id: installation_id.into(),
-                local_principal_id: local_principal_id.into(),
-            },
-            ledger,
-            active: Mutex::default(),
-        });
-        owners.insert(key, Arc::downgrade(&owner));
-        Ok(Self(owner))
-    }
-
-    pub(in crate::session_service) fn send(
-        &self,
-        session_id: &str,
-        content: &str,
-        provider_request_id: &str,
-    ) -> Result<Value, String> {
-        let session = self.0.personal_profile(session_id)?.binding;
-        let request = Request {
-            operation: "send".into(),
-            session_id: None,
-            content: Some(content.into()),
-            request_id: Some(provider_request_id.into()),
-            expected_turn_id: None,
-            model_id: None,
-        };
-        self.0.start(session, request)
-    }
-
-    pub(in crate::session_service) fn interrupt(
-        &self,
-        session_id: &str,
-        expected_turn_id: &str,
-    ) -> Result<Value, String> {
-        let session = self.0.personal_profile(session_id)?.binding;
-        self.0.interrupt(&session, expected_turn_id)
-    }
-
-    pub(in crate::session_service) fn reconcile(&self, session_id: &str) -> Result<Value, String> {
-        let session = self.0.personal_profile(session_id)?.binding;
-        self.0.reconcile(&session)
-    }
 }
 
 impl Owner {
     fn active_now(&self) -> Result<MutexGuard<'_, HashMap<String, ActiveTurn>>, String> {
         self.active.try_lock().map_err(|error| match error {
-            TryLockError::WouldBlock => "DEEPSEEK_HARNESS_REQUEST_BUSY".into(),
+            TryLockError::WouldBlock => "SESSION_BUSY".into(),
             TryLockError::Poisoned(_) => "DEEPSEEK_HARNESS_OWNER_UNAVAILABLE".into(),
         })
     }
 
-    fn workspace_binding(
-        &self,
-        session: Option<&str>,
-        workspace: &str,
-    ) -> Result<SessionRuntimeReference, String> {
+    fn binding(&self, session: Option<&str>) -> Result<SessionRuntimeReference, String> {
         let session = session.ok_or("DEEPSEEK_HARNESS_REQUEST_INVALID")?;
         let bound = self
             .ledger
-            .get_public_session_binding(session)
+            .get_session_binding(session)
             .map_err(|_| "DEEPSEEK_HARNESS_LEDGER_UNAVAILABLE")?
             .ok_or("DEEPSEEK_HARNESS_SESSION_NOT_FOUND")?;
-        if !bound.matches_owner(PROVIDER, workspace) {
+        if bound.runtime_provider != self.installation.backend().provider()
+            || !bound
+                .workspace_ref
+                .as_deref()
+                .and_then(|scope| crate::workspace_registry::normalize_path(scope).ok())
+                .is_some_and(|scope| {
+                    crate::workspace_registry::paths_equal(&self.workspace, &scope)
+                })
+        {
             return Err("SESSION_WORKSPACE_MISMATCH".into());
+        }
+        if self
+            .ledger
+            .session_executor_binding(session)
+            .map_err(|_| "SESSION_EXECUTOR_BINDING_INVALID")?
+            .is_some_and(|executor| {
+                executor.instance.instance_id != self.installation.instance_id()
+            })
+        {
+            return Err("SESSION_EXECUTOR_BINDING_CONFLICT".into());
         }
         Ok(bound)
     }
 
-    fn personal_profile(&self, session_id: &str) -> Result<PersonalChatExecutionProfile, String> {
-        let OwnerScope::Personal {
-            installation_id,
-            local_principal_id,
-        } = &self.scope
-        else {
-            return Err("PERSONAL_CHAT_OWNER_DENIED".into());
-        };
-        let profile = self
+    fn access(&self, session: &SessionRuntimeReference) -> Result<ExecutionAccess, String> {
+        let stored = self
             .ledger
-            .personal_chat_session_profile(session_id, installation_id, local_principal_id)
-            .map_err(|error| match error.to_string().as_str() {
-                "PERSONAL_CHAT_OWNER_DENIED" | "PERSONAL_CHAT_SESSION_ID_INVALID" => {
-                    "PERSONAL_CHAT_SESSION_UNAVAILABLE"
-                }
-                _ => "PERSONAL_CHAT_PROFILE_UNAVAILABLE",
-            })?
-            .ok_or_else(|| "PERSONAL_CHAT_SESSION_UNAVAILABLE".to_string())?;
-        crate::session_service::personal_chat::require_current_provider_pin(
-            profile.create_binding.execution_provider.as_ref(),
-        )?;
-        Ok(profile)
+            .session_execution_access(&session.session_id)
+            .map_err(|_| "DEEPSEEK_HARNESS_EXECUTION_ACCESS_INVALID")?;
+        self.installation.backend().access(stored.as_deref())
+    }
+
+    fn expected_executor(
+        &self,
+        session: &SessionRuntimeReference,
+    ) -> Result<SessionExecutorBinding, String> {
+        self.ledger
+            .session_executor_binding(&session.session_id)
+            .map_err(|_| "SESSION_EXECUTOR_BINDING_INVALID")?
+            .ok_or_else(|| "SESSION_EXECUTOR_UNBOUND".into())
     }
 
     fn dispatch(self: &Arc<Self>, payload: Value) -> Result<Value, String> {
-        let OwnerScope::Workspace {
-            installation,
-            workspace,
-        } = &self.scope
-        else {
-            return Err("DEEPSEEK_HARNESS_REQUEST_INVALID".into());
-        };
         let request: Request =
             serde_json::from_value(payload).map_err(|_| "DEEPSEEK_HARNESS_REQUEST_INVALID")?;
+        request.validate_access_for(self.installation.backend())?;
         match request.operation.as_str() {
             "probe" => {
-                let _process = Process::connect(installation, Path::new(workspace))?;
+                let _process = self.connect(ExecutionAccess::ReadOnly, None)?;
                 return Ok(json!({"available":true,"execution_access":EXECUTION_ACCESS}));
             }
             "create" => {
-                let mut process = Process::connect(installation, Path::new(workspace))?;
-                let native_id = create_native(&mut process, workspace)?;
-                return Ok(json!({"provider_session_id":native_id}));
+                let access = self
+                    .installation
+                    .backend()
+                    .access(request.execution_access.as_deref())?;
+                let mut process = self.connect(access, None)?;
+                let made = process.rpc(
+                    "session/new",
+                    json!({"cwd":self.workspace,"mcpServers":[]}),
+                    CONNECT_TIMEOUT,
+                )?;
+                let native_id = made["sessionId"]
+                    .as_str()
+                    .and_then(native_item_id)
+                    .ok_or("DEEPSEEK_HARNESS_SESSION_INVALID")?;
+                ensure_native_mode(&mut process, native_id, &made)?;
+                if self.installation.backend().close_after_create() {
+                    process.close_session(native_id)?;
+                }
+                return Ok(
+                    json!({"provider_session_id":native_id,"executor_binding":process.executor.as_ref().ok_or("SESSION_EXECUTOR_BINDING_INVALID")?}),
+                );
             }
             _ => {}
         }
-        let session = self.workspace_binding(request.session_id.as_deref(), workspace)?;
+        let session = self.binding(request.session_id.as_deref())?;
         let id = &session.session_id;
         match request.operation.as_str() {
             "preview" => Ok(json!(preview::snapshot(id))),
@@ -347,94 +408,72 @@ impl Owner {
                 // Leave ten seconds for process teardown and the controller
                 // response. All native RPCs consume one shared deadline.
                 let mut process = Process::connect_with_deadline(
-                    installation,
-                    Path::new(workspace),
+                    &self.installation,
+                    Path::new(&self.workspace),
                     Some(Instant::now() + MODEL_OPERATION_TIMEOUT),
+                    self.access(&session)?,
+                    None,
+                    Some(&self.expected_executor(&session)?),
                 )?;
-                inspect_model_settings(
+                let mut settings = inspect_model_settings(
                     &mut process,
                     &session.provider_session_id,
-                    workspace,
+                    &self.workspace,
                     requested,
+                )?;
+                settings["execution_access"] = json!(self.access(&session)?.as_str());
+                Ok(settings)
+            }
+            "reconcile" => {
+                let active = self.active_now()?;
+                let live = active.contains_key(id);
+                let recovered = if live {
+                    false
+                } else {
+                    let state = self.turn_state(id)?;
+                    self.close_unknown(&session, state["active_turn"].as_str().unwrap_or_default())?
+                };
+                Ok(
+                    json!({"live":live,"complete_at_snapshot":false,"recovered_unknown_turn":recovered}),
                 )
             }
-            "reconcile" => self.reconcile(&session),
             "interrupt" => {
                 let expected = request
                     .expected_turn_id
                     .as_deref()
                     .ok_or("SESSION_TURN_REQUIRED")?;
-                self.interrupt(&session, expected)
+                let (send, receive) = mpsc::channel();
+                {
+                    let active = self.active_now()?;
+                    let turn = active
+                        .get(id)
+                        .filter(|entry| entry.turn == expected)
+                        .ok_or("DEEPSEEK_HARNESS_TURN_NOT_OWNED")?;
+                    turn.cancel
+                        .try_send(send)
+                        .map_err(|_| "DEEPSEEK_HARNESS_STOP_UNAVAILABLE")?;
+                }
+                receive
+                    .recv_timeout(CANCEL_TIMEOUT + CONNECT_TIMEOUT + Duration::from_secs(1))
+                    .map_err(|_| "DEEPSEEK_HARNESS_STOP_UNCONFIRMED")??;
+                Ok(accepted(expected))
             }
             "send" => self.start(session, request),
             _ => Err("DEEPSEEK_HARNESS_REQUEST_INVALID".into()),
         }
     }
 
-    fn reconcile(&self, session: &SessionRuntimeReference) -> Result<Value, String> {
-        let active = self.active_now()?;
-        let live = active.contains_key(&session.session_id);
-        let recovered = if live {
-            false
-        } else {
-            let state = self.turn_state(&session.session_id)?;
-            self.close_unknown(session, state["active_turn"].as_str().unwrap_or_default())?
-        };
-        Ok(json!({"live":live,"complete_at_snapshot":false,"recovered_unknown_turn":recovered}))
-    }
-
-    fn interrupt(
+    fn connect(
         &self,
-        session: &SessionRuntimeReference,
-        expected: &str,
-    ) -> Result<Value, String> {
-        let (send, receive) = mpsc::channel();
-        {
-            let active = self.active_now()?;
-            let turn = active
-                .get(&session.session_id)
-                .filter(|entry| entry.turn == expected)
-                .ok_or("DEEPSEEK_HARNESS_TURN_NOT_OWNED")?;
-            turn.cancel
-                .try_send(send)
-                .map_err(|_| "DEEPSEEK_HARNESS_STOP_UNAVAILABLE")?;
-        }
-        receive
-            .recv_timeout(CANCEL_TIMEOUT + CONNECT_TIMEOUT + Duration::from_secs(1))
-            .map_err(|_| "DEEPSEEK_HARNESS_STOP_UNCONFIRMED")??;
-        Ok(accepted(expected))
-    }
-
-    fn connect_for_turn(
-        &self,
-        session: &SessionRuntimeReference,
-    ) -> Result<(Process, String), String> {
-        match &self.scope {
-            OwnerScope::Workspace {
-                installation,
-                workspace,
-            } => {
-                let process = Process::connect(installation, Path::new(workspace))?;
-                Ok((process, workspace.clone()))
-            }
-            OwnerScope::Personal { .. } => {
-                let profile = self.personal_profile(&session.session_id)?;
-                if &profile.binding != session {
-                    return Err("SESSION_BINDING_CHANGED".into());
-                }
-                let installation = Installation::discover()?;
-                let process = Process::connect_chat_only(
-                    &installation,
-                    &profile.runtime_cwd,
-                    profile.policy_version,
-                    &profile.policy_sha256,
-                )?;
-                Ok((
-                    process,
-                    crate::extension_workspace::display_path(&profile.runtime_cwd),
-                ))
-            }
-        }
+        access: ExecutionAccess,
+        native_lease: Option<&crate::workspace_lease::RuntimeLeaseGuard>,
+    ) -> Result<Process, String> {
+        Process::connect(
+            &self.installation,
+            Path::new(&self.workspace),
+            access,
+            native_lease,
+        )
     }
 
     fn start(
@@ -450,10 +489,14 @@ impl Owner {
             .request_id
             .filter(|id| native_item_id(id).is_some())
             .ok_or("DEEPSEEK_HARNESS_REQUEST_INVALID")?;
-        let turn = format!("deepseek-{:x}", Sha256::digest(request_id.as_bytes()));
+        let turn = format!(
+            "{}-{:x}",
+            self.installation.backend().namespace(),
+            Sha256::digest(request_id.as_bytes())
+        );
         let (cancel, control) = mpsc::sync_channel(1);
         let (delivered, receipt) = mpsc::channel();
-        {
+        let (access, native_lease) = {
             let mut active = self.active_now()?;
             if active.contains_key(&session.session_id) {
                 return Err("SESSION_BUSY".into());
@@ -467,6 +510,9 @@ impl Owner {
             {
                 return Err("DEEPSEEK_HARNESS_TURN_RECOVERY_REQUIRED".into());
             }
+            let access = self.access(&session)?;
+            self.expected_executor(&session)?;
+            let native_lease = native_write_lease(Path::new(&self.workspace), &turn, access)?;
             active.insert(
                 session.session_id.clone(),
                 ActiveTurn {
@@ -474,18 +520,24 @@ impl Owner {
                     cancel,
                 },
             );
-        }
+            (access, native_lease)
+        };
         let owner = self.clone();
         let queued = turn.clone();
         thread::spawn(move || {
-            if let Err(err) = owner.run(
+            let outcome = owner.run(
                 &session,
                 &queued,
                 &request_id,
                 &content,
                 control,
                 &delivered,
-            ) {
+                access,
+                native_lease.as_ref(),
+            );
+            // run's owned native tree drains before its workspace fence.
+            drop(native_lease);
+            if let Err(err) = outcome {
                 let _ = owner.close_unknown(&session, &queued);
                 let _ = delivered.send(Err(err));
             }
@@ -518,9 +570,13 @@ impl Owner {
             serde_json::to_vec(&(session.provider_session_id.as_str(), turn, kind, identity))
                 .map_err(|_| "DEEPSEEK_HARNESS_FRAME_INVALID")?;
         let event = SessionRuntimeEvent {
-            runtime_provider: PROVIDER.into(),
+            runtime_provider: self.installation.backend().provider().into(),
             provider_session_id: session.provider_session_id.clone(),
-            provider_event_id: format!("deepseek-{:x}", Sha256::digest(bytes)),
+            provider_event_id: format!(
+                "{}-{:x}",
+                self.installation.backend().namespace(),
+                Sha256::digest(bytes)
+            ),
             provider_sequence: None,
             turn_id: Some(turn.into()),
             event_type: kind.into(),
@@ -557,17 +613,35 @@ impl Owner {
         content: &str,
         controls: mpsc::Receiver<Reply>,
         delivered: &Reply,
+        access: ExecutionAccess,
+        native_lease: Option<&crate::workspace_lease::RuntimeLeaseGuard>,
     ) -> Result<(), String> {
         let native = &session.provider_session_id;
-        let (mut process, cwd) = self.connect_for_turn(session)?;
-        process.rpc(
+        let expected = self.expected_executor(session)?;
+        let mut process = Process::connect_with_deadline(
+            &self.installation,
+            Path::new(&self.workspace),
+            None,
+            access,
+            native_lease,
+            Some(&expected),
+        )?;
+        let resumed = process.rpc(
             "session/resume",
-            json!({"cwd":cwd,"sessionId":native,"mcpServers":[]}),
+            json!({"cwd":self.workspace,"sessionId":native,"mcpServers":[]}),
             CONNECT_TIMEOUT,
         )?;
+        ensure_native_mode(&mut process, native, &resumed)?;
         // Record the locally admitted request before offering it to the child.
         // Wire failure leaves an unknown outcome, never a retry of the prompt.
-        self.record(session, turn, "turn.started", turn, json!({}))?;
+        self.record(
+            session,
+            turn,
+            "turn.started",
+            turn,
+            json!({"execution_access":access.as_str(),"executor_binding":process.executor,
+                "executor_launch":{"pid":process.child.id(),"observed_at":process.executor.as_ref().map(|binding| &binding.observed_at)}}),
+        )?;
         self.record(
             session,
             turn,
@@ -578,6 +652,7 @@ impl Owner {
         self.ledger
             .set_session_stream_state(&session.session_id, "live")
             .map_err(|_| "DEEPSEEK_HARNESS_LEDGER_UNAVAILABLE")?;
+        process.permission_session = Some(native.clone());
         let prompt = process.request(
             "session/prompt",
             json!({"sessionId":native,"prompt":[{"type":"text","text":content}]}),
@@ -599,6 +674,7 @@ impl Owner {
                 if cancel.is_some() {
                     let _ = reply.send(Err("DEEPSEEK_HARNESS_STOP_UNAVAILABLE".into()));
                 } else {
+                    process.permission_session = None;
                     process.write(json!({
                         "jsonrpc":"2.0","method":"session/cancel","params":{"sessionId":native}
                     }))?;
@@ -608,7 +684,6 @@ impl Owner {
             let Some(row) = process.next(Duration::from_millis(75))? else {
                 continue;
             };
-            process.require_no_chat_only_tool_activity(&row)?;
             if row["id"].as_u64() == Some(prompt) && row.get("method").is_none() {
                 break turn_result(&row);
             }
@@ -633,18 +708,16 @@ impl Owner {
                 process.reject_request(&row)?;
             }
         };
+        process.permission_session = None;
         self.settle_message(session, turn, &mut message)?;
         process.close_session(native)?;
+        // A native terminal/cancel response is not process-tree exit evidence.
+        // Drain before publishing the terminal event or confirming the stop.
+        drop(process);
         self.ledger
             .set_session_stream_state(&session.session_id, "stopped")
             .map_err(|_| "DEEPSEEK_HARNESS_LEDGER_UNAVAILABLE")?;
-        self.record(
-            session,
-            turn,
-            status.0,
-            turn,
-            json!({"outcome":status.1,"origin":"native_prompt_response","request_id":request_id}),
-        )?;
+        self.record(session, turn, status.0, turn, json!({"outcome":status.1}))?;
         if let Some((reply, _)) = cancel {
             let _ = reply.send(if status.0 == "turn.canceled" {
                 Ok(())
@@ -765,7 +838,31 @@ fn model_option(config: &Value) -> Option<&Value> {
 }
 
 trait ModelConnection {
+    fn backend(&self) -> Backend {
+        Backend::Harness
+    }
     fn model_rpc(&mut self, method: &str, params: Value) -> Result<Value, String>;
+}
+
+fn ensure_native_mode(
+    process: &mut impl ModelConnection,
+    session_id: &str,
+    config: &Value,
+) -> Result<(), String> {
+    if process.backend() != Backend::OpenCode {
+        return Ok(());
+    }
+    if crate::runtime::acp::managed::opencode_build_mode(config)? {
+        return Ok(());
+    }
+    let changed = process.model_rpc(
+        "session/set_config_option",
+        json!({"sessionId":session_id,"configId":"mode","value":"build"}),
+    )?;
+    if !crate::runtime::acp::managed::opencode_build_mode(&changed).unwrap_or(false) {
+        return Err("OPENCODE_NATIVE_MODE_UNCONFIRMED".into());
+    }
+    Ok(())
 }
 
 fn inspect_model_settings(
@@ -774,12 +871,13 @@ fn inspect_model_settings(
     workspace: &str,
     requested: Option<&str>,
 ) -> Result<Value, String> {
+    let backend = process.backend();
     let mut setter_attempted = false;
     let result = (|| {
         let resume = json!({"sessionId":session_id,"cwd":workspace,"mcpServers":[]});
         let mut current = process.model_rpc("session/resume", resume.clone())?;
         if let Some(requested) = requested {
-            if !model_options(&current)
+            if !model_options(&current, backend)
                 .iter()
                 .any(|row| row["id"] == requested)
             {
@@ -808,7 +906,7 @@ fn inspect_model_settings(
             .and_then(native_item_id)
             .ok_or("DEEPSEEK_HARNESS_SESSION_INVALID")?;
         process.model_rpc("session/close", json!({"sessionId":default_id}))?;
-        Ok(model_settings(&current, &default))
+        Ok(model_settings_for(&current, &default, backend))
     })();
     if setter_attempted {
         result.map_err(|_: String| "SESSION_MODEL_CHANGE_UNCONFIRMED".into())
@@ -817,8 +915,8 @@ fn inspect_model_settings(
     }
 }
 
-fn model_options(config: &Value) -> Vec<Value> {
-    fn append(rows: &[Value], depth: usize, result: &mut Vec<Value>) {
+fn model_options(config: &Value, backend: Backend) -> Vec<Value> {
+    fn append(rows: &[Value], depth: usize, result: &mut Vec<Value>, backend: Backend) {
         if depth > 4 {
             return;
         }
@@ -827,7 +925,7 @@ fn model_options(config: &Value) -> Vec<Value> {
                 return;
             }
             if let Some(children) = row["options"].as_array() {
-                append(children, depth + 1, result);
+                append(children, depth + 1, result, backend);
                 continue;
             }
             let Some(id) = row["value"].as_str().filter(|id| {
@@ -844,32 +942,31 @@ fn model_options(config: &Value) -> Vec<Value> {
                 .map(|text| text.chars().take(160).collect::<String>())
                 .unwrap_or_else(|| "Model".into());
             let mut projected = json!({"id":id,"label":label});
-            if let Ok(route) = serde_json::from_str::<Vec<String>>(id) {
-                if route.len() == 2
-                    && route.iter().all(|part| {
-                        !part.is_empty() && part.len() <= 256 && !part.chars().any(char::is_control)
-                    })
-                {
-                    projected["provider"] = json!(route[0]);
-                    projected["model"] = json!(route[1]);
-                }
+            if let Some(route) = backend.model_parts(id) {
+                projected["provider"] = json!(route[0]);
+                projected["model"] = json!(route[1]);
             }
             result.push(projected);
         }
     }
     let mut result = Vec::new();
     if let Some(rows) = model_option(config).and_then(|row| row["options"].as_array()) {
-        append(rows, 0, &mut result);
+        append(rows, 0, &mut result, backend);
     }
     result
 }
 
+#[cfg(test)]
 fn model_settings(current_config: &Value, default_config: &Value) -> Value {
-    fn selection(config: &Value) -> Option<Value> {
+    model_settings_for(current_config, default_config, Backend::Harness)
+}
+
+fn model_settings_for(current_config: &Value, default_config: &Value, backend: Backend) -> Value {
+    fn selection(config: &Value, backend: Backend) -> Option<Value> {
         let entries = config["configOptions"].as_array()?;
         let model =
             entries.iter().find(|entry| entry["category"] == "model")?["currentValue"].as_str()?;
-        let route: Vec<String> = serde_json::from_str(model).ok()?;
+        let route = backend.model_parts(model)?;
         let identifier = |text: &str| {
             !text.is_empty()
                 && text.len() <= 256
@@ -887,11 +984,14 @@ fn model_settings(current_config: &Value, default_config: &Value) -> Value {
             .filter(|effort| identifier(effort));
         Some(json!({"provider":route[0],"model":route[1],"reasoning_effort":effort}))
     }
-    let available = model_options(current_config);
+    let available = model_options(current_config, backend);
     let current_id = model_option(current_config)
         .and_then(|row| row["currentValue"].as_str())
         .filter(|id| available.iter().any(|row| row["id"] == *id));
-    let (current, default) = (selection(current_config), selection(default_config));
+    let (current, default) = (
+        selection(current_config, backend),
+        selection(default_config, backend),
+    );
     let source = if current.is_some() {
         "native_configuration"
     } else {
@@ -915,91 +1015,64 @@ fn accepted(turn: &str) -> Value {
 }
 
 struct Process {
+    backend: Backend,
+    executor: Option<SessionExecutorBinding>,
+    access: ExecutionAccess,
+    permission_session: Option<String>,
     child: Child,
     tree: OwnedTree,
     input: Option<ChildStdin>,
     frames: mpsc::Receiver<Result<Value, ()>>,
     next_id: u64,
     deadline: Option<Instant>,
-    personal_launch: Option<deepseek_chat_only::LaunchDirectory>,
+    requires_drain: bool,
 }
 
 impl Process {
-    fn connect(installation: &Installation, workspace: &Path) -> Result<Self, String> {
-        Self::connect_with_deadline(installation, workspace, None)
+    fn connect(
+        installation: &Installation,
+        workspace: &Path,
+        access: ExecutionAccess,
+        native_lease: Option<&crate::workspace_lease::RuntimeLeaseGuard>,
+    ) -> Result<Self, String> {
+        Self::connect_with_deadline(installation, workspace, None, access, native_lease, None)
     }
 
     fn connect_with_deadline(
         installation: &Installation,
         workspace: &Path,
         deadline: Option<Instant>,
+        access: ExecutionAccess,
+        native_lease: Option<&crate::workspace_lease::RuntimeLeaseGuard>,
+        expected: Option<&SessionExecutorBinding>,
     ) -> Result<Self, String> {
         if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
             return Err("DEEPSEEK_HARNESS_RPC_TIMEOUT".into());
         }
-        let command = installation.acp_command(workspace)?;
-        Self::start(command, None, deadline)
-    }
-
-    fn connect_chat_only(
-        installation: &Installation,
-        workspace: &Path,
-        policy_version: u16,
-        policy_sha256: &str,
-    ) -> Result<Self, String> {
-        let launch =
-            deepseek_chat_only::prepare(installation, workspace, policy_version, policy_sha256)?;
-        let mut process = Self::start(
-            launch.command,
-            Some((launch.ready_line, launch.launch_directory)),
-            Some(Instant::now() + CONNECT_TIMEOUT),
-        )?;
-        // The attestation deadline covers startup. Resume and close use their
-        // own RPC timeouts even when the prompt took longer than startup.
-        process.deadline = None;
-        Ok(process)
-    }
-
-    fn start(
-        mut command: std::process::Command,
-        personal: Option<(String, deepseek_chat_only::LaunchDirectory)>,
-        deadline: Option<Instant>,
-    ) -> Result<Self, String> {
+        let current = installation.current()?;
+        let installation = &current;
+        let mut launch = Launch::prepare(installation, workspace, access)?;
+        let command = &mut launch.command;
+        if let Some(lease) = native_lease {
+            lease.configure_child(command);
+        }
         if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
             return Err("DEEPSEEK_HARNESS_RPC_TIMEOUT".into());
         }
         command
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(if personal.is_some() {
-                Stdio::piped()
-            } else {
-                Stdio::null()
-            });
-        let (mut child, tree) =
-            OwnedTree::spawn(&mut command).map_err(|_| "DEEPSEEK_HARNESS_RUNTIME_UNAVAILABLE")?;
-        let input = child
-            .stdin
-            .take()
-            .ok_or("DEEPSEEK_HARNESS_PIPE_UNAVAILABLE")?;
-        let stdout = child
-            .stdout
-            .take()
-            .ok_or("DEEPSEEK_HARNESS_PIPE_UNAVAILABLE")?;
-        let (personal_launch, readiness) = if let Some((expected, launch_directory)) = personal {
-            let stderr = child
-                .stderr
-                .take()
-                .ok_or("DEEPSEEK_HARNESS_PIPE_UNAVAILABLE")?;
-            let (ready, receive) = mpsc::sync_channel(1);
-            thread::spawn(move || {
-                deepseek_chat_only::watch_ready(BufReader::new(stderr), expected, || {
-                    let _ = ready.send(());
-                });
-            });
-            (Some(launch_directory), Some(receive))
-        } else {
-            (None, None)
+            .stderr(Stdio::null());
+        launch.verify_before_spawn(expected)?;
+        let (mut child, tree) = OwnedTree::spawn(&mut launch.command)
+            .map_err(|_| "DEEPSEEK_HARNESS_RUNTIME_UNAVAILABLE")?;
+        if let Err(error) = launch.validate_file() {
+            terminate_owned(&mut child, &tree, native_lease.is_some());
+            return Err(error);
+        }
+        let (Some(input), Some(stdout)) = (child.stdin.take(), child.stdout.take()) else {
+            terminate_owned(&mut child, &tree, native_lease.is_some());
+            return Err("DEEPSEEK_HARNESS_PIPE_UNAVAILABLE".into());
         };
         let (send, frames) = mpsc::sync_channel(32);
         thread::spawn(move || {
@@ -1026,13 +1099,17 @@ impl Process {
             }
         });
         let mut process = Self {
+            backend: installation.backend(),
+            executor: None,
+            access,
+            permission_session: None,
             child,
             tree,
             input: Some(input),
             frames,
             next_id: 0,
             deadline,
-            personal_launch,
+            requires_drain: native_lease.is_some(),
         };
         let reply = process.rpc(
             "initialize",
@@ -1042,21 +1119,11 @@ impl Process {
             }),
             CONNECT_TIMEOUT,
         )?;
-        if reply["protocolVersion"] != 1
-            || reply["agentInfo"]["name"] != "deepseek-harness-acp"
-            || !reply["agentCapabilities"]["sessionCapabilities"]["resume"].is_object()
-            || !reply["agentCapabilities"]["sessionCapabilities"]["close"].is_object()
-        {
+        if !process.backend.handshake_matches(&reply) {
             return Err("DEEPSEEK_HARNESS_ACP_UNSUPPORTED".into());
         }
-        if let Some(readiness) = readiness {
-            let remaining = deadline
-                .map(|deadline| deadline.saturating_duration_since(Instant::now()))
-                .unwrap_or(CONNECT_TIMEOUT);
-            readiness
-                .recv_timeout(remaining)
-                .map_err(|_| "DEEPSEEK_CHAT_ONLY_POLICY_NOT_READY")?;
-        }
+        launch.initialized(&reply, expected)?;
+        process.executor = Some(launch.binding);
         Ok(process)
     }
 
@@ -1108,7 +1175,6 @@ impl Process {
             let Some(row) = self.next(remaining)? else {
                 break;
             };
-            self.require_no_chat_only_tool_activity(&row)?;
             if row["id"].as_u64() == Some(id) && row.get("method").is_none() {
                 return row
                     .get("result")
@@ -1121,28 +1187,18 @@ impl Process {
         Err("DEEPSEEK_HARNESS_RPC_TIMEOUT".into())
     }
 
-    fn require_no_chat_only_tool_activity(&mut self, row: &Value) -> Result<(), String> {
-        if self.personal_launch.is_some()
-            && (row["method"] == "session/request_permission"
-                || (row["method"] == "session/update"
-                    && matches!(
-                        row["params"]["update"]["sessionUpdate"].as_str(),
-                        Some("tool_call" | "tool_call_update")
-                    )))
-        {
-            self.reject_request(row)?;
-            return Err("DEEPSEEK_CHAT_ONLY_TOOL_ACTIVITY_UNEXPECTED".into());
-        }
-        Ok(())
-    }
-
     fn reject_request(&mut self, row: &Value) -> Result<(), String> {
         let (Some(id), Some(method)) = (row.get("id"), row["method"].as_str()) else {
             return Ok(());
         };
         if method == "session/request_permission" {
+            let outcome = self.backend.permission_outcome(
+                self.access,
+                self.permission_session.as_deref(),
+                &row["params"],
+            );
             return self.write(json!({
-                "jsonrpc":"2.0","id":id,"result":{"outcome":{"outcome":"cancelled"}}
+                "jsonrpc":"2.0","id":id,"result":{"outcome":outcome}
             }));
         }
         self.write(json!({"jsonrpc":"2.0","id":id,"error":{"code":-32601,"message":"Method not supported"}}))
@@ -1155,6 +1211,9 @@ impl Process {
 }
 
 impl ModelConnection for Process {
+    fn backend(&self) -> Backend {
+        self.backend
+    }
     fn model_rpc(&mut self, method: &str, params: Value) -> Result<Value, String> {
         self.rpc(method, params, CONNECT_TIMEOUT)
     }
@@ -1167,14 +1226,29 @@ impl Drop for Process {
         while Instant::now() < deadline && matches!(self.child.try_wait(), Ok(None)) {
             thread::sleep(Duration::from_millis(25));
         }
-        if self.tree.terminate(&mut self.child).is_err() {
-            let _ = self.child.kill();
-            let _ = self.child.wait();
+        terminate_owned(&mut self.child, &self.tree, self.requires_drain);
+    }
+}
+
+fn terminate_owned(child: &mut Child, tree: &OwnedTree, requires_drain: bool) {
+    if tree.terminate(child).is_err() {
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+    if requires_drain {
+        // Keep this worker and its borrowed runtime fence until the owned job
+        // proves empty. An unavailable query cannot authorize another writer;
+        // controller timeouts remain unconfirmed, never a replay or success.
+        while !matches!(tree.has_active_processes(), Ok(false)) {
+            let _ = tree.terminate(child);
+            thread::sleep(Duration::from_millis(25));
         }
     }
 }
 
 fn serve(
+    backend: Backend,
+    instance: String,
     listener: TcpListener,
     token: String,
     workspace: String,
@@ -1183,10 +1257,8 @@ fn serve(
 ) {
     let owner = (|| -> Result<_, String> {
         Ok(Arc::new(Owner {
-            scope: OwnerScope::Workspace {
-                installation: Installation::discover()?,
-                workspace: workspace.clone(),
-            },
+            installation: Installation::discover_instance(backend, Some(&instance))?,
+            workspace: workspace.clone(),
             ledger: LocalRunLedger::open_default_best_effort()
                 .map_err(|_| "DEEPSEEK_HARNESS_LEDGER_UNAVAILABLE")?,
             active: Mutex::default(),
@@ -1224,170 +1296,168 @@ fn serve(
             Err(_) => break,
         }
     }
-    controller::unpublish(PROVIDER, &workspace, &token);
+    controller::unpublish(&controller_key(backend, &instance), &workspace, &token);
 }
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::store::local_runs::channel_session_profiles::PersonalChatCreateIntent;
-
-    const PERSONAL_SESSION: &str = "managed:d5a9ab57-b1fa-4fd3-adae-73df10ea4bb5";
-    const PERSONAL_INSTALLATION: &str = "test-installation";
-    const PERSONAL_PRINCIPAL: &str = "test-owner";
-
-    struct PersonalFixture(PathBuf);
-
-    impl PersonalFixture {
-        fn new() -> Self {
-            let fixture = Self(std::env::temp_dir().join(format!(
-                "himind-dsh-personal-runtime-{:032x}",
-                rand::random::<u128>()
-            )));
-            std::fs::create_dir(&fixture.0).unwrap();
-            let ledger = fixture.ledger();
-            let request = "personal-runtime-fixture";
-            let mut create_binding =
-                crate::store::local_runs::channel_session_profiles::test_personal_chat_binding();
-            create_binding.execution_provider =
-                Some(crate::runtime::acp::deepseek_harness::personal_chat_provider_pin().unwrap());
-            ledger
-                .reserve_personal_chat_session_create(
-                    request,
-                    &PersonalChatCreateIntent {
-                        managed_session_id: PERSONAL_SESSION.into(),
-                        installation_id: PERSONAL_INSTALLATION.into(),
-                        local_principal_id: PERSONAL_PRINCIPAL.into(),
-                        policy_version: deepseek_chat_only::POLICY_VERSION,
-                        policy_sha256: deepseek_chat_only::policy_hash(),
-                        create_binding,
-                    },
-                )
-                .unwrap();
-            ledger
-                .mark_personal_chat_native_created(
-                    request,
-                    PERSONAL_INSTALLATION,
-                    PERSONAL_PRINCIPAL,
-                    "fixture-native-session",
-                )
-                .unwrap();
-            ledger
-                .finish_personal_chat_session_create(
-                    request,
-                    PERSONAL_INSTALLATION,
-                    PERSONAL_PRINCIPAL,
-                )
-                .unwrap();
-            fixture
-        }
-
-        fn ledger(&self) -> LocalRunLedger {
-            LocalRunLedger::new(self.0.join("local-runs.sqlite3"))
-        }
-
-        fn runtime(&self, installation: &str, principal: &str) -> PersonalChatRuntime {
-            PersonalChatRuntime::new(self.ledger(), installation, principal).unwrap()
-        }
-    }
-
-    impl Drop for PersonalFixture {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
-        }
-    }
 
     #[test]
-    fn personal_runtime_shares_precise_cancellation_and_rejects_foreign_controls() {
-        let fixture = PersonalFixture::new();
-        let desktop = fixture.runtime(PERSONAL_INSTALLATION, PERSONAL_PRINCIPAL);
-        let channel = fixture.runtime(PERSONAL_INSTALLATION, PERSONAL_PRINCIPAL);
-        let (cancel, control) = mpsc::sync_channel::<Reply>(1);
-        desktop.0.active.lock().unwrap().insert(
-            PERSONAL_SESSION.into(),
-            ActiveTurn {
-                turn: "active-turn".into(),
-                cancel,
-            },
-        );
-        assert_eq!(channel.reconcile(PERSONAL_SESSION).unwrap()["live"], true);
-        assert_eq!(
-            channel.interrupt(PERSONAL_SESSION, "old-turn").unwrap_err(),
-            "DEEPSEEK_HARNESS_TURN_NOT_OWNED"
-        );
-        for foreign in [
-            fixture.runtime(PERSONAL_INSTALLATION, "another-principal"),
-            fixture.runtime("another-installation", PERSONAL_PRINCIPAL),
+    fn native_access_is_creation_only_and_per_turn_overrides_fail_before_discovery() {
+        assert_eq!(creation_access(None).unwrap(), None);
+        for mode in ["read_only", "workspace_write", "full_access"] {
+            assert_eq!(creation_access(Some(mode)).unwrap().as_deref(), Some(mode));
+            let create: Request =
+                serde_json::from_value(json!({"operation":"create","execution_access":mode}))
+                    .unwrap();
+            assert!(create.validate_access().is_ok());
+            for operation in [
+                "send",
+                "probe",
+                "interrupt",
+                "settings",
+                "set_model",
+                "reconcile",
+            ] {
+                let request: Request =
+                    serde_json::from_value(json!({"operation":operation,"execution_access":mode}))
+                        .unwrap();
+                assert_eq!(
+                    call("not-an-existing-workspace", request).unwrap_err(),
+                    "SESSION_EXECUTION_ACCESS_IMMUTABLE"
+                );
+            }
+        }
+        for invalid in [
+            "workspace_tools",
+            "selected_workspace_files",
+            "danger-full-access",
+            "",
         ] {
             assert_eq!(
-                foreign
-                    .send(PERSONAL_SESSION, "fixture", "provider-request")
-                    .unwrap_err(),
-                "PERSONAL_CHAT_SESSION_UNAVAILABLE"
-            );
-            assert_eq!(
-                foreign
-                    .interrupt(PERSONAL_SESSION, "active-turn")
-                    .unwrap_err(),
-                "PERSONAL_CHAT_SESSION_UNAVAILABLE"
+                creation_access(Some(invalid)).unwrap_err(),
+                "DEEPSEEK_HARNESS_EXECUTION_ACCESS_UNAVAILABLE"
             );
         }
-        assert!(matches!(control.try_recv(), Err(mpsc::TryRecvError::Empty)));
-        let native = thread::spawn(move || {
-            control
-                .recv_timeout(Duration::from_secs(3))
-                .unwrap()
-                .send(Ok(()))
-                .unwrap();
-        });
-        assert_eq!(
-            channel.interrupt(PERSONAL_SESSION, "active-turn").unwrap(),
-            accepted("active-turn")
-        );
-        native.join().unwrap();
     }
 
     #[test]
-    fn private_turn_reconcile_uses_persisted_binding_and_one_terminal_event() {
-        let fixture = PersonalFixture::new();
-        let before = fixture.runtime(PERSONAL_INSTALLATION, PERSONAL_PRINCIPAL);
-        let profile = before.0.personal_profile(PERSONAL_SESSION).unwrap();
-        assert!(profile.binding.workspace_ref.is_none());
-        before
-            .0
-            .record(
-                &profile.binding,
-                "lost-turn",
-                "turn.started",
-                "lost-turn",
-                json!({}),
-            )
-            .unwrap();
-        drop(before);
+    fn writable_turn_lease_conflicts_and_failed_connection_cannot_release_ownership() {
+        let _lock = crate::store::paths::test_env_lock();
+        let root =
+            std::env::temp_dir().join(format!("himind-dsh-write-fence-{}", rand::random::<u64>()));
+        std::fs::create_dir_all(&root).unwrap();
+        assert!(
+            native_write_lease(&root, "readonly", ExecutionAccess::ReadOnly)
+                .unwrap()
+                .is_none()
+        );
+        for access in [ExecutionAccess::WorkspaceWrite, ExecutionAccess::FullAccess] {
+            let lease = native_write_lease(&root, "native-turn", access)
+                .unwrap()
+                .unwrap();
+            assert!(native_write_lease(&root, "second-writer", access).is_err());
+            let mut command = std::process::Command::new("unused-test-command");
+            lease.configure_child(&mut command);
+            assert!(command
+                .get_envs()
+                .any(|(key, value)| key == "HIMIND_RUNTIME_WORKSPACE_LEASE"
+                    && value == Some(std::ffi::OsStr::new(lease.lease_id()))));
+            // Expired connection setup fails before installation/source access.
+            // The owner retains the fence until its own scoped guard drops.
+            let failed = Process::connect_with_deadline(
+                &Installation::fixture(),
+                &root,
+                Some(Instant::now()),
+                access,
+                Some(&lease),
+                None,
+            );
+            assert!(matches!(failed, Err(error) if error == "DEEPSEEK_HARNESS_RPC_TIMEOUT"));
+            assert!(native_write_lease(&root, "after-failed-connection", access).is_err());
+            drop(lease);
+            let replacement = native_write_lease(&root, "replacement", access)
+                .unwrap()
+                .unwrap();
+            drop(replacement);
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
 
-        let reopened = fixture.runtime(PERSONAL_INSTALLATION, PERSONAL_PRINCIPAL);
-        assert_eq!(
-            reopened
-                .0
-                .workspace_binding(Some(PERSONAL_SESSION), "fixture-workspace")
-                .unwrap_err(),
-            "DEEPSEEK_HARNESS_SESSION_NOT_FOUND"
-        );
-        assert_eq!(
-            reopened.reconcile(PERSONAL_SESSION).unwrap()["recovered_unknown_turn"],
-            true
-        );
-        assert_eq!(
-            reopened.reconcile(PERSONAL_SESSION).unwrap()["recovered_unknown_turn"],
-            false
-        );
-        let (events, more) = fixture
-            .ledger()
-            .list_session_events(PERSONAL_SESSION, 0, 10)
+    #[cfg(windows)]
+    #[test]
+    fn native_tree_drains_before_the_runtime_write_fence_can_be_released() {
+        use std::{cell::Cell, rc::Rc};
+        use windows_sys::Win32::{
+            Foundation::CloseHandle,
+            System::Threading::{OpenProcess, WaitForSingleObject},
+        };
+        let _lock = crate::store::paths::test_env_lock();
+        let root =
+            std::env::temp_dir().join(format!("himind-dsh-owned-fence-{}", rand::random::<u64>()));
+        std::fs::create_dir_all(&root).unwrap();
+        let lease = native_write_lease(&root, "owned-turn", ExecutionAccess::FullAccess)
+            .unwrap()
             .unwrap();
-        assert!(!more);
-        assert_eq!(events.len(), 2);
-        assert_eq!(events[1].event.event_type, "turn.failed");
-        assert_eq!(events[1].event.payload["native_outcome"], "unknown");
+        let mut command = std::process::Command::new(
+            std::env::var_os("ComSpec").unwrap_or_else(|| "cmd.exe".into()),
+        );
+        command
+            .args(["/d", "/c", "echo R160_READY& ping -n 30 127.0.0.1 >nul"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        lease.configure_child(&mut command);
+        let (mut child, tree) = OwnedTree::spawn(&mut command).unwrap();
+        let mut ready = String::new();
+        BufReader::new(child.stdout.take().unwrap())
+            .read_line(&mut ready)
+            .unwrap();
+        assert!(ready.contains("R160_READY"));
+        assert!(tree.has_active_processes().unwrap());
+        let observer = unsafe { OpenProcess(0x00100000, 0, child.id()) };
+        assert!(!observer.is_null());
+        let inspected = Rc::new(Cell::new(false));
+        let seen = inspected.clone();
+        let workspace = root.clone();
+        crate::runtime::owned_tree::BEFORE_TERMINATE.with(|hook| {
+            *hook.borrow_mut() = Some(Box::new(move || {
+                assert!(native_write_lease(
+                    &workspace,
+                    "during-drain",
+                    ExecutionAccess::FullAccess
+                )
+                .is_err());
+                seen.set(true);
+            }))
+        });
+        let input = child.stdin.take();
+        let (_send, frames) = mpsc::channel();
+        let process = Process {
+            backend: Backend::Harness,
+            executor: None,
+            access: ExecutionAccess::ReadOnly,
+            permission_session: None,
+            child,
+            tree,
+            input,
+            frames,
+            next_id: 0,
+            deadline: None,
+            requires_drain: true,
+        };
+        drop(process);
+        assert!(inspected.get());
+        assert_eq!(unsafe { WaitForSingleObject(observer, 0) }, 0);
+        unsafe {
+            CloseHandle(observer);
+        }
+        assert!(
+            native_write_lease(&root, "before-owner-return", ExecutionAccess::FullAccess).is_err()
+        );
+        drop(lease);
+        drop(native_write_lease(&root, "after-owner-return", ExecutionAccess::FullAccess).unwrap());
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     fn model_config(id: &str) -> Value {
@@ -1510,13 +1580,17 @@ mod tests {
         let input = child.stdin.take();
         let (_sender, frames) = mpsc::channel();
         let mut process = Process {
+            backend: Backend::Harness,
+            executor: None,
+            access: ExecutionAccess::ReadOnly,
+            permission_session: None,
             child,
             tree,
             input,
             frames,
             next_id: 0,
             deadline: Some(Instant::now()),
-            personal_launch: None,
+            requires_drain: false,
         };
         assert_eq!(
             process
@@ -1553,20 +1627,14 @@ mod tests {
         )
         .unwrap();
         let owner = Arc::new(Owner {
-            scope: OwnerScope::Workspace {
-                installation: Installation::fixture(),
-                workspace,
-            },
+            installation: Installation::fixture(),
+            workspace: workspace.clone(),
             ledger: LocalRunLedger::new(root.join("ledger.sqlite3")),
             active: Mutex::default(),
         });
-        let binding = SessionRuntimeReference::new_managed(
-            PROVIDER,
-            "native-busy",
-            Some(crate::extension_workspace::display_path(&root)),
-            None,
-        )
-        .unwrap();
+        let binding =
+            SessionRuntimeReference::new_managed(PROVIDER, "native-busy", Some(workspace), None)
+                .unwrap();
         owner.ledger.register_session_binding(&binding).unwrap();
         let gate = owner.active.lock().unwrap();
         let (send, receive) = mpsc::channel();
@@ -1582,7 +1650,7 @@ mod tests {
         let results = received.expect("request waited behind model operation");
         assert!(results
             .iter()
-            .all(|result| result.as_ref().unwrap_err() == "DEEPSEEK_HARNESS_REQUEST_BUSY"));
+            .all(|result| result.as_ref().unwrap_err() == "SESSION_BUSY"));
         assert!(owner.active.lock().unwrap().is_empty());
         drop(owner);
         std::fs::remove_dir_all(root).unwrap();
@@ -1640,32 +1708,42 @@ mod tests {
         let root =
             std::env::temp_dir().join(format!("himind-harness-ledger-{}", rand::random::<u64>()));
         std::fs::create_dir_all(&root).unwrap();
-        let workspace = crate::workspace_registry::normalize_path(
-            &crate::extension_workspace::display_path(&root),
-        )
-        .unwrap();
+        let stored_workspace = crate::extension_workspace::display_path(&root);
+        let workspace = crate::workspace_registry::normalize_path(&stored_workspace).unwrap();
         let owner = Owner {
-            scope: OwnerScope::Workspace {
-                installation: Installation::fixture(),
-                workspace: workspace.clone(),
-            },
+            installation: Installation::fixture(),
+            workspace: workspace.clone(),
             ledger: LocalRunLedger::new(root.join("ledger.sqlite3")),
             active: Mutex::default(),
         };
         let first = SessionRuntimeReference::new_managed(
             PROVIDER,
             "native-harness-a",
-            Some(workspace.clone()),
+            Some(stored_workspace),
             None,
         )
         .unwrap();
         let second = SessionRuntimeReference::new_managed(
             PROVIDER,
             "native-harness-b",
-            Some(workspace.clone()),
+            Some(workspace),
             None,
         )
         .unwrap();
+        let foreign = SessionRuntimeReference::new_managed(
+            PROVIDER,
+            "native-harness-foreign",
+            Some(crate::extension_workspace::display_path(
+                &root.join("other"),
+            )),
+            None,
+        )
+        .unwrap();
+        owner.ledger.register_session_binding(&foreign).unwrap();
+        assert_eq!(
+            owner.binding(Some(&foreign.session_id)),
+            Err("SESSION_WORKSPACE_MISMATCH".into())
+        );
         assert_ne!(first.session_id, first.provider_session_id);
         for session in [&first, &second] {
             owner.ledger.register_session_binding(session).unwrap();
@@ -1675,14 +1753,12 @@ mod tests {
         }
         assert_eq!(
             owner
-                .workspace_binding(Some(&first.session_id), &workspace)
+                .binding(Some(&first.session_id))
                 .unwrap()
                 .provider_session_id,
             "native-harness-a"
         );
-        assert!(owner
-            .workspace_binding(Some(&first.provider_session_id), &workspace)
-            .is_err());
+        assert!(owner.binding(Some(&first.provider_session_id)).is_err());
         assert!(owner.close_unknown(&first, "old").unwrap());
         assert!(!owner.close_unknown(&first, "old").unwrap());
         assert_eq!(
@@ -1732,6 +1808,166 @@ mod tests {
             &json!({"sessionUpdate":"agent_thought_chunk","content":{"type":"image"}})
         )
         .is_none());
+    }
+
+    #[test]
+    fn opencode_native_models_and_build_mode_keep_the_exact_native_ids() {
+        struct OpenCodeFixture(ModelFixture);
+        impl ModelConnection for OpenCodeFixture {
+            fn backend(&self) -> Backend {
+                Backend::OpenCode
+            }
+            fn model_rpc(&mut self, method: &str, params: Value) -> Result<Value, String> {
+                self.0.model_rpc(method, params)
+            }
+        }
+        let native = "himind/deepseek-xlcx/deepseek-v4.1-flash-1017";
+        let config = json!({"configOptions":[{"id":"model","category":"model","type":"select","currentValue":native,"options":[{"value":native,"name":"Native Model","private":"hidden"}]}]});
+        let mut fixture = OpenCodeFixture(ModelFixture {
+            replies: [
+                Ok(config.clone()),
+                Ok(json!({})),
+                Ok(json!({"sessionId":"default","configOptions":config["configOptions"]})),
+                Ok(json!({})),
+            ]
+            .into(),
+            methods: vec![],
+        });
+        let result =
+            inspect_model_settings(&mut fixture, "native-session", "workspace", None).unwrap();
+        assert_eq!(result["current_model_id"], native);
+        assert_eq!(result["current_model"]["provider"], "himind");
+        assert_eq!(
+            result["current_model"]["model"],
+            "deepseek-xlcx/deepseek-v4.1-flash-1017"
+        );
+        assert_eq!(result["available_models"][0]["id"], native);
+        assert!(!result.to_string().contains("hidden"));
+        assert_eq!(
+            fixture.0.methods,
+            vec![
+                "session/resume",
+                "session/close",
+                "session/new",
+                "session/close"
+            ]
+        );
+        let build = json!({"configOptions":[{"id":"mode","currentValue":"build","options":[{"value":"build"}]}]});
+        let plan = json!({"configOptions":[{"id":"mode","currentValue":"plan","options":[{"value":"build"}]}]});
+        fixture.0.replies.push_back(Ok(build.clone()));
+        ensure_native_mode(&mut fixture, "native-session", &plan).unwrap();
+        assert_eq!(
+            fixture.0.methods.last().unwrap(),
+            "session/set_config_option"
+        );
+        let calls = fixture.0.methods.len();
+        ensure_native_mode(&mut fixture, "native-session", &build).unwrap();
+        assert_eq!(fixture.0.methods.len(), calls);
+        assert_eq!(
+            ensure_native_mode(&mut fixture, "native-session", &Value::Null).unwrap_err(),
+            "OPENCODE_NATIVE_MODE_UNAVAILABLE"
+        );
+        assert_eq!(fixture.0.methods.len(), calls);
+    }
+
+    #[test]
+    fn opencode_rejects_unenforceable_or_per_turn_access_before_launch() {
+        let create: Request = serde_json::from_value(
+            json!({"operation":"create","execution_access":"workspace_write"}),
+        )
+        .unwrap();
+        assert_eq!(
+            call_for(Backend::OpenCode, "nonexistent-workspace", create).unwrap_err(),
+            "OPENCODE_WORKSPACE_SANDBOX_UNAVAILABLE"
+        );
+        for mode in ["read_only", "full_access"] {
+            let request: Request =
+                serde_json::from_value(json!({"operation":"create","execution_access":mode}))
+                    .unwrap();
+            assert!(request.validate_access_for(Backend::OpenCode).is_ok());
+            let request: Request =
+                serde_json::from_value(json!({"operation":"send","execution_access":mode}))
+                    .unwrap();
+            assert_eq!(
+                request.validate_access_for(Backend::OpenCode).unwrap_err(),
+                "SESSION_EXECUTION_ACCESS_IMMUTABLE"
+            );
+        }
+    }
+
+    #[test]
+    fn shared_owner_keeps_identical_native_ids_in_different_providers_separate() {
+        let root = std::env::temp_dir().join(format!(
+            "himind-acp-backend-scope-{}",
+            rand::random::<u64>()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let workspace = crate::workspace_registry::normalize_path(
+            &crate::extension_workspace::display_path(&root),
+        )
+        .unwrap();
+        let owner = Owner {
+            installation: Installation::opencode_fixture(),
+            workspace: workspace.clone(),
+            ledger: LocalRunLedger::new(root.join("ledger.sqlite3")),
+            active: Mutex::default(),
+        };
+        let own = SessionRuntimeReference::new_managed(
+            Backend::OpenCode.provider(),
+            "same-native",
+            Some(workspace.clone()),
+            None,
+        )
+        .unwrap();
+        let foreign =
+            SessionRuntimeReference::new_managed(PROVIDER, "same-native", Some(workspace), None)
+                .unwrap();
+        for reference in [&own, &foreign] {
+            owner.ledger.register_session_binding(reference).unwrap();
+        }
+        assert_eq!(
+            owner
+                .binding(Some(&own.session_id))
+                .unwrap()
+                .runtime_provider,
+            Backend::OpenCode.provider()
+        );
+        assert_eq!(
+            owner.binding(Some(&foreign.session_id)).unwrap_err(),
+            "SESSION_WORKSPACE_MISMATCH"
+        );
+        owner
+            .record(
+                &own,
+                "opencode-turn",
+                "turn.started",
+                "opencode-turn",
+                json!({}),
+            )
+            .unwrap();
+        assert_eq!(
+            owner.turn_state(&own.session_id).unwrap()["active_turn"],
+            "opencode-turn"
+        );
+        assert_eq!(
+            owner.turn_state(&foreign.session_id).unwrap()["active_turn"],
+            ""
+        );
+        assert!(owner.close_unknown(&own, "opencode-turn").unwrap());
+        assert!(!owner.close_unknown(&own, "opencode-turn").unwrap());
+        assert_eq!(
+            owner.turn_state(&foreign.session_id).unwrap()["active_turn"],
+            ""
+        );
+        assert!(owner
+            .ledger
+            .session_event_window(&foreign.session_id, 0, "after", 20)
+            .unwrap()["events"]
+            .as_array()
+            .unwrap()
+            .is_empty());
+        drop(owner);
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

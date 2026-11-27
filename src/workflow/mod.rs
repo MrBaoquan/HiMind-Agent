@@ -24,6 +24,8 @@ mod preflight;
 mod presets;
 mod runner;
 mod runtime;
+#[cfg(test)]
+pub(crate) use runtime::BEFORE_NATIVE_RESULT_ACCEPT;
 mod store;
 
 pub(crate) use activation::{
@@ -70,13 +72,19 @@ pub(crate) use presets::{
 };
 #[allow(unused_imports)]
 pub(crate) use runner::{
-    collect_step_evidence, verify_run, SharedStepExecutor, WorkflowArtifactOutput,
-    WorkflowArtifactVerification, WorkflowRunOutcome, WorkflowRunVerification, WorkflowRunner,
-    WorkflowStepExecution, WorkflowStepExecutor,
+    artifact_path, collect_step_evidence, verify_run, PrivateMissionAttempt, ReviewInvocation,
+    SharedStepExecutor, WorkflowArtifactOutput, WorkflowArtifactVerification,
+    WorkflowExecutorContext, WorkflowRunLeaseBusy, WorkflowRunOutcome, WorkflowRunVerification,
+    WorkflowRunner, WorkflowStepAttempt, WorkflowStepExecution, WorkflowStepExecutor,
 };
 pub(crate) use runtime::execute_readonly_codex;
 pub(crate) use runtime::execute_runtime_step;
-pub(crate) use runtime::execute_runtime_step_with_resources;
+pub(crate) use runtime::execute_runtime_step_with_mission_lease;
+#[cfg(windows)]
+pub(crate) use runtime::ConfirmedCodexImplementation;
+#[cfg(windows)]
+pub(crate) use runtime::ConfirmedCodexReview;
+pub(crate) use store::validate_package_integrity;
 pub(crate) use store::{package_digest, InstalledWorkflow, WorkflowStore};
 
 /// Remove a method from the reusable library only after preserving all exact
@@ -471,6 +479,74 @@ pub(crate) fn model_alias_matches_provider(provider: &str, alias: &str) -> Resul
     }
 }
 
+/// The ACP catalogue's service is descriptive identity, not a routing override.
+pub(crate) fn acp_catalog_service_id(provider: &str, raw_model: &str) -> String {
+    let service = if provider == "acp.opencode" {
+        raw_model
+            .split_once('/')
+            .map(|(service, _)| service)
+            .unwrap_or("default")
+    } else {
+        "default"
+    };
+    format!("{provider}:{service}")
+}
+
+pub(crate) fn acp_alias_catalog_service_id(
+    provider: &str,
+    model: &str,
+) -> Result<String, Box<dyn Error>> {
+    let raw_model = runtime::strip_acp_model_prefix(provider, Some(model))?
+        .ok_or("ACP catalogue service requires an explicit model")?;
+    Ok(acp_catalog_service_id(provider, raw_model))
+}
+
+/// Native Missions and immutable scheduler policies use the same strict model
+/// parser as the actual transport. This check grants no execution authority.
+pub(crate) fn validate_native_pinned_model(
+    provider: crate::mission::native_runtime::Provider,
+    model: &str,
+    service_id: &str,
+) -> Result<(), Box<dyn Error>> {
+    use crate::mission::native_runtime::Provider;
+    if model.is_empty() || model != model.trim() {
+        return Err(
+            "native Mission requires a pinned external model without a service override".into(),
+        );
+    }
+    model_alias_matches_provider(provider.id(), model)?;
+    let valid = match provider {
+        Provider::Codex => {
+            if !service_id.is_empty() {
+                return Err("native Mission does not accept a service override".into());
+            }
+            model.starts_with("cli:codex:")
+                && runtime::strip_cli_model_prefix(Some(model)).is_some()
+        }
+        Provider::Claude | Provider::OpenCode | Provider::Harness => {
+            if provider == Provider::Harness {
+                let raw = runtime::strip_acp_model_prefix(provider.id(), Some(model))?
+                    .ok_or("native Harness requires its explicit model route")?;
+                if crate::runtime::acp::managed::Backend::Harness
+                    .model_parts(raw)
+                    .is_none()
+                {
+                    return Err("native Harness requires a provider/model route pair".into());
+                }
+            }
+            let expected = acp_alias_catalog_service_id(provider.id(), model)?;
+            if !service_id.is_empty() && service_id != expected {
+                return Err("native Mission service does not match its pinned ACP model".into());
+            }
+            true
+        }
+    };
+    if !valid {
+        return Err("native Mission model is not pinned to its executor".into());
+    }
+    Ok(())
+}
+
 /// `cli:` 别名里的目标名与 provider 的稳定映射。
 fn cli_target_for_provider(provider: &str) -> &'static str {
     match provider.trim() {
@@ -751,6 +827,9 @@ pub(crate) struct WorkflowStep {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct WorkflowRuntimeStep {
+    /// Optional concrete configuration; omission retains historical routing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runtime_instance_id: Option<String>,
     pub provider: String,
     pub prompt: String,
     /// Explicit machine access under the current OS user. Independent of tool
@@ -1943,14 +2022,36 @@ pub(crate) fn validate_runtime_permission_mode(provider: &str, mode: &str) -> Re
     match mode {
         "" | "workspace_write" => Ok(()),
         "full_access" if provider == "auto" || supports_full_access(provider) => Ok(()),
-        "full_access" => Err(format!("provider {provider} cannot enforce permission_mode=full_access; select HiMind AI, Codex or an ACP executor")),
+        "full_access" => Err(format!("provider {provider} cannot enforce permission_mode=full_access; select Codex or an ACP executor")),
         _ => Err(format!("unsupported runtime permission_mode: {mode}")),
     }
 }
 
 pub(crate) fn supports_full_access(provider: &str) -> bool {
-    matches!(provider, "himind.builtin" | "personal.codex")
-        || crate::runtime::acp::is_provider(provider)
+    provider == "personal.codex" || crate::runtime::acp::is_provider(provider)
+}
+
+/// Validate selection without launching, authenticating or changing provider authority.
+pub(crate) fn validate_runtime_instance(
+    provider: &str,
+    instance: Option<&str>,
+) -> Result<(), String> {
+    let Some(instance) = instance else {
+        return Ok(());
+    };
+    if let Some(backend) = crate::runtime::acp::managed::Backend::for_provider(provider) {
+        crate::runtime::acp::managed::selected_instance(backend, Some(instance))?;
+        return Ok(());
+    }
+    if (provider == "personal.codex"
+        || provider == "personal.github-copilot"
+        || crate::runtime::acp::is_provider(provider))
+        && instance == provider
+    {
+        Ok(())
+    } else {
+        Err("WORKFLOW_EXECUTOR_INSTANCE_UNSUPPORTED".into())
+    }
 }
 
 fn validate_runtime_step(step: &WorkflowStep) -> Result<(), String> {
@@ -1959,6 +2060,7 @@ fn validate_runtime_step(step: &WorkflowStep) -> Result<(), String> {
         .as_ref()
         .ok_or_else(|| format!("workflow runtime step {} requires runtime", step.id))?;
     validate_runtime_permission_mode(&runtime.provider, &runtime.permission_mode)?;
+    validate_runtime_instance(&runtime.provider, runtime.runtime_instance_id.as_deref())?;
     if runtime.provider.trim() == ai_service::PROVIDER {
         ai_service::validate_step(step, runtime, runtime.tool_policy.trim())?;
     }
@@ -2213,6 +2315,7 @@ fn validate_delegate_step(step: &WorkflowStep, depth: usize) -> Result<(), Strin
             )
         })?;
         validate_runtime_permission_mode(&runtime.provider, &runtime.permission_mode)?;
+        validate_runtime_instance(&runtime.provider, runtime.runtime_instance_id.as_deref())?;
         if runtime.provider.trim().is_empty() {
             return Err(format!(
                 "workflow delegate branch {} runtime provider is required",
@@ -2417,6 +2520,20 @@ fn visit_step<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn full_access_capability_excludes_retired_builtin_and_retains_external_executors() {
+        assert!(!supports_full_access(crate::runtime::PROVIDER_BUILTIN));
+        let error =
+            validate_runtime_permission_mode(crate::runtime::PROVIDER_BUILTIN, "full_access")
+                .unwrap_err();
+        assert!(!error.contains("select HiMind AI"));
+        for provider in ["personal.codex", "acp.deepseek-harness", "acp.opencode"] {
+            assert!(supports_full_access(provider));
+            assert!(validate_runtime_permission_mode(provider, "full_access").is_ok());
+        }
+        assert!(validate_runtime_permission_mode("auto", "full_access").is_ok());
+    }
 
     #[test]
     fn workflow_view_accepts_theme_metadata_and_query_budget() {
@@ -2896,6 +3013,7 @@ mod tests {
             .supported_runtimes
             .push("personal.codex".to_string());
         step.runtime = Some(WorkflowRuntimeStep {
+            runtime_instance_id: None,
             permission_mode: String::new(),
             provider: "personal.codex".to_string(),
             prompt: "Implement the next change from the current feedback.".to_string(),
@@ -2935,6 +3053,7 @@ mod tests {
             .supported_runtimes
             .push("personal.codex".to_string());
         step.runtime = Some(WorkflowRuntimeStep {
+            runtime_instance_id: None,
             permission_mode: String::new(),
             provider: "personal.codex".to_string(),
             prompt: "Run one bounded iteration.".to_string(),
@@ -2951,6 +3070,63 @@ mod tests {
             .validate()
             .unwrap_err()
             .contains("timeout_seconds must not exceed 86400"));
+    }
+
+    #[test]
+    fn native_catalog_services_preserve_the_pinned_acp_route() {
+        use crate::mission::native_runtime::Provider;
+        for (provider, model, service) in [
+            (
+                Provider::Claude,
+                "acp:claude:fixture-model",
+                "acp.claude:default",
+            ),
+            (
+                Provider::Claude,
+                "acp:acp.claude:fixture-model",
+                "acp.claude:default",
+            ),
+            (
+                Provider::OpenCode,
+                "acp:opencode:vendor/model",
+                "acp.opencode:vendor",
+            ),
+            (
+                Provider::OpenCode,
+                "acp:opencode:vendor/deployment/model",
+                "acp.opencode:vendor",
+            ),
+            (
+                Provider::OpenCode,
+                "acp:opencode:standalone",
+                "acp.opencode:default",
+            ),
+        ] {
+            assert_eq!(
+                acp_alias_catalog_service_id(provider.id(), model).unwrap(),
+                service
+            );
+            validate_native_pinned_model(provider, model, service).unwrap();
+            validate_native_pinned_model(provider, model, "").unwrap();
+            for foreign in [
+                "foreign-service",
+                "acp.claude:other",
+                "acp.opencode:other",
+                " vendor ",
+            ] {
+                assert!(validate_native_pinned_model(provider, model, foreign).is_err());
+            }
+        }
+        assert!(
+            validate_native_pinned_model(Provider::Codex, "cli:codex:fixture-model", "codex")
+                .is_err()
+        );
+        assert!(validate_native_pinned_model(
+            Provider::Claude,
+            "acp:opencode:vendor/model",
+            "acp.claude:default"
+        )
+        .is_err());
     }
 
     /// 模型别名必须带命名空间：裸 id 无法决定走哪条路由，应当在契约阶段拒绝。
@@ -2989,6 +3165,7 @@ mod tests {
             .supported_runtimes
             .extend(["personal.codex".to_string(), "himind.builtin".to_string()]);
         step.runtime = Some(WorkflowRuntimeStep {
+            runtime_instance_id: None,
             permission_mode: String::new(),
             provider: "personal.codex".to_string(),
             prompt: "Do work.".to_string(),
@@ -3037,6 +3214,7 @@ mod tests {
         // 主模型与 provider 匹配，只有降级序列跨了命名空间：
         // provider 用内置，这样失败点唯一落在「降级序列与主模型不同源」上。
         step.runtime = Some(WorkflowRuntimeStep {
+            runtime_instance_id: None,
             permission_mode: String::new(),
             provider: "himind.builtin".to_string(),
             prompt: "Do work.".to_string(),
@@ -3755,6 +3933,52 @@ mod tests {
             &serde_json::json!({ "execution_overrides": { "IMPLEMENT": { "on_failure": "continue" } } }),
         )
         .is_err());
+    }
+
+    #[test]
+    fn public_runtime_instance_schema_and_rust_contract_accept_exact_selection() {
+        let schema: serde_json::Value = serde_json::from_str(include_str!(
+            "../../contracts/agent-core/v1/workflow-package.schema.json"
+        ))
+        .unwrap();
+        let validator = jsonschema::validator_for(&schema).unwrap();
+        let mut package: serde_json::Value = serde_json::from_str(include_str!(
+            "../../contracts/agent-core/v1/examples/workflow-package.legacy-v1.json"
+        ))
+        .unwrap();
+        package["supported_runtimes"] = serde_json::json!(["acp.opencode"]);
+        package["steps"][0] = serde_json::json!({"id":"INSTANCE","title":"Instance","kind":"runtime","execution_mode":"sync",
+            "runtime":{"provider":"acp.opencode","prompt":"Fixture","runtime_instance_id":"acp.selected"}});
+        validator.validate(&package).unwrap();
+        let parsed: WorkflowPackage = serde_json::from_value(package.clone()).unwrap();
+        parsed.validate().unwrap();
+        assert_eq!(
+            parsed.steps[0]
+                .runtime
+                .as_ref()
+                .unwrap()
+                .runtime_instance_id
+                .as_deref(),
+            Some("acp.selected")
+        );
+        for instance in [
+            serde_json::json!(42),
+            serde_json::json!(""),
+            serde_json::json!("x".repeat(129)),
+        ] {
+            let mut invalid = package.clone();
+            invalid["steps"][0]["runtime"]["runtime_instance_id"] = instance;
+            assert!(!validator.is_valid(&invalid));
+        }
+        let mut unknown = package.clone();
+        unknown["steps"][0]["runtime"]["future_instance_authority"] = serde_json::json!(true);
+        assert!(!validator.is_valid(&unknown));
+        package["steps"][0]["runtime"]["runtime_instance_id"] = serde_json::Value::Null;
+        validator.validate(&package).unwrap();
+        let parsed: WorkflowPackage = serde_json::from_value(package).unwrap();
+        assert!(serde_json::to_value(parsed).unwrap()["steps"][0]["runtime"]
+            .get("runtime_instance_id")
+            .is_none());
     }
 }
 

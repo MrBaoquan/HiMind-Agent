@@ -9,8 +9,6 @@ pub(crate) struct ManagedHistoryEntry {
 }
 
 impl LocalRunLedger {
-    /// Exact accepted-request recovery, independent of the bounded UI window.
-    /// Read all identities and the latest failed boundary in one SQLite snapshot.
     pub(crate) fn failed_request_message(
         &self,
         reference: &crate::session_service::runtime::control::SessionRuntimeReference,
@@ -99,6 +97,109 @@ impl LocalRunLedger {
             observed_at: observed_at.clone(),
             event,
         }))
+    }
+
+    /// Only existing host-admitted message observations are projected. Client
+    /// configuration, private runtime files and tool payloads are never queried.
+    pub(crate) fn session_event_at(
+        &self,
+        session_id: &str,
+        sequence: u64,
+    ) -> Result<Option<SessionRuntimeEvent>, Box<dyn Error>> {
+        let payload: Option<String> = self.connection()?.query_row(
+            "SELECT payload_json FROM managed_session_events WHERE session_id=?1 AND sequence=?2",
+            params![session_id, sequence],
+            |row| row.get(0),
+        ).optional()?;
+        payload
+            .map(|value| serde_json::from_str(&value).map_err(Into::into))
+            .transpose()
+    }
+
+    pub(crate) fn append_session_artifact_link(
+        &self,
+        session_id: &str,
+        source_sequence: u64,
+        event: &SessionRuntimeEvent,
+    ) -> Result<SessionEventRecord, Box<dyn Error>> {
+        if event.event_type != crate::session_service::workflow_artifacts::EVENT_TYPE
+            || !event
+                .provider_event_id
+                .starts_with(crate::session_service::workflow_artifacts::EVENT_ID_PREFIX)
+            || event.payload["message_sequence"].as_u64() != Some(source_sequence)
+        {
+            return Err("SESSION_EVENT_INVALID".into());
+        }
+        event.validate().map_err(std::io::Error::other)?;
+        let mut connection = self.connection()?;
+        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if session_catalog::session_is_deleted_in(&transaction, session_id)? {
+            return Err("SESSION_DELETED".into());
+        }
+        let source: Option<String> = transaction.query_row(
+            "SELECT payload_json FROM managed_session_events WHERE session_id=?1 AND sequence=?2",
+            params![session_id, source_sequence],
+            |row| row.get(0),
+        ).optional()?;
+        let source: SessionRuntimeEvent =
+            serde_json::from_str(&source.ok_or("SESSION_ARTIFACT_MESSAGE_REQUIRED")?)?;
+        if !matches!(
+            source.event_type.as_str(),
+            "message.user" | "message.assistant"
+        ) || source.turn_id.is_none()
+            || source.turn_id != event.turn_id
+            || source.runtime_provider != event.runtime_provider
+            || source.provider_session_id != event.provider_session_id
+        {
+            return Err("SESSION_ARTIFACT_MESSAGE_REQUIRED".into());
+        }
+        let existing: Option<String> = transaction.query_row(
+            "SELECT payload_json FROM managed_session_events WHERE session_id=?1 AND provider_event_id=?2",
+            params![session_id, event.provider_event_id],
+            |row| row.get(0),
+        ).optional()?;
+        let existing = existing
+            .map(|payload| serde_json::from_str::<SessionRuntimeEvent>(&payload))
+            .transpose()?;
+        if let Some(stored) = &existing {
+            // A run may update its display name or timestamp after the first link.
+            // Preserve the original receipt, and reject changes to the linked identity.
+            let artifact = "artifact";
+            if stored.event_type != event.event_type
+                || stored.runtime_provider != event.runtime_provider
+                || stored.provider_session_id != event.provider_session_id
+                || stored.turn_id != event.turn_id
+                || stored.payload["message_sequence"] != event.payload["message_sequence"]
+                || ["workflow_id", "run_id", "artifact_id", "sha256"]
+                    .into_iter()
+                    .any(|key| stored.payload[artifact][key] != event.payload[artifact][key])
+            {
+                return Err("SESSION_EVENT_ID_CONFLICT".into());
+            }
+        }
+        let result =
+            Self::append_session_event_in(&transaction, existing.as_ref().unwrap_or(event))?
+                .filter(|result| result.session_id == session_id)
+                .ok_or("SESSION_NOT_FOUND")?;
+        transaction.commit()?;
+        Ok(result)
+    }
+
+    pub(crate) fn recent_successful_workspace_runs(
+        &self,
+        workspace: &str,
+    ) -> Result<Vec<LocalRun>, Box<dyn Error>> {
+        let connection = self.connection()?;
+        let path = workspace.replace('\\', "/");
+        let collate = if cfg!(windows) { " COLLATE NOCASE" } else { "" };
+        let mut statement = connection.prepare(&format!(
+            "SELECT payload_json FROM local_runs WHERE status='succeeded'
+             AND rtrim(replace(workspace_ref,char(92),'/'),'/')=?1{collate}
+             ORDER BY updated_at DESC,run_id DESC LIMIT 50"
+        ))?;
+        let rows =
+            statement.query_map([path.trim_end_matches('/')], |row| row.get::<_, String>(0))?;
+        rows.map(|row| Ok(serde_json::from_str(&row?)?)).collect()
     }
 
     /// Only existing host-admitted message observations are projected. Client
@@ -270,6 +371,9 @@ impl LocalRunLedger {
         &self,
         event: &SessionRuntimeEvent,
     ) -> Result<Option<SessionEventRecord>, Box<dyn Error>> {
+        if event.event_type.starts_with("host.") || event.provider_event_id.starts_with("host:") {
+            return Err("SESSION_EVENT_INVALID".into());
+        }
         event.validate().map_err(std::io::Error::other)?;
         let mut connection = self.connection()?;
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -459,6 +563,53 @@ mod tests {
             runs, 0,
             "session observations must not create fabricated runs"
         );
+    }
+
+    #[test]
+    fn artifact_links_preserve_first_receipt_and_require_a_bound_message() {
+        let (ledger, reference, mut source) = fixture();
+        source.event_type = "message.assistant".into();
+        let message = ledger.append_session_event(&source).unwrap().unwrap();
+        let mut link = source.clone();
+        link.provider_event_id = "host:workflow-artifact:1".into();
+        link.event_type = crate::session_service::workflow_artifacts::EVENT_TYPE.into();
+        link.payload = json!({
+            "message_sequence": message.sequence,
+            "artifact": {
+                "workflow_id": "sample", "run_id": "run", "artifact_id": "report",
+                "sha256": "7".repeat(64), "name": "Report", "updated_at": "10",
+            }
+        });
+        assert!(ledger.append_session_event(&link).is_err());
+        assert!(ledger
+            .commit_session_checkpoint(&reference, None, 42, &json!({}), Some(&link))
+            .is_err());
+        assert!(ledger
+            .session_checkpoint(&reference.session_id)
+            .unwrap()
+            .is_none());
+
+        let first = ledger
+            .append_session_artifact_link(&reference.session_id, message.sequence, &link)
+            .unwrap();
+        link.payload["artifact"]["name"] = json!("Updated report");
+        link.payload["artifact"]["updated_at"] = json!("20");
+        assert_eq!(
+            ledger
+                .append_session_artifact_link(&reference.session_id, message.sequence, &link)
+                .unwrap(),
+            first
+        );
+        let other =
+            SessionRuntimeReference::new_managed("personal.codex", "other", None, None).unwrap();
+        ledger.register_session_binding(&other).unwrap();
+        assert!(ledger
+            .append_session_artifact_link(&other.session_id, message.sequence, &link)
+            .is_err());
+        link.payload["artifact"]["sha256"] = json!("8".repeat(64));
+        assert!(ledger
+            .append_session_artifact_link(&reference.session_id, message.sequence, &link)
+            .is_err());
     }
 
     #[test]

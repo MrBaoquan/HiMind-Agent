@@ -31,7 +31,7 @@ export function managedConversation(events: ManagedEvent[]) {
     if (['message.user', 'message.assistant'].includes(event.event_type)) {
       messages.push(record);
       entries.push(record);
-    } else if (event.event_type === 'tool.started' || event.event_type === 'tool.completed') {
+    } else if (['tool.started', 'tool.completed', 'host.workflow_artifact'].includes(event.event_type)) {
       entries.push(record);
     }
   }
@@ -75,18 +75,43 @@ export function pairManagedActivities(entries: ManagedEvent[]) {
 export function managedError(reason: unknown): { message: string; detail: string } {
   const detail = String(reason).replace(/^Error:\s*/, '');
   const hints: Array<[string, string]> = [
+    ['SESSION_STEER_UNAVAILABLE', '当前连接尚未提供轮次追加，请保留草稿。'],
+    ['SESSION_STEER_REJECTED', '当前轮次未接受追加，草稿已保留。'],
+    ['DEEPSEEK_HARNESS_REQUEST_BUSY', '执行器正在处理另一项请求，请稍后重试。'],
+    ['SESSION_WORKSPACE_MISMATCH', '会话目录不一致，请核对项目目录后重试。'],
     ['SESSION_TITLE_INVALID', '标题需在 120 字以内，不能包含换行或控制字符。'],
     ['SESSION_NOT_FOUND', '会话记录不存在，请重新读取对话列表。'],
-    ['SESSION_WORKSPACE_MISMATCH', '会话目录不一致，请核对项目目录后重试。'],
+    ['SESSION_DELETE_BUSY', '会话正在运行或等待处理。请在本轮结束后删除。'],
+    ['SESSION_DELETED', '此对话已删除。恢复后可继续发送消息。'],
     ['SESSION_BUSY', '上一轮还在运行，完成或停止后再发送。'],
+    ['OPENCODE_PROFILE_UNAVAILABLE', '所选 OpenCode 配置不可用，请到「AI 连接 → 运行环境」核对。'],
+    ['SESSION_EXECUTOR_INSTANCE_INVALID', '执行器配置标识无效，请刷新配置后重新选择。'],
+    ['SESSION_EXECUTOR_INSTANCE_UNSUPPORTED', '此执行器暂不支持所选配置实例，请重新选择。'],
+    ['SESSION_EXECUTOR_INSTANCE_IMMUTABLE', '已有对话的执行器实例不能切换，请按所需配置新建对话。'],
+    ['SESSION_EXECUTOR_BINDING_CONFLICT', '执行器配置或程序已变化，请核对原配置后重连，或新建对话。'],
+    ['OPENCODE_RUNTIME_UNAVAILABLE', '无法启动 OpenCode，请检查本机安装。'],
+    ['OPENCODE_NATIVE_EXECUTABLE_REQUIRED', 'OpenCode 需要原生可执行程序与 acp 启动参数，请检查执行器配置。'],
+    ['OPENCODE_PROFILE_INVALID', 'OpenCode 配置无法读取，请在原客户端核对配置。'],
+    ['OPENCODE_WORKSPACE_SANDBOX_UNAVAILABLE', 'OpenCode 未提供工作区写入沙箱，请新建只读或完全访问会话。'],
+    ['OPENCODE_EXECUTION_ACCESS_INVALID', 'OpenCode 会话权限记录无效，请刷新核对；已有会话不会自动提权。'],
+    ['OPENCODE_EXECUTION_ACCESS_UNAVAILABLE', 'OpenCode 不支持所选权限，请新建只读或完全访问会话。'],
+    ['OPENCODE_WORKSPACE_WRITE_BUSY', '有其他任务正在修改此工作区，消息未发送。请稍后再试。'],
+    ['OPENCODE_TURN_NOT_OWNED', '当前轮次已结束或连接已断开，请刷新会话。'],
+    ['OPENCODE_TURN_RECOVERY_REQUIRED', '上一轮结果待核对，请先重新连接。'],
+    ['OPENCODE_OWNER_BUSY', '上一轮还在运行，完成或停止后再发送。'],
+    ['OPENCODE_NATIVE_MODE_', '无法确认 OpenCode 原生执行模式，请在原客户端核对会话后重新连接。'],
     ['DEEPSEEK_HARNESS_RUNTIME_UNAVAILABLE', '无法启动 DeepSeek Harness，请检查官方客户端是否已安装。'],
-    ['DEEPSEEK_HARNESS_REQUEST_BUSY', '执行器正在处理另一项请求，请稍后重试。'],
     ['DEEPSEEK_HARNESS_TURN_NOT_OWNED', '当前轮次已结束或连接已断开，请刷新会话。'],
     ['DEEPSEEK_HARNESS_TURN_RECOVERY_REQUIRED', '上一轮结果待核对，请先重新连接。'],
     ['DEEPSEEK_HARNESS_OWNER_BUSY', '上一轮还在运行，完成或停止后再发送。'],
+    ['DEEPSEEK_HARNESS_EXECUTION_ACCESS_INVALID', 'Harness 会话权限记录无效，请刷新核对；已有会话不会自动提权。'],
+    ['DEEPSEEK_HARNESS_EXECUTION_ACCESS_UNAVAILABLE', 'Harness 不支持所选权限，请核对权限模式后新建对话。'],
+    ['DEEPSEEK_HARNESS_WORKSPACE_WRITE_BUSY', '有其他任务正在修改此工作区，消息未发送。请稍后再试。'],
     ['CODEX_AUTH_REQUIRED', 'Codex 尚未登录，请在原客户端登录后重试。'],
+    ['CODEX_WORKSPACE_WRITE_BUSY', '有其他任务正在修改此工作区，消息未发送。请稍后再试。'],
     ['CODEX_EXECUTION_ACCESS', '工具权限不可用，消息未发送。请检查本机沙箱。'],
     ['SESSION_EXECUTION_ACCESS_CONFLICT', '对话权限不一致，请核对原对话或新建。'],
+    ['SESSION_EXECUTION_ACCESS_IMMUTABLE', '已有对话不能切换工具权限，请按所需权限新建对话。'],
     ['CODEX_IMAGE_INVALID', '无法使用这张图片。请选择 PNG 或 JPEG 图片，并确认文件尺寸和分辨率符合限制。'],
     ['CODEX_IMAGE_OUTSIDE_WORKSPACE', '图片必须位于当前项目工作区内。'],
     ['CODEX_IMAGE_PLATFORM_UNAVAILABLE', '当前平台暂不支持安全的图片文件选择。'],
@@ -96,6 +121,9 @@ export function managedError(reason: unknown): { message: string; detail: string
     ['SESSION_RUNTIME_NOT_RUNNING', '会话执行器未运行，可重新连接后继续。'],
     ['CODEX_CONTROL', 'Codex 连接已中断，可重新连接后继续。'],
     ['CLAUDE_RUNTIME_UNAVAILABLE', '无法启动 Claude Code，请检查本机安装。'],
+    ['CLAUDE_EXECUTION_ACCESS_UNAVAILABLE', 'Claude Code 暂未提供工作区写入沙箱，请新建只读或完全访问会话。'],
+    ['CLAUDE_EXECUTION_ACCESS_INVALID', 'Claude Code 会话权限无效，请刷新核对；已有会话不会自动提权。'],
+    ['CLAUDE_FILE_GRANT_MODE_MISMATCH', '此会话使用原生工具权限，不能混用本轮指定文件授权。'],
     ['CLAUDE_TURN_NOT_OWNED', 'Claude Code 已结束或已失去当前轮次，请刷新会话状态。'],
     ['CLAUDE_TURN_RECOVERY_REQUIRED', 'Claude Code 上一轮结果待核对，请先重新连接。'],
     ['CLAUDE_FILE_SELECTION_EXPIRED', '本轮文件选择已过期，请重新选择。'],
@@ -106,8 +134,6 @@ export function managedError(reason: unknown): { message: string; detail: string
     ['CLAUDE_FILE_PLATFORM_UNAVAILABLE', '此系统尚不支持 Claude Code 文件授权。'],
     ['CLAUDE_FILE_TOOLS_UNAVAILABLE', '本轮文件工具未能打开，请重新选择后再试。'],
     ['CLAUDE_WORKSPACE_WRITE_BUSY', '有其他任务正在修改此工作区。可选择只读文件，或稍后再试。'],
-    ['SESSION_STEER_REJECTED', '当前轮次未接受追加，草稿已保留。'],
-    ['SESSION_STEER_UNAVAILABLE', '当前连接尚未提供轮次追加，请保留草稿。'],
     ['SESSION_TURN', '当前轮次已变化，请等待会话状态更新。'],
     ['OUTCOME_UNCERTAIN', '投递结果待核对，请先核对投递状态。'],
     ['PROJECT_WORKSPACE_MISMATCH', '目录归属已变化，请重新选择项目目录。'],

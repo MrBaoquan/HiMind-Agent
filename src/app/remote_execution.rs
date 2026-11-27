@@ -25,7 +25,7 @@ impl Default for RemoteExecutionSettings {
         Self {
             enabled: false,
             access_mode: ACCESS_MODE_EXHIBIT_LINKED.to_string(),
-            default_provider: crate::runtime::PROVIDER_BUILTIN.to_string(),
+            default_provider: crate::runtime::PROVIDER_CODEX.to_string(),
         }
     }
 }
@@ -113,7 +113,8 @@ mod tests {
         let settings = load(&state_path).unwrap();
         assert!(!settings.enabled);
         assert_eq!(settings.access_mode, "exhibit_linked");
-        assert_eq!(settings.default_provider, crate::runtime::PROVIDER_BUILTIN);
+        assert_eq!(settings.default_provider, crate::runtime::PROVIDER_CODEX);
+        assert!(!settings_path(&state_path).exists());
     }
 
     #[test]
@@ -131,6 +132,26 @@ mod tests {
         save(&state_path, &settings).unwrap();
         assert_eq!(load(&state_path).unwrap(), settings);
         assert!(settings_path(&state_path).is_file());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn persisted_retired_provider_is_not_silently_replaced_or_rewritten() {
+        let root = std::env::temp_dir().join(format!(
+            "himind-remote-execution-retired-{}",
+            std::process::id()
+        ));
+        let state_path = root.join("agent-state.json");
+        fs::create_dir_all(&root).unwrap();
+        let original = r#"{"enabled":false,"access_mode":"exhibit_linked","default_provider":"himind.builtin"}"#;
+        fs::write(settings_path(&state_path), original).unwrap();
+        let settings = load(&state_path).unwrap();
+        assert!(!settings.enabled);
+        assert_eq!(settings.default_provider, crate::runtime::PROVIDER_BUILTIN);
+        assert_eq!(
+            fs::read_to_string(settings_path(&state_path)).unwrap(),
+            original
+        );
         fs::remove_dir_all(root).unwrap();
     }
 

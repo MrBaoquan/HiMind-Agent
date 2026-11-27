@@ -2,7 +2,7 @@
 
 先按 [分层验证策略](validation-policy.md) 选择日常开发、功能、主分支、本机更新或正式发布范围；AI 先读仓库根目录 [AGENTS.md](../AGENTS.md)。本文说明现有脚本与机器配置，不代表每次修改都应运行完整候选构建。纯文档不运行应用构建；小改动可直接选择策略中的定向检查。
 
-支持 Windows x64 开发机。需要 PowerShell 7、Git、Rust MSVC、Visual Studio C++ x64/x86 工具、Windows 10/11 SDK、Node.js 22.6+ 和 npm 9+；不需要 sccache。工具版本差异会使本机验证收据失效并重新执行相关步骤。
+支持 Windows x64 开发机。需要 PowerShell 7、Git、Rust MSVC、Visual Studio C++ x64/x86 工具、Windows 10/11 SDK、Node.js 22.6+ 和 npm 9+；不需要 sccache。运行 Rust 验证还需要 64 位 CPython 3.12 或更新版（含 SQLite 标准库）。工具版本差异会使本机验证收据失效并重新执行相关步骤。
 每台机器把专用 Git worktree 和构建根放在本地空间充足的固定磁盘；不要在网络盘、云同步目录或多机共享目录中使用可变构建根。不同 worktree 不共享可变源码、`frontend/dist` 或 `node_modules`。
 
 ```powershell
@@ -44,6 +44,22 @@ affected/quick 使用开发增量，candidate/local 关闭增量并固定较小�
 机器预检会在安装依赖或编译之前检查 Windows x64、PowerShell、Git、Rust host target/format、Node/npm、Visual Studio C++ 工具、Windows SDK 和构建卷空间；缺项时打印安装/配置提示并停止。候选收据必须声明 external-clients 政策，旧 bundled Runtime 收据不可作为新制品的验证证明。
 
 构建根、Cargo/npm 缓存、验证收据、证据和 verified manifest 是本机数据。身份包含 repository、工具链和外部客户端政策；不要在开发机间复制或合并 `HIMIND_BUILD_ROOT`。每台机器独立运行 candidate 验证和构建；要传给另一台机器的是最终 package/installer，而不是带有绝对证据路径的 verified manifest。Git 分支和源码可通过团队正常 Git 流程同步。公钥可单独分发，签名私钥只留在受控签名环境。
+## Python 环境
+
+在运行 Agent 的 Windows 账户下一次性执行 `uv python install 3.12`，使用 uv 默认受管目录。新开的终端和桌面 Agent 都能发现该目录，不需要改 PATH。直接运行仓库脚本使用同一机器预检；统一入口要求 PowerShell 7.3+，以完整传递 Python 命令行参数：
+
+```powershell
+pwsh -NoProfile -File scripts/run-python.ps1 --version
+pwsh -NoProfile -File scripts/run-python.ps1 -c "import sqlite3; print(sqlite3.sqlite_version)"
+```
+
+解释器选择顺序为：显式的 `HIMIND_HOST_PYTHON`、`UV_PYTHON_INSTALL_DIR` 指定的绝对目录、uv 默认目录（`%APPDATA%/uv/python`）、PATH 中的真实解释器。两个 uv 目录都先检查 Python 3.12 的版本链接，再按补丁版本从高到低检查已安装目录。无人值守任务应使用显式路径或受管目录；查找无需执行 uv，`python`、`python3` 和仓库验证使用同一选择顺序。显式设置失效时先修复该路径，或去掉设置以恢复自动发现。Windows Store 占位符不参与选择；验证和运行脚本不下载或安装 Python。
+
+如果交互终端的裸 `python` 或 `python3` 命中 Store 占位符，且 uv 的用户 bin 目录已在该别名前面，可运行 `uv python install 3.12 --default --no-registry`，让 uv 创建用户级启动器。不要加 `--force` 覆盖其他安装的启动器，也不需要禁用 Store 别名。仓库命令仍使用上面的统一入口，避免依赖终端的 PATH、uv 启动器或 Codex 客户端随版本变化的 Python 路径。
+
+预检实际运行 64 位 CPython 3.12+ 并查询 SQLite；构建收据记录解释器和运行库哈希。统一入口、构建验证和 Agent 宿主检查清除继承的 `PYTHON*` 设置，再启用 UTF-8、禁止写字节码缓存，并排除用户 site-packages。这样 `PYTHONINSPECT` 不能掩盖失败退出码，`PYTHONOPTIMIZE` 不能关闭断言，外部路径或编码设置也不会改变检查。设置只作用于命令进程及其子进程。Windows Agent 的预检计入检查时限，支持取消，失败时不会启动项目脚本。Python 脚本启动子解释器时用 `sys.executable`。
+
+构建根、Cargo/npm 缓存、验证收据、证据和 verified manifest 是本机数据。身份包含 repository、工具链和 Runtime 位置；不要在开发机间复制或合并 `HIMIND_BUILD_ROOT`。每台机器独立运行 candidate 验证和构建；要传给另一台机器的是最终 package/installer，而不是带有绝对证据路径的 verified manifest。Git 分支和源码可通过团队正常 Git 流程同步。公钥可单独分发，签名私钥只留在受控签名环境。
 
 构建签名环境变量：HIMIND_SIGNING_PUBLIC_KEY_PATH、HIMIND_SIGNING_KEY_ID、HIMIND_EXTENSION_SIGNING_PUBLIC_KEY_PATH、HIMIND_EXTENSION_SIGNING_KEY_ID。
 本地安装默认读取 AgentHome/trusted-keys 下的官方公钥；公钥内容必须与产物记录匹配。

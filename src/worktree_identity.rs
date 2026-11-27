@@ -22,17 +22,41 @@ pub(crate) fn status_arguments() -> Vec<&'static str> {
 }
 
 pub(crate) fn worktree_tree_digest(repository: &Path) -> Result<String, Box<dyn Error>> {
+    worktree_tree_digest_with(|args| {
+        let mut command = crate::runtime::process::hidden_command("git");
+        command.current_dir(repository).args(args);
+        Ok(command)
+    })
+}
+
+pub(crate) fn prepared_worktree_tree_digest(
+    repository: &Path,
+    storage: &Path,
+) -> Result<String, Box<dyn Error>> {
+    // The candidate's long object names remain readable, but Git for Windows
+    // may not create new loose objects there. Stage under the existing short
+    // host storage, then publish before returning the actual tree identity.
+    let objects = crate::scheduler::candidate::SnapshotObjects::allocate(storage)?;
+    let tree = worktree_tree_digest_with(|args| objects.checkpoint_command(repository, args))?;
+    objects.publish(repository)?;
+    drop(objects);
+    crate::scheduler::candidate::checkpoint_git_text(
+        repository,
+        &["cat-file", "-e", &format!("{tree}^{{tree}}")],
+    )?;
+    Ok(tree)
+}
+
+fn worktree_tree_digest_with(
+    command: impl Fn(&[&OsStr]) -> Result<std::process::Command, Box<dyn Error>>,
+) -> Result<String, Box<dyn Error>> {
     let directory = std::env::temp_dir().join(format!("hi-idx-{:016x}", rand::random::<u64>()));
     fs::create_dir(&directory)?;
     let index = directory.join("index");
     let pathspec = directory.join("paths");
     let result = (|| {
         let git = |args: &[&OsStr]| -> Result<Vec<u8>, Box<dyn Error>> {
-            let output = crate::runtime::process::hidden_command("git")
-                .current_dir(repository)
-                .env("GIT_INDEX_FILE", &index)
-                .args(args)
-                .output()?;
+            let output = command(args)?.env("GIT_INDEX_FILE", &index).output()?;
             if !output.status.success() {
                 return Err(format!(
                     "Git temporary index command failed: {}",

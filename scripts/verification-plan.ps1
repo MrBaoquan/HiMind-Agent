@@ -21,12 +21,12 @@ function Get-AgentVerificationImpact {
             [void]$checks.Add('check-external-agent-package.ps1')
             $reason = 'Agent distribution boundary: real isolated package, NSIS compile and signed release pair.'
         }
-        elseif ($name -match '^scripts/(?:build(?:-support|-pipeline|-cache)?|verify|verification-plan|check-build(?:-[a-z-]+)?|deploy-local|check-deploy-local|runtime-bundle)\.ps1$') {
+        elseif ($name -match '^scripts/(?:build(?:-support|-pipeline|-cache|-python)?|run-python|verify|verification-plan|check-build(?:-[a-z-]+)?|deploy-local|check-deploy-local|runtime-bundle)\.ps1$') {
             [void]$checks.Add('check-build-support.ps1')
             [void]$checks.Add('check-build-pipeline.ps1')
-            if ($name -match 'cache|^scripts/(build-support|build-pipeline|verification-plan)\.ps1$') { [void]$checks.Add('check-build-cache.ps1') }
-            if ($name -match 'deploy|runtime-bundle|^scripts/(build-support|build-pipeline|verification-plan)\.ps1$') { [void]$checks.Add('check-deploy-local.ps1') }
-            if ($name -match '^scripts/(build-support|build-pipeline|verification-plan)\.ps1$') { [void]$checks.Add('check-external-agent-package.ps1') }
+            if ($name -match 'cache|^scripts/(build-support|build-pipeline|build-python|verification-plan)\.ps1$') { [void]$checks.Add('check-build-cache.ps1') }
+            if ($name -match 'deploy|runtime-bundle|^scripts/(build-support|build-pipeline|build-python|verification-plan)\.ps1$') { [void]$checks.Add('check-deploy-local.ps1') }
+            if ($name -match '^scripts/(build-support|build-pipeline|build-python|verification-plan)\.ps1$') { [void]$checks.Add('check-external-agent-package.ps1') }
             $reason = 'Build tooling: PowerShell syntax and isolated pipeline fixtures.'
         }
         elseif ($name -match '^src/(?:launcher|updater|mcp_bridge_main|mcp_bridge|mcp_ipc|mcp_pipe|install_layout)\.rs$') {

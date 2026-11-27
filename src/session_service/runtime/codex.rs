@@ -7,6 +7,7 @@ use super::{
     controller, preview,
 };
 use crate::channels::contracts::require_identifier;
+use crate::runtime::codex_policy;
 use crate::store::local_runs::{
     channel_session_profiles::{
         PersonalChatExecutionProfile, PersonalChatExecutionProviderPin, PersonalChatExecutionScope,
@@ -27,6 +28,13 @@ use std::time::{Duration, Instant};
 
 const PROVIDER: &str = crate::runtime::PROVIDER_CODEX;
 const PERSONAL_CONTROLLER_PROVIDER: &str = "personal.codex";
+
+mod binding;
+mod write_lease;
+use crate::store::local_runs::session_executor::SessionExecutorBinding;
+use binding::Launch;
+#[cfg(test)]
+mod executor_binding_tests;
 
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -266,7 +274,7 @@ fn run_personal(
             return;
         }
     };
-    let mut command = managed_command(&executable, &workspace);
+    let mut command = personal_command(&executable, &workspace);
     command.env_remove("HIMIND_CODEX_FIXTURE_ACCESS");
     run_command_with_context(
         listener,
@@ -277,6 +285,7 @@ fn run_personal(
         command,
         ledger,
         Some(owner),
+        None,
     );
 }
 
@@ -338,11 +347,7 @@ fn validate_personal_profile(
 }
 
 pub(crate) fn creation_access(value: Option<&str>) -> Result<Option<String>, String> {
-    Ok(match Access::parse(value)? {
-        Access::Text => None,
-        Access::Workspace => Some("workspace_tools".into()),
-        Access::Unelevated => Some("workspace_tools_unelevated".into()),
-    })
+    Ok(Access::parse(value)?.persisted_value().map(str::to_owned))
 }
 
 pub(crate) fn call(workspace: &str, request: Request) -> Result<Value, String> {
@@ -355,15 +360,51 @@ pub(crate) fn call(workspace: &str, request: Request) -> Result<Value, String> {
             .ok_or("SESSION_STEER_UNAVAILABLE")?
             .call(serde_json::to_value(request).map_err(|_| "CODEX_COMMAND_INVALID")?);
     }
+    let value = serde_json::to_value(&request).map_err(|_| "CODEX_COMMAND_INVALID")?;
+    if let Some(owner) = controller::existing(PROVIDER, &normalized) {
+        return owner.call(value);
+    }
+    // Cold recovery pins the persisted program before any discovery can select
+    // an alternative. Unbound legacy history stays readable in the ledger.
+    let expected = request
+        .session_id
+        .as_deref()
+        .map(|id| -> Result<SessionExecutorBinding, String> {
+            let ledger = LocalRunLedger::open_default_best_effort()
+                .map_err(|_| "CODEX_LEDGER_UNAVAILABLE")?;
+            let reference = ledger
+                .get_session_binding(id)
+                .map_err(|e| e.to_string())?
+                .ok_or("SESSION_NOT_FOUND")?;
+            if reference.runtime_provider != PROVIDER {
+                return Err("SESSION_RUNTIME_PROVIDER_UNSUPPORTED".into());
+            }
+            let scope = crate::workspace_registry::normalize_path(
+                reference
+                    .workspace_ref
+                    .as_deref()
+                    .ok_or("SESSION_WORKSPACE_REQUIRED")?,
+            )?;
+            if !crate::workspace_registry::paths_equal(&scope, &normalized) {
+                return Err("SESSION_WORKSPACE_MISMATCH".into());
+            }
+            ledger
+                .session_executor_binding(id)
+                .map_err(|e| e.to_string())?
+                .ok_or_else(|| "SESSION_EXECUTOR_UNBOUND".into())
+        })
+        .transpose()?;
     let worker_workspace = normalized.clone();
     let client = controller::resolve(
         PROVIDER,
         &normalized,
         move |listener, token, stop, ready| {
-            std::thread::spawn(move || run(listener, token, worker_workspace, stop, ready));
+            std::thread::spawn(move || {
+                run(listener, token, worker_workspace, stop, ready, expected)
+            });
         },
     )?;
-    client.call(serde_json::to_value(request).map_err(|_| "CODEX_COMMAND_INVALID")?)
+    client.call(value)
 }
 
 /// Ask only an existing owner; polling never launches or resumes native state.
@@ -455,6 +496,8 @@ struct LiveNotifications {
     pending: HashMap<String, (String, String)>,
     terminal_turns: HashSet<(String, String)>,
     terminal_order: VecDeque<(String, String)>,
+    launch: Option<Arc<Launch>>,
+    write_leases: Arc<Mutex<write_lease::WriteLeases>>,
 }
 
 impl LiveNotifications {
@@ -563,6 +606,9 @@ impl LiveNotifications {
                     }
                 }
             }
+            if let Some(launch) = &self.launch {
+                launch.annotate(&mut event);
+            }
             if event.event_type == "tool.completed" {
                 if let Some(reference) = ledger
                     .session_binding_for_runtime(PROVIDER, &event.provider_session_id)
@@ -601,6 +647,10 @@ impl LiveNotifications {
                 }
             }
         }
+        self.write_leases
+            .lock()
+            .map_err(|_| "CODEX_SESSION_LOCK_FAILED")?
+            .observe(message);
         Ok(())
     }
 }
@@ -658,7 +708,7 @@ fn ensure_thread_idle(
         let resumed = rpc.call(
             "thread/resume",
             json!({
-                "threadId":native,"cwd":workspace,"sandbox":access.sandbox(),"approvalPolicy":"never",
+                "threadId":native,"cwd":workspace,"sandbox":access.sandbox(),"approvalPolicy":codex_policy::approval_policy(),
                 "config":access.config(config),"developerInstructions":access.instructions(),"excludeTurns":true
             }),
         )?;
@@ -714,6 +764,12 @@ fn disable_inventory_server(
             plugins.insert(id.clone());
         }
         None | Some(Value::Null) => {
+            // Codex's virtual apps server has no mcp_servers transport entry.
+            // Legacy thread config disables features.apps instead; inventing a
+            // dotted transport override would break native config loading.
+            if name == "codex_apps" {
+                return Ok(());
+            }
             // Native thread config accepts dotted overrides. Replacing the
             // whole table discards each server's transport and cannot load.
             // Its path parser splits literal dots (including quoted segments),
@@ -731,14 +787,43 @@ fn disable_inventory_server(
     Ok(())
 }
 
+type LegacySettings = Mutex<Option<(Value, Vec<String>)>>;
+
+fn settings_for_access(
+    rpc: &Rpc,
+    cache: &LegacySettings,
+    access: Access,
+) -> Result<(Value, Vec<String>), String> {
+    if access.is_native() {
+        return Ok((json!({}), Vec::new()));
+    }
+    let mut cached = cache.lock().map_err(|_| "CODEX_SESSION_LOCK_FAILED")?;
+    if cached.is_none() {
+        *cached = Some(text_only_settings(rpc)?);
+    }
+    cached
+        .clone()
+        .ok_or_else(|| "CODEX_TOOL_INVENTORY_INVALID".into())
+}
+
 fn handler(
     rpc: Rpc,
     ledger: LocalRunLedger,
     workspace: String,
-    config: Value,
-    plugins: Vec<String>,
+    launch: Arc<Launch>,
+    write_leases: Arc<Mutex<write_lease::WriteLeases>>,
 ) -> controller::Handler {
-    handler_with_owner(rpc, ledger, workspace, config, plugins, None, None)
+    handler_with_runtime(
+        rpc,
+        ledger,
+        workspace,
+        json!({}),
+        Vec::new(),
+        None,
+        None,
+        Some(launch),
+        write_leases,
+    )
 }
 
 fn handler_with_owner(
@@ -750,9 +835,38 @@ fn handler_with_owner(
     personal: Option<PersonalOwner>,
     live: Option<Arc<Mutex<LiveNotifications>>>,
 ) -> controller::Handler {
+    handler_with_runtime(
+        rpc,
+        ledger,
+        workspace,
+        config,
+        plugins,
+        personal,
+        live,
+        None,
+        Arc::new(Mutex::new(write_lease::WriteLeases::default())),
+    )
+}
+
+fn handler_with_runtime(
+    rpc: Rpc,
+    ledger: LocalRunLedger,
+    workspace: String,
+    config: Value,
+    plugins: Vec<String>,
+    personal: Option<PersonalOwner>,
+    live: Option<Arc<Mutex<LiveNotifications>>>,
+    launch: Option<Arc<Launch>>,
+    write_leases: Arc<Mutex<write_lease::WriteLeases>>,
+) -> controller::Handler {
     let locks: Arc<Mutex<HashMap<String, Arc<Mutex<()>>>>> = Arc::new(Mutex::new(HashMap::new()));
     let unstarted: Arc<Mutex<HashSet<String>>> = Arc::new(Mutex::new(HashSet::new()));
     let stopping = Mutex::new(HashMap::<String, String>::new());
+    let legacy_settings = Mutex::new(if personal.is_some() {
+        Some((config, plugins))
+    } else {
+        None
+    });
     Arc::new(move |input| {
         let request: Request =
             serde_json::from_value(input).map_err(|_| "CODEX_COMMAND_INVALID")?;
@@ -772,9 +886,14 @@ fn handler_with_owner(
             return Err("PERSONAL_CHAT_SCOPE_DENIED".into());
         }
         if request.operation == "capabilities" {
-            return Ok(json!({"supports_turn_steer":true,"supports_message_queue":false}));
+            return Ok(
+                json!({"supports_turn_steer":personal.is_none(),"supports_message_queue":false}),
+            );
         }
         if request.operation == "probe" {
+            if let Some(launch) = &launch {
+                launch.validate_file()?;
+            }
             gateway_ready(&rpc)?;
             if personal.is_some() {
                 return Ok(json!({"provider":PROVIDER,"supports_live_session":true,
@@ -790,12 +909,16 @@ fn handler_with_owner(
             );
         }
         if request.operation == "create" {
+            if let Some(launch) = &launch {
+                launch.validate_file()?;
+            }
             gateway_ready(&rpc)?;
             if personal.is_some() && request.execution_access.is_some() {
                 return Err("PERSONAL_CHAT_EXECUTION_ACCESS_DENIED".into());
             }
             let access = Access::parse(request.execution_access.as_deref())?;
-            let created=rpc.call("thread/start",json!({"cwd":workspace,"sandbox":access.sandbox(),"approvalPolicy":"never","ephemeral":false,"config":access.config(&config),"developerInstructions":access.instructions()}))?;
+            let (config, _) = settings_for_access(&rpc, &legacy_settings, access)?;
+            let created=rpc.call("thread/start",json!({"cwd":workspace,"sandbox":access.sandbox(),"approvalPolicy":codex_policy::approval_policy(),"ephemeral":false,"config":access.config(&config),"developerInstructions":access.instructions()}))?;
             let native = created
                 .get("thread")
                 .and_then(|t| t.get("id"))
@@ -807,7 +930,12 @@ fn handler_with_owner(
                 .lock()
                 .map_err(|_| "CODEX_SESSION_LOCK_FAILED")?
                 .insert(native.into());
-            return Ok(json!({"provider_session_id":native}));
+            return Ok(match &launch {
+                Some(launch) => {
+                    json!({"provider_session_id":native,"executor_binding":launch.binding})
+                }
+                None => json!({"provider_session_id":native}),
+            });
         }
         let session_id = request
             .session_id
@@ -841,6 +969,19 @@ fn handler_with_owner(
         }
         if request.operation == "preview" {
             return Ok(json!(preview::snapshot(session_id)));
+        }
+        if let Some(launch) = &launch {
+            ledger
+                .verify_session_executor(session_id, &launch.binding)
+                .map_err(|e| e.to_string())?;
+        } else if personal.is_none() {
+            return Err("SESSION_EXECUTOR_UNBOUND".into());
+        }
+        // File replacement must not prevent stopping the original live owner.
+        if request.operation != "interrupt" {
+            if let Some(launch) = &launch {
+                launch.validate_file()?;
+            }
         }
         if request.operation == "settings" {
             let config = rpc.call(
@@ -955,6 +1096,7 @@ fn handler_with_owner(
                 if personal.is_some() && access != Access::Text {
                     return Err("PERSONAL_CHAT_EXECUTION_ACCESS_DENIED".into());
                 }
+                let (config, plugins) = settings_for_access(&rpc, &legacy_settings, access)?;
                 let content = request
                     .content
                     .as_deref()
@@ -973,31 +1115,68 @@ fn handler_with_owner(
                         error
                     }
                 })?;
-                // Any attempt can create native history before its receipt arrives.
-                // Do not synthesize an empty state after an uncertain submission.
+                let input = super::codex_images::turn_input(content, request.image_data.as_deref())
+                    .map_err(str::to_owned)?;
+                let mut params = json!({"threadId":native,"input":input,"clientUserMessageId":request_id,
+                    "approvalPolicy":codex_policy::approval_policy(),"sandboxPolicy":access.turn_policy(&workspace)});
+                if !access.is_native() {
+                    params["disabledPluginIds"] = json!(plugins);
+                }
+                let writable = write_leases
+                    .lock()
+                    .map_err(|_| "CODEX_SESSION_LOCK_FAILED")?
+                    .reserve(&workspace, native, request_id, access)?;
+                // A rejected write lease has not submitted a native turn and
+                // must preserve the newly-created thread's empty-history fact.
+                // Once submitted, an uncertain receipt must not restore it.
                 unstarted
                     .lock()
                     .map_err(|_| "CODEX_SESSION_LOCK_FAILED")?
                     .remove(native);
-                let input = super::codex_images::turn_input(content, request.image_data.as_deref())
-                    .map_err(str::to_owned)?;
                 if let Some(live) = live.as_ref() {
                     live.lock()
                         .map_err(|_| "CODEX_SESSION_LOCK_FAILED")?
                         .pending
                         .insert(native.clone(), (session_id.into(), request_id.into()));
                 }
-                let response=rpc.call("turn/start",json!({"threadId":native,"input":input,"clientUserMessageId":request_id,"disabledPluginIds":plugins,
-                    "approvalPolicy":"never","sandboxPolicy":access.turn_policy(&workspace)}))?;
+                let response = match rpc.call("turn/start", params) {
+                    Ok(response) => response,
+                    Err(error) => {
+                        if writable && error == "CODEX_RPC_REJECTED" {
+                            write_leases
+                                .lock()
+                                .map_err(|_| "CODEX_SESSION_LOCK_FAILED")?
+                                .rejected(native);
+                        }
+                        if error == "CODEX_RPC_REJECTED" {
+                            if let Some(live) = &live {
+                                live.lock()
+                                    .map_err(|_| "CODEX_SESSION_LOCK_FAILED")?
+                                    .pending
+                                    .remove(native);
+                            }
+                        }
+                        return Err(error);
+                    }
+                };
                 let turn = response.get("turn").ok_or("CODEX_TURN_INVALID")?;
                 let id = turn
                     .get("id")
                     .and_then(Value::as_str)
                     .filter(|id| !id.is_empty() && id.len() <= 512)
                     .ok_or("CODEX_TURN_INVALID")?;
-                if let Some(event) = codex_events::project(
+                if writable {
+                    write_leases
+                        .lock()
+                        .map_err(|_| "CODEX_SESSION_LOCK_FAILED")?
+                        .bind(native, id);
+                }
+                if let Some(mut event) = codex_events::project(
                     &json!({"method":"turn/started","params":{"threadId":native,"turn":{"id":id}}}),
                 )? {
+                    if let Some(launch) = &launch {
+                        launch.annotate(&mut event);
+                    }
                     persist(&ledger, &workspace, &event, personal.as_ref())?;
                 }
                 if let Some(live) = live.as_ref() {
@@ -1092,19 +1271,24 @@ fn run(
     workspace: String,
     stop: Arc<AtomicBool>,
     ready: mpsc::Sender<Result<(), String>>,
+    expected: Option<SessionExecutorBinding>,
 ) {
-    let executable = match crate::runtime::codex::resolve_codex_executable() {
-        Ok((executable, _)) => executable,
-        Err(_) => {
-            let _ = ready.send(Err("CODEX_RUNTIME_UNAVAILABLE".into()));
-            return;
+    let executable = if let Some(expected) = &expected {
+        expected.instance.executable.clone().into_os_string()
+    } else {
+        match crate::runtime::codex::resolve_codex_executable() {
+            Ok((executable, _)) => executable,
+            Err(_) => {
+                let _ = ready.send(Err("CODEX_RUNTIME_UNAVAILABLE".into()));
+                return;
+            }
         }
     };
     let command = managed_command(&executable, &workspace);
-    run_command(listener, token, workspace, stop, ready, command);
+    run_command(listener, token, workspace, stop, ready, command, expected);
 }
 
-pub(super) fn managed_command(executable: &std::ffi::OsStr, workspace: &str) -> Command {
+fn personal_command(executable: &std::ffi::OsStr, workspace: &str) -> Command {
     let mut command = Command::new(executable);
     // Apps injects a virtual codex_apps server without an mcp_servers transport.
     // Disable it in this owned process before inventorying ordinary MCP servers;
@@ -1128,6 +1312,17 @@ pub(super) fn managed_command(executable: &std::ffi::OsStr, workspace: &str) -> 
     command
 }
 
+pub(super) fn managed_command(executable: &std::ffi::OsStr, workspace: &str) -> Command {
+    let mut command = crate::runtime::codex::standalone_command(executable);
+    // Capability restrictions belong to the immutable session profile. A
+    // workspace controller also serves explicit native Full Access sessions,
+    // so blanket process-wide feature disables would silently narrow them.
+    command
+        .args(["app-server", "--stdio"])
+        .current_dir(workspace);
+    command
+}
+
 fn run_command(
     listener: TcpListener,
     token: String,
@@ -1135,6 +1330,7 @@ fn run_command(
     stop: Arc<AtomicBool>,
     ready: mpsc::Sender<Result<(), String>>,
     command: Command,
+    expected: Option<SessionExecutorBinding>,
 ) {
     let ledger = match LocalRunLedger::open_default_best_effort() {
         Ok(ledger) => ledger,
@@ -1144,7 +1340,7 @@ fn run_command(
         }
     };
     run_command_with_context(
-        listener, token, workspace, stop, ready, command, ledger, None,
+        listener, token, workspace, stop, ready, command, ledger, None, expected,
     );
 }
 
@@ -1154,9 +1350,10 @@ fn run_command_with_context(
     workspace: String,
     stop: Arc<AtomicBool>,
     ready: mpsc::Sender<Result<(), String>>,
-    mut command: Command,
+    command: Command,
     ledger: LocalRunLedger,
     personal: Option<PersonalOwner>,
+    expected: Option<SessionExecutorBinding>,
 ) {
     let workspace = match crate::workspace_registry::normalize_path(&workspace) {
         Ok(workspace) => workspace,
@@ -1168,7 +1365,19 @@ fn run_command_with_context(
     let observer_ledger = ledger.clone();
     let observer_workspace = workspace.clone();
     let observer_personal = personal.clone();
+    let (mut command, mut launch) = if personal.is_some() {
+        (command, None)
+    } else {
+        match Launch::prepare(&command, expected.as_ref()) {
+            Ok((command, launch)) => (command, Some(launch)),
+            Err(error) => {
+                let _ = ready.send(Err(error));
+                return;
+            }
+        }
+    };
     let live = Arc::new(Mutex::new(LiveNotifications::default()));
+    let write_leases = live.lock().unwrap().write_leases.clone();
     let observer_live = live.clone();
     let observer = Arc::new(move |message: Value| {
         observer_live
@@ -1188,14 +1397,32 @@ fn run_command_with_context(
             return;
         }
     };
-    let (config, plugins) = match text_only_settings(&process.rpc) {
-        Ok(settings) => settings,
-        Err(error) => {
+    if let Some(launch) = &mut launch {
+        if let Err(error) = launch.initialized(&process, expected.as_ref()) {
             let _ = ready.send(Err(error));
             return;
         }
+    }
+    let launch = launch.map(Arc::new);
+    match live.lock() {
+        Ok(mut live) => live.launch = launch.clone(),
+        Err(_) => {
+            let _ = ready.send(Err("CODEX_SESSION_LOCK_FAILED".into()));
+            return;
+        }
     };
-    let handler = handler_with_owner(
+    let (config, plugins) = if personal.is_some() {
+        match text_only_settings(&process.rpc) {
+            Ok(settings) => settings,
+            Err(error) => {
+                let _ = ready.send(Err(error));
+                return;
+            }
+        }
+    } else {
+        (json!({}), Vec::new())
+    };
+    let handler = handler_with_runtime(
         process.rpc.clone(),
         ledger.clone(),
         workspace.clone(),
@@ -1203,6 +1430,8 @@ fn run_command_with_context(
         plugins,
         personal.clone(),
         Some(live),
+        launch,
+        write_leases.clone(),
     );
     if ready.send(Ok(())).is_err() {
         return;
@@ -1239,7 +1468,13 @@ fn run_command_with_context(
             heartbeat = Instant::now();
         }
     }
+    let drained = process.drain_signal();
     drop(process);
+    if drained.load(Ordering::Acquire) {
+        if let Ok(mut leases) = write_leases.lock() {
+            leases.process_drained();
+        }
+    }
     if let Some(owner) = personal.as_ref() {
         update_personal_health(&ledger, owner, &workspace, "stopped");
         controller::unpublish(PERSONAL_CONTROLLER_PROVIDER, &workspace, &token);
@@ -1338,9 +1573,12 @@ function finishInterrupt(){
   notify('turn/completed',{threadId:'fixture-native',turn});
 }
 const thread=()=>({id:'fixture-native',cwd,model:'existing-model',modelProvider:'existing-route',reasoningEffort:'low',path:count?'fixture-rollout':null,status:{type:active?'active':loaded?'idle':'notLoaded'},turns});
-const access=process.env.HIMIND_CODEX_FIXTURE_ACCESS||'',tools=!!access;
+const access=process.env.HIMIND_CODEX_FIXTURE_ACCESS||'',native=['read_only','workspace_write','full_access'].includes(access),tools=!!access;
+const sandbox=access==='full_access'?'danger-full-access':(access==='read_only'||!tools)?'read-only':'workspace-write';
 function checkScope(p){
-if(p.sandbox!==(tools?'workspace-write':'read-only')||p.approvalPolicy!=='never'||p.config['features.shell_tool']!==tools||p.config['features.multi_agent']!==false||p.config['mcp_servers.private-tool.enabled']!==false||p.config.mcp_servers||p.config['mcp_servers.bundled-tool.enabled']!==undefined)throw Error('scope policy mismatch');
+if(p.sandbox!==sandbox||p.approvalPolicy!=='never')throw Error('sandbox mismatch');
+if(native){if(Object.keys(p.config).length)throw Error('native config must be inherited');return;}
+if(p.config['features.apps']!==false||p.config['features.shell_tool']!==tools||p.config['features.multi_agent']!==false||p.config['mcp_servers.private-tool.enabled']!==false||p.config.mcp_servers||p.config['mcp_servers.bundled-tool.enabled']!==undefined)throw Error('scope policy mismatch');
 if((p.config['windows.sandbox']==='unelevated')!==(access==='workspace_tools_unelevated'))throw Error('backend mismatch');
 }
 rl.on('line',line=>{const m=JSON.parse(line),p=m.params||{};switch(m.method){
@@ -1348,7 +1586,7 @@ case 'initialized':return;
 case 'initialize':reply(m.id,{userAgent:'codex-native-fixture'});return;
 case 'account/gatewayOAuth/read':reply(m.id,{required:false,status:null});return;
 case 'config/read':if(p.cwd!==cwd||p.includeLayers!==false)throw Error('settings scope mismatch');reply(m.id,{config:{model:'new-model',model_provider:'new-route',model_reasoning_effort:'high',api_key:'not-to-leave-owner'},layers:[]});return;
-case 'mcpServerStatus/list':reply(m.id,{data:[{name:'private-tool',pluginId:null},{name:'bundled-tool',pluginId:'plugin-x'}],nextCursor:null});return;
+case 'mcpServerStatus/list':if(native)throw Error('native mode must not require legacy inventory');reply(m.id,{data:[{name:'private-tool',pluginId:null},{name:'bundled-tool',pluginId:'plugin-x'},{name:'codex_apps',pluginId:null}],nextCursor:null});return;
 case 'thread/start':
 if(rejectCreate){rejectCreate=false;process.stdout.write(JSON.stringify({id:m.id,error:{code:9,message:'fixture create rejected'}})+'\n');return;}
 checkScope(p);cwd=p.cwd;loaded=true;reply(m.id,{thread:thread()});return;
@@ -1359,9 +1597,15 @@ case 'thread/read':
 if(p.includeTurns&&!count){process.stdout.write(JSON.stringify({id:m.id,error:{code:-32601,message:'list_turns is not supported yet'}})+'\n');return;}
 reply(m.id,{thread:thread()});return;
 case 'turn/start':{
-if(p.approvalPolicy!=='never'||p.sandboxPolicy.type!==(tools?'workspaceWrite':'readOnly')||p.sandboxPolicy.networkAccess!==false)throw Error('turn policy mismatch');
+const expectedType=access==='full_access'?'dangerFullAccess':(access==='read_only'||!tools)?'readOnly':'workspaceWrite';
+if(p.approvalPolicy!=='never'||p.sandboxPolicy.type!==expectedType)throw Error('turn policy mismatch');
+if(native){if(p.disabledPluginIds!==undefined||p.sandboxPolicy.networkAccess!==undefined||p.sandboxPolicy.excludeTmpdirEnvVar!==undefined)throw Error('native policy narrowed');
+if(access==='workspace_write'&&(p.sandboxPolicy.writableRoots.length!==1||p.sandboxPolicy.writableRoots[0]!==cwd))throw Error('native workspace mismatch');
+if(access!=='workspace_write'&&p.sandboxPolicy.writableRoots!==undefined)throw Error('unexpected native roots');}
+else {if(p.sandboxPolicy.networkAccess!==false)throw Error('legacy network policy mismatch');
 if(tools&&(!p.sandboxPolicy.excludeTmpdirEnvVar||!p.sandboxPolicy.excludeSlashTmp||p.sandboxPolicy.writableRoots.length!==1||p.sandboxPolicy.writableRoots[0]!==cwd))throw Error('write roots mismatch');
-if(!p.disabledPluginIds.includes('plugin-x')||!loaded)throw Error('turn policy mismatch');
+if(!p.disabledPluginIds.includes('plugin-x'))throw Error('legacy plugins mismatch');}
+if(!loaded)throw Error('turn not loaded');
 if(active){process.stdout.write(JSON.stringify({id:m.id,error:{code:1,message:'busy'}})+'\n');return;}
 const id='native-turn-'+(++count);const user={type:'userMessage',id:'user-'+count,clientId:p.clientUserMessageId,content:p.input};
 const turn={id,status:'inProgress',items:[user]};turns.push(turn);active=id;
@@ -1398,8 +1642,35 @@ holdInterrupt=false;finishInterrupt();reply(m.id,{});return;
 "#;
 
     #[test]
-    fn managed_process_disables_virtual_apps_before_mcp_inventory() {
+    fn managed_process_inherits_native_features_and_uses_thread_scoped_restrictions() {
         let command = managed_command(std::ffi::OsStr::new("codex.exe"), "C:/test workspace");
+        assert_eq!(
+            command.get_args().collect::<Vec<_>>(),
+            ["app-server", "--stdio"].map(std::ffi::OsStr::new)
+        );
+        assert_eq!(
+            command.get_current_dir(),
+            Some(std::path::Path::new("C:/test workspace"))
+        );
+        let removed = command
+            .get_envs()
+            .map(|(key, value)| (key.to_string_lossy().to_string(), value.is_none()))
+            .collect::<std::collections::BTreeMap<_, _>>();
+        if cfg!(windows) {
+            assert_eq!(removed.len(), 2);
+            assert_eq!(removed.get("CODEX_WINDOWS_REGISTERED_CORE"), Some(&true));
+            assert_eq!(
+                removed.get("CODEX_WINDOWS_SANDBOX_PACKAGE_FAMILY"),
+                Some(&true)
+            );
+        } else {
+            assert!(removed.is_empty());
+        }
+    }
+
+    #[test]
+    fn personal_process_disables_virtual_apps_before_mcp_inventory() {
+        let command = personal_command(std::ffi::OsStr::new("codex.exe"), "C:/test workspace");
         assert_eq!(
             command.get_args().collect::<Vec<_>>(),
             [
@@ -1450,6 +1721,21 @@ holdInterrupt=false;finishInterrupt();reply(m.id,{});return;
     }
 
     #[test]
+    fn legacy_virtual_apps_are_disabled_by_feature_without_inventing_mcp_transport() {
+        let mut overrides = serde_json::Map::new();
+        let mut plugins = HashSet::new();
+        disable_inventory_server(
+            &json!({"name":"codex_apps","pluginId":null}),
+            &mut overrides,
+            &mut plugins,
+        )
+        .unwrap();
+        assert!(overrides.is_empty());
+        assert_eq!(Access::Text.config(&json!({}))["features.apps"], false);
+        assert!(plugins.is_empty());
+    }
+
+    #[test]
     fn plugin_mcp_disable_uses_owner_without_inventing_a_config_transport() {
         let mut overrides = serde_json::Map::new();
         let mut plugins = HashSet::new();
@@ -1488,6 +1774,18 @@ holdInterrupt=false;finishInterrupt();reply(m.id,{});return;
             return;
         };
         let workspace = workspace.to_string_lossy().to_string();
+        // Unit-test leases use a process-scoped store; the public protocol
+        // fixture must hold its competing lease inside the native owner.
+        let mut foreign = (std::env::var("HIMIND_CODEX_CONTROLLER_TEST_FOREIGN_LEASE").as_deref()
+            == Ok("1"))
+        .then(|| {
+            crate::workspace_lease::RuntimeLeaseGuard::acquire(
+                std::path::Path::new(&workspace),
+                "foreign-public-fixture",
+                60,
+            )
+            .unwrap()
+        });
         let mut worker = None;
         let mut stop_handle = None;
         let worker_workspace = workspace.clone();
@@ -1497,12 +1795,31 @@ holdInterrupt=false;finishInterrupt();reply(m.id,{});return;
                 let mut command =
                     Command::new(crate::runtime::process::resolve_executable("node").unwrap());
                 command.args(["-e", FIXTURE]);
-                run_command(listener, token, worker_workspace, stop, ready, command);
+                run_command(
+                    listener,
+                    token,
+                    worker_workspace,
+                    stop,
+                    ready,
+                    command,
+                    None,
+                );
             }));
         })
         .unwrap();
         use std::io::Read;
-        let _ = std::io::stdin().read(&mut [0u8; 1]);
+        loop {
+            let mut byte = [0u8; 1];
+            if std::io::stdin().read(&mut byte).unwrap_or(0) == 0 || byte[0] != b'r' {
+                break;
+            }
+            foreign.take();
+            std::fs::write(
+                std::path::Path::new(&workspace).join("fixture-foreign-lease-released"),
+                b"released",
+            )
+            .unwrap();
+        }
         stop_handle.unwrap().store(true, Ordering::Release);
         worker.unwrap().join().unwrap();
     }
@@ -1518,9 +1835,208 @@ holdInterrupt=false;finishInterrupt();reply(m.id,{});return;
     }
 
     #[test]
+    fn explicit_native_full_access_uses_inherited_tools_on_create_send_and_resume() {
+        verify_native_adapter_access(Some("full_access"));
+    }
+
+    #[test]
+    fn explicit_native_read_only_uses_native_read_policy_on_create_send_and_resume() {
+        verify_native_adapter_access(Some("read_only"));
+    }
+
+    #[test]
+    fn explicit_native_workspace_uses_native_policy_on_create_send_and_resume() {
+        verify_native_adapter_access(Some("workspace_write"));
+    }
+
+    #[test]
     #[cfg(windows)]
     fn compatibility_tools_use_only_the_explicit_thread_backend() {
         verify_native_adapter_access(Some("workspace_tools_unelevated"));
+    }
+
+    const MIXED_CONTROLLER_FIXTURE: &str = r#"
+const assert = require('node:assert/strict');
+const readline = require('node:readline').createInterface({input: process.stdin});
+const order = process.env.HIMIND_CODEX_FIXTURE_LEGACY_FIRST === '1'
+    ? ['legacy-thread', 'full-thread'] : ['full-thread', 'legacy-thread'];
+const threads = new Map();
+const calls = [];
+const reply = (id, result) => process.stdout.write(JSON.stringify({id, result}) + '\n');
+const metadata = thread => ({id: thread.id, cwd: thread.cwd, status: {type: thread.loaded ? 'idle' : 'notLoaded'}});
+
+function checkScope(params, threadId) {
+    assert.equal(params.approvalPolicy, 'never');
+    assert.equal(params.sandbox, threadId === 'full-thread' ? 'danger-full-access' : 'workspace-write');
+    if (threadId === 'full-thread') {
+        assert.deepEqual(params.config, {});
+    } else {
+        assert.equal(params.config['features.apps'], false);
+        assert.equal(params.config['features.hooks'], false);
+        assert.equal(params.config['features.shell_tool'], true);
+        assert.equal(params.config['mcp_servers.private-tool.enabled'], false);
+    }
+}
+
+readline.on('line', line => {
+    const {id, method, params = {}} = JSON.parse(line);
+    switch (method) {
+        case 'initialized': return;
+        case 'initialize': return reply(id, {userAgent: 'mixed-permission-fixture'});
+        case 'account/gatewayOAuth/read': return reply(id, {required: false});
+        case 'mcpServerStatus/list':
+            calls.push('inventory');
+            return reply(id, {data: [{name: 'private-tool', pluginId: null}, {name: 'bundled-tool', pluginId: 'plugin-x'}], nextCursor: null});
+        case 'thread/start': {
+            const threadId = order[threads.size];
+            assert.ok(threadId, 'a resume must not create another native thread');
+            checkScope(params, threadId);
+            const thread = {id: threadId, cwd: params.cwd, loaded: true, turnCount: 0};
+            threads.set(threadId, thread);
+            calls.push('create:' + threadId);
+            return reply(id, {thread: metadata(thread)});
+        }
+        case 'fixture/calls': return reply(id, calls);
+    }
+    const thread = threads.get(params.threadId);
+    assert.ok(thread, 'every operation must retain an original native thread ID');
+    switch (method) {
+        case 'thread/read': return reply(id, {thread: metadata(thread)});
+        case 'thread/resume':
+            assert.equal(thread.loaded, false);
+            assert.equal(params.cwd, thread.cwd);
+            checkScope(params, thread.id);
+            thread.loaded = true;
+            calls.push('resume:' + thread.id);
+            return reply(id, {thread: metadata(thread)});
+        case 'turn/start': {
+            assert.equal(thread.loaded, true);
+            assert.equal(params.approvalPolicy, 'never');
+            if (thread.id === 'full-thread') {
+                assert.deepEqual(params.sandboxPolicy, {type: 'dangerFullAccess'});
+                assert.equal(Object.hasOwn(params, 'disabledPluginIds'), false);
+            } else {
+                assert.equal(params.sandboxPolicy.type, 'workspaceWrite');
+                assert.equal(params.sandboxPolicy.networkAccess, false);
+                assert.deepEqual(params.sandboxPolicy.writableRoots, [thread.cwd]);
+                assert.deepEqual(params.disabledPluginIds, ['plugin-x']);
+            }
+            calls.push('send:' + thread.id);
+            thread.loaded = false; // Force the next send to resume this precise thread.
+            const turn = {id: thread.id + '-' + (++thread.turnCount), status: 'completed'};
+            process.stdout.write(JSON.stringify({method: 'turn/completed', params: {threadId: thread.id, turn}}) + '\n');
+            return reply(id, {turn});
+        }
+        default: throw Error('unexpected RPC: ' + method);
+    }
+});
+"#;
+
+    #[test]
+    fn shared_controller_keeps_legacy_and_full_access_isolated_in_both_orders() {
+        for legacy_first in [true, false] {
+            let root = std::env::temp_dir().join(format!(
+                "himind-codex-mixed-{}-{legacy_first}-{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos()
+            ));
+            std::fs::create_dir_all(&root).unwrap();
+            let workspace = crate::workspace_registry::normalize_path(
+                &crate::extension_workspace::display_path(&root),
+            )
+            .unwrap();
+            let ledger = LocalRunLedger::new(root.join("local-runs.sqlite3"));
+            let mut command =
+                Command::new(crate::runtime::process::resolve_executable("node").unwrap());
+            command.args(["-e", MIXED_CONTROLLER_FIXTURE]).env(
+                "HIMIND_CODEX_FIXTURE_LEGACY_FIRST",
+                if legacy_first { "1" } else { "0" },
+            );
+            let (mut command, mut launch) = Launch::prepare(&command, None).unwrap();
+            let write_leases = Arc::new(Mutex::new(write_lease::WriteLeases::default()));
+            let observed_leases = write_leases.clone();
+            let process = CodexProcess::start(
+                &mut command,
+                Arc::new(move |message| {
+                    observed_leases.lock().unwrap().observe(&message);
+                    Ok(())
+                }),
+            )
+            .unwrap();
+            launch.initialized(&process, None).unwrap();
+            let execute = handler(
+                process.rpc.clone(),
+                ledger.clone(),
+                workspace.clone(),
+                Arc::new(launch),
+                write_leases,
+            );
+            let mut profiles = [
+                ("workspace_tools", "legacy-thread"),
+                ("full_access", "full-thread"),
+            ];
+            if !legacy_first {
+                profiles.reverse();
+            }
+            let mut bindings = Vec::new();
+            let mut expected_calls = Vec::new();
+            let send = |session_id: &str, native: &str, index: usize| {
+                let expected_turn = format!("{native}-{index}");
+                let accepted = execute(json!({
+                    "operation":"send", "session_id":session_id,
+                    "content":"mixed permission regression", "request_id":expected_turn,
+                }))
+                .unwrap();
+                assert_eq!(accepted["result"]["value"]["turn_id"], expected_turn);
+            };
+            for (access, native) in profiles {
+                let created =
+                    execute(json!({"operation":"create","execution_access":access})).unwrap();
+                assert_eq!(created["provider_session_id"], native);
+                let reference = super::super::control::SessionRuntimeReference::new_managed(
+                    PROVIDER,
+                    native,
+                    Some(workspace.clone()),
+                    None,
+                )
+                .unwrap();
+                ledger
+                    .register_session_binding_with_executor(
+                        &reference,
+                        Some(access),
+                        Some(&serde_json::from_value(created["executor_binding"].clone()).unwrap()),
+                    )
+                    .unwrap();
+                send(&reference.session_id, native, 1);
+                if access == "workspace_tools" {
+                    expected_calls.push("inventory".to_owned());
+                }
+                expected_calls.extend([format!("create:{native}"), format!("send:{native}")]);
+                bindings.push((reference, access, native));
+            }
+            for (reference, access, native) in bindings {
+                send(&reference.session_id, native, 2);
+                expected_calls.extend([format!("resume:{native}"), format!("send:{native}")]);
+                assert_eq!(
+                    ledger.get_session_binding(&reference.session_id).unwrap(),
+                    Some(reference.clone())
+                );
+                assert_eq!(
+                    ledger
+                        .session_execution_access(&reference.session_id)
+                        .unwrap()
+                        .as_deref(),
+                    Some(access)
+                );
+            }
+            assert_eq!(
+                process.rpc.call("fixture/calls", json!({})).unwrap(),
+                json!(expected_calls)
+            );
+        }
     }
 
     fn verify_native_adapter_access(access: Option<&str>) {
@@ -1540,24 +2056,36 @@ holdInterrupt=false;finishInterrupt();reply(m.id,{});return;
         let ledger = LocalRunLedger::new(root.join("local-runs.sqlite3"));
         let observer_ledger = ledger.clone();
         let observer_workspace = workspace.clone();
-        let live = Mutex::new(LiveNotifications::default());
+        let live = Arc::new(Mutex::new(LiveNotifications::default()));
+        let observer_live = live.clone();
         let observer = Arc::new(move |message| {
-            live.lock()
-                .unwrap()
-                .observe(&observer_ledger, &observer_workspace, &message, None)
+            observer_live.lock().unwrap().observe(
+                &observer_ledger,
+                &observer_workspace,
+                &message,
+                None,
+            )
         });
         let node = crate::runtime::process::resolve_executable("node").unwrap();
         let mut command = Command::new(node);
         command.args(["-e", FIXTURE]);
         command.env("HIMIND_CODEX_FIXTURE_ACCESS", access.unwrap_or_default());
+        let (mut command, mut launch) = Launch::prepare(&command, None).unwrap();
         let process = CodexProcess::start(&mut command, observer).unwrap();
-        let (config, plugins) = text_only_settings(&process.rpc).unwrap();
-        let execute = handler(
+        launch.initialized(&process, None).unwrap();
+        let launch = Arc::new(launch);
+        live.lock().unwrap().launch = Some(launch.clone());
+        let write_leases = live.lock().unwrap().write_leases.clone();
+        let execute = handler_with_runtime(
             process.rpc.clone(),
             ledger.clone(),
             workspace.clone(),
-            config,
-            plugins,
+            json!({}),
+            Vec::new(),
+            None,
+            Some(live.clone()),
+            Some(launch),
+            write_leases,
         );
         assert_eq!(
             execute(json!({"operation":"probe"})).unwrap()["supports_turn_interrupt"],
@@ -1573,8 +2101,20 @@ holdInterrupt=false;finishInterrupt();reply(m.id,{});return;
         )
         .unwrap();
         ledger
-            .register_session_binding_with_access(&reference, access)
+            .register_session_binding_with_executor(
+                &reference,
+                access,
+                Some(&serde_json::from_value(created["executor_binding"].clone()).unwrap()),
+            )
             .unwrap();
+        let reopened = LocalRunLedger::new(ledger.path().to_path_buf());
+        assert_eq!(
+            reopened
+                .session_execution_access(&reference.session_id)
+                .unwrap()
+                .as_deref(),
+            Access::parse(access).unwrap().persisted_value()
+        );
         let settings =
             execute(json!({"operation":"settings","session_id":reference.session_id})).unwrap();
         assert_eq!(settings["current_model"]["model"], "existing-model");
@@ -1588,8 +2128,26 @@ holdInterrupt=false;finishInterrupt();reply(m.id,{});return;
         let empty =
             execute(json!({"operation":"snapshot","session_id":reference.session_id})).unwrap();
         assert_eq!(empty["messages"], json!([]));
+        if Access::parse(access).unwrap().writable() {
+            let foreign =
+                crate::workspace_lease::RuntimeLeaseGuard::acquire(&root, "foreign-writer", 60)
+                    .unwrap();
+            assert_eq!(execute(json!({"operation":"send","session_id":reference.session_id,"content":"must not dispatch","request_id":"lease-rejected-request"})).unwrap_err(), "CODEX_WORKSPACE_WRITE_BUSY");
+            let empty =
+                execute(json!({"operation":"snapshot","session_id":reference.session_id})).unwrap();
+            assert_eq!(empty["messages"], json!([]));
+            drop(foreign);
+        }
         let first=execute(json!({"operation":"send","session_id":reference.session_id,"content":"first","request_id":"first-provider-request"})).unwrap();
         assert_eq!(first["result"]["value"]["turn_id"], "native-turn-1");
+        if Access::parse(access).unwrap().writable() {
+            assert!(crate::workspace_lease::RuntimeLeaseGuard::acquire(
+                &root,
+                "competing-active-turn",
+                60,
+            )
+            .is_err());
+        }
         let deadline = Instant::now() + Duration::from_secs(5);
         loop {
             let visible =
@@ -1656,7 +2214,9 @@ holdInterrupt=false;finishInterrupt();reply(m.id,{});return;
             .rpc
             .call("fixture/finishInterrupt", json!({}))
             .unwrap();
-        let second=execute(json!({"operation":"send","session_id":reference.session_id,"content":"second","request_id":"second-provider-request"})).unwrap();
+        // A send payload cannot replace the immutable ledger choice, including
+        // on a resumed legacy text/workspace thread.
+        let second=execute(json!({"operation":"send","session_id":reference.session_id,"content":"second","request_id":"second-provider-request","execution_access":"full_access"})).unwrap();
         assert_eq!(second["result"]["value"]["turn_id"], "native-turn-2");
         let snapshot =
             execute(json!({"operation":"snapshot","session_id":reference.session_id})).unwrap();

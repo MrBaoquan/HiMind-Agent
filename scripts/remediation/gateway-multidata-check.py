@@ -61,7 +61,7 @@ validations = [
 for index, expression in enumerate(validations, 1):
     logfile = out / f'multidata-result-check-{index}.log'
     with logfile.open('w', encoding='utf-8') as log:
-        code = subprocess.run(['python', '-c', expression], env=env, stdout=log, stderr=subprocess.STDOUT).returncode
+        code = subprocess.run([sys.executable, '-c', expression], env=env, stdout=log, stderr=subprocess.STDOUT).returncode
         log.write(f'EXIT_CODE={code}\n')
     checks.append(dict(command=f'python -c "{expression}"', exit_code=code, evidence=str(logfile).replace('\\', '/')))
     if code:

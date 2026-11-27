@@ -352,8 +352,10 @@
 .schedule-detail-panel { display: flex; flex-direction: column; overflow: hidden !important; }
 /* 底部留出 sticky 操作栏的高度：否则滚到底时最后一行表单会被操作栏压住。 */
 .schedule-detail-scroll { min-height: 0; flex: 1 1 auto; overflow-y: auto; overscroll-behavior: contain; padding-right: 6px; padding-bottom: 56px; scrollbar-gutter: stable; }
-.workflow-run-hero { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; }
+.workflow-run-hero { display: flex; flex-wrap: wrap; align-items: flex-start; justify-content: space-between; gap: 12px; }
 .workflow-run-hero > div { min-width: 0; }
+.workflow-run-hero > div:first-child { flex: 1 1 240px; }
+.workflow-run-hero > div:first-child > span { overflow-wrap: anywhere; }
 .workflow-run-hero span { color: var(--text-muted); font-size: 11px; font-family: Consolas, monospace; }
 .workflow-run-hero h2 { margin: 4px 0 0; font-size: 19px; font-weight: 600; }
 .workflow-run-hero p { margin: 6px 0 0; color: var(--text-muted); font-size: 12px; }
@@ -1395,8 +1397,29 @@ button:focus-visible, input:focus-visible, select:focus-visible { outline: 2px s
   .app-menu-brand { min-width: 0; margin-right: var(--space-2); }
   .app-menu-brand strong { display: none; }
 }
+
+.app-status-chip.running svg { color: currentColor; }
+.app-status-chip-icon { display: inline-flex; }
+/* 顶栏是常驻位置：有任务在跑时图标要持续转，否则用户扫一眼看不出「还活着」。 */
+.app-status-chip-icon.is-live svg { animation: spin 1.1s linear infinite; }
+
+/* Keep every titlebar command reachable at the native 360px minimum and 320px reflow. */
+@media (max-width: 760px) {
+  .shell:not(.conversation-shell) .app-menu-bar { padding-inline: var(--space-2); }
+  .shell:not(.conversation-shell) .app-menu-brand { display: none; }
+  .shell:not(.conversation-shell) .app-sidebar-toggle { margin-right: 0; }
+  .shell:not(.conversation-shell) .app-menu-group { flex: 0 0 auto; }
+  .shell:not(.conversation-shell) .app-menu-group > button { min-height: 32px; padding-inline: var(--space-1); }
+  .shell:not(.conversation-shell) .app-menu-group > button > svg { display: none; }
+  .shell:not(.conversation-shell) .app-menu-drag-space { min-width: 0; }
+  .shell:not(.conversation-shell) .app-status-chip { width: 32px; height: 32px; justify-content: center; margin: 0; padding: 0; }
+  .shell:not(.conversation-shell) .app-status-chip > span:not(.app-status-chip-icon) { display: none; }
+  .shell:not(.conversation-shell) .app-window-controls { flex: 0 0 auto; margin-left: 0; }
+  .shell:not(.conversation-shell) .app-window-control { width: 32px; flex: 0 0 32px; }
+  .shell:not(.conversation-shell) .app-menu-dropdown { position: fixed; top: 42px; left: var(--space-2); max-width: calc(100vw - 2 * var(--space-2)); }
+}
 @media (prefers-reduced-motion: reduce) {
-  .app-title-actions .busy-indicator { animation: none; }
+  .app-title-actions .busy-indicator, .app-status-chip-icon.is-live svg { animation: none; }
   .app-status-chip, .app-help-button { transition: none; }
 }
 /* 侧栏顶部留白：标题栏 42px 之后再留 20 + 16，避免第一项贴着窗口上沿。 */
@@ -1884,6 +1907,32 @@ button:focus-visible, input:focus-visible, select:focus-visible { outline: 2px s
 .mission-confirmation.is-pending { border-left-color: var(--warning); background: var(--warning-soft); }
 .mission-confirmation code { color: var(--text-muted); font-size: 10px; }
 .mission-confirmation small { overflow-wrap: anywhere; }
+/* Plan review facts use existing surface, type and status tokens. */
+.mission-plan-fingerprint { display: grid; gap: 4px; min-width: 0; }
+.mission-plan-fingerprint > div { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; }
+.mission-plan-fingerprint .btn { min-height: 40px; gap: 4px; font-size: var(--fs-meta); }
+.mission-plan-fingerprint code { display: block; white-space: normal; overflow-wrap: anywhere; user-select: text; font-size: var(--fs-meta); color: var(--text); }
+.mission-plan-fingerprint code:focus-visible { outline: 2px solid var(--primary); outline-offset: 2px; border-radius: var(--radius); }
+.mission-plan-fingerprint > small { font-size: var(--fs-meta); }
+.mission-plan-approval, .mission-plan-approval .mission-confirmation { min-width: 0; }
+.mission-plan-approval > .btn { min-width: 0; max-width: 100%; width: 100%; height: auto; min-height: 40px; white-space: normal; overflow-wrap: anywhere; }
+.mission-plan-approval > .btn svg { flex-shrink: 0; }
+.mission-plan-workspace dl { display: grid; gap: 8px; margin: 0; }
+.mission-plan-workspace dl > div { display: grid; gap: 4px; min-width: 0; }
+.mission-plan-workspace dt, .mission-plan-workspace > small, .mission-plan-workspace details > small { color: var(--text-muted); font-size: var(--fs-meta); }
+.mission-plan-workspace dd { min-width: 0; margin: 0; color: var(--text); font-size: var(--fs-meta); }
+.mission-plan-workspace code, .mission-task-scope span { white-space: normal; overflow-wrap: anywhere; }
+.mission-plan-workspace summary { min-height: 40px; display: flex; align-items: center; cursor: pointer; color: var(--text); font-size: var(--fs-meta); }
+.mission-plan-workspace summary::before { content: '›'; margin-right: 8px; }
+.mission-plan-workspace details[open] > summary::before { content: '⌄'; }
+.mission-task-scope { display: grid; gap: 4px; min-width: 0; color: var(--text-muted); font-size: var(--fs-meta); line-height: 1.55; }
+.mission-workspace-aside .mission-task-row.task-proposed { grid-template-columns: minmax(0, 1fr); gap: 8px; }
+.mission-workspace-aside .task-proposed > div { min-width: 0; }
+.mission-workspace-aside .task-proposed small, .mission-workspace-aside .task-proposed em, .mission-workspace-aside .task-proposed strong { white-space: normal; overflow-wrap: anywhere; }
+.mission-workspace-aside .mission-execution-editor { grid-template-columns: minmax(0, 1fr); }
+.mission-workspace-aside .mission-execution-editor .btn { width: 100%; height: auto; min-height: 40px; max-width: 100%; white-space: normal; overflow-wrap: anywhere; }
+.mission-workspace-aside .mission-execution-editor select { width: 100%; max-width: 100%; min-height: 32px; }
+
 .mission-path-authorization { grid-column: 1 / -1; }
 .mission-path-choice-list { display: grid; gap: 6px; }
 .mission-path-choice { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; padding: 8px; border: 1px solid var(--border); border-radius: var(--radius); background: var(--surface); }
@@ -3401,7 +3450,7 @@ tr:last-child td { border-bottom: 0; }
 .extension-source-empty { display: grid; justify-items: center; gap: 6px; padding: 20px 16px; color: var(--text-muted); }
 .extension-source-empty strong { color: var(--text); font-size: 12px; }
 .extension-source-empty small { max-width: 340px; text-align: center; font-size: 11px; line-height: 1.5; }
-.development-toolbar { min-height: 42px; display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 12px; border-bottom: 1px solid var(--border); }
+.development-toolbar { flex-shrink: 0; min-height: 42px; display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 12px; border-bottom: 1px solid var(--border); }
 /* 这一页的主结构：左栏是"我有哪些开发目录"，右栏是选中那个目录里的扩展。
    工作区是一等实体，所以它有自己的栏位，而不是塞进一行上下文条或一个下拉。 */
 .development-body { min-width: 0; min-height: 0; flex: 1; display: grid; grid-template-columns: minmax(0, 1fr); overflow: hidden; }
@@ -3433,7 +3482,7 @@ tr:last-child td { border-bottom: 0; }
 .development-workspace-copy small { min-width: 0; overflow: hidden; color: var(--text-subtle); font-size: 11px; text-overflow: ellipsis; white-space: nowrap; }
 .development-workspace-copy small.is-problem { color: #b45309; }
 .development-workspace-actions { flex: 0 0 auto; display: flex; align-items: center; gap: var(--space-2); }
-.development-toolbar-actions { display: flex; align-items: center; gap: 12px; }
+.development-toolbar-actions { display: flex; align-items: center; min-width: 0; gap: 12px; }
 .development-build-split { display: inline-flex; align-items: stretch; gap: 0; }
 .development-build-split > .btn:first-child { border-top-right-radius: 0; border-bottom-right-radius: 0; }
 .development-build-split > .action-menu { margin-left: -1px; }
@@ -3538,7 +3587,7 @@ tr:last-child td { border-bottom: 0; }
 .development-invitation-list strong { font-size: 12px; }
 .development-invitation-list small { color: var(--text-muted); font-size: 11px; }
 .development-invitations > .development-inline-error { grid-column: 1 / -1; margin: 0; }
-.development-search { width: 220px; height: 32px; display: flex; align-items: center; gap: var(--space-2); padding: 0 8px; border: 1px solid var(--border-strong); border-radius: var(--radius); color: var(--text-muted); background: var(--surface); }
+.development-search { width: 220px; max-width: 100%; height: 32px; display: flex; align-items: center; gap: var(--space-2); padding: 0 8px; border: 1px solid var(--border-strong); border-radius: var(--radius); color: var(--text-muted); background: var(--surface); }
 .development-search input { width: 100%; height: 28px; padding: 0; border: 0; outline: 0; background: transparent; font-size: 12px; }
 .development-workspace { min-width: 0; min-height: 0; flex: 1; display: grid; grid-template-columns: minmax(220px, 265px) minmax(0, 1fr); overflow: hidden; border: 1px solid var(--border); border-radius: var(--radius-lg); background: var(--surface); }
 .development-project-list { min-width: 0; min-height: 0; display: grid; grid-template-rows: 42px minmax(0, 1fr); border-right: 1px solid var(--border); background: var(--surface-muted); }
@@ -3567,7 +3616,7 @@ tr:last-child td { border-bottom: 0; }
 .development-row-state[data-state="progress"] { color: var(--primary); }
 .development-row-state[data-state="progress"] .status-dot { background: var(--primary); animation: live-breathe 1.6s ease-in-out infinite; }
 .development-project-detail { min-width: 0; min-height: 0; display: flex; flex-direction: column; overflow: hidden; container: detail-pane / inline-size; }
-.development-detail-header { min-height: 72px; display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px 12px; padding: var(--space-3) var(--space-4) var(--space-2); }
+.development-detail-header { flex-shrink: 0; min-height: 72px; display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px 12px; padding: var(--space-3) var(--space-4) var(--space-2); }
 .development-detail-title { min-width: 0; flex: 1 1 220px; display: flex; align-items: center; gap: var(--space-2); }
 .development-detail-title > div { min-width: 0; display: grid; gap: 3px; }
 .development-detail-title > div > div { min-width: 0; display: flex; align-items: center; gap: var(--space-2); }
@@ -3575,6 +3624,7 @@ tr:last-child td { border-bottom: 0; }
 .development-detail-title small { color: var(--text-muted); font-size: 11px; }
 .development-detail-actions { display: flex; align-items: center; flex-wrap: wrap; justify-content: flex-end; gap: var(--space-2); margin-left: auto; }
 .development-detail-actions .btn { flex: 0 0 auto; }
+.development-build-button[aria-busy="true"]:disabled { opacity: 1; cursor: progress; }
 .development-detail-tabs { flex: 0 0 auto; margin: 0 16px; }
 .development-detail-tabs button { display: inline-flex; align-items: center; gap: var(--space-1); }
 .tab-alert { width: 6px; height: 6px; border-radius: 50%; background: var(--warning); }
@@ -3634,13 +3684,13 @@ tr:last-child td { border-bottom: 0; }
 .development-build-summary > .development-activation-facts > span > em { flex: 0 0 auto; color: var(--text-subtle); font-style: normal; }
 .development-build-summary > .development-activation-facts > span[data-state="warn"] { color: var(--warning-strong); }
 .development-build-summary > .development-activation-facts > span[data-state="waiting"] > em { color: var(--text-subtle); }
-.development-build-progress { min-height: 58px; display: flex; align-items: center; justify-content: space-between; gap: var(--space-4); padding: var(--space-2) var(--space-3); border-bottom: 1px solid var(--primary-border); background: var(--primary-soft); }
+.development-build-progress { flex-shrink: 0; min-height: 58px; display: flex; align-items: center; justify-content: space-between; gap: var(--space-4); padding: var(--space-2) var(--space-3); border-bottom: 1px solid var(--primary-border); background: var(--primary-soft); }
 .development-build-progress-copy { min-width: 0; display: flex; align-items: center; gap: var(--space-2); color: var(--primary); }
 .development-build-progress-copy > div { min-width: 0; display: grid; gap: 2px; }
 .development-build-progress-copy strong { color: var(--text); font-size: 12px; }
 .development-build-progress-copy small { color: var(--text-muted); font-size: 11px; }
-.development-build-progress ol { display: flex; align-items: center; gap: var(--space-4); margin: 0; padding: 0; list-style: none; }
-.development-build-progress li { position: relative; min-width: 43px; display: flex; align-items: center; gap: var(--space-1); color: var(--text-muted); font-size: 11px; }
+.development-build-progress ol { display: flex; flex: 0 0 auto; align-items: center; gap: var(--space-4); margin: 0; padding: 0; list-style: none; }
+.development-build-progress li { position: relative; display: flex; align-items: center; gap: var(--space-1); color: var(--text-muted); font-size: 11px; white-space: nowrap; }
 .development-build-progress li:not(:last-child)::after { content: ''; position: absolute; left: calc(100% + 3px); width: 12px; height: 1px; background: var(--border-strong); }
 .development-build-progress li > span { width: 18px; height: 18px; display: grid; place-items: center; border: 1px solid var(--border-strong); border-radius: 50%; background: var(--surface); font-size: 11px; }
 .development-build-progress li.active { color: var(--primary); font-weight: 600; }
@@ -3962,12 +4012,21 @@ tr:last-child td { border-bottom: 0; }
 @container detail-pane (max-width: 640px) {
   .plugin-product-header { flex-direction: column; align-items: stretch; gap: var(--space-2); }
   .plugin-product-header > .actions-row { width: 100%; justify-content: flex-start; }
-  .development-detail-header { align-items: flex-start; flex-direction: column; gap: var(--space-2); }
+  /* Keep title and actions in one column even when the scroll area is short. */
+  .development-detail-header { align-items: flex-start; flex-flow: column nowrap; gap: var(--space-2); }
   .development-detail-title { width: 100%; flex: 0 1 auto; }
   .development-detail-actions { width: 100%; margin-left: 0; justify-content: flex-start; }
   /* 按钮按内容宽度排布：默认 1280 窗口下详情列有 505px，三个动作本来能同排；
      只有真正放不下时才自然换行，不再把主操作拉满整行。 */
   .development-detail-actions > .btn { flex: 0 0 auto; justify-content: center; }
+}
+
+@container detail-pane (max-width: 420px) {
+  .development-build-progress { align-items: flex-start; flex-direction: column; gap: var(--space-2); }
+  .development-build-progress ol { max-width: 100%; flex-wrap: wrap; gap: var(--space-1) var(--space-3); }
+  .development-build-progress li::after { display: none; }
+  .development-detail-tabs { flex-wrap: wrap; row-gap: 0; }
+  .development-detail-tabs button { white-space: nowrap; }
 }
 
 /* At the minimum desktop size the compact header still has enough horizontal
@@ -4667,14 +4726,31 @@ tr:last-child td { border-bottom: 0; }
   .instruction-panel { margin-bottom: 6px; }
   .instruction-panel-head { min-height: 36px; }
   .instruction-panel-title small { display: none; }
+}
+
+@container agent-main (min-width: 521px) and (max-width: 880px) {
   .development-workspace { grid-template-columns: minmax(210px, 240px) minmax(0, 1fr); }
   .development-project-list { max-height: none; border-right: 1px solid var(--border); border-bottom: 0; }
   .development-list-body { max-height: none; }
 }
 
+@container agent-main (max-width: 520px) {
+  .development-page .development-workspace { grid-template-columns: minmax(0, 1fr); overflow: visible; }
+  .development-body { overflow: visible; }
+  .development-main { overflow: visible; }
+  .development-page .compact-master-detail > aside { max-height: none; border-right: 0; }
+  .development-page .development-list-body { max-height: none; }
+  .development-workspace-actions, .development-page .page-header .page-actions { flex-wrap: wrap; }
+  /* Keep the live build status visible before the stacked title and actions. */
+  .development-project-detail > .development-build-progress { order: -1; }
+}
+
 /* Content-container responsive refinements. These breakpoints follow the
    usable workspace width after the sidebar, rather than the outer window. */
 @container agent-main (max-width: 720px) {
+  .development-toolbar .plugin-tabs { min-width: 0; flex-wrap: wrap; gap: 0 var(--space-2); }
+  .development-toolbar .plugin-tabs button { white-space: nowrap; }
+
   .mcp-test-result { align-items: flex-start; flex-wrap: wrap; }
   .mcp-test-result strong { width: 100%; margin-left: 25px; }
   .account-blocker { align-items: flex-start; flex-wrap: wrap; }
@@ -5561,7 +5637,7 @@ img { outline: 1px solid rgba(0, 0, 0, .1); outline-offset: -1px; }
     animation-iteration-count: 1 !important;
     transition-duration: .01ms !important;
   }
-  .busy-indicator, .nav-live-dot, .workflow-run-pulse,
+  .nav-live-dot, .workflow-run-pulse,
   .workflow-run-step-timeline > div.is-running::after,
   .workflow-run-step-timeline > div.active i,
   .workflow-run-step-timeline > div.waiting i,
@@ -5573,6 +5649,9 @@ img { outline: 1px solid rgba(0, 0, 0, .1); outline-offset: -1px; }
   .workspace-status-pill.ready i {
     animation: none !important;
   }
+  /* Keep the essential indeterminate-progress cue moving; nearby status text
+     remains the accessible description when motion is reduced. */
+  .busy-indicator { animation: spin .8s linear infinite !important; }
   /* 减少动效时只保留透明度过渡，位移与缩放一律停用。 */
   .btn:active:not(:disabled),
   .sidebar nav button:active { transform: none; }
@@ -6136,9 +6215,23 @@ img { outline: 1px solid rgba(0, 0, 0, .1); outline-offset: -1px; }
 .mission-task-selection input { width: 16px; height: 16px; }
 
 /* Mission assignment: configuration is visibly distinct from consent. */
-.collaboration-assignment-dialog { width: min(1040px, calc(100vw - 32px)); }
+.collaboration-assignment-dialog { width: min(1040px, calc(100vw - 32px)); grid-template-columns: minmax(0, 1fr); overflow-wrap: anywhere; }
+.collaboration-assignment-dialog > header > div { min-width: 0; }
+.collaboration-assignment-dialog > header > .btn { flex-shrink: 0; }
 .collaboration-assignment-list { display: grid; gap: 8px; }
-.collaboration-assignment-role { min-width: 0; display: grid; grid-template-columns: minmax(160px, 1.15fr) repeat(4, minmax(130px, 1fr)); gap: 8px; align-items: end; padding: 10px; border: 1px solid var(--border); border-radius: var(--radius); background: var(--surface); }
+.mission-workspace-aside .mission-task-row { grid-template-columns: minmax(0, 1fr); gap: 8px; }
+.mission-workspace-aside .mission-task-row > div { min-width: 0; }
+.mission-workspace-aside .mission-task-row > .mission-task-status { justify-self: start; max-width: 100%; white-space: normal; overflow-wrap: anywhere; }
+.mission-workspace-aside .mission-task-row .task-facts { grid-template-columns: minmax(0, 1fr); }
+.workflow-executor-facts { min-width: 0; display: grid; gap: 8px; }
+.workflow-executor-record { min-width: 0; overflow-wrap: anywhere; }
+.workflow-executor-record > summary { cursor: pointer; }
+.workflow-executor-record dl { display: grid; gap: 6px; min-width: 0; margin: 10px 0; }
+.workflow-executor-record dl > div { display: flex; flex-wrap: wrap; gap: 4px 8px; min-width: 0; }
+.workflow-executor-record dt { flex: 0 1 100px; min-width: 0; }
+.workflow-executor-record dd { flex: 1 1 160px; margin: 0; min-width: 0; }
+.workflow-executor-record code { white-space: normal; overflow-wrap: anywhere; }
+.collaboration-assignment-role { min-width: 0; display: grid; grid-template-columns: minmax(160px, 1.15fr) repeat(5, minmax(110px, 1fr)); gap: 8px; align-items: start; padding: 10px; border: 1px solid var(--border); border-radius: var(--radius); background: var(--surface); }
 .collaboration-assignment-role > div { min-width: 0; display: grid; gap: 3px; }
 .collaboration-assignment-role strong { font-size: var(--fs-meta); }
 .collaboration-assignment-role small { color: var(--text-muted); font-size: var(--fs-meta); line-height: 1.45; }
@@ -6259,6 +6352,7 @@ img { outline: 1px solid rgba(0, 0, 0, .1); outline-offset: -1px; }
 .mission-budget-summary p { color: var(--text-muted); font-size: 12px; line-height: 1.6; }
 .mission-delivery-group { border-top: 1px solid var(--border); }
 .mission-delivery-group > summary, .mission-evidence-history > summary { padding: 12px 4px; min-height: 40px; cursor: pointer; font-size: 13px; overflow-wrap: anywhere; }
+.mission-published-artifact > summary { padding-inline: 0; }
 .mission-delivery-group > summary:focus-visible, .mission-evidence-history > summary:focus-visible { outline: 2px solid var(--primary); outline-offset: -2px; }
 .mission-attempt-evidence { min-width: 0; padding-block: 8px 16px; }
 .mission-attempt-evidence + .mission-attempt-evidence { border-top: 1px solid var(--border); }
@@ -6295,10 +6389,10 @@ img { outline: 1px solid rgba(0, 0, 0, .1); outline-offset: -1px; }
 .mission-work-section-head h3 { margin:0; font-size:14px; }
 .mission-work-section-head span,.mission-work-activity,.mission-handoff-line { color:var(--text-muted); font-size:var(--fs-meta); }
 .mission-work-grid { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:12px; }
-.mission-work-card { display:flex; min-width:0; flex-direction:column; align-items:stretch; gap:12px; padding:16px; border:1px solid var(--border); border-radius:var(--radius); background:var(--surface); text-align:left; transition:border-color .18s ease,background-color .18s ease,transform .18s ease; }
+.mission-work-card { display:flex; min-width:0; flex-direction:column; align-items:stretch; gap:12px; padding:16px; border:1px solid var(--border); border-radius:var(--radius); background:var(--surface); text-align:left; white-space:normal; overflow-wrap:anywhere; transition:border-color .18s ease,background-color .18s ease,transform .18s ease; }
 .mission-work-card:hover { border-color:var(--primary-border); background:var(--surface-raised,var(--surface)); transform:translateY(-1px); }
 .mission-work-card.is-running { border-top:2px solid var(--primary); padding-top:15px; }
-.mission-work-card-head { display:flex; min-width:0; align-items:center; gap:10px; }
+.mission-work-card-head { display:flex; min-width:0; align-items:center; flex-wrap:wrap; gap:10px; }
 .mission-expert-avatar { display:grid; width:36px; height:36px; flex:0 0 36px; place-items:center; border-radius:10px; background:var(--primary-soft); color:var(--primary); font-size:12px; font-weight:650; }
 .mission-work-expert { min-width:0; flex:1; color:var(--text); font-size:12px; }
 .mission-work-expert small { display:block; color:var(--text-muted); font-size:11px; }
@@ -6371,7 +6465,7 @@ img { outline: 1px solid rgba(0, 0, 0, .1); outline-offset: -1px; }
 .task-center-page.is-mission-workspace { flex:1; min-height:0; display:flex; flex-direction:column; overflow:hidden; }
 .mission-workbench { flex:1; min-height:0; display:flex; flex-direction:column; overflow:hidden; gap:10px; }
 .mission-workbench > :not(.mission-desktop-workspace) { flex:none; }
-.mission-workbench > .mission-detail-head { gap:10px; }
+.mission-workbench > .mission-detail-head { position:relative; gap:10px; }
 .mission-workbench > .mission-detail-head > .collaboration-task-status { margin-right:auto; }
 .mission-workbench .mission-detail-hero { padding-bottom:8px; }
 .mission-workbench .mission-detail-hero h2 { margin:0 0 5px; }
@@ -6380,8 +6474,11 @@ img { outline: 1px solid rgba(0, 0, 0, .1); outline-offset: -1px; }
 .mission-workbench > .mission-current-action { padding:8px 12px; }
 .mission-workbench > .mission-current-action p:empty { display:none; }
 .mission-workbench > .mission-detail-hero p { max-height:3.1em; overflow:auto; }
-.mission-workbench > .mission-detail-head .mission-more-actions { position:relative; }
-.mission-workbench > .mission-detail-head .mission-more-actions[open] { position:absolute; right:35px; top:35px; z-index:8; max-width:300px; padding:12px; background:var(--surface); border:1px solid var(--border); border-radius:var(--radius); box-shadow:0 8px 25px #0002; }
+.mission-workbench > .mission-detail-head .mission-more-actions { position:static; display:block; flex:none; }
+.mission-workbench > .mission-detail-head .mission-more-actions > summary { white-space:nowrap; }
+.mission-actions-menu { position:absolute; inset-block-start:calc(100% + 6px); inset-inline-end:0; z-index:8; display:grid; gap:8px; width:min(300px,100%); max-height:min(440px,60vh); overflow:auto; padding:12px; background:var(--surface); border:1px solid var(--border); border-radius:var(--radius); box-shadow:0 8px 25px #0002; }
+.mission-actions-menu > .btn { margin:0; justify-self:start; max-width:100%; white-space:normal; }
+.mission-actions-menu > p { margin:4px 0; }
 .mission-desktop-workspace { display:grid; flex:1; grid-template-columns:minmax(0,1fr); gap:16px; min-width:0; min-height:0; position:relative; overflow:hidden; }
 .mission-desktop-workspace.has-context-panel { grid-template-columns:minmax(0,1fr) minmax(340px,380px); }
 .mission-workspace-main { min-width:0; min-height:0; overflow:auto; scrollbar-gutter:stable; padding-right:4px; }
@@ -6403,11 +6500,16 @@ img { outline: 1px solid rgba(0, 0, 0, .1); outline-offset: -1px; }
 .mission-workspace-aside .mission-secondary-panel { overflow:auto; margin:0; padding:12px; border:0; border-radius:0; min-height:0; }
 .mission-workspace-aside .mission-detail-grid { grid-template-columns:minmax(0,1fr); }
 .mission-desktop-workspace.has-context-panel .mission-work-grid { grid-template-columns:repeat(auto-fit,minmax(240px,1fr)); }
+/* Overlay context drawers use the workbench height below wrapped page chrome. */
 @container agent-main (max-width: 900px) {
+  .mission-workbench { position:relative; }
+  .mission-desktop-workspace { position:static; }
   .mission-desktop-workspace.has-context-panel { grid-template-columns:minmax(0,1fr); }
   .mission-workspace-aside { position:absolute; inset:0 0 0 auto; width:min(440px,100%); z-index:5; box-shadow:-10px 0 30px #0002; }
 }
 @media (max-width: 900px) {
+  .mission-workbench { position:relative; }
+  .mission-desktop-workspace { position:static; }
   .mission-desktop-workspace.has-context-panel { grid-template-columns:minmax(0,1fr); }
   .mission-workspace-aside { position:absolute; inset:0 0 0 auto; width:min(440px,100%); z-index:5; box-shadow:-10px 0 30px #0002; }
 }
@@ -6415,4 +6517,11 @@ img { outline: 1px solid rgba(0, 0, 0, .1); outline-offset: -1px; }
   .mission-workspace-aside .mission-coordination > header { display:none; }
   .mission-workspace-aside .mission-coordination textarea { height:56px; }
   .mission-workbench > .mission-detail-hero p { max-height:1.55em; }
+}
+
+/* Keep task actions readable when the Mission header wraps on narrow windows. */
+@media (max-width: 480px) {
+  .mission-workbench > .mission-detail-head { flex-wrap: wrap; }
+  .mission-workbench > .mission-detail-head > .mission-more-actions { flex: 0 0 auto; margin-left: auto; }
+  .mission-workbench > .mission-detail-head > .mission-more-actions > summary { white-space: nowrap; }
 }

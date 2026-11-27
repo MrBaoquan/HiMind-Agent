@@ -4,7 +4,9 @@
 use super::Schedule;
 use crate::approval::manager::ApprovalManager;
 use crate::approval::types::{ApprovalFactStatus, ApprovalSubject};
-use crate::mission::schedule_authorization::{sha256, AuthorizationRef, CandidatePolicy};
+use crate::mission::schedule_authorization::{
+    sha256, AuthorizationRef, CandidatePolicy, NativeExecutionPolicy, NATIVE_POLICY,
+};
 use crate::mission::{MissionBudget, MissionStore, MissionView};
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use serde::{Deserialize, Serialize};
@@ -12,6 +14,8 @@ use serde_json::{json, Value};
 use std::error::Error;
 use std::path::PathBuf;
 use std::time::Duration;
+
+pub(crate) mod continuation;
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
@@ -57,6 +61,9 @@ pub(crate) fn ensure_source_idle(source_root: &str) -> Result<()> {
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Request {
+    /// New grants require an explicit native contract version.
+    #[serde(default)]
+    pub contract_version: String,
     pub schedule_id: String,
     pub template_mission_id: String,
     pub read_paths: Vec<String>,
@@ -92,6 +99,8 @@ pub(crate) struct Binding {
     pub planning_started_at: Option<u64>,
     #[serde(default)]
     pub deadline_at: Option<u64>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub continuation_id: String,
 }
 
 /// One persisted wall-clock deadline includes freezing, planning, format retry,
@@ -128,7 +137,10 @@ fn open() -> Result<Connection> {
         CREATE TABLE IF NOT EXISTS schedule_candidate_bindings(
             occurrence_id TEXT PRIMARY KEY, schedule_id TEXT NOT NULL,
             authorization_id TEXT NOT NULL REFERENCES schedule_authorizations(id),
-            binding_json TEXT NOT NULL);",
+            binding_json TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS schedule_candidate_continuations(
+            id TEXT PRIMARY KEY, occurrence_id TEXT NOT NULL, contract_json TEXT NOT NULL,
+            approval_id TEXT NOT NULL DEFAULT '', status TEXT NOT NULL DEFAULT 'pending');",
     )?;
     Ok(connection)
 }
@@ -212,21 +224,99 @@ fn verify_schedule(record: &AuthorizationRecord) -> Result<Schedule> {
 /// supply or replace expert, model, workflow, source-root or approval facts.
 pub(crate) fn request(input: &Value, now: u64) -> Result<Value> {
     let request: Request = serde_json::from_value(input.clone())?;
+    if request.contract_version != NATIVE_POLICY {
+        return Err("新预授权必须明确使用 scheduled_candidate_policy.v2 原生合同".into());
+    }
+    request_contract(request, NATIVE_POLICY, now)
+}
+
+fn request_contract(request: Request, version: &str, now: u64) -> Result<Value> {
     let current = schedule(&request.schedule_id)?;
     if !super::scheduled_mission::contains_mission(&current.id, &request.template_mission_id)? {
         return Err("预授权模板必须来自该计划的真实触发历史".into());
     }
-    let template = MissionStore::open_default()?.get(&request.template_mission_id)?;
+    let store = MissionStore::open_default()?;
+    let template = store.get(&request.template_mission_id)?;
+    let handoff = template
+        .handoff
+        .as_ref()
+        .filter(|handoff| handoff.source_client == "scheduler")
+        .ok_or("预授权模板必须是人工确认的定时任务")?;
+    let target = super::scheduled_mission::human_confirm_draft_target(
+        &handoff.source_reference,
+        &template.mission_id,
+    )?;
+    let workspace_matches = if store.prepared_workspace(&template.mission_id)?.is_some() {
+        store
+            .require_confirmed_draft_workspace(&template)?
+            .is_some_and(|proof| proof.target == target)
+    } else {
+        // Existing confirmed templates may predate independent preparation.
+        // They supply the team and method only, never an executable worktree.
+        template.workspace == target.workspace
+    };
     if template.confirmation.is_none()
+        || !workspace_matches
+        || target.schedule_id != current.id
+        || target.workspace_id != current.target_id
+        || current.input["project_id"].as_str() != Some(target.project_id.as_str())
         || !crate::workspace_registry::paths_equal(
-            &template.workspace.root,
+            &target.workspace.root,
             &current.mission_workspace_root,
         )
     {
         return Err("请先在该计划的人工任务中确认团队和计划；模板必须绑定相同源工作区".into());
     }
+    let native = if version == NATIVE_POLICY {
+        if template.workspace.execution_mode != "native_tools"
+            || target.workspace.execution_mode != "native_tools"
+            || template.workspace.permission_mode != target.workspace.permission_mode
+        {
+            return Err("v2 原生合同必须来自已确认、权限一致的 native_tools 定时模板".into());
+        }
+        let proposal = store
+            .proposed_plan(&template.mission_id)?
+            .ok_or("原生预授权模板缺少已确认的完整计划")?;
+        let selected = template
+            .confirmation
+            .as_ref()
+            .unwrap()
+            .selected_task_ids
+            .iter()
+            .collect::<std::collections::BTreeSet<_>>();
+        if selected != proposal.tasks.iter().map(|task| &task.id).collect() {
+            return Err("原生预授权模板必须确认完整任务集合，不能隐藏未确认任务".into());
+        }
+        let mut checks = proposal
+            .tasks
+            .iter()
+            .flat_map(|task| task.required_checks.iter())
+            .map(|command| command.trim().to_string())
+            .collect::<Vec<_>>();
+        checks.sort();
+        checks.dedup();
+        Some(NativeExecutionPolicy::for_roles(
+            &template
+                .assignment
+                .as_ref()
+                .ok_or("模板缺少固定团队")?
+                .roles,
+            &template.workspace.permission_mode,
+            checks,
+        )?)
+    } else {
+        if !template.workspace.execution_mode.is_empty()
+            || !target.workspace.execution_mode.is_empty()
+        {
+            return Err(
+                "原生模板需要显式请求 scheduled_candidate_policy.v2；旧 v1 不授予原生执行权限"
+                    .into(),
+            );
+        }
+        None
+    };
     let policy = CandidatePolicy {
-        schema_version: "scheduled_candidate_policy.v1".into(),
+        schema_version: version.into(),
         schedule_id: current.id.clone(),
         schedule_sha256: schedule_sha256(&current)?,
         project_id: current.input["project_id"]
@@ -251,8 +341,16 @@ pub(crate) fn request(input: &Value, now: u64) -> Result<Value> {
         expires_at: request.expires_at,
         max_occurrences: request.max_occurrences,
         delivery: "candidate_review".into(),
-        checks: vec!["host.diff-check.v1".into(), "read-only-review.v1".into()],
+        checks: vec![
+            if native.is_some() {
+                "host.required-checks.v1".into()
+            } else {
+                "host.diff-check.v1".into()
+            },
+            "read-only-review.v1".into(),
+        ],
         overlap: "skip".into(),
+        native,
     };
     policy.validate(now)?;
     let hash = sha256(&policy)?;
@@ -275,14 +373,40 @@ pub(crate) fn request(input: &Value, now: u64) -> Result<Value> {
         (id, revision)
     };
     tx.commit()?;
+    let approval_detail = if let Some(native) =
+        policy.native.as_ref().filter(|_| policy.is_native())
+    {
+        format!("执行器 {} 使用原生开发工具在独立候选目录完成目标、实际运行已冻结的功能检查，并由宿主组织只读规划和独立只读复核。完全访问下候选目录只是开发与归属位置，不是文件系统沙箱；不会自动应用源目录。实现的原生审批映射为 {}，规划和复核使用执行器只读策略；网络沿用执行器配置且不保证隔离，不承诺全部插件或额外能力可用。本版跨执行尝试自动 repair 尚未接入，失败或不确定回执保留证据并停止自动推进；原生轮次内允许测试与修复。", native.provider()?.id(), native.approval_policy)
+    } else {
+        "仅向独立候选目录生成代码，原工作区不写入，结果需人工应用。只做固定差异检查和独立只读复核；模板中的 npm/cargo 等项目脚本不会自动执行。读取范围是业务策略，不是操作系统读取沙箱。".into()
+    };
     let fact=ApprovalManager::global().begin_subject_approval(policy.subject(&id,revision)?,
         format!("允许定时生成代码候选：{}",policy.title),
-        format!("仅向独立候选目录生成代码，原工作区不写入，结果需人工应用。只做固定差异检查和独立只读复核；模板中的 npm/cargo 等项目脚本不会自动执行。读取范围是业务策略，不是操作系统读取沙箱。执行 token 限额为累计停止阈值，单次推理可能超过阈值。总时限包含冻结、规划、执行及复核；规划最多两次，每次四分钟。\n完整不可变合同：\n{}",serde_json::to_string_pretty(&policy)?))?;
+        format!("{approval_detail}执行 token 限额为累计停止阈值，单次推理可能超过阈值。总时限包含冻结、规划、执行及复核；规划最多两次，每次四分钟。\n完整不可变合同：\n{}",serde_json::to_string_pretty(&policy)?))?;
     connection.execute(
         "UPDATE schedule_authorizations SET approval_id=?2 WHERE id=?1",
         params![id, fact.id],
     )?;
     get(&id, now)
+}
+
+/// Inspect the exact historical contract for handoff reconciliation. This
+/// lookup never creates or migrates a store, verifies a grant, or changes state.
+pub(super) fn record_snapshot(reference: &AuthorizationRef) -> Result<Option<AuthorizationRecord>> {
+    let path = store_path();
+    if !path.is_file() {
+        return Ok(None);
+    }
+    let connection = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    connection.busy_timeout(Duration::from_secs(3))?;
+    let item = record(&connection, &reference.id)?;
+    if item
+        .as_ref()
+        .is_some_and(|item| item.reference != *reference)
+    {
+        return Err("历史预授权合同引用与存储内容不一致".into());
+    }
+    Ok(item)
 }
 
 /// Polling may materialize a grant only after the global manager verifies a
@@ -352,6 +476,33 @@ pub(crate) fn active(reference: &AuthorizationRef, now: u64) -> Result<Authoriza
     Ok(item)
 }
 
+/// Prospective schedule validation runs before enable persists preauthorized
+/// mode. Verify the exact approved v2 contract without calling active(), whose
+/// current-schedule check intentionally requires that final persisted mode.
+pub(crate) fn validate_native_reference(
+    reference: &AuthorizationRef,
+    execution_mode: &str,
+    permission_mode: &str,
+    now: u64,
+) -> Result<()> {
+    let connection =
+        Connection::open_with_flags(store_path(), rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    connection.busy_timeout(Duration::from_secs(3))?;
+    let item = record(&connection, &reference.id)?.ok_or("找不到已批准的原生预授权合同")?;
+    if item.reference != *reference
+        || item.status != "active"
+        || item.policy.expires_at <= now
+        || !item.policy.is_native()
+        || item.policy.execution_mode() != execution_mode
+        || item.policy.permission_mode() != permission_mode
+    {
+        return Err("原生执行模式、权限或合同引用与已批准的 v2 合同不一致".into());
+    }
+    item.policy.validate(now)?;
+    ApprovalManager::global().verify_subject_approval(&item.approval_id, &subject(&item)?)?;
+    Ok(())
+}
+
 pub(crate) fn validate_prospective_schedule(schedule: &Schedule, now: u64) -> Result<()> {
     if schedule.input["approval_policy"] != "preauthorized" {
         return Ok(());
@@ -372,6 +523,19 @@ pub(crate) fn validate_prospective_schedule(schedule: &Schedule, now: u64) -> Re
 }
 
 pub(crate) fn enable(id: &str, now: u64) -> Result<Value> {
+    enable_with_scheduler(id, now, super::set)
+}
+
+#[cfg(test)]
+fn enable_historical_fixture(id: &str, now: u64) -> Result<Value> {
+    enable_with_scheduler(id, now, super::set_historical_fixture)
+}
+
+fn enable_with_scheduler(
+    id: &str,
+    now: u64,
+    set_schedule: impl FnOnce(&Value, i64) -> Result<Value>,
+) -> Result<Value> {
     let raw = get(id, now)?;
     let item: AuthorizationRecord = serde_json::from_value(raw)?;
     if item.status != "active" {
@@ -385,7 +549,7 @@ pub(crate) fn enable(id: &str, now: u64) -> Result<Value> {
         .as_object_mut()
         .unwrap()
         .remove("mission_workspace_root");
-    super::set(&value, now as i64)?;
+    set_schedule(&value, now as i64)?;
     get(id, now)
 }
 
@@ -404,6 +568,25 @@ pub(crate) fn revoke(id: &str) -> Result<Value> {
 pub(crate) fn suspend(id: &str) -> Result<()> {
     open()?.execute("UPDATE schedule_authorizations SET status='needs_attention' WHERE id=?1 AND status='active'",[id])?;
     Ok(())
+}
+
+/// Read a committed candidate binding without creating or migrating its store.
+pub(crate) fn binding_snapshot(occurrence_id: &str) -> Result<Option<Binding>> {
+    let path = store_path();
+    if !path.is_file() {
+        return Ok(None);
+    }
+    let connection = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    connection.busy_timeout(Duration::from_secs(3))?;
+    let raw: Option<String> = connection
+        .query_row(
+            "SELECT binding_json FROM schedule_candidate_bindings WHERE occurrence_id=?1",
+            [occurrence_id],
+            |row| row.get(0),
+        )
+        .optional()?;
+    raw.map(|raw| serde_json::from_str(&raw).map_err(Into::into))
+        .transpose()
 }
 
 pub(crate) fn binding(occurrence_id: &str) -> Result<Option<Binding>> {
@@ -508,6 +691,7 @@ pub(crate) fn reserve(
             now.checked_add(u64::from(item.policy.budget.max_minutes) * 60)
                 .ok_or("代码候选时限溢出")?,
         ),
+        continuation_id: String::new(),
     };
     tx.execute("INSERT INTO schedule_candidate_bindings(occurrence_id,schedule_id,authorization_id,binding_json) VALUES(?1,?2,?3,?4)",params![occurrence_id,binding.schedule_id,reference.id,serde_json::to_string(&binding)?])?;
     tx.commit()?;
@@ -546,7 +730,10 @@ pub(crate) fn gate(mission: &MissionView, now: u64) -> Result<Option<Binding>> {
             Ok(None)
         };
     };
-    let authorization = active(&binding.authorization, now)?;
+    let authorization = authority_for_binding(&binding, now)?;
+    if !binding.continuation_id.is_empty() {
+        continuation::validate_view(&binding, mission, now)?;
+    }
     remaining_seconds(&binding, now)?;
     if mission.workspace.root != binding.candidate_root
         || crate::workspace_registry::paths_equal(
@@ -561,7 +748,8 @@ pub(crate) fn gate(mission: &MissionView, now: u64) -> Result<Option<Binding>> {
     {
         return Err("代码候选执行身份、计划或授权已改变，自动执行已停止".into());
     }
-    if mission.workspace.permission_mode != "workspace_write"
+    if mission.workspace.execution_mode != authorization.policy.execution_mode()
+        || mission.workspace.permission_mode != authorization.policy.permission_mode()
         || mission.workspace.adjustment_mode
             != crate::mission::MissionAdjustmentMode::ConfirmChanges
         || mission.workspace.read_scope != authorization.policy.read_paths
@@ -570,13 +758,13 @@ pub(crate) fn gate(mission: &MissionView, now: u64) -> Result<Option<Binding>> {
         || mission
             .assignment
             .as_ref()
-            .is_some_and(|assignment| assignment.roles != authorization.policy.roles)
+            .is_some_and(|assignment| !authorization.policy.matches_roles(&assignment.roles))
     {
         return Err("代码候选团队、方法或权限范围已变化".into());
     }
     if let Some(proposal) = MissionStore::open_default()?.proposed_plan(&mission.mission_id)? {
         authorization.policy.validate_plan(mission, &proposal)?;
-        if mission.budget.as_ref() != Some(&proposal.budget) {
+        if binding.continuation_id.is_empty() && mission.budget.as_ref() != Some(&proposal.budget) {
             return Err("代码候选执行预算已变化，需要新的人工授权".into());
         }
         if let Some(confirmation) = &mission.confirmation {
@@ -592,6 +780,8 @@ pub(crate) fn gate(mission: &MissionView, now: u64) -> Result<Option<Binding>> {
                 .collect::<std::collections::BTreeSet<_>>();
             if selected != expected
                 || confirmation.plan_sha256 != binding.plan_sha256
+                || confirmation.confirmed_by
+                    != format!("schedule-authorization:{}", binding.authorization.id)
                 || !confirmation.approved_absolute_read_paths.is_empty()
                 || !confirmation.approved_absolute_write_paths.is_empty()
                 || confirmation.approved_paths.iter().any(|path| {
@@ -615,6 +805,16 @@ pub(crate) fn gate(mission: &MissionView, now: u64) -> Result<Option<Binding>> {
     Ok(Some(binding))
 }
 
+/// A person-approved continuation applies to one existing occurrence only.
+/// It never enables the recurring schedule or mutates its original grant.
+pub(crate) fn authority_for_binding(binding: &Binding, now: u64) -> Result<AuthorizationRecord> {
+    if binding.continuation_id.is_empty() {
+        active(&binding.authorization, now)
+    } else {
+        continuation::authority(binding, now)
+    }
+}
+
 pub(crate) fn verify_source_unchanged(binding: &Binding) -> Result<()> {
     super::candidate::verify_source_unchanged(binding)
 }
@@ -626,7 +826,11 @@ pub(crate) fn pending() -> Result<Vec<Binding>> {
     let mut result = Vec::new();
     for row in statement.query_map([], |row| row.get::<_, String>(0))? {
         let item: Binding = serde_json::from_str(&row?)?;
-        if !terminal_phase(&item.phase) {
+        if !terminal_phase(&item.phase)
+            && record(&connection, &item.authorization.id)?.is_some_and(|authorization| {
+                authorization.reference == item.authorization && authorization.policy.is_native()
+            })
+        {
             result.push(item);
         }
     }

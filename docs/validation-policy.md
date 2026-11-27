@@ -42,6 +42,10 @@
 | 构建、缓存、部署脚本 | 相应 `check-build-*` / `check-deploy-local.ps1`；脚本语法与隔离夹具；影响安装时补实际安装/失败恢复，不因脚本文本变更自动重跑全部业务测试 |
 | Rust 依赖、数据库格式、权限基础设施、共享协议 | 分析全体调用方；影响广泛或范围不确定时全量 Rust/前端/集成；存储迁移和权限拒绝路径不得省略 |
 
+运行 Rust 验证前，机器预检会核验真实的 64 位 CPython 3.12+，把选定的路径、版本和二进制身份写入验证收据并用于测试缓存对账。构建和仓库 Python 入口清除会影响测试的继承变量，例如可掩盖失败退出码的 `PYTHONINSPECT`，并在返回时恢复调用者环境。Windows Store 别名不能充当工具；显式 `HIMIND_HOST_PYTHON` 无效时必须先修复配置，详见[构建操作说明](fast-build.md)。纯文档验证仍不需要 Python。
+
+Windows 浏览器夹具需要缩短 Chromium 临时路径时，使用 `createRuntime(kind, { shortTemporary: true })`。该入口向 Windows 获取原目录的短路径，不需要 Python，也不会把临时文件移出宿主授权的资源根。
+
 边界场景选择规则：命令启动改动要验取消/恢复；执行器交接改动要验真实跨执行器；预算改动要验追加与继续；状态投影/UI 改动要验真实状态及相关界面。未受影响的长流程可复用历史证据，写明边界。用户明确要求本轮实际执行的场景仍执行，不能用基线替代。
 
 优先 Playwright 等 E2E；WebView2 HTML 层使用浏览器自动化。真实模型调用只覆盖需要模型/执行器/权限现场证明的关键路径，不能用夹具冒充真实任务。当前用户已确认不做读屏及 200% 缩放，不自动重新纳入。
@@ -66,17 +70,21 @@ $ErrorActionPreference = 'Stop'
 . ./scripts/build-support.ps1
 $previousToolchain = @{}
 $previousBuild = @{}
+$previousPython = @{}
 $buildLock = $null
 try {
     $managedBuildRoot = Get-BuildRoot $env:HIMIND_BUILD_ROOT
     $buildLock = Enter-BuildLock $managedBuildRoot
     $previousToolchain = Initialize-BuildToolchain
     $previousBuild = Enter-BuildEnvironment $managedBuildRoot 'dev'
+    $python = Resolve-BuildPython -Repository (Get-Location).Path
+    $previousPython = Enter-BuildPythonEnvironment -Executable $python.path
     cargo check --locked --bins
     if ($LASTEXITCODE -ne 0) { throw 'cargo check failed' }
     cargo test --locked --bin himind-agent 'app::mission_dispatch::tests::' -- --test-threads=1
     if ($LASTEXITCODE -ne 0) { throw 'selected tests failed' }
 } finally {
+    Exit-BuildEnvironment $previousPython
     Exit-BuildEnvironment $previousBuild
     Exit-BuildEnvironment $previousToolchain
     if ($buildLock) { $buildLock.Dispose() }

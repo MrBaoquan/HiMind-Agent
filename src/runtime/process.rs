@@ -1543,6 +1543,10 @@ fn main() {
  fs::write(root.join("argv.json"), format!("{:?}",args)).unwrap();
  let mut invocations=fs::OpenOptions::new().create(true).append(true).open(root.join("provider.invocations")).unwrap();
  writeln!(invocations,"exec").unwrap();
+ if has("stderr_config_failure") {eprintln!("Error loading configuration: unknown field fixture-private-secret");std::process::exit(1);}
+ if has("stderr_auth_failure") {eprintln!("HTTP 401 fixture-private-secret");std::process::exit(1);}
+ if has("stderr_unknown_failure") {eprintln!("fixture-private-secret");std::process::exit(1);}
+ if has("stderr_empty_failure") {std::process::exit(1);}
  if has("immediate_tree_exit") || has("immediate_tree_wait") {
   let _child=Command::new(env::current_exe().unwrap()).arg("--fixture-child")
    .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap();
@@ -1552,8 +1556,11 @@ fn main() {
   thread::sleep(Duration::from_secs(60));return;
  }
  if has("output_before_input") {
-  for _ in 0..2048 {println!("{{\"type\":\"tool\",\"ignored\":\"{}\"}}","x".repeat(512));}
-  for _ in 0..1024 {eprintln!("{}","e".repeat(512));}
+  // Preserve >1 MiB stdout and >512 KiB stderr pipe pressure without making
+  // this liveness fixture depend on thousands of per-event journal fsyncs.
+  // The separate many_events case still exercises high event counts.
+  for _ in 0..128 {println!("{{\"type\":\"tool\",\"ignored\":\"{}\"}}","x".repeat(8192));}
+  for _ in 0..128 {eprintln!("{}","e".repeat(4096));}
  }
  if has("no_reader") {
   let mut child=Command::new(env::current_exe().unwrap()).arg("--fixture-child")

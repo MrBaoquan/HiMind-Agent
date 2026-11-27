@@ -10,6 +10,7 @@ import runpy
 from datetime import datetime, timezone
 
 ROOT = Path(__file__).resolve().parents[2]
+command_invocation = runpy.run_path(str(Path(__file__).with_name('service-ui-checks.py')))['command_invocation']
 INPUTS = ['src', 'scripts', 'styles.css', 'package.json', 'package-lock.json',
           'index.html', 'vite.config.ts', 'tsconfig.json']
 
@@ -98,7 +99,8 @@ def run(command, cwd, directory, label):
     code = 1
     with log.open('wb') as stream:
         try:
-            process = subprocess.Popen(command, cwd=cwd, shell=True, env=env,
+            argv, use_shell = command_invocation(command)
+            process = subprocess.Popen(argv, cwd=cwd, shell=use_shell, env=env,
                                        stdout=stream, stderr=subprocess.STDOUT)
             try:
                 code = process.wait(timeout=360)

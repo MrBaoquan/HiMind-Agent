@@ -42,6 +42,7 @@ decision, the alternatives that were rejected, and what the decision costs.
 | [0034](0034-inference-protocol-and-route-isolation.md) | Protocol compatibility and route-isolation resilience | accepted | 2026-11-18 |
 | [0035](0035-project-centered-conversations-and-native-agent-adapters.md) | Project-centered conversations and native agent adapters | accepted | 2026-11-18 |
 | [0036](0036-native-im-channels-and-optional-workbench-integration.md) | Extensible native IM channels and optional workbench integration | accepted | 2026-11-21 |
+| [0037](0037-himind-primary-mission-workbench.md) | HiMind Agent is the primary Mission workbench | accepted | 2026-11-23 |
 
 ## How these relate
 
@@ -103,11 +104,15 @@ Mission execution. It preserves one writer to a shared source directory while
 allowing isolated task workspaces, explicit resource claims and verified candidate
 integration. See [the implementation and acceptance plan](../collaboration-architecture-implementation.md).
 
-0035 makes mature shared conversations and real DSH/Codex/Claude Code adapters
-the first implementation priority. It retains 0027's application ownership,
-0028/0032's Mission and Workflow lifecycle, and 0033's separate client source
-configuration boundary. T3 Code is a reference for familiar interactions and
-native-agent behavior; HiMind keeps its existing services and project context.
+0035 prioritizes reliable scheduled Missions and native executor adapters. It
+retains 0027's application ownership, 0028/0032's Mission and Workflow lifecycle,
+and 0033's separate client source configuration boundary. T3 Code is an
+implementation reference.
+
+0037 makes the existing HiMind Mission detail the primary collaboration surface.
+It builds on 0032's incremental coordination and 0035's client and executor
+boundaries. External clients use the same Mission and published results through
+the capability bridge.
 
 0036 adds extensible native IM surfaces, with personal WeChat first, while
 preserving Dashboard as an optional organizational provider and office DingTalk

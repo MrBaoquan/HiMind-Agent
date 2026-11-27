@@ -1,6 +1,18 @@
 .ai-page .ai-client-copy > strong,
 .ai-service-modal .ai-service-preset-chip strong { font-size: var(--fs-body); }
 .ai-providers-view { min-width: 0; container: service-providers / inline-size; }
+.acp-installation-details { grid-column: 1 / -1; min-width: 0; font-size: var(--fs-meta); }
+.acp-profile-reason.acp-profile-note { color: var(--text-muted); }
+.acp-installation-details > summary { cursor: pointer; color: var(--text-secondary); width: fit-content; }
+.acp-installation-details > summary:focus-visible { outline: 2px solid var(--primary); outline-offset: 2px; }
+.acp-installation-details[open] > summary { margin-bottom: var(--space-3); }
+.acp-installation-fields, .acp-installation-checks { display: grid; gap: var(--space-2); margin: var(--space-3) 0; min-width: 0; }
+.acp-installation-fields > div, .acp-installation-checks > div { display: grid; grid-template-columns: minmax(72px, 110px) minmax(0, 1fr); gap: var(--space-2); }
+.acp-installation-details dt { color: var(--text-muted); }
+.acp-installation-details dd { min-width: 0; margin: 0; white-space: normal; overflow-wrap: anywhere; }
+.acp-installation-checks dd { display: flex; flex-wrap: wrap; gap: var(--space-2); }
+.acp-installation-checks dd > span, .acp-installation-details > p { color: var(--text-muted); }
+.acp-installation-checks [data-state="failed"] strong, .acp-installation-checks [data-state="unavailable"] strong { color: var(--danger); }
 @container service-providers (max-width: 479.98px) {
   .ai-providers-view .ai-overview { grid-template-columns: minmax(0, 1fr); padding: var(--space-3); }
   .ai-providers-view .ai-overview-actions { grid-column: 1; grid-row: auto; width: 100%; }

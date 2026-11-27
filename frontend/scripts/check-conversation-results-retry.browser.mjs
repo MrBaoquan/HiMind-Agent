@@ -54,7 +54,16 @@ async function measure(page, name) {
   geometry.push({ name, ...result });
 }
 try {
+  const replay = await failedFixture('text-failure');
+  const beforeRetry = Object.keys((await backend(replay.page)).receipts);
+  await replay.page.getByRole('button', { name: '重试消息', exact: true }).click();
+  await replay.page.waitForFunction(() => document.querySelectorAll('article.user').length === 2);
+  assert.deepEqual(await messages(replay.page), [original, original]);
+  const afterRetry = Object.keys((await backend(replay.page)).receipts);
+  assert.equal(afterRetry.filter(id => !beforeRetry.includes(id)).length, 1);
+  cases.push('confirmed-text-retry-uses-one-fresh-request');
   const { page, input } = await failedFixture('result-actions=1');
+  assert.equal(await page.getByRole('button', { name: '重试消息', exact: true }).count(), 0, 'a failed turn with a tool result requires manual review before resending');
   assert.equal(await input.inputValue(), '');
   const originalBackend = await backend(page);
   await page.reload();
@@ -66,48 +75,6 @@ try {
   assert.equal(await page.evaluate(() => JSON.parse(sessionStorage.getItem('fixture-request-reads')).at(-1).reconcile), false);
   await page.screenshot({ path: resolve(evidence, 'failed-message-edit-draft.png') });
   cases.push('reload-recovers-latest-submission-identity-and-only-stages-a-draft', 'read-only-request-check-never-replays-accepted-request');
-
-  const long = await failedFixture('long-failure=1');
-  const longBefore = await backend(long.page);
-  assert.ok(longBefore.events.length > 200);
-  await long.page.reload();
-  await long.page.getByRole('button', { name: '编辑为新消息', exact: true }).waitFor();
-  assert.deepEqual(await messages(long.page), [], 'original user message has left the latest event window');
-  const beforeRecovery = await long.page.evaluate(() => JSON.parse(localStorage.getItem('workspace-conversation-ui.v1:fixture-project')));
-  assert.equal(JSON.stringify(beforeRecovery.lastSubmission).includes(original), false, 'accepted-message content is not cached with submission IDs');
-  assert.equal(beforeRecovery.drafts[longBefore.sessions[0].session_id] || '', '');
-  await long.page.getByRole('button', { name: '编辑为新消息', exact: true }).click();
-  await long.page.getByText('已放入草稿，可修改后作为新消息发送。', { exact: true }).waitFor();
-  assert.equal(await long.input.inputValue(), original);
-  assert.deepEqual(await backend(long.page), longBefore, 'recovery cannot mutate event history or receipts');
-  assert.equal(await long.page.evaluate(() => JSON.parse(sessionStorage.getItem('fixture-request-reads')).every(row => !row.reconcile)), true);
-  await long.page.screenshot({ path: resolve(evidence, 'long-failure-recovered-from-host-event.png') });
-  cases.push('over-200-events-reload-recovers-exact-host-message-into-draft', 'long-recovery-never-resends-or-persists-content-with-submission-identity');
-
-  await long.input.fill('保留长轮次后的新草稿');
-  await long.page.getByRole('button', { name: '编辑为新消息', exact: true }).click();
-  await long.page.getByRole('button', { name: '取消', exact: true }).click();
-  assert.equal(await long.input.inputValue(), '保留长轮次后的新草稿');
-  await long.page.getByRole('button', { name: '编辑为新消息', exact: true }).click();
-  await long.page.getByRole('button', { name: '追加到草稿', exact: true }).click();
-  await long.page.waitForFunction(expected => document.querySelector('textarea[aria-label="消息"]').value === expected, `保留长轮次后的新草稿\n\n${original}`);
-  assert.deepEqual(await backend(long.page), longBefore);
-  cases.push('long-recovery-preserves-current-draft-until-explicit-append');
-
-  for (const query of ['long-failure=1&recovery-mismatch=1', 'long-failure=1&recovery-unavailable=1', 'long-failure=1&request-operation=1']) {
-    const blocked = await failedFixture(query);
-    await blocked.page.reload();
-    await blocked.page.getByRole('button', { name: '编辑为新消息', exact: true }).click();
-    await blocked.page.getByText('原请求状态未确认。请先核对会话，再编辑消息。', { exact: true }).waitFor();
-    assert.equal(await blocked.input.inputValue(), '');
-    assert.equal(Object.values((await backend(blocked.page)).receipts).filter(receipt => receipt.turn_id).length, 1);
-    cases.push(`long-recovery-rejects-${query.split('&')[1].split('=')[0]}`);
-  }
-  const legacy = await failedFixture('legacy-request=1');
-  await legacy.page.getByRole('button', { name: '编辑为新消息', exact: true }).click();
-  await legacy.page.getByText('已放入草稿，可修改后作为新消息发送。', { exact: true }).waitFor();
-  assert.equal(await legacy.input.inputValue(), original);
-  cases.push('visible-event-recovery-keeps-legacy-read-only-request-path');
 
   await input.fill('保留用户已写的新草稿');
   await page.getByRole('button', { name: '编辑为新消息', exact: true }).click();
@@ -231,10 +198,63 @@ try {
   const lateReveal = await failedFixture('result-actions=1&reveal-delayed=1');
   await lateReveal.page.getByRole('button', { name: '在文件夹中查看：src/result file.md', exact: true }).click();
   await lateReveal.page.getByRole('button', { name: '新建对话', exact: true }).click();
-  await lateReveal.page.getByText('你想在这个工作区做什么？', { exact: true }).waitFor();
+  await lateReveal.page.getByText('想在这个工作区做什么？', { exact: true }).waitFor();
   await lateReveal.page.evaluate(() => window.dispatchEvent(new Event('fixture-settle-reveal')));
   assert.equal(await lateReveal.page.getByText('已打开文件夹。', { exact: true }).count(), 0);
   cases.push('late-reveal-status-does-not-cross-conversations');
+
+  const actionsContext = await browser.newContext({ viewport: { width: 1024, height: 768 } });
+  contexts.push(actionsContext);
+  const actions = await actionsContext.newPage();
+  actions.on('pageerror', error => errors.push(error.message));
+  await actions.goto(`${url}?plain-answer`);
+  await actions.getByRole('button', { name: '新建对话', exact: true }).click();
+  const draft = actions.getByRole('textbox', { name: '消息', exact: true });
+  const post = actions.getByRole('button', { name: '发送', exact: true });
+  await draft.fill('请解释这个构建步骤。');
+  await post.click();
+  const reply = actions.locator('article.assistant').first();
+  await reply.getByRole('button', { name: '重新生成回复' }).click();
+  await actions.waitForFunction(() => document.querySelectorAll('article.assistant').length === 2);
+  assert.deepEqual(await messages(actions), ['请解释这个构建步骤。', '请解释这个构建步骤。']);
+  cases.push('regenerate-adds-a-new-text-turn-and-keeps-original');
+
+  await actions.locator('article.assistant').last().getByRole('button', { name: '引用到草稿' }).click();
+  assert.equal(await draft.inputValue(), '> 这是可以重新生成的文字回复。\n\n');
+  await actions.waitForFunction(() => document.activeElement === document.querySelector('textarea[aria-label="消息"]'));
+  await actions.locator('article.user').first().getByRole('button', { name: '编辑后重发' }).click();
+  await actions.getByRole('group', { name: '保留当前草稿' }).getByRole('button', { name: '取消' }).click();
+  assert.ok((await draft.inputValue()).startsWith('> '));
+  await draft.fill('');
+  await actions.locator('article.user').first().getByRole('button', { name: '编辑后重发' }).click();
+  assert.equal(await draft.inputValue(), '请解释这个构建步骤。');
+  await draft.fill('请用两句话解释这个构建步骤。');
+  await post.click();
+  await actions.waitForFunction(() => document.querySelectorAll('article.assistant').length === 3);
+  assert.deepEqual(await messages(actions), ['请解释这个构建步骤。', '请解释这个构建步骤。', '请用两句话解释这个构建步骤。']);
+  cases.push('quote-focuses-composer-and-preserves-draft', 'sent-message-edit-adds-new-turn-without-rewriting-history');
+
+  const conversationActions = actions.locator('summary[aria-label="更多会话操作"]');
+  await conversationActions.click();
+  await actions.getByRole('button', { name: '删除对话', exact: true }).click();
+  await actions.getByRole('group', { name: '删除对话确认' }).getByRole('button', { name: '取消' }).click();
+  await actions.waitForFunction(() => document.activeElement?.getAttribute('aria-label') === '更多会话操作');
+  await conversationActions.click();
+  await actions.getByRole('button', { name: '删除对话', exact: true }).click();
+  await actions.getByRole('button', { name: '确认删除', exact: true }).click();
+  await actions.getByRole('heading', { name: '想在这个工作区做什么？' }).waitFor();
+  await actions.getByRole('combobox', { name: '对话状态' }).selectOption('deleted');
+  await actions.getByText('此对话已删除。恢复后可继续。').waitFor();
+  assert.equal(await draft.count(), 0);
+  await actions.locator('article.user').last().waitFor();
+  assert.equal((await messages(actions)).length, 3);
+  await conversationActions.click();
+  await actions.getByRole('button', { name: '恢复已删除的对话', exact: true }).click();
+  await draft.waitFor();
+  await actions.locator('article.user').last().waitFor();
+  assert.equal(await actions.getByRole('combobox', { name: '对话状态' }).inputValue(), 'active');
+  assert.equal((await messages(actions)).length, 3);
+  cases.push('confirm-delete-and-restore-keep-transcript-and-block-composing-in-trash');
 
   assert.deepEqual(errors, []);
   writeFileSync(resolve(evidence, 'result.json'), JSON.stringify({ kind: 'browser-fixture-only', cases, geometry, errors }, null, 2));

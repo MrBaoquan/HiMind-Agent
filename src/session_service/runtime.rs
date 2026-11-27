@@ -2,10 +2,12 @@
 use serde_json::{json, Value};
 
 pub(crate) mod claude;
+mod claude_access;
 mod claude_files;
 #[cfg(windows)]
 pub(crate) use claude_files::{read_selected_pinned_bytes, PinnedWorkspaceRead};
 mod claude_mcp;
+mod claude_native;
 mod claude_wire;
 pub(crate) mod codex;
 mod codex_access;
@@ -16,6 +18,7 @@ pub(crate) mod codex_rpc;
 pub(crate) mod control;
 pub(crate) mod controller;
 pub(crate) mod deepseek_harness;
+mod deepseek_harness_personal;
 pub(crate) mod dsh;
 pub(crate) mod dsh_review;
 pub(crate) mod events;
@@ -26,15 +29,15 @@ pub(crate) mod preview;
 pub(crate) mod replay;
 pub(crate) mod subscription;
 
-pub(crate) fn read_selected_image(
+pub(crate) fn read_selected_workspace_bytes(
     workspace: &std::path::Path,
     selected: &std::path::Path,
     max_bytes: usize,
 ) -> Result<Vec<u8>, &'static str> {
-    read_selected_workspace_bytes(workspace, selected, max_bytes)
+    claude_files::read_selected_bytes(workspace, selected, max_bytes)
 }
 
-pub(crate) fn read_selected_workspace_bytes(
+pub(crate) fn read_selected_image(
     workspace: &std::path::Path,
     selected: &std::path::Path,
     max_bytes: usize,

@@ -50,6 +50,7 @@ fn main() {
     println!("{}", include_str!("../frontend/dist/index.html"));
     println!("{}", include_str!(concat!(env!("OUT_DIR"), "/embedded-build.json")));
     println!("{}", include_str!(concat!(env!("OUT_DIR"), "/embedded-update-public-key.pem")));
+    println!("{}", env!("HIMIND_FIXTURE_BUILD_SCRIPT_MARKER"));
 }
 #[test]
 fn verifies_fixture() {
@@ -153,6 +154,47 @@ Assert-Pipeline (($rust.steps | Where-Object {$_.step -eq 'rust-tests-ALL'}).dis
 Assert-Pipeline ($rust.build_input_hash -ne $hot.build_input_hash) 'Dirty content preserved timestamp but reused old build identity'
 Assert-Pipeline ((@(& (Join-Path (Split-Path -Parent $rust.manifest) 'himind-agent.exe')) -join "`n") -match 'changed first interface') 'Preserved-timestamp Rust edit produced stale executable'
 $checks.Add('rust-content-delta-without-npm-reinstall')
+# Running a cached build script again must not substitute for recompiling it.
+# Worktree snapshots can preserve an older mtime despite changed script bytes.
+$buildScriptInput = Join-Path $repository 'build.rs'
+$buildScriptStamp = [IO.File]::GetLastWriteTimeUtc($buildScriptInput)
+$buildScriptBefore = [IO.File]::ReadAllText($buildScriptInput)
+$buildScriptBeforeHash = Get-BuildFileHash $buildScriptInput
+Assert-Pipeline ($buildScriptBefore.Contains('build-script-a')) 'Fixture build-script marker missing'
+[IO.File]::WriteAllText($buildScriptInput, $buildScriptBefore.Replace('build-script-a', 'build-script-b'))
+[IO.File]::SetLastWriteTimeUtc($buildScriptInput, $buildScriptStamp)
+$buildScript = Invoke-AgentBuildPipeline -Repository $repository -BuildRoot $storage -Mode candidate -Build -Configuration debug
+Assert-Pipeline ($buildScript.build_input_hash -ne $rust.build_input_hash) 'Build-script content change reused old build identity'
+Assert-Pipeline (($buildScript.steps | Where-Object step -eq 'rust-tests-ALL').disposition -eq 'EXECUTED' -and
+    ($buildScript.steps | Where-Object step -eq 'rust-build').disposition -eq 'EXECUTED') 'Build-script change skipped Rust validation or build'
+$buildScriptOutput = @(& (Join-Path (Split-Path -Parent $buildScript.manifest) 'himind-agent.exe')) -join "`n"
+Write-BuildJson (Join-Path $fixture 'build-script-content-observation.json') @{
+    source=$buildScriptInput;preserved_mtime_utc=$buildScriptStamp.ToString('o');
+    before_sha256=$buildScriptBeforeHash;after_sha256=Get-BuildFileHash $buildScriptInput;
+    previous_build_input=$rust.build_input_hash;current_build_input=$buildScript.build_input_hash;
+    actual_output=$buildScriptOutput;expected_marker='build-script-b';result=$buildScript
+}
+Assert-Pipeline ($buildScriptOutput.Contains('build-script-b') -and -not $buildScriptOutput.Contains('build-script-a')) 'Preserved-timestamp build.rs edit ran a stale compiled build script'
+$scriptDepInfo = @(Get-ChildItem -Path (Join-Path $storage 'slots/verify/target/debug/build/himind-agent-*/build_script_build-*.d'))
+Assert-Pipeline ($scriptDepInfo.Count -gt 0) 'Build-script compile dep-info missing'
+foreach ($depInfo in $scriptDepInfo) {
+    Assert-Pipeline ([IO.File]::ReadAllText($depInfo.FullName) -match '(?m)^# env-dep:HIMIND_BUILD_INPUT_HASH=[a-f0-9]{64}\r?$') 'Build-script compile dep-info omitted content identity dependency'
+}
+# Return to A with another input change, so the pipeline must run Cargo rather
+# than returning the previously frozen A artifact from its own receipt cache.
+[IO.File]::WriteAllText($buildScriptInput, $buildScriptBefore)
+[IO.File]::SetLastWriteTimeUtc($buildScriptInput, $buildScriptStamp)
+[IO.File]::AppendAllText($rustInput, "`n// Exercise a return to the previous build script through Cargo.`n")
+$buildScriptReturn = Invoke-AgentBuildPipeline -Repository $repository -BuildRoot $storage -Mode candidate -Build -Configuration debug
+Assert-Pipeline (($buildScriptReturn.steps | Where-Object step -eq 'rust-build').disposition -eq 'EXECUTED') 'Reverse build-script check reused an artifact instead of running Cargo'
+$buildScriptReturnOutput = @(& (Join-Path (Split-Path -Parent $buildScriptReturn.manifest) 'himind-agent.exe')) -join "`n"
+Write-BuildJson (Join-Path $fixture 'build-script-content-return-observation.json') @{
+    preserved_mtime_utc=$buildScriptStamp.ToString('o');actual_output=$buildScriptReturnOutput;
+    expected_marker='build-script-a';result=$buildScriptReturn;
+    dep_info=@($scriptDepInfo | ForEach-Object { @{path=$_.FullName;sha256=Get-BuildFileHash $_.FullName} })
+}
+Assert-Pipeline ($buildScriptReturnOutput.Contains('build-script-a') -and -not $buildScriptReturnOutput.Contains('build-script-b')) 'Return to preserved-timestamp build.rs ran a stale compiled script'
+$checks.Add('build-script-content-with-preserved-timestamp')
 Write-Fixture 'frontend\input.txt' 'second interface'
 $ui = Invoke-AgentBuildPipeline -Repository $repository -BuildRoot $storage -Mode candidate -Build -Configuration debug
 Assert-Pipeline (($ui.steps | Where-Object {$_.step -eq 'frontend-build'}).disposition -eq 'EXECUTED') 'UI changed without frontend build'

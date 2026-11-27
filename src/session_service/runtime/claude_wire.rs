@@ -1,6 +1,7 @@
 //! Claude Code owns its model routing and login. The parent owns the process,
 //! the workspace, the single input UUID and every durable projection.
 use super::events::native_item_id;
+use super::{claude_access::Access, claude_native::Tools};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
@@ -41,6 +42,7 @@ pub(super) fn command(
     session: &str,
     resume: bool,
     bridge: Option<&super::claude_mcp::Bridge>,
+    access: Access,
 ) -> Command {
     let mut command = crate::runtime::process::hidden_command(executable);
     let config = bridge
@@ -56,24 +58,36 @@ pub(super) fn command(
         "--include-partial-messages",
         "--replay-user-messages",
         "--permission-mode",
-        "dontAsk",
-        // The installed user's configured authentication route only works
-        // with user settings. Never load repository or local settings here.
-        "--setting-sources",
-        "user",
-        "--strict-mcp-config",
-        "--mcp-config",
-        &config,
-        "--settings",
-        r#"{"disableAllHooks":true}"#,
-        "--no-chrome",
-        "--disable-slash-commands",
-        // Enable native file tools only when the host grant is wired.
+        access.permission_mode(),
         "--tools",
-        "",
+        access.tools(),
         if resume { "--resume" } else { "--session-id" },
         session,
     ]);
+    if access == Access::Full {
+        // Inherit the native user's/project's integrations without forcing any
+        // integration on. cwd organizes work; it is not a filesystem fence.
+        command.args(["--setting-sources", "user,project,local", "--append-system-prompt",
+            "This HiMind managed conversation has explicit native Full Access, not OS elevation. Use native tools for the requested work. cwd is not a filesystem sandbox. Do not read credentials or change unrelated global configuration. Interactive approvals and questions are unavailable; report a native rejection honestly. Distinguish observed tool receipts from proposed actions and unexecuted checks."]);
+    } else {
+        // Legacy grants and native read-only cannot inherit writable MCP,
+        // project hooks or skills. User settings retain the existing login route.
+        command.args([
+            "--setting-sources",
+            "user",
+            "--strict-mcp-config",
+            "--mcp-config",
+            &config,
+            "--settings",
+            r#"{"disableAllHooks":true}"#,
+            "--no-chrome",
+            "--disable-slash-commands",
+        ]);
+        if access == Access::ReadOnly {
+            command.args(["--allowedTools", "Read,Glob,Grep", "--append-system-prompt",
+                "This HiMind managed conversation provides native read-only analysis using Read, Glob and Grep. Edit, command, MCP, hook and skill tools are unavailable. Native file-read rules still apply, including remote paths; cwd is not a read sandbox. Report only observed facts and proposed actions."]);
+        }
+    }
     crate::runtime::process::remove_himind_secret_environment(&mut command);
     command
 }
@@ -121,6 +135,37 @@ pub(super) fn message(session: &str, request: &str, content: &str) -> Value {
 
 pub(super) fn interrupt(request: &str) -> Value {
     json!({"type":"control_request","request_id":request,"request":{"subtype":"interrupt"}})
+}
+
+pub(super) fn deny_interactive(row: &Value) -> Result<Option<Value>, String> {
+    if row["type"] != "control_request" || row["request"]["subtype"] != "can_use_tool" {
+        return Ok(None);
+    }
+    let id = row["request_id"]
+        .as_str()
+        .and_then(native_item_id)
+        .ok_or("CLAUDE_FRAME_INVALID")?;
+    Ok(Some(
+        json!({"type":"control_response","response":{"subtype":"success","request_id":id,
+        "response":{"behavior":"deny","message":"Interactive tool approval is unavailable in this managed conversation."}}}),
+    ))
+}
+
+pub(super) fn decode_native<'a>(
+    row: &'a Value,
+    session: &str,
+    message_uuid: &str,
+    access: Access,
+    tools: &mut Tools,
+) -> Result<Frame<'a>, String> {
+    if row["type"] == "system" && row["subtype"] == "init" {
+        if row["session_id"] != session {
+            return Err("CLAUDE_SESSION_MISMATCH".into());
+        }
+        tools.initialize(row, access)?;
+        return Ok(Frame::Ready);
+    }
+    decode_scoped(row, session, message_uuid, &tools.names())
 }
 
 #[derive(Debug, PartialEq)]
@@ -270,6 +315,7 @@ mod tests {
             "session",
             true,
             None,
+            Access::Legacy,
         );
         assert_eq!(process.get_current_dir(), Some(Path::new("fixture")));
         let args: Vec<_> = process
@@ -282,6 +328,71 @@ mod tests {
         assert!(args.windows(2).any(|pair| pair == ["--tools", ""]));
         assert!(args.windows(2).any(|pair| pair == ["--resume", "session"]));
         assert!(args.contains(&"--strict-mcp-config"));
+    }
+
+    #[test]
+    fn native_options_preserve_full_access_and_read_only_boundaries() {
+        for access in [Access::ReadOnly, Access::Full] {
+            let command = command(
+                Path::new("claude"),
+                Path::new("fixture"),
+                "new-session",
+                false,
+                None,
+                access,
+            );
+            let args: Vec<_> = command.get_args().map(|v| v.to_str().unwrap()).collect();
+            assert!(args
+                .windows(2)
+                .any(|v| v == ["--permission-mode", access.permission_mode()]));
+            assert!(args.windows(2).any(|v| v == ["--tools", access.tools()]));
+            assert!(args
+                .windows(2)
+                .any(|v| v == ["--session-id", "new-session"]));
+            if access == Access::Full {
+                assert!(!args.contains(&"--strict-mcp-config"));
+                assert!(!args.contains(&"--disable-slash-commands"));
+                assert!(!args.contains(&r#"{"disableAllHooks":true}"#));
+                assert!(args
+                    .windows(2)
+                    .any(|v| v == ["--setting-sources", "user,project,local"]));
+            } else {
+                assert!(args.contains(&"--strict-mcp-config"));
+                assert!(args
+                    .windows(2)
+                    .any(|v| v == ["--allowedTools", "Read,Glob,Grep"]));
+            }
+        }
+    }
+
+    #[test]
+    fn native_stream_requires_the_bound_session_catalog_and_permission_mode() {
+        let mut tools = Tools::default();
+        let mut row = json!({"type":"system","subtype":"init","session_id":"wrong","permissionMode":"bypassPermissions","tools":["Read","Write","Edit","Bash"],"mcp_servers":[]});
+        assert_eq!(
+            decode_native(&row, "session", "turn", Access::Full, &mut tools).unwrap_err(),
+            "CLAUDE_SESSION_MISMATCH"
+        );
+        row["session_id"] = json!("session");
+        assert_eq!(
+            decode_native(&row, "session", "turn", Access::Full, &mut tools),
+            Ok(Frame::Ready)
+        );
+        let foreign = json!({"type":"user","session_id":"other","message":{"content":[{"type":"tool_result","tool_use_id":"tool","content":"success"}]}});
+        assert_eq!(
+            decode_native(&foreign, "session", "turn", Access::Full, &mut tools).unwrap_err(),
+            "CLAUDE_SESSION_MISMATCH"
+        );
+        assert!(decode_native(&row, "session", "turn", Access::Full, &mut tools).is_err());
+    }
+
+    #[test]
+    fn unavailable_interactive_approval_is_explicitly_denied_without_rewriting_interrupts() {
+        let request = json!({"type":"control_request","request_id":"approve-1","request":{"subtype":"can_use_tool","tool_name":"Bash"}});
+        let response = deny_interactive(&request).unwrap().unwrap();
+        assert_eq!(response["response"]["request_id"], "approve-1");
+        assert_eq!(response["response"]["response"]["behavior"], "deny");
+        assert!(deny_interactive(&interrupt("stop-1")).unwrap().is_none());
     }
 
     #[test]

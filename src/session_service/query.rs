@@ -64,11 +64,13 @@ pub(crate) fn capability_schema(operation: &str) -> Value {
         "managed_create" => {
             return json!({"type":"object","properties":{
                 "workspace_root":{"type":"string","minLength":1,"maxLength":4096},
-                "runtime_provider":{"type":"string","enum":["personal.codex","personal.claude",super::runtime::deepseek_harness::PROVIDER]},
-                "execution_access":{"type":"string","enum":["text_suggestions","workspace_tools","workspace_tools_unelevated"],"description":"Codex only; immutable creation choice. Omitted keeps text-only. Unelevated is an explicit Windows compatibility backend; never full access."},
+                "runtime_provider":{"type":"string","enum":["personal.codex","personal.claude",super::runtime::deepseek_harness::PROVIDER,crate::runtime::acp::managed::OPENCODE_PROVIDER]},
+                "runtime_instance_id":{"type":"string","minLength":1,"maxLength":68,"description":"Immutable creation selection. OpenCode accepts an exact enabled ACP launch profile ID and verifies its native executable and protocol; no fallback. Other providers currently accept only their existing provider ID. Omitted keeps the existing default and request identity. Later operations use the stored executor binding."},
+                "execution_access":{"type":"string","enum":["text_suggestions","workspace_tools","workspace_tools_unelevated","read_only","workspace_write","full_access"],"description":"Immutable creation choice. Claude Code and OpenCode support read_only or full_access; workspace_write is unavailable because cwd and native edit permissions are not OS sandboxes. OpenCode read_only allows native read and denies other tools; full_access preserves configured integrations. Omitted and old bindings retain legacy access. Full Access is not a cwd sandbox or OS elevation; interactive approval/question handling remains unavailable."},
                 "project_id":{"type":"string","minLength":1,"maxLength":256}
                 ,"request_id":{"type":"string","minLength":8,"maxLength":128,"pattern":"^[A-Za-z0-9_.:-]+$"}
-            },"required":["workspace_root"],"additionalProperties":false});
+            },"required":["workspace_root"],"additionalProperties":false,
+            "allOf":[{"if":{"properties":{"runtime_provider":{"enum":["personal.claude",crate::runtime::acp::managed::OPENCODE_PROVIDER]}},"required":["runtime_provider"]},"then":{"properties":{"execution_access":{"enum":["read_only","full_access"]}}}}]});
         }
         "managed_get" | "managed_settings" | "managed_snapshot" | "managed_reconcile" => {
             return json!({"type":"object","properties":{
@@ -100,6 +102,7 @@ pub(crate) fn capability_schema(operation: &str) -> Value {
                 "include_children":{"type":"boolean"},
                 "query":{"type":"string","maxLength":200},
                 "archived":{"type":"boolean"},
+                "deleted":{"type":"boolean","default":false,"description":"When true, list only deleted conversations"},
                 "workspace_root":{"type":"string","minLength":1,"maxLength":4096}
             },"additionalProperties":false});
         }
@@ -108,8 +111,9 @@ pub(crate) fn capability_schema(operation: &str) -> Value {
                 "session_id":{"type":"string","minLength":44,"maxLength":44},
                 "title":{"type":"string","maxLength":120,"description":"Empty restores the automatic title"},
                 "pinned":{"type":"boolean"},
-                "archived":{"type":"boolean"}
-            },"required":["session_id"],"anyOf":[{"required":["title"]},{"required":["pinned"]},{"required":["archived"]}],"additionalProperties":false});
+                "archived":{"type":"boolean"},
+                "deleted":{"type":"boolean","description":"Hide or restore in the conversation list while keeping native history"}
+            },"required":["session_id"],"anyOf":[{"required":["title"]},{"required":["pinned"]},{"required":["archived"]},{"required":["deleted"]}],"additionalProperties":false});
         }
         "managed_steer" => {
             return json!({"type":"object","properties":{
@@ -163,6 +167,46 @@ pub(crate) fn capability_schema(operation: &str) -> Value {
         _ => vec![],
     };
     json!({"type":"object","properties":properties,"required":required,"additionalProperties":false})
+}
+
+#[cfg(test)]
+mod native_access_schema_tests {
+    use super::*;
+
+    #[test]
+    fn native_create_modes_are_explicit_and_not_send_overrides() {
+        let create = capability_schema("managed_create");
+        let modes = create["properties"]["execution_access"]["enum"]
+            .as_array()
+            .unwrap();
+        for mode in [
+            "text_suggestions",
+            "workspace_tools",
+            "workspace_tools_unelevated",
+            "read_only",
+            "workspace_write",
+            "full_access",
+        ] {
+            assert!(modes.contains(&json!(mode)));
+        }
+        let send = capability_schema("managed_send");
+        assert!(create["properties"]["runtime_provider"]["enum"]
+            .as_array()
+            .unwrap()
+            .contains(&json!(crate::runtime::acp::managed::OPENCODE_PROVIDER)));
+        assert_eq!(
+            create["allOf"][0]["then"]["properties"]["execution_access"]["enum"],
+            json!(["read_only", "full_access"])
+        );
+        assert!(
+            create["allOf"][0]["if"]["properties"]["runtime_provider"]["enum"]
+                .as_array()
+                .unwrap()
+                .contains(&json!(crate::runtime::acp::managed::OPENCODE_PROVIDER))
+        );
+        assert!(send["properties"].get("execution_access").is_none());
+        assert_eq!(send["additionalProperties"], false);
+    }
 }
 
 fn selected_sources(request: &Request) -> Result<Vec<SessionSource>, String> {

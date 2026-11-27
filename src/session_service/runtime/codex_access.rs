@@ -1,4 +1,5 @@
 //! Explicit, immutable managed-session tool access. Old bindings stay text-only.
+use crate::runtime::codex_policy::Sandbox;
 use serde_json::{json, Value};
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -7,6 +8,7 @@ pub(super) enum Access {
     Text,
     Workspace,
     Unelevated,
+    Native(Sandbox),
 }
 
 impl Access {
@@ -15,27 +17,59 @@ impl Access {
             None | Some("text_suggestions") => Ok(Self::Text),
             Some("workspace_tools") => Ok(Self::Workspace),
             Some("workspace_tools_unelevated") if cfg!(windows) => Ok(Self::Unelevated),
+            Some("read_only") => Ok(Self::Native(Sandbox::ReadOnly)),
+            Some("workspace_write") => Ok(Self::Native(Sandbox::WorkspaceWrite)),
+            Some("full_access") => Ok(Self::Native(Sandbox::FullAccess)),
             _ => Err("CODEX_EXECUTION_ACCESS_INVALID".into()),
+        }
+    }
+
+    pub(super) fn is_native(self) -> bool {
+        matches!(self, Self::Native(_))
+    }
+
+    pub(super) fn writable(self) -> bool {
+        !matches!(self, Self::Text | Self::Native(Sandbox::ReadOnly))
+    }
+
+    pub(super) fn persisted_value(self) -> Option<&'static str> {
+        match self {
+            Self::Text => None,
+            Self::Workspace => Some("workspace_tools"),
+            Self::Unelevated => Some("workspace_tools_unelevated"),
+            Self::Native(Sandbox::ReadOnly) => Some("read_only"),
+            Self::Native(Sandbox::WorkspaceWrite) => Some("workspace_write"),
+            Self::Native(Sandbox::FullAccess) => Some("full_access"),
         }
     }
 
     pub(super) fn sandbox(self) -> &'static str {
         match self {
             Self::Text => "read-only",
-            _ => "workspace-write",
+            Self::Workspace | Self::Unelevated => "workspace-write",
+            Self::Native(mode) => mode.rpc_thread_sandbox(),
         }
     }
 
     pub(super) fn turn_policy(self, workspace: &str) -> Value {
         match self {
             Self::Text => json!({"type":"readOnly","networkAccess":false}),
-            _ => json!({"type":"workspaceWrite","writableRoots":[workspace],
-                "networkAccess":false,"excludeTmpdirEnvVar":true,"excludeSlashTmp":true}),
+            Self::Workspace | Self::Unelevated => {
+                json!({"type":"workspaceWrite","writableRoots":[workspace],
+                "networkAccess":false,"excludeTmpdirEnvVar":true,"excludeSlashTmp":true})
+            }
+            Self::Native(mode) => mode.rpc_turn_policy(workspace),
         }
     }
 
     pub(super) fn config(self, base: &Value) -> Value {
+        if self.is_native() {
+            // Inherit native configuration; do not reuse legacy disable
+            // overrides and do not force configured integrations on.
+            return json!({});
+        }
         let mut config = base.clone();
+        config["features.apps"] = json!(false);
         config["features.shell_tool"] = json!(self != Self::Text);
         config["features.multi_agent"] = json!(false);
         config["features.hooks"] = json!(false);
@@ -49,7 +83,10 @@ impl Access {
     pub(super) fn instructions(self) -> &'static str {
         match self {
             Self::Text => "This managed conversation provides text suggestions. Do not call tools, run commands, modify files, or contact external services. Return only user-visible text or the structured proposal the user requests.",
-            _ => "This managed conversation has explicit workspace tool access. Use native file and shell tools only for the user's requested work inside this conversation's cwd. Do not modify files outside cwd, request elevated/full access, install software, change global configuration, read credentials, contact external services, or delegate to subagents. Network, MCP, plugins, hooks and generic approval/question handling are not provided by this integration. If a required operation is blocked, report the failure and stop; do not bypass the sandbox or retry through a different permission path. Distinguish actual native file changes and command exit codes from proposed changes and unexecuted checks.",
+            Self::Workspace | Self::Unelevated => "This managed conversation has explicit workspace tool access. Use native file and shell tools only for the user's requested work inside this conversation's cwd. Do not modify files outside cwd, request elevated/full access, install software, change global configuration, read credentials, contact external services, or delegate to subagents. Network, MCP, plugins, hooks and generic approval/question handling are not provided by this integration. If a required operation is blocked, report the failure and stop; do not bypass the sandbox or retry through a different permission path. Distinguish actual native file changes and command exit codes from proposed changes and unexecuted checks.",
+            Self::Native(Sandbox::ReadOnly) => "Use configured native Codex capabilities for the user's requested analysis. Local filesystem access is read-only; do not claim this constrains external MCP or plugin side effects. Interactive approval and question handling are not implemented here: report a native rejection honestly rather than bypassing it. Distinguish observed actions and tests from proposals.",
+            Self::Native(Sandbox::WorkspaceWrite) => "Use configured native Codex tools to perform the user's requested development within the native workspace sandbox. External MCP and plugins have their own authorization and side-effect boundaries; the local sandbox does not constrain them all. Interactive approval and question handling are not implemented here. Report actual edits, command exits and tests; do not bypass a rejection.",
+            Self::Native(Sandbox::FullAccess) => "The user explicitly selected native Codex Full Access. Use configured native capabilities for the requested task. cwd is working context, not a filesystem sandbox, and this mode does not grant OS elevation. Interactive approval and question handling are not implemented here and native integrations requiring them may be rejected. Report actual edits, commands and tests honestly; do not force-enable integrations or bypass a native rejection.",
         }
     }
 }
@@ -65,13 +102,7 @@ mod tests {
             Access::parse(Some("text_suggestions")).unwrap(),
             Access::Text
         );
-        for invalid in [
-            "full_access",
-            "danger-full-access",
-            "",
-            "workspace-write",
-            "other",
-        ] {
+        for invalid in ["danger-full-access", "", "workspace-write", "other"] {
             assert!(Access::parse(Some(invalid)).is_err());
         }
         let text = Access::Text.config(&json!({"mcp_servers.private.enabled":false}));
@@ -106,5 +137,30 @@ mod tests {
         } else {
             assert!(access.is_err());
         }
+    }
+
+    #[test]
+    fn explicit_native_modes_are_persisted_and_inherit_configuration_without_force_enabling() {
+        for (value, mode) in [
+            ("read_only", Sandbox::ReadOnly),
+            ("workspace_write", Sandbox::WorkspaceWrite),
+            ("full_access", Sandbox::FullAccess),
+        ] {
+            let access = Access::parse(Some(value)).unwrap();
+            assert_eq!(access, Access::Native(mode));
+            assert_eq!(access.persisted_value(), Some(value));
+            assert_eq!(access.sandbox(), mode.rpc_thread_sandbox());
+            assert_eq!(
+                access.turn_policy("C:/work"),
+                mode.rpc_turn_policy("C:/work")
+            );
+            assert_eq!(
+                access.config(&json!({"mcp_servers.private.enabled":false,
+                "features.shell_tool":false})),
+                json!({})
+            );
+        }
+        assert_eq!(Access::parse(None).unwrap().persisted_value(), None);
+        assert!(!Access::Workspace.is_native());
     }
 }

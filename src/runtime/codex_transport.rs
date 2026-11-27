@@ -1,4 +1,5 @@
 //! Shared Codex transport for Workflow and claimed AgentRun. Never reads personal config.
+use crate::runtime::codex_native_events;
 use crate::runtime::process;
 use serde_json::Value;
 use std::{
@@ -17,6 +18,7 @@ pub(crate) struct CodexOutcome {
     pub usage: Option<crate::agent_core_contracts::LocalRunUsage>,
     pub version: String,
     pub usage_receipt: Value,
+    pub execution_provenance: Option<Value>,
 }
 pub(crate) fn execute(
     command: &mut Command,
@@ -48,15 +50,39 @@ pub(crate) fn execute(
         process::prompt_input(prompt)
             .map_err(|e| format!("Codex input preparation failed: {e}"))?,
     ));
+    let journal = std::sync::Arc::new(std::sync::Mutex::new(codex_native_events::Journal::begin(
+        &crate::runtime::codex_usage::default_root(),
+        run_id,
+        resume_session,
+    )?));
     let (mut child, tree) = crate::runtime::owned_tree::OwnedTree::spawn(command)
         .map_err(|e| format!("Codex owned process launch failed: {e}"))?;
+    // Host launch facts only: never serialize prompt arguments or environment.
+    // This is a historical direct-child observation, not a live process sample.
+    let host_process = serde_json::json!({
+        "schema_version":"native_host_process.v1", "source":"host_owned_spawn",
+        "executor_identity":run_id, "pid":child.id(), "parent_pid":std::process::id(),
+        "launched_program":command.get_program().to_string_lossy(),
+        "observed_at":chrono::Utc::now().to_rfc3339(),
+        "live_now_proven":false, "descendant_tree_proven":false,
+    });
     let completion = std::sync::Arc::new(std::sync::Mutex::new(CodexCompletion::default()));
     let observed = completion.clone();
+    let observed_journal = journal.clone();
     let stdout = child.stdout.take().map(|pipe| {
         process::capture_runtime_output_typed(pipe, true, move |reader| {
             // Parse and validate outside the completion mutex. Large tool records
             // cannot block the supervisor's cancellation/timeout checks on this lock.
-            let event = CodexProtocolEvent::read(reader)?;
+            let mut digest = codex_native_events::DigestReader::new(reader);
+            let event = CodexProtocolEvent::read(&mut digest)?;
+            let observation = event.native_observation(digest.finish());
+            observed_journal
+                .lock()
+                .map_err(|_| process::CaptureIssue::new(process::CaptureFailureKind::ObserverLock))?
+                .append(observation)
+                .map_err(|_| {
+                    process::CaptureIssue::new(process::CaptureFailureKind::ObserverRejected)
+                })?;
             observed
                 .lock()
                 .map(|mut state| state.observe_event(event))
@@ -69,11 +95,12 @@ pub(crate) fn execute(
         .map(|pipe| process::capture_runtime_output(pipe, false, |_| true));
     let result = (|| -> Result<CodexOutcome, Box<dyn Error>> {
         let started = std::time::Instant::now();
-        let timeout = std::env::var("HIMIND_CODEX_TIMEOUT_SECONDS")
-            .ok()
-            .and_then(|s| s.parse::<u64>().ok())
-            .filter(|n| *n > 0)
-            .unwrap_or(timeout_seconds);
+        let timeout = bounded_codex_timeout(
+            timeout_seconds,
+            std::env::var("HIMIND_CODEX_TIMEOUT_SECONDS")
+                .ok()
+                .as_deref(),
+        );
         let status = loop {
             // Cancellation has precedence over an exit/final observed on the
             // same poll. A cancellation-read error also cleans up the child.
@@ -158,6 +185,13 @@ pub(crate) fn execute(
         }
         let stdout = stdout.map(|p| p.finish()).transpose();
         let stderr = stderr.map(|p| p.finish()).transpose();
+        // Capture text stays in memory. Persist a fixed category only; this
+        // is diagnostic evidence, never proof that provider execution is safe to retry.
+        let stderr_class = match &stderr {
+            Ok(Some(text)) => codex_stderr_class(text),
+            Ok(None) => "not_captured",
+            Err(_) => "capture_failed",
+        };
         // Snapshot fixed event kinds and booleans only. Never include the CLI
         // error message, prompt, raw output, credentials or final text.
         let diagnostics = completion
@@ -181,9 +215,10 @@ pub(crate) fn execute(
                         "exit_code":exit_code,
                         "cost_status":"unknown","model_source":"personal_cli_config",
                         "completion":state.completed,"failed":state.failed,
+                        "stderr_class":stderr_class,
                     })
                 }),
-                message: format!("{message} ({diagnostics})"),
+                message: format!("{message} ({diagnostics}; stderr_class={stderr_class})"),
                 report,
                 usage: completion.lock().ok().and_then(|state| state.usage.clone()),
             })
@@ -231,6 +266,7 @@ pub(crate) fn execute(
             usage: None,
             version: String::new(),
             usage_receipt: Value::Null,
+            execution_provenance: None,
         })
     })();
     if result.is_err() && child.try_wait().ok().flatten().is_none() {
@@ -265,10 +301,16 @@ pub(crate) fn execute(
         .map_err(|_| "Codex usage completion lock poisoned")?;
     let receipt = meter.settle(&state.session_id, state.raw_usage.as_ref())?;
     let usage = crate::runtime::codex_usage::increment(&receipt);
+    let native_events = journal
+        .lock()
+        .map_err(|_| "Codex native event journal lock poisoned")?
+        .summary();
     result
         .map(|mut outcome| {
             outcome.usage = usage.clone();
             outcome.usage_receipt = receipt.clone();
+            outcome.execution_provenance =
+                Some(serde_json::json!({"native_events":native_events.clone(),"host_process":host_process.clone()}));
             outcome
         })
         .map_err(|error| {
@@ -281,11 +323,21 @@ pub(crate) fn execute(
                     .provenance
                     .get_or_insert_with(|| serde_json::json!({}));
                 provenance["usage_receipt"] = receipt;
+                provenance["native_events"] = native_events;
+                provenance["host_process"] = host_process;
                 failure as Box<dyn Error>
             } else {
                 message.into()
             }
         })
+}
+
+fn bounded_codex_timeout(requested: u64, environment: Option<&str>) -> u64 {
+    environment
+        .and_then(|value| value.parse::<u64>().ok())
+        .filter(|seconds| *seconds > 0)
+        .map(|seconds| seconds.min(requested))
+        .unwrap_or(requested)
 }
 
 #[derive(Default)]
@@ -312,6 +364,7 @@ pub(crate) struct CodexProtocolEvent {
     item: Option<CodexProtocolItem>,
     message: Option<String>,
     thread_id: Option<String>,
+    turn_id: Option<String>,
     usage: Option<CodexTokenUsage>,
     #[serde(default, deserialize_with = "deserialize_protocol_optional_object")]
     error: Option<CodexProtocolError>,
@@ -367,6 +420,28 @@ impl CodexProtocolEvent {
         deserializer.end().map_err(process::CaptureIssue::json)?;
         Ok(event)
     }
+
+    fn native_observation(
+        &self,
+        record: codex_native_events::ContentDigest,
+    ) -> codex_native_events::Observation {
+        let item = self.item.as_ref();
+        codex_native_events::Observation {
+            event_kind: codex_native_events::EventKind::from_protocol(&self.kind),
+            item_kind: item.map(|item| codex_native_events::ItemKind::from_protocol(&item.kind)),
+            status: item
+                .and_then(|item| item.status.as_deref())
+                .map(codex_native_events::ItemStatus::from_protocol),
+            native_thread_id: codex_native_events::native_identifier(self.thread_id.as_deref()),
+            native_turn_id: codex_native_events::native_identifier(self.turn_id.as_deref()),
+            native_item_id: codex_native_events::native_identifier(
+                item.and_then(|item| item.id.as_deref()),
+            ),
+            exit_code: item.and_then(|item| item.exit_code),
+            command: item.and_then(|item| item.command.clone()),
+            record,
+        }
+    }
 }
 
 #[derive(serde::Deserialize)]
@@ -375,6 +450,30 @@ struct CodexProtocolItem {
     kind: String,
     phase: Option<String>,
     text: Option<String>,
+    id: Option<String>,
+    status: Option<String>,
+    exit_code: Option<i64>,
+    #[serde(default, deserialize_with = "deserialize_command_digest")]
+    command: Option<codex_native_events::ContentDigest>,
+}
+
+fn deserialize_command_digest<'de, D>(
+    deserializer: D,
+) -> Result<Option<codex_native_events::ContentDigest>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let command = <Option<String> as serde::Deserialize>::deserialize(deserializer)?;
+    command
+        .map(|command| {
+            if command.len() > RUNTIME_OUTPUT_LIMIT {
+                return Err(serde::de::Error::custom(
+                    "native command exceeds metadata input limit",
+                ));
+            }
+            Ok(codex_native_events::ContentDigest::of(command.as_bytes()))
+        })
+        .transpose()
 }
 
 #[derive(serde::Deserialize)]
@@ -403,6 +502,31 @@ pub(crate) fn codex_error_class(message: &str) -> &'static str {
         "connection"
     } else {
         "unclassified"
+    }
+}
+
+// Deliberately return fixed labels only. Never store stderr, unknown field
+// names, request URLs, prompts or credentials in persisted runtime evidence.
+fn codex_stderr_class(stderr: &str) -> &'static str {
+    let stderr = stderr.trim().to_ascii_lowercase();
+    if stderr.is_empty() {
+        "empty"
+    } else if stderr.contains("error loading config")
+        || stderr.contains("unknown config key")
+        || (stderr.contains("unknown field") && stderr.contains("config"))
+        || (stderr.contains("strict-config")
+            && (stderr.contains("unrecognized") || stderr.contains("unknown")))
+    {
+        "configuration"
+    } else if stderr.contains("unexpected argument") || stderr.contains("unrecognized subcommand") {
+        "cli_arguments"
+    } else if stderr.contains("windows sandbox")
+        || stderr.contains("sandbox setup")
+        || stderr.contains("sandbox is not configured")
+    {
+        "sandbox_setup"
+    } else {
+        codex_error_class(&stderr)
     }
 }
 
@@ -529,6 +653,181 @@ fn read_codex_final(path: &std::path::Path) -> Result<String, Box<dyn Error>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn codex_environment_timeout_can_only_shorten_the_admitted_budget() {
+        for (environment, expected) in [
+            (None, 30),
+            (Some("5"), 5),
+            (Some("300"), 30),
+            (Some("0"), 30),
+            (Some("invalid"), 30),
+        ] {
+            assert_eq!(bounded_codex_timeout(30, environment), expected);
+        }
+        assert_eq!(bounded_codex_timeout(0, Some("300")), 0);
+    }
+
+    #[test]
+    fn native_codex_protocol_projection_preserves_tool_exit_and_hashes_private_command() {
+        let raw=br#"{"type":"item.completed","thread_id":"thread-1","turn_id":"turn-1","item":{"id":"item_1","type":"command_execution","command":"node --test --private=fixture-private-secret","aggregated_output":"fixture-private-output","status":"completed","exit_code":7},"private":"fixture-private-field"}"#;
+        let mut input = raw.as_slice();
+        let mut digest = codex_native_events::DigestReader::new(&mut input);
+        let event = CodexProtocolEvent::read(&mut digest).unwrap();
+        let observation = event.native_observation(digest.finish());
+        assert_eq!(observation.exit_code, Some(7));
+        assert_eq!(
+            observation.item_kind,
+            Some(codex_native_events::ItemKind::CommandExecution)
+        );
+        assert_eq!(
+            observation.command,
+            Some(codex_native_events::ContentDigest::of(
+                b"node --test --private=fixture-private-secret"
+            ))
+        );
+        assert_eq!(
+            observation.record,
+            codex_native_events::ContentDigest::of(raw)
+        );
+        let stored = serde_json::to_string(&observation).unwrap();
+        assert!(!stored.contains("fixture-private"));
+        assert_eq!(observation.native_item_id.as_deref(), Some("item_1"));
+    }
+
+    #[test]
+    fn native_codex_protocol_projection_maps_unknown_labels_without_raw_text() {
+        let raw=br#"{"type":"fixture-private-kind","item":{"type":"fixture-private-tool","status":"fixture-private-status","id":"bad secret"}}"#;
+        let event = CodexProtocolEvent::read(&mut raw.as_slice()).unwrap();
+        let observation = event.native_observation(codex_native_events::ContentDigest::of(raw));
+        assert_eq!(
+            observation.event_kind,
+            codex_native_events::EventKind::Other
+        );
+        assert_eq!(
+            observation.item_kind,
+            Some(codex_native_events::ItemKind::Other)
+        );
+        assert_eq!(observation.native_item_id, None);
+        assert!(!serde_json::to_string(&observation)
+            .unwrap()
+            .contains("private"));
+    }
+
+    #[test]
+    fn native_tool_item_events_never_settle_the_host_workflow_step() {
+        // RuntimeEventType::ToolCompleted/Error are outer Runner facts used by
+        // uncertain-delivery reconciliation. Native item completion is only an
+        // observation; it must never masquerade as an entire attempt's result.
+        let mut completion = CodexCompletion::default();
+        for raw in [
+            r#"{"type":"item.completed","item":{"type":"command_execution","exit_code":0}}"#,
+            r#"{"type":"item.completed","item":{"type":"command_execution","exit_code":7}}"#,
+            r#"{"type":"item.completed","item":{"type":"error","text":"fixture error"}}"#,
+            r#"{"type":"error","message":"fixture transient error"}"#,
+        ] {
+            let event = CodexProtocolEvent::read(&mut raw.as_bytes()).unwrap();
+            completion.observe_event(event);
+            assert!(!completion.completed);
+            assert!(completion.terminal_at.is_none());
+            assert!(!completion.failed);
+        }
+    }
+
+    #[test]
+    fn codex_stderr_reports_fixed_categories_without_private_text() {
+        for (stderr, expected) in [
+            ("", "empty"),
+            (
+                "Error loading configuration: unknown field private-secret",
+                "configuration",
+            ),
+            (
+                "strict-config rejected unknown private-secret",
+                "configuration",
+            ),
+            ("error: unexpected argument private-secret", "cli_arguments"),
+            (
+                "Windows sandbox setup failed private-secret",
+                "sandbox_setup",
+            ),
+            ("HTTP 401 private-secret", "authentication_or_access"),
+            ("HTTP 503 private-secret", "upstream_service_unavailable"),
+            ("private-secret", "unclassified"),
+        ] {
+            let class = codex_stderr_class(stderr);
+            assert_eq!(class, expected);
+            assert!(!class.contains("private-secret"));
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn codex_stderr_child_failure_is_persisted_without_raw_text_or_redelivery() {
+        let _lock = crate::store::paths::test_env_lock();
+        for (case, expected) in [
+            ("stderr_config_failure", "configuration"),
+            ("stderr_auth_failure", "authentication_or_access"),
+            ("stderr_unknown_failure", "unclassified"),
+            ("stderr_empty_failure", "empty"),
+        ] {
+            let env = process::codex_test_support::Environment::new();
+            env.case(&serde_json::json!({(case): true}));
+            let result_path = env.root.join("final.txt");
+            let mut invoke = || {
+                let mut command =
+                    process::hidden_command(std::env::var_os("HIMIND_CODEX_EXECUTABLE").unwrap());
+                command
+                    .current_dir(&env.root)
+                    .arg("exec")
+                    .arg("-o")
+                    .arg(&result_path)
+                    .arg("-")
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::piped());
+                execute(
+                    &mut command,
+                    "private-prompt",
+                    &result_path,
+                    5,
+                    &|| Ok(false),
+                    std::time::Duration::from_millis(250),
+                    "stderr-diagnostic-once",
+                    "",
+                )
+            };
+            let error = invoke().err().expect("fixture must fail");
+            let error = error
+                .downcast::<crate::runtime::deepseek_harness::WorkflowRuntimeFailure>()
+                .expect("transport must retain runtime provenance");
+            let provenance = error.provenance.as_ref().unwrap();
+            assert_eq!(provenance["stderr_class"], expected);
+            assert_eq!(provenance["exit_code"], 1);
+            assert_eq!(provenance["session_id"], "");
+            assert_eq!(provenance["completion"], false);
+            let persisted = format!(
+                "{} {}",
+                error.message,
+                serde_json::to_string(provenance).unwrap()
+            );
+            assert!(!persisted.contains("fixture-private-secret"));
+            assert!(!persisted.contains("private-prompt"));
+            assert!(!result_path.exists());
+            // Diagnostics must not turn an uncertain failed attempt into a
+            // retry. The durable receipt still blocks a second child call.
+            let replay = invoke().err().expect("same run must not redeliver");
+            assert!(replay
+                .to_string()
+                .contains("refusing duplicate provider execution"));
+            assert_eq!(
+                std::fs::read_to_string(env.root.join("provider.invocations"))
+                    .unwrap()
+                    .lines()
+                    .count(),
+                1
+            );
+        }
+    }
 
     #[test]
     fn codex_parser_reports_fixed_failure_categories_without_private_text() {

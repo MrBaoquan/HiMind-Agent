@@ -10,7 +10,7 @@ $source = Join-Path $fixture 'source with spaces'
 foreach ($directory in @('scripts','installer','icons','contracts/business-integration/v1','target/release')) {
     [IO.Directory]::CreateDirectory((Join-Path $source $directory)) | Out-Null
 }
-foreach ($name in @('package.ps1','build-pipeline.ps1','build-support.ps1','verification-plan.ps1','build-installer.ps1','verify-agent-release-pair.ps1','sign-artifact.ps1','repair-storage.ps1')) {
+foreach ($name in @('package.ps1','build-pipeline.ps1','build-support.ps1','build-python.ps1','verification-plan.ps1','build-installer.ps1','verify-agent-release-pair.ps1','sign-artifact.ps1','repair-storage.ps1')) {
     Copy-Item -LiteralPath (Join-Path $PSScriptRoot $name) -Destination (Join-Path $source "scripts/$name")
 }
 foreach ($name in @('himind-agent.nsi','generate-installer-assets.ps1')) {

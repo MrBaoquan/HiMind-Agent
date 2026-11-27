@@ -213,7 +213,7 @@ fn deliver(
     Ok(run)
 }
 
-fn rebuild_projection(
+pub(crate) fn rebuild_projection(
     tx: &rusqlite::Transaction<'_>,
     run: &mut LocalRun,
     incoming: Option<(&str, u32, &Option<LocalRunUsage>)>,
@@ -286,7 +286,7 @@ fn rebuild_projection(
 // Keep terminal state and its current usage export in the same transaction.
 // A later no-op cancel never has to repair an earlier export. Replaying an
 // identical projection preserves its bytes, delivery status and attempts.
-fn project_in_transaction(
+pub(crate) fn project_in_transaction(
     tx: &rusqlite::Transaction<'_>,
     run: &LocalRun,
 ) -> Result<(), Box<dyn Error>> {

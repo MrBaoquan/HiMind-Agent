@@ -14,6 +14,41 @@ fn home(label: &str) -> PathBuf {
 }
 
 #[test]
+fn facts_reader_waits_for_the_durable_write() {
+    let root = home("reader-lock");
+    let writer = ApprovalManager::new_in(root.clone());
+    let reader = ApprovalManager::new_in(root.clone());
+    let pending = writer
+        .begin_subject_approval(subject(1), "定时合同".into(), String::new())
+        .unwrap();
+    let write_lock = crate::store::atomic_file::lock(&writer.facts_path).unwrap();
+    let (started_tx, started_rx) = mpsc::channel();
+    let (observed_tx, observed_rx) = mpsc::channel();
+    let worker = std::thread::spawn(move || {
+        started_tx.send(()).unwrap();
+        observed_tx.send(reader.list_recent_facts()).unwrap();
+    });
+    started_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    let early_read = observed_rx.recv_timeout(Duration::from_millis(150));
+
+    let mut approved = pending.clone();
+    approved.status = ApprovalFactStatus::Approved;
+    approved.resolved_at_unix = unix_now();
+    approved.resolution_reason = "user_approved".into();
+    persist_facts_locked(&writer.facts_path, &[approved]).unwrap();
+    drop(write_lock);
+
+    assert!(matches!(early_read, Err(mpsc::RecvTimeoutError::Timeout)));
+    let observed = observed_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    worker.join().unwrap();
+    assert_eq!(observed.len(), 1);
+    assert_eq!(observed[0].id, pending.id);
+    assert_eq!(observed[0].status, ApprovalFactStatus::Approved);
+    drop(writer);
+    let _ = fs::remove_dir_all(root);
+}
+
+#[test]
 fn subject_review_stays_manual_under_full_access_and_exact_auto_rule() {
     let root = home("manual");
     let manager = ApprovalManager::new_in(root.clone());
@@ -47,6 +82,40 @@ fn subject_review_stays_manual_under_full_access_and_exact_auto_rule() {
     changed.sha256 = "b".repeat(64);
     assert!(manager
         .verify_subject_approval(&first.id, &changed)
+        .is_err());
+    drop(manager);
+    let _ = fs::remove_dir_all(root);
+}
+
+#[test]
+fn continuation_subject_cannot_reuse_a_schedule_approval() {
+    let root = home("continuation-purpose");
+    let manager = ApprovalManager::new_in(root.clone());
+    let schedule = subject(1);
+    let grant = manager
+        .begin_subject_approval(schedule.clone(), "定时授权".into(), String::new())
+        .unwrap();
+    manager.respond(&grant.id, true).unwrap();
+    let mut continuation = schedule.clone();
+    continuation.kind = "schedule.mission.continuation".into();
+    assert!(manager
+        .verify_subject_approval(&grant.id, &continuation)
+        .is_err());
+    let pending = manager
+        .begin_subject_approval(continuation.clone(), "候选续跑".into(), String::new())
+        .unwrap();
+    assert_ne!(pending.id, grant.id);
+    assert_eq!(pending.status, ApprovalFactStatus::Pending);
+    manager.respond(&pending.id, true).unwrap();
+    manager
+        .verify_subject_approval(&pending.id, &continuation)
+        .unwrap();
+    assert!(manager
+        .verify_subject_approval(&pending.id, &schedule)
+        .is_err());
+    continuation.kind = "schedule.mission.unrecognized".into();
+    assert!(manager
+        .begin_subject_approval(continuation, "未知用途".into(), String::new())
         .is_err());
     drop(manager);
     let _ = fs::remove_dir_all(root);

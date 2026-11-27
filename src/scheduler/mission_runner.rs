@@ -158,10 +158,32 @@ pub(super) fn run_one(gateway: &CapabilityGateway, occurrence_id: &str) -> Resul
     ) {
         return Ok(());
     }
-    let authorization = authorization::active(&binding.authorization, now())?;
-    authorization::remaining_seconds(&binding, now())?;
     let store = MissionStore::open_default()?;
     let mut mission = store.get(&binding.mission_id)?;
+    // Explicit pauses and budget stops are recoverable Mission states. Keep
+    // their grant/binding intact; only a later explicit resume can dispatch.
+    if mission.status == MissionStatus::Waiting {
+        return Ok(());
+    }
+    let authorization = authorization::authority_for_binding(&binding, now())?;
+    authorization::remaining_seconds(&binding, now())?;
+    if matches!(
+        mission.status,
+        MissionStatus::AwaitingAssignment
+            | MissionStatus::Draft
+            | MissionStatus::Planned
+            | MissionStatus::AwaitingConfirmation
+    ) {
+        if let Err(error) = authorization::ensure_source_idle(&authorization.policy.source_root) {
+            if authorization::is_skipped(error.as_ref()) {
+                // An existing Mission keeps its occurrence and waits for the
+                // source claim to clear within the original deadline.
+                return Ok(());
+            }
+            return Err(error);
+        }
+        authorization::verify_source_unchanged(&binding)?;
+    }
     if binding.phase == "planning" {
         if mission.status == MissionStatus::AwaitingConfirmation
             && store.proposed_plan(&mission.mission_id)?.is_some()
@@ -169,7 +191,15 @@ pub(super) fn run_one(gateway: &CapabilityGateway, occurrence_id: &str) -> Resul
             binding.phase = "plan_ready".into();
             authorization::save_binding(&binding)?;
         } else {
-            return Err("上次只读规划已中断；为避免重复模型调用，已保留候选并等待人工处理".into());
+            let expected = mission.clone();
+            mission = crate::app::mission_commands::reconcile_scheduled_mission_plan(
+                &mission.mission_id,
+                mission.plan_revision,
+                &|| planning_is_canceled(&binding, &expected, now()),
+            )
+            .map_err(std::io::Error::other)?;
+            binding.phase = "plan_ready".into();
+            authorization::save_binding(&binding)?;
         }
     }
     if mission.status == MissionStatus::AwaitingAssignment {
@@ -191,10 +221,10 @@ pub(super) fn run_one(gateway: &CapabilityGateway, occurrence_id: &str) -> Resul
         binding.planning_started_at.get_or_insert_with(now);
         authorization::save_binding(&binding)?;
         let expected = mission.clone();
-        mission = crate::app::mission_commands::generate_mission_plan_sync_with_cancel(
+        mission = crate::app::mission_commands::generate_scheduled_mission_plan(
             gateway.options(),
             &mission.mission_id,
-            Some(mission.plan_revision),
+            mission.plan_revision,
             &|| planning_is_canceled(&binding, &expected, now()),
         )
         .map_err(std::io::Error::other)?;
@@ -210,11 +240,27 @@ pub(super) fn run_one(gateway: &CapabilityGateway, occurrence_id: &str) -> Resul
         binding.plan_sha256 = mission.plan_sha256.clone();
         binding.phase = "admitted".into();
         authorization::save_binding(&binding)?;
-        mission = store.confirm_scheduled_candidate_plan(
+        mission = match store.confirm_scheduled_candidate_plan(
             &mission.mission_id,
             &mission.plan_sha256,
             &binding.authorization.id,
-        )?;
+        ) {
+            Ok(confirmed) => confirmed,
+            Err(error) => {
+                // Confirmation commits before returning its view. Read back the
+                // exact receipt before treating an ambiguous result as failure.
+                let current = store.get(&mission.mission_id)?;
+                let confirmed_by = format!("schedule-authorization:{}", binding.authorization.id);
+                if !current.confirmation.as_ref().is_some_and(|receipt| {
+                    receipt.plan_sha256 == binding.plan_sha256
+                        && receipt.confirmed_by == confirmed_by
+                }) {
+                    return Err(error);
+                }
+                authorization::gate(&current, now())?.ok_or("自动确认回执缺少授权绑定")?;
+                current
+            }
+        };
     }
     match mission.status {
         MissionStatus::Active => {
