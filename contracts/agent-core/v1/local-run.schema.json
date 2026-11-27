@@ -28,6 +28,7 @@
       "enum": [
         "dashboard",
         "dingtalk",
+        "channel",
         "mcp",
         "acp",
         "cli",

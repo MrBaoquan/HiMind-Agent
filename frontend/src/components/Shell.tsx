@@ -1,5 +1,5 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, type MouseEvent as ReactMouseEvent, type ReactNode, type RefObject } from 'react';
-import { Activity, AppWindow, Blocks, BookOpen, Cable, CalendarDays, CheckCircle2, ChevronDown, CircleAlert, CircleUserRound, Clapperboard, Clock3, Database, Download, ExternalLink, Eye, EyeOff, FileCode2, FileText, FolderOpen, Info, LayoutDashboard, LayoutGrid, LogOut, MessageCircle, Minus, MonitorPlay, Music, Package, PanelLeftClose, PanelLeftOpen, Puzzle, Radar, RefreshCw, Search, Settings, Sparkles, Square, Star, Terminal, Video, Workflow, Wrench, X, type LucideIcon } from 'lucide-react';
+import { Activity, AppWindow, Blocks, BookOpen, Cable, CalendarDays, CheckCircle2, ChevronDown, CircleAlert, CircleUserRound, Clapperboard, Clock3, Database, Download, ExternalLink, Eye, EyeOff, FileCode2, FileText, FolderOpen, Info, LayoutDashboard, LayoutGrid, LogOut, Menu, MessageCircle, Minus, MonitorPlay, Music, Package, PanelLeftClose, PanelLeftOpen, Puzzle, Radar, RefreshCw, Search, Settings, Sparkles, Square, Star, Terminal, Video, Workflow, Wrench, X, type LucideIcon } from 'lucide-react';
 // 形变吃的是图标数据，静态图标仍走 lucide-react 组件；两边的图标集版本必须一致，
 // 否则同一个图标在「形变端点」和「静态渲染」下长得不一样（由 check:icon-version 守住）。
 import { Activity as activityIconData, LoaderCircle as loaderCircleIconData } from 'lucide';
@@ -23,6 +23,7 @@ export type ActiveRunSummary = {
   /** 形如「工作流 · 科技雷达日报」。 */
   title: string;
   runId: string;
+  status?: 'queued' | 'running' | 'waiting';
   /** 当前步骤，或「等待你的处理」。 */
   stage: string;
   startedAt: string;
@@ -317,7 +318,7 @@ function QuickAccessDialog({ views, favorites, hidden, usage, onToggleFavorite, 
 }
 type MenuKey = 'agent' | 'view' | 'help';
 
-function AppMenuBar({ currentPage, inboxCount, agentVersion, updateBusy, dashboardEnabled, currentTask, activeRunCount, sidebarCollapsed, onToggleSidebar, onNavigate, onOpenDashboard, onOpenBuiltinAi, onCheckUpdate, onOpenAgentDirectory, onQuit }: Pick<ShellProps, 'currentPage' | 'agentVersion' | 'updateBusy' | 'dashboardEnabled' | 'currentTask' | 'activeRunCount' | 'onNavigate' | 'onOpenDashboard' | 'onOpenBuiltinAi' | 'onCheckUpdate' | 'onOpenAgentDirectory' | 'onQuit'> & { inboxCount: number; sidebarCollapsed: boolean; onToggleSidebar: () => void }) {
+function AppMenuBar({ currentPage, inboxCount, agentVersion, updateBusy, dashboardEnabled, currentTask, activeRunCount, sidebarCollapsed, sidebarTrigger, onToggleSidebar, onNavigate, onOpenDashboard, onOpenBuiltinAi, onCheckUpdate, onOpenAgentDirectory, onQuit }: Pick<ShellProps, 'currentPage' | 'agentVersion' | 'updateBusy' | 'dashboardEnabled' | 'currentTask' | 'activeRunCount' | 'onNavigate' | 'onOpenDashboard' | 'onOpenBuiltinAi' | 'onCheckUpdate' | 'onOpenAgentDirectory' | 'onQuit'> & { inboxCount: number; sidebarCollapsed: boolean; sidebarTrigger: RefObject<HTMLButtonElement | null>; onToggleSidebar: () => void }) {
   const [openMenu, setOpenMenu] = useState<MenuKey | null>(null);
   const [aboutOpen, setAboutOpen] = useState(false);
   const menuBarRef = useRef<HTMLDivElement>(null);
@@ -377,18 +378,24 @@ function AppMenuBar({ currentPage, inboxCount, agentVersion, updateBusy, dashboa
       ? `${taskCenterLabel} · ${activeRunCount} 个任务运行中`
       : `${taskCenterLabel} · 当前没有执行中的任务`;
   const visibleSections = visibleNavigationSections({ dashboardEnabled });
+  const conversationMode = currentPage === 'builtin-ai';
+  const sidebarLabel = conversationMode ? '主导航' : sidebarCollapsed ? '展开侧栏' : '收缩侧栏';
   return (
     <>
       <div className="app-menu-bar" ref={menuBarRef} aria-label="应用菜单" data-tauri-drag-region onDoubleClick={handleTitleBarDoubleClick}>
         <button
           type="button"
+          ref={sidebarTrigger}
           className="app-sidebar-toggle"
-          title={sidebarCollapsed ? '展开侧栏' : '收缩侧栏'}
-          aria-label={sidebarCollapsed ? '展开侧栏' : '收缩侧栏'}
-          aria-pressed={sidebarCollapsed}
+          title={sidebarLabel}
+          aria-label={sidebarLabel}
+          aria-controls="shell-sidebar"
+          aria-haspopup={conversationMode ? 'dialog' : undefined}
+          aria-expanded={conversationMode ? !sidebarCollapsed : undefined}
+          aria-pressed={conversationMode ? undefined : sidebarCollapsed}
           onClick={onToggleSidebar}
         >
-          {sidebarCollapsed ? <PanelLeftOpen size={16} aria-hidden="true" /> : <PanelLeftClose size={16} aria-hidden="true" />}
+          {conversationMode ? <Menu size={19} aria-hidden="true" /> : sidebarCollapsed ? <PanelLeftOpen size={16} aria-hidden="true" /> : <PanelLeftClose size={16} aria-hidden="true" />}
         </button>
         <div className="app-menu-brand" aria-label="HiMind Agent" data-tauri-drag-region>
           <span className="app-menu-brand-mark"><span /></span>
@@ -475,6 +482,8 @@ function AppMenuBar({ currentPage, inboxCount, agentVersion, updateBusy, dashboa
 }
 
 export function Shell({ currentPage, approvalCount, workflowApprovalCount, identity, dashboardEnabled, agentVersion, updateBusy, currentTask, activeRunCount, activeRun, quickPluginViews, onNavigate, onOpenPluginView, onOpenSettings, onOpenDashboard, onOpenBuiltinAi, onCheckUpdate, onOpenAgentDirectory, onQuit, children }: ShellProps) {
+  const conversationMode = currentPage === 'builtin-ai';
+  const [conversationSidebarOpen, setConversationSidebarOpen] = useState(false);
   const [sidebarCollapsed, setSidebarCollapsed] = useState(() => {
     try {
       return window.localStorage.getItem('himind.sidebar.collapsed') === '1';
@@ -487,6 +496,9 @@ export function Shell({ currentPage, approvalCount, workflowApprovalCount, ident
   const [favoriteQuickAccessKeys, setFavoriteQuickAccessKeys] = useState<string[]>(readQuickAccessFavorites);
   const [hiddenQuickAccessKeys, setHiddenQuickAccessKeys] = useState<string[]>(readQuickAccessHidden);
   const [quickAccessUsage, setQuickAccessUsage] = useState<QuickAccessUsage>(readQuickAccessUsage);
+  const sidebarTrigger = useRef<HTMLButtonElement>(null);
+  const sidebarDrawer = useRef<HTMLElement>(null);
+  const sidebarDrawerClose = useRef<HTMLButtonElement>(null);
   const sidebarNavRef = useRef<HTMLElement>(null);
   const contentRef = useRef<HTMLDivElement>(null);
   const accountMenuRef = useRef<HTMLDivElement>(null);
@@ -518,11 +530,21 @@ export function Shell({ currentPage, approvalCount, workflowApprovalCount, ident
   // 常驻运行条优先跟随工作台任务；没有工作台任务时跟随本机在跑的第一个运行，
   // 这样未连接工作台（独立模式）时也能看到「有东西正在执行」和已运行时长。
   const localRun = dashboardEnabled && currentTask ? null : activeRun;
-  const localRunElapsed = useRunElapsed(localRun?.startedAt);
+  const localRunRunning = localRun && (!localRun.status || localRun.status === 'running');
+  const localRunElapsed = useRunElapsed(localRunRunning ? localRun.startedAt : null);
   useLayoutEffect(() => {
     // Reset navigation scroll while keeping the AI conversation host mounted.
     if (contentRef.current) contentRef.current.scrollTop = 0;
   }, [currentPage]);
+  const drawerOpen = conversationMode && conversationSidebarOpen;
+  const closeConversationSidebar = () => {
+    setAccountMenuOpen(false);
+    setConversationSidebarOpen(false);
+  };
+  useModalFocus(sidebarDrawer, drawerOpen, closeConversationSidebar, sidebarDrawerClose, sidebarTrigger);
+  useEffect(() => {
+    if (!conversationMode) setConversationSidebarOpen(false);
+  }, [conversationMode]);
   useEffect(() => {
     const nav = sidebarNavRef.current;
     if (!nav) return;
@@ -626,10 +648,16 @@ export function Shell({ currentPage, approvalCount, workflowApprovalCount, ident
   const accountInitial = dashboardEnabled && identity?.authorized ? (identity.user_name || '').trim().slice(0, 1) : '';
 
   return (
-    <div className="shell">
-      <AppMenuBar currentPage={currentPage} inboxCount={approvalCount + workflowApprovalCount} agentVersion={agentVersion} updateBusy={updateBusy} dashboardEnabled={dashboardEnabled} currentTask={currentTask} activeRunCount={activeRunCount} sidebarCollapsed={sidebarCollapsed} onToggleSidebar={() => setSidebarCollapsed(current => !current)} onNavigate={onNavigate} onOpenDashboard={onOpenDashboard} onOpenBuiltinAi={onOpenBuiltinAi} onCheckUpdate={onCheckUpdate} onOpenAgentDirectory={onOpenAgentDirectory} onQuit={onQuit} />
+    <div className={`shell${conversationMode ? ' conversation-shell' : ''}`}>
+      <AppMenuBar currentPage={currentPage} inboxCount={approvalCount + workflowApprovalCount} agentVersion={agentVersion} updateBusy={updateBusy} dashboardEnabled={dashboardEnabled} currentTask={currentTask} activeRunCount={activeRunCount} sidebarCollapsed={conversationMode ? !drawerOpen : sidebarCollapsed} sidebarTrigger={sidebarTrigger} onToggleSidebar={() => {
+        if (!conversationMode) setSidebarCollapsed(current => !current);
+        else if (drawerOpen) closeConversationSidebar();
+        else setConversationSidebarOpen(true);
+      }} onNavigate={onNavigate} onOpenDashboard={onOpenDashboard} onOpenBuiltinAi={onOpenBuiltinAi} onCheckUpdate={onCheckUpdate} onOpenAgentDirectory={onOpenAgentDirectory} onQuit={onQuit} />
       <div className="shell-body">
-        <aside className={`sidebar${sidebarCollapsed ? ' collapsed' : ''}`}>
+        {drawerOpen ? <div className="conversation-nav-scrim" aria-hidden="true" onClick={closeConversationSidebar} /> : null}
+        <aside ref={sidebarDrawer} id="shell-sidebar" className={`sidebar${conversationMode ? ' conversation-nav-drawer' : sidebarCollapsed ? ' collapsed' : ''}`} hidden={conversationMode && !drawerOpen} role={conversationMode ? 'dialog' : undefined} aria-modal={drawerOpen || undefined} aria-label={conversationMode ? '主导航' : undefined}>
+        {drawerOpen ? <header className="conversation-nav-head"><strong>HiMind Agent</strong><button ref={sidebarDrawerClose} type="button" className="btn btn-icon" aria-label="关闭主导航" onClick={closeConversationSidebar}><X size={17} aria-hidden="true" /></button></header> : null}
         <nav ref={sidebarNavRef} aria-label="主导航">
           {visibleNavigationSections({ dashboardEnabled }).map(section => <div className="sidebar-nav-group" key={section.id}>
             {section.label ? <span className="sidebar-section-label">{section.label}</span> : null}
@@ -637,7 +665,7 @@ export function Shell({ currentPage, approvalCount, workflowApprovalCount, ident
               type="button"
               key={item.key}
               className={currentPage === item.key ? 'active' : ''}
-              onClick={() => onNavigate(item.key)}
+              onClick={() => { if (drawerOpen) closeConversationSidebar(); onNavigate(item.key); }}
               aria-current={currentPage === item.key ? 'page' : undefined}
               aria-label={item.label}
               title={item.label}
@@ -686,8 +714,8 @@ export function Shell({ currentPage, approvalCount, workflowApprovalCount, ident
           ) : null}
         </div>
         </aside>
-        <main className={`main${currentPage === 'builtin-ai' ? ' builtin-ai-main' : ''}`}>
-          {normalizedQuickPluginViews.length ? (
+        <main className={`main${conversationMode ? ' builtin-ai-main' : ''}`} inert={drawerOpen}>
+          {!conversationMode && normalizedQuickPluginViews.length ? (
             <div className="quick-access-bar" aria-label="快捷入口">
               <span className="quick-access-caption">快捷工具</span>
               <div className="quick-access-items" role="toolbar" aria-label="插件快捷入口">
@@ -754,10 +782,10 @@ export function Shell({ currentPage, approvalCount, workflowApprovalCount, ident
             ) : localRun ? (
               // 未连接工作台时同样要有运行态常驻反馈：本机工作流/技能运行也是一种「正在执行」。
               <button type="button" className="current-task-strip" onClick={() => onNavigate('tasks')} title="查看我的任务">
-                <BusyIndicator size={15} />
+                {localRunRunning ? <BusyIndicator size={15} /> : <Clock3 size={15} aria-hidden="true" />}
                 <span>
-                  <strong>正在执行 {localRun.title}</strong>
-                  <small>{localRun.stage}{localRun.count > 1 ? ` · 还有 ${localRun.count - 1} 个在跑` : ''}{localRunElapsed !== null ? ` · 已运行 ${formatElapsedCn(localRunElapsed)}` : ''}</small>
+                  <strong>{localRunRunning ? '正在执行' : localRun.status === 'queued' ? '等待执行' : '执行等待中'} {localRun.title}</strong>
+                  <small>{localRun.stage}{localRun.count > 1 ? ` · 共 ${localRun.count} 个未结束` : ''}{localRunRunning && localRunElapsed !== null ? ` · 已运行 ${formatElapsedCn(localRunElapsed)}` : ''}</small>
                 </span>
                 <code title={localRun.runId}>{shortRunId(localRun.runId)}</code>
                 <span className="current-task-open-label">查看我的任务</span>

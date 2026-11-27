@@ -54,6 +54,10 @@ use crate::{Options, VERSION};
 
 const REGISTRY_CACHE_TTL: Duration = Duration::from_secs(5);
 
+#[cfg(test)]
+#[path = "native_abandon_approval_tests.rs"]
+mod native_abandon_approval_tests;
+
 /// Bumped whenever the discoverable capability set changes.
 ///
 /// The registry cache lives on the Gateway instance, while the mutating call
@@ -100,13 +104,20 @@ enum CapabilityHandler {
     MissionHandoffCreate,
     MissionIntentCreate,
     MissionGet,
+    MissionResultResolve,
     MissionEventsList,
+    MissionExecutorEvents,
+    MissionWorkspacePrepare,
     MissionAssignmentOptions,
     MissionAssignmentApply,
     MissionPlanGenerate,
+    MissionPlanPropose,
     MissionPlanConfirm,
     MissionFollowUpAdd,
     MissionPendingRepairCancel,
+    MissionAttemptTakeover,
+    MissionAttemptAbandon,
+    MissionAttemptHistory,
     MissionBudgetExtend,
     MissionFeedbackSubmit,
     MissionMessageSubmit,
@@ -127,6 +138,14 @@ enum CapabilityHandler {
     ScheduleList,
     ScheduleSet,
     ScheduleDelete,
+    ScheduleOccurrences,
+    ScheduleTrigger,
+    ScheduleAuthorizationRequest,
+    ScheduleAuthorizationGet,
+    ScheduleAuthorizationEnable,
+    ScheduleAuthorizationRevoke,
+    ScheduleContinuationRequest,
+    ScheduleContinuationEnable,
     WorkflowPresetList,
     WorkflowPresetSet,
     WorkflowPresetDelete,
@@ -321,7 +340,7 @@ enum CapabilityHandler {
     MarketInstalled,
     MarketInstallPlan,
     MarketInstall,
-    /// 工作区登记表的 10 条能力，全部由 `crate::workspace_registry` 实现。
+    /// 工作区项目树能力，全部由 `crate::workspace_registry` 实现。
     WorkspaceSession(&'static str),
     WorkspaceRegistryResolve,
     WorkspaceRegistryContextGet,
@@ -333,7 +352,141 @@ enum CapabilityHandler {
     WorkspaceRegistryCandidateAccept,
     WorkspaceRegistryCandidateDismiss,
     WorkspaceRegistryValidate,
-    WorkspaceRegistryImport,
+}
+
+fn mission_plan_generation_request_id(input: &Value) -> Result<Option<&str>, &'static str> {
+    let Some(value) = input.get("request_id") else {
+        return Ok(None);
+    };
+    let value = value
+        .as_str()
+        .filter(|value| (8..=160).contains(&value.len()))
+        .ok_or("request_id must be a string of 8..=160 characters")?;
+    if !crate::app::mission_commands::valid_mission_plan_request_id(value) {
+        return Err("request_id contains unsupported characters");
+    }
+    Ok(Some(value))
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PrepareMissionWorkspaceRequest {
+    mission_id: String,
+    expected_plan_revision: u64,
+    request_id: String,
+}
+
+fn mission_workspace_prepare_request(
+    input: &Value,
+) -> Result<PrepareMissionWorkspaceRequest, Box<dyn Error>> {
+    let request: PrepareMissionWorkspaceRequest = serde_json::from_value(input.clone())?;
+    crate::mission::require_id("mission_id", &request.mission_id)?;
+    if request.expected_plan_revision != 0 {
+        return Err("mission.workspace.prepare only accepts plan revision zero".into());
+    }
+    mission_plan_generation_request_id(input)
+        .map_err(std::io::Error::other)?
+        .ok_or("mission.workspace.prepare requires request_id")?;
+    Ok(request)
+}
+
+fn mission_workspace_prepare_input_schema() -> Value {
+    json!({"type":"object","properties":{
+        "mission_id":{"type":"string","minLength":1,"maxLength":160},
+        "expected_plan_revision":{"type":"integer","enum":[0]},
+        "request_id":{"type":"string","minLength":8,"maxLength":160}
+    },"required":["mission_id","expected_plan_revision","request_id"],"additionalProperties":false})
+}
+
+// The public envelope adds replay/CAS/audit metadata only. The nested proposal
+// is the existing deny_unknown_fields domain type; the Store remains the sole
+// authority for graph, checks, paths, fixed assignments and budget validation.
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ManualMissionPlanRequest {
+    mission_id: String,
+    expected_plan_revision: u64,
+    request_id: String,
+    proposal: crate::mission::MissionPlanProposal,
+    reason: String,
+    #[serde(default)]
+    source_reference: Option<String>,
+}
+
+fn mission_manual_plan_request(input: &Value) -> Result<ManualMissionPlanRequest, Box<dyn Error>> {
+    let request: ManualMissionPlanRequest = serde_json::from_value(input.clone())?;
+    crate::mission::require_id("mission_id", &request.mission_id)?;
+    mission_plan_generation_request_id(input)
+        .map_err(std::io::Error::other)?
+        .ok_or("mission.plan.propose requires request_id")?;
+    for (name, value, maximum) in [
+        ("reason", Some(request.reason.as_str()), 2_000),
+        (
+            "source_reference",
+            request.source_reference.as_deref(),
+            1_024,
+        ),
+    ] {
+        if let Some(value) = value {
+            if value.trim().is_empty()
+                || value.chars().count() > maximum
+                || value.chars().any(char::is_control)
+            {
+                return Err(
+                    format!("{name} must contain 1..={maximum} non-control characters").into(),
+                );
+            }
+        }
+    }
+    Ok(request)
+}
+
+fn mission_manual_plan_input_schema() -> Value {
+    let text_items = json!({"type":"array","items":{"type":"string"}});
+    let skill = json!({"type":"object","properties":{
+        "skill_id":{"type":"string"},"skill_version":{"type":"string"},
+        "skill_digest":{"type":"string"}
+    },"required":["skill_id","skill_version","skill_digest"],"additionalProperties":false});
+    let expert = json!({"type":["object","null"],"properties":{
+        "expert_id":{"type":"string"},"expert_version":{"type":"string"},
+        "expert_digest":{"type":"string"},
+        "skill_pins":{"type":"array","items":skill}
+    },"required":["expert_id","expert_version","expert_digest"],"additionalProperties":false});
+    let execution = json!({"type":"object","properties":{
+        "executor":{"type":"string"},"model":{"type":"string"},
+        "runtime_instance_id":{"type":["string","null"]},
+        "role_id":{"type":"string"},"service_id":{"type":"string"},"expert":expert
+    },"required":["executor"],"additionalProperties":false});
+    let task = json!({"type":"object","properties":{
+        "id":{"type":"string"},"title":{"type":"string"},"objective":{"type":"string"},
+        "depends_on":text_items,"read_paths":text_items,"write_paths":text_items,
+        "acceptance_criteria":text_items,"required_checks":text_items,
+        "execution":execution,"repair_of":{"type":"string"}
+    },"required":["id","title","execution"],"additionalProperties":false});
+    let budget = json!({"type":"object","properties":{
+        "max_rounds":{"type":"integer"},"max_minutes":{"type":"integer"},
+        "max_repair_attempts":{"type":"integer"},
+        "max_total_tokens":{"type":["integer","null"]},
+        "max_cost":{"type":["number","null"]},"currency":{"type":["string","null"]}
+    },"required":["max_rounds","max_minutes","max_repair_attempts"],"additionalProperties":false});
+    let scheduling = json!({"type":["object","null"],"properties":{
+        "max_active_tasks":{"type":"integer"},
+        "task_resources":{"type":"object","additionalProperties":text_items},
+        "executor_limits":{"type":"object","additionalProperties":{"type":"integer"}}
+    },"required":["max_active_tasks"],"additionalProperties":false});
+    json!({"type":"object","properties":{
+        "mission_id":{"type":"string","minLength":1,"maxLength":160},
+        "expected_plan_revision":{"type":"integer","minimum":0},
+        "request_id":{"type":"string","minLength":8,"maxLength":160},
+        "reason":{"type":"string","minLength":1,"maxLength":2000},
+        "source_reference":{"type":"string","minLength":1,"maxLength":1024,
+            "description":"Optional untrusted client_provided reference; not host-verified execution evidence and never read automatically."},
+        "proposal":{"type":"object","properties":{
+            "summary":{"type":"string"},"tasks":{"type":"array","items":task},
+            "required_acceptance":text_items,"budget":budget,"scheduling":scheduling
+        },"required":["summary","tasks","required_acceptance","budget"],"additionalProperties":false,
+            "description":"Existing MissionPlanProposal; Store validates graph, required checks, paths, pinned assignment and budget. It is not confirmation or authorization."}
+    },"required":["mission_id","expected_plan_revision","request_id","proposal","reason"],"additionalProperties":false})
 }
 
 #[derive(Clone)]
@@ -1972,7 +2125,7 @@ impl CapabilityGateway {
             registration(
                 "engineering.workspace.lease.list",
                 "工作区租约列表",
-                "列出当前有效的 DSH、外部 AI 和 Workflow 工作区租约。",
+                "列出当前工作区租约及尚未排空的运行期占位，分别报告仍有执行权和等待释放的租约。",
                 "read_only",
                 json!({
                     "type": "object",
@@ -2038,6 +2191,7 @@ impl CapabilityGateway {
                             "properties": {
                                 "root":{"type":"string","minLength":1},
                                 "permission_mode":{"enum":["workspace_write","full_access"]},
+                                "execution_mode":{"enum":["native_tools"]},
                                 "adjustment_mode":{"enum":["automatic","confirm_changes"]},
                                 "read_scope":{"type":"array","items":{"type":"string"}},
                                 "write_scope":{"type":"array","items":{"type":"string"}}
@@ -2071,6 +2225,14 @@ impl CapabilityGateway {
                 "local_write",
                 crate::mission::entry::input_schema(),
                 CapabilityHandler::MissionIntentCreate,
+            ),
+            registration(
+                "mission.result.resolve",
+                "读取已发布协作结果引用",
+                "按项目、Mission 与触发记录精确读取已提交结果引用。保留当前本机 MCP/Gateway 权限；项目 ID 仅校验归属。不会恢复任务、发布结果或打开文件，产物内容尚未重新核验。",
+                "read_only",
+                crate::scheduler::result_refs::input_schema(),
+                CapabilityHandler::MissionResultResolve,
             ),
             registration(
                 "mission.get",
@@ -2119,6 +2281,12 @@ impl CapabilityGateway {
                     "required":["mission_id"],"additionalProperties":false
                 }),
                 CapabilityHandler::MissionEventsList,
+            ),
+            registration(
+                "mission.executor.events", "读取执行器原生事件",
+                "按同一 Mission/LocalRun 的游标补读持久原生工具活动与退出码摘要；不恢复、重发或执行任务。",
+                "read_only", crate::mission::executor_events::input_schema(),
+                CapabilityHandler::MissionExecutorEvents,
             ),
             registration(
                 "mission.feedback.submit",
@@ -2183,6 +2351,14 @@ impl CapabilityGateway {
                 CapabilityHandler::MissionPlanChangeApply,
             ),
             registration(
+                "mission.workspace.prepare",
+                "准备协作任务隔离工作区草稿",
+                "仅为现有定时 Mission 的空计划修订 0 准备宿主管理的隔离工作区草稿；根据持久 handoff、occurrence、真实计划绑定与 frozen_target 校验源工作区，不接受客户端指定 source/candidate 路径。必须提交稳定 request_id，同 ID 同载荷可对账重放，冲突拒绝。准备结果通过 mission_workspace_prepared 事件公开，返回的 Mission 仍待规划和人工确认；不调用模型、不确认、不授权、不派发。",
+                "local_write",
+                mission_workspace_prepare_input_schema(),
+                CapabilityHandler::MissionWorkspacePrepare,
+            ),
+            registration(
                 "mission.assignment.options",
                 "读取协作任务指派选项",
                 "返回固定 Workflow 的角色、推荐执行器/服务/模型和可用性；只读，不改变 Mission。",
@@ -2212,13 +2388,22 @@ impl CapabilityGateway {
             registration(
                 "mission.plan.generate",
                 "生成协作任务计划草案",
-                "按当前已指派团队生成任务依赖、范围、预算和并发策略供审查；与 Agent 界面共用应用服务，不确认计划、不授权或启动。expected_plan_revision 防止用旧草案覆盖新版本。",
+                "按当前已指派团队生成任务依赖、范围、预算和并发策略供审查；与 Agent 界面共用应用服务，不确认计划、不授权或启动。expected_plan_revision 防止用旧草案覆盖新版本；可选 request_id 是稳定请求身份。超时、断线或回执不确定时先读 mission.get 和 mission.events.list 对账，不得换 ID 重复推理；仅宿主确认未执行且允许新尝试时使用新身份。省略时沿用版本级兼容身份。",
                 "local_write",
                 json!({"type":"object","properties":{
                     "mission_id":{"type":"string","minLength":1},
-                    "expected_plan_revision":{"type":"integer","minimum":0}
+                    "expected_plan_revision":{"type":"integer","minimum":0},
+                    "request_id":{"type":"string","minLength":8,"maxLength":160}
                 },"required":["mission_id","expected_plan_revision"],"additionalProperties":false}),
                 CapabilityHandler::MissionPlanGenerate,
+            ),
+            registration(
+                "mission.plan.propose",
+                "人工修订协作任务计划提案",
+                "把人工修订后的既有 Mission 计划保存为待确认提案；不调用模型，不是自动原生恢复，不确认、不授权、不执行。必须提交当前 expected_plan_revision 和稳定 request_id；同 ID 同载荷可对账重放，冲突不得换 ID 掩盖。reason 记录修订原因；可选 source_reference 仅标记 client_provided 不可信来源，不构成宿主已验证证据。计划、路径、固定团队、预算和状态仍经过原 Store 校验。",
+                "local_write",
+                mission_manual_plan_input_schema(),
+                CapabilityHandler::MissionPlanPropose,
             ),
             registration(
                 "mission.plan.confirm",
@@ -2244,7 +2429,7 @@ impl CapabilityGateway {
             registration(
                 "mission.follow-up.add",
                 "提交精确的协作跟进任务",
-                "在当前确认计划内为失败叶任务添加跟进；下游复核失败时，可在无在途任务的边界将已完成的原始交付退回原专家（不能直接重开历史修复分支），必须同批安排有序下游重验及另一已指派角色、不同固定专家的失败下游复核重试。默认禁止扩大父任务读范围；可选顶层 read_scope_extension{paths,authorized_by,reason} 必须基于既有用户明确只读授权，paths 精确等于本批真正新增读取集合，仅 waiting 且无 running/awaiting_verification 时应用，路径存在、逐级无链接/reparse 且真实路径在工作区内。完整声明纳入 R3 审批及原子事件，保留原计划、历史、workspace 与 confirmation；写范围、执行绑定及原检查不扩展，正式独立核验另行执行。任务 ID 是幂等键，精确重放先判断，不受后续活动或路径消失影响；需要高风险审批。",
+                "在当前确认计划内为失败叶任务添加跟进；下游复核失败时，可在无在途任务的边界将已完成的原始交付退回原专家（不能直接重开历史修复分支），必须同批安排有序下游重验及另一已指派角色、不同固定专家的失败下游复核重试。默认禁止扩大父任务读范围；可选顶层 read_scope_extension{paths,authorized_by,reason} 必须基于既有用户明确只读授权，paths 精确等于本批真正新增读取集合，仅 waiting 且无 running/awaiting_verification 时应用，路径存在、逐级无链接/reparse 且真实路径在工作区内。完整声明纳入 R3 审批及原子事件，保留原计划、历史、workspace 与 confirmation；写范围、执行绑定及原检查不扩展，正式独立核验另行执行。可选 scheduled_continuation 仅在当前人工暂停、旧实现失败且运行和占用排空、候选仍等于初始快照时，显式增加一个完整继承原范围及执行绑定的新任务；保留旧失败与不确定送达，不重放旧运行，不允许独立审阅失败或部分修改的继续。任务 ID 是幂等键，精确重放先判断，不受后续活动或路径消失影响；需要高风险审批。",
                 "local_write",
                 crate::mission::follow_up::input_schema(),
                 CapabilityHandler::MissionFollowUpAdd,
@@ -2265,6 +2450,60 @@ impl CapabilityGateway {
                         "reason":{"type":"string","minLength":1,"maxLength":2000}
                     }}),
                 CapabilityHandler::MissionPendingRepairCancel,
+            ),
+            registration(
+                "mission.attempt.abandon",
+                "人工放弃未知原生执行",
+                "经正式高风险审批终止精确原生尝试的后续编排；原LocalRun及未知送达、日志、授权和工作区占用保持。不证明原生命令已停止或业务完成，不重发、不释放占用、不产生重试权限。需当前确认计划、精确run/step/attempt、已审阅的native thread与日志游标及四项风险确认。精确重放返回原收据。",
+                "local_write",
+                crate::mission::MissionAttemptAbandon::input_schema(),
+                CapabilityHandler::MissionAttemptAbandon,
+            ),
+            registration(
+                "mission.attempt.takeover",
+                "记录原执行尝试接管",
+                "对精确原尝试记录人工接管收据并暂停后续编排；v1保留旧已取消补丁尝试，v2用于结果未知的原生等待尝试，需已审阅native thread、事件游标及四项风险确认。保留原run、日志、占用和未知送达；不证明停止或业务完成，不重发、不代写、不增加重试权限。精确重放读取原收据，需要高风险审批。",
+                "local_write",
+                crate::mission::MissionAttemptTakeoverInput::input_schema(json!({"type":"object","additionalProperties":false,
+                    "required":["schema_version","mission_id","request_id","expected_plan_revision",
+                        "expected_plan_sha256","task_id","run_id","step_id","attempt",
+                        "expected_proposal_binding_sha256","reason"],
+                    "properties":{
+                        "schema_version":{"type":"string","enum":["mission.attempt.takeover.v1"]},
+                        "mission_id":{"type":"string","minLength":1,"maxLength":160,"pattern":"^[A-Za-z0-9_.-]+$"},
+                        "request_id":{"type":"string","minLength":1,"maxLength":160,"pattern":"^[A-Za-z0-9_.-]+$"},
+                        "expected_plan_revision":{"type":"integer","minimum":1},
+                        "expected_plan_sha256":{"type":"string","pattern":"^[0-9a-fA-F]{64}$"},
+                        "task_id":{"type":"string","minLength":1,"maxLength":160,"pattern":"^[A-Za-z0-9_.-]+$"},
+                        "run_id":{"type":"string","minLength":1,"maxLength":160,"pattern":"^[A-Za-z0-9_.-]+$"},
+                        "step_id":{"type":"string","minLength":1,"maxLength":160,"pattern":"^[A-Za-z0-9_.-]+$"},
+                        "attempt":{"type":"integer","minimum":1,"maximum":4294967295u64},
+                        "expected_proposal_binding_sha256":{"type":"string","pattern":"^[0-9a-fA-F]{64}$"},
+                        "reason":{"type":"string","minLength":1,"maxLength":2000,"pattern":"\\S"}
+                    }})),
+                CapabilityHandler::MissionAttemptTakeover,
+            ),
+            registration(
+                "mission.attempt.history",
+                "只读核对原执行尝试历史",
+                "对精确保留的已取消实现尝试读取原生历史摘要；宿主先校验当前计划、run/step/attempt 与 proposal binding，再使用原不可变宿主描述和会话绑定观察，并在返回前复核身份未漂移。可能启动有本机 profile 副作用的原生只读进程，需要本机审批；不调用模型、不发送输入、不恢复执行、不应用文件、不解除接管保护、不增加重试或执行权限。重复读取安全，但原生历史与配置可能变化，不保证快照稳定或原生停止。",
+                "read_only",
+                json!({"type":"object","additionalProperties":false,
+                    "required":["schema_version","mission_id","expected_plan_revision",
+                        "expected_plan_sha256","task_id","run_id","step_id","attempt",
+                        "expected_proposal_binding_sha256"],
+                    "properties":{
+                        "schema_version":{"type":"string","enum":["mission.attempt.history.v1"]},
+                        "mission_id":{"type":"string","minLength":1,"maxLength":160,"pattern":"^[A-Za-z0-9_.-]+$"},
+                        "expected_plan_revision":{"type":"integer","minimum":1},
+                        "expected_plan_sha256":{"type":"string","pattern":"^[0-9a-fA-F]{64}$"},
+                        "task_id":{"type":"string","minLength":1,"maxLength":160,"pattern":"^[A-Za-z0-9_.-]+$"},
+                        "run_id":{"type":"string","minLength":1,"maxLength":160,"pattern":"^[A-Za-z0-9_.-]+$"},
+                        "step_id":{"type":"string","minLength":1,"maxLength":160,"pattern":"^[A-Za-z0-9_.-]+$"},
+                        "attempt":{"type":"integer","minimum":1,"maximum":4294967295u64},
+                        "expected_proposal_binding_sha256":{"type":"string","pattern":"^[0-9a-fA-F]{64}$"}
+                    }}),
+                CapabilityHandler::MissionAttemptHistory,
             ),
             registration(
                 "mission.verification.retry",
@@ -2450,7 +2689,7 @@ impl CapabilityGateway {
             registration(
                 "schedule.set",
                 "设置定时任务",
-                "创建或更新一条定时任务；目前支持 workflow 目标，到点由 Agent 调度器启动同一条 Run 路径。",
+                "创建或更新定时任务。协作任务目标使用已登记工作区 ID，到点创建待指派的任务，执行前仍需计划确认。",
                 "local_write",
                 json!({
                     "type": "object",
@@ -2459,6 +2698,7 @@ impl CapabilityGateway {
                         "name": { "type": "string", "maxLength": 80 },
                         "kind": { "type": "string", "minLength": 1 },
                         "target_id": { "type": "string", "minLength": 1 },
+                        "preset_id": { "type": "string" },
                         "cron": { "type": "string", "minLength": 1 },
                         "input": { "type": "object" },
                         "execution": {
@@ -2490,6 +2730,106 @@ impl CapabilityGateway {
                     "additionalProperties": false
                 }),
                 CapabilityHandler::ScheduleDelete,
+            ),
+            registration(
+                "schedule.occurrences",
+                "查看协作任务触发记录",
+                "按时间倒序查看一个计划的自动或手动触发记录与对应协作任务状态。",
+                "read_only",
+                json!({
+                    "type": "object",
+                    "properties": {
+                        "id": { "type": "string", "minLength": 1, "maxLength": 64 },
+                        "before": { "type": "integer", "minimum": 1 }
+                    },
+                    "required": ["id"],
+                    "additionalProperties": false
+                }),
+                CapabilityHandler::ScheduleOccurrences,
+            ),
+            registration(
+                "schedule.trigger",
+                "立即触发协作任务计划",
+                "从已保存的计划创建待指派的协作任务。重试使用同一 request_id。",
+                "local_write",
+                json!({
+                    "type": "object",
+                    "properties": {
+                        "id": { "type": "string", "minLength": 1, "maxLength": 64 },
+                        "request_id": { "type": "string", "minLength": 1, "maxLength": 80 }
+                    },
+                    "required": ["id", "request_id"],
+                    "additionalProperties": false
+                }),
+                CapabilityHandler::ScheduleTrigger,
+            ),
+            registration(
+                "schedule.mission.continuation.request",
+                "审阅当前候选续跑授权",
+                "冻结同一occurrence与Mission的当前计划和预算并进入正式审批；不启用未来定时计划，不恢复派发。",
+                "local_write",
+                json!({"type":"object","additionalProperties":false,"required":["mission_id","request_id","expected_plan_sha256","expires_at"],
+                    "properties":{"mission_id":{"type":"string","minLength":1,"maxLength":160},"request_id":{"type":"string","minLength":1,"maxLength":200},
+                        "expected_plan_sha256":{"type":"string","pattern":"^[0-9a-f]{64}$"},"expires_at":{"type":"integer","minimum":1}}}),
+                CapabilityHandler::ScheduleContinuationRequest,
+            ),
+            registration(
+                "schedule.mission.continuation.enable",
+                "应用已批准的候选续跑授权",
+                "核对不可变合同和正式批准，仅更新同一候选的授权绑定；保持人工暂停，须另行恢复Mission。",
+                "local_write",
+                json!({"type":"object","additionalProperties":false,"required":["id"],"properties":{"id":{"type":"string","minLength":1,"maxLength":160}}}),
+                CapabilityHandler::ScheduleContinuationEnable,
+            ),
+            registration(
+                "schedule.mission.authorization.request",
+                "审阅定时协作授权合同",
+                "从此计划已确认的原生开发任务生成冻结合同，进入本机人工审批队列；此请求本身不授权执行。",
+                "local_write",
+                json!({"type":"object","additionalProperties":false,
+                    "required":["contract_version","schedule_id","template_mission_id","read_paths","write_paths","max_tasks","budget","expires_at","max_occurrences"],
+                    "properties":{
+                        "contract_version":{"type":"string","enum":[crate::mission::schedule_authorization::NATIVE_POLICY]},
+                        "schedule_id":{"type":"string","minLength":1,"maxLength":64},
+                        "template_mission_id":{"type":"string","minLength":1,"maxLength":160},
+                        "read_paths":{"type":"array","minItems":1,"maxItems":128,"uniqueItems":true,"items":{"type":"string","minLength":1}},
+                        "write_paths":{"type":"array","minItems":1,"maxItems":128,"uniqueItems":true,"items":{"type":"string","minLength":1}},
+                        "max_tasks":{"type":"integer","minimum":1,"maximum":16},
+                        "budget":{"type":"object","additionalProperties":false,"required":["max_rounds","max_minutes","max_repair_attempts"],
+                            "properties":{"max_rounds":{"type":"integer","minimum":1,"maximum":64},
+                            "max_minutes":{"type":"integer","minimum":1,"maximum":240},
+                            "max_repair_attempts":{"type":"integer","enum":[0],"description":"本版尚未接入定时跨尝试自动 repair；原生工具仍可在同一轮内运行测试并修复"},
+                            "max_total_tokens":{"anyOf":[{"type":"integer","minimum":1},{"type":"null"}]}}},
+                        "expires_at":{"type":"integer","minimum":1},
+                        "max_occurrences":{"type":"integer","minimum":1,"maximum":1000}
+                    }}),
+                CapabilityHandler::ScheduleAuthorizationRequest,
+            ),
+            registration(
+                "schedule.mission.authorization.get",
+                "查看定时协作授权",
+                "读取冻结合同、人工审批状态、运行次数和停用原因。",
+                "read_only",
+                json!({"type":"object","additionalProperties":false,
+                    "properties":{"id":{"type":"string","minLength":1,"maxLength":160},"schedule_id":{"type":"string","minLength":1,"maxLength":64}},
+                    "oneOf":[{"required":["id"]},{"required":["schedule_id"]}]}),
+                CapabilityHandler::ScheduleAuthorizationGet,
+            ),
+            registration(
+                "schedule.mission.authorization.enable",
+                "启用已批准的定时协作授权",
+                "仅在人工审批事实与冻结合同完全匹配时启用隔离代码候选；不自动应用源目录。",
+                "local_write",
+                json!({"type":"object","additionalProperties":false,"required":["id"],"properties":{"id":{"type":"string","minLength":1,"maxLength":160}}}),
+                CapabilityHandler::ScheduleAuthorizationEnable,
+            ),
+            registration(
+                "schedule.mission.authorization.revoke",
+                "撤销定时协作授权",
+                "停止此合同的自动运行，保留已有代码候选和证据；撤销不需要再次批准。",
+                "local_write",
+                json!({"type":"object","additionalProperties":false,"required":["id"],"properties":{"id":{"type":"string","minLength":1,"maxLength":160}}}),
+                CapabilityHandler::ScheduleAuthorizationRevoke,
             ),
             registration(
                 "workflow.preset.list",
@@ -3802,6 +4142,19 @@ impl CapabilityGateway {
             registration_versioned("workspace.session.list", "1.1.0", "查询跨客户端会话", "按项目、子项目、全部或未归属范围分页列出本机历史会话。", "read_only", crate::session_service::capability_schema("list"), CapabilityHandler::WorkspaceSession("list")),
             registration_versioned("workspace.session.messages", "1.1.0", "读取会话消息页", "读取已校验范围内的会话正文；使用与快照绑定的可恢复游标。", "read_only", crate::session_service::capability_schema("messages"), CapabilityHandler::WorkspaceSession("messages")),
             registration_versioned("workspace.session.activity", "1.1.0", "查询会话活动素材", "按带时区的时间区间读取有限批次的活动和证据引用；缺时间不伪造，游标可跨进程恢复。", "read_only", crate::session_service::capability_schema("activity"), CapabilityHandler::WorkspaceSession("activity")),
+            registration_versioned("workspace.session.managed.create", "1.0.0", "创建受管会话", "在指定工作区使用 DeepSeek Harness、Codex 或 Claude Code 创建会话，并登记稳定的本机托管身份。", "local_write", crate::session_service::capability_schema("managed_create"), CapabilityHandler::WorkspaceSession("managed_create")),
+            registration_versioned("workspace.session.managed.get", "1.0.0", "读取受管会话", "按稳定托管 ID 读取本机保存的运行时和工作区绑定。", "read_only", crate::session_service::capability_schema("managed_get"), CapabilityHandler::WorkspaceSession("managed_get")),
+            registration_versioned("workspace.session.managed.settings", "1.0.0", "读取会话设置", "按需读取执行器报告的会话模型与新对话默认，不修改客户端配置。", "read_only", crate::session_service::capability_schema("managed_settings"), CapabilityHandler::WorkspaceSession("managed_settings")),
+            registration_versioned("workspace.session.managed.model.set", "1.0.0", "设置会话模型", "仅在空闲 DeepSeek Harness 会话中选择当前官方模型列表中的明确选项；不修改客户端默认、凭据或工作区权限。", "local_write", crate::session_service::capability_schema("managed_model_update"), CapabilityHandler::WorkspaceSession("managed_model_update")),
+            registration_versioned("workspace.session.managed.list", "1.0.0", "列出受管会话", "按项目、子项目或目录分页列出本机受管会话与安全消息标题。", "read_only", crate::session_service::capability_schema("managed_list"), CapabilityHandler::WorkspaceSession("managed_list")),
+            registration_versioned("workspace.session.managed.update", "1.0.0", "整理受管会话", "重命名、置顶、归档、删除或恢复本机会话；保留原生绑定和消息历史。", "local_write", crate::session_service::capability_schema("managed_update"), CapabilityHandler::WorkspaceSession("managed_update")),
+            registration_versioned("workspace.session.managed.send", "1.0.0", "向受管会话发送消息", "按持久工作区与原生会话绑定投递消息；支持请求回执去重。", "network_write", crate::session_service::capability_schema("managed_send"), CapabilityHandler::WorkspaceSession("managed_send")),
+            registration_versioned("workspace.session.managed.snapshot", "1.0.0", "读取受管会话快照", "按持久绑定读取执行器的有限可见消息快照。", "read_only", crate::session_service::capability_schema("managed_snapshot"), CapabilityHandler::WorkspaceSession("managed_snapshot")),
+            registration_versioned("workspace.session.managed.interrupt", "1.0.0", "停止受管会话", "向该受管会话发送停止请求；回执不代表运行已经结束。", "network_write", crate::session_service::capability_schema("managed_interrupt"), CapabilityHandler::WorkspaceSession("managed_interrupt")),
+            registration_versioned("workspace.session.managed.events", "1.0.0", "读取受管会话事件", "分页读取本机已记录的会话观察事件；游标绑定会话，支持追加后继续读取。", "read_only", crate::session_service::capability_schema("managed_events"), CapabilityHandler::WorkspaceSession("managed_events")),
+            registration_versioned("workspace.session.managed.reconcile", "1.0.0", "补读受管会话事件", "被动读取执行器有限历史并补入本地安全事件记录；超出预算或历史异常时明确失败。", "local_write", crate::session_service::capability_schema("managed_reconcile"), CapabilityHandler::WorkspaceSession("managed_reconcile")),
+            registration_versioned("workspace.session.managed.request.get", "1.0.0", "读取会话请求状态", "查询本机保存的创建或发送请求状态和接受回执。", "read_only", crate::session_service::capability_schema("managed_request_get"), CapabilityHandler::WorkspaceSession("managed_request_get")),
+            registration_versioned("workspace.session.managed.request.reconcile", "1.0.0", "核对会话请求", "核对队列和已记录消息，或完成已确认创建的本地登记；不重新投递不确定的请求。", "local_write", crate::session_service::capability_schema("managed_request_reconcile"), CapabilityHandler::WorkspaceSession("managed_request_reconcile")),
             // 工作区登记表：10 条能力全部由内核实现，并作为内置插件
             // com.himind.workspace-registry 对外暴露。数据落 data/ 而不是
             // plugin-data/，因为后者不进备份包（见 app::backup 与 ADR 0002）。
@@ -3857,6 +4210,11 @@ impl CapabilityGateway {
                     "properties": {
                         "id": { "type": "string", "description": "已存在项目 ID；留空按 name 匹配或新建" },
                         "name": { "type": "string", "minLength": 1 },
+                        "create_only": { "type": "boolean", "description": "仅新建；同名或别名已存在时拒绝" },
+                        "expected_revision": { "type": "string", "description": "预期登记版本；不一致时拒绝修改" },
+                        "add_paths": { "type": "array", "items": { "type": "object", "properties": { "path": { "type": "string", "minLength": 1 }, "role": { "type": "string", "enum": ["root", "worktree", "mirror", "release", "source", "build"] }, "source": { "type": "string", "enum": ["manual", "import", "manifest", "git", "session", "scan"] }, "confidence": { "type": "string", "enum": ["exact", "inferred"] } }, "required": ["path"], "additionalProperties": false } },
+                        "remove_paths": { "type": "array", "items": { "type": "string", "minLength": 1 } },
+                        "replace_paths": { "type": "boolean", "description": "以 add_paths 替换目标项目目录，保留未变目录的身份" },
                         "aliases": { "type": "array", "items": { "type": "string" } },
                         "kind": { "type": "string", "enum": ["aggregate", "product", "subproject", "delivery", "library", "docs", "sandbox", "other"] },
                         "status": { "type": "string" },
@@ -3899,9 +4257,6 @@ impl CapabilityGateway {
                             }
                         },
                         "notes": { "type": "string" },
-                        "work_log_project_id": { "type": "string" },
-                        "work_log_project_name": { "type": "string" },
-                        "workbench_project_id": { "type": "string" }
                     },
                     "required": ["name"],
                     "additionalProperties": false
@@ -4004,23 +4359,6 @@ impl CapabilityGateway {
                 "read_only",
                 json!({ "type": "object", "additionalProperties": false }),
                 CapabilityHandler::WorkspaceRegistryValidate,
-            ),
-            registration_versioned(
-                "workspace.registry.import",
-                crate::workspace_registry::CAPABILITY_VERSION,
-                "导入工作日志登记",
-                "把工作日志的项目与路径绑定迁进内核登记表；默认 dry_run，先看计划再落盘。",
-                "local_write",
-                json!({
-                    "type": "object",
-                    "properties": {
-                        "source_path": { "type": "string", "minLength": 1, "description": "工作日志 projects.json 的绝对路径" },
-                        "dry_run": { "type": "boolean", "description": "默认 true，只返回计划不写盘" }
-                    },
-                    "required": ["source_path"],
-                    "additionalProperties": false
-                }),
-                CapabilityHandler::WorkspaceRegistryImport,
             ),
         ];
 
@@ -4296,10 +4634,16 @@ impl CapabilityGateway {
         }
         // Keep the exact successfully validated display. Never regenerate it
         // through target_description's infallible fallback during approval.
-        let follow_up_review_target = if capability_id == "mission.follow-up.add" {
+        let validated_review_target = if capability_id == "mission.follow-up.add" {
             Some(policy::mission_follow_up_add_target(&input)?)
         } else if capability_id == "mission.task.cancel-pending" {
             Some(policy::mission_pending_repair_cancellation_target(&input)?)
+        } else if capability_id == "mission.attempt.abandon" {
+            Some(policy::mission_attempt_abandon_target(&input)?)
+        } else if capability_id == "mission.attempt.takeover" {
+            Some(policy::mission_attempt_takeover_target(&input)?)
+        } else if capability_id == "mission.attempt.history" {
+            Some(policy::mission_attempt_history_target(&input)?)
         } else {
             None
         };
@@ -4318,6 +4662,9 @@ impl CapabilityGateway {
                 &registration.descriptor.risk_level,
             )) >= policy::risk_rank("R3"))
             && policy::destructive_request_type(capability_id).is_none()
+            // Native takeover already completed its exact explicit gate above.
+            && !(capability_id == "mission.attempt.takeover"
+                && input["schema_version"] == "mission.attempt.takeover.v2")
             && approval_proof.is_none()
             && matches!(
                 context.source,
@@ -4329,7 +4676,7 @@ impl CapabilityGateway {
         {
             let risk_level =
                 policy::effective_risk_level(capability_id, &registration.descriptor.risk_level);
-            let target = follow_up_review_target
+            let target = validated_review_target
                 .clone()
                 .unwrap_or_else(|| policy::target_description(capability_id, &input));
             let approved = self
@@ -4490,6 +4837,9 @@ impl CapabilityGateway {
                     json!(crate::mission::assignment_deep_link(&mission.mission_id));
                 Ok(value)
             }
+            CapabilityHandler::MissionResultResolve => {
+                crate::scheduler::result_refs::resolve(&input)
+            }
             CapabilityHandler::MissionGet => {
                 let mission_id = input
                     .get("mission_id")
@@ -4541,6 +4891,20 @@ impl CapabilityGateway {
                         .snapshot(mission_id, after_sequence)?,
                 )?)
             }
+            CapabilityHandler::MissionExecutorEvents => {
+                crate::mission::executor_events::read(&input)
+            }
+            CapabilityHandler::MissionWorkspacePrepare => {
+                let request = mission_workspace_prepare_request(&input)?;
+                Ok(serde_json::to_value(
+                    crate::app::mission_commands::prepare_mission_workspace_sync(
+                        &request.mission_id,
+                        request.expected_plan_revision,
+                        &request.request_id,
+                    )
+                    .map_err(std::io::Error::other)?,
+                )?)
+            }
             CapabilityHandler::MissionAssignmentOptions => {
                 let mission_id = input
                     .get("mission_id")
@@ -4577,11 +4941,28 @@ impl CapabilityGateway {
                 let revision = input["expected_plan_revision"]
                     .as_u64()
                     .ok_or("expected_plan_revision is required")?;
+                let request_id =
+                    mission_plan_generation_request_id(&input).map_err(std::io::Error::other)?;
                 Ok(serde_json::to_value(
-                    crate::app::mission_commands::generate_mission_plan_sync(
+                    crate::app::mission_commands::generate_mission_plan_sync_with_request_id(
                         &self.options,
                         mission_id,
                         Some(revision),
+                        request_id,
+                    )
+                    .map_err(std::io::Error::other)?,
+                )?)
+            }
+            CapabilityHandler::MissionPlanPropose => {
+                let request = mission_manual_plan_request(&input)?;
+                Ok(serde_json::to_value(
+                    crate::app::mission_commands::propose_mission_plan_sync(
+                        &request.mission_id,
+                        request.expected_plan_revision,
+                        &request.request_id,
+                        &request.proposal,
+                        &request.reason,
+                        request.source_reference.as_deref(),
                     )
                     .map_err(std::io::Error::other)?,
                 )?)
@@ -4653,6 +5034,58 @@ impl CapabilityGateway {
                     crate::mission::MissionStore::open_default()?
                         .cancel_pending_repair_for_mcp(&input)?,
                 )?)
+            }
+            CapabilityHandler::MissionAttemptAbandon => {
+                let request: crate::mission::MissionAttemptAbandon = serde_json::from_value(input)?;
+                crate::mission::MissionStore::open_default()?
+                    .abandon_native_attempt(&request, context)
+            }
+            CapabilityHandler::MissionAttemptTakeover => {
+                let request: crate::mission::MissionAttemptTakeoverInput =
+                    serde_json::from_value(input)?;
+                let store = crate::mission::MissionStore::new(
+                    crate::store::paths::agent_home().join("mission-runs.sqlite3"),
+                );
+                request.record(&store, context)
+            }
+            CapabilityHandler::MissionAttemptHistory => {
+                #[cfg(not(windows))]
+                {
+                    return Err(
+                        "retained native attempt history is supported only on Windows".into(),
+                    );
+                }
+                #[cfg(windows)]
+                {
+                    let request: crate::mission::MissionAttemptHistoryRequest =
+                        serde_json::from_value(input)?;
+                    request.validate()?;
+                    let store = crate::mission::MissionStore::existing_for_attempt_history();
+                    let retained = store.prepare_attempt_history(&request)?;
+                    let observation =
+                        crate::runtime::codex_candidate::observe_retained_mission_history(
+                            &retained,
+                            &|| Ok(false),
+                        )?;
+                    // Native read-only processes can outlive a changing control
+                    // snapshot. Return no result if the exact admission changed.
+                    store.verify_attempt_history_unchanged(&request, &retained)?;
+                    Ok(json!({
+                        "schema_version":"mission.attempt.history.result.v1",
+                        "mission_id":request.mission_id,
+                        "plan_revision":request.expected_plan_revision,
+                        "plan_sha256":request.expected_plan_sha256,
+                        "task_id":request.task_id,
+                        "run_id":request.run_id,
+                        "step_id":request.step_id,
+                        "attempt":request.attempt,
+                        "proposal_binding_sha256":request.expected_proposal_binding_sha256,
+                        "basis_sha256":retained.basis_sha256(),
+                        "observation":observation,
+                        "automatic_retry_allowed":false,
+                        "native_stop_proven":false
+                    }))
+                }
             }
             CapabilityHandler::MissionVerificationRetry => {
                 let mission_id = input["mission_id"].as_str().ok_or("mission_id missing")?;
@@ -4858,6 +5291,57 @@ impl CapabilityGateway {
             }
             CapabilityHandler::ScheduleSet => {
                 crate::scheduler::set(&input, crate::scheduler::now_epoch())
+            }
+            CapabilityHandler::ScheduleOccurrences => {
+                let id = input["id"]
+                    .as_str()
+                    .ok_or("schedule.occurrences requires id")?;
+                crate::scheduler::mission_occurrences(id, input["before"].as_i64())
+            }
+            CapabilityHandler::ScheduleTrigger => {
+                let id = input["id"].as_str().ok_or("schedule.trigger requires id")?;
+                let request_id = input["request_id"]
+                    .as_str()
+                    .ok_or("schedule.trigger requires request_id")?;
+                crate::scheduler::trigger_mission(id, request_id, crate::scheduler::now_epoch())
+            }
+            CapabilityHandler::ScheduleAuthorizationRequest => {
+                crate::scheduler::authorization::request(
+                    &input,
+                    crate::scheduler::now_epoch().max(0) as u64,
+                )
+            }
+            CapabilityHandler::ScheduleContinuationRequest => {
+                crate::scheduler::authorization::continuation::request(
+                    &input,
+                    crate::scheduler::now_epoch().max(0) as u64,
+                )
+            }
+            CapabilityHandler::ScheduleContinuationEnable => {
+                crate::scheduler::authorization::continuation::enable(
+                    input["id"].as_str().ok_or("continuation requires id")?,
+                    crate::scheduler::now_epoch().max(0) as u64,
+                )
+            }
+            CapabilityHandler::ScheduleAuthorizationGet => {
+                let now = crate::scheduler::now_epoch().max(0) as u64;
+                if let Some(id) = input["id"].as_str() {
+                    crate::scheduler::authorization::get(id, now)
+                } else {
+                    crate::scheduler::authorization::latest(
+                        input["schedule_id"].as_str().ok_or("需要计划 ID")?,
+                        now,
+                    )
+                }
+            }
+            CapabilityHandler::ScheduleAuthorizationEnable => {
+                crate::scheduler::authorization::enable(
+                    input["id"].as_str().ok_or("需要授权 ID")?,
+                    crate::scheduler::now_epoch().max(0) as u64,
+                )
+            }
+            CapabilityHandler::ScheduleAuthorizationRevoke => {
+                crate::scheduler::authorization::revoke(input["id"].as_str().ok_or("需要授权 ID")?)
             }
             CapabilityHandler::ScheduleDelete => {
                 let id = input
@@ -5095,6 +5579,18 @@ impl CapabilityGateway {
                 )?)
             }
             CapabilityHandler::WorkspaceSession(operation) => {
+                if operation == "managed_send"
+                    && input.get("file_grant_id").is_some()
+                    && context.source != crate::capability::types::InvocationSource::Tauri
+                {
+                    return Err("CLAUDE_FILE_DESKTOP_REQUIRED".into());
+                }
+                if operation == "managed_send"
+                    && input.get("image_grant_id").is_some()
+                    && context.source != crate::capability::types::InvocationSource::Tauri
+                {
+                    return Err("CODEX_IMAGE_DESKTOP_REQUIRED".into());
+                }
                 crate::session_service::invoke(operation, &input)
             }
             // ---- 工作区登记表 ----
@@ -5119,8 +5615,10 @@ impl CapabilityGateway {
                 // 所以用闭包把结果带出来，不把整个列表回给模型。
                 let mut saved = None;
                 crate::workspace_registry::Registry::update(|registry| {
-                    let project =
-                        crate::workspace_registry::upsert_project(registry, project_input)?;
+                    let project = crate::workspace_registry::upsert_project_with_paths(
+                        registry,
+                        project_input,
+                    )?;
                     saved = Some(project);
                     Ok(())
                 })?;
@@ -5225,9 +5723,6 @@ impl CapabilityGateway {
                 Ok(serde_json::to_value(
                     crate::workspace_registry::validate_registry(&registry),
                 )?)
-            }
-            CapabilityHandler::WorkspaceRegistryImport => {
-                crate::workspace_registry::capability_import(&input)
             }
             CapabilityHandler::AIClientList => Ok(serde_json::to_value(
                 crate::app::ai_provider_import::status(&self.options),
@@ -7075,6 +7570,42 @@ impl CapabilityGateway {
         input: &Value,
     ) -> Result<Option<ApprovalProof>, Box<dyn Error>> {
         let destructive_type = policy::destructive_request_type(&descriptor.id);
+        // Disposing of an unknown native attempt requires a fresh decision about this
+        // exact request, even under Full Access. Neither a profile/rule nor a
+        // reusable remote grant proves that the person reviewed this request.
+        if descriptor.id == "mission.attempt.abandon"
+            || (descriptor.id == "mission.attempt.takeover"
+                && input["schema_version"] == "mission.attempt.takeover.v2")
+        {
+            if context.source == crate::capability::types::InvocationSource::DashboardWorker {
+                return Err(json!({
+                    "code": "approval_required",
+                    "capability_id": descriptor.id,
+                    "risk_level": "R3",
+                    "message": "处置未知原生执行需要逐次审阅，后台任务不能代为批准"
+                })
+                .to_string()
+                .into());
+            }
+            let target = if descriptor.id == "mission.attempt.takeover" {
+                policy::mission_attempt_takeover_target(input)?
+            } else {
+                policy::mission_attempt_abandon_target(input)?
+            };
+            let approved = self.approval_manager.request_explicit_capability_approval(
+                &descriptor.id,
+                format!("高风险操作审批：{}", descriptor.name),
+                format!(
+                    "能力：{}\n风险等级：R3\n目标：{}\n来源：{}\n\n本请求必须逐次人工确认；完全放行配置或已有授权不能代替本次决定。拒绝、超时或关闭审批窗口都会阻止实际执行。",
+                    descriptor.id, target, context.source.as_str()
+                ),
+            )?;
+            return if approved {
+                Ok(None)
+            } else {
+                Err("未知执行处置请求未获批准，未执行实际处置".into())
+            };
+        }
         // AI 连接域只读写本机 AI 客户端配置与本机服务状态，由 Agent 自管，
         // 不依赖 Dashboard Grant 事实源；本机确认由 invoke 审批分支承担。
         if policy::is_local_ai_configuration_capability(&descriptor.id) {
@@ -8435,6 +8966,9 @@ fn apply_registry_metadata(descriptor: &mut CapabilityDescriptor, handler: &Capa
                     | CapabilityHandler::ExtensionExpertInstall
                     | CapabilityHandler::ExtensionExpertRetire
                     | CapabilityHandler::ExtensionWorkflowRetire
+                    // Native history observation is business read-only, but
+                    // it starts the pinned native host in its own profile.
+                    | CapabilityHandler::MissionAttemptHistory
             );
     descriptor.idempotency = if descriptor.risk_level == "read_only" {
         "safe"
@@ -8457,8 +8991,12 @@ fn apply_registry_metadata(descriptor: &mut CapabilityDescriptor, handler: &Capa
             | CapabilityHandler::MissionMessageSubmit
             | CapabilityHandler::MissionMessageWithdraw
             | CapabilityHandler::MissionPlanChangeApply
+            | CapabilityHandler::MissionPlanPropose
+            | CapabilityHandler::MissionWorkspacePrepare
             | CapabilityHandler::MissionFollowUpAdd
             | CapabilityHandler::MissionPendingRepairCancel
+            | CapabilityHandler::MissionAttemptTakeover
+            | CapabilityHandler::MissionAttemptAbandon
     ) {
         "conditional"
     } else {
@@ -10470,6 +11008,81 @@ mod tests {
     use crate::capability::types::{InvocationSource, InvocationTransport};
 
     #[test]
+    fn mission_result_resolver_is_local_read_only_and_requires_exact_identity() {
+        let gateway = CapabilityGateway::new(
+            Options::from_env(),
+            Arc::new(Mutex::new(LocalWorkerStatus::default())),
+        );
+        let registry = gateway.build_registry_scoped(false).unwrap();
+        let item = registry.get("mission.result.resolve").unwrap();
+        assert_eq!(item.descriptor.availability, CapabilityAvailability::Local);
+        assert_eq!(item.descriptor.risk_level, "read_only");
+        assert!(!item.descriptor.approval_required);
+        assert_eq!(
+            std::mem::discriminant(&item.handler),
+            std::mem::discriminant(&CapabilityHandler::MissionResultResolve)
+        );
+        let valid =
+            json!({"project_id":"project","mission_id":"mission","occurrence_id":"occurrence"});
+        validate_capability_input_schema(&item.descriptor.input_schema, &valid).unwrap();
+        let mut unexpected_file = valid.clone();
+        unexpected_file["path"] = json!("C:/unrelated/file");
+        assert!(
+            validate_capability_input_schema(&item.descriptor.input_schema, &unexpected_file)
+                .is_err()
+        );
+        let mut missing_occurrence = valid;
+        missing_occurrence
+            .as_object_mut()
+            .unwrap()
+            .remove("occurrence_id");
+        assert!(validate_capability_input_schema(
+            &item.descriptor.input_schema,
+            &missing_occurrence
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn schedule_authorization_actual_browser_request_matches_gateway_schema() {
+        let gateway = CapabilityGateway::new(
+            Options::from_env(),
+            Arc::new(Mutex::new(LocalWorkerStatus::default())),
+        );
+        let registry = gateway.build_registry_scoped(false).unwrap();
+        let schema = &registry
+            .get("schedule.mission.authorization.request")
+            .unwrap()
+            .descriptor
+            .input_schema;
+        let input = match std::env::var_os("HIMIND_SCHEDULE_BROWSER_REQUEST") {
+            Some(path) => serde_json::from_slice::<Value>(&std::fs::read(path).unwrap()).unwrap(),
+            None => {
+                json!({"contract_version":"scheduled_candidate_policy.v2","schedule_id":"browser-plan","template_mission_id":"confirmed-template",
+                "read_paths":["."],"write_paths":["frontend/src"],"max_tasks":4,
+                "budget":{"max_rounds":8,"max_minutes":30,"max_repair_attempts":0,"max_total_tokens":null},
+                "expires_at":1900000000,"max_occurrences":2})
+            }
+        };
+        validate_capability_input_schema(schema, &input).unwrap();
+        let mut missing_version = input.clone();
+        missing_version
+            .as_object_mut()
+            .unwrap()
+            .remove("contract_version");
+        assert!(validate_capability_input_schema(schema, &missing_version).is_err());
+        let mut legacy_version = input.clone();
+        legacy_version["contract_version"] = json!("scheduled_candidate_policy.v1");
+        assert!(validate_capability_input_schema(schema, &legacy_version).is_err());
+        let mut unsupported_repair = input.clone();
+        unsupported_repair["budget"]["max_repair_attempts"] = json!(1);
+        assert!(validate_capability_input_schema(schema, &unsupported_repair).is_err());
+        let mut old_payload = input;
+        old_payload["budget"]["max_cost"] = Value::Null;
+        assert!(validate_capability_input_schema(schema, &old_payload).is_err());
+    }
+
+    #[test]
     fn extension_library_capabilities_are_local_and_use_host_approval() {
         let gateway = CapabilityGateway::new(
             Options::from_env(),
@@ -10598,6 +11211,17 @@ mod tests {
                 input.as_object_mut().unwrap().remove("workflow");
             }
             validate_capability_input_schema(schema, &input).unwrap();
+            input["workspace"]["execution_mode"] = json!("native_tools");
+            validate_capability_input_schema(schema, &input).unwrap();
+            input["workspace"]["execution_mode"] = json!("unrecognized");
+            assert!(
+                validate_capability_input_schema(schema, &input).is_err(),
+                "{id}: unknown native mode"
+            );
+            input["workspace"]
+                .as_object_mut()
+                .unwrap()
+                .remove("execution_mode");
             for mode in ["automatic", "confirm_changes"] {
                 input["workspace"]["adjustment_mode"] = json!(mode);
                 validate_capability_input_schema(schema, &input).unwrap();
@@ -10613,26 +11237,60 @@ mod tests {
     }
 
     #[test]
-    fn workspace_session_capabilities_are_read_only_and_have_strict_schemas() {
+    fn workspace_session_capabilities_have_strict_schemas_and_scoped_risk() {
         let gateway = CapabilityGateway::new(
             Options::from_env(),
             Arc::new(Mutex::new(LocalWorkerStatus::default())),
         );
         let registry = gateway.build_registry_scoped(false).unwrap();
-        for operation in ["sources", "list", "messages", "activity"] {
+        for operation in [
+            "sources",
+            "list",
+            "messages",
+            "activity",
+            "managed.create",
+            "managed.get",
+            "managed.list",
+            "managed.send",
+            "managed.snapshot",
+            "managed.interrupt",
+            "managed.events",
+            "managed.reconcile",
+            "managed.request.get",
+            "managed.request.reconcile",
+        ] {
             let id = format!("workspace.session.{operation}");
             let item = registry.get(&id).unwrap();
             assert!(matches!(
                 item.handler,
                 CapabilityHandler::WorkspaceSession(_)
             ));
-            assert_eq!(item.descriptor.risk_level, "read_only");
+            let expected_risk = match operation {
+                "managed.create" | "managed.reconcile" | "managed.request.reconcile" => {
+                    "local_write"
+                }
+                "managed.send" | "managed.interrupt" => "network_write",
+                _ => "read_only",
+            };
+            assert_eq!(item.descriptor.risk_level, expected_risk);
             let valid = match operation {
                 "messages" => {
                     json!({"scope":"unassigned","session_id":"codex:synthetic","limit":1})
                 }
                 "activity" => {
                     json!({"scope":"all","from":"2026-11-16T00:00:00-07:00","to":"2026-11-17T00:00:00-07:00"})
+                }
+                "managed.create" => json!({"workspace_root":"C:/work/demo"}),
+                "managed.request.get" | "managed.request.reconcile" => {
+                    json!({"request_id":"fixture-request-01"})
+                }
+                "managed.get" | "managed.snapshot" | "managed.interrupt" | "managed.events"
+                | "managed.reconcile" => {
+                    json!({"session_id":"managed:00000000-0000-4000-8000-000000000000"})
+                }
+                "managed.list" => json!({"limit":20,"cursor":"0"}),
+                "managed.send" => {
+                    json!({"session_id":"managed:00000000-0000-4000-8000-000000000000","content":"continue"})
                 }
                 _ => json!({"scope":"project","project_id":"synthetic","include_children":true}),
             };
@@ -10642,17 +11300,323 @@ mod tests {
             assert!(
                 validate_capability_input_schema(&item.descriptor.input_schema, &invalid).is_err()
             );
-            invalid = valid.clone();
-            invalid["limit"] = json!(201);
-            assert!(
-                validate_capability_input_schema(&item.descriptor.input_schema, &invalid).is_err()
-            );
+            if matches!(
+                operation,
+                "sources" | "list" | "messages" | "activity" | "managed.list" | "managed.events"
+            ) {
+                invalid = valid.clone();
+                invalid["limit"] = json!(201);
+                assert!(
+                    validate_capability_input_schema(&item.descriptor.input_schema, &invalid)
+                        .is_err()
+                );
+            }
         }
         assert!(crate::session_service::invoke(
             "activity",
             &json!({"from":"2026-11-16","to":"2026-11-17"})
         )
         .is_err());
+    }
+
+    #[test]
+    fn mission_attempt_history_registry_is_strict_r2_read_only_and_requires_approval() {
+        let gateway = CapabilityGateway::new(
+            Options::from_env(),
+            Arc::new(Mutex::new(LocalWorkerStatus::default())),
+        );
+        let registry = gateway.build_registry_scoped(false).unwrap();
+        let registration = registry.get("mission.attempt.history").unwrap();
+        assert!(matches!(
+            registration.handler,
+            CapabilityHandler::MissionAttemptHistory
+        ));
+        let descriptor = &registration.descriptor;
+        assert_eq!(descriptor.availability, CapabilityAvailability::Local);
+        assert_eq!(descriptor.execution_mode, "sync");
+        assert!(!descriptor.supports_progress);
+        assert!(!descriptor.supports_cancel);
+        assert_eq!(descriptor.risk_level, "read_only");
+        assert_eq!(
+            policy::effective_risk_level(&descriptor.id, &descriptor.risk_level),
+            "R2"
+        );
+        assert!(descriptor.approval_required);
+        assert_eq!(descriptor.idempotency, "safe");
+        assert_eq!(descriptor.retry_policy, "safe");
+        assert_eq!(descriptor.concurrency, "parallel");
+        assert!(descriptor.description.contains("不保证快照稳定"));
+        let valid = json!({"schema_version":"mission.attempt.history.v1",
+            "mission_id":"mission_test","expected_plan_revision":1,
+            "expected_plan_sha256":"a".repeat(64),"task_id":"fix","run_id":"original-run",
+            "step_id":"fix","attempt":1,"expected_proposal_binding_sha256":"b".repeat(64)});
+        validate_capability_input_schema(&descriptor.input_schema, &valid).unwrap();
+        policy::mission_attempt_history_target(&valid).unwrap();
+        for field in [
+            "request_id",
+            "workspace_root",
+            "descriptor_path",
+            "host_descriptor_sha256",
+            "native_session_id",
+            "native_input_id",
+            "authorized",
+            "authorized_by",
+            "host_verified",
+            "stopped",
+            "native_stop_proven",
+            "automatic_retry_allowed",
+            "approved_paths",
+            "apply",
+            "reason",
+        ] {
+            let mut invalid = valid.clone();
+            invalid[field] = json!(true);
+            assert!(
+                validate_capability_input_schema(&descriptor.input_schema, &invalid).is_err(),
+                "{field}"
+            );
+            assert!(
+                policy::mission_attempt_history_target(&invalid).is_err(),
+                "{field}"
+            );
+        }
+        for (field, value) in [
+            ("schema_version", json!("mission.attempt.history.v2")),
+            ("expected_plan_revision", json!(0)),
+            ("expected_plan_revision", json!(1.5)),
+            ("attempt", json!(0)),
+            ("attempt", json!(4_294_967_296u64)),
+            ("step_id", json!("")),
+            ("run_id", json!("a".repeat(161))),
+            ("expected_plan_sha256", json!("bad")),
+            ("expected_proposal_binding_sha256", json!("c".repeat(63))),
+        ] {
+            let mut invalid = valid.clone();
+            invalid[field] = value;
+            assert!(
+                validate_capability_input_schema(&descriptor.input_schema, &invalid).is_err(),
+                "{field}"
+            );
+            assert!(
+                policy::mission_attempt_history_target(&invalid).is_err(),
+                "{field}"
+            );
+        }
+        // The typed gate, rather than the advisory regex subset, owns the
+        // rejection of traversal and whitespace before any approval appears.
+        for (field, value) in [
+            ("mission_id", json!(" ")),
+            ("run_id", json!("../different-run")),
+            ("step_id", json!("fix\nother")),
+        ] {
+            let mut invalid = valid.clone();
+            invalid[field] = value;
+            assert!(policy::mission_attempt_history_target(&invalid).is_err());
+        }
+        for field in descriptor.input_schema["required"].as_array().unwrap() {
+            let field = field.as_str().unwrap();
+            let mut missing = valid.clone();
+            missing.as_object_mut().unwrap().remove(field);
+            assert!(
+                validate_capability_input_schema(&descriptor.input_schema, &missing).is_err(),
+                "missing {field}"
+            );
+            assert!(policy::mission_attempt_history_target(&missing).is_err());
+        }
+    }
+
+    #[test]
+    fn native_abandonment_registry_binds_manual_review_and_rejects_forged_authority() {
+        let gateway = CapabilityGateway::new(
+            Options::from_env(),
+            Arc::new(Mutex::new(LocalWorkerStatus::default())),
+        );
+        let registry = gateway.build_registry_scoped(false).unwrap();
+        let registration = registry.get("mission.attempt.abandon").unwrap();
+        let d = &registration.descriptor;
+        assert!(matches!(
+            registration.handler,
+            CapabilityHandler::MissionAttemptAbandon
+        ));
+        assert_eq!(d.availability, CapabilityAvailability::Local);
+        assert!(d.approval_required);
+        assert_eq!(d.idempotency, "conditional");
+        assert_eq!(d.retry_policy, "idempotency_key");
+        assert_eq!(d.concurrency, "keyed");
+        assert!(!d.supports_cancel);
+        assert_eq!(policy::effective_risk_level(&d.id, "read_only"), "R3");
+        assert!(matches!(
+            policy::destructive_request_type(&d.id),
+            Some(crate::approval::types::RequestType::DestructiveAction)
+        ));
+        let valid = json!({"schema_version":"mission.attempt.abandon.v1","mission_id":"mission_test",
+            "request_id":"abandon-1","expected_plan_revision":1,"expected_plan_sha256":"a".repeat(64),
+            "task_id":"work","run_id":"original-run","step_id":"work","attempt":1,
+            "expected_native_thread_id":"thread-1","expected_observed_through_sequence":10,
+            "acknowledge_delivery_unknown":true,"acknowledge_native_stop_unproven":true,
+            "acknowledge_no_automatic_retry":true,"acknowledge_workspace_claim_retained":true,
+            "reason":"End orchestration with unknown delivery and retained claim"});
+        validate_capability_input_schema(&d.input_schema, &valid).unwrap();
+        let target = policy::mission_attempt_abandon_target(&valid).unwrap();
+        assert_eq!(serde_json::from_str::<Value>(&target).unwrap(), valid);
+        assert_eq!(policy::target_description(&d.id, &valid), target);
+        for field in [
+            "approved_by",
+            "stopped",
+            "automatic_retry_allowed",
+            "path",
+            "authorization",
+            "actor",
+            "release_claim",
+        ] {
+            let mut input = valid.clone();
+            input[field] = json!(true);
+            assert!(
+                validate_capability_input_schema(&d.input_schema, &input).is_err(),
+                "{field}"
+            );
+            assert!(
+                policy::mission_attempt_abandon_target(&input).is_err(),
+                "{field}"
+            );
+        }
+        for field in d.input_schema["required"].as_array().unwrap() {
+            let field = field.as_str().unwrap();
+            let mut input = valid.clone();
+            input.as_object_mut().unwrap().remove(field);
+            assert!(
+                validate_capability_input_schema(&d.input_schema, &input).is_err(),
+                "{field}"
+            );
+            assert!(
+                policy::mission_attempt_abandon_target(&input).is_err(),
+                "{field}"
+            );
+        }
+        for (field, value) in [
+            ("attempt", json!(0)),
+            ("expected_plan_revision", json!(0)),
+            ("expected_observed_through_sequence", json!(20001)),
+            ("expected_plan_sha256", json!("bad")),
+            ("expected_native_thread_id", json!("invalid thread\n")),
+            ("reason", json!(" ")),
+            ("run_id", json!("../other")),
+            ("acknowledge_delivery_unknown", json!(false)),
+            ("acknowledge_native_stop_unproven", json!(false)),
+            ("acknowledge_no_automatic_retry", json!(false)),
+            ("acknowledge_workspace_claim_retained", json!(false)),
+        ] {
+            let mut input = valid.clone();
+            input[field] = value;
+            assert!(
+                policy::mission_attempt_abandon_target(&input).is_err(),
+                "{field}"
+            );
+        }
+    }
+
+    #[test]
+    fn mission_attempt_takeover_registry_is_strict_r3_and_conditionally_idempotent() {
+        let gateway = CapabilityGateway::new(
+            Options::from_env(),
+            Arc::new(Mutex::new(LocalWorkerStatus::default())),
+        );
+        let registry = gateway.build_registry_scoped(false).unwrap();
+        let registration = registry.get("mission.attempt.takeover").unwrap();
+        assert!(matches!(
+            registration.handler,
+            CapabilityHandler::MissionAttemptTakeover
+        ));
+        let descriptor = &registration.descriptor;
+        assert_eq!(descriptor.availability, CapabilityAvailability::Local);
+        assert_eq!(descriptor.execution_mode, "sync");
+        assert!(!descriptor.supports_progress);
+        assert!(!descriptor.supports_cancel);
+        assert_eq!(descriptor.risk_level, "local_write");
+        assert_eq!(
+            policy::effective_risk_level(&descriptor.id, &descriptor.risk_level),
+            "R3"
+        );
+        assert!(descriptor.approval_required);
+        assert_eq!(descriptor.idempotency, "conditional");
+        assert_eq!(descriptor.retry_policy, "idempotency_key");
+        assert_eq!(descriptor.concurrency, "keyed");
+        assert!(capability_id_naming_violations(&descriptor.id).is_empty());
+
+        let valid = json!({"schema_version":"mission.attempt.takeover.v1",
+            "mission_id":"mission_test","request_id":"takeover-1","expected_plan_revision":1,
+            "expected_plan_sha256":"a".repeat(64),"task_id":"fix","run_id":"original-run",
+            "step_id":"fix","attempt":1,"expected_proposal_binding_sha256":"b".repeat(64),
+            "reason":"Acknowledge the original uncertain delivery without another send"});
+        validate_capability_input_schema(&descriptor.input_schema, &valid).unwrap();
+        policy::mission_attempt_takeover_target(&valid).unwrap();
+        for field in [
+            "execution",
+            "approved_paths",
+            "confirmed_by",
+            "authorized_by",
+            "host_verified",
+            "stopped",
+            "deadline",
+            "automatic_retry_allowed",
+        ] {
+            let mut invalid = valid.clone();
+            invalid[field] = json!(true);
+            assert!(
+                validate_capability_input_schema(&descriptor.input_schema, &invalid).is_err(),
+                "{field}"
+            );
+            assert!(
+                policy::mission_attempt_takeover_target(&invalid).is_err(),
+                "{field}"
+            );
+        }
+        for (field, value) in [
+            ("schema_version", json!("mission.attempt.takeover.v3")),
+            ("expected_plan_revision", json!(0)),
+            ("attempt", json!(0)),
+            ("attempt", json!(4_294_967_296u64)),
+            ("step_id", json!("")),
+            ("request_id", json!("a".repeat(161))),
+            ("expected_plan_sha256", json!("bad")),
+            ("expected_proposal_binding_sha256", json!("c".repeat(63))),
+            ("reason", json!("x".repeat(2_001))),
+        ] {
+            let mut invalid = valid.clone();
+            invalid[field] = value;
+            assert!(
+                validate_capability_input_schema(&descriptor.input_schema, &invalid).is_err(),
+                "{field}"
+            );
+            assert!(
+                policy::mission_attempt_takeover_target(&invalid).is_err(),
+                "{field}"
+            );
+        }
+        // The generic validator deliberately enforces only its supported
+        // pattern subset. The fallible typed target gate rejects these values
+        // before approval; do not claim the advisory regex does that work.
+        for (field, value) in [
+            ("run_id", json!("../different-run")),
+            ("reason", json!("   ")),
+        ] {
+            let mut invalid = valid.clone();
+            invalid[field] = value;
+            assert!(
+                policy::mission_attempt_takeover_target(&invalid).is_err(),
+                "{field}"
+            );
+        }
+        for field in descriptor.input_schema["required"].as_array().unwrap() {
+            let field = field.as_str().unwrap();
+            let mut missing = valid.clone();
+            missing.as_object_mut().unwrap().remove(field);
+            assert!(
+                validate_capability_input_schema(&descriptor.input_schema, &missing).is_err(),
+                "missing {field}"
+            );
+            assert!(policy::mission_attempt_takeover_target(&missing).is_err());
+        }
     }
 
     #[test]
@@ -10741,6 +11705,24 @@ mod tests {
                 "acceptance_criteria":["Real delivery passes"],"required_checks":["cargo test"]}]});
         validate_capability_input_schema(&descriptor.input_schema, &valid).unwrap();
         policy::mission_follow_up_add_target(&valid).unwrap();
+        let mut continuation = valid.clone();
+        continuation["scheduled_continuation"] = json!({
+            "expected_occurrence_id":"schedule:manual:fixture","expected_prepared_workspace_sha256":"b".repeat(64),
+            "expected_pause_event_id":"mission_test:8","failed_task_id":"repair-5","failed_run_id":"failed-run",
+            "authorized_by":"user:existing-explicit-permission"});
+        validate_capability_input_schema(&descriptor.input_schema, &continuation).unwrap();
+        let review: Value =
+            serde_json::from_str(&policy::mission_follow_up_add_target(&continuation).unwrap())
+                .unwrap();
+        assert_eq!(review["request"], continuation);
+        assert_eq!(
+            review["payload_sha256"],
+            policy::args_digest(&continuation).unwrap()
+        );
+        let mut forged = continuation.clone();
+        forged["scheduled_continuation"]["host_receipt"] = json!(true);
+        assert!(validate_capability_input_schema(&descriptor.input_schema, &forged).is_err());
+        assert!(policy::mission_follow_up_add_target(&forged).is_err());
         let mut extended = valid.clone();
         extended["tasks"][0]["read_paths"] = json!(["src", "contracts"]);
         extended["read_scope_extension"] = json!({"paths":["contracts"],
@@ -10909,6 +11891,319 @@ mod tests {
         }
     }
 
+    fn workspace_prepare_request_fixture() -> Value {
+        json!({"mission_id":"mission_test","expected_plan_revision":0,
+            "request_id":"workspace-prepare-0001"})
+    }
+
+    #[test]
+    fn mission_workspace_prepare_is_public_scoped_and_conditionally_idempotent() {
+        let gateway = CapabilityGateway::new(
+            Options::from_env(),
+            Arc::new(Mutex::new(LocalWorkerStatus::default())),
+        );
+        let registry = gateway.build_registry_scoped(false).unwrap();
+        let registration = registry.get("mission.workspace.prepare").unwrap();
+        assert!(matches!(
+            registration.handler,
+            CapabilityHandler::MissionWorkspacePrepare
+        ));
+        let descriptor = &registration.descriptor;
+        assert_eq!(descriptor.risk_level, "local_write");
+        assert!(!descriptor.approval_required);
+        assert_eq!(descriptor.idempotency, "conditional");
+        assert_eq!(descriptor.retry_policy, "idempotency_key");
+        let input = workspace_prepare_request_fixture();
+        validate_capability_input_schema(&descriptor.input_schema, &input).unwrap();
+        let request = mission_workspace_prepare_request(&input).unwrap();
+        assert_eq!(request.mission_id, "mission_test");
+        assert_eq!(request.expected_plan_revision, 0);
+        assert_eq!(request.request_id, "workspace-prepare-0001");
+    }
+
+    #[test]
+    fn mission_workspace_prepare_requires_revision_zero_and_rejects_client_paths_and_grants() {
+        let schema = mission_workspace_prepare_input_schema();
+        for field in ["mission_id", "expected_plan_revision", "request_id"] {
+            let mut invalid = workspace_prepare_request_fixture();
+            invalid.as_object_mut().unwrap().remove(field);
+            assert!(
+                validate_capability_input_schema(&schema, &invalid).is_err(),
+                "{field}"
+            );
+            assert!(
+                mission_workspace_prepare_request(&invalid).is_err(),
+                "{field}"
+            );
+        }
+        for field in [
+            "source",
+            "source_path",
+            "candidate",
+            "candidate_path",
+            "workspace",
+            "occurrence_id",
+            "frozen_target",
+            "write_paths",
+            "approved_paths",
+            "confirmed_by",
+            "start",
+            "auto_execute",
+            "host_verified",
+        ] {
+            let mut invalid = workspace_prepare_request_fixture();
+            invalid[field] = json!("untrusted");
+            assert!(
+                validate_capability_input_schema(&schema, &invalid).is_err(),
+                "{field}"
+            );
+            assert!(
+                mission_workspace_prepare_request(&invalid).is_err(),
+                "{field}"
+            );
+        }
+        for (field, value) in [
+            ("mission_id", json!("../mission")),
+            ("mission_id", json!(" ")),
+            ("mission_id", json!("x".repeat(161))),
+            ("expected_plan_revision", json!(-1)),
+            ("expected_plan_revision", json!(1)),
+            ("expected_plan_revision", json!("0")),
+            ("request_id", json!("short")),
+            ("request_id", json!("bad/request-id")),
+            ("request_id", json!("_request-0001")),
+            ("request_id", json!("x".repeat(161))),
+        ] {
+            let mut invalid = workspace_prepare_request_fixture();
+            invalid[field] = value;
+            assert!(
+                validate_capability_input_schema(&schema, &invalid).is_err()
+                    || mission_workspace_prepare_request(&invalid).is_err(),
+                "{field}"
+            );
+        }
+        let mut maximum = workspace_prepare_request_fixture();
+        maximum["mission_id"] = json!("m".repeat(160));
+        maximum["request_id"] = json!("r".repeat(160));
+        validate_capability_input_schema(&schema, &maximum).unwrap();
+        mission_workspace_prepare_request(&maximum).unwrap();
+    }
+
+    fn manual_plan_request_fixture() -> Value {
+        json!({
+            "mission_id":"mission_test", "expected_plan_revision":0,
+            "request_id":"manual-proposal-0001", "reason":"人工修正检查命令与精确写入范围",
+            "proposal":{
+                "summary":"待人工确认的修订提案", "required_acceptance":["验证动态反馈"],
+                "budget":{"max_rounds":2,"max_minutes":10,"max_repair_attempts":0},
+                "tasks":[{"id":"implement","title":"优化动画反馈",
+                    "read_paths":["frontend/src"],
+                    "write_paths":["frontend/src/pages/ExtensionsPage.tsx"],
+                    "acceptance_criteria":["构建时动画持续变化"],
+                    "required_checks":["git diff --check"],
+                    "execution":{"executor":"personal.codex","role_id":"implement"}}]
+            }
+        })
+    }
+
+    #[test]
+    fn mission_manual_plan_proposal_is_public_scoped_and_conditionally_idempotent() {
+        let gateway = CapabilityGateway::new(
+            Options::from_env(),
+            Arc::new(Mutex::new(LocalWorkerStatus::default())),
+        );
+        let registry = gateway.build_registry_scoped(false).unwrap();
+        let registration = registry.get("mission.plan.propose").unwrap();
+        assert!(matches!(
+            registration.handler,
+            CapabilityHandler::MissionPlanPropose
+        ));
+        let descriptor = &registration.descriptor;
+        assert_eq!(descriptor.risk_level, "local_write");
+        assert!(!descriptor.approval_required);
+        assert_eq!(descriptor.idempotency, "conditional");
+        assert_eq!(descriptor.retry_policy, "idempotency_key");
+        assert!(!descriptor.supports_progress);
+        assert!(!descriptor.supports_cancel);
+        let input = manual_plan_request_fixture();
+        validate_capability_input_schema(&descriptor.input_schema, &input).unwrap();
+        let request = mission_manual_plan_request(&input).unwrap();
+        assert_eq!(request.expected_plan_revision, 0);
+        assert!(request.source_reference.is_none());
+        assert_eq!(
+            request.proposal.tasks[0].write_paths,
+            vec!["frontend/src/pages/ExtensionsPage.tsx"]
+        );
+        let mut referenced = input;
+        referenced["source_reference"] = json!("client-note:recovered-plan.native.json");
+        validate_capability_input_schema(&descriptor.input_schema, &referenced).unwrap();
+        assert!(mission_manual_plan_request(&referenced)
+            .unwrap()
+            .source_reference
+            .is_some());
+        assert!(
+            descriptor.input_schema["properties"]["source_reference"]["description"]
+                .as_str()
+                .unwrap()
+                .contains("client_provided")
+        );
+    }
+
+    #[test]
+    fn mission_manual_plan_contract_rejects_missing_identity_and_forged_grants() {
+        let schema = mission_manual_plan_input_schema();
+        for field in [
+            "mission_id",
+            "expected_plan_revision",
+            "request_id",
+            "proposal",
+            "reason",
+        ] {
+            let mut invalid = manual_plan_request_fixture();
+            invalid.as_object_mut().unwrap().remove(field);
+            assert!(
+                validate_capability_input_schema(&schema, &invalid).is_err(),
+                "{field}"
+            );
+            assert!(mission_manual_plan_request(&invalid).is_err(), "{field}");
+        }
+        for field in [
+            "confirmed_by",
+            "approved_paths",
+            "start",
+            "host_verified",
+            "source_kind",
+        ] {
+            let mut invalid = manual_plan_request_fixture();
+            invalid[field] = json!("forged");
+            assert!(
+                validate_capability_input_schema(&schema, &invalid).is_err(),
+                "{field}"
+            );
+            assert!(mission_manual_plan_request(&invalid).is_err(), "{field}");
+        }
+        for (field, value) in [
+            ("expected_plan_revision", json!(-1)),
+            ("request_id", json!("short")),
+            ("request_id", json!("bad/request-id")),
+            ("request_id", json!("x".repeat(161))),
+            ("reason", json!("")),
+            ("reason", json!(" ")),
+            ("reason", json!("修".repeat(2_001))),
+            ("reason", json!("control\0character")),
+            ("source_reference", json!("")),
+            ("source_reference", json!(" ")),
+            ("source_reference", json!("源".repeat(1_025))),
+            ("source_reference", json!({"host_verified":true})),
+        ] {
+            let mut invalid = manual_plan_request_fixture();
+            invalid[field] = value;
+            assert!(
+                validate_capability_input_schema(&schema, &invalid).is_err()
+                    || mission_manual_plan_request(&invalid).is_err(),
+                "{field}"
+            );
+        }
+        let mut valid_maximum = manual_plan_request_fixture();
+        valid_maximum["reason"] = json!("修".repeat(2_000));
+        valid_maximum["source_reference"] = json!("源".repeat(1_024));
+        validate_capability_input_schema(&schema, &valid_maximum).unwrap();
+        mission_manual_plan_request(&valid_maximum).unwrap();
+    }
+
+    #[test]
+    fn mission_manual_plan_schema_preserves_optional_runtime_instance_binding() {
+        let schema = mission_manual_plan_input_schema();
+        for instance in [None, Some(Value::Null), Some(json!("personal.codex"))] {
+            let mut input = manual_plan_request_fixture();
+            if let Some(instance) = instance {
+                input["proposal"]["tasks"][0]["execution"]["runtime_instance_id"] = instance;
+            }
+            validate_capability_input_schema(&schema, &input).unwrap();
+            let request = mission_manual_plan_request(&input).unwrap();
+            let expected =
+                input["proposal"]["tasks"][0]["execution"]["runtime_instance_id"].as_str();
+            assert_eq!(
+                request.proposal.tasks[0]
+                    .execution
+                    .runtime_instance_id
+                    .as_deref(),
+                expected
+            );
+            crate::mission::validate_execution_binding(&request.proposal.tasks[0]).unwrap();
+        }
+
+        for invalid in [
+            json!(1),
+            json!(true),
+            json!([]),
+            json!({"id":"personal.codex"}),
+        ] {
+            let mut input = manual_plan_request_fixture();
+            input["proposal"]["tasks"][0]["execution"]["runtime_instance_id"] = invalid;
+            assert!(validate_capability_input_schema(&schema, &input).is_err());
+            assert!(mission_manual_plan_request(&input).is_err());
+        }
+
+        let mut mismatched = manual_plan_request_fixture();
+        mismatched["proposal"]["tasks"][0]["execution"]["runtime_instance_id"] =
+            json!("personal.github-copilot");
+        validate_capability_input_schema(&schema, &mismatched).unwrap();
+        let request = mission_manual_plan_request(&mismatched).unwrap();
+        let error = crate::mission::validate_execution_binding(&request.proposal.tasks[0])
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("WORKFLOW_EXECUTOR_INSTANCE_UNSUPPORTED"));
+
+        let mut forged = manual_plan_request_fixture();
+        forged["proposal"]["tasks"][0]["execution"]["runtime_instance_id"] =
+            json!("personal.codex");
+        forged["proposal"]["tasks"][0]["execution"]["allow_all"] = json!(true);
+        assert!(validate_capability_input_schema(&schema, &forged).is_err());
+        assert!(mission_manual_plan_request(&forged).is_err());
+    }
+
+    #[test]
+    fn mission_manual_plan_decoding_reuses_strict_domain_proposal_types() {
+        let schema = mission_manual_plan_input_schema();
+        for path in [
+            "proposal",
+            "task",
+            "execution",
+            "budget",
+            "scheduling",
+            "expert",
+            "skill",
+        ] {
+            let mut invalid = manual_plan_request_fixture();
+            match path {
+                "proposal" => invalid["proposal"]["approved_paths"] = json!(["."]),
+                "task" => invalid["proposal"]["tasks"][0]["verified"] = json!(true),
+                "execution" => {
+                    invalid["proposal"]["tasks"][0]["execution"]["allow_all"] = json!(true)
+                }
+                "budget" => invalid["proposal"]["budget"]["approved"] = json!(true),
+                "scheduling" => {
+                    invalid["proposal"]["scheduling"] =
+                        json!({"max_active_tasks":1,"isolated_workspace":"C:/forged"})
+                }
+                "expert" => {
+                    invalid["proposal"]["tasks"][0]["execution"]["expert"] = json!({"expert_id":"x","expert_version":"1","expert_digest":"x","host_verified":true})
+                }
+                _ => {
+                    invalid["proposal"]["tasks"][0]["execution"]["expert"] = json!({
+                    "expert_id":"x","expert_version":"1","expert_digest":"x",
+                    "skill_pins":[{"skill_id":"x","skill_version":"1","skill_digest":"x","approved":true}]})
+                }
+            }
+            assert!(
+                validate_capability_input_schema(&schema, &invalid).is_err(),
+                "{path}"
+            );
+            assert!(mission_manual_plan_request(&invalid).is_err(), "{path}");
+        }
+    }
+
     #[test]
     fn mission_plan_generation_mcp_requires_current_revision_and_never_accepts_grants() {
         let gateway = CapabilityGateway::new(
@@ -10927,13 +12222,38 @@ mod tests {
             &json!({"mission_id":"mission_test","expected_plan_revision":0}),
         )
         .unwrap();
+        validate_capability_input_schema(
+            schema,
+            &json!({"mission_id":"mission_test","expected_plan_revision":0,
+                "request_id":"manual-attempt-0001"}),
+        )
+        .unwrap();
         for invalid in [
             json!({"mission_id":"mission_test"}),
             json!({"mission_id":"mission_test","expected_plan_revision":-1}),
-            json!({"mission_id":"mission_test","expected_plan_revision":0,"confirmed_by":"model","approved_paths":["."]}),
+            json!({"mission_id":"mission_test","expected_plan_revision":0,"request_id":"short"}),
+            json!({"mission_id":"mission_test","expected_plan_revision":0,
+                "request_id":"short","confirmed_by":"model","approved_paths":["."]}),
         ] {
             assert!(validate_capability_input_schema(schema, &invalid).is_err());
         }
+    }
+
+    #[test]
+    fn mission_plan_request_id_validation_rejects_untrusted_characters() {
+        assert_eq!(
+            mission_plan_generation_request_id(&json!({})).unwrap(),
+            None
+        );
+        assert_eq!(
+            mission_plan_generation_request_id(&json!({"request_id":"manual-attempt-0001"}))
+                .unwrap(),
+            Some("manual-attempt-0001")
+        );
+        assert!(
+            mission_plan_generation_request_id(&json!({"request_id":"bad/attempt-01"})).is_err()
+        );
+        assert!(mission_plan_generation_request_id(&json!({"request_id":42})).is_err());
     }
 
     #[test]

@@ -12,6 +12,7 @@ import os
 from pathlib import Path
 import re
 import subprocess
+import sys
 import time
 import tomllib
 
@@ -226,7 +227,9 @@ class OwnedProcess:
         try:
             limits=Limits();limits.basic.flags=0x2000
             if not k.SetInformationJobObject(self.job,9,ctypes.byref(limits),ctypes.sizeof(limits)):raise ctypes.WinError(ctypes.get_last_error())
-            self.process=subprocess.Popen(command,cwd=cwd,env=env,stdout=stream,stderr=subprocess.STDOUT,creationflags=0x08000004)
+            # Preserve the approved argv in receipts; bind Python at process creation.
+            executable=sys.executable if command[0] in ('python','python3') else None
+            self.process=subprocess.Popen(command,executable=executable,cwd=cwd,env=env,stdout=stream,stderr=subprocess.STDOUT,creationflags=0x08000004)
             if not k.AssignProcessToJobObject(self.job,int(self.process._handle)):raise ctypes.WinError(ctypes.get_last_error())
             class Entry(ctypes.Structure):
                 _fields_=[('size',W.DWORD),('usage',W.DWORD),('id',W.DWORD),('owner',W.DWORD),('base',W.LONG),('delta',W.LONG),('flags',W.DWORD)]

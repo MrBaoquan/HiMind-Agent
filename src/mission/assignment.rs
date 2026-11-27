@@ -45,8 +45,14 @@ impl MissionAssignmentInput {
         super::contract::validate_assignment(self)?;
         let mut resolved = self.clone();
         for role in &mut resolved.roles {
-            let pin = role.expert.as_ref().ok_or("请为每项职责选择已安装专家")?;
-            role.expert = Some(pin.resolve_skill_dependencies()?);
+            if let Some(pin) = role.expert.as_ref() {
+                role.expert = Some(pin.resolve_skill_dependencies()?);
+                role.expert_selection
+                    .get_or_insert(super::MissionExpertSelection::Specialized);
+            } else {
+                role.expert_selection
+                    .get_or_insert(super::MissionExpertSelection::Generic);
+            }
         }
         Ok(resolved)
     }
@@ -276,15 +282,30 @@ pub(crate) fn expert_instructions(pin: &MissionExpertPin) -> Result<String, Box<
     Ok(render_expert_instructions(&expert, &skills))
 }
 
+pub(crate) fn mission_expert_instructions(
+    pin: Option<&MissionExpertPin>,
+) -> Result<String, Box<dyn Error>> {
+    match pin {
+        Some(pin) => expert_instructions(pin),
+        None => Ok("通用协作专家：结合当前任务提示词、Mission 目标、工作区上下文和验收标准开展工作。先阅读项目指引、相关源码与现有测试，再按已授权的执行器能力完成任务并实际运行功能检查；根据真实结果在预算内迭代。保留用户指定范围，不虚构测试、复核或结果。".into()),
+    }
+}
+
 fn render_expert_instructions(
     expert: &crate::expert::ExpertDefinition,
     skills: &[ResolvedSkill],
 ) -> String {
-    let mut instructions = format!("所选专家：{} @ {}\n{}\n输出要求：{}\n工作阶段：{}\n证据要求：{}\n恢复规则：{}\n能力引用：{}",
-        expert.name, expert.version, expert.instructions,
-        expert.output_contract.required_sections.join("；"), expert.harness.behavior_phases.join(" → "),
-        expert.harness.required_evidence.join("；"), expert.harness.recovery_guidance.join("；"),
-        expert.capability_refs.join("、"));
+    let mut instructions = format!(
+        "所选专家：{} @ {}\n{}\n输出要求：{}\n工作阶段：{}\n证据要求：{}\n恢复规则：{}\n能力引用：{}",
+        expert.name,
+        expert.version,
+        expert.instructions,
+        expert.output_contract.required_sections.join("；"),
+        expert.harness.behavior_phases.join(" → "),
+        expert.harness.required_evidence.join("；"),
+        expert.harness.recovery_guidance.join("；"),
+        expert.capability_refs.join("、")
+    );
     for skill in skills {
         instructions.push_str(&format!(
             "\n\n## 已固定技能 {} @ {} ({})\n",
@@ -308,20 +329,41 @@ pub(crate) fn validate_execution_catalog(
     execution: &super::ExecutionBinding,
     executors: &[crate::app::mission_commands::MissionExecutionOption],
 ) -> Result<(), Box<dyn Error>> {
+    crate::workflow::validate_runtime_instance(
+        &execution.executor,
+        execution.runtime_instance_id.as_deref(),
+    )?;
     let executor = executors
         .iter()
-        .find(|option| option.executor == execution.executor && option.available)
+        .find(|option| option.executor == execution.executor)
         .ok_or("所选执行器不可用或不受该工作流支持")?;
-    // Existing ACP bindings may intentionally keep the client's current model.
-    if crate::runtime::acp::is_provider(&execution.executor)
+    let (available, reason, models) = if let Some(instance) = &execution.runtime_instance_id {
+        let selected = executor
+            .instances
+            .iter()
+            .find(|option| &option.runtime_instance_id == instance)
+            .ok_or("所选执行器配置不在当前目录中，请刷新指派选项")?;
+        (selected.available, &selected.reason, &selected.models)
+    } else {
+        (executor.available, &executor.reason, &executor.models)
+    };
+    if !available {
+        return Err("所选执行器不可用或不受该工作流支持".into());
+    }
+    // Existing ACP and Codex bindings may keep the client's current model.
+    // Scheduled candidate policy independently requires a discovered explicit pin.
+    if (crate::runtime::acp::is_provider(&execution.executor)
+        || execution.executor == "personal.codex")
         && execution.model.is_empty()
         && execution.service_id.is_empty()
     {
         return Ok(());
     }
-    if execution.executor == "himind.builtin" || !executor.models.is_empty() {
-        if !executor
-            .models
+    if execution.executor == "personal.codex" && models.is_empty() && !reason.is_empty() {
+        return Err(reason.clone().into());
+    }
+    if execution.executor == "himind.builtin" || !models.is_empty() {
+        if !models
             .iter()
             .any(|model| model.alias == execution.model && model.service_id == execution.service_id)
         {
@@ -346,16 +388,18 @@ fn validate_catalog_choices(
         {
             return Err("请选择工作流声明的职责".into());
         }
-        let pin = role.expert.as_ref().ok_or("请为每项职责选择已安装专家")?;
-        if !catalog.experts.iter().any(|expert| {
-            expert.id == pin.expert_id
-                && expert.version == pin.expert_version
-                && expert.digest == pin.expert_digest
-        }) {
-            return Err("所选专家不在当前已安装目录中，请刷新指派选项".into());
+        if let Some(pin) = role.expert.as_ref() {
+            if !catalog.experts.iter().any(|expert| {
+                expert.id == pin.expert_id
+                    && expert.version == pin.expert_version
+                    && expert.digest == pin.expert_digest
+            }) {
+                return Err("所选专家不在当前已安装目录中，请刷新指派选项".into());
+            }
         }
         validate_execution_catalog(
             &super::ExecutionBinding {
+                runtime_instance_id: role.runtime_instance_id.clone(),
                 role_id: role.role_id.clone(),
                 executor: role.executor.clone(),
                 service_id: role.service_id.clone(),
@@ -383,7 +427,9 @@ pub(crate) fn validate_catalog_assignment(
 ) -> Result<(), Box<dyn Error>> {
     validate_catalog_choices(input, catalog)?;
     for role in &input.roles {
-        validate_expert_pin(role.expert.as_ref().ok_or("请选择已安装专家")?)?;
+        if let Some(pin) = role.expert.as_ref() {
+            validate_expert_pin(pin)?;
+        }
     }
     Ok(())
 }
@@ -392,20 +438,21 @@ pub(crate) fn validate_runtime_role_assignment(
     role: &super::MissionRoleAssignment,
     catalog: &MissionAssignmentOptions,
 ) -> Result<(), Box<dyn Error>> {
-    let pin = role
-        .expert
-        .as_ref()
-        .ok_or("runtime-added role requires an installed expert pin")?;
-    if !catalog.experts.iter().any(|expert| {
-        expert.id == pin.expert_id
-            && expert.version == pin.expert_version
-            && expert.digest == pin.expert_digest
-    }) {
-        return Err("runtime-added expert is not present in the current installed catalog".into());
+    if let Some(pin) = role.expert.as_ref() {
+        if !catalog.experts.iter().any(|expert| {
+            expert.id == pin.expert_id
+                && expert.version == pin.expert_version
+                && expert.digest == pin.expert_digest
+        }) {
+            return Err(
+                "runtime-added expert is not present in the current installed catalog".into(),
+            );
+        }
+        validate_expert_pin(pin)?;
     }
-    validate_expert_pin(pin)?;
     validate_execution_catalog(
         &super::ExecutionBinding {
+            runtime_instance_id: role.runtime_instance_id.clone(),
             expert: role.expert.clone(),
             role_id: role.role_id.clone(),
             executor: role.executor.clone(),
@@ -419,6 +466,149 @@ pub(crate) fn validate_runtime_role_assignment(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn native_catalog_bindings_pass_assignment_and_scheduled_policy_together() {
+        for (executor, model, service) in [
+            (
+                "acp.claude",
+                "acp:claude:fixture-model",
+                "acp.claude:default",
+            ),
+            (
+                "acp.opencode",
+                "acp:opencode:vendor/deployment/model",
+                "acp.opencode:vendor",
+            ),
+            (
+                "acp.opencode",
+                "acp:opencode:standalone",
+                "acp.opencode:default",
+            ),
+        ] {
+            let roles = ["implementer", "reviewer"]
+                .into_iter()
+                .map(|role_id| {
+                    serde_json::json!({"expert_selection":"generic","role_id":role_id,
+                    "executor":executor,"model":model,"service_id":service})
+                })
+                .collect::<Vec<_>>();
+            let input: MissionAssignmentInput = serde_json::from_value(serde_json::json!({
+                "roles":roles,"task_roles":[],"applied_by":"catalog-regression","recommended":false
+            }))
+            .unwrap();
+            let catalog: MissionAssignmentOptions = serde_json::from_value(serde_json::json!({
+                "workflow_id":"workflow","workflow_version":"1.0.0","workflow_sha256":"a".repeat(64),
+                "roles":(["implementer","reviewer"].into_iter().map(|role_id|serde_json::json!({
+                    "role_id":role_id,"label":role_id,"brief":"","optional":false,
+                    "recommended_expert":null,"recommendation_reason":"","recommended_executor":executor,
+                    "recommended_service_id":service,"recommended_model":model,"model_override_supported":true,
+                    "availability":"available","unavailable_reason":""
+                })).collect::<Vec<_>>()),
+                "experts":[],"recommendation_warnings":[],"source":"workflow",
+                "executors":[{"executor":executor,"label":"ACP","available":true,"reason":"",
+                    "models":[{"alias":model,"label":model,"service_id":service,"service_label":"ACP service"}]}]
+            })).unwrap();
+            validate_catalog_assignment(&input, &catalog).unwrap();
+            super::super::schedule_authorization::NativeExecutionPolicy::for_roles(
+                &input.roles,
+                "full_access",
+                vec!["node --test test.mjs".into()],
+            )
+            .unwrap();
+            let mut historical = input.clone();
+            for role in &mut historical.roles {
+                role.service_id.clear();
+            }
+            super::super::contract::validate_assignment(&historical).unwrap();
+            super::super::schedule_authorization::NativeExecutionPolicy::for_roles(
+                &historical.roles,
+                "full_access",
+                vec!["node --test test.mjs".into()],
+            )
+            .unwrap();
+            for foreign in [
+                "foreign-service".to_string(),
+                format!("{executor}:other"),
+                format!(" {service}"),
+                format!("{service} "),
+                format!("{service}\n"),
+            ] {
+                let mut substituted = input.clone();
+                substituted.roles[0].service_id = foreign;
+                assert!(super::super::contract::validate_assignment(&substituted).is_err());
+                assert!(validate_catalog_assignment(&substituted, &catalog).is_err());
+                assert!(
+                    super::super::schedule_authorization::NativeExecutionPolicy::for_roles(
+                        &substituted.roles,
+                        "full_access",
+                        vec!["node --test test.mjs".into()]
+                    )
+                    .is_err()
+                );
+            }
+            for unbound in ["", "acp:foreign:vendor/model"] {
+                let mut substituted = input.clone();
+                substituted.roles[0].model = unbound.into();
+                assert!(super::super::contract::validate_assignment(&substituted).is_err());
+            }
+        }
+    }
+
+    #[test]
+    fn generic_role_assignment_does_not_require_an_installed_expert() {
+        let role = super::super::MissionRoleAssignment {
+            runtime_instance_id: None,
+            expert: None,
+            expert_selection: Some(super::super::MissionExpertSelection::Generic),
+            role_id: "implementer".into(),
+            label: "实现负责人".into(),
+            executor: "personal.codex".into(),
+            service_id: String::new(),
+            model: String::new(),
+        };
+        let input = super::super::MissionAssignmentInput {
+            roles: vec![role],
+            task_roles: vec![],
+            applied_by: "test-user".into(),
+            recommended: false,
+        };
+        let catalog = super::super::MissionAssignmentOptions {
+            recommendation_warnings: vec![],
+            workflow_id: "workflow".into(),
+            workflow_version: "1.0.0".into(),
+            workflow_sha256: "a".repeat(64),
+            roles: vec![super::super::MissionRoleOption {
+                optional: false,
+                recommended_expert: None,
+                recommendation_reason: String::new(),
+                role_id: "implementer".into(),
+                label: "实现负责人".into(),
+                brief: String::new(),
+                recommended_executor: "personal.codex".into(),
+                recommended_service_id: String::new(),
+                recommended_model: String::new(),
+                model_override_supported: true,
+                availability: "available".into(),
+                unavailable_reason: String::new(),
+            }],
+            experts: vec![],
+            executors: vec![crate::app::mission_commands::MissionExecutionOption {
+                instances: Vec::new(),
+                executor: "personal.codex".into(),
+                label: "Codex".into(),
+                available: true,
+                reason: String::new(),
+                models: vec![],
+            }],
+            source: "workflow".into(),
+        };
+
+        validate_catalog_assignment(&input, &catalog).unwrap();
+        let mut invalid = input;
+        invalid.roles[0].expert_selection = Some(super::super::MissionExpertSelection::Specialized);
+        assert!(validate_catalog_assignment(&invalid, &catalog).is_err());
+    }
 
     struct SkillFixture {
         root: std::path::PathBuf,
@@ -819,15 +1009,20 @@ mod tests {
     }
 
     #[test]
-    fn directory_rejects_missing_expert_slot_unavailable_executor_and_model_mismatch() {
+    fn directory_allows_generic_expert_but_rejects_stale_specialist_and_model_mismatch() {
         let (input, catalog) = directory_fixture();
         validate_catalog_choices(&input, &catalog).unwrap();
         let mut missing = input.clone();
         missing.roles[0].expert = None;
-        assert!(validate_catalog_choices(&missing, &catalog)
-            .unwrap_err()
-            .to_string()
-            .contains("已安装专家"));
+        missing.roles[0].expert_selection = Some(super::super::MissionExpertSelection::Generic);
+        validate_catalog_choices(&missing, &catalog).unwrap();
+        validate_catalog_assignment(&missing, &catalog).unwrap();
+        let resolved = missing.resolve_skill_dependencies().unwrap();
+        assert_eq!(
+            resolved.roles[0].expert_selection,
+            Some(super::super::MissionExpertSelection::Generic)
+        );
+        assert!(resolved.roles[0].expert.is_none());
         let mut stale = input.clone();
         stale.roles[0].expert.as_mut().unwrap().expert_digest = "changed".into();
         assert!(validate_catalog_choices(&stale, &catalog).is_err());
@@ -856,6 +1051,40 @@ mod tests {
         empty_model.roles[0].model.clear();
         empty_model.roles[0].service_id.clear();
         assert!(validate_catalog_choices(&empty_model, &empty_catalog).is_err());
+    }
+
+    #[test]
+    fn native_codex_directory_accepts_discovered_pins_and_legacy_default_only() {
+        let (mut input, mut catalog) = directory_fixture();
+        input.roles[0].executor = "personal.codex".into();
+        input.roles[0].service_id.clear();
+        input.roles[0].model = "cli:codex:native-model".into();
+        catalog.executors[0].executor = "personal.codex".into();
+        catalog.executors[0].models[0].alias = input.roles[0].model.clone();
+        catalog.executors[0].models[0].service_id.clear();
+        validate_catalog_choices(&input, &catalog).unwrap();
+        let mut unknown = input.clone();
+        unknown.roles[0].model = "cli:codex:unknown".into();
+        assert!(validate_catalog_choices(&unknown, &catalog).is_err());
+        let mut foreign_service = input.clone();
+        foreign_service.roles[0].service_id = "foreign".into();
+        assert!(validate_catalog_choices(&foreign_service, &catalog).is_err());
+        let mut legacy = input.clone();
+        legacy.roles[0].model.clear();
+        validate_catalog_choices(&legacy, &catalog).unwrap();
+        catalog.executors[0].models.clear();
+        validate_catalog_choices(&legacy, &catalog).unwrap();
+        assert!(validate_catalog_choices(&input, &catalog).is_err());
+        catalog.executors[0].reason = "Codex 模型目录暂时不可用，请重新加载".into();
+        validate_catalog_choices(&legacy, &catalog).unwrap();
+        assert_eq!(
+            validate_catalog_choices(&input, &catalog)
+                .unwrap_err()
+                .to_string(),
+            catalog.executors[0].reason
+        );
+        catalog.executors[0].available = false;
+        assert!(validate_catalog_choices(&legacy, &catalog).is_err());
     }
 
     #[test]

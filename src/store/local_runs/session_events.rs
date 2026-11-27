@@ -1,0 +1,639 @@
+use super::*;
+use crate::session_service::runtime::events::{SessionEventRecord, SessionRuntimeEvent};
+
+pub(crate) struct ManagedHistoryEntry {
+    pub reference: crate::session_service::runtime::control::SessionRuntimeReference,
+    pub title: Option<String>,
+    pub updated_at_ms: Option<i64>,
+    pub message_count: usize,
+}
+
+impl LocalRunLedger {
+    pub(crate) fn session_event_at(
+        &self,
+        session_id: &str,
+        sequence: u64,
+    ) -> Result<Option<SessionRuntimeEvent>, Box<dyn Error>> {
+        let payload: Option<String> = self.connection()?.query_row(
+            "SELECT payload_json FROM managed_session_events WHERE session_id=?1 AND sequence=?2",
+            params![session_id, sequence],
+            |row| row.get(0),
+        ).optional()?;
+        payload
+            .map(|value| serde_json::from_str(&value).map_err(Into::into))
+            .transpose()
+    }
+
+    pub(crate) fn append_session_artifact_link(
+        &self,
+        session_id: &str,
+        source_sequence: u64,
+        event: &SessionRuntimeEvent,
+    ) -> Result<SessionEventRecord, Box<dyn Error>> {
+        if event.event_type != crate::session_service::workflow_artifacts::EVENT_TYPE
+            || !event
+                .provider_event_id
+                .starts_with(crate::session_service::workflow_artifacts::EVENT_ID_PREFIX)
+            || event.payload["message_sequence"].as_u64() != Some(source_sequence)
+        {
+            return Err("SESSION_EVENT_INVALID".into());
+        }
+        event.validate().map_err(std::io::Error::other)?;
+        let mut connection = self.connection()?;
+        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if session_catalog::session_is_deleted_in(&transaction, session_id)? {
+            return Err("SESSION_DELETED".into());
+        }
+        let source: Option<String> = transaction.query_row(
+            "SELECT payload_json FROM managed_session_events WHERE session_id=?1 AND sequence=?2",
+            params![session_id, source_sequence],
+            |row| row.get(0),
+        ).optional()?;
+        let source: SessionRuntimeEvent =
+            serde_json::from_str(&source.ok_or("SESSION_ARTIFACT_MESSAGE_REQUIRED")?)?;
+        if !matches!(
+            source.event_type.as_str(),
+            "message.user" | "message.assistant"
+        ) || source.turn_id.is_none()
+            || source.turn_id != event.turn_id
+            || source.runtime_provider != event.runtime_provider
+            || source.provider_session_id != event.provider_session_id
+        {
+            return Err("SESSION_ARTIFACT_MESSAGE_REQUIRED".into());
+        }
+        let existing: Option<String> = transaction.query_row(
+            "SELECT payload_json FROM managed_session_events WHERE session_id=?1 AND provider_event_id=?2",
+            params![session_id, event.provider_event_id],
+            |row| row.get(0),
+        ).optional()?;
+        let existing = existing
+            .map(|payload| serde_json::from_str::<SessionRuntimeEvent>(&payload))
+            .transpose()?;
+        if let Some(stored) = &existing {
+            // A run may update its display name or timestamp after the first link.
+            // Preserve the original receipt, and reject changes to the linked identity.
+            let artifact = "artifact";
+            if stored.event_type != event.event_type
+                || stored.runtime_provider != event.runtime_provider
+                || stored.provider_session_id != event.provider_session_id
+                || stored.turn_id != event.turn_id
+                || stored.payload["message_sequence"] != event.payload["message_sequence"]
+                || ["workflow_id", "run_id", "artifact_id", "sha256"]
+                    .into_iter()
+                    .any(|key| stored.payload[artifact][key] != event.payload[artifact][key])
+            {
+                return Err("SESSION_EVENT_ID_CONFLICT".into());
+            }
+        }
+        let result =
+            Self::append_session_event_in(&transaction, existing.as_ref().unwrap_or(event))?
+                .filter(|result| result.session_id == session_id)
+                .ok_or("SESSION_NOT_FOUND")?;
+        transaction.commit()?;
+        Ok(result)
+    }
+
+    pub(crate) fn recent_successful_workspace_runs(
+        &self,
+        workspace: &str,
+    ) -> Result<Vec<LocalRun>, Box<dyn Error>> {
+        let connection = self.connection()?;
+        let path = workspace.replace('\\', "/");
+        let collate = if cfg!(windows) { " COLLATE NOCASE" } else { "" };
+        let mut statement = connection.prepare(&format!(
+            "SELECT payload_json FROM local_runs WHERE status='succeeded'
+             AND rtrim(replace(workspace_ref,char(92),'/'),'/')=?1{collate}
+             ORDER BY updated_at DESC,run_id DESC LIMIT 50"
+        ))?;
+        let rows =
+            statement.query_map([path.trim_end_matches('/')], |row| row.get::<_, String>(0))?;
+        rows.map(|row| Ok(serde_json::from_str(&row?)?)).collect()
+    }
+
+    /// Only existing host-admitted message observations are projected. Client
+    /// configuration, private runtime files and tool payloads are never queried.
+    pub(crate) fn managed_history_catalog(
+        &self,
+        provider: &str,
+        limit: usize,
+    ) -> Result<(Vec<ManagedHistoryEntry>, bool), Box<dyn Error>> {
+        if !(1..=10_000).contains(&limit) {
+            return Err("SESSION_LIMIT_INVALID".into());
+        }
+        let connection = self.connection()?;
+        let mut statement = connection.prepare(
+            "SELECT s.session_id,
+                COALESCE(o.title,(SELECT substr(json_extract(e.payload_json,'$.payload.content'),1,80)
+                  FROM managed_session_events e WHERE e.session_id=s.session_id
+                  AND json_extract(e.payload_json,'$.event_type')='message.user'
+                  ORDER BY e.sequence ASC LIMIT 1)),
+                (SELECT MAX(json_extract(e.payload_json,'$.occurred_at_ms'))
+                  FROM managed_session_events e WHERE e.session_id=s.session_id
+                  AND json_extract(e.payload_json,'$.event_type') IN ('message.user','message.assistant')),
+                (SELECT COUNT(*) FROM managed_session_events e WHERE e.session_id=s.session_id
+                  AND json_extract(e.payload_json,'$.event_type') IN ('message.user','message.assistant'))
+             FROM managed_sessions s LEFT JOIN managed_session_organization o ON o.session_id=s.session_id
+             WHERE s.runtime_provider=?1 ORDER BY s.session_id ASC LIMIT ?2",
+        )?;
+        let rows = statement.query_map(params![provider, limit + 1], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, Option<String>>(1)?,
+                row.get::<_, Option<i64>>(2)?,
+                row.get::<_, usize>(3)?,
+            ))
+        })?;
+        let mut entries = Vec::new();
+        for row in rows {
+            let (id, title, updated_at_ms, message_count) = row?;
+            let reference = self.get_session_binding(&id)?.ok_or("SESSION_NOT_FOUND")?;
+            if reference.runtime_provider != provider {
+                return Err("SESSION_REFERENCE_PROVIDER_INVALID".into());
+            }
+            entries.push(ManagedHistoryEntry {
+                reference,
+                title,
+                updated_at_ms,
+                message_count,
+            });
+        }
+        let more = entries.len() > limit;
+        entries.truncate(limit);
+        Ok((entries, more))
+    }
+
+    pub(crate) fn managed_history_page(
+        &self,
+        provider: &str,
+        native: &str,
+        upper: Option<u64>,
+        before: Option<u64>,
+        limit: usize,
+    ) -> Result<
+        (
+            crate::session_service::runtime::control::SessionRuntimeReference,
+            Vec<SessionEventRecord>,
+            u64,
+            u64,
+            bool,
+        ),
+        Box<dyn Error>,
+    > {
+        if !(1..=32).contains(&limit) {
+            return Err("SESSION_LIMIT_INVALID".into());
+        }
+        let mut connection = self.connection()?;
+        let transaction = connection.transaction()?;
+        let id: String = transaction.query_row(
+            "SELECT session_id FROM managed_sessions WHERE runtime_provider=?1 AND provider_session_id=?2",
+            params![provider, native], |row| row.get(0),
+        ).optional()?.ok_or("SESSION_NOT_FOUND")?;
+        let reference = self.get_session_binding(&id)?.ok_or("SESSION_NOT_FOUND")?;
+        if reference.runtime_provider != provider || reference.provider_session_id != native {
+            return Err("SESSION_REFERENCE_IDENTITY_MISMATCH".into());
+        }
+        let current: u64 = transaction.query_row(
+            "SELECT COALESCE(MAX(sequence),0) FROM managed_session_events WHERE session_id=?1",
+            params![id],
+            |row| row.get(0),
+        )?;
+        let upper = upper.unwrap_or(current);
+        let before = before.unwrap_or(upper.saturating_add(1));
+        if upper > current || upper >= i64::MAX as u64 || before == 0 || before > upper + 1 {
+            return Err("SESSION_CURSOR_INVALID".into());
+        }
+        let mut statement = transaction.prepare(
+            "SELECT sequence,observed_at,payload_json FROM managed_session_events
+             WHERE session_id=?1 AND sequence<=?2 AND sequence<?3
+             AND json_extract(payload_json,'$.event_type') IN ('message.user','message.assistant')
+             ORDER BY sequence DESC LIMIT ?4",
+        )?;
+        let rows = statement.query_map(params![id, upper, before, limit + 1], |row| {
+            Ok((
+                row.get::<_, u64>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+            ))
+        })?;
+        let mut events = Vec::new();
+        for row in rows {
+            let (sequence, observed_at, payload) = row?;
+            let event: SessionRuntimeEvent = serde_json::from_str(&payload)?;
+            event.validate().map_err(std::io::Error::other)?;
+            if event.runtime_provider != provider || event.provider_session_id != native {
+                return Err("SESSION_EVENT_IDENTITY_MISMATCH".into());
+            }
+            events.push(SessionEventRecord {
+                session_id: id.clone(),
+                sequence,
+                observed_at,
+                event,
+            });
+        }
+        let more = events.len() > limit;
+        events.truncate(limit);
+        events.reverse();
+        Ok((reference, events, upper, before, more))
+    }
+
+    /// Exact native activity/turn pairing; ambiguity never produces edit evidence.
+    pub(crate) fn paired_native_tool_start(
+        &self,
+        reference: &crate::session_service::runtime::control::SessionRuntimeReference,
+        turn: &str,
+        activity: &str,
+    ) -> Result<Option<SessionRuntimeEvent>, Box<dyn Error>> {
+        let connection = self.connection()?;
+        let mut statement = connection.prepare(
+            "SELECT payload_json FROM managed_session_events
+             WHERE session_id=?1 AND json_extract(payload_json, '$.event_type')='tool.started'
+             AND json_extract(payload_json, '$.turn_id')=?2
+             AND json_extract(payload_json, '$.payload.activity_id')=?3
+             ORDER BY sequence DESC LIMIT 2",
+        )?;
+        let rows = statement.query_map(params![reference.session_id, turn, activity], |row| {
+            row.get::<_, String>(0)
+        })?;
+        let found: Vec<String> = rows.collect::<Result<_, _>>()?;
+        if found.len() != 1 {
+            return Ok(None);
+        }
+        let event: SessionRuntimeEvent = serde_json::from_str(&found[0])?;
+        event.validate().map_err(std::io::Error::other)?;
+        Ok((event.runtime_provider == reference.runtime_provider
+            && event.provider_session_id == reference.provider_session_id)
+            .then_some(event))
+    }
+
+    /// Unbound observations return None; this method never invents a session or run.
+    pub(crate) fn append_session_event(
+        &self,
+        event: &SessionRuntimeEvent,
+    ) -> Result<Option<SessionEventRecord>, Box<dyn Error>> {
+        if event.event_type.starts_with("host.") || event.provider_event_id.starts_with("host:") {
+            return Err("SESSION_EVENT_INVALID".into());
+        }
+        event.validate().map_err(std::io::Error::other)?;
+        let mut connection = self.connection()?;
+        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let record = Self::append_session_event_in(&transaction, event)?;
+        transaction.commit()?;
+        Ok(record)
+    }
+
+    pub(super) fn append_session_event_in(
+        transaction: &rusqlite::Transaction<'_>,
+        event: &SessionRuntimeEvent,
+    ) -> Result<Option<SessionEventRecord>, Box<dyn Error>> {
+        let session_id: Option<String> = transaction
+            .query_row(
+                "SELECT session_id FROM managed_sessions
+                 WHERE runtime_provider = ?1 AND provider_session_id = ?2",
+                params![event.runtime_provider, event.provider_session_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let Some(session_id) = session_id else {
+            return Ok(None);
+        };
+        let existing: Option<(u64, String, String)> = transaction
+            .query_row(
+                "SELECT sequence, observed_at, payload_json FROM managed_session_events
+                 WHERE session_id = ?1 AND provider_event_id = ?2",
+                params![session_id, event.provider_event_id],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .optional()?;
+        if let Some((sequence, observed_at, payload)) = existing {
+            let stored: SessionRuntimeEvent = serde_json::from_str(&payload)?;
+            if !stored.matches_replay(event) {
+                return Err(std::io::Error::other("SESSION_EVENT_ID_CONFLICT").into());
+            }
+            return Ok(Some(SessionEventRecord {
+                session_id,
+                sequence,
+                observed_at,
+                event: stored,
+            }));
+        }
+        let sequence: u64 = transaction.query_row(
+            "SELECT COALESCE(MAX(sequence), 0) + 1 FROM managed_session_events WHERE session_id = ?1",
+            params![session_id],
+            |row| row.get(0),
+        )?;
+        let observed_at = unix_now_string();
+        transaction.execute(
+            "INSERT INTO managed_session_events(session_id, sequence, provider_event_id, observed_at, payload_json)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![session_id, sequence, event.provider_event_id, observed_at, serde_json::to_string(event)?],
+        )?;
+        transaction.execute(
+            "UPDATE managed_sessions SET updated_at=?2 WHERE session_id=?1",
+            params![session_id, observed_at],
+        )?;
+        Ok(Some(SessionEventRecord {
+            session_id,
+            sequence,
+            observed_at,
+            event: event.clone(),
+        }))
+    }
+
+    pub(crate) fn list_session_events(
+        &self,
+        session_id: &str,
+        after: u64,
+        limit: usize,
+    ) -> Result<(Vec<SessionEventRecord>, bool), Box<dyn Error>> {
+        if !(1..=200).contains(&limit) || after > i64::MAX as u64 {
+            return Err(std::io::Error::other("SESSION_EVENT_PAGE_INVALID").into());
+        }
+        let connection = self.connection()?;
+        let exists: bool = connection.query_row(
+            "SELECT EXISTS(SELECT 1 FROM managed_sessions WHERE session_id = ?1)",
+            params![session_id],
+            |row| row.get(0),
+        )?;
+        if !exists {
+            return Err(std::io::Error::other("SESSION_NOT_FOUND").into());
+        }
+        let mut statement = connection.prepare(
+            "SELECT sequence, observed_at, payload_json FROM managed_session_events
+             WHERE session_id = ?1 AND sequence > ?2 ORDER BY sequence ASC LIMIT ?3",
+        )?;
+        let rows = statement.query_map(params![session_id, after, limit + 1], |row| {
+            Ok((
+                row.get::<_, u64>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+            ))
+        })?;
+        let mut records = Vec::new();
+        for row in rows {
+            let (sequence, observed_at, payload) = row?;
+            records.push(SessionEventRecord {
+                session_id: session_id.to_string(),
+                sequence,
+                observed_at,
+                event: serde_json::from_str(&payload)?,
+            });
+        }
+        let has_more = records.len() > limit;
+        records.truncate(limit);
+        Ok((records, has_more))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::session_service::runtime::control::SessionRuntimeReference;
+    use serde_json::json;
+
+    fn ledger() -> LocalRunLedger {
+        let directory = std::env::temp_dir().join(format!(
+            "himind-session-events-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        LocalRunLedger::new(directory.join(LOCAL_RUN_DB_FILE))
+    }
+
+    fn fixture() -> (LocalRunLedger, SessionRuntimeReference, SessionRuntimeEvent) {
+        let ledger = ledger();
+        let reference =
+            SessionRuntimeReference::new_managed("himind.builtin", "native-1", None, None).unwrap();
+        ledger.register_session_binding(&reference).unwrap();
+        let event = SessionRuntimeEvent {
+            runtime_provider: "himind.builtin".into(),
+            provider_session_id: "native-1".into(),
+            provider_event_id: "event-1".into(),
+            provider_sequence: Some(42),
+            turn_id: Some("turn-1".into()),
+            event_type: "turn.started".into(),
+            occurred_at_ms: Some(1234),
+            payload: json!({"content":"hello"}),
+        };
+        (ledger, reference, event)
+    }
+
+    #[test]
+    fn session_events_are_deduplicated_conflict_checked_and_cursor_stable_after_reopen() {
+        let (ledger, reference, event) = fixture();
+        let first = ledger.append_session_event(&event).unwrap().unwrap();
+        assert_eq!(first.sequence, 1);
+        assert_eq!(
+            ledger.append_session_event(&event).unwrap(),
+            Some(first.clone())
+        );
+        let mut changed = event.clone();
+        changed.payload = json!({"content":"different"});
+        assert!(ledger
+            .append_session_event(&changed)
+            .unwrap_err()
+            .to_string()
+            .contains("SESSION_EVENT_ID_CONFLICT"));
+        changed = event.clone();
+        changed.provider_event_id = "event-2".into();
+        changed.provider_sequence = Some(7);
+        let second = ledger.append_session_event(&changed).unwrap().unwrap();
+        assert_eq!(second.sequence, 2);
+        assert_eq!(second.event.provider_sequence, Some(7));
+        let (page, more) = ledger
+            .list_session_events(&reference.session_id, 0, 1)
+            .unwrap();
+        assert_eq!(page, vec![first]);
+        assert!(more);
+        let reopened = LocalRunLedger::new(ledger.path().to_path_buf());
+        assert_eq!(
+            reopened
+                .list_session_events(&reference.session_id, 1, 1)
+                .unwrap(),
+            (vec![second], false)
+        );
+        let connection = ledger.connection().unwrap();
+        let runs: u64 = connection
+            .query_row("SELECT COUNT(*) FROM local_runs", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(
+            runs, 0,
+            "session observations must not create fabricated runs"
+        );
+    }
+
+    #[test]
+    fn artifact_links_preserve_first_receipt_and_require_a_bound_message() {
+        let (ledger, reference, mut source) = fixture();
+        source.event_type = "message.assistant".into();
+        let message = ledger.append_session_event(&source).unwrap().unwrap();
+        let mut link = source.clone();
+        link.provider_event_id = "host:workflow-artifact:1".into();
+        link.event_type = crate::session_service::workflow_artifacts::EVENT_TYPE.into();
+        link.payload = json!({
+            "message_sequence": message.sequence,
+            "artifact": {
+                "workflow_id": "sample", "run_id": "run", "artifact_id": "report",
+                "sha256": "7".repeat(64), "name": "Report", "updated_at": "10",
+            }
+        });
+        assert!(ledger.append_session_event(&link).is_err());
+        assert!(ledger
+            .commit_session_checkpoint(&reference, None, 42, &json!({}), Some(&link))
+            .is_err());
+        assert!(ledger
+            .session_checkpoint(&reference.session_id)
+            .unwrap()
+            .is_none());
+
+        let first = ledger
+            .append_session_artifact_link(&reference.session_id, message.sequence, &link)
+            .unwrap();
+        link.payload["artifact"]["name"] = json!("Updated report");
+        link.payload["artifact"]["updated_at"] = json!("20");
+        assert_eq!(
+            ledger
+                .append_session_artifact_link(&reference.session_id, message.sequence, &link)
+                .unwrap(),
+            first
+        );
+        let other =
+            SessionRuntimeReference::new_managed("personal.codex", "other", None, None).unwrap();
+        ledger.register_session_binding(&other).unwrap();
+        assert!(ledger
+            .append_session_artifact_link(&other.session_id, message.sequence, &link)
+            .is_err());
+        link.payload["artifact"]["sha256"] = json!("8".repeat(64));
+        assert!(ledger
+            .append_session_artifact_link(&reference.session_id, message.sequence, &link)
+            .is_err());
+    }
+
+    #[test]
+    fn tool_identity_upgrade_preserves_old_rows_and_rejects_conflicting_known_ids() {
+        let (ledger, _, mut event) = fixture();
+        event.event_type = "tool.started".into();
+        let old = ledger.append_session_event(&event).unwrap().unwrap();
+        event.payload["activity_id"] = json!("native-tool-1");
+        assert_eq!(ledger.append_session_event(&event).unwrap(), Some(old));
+        event.provider_event_id = "new-event".into();
+        assert!(ledger.append_session_event(&event).unwrap().is_some());
+        event.payload["activity_id"] = json!("native-tool-2");
+        assert!(ledger
+            .append_session_event(&event)
+            .unwrap_err()
+            .to_string()
+            .contains("SESSION_EVENT_ID_CONFLICT"));
+    }
+
+    #[test]
+    fn session_events_are_scoped_by_provider_native_binding_and_reject_invalid_input() {
+        let (ledger, reference, event) = fixture();
+        let external =
+            SessionRuntimeReference::new_managed("personal.codex", "native-1", None, None).unwrap();
+        ledger.register_session_binding(&external).unwrap();
+        let mut other = event.clone();
+        other.runtime_provider = "personal.codex".into();
+        assert_eq!(
+            ledger
+                .append_session_event(&other)
+                .unwrap()
+                .unwrap()
+                .session_id,
+            external.session_id
+        );
+        assert!(ledger
+            .list_session_events(&reference.session_id, 0, 200)
+            .unwrap()
+            .0
+            .is_empty());
+        other.provider_session_id = "unbound".into();
+        assert!(ledger.append_session_event(&other).unwrap().is_none());
+        for invalid in [
+            json!([]),
+            json!("text"),
+            json!({"huge":"x".repeat(262_145)}),
+        ] {
+            other = event.clone();
+            other.payload = invalid;
+            assert!(ledger.append_session_event(&other).is_err());
+        }
+        other = event.clone();
+        other.provider_sequence = Some(-1);
+        assert!(ledger.append_session_event(&other).is_err());
+        assert!(ledger.list_session_events("managed:missing", 0, 1).is_err());
+        assert!(ledger
+            .list_session_events(&reference.session_id, u64::MAX, 1)
+            .is_err());
+        assert!(ledger
+            .list_session_events(&reference.session_id, 0, 201)
+            .is_err());
+    }
+
+    #[test]
+    fn concurrent_session_event_writers_allocate_unique_durable_sequences() {
+        let (ledger, reference, event) = fixture();
+        let workers: Vec<_> = (0..8)
+            .map(|index| {
+                let ledger = ledger.clone();
+                let mut event = event.clone();
+                event.provider_event_id = format!("event-{index}");
+                std::thread::spawn(move || ledger.append_session_event(&event).unwrap().unwrap())
+            })
+            .collect();
+        let mut sequences: Vec<_> = workers
+            .into_iter()
+            .map(|worker| worker.join().unwrap().sequence)
+            .collect();
+        sequences.sort();
+        assert_eq!(sequences, (1..=8).collect::<Vec<_>>());
+        assert_eq!(
+            ledger
+                .list_session_events(&reference.session_id, 0, 200)
+                .unwrap()
+                .0
+                .len(),
+            8
+        );
+    }
+
+    #[test]
+    fn schema_v3_upgrade_preserves_existing_bindings_and_adds_event_table() {
+        let ledger = ledger();
+        std::fs::create_dir_all(ledger.path().parent().unwrap()).unwrap();
+        let connection = Connection::open(ledger.path()).unwrap();
+        connection.execute_batch(
+            "CREATE TABLE local_schema_migrations(version INTEGER PRIMARY KEY);
+             INSERT INTO local_schema_migrations(version) VALUES(3);
+             CREATE TABLE managed_sessions(session_id TEXT PRIMARY KEY, runtime_provider TEXT NOT NULL,
+             provider_session_id TEXT NOT NULL, history_session_id TEXT UNIQUE, workspace_ref TEXT NOT NULL,
+             project_id TEXT NOT NULL, created_at TEXT NOT NULL, updated_at TEXT NOT NULL,
+             UNIQUE(runtime_provider,provider_session_id));"
+        ).unwrap();
+        let reference =
+            SessionRuntimeReference::new_managed("himind.builtin", "native-1", None, None).unwrap();
+        connection.execute("INSERT INTO managed_sessions VALUES(?1,'himind.builtin','native-1',NULL,'','','1','1')", params![reference.session_id]).unwrap();
+        drop(connection);
+        assert_eq!(
+            ledger.get_session_binding(&reference.session_id).unwrap(),
+            Some(reference.clone())
+        );
+        assert!(ledger
+            .list_session_events(&reference.session_id, 0, 20)
+            .unwrap()
+            .0
+            .is_empty());
+        let version: i64 = ledger
+            .connection()
+            .unwrap()
+            .query_row(
+                "SELECT MAX(version) FROM local_schema_migrations",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(version, SCHEMA_VERSION);
+    }
+}

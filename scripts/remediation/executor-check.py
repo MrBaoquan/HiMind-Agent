@@ -49,7 +49,8 @@ env.update(GIT_CONFIG_COUNT='1', GIT_CONFIG_KEY_0='core.longpaths', GIT_CONFIG_V
 log = out / f'{label}-{stamp}.log'
 start = time.monotonic()
 with log.open('w', encoding='utf-8') as stream:
-    result = subprocess.run(command, cwd=workspace, env=env, stdout=stream, stderr=subprocess.STDOUT)
+    executable = sys.executable if command[0] in ('python', 'python3') else None
+    result = subprocess.run(command, executable=executable, cwd=workspace, env=env, stdout=stream, stderr=subprocess.STDOUT)
 record = dict(command=subprocess.list2cmdline(command), argv=command, exit_code=result.returncode,
               evidence=str(log), sha256=hashlib.sha256(log.read_bytes()).hexdigest(), elapsed_seconds=round(time.monotonic()-start,3))
 (out/f'{label}-{stamp}.json').write_text(json.dumps(record, ensure_ascii=False, indent=2),encoding='utf-8')

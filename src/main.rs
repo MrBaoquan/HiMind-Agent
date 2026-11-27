@@ -333,7 +333,7 @@ fn main() {
             std::process::exit(1);
         }
     } else if let Some(arguments) = runtime_cli_arguments() {
-        if let Err(error) = run_runtime_cli(&options, &arguments) {
+        if let Err(error) = run_runtime_cli(&arguments) {
             eprintln!("runtime command failed: {error}");
             std::process::exit(1);
         }
@@ -1214,20 +1214,23 @@ fn run_mission_cli(options: &Options, arguments: &[String]) -> Result<(), Box<dy
         }
         [action, mission_id, input] if action == "plan" => {
             let payload: mission::MissionPlanProposal = serde_json::from_str(&std::fs::read_to_string(input)?)?;
-            let store = mission::MissionStore::open_default()?;
-            println!("{}", serde_json::to_string_pretty(&store.propose_plan(mission_id, &payload)?)?);
+            let planned = app::mission_commands::propose_mission_plan_compat_sync(mission_id, &payload, "cli")?;
+            println!("{}", serde_json::to_string_pretty(&planned)?);
         }
         [action, mission_id] if action == "generate-plan" => {
-            let store = mission::MissionStore::open_default()?;
-            let mission = store.get(mission_id)?;
-            let prompt = mission::plan_prompt(&mission);
-            let outcome = crate::runtime::deepseek_harness::execute_workflow_in_run_home(
-                options, &mission.workspace.root, &prompt, 240, true,
-                &format!("mission-plan-{}", mission_id), "PLAN", None,
-                crate::runtime::deepseek_harness::WorkflowAccess::Read, &|| Ok(false),
+            let planned = app::mission_commands::generate_mission_plan_sync_with_request_id(
+                options,
+                mission_id,
+                None,
+                None,
             )?;
-            let proposal = mission::parse_plan_json(&outcome.text)?;
-            println!("{}", serde_json::to_string_pretty(&store.propose_plan(mission_id, &proposal)?)?);
+            println!("{}", serde_json::to_string_pretty(&planned)?);
+        }
+        [action, mission_id, revision, request_id] if action == "generate-plan" => {
+            let planned = app::mission_commands::generate_mission_plan_sync_with_request_id(
+                options, mission_id, Some(revision.parse::<u64>()?), Some(request_id),
+            )?;
+            println!("{}", serde_json::to_string_pretty(&planned)?);
         }
         [action, mission_id, plan_sha256, task_ids, approved_paths, absolute_read_paths, absolute_write_paths] if action == "confirm" => {
             let store = mission::MissionStore::open_default()?;
@@ -1273,7 +1276,7 @@ fn run_mission_cli(options: &Options, arguments: &[String]) -> Result<(), Box<dy
                 &gateway, options, mission_id
             )?)?);
         }
-        _ => return Err("usage: himind-agent mission <list|create json|snapshot id|plan id proposal.json|generate-plan id|confirm id sha task_ids approved_paths absolute_read_paths absolute_write_paths|dispatch id>".into()),
+        _ => return Err("usage: himind-agent mission <list|create json|snapshot id|plan id proposal.json|generate-plan id [revision request_id]|confirm id sha task_ids approved_paths absolute_read_paths absolute_write_paths|dispatch id>".into()),
     }
     Ok(())
 }
@@ -2190,12 +2193,12 @@ fn dispatch_pending_workflows(
 ) -> Result<Vec<Value>, Box<dyn Error>> {
     let ledger = store::local_runs::LocalRunLedger::open_default()?;
     let store = workflow::WorkflowStore::open_default()?;
-    let runs = ledger.list_runs(limit)?;
+    let runs = ledger.list_queued_workflow_runs(limit)?;
     let mut dispatched = Vec::new();
-    for run in runs
-        .into_iter()
-        .filter(|run| run.status == agent_core_contracts::LocalRunStatus::Queued)
-    {
+    for run in runs.into_iter().filter(|run| {
+        run.source == agent_core_contracts::InteractionSource::Workflow
+            && run.status == agent_core_contracts::LocalRunStatus::Queued
+    }) {
         let interaction = match ledger.get_interaction(&run.interaction_id)? {
             Some(interaction) => interaction,
             None => {
@@ -2225,11 +2228,11 @@ fn dispatch_pending_workflows(
             .unwrap_or_else(|| json!({}));
         match run_workflow_package(options, &package, input, &run.run_id, None) {
             Ok(()) => dispatched.push(json!({"run_id": run.run_id, "status": "executed"})),
-            Err(error) if error.to_string().contains("leased by another process") => {
+            Err(error) if error.is::<workflow::WorkflowRunLeaseBusy>() => {
                 dispatched.push(json!({
                     "run_id": run.run_id,
                     "status": "skipped",
-                    "reason": "leased by another process",
+                    "reason": "leased by another worker",
                 }));
             }
             Err(error) => dispatched.push(json!({
@@ -2414,12 +2417,10 @@ fn run_extension_cli(options: &Options, arguments: &[String]) -> Result<(), Box<
         }
         [source, action, source_id] if source == "source" && action == "enable" => {
             let settings = app::extension_source::set_source_enabled(source_id, true)?;
-            let _ = app::extension_source::reconcile_dsh_presets_now();
             println!("{}", serde_json::to_string_pretty(&settings)?);
         }
         [source, action, source_id] if source == "source" && action == "disable" => {
             let settings = app::extension_source::set_source_enabled(source_id, false)?;
-            let _ = app::extension_source::reconcile_dsh_presets_now();
             println!("{}", serde_json::to_string_pretty(&settings)?);
         }
         // 取用侧决定单元按哪一侧安装。默认 local，显式写 remote 才会落盘。
@@ -3065,60 +3066,7 @@ fn run_mcp_cli(options: &Options, arguments: &[String]) -> Result<(), Box<dyn Er
     Ok(())
 }
 
-/// Exit code for "Runtime installed, but one or more capabilities could not be
-/// verified on this machine". The Windows installer treats it as success and
-/// surfaces a warning instead of rolling the installation back.
-const RUNTIME_INSTALL_EXIT_DEGRADED: i32 = 2;
-
-/// Append-only log for `himind-agent runtime install`.
-///
-/// The installer runs this CLI as a child process whose output is only visible
-/// in the NSIS details pane, which is never persisted. Mirroring every line
-/// into `<agent_home>/logs/runtime-install.log` gives the installer a file to
-/// read after a failure, so the failure dialog can name the real reason, and
-/// leaves support something to inspect afterwards.
-/// Collapse embedded newlines so one logical log entry stays one physical line.
-/// The installer reads the last line of the log to name the failure reason, so a
-/// multi-line message (spawn errors, summarized process output) must not split
-/// the reason across lines.
-fn flatten_log_line(text: &str) -> String {
-    text.replace("\r\n", " | ")
-        .replace('\n', " | ")
-        .replace('\r', " | ")
-}
-
-struct RuntimeInstallLog {
-    path: PathBuf,
-    handle: Option<std::fs::File>,
-}
-
-impl RuntimeInstallLog {
-    fn begin() -> Self {
-        let path = store::paths::agent_home()
-            .join("logs")
-            .join("runtime-install.log");
-        if let Some(parent) = path.parent() {
-            let _ = std::fs::create_dir_all(parent);
-        }
-        let handle = std::fs::File::create(&path).ok();
-        Self { path, handle }
-    }
-
-    fn path(&self) -> &Path {
-        &self.path
-    }
-
-    fn line(&mut self, text: &str) {
-        use std::io::Write;
-        if let Some(handle) = self.handle.as_mut() {
-            let _ = handle.write_all(text.as_bytes());
-            let _ = handle.write_all(b"\n");
-            let _ = handle.flush();
-        }
-    }
-}
-
-fn run_runtime_cli(options: &Options, arguments: &[String]) -> Result<(), Box<dyn Error>> {
+fn run_runtime_cli(arguments: &[String]) -> Result<(), Box<dyn Error>> {
     match arguments.first().map(String::as_str) {
         Some("storage") => {
             let status = match &arguments[1..] {
@@ -3151,104 +3099,12 @@ fn run_runtime_cli(options: &Options, arguments: &[String]) -> Result<(), Box<dy
                 serde_json::to_string_pretty(&runtime::builtin::status())?
             );
         }
-        Some("install") => {
-            apply_runtime_manifest_argument(&arguments[1..])?;
-            let client_instance_id =
-                format!("himind-agent-runtime-{}", store::paths::profile_name());
-            let mut log = RuntimeInstallLog::begin();
-            log.line(&format!(
-                "himind-agent {} runtime install ({})",
-                crate::VERSION,
-                store::paths::profile_name()
-            ));
-            log.line(&format!("args: {}", arguments.join(" ")));
-            let mut progress = |stage: &str, percent: u8, message: &str| {
-                let line = format!("[{percent:>3}%] {stage}: {message}");
-                eprintln!("{line}");
-                log.line(&line);
-            };
-            match runtime::builtin::install_with_report(options, &client_instance_id, &mut progress)
-            {
-                Ok((status, degraded)) => {
-                    for item in &degraded {
-                        let line = format!(
-                            "capability-degraded: {} - {}",
-                            item.capability,
-                            flatten_log_line(&item.reason)
-                        );
-                        eprintln!("{line}");
-                    }
-                    println!("{}", serde_json::to_string_pretty(&status)?);
-                    log.line(&format!(
-                        "result: {}",
-                        serde_json::to_string(&status).unwrap_or_default()
-                    ));
-                    if degraded.is_empty() {
-                        log.line("outcome: ready");
-                        return Ok(());
-                    }
-                    // Keep the human-readable reason as the last physical line:
-                    // the installer surfaces the log tail in its failure dialog.
-                    log.line(&format!(
-                        "outcome: degraded ({})",
-                        degraded
-                            .iter()
-                            .map(|item| item.capability.as_str())
-                            .collect::<Vec<_>>()
-                            .join(",")
-                    ));
-                    log.line(&format!("log: {}", log.path().display()));
-                    for item in &degraded {
-                        log.line(&format!(
-                            "capability-degraded: {} - {}",
-                            item.capability,
-                            flatten_log_line(&item.reason)
-                        ));
-                    }
-                    std::process::exit(RUNTIME_INSTALL_EXIT_DEGRADED);
-                }
-                Err(error) => {
-                    log.line("outcome: failed");
-                    log.line(&format!("log: {}", log.path().display()));
-                    log.line(&format!("error: {}", flatten_log_line(&error)));
-                    return Err(std::io::Error::other(error).into());
-                }
-            }
-        }
-        Some("check-update") => {
-            apply_runtime_manifest_argument(&arguments[1..])?;
-            let client_instance_id =
-                format!("himind-agent-runtime-{}", store::paths::profile_name());
-            let status = runtime::builtin::check_update(options, &client_instance_id)
-                .map_err(std::io::Error::other)?;
-            println!("{}", serde_json::to_string_pretty(&status)?);
-        }
-        Some("update") => {
-            apply_runtime_manifest_argument(&arguments[1..])?;
-            let client_instance_id =
-                format!("himind-agent-runtime-{}", store::paths::profile_name());
-            let mut progress = |stage: &str, percent: u8, message: &str| {
-                eprintln!("[{percent:>3}%] {stage}: {message}");
-            };
-            let status =
-                runtime::builtin::update_with_progress(options, &client_instance_id, &mut progress)
-                    .map_err(std::io::Error::other)?;
-            println!("{}", serde_json::to_string_pretty(&status)?);
-        }
-        Some("uninstall") => {
-            if arguments.len() != 1 {
-                return Err("usage: himind-agent runtime uninstall".into());
-            }
-            let mut progress = |stage: &str, percent: u8, message: &str| {
-                eprintln!("[{percent:>3}%] {stage}: {message}");
-            };
-            let status = runtime::builtin::uninstall_with_progress(&mut progress)
-                .map_err(std::io::Error::other)?;
-            println!("{}", serde_json::to_string_pretty(&status)?);
+        Some("install" | "check-update" | "update" | "uninstall") => {
+            return Err(runtime::deepseek_harness::RETIRED.into());
         }
         _ => {
             return Err(
-                "usage: himind-agent runtime <storage <status|set <absolute-local-directory>>|acp-profile <list|set|enable|disable|remove>|providers|status|install|check-update|update|uninstall> [--manifest <runtime-release.json>]".into(),
+                "usage: himind-agent runtime <storage <status|set <absolute-local-directory>>|acp-profile <list|set|enable|disable|remove>|providers|status>".into(),
             )
         }
     }
@@ -3362,16 +3218,6 @@ fn run_acp_profile_cli(arguments: &[String]) -> Result<(), Box<dyn Error>> {
         }
     }
     Ok(())
-}
-
-fn apply_runtime_manifest_argument(arguments: &[String]) -> Result<(), Box<dyn Error>> {
-    match arguments {
-        [] => Ok(()),
-        [flag, path] if flag == "--manifest" && !path.trim().is_empty() => {
-            runtime::distribution::use_local_manifest(path)
-        }
-        _ => Err("usage: himind-agent runtime <install|check-update|update> [--manifest <runtime-release.json>]".into()),
-    }
 }
 
 fn run_skill_cli(options: &Options, arguments: &[String]) -> Result<(), Box<dyn Error>> {

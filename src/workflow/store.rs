@@ -1119,7 +1119,10 @@ pub(crate) fn package_signature_identity(
     Ok(Some((metadata.key_id, metadata.algorithm)))
 }
 
-fn validate_package_integrity(root: &Path, require_signature: bool) -> Result<(), Box<dyn Error>> {
+pub(crate) fn validate_package_integrity(
+    root: &Path,
+    require_signature: bool,
+) -> Result<(), Box<dyn Error>> {
     let checksums_path = root.join("checksums.sha256");
     let signature_path = root.join("manifest.sig");
     if !checksums_path.is_file() {

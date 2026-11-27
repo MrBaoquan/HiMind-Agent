@@ -49,7 +49,7 @@ pub(crate) fn current_candidate_identity(input: &Value) -> Result<Value, Box<dyn
         return Err("candidate workspace has uncommitted changes".into());
     }
     let tree_digest = if dirty {
-        worktree_tree_digest(&repository_root)?
+        crate::worktree_identity::worktree_tree_digest(&repository_root)?
     } else {
         head_tree_digest
     };
@@ -140,54 +140,6 @@ pub(crate) fn freeze_candidate(input: &Value) -> Result<Value, Box<dyn Error>> {
             "size_bytes": metadata.len(),
         }]
     }))
-}
-
-fn worktree_tree_digest(workspace: &Path) -> Result<String, Box<dyn Error>> {
-    let unique = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|value| value.as_nanos())
-        .unwrap_or_default();
-    let index_path = std::env::temp_dir().join(format!(
-        "himind-candidate-index-{}-{unique}",
-        std::process::id(),
-    ));
-    let lock_path = PathBuf::from(format!("{}.lock", index_path.to_string_lossy()));
-    let _ = std::fs::remove_file(&index_path);
-    let _ = std::fs::remove_file(&lock_path);
-    let result = (|| -> Result<String, Box<dyn Error>> {
-        git_with_index(workspace, &index_path, &["read-tree", "HEAD"])?;
-        git_with_index(
-            workspace,
-            &index_path,
-            &crate::worktree_identity::stage_arguments(),
-        )?;
-        Ok(git_with_index(workspace, &index_path, &["write-tree"])?
-            .trim()
-            .to_string())
-    })();
-    let _ = std::fs::remove_file(index_path);
-    let _ = std::fs::remove_file(lock_path);
-    result
-}
-
-fn git_with_index(
-    workspace: &Path,
-    index_path: &Path,
-    args: &[&str],
-) -> Result<String, Box<dyn Error>> {
-    let output = crate::runtime::process::hidden_command("git")
-        .current_dir(workspace)
-        .env("GIT_INDEX_FILE", index_path)
-        .args(args)
-        .output()?;
-    if !output.status.success() {
-        return Err(format!(
-            "Git candidate index command failed: {}",
-            String::from_utf8_lossy(&output.stderr).trim()
-        )
-        .into());
-    }
-    Ok(String::from_utf8_lossy(&output.stdout).to_string())
 }
 
 pub(crate) fn read_candidate(uri: &str) -> Result<Value, Box<dyn Error>> {

@@ -295,6 +295,104 @@ fn workflow_development_artifact_root(package_id: &str) -> PathBuf {
         .join(package_id)
 }
 
+/// Verify a completed run against its retained development package when the
+/// installed package has changed. This never makes the archive executable.
+pub(crate) fn verify_historical_run(
+    interaction: &crate::agent_core_contracts::InteractionEnvelope,
+    run: &crate::agent_core_contracts::LocalRun,
+) -> Result<crate::workflow::WorkflowRunVerification, Box<dyn Error>> {
+    let store = crate::workflow::WorkflowStore::open_default_read_only()?;
+    match store.load_for_run_interaction(interaction) {
+        Ok(package) => crate::workflow::verify_run(&package, run),
+        Err(installed_error) => {
+            let reference = &interaction.business_context["workflow"];
+            let package_id = reference["id"].as_str().unwrap_or_default();
+            let version = reference["version"].as_str().unwrap_or_default();
+            let expected_digest = reference["package_digest"].as_str().unwrap_or_default();
+            if run.status != crate::agent_core_contracts::LocalRunStatus::Succeeded
+                || !crate::path_guard::is_safe_dir_name(package_id)
+                || version.is_empty()
+                || !is_sha256(expected_digest)
+            {
+                return Err(installed_error);
+            }
+            let root = workflow_development_artifact_root(package_id);
+            verify_retained_workflow(&root, package_id, version, expected_digest, run).map_err(
+                |archive_error| {
+                    format!("{installed_error}; historical workflow unavailable: {archive_error}")
+                        .into()
+                },
+            )
+        }
+    }
+}
+
+fn is_sha256(value: &str) -> bool {
+    value.len() == 64 && value.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
+fn verify_retained_workflow(
+    root: &Path,
+    package_id: &str,
+    version: &str,
+    expected_digest: &str,
+    run: &crate::agent_core_contracts::LocalRun,
+) -> Result<crate::workflow::WorkflowRunVerification, Box<dyn Error>> {
+    for entry in fs::read_dir(root)? {
+        let entry = entry?;
+        let archive = entry.path();
+        let Some(archive_sha) = archive.file_stem().and_then(|value| value.to_str()) else {
+            continue;
+        };
+        if archive.extension().and_then(|value| value.to_str()) != Some("hmwf")
+            || !is_sha256(archive_sha)
+            || !entry.file_type()?.is_file()
+        {
+            continue;
+        }
+        let bytes = entry.metadata()?.len();
+        if bytes == 0 || bytes > MAX_WORKFLOW_ARCHIVE_BYTES {
+            continue;
+        }
+        if !sha256_file(&archive)?.eq_ignore_ascii_case(archive_sha) {
+            continue;
+        }
+        let staging = crate::store::paths::agent_temp_dir().join(format!(
+            "himind-historical-workflow-{}-{}",
+            std::process::id(),
+            unique_suffix()
+        ));
+        fs::create_dir(&staging)?;
+        let result = (|| {
+            extract_archive(&archive, &staging)?;
+            let package_root = package_root(&staging)?;
+            let package = crate::workflow::load_from_directory(&package_root)?;
+            if package.id != package_id
+                || package.version != version
+                || !crate::workflow::package_digest(&package_root)?
+                    .eq_ignore_ascii_case(expected_digest)
+            {
+                return Ok(None);
+            }
+            crate::workflow::validate_package_integrity(&package_root, false)?;
+            load_local_archive_lock(&archive, &package, archive_sha)?;
+            if run
+                .artifacts
+                .iter()
+                .any(|artifact| !is_sha256(&artifact.sha256))
+            {
+                return Err("historical workflow artifact is missing a SHA-256 digest".into());
+            }
+            crate::workflow::verify_run(&package, run).map(Some)
+        })();
+        let _ = fs::remove_dir_all(staging);
+        if let Some(verification) = result? {
+            return Ok(verification);
+        }
+    }
+    Err(format!("no retained package matches {package_id}@{version} at the recorded digest").into())
+}
+
 pub(crate) fn archive_development_candidate(
     archive_path: &Path,
     package_id: &str,
@@ -740,6 +838,86 @@ mod tests {
         }
         writer.finish().unwrap();
         path
+    }
+
+    #[test]
+    fn historical_workflow_requires_exact_package_and_unchanged_file_uri_artifact() {
+        let staging = crate::store::paths::agent_temp_dir()
+            .join(format!("historical-workflow-test-{}", unique_suffix()));
+        let package_root = staging.join("package");
+        let history = staging.join("history");
+        fs::create_dir_all(&package_root).unwrap();
+        fs::create_dir(&history).unwrap();
+        let package_id = "com.himind.workflow.historical-test";
+        let manifest = serde_json::json!({
+            "schema_version": "workflow_package.v1",
+            "id": package_id,
+            "version": "0.6.1",
+            "min_agent_version": "0.3.0",
+            "name": "Historical artifact verification",
+            "description": "A retained workflow with one strict artifact.",
+            "capabilities": ["test.generate"],
+            "ui": {"mode": "standard"},
+            "steps": [{
+                "id": "generate", "title": "Generate", "capability_id": "test.generate",
+                "execution_mode": "sync"
+            }],
+            "artifacts": [{
+                "id": "report", "artifact_type": "report", "name": "Report",
+                "required": true, "validation": "strict", "max_bytes": 1024
+            }]
+        });
+        fs::write(package_root.join("workflow.json"), manifest.to_string()).unwrap();
+        write_checksums(&package_root);
+        let package_digest = crate::workflow::package_digest(&package_root).unwrap();
+        let original = staging.join("package.hmwf");
+        crate::app::local_package::archive_directory(&package_root, &original).unwrap();
+        let retained = history.join(format!("{}.hmwf", sha256_file(&original).unwrap()));
+        fs::rename(&original, &retained).unwrap();
+
+        let report = staging.join("historical report.json");
+        fs::write(&report, "{}").unwrap();
+        let uri = url::Url::from_file_path(&report).unwrap().to_string();
+        let run = serde_json::from_value(serde_json::json!({
+            "schema_version": "local_run.v1", "run_id": "run-1",
+            "interaction_id": "int-1", "source": "cron", "transport": "local",
+            "status": "succeeded", "created_at": "2026-11-19", "updated_at": "2026-11-19",
+            "artifacts": [{
+                "artifact_id": "report", "artifact_type": "report", "name": "Report",
+                "uri": uri, "sha256": sha256_file(&report).unwrap()
+            }]
+        }))
+        .unwrap();
+
+        let verification =
+            verify_retained_workflow(&history, package_id, "0.6.1", &package_digest, &run).unwrap();
+        assert_eq!(verification.package_digest, package_digest);
+        assert_eq!(
+            crate::workflow::artifact_path(&verification.artifacts[0].uri).as_deref(),
+            Some(report.as_path())
+        );
+        assert!(
+            verify_retained_workflow(&history, package_id, "0.6.2", &package_digest, &run).is_err()
+        );
+        assert!(
+            verify_retained_workflow(&history, package_id, "0.6.1", &"0".repeat(64), &run).is_err()
+        );
+
+        fs::write(&report, "[]").unwrap();
+        assert!(
+            verify_retained_workflow(&history, package_id, "0.6.1", &package_digest, &run)
+                .unwrap_err()
+                .to_string()
+                .contains("sha256 does not match")
+        );
+        fs::rename(retained, history.join(format!("{}.hmwf", "0".repeat(64)))).unwrap();
+        assert!(
+            verify_retained_workflow(&history, package_id, "0.6.1", &package_digest, &run)
+                .unwrap_err()
+                .to_string()
+                .contains("no retained package matches")
+        );
+        let _ = fs::remove_dir_all(staging);
     }
 
     #[test]

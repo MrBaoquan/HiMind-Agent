@@ -9,6 +9,12 @@ use std::process::Command;
 
 const RESOURCE_PATH_HASH_LEN: usize = 24;
 
+#[derive(Clone, Copy)]
+enum ResourceOpen {
+    Prepare,
+    Existing,
+}
+
 #[derive(Debug)]
 pub(crate) struct CheckRuntimeResources {
     root: PathBuf,
@@ -20,7 +26,64 @@ pub(crate) struct CheckRuntimeResources {
     _directory_guards: Vec<fs::File>,
 }
 
+/// A host-derived attempt directory. It is never reconstructed from input JSON.
+pub(crate) struct NativeAttemptDirectory {
+    path: PathBuf,
+    _guards: Vec<fs::File>,
+}
+
+impl NativeAttemptDirectory {
+    pub(crate) fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
 impl CheckRuntimeResources {
+    pub(crate) fn require_identity(
+        &self,
+        workspace: &Path,
+        mission_id: &str,
+        task_id: &str,
+    ) -> Result<(), Box<dyn Error>> {
+        if self.mission_id != mission_id || self.task_id != task_id {
+            return Err("native attempt resources belong to a different Mission task".into());
+        }
+        self.validate_for_workspace(workspace)
+    }
+
+    /// The caller observes the durable attempt before selecting first/recovery.
+    /// First creation is exclusive. An existing unreserved slot is not ours to
+    /// overwrite or silently retry after a preparation crash.
+    pub(crate) fn native_attempt_directory(
+        &self,
+        run_id: &str,
+        step_id: &str,
+        attempt: u32,
+        recovery: bool,
+    ) -> Result<NativeAttemptDirectory, Box<dyn Error>> {
+        if run_id.trim().is_empty() || step_id.trim().is_empty() || attempt == 0 {
+            return Err("native attempt identity is invalid".into());
+        }
+        self.validate_for_workspace(&self.workspace)?;
+        let selector = format!(
+            "{:x}",
+            Sha256::digest(serde_json::to_vec(&(run_id, step_id, attempt))?)
+        );
+        let parent = self.root.join("native-proposals-v1");
+        let mut guards = checked_directory_chain(&parent, !recovery)?;
+        let path = parent.join(selector);
+        if !recovery {
+            // create_dir, not create_dir_all: ownership cannot be inferred from
+            // a directory another dispatcher or earlier process left behind.
+            fs::create_dir(&path).map_err(|_| "CODEX_PROPOSAL_ATTEMPT_SLOT_NOT_FRESH")?;
+        }
+        guards.extend(checked_directory_chain(&path, false)?);
+        Ok(NativeAttemptDirectory {
+            path,
+            _guards: guards,
+        })
+    }
+
     pub(crate) fn prepare(
         workspace: &Path,
         mission_id: &str,
@@ -46,16 +109,51 @@ impl CheckRuntimeResources {
     ) -> Result<Self, Box<dyn Error>> {
         let workspace = canonical_directory(workspace)?;
         let home = crate::store::paths::agent_home();
-        let key = format!(
-            "{:x}",
-            Sha256::digest(workspace.to_string_lossy().as_bytes())
-        );
         Self::prepare_in(
             &workspace,
             mission_id,
             task_id,
-            &home.join("cache/mission-isolated-checks").join(&key[..16]),
+            &isolated_cache_base(&home, &workspace),
             None,
+        )
+    }
+
+    /// Reopen only an existing host allocation. Neither a saved input root nor
+    /// current storage policy can create or adopt resource authority on recovery.
+    pub(crate) fn open_existing(
+        workspace: &Path,
+        mission_id: &str,
+        task_id: &str,
+    ) -> Result<Self, Box<dyn Error>> {
+        let home = crate::store::paths::agent_home();
+        Self::open_in(
+            workspace,
+            mission_id,
+            task_id,
+            &home.join("cache/mission-checks"),
+            Some(&home.join("mission-runtime-storage.json")),
+            ResourceOpen::Existing,
+        )
+    }
+
+    /// The isolated layout is selected by the host, never by input JSON or by
+    /// trying another allocation after an identity/record validation failure.
+    pub(crate) fn open_existing_isolated(
+        workspace: &Path,
+        mission_id: &str,
+        task_id: &str,
+    ) -> Result<Self, Box<dyn Error>> {
+        let workspace = ordinary_absolute(&std::path::absolute(workspace)?)?;
+        let _workspace_guards = checked_directory_chain(&workspace, false)?;
+        let workspace = canonical_directory(&workspace)?;
+        let home = crate::store::paths::agent_home();
+        Self::open_in(
+            &workspace,
+            mission_id,
+            task_id,
+            &isolated_cache_base(&home, &workspace),
+            None,
+            ResourceOpen::Existing,
         )
     }
 
@@ -66,6 +164,25 @@ impl CheckRuntimeResources {
         base: &Path,
         policy_path: Option<&Path>,
     ) -> Result<Self, Box<dyn Error>> {
+        Self::open_in(
+            workspace,
+            mission_id,
+            task_id,
+            base,
+            policy_path,
+            ResourceOpen::Prepare,
+        )
+    }
+
+    fn open_in(
+        workspace: &Path,
+        mission_id: &str,
+        task_id: &str,
+        base: &Path,
+        policy_path: Option<&Path>,
+        mode: ResourceOpen,
+    ) -> Result<Self, Box<dyn Error>> {
+        let create = matches!(mode, ResourceOpen::Prepare);
         if mission_id.trim().is_empty() || task_id.trim().is_empty() {
             return Err("check runtime resources require mission and task IDs".into());
         }
@@ -87,7 +204,7 @@ impl CheckRuntimeResources {
         ensure_separate(&legacy_legacy_root, &workspace)?;
         let allocations = base.join(".allocations-v1");
         ensure_separate(&allocations, &workspace)?;
-        let _lock = storage_lock(&allocations)?;
+        let _lock = storage_lock_in(&allocations, create)?;
         // Read even for a pinned task: invalid host control state fails closed.
         let preferred = match policy_path {
             Some(path) => read_policy(path, &mut guards)?,
@@ -114,8 +231,14 @@ impl CheckRuntimeResources {
             (None, None) => (short_record_path, None),
             (Some(_), Some(_)) => unreachable!(),
         };
-        let other_roots =
-            registered_task_roots(&base, &allocations, &mission_hash, &task_hash, &mut guards)?;
+        let other_roots = registered_task_roots(
+            &base,
+            &allocations,
+            &mission_hash,
+            &task_hash,
+            &mut guards,
+            !create,
+        )?;
         let (root, allocation) = if let Some((record, file)) = existing {
             if record.version != 1
                 || record.mission_hash != mission_hash
@@ -139,6 +262,9 @@ impl CheckRuntimeResources {
             guards.push(file); // Keep the authoritative pin open for this resource's lifetime.
             (root, None)
         } else {
+            if !create {
+                return Err("existing runtime allocation record is required".into());
+            }
             // An existing legacy root always wins, even after policy changes.
             let legacy_exists = directory_exists(&legacy_legacy_root)?;
             let short_exists = directory_exists(&short_legacy_root)?;
@@ -199,11 +325,11 @@ impl CheckRuntimeResources {
         for other in &other_roots {
             ensure_separate(&root, other)?;
         }
-        guards.extend(checked_directory_chain(&root, true)?);
+        guards.extend(checked_directory_chain(&root, create)?);
         let root = canonical_directory(&root)?;
         ensure_separate(&root, &workspace)?;
         for name in ["tmp", "npm-cache"] {
-            guards.extend(checked_directory_chain(&root.join(name), true)?);
+            guards.extend(checked_directory_chain(&root.join(name), create)?);
         }
         validate_output_tree(&root)?;
         if let Some(record) = allocation {
@@ -235,6 +361,23 @@ impl CheckRuntimeResources {
         base: &Path,
     ) -> Result<Self, Box<dyn Error>> {
         Self::prepare_in(workspace, mission_id, task_id, base, None)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn open_existing_at(
+        workspace: &Path,
+        mission_id: &str,
+        task_id: &str,
+        base: &Path,
+    ) -> Result<Self, Box<dyn Error>> {
+        Self::open_in(
+            workspace,
+            mission_id,
+            task_id,
+            base,
+            None,
+            ResourceOpen::Existing,
+        )
     }
 
     pub(crate) fn input(&self) -> Value {
@@ -294,6 +437,51 @@ impl CheckRuntimeResources {
         }
         validate_output_tree(&self.root)
     }
+}
+
+fn isolated_cache_base(home: &Path, workspace: &Path) -> PathBuf {
+    let key = format!(
+        "{:x}",
+        Sha256::digest(workspace.to_string_lossy().as_bytes())
+    );
+    home.join("cache/mission-isolated-checks").join(&key[..16])
+}
+
+#[cfg(test)]
+#[test]
+fn native_attempt_slots_are_stable_exclusive_and_never_created_by_recovery() {
+    let fixture = test_support::Fixture::new();
+    let resources = fixture.prepare();
+    assert!(resources
+        .require_identity(&fixture.workspace, "wrong", "task")
+        .is_err());
+    assert!(resources
+        .native_attempt_directory("run", "step", 1, true)
+        .is_err());
+    let first = resources
+        .native_attempt_directory("run", "step", 1, false)
+        .unwrap();
+    let path = first.path().to_owned();
+    assert!(resources
+        .native_attempt_directory("run", "step", 1, false)
+        .is_err());
+    let recovered = resources
+        .native_attempt_directory("run", "step", 1, true)
+        .unwrap();
+    assert_eq!(recovered.path(), path);
+    assert!(resources
+        .native_attempt_directory("run", "other", 1, true)
+        .is_err());
+    let other = resources
+        .native_attempt_directory("run", "step", 2, false)
+        .unwrap();
+    assert_ne!(other.path(), path);
+    assert!(resources
+        .native_attempt_directory("", "step", 1, false)
+        .is_err());
+    assert!(resources
+        .native_attempt_directory("run", "step", 0, false)
+        .is_err());
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -356,7 +544,7 @@ fn configure_storage_in(home: &Path, base: &Path) -> Result<Value, Box<dyn Error
     let allocations = default_base.join(".allocations-v1");
     reject_control_base(&base, &allocations)?;
     let _lock = storage_lock(&allocations)?;
-    for root in registered_task_roots(&default_base, &allocations, "", "", &mut guards)? {
+    for root in registered_task_roots(&default_base, &allocations, "", "", &mut guards, false)? {
         if base.starts_with(&root) {
             return Err("runtime storage base is inside an existing task resource".into());
         }
@@ -418,12 +606,15 @@ fn registered_task_roots(
     mission: &str,
     task: &str,
     guards: &mut Vec<fs::File>,
+    require_unique: bool,
 ) -> Result<Vec<PathBuf>, Box<dyn Error>> {
     let is_hash = |name: &str| {
         matches!(name.len(), RESOURCE_PATH_HASH_LEN | 64)
             && name.bytes().all(|b| b.is_ascii_hexdigit())
     };
     let mut roots = std::collections::BTreeSet::new();
+    let mut identities = std::collections::BTreeSet::new();
+    let mut registered_roots = Vec::<PathBuf>::new();
     let mut count = 0usize;
     for folder in fs::read_dir(allocations)? {
         let folder = folder?;
@@ -465,13 +656,16 @@ fn registered_task_roots(
                 // diagnosis, but reject redirected/multiple-link control files.
                 let file = control_options(false)?.open(entry.path())?;
                 verify_control_file(&file)?;
+                if require_unique {
+                    guards.push(file);
+                }
                 continue;
             }
             let task_hash = file_name
                 .strip_suffix(".json")
                 .filter(|value| is_hash(value))
                 .ok_or("unexpected host allocation record")?;
-            let (record, _file) = read_control_json::<StorageAllocation>(&entry.path(), guards)?
+            let (record, file) = read_control_json::<StorageAllocation>(&entry.path(), guards)?
                 .ok_or("runtime allocation disappeared")?;
             if record.version != 1
                 || !record.mission_hash.starts_with(&name)
@@ -482,6 +676,11 @@ fn registered_task_roots(
                 || task_hash.len() == 64 && record.task_hash != task_hash
             {
                 return Err("runtime allocation registry identity mismatch".into());
+            }
+            if require_unique
+                && !identities.insert((record.mission_hash.clone(), record.task_hash.clone()))
+            {
+                return Err("duplicate runtime allocation registry identity".into());
             }
             let base = resolve_future_directory(&ordinary_absolute(&record.base)?, guards)?;
             let root = resolve_future_directory(&ordinary_absolute(&record.root)?, guards)?;
@@ -494,6 +693,13 @@ fn registered_task_roots(
                 || root != short_root && root != legacy_root
             {
                 return Err("runtime allocation registry path mismatch".into());
+            }
+            if require_unique {
+                for registered in &registered_roots {
+                    ensure_separate(&root, registered)?;
+                }
+                registered_roots.push(root.clone());
+                guards.push(file);
             }
             if record.mission_hash != mission || record.task_hash != task {
                 roots.insert(root);
@@ -641,22 +847,29 @@ struct StorageLock {
 }
 
 fn storage_lock(allocations: &Path) -> Result<StorageLock, Box<dyn Error>> {
-    let guards = checked_directory_chain(allocations, true)?;
+    storage_lock_in(allocations, true)
+}
+
+fn storage_lock_in(allocations: &Path, create: bool) -> Result<StorageLock, Box<dyn Error>> {
+    let guards = checked_directory_chain(allocations, create)?;
     let path = allocations.join(".storage.lock");
     for _ in 0..200 {
         let attempt = (|| -> std::io::Result<fs::File> {
-            let file = control_options(true)
-                .map_err(|e| std::io::Error::other(e.to_string()))?
-                .create(true)
-                .open(&path)?;
+            let mut options =
+                control_options(create).map_err(|e| std::io::Error::other(e.to_string()))?;
+            if create {
+                options.create(true);
+            }
+            let file = options.open(&path)?;
             #[cfg(unix)]
             {
                 use std::os::fd::AsRawFd;
                 unsafe extern "C" {
                     fn flock(fd: i32, operation: i32) -> i32;
                 }
-                if unsafe { flock(file.as_raw_fd(), 2 | 4) } != 0 {
-                    // LOCK_EX | LOCK_NB
+                let operation = if create { 2 } else { 1 }; // LOCK_EX / LOCK_SH
+                if unsafe { flock(file.as_raw_fd(), operation | 4) } != 0 {
+                    // LOCK_NB
                     return Err(std::io::Error::last_os_error());
                 }
             }
@@ -838,7 +1051,7 @@ fn ordinary_absolute(path: &Path) -> Result<PathBuf, Box<dyn Error>> {
     for component in path.components() {
         match component {
             Component::ParentDir => {
-                return Err("check resource path contains parent traversal".into())
+                return Err("check resource path contains parent traversal".into());
             }
             Component::CurDir => {}
             #[cfg(windows)]
@@ -1105,6 +1318,413 @@ mod storage_tests;
 mod tests {
     use super::test_support::*;
     use super::*;
+
+    fn allocation_paths(fixture: &Fixture, task: &str) -> (PathBuf, PathBuf, PathBuf) {
+        let mission_hash = format!("{:x}", Sha256::digest(b"mission"));
+        let task_hash = format!("{:x}", Sha256::digest(task.as_bytes()));
+        let allocations = fixture.cache.join(".allocations-v1");
+        (
+            fixture
+                .cache
+                .join(&mission_hash[..RESOURCE_PATH_HASH_LEN])
+                .join(&task_hash[..RESOURCE_PATH_HASH_LEN]),
+            allocations
+                .join(&mission_hash[..RESOURCE_PATH_HASH_LEN])
+                .join(format!("{}.json", &task_hash[..RESOURCE_PATH_HASH_LEN])),
+            allocations
+                .join(mission_hash)
+                .join(format!("{task_hash}.json")),
+        )
+    }
+
+    fn tree_snapshot(root: &Path) -> std::collections::BTreeMap<PathBuf, Option<Vec<u8>>> {
+        let mut snapshot = std::collections::BTreeMap::new();
+        let mut pending = vec![root.to_owned()];
+        while let Some(path) = pending.pop() {
+            let metadata = fs::symlink_metadata(&path).unwrap();
+            // Snapshots intentionally never traverse redirected test entries.
+            verify_kind(&metadata).unwrap();
+            let bytes = if metadata.is_dir() {
+                for entry in fs::read_dir(&path).unwrap() {
+                    pending.push(entry.unwrap().path());
+                }
+                None
+            } else {
+                Some(fs::read(&path).unwrap())
+            };
+            snapshot.insert(path.strip_prefix(root).unwrap().to_owned(), bytes);
+        }
+        snapshot
+    }
+
+    #[test]
+    fn existing_runtime_resources_reopen_read_only_with_original_attempt_and_identity() {
+        let fixture = Fixture::new();
+        let first = fixture.prepare();
+        let root = first.root.clone();
+        let input = first.input();
+        fs::write(root.join("evidence.json"), "original evidence").unwrap();
+        let slot = first
+            .native_attempt_directory("run", "step", 1, false)
+            .unwrap();
+        let slot_path = slot.path().to_owned();
+        drop((slot, first));
+        let before = tree_snapshot(&fixture.root);
+
+        let reopened = CheckRuntimeResources::open_existing_at(
+            &fixture.workspace,
+            "mission",
+            "task",
+            &fixture.cache,
+        )
+        .unwrap();
+        assert_eq!(reopened.root, root);
+        assert_eq!(reopened.input(), input);
+        reopened
+            .require_identity(&fixture.workspace, "mission", "task")
+            .unwrap();
+        assert!(reopened
+            .require_identity(&fixture.workspace, "other-mission", "task")
+            .is_err());
+        let recovered = reopened
+            .native_attempt_directory("run", "step", 1, true)
+            .unwrap();
+        assert_eq!(recovered.path(), slot_path);
+        let mut child = Command::new("node");
+        reopened.apply(&mut child).unwrap();
+        drop((recovered, reopened));
+        assert_eq!(tree_snapshot(&fixture.root), before);
+        let prepared_again = fixture.prepare();
+        assert_eq!(prepared_again.root, root);
+        assert_eq!(prepared_again.input(), input);
+    }
+
+    #[test]
+    fn existing_runtime_resources_keep_pinned_policy_and_isolated_layouts_separate() {
+        let fixture = Fixture::new();
+        let home = fixture.root.join("home");
+        let base = home.join("cache/mission-checks");
+        let policy = home.join("mission-runtime-storage.json");
+        let alternate = fixture.root.join("alternate");
+        configure_storage_in(&home, &alternate).unwrap();
+        let prepared = CheckRuntimeResources::prepare_in(
+            &fixture.workspace,
+            "mission",
+            "task",
+            &base,
+            Some(&policy),
+        )
+        .unwrap();
+        let root = prepared.root.clone();
+        assert!(root.starts_with(&alternate));
+        drop(prepared);
+        configure_storage_in(&home, &fixture.root.join("next-alternate")).unwrap();
+        let isolated_base = isolated_cache_base(&home, &fixture.workspace);
+        let before = tree_snapshot(&fixture.root);
+        assert!(CheckRuntimeResources::open_existing_at(
+            &fixture.workspace,
+            "mission",
+            "task",
+            &isolated_base,
+        )
+        .is_err());
+        let reopened = CheckRuntimeResources::open_in(
+            &fixture.workspace,
+            "mission",
+            "task",
+            &base,
+            Some(&policy),
+            ResourceOpen::Existing,
+        )
+        .unwrap();
+        assert_eq!(reopened.root, root);
+        drop(reopened);
+        assert_eq!(tree_snapshot(&fixture.root), before);
+
+        let isolated = CheckRuntimeResources::prepare_in(
+            &fixture.workspace,
+            "mission",
+            "task",
+            &isolated_base,
+            None,
+        )
+        .unwrap();
+        let isolated_root = isolated.root.clone();
+        assert_ne!(isolated_root, root);
+        drop(isolated);
+        let before = tree_snapshot(&fixture.root);
+        let reopened = CheckRuntimeResources::open_existing_at(
+            &fixture.workspace,
+            "mission",
+            "task",
+            &isolated_base,
+        )
+        .unwrap();
+        assert_eq!(reopened.root, isolated_root);
+        drop(reopened);
+        assert_eq!(tree_snapshot(&fixture.root), before);
+    }
+
+    #[test]
+    fn existing_runtime_resources_missing_parts_never_create_or_repair_files() {
+        for missing in ["base", "lock", "record", "root", "tmp", "npm-cache"] {
+            let fixture = Fixture::new();
+            if missing != "base" {
+                let resources = fixture.prepare();
+                let root = resources.root.clone();
+                drop(resources);
+                let (_, record, _) = allocation_paths(&fixture, "task");
+                match missing {
+                    "lock" => fs::remove_file(fixture.cache.join(".allocations-v1/.storage.lock"))
+                        .unwrap(),
+                    "record" => fs::remove_file(record).unwrap(),
+                    "root" => fs::remove_dir_all(root).unwrap(),
+                    name => fs::remove_dir(root.join(name)).unwrap(),
+                }
+            }
+            let before = tree_snapshot(&fixture.root);
+            assert!(
+                CheckRuntimeResources::open_existing_at(
+                    &fixture.workspace,
+                    "mission",
+                    "task",
+                    &fixture.cache,
+                )
+                .is_err(),
+                "missing {missing}"
+            );
+            assert_eq!(tree_snapshot(&fixture.root), before, "missing {missing}");
+        }
+    }
+
+    #[test]
+    fn existing_runtime_resources_reject_unregistered_legacy_instead_of_adopting_it() {
+        let fixture = Fixture::new();
+        let mission_hash = format!("{:x}", Sha256::digest(b"mission"));
+        let task_hash = format!("{:x}", Sha256::digest(b"task"));
+        let legacy = fixture.cache.join(mission_hash).join(task_hash);
+        fs::create_dir_all(legacy.join("tmp")).unwrap();
+        fs::create_dir(legacy.join("npm-cache")).unwrap();
+        fs::write(legacy.join("retained.txt"), "unregistered evidence").unwrap();
+        drop(storage_lock(&fixture.cache.join(".allocations-v1")).unwrap());
+        let before = tree_snapshot(&fixture.root);
+        assert!(CheckRuntimeResources::open_existing_at(
+            &fixture.workspace,
+            "mission",
+            "task",
+            &fixture.cache,
+        )
+        .is_err());
+        assert_eq!(tree_snapshot(&fixture.root), before);
+
+        // Only ordinary preparation retains its existing legacy-adoption rule.
+        let prepared = fixture.prepare();
+        assert_eq!(prepared.root, legacy);
+        drop(prepared);
+        let before = tree_snapshot(&fixture.root);
+        let reopened = CheckRuntimeResources::open_existing_at(
+            &fixture.workspace,
+            "mission",
+            "task",
+            &fixture.cache,
+        )
+        .unwrap();
+        assert_eq!(reopened.root, legacy);
+        drop(reopened);
+        assert_eq!(tree_snapshot(&fixture.root), before);
+    }
+
+    #[test]
+    fn existing_runtime_resources_reject_record_identity_and_path_changes_without_writes() {
+        let fixture = Fixture::new();
+        drop(fixture.prepare());
+        let (_, record, _) = allocation_paths(&fixture, "task");
+        let original = fs::read(&record).unwrap();
+        let other = fixture.root.join("other-workspace");
+        fs::create_dir(&other).unwrap();
+        let changes = [
+            ("version", json!(2)),
+            (
+                "mission_hash",
+                json!(format!("{:x}", Sha256::digest(b"other"))),
+            ),
+            (
+                "task_hash",
+                json!(format!("{:x}", Sha256::digest(b"other"))),
+            ),
+            ("workspace", json!(other)),
+            ("base", json!(fixture.root)),
+            ("root", json!(fixture.root)),
+        ];
+        for (field, value) in changes {
+            let mut changed: Value = serde_json::from_slice(&original).unwrap();
+            changed[field] = value;
+            fs::write(&record, serde_json::to_vec(&changed).unwrap()).unwrap();
+            let before = tree_snapshot(&fixture.root);
+            assert!(
+                CheckRuntimeResources::open_existing_at(
+                    &fixture.workspace,
+                    "mission",
+                    "task",
+                    &fixture.cache,
+                )
+                .is_err(),
+                "changed {field}"
+            );
+            assert_eq!(tree_snapshot(&fixture.root), before, "changed {field}");
+            fs::write(&record, &original).unwrap();
+        }
+        for (workspace, mission, task) in [
+            (&other, "mission", "task"),
+            (&fixture.workspace, "wrong-mission", "task"),
+            (&fixture.workspace, "mission", "wrong-task"),
+        ] {
+            let before = tree_snapshot(&fixture.root);
+            assert!(CheckRuntimeResources::open_existing_at(
+                workspace,
+                mission,
+                task,
+                &fixture.cache,
+            )
+            .is_err());
+            assert_eq!(tree_snapshot(&fixture.root), before);
+        }
+        drop(fixture.prepare());
+    }
+
+    #[test]
+    fn existing_runtime_resources_reject_duplicate_and_conflicting_registry_records() {
+        let fixture = Fixture::new();
+        drop(fixture.prepare());
+        let (_, record, legacy_record) = allocation_paths(&fixture, "task");
+        fs::create_dir_all(legacy_record.parent().unwrap()).unwrap();
+        fs::write(&legacy_record, fs::read(&record).unwrap()).unwrap();
+        let before = tree_snapshot(&fixture.root);
+        assert!(CheckRuntimeResources::open_existing_at(
+            &fixture.workspace,
+            "mission",
+            "task",
+            &fixture.cache,
+        )
+        .is_err());
+        assert_eq!(tree_snapshot(&fixture.root), before);
+        fs::remove_file(legacy_record).unwrap();
+
+        drop(
+            CheckRuntimeResources::prepare_at(
+                &fixture.workspace,
+                "mission",
+                "other-task",
+                &fixture.cache,
+            )
+            .unwrap(),
+        );
+        let (_, other_record, other_legacy_record) = allocation_paths(&fixture, "other-task");
+        fs::write(&other_legacy_record, fs::read(&other_record).unwrap()).unwrap();
+        let before = tree_snapshot(&fixture.root);
+        assert!(CheckRuntimeResources::open_existing_at(
+            &fixture.workspace,
+            "mission",
+            "task",
+            &fixture.cache,
+        )
+        .is_err());
+        assert_eq!(tree_snapshot(&fixture.root), before);
+        fs::remove_file(other_legacy_record).unwrap();
+
+        let (root, _, _) = allocation_paths(&fixture, "task");
+        let mut conflicting: StorageAllocation =
+            serde_json::from_slice(&fs::read(&other_record).unwrap()).unwrap();
+        conflicting.base = root;
+        conflicting.root = conflicting
+            .base
+            .join(&conflicting.mission_hash[..RESOURCE_PATH_HASH_LEN])
+            .join(&conflicting.task_hash[..RESOURCE_PATH_HASH_LEN]);
+        fs::write(&other_record, control_bytes(&conflicting).unwrap()).unwrap();
+        let before = tree_snapshot(&fixture.root);
+        assert!(CheckRuntimeResources::open_existing_at(
+            &fixture.workspace,
+            "mission",
+            "task",
+            &fixture.cache,
+        )
+        .is_err());
+        assert_eq!(tree_snapshot(&fixture.root), before);
+    }
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn existing_runtime_resources_reject_redirected_directories_and_multilink_controls() {
+        let fixture = Fixture::new();
+        let prepared = fixture.prepare();
+        let root = prepared.root.clone();
+        drop(prepared);
+        let (_, record, _) = allocation_paths(&fixture, "task");
+        let alias = fixture.root.join("allocation-alias.json");
+        fs::hard_link(&record, &alias).unwrap();
+        let before = tree_snapshot(&fixture.root);
+        assert!(CheckRuntimeResources::open_existing_at(
+            &fixture.workspace,
+            "mission",
+            "task",
+            &fixture.cache,
+        )
+        .is_err());
+        assert_eq!(tree_snapshot(&fixture.root), before);
+        fs::remove_file(alias).unwrap();
+
+        let outside = fixture.root.join("redirect-target");
+        fs::create_dir(&outside).unwrap();
+        fs::write(outside.join("untouched.txt"), "outside").unwrap();
+        for redirect in [
+            fixture.cache.clone(),
+            record.parent().unwrap().to_owned(),
+            root.clone(),
+            root.join("tmp"),
+            root.join("npm-cache"),
+        ] {
+            let parked = redirect.with_extension("parked");
+            fs::rename(&redirect, &parked).unwrap();
+            redirect_directory(&outside, &redirect);
+            let before = tree_snapshot(&outside);
+            assert!(
+                CheckRuntimeResources::open_existing_at(
+                    &fixture.workspace,
+                    "mission",
+                    "task",
+                    &fixture.cache,
+                )
+                .is_err(),
+                "redirected {}",
+                redirect.display()
+            );
+            assert_eq!(tree_snapshot(&outside), before);
+            remove_redirect(&redirect);
+            fs::rename(parked, redirect).unwrap();
+        }
+        drop(fixture.prepare());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn existing_runtime_resources_hold_directory_and_allocation_pins_until_drop() {
+        let fixture = Fixture::new();
+        drop(fixture.prepare());
+        let (root, record, _) = allocation_paths(&fixture, "task");
+        let before = tree_snapshot(&fixture.root);
+        let reopened = CheckRuntimeResources::open_existing_at(
+            &fixture.workspace,
+            "mission",
+            "task",
+            &fixture.cache,
+        )
+        .unwrap();
+        assert!(fs::rename(&root, root.with_extension("moved")).is_err());
+        assert!(fs::write(&record, "changed record").is_err());
+        assert!(fs::remove_file(&record).is_err());
+        drop(reopened);
+        assert_eq!(tree_snapshot(&fixture.root), before);
+    }
 
     #[test]
     fn task_roots_are_stable_hashed_isolated_and_retain_evidence() {

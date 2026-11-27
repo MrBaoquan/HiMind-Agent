@@ -20,7 +20,10 @@ const SCAN_LIMIT: usize = 100;
 /// Mission. Assignment, confirmation and terminal states are deliberately
 /// excluded: a supervisor is not a consent bypass.
 pub(crate) fn is_dispatchable(mission: &MissionView) -> bool {
-    if mission.status != MissionStatus::Active || mission.confirmation.is_none() {
+    if mission.status != MissionStatus::Active
+        || mission.confirmation.is_none()
+        || crate::mission::is_retired_scheduled_execution(mission)
+    {
         return false;
     }
     mission.tasks.iter().any(|task| {
@@ -45,6 +48,21 @@ pub(crate) fn dispatchable_ids(missions: &[MissionView]) -> Vec<String> {
 /// fingerprint prevents a deterministic generation failure from being retried
 /// on every supervisor tick; a later task run changes the fingerprint.
 fn failed_follow_up_fingerprint(mission: &MissionView) -> Option<String> {
+    if crate::mission::is_human_scheduled(mission) {
+        return None;
+    }
+    if mission
+        .handoff
+        .as_ref()
+        .is_some_and(|handoff| handoff.source_client == "scheduler-candidate")
+        || mission.confirmation.as_ref().is_some_and(|confirmation| {
+            confirmation
+                .confirmed_by
+                .starts_with("schedule-authorization:")
+        })
+    {
+        return None;
+    }
     if mission.status != MissionStatus::Active || mission.confirmation.is_none() {
         return None;
     }
@@ -310,6 +328,7 @@ mod tests {
             acceptance_criteria: vec!["ok".to_string()],
             required_checks: vec!["node --test".to_string()],
             execution: ExecutionBinding {
+                runtime_instance_id: None,
                 expert: None,
                 executor: "himind.builtin".to_string(),
                 model: String::new(),
@@ -326,6 +345,7 @@ mod tests {
             objective: String::new(),
             status,
             workspace: MissionWorkspace {
+                execution_mode: String::new(),
                 permission_mode: String::new(),
                 adjustment_mode: Default::default(),
                 root: "F:/repo".to_string(),
@@ -367,6 +387,7 @@ mod tests {
                 spec,
                 status: task_status,
                 attempt_run_id: String::new(),
+                attempt_resolution: None,
                 verification_run_id: String::new(),
                 verification_passed: None,
                 evidence_refs: vec![],
@@ -382,6 +403,7 @@ mod tests {
                 title: title.to_string(),
                 objective: String::new(),
                 workspace: MissionWorkspace {
+                    execution_mode: String::new(),
                     permission_mode: String::new(),
                     adjustment_mode: Default::default(),
                     root: "F:/repo".to_string(),
@@ -478,6 +500,7 @@ mod tests {
                 title: "needs repair".to_string(),
                 objective: String::new(),
                 workspace: MissionWorkspace {
+                    execution_mode: String::new(),
                     permission_mode: String::new(),
                     adjustment_mode: Default::default(),
                     root: "F:/repo".to_string(),
@@ -639,6 +662,26 @@ mod tests {
     }
 
     #[test]
+    fn human_scheduled_failures_never_generate_automatic_follow_up_after_resume_or_budget() {
+        let mut value = mission(
+            "human-scheduled",
+            MissionStatus::Active,
+            TaskStatus::Failed,
+            true,
+        );
+        value.budget.as_mut().unwrap().max_repair_attempts = 1;
+        assert!(failed_follow_up_fingerprint(&value).is_some());
+        value.handoff=Some(serde_json::from_value(serde_json::json!({
+            "idempotency_key":"occurrence-fixture","source_client":"scheduler","source_reference":"occurrence-fixture",
+            "source_message_refs":[],"context_summary":"","request_sha256":"a".repeat(64),"received_at":"2026-11-21T00:00:00Z"
+        })).unwrap());
+        assert!(failed_follow_up_fingerprint(&value).is_none());
+        assert!(!needs_host_follow_up(&value, &[]));
+        value.budget.as_mut().unwrap().max_repair_attempts = 2;
+        assert!(!needs_host_follow_up(&value, &[]));
+    }
+
+    #[test]
     fn host_follow_up_is_bounded_and_not_retried_after_failure() {
         let root = std::env::temp_dir().join(format!(
             "himind-supervisor-follow-up-{}-{}",
@@ -721,6 +764,7 @@ mod tests {
                     title: "admitted verification boundary".into(),
                     objective: String::new(),
                     workspace: MissionWorkspace {
+                        execution_mode: String::new(),
                         permission_mode: String::new(),
                         adjustment_mode: Default::default(),
                         root: root.to_string_lossy().into(),
@@ -1166,6 +1210,7 @@ mod tests {
                     title: case.into(),
                     objective: String::new(),
                     workspace: MissionWorkspace {
+                        execution_mode: String::new(),
                         permission_mode: String::new(),
                         adjustment_mode: Default::default(),
                         root: root.to_string_lossy().into(),

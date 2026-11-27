@@ -20,8 +20,8 @@ assert.ok(
   '钉钉应排在最前',
 );
 
-// 2. 两类事件都要能勾选。
-for (const event of ['approval.requested', 'run.failed']) {
+// 2. 三类事件都能单独勾选。
+for (const event of ['approval.requested', 'run.failed', 'scheduled_mission.terminal']) {
   assert.ok(source.includes(`value: '${event}'`), `缺少事件类型：${event}`);
 }
 

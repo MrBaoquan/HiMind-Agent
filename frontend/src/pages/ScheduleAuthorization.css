@@ -1,0 +1,22 @@
+.schedule-authorization { display: grid; gap: 14px; min-width: 0; }
+.schedule-authorization-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 16px; }
+.schedule-authorization p { margin: 6px 0 0; color: var(--text-secondary); line-height: 1.6; }
+.schedule-authorization-status { flex: none; padding: 5px 10px; border: 1px solid var(--border); border-radius: 999px; font-size: 12px; }
+.schedule-authorization-facts { display: flex; flex-wrap: wrap; gap: 14px 28px; }
+.schedule-authorization-facts > div { display: grid; gap: 5px; min-width: 100px; }
+.schedule-authorization-facts span, .schedule-authorization-form small { color: var(--text-secondary); font-size: 12px; }
+.schedule-authorization-facts strong, .schedule-authorization dd { overflow-wrap: anywhere; font-size: 13px; }
+.schedule-authorization details { min-width: 0; }
+.schedule-authorization summary { cursor: pointer; padding: 7px 0; }
+.schedule-authorization details pre { max-height: 280px; overflow: auto; padding: 14px; font-size: 12px; border: 1px solid var(--border); border-radius: 10px; }
+.schedule-authorization dt { color: var(--text-secondary); margin-top: 12px; font-size: 12px; }
+.schedule-authorization dd { margin: 5px 0; }
+.schedule-authorization-actions { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; }
+.schedule-authorization-form { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px; padding-top: 6px; }
+.schedule-authorization-form label { display: grid; align-content: start; gap: 7px; min-width: 0; }
+.schedule-authorization-form label > span { font-size: 13px; font-weight: 600; }
+.schedule-authorization-form input, .schedule-authorization-form select, .schedule-authorization-form textarea { box-sizing: border-box; width: 100%; min-width: 0; min-height: 36px; }
+.schedule-authorization-form textarea { resize: vertical; line-height: 1.5; }
+.schedule-authorization-wide { grid-column: 1 / -1; }
+.schedule-authorization .schedule-authorization-contract { font-size: 12px; }
+@media (max-width: 800px) { .schedule-authorization-form { grid-template-columns: minmax(0, 1fr); } }

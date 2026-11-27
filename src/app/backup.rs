@@ -85,6 +85,7 @@ const EXCLUDED_DIRS: &[(&str, &str)] = &[
     ("skill-runs", "技能运行记录"),
     ("versions", "可重新下载的版本目录"),
     ("runtimes", "可重新下载的运行时"),
+    ("runtime", "绑定本机进程的临时控制引用"),
     ("staging", "更新暂存目录"),
     ("previous", "上一版本程序文件"),
     ("resources", "随安装包分发的资源"),

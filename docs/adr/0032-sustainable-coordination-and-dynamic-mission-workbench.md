@@ -69,6 +69,9 @@ detail view exposes too much configuration before explaining actual teamwork.
    workspace tools are separate from that tab set.
    Keep status and required actions outside either scroll region; show phase
    history, plan hashes and other diagnostics only in contextual details.
+
+   [ADR-0036](0036-himind-primary-mission-workbench.md) now governs the active
+   workbench layout and makes the coordinator conversation its primary interaction.
 7. **Make reuse explicit.** Temporary methods stay private to a Mission. Only
    explicit save creates a reusable Workflow, removing machine paths, private
    conversations, credentials, prior grants and execution history. A new launch

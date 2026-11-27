@@ -229,7 +229,10 @@ fn normalize_endpoints_for_save(
     let mut seen = std::collections::BTreeSet::new();
     let mut normalized = Vec::new();
     let candidates = if endpoints.is_empty() {
-        vec![AIServiceEndpoint::new(protocol.clone(), base_url.to_string())]
+        vec![AIServiceEndpoint::new(
+            protocol.clone(),
+            base_url.to_string(),
+        )]
     } else {
         endpoints
     };
@@ -556,12 +559,19 @@ fn load_all_unlocked() -> Result<BTreeMap<String, CustomAIService>, Box<dyn Erro
             let backup = fs::read(super::atomic_file::backup_path(&path))?;
             let valid = parse_directory(&backup)?;
             // Keep the failed bytes for investigation; never rotate them into .bak.
-            super::atomic_file::write_without_backup(&path.with_extension("json.corrupt"), &fs::read(&path)?)?;
+            super::atomic_file::write_without_backup(
+                &path.with_extension("json.corrupt"),
+                &fs::read(&path)?,
+            )?;
             super::atomic_file::write_without_backup(&path, &backup)?;
             use sha2::{Digest, Sha256};
             let version = format!("{:x}", Sha256::digest(&backup));
-            super::atomic_file::write_without_backup(&path.with_extension("recovery.json"),
-                &serde_json::to_vec(&serde_json::json!({"code":"previous_valid_version_restored", "version_sha256":version}))?)?;
+            super::atomic_file::write_without_backup(
+                &path.with_extension("recovery.json"),
+                &serde_json::to_vec(
+                    &serde_json::json!({"code":"previous_valid_version_restored", "version_sha256":version}),
+                )?,
+            )?;
             valid
         }
     };
@@ -591,7 +601,9 @@ fn load_all_unlocked() -> Result<BTreeMap<String, CustomAIService>, Box<dyn Erro
         .collect())
 }
 
-fn parse_directory(bytes: &[u8]) -> Result<BTreeMap<String, PersistedCustomAIService>, Box<dyn Error>> {
+fn parse_directory(
+    bytes: &[u8],
+) -> Result<BTreeMap<String, PersistedCustomAIService>, Box<dyn Error>> {
     let values: BTreeMap<String, PersistedCustomAIService> = serde_json::from_slice(bytes)?;
     for (id, service) in &values {
         if normalize_id(id)? != *id || service.id != *id || service.display_name.trim().is_empty() {
@@ -734,18 +746,28 @@ pub(crate) fn list() -> Result<Vec<CustomAIService>, Box<dyn Error>> {
 pub(crate) fn diagnose_startup() {
     match public_snapshot() {
         Ok(snapshot) => {
-            if snapshot["consistency_diagnostics"].as_array().is_some_and(|items| !items.is_empty()) {
+            if snapshot["consistency_diagnostics"]
+                .as_array()
+                .is_some_and(|items| !items.is_empty())
+            {
                 eprintln!("AI service configuration: dangling_service_reference; retry deletion or explicitly edit routes");
             }
         }
-        Err(_) => eprintln!("AI service configuration: invalid_snapshot; explicit configuration repair required"),
+        Err(_) => eprintln!(
+            "AI service configuration: invalid_snapshot; explicit configuration repair required"
+        ),
     }
 }
 
 pub(crate) fn public_snapshot() -> Result<serde_json::Value, Box<dyn Error>> {
     let _lock = directory_lock()?;
     let mut services = load_all_unlocked()?.into_values().collect::<Vec<_>>();
-    services.sort_by(|left, right| right.created_at.cmp(&left.created_at).then_with(|| left.id.cmp(&right.id)));
+    services.sort_by(|left, right| {
+        right
+            .created_at
+            .cmp(&left.created_at)
+            .then_with(|| left.id.cmp(&right.id))
+    });
     let routes = load_selection_unlocked()?.capability_routes;
     // Read-only startup/settings diagnostic: never select a replacement service.
     let diagnostics = routes.iter().flat_map(|(capability, entries)| {
@@ -954,7 +976,9 @@ pub(crate) fn filtered_media_provider_catalog(
         .and_then(serde_json::Value::as_bool)
         .unwrap_or(false);
     let mut catalog = media_provider_catalog()?;
-    if input.as_object().is_some_and(|input| input.is_empty()) { return Ok(catalog); }
+    if input.as_object().is_some_and(|input| input.is_empty()) {
+        return Ok(catalog);
+    }
     for provider in catalog["providers"].as_array_mut().unwrap() {
         // Endpoints and chat model inventories are not needed by plugin media selectors.
         provider.as_object_mut().unwrap().remove("base_url");
@@ -1164,7 +1188,9 @@ pub(crate) fn upsert_with_settings(
     upsert_internal(
         input,
         profile,
-        balance_access_token.map(str::trim).filter(|value| !value.is_empty()),
+        balance_access_token
+            .map(str::trim)
+            .filter(|value| !value.is_empty()),
         balance_user_id
             .map(str::trim)
             .filter(|value| !value.is_empty())
@@ -1356,9 +1382,9 @@ fn upsert_internal(
         enabled.sort();
         enabled.dedup();
         if enabled.is_empty()
-            || enabled.iter().any(|op| {
-                op != CAP_CHAT && !SUPPORTED_MEDIA_CAPABILITIES.contains(&op.as_str())
-            })
+            || enabled
+                .iter()
+                .any(|op| op != CAP_CHAT && !SUPPORTED_MEDIA_CAPABILITIES.contains(&op.as_str()))
         {
             return Err("enabled_capabilities 需要至少一个受支持的模型用途".into());
         }
@@ -1942,7 +1968,11 @@ pub(crate) fn capability_selection_plan(
                     "model_unavailable"
                 } else if !credential {
                     "missing_credential"
-                } else if !binding_executable(capability, &attempt.adapter, &serde_json::json!(attempt.execution_mode)) {
+                } else if !binding_executable(
+                    capability,
+                    &attempt.adapter,
+                    &serde_json::json!(attempt.execution_mode),
+                ) {
                     "unsupported_execution_mode"
                 } else if attempt.role == "primary" {
                     reason
@@ -2003,9 +2033,17 @@ pub(crate) fn capability_selection_plan(
     };
     let plan_reason = if primary_model_ready {
         let primary = &planned[0];
-        if !credential_ready(primary.service) { "missing_credential" }
-        else if !binding_executable(capability, &primary.adapter, &serde_json::json!(primary.execution_mode)) { "unsupported_execution_mode" }
-        else { reason }
+        if !credential_ready(primary.service) {
+            "missing_credential"
+        } else if !binding_executable(
+            capability,
+            &primary.adapter,
+            &serde_json::json!(primary.execution_mode),
+        ) {
+            "unsupported_execution_mode"
+        } else {
+            reason
+        }
     } else if candidates.is_empty() {
         "no_candidate"
     } else if planned.is_empty() {
@@ -2822,10 +2860,16 @@ mod tests {
 
     #[test]
     fn remediation_child() {
-        let Ok(operation) = std::env::var("HIMIND_CONFIG_CHILD") else { return; };
+        let Ok(operation) = std::env::var("HIMIND_CONFIG_CHILD") else {
+            return;
+        };
         match operation.as_str() {
-            "update" => { super::upsert(remediation_input("new")).unwrap(); }
-            "delete" => { super::remove("old").unwrap(); }
+            "update" => {
+                super::upsert(remediation_input("new")).unwrap();
+            }
+            "delete" => {
+                super::remove("old").unwrap();
+            }
             _ => panic!("unknown child operation"),
         }
     }
@@ -2834,32 +2878,77 @@ mod tests {
     fn remediation_process_interruptions_and_delete_retry() {
         with_isolated_home(|| {
             let root = super::store_path().unwrap().parent().unwrap().to_path_buf();
-            for point in ["before_temporary", "temporary_created", "temporary_written", "temporary_flushed", "before_replace", "after_replace", "directory_committed"] {
+            for point in [
+                "before_temporary",
+                "temporary_created",
+                "temporary_written",
+                "temporary_flushed",
+                "before_replace",
+                "after_replace",
+                "directory_committed",
+            ] {
                 // Fresh child directory per boundary, always beneath the isolated test root.
                 let case = root.join(point);
                 std::env::set_var("HIMIND_AGENT_HOME", &case);
                 super::upsert(remediation_input("old")).unwrap();
                 super::upsert(remediation_input("keep")).unwrap();
-                super::set_capability_routes(CAP_CHAT, vec![super::CapabilityRouteEntry::new("old", ""), super::CapabilityRouteEntry::new("keep", "")]).unwrap();
-                let operation = if point == "directory_committed" { "delete" } else { "update" };
+                super::set_capability_routes(
+                    CAP_CHAT,
+                    vec![
+                        super::CapabilityRouteEntry::new("old", ""),
+                        super::CapabilityRouteEntry::new("keep", ""),
+                    ],
+                )
+                .unwrap();
+                let operation = if point == "directory_committed" {
+                    "delete"
+                } else {
+                    "update"
+                };
                 let output = std::process::Command::new(std::env::current_exe().unwrap())
-                    .args(["--exact", "store::ai_services::tests::remediation_child", "--nocapture"])
+                    .args([
+                        "--exact",
+                        "store::ai_services::tests::remediation_child",
+                        "--nocapture",
+                    ])
                     .env("HIMIND_AGENT_HOME", &case)
                     .env("HIMIND_CONFIG_CHILD", operation)
-                    .env("HIMIND_CONFIG_INTERRUPT", point).output().unwrap();
-                assert_eq!(output.status.code(), Some(86), "boundary {point}: {}", String::from_utf8_lossy(&output.stderr));
+                    .env("HIMIND_CONFIG_INTERRUPT", point)
+                    .output()
+                    .unwrap();
+                assert_eq!(
+                    output.status.code(),
+                    Some(86),
+                    "boundary {point}: {}",
+                    String::from_utf8_lossy(&output.stderr)
+                );
                 assert!(super::load_all().unwrap().contains_key("keep"));
                 if point == "directory_committed" {
                     let before = std::fs::read(super::selection_path().unwrap()).unwrap();
                     let snapshot = super::public_snapshot().unwrap();
-                    assert_eq!(snapshot["consistency_diagnostics"].as_array().unwrap().len(), 1);
-                    assert_eq!(before, std::fs::read(super::selection_path().unwrap()).unwrap());
+                    assert_eq!(
+                        snapshot["consistency_diagnostics"]
+                            .as_array()
+                            .unwrap()
+                            .len(),
+                        1
+                    );
+                    assert_eq!(
+                        before,
+                        std::fs::read(super::selection_path().unwrap()).unwrap()
+                    );
                     assert!(!super::remove("old").unwrap());
                     assert!(!super::remove("old").unwrap());
-                    assert_eq!(super::capability_routes(CAP_CHAT).unwrap(), vec![super::CapabilityRouteEntry::new("keep", "")]);
+                    assert_eq!(
+                        super::capability_routes(CAP_CHAT).unwrap(),
+                        vec![super::CapabilityRouteEntry::new("keep", "")]
+                    );
                     super::remove("keep").unwrap();
                     assert!(super::active_id().unwrap().is_none());
-                    assert!(super::public_snapshot().unwrap()["consistency_diagnostics"].as_array().unwrap().is_empty());
+                    assert!(super::public_snapshot().unwrap()["consistency_diagnostics"]
+                        .as_array()
+                        .unwrap()
+                        .is_empty());
                 }
                 println!("interruption={point} child_exit=86 restart=ok");
             }
@@ -2871,19 +2960,24 @@ mod tests {
     fn remediation_concurrent_different_services_no_lost_updates() {
         with_isolated_home(|| {
             let barrier = std::sync::Arc::new(std::sync::Barrier::new(3));
-            let threads = ["left", "right"].into_iter().map(|id| {
-                let barrier = barrier.clone();
-                std::thread::spawn(move || {
-                    barrier.wait();
-                    for n in 0..12 {
-                        let mut input = remediation_input(id);
-                        input.display_name = format!("{id}-{n}");
-                        super::upsert(input).unwrap();
-                    }
+            let threads = ["left", "right"]
+                .into_iter()
+                .map(|id| {
+                    let barrier = barrier.clone();
+                    std::thread::spawn(move || {
+                        barrier.wait();
+                        for n in 0..12 {
+                            let mut input = remediation_input(id);
+                            input.display_name = format!("{id}-{n}");
+                            super::upsert(input).unwrap();
+                        }
+                    })
                 })
-            }).collect::<Vec<_>>();
+                .collect::<Vec<_>>();
             barrier.wait();
-            for thread in threads { thread.join().unwrap(); }
+            for thread in threads {
+                thread.join().unwrap();
+            }
             let all = super::load_all().unwrap();
             assert_eq!(all["left"].display_name, "left-11");
             assert_eq!(all["right"].display_name, "right-11");
@@ -2901,12 +2995,18 @@ mod tests {
             let report = std::fs::read_to_string(path.with_extension("recovery.json")).unwrap();
             assert!(!report.contains("sk-fictional"));
             assert!(report.contains("version_sha256"));
-            assert_eq!(std::fs::read(path.with_extension("json.corrupt")).unwrap(), b"broken-current");
+            assert_eq!(
+                std::fs::read(path.with_extension("json.corrupt")).unwrap(),
+                b"broken-current"
+            );
             std::fs::write(&path, b"broken-again").unwrap();
-            std::fs::write(super::super::atomic_file::backup_path(&path), br#"{"bad":{"id":"other"}}"#).unwrap();
+            std::fs::write(
+                super::super::atomic_file::backup_path(&path),
+                br#"{"bad":{"id":"other"}}"#,
+            )
+            .unwrap();
             assert!(super::load_all().is_err());
             assert_eq!(std::fs::read(&path).unwrap(), b"broken-again");
-
         });
     }
 
@@ -3702,12 +3802,29 @@ mod tests {
                 .unwrap();
             assert_eq!(voice["health"]["state"], "unknown");
             assert_eq!(voice["health"]["reason"], "not_tested");
-            let speech = voice["media_capabilities"].as_array().unwrap().iter().find(|binding| binding["capability"] == CAP_AUDIO_SPEECH).unwrap();
-            assert_eq!(speech["eligible"], false, "sync-only adapter cannot execute configured stream mode");
+            let speech = voice["media_capabilities"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|binding| binding["capability"] == CAP_AUDIO_SPEECH)
+                .unwrap();
+            assert_eq!(
+                speech["eligible"], false,
+                "sync-only adapter cannot execute configured stream mode"
+            );
             let filtered = super::filtered_media_provider_catalog(&serde_json::json!({"capability":"media.ai.describe","execution_mode":"sync","ready_only":true})).unwrap();
-            assert_eq!(filtered["providers"][0]["media_capabilities"][0]["model"], "chat");
-            assert_eq!(filtered["providers"][0]["media_capabilities"][0]["metadata_scope"], "protocol");
-            assert_eq!(filtered["providers"][0]["media_capabilities"][0]["eligible"], true);
+            assert_eq!(
+                filtered["providers"][0]["media_capabilities"][0]["model"],
+                "chat"
+            );
+            assert_eq!(
+                filtered["providers"][0]["media_capabilities"][0]["metadata_scope"],
+                "protocol"
+            );
+            assert_eq!(
+                filtered["providers"][0]["media_capabilities"][0]["eligible"],
+                true
+            );
             let binding = &voice["media_capabilities"][0];
             assert!(binding["features"]
                 .as_array()
@@ -4464,29 +4581,61 @@ mod tests {
             input.model = "shared".into();
             input.models = vec!["shared".into()];
             input.image_model = "shared".into();
-            let saved = super::upsert_with_settings(input.clone(), None, None, None,
-                Some(vec![CAP_CHAT.into(), CAP_IMAGE_GENERATE.into()])).unwrap();
+            let saved = super::upsert_with_settings(
+                input.clone(),
+                None,
+                None,
+                None,
+                Some(vec![CAP_CHAT.into(), CAP_IMAGE_GENERATE.into()]),
+            )
+            .unwrap();
             assert_eq!(super::capability_models(&saved, CAP_CHAT), vec!["shared"]);
             assert!(super::capability_models(&saved, super::CAP_VISION).is_empty());
-            super::set_capability_routes(CAP_CHAT, vec![CapabilityRouteEntry::new("onboarding", "shared")]).unwrap();
-            let routes_path = super::store_path().unwrap().with_file_name(super::SELECTION_FILE);
+            super::set_capability_routes(
+                CAP_CHAT,
+                vec![CapabilityRouteEntry::new("onboarding", "shared")],
+            )
+            .unwrap();
+            let routes_path = super::store_path()
+                .unwrap()
+                .with_file_name(super::SELECTION_FILE);
             let routes_before = std::fs::read(&routes_path).unwrap();
             let reloaded = super::load_all().unwrap().remove("onboarding").unwrap();
             assert_eq!(reloaded.enabled_capabilities, saved.enabled_capabilities);
             assert!(super::capability_models(&reloaded, super::CAP_VISION).is_empty());
             let legacy_update = super::upsert(input.clone()).unwrap();
-            assert_eq!(legacy_update.enabled_capabilities, saved.enabled_capabilities);
+            assert_eq!(
+                legacy_update.enabled_capabilities,
+                saved.enabled_capabilities
+            );
             assert_eq!(std::fs::read(&routes_path).unwrap(), routes_before);
-            let vision = MediaModelBinding { model: "vision-only".into(), adapter: String::new(), models: vec![], execution_mode: None };
+            let vision = MediaModelBinding {
+                model: "vision-only".into(),
+                adapter: String::new(),
+                models: vec![],
+                execution_mode: None,
+            };
             input.media.insert(super::CAP_VISION.into(), vision);
-            let updated = super::upsert_with_settings(input, None, None, None,
-                Some(vec![super::CAP_VISION.into()])).unwrap();
+            let updated = super::upsert_with_settings(
+                input,
+                None,
+                None,
+                None,
+                Some(vec![super::CAP_VISION.into()]),
+            )
+            .unwrap();
             assert!(updated.model.is_empty());
             assert!(updated.models.is_empty());
             assert!(updated.image_model.is_empty());
             assert!(super::capability_models(&updated, CAP_CHAT).is_empty());
-            assert_eq!(super::capability_models(&updated, super::CAP_VISION), vec!["vision-only"]);
-            assert!(super::binding_details_for_model(&updated, CAP_IMAGE_GENERATE, Some("shared")).is_none());
+            assert_eq!(
+                super::capability_models(&updated, super::CAP_VISION),
+                vec!["vision-only"]
+            );
+            assert!(
+                super::binding_details_for_model(&updated, CAP_IMAGE_GENERATE, Some("shared"))
+                    .is_none()
+            );
             assert_eq!(std::fs::read(&routes_path).unwrap(), routes_before);
         });
     }
@@ -4497,13 +4646,26 @@ mod tests {
             let input = remediation_input("onboarding-invalid");
             let original = super::upsert(input.clone()).unwrap();
             assert_eq!(original.enabled_capabilities, None);
-            assert_eq!(super::capability_models(&original, super::CAP_VISION), vec![original.model.clone()]);
+            assert_eq!(
+                super::capability_models(&original, super::CAP_VISION),
+                vec![original.model.clone()]
+            );
             let before = std::fs::read(super::store_path().unwrap()).unwrap();
-            for enabled in [vec![], vec!["unsupported".into()], vec![CAP_AUDIO_SPEECH.into()]] {
-                assert!(super::upsert_with_settings(input.clone(), None, None, None, Some(enabled)).is_err());
+            for enabled in [
+                vec![],
+                vec!["unsupported".into()],
+                vec![CAP_AUDIO_SPEECH.into()],
+            ] {
+                assert!(super::upsert_with_settings(
+                    input.clone(),
+                    None,
+                    None,
+                    None,
+                    Some(enabled)
+                )
+                .is_err());
                 assert_eq!(std::fs::read(super::store_path().unwrap()).unwrap(), before);
             }
         });
     }
-
 }

@@ -56,7 +56,7 @@ export type RunTimeline = {
   percent: number;
   current: RunTimelineStep | null;
   active: boolean;
-  /** 已运行时长（活动中的运行按当前时间算）。 */
+  /** 记录跨度；仅运行中随当前时间变化，其余截至最近更新。 */
   elapsedSeconds: number;
   /** 距离最后一次事件/更新的秒数，用来回答「它还活着吗」。 */
   idleSeconds: number;
@@ -64,7 +64,17 @@ export type RunTimeline = {
   headline: string;
 };
 
-const ACTIVE_STATUSES = new Set(['queued', 'running', 'waiting']);
+export function runStatusSummary(status: string, idleSeconds: number, error = '') {
+  if (status === 'queued') return '已排队，等待可用运行环境';
+  if (status === 'running') return idleSeconds >= 45 ? '运行中 · 最近一次事件已等待较久' : '运行中';
+  if (status === 'waiting') return error.startsWith('MISSION_EXECUTOR_DELIVERY_UNCERTAIN')
+    ? '执行回执待核对，请先检查原执行记录'
+    : '运行已等待，请按当前提示处理';
+  if (status === 'succeeded') return '全部步骤已完成';
+  if (status === 'failed') return '运行失败，后续步骤已停止';
+  if (status === 'canceled') return '运行已取消';
+  return status;
+}
 
 // 时间字段在契约里是「unix 秒字符串」，但历史数据里也出现过 ISO 字符串。
 export function toEpochSeconds(value: unknown): number {
@@ -251,7 +261,7 @@ function runtimeStepsByNode(snapshot: WorkflowRunSnapshot, nodes: WorkflowGraphN
 export function buildRunTimeline(snapshot: WorkflowRunSnapshot, nowMs: number): RunTimeline {
   const now = Math.floor(nowMs / 1000);
   const run = snapshot.run;
-  const active = ACTIVE_STATUSES.has(run.status);
+  const active = run.status === 'running';
   const startedAt = toEpochSeconds(run.created_at);
   const finishedAt = toEpochSeconds(run.updated_at);
   const artifacts = artifactsByStep(snapshot);
@@ -263,7 +273,7 @@ export function buildRunTimeline(snapshot: WorkflowRunSnapshot, nowMs: number): 
     const state = stepState(rawStatus, run.status);
     const started = toEpochSeconds(runtimeStep?.started_at);
     const finished = toEpochSeconds(runtimeStep?.finished_at);
-    const running = state === 'active' || state === 'waiting';
+    const running = active && state === 'active';
     const duration = finished && started
       ? Math.max(0, finished - started)
       : running && started
@@ -313,7 +323,7 @@ export function buildRunTimeline(snapshot: WorkflowRunSnapshot, nowMs: number): 
     || null;
   const lastEvent = snapshot.events.reduce((latest, event) => Math.max(latest, toEpochSeconds(event.occurred_at)), 0);
   const lastActivity = Math.max(lastEvent, finishedAt, startedAt);
-  const elapsed = active
+  const elapsed = run.status === 'queued' ? 0 : active && startedAt
     ? Math.max(0, (now || startedAt) - startedAt)
     : startedAt && finishedAt
       ? Math.max(0, finishedAt - startedAt)
@@ -325,9 +335,10 @@ export function buildRunTimeline(snapshot: WorkflowRunSnapshot, nowMs: number): 
   if (failedStep) headline = failedStep.title + ' 失败';
   else if (run.status === 'succeeded') headline = total + ' 步全部完成';
   else if (run.status === 'canceled') headline = '运行已取消';
+  else if (run.status === 'queued') headline = '已排队，等待开始执行';
+  else if (run.status === 'waiting') headline = current ? '等待处理：' + current.title : '等待处理';
   else if (current?.state === 'waiting') headline = '等待处理：' + current.title;
   else if (current) headline = '正在执行：' + current.title;
-  else if (run.status === 'queued') headline = '已排队，等待开始执行';
   else headline = '准备中';
 
   return {

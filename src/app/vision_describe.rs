@@ -21,17 +21,34 @@ const MAX_EDGE: u32 = 1024;
 pub(crate) fn read_image(input: &Value) -> Result<Value, Box<dyn Error>> {
     use sha2::{Digest, Sha256};
     use std::io::Read;
-    let root = PathBuf::from(string_field(input, "workspace_root").ok_or("workspace_root is required")?).canonicalize()?;
+    let root =
+        PathBuf::from(string_field(input, "workspace_root").ok_or("workspace_root is required")?)
+            .canonicalize()?;
     let requested = PathBuf::from(string_field(input, "path").ok_or("path is required")?);
-    let target = if requested.is_absolute() { requested } else { root.join(requested) }.canonicalize()?;
-    if !target.starts_with(&root) { return Err("image path is outside the requested workspace".into()); }
+    let target = if requested.is_absolute() {
+        requested
+    } else {
+        root.join(requested)
+    }
+    .canonicalize()?;
+    if !target.starts_with(&root) {
+        return Err("image path is outside the requested workspace".into());
+    }
     let mut bytes = Vec::new();
-    fs::File::open(&target)?.take(MAX_IMAGE_BYTES + 1).read_to_end(&mut bytes)?;
-    if bytes.len() as u64 > MAX_IMAGE_BYTES { return Err("image exceeds 20 MiB limit".into()); }
+    fs::File::open(&target)?
+        .take(MAX_IMAGE_BYTES + 1)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > MAX_IMAGE_BYTES {
+        return Err("image exceeds 20 MiB limit".into());
+    }
     let image = image::load_from_memory(&bytes)?;
     let width = image.width();
     let height = image.height();
-    let edge = input.get("max_edge").and_then(Value::as_u64).unwrap_or(1536).clamp(128, 2048) as u32;
+    let edge = input
+        .get("max_edge")
+        .and_then(Value::as_u64)
+        .unwrap_or(1536)
+        .clamp(128, 2048) as u32;
     let (payload, mime) = encode_pixels(image, edge)?;
     Ok(json!({"content":[{"type":"image","mimeType":mime,
         "data":base64::engine::general_purpose::STANDARD.encode(payload)}],
@@ -53,7 +70,9 @@ pub(crate) fn describe_attempt(input: &Value) -> Result<Value, Box<dyn Error>> {
     let profile = string_field(input, "profile").unwrap_or_else(|| "full".to_string());
     let prompt = string_field(input, "prompt").unwrap_or_else(|| default_prompt(&profile));
     let requested_service = string_field(input, "service").unwrap_or_default();
-    let id = requested_service.strip_prefix("custom:").ok_or("视觉执行尝试必须指定服务")?;
+    let id = requested_service
+        .strip_prefix("custom:")
+        .ok_or("视觉执行尝试必须指定服务")?;
     let (service, api_key) = ai_services::load_secret(id)?;
     let model = string_field(input, "model").ok_or("视觉执行尝试必须指定模型")?;
     let resolved_by = "route_plan";
@@ -112,7 +131,9 @@ pub(crate) fn describe_attempt(input: &Value) -> Result<Value, Box<dyn Error>> {
     if text.trim().is_empty() {
         return Err("视觉模型返回了空内容".into());
     }
-    if let Err(error) = crate::app::ai_provider_import::record_image_input_observed(&service, &model) {
+    if let Err(error) =
+        crate::app::ai_provider_import::record_image_input_observed(&service, &model)
+    {
         eprintln!("visual capability observation could not be persisted: {error}");
     }
     Ok(json!({
@@ -161,7 +182,9 @@ fn encode_image(path: &str, max_edge: u32) -> Result<(Vec<u8>, &'static str), Bo
     if info.len() > MAX_IMAGE_BYTES {
         return Err(format!("图片超过 {} MiB 上限", MAX_IMAGE_BYTES / 1024 / 1024).into());
     }
-    let image = image::ImageReader::open(&target)?.with_guessed_format()?.decode()?;
+    let image = image::ImageReader::open(&target)?
+        .with_guessed_format()?
+        .decode()?;
     encode_pixels(image, max_edge)
 }
 
@@ -179,27 +202,40 @@ fn encode_data_url(value: &str, max_edge: u32) -> Result<(Vec<u8>, &'static str)
 mod format_tests {
     #[test]
     fn image_decode_uses_content_when_extension_is_wrong() {
-        let path = std::env::temp_dir().join(format!("himind-image-format-{}.png", rand::random::<u64>()));
-        image::DynamicImage::new_rgb8(4, 4).save_with_format(&path, image::ImageFormat::Jpeg).unwrap();
+        let path =
+            std::env::temp_dir().join(format!("himind-image-format-{}.png", rand::random::<u64>()));
+        image::DynamicImage::new_rgb8(4, 4)
+            .save_with_format(&path, image::ImageFormat::Jpeg)
+            .unwrap();
         assert!(super::encode_image(path.to_str().unwrap(), 128).is_ok());
         let _ = std::fs::remove_file(path);
     }
 
     #[test]
     fn mcp_image_read_returns_pixels_without_rewriting_evidence_or_escaping_workspace() {
-        let root = std::env::temp_dir().join(format!("himind-image-read-{}", rand::random::<u64>()));
+        let root =
+            std::env::temp_dir().join(format!("himind-image-read-{}", rand::random::<u64>()));
         std::fs::create_dir_all(&root).unwrap();
         let path = root.join("evidence.png");
-        image::DynamicImage::new_rgb8(4, 4).save_with_format(&path, image::ImageFormat::Jpeg).unwrap();
+        image::DynamicImage::new_rgb8(4, 4)
+            .save_with_format(&path, image::ImageFormat::Jpeg)
+            .unwrap();
         let before = std::fs::read(&path).unwrap();
-        let response = super::read_image(&serde_json::json!({"workspace_root":root,"path":"evidence.png"})).unwrap();
+        let response =
+            super::read_image(&serde_json::json!({"workspace_root":root,"path":"evidence.png"}))
+                .unwrap();
         assert_eq!(response["content"][0]["type"], "image");
         assert_eq!(response["content"][0]["mimeType"], "image/jpeg");
         assert!(!response["content"][0]["data"].as_str().unwrap().is_empty());
         assert_eq!(std::fs::read(&path).unwrap(), before);
-        let child = root.join("child"); std::fs::create_dir(&child).unwrap();
-        assert!(super::read_image(&serde_json::json!({"workspace_root":child,"path":"../evidence.png"}))
-            .unwrap_err().to_string().contains("outside"));
+        let child = root.join("child");
+        std::fs::create_dir(&child).unwrap();
+        assert!(super::read_image(
+            &serde_json::json!({"workspace_root":child,"path":"../evidence.png"})
+        )
+        .unwrap_err()
+        .to_string()
+        .contains("outside"));
         let _ = std::fs::remove_dir_all(root);
     }
 }

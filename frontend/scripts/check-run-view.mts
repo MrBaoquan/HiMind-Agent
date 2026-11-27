@@ -3,7 +3,7 @@
 //   1. 时间线/进度/活性数字算得对；
 //   2. 动态流只输出小字段摘要，绝不把 Step 输出贴进界面。
 import { strict as assert } from 'node:assert';
-import { buildRunActivity, buildRunTimeline } from '../src/pages/workflowRunView.ts';
+import { buildRunActivity, buildRunTimeline, runStatusSummary } from '../src/pages/workflowRunView.ts';
 import { buildWorkflowGraph } from '../src/pages/workflowGraph.ts';
 
 const packageSteps = [
@@ -161,6 +161,30 @@ const waitingActivity = buildRunActivity(waiting as never);
 assert.equal(waitingActivity[0].kind, 'interaction');
 assert.equal(waitingActivity[0].detail.includes('外部系统完成确认'), true);
 assert.equal(waitingActivity.filter(item => item.key === 'wait-1').length, 0);
+
+// 等待/排队不能展示执行中的心跳、计时或自动恢复承诺；未知回执保留核对语义。
+const waitingRun = { ...running, run: { ...running.run, status: 'waiting',
+  updated_at: '1789887910', error: 'MISSION_EXECUTOR_DELIVERY_UNCERTAIN: inspect first',
+  steps: running.run.steps.map(step => step.status === 'running' ? { ...step, status: 'waiting' } : step) } };
+const waited = buildRunTimeline(waitingRun as never, 1789888000_000);
+const waitedLater = buildRunTimeline(waitingRun as never, 1789889000_000);
+assert.equal(waited.active, false);
+assert.equal(waited.elapsedSeconds, 81);
+assert.equal(waited.elapsedSeconds, waitedLater.elapsedSeconds);
+assert.equal(waited.idleSeconds, 0);
+assert.equal(waited.current?.running, false);
+assert.equal(waited.current?.durationSeconds, 0);
+assert.equal(waited.headline, '等待处理：结合公司上下文生成解读');
+assert.equal(runStatusSummary('waiting', 500, waitingRun.run.error), '执行回执待核对，请先检查原执行记录');
+assert.equal(runStatusSummary('waiting', 500), '运行已等待，请按当前提示处理');
+const queued = buildRunTimeline({ ...running, run: { ...running.run, status: 'queued' } } as never, 1789889000_000);
+assert.equal(queued.active, false);
+assert.equal(queued.elapsedSeconds, 0);
+assert.equal(queued.current?.running, false);
+assert.equal(queued.headline, '已排队，等待开始执行');
+assert.equal(runStatusSummary('running', 50), '运行中 · 最近一次事件已等待较久');
+assert.equal(runStatusSummary('running', 5), '运行中');
+assert.equal(buildRunTimeline({ ...running, run: { ...running.run, created_at: '' } } as never, 1789889000_000).elapsedSeconds, 0);
 
 // 6) 定义图和运行轨道必须使用同一递归步骤顺序，循环内子步骤不能只出现在其中一侧。
 const loopPackage = {

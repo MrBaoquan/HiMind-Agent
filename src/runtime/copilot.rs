@@ -154,7 +154,9 @@ fn build_prompt(claim: &AgentRunClaim) -> Result<String, Box<dyn Error>> {
     Ok(prompt)
 }
 
-fn spawn_copilot(invocation: &CopilotInvocation) -> Result<(Child, crate::runtime::owned_tree::OwnedTree), Box<dyn Error>> {
+fn spawn_copilot(
+    invocation: &CopilotInvocation,
+) -> Result<(Child, crate::runtime::owned_tree::OwnedTree), Box<dyn Error>> {
     let mut command = Command::new(&invocation.executable);
     command
         .args(&invocation.args)

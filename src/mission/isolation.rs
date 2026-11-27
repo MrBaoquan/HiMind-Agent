@@ -273,17 +273,12 @@ fn prepare_request(request: PrepareRequest<'_>) -> Result<TaskIsolation> {
                 ],
                 None,
             )?;
-            git(
-                &source,
-                &[
-                    "worktree",
-                    "move",
-                    "--",
-                    path_str(&staging)?,
-                    path_str(&isolated)?,
-                ],
-                None,
-            )?;
+            // Git for Windows still applies MAX_PATH to the destination of
+            // `worktree move` even when the repository enables long paths.
+            // Move the checkout with the native filesystem API and repair the
+            // two worktree pointers that Git keeps in its common directory.
+            // The recorded canonical path remains `isolated`.
+            move_worktree_directory(&staging, &isolated, &common)?;
         } else {
             let target = windows_git_target(&isolated)?;
             git(
@@ -683,6 +678,82 @@ fn same_windows_volume(left: &Path, right: &Path) -> bool {
     }
 }
 
+/// Move a prepared worktree to a long Windows path without passing that path
+/// to Git's MAX_PATH-limited `worktree move` implementation. Git links a
+/// worktree through `<worktree>/.git` → `<common>/worktrees/<name>` and the
+/// reciprocal `gitdir` file, so the filesystem rename only requires updating
+/// the latter.
+#[cfg(windows)]
+fn move_worktree_directory(staging: &Path, target: &Path, common: &Path) -> Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn MoveFileExW(existing: *const u16, replacement: *const u16, flags: u32) -> i32;
+    }
+
+    guard_path(staging)?;
+    guard_path(target)?;
+    let pointer = read_regular(&staging.join(".git"))?;
+    let admin = text(&pointer)?
+        .trim()
+        .strip_prefix("gitdir: ")
+        .ok_or_else(|| IsolationError::Rejected("invalid staging Git pointer".into()))?;
+    let admin = PathBuf::from(admin);
+    let admin = if admin.is_absolute() {
+        admin
+    } else {
+        staging.join(admin)
+    };
+    let admin = canonical_directory(&admin)?;
+    let expected_worktrees = canonical_directory(&common.join("worktrees"))?;
+    if admin.parent() != Some(expected_worktrees.as_path()) {
+        return Err(IsolationError::Rejected(
+            "staging pointer is not a registered linked worktree".into(),
+        ));
+    }
+    let admin_pointer = admin.join("gitdir");
+    let _ = read_regular(&admin_pointer)?;
+
+    fs::rename(staging, target)?;
+
+    let updated_pointer = format!("{}\n", path_str(&target.join(".git"))?.replace('\\', "/"));
+    let suffix = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_err(std::io::Error::other)?
+        .as_nanos();
+    let temporary_pointer =
+        admin.join(format!("gitdir.himind-{}-{suffix}.tmp", std::process::id()));
+    let write_result = (|| -> Result<()> {
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temporary_pointer)?;
+        file.write_all(updated_pointer.as_bytes())?;
+        file.sync_all()?;
+        let from: Vec<u16> = temporary_pointer
+            .as_os_str()
+            .encode_wide()
+            .chain(Some(0))
+            .collect();
+        let to: Vec<u16> = admin_pointer
+            .as_os_str()
+            .encode_wide()
+            .chain(Some(0))
+            .collect();
+        // MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH.
+        if unsafe { MoveFileExW(from.as_ptr(), to.as_ptr(), 0x1 | 0x8) } == 0 {
+            return Err(std::io::Error::last_os_error().into());
+        }
+        Ok(())
+    })();
+    if let Err(error) = write_result {
+        let _ = fs::remove_file(&temporary_pointer);
+        let _ = fs::rename(target, staging);
+        return Err(error);
+    }
+    Ok(())
+}
+
 /// Git 2.32 does not accept every long path that Rust can canonicalize (including
 /// paths expanded by packaged Windows applications). Use an existing directory's
 /// OS alias for the Git argument only; persistent identity remains canonical.
@@ -880,6 +951,13 @@ fn build_patch(attempt: &TaskIsolation, paths: &[String], after: &Changes) -> Re
     if paths.is_empty() {
         return Ok(Vec::new());
     }
+    // The durable attempt record may itself live beyond MAX_PATH on Windows.
+    // Git for Windows still cannot create GIT_INDEX_FILE there even when
+    // core.longpaths is enabled, so keep its private scratch index beside the
+    // linked worktree metadata, whose path remains short and repository-owned.
+    #[cfg(windows)]
+    let index = attempt.worktree_git_dir.join("himind-candidate.index");
+    #[cfg(not(windows))]
     let index = attempt_directory(attempt).join("candidate.index");
     guard_path(&index)?;
     git(

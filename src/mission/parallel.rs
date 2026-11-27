@@ -34,7 +34,11 @@ pub(crate) struct MissionScheduling {
 
 impl Default for MissionScheduling {
     fn default() -> Self {
-        Self { max_active_tasks: DEFAULT_MAX_ACTIVE_TASKS, task_resources: BTreeMap::new(), executor_limits: BTreeMap::new() }
+        Self {
+            max_active_tasks: DEFAULT_MAX_ACTIVE_TASKS,
+            task_resources: BTreeMap::new(),
+            executor_limits: BTreeMap::new(),
+        }
     }
 }
 
@@ -74,14 +78,14 @@ pub(crate) struct TaskResourceClaims {
 }
 
 #[derive(Debug, Clone, Copy, Serialize, PartialEq, Eq)]
-#[serde(rename_all="snake_case")]
+#[serde(rename_all = "snake_case")]
 pub(crate) enum PathConflictKind {
     Logical,
     Physical,
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
-#[serde(tag="code",rename_all="snake_case")]
+#[serde(tag = "code", rename_all = "snake_case")]
 pub(crate) enum ResourceConflict {
     ExclusiveResource {
         name: String,
@@ -100,7 +104,7 @@ pub(crate) enum ResourceConflict {
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
-#[serde(tag="code",rename_all="snake_case")]
+#[serde(tag = "code", rename_all = "snake_case")]
 pub(crate) enum WaitReason {
     DependenciesNotVerified {
         task_ids: Vec<String>,
@@ -108,7 +112,10 @@ pub(crate) enum WaitReason {
     MaxActiveTasks {
         limit: usize,
     },
-    ExecutorCapacity { executor: String, limit: usize },
+    ExecutorCapacity {
+        executor: String,
+        limit: usize,
+    },
     ResourceBusy {
         holder_task_id: String,
         conflict: ResourceConflict,
@@ -529,13 +536,22 @@ impl PreparedResources {
                 (writes, other_writes),
                 (writes, other_reads),
                 (reads, other_writes),
-            ].into_iter().enumerate() {
+            ]
+            .into_iter()
+            .enumerate()
+            {
                 // Independent immutable snapshots can read the common baseline
                 // while another snapshot changes unrelated output. Writes to
                 // the same logical file still serialize; external absolute
                 // resources still conflict in the physical pass below.
-                if kind == PathConflictKind::Logical && pair_index > 0 && self.isolated && other.isolated
-                    && !self.workspace.overlaps(&other.workspace) { continue; }
+                if kind == PathConflictKind::Logical
+                    && pair_index > 0
+                    && self.isolated
+                    && other.isolated
+                    && !self.workspace.overlaps(&other.workspace)
+                {
+                    continue;
+                }
                 for a in left {
                     for b in right {
                         if a.overlaps(b) {
@@ -571,11 +587,24 @@ mod tests {
 
     #[test]
     fn separate_snapshots_read_common_baseline_while_writing_disjoint_outputs() {
-        let tasks = vec![task("backend", &["."], &["src/backend.rs"]), task("frontend", &["."], &["frontend/view.tsx"])];
-        let claims = BTreeMap::from([("backend".into(), isolated("C:/attempts/backend")), ("frontend".into(), isolated("C:/attempts/frontend"))]);
-        assert_eq!(schedule(&tasks, &claims).admitted_task_ids, vec!["backend", "frontend"]);
-        let mut overlap = tasks.clone(); overlap[1].spec.write_paths = vec!["src/backend.rs".into()];
-        assert_eq!(schedule(&overlap, &claims).admitted_task_ids, vec!["backend"]);
+        let tasks = vec![
+            task("backend", &["."], &["src/backend.rs"]),
+            task("frontend", &["."], &["frontend/view.tsx"]),
+        ];
+        let claims = BTreeMap::from([
+            ("backend".into(), isolated("C:/attempts/backend")),
+            ("frontend".into(), isolated("C:/attempts/frontend")),
+        ]);
+        assert_eq!(
+            schedule(&tasks, &claims).admitted_task_ids,
+            vec!["backend", "frontend"]
+        );
+        let mut overlap = tasks.clone();
+        overlap[1].spec.write_paths = vec!["src/backend.rs".into()];
+        assert_eq!(
+            schedule(&overlap, &claims).admitted_task_ids,
+            vec!["backend"]
+        );
     }
 
     fn task(id: &str, reads: &[&str], writes: &[&str]) -> MissionTaskView {
@@ -590,6 +619,7 @@ mod tests {
                 acceptance_criteria: Vec::new(),
                 required_checks: vec!["cargo test".into()],
                 execution: ExecutionBinding {
+                    runtime_instance_id: None,
                     expert: None,
                     executor: "himind.builtin".into(),
                     model: String::new(),
@@ -600,6 +630,7 @@ mod tests {
             },
             status: TaskStatus::Ready,
             attempt_run_id: String::new(),
+            attempt_resolution: None,
             verification_run_id: String::new(),
             verification_passed: None,
             evidence_refs: Vec::new(),

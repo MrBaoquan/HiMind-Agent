@@ -21,6 +21,7 @@ fn confirmed(store: &MissionStore) -> MissionView {
             title: "Budget remediation".into(),
             objective: "Exercise real store gates".into(),
             workspace: MissionWorkspace {
+                execution_mode: String::new(),
                 permission_mode: String::new(),
                 root: "F:/budget-remediation".into(),
                 adjustment_mode: Default::default(),
@@ -46,6 +47,7 @@ fn confirmed(store: &MissionStore) -> MissionView {
                     acceptance_criteria: vec!["verified".into()],
                     required_checks: vec!["npm test".into()],
                     execution: ExecutionBinding {
+                        runtime_instance_id: None,
                         expert: None,
                         executor: "himind.builtin".into(),
                         model: String::new(),

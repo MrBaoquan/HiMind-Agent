@@ -1338,7 +1338,6 @@ fn install_skill(
         &capability_facts,
         targets.as_deref(),
     )?;
-    let _ = crate::app::extension_source::reconcile_dsh_presets_now();
     Ok(json!({
         "record": record,
         "clients": clients,

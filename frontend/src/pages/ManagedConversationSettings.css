@@ -1,0 +1,265 @@
+/* Inherit the conversation palette so controls and reading surfaces use one theme. */
+:where(.workspace-conversations) {
+  --session-settings-surface: var(--conversation-surface);
+  --session-settings-subtle-surface: var(--conversation-neutral);
+  --session-settings-text: var(--conversation-text);
+  --session-settings-muted: var(--conversation-muted);
+  --session-settings-divider: var(--conversation-divider);
+  --session-settings-accent: var(--conversation-accent);
+  --session-settings-control: var(--control-border);
+  --session-settings-active: var(--primary-soft);
+  --session-settings-issue: var(--conversation-error);
+  --session-settings-success: var(--conversation-success);
+}
+
+.workspace-conversations .workspace-conversation-actions .conversation-settings-toggle {
+  width: auto;
+  min-width: 68px;
+  min-height: 40px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: var(--space-1);
+  padding-inline: var(--space-2);
+  border-color: transparent;
+  color: var(--session-settings-muted);
+  background-color: transparent;
+}
+
+.workspace-conversations .workspace-conversation-actions .conversation-settings-toggle > span {
+  white-space: nowrap;
+}
+
+.workspace-conversations .workspace-conversation-actions .conversation-settings-toggle:hover {
+  background-color: var(--session-settings-subtle-surface);
+  color: var(--session-settings-text);
+}
+
+.workspace-conversations .workspace-conversation-actions .conversation-settings-toggle[aria-expanded="true"] {
+  background-color: var(--session-settings-active);
+  color: var(--session-settings-accent);
+}
+
+.workspace-conversation-stage {
+  min-width: 0;
+  min-height: 0;
+  container: conversation-stage / inline-size;
+}
+
+.workspace-conversation-stage-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  grid-template-rows: minmax(0, 1fr);
+  block-size: 100%;
+  min-width: 0;
+  min-height: 0;
+}
+
+.workspace-conversation-stage-grid.has-session-settings {
+  grid-template-rows: fit-content(44%) minmax(0, 1fr);
+}
+
+.workspace-conversation-settings {
+  --session-settings-inset: var(--space-4);
+  align-self: start;
+  box-sizing: border-box;
+  display: grid;
+  grid-template-rows: auto minmax(0, 1fr) auto;
+  min-width: 0;
+  min-height: 0;
+  max-height: min(100%, 24rem);
+  margin: var(--space-2) var(--space-3) 0;
+  overflow: hidden;
+  border: 1px solid var(--session-settings-divider);
+  border-radius: var(--radius-xl);
+  background: var(--conversation-background);
+  color: var(--session-settings-text);
+  box-shadow: var(--shadow-1);
+  font-size: var(--fs-body);
+  line-height: 1.5;
+}
+
+@container conversation-stage (min-width: 710px) {
+  .workspace-conversation-stage-grid.has-session-settings {
+    grid-template-columns: minmax(0, 1fr) minmax(300px, 344px);
+    grid-template-rows: minmax(0, 1fr);
+  }
+  .workspace-conversation-stage-grid.has-session-settings > .workspace-conversation { grid-column: 1; grid-row: 1; }
+  .workspace-conversation-settings {
+    grid-column: 2;
+    grid-row: 1;
+    max-height: calc(100% - 2 * var(--space-2));
+    margin: var(--space-2) var(--space-3) var(--space-2) 0;
+  }
+}
+
+@container conversation-stage (max-width: 709px) {
+  .workspace-conversation-stage-grid.has-session-settings {
+    grid-template-rows: fit-content(52%) minmax(0, 1fr);
+  }
+  .workspace-conversation-settings { max-height: min(calc(100% - var(--space-2)), 52dvh); }
+}
+
+.workspace-conversation-settings-toolbar {
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+  padding: var(--space-2) var(--session-settings-inset);
+  border-block-end: 1px solid var(--session-settings-divider);
+}
+
+.workspace-conversation-settings-toolbar h3 {
+  margin: 0;
+  font-size: calc(var(--fs-title) + 2px);
+  font-weight: 650;
+  line-height: 1.3;
+}
+
+.workspace-conversation-settings-actions { display: flex; gap: var(--space-1); }
+.workspace-conversation-settings-actions .btn {
+  width: 40px;
+  min-height: 40px;
+  border-color: transparent;
+  background: transparent;
+  color: var(--session-settings-muted);
+}
+
+.workspace-conversation-settings-actions .btn:not(:disabled):hover {
+  background: var(--session-settings-subtle-surface);
+  color: var(--session-settings-text);
+}
+
+.workspace-conversation-settings-body {
+  min-height: 0;
+  padding: var(--space-3) var(--session-settings-inset) var(--space-4);
+  overflow: auto;
+  scrollbar-gutter: stable;
+  overscroll-behavior: contain;
+}
+
+/* Keep title, content and result baselines aligned with classic scrollbars. */
+.workspace-conversation-settings-toolbar,
+.workspace-conversation-settings-result {
+  overflow: hidden;
+  scrollbar-gutter: stable;
+}
+
+.workspace-conversation-settings-facts {
+  display: grid;
+  gap: var(--space-2);
+  margin: 0;
+}
+
+.workspace-conversation-settings-facts > div {
+  display: grid;
+  grid-template-columns: 7em minmax(0, 1fr);
+  align-items: baseline;
+  gap: var(--space-2);
+}
+
+.workspace-conversation-settings-facts dt { color: var(--session-settings-muted); }
+.workspace-conversation-settings-facts dd { margin: 0; overflow-wrap: anywhere; }
+.workspace-conversation-settings-facts small { color: var(--session-settings-muted); margin-inline-start: var(--space-1); }
+
+.workspace-conversation-settings :is(p, ul) { margin: 0; overflow-wrap: anywhere; }
+.workspace-conversation-settings-body > :is(form, .workspace-conversation-settings-limits) {
+  margin-block-start: var(--space-3);
+  padding-block-start: var(--space-3);
+  border-block-start: 1px solid var(--session-settings-divider);
+}
+
+.workspace-conversation-settings-limits h4 {
+  margin: 0 0 var(--space-1);
+  font-size: var(--fs-body);
+  font-weight: 650;
+}
+
+.workspace-conversation-settings-limits p { color: var(--session-settings-muted); }
+.workspace-conversation-settings-limits p + p { margin-block-start: var(--space-1); }
+
+.workspace-conversation-capabilities { margin-block-start: var(--space-2); }
+.workspace-conversation-capabilities summary {
+  display: flex;
+  align-items: center;
+  gap: var(--space-1);
+  min-height: var(--control-h-lg);
+  width: fit-content;
+  padding-inline-end: var(--space-2);
+  border-radius: var(--radius);
+  list-style: none;
+  cursor: pointer;
+  font-weight: 600;
+}
+
+.workspace-conversation-capabilities summary::-webkit-details-marker { display: none; }
+.workspace-conversation-capabilities summary:hover { color: var(--session-settings-accent); }
+.workspace-conversation-capabilities[open] summary svg { transform: rotate(90deg); }
+
+.workspace-conversation-capabilities ul {
+  display: grid;
+  gap: var(--space-1);
+  padding: var(--space-1) 0 0 var(--space-4);
+  color: var(--session-settings-muted);
+}
+
+.workspace-conversation-model fieldset { min-width: 0; margin: 0; padding: 0; border: 0; }
+.workspace-conversation-model label { display: block; margin-block-end: var(--space-2); font-weight: 650; }
+.workspace-conversation-model-controls { display: flex; align-items: center; flex-wrap: wrap; gap: var(--space-2); }
+.workspace-conversation-model select {
+  box-sizing: border-box;
+  flex: 1 1 9rem;
+  min-width: 0;
+  max-width: 100%;
+  min-height: 40px;
+  padding-inline: var(--space-2);
+  border: 1px solid var(--session-settings-control);
+  border-radius: var(--radius);
+  color: var(--session-settings-text);
+  background: var(--session-settings-surface);
+  font: inherit;
+  text-overflow: ellipsis;
+}
+
+.workspace-conversation-model .session-settings-apply {
+  min-height: 40px;
+  margin-inline-start: auto;
+  border-color: var(--session-settings-accent);
+  color: var(--conversation-on-accent);
+  background: var(--session-settings-accent);
+}
+
+.workspace-conversation-model .session-settings-apply:not(:disabled):hover {
+  background: color-mix(in srgb, var(--session-settings-accent) 88%, var(--session-settings-text));
+}
+
+.workspace-conversation-settings :is(.btn, select):disabled { opacity: .64; cursor: default; }
+.workspace-conversation-model .session-settings-apply:disabled {
+  color: var(--session-settings-muted);
+  background: var(--session-settings-subtle-surface);
+  border-color: var(--session-settings-divider);
+  opacity: 1;
+}
+
+.workspace-conversation-settings .session-settings-feedback {
+  display: flex;
+  align-items: baseline;
+  gap: var(--space-1);
+  margin-block-start: var(--space-2);
+  color: var(--session-settings-muted);
+}
+
+.session-settings-feedback svg { flex: none; align-self: start; margin-block-start: .25em; }
+.workspace-conversation-settings .session-settings-feedback.is-error { color: var(--session-settings-issue); }
+.workspace-conversation-settings .session-settings-feedback.is-success { color: var(--session-settings-success); }
+.workspace-conversation-settings-result {
+  padding: var(--space-2) var(--session-settings-inset);
+  border-block-start: 1px solid var(--session-settings-divider);
+}
+.workspace-conversation-settings-result .session-settings-feedback { margin: 0; }
+
+.workspace-conversations :is(.conversation-settings-toggle, .workspace-conversation-settings button, .workspace-conversation-settings select, .workspace-conversation-settings summary):focus-visible {
+  outline: 2px solid var(--session-settings-accent);
+  outline-offset: 2px;
+}

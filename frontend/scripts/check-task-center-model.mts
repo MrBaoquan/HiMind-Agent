@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict';
-import {projectTasks, executionTodoId, missionTodo, activityNeedsUser, workflowNeedsUser, workspaceKey} from '../src/pages/taskCenterModel.ts';
+import {projectTasks, executionTodoId, missionTodo, activityNeedsUser, workflowNeedsUser, workflowWaitingNotification, workspaceKey} from '../src/pages/taskCenterModel.ts';
 import {missionStage, missionProgress, missionNextAction, missionFlow, missionVerificationExplanation, missionStatusLabel, MISSION_TASK_STATUS_LABELS} from '../src/pages/missionView.ts';
 import type {AgentActivityItem, MissionView, WorkflowCenterSnapshot} from '../src/services/agentApi';
+import {workflowActivity} from '../src/pages/workflowActivity.ts';
 const mission = (status='active', extra={}) => ({mission_id:'m1', title:'修复搜索', objective:'修复中文搜索', status,
  workspace:{root:'F:/project'}, tasks:[], plan_revision:1, plan_sha256:'hash', created_at:'2026-11-11', updated_at:'2026-11-11', ...extra}) as MissionView;
 const run = (id:string, extra={}) => ({id, workflow_run_id:id, source:'workflow', title:id,status:'running',progress:null,
@@ -71,6 +72,15 @@ assert.equal(workflowNeedsUser(waiting('external_wait')),false);
 assert.equal(workflowNeedsUser(waiting('')),false);
 assert.equal(workflowNeedsUser(waiting('feedback')),true);
 assert.equal(workflowNeedsUser({...waiting('feedback'),interaction_request:{kind:'external_wait'}} as WorkflowCenterSnapshot['runs'][number]),false);
+for (const kind of ['external_wait', '', 'unknown']) assert.equal(workflowWaitingNotification(waiting(kind)), '');
+for (const [kind, action] of Object.entries({ approval: '审批', feedback: '反馈', form: '填写信息', evidence: '提交证据' })) {
+  assert.equal(workflowWaitingNotification({ ...waiting(kind), workflow_name: '通知样本' }), `工作流“通知样本”正在等待${action}，请前往“待处理”处理。`);
+}
+assert.equal(workflowWaitingNotification({ ...waiting('approval'), interaction_request: { kind: 'external_wait' } } as WorkflowCenterSnapshot['runs'][number]), '');
+assert.equal(workflowWaitingNotification({ ...waiting('external_wait'), workflow_id: 'sample', interaction_request: { kind: 'form' } } as WorkflowCenterSnapshot['runs'][number]), '工作流“sample”正在等待填写信息，请前往“待处理”处理。');
+for (const status of ['running', 'queued', 'succeeded', 'failed', 'canceled']) {
+  assert.equal(workflowWaitingNotification({ ...waiting('approval'), run: { status } } as WorkflowCenterSnapshot['runs'][number]), '');
+}
 const userRun=run('approval',{mission_id:'m1',status:'waiting',pause_kind:'approval'});
 assert.equal(projectTasks([mission()], [userRun]).rows[0].needsUser,true);
 assert.equal(projectTasks([mission()], [{...userRun,status:'completed'}]).rows[0].needsUser,false);
@@ -258,3 +268,85 @@ for(const [reason,expected] of [
  [{code:'executor_capacity',executor:'personal.codex',limit:1},'等待 personal.codex 的执行名额（上限 1）'],
 ] as const) assert.equal(missionSchedulingWait(executing,'work',[schedulingEvent(1,'parallel_wave_waiting',reason)]),expected);
 console.log('P4 runtime-live checks passed: exact ownership/attempt, queued/waiting/missing, occupancy, terminal guards, independent review gate, scheduling waits');
+
+// R73: an exact unknown-delivery receipt keeps occupancy, but never claims a
+// live process or admits an automatic retry, resume, or new dispatch.
+import {missionTaskAttemptResolution, missionManualTakeoverRequired} from '../src/pages/missionView.ts';
+const takeoverReceipt = {contract_version:'mission.attempt_resolution.v1',state:'manual_takeover_required',
+ delivery_state:'unknown',automatic_retry_allowed:false,request_id:'takeover-request',event_id:'m1:1230',
+ run_id:'work-run',step_id:'implementation',attempt:2,proposal_binding_sha256:'proposal-sha256',recorded_at:'2026-11-23T02:00:00Z'};
+const takeover = mission('active',{...executing,tasks:[{...executing.tasks[0],attempt_resolution:takeoverReceipt}]});
+assert.equal(missionTaskAttemptResolution(takeover.tasks[0]),takeover.tasks[0].attempt_resolution);
+assert.equal(missionManualTakeoverRequired(takeover),true);
+assert.equal(missionProgress(takeover).running,1,'The assigned slot remains occupied until the host resolves it.');
+assert.equal(missionTaskActivity(takeover,takeover.tasks[0],[currentRun]),undefined,'An exact receipt overrides stale live telemetry.');
+assert.equal(missionRunningTasks(takeover,[currentRun]).length,0);
+assert.equal(missionTaskExecutionLabel(takeover,takeover.tasks[0],[currentRun]),'等待接管');
+assert.equal(missionStatusLabel(takeover,[],[currentRun]),'等待接管');
+assert.equal(missionStage(takeover),'waiting');
+assert.equal(missionActionActor(takeover,[currentRun]),'user');
+assert.match(missionResponsibility(takeover,[currentRun]),/人工接管.*核对回执.*不自动重试/);
+assert.match(missionNextAction(takeover,[],[currentRun]),/核对原轮次回执.*不自动重试或重新派发/);
+assert.equal(missionResumeAction(takeover,[currentRun]),null);
+const takeoverWait = mission('waiting',{...takeover,status:'waiting',confirmation:{plan_sha256:'hash'},
+ effective_wait:{...waitDto,reason:'manual_takeover_required',can_increase_budget:false,can_resume:false}});
+assert.equal(missionWait(takeoverWait)?.budget_reason,'Token 100/100','Manual takeover must retain the independent budget reason.');
+assert.equal(missionStatusLabel(takeoverWait),'等待接管');
+assert.equal(missionTodo(takeoverWait),null,'A takeover receipt does not invent a UI recovery action.');
+assert.equal(missionResumeAction(takeoverWait),null);
+const reasonOnlyTakeover = mission('waiting',{...legacy,effective_wait:{...legacy.effective_wait!,reason:'manual_takeover_required',can_resume:true}});
+assert.equal(missionManualTakeoverRequired(reasonOnlyTakeover),true);
+assert.equal(missionResumeAction(reasonOnlyTakeover),null,'Even contradictory legacy can_resume cannot authorize takeover recovery.');
+assert.equal(missionTodo(reasonOnlyTakeover),null);
+const takeoverRetry = {...retryMission,effective_wait:{...retryWait,reason:'manual_takeover_required'}};
+assert.equal(canRetryWaitingVerification(takeoverRetry,retryEvents,retryTask),false);
+assert.equal(legacyVerificationOverrideForTask(takeoverRetry,legacyRetryEvents,retryTask),null);
+for(const patch of [{run_id:'old-attempt'},{contract_version:'future'},{state:'resolved'},
+ {delivery_state:'delivered'},{automatic_retry_allowed:true}]) {
+ const unmatched=mission('active',{...executing,tasks:[{...executing.tasks[0],attempt_resolution:{...takeoverReceipt,...patch}}]});
+ assert.equal(missionTaskAttemptResolution(unmatched.tasks[0]),null);
+ assert.equal(missionManualTakeoverRequired(unmatched),false);
+ assert.equal(missionRunningTasks(unmatched,[currentRun]).length,1,'An unmatched receipt cannot contaminate the current live attempt.');
+ assert.equal(missionTaskExecutionLabel(unmatched,unmatched.tasks[0],[currentRun]),'执行中');
+}
+for(const status of ['completed','failed','canceled','awaiting_confirmation']) {
+ const ended={...takeover,status} as MissionView;
+ assert.equal(missionManualTakeoverRequired(ended),false);
+ assert.notEqual(missionStatusLabel(ended),'等待接管','Historical receipts cannot rewrite a Mission terminal or unconfirmed state.');
+ assert.notEqual(missionTaskExecutionLabel(ended,ended.tasks[0]),'等待接管');
+}
+for(const status of ['completed','failed','canceled','ready','awaiting_verification']) {
+ const changed=mission('active',{...takeover,tasks:[{...takeover.tasks[0],status}]});
+ assert.equal(missionTaskAttemptResolution(changed.tasks[0]),null);
+ assert.equal(missionManualTakeoverRequired(changed),false);
+ assert.equal(missionTaskExecutionLabel(changed,changed.tasks[0]),MISSION_TASK_STATUS_LABELS[changed.tasks[0].status]);
+}
+assert.equal(missionTaskAttemptResolution({...takeover.tasks[0],attempt_run_id:''}),null);
+assert.equal(missionTaskAttemptResolution({...takeover.tasks[0],attempt_resolution:null}),null);
+console.log('R73 takeover receipt checks passed: exact run identity, stale telemetry, retained occupancy/budget, no resume/retry, terminal and legacy guards');
+
+const unresolved = mission('active', {...executing, confirmation:{plan_sha256:'hash'}, effective_wait:{...waitDto,
+  reason:'executor_reconciliation_required',actor:'user',can_resume:false,can_increase_budget:false}});
+assert.equal(missionStatusLabel(unresolved),'执行回执待核对');
+assert.equal(missionStage(unresolved),'waiting');
+assert.equal(missionTodo(unresolved)?.kind,'attention');
+assert.equal(missionManualTakeoverRequired(unresolved),false,'An observation must not fabricate an approved takeover.');
+assert.equal(missionResumeAction(unresolved),null);
+assert.match(missionNextAction(unresolved),/核对前不重试/);
+const uncertainActivity={...currentRun,status:'waiting',error:'MISSION_EXECUTOR_DELIVERY_UNCERTAIN: inspect first'};
+assert.equal(missionTaskExecutionLabel(unresolved,unresolved.tasks[0],[uncertainActivity]),'执行回执待核对');
+assert.equal(missionRunningTasks(unresolved,[uncertainActivity]).length,0);
+assert.notEqual(missionTaskExecutionLabel(unresolved,unresolved.tasks[0],[{...uncertainActivity,workflow_run_id:'other'}]),'执行回执待核对');
+assert.notEqual(missionStatusLabel({...unresolved,status:'completed'}),'执行回执待核对');
+const workflowItem = (id:string,status:string,error='') => ({workflow_id:id,workflow_name:id,
+  run:{run_id:id,status,error,created_at:'2026-11-24T00:00:00Z'},waiting_kind:'external_wait'}) as WorkflowCenterSnapshot['runs'][number];
+const unknownItem=workflowItem('unknown','waiting','MISSION_EXECUTOR_DELIVERY_UNCERTAIN: inspect first');
+assert.equal(workflowActivity([unknownItem]).runningCount,0);
+assert.equal(workflowActivity([unknownItem]).summary?.stage,'执行回执待核对');
+assert.equal(workflowActivity([unknownItem]).summary?.status,'waiting');
+assert.equal(workflowActivity([unknownItem,workflowItem('queued','queued'),workflowItem('live','running')]).summary?.runId,'live');
+assert.equal(workflowActivity([unknownItem,workflowItem('live','running')]).runningCount,1);
+assert.equal(workflowActivity([workflowItem('q','queued')]).summary?.stage,'等待执行');
+assert.equal(workflowActivity([workflowItem('done','completed')]).summary,null);
+assert.equal(workflowActivity([]).summary,null);
+console.log('R122 current delivery uncertainty and queued/running/waiting summary checks passed');

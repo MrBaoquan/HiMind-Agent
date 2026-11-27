@@ -1,0 +1,188 @@
+//! Launch-local identity for the existing managed ACP process, not a new owner.
+use super::{Backend, ExecutionAccess, Installation, Installed};
+use crate::runtime::acp::launch::Executable;
+use crate::store::local_runs::session_executor::{
+    BindingSchema, ExecutableHashScope, ExecutionType, ExecutorInstance, ExecutorVersion,
+    SessionExecutorBinding, VersionSource,
+};
+use serde_json::Value;
+use sha2::{Digest, Sha256};
+use std::{path::Path, process::Command};
+
+pub(crate) struct Launch {
+    pub command: Command,
+    executable: Executable,
+    pub binding: SessionExecutorBinding,
+}
+
+impl Launch {
+    pub(crate) fn prepare(
+        installation: &Installation,
+        workspace: &Path,
+        access: ExecutionAccess,
+    ) -> Result<Self, String> {
+        let template = installation.acp_command_with_access(workspace, access)?;
+        let executable = Executable::capture(
+            template
+                .get_program()
+                .to_str()
+                .ok_or("SESSION_EXECUTOR_BINDING_INVALID")?,
+        )
+        .map_err(|_| "SESSION_EXECUTOR_EXECUTABLE_UNAVAILABLE")?;
+        // Preserve the command's native arguments, explicit environment changes
+        // and cwd. Only its program is pinned to the observed canonical file.
+        // Stdio and the existing native write-lease overlay are applied later.
+        let mut command = Command::new(executable.path());
+        command.args(template.get_args());
+        if let Some(cwd) = template.get_current_dir() {
+            command.current_dir(cwd);
+        }
+        for (key, value) in template.get_envs() {
+            match value {
+                Some(value) => {
+                    command.env(key, value);
+                }
+                None => {
+                    command.env_remove(key);
+                }
+            }
+        }
+        crate::runtime::process::configure_hidden_process(&mut command);
+        let (source, configured) = match &installation.0 {
+            Installed::Harness(_) => ("official_deepseek_harness_installation".to_owned(), None),
+            Installed::OpenCode { profile, .. } => (
+                if profile.source.is_empty() {
+                    "managed_opencode_profile".to_owned()
+                } else {
+                    profile.source.clone()
+                },
+                (!profile.version.is_empty()).then(|| profile.version.clone()),
+            ),
+            #[cfg(test)]
+            Installed::ProtocolFixture { .. } => ("synthetic_protocol_fixture".to_owned(), None),
+        };
+        let args: Vec<_> = template
+            .get_args()
+            .map(|arg| arg.to_str().ok_or("SESSION_EXECUTOR_BINDING_INVALID"))
+            .collect::<Result<_, _>>()?;
+        // Harness's bearer comes from the existing protected registered source.
+        // Do not inspect or retain its value in installation identity. Its native
+        // content-addressed profile path already binds route/model/permissions.
+        let env: Vec<_> = template
+            .get_envs()
+            .filter(|(key, _)| {
+                installation.backend() != Backend::Harness
+                    || [
+                        "ELECTRON_RUN_AS_NODE",
+                        "DSH_HOME",
+                        "DSH_PERMISSION_MODE",
+                        "DSH_TELEMETRY_DISABLED",
+                    ]
+                    .iter()
+                    .any(|allowed| key == allowed)
+            })
+            .map(|(key, value)| {
+                Ok((
+                    key.to_str().ok_or("SESSION_EXECUTOR_BINDING_INVALID")?,
+                    value
+                        .map(|v| v.to_str().ok_or("SESSION_EXECUTOR_BINDING_INVALID"))
+                        .transpose()?,
+                ))
+            })
+            .collect::<Result<_, &str>>()?;
+        let configuration_sha256 = format!(
+            "{:x}",
+            Sha256::digest(
+                serde_json::to_vec(&(
+                    installation.backend().provider(),
+                    &source,
+                    &configured,
+                    args,
+                    env,
+                    workspace
+                ))
+                .map_err(|_| "SESSION_EXECUTOR_BINDING_INVALID")?
+            )
+        );
+        let binding = SessionExecutorBinding {
+            schema_version: BindingSchema::V1,
+            instance: ExecutorInstance {
+                provider_id: installation.backend().provider().into(),
+                instance_id: installation.instance_id().into(),
+                execution_type: ExecutionType::Acp,
+                configuration_source: source,
+                configuration_sha256,
+                executable: executable.path().to_path_buf(),
+                executable_sha256: executable.sha256().to_owned(),
+                executable_hash_scope: ExecutableHashScope::LauncherFileOnly,
+            },
+            version: ExecutorVersion {
+                configured,
+                reported_name: None,
+                reported_version: None,
+                source: None,
+            },
+            observed_at: chrono::Utc::now().to_rfc3339(),
+        };
+        binding.validate(installation.backend().provider())?;
+        Ok(Self {
+            command,
+            executable,
+            binding,
+        })
+    }
+
+    pub(crate) fn validate_file(&self) -> Result<(), String> {
+        self.executable
+            .validate()
+            .map_err(|_| "SESSION_EXECUTOR_EXECUTABLE_CHANGED".into())
+    }
+
+    pub(crate) fn verify_before_spawn(
+        &self,
+        expected: Option<&SessionExecutorBinding>,
+    ) -> Result<(), String> {
+        self.validate_file()?;
+        if let Some(expected) = expected {
+            expected.validate(&self.binding.instance.provider_id)?;
+            if expected.instance != self.binding.instance
+                || expected.version.configured != self.binding.version.configured
+            {
+                return Err("SESSION_EXECUTOR_BINDING_CONFLICT".into());
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn initialized(
+        &mut self,
+        reply: &Value,
+        expected: Option<&SessionExecutorBinding>,
+    ) -> Result<(), String> {
+        let text = |key: &str| -> Result<Option<String>, String> {
+            let Some(value) = reply["agentInfo"].get(key) else {
+                return Ok(None);
+            };
+            let value = value
+                .as_str()
+                .filter(|value| {
+                    !value.is_empty()
+                        && value.trim() == *value
+                        && value.len() <= 512
+                        && !value.chars().any(char::is_control)
+                })
+                .ok_or("SESSION_EXECUTOR_BINDING_INVALID")?;
+            Ok(Some(value.to_owned()))
+        };
+        self.binding.version.reported_name = text("name")?;
+        self.binding.version.reported_version = text("version")?;
+        self.binding.version.source = (self.binding.version.reported_name.is_some()
+            || self.binding.version.reported_version.is_some())
+        .then_some(VersionSource::AcpInitialize);
+        self.binding.validate(&self.binding.instance.provider_id)?;
+        if let Some(expected) = expected {
+            expected.ensure_matches(&self.binding)?;
+        }
+        Ok(())
+    }
+}

@@ -13,16 +13,18 @@ pub(crate) enum SessionSource {
     ClaudeCode,
     Codex,
     OpenCode,
+    DeepSeekHarness,
     External(String),
 }
 
 impl SessionSource {
-    pub(crate) const ALL: [Self; 5] = [
+    pub(crate) const ALL: [Self; 6] = [
         Self::Dsh,
         Self::Acp,
         Self::ClaudeCode,
         Self::Codex,
         Self::OpenCode,
+        Self::DeepSeekHarness,
     ];
 
     pub(crate) fn id(&self) -> &str {
@@ -32,6 +34,7 @@ impl SessionSource {
             Self::ClaudeCode => "claude_code",
             Self::Codex => "codex",
             Self::OpenCode => "opencode",
+            Self::DeepSeekHarness => "deepseek-harness",
             Self::External(id) => id,
         }
     }
@@ -43,6 +46,7 @@ impl SessionSource {
             Self::ClaudeCode => "Claude Code",
             Self::Codex => "Codex",
             Self::OpenCode => "OpenCode",
+            Self::DeepSeekHarness => "DeepSeek Harness",
             Self::External(id) => match id.as_str() {
                 "claude-desktop" => "Claude Desktop",
                 "github-copilot" => "GitHub Copilot",
@@ -70,6 +74,7 @@ impl TryFrom<String> for SessionSource {
             "claude_code" | "claude-code" => Self::ClaudeCode,
             "codex" => Self::Codex,
             "opencode" | "open_code" => Self::OpenCode,
+            "deepseek-harness" => Self::DeepSeekHarness,
             _ if !id.is_empty()
                 && id.len() <= 64
                 && id.as_bytes()[0].is_ascii_alphanumeric()
@@ -207,8 +212,18 @@ pub(crate) struct SessionTranscriptMessage {
     pub role: String,
     pub content: String,
     pub timestamp: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub execution: Option<SessionExecutionTiming>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub files: Vec<crate::session_history_tools::HistoryFile>,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) struct SessionExecutionTiming {
+    pub basis: String,
+    pub started_at_ms: i64,
+    pub completed_at_ms: i64,
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
@@ -246,6 +261,7 @@ pub(crate) fn paired_transcript_page(
                 ("assistant", &turns[turn_index].1)
             };
             SessionTranscriptMessage {
+                execution: None,
                 files: Vec::new(),
                 id: format!("{turn_index}:{role}"),
                 role: role.to_string(),
@@ -400,6 +416,7 @@ fn dsh_transcript_message(value: &Value, index: usize) -> Option<SequencedTransc
     Some(SequencedTranscriptMessage {
         sequence,
         message: SessionTranscriptMessage {
+            execution: None,
             files: Vec::new(),
             id,
             role: role.to_string(),
@@ -742,6 +759,7 @@ mod tests {
                 SourceAvailability::Available,
                 SourceAvailability::Partial,
                 SourceAvailability::Error,
+                SourceAvailability::Available,
             ];
             let history = SessionHistorySnapshot {
                 sessions: sources

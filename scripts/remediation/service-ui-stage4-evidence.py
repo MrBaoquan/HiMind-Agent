@@ -28,7 +28,9 @@ def write_json(path, content):
 
 def capture(command):
     started = datetime.now(timezone.utc).isoformat()
-    completed = subprocess.run(command, cwd=ROOT, shell=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=dict(os.environ, PYTHONDONTWRITEBYTECODE='1'))
+    is_python = command.startswith('python ')
+    argv = [sys.executable, command.removeprefix('python ')] if is_python else command
+    completed = subprocess.run(argv, cwd=ROOT, shell=not is_python, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=dict(os.environ, PYTHONDONTWRITEBYTECODE='1'))
     return dict(command=command, exit_code=completed.returncode, started_at=started, finished_at=datetime.now(timezone.utc).isoformat(), classification='current-worker-execution', test_summary=None), completed.stdout
 
 

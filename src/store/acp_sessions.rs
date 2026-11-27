@@ -512,13 +512,21 @@ mod tests {
 
     #[test]
     fn session_turn_timestamps_are_optional_for_legacy_and_survive_encrypted_storage() {
-        let legacy:StoredAcpTurn=serde_json::from_str(r#"{"user":"old","assistant":"answer"}"#).unwrap();
-        assert_eq!(legacy.user_at,None);assert_eq!(legacy.assistant_at,None);
-        let root=temp_root();
-        let mut session=StoredAcpSession::new("timestamped".into(),"G:/synthetic".into());
-        session.turns.push(StoredAcpTurn{user:"new".into(),assistant:"reply".into(),user_at:Some(1794880000),assistant_at:Some(1794880060)});
-        save_at(&root,&session).unwrap();assert_eq!(load_at(&root,"timestamped").unwrap(),Some(session));
-        let _=std::fs::remove_dir_all(root);
+        let legacy: StoredAcpTurn =
+            serde_json::from_str(r#"{"user":"old","assistant":"answer"}"#).unwrap();
+        assert_eq!(legacy.user_at, None);
+        assert_eq!(legacy.assistant_at, None);
+        let root = temp_root();
+        let mut session = StoredAcpSession::new("timestamped".into(), "G:/synthetic".into());
+        session.turns.push(StoredAcpTurn {
+            user: "new".into(),
+            assistant: "reply".into(),
+            user_at: Some(1794880000),
+            assistant_at: Some(1794880060),
+        });
+        save_at(&root, &session).unwrap();
+        assert_eq!(load_at(&root, "timestamped").unwrap(), Some(session));
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]

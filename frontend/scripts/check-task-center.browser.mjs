@@ -5,13 +5,10 @@ import { dirname, resolve } from 'node:path';
 import { mkdirSync, writeFileSync } from 'node:fs';
 import { createServer } from 'vite';
 import react from '@vitejs/plugin-react';
-import {execFileSync} from 'node:child_process';
 import {createRuntime} from './remediation/service-ui-runtime.mjs';
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
-const runtime = createRuntime('browser');
+const runtime = createRuntime('browser', { shortTemporary: true });
 const evidence = runtime.directory;
-const shortTemporary=execFileSync('python',['-c','import ctypes,sys; b=ctypes.create_unicode_buffer(32768); assert ctypes.windll.kernel32.GetShortPathNameW(sys.argv[1],b,len(b)); print(b.value)',runtime.temporary],{encoding:'utf8',windowsHide:true}).trim();
-Object.assign(process.env,{TEMP:shortTemporary,TMP:shortTemporary,TMPDIR:shortTemporary});
 mkdirSync(evidence, {recursive:true});
 const require = createRequire(import.meta.url);
 const { chromium } = process.env.PLAYWRIGHT_MODULE
@@ -104,6 +101,8 @@ try {
  assert.ok(scrollBefore>500);
  await page.locator('[data-task-id="activity:filler-20"]').getByRole('button',{name:'查看运行'}).click();
  await page.getByRole('heading',{name:'工作流运行',exact:true}).waitFor();
+ await page.locator('.workflow-run-context').getByText('未记录模型信息',{exact:true}).waitFor();
+ assert.equal(await page.locator('.workflow-run-context').getByText('该运行未调用 AI',{exact:true}).count(),0,'missing workflow definition is not proof that no AI was called');
  await page.getByRole('button',{name:'返回我的任务',exact:true}).click();
  await rows.first().waitFor();
  assert.equal(await search.inputValue(),'报告');
@@ -124,6 +123,6 @@ try {
  assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth+1),true);
  assert.deepEqual(await page.evaluate(()=>window.fixtureMutations),['confirm-memory-only']);
  assert.deepEqual(errors,[]);
- writeFileSync(resolve(evidence,'task-center-browser-result.json'),JSON.stringify({passed:true,checks:['single-list','explicit-ownership','unknown-visible','attention-user-only','shared-todo-id','memory-confirm-clears-inbox-and-badge','two-workbench-tabs-contextual-details','delivery-evidence','optional-export','attempt-hierarchy','real-workflow-detail-return','search-workspace-scroll-restored','desktop-mobile-layout'],pageErrors:errors},null,2));
+ writeFileSync(resolve(evidence,'task-center-browser-result.json'),JSON.stringify({passed:true,checks:['single-list','explicit-ownership','unknown-visible','attention-user-only','shared-todo-id','memory-confirm-clears-inbox-and-badge','two-workbench-tabs-contextual-details','delivery-evidence','optional-export','attempt-hierarchy','real-workflow-detail-return','missing-workflow-model-is-unknown','search-workspace-scroll-restored','desktop-mobile-layout'],pageErrors:errors},null,2));
  console.log('Task center browser integration passed');
 } finally {await browser.close();await server.close();}

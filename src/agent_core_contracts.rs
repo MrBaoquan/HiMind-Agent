@@ -8,6 +8,56 @@ pub(crate) const RUNTIME_EVENT_SCHEMA_VERSION: &str = "runtime_event.v1";
 pub(crate) const RUN_PROJECTION_SCHEMA_VERSION: &str = "run_projection.v1";
 const MAX_AI_CLIENT_ID_BYTES: usize = 160;
 
+/// Host-only, content-free diagnostics for a spent private delivery permit.
+/// No deserializer or owned text: business input cannot supply an error body.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct PrivateMissionSendError {
+    pub(crate) code: &'static str,
+    pub(crate) send_class: &'static str,
+    pub(crate) cancel_code: Option<&'static str>,
+}
+
+impl std::fmt::Display for PrivateMissionSendError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "CODEX_MISSION_PROPOSAL_SEND: {} ({})",
+            self.code, self.send_class
+        )
+    }
+}
+impl std::error::Error for PrivateMissionSendError {}
+
+impl PrivateMissionSendError {
+    pub(crate) fn append_to(&self, payload: &mut Value) {
+        // This is only diagnostic metadata, never a delivery or retry verdict.
+        if !self.code.starts_with("CODEX_")
+            || self.code.len() > 128
+            || !self
+                .code
+                .bytes()
+                .all(|b| b.is_ascii_uppercase() || b == b'_')
+            || !matches!(self.send_class, "hold" | "not_sent")
+        {
+            return;
+        }
+        payload["diagnostic_code"] = Value::from(self.code);
+        payload["diagnostic_send_class"] = Value::from(self.send_class);
+        if let Some(code) = self.cancel_code.filter(|code| {
+            matches!(
+                *code,
+                "canceled_reader_error"
+                    | "mission_stop"
+                    | "authority_recheck_error"
+                    | "authority_sqlite_busy"
+                    | "authority_sqlite_locked"
+            )
+        }) {
+            payload["diagnostic_cancel_code"] = Value::from(code);
+        }
+    }
+}
+
 /// Normalize protocol handshake metadata into a stable, non-secret audit ID.
 pub(crate) fn external_ai_client_id(protocol: &str, name: &str, version: &str) -> String {
     let protocol = normalize_attribution_component(protocol, 24);
@@ -48,6 +98,9 @@ fn normalize_attribution_component(value: &str, max_bytes: usize) -> String {
 pub(crate) enum InteractionSource {
     Dashboard,
     Dingtalk,
+    // Persisted channel attribution is not a trusted invocation source or
+    // permission for the Workflow runtime to recover channel-owned work.
+    Channel,
     Mcp,
     Acp,
     Cli,
@@ -373,6 +426,20 @@ pub(crate) struct LocalRun {
 }
 
 impl LocalRun {
+    pub(crate) const DELIVERY_UNCERTAIN: &'static str = "MISSION_EXECUTOR_DELIVERY_UNCERTAIN";
+
+    pub(crate) fn is_mission_workflow(&self) -> bool {
+        self.execution_plan
+            .as_ref()
+            .is_some_and(|plan| plan.workflow_id.starts_with("com.himind.mission."))
+    }
+
+    pub(crate) fn awaits_delivery_reconciliation(&self) -> bool {
+        self.status == LocalRunStatus::Waiting
+            && self.pause_kind == RunPauseKind::External
+            && self.error.starts_with(Self::DELIVERY_UNCERTAIN)
+    }
+
     pub(crate) fn validate(&self) -> Result<(), String> {
         require_schema_version("local run", &self.schema_version, LOCAL_RUN_SCHEMA_VERSION)?;
         require_text("run_id", &self.run_id)?;
@@ -631,6 +698,49 @@ mod tests {
     #[test]
     fn local_run_roundtrip_is_valid() {
         run().validate().unwrap();
+    }
+
+    #[test]
+    fn channel_source_roundtrips_against_published_schemas_without_unknown_fallback() {
+        let mut envelope = interaction();
+        envelope.source = InteractionSource::Channel;
+        let mut local_run = run();
+        local_run.source = InteractionSource::Channel;
+        for (value, source) in [
+            (
+                serde_json::to_value(&envelope).unwrap(),
+                include_str!("../contracts/agent-core/v1/interaction-envelope.schema.json"),
+            ),
+            (
+                serde_json::to_value(&local_run).unwrap(),
+                include_str!("../contracts/agent-core/v1/local-run.schema.json"),
+            ),
+        ] {
+            assert_eq!(value["source"], "channel");
+            let schema: Value = serde_json::from_str(source).unwrap();
+            jsonschema::validator_for(&schema)
+                .unwrap()
+                .validate(&value)
+                .unwrap();
+        }
+        assert_eq!(
+            serde_json::from_value::<InteractionEnvelope>(serde_json::to_value(envelope).unwrap())
+                .unwrap()
+                .source,
+            InteractionSource::Channel,
+        );
+        assert_eq!(
+            serde_json::from_value::<LocalRun>(serde_json::to_value(&local_run).unwrap())
+                .unwrap()
+                .source,
+            InteractionSource::Channel,
+        );
+        let mut unknown = serde_json::to_value(local_run).unwrap();
+        unknown["source"] = json!("future_unrecognized_origin");
+        assert!(serde_json::from_value::<LocalRun>(unknown).is_err());
+        assert!(
+            serde_json::from_str::<InteractionSource>("\"future_unrecognized_origin\"").is_err()
+        );
     }
 
     #[test]

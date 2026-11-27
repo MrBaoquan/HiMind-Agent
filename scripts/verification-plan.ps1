@@ -17,11 +17,16 @@ function Get-AgentVerificationImpact {
         elseif ($name -match '^integrations/vscode-himind-ai/') {
             $integration = $true; $reason = 'VS Code adapter: its dependencies and integration tests.'
         }
-        elseif ($name -match '^scripts/(?:build(?:-support|-pipeline|-cache)?|verify|verification-plan|check-build(?:-[a-z-]+)?|deploy-local|check-deploy-local|runtime-bundle)\.ps1$') {
+        elseif ($name -match '^scripts/(?:package|build-installer|publish-github-release|verify-agent-release-pair|check-external-agent-package)\.ps1$|^installer/himind-agent\.nsi$') {
+            [void]$checks.Add('check-external-agent-package.ps1')
+            $reason = 'Agent distribution boundary: real isolated package, NSIS compile and signed release pair.'
+        }
+        elseif ($name -match '^scripts/(?:build(?:-support|-pipeline|-cache|-python)?|run-python|verify|verification-plan|check-build(?:-[a-z-]+)?|deploy-local|check-deploy-local|runtime-bundle)\.ps1$') {
             [void]$checks.Add('check-build-support.ps1')
             [void]$checks.Add('check-build-pipeline.ps1')
-            if ($name -match 'cache|^scripts/(build-support|build-pipeline|verification-plan)\.ps1$') { [void]$checks.Add('check-build-cache.ps1') }
-            if ($name -match 'deploy|runtime-bundle|^scripts/(build-support|build-pipeline|verification-plan)\.ps1$') { [void]$checks.Add('check-deploy-local.ps1') }
+            if ($name -match 'cache|^scripts/(build-support|build-pipeline|build-python|verification-plan)\.ps1$') { [void]$checks.Add('check-build-cache.ps1') }
+            if ($name -match 'deploy|runtime-bundle|^scripts/(build-support|build-pipeline|build-python|verification-plan)\.ps1$') { [void]$checks.Add('check-deploy-local.ps1') }
+            if ($name -match '^scripts/(build-support|build-pipeline|build-python|verification-plan)\.ps1$') { [void]$checks.Add('check-external-agent-package.ps1') }
             $reason = 'Build tooling: PowerShell syntax and isolated pipeline fixtures.'
         }
         elseif ($name -match '^src/(?:launcher|updater|mcp_bridge_main|mcp_bridge|mcp_ipc|mcp_pipe|install_layout)\.rs$') {
@@ -139,7 +144,7 @@ function Invoke-BuildScriptChecks {
         }
     }
     foreach ($check in $Checks) {
-        if ($check -notin @('check-build-support.ps1','check-build-pipeline.ps1','check-build-cache.ps1','check-deploy-local.ps1')) { throw "Unknown isolated check: $check" }
+        if ($check -notin @('check-build-support.ps1','check-build-pipeline.ps1','check-build-cache.ps1','check-deploy-local.ps1','check-external-agent-package.ps1')) { throw "Unknown isolated check: $check" }
         $path = Join-Path $Repository "scripts/$check"
         if (-not (Test-Path -LiteralPath $path)) { throw "Required script check missing: $check" }
         Invoke-BuildStep $Context ($check -replace '\.ps1$','') $identity {

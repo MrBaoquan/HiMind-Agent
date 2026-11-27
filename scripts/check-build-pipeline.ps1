@@ -3,7 +3,7 @@
 param([string]$FixtureRoot)
 $ErrorActionPreference = 'Stop'
 $previousKeys=@{}
-foreach($name in @('HIMIND_SIGNING_PUBLIC_KEY_PATH','HIMIND_EXTENSION_SIGNING_PUBLIC_KEY_PATH')){$previousKeys[$name]=[Environment]::GetEnvironmentVariable($name,'Process')}
+foreach($name in @('HIMIND_SIGNING_PUBLIC_KEY_PATH','HIMIND_EXTENSION_SIGNING_PUBLIC_KEY_PATH','HIMIND_SIGNING_KEY_ID','HIMIND_EXTENSION_SIGNING_KEY_ID')){$previousKeys[$name]=[Environment]::GetEnvironmentVariable($name,'Process')}
 try {
 . (Join-Path $PSScriptRoot 'build-pipeline.ps1')
 if (-not $FixtureRoot) { $FixtureRoot = Join-Path (Split-Path -Parent $PSScriptRoot) 'target\build-pipeline-tests' }
@@ -50,21 +50,33 @@ fn main() {
     println!("{}", include_str!("../frontend/dist/index.html"));
     println!("{}", include_str!(concat!(env!("OUT_DIR"), "/embedded-build.json")));
     println!("{}", include_str!(concat!(env!("OUT_DIR"), "/embedded-update-public-key.pem")));
+    println!("{}", env!("HIMIND_FIXTURE_BUILD_SCRIPT_MARKER"));
 }
 #[test]
 fn verifies_fixture() {
-    assert_eq!(2 + 2, 4);
+    let python = std::path::PathBuf::from(std::env::var_os("HIMIND_HOST_PYTHON").unwrap());
+    assert!(python.is_absolute());
+    assert!(std::env::var_os("PYTHONHOME").is_none());
+    assert!(std::env::var_os("PYTHONPATH").is_none());
+    assert!(std::env::var_os("PYTHONOPTIMIZE").is_none());
+    assert!(std::env::var_os("PYTHONINSPECT").is_none());
+    assert!(std::env::var_os("PYTHONIOENCODING").is_none());
+    assert!(std::process::Command::new(python)
+        .args(["-I", "-c", "import sqlite3; assert sqlite3.connect(':memory:').execute('select 42').fetchone() == (42,)"])
+        .status().unwrap().success());
 }
 '@
 # Exercise the real key/Git watch code with only Tauri packaging replaced by
-# a no-op in this dependency-free fixture. Actual Agent packaging runs separately.
-Write-Fixture 'build.rs' ("mod tauri_build { pub fn build() {} }`n" + [IO.File]::ReadAllText((Join-Path (Split-Path -Parent $PSScriptRoot) 'build.rs')))
+# a marker in this dependency-free fixture. Actual Agent packaging runs separately.
+Write-Fixture 'build.rs' ('mod tauri_build { pub fn build() { println!("cargo:rustc-env=HIMIND_FIXTURE_BUILD_SCRIPT_MARKER=build-script-a"); } }' + "`n" + [IO.File]::ReadAllText((Join-Path (Split-Path -Parent $PSScriptRoot) 'build.rs')))
 & rustfmt --edition 2021 (Join-Path $repository 'build.rs')
 Copy-Item -LiteralPath (Join-Path (Split-Path -Parent $PSScriptRoot) 'icons/icon.ico') -Destination (Join-Path $repository 'icons/icon.ico')
 $keyPath=Join-Path $fixture 'fixture-public-key.pem'
 [IO.File]::WriteAllText($keyPath,'fixture-public-key')
 $env:HIMIND_SIGNING_PUBLIC_KEY_PATH=$keyPath
 $env:HIMIND_EXTENSION_SIGNING_PUBLIC_KEY_PATH=$keyPath
+$env:HIMIND_SIGNING_KEY_ID='fixture-update'
+$env:HIMIND_EXTENSION_SIGNING_KEY_ID='fixture-extension'
 foreach ($file in @('mcp','launcher','updater')) { Write-Fixture "src\$file.rs" "fn main() {`n    println!(`"fixture` temporary` binary`");`n}`n" }
 Write-Fixture 'frontend\package.json' '{"name":"build-fixture-ui","version":"1.0.0","scripts":{"build":"node build.cjs","check:ui":"node check.cjs"}}'
 Write-Fixture 'frontend\package-lock.json' '{"name":"build-fixture-ui","version":"1.0.0","lockfileVersion":3,"requires":true,"packages":{"":{"name":"build-fixture-ui","version":"1.0.0"}}}'
@@ -84,17 +96,109 @@ $docs = Invoke-AgentBuildPipeline -Repository $repository -BuildRoot $storage -B
 Assert-Pipeline ($docs.result -eq 'PASS' -and $docs.steps.Count -eq 0 -and -not $docs.manifest -and -not $docs.full_tests) 'Docs-only affected started application checks'
 Remove-Item -LiteralPath (Join-Path $repository 'README.md')
 $checks.Add('docs-only-affected-no-application-toolchain')
-$cold = Invoke-AgentBuildPipeline -Repository $repository -BuildRoot $storage -Mode candidate -Build -Configuration debug -SkipRuntimeBundle
+$pythonVariable = [Environment]::GetEnvironmentVariable('HIMIND_HOST_PYTHON','Process')
+$pythonHome = [Environment]::GetEnvironmentVariable('PYTHONHOME','Process')
+$pythonPath = [Environment]::GetEnvironmentVariable('PYTHONPATH','Process')
+$pythonOptimize = [Environment]::GetEnvironmentVariable('PYTHONOPTIMIZE','Process')
+$pythonInspect = [Environment]::GetEnvironmentVariable('PYTHONINSPECT','Process')
+$pythonIO = [Environment]::GetEnvironmentVariable('PYTHONIOENCODING','Process')
+$uvRoot = [Environment]::GetEnvironmentVariable('UV_PYTHON_INSTALL_DIR','Process')
+$appData = $env:APPDATA
+$originalPath = $env:PATH
+$windowsApps = Join-Path $fixture 'WindowsApps'
+[IO.Directory]::CreateDirectory($windowsApps) | Out-Null
+$alias = Join-Path $windowsApps 'python.exe'
+# A real executable under the alias path ensures the path rule is exercised.
+Copy-Item -LiteralPath (Get-Command pwsh -CommandType Application | Select-Object -First 1).Source -Destination $alias
+try {
+    $env:HIMIND_HOST_PYTHON = $alias
+    $preflight = Get-BuildMachineReport $repository $storage -RequirePython
+    Assert-Pipeline (-not $preflight.ready -and ($preflight.issues -join ' ') -match 'no fallback') 'Explicit Store alias did not fail preflight'
+    $env:HIMIND_HOST_PYTHON = $pythonVariable
+    $env:PATH = "$windowsApps;$originalPath"
+    $env:PYTHONHOME = (Join-Path $fixture 'missing-python-home')
+    $env:PYTHONPATH = (Join-Path $fixture 'unused-python-path')
+    $env:PYTHONOPTIMIZE = '2'
+    $env:PYTHONINSPECT = '1'
+    $env:PYTHONIOENCODING = 'ascii'
+    $pythonProbe = Join-Path $fixture 'Python probe 含空格.py'
+    [IO.File]::WriteAllText($pythonProbe, @'
+import os, sqlite3, subprocess, sys
+assert os.path.samefile(sys.executable, os.environ["HIMIND_HOST_PYTHON"])
+assert all(key not in os.environ for key in ("PYTHONHOME", "PYTHONPATH", "PYTHONOPTIMIZE", "PYTHONINSPECT", "PYTHONIOENCODING"))
+assert sys.flags.optimize == sys.flags.inspect == 0 and sys.flags.utf8_mode and sys.argv[1:] == ["text with spaces"]
+assert sqlite3.connect(":memory:").execute("select 42").fetchone() == (42,)
+assert subprocess.check_output([sys.executable, "-c", "print(chr(20013))"]).decode("utf-8").strip() == chr(20013)
+sys.exit(7)
+'@)
+    $runner = Join-Path $PSScriptRoot 'run-python.ps1'
+    & pwsh -NoProfile -File $runner $pythonProbe 'text with spaces'
+    Assert-Pipeline ($LASTEXITCODE -eq 7) 'Repository Python runner lost the interpreter, environment, arguments, or exit status'
+    $checks.Add('repository-python-runner-uses-verified-interpreter-and-preserves-exit-code')
+
+    # Resolve a custom uv tree with no minor-version junction, no uv on PATH,
+    # a broken newer patch, and a Store placeholder.
+    $selected = Resolve-BuildPython -Repository $repository
+    $uvFixture = Join-Path $fixture 'custom uv 含空格'
+    $newer = Join-Path $uvFixture 'cpython-3.12.999999999-windows-x86_64-none'
+    [IO.Directory]::CreateDirectory($newer) | Out-Null
+    [IO.File]::WriteAllText((Join-Path $newer 'python.exe'), 'broken installation')
+    New-Item -ItemType Junction -Path (Join-Path $uvFixture 'cpython-3.12.9-windows-x86_64-none') -Target (Split-Path -Parent $selected.path) | Out-Null
+    $env:UV_PYTHON_INSTALL_DIR = $uvFixture
+    $env:HIMIND_HOST_PYTHON = $null
+    $env:APPDATA = $fixture
+    $env:PATH = "$windowsApps;$env:SystemRoot\System32"
+    $custom = Resolve-BuildPython -Repository $repository
+    Assert-Pipeline ($custom.path -eq $selected.path) 'Custom uv directory without a minor-version junction did not find the verified patch'
+    $checks.Add('managed-python-without-version-junction-or-uv-on-path')
+
+    # A junction that resolves into the repository must be rejected before launch.
+    $link = Join-Path $fixture 'linked Python override'
+    New-Item -ItemType Junction -Path $link -Target $repository | Out-Null
+    Copy-Item -LiteralPath $selected.path -Destination (Join-Path $repository 'python.exe')
+    try {
+        $env:HIMIND_HOST_PYTHON = Join-Path $link 'python.exe'
+        Assert-PipelineRejected { Resolve-BuildPython -Repository $repository } 'Linked in-worktree Python was accepted'
+        Assert-Pipeline ((Resolve-BuildPythonPath -Path $env:HIMIND_HOST_PYTHON) -eq (Join-Path $repository 'python.exe')) 'Preflight did not resolve the linked checkout before probing'
+        $checks.Add('python-preflight-resolves-links-before-checking-the-worktree-boundary')
+    }
+    finally {
+        Remove-Item -LiteralPath (Join-Path $repository 'python.exe')
+        Exit-BuildEnvironment @{HIMIND_HOST_PYTHON=$pythonVariable;UV_PYTHON_INSTALL_DIR=$uvRoot;APPDATA=$appData;PATH="$windowsApps;$originalPath"}
+    }
+
+    $cold = Invoke-AgentBuildPipeline -Repository $repository -BuildRoot $storage -Mode candidate -Build -Configuration debug
+    Assert-Pipeline ($env:PYTHONHOME -eq (Join-Path $fixture 'missing-python-home') -and
+        $env:PYTHONPATH -eq (Join-Path $fixture 'unused-python-path') -and $env:PYTHONOPTIMIZE -eq '2' -and
+        $env:PYTHONINSPECT -eq '1' -and $env:PYTHONIOENCODING -eq 'ascii' -and
+        [Environment]::GetEnvironmentVariable('HIMIND_HOST_PYTHON','Process') -eq $pythonVariable) 'Verification did not restore the caller Python environment'
+    $checks.Add('python-preflight-rejects-store-alias-and-binds-real-child-without-global-changes')
+}
+finally {
+    Exit-BuildEnvironment @{HIMIND_HOST_PYTHON=$pythonVariable;PYTHONHOME=$pythonHome;PYTHONPATH=$pythonPath;PYTHONOPTIMIZE=$pythonOptimize;PYTHONINSPECT=$pythonInspect;PYTHONIOENCODING=$pythonIO;UV_PYTHON_INSTALL_DIR=$uvRoot;APPDATA=$appData;PATH=$originalPath}
+}
 Assert-Pipeline ($cold.result -eq 'PASS' -and $cold.full_tests) 'Cold fixture failed'
 Assert-Pipeline ($cold.machine.ready -and $cold.machine.tool_versions.node -and $cold.machine.tool_versions.rustc) 'Candidate omitted its successful machine/toolchain compatibility report'
 [void](Read-BuildManifest $cold.manifest -RequireVerification)
+$coldManifest = Read-BuildManifest $cold.manifest -RequireVerification
+Assert-Pipeline ($cold.machine.python.executable_sha256 -eq (Get-BuildFileHash $cold.machine.python.path) -and
+    $coldManifest.tools.python.runtime_sha256 -eq $cold.machine.python.runtime_sha256) 'Candidate omitted the tested interpreter identity'
+Assert-Pipeline ((Get-BuildHash $coldManifest.runtime) -eq (Get-BuildHash (Get-AgentRuntimePolicy))) 'Candidate omitted external-clients runtime policy'
+$legacyPath = Join-Path (Split-Path -Parent $cold.manifest) 'legacy-bundled-manifest.json'
+$legacyManifest = Get-Content -LiteralPath $cold.manifest -Raw | ConvertFrom-Json -AsHashtable
+foreach ($legacyPolicy in @($null, @{directory='legacy-runtime';package_sha256=('a'*64)}, @{schema='himind.agent-runtime-policy.v1';mode='external-clients';bundled=$true})) {
+    $legacyManifest.runtime = $legacyPolicy
+    Write-BuildJson $legacyPath $legacyManifest
+    Assert-PipelineRejected { Read-BuildManifest $legacyPath } 'Legacy/bundled receipt was accepted'
+}
+$checks.Add('external-clients-default-and-legacy-bundled-receipt-rejected')
 $checks.Add('actual-rust-npm-cold-candidate')
-$hot = Invoke-AgentBuildPipeline -Repository $repository -BuildRoot $storage -Mode candidate -Build -Configuration debug -SkipRuntimeBundle
+$hot = Invoke-AgentBuildPipeline -Repository $repository -BuildRoot $storage -Mode candidate -Build -Configuration debug
 Assert-Pipeline (@($hot.steps | Where-Object {$_.disposition -ne 'REUSED'}).Count -eq 0) 'Unchanged candidate repeated build/test/install'
 $checks.Add('identical-candidate-all-steps-reused')
 $childScript=Join-Path $fixture 'second-process.ps1'
 $pipelinePath=(Join-Path $PSScriptRoot 'build-pipeline.ps1').Replace("'","''")
-[IO.File]::WriteAllText($childScript,("`$ErrorActionPreference='Stop'`n. '$pipelinePath'`n`$r=Invoke-AgentBuildPipeline -Repository '"+$repository.Replace("'","''")+"' -BuildRoot '"+$storage.Replace("'","''")+"' -Mode candidate -Build -Configuration debug -SkipRuntimeBundle`nWrite-BuildJson '"+(Join-Path $fixture 'second-process.json').Replace("'","''")+"' `$r"))
+[IO.File]::WriteAllText($childScript,("`$ErrorActionPreference='Stop'`n. '$pipelinePath'`n`$r=Invoke-AgentBuildPipeline -Repository '"+$repository.Replace("'","''")+"' -BuildRoot '"+$storage.Replace("'","''")+"' -Mode candidate -Build -Configuration debug`nWrite-BuildJson '"+(Join-Path $fixture 'second-process.json').Replace("'","''")+"' `$r"))
 & pwsh -NoProfile -File $childScript *> (Join-Path $fixture 'second-process.log')
 if($LASTEXITCODE){throw 'Cross-process candidate failed'}
 $child=Get-Content (Join-Path $fixture 'second-process.json') -Raw|ConvertFrom-Json
@@ -108,27 +212,68 @@ $rustInput = Join-Path $repository 'src\main.rs'
 $stamp = [IO.File]::GetLastWriteTimeUtc($rustInput)
 [IO.File]::WriteAllText($rustInput, [IO.File]::ReadAllText($rustInput).Replace('println!("{}", include_str!("../frontend/dist/index.html"));','println!("changed {}", include_str!("../frontend/dist/index.html"));'))
 [IO.File]::SetLastWriteTimeUtc($rustInput, $stamp)
-$rust = Invoke-AgentBuildPipeline -Repository $repository -BuildRoot $storage -Mode candidate -Build -Configuration debug -SkipRuntimeBundle
+$rust = Invoke-AgentBuildPipeline -Repository $repository -BuildRoot $storage -Mode candidate -Build -Configuration debug
 Assert-Pipeline (($rust.steps | Where-Object {$_.step -eq 'frontend-dependencies'}).disposition -eq 'REUSED') 'Rust-only edit reinstalled UI dependencies'
 Assert-Pipeline (($rust.steps | Where-Object {$_.step -eq 'rust-tests-ALL'}).disposition -eq 'EXECUTED') 'Rust change did not execute tests'
 Assert-Pipeline ($rust.build_input_hash -ne $hot.build_input_hash) 'Dirty content preserved timestamp but reused old build identity'
 Assert-Pipeline ((@(& (Join-Path (Split-Path -Parent $rust.manifest) 'himind-agent.exe')) -join "`n") -match 'changed first interface') 'Preserved-timestamp Rust edit produced stale executable'
 $checks.Add('rust-content-delta-without-npm-reinstall')
+# Running a cached build script again must not substitute for recompiling it.
+# Worktree snapshots can preserve an older mtime despite changed script bytes.
+$buildScriptInput = Join-Path $repository 'build.rs'
+$buildScriptStamp = [IO.File]::GetLastWriteTimeUtc($buildScriptInput)
+$buildScriptBefore = [IO.File]::ReadAllText($buildScriptInput)
+$buildScriptBeforeHash = Get-BuildFileHash $buildScriptInput
+Assert-Pipeline ($buildScriptBefore.Contains('build-script-a')) 'Fixture build-script marker missing'
+[IO.File]::WriteAllText($buildScriptInput, $buildScriptBefore.Replace('build-script-a', 'build-script-b'))
+[IO.File]::SetLastWriteTimeUtc($buildScriptInput, $buildScriptStamp)
+$buildScript = Invoke-AgentBuildPipeline -Repository $repository -BuildRoot $storage -Mode candidate -Build -Configuration debug
+Assert-Pipeline ($buildScript.build_input_hash -ne $rust.build_input_hash) 'Build-script content change reused old build identity'
+Assert-Pipeline (($buildScript.steps | Where-Object step -eq 'rust-tests-ALL').disposition -eq 'EXECUTED' -and
+    ($buildScript.steps | Where-Object step -eq 'rust-build').disposition -eq 'EXECUTED') 'Build-script change skipped Rust validation or build'
+$buildScriptOutput = @(& (Join-Path (Split-Path -Parent $buildScript.manifest) 'himind-agent.exe')) -join "`n"
+Write-BuildJson (Join-Path $fixture 'build-script-content-observation.json') @{
+    source=$buildScriptInput;preserved_mtime_utc=$buildScriptStamp.ToString('o');
+    before_sha256=$buildScriptBeforeHash;after_sha256=Get-BuildFileHash $buildScriptInput;
+    previous_build_input=$rust.build_input_hash;current_build_input=$buildScript.build_input_hash;
+    actual_output=$buildScriptOutput;expected_marker='build-script-b';result=$buildScript
+}
+Assert-Pipeline ($buildScriptOutput.Contains('build-script-b') -and -not $buildScriptOutput.Contains('build-script-a')) 'Preserved-timestamp build.rs edit ran a stale compiled build script'
+$scriptDepInfo = @(Get-ChildItem -Path (Join-Path $storage 'slots/verify/target/debug/build/himind-agent-*/build_script_build-*.d'))
+Assert-Pipeline ($scriptDepInfo.Count -gt 0) 'Build-script compile dep-info missing'
+foreach ($depInfo in $scriptDepInfo) {
+    Assert-Pipeline ([IO.File]::ReadAllText($depInfo.FullName) -match '(?m)^# env-dep:HIMIND_BUILD_INPUT_HASH=[a-f0-9]{64}\r?$') 'Build-script compile dep-info omitted content identity dependency'
+}
+# Return to A with another input change, so the pipeline must run Cargo rather
+# than returning the previously frozen A artifact from its own receipt cache.
+[IO.File]::WriteAllText($buildScriptInput, $buildScriptBefore)
+[IO.File]::SetLastWriteTimeUtc($buildScriptInput, $buildScriptStamp)
+[IO.File]::AppendAllText($rustInput, "`n// Exercise a return to the previous build script through Cargo.`n")
+$buildScriptReturn = Invoke-AgentBuildPipeline -Repository $repository -BuildRoot $storage -Mode candidate -Build -Configuration debug
+Assert-Pipeline (($buildScriptReturn.steps | Where-Object step -eq 'rust-build').disposition -eq 'EXECUTED') 'Reverse build-script check reused an artifact instead of running Cargo'
+$buildScriptReturnOutput = @(& (Join-Path (Split-Path -Parent $buildScriptReturn.manifest) 'himind-agent.exe')) -join "`n"
+Write-BuildJson (Join-Path $fixture 'build-script-content-return-observation.json') @{
+    preserved_mtime_utc=$buildScriptStamp.ToString('o');actual_output=$buildScriptReturnOutput;
+    expected_marker='build-script-a';result=$buildScriptReturn;
+    dep_info=@($scriptDepInfo | ForEach-Object { @{path=$_.FullName;sha256=Get-BuildFileHash $_.FullName} })
+}
+Assert-Pipeline ($buildScriptReturnOutput.Contains('build-script-a') -and -not $buildScriptReturnOutput.Contains('build-script-b')) 'Return to preserved-timestamp build.rs ran a stale compiled script'
+$checks.Add('build-script-content-with-preserved-timestamp')
 Write-Fixture 'frontend\input.txt' 'second interface'
-$ui = Invoke-AgentBuildPipeline -Repository $repository -BuildRoot $storage -Mode candidate -Build -Configuration debug -SkipRuntimeBundle
+$ui = Invoke-AgentBuildPipeline -Repository $repository -BuildRoot $storage -Mode candidate -Build -Configuration debug
 Assert-Pipeline (($ui.steps | Where-Object {$_.step -eq 'frontend-build'}).disposition -eq 'EXECUTED') 'UI changed without frontend build'
 $newExecutable = Join-Path (Split-Path -Parent $ui.manifest) 'himind-agent.exe'
 Assert-Pipeline ((Get-BuildFileHash $newExecutable) -ne $executableHash) 'New interface was not embedded into rebuilt binary'
 $checks.Add('ui-delta-rebuilt-embedded-binary')
 [IO.File]::WriteAllText($newExecutable, 'damaged binary')
-$repaired = Invoke-AgentBuildPipeline -Repository $repository -BuildRoot $storage -Mode candidate -Build -Configuration debug -SkipRuntimeBundle
+$repaired = Invoke-AgentBuildPipeline -Repository $repository -BuildRoot $storage -Mode candidate -Build -Configuration debug
 Assert-Pipeline (($repaired.steps | Where-Object {$_.step -eq 'rust-build'}).disposition -eq 'EXECUTED') 'Damaged artifact reused'
 [void](Read-BuildManifest $repaired.manifest -RequireVerification)
 $checks.Add('damaged-artifact-recreated')
 $keyStamp=[IO.File]::GetLastWriteTimeUtc($keyPath)
 [IO.File]::WriteAllText($keyPath,'rotated-fixture-key')
 [IO.File]::SetLastWriteTimeUtc($keyPath,$keyStamp)
-$keyResult=Invoke-AgentBuildPipeline -Repository $repository -BuildRoot $storage -Mode candidate -Build -Configuration debug -SkipRuntimeBundle
+$keyResult=Invoke-AgentBuildPipeline -Repository $repository -BuildRoot $storage -Mode candidate -Build -Configuration debug
 Assert-Pipeline ((@(& (Join-Path (Split-Path -Parent $keyResult.manifest) 'himind-agent.exe')) -join "`n") -match 'rotated-fixture-key') 'Key content rotated but old key embedded'
 $checks.Add('public-key-content-with-preserved-timestamp')
 # A new commit changes embedded build metadata, while semantic test inputs stay
@@ -136,12 +281,12 @@ $checks.Add('public-key-content-with-preserved-timestamp')
 & git -C $repository add .
 & git -C $repository -c user.name=HiMindFixture -c user.email=fixture@example.invalid commit -qm baseline
 $baselineCommit = [string](& git -C $repository rev-parse HEAD)
-$committed = Invoke-AgentBuildPipeline -Repository $repository -BuildRoot $storage -Mode candidate -Build -Configuration debug -SkipRuntimeBundle
+$committed = Invoke-AgentBuildPipeline -Repository $repository -BuildRoot $storage -Mode candidate -Build -Configuration debug
 Assert-Pipeline (($committed.steps | Where-Object step -eq 'rust-tests-ALL').disposition -eq 'REUSED') 'Commit-only change invalidated semantic tests'
 Write-Fixture 'README.md' 'New docs commit with unchanged executable inputs'
 & git -C $repository add README.md
 & git -C $repository -c user.name=HiMindFixture -c user.email=fixture@example.invalid commit -qm docs
-$docsCandidate = Invoke-AgentBuildPipeline -Repository $repository -BuildRoot $storage -Mode candidate -Build -Configuration debug -SkipRuntimeBundle
+$docsCandidate = Invoke-AgentBuildPipeline -Repository $repository -BuildRoot $storage -Mode candidate -Build -Configuration debug
 Assert-Pipeline (($docsCandidate.steps | Where-Object step -eq 'rust-tests-ALL').disposition -eq 'REUSED') 'Docs commit reran Rust tests'
 Assert-Pipeline ($docsCandidate.build_input_hash -ne $committed.build_input_hash -and ($docsCandidate.steps | Where-Object step -eq 'rust-build').disposition -eq 'EXECUTED') 'Docs commit reused obsolete binary metadata'
 $docsCommit = [string](& git -C $repository rev-parse HEAD)
@@ -164,7 +309,7 @@ $uiAffected = Invoke-AgentBuildPipeline -Repository $repository -BuildRoot $stor
 Assert-Pipeline ($uiAffected.result -eq 'PASS' -and @($uiAffected.steps | Where-Object step -like 'rust-*').Count -eq 0 -and @($uiAffected.steps | Where-Object step -eq 'frontend-checks').Count -eq 1) 'UI-only affected selected Rust checks'
 $checks.Add('cumulative-baseline-and-ui-only-selection')
 
-$local = Invoke-AgentBuildPipeline -Repository $repository -BuildRoot $storage -Mode local -Build -BaselineManifest $docsCandidate.manifest -Configuration debug -SkipRuntimeBundle
+$local = Invoke-AgentBuildPipeline -Repository $repository -BuildRoot $storage -Mode local -Build -BaselineManifest $docsCandidate.manifest -Configuration debug
 Assert-Pipeline ($local.result -eq 'PASS' -and -not $local.full_tests -and $local.baseline.rust_tests -eq 'REUSED_FROM_COMPLETE_BASELINE') 'Local run falsely claimed complete current tests'
 Assert-Pipeline (@($local.steps | Where-Object step -like 'rust-tests-*').Count -eq 0) 'Local run repeated full Rust suite'
 Assert-PipelineRejected { Read-BuildManifest $local.manifest -RequireVerification } 'Release gate accepted incremental local evidence'
@@ -176,15 +321,15 @@ $localSource = Get-BuildSource $repository
 $badFiles = [ordered]@{}
 foreach ($name in $localSource.files.Keys) { $badFiles[$name] = $localSource.files[$name] }
 $badFiles['src/main.rs']='changed'
-Assert-PipelineRejected { Assert-LocalVerificationBaseline $badFiles $localManifest.tools 'local' 'debug' $null $baselineRecord } 'Local gate covered changed Rust'
+Assert-PipelineRejected { Assert-LocalVerificationBaseline $badFiles $localManifest.tools 'local' 'debug' (Get-AgentRuntimePolicy) $baselineRecord } 'Local gate covered changed Rust'
 $badFiles['src/main.rs']=$localSource.files['src/main.rs']
 $badFiles['scripts/verify.ps1']='changed'
-Assert-PipelineRejected { Assert-LocalVerificationBaseline $badFiles $localManifest.tools 'local' 'debug' $null $baselineRecord } 'Local gate covered changed build scripts'
-Assert-PipelineRejected { Assert-LocalVerificationBaseline $localSource.files @{rustc='changed'} 'local' 'debug' $null $baselineRecord } 'Local gate ignored changed tools'
-Assert-PipelineRejected { Assert-LocalVerificationBaseline $localSource.files $localManifest.tools 'local' 'release' $null $baselineRecord } 'Local gate ignored changed configuration'
+Assert-PipelineRejected { Assert-LocalVerificationBaseline $badFiles $localManifest.tools 'local' 'debug' (Get-AgentRuntimePolicy) $baselineRecord } 'Local gate covered changed build scripts'
+Assert-PipelineRejected { Assert-LocalVerificationBaseline $localSource.files @{rustc='changed'} 'local' 'debug' (Get-AgentRuntimePolicy) $baselineRecord } 'Local gate ignored changed tools'
+Assert-PipelineRejected { Assert-LocalVerificationBaseline $localSource.files $localManifest.tools 'local' 'release' (Get-AgentRuntimePolicy) $baselineRecord } 'Local gate ignored changed configuration'
 Assert-PipelineRejected { Assert-LocalVerificationBaseline $localSource.files $localManifest.tools 'local' 'debug' @{package='changed'} $baselineRecord } 'Local gate ignored changed Runtime'
-Assert-PipelineRejected { Assert-LocalVerificationBaseline $localSource.files $localManifest.tools 'release' 'debug' $null $baselineRecord } 'Local gate allowed release channel'
-Assert-PipelineRejected { Assert-LocalVerificationBaseline $localSource.files $localManifest.tools 'local' 'debug' $null @{path=$local.manifest;sha256=Get-BuildFileHash $local.manifest} } 'Local baseline chain accepted'
+Assert-PipelineRejected { Assert-LocalVerificationBaseline $localSource.files $localManifest.tools 'release' 'debug' (Get-AgentRuntimePolicy) $baselineRecord } 'Local gate allowed release channel'
+Assert-PipelineRejected { Assert-LocalVerificationBaseline $localSource.files $localManifest.tools 'local' 'debug' (Get-AgentRuntimePolicy) @{path=$local.manifest;sha256=Get-BuildFileHash $local.manifest} } 'Local baseline chain accepted'
 # Retention verifies the pinned local receipt and must preserve its complete
 # baseline artifacts while allowing unrelated old artifacts to be collected.
 Write-BuildJson (Join-Path $storage 'pins/local-fixture.json') @{current_manifest=$local.manifest;previous_manifest=$null}
@@ -214,7 +359,7 @@ try {
     $noInventoryManifest = Get-Content -LiteralPath $docsCandidate.manifest -Raw | ConvertFrom-Json -AsHashtable
     $noInventoryManifest.verification.sha256=Get-BuildFileHash $baselineVerification
     Write-BuildJson $docsCandidate.manifest $noInventoryManifest
-    Assert-PipelineRejected { Assert-LocalVerificationBaseline $localSource.files $localManifest.tools 'local' 'debug' $null @{path=$docsCandidate.manifest;sha256=Get-BuildFileHash $docsCandidate.manifest} } 'Legacy baseline without inventory accepted'
+    Assert-PipelineRejected { Assert-LocalVerificationBaseline $localSource.files $localManifest.tools 'local' 'debug' (Get-AgentRuntimePolicy) @{path=$docsCandidate.manifest;sha256=Get-BuildFileHash $docsCandidate.manifest} } 'Legacy baseline without inventory accepted'
 } finally {
     [IO.File]::WriteAllBytes($docsCandidate.manifest,$baselineBytes)
     [IO.File]::WriteAllBytes($baselineVerification,$baselineReceiptBytes)

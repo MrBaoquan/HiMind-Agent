@@ -11,17 +11,21 @@ export function RuntimeWorkspaceDialog({ mission, onClose, onResolved }: {
   const [checking, setChecking] = useState(true);
   const [busy, setBusy] = useState('');
   const [error, setError] = useState('');
+  const retired = mission.tasks.some(task => task.spec.execution.executor === 'himind.builtin');
+  const supportsFullAccess = mission.tasks.every(task => task.spec.execution.executor === 'personal.codex'
+    || task.spec.execution.executor.startsWith('acp.'));
   useEffect(() => {
+    if (retired) { setChecking(false); return; }
     let cancelled = false;
     void agentApi.checkRuntimeWorkspace(mission.workspace.root)
       .then(value => { if (!cancelled) setDiagnosis(value); })
       .catch(cause => { if (!cancelled) setError(formatError(cause, '环境检查失败')); })
       .finally(() => { if (!cancelled) setChecking(false); });
     return () => { cancelled = true; };
-  }, [mission.workspace.root]);
+  }, [mission.workspace.root, retired]);
 
   async function resolve(action: 'full_access' | 'repair' | 'retry' | 'files_only') {
-    if (busy || (!diagnosis && action !== 'full_access')) return;
+    if (retired || busy || (!diagnosis && action !== 'full_access')) return;
     setBusy(action); setError('');
     try {
       const result = await agentApi.resolveRuntimeWorkspace({
@@ -37,13 +41,21 @@ export function RuntimeWorkspaceDialog({ mission, onClose, onResolved }: {
     } finally { setBusy(''); }
   }
 
+  if (retired) return <CollaborationDialog titleId="runtime-workspace-title" onClose={onClose}>
+    <section className="collaboration-create-dialog runtime-workspace-dialog">
+      <header><h2 id="runtime-workspace-title">执行器已退役</h2><button className="btn" onClick={onClose}>关闭</button></header>
+      <p role="note">历史记录保留；请改用外部执行器并确认新计划。</p>
+      <p className="task-evidence-path">{mission.workspace.root}</p>
+    </section>
+  </CollaborationDialog>;
+
   return <CollaborationDialog titleId="runtime-workspace-title" onClose={() => { if (!busy) onClose(); }}>
     <section className="collaboration-create-dialog runtime-workspace-dialog">
       <header><div><span>任务已暂停 · 专家尚未开始</span><h2 id="runtime-workspace-title">处理命令环境</h2></div><button className="btn" disabled={Boolean(busy)} onClick={onClose}>稍后处理</button></header>
       <p>工作区沙箱未能启动。你可以直接授予本任务完全访问权限，继续执行。</p>
       <p className="task-evidence-path">{mission.workspace.root}</p>
       {busy || checking ? <p role="status"><BusyIndicator size={16} />{busy ? '正在应用执行权限，请稍候' : '正在检查隔离环境；你可以直接选择完全访问'}</p> : null}
-      <section><h3>完全访问</h3><p>命令按你的系统账户权限执行，可访问工作区外文件。<br />无需手动修改目录权限，不自动提权为管理员。</p><button className="btn btn-primary" disabled={Boolean(busy) || mission.tasks.some(task => !['himind.builtin', 'personal.codex'].includes(task.spec.execution.executor) && !task.spec.execution.executor.startsWith('acp.'))} onClick={() => void resolve('full_access')}>授予完全访问并继续</button>{mission.tasks.some(task => !['himind.builtin', 'personal.codex'].includes(task.spec.execution.executor) && !task.spec.execution.executor.startsWith('acp.')) ? <small>完全访问支持 HiMind AI、Codex 和 ACP 执行器，请调整任务的执行器。</small> : null}</section>
+      <section><h3>完全访问</h3><p>命令按你的系统账户权限执行，可访问工作区外文件。<br />无需手动修改目录权限，不自动提权为管理员。</p><button className="btn btn-primary" disabled={Boolean(busy) || !supportsFullAccess} onClick={() => void resolve('full_access')}>授予完全访问并继续</button>{!supportsFullAccess ? <small>完全访问支持 Codex 和 ACP 执行器，请调整任务的执行器。</small> : null}</section>
       {diagnosis ? <>
         <details><summary>保留工作区隔离（高级）</summary><p>{diagnosis.message}</p>
         {diagnosis.repairable ? <section><h3>仅为此目录补充权限</h3><p>为当前用户增加此目录的“更改所有者”权限。<br />供 Windows 设置沙箱标签使用，授权不继承到子目录。<br />系统保留权限备份，目录所有者保持不变。</p><button className="btn btn-primary" disabled={Boolean(busy)} onClick={() => void resolve('repair')}>授权此目录并继续</button></section> : null}

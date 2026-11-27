@@ -300,7 +300,7 @@ class StageTests(OwnRootFixture):
         # fixture reports. This never executes a provider or signs a real pass.
         log = self.out / (label + '.log')
         with log.open('w', encoding='utf-8') as stream:
-            process = subprocess.run(pipeline.COMMANDS[index], cwd=self.workspace,
+            process = subprocess.run(pipeline.COMMANDS[index], executable=sys.executable, cwd=self.workspace,
                                      stdout=stream, stderr=subprocess.STDOUT, timeout=5)
         return {'command': pipeline.TEXT[index], 'exit_code': process.returncode,
                 'timed_out': False, 'evidence': str(log), 'test_count': 0, 'elapsed_ms': 1}

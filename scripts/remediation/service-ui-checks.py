@@ -63,13 +63,23 @@ def write_json(path, content):
     path.write_text(json.dumps(content, ensure_ascii=False, indent=2), encoding='utf-8')
 
 
+def command_invocation(command):
+    # Preserve the original command in evidence without asking a shell to
+    # resolve its interpreter or reinterpret the report assertion.
+    for prefix in ('python -c "', 'python3 -c "'):
+        if command.startswith(prefix) and command.endswith('"'):
+            return [sys.executable, '-c', command[len(prefix):-1]], False
+    return command, True
+
+
 def run_command(command, log, environment):
     started = datetime.now(timezone.utc).isoformat()
     process = None
     timed_out = False
     try:
         with log.open('wb') as output:
-            process = subprocess.Popen(command, cwd=ROOT, shell=True, env=environment, stdout=output, stderr=subprocess.STDOUT)
+            argv, use_shell = command_invocation(command)
+            process = subprocess.Popen(argv, cwd=ROOT, shell=use_shell, env=environment, stdout=output, stderr=subprocess.STDOUT)
             try:
                 exit_code = process.wait(timeout=360)
             except subprocess.TimeoutExpired:

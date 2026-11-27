@@ -92,6 +92,17 @@ pub enum ApprovalFactStatus {
     Interrupted,
 }
 
+/// The exact immutable contract reviewed by a person. Legacy approvals have no
+/// subject and cannot authorize future scheduled executions.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct ApprovalSubject {
+    pub kind: String,
+    pub id: String,
+    pub revision: u64,
+    pub sha256: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ApprovalFact {
     pub schema_version: u32,
@@ -108,6 +119,8 @@ pub struct ApprovalFact {
     pub resolution_reason: String,
     #[serde(default)]
     pub owner_instance_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subject: Option<ApprovalSubject>,
 }
 
 #[derive(Debug)]

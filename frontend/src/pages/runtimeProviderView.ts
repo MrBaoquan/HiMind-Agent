@@ -1,7 +1,7 @@
 // 「运行环境」的展示口径只保留一份。
 //
 // 运行环境 = 真正执行 AI 步骤的后端，由两类来源拼成：
-//   1. 本机探测到的执行后端（himind.builtin / personal.codex / personal.github-copilot）
+//   1. 本机探测到的外部执行后端（personal.codex / personal.github-copilot）
 //   2. 用户接入的 ACP 客户端（acp.*）
 // 工作流详情、AI 连接页、设置页都从这里取名。原先每个页面各写一遍品牌子串判断，
 // 结果是同一个 provider 在三处可能显示三个名字。
@@ -20,7 +20,7 @@ export type LocalRuntimeMeta = {
 };
 
 /**
- * 本机自带执行后端固定是这三家，后端 `runtime::probe_installations` 也只探测这三家。
+ * 退役内置执行器的元数据仅用于旧配置和历史记录；活动目录由页面过滤。
  * 探测失败只影响状态，不影响这里能不能显示名字。
  */
 // detail 只描述「这是什么」，不描述「装没装」：写成「本机安装的 Copilot CLI」时，
@@ -45,6 +45,7 @@ export function localRuntimeStatus(status: string): { label: string; kind: 'succ
   if (status === 'ready') return { label: '已就绪', kind: 'success' };
   if (status === 'incompatible') return { label: '需要更新', kind: 'warn' };
   if (status === 'unsupported') return { label: '不可用', kind: 'danger' };
+  if (status === 'retired') return { label: '已退役', kind: 'neutral' };
   return { label: '未安装', kind: 'neutral' };
 }
 

@@ -14,7 +14,7 @@ use crate::expert::ExpertSummary;
 pub(crate) struct TeamRecommendation {
     pub(crate) roles: Vec<TeamRoleRecommendation>,
     pub(crate) warnings: Vec<String>,
-    /// Requested duties that must be filled before creating a team method.
+    /// Requested duties with no pinned expert recommendation.
     #[serde(default)]
     pub(crate) missing_required_roles: Vec<MissingTeamRole>,
 }
@@ -24,6 +24,8 @@ pub(crate) struct MissingTeamRole {
     pub(crate) role_id: String,
     pub(crate) label: String,
     pub(crate) reason: String,
+    #[serde(default)]
+    pub(crate) brief: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -267,7 +269,7 @@ pub(crate) fn recommend_team(objective: &str, experts: &[ExpertSummary]) -> Team
     if experts.is_empty() {
         result
             .warnings
-            .push("当前已安装专家目录为空；不会生成专家身份或默认能力。".into());
+            .push("专家目录为空，可由通用协作专家承担职责。".into());
     }
     result.warnings.push(
         "职责由中英文关键词推断，不能完整理解复杂目标或证明专家能力；请核对建议及缺失职责。".into(),
@@ -329,20 +331,31 @@ pub(crate) fn recommend_team(objective: &str, experts: &[ExpertSummary]) -> Team
         };
         let Some(trigger) = trigger else { continue };
         requested = true;
+        let label = if review_only && role.id != "reviewer" {
+            format!("{}专业审查", role.label)
+        } else {
+            role.label.into()
+        };
+        let brief = if review_only {
+            format!("使用独立运行实例审查{}的现有交付、风险与证据；报告缺陷和未覆盖范围，不承担原交付实现。", role.label)
+        } else {
+            role.brief.into()
+        };
         let selected = catalog
             .get(role.expert_id)
             .copied()
             .filter(|expert| has_pin(expert));
         let Some(expert) = selected else {
             let reason = format!(
-                "缺少职责 {}（{}）：目标包含「{}」，需要可固定的专家 {}；不以其他专业或摘要后备替代。",
+                "职责 {}（{}）匹配「{}」，暂无可固定的专家 {}，可使用通用协作专家。",
                 role.id, role.label, trigger, role.expert_id,
             );
             result.warnings.push(reason.clone());
             result.missing_required_roles.push(MissingTeamRole {
                 role_id: role.id.into(),
-                label: role.label.into(),
+                label,
                 reason,
+                brief,
             });
             continue;
         };
@@ -358,12 +371,8 @@ pub(crate) fn recommend_team(objective: &str, experts: &[ExpertSummary]) -> Team
         }
         result.roles.push(TeamRoleRecommendation {
             role_id: role.id.into(),
-            label: if review_only && role.id != "reviewer" {
-                format!("{}专业审查", role.label)
-            } else { role.label.into() },
-            brief: if review_only {
-                format!("使用独立运行实例审查{}的现有交付、风险与证据；报告缺陷和未覆盖范围，不承担原交付实现。", role.label)
-            } else { role.brief.into() },
+            label,
+            brief,
             expert: MissionExpertPin {
                 expert_id: expert.id.clone(),
                 expert_version: expert.version.clone(),
@@ -377,9 +386,51 @@ pub(crate) fn recommend_team(objective: &str, experts: &[ExpertSummary]) -> Team
     if !requested {
         result
             .warnings
-            .push("目标未明确命中支持的专业职责；请明确产物，不默认拼凑团队。".into());
+            .push("目标未匹配专门职责，可由通用负责人按任务目标执行。".into());
     }
     result
+}
+
+pub(super) fn method_duties(
+    recommendation: &TeamRecommendation,
+    scheduled: bool,
+) -> Vec<(String, String, String)> {
+    let mut duties = ROLES
+        .iter()
+        .filter_map(|spec| {
+            let matched = recommendation
+                .roles
+                .iter()
+                .find(|role| role.role_id == spec.id)
+                .map(|role| (&role.label, &role.brief));
+            let (label, brief) = matched.or_else(|| {
+                recommendation
+                    .missing_required_roles
+                    .iter()
+                    .find(|role| role.role_id == spec.id)
+                    .map(|role| (&role.label, &role.brief))
+            })?;
+            Some((spec.id.into(), label.clone(), brief.clone()))
+        })
+        .collect::<Vec<_>>();
+    if duties.is_empty() || (scheduled && duties.iter().all(|(id, _, _)| id == "reviewer")) {
+        duties.insert(
+            0,
+            (
+                "lead".into(),
+                "任务负责人".into(),
+                "根据任务提示、工作区和验收条件完成交付，并记录执行证据。".into(),
+            ),
+        );
+    }
+    if scheduled && !duties.iter().any(|(id, _, _)| id == "reviewer") {
+        duties.push((
+            "reviewer".into(),
+            "独立质量复核".into(),
+            "在独立的只读运行中核对交付、功能检查和验收条件。".into(),
+        ));
+    }
+    duties
 }
 
 /// Recognize review as the requested action, without treating the reviewed

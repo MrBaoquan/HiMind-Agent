@@ -1,5 +1,7 @@
 import { invoke as tauriInvoke } from '@tauri-apps/api/core';
 import type { CatalogView } from '../pages/mcpCatalogView';
+import type { NativeAbandonOutcome, NativeAbandonRequest, NativeTakeoverRequest, NativeExecutorEvents } from './missionNativeAttempt';
+import type { ManagedExecutorBinding } from './managedSessions';
 
 // Only the host approval wrapper's target JSON may select a review.
 // Paths and nested/caller-supplied review references are never used.
@@ -211,6 +213,7 @@ export type MissionExpertPin = { expert_id: string; expert_version: string; expe
 export type MissionExecutionBinding = {
     expert?: MissionExpertPin | null;
     executor: string;
+    runtime_instance_id?: string | null;
     model: string;
     role_id: string;
     service_id?: string;
@@ -244,7 +247,7 @@ export type MissionEffectiveWait = {
     cursor: number;
     // verification_resume_required is the downstream producer contract; legacy
     // v1 system_verification+can_resume is normalized by missionResumeAction.
-    reason: 'budget_exhausted' | 'environment_blocked' | 'manual_pause' | 'system_verification' | 'verification_resume_required' | 'unknown' | 'not_waiting' | string;
+    reason: 'budget_exhausted' | 'environment_blocked' | 'manual_pause' | 'system_verification' | 'verification_resume_required' | 'manual_takeover_required' | 'executor_reconciliation_required' | 'unknown' | 'not_waiting' | string;
     actor: 'user' | 'system' | 'unknown' | 'none' | string;
     budget_reason: string | null;
     environment_blocked: boolean;
@@ -277,6 +280,7 @@ export type MissionPlanProposal = {
 
 export type MissionWorkspace = {
     root: string;
+    execution_mode?: '' | 'native_tools';
     permission_mode?: 'workspace_write' | 'full_access';
     adjustment_mode?: 'automatic' | 'confirm_changes';
     read_scope: string[];
@@ -289,6 +293,15 @@ export type MissionExecutionOption = {
     available: boolean;
     reason: string;
     models: Array<{ alias: string; label: string; service_id: string; service_label: string }>;
+    instances?: MissionExecutionInstanceOption[];
+};
+
+export type MissionExecutionInstanceOption = {
+    runtime_instance_id: string;
+    label: string;
+    available: boolean;
+    reason: string;
+    models: MissionExecutionOption['models'];
 };
 
 export type MissionWorkflowPin = {
@@ -323,9 +336,11 @@ export type MissionHandoffInput = {
 
 export type MissionRoleAssignment = {
     expert?: MissionExpertPin | null;
+    expert_selection?: 'generic' | 'specialized' | null;
     role_id: string;
     label: string;
     executor: string;
+    runtime_instance_id?: string | null;
     service_id: string;
     model: string;
 };
@@ -385,6 +400,22 @@ export type MissionConfirmation = {
     confirmed_at: string;
 };
 
+export type MissionAttemptResolution = {
+    contract_version: 'mission.attempt_resolution.v1';
+    state: 'manual_takeover_required';
+    delivery_state: 'unknown';
+    automatic_retry_allowed: false;
+    request_id: string;
+    event_id: string;
+    run_id: string;
+    step_id: string;
+    attempt: number;
+    proposal_binding_sha256: string;
+    native_thread_id?: string | null;
+    observed_through_sequence?: number | null;
+    recorded_at: string;
+};
+
 export type MissionTaskView = {
     spec: MissionTaskSpec;
     status: MissionTaskStatus;
@@ -392,6 +423,7 @@ export type MissionTaskView = {
     verification_run_id: string;
     verification_passed: boolean | null;
     evidence_refs: string[];
+    attempt_resolution?: MissionAttemptResolution | null;
 };
 
 export type MissionHandoff = {
@@ -473,6 +505,71 @@ export type MissionSnapshot = {
     events: MissionEvent[];
     cursor: number;
     requires_snapshot?: boolean;
+};
+
+export type MissionScheduledDeliveryArtifactRef = {
+    kind: 'development_checkpoint' | 'scheduled_diff';
+    artifact_id: string;
+    checkpoint_id: string;
+    sha256: string;
+    size_bytes: number;
+};
+
+export type MissionScheduledDelivery = {
+    mission_id: string;
+    occurrence_id: string;
+    schedule_id?: string;
+    project_id: string;
+    occurrence_status?: string;
+    result_state: 'publication_pending' | 'available' | 'unavailable';
+    reason_code?: string | null;
+    result_sha256?: string | null;
+    workspace_preparation?: {
+        schema_version: 'scheduled_workspace_preparation_review.v1';
+        provenance: 'validated_host_snapshot';
+        mission_id: string;
+        occurrence_id: string;
+        project_id: string;
+        workspace_id: string;
+        source_root: string;
+        candidate_root: string;
+        source_head: string;
+        baseline_head: string;
+        source_manifest_sha256: string;
+        receipt_sha256: string;
+    } | null;
+    result_refs?: {
+        plan_sha256: string;
+        checkpoint: {
+            checkpoint_id: string;
+            target_id: string;
+            tree_digest: string;
+            baseline_head: string;
+        };
+        workspace_receipt_sha256: string;
+        checks: {
+            task_id: string;
+            verified_by_task_id: string;
+            verification_run_id: string;
+            recorded_verification_passed: true;
+        }[];
+        artifacts: MissionScheduledDeliveryArtifactRef[];
+    } | null;
+    notification?: {
+        state: 'pending' | 'dispatching' | 'handed_off' | 'uncertain' | 'superseded';
+        status: 'candidate_ready' | 'needs_attention' | 'failed' | 'skipped' | 'canceled';
+        attempt_id?: string | null;
+        channels_delivered?: number | null;
+        channels_failed?: number | null;
+        result_sha256?: string | null;
+    } | null;
+};
+
+export type MissionScheduledDeliveryArtifact = {
+    artifact_id: string;
+    sha256: string;
+    text: string;
+    truncated: boolean;
 };
 
 export type MissionMessageInput = {
@@ -841,7 +938,7 @@ export type WorkflowCenterItem = {
 
 /**
  * 平台级定时计划：一条计划描述“什么时候、对什么目标做什么”。
- * 目前 `kind` 只有 `workflow`，新增目标类型由平台侧扩展，前端按 kind 渲染。
+ * 前端按目标类型展示工作流、技能或协作任务。
  */
 export type ScheduleExecution = {
     entrypoint?: string;
@@ -856,6 +953,7 @@ export type Schedule = {
     /** Workflow 启动预设来源；input 是保存时的不可变快照。 */
     preset_id?: string;
     input: Record<string, unknown>;
+    mission_workspace_root?: string;
     execution?: ScheduleExecution;
     cron: string;
     enabled: boolean;
@@ -874,6 +972,25 @@ export type ScheduleList = {
     timezone: string;
     target_kinds: string[];
     schedules: Schedule[];
+};
+
+export type MissionScheduleOccurrence = {
+    cursor: number;
+    id: string;
+    trigger: 'automatic' | 'manual';
+    scheduled_at: number | null;
+    recorded_at: number;
+    covered_until: number | null;
+    status: 'pending' | 'dispatching' | 'created' | 'failed' | 'missed' | 'skipped' | 'canceled';
+    mission_id?: string;
+    mission_status?: string;
+    mission_unavailable?: boolean;
+    error?: string;
+};
+
+export type MissionScheduleHistory = {
+    occurrences: MissionScheduleOccurrence[];
+    next_before?: number | null;
 };
 
 /** 一次技能运行：结果落在 Agent 的 skill-runs 记录里，可回看、可定位。 */
@@ -1055,7 +1172,13 @@ export type WorkflowRunSnapshot = {
     workflow: { package: WorkflowPackage; enabled: boolean; view: WorkflowView | null } | null;
     /** 按步骤归拢的结构化证据：谁、用什么能力、看到什么结构、产出哪些产物。 */
     step_evidence?: Record<string, StepEvidence> | null;
+    /** Original run/step ledger observations, separate from event-declared evidence. */
+    step_executors?: Record<string, WorkflowExecutorRecord> | null;
 };
+
+export type WorkflowExecutorRecord =
+    | { state: 'bound'; binding: ManagedExecutorBinding; protocol_initialized: boolean }
+    | { state: 'unbound' | 'unavailable' };
 
 export type StepEvidence = {
     role_id?: string;
@@ -1188,20 +1311,6 @@ export type AcpRuntimeProfileInput = {
     version: string;
     permissionPolicy: 'deny' | 'allow_once' | 'prompt';
     enabled: boolean;
-};
-
-export type BuiltinAIRuntimeInstallationStatus = {
-    state: 'idle' | 'working' | 'ready' | 'failed' | string;
-    operation: 'none' | 'install' | 'update' | 'repair' | 'local' | 'uninstall' | string;
-    stage: 'idle' | 'resolving' | 'downloading' | 'verifying' | 'installing' | 'uninstalling' | 'ready' | 'failed' | string;
-    progress_percent: number;
-    message: string;
-    error: string;
-    runtime: BuiltinAIRuntimeStatus;
-    update_available: boolean;
-    available_version: string;
-    release_notes: string;
-    mandatory_update: boolean;
 };
 
 export type BuiltinAIToolContextSummary = {
@@ -1401,7 +1510,6 @@ export type WorkspaceRegistryProject = {
     rules?: Array<{ label: string; path: string }>;
     notes?: string;
   };
-  links?: { work_log_project_id?: string; work_log_project_name?: string; workbench_project_id?: string };
   created_at?: string;
   updated_at?: string;
 };
@@ -3931,12 +4039,21 @@ export const agentApi = {
     resolveRuntimeWorkspace: (input: { workspace: string; expected_fingerprint: string; action: 'full_access' | 'repair' | 'retry' | 'files_only'; mission_id: string; expected_plan_sha256: string }) =>
         invoke<{ resolved: boolean; mission: MissionView | null }>('resolve_runtime_workspace', { input }),
     controlMission: (missionId: string, action: 'pause' | 'resume' | 'cancel') => invoke<MissionView>('control_mission', { missionId, action }),
+    readMissionExecutorEvents: (input: { mission_id: string; run_id: string; after_sequence: number; limit: number }) =>
+        invoke<NativeExecutorEvents>('read_mission_executor_events', { input }),
+    getMissionAttemptDisposition: (missionId: string) => invoke<MissionEvent | null>('get_mission_attempt_disposition', { missionId }),
+    abandonMissionAttempt: (input: NativeAbandonRequest) => invoke<NativeAbandonOutcome>('abandon_mission_attempt', { input }),
+    takeoverMissionAttempt: (input: NativeTakeoverRequest) => invoke<NativeAbandonOutcome>('takeover_mission_attempt', { input }),
+    requestScheduledMissionContinuation: (input: { mission_id: string; request_id: string; expected_plan_sha256: string; expires_at: number }) =>
+        invoke<{ id: string; status: string }>('request_scheduled_mission_continuation', { input }),
+    enableScheduledMissionContinuation: (id: string) => invoke<{ id: string; status: string }>('enable_scheduled_mission_continuation', { id }),
     retryMissionVerification: (missionId: string, taskId: string, input: { request_id: string; expected_plan_sha256: string; expected_verification_run_id: string; legacy_verification_override?: { expected_pause_event_id: string; expected_runtime_failure_event_id: string } | null }) =>
         invoke<MissionView>('retry_mission_verification', { missionId, taskId, input }),
     increaseMissionBudget: (missionId: string, input: MissionBudgetIncrease) =>
         invoke<MissionView>('increase_mission_budget', { missionId, input }),
     proposeMissionPlan: (missionId: string, proposal: MissionPlanProposal) => invoke<MissionView>('propose_mission_plan', { missionId, proposal }),
-    generateMissionPlan: (missionId: string) => invoke<MissionView>('generate_mission_plan', { missionId }),
+    generateMissionPlan: (missionId: string, expectedRevision?: number, requestId?: string) =>
+        invoke<MissionView>('generate_mission_plan', { missionId, expectedRevision, requestId }),
     generateMissionFollowUp: (missionId: string) => invoke<MissionView>('generate_mission_follow_up', { missionId }),
     confirmMissionPlan: (
         missionId: string,
@@ -3958,6 +4075,8 @@ export const agentApi = {
     addMissionFollowUpTasks: (missionId: string, tasks: MissionTaskSpec[], reason: string) =>
         invoke<MissionView>('add_mission_follow_up_tasks', { missionId, tasks, reason }),
     missionSnapshot: (missionId: string, afterSequence = 0) => invoke<MissionSnapshot>('get_mission_snapshot', { missionId, afterSequence }),
+    missionScheduledDelivery: (missionId: string, includePreparation = false) => invoke<MissionScheduledDelivery | null>('get_mission_scheduled_delivery', { missionId, includePreparation }),
+    readMissionScheduledDeliveryArtifact: (missionId: string, occurrenceId: string, artifactId: string) => invoke<MissionScheduledDeliveryArtifact>('read_mission_scheduled_delivery_artifact', { missionId, occurrenceId, artifactId }),
     submitMissionMessage: (missionId: string, input: MissionMessageInput) => invoke<MissionMessageResult>('submit_mission_message_ui', { missionId, input }),
     withdrawMissionInstruction: (missionId: string, requestId: string) => invoke<number>('withdraw_mission_instruction_ui', { missionId, requestId }),
     applyMissionPlanChange: (input: { mission_id: string; request_id: string; expected_plan_revision: number; expected_plan_sha256: string; read_paths: string[]; write_paths: string[] }) =>
@@ -4058,9 +4177,6 @@ export const agentApi = {
     configureRemoteClient: (vendor: RemoteClientVendor, path: string) => invoke<RemoteClientOverview>('configure_remote_client', { vendor, path }),
     pickRemoteClient: (vendor: RemoteClientVendor) => invoke<{ path?: string | null }>('pick_remote_client', { vendor }),
     builtinAiRuntimeStatus: () => invoke<BuiltinAIRuntimeStatus>('get_builtin_ai_runtime_status'),
-    pickRuntimeManifest: () => invoke<{ path?: string | null }>('pick_runtime_manifest'),
-    builtinAiRuntimeInstallationStatus: () => invoke<BuiltinAIRuntimeInstallationStatus>('get_builtin_ai_runtime_installation_status'),
-    checkBuiltinAiRuntimeUpdate: () => invoke<BuiltinAIRuntimeInstallationStatus>('check_builtin_ai_runtime_update'),
     builtinAiToolContextSummary: () => invoke<BuiltinAIToolContextSummary>('get_builtin_ai_tool_context_summary'),
     builtinAiMcpServers: () => invoke<BuiltinAIMcpServer[]>('get_builtin_ai_mcp_servers'),
     saveBuiltinAiMcpServer: (server: BuiltinAIMcpServer) => invoke<BuiltinAIMcpServer>('save_builtin_ai_mcp_server', { server }),
@@ -4075,8 +4191,6 @@ export const agentApi = {
     /** 从目录装一条：写入的仍然是 himind-ai-mcp.json，没有第二个存储。 */
     installMcpCatalogEntry: (request: McpCatalogInstallRequest) => invoke<BuiltinAIMcpServer>('install_mcp_catalog_entry', { request }),
     reloadBuiltinAiToolContext: () => invoke<void>('reload_builtin_ai_tool_context'),
-    installBuiltinAiRuntime: () => invoke<BuiltinAIRuntimeStatus>('install_builtin_ai_runtime'),
-    startBuiltinAiRuntimeInstall: (operation: BuiltinAIRuntimeInstallationStatus['operation'] = 'install', manifestPath?: string) => invoke<BuiltinAIRuntimeInstallationStatus>('start_builtin_ai_runtime_install', { operation, manifestPath }),
     /** 每个工作区各一条会话，重复调用同一个工作区只会复用已有会话。 */
     startBuiltinAiSession: (target?: { projectId?: string; workspaceRoot?: string }) => invoke<string>('start_builtin_ai_session', target || {}),
     builtinAiSessionNotice: (workspaceRoot?: string) => invoke<string | null>('get_builtin_ai_session_notice', { workspaceRoot: workspaceRoot ?? null }),
@@ -4107,6 +4221,8 @@ export const agentApi = {
     workflowCenter: (light = false) => invoke<WorkflowCenterSnapshot>('get_workflow_center', { light }),
     resolveWorkflowOptionSource: (workflowId: string, fieldId: string) => invoke<WorkflowOptionSourceResult>('resolve_workflow_option_source', { workflowId, fieldId }),
     schedules: () => invoke<ScheduleList>('list_schedules'),
+    missionScheduleHistory: (id: string, before?: number | null) => invoke<MissionScheduleHistory>('list_mission_schedule_occurrences', { id, before: before ?? null }),
+    triggerMissionSchedule: (id: string, requestId: string) => invoke<{ occurrence: MissionScheduleOccurrence; replayed: boolean }>('trigger_mission_schedule', { id, requestId }),
     workflowPresets: (workflowId?: string) => invoke<{ store_path: string; total: number; presets: WorkflowRunPreset[] }>('list_workflow_presets', { workflowId: workflowId ?? null }),
     setWorkflowPreset: (input: WorkflowRunPresetInput) => invoke<{ saved: boolean; preset: WorkflowRunPreset }>('set_workflow_preset', { input }),
     deleteWorkflowPreset: (id: string) => invoke<{ removed: boolean; id: string }>('delete_workflow_preset', { id }),
@@ -4143,7 +4259,8 @@ export const agentApi = {
     cancelWorkflowRun: (runId: string) => invoke<WorkflowLocalRun>('cancel_workflow_run', { runId }),
     pauseWorkflowRun: (runId: string) => invoke<WorkflowLocalRun>('pause_workflow_run', { runId }),
     notificationChannels: () => invoke<{ channels: NotificationChannelView[] }>('list_notification_channels'),
-    saveNotificationChannel: (input: NotificationChannelInput) => invoke<{ saved: boolean; id: string }>('save_notification_channel', input),
+    saveNotificationChannel: ({ min_risk, ...input }: NotificationChannelInput) =>
+      invoke<{ saved: boolean; id: string }>('save_notification_channel', { ...input, minRisk: min_risk }),
     deleteNotificationChannel: (id: string) => invoke<{ removed: boolean; id: string }>('delete_notification_channel', { id }),
     retryWorkflowStep: (runId: string, stepId: string) => invoke<WorkflowLocalRun>('retry_workflow_step', { runId, stepId }),
     resumePausedWorkflowRun: (runId: string) => invoke<WorkflowLocalRun>('resume_paused_workflow_run', { runId }),
@@ -4353,6 +4470,7 @@ export const agentApi = {
     setCapabilityRoutes: (capability: string, routes: CapabilityRouteEntry[]) => invoke<{ capability_routes: Record<string, CapabilityRouteEntry[]> }>('set_capability_routes', { capability, routes }),
     listAIServiceTemplates: () => invoke<AIServiceTemplateListResult>('list_ai_service_templates'),
     acpRuntimeProfiles: () => invoke<AcpRuntimeProfileSnapshot>('list_acp_runtime_profiles'),
+    probeAcpRuntimeProfile: (providerId: string) => invoke<Record<string, unknown>>('probe_acp_runtime_profile', { providerId }),
     saveAcpRuntimeProfile: (input: AcpRuntimeProfileInput) => invoke<AcpRuntimeProfile>('save_acp_runtime_profile', input),
     setAcpRuntimeProfileEnabled: (providerId: string, enabled: boolean) => invoke<AcpRuntimeProfile>('set_acp_runtime_profile_enabled', { providerId, enabled }),
     removeAcpRuntimeProfile: (providerId: string) => invoke<{ provider_id: string; removed: boolean }>('remove_acp_runtime_profile', { providerId }),

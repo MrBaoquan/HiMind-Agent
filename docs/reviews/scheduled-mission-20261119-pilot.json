@@ -1,0 +1,19 @@
+{
+  "id": "schedule-extension-build-animation",
+  "name": "扩展构建反馈优化",
+  "kind": "mission",
+  "target_id": "wsp-1795004413519-9b6b1566",
+  "cron": "0 9 * * *",
+  "enabled": false,
+  "input": {
+    "project_id": "prj-1795004413519-8af5cde8",
+    "title": "优化扩展构建动画反馈",
+    "objective": "优化 HiMind-Agent 扩展构建过程的反馈。复现当前卡顿和 spinner 静态问题，改进真实动态动画与构建中状态反馈，保持既有扩展加载和构建流程。",
+    "acceptance_criteria": [
+      "真实扩展入口操作构建时动画持续变化",
+      "构建进行中状态清晰且界面可响应",
+      "成功和失败反馈明确，相关门禁与真实生产界面验收通过"
+    ],
+    "approval_policy": "human_confirm"
+  }
+}

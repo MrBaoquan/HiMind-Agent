@@ -1,5 +1,5 @@
 import type { AgentActivityItem, MissionView, WorkflowCenterSnapshot } from '../services/agentApi';
-import { missionActionActor, missionResumeAction, missionRunningVerifications, missionNextAction, missionStalled, missionWait } from './missionView.ts';
+import { missionActionActor, missionDeliveryUncertain, missionResumeAction, missionRunningVerifications, missionNextAction, missionStalled, missionWait } from './missionView.ts';
 
 export const ENDED_STATUSES = new Set(['completed', 'succeeded', 'success', 'done', 'finished', 'failed', 'canceled', 'cancelled']);
 export type MissionTodo = { id: string; missionId: string; title: string; action: string; kind: 'assignment' | 'plan' | 'confirmation' | 'attention' | 'budget' | 'environment' | 'verification_resume'; cursor?: number; reason?: string; actor?: string };
@@ -11,7 +11,7 @@ export function missionTodo(mission: MissionView, activities: AgentActivityItem[
   const kind = resume?.kind === 'verification' && !resume.optional ? 'verification_resume'
     : mission.status === 'waiting' && wait?.actor === 'user' && wait.reason === 'budget_exhausted' ? 'budget'
     : mission.status === 'waiting' && wait?.actor === 'user' && wait.environment_blocked ? 'environment'
-    : missionStalled(mission) ? 'attention'
+    : missionStalled(mission) || missionDeliveryUncertain(mission) ? 'attention'
     : mission.status === 'awaiting_assignment' ? 'assignment'
     : mission.status === 'draft' || mission.status === 'planned' ? 'plan'
     : mission.status === 'awaiting_confirmation' ? 'confirmation' : null;
@@ -29,6 +29,12 @@ export function executionTodoId(runId: string, stepId: string, kind: string) {
 export function workflowNeedsUser(item: WorkflowCenterSnapshot['runs'][number]) {
   if (item.run.status !== 'waiting') return false;
   return ['approval', 'feedback', 'form', 'evidence'].includes(item.interaction_request?.kind || item.waiting_kind);
+}
+export function workflowWaitingNotification(item: WorkflowCenterSnapshot['runs'][number]) {
+  if (!workflowNeedsUser(item)) return '';
+  const kind = item.interaction_request?.kind || item.waiting_kind;
+  const action = ({ approval: '审批', feedback: '反馈', form: '填写信息', evidence: '提交证据' } as Record<string, string>)[kind];
+  return `工作流“${item.workflow_name || item.workflow_id}”正在等待${action}，请前往“待处理”处理。`;
 }
 export function activityStatusLabel(item: Pick<AgentActivityItem, 'status' | 'pause_kind'>) {
   if (item.status !== 'waiting') return '';

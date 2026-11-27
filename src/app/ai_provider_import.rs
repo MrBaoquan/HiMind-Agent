@@ -23,6 +23,7 @@ use std::os::windows::process::CommandExt;
 use crate::api::ai::{fetch_client_credential, fetch_managed_service_revision, AIClientCredential};
 
 pub(crate) mod client_source;
+pub(crate) mod deepseek_harness;
 use crate::app::ai_clients::{backup_and_write, workbuddy_executable_exists};
 use crate::store::ai_services::{AIServiceEndpoint, AIServiceProtocolFamily, CustomAIService};
 use crate::Options;
@@ -542,6 +543,7 @@ pub(crate) fn adapter_for(target: &str) -> Option<&'static dyn AIClientAdapter> 
         "claude-code" => Some(&ClaudeCodeAdapter),
         "claude-desktop" => Some(&ClaudeDesktopAdapter),
         "opencode" => Some(&OpenCodeAdapter),
+        "deepseek-harness" => Some(&deepseek_harness::DeepSeekHarnessAdapter),
         // 声明式适配表：新增同类客户端只加一行数据。
         _ => declarative_provider_adapters()
             .into_iter()
@@ -560,6 +562,7 @@ pub(crate) fn known_adapters() -> Vec<&'static dyn AIClientAdapter> {
         &ClaudeCodeAdapter,
         &ClaudeDesktopAdapter,
         &OpenCodeAdapter,
+        &deepseek_harness::DeepSeekHarnessAdapter,
     ];
     adapters.extend(declarative_provider_adapters());
     adapters
@@ -1403,7 +1406,7 @@ fn adapter_projection_schema(target: &str) -> String {
 }
 
 fn adapter_requires_restart(target: &str) -> bool {
-    !matches!(target.trim(), "vscode" | "cc-switch")
+    !matches!(target.trim(), "vscode" | "cc-switch" | "deepseek-harness")
 }
 
 fn profile_projection_revision(
@@ -10458,7 +10461,7 @@ mod tests {
             assert!(ids.insert(id), "duplicate adapter id: {id}");
             assert!(!adapter.display_name().trim().is_empty());
         }
-        assert_eq!(adapters.len(), 15);
+        assert_eq!(adapters.len(), 16);
         for target in [
             "vscode",
             "cc-switch",
@@ -10469,6 +10472,7 @@ mod tests {
             "claude-code",
             "claude-desktop",
             "opencode",
+            "deepseek-harness",
             "continue",
             "aider",
             "crush",

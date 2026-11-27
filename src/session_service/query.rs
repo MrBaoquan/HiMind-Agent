@@ -60,6 +60,80 @@ struct Cursor {
 }
 
 pub(crate) fn capability_schema(operation: &str) -> Value {
+    match operation {
+        "managed_create" => {
+            return json!({"type":"object","properties":{
+                "workspace_root":{"type":"string","minLength":1,"maxLength":4096},
+                "runtime_provider":{"type":"string","enum":["personal.codex","personal.claude",super::runtime::deepseek_harness::PROVIDER,crate::runtime::acp::managed::OPENCODE_PROVIDER]},
+                "runtime_instance_id":{"type":"string","minLength":1,"maxLength":68,"description":"Immutable creation selection. OpenCode accepts an exact enabled ACP launch profile ID and verifies its native executable and protocol; no fallback. Other providers currently accept only their existing provider ID. Omitted keeps the existing default and request identity. Later operations use the stored executor binding."},
+                "execution_access":{"type":"string","enum":["text_suggestions","workspace_tools","workspace_tools_unelevated","read_only","workspace_write","full_access"],"description":"Immutable creation choice. Claude Code and OpenCode support read_only or full_access; workspace_write is unavailable because cwd and native edit permissions are not OS sandboxes. OpenCode read_only allows native read and denies other tools; full_access preserves configured integrations. Omitted and old bindings retain legacy access. Full Access is not a cwd sandbox or OS elevation; interactive approval/question handling remains unavailable."},
+                "project_id":{"type":"string","minLength":1,"maxLength":256}
+                ,"request_id":{"type":"string","minLength":8,"maxLength":128,"pattern":"^[A-Za-z0-9_.:-]+$"}
+            },"required":["workspace_root"],"additionalProperties":false,
+            "allOf":[{"if":{"properties":{"runtime_provider":{"enum":["personal.claude",crate::runtime::acp::managed::OPENCODE_PROVIDER]}},"required":["runtime_provider"]},"then":{"properties":{"execution_access":{"enum":["read_only","full_access"]}}}}]});
+        }
+        "managed_get" | "managed_settings" | "managed_snapshot" | "managed_reconcile" => {
+            return json!({"type":"object","properties":{
+                "session_id":{"type":"string","minLength":44,"maxLength":44}
+            },"required":["session_id"],"additionalProperties":false});
+        }
+        "managed_model_update" => {
+            return json!({"type":"object","properties":{
+                "session_id":{"type":"string","minLength":44,"maxLength":44},
+                "model_id":{"type":"string","minLength":1,"maxLength":2048}
+            },"required":["session_id","model_id"],"additionalProperties":false});
+        }
+        "managed_interrupt" => {
+            return json!({"type":"object","properties":{
+                "session_id":{"type":"string","minLength":44,"maxLength":44},
+                "expected_turn_id":{"type":"string","minLength":1,"maxLength":512}
+            },"required":["session_id"],"additionalProperties":false});
+        }
+        "managed_request_get" | "managed_request_reconcile" => {
+            return json!({"type":"object","properties":{
+                "request_id":{"type":"string","minLength":8,"maxLength":128,"pattern":"^[A-Za-z0-9_.:-]+$"}
+            },"required":["request_id"],"additionalProperties":false});
+        }
+        "managed_list" => {
+            return json!({"type":"object","properties":{
+                "cursor":{"type":"string","maxLength":16},
+                "limit":{"type":"integer","minimum":1,"maximum":200},
+                "project_id":{"type":"string","minLength":1,"maxLength":256},
+                "include_children":{"type":"boolean"},
+                "query":{"type":"string","maxLength":200},
+                "archived":{"type":"boolean"},
+                "deleted":{"type":"boolean","default":false,"description":"When true, list only deleted conversations"},
+                "workspace_root":{"type":"string","minLength":1,"maxLength":4096}
+            },"additionalProperties":false});
+        }
+        "managed_update" => {
+            return json!({"type":"object","properties":{
+                "session_id":{"type":"string","minLength":44,"maxLength":44},
+                "title":{"type":"string","maxLength":120,"description":"Empty restores the automatic title"},
+                "pinned":{"type":"boolean"},
+                "archived":{"type":"boolean"},
+                "deleted":{"type":"boolean","description":"Hide or restore in the conversation list while keeping native history"}
+            },"required":["session_id"],"anyOf":[{"required":["title"]},{"required":["pinned"]},{"required":["archived"]},{"required":["deleted"]}],"additionalProperties":false});
+        }
+        "managed_send" => {
+            return json!({"type":"object","properties":{
+                "session_id":{"type":"string","minLength":44,"maxLength":44},
+                "content":{"type":"string","minLength":1,"maxLength":32000}
+                ,"request_id":{"type":"string","minLength":8,"maxLength":128,"pattern":"^[A-Za-z0-9_.:-]+$"}
+                ,"file_grant_id":{"type":"string","minLength":36,"maxLength":36,"description":"One-turn Claude Code file selection issued by the local desktop picker."}
+                ,"image_grant_id":{"type":"string","minLength":36,"maxLength":36,"description":"One-turn Codex image selection issued by the local desktop picker."}
+            },"required":["session_id","content"],"additionalProperties":false});
+        }
+        "managed_events" => {
+            return json!({"type":"object","properties":{
+                "session_id":{"type":"string","minLength":44,"maxLength":44},
+                "cursor":{"type":"string","maxLength":64},
+                "direction":{"type":"string","enum":["after","before","latest"]},
+                "limit":{"type":"integer","minimum":1,"maximum":200}
+            },"required":["session_id"],"additionalProperties":false});
+        }
+        _ => {}
+    }
     let mut properties = json!({
         "scope":{"type":"string","enum":["all","project","unassigned"]},
         "project_id":{"type":"string","minLength":1},
@@ -85,6 +159,46 @@ pub(crate) fn capability_schema(operation: &str) -> Value {
         _ => vec![],
     };
     json!({"type":"object","properties":properties,"required":required,"additionalProperties":false})
+}
+
+#[cfg(test)]
+mod native_access_schema_tests {
+    use super::*;
+
+    #[test]
+    fn native_create_modes_are_explicit_and_not_send_overrides() {
+        let create = capability_schema("managed_create");
+        let modes = create["properties"]["execution_access"]["enum"]
+            .as_array()
+            .unwrap();
+        for mode in [
+            "text_suggestions",
+            "workspace_tools",
+            "workspace_tools_unelevated",
+            "read_only",
+            "workspace_write",
+            "full_access",
+        ] {
+            assert!(modes.contains(&json!(mode)));
+        }
+        let send = capability_schema("managed_send");
+        assert!(create["properties"]["runtime_provider"]["enum"]
+            .as_array()
+            .unwrap()
+            .contains(&json!(crate::runtime::acp::managed::OPENCODE_PROVIDER)));
+        assert_eq!(
+            create["allOf"][0]["then"]["properties"]["execution_access"]["enum"],
+            json!(["read_only", "full_access"])
+        );
+        assert!(
+            create["allOf"][0]["if"]["properties"]["runtime_provider"]["enum"]
+                .as_array()
+                .unwrap()
+                .contains(&json!(crate::runtime::acp::managed::OPENCODE_PROVIDER))
+        );
+        assert!(send["properties"].get("execution_access").is_none());
+        assert_eq!(send["additionalProperties"], false);
+    }
 }
 
 fn selected_sources(request: &Request) -> Result<Vec<SessionSource>, String> {
@@ -201,7 +315,9 @@ fn decode_cursor(
     if cursor.version != 1
         || cursor.operation != operation
         || cursor.session > count
-        || cursor.within_page > 50
+        // Activity adapters can expand one native message into multiple timed
+        // items. Its offset is checked against the loaded page before use.
+        || (operation != "activity" && cursor.within_page > 50)
     {
         return Err("SESSION_CURSOR_INVALID".into());
     }
@@ -358,11 +474,12 @@ pub(crate) fn invoke(operation: &str, input: &Value) -> Result<Value, Box<dyn st
         sessions,
         sources,
         |session, cursor| {
-            super::transcript_page(
+            super::transcript_page_for(
                 &registry,
                 session.project_id.as_deref(),
                 session.id.clone(),
                 cursor,
+                operation == "activity",
             )
         },
     )
@@ -508,6 +625,24 @@ fn project(
                 let mut consumed = cursor.within_page;
                 for message in page.messages.iter().skip(cursor.within_page) {
                     consumed += 1;
+                    if let Some(execution) = &message.execution {
+                        let start = DateTime::from_timestamp_millis(execution.started_at_ms);
+                        let end = DateTime::from_timestamp_millis(execution.completed_at_ms);
+                        if let (Some(start), Some(end)) = (start, end) {
+                            if start < to && end > from {
+                                let from = start.fixed_offset().max(from);
+                                let to = end.fixed_offset().min(to);
+                                rows.push(json!({"session":session,"kind":"agent_execution",
+                                    "message":{"id":message.id},"execution":{"from":from.to_rfc3339(),"to":to.to_rfc3339()},
+                                    "evidence":{"session_id":session.id,"message_id":message.id,
+                                        "snapshot_revision":fingerprint,"basis":execution.basis}}));
+                                if rows.len() >= limit {
+                                    break;
+                                }
+                            }
+                        }
+                        continue;
+                    }
                     if !matches!(message.role.as_str(), "user" | "assistant") {
                         continue;
                     }
@@ -589,6 +724,107 @@ mod tests {
     };
     use crate::workspace_registry::RegistryProject;
 
+    #[test]
+    fn harness_activity_keeps_offline_identity_page_boundaries_and_unknown_times() {
+        use crate::session_service::runtime::{
+            control::SessionRuntimeReference, events::SessionRuntimeEvent,
+        };
+        let root = std::env::temp_dir().join(format!("harness-activity-{}", rand::random::<u64>()));
+        std::fs::create_dir_all(&root).unwrap();
+        let ledger = crate::store::local_runs::LocalRunLedger::new(root.join("ledger.sqlite3"));
+        let provider = crate::session_service::runtime::deepseek_harness::PROVIDER;
+        let reference = SessionRuntimeReference::new_managed(
+            provider,
+            "native-activity",
+            Some(root.to_string_lossy().into()),
+            None,
+        )
+        .unwrap();
+        ledger.register_session_binding(&reference).unwrap();
+        let date = chrono::DateTime::parse_from_rfc3339("2026-11-20T00:00:00Z")
+            .unwrap()
+            .timestamp_millis();
+        let mut event = SessionRuntimeEvent {
+            runtime_provider: provider.into(),
+            provider_session_id: reference.provider_session_id.clone(),
+            provider_event_id: String::new(),
+            provider_sequence: None,
+            turn_id: Some("turn".into()),
+            event_type: "message.user".into(),
+            occurred_at_ms: Some(date),
+            payload: json!({"content":"first request"}),
+        };
+        for (index, kind, content, time) in [
+            (1, "message.user", "first request", Some(date)),
+            (2, "message.assistant", "first result", Some(date + 1000)),
+            (3, "message.user", "unknown time", None),
+        ] {
+            event.provider_event_id = format!("event-{index}");
+            event.event_type = kind.into();
+            event.payload = json!({"content":content});
+            event.occurred_at_ms = time;
+            ledger.append_session_event(&event).unwrap();
+        }
+        let registry = Registry::default();
+        let scan = crate::session_service::managed_history::scan_with(&ledger, &registry).unwrap();
+        let mut request: Request = serde_json::from_value(json!({
+            "sources":["deepseek-harness"],"from":"2026-11-20T00:00:00Z","to":"2026-11-21T00:00:00Z","limit":1,
+        })).unwrap();
+        let mut rows = Vec::new();
+        let mut undated = 0;
+        for iteration in 0..4 {
+            let reopened = crate::store::local_runs::LocalRunLedger::new(ledger.path());
+            let value = project(
+                &registry,
+                "activity",
+                &request,
+                scan.sessions.clone(),
+                vec![scan.status.clone()],
+                |session, cursor| {
+                    crate::session_service::managed_history::transcript_with(
+                        &reopened,
+                        &registry,
+                        None,
+                        &session.native_id,
+                        cursor.as_deref(),
+                        32,
+                    )
+                },
+            )
+            .unwrap();
+            undated += value["undated_messages"].as_u64().unwrap();
+            rows.extend(value["activities"].as_array().unwrap().clone());
+            if iteration == 0 {
+                // A later append cannot shift the frozen body page on resume.
+                event.provider_event_id = "late".into();
+                event.occurred_at_ms = Some(date + 2000);
+                event.payload = json!({"content":"not part of this page"});
+                ledger.append_session_event(&event).unwrap();
+            }
+            request.cursor = value["next_cursor"].as_str().map(str::to_string);
+            if request.cursor.is_none() {
+                break;
+            }
+        }
+        assert!(request.cursor.is_none());
+        assert_eq!(
+            undated, 1,
+            "observation time must never become message activity time"
+        );
+        assert_eq!(rows.len(), 2);
+        assert!(rows
+            .iter()
+            .all(|row| row["session"]["source"] == "deepseek-harness"
+                && row["session"]["native_id"] == "native-activity"));
+        let content: Vec<_> = rows
+            .iter()
+            .map(|row| row["message"]["content"].as_str().unwrap())
+            .collect();
+        assert_eq!(content, vec!["first request", "first result"]);
+        drop(ledger);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
     fn registry() -> Registry {
         Registry {
             projects: vec![
@@ -642,6 +878,7 @@ mod tests {
                 .iter()
                 .enumerate()
                 .map(|(i, time)| SessionTranscriptMessage {
+                    execution: None,
                     id: i.to_string(),
                     role: "user".into(),
                     content: format!("实现功能 {i}"),
@@ -804,6 +1041,71 @@ mod tests {
             .unwrap_err(),
             "SESSION_SNAPSHOT_CHANGED"
         );
+    }
+
+    #[test]
+    fn activity_cursor_resumes_expanded_execution_page_past_fifty_items() {
+        let mut request = request(json!({
+            "from":"2026-11-16T00:00:00Z", "to":"2026-11-17T00:00:00Z", "limit":200
+        }));
+        let started_at_ms = DateTime::parse_from_rfc3339("2026-11-16T10:00:00Z")
+            .unwrap()
+            .timestamp_millis();
+        let load = |_: &SessionSummary, boundary: Option<String>| {
+            assert!(boundary.is_none() || boundary.as_deref() == Some("50"));
+            Ok(SessionTranscriptPage {
+                session_id: "codex:a".into(),
+                snapshot_cursor: Some("50".into()),
+                through_seq: Some(49),
+                next_cursor: None,
+                // A native page of 50 messages expands into more activity items.
+                messages: (0..250)
+                    .map(|i| SessionTranscriptMessage {
+                        execution: Some(crate::session_history::SessionExecutionTiming {
+                            basis: "opencode_item_timing_v1".into(),
+                            started_at_ms,
+                            completed_at_ms: started_at_ms + 1000,
+                        }),
+                        id: format!("execution:{i}"),
+                        role: "execution".into(),
+                        content: String::new(),
+                        timestamp: None,
+                        files: vec![],
+                    })
+                    .collect(),
+            })
+        };
+        let first = project(
+            &registry(),
+            "activity",
+            &request,
+            vec![session("a", None)],
+            status(),
+            load,
+        )
+        .unwrap();
+        assert_eq!(first["activities"].as_array().unwrap().len(), 200);
+        request.cursor = first["next_cursor"].as_str().map(Into::into);
+        let second = project(
+            &registry(),
+            "activity",
+            &request,
+            vec![session("a", None)],
+            status(),
+            load,
+        )
+        .unwrap();
+        assert_eq!(second["activities"].as_array().unwrap().len(), 50);
+        assert_eq!(second["activities"][0]["message"]["id"], "execution:200");
+        assert!(second["next_cursor"].is_null());
+        let ids: HashSet<_> = first["activities"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .chain(second["activities"].as_array().unwrap())
+            .map(|row| row["message"]["id"].as_str().unwrap())
+            .collect();
+        assert_eq!(ids.len(), 250);
     }
 
     #[test]

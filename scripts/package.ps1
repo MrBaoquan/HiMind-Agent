@@ -12,7 +12,6 @@ param(
     [switch]$SkipBuild,
     [switch]$SkipDependencyInstall,
     [switch]$SkipTests,
-    [string]$RuntimeReleaseDirectory,
     [string]$ArtifactManifest,
     [string]$BuildRoot
 )
@@ -20,7 +19,6 @@ param(
 $ErrorActionPreference = "Stop"
 $Root = Split-Path -Parent $PSScriptRoot
 Set-Location $Root
-. (Join-Path $PSScriptRoot "runtime-bundle.ps1")
 . (Join-Path $PSScriptRoot "build-pipeline.ps1")
 $packageLock = $null
 $BuildManifest = $null
@@ -39,7 +37,7 @@ if ($PackageVersion -ne $Version) {
 $requireBuildVerification = $true
 if (-not $ArtifactManifest -and -not $SkipBuild) {
     $built = Invoke-AgentBuildPipeline -Repository $Root -Mode candidate -Build -BuildChannel release -BuildRoot $BuildRoot `
-        -Configuration $Configuration -RuntimeReleaseDirectory $RuntimeReleaseDirectory -SkipDependencyInstall:$SkipDependencyInstall -SkipTests:$SkipTests
+        -Configuration $Configuration -SkipDependencyInstall:$SkipDependencyInstall -SkipTests:$SkipTests
     $ArtifactManifest = $built.manifest
     # Keep the existing explicit development skips, but never treat their
     # output as a verified candidate for manifest reuse or local deployment.
@@ -54,16 +52,9 @@ if ($ArtifactManifest) {
     $BuildManifest = Read-BuildManifest $ArtifactManifest -RequireVerification:$requireBuildVerification
     if ($BuildManifest.version -ne $Version -or $BuildManifest.configuration -ne $Configuration) { throw 'Artifact version/configuration does not match requested package' }
     $BinaryRoot = Split-Path -Parent $ArtifactManifest
-    if (-not $RuntimeReleaseDirectory -and $BuildManifest.runtime) { $RuntimeReleaseDirectory = $BuildManifest.runtime.directory }
-    $runtimeInfo = Resolve-RuntimeReleaseDirectory $RuntimeReleaseDirectory -RequireExactPackage
-    if (-not $BuildManifest.runtime -or $BuildManifest.runtime.manifest_sha256 -ne (Get-BuildFileHash $runtimeInfo.ManifestPath) -or
-        $BuildManifest.runtime.package_sha256 -ne $runtimeInfo.Manifest.sha256 -or
-        $BuildManifest.runtime.signature_sha256 -ne (Get-BuildFileHash (Join-Path $runtimeInfo.Directory "$($runtimeInfo.PackageName).signature.json"))) { throw 'Package Runtime identity differs from build manifest' }
-    $BundledRuntime = $runtimeInfo.Directory
 } else {
     # Compatibility for explicitly skipped legacy manual builds only.
     $BinaryRoot = Join-Path $Root "target\$Configuration"
-    $BundledRuntime = if ($RuntimeReleaseDirectory) { $RuntimeReleaseDirectory } else { Join-Path $BinaryRoot 'resources/runtime' }
 }
 
 $OutputRoot = if ([IO.Path]::IsPathRooted($OutputDirectory)) {
@@ -150,11 +141,6 @@ $VSCodeArtifact = Join-Path $ReleaseDirectory "resources\vscode\himind-ai.vsix"
 & (Join-Path $PSScriptRoot "build-vscode-extension.ps1") -OutputPath $VSCodeArtifact -SkipDependencyInstall:$SkipDependencyInstall | Out-Host
 if ($LASTEXITCODE -ne 0) { throw "VS Code integration package build failed." }
 
-if (-not (Test-Path -LiteralPath (Join-Path $BundledRuntime "himind-runtime-release.json") -PathType Leaf)) {
-    throw "Bundled Runtime is missing: $BundledRuntime"
-}
-Copy-RuntimeBundle -RuntimeReleaseDirectory $BundledRuntime -DestinationDirectory (Join-Path $ReleaseDirectory "resources\runtime") | Out-Null
-
 $TrackedStatus = @(& git status --porcelain=v1 --untracked-files=normal)
 $Commit = if ($BuildManifest) { $BuildManifest.commit } else { (& git rev-parse HEAD).Trim() }
 $Files = @(Get-ChildItem -LiteralPath $ReleaseDirectory -File -Recurse | Sort-Object FullName | ForEach-Object {
@@ -175,6 +161,7 @@ $Manifest = [ordered]@{
     source_hash = $(if ($BuildManifest) { $BuildManifest.source_hash } else { $null })
     build_manifest_sha256 = $(if ($BuildManifest) { Get-BuildFileHash $ArtifactManifest } else { $null })
     authenticode_signed = [bool]$Thumbprint
+    runtime_policy = Get-AgentRuntimePolicy
     default_mode = "independent"
     protocol = "himind-agent.business-integration"
     protocol_version = "1"
@@ -189,7 +176,7 @@ Compress-Archive -Path (Join-Path $ReleaseDirectory "*") -DestinationPath $Archi
 
 # The self-update contract is intentionally stricter than the portable
 # package: every entry is a file at the archive root so the updater can
-# validate and atomically replace only runtime files.
+# validate and replace only the Agent binaries and optional VSIX.
 $UpdateArchivePath = Join-Path $OutputRoot "himind-agent-update.zip"
 # This archive is transient packaging output copied into the versioned release
 # directory. A previous failed/interrupted release must not block the next one.
@@ -198,18 +185,11 @@ Add-Type -AssemblyName System.IO.Compression
 Add-Type -AssemblyName System.IO.Compression.FileSystem
 $UpdateArchive = [System.IO.Compression.ZipFile]::Open($UpdateArchivePath, [System.IO.Compression.ZipArchiveMode]::Create)
 try {
-    $RuntimeManifestPath = Join-Path $ReleaseDirectory "resources\runtime\himind-runtime-release.json"
-    $RuntimeManifest = Get-Content -LiteralPath $RuntimeManifestPath -Raw -Encoding UTF8 | ConvertFrom-Json
-    $RuntimePackageName = [string]$RuntimeManifest.file_name
-    if ($RuntimePackageName -notmatch '^[A-Za-z0-9._-]+\.zip$') { throw "Bundled Runtime package file name is unsafe." }
     $UpdateFiles = @(
         @{ Source = (Join-Path $ReleaseDirectory "himind-agent.exe"); Entry = "himind-agent.exe" },
         @{ Source = (Join-Path $ReleaseDirectory "himind-agent-mcp.exe"); Entry = "himind-agent-mcp.exe" },
         @{ Source = (Join-Path $ReleaseDirectory "himind-agent-updater.exe"); Entry = "himind-agent-updater.exe" },
-        @{ Source = (Join-Path $ReleaseDirectory "himind-agent-launcher.exe"); Entry = "himind-agent-launcher.exe" },
-        @{ Source = $RuntimeManifestPath; Entry = "himind-runtime-manifest.json" },
-        @{ Source = (Join-Path $ReleaseDirectory "resources\runtime\$RuntimePackageName"); Entry = "himind-runtime-package.zip" },
-        @{ Source = (Join-Path $ReleaseDirectory "resources\runtime\$RuntimePackageName.signature.json"); Entry = "himind-runtime-package.signature.json" }
+        @{ Source = (Join-Path $ReleaseDirectory "himind-agent-launcher.exe"); Entry = "himind-agent-launcher.exe" }
     )
     $VSCodeSource = Join-Path $ReleaseDirectory "resources\vscode\himind-ai.vsix"
     if (Test-Path -LiteralPath $VSCodeSource -PathType Leaf) {

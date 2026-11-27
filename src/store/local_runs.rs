@@ -1,4 +1,4 @@
-use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
+use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::HashSet;
@@ -10,11 +10,62 @@ use std::sync::Mutex;
 use std::time::Duration;
 
 use crate::agent_core_contracts::{
-    InteractionEnvelope, LocalRun, LocalRunStatus, LocalStepStatus, RuntimeEvent, RuntimeEventType,
+    InteractionEnvelope, InteractionSource, LocalRun, LocalRunStatus, LocalStepStatus,
+    RunPauseKind, RuntimeEvent, RuntimeEventType,
 };
 
+fn unmatched_mission_delivery_start<'a>(
+    events: &'a [RuntimeEvent],
+    step_id: &str,
+    attempt: u32,
+) -> Option<&'a RuntimeEvent> {
+    if attempt == 0 {
+        return None;
+    }
+    events
+        .iter()
+        .rev()
+        .find(|event| {
+            if event.step_id != step_id {
+                return false;
+            }
+            let recorded = event.payload["runtime_attempt"].as_u64();
+            match event.event_type {
+                RuntimeEventType::ToolStarted => {
+                    recorded.is_none() || recorded == Some(u64::from(attempt))
+                }
+                RuntimeEventType::ToolCompleted | RuntimeEventType::Error => {
+                    recorded == Some(u64::from(attempt))
+                        && event.payload["receipt_recovery_only"] != true
+                        && event.payload["delivery_state"] != "uncertain"
+                }
+                _ => false,
+            }
+        })
+        .filter(|event| event.event_type == RuntimeEventType::ToolStarted)
+}
+
+// Private scheduled proposal outbox. Dispatch is gated separately by Mission.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) mod mission_proposals;
+mod session_checkpoints;
+mod session_requests;
+pub(crate) use session_requests::SessionRequestRecord;
+mod session_catalog;
+mod session_events;
+#[cfg(test)]
+mod session_execution_access_tests;
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) mod session_executor;
+#[cfg(test)]
+mod session_executor_tests;
+mod session_window;
+mod workflow_executor;
+#[cfg(test)]
+mod workflow_executor_tests;
+
 pub(crate) const LOCAL_RUN_DB_FILE: &str = "local-runs.sqlite3";
-const SCHEMA_VERSION: i64 = 2;
+const SCHEMA_VERSION: i64 = 8;
 const DEFAULT_BUSY_TIMEOUT: Duration = Duration::from_secs(30);
 /// Workflow steps may block in a long model call without touching SQLite for
 /// several minutes. Keep a generous lease TTL; the renewal thread refreshes it
@@ -34,6 +85,42 @@ static INITIALIZED_LEDGERS: LazyLock<Mutex<HashSet<PathBuf>>> =
 pub(crate) struct LocalRunLedger {
     path: PathBuf,
     busy_timeout: Duration,
+}
+
+#[derive(Clone, Copy)]
+enum RunLeaseClaim {
+    Execute,
+    Recover {
+        force: bool,
+    },
+    #[cfg(windows)]
+    FinalizePrivateImplementation,
+    Abandon {
+        grace_seconds: i64,
+    },
+    Fail,
+}
+
+/// Recovery holds the same exclusive claim as execution until the new
+/// snapshot and evidence are persisted. Drop cannot clear a successor's claim.
+struct RunRecoveryLease<'a> {
+    ledger: &'a LocalRunLedger,
+    run_id: &'a str,
+    owner: String,
+}
+
+impl Drop for RunRecoveryLease<'_> {
+    fn drop(&mut self) {
+        let _ = self.ledger.release_run_lease(self.run_id, &self.owner);
+    }
+}
+
+pub(crate) fn new_run_lease_owner() -> String {
+    format!(
+        "workflow-pid-{}-{:032x}",
+        std::process::id(),
+        rand::random::<u128>()
+    )
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -98,6 +185,330 @@ impl LocalRunLedger {
 
     pub(crate) fn path(&self) -> &Path {
         &self.path
+    }
+
+    pub(crate) fn register_session_binding(
+        &self,
+        reference: &crate::session_service::runtime::control::SessionRuntimeReference,
+    ) -> Result<crate::session_service::runtime::control::SessionRuntimeReference, Box<dyn Error>>
+    {
+        self.register_session_binding_with_access(reference, None)
+    }
+
+    /// Access is chosen only at creation and committed with its binding. A
+    /// history attachment cannot widen an existing session's permissions.
+    pub(crate) fn register_session_binding_with_access(
+        &self,
+        reference: &crate::session_service::runtime::control::SessionRuntimeReference,
+        execution_access: Option<&str>,
+    ) -> Result<crate::session_service::runtime::control::SessionRuntimeReference, Box<dyn Error>>
+    {
+        self.register_session_binding_with_executor(reference, execution_access, None)
+    }
+
+    /// A concrete executor can be chosen only with a new native binding, in the
+    /// same transaction as permissions. Legacy/history attachment never binds
+    /// or replaces an executor implicitly.
+    pub(crate) fn register_session_binding_with_executor(
+        &self,
+        reference: &crate::session_service::runtime::control::SessionRuntimeReference,
+        execution_access: Option<&str>,
+        executor: Option<&session_executor::SessionExecutorBinding>,
+    ) -> Result<crate::session_service::runtime::control::SessionRuntimeReference, Box<dyn Error>>
+    {
+        use crate::session_service::runtime::control::SessionRuntimeReference;
+
+        reference.validate().map_err(std::io::Error::other)?;
+        if let Some(executor) = executor {
+            executor.validate(&reference.runtime_provider)?;
+        }
+        if execution_access.is_some_and(|access| !match reference.runtime_provider.as_str() {
+            crate::runtime::PROVIDER_CODEX => matches!(
+                access,
+                "workspace_tools"
+                    | "workspace_tools_unelevated"
+                    | "read_only"
+                    | "workspace_write"
+                    | "full_access"
+            ),
+            "personal.claude" | "acp.opencode" => matches!(access, "read_only" | "full_access"),
+            "acp.deepseek-harness" => {
+                matches!(access, "read_only" | "workspace_write" | "full_access")
+            }
+            _ => false,
+        }) {
+            return Err("CODEX_EXECUTION_ACCESS_INVALID".into());
+        }
+        if !reference.session_id.starts_with("managed:") {
+            return Err(std::io::Error::other("SESSION_BINDING_MANAGED_ID_REQUIRED").into());
+        }
+        let mut connection = self.connection()?;
+        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let by_runtime: Option<String> = transaction
+            .query_row(
+                "SELECT session_id FROM managed_sessions
+                 WHERE runtime_provider = ?1 AND provider_session_id = ?2",
+                params![reference.runtime_provider, reference.provider_session_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let by_history: Option<String> = reference
+            .history_session_id
+            .as_deref()
+            .map(|history_id| {
+                transaction
+                    .query_row(
+                        "SELECT session_id FROM managed_sessions WHERE history_session_id = ?1",
+                        params![history_id],
+                        |row| row.get(0),
+                    )
+                    .optional()
+            })
+            .transpose()?
+            .flatten();
+        if by_runtime.is_some() && by_history.is_some() && by_runtime != by_history {
+            return Err(std::io::Error::other("SESSION_BINDING_ALIAS_CONFLICT").into());
+        }
+
+        let result = if let Some(session_id) = by_runtime.or(by_history) {
+            if let Some(requested) = executor {
+                let stored = session_executor::read(&transaction, &session_id)?
+                    .ok_or("SESSION_EXECUTOR_UNBOUND")?;
+                stored.ensure_matches(requested)?;
+            }
+            if let Some(requested) = execution_access {
+                let stored: Option<String> = transaction
+                    .query_row("SELECT execution_access FROM managed_session_execution_access WHERE session_id=?1",
+                        params![session_id], |row| row.get(0)).optional()?;
+                if stored.as_deref() != Some(requested) {
+                    return Err("SESSION_EXECUTION_ACCESS_CONFLICT".into());
+                }
+            }
+            let existing = transaction.query_row(
+                "SELECT session_id, runtime_provider, provider_session_id, history_session_id,
+                        workspace_ref, project_id
+                 FROM managed_sessions WHERE session_id = ?1",
+                params![session_id],
+                |row| {
+                    Ok(SessionRuntimeReference {
+                        session_id: row.get(0)?,
+                        runtime_provider: row.get(1)?,
+                        provider_session_id: row.get(2)?,
+                        history_session_id: row.get(3)?,
+                        workspace_ref: row
+                            .get::<_, String>(4)
+                            .map(|value| (!value.is_empty()).then_some(value))?,
+                        project_id: row
+                            .get::<_, String>(5)
+                            .map(|value| (!value.is_empty()).then_some(value))?,
+                    })
+                },
+            )?;
+            existing.validate().map_err(std::io::Error::other)?;
+            if existing.runtime_provider != reference.runtime_provider
+                || existing.provider_session_id != reference.provider_session_id
+                || (existing.history_session_id.is_some()
+                    && reference.history_session_id.is_some()
+                    && existing.history_session_id != reference.history_session_id)
+            {
+                return Err(std::io::Error::other("SESSION_BINDING_ALIAS_CONFLICT").into());
+            }
+            transaction.execute(
+                "UPDATE managed_sessions SET
+                    history_session_id = COALESCE(history_session_id, ?2),
+                    workspace_ref = CASE WHEN ?3 = '' THEN workspace_ref ELSE ?3 END,
+                    project_id = CASE WHEN ?4 = '' THEN project_id ELSE ?4 END,
+                    updated_at = ?5
+                 WHERE session_id = ?1",
+                params![
+                    existing.session_id,
+                    reference.history_session_id,
+                    reference.workspace_ref.as_deref().unwrap_or_default(),
+                    reference.project_id.as_deref().unwrap_or_default(),
+                    unix_now_string(),
+                ],
+            )?;
+            let mut resolved = existing;
+            if resolved.history_session_id.is_none() {
+                resolved.history_session_id = reference.history_session_id.clone();
+            }
+            if reference.workspace_ref.is_some() {
+                resolved.workspace_ref = reference.workspace_ref.clone();
+            }
+            if reference.project_id.is_some() {
+                resolved.project_id = reference.project_id.clone();
+            }
+            resolved
+        } else {
+            transaction.execute(
+                "INSERT INTO managed_sessions(
+                    session_id, runtime_provider, provider_session_id, history_session_id,
+                    workspace_ref, project_id, created_at, updated_at
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?7)",
+                params![
+                    reference.session_id,
+                    reference.runtime_provider,
+                    reference.provider_session_id,
+                    reference.history_session_id,
+                    reference.workspace_ref.as_deref().unwrap_or_default(),
+                    reference.project_id.as_deref().unwrap_or_default(),
+                    unix_now_string(),
+                ],
+            )?;
+            if let Some(access) = execution_access {
+                transaction.execute(
+                    "INSERT INTO managed_session_execution_access(session_id,execution_access) VALUES(?1,?2)",
+                    params![reference.session_id,access],
+                )?;
+            }
+            if let Some(executor) = executor {
+                transaction.execute(
+                    "INSERT INTO managed_session_executors(session_id,binding_json) VALUES(?1,?2)",
+                    params![reference.session_id, serde_json::to_string(executor)?],
+                )?;
+            }
+            reference.clone()
+        };
+        result.validate().map_err(std::io::Error::other)?;
+        transaction.commit()?;
+        Ok(result)
+    }
+
+    pub(crate) fn session_execution_access(
+        &self,
+        session_id: &str,
+    ) -> Result<Option<String>, Box<dyn Error>> {
+        let value: Option<(String,String)> = self.connection()?.query_row(
+            "SELECT a.execution_access,s.runtime_provider FROM managed_session_execution_access a
+             JOIN managed_sessions s ON s.session_id=a.session_id WHERE a.session_id=?1",
+            params![session_id], |row| Ok((row.get(0)?,row.get(1)?)),
+        ).optional()?;
+        match value {
+            None => Ok(None),
+            Some((access, provider))
+                if (provider == crate::runtime::PROVIDER_CODEX
+                    && matches!(
+                        access.as_str(),
+                        "workspace_tools"
+                            | "workspace_tools_unelevated"
+                            | "read_only"
+                            | "workspace_write"
+                            | "full_access"
+                    ))
+                    || (matches!(provider.as_str(), "personal.claude" | "acp.opencode")
+                        && matches!(access.as_str(), "read_only" | "full_access"))
+                    || (provider == "acp.deepseek-harness"
+                        && matches!(
+                            access.as_str(),
+                            "read_only" | "workspace_write" | "full_access"
+                        )) =>
+            {
+                Ok(Some(access))
+            }
+            _ => Err("CODEX_EXECUTION_ACCESS_INVALID".into()),
+        }
+    }
+
+    pub(crate) fn get_session_binding(
+        &self,
+        session_id: &str,
+    ) -> Result<
+        Option<crate::session_service::runtime::control::SessionRuntimeReference>,
+        Box<dyn Error>,
+    > {
+        let connection = self.connection()?;
+        let reference = connection
+            .query_row(
+                "SELECT session_id, runtime_provider, provider_session_id, history_session_id,
+                        workspace_ref, project_id
+                 FROM managed_sessions WHERE session_id = ?1",
+                params![session_id],
+                |row| {
+                    Ok(
+                        crate::session_service::runtime::control::SessionRuntimeReference {
+                            session_id: row.get(0)?,
+                            runtime_provider: row.get(1)?,
+                            provider_session_id: row.get(2)?,
+                            history_session_id: row.get(3)?,
+                            workspace_ref: row
+                                .get::<_, String>(4)
+                                .map(|value| (!value.is_empty()).then_some(value))?,
+                            project_id: row
+                                .get::<_, String>(5)
+                                .map(|value| (!value.is_empty()).then_some(value))?,
+                        },
+                    )
+                },
+            )
+            .optional()?;
+        if let Some(reference) = &reference {
+            reference.validate().map_err(std::io::Error::other)?;
+        }
+        Ok(reference)
+    }
+
+    pub(crate) fn list_session_bindings(
+        &self,
+        limit: usize,
+        offset: usize,
+    ) -> Result<
+        (
+            Vec<crate::session_service::runtime::control::SessionRuntimeReference>,
+            u64,
+        ),
+        Box<dyn Error>,
+    > {
+        if !(1..=200).contains(&limit) || offset > 1_000_000 {
+            return Err(std::io::Error::other("SESSION_LIMIT_INVALID").into());
+        }
+        let connection = self.connection()?;
+        let total = connection.query_row("SELECT COUNT(*) FROM managed_sessions", [], |row| {
+            row.get::<_, u64>(0)
+        })?;
+        let mut statement = connection.prepare(
+            "SELECT session_id, runtime_provider, provider_session_id, history_session_id,
+                    workspace_ref, project_id
+             FROM managed_sessions
+             ORDER BY updated_at DESC, session_id ASC LIMIT ?1 OFFSET ?2",
+        )?;
+        let rows = statement.query_map(params![limit as u64, offset as u64], |row| {
+            Ok(
+                crate::session_service::runtime::control::SessionRuntimeReference {
+                    session_id: row.get(0)?,
+                    runtime_provider: row.get(1)?,
+                    provider_session_id: row.get(2)?,
+                    history_session_id: row.get(3)?,
+                    workspace_ref: row
+                        .get::<_, String>(4)
+                        .map(|value| (!value.is_empty()).then_some(value))?,
+                    project_id: row
+                        .get::<_, String>(5)
+                        .map(|value| (!value.is_empty()).then_some(value))?,
+                },
+            )
+        })?;
+        let mut references = Vec::new();
+        for row in rows {
+            let reference = row?;
+            reference.validate().map_err(std::io::Error::other)?;
+            references.push(reference);
+        }
+        Ok((references, total))
+    }
+
+    pub(crate) fn session_binding_for_runtime(
+        &self,
+        provider: &str,
+        native: &str,
+    ) -> Result<
+        Option<crate::session_service::runtime::control::SessionRuntimeReference>,
+        Box<dyn Error>,
+    > {
+        let id:Option<String>=self.connection()?.query_row("SELECT session_id FROM managed_sessions WHERE runtime_provider=?1 AND provider_session_id=?2",params![provider,native],|row|row.get(0)).optional()?;
+        match id {
+            Some(id) => self.get_session_binding(&id),
+            None => Ok(None),
+        }
     }
 
     pub(crate) fn record_interaction(
@@ -198,12 +609,41 @@ impl LocalRunLedger {
                 transaction.commit()?;
                 return Ok(false);
             }
+            // This build can read shared channel metadata, but does not own its
+            // lifecycle. Recheck the stored source in the write transaction so
+            // a stale Workflow snapshot cannot overwrite a channel-owned row.
+            let existing_run: LocalRun = serde_json::from_str(&existing_payload)?;
+            if existing_run.source == InteractionSource::Channel
+                || run.source == InteractionSource::Channel
+            {
+                return Err("channel-owned local run is read-only in this runtime".into());
+            }
             let existing_status: LocalRunStatus =
                 serde_json::from_value(Value::String(existing_status))?;
+            // This private terminal was committed with native evidence and
+            // its original reservation in one transaction. Generic snapshot
+            // writers cannot mutate its attempt/plan or reopen it for retry.
+            if existing_status == LocalRunStatus::Failed
+                && transaction.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM runtime_events WHERE run_id=?1 AND event_type='error'
+                     AND json_extract(payload_json,'$.payload.delivery_mode')='mission_native_terminal_v1')",
+                    [&run.run_id], |row| row.get::<_, bool>(0),
+                )?
+            {
+                return Err("MISSION_NATIVE_TERMINAL_IMMUTABLE".into());
+            }
             if existing_status.is_terminal() && existing_status != run.status {
                 return Err(
                     std::io::Error::other("terminal local run status cannot be changed").into(),
                 );
+            }
+            if existing_status == LocalRunStatus::Waiting
+                && !matches!(run.status, LocalRunStatus::Canceled)
+                && serde_json::from_str::<LocalRun>(&existing_payload)?
+                    .awaits_delivery_reconciliation()
+                && !run.awaits_delivery_reconciliation()
+            {
+                return Err(LocalRun::DELIVERY_UNCERTAIN.into());
             }
             transaction.execute(
                 "UPDATE local_runs
@@ -278,6 +718,27 @@ impl LocalRunLedger {
             .transpose()
     }
 
+    /// Observation only: no directory creation, migration, WAL setting, lease
+    /// cleanup or recovery. Used when reading executor events after reconnect.
+    pub(crate) fn get_existing_run_snapshot(
+        &self,
+        run_id: &str,
+    ) -> Result<Option<LocalRun>, Box<dyn Error>> {
+        let connection =
+            Connection::open_with_flags(&self.path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        connection.busy_timeout(self.busy_timeout)?;
+        let payload: Option<String> = connection
+            .query_row(
+                "SELECT payload_json FROM local_runs WHERE run_id=?1",
+                params![run_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        payload
+            .map(|raw| serde_json::from_str(&raw).map_err(Into::into))
+            .transpose()
+    }
+
     /// 收尾后台执行线程的非业务异常。
     ///
     /// 工作流执行器通常会把业务错误写回 Run；但启动失败、线程 panic 或
@@ -288,10 +749,19 @@ impl LocalRunLedger {
         run_id: &str,
         reason: &str,
     ) -> Result<bool, Box<dyn Error>> {
+        let Some(_lease) = self.claim_run_recovery(run_id, RunLeaseClaim::Fail)? else {
+            return Ok(false);
+        };
         let Some(mut run) = self.get_run(run_id)? else {
             return Ok(false);
         };
         if run.status.is_terminal() {
+            return Ok(false);
+        }
+        if run.awaits_delivery_reconciliation() {
+            return Ok(false);
+        }
+        if self.hold_uncertain_mission_delivery(&mut run)? {
             return Ok(false);
         }
         let reason = reason.trim();
@@ -313,7 +783,6 @@ impl LocalRunLedger {
         run.current_step_id.clear();
         run.updated_at = unix_now_string();
         self.save_run(&run)?;
-        self.clear_run_lease(run_id)?;
         let sequence = self.next_runtime_sequence(run_id)?;
         self.append_event(&RuntimeEvent {
             schema_version: crate::agent_core_contracts::RUNTIME_EVENT_SCHEMA_VERSION.to_string(),
@@ -374,44 +843,159 @@ impl LocalRunLedger {
         Ok(runs)
     }
 
+    /// Dispatch candidates are Workflow-owned queued runs, not the newest
+    /// entries from every writer of this shared ledger. Filter before LIMIT
+    /// so channel activity cannot starve an older queued Workflow forever.
+    pub(crate) fn list_queued_workflow_runs(
+        &self,
+        limit: usize,
+    ) -> Result<Vec<LocalRun>, Box<dyn Error>> {
+        let connection = self.connection()?;
+        let mut statement = connection.prepare(
+            "SELECT payload_json FROM local_runs
+             WHERE status = 'queued'
+               AND json_extract(payload_json, '$.source') = 'workflow'
+             ORDER BY updated_at DESC
+             LIMIT ?1",
+        )?;
+        let rows = statement.query_map(params![limit.clamp(1, 500) as i64], |row| {
+            row.get::<_, String>(0)
+        })?;
+        rows.map(|row| serde_json::from_str(&row?).map_err(Into::into))
+            .collect()
+    }
+
     pub(crate) fn acquire_run_lease(
         &self,
         run_id: &str,
         owner: &str,
         ttl_seconds: u64,
     ) -> Result<bool, Box<dyn Error>> {
+        self.claim_run_lease(run_id, owner, ttl_seconds, RunLeaseClaim::Execute)
+    }
+
+    /// A completed private application can be read back immediately after
+    /// its process exits. It still cannot displace any live owner and this
+    /// claim is never handed to a sending path.
+    #[cfg(windows)]
+    pub(super) fn claim_private_implementation_readback(
+        &self,
+        run_id: &str,
+        owner: &str,
+    ) -> Result<bool, Box<dyn Error>> {
+        self.claim_run_lease(
+            run_id,
+            owner,
+            RUN_LEASE_TTL_SECONDS,
+            RunLeaseClaim::FinalizePrivateImplementation,
+        )
+    }
+
+    fn claim_run_recovery<'a>(
+        &'a self,
+        run_id: &'a str,
+        claim: RunLeaseClaim,
+    ) -> Result<Option<RunRecoveryLease<'a>>, Box<dyn Error>> {
+        let owner = new_run_lease_owner();
+        if !self.claim_run_lease(run_id, &owner, RUN_LEASE_TTL_SECONDS, claim)? {
+            return Ok(None);
+        }
+        Ok(Some(RunRecoveryLease {
+            ledger: self,
+            run_id,
+            owner,
+        }))
+    }
+
+    fn claim_run_lease(
+        &self,
+        run_id: &str,
+        owner: &str,
+        ttl_seconds: u64,
+        claim: RunLeaseClaim,
+    ) -> Result<bool, Box<dyn Error>> {
         require_text("run lease owner", owner)?;
-        let status: Option<String> = {
-            let connection = self.connection()?;
-            connection
-                .query_row(
-                    "SELECT status FROM local_runs WHERE run_id = ?1",
-                    params![run_id],
-                    |row| row.get(0),
-                )
-                .optional()?
-        };
-        let Some(status) = status else {
+        let mut connection = self.connection()?;
+        let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let row = tx
+            .query_row(
+                "SELECT r.status, CAST(r.updated_at AS INTEGER), l.owner, l.expires_at, r.payload_json
+                 FROM local_runs r LEFT JOIN local_run_leases l ON l.run_id = r.run_id
+                 WHERE r.run_id = ?1",
+                params![run_id],
+                |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, i64>(1)?,
+                        row.get::<_, Option<String>>(2)?,
+                        row.get::<_, Option<i64>>(3)?,
+                        row.get::<_, String>(4)?,
+                    ))
+                },
+            )
+            .optional()?;
+        let Some((status, updated_at, previous_owner, expires_at, payload)) = row else {
             return Ok(false);
         };
-        if status != "queued" && status != "running" && status != "waiting" {
+        // Reading a shared ledger entry does not transfer execution ownership.
+        // Check inside the claim transaction, before touching its lease. Keep
+        // unknown origins/malformed payloads as errors rather than granting a
+        // generic Workflow claim merely because the indexed status is eligible.
+        let persisted: LocalRun = serde_json::from_str(&payload)?;
+        if persisted.source == InteractionSource::Channel {
             return Ok(false);
         }
         let now = unix_now_i64();
+        let eligible = match claim {
+            RunLeaseClaim::Execute | RunLeaseClaim::Fail => {
+                matches!(status.as_str(), "queued" | "running" | "waiting")
+            }
+            RunLeaseClaim::Recover { force } => {
+                status == "running" && (force || expires_at.is_some_and(|expiry| expiry <= now))
+            }
+            #[cfg(windows)]
+            RunLeaseClaim::FinalizePrivateImplementation => {
+                matches!(status.as_str(), "running" | "waiting")
+            }
+            RunLeaseClaim::Abandon { grace_seconds } => {
+                let age = if status == "queued" {
+                    grace_seconds.max(0).saturating_mul(15)
+                } else {
+                    grace_seconds.max(0)
+                };
+                matches!(status.as_str(), "queued" | "running")
+                    && updated_at <= now.saturating_sub(age)
+            }
+        };
+        let ignore_expiry = matches!(
+            claim,
+            RunLeaseClaim::Recover { force: true } | RunLeaseClaim::Fail
+        );
+        #[cfg(windows)]
+        let ignore_expiry =
+            ignore_expiry || matches!(claim, RunLeaseClaim::FinalizePrivateImplementation);
+        if !eligible
+            || (!ignore_expiry && expires_at.is_some_and(|expiry| expiry > now))
+            || previous_owner
+                .as_deref()
+                .is_some_and(lease_owner_process_alive)
+        {
+            return Ok(false);
+        }
+        // A delayed heartbeat does not revoke a live worker's authority.
+        // A fresh acquisition never doubles as a renewal, even for the same PID.
         let expires_at = now.saturating_add(ttl_seconds.max(30) as i64);
-        let connection = self.connection()?;
-        let changed = connection.execute(
+        tx.execute(
             "INSERT INTO local_run_leases(run_id, owner, expires_at, heartbeat_at)
              VALUES (?1, ?2, ?3, ?4)
              ON CONFLICT(run_id) DO UPDATE SET
                 owner = excluded.owner,
                 expires_at = excluded.expires_at,
-                heartbeat_at = excluded.heartbeat_at
-             WHERE local_run_leases.owner = excluded.owner
-                OR local_run_leases.expires_at <= ?4",
+                heartbeat_at = excluded.heartbeat_at",
             params![run_id, owner, expires_at, now],
         )?;
-        Ok(changed > 0)
+        tx.commit()?;
+        Ok(true)
     }
 
     pub(crate) fn renew_run_lease(
@@ -426,10 +1010,40 @@ impl LocalRunLedger {
         let changed = connection.execute(
             "UPDATE local_run_leases
              SET expires_at = ?3, heartbeat_at = ?4
-             WHERE run_id = ?1 AND owner = ?2",
+             WHERE run_id = ?1 AND owner = ?2
+               AND EXISTS (
+                   SELECT 1 FROM local_runs r
+                   WHERE r.run_id = local_run_leases.run_id
+                     AND json_extract(r.payload_json, '$.source') IN (
+                         'dashboard','dingtalk','mcp','acp','cli','cron','tauri','local','workflow'
+                     )
+               )",
             params![run_id, owner, expires_at, now],
         )?;
         Ok(changed > 0)
+    }
+
+    /// Return a single snapshot of the run and the matching unexpired lease.
+    /// Reading the run and owner separately could validate two different states.
+    pub(crate) fn get_run_under_live_lease(
+        &self,
+        run_id: &str,
+        owner: &str,
+    ) -> Result<Option<LocalRun>, Box<dyn Error>> {
+        let payload: Option<String> = self
+            .connection()?
+            .query_row(
+                "SELECT r.payload_json
+                 FROM local_runs r JOIN local_run_leases l ON l.run_id=r.run_id
+                 WHERE r.run_id=?1 AND l.owner=?2 AND l.expires_at>?3",
+                params![run_id, owner, unix_now_i64()],
+                |row| row.get(0),
+            )
+            .optional()?;
+        payload
+            .map(|value| serde_json::from_str(&value))
+            .transpose()
+            .map_err(Into::into)
     }
 
     pub(crate) fn release_run_lease(
@@ -439,7 +1053,15 @@ impl LocalRunLedger {
     ) -> Result<bool, Box<dyn Error>> {
         let connection = self.connection()?;
         let changed = connection.execute(
-            "DELETE FROM local_run_leases WHERE run_id = ?1 AND owner = ?2",
+            "DELETE FROM local_run_leases
+             WHERE run_id = ?1 AND owner = ?2
+               AND EXISTS (
+                   SELECT 1 FROM local_runs r
+                   WHERE r.run_id = local_run_leases.run_id
+                     AND json_extract(r.payload_json, '$.source') IN (
+                         'dashboard','dingtalk','mcp','acp','cli','cron','tauri','local','workflow'
+                     )
+               )",
             params![run_id, owner],
         )?;
         Ok(changed > 0)
@@ -450,49 +1072,55 @@ impl LocalRunLedger {
         force: bool,
         limit: usize,
     ) -> Result<Vec<LocalRun>, Box<dyn Error>> {
-        let lease_rows = if force {
+        let run_ids = if force {
             let connection = self.connection()?;
             let mut statement = connection.prepare(
-                "SELECT local_runs.run_id, local_run_leases.owner
+                "SELECT local_runs.run_id
                  FROM local_runs
-                 LEFT JOIN local_run_leases
-                   ON local_run_leases.run_id = local_runs.run_id
                  WHERE local_runs.status = 'running'
+                   AND json_extract(local_runs.payload_json, '$.source') IS NOT 'channel'
                  ORDER BY local_runs.updated_at ASC
                  LIMIT ?1",
             )?;
             let rows = statement.query_map(params![limit.clamp(1, 100) as i64], |row| {
-                Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?))
+                row.get::<_, String>(0)
             })?;
             rows.collect::<Result<Vec<_>, _>>()?
         } else {
             let connection = self.connection()?;
             let mut statement = connection.prepare(
-                "SELECT local_runs.run_id, local_run_leases.owner
+                "SELECT local_runs.run_id
                  FROM local_runs
                  JOIN local_run_leases
                    ON local_run_leases.run_id = local_runs.run_id
                  WHERE local_runs.status = 'running'
+                   AND json_extract(local_runs.payload_json, '$.source') IS NOT 'channel'
                    AND local_run_leases.expires_at <= ?2
                  ORDER BY local_run_leases.expires_at ASC
                  LIMIT ?1",
             )?;
             let rows = statement
                 .query_map(params![limit.clamp(1, 100) as i64, unix_now_i64()], |row| {
-                    Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?))
+                    row.get::<_, String>(0)
                 })?;
             rows.collect::<Result<Vec<_>, _>>()?
         };
         let mut recovered = Vec::new();
-        for (run_id, owner) in lease_rows {
-            if !force && owner.as_deref().is_some_and(lease_owner_process_alive) {
+        for run_id in run_ids {
+            let Some(_lease) =
+                self.claim_run_recovery(&run_id, RunLeaseClaim::Recover { force })?
+            else {
                 continue;
-            }
+            };
             let Some(mut run) = self.get_run(&run_id)? else {
                 continue;
             };
             // 这个函数负责“恢复到可重跑”的状态，只处理正在运行的运行。
             if run.status != LocalRunStatus::Running {
+                continue;
+            }
+            if self.hold_uncertain_mission_delivery(&mut run)? {
+                recovered.push(run);
                 continue;
             }
             let interrupted_step_id = run.current_step_id.clone();
@@ -509,7 +1137,6 @@ impl LocalRunLedger {
             run.current_step_id.clear();
             run.updated_at = unix_now_string();
             self.save_run(&run)?;
-            self.clear_run_lease(&run_id)?;
             let sequence = self.next_runtime_sequence(&run_id)?;
             self.append_event(&RuntimeEvent {
                 schema_version: crate::agent_core_contracts::RUNTIME_EVENT_SCHEMA_VERSION
@@ -529,6 +1156,114 @@ impl LocalRunLedger {
         Ok(recovered)
     }
 
+    /// A start event is committed before the executor can receive the request.
+    /// Match it against an outcome for the same attempt. Legacy start events
+    /// lacked the attempt number, so an unmatched legacy start is ambiguous.
+    pub(crate) fn hold_uncertain_mission_delivery(
+        &self,
+        run: &mut LocalRun,
+    ) -> Result<bool, Box<dyn Error>> {
+        self.hold_uncertain_mission_delivery_with_diagnostic(run, None)
+    }
+
+    /// Passive reconciliation uses the same boundary as startup recovery.
+    /// Cancellation is a user decision, not a native delivery receipt.
+    pub(crate) fn requires_mission_delivery_reconciliation(
+        &self,
+        run: &LocalRun,
+    ) -> Result<bool, Box<dyn Error>> {
+        // A caller may retain a pre-dispatch snapshot with attempt=0. Retry
+        // admission must inspect the persisted attempt, including user pauses.
+        let run = self
+            .get_run(&run.run_id)?
+            .ok_or("workflow run is missing from the ledger")?;
+        if !run.is_mission_workflow() {
+            return Ok(false);
+        }
+        let events = self.list_events(&run.run_id)?;
+        Ok(run.steps.iter().any(|step| {
+            unmatched_mission_delivery_start(&events, &step.step_id, step.attempt).is_some()
+        }))
+    }
+
+    pub(crate) fn hold_uncertain_mission_delivery_with_diagnostic(
+        &self,
+        run: &mut LocalRun,
+        diagnostic: Option<&crate::agent_core_contracts::PrivateMissionSendError>,
+    ) -> Result<bool, Box<dyn Error>> {
+        let user_paused = run.status == LocalRunStatus::Waiting && run.pause_kind.is_user_pause();
+        if !(matches!(run.status, LocalRunStatus::Running | LocalRunStatus::Queued) || user_paused)
+            || !run.is_mission_workflow()
+            || !run.steps.iter().any(|step| step.attempt > 0)
+        {
+            return Ok(false);
+        }
+        let events = self.list_events(&run.run_id)?;
+        for step in &mut run.steps {
+            if step.attempt == 0 {
+                continue;
+            }
+            let attempt = u64::from(step.attempt);
+            let Some(start) =
+                unmatched_mission_delivery_start(&events, &step.step_id, step.attempt)
+            else {
+                continue;
+            };
+            // A user pause is normally honored at the next step boundary.
+            // The private transport's committed start still requires
+            // reconciliation, even if the user paused during its send.
+            if user_paused && start.payload["delivery_mode"] != "private_proposal_v1" {
+                continue;
+            }
+            let request_id = format!("{}:{}:{attempt}", run.run_id, step.step_id);
+            let reason = format!(
+                "{}：执行器可能已接收请求。请先核对原执行记录和隔离工作区。请求 ID {request_id}",
+                LocalRun::DELIVERY_UNCERTAIN,
+            );
+            step.status = LocalStepStatus::Waiting;
+            step.error = reason.clone();
+            run.status = LocalRunStatus::Waiting;
+            run.pause_kind = RunPauseKind::External;
+            run.current_step_id = step.step_id.clone();
+            run.error = reason.clone();
+            run.updated_at = unix_now_string();
+            let mut event = RuntimeEvent {
+                schema_version: crate::agent_core_contracts::RUNTIME_EVENT_SCHEMA_VERSION
+                    .to_string(),
+                event_id: format!("{request_id}:delivery-uncertain"),
+                run_id: run.run_id.clone(),
+                step_id: step.step_id.clone(),
+                capability_id: step.capability_id.clone(),
+                sequence: self.next_runtime_sequence(&run.run_id)?,
+                occurred_at: run.updated_at.clone(),
+                provider: start.provider.clone(),
+                event_type: RuntimeEventType::Error,
+                payload: serde_json::json!({
+                    "error": reason,
+                    "delivery_state": "uncertain",
+                    "manual_takeover_required": true,
+                    "runtime_attempt": attempt,
+                    "request_id": request_id,
+                    "last_evidence_event_id": start.event_id,
+                }),
+            };
+            if let Some(diagnostic) = diagnostic {
+                diagnostic.append_to(&mut event.payload);
+            }
+            // Write the recovery event first. If the host dies before saving
+            // the snapshot, the next pass sees the same original evidence.
+            if !events
+                .iter()
+                .any(|existing| existing.event_id == event.event_id)
+            {
+                self.append_event(&event)?;
+            }
+            self.save_run(run)?;
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
     /// 把「进程已经消失」的运行收尾为 failed。
     ///
     /// 运行期间持有租约，进程活着会不断续租；租约过期就说明执行者已经不在了。
@@ -544,14 +1279,15 @@ impl LocalRunLedger {
         limit: usize,
     ) -> Result<Vec<LocalRun>, Box<dyn Error>> {
         let now = unix_now_i64();
-        let lease_rows = {
+        let run_ids = {
             let connection = self.connection()?;
             let mut statement = connection.prepare(
-                "SELECT local_runs.run_id, local_run_leases.owner
+                "SELECT local_runs.run_id
                  FROM local_runs
                  LEFT JOIN local_run_leases
                    ON local_run_leases.run_id = local_runs.run_id
                  WHERE local_runs.status IN ('running', 'queued')
+                   AND json_extract(local_runs.payload_json, '$.source') IS NOT 'channel'
                    AND (
                      local_run_leases.run_id IS NULL
                      OR local_run_leases.expires_at <= ?2
@@ -572,23 +1308,25 @@ impl LocalRunLedger {
                     now.saturating_sub(grace_seconds.max(0)),
                     now.saturating_sub(grace_seconds.max(0).saturating_mul(15)),
                 ],
-                |row| Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?)),
+                |row| row.get::<_, String>(0),
             )?;
             rows.collect::<Result<Vec<_>, _>>()?
         };
         let mut abandoned = Vec::new();
-        for (run_id, owner) in lease_rows {
-            // A slow SQLite writer can delay lease renewal past the TTL even
-            // though the workflow process is alive. Process identity is the
-            // stronger signal; never abandon a run owned by this live process.
-            if owner.as_deref().is_some_and(lease_owner_process_alive) {
+        for run_id in run_ids {
+            let Some(_lease) =
+                self.claim_run_recovery(&run_id, RunLeaseClaim::Abandon { grace_seconds })?
+            else {
                 continue;
-            }
+            };
             let Some(mut run) = self.get_run(&run_id)? else {
                 continue;
             };
             // queued 也在这里收尾：被 recover 过、又没人 dispatch 的运行同样是僵尸。
             if !matches!(run.status, LocalRunStatus::Running | LocalRunStatus::Queued) {
+                continue;
+            }
+            if self.hold_uncertain_mission_delivery(&mut run)? {
                 continue;
             }
             for step in &mut run.steps {
@@ -610,7 +1348,6 @@ impl LocalRunLedger {
             run.current_step_id.clear();
             run.updated_at = unix_now_string();
             self.save_run(&run)?;
-            self.clear_run_lease(&run_id)?;
             let sequence = self.next_runtime_sequence(&run_id)?;
             self.append_event(&RuntimeEvent {
                 schema_version: crate::agent_core_contracts::RUNTIME_EVENT_SCHEMA_VERSION
@@ -633,23 +1370,22 @@ impl LocalRunLedger {
         Ok(abandoned)
     }
 
-    fn clear_run_lease(&self, run_id: &str) -> Result<(), Box<dyn Error>> {
-        let connection = self.connection()?;
-        connection.execute(
-            "DELETE FROM local_run_leases WHERE run_id = ?1",
-            params![run_id],
-        )?;
-        Ok(())
-    }
-
     pub(crate) fn append_event(&self, event: &RuntimeEvent) -> Result<bool, Box<dyn Error>> {
-        event.validate().map_err(std::io::Error::other)?;
-        let payload = serde_json::to_string(event)?;
         let mut connection = self.connection()?;
         // append_event also reads run existence before inserting. Acquire the
         // write lock up front for the same reason as save_run.
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let inserted = Self::append_event_in(&transaction, event)?;
+        transaction.commit()?;
+        Ok(inserted)
+    }
 
+    fn append_event_in(
+        transaction: &Transaction<'_>,
+        event: &RuntimeEvent,
+    ) -> Result<bool, Box<dyn Error>> {
+        event.validate().map_err(std::io::Error::other)?;
+        let payload = serde_json::to_string(event)?;
         let run_exists: bool = transaction.query_row(
             "SELECT EXISTS(SELECT 1 FROM local_runs WHERE run_id = ?1)",
             params![event.run_id],
@@ -673,7 +1409,6 @@ impl LocalRunLedger {
                 )
                 .into());
             }
-            transaction.commit()?;
             return Ok(false);
         }
 
@@ -719,7 +1454,6 @@ impl LocalRunLedger {
                 payload,
             ],
         )?;
-        transaction.commit()?;
         Ok(true)
     }
 
@@ -742,6 +1476,15 @@ impl LocalRunLedger {
     pub(crate) fn next_runtime_sequence(&self, run_id: &str) -> Result<u64, Box<dyn Error>> {
         let mut connection = self.connection()?;
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let sequence = Self::next_runtime_sequence_in(&transaction, run_id)?;
+        transaction.commit()?;
+        Ok(sequence)
+    }
+
+    fn next_runtime_sequence_in(
+        transaction: &Transaction<'_>,
+        run_id: &str,
+    ) -> Result<u64, Box<dyn Error>> {
         let run_exists: bool = transaction.query_row(
             "SELECT EXISTS(SELECT 1 FROM local_runs WHERE run_id = ?1)",
             params![run_id],
@@ -759,7 +1502,6 @@ impl LocalRunLedger {
             params![run_id],
             |row| row.get(0),
         )?;
-        transaction.commit()?;
         Ok(u64::try_from(next).unwrap_or(u64::MAX))
     }
 
@@ -1205,6 +1947,66 @@ fn initialize_schema(connection: &Connection) -> Result<(), Box<dyn Error>> {
             ON local_runs(interaction_id);
          CREATE INDEX IF NOT EXISTS idx_local_runs_status_updated
             ON local_runs(status, updated_at DESC);
+         CREATE TABLE IF NOT EXISTS managed_sessions(
+            session_id TEXT PRIMARY KEY,
+            runtime_provider TEXT NOT NULL,
+            provider_session_id TEXT NOT NULL,
+            history_session_id TEXT UNIQUE,
+            workspace_ref TEXT NOT NULL DEFAULT '',
+            project_id TEXT NOT NULL DEFAULT '',
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL,
+            UNIQUE(runtime_provider, provider_session_id)
+         );
+         CREATE INDEX IF NOT EXISTS idx_managed_sessions_project_updated
+            ON managed_sessions(project_id, updated_at DESC);
+         CREATE TABLE IF NOT EXISTS managed_session_execution_access(
+            session_id TEXT PRIMARY KEY REFERENCES managed_sessions(session_id) ON DELETE CASCADE,
+            execution_access TEXT NOT NULL CHECK(execution_access IN ('workspace_tools','workspace_tools_unelevated','read_only','workspace_write','full_access'))
+         );
+         CREATE TABLE IF NOT EXISTS managed_session_executors(
+            session_id TEXT PRIMARY KEY REFERENCES managed_sessions(session_id) ON DELETE CASCADE,
+            binding_json TEXT NOT NULL
+         );
+         CREATE TABLE IF NOT EXISTS managed_session_organization(
+            session_id TEXT PRIMARY KEY REFERENCES managed_sessions(session_id) ON DELETE CASCADE,
+            title TEXT,
+            pinned INTEGER NOT NULL DEFAULT 0 CHECK(pinned IN (0,1)),
+            archived INTEGER NOT NULL DEFAULT 0 CHECK(archived IN (0,1)),
+            updated_at TEXT NOT NULL
+         );
+         CREATE TABLE IF NOT EXISTS managed_session_deletions(
+            session_id TEXT PRIMARY KEY REFERENCES managed_sessions(session_id) ON DELETE CASCADE
+         );
+         CREATE TABLE IF NOT EXISTS managed_session_events(
+            session_id TEXT NOT NULL REFERENCES managed_sessions(session_id) ON DELETE CASCADE,
+            sequence INTEGER NOT NULL,
+            provider_event_id TEXT NOT NULL,
+            observed_at TEXT NOT NULL,
+            payload_json TEXT NOT NULL,
+            PRIMARY KEY(session_id, sequence),
+            UNIQUE(session_id, provider_event_id)
+         );
+         CREATE TABLE IF NOT EXISTS managed_session_checkpoints(
+            session_id TEXT PRIMARY KEY REFERENCES managed_sessions(session_id) ON DELETE CASCADE,
+            provider_sequence INTEGER NOT NULL,
+            projection_json TEXT NOT NULL,
+            updated_at INTEGER NOT NULL
+         );
+         CREATE TABLE IF NOT EXISTS managed_session_stream_states(
+            session_id TEXT PRIMARY KEY REFERENCES managed_sessions(session_id) ON DELETE CASCADE,
+            state TEXT NOT NULL,
+            last_error TEXT NOT NULL,
+            updated_at INTEGER NOT NULL
+         );
+         CREATE TABLE IF NOT EXISTS managed_session_requests(
+            request_id TEXT PRIMARY KEY,
+            operation TEXT NOT NULL,
+            fingerprint TEXT NOT NULL,
+            state TEXT NOT NULL,
+            payload_json TEXT NOT NULL,
+            updated_at INTEGER NOT NULL
+         );
          CREATE TABLE IF NOT EXISTS local_run_leases(
             run_id TEXT PRIMARY KEY,
             owner TEXT NOT NULL,
@@ -1248,6 +2050,13 @@ fn initialize_schema(connection: &Connection) -> Result<(), Box<dyn Error>> {
             ON projection_outbox(status, next_attempt_at, id);",
     )?;
 
+    migrate_managed_session_execution_access(connection)?;
+
+    // Additive private table, like the other ledger tables above. Existing
+    // schema-8 ledgers must get it even after the sequence backfill ran.
+    connection.execute_batch(mission_proposals::SCHEMA)?;
+    connection.execute_batch(workflow_executor::SCHEMA)?;
+
     let migration_applied: bool = connection.query_row(
         "SELECT EXISTS(
             SELECT 1 FROM local_schema_migrations WHERE version = ?1
@@ -1271,6 +2080,45 @@ fn initialize_schema(connection: &Connection) -> Result<(), Box<dyn Error>> {
              FROM runtime_events
              GROUP BY run_id",
             [],
+        )?;
+    }
+    transaction.commit()?;
+    Ok(())
+}
+
+/// Upgrade only the private access table's CHECK contract, in one transaction.
+/// Existing bindings keep their exact values; missing rows remain text-only.
+/// This runs even for ledgers whose historical sequence migration already ran.
+fn migrate_managed_session_execution_access(connection: &Connection) -> Result<(), Box<dyn Error>> {
+    let transaction = Transaction::new_unchecked(connection, TransactionBehavior::Immediate)?;
+    let sql: String = transaction.query_row(
+        "SELECT sql FROM sqlite_master WHERE type='table' AND name='managed_session_execution_access'",
+        [], |row| row.get(0),
+    )?;
+    if ["'read_only'", "'workspace_write'", "'full_access'"]
+        .iter()
+        .any(|mode| !sql.contains(mode))
+    {
+        let custom_objects: i64 = transaction.query_row(
+            "SELECT COUNT(*) FROM sqlite_master WHERE tbl_name='managed_session_execution_access'
+             AND type IN ('index','trigger') AND sql IS NOT NULL",
+            [],
+            |row| row.get(0),
+        )?;
+        if custom_objects != 0 {
+            return Err("session access migration found unsupported custom schema objects".into());
+        }
+        transaction.execute_batch(
+            "CREATE TABLE managed_session_execution_access_upgrade(
+                session_id TEXT PRIMARY KEY REFERENCES managed_sessions(session_id) ON DELETE CASCADE,
+                execution_access TEXT NOT NULL CHECK(execution_access IN
+                    ('workspace_tools','workspace_tools_unelevated','read_only','workspace_write','full_access'))
+             );
+             INSERT INTO managed_session_execution_access_upgrade(session_id,execution_access)
+                SELECT session_id,execution_access FROM managed_session_execution_access;
+             DROP TABLE managed_session_execution_access;
+             ALTER TABLE managed_session_execution_access_upgrade
+                RENAME TO managed_session_execution_access;",
         )?;
     }
     transaction.commit()?;
@@ -1423,6 +2271,255 @@ mod tests {
         }
     }
 
+    fn channel_source_snapshot(ledger: &LocalRunLedger, run_id: &str) -> Value {
+        let connection = ledger.connection().unwrap();
+        let stored: (String, String, String) = connection
+            .query_row(
+                "SELECT status, payload_json, updated_at FROM local_runs WHERE run_id=?1",
+                [run_id],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .unwrap();
+        let lease: Option<(String, i64, i64)> = connection
+            .query_row(
+                "SELECT owner, expires_at, heartbeat_at FROM local_run_leases WHERE run_id=?1",
+                [run_id],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .optional()
+            .unwrap();
+        let sequence: Option<i64> = connection
+            .query_row(
+                "SELECT next_sequence FROM runtime_sequence_allocations WHERE run_id=?1",
+                [run_id],
+                |row| row.get(0),
+            )
+            .optional()
+            .unwrap();
+        let projections: i64 = connection
+            .query_row(
+                "SELECT COUNT(*) FROM projection_outbox WHERE aggregate_id=?1",
+                [run_id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        json!({
+            "stored": stored,
+            "lease": lease,
+            "sequence": sequence,
+            "events": ledger.list_events(run_id).unwrap(),
+            "projections": projections,
+        })
+    }
+
+    fn seed_channel_source_lease(ledger: &LocalRunLedger, run_id: &str) {
+        ledger
+            .connection()
+            .unwrap()
+            .execute(
+                "INSERT INTO local_run_leases(run_id,owner,expires_at,heartbeat_at)
+                 VALUES (?1,'channel-retained-owner',0,0)",
+                [run_id],
+            )
+            .unwrap();
+    }
+
+    #[test]
+    fn channel_source_shared_metadata_remains_readable_without_workflow_ownership() {
+        let ledger = ledger();
+        let mut envelope = interaction();
+        envelope.source = InteractionSource::Channel;
+        ledger.record_interaction(&envelope).unwrap();
+        let mut channel = run(LocalRunStatus::Running);
+        channel.source = InteractionSource::Channel;
+        ledger.save_run(&channel).unwrap();
+        let before = channel_source_snapshot(&ledger, &channel.run_id);
+        assert_eq!(
+            ledger
+                .get_interaction(&envelope.interaction_id)
+                .unwrap()
+                .unwrap()
+                .source,
+            InteractionSource::Channel,
+        );
+        assert_eq!(
+            ledger.list_runs(10).unwrap()[0].source,
+            InteractionSource::Channel
+        );
+        assert_eq!(
+            ledger.get_run(&channel.run_id).unwrap().unwrap().source,
+            InteractionSource::Channel
+        );
+        assert!(!ledger.save_run(&channel).unwrap());
+        assert_eq!(channel_source_snapshot(&ledger, &channel.run_id), before);
+    }
+
+    #[test]
+    fn channel_source_recovery_and_failure_claims_leave_payload_and_lease_unchanged() {
+        let ledger = ledger();
+        let mut channel = run(LocalRunStatus::Running);
+        channel.source = InteractionSource::Channel;
+        channel.updated_at = "0".into();
+        ledger.save_run(&channel).unwrap();
+        seed_channel_source_lease(&ledger, &channel.run_id);
+        let before = channel_source_snapshot(&ledger, &channel.run_id);
+        assert!(!ledger
+            .acquire_run_lease(&channel.run_id, &new_run_lease_owner(), 30)
+            .unwrap());
+        assert!(!ledger
+            .renew_run_lease(&channel.run_id, "channel-retained-owner", 30)
+            .unwrap());
+        assert!(!ledger
+            .release_run_lease(&channel.run_id, "channel-retained-owner")
+            .unwrap());
+        assert!(!ledger
+            .mark_run_failed(&channel.run_id, "generic failure")
+            .unwrap());
+        assert!(ledger.recover_running_runs(false, 1).unwrap().is_empty());
+        assert!(ledger.recover_running_runs(true, 1).unwrap().is_empty());
+        assert!(ledger
+            .abandon_stale_runs("generic sweep", 0, 1)
+            .unwrap()
+            .is_empty());
+        assert_eq!(channel_source_snapshot(&ledger, &channel.run_id), before);
+    }
+
+    #[test]
+    fn channel_source_does_not_starve_core_recovery_before_limit() {
+        for force in [false, true] {
+            let ledger = ledger();
+            let mut channel = run(LocalRunStatus::Running);
+            channel.source = InteractionSource::Channel;
+            channel.updated_at = "0".into();
+            ledger.save_run(&channel).unwrap();
+            seed_channel_source_lease(&ledger, &channel.run_id);
+            let mut core = run(LocalRunStatus::Running);
+            core.run_id = "core-run".into();
+            core.updated_at = "1".into();
+            ledger.save_run(&core).unwrap();
+            seed_channel_source_lease(&ledger, &core.run_id);
+            let before = channel_source_snapshot(&ledger, &channel.run_id);
+            let recovered = ledger.recover_running_runs(force, 1).unwrap();
+            assert_eq!(recovered.len(), 1);
+            assert_eq!(recovered[0].run_id, core.run_id);
+            assert_eq!(recovered[0].status, LocalRunStatus::Queued);
+            assert_eq!(channel_source_snapshot(&ledger, &channel.run_id), before);
+        }
+    }
+
+    #[test]
+    fn channel_source_does_not_starve_stale_running_or_queued_sweep_before_limit() {
+        for status in [LocalRunStatus::Running, LocalRunStatus::Queued] {
+            let ledger = ledger();
+            let mut channel = run(status.clone());
+            channel.source = InteractionSource::Channel;
+            channel.updated_at = "0".into();
+            ledger.save_run(&channel).unwrap();
+            seed_channel_source_lease(&ledger, &channel.run_id);
+            let mut core = run(status);
+            core.run_id = "core-run".into();
+            core.updated_at = "1".into();
+            ledger.save_run(&core).unwrap();
+            let before = channel_source_snapshot(&ledger, &channel.run_id);
+            let abandoned = ledger.abandon_stale_runs("generic sweep", 0, 1).unwrap();
+            assert_eq!(abandoned.len(), 1);
+            assert_eq!(abandoned[0].run_id, core.run_id);
+            assert_eq!(abandoned[0].status, LocalRunStatus::Failed);
+            assert_eq!(channel_source_snapshot(&ledger, &channel.run_id), before);
+        }
+    }
+
+    #[test]
+    fn channel_source_existing_rows_reject_changed_or_stale_workflow_snapshots() {
+        let ledger = ledger();
+        let mut channel = run(LocalRunStatus::Running);
+        channel.source = InteractionSource::Channel;
+        ledger.save_run(&channel).unwrap();
+        let before = channel_source_snapshot(&ledger, &channel.run_id);
+        let mut changed = channel.clone();
+        changed.status = LocalRunStatus::Canceled;
+        assert!(ledger
+            .save_run(&changed)
+            .unwrap_err()
+            .to_string()
+            .contains("channel"));
+        changed.source = InteractionSource::Workflow;
+        assert!(ledger
+            .save_run(&changed)
+            .unwrap_err()
+            .to_string()
+            .contains("channel"));
+        assert_eq!(channel_source_snapshot(&ledger, &channel.run_id), before);
+    }
+
+    #[test]
+    fn channel_source_unknown_or_missing_origins_fail_before_any_lease_write() {
+        for source in [Some(json!("future_unrecognized_origin")), None] {
+            let ledger = ledger();
+            let current = run(LocalRunStatus::Running);
+            ledger.save_run(&current).unwrap();
+            seed_channel_source_lease(&ledger, &current.run_id);
+            let mut payload = serde_json::to_value(&current).unwrap();
+            match source {
+                Some(value) => payload["source"] = value,
+                None => {
+                    payload.as_object_mut().unwrap().remove("source");
+                }
+            }
+            ledger
+                .connection()
+                .unwrap()
+                .execute(
+                    "UPDATE local_runs SET payload_json=?2 WHERE run_id=?1",
+                    params![current.run_id, serde_json::to_string(&payload).unwrap()],
+                )
+                .unwrap();
+            let before = channel_source_snapshot(&ledger, &current.run_id);
+            assert!(ledger.list_runs(10).is_err());
+            assert!(ledger
+                .acquire_run_lease(&current.run_id, &new_run_lease_owner(), 30)
+                .is_err());
+            assert!(!ledger
+                .renew_run_lease(&current.run_id, "channel-retained-owner", 30)
+                .unwrap());
+            assert!(!ledger
+                .release_run_lease(&current.run_id, "channel-retained-owner")
+                .unwrap());
+            assert!(ledger.recover_running_runs(true, 1).is_err());
+            assert!(ledger.abandon_stale_runs("generic sweep", 0, 1).is_err());
+            assert_eq!(channel_source_snapshot(&ledger, &current.run_id), before);
+        }
+    }
+
+    #[test]
+    fn channel_source_newer_shared_activity_cannot_starve_queued_workflow_dispatch() {
+        let ledger = ledger();
+        let mut workflow = run(LocalRunStatus::Queued);
+        workflow.source = InteractionSource::Workflow;
+        workflow.updated_at = "0".into();
+        ledger.save_run(&workflow).unwrap();
+        for (index, source) in [
+            InteractionSource::Channel,
+            InteractionSource::Channel,
+            InteractionSource::Mcp,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let mut other = run(LocalRunStatus::Queued);
+            other.run_id = format!("shared-run-{index}");
+            other.source = source;
+            other.updated_at = (index + 1).to_string();
+            ledger.save_run(&other).unwrap();
+        }
+        assert_ne!(ledger.list_runs(1).unwrap()[0].run_id, workflow.run_id);
+        let pending = ledger.list_queued_workflow_runs(1).unwrap();
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].run_id, workflow.run_id);
+        assert_eq!(pending[0].source, InteractionSource::Workflow);
+        assert_eq!(pending[0].status, LocalRunStatus::Queued);
+    }
+
     #[test]
     fn interaction_roundtrip_is_idempotent() {
         let ledger = ledger();
@@ -1565,7 +2662,6 @@ mod tests {
         // 一小时前恢复、从此没人调度的运行。
         queued.updated_at = (unix_now_i64() - 3600).to_string();
         ledger.save_run(&queued).unwrap();
-        ledger.clear_run_lease("run-1").unwrap();
 
         let abandoned = ledger
             .abandon_stale_runs("运行中断：执行进程已退出（租约过期，未续租）", 120, 10)
@@ -1585,7 +2681,6 @@ mod tests {
         queued.steps[0].status = LocalStepStatus::Pending;
         queued.updated_at = unix_now_string();
         ledger.save_run(&queued).unwrap();
-        ledger.clear_run_lease("run-1").unwrap();
         // 刚排队的运行可能正在等待 dispatch，不能立刻判死。
         assert!(ledger
             .abandon_stale_runs("stale", 120, 10)
@@ -1789,6 +2884,7 @@ mod tests {
         ledger.record_interaction(&interaction()).unwrap();
         ledger.save_run(&run(LocalRunStatus::Running)).unwrap();
         assert!(ledger.acquire_run_lease("run-1", "owner-a", 300).unwrap());
+        assert!(!ledger.acquire_run_lease("run-1", "owner-a", 300).unwrap());
         assert!(!ledger.acquire_run_lease("run-1", "owner-b", 300).unwrap());
         assert!(ledger.recover_running_runs(false, 10).unwrap().is_empty());
 
@@ -1826,7 +2922,11 @@ mod tests {
             .unwrap();
         drop(connection);
 
+        assert!(!ledger
+            .acquire_run_lease("run-1", &new_run_lease_owner(), 300)
+            .unwrap());
         assert!(ledger.recover_running_runs(false, 10).unwrap().is_empty());
+        assert!(ledger.recover_running_runs(true, 10).unwrap().is_empty());
         assert!(ledger
             .abandon_stale_runs("stale", 0, 10)
             .unwrap()
@@ -1847,6 +2947,34 @@ mod tests {
     }
 
     #[test]
+    fn an_expired_claim_can_be_replaced_but_its_owner_cannot_renew_or_release_the_replacement() {
+        let ledger = ledger();
+        ledger.record_interaction(&interaction()).unwrap();
+        ledger.save_run(&run(LocalRunStatus::Running)).unwrap();
+        assert!(ledger
+            .acquire_run_lease("run-1", "expired-worker", 300)
+            .unwrap());
+        ledger
+            .connection()
+            .unwrap()
+            .execute(
+                "UPDATE local_run_leases SET expires_at = 0 WHERE run_id = 'run-1'",
+                [],
+            )
+            .unwrap();
+        let owner = new_run_lease_owner();
+        assert!(ledger.acquire_run_lease("run-1", &owner, 300).unwrap());
+        assert!(!ledger
+            .renew_run_lease("run-1", "expired-worker", 300)
+            .unwrap());
+        ledger.release_run_lease("run-1", "expired-worker").unwrap();
+        assert!(!ledger
+            .acquire_run_lease("run-1", &new_run_lease_owner(), 300)
+            .unwrap());
+        assert!(ledger.renew_run_lease("run-1", &owner, 300).unwrap());
+    }
+
+    #[test]
     fn sqlite_schema_contains_core_ledger_tables() {
         let ledger = ledger();
         let connection = ledger.connection().unwrap();
@@ -1854,6 +2982,8 @@ mod tests {
             "local_schema_migrations",
             "local_interactions",
             "local_runs",
+            "managed_sessions",
+            "managed_session_events",
             "local_run_leases",
             "runtime_events",
             "runtime_sequence_allocations",
@@ -1871,6 +3001,159 @@ mod tests {
                 .unwrap();
             assert!(exists, "missing table {table}");
         }
+    }
+
+    #[test]
+    fn managed_identity_survives_history_attachment_and_database_reopen() {
+        let ledger = ledger();
+        let runtime =
+            crate::session_service::runtime::control::SessionRuntimeReference::new_managed(
+                "personal.codex",
+                "native-1",
+                None,
+                None,
+            )
+            .unwrap();
+        let created = ledger.register_session_binding(&runtime).unwrap();
+        let history = crate::session_history::SessionSummary::new(
+            crate::session_history::SessionSource::Codex,
+            "native-1".into(),
+            "C:/projects/demo".into(),
+            "Demo".into(),
+            None,
+            Some(2),
+            crate::session_history::SessionCapabilities::default(),
+            Some(crate::session_history::WorkspaceAssociation {
+                project_id: "project-1".into(),
+                project_name: "Demo".into(),
+                binding_path: "C:/projects/demo".into(),
+            }),
+        )
+        .unwrap();
+        let attached = created.attach_history(&history).unwrap();
+        let persisted = ledger.register_session_binding(&attached).unwrap();
+        assert_eq!(persisted.session_id, created.session_id);
+        assert_eq!(
+            persisted.history_session_id.as_deref(),
+            Some("codex:native-1")
+        );
+        assert_eq!(persisted.project_id.as_deref(), Some("project-1"));
+
+        let imported =
+            crate::session_service::runtime::control::SessionRuntimeReference::from_history(
+                &history,
+                "personal.codex",
+            )
+            .unwrap();
+        let deduplicated = ledger.register_session_binding(&imported).unwrap();
+        assert_eq!(deduplicated.session_id, created.session_id);
+
+        let reopened = LocalRunLedger::new(ledger.path().to_path_buf());
+        assert_eq!(
+            reopened.get_session_binding(&created.session_id).unwrap(),
+            Some(persisted)
+        );
+    }
+
+    #[test]
+    fn persistence_rejects_ephemeral_runtime_addresses() {
+        let ledger = ledger();
+        let ephemeral =
+            crate::session_service::runtime::control::SessionRuntimeReference::for_runtime(
+                "personal.codex",
+                "native-ephemeral",
+            )
+            .unwrap();
+        assert_eq!(
+            ledger
+                .register_session_binding(&ephemeral)
+                .unwrap_err()
+                .to_string(),
+            "SESSION_BINDING_MANAGED_ID_REQUIRED"
+        );
+    }
+
+    #[test]
+    fn managed_session_bindings_are_paginated_with_a_stable_order() {
+        let ledger = ledger();
+        for native_id in ["native-a", "native-b", "native-c"] {
+            let reference =
+                crate::session_service::runtime::control::SessionRuntimeReference::new_managed(
+                    "himind.builtin",
+                    native_id,
+                    Some("C:/projects/demo".into()),
+                    Some("demo".into()),
+                )
+                .unwrap();
+            ledger.register_session_binding(&reference).unwrap();
+        }
+        let (page, total) = ledger.list_session_bindings(2, 0).unwrap();
+        assert_eq!(total, 3);
+        assert_eq!(page.len(), 2);
+        let (last, total) = ledger.list_session_bindings(2, 2).unwrap();
+        assert_eq!(total, 3);
+        assert_eq!(last.len(), 1);
+        assert_ne!(page[0].session_id, last[0].session_id);
+        assert!(ledger.list_session_bindings(0, 0).is_err());
+        assert!(ledger.list_session_bindings(1, 1_000_001).is_err());
+    }
+
+    #[test]
+    fn provider_namespaces_are_distinct_and_alias_conflicts_are_rejected() {
+        use crate::session_service::runtime::control::SessionRuntimeReference;
+
+        let ledger = ledger();
+        let dsh =
+            SessionRuntimeReference::new_managed("himind.builtin", "shared", None, None).unwrap();
+        let codex =
+            SessionRuntimeReference::new_managed("personal.codex", "shared", None, None).unwrap();
+        let dsh = ledger.register_session_binding(&dsh).unwrap();
+        let mut codex = codex;
+        codex.history_session_id = Some("codex:shared".into());
+        let codex = ledger.register_session_binding(&codex).unwrap();
+        assert_ne!(dsh.session_id, codex.session_id);
+
+        let mut conflicting = dsh;
+        conflicting.history_session_id = Some("codex:shared".into());
+        assert_eq!(
+            ledger
+                .register_session_binding(&conflicting)
+                .unwrap_err()
+                .to_string(),
+            "SESSION_BINDING_ALIAS_CONFLICT"
+        );
+    }
+
+    #[test]
+    fn concurrent_registration_of_the_same_native_session_returns_one_identity() {
+        use crate::session_service::runtime::control::SessionRuntimeReference;
+
+        let ledger = ledger();
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(8));
+        let workers = (0..8)
+            .map(|_| {
+                let ledger = ledger.clone();
+                let barrier = barrier.clone();
+                std::thread::spawn(move || {
+                    let reference = SessionRuntimeReference::new_managed(
+                        "personal.codex",
+                        "concurrent-native",
+                        None,
+                        None,
+                    )
+                    .unwrap();
+                    barrier.wait();
+                    let resolved = ledger.register_session_binding(&reference).unwrap();
+                    resolved.validate().unwrap();
+                    resolved.session_id
+                })
+            })
+            .collect::<Vec<_>>();
+        let identities = workers
+            .into_iter()
+            .map(|worker| worker.join().unwrap())
+            .collect::<std::collections::HashSet<_>>();
+        assert_eq!(identities.len(), 1);
     }
 
     #[test]
@@ -1920,6 +3203,10 @@ mod tests {
             .collect::<Result<_, _>>()
             .unwrap();
         assert_eq!(migration_versions, vec![1, SCHEMA_VERSION]);
+        assert_eq!(
+            ledger.get_run("run-1").unwrap().unwrap().status,
+            LocalRunStatus::Running
+        );
         drop(connection);
 
         let connection = ledger.connection().unwrap();

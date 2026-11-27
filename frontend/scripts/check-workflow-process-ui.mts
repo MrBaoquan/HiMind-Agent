@@ -2,6 +2,7 @@ import { strict as assert } from 'node:assert';
 import { readFileSync } from 'node:fs';
 
 const page = readFileSync(new URL('../src/pages/WorkflowsPage.tsx', import.meta.url), 'utf8');
+const runView = readFileSync(new URL('../src/pages/workflowRunView.ts', import.meta.url), 'utf8');
 const rail = readFileSync(new URL('../src/components/WorkflowProcessRail.tsx', import.meta.url), 'utf8');
 const styles = readFileSync(new URL('../styles.css', import.meta.url), 'utf8');
 
@@ -26,9 +27,11 @@ assert.match(page, /<span>AI 模型<\/span>/, '运行上下文必须保留 AI �
 assert.match(page, /<span>工作区<\/span>/, '运行上下文必须保留工作区');
 
 // 六类状态均要有一句非颜色依赖的反馈。
-for (const text of ['已排队，等待可用运行环境', '运行中', '等待处理，完成后会继续运行', '全部步骤已完成', '运行失败，后续步骤已停止', '运行已取消']) {
-  assert.ok(page.includes(text), `缺少运行状态反馈：${text}`);
+for (const text of ['已排队，等待可用运行环境', '运行中', '运行已等待，请按当前提示处理', '全部步骤已完成', '运行失败，后续步骤已停止', '运行已取消', '执行回执待核对，请先检查原执行记录']) {
+  assert.ok(runView.includes(text), `缺少运行状态反馈：${text}`);
 }
+assert.ok(page.includes('runStatusSummary(runDetail.run.status, timeline?.idleSeconds || 0, runDetail.run.error)'), '运行详情必须使用包含实际错误的状态摘要');
+assert.ok(!page.includes('完成后会继续运行'), '等待态不能承诺自动恢复');
 
 // 状态必须由同一图标位形变，且只有活动节点持续转动。
 assert.match(rail, /<MorphIcon icon=/, '过程轨道必须使用 MorphIcon');

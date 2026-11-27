@@ -155,7 +155,10 @@ pub(super) fn validate_skill_pin_format(pin: &MissionExpertPin) -> Result<(), Bo
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct ExecutionBinding {
-    /// Absent only in historical plans created before expert assignment.
+    /// Optional concrete configuration; omission retains historical routing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runtime_instance_id: Option<String>,
+    /// Absent for generic experts and historical plans without an expert pin.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expert: Option<MissionExpertPin>,
     pub executor: String,
@@ -457,9 +460,10 @@ impl MissionPlanChangeProposal {
     pub(crate) fn validate(&self) -> Result<(), Box<dyn Error>> {
         require_id("plan_change.mission_id", &self.mission_id)?;
         require_id("plan_change.request_id", &self.request_id)?;
-        require_id(
+        require_text(
             "plan_change.instruction_request_id",
             &self.instruction_request_id,
+            200,
         )?;
         require_sha256(&self.expected_plan_sha256)?;
         require_text("plan_change.summary", &self.summary, 2_000)?;
@@ -755,8 +759,15 @@ pub(crate) struct MissionWorkflowPin {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct MissionRoleAssignment {
+    /// Optional concrete configuration; omission retains historical routing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runtime_instance_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expert: Option<MissionExpertPin>,
+    /// Explicitly records whether this assignment selected a pinned specialist
+    /// or the generic task lead. `None` is retained for historical records.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expert_selection: Option<MissionExpertSelection>,
     pub role_id: String,
     #[serde(default)]
     pub label: String,
@@ -765,6 +776,13 @@ pub(crate) struct MissionRoleAssignment {
     pub service_id: String,
     #[serde(default)]
     pub model: String,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum MissionExpertSelection {
+    Generic,
+    Specialized,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -854,6 +872,14 @@ fn is_default_mission_adjustment_mode(mode: &MissionAdjustmentMode) -> bool {
 #[serde(deny_unknown_fields)]
 pub(crate) struct MissionWorkspace {
     pub root: String,
+    /// Only an explicit native mode selects autonomous executor tools. Missing
+    /// historical values retain the legacy route and their serialized hashes.
+    #[serde(
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "deserialize_mission_execution_mode"
+    )]
+    pub execution_mode: String,
     /// Empty historical values retain workspace confinement. Full access is a
     /// user choice confirmed with the plan, never inferred from a tool error.
     #[serde(default, skip_serializing_if = "String::is_empty")]
@@ -866,6 +892,40 @@ pub(crate) struct MissionWorkspace {
     pub read_scope: Vec<String>,
     #[serde(default)]
     pub write_scope: Vec<String>,
+}
+
+fn validate_mission_execution_mode(mode: &str) -> Result<(), &'static str> {
+    if !matches!(mode, "" | "native_tools") {
+        return Err("execution_mode must be empty (legacy) or native_tools");
+    }
+    Ok(())
+}
+
+fn deserialize_mission_execution_mode<'de, D>(deserializer: D) -> Result<String, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let mode = String::deserialize(deserializer)?;
+    validate_mission_execution_mode(&mode).map_err(serde::de::Error::custom)?;
+    Ok(mode)
+}
+
+fn validate_workspace_execution_contract(
+    workspace: &MissionWorkspace,
+) -> Result<(), Box<dyn Error>> {
+    validate_mission_execution_mode(&workspace.execution_mode)?;
+    if workspace.execution_mode == "native_tools"
+        && !matches!(
+            workspace.permission_mode.as_str(),
+            "workspace_write" | "full_access"
+        )
+    {
+        return Err(
+            "native_tools requires an explicit workspace_write or full_access permission_mode"
+                .into(),
+        );
+    }
+    Ok(())
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -901,6 +961,8 @@ pub(crate) struct MissionTaskView {
     pub spec: MissionTaskSpec,
     pub status: TaskStatus,
     pub attempt_run_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attempt_resolution: Option<super::store::MissionAttemptResolution>,
     /// Verification run admitted by the host before execution. Results from any
     /// other run id are rejected, preventing caller self-certification.
     pub verification_run_id: String,
@@ -1067,6 +1129,7 @@ pub(crate) fn validate_assignment(
         if let Some(pin) = &role.expert {
             validate_skill_pin_format(pin)?;
         }
+        validate_role_expert_selection(role)?;
         if !ids.insert(role.role_id.as_str()) {
             return Err(format!("duplicate assigned role: {}", role.role_id).into());
         }
@@ -1087,22 +1150,25 @@ pub(crate) fn validate_assignment(
             )
             .into());
         }
-        if !role.service_id.trim().is_empty() {
-            require_id("assignment.service_id", &role.service_id)?;
-        }
+        crate::workflow::validate_runtime_instance(executor, role.runtime_instance_id.as_deref())?;
         if !role.model.trim().is_empty() {
             crate::workflow::validate_model_alias(&role.model)
                 .map_err(|error| format!("assigned role {} model: {error}", role.role_id))?;
             crate::workflow::model_alias_matches_provider(executor, &role.model).map_err(
                 |error| format!("assigned role {} model/provider: {error}", role.role_id),
             )?;
-            let alias_service = crate::workflow::model_alias_parts(&role.model)
-                .map(|(_, service, _)| service.to_string())
-                .unwrap_or_default();
-            if !role.service_id.trim().is_empty()
-                && !alias_service.is_empty()
-                && alias_service != role.service_id.trim()
-            {
+        }
+        if !role.service_id.trim().is_empty() {
+            let alias_service = if crate::runtime::acp::is_provider(executor) {
+                require_text("assignment.service_id", &role.service_id, MAX_ID_BYTES)?;
+                crate::workflow::acp_alias_catalog_service_id(executor, &role.model)?
+            } else {
+                require_id("assignment.service_id", &role.service_id)?;
+                crate::workflow::model_alias_parts(&role.model)
+                    .map(|(_, service, _)| service.to_string())
+                    .unwrap_or_default()
+            };
+            if !alias_service.is_empty() && alias_service != role.service_id {
                 return Err(format!(
                     "assigned role {} service_id does not match model alias",
                     role.role_id
@@ -1129,6 +1195,23 @@ pub(crate) fn validate_assignment(
     Ok(())
 }
 
+pub(crate) fn validate_role_expert_selection(
+    role: &MissionRoleAssignment,
+) -> Result<(), Box<dyn Error>> {
+    if matches!(
+        (role.expert_selection, role.expert.is_some()),
+        (Some(MissionExpertSelection::Generic), true)
+            | (Some(MissionExpertSelection::Specialized), false)
+    ) {
+        return Err(format!(
+            "assigned role {} expert selection does not match its pinned expert",
+            role.role_id
+        )
+        .into());
+    }
+    Ok(())
+}
+
 pub(crate) fn validate_handoff_input(input: &MissionHandoffInput) -> Result<(), Box<dyn Error>> {
     require_text("handoff.idempotency_key", &input.idempotency_key, 200)?;
     require_id("handoff.source_client", &input.source_client)?;
@@ -1150,10 +1233,10 @@ pub(crate) fn validate_handoff_input(input: &MissionHandoffInput) -> Result<(), 
     validate_workflow_pin(&input.workflow)?;
     match (input.plan_mode, input.imported_plan.as_ref()) {
         (MissionPlanMode::Imported, None) => {
-            return Err("imported plan mode requires imported_plan".into())
+            return Err("imported plan mode requires imported_plan".into());
         }
         (MissionPlanMode::Generated, Some(_)) => {
-            return Err("generated plan mode must not include imported_plan".into())
+            return Err("generated plan mode must not include imported_plan".into());
         }
         (MissionPlanMode::Imported, Some(proposal)) => validate_proposal(proposal)?,
         (MissionPlanMode::Generated, None) => {}
@@ -1187,6 +1270,7 @@ pub(crate) fn apply_assignment_to_plan(
             .ok_or_else(|| format!("task {} uses unassigned role {}", task.id, role_id))?;
         task.execution.role_id = role.role_id.trim().to_string();
         task.execution.executor = role.executor.trim().to_string();
+        task.execution.runtime_instance_id = role.runtime_instance_id.clone();
         task.execution.service_id = role.service_id.trim().to_string();
         task.execution.model = role.model.trim().to_string();
         task.execution.expert = role.expert.clone();
@@ -1196,6 +1280,7 @@ pub(crate) fn apply_assignment_to_plan(
 }
 
 pub(crate) fn validate_create(input: &MissionCreateInput) -> Result<(), Box<dyn Error>> {
+    validate_workspace_execution_contract(&input.workspace)?;
     if !matches!(
         input.workspace.permission_mode.as_str(),
         "" | "workspace_write" | "full_access"
@@ -1325,6 +1410,10 @@ pub(crate) fn validate_execution_binding(task: &MissionTaskSpec) -> Result<(), B
     if !supported {
         return Err(format!("task {} uses unsupported executor: {executor}", task.id).into());
     }
+    crate::workflow::validate_runtime_instance(
+        executor,
+        task.execution.runtime_instance_id.as_deref(),
+    )?;
     if !task.execution.model.trim().is_empty() {
         crate::workflow::validate_model_alias(&task.execution.model)
             .map_err(|error| format!("task {} model binding: {error}", task.id))?;
@@ -1554,7 +1643,24 @@ pub(crate) fn plan_hash_for_workspace(
     mission_acceptance: &[String],
     proposal: &MissionPlanProposal,
 ) -> Result<String, Box<dyn Error>> {
+    validate_workspace_execution_contract(workspace)?;
     let original = plan_hash(mission_id, &workspace.root, mission_acceptance, proposal)?;
+    if workspace.execution_mode == "native_tools" {
+        // Keep the legacy hash branches below unchanged. Native execution is a
+        // new contract: every mutable workspace boundary is confirmed with it.
+        return Ok(format!(
+            "{:x}",
+            Sha256::digest(serde_json::to_vec(&serde_json::json!({
+                "schema_version": "mission_plan_hash.v3",
+                "plan_sha256": original,
+                "execution_mode": workspace.execution_mode,
+                "permission_mode": workspace.permission_mode,
+                "adjustment_mode": workspace.adjustment_mode,
+                "read_scope": workspace.read_scope,
+                "write_scope": workspace.write_scope,
+            }))?)
+        ));
+    }
     if workspace.permission_mode != "full_access" {
         return Ok(original);
     }
@@ -1725,4 +1831,217 @@ fn validate_criteria(name: &str, values: &[String]) -> Result<(), Box<dyn Error>
         require_text(name, value, MAX_SUMMARY_CHARS)?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod workspace_execution_mode_tests {
+    use super::*;
+
+    fn proposal() -> MissionPlanProposal {
+        MissionPlanProposal {
+            scheduling: None,
+            summary: "Implement the requested workspace feature".into(),
+            tasks: vec![MissionTaskSpec {
+                id: "implementation".into(),
+                title: "Implement and test".into(),
+                objective: "Use native tools within the selected workspace".into(),
+                depends_on: vec![],
+                read_paths: vec![".".into()],
+                write_paths: vec!["src".into()],
+                acceptance_criteria: vec!["The feature passes its functional tests".into()],
+                required_checks: vec!["git diff --check".into()],
+                execution: ExecutionBinding {
+                    runtime_instance_id: None,
+                    expert: None,
+                    executor: "personal.codex".into(),
+                    model: String::new(),
+                    role_id: "implementation".into(),
+                    service_id: String::new(),
+                },
+                repair_of: String::new(),
+            }],
+            required_acceptance: vec!["Review actual changes and test evidence".into()],
+            budget: MissionBudget {
+                max_rounds: 3,
+                max_minutes: 20,
+                max_repair_attempts: 1,
+                max_total_tokens: None,
+                max_cost: None,
+                currency: None,
+            },
+        }
+    }
+
+    fn workspace() -> MissionWorkspace {
+        MissionWorkspace {
+            root: if cfg!(windows) {
+                "C:/projects/native-contract".into()
+            } else {
+                "/projects/native-contract".into()
+            },
+            execution_mode: "native_tools".into(),
+            permission_mode: "workspace_write".into(),
+            adjustment_mode: MissionAdjustmentMode::Automatic,
+            read_scope: vec![".".into()],
+            write_scope: vec!["src".into()],
+        }
+    }
+
+    fn create_input(workspace: MissionWorkspace) -> MissionCreateInput {
+        MissionCreateInput {
+            title: "Native execution contract".into(),
+            objective: "Preserve the selected execution mode and boundaries".into(),
+            workspace,
+            acceptance_criteria: vec!["Retain native tool execution".into()],
+        }
+    }
+
+    fn hash(workspace: &MissionWorkspace) -> String {
+        plan_hash_for_workspace("mission-native-contract", workspace, &[], &proposal()).unwrap()
+    }
+
+    #[test]
+    fn mission_workspace_missing_execution_mode_preserves_legacy_json_and_v1_hash() {
+        for historical in [
+            r#"{"root":"C:/projects/legacy","read_scope":["src"],"write_scope":["src"]}"#,
+            r#"{"root":"C:/projects/legacy","permission_mode":"workspace_write","read_scope":["src"],"write_scope":["src"]}"#,
+        ] {
+            let workspace: MissionWorkspace = serde_json::from_str(historical).unwrap();
+            assert!(workspace.execution_mode.is_empty());
+            assert_eq!(serde_json::to_string(&workspace).unwrap(), historical);
+            assert_eq!(
+                hash(&workspace),
+                plan_hash("mission-native-contract", &workspace.root, &[], &proposal()).unwrap()
+            );
+        }
+    }
+
+    #[test]
+    fn mission_workspace_missing_execution_mode_preserves_legacy_full_access_v2_hash() {
+        let historical = r#"{"root":"C:/projects/legacy","permission_mode":"full_access","read_scope":["src"],"write_scope":["src"]}"#;
+        let workspace: MissionWorkspace = serde_json::from_str(historical).unwrap();
+        assert!(workspace.execution_mode.is_empty());
+        assert_eq!(serde_json::to_string(&workspace).unwrap(), historical);
+        let original =
+            plan_hash("mission-native-contract", &workspace.root, &[], &proposal()).unwrap();
+        let legacy_full_access = format!(
+            "{:x}",
+            Sha256::digest(
+                serde_json::to_vec(&serde_json::json!({
+                    "schema_version": "mission_plan_hash.v2",
+                    "plan_sha256": original,
+                    "permission_mode": "full_access",
+                }))
+                .unwrap()
+            )
+        );
+        assert_eq!(hash(&workspace), legacy_full_access);
+    }
+
+    #[test]
+    fn mission_workspace_explicit_empty_execution_mode_is_not_persisted_as_native() {
+        let mut workspace = workspace();
+        workspace.execution_mode.clear();
+        let value = serde_json::to_value(&workspace).unwrap();
+        assert!(value.get("execution_mode").is_none());
+        let round_trip: MissionWorkspace = serde_json::from_value(value).unwrap();
+        assert!(round_trip.execution_mode.is_empty());
+        assert_eq!(hash(&round_trip), hash(&workspace));
+    }
+
+    #[test]
+    fn native_workspace_plan_hash_binds_mode_permission_scopes_and_adjustment() {
+        let workspace = workspace();
+        let native_hash = hash(&workspace);
+        for changed_field in ["mode", "permission", "read", "write", "adjustment", "root"] {
+            let mut changed = workspace.clone();
+            match changed_field {
+                "mode" => changed.execution_mode.clear(),
+                "permission" => changed.permission_mode = "full_access".into(),
+                "read" => changed.read_scope = vec!["src".into()],
+                "write" => changed.write_scope = vec![".".into()],
+                "adjustment" => {
+                    changed.adjustment_mode = MissionAdjustmentMode::ConfirmChanges;
+                }
+                "root" => changed.root.push_str("-other"),
+                _ => unreachable!(),
+            }
+            assert_ne!(hash(&changed), native_hash, "{changed_field}");
+        }
+        let persisted = serde_json::to_value(&workspace).unwrap();
+        assert_eq!(persisted["execution_mode"], "native_tools");
+        let round_trip: MissionWorkspace = serde_json::from_value(persisted).unwrap();
+        assert_eq!(hash(&round_trip), native_hash);
+        let mut native_full_access = workspace.clone();
+        native_full_access.permission_mode = "full_access".into();
+        let mut legacy_full_access = native_full_access.clone();
+        legacy_full_access.execution_mode.clear();
+        assert_ne!(hash(&native_full_access), hash(&legacy_full_access));
+    }
+
+    #[test]
+    fn unknown_execution_mode_is_rejected_on_read_create_and_hash() {
+        for invalid_mode in ["legacy_scoped", "native_tools ", "NATIVE_TOOLS", "other"] {
+            let mut workspace = workspace();
+            workspace.execution_mode = invalid_mode.into();
+            assert!(
+                serde_json::from_value::<MissionWorkspace>(
+                    serde_json::to_value(&workspace).unwrap()
+                )
+                .is_err(),
+                "{invalid_mode}"
+            );
+            assert!(
+                validate_create(&create_input(workspace.clone())).is_err(),
+                "{invalid_mode}"
+            );
+            assert!(
+                plan_hash_for_workspace("mission-native-contract", &workspace, &[], &proposal())
+                    .is_err(),
+                "{invalid_mode}"
+            );
+        }
+    }
+
+    #[test]
+    fn native_execution_requires_an_explicit_supported_permission() {
+        for permission in ["", "read_only", "full-access"] {
+            let mut workspace = workspace();
+            workspace.permission_mode = permission.into();
+            assert!(
+                validate_create(&create_input(workspace.clone())).is_err(),
+                "{permission}"
+            );
+            assert!(
+                plan_hash_for_workspace("mission-native-contract", &workspace, &[], &proposal())
+                    .is_err(),
+                "{permission}"
+            );
+        }
+    }
+
+    #[test]
+    fn native_workspace_and_module_scopes_keep_existing_safe_path_rules() {
+        for permission in ["workspace_write", "full_access"] {
+            for scope in [vec![".".into()], vec!["src".into(), "frontend/src".into()]] {
+                let mut workspace = workspace();
+                workspace.permission_mode = permission.into();
+                workspace.read_scope = scope.clone();
+                workspace.write_scope = scope;
+                validate_create(&create_input(workspace.clone())).unwrap();
+                validate_approved_paths("write_scope", &workspace.write_scope).unwrap();
+                assert!(path_allowed("src/new-file.rs", &workspace.write_scope));
+                assert!(!hash(&workspace).is_empty());
+            }
+        }
+        for unsafe_path in [
+            "../outside",
+            "src/../../outside",
+            "//server/share",
+            "/dev/null",
+        ] {
+            assert!(validate_approved_paths("write_scope", &[unsafe_path.into()]).is_err());
+        }
+        assert!(!path_allowed("other/new-file.rs", &["src".into()]));
+    }
 }

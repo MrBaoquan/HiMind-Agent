@@ -916,7 +916,10 @@ fn catalog_invoke_tool() -> Value {
             "type": "object",
             "properties": {
                 "id": { "type": "string", "minLength": 1 },
-                "arguments": {}
+                "arguments": {
+                    "type": "object",
+                    "description": "能力的 JSON 参数对象；无参数时省略或传入空对象。"
+                }
             },
             "required": ["id"],
             "additionalProperties": false
@@ -978,7 +981,7 @@ fn mcp_tool_call_error(error: &dyn Error) -> Value {
     // Authoring operations expose a JSON diagnostic envelope so external AI
     // clients can branch on stable blocker codes. Legacy errors remain plain
     // text while still using the standard MCP error shape.
-    if let Ok(payload) = serde_json::from_str::<Value>(&text) {
+    if let Ok(payload) = serde_json::from_str::<serde_json::Map<String, Value>>(&text) {
         return json!({
             "content": [{ "type": "text", "text": text }],
             "structuredContent": payload,
@@ -995,8 +998,9 @@ fn mcp_tool_call_result(result: Value) -> Result<Value, Box<dyn Error>> {
     // A projected downstream MCP result may already contain standard
     // `content`, `structuredContent`, and `isError` fields. Preserve those
     // fields instead of stringifying the entire result a second time. Built-in
-    // Gateway capabilities continue to receive a text representation plus the
-    // complete value under `structuredContent`.
+    // Gateway capabilities also get a text representation. MCP requires
+    // structuredContent to be an object; use a result field for other JSON
+    // values without changing the capability's own response contract.
     let is_error = result
         .get("isError")
         .and_then(Value::as_bool)
@@ -1015,6 +1019,11 @@ fn mcp_tool_call_result(result: Value) -> Result<Value, Box<dyn Error>> {
         .get("structuredContent")
         .cloned()
         .unwrap_or_else(|| result.clone());
+    let structured = if structured.is_object() {
+        structured
+    } else {
+        json!({ "result": structured })
+    };
     let projected = json!({
         "content": &content,
         "structuredContent": &structured,
@@ -1026,11 +1035,7 @@ fn mcp_tool_call_result(result: Value) -> Result<Value, Box<dyn Error>> {
     {
         return Err(format!("MCP tool result exceeds {MAX_MCP_TOOL_RESULT_BYTES} bytes").into());
     }
-    Ok(json!({
-        "content": content,
-        "structuredContent": structured,
-        "isError": is_error
-    }))
+    Ok(projected)
 }
 
 pub(crate) fn read_bounded_line<R: BufRead>(
@@ -1962,6 +1967,61 @@ mod tests {
             "export used the Mission ID as its package identity"
         );
 
+        // An approved recovery still cannot revive a retired executor or alter
+        // its Mission history. The positive path below uses an external executor.
+        let retired_mission = store.create(&serde_json::from_value(json!({
+            "title":"Retired recovery fixture", "workspace": {
+                "root":workspace.to_string_lossy(), "read_scope":["."], "write_scope":[".himind-workflow-fixture"]
+            }
+        })).unwrap()).unwrap();
+        let retired_plan = store
+            .propose_plan(
+                &retired_mission.mission_id,
+                &serde_json::from_value(plan.clone()).unwrap(),
+            )
+            .unwrap();
+        let retired_active = store
+            .confirm_plan(
+                &retired_mission.mission_id,
+                &retired_plan.plan_sha256,
+                &["smoke".into()],
+                &[".himind-workflow-fixture".into()],
+                &[],
+                &[],
+                "fixture-user",
+            )
+            .unwrap();
+        store
+            .suspend_runtime(
+                &retired_mission.mission_id,
+                "smoke",
+                &json!({"code":"runtime_workspace_blocked"}),
+            )
+            .unwrap();
+        let retired_before =
+            serde_json::to_value(store.snapshot(&retired_mission.mission_id, 0).unwrap()).unwrap();
+        activate_for_client(&gateway, &mut third_client, "workspace.runtime.");
+        let retired_resolved = call_tool_with_user_approval(
+            &gateway,
+            Arc::clone(&approval_manager),
+            &mut third_client,
+            "workspace.runtime.resolve",
+            json!({"workspace":workspace.to_string_lossy(),"action":"full_access",
+                "mission_id":retired_mission.mission_id,"expected_plan_sha256":retired_active.plan_sha256}),
+        );
+        assert_eq!(retired_resolved["isError"], true, "{retired_resolved}");
+        assert!(retired_resolved["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .starts_with("BUILTIN_RUNTIME_RETIRED:"));
+        assert_eq!(
+            serde_json::to_value(store.snapshot(&retired_mission.mission_id, 0).unwrap()).unwrap(),
+            retired_before
+        );
+        store
+            .control(&retired_mission.mission_id, "cancel")
+            .unwrap();
+
         // Full access is a Mission choice, not an ACL repair. Exercise the
         // actual cross-client approval route without a permission fingerprint.
         let full_mission = store.create(&serde_json::from_value(json!({
@@ -1969,10 +2029,12 @@ mod tests {
                 "root":workspace.to_string_lossy(), "read_scope":["."], "write_scope":[".himind-workflow-fixture"]
             }
         })).unwrap()).unwrap();
+        let mut external_plan = plan.clone();
+        external_plan["tasks"][0]["execution"]["executor"] = json!("personal.codex");
         let full_plan = store
             .propose_plan(
                 &full_mission.mission_id,
-                &serde_json::from_value(plan.clone()).unwrap(),
+                &serde_json::from_value(external_plan).unwrap(),
             )
             .unwrap();
         let configured = call_tool(
@@ -3062,6 +3124,36 @@ mod tests {
     }
 
     #[test]
+    fn expert_list_is_a_valid_mcp_result_through_both_invocation_routes() {
+        let gateway = test_gateway();
+        let id = "extension.expert.list";
+        let mut session = McpSessionState {
+            default_activated: [id.to_string()].into_iter().collect(),
+            ..McpSessionState::default()
+        };
+        let direct = handle_request_with_session(
+            &gateway,
+            "tools/call",
+            json!({ "name": id, "arguments": {} }),
+            &mut session,
+        )
+        .unwrap();
+        assert_eq!(direct["isError"], false, "{direct}");
+        let raw: Value =
+            serde_json::from_str(direct["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert!(raw.is_array(), "{raw}");
+        assert_eq!(direct["structuredContent"], json!({ "result": raw }));
+        let wrapped = handle_request_with_session(
+            &gateway,
+            "tools/call",
+            json!({ "name": "system.capability.invoke", "arguments": { "id": id, "arguments": {} } }),
+            &mut session,
+        )
+        .unwrap();
+        assert_eq!(wrapped, direct);
+    }
+
+    #[test]
     fn structured_authoring_errors_survive_mcp_tool_projection() {
         let error = crate::extension_authoring::blocked_error(
             "plugin",
@@ -3356,9 +3448,11 @@ mod tests {
             "mission.handoff.create",
             "mission.get",
             "mission.events.list",
+            "mission.workspace.prepare",
             "mission.assignment.options",
             "mission.assignment.apply",
             "mission.permission.set",
+            "mission.plan.propose",
             "mission.plan.confirm",
             "mission.follow-up.add",
             "mission.budget.extend",
@@ -3377,9 +3471,11 @@ mod tests {
             ("mission.permission.set", false),
             ("mission.get", false),
             ("mission.events.list", false),
+            ("mission.workspace.prepare", false),
             ("mission.assignment.options", false),
             ("mission.handoff.create", true),
             ("mission.assignment.apply", true),
+            ("mission.plan.propose", false),
             ("mission.plan.confirm", true),
             ("mission.follow-up.add", true),
             ("mission.budget.extend", true),

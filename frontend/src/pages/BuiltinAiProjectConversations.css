@@ -1,0 +1,143 @@
+.builtin-ai-project-conversations {
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  background: var(--conversation-background);
+  color: var(--conversation-text);
+  isolation: isolate;
+}
+.builtin-ai-project-conversations > .workspace-feedback { color: var(--text); }
+.conversation-shell .app-menu-bar {
+  min-height: 38px;
+  flex-basis: 38px;
+  padding-inline-start: 8px;
+  background: var(--conversation-background);
+  border-block-end-color: var(--conversation-divider);
+  box-shadow: none;
+}
+.conversation-shell :is(.app-sidebar-toggle, .app-window-control) { color: var(--conversation-muted); }
+.conversation-shell :is(.app-sidebar-toggle, .app-window-control:not(.close)):hover {
+  color: var(--conversation-text);
+  background: var(--conversation-neutral);
+}
+.conversation-shell :is(.app-sidebar-toggle, .app-window-control):focus-visible { outline-color: var(--conversation-accent); }
+.conversation-shell .app-menu-brand-mark { background: var(--conversation-accent); }
+.conversation-shell .app-menu-brand-mark::before { border-color: var(--conversation-on-accent); }
+.conversation-shell .app-menu-brand {
+  min-width: 0;
+  margin-right: var(--space-2);
+}
+.conversation-shell .app-menu-brand strong,
+.conversation-shell .app-menu-group,
+.conversation-shell .app-status-chip {
+  display: none;
+}
+.conversation-shell .app-menu-drag-space { min-width: 8px; }
+.conversation-shell .conversation-nav-drawer[hidden] { display: none; }
+.conversation-shell .conversation-nav-drawer {
+  position: fixed;
+  z-index: 1200;
+  inset: 38px auto 0 0;
+  width: min(286px, calc(100vw - 28px));
+  flex-basis: auto;
+  padding-top: 12px;
+  overflow: hidden;
+  border-right: 1px solid var(--sidebar-border);
+  pointer-events: auto;
+  visibility: visible;
+  box-shadow: 18px 0 42px rgb(15 23 42 / 16%);
+  animation: conversation-nav-in 160ms ease-out;
+}
+.conversation-nav-head {
+  min-height: 36px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+  padding: 0 var(--space-3) var(--space-2);
+  color: var(--sidebar-text);
+}
+.conversation-nav-head strong { font-size: 13px; font-weight: 650; }
+.conversation-nav-head .btn { color: var(--sidebar-icon); }
+.conversation-shell .conversation-nav-drawer nav button {
+  justify-content: flex-start;
+  padding-inline: var(--space-2);
+}
+.conversation-shell .conversation-nav-drawer nav button > svg { flex: 0 0 auto; }
+.conversation-shell .conversation-nav-drawer nav button > span:not(.badge),
+.conversation-shell .conversation-nav-drawer .sidebar-section-label,
+.conversation-shell .conversation-nav-drawer .sidebar-account-chevron { display: block; }
+.conversation-shell .conversation-nav-drawer nav .badge { position: static; margin: 0 0 0 auto; }
+.conversation-shell .conversation-nav-drawer .sidebar-account {
+  width: 100%;
+  grid-template-columns: 28px minmax(0, 1fr) 14px;
+  justify-content: stretch;
+}
+.conversation-shell .conversation-nav-drawer .sidebar-account > .sidebar-account-copy { display: grid; }
+.conversation-nav-scrim {
+  position: fixed;
+  z-index: 1190;
+  inset: 38px 0 0;
+  background: rgb(15 23 42 / 18%);
+  animation: conversation-nav-scrim-in 160ms ease-out;
+}
+@keyframes conversation-nav-in { from { opacity: 0; transform: translateX(-10px); } to { opacity: 1; transform: translateX(0); } }
+@keyframes conversation-nav-scrim-in { from { opacity: 0; } to { opacity: 1; } }
+.conversation-shell .main,
+.conversation-shell .main-content,
+.conversation-shell .builtin-ai-page-host.active {
+  min-width: 0;
+  width: 100%;
+}
+.conversation-shell .builtin-ai-page-host.active { flex: 1; }
+.conversation-shell .app-sidebar-toggle {
+  display: grid;
+  margin-inline-end: 0;
+  width: 32px;
+}
+.conversation-shell .main.builtin-ai-main > .main-content { min-height: 0; }
+.builtin-ai-project-picker { --text: var(--conversation-text); --text-muted: var(--conversation-muted); }
+.builtin-ai-project-picker > label { max-width: 100%; }
+.builtin-ai-project-picker .conversation-context-picker { width: 100%; }
+.builtin-ai-project-picker select:focus-visible { outline: 2px solid var(--conversation-accent); outline-offset: 2px; }
+
+.builtin-ai-project-welcome { min-width: 0; min-height: 0; flex: 1; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: var(--space-2); padding: var(--space-5); text-align: center; }
+.builtin-ai-project-welcome > svg { color: var(--conversation-accent); margin-bottom: var(--space-2); }
+.builtin-ai-project-welcome h2 { margin: 0; font-size: clamp(18px, 2vw, 24px); font-weight: 600; }
+.builtin-ai-project-welcome p { margin: 0; color: var(--conversation-muted); font-size: var(--fs-body); }
+.builtin-ai-project-welcome code { max-width: 100%; color: var(--conversation-muted); font-size: var(--fs-meta); overflow-wrap: anywhere; }
+
+/* The AI page owns the viewport while the shell remains a navigation frame. */
+.builtin-ai-page-host.active,
+.builtin-ai-page-host.active > .builtin-ai-page,
+.builtin-ai-page-host.active .builtin-ai-project-conversations {
+  min-height: 0;
+  height: 100%;
+}
+
+@media (max-width: 560px) {
+  .builtin-ai-project-conversations .workspace-conversations-context {
+    order: 0;
+    flex: 1 1 102px;
+  }
+  .builtin-ai-project-conversations .workspace-conversations-context-select select {
+    max-width: min(22ch, 43cqi);
+  }
+  .builtin-ai-project-conversations .conversation-context-picker { gap: 0 var(--space-1); }
+  .builtin-ai-project-conversations .workspace-conversations-context-select { gap: 0; }
+}
+
+@media (max-width: 680px) {
+  .conversation-shell .app-menu-bar { padding-inline-start: 4px; }
+  .conversation-shell .app-menu-brand { display: none; }
+  .conversation-shell .app-window-control { width: 38px; }
+  .conversation-shell .conversation-nav-drawer { width: min(286px, calc(100vw - 16px)); }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .conversation-shell .conversation-nav-drawer,
+  .conversation-shell .conversation-nav-scrim { animation: none; }
+}

@@ -162,6 +162,7 @@
       "required": ["provider", "prompt"],
       "properties": {
         "provider": { "type": "string", "minLength": 1 },
+        "runtime_instance_id": { "type": ["string", "null"], "minLength": 1, "maxLength": 128 },
         "prompt": { "type": "string", "minLength": 1 },
         "permission_mode": { "enum": ["", "workspace_write", "full_access"] },
         "workspace_path": { "type": "string" },

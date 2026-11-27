@@ -142,9 +142,9 @@ runtime7首个完整候选的原命令退出1/1/1，首项51.25秒，282项完�
 if (-not $env:SERVICE_UI_RUNTIME_ROOT -or $env:SERVICE_UI_RUNTIME_ROOT -ne $env:HIMIND_MISSION_CHECK_ROOT) { throw 'QA resource root missing/mismatched' }
 $env:PYTHONDONTWRITEBYTECODE='1'
 $env:HIMIND_EXECUTOR_LIVE_HIMIND='1'
-python scripts/remediation/executor-lifecycle-repair-checks.py --prepare
+pwsh -NoProfile -File scripts/run-python.ps1 scripts/remediation/executor-lifecycle-repair-checks.py --prepare
 if ($LASTEXITCODE -ne 0) { throw 'Current-source native preparation failed; retain logs' }
-python scripts/remediation/executor-lifecycle-repair-checks.py
+pwsh -NoProfile -File scripts/run-python.ps1 scripts/remediation/executor-lifecycle-repair-checks.py
 if ($LASTEXITCODE -ne 0) { throw 'Current-source product/identity regression failed' }
 ```
 
@@ -154,7 +154,7 @@ if ($LASTEXITCODE -ne 0) { throw 'Current-source product/identity regression fai
 
 报告作者先保存旧报告，使用本轮执行记录撰写报告，然后封存当前源码和报告。三条任务原 required_checks 必须逐字执行；无参数入口缺缓存、身份变化、零测试、忽略、超时均失败。封存后仅向本任务资源根写 replay 记录，不改候选或报告，不使用旧 runtime7 的报告作者脚本改写本轮结果。`result.json` 的当前 staged delivery 结论须结合其指向的 frozen replay 真实结果；未来宿主 VERIFY、B01–B13 独立 QA、最终复核、最终构建/部署与安装健康由后续职责完成，缺最终安装证据仍阻断该后续安装验收，但不伪装为本轮 helper 已通过。
 
-可执行编排入口为 `python scripts/remediation/executor-lifecycle-user-scope.py --prepare`（调用上述原准备命令并保留唯一日志与退出码）。Mission 唯一业务写入者才使用 `--stage` 撰写本轮报告并封存；`--replay` 严格读取已封存候选，按原顺序执行全部三条原命令并将不变性与结果写到调用者资源根的 `executor-lifecycle-repair/frozen-replay/result.json`。独立 QA 不使用 `--stage` 修改业务报告，按上方原产品协议在自己的资源根重复即可；此分工不需要移交个人配置或另一任务缓存。
+可执行编排入口为 `pwsh -NoProfile -File scripts/run-python.ps1 scripts/remediation/executor-lifecycle-user-scope.py --prepare`（调用上述原准备命令并保留唯一日志与退出码）。Mission 唯一业务写入者才使用 `--stage` 撰写本轮报告并封存；`--replay` 严格读取已封存候选，按原顺序执行全部三条原命令并将不变性与结果写到调用者资源根的 `executor-lifecycle-repair/frozen-replay/result.json`。独立 QA 不使用 `--stage` 修改业务报告，按上方原产品协议在自己的资源根重复即可；此分工不需要移交个人配置或另一任务缓存。
 
 本轮首次免费完整校准实际退出失败，原 `runner_preserves_cancellation_that_arrives_during_a_step` 在 usage=None 处失败。旧夹具的 50ms 取消与 300ms 返回睡眠不能证明步骤已进入；并发负载下取消可能早于执行，真实未付费路径合理地没有 usage。仅把该夹具改为进入/取消提交的双向通道握手，生产取消逻辑、全部原终态和 usage 断言不变。原失败校准、日志与测试二进制保留在本任务资源根，哈希索引为 `reports/executor/user-scope-1/preparation-history.json`；这次准备未付费，不冒充最终候选通过。
 
@@ -172,12 +172,12 @@ if ($LASTEXITCODE -ne 0) { throw 'Current-source product/identity regression fai
 if (-not $env:SERVICE_UI_RUNTIME_ROOT -or $env:SERVICE_UI_RUNTIME_ROOT -ne $env:HIMIND_MISSION_CHECK_ROOT) { throw 'Own resource root missing/mismatched' }
 $env:PYTHONDONTWRITEBYTECODE='1'
 $env:HIMIND_EXECUTOR_LIVE_HIMIND='1'
-python scripts/remediation/executor-lifecycle-user-scope.py --prepare
+pwsh -NoProfile -File scripts/run-python.ps1 scripts/remediation/executor-lifecycle-user-scope.py --prepare
 if ($LASTEXITCODE -ne 0) { throw 'Retain failed preparation; do not blindly repeat paid inference' }
 # Mission report author alone uses --stage; independent QA must not use it.
-python scripts/remediation/executor-lifecycle-user-scope.py --seal-read-only
+pwsh -NoProfile -File scripts/run-python.ps1 scripts/remediation/executor-lifecycle-user-scope.py --seal-read-only
 if ($LASTEXITCODE -ne 0) { throw 'Current candidate cannot be sealed' }
-python scripts/remediation/executor-lifecycle-user-scope.py --replay
+pwsh -NoProfile -File scripts/run-python.ps1 scripts/remediation/executor-lifecycle-user-scope.py --replay
 if ($LASTEXITCODE -ne 0) { throw 'Original required commands failed; retain result' }
 ```
 
@@ -199,7 +199,7 @@ if ($LASTEXITCODE -ne 0) { throw 'Original required commands failed; retain resu
 
 报告编制完成后才冻结；除源码、报告、工具链、有效Cargo配置、runtime-profiles及native配置身份外，封存还绑定准备收据、测试与生产二进制、链接器、测试签名夹具、脱敏真实链路收据及每份交接artifact。`--replay` 在原三个命令前、各命令后均验证不变性，所有新增输出仅留在当前资源根。零产品测试、失败或无本次收据均不能通过。已有封存拒绝再次prepare/stage/seal覆盖。
 
-脱敏独立重做协议沿用上一节的环境设置与 `--prepare → --seal-read-only → --replay`，仅用独立QA自己的宿主资源根和已有工具/runtime；Mission报告作者使用 `--prepare → --stage → --replay`。`python scripts/remediation/test_executor_delivery_contract.py` 的生成报告、冻结和故障夹具只验证编排机制，不能替代实际产品、模型链路、Windows进程、独立QA或安装验收。其输出保存在调用者资源根，不要求配置秘密、provider诊断、旧任务缓存或CONTROL。读屏和全部200%缩放继续为 `excluded_by_user / passed:null / blocking:false / future_obligation:false`；普通键盘、焦点、模态隔离、状态语义、窄屏及其他门槛不变。
+脱敏独立重做协议沿用上一节的环境设置与 `--prepare → --seal-read-only → --replay`，仅用独立QA自己的宿主资源根和已有工具/runtime；Mission报告作者使用 `--prepare → --stage → --replay`。`pwsh -NoProfile -File scripts/run-python.ps1 scripts/remediation/test_executor_delivery_contract.py` 的生成报告、冻结和故障夹具只验证编排机制，不能替代实际产品、模型链路、Windows进程、独立QA或安装验收。其输出保存在调用者资源根，不要求配置秘密、provider诊断、旧任务缓存或CONTROL。读屏和全部200%缩放继续为 `excluded_by_user / passed:null / blocking:false / future_obligation:false`；普通键盘、焦点、模态隔离、状态语义、窄屏及其他门槛不变。
 
 ## Mission Goal 与 TEST 构建签名环境
 

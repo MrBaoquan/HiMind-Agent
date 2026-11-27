@@ -7,6 +7,6 @@ param(
 $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'build-support.ps1')
 $root = Get-BuildRoot $BuildRoot -ReadOnly
-$report = Get-BuildMachineReport (Assert-BuildPath $Repository) $root
+$report = Get-BuildMachineReport (Assert-BuildPath $Repository) $root -RequirePython
 $report | ConvertTo-Json -Depth 8
 if (-not $report.ready) { exit 1 }

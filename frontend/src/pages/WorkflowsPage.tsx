@@ -9,6 +9,7 @@ import { EmptyState, PageHeader, Pill } from '../components/Common';
 import { ThemeBudgetPreview, ThemeMultiSelect, TopicTagsInput } from '../components/WorkflowThemeInputs';
 import { TopicGroupsBudgetPreview, TopicGroupsEditor } from '../components/WorkflowTopicGroups';
 import { agentApi, type AcpRuntimeProfile, type WorkflowCenterSnapshot, type WorkflowLocalRun, type WorkflowPreflight, type WorkflowRunPreset, type WorkflowRunPresetInput, type WorkflowRunSnapshot, type WorkflowRunVerification, type WorkflowStep } from '../services/agentApi';
+import { WorkflowExecutorFacts } from '../components/WorkflowExecutorFacts';
 import { formatStamp } from '../timeFormat';
 import { extensionStatus } from '../data/statusPresentation';
 import {
@@ -30,6 +31,7 @@ import { tailPath } from './pathDisplay';
 import {
   buildRunActivity,
   buildRunTimeline,
+  runStatusSummary,
   formatClock,
   formatElapsedCn,
   formatIdleCn,
@@ -41,6 +43,7 @@ import { buildApprovalEvidence } from './approvalEvidence';
 import { buildInteractionForm, formToFeedback, initialFormState } from './interactionForm';
 import { runtimeProviderLabel } from './runtimeProviderView';
 import { workflowIssuePresentation } from './workflowIssuePresentation';
+import { workflowActivity } from './workflowActivity';
 
 type WorkflowsPageProps = {
   snapshot: WorkflowCenterSnapshot | null;
@@ -116,17 +119,6 @@ function statusLabel(status: string) {
     pending: '待执行',
     skipped: '已跳过',
   } as Record<string, string>)[status] || status;
-}
-
-/** 顶部摘要只回答“现在处于什么状态”；当前步骤由过程轨道高亮，不在页头重复一次标题。 */
-function runStatusSummary(status: string, idleSeconds: number) {
-  if (status === 'queued') return '已排队，等待可用运行环境';
-  if (status === 'running') return idleSeconds >= 45 ? '运行中 · 最近一次事件已等待较久' : '运行中';
-  if (status === 'waiting') return '等待处理，完成后会继续运行';
-  if (status === 'succeeded') return '全部步骤已完成';
-  if (status === 'failed') return '运行失败，后续步骤已停止';
-  if (status === 'canceled') return '运行已取消';
-  return statusLabel(status);
 }
 
 function formatDuration(seconds: number) {
@@ -555,7 +547,11 @@ export function WorkflowsPage({ snapshot, runtimeProfiles = [], mode, onOpenRun,
   const [pageTab, setPageTab] = useState<'library' | 'runs'>(() => (mode === 'library' ? 'library' : initialRunId ? 'runs' : 'library'));
   const showLibrary = mode === 'library' || pageTab === 'library';
   const [selectedWorkflowId, setSelectedWorkflowId] = useState('');
-  const [selectedRunId, setSelectedRunId] = useState('');
+  const [selectedRunId, setSelectedRunId] = useState(initialRunId);
+  // 选择立即生效；迟到的读取、验证或操作回执不能切回上一条运行。
+  const selectedRun = useRef(initialRunId);
+  const runSelectionVersion = useRef(0);
+  const runReadVersion = useRef(0);
   const [runDetail, setRunDetail] = useState<WorkflowRunSnapshot | null>(null);
   const [runVerification, setRunVerification] = useState<WorkflowRunVerification | null>(null);
   const [runLoading, setRunLoading] = useState(false);
@@ -659,41 +655,53 @@ export function WorkflowsPage({ snapshot, runtimeProfiles = [], mode, onOpenRun,
   }, [showLibrary, selectedWorkflow?.package.id]);
 
   async function openRun(runId: string) {
+    selectedRun.current = runId;
+    runSelectionVersion.current += 1;
+    const version = ++runReadVersion.current;
     setSelectedRunId(runId);
+    setRunDetail(null);
     setRunVerification(null);
     setResumeFeedback('');
     setRunLoading(true);
     setRunError('');
     setRunDetailRetry(0);
     try {
-      setRunDetail(await onLoadRun(runId));
+      const detail = await onLoadRun(runId);
+      if (version === runReadVersion.current) setRunDetail(detail);
     } catch {
-      setRunDetail(null);
-      setRunError('运行详情读取失败');
+      if (version === runReadVersion.current) {
+        setRunDetail(null);
+        setRunError('运行详情读取失败');
+      }
     } finally {
-      setRunLoading(false);
+      if (version === runReadVersion.current) setRunLoading(false);
     }
   }
 
   /// 后台刷新不该挤掉已经渲染出来的详情；失败时只回报结果，由调用方决定要不要重试。
   async function reloadRunDetail(runId: string) {
+    if (selectedRun.current !== runId) return true;
+    const version = ++runReadVersion.current;
     try {
-      setRunDetail(await onLoadRun(runId));
+      const detail = await onLoadRun(runId);
+      if (version !== runReadVersion.current) return true;
+      setRunDetail(detail);
       setRunError('');
       return true;
     } catch {
-      return false;
+      return version !== runReadVersion.current;
     }
   }
 
   async function performRunAction(runId: string, action: string, operation: () => Promise<void>) {
+    const selection = runSelectionVersion.current;
     setActionBusy(action);
     setRunError('');
     try {
       await operation();
-      await openRun(runId);
+      if (selection === runSelectionVersion.current) await openRun(runId);
     } catch {
-      setRunError('工作流操作失败，请查看运行日志后重试');
+      if (selection === runSelectionVersion.current) setRunError('工作流操作失败，请查看运行日志后重试');
     } finally {
       setActionBusy('');
     }
@@ -716,13 +724,17 @@ export function WorkflowsPage({ snapshot, runtimeProfiles = [], mode, onOpenRun,
   }, [initialRunId, mode]);
 
   async function verifyRun(runId: string) {
+    const selection = runSelectionVersion.current;
     setActionBusy('verify');
     setRunError('');
     try {
-      setRunVerification(await onVerify(runId));
+      const verification = await onVerify(runId);
+      if (selection === runSelectionVersion.current) setRunVerification(verification);
     } catch {
-      setRunVerification(null);
-  setRunError('运行验证失败，版本或输出文件信息不完整');
+      if (selection === runSelectionVersion.current) {
+        setRunVerification(null);
+        setRunError('运行验证失败，版本或输出文件信息不完整');
+      }
     } finally {
       setActionBusy('');
     }
@@ -763,20 +775,20 @@ export function WorkflowsPage({ snapshot, runtimeProfiles = [], mode, onOpenRun,
   // 已安装列表也要能看见「这个工作流正在跑」：按工作流归组活动运行，
   // 状态和计步都取自同一份运行中心快照，不额外发请求。
   const liveRunsByWorkflow = useMemo(() => {
-    const map = new Map<string, { count: number; label: string; runId: string; startedAt: number | null }>();
+    const grouped = new Map<string, typeof runs>();
     for (const item of runs) {
       if (!['queued', 'running', 'waiting'].includes(item.run.status)) continue;
-      const current = map.get(item.workflow_id) || { count: 0, label: '', runId: '', startedAt: null };
-      current.count += 1;
-      if (!current.label) {
-        current.label = item.run.status === 'waiting'
-          ? (item.interaction_request?.kind === 'external_wait' ? '等待外部信号' : '等待处理')
-          : item.current_step_title || item.business_stage || '';
-        current.runId = item.run.run_id;
-        // 以最早开始的那次为准：同一工作流的多个执行者叠加时，显示的是「等得最久的那条」。
-        current.startedAt = toEpochSeconds(item.run.created_at);
-      }
-      map.set(item.workflow_id, current);
+      const items = grouped.get(item.workflow_id) || [];
+      items.push(item);
+      grouped.set(item.workflow_id, items);
+    }
+    const map = new Map<string, { runningCount: number; status: string; label: string; runId: string; startedAt: number | null }>();
+    for (const [id, items] of grouped) {
+      const activity = workflowActivity(items);
+      if (!activity.summary) continue;
+      const { status, stage, runId, startedAt } = activity.summary;
+      map.set(id, { runningCount: activity.runningCount, status, label: stage, runId,
+        startedAt: status === 'running' ? toEpochSeconds(startedAt) : null });
     }
     return map;
   }, [runs]);
@@ -807,10 +819,11 @@ export function WorkflowsPage({ snapshot, runtimeProfiles = [], mode, onOpenRun,
     custom: '本机自定义服务',
     native: '内置配置',
   } as Record<string, string>)[source] || source;
-  // 区分“这次压根没调用 AI”和“调用了但没成功”：后者不该被说成没调用。
+  // 已加载的定义可以区分 AI 步骤；缺少定义不能证明未调用 AI。
   const hasRuntimeStep = Boolean(runDetail?.workflow?.package.steps.some(step => step.kind === 'runtime'));
   const pendingCount = runs.filter(item => item.run.status === 'waiting').length;
-  const runningCount = runs.filter(item => item.run.status === 'running' || item.run.status === 'queued').length;
+  const runningCount = runs.filter(item => item.run.status === 'running').length;
+  const queuedCount = runs.filter(item => item.run.status === 'queued').length;
   const failedCount = runs.filter(item => item.run.status === 'failed').length;
   // 弹窗里选中的预设：决定「直接启动」带哪一套参数（含工作区）。
   const startPreset = presets.find(item => item.id === startPresetId) || null;
@@ -873,10 +886,10 @@ export function WorkflowsPage({ snapshot, runtimeProfiles = [], mode, onOpenRun,
   }, [startBaseInput, startFields, startForm, startInput, startMode]);
 
   useEffect(() => {
-    if (!showLibrary && !selectedRunId && orderedRuns[0]) {
+    if (!showLibrary && !initialRunId && !selectedRun.current && orderedRuns[0]) {
       void openRun(orderedRuns[0].run.run_id);
     }
-  }, [showLibrary, orderedRuns, selectedRunId]);
+  }, [showLibrary, initialRunId, orderedRuns, selectedRunId]);
 
   // 列表行是运行状态的权威来源：详情拿不到时也要能按这一行的状态继续轮询。
   // 只取状态字符串而不是整份 `runs`，避免父级每次刷新快照就重置轮询节奏。
@@ -890,10 +903,11 @@ export function WorkflowsPage({ snapshot, runtimeProfiles = [], mode, onOpenRun,
     const detailActive = running(runDetail?.run.status);
     const listActive = running(selectedRunStatus);
     const retryingInitialLoad = !runDetail && !runLoading && runDetailRetry < 3;
-    if (!selectedRunId || (!detailActive && !listActive && !retryingInitialLoad)) return;
+    if (runLoading || !selectedRunId || (!detailActive && !listActive && !retryingInitialLoad)) return;
+    const selection = runSelectionVersion.current;
     let disposed = false;
     const refreshDetail = async () => {
-      if (disposed || document.visibilityState === 'hidden') return;
+      if (disposed || selection !== runSelectionVersion.current || document.visibilityState === 'hidden') return;
       // 详情拿不到时保留上一份快照：列表级轮询仍是权威，闪屏比重试更糟。
       const ok = await reloadRunDetail(selectedRunId);
       if (!disposed && !ok && !runDetail) setRunDetailRetry(current => current + 1);
@@ -1551,10 +1565,10 @@ export function WorkflowsPage({ snapshot, runtimeProfiles = [], mode, onOpenRun,
       </div>
       {error ? <div className="blocker"><FileText size={18} /><div><strong>工作流数据读取失败</strong><span>{error}</span></div></div> : null}
       {/* 只在真的有运行在进行/等待时出现：常态下这一条不该占位置。 */}
-      {pendingCount + runningCount > 0 ? (
+      {pendingCount + runningCount + queuedCount > 0 ? (
         <button type="button" className="workflow-live-bar" onClick={() => setPageTab('runs')}>
           <Clock3 size={14} />
-          <strong>{[pendingCount ? `${pendingCount} 个等待处理` : '', runningCount ? `${runningCount} 个运行中` : ''].filter(Boolean).join(' · ')}</strong>
+          <strong>{[pendingCount ? `${pendingCount} 个等待处理` : '', runningCount ? `${runningCount} 个运行中` : '', queuedCount ? `${queuedCount} 个排队中` : ''].filter(Boolean).join(' · ')}</strong>
           <small>查看运行记录</small>
         </button>
       ) : null}
@@ -1684,7 +1698,7 @@ export function WorkflowsPage({ snapshot, runtimeProfiles = [], mode, onOpenRun,
                       <small>v{item.package.version} · {item.package.steps.length} 步</small>
                       {live ? (
                         <small className="workflow-list-live" title={live.label ? `${live.label} · ${live.runId}` : live.runId}>
-                          {live.count > 1 ? `${live.count} 个运行中` : '运行中'}
+                          {live.runningCount > 0 ? `${live.runningCount} 个运行中` : statusLabel(live.status)}
                           {liveSeconds !== null ? ` · 已运行 ${formatElapsedCn(liveSeconds)}` : live.label ? ` · ${live.label}` : ''}
                         </small>
                       ) : null}
@@ -1738,7 +1752,7 @@ export function WorkflowsPage({ snapshot, runtimeProfiles = [], mode, onOpenRun,
                   <div>
                     <span>{runDetail.workflow?.package.id || runDetail.run.run_id}</span>
                     <h2>{runDetail.workflow?.package.name || '工作流运行'}</h2>
-                    <p>{runStatusSummary(runDetail.run.status, timeline?.idleSeconds || 0)}</p>
+                    <p>{runStatusSummary(runDetail.run.status, timeline?.idleSeconds || 0, runDetail.run.error)}</p>
                   </div>
                   <div className="workflow-run-hero-side">
                     {/* 状态点只留一套：状态胶囊自带圆点，这里不再另加跳动圆点——
@@ -1760,7 +1774,7 @@ export function WorkflowsPage({ snapshot, runtimeProfiles = [], mode, onOpenRun,
                 {timeline ? (
                   <div className={`workflow-run-live-panel${startedRunId === runDetail.run.run_id ? ' is-just-started' : ''}`}>
                     <div className="workflow-run-live-stats">
-                      <div><span>已运行</span><strong>{formatElapsedCn(timeline.elapsedSeconds)}</strong></div>
+                      <div><span>{timeline.active ? '已运行' : ['waiting', 'queued'].includes(runDetail.run.status) ? '截至更新' : '总历时'}</span><strong>{formatElapsedCn(timeline.elapsedSeconds)}</strong></div>
                       <div><span>步骤进度</span><strong>{timeline.completed}/{timeline.total}</strong></div>
                       <div>
                         <span>最近更新</span>
@@ -1895,12 +1909,15 @@ export function WorkflowsPage({ snapshot, runtimeProfiles = [], mode, onOpenRun,
                         ? `${runtimeFacts.model}${runtimeFacts.service ? ` · ${serviceLabel(runtimeFacts.service)}` : ''}`
                         : hasRuntimeStep
                           ? 'AI 步骤未成功，无模型信息'
-                          : '该运行未调用 AI'}
+                          : !runDetail.workflow
+                            ? '未记录模型信息'
+                            : '该运行未调用 AI'}
                     </strong>
                   </div>
                   <div><span>工作区</span><strong title={runDetail.run.workspace_ref || ''}>{runDetail.run.workspace_ref || '本机默认工作区'}</strong></div>
                 </div>
                 {runDetail.run.error ? <div className="workflow-inline-error">{runDetail.run.error}</div> : null}
+                <section className="workflow-section"><div className="workflow-section-title"><strong>执行器实例记录</strong><span>原运行账本</span></div><WorkflowExecutorFacts snapshot={runDetail}/></section>
                 <section className="workflow-section workflow-process-section">
                   <div className="workflow-section-title"><strong>执行过程</strong><span>事件可按步骤展开</span></div>
                   <WorkflowProcessRail nodes={timeline?.steps || []} mode="run" activities={activity} />

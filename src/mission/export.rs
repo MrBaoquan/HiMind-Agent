@@ -62,7 +62,10 @@ fn task_id(value: &str) -> String {
 fn prompt(task: &crate::mission::MissionTaskSpec) -> String {
     format!(
         "执行协作任务：{}\n目标：{}\n验收：{}\n必须检查：{}\n遵守本次 Mission 已确认的读取、写入与权限边界；不得扩大范围，不得自行验证通过。",
-        task.title, task.objective, task.acceptance_criteria.join("；"), task.required_checks.join("；")
+        task.title,
+        task.objective,
+        task.acceptance_criteria.join("；"),
+        task.required_checks.join("；")
     )
 }
 
@@ -213,6 +216,7 @@ fn scrubbed_task(
         kind: "runtime".to_string(),
         capability_id: String::new(),
         runtime: Some(WorkflowRuntimeStep {
+            runtime_instance_id: task.execution.runtime_instance_id.clone(),
             permission_mode: String::new(),
             provider: task.execution.executor.clone(),
             prompt: prompt(task),
@@ -431,6 +435,7 @@ mod tests {
             acceptance_criteria: vec!["tests pass".to_string()],
             required_checks: vec!["node --test".to_string()],
             execution: ExecutionBinding {
+                runtime_instance_id: None,
                 expert: None,
                 executor: "himind.builtin".to_string(),
                 service_id: "svc".to_string(),
@@ -447,6 +452,7 @@ mod tests {
             objective: "Secret objective".to_string(),
             status: MissionStatus::Completed,
             workspace: MissionWorkspace {
+                execution_mode: String::new(),
                 permission_mode: String::new(),
                 adjustment_mode: Default::default(),
                 root: "F:/secret/workspace".to_string(),
@@ -502,6 +508,7 @@ mod tests {
                 spec,
                 status: TaskStatus::Completed,
                 attempt_run_id: "run-secret".to_string(),
+                attempt_resolution: None,
                 verification_run_id: "verify-secret".to_string(),
                 verification_passed: Some(true),
                 evidence_refs: vec!["secret-evidence".to_string()],
@@ -892,5 +899,24 @@ mod tests {
             portable_text(r"Use \\?\F:\root\src", "F:/root").unwrap(),
             r"Use .\src"
         );
+    }
+
+    #[test]
+    fn exported_method_retains_executor_selection_without_machine_or_run_authority() {
+        let mut mission = completed_mission();
+        let task = &mut mission.tasks[0].spec;
+        task.execution.executor = "acp.opencode".into();
+        task.execution.model = "acp:opencode:fixture-model".into();
+        task.execution.service_id.clear();
+        task.execution.runtime_instance_id = Some("acp.portable-choice".into());
+        let step = scrubbed_task(task, "implementer", "work", &BTreeMap::new()).unwrap();
+        let runtime = step.runtime.unwrap();
+        assert_eq!(
+            runtime.runtime_instance_id.as_deref(),
+            Some("acp.portable-choice")
+        );
+        assert_eq!(runtime.provider, "acp.opencode");
+        assert!(runtime.workspace_path.is_empty());
+        assert!(runtime.permission_mode.is_empty());
     }
 }

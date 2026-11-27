@@ -1,4 +1,4 @@
-use crate::api::ai::{fetch_client_credential, AIClientCredential};
+use crate::api::ai::AIClientCredential;
 use crate::Options;
 use serde::Serialize;
 use sha2::{Digest, Sha256};
@@ -43,51 +43,12 @@ impl BuiltinAiModelSync {
     }
 
     pub(crate) fn sync_now(&self, options: &Options) -> Result<BuiltinAiModelSyncResult, String> {
-        let previous = self
-            .snapshot
-            .lock()
-            .map_err(|_| "HiMind AI 模型同步状态不可用".to_string())?
-            .clone();
-        if previous.user_id == "local" {
-            return Ok(BuiltinAiModelSyncResult {
-                status: "unchanged".to_string(),
-                model_count: previous.models.len(),
-                restarted: false,
-                session_url: String::new(),
-            });
-        }
-        require_dashboard_model_sync(options)?;
-        let credential = fetch_client_credential(options, &previous.user_id, "himind-agent")
-            .map_err(|error| error.to_string())?;
-        let next = snapshot(&previous.user_id, &credential);
-        // 凭据与模型目录都写进了每次会话的 overlay：API key / base URL 是进程级
-        // 的，目录变化又会被 DSH 判成「被 home patch 或命令行 overlay 覆盖」而拒绝
-        // 就地写入。两者都只能按新的 overlay 重建会话，所以这里都不尝试写配置。
-        if next.credential_fingerprint != previous.credential_fingerprint
-            || next.catalog_fingerprint != previous.catalog_fingerprint
-        {
-            return Ok(BuiltinAiModelSyncResult {
-                status: "restart_required".to_string(),
-                model_count: next.models.len(),
-                restarted: false,
-                session_url: String::new(),
-            });
-        }
-        Ok(BuiltinAiModelSyncResult {
-            status: "unchanged".to_string(),
-            model_count: next.models.len(),
-            restarted: false,
-            session_url: String::new(),
-        })
+        Err(crate::runtime::deepseek_harness::RETIRED.into())
     }
 }
 
 fn require_dashboard_model_sync(options: &Options) -> Result<(), String> {
-    if crate::app::control_plane_provider::available(options) {
-        Ok(())
-    } else {
-        Err(crate::app::runtime_mode::control_plane_required_error())
-    }
+    Err(crate::runtime::deepseek_harness::RETIRED.into())
 }
 
 pub(crate) fn snapshot(user_id: &str, credential: &AIClientCredential) -> ModelSyncSnapshot {
@@ -164,6 +125,6 @@ mod tests {
         let mut options = Options::from_env();
         options.set_mode(AgentMode::Independent);
         let error = require_dashboard_model_sync(&options).unwrap_err();
-        assert!(error.contains("control_plane_required"));
+        assert_eq!(error, crate::runtime::deepseek_harness::RETIRED);
     }
 }

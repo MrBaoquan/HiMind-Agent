@@ -161,7 +161,7 @@ const builtinAi = readFrontend(join('src', 'pages', 'BuiltinAiPage.tsx'));
 assert.ok(aiTabs.includes("services: 'AI 服务'"), 'aiConnectionsTabs 必须声明「AI 服务」这个页签标签');
 assert.ok(aiTabs.includes("routes: '能力路由'"), 'aiConnectionsTabs 必须声明「能力路由」这个页签标签');
 assert.ok(/<PageHeader title="AI 连接" description=\{AI_CONNECTIONS_DESCRIPTION\}/.test(aiPage), 'AI 连接页头要带说明，与其他设置面板一致');
-assert.ok(/AI_CONNECTIONS_TAB_LABELS\.services/.test(builtinAi), '对话页指路到 AI 服务页签时要取同一个标签常量，不能自己写死一个词');
+assert.ok(!/<iframe|startBuiltinAiSession|builtinAiRuntimeInstallationStatus/.test(builtinAi) && /BuiltinAiProjectConversations/.test(builtinAi), '对话页只挂载统一会话，不恢复旧内置工作台');
 assert.ok(!/media\.[a-z]/.test(aiProviders), '用户可见文案里不能出现 media.* 这类内部能力 ID');
 assert.ok(/hasUsableSource/.test(aiTools) && aiTools.includes('还没有 Agent 模型来源'), '「模型」接线在没有 Agent 来源时要说明缺什么');
 assert.ok(aiTools.includes('可直接使用客户端原生账号'), '没有 Agent 来源时仍应说明客户端原生账号入口可用');

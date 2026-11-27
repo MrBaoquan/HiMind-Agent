@@ -121,7 +121,7 @@ pub(crate) fn scoped_candidate_identity(
         hash_field(&mut manifest, path.to_string_lossy().as_bytes());
         let kind = match std::fs::symlink_metadata(&path) {
             Ok(metadata) if metadata.file_type().is_symlink() => {
-                return Err("candidate path became a symlink".into())
+                return Err("candidate path became a symlink".into());
             }
             Ok(metadata) if metadata.is_file() => {
                 total_bytes = total_bytes

@@ -1,5 +1,4 @@
 import assert from 'node:assert/strict';
-import {execFileSync} from 'node:child_process';
 import {appendFileSync, writeFileSync} from 'node:fs';
 import {resolve} from 'node:path';
 import {createServer} from 'vite';
@@ -10,12 +9,8 @@ import {pausedChecksRegression} from './mission-ui-paused-checks-cases.mjs';
 
 // Real React component regression. No extracted hook, duplicated budget formula,
 // source matching, model calls or production state. Only Tauri transport is a fixture.
-const runtime = createRuntime('clock');
+const runtime = createRuntime('clock', { shortTemporary: true });
 const evidence = runtime.directory;
-if (process.platform === 'win32') {
-  const short = execFileSync('python', ['-c', 'import ctypes,sys; b=ctypes.create_unicode_buffer(32768); assert ctypes.windll.kernel32.GetShortPathNameW(sys.argv[1],b,len(b)); print(b.value)', runtime.temporary], {encoding:'utf8', windowsHide:true}).trim();
-  Object.assign(process.env, {TEMP:short, TMP:short, TMPDIR:short});
-}
 const start = Date.parse('2026-11-13T02:00:00.000Z');
 const stamp = '2026-11-13T02:00:00.000Z';
 const plan = 'a'.repeat(64);

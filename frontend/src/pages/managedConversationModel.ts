@@ -1,0 +1,138 @@
+import type { ManagedEvent, ManagedPreview } from '../services/managedSessions';
+
+export function mergeManagedEvents(current: ManagedEvent[], incoming: ManagedEvent[]): ManagedEvent[] {
+  const bySequence = new Map(current.map(item => [item.sequence, item]));
+  for (const item of incoming) {
+    const old = bySequence.get(item.sequence);
+    if (old && (old.session_id !== item.session_id || old.event.provider_event_id !== item.event.provider_event_id)) throw new Error('SESSION_EVENT_SEQUENCE_CONFLICT');
+    bySequence.set(item.sequence, item);
+  }
+  return [...bySequence.values()].sort((a, b) => a.sequence - b.sequence);
+}
+
+export const MAX_MANAGED_EVENT_WINDOW = 200;
+export function boundedManagedEvents(current: ManagedEvent[], incoming: ManagedEvent[], edge: 'older' | 'newer') {
+  const merged = mergeManagedEvents(current, incoming);
+  return edge === 'older' ? merged.slice(0, MAX_MANAGED_EVENT_WINDOW) : merged.slice(-MAX_MANAGED_EVENT_WINDOW);
+}
+
+export function managedConversation(events: ManagedEvent[]) {
+  let activeTurn = '';
+  let outcome = '';
+  const messages: ManagedEvent[] = [];
+  const entries: ManagedEvent[] = [];
+  for (const record of events) {
+    const event = record.event;
+    if (event.event_type === 'turn.started') { activeTurn = event.turn_id || ''; outcome = ''; }
+    else if (['turn.completed', 'turn.canceled', 'turn.failed'].includes(event.event_type)) {
+      // A late completion from an old turn cannot end the current turn.
+      if (!activeTurn || activeTurn === event.turn_id) { activeTurn = ''; outcome = event.event_type; }
+    }
+    if (['message.user', 'message.assistant'].includes(event.event_type)) {
+      messages.push(record);
+      entries.push(record);
+    } else if (['tool.started', 'tool.completed', 'host.workflow_artifact'].includes(event.event_type)) {
+      entries.push(record);
+    }
+  }
+  return { messages, entries, activeTurn, outcome };
+}
+
+export function visibleManagedPreview(preview: ManagedPreview | null, activeTurn: string, entries: ManagedEvent[]) {
+  if (!preview || !activeTurn || preview.turn_id !== activeTurn) return null;
+  const settled = entries.some(({ event }) =>
+    event.turn_id === activeTurn && event.event_type === 'message.assistant'
+      && (event.provider_event_id === preview.settled_event_id
+        || (preview.after_provider_sequence !== null && event.provider_sequence != null
+          && event.provider_sequence > preview.after_provider_sequence))
+  );
+  return settled ? null : preview.content;
+}
+
+export function pairManagedActivities(entries: ManagedEvent[]) {
+  // A tool identity is local to one session and one turn. Keep independent
+  // records when either event lacks an identity or a completion has no start.
+  const pairs = new Map<number, ManagedEvent>();
+  const consumed = new Set<number>();
+  const starts = new Map<string, ManagedEvent>();
+  for (const row of entries) {
+    const { event: { event_type, payload, turn_id } } = row;
+    if (!turn_id || !payload.activity_id) continue;
+    const key = JSON.stringify([row.session_id, turn_id, payload.activity_id]);
+    if (event_type === 'tool.started') starts.set(key, row);
+    if (event_type === 'tool.completed') {
+      const start = starts.get(key);
+      if (start) {
+        starts.delete(key);
+        pairs.set(start.sequence, row);
+        consumed.add(row.sequence);
+      }
+    }
+  }
+  return { pairs, consumed };
+}
+
+export function managedError(reason: unknown): { message: string; detail: string } {
+  const detail = String(reason).replace(/^Error:\s*/, '');
+  const hints: Array<[string, string]> = [
+    ['SESSION_TITLE_INVALID', '标题需在 120 字以内，不能包含换行或控制字符。'],
+    ['SESSION_NOT_FOUND', '会话记录不存在，请重新读取对话列表。'],
+    ['SESSION_DELETE_BUSY', '会话正在运行或等待处理。请在本轮结束后删除。'],
+    ['SESSION_DELETED', '此对话已删除。恢复后可继续发送消息。'],
+    ['SESSION_BUSY', '上一轮还在运行，完成或停止后再发送。'],
+    ['OPENCODE_PROFILE_UNAVAILABLE', '所选 OpenCode 配置不可用，请到「AI 连接 → 运行环境」核对。'],
+    ['SESSION_EXECUTOR_INSTANCE_INVALID', '执行器配置标识无效，请刷新配置后重新选择。'],
+    ['SESSION_EXECUTOR_INSTANCE_UNSUPPORTED', '此执行器暂不支持所选配置实例，请重新选择。'],
+    ['SESSION_EXECUTOR_INSTANCE_IMMUTABLE', '已有对话的执行器实例不能切换，请按所需配置新建对话。'],
+    ['SESSION_EXECUTOR_BINDING_CONFLICT', '执行器配置或程序已变化，请核对原配置后重连，或新建对话。'],
+    ['OPENCODE_RUNTIME_UNAVAILABLE', '无法启动 OpenCode，请检查本机安装。'],
+    ['OPENCODE_NATIVE_EXECUTABLE_REQUIRED', 'OpenCode 需要原生可执行程序与 acp 启动参数，请检查执行器配置。'],
+    ['OPENCODE_PROFILE_INVALID', 'OpenCode 配置无法读取，请在原客户端核对配置。'],
+    ['OPENCODE_WORKSPACE_SANDBOX_UNAVAILABLE', 'OpenCode 未提供工作区写入沙箱，请新建只读或完全访问会话。'],
+    ['OPENCODE_EXECUTION_ACCESS_INVALID', 'OpenCode 会话权限记录无效，请刷新核对；已有会话不会自动提权。'],
+    ['OPENCODE_EXECUTION_ACCESS_UNAVAILABLE', 'OpenCode 不支持所选权限，请新建只读或完全访问会话。'],
+    ['OPENCODE_WORKSPACE_WRITE_BUSY', '有其他任务正在修改此工作区，消息未发送。请稍后再试。'],
+    ['OPENCODE_TURN_NOT_OWNED', '当前轮次已结束或连接已断开，请刷新会话。'],
+    ['OPENCODE_TURN_RECOVERY_REQUIRED', '上一轮结果待核对，请先重新连接。'],
+    ['OPENCODE_OWNER_BUSY', '上一轮还在运行，完成或停止后再发送。'],
+    ['OPENCODE_NATIVE_MODE_', '无法确认 OpenCode 原生执行模式，请在原客户端核对会话后重新连接。'],
+    ['DEEPSEEK_HARNESS_RUNTIME_UNAVAILABLE', '无法启动 DeepSeek Harness，请检查官方客户端是否已安装。'],
+    ['DEEPSEEK_HARNESS_TURN_NOT_OWNED', '当前轮次已结束或连接已断开，请刷新会话。'],
+    ['DEEPSEEK_HARNESS_TURN_RECOVERY_REQUIRED', '上一轮结果待核对，请先重新连接。'],
+    ['DEEPSEEK_HARNESS_OWNER_BUSY', '上一轮还在运行，完成或停止后再发送。'],
+    ['DEEPSEEK_HARNESS_EXECUTION_ACCESS_INVALID', 'Harness 会话权限记录无效，请刷新核对；已有会话不会自动提权。'],
+    ['DEEPSEEK_HARNESS_EXECUTION_ACCESS_UNAVAILABLE', 'Harness 不支持所选权限，请核对权限模式后新建对话。'],
+    ['DEEPSEEK_HARNESS_WORKSPACE_WRITE_BUSY', '有其他任务正在修改此工作区，消息未发送。请稍后再试。'],
+    ['CODEX_AUTH_REQUIRED', 'Codex 尚未登录，请在原客户端登录后重试。'],
+    ['CODEX_WORKSPACE_WRITE_BUSY', '有其他任务正在修改此工作区，消息未发送。请稍后再试。'],
+    ['CODEX_EXECUTION_ACCESS', '工具权限不可用，消息未发送。请检查本机沙箱。'],
+    ['SESSION_EXECUTION_ACCESS_CONFLICT', '对话权限不一致，请核对原对话或新建。'],
+    ['SESSION_EXECUTION_ACCESS_IMMUTABLE', '已有对话不能切换工具权限，请按所需权限新建对话。'],
+    ['CODEX_IMAGE_INVALID', '无法使用这张图片。请选择 PNG 或 JPEG 图片，并确认文件尺寸和分辨率符合限制。'],
+    ['CODEX_IMAGE_OUTSIDE_WORKSPACE', '图片必须位于当前项目工作区内。'],
+    ['CODEX_IMAGE_PLATFORM_UNAVAILABLE', '当前平台暂不支持安全的图片文件选择。'],
+    ['CODEX_IMAGE_SELECTION_EXPIRED', '图片选择已过期，请重新选择。'],
+    ['CODEX_THREAD_UNAVAILABLE', 'Codex 无法继续此会话，消息未发送。请在原客户端检查会话及模型服务。'],
+    ['GATEWAY', 'Codex 连接需要确认，请在原客户端完成连接后重试。'],
+    ['SESSION_RUNTIME_NOT_RUNNING', '会话执行器未运行，可重新连接后继续。'],
+    ['CODEX_CONTROL', 'Codex 连接已中断，可重新连接后继续。'],
+    ['CLAUDE_RUNTIME_UNAVAILABLE', '无法启动 Claude Code，请检查本机安装。'],
+    ['CLAUDE_EXECUTION_ACCESS_UNAVAILABLE', 'Claude Code 暂未提供工作区写入沙箱，请新建只读或完全访问会话。'],
+    ['CLAUDE_EXECUTION_ACCESS_INVALID', 'Claude Code 会话权限无效，请刷新核对；已有会话不会自动提权。'],
+    ['CLAUDE_FILE_GRANT_MODE_MISMATCH', '此会话使用原生工具权限，不能混用本轮指定文件授权。'],
+    ['CLAUDE_TURN_NOT_OWNED', 'Claude Code 已结束或已失去当前轮次，请刷新会话状态。'],
+    ['CLAUDE_TURN_RECOVERY_REQUIRED', 'Claude Code 上一轮结果待核对，请先重新连接。'],
+    ['CLAUDE_FILE_SELECTION_EXPIRED', '本轮文件选择已过期，请重新选择。'],
+    ['CLAUDE_FILE_OUTSIDE_WORKSPACE', '请选择当前会话目录内的普通文件。'],
+    ['CLAUDE_FILE_SELECTION_INVALID', '一次可选择 1 到 8 个文件。'],
+    ['CLAUDE_FILE_CONTENT_INVALID', '请选择不超过 16 KB 的 UTF-8 文本文件。'],
+    ['CLAUDE_FILE_UNAVAILABLE', '选中的文件无法打开，请检查文件是否存在或被占用。'],
+    ['CLAUDE_FILE_PLATFORM_UNAVAILABLE', '此系统尚不支持 Claude Code 文件授权。'],
+    ['CLAUDE_FILE_TOOLS_UNAVAILABLE', '本轮文件工具未能打开，请重新选择后再试。'],
+    ['CLAUDE_WORKSPACE_WRITE_BUSY', '有其他任务正在修改此工作区。可选择只读文件，或稍后再试。'],
+    ['SESSION_TURN', '当前轮次已变化，请等待会话状态更新。'],
+    ['OUTCOME_UNCERTAIN', '投递结果待核对，请先核对投递状态。'],
+    ['PROJECT_WORKSPACE_MISMATCH', '目录归属已变化，请重新选择项目目录。'],
+  ];
+  return { message: hints.find(([code]) => detail.includes(code))?.[1] || '操作未完成，请重试或查看诊断详情。', detail };
+}

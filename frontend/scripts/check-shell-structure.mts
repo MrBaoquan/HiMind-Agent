@@ -137,4 +137,18 @@ const quickDialogListRule = styles.match(/\.quick-access-dialog-list \{[^}]*\}/)
 assert.ok(quickDialogListRule && /overflow-y: auto/.test(quickDialogListRule[0]), '大量工具必须由面板内部滚动，不能撑破窗口');
 const quickFavoriteRule = styles.match(/\.quick-access-favorite-button, \.quick-access-hide-button \{[^}]*\}/);
 assert.ok(quickFavoriteRule && /width: 36px; height: 36px/.test(quickFavoriteRule[0]), '收藏与隐藏按钮命中区必须至少 36×36');
+
+// 对话优先页默认释放中央阅读宽度，但主导航仍必须能由标题栏入口恢复，
+// 且抽屉打开时背景不可抢走焦点。仅靠 pointer-events:none 隐藏会造成不可逆导航。
+assert.match(shell, /conversationSidebarOpen/, '对话模式必须有独立的主导航抽屉状态');
+assert.match(shell, /useModalFocus\(sidebarDrawer, drawerOpen/, '主导航抽屉必须接管并恢复键盘焦点');
+assert.match(shell, /id="shell-sidebar"[^>]*role=\{conversationMode \? 'dialog'/, '主导航抽屉必须有可访问对话框语义');
+assert.match(shell, /<main[^>]*inert=\{drawerOpen\}/, '主导航抽屉打开时对话正文必须 inert');
+assert.match(stylesheetForConversation(), /conversation-nav-drawer/, '对话模式必须有可见的主导航抽屉样式');
+assert.match(stylesheetForConversation(), /conversation-nav-scrim/, '主导航抽屉必须有遮罩关闭入口');
+
+function stylesheetForConversation(): string {
+  const cssPath = join(here, '..', 'src', 'pages', 'BuiltinAiProjectConversations.css');
+  return readFileSync(cssPath, 'utf8');
+}
 console.log('shell structure checks passed');

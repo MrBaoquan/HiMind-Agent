@@ -1,3 +1,4 @@
+import { execFileSync } from 'node:child_process';
 import { mkdirSync, mkdtempSync, realpathSync, statSync } from 'node:fs';
 import { dirname, isAbsolute, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -27,7 +28,24 @@ export function requireRuntimeRoot() {
   return canonical;
 }
 
-export function createRuntime(kind) {
+function windowsShortDirectory(directory) {
+  // Chromium profile names can exceed MAX_PATH. Ask Windows for the short
+  // alias of the same directory without looking for Python (or a shell) on PATH.
+  const shell = resolve(process.env.SystemRoot, 'System32/WindowsPowerShell/v1.0/powershell.exe');
+  const short = execFileSync(shell, [
+    '-NoProfile', '-NonInteractive', '-Command',
+    "$ErrorActionPreference = 'Stop'; [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false); (New-Object -ComObject Scripting.FileSystemObject).GetFolder($env:HIMIND_TEST_TEMP_PATH).ShortPath",
+  ], {
+    encoding: 'utf8', windowsHide: true, timeout: 10000,
+    env: { ...process.env, HIMIND_TEST_TEMP_PATH: directory },
+  }).trimEnd();
+  if (!isAbsolute(short) || relative(realpathSync.native(directory), realpathSync.native(short))) {
+    throw new Error('The Windows short path must resolve to the same browser temporary directory.');
+  }
+  return short;
+}
+
+export function createRuntime(kind, { shortTemporary = false } = {}) {
   const hostRoot = requireRuntimeRoot();
   // Host roots already include two content hashes. Leave room for the browser's
   // own profile/artifact names on Windows, without moving outside that root.
@@ -36,10 +54,13 @@ export function createRuntime(kind) {
   const cache = resolve(directory, 'v');
   mkdirSync(temporary);
   mkdirSync(cache);
+  const processTemporary = shortTemporary && process.platform === 'win32'
+    ? windowsShortDirectory(temporary)
+    : temporary;
   Object.assign(process.env, {
-    TEMP: temporary,
-    TMP: temporary,
-    TMPDIR: temporary,
+    TEMP: processTemporary,
+    TMP: processTemporary,
+    TMPDIR: processTemporary,
     npm_config_cache: resolve(directory, 'npm-cache'),
     npm_config_update_notifier: 'false',
   });

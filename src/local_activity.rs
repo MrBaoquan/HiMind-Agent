@@ -203,7 +203,13 @@ impl ChildFacts {
 /// Only project explicit context fields; run names are not ownership evidence.
 fn activity_context(context: &Value) -> Value {
     let input = &context["input"];
-    let text = |key: &str| input.get(key).and_then(Value::as_str).unwrap_or_default().trim();
+    let text = |key: &str| {
+        input
+            .get(key)
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .trim()
+    };
     json!({
         "mission_id": text("mission_id"),
         "mission_task_id": if text("mission_id").is_empty() { "" } else { text("task_id") },
@@ -254,8 +260,12 @@ fn ledger_items(limit: usize) -> Result<Vec<Value>, Box<dyn Error>> {
             continue;
         }
         let interaction = ledger.get_interaction(&run.interaction_id)?;
-        let context = activity_context(&interaction.as_ref()
-            .map(|item| item.business_context.clone()).unwrap_or(Value::Null));
+        let context = activity_context(
+            &interaction
+                .as_ref()
+                .map(|item| item.business_context.clone())
+                .unwrap_or(Value::Null),
+        );
         let workflow = interaction
             .as_ref()
             .and_then(|interaction| interaction.business_context.get("workflow"));
@@ -454,12 +464,20 @@ mod tests {
 
     #[test]
     fn ownership_uses_explicit_input_only() {
-        assert_eq!(activity_context(&json!({"workflow":{"id":"com.himind.mission.fake"}}))["mission_id"], "");
-        let fields = activity_context(&json!({"input":{"mission_id":" m1 ", "task_id":"t1", "workspace_root":"F:/project"}}));
+        assert_eq!(
+            activity_context(&json!({"workflow":{"id":"com.himind.mission.fake"}}))["mission_id"],
+            ""
+        );
+        let fields = activity_context(
+            &json!({"input":{"mission_id":" m1 ", "task_id":"t1", "workspace_root":"F:/project"}}),
+        );
         assert_eq!(fields["mission_id"], "m1");
         assert_eq!(fields["mission_task_id"], "t1");
         assert_eq!(fields["workspace_root"], "F:/project");
-        assert_eq!(activity_context(&json!({"input":{"task_id":"unowned"}}))["mission_task_id"], "");
+        assert_eq!(
+            activity_context(&json!({"input":{"task_id":"unowned"}}))["mission_task_id"],
+            ""
+        );
     }
 
     fn child(delegated: bool, terminal: bool) -> ChildFacts {

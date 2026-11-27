@@ -87,7 +87,11 @@ fn issue_id(category: &str, location: &str, title: &str) -> String {
     hasher.update(b"|");
     hasher.update(title.trim().as_bytes());
     let digest = hasher.finalize();
-    let hex: String = digest.iter().take(3).map(|byte| format!("{byte:02x}")).collect();
+    let hex: String = digest
+        .iter()
+        .take(3)
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
     format!("{}-{hex}", category.trim())
 }
 
@@ -95,10 +99,7 @@ fn issue_id(category: &str, location: &str, title: &str) -> String {
 ///
 /// 已存在（同 id）的不重复插入，但会刷新 `last_run_id` 与 `updated_at`——
 /// 再次复现也是一条值得记录的事实。
-pub(crate) fn record_findings(
-    run_id: &str,
-    findings: &[Value],
-) -> Result<Value, Box<dyn Error>> {
+pub(crate) fn record_findings(run_id: &str, findings: &[Value]) -> Result<Value, Box<dyn Error>> {
     let mut items = load()?;
     let mut added = 0u32;
     let mut refreshed = 0u32;
