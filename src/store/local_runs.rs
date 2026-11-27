@@ -632,6 +632,43 @@ impl LocalRunLedger {
     }
 
     pub(crate) fn save_run(&self, run: &LocalRun) -> Result<bool, Box<dyn Error>> {
+        self.save_run_with_channel_recorder(run, false)
+    }
+
+    /// Only the local capability recorder can finish its admitted channel audit.
+    /// Workflow snapshots retain their read-only boundary for every channel row.
+    pub(crate) fn save_capability_run(&self, run: &LocalRun) -> Result<bool, Box<dyn Error>> {
+        if run.source != InteractionSource::Channel {
+            return self.save_run(run);
+        }
+        let interaction = self
+            .get_interaction(&run.interaction_id)?
+            .ok_or("CHANNEL_CAPABILITY_RECORDER_BINDING_MISMATCH")?;
+        interaction.validate().map_err(std::io::Error::other)?;
+        if interaction.source != InteractionSource::Channel
+            || interaction.runtime_hint != "himind.agent"
+            || run.runtime_provider != "himind.agent"
+            || run.run_id != format!("run_{}", interaction.correlation_id)
+            || run.transport != interaction.transport
+            || run.workspace_ref != interaction.workspace_ref
+            || run.created_at != interaction.created_at
+            || run.parent_kind != crate::agent_core_contracts::LocalRunParentKind::Unspecified
+            || !run.parent_run_id.is_empty()
+            || run.execution_plan.is_some()
+            || run.steps.len() != 1
+            || run.steps[0].step_id != "capability"
+            || run.steps[0].runtime_provider != "himind.agent"
+        {
+            return Err("CHANNEL_CAPABILITY_RECORDER_BINDING_MISMATCH".into());
+        }
+        self.save_run_with_channel_recorder(run, true)
+    }
+
+    fn save_run_with_channel_recorder(
+        &self,
+        run: &LocalRun,
+        channel_recorder: bool,
+    ) -> Result<bool, Box<dyn Error>> {
         run.validate().map_err(std::io::Error::other)?;
         let payload = serde_json::to_string(run)?;
         let mut connection = self.connection()?;
@@ -654,14 +691,40 @@ impl LocalRunLedger {
                 transaction.commit()?;
                 return Ok(false);
             }
-            // This build can read shared channel metadata, but does not own its
-            // lifecycle. Recheck the stored source in the write transaction so
-            // a stale Workflow snapshot cannot overwrite a channel-owned row.
+            // Recheck the original owner under the write transaction. Generic
+            // Workflow recovery cannot write channel rows; the local capability
+            // recorder may only settle its unchanged, originally running audit.
             let existing_run: LocalRun = serde_json::from_str(&existing_payload)?;
             if existing_run.source == InteractionSource::Channel
                 || run.source == InteractionSource::Channel
             {
-                return Err("channel-owned local run is read-only in this runtime".into());
+                if !channel_recorder
+                    || existing_run.source != InteractionSource::Channel
+                    || run.source != InteractionSource::Channel
+                    || existing_run.status != LocalRunStatus::Running
+                    || existing_run.current_step_id != "capability"
+                    || existing_run.steps.len() != 1
+                    || existing_run.steps[0].status != LocalStepStatus::Running
+                    || !run.status.is_terminal()
+                {
+                    return Err("channel-owned local run is read-only in this runtime".into());
+                }
+                let mut expected = existing_run.clone();
+                expected.status = run.status.clone();
+                expected.current_step_id.clear();
+                expected.updated_at = run.updated_at.clone();
+                expected.error = run.error.clone();
+                expected.steps[0].status = match run.status {
+                    LocalRunStatus::Succeeded => LocalStepStatus::Succeeded,
+                    LocalRunStatus::Failed => LocalStepStatus::Failed,
+                    LocalRunStatus::Canceled => LocalStepStatus::Canceled,
+                    _ => unreachable!("terminal status checked above"),
+                };
+                expected.steps[0].finished_at = run.updated_at.clone();
+                expected.steps[0].error = run.error.clone();
+                if expected != *run {
+                    return Err("CHANNEL_CAPABILITY_RECORDER_BINDING_MISMATCH".into());
+                }
             }
             let existing_status: LocalRunStatus =
                 serde_json::from_value(Value::String(existing_status))?;
@@ -716,6 +779,13 @@ impl LocalRunLedger {
                 ],
             )?;
         } else {
+            if channel_recorder
+                && (run.status != LocalRunStatus::Running
+                    || run.current_step_id != "capability"
+                    || run.steps[0].status != LocalStepStatus::Running)
+            {
+                return Err("CHANNEL_CAPABILITY_RECORDER_BINDING_MISMATCH".into());
+            }
             transaction.execute(
                 "INSERT INTO local_runs(
                     run_id,
@@ -2389,11 +2459,13 @@ mod tests {
     #[test]
     fn channel_source_shared_metadata_remains_readable_without_workflow_ownership() {
         let ledger = ledger();
-        let mut envelope = interaction();
-        envelope.source = InteractionSource::Channel;
+        let envelope = crate::agent_core_contracts::channel_test_projection().interaction;
         ledger.record_interaction(&envelope).unwrap();
         let mut channel = run(LocalRunStatus::Running);
+        channel.interaction_id = envelope.interaction_id.clone();
         channel.source = InteractionSource::Channel;
+        channel.schema_version =
+            crate::agent_core_contracts::CHANNEL_LOCAL_RUN_SCHEMA_VERSION.into();
         ledger.save_run(&channel).unwrap();
         let before = channel_source_snapshot(&ledger, &channel.run_id);
         assert_eq!(
@@ -2421,6 +2493,8 @@ mod tests {
         let ledger = ledger();
         let mut channel = run(LocalRunStatus::Running);
         channel.source = InteractionSource::Channel;
+        channel.schema_version =
+            crate::agent_core_contracts::CHANNEL_LOCAL_RUN_SCHEMA_VERSION.into();
         channel.updated_at = "0".into();
         ledger.save_run(&channel).unwrap();
         seed_channel_source_lease(&ledger, &channel.run_id);
@@ -2452,6 +2526,8 @@ mod tests {
             let ledger = ledger();
             let mut channel = run(LocalRunStatus::Running);
             channel.source = InteractionSource::Channel;
+            channel.schema_version =
+                crate::agent_core_contracts::CHANNEL_LOCAL_RUN_SCHEMA_VERSION.into();
             channel.updated_at = "0".into();
             ledger.save_run(&channel).unwrap();
             seed_channel_source_lease(&ledger, &channel.run_id);
@@ -2475,6 +2551,8 @@ mod tests {
             let ledger = ledger();
             let mut channel = run(status.clone());
             channel.source = InteractionSource::Channel;
+            channel.schema_version =
+                crate::agent_core_contracts::CHANNEL_LOCAL_RUN_SCHEMA_VERSION.into();
             channel.updated_at = "0".into();
             ledger.save_run(&channel).unwrap();
             seed_channel_source_lease(&ledger, &channel.run_id);
@@ -2496,6 +2574,8 @@ mod tests {
         let ledger = ledger();
         let mut channel = run(LocalRunStatus::Running);
         channel.source = InteractionSource::Channel;
+        channel.schema_version =
+            crate::agent_core_contracts::CHANNEL_LOCAL_RUN_SCHEMA_VERSION.into();
         ledger.save_run(&channel).unwrap();
         let before = channel_source_snapshot(&ledger, &channel.run_id);
         let mut changed = channel.clone();
@@ -2506,6 +2586,7 @@ mod tests {
             .to_string()
             .contains("channel"));
         changed.source = InteractionSource::Workflow;
+        changed.schema_version = crate::agent_core_contracts::LOCAL_RUN_SCHEMA_VERSION.into();
         assert!(ledger
             .save_run(&changed)
             .unwrap_err()
@@ -2571,6 +2652,10 @@ mod tests {
             let mut other = run(LocalRunStatus::Queued);
             other.run_id = format!("shared-run-{index}");
             other.source = source;
+            if other.source == InteractionSource::Channel {
+                other.schema_version =
+                    crate::agent_core_contracts::CHANNEL_LOCAL_RUN_SCHEMA_VERSION.into();
+            }
             other.updated_at = (index + 1).to_string();
             ledger.save_run(&other).unwrap();
         }

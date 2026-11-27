@@ -418,9 +418,27 @@ fn schema_eight_additive_upgrade_preserves_legacy_events_and_never_backfills_ide
     let fixture = Fixture::new();
     fs::create_dir_all(fixture.0.path().parent().unwrap()).unwrap();
     let connection = Connection::open(fixture.0.path()).unwrap();
-    initialize_schema(&connection).unwrap();
+    // Seed the actual pre-executor schema, including its original v8 marker.
     connection
-        .execute_batch("DROP TABLE managed_session_executors;")
+        .execute_batch(
+            "PRAGMA foreign_keys=ON;
+         CREATE TABLE local_schema_migrations(version INTEGER PRIMARY KEY);
+         INSERT INTO local_schema_migrations VALUES(8);
+         CREATE TABLE managed_sessions(
+            session_id TEXT PRIMARY KEY,runtime_provider TEXT NOT NULL,
+            provider_session_id TEXT NOT NULL,history_session_id TEXT UNIQUE,
+            workspace_ref TEXT NOT NULL DEFAULT '',project_id TEXT NOT NULL DEFAULT '',
+            created_at TEXT NOT NULL,updated_at TEXT NOT NULL,
+            UNIQUE(runtime_provider,provider_session_id));
+         CREATE TABLE managed_session_execution_access(
+            session_id TEXT PRIMARY KEY REFERENCES managed_sessions(session_id) ON DELETE CASCADE,
+            execution_access TEXT NOT NULL);
+         CREATE TABLE managed_session_events(
+            session_id TEXT NOT NULL REFERENCES managed_sessions(session_id) ON DELETE CASCADE,
+            sequence INTEGER NOT NULL,provider_event_id TEXT NOT NULL,
+            observed_at TEXT NOT NULL,payload_json TEXT NOT NULL,
+            PRIMARY KEY(session_id,sequence),UNIQUE(session_id,provider_event_id));",
+        )
         .unwrap();
     let legacy = reference("schema-eight");
     connection.execute("INSERT INTO managed_sessions VALUES(?1,?2,?3,NULL,?4,'','created-original','updated-original')",params![legacy.session_id,legacy.runtime_provider,legacy.provider_session_id,legacy.workspace_ref]).unwrap();
@@ -469,15 +487,23 @@ fn schema_eight_additive_upgrade_preserves_legacy_events_and_never_backfills_ide
             "updated-original"
         );
     }
+    let versions: Vec<i64> = connection
+        .prepare("SELECT version FROM local_schema_migrations ORDER BY version")
+        .unwrap()
+        .query_map([], |row| row.get(0))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    assert_eq!(versions, vec![8, SCHEMA_VERSION]);
     assert_eq!(
         connection
             .query_row(
-                "SELECT MAX(version) FROM local_schema_migrations",
+                "SELECT COUNT(*) FROM managed_session_executors",
                 [],
                 |row| row.get::<_, i64>(0)
             )
             .unwrap(),
-        8
+        0
     );
 }
 

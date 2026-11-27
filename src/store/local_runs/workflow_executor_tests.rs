@@ -412,23 +412,64 @@ fn existing_schema_eight_gets_additive_empty_table_without_rewriting_runs() {
     fs::create_dir_all(&root).unwrap();
     let path = root.join("ledger.sqlite3");
     let connection = Connection::open(&path).unwrap();
-    connection.execute_batch("CREATE TABLE local_schema_migrations(version INTEGER PRIMARY KEY); INSERT INTO local_schema_migrations VALUES(8);").unwrap();
+    connection
+        .execute_batch(
+            "CREATE TABLE local_schema_migrations(version INTEGER PRIMARY KEY);
+         INSERT INTO local_schema_migrations VALUES(8);
+         CREATE TABLE local_runs(
+            run_id TEXT PRIMARY KEY,interaction_id TEXT NOT NULL,
+            parent_run_id TEXT NOT NULL DEFAULT '',status TEXT NOT NULL,
+            runtime_provider TEXT NOT NULL DEFAULT '',workspace_ref TEXT NOT NULL DEFAULT '',
+            current_step_id TEXT NOT NULL DEFAULT '',payload_json TEXT NOT NULL,
+            created_at TEXT NOT NULL,updated_at TEXT NOT NULL);",
+        )
+        .unwrap();
+    let original: LocalRun = serde_json::from_value(json!({
+        "schema_version":crate::agent_core_contracts::LOCAL_RUN_SCHEMA_VERSION,
+        "run_id":"legacy", "interaction_id":"legacy-interaction",
+        "source":"workflow", "transport":"local", "status":"succeeded",
+        "runtime_provider":"personal.codex", "steps":[{
+            "step_id":"STEP", "title":"Original completed work", "status":"succeeded",
+            "runtime_provider":"personal.codex", "attempt":1}],
+        "created_at":"created-original", "updated_at":"updated-original"
+    }))
+    .unwrap();
+    original.validate().unwrap();
+    let payload = serde_json::to_string(&original).unwrap();
+    connection.execute(
+        "INSERT INTO local_runs VALUES('legacy','legacy-interaction','','succeeded','personal.codex','','',?1,'created-original','updated-original')",
+        params![payload]
+    ).unwrap();
     drop(connection);
-    let ledger = LocalRunLedger::new(&path);
-    assert!(ledger
-        .workflow_executor_binding("legacy", "STEP")
-        .unwrap()
-        .is_none());
-    assert_eq!(
-        ledger
-            .connection()
+    for _ in 0..2 {
+        let ledger = LocalRunLedger::new(&path);
+        assert!(ledger
+            .workflow_executor_binding("legacy", "STEP")
             .unwrap()
-            .query_row("SELECT COUNT(*) FROM local_schema_migrations", [], |r| r
-                .get::<_, i64>(0))
-            .unwrap(),
-        1
-    );
-    drop(ledger);
+            .is_none());
+        assert_eq!(ledger.get_run("legacy").unwrap(), Some(original.clone()));
+        let connection = ledger.connection().unwrap();
+        assert_eq!(connection.query_row(
+            "SELECT payload_json,created_at,updated_at FROM local_runs WHERE run_id='legacy'",
+            [], |row| Ok((row.get::<_,String>(0)?,row.get::<_,String>(1)?,row.get::<_,String>(2)?))
+        ).unwrap(), (payload.clone(), "created-original".into(), "updated-original".into()));
+        assert_eq!(
+            connection
+                .query_row("SELECT COUNT(*) FROM workflow_step_executors", [], |row| {
+                    row.get::<_, i64>(0)
+                })
+                .unwrap(),
+            0
+        );
+        let versions: Vec<i64> = connection
+            .prepare("SELECT version FROM local_schema_migrations ORDER BY version")
+            .unwrap()
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(versions, vec![8, SCHEMA_VERSION]);
+    }
     fs::remove_dir_all(root).unwrap();
 }
 

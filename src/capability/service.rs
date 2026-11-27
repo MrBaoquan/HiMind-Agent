@@ -9240,6 +9240,7 @@ fn apply_registry_metadata(descriptor: &mut CapabilityDescriptor, handler: &Capa
                 handler,
                 CapabilityHandler::SoftwareDistributionPublish
                     | CapabilityHandler::ExtensionReviewDecide
+                    | CapabilityHandler::MissionAttemptHistory
                     // 从市场装能力会写入本机磁盘，属于"改变我这台机器"的操作，
                     // 必须有人确认，不能由模型单方面批准。
                     | CapabilityHandler::MarketInstall

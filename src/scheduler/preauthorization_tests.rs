@@ -110,6 +110,16 @@ fn assert_invalid_authorization_can_only_pause(current: &Schedule, now: u64) {
     );
 }
 
+// A retired plan cannot be reenabled through the public schedule API. This
+// test-only restore keeps the later legacy expiry/claim/replay assertions live.
+fn restore_legacy_fixture_after_public_refusal(current: &Schedule, now: u64) {
+    let before = fs::read(crate::scheduler::store_path()).unwrap();
+    let input = crate::scheduler::schedule_json(current);
+    assert!(crate::scheduler::set(&input, now as i64).is_err());
+    assert_eq!(fs::read(crate::scheduler::store_path()).unwrap(), before);
+    crate::scheduler::set_historical_fixture(&input, now as i64).unwrap();
+}
+
 /// Historical fixture setup only. The public request handler will reject v1.
 fn request_legacy_fixture(input: &Value, now: u64) -> Result<Value> {
     request_contract(serde_json::from_value(input.clone())?, LEGACY_POLICY, now)
@@ -448,12 +458,27 @@ fn preapproval_worker() {
         store.proposed_plan(template_id).unwrap(),
         Some(plan.clone())
     );
-    store
+    let unconfirmed = store.get(template_id).unwrap();
+    assert!(store
         .confirm_plan(
             template_id,
             &proposed.plan_sha256,
             &["fix".into()],
             &["src".into()],
+            &[],
+            &[],
+            "fixture-person"
+        )
+        .unwrap_err()
+        .to_string()
+        .contains("reviewed relative write paths"));
+    assert_eq!(store.get(template_id).unwrap(), unconfirmed);
+    store
+        .confirm_plan(
+            template_id,
+            &proposed.plan_sha256,
+            &["fix".into()],
+            &["src/file.txt".into()],
             &[],
             &[],
             "fixture-person",
@@ -503,10 +528,10 @@ fn preapproval_worker() {
             [&pending.reference.id],
         )
         .unwrap();
-    crate::scheduler::set(&crate::scheduler::schedule_json(&enabled), now as i64).unwrap();
+    restore_legacy_fixture_after_public_refusal(&enabled, now);
     assert_invalid_authorization_can_only_pause(&enabled, pending.policy.expires_at);
     assert!(active(&pending.reference, pending.policy.expires_at).is_err());
-    crate::scheduler::set(&crate::scheduler::schedule_json(&enabled), now as i64).unwrap();
+    restore_legacy_fixture_after_public_refusal(&enabled, now);
     assert!(active(&pending.reference, now).is_ok());
     let source_key = workspace
         .canonicalize()
@@ -752,13 +777,15 @@ fn preapproval_worker() {
             },
         )
         .unwrap();
+    crate::mission::draft_workspace::prepare(other_template_id, 0, "prepare-other-template")
+        .unwrap();
     let other_proposed = store.propose_plan(other_template_id, &plan).unwrap();
     store
         .confirm_plan(
             other_template_id,
             &other_proposed.plan_sha256,
             &["fix".into()],
-            &["src".into()],
+            &["src/file.txt".into()],
             &[],
             &[],
             "fixture-person",
@@ -883,7 +910,7 @@ fn preapproval_worker() {
     assert!(methods.iter().any(|method| method == "model/list"));
     assert_eq!(
         planning_error.to_string(),
-        "command preflight failed (exit=61)",
+        "规划执行未完成业务交付，已持久 hold；未自动重发: command preflight failed (exit=61)",
         "planning stopped at an unexpected boundary, fixture methods={methods:?}"
     );
     assert_eq!(
@@ -895,11 +922,51 @@ fn preapproval_worker() {
             "initialize",
             "initialized",
             "model/list",
+            "bundled-model-catalog",
             "exec-help-rejected-by-fixture",
         ]
         .contains(&method.as_str())
     }));
     let expected = store.get(mission_id).unwrap();
+    let planning_request = format!("plan-scheduled-{}", expected.plan_revision);
+    let held = store
+        .plan_generation_request(mission_id, &planning_request)
+        .unwrap()
+        .unwrap();
+    assert_eq!(held.state, "unknown");
+    assert_eq!(held.attempts.len(), 1);
+    assert_eq!(held.attempts[0].state, "unknown");
+    assert_eq!(
+        held.attempts[0].validation_error,
+        "command preflight failed (exit=61)"
+    );
+    assert!(held.attempts[0].reply.is_none());
+    assert_eq!(
+        binding(&bound.occurrence_id).unwrap().unwrap().phase,
+        "planning"
+    );
+    let held_bytes = serde_json::to_vec(&held).unwrap();
+    let recovery_error =
+        crate::scheduler::mission_runner::run_one(&gateway, &bound.occurrence_id).unwrap_err();
+    assert_eq!(
+        recovery_error.to_string(),
+        "规划 unknown 待对账或人工修订；新旧 request_id 均不重发"
+    );
+    assert_eq!(native_catalog.methods(), methods);
+    assert_eq!(
+        serde_json::to_vec(
+            &store
+                .plan_generation_request(mission_id, &planning_request)
+                .unwrap()
+                .unwrap()
+        )
+        .unwrap(),
+        held_bytes
+    );
+    assert_eq!(
+        serde_json::to_vec(&store.get(mission_id).unwrap()).unwrap(),
+        serde_json::to_vec(&expected).unwrap()
+    );
     bound.phase = "planning".into();
     bound.planning_started_at = Some(now);
     save_binding(&bound).unwrap();

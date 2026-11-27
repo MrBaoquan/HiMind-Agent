@@ -118,7 +118,7 @@ impl AgentCoreRunRecorder {
             updated_at: now,
         };
         self.ledger.record_interaction(&interaction)?;
-        self.ledger.save_run(&run)?;
+        self.ledger.save_capability_run(&run)?;
         self.ledger.append_event(&RuntimeEvent {
             schema_version: RUNTIME_EVENT_SCHEMA_VERSION.to_string(),
             event_id: format!("event_{}_started", context.request_id),
@@ -147,7 +147,7 @@ impl AgentCoreRunRecorder {
             step.status = LocalStepStatus::Succeeded;
             step.finished_at = now.clone();
         }
-        self.ledger.save_run(&run)?;
+        self.ledger.save_capability_run(&run)?;
         self.ledger.append_event(&RuntimeEvent {
             schema_version: RUNTIME_EVENT_SCHEMA_VERSION.to_string(),
             event_id: format!("event_{}_completed", run.run_id),
@@ -179,7 +179,7 @@ impl AgentCoreRunRecorder {
             step.finished_at = now.clone();
             step.error = error.to_string();
         }
-        self.ledger.save_run(&run)?;
+        self.ledger.save_capability_run(&run)?;
         self.ledger.append_event(&RuntimeEvent {
             schema_version: RUNTIME_EVENT_SCHEMA_VERSION.to_string(),
             event_id: format!("event_{}_failed", run.run_id),
@@ -215,7 +215,7 @@ impl AgentCoreRunRecorder {
             step.finished_at = now.clone();
             step.error = reason.to_string();
         }
-        self.ledger.save_run(&run)?;
+        self.ledger.save_capability_run(&run)?;
         self.ledger.append_event(&RuntimeEvent {
             schema_version: RUNTIME_EVENT_SCHEMA_VERSION.to_string(),
             event_id: format!("event_{}_canceled", run.run_id),
@@ -459,10 +459,7 @@ mod tests {
         assert_eq!(interaction.device_id, "dev-test");
     }
 
-    #[test]
-    fn channel_admission_writes_v2_local_audit_without_dashboard_projection() {
-        let ledger = ledger("channel-local-audit");
-        let recorder = AgentCoreRunRecorder::with_ledger(ledger.clone());
+    fn admitted_channel_context() -> InvocationContext {
         let mut context = InvocationContext::new(InvocationSource::Channel, "personal-owner");
         context.request_id = format!("im:{}", "a".repeat(64));
         context.channel_origin = Some(ChannelOriginReference {
@@ -477,6 +474,14 @@ mod tests {
             realm: crate::channels::contracts::ChannelRealm::Personal,
         });
         context.managed_session_id = "managed:personal".into();
+        context
+    }
+
+    #[test]
+    fn channel_admission_writes_v2_local_audit_without_dashboard_projection() {
+        let ledger = ledger("channel-local-audit");
+        let recorder = AgentCoreRunRecorder::with_ledger(ledger.clone());
+        let context = admitted_channel_context();
 
         let run = recorder
             .begin("agent-1", &context, "workspace.session.managed.send")
@@ -502,6 +507,81 @@ mod tests {
             .unwrap();
         assert_eq!(completed.status, LocalRunStatus::Succeeded);
         assert_eq!(ledger.pending_projections(10).unwrap().len(), 0);
+    }
+
+    #[test]
+    fn channel_capability_recorder_settles_failure_and_cancel_without_workflow_authority() {
+        for canceled in [false, true] {
+            let ledger = ledger("channel-recorder-terminal");
+            let recorder = AgentCoreRunRecorder::with_ledger(ledger.clone());
+            let context = admitted_channel_context();
+            let run = recorder
+                .begin("agent-1", &context, "workspace.session.managed.send")
+                .unwrap();
+            let mut generic = run.clone();
+            generic.status = LocalRunStatus::Canceled;
+            assert!(ledger
+                .save_run(&generic)
+                .unwrap_err()
+                .to_string()
+                .contains("channel"));
+            assert_eq!(ledger.get_run(&run.run_id).unwrap().unwrap(), run);
+            let settled = if canceled {
+                recorder.cancel(run, "operator stop").unwrap()
+            } else {
+                recorder.fail(run, "native admission rejected").unwrap()
+            };
+            assert_eq!(
+                settled.status,
+                if canceled {
+                    LocalRunStatus::Canceled
+                } else {
+                    LocalRunStatus::Failed
+                }
+            );
+            assert_eq!(ledger.get_run(&settled.run_id).unwrap().unwrap(), settled);
+            assert_eq!(ledger.list_events(&settled.run_id).unwrap().len(), 2);
+            assert!(ledger.pending_projections(10).unwrap().is_empty());
+        }
+    }
+
+    #[test]
+    fn channel_capability_recorder_rejects_binding_drift_and_terminal_reopen() {
+        let ledger = ledger("channel-recorder-binding");
+        let recorder = AgentCoreRunRecorder::with_ledger(ledger.clone());
+        let run = recorder
+            .begin(
+                "agent-1",
+                &admitted_channel_context(),
+                "workspace.session.managed.send",
+            )
+            .unwrap();
+        for drift in 0..6 {
+            let mut changed = run.clone();
+            changed.status = LocalRunStatus::Canceled;
+            changed.current_step_id.clear();
+            changed.error = "canceled".into();
+            changed.steps[0].status = LocalStepStatus::Canceled;
+            changed.steps[0].finished_at = changed.updated_at.clone();
+            changed.steps[0].error = changed.error.clone();
+            match drift {
+                0 => changed.workspace_ref = "another-workspace".into(),
+                1 => changed.run_id = "run_another-admission".into(),
+                2 => changed.runtime_provider = "personal.codex".into(),
+                3 => changed.steps[0].capability_id = "another.capability".into(),
+                4 => changed.created_at = "other-time".into(),
+                _ => changed.completion_mode = "partial".into(),
+            }
+            assert!(ledger.save_capability_run(&changed).is_err());
+            assert_eq!(ledger.get_run(&run.run_id).unwrap().unwrap(), run);
+        }
+        let completed = recorder
+            .complete(run.clone(), &serde_json::json!({"accepted":true}))
+            .unwrap();
+        assert!(!ledger.save_capability_run(&completed).unwrap());
+        assert!(ledger.save_capability_run(&run).is_err());
+        assert_eq!(ledger.get_run(&run.run_id).unwrap().unwrap(), completed);
+        assert!(ledger.pending_projections(10).unwrap().is_empty());
     }
 
     #[test]
