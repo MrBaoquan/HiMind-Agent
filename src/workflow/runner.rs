@@ -314,62 +314,6 @@ impl PrivateMissionAttempt<'_, '_> {
         self.readback.as_ref()
     }
 
-    /// A recovery capability can borrow only this observer's exact live owner.
-    /// This check never exposes the owner or turns observation into sending.
-    pub(crate) fn require_recovery_owner(
-        &self,
-        ledger: &LocalRunLedger,
-        owner: &str,
-    ) -> Result<(), Box<dyn Error>> {
-        self.require_recovery_identity(ledger, owner)?;
-        require_private_observation_run(
-            self.owner.lease,
-            self.package,
-            self.step,
-            self.owner.attempt,
-            self.run
-                .execution_plan
-                .as_ref()
-                .ok_or("WORKFLOW_PRIVATE_RECOVERY_PLAN_MISSING")?,
-            &self.run.workspace_ref,
-        )?;
-        Ok(())
-    }
-
-    /// Safe inside a LocalRun transaction: only borrowed identity, no SQL.
-    /// The caller must check current lease/run/stop using that same transaction.
-    pub(crate) fn require_recovery_identity(
-        &self,
-        ledger: &LocalRunLedger,
-        owner: &str,
-    ) -> Result<(), Box<dyn Error>> {
-        if self.readback.is_none()
-            || ledger.path() != self.ledger.path()
-            || ledger.path() != self.owner.lease.ledger.path()
-            || owner != self.owner.lease.owner
-        {
-            return Err("WORKFLOW_PRIVATE_RECOVERY_OWNER_MISMATCH".into());
-        }
-        Ok(())
-    }
-
-    /// Keep the observer's lease owner private while borrowing its exact
-    /// recovery authority. The store grant can finish this attempt but cannot
-    /// obtain a replacement native send permit.
-    pub(crate) fn recovery_authority<'a>(
-        &'a self,
-        verify_mission_claim: impl Fn(&MissionProposalBinding) -> Result<(), Box<dyn Error>> + 'a,
-    ) -> Result<
-        crate::store::local_runs::mission_proposals::MissionProposalRecoveryAuthority<'a>,
-        Box<dyn Error>,
-    > {
-        self.ledger.authorize_mission_proposal_recovery(
-            self,
-            &self.owner.lease.owner,
-            verify_mission_claim,
-        )
-    }
-
     pub(crate) fn require_first(&self) -> Result<(), Box<dyn Error>> {
         if self.readback.is_some() {
             return Err("WORKFLOW_PRIVATE_ATTEMPT_READBACK_ONLY".into());

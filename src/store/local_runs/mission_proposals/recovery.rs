@@ -6,11 +6,10 @@ use application::{append_record, application_commitment, read_record, validate_j
 const FENCE: &str = "MISSION_SPARSE_RECOVERY_ACTIVE_ATTEMPT_REQUIRED";
 const EVIDENCE: &str = "MISSION_SPARSE_RECOVERY_EVIDENCE_CONFLICT";
 
-/// Only an exact borrowed Runner observer can construct this authority. The
-/// closure keeps that borrow alive, so this grant cannot escape its fresh lease.
-/// There is deliberately no send permit, Clone, Deserialize or raw-owner getter.
+/// Retained authority for exercising the original reservation and its recovery
+/// transactions in storage tests.
 #[must_use]
-pub(crate) struct MissionProposalRecoveryAuthority<'a> {
+struct MissionProposalRecoveryAuthority<'a> {
     ledger: &'a LocalRunLedger,
     binding: MissionProposalBinding,
     receipt: MissionProposalObservation,
@@ -35,49 +34,6 @@ pub(crate) struct MissionProposalRecoveryAuthority<'a> {
 pub(crate) struct RecoverySparseApplyPermit<'a> {
     authority: MissionProposalRecoveryAuthority<'a>,
     recipe_sha256: String,
-}
-
-impl LocalRunLedger {
-    pub(crate) fn authorize_mission_proposal_recovery<'a>(
-        &'a self,
-        context: &'a crate::workflow::PrivateMissionAttempt<'_, '_>,
-        current_owner: &str,
-        verify_mission_claim: impl Fn(&MissionProposalBinding) -> Result<(), Box<dyn Error>> + 'a,
-    ) -> Result<MissionProposalRecoveryAuthority<'a>, Box<dyn Error>> {
-        // This full Runner check is outside a write transaction. The bounded
-        // operations below recheck the same facts atomically using their tx.
-        context.require_recovery_owner(self, current_owner)?;
-        let saved = context.readback().ok_or(EVIDENCE)?;
-        let binding = saved.binding.clone();
-        let (run_id, step_id, attempt) = context.identity();
-        if binding.run_id != run_id
-            || binding.step_id != step_id
-            || binding.attempt != attempt
-            || binding.mission_id != context.mission_task().0
-            || binding.workspace_ref != context.run().workspace_ref
-            || binding.provider != context.run().runtime_provider
-            || binding.model != context.model()?
-        {
-            return Err(EVIDENCE.into());
-        }
-        let observer_owner = current_owner.to_owned();
-        let identity = move || context.require_recovery_identity(self, &observer_owner);
-        let authority = MissionProposalRecoveryAuthority {
-            ledger: self,
-            binding,
-            receipt: saved.observation.clone(),
-            current_owner: current_owner.into(),
-            workflow_plan: context.run().execution_plan.clone().ok_or(EVIDENCE)?,
-            observer_identity: Box::new(identity),
-            verify_mission_claim: Box::new(verify_mission_claim),
-            verify_usage_budget: None,
-        };
-        let mut db = self.connection()?;
-        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        authority.require_in(&tx)?;
-        tx.commit()?;
-        Ok(authority)
-    }
 }
 
 impl<'a> MissionProposalRecoveryAuthority<'a> {

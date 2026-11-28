@@ -23,7 +23,7 @@ pub(crate) use application::{FrozenSparseApplyPermit, SparseApplicationState};
 pub(crate) use readonly_review::ReadonlyReviewReadback;
 #[cfg(test)]
 pub(crate) use recovery::test_recovery_sparse_permit;
-pub(crate) use recovery::{MissionProposalRecoveryAuthority, RecoverySparseApplyPermit};
+pub(crate) use recovery::RecoverySparseApplyPermit;
 
 const MAX_REPLACEMENT: usize = 8 * 1024;
 const MAX_ID: usize = 256;
