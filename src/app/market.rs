@@ -28,14 +28,17 @@ use crate::app::operation_plan::{OperationPlan, PlanDependency};
 use crate::app::plugin_manager::PluginDependencyAction;
 use crate::capability::types::InvocationSource;
 use crate::{Options, VERSION};
+mod asset_packs;
 
 pub(crate) const KIND_SKILL: &str = "skill";
 pub(crate) const KIND_PLUGIN: &str = "plugin";
 pub(crate) const KIND_WORKFLOW: &str = "workflow";
 pub(crate) const KIND_INSTRUCTION_PACK: &str = "instruction_pack";
 pub(crate) const KIND_EXPERT: &str = "expert";
+pub(crate) const KIND_ASSET_PACK: &str = "asset_pack";
 
-const ALL_KINDS: [&str; 5] = [
+const ALL_KINDS: [&str; 6] = [
+    KIND_ASSET_PACK,
     KIND_SKILL,
     KIND_PLUGIN,
     KIND_WORKFLOW,
@@ -72,6 +75,8 @@ pub(crate) struct MarketItem {
     pub(crate) update_available: bool,
     /// 开发直挂的草稿，不是"我拥有的能力"。
     pub(crate) development: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) publication_status: Option<String>,
 }
 
 /// 一条"缺了所以跑不起来"的依赖，用来从市场反查能补上它的条目。
@@ -133,7 +138,7 @@ fn normalized_kind(input: &Value) -> Result<Option<String>, Box<dyn Error>> {
     }
     if !ALL_KINDS.contains(&kind.as_str()) {
         return Err(format!(
-            "能力类型必须是 skill、plugin、workflow、instruction_pack 或 expert，收到: {kind}"
+            "能力类型必须是 asset_pack、skill、plugin、workflow、instruction_pack 或 expert，收到: {kind}"
         )
         .into());
     }
@@ -265,6 +270,7 @@ impl Catalog {
                 installed_version: String::new(),
                 update_available: false,
                 development: false,
+                publication_status: None,
             });
         }
         for item in &self.plugins {
@@ -289,6 +295,7 @@ impl Catalog {
                 installed_version: String::new(),
                 update_available: false,
                 development: false,
+                publication_status: None,
             });
         }
         for item in &self.workflows {
@@ -313,6 +320,7 @@ impl Catalog {
                 installed_version: String::new(),
                 update_available: false,
                 development: false,
+                publication_status: None,
             });
         }
         for item in &self.instruction_packs {
@@ -337,6 +345,7 @@ impl Catalog {
                 installed_version: String::new(),
                 update_available: false,
                 development: false,
+                publication_status: None,
             });
         }
         for item in &self.experts {
@@ -361,6 +370,7 @@ impl Catalog {
                 installed_version: String::new(),
                 update_available: false,
                 development: false,
+                publication_status: None,
             });
         }
         items
@@ -563,6 +573,9 @@ impl InstalledIndex {
 
     fn annotate(&self, items: &mut [MarketItem]) {
         for item in items.iter_mut() {
+            if item.kind == KIND_ASSET_PACK {
+                continue;
+            }
             let installed_version = self.version_of(&item.kind, &item.id);
             item.installed_version = installed_version.clone();
             item.installed = !installed_version.is_empty();
@@ -604,8 +617,17 @@ pub(crate) fn search(
         .clamp(1, MAX_LIMIT);
     let cursor = number_field(input, "cursor").unwrap_or(0);
 
-    let catalog = load_catalog(options, agent_id);
+    let mut catalog = if kind.as_deref() == Some(KIND_ASSET_PACK) {
+        Catalog::default()
+    } else {
+        load_catalog(options, agent_id)
+    };
     let mut items = catalog.market_items();
+    if kind.as_deref().is_none_or(|value| value == KIND_ASSET_PACK) {
+        let (assets, warnings) = asset_packs::items(input)?;
+        items.extend(assets);
+        catalog.errors.extend(warnings);
+    }
     if let Some(kind) = kind.as_deref() {
         items.retain(|item| item.kind == kind);
     }
@@ -624,7 +646,9 @@ pub(crate) fn search(
     let start = cursor.min(total);
     let end = start.saturating_add(limit).min(total);
     let mut page = items[start..end].to_vec();
-    InstalledIndex::load().annotate(&mut page);
+    if page.iter().any(|item| item.kind != KIND_ASSET_PACK) {
+        InstalledIndex::load().annotate(&mut page);
+    }
 
     Ok(json!({
         "items": page,
@@ -793,12 +817,22 @@ pub(crate) fn installed(input: &Value) -> Result<Value, Box<dyn Error>> {
         experts = crate::expert::list()?.into_iter().filter(|item| !item.builtin).map(|item| json!({"id":item.id,"name":item.name,"description":item.description,"version":item.version,"categories":item.categories,"supported_clients":item.supported_clients,"source":"marketplace"})).collect();
     }
 
+    let assets = if want(KIND_ASSET_PACK) {
+        crate::asset_pack::invoke(
+            "list",
+            &json!({"installed_only":true,"workspace_root":text(input,"workspace_root")}),
+        )?
+    } else {
+        json!({"items":[],"warnings":[]})
+    };
+    issues.extend(assets["warnings"].as_array().into_iter().flatten().cloned());
     Ok(json!({
         "skills": skills,
         "plugins": plugins,
         "workflows": workflows,
         "instruction_packs": instruction_packs,
         "experts": experts,
+        "asset_packs": assets["items"],
         "issues": issues,
     }))
 }
@@ -854,6 +888,10 @@ pub(crate) fn install(
         KIND_WORKFLOW => install_workflow(options, input, &item)?,
         KIND_INSTRUCTION_PACK => install_instruction_pack(options, agent_id, input, &item)?,
         KIND_EXPERT => install_expert(options, agent_id, input, &item)?,
+        KIND_ASSET_PACK => crate::asset_pack::invoke(
+            "catalog.install",
+            &json!({"pack_id":item.id,"version":item.version,"package_sha256":item.sha256,"workspace_root":text(input,"workspace_root")}),
+        )?,
         other => return Err(format!("未知的能力类型: {other}").into()),
     };
     // 装完能力就变了：不刷新目录的话，客户端 tools/list 里看不到刚装上的工具，
@@ -875,11 +913,15 @@ fn plan_operation(
     agent_id: &str,
     input: &Value,
 ) -> Result<OperationPlan, Box<dyn Error>> {
-    let kind = normalized_kind(input)?
-        .ok_or("安装计划必须指定 kind：skill、plugin、workflow、instruction_pack 或 expert")?;
+    let kind = normalized_kind(input)?.ok_or(
+        "安装计划必须指定 kind：asset_pack、skill、plugin、workflow、instruction_pack 或 expert",
+    )?;
     let id = text(input, "id");
     if id.is_empty() {
         return Err("安装计划必须指定 id".into());
+    }
+    if kind == KIND_ASSET_PACK {
+        return asset_packs::plan(input);
     }
     let version = optional_text(input, "version");
     let source = optional_text(input, "source");

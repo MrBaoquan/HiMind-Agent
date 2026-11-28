@@ -13,12 +13,12 @@ export type ExtensionKind = 'plugin' | 'skill' | 'workflow' | 'expert' | 'instru
 export type McpKind = 'mcp';
 
 /// 「组织管理」不是一类能力，而是能力的一种来源口径，所以不在 extensionKindOrder 里。
-export type CapabilityKind = ExtensionKind | McpKind | 'policy';
+export type CapabilityKind = ExtensionKind | McpKind | 'policy' | 'asset_pack';
 
 export const extensionKindOrder: ExtensionKind[] = ['plugin', 'skill', 'workflow', 'expert', 'instruction'];
-export const capabilityKindOrder: CapabilityKind[] = ['plugin', 'skill', 'workflow', 'expert', 'instruction', 'mcp', 'policy'];
+export const capabilityKindOrder: CapabilityKind[] = ['plugin', 'skill', 'workflow', 'expert', 'instruction', 'asset_pack', 'mcp', 'policy'];
 /// 市场页签：四类可获得的制品。市场里没有「组织管理」，它只在「我的能力」下。
-export const marketKindOrder: (ExtensionKind | McpKind)[] = ['plugin', 'skill', 'workflow', 'expert', 'mcp'];
+export const marketKindOrder: (ExtensionKind | McpKind | 'asset_pack')[] = ['plugin', 'skill', 'workflow', 'expert', 'asset_pack', 'mcp'];
 
 export const extensionKindLabels: Record<ExtensionKind, string> = { plugin: '插件', skill: '技能', workflow: '工作流', expert: '专家', instruction: '项目规则' };
-export const capabilityKindLabels: Record<CapabilityKind, string> = { ...extensionKindLabels, mcp: 'MCP 工具', policy: '组织管理' };
+export const capabilityKindLabels: Record<CapabilityKind, string> = { ...extensionKindLabels, asset_pack: '素材包', mcp: 'MCP 工具', policy: '组织管理' };

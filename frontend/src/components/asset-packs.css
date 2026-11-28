@@ -1,0 +1,32 @@
+.asset-pack-panel { min-width: 0; width: 100%; padding: 16px; }
+.asset-pack-development { flex: 1; min-height: 0; overflow-y: auto; }
+.asset-pack-toolbar, .asset-pack-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; min-width: 0; }
+.asset-pack-toolbar { margin-bottom: 16px; }
+.asset-pack-toolbar .plugin-search { box-sizing: border-box; flex: 1 1 240px; min-width: 0; max-width: 100%; }
+.asset-pack-toolbar .plugin-search input { min-width: 0; max-width: 100%; }
+.asset-pack-toolbar .plugin-search > svg { flex: 0 0 auto; }
+.asset-pack-layout { display: grid; grid-template-columns: minmax(230px, 34%) minmax(0, 1fr); gap: 20px; }
+.asset-pack-list { display: flex; flex-direction: column; gap: 8px; min-width: 0; }
+.asset-pack-item, .asset-pack-catalog-item { padding: 12px; border: 1px solid var(--border); border-radius: 8px; background: var(--surface); color: inherit; text-align: left; }
+.asset-pack-item { display: flex; align-items: center; gap: 10px; cursor: pointer; }
+.asset-pack-item.selected { border-color: var(--primary); background: var(--primary-soft); }
+.asset-pack-item span { display: grid; gap: 5px; min-width: 0; }
+.asset-pack-item strong, .asset-pack-catalog-item strong { overflow-wrap: anywhere; }
+.asset-pack-item small, .asset-pack-catalog-item small { display: block; color: var(--text-muted); }
+.asset-pack-item em { font-style: normal; margin-left: auto; white-space: nowrap; }
+.asset-pack-catalog-item { display: grid; gap: 8px; }
+.asset-pack-detail { min-width: 0; }
+.asset-pack-detail h3 { margin: 0 0 8px; }
+.asset-pack-detail header p { margin: 0 0 16px; }
+.asset-pack-preview { min-height: 160px; display: grid; place-items: center; border-radius: 8px; overflow: hidden; background: var(--surface); }
+.asset-pack-preview img { display: block; max-width: 100%; max-height: 380px; object-fit: contain; }
+.asset-pack-detail dl { display: grid; grid-template-columns: 80px minmax(0, 1fr); gap: 10px; margin: 20px 0; }
+.asset-pack-detail dt { color: var(--text-muted); }
+.asset-pack-detail dd { margin: 0; overflow-wrap: anywhere; }
+.asset-pack-digest { font-family: monospace; font-size: 12px; }
+.asset-pack-warnings { margin: 12px 0; }
+.asset-pack-result { overflow-wrap: anywhere; }
+.market-workspace.asset-pack-mode { display: flex; flex-direction: column; min-width: 0; }
+.market-workspace.asset-pack-mode > .market-kind-bar { flex-shrink: 0; }
+.market-workspace.asset-pack-mode > #market-panel { flex: 1 1 auto; min-height: 0; min-width: 0; overflow-y: auto; }
+@media (max-width: 780px) { .asset-pack-layout { grid-template-columns: 1fr; } }

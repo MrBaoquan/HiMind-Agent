@@ -1,3 +1,4 @@
+import { ExtensionSearch, ExtensionSearchProvider, extensionSearchLabel } from '../components/ExtensionSearch';
 import { useCallback, useEffect, useMemo, useRef, useState, type KeyboardEvent as ReactKeyboardEvent } from 'react';
 import {
   ArrowLeft,
@@ -16,6 +17,7 @@ import { ExtensionIcon } from '../components/ExtensionIcon';
 import { capabilityKindIcons } from '../components/ExtensionKindMark';
 import { ExtensionBatchUpdateDialog } from '../components/ExtensionBatchUpdateDialog';
 import { ExtensionSourcesDialog } from '../components/ExtensionSourcesDialog';
+import { AssetPackPanel } from '../components/AssetPackPanel';
 import { McpCatalogPanel } from '../components/McpCatalogPanel';
 import type { McpManager } from '../components/useMcpManager';
 import {
@@ -66,7 +68,7 @@ import type {
 } from '../services/agentApi';
 
 type MarketKind = ExtensionKind | McpKind | 'instruction';
-const marketKinds: MarketKind[] = ['plugin', 'skill', 'workflow', 'expert', 'instruction', 'mcp'];
+const marketKinds: (MarketKind | 'asset_pack')[] = ['plugin', 'skill', 'workflow', 'expert', 'instruction', 'asset_pack', 'mcp'];
 const marketKindLabels: Record<Exclude<MarketKind, 'mcp'>, string> = { ...extensionKindLabels, instruction: '项目规则' };
 
 type MarketStateFilter = 'all' | 'available' | 'installed' | 'update';
@@ -501,7 +503,8 @@ export function ExtensionsPage({
   /// 批量更新动过版本之后，市场清单与「我的能力」的安装状态都得重新取一遍。
   onBatchUpdateFinished: () => void | Promise<void>;
 }) {
-  const [kindFilter, setKindFilter] = useState<'all' | MarketKind>('all');
+  const [kindFilter, setKindFilter] = useState<'all' | MarketKind | 'asset_pack'>('all');
+  const [assetPackCount, setAssetPackCount] = useState<number>();
   // 来源筛选按真实来源名的稳定键走（配置源用来源 ID），不再用"本地源码/组织发布"这类类型词。
   const [sourceFilter, setSourceFilter] = useState<string>('all');
   const [stateFilter, setStateFilter] = useState<MarketStateFilter>('all');
@@ -516,8 +519,8 @@ export function ExtensionsPage({
   const [installing, setInstalling] = useState('');
   const [sourcesOpen, setSourcesOpen] = useState(false);
   const sourcesTriggerRef = useRef<HTMLButtonElement | null>(null);
-  const marketTabKinds: Array<'all' | MarketKind> = ['all', ...marketKinds];
-  const selectMarketKind = (kind: 'all' | MarketKind, focus = false) => {
+  const marketTabKinds: Array<'all' | MarketKind | 'asset_pack'> = ['all', ...marketKinds];
+  const selectMarketKind = (kind: 'all' | MarketKind | 'asset_pack', focus = false) => {
     setKindFilter(kind);
     setDetailOpen(false);
     if (focus) requestAnimationFrame(() => document.getElementById(`market-tab-${kind}`)?.focus());
@@ -709,7 +712,7 @@ export function ExtensionsPage({
       />
       {errors.length ? <div className="blocker market-load-errors"><CircleAlert size={18} /><div><strong>{errors.length === 1 ? `${errors[0].module}目录读取失败` : `部分目录数据读取失败（${errors.map(item => item.module).join('、')}）`}</strong>{errors.map(item => <span key={item.module}>{item.module}：{item.message}</span>)}</div></div> : null}
         {/* MCP 工具页签没有列表可铺，主从两栏会空掉半屏，所以整页切成单栏（mcp-mode）。 */}
-        <section className={`market-workspace${kindFilter === 'mcp' ? ' mcp-mode' : ' compact-master-detail'}${detailOpen ? ' detail-open' : ''}`}>
+        <section className={`market-workspace${kindFilter === 'asset_pack' ? ' asset-pack-mode' : kindFilter === 'mcp' ? ' mcp-mode' : ' compact-master-detail'}${detailOpen ? ' detail-open' : ''}`}>
           {/* 类型页签横跨两栏：它管的是整个市场的范围，不是左列表的筛选条件。
               挤在 43% 的左列里，五类能力就会折行，右半边还空着。 */}
           <div className="market-kind-bar">
@@ -718,15 +721,15 @@ export function ExtensionsPage({
               {marketKinds.map((kind, index) => {
                 const KindIcon = kind === 'instruction' ? FileText : capabilityKindIcons[kind];
                 // 市场页签上的数字是「目录里有多少可获得的」，不是「已经装了几条」。
-                const count = kind === 'mcp' ? mcp.catalog.entries.length : kindCounts[kind as keyof typeof kindCounts] || 0;
-                return <button id={`market-tab-${kind}`} role="tab" key={kind} aria-selected={kindFilter === kind} aria-controls="market-panel" tabIndex={kindFilter === kind ? 0 : -1} className={kindFilter === kind ? 'active' : ''} onKeyDown={event => onMarketTabKeyDown(event, index + 1)} onClick={() => selectMarketKind(kind)}><KindIcon size={14} />{kind === 'mcp' ? capabilityKindLabels[kind] : marketKindLabels[kind]} <span>{count}</span></button>;
+                const count = kind === 'asset_pack' ? assetPackCount : kind === 'mcp' ? mcp.catalog.entries.length : kindCounts[kind as keyof typeof kindCounts] || 0;
+                return <button id={`market-tab-${kind}`} role="tab" key={kind} aria-selected={kindFilter === kind} aria-controls="market-panel" tabIndex={kindFilter === kind ? 0 : -1} className={kindFilter === kind ? 'active' : ''} onKeyDown={event => onMarketTabKeyDown(event, index + 1)} onClick={() => selectMarketKind(kind)}><KindIcon size={14} />{kind === 'mcp' || kind === 'asset_pack' ? capabilityKindLabels[kind] : marketKindLabels[kind]} <span>{count}</span></button>;
               })}
             </div>
+            <div className="extension-search-toolbar"><ExtensionSearch query={query} onQueryChange={setQuery} label={extensionSearchLabel(kindFilter)} /></div>
           </div>
+          {kindFilter === 'asset_pack' ? <div id="market-panel" role="tabpanel" aria-labelledby="market-tab-asset_pack"><ExtensionSearchProvider query={query} onQueryChange={setQuery}><AssetPackPanel mode="market" onCount={setAssetPackCount} /></ExtensionSearchProvider></div> : <>
           <aside className="market-browser" id="market-panel" role="tabpanel" aria-labelledby={`market-tab-${kindFilter}`}>
             <div className="market-tools">
-              {/* MCP 页签搜的是工具，不是「能力」：同一句占位文案跨页签复用会让人以为这里能搜到插件和技能。 */}
-              <label className="plugin-search"><Search size={15} /><span className="sr-only">{kindFilter === 'mcp' ? '搜索 MCP 工具' : '搜索扩展'}</span><input value={query} onChange={event => setQuery(event.target.value)} placeholder={kindFilter === 'mcp' ? '搜索 MCP 工具名称或用途' : '搜索名称、用途或能力'} /></label>
               {/* MCP 工具没有功能分类、来源与安装状态这几层筛选，页签下面就不再铺一排用不上的控件。 */}
               {kindFilter === 'mcp' ? null : <div className="market-category-block">
                 <label className="market-category-select">
@@ -797,6 +800,7 @@ export function ExtensionsPage({
               </>
             )}
           </main>
+          </>}
         </section>
       {pluginPlan || skillPlan || planError ? (
         <MarketPlanDialog

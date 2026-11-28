@@ -1,3 +1,4 @@
+import { useExtensionSearch, matchesExtensionSearch } from './ExtensionSearch';
 import { useEffect, useRef, useState } from 'react';
 import { Code2, Download, FileUp, FolderPlus, Github, GraduationCap, MoreHorizontal, Plus, Send, X } from 'lucide-react';
 import { EmptyState, Pill } from './Common';
@@ -47,6 +48,8 @@ function expertMeta(expert: ExpertSummary) {
 }
 
 export function ExpertStudioPanel({ experts, expertCatalog = [], activeExpert, compact = false, onRefresh, onActivate, onNotify, onInstallMarketExpert, onMaterializeToWorkspace, showAuthoring = true, showMarket = true, workspaceRoot = '', showProjection = false }: ExpertStudioPanelProps) {
+  const { query } = useExtensionSearch();
+  const visibleExperts = experts.filter(expert => matchesExtensionSearch(query, expert.name, expert.id, expert.description));
   const [authoring, setAuthoring] = useState(false);
   const [busy, setBusy] = useState('');
   const [draft, setDraft] = useState({ id: '', name: '', version: '1.0.0', description: '', instructions: '' });
@@ -161,7 +164,7 @@ export function ExpertStudioPanel({ experts, expertCatalog = [], activeExpert, c
         {showAuthoring ? <button ref={createTriggerRef} type="button" className="btn btn-primary" onClick={() => setAuthoring(true)}><Plus size={14} />创建专家</button> : null}
       </div>
     </div>
-    {experts.length ? <div className="expert-studio-list">{experts.map(expert => {
+    {visibleExperts.length ? <div className="expert-studio-list">{visibleExperts.map(expert => {
       const active = activeExpert === `${expert.id}@${expert.version}`;
       // 专家没有"启用/停用"这种持久状态：用不用由会话里的 AI 客户端按任务决定，
       // 所以卡片只描述这个专家是什么，以及能同步到哪些客户端。
@@ -186,7 +189,7 @@ export function ExpertStudioPanel({ experts, expertCatalog = [], activeExpert, c
           </ActionMenu>
         </div>
       </article>;
-    })}</div> : <EmptyState icon={GraduationCap} title="还没有专家" text="创建或导入一个专家后，就能在 AI 对话中使用。" />}
+    })}</div> : <EmptyState icon={GraduationCap} title={query.trim() ? '没有匹配的专家' : '还没有专家'} text={query.trim() ? '换个关键词再试。' : '创建或导入一个专家后，就能在 AI 对话中使用。'} />}
     {showMarket && expertCatalog.length && onInstallMarketExpert ? <div className="expert-market-list"><div className="expert-market-title">市场专家</div>{expertCatalog.map(item => <article className="expert-studio-item" key={`${item.expert_id}@${item.version}`}><div className="expert-studio-copy"><div><strong title={item.name}>{item.name}</strong><Pill kind="neutral">v{item.version}</Pill></div><p title={item.description || undefined}>{item.description}</p><small>{item.author_name || '发布者未注明'}</small></div><div className="expert-studio-item-actions"><button type="button" className="btn btn-primary" disabled={Boolean(busy)} onClick={() => { setBusy(`market:${item.expert_id}`); void onInstallMarketExpert(item).finally(() => setBusy('')); }}>安装</button></div></article>)}</div> : null}
     {authoring ? <div className="expert-studio-modal-backdrop" role="presentation"><section ref={modalRef} tabIndex={-1} className="expert-studio-modal" role="dialog" aria-modal="true" aria-labelledby="expert-studio-title">
       <header><strong id="expert-studio-title">创建专家</strong><button type="button" className="btn btn-icon" aria-label="关闭" onClick={() => setAuthoring(false)}><X size={15} /></button></header>

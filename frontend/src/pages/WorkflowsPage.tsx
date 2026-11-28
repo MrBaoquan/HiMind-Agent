@@ -1,3 +1,4 @@
+import { ExtensionSearch, useExtensionSearch } from '../components/ExtensionSearch';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import type { KeyboardEvent as ReactKeyboardEvent } from 'react';
 import { ArrowDown, ArrowLeft, Boxes, CalendarClock, CheckCircle2, ChevronRight, CircleAlert, Clock3, FileText, FolderOpen, GitBranch, KeyRound, MessageCircle, Pin, Play, Plus, RefreshCw, Repeat2, Search, ShieldCheck, Store, Trash2, Upload, Workflow, X } from 'lucide-react';
@@ -588,7 +589,7 @@ export function WorkflowsPage({ snapshot, runtimeProfiles = [], mode, onOpenRun,
   const [preflightBusy, setPreflightBusy] = useState(false);
   const [runWorkflowFilter, setRunWorkflowFilter] = useState('all');
   const [runStatusFilter, setRunStatusFilter] = useState('all');
-  const [librarySearch, setLibrarySearch] = useState('');
+  const { query: librarySearch, setQuery: setLibrarySearch, shared: sharedSearch } = useExtensionSearch();
   const [libraryStatusFilter, setLibraryStatusFilter] = useState<'all' | 'enabled' | 'disabled'>('all');
   const [presets, setPresets] = useState<WorkflowRunPreset[]>([]);
   const [presetBusy, setPresetBusy] = useState('');
@@ -1623,11 +1624,8 @@ export function WorkflowsPage({ snapshot, runtimeProfiles = [], mode, onOpenRun,
             </div>
           </> : <>
               <div className="card-header"><strong>工作流</strong><span className="workflow-library-actions">{libraryIssues.length ? <Pill kind="warn">{libraryIssues.length} 个读取失败</Pill> : null}<Pill kind="neutral">{filteredWorkflows.length}{filteredWorkflows.length !== workflows.length ? ` / ${workflows.length}` : ''}</Pill><button type="button" className="btn btn-icon" title="安装本地工作流包" aria-label="安装本地工作流包" disabled={localInstallBusy} onClick={() => void installLocalArchive()}><Upload size={14} /></button></span></div>
-              <div className="workflow-library-filters" role="search">
-                <label className="workflow-search">
-                  <Search size={14} aria-hidden="true" />
-                  <input value={librarySearch} placeholder="搜索工作流" aria-label="搜索工作流" onChange={event => setLibrarySearch(event.target.value)} />
-                </label>
+              <div className={`workflow-library-filters${sharedSearch ? ' shared-search' : ''}`}>
+                {!sharedSearch ? <ExtensionSearch query={librarySearch} onQueryChange={setLibrarySearch} label="搜索工作流" /> : null}
                 {/* 筛选仍需要「已启用」这个选项；列表和详情则只在停用等例外态占用视觉。 */}
                 <select value={libraryStatusFilter} aria-label="筛选工作流启用状态" onChange={event => setLibraryStatusFilter(event.target.value as typeof libraryStatusFilter)}>
                   <option value="all">全部状态</option>

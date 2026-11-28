@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "spec": "ADR-0119",
-  "updated_at": "2026-11-11",
+  "updated_at": "2026-11-26",
   "id": {
     "maxLength": 48,
     "minSegments": 2,
@@ -16,6 +16,7 @@
     "system",
     "ai",
     "media",
+    "asset",
     "workbench",
     "business",
     "engineering",
@@ -73,6 +74,10 @@
     "preview"
   ],
   "boundaryRules": [
+    {
+      "prefix": "asset.pack.",
+      "availability": "local"
+    },
     {
       "prefix": "media.",
       "availability": "local"

@@ -1,3 +1,4 @@
+import { ExtensionSearch, useExtensionSearch } from '../components/ExtensionSearch';
 import { useEffect, useMemo, useState } from 'react';
 import { AppWindow, ArrowLeft, Blocks, Bot, Download, ExternalLink, FolderOpen, MonitorUp, Plus, RefreshCw, Search, ShieldCheck, Store, Trash2, X } from 'lucide-react';
 import type { CapabilityItem, ExtensionDesiredItem, ExtensionDesiredState, PluginCatalogItem, PluginInstallPlan, PluginItem, PluginRegistry } from '../services/agentApi';
@@ -72,7 +73,7 @@ export function PluginsPage({ loading, registry, catalog, desired, capabilities,
   const [installPlan, setInstallPlan] = useState<PluginInstallPlan | null>(null);
   const [planError, setPlanError] = useState('');
   const [planningId, setPlanningId] = useState('');
-  const [query, setQuery] = useState('');
+  const { query, setQuery, shared } = useExtensionSearch();
   const [updatesOnly, setUpdatesOnly] = useState(false);
   const [batchOpen, setBatchOpen] = useState(false);
   const [githubOpen, setGithubOpen] = useState(false);
@@ -137,9 +138,9 @@ export function PluginsPage({ loading, registry, catalog, desired, capabilities,
         </>}</ActionMenu>
       </div><div className="plugin-toolbar-meta">{updatableCount ? <button type="button" className={`market-update-chip${updatesOnly ? ' active' : ''}`} title="只显示有可用更新的插件" onClick={() => setUpdatesOnly(current => !current)}>{updatableCount} 个可更新</button> : null}{updatableCount ? <button type="button" className="market-update-action" onClick={() => setBatchOpen(true)} title="核对来源后批量更新扩展"><Download size={12} />全部更新</button> : null}{!registry?.registry_ready ? <><span className="status-dot danger" /><span>插件需要处理</span></> : null}</div></div>
       <div className={`plugin-workspace compact-master-detail ${detailOpen ? 'detail-open' : ''}`}>
-        <aside className="plugin-list plugin-list-with-search" aria-label="已安装插件列表">
+        <aside className={`plugin-list${shared ? '' : ' plugin-list-with-search'}`} aria-label="已安装插件列表">
           <div className="plugin-list-header"><strong>插件</strong></div>
-          <div className="plugin-list-search"><label className="skill-search"><Search size={15} /><input value={query} onChange={event => setQuery(event.target.value)} placeholder="搜索插件" /></label></div>
+          {!shared ? <div className="plugin-list-search"><ExtensionSearch query={query} onQueryChange={setQuery} label="搜索插件" /></div> : null}
           <div className="plugin-list-body">
             {filteredPlugins.map(item => {
               // 默认的「已启用」由左侧状态点表达，不再单独占一行；只有需要留意的状态才补文字。

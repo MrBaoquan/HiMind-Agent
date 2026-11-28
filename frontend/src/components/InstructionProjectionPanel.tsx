@@ -1,3 +1,4 @@
+import { useExtensionSearch, matchesExtensionSearch } from './ExtensionSearch';
 import { useEffect, useState, type FormEvent } from 'react';
 import { CheckCircle2, CircleAlert, FileCode2, FolderPlus, PackagePlus, RefreshCw, RotateCcw, ShieldCheck, Upload } from 'lucide-react';
 import { BusyIndicator } from './BusyIndicator';
@@ -50,6 +51,7 @@ function targetState(target: InstructionTargetDescriptor) {
 }
 
 export function InstructionProjectionPanel({ workspaceRoot, disabled = false, embedded = false, onLibraryChanged, onMaterializeToWorkspace, clientsTab = true }: InstructionProjectionPanelProps) {
+  const { query, shared } = useExtensionSearch();
   const confirm = useConfirm();
   const [open, setOpen] = useState(false);
   const [activeView, setActiveView] = useState<'rules' | 'clients'>('rules');
@@ -293,9 +295,9 @@ export function InstructionProjectionPanel({ workspaceRoot, disabled = false, em
         </div>
         <div className="instruction-target-actions"><button type="submit" className="btn btn-primary" disabled={packBusy || disabled}>保存草稿</button></div>
       </form> : null}
-      {packDrafts.length ? <div className="instruction-pack-drafts">
+      {packDrafts.length || (shared && query.trim()) ? <div className="instruction-pack-drafts">
         <div className="instruction-section-head"><div><strong>规则版本</strong><small>发布后可在 HiMind 会话中选择，或同步到其他 AI 客户端</small></div><PackagePlus size={16} /></div>
-        {packDrafts.slice(0, 5).map(draft => <article className="instruction-pack-draft" key={`${draft.manifest.id}:${draft.manifest.version}`}>
+        {(shared ? packDrafts.filter(draft => matchesExtensionSearch(query, draft.manifest.name, draft.manifest.id, draft.manifest.description)) : packDrafts.slice(0, 5)).map(draft => <article className="instruction-pack-draft" key={`${draft.manifest.id}:${draft.manifest.version}`}>
           <div className="instruction-pack-draft-main"><ExtensionIcon kind="instruction" name={draft.manifest.name} icon={draft.icon} size={36} /><div><strong>{draft.manifest.name}</strong><small>v{draft.manifest.version} · {draft.source}{draft.published_at ? ' · 已发布' : draft.confirmed_at ? ' · 已确认' : draft.tested_at ? ' · 已检查' : ' · 草稿'}</small></div></div>
           <div className="instruction-target-actions">
             {!draft.tested_at ? <button type="button" className="btn" disabled={packBusy || disabled} onClick={() => void testInstructionPack(draft)}>检查</button> : null}
@@ -304,6 +306,7 @@ export function InstructionProjectionPanel({ workspaceRoot, disabled = false, em
             {onMaterializeToWorkspace ? <button type="button" className="btn" title="在工作区里生成一份可编辑的项目规则项目" disabled={packBusy || disabled} onClick={() => void materialize(draft)}><FolderPlus size={14} />复制到工作区</button> : null}
           </div>
         </article>)}
+        {shared && query.trim() && !packDrafts.some(draft => matchesExtensionSearch(query, draft.manifest.name, draft.manifest.id, draft.manifest.description)) ? <div className="instruction-panel-empty">没有匹配的项目规则，换个关键词再试。</div> : null}
       </div> : !loading ? <div className="instruction-panel-empty">还没有项目规则。可以新建一份，或从文件、市场导入。</div> : null}
       </div> : null}
       {activeView === 'clients' ? <>

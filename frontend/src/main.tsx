@@ -45,6 +45,8 @@ import { useMissionCatalog } from './pages/useMissionCatalog';
 import { EMPTY_TASK_CONTEXT, missionTodo, workflowNeedsUser, workflowWaitingNotification, type TaskListContext } from './pages/taskCenterModel';
 import { MISSION_OPEN_EVENT, missionIdFromBootstrap, type MissionOpenBootstrap } from './pages/missionDeepLink';
 import { errorDetail, formatError, type InstalledKind, type NavigationTarget, type PageKey, type UiMessage } from './types';
+import { AssetPackPanel } from './components/AssetPackPanel';
+import { assetPacks, type AssetPackList } from './services/assetPacks';
 import { listen } from '@tauri-apps/api/event';
 import { getCurrentWindow } from '@tauri-apps/api/window';
 
@@ -181,7 +183,7 @@ function initialInstalledKind(): InstalledKind {
     const saved = window.localStorage.getItem('himind.page');
     if (saved === 'skills') return 'skill';
     const stored = window.localStorage.getItem('himind-agent.installed-kind');
-    if (stored === 'plugin' || stored === 'skill' || stored === 'workflow' || stored === 'expert' || stored === 'mcp' || stored === 'policy') return stored;
+    if (stored === 'plugin' || stored === 'skill' || stored === 'workflow' || stored === 'expert' || stored === 'instruction' || stored === 'asset_pack' || stored === 'mcp' || stored === 'policy') return stored;
   } catch {
     // Webview storage can be unavailable; fall back to plugins.
   }
@@ -200,6 +202,13 @@ function AgentApp() {
   const [page, setPage] = useState<PageKey>(initialPage);
   const [helpSource, setHelpSource] = useState('');
   const [installedKind, setInstalledKind] = useState<InstalledKind>(initialInstalledKind);
+  const [assetPackCount, setAssetPackCount] = useState(0);
+  useEffect(() => {
+    if (page !== 'installed') return;
+    let disposed = false;
+    void assetPacks.request<AssetPackList>('list', { installed_only: true }).then(result => { if (!disposed) setAssetPackCount(result.total); }).catch(() => undefined);
+    return () => { disposed = true; };
+  }, [page]);
   const [settingsSection, setSettingsSection] = useState<SettingsSection>(settingsWindow?.section || (legacyLogsLanding() ? 'diagnostics' : 'general'));
   const [settingsTab, setSettingsTab] = useState<SettingsTab | null>(settingsWindow?.tab ?? (legacyLogsLanding() ? 'logs' : null));
   const [status, setStatus] = useState<AgentStatus | null>(null);
@@ -2522,6 +2531,7 @@ function AgentApp() {
       dashboardEnabled={dashboardEnabled()}
       onSelectKind={setInstalledKind}
       counts={{
+        asset_pack: assetPackCount,
         plugin: userInstalledPlugins(pluginRegistry?.items || [], extensionDesiredState, dashboardEnabled()).length,
         skill: installedSkills(skillStatus, extensionDesiredState, organizationSkills, dashboardEnabled()).length,
         workflow: (workflowCenter?.workflows || []).length,
@@ -2531,7 +2541,7 @@ function AgentApp() {
         policy: managedItems(extensionDesiredState, pluginRegistry, skillStatus).length,
       }}
     >
-      {installedKind === 'instruction' ? <InstructionProjectionPanel embedded clientsTab={false} workspaceRoot="" onLibraryChanged={() => { void refreshDevelopment(); }} onMaterializeToWorkspace={async (draft) => { await agentApi.materializeInstructionProject(extensionWorkspace.root, draft.manifest.id, draft.manifest.version); await Promise.all([refreshDevelopment(), refreshExtensionProjects()]); }} /> : installedKind === 'expert' ? <ExpertStudioPanel experts={experts} activeExpert={activeExpert ? `${activeExpert.expert_id}@${activeExpert.version}` : ''} onRefresh={refreshExperts} onActivate={async (id, version) => { const activation = await agentApi.activateExpert(id, version); setActiveExpert({ expert_id: activation.expert_id, version: activation.version }); notify('success', '专家已切换'); }} onNotify={(message, tone = 'success') => notify(tone, message)} onMaterializeToWorkspace={async (expert) => { await agentApi.materializeExpertProject(extensionWorkspace.root, expert.id, expert.version); await Promise.all([refreshDevelopment(), refreshExtensionProjects()]); }} workspaceRoot={extensionWorkspace.root} showProjection showAuthoring={false} showMarket={false} /> : installedKind === 'plugin' ? <PluginsPage
+      {installedKind === 'asset_pack' ? <AssetPackPanel mode="installed" onCount={setAssetPackCount} /> : installedKind === 'instruction' ? <InstructionProjectionPanel embedded clientsTab={false} workspaceRoot="" onLibraryChanged={() => { void refreshDevelopment(); }} onMaterializeToWorkspace={async (draft) => { await agentApi.materializeInstructionProject(extensionWorkspace.root, draft.manifest.id, draft.manifest.version); await Promise.all([refreshDevelopment(), refreshExtensionProjects()]); }} /> : installedKind === 'expert' ? <ExpertStudioPanel experts={experts} activeExpert={activeExpert ? `${activeExpert.expert_id}@${activeExpert.version}` : ''} onRefresh={refreshExperts} onActivate={async (id, version) => { const activation = await agentApi.activateExpert(id, version); setActiveExpert({ expert_id: activation.expert_id, version: activation.version }); notify('success', '专家已切换'); }} onNotify={(message, tone = 'success') => notify(tone, message)} onMaterializeToWorkspace={async (expert) => { await agentApi.materializeExpertProject(extensionWorkspace.root, expert.id, expert.version); await Promise.all([refreshDevelopment(), refreshExtensionProjects()]); }} workspaceRoot={extensionWorkspace.root} showProjection showAuthoring={false} showMarket={false} /> : installedKind === 'plugin' ? <PluginsPage
       loading={pluginsLoading}
       registry={pluginRegistry}
       catalog={pluginCatalog}

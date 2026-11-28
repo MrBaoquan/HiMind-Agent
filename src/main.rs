@@ -27,6 +27,7 @@ mod agent_core_service;
 mod api;
 mod app;
 mod approval;
+mod asset_pack;
 mod build_info;
 mod business_integration;
 mod capability;

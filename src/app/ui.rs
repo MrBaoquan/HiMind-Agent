@@ -296,6 +296,8 @@ pub(crate) fn run_tauri_app(options: Options) -> Result<(), Box<dyn std::error::
             super::commands::activate_expert,
             super::commands::save_expert,
             super::commands::pick_expert_package,
+            super::commands::asset_pack_request,
+            super::commands::pick_asset_pack_package,
             super::commands::import_expert_package,
             super::commands::export_expert_package,
             super::commands::project_expert_to_client,

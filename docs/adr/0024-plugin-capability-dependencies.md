@@ -44,6 +44,11 @@ and additionally allow the exact read-only Agent session capabilities
 `system.*`, `plugin.invoke`, `workflow.run.start`, `market.install` and wildcard
 `*` remain forbidden.
 
+As of Agent 0.3.94, a plugin may declare up to 64 distinct capability
+dependencies. The bound accommodates existing media integrations plus exact
+`asset.pack.*` operation IDs. Asset pack operations require exact declarations;
+neither `asset.*` nor `asset.pack.*` grants access to their management API.
+
 For each plugin invocation with declared dependencies, the Agent starts a
 loopback-only capability broker bound to:
 

@@ -1,3 +1,4 @@
+import { useExtensionSearch, matchesExtensionSearch } from './ExtensionSearch';
 import { Check, CircleAlert, Globe, Pencil, PlugZap, Plus, RefreshCw, Store, Terminal, Trash2 } from 'lucide-react';
 import { BusyIndicator } from './BusyIndicator';
 import { Pill } from './Common';
@@ -17,6 +18,8 @@ export function McpConnectionsPanel({ mcp, onBrowseCatalog, note }: {
   /** 列表上方的说明；不同入口的措辞不一样（会话旁 / 我的能力）。 */
   note?: string;
 }) {
+  const { query } = useExtensionSearch();
+  const visibleServers = mcp.servers.filter(server => matchesExtensionSearch(query, server.server_name, server.display_name, server.url, server.command));
   return (
     <>
       <McpConnectionForm mcp={mcp} />
@@ -45,7 +48,8 @@ export function McpConnectionsPanel({ mcp, onBrowseCatalog, note }: {
                 {onBrowseCatalog ? <button type="button" className="btn" onClick={onBrowseCatalog}><Store size={14} />浏览 MCP 工具</button> : null}
               </div>
             ) : null}
-            {mcp.servers.map(server => {
+            {!mcp.loading && mcp.servers.length > 0 && !visibleServers.length ? <div className="builtin-ai-mcp-empty"><strong>没有匹配的 MCP 工具</strong><span>换个关键词再试。</span></div> : null}
+            {visibleServers.map(server => {
               const endpoint = server.transport === 'stdio' ? formatCommand(server.command, server.args) : server.url;
               const detail = `${endpoint} · ${transportLabel(server.transport)}`;
               return (

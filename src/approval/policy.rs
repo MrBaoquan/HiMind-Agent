@@ -43,10 +43,11 @@ pub(crate) fn destructive_request_type(capability_id: &str) -> Option<RequestTyp
         | "workbench.business.exhibit.crew.replace"
         | "workbench.business.exhibit.crew.remove"
         | "workbench.business.project.exhibit.detach" => Some(RequestType::DestructiveAction),
-        "mission.attempt.abandon" => Some(RequestType::DestructiveAction),
-        "mcp.server.remove" | "mcp.registration.remove" | "mcp.registration.remove-all" => {
-            Some(RequestType::DestructiveAction)
-        }
+        "mission.attempt.abandon"
+        | "asset.pack.uninstall"
+        | "mcp.server.remove"
+        | "mcp.registration.remove"
+        | "mcp.registration.remove-all" => Some(RequestType::DestructiveAction),
         _ if id.ends_with(".delete") || id.ends_with(".delete-all") => {
             Some(RequestType::DestructiveAction)
         }

@@ -1,3 +1,4 @@
+import { useExtensionSearch, matchesExtensionSearch } from '../components/ExtensionSearch';
 import { useEffect, useMemo, useState } from 'react';
 import { ArrowLeft, CircleAlert, CircleCheck, RefreshCw, ShieldCheck, Unplug } from 'lucide-react';
 import { BusyIndicator } from '../components/BusyIndicator';
@@ -36,8 +37,9 @@ type LocalInfo = {
 };
 
 export function ManagedCapabilitiesPanel({ assetKind, desired, loading, error, registry, skillStatus, workflows = [], onRepairPlugin }: ManagedCapabilitiesPageProps) {
+  const { query } = useExtensionSearch();
   const scopeLabel = assetKind === 'all' ? '能力' : extensionKindLabels[assetKind];
-  const items = useMemo(() => managedItems(desired, registry, skillStatus).filter(item => assetKind === 'all' || item.asset_kind === assetKind), [assetKind, desired, registry, skillStatus]);
+  const items = useMemo(() => managedItems(desired, registry, skillStatus).filter(item => (assetKind === 'all' || item.asset_kind === assetKind) && matchesExtensionSearch(query, item.name, item.asset_key, item.reason)), [assetKind, desired, query, registry, skillStatus]);
   const [selectedKey, setSelectedKey] = useState('');
   const [detailOpen, setDetailOpen] = useState(false);
   useEffect(() => {
@@ -72,7 +74,7 @@ export function ManagedCapabilitiesPanel({ assetKind, desired, loading, error, r
       </section> : null}
 
       {!items.length ? (
-        <div className="managed-empty"><EmptyState icon={Unplug} title={`当前没有组织管理的${scopeLabel}`} text={error ? '连接 HiMind 账号后重试，位置在左下角账号菜单。' : '系统内置和组织管理的条目会显示在这里。'} /></div>
+        <div className="managed-empty"><EmptyState icon={Unplug} title={query.trim() ? '没有匹配的组织能力' : `当前没有组织管理的${scopeLabel}`} text={query.trim() ? '换个关键词再试。' : error ? '连接 HiMind 账号后重试，位置在左下角账号菜单。' : '系统内置和组织管理的条目会显示在这里。'} /></div>
       ) : (
         <section className={`managed-workspace compact-master-detail ${detailOpen ? 'detail-open' : ''}`}>
           <aside className="managed-list" aria-label="组织管理条目列表">

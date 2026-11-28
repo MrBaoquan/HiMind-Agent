@@ -1,3 +1,4 @@
+import { ExtensionSearch, useExtensionSearch } from '../components/ExtensionSearch';
 import { useEffect, useMemo, useState, type KeyboardEvent as ReactKeyboardEvent } from 'react';
 import {
   BookOpen,
@@ -14,7 +15,6 @@ import {
   RefreshCw,
   Link2,
   Plus,
-  Search,
   Settings2,
   Sparkles,
   Store,
@@ -83,7 +83,7 @@ export function installedSkills(status: CodexSkillStatusResponse | null, desired
 }
 
 export function SkillsWorkspacePage({ catalog, status, clientMatrix, workspace, mcpTargets, error, marketplace, desired, dashboardEnabled, catalogEnabled, availablePlugins, busyAction, installTargets, onSyncAll, onClearWorkspace, onSyncSkill, onInstallToLocation, onUpdateLocation, onRemoveLocation, onPurgeLocations, onSyncSkillClient, onLoadVersions, onLoadDocument, onPlanMarketplace, onInstallMarketplace, onPickSkillLocation, onRepair, onUninstall, onUnregisterClient, onUnregisterClients, onOpenDirectory, onImportLocal, onImportGithub, onOpenExtensions }: SkillsWorkspacePageProps) {
-  const [query, setQuery] = useState('');
+  const { query, setQuery, shared } = useExtensionSearch();
   const [selectedId, setSelectedId] = useState('');
   const [detailOpen, setDetailOpen] = useState(false);
   const [pendingUninstall, setPendingUninstall] = useState<CodexSkillStatusItem | null>(null);
@@ -171,13 +171,11 @@ export function SkillsWorkspacePage({ catalog, status, clientMatrix, workspace, 
       </div></div>
 
       <section className={`skill-workspace compact-master-detail ${detailOpen ? 'detail-open' : ''}`}>
-        <aside className="skill-browser">
+        <aside className={`skill-browser${shared ? ' shared-search' : ''}`}>
           {/* 数量挂在它描述的列表头上：页签已经写过「技能 N」，动作条上再飘一个计数
               就是同一屏里的第三遍，也让「安装 / 同步 / 刷新」这排动作看起来更挤。 */}
           <div className="skill-browser-header"><strong>技能</strong></div>
-          <div className="skill-browser-tools">
-            <label className="skill-search"><Search size={15} /><input value={query} onChange={event => setQuery(event.target.value)} placeholder="搜索技能" /></label>
-          </div>
+          {!shared ? <div className="skill-browser-tools"><ExtensionSearch query={query} onQueryChange={setQuery} label="搜索技能" /></div> : null}
           <div className="skill-browser-list">
 			{filteredItems.map(item => <SkillListItem key={item.record.manifest.id} item={item} selected={item.record.manifest.id === selected?.record.manifest.id} onSelect={id => { setSelectedId(id); setDetailOpen(true); }} />)}
 			{!filteredItems.length ? <EmptyState icon={BookOpen} title="没有匹配的技能" text="调整搜索内容或筛选条件。" /> : null}

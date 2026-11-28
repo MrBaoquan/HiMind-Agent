@@ -1297,6 +1297,11 @@ fn builtin_plugin_items() -> Vec<PluginRegistryItem> {
             &["workspace.session.sources", "workspace.session.list", "workspace.session.messages", "workspace.session.activity", "workspace.session.source.get", "workspace.session.source.configure"],
             &[],
         ),
+        builtin_plugin(
+            "com.himind.asset-packs", "素材包基础服务", crate::asset_pack::VERSION,
+            "统一发现、校验和管理版本化资源；由消费工具解释模板和执行渲染。",
+            &["asset.pack.list", "asset.pack.search", "asset.pack.describe", "asset.pack.versions", "asset.pack.read", "asset.pack.resolve", "asset.pack.validate", "asset.pack.candidate.test", "asset.pack.package", "asset.pack.install", "asset.pack.uninstall", "asset.pack.catalog.list", "asset.pack.catalog.install"], &[],
+        ),
         // 工作区登记表：数据落 data/ 而不是 plugin-data/，因为后者不进备份包。
         // 能力全部由内核实现，与扩展开发工具同一形态。
         builtin_plugin(
@@ -2566,8 +2571,8 @@ pub(crate) fn validate_manifest_contributions(
             return Err(format!("plugin view entry must be an HTML file: {}", view.entry).into());
         }
     }
-    if manifest.capability_dependencies.len() > 32 {
-        return Err("plugin may declare at most 32 capability dependencies".into());
+    if manifest.capability_dependencies.len() > 64 {
+        return Err("plugin may declare at most 64 capability dependencies".into());
     }
     let mut capability_dependencies = std::collections::HashSet::new();
     for pattern in &manifest.capability_dependencies {
@@ -3846,11 +3851,11 @@ mod tests {
             .to_string()
             .contains("duplicate capability dependency"));
         invalid_dependency.capability_dependencies =
-            vec!["workspace.session.sources".to_string(); 33];
+            vec!["workspace.session.sources".to_string(); 65];
         assert!(validate_manifest_contributions(&root, &invalid_dependency)
             .unwrap_err()
             .to_string()
-            .contains("at most 32"));
+            .contains("at most 64"));
         let _ = fs::remove_dir_all(root);
     }
 
@@ -4342,6 +4347,15 @@ fn valid_capability_segment(segment: &str) -> bool {
 pub(crate) fn validate_external_capability_pattern(pattern: &str) -> Result<(), Box<dyn Error>> {
     validate_capability_pattern_shape(pattern)?;
     let value = pattern.trim();
+    if value.starts_with("asset.pack.") {
+        if crate::asset_pack::operations()
+            .iter()
+            .any(|(operation, _, _)| value == format!("asset.pack.{operation}"))
+        {
+            return Ok(());
+        }
+        return Err("素材包能力必须逐项声明，不能使用管理通配符".into());
+    }
     if !MEDIA_INTEGRATION_CAPABILITIES.contains(&value)
         && !VIEW_EXTERNAL_CAPABILITY_PREFIXES
             .iter()
@@ -4358,6 +4372,15 @@ pub(crate) fn validate_external_capability_pattern(pattern: &str) -> Result<(), 
 fn validate_broker_capability_pattern(pattern: &str) -> Result<(), Box<dyn Error>> {
     let value = pattern.trim();
     validate_capability_pattern_shape(value)?;
+    if value.starts_with("asset.pack.") {
+        if crate::asset_pack::operations()
+            .iter()
+            .any(|(operation, _, _)| value == format!("asset.pack.{operation}"))
+        {
+            return Ok(());
+        }
+        return Err("素材包 broker 能力必须逐项声明".into());
+    }
     if matches!(
         value,
         "workspace.session.sources"
@@ -4406,6 +4429,9 @@ fn validate_capability_pattern_shape(pattern: &str) -> Result<(), Box<dyn Error>
 
 pub(crate) fn external_capability_matches(pattern: &str, capability_id: &str) -> bool {
     let value = pattern.trim();
+    if capability_id.starts_with("asset.pack.") {
+        return value == capability_id;
+    }
     if let Some(prefix) = value.strip_suffix(".*") {
         capability_id.starts_with(prefix)
             && capability_id
@@ -4603,6 +4629,54 @@ mod view_external_capability_tests {
         for denied in ["media-library.asset.*", "media-library.asset.delete"] {
             assert!(validate_broker_capability_pattern(denied).is_err());
         }
+    }
+
+    #[test]
+    fn asset_pack_dependencies_are_exact_and_host_service_is_discoverable() {
+        for &(operation, _, _) in crate::asset_pack::operations() {
+            let id = format!("asset.pack.{operation}");
+            assert!(validate_broker_capability_pattern(&id).is_ok());
+        }
+        assert!(validate_broker_capability_pattern("asset.pack.*").is_err());
+        assert!(validate_broker_capability_pattern("asset.pack.execute").is_err());
+        assert!(!external_capability_matches(
+            "asset.*",
+            "asset.pack.install"
+        ));
+        let item = builtin_plugin_items()
+            .into_iter()
+            .find(|item| item.id == "com.himind.asset-packs")
+            .unwrap();
+        assert_eq!(
+            item.capabilities.len(),
+            crate::asset_pack::operations().len()
+        );
+    }
+
+    #[test]
+    fn exact_asset_pack_dependencies_fit_within_the_bounded_plugin_contract() {
+        let root = std::env::temp_dir().join(format!(
+            "himind-dependency-limit-{:016x}",
+            rand::random::<u64>()
+        ));
+        fs::create_dir(&root).unwrap();
+        let mut manifest: PluginManifest = serde_json::from_value(json!({
+            "id":"com.test.dependency-limit", "name":"Dependency limit", "version":"1.0.0"
+        }))
+        .unwrap();
+        manifest.capability_dependencies = (0..64)
+            .map(|index| format!("media.fixture.op{index}"))
+            .collect();
+        manifest.capability_dependencies[63] = "asset.pack.list".into();
+        assert!(validate_manifest_contributions(&root, &manifest).is_ok());
+        manifest
+            .capability_dependencies
+            .push("asset.pack.read".into());
+        assert!(validate_manifest_contributions(&root, &manifest)
+            .unwrap_err()
+            .to_string()
+            .contains("at most 64"));
+        fs::remove_dir(&root).unwrap();
     }
 
     #[test]

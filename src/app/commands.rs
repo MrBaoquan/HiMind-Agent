@@ -45,6 +45,42 @@ pub(crate) struct AgentState {
     pub dashboard_authorization: Arc<Mutex<crate::app::identity::DashboardAuthorizationFlow>>,
 }
 
+/// Native resource UI uses the same policy and contracts as MCP consumers.
+#[tauri::command]
+pub(crate) async fn asset_pack_request(
+    state: State<'_, AgentState>,
+    operation: String,
+    input: Value,
+) -> Result<Value, String> {
+    if !crate::asset_pack::operations()
+        .iter()
+        .any(|(name, _, _)| *name == operation)
+    {
+        return Err("未知素材包操作".into());
+    }
+    let gateway = state.capability_gateway.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        gateway
+            .invoke(
+                &InvocationContext::tauri(),
+                &format!("asset.pack.{operation}"),
+                input,
+            )
+            .map_err(|error| error.to_string())
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
+#[tauri::command]
+pub(crate) fn pick_asset_pack_package() -> Option<String> {
+    rfd::FileDialog::new()
+        .set_title("导入素材包")
+        .add_filter("HiMind 素材包", &["hmpack"])
+        .pick_file()
+        .map(|path| crate::extension_workspace::display_path(&path))
+}
+
 #[tauri::command]
 pub(crate) fn list_experts() -> Result<Vec<crate::expert::ExpertSummary>, String> {
     crate::expert::list().map_err(|error| error.to_string())

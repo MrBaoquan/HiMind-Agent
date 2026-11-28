@@ -356,6 +356,7 @@ enum CapabilityHandler {
     WorkspaceRegistryCandidateAccept,
     WorkspaceRegistryCandidateDismiss,
     WorkspaceRegistryValidate,
+    AssetPack(&'static str),
 }
 
 fn mission_plan_generation_request_id(input: &Value) -> Result<Option<&str>, &'static str> {
@@ -1995,17 +1996,18 @@ impl CapabilityGateway {
             registration(
                 "market.search",
                 "市场能力搜索",
-                "在扩展市场里搜索可安装的技能、插件与工作流。缺能力时先用它找候选，再判断是否要装。只读，不改动本机。",
+                "在扩展市场搜索技能、插件、工作流与素材包，返回准确发布和安装状态。只读，不改动本机。",
                 "read_only",
                 json!({
                     "type": "object",
                     "properties": {
-                        "kind": { "type": "string", "enum": ["skill", "plugin", "workflow"] },
+                        "kind": { "type": "string", "enum": ["skill", "plugin", "workflow", "asset_pack"] },
                         "query": { "type": "string", "maxLength": 200 },
                         "category": { "type": "string", "maxLength": 120 },
                         "limit": { "type": "integer", "minimum": 1, "maximum": 100, "default": 20 },
                         "cursor": { "type": "integer", "minimum": 0, "default": 0 },
-                        "source": { "type": "string" }
+                        "source": { "type": "string" },
+                        "workspace_root": { "type": "string" }
                     },
                     "additionalProperties": false
                 }),
@@ -2014,12 +2016,13 @@ impl CapabilityGateway {
             registration(
                 "market.installed",
                 "已安装能力盘点",
-                "盘点本机已经拥有的技能、插件与工作流：技能带安装落点，插件带运行态，工作流带启停与来源。只读。",
+                "盘点本机技能、插件、工作流与素材包：包含安装落点、版本与来源。素材包不注册执行能力。只读。",
                 "read_only",
                 json!({
                     "type": "object",
                     "properties": {
-                        "kind": { "type": "string", "enum": ["skill", "plugin", "workflow"] }
+                        "kind": { "type": "string", "enum": ["skill", "plugin", "workflow", "asset_pack"] },
+                        "workspace_root": { "type": "string" }
                     },
                     "additionalProperties": false
                 }),
@@ -2033,7 +2036,7 @@ impl CapabilityGateway {
                 json!({
                     "type": "object",
                     "properties": {
-                        "kind": { "type": "string", "enum": ["skill", "plugin", "workflow"] },
+                        "kind": { "type": "string", "enum": ["skill", "plugin", "workflow", "asset_pack"] },
                         "id": { "type": "string", "minLength": 1, "maxLength": 200 },
                         "version": { "type": "string" },
                         "source": { "type": "string" },
@@ -2055,7 +2058,7 @@ impl CapabilityGateway {
                 json!({
                     "type": "object",
                     "properties": {
-                        "kind": { "type": "string", "enum": ["skill", "plugin", "workflow"] },
+                        "kind": { "type": "string", "enum": ["skill", "plugin", "workflow", "asset_pack"] },
                         "id": { "type": "string", "minLength": 1, "maxLength": 200 },
                         "version": { "type": "string" },
                         "source": { "type": "string" },
@@ -4411,6 +4414,21 @@ impl CapabilityGateway {
             insert_registration(&mut registry, item)?;
         }
 
+        for &(operation, name, risk) in crate::asset_pack::operations() {
+            let id = format!("asset.pack.{operation}");
+            let mut item = registration_versioned(
+                &id,
+                crate::asset_pack::VERSION,
+                name,
+                "由 Agent 统一管理版本化素材包；发现、安装和预览不执行包内资源。",
+                risk,
+                crate::asset_pack::schema(operation),
+                CapabilityHandler::AssetPack(operation),
+            );
+            apply_registry_metadata(&mut item.descriptor, &item.handler);
+            insert_registration(&mut registry, item)?;
+        }
+
         if !include_dynamic_providers {
             return Ok(registry);
         }
@@ -5784,6 +5802,7 @@ impl CapabilityGateway {
             // `resolve` / `context.get` 会在未命中时产出候选，所以它们不只是读：
             // 候选落盘是「发现」，项目与绑定落盘才是「决定」。技能按提示词
             // 只把前者当副作用，不把后者在未确认时执行。
+            CapabilityHandler::AssetPack(operation) => crate::asset_pack::invoke(operation, &input),
             CapabilityHandler::WorkspaceRegistryResolve => {
                 crate::workspace_registry::capability_resolve(&input, true)
             }
@@ -9244,6 +9263,7 @@ fn apply_registry_metadata(descriptor: &mut CapabilityDescriptor, handler: &Capa
                     // 从市场装能力会写入本机磁盘，属于"改变我这台机器"的操作，
                     // 必须有人确认，不能由模型单方面批准。
                     | CapabilityHandler::MarketInstall
+                    | CapabilityHandler::AssetPack("install" | "catalog.install")
                     | CapabilityHandler::PluginCandidateActivate
                     | CapabilityHandler::WorkflowCandidateActivate
                     | CapabilityHandler::ExtensionActivationRollback
@@ -14569,6 +14589,30 @@ mod tests {
             assert_eq!(
                 item.availability,
                 crate::capability::types::CapabilityAvailability::Local
+            );
+        }
+    }
+
+    #[test]
+    fn asset_pack_service_is_builtin_local_and_write_contracts_require_approval() {
+        let mut options = Options::from_env();
+        options.set_mode(crate::app::runtime_mode::AgentMode::Independent);
+        let gateway =
+            CapabilityGateway::new(options, Arc::new(Mutex::new(LocalWorkerStatus::default())));
+        let visible = gateway
+            .list_capabilities(&InvocationContext::tauri())
+            .unwrap();
+        for &(operation, _, _) in crate::asset_pack::operations() {
+            let id = format!("asset.pack.{operation}");
+            let descriptor = visible.iter().find(|item| item.id == id).unwrap();
+            assert!(capability_id_naming_violations(&id).is_empty(), "{id}");
+            assert!(capability_boundary_availability_violation(&id, "local").is_none());
+            assert!(capability_boundary_availability_violation(&id, "control_plane").is_some());
+            assert_eq!(descriptor.source, "builtin");
+            assert_eq!(descriptor.availability, CapabilityAvailability::Local);
+            assert_eq!(
+                descriptor.approval_required,
+                ["install", "catalog.install", "uninstall"].contains(&operation)
             );
         }
     }

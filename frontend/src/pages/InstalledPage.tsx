@@ -1,4 +1,5 @@
-import type { ReactNode } from 'react';
+import { ExtensionSearch, ExtensionSearchProvider, extensionSearchLabel } from '../components/ExtensionSearch';
+import { useState, type ReactNode } from 'react';
 import { PageHeader } from '../components/Common';
 import { capabilityKindIcons } from '../components/ExtensionKindMark';
 import { capabilityKindLabels, capabilityKindOrder, type CapabilityKind } from '../data/extensionKinds';
@@ -18,10 +19,11 @@ export function InstalledPage({ kind, counts, dashboardEnabled, onSelectKind, ch
   onSelectKind: (kind: InstalledKind) => void;
   children: ReactNode;
 }) {
+  const [query, setQuery] = useState('');
   // 页签是同一份类型口径的另一处落点：图标跟着类型走，四类各一个。
   const kinds: InstalledKind[] = capabilityKindOrder.filter((item): item is InstalledKind => item !== 'policy' || dashboardEnabled);
   return (
-    <div className="installed-page">
+    <ExtensionSearchProvider query={query} onQueryChange={setQuery}><div className="installed-page">
       <PageHeader title="我的能力" description="查看已安装、已连接和组织提供的能力。" />
       <div className="plugin-tabs installed-tabs" role="tablist" aria-label="我的能力类型">
         {kinds.map(item => {
@@ -40,7 +42,8 @@ export function InstalledPage({ kind, counts, dashboardEnabled, onSelectKind, ch
           );
         })}
       </div>
+      <div className="extension-search-toolbar"><ExtensionSearch query={query} onQueryChange={setQuery} label={extensionSearchLabel(kind)} /></div>
       <div className="installed-body">{children}</div>
-    </div>
+    </div></ExtensionSearchProvider>
   );
 }

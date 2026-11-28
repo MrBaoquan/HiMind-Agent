@@ -1,3 +1,4 @@
+import { ExtensionSearch, ExtensionSearchProvider, extensionSearchLabel } from '../components/ExtensionSearch';
 import type { WorkflowSubmissionStatus } from '../services/agentApi';
 import type { WorkbenchSubmissionContext, WorkbenchSubmissionScope } from '../services/extensionSubmission';
 import { WorkbenchAudienceDialog } from '../components/WorkbenchAudienceDialog';
@@ -6,6 +7,7 @@ import { useCallback, useEffect, useMemo, useState } from 'react';
 import { ArrowLeft, Blocks, CheckCircle2, ChevronDown, CircleAlert, Clock3, Copy, FileText, FolderOpen, FolderPlus, GitBranch, Hammer, Inbox, MessageCircle, MoreHorizontal, Plus, RefreshCw, Save, Search, Send, Trash2, UserPlus, Users, X } from 'lucide-react';
 import { ActionMenu, ActionMenuItem } from '../components/ActionMenu';
 import { BusyIndicator } from '../components/BusyIndicator';
+import { AssetPackPanel } from '../components/AssetPackPanel';
 import { EmptyState, PageHeader, Pill } from '../components/Common';
 import { useConfirm } from '../components/ConfirmDialog';
 import { extensionKindIcons } from '../components/ExtensionKindMark';
@@ -190,7 +192,7 @@ export function ExtensionDevelopmentPage(props: DevelopmentPageProps) {
 
   const confirm = useConfirm();
   const [query, setQuery] = useState('');
-  const [kindFilter, setKindFilter] = useState<'all' | ExtensionProjectKind>('all');
+  const [kindFilter, setKindFilter] = useState<'all' | ExtensionProjectKind | 'asset_pack'>('all');
   const [selectedKey, setSelectedKey] = useState('');
   const [selectedWorkspace, setSelectedWorkspace] = useState('');
   const [detailOpen, setDetailOpen] = useState(false);
@@ -544,14 +546,13 @@ export function ExtensionDevelopmentPage(props: DevelopmentPageProps) {
               const KindIcon = extensionKindIcons[kind];
               return <button key={kind} className={kindFilter === kind ? 'active' : ''} onClick={() => setKindFilter(kind)}><KindIcon size={14} />{extensionKindLabels[kind]} <span>{workspaceProjects.filter(item => item.kind === kind).length}</span></button>;
             })}
+            <button role="tab" aria-selected={kindFilter === 'asset_pack'} className={kindFilter === 'asset_pack' ? 'active' : ''} onClick={() => setKindFilter('asset_pack')}>素材包</button>
           </div>
-          <div className="development-toolbar-actions">
-            <label className="development-search"><Search size={15} /><input value={query} onChange={event => setQuery(event.target.value)} placeholder="搜索扩展" /></label>
-          </div>
+          <div className="extension-search-toolbar"><ExtensionSearch query={query} onQueryChange={setQuery} label={extensionSearchLabel(kindFilter)} /></div>
         </div> : null}
         {!activeItem ? <div className="development-workspace-empty">
           <EmptyState icon={FolderPlus} title="还没有开发工作区" text="添加一个本机目录，就能在里面开发扩展。" />
-        </div> : !workspaceProjects.length ? <div className="development-workspace-empty">
+        </div> : kindFilter === 'asset_pack' ? <ExtensionSearchProvider query={query} onQueryChange={setQuery}><AssetPackPanel key={activeItem.root} mode="development" workspaceRoot={activeItem.root} /></ExtensionSearchProvider> : !workspaceProjects.length ? <div className="development-workspace-empty">
           <EmptyState icon={Blocks} title="这个工作区还没有扩展" text="新建一个扩展，或者让 AI 直接在这个目录里开始开发。" />
           {!activeItem ? null : <div className="development-workspace-empty-actions">
             <button className="btn" disabled={busy} onClick={() => setCreateOpen(true)}><Plus size={15} />新建扩展</button>

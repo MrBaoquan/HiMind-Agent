@@ -1,4 +1,4 @@
-import { BookOpen, Cable, FileText, Puzzle, ShieldCheck, Workflow, GraduationCap, type LucideIcon } from 'lucide-react';
+import { BookOpen, Box, Cable, FileText, Puzzle, ShieldCheck, Workflow, GraduationCap, type LucideIcon } from 'lucide-react';
 import type { CapabilityKind, ExtensionKind } from '../data/extensionKinds';
 
 /**
@@ -23,6 +23,7 @@ export const extensionKindIcons: Record<ExtensionKind, LucideIcon> = {
 export const capabilityKindIcons: Record<CapabilityKind, LucideIcon> = {
   ...extensionKindIcons,
   mcp: Cable,
+  asset_pack: Box,
   policy: ShieldCheck,
 };
 
