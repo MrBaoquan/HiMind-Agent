@@ -82,7 +82,11 @@ mod tauri_build {
     pub fn try_build(_: Attributes) -> Result<(), std::io::Error> { Ok(()) }
 }
 '@
-Write-Fixture 'build.rs' ($tauriStub + "`n" + [IO.File]::ReadAllText((Join-Path (Split-Path -Parent $PSScriptRoot) 'build.rs')))
+$fixtureBuildScript = [IO.File]::ReadAllText((Join-Path (Split-Path -Parent $PSScriptRoot) 'build.rs'))
+$mainAnchor = 'fn main() {'
+Assert-Pipeline (($fixtureBuildScript.Split($mainAnchor).Count - 1) -eq 1) 'Expected one production build-script entry point'
+$fixtureBuildScript = $fixtureBuildScript.Replace($mainAnchor, $mainAnchor + "`n" + '    println!("cargo:rustc-env=HIMIND_FIXTURE_BUILD_SCRIPT_MARKER=build-script-a");')
+Write-Fixture 'build.rs' ($tauriStub + "`n" + $fixtureBuildScript)
 & rustfmt --edition 2021 (Join-Path $repository 'build.rs')
 Copy-Item -LiteralPath (Join-Path (Split-Path -Parent $PSScriptRoot) 'icons/icon.ico') -Destination (Join-Path $repository 'icons/icon.ico')
 foreach ($name in @('MIT-LICENSE.txt', 'README.md')) {
