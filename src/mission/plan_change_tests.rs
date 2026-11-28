@@ -1,4 +1,320 @@
 // Included in store::tests to reuse its isolated package fixtures.
+#[cfg(windows)]
+fn scheduled_change(
+    store: &MissionStore,
+    mission: &MissionView,
+    name: &str,
+) -> (
+    MissionPlanChangeProposal,
+    super::super::MissionAssignmentOptions,
+) {
+    let input = MissionMessageInput {
+        request_id: format!("scheduled-instruction-{name}"),
+        expected_plan_revision: mission.plan_revision,
+        expected_plan_sha256: mission.plan_sha256.clone(),
+        kind: MissionMessageKind::Instruction,
+        message: "更新剩余功能检查，保留已启动的执行和工作区".into(),
+        target_task_ids: vec![],
+    };
+    store.submit_message(&mission.mission_id, &input).unwrap();
+    store
+        .record_instruction_status(
+            &mission.mission_id,
+            &input.request_id,
+            "analyzing",
+            "正在分析",
+        )
+        .unwrap();
+    let execution = &mission.tasks[0].spec.execution;
+    let catalog = serde_json::from_value(serde_json::json!({
+        "workflow_id":"", "workflow_version":"", "workflow_sha256":"", "source":"workflow",
+        "roles":[], "experts":[], "executors":[{"executor":execution.executor,
+            "label":"Fixture", "available":true, "reason":"", "models":[{"alias":execution.model,"label":"Fixture", "service_id":"", "service_label":""}]}]
+    })).unwrap();
+    let change = MissionPlanChangeProposal {
+        mission_id: mission.mission_id.clone(),
+        request_id: format!("scheduled-change-{name}"),
+        instruction_request_id: input.request_id,
+        expected_plan_revision: mission.plan_revision,
+        expected_plan_sha256: mission.plan_sha256.clone(),
+        summary: "更新剩余功能检查".into(),
+        rationale: "用户明确调向".into(),
+        added_roles: vec![],
+        updates: vec![MissionPlanTaskUpdate {
+            task_id: "fix".into(),
+            title: Some("更新检查".into()),
+            objective: None,
+            depends_on: None,
+            acceptance_criteria: None,
+            required_checks: None,
+            role_id: None,
+            priority: None,
+        }],
+        added_tasks: vec![],
+        cancel_task_ids: vec![],
+        required_acceptance: vec![],
+    };
+    (change, catalog)
+}
+
+#[cfg(windows)]
+#[test]
+fn native_scheduled_change_preserves_workspace_attempt_and_confirmation_across_revisions() {
+    crate::mission::draft_workspace::with_native_codex_dispatch_fixture(|store, active, _, _| {
+        let running = store
+            .begin_task_attempt(&active.mission_id, "fix", "scheduled-retained-worker")
+            .unwrap();
+        let claim = store.workspace_claim(&active.workspace.root).unwrap();
+        let proof = store
+            .require_confirmed_draft_workspace(&running)
+            .unwrap()
+            .unwrap();
+        let (mut change, catalog) = scheduled_change(store, &running, "remaining");
+        change.updates.clear();
+        let mut next = running.tasks[0].spec.clone();
+        next.id = "next".into();
+        next.depends_on = vec!["fix".into()];
+        next.write_paths.clear();
+        change.added_tasks.push(next);
+        assert_eq!(
+            store
+                .record_plan_change_proposal(&change, &catalog)
+                .unwrap()
+                .status,
+            "awaiting_confirmation"
+        );
+        assert!(store
+            .apply_plan_change(&change_apply(&change), &catalog, None)
+            .is_err());
+        let request = change_apply(&change);
+        let applied = store
+            .apply_plan_change(&request, &catalog, Some("fixture-user"))
+            .unwrap();
+        let reopened = MissionStore::new(store.path.clone());
+        let current = reopened.get(&active.mission_id).unwrap();
+        assert_eq!(current.plan_revision, active.plan_revision + 1);
+        assert_eq!(current.tasks[0], running.tasks[0]);
+        assert!(!reopened
+            .require_scheduled_claim_authority(&running, &proof, &running.tasks[0])
+            .unwrap());
+        // Only the original host retention receipt permits a live r1 attempt
+        // to survive r2. A matching task row or plan ancestry alone is not a grant.
+        let connection = reopened.connection().unwrap();
+        let retained = decision_event(
+            &connection,
+            "mission_id=?1 AND event_type='mission_attempt_plan_retained'",
+            params![active.mission_id],
+            true,
+        )
+        .unwrap()
+        .unwrap();
+        for field in ["input_sha256", "implementation_run_id", "from_plan_sha256"] {
+            let mut damaged = retained.payload.clone();
+            damaged[field] = serde_json::json!("f".repeat(64));
+            connection
+                .execute(
+                    "UPDATE mission_events SET payload_json=?2 WHERE event_id=?1",
+                    params![retained.event_id, damaged.to_string()],
+                )
+                .unwrap();
+            assert!(
+                reopened
+                    .require_scheduled_claim_authority(&running, &proof, &running.tasks[0])
+                    .is_err(),
+                "{field}"
+            );
+            connection
+                .execute(
+                    "UPDATE mission_events SET payload_json=?2 WHERE event_id=?1",
+                    params![retained.event_id, retained.payload.to_string()],
+                )
+                .unwrap();
+        }
+        assert_eq!(current.budget, running.budget);
+        assert_eq!(current.workspace, running.workspace);
+        assert_eq!(
+            reopened.workspace_claim(&active.workspace.root).unwrap(),
+            claim
+        );
+        assert_eq!(
+            reopened
+                .require_confirmed_draft_workspace(&current)
+                .unwrap()
+                .unwrap(),
+            proof
+        );
+        let plan = reopened.proposed_plan(&active.mission_id).unwrap().unwrap();
+        assert_eq!(
+            current.plan_sha256,
+            plan_hash_with_prepared_workspace_on(&reopened.connection().unwrap(), &current, &plan)
+                .unwrap()
+        );
+        let before = reopened.snapshot(&active.mission_id, 0).unwrap();
+        assert_eq!(
+            reopened
+                .apply_plan_change(&request, &catalog, Some("fixture-user"))
+                .unwrap(),
+            applied
+        );
+        assert_eq!(
+            reopened.snapshot(&active.mission_id, 0).unwrap().events,
+            before.events
+        );
+        let mut stale = change.clone();
+        stale.request_id = "scheduled-stale-change".into();
+        assert!(reopened
+            .record_plan_change_proposal(&stale, &catalog)
+            .unwrap_err()
+            .to_string()
+            .contains("stale"));
+        let paused = reopened.control(&active.mission_id, "pause").unwrap();
+        assert!(reopened
+            .require_scheduled_claim_authority(&running, &proof, &running.tasks[0])
+            .is_err());
+        let (mut second, _) = scheduled_change(&reopened, &paused, "second");
+        second.updates[0].task_id = "next".into();
+        second.updates[0].required_checks =
+            Some(vec!["node --test native-created.test.mjs".into()]);
+        reopened
+            .record_plan_change_proposal(&second, &catalog)
+            .unwrap();
+        reopened
+            .apply_plan_change(&change_apply(&second), &catalog, Some("fixture-user"))
+            .unwrap();
+        let current = reopened.get(&active.mission_id).unwrap();
+        assert_eq!(current.plan_revision, active.plan_revision + 2);
+        assert_eq!(
+            current.effective_wait.as_ref().unwrap().reason,
+            "manual_pause"
+        );
+        assert_eq!(
+            reopened
+                .require_confirmed_draft_workspace(&current)
+                .unwrap()
+                .unwrap(),
+            proof
+        );
+        assert_eq!(
+            reopened
+                .snapshot(&active.mission_id, 0)
+                .unwrap()
+                .events
+                .iter()
+                .filter(|e| e.event_type == "plan_confirmed")
+                .count(),
+            1
+        );
+        // Damage only isolated fixture receipts: no gap or workspace substitution
+        // may inherit the old human confirmation, even with the current hash.
+        let connection = reopened.connection().unwrap();
+        let original = decision_event(
+            &connection,
+            "mission_id=?1 AND event_type='mission_plan_change_applied'",
+            params![active.mission_id],
+            true,
+        )
+        .unwrap()
+        .unwrap();
+        for field in [
+            "prepared_workspace_sha256",
+            "previous_plan_revision",
+            "previous_plan_sha256",
+        ] {
+            let mut damaged = original.payload.clone();
+            damaged[field] = if field == "previous_plan_revision" {
+                serde_json::json!(999)
+            } else {
+                serde_json::json!("f".repeat(64))
+            };
+            connection
+                .execute(
+                    "UPDATE mission_events SET payload_json=?2 WHERE event_id=?1",
+                    params![original.event_id, damaged.to_string()],
+                )
+                .unwrap();
+            assert!(
+                reopened
+                    .require_confirmed_draft_workspace(&current)
+                    .is_err(),
+                "{field}"
+            );
+            connection
+                .execute(
+                    "UPDATE mission_events SET payload_json=?2 WHERE event_id=?1",
+                    params![original.event_id, original.payload.to_string()],
+                )
+                .unwrap();
+        }
+        assert!(reopened.require_confirmed_draft_workspace(&current).is_ok());
+    });
+}
+
+#[cfg(windows)]
+#[test]
+fn native_scheduled_change_rejects_lost_workspace_binding_and_nonfunctional_checks() {
+    crate::mission::draft_workspace::with_native_codex_dispatch_fixture(|store, active, _, _| {
+        let (mut change, catalog) = scheduled_change(store, active, "invalid");
+        let before = store.snapshot(&active.mission_id, 0).unwrap();
+        change.updates[0].required_checks = Some(vec!["git diff --check".into()]);
+        assert!(store
+            .record_plan_change_proposal(&change, &catalog)
+            .unwrap_err()
+            .to_string()
+            .contains("functional checks"));
+        change.updates[0].required_checks = None;
+        let connection = store.connection().unwrap();
+        let confirmation = decision_event(
+            &connection,
+            "mission_id=?1 AND event_type='plan_confirmed'",
+            params![active.mission_id],
+            true,
+        )
+        .unwrap()
+        .unwrap();
+        let mut damaged = confirmation.payload.clone();
+        damaged["prepared_workspace_sha256"] = serde_json::json!("f".repeat(64));
+        connection
+            .execute(
+                "UPDATE mission_events SET payload_json=?2 WHERE event_id=?1",
+                params![confirmation.event_id, damaged.to_string()],
+            )
+            .unwrap();
+        assert!(store
+            .record_plan_change_proposal(&change, &catalog)
+            .unwrap_err()
+            .to_string()
+            .contains("prepared workspace"));
+        connection
+            .execute(
+                "UPDATE mission_events SET payload_json=?2 WHERE event_id=?1",
+                params![confirmation.event_id, confirmation.payload.to_string()],
+            )
+            .unwrap();
+        assert_eq!(
+            store.snapshot(&active.mission_id, 0).unwrap().events,
+            before.events
+        );
+    });
+}
+
+#[cfg(windows)]
+#[test]
+fn legacy_scheduled_change_keeps_frozen_plan_rejection() {
+    crate::mission::draft_workspace::with_codex_dispatch_fixture(|store, active, _, _| {
+        let (change, catalog) = scheduled_change(store, active, "legacy");
+        let before = store.snapshot(&active.mission_id, 0).unwrap();
+        assert!(store
+            .record_plan_change_proposal(&change, &catalog)
+            .unwrap_err()
+            .to_string()
+            .contains("cannot alter"));
+        assert_eq!(
+            store.snapshot(&active.mission_id, 0).unwrap().events,
+            before.events
+        );
+    });
+}
+
 fn runtime_change_fixture(
     name: &str,
     confirm_changes: bool,

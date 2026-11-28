@@ -3186,7 +3186,7 @@ impl MissionStore {
             serde_json::from_value(event.payload["proposal"].clone())?;
         proposal.validate()?;
         let mission = load_mission(&tx, mission_id)?.ok_or("mission not found")?;
-        if is_human_scheduled(&mission) {
+        if is_human_scheduled(&mission) && mission.workspace.execution_mode != "native_tools" {
             return Err(
                 "scheduled Mission cannot alter its confirmed plan during execution".into(),
             );
@@ -3388,12 +3388,13 @@ impl MissionStore {
             .plan_revision
             .checked_add(1)
             .ok_or("plan revision exhausted")?;
-        let new_hash = super::contract::plan_hash_for_workspace(
-            &mission.mission_id,
-            &mission.workspace,
-            &mission.acceptance_criteria,
-            &candidate,
-        )?;
+        let prepared_workspace_sha256 = confirmed_draft_workspace_on(&tx, &mission)?
+            .as_ref()
+            .map(super::draft_workspace::prepared_workspace_sha256)
+            .transpose()?;
+        let mut revised = mission.clone();
+        revised.assignment = Some(updated_assignment.clone());
+        let new_hash = plan_hash_with_prepared_workspace_on(&tx, &revised, &candidate)?;
         confirmation.plan_sha256 = new_hash.clone();
         let now = now_stamp();
         let changed = tx.execute("UPDATE mission_runs SET plan_revision=?2,plan_sha256=?3,plan_json=?4,
@@ -3541,6 +3542,7 @@ impl MissionStore {
             serde_json::json!({"request_id":request.request_id,"instruction_request_id":proposal.instruction_request_id,
                 "apply_request":apply_json,"confirmed_by":confirmed_by,"proposal":proposal,"previous_plan_revision":mission.plan_revision,
                 "previous_plan_sha256":mission.plan_sha256,"plan_revision":new_revision,"plan_sha256":new_hash,
+                "prepared_workspace_sha256":prepared_workspace_sha256,
                 "status":"applied","read_scope_delta":newly_read,"write_scope_delta":newly_write}),
             &now,
         )?;
@@ -3833,6 +3835,15 @@ impl MissionStore {
         candidate.summary = proposal.summary.clone();
         validate_proposal(&candidate)?;
         validate_task_paths(&candidate.tasks, &mission.workspace.root)?;
+        if is_human_scheduled(mission) {
+            if mission.workspace.execution_mode != "native_tools" {
+                return Err(
+                    "scheduled Mission cannot alter its confirmed plan during execution".into(),
+                );
+            }
+            confirmed_draft_workspace_on(connection, mission)?;
+            validate_native_scheduled_plan(&mission.workspace, &candidate)?;
+        }
         Ok(candidate)
     }
 
@@ -6622,18 +6633,43 @@ fn confirmed_draft_workspace_on(
             "scheduled workspace no longer matches the confirmed plan and access scope".into(),
         );
     }
-    let confirmation_event = decision_event(
-        connection,
-        "event.mission_id=?1 AND event.event_type='plan_confirmed' AND json_extract(event.payload_json,'$.plan_sha256')=?2",
-        params![mission.mission_id, mission.plan_sha256],
-        true,
-    )?.ok_or("scheduled Mission has no confirmation event for the current plan")?;
-    if confirmation_event.payload["prepared_workspace_sha256"]
-        != super::draft_workspace::prepared_workspace_sha256(&proof)?
-    {
-        return Err("scheduled Mission confirmation is not bound to the prepared workspace".into());
+    // A native runtime change inherits the original workspace confirmation.
+    // Follow only ordered host receipts; never manufacture another confirmation
+    // or accept an unrelated old confirmation for a new plan hash.
+    let prepared_sha256 = super::draft_workspace::prepared_workspace_sha256(&proof)?;
+    let mut hash = mission.plan_sha256.clone();
+    let mut revision = mission.plan_revision;
+    let mut before = i64::MAX;
+    for _ in 0..=16 {
+        let event = decision_event(connection,
+            "mission_id=?1 AND sequence<?3 AND event_type IN ('plan_confirmed','mission_plan_change_applied')
+             AND json_extract(payload_json,'$.plan_sha256')=?2",
+            params![mission.mission_id, hash, before], true)?
+            .ok_or("scheduled Mission has no confirmation event for the current plan")?;
+        if event.payload["prepared_workspace_sha256"] != prepared_sha256 {
+            return Err(
+                "scheduled Mission confirmation is not bound to the prepared workspace".into(),
+            );
+        }
+        if event.event_type == "plan_confirmed" {
+            return Ok(Some(proof));
+        }
+        let previous_revision = event.payload["previous_plan_revision"].as_u64();
+        let previous_hash = event.payload["previous_plan_sha256"]
+            .as_str()
+            .unwrap_or_default();
+        if mission.workspace.execution_mode != "native_tools"
+            || event.payload["plan_revision"].as_u64() != Some(revision)
+            || previous_revision.and_then(|r| r.checked_add(1)) != Some(revision)
+            || require_sha256(previous_hash).is_err()
+        {
+            return Err("scheduled Mission has invalid plan-change confirmation ancestry".into());
+        }
+        hash = previous_hash.to_string();
+        revision = previous_revision.unwrap();
+        before = event.sequence as i64;
     }
-    Ok(Some(proof))
+    Err("scheduled Mission plan-change confirmation ancestry exceeds its limit".into())
 }
 
 impl MissionStore {

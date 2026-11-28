@@ -1283,7 +1283,8 @@ fn main() {
             _ => panic!("unsupported synthetic provider"),
         };
         let assignment = json!({
-            "roles":[{"role_id":"reviewer","executor":provider,
+            "roles":[{"role_id":"implementer","executor":provider,"model":model},
+                {"role_id":"reviewer","executor":provider,
                 "model":model}],
             "task_roles":[],"applied_by":"fixture","applied_at":"2026-11-22T00:00:00Z",
             "recommended":false,

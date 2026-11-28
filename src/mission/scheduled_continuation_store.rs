@@ -425,10 +425,31 @@ impl MissionStore {
         let mut connection = self.authority_connection()?;
         let snapshot = connection.transaction_with_behavior(TransactionBehavior::Deferred)?;
         let mission = load_mission(&snapshot, &expected.mission_id)?.ok_or("Mission missing")?;
+        // An unrelated native plan change may retain this exact live attempt.
+        // Reuse the host's input-signature receipts rather than refreshing the
+        // original authority snapshot or accepting every older plan revision.
+        let same_confirmation = mission.plan_revision == expected.plan_revision
+            && mission.plan_sha256 == expected.plan_sha256
+            && mission.confirmation == expected.confirmation;
+        let retained_native_attempt = !same_confirmation
+            && mission.workspace.execution_mode == "native_tools"
+            && mission.workspace == expected.workspace
+            && mission.handoff == expected.handoff
+            && mission.plan_revision > expected.plan_revision
+            && mission.plan_sha256 != expected.plan_sha256
+            && expected.tasks.iter().any(|original| original == task)
+            && confirmed_draft_workspace_on(&snapshot, expected)?.as_ref() == Some(prepared)
+            && evidence_plan_compatible_on(
+                &snapshot,
+                &mission,
+                &task.spec.id,
+                &task.attempt_run_id,
+                &expected.plan_sha256,
+            )?
+            && crate::mission::attempt_signature::input_signature(expected, task)
+                == crate::mission::attempt_signature::input_signature(&mission, task);
         if mission.status != MissionStatus::Active
-            || mission.plan_revision != expected.plan_revision
-            || mission.plan_sha256 != expected.plan_sha256
-            || mission.confirmation != expected.confirmation
+            || !(same_confirmation || retained_native_attempt)
             || !matches!(
                 task.status,
                 TaskStatus::Running | TaskStatus::AwaitingVerification

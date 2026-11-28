@@ -649,10 +649,127 @@ fn native_dispatch_inflight_substituted_durable_run_identity_stops_before_writes
 // These are real JSON-RPC subprocesses with deterministic native tools, not
 // model calls. Plans, prepared receipts, leases, checks and settlement use the
 // original production APIs; no confirmed authority is changed for the test.
-fn assert_native_acp_mission_success(provider: &str, version: &str) {
+fn change_native_scheduled_plan(
+    store: &crate::mission::MissionStore,
+    mission: &MissionView,
+    add_pending: bool,
+) -> MissionView {
+    let message = serde_json::from_value(json!({
+        "request_id":"native-steering-instruction", "expected_plan_revision":mission.plan_revision,
+        "expected_plan_sha256":mission.plan_sha256, "kind":"instruction",
+        "message":"更新尚未启动的功能检查", "target_task_ids":[]
+    }))
+    .unwrap();
+    store.submit_message(&mission.mission_id, &message).unwrap();
+    store
+        .record_instruction_status(
+            &mission.mission_id,
+            "native-steering-instruction",
+            "analyzing",
+            "正在分析",
+        )
+        .unwrap();
+    let execution = &mission.tasks[0].spec.execution;
+    let catalog = serde_json::from_value(json!({
+        "workflow_id":"", "workflow_version":"", "workflow_sha256":"", "source":"workflow",
+        "roles":[], "experts":[], "executors":[{"executor":execution.executor,"label":"Fixture","available":true,"reason":"",
+            "models":[{"alias":execution.model,"label":"Fixture","service_id":"","service_label":""}]}]
+    })).unwrap();
+    let mut proposal = json!({
+        "mission_id":mission.mission_id, "request_id":"native-steering-change",
+        "instruction_request_id":"native-steering-instruction", "expected_plan_revision":mission.plan_revision,
+        "expected_plan_sha256":mission.plan_sha256, "summary":"更新功能检查", "rationale":"用户明确调向"
+    });
+    if add_pending {
+        let mut pending = task(mission);
+        pending.id = "remaining".into();
+        pending.depends_on = vec!["fix".into()];
+        pending.write_paths.clear();
+        proposal["added_tasks"] = json!([pending]);
+    } else {
+        proposal["updates"] = json!([{"task_id":"fix","required_checks":["node --test native-created.test.mjs","node --check native-created.mjs","git diff --check"]}]);
+    }
+    store
+        .record_plan_change_proposal(&serde_json::from_value(proposal).unwrap(), &catalog)
+        .unwrap();
+    let apply = serde_json::from_value(json!({
+        "mission_id":mission.mission_id, "request_id":"native-steering-change",
+        "expected_plan_revision":mission.plan_revision, "expected_plan_sha256":mission.plan_sha256
+    }))
+    .unwrap();
+    store
+        .apply_plan_change(&apply, &catalog, Some("fixture-user"))
+        .unwrap();
+    let revised = store.get(&mission.mission_id).unwrap();
+    assert_eq!(revised.plan_revision, mission.plan_revision + 1);
+    assert!(store
+        .require_confirmed_draft_workspace(&revised)
+        .unwrap()
+        .is_some());
+    revised
+}
+
+#[test]
+fn native_scheduled_plan_change_retains_the_inflight_implementation_result() {
+    crate::mission::draft_workspace::with_native_codex_dispatch_fixture(
+        |store, mission, _, fixture| {
+            struct ClearHook;
+            impl Drop for ClearHook {
+                fn drop(&mut self) {
+                    crate::workflow::BEFORE_NATIVE_RESULT_ACCEPT
+                        .with(|hook| *hook.borrow_mut() = None);
+                }
+            }
+            let id = mission.mission_id.clone();
+            let fired = std::rc::Rc::new(std::cell::Cell::new(false));
+            let observed = fired.clone();
+            crate::workflow::BEFORE_NATIVE_RESULT_ACCEPT.with(|hook| {
+                *hook.borrow_mut() = Some(Box::new(move || {
+                    let store = crate::mission::MissionStore::open_default().unwrap();
+                    let current = store.get(&id).unwrap();
+                    assert_eq!(current.tasks[0].status, crate::mission::TaskStatus::Running);
+                    change_native_scheduled_plan(&store, &current, true);
+                    observed.set(true);
+                }));
+            });
+            let reset = ClearHook;
+            let result =
+                dispatch_task_with_executor(store, &options(), mission, &task(mission), None, None)
+                    .unwrap();
+            drop(reset);
+            assert!(fired.get());
+            assert_eq!(result["run_status"], "succeeded", "{result}");
+            assert_eq!(result["verification_pending"], true, "{result}");
+            let current = store.get(&mission.mission_id).unwrap();
+            assert_eq!(current.plan_revision, mission.plan_revision + 1);
+            assert_eq!(
+                current.tasks[0].status,
+                crate::mission::TaskStatus::AwaitingVerification
+            );
+            assert_eq!(current.tasks[1].status, crate::mission::TaskStatus::Blocked);
+            assert!(current.tasks[1].attempt_run_id.is_empty());
+            assert_eq!(
+                calls(fixture)
+                    .iter()
+                    .filter(|call| *call == "native-exec")
+                    .count(),
+                1
+            );
+        },
+    );
+}
+
+fn assert_native_acp_mission_success(provider: &str, version: &str, change_plan: bool) {
     crate::mission::draft_workspace::with_native_acp_dispatch_fixture(
         provider,
         |store, mission, source, fixture| {
+            let revised;
+            let mission = if change_plan {
+                revised = change_native_scheduled_plan(store, mission, false);
+                &revised
+            } else {
+                mission
+            };
             struct Restore(Vec<(&'static str, Option<std::ffi::OsString>)>);
             impl Drop for Restore {
                 fn drop(&mut self) {
@@ -891,12 +1008,17 @@ for await(const line of readline.createInterface({input:process.stdin})){
 
 #[test]
 fn native_claude_dispatch_and_independent_readonly_review_settle_original_attempts() {
-    assert_native_acp_mission_success("acp.claude", "0.78.0");
+    assert_native_acp_mission_success("acp.claude", "0.78.0", false);
+}
+
+#[test]
+fn native_scheduled_plan_change_dispatches_reviews_and_publishes_the_new_revision() {
+    assert_native_acp_mission_success("acp.claude", "0.78.0", true);
 }
 
 #[test]
 fn native_opencode_dispatch_and_independent_readonly_review_settle_original_attempts() {
     for version in ["2.4.0", "2.4.1"] {
-        assert_native_acp_mission_success("acp.opencode", version);
+        assert_native_acp_mission_success("acp.opencode", version, false);
     }
 }
