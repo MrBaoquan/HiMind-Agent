@@ -96,6 +96,26 @@ impl Launch {
         }
     }
 
+    pub(super) fn prepare_opencode_session(
+        &self,
+        workspace: &Path,
+        access: managed::ExecutionAccess,
+        started: std::time::Instant,
+        timeout: std::time::Duration,
+        canceled: &mut dyn FnMut() -> Result<bool, Box<dyn std::error::Error>>,
+    ) -> Result<String, Box<dyn std::error::Error>> {
+        match self {
+            Self::Profile {
+                profile,
+                executable,
+                ..
+            } => super::opencode_session::prepare(
+                executable, profile, workspace, access, started, timeout, canceled,
+            ),
+            Self::Managed(_) => Err("OPENCODE_SESSION_LAUNCH_PROFILE_REQUIRED".into()),
+        }
+    }
+
     pub(super) fn profile_args(&self) -> Option<&[String]> {
         match self {
             Self::Profile { profile, .. } => Some(&profile.args),
@@ -284,6 +304,7 @@ mod tests {
                 },
                 requested_model: Some(r#"["route","wanted"]"#.into()),
                 native_access: Some(Access::Harness(self.access)),
+                prepared_opencode_session: None,
                 purpose: AcpSessionPurpose::Execute,
                 workflow_executor: Some(WorkflowExecutorLaunch {
                     context,

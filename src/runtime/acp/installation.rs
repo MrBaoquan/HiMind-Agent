@@ -14,11 +14,18 @@ use std::time::Duration;
 /// CLI version, logged-in user, successful model call or future session binding.
 pub(crate) fn probe(provider: &str) -> Result<Value, String> {
     let profile = profile_for(provider).map_err(|_| "ACP_PROFILE_UNAVAILABLE")?;
+    probe_selected_profile(provider, &profile)
+}
+
+pub(super) fn probe_selected_profile(
+    provider: &str,
+    profile: &AcpProfile,
+) -> Result<Value, String> {
     let workspace = crate::store::paths::agent_home().join("acp/installation-workspace.cache");
     std::fs::create_dir_all(&workspace).map_err(|_| "ACP_PROBE_WORKSPACE_UNAVAILABLE")?;
     Ok(probe_profile(
         provider,
-        &profile,
+        profile,
         &workspace,
         Duration::from_secs(15),
     ))
@@ -64,6 +71,7 @@ fn probe_profile(
         mcp: None,
         requested_model: None,
         native_access: None,
+        prepared_opencode_session: None,
         purpose: AcpSessionPurpose::Installation,
         workflow_executor: None,
     };

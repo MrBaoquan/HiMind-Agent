@@ -174,6 +174,7 @@ fn discover(
         native_access: (provider == deepseek_harness::PROVIDER).then_some(
             workflow_access::Access::Harness(managed::ExecutionAccess::ReadOnly),
         ),
+        prepared_opencode_session: None,
         purpose: AcpSessionPurpose::Catalog,
         workflow_executor: None,
     };

@@ -60,6 +60,8 @@ mod windows {
             returned: *mut u32,
         ) -> i32;
         fn AssignProcessToJobObject(job: Handle, process: Handle) -> i32;
+        fn IsProcessInJob(process: Handle, job: Handle, result: *mut i32) -> i32;
+        fn OpenProcess(access: u32, inherit: i32, id: u32) -> Handle;
         fn TerminateJobObject(job: Handle, code: u32) -> i32;
         fn CloseHandle(handle: Handle) -> i32;
         fn CreateToolhelp32Snapshot(flags: u32, pid: u32) -> Handle;
@@ -111,6 +113,16 @@ mod windows {
     }
     pub(crate) struct OwnedTree(Handle);
     impl OwnedTree {
+        pub(crate) fn contains_pid(&self, pid: u32) -> bool {
+            let process = unsafe { OpenProcess(0x1000, 0, pid) }; // PROCESS_QUERY_LIMITED_INFORMATION
+            if process.is_null() {
+                return false;
+            }
+            let process = HandleGuard(process);
+            let mut contained = 0;
+            let success = unsafe { IsProcessInJob(process.0, self.0, &mut contained) };
+            success != 0 && contained != 0
+        }
         /// Stop only the tree already owned before execution. Spawning taskkill
         /// here adds an unbounded external command to the shutdown deadline.
         pub(crate) fn terminate(&self, child: &mut Child) -> Result<(), Box<dyn Error>> {
@@ -406,6 +418,9 @@ pub(crate) use windows::BEFORE_TERMINATE;
 pub(crate) struct OwnedTree;
 #[cfg(not(windows))]
 impl OwnedTree {
+    pub(crate) fn contains_pid(&self, _pid: u32) -> bool {
+        false
+    }
     pub(crate) fn terminate(&self, child: &mut Child) -> Result<(), Box<dyn Error>> {
         crate::runtime::process::terminate_process_tree(child);
         Ok(())

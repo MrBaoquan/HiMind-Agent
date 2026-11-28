@@ -295,7 +295,7 @@ fn request_contract(request: Request, version: &str, now: u64) -> Result<Value> 
             .collect::<Vec<_>>();
         checks.sort();
         checks.dedup();
-        Some(NativeExecutionPolicy::for_roles(
+        Some(NativeExecutionPolicy::for_new_schedule(
             &template
                 .assignment
                 .as_ref()

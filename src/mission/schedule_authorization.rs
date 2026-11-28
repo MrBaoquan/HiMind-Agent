@@ -79,6 +79,42 @@ impl NativeExecutionPolicy {
         Ok(value)
     }
 
+    /// Resolve the native mapping while creating a new approval subject. A
+    /// persisted approval resolves only its own immutable profile identifier.
+    pub(crate) fn for_new_schedule(
+        roles: &[MissionRoleAssignment],
+        permission_mode: &str,
+        required_checks: Vec<String>,
+    ) -> Result<Self, Box<dyn Error>> {
+        use crate::runtime::acp::opencode_policy::NativeProfile;
+        let mut policy = Self::for_roles(roles, permission_mode, required_checks)?;
+        if policy.provider()? != super::native_runtime::Provider::OpenCode {
+            return Ok(policy);
+        }
+        let mut selected = None;
+        let mut instances = BTreeSet::new();
+        for role in roles {
+            if !instances.insert(role.runtime_instance_id.as_deref()) {
+                continue;
+            }
+            let profile = role
+                .runtime_instance_id
+                .as_deref()
+                .map(NativeProfile::for_mission_instance)
+                .transpose()?
+                .unwrap_or(NativeProfile::CURRENT);
+            if selected.is_some_and(|original| original != profile) {
+                return Err("原生预授权要求 OpenCode 团队实例使用同一权限配置".into());
+            }
+            selected = Some(profile);
+        }
+        if let Some(profile) = selected {
+            policy.runtime_profile = profile.id().into();
+        }
+        policy.validate()?;
+        Ok(policy)
+    }
+
     /// The original persisted policy, never a Workflow input or mutable launch
     /// profile, selects this pre-session adapter constraint.
     pub(crate) fn opencode_profile(
@@ -736,9 +772,19 @@ mod tests {
         assert_ne!(current.runtime_profile, frozen.runtime_profile);
         let mut policy = native_policy(Provider::OpenCode);
         let current_subject = policy.subject("same-schedule", 1).unwrap();
+        policy.native.as_mut().unwrap().runtime_profile = NativeProfile::Session242.id().into();
+        policy.validate(1_795_580_000).unwrap();
+        let session_subject = policy.subject("same-schedule", 1).unwrap();
+        assert_ne!(session_subject, current_subject);
+        assert_eq!(
+            policy.native.as_ref().unwrap().opencode_profile(),
+            Some(NativeProfile::Session242)
+        );
         policy.native.as_mut().unwrap().runtime_profile = frozen.runtime_profile.clone();
         policy.validate(1_795_580_000).unwrap();
-        assert_ne!(policy.subject("same-schedule", 1).unwrap(), current_subject);
+        let legacy_subject = policy.subject("same-schedule", 1).unwrap();
+        assert_ne!(legacy_subject, current_subject);
+        assert_ne!(legacy_subject, session_subject);
         assert_eq!(serde_json::to_string(&frozen).unwrap(), LEGACY);
         for provider in [Provider::Codex, Provider::Claude] {
             assert_eq!(

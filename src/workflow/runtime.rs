@@ -1131,7 +1131,7 @@ fn human_confirmed_candidate_runtime(
     mission_lease_id: Option<&str>,
     step_attempt: Option<&WorkflowStepAttempt<'_>>,
 ) -> Result<ScheduledCandidateRuntime, Box<dyn Error>> {
-    let checked = mission_codex_authority::check_confirmed_candidate(
+    let mut checked = mission_codex_authority::check_confirmed_candidate(
         package,
         step,
         input,
@@ -1159,6 +1159,16 @@ fn human_confirmed_candidate_runtime(
     )?;
     if checked.continuation && !checked.review && !checked.runtime.native_tools {
         crate::mission::draft_workspace::validate_initial_prepared_workspace(receipt)?;
+    }
+    if checked.runtime.native_tools
+        && checked.runtime.provider == crate::mission::native_runtime::Provider::OpenCode
+    {
+        checked.runtime.native_profile = step
+            .runtime
+            .as_ref()
+            .and_then(|runtime| runtime.runtime_instance_id.as_deref())
+            .map(crate::runtime::acp::opencode_policy::NativeProfile::for_mission_instance)
+            .transpose()?;
     }
     Ok(checked.runtime)
 }

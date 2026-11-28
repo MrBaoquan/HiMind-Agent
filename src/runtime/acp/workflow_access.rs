@@ -50,6 +50,9 @@ impl Access {
 
     pub(super) fn prepare_profile(self, profile: &mut AcpProfile) -> Result<(), String> {
         match self {
+            // 2.4.2 merges managed and project permission rules after launch
+            // configuration. Freeze the effective policy on the session.
+            Self::OpenCode(_, Some(NativeProfile::Session242)) => Ok(()),
             Self::OpenCode(access, _) => managed::apply_opencode_profile_access(profile, access),
             Self::Claude(_) => Ok(()),
             Self::Harness(_) => Err("DEEPSEEK_HARNESS_NATIVE_LAUNCH_REQUIRED".into()),
@@ -85,7 +88,7 @@ impl Access {
         match self {
             Self::Claude(access) => access.prepare_session(request),
             // Do not inject a writable HiMind capability gateway into a verifier.
-            // Configured native integrations remain subject to the deny overlay.
+            // Configured native integrations remain subject to native permission rules.
             Self::OpenCode(managed::ExecutionAccess::ReadOnly, _)
             | Self::Harness(managed::ExecutionAccess::ReadOnly) => request.mcp_servers(vec![]),
             Self::OpenCode(_, _) | Self::Harness(_) => request,
@@ -369,6 +372,8 @@ mod tests {
                 ("OpenCode", "2.4.1", Some(NativeProfile::Legacy240), false),
                 ("OpenCode", "2.4.0", Some(NativeProfile::CURRENT), true),
                 ("OpenCode", "2.4.1", Some(NativeProfile::CURRENT), true),
+                ("OpenCode", "2.4.2", Some(NativeProfile::Session242), true),
+                ("OpenCode", "2.4.1", Some(NativeProfile::Session242), false),
             ] {
                 for (initial, response, setter, mode_allowed) in [
                     (
@@ -415,7 +420,13 @@ mod tests {
                         true,
                         false,
                     ),
+                    ("resume_rejected", json!({}), false, false),
+                    ("canceled_at_gate", json!({}), false, false),
                 ] {
+                    let resume = profile == Some(NativeProfile::Session242);
+                    if !resume && matches!(initial, "resume_rejected" | "canceled_at_gate") {
+                        continue;
+                    }
                     let (sent, mut requests) = mpsc::channel::<String>(8);
                     let (answers, incoming) = mpsc::unbounded::<io::Result<String>>();
                     let transport = Lines::new(
@@ -450,6 +461,7 @@ mod tests {
                             .starts_with("model_reset")
                             .then(|| "route/wanted".into()),
                         native_access: Some(Access::OpenCode(access, profile)),
+                        prepared_opencode_session: resume.then(|| "owned-opencode".into()),
                         purpose: super::super::AcpSessionPurpose::Execute,
                         workflow_executor: None,
                     };
@@ -462,14 +474,26 @@ mod tests {
                             let method=request["method"].as_str().unwrap();methods.push(method.to_owned());
                             let payload=match method {
                                 "initialize"=>json!({"protocolVersion":1,"agentInfo":{"name":name,"version":version}}),
-                                "session/new"=>{
-                                    assert!(allowed,"unsupported adapter reached session/new");
-                                    let servers=request["params"]["mcpServers"].as_array().unwrap();
-                                    assert_eq!(servers.len(),if access==managed::ExecutionAccess::ReadOnly {0} else {1});
+                                "session/new" | "session/resume"=>{
+                                    assert!(allowed,"unsupported adapter reached session setup");
+                                    assert_eq!(method, if resume {"session/resume"} else {"session/new"});
+                                    let servers=request["params"]["mcpServers"].as_array().map_or(0, Vec::len);
+                                    assert_eq!(servers,if access==managed::ExecutionAccess::ReadOnly {0} else {1});
                                     assert!(request["params"]["_meta"].is_null());
+                                    if resume {
+                                        assert_eq!(request["params"]["sessionId"], "owned-opencode");
+                                        assert_eq!(request["params"]["cwd"], json!(super::super::opencode_session::wire_workspace(&plan.workspace).unwrap()));
+                                        assert!(request["params"]["additionalDirectories"].is_null());
+                                    }
                                     let mut options=if initial=="missing" {json!([])} else {mode_options(if initial=="plan" {"plan"} else {"build"})};
                                     if initial.starts_with("model_reset") {options.as_array_mut().unwrap().push(model_option("route/original"));}
-                                    json!({"sessionId":"owned-opencode","configOptions":options})
+                                    if initial == "resume_rejected" {
+                                        json!({"error":{"code":-32602,"message":"session does not belong to cwd"}})
+                                    } else if resume {
+                                        json!({"configOptions":options})
+                                    } else {
+                                        json!({"sessionId":"owned-opencode","configOptions":options})
+                                    }
                                 },
                                 "session/set_config_option"=>{
                                     assert!(allowed);assert_eq!(request["params"]["sessionId"],"owned-opencode");
@@ -492,14 +516,40 @@ mod tests {
                             answers.unbounded_send(Ok(frame.to_string())).unwrap();
                         }
                     };
-                    futures::pin_mut!(client,peer);
-                    match tokio::time::timeout(Duration::from_secs(5),futures::future::select(client,peer)).await.expect("OpenCode permissions dialogue timed out") {
+                    let gate = async {
+                        loop {
+                            let permit = shared.before_prompt.lock().unwrap().take();
+                            if let Some(permit) = permit {
+                                if initial != "canceled_at_gate" {
+                                    permit.send(()).unwrap();
+                                }
+                                return;
+                            }
+                            tokio::time::sleep(Duration::from_millis(1)).await;
+                        }
+                    };
+                    let driver = async {
+                        futures::pin_mut!(peer,gate);
+                        match futures::future::select(peer,gate).await {
+                            Either::Left(((),_)) => {},
+                            Either::Right(((),peer)) => peer.await,
+                        }
+                    };
+                    futures::pin_mut!(client,driver);
+                    match tokio::time::timeout(Duration::from_secs(5),futures::future::select(client,driver)).await.expect("OpenCode permissions dialogue timed out") {
                         Either::Left((result,_))=>result.unwrap(),
                         Either::Right(((),_))=>panic!("OpenCode transport ended prematurely"),
                     }
                 });
                     if allowed {
-                        let mut expected = vec!["initialize", "session/new"];
+                        let mut expected = vec![
+                            "initialize",
+                            if resume {
+                                "session/resume"
+                            } else {
+                                "session/new"
+                            },
+                        ];
                         if initial.starts_with("model_reset") {
                             expected.push("session/set_config_option");
                         }
@@ -514,7 +564,11 @@ mod tests {
                             );
                         } else {
                             assert!(outcome.err().unwrap().starts_with(
-                                if initial.starts_with("model_reset") {
+                                if initial == "resume_rejected" {
+                                    "OPENCODE_SESSION_RESUME_UNCONFIRMED"
+                                } else if initial == "canceled_at_gate" {
+                                    "OPENCODE_SESSION_PROMPT_NOT_AUTHORIZED"
+                                } else if initial.starts_with("model_reset") {
                                     "OPENCODE_NATIVE_MODEL_UNCONFIRMED"
                                 } else if setter {
                                     "OPENCODE_NATIVE_MODE_UNCONFIRMED"

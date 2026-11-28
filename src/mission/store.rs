@@ -7954,7 +7954,7 @@ fn effective_wait_on(
     // of already-admitted verification does not hide its only recovery action.
     let admitted_verification = verifying && owned_pending_verification_on(connection, mission)?;
     let environment = associated && runtime_blocked_on(connection, mission)?;
-    let budget_reason = if associated {
+    let budget_reason = if associated && mission.status != MissionStatus::Completed {
         budget_exhaustion_reason_on(connection, mission)?.or_else(|| {
             mission
                 .budget
@@ -12872,6 +12872,34 @@ mod tests {
             .unwrap_err()
             .to_string()
             .contains("conflicting evidence"));
+
+        // Reading a finished Mission long after confirmation must not make it
+        // appear to have exceeded a still-running budget.
+        let mut expired_confirmation = completed.confirmation.unwrap();
+        expired_confirmation.confirmed_at = (Utc::now() - chrono::Duration::days(2)).to_rfc3339();
+        store
+            .connection()
+            .unwrap()
+            .execute(
+                "UPDATE mission_runs SET confirmation_json=?2 WHERE mission_id=?1",
+                params![
+                    created.mission_id,
+                    serde_json::to_string(&expired_confirmation).unwrap()
+                ],
+            )
+            .unwrap();
+        let historical = store.get(&created.mission_id).unwrap();
+        assert_eq!(historical.status, MissionStatus::Completed);
+        assert!(store
+            .budget_exhaustion_reason(&historical)
+            .unwrap()
+            .is_some_and(|reason| reason.contains("达到时限上限")));
+        let wait = historical.effective_wait.unwrap();
+        assert_eq!(wait.reason, "not_waiting");
+        assert_eq!(wait.budget_reason, None);
+        assert!(!wait.can_increase_budget);
+        assert!(!wait.can_resume);
+
         let second_claim = store
             .begin_task_attempt(&second.mission_id, "fix", "run-second")
             .unwrap();

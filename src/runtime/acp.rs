@@ -1,9 +1,10 @@
 use agent_client_protocol::schema::v1::{
     CancelNotification, ContentBlock, EnvVariable, Implementation, InitializeRequest, McpServer,
     McpServerStdio, NewSessionRequest, PromptRequest, RequestPermissionOutcome,
-    RequestPermissionRequest, RequestPermissionResponse, SelectedPermissionOutcome,
-    SessionConfigKind, SessionConfigOptionCategory, SessionConfigOptionValue,
-    SessionConfigSelectOptions, SessionNotification, SetSessionConfigOptionRequest, TextContent,
+    RequestPermissionRequest, RequestPermissionResponse, ResumeSessionRequest,
+    SelectedPermissionOutcome, SessionConfigKind, SessionConfigOptionCategory,
+    SessionConfigOptionValue, SessionConfigSelectOptions, SessionNotification,
+    SetSessionConfigOptionRequest, TextContent,
 };
 use agent_client_protocol::schema::ProtocolVersion;
 use agent_client_protocol::{
@@ -41,6 +42,7 @@ pub(crate) mod deepseek_chat_only;
 pub(crate) mod deepseek_harness;
 mod installation;
 mod launch;
+mod opencode_session;
 pub(crate) use launch::Executable;
 #[cfg(test)]
 mod final_message_tests;
@@ -322,6 +324,8 @@ struct AcpSessionShared {
     initialization: Mutex<Option<Value>>,
     launch: Mutex<Option<Value>>,
     review_invocation: Mutex<Option<Value>>,
+    /// OpenCode's prepared session waits for the owner's live check before prompting.
+    before_prompt: Mutex<Option<futures::channel::oneshot::Sender<()>>>,
     /// 协商出的 session id：只有拿到它，取消时才能发 session/cancel。
     session_id: Mutex<Option<String>>,
     /// Usage is an optional wire extension. Accept it only from the prompt response.
@@ -514,6 +518,7 @@ struct AcpSessionPlan {
     /// `session/set_config_option`；未声明保持客户端自己的当前模型。
     requested_model: Option<String>,
     native_access: Option<workflow_access::Access>,
+    prepared_opencode_session: Option<String>,
     purpose: AcpSessionPurpose,
     workflow_executor: Option<WorkflowExecutorLaunch>,
 }
@@ -1116,6 +1121,7 @@ fn run_session(
         _ => configured_policy,
     };
     let timeout = Duration::from_secs(timeout_seconds.max(1));
+    let started = Instant::now();
     let attribution = AcpAttribution {
         provider: provider.to_string(),
         run_id: run_id.to_string(),
@@ -1135,6 +1141,52 @@ fn run_session(
             "requested_model": requested_model,
         }),
     );
+    if observation
+        .as_ref()
+        .is_some_and(|binding| binding.provider != provider)
+    {
+        return Err("ACP_NATIVE_EVENTS_PROVIDER_MISMATCH".into());
+    }
+    let observed = observation.is_some();
+    let mut events = observation
+        .as_ref()
+        .map(workflow_events::Recorder::begin)
+        .transpose()?;
+    let mut workflow_executor = executor.map(|context| WorkflowExecutorLaunch {
+        context,
+        binding: None,
+    });
+    let prepared_opencode_session = if let Some(workflow_access::Access::OpenCode(
+        access,
+        Some(opencode_policy::NativeProfile::Session242),
+    )) = native_access
+    {
+        // Scheduled planning already holds its own durable intent and plan lock.
+        let original_plan = access == managed::ExecutionAccess::ReadOnly
+            && mcp.is_none()
+            && run_id.ends_with(":PLAN")
+            && observation
+                .as_ref()
+                .is_some_and(|binding| binding.identity.strip_suffix(":1") == Some(run_id));
+        if runtime_instance_id.is_none() || (workflow_executor.is_none() && !original_plan) {
+            return Err("OPENCODE_SESSION_WORKFLOW_BINDING_REQUIRED".into());
+        }
+        let events = events
+            .as_mut()
+            .ok_or("OPENCODE_SESSION_WORKFLOW_BINDING_REQUIRED")?;
+        if let Some(executor) = workflow_executor.as_mut() {
+            let binding = launch.workflow_binding(provider, workspace, runtime_instance_id)?;
+            executor.context.observe(&binding, false)?;
+            executor.binding = Some(binding);
+        }
+        let session =
+            launch.prepare_opencode_session(workspace, access, started, timeout, is_canceled)?;
+        events.bind_session(&session)?;
+        opencode_session::require_active(is_canceled, started, timeout)?;
+        Some(session)
+    } else {
+        None
+    };
     let plan = AcpSessionPlan {
         runtime_instance_id: runtime_instance_id.map(str::to_owned),
         workspace: workspace.to_path_buf(),
@@ -1146,26 +1198,18 @@ fn run_session(
             .filter(|value| !value.is_empty())
             .map(str::to_string),
         native_access,
+        prepared_opencode_session,
         purpose: AcpSessionPurpose::Execute,
-        workflow_executor: executor.map(|context| WorkflowExecutorLaunch {
-            context,
-            binding: None,
-        }),
+        workflow_executor,
         mcp,
     };
-    if observation
-        .as_ref()
-        .is_some_and(|binding| binding.provider != provider)
-    {
-        return Err("ACP_NATIVE_EVENTS_PROVIDER_MISMATCH".into());
-    }
-    let observed = observation.is_some();
-    let events = observation
-        .as_ref()
-        .map(workflow_events::Recorder::begin)
-        .transpose()?;
     let mut process = AcpProcess::spawn_prepared(launch, plan, trace.clone(), events)?;
-    let outcome = match process.drive(timeout, is_canceled) {
+    let transport_timeout = if native_profile == Some(opencode_policy::NativeProfile::Session242) {
+        timeout.saturating_sub(started.elapsed())
+    } else {
+        timeout
+    };
+    let outcome = match process.drive(transport_timeout, is_canceled) {
         Ok(outcome) => outcome,
         Err(error) => {
             let shared = process.shared.clone();
@@ -1364,6 +1408,11 @@ impl AcpProcess {
                         };
                         // Bind the ID before flushing, so a fast reply cannot race attribution.
                         if let Some(frame) = &frame {
+                            if frame["method"] == "session/prompt"
+                                && writer_shared.aborted.load(Ordering::SeqCst)
+                            {
+                                continue;
+                            }
                             if let Err(message) =
                                 writer_shared.observe_wire(true, frame, line.as_bytes())
                             {
@@ -1560,14 +1609,32 @@ impl AcpProcess {
             if let Some(message) = self.shared.failure_text() {
                 return Err(message.into());
             }
-            if is_canceled()? {
-                let message = format!("ACP {} was canceled", self.shared.phase());
-                return Err(self.abort("canceled", message));
+            match is_canceled() {
+                Ok(false) => {}
+                Ok(true) => {
+                    let message = format!("ACP {} was canceled", self.shared.phase());
+                    return Err(self.abort("canceled", message));
+                }
+                Err(error) => return Err(self.abort("authority_unavailable", error.to_string())),
             }
             let remaining = timeout.saturating_sub(started.elapsed());
             if remaining.is_zero() {
                 let message = format!("ACP {} timed out", self.shared.phase());
                 return Err(self.abort("timeout", message));
+            }
+            let before_prompt = self
+                .shared
+                .before_prompt
+                .lock()
+                .map_err(|_| "OPENCODE_SESSION_PROMPT_GATE_UNAVAILABLE")?
+                .take();
+            if let Some(permit) = before_prompt {
+                // The gate may have appeared during the poll above.
+                if let Err(error) = opencode_session::require_active(is_canceled, started, timeout)
+                {
+                    return Err(self.abort("before_prompt", error.to_string()));
+                }
+                let _ = permit.send(());
             }
             match self
                 .outcome
@@ -1631,6 +1698,10 @@ impl AcpProcess {
     }
 
     fn finish(mut self) -> Result<String, Box<dyn Error>> {
+        self.shared.aborted.store(true, Ordering::SeqCst);
+        if let Ok(mut before_prompt) = self.shared.before_prompt.lock() {
+            before_prompt.take();
+        }
         // 先松开 SDK 的出站通道与 stdin：连接线程要等 stdout EOF 才返回，
         // 先关掉 stdin 让对端退出，再终止进程，join 才不会挂住。
         self.outgoing.take();
@@ -1804,16 +1875,39 @@ async fn drive_session(
     if let Some(access) = plan.native_access {
         new_session = access.prepare_session(new_session);
     }
-    let session = cx
-        .send_request(new_session)
-        .block_task()
-        .await
-        .map_err(|error| process::summarize_output(&error.to_string(), 2_000))?;
-    let session_id = session.session_id.0.to_string();
+    let (session_id, mut config_options) = if let Some(session_id) = &plan.prepared_opencode_session
+    {
+        shared.set_phase("session/resume");
+        let workspace = opencode_session::wire_workspace(&new_session.cwd)
+            .map_err(|error| error.to_string())?;
+        let resumed = cx
+            .send_request(
+                ResumeSessionRequest::new(session_id.clone(), workspace)
+                    .mcp_servers(new_session.mcp_servers),
+            )
+            .block_task()
+            .await
+            .map_err(|error| {
+                format!(
+                    "OPENCODE_SESSION_RESUME_UNCONFIRMED: {}",
+                    process::summarize_output(&error.to_string(), 2_000)
+                )
+            })?;
+        (session_id.clone(), resumed.config_options)
+    } else {
+        let session = cx
+            .send_request(new_session)
+            .block_task()
+            .await
+            .map_err(|error| process::summarize_output(&error.to_string(), 2_000))?;
+        (session.session_id.0.to_string(), session.config_options)
+    };
     if session_id.trim().is_empty() {
         return Err("ACP agent returned an empty session ID".into());
     }
-    shared.bind_event_session(&session_id)?;
+    if plan.prepared_opencode_session.is_none() {
+        shared.bind_event_session(&session_id)?;
+    }
     let mut session_slot = shared
         .session_id
         .lock()
@@ -1823,7 +1917,6 @@ async fn drive_session(
 
     // 步骤声明了模型：先看客户端在 session/new 里报了什么，再决定能不能切。
     // 必须在 session/prompt 之前完成——prompt 一旦发出，模型已经开始了。
-    let mut config_options = session.config_options;
     let model_config = select_model_config_option(config_options.as_deref());
     trace.event(
         "session_config",
@@ -1975,10 +2068,13 @@ async fn drive_session(
                 config_options = Some(applied.config_options);
             }
             trace.event("native_agent_mode_applied", json!({"mode":"build"}));
-            // Process-local native overlay, not an ACP mode-setter receipt. The
-            // supported adapter identity was checked before session/new.
+            // This records the independently pinned native permission rules.
             trace.event(
-                "native_permission_overlay_applied",
+                if plan.prepared_opencode_session.is_some() {
+                    "native_session_permissions_read_back"
+                } else {
+                    "native_permission_overlay_applied"
+                },
                 json!({"mode": access.as_str()}),
             );
             Some(access.as_str().to_owned())
@@ -2018,6 +2114,24 @@ async fn drive_session(
         .review_invocation
         .lock()
         .map_err(|_| "ACP review invocation observation unavailable")? = review_invocation;
+    if plan.prepared_opencode_session.is_some() {
+        shared.set_phase("before_session_prompt");
+        let (permit, wait) = futures::channel::oneshot::channel();
+        let mut before_prompt = shared
+            .before_prompt
+            .lock()
+            .map_err(|_| "OPENCODE_SESSION_PROMPT_GATE_UNAVAILABLE")?;
+        if shared.aborted.load(Ordering::SeqCst) {
+            return Err("OPENCODE_SESSION_PROMPT_NOT_AUTHORIZED".into());
+        }
+        *before_prompt = Some(permit);
+        drop(before_prompt);
+        wait.await
+            .map_err(|_| "OPENCODE_SESSION_PROMPT_NOT_AUTHORIZED")?;
+        if shared.aborted.load(Ordering::SeqCst) {
+            return Err("OPENCODE_SESSION_PROMPT_NOT_AUTHORIZED".into());
+        }
+    }
     shared.set_phase("session/prompt");
     let prompt = cx
         .send_request(PromptRequest::new(
@@ -2742,6 +2856,7 @@ mod tests {
                 mcp: None,
                 requested_model: Some(wanted.into()),
                 native_access: None,
+                prepared_opencode_session: None,
                 purpose: AcpSessionPurpose::Execute,
                 workflow_executor: None,
             };

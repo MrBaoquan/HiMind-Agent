@@ -650,6 +650,7 @@ emit({jsonrpc:'2.0',method:'session/update',params:{sessionId:'foreign-session',
                     super::super::managed::ExecutionAccess::ReadOnly,
                     None,
                 )),
+                prepared_opencode_session: None,
                 purpose: super::super::AcpSessionPurpose::Execute,
                 workflow_executor: None,
             };

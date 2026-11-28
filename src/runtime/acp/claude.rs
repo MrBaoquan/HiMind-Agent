@@ -366,6 +366,7 @@ mod tests {
                 mcp: None,
                 requested_model: model_change.then(|| "new-model".into()),
                 native_access: Some(super::super::workflow_access::Access::Claude(access)),
+                prepared_opencode_session: None,
                 purpose: super::super::AcpSessionPurpose::Execute,
                 workflow_executor: None,
             };
