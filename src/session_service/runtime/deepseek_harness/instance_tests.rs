@@ -169,14 +169,23 @@ fn two_selected_profiles_use_separate_owners_and_durable_requests_without_defaul
     let mut controllers = Controllers::default();
     controllers.start(&fixture.workspace, "acp.selected-a");
     controllers.start(&fixture.workspace, "acp.selected-b");
+    let windows_workspace = fixture.workspace.replace('/', "\\");
     let create = |id: &str, instance: &str| {
+        let workspace = if cfg!(windows) && instance == "acp.selected-a" {
+            &windows_workspace
+        } else {
+            &fixture.workspace
+        };
         crate::session_service::invoke(
             "managed_create",
-            &json!({"workspace_root":fixture.workspace,"runtime_provider":"acp.opencode","runtime_instance_id":instance,"execution_access":"read_only","request_id":id}),
+            &json!({"workspace_root":workspace,"runtime_provider":"acp.opencode","runtime_instance_id":instance,"execution_access":"read_only","request_id":id}),
         )
     };
     let a = create("selected-create-a", "acp.selected-a").unwrap();
     let b = create("selected-create-b", "acp.selected-b").unwrap();
+    if cfg!(windows) {
+        assert_eq!(a["session"]["workspace_ref"], windows_workspace);
+    }
     let sa = a["session"]["session_id"].as_str().unwrap();
     let sb = b["session"]["session_id"].as_str().unwrap();
     let ledger = LocalRunLedger::open_default().unwrap();

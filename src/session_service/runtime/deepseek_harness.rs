@@ -154,11 +154,13 @@ fn recorded_instance(
         .get_session_binding(session_id)
         .map_err(|_| "SESSION_EXECUTOR_BINDING_INVALID")?
         .ok_or("DEEPSEEK_HARNESS_SESSION_NOT_FOUND")?;
+    let workspace = crate::workspace_registry::normalize_path(workspace)?;
     if reference.runtime_provider != backend.provider()
         || !reference
             .workspace_ref
             .as_deref()
-            .is_some_and(|scope| crate::workspace_registry::paths_equal(scope, workspace))
+            .and_then(|scope| crate::workspace_registry::normalize_path(scope).ok())
+            .is_some_and(|scope| crate::workspace_registry::paths_equal(&scope, &workspace))
     {
         return Err("SESSION_WORKSPACE_MISMATCH".into());
     }
