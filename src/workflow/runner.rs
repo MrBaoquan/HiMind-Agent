@@ -564,26 +564,6 @@ impl<'run> WorkflowStepAttempt<'run> {
         )
     }
 
-    #[cfg(windows)]
-    pub(crate) fn commit_private_mission_review(
-        &self,
-        report: &mut crate::runtime::codex_candidate::ReadonlyReviewReport,
-        verify_mission_claim: impl FnOnce(&MissionProposalBinding) -> Result<(), Box<dyn Error>>,
-    ) -> Result<LocalRun, Box<dyn Error>> {
-        let binding = report.binding();
-        if !self.private_delivery
-            || !binding.is_readonly_review()
-            || binding.run_id != self.lease.run_id
-            || binding.step_id != self.step_id
-            || binding.attempt != self.attempt
-        {
-            return Err("WORKFLOW_PRIVATE_MISSION_ATTEMPT_MISMATCH".into());
-        }
-        self.lease
-            .ledger
-            .commit_readonly_review(report, &self.lease.owner, verify_mission_claim)
-    }
-
     pub(crate) fn require_active(
         &self,
         ledger: &LocalRunLedger,
@@ -929,18 +909,6 @@ impl WorkflowRunner {
     ) -> Result<LocalRun, Box<dyn Error>> {
         self.ledger
             .finalize_native_terminal(terminal, verify_mission_claim)
-    }
-
-    /// A fresh owner may project only this original sealed reviewer fact.
-    #[cfg(windows)]
-    pub(crate) fn finalize_private_mission_review(
-        &self,
-        report: &mut crate::runtime::codex_candidate::ReadonlyReviewReport,
-        verify_mission_claim: impl FnOnce(&MissionProposalBinding) -> Result<(), Box<dyn Error>>,
-    ) -> Result<LocalRun, Box<dyn Error>> {
-        let lease = RunLeaseGuard::acquire(self.ledger.clone(), &report.binding().run_id)?;
-        self.ledger
-            .commit_readonly_review(report, &lease.owner, verify_mission_claim)
     }
 
     pub(crate) fn open_default() -> Result<Self, Box<dyn Error>> {

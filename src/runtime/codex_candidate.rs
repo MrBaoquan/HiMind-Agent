@@ -44,10 +44,7 @@ pub(crate) use readonly_review::test_report as test_readonly_review_report;
 #[allow(dead_code)]
 mod sparse_application;
 #[cfg(windows)]
-pub(crate) use readonly_review::{
-    first as execute_confirmed_mission_review, readback as readback_confirmed_mission_review,
-    ReadonlyReviewReport,
-};
+pub(crate) use readonly_review::ReadonlyReviewReport;
 #[cfg(windows)]
 pub(crate) use sparse_application::VerifiedSparseApplication;
 #[allow(dead_code)]

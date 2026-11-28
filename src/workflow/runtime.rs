@@ -7,13 +7,9 @@ use crate::runtime::{codex, copilot, process};
 use crate::Options;
 
 mod mission_codex_authority;
-#[cfg(windows)]
-mod mission_codex_review;
 mod mission_native_authority;
 #[cfg(windows)]
 pub(crate) use mission_codex_authority::ConfirmedCodexImplementation;
-#[cfg(windows)]
-pub(crate) use mission_codex_review::ConfirmedCodexReview;
 
 const RUNTIME_OUTPUT_LIMIT: usize = 64 * 1024;
 const DEFAULT_RUNTIME_TIMEOUT_SECONDS: u64 = 2 * 60 * 60;
