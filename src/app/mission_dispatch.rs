@@ -16,10 +16,6 @@ use crate::workflow::{
 };
 use crate::Options;
 
-#[cfg(windows)]
-mod codex_implementation;
-#[cfg(windows)]
-mod codex_review;
 mod verification_execution_evidence;
 mod verification_report_evidence;
 
@@ -1090,19 +1086,12 @@ impl RuntimeStepExecutor<'_> {
 fn implementation_executor<'a>(
     options: &'a Options,
     mission: &crate::mission::MissionView,
-    task_id: &str,
+    _task_id: &str,
     lease: Option<&'a crate::workspace_lease::RuntimeLeaseGuard>,
 ) -> Result<Box<dyn WorkflowStepExecutor + 'a>, Box<dyn Error>> {
-    #[cfg(windows)]
-    if codex_implementation::selected(mission, task_id)? {
-        // A matching scheduled implementation cannot fall back to direct CLI
-        // writes when its prepared workspace or live lease is unavailable.
-        return Ok(Box::new(codex_implementation::Executor::new(
-            mission, task_id, lease,
-        )?));
+    if crate::mission::is_retired_scheduled_execution(mission) {
+        return Err("原有定时任务执行方式已退役，请在定时计划中选择原生执行权限".into());
     }
-    #[cfg(not(windows))]
-    let _ = task_id;
     Ok(Box::new(
         mission_executor(options, mission).with_lease(lease),
     ))
@@ -1111,17 +1100,12 @@ fn implementation_executor<'a>(
 fn verification_executor<'a>(
     options: &'a Options,
     mission: &crate::mission::MissionView,
-    task_id: &str,
+    _task_id: &str,
     lease: Option<&'a crate::workspace_lease::RuntimeLeaseGuard>,
 ) -> Result<Box<dyn WorkflowStepExecutor + 'a>, Box<dyn Error>> {
-    #[cfg(windows)]
-    if codex_review::selected(mission)? {
-        return Ok(Box::new(codex_review::Executor::new(
-            mission, task_id, lease,
-        )?));
+    if crate::mission::is_retired_scheduled_execution(mission) {
+        return Err("原有定时任务执行方式已退役，请在定时计划中选择原生执行权限".into());
     }
-    #[cfg(not(windows))]
-    let _ = task_id;
     Ok(Box::new(
         mission_executor(options, mission).with_lease(lease),
     ))
@@ -1423,18 +1407,8 @@ fn resume_or_reconcile_attempt(
         return Ok(uncertain_delivery_report(&run));
     }
     if run.awaits_delivery_reconciliation() {
-        #[cfg(windows)]
-        match codex_implementation::reconcile(store, mission, pending, &run, runtime_lease.as_ref())
-        {
-            Ok(Some(recovered)) => run = recovered,
-            Ok(None) => return Ok(uncertain_delivery_report(&run)),
-            Err(error) => {
-                let mut report = uncertain_delivery_report(&run);
-                report["reconciliation_error"] = json!(error.to_string());
-                return Ok(report);
-            }
-        }
-        #[cfg(not(windows))]
+        // An unknown original delivery remains held. Retired host patch
+        // application cannot turn it into a result or authorize another send.
         return Ok(uncertain_delivery_report(&run));
     }
     match run.status {
@@ -1915,24 +1889,7 @@ fn run_verification_inner(
         "workflow_run_{}_verify{suffix}",
         store.implementation_request_id(&mission.mission_id, &task.id)?
     );
-    let mut existing = ledger.get_run(&expected_verification_id)?;
-    #[cfg(windows)]
-    if options.is_some()
-        && existing
-            .as_ref()
-            .is_some_and(|run| run.awaits_delivery_reconciliation())
-    {
-        let original = existing.as_ref().ok_or("original review run missing")?;
-        match codex_review::reconcile(store, mission, pending, original, runtime_lease.as_ref()) {
-            Ok(Some(recovered)) => existing = Some(recovered),
-            Ok(None) => return Ok(uncertain_delivery_report(original)),
-            Err(error) => {
-                let mut report = uncertain_delivery_report(original);
-                report["reconciliation_error"] = json!(error.to_string());
-                return Ok(report);
-            }
-        }
-    }
+    let existing = ledger.get_run(&expected_verification_id)?;
     if let Some(current) = &existing {
         if current.awaits_delivery_reconciliation() {
             return Ok(uncertain_delivery_report(current));
@@ -4527,6 +4484,61 @@ mod tests {
         )
         .unwrap();
         (store, active, task, package)
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn retired_scheduled_routes_refuse_before_transport_and_preserve_original_state() {
+        use crate::runtime::process::codex_test_support::Environment;
+        let _lock = crate::store::paths::test_env_lock();
+        let env = Environment::new();
+        let (store, mut mission, task, package) = cli_mission(&env.root);
+        let ledger = crate::store::local_runs::LocalRunLedger::open_default().unwrap();
+        let options = crate::Options::from_env();
+        for source in ["scheduler", "scheduler-candidate"] {
+            mission.handoff = Some(
+                serde_json::from_value(json!({
+                    "idempotency_key":"retired-route", "source_client":source,
+                    "source_reference":"retired-occurrence", "request_sha256":"a".repeat(64),
+                    "received_at":"2026-11-28T00:00:00Z"
+                }))
+                .unwrap(),
+            );
+            let db = rusqlite::Connection::open(
+                crate::store::paths::agent_home().join("mission-runs.sqlite3"),
+            )
+            .unwrap();
+            db.execute(
+                "UPDATE mission_runs SET handoff_json=?1 WHERE mission_id=?2",
+                rusqlite::params![
+                    serde_json::to_string(&mission.handoff).unwrap(),
+                    mission.mission_id
+                ],
+            )
+            .unwrap();
+            drop(db);
+            let before = serde_json::to_value(store.get(&mission.mission_id).unwrap()).unwrap();
+            assert!(super::implementation_executor(&options, &mission, &task.id, None).is_err());
+            assert!(super::verification_executor(&options, &mission, &task.id, None).is_err());
+            let error = crate::workflow::execute_runtime_step(
+                &package,
+                &package.steps[0],
+                &json!({"mission_id":mission.mission_id,"task_id":task.id}),
+                Some(&options),
+                &|| Ok(false),
+            )
+            .unwrap_err();
+            assert!(error.to_string().contains("已退役"), "{error}");
+            assert_eq!(
+                serde_json::to_value(store.get(&mission.mission_id).unwrap()).unwrap(),
+                before
+            );
+            assert!(ledger.list_runs(10).unwrap().is_empty());
+            assert_eq!(
+                std::fs::read_to_string(env.root.join("read.txt")).unwrap(),
+                "fixture"
+            );
+        }
     }
 
     #[cfg(windows)]

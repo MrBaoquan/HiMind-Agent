@@ -888,6 +888,11 @@ fn scheduled_candidate_runtime(
     }
     let store = crate::mission::MissionStore::open_default()?;
     let mission = store.get(id)?;
+    // Direct Workflow entry must obey the same retirement boundary as Mission
+    // dispatch, before candidate preparation or any native process is opened.
+    if crate::mission::is_retired_scheduled_execution(&mission) {
+        return Err("原有定时任务执行方式已退役，请在定时计划中选择原生执行权限".into());
+    }
     if let Some(receipt) = store.require_confirmed_draft_workspace(&mission)? {
         return human_confirmed_candidate_runtime(
             package,
