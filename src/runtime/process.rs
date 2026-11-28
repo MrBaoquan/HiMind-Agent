@@ -1545,6 +1545,9 @@ fn main() {
  writeln!(invocations,"exec").unwrap();
  if has("stderr_config_failure") {eprintln!("Error loading configuration: unknown field fixture-private-secret");std::process::exit(1);}
  if has("stderr_auth_failure") {eprintln!("HTTP 401 fixture-private-secret");std::process::exit(1);}
+ if has("stderr_stdin_failure") {eprintln!("No prompt provided via stdin.");std::process::exit(1);}
+ if has("stderr_schema_failure") {eprintln!("Failed to read output schema file fixture-private-secret");std::process::exit(1);}
+ if has("stderr_output_failure") {eprintln!("Failed to open last message file fixture-private-secret");std::process::exit(1);}
  if has("stderr_unknown_failure") {eprintln!("fixture-private-secret");std::process::exit(1);}
  if has("stderr_empty_failure") {std::process::exit(1);}
  if has("immediate_tree_exit") || has("immediate_tree_wait") {

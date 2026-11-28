@@ -486,28 +486,6 @@ impl<'run> WorkflowStepAttempt<'run> {
             .reserve_mission_proposal(binding, &self.lease.owner)
     }
 
-    #[cfg(windows)]
-    #[allow(dead_code)] // The qualified App Server adapter supplies this receipt.
-    pub(crate) fn commit_private_mission_implementation(
-        &self,
-        completion: &mut crate::runtime::codex_candidate::VerifiedSparseApplication,
-        verify_mission_claim: impl FnOnce(&MissionProposalBinding) -> Result<(), Box<dyn Error>>,
-    ) -> Result<LocalRun, Box<dyn Error>> {
-        let binding = completion.binding();
-        if !self.private_delivery
-            || binding.run_id != self.lease.run_id
-            || binding.step_id != self.step_id
-            || binding.attempt != self.attempt
-        {
-            return Err("WORKFLOW_PRIVATE_MISSION_ATTEMPT_MISMATCH".into());
-        }
-        self.lease.ledger.commit_sparse_implementation(
-            completion,
-            &self.lease.owner,
-            verify_mission_claim,
-        )
-    }
-
     pub(crate) fn require_active(
         &self,
         ledger: &LocalRunLedger,
@@ -828,19 +806,6 @@ impl WorkflowRunner {
             &run.workspace_ref,
         )?;
         Ok(observation)
-    }
-
-    /// Finalize an already applied private step under a fresh run lease. The
-    /// dispatcher still has to hold its Mission claim and workspace lease.
-    #[cfg(windows)]
-    #[allow(dead_code)] // The Mission restart coordinator supplies this receipt.
-    pub(crate) fn finalize_private_mission_readback(
-        &self,
-        completion: &mut crate::runtime::codex_candidate::VerifiedSparseApplication,
-        verify_mission_claim: impl FnOnce(&MissionProposalBinding) -> Result<(), Box<dyn Error>>,
-    ) -> Result<LocalRun, Box<dyn Error>> {
-        self.ledger
-            .finalize_sparse_implementation(completion, verify_mission_claim)
     }
 
     /// Project only a strictly attested unsuccessful original native turn.

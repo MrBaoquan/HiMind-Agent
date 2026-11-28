@@ -1,6 +1,6 @@
 //! Retained persisted review-report transaction data.
 //! There is no active native sender or recovery driver for this type.
-use super::sparse_application::PinnedCandidate;
+use super::candidate_pins::PinnedCandidate;
 use super::sparse_edits::{self, DiskState, FrozenBatch};
 use crate::store::local_runs::mission_proposals::MissionProposalBinding;
 use serde::Deserialize;
@@ -74,7 +74,7 @@ pub(crate) fn test_report(
         .map(|file| file["path"].as_str().map(str::to_owned).ok_or(INVALID))
         .collect::<Result<Vec<_>, _>>()?;
     let paths = exact_paths(&paths)?;
-    let pins = PinnedCandidate::open(candidate, source, paths.iter().map(String::as_str), false)?;
+    let pins = PinnedCandidate::open(candidate, source, paths.iter().map(String::as_str))?;
     let mut result = ReadonlyReviewReport {
         binding,
         raw_answer,

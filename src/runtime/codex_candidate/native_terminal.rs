@@ -1,7 +1,7 @@
 //! Read-only proof of an unsuccessful original native turn. This value owns
 //! only read pins; it cannot send input, freeze a recipe or apply candidate edits.
+use super::candidate_pins::PinnedCandidate;
 use super::proposal_readback::{recovered_usage::RecoveredReadback, Observation};
-use super::sparse_application::PinnedCandidate;
 use super::sparse_edits::{Scope, WorkspaceBytes};
 use crate::agent_core_contracts::LocalRunExecutionPlan;
 use crate::store::local_runs::mission_proposals::{
@@ -133,7 +133,7 @@ pub(crate) fn test_native_terminal_scope(
     source: &std::path::Path,
 ) -> (String, String, String) {
     use super::sparse_edits::ApprovedFile;
-    let mut pins = PinnedCandidate::open(candidate, source, ["a.rs"], false).unwrap();
+    let mut pins = PinnedCandidate::open(candidate, source, ["a.rs"]).unwrap();
     let bytes = pins.current_bytes().unwrap();
     let current = &bytes["a.rs"];
     let hash = format!("{:x}", Sha256::digest(current));
@@ -168,7 +168,7 @@ pub(crate) fn test_native_terminal(
     VerifiedNativeTerminal::attest(
         &recovered,
         original,
-        PinnedCandidate::open(candidate, source, ["a.rs"], false)?,
+        PinnedCandidate::open(candidate, source, ["a.rs"])?,
         &["a.rs".into()],
         plan,
     )

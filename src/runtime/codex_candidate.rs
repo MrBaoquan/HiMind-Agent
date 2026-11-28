@@ -41,12 +41,9 @@ mod readonly_review;
 #[cfg(all(windows, test))]
 pub(crate) use readonly_review::test_report as test_readonly_review_report;
 #[cfg(windows)]
-#[allow(dead_code)]
-mod sparse_application;
+mod candidate_pins;
 #[cfg(windows)]
 pub(crate) use readonly_review::ReadonlyReviewReport;
-#[cfg(windows)]
-pub(crate) use sparse_application::VerifiedSparseApplication;
 #[allow(dead_code)]
 pub(crate) mod sparse_edits;
 

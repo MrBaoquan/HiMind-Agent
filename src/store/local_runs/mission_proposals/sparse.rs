@@ -1,5 +1,5 @@
-//! Freeze a qualified multi-file recipe under the existing one-use attempt.
-//! A saved recipe makes recovery possible; it is not a file-write grant.
+//! Freeze and read immutable multi-file receipts under the original attempt.
+//! Existing receipts remain readable but never grant physical file writes.
 use super::*;
 
 const CORRUPT: &str = "MISSION_SPARSE_RECEIPT_CORRUPT";
@@ -11,22 +11,6 @@ impl<'a> MissionProposalSentPermit<'a> {
         batch: &FrozenBatch,
     ) -> Result<MissionProposalObservation, Box<dyn Error>> {
         self.freeze_sparse_in_place(native_turn_id, batch)
-    }
-
-    /// Only the original live sender can receive a write-intent permit. A
-    /// frozen recipe discovered by observation can never construct this value.
-    pub(crate) fn freeze_sparse_for_application(
-        self,
-        native_turn_id: &str,
-        batch: &FrozenBatch,
-        pinned_scope_sha256: &str,
-    ) -> Result<FrozenSparseApplyPermit<'a>, Box<dyn Error>> {
-        self.0.binding.require_implementation()?;
-        if self.0.binding.pinned_scope_sha256.as_deref() != Some(pinned_scope_sha256) {
-            return Err("MISSION_SPARSE_PHYSICAL_SCOPE_MISMATCH".into());
-        }
-        let observation = self.freeze_sparse_in_place(native_turn_id, batch)?;
-        Ok(FrozenSparseApplyPermit::from_live(self, observation))
     }
 
     fn freeze_sparse_in_place(
@@ -164,76 +148,4 @@ fn sealed_for(
     Ok(read_usage(db, binding)?.is_some_and(|usage| {
         usage.native_turn_id == turn && usage.proposal_sha256.as_deref() == Some(answer_sha256)
     }))
-}
-
-/// Called only after the independent recovery authority validates the fresh
-/// observer, lease, original start and current Mission/workspace claim in tx.
-pub(super) fn freeze_recovered_in(
-    tx: &Transaction<'_>,
-    binding: &MissionProposalBinding,
-    expected: &MissionProposalObservation,
-    native_turn_id: &str,
-    batch: &FrozenBatch,
-) -> Result<MissionProposalObservation, Box<dyn Error>> {
-    binding.require_implementation()?;
-    if binding.scope_sha256.as_deref() != Some(batch.scope_sha256())
-        || expected.accepted_turn_id.as_deref() != Some(native_turn_id)
-        || !bounded_text(native_turn_id, MAX_ID)
-        || !sealed_for(tx, binding, native_turn_id, batch.answer_sha256())?
-    {
-        return Err("MISSION_SPARSE_NATIVE_TERMINAL_REQUIRED".into());
-    }
-    let body = batch.encode_receipt().ok_or(CORRUPT)?;
-    let body_hash = sha256(body.as_bytes());
-    if let Some(saved) = read_frozen(tx, binding, expected)? {
-        if saved.encode_receipt().as_deref() != Some(body.as_str())
-            || expected.terminal_sha256.as_deref() != Some(batch.answer_sha256())
-            || expected.target_sha256.as_deref() != Some(body_hash.as_str())
-        {
-            return Err(CORRUPT.into());
-        }
-        return Ok(expected.clone());
-    }
-    if expected.terminal_sha256.is_some() || expected.target_sha256.is_some() {
-        return Err(CORRUPT.into());
-    }
-    let frozen_at = unix_now_i64();
-    if tx.execute(
-        "UPDATE private_mission_proposals_v1 SET terminal_sha256=?5,target_sha256=?6,
-             replacement=x'',frozen_at=?7
-         WHERE run_id=?1 AND step_id=?2 AND attempt=?3 AND binding_sha256=?4
-             AND accepted_turn_id=?8 AND frozen_at IS NULL",
-        params![
-            binding.run_id,
-            binding.step_id,
-            binding.attempt,
-            expected.binding_sha256,
-            batch.answer_sha256(),
-            body_hash,
-            frozen_at,
-            native_turn_id
-        ],
-    )? != 1
-    {
-        return Err(CORRUPT.into());
-    }
-    tx.execute(
-        "INSERT INTO private_mission_sparse_batches_v1
-         (run_id,step_id,attempt,native_turn_id,body_json,body_sha256,frozen_at)
-         VALUES (?1,?2,?3,?4,?5,?6,?7)",
-        params![
-            binding.run_id,
-            binding.step_id,
-            binding.attempt,
-            native_turn_id,
-            body,
-            body_hash,
-            frozen_at
-        ],
-    )?;
-    Ok(MissionProposalObservation {
-        terminal_sha256: Some(batch.answer_sha256().into()),
-        target_sha256: Some(body_hash),
-        ..expected.clone()
-    })
 }

@@ -12,18 +12,13 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::error::Error;
 
-mod application;
+mod completion_boundary;
 #[cfg(windows)]
 mod native_terminal;
 pub(super) mod readonly_review;
-mod recovery;
 mod sparse;
 use crate::runtime::codex_candidate::sparse_edits::FrozenBatch;
-pub(crate) use application::{FrozenSparseApplyPermit, SparseApplicationState};
 pub(crate) use readonly_review::ReadonlyReviewReadback;
-#[cfg(test)]
-pub(crate) use recovery::test_recovery_sparse_permit;
-pub(crate) use recovery::RecoverySparseApplyPermit;
 
 const MAX_REPLACEMENT: usize = 8 * 1024;
 const MAX_ID: usize = 256;

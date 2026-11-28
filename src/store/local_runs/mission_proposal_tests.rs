@@ -276,30 +276,6 @@ fn token_totals(input_tokens: u64, output_tokens: u64) -> MissionProposalTokenTo
     }
 }
 
-#[cfg(windows)]
-pub(crate) fn pin_and_freeze_fixture<'a>(
-    ledger: &'a LocalRunLedger,
-    binding: &MissionProposalBinding,
-    pinned_sha256: &str,
-    batch: &FrozenBatch,
-) -> (String, FrozenSparseApplyPermit<'a>) {
-    let owner = establish(ledger, binding);
-    let permit = sent(ledger, binding, &owner);
-    permit.record_accepted_turn("turn-1").unwrap();
-    permit
-        .record_live_usage("session-1", "turn-1", token_totals(9, 4))
-        .unwrap();
-    permit
-        .seal_live_usage("session-1", "turn-1", batch.answer_sha256())
-        .unwrap();
-    (
-        owner,
-        permit
-            .freeze_sparse_for_application("turn-1", batch, pinned_sha256)
-            .unwrap(),
-    )
-}
-
 #[test]
 fn usage_cannot_be_sealed_by_an_unacknowledged_or_expired_attempt() {
     let dir = FixtureDir::create();

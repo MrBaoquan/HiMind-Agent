@@ -248,7 +248,7 @@ fn readonly_reservation_requires_precise_workflow_and_verifier_role() {
 
 #[test]
 fn readonly_sent_permits_cannot_freeze_single_file_or_sparse_recipes() {
-    for operation in 0..3 {
+    for operation in 0..2 {
         let fixture = Fixture::new();
         let sent = fixture.send(true);
         let recipe = batch();
@@ -267,11 +267,7 @@ fn readonly_sent_permits_cannot_freeze_single_file_or_sparse_recipes() {
                 })
                 .err()
                 .unwrap(),
-            1 => sent.freeze_sparse("turn-1", &recipe).err().unwrap(),
-            _ => sent
-                .freeze_sparse_for_application("turn-1", &recipe, &sha256(b"physical"))
-                .err()
-                .unwrap(),
+            _ => sent.freeze_sparse("turn-1", &recipe).err().unwrap(),
         };
         assert_eq!(
             error.to_string(),

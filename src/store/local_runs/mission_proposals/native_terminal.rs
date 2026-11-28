@@ -75,7 +75,7 @@ impl LocalRunLedger {
             return Err(FENCE.into());
         }
         require_unused(&tx, terminal)?;
-        application::require_completion_boundary(&tx, &binding, waiting)?;
+        completion_boundary::require_completion_boundary(&tx, &binding, waiting)?;
         // Independent stores only. The callback must not reopen LocalRun while
         // this write transaction holds the original attempt and stop fence.
         verify_mission_claim(&binding)?;

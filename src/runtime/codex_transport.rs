@@ -192,6 +192,11 @@ pub(crate) fn execute(
             Ok(None) => "not_captured",
             Err(_) => "capture_failed",
         };
+        let stderr_diagnostic = stderr
+            .as_ref()
+            .ok()
+            .and_then(Option::as_deref)
+            .map(codex_stderr_diagnostic);
         // Snapshot fixed event kinds and booleans only. Never include the CLI
         // error message, prompt, raw output, credentials or final text.
         let diagnostics = completion
@@ -216,6 +221,7 @@ pub(crate) fn execute(
                         "cost_status":"unknown","model_source":"personal_cli_config",
                         "completion":state.completed,"failed":state.failed,
                         "stderr_class":stderr_class,
+                        "stderr_diagnostic":stderr_diagnostic,
                     })
                 }),
                 message: format!("{message} ({diagnostics}; stderr_class={stderr_class})"),
@@ -520,6 +526,18 @@ fn codex_stderr_class(stderr: &str) -> &'static str {
         "configuration"
     } else if stderr.contains("unexpected argument") || stderr.contains("unrecognized subcommand") {
         "cli_arguments"
+    } else if stderr.contains("no prompt provided") {
+        "stdin_empty"
+    } else if stderr.contains("failed to read prompt from stdin") {
+        "stdin_read"
+    } else if stderr.contains("failed to read output schema file")
+        || (stderr.contains("output schema file") && stderr.contains("is not valid json"))
+    {
+        "output_schema"
+    } else if stderr.contains("failed to open last message file") {
+        "output_file"
+    } else if stderr.contains("failed to initialize in-process app-server client") {
+        "app_server_startup"
     } else if stderr.contains("windows sandbox")
         || stderr.contains("sandbox setup")
         || stderr.contains("sandbox is not configured")
@@ -528,6 +546,18 @@ fn codex_stderr_class(stderr: &str) -> &'static str {
     } else {
         codex_error_class(&stderr)
     }
+}
+
+fn codex_stderr_diagnostic(stderr: &str) -> Value {
+    use sha2::Digest;
+    // Fingerprint only the bounded text returned by the capture layer, not the
+    // raw stream. This lets local no-inference diagnostics identify the same
+    // failure without retaining arbitrary private stderr or authorizing retry.
+    serde_json::json!({
+        "capture_scope":"bounded_utf8_text",
+        "bytes":stderr.len(),
+        "sha256":format!("{:x}", sha2::Sha256::digest(stderr.as_bytes())),
+    })
 }
 
 impl CodexCompletion {
@@ -747,6 +777,27 @@ mod tests {
                 "configuration",
             ),
             ("error: unexpected argument private-secret", "cli_arguments"),
+            ("No prompt provided via stdin.", "stdin_empty"),
+            (
+                "Failed to read prompt from stdin: private-secret",
+                "stdin_read",
+            ),
+            (
+                "Failed to read output schema file private-secret",
+                "output_schema",
+            ),
+            (
+                "Output schema file private-secret is not valid JSON",
+                "output_schema",
+            ),
+            (
+                "Failed to open last message file private-secret",
+                "output_file",
+            ),
+            (
+                "failed to initialize in-process app-server client: private-secret",
+                "app_server_startup",
+            ),
             (
                 "Windows sandbox setup failed private-secret",
                 "sandbox_setup",
@@ -768,6 +819,9 @@ mod tests {
         for (case, expected) in [
             ("stderr_config_failure", "configuration"),
             ("stderr_auth_failure", "authentication_or_access"),
+            ("stderr_stdin_failure", "stdin_empty"),
+            ("stderr_schema_failure", "output_schema"),
+            ("stderr_output_failure", "output_file"),
             ("stderr_unknown_failure", "unclassified"),
             ("stderr_empty_failure", "empty"),
         ] {
@@ -805,6 +859,22 @@ mod tests {
             assert_eq!(provenance["exit_code"], 1);
             assert_eq!(provenance["session_id"], "");
             assert_eq!(provenance["completion"], false);
+            let diagnostic = &provenance["stderr_diagnostic"];
+            assert_eq!(diagnostic["capture_scope"], "bounded_utf8_text");
+            let fingerprint = diagnostic["sha256"].as_str().unwrap();
+            assert_eq!(fingerprint.len(), 64);
+            assert!(fingerprint.bytes().all(|b| b.is_ascii_hexdigit()));
+            assert_eq!(
+                diagnostic["bytes"].as_u64().unwrap() == 0,
+                expected == "empty"
+            );
+            if case == "stderr_stdin_failure" {
+                assert_eq!(diagnostic["bytes"], 30);
+                assert_eq!(
+                    fingerprint,
+                    "9d207bb1613f71b10fdfdc9e0bcc9c191d8f6d7084780e5d21c86e2e7af396d4"
+                );
+            }
             let persisted = format!(
                 "{} {}",
                 error.message,
