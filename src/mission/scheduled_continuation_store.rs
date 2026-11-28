@@ -66,6 +66,15 @@ fn manual_pause(
             && event.payload.get("verification_run_id").is_none()))
 }
 
+fn may_finish_admitted_attempt(mission: &MissionView) -> bool {
+    mission.status == MissionStatus::Active
+        || (mission.status == MissionStatus::Waiting
+            && mission
+                .effective_wait
+                .as_ref()
+                .is_some_and(|wait| wait.reason == "manual_pause"))
+}
+
 /// Validate every host receipt from this task back to the selected delivery.
 /// No selected-task mutation or caller boolean can authorize a repair task.
 fn task_authority_on(
@@ -359,7 +368,7 @@ impl MissionStore {
         let snapshot = connection.transaction_with_behavior(TransactionBehavior::Deferred)?;
         let mission = load_mission(&snapshot, &expected.mission_id)?.ok_or("Mission missing")?;
         let candidate_root = fs::canonicalize(candidate)?;
-        if mission.status != MissionStatus::Active
+        if !may_finish_admitted_attempt(&mission)
             || mission.plan_revision != expected.plan_revision
             || mission.plan_sha256 != expected.plan_sha256
             || mission.confirmation != expected.confirmation
@@ -448,7 +457,7 @@ impl MissionStore {
             )?
             && crate::mission::attempt_signature::input_signature(expected, task)
                 == crate::mission::attempt_signature::input_signature(&mission, task);
-        if mission.status != MissionStatus::Active
+        if !may_finish_admitted_attempt(&mission)
             || !(same_confirmation || retained_native_attempt)
             || !matches!(
                 task.status,

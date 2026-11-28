@@ -252,8 +252,8 @@ fn isolated_native_v2_dispatch_rejects_final_lease_loss_without_resending() {
 
 #[test]
 #[cfg(windows)]
-fn isolated_native_v2_dispatch_rejects_final_waiting_mission_without_resending() {
-    isolated_native_v2_execution_case("waiting");
+fn isolated_native_v2_dispatch_drains_manual_pause_and_resumes_existing_review() {
+    isolated_native_v2_execution_case("pause");
 }
 
 #[test]
@@ -2044,7 +2044,7 @@ fn native_v2_execute_and_check(
                             true
                         );
                     }
-                    "waiting" => {
+                    "pause" | "waiting" => {
                         MissionStore::open_default()
                             .unwrap()
                             .control(&mission_id, "pause")
@@ -2118,7 +2118,7 @@ fn native_v2_execute_and_check(
         1
     );
 
-    if case != "success" {
+    if !matches!(case, "success" | "pause") {
         assert!(fired.load(std::sync::atomic::Ordering::Acquire));
         assert_ne!(
             run.status,
@@ -2151,7 +2151,47 @@ fn native_v2_execute_and_check(
     assert_eq!(result["run_status"], "succeeded", "{result}");
     assert_eq!(result["verification_pending"], true, "{result}");
     assert_eq!(run.status, LocalRunStatus::Succeeded);
-    let current = store.get(&confirmed.mission_id).unwrap();
+    let mut current = store.get(&confirmed.mission_id).unwrap();
+    if case == "pause" {
+        assert!(fired.load(std::sync::atomic::Ordering::Acquire));
+        assert_eq!(current.status, crate::mission::MissionStatus::Waiting);
+        assert_eq!(
+            current.effective_wait.as_ref().unwrap().reason,
+            "manual_pause"
+        );
+        let paused_task = current
+            .tasks
+            .iter()
+            .find(|task| task.spec.id == "fix")
+            .unwrap();
+        assert_eq!(
+            paused_task.status,
+            crate::mission::TaskStatus::AwaitingVerification
+        );
+        let original_attempt = paused_task.attempt_run_id.clone();
+        let calls_before_pause_dispatch = calls();
+        let deferred =
+            crate::app::mission_dispatch::dispatch_next(&gateway, &options, &confirmed.mission_id)
+                .unwrap();
+        assert_eq!(deferred["dispatched"], false, "{deferred}");
+        assert_eq!(calls(), calls_before_pause_dispatch);
+        assert_eq!(ledger.list_runs(10).unwrap().len(), 1);
+        assert_eq!(
+            calls()
+                .iter()
+                .filter(|call| *call == "native-review")
+                .count(),
+            0
+        );
+        current = store.control(&confirmed.mission_id, "resume").unwrap();
+        assert_eq!(current.status, crate::mission::MissionStatus::Active);
+        assert_eq!(current.tasks[0].attempt_run_id, original_attempt);
+        assert_eq!(
+            current.tasks[0].status,
+            crate::mission::TaskStatus::AwaitingVerification
+        );
+        assert!(current.tasks[0].verification_run_id.is_empty());
+    }
     let task = current
         .tasks
         .iter()

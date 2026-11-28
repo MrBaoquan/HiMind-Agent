@@ -168,9 +168,11 @@ fn native_scheduled_change_preserves_workspace_attempt_and_confirmation_across_r
             .to_string()
             .contains("stale"));
         let paused = reopened.control(&active.mission_id, "pause").unwrap();
-        assert!(reopened
+        // Manual pause holds new dispatch while the exact retained attempt
+        // keeps its authority to drain under the current confirmed workspace.
+        assert!(!reopened
             .require_scheduled_claim_authority(&running, &proof, &running.tasks[0])
-            .is_err());
+            .unwrap());
         let (mut second, _) = scheduled_change(&reopened, &paused, "second");
         second.updates[0].task_id = "next".into();
         second.updates[0].required_checks =
@@ -187,6 +189,9 @@ fn native_scheduled_change_preserves_workspace_attempt_and_confirmation_across_r
             current.effective_wait.as_ref().unwrap().reason,
             "manual_pause"
         );
+        assert!(!reopened
+            .require_scheduled_claim_authority(&running, &proof, &running.tasks[0])
+            .unwrap());
         assert_eq!(
             reopened
                 .require_confirmed_draft_workspace(&current)
@@ -246,6 +251,10 @@ fn native_scheduled_change_preserves_workspace_attempt_and_confirmation_across_r
                 .unwrap();
         }
         assert!(reopened.require_confirmed_draft_workspace(&current).is_ok());
+        reopened.control(&active.mission_id, "cancel").unwrap();
+        assert!(reopened
+            .require_scheduled_claim_authority(&running, &proof, &running.tasks[0])
+            .is_err());
     });
 }
 

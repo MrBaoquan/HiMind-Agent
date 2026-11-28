@@ -5,6 +5,7 @@ use crate::agent_core_contracts::{LocalRunStatus, RuntimeEventType};
 use crate::mission::{MissionTaskSpec, MissionView};
 use crate::store::local_runs::LocalRunLedger;
 use serde_json::json;
+use sha2::Digest;
 use std::path::Path;
 
 fn options() -> crate::Options {
@@ -95,7 +96,7 @@ fn native_dispatch_rechecks_lease_after_cli_final_before_accepting_success() {
 }
 
 #[test]
-fn native_dispatch_rechecks_paused_mission_after_cli_final_before_accepting_success() {
+fn native_dispatch_accepts_the_original_result_after_manual_pause() {
     crate::mission::draft_workspace::with_native_codex_dispatch_fixture(
         |store, mission, source, fixture| {
             struct ResetHook;
@@ -126,17 +127,56 @@ fn native_dispatch_rechecks_paused_mission_after_cli_final_before_accepting_succ
             let run_id = format!("workflow_run_mission_{}_fix", mission.mission_id);
             let ledger = LocalRunLedger::open_default().unwrap();
             let run = ledger.get_run(&run_id).unwrap().unwrap();
-            assert_ne!(run.status, LocalRunStatus::Succeeded, "{result:?}; {run:?}");
-            assert!(
-                run.error.contains("changed") || run.error.contains("stopped"),
-                "{run:?}"
-            );
-            assert!(!ledger
+            let result = result.unwrap();
+            assert_eq!(run.status, LocalRunStatus::Succeeded, "{result}; {run:?}");
+            assert_eq!(result["run_status"], "succeeded", "{result}");
+            assert_eq!(result["verification_pending"], true, "{result}");
+            assert!(ledger
                 .list_events(&run_id)
                 .unwrap()
                 .iter()
                 .any(|event| event.event_type == RuntimeEventType::ToolCompleted
                     && event.payload["runtime_attempt"] == 1));
+            let paused = store.get(&mission.mission_id).unwrap();
+            assert_eq!(paused.status, crate::mission::MissionStatus::Waiting);
+            assert_eq!(
+                paused.effective_wait.as_ref().unwrap().reason,
+                "manual_pause"
+            );
+            assert_eq!(
+                paused.tasks[0].status,
+                crate::mission::TaskStatus::AwaitingVerification
+            );
+            assert_eq!(ledger.list_runs(10).unwrap().len(), 1);
+            let options = options();
+            let gateway = crate::capability::service::CapabilityGateway::new(
+                options.clone(),
+                std::sync::Arc::new(std::sync::Mutex::new(
+                    crate::store::types::LocalWorkerStatus::default(),
+                )),
+            );
+            let deferred = crate::app::mission_dispatch::dispatch_next(
+                &gateway,
+                &options,
+                &mission.mission_id,
+            )
+            .unwrap();
+            assert_eq!(deferred["dispatched"], false, "{deferred}");
+            assert_eq!(ledger.list_runs(10).unwrap().len(), 1);
+            assert_eq!(
+                calls(fixture)
+                    .iter()
+                    .filter(|call| *call == "native-exec")
+                    .count(),
+                1
+            );
+            assert_eq!(
+                calls(fixture)
+                    .iter()
+                    .filter(|call| *call == "native-review")
+                    .count(),
+                0
+            );
             assert_eq!(
                 std::fs::read_to_string(source.join("tracked.txt")).unwrap(),
                 "user dirty edit\n"
@@ -145,6 +185,147 @@ fn native_dispatch_rechecks_paused_mission_after_cli_final_before_accepting_succ
                 calls(fixture)
                     .iter()
                     .filter(|call| *call == "native-exec")
+                    .count(),
+                1
+            );
+        },
+    );
+}
+
+#[test]
+fn native_dispatch_drains_during_manual_pause_and_reviews_after_resume() {
+    crate::mission::draft_workspace::with_native_codex_dispatch_fixture(
+        |store, mission, _, fixture| {
+            let hold = fixture.join("native-wait-before-write");
+            std::fs::write(&hold, b"pause while the original native command is active").unwrap();
+            let signal = fixture.join("native-ready");
+            let mission_id = mission.mission_id.clone();
+            let controller = std::thread::spawn(move || {
+                let started = std::time::Instant::now();
+                while !signal.exists() {
+                    assert!(
+                        started.elapsed() < std::time::Duration::from_secs(15),
+                        "synthetic native CLI never reached the pause boundary"
+                    );
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                let paused = crate::mission::MissionStore::open_default()
+                    .unwrap()
+                    .control(&mission_id, "pause")
+                    .unwrap();
+                assert_eq!(
+                    paused.effective_wait.as_ref().unwrap().reason,
+                    "manual_pause"
+                );
+                std::fs::remove_file(hold).unwrap();
+            });
+            let options = options();
+            let result =
+                dispatch_task_with_executor(store, &options, mission, &task(mission), None, None)
+                    .unwrap();
+            controller.join().unwrap();
+            assert_eq!(result["run_status"], "succeeded", "{result}");
+            assert_eq!(result["verification_pending"], true, "{result}");
+
+            let ledger = LocalRunLedger::open_default().unwrap();
+            let implementation_run = format!("workflow_run_mission_{}_fix", mission.mission_id);
+            let run = ledger.get_run(&implementation_run).unwrap().unwrap();
+            assert_eq!(run.status, LocalRunStatus::Succeeded);
+            assert_eq!(run.steps[0].attempt, 1);
+            let paused = store.get(&mission.mission_id).unwrap();
+            assert_eq!(paused.status, crate::mission::MissionStatus::Waiting);
+            assert_eq!(
+                paused.effective_wait.as_ref().unwrap().reason,
+                "manual_pause"
+            );
+            assert_eq!(
+                paused.tasks[0].status,
+                crate::mission::TaskStatus::AwaitingVerification
+            );
+            assert_eq!(paused.tasks[0].attempt_run_id, implementation_run);
+            assert_eq!(ledger.list_runs(10).unwrap().len(), 1);
+
+            let gateway = crate::capability::service::CapabilityGateway::new(
+                options.clone(),
+                std::sync::Arc::new(std::sync::Mutex::new(
+                    crate::store::types::LocalWorkerStatus::default(),
+                )),
+            );
+            let deferred = crate::app::mission_dispatch::dispatch_next(
+                &gateway,
+                &options,
+                &mission.mission_id,
+            )
+            .unwrap();
+            assert_eq!(deferred["dispatched"], false, "{deferred}");
+            assert_eq!(ledger.list_runs(10).unwrap().len(), 1);
+            assert_eq!(
+                calls(fixture)
+                    .iter()
+                    .filter(|call| *call == "native-review")
+                    .count(),
+                0
+            );
+
+            store.control(&mission.mission_id, "resume").unwrap();
+            let candidate = Path::new(&mission.workspace.root);
+            let spec = task(mission);
+            let identity = crate::mission::scoped_candidate_identity(
+                candidate,
+                spec.read_paths.iter().chain(&spec.write_paths),
+            )
+            .unwrap();
+            let output_digest = format!("{:x}", sha2::Sha256::digest(b"\n"));
+            let checks = spec
+                .required_checks
+                .iter()
+                .map(|command| {
+                    json!({
+                        "command":command,"exit_code":0,
+                        "detail":format!("source=host; output_sha256={output_digest}"),
+                    })
+                })
+                .collect::<Vec<_>>();
+            std::fs::write(
+                fixture.join("verify-final.json"),
+                serde_json::to_vec(&json!({
+                    "passed":true,"verified_task_ids":["fix"],
+                    "plan_sha256":mission.plan_sha256,
+                    "candidate":{
+                        "candidate_id":identity["candidate"]["candidate_id"],
+                        "commit_sha":identity["candidate"]["commit_sha"],
+                        "tree_digest":identity["candidate"]["tree_digest"],
+                        "status_digest":identity["candidate"]["status_digest"],
+                    },
+                    "checks":checks,"reasons":[],
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+            let verified = crate::app::mission_dispatch::dispatch_next(
+                &gateway,
+                &options,
+                &mission.mission_id,
+            )
+            .unwrap();
+            assert_eq!(verified["passed"], true, "{verified}");
+            assert_eq!(verified["verification"], true, "{verified}");
+            let completed = store.get(&mission.mission_id).unwrap();
+            assert_eq!(completed.status, crate::mission::MissionStatus::Completed);
+            assert_eq!(completed.tasks[0].attempt_run_id, implementation_run);
+            assert!(!completed.tasks[0].verification_run_id.is_empty());
+            assert_eq!(ledger.list_runs(10).unwrap().len(), 2);
+            assert_eq!(
+                calls(fixture)
+                    .iter()
+                    .filter(|call| *call == "native-exec")
+                    .count(),
+                1
+            );
+            assert_eq!(
+                calls(fixture)
+                    .iter()
+                    .filter(|call| *call == "native-review")
                     .count(),
                 1
             );
