@@ -1359,7 +1359,7 @@ fn main() {
 
     #[cfg(windows)]
     #[test]
-    fn scheduled_codex_success_persists_host_candidate_policy_without_model_override() {
+    fn scheduled_native_codex_persists_host_provenance_without_model_override() {
         use crate::agent_core_contracts::{LocalRunStatus, RuntimeEventType};
         use crate::workflow::{
             WorkflowPackage, WorkflowRunner, WorkflowStep, WorkflowStepAttempt,
@@ -1418,7 +1418,7 @@ fn main() {
         }
 
         let _lock = crate::store::paths::test_env_lock();
-        let env = Environment::fixture();
+        let env = Environment::fixture_mode(true);
         let _restore = RestoreCodexEnvironment([
             (
                 "HIMIND_CODEX_EXECUTABLE",
@@ -1448,8 +1448,8 @@ fn main() {
         let proposal: super::super::MissionPlanProposal = serde_json::from_value(json!({
             "summary":"Make extension build activity visible", "required_acceptance":["Spinner moves"],
             "budget":{"max_rounds":8,"max_minutes":10,"max_repair_attempts":0},
-            "tasks":[{"id":"fix", "title":"Animate the spinner", "read_paths":["tracked.txt"],
-                "write_paths":["tracked.txt"], "required_checks":["git diff --check"],
+            "tasks":[{"id":"fix", "title":"Animate the spinner", "read_paths":["."],
+                "write_paths":["."], "required_checks":["node --check native-created.mjs", "git diff --check"],
                 "acceptance_criteria":["Spinner moves"], "execution":{"role_id":"implementer",
                     "executor":crate::runtime::PROVIDER_CODEX,"model":"cli:codex:gpt-6.1-sol"}}],
         })).unwrap();
@@ -1459,16 +1459,15 @@ fn main() {
                 id,
                 &planned.plan_sha256,
                 &["fix".into()],
-                &["tracked.txt".into()],
+                &[".".into()],
                 &[],
                 &[],
                 "fixture-user",
             )
             .unwrap();
 
-        // Deliberately hostile model JSON. The fake child ignores the native
-        // report schema so this test also exercises the host's reserved-field
-        // defense; this is not a native inference or schema-enforcement claim.
+        // The fixture returns forged model metadata so the Runner must preserve
+        // the raw report separately from the host's execution facts.
         let forged_report = json!({
             "passed":true,"summary":"fixture retains host provenance","evidence":[],
             "codex":{"candidate_policy":{"configuration_validation":"model-forged",
@@ -1482,7 +1481,7 @@ fn main() {
             &forged_report,
         );
         let executable = fixture.join("candidate-provenance-cli.exe");
-        let canonical = Path::new(&planned.workspace.root).canonicalize().unwrap();
+        fs::write(fixture.join("native-tools-fixture"), b"fixture-only").unwrap();
         std::env::set_var("HIMIND_CODEX_EXECUTABLE", &executable);
         std::env::remove_var("HIMIND_CODEX_TIMEOUT_SECONDS");
 
@@ -1493,7 +1492,7 @@ fn main() {
             "steps":[{"id":"fix","title":"Animate the spinner","kind":"runtime",
                 "execution_mode":"sync","risk_level":"local_write","role_id":"implementer",
                 "runtime":{"provider":"personal.codex","model":"cli:codex:gpt-6.1-sol",
-                    "tool_policy":"default","permission_mode":"workspace_write","allow_network":false,
+                    "tool_policy":"default","permission_mode":"full_access",
                     "workspace_path":planned.workspace.root,"timeout_seconds":30,"prompt":"Return the fixture report"}}],
             "artifacts":[],"ui":{"mode":"standard"},
         }))
@@ -1540,10 +1539,10 @@ fn main() {
         assert_eq!(persisted["summary"], "fixture retains host provenance");
         assert_eq!(persisted["model"], "gpt-6.1-sol");
         assert_eq!(persisted["codex"]["provider"], "personal.codex");
-        assert_eq!(
-            persisted["codex"]["session_id"],
-            "candidate-provenance-fixture"
-        );
+        assert!(persisted["codex"]["session_id"]
+            .as_str()
+            .unwrap()
+            .starts_with("native-dispatch-fixture-"));
         assert_eq!(
             persisted["codex"]["version"],
             "codex-cli 0.169.0-provenance-fixture"
@@ -1554,19 +1553,14 @@ fn main() {
         );
         assert_eq!(
             persisted["codex"]["execution_profile"],
-            "codex_candidate.v1"
+            "codex_native_tools.v1"
         );
-        assert_eq!(
-            persisted["codex"]["provider_source"],
-            "native_config_projection"
-        );
-        assert_eq!(persisted["codex"]["sandbox_mode"], "workspace-write");
-        assert_eq!(
-            persisted["codex"]["candidate_policy"],
-            json!({
-                "configuration_validation":"native_strict_config","compatibility_profile":null,
-            })
-        );
+        assert_eq!(persisted["codex"]["provider_source"], "native_cli_config");
+        assert_eq!(persisted["codex"]["sandbox_mode"], "danger-full-access");
+        let provenance = &persisted["codex"]["candidate_policy"];
+        assert!(provenance["native_events"].is_object());
+        assert!(provenance["host_process"].is_object());
+        assert!(provenance.get("configuration_validation").is_none());
         assert!(persisted["codex"].get("model_only").is_none());
         assert_ne!(persisted["codex"], forged_report["codex"]);
         assert_eq!(
@@ -1574,31 +1568,16 @@ fn main() {
             forged_report,
             "the untrusted report remains inspectable without replacing host facts"
         );
-        assert!(serde_json::from_slice::<Value>(
-            &fs::read(fixture.join("schema-seen.json")).unwrap()
-        )
-        .unwrap()
-        .is_object());
         assert_eq!(
-            Path::new(&fs::read_to_string(fixture.join("execution-workspace.txt")).unwrap())
-                .canonicalize()
-                .unwrap(),
-            canonical
+            fs::read_to_string(Path::new(&planned.workspace.root).join("tracked.txt")).unwrap(),
+            "native fixture implementation\n"
         );
         let calls = fs::read_to_string(fixture.join("calls.txt")).unwrap();
         assert_eq!(
-            calls.lines().collect::<Vec<_>>(),
-            [
-                "version",
-                "debug/models",
-                "help",
-                "features",
-                "config/read",
-                "config/read",
-                "config/read",
-                "exec",
-            ]
+            calls.lines().filter(|line| *line == "native-exec").count(),
+            1
         );
+        assert!(!calls.lines().any(|line| line == "config/read"));
         assert_eq!(
             fs::read_to_string(env.source.join("tracked.txt")).unwrap(),
             "user dirty edit\n"
@@ -1606,7 +1585,9 @@ fn main() {
         assert_eq!(store.get(id).unwrap().status, MissionStatus::Active);
     }
 
-    fn scheduled_continuation_fixture() -> (
+    fn scheduled_continuation_fixture(
+        native_tools: bool,
+    ) -> (
         Environment,
         crate::mission::follow_up::MissionFollowUpAdd,
         crate::agent_core_contracts::LocalRun,
@@ -1625,7 +1606,7 @@ fn main() {
                 Err("fixture implementation failed; prior remote delivery remains unknown".into())
             }
         }
-        let env = Environment::fixture();
+        let env = Environment::fixture_mode(native_tools);
         let store = env.store();
         let id = env.mission_id.as_str();
         let assignment = json!({"roles":[{"role_id":"reviewer","executor":crate::runtime::PROVIDER_CODEX,
@@ -1638,11 +1619,21 @@ fn main() {
             )
             .unwrap();
         prepare(id, 0, "prepare-explicit-continuation").unwrap();
+        let paths: Vec<String> = if native_tools {
+            vec![".".into()]
+        } else {
+            vec!["tracked.txt".into()]
+        };
+        let required_checks = if native_tools {
+            vec!["node --check native-created.mjs", "git diff --check"]
+        } else {
+            vec!["git diff --check"]
+        };
         let proposal: crate::mission::MissionPlanProposal = serde_json::from_value(json!({
             "summary":"Animate extension activity","required_acceptance":["Spinner moves"],
             "budget":{"max_rounds":8,"max_minutes":10,"max_repair_attempts":0},
             "tasks":[{"id":"fix","title":"Animate the spinner","objective":"Keep build feedback animated",
-                "read_paths":["tracked.txt"],"write_paths":["tracked.txt"],"required_checks":["git diff --check"],
+                "read_paths":paths,"write_paths":paths,"required_checks":required_checks,
                 "acceptance_criteria":["Spinner moves"],"execution":{"role_id":"implementer",
                     "executor":crate::runtime::PROVIDER_CODEX,"model":"cli:codex:gpt-6.1-sol"}}],
         })).unwrap();
@@ -1652,7 +1643,7 @@ fn main() {
                 id,
                 &planned.plan_sha256,
                 &["fix".into()],
-                &["tracked.txt".into()],
+                &paths,
                 &[],
                 &[],
                 "fixture-user",
@@ -1664,7 +1655,7 @@ fn main() {
             "supported_runtimes":["personal.codex"],"steps":[{"id":"fix","title":"Animate the spinner",
                 "kind":"runtime","execution_mode":"sync","role_id":"implementer","risk_level":"local_write",
                 "runtime":{"provider":"personal.codex","model":"cli:codex:gpt-6.1-sol","tool_policy":"default",
-                    "permission_mode":"workspace_write","workspace_path":planned.workspace.root,"prompt":"Fixture only"}}],
+                    "permission_mode":planned.workspace.permission_mode,"workspace_path":planned.workspace.root,"prompt":"Fixture only"}}],
             "artifacts":[],"ui":{"mode":"standard"},
         })).unwrap();
         let input =
@@ -1758,7 +1749,7 @@ fn main() {
     #[test]
     fn scheduled_continuation_preserves_pause_exact_replay_and_old_failed_run() {
         let _lock = crate::store::paths::test_env_lock();
-        let (env, request, old_run) = scheduled_continuation_fixture();
+        let (env, request, old_run) = scheduled_continuation_fixture(false);
         let store = env.store();
         let original = store.get(&env.mission_id).unwrap();
         let added = store.add_follow_up_tasks_for_mcp(&request).unwrap();
@@ -1825,7 +1816,7 @@ fn main() {
     #[test]
     fn scheduled_continuation_rejects_identity_or_contract_changes_without_insertion() {
         let _lock = crate::store::paths::test_env_lock();
-        let (env, request, _) = scheduled_continuation_fixture();
+        let (env, request, _) = scheduled_continuation_fixture(false);
         let store = env.store();
         let before = store.snapshot(&env.mission_id, 0).unwrap();
         for case in [
@@ -1902,7 +1893,7 @@ fn main() {
     fn scheduled_continuation_requires_drained_dispatch_lease_and_terminal_implementation() {
         use fs4::fs_std::FileExt;
         let _lock = crate::store::paths::test_env_lock();
-        let (env, request, old_run) = scheduled_continuation_fixture();
+        let (env, request, old_run) = scheduled_continuation_fixture(false);
         let store = env.store();
         let before = store.snapshot(&env.mission_id, 0).unwrap();
         let lock_root = env.home.join("mission-dispatch-locks");
@@ -1972,7 +1963,7 @@ fn main() {
     #[test]
     fn scheduled_continuation_runtime_authority_rejects_missing_or_tampered_receipts() {
         let _lock = crate::store::paths::test_env_lock();
-        let (env, request, _) = scheduled_continuation_fixture();
+        let (env, request, _) = scheduled_continuation_fixture(false);
         let store = env.store();
         let added = store.add_follow_up_tasks_for_mcp(&request).unwrap();
         let prepared = store
@@ -2000,7 +1991,7 @@ fn main() {
     #[test]
     fn scheduled_runtime_authority_reads_committed_snapshot_under_writer() {
         let _lock = crate::store::paths::test_env_lock();
-        let (env, request, _) = scheduled_continuation_fixture();
+        let (env, request, _) = scheduled_continuation_fixture(false);
         let store = env.store();
         let added = store.add_follow_up_tasks_for_mcp(&request).unwrap();
         let id = added.mission_id.as_str();
@@ -2150,7 +2141,7 @@ fn main() {
             }
         }
         let _lock = crate::store::paths::test_env_lock();
-        let (env, request, old_run) = scheduled_continuation_fixture();
+        let (env, request, old_run) = scheduled_continuation_fixture(true);
         let _restore = Restore([
             (
                 "HIMIND_CODEX_EXECUTABLE",
@@ -2180,7 +2171,7 @@ fn main() {
             Path::new(&added.workspace.root),
             &implementation_report,
         );
-        fs::write(fixture.join("modify-candidate-on-write"), b"fixture-only").unwrap();
+        fs::write(fixture.join("native-tools-fixture"), b"fixture-only").unwrap();
         std::env::set_var(
             "HIMIND_CODEX_EXECUTABLE",
             fixture.join("candidate-provenance-cli.exe"),
@@ -2196,7 +2187,7 @@ fn main() {
                     "kind":"runtime","execution_mode":"sync","role_id":if review {"verifier"} else {"implementer"},
                     "risk_level":if review {"read_only"} else {"local_write"},
                     "runtime":{"provider":"personal.codex","model":"cli:codex:gpt-6.1-sol","tool_policy":"default",
-                        "permission_mode":"workspace_write","allow_network":false,"workspace_path":added.workspace.root,
+                        "permission_mode":if review {"workspace_write"} else {"full_access"},"workspace_path":added.workspace.root,
                         "timeout_seconds":30,"prompt":"Execute the isolated native fixture"}}],
                 "artifacts":[],"ui":{"mode":"standard"},
             })).unwrap()
@@ -2243,7 +2234,7 @@ fn main() {
         let candidate_file = Path::new(&added.workspace.root).join("tracked.txt");
         assert_eq!(
             fs::read_to_string(&candidate_file).unwrap(),
-            "continuation implementation change\n"
+            "native fixture implementation\n"
         );
         assert!(
             validate_initial_prepared_workspace(&prepared).is_err(),
@@ -2256,13 +2247,20 @@ fn main() {
             .output()
             .unwrap();
         assert!(check.status.success());
-        let candidate = crate::mission::scoped_candidate_identity(
-            Path::new(&added.workspace.root),
-            ["tracked.txt"],
-        )
-        .unwrap();
+        let functional = crate::runtime::process::hidden_command("node")
+            .current_dir(&added.workspace.root)
+            .args(["--check", "native-created.mjs"])
+            .output()
+            .unwrap();
+        assert!(functional.status.success());
+        let candidate =
+            crate::mission::scoped_candidate_identity(Path::new(&added.workspace.root), ["."])
+                .unwrap();
         let identity = &candidate["candidate"];
-        let checks = json!([{"command":"git diff --check","exit_code":check.status.code().unwrap(),"detail":"host fixture command succeeded"}]);
+        let checks = json!([
+            {"command":"node --check native-created.mjs","exit_code":functional.status.code().unwrap(),"detail":"host fixture command succeeded"},
+            {"command":"git diff --check","exit_code":check.status.code().unwrap(),"detail":"host fixture command succeeded"}
+        ]);
         let review_report = json!({"passed":true,"verified_task_ids":[task_id],"plan_sha256":added.plan_sha256,
             "candidate":{"candidate_id":identity["candidate_id"],"commit_sha":identity["commit_sha"],
                 "tree_digest":identity["tree_digest"],"status_digest":identity["status_digest"]},
@@ -2322,16 +2320,12 @@ fn main() {
         let review_output = output(&review.run.run_id, "VERIFY");
         assert_eq!(
             implementation_output["codex"]["sandbox_mode"],
-            "workspace-write"
+            "danger-full-access"
         );
         assert_eq!(review_output["codex"]["sandbox_mode"], "read-only");
-        assert_eq!(
+        assert_ne!(
             implementation_output["codex"]["session_id"],
-            "candidate-provenance-fixture"
-        );
-        assert_eq!(
-            review_output["codex"]["session_id"],
-            "candidate-provenance-review-fixture"
+            review_output["codex"]["session_id"]
         );
         for output in [&implementation_output, &review_output] {
             assert_eq!(output["passed"], true);
@@ -2340,8 +2334,8 @@ fn main() {
                 "scheduler_human_confirmed_plan"
             );
             assert_eq!(
-                output["codex"]["candidate_policy"],
-                json!({"configuration_validation":"native_strict_config","compatibility_profile":null})
+                output["codex"]["execution_profile"],
+                "codex_native_tools.v1"
             );
         }
         assert_eq!(
@@ -2368,15 +2362,18 @@ fn main() {
             "user dirty edit\n"
         );
         let calls = fs::read_to_string(fixture.join("calls.txt")).unwrap();
+        assert!(!calls.lines().any(|line| line == "config/read"));
         assert_eq!(
-            calls.lines().filter(|line| *line == "config/read").count(),
-            6
+            calls.lines().filter(|line| *line == "native-exec").count(),
+            1
         );
         assert_eq!(
-            calls.lines().filter(|line| *line == "debug/models").count(),
-            2
+            calls
+                .lines()
+                .filter(|line| *line == "native-review")
+                .count(),
+            1
         );
-        assert_eq!(calls.lines().filter(|line| *line == "exec").count(), 2);
         assert_eq!(
             store.get(id).unwrap().status,
             MissionStatus::Active,

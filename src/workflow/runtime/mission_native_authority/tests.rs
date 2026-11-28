@@ -106,6 +106,7 @@ fn check(
         &runtime.provider,
         Some(&runtime.model),
         &mission.assignment.as_ref().unwrap().roles,
+        false,
     )
 }
 

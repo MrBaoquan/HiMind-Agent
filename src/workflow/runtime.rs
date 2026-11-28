@@ -168,6 +168,7 @@ fn acp_observation_binding(
                     .as_ref()
                     .map(|assignment| assignment.roles.as_slice())
                     .unwrap_or_default(),
+                false,
             )?;
             mission_native_authority::require_original_localrun(
                 crate::mission::native_runtime::Provider::from_id(provider)
@@ -1003,6 +1004,7 @@ fn scheduled_candidate_runtime(
             provider,
             model,
             &authority.policy.roles,
+            false,
         )?;
         if runtime.provider != pinned_provider.id()
             || runtime.model != *expected_model

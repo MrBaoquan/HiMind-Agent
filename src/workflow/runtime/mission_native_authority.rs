@@ -55,6 +55,7 @@ pub(super) fn check_task(
     provider: &str,
     model: Option<&str>,
     review_roles: &[MissionRoleAssignment],
+    confirmed_continuation: bool,
 ) -> Result<(), Box<dyn Error>> {
     let confirmation = mission
         .confirmation
@@ -72,7 +73,7 @@ pub(super) fn check_task(
         || input.get("task_id").and_then(Value::as_str) != Some(task.spec.id.as_str())
         || mission.plan_sha256.is_empty()
         || confirmation.plan_sha256 != mission.plan_sha256
-        || !confirmation.selected_task_ids.contains(&task.spec.id)
+        || !(confirmed_continuation || confirmation.selected_task_ids.contains(&task.spec.id))
     {
         return Err("native Mission identity differs from its current confirmed task".into());
     }

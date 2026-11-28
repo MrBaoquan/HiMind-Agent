@@ -3,6 +3,7 @@
 use super::GatewayBinding;
 use sha2::{Digest, Sha256};
 use std::fs::{self, File, OpenOptions};
+use std::io::Read;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -11,6 +12,7 @@ const CAPACITY: usize = 4;
 const RETENTION: Duration = Duration::from_secs(300);
 const MAX_ROUTES: usize = 1024;
 const MAX_BYTES: usize = 4 * 1024 * 1024;
+const MAX_BINDING_REVISION_BYTES: u64 = 4 * 1024 * 1024;
 const UNAVAILABLE: &str = "AI 路由配置不可读，请检查后重试。";
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -35,13 +37,21 @@ struct Proof {
 }
 
 impl Proof {
-    fn capture(namespace: &[u8], paths: &[PathBuf]) -> Result<Self, String> {
+    fn capture(
+        namespace: &[u8],
+        paths: &[PathBuf],
+        binding_paths: &[PathBuf],
+    ) -> Result<Self, String> {
         let mut hash = Sha256::new();
         frame(&mut hash, b"route-snapshot-v1");
         frame(&mut hash, namespace);
         let mut files = Vec::new();
         let mut supported = true;
-        for path in paths {
+        for (path, binding) in paths
+            .iter()
+            .map(|path| (path, false))
+            .chain(binding_paths.iter().map(|path| (path, true)))
+        {
             let path = std::path::absolute(path).map_err(|_| UNAVAILABLE)?;
             frame(&mut hash, path.as_os_str().as_encoded_bytes());
             let mut options = OpenOptions::new();
@@ -72,6 +82,22 @@ impl Proof {
             frame(&mut hash, b"present");
             frame(&mut hash, &metadata.len().to_le_bytes());
             supported &= native_revision(&file, &metadata, &mut hash);
+            if binding {
+                // A same-size in-place binding rewrite can reuse a filesystem
+                // stamp. Include the sealed file bytes in the cache identity.
+                if metadata.len() > MAX_BINDING_REVISION_BYTES {
+                    return Err(UNAVAILABLE.into());
+                }
+                let mut bytes = Vec::new();
+                (&file)
+                    .take(MAX_BINDING_REVISION_BYTES + 1)
+                    .read_to_end(&mut bytes)
+                    .map_err(|_| UNAVAILABLE)?;
+                if bytes.len() as u64 != metadata.len() {
+                    return Err(UNAVAILABLE.into());
+                }
+                frame(&mut hash, &bytes);
+            }
             files.push(file);
         }
         Ok(Self {
@@ -243,13 +269,16 @@ impl Snapshots {
         paths: &[PathBuf],
         mut build: impl FnMut() -> Result<Vec<GatewayBinding>, String>,
     ) -> Result<Vec<GatewayBinding>, String> {
-        self.resolve_checked(namespace, paths, || build().map(|routes| (routes, true)))
+        self.resolve_checked(namespace, paths, &[], || {
+            build().map(|routes| (routes, true))
+        })
     }
 
     fn resolve_checked(
         &self,
         namespace: &[u8],
         paths: &[PathBuf],
+        binding_paths: &[PathBuf],
         mut build: impl FnMut() -> Result<(Vec<GatewayBinding>, bool), String>,
     ) -> Result<Vec<GatewayBinding>, String> {
         // One lease covers proof -> build -> publication. Reentrant when the
@@ -258,7 +287,7 @@ impl Snapshots {
         for _ in 0..2 {
             // Uncertain auxiliary metadata must not reject an otherwise valid
             // primary. Re-enter the authoritative readers, never the old cache.
-            let before = match Proof::capture(namespace, paths) {
+            let before = match Proof::capture(namespace, paths, binding_paths) {
                 Ok(proof) => proof,
                 Err(_) => return build().map(|(routes, _)| routes),
             };
@@ -279,7 +308,7 @@ impl Snapshots {
             // before/after stamps detect out-of-band changes across the build.
             drop(before);
             let (routes, complete) = build()?;
-            let after = match Proof::capture(namespace, paths) {
+            let after = match Proof::capture(namespace, paths, binding_paths) {
                 Ok(proof) => proof,
                 Err(_) => return Ok(routes),
             };
@@ -318,9 +347,18 @@ pub(crate) fn resolve(
     paths: &[PathBuf],
     build: impl FnMut() -> Result<(Vec<GatewayBinding>, bool), String>,
 ) -> Result<Vec<GatewayBinding>, String> {
+    resolve_with_bindings(namespace, paths, &[], build)
+}
+
+pub(crate) fn resolve_with_bindings(
+    namespace: &[u8],
+    paths: &[PathBuf],
+    binding_paths: &[PathBuf],
+    build: impl FnMut() -> Result<(Vec<GatewayBinding>, bool), String>,
+) -> Result<Vec<GatewayBinding>, String> {
     SNAPSHOTS
         .get_or_init(Snapshots::new)
-        .resolve_checked(namespace, paths, build)
+        .resolve_checked(namespace, paths, binding_paths, build)
 }
 
 #[cfg(test)]

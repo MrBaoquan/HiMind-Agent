@@ -204,22 +204,6 @@ pub(super) fn check_confirmed_candidate(
     if confirmation.plan_sha256 != mission.plan_sha256 {
         return Err("scheduled Codex task is not part of the current confirmation".into());
     }
-    if native_tools {
-        super::mission_native_authority::check_task(
-            package,
-            step,
-            input,
-            mission,
-            task,
-            provider,
-            model,
-            mission
-                .assignment
-                .as_ref()
-                .map(|assignment| assignment.roles.as_slice())
-                .unwrap_or_default(),
-        )?;
-    }
     let lease = runtime_lease(
         candidate,
         &receipt.target.occurrence_id,
@@ -301,6 +285,24 @@ pub(super) fn check_confirmed_candidate(
         return Err("scheduled Codex model does not match the confirmed role".into());
     }
     let continuation = store.require_scheduled_claim_authority(mission, receipt, task)?;
+    if native_tools {
+        // A receipted continuation keeps the original selected task IDs.
+        super::mission_native_authority::check_task(
+            package,
+            step,
+            input,
+            mission,
+            task,
+            provider,
+            model,
+            mission
+                .assignment
+                .as_ref()
+                .map(|assignment| assignment.roles.as_slice())
+                .unwrap_or_default(),
+            continuation,
+        )?;
+    }
     Ok(CheckedCandidate {
         runtime: ScheduledCandidateRuntime {
             provider: pinned_provider,

@@ -19,7 +19,7 @@ impl Files {
         Self { root, path }
     }
     fn revision(&self) -> Revision {
-        Proof::capture(b"fixture", std::slice::from_ref(&self.path))
+        Proof::capture(b"fixture", std::slice::from_ref(&self.path), &[])
             .unwrap()
             .revision
             .expect("native revision supported")
@@ -64,17 +64,23 @@ fn native_revision_detects_atomic_replacement_and_missing_sources() {
 fn revision_separates_namespace_path_backup_and_recovery_inputs() {
     let files = Files::new();
     let paths = source_paths(files.path.clone());
-    let revision = Proof::capture(b"a", &paths).unwrap().revision;
-    assert_ne!(revision, Proof::capture(b"b", &paths).unwrap().revision);
+    let revision = Proof::capture(b"a", &paths, &[]).unwrap().revision;
+    assert_ne!(
+        revision,
+        Proof::capture(b"b", &paths, &[]).unwrap().revision
+    );
     fs::write(
         crate::store::atomic_file::backup_path(&files.path),
         b"backup",
     )
     .unwrap();
-    assert_ne!(revision, Proof::capture(b"a", &paths).unwrap().revision);
-    let prior = Proof::capture(b"a", &paths).unwrap().revision;
+    assert_ne!(
+        revision,
+        Proof::capture(b"a", &paths, &[]).unwrap().revision
+    );
+    let prior = Proof::capture(b"a", &paths, &[]).unwrap().revision;
     fs::write(files.path.with_extension("recovery.json"), b"notice").unwrap();
-    assert_ne!(prior, Proof::capture(b"a", &paths).unwrap().revision);
+    assert_ne!(prior, Proof::capture(b"a", &paths, &[]).unwrap().revision);
     assert_eq!(format!("{:?}", prior.unwrap()), "route-revision:<opaque>");
 }
 
@@ -501,7 +507,7 @@ fn incomplete_result_is_returned_once_but_not_published_and_can_recover() {
     let calls = Cell::new(0);
     for _ in 0..2 {
         let routes = cache
-            .resolve_checked(b"fixture", std::slice::from_ref(&files.path), || {
+            .resolve_checked(b"fixture", std::slice::from_ref(&files.path), &[], || {
                 calls.set(calls.get() + 1);
                 Ok((vec![dummy_binding()], false))
             })
@@ -511,12 +517,12 @@ fn incomplete_result_is_returned_once_but_not_published_and_can_recover() {
     }
     assert_eq!(calls.get(), 2);
     cache
-        .resolve_checked(b"fixture", std::slice::from_ref(&files.path), || {
+        .resolve_checked(b"fixture", std::slice::from_ref(&files.path), &[], || {
             Ok((vec![dummy_binding()], true))
         })
         .unwrap();
     cache
-        .resolve_checked(b"fixture", std::slice::from_ref(&files.path), || {
+        .resolve_checked(b"fixture", std::slice::from_ref(&files.path), &[], || {
             panic!("complete result should be reused")
         })
         .unwrap();

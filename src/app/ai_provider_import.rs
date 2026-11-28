@@ -2818,16 +2818,17 @@ pub(crate) fn gateway_bindings(
     let _registry =
         crate::store::ai_registry::lock().map_err(|_| "AI 服务注册锁不可用，无法读取网关路由。")?;
     let policy = access_policy::read(&options.state_path)?;
-    let mut paths = route_snapshot::source_paths(import_bindings_path(options));
-    paths.extend(route_snapshot::source_paths(
+    let bindings = route_snapshot::source_paths(import_bindings_path(options));
+    let mut paths = route_snapshot::source_paths(
         crate::store::gateway_profiles::store_path().map_err(|_| "聚合入口目录不可用。")?,
-    ));
+    );
     paths.extend(route_snapshot::source_paths(
         crate::store::ai_services::store_path().map_err(|_| "AI 服务目录不可用。")?,
     ));
-    let routes = route_snapshot::resolve(b"imported-gateway", &paths, || {
-        build_gateway_bindings(options)
-    })?;
+    let routes =
+        route_snapshot::resolve_with_bindings(b"imported-gateway", &paths, &bindings, || {
+            build_gateway_bindings(options)
+        })?;
     let identities = routes
         .iter()
         .map(|binding| {
