@@ -29,8 +29,6 @@ pub(crate) use proposal_readback::recovered_usage::RecoveredReadback;
 #[cfg(windows)]
 mod history_observation;
 #[cfg(windows)]
-mod mission_implementation;
-#[cfg(windows)]
 pub(crate) use history_observation::{observe_retained_mission_history, NativeHistoryObservation};
 #[cfg(windows)]
 mod native_terminal;
@@ -45,11 +43,6 @@ pub(crate) use readonly_review::test_report as test_readonly_review_report;
 #[cfg(windows)]
 #[allow(dead_code)]
 mod sparse_application;
-#[cfg(windows)]
-pub(crate) use mission_implementation::{
-    first as execute_confirmed_mission_implementation,
-    readback as readback_confirmed_mission_implementation, ImplementationReadback,
-};
 #[cfg(windows)]
 pub(crate) use readonly_review::{
     first as execute_confirmed_mission_review, readback as readback_confirmed_mission_review,
