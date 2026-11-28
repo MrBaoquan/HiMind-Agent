@@ -15,7 +15,6 @@ use std::error::Error;
 mod application;
 #[cfg(windows)]
 mod native_terminal;
-mod readonly_completion;
 pub(super) mod readonly_review;
 mod recovery;
 mod sparse;
