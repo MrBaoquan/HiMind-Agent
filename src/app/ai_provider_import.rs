@@ -2035,7 +2035,7 @@ fn custom_service_requires_gateway(service_source: &str) -> Result<bool, Box<dyn
         && !crate::store::ai_services::supports_model_discovery(&service.base_url))
 }
 
-fn direct_compatibility_warning(target: &str, service_source: &str) -> String {
+fn direct_compatibility_warning(target: &str, _service_source: &str) -> String {
     let matrix = crate::app::ai_compatibility::CapabilityMatrixV1::builtin();
     let Some(client) = matrix.client(target) else {
         return String::new();
@@ -2043,44 +2043,9 @@ fn direct_compatibility_warning(target: &str, service_source: &str) -> String {
     if !client.rich_tool_client || !client.default_gateway {
         return String::new();
     }
-    let unsupported = service_source
-        .trim()
-        .strip_prefix("custom:")
-        .and_then(|id| {
-            // 风险只依赖端点与协议，不需要解密 API Key；状态页会被频繁刷新，
-            // 这里避免对每个客户端都跑一次 DPAPI。
-            crate::store::ai_services::list()
-                .ok()?
-                .into_iter()
-                .find(|service| service.id == id)
-        })
-        .map(|service| {
-            // 告警要针对客户端实际走的那一族端点：多端点服务上，按主端点
-            // 评估会把 Anthropic 客户端的风险算到 OpenAI 端点头上。
-            let (base_url, protocol) = match required_protocol_family(target)
-                .and_then(|family| service.endpoint_for(family))
-            {
-                Some(endpoint) => (endpoint.base_url.clone(), endpoint.protocol.clone()),
-                None => (service.base_url.clone(), service.protocol.clone()),
-            };
-            let provider = matrix.resolve_provider(&base_url, &protocol);
-            matrix
-                .unsupported_features(target, &provider.id)
-                .into_iter()
-                .map(|feature| feature.as_str())
-                .collect::<HashSet<_>>()
-        })
-        .unwrap_or_default();
-    let risk = if unsupported.is_empty() {
-        "上游工具结果、历史与可选参数格式尚未被该直连组合证明".to_string()
-    } else {
-        let mut features = unsupported.into_iter().collect::<Vec<_>>();
-        features.sort();
-        format!("已知未证明能力：{}", features.join("、"))
-    };
     format!(
-        "{} 是富工具客户端，{}。当前为显式直连覆盖，泛化 400 风险较高；建议切回本机网关。",
-        client.display_name, risk
+        "{} 将直接连接所选 AI 服务，兼容处理由客户端与该服务负责。HiMind 本机网关提供的格式适配和用量记录仅在网关模式下生效。",
+        client.display_name
     )
 }
 
@@ -3129,13 +3094,6 @@ pub(crate) fn status(options: &Options) -> AIProviderImportStatusOverview {
                         status.direct_risk_acknowledged_at =
                             binding.direct_risk_acknowledged_at.clone();
                         status.direct_risk_reason = binding.direct_risk_reason.clone();
-                        if binding.mode != BINDING_MODE_GATEWAY && !direct_warning.is_empty() {
-                            status.warning = if status.warning.is_empty() {
-                                direct_warning
-                            } else {
-                                format!("{}；{direct_warning}", status.warning)
-                            };
-                        }
                         // 客户端自己不记时间时，用簿记时间兜底，UI 才能显示「最近同步」。
                         if status.synced_at.is_empty() {
                             status.synced_at = if binding.applied_at.is_empty() {
@@ -14626,12 +14584,13 @@ command = "uvx.exe"
         ));
     }
     #[test]
-    fn rich_tool_direct_override_has_explicit_warning() {
+    fn direct_mode_explanation_does_not_claim_an_observed_failure() {
         let warning = super::direct_compatibility_warning("opencode", "managed");
-        assert!(warning.contains("富工具客户端"), "{warning}");
-        assert!(warning.contains("显式直连覆盖"), "{warning}");
-        assert!(warning.contains("400"), "{warning}");
-        assert!(warning.contains("切回本机网关"), "{warning}");
+        assert!(warning.contains("直接连接"), "{warning}");
+        assert!(warning.contains("格式适配和用量记录"), "{warning}");
+        for claim in ["未证明", "风险较高", "400", "empty_content"] {
+            assert!(!warning.contains(claim), "{warning}");
+        }
 
         let matrix = crate::app::ai_compatibility::CapabilityMatrixV1::builtin();
         for target in crate::app::ai_compatibility::DEFAULT_GATEWAY_CLIENT_IDS {
@@ -14645,7 +14604,7 @@ command = "uvx.exe"
         let error = super::require_direct_risk_acknowledgement("codex", "managed", false)
             .expect_err("rich-tool direct must require acknowledgement");
         assert!(error.contains("直连风险未确认"), "{error}");
-        assert!(error.contains("富工具客户端"), "{error}");
+        assert!(error.contains("直接连接"), "{error}");
 
         let acknowledged = super::require_direct_risk_acknowledgement("codex", "managed", true)
             .expect("acknowledged direct should pass");

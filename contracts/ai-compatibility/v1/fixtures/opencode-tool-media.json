@@ -67,30 +67,26 @@
   },
   "expect": {
     "lengths": {
-      "/tools": 1,
-      "/input": 1
+      "/tools": 3,
+      "/input": 3
     },
     "paths": {
       "/tools/0/type": "function",
+      "/tools/1/type": "namespace",
+      "/tools/2/type": "web_search",
       "/input/0/type": "message",
-      "/input/0/role": "user"
+      "/input/1/type": "function_call",
+      "/input/1/call_id": "call-1",
+      "/input/2/type": "function_call_output",
+      "/input/2/call_id": "call-1",
+      "/input/2/output/1/image_url": "data:image/jpeg;base64,AAAA",
+      "/input/2/output/2/file_data": "data:application/pdf;base64,AAAA"
     },
     "absent_paths": [
-      "/input/1",
       "/temperature",
       "/top_p"
     ],
-    "forbidden_substrings": [
-      "input_image",
-      "input_file",
-      "data:image",
-      "data:application/pdf",
-      "Earlier the assistant"
-    ],
     "changes_include": [
-      "tool_result_image",
-      "tool_result_file",
-      "function_call_history",
       "sampling_temperature",
       "sampling_top_p"
     ]

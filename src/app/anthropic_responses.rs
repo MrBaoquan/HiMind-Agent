@@ -79,6 +79,15 @@ pub(crate) fn request_to_responses(body: &Value, default_model: &str) -> Result<
     translated.insert("store".to_string(), json!(false));
 
     if let Some(tools) = object.get("tools").and_then(Value::as_array) {
+        if tools.iter().any(|tool| {
+            tool["type"]
+                .as_str()
+                .is_some_and(|kind| kind.starts_with("web_search"))
+        }) {
+            return Err(
+                "当前上游无法还原 Anthropic 网络搜索工具，请使用支持该工具的 Anthropic 服务".into(),
+            );
+        }
         let tools = tools
             .iter()
             .filter(|tool| tool.get("type").and_then(Value::as_str) != Some("BatchTool"))
@@ -195,17 +204,17 @@ fn convert_messages_to_input(messages: &[Value]) -> Result<Vec<Value>, String> {
                                 .get("is_error")
                                 .and_then(Value::as_bool)
                                 .unwrap_or(false);
-                            let output = tool_result_output(block.get("content"), is_error);
+                            let output = tool_result_output(block.get("content"), is_error)?;
                             input.push(json!({
                                 "type": "function_call_output",
                                 "call_id": block.get("tool_use_id").and_then(Value::as_str).unwrap_or(""),
                                 "output": output,
                             }));
                         }
-                        "thinking"
-                        | "redacted_thinking"
-                        | "server_tool_use"
-                        | "web_search_tool_result" => {}
+                        "web_search_tool_result" => {
+                            return Err("当前上游无法转换 Anthropic 网络搜索历史，请使用支持该工具的 Anthropic 服务".into());
+                        }
+                        "thinking" | "redacted_thinking" | "server_tool_use" => {}
                         _ => {}
                     }
                 }
@@ -279,7 +288,35 @@ fn anthropic_document_to_responses_part(block: &Value) -> Option<Value> {
     }
 }
 
-fn tool_result_output(content: Option<&Value>, is_error: bool) -> Value {
+fn tool_result_output(content: Option<&Value>, is_error: bool) -> Result<Value, String> {
+    if let Some(parts) = content.and_then(Value::as_array) {
+        if parts
+            .iter()
+            .any(|part| matches!(part["type"].as_str(), Some("document" | "image")))
+        {
+            let mut output = Vec::with_capacity(parts.len() + usize::from(is_error));
+            if is_error {
+                output.push(json!({ "type": "input_text", "text": TOOL_RESULT_ERROR_MARKER }));
+            }
+            for part in parts {
+                let converted = match part["type"].as_str() {
+                    Some("text") => part["text"]
+                        .as_str()
+                        .map(|text| json!({ "type": "input_text", "text": text })),
+                    Some("image") => Some(
+                        anthropic_image_to_responses_part(part)
+                            .ok_or("工具结果的图片缺少可用来源")?,
+                    ),
+                    Some("document") => Some(anthropic_document_to_responses_part(part).ok_or(
+                        "工具结果的文件缺少可跨服务使用的来源，请让工具返回文本或文件内容",
+                    )?),
+                    _ => None,
+                };
+                output.extend(converted);
+            }
+            return Ok(Value::Array(output));
+        }
+    }
     let mut text = match content {
         Some(Value::String(text)) => text.clone(),
         Some(Value::Array(parts)) => parts
@@ -299,7 +336,7 @@ fn tool_result_output(content: Option<&Value>, is_error: bool) -> Value {
     if is_error {
         text = format!("{TOOL_RESULT_ERROR_MARKER} {text}");
     }
-    json!(text)
+    Ok(json!(text))
 }
 
 fn clean_schema(mut value: Value) -> Value {
@@ -1404,6 +1441,26 @@ mod tests {
             .is_none());
         assert_eq!(translated["tool_choice"], "required");
         assert_eq!(translated["store"], false);
+    }
+
+    #[test]
+    fn anthropic_tool_document_is_preserved_and_search_needs_a_native_route() {
+        let mut request = json!({"model":"model-a","messages":[{"role":"user","content":[
+            {"type":"tool_result","tool_use_id":"tool-doc","content":[{"type":"text","text":"result"},
+            {"type":"document","title":"report.pdf","source":{"type":"url","url":"https://files.example.invalid/report.pdf"}}]}
+        ]}]});
+        let translated = request_to_responses(&request, "model-a").unwrap();
+        assert_eq!(translated["input"][0]["call_id"], "tool-doc");
+        assert_eq!(translated["input"][0]["output"][0]["text"], "result");
+        assert_eq!(translated["input"][0]["output"][1]["type"], "input_file");
+        assert_eq!(
+            translated["input"][0]["output"][1]["file_url"],
+            "https://files.example.invalid/report.pdf"
+        );
+        request["tools"] = json!([{"type":"web_search_20250305","name":"web_search"}]);
+        assert!(request_to_responses(&request, "model-a")
+            .unwrap_err()
+            .contains("网络搜索"));
     }
 
     #[test]

@@ -574,6 +574,15 @@ impl UpstreamResponse {
         self.read_to_string(&mut text)?;
         Ok(text)
     }
+
+    pub(super) fn buffered_failure_body(&mut self) -> &[u8] {
+        self.failure_class();
+        if self.error_complete {
+            self.buffered_error.as_deref().unwrap_or_default()
+        } else {
+            &[]
+        }
+    }
 }
 
 // Cancellation is permanent: Read::read_to_end retries Interrupted forever.

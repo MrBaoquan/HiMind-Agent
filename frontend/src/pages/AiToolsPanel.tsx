@@ -617,8 +617,8 @@ function ToolRow(props: {
     if (nextMode === 'direct' && directWarning) {
       const accepted = await confirm({
         title: `改为直连 ${item.name}？`,
-        description: `${directWarning} 直连将绕过兼容规范化，可能再次触发 400。`,
-        confirmText: '仍然直连',
+        description: directWarning,
+        confirmText: '使用直连',
       });
       if (!accepted) return;
       allowDirectRisk = true;
@@ -685,14 +685,14 @@ function ToolRow(props: {
                   <span className="status-dot" />
                   <span className="muted">还没有 Agent 模型来源</span>
                 </> : modelImported ? <>
-                  <span className={`status-dot ${gatewayMode ? 'warn' : 'success'}`} />
+                  <span className="status-dot success" />
                   <select className="ai-service-route-select ai-tool-source-select" aria-label={`${item.name} 的模型来源`} title={sourceOptions.some((option) => option.value === (item.model?.service ?? '')) ? undefined : '当前绑定的来源没有记录，可在这里重新选择'} value={activeSource} disabled={rowBusy} onChange={(event) => void changeSource(event.target.value)}>
                     {sourceOptions.map((option) => <option key={option.value} value={option.value} disabled={option.disabled}>{option.label}</option>)}
                     {sourceOptions.some((option) => option.value === activeSource) ? null : <option value={activeSource}>未知来源</option>}
                   </select>
                   <span className="muted">· {gatewayProfile?.profile_name ? `聚合：${gatewayProfile.profile_name}（${gatewayProfile.models.length} 个模型）` : gatewayMode ? '经本机网关' : '直连'}</span>
                   {isDrifted(clientStatus) ? <span className="warning-text">{clientStatus?.drift_detail || '客户端配置已被外部修改'}</span> : null}
-                  {!gatewayMode && clientStatus?.warning ? <span className="warning-text">{clientStatus.warning}</span> : null}
+                  {clientStatus?.warning ? <span className="warning-text" role="alert">{clientStatus.warning}</span> : null}
                 </> : <>
                   <span className="status-dot" />
                   <span className="muted">未由 Agent 托管</span>
@@ -723,6 +723,7 @@ function ToolRow(props: {
 
           {registrationIssue ? <p className="warning-text" role="alert">{registrationIssue}</p> : null}
           {registrationNotice ? <p role="status">{registrationNotice}</p> : null}
+          {modelImported && !gatewayMode && clientStatus?.direct_warning ? <details><summary>直连说明</summary><p>{clientStatus.direct_warning}</p></details> : null}
           {item.model ? <AIClientSourceControls status={clientStatus ?? item.model} disabled={rowBusy} onRun={onRunRow} onChanged={onSourceChanged} /> : null}
 
           {item.capabilities.exec ? <ExecWire item={item} acpProfiles={acpProfiles} rowBusy={rowBusy} onRunRow={onRunRow} onSaveAcpProfile={onSaveAcpProfile} onSetAcpProfileEnabled={onSetAcpProfileEnabled} onRemoveAcpProfile={onRemoveAcpProfile} confirm={confirm} /> : null}

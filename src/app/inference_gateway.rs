@@ -960,43 +960,6 @@ fn protocol_endpoint(protocol: &AIServiceProtocol) -> UpstreamEndpoint {
     }
 }
 
-/// 将 Responses 工具结果里的图片/文件附件降级成文本说明。
-///
-/// OpenAI Responses 允许 `function_call_output.output` 是富内容数组，但部分兼容
-/// 上游（例如向量潮汐）只接受字符串或纯文本数组。OpenCode 的浏览器截图工具会
-/// 把 JPEG data URI 放进工具结果，后续请求就会被上游以泛化的 400 拒绝。
-/// 用户主动附带在消息里的图片不受影响，只处理工具结果内部的文件内容。
-fn response_tool_output_media_fallback(body: &[u8]) -> Option<Vec<u8>> {
-    let mut value = serde_json::from_slice::<Value>(body).ok()?;
-    let input = value.get_mut("input")?.as_array_mut()?;
-    let mut changed = false;
-    for item in input.iter_mut() {
-        if item.get("type").and_then(Value::as_str) != Some("function_call_output") {
-            continue;
-        }
-        let Some(output) = item.get_mut("output").and_then(Value::as_array_mut) else {
-            continue;
-        };
-        for part in output.iter_mut() {
-            let kind = part.get("type").and_then(Value::as_str).unwrap_or_default();
-            if !matches!(kind, "input_image" | "input_file") {
-                continue;
-            }
-            let label = if kind == "input_image" {
-                "图片"
-            } else {
-                "文件"
-            };
-            *part = json!({
-                "type": "input_text",
-                "text": format!("[工具结果中的{label}已由 HiMind 本机网关省略]")
-            });
-            changed = true;
-        }
-    }
-    changed.then(|| serde_json::to_vec(&value).ok()).flatten()
-}
-
 /// Responses-compatible wire dialects do not all accept prior reasoning
 /// items in `input`. These items are opaque, provider-bound history and cannot
 /// be replayed; remove only them after an actual protocol rejection. Messages,
@@ -1024,91 +987,29 @@ fn response_reasoning_history_fallback(body: &[u8]) -> Option<Vec<u8>> {
 fn response_tool_history_fallback(body: &[u8]) -> Option<Vec<u8>> {
     let mut value = serde_json::from_slice::<Value>(body).ok()?;
     let input = value.get_mut("input")?.as_array_mut()?;
-    let mut changed = false;
-    let mut downgraded = Vec::with_capacity(input.len());
-    for item in input.drain(..) {
-        match item.get("type").and_then(Value::as_str) {
-            Some("function_call") => {
-                changed = true;
-                let name = item.get("name").and_then(Value::as_str).unwrap_or("tool");
-                let arguments = item
-                    .get("arguments")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default();
-                downgraded.push(json!({
-                    "type": "message",
-                    "role": "user",
-                    "content": [{
-                        "type": "input_text",
-                        "text": format!(
-                            "{}the {name} tool was invoked with arguments {arguments}",
-                            crate::app::ai_compatibility::TOOL_HISTORY_PREFIX
-                        )
-                    }]
-                }));
-            }
-            Some("function_call_output") => {
-                changed = true;
-                let output = item
-                    .get("output")
-                    .map(|value| {
-                        value
-                            .as_str()
-                            .map(str::to_string)
-                            .unwrap_or_else(|| value.to_string())
-                    })
-                    .unwrap_or_default();
-                downgraded.push(json!({
-                    "type": "message",
-                    "role": "user",
-                    "content": [{
-                        "type": "input_text",
-                        "text": format!(
-                            "{}the tool call returned: {output}",
-                            crate::app::ai_compatibility::TOOL_HISTORY_PREFIX
-                        )
-                    }]
-                }));
-            }
-            _ => downgraded.push(item),
-        }
-    }
-    if !changed {
+    if input.iter().any(|item| {
+        item["type"] == "function_call_output"
+            && item["output"].as_array().is_some_and(|parts| {
+                parts.iter().any(|part| {
+                    !matches!(
+                        part["type"].as_str(),
+                        Some("input_text" | "output_text" | "text")
+                    )
+                })
+            })
+    }) {
         return None;
     }
-    *input = downgraded;
-    serde_json::to_vec(&value).ok()
-}
-
-/// 移除 Responses 上游不支持的扩展工具定义。
-///
-/// Codex 的 `namespace`（MCP 工具分组）和 `web_search` 不是标准 function
-/// tool；Vector Tide 等只接受 Responses 子集的上游会因此直接返回 400。
-/// 保留 function 工具仍可完成本地命令、文件操作等核心工作；如果全部工具
-/// 都被移除，也必须同步删掉 `tool_choice`，否则仍有上游判为非法。
-fn response_unsupported_tools_fallback(body: &[u8]) -> Option<Vec<u8>> {
-    let mut value = serde_json::from_slice::<Value>(body).ok()?;
-    let tools = value.get_mut("tools")?.as_array_mut()?;
-    let original_len = tools.len();
-    tools.retain(|tool| {
-        !matches!(
-            tool.get("type").and_then(Value::as_str),
-            Some("namespace" | "web_search")
-        )
-    });
-    if tools.len() == original_len {
+    if !crate::app::ai_compatibility::degrade_responses_tool_history(input) {
         return None;
-    }
-    if tools.is_empty() {
-        let object = value.as_object_mut()?;
-        object.remove("tools");
-        object.remove("tool_choice");
     }
     serde_json::to_vec(&value).ok()
 }
 
 struct ResponsesFallbackOutcome {
     response: UpstreamResponse,
+    namespace_tools: crate::app::responses_tools::NamespaceTools,
+    preapplied: usize,
     /// 仅在真正执行过回退时返回改写后的请求体；调用方用它做诊断。
     body: Option<Vec<u8>>,
     applied: Vec<&'static str>,
@@ -1210,14 +1111,21 @@ where
         // Release the previous potentially large request before building another.
         details = None;
         let outcome = send(candidate)?;
-        details = Some((outcome.body, outcome.applied));
+        details = Some((
+            outcome.body,
+            outcome.applied,
+            outcome.namespace_tools,
+            outcome.preapplied,
+        ));
         Ok(outcome.response)
     })?;
-    let (body, applied) = details.unwrap_or_default();
+    let (body, applied, namespace_tools, preapplied) = details.unwrap_or_default();
     Ok(ResponsesFallbackOutcome {
         response,
         body,
         applied,
+        namespace_tools,
+        preapplied,
     })
 }
 
@@ -1241,14 +1149,37 @@ fn capability_provider_key(binding: &GatewayBinding) -> (String, String) {
     (key, protocol.as_str().to_string())
 }
 
+fn capability_observation_key(binding: &GatewayBinding) -> (String, String) {
+    use sha2::{Digest, Sha256};
+    let (provider, protocol) = capability_provider_key(binding);
+    let Ok(mut endpoint) = url::Url::parse(&binding.base_url) else {
+        return (provider, protocol);
+    };
+    endpoint.set_query(None);
+    endpoint.set_fragment(None);
+    let identity = serde_json::to_vec(&(
+        endpoint.as_str().trim_end_matches('/'),
+        &binding.upstream_model,
+    ))
+    .expect("serializable endpoint identity");
+    (
+        format!("{provider}@{:x}", Sha256::digest(identity)),
+        protocol,
+    )
+}
+
 /// 已有两次以上成功回退观测时，提前把同一 Provider 的同类请求收敛到已知可用形状，
 /// 避免每个新会话都先撞一次 400。只处理 Responses 入口。
 fn apply_observed_responses_fallbacks(
     binding: &GatewayBinding,
     body: &[u8],
 ) -> (Vec<u8>, Vec<&'static str>) {
-    let (provider, protocol) = capability_provider_key(binding);
+    let (provider, protocol) = capability_observation_key(binding);
     let observed = persistence::observed_features(&provider, &protocol);
+    apply_observed_responses_body(body, &observed)
+}
+
+fn apply_observed_responses_body(body: &[u8], observed: &[String]) -> (Vec<u8>, Vec<&'static str>) {
     if observed.is_empty() {
         return (body.to_vec(), Vec::new());
     }
@@ -1263,30 +1194,12 @@ fn apply_observed_responses_fallbacks(
             applied.push("reasoning_history");
         }
     }
-    if observed
-        .iter()
-        .any(|feature| feature == "tool_result_media")
-    {
-        if let Some(next) = response_tool_output_media_fallback(&current) {
-            current = next;
-            applied.push("tool_result_media");
-        }
-    }
     if observed.iter().any(|feature| feature == "tool_history") {
         if let Some(next) = response_tool_history_fallback(&current) {
             if next.len() <= OUTBOUND_BODY_LIMIT {
                 current = next;
                 applied.push("tool_history");
             }
-        }
-    }
-    if observed
-        .iter()
-        .any(|feature| feature == "unsupported_tools")
-    {
-        if let Some(next) = response_unsupported_tools_fallback(&current) {
-            current = next;
-            applied.push("unsupported_tools");
         }
     }
     if !applied.is_empty() {
@@ -1298,17 +1211,13 @@ fn apply_observed_responses_fallbacks(
 #[derive(Debug)]
 enum ResponsesFallbackFailure {
     Upstream(UpstreamError),
+    IncompatibleNamespace(String),
     /// 降级改写后的请求体反而超过出站预算；必须在发出前拒绝。
     TooLarge(usize),
 }
 
-/// Responses 兼容上游支持的子集并不一致。Codex 会同时携带
-/// `function_call` 历史、工具结果媒体和 `namespace` / `web_search` 工具；
-/// Vector Tide 等上游对这几类输入都会返回同一个泛化的 400。
-///
-/// 只在 400/422 时逐级收敛：先移除工具结果媒体，再降级工具历史/移除扩展工具；
-/// 每级都只重试一次，避免把真实故障放大成重试风暴。成功或非 400/422 响应
-/// 原样返回，不额外改写。
+/// Only an explicit field refusal authorizes adaptation. A generic 400 does
+/// not prove a tool or media capability is missing.
 fn send_responses_with_compatibility_fallback<F>(
     binding: &GatewayBinding,
     outgoing_body: &[u8],
@@ -1317,81 +1226,148 @@ fn send_responses_with_compatibility_fallback<F>(
 where
     F: FnMut(&[u8]) -> Result<UpstreamResponse, UpstreamError>,
 {
-    let mut fallback_body = outgoing_body.to_vec();
+    let (provider, protocol) = capability_observation_key(binding);
+    let observed = persistence::observed_features(&provider, &protocol);
+    let (mut fallback_body, mut applied) = apply_observed_responses_body(outgoing_body, &observed);
+    let matrix = crate::app::ai_compatibility::CapabilityMatrixV1::builtin();
+    let capability =
+        matrix.resolve_provider(&binding.base_url, &AIServiceProtocol::OpenaiResponses);
+    let mut namespace_tools = crate::app::responses_tools::NamespaceTools::default();
+    if capability.namespace_tools == crate::app::ai_compatibility::CapabilitySupport::Unsupported
+        || observed.iter().any(|feature| feature == "namespace_tools")
+    {
+        if let Some((next, mapping)) = flatten_responses_namespace(&fallback_body)? {
+            fallback_body = next;
+            namespace_tools = mapping;
+            applied.push("namespace_tools");
+        }
+    }
     if fallback_body.len() > OUTBOUND_BODY_LIMIT {
         return Err(ResponsesFallbackFailure::TooLarge(fallback_body.len()));
     }
-    let mut applied = Vec::new();
+    let preapplied = applied.len();
     let mut response = send_with_transient_retry(binding, &mut || send(&fallback_body))
         .map_err(ResponsesFallbackFailure::Upstream)?;
-    if response.failure_class() != Some(request_policy::FailureClass::InvalidRequest) {
-        return Ok(ResponsesFallbackOutcome {
-            response,
-            body: None,
-            applied,
-        });
-    }
-
-    // Prior reasoning is protocol history, not the user's instruction. Try
-    // removing only those items before changing model-authored tool history.
-    if let Some(reasoning_body) = response_reasoning_history_fallback(&fallback_body) {
-        fallback_body = reasoning_body;
-        applied.push("reasoning_history");
-        persistence::event(GatewayEvent::ReasoningHistoryFallback);
+    for _ in 0..2 {
+        if response.failure_class() != Some(request_policy::FailureClass::InvalidRequest) {
+            break;
+        }
+        let error: Value =
+            serde_json::from_slice(response.buffered_failure_body()).unwrap_or(Value::Null);
+        let detail = [
+            error["error"]["message"].as_str(),
+            error["error"]["param"].as_str(),
+            error["error"].as_str(),
+        ]
+        .into_iter()
+        .flatten()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_ascii_lowercase();
+        let refusal = [
+            "unsupported",
+            "not supported",
+            "unknown",
+            "invalid",
+            "not allowed",
+            "unexpected",
+        ]
+        .iter()
+        .any(|word| detail.contains(word));
+        if !refusal {
+            break;
+        }
+        let mentions_item = |name| {
+            detail
+                .split(|character: char| !character.is_ascii_alphanumeric() && character != '_')
+                .any(|word| word == name)
+        };
+        let (feature, next) = if mentions_item("namespace")
+            && namespace_tools.is_empty()
+            && (mentions_item("tools") || mentions_item("tool") || mentions_item("namespace_tools"))
+        {
+            let Some((next, mapping)) = flatten_responses_namespace(&fallback_body)? else {
+                break;
+            };
+            namespace_tools = mapping;
+            ("namespace_tools", Some(next))
+        } else if mentions_item("reasoning")
+            && (detail.contains("input") || detail.contains("history") || detail.contains("item"))
+            && !detail.contains("effort")
+        {
+            (
+                "reasoning_history",
+                response_reasoning_history_fallback(&fallback_body),
+            )
+        } else if mentions_item("tool_history")
+            || (mentions_item("function_call")
+                && (detail.contains("input")
+                    || detail.contains("history")
+                    || detail.contains("item"))
+                && !mentions_item("function_call_output"))
+        {
+            (
+                "tool_history",
+                response_tool_history_fallback(&fallback_body),
+            )
+        } else {
+            break;
+        };
+        let Some(next) = next else {
+            break;
+        };
+        if next.len() > OUTBOUND_BODY_LIMIT {
+            return Err(ResponsesFallbackFailure::TooLarge(next.len()));
+        }
+        fallback_body = next;
+        applied.push(feature);
+        match feature {
+            "reasoning_history" => persistence::event(GatewayEvent::ReasoningHistoryFallback),
+            "tool_history" => persistence::event(GatewayEvent::ToolHistoryFallback),
+            _ => {}
+        }
         response = send_with_transient_retry(binding, &mut || send(&fallback_body))
             .map_err(ResponsesFallbackFailure::Upstream)?;
     }
 
-    // Then try tool-result media convergence.
-    if response.failure_class() == Some(request_policy::FailureClass::InvalidRequest) {
-        if let Some(media_body) = response_tool_output_media_fallback(&fallback_body) {
-            fallback_body = media_body;
-            if fallback_body.len() > OUTBOUND_BODY_LIMIT {
-                return Err(ResponsesFallbackFailure::TooLarge(fallback_body.len()));
-            }
-            applied.push("tool_result_media");
-            persistence::event(GatewayEvent::ToolMediaFallback);
-            response = send_with_transient_retry(binding, &mut || send(&fallback_body))
-                .map_err(ResponsesFallbackFailure::Upstream)?;
-        }
-    }
-
-    // 仍失败时再降级整个工具历史，并移除上游不支持的扩展工具。
-    if response.failure_class() == Some(request_policy::FailureClass::InvalidRequest) {
-        let mut changes = Vec::new();
-        if let Some(history_body) = response_tool_history_fallback(&fallback_body) {
-            fallback_body = history_body;
-            changes.push("已将历史工具调用降级为普通消息");
-            applied.push("tool_history");
-        }
-        if let Some(tools_body) = response_unsupported_tools_fallback(&fallback_body) {
-            fallback_body = tools_body;
-            changes.push("已移除上游不支持的 namespace/web_search 工具");
-            applied.push("unsupported_tools");
-        }
-        if !changes.is_empty() {
-            if fallback_body.len() > OUTBOUND_BODY_LIMIT {
-                return Err(ResponsesFallbackFailure::TooLarge(fallback_body.len()));
-            }
-            persistence::event(GatewayEvent::ToolHistoryFallback);
-            response = send_with_transient_retry(binding, &mut || send(&fallback_body))
-                .map_err(ResponsesFallbackFailure::Upstream)?;
-        }
-    }
-
-    if !applied.is_empty() && response.status().is_success() {
-        let (provider, protocol) = capability_provider_key(binding);
-        for feature in &applied {
-            persistence::observation_success(&provider, &protocol, feature);
-        }
-        persistence::event(GatewayEvent::ObservedCompatibilitySuccess);
-    }
     let body = (!applied.is_empty()).then_some(fallback_body);
     Ok(ResponsesFallbackOutcome {
         response,
         body,
         applied,
+        namespace_tools,
+        preapplied,
     })
+}
+
+fn record_successful_responses_fallbacks(binding: &GatewayBinding, features: &[&str]) {
+    if features.is_empty() {
+        return;
+    }
+    let (provider, protocol) = capability_observation_key(binding);
+    for feature in features {
+        persistence::observation_success(&provider, &protocol, feature);
+    }
+    persistence::event(GatewayEvent::ObservedCompatibilitySuccess);
+}
+
+// A request-private lookup is retained through response forwarding, including SSE.
+fn flatten_responses_namespace(
+    body: &[u8],
+) -> Result<Option<(Vec<u8>, crate::app::responses_tools::NamespaceTools)>, ResponsesFallbackFailure>
+{
+    let Ok(mut request) = serde_json::from_slice::<Value>(body) else {
+        return Ok(None);
+    };
+    if !request["tools"]
+        .as_array()
+        .is_some_and(|tools| tools.iter().any(|tool| tool["type"] == "namespace"))
+    {
+        return Ok(None);
+    }
+    let mapping = crate::app::responses_tools::NamespaceTools::flatten(&mut request)
+        .map_err(ResponsesFallbackFailure::IncompatibleNamespace)?;
+    Ok(Some((request.to_string().into_bytes(), mapping)))
 }
 
 fn summarize_responses_request(body: &[u8]) -> String {
@@ -2170,6 +2146,7 @@ fn forward(
     } else {
         String::new()
     };
+    let mut namespace_tools = crate::app::responses_tools::NamespaceTools::default();
     let normalized_responses = if kind == "openai-responses" {
         let request: Value = serde_json::from_slice(body)
             .map_err(|_| translate_error(stream, "Responses 请求体不是合法 JSON"))?;
@@ -2182,6 +2159,10 @@ fn forward(
             persistence::event(GatewayEvent::MediaWarning);
         }
         let mut request = normalized.request;
+        if binding.protocol == "openai-chat" {
+            namespace_tools = crate::app::responses_tools::NamespaceTools::flatten(&mut request)
+                .map_err(|error| translate_error(stream, &error))?;
+        }
         let removed = sanitize_responses_request_input(&mut request);
         if removed > 0 {
             persistence::event(GatewayEvent::InputTagsSanitized { count: removed });
@@ -2202,6 +2183,7 @@ fn forward(
             head.headers
                 .get(OPENCODE_SESSION_HEADER)
                 .map(String::as_str),
+            &namespace_tools,
             started,
         );
     }
@@ -2231,20 +2213,13 @@ fn forward(
         None => (body.to_vec(), Vec::new()),
     };
     let responses_entry = kind == "openai-responses" && binding.protocol == "openai-responses";
-    let (outgoing_body, observed_applied) = if responses_entry {
-        apply_observed_responses_fallbacks(binding, &outgoing_body)
-    } else {
-        (outgoing_body, Vec::new())
-    };
-    for _ in &observed_applied {
-        attempted_normalizations.push(crate::app::ai_compatibility::NormalizationAction::Degrade);
-    }
     if kind != "models" {
         enforce_outbound_body_limit(stream, outgoing_body.len())?;
     }
     let method =
         reqwest::Method::from_bytes(head.method.as_bytes()).unwrap_or(reqwest::Method::POST);
     let active_index = std::cell::Cell::new(0usize);
+    let mut namespace_error = None;
     let response =
         send_with_route_failover_details(retry_candidates, &active_index, &mut |candidate| {
             let mut send_upstream = |payload: &[u8]| {
@@ -2285,17 +2260,21 @@ fn forward(
                 send_request(request)
             };
             let outcome = if responses_entry {
-                send_responses_with_compatibility_fallback(
+                match send_responses_with_compatibility_fallback(
                     candidate,
                     &outgoing_body,
                     &mut send_upstream,
-                )
-                .map_err(|error| match error {
-                    ResponsesFallbackFailure::TooLarge(actual) => {
-                        UpstreamError::PayloadTooLarge(actual)
+                ) {
+                    Ok(outcome) => outcome,
+                    Err(ResponsesFallbackFailure::TooLarge(actual)) => {
+                        return Err(UpstreamError::PayloadTooLarge(actual))
                     }
-                    ResponsesFallbackFailure::Upstream(error) => error,
-                })?
+                    Err(ResponsesFallbackFailure::Upstream(error)) => return Err(error),
+                    Err(ResponsesFallbackFailure::IncompatibleNamespace(error)) => {
+                        namespace_error = Some(error);
+                        return Err(UpstreamError::CircuitUnavailable);
+                    }
+                }
             } else {
                 ResponsesFallbackOutcome {
                     response: send_upstream_with_transient_retry(
@@ -2305,10 +2284,15 @@ fn forward(
                     )?,
                     body: None,
                     applied: Vec::new(),
+                    namespace_tools: Default::default(),
+                    preapplied: 0,
                 }
             };
             Ok(outcome)
         });
+    if let Some(error) = namespace_error {
+        return Err(translate_error(stream, &error));
+    }
     let fallback_outcome = match response {
         Ok(outcome) => outcome,
         Err(UpstreamError::PayloadTooLarge(actual)) => {
@@ -2321,6 +2305,8 @@ fn forward(
     for _ in &fallback_outcome.applied {
         attempted_normalizations.push(crate::app::ai_compatibility::NormalizationAction::Degrade);
     }
+    let learned_features = &fallback_outcome.applied[fallback_outcome.preapplied..];
+    let namespace_tools = fallback_outcome.namespace_tools;
     let mut response = fallback_outcome.response;
     let final_request_body = fallback_outcome.body;
     let response_binding = retry_candidates.get(active_index.get()).unwrap_or(binding);
@@ -2436,7 +2422,11 @@ fn forward(
                 scanner.push(format!("{line}\n").as_bytes());
                 format!(
                     "{}\n",
-                    rewrite_sse_model_line(line, &display_model, &mut content_sanitizer)
+                    namespace_tools.restore_events(&rewrite_sse_model_line(
+                        line,
+                        &display_model,
+                        &mut content_sanitizer
+                    ))
                 )
             },
         );
@@ -2444,6 +2434,9 @@ fn forward(
             persistence::event(GatewayEvent::OutputTagsSanitized {
                 count: content_sanitizer.removed(),
             });
+        }
+        if complete {
+            record_successful_responses_fallbacks(response_binding, learned_features);
         }
         let usage = scanner.usage;
         if kind == "models" {
@@ -2485,7 +2478,7 @@ fn forward(
             return Ok(());
         }
     };
-    let output_raw = rewrite_json_model(&raw, &display_model);
+    let output_raw = namespace_tools.restore_json(&rewrite_json_model(&raw, &display_model));
     let delivered = write_buffered_head(
         stream,
         status.as_u16(),
@@ -2506,7 +2499,14 @@ fn forward(
         log_transport_outcome("himind_gateway_client_io", true);
     }
     if kind != "models" {
-        let usage = serde_json::from_slice::<Value>(&raw)
+        let parsed = serde_json::from_slice::<Value>(&raw);
+        if parsed
+            .as_ref()
+            .is_ok_and(|value| value.is_object() && value.get("error").is_none())
+        {
+            record_successful_responses_fallbacks(response_binding, learned_features);
+        }
+        let usage = parsed
             .map(|value| extract_usage(&response_binding.protocol, &value))
             .unwrap_or_default();
         record_usage(
@@ -2779,13 +2779,8 @@ fn forward_anthropic_responses_translated(
     };
     let responses_normalized =
         normalize_compatibility_request(stream, binding, "openai-responses", responses_body)?;
-    let mut attempted_normalizations = responses_normalized.attempted.clone();
-    let payload = responses_normalized.request.to_string();
-    let (payload, observed_applied) =
-        apply_observed_responses_fallbacks(binding, payload.as_bytes());
-    for _ in &observed_applied {
-        attempted_normalizations.push(crate::app::ai_compatibility::NormalizationAction::Degrade);
-    }
+    let attempted_normalizations = responses_normalized.attempted;
+    let payload = responses_normalized.request.to_string().into_bytes();
     enforce_outbound_body_limit(stream, payload.len())?;
     let non_empty_candidates = if retry_candidates.is_empty() {
         std::slice::from_ref(binding)
@@ -3023,6 +3018,7 @@ fn forward_responses_translated(
     retry_candidates: &[GatewayBinding],
     request: &Value,
     client_session: Option<&str>,
+    namespace_tools: &crate::app::responses_tools::NamespaceTools,
     started: Instant,
 ) -> Result<(), GatewayError> {
     let kind = binding.entry_protocol.as_str();
@@ -3038,17 +3034,24 @@ fn forward_responses_translated(
     let active_index = std::cell::Cell::new(0usize);
     let mut candidate_attempted = Vec::new();
     let mut prepared_candidates = Vec::new();
+    let mut preparation_error = "当前来源无法转换这份 Responses 请求".to_string();
     for candidate in non_empty_candidates.iter().cloned() {
-        let Ok(chat_body) =
-            crate::app::responses_chat::request_to_chat(request, &candidate.upstream_model)
-        else {
-            continue;
-        };
-        let Ok(normalized) =
-            normalize_compatibility_candidate(&candidate, "openai-chat", chat_body)
-        else {
-            continue;
-        };
+        let chat_body =
+            match crate::app::responses_chat::request_to_chat(request, &candidate.upstream_model) {
+                Ok(body) => body,
+                Err(error) => {
+                    preparation_error = error;
+                    continue;
+                }
+            };
+        let normalized =
+            match normalize_compatibility_candidate(&candidate, "openai-chat", chat_body) {
+                Ok(normalized) => normalized,
+                Err(error) => {
+                    preparation_error = error;
+                    continue;
+                }
+            };
         let payload = normalized.request.to_string();
         if payload.len() > OUTBOUND_BODY_LIMIT {
             continue;
@@ -3056,10 +3059,7 @@ fn forward_responses_translated(
         prepared_candidates.push((candidate, payload, normalized.attempted));
     }
     if prepared_candidates.is_empty() {
-        return Err(translate_error(
-            stream,
-            "no candidate could adapt the Responses request",
-        ));
+        return Err(translate_error(stream, &preparation_error));
     }
     let candidate_bindings = prepared_candidates
         .iter()
@@ -3182,11 +3182,11 @@ fn forward_responses_translated(
         let mut translator =
             crate::app::responses_chat::ResponsesStream::new(display_model.clone());
         let complete = relay_stream(stream, &mut response, &binding.id, "openai-chat", |line| {
-            translator.push_line(line).concat()
+            namespace_tools.restore_events(&translator.push_line(line).concat())
         });
         let mut failed = !complete || translator.failed();
         if !failed {
-            let tail = translator.finish().concat();
+            let tail = namespace_tools.restore_events(&translator.finish().concat());
             let delivered = stream
                 .write_all(tail.as_bytes())
                 .and_then(|_| stream.flush())
@@ -3233,8 +3233,9 @@ fn forward_responses_translated(
         }
     };
     let chat: Value = serde_json::from_slice(&raw).unwrap_or_else(|_| json!({}));
-    let payload =
-        crate::app::responses_chat::response_to_responses(&chat, &display_model).to_string();
+    let mut translated = crate::app::responses_chat::response_to_responses(&chat, &display_model);
+    namespace_tools.restore_response(&mut translated);
+    let payload = translated.to_string();
     let head = format!(
         "{}content-length: {}\r\n\r\n",
         gateway_response_head(status.as_u16(), "application/json", &binding.id),
@@ -3289,13 +3290,8 @@ fn forward_chat_responses_translated(
         };
     let responses_normalized =
         normalize_compatibility_request(stream, binding, "openai-responses", responses_body)?;
-    let mut attempted_normalizations = responses_normalized.attempted.clone();
-    let payload = responses_normalized.request.to_string();
-    let (payload, observed_applied) =
-        apply_observed_responses_fallbacks(binding, payload.as_bytes());
-    for _ in &observed_applied {
-        attempted_normalizations.push(crate::app::ai_compatibility::NormalizationAction::Degrade);
-    }
+    let attempted_normalizations = responses_normalized.attempted;
+    let payload = responses_normalized.request.to_string().into_bytes();
     enforce_outbound_body_limit(stream, payload.len())?;
     let non_empty_candidates = if retry_candidates.is_empty() {
         std::slice::from_ref(binding)
@@ -4103,15 +4099,6 @@ fn infer_unsupported_feature_with_normalizations(
 }
 
 fn infer_unsupported_feature(request: &Value, upstream_text: &str) -> String {
-    // Anthropic often reports a bare "invalid request" for unsupported
-    // tool-result media. Inspect the actual request before falling back to the
-    // generic request_format label.
-    if contains_tool_result_media(request, "image") {
-        return "tool_result_image".to_string();
-    }
-    if contains_tool_result_media(request, "document") {
-        return "tool_result_file".to_string();
-    }
     let detail = upstream_text.to_ascii_lowercase();
     let request_text = request.to_string().to_ascii_lowercase();
     // 空内容块的报错文案里常常顺带提到 content/type 字样，先按请求自身的
@@ -4139,7 +4126,9 @@ fn infer_unsupported_feature(request: &Value, upstream_text: &str) -> String {
         }
     }
     if detail.contains("image") || detail.contains("vision") {
-        if request_text.contains("function_call_output") {
+        if contains_tool_result_media(request, "image")
+            || (detail.contains("tool") && request_text.contains("function_call_output"))
+        {
             return "tool_result_image".to_string();
         }
         return "user_input_image".to_string();
@@ -5539,80 +5528,6 @@ mod tests {
     }
 
     #[test]
-    fn strips_unsupported_responses_tools_but_keeps_functions() {
-        let original = json!({
-            "model": "model-a",
-            "input": "hi",
-            "tool_choice": "auto",
-            "tools": [
-                {"type": "function", "name": "read", "parameters": {"type": "object"}},
-                {"type": "namespace", "name": "mcp__cua_repl", "tools": []},
-                {"type": "web_search"}
-            ]
-        });
-        let fallback =
-            response_unsupported_tools_fallback(original.to_string().as_bytes()).unwrap();
-        let value: Value = serde_json::from_slice(&fallback).unwrap();
-        assert_eq!(value["tools"].as_array().unwrap().len(), 1);
-        assert_eq!(value["tools"][0]["type"], "function");
-        assert_eq!(value["tools"][0]["name"], "read");
-        assert_eq!(value["tool_choice"], "auto");
-    }
-
-    #[test]
-    fn unsupported_tools_fallback_drops_tool_choice_when_no_tool_remains() {
-        let original = json!({
-            "model": "model-a",
-            "input": "hi",
-            "tool_choice": "auto",
-            "tools": [
-                {"type": "namespace", "name": "mcp__cua_repl", "tools": []},
-                {"type": "web_search"}
-            ]
-        });
-        let fallback =
-            response_unsupported_tools_fallback(original.to_string().as_bytes()).unwrap();
-        let value: Value = serde_json::from_slice(&fallback).unwrap();
-        assert!(value.get("tools").is_none(), "fallback={value}");
-        assert!(value.get("tool_choice").is_none(), "fallback={value}");
-    }
-
-    #[test]
-    fn response_tool_output_media_fallback_strips_tool_images_only() {
-        let original = json!({
-            "model": "test-model",
-            "input": [
-                {"type": "message", "role": "user", "content": [
-                    {"type": "input_image", "image_url": "data:image/png;base64,USER_IMAGE"}
-                ]},
-                {"type": "function_call", "call_id": "call-1", "name": "execute", "arguments": "{}"},
-                {"type": "function_call_output", "call_id": "call-1", "output": [
-                    {"type": "input_text", "text": "browser screenshot"},
-                    {"type": "input_image", "image_url": "data:image/jpeg;base64,TOOL_IMAGE"},
-                    {"type": "input_file", "file_data": "data:application/pdf;base64,TOOL_FILE"}
-                ]}
-            ]
-        });
-        let body = serde_json::to_vec(&original).unwrap();
-        let fallback = response_tool_output_media_fallback(&body).expect("media fallback");
-        let value: Value = serde_json::from_slice(&fallback).unwrap();
-        let output = value["input"][2]["output"].as_array().unwrap();
-        assert_eq!(output.len(), 3);
-        assert_eq!(output[1]["type"], "input_text");
-        assert!(output[1]["text"].as_str().unwrap().contains("已由 HiMind"));
-        assert_eq!(output[2]["type"], "input_text");
-        assert!(!fallback
-            .windows(b"TOOL_IMAGE".len())
-            .any(|part| part == b"TOOL_IMAGE"));
-        assert!(!fallback
-            .windows(b"TOOL_FILE".len())
-            .any(|part| part == b"TOOL_FILE"));
-        assert!(fallback
-            .windows(b"USER_IMAGE".len())
-            .any(|part| part == b"USER_IMAGE"));
-    }
-
-    #[test]
     fn downgrades_responses_tool_history_to_messages() {
         let original = json!({
             "model": "model-a",
@@ -5631,23 +5546,15 @@ mod tests {
             .iter()
             .map(|item| item["type"].as_str().unwrap())
             .collect::<Vec<_>>();
-        assert_eq!(types, vec!["message", "message", "message"]);
-        // 两条轨迹都必须以 user 身份转述：写成 assistant 口吻会让模型把它当成
-        // 自己说过的话继续续写，客户端再把这续写当成最终答复，工具永不执行。
-        assert_eq!(value["input"][1]["role"], "user");
-        assert!(value["input"][1]["content"][0]["text"]
-            .as_str()
-            .unwrap()
-            .contains("read"));
-        assert!(value["input"][1]["content"][0]["text"]
-            .as_str()
-            .unwrap()
+        assert_eq!(types, vec!["message"]);
+        let message = &value["input"][0];
+        assert_eq!(message["role"], "user");
+        let transcript = message["content"][1]["text"].as_str().unwrap();
+        assert!(transcript
+            .trim_start()
             .starts_with(crate::app::ai_compatibility::TOOL_HISTORY_PREFIX));
-        assert_eq!(value["input"][2]["role"], "user");
-        assert!(value["input"][2]["content"][0]["text"]
-            .as_str()
-            .unwrap()
-            .contains("file body"));
+        assert!(transcript.contains("read"));
+        assert!(transcript.contains("file body"));
         assert!(value.get("tools").is_some());
     }
 
@@ -5954,7 +5861,7 @@ mod tests {
     }
 
     #[test]
-    fn responses_gateway_pre_normalizes_limited_tool_history() {
+    fn responses_gateway_keeps_unverified_tool_history_and_media() {
         let upstream = TcpListener::bind("127.0.0.1:0").unwrap();
         let upstream_address = upstream.local_addr().unwrap();
         let upstream_thread = thread::spawn(move || {
@@ -5964,12 +5871,9 @@ mod tests {
                 _ => panic!("expected normalized request"),
             };
             let value: Value = serde_json::from_slice(&body).unwrap();
-            assert!(value["input"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .all(|item| item["type"] == "message"));
-            assert!(!body.windows(11).any(|window| window == b"input_image"));
+            assert_eq!(value["input"][1]["type"], "function_call");
+            assert_eq!(value["input"][2]["type"], "function_call_output");
+            assert_eq!(value["input"][2]["output"][1]["type"], "input_image");
             assert!(value.get("temperature").is_none());
             assert!(value.get("top_p").is_none());
             let accepted = br#"{"id":"resp-test","usage":{"input_tokens":3,"output_tokens":1}}"#;
@@ -6015,7 +5919,7 @@ mod tests {
                 {"type": "function_call", "call_id": "call-1", "name": "read", "arguments": "{}"},
                 {"type": "function_call_output", "call_id": "call-1", "output": [
                     {"type": "input_text", "text": "screenshot"},
-                    {"type": "input_image", "image_url": "data:image/jpeg;base64,AAAA"}
+                    {"type": "input_image", "image_url": "https://images.example.invalid/screenshot.png"}
                 ]}
             ],
             "tools": [{"type": "function", "name": "read", "parameters": {"type": "object"}}]
@@ -6052,6 +5956,15 @@ mod tests {
         let upstream = TcpListener::bind("127.0.0.1:0").unwrap();
         let upstream_address = upstream.local_addr().unwrap();
         let upstream_thread = thread::spawn(move || {
+            let (mut initial, _) = upstream.accept().unwrap();
+            let RequestRead::Request(_, original) = read_request(&mut initial).unwrap() else {
+                panic!("expected unmodified request");
+            };
+            let original: Value = serde_json::from_slice(&original).unwrap();
+            assert_eq!(original["input"][1]["type"], "function_call");
+            let rejection = r#"{"error":{"message":"Unsupported function_call item in input"}}"#;
+            write!(initial, "HTTP/1.1 400 Bad Request\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{rejection}", rejection.len()).unwrap();
+            drop(initial);
             let (mut stream, _) = upstream.accept().unwrap();
             let (_, body) = match read_request(&mut stream).unwrap() {
                 RequestRead::Request(head, body) => (head, body),
@@ -6854,8 +6767,12 @@ mod tests {
             ]
         });
         assert_eq!(
-            infer_unsupported_feature(&request, "invalid request"),
+            infer_unsupported_feature(&request, "tool result image is not supported"),
             "tool_result_image"
+        );
+        assert_eq!(
+            infer_unsupported_feature(&request, "invalid request"),
+            "request_format"
         );
     }
 
@@ -7041,6 +6958,105 @@ mod tests {
     }
 
     #[test]
+    fn capability_learning_is_scoped_to_endpoint_protocol_and_model() {
+        let mut route = binding("codex", "openai-responses", "secret");
+        route.base_url = "https://vectide.cn/v1".into();
+        let original = capability_observation_key(&route);
+        route.base_url = "https://vectide.cn/another-api".into();
+        assert_ne!(original, capability_observation_key(&route));
+        route.base_url = "https://vectide.cn:8443/v1".into();
+        assert_ne!(original, capability_observation_key(&route));
+        route.base_url = "https://vectide.cn/v1".into();
+        route.upstream_model.push_str("-another");
+        assert_ne!(original, capability_observation_key(&route));
+        route.protocol = "anthropic".into();
+        assert_ne!(original, capability_observation_key(&route));
+        assert!(!original.0.contains("secret"));
+    }
+
+    #[test]
+    fn namespace_tools_round_trip_through_real_responses_and_chat_upstreams() {
+        for protocol in ["openai-responses", "openai-chat"] {
+            for streaming in [false, true] {
+                let _scope = RequestScope::enter(Instant::now(), Duration::from_secs(10), 8);
+                let upstream = TcpListener::bind("127.0.0.1:0").unwrap();
+                let address = upstream.local_addr().unwrap();
+                let worker = thread::spawn(move || {
+                    if protocol == "openai-responses" {
+                        let (mut native, _) = upstream.accept().unwrap();
+                        let RequestRead::Request(_, body) = read_request(&mut native).unwrap()
+                        else {
+                            panic!("native request required");
+                        };
+                        let sent: Value = serde_json::from_slice(&body).unwrap();
+                        assert_eq!(sent["tools"][0]["type"], "namespace");
+                        let rejection = r#"{"error":{"message":"Unsupported tool type: namespace","param":"tools[0].type"}}"#;
+                        write!(native, "HTTP/1.1 400 Bad Request\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{rejection}", rejection.len()).unwrap();
+                    }
+                    let (mut socket, _) = upstream.accept().unwrap();
+                    let RequestRead::Request(_, body) = read_request(&mut socket).unwrap() else {
+                        panic!("request required");
+                    };
+                    let sent: Value = serde_json::from_slice(&body).unwrap();
+                    let name = if protocol == "openai-chat" {
+                        &sent["tools"][0]["function"]["name"]
+                    } else {
+                        &sent["tools"][0]["name"]
+                    };
+                    assert_eq!(name, "files__read");
+                    let call = json!({"type":"function_call","id":"fc_1","call_id":"original-call","name":"files__read","arguments":"{}"});
+                    let reply = match (protocol, streaming) {
+                        ("openai-chat", false) => json!({"id":"chat","choices":[{"message":{"role":"assistant","tool_calls":[{"id":"original-call","type":"function","function":{"name":"files__read","arguments":"{}"}}]},"finish_reason":"tool_calls"}]}).to_string(),
+                        ("openai-chat", true) => format!("data: {}\n\ndata: {}\n\ndata: [DONE]\n\n",
+                            json!({"id":"chat","choices":[{"delta":{"tool_calls":[{"index":0,"id":"original-call","type":"function","function":{"name":"files__read","arguments":"{}"}}]}}]}),
+                            json!({"id":"chat","choices":[{"delta":{},"finish_reason":"tool_calls"}]})),
+                        (_, false) => json!({"id":"response","output":[call]}).to_string(),
+                        (_, true) => format!("data: {}\n\ndata: {}\n\n", json!({"type":"response.output_item.added","output_index":0,"item":call}),json!({"type":"response.completed","response":{"id":"response","output":[call]}})),
+                    };
+                    let content_type = if streaming {
+                        "text/event-stream"
+                    } else {
+                        "application/json"
+                    };
+                    write!(socket,"HTTP/1.1 200 OK\r\ncontent-type: {content_type}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{reply}",reply.len()).unwrap();
+                });
+                let mut route = binding("codex", protocol, "fake");
+                route.base_url = format!("http://{address}/v1");
+                route.entry_protocol = "openai-responses".into();
+                let body = json!({"model":"m","stream":streaming,"input":"Read the file","tools":[{"type":"namespace","name":"files","tools":[{"type":"function","name":"read","parameters":{"type":"object"}}]}]}).to_string();
+                let head = RequestHead {
+                    method: "POST".into(),
+                    path: "/v1/responses".into(),
+                    headers: HashMap::new(),
+                };
+                let mut output = Vec::new();
+                forward(
+                    &mut output,
+                    &route,
+                    std::slice::from_ref(&route),
+                    &head,
+                    body.as_bytes(),
+                    "openai-responses",
+                    Instant::now(),
+                )
+                .unwrap();
+                worker.join().unwrap();
+                let reply = String::from_utf8(output).unwrap();
+                assert!(
+                    reply.starts_with("HTTP/1.1 200"),
+                    "{protocol} {streaming}: {reply}"
+                );
+                assert!(
+                    reply.contains("\"namespace\":\"files\""),
+                    "{protocol} {streaming}: {reply}"
+                );
+                assert!(reply.contains("original-call"), "{reply}");
+                assert!(!reply.contains("files__read"), "{reply}");
+            }
+        }
+    }
+
+    #[test]
     fn observed_fallbacks_predegrade_future_requests() {
         let _guard = crate::store::paths::test_env_lock();
         let root = std::env::temp_dir().join(format!(
@@ -7078,16 +7094,19 @@ mod tests {
             ]
         })
         .to_string();
+        let (provider, protocol) = capability_observation_key(&binding);
         for _ in 0..2 {
-            persistence::observation_success(
-                "vectide_responses",
-                "openai-responses",
-                "tool_history",
-            );
+            persistence::observation_success(&provider, &protocol, "tool_history");
         }
         persistence::flush_for_test();
         let (next, applied) = apply_observed_responses_fallbacks(&binding, body.as_bytes());
         assert_eq!(applied, vec!["tool_history"]);
+        let mut other = binding.clone();
+        other.base_url = "https://vectide.cn/another-api".to_string();
+        let (unchanged, applied_elsewhere) =
+            apply_observed_responses_fallbacks(&other, body.as_bytes());
+        assert!(applied_elsewhere.is_empty());
+        assert_eq!(unchanged, body.as_bytes());
         let next: Value = serde_json::from_slice(&next).unwrap();
         assert!(
             next["input"]
@@ -7587,7 +7606,7 @@ mod tests {
                 let (status, response) = if attempt == 1 {
                     (
                         "400 Bad Request",
-                        r#"{"error":{"message":"invalid request"}}"#,
+                        r#"{"error":{"message":"Unsupported reasoning item in input"}}"#,
                     )
                 } else {
                     ("200 OK", r#"{"ok":true}"#)
@@ -7643,25 +7662,21 @@ mod tests {
     }
 
     #[test]
-    fn responses_fallback_removes_tool_media_then_history() {
+    fn generic_400_preserves_tools_media_and_history_without_retry() {
         let _scope = RequestScope::enter(Instant::now(), REQUEST_TIMEOUT, 8);
         let upstream = TcpListener::bind("127.0.0.1:0").unwrap();
         let address = upstream.local_addr().unwrap();
         let seen = Arc::new(Mutex::new(Vec::<Vec<u8>>::new()));
         let seen_thread = Arc::clone(&seen);
         let thread = thread::spawn(move || {
-            for attempt in 1..=3 {
+            for _ in 0..1 {
                 let (mut stream, _) = upstream.accept().unwrap();
                 let (_, body) = match read_request(&mut stream).unwrap() {
                     RequestRead::Request(head, body) => (head, body),
                     _ => panic!("expected request"),
                 };
                 seen_thread.lock().unwrap().push(body);
-                let (status, response) = if attempt < 3 {
-                    ("400 Bad Request", r#"{"error":{"message":"bad"}}"#)
-                } else {
-                    ("200 OK", r#"{"ok":true}"#)
-                };
+                let (status, response) = ("400 Bad Request", r#"{"error":{"message":"bad"}}"#);
                 let head = format!(
                     "HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
                     response.len()
@@ -7698,35 +7713,12 @@ mod tests {
         let outcome =
             send_responses_with_compatibility_fallback(&binding, body.as_bytes(), &mut send)
                 .unwrap();
-        assert_eq!(outcome.response.status(), reqwest::StatusCode::OK);
-        assert!(outcome.applied.contains(&"tool_result_media"));
-        assert!(outcome.applied.contains(&"tool_history"));
-        assert!(outcome.applied.contains(&"unsupported_tools"));
-
-        let final_body: Value =
-            serde_json::from_slice(outcome.body.as_ref().expect("fallback body")).unwrap();
-        let input = final_body["input"].as_array().unwrap();
-        assert!(
-            input
-                .iter()
-                .all(|item| matches!(item.get("type").and_then(Value::as_str), Some("message"))),
-            "final input={final_body}"
-        );
-        assert!(
-            final_body["tools"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .all(|tool| tool.get("type").and_then(Value::as_str) != Some("web_search")),
-            "final body={final_body}"
-        );
-
+        assert_eq!(outcome.response.status(), reqwest::StatusCode::BAD_REQUEST);
+        assert!(outcome.applied.is_empty());
+        assert!(outcome.body.is_none());
         let seen = seen.lock().unwrap();
-        assert_eq!(seen.len(), 3, "attempt count");
-        assert!(String::from_utf8_lossy(&seen[0]).contains("input_image"));
-        assert!(!String::from_utf8_lossy(&seen[1]).contains("input_image"));
-        assert!(String::from_utf8_lossy(&seen[1]).contains("function_call"));
-        assert!(!String::from_utf8_lossy(&seen[2]).contains("function_call"));
+        assert_eq!(seen.len(), 1, "attempt count");
+        assert_eq!(seen[0], body.as_bytes());
         thread.join().unwrap();
     }
     // Real TCP upstream fixture: each request is counted; EOF/truncation never replays.

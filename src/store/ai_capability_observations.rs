@@ -23,6 +23,7 @@ pub(crate) enum Feature {
     ToolResultMedia,
     ToolHistory,
     UnsupportedTools,
+    NamespaceTools,
 }
 
 impl Feature {
@@ -32,6 +33,7 @@ impl Feature {
             "tool_result_media" => Self::ToolResultMedia,
             "tool_history" => Self::ToolHistory,
             "unsupported_tools" => Self::UnsupportedTools,
+            "namespace_tools" => Self::NamespaceTools,
             _ => return None,
         })
     }
@@ -42,6 +44,7 @@ impl Feature {
             Self::ToolResultMedia => "tool_result_media",
             Self::ToolHistory => "tool_history",
             Self::UnsupportedTools => "unsupported_tools",
+            Self::NamespaceTools => "namespace_tools",
         }
     }
 }

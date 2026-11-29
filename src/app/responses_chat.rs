@@ -58,6 +58,14 @@ pub(crate) fn request_to_chat(body: &Value, default_model: &str) -> Result<Value
     }
     let mut translated_tools = Vec::<Value>::new();
     if let Some(tools) = object.get("tools").and_then(Value::as_array) {
+        if tools
+            .iter()
+            .any(|tool| tool["type"].as_str() != Some("function"))
+        {
+            return Err(
+                "当前 Chat 服务无法转换搜索或扩展工具，请使用支持该工具的 Responses 服务".into(),
+            );
+        }
         translated_tools = tools
             .iter()
             .filter_map(|tool| {
@@ -167,6 +175,9 @@ fn translate_input_item(item: &Value, out: &mut Vec<Value>) -> Result<(), String
                 out.push(json!({ "role": "user", "content": parts }));
             }
             Ok(())
+        }
+        Some("custom_tool_call" | "custom_tool_call_output") => {
+            Err("当前 Chat 服务无法转换自定义工具历史，请使用支持该工具的 Responses 服务".into())
         }
         // reasoning / 其它 Responses 专有项在 Chat 里没有对应概念。
         _ => Ok(()),
@@ -332,6 +343,11 @@ fn function_output_parts(output: Option<&Value>) -> Result<(String, Vec<Value>),
                 if let Some(image) = chat_image_part(part) {
                     images.push(image);
                 }
+            }
+            Some("input_file") => {
+                return Err(
+                    "当前 Chat 服务无法转换文件工具结果，请使用支持文件的 Responses 服务".into(),
+                );
             }
             _ => {}
         }
@@ -816,7 +832,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn request_drops_tool_choice_when_no_tool_survives_translation() {
+    fn request_rejects_untranslatable_tools_without_silently_removing_them() {
         // Codex 每个请求都带 `tool_choice`，但 `web_search` / `namespace` 这类工具
         // 翻译不到 Chat 的函数工具；此时再发 tool_choice 会被 OpenCode Go 判成
         // 「tool_choice requires at least one available tool」。
@@ -826,9 +842,9 @@ mod tests {
             "tool_choice": "auto",
             "tools": [{ "type": "web_search" }, { "type": "namespace" }]
         });
-        let chat = request_to_chat(&request, "fallback").unwrap();
-        assert!(chat.get("tools").is_none(), "chat={chat}");
-        assert!(chat.get("tool_choice").is_none(), "chat={chat}");
+        assert!(request_to_chat(&request, "fallback")
+            .unwrap_err()
+            .contains("搜索或扩展工具"));
 
         // 有真正的函数工具时，`tool_choice` 仍然要翻译过去。
         let request = json!({
@@ -836,7 +852,6 @@ mod tests {
             "input": "你好",
             "tool_choice": "auto",
             "tools": [
-                { "type": "web_search" },
                 { "type": "function", "name": "read", "parameters": { "type": "object" } }
             ]
         });
@@ -981,6 +996,17 @@ mod tests {
             chat["messages"][0]["content"][1]["image_url"]["detail"],
             "low"
         );
+    }
+
+    #[test]
+    fn file_tool_output_is_rejected_with_a_specific_message() {
+        let request = json!({
+            "input": [{"type":"function_call_output","call_id":"file",
+                "output":[{"type":"input_file","file_id":"file-1"}]}]
+        });
+        assert!(request_to_chat(&request, "fallback")
+            .unwrap_err()
+            .contains("文件工具结果"));
     }
 
     #[test]

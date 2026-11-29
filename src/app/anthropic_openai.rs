@@ -55,6 +55,15 @@ pub(crate) fn request_to_openai(body: &Value, default_model: &str) -> Result<Val
         translated.insert("stop".to_string(), stop.clone());
     }
     if let Some(tools) = object.get("tools").and_then(Value::as_array) {
+        if tools.iter().any(|tool| {
+            tool["type"]
+                .as_str()
+                .is_some_and(|kind| kind.starts_with("web_search"))
+        }) {
+            return Err(
+                "当前上游无法还原 Anthropic 网络搜索工具，请使用支持该工具的 Anthropic 服务".into(),
+            );
+        }
         if !tools.is_empty() {
             translated.insert("tools".to_string(), Value::Array(translate_tools(tools)));
         }
@@ -190,11 +199,21 @@ fn translate_message(message: &Value, out: &mut Vec<Value>) -> Result<(), String
                         }));
                     }
                     Some("tool_result") => {
+                        if block["content"].as_array().is_some_and(|parts| {
+                            parts.iter().any(|part| part["type"] == "document")
+                        }) {
+                            return Err(
+                                "当前 Chat 服务无法转换文件工具结果，请使用支持文件的服务".into()
+                            );
+                        }
                         tool_results.push(json!({
                             "role": "tool",
                             "tool_call_id": block.get("tool_use_id").and_then(Value::as_str).unwrap_or_default(),
                             "content": tool_result_text(block),
                         }));
+                    }
+                    Some("web_search_tool_result") => {
+                        return Err("当前 Chat 服务无法转换 Anthropic 网络搜索历史，请使用支持该工具的 Anthropic 服务".into());
                     }
                     Some("image") => {
                         return Err("本网关暂不支持图片内容块".to_string());
@@ -681,6 +700,22 @@ mod tests {
         assert_eq!(messages[1]["tool_calls"][0]["id"], "call_1");
         assert_eq!(messages[2]["role"], "tool");
         assert_eq!(messages[2]["tool_call_id"], "call_1");
+    }
+
+    #[test]
+    fn anthropic_documents_and_search_have_explicit_chat_diagnostics() {
+        let mut request = json!({"model":"model-a","messages":[{"role":"user","content":[
+            {"type":"tool_result","tool_use_id":"tool-doc","content":[{"type":"document",
+            "source":{"type":"url","url":"https://files.example.invalid/report.pdf"}}]}
+        ]}]});
+        assert!(request_to_openai(&request, "model-a")
+            .unwrap_err()
+            .contains("文件工具结果"));
+        request["messages"] = json!([{"role":"user","content":"search"}]);
+        request["tools"] = json!([{"type":"web_search_20250305","name":"web_search"}]);
+        assert!(request_to_openai(&request, "model-a")
+            .unwrap_err()
+            .contains("网络搜索"));
     }
 
     #[test]

@@ -132,7 +132,10 @@ fn wire_scope_is_required_and_no_http_is_sent_when_absent() {
 
 #[test]
 fn wire_attempt_limit_spans_compatibility_retry_and_route_failover() {
-    let mut replies = vec![Reply::new(400, "{}")];
+    let mut replies = vec![Reply::new(
+        400,
+        r#"{"error":{"message":"Unsupported reasoning item in input"}}"#,
+    )];
     replies.extend((0..12).map(|_| Reply::new(500, "{}")));
     let upstream = Upstream::start(replies);
     let client = upstream_client(&upstream.url).unwrap();
@@ -149,7 +152,7 @@ fn wire_attempt_limit_spans_compatibility_retry_and_route_failover() {
         .map(|outcome| outcome.response)
         .map_err(|error| match error {
             ResponsesFallbackFailure::Upstream(error) => error,
-            ResponsesFallbackFailure::TooLarge(_) => panic!("small fixture"),
+            other => panic!("unexpected fixture failure: {other:?}"),
         })
     })
     .unwrap();
@@ -696,6 +699,8 @@ fn wire_direct_details_keep_only_last_http_body_and_survive_later_circuit_denial
             send_request(upstream_client(&candidate.base_url)?.post(&candidate.base_url))?;
         Ok(ResponsesFallbackOutcome {
             response,
+            namespace_tools: Default::default(),
+            preapplied: 0,
             body: Some(candidate.id.as_bytes().to_vec()),
             applied: if candidate.id == candidates[0].id {
                 vec!["reasoning_history"]
@@ -731,6 +736,8 @@ fn wire_direct_final_success_without_fallback_does_not_inherit_earlier_details()
         let changed = candidate.id == candidates[0].id;
         Ok(ResponsesFallbackOutcome {
             response,
+            namespace_tools: Default::default(),
+            preapplied: 0,
             body: changed.then(|| b"old degraded request".to_vec()),
             applied: if changed {
                 vec!["reasoning_history"]
@@ -902,7 +909,14 @@ fn wire_service_one_slot_spans_compatibility_and_transient_retries() {
     use super::super::service_admission;
     for compatibility in [true, false] {
         let upstream = Upstream::start(vec![
-            Reply::new(if compatibility { 400 } else { 500 }, "{}"),
+            if compatibility {
+                Reply::new(
+                    400,
+                    r#"{"error":{"message":"Unsupported reasoning item in input"}}"#,
+                )
+            } else {
+                Reply::new(500, "{}")
+            },
             Reply::new(200, "{}"),
         ]);
         let candidate = binding(&upstream.url, if compatibility { 6206 } else { 6207 });
@@ -929,7 +943,7 @@ fn wire_service_one_slot_spans_compatibility_and_transient_retries() {
                 .map(|outcome| outcome.response)
                 .map_err(|error| match error {
                     ResponsesFallbackFailure::Upstream(error) => error,
-                    ResponsesFallbackFailure::TooLarge(_) => panic!("small fixture"),
+                    other => panic!("unexpected fixture failure: {other:?}"),
                 })
             } else {
                 send_with_transient_retry(binding, &mut || send(b"{}"))

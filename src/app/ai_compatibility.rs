@@ -510,8 +510,8 @@ impl CapabilityMatrixV1 {
         feature.supports(client, provider)
     }
 
-    /// 客户端希望使用、但 Provider 无法证明支持的能力。非空结果必须交给规范化层
-    /// 处理，不能静默发送。
+    /// 客户端会使用、但上游尚未确认支持的格式。未知与明确拒绝分别保留在
+    /// feature_support 中，空内容另由请求清理处理。
     pub(crate) fn unsupported_features(
         &self,
         client_id: &str,
@@ -528,11 +528,15 @@ impl CapabilityMatrixV1 {
             UserInputImage,
             SamplingTemperature,
             SamplingTopP,
-            EmptyContent,
         ]
         .into_iter()
         .filter(|feature| {
-            self.feature_support(client_id, provider_id, *feature) != CapabilitySupport::Supported
+            let Some(client) = self.client(client_id) else {
+                return false;
+            };
+            feature.client_support(client) != CapabilitySupport::Unsupported
+                && self.feature_support(client_id, provider_id, *feature)
+                    != CapabilitySupport::Supported
         })
         .collect()
     }
@@ -554,6 +558,20 @@ pub(crate) enum CompatibilityFeature {
 }
 
 impl CompatibilityFeature {
+    fn client_support(self, client: &ClientCapability) -> CapabilitySupport {
+        match self {
+            Self::ToolResultImage => client.tool_result.image,
+            Self::ToolResultFile => client.tool_result.file,
+            Self::FunctionCallHistory => client.function_call_history,
+            Self::NamespaceTools => client.namespace_tools,
+            Self::WebSearchTool => client.web_search_tool,
+            Self::ToolChoice => client.tool_choice,
+            Self::UserInputImage => client.user_input_image,
+            Self::SamplingTemperature => client.sampling.temperature,
+            Self::SamplingTopP => client.sampling.top_p,
+            Self::EmptyContent => CapabilitySupport::Unsupported,
+        }
+    }
     pub(crate) fn as_str(self) -> &'static str {
         match self {
             Self::ToolResultImage => "tool_result_image",
@@ -1048,15 +1066,15 @@ fn builtin_providers() -> Vec<ProviderCapability> {
         ),
         provider(
             "openai_responses_limited",
-            "OpenAI Responses limited",
+            "未验证的 Responses 兼容服务",
             &[OpenaiResponses],
             ProviderFingerprint::default(),
             ModelDiscovery::Native,
-            u,
-            u,
-            u,
-            u,
-            u,
+            x,
+            x,
+            x,
+            x,
+            x,
             s,
             s,
             sample(x, x),
@@ -1249,8 +1267,6 @@ fn normalize_responses_request(
     provider: &ProviderCapability,
     changes: &mut Vec<NormalizationChange>,
 ) -> Result<(), CompatibilityNormalizationError> {
-    use serde_json::json;
-
     if let Some(input) = request
         .get_mut("input")
         .and_then(serde_json::Value::as_array_mut)
@@ -1260,7 +1276,7 @@ fn normalize_responses_request(
             neutralized_legacy_marker |= neutralize_legacy_tool_call_marker(item);
             if item.get("type").and_then(serde_json::Value::as_str) == Some("function_call_output")
             {
-                degrade_response_tool_output_media(item, provider, changes);
+                degrade_response_tool_output_media(item, provider, changes)?;
                 continue;
             }
             if item.get("type").and_then(serde_json::Value::as_str) == Some("message") {
@@ -1270,7 +1286,7 @@ fn normalize_responses_request(
                 {
                     if content.iter().any(|part| {
                         part.get("type").and_then(serde_json::Value::as_str) == Some("input_image")
-                    }) && !provider.user_input_image.is_supported()
+                    }) && provider.user_input_image == CapabilitySupport::Unsupported
                     {
                         return Err(CompatibilityNormalizationError {
                             feature: CompatibilityFeature::UserInputImage,
@@ -1293,61 +1309,8 @@ fn normalize_responses_request(
             );
         }
 
-        if !provider.function_call_history.is_supported() {
-            // 降级文本必须同时满足两点，否则会重新制造“模型把工具调用写成正文”的故障：
-            //   1. 不能长得像助手会说的话。旧实现写成 “Earlier the assistant used
-            //      the {name} tool.”，是助手的口吻，模型读到自己历史里的这句话就
-            //      会原样续写，客户端把它当成最终答复，工具永远不执行。
-            //   2. 不能长得像工具调用语法。`[工具调用 name] {...}` 这种伪语法
-            //      同样会被模型照抄（见 neutralize_legacy_tool_call_marker 的修复）。
-            // 因此统一由调用方（user）以“转录记录”的形式转述，并用不可被当成
-            // 指令续写的固定前缀标明这是历史记录而不是待模仿的范例。
-            //
-            // 一段连续的工具轨迹（call 与它的 output）合并进同一条 user 消息，并且
-            // 直接并进它前面那条 user 消息：拆成多条相邻 user 会让一些要求
-            // user/assistant 交替的上游直接 400。
-            let mut rewritten: Vec<serde_json::Value> = Vec::with_capacity(input.len());
-            let mut changed = false;
-            let mut pending_lines: Vec<String> = Vec::new();
-            for item in std::mem::take(input) {
-                let mut line = None;
-                match item.get("type").and_then(serde_json::Value::as_str) {
-                    Some("function_call") => {
-                        changed = true;
-                        let name = item
-                            .get("name")
-                            .and_then(serde_json::Value::as_str)
-                            .unwrap_or("tool");
-                        let arguments = item
-                            .get("arguments")
-                            .and_then(serde_json::Value::as_str)
-                            .unwrap_or_default();
-                        line = Some(format!(
-                            "the {name} tool was invoked with arguments {arguments}"
-                        ));
-                    }
-                    Some("function_call_output") => {
-                        changed = true;
-                        let call_id = item
-                            .get("call_id")
-                            .and_then(serde_json::Value::as_str)
-                            .unwrap_or("unknown");
-                        let output = response_output_text(item.get("output"));
-                        line = Some(format!("the {call_id} call returned: {output}"));
-                    }
-                    _ => {}
-                }
-                match line {
-                    Some(line) => pending_lines.push(line),
-                    None => {
-                        flush_tool_transcript(&mut pending_lines, &mut rewritten);
-                        rewritten.push(item);
-                    }
-                }
-            }
-            flush_tool_transcript(&mut pending_lines, &mut rewritten);
-            *input = rewritten;
-            if changed {
+        if provider.function_call_history == CapabilitySupport::Unsupported {
+            if degrade_responses_tool_history(input) {
                 record_change(
                     changes,
                     CompatibilityFeature::FunctionCallHistory,
@@ -1362,30 +1325,18 @@ fn normalize_responses_request(
         .get_mut("tools")
         .and_then(serde_json::Value::as_array_mut)
     {
-        let before = tools.len();
-        tools.retain(|tool| {
-            let kind = tool
-                .get("type")
-                .and_then(serde_json::Value::as_str)
-                .unwrap_or_default();
-            match kind {
-                "namespace" if !provider.namespace_tools.is_supported() => false,
-                "web_search" if !provider.web_search_tool.is_supported() => false,
-                _ => true,
-            }
-        });
-        if tools.len() != before {
-            let feature = if provider.namespace_tools.is_supported() {
-                CompatibilityFeature::WebSearchTool
-            } else {
-                CompatibilityFeature::NamespaceTools
-            };
-            record_change(
-                changes,
-                feature,
-                NormalizationAction::Degrade,
-                "已移除 Provider 不支持的 namespace/web_search 工具",
-            );
+        if provider.web_search_tool == CapabilitySupport::Unsupported
+            && tools.iter().any(|tool| {
+                tool["type"]
+                    .as_str()
+                    .is_some_and(|kind| kind.starts_with("web_search"))
+            })
+        {
+            return Err(CompatibilityNormalizationError {
+                feature: CompatibilityFeature::WebSearchTool,
+                message: "当前服务不支持网络搜索工具，请选择支持搜索的服务或在客户端关闭搜索"
+                    .into(),
+            });
         }
         if tools.is_empty() {
             request.as_object_mut().map(|object| object.remove("tools"));
@@ -1420,6 +1371,52 @@ fn normalize_responses_request(
 /// 优先并进紧邻的前一条 user 消息（追加一个 input_text），只有前面不是 user 时才
 /// 单独成条。这样既不会留下相邻的 user 消息（部分上游要求角色交替，遇到就直接
 /// 400），也保持「转述属于调用方」的归属。前缀只加一次：并进已有消息时不再重复。
+/// Fold adjacent historical tool calls and results into a caller-attributed transcript.
+pub(crate) fn degrade_responses_tool_history(input: &mut Vec<serde_json::Value>) -> bool {
+    let mut rewritten: Vec<serde_json::Value> = Vec::with_capacity(input.len());
+    let mut changed = false;
+    let mut pending_lines: Vec<String> = Vec::new();
+    for item in std::mem::take(input) {
+        let mut line = None;
+        match item.get("type").and_then(serde_json::Value::as_str) {
+            Some("function_call") => {
+                changed = true;
+                let name = item
+                    .get("name")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("tool");
+                let arguments = item
+                    .get("arguments")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or_default();
+                line = Some(format!(
+                    "the {name} tool was invoked with arguments {arguments}"
+                ));
+            }
+            Some("function_call_output") => {
+                changed = true;
+                let call_id = item
+                    .get("call_id")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("unknown");
+                let output = response_output_text(item.get("output"));
+                line = Some(format!("the {call_id} call returned: {output}"));
+            }
+            _ => {}
+        }
+        match line {
+            Some(line) => pending_lines.push(line),
+            None => {
+                flush_tool_transcript(&mut pending_lines, &mut rewritten);
+                rewritten.push(item);
+            }
+        }
+    }
+    flush_tool_transcript(&mut pending_lines, &mut rewritten);
+    *input = rewritten;
+    changed
+}
+
 fn flush_tool_transcript(lines: &mut Vec<String>, output: &mut Vec<serde_json::Value>) {
     if lines.is_empty() {
         return;
@@ -1551,12 +1548,12 @@ fn degrade_response_tool_output_media(
     item: &mut serde_json::Value,
     provider: &ProviderCapability,
     changes: &mut Vec<NormalizationChange>,
-) {
+) -> Result<(), CompatibilityNormalizationError> {
     let Some(output) = item
         .get_mut("output")
         .and_then(serde_json::Value::as_array_mut)
     else {
-        return;
+        return Ok(());
     };
     for part in output.iter_mut() {
         let Some(kind) = part.get("type").and_then(serde_json::Value::as_str) else {
@@ -1566,17 +1563,24 @@ fn degrade_response_tool_output_media(
             "input_image" => (
                 CompatibilityFeature::ToolResultImage,
                 "图片",
-                provider.tool_result.image.is_supported(),
+                provider.tool_result.image != CapabilitySupport::Unsupported,
             ),
             "input_file" => (
                 CompatibilityFeature::ToolResultFile,
                 "文件",
-                provider.tool_result.file.is_supported(),
+                provider.tool_result.file != CapabilitySupport::Unsupported,
             ),
             _ => continue,
         };
         if allowed {
             continue;
+        }
+        if feature == CompatibilityFeature::ToolResultFile {
+            return Err(CompatibilityNormalizationError {
+                feature,
+                message: "当前服务不支持文件工具结果，请选择支持文件的服务或让工具返回文本内容"
+                    .into(),
+            });
         }
         *part = serde_json::json!({
             "type": "input_text",
@@ -1589,6 +1593,7 @@ fn degrade_response_tool_output_media(
             format!("已将工具结果中的{label}降级为文本占位"),
         );
     }
+    Ok(())
 }
 
 fn response_output_text(output: Option<&serde_json::Value>) -> String {
@@ -1793,17 +1798,23 @@ fn normalize_anthropic_request(
                         "image" => (
                             CompatibilityFeature::ToolResultImage,
                             "图片",
-                            provider.tool_result.image.is_supported(),
+                            provider.tool_result.image != CapabilitySupport::Unsupported,
                         ),
                         "document" => (
                             CompatibilityFeature::ToolResultFile,
                             "文件",
-                            provider.tool_result.file.is_supported(),
+                            provider.tool_result.file != CapabilitySupport::Unsupported,
                         ),
                         _ => continue,
                     };
                     if allowed {
                         continue;
+                    }
+                    if feature == CompatibilityFeature::ToolResultFile {
+                        return Err(CompatibilityNormalizationError {
+                            feature,
+                            message: "当前服务不支持文件工具结果，请选择支持文件的服务或让工具返回文本内容".into(),
+                        });
                     }
                     *part = serde_json::json!({
                         "type": "text",
@@ -1909,6 +1920,47 @@ fn record_change(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unknown_tool_files_are_preserved_and_proven_refusals_are_explicit() {
+        let matrix = CapabilityMatrixV1::builtin();
+        let client = matrix.client("codex").unwrap();
+        let provider = matrix.provider("openai_responses_limited").unwrap();
+        let request = serde_json::json!({"tools":[{"type":"web_search"}],"input":[
+            {"type":"function_call_output","call_id":"file","output":[{"type":"input_file","file_data":"original file bytes"}]}]});
+        let normalized = normalize_provider_request(
+            &AIServiceProtocol::OpenaiResponses,
+            request.clone(),
+            client,
+            provider,
+            None,
+        )
+        .unwrap();
+        assert_eq!(normalized.request, request);
+        let mut refused = provider.clone();
+        refused.tool_result.file = CapabilitySupport::Unsupported;
+        let error = normalize_provider_request(
+            &AIServiceProtocol::OpenaiResponses,
+            request.clone(),
+            client,
+            &refused,
+            None,
+        )
+        .unwrap_err();
+        assert_eq!(error.feature, CompatibilityFeature::ToolResultFile);
+        assert!(error.message.contains("支持文件"));
+        refused.tool_result.file = CapabilitySupport::Unknown;
+        refused.web_search_tool = CapabilitySupport::Unsupported;
+        let error = normalize_provider_request(
+            &AIServiceProtocol::OpenaiResponses,
+            request,
+            client,
+            &refused,
+            None,
+        )
+        .unwrap_err();
+        assert_eq!(error.feature, CompatibilityFeature::WebSearchTool);
+    }
 
     const EXPECTED_CLIENTS: &[&str] = &[
         "vscode",
@@ -2050,24 +2102,17 @@ mod tests {
         );
         let fallback = normalize_provider_request(
             &AIServiceProtocol::OpenaiResponses,
-            request,
+            request.clone(),
             client,
             generic,
             None,
         )
         .unwrap();
-        assert!(fallback.request["input"]
-            .as_array()
-            .unwrap()
+        assert_eq!(fallback.request["input"], request["input"]);
+        assert!(!fallback
+            .changes
             .iter()
-            .all(|item| item["type"] == "message"));
-        assert!(fallback.changes.iter().any(|change| {
-            change.feature == "function_call_history"
-                && change.action == NormalizationAction::Degrade
-        }));
-        let transcript = fallback.request.to_string();
-        assert!(transcript.contains("FIRST_SENTINEL"));
-        assert!(transcript.contains("SECOND_SENTINEL"));
+            .any(|change| change.feature == "function_call_history"));
     }
 
     #[test]
@@ -2385,7 +2430,7 @@ mod tests {
         assert!(!unsupported.contains(&CompatibilityFeature::NamespaceTools));
         assert!(!unsupported.contains(&CompatibilityFeature::UserInputImage));
         assert!(unsupported.contains(&CompatibilityFeature::WebSearchTool));
-        assert!(unsupported.contains(&CompatibilityFeature::SamplingTemperature));
+        assert!(!unsupported.contains(&CompatibilityFeature::SamplingTemperature));
         assert!(unsupported.contains(&CompatibilityFeature::ToolResultImage));
 
         // 工具历史是本次修复的关键：它必须真的以结构化形式寄出。
@@ -2441,7 +2486,8 @@ mod tests {
     fn degraded_tool_history_is_never_shaped_like_assistant_speech() {
         let matrix = CapabilityMatrixV1::builtin();
         let client = matrix.client("codex").unwrap();
-        let provider = matrix.provider("openai_responses_limited").unwrap();
+        let mut provider = matrix.provider("openai_responses_limited").unwrap().clone();
+        provider.function_call_history = CapabilitySupport::Unsupported;
         let request = serde_json::json!({
             "model": "model-a",
             "input": [
@@ -2454,7 +2500,7 @@ mod tests {
             &AIServiceProtocol::OpenaiResponses,
             request,
             client,
-            provider,
+            &provider,
             None,
         )
         .unwrap();
@@ -2522,15 +2568,32 @@ mod tests {
     }
 
     #[test]
-    fn limited_responses_marks_open_code_risky_features_unsupported() {
+    fn unknown_responses_capabilities_remain_unverified_and_client_limits_are_excluded() {
         let matrix = CapabilityMatrixV1::builtin();
         let unsupported = matrix.unsupported_features("opencode", "openai_responses_limited");
         assert!(unsupported.contains(&CompatibilityFeature::ToolResultImage));
         assert!(unsupported.contains(&CompatibilityFeature::ToolResultFile));
         assert!(unsupported.contains(&CompatibilityFeature::FunctionCallHistory));
-        assert!(unsupported.contains(&CompatibilityFeature::NamespaceTools));
-        assert!(unsupported.contains(&CompatibilityFeature::WebSearchTool));
+        assert!(!unsupported.contains(&CompatibilityFeature::NamespaceTools));
+        assert!(!unsupported.contains(&CompatibilityFeature::WebSearchTool));
         assert!(!unsupported.contains(&CompatibilityFeature::UserInputImage));
+        assert_eq!(
+            matrix.feature_support(
+                "opencode",
+                "openai_responses_limited",
+                CompatibilityFeature::FunctionCallHistory
+            ),
+            CapabilitySupport::Unknown
+        );
+        let desktop = matrix.unsupported_features("claude-desktop", "anthropic_native");
+        for feature in [
+            CompatibilityFeature::EmptyContent,
+            CompatibilityFeature::NamespaceTools,
+            CompatibilityFeature::ToolResultFile,
+            CompatibilityFeature::WebSearchTool,
+        ] {
+            assert!(!desktop.contains(&feature));
+        }
     }
 
     #[test]
@@ -2611,32 +2674,14 @@ mod tests {
         .unwrap();
         assert!(normalized.request.get("temperature").is_none());
         assert!(normalized.request.get("top_p").is_none());
-        assert_eq!(normalized.request["tools"].as_array().unwrap().len(), 1);
-        assert_eq!(normalized.request["tools"][0]["type"], "function");
-        assert!(normalized.request["input"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .all(|item| item["type"] == "message"));
-        let serialized = normalized.request.to_string();
-        assert!(!serialized.contains("input_image"));
-        assert!(!serialized.contains("data:image"));
-        assert!(!serialized.contains("[工具调用"));
-        for feature in [
-            "tool_result_image",
-            "function_call_history",
-            "namespace_tools",
-            "sampling_temperature",
-            "sampling_top_p",
-        ] {
-            assert!(
-                normalized
-                    .changes
-                    .iter()
-                    .any(|change| change.feature == feature),
-                "missing normalization change {feature}"
-            );
-        }
+        assert_eq!(normalized.request["tools"].as_array().unwrap().len(), 3);
+        assert_eq!(normalized.request["input"][1]["type"], "function_call");
+        assert_eq!(
+            normalized.request["input"][2]["output"][1]["type"],
+            "input_image"
+        );
+        assert!(!normalized.request.to_string().contains("[工具调用"));
+        assert_eq!(normalized.changes.len(), 2);
     }
 
     #[test]

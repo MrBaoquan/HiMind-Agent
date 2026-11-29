@@ -70,6 +70,7 @@ pub(crate) mod remote_clients;
 pub(crate) mod remote_execution;
 pub(crate) mod responses_chat;
 pub(crate) mod responses_media;
+mod responses_tools;
 pub(crate) mod runtime_mode;
 pub(crate) mod runtime_workspace;
 pub(crate) mod sandbox_warmup;
