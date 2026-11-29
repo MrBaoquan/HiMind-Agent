@@ -212,6 +212,9 @@ fn fixture_sharing_retry_observes_release_rejects_permanent_lock_and_other_error
 fn actual_app_server_binding_reopens_and_resumes_the_same_native_session() {
     let _lock = crate::store::paths::test_env_lock();
     let fixture = Fixture::new(false);
+    let first_user_agent = "codex-synthetic-v1 (himind-agent; 0.3.93)";
+    let next_user_agent = "codex-synthetic-v1 (himind-agent; 0.3.94)";
+    std::fs::write(fixture.root.join("identity.txt"), first_user_agent).unwrap();
     let (process, launch, execute) = fixture.start(None).unwrap();
     let first_pid = process.id();
     let (session, executor) = fixture.created(&execute);
@@ -221,7 +224,7 @@ fn actual_app_server_binding_reopens_and_resumes_the_same_native_session() {
     );
     assert_eq!(
         executor.version.reported_name.as_deref(),
-        Some("codex-synthetic-v1")
+        Some(first_user_agent)
     );
     assert!(executor
         .version
@@ -234,6 +237,7 @@ fn actual_app_server_binding_reopens_and_resumes_the_same_native_session() {
     drop(execute);
     drop(launch);
     drop(process);
+    std::fs::write(fixture.root.join("identity.txt"), next_user_agent).unwrap();
     let (process, _launch, execute) = fixture.start(Some(&executor)).unwrap();
     assert_ne!(process.id(), first_pid);
     assert_eq!(
@@ -256,10 +260,14 @@ fn actual_app_server_binding_reopens_and_resumes_the_same_native_session() {
         .filter(|r| r["event"]["event_type"] == "turn.started")
         .collect();
     assert_eq!(starts.len(), 2);
-    for (row, pid) in starts.iter().zip([first_pid, process.id()]) {
+    for (row, (pid, user_agent)) in starts.iter().zip([
+        (first_pid, first_user_agent),
+        (process.id(), next_user_agent),
+    ]) {
         let observed: SessionExecutorBinding =
             serde_json::from_value(row["event"]["payload"]["executor_binding"].clone()).unwrap();
         executor.ensure_matches(&observed).unwrap();
+        assert_eq!(observed.version.reported_name.as_deref(), Some(user_agent));
         assert_eq!(row["event"]["payload"]["executor_launch"]["pid"], pid);
     }
     assert!(fixture.methods().contains(&"thread/resume".to_string()));
@@ -285,27 +293,37 @@ fn actual_app_server_binding_reopens_and_resumes_the_same_native_session() {
 fn changed_app_server_peer_is_reaped_before_account_or_thread_operations() {
     let _lock = crate::store::paths::test_env_lock();
     let fixture = Fixture::new(false);
+    std::fs::write(
+        fixture.root.join("identity.txt"),
+        "codex-synthetic-v1 (himind-agent; 0.3.93)",
+    )
+    .unwrap();
     let (process, _launch, execute) = fixture.start(None).unwrap();
     let (_session, executor) = fixture.created(&execute);
     drop(execute);
     drop(process);
-    let before = fixture.methods().len();
-    std::fs::write(fixture.root.join("identity.txt"), "codex-synthetic-v2").unwrap();
-    assert_eq!(
-        fixture.start(Some(&executor)).err().unwrap(),
-        "SESSION_EXECUTOR_BINDING_CONFLICT"
-    );
-    assert!(fixture.methods()[before..]
-        .iter()
-        .all(|m| m == "initialize" || m == "initialized"));
-    let pid: u32 = std::fs::read_to_string(fixture.root.join("peer.pid"))
-        .unwrap()
-        .parse()
-        .unwrap();
-    assert!(
-        !crate::mcp_ipc::process_is_alive(pid),
-        "rejected initialized peer was not reaped"
-    );
+    for user_agent in [
+        "codex-synthetic-v2 (himind-agent; 0.3.94)",
+        "codex-synthetic-v1 (himind-agent; invalid)",
+    ] {
+        let before = fixture.methods().len();
+        std::fs::write(fixture.root.join("identity.txt"), user_agent).unwrap();
+        assert_eq!(
+            fixture.start(Some(&executor)).err().unwrap(),
+            "SESSION_EXECUTOR_BINDING_CONFLICT"
+        );
+        assert!(fixture.methods()[before..]
+            .iter()
+            .all(|m| m == "initialize" || m == "initialized"));
+        let pid: u32 = std::fs::read_to_string(fixture.root.join("peer.pid"))
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert!(
+            !crate::mcp_ipc::process_is_alive(pid),
+            "rejected initialized peer was not reaped"
+        );
+    }
 }
 
 #[test]

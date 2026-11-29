@@ -134,11 +134,43 @@ impl SessionExecutorBinding {
     pub(crate) fn ensure_matches(&self, current: &Self) -> Result<(), String> {
         self.validate(&self.instance.provider_id)?;
         current.validate(&self.instance.provider_id)?;
-        if self.instance != current.instance || self.version != current.version {
+        if self.instance != current.instance || !self.matches_version(&current.version) {
             return Err("SESSION_EXECUTOR_BINDING_CONFLICT".into());
         }
         Ok(())
     }
+
+    fn matches_version(&self, current: &ExecutorVersion) -> bool {
+        if self.version == *current {
+            return true;
+        }
+        if self.instance.provider_id != "personal.codex"
+            || self.instance.execution_type != ExecutionType::AppServer
+            || self.instance.configuration_source != "managed_codex_app_server"
+            || self.version.source != Some(VersionSource::CliVersion)
+            || self.version.source != current.source
+            || self.version.configured != current.configured
+            || self.version.reported_version != current.reported_version
+        {
+            return false;
+        }
+
+        // Codex appends initialize.clientInfo to its user agent. Keep the
+        // observed string and ignore only our client version when comparing.
+        let previous_peer = codex_peer_name(self.version.reported_name.as_deref());
+        previous_peer.is_some()
+            && previous_peer == codex_peer_name(current.reported_name.as_deref())
+    }
+}
+
+fn codex_peer_name(user_agent: Option<&str>) -> Option<&str> {
+    let (peer, client_version) = user_agent?
+        .strip_suffix(')')?
+        .rsplit_once(" (himind-agent; ")?;
+    if peer.is_empty() || semver::Version::parse(client_version).is_err() {
+        return None;
+    }
+    Some(peer)
 }
 
 pub(super) fn read(
