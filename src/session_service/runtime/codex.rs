@@ -696,7 +696,8 @@ fn ensure_thread_idle(
     workspace: &str,
     config: &Value,
     access: Access,
-) -> Result<(), String> {
+    failed_turn: impl FnOnce() -> Result<String, String>,
+) -> Result<Option<String>, String> {
     let metadata = rpc.call(
         "thread/read",
         json!({"threadId":native,"includeTurns":false}),
@@ -715,7 +716,34 @@ fn ensure_thread_idle(
         thread = thread_from(&resumed, native, workspace)?;
     }
     match thread["status"]["type"].as_str() {
-        Some("idle") => Ok(()),
+        Some("idle") => Ok(None),
+        Some("systemError") if access == Access::Text => {
+            // Some native errors leave the turn running. Require the same
+            // completed failure in the local ledger and the native thread.
+            let failed_turn = failed_turn()?;
+            let response = rpc.call(
+                "thread/read",
+                json!({"threadId":native,"includeTurns":true}),
+            )?;
+            let thread = thread_from(&response, native, workspace)?;
+            let turns = thread["turns"]
+                .as_array()
+                .ok_or("CODEX_THREAD_STATE_INVALID")?;
+            if thread["status"]["type"] == "active"
+                || turns.iter().any(|turn| turn["status"] == "inProgress")
+            {
+                return Err("SESSION_BUSY".into());
+            }
+            if !matches!(
+                thread["status"]["type"].as_str(),
+                Some("idle" | "systemError")
+            ) || !turns.last().is_some_and(|turn| {
+                turn["id"].as_str() == Some(failed_turn.as_str()) && turn["status"] == "failed"
+            }) {
+                return Err("CODEX_THREAD_STATE_INVALID".into());
+            }
+            Ok(Some(failed_turn))
+        }
         Some("active") => Err("SESSION_BUSY".into()),
         _ => Err("CODEX_THREAD_STATE_INVALID".into()),
     }
@@ -1108,13 +1136,39 @@ fn handler_with_runtime(
                     .filter(|s| !s.is_empty() && s.len() <= 512)
                     .ok_or("SESSION_REQUEST_INVALID")?;
                 gateway_ready(&rpc)?;
-                ensure_thread_idle(&rpc, native, &workspace, &config, access).map_err(|error| {
-                    if error == "CODEX_RPC_REJECTED" {
-                        "CODEX_THREAD_UNAVAILABLE".into()
-                    } else {
-                        error
-                    }
-                })?;
+                let failed_turn =
+                    ensure_thread_idle(&rpc, native, &workspace, &config, access, || {
+                        let state = ledger
+                            .session_turn_state(session_id)
+                            .map_err(|_| "CODEX_THREAD_STATE_INVALID")?;
+                        if state["active_turn"]
+                            .as_str()
+                            .is_some_and(|turn| !turn.is_empty())
+                        {
+                            return Err("SESSION_BUSY".into());
+                        }
+                        if state["active_turn"] != ""
+                            || state["outcome"] != "turn.failed"
+                            || !state["outcome_detail"].is_null()
+                        {
+                            return Err("CODEX_THREAD_STATE_INVALID".into());
+                        }
+                        state["turn_id"]
+                            .as_str()
+                            .and_then(super::events::native_item_id)
+                            .map(str::to_owned)
+                            .ok_or_else(|| "CODEX_THREAD_STATE_INVALID".into())
+                    })
+                    .map_err(|error| {
+                        if matches!(
+                            error.as_str(),
+                            "CODEX_RPC_REJECTED" | "CODEX_THREAD_STATE_INVALID"
+                        ) {
+                            "CODEX_THREAD_UNAVAILABLE".into()
+                        } else {
+                            error
+                        }
+                    })?;
                 let input = super::codex_images::turn_input(content, request.image_data.as_deref())
                     .map_err(str::to_owned)?;
                 let mut params = json!({"threadId":native,"input":input,"clientUserMessageId":request_id,
@@ -1163,7 +1217,9 @@ fn handler_with_runtime(
                 let id = turn
                     .get("id")
                     .and_then(Value::as_str)
-                    .filter(|id| !id.is_empty() && id.len() <= 512)
+                    .filter(|id| {
+                        !id.is_empty() && id.len() <= 512 && failed_turn.as_deref() != Some(*id)
+                    })
                     .ok_or("CODEX_TURN_INVALID")?;
                 if writable {
                     write_leases

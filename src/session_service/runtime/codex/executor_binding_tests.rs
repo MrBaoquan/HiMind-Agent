@@ -86,7 +86,14 @@ impl Fixture {
         &self,
         execute: &controller::Handler,
     ) -> (SessionRuntimeReference, SessionExecutorBinding) {
-        let value = execute(json!({"operation":"create","execution_access":"read_only"})).unwrap();
+        self.create_with_access(execute, "read_only")
+    }
+    fn create_with_access(
+        &self,
+        execute: &controller::Handler,
+        access: &str,
+    ) -> (SessionRuntimeReference, SessionExecutorBinding) {
+        let value = execute(json!({"operation":"create","execution_access":access})).unwrap();
         let executor: SessionExecutorBinding =
             serde_json::from_value(value["executor_binding"].clone()).unwrap();
         let session = crate::session_service::register_managed_session_with_executor(
@@ -95,7 +102,7 @@ impl Fixture {
             &self.workspace,
             None,
             value["provider_session_id"].as_str().unwrap(),
-            Some("read_only"),
+            Access::parse(Some(access)).unwrap().persisted_value(),
             Some(&executor),
         )
         .unwrap();
@@ -138,6 +145,119 @@ impl Drop for Fixture {
         )
         .unwrap();
     }
+}
+
+#[test]
+fn failed_text_turn_allows_new_request_on_same_thread() {
+    let _lock = crate::store::paths::test_env_lock();
+    let fixture = Fixture::new(false);
+    let (_process, _launch, execute) = fixture.start(None).unwrap();
+    let (session, _) = fixture.create_with_access(&execute, "text_suggestions");
+
+    std::fs::write(fixture.root.join("fail-next-turn"), "").unwrap();
+    fixture
+        .send(&execute, &session, "first-failed-turn")
+        .unwrap();
+    execute(json!({"operation":"snapshot","session_id":session.session_id})).unwrap();
+    std::fs::remove_file(fixture.root.join("fail-next-turn")).unwrap();
+
+    fixture
+        .send(&execute, &session, "fresh-retry-turn")
+        .unwrap();
+    execute(json!({"operation":"snapshot","session_id":session.session_id})).unwrap();
+    let events = fixture
+        .ledger()
+        .list_session_events(&session.session_id, 0, 20)
+        .unwrap()
+        .0;
+    let terminal: Vec<_> = events
+        .iter()
+        .filter(|row| {
+            matches!(
+                row.event.event_type.as_str(),
+                "turn.failed" | "turn.completed"
+            )
+        })
+        .map(|row| (row.event.event_type.as_str(), row.event.turn_id.as_deref()))
+        .collect();
+    assert_eq!(
+        terminal,
+        [
+            ("turn.failed", Some("first-failed-turn")),
+            ("turn.completed", Some("fresh-retry-turn")),
+        ]
+    );
+    let calls = fixture.methods();
+    assert_eq!(
+        calls
+            .iter()
+            .filter(|method| *method == "turn/start")
+            .count(),
+        2
+    );
+    assert_eq!(
+        calls
+            .iter()
+            .filter(|method| *method == "thread/start")
+            .count(),
+        1
+    );
+    assert!(!calls.iter().any(|method| method == "thread/resume"));
+}
+
+#[test]
+fn system_error_keeps_tool_enabled_thread_closed_before_dispatch() {
+    let _lock = crate::store::paths::test_env_lock();
+    let fixture = Fixture::new(false);
+    let (_process, _launch, execute) = fixture.start(None).unwrap();
+    let (session, _) = fixture.created(&execute);
+
+    std::fs::write(fixture.root.join("fail-next-turn"), "").unwrap();
+    fixture
+        .send(&execute, &session, "tool-mode-failed")
+        .unwrap();
+    assert_eq!(
+        fixture
+            .send(&execute, &session, "tool-mode-retry")
+            .unwrap_err(),
+        "CODEX_THREAD_UNAVAILABLE"
+    );
+    assert_eq!(
+        fixture
+            .methods()
+            .iter()
+            .filter(|method| *method == "turn/start")
+            .count(),
+        1
+    );
+}
+
+#[test]
+fn system_error_does_not_start_a_new_text_turn_while_the_ledger_is_active() {
+    let _lock = crate::store::paths::test_env_lock();
+    let fixture = Fixture::new(false);
+    let (_process, _launch, execute) = fixture.start(None).unwrap();
+    let (session, _) = fixture.create_with_access(&execute, "text_suggestions");
+
+    std::fs::write(fixture.root.join("hold"), "").unwrap();
+    fixture
+        .send(&execute, &session, "still-active-turn")
+        .unwrap();
+    execute(json!({"operation":"snapshot","session_id":session.session_id})).unwrap();
+    assert_eq!(
+        fixture
+            .send(&execute, &session, "must-not-join-the-active-turn")
+            .unwrap_err(),
+        "SESSION_BUSY"
+    );
+    assert_eq!(
+        fixture
+            .methods()
+            .iter()
+            .filter(|method| *method == "turn/start")
+            .count(),
+        1
+    );
 }
 
 // Windows may retain a short-lived sharing handle after the owned child exits
@@ -633,14 +753,20 @@ switch(m.method){
 case 'initialize':return reply(m.id,{userAgent:fs.readFileSync(path.join(root,'identity.txt'),'utf8')});
 case 'initialized':return;
 case 'account/gatewayOAuth/read':return reply(m.id,{required:false});
+case 'mcpServerStatus/list':return reply(m.id,{data:[],nextCursor:null});
 case 'thread/start':meta.status={type:'idle'};fs.writeFileSync(path.join(root,'native-created'),'1');return reply(m.id,{thread:meta});
 case 'thread/read':return reply(m.id,{thread:{...meta,turns}});
 case 'thread/resume':meta.status={type:'idle'};return reply(m.id,{thread:meta});
 case 'turn/start':{
  if(m.params.threadId!==meta.id)throw Error('wrong native thread');
+ const failed=fs.existsSync(path.join(root,'fail-next-turn'));
  const turn={id:m.params.clientUserMessageId,status:'inProgress',items:[]};turns.push(turn);
  emit({method:'turn/started',params:{threadId:meta.id,turn}});reply(m.id,{turn});
- if(!fs.existsSync(path.join(root,'hold'))){turn.status='completed';emit({method:'turn/completed',params:{threadId:meta.id,turn}});}return;}
+ if(!fs.existsSync(path.join(root,'hold'))){
+   meta.status={type:failed?'systemError':'idle'};
+   turn.status=failed?'failed':'completed';
+   emit({method:'turn/completed',params:{threadId:meta.id,turn}});
+ }else{meta.status={type:'systemError'};}return;}
 case 'turn/interrupt':return reply(m.id,{});
 default:throw Error('unexpected RPC '+m.method);
 }}).on('close',()=>fs.writeFileSync(path.join(root,'peer-exited'),'1'));
