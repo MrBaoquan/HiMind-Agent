@@ -6531,6 +6531,7 @@ img { outline: 1px solid rgba(0, 0, 0, .1); outline-offset: -1px; }
 
 /* Keep task actions readable when the Mission header wraps on narrow windows. */
 @media (max-width: 480px) {
+  .main-content:has(> .task-center-page.is-mission-workspace .mission-delivery-view) > .current-task-strip { display:none; }
   .mission-workbench > .mission-detail-head { flex-wrap: wrap; }
   .mission-workbench > .mission-detail-head > .mission-more-actions { flex: 0 0 auto; margin-left: auto; }
   .mission-workbench > .mission-detail-head > .mission-more-actions > summary { white-space: nowrap; }

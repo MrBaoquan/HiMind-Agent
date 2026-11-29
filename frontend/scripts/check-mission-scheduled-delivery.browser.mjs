@@ -24,6 +24,7 @@ import { agentApi } from '/src/services/agentApi';
 import '/styles.css';
 
 const scenario = new URLSearchParams(location.search).get('scenario');
+const showRunStrip = scenario === 'global-run-strip';
 const occurrenceId = ${JSON.stringify(occurrenceId)};
 const artifactSha = ${JSON.stringify(artifactSha)};
 const artifactId = ${JSON.stringify(artifactId)};
@@ -91,14 +92,26 @@ agentApi.readMissionScheduledDeliveryArtifact = async (missionId, occurrenceId, 
   const patch = ['diff --git a/feedback.txt b/feedback.txt', '@@ -1 +1 @@', '-static progress', '+animated progress', '+' + 'longUnbrokenValue'.repeat(15)].join(String.fromCharCode(10));
   return { artifact_id: artifactId, sha256, text: requested.kind === 'scheduled_diff' ? patch : JSON.stringify(delivery.result_refs.checkpoint), truncated: requested.kind === 'scheduled_diff' };
 };
-createRoot(document.getElementById('root')).render(
+function Fixture() {
+  const [detailOpen, setDetailOpen] = React.useState(true);
+  return (
   <div style={{ height: '100%', display: 'flex' }}>
     <aside aria-hidden="true" style={{ width: 64, flex: '0 0 64px' }} />
-    <div className="main"><main className="main-content"><div className="task-center-page is-mission-workspace">
-      <CollaborationTaskDetail missionId={mission.mission_id} onBack={() => {}} onRefresh={async () => {}} />
-    </div></main></div>
+    <div className="main"><main className="main-content">
+      {showRunStrip ? <button type="button" className="current-task-strip">
+        <span aria-hidden="true" />
+        <span><strong>执行等待中 工作流 · 交付核对</strong><small>执行回执待核对</small></span>
+        <code>fixture-run</code>
+        <span className="current-task-open-label">查看我的任务</span>
+      </button> : null}
+      {detailOpen ? <div className="task-center-page is-mission-workspace">
+        <CollaborationTaskDetail missionId={mission.mission_id} onBack={() => setDetailOpen(false)} onRefresh={async () => {}} />
+      </div> : <div className="task-center-page"><h1>我的任务</h1></div>}
+    </main></div>
   </div>
-);
+  );
+}
+createRoot(document.getElementById('root')).render(<Fixture />);
 `;
 
 const virtual = resolve(frontend, '__mission-delivery-fixture.tsx').replaceAll('\\', '/');
@@ -164,6 +177,27 @@ try {
     }
     assert.ok(geometry.body.scroll <= geometry.body.client + 1, detail);
   };
+
+  await open('global-run-strip');
+  const runStrip = page.locator('.main-content > .current-task-strip');
+  await runStrip.waitFor({ state: 'visible' });
+  await page.setViewportSize({ width: 320, height: 680 });
+  await runStrip.waitFor({ state: 'hidden' });
+  const firstScreen = await panel.evaluate(element => {
+    const main = element.closest('.mission-workspace-main');
+    const cutoff = Math.min(main.getBoundingClientRect().bottom, window.innerHeight);
+    return [...element.querySelectorAll('[role="status"], .mission-published-artifact > button')]
+      .map(control => ({ text: control.textContent, bottom: control.getBoundingClientRect().bottom, cutoff }));
+  });
+  assert.equal(firstScreen.length, 3);
+  assert.ok(firstScreen.every(control => control.bottom <= control.cutoff + 1), JSON.stringify(firstScreen));
+  await page.getByRole('tab', { name: '协作', exact: true }).click();
+  await runStrip.waitFor({ state: 'visible' });
+  await page.getByRole('tab', { name: '交付', exact: true }).click();
+  await runStrip.waitFor({ state: 'hidden' });
+  await page.getByRole('button', { name: '返回我的任务', exact: true }).click();
+  await runStrip.waitFor({ state: 'visible' });
+  records.push({ scenario: 'narrow delivery first screen with unrelated run strip', firstScreen });
 
   for (const width of [1440, 1024, 768, 420, 360, 320]) {
     await page.setViewportSize({ width, height: 1000 });
