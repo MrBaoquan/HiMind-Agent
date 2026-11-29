@@ -13163,22 +13163,25 @@ mod tests {
         unverified.tasks.clear();
         assert!(super::super::completion::prepare(&unverified, &checkpoint).is_err());
         let mut repaired = recovered.clone();
-        repaired.tasks[0].verification_run_id = "old-failed-review".into();
         let mut repair = repaired.tasks[0].clone();
         repair.spec.id = "repair-fix".into();
         repair.spec.repair_of = "fix".into();
         repair.verification_run_id = "accepted-repair-review".into();
         repaired.tasks.push(repair);
-        let repaired_preparation =
-            super::super::completion::prepare(&repaired, &checkpoint).unwrap();
-        assert_eq!(
-            repaired_preparation["result"]["checks"][0]["verified_by_task_id"],
-            "repair-fix"
-        );
-        assert_eq!(
-            repaired_preparation["result"]["checks"][0]["verification_run_id"],
-            "accepted-repair-review"
-        );
+        // A repaired implementation failure never acquired an original review run.
+        for original_review in ["old-failed-review", ""] {
+            repaired.tasks[0].verification_run_id = original_review.into();
+            let repaired_preparation =
+                super::super::completion::prepare(&repaired, &checkpoint).unwrap();
+            let original_check = &repaired_preparation["result"]["checks"][0];
+            assert_eq!(original_check["verified_by_task_id"], "repair-fix");
+            assert_eq!(
+                original_check["verification_run_id"],
+                "accepted-repair-review"
+            );
+        }
+        repaired.tasks[1].verification_run_id.clear();
+        assert!(super::super::completion::prepare(&repaired, &checkpoint).is_err());
         let preparation = reopened
             .scheduled_completion_preparation(id)
             .unwrap()

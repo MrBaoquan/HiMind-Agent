@@ -546,7 +546,7 @@ fn dispatch_task_with_executor(
             );
         }
     }
-    let runtime_lease = match scheduled_runtime_lease(mission, &task.id) {
+    let runtime_lease = match scheduled_runtime_lease(mission, &task.id, false) {
         Ok(lease) => lease,
         Err(error) => {
             return defer_dispatch(
@@ -1114,6 +1114,7 @@ fn verification_executor<'a>(
 fn scheduled_runtime_lease(
     mission: &crate::mission::MissionView,
     task_id: &str,
+    recovering_succeeded_review: bool,
 ) -> Result<Option<crate::workspace_lease::RuntimeLeaseGuard>, Box<dyn Error>> {
     let Some(handoff) = mission.handoff.as_ref().filter(|handoff| {
         matches!(
@@ -1124,7 +1125,7 @@ fn scheduled_runtime_lease(
         return Ok(None);
     };
     let remaining = mission_time_remaining(mission);
-    if remaining.is_zero() {
+    if remaining.is_zero() && !recovering_succeeded_review {
         return Err("scheduled Mission has no execution time remaining".into());
     }
     let session = format!(
@@ -1136,6 +1137,15 @@ fn scheduled_runtime_lease(
         &session,
         remaining.as_secs().max(60),
     )?))
+}
+
+fn is_succeeded_bound_review(
+    bound_run_id: &str,
+    run: &crate::agent_core_contracts::LocalRun,
+) -> bool {
+    !bound_run_id.is_empty()
+        && run.run_id == bound_run_id
+        && run.status == crate::agent_core_contracts::LocalRunStatus::Succeeded
 }
 
 fn implementation_input(
@@ -1376,7 +1386,7 @@ fn resume_or_reconcile_attempt(
             "automatic_retry_allowed":false,"mission":current}));
     }
     let task = &pending.spec;
-    let runtime_lease = match scheduled_runtime_lease(mission, &task.id) {
+    let runtime_lease = match scheduled_runtime_lease(mission, &task.id, false) {
         Ok(lease) => lease,
         Err(error) => {
             return defer_dispatch(
@@ -1812,18 +1822,28 @@ fn run_verification_inner(
 ) -> Result<Value, Box<dyn Error>> {
     let scheduled_binding = scheduled_candidate_gate(&store.get(&mission.mission_id)?)?;
     let task = &pending.spec;
-    let runtime_lease = match scheduled_runtime_lease(mission, &task.id) {
-        Ok(lease) => lease,
-        Err(error) => {
-            return defer_dispatch(
-                store,
-                &mission.mission_id,
-                &task.id,
-                "等待该工作区的运行租约释放后再验证",
-                json!({"lease_error": error.to_string()}),
-            );
-        }
-    };
+    let ledger = crate::store::local_runs::LocalRunLedger::open_default()?;
+    // The runtime budget controls new execution. An already succeeded, bound
+    // review needs only the host lease to validate and publish saved evidence.
+    let recovering_succeeded_review = crate::mission::completion::is_scheduled(mission)
+        && mission_time_remaining(mission).is_zero()
+        && !pending.verification_run_id.is_empty()
+        && ledger
+            .get_run(&pending.verification_run_id)?
+            .is_some_and(|run| is_succeeded_bound_review(&pending.verification_run_id, &run));
+    let runtime_lease =
+        match scheduled_runtime_lease(mission, &task.id, recovering_succeeded_review) {
+            Ok(lease) => lease,
+            Err(error) => {
+                return defer_dispatch(
+                    store,
+                    &mission.mission_id,
+                    &task.id,
+                    "等待该工作区的运行租约释放后再验证",
+                    json!({"lease_error": error.to_string()}),
+                );
+            }
+        };
     let host_executor = options
         .map(|options| verification_executor(options, mission, &task.id, runtime_lease.as_ref()))
         .transpose()?;
@@ -1844,7 +1864,6 @@ fn run_verification_inner(
         );
     }
     let evidence_refs = vec![format!("local-run:{}", pending.attempt_run_id)];
-    let ledger = crate::store::local_runs::LocalRunLedger::open_default()?;
     let implementation_run = ledger
         .get_run(&pending.attempt_run_id)?
         .ok_or_else(|| format!("implementation run not found: {}", pending.attempt_run_id))?;
@@ -1885,11 +1904,18 @@ fn run_verification_inner(
         &protected_baseline,
         integration.as_ref(),
     )?;
-    let expected_verification_id = format!(
-        "workflow_run_{}_verify{suffix}",
+    let request_id = format!(
+        "{}_verify{suffix}",
         store.implementation_request_id(&mission.mission_id, &task.id)?
     );
-    let existing = ledger.get_run(&expected_verification_id)?;
+    let existing = ledger.get_run(&format!("workflow_run_{request_id}"))?;
+    if recovering_succeeded_review
+        && !existing
+            .as_ref()
+            .is_some_and(|run| is_succeeded_bound_review(&pending.verification_run_id, run))
+    {
+        return Err("expired Mission review no longer matches the succeeded bound LocalRun".into());
+    }
     if let Some(current) = &existing {
         if current.awaits_delivery_reconciliation() {
             return Ok(uncertain_delivery_report(current));
@@ -1913,10 +1939,6 @@ fn run_verification_inner(
             json!({"dispatched": false, "reason": "Mission paused or canceled before host checks"}),
         );
     }
-    let request_id = format!(
-        "{}_verify{suffix}",
-        store.implementation_request_id(&mission.mission_id, &task.id)?
-    );
     let current_candidate = candidate_identity(mission, task)?;
     let scope = crate::app::mission_host_checks::ReviewScope {
         request_id: &request_id,
@@ -4653,6 +4675,46 @@ mod tests {
             store.get(&mission.mission_id).unwrap().tasks[0].attempt_run_id,
             paused.run_id
         );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn expired_scheduled_budget_allows_bounded_lease_for_succeeded_review_recovery() {
+        use crate::runtime::process::codex_test_support::Environment;
+        let _lock = crate::store::paths::test_env_lock();
+        let env = Environment::new();
+        let (_, mut mission, task, _) = cli_mission(&env.root);
+        let source_reference = "schedule:manual:expired-review-fixture";
+        let confirmed_at = (chrono::Utc::now() - chrono::Duration::hours(1)).to_rfc3339();
+        mission.confirmation.as_mut().unwrap().confirmed_at = confirmed_at.clone();
+        mission.handoff = Some(crate::mission::MissionHandoff {
+            idempotency_key: source_reference.into(),
+            source_client: "scheduler".into(),
+            source_reference: source_reference.into(),
+            source_message_refs: Vec::new(),
+            context_summary: String::new(),
+            request_sha256: "a".repeat(64),
+            received_at: confirmed_at,
+        });
+        assert!(super::mission_time_remaining(&mission).is_zero());
+        let refused = super::scheduled_runtime_lease(&mission, &task.id, false)
+            .err()
+            .expect("expired budget must refuse new execution");
+        assert_eq!(
+            refused.to_string(),
+            "scheduled Mission has no execution time remaining"
+        );
+
+        let guard = super::scheduled_runtime_lease(&mission, &task.id, true)
+            .unwrap()
+            .expect("terminal review recovery needs a write lease");
+        let lease_id = guard.lease_id().to_string();
+        let lease = crate::workspace_lease::validate_active(&lease_id, &env.root, "write").unwrap();
+        assert!(lease.runtime_managed);
+        // RuntimeLeaseGuard adds a 60-second grace period to the recovery lease.
+        assert_eq!(lease.expires_at_unix - lease.created_at_unix, 120);
+        drop(guard);
+        assert!(crate::workspace_lease::validate_active(&lease_id, &env.root, "write").is_err());
     }
 
     #[cfg(windows)]

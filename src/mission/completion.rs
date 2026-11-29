@@ -353,10 +353,6 @@ pub(crate) fn prepare(
             .tasks
             .iter()
             .any(|task| !matches!(task.status, TaskStatus::Completed | TaskStatus::Canceled))
-        || mission.tasks.iter().any(|task| {
-            task.status == TaskStatus::Completed
-                && (task.verification_passed != Some(true) || task.verification_run_id.is_empty())
-        })
         || checkpoint.project_id.trim().is_empty()
         || checkpoint.created_by.client != "scheduler"
         || checkpoint.created_by.session_id != mission.mission_id
@@ -373,6 +369,8 @@ pub(crate) fn prepare(
         .iter()
         .filter(|task| task.status == TaskStatus::Completed)
         .map(|task| {
+            // A repaired task keeps its original run identity. The accepted
+            // descendant supplies the independent verification for its result.
             let mut accepted = task;
             let mut visited = std::collections::BTreeSet::new();
             while visited.insert(accepted.spec.id.as_str()) {
@@ -384,14 +382,20 @@ pub(crate) fn prepare(
                 }) else { break };
                 accepted = repair;
             }
-            json!({
+            if task.verification_passed != Some(true)
+                || accepted.verification_passed != Some(true)
+                || accepted.verification_run_id.is_empty()
+            {
+                return Err("scheduled completion checkpoint does not match the verified Mission");
+            }
+            Ok(json!({
                 "task_id":task.spec.id, "required_checks":task.spec.required_checks,
                 "verification_passed":accepted.verification_passed,
                 "verified_by_task_id":accepted.spec.id,
                 "verification_run_id":accepted.verification_run_id, "evidence_refs":task.evidence_refs,
-            })
+            }))
         })
-        .collect::<Vec<_>>();
+        .collect::<Result<Vec<_>, _>>()?;
     let mut evidence_refs = mission
         .tasks
         .iter()

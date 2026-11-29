@@ -138,7 +138,7 @@ export function ScheduleAuthorizationPanel({ schedule, onLoadHistory, onLoadSche
     .filter(item => item.mission_id && !item.mission_unavailable)
     .map(item => [item.mission_id, item])).values()];
   return <section className="workflow-section schedule-authorization" aria-label="自动代码候选">
-    <div className="schedule-authorization-head"><div><strong>自动代码候选</strong><p>在授权范围内自动确认计划，生成候选供人工应用。</p></div>
+    <div className="schedule-authorization-head"><div><strong>自动代码候选</strong><p>在授权范围内自动确认并执行计划，独立复核后发布候选结果。</p></div>
       {authorization ? <span className="schedule-authorization-status">{nativeContract ? enabled ? '已启用' : STATUS[authorization.status] : '旧合同 · 需重新审批'}</span> : null}
     </div>
     {authorizationReadError ? <div role="alert" className="workflow-inline-error">无法读取预授权合同。 <button className="btn" type="button" onClick={() => setReload(value => value + 1)}>重试读取合同</button></div> : null}
