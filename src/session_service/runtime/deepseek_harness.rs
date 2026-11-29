@@ -74,6 +74,7 @@ fn native_write_lease(
 }
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(12);
+const OPENCODE_ADMISSION_TIMEOUT: Duration = Duration::from_secs(24);
 const PROMPT_TIMEOUT: Duration = Duration::from_secs(900);
 const CANCEL_TIMEOUT: Duration = Duration::from_secs(7);
 const MAX_FRAME_BYTES: usize = 1024 * 1024;
@@ -362,27 +363,7 @@ impl Owner {
                 return Ok(json!({"available":true,"execution_access":EXECUTION_ACCESS}));
             }
             "create" => {
-                let access = self
-                    .installation
-                    .backend()
-                    .access(request.execution_access.as_deref())?;
-                let mut process = self.connect(access, None)?;
-                let made = process.rpc(
-                    "session/new",
-                    json!({"cwd":self.workspace,"mcpServers":[]}),
-                    CONNECT_TIMEOUT,
-                )?;
-                let native_id = made["sessionId"]
-                    .as_str()
-                    .and_then(native_item_id)
-                    .ok_or("DEEPSEEK_HARNESS_SESSION_INVALID")?;
-                ensure_native_mode(&mut process, native_id, &made)?;
-                if self.installation.backend().close_after_create() {
-                    process.close_session(native_id)?;
-                }
-                return Ok(
-                    json!({"provider_session_id":native_id,"executor_binding":process.executor.as_ref().ok_or("SESSION_EXECUTOR_BINDING_INVALID")?}),
-                );
+                return self.create(request.execution_access.as_deref());
             }
             _ => {}
         }
@@ -409,21 +390,36 @@ impl Owner {
                 };
                 // Leave ten seconds for process teardown and the controller
                 // response. All native RPCs consume one shared deadline.
-                let mut process = Process::connect_with_deadline(
+                let deadline = Instant::now() + MODEL_OPERATION_TIMEOUT;
+                let access = self.access(&session)?;
+                let workspace = Path::new(&self.workspace);
+                let (mut process, launch) = Process::connect_with_launch(
                     &self.installation,
-                    Path::new(&self.workspace),
-                    Some(Instant::now() + MODEL_OPERATION_TIMEOUT),
-                    self.access(&session)?,
+                    workspace,
+                    Some(deadline),
+                    access,
                     None,
                     Some(&self.expected_executor(&session)?),
                 )?;
+                let session_policy_verified = process.uses_opencode_session_policy()
+                    && launch
+                        .bind_opencode_session(
+                            workspace,
+                            access,
+                            Some(&session.provider_session_id),
+                            deadline.min(Instant::now() + OPENCODE_ADMISSION_TIMEOUT),
+                        )
+                        .is_ok();
                 let mut settings = inspect_model_settings(
                     &mut process,
                     &session.provider_session_id,
                     &self.workspace,
                     requested,
                 )?;
-                settings["execution_access"] = json!(self.access(&session)?.as_str());
+                settings["execution_access"] = json!(access.as_str());
+                if process.backend == Backend::OpenCode {
+                    settings["session_policy_verified"] = json!(session_policy_verified);
+                }
                 Ok(settings)
             }
             "reconcile" => {
@@ -476,6 +472,50 @@ impl Owner {
             access,
             native_lease,
         )
+    }
+
+    fn create(&self, requested: Option<&str>) -> Result<Value, String> {
+        let backend = self.installation.backend();
+        let access = backend.access(requested)?;
+        let workspace = Path::new(&self.workspace);
+        let deadline =
+            (backend == Backend::OpenCode).then(|| Instant::now() + OPENCODE_ADMISSION_TIMEOUT);
+        let (mut process, launch) = Process::connect_with_launch(
+            &self.installation,
+            workspace,
+            deadline,
+            access,
+            None,
+            None,
+        )?;
+        let session_policy = process.uses_opencode_session_policy();
+        let (native_id, config) = if session_policy {
+            let id = launch.bind_opencode_session(
+                workspace,
+                access,
+                None,
+                deadline.ok_or("OPENCODE_SESSION_PREPARATION_UNCONFIRMED")?,
+            )?;
+            launch.validate_file()?;
+            let resumed = process.resume(&self.workspace, &id)?;
+            (id, resumed)
+        } else {
+            let made = process.rpc(
+                "session/new",
+                json!({"cwd":self.workspace,"mcpServers":[]}),
+                CONNECT_TIMEOUT,
+            )?;
+            let id = made["sessionId"]
+                .as_str()
+                .and_then(native_item_id)
+                .ok_or("DEEPSEEK_HARNESS_SESSION_INVALID")?;
+            (id.to_owned(), made)
+        };
+        ensure_native_mode(&mut process, &native_id, &config)?;
+        if session_policy || backend.close_after_create() {
+            process.close_session(&native_id)?;
+        }
+        Ok(json!({"provider_session_id":native_id,"executor_binding":launch.binding}))
     }
 
     fn start(
@@ -620,20 +660,32 @@ impl Owner {
     ) -> Result<(), String> {
         let native = &session.provider_session_id;
         let expected = self.expected_executor(session)?;
-        let mut process = Process::connect_with_deadline(
+        let workspace = Path::new(&self.workspace);
+        let deadline = (self.installation.backend() == Backend::OpenCode)
+            .then(|| Instant::now() + OPENCODE_ADMISSION_TIMEOUT);
+        let (mut process, launch) = Process::connect_with_launch(
             &self.installation,
-            Path::new(&self.workspace),
-            None,
+            workspace,
+            deadline,
             access,
             native_lease,
             Some(&expected),
         )?;
-        let resumed = process.rpc(
-            "session/resume",
-            json!({"cwd":self.workspace,"sessionId":native,"mcpServers":[]}),
-            CONNECT_TIMEOUT,
-        )?;
+        if process.uses_opencode_session_policy() {
+            launch.bind_opencode_session(
+                workspace,
+                access,
+                Some(native),
+                deadline.ok_or("OPENCODE_SESSION_BINDING_UNCONFIRMED")?,
+            )?;
+            launch.validate_file()?;
+        }
+        let resumed = process.resume(&self.workspace, native)?;
         ensure_native_mode(&mut process, native, &resumed)?;
+        if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+            return Err("DEEPSEEK_HARNESS_RPC_TIMEOUT".into());
+        }
+        process.deadline = None;
         // Record the locally admitted request before offering it to the child.
         // Wire failure leaves an unknown outcome, never a retry of the prompt.
         self.record(
@@ -1048,6 +1100,25 @@ impl Process {
         native_lease: Option<&crate::workspace_lease::RuntimeLeaseGuard>,
         expected: Option<&SessionExecutorBinding>,
     ) -> Result<Self, String> {
+        Self::connect_with_launch(
+            installation,
+            workspace,
+            deadline,
+            access,
+            native_lease,
+            expected,
+        )
+        .map(|(process, _)| process)
+    }
+
+    fn connect_with_launch(
+        installation: &Installation,
+        workspace: &Path,
+        deadline: Option<Instant>,
+        access: ExecutionAccess,
+        native_lease: Option<&crate::workspace_lease::RuntimeLeaseGuard>,
+        expected: Option<&SessionExecutorBinding>,
+    ) -> Result<(Self, Launch), String> {
         if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
             return Err("DEEPSEEK_HARNESS_RPC_TIMEOUT".into());
         }
@@ -1125,8 +1196,25 @@ impl Process {
             return Err("DEEPSEEK_HARNESS_ACP_UNSUPPORTED".into());
         }
         launch.initialized(&reply, expected)?;
-        process.executor = Some(launch.binding);
-        Ok(process)
+        process.executor = Some(launch.binding.clone());
+        Ok((process, launch))
+    }
+
+    fn uses_opencode_session_policy(&self) -> bool {
+        self.backend == Backend::OpenCode
+            && self
+                .executor
+                .as_ref()
+                .and_then(|executor| executor.version.reported_version.as_deref())
+                == Some("2.4.2")
+    }
+
+    fn resume(&mut self, workspace: &str, session_id: &str) -> Result<Value, String> {
+        self.rpc(
+            "session/resume",
+            json!({"cwd":workspace,"sessionId":session_id,"mcpServers":[]}),
+            CONNECT_TIMEOUT,
+        )
     }
 
     fn next(&self, timeout: Duration) -> Result<Option<Value>, String> {

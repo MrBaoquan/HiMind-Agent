@@ -188,6 +188,54 @@ fn managed_acp_real_create_reopen_and_resume_keep_exact_binding_and_original_tur
 }
 
 #[test]
+fn managed_opencode_242_rejects_unverified_old_session_before_dispatch() {
+    let fixture = Fixture::new(Backend::OpenCode, false);
+    std::fs::write(&fixture.version, "2.4.2").unwrap();
+    let owner = fixture.owner();
+    let process = fixture.connect(None).unwrap();
+    let binding = process.executor.clone().unwrap();
+    drop(process);
+    let session = crate::session_service::register_managed_session_with_executor(
+        &owner.ledger,
+        Backend::OpenCode.provider(),
+        &fixture.workspace,
+        None,
+        "legacy-id-without-native-policy-record",
+        Some("read_only"),
+        Some(&binding),
+    )
+    .unwrap();
+    let (delivered, receipt) = mpsc::channel();
+    let (_cancel, controls) = mpsc::channel();
+    assert_eq!(
+        owner.run(
+            &session,
+            "opencode-unverified",
+            "request-unverified",
+            "synthetic prompt must stay local",
+            controls,
+            &delivered,
+            ExecutionAccess::ReadOnly,
+            None,
+        ),
+        Err("OPENCODE_SESSION_BINDING_UNCONFIRMED".into())
+    );
+    assert!(receipt.try_recv().is_err());
+    assert_eq!(
+        owner.turn_state(&session.session_id).unwrap()["as_of_sequence"],
+        0
+    );
+    assert_eq!(
+        fixture
+            .calls()
+            .iter()
+            .map(|row| row["method"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        ["initialize", "initialize"]
+    );
+}
+
+#[test]
 fn changed_configuration_is_rejected_before_any_replacement_peer_is_started() {
     let fixture = Fixture::new(Backend::OpenCode, false);
     let original = fixture.connect(None).unwrap();

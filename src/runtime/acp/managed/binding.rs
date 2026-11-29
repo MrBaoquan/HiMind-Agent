@@ -1,13 +1,13 @@
 //! Launch-local identity for the existing managed ACP process, not a new owner.
 use super::{Backend, ExecutionAccess, Installation, Installed};
-use crate::runtime::acp::launch::Executable;
+use crate::runtime::acp::{launch::Executable, opencode_session};
 use crate::store::local_runs::session_executor::{
     BindingSchema, ExecutableHashScope, ExecutionType, ExecutorInstance, ExecutorVersion,
     SessionExecutorBinding, VersionSource,
 };
 use serde_json::Value;
 use sha2::{Digest, Sha256};
-use std::{path::Path, process::Command};
+use std::{path::Path, process::Command, time::Instant};
 
 pub(crate) struct Launch {
     pub command: Command,
@@ -136,6 +136,40 @@ impl Launch {
         self.executable
             .validate()
             .map_err(|_| "SESSION_EXECUTOR_EXECUTABLE_CHANGED".into())
+    }
+
+    pub(crate) fn bind_opencode_session(
+        &self,
+        workspace: &Path,
+        access: ExecutionAccess,
+        existing: Option<&str>,
+        deadline: Instant,
+    ) -> Result<String, String> {
+        let started = Instant::now();
+        let result = opencode_session::bind(
+            &self.executable,
+            &self.command,
+            workspace,
+            access,
+            existing.map_or(opencode_session::Session::New("HiMind Session"), |id| {
+                opencode_session::Session::Existing(id)
+            }),
+            started,
+            deadline.saturating_duration_since(started),
+            &mut || Ok(false),
+        );
+        result.map_err(|error| {
+            match error.to_string().as_str() {
+                "OPENCODE_SESSION_ID_INVALID"
+                | "OPENCODE_SESSION_NOT_FOUND"
+                | "OPENCODE_SESSION_BINDING_UNCONFIRMED" => "OPENCODE_SESSION_BINDING_UNCONFIRMED",
+                "OPENCODE_SESSION_PREPARATION_TIMED_OUT" | "OPENCODE_SERVER_REQUEST_TIMED_OUT" => {
+                    "OPENCODE_SESSION_POLICY_TIMED_OUT"
+                }
+                _ => "OPENCODE_SESSION_POLICY_UNAVAILABLE",
+            }
+            .into()
+        })
     }
 
     pub(crate) fn verify_before_spawn(

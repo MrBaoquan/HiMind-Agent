@@ -6463,7 +6463,8 @@ img { outline: 1px solid rgba(0, 0, 0, .1); outline-offset: -1px; }
 .mission-dependency-chips small { padding:3px 6px; background:var(--surface-muted); color:var(--text-muted); border-radius:5px; font-size:11px; }
 .mission-secondary-panel { margin-top:16px; border:1px solid var(--border); border-radius:var(--radius); padding:14px; }
 .mission-connection-status { padding:10px 12px; border:1px solid var(--border); background:var(--surface-muted); border-radius:var(--radius); }
-.mission-clarification-actions { display:flex; gap:8px; }
+.mission-clarification-actions { display:flex; flex-wrap:wrap; gap:8px; }
+.mission-clarification-actions > .btn { max-width:100%; white-space:normal; overflow-wrap:anywhere; }
 
 /* Desktop workbench: one docked context panel, with its own fixed composer. */
 .main-content:has(.task-center-page.is-mission-workspace) { overflow:hidden; padding:16px 20px; }
@@ -6504,7 +6505,7 @@ img { outline: 1px solid rgba(0, 0, 0, .1); outline-offset: -1px; }
 .mission-change-updates > article p { margin:6px 0; }
 .mission-workspace-aside .mission-secondary-panel { overflow:auto; margin:0; padding:12px; border:0; border-radius:0; min-height:0; }
 .mission-workspace-aside .mission-detail-grid { grid-template-columns:minmax(0,1fr); }
-.mission-desktop-workspace.has-context-panel .mission-work-grid { grid-template-columns:repeat(auto-fit,minmax(240px,1fr)); }
+.mission-desktop-workspace.has-context-panel .mission-work-grid { grid-template-columns:repeat(auto-fit,minmax(min(240px,100%),1fr)); }
 /* Overlay context drawers use the workbench height below wrapped page chrome. */
 @container agent-main (max-width: 900px) {
   .mission-workbench { position:relative; }

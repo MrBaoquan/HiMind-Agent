@@ -27,7 +27,7 @@ Release 还必须发布 `himind-agent-update.json`，其 `product` 为 `himind-a
 
 Agent 构建和分发使用 `external-clients` 制品策略。安装器、自更新包和便携包不携带、安装或更新内置 DSH。需要 DeepSeek Harness、Codex 或 Claude Code 时，请先在本机安装并登录对应的官方客户端，然后在项目对话中选择执行器。DeepSeek Harness 的 AI 服务来源注册与会话执行器配置各自独立，操作见 [AI 客户端来源管理](ai-client-source-lifecycle.zh-CN.md)。
 
-已有 `himind.builtin` 会话保留历史读取；该执行器不能开始或继续运行。显式使用该执行器的 Workflow 会在预检中被阻止，迁移时须选择适用的 AI 服务或外部执行器，并核对模型、权限和检查项。
+已有 `himind.builtin` 会话的原始记录可以在应用外归档。该内置执行器已退役。显式使用该执行器的 Workflow 会在预检中被阻止，迁移时须选择适用的 AI 服务或外部执行器，并核对模型、权限和检查项。
 
 从仍要求随包 Runtime 的旧版 Agent 首次迁移时，使用新版独立安装器或按 [本机部署说明](fast-build.md) 部署已经验证的制品。历史 Runtime 发布和程序数据留作旧版回退；官方客户端的安装和数据归该客户端管理。
 

@@ -175,14 +175,17 @@ managedSessions.settings = async id => {
   const session = backend.sessions.find(session => session.session_id === id)!;
   const unknown = params.has('settings-unknown');
   const codex = session.runtime_provider === 'personal.codex';
+  const openCodePolicy = sessionStorage.getItem('fixture-opencode-policy');
+  const policyVerification = session.runtime_provider === 'acp.opencode' && openCodePolicy !== 'absent'
+    ? { session_policy_verified: openCodePolicy !== 'false' } : {};
   if (session.runtime_provider === 'acp.opencode' && params.has('opencode-models')) {
     const model = sessionStorage.getItem('fixture-opencode-model') || 'himind/route-a/model-a';
     const choice = model.split('/');
     return { session_id: id, runtime_provider: session.runtime_provider, executor: fixtureExecutor(id), state: 'ready', current_model: {provider: choice[0], model: choice.slice(1).join('/')}, current_source: 'native_configuration', last_used_model: null,
       new_conversation_default: {provider: 'himind', model: 'route-a/model-a'}, can_change_model: true, current_model_id: model,
-      available_models: [{id: 'himind/route-a/model-a',label: 'Model A · route-a'}, {id: 'himind/route-b/model-b',label: 'Model B · route-b'}], execution_access: fixtureAccess(id), observed_at: '1794981081000' };
+      available_models: [{id: 'himind/route-a/model-a',label: 'Model A · route-a'}, {id: 'himind/route-b/model-b',label: 'Model B · route-b'}], execution_access: fixtureAccess(id), ...policyVerification, observed_at: '1794981081000' };
   }
-  return { session_id: params.has('settings-mismatch') ? 'different-session' : id, runtime_provider: session.runtime_provider, executor: fixtureExecutor(id), state: unknown ? 'unavailable' : 'ready', current_model: unknown ? null : { model: codex ? 'existing-codex-model' : 'existing-dsh-model', provider: 'existing-route', reasoning_effort: 'low' }, current_source: unknown ? 'unknown' : codex ? 'native_configuration' : 'session_selection', last_used_model: codex || unknown ? null : { model: 'previous-dsh-model', provider: 'existing-route' }, new_conversation_default: unknown ? null : { model: 'new-default-model', provider: 'default-route', reasoning_effort: 'high' }, can_change_model: false, execution_access: fixtureAccess(id), observed_at: '1794981081000' };
+  return { session_id: params.has('settings-mismatch') ? 'different-session' : id, runtime_provider: session.runtime_provider, executor: fixtureExecutor(id), state: unknown ? 'unavailable' : 'ready', current_model: unknown ? null : { model: codex ? 'existing-codex-model' : 'existing-dsh-model', provider: 'existing-route', reasoning_effort: 'low' }, current_source: unknown ? 'unknown' : codex ? 'native_configuration' : 'session_selection', last_used_model: codex || unknown ? null : { model: 'previous-dsh-model', provider: 'existing-route' }, new_conversation_default: unknown ? null : { model: 'new-default-model', provider: 'default-route', reasoning_effort: 'high' }, can_change_model: false, execution_access: fixtureAccess(id), ...policyVerification, observed_at: '1794981081000' };
 };
 managedSessions.setModel = async (id, model) => {
   sessionStorage.setItem('fixture-opencode-requested-model', model);

@@ -139,6 +139,9 @@ export function ManagedConversationSettings({ id, session, capabilities, executo
   const modelOptions = nativeAcp && settings?.can_change_model ? settings.available_models ?? [] : [];
   const chosenModel = modelOptions.find(model => model.id === modelChoice);
   const knownSettings = !loading && !failed && settings?.state !== 'unavailable' ? settings : null;
+  const verifiedOpenCodeAccess = knownSettings?.session_policy_verified === true
+    && knownSettings.session_id === session.session_id && knownSettings.runtime_provider === 'acp.opencode'
+    ? knownSettings.execution_access : undefined;
   const executorRecord = settings?.executor ?? executor;
   const binding = executorRecord?.state === 'bound' ? executorRecord.binding : null;
   const claudeNative = claude && (access === 'read_only' || access === 'full_access');
@@ -146,12 +149,12 @@ export function ManagedConversationSettings({ id, session, capabilities, executo
   const accessLabel = codex ? codexAccessLabel(access)
     : claude ? claudeAccessLabel(access)
     : harness ? harnessAccessLabel(access)
-    : opencode ? opencodeAccessLabel(access)
+    : opencode ? opencodeAccessLabel(verifiedOpenCodeAccess)
     : retired ? '仅查看历史' : '权限待确认';
   const scope = codex ? codexAccessScope(access)
     : claude ? claudeAccessScope(access)
     : harness ? harnessAccessScope(access)
-    : opencode ? opencodeAccessScope(access)
+    : opencode ? opencodeAccessScope(verifiedOpenCodeAccess)
     : '旧版会话仅保留历史记录。';
   const interruption = !capabilities ? '停止范围待确认。'
     : capabilities.supports_turn_interrupt ? '可停止当前轮次。'
@@ -233,7 +236,8 @@ export function ManagedConversationSettings({ id, session, capabilities, executo
             </> : null}
             {opencode ? <>
               <li>工具权限在新建对话时确定，已有对话不会自动升级。</li>
-              <li>{access === 'read_only' ? '未开放文件写入和命令工具。' : '沿用原生工具、MCP 和插件配置，网络遵循执行器配置。'}</li>
+              {verifiedOpenCodeAccess === 'read_only' ? <li>未开放文件写入和命令工具。</li>
+                : verifiedOpenCodeAccess === 'full_access' ? <li>沿用原生工具、MCP 和插件配置，网络遵循执行器配置。</li> : null}
               <li>此执行器未提供工作区写入沙箱。</li>
             </> : null}
             {claudeFull ? <><li>沿用原生工具、MCP、Skills 和 hooks 配置，HiMind 不强制开启。</li><li>外部工具遵循各自授权边界。</li></>

@@ -159,9 +159,15 @@ try{
  assert.match(await page.locator('.mission-detail-progress').innerText(),/待核实/);
  await page.screenshot({path:resolve(evidence,'state-disconnected.png')});
  checks.push('disconnected-does-not-claim-live-concurrency');
- await page.evaluate(()=>window.workbenchFixture.setScene('long-content'));
+ await page.evaluate(()=>{
+  window.workbenchFixture.setScene('long-content');
+  window.workbenchFixture.addClarification();
+ });
  await refreshUI();
+ await page.getByRole('tab',{name:'协作',exact:true}).click();
+ await main.locator('.mission-work-grid').first().waitFor();
  const contextGeometry=[];
+ const clarificationGeometry=[];
  for(const [width,height] of [[1440,900],[1024,720],[800,640],[650,550],[360,780],[360,680],[320,680]]){
   await page.setViewportSize({width,height});
   if(await aside.count())await aside.locator('.mission-context-close').click();
@@ -171,6 +177,35 @@ try{
   await noPageOverflow();
   const coordination=await aside.evaluate(el=>{const box=e=>{const r=e.getBoundingClientRect();return {left:r.left,right:r.right,top:r.top,bottom:r.bottom,width:r.width,height:r.height};};return {pane:box(el),workbench:box(el.closest('.mission-workbench'))};});
   if(coordination.workbench.width<=900)assert.ok(Math.abs(coordination.pane.top-coordination.workbench.top)<=1&&Math.abs(coordination.pane.bottom-coordination.workbench.bottom)<=1,'narrow context drawer must use the whole workbench height');
+  if(width===1440 || width===320){
+   const actions=aside.locator('.mission-clarification-actions');
+   await actions.getByRole('button',{name:'这是明确执行要求',exact:true}).waitFor();
+   assert.equal(await actions.getByRole('button').count(),2);
+   assert.equal(await actions.getByRole('button',{name:'只是询问',exact:true}).count(),1);
+   const geometry=await actions.evaluate(element=>{
+    const conversation=element.closest('.mission-conversation');
+    conversation.scrollTop+=element.getBoundingClientRect().bottom-conversation.getBoundingClientRect().bottom+16;
+    const box=node=>{
+     const rect=node.getBoundingClientRect(), style=getComputedStyle(node);
+     return {
+      left:rect.left,right:rect.right,top:rect.top,bottom:rect.bottom,height:rect.height,
+      contentLeft:rect.left+parseFloat(style.borderLeftWidth)+parseFloat(style.paddingLeft),
+      contentRight:rect.right-parseFloat(style.borderRightWidth)-parseFloat(style.paddingRight),
+      clientWidth:node.clientWidth,scrollWidth:node.scrollWidth,
+     };
+    };
+    const workspace=conversation.closest('.mission-desktop-workspace');
+    return {
+     documentWidth:document.documentElement.scrollWidth,
+     main:box(workspace.querySelector('.mission-workspace-main')),
+     grid:box(workspace.querySelector('.mission-work-grid')),
+     conversation:box(conversation),actions:box(element),
+     buttons:[...element.querySelectorAll('button')].map(box),
+    };
+   });
+   clarificationGeometry.push({width,height,...geometry});
+   await page.screenshot({path:resolve(evidence,`clarification-${width}x${height}.png`)});
+  }
   await page.screenshot({path:resolve(evidence,`context-coordination-${width}x${height}.png`)});
   await aside.locator('.mission-context-close').click();
   await detailTool.click();
@@ -187,6 +222,19 @@ try{
   assert.equal(await input.inputValue(),'窄窗切换后保留的草稿');
   contextGeometry.push({width,height,coordination,detail});
  }
+ writeFileSync(resolve(evidence,'clarification-geometry.json'),JSON.stringify(clarificationGeometry,null,2));
+ for(const {width,documentWidth,main,grid,conversation,actions,buttons} of clarificationGeometry){
+  assert.ok(documentWidth<=width+1,JSON.stringify({width,documentWidth}));
+  for(const [name,box] of Object.entries({main,grid,conversation,actions})){
+   assert.ok(box.scrollWidth<=box.clientWidth+1,JSON.stringify({width,name,box}));
+  }
+  for(const button of buttons){
+   assert.ok(button.left>=actions.contentLeft-1&&button.right<=actions.contentRight+1,JSON.stringify({width,actions,button}));
+   assert.ok(button.height>=36&&button.top>=conversation.top-1&&button.bottom<=conversation.bottom+1,JSON.stringify({width,conversation,button}));
+  }
+  assert.equal(Math.abs(buttons[0].top-buttons[1].top)<=1,width===1440,'clarification buttons reflow only when needed');
+ }
+ checks.push('narrow-clarification-actions-and-work-grid-fit-with-open-context');
  writeFileSync(resolve(evidence,'narrow-context-height.json'),JSON.stringify({kind:'production_components_in_memory_host_fixture',contextGeometry,model_requests:0},null,2));
  checks.push('narrow-context-drawer-uses-workbench-height-with-draft-and-close-preserved');
  assert.deepEqual(errors,[]);

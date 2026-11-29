@@ -1510,6 +1510,25 @@ try {
     await modelPage.getByRole('button', { name: '会话设置', exact: true }).click();
     const pane = modelPage.getByRole('region', { name: '会话设置', exact: true });
     const choice = pane.getByRole('combobox', { name: '切换当前对话模型', exact: true });
+    const refreshSettings = pane.getByRole('button', { name: '刷新设置', exact: true });
+    await pane.getByText('只读分析 · 原生', { exact: true }).waitFor();
+    await pane.getByText('详细能力', { exact: true }).click();
+    await pane.getByText('未开放文件写入和命令工具。', { exact: true }).waitFor();
+    for (const policy of ['false', 'absent']) {
+      await modelPage.evaluate(value => sessionStorage.setItem('fixture-opencode-policy', value), policy);
+      await refreshSettings.click();
+      await choice.waitFor();
+      await pane.getByText('权限待确认', { exact: true }).waitFor();
+      await pane.getByText('尚未确认工具权限。', { exact: true }).waitFor();
+      assert.equal(await pane.getByText('未开放文件写入和命令工具。', { exact: true }).count(), 0);
+      assert.equal(await pane.getByText('沿用原生工具、MCP 和插件配置，网络遵循执行器配置。', { exact: true }).count(), 0);
+      assert.equal(await choice.inputValue(), 'himind/route-a/model-a');
+      opencodeFixtureCases.push({case:`policy-verification-${policy}`,kind:'browser-fixture-only',model_requests:0});
+    }
+    await modelPage.evaluate(() => sessionStorage.removeItem('fixture-opencode-policy'));
+    await refreshSettings.click();
+    await pane.getByText('只读分析 · 原生', { exact: true }).waitFor();
+    await pane.getByText('详细能力', { exact: true }).click();
     await choice.selectOption('himind/route-b/model-b');
     await pane.getByRole('button', { name: '应用模型', exact: true }).click();
     await pane.getByRole('alert').getByText('未能确认模型已更新，当前选择已保留。请刷新设置核对后再试。', { exact: true }).waitFor();

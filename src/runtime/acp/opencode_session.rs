@@ -1,5 +1,5 @@
 //! OpenCode 2.4.2's native session API binds permissions before ACP resumes it.
-//! The local server is private to this request, and exits before the ACP launch.
+//! The local server is private to this request and exits before ACP resumes.
 use super::{launch::Executable, managed::ExecutionAccess, process, AcpProfile};
 use crate::runtime::owned_tree::OwnedTree;
 use reqwest::{blocking::Client, redirect::Policy, Url};
@@ -77,7 +77,7 @@ struct Server {
 impl Server {
     fn start(
         executable: &Executable,
-        profile: &AcpProfile,
+        template: &Command,
         workspace: &Path,
         canceled: &mut dyn FnMut() -> Result<bool, Box<dyn Error>>,
         started: Instant,
@@ -97,14 +97,16 @@ impl Server {
             .args(["serve", "--stdio", "--hostname", "127.0.0.1", "--port", "0"])
             .current_dir(workspace);
         process::remove_himind_secret_environment(&mut command);
-        for (key, value) in &profile.env {
-            let key = key.trim();
-            if !key.is_empty()
-                && !key.eq_ignore_ascii_case(PASSWORD_ENV)
-                && !key.eq_ignore_ascii_case(SERVER_USERNAME_ENV)
-                && !key.eq_ignore_ascii_case(SERVER_PASSWORD_ENV)
+        for (key, value) in template.get_envs() {
+            if ![PASSWORD_ENV, SERVER_USERNAME_ENV, SERVER_PASSWORD_ENV]
+                .iter()
+                .any(|name| key.to_string_lossy().eq_ignore_ascii_case(name))
             {
-                command.env(key, value);
+                if let Some(value) = value {
+                    command.env(key, value);
+                } else {
+                    command.env_remove(key);
+                }
             }
         }
         command
@@ -189,9 +191,20 @@ impl Server {
         .basic_auth(SERVER_USERNAME, Some(&self.password))
         .timeout(REQUEST_WAIT.min(timeout.saturating_sub(started.elapsed())))
         .send()
-        .map_err(|_| "OPENCODE_SERVER_REQUEST_FAILED")?
-        .error_for_status()
-        .map_err(|_| "OPENCODE_SERVER_RESPONSE_REJECTED")?;
+        .map_err(|error| {
+            if error.is_timeout() {
+                "OPENCODE_SERVER_REQUEST_TIMED_OUT"
+            } else {
+                "OPENCODE_SERVER_REQUEST_FAILED"
+            }
+        })?;
+        if route.starts_with("/api/session/") && response.status() == reqwest::StatusCode::NOT_FOUND
+        {
+            return Err("OPENCODE_SESSION_NOT_FOUND".into());
+        }
+        if !response.status().is_success() {
+            return Err("OPENCODE_SERVER_RESPONSE_REJECTED".into());
+        }
         let mut bytes = Vec::new();
         (&mut response)
             .take(MAX_DOCUMENT + 1)
@@ -212,7 +225,13 @@ impl Server {
             .get(self.endpoint.join("/api/info")?)
             .timeout(REQUEST_WAIT.min(timeout.saturating_sub(started.elapsed())))
             .send()
-            .map_err(|_| "OPENCODE_SERVER_REQUEST_FAILED")?;
+            .map_err(|error| {
+                if error.is_timeout() {
+                    "OPENCODE_SERVER_REQUEST_TIMED_OUT"
+                } else {
+                    "OPENCODE_SERVER_REQUEST_FAILED"
+                }
+            })?;
         if response.status() != reqwest::StatusCode::UNAUTHORIZED {
             return Err("OPENCODE_SERVER_AUTHENTICATION_UNCONFIRMED".into());
         }
@@ -288,6 +307,7 @@ mod tests {
         for (field, value) in [
             ("/data/id", json!("ses_other")),
             ("/data/location/directory", json!(other)),
+            ("/data/permissions", Value::Null),
             (
                 "/data/permissions",
                 permissions(ExecutionAccess::FullAccess).unwrap(),
@@ -307,6 +327,20 @@ mod tests {
             permissions(ExecutionAccess::WorkspaceWrite).unwrap_err(),
             "OPENCODE_WORKSPACE_SANDBOX_UNAVAILABLE"
         );
+    }
+
+    #[test]
+    fn opencode_session_ids_are_safe_single_path_segments() {
+        assert_eq!(checked_id("ses_Ab123"), Ok("ses_Ab123"));
+        for id in [
+            "ses_",
+            "../ses_other",
+            "ses_../other",
+            "ses_a?x",
+            "ses_a%2F",
+        ] {
+            assert_eq!(checked_id(id), Err("OPENCODE_SESSION_ID_INVALID"));
+        }
     }
 
     #[test]
@@ -387,6 +421,35 @@ mod tests {
         )
         .unwrap();
         assert!(id.starts_with("ses_"));
+        let mut template = Command::new(executable.path());
+        template.envs(&profile.env);
+        let observe = |session, access| {
+            bind(
+                &executable,
+                &template,
+                &workspace,
+                access,
+                session,
+                Instant::now(),
+                Duration::from_secs(40),
+                &mut || Ok(false),
+            )
+        };
+        assert_eq!(
+            observe(Session::Existing(&id), ExecutionAccess::ReadOnly).unwrap(),
+            id
+        );
+        assert_eq!(
+            observe(Session::Existing(&id), ExecutionAccess::FullAccess)
+                .unwrap_err()
+                .to_string(),
+            "OPENCODE_SESSION_BINDING_UNCONFIRMED"
+        );
+        let full = observe(Session::New("HiMind Session"), ExecutionAccess::FullAccess).unwrap();
+        assert_eq!(
+            observe(Session::Existing(&full), ExecutionAccess::FullAccess).unwrap(),
+            full
+        );
     }
 }
 
@@ -399,11 +462,59 @@ pub(super) fn prepare(
     timeout: Duration,
     canceled: &mut dyn FnMut() -> Result<bool, Box<dyn Error>>,
 ) -> Result<String, Box<dyn Error>> {
+    let mut template = Command::new(executable.path());
+    for (key, value) in &profile.env {
+        let key = key.trim();
+        if !key.is_empty() {
+            template.env(key, value);
+        }
+    }
+    bind(
+        executable,
+        &template,
+        workspace,
+        access,
+        Session::New("HiMind Mission"),
+        started,
+        timeout,
+        canceled,
+    )
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum Session<'a> {
+    New(&'a str),
+    Existing(&'a str),
+}
+
+fn checked_id(id: &str) -> Result<&str, &'static str> {
+    id.strip_prefix("ses_")
+        .filter(|suffix| {
+            !suffix.is_empty()
+                && id.len() <= 128
+                && suffix.bytes().all(|byte| byte.is_ascii_alphanumeric())
+        })
+        .map(|_| id)
+        .ok_or("OPENCODE_SESSION_ID_INVALID")
+}
+
+pub(super) fn bind(
+    executable: &Executable,
+    template: &Command,
+    workspace: &Path,
+    access: ExecutionAccess,
+    session: Session<'_>,
+    started: Instant,
+    timeout: Duration,
+    canceled: &mut dyn FnMut() -> Result<bool, Box<dyn Error>>,
+) -> Result<String, Box<dyn Error>> {
     let rules = permissions(access)?;
     let expected_workspace = workspace.canonicalize()?;
-    let wire_workspace = wire_workspace(workspace)?;
+    if let Session::Existing(id) = session {
+        checked_id(id)?;
+    }
     require_active(canceled, started, timeout)?;
-    let mut server = Server::start(executable, profile, workspace, canceled, started, timeout)?;
+    let mut server = Server::start(executable, template, workspace, canceled, started, timeout)?;
     let result: Result<String, Box<dyn Error>> = (|| {
         require_active(canceled, started, timeout)?;
         let info = server.request("/api/info", None, started, timeout)?;
@@ -417,30 +528,32 @@ pub(super) fn prepare(
         require_active(canceled, started, timeout)?;
         server.confirm_authentication(started, timeout)?;
         require_active(canceled, started, timeout)?;
-        let created = server.request(
-            "/api/session",
-            Some(&json!({
-                "title":"HiMind Mission",
-                "location":{"directory":wire_workspace},
-                "permissions":rules,
-            })),
-            started,
-            timeout,
-        )?;
-        let id = created["data"]["id"]
-            .as_str()
-            .filter(|id| {
-                id.starts_with("ses_")
-                    && id.len() > 4
-                    && id.len() <= 128
-                    && id[4..].bytes().all(|byte| byte.is_ascii_alphanumeric())
-            })
-            .ok_or("OPENCODE_SESSION_ID_INVALID")?;
-        check_session(&created, id, &expected_workspace, &rules)?;
+        let id = match session {
+            Session::Existing(id) => id.to_owned(),
+            Session::New(title) => {
+                let created = server.request(
+                    "/api/session",
+                    Some(&json!({
+                        "title":title,
+                        "location":{"directory":wire_workspace(workspace)?},
+                        "permissions":rules,
+                    })),
+                    started,
+                    timeout,
+                )?;
+                let id = checked_id(
+                    created["data"]["id"]
+                        .as_str()
+                        .ok_or("OPENCODE_SESSION_ID_INVALID")?,
+                )?;
+                check_session(&created, id, &expected_workspace, &rules)?;
+                id.to_owned()
+            }
+        };
         require_active(canceled, started, timeout)?;
         let observed = server.request(&format!("/api/session/{id}"), None, started, timeout)?;
-        check_session(&observed, id, &expected_workspace, &rules)?;
-        Ok(id.to_owned())
+        check_session(&observed, &id, &expected_workspace, &rules)?;
+        Ok(id)
     })();
     server.stop()?;
     let session_id = result?;

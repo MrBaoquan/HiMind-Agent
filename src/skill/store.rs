@@ -714,11 +714,8 @@ pub(crate) fn retired_skill_ids() -> &'static [&'static str] {
     &[
         "com.himind.skill.environment-doctor",
         "com.himind.skill.image-delivery-preflight",
-        // 稳定 ID 从 `engineering-workflow-orchestrator` 收敛到
-        // `dev-workflow-orchestrator` 之后，旧 ID 在市场和扩展源里都不再存在。
-        // 留在盘上的那一份永远等不到更新，登录态里还会显示成一条来源未知的
-        // 已装技能，所以按退役处理：清干净，让用户从市场重装新 ID 的那一份。
         "com.himind.skill.engineering-workflow-orchestrator",
+        "com.himind.skill.dev-workflow-orchestrator",
         "com.himind.skill.develop-himind-plugins",
         "com.himind.skill.develop-himind-skills",
         "com.himind.skill.develop-himind-workflows",

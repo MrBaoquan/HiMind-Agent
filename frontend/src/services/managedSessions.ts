@@ -123,6 +123,7 @@ export type ManagedSettings = {
   available_models?: Array<{ id: string; label: string; provider?: string; model?: string }>;
   current_model_id?: string | null;
   execution_access: string;
+  session_policy_verified?: boolean;
   observed_at: string;
 };
 export type ManagedReceipt = { session: ManagedSession; request_id: string; provider_request_id?: string; turn_id?: string | null; operation?: 'steer' };

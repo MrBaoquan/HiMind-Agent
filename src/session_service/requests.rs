@@ -254,6 +254,9 @@ fn reserve_and_send(
                     | "CODEX_CONTROL_CLOSED"
                     | "OPENCODE_RUNTIME_UNAVAILABLE"
                     | "OPENCODE_PROFILE_UNAVAILABLE"
+                    | "OPENCODE_SESSION_BINDING_UNCONFIRMED"
+                    | "OPENCODE_SESSION_POLICY_UNAVAILABLE"
+                    | "OPENCODE_SESSION_POLICY_TIMED_OUT"
                     | "CLAUDE_EXECUTION_ACCESS_INVALID"
                     | "CLAUDE_EXECUTION_ACCESS_UNAVAILABLE"
                     | "CLAUDE_FILE_GRANT_MODE_MISMATCH"
@@ -772,6 +775,49 @@ mod recovery_tests {
             .unwrap()
             .unwrap();
         assert_eq!(record.event.turn_id.as_deref(), Some("turn-a"));
+    }
+
+    #[test]
+    fn opencode_policy_admission_errors_record_known_rejection() {
+        let ledger = test_steer_ledger("opencode-policy-admission");
+        let reference = SessionRuntimeReference::new_managed(
+            "acp.opencode",
+            "opencode-native-session",
+            None,
+            None,
+        )
+        .unwrap();
+        ledger.register_session_binding(&reference).unwrap();
+        for (id, error) in [
+            (
+                "request-opencode-binding",
+                "OPENCODE_SESSION_BINDING_UNCONFIRMED",
+            ),
+            (
+                "request-opencode-policy",
+                "OPENCODE_SESSION_POLICY_UNAVAILABLE",
+            ),
+            (
+                "request-opencode-timeout",
+                "OPENCODE_SESSION_POLICY_TIMED_OUT",
+            ),
+        ] {
+            assert_eq!(
+                reserve_and_send(&ledger, &reference, "hello", Some(id), None, None, |_| {
+                    Err(error.into())
+                })
+                .unwrap_err(),
+                error
+            );
+            assert_eq!(get(&ledger, id).unwrap()["request"]["state"], "rejected");
+            assert_eq!(
+                reserve_and_send(&ledger, &reference, "hello", Some(id), None, None, |_| {
+                    panic!("rejected request was offered again")
+                })
+                .unwrap_err(),
+                "SESSION_REQUEST_REJECTED"
+            );
+        }
     }
 
     #[test]

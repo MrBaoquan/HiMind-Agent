@@ -49,7 +49,16 @@ function App(){
   if(scene==='confirmation'){event('mission_message_submitted',{request_id:'request-offline',input:{kind:'instruction',message:'增加离线能力，界面工作继续'},status:'awaiting_confirmation'});event('mission_plan_change_proposed',{proposal,status:'awaiting_authorization',write_scope_delta:['offline/'],read_scope_delta:[]});}
   if(scene==='many')mission.tasks=[...mission.tasks,...Array.from({length:65},(_,i)=>({...makeTask('queued-'+i,'待派发工作 '+i,['ui']),status:'blocked'}))];
   setVersion(v=>v+1);
- },addMessages(count){for(let i=0;i<count;i++)event('mission_message_submitted',{request_id:'message-'+i,input:{kind:'question',message:'历史进展询问 '+i},status:'answered',answer:'当前仍由两个独立分支并行推进。'});},get revision(){return mission.plan_revision}};
+ },addMessages(count){for(let i=0;i<count;i++)event('mission_message_submitted',{request_id:'message-'+i,input:{kind:'question',message:'历史进展询问 '+i},status:'answered',answer:'当前仍由两个独立分支并行推进。'});},
+ addClarification(){
+  event('mission_message_submitted', {
+   request_id:'clarify-layout',
+   input:{message:'保留当前执行任务与原验收证据。请确认接下来是否需要运行剩余工作检查。'.repeat(3)+' request_'+ 'a'.repeat(180)},
+   status:'needs_clarification',
+   answer:'请选择这条消息是询问还是执行要求。',
+  });
+ },
+ get revision(){return mission.plan_revision}};
  return <Shell currentPage={page} approvalCount={0} workflowApprovalCount={0} identity={null} dashboardEnabled={false} agentVersion="fixture" updateBusy={false} currentTask={null} activeRunCount={0} activeRun={null} quickPluginViews={[]} onNavigate={target=>setPage(typeof target==='string'?target:target.page)} onOpenPluginView={noop} onOpenSettings={noop} onOpenDashboard={noop} onOpenBuiltinAi={noop} onCheckUpdate={noop} onOpenAgentDirectory={noop} onQuit={noop}>
  <TaskCenterPage currentTask={null} dashboardEnabled={false} missionCatalog={catalog} initialMissionId={mission.mission_id} onLoadTaskHistory={async()=>[]} onLoadLocalActivity={async()=>activities()} onOpenDashboard={noop}/>
  </Shell>;
