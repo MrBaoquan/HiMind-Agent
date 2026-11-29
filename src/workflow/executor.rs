@@ -2,7 +2,8 @@ use serde_json::Value;
 use std::error::Error;
 
 use super::{
-    SharedStepExecutor, WorkflowPackage, WorkflowStep, WorkflowStepExecution, WorkflowStepExecutor,
+    SharedStepExecutor, WorkflowPackage, WorkflowStep, WorkflowStepAttempt, WorkflowStepExecution,
+    WorkflowStepExecutor,
 };
 use crate::agent_core_contracts::{LocalRunStatus, LocalRunUsage};
 use crate::capability::service::CapabilityGateway;
@@ -102,6 +103,28 @@ impl WorkflowStepExecutor for WorkflowGatewayExecutor {
         step: &WorkflowStep,
         input: &Value,
     ) -> Result<WorkflowStepExecution, Box<dyn Error>> {
+        self.execute_bound(package, step, input, None)
+    }
+
+    fn execute_attempt(
+        &self,
+        package: &WorkflowPackage,
+        step: &WorkflowStep,
+        input: &Value,
+        attempt: &WorkflowStepAttempt<'_>,
+    ) -> Result<WorkflowStepExecution, Box<dyn Error>> {
+        self.execute_bound(package, step, input, Some(attempt))
+    }
+}
+
+impl WorkflowGatewayExecutor {
+    fn execute_bound(
+        &self,
+        package: &WorkflowPackage,
+        step: &WorkflowStep,
+        input: &Value,
+        attempt: Option<&WorkflowStepAttempt<'_>>,
+    ) -> Result<WorkflowStepExecution, Box<dyn Error>> {
         let resolved_input = resolve_completed_step_inputs(input);
         let input = &resolved_input;
         if step.runtime.is_some() {
@@ -111,13 +134,20 @@ impl WorkflowStepExecutor for WorkflowGatewayExecutor {
                     .get_run(&self.run_id)?
                     .is_some_and(|run| run.status == LocalRunStatus::Canceled))
             };
-            return super::execute_runtime_step(
-                package,
-                step,
-                input,
-                Some(self.gateway.options()),
-                &is_canceled,
-            );
+            let options = Some(self.gateway.options());
+            return match attempt {
+                Some(attempt) => super::execute_runtime_step_with_mission_lease(
+                    package,
+                    step,
+                    input,
+                    options,
+                    &is_canceled,
+                    None,
+                    None,
+                    Some(attempt),
+                ),
+                None => super::execute_runtime_step(package, step, input, options, &is_canceled),
+            };
         }
         let capability_id = step.capability_id.trim();
         if capability_id.is_empty() {
@@ -383,6 +413,86 @@ fn workflow_result_metadata(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn standalone_codex_gateway_persists_original_attempt_binding() {
+        use crate::capability::types::InvocationSource;
+        use crate::runtime::process::codex_test_support::Environment;
+        use crate::store::local_runs::session_executor::{ExecutionType, VersionSource};
+        use crate::store::types::LocalWorkerStatus;
+        use std::sync::{Arc, Mutex};
+
+        let _lock = crate::store::paths::test_env_lock();
+        let env = Environment::new();
+        env.case(&serde_json::json!({"text_final":true}));
+        let package: WorkflowPackage = serde_json::from_value(serde_json::json!({
+            "schema_version": super::super::WORKFLOW_PACKAGE_SCHEMA_VERSION,
+            "id": "com.fixture.standalone-codex",
+            "version": "1.0.0",
+            "name": "Standalone Codex",
+            "min_agent_version": "0.3.94",
+            "execution_policy": "strict",
+            "supported_runtimes": ["personal.codex"],
+            "ui": {"mode": "standard", "surfaces": ["agent"]},
+            "steps": [{
+                "id": "READ",
+                "title": "Read",
+                "kind": "runtime",
+                "execution_mode": "sync",
+                "risk_level": "read_only",
+                "runtime": {
+                    "provider": "personal.codex",
+                    "runtime_instance_id": "personal.codex",
+                    "model": "cli:codex:fixture-model",
+                    "workspace_path": env.root,
+                    "prompt": "Read fixture data.",
+                    "timeout_seconds": 15
+                }
+            }]
+        }))
+        .unwrap();
+        let ledger = LocalRunLedger::new(env.root.join("original.sqlite3"));
+        let runner = super::super::WorkflowRunner::with_ledger(ledger.clone());
+        let input = serde_json::json!({});
+        let queued = runner
+            .start("fixture", &package, "standalone-codex", &input)
+            .unwrap();
+        let executor = WorkflowGatewayExecutor::new(
+            CapabilityGateway::new(
+                crate::Options::from_env(),
+                Arc::new(Mutex::new(LocalWorkerStatus::default())),
+            ),
+            InvocationContext::new(InvocationSource::Workflow, "workflow-ui"),
+            ledger.clone(),
+            queued.run_id.clone(),
+        );
+        let run = runner
+            .run_ready(&package, queued, &input, &executor)
+            .unwrap()
+            .run;
+        assert_eq!(run.status, LocalRunStatus::Succeeded, "{}", run.error);
+        assert_eq!(run.steps[0].attempt, 1);
+        let projection = serde_json::to_value(ledger.workflow_executor_records(&run)).unwrap();
+        assert_eq!(projection["READ"]["state"], "bound");
+        assert_eq!(projection["READ"]["protocol_initialized"], false);
+        let binding = ledger
+            .workflow_executor_binding(&run.run_id, "READ")
+            .unwrap()
+            .unwrap();
+        assert_eq!(binding.instance.instance_id, "personal.codex");
+        assert_eq!(binding.instance.execution_type, ExecutionType::Cli);
+        assert_eq!(binding.instance.configuration_source, "codex_workflow_cli");
+        assert_eq!(binding.version.source, Some(VersionSource::CliVersion));
+        assert_eq!(
+            binding.version.reported_version.as_deref(),
+            Some("codex-cli 0.167.0-fixture")
+        );
+        assert_eq!(
+            std::fs::read_to_string(env.root.join("provider.invocations")).unwrap(),
+            "exec\n"
+        );
+    }
 
     #[test]
     fn extension_approval_freezes_host_target_and_rejects_concurrent_rebinding() {
