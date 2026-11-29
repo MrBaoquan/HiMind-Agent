@@ -125,14 +125,80 @@ try{
  }
  checks.push('compact-window-overlay-and-composer-visible');
  await page.setViewportSize({width:1440,height:900});
+ const heroStatus = page.locator('.mission-detail-hero p');
+ const currentAction = page.locator('.mission-current-action');
+ const reviewChange = currentAction.getByRole('button', {name:'查看并确认变更', exact:true});
+ const headerGeometry = [];
+ async function captureMissionHeader(scene, pending) {
+  if (await aside.count()) await aside.locator('.mission-context-close').click();
+  for (const [width, height] of [[1440,900], [320,680]]) {
+   await page.setViewportSize({width, height});
+   if (width === 320) await page.waitForFunction(() => document.querySelector('.sidebar').getBoundingClientRect().width <= 65);
+   await inWindow(heroStatus);
+   const heroText = await heroStatus.innerText();
+   assert.match(heroText, /执行中/);
+   if (pending) {
+    assert.match(heroText, /计划变更待你确认/);
+    assert.doesNotMatch(heroText, /无需你操作/);
+    assert.equal(await currentAction.locator('strong').innerText(), '计划变更待你确认');
+    assert.match(await currentAction.locator('p').first().innerText(), /新增离线运行支持/);
+    await inWindow(reviewChange);
+    assert.ok(await reviewChange.isEnabled());
+    assert.ok(await currentAction.evaluate(element => {
+     const bounds = element.getBoundingClientRect();
+     const button = element.querySelector('button').getBoundingClientRect();
+     return button.left >= bounds.left && button.right <= bounds.right;
+    }));
+   } else {
+    assert.equal(await reviewChange.count(), 0);
+   }
+   assert.match(await page.locator('.mission-detail-progress').innerText(), /当前执行 2 项/);
+   assert.ok(await heroStatus.evaluate(element => element.scrollHeight <= element.clientHeight + 1));
+   await noPageOverflow();
+   headerGeometry.push({scene, width, height, hero:await heroStatus.boundingBox(), heroText,
+    action:pending ? await currentAction.boundingBox() : null, button:pending ? await reviewChange.boundingBox() : null});
+   await page.screenshot({path:resolve(evidence, `mission-header-${scene}-${width}x${height}.png`)});
+  }
+  await page.setViewportSize({width:1440,height:900});
+ }
  for(const scene of ['running','waiting','confirmation','verification','failed','completed']){
   await page.evaluate(scene=>window.workbenchFixture.setScene(scene),scene);
   await refreshUI();
   await page.waitForTimeout(150);
+  if(scene==='running') await captureMissionHeader(scene, false);
   if(scene==='confirmation'){
-   await page.getByRole('button',{name:'查看并确认变更',exact:true}).waitFor();
-   await inWindow(page.getByRole('button',{name:'查看并确认变更',exact:true}));
-   await page.getByRole('button',{name:'查看并确认变更',exact:true}).click();
+   await reviewChange.waitFor();
+   await captureMissionHeader(scene, true);
+   await page.setViewportSize({width:320,height:680});
+   await page.waitForFunction(() => document.querySelector('.sidebar').getBoundingClientRect().width <= 65);
+   await reviewChange.click();
+   const change = aside.locator('.mission-change-review[data-change-id="change-offline"]');
+   await change.getByRole('button', {name:'确认并应用这项变更', exact:true}).waitFor();
+   assert.equal(await page.evaluate(() => window.workbenchFixture.revision), 3);
+   await aside.locator('.mission-context-close').click();
+   await page.setViewportSize({width:1440,height:900});
+   for (const context of ['conflict', 'incomplete', 'disconnected', 'canceled', 'unknown', 'current']) {
+    await page.evaluate(context => window.workbenchFixture.setConfirmationContext(context), context);
+    await refreshUI();
+    if (context === 'current') {
+     await reviewChange.waitFor();
+     continue;
+    }
+    await reviewChange.waitFor({state:'hidden'});
+    if (context === 'conflict') {
+     await currentAction.getByRole('button', {name:'查看变更冲突', exact:true}).waitFor();
+     assert.match(await heroStatus.innerText(), /计划变更待核对/);
+     assert.equal(await currentAction.locator('strong').innerText(), '计划变更待核对');
+    } else {
+     assert.doesNotMatch(await heroStatus.innerText(), /计划变更/);
+     assert.equal(await currentAction.getByRole('button', {name:'查看变更冲突', exact:true}).count(), 0);
+    }
+    if (context === 'incomplete' || context === 'disconnected') {
+     assert.match(await heroStatus.innerText(), /核实/);
+    }
+    if (context === 'unknown') await currentAction.getByRole('button', {name:'审阅未知执行', exact:true}).waitFor();
+   }
+   await reviewChange.click();
    assert.match(await page.locator('.mission-change-updates').innerText(),/整合与独立验收/);
    assert.match(await page.locator('.mission-change-updates').innerText(),/实现离线存储和恢复/);
    assert.match(await page.locator('.mission-change-updates').innerText(),/node --test/);
@@ -140,6 +206,8 @@ try{
    await inWindow(page.getByRole('button',{name:'确认并应用这项变更',exact:true}));
    await page.getByRole('button',{name:'确认并应用这项变更',exact:true}).click();
    await page.waitForFunction(()=>window.workbenchFixture.revision===4);
+   await reviewChange.waitFor({state:'hidden'});
+   assert.doesNotMatch(await heroStatus.innerText(), /计划变更待你确认/);
   }
   if(scene==='completed'){
    assert.equal(await page.getByRole('tab',{name:'交付',exact:true}).getAttribute('aria-selected'),'true');
@@ -151,6 +219,8 @@ try{
   await noPageOverflow();
   await page.screenshot({path:resolve(evidence,`state-${scene}.png`)});
  }
+ writeFileSync(resolve(evidence,'mission-header-geometry.json'),JSON.stringify(headerGeometry,null,2));
+ checks.push('running-and-plan-change-header-at-desktop-and-320-with-current-snapshot-and-action');
  checks.push('real-component-execution-wait-confirm-verification-failure-completion');
  await page.evaluate(()=>window.workbenchFixture.setScene('disconnected'));
  await refreshUI();

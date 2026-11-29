@@ -32,13 +32,20 @@ const plan = 'a'.repeat(64);
 const stamp = new Date().toISOString();
 const mission = {
   schema_version: 'mission.v1', mission_id: 'mission_delivery_fixture', title: '改善扩展构建反馈',
-  objective: '验证真实定时触发的任务交付视图', status: 'completed',
+  objective: '验证真实定时触发的任务交付视图', status: scenario === 'running-pending' ? 'active' : 'completed',
   workspace: { root: 'E:/host/candidate', permission_mode: 'workspace_write', adjustment_mode: 'confirm_changes',
     read_scope: [], write_scope: [] },
   acceptance_criteria: [], plan_revision: 1, plan_sha256: plan, plan_summary: '验证构建反馈',
   required_acceptance: [], proposed_tasks: [], budget: null, usage: null,
   handoff: { source_client: scenario === 'manual' ? 'codex' : 'scheduler-candidate', source_reference: occurrenceId },
-  confirmation: null, tasks: [], created_at: stamp, updated_at: stamp,
+  confirmation: null, tasks: [
+    { spec: { id: 'implement', title: '改善扩展构建反馈', depends_on: [], read_paths: [], write_paths: [], acceptance_criteria: [],
+        required_checks: [], execution: { executor: 'personal.codex', role_id: '', model: '', service_id: '' } },
+      status: scenario === 'running-pending' ? 'awaiting_verification' : 'completed', verification_passed: scenario !== 'running-pending', evidence_refs: [] },
+    { spec: { id: 'canceled', title: '已取消的备选任务', depends_on: [], read_paths: [], write_paths: [], acceptance_criteria: [],
+        required_checks: [], execution: { executor: 'personal.codex', role_id: '', model: '', service_id: '' } },
+      status: 'canceled', verification_passed: null, evidence_refs: [] },
+  ], created_at: stamp, updated_at: stamp,
 };
 const delivery = {
   mission_id: mission.mission_id, occurrence_id: occurrenceId, schedule_id: 'schedule:delivery',
@@ -61,6 +68,7 @@ agentApi.missionSnapshot = async () => ({ mission, events: [], cursor: 0 });
 agentApi.missionScheduledDelivery = async (id) => {
   window.deliveryCalls.push(id);
   switch (scenario) {
+    case 'running-pending': return { ...delivery, occurrence_status: 'running', result_state: 'publication_pending', result_refs: null, result_sha256: null, notification: null };
     case 'pending': return { ...delivery, result_state: 'publication_pending', result_refs: null, result_sha256: null, notification: null };
     case 'unavailable': return { mission_id: mission.mission_id, occurrence_id: occurrenceId,
       project_id: 'delivery-project', result_state: 'unavailable', reason_code: 'store_unavailable' };
@@ -124,62 +132,71 @@ try {
   page.on('pageerror', error => errors.push(String(error)));
   const url = 'http://127.0.0.1:' + server.httpServer.address().port + '/__mission-delivery/';
   const panel = page.getByRole('region', { name: '定时触发与发布' });
-  const manifest = panel.locator('details').filter({ hasText: '检查点产物' });
-  const diff = panel.locator('details').filter({ hasText: '已发布差异（Diff）' });
+  const artifacts = panel.locator('.mission-published-artifacts');
+  const manifest = artifacts.locator('.mission-published-artifact').nth(0);
+  const diff = artifacts.locator('.mission-published-artifact').nth(1);
+  const technical = panel.locator('.mission-scheduled-delivery-details');
   const open = async (scenario = '') => {
     await page.goto(url + '?scenario=' + scenario);
+    if (scenario === 'running-pending') {
+      await page.getByRole('button', { name: '关闭协调助手', exact: true }).click();
+      await page.getByRole('tab', { name: '交付', exact: true }).click();
+    }
     await page.getByRole('tabpanel', { name: '交付' }).waitFor();
   };
 
-  const auditArtifactInsets = async (details, width, state) => {
-    const geometry = await details.evaluate(el => {
+  const auditArtifactInsets = async (artifact, width, state) => {
+    const geometry = await artifact.evaluate(el => {
       const rect = node => {
-        const box = node.getBoundingClientRect(), style = getComputedStyle(node);
-        const paddingLeft = parseFloat(style.paddingLeft), paddingRight = parseFloat(style.paddingRight);
-        return { left: box.left, right: box.right, paddingLeft, paddingRight,
-          paddingTop: parseFloat(style.paddingTop), paddingBottom: parseFloat(style.paddingBottom),
-          minHeight: parseFloat(style.minHeight),
-          contentLeft: box.left + node.clientLeft + paddingLeft,
-          contentRight: box.left + node.clientLeft + node.clientWidth - paddingRight };
+        const box = node.getBoundingClientRect();
+        return { left: box.left, right: box.right, height: box.height,
+          client: node.clientWidth, scroll: node.scrollWidth };
       };
-      const body = el.querySelector('article');
-      return { header: rect(el.querySelector('summary')), body: rect(body),
-        parent: rect(el.closest('section')), facts: rect(body.querySelector('dl')) };
+      return { action: rect(el.querySelector('button')), body: rect(el.querySelector('article')),
+        parent: rect(el) };
     });
-    records.push({ scenario: 'published artifact strict insets', width, state, geometry });
+    records.push({ scenario: 'published artifact insets', width, state, geometry });
     const detail = JSON.stringify({ width, state, geometry });
-    assert.ok(Math.abs(geometry.header.contentLeft - geometry.body.contentLeft) <= 1, detail);
-    assert.ok(Math.abs(geometry.header.contentRight - geometry.body.contentRight) <= 1, detail);
-    assert.equal(geometry.header.paddingLeft, 0, detail);
-    assert.equal(geometry.header.paddingRight, 0, detail);
-    assert.equal(geometry.header.paddingTop, 12, detail);
-    assert.equal(geometry.header.paddingBottom, 12, detail);
-    assert.equal(geometry.header.minHeight, 40, detail);
-    assert.equal(geometry.parent.paddingLeft, 10, detail);
-    assert.equal(geometry.parent.paddingRight, 10, detail);
-    for (const side of ['Left', 'Right']) {
-      assert.ok(Math.abs(geometry.body['content' + side] - geometry.parent['content' + side]) <= 1, detail);
-      assert.ok(Math.abs(geometry.facts[side.toLowerCase()] - geometry.body['content' + side]) <= 1, detail);
+    assert.ok(geometry.action.height >= 40, detail);
+    assert.ok(Math.abs(geometry.action.left - geometry.body.left) <= 1, detail);
+    for (const side of ['left', 'right']) {
+      assert.ok(Math.abs(geometry.body[side] - geometry.parent[side]) <= 1, detail);
     }
+    assert.ok(geometry.body.scroll <= geometry.body.client + 1, detail);
   };
 
   for (const width of [1440, 1024, 768, 420, 360, 320]) {
     await page.setViewportSize({ width, height: 1000 });
     await open();
-    await panel.getByText('已关联本次发布结果', { exact: true }).waitFor();
-    assert.ok(await panel.getByText(occurrenceId, { exact: true }).isVisible());
-    assert.ok(await panel.getByText('mission_delivery_fixture', { exact: true }).isVisible());
-    assert.ok(await panel.getByText('通道报告送达 1 个，失败 0 个', { exact: true }).isVisible());
-    assert.ok(await panel.getByText('checkpoint-delivery', { exact: true }).isVisible());
+    await panel.getByRole('status').filter({ hasText: '执行完成 · 已发布' }).waitFor();
+    await manifest.getByRole('button', { name: '查看检查点产物', exact: true }).waitFor();
+    await diff.getByRole('button', { name: '查看已发布差异（Diff）', exact: true }).waitFor();
+    assert.equal(await technical.getAttribute('open'), null);
+    assert.equal(await technical.getByText(occurrenceId, { exact: true }).isVisible(), false);
     assert.deepEqual(await page.evaluate(() => window.artifactCalls), []);
+    const firstView = await panel.evaluate(el => {
+      const top = node => node.getBoundingClientRect().top;
+      return [top(el.querySelector('.mission-delivery-verdict')), top(el.querySelector('[role="status"]')),
+        top(el.querySelector('.mission-published-artifacts')), top(el.querySelector('.mission-scheduled-delivery-details'))];
+    });
+    assert.ok(firstView.slice(1).every((value, index) => firstView[index] < value), JSON.stringify(firstView));
+    assert.match(await panel.locator('.mission-delivery-verdict').innerText(), /1\/1 组已通过/);
     await panel.getByRole('heading').scrollIntoViewIfNeeded();
     await page.screenshot({ path: resolve(evidence, 'published-' + width + '.png') });
-    await manifest.locator('summary').press('Enter');
-    await manifest.getByRole('button', { name: '查看检查点产物' }).click();
+    await manifest.getByRole('button', { name: '查看检查点产物', exact: true }).click();
     await manifest.locator('pre').waitFor();
-    await diff.locator('summary').press('Enter');
-    await diff.getByRole('button', { name: '查看已发布差异（Diff）' }).press('Enter');
+    await diff.getByRole('button', { name: '查看已发布差异（Diff）', exact: true }).press('Enter');
     await diff.locator('pre').waitFor();
+    await diff.getByRole('button', { name: '收起已发布差异（Diff）', exact: true }).press('Enter');
+    assert.equal(await diff.locator('pre').count(), 0);
+    await diff.getByRole('button', { name: '查看已发布差异（Diff）', exact: true }).press('Enter');
+    await diff.locator('pre').waitFor();
+    await technical.locator('summary').press('Enter');
+    assert.ok(await technical.getByText(occurrenceId, { exact: true }).isVisible());
+    assert.ok(await technical.getByText('mission_delivery_fixture', { exact: true }).isVisible());
+    assert.ok(await technical.getByText('通道报告送达 1 个，失败 0 个', { exact: true }).isVisible());
+    assert.ok(await technical.getByText('checkpoint-delivery', { exact: true }).isVisible());
+    assert.ok(await technical.getByText(artifactSha, { exact: true }).isVisible());
     await auditArtifactInsets(manifest, width, 'checkpoint-loaded');
     await auditArtifactInsets(diff, width, 'diff-loaded');
     assert.match(await diff.locator('pre').textContent(), /\+animated progress/);
@@ -206,7 +223,6 @@ try {
   for (const width of [1440, 1024, 768, 420, 360, 320]) {
     await page.setViewportSize({ width, height: 1000 });
     await open('artifact-loading');
-    await diff.locator('summary').press('Enter');
     await diff.getByRole('button', { name: '查看已发布差异（Diff）' }).click();
     await diff.getByRole('button', { name: '正在读取产物', exact: true }).waitFor();
     await page.waitForFunction(() => typeof window.releaseArtifactRead === 'function');
@@ -216,7 +232,6 @@ try {
     await page.evaluate(() => window.releaseArtifactRead());
     await diff.locator('pre').waitFor();
     await open('artifact-read-error');
-    await diff.locator('summary').press('Enter');
     await diff.getByRole('button', { name: '查看已发布差异（Diff）' }).click();
     await diff.getByRole('alert').filter({ hasText: 'temporary artifact read failure' }).waitFor();
     await auditArtifactInsets(diff, width, 'read-error');
@@ -228,20 +243,36 @@ try {
     assert.equal(await page.evaluate(() => window.artifactCalls.length), 2);
   }
 
-  await open('pending');
-  await panel.getByText('等待发布', { exact: true }).waitFor();
-  assert.equal(await panel.locator('details').count(), 0);
-  assert.ok(await page.getByRole('heading', { name: '交付结果与验收', exact: true }).isVisible());
-  records.push({ scenario: 'Mission complete with publication pending' });
+  for (const [width, height] of [[1440, 900], [320, 680]]) {
+    await page.setViewportSize({ width, height });
+    await open('pending');
+    const pending = panel.getByText('执行完成 · 等待发布', { exact: true });
+    await pending.waitFor();
+    assert.equal(await technical.getAttribute('open'), null);
+    assert.equal(await artifacts.count(), 0);
+    assert.ok(await page.getByRole('heading', { name: '交付结果与验收', exact: true }).isVisible());
+    const box = await pending.boundingBox();
+    assert.ok(box && box.x >= 0 && box.x + box.width <= width + 1 && box.y >= 0 && box.y + box.height <= height + 1);
+    assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1));
+    await page.screenshot({ path: resolve(evidence, `pending-${width}x${height}.png`) });
+    records.push({ scenario: 'Mission complete with publication pending', width, height, box });
+  }
+  await open('running-pending');
+  await panel.getByText(/ · 等待发布$/).waitFor();
+  assert.match(await panel.locator('.mission-delivery-verdict').innerText(), /0\/1 组已通过 · 1 项待验收/);
+  assert.equal(await panel.getByText('执行完成 · 等待发布', { exact: true }).count(), 0);
+  assert.equal(await artifacts.count(), 0);
+  records.push({ scenario: 'Mission in progress with publication pending' });
   await open('unavailable');
-  await panel.getByText('无可用发布结果', { exact: true }).waitFor();
+  await panel.getByText('执行完成 · 无可用发布结果', { exact: true }).waitFor();
+  await technical.locator('summary').press('Enter');
   assert.ok(await panel.getByText('状态待核对', { exact: true }).isVisible());
-  assert.equal(await panel.locator('details').count(), 0);
+  assert.equal(await artifacts.count(), 0);
   records.push({ scenario: 'unavailable record without projected occurrence status' });
   for (const scenario of ['wrong-mission', 'wrong-occurrence']) {
     await open(scenario);
     await panel.getByRole('alert').filter({ hasText: '未找到与当前任务匹配的定时触发记录' }).waitFor();
-    assert.equal(await panel.locator('details').count(), 0);
+    assert.equal(await artifacts.count(), 0);
     records.push({ scenario });
   }
   await open('manual');
@@ -249,23 +280,25 @@ try {
   assert.deepEqual(await page.evaluate(() => window.deliveryCalls), []);
   records.push({ scenario: 'manual Mission skips scheduled delivery' });
   await open('unknown-notification');
+  await technical.locator('summary').press('Enter');
   await panel.getByText('与本次发布结果的关联未确认', { exact: true }).waitFor();
   assert.equal(await panel.getByText('已关联本次发布结果', { exact: true }).count(), 0);
   records.push({ scenario: 'legacy notification has no result binding' });
   await open('handoff-only');
+  await technical.locator('summary').press('Enter');
   await panel.getByText('尚无送达回执', { exact: true }).waitFor();
   assert.equal(await panel.getByText('通道报告送达', { exact: false }).count(), 0);
   records.push({ scenario: 'handoff is distinct from delivery' });
   await open('skipped-notification');
+  await technical.locator('summary').press('Enter');
   await panel.getByText('已交给通知通道 · 本次触发已跳过', { exact: true }).waitFor();
-  assert.equal(await panel.locator('details').count(), 0);
+  assert.equal(await artifacts.count(), 0);
   records.push({ scenario: 'skipped occurrence and notification' });
   await open('retry');
   await panel.getByRole('button', { name: '重新读取定时交付' }).click();
-  await panel.getByText('已关联本次发布结果', { exact: true }).waitFor();
+  await panel.getByText('执行完成 · 已发布', { exact: true }).waitFor();
   records.push({ scenario: 'delivery read retry' });
   await open('wrong-artifact');
-  await diff.locator('summary').press('Enter');
   await diff.getByRole('button', { name: '查看已发布差异（Diff）' }).press('Enter');
   await diff.getByRole('alert').filter({ hasText: '产物与已发布引用不匹配' }).waitFor();
   assert.equal(await diff.locator('pre').count(), 0);

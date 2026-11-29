@@ -4,8 +4,10 @@ import {
   type MissionScheduledDelivery,
   type MissionScheduledDeliveryArtifact,
   type MissionScheduledDeliveryArtifactRef,
+  type MissionStatus,
 } from '../services/agentApi';
 import { formatError } from '../types';
+import { MISSION_STATUS_LABELS, type missionProgress } from './missionView';
 
 type DeliveryLoad = { state: 'loading' } | { state: 'error'; message: string }
   | { state: 'loaded'; delivery: MissionScheduledDelivery };
@@ -40,15 +42,26 @@ const notificationStatusLabels = {
   canceled: '任务已取消',
 };
 
+const artifactLabels = {
+  scheduled_diff: '已发布差异（Diff）',
+  development_checkpoint: '检查点产物',
+};
+
 function PublishedArtifact({ artifact, missionId, occurrenceId }: {
   artifact: MissionScheduledDeliveryArtifactRef; missionId: string; occurrenceId: string;
 }) {
-  const label = artifact.kind === 'scheduled_diff' ? '已发布差异（Diff）' : '检查点产物';
+  const label = artifactLabels[artifact.kind];
   const [preview, setPreview] = useState<MissionScheduledDeliveryArtifact | null>(null);
   const [isReading, setIsReading] = useState(false);
+  const [expanded, setExpanded] = useState(false);
   const [error, setError] = useState('');
 
-  async function readArtifact() {
+  async function openArtifact() {
+    if (preview) {
+      setExpanded(value => !value);
+      return;
+    }
+    setExpanded(true);
     setIsReading(true);
     setError('');
     try {
@@ -64,22 +77,16 @@ function PublishedArtifact({ artifact, missionId, occurrenceId }: {
     }
   }
 
-  return <details className="mission-evidence-history mission-published-artifact">
-    <summary>{label} · {artifact.size_bytes.toLocaleString()} 字节</summary>
-    <article className="mission-attempt-evidence">
-      <dl>
-        <div><dt>产物 ID</dt><dd><code>{artifact.artifact_id}</code></dd></div>
-        <div><dt>产物 SHA-256</dt><dd><code>{artifact.sha256}</code></dd></div>
-      </dl>
-      {preview ? <>
-        {preview.truncated ? <p>这里只预览产物的开头。</p> : null}
-        {preview.text ? <pre aria-label={label}>{preview.text}</pre> : <p>此产物没有文本内容。</p>}
-      </> : <button type="button" className="btn" disabled={isReading} onClick={() => void readArtifact()}>
-        {isReading ? '正在读取产物' : error ? '重试读取产物' : `查看${label}`}
-      </button>}
+  return <div className="mission-published-artifact">
+    <button type="button" className="btn" disabled={isReading} aria-expanded={expanded} onClick={() => void openArtifact()}>
+      {isReading ? '正在读取产物' : error ? '重试读取产物' : expanded ? `收起${label}` : `查看${label}`}
+    </button>
+    {expanded ? <article className="mission-attempt-evidence">
+      {preview?.truncated ? <p>这里只预览产物的开头。</p> : null}
+      {preview ? preview.text ? <pre aria-label={label}>{preview.text}</pre> : <p>此产物没有文本内容。</p> : null}
       {error ? <p className="error" role="alert">{error}</p> : null}
-    </article>
-  </details>;
+    </article> : null}
+  </div>;
 }
 
 function OccurrenceNotification({ delivery }: { delivery: MissionScheduledDelivery }) {
@@ -100,8 +107,9 @@ function OccurrenceNotification({ delivery }: { delivery: MissionScheduledDelive
   </div>;
 }
 
-export function MissionScheduledDeliveryEvidence({ missionId, occurrenceId }: {
-  missionId: string; occurrenceId: string;
+export function MissionScheduledDeliveryEvidence({ missionId, occurrenceId, missionStatus, progress }: {
+  missionId: string; occurrenceId: string; missionStatus: MissionStatus;
+  progress: Pick<ReturnType<typeof missionProgress>, 'done' | 'total' | 'awaitingVerification'>;
 }) {
   const [load, setLoad] = useState<DeliveryLoad>({ state: 'loading' });
   const [refresh, setRefresh] = useState(0);
@@ -142,23 +150,14 @@ export function MissionScheduledDeliveryEvidence({ missionId, occurrenceId }: {
   const publicationLabel = delivery?.result_state === 'available' ? '已发布'
     : delivery?.result_state === 'publication_pending' ? '等待发布'
       : delivery?.reason_code === 'publication_needs_attention' ? '发布需要处理' : '无可用发布结果';
+  const executionLabel = missionStatus === 'completed' ? '执行完成' : MISSION_STATUS_LABELS[missionStatus];
+
   return <section className="mission-detail-panel mission-evidence-record" aria-label="定时触发与发布">
     <h3>定时触发与发布</h3>
-    <dl className="task-facts">
-      <div><dt>触发 ID</dt><dd><code>{occurrenceId}</code></dd></div>
-      <div><dt>协作任务 ID</dt><dd><code>{missionId}</code></dd></div>
-      {delivery ? <>
-        <div><dt>触发状态</dt><dd>{occurrenceLabels[delivery.occurrence_status ?? ''] ?? '状态待核对'}</dd></div>
-        <div><dt>结果发布</dt><dd>{publicationLabel}</dd></div>
-        <OccurrenceNotification delivery={delivery}/>
-        {refs ? <div>
-          <dt>检查点</dt>
-          <dd><code>{refs.checkpoint.checkpoint_id}</code></dd>
-          <dd>基线 <code>{refs.checkpoint.baseline_head}</code></dd>
-          <dd>候选树 <code>{refs.checkpoint.tree_digest}</code></dd>
-        </div> : null}
-      </> : null}
-    </dl>
+    <p className="mission-delivery-verdict"><strong>验收结论</strong> · {progress.total
+      ? <>{progress.done}/{progress.total} 组已通过{progress.awaitingVerification ? ' · ' + progress.awaitingVerification + ' 项待验收' : ''}</>
+      : '暂无验收记录'}</p>
+    {delivery ? <strong role="status">{executionLabel} · {publicationLabel}</strong> : null}
     {load.state === 'loading' ? <p role="status">正在读取定时交付</p> : null}
     {load.state === 'error' ? <div>
       <p className="error" role="alert">{load.message}</p>
@@ -167,11 +166,38 @@ export function MissionScheduledDeliveryEvidence({ missionId, occurrenceId }: {
         setRefresh(value => value + 1);
       }}>重新读取定时交付</button>
     </div> : null}
-    {refs?.artifacts.map(artifact => <PublishedArtifact
-      key={JSON.stringify([artifact.artifact_id, artifact.sha256])}
-      artifact={artifact}
-      missionId={missionId}
-      occurrenceId={occurrenceId}
-    />)}
+    {refs?.artifacts.length ? <div className="mission-published-artifacts">
+      {refs.artifacts.map(artifact => <PublishedArtifact
+        key={JSON.stringify([artifact.artifact_id, artifact.sha256])}
+        artifact={artifact}
+        missionId={missionId}
+        occurrenceId={occurrenceId}
+      />)}
+    </div> : null}
+    <details className="mission-evidence-history mission-scheduled-delivery-details">
+      <summary>技术详情</summary>
+      <dl className="task-facts">
+        <div><dt>触发 ID</dt><dd><code>{occurrenceId}</code></dd></div>
+        <div><dt>协作任务 ID</dt><dd><code>{missionId}</code></dd></div>
+        {delivery ? <>
+          <div><dt>触发状态</dt><dd>{occurrenceLabels[delivery.occurrence_status ?? ''] ?? '状态待核对'}</dd></div>
+          <OccurrenceNotification delivery={delivery}/>
+          {refs ? <>
+            <div>
+              <dt>检查点</dt>
+              <dd><code>{refs.checkpoint.checkpoint_id}</code></dd>
+              <dd>基线 <code>{refs.checkpoint.baseline_head}</code></dd>
+              <dd>候选树 <code>{refs.checkpoint.tree_digest}</code></dd>
+            </div>
+            {refs.artifacts.map(artifact => <div key={artifact.artifact_id}>
+              <dt>{artifactLabels[artifact.kind]}</dt>
+              <dd>产物 ID <code>{artifact.artifact_id}</code></dd>
+              <dd>SHA-256 <code>{artifact.sha256}</code></dd>
+              <dd>{artifact.size_bytes.toLocaleString()} 字节</dd>
+            </div>)}
+          </> : null}
+        </> : null}
+      </dl>
+    </details>
   </section>;
 }

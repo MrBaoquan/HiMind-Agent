@@ -26,6 +26,7 @@ import {
   legacyVerificationOverrideForTask,
   missionNextAction,
   missionDeliveryUncertain,
+  missionManualTakeoverRequired,
   missionRunningTasks,
   missionTaskActivity,
   missionRunningVerifications,
@@ -331,8 +332,14 @@ export function CollaborationTaskDetail({ missionId, openAssignmentRevision = 0,
 }) {
   const [tab, setDetailTab] = useState<'overview' | 'plan' | 'experts' | 'activity'>('overview');
   const [viewTab, setViewTab] = useState<'collaboration' | 'delivery'>('collaboration');
-  const [mission, setMission] = useState<MissionView | null>(null);
-  const [events, setEvents] = useState<MissionEvent[]>([]);
+  const [detail, setDetail] = useState<{
+    mission: MissionView | null;
+    events: MissionEvent[];
+    receivedAt: number;
+    complete: boolean;
+  }>({ mission: null, events: [], receivedAt: 0, complete: false });
+  const { mission, events, receivedAt: lastReceivedAt } = detail;
+  const setMission = (next: MissionView) => setDetail(current => ({ ...current, mission: next, complete: false }));
   const [historyComplete, setHistoryComplete] = useState(false);
   const cursorRef = useRef(0);
   const [error, setError] = useState('');
@@ -387,7 +394,6 @@ export function CollaborationTaskDetail({ missionId, openAssignmentRevision = 0,
   const [focusChange, setFocusChange] = useState<{ id: string; revision: number } | null>(null);
   const setTab = (next: typeof tab) => { setDetailTab(next); setContextPanel('detail'); };
   const openTask = (id: string) => { setSelectedWorkId(id); setTab('plan'); };
-  const [lastReceivedAt, setLastReceivedAt] = useState(0);
   const [connectionFailed, setConnectionFailed] = useState(false);
   const completedView = useRef('');
   useEffect(() => { if (mission?.status === 'completed' && completedView.current !== mission.mission_id) {
@@ -431,16 +437,25 @@ export function CollaborationTaskDetail({ missionId, openAssignmentRevision = 0,
         setApprovedAbsoluteReadPaths([]);
         setApprovedAbsoluteWritePaths([]);
       }
-      setLastReceivedAt(Date.now()); setConnectionFailed(false);
-      setMission(snapshot.mission);
+      const receivedAt = Date.now();
+      setDetail(current => ({
+        mission: snapshot.mission,
+        events: reset ? snapshot.events : mergeEvents(current.events, snapshot.events),
+        receivedAt,
+        complete: !snapshot.requires_snapshot && !mismatched,
+      }));
+      setConnectionFailed(false);
       onMissionChanged?.(snapshot.mission);
-      setEvents(current => reset ? snapshot.events : mergeEvents(current, snapshot.events));
       setHistoryComplete(current => (reset || current) && !snapshot.requires_snapshot && !mismatched && snapshot.mission.effective_wait?.cursor === snapshot.cursor);
       cursorRef.current = snapshot.cursor;
       setError(mismatched ? '状态快照关联不一致，增额与恢复资格暂未确认；请刷新。' : '');
     } catch (cause) {
       if (revision !== pollRevision.current) return;
-      setMission(current => current ? {...current, effective_wait: null} : current);
+      setDetail(current => ({
+        ...current,
+        mission: current.mission ? { ...current.mission, effective_wait: null } : null,
+        complete: false,
+      }));
       setHistoryComplete(false); setConnectionFailed(true);
       setError(formatError(cause, '协作任务详情读取失败'));
     }
@@ -449,7 +464,10 @@ export function CollaborationTaskDetail({ missionId, openAssignmentRevision = 0,
 
 
   useEffect(() => {
-    cursorRef.current = 0; setMission(null); setEvents([]); setHistoryComplete(false); void poll(true);
+    cursorRef.current = 0;
+    setDetail({ mission: null, events: [], receivedAt: 0, complete: false });
+    setHistoryComplete(false);
+    void poll(true);
     const timer = window.setInterval(() => {
       if (document.visibilityState !== 'hidden') void poll();
     }, 5000);
@@ -462,6 +480,8 @@ export function CollaborationTaskDetail({ missionId, openAssignmentRevision = 0,
   if (!mission) return <section className="mission-detail"><button type="button" className="btn" onClick={onBack}>返回我的任务</button>{error ? <p className="error" role="alert">{error}</p> : <div className="collaboration-task-loading"><BusyIndicator size={18} />正在读取任务详情</div>}</section>;
   const stage = missionStage(mission);
   const progress = missionProgress(mission);
+  const scheduledDelivery = mission.mission_id === missionId &&
+    (mission.handoff?.source_client === 'scheduler' || mission.handoff?.source_client === 'scheduler-candidate');
   const runningTasks = missionRunningTasks(mission, relatedActivities);
   const flow = missionFlow(mission);
   const verificationExplanation = missionVerificationExplanation(mission, events, relatedActivities);
@@ -681,21 +701,16 @@ export function CollaborationTaskDetail({ missionId, openAssignmentRevision = 0,
   const actualConcurrency = fresh ? runningTasks.length + runningVerifications.length : null;
   const cardEvent = (id: string) => [...events].reverse().find(event => event.task_id===id && ['task_dispatched','task_completed','verification_started','verification_failed','task_candidate_integrated','mission_task_evidence_invalidated'].includes(event.event_type));
   const lastEvent = events.length ? events[events.length - 1] : null;
-  const instructionStatuses = new Map<string, string>();
-  for (const event of events.filter(item => item.event_type === 'mission_instruction_status_changed')) {
-    const payload = event.payload as { request_id?: string; status?: string };
-    if (payload.request_id && payload.status) instructionStatuses.set(payload.request_id, payload.status);
-  }
-  const pendingPlanChange = [...events].reverse().filter(event => event.event_type === 'mission_plan_change_proposed')
-    .map(event => {
-      const payload = event.payload as { proposal?: MissionPlanChangeProposal; status?: string };
-      return payload.proposal ? { proposal: payload.proposal, status: instructionStatuses.get(payload.proposal.instruction_request_id) || payload.status || 'proposed' } : null;
-    }).find(item => item && ['awaiting_authorization', 'awaiting_confirmation'].includes(item.status));
-  const pendingChangeIsCurrent = Boolean(pendingPlanChange && pendingPlanChange.proposal.expected_plan_revision === mission.plan_revision
-    && pendingPlanChange.proposal.expected_plan_sha256 === mission.plan_sha256);
+  const headerFresh = fresh && detail.complete && mission.mission_id === missionId;
+  const pendingPlanChange = headerFresh && !ENDED_STATUSES.has(mission.status)
+    && !nativeUnknown && !abandonedUnknown && !nativeTakeover && !missionManualTakeoverRequired(mission)
+    ? missionPendingPlanChange(mission, events) : undefined;
+  const headerResponsibility = !headerFresh ? '正在核实当前任务状态，请稍候或刷新。'
+    : pendingPlanChange ? `${detailStatusLabel} · ${pendingPlanChange.title}`
+    : missionResponsibility(mission, relatedActivities);
   return (
     <section className="mission-detail mission-workbench" data-mission-id={mission.mission_id} data-todo-id={todo?.id} data-snapshot-cursor={wait?.cursor} data-wait-reason={wait?.reason} data-wait-actor={missionActionActor(mission, relatedActivities)}>
-      <div className="mission-detail-head"><button type="button" className="btn" onClick={onBack}>返回我的任务</button><span className={'collaboration-task-status status-'+mission.status}>{fresh ? detailStatusLabel : '状态待核实'}</span>        <details className="mission-more-actions" ref={actionsRef} onClick={event => { if (event.target instanceof Element && event.target.closest('button')) event.currentTarget.open = false; }}><summary>任务操作</summary><div className="mission-actions-menu">
+      <div className="mission-detail-head"><button type="button" className="btn" onClick={onBack}>返回我的任务</button><span className={'collaboration-task-status status-'+mission.status}>{headerFresh ? detailStatusLabel : '状态待核实'}</span>        <details className="mission-more-actions" ref={actionsRef} onClick={event => { if (event.target instanceof Element && event.target.closest('button')) event.currentTarget.open = false; }}><summary>任务操作</summary><div className="mission-actions-menu">
           {pendingBudget || wait?.can_increase_budget ? <button className="btn" onClick={()=>setBudgetExtensionOpen(true)}>{pendingBudget ? '重试原增额申请' : '主动增加预算并续跑'}</button> : null}
           {mission.status==='waiting' && mission.handoff?.source_client==='scheduler-candidate' && mission.workspace.execution_mode==='native_tools' ? <>
             <button className="btn" disabled={controlling} onClick={()=>void reviewCandidateContinuation()}>审阅候选续跑授权</button>
@@ -706,16 +721,20 @@ export function CollaborationTaskDetail({ missionId, openAssignmentRevision = 0,
           {COLLAB_ACTIVE_STATUSES.has(mission.status) && !nativeUnknown && !nativeTakeover?<button className="btn" disabled={controlling} onClick={()=>void controlMission('cancel')}>取消任务</button>:null}
           <button className="btn" onClick={()=>{setBusy(true);void poll(true).finally(()=>setBusy(false));}}>{busy?'刷新中':'刷新任务'}</button>
         </div></details></div>
-      <header className="mission-detail-hero"><div className="mission-detail-hero-copy"><h2>{mission.title}</h2><p>{fresh ? missionResponsibility(mission, relatedActivities) : '状态连接中断或快照过期，正在核实当前执行；请稍候或刷新。'}</p></div>
-        <div className="mission-detail-progress"><strong>{progress.total || cardTasks.length ? `${progress.done}/${progress.total || cardTasks.length}` : '待规划'}</strong><span>{progress.total || cardTasks.length ? '已完成' : '待规划'} · {actualConcurrency === null ? '当前执行待核实' : `当前执行 ${actualConcurrency} 项`} · {lastEvent ? `最近：${eventLabel(lastEvent)} ${formatRelativeStamp(lastEvent.occurred_at, now)}` : '尚无活动记录'}</span></div>
+      <header className="mission-detail-hero"><div className="mission-detail-hero-copy"><h2>{mission.title}</h2><p className="mission-detail-responsibility">{headerResponsibility}</p></div>
+        <div className="mission-detail-progress"><strong>{progress.total || cardTasks.length ? `${progress.done}/${progress.total || cardTasks.length}` : '待规划'}</strong><span>{progress.total || cardTasks.length ? '已完成' : '待规划'} · {!headerFresh || actualConcurrency === null ? '当前执行待核实' : `当前执行 ${actualConcurrency} 项`} · {lastEvent ? `最近：${eventLabel(lastEvent)} ${formatRelativeStamp(lastEvent.occurred_at, now)}` : '尚无活动记录'}</span></div>
       </header>
       {error ? <p className="error" role="alert">{error}</p> : null}
       {!fresh ? <p className="mission-connection-status" role="status">{connectionFailed ? '连接中断' : '快照已过期'} · 保留上次记录，当前运行情况待核实。</p> : null}
       {notice ? <p role="status">{notice}</p> : null}
       {(nativeUnknown || abandonedUnknown || nativeTakeover || pendingPlanChange || todo || mission.status === 'waiting' || mission.status === 'failed' || missionStalled(mission) || verificationExplanation) ? <div className="mission-current-action" role="status" aria-live="polite" aria-atomic="true">
-        <div><strong>{abandonedUnknown ? '已放弃后续编排' : nativeTakeover ? '已登记人工接管' : pendingPlanChange ? '计划变更待你确认' : <>{missionNextAction(mission, events, relatedActivities)}</>}</strong><p>{pendingPlanChange ? `${pendingPlanChange.proposal.summary}${pendingChangeIsCurrent ? '。请查看影响和新增授权范围。' : '。计划已变化，此提案需按最新状态重新分析。'}` : ''}</p>{nativeTakeover ? <><p>后续编排已暂停，等待人工核对。</p><p>回执仍未知；原生停止与业务完成未证实，工作区占用保留。</p></> : abandonedUnknown ? <p>执行回执仍未知；原生停止与业务完成未证实，工作区占用保留。</p> : verificationExplanation ? <p>{verificationExplanation}</p> : ['waiting','failed'].includes(mission.status) || missionStalled(mission) ? <p>{wait?.budget_reason || (runtimeBlocked ? '命令环境需要处理；授权范围由你选择。' : '以当前快照为准，活动记录仅供追溯。')}</p> : null}</div>
+        <div><strong>{abandonedUnknown ? '已放弃后续编排' : nativeTakeover ? '已登记人工接管' : pendingPlanChange ? pendingPlanChange.title : missionNextAction(mission, events, relatedActivities)}</strong>
+          {pendingPlanChange ? <p>{pendingPlanChange.summary}{pendingPlanChange.description}</p> : null}{nativeTakeover ? <><p>后续编排已暂停，等待人工核对。</p><p>回执仍未知；原生停止与业务完成未证实，工作区占用保留。</p></> : abandonedUnknown ? <p>执行回执仍未知；原生停止与业务完成未证实，工作区占用保留。</p> : verificationExplanation ? <p>{verificationExplanation}</p> : ['waiting','failed'].includes(mission.status) || missionStalled(mission) ? <p>{wait?.budget_reason || (runtimeBlocked ? '命令环境需要处理；授权范围由你选择。' : '以当前快照为准，活动记录仅供追溯。')}</p> : null}</div>
         {nativeUnknown || abandonedUnknown || nativeTakeover ? <button type="button" className="btn btn-primary" onClick={()=>setNativeAttemptOpen(true)}>{abandonedUnknown ? '查看放弃收据' : nativeTakeover ? '查看接管收据' : '审阅未知执行'}</button>
-        : pendingPlanChange ? <button className="btn btn-primary" onClick={()=>{setFocusChange({id:pendingPlanChange.proposal.request_id,revision:Date.now()});setContextPanel('coordination');}}>{pendingChangeIsCurrent ? '查看并确认变更' : '查看变更冲突'}</button>
+        : pendingPlanChange ? <button type="button" className="btn btn-primary" onClick={() => {
+          setFocusChange({ id: pendingPlanChange.id, revision: Date.now() });
+          setContextPanel('coordination');
+        }}>{pendingPlanChange.action}</button>
         : mission.status==='awaiting_assignment' ? <button className="btn btn-primary" onClick={()=>setAssignmentOpen(true)}>选择协作专家</button>
         : ['draft','planned'].includes(mission.status) ? <button className="btn btn-primary" disabled={planning} onClick={()=>void generatePlan()}>{planning?'生成中':'生成执行计划'}</button>
         : mission.status==='awaiting_confirmation' ? <button className="btn btn-primary" onClick={()=>setTab('plan')}>审查计划与访问范围</button>
@@ -753,15 +772,17 @@ export function CollaborationTaskDetail({ missionId, openAssignmentRevision = 0,
         {completedCards.length ? <details className="mission-completed-work"><summary>已完成的工作 · {completedCards.length} 项</summary><div className="mission-work-grid">{completedCards.map(task=><MissionWorkCard key={task.spec.id} activities={relatedActivities} fresh={fresh} event={cardEvent(task.spec.id)} mission={mission} task={task as MissionView['tasks'][number]} onSelect={()=>openTask(task.spec.id)}/>)}</div></details> : null}
       </div>:null}
       {viewTab==='delivery'?<div className="mission-delivery-view" role="tabpanel" aria-label="交付">
-        {mission.mission_id === missionId && (mission.handoff?.source_client === 'scheduler' || mission.handoff?.source_client === 'scheduler-candidate') ? (
+        {scheduledDelivery && mission.handoff ? (
           <MissionScheduledDeliveryEvidence
             key={JSON.stringify([missionId, mission.handoff.source_reference])}
             missionId={missionId}
             occurrenceId={mission.handoff.source_reference}
+            missionStatus={mission.status}
+            progress={progress}
           />
         ) : null}
         <MissionEvidence mission={mission} events={events}/>
-        <section className="mission-detail-panel"><h3>验收状态</h3><p>{verificationExplanation || (mission.status==='completed'?'当前交付已完成。':'当前交付尚未通过全部验收，可先查看已有证据。')}</p><p>{progress.done}/{progress.total || cardTasks.length} 项已通过 · {progress.awaitingVerification} 项待验收</p></section>
+        {!scheduledDelivery ? <section className="mission-detail-panel"><h3>验收状态</h3><p>{verificationExplanation || (mission.status==='completed'?'任务已通过验收。':'任务尚未通过全部验收，可先查看已有证据。')}</p><p>{progress.done}/{progress.total || cardTasks.length} 项已通过 · {progress.awaitingVerification} 项待验收</p></section> : null}
         {mission.status==='completed'?<details className="mission-workflow-save mission-optional-export"><summary>保存为可复用工作流</summary><p>保存后进入“我的能力”，移除本次路径、授权与私有记录。</p><CollaborationWorkflowExportPanel mission={mission}/></details>:null}
       </div>:null}
       </div>
@@ -990,6 +1011,34 @@ function MissionBudgetExtensionDialog({ mission, events, historyComplete, now, r
       <footer><small>{legacyOverrideCandidate ? '不会重做实现或增加返工次数。' : '续跑未完成任务并复核限额；响应丢失可按原参数重试。'}</small><button type="button" className="btn btn-primary" disabled={busy || budgetAction.disabled} onClick={() => void submit()}>{busy ? <BusyIndicator size={14} /> : <Plus size={14} />}{busy ? '更新中' : budgetAction.label}</button></footer>
     </section>
   </CollaborationDialog>;
+}
+
+function missionPendingPlanChange(mission: MissionView, events: MissionEvent[]) {
+  const instructionStatuses = new Map<string, { status: string; sequence: number }>();
+  for (const event of events) {
+    if (event.mission_id !== mission.mission_id || event.event_type !== 'mission_instruction_status_changed') continue;
+    const payload = event.payload as { request_id?: string; status?: string };
+    if (payload.request_id && payload.status) {
+      instructionStatuses.set(payload.request_id, { status: payload.status, sequence: event.sequence });
+    }
+  }
+  for (const event of [...events].reverse()) {
+    if (event.mission_id !== mission.mission_id || event.event_type !== 'mission_plan_change_proposed') continue;
+    const { proposal, status } = event.payload as { proposal?: MissionPlanChangeProposal; status?: string };
+    if (!proposal || proposal.mission_id !== mission.mission_id) continue;
+    const latest = instructionStatuses.get(proposal.instruction_request_id);
+    const currentStatus = latest && latest.sequence > event.sequence ? latest.status : status;
+    if (currentStatus !== 'awaiting_authorization' && currentStatus !== 'awaiting_confirmation') continue;
+    const current = Boolean(mission.plan_sha256) && proposal.expected_plan_revision === mission.plan_revision
+      && proposal.expected_plan_sha256 === mission.plan_sha256;
+    return {
+      id: proposal.request_id,
+      title: current ? '计划变更待你确认' : '计划变更待核对',
+      summary: proposal.summary.trim().replace(/[。！？；.!?;]+$/, ''),
+      description: current ? '。请查看影响和新增授权范围。' : '。计划已变化，此提案需按最新状态重新分析。',
+      action: current ? '查看并确认变更' : '查看变更冲突',
+    };
+  }
 }
 
 function mergeEvents(current: MissionEvent[], next: MissionEvent[]) {
