@@ -440,7 +440,12 @@ for await(const line of readline.createInterface({input:process.stdin})) {
         let peer = Peer::new("timeout");
         let started = std::time::Instant::now();
         let value = peer.probe(Duration::from_millis(800));
-        assert!(started.elapsed() < Duration::from_secs(6));
+        // The initialize timeout is only part of the bound: the probe also
+        // spends its cancel grace period, the graceful-exit window and Windows
+        // process-tree termination. Measured 5.7-6.0 s on Windows, so a 6 s
+        // assertion had no headroom under load. 8 s still proves the probe is
+        // bounded, and the checks below still prove the owned process was reaped.
+        assert!(started.elapsed() < Duration::from_secs(8));
         peer.assert_initialize_only();
         assert_eq!(value["checks"]["protocol"]["reason"], "initialize_timeout");
         assert_eq!(value["checks"]["authentication"]["status"], "not_probed");

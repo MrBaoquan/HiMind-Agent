@@ -876,10 +876,14 @@ mod tests {
             .unwrap();
         let check = crate::runtime::process::hidden_command("git")
             .current_dir(root)
-            .args(["diff", "--check"])
+            .args(["-c", "core.longpaths=true", "diff", "--check"])
             .output()
             .unwrap();
-        assert!(check.status.success());
+        assert!(
+            check.status.success(),
+            "{}",
+            String::from_utf8_lossy(&check.stderr)
+        );
         let verified = store.append_event(id,"host_verification_checked","fix","fixture independent verification",json!({
             "passed":true,"plan_sha256":planned.plan_sha256,"implementation_run_id":"fixture-implementation",
             "verification_run_id":"fixture-review",
@@ -2244,10 +2248,14 @@ fn main() {
         let changed_bytes = fs::read(&candidate_file).unwrap();
         let check = crate::runtime::process::hidden_command("git")
             .current_dir(&added.workspace.root)
-            .args(["diff", "--check"])
+            .args(["-c", "core.longpaths=true", "diff", "--check"])
             .output()
             .unwrap();
-        assert!(check.status.success());
+        assert!(
+            check.status.success(),
+            "{}",
+            String::from_utf8_lossy(&check.stderr)
+        );
         let functional = crate::runtime::process::hidden_command("node")
             .current_dir(&added.workspace.root)
             .args(["--check", "native-created.mjs"])

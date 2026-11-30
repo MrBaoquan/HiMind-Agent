@@ -823,15 +823,44 @@ mod tests {
     const PERSONAL_INSTALLATION: &str = "test-installation";
     const PERSONAL_PRINCIPAL: &str = "test-owner";
 
-    struct PersonalFixture(PathBuf);
+    struct PersonalFixture {
+        root: PathBuf,
+        previous: Vec<(&'static str, Option<std::ffi::OsString>)>,
+        _env_lock: MutexGuard<'static, ()>,
+    }
 
     impl PersonalFixture {
         fn new() -> Self {
-            let fixture = Self(std::env::temp_dir().join(format!(
+            let env_lock = crate::store::paths::test_env_lock();
+            let root = std::env::temp_dir().join(format!(
                 "himind-dsh-personal-runtime-{:032x}",
                 rand::random::<u128>()
-            )));
-            std::fs::create_dir(&fixture.0).unwrap();
+            ));
+            std::fs::create_dir(&root).unwrap();
+            let mut fixture = Self {
+                root,
+                previous: Vec::new(),
+                _env_lock: env_lock,
+            };
+            for (name, path) in [
+                ("LOCALAPPDATA", fixture.root.join("local")),
+                ("ProgramFiles", fixture.root.join("programs")),
+            ] {
+                fixture.previous.push((name, std::env::var_os(name)));
+                std::env::set_var(name, path);
+            }
+            // Exercise the real discovery and pin checks without requiring or
+            // launching a desktop client for local ownership/control tests.
+            let installation = fixture.root.join("local/Programs/DeepSeek Harness");
+            for relative in [
+                "DeepSeek Harness.exe",
+                "resources/app.asar",
+                "resources/runtime/cli/bin/dsh.cmd",
+            ] {
+                let path = installation.join(relative);
+                std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+                std::fs::write(path, b"installation fixture; never executed").unwrap();
+            }
             let ledger = fixture.ledger();
             let request = "personal-runtime-fixture";
             let mut create_binding =
@@ -870,7 +899,7 @@ mod tests {
         }
 
         fn ledger(&self) -> LocalRunLedger {
-            LocalRunLedger::new(self.0.join("local-runs.sqlite3"))
+            LocalRunLedger::new(self.root.join("local-runs.sqlite3"))
         }
 
         fn runtime(&self, installation: &str, principal: &str) -> PersonalChatRuntime {
@@ -880,7 +909,14 @@ mod tests {
 
     impl Drop for PersonalFixture {
         fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
+            for (name, value) in &self.previous {
+                if let Some(value) = value {
+                    std::env::set_var(name, value);
+                } else {
+                    std::env::remove_var(name);
+                }
+            }
+            let _ = std::fs::remove_dir_all(&self.root);
         }
     }
 
