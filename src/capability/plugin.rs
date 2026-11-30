@@ -4327,6 +4327,12 @@ const MEDIA_INTEGRATION_CAPABILITIES: &[&str] = &[
 // Fixed-version asset access is performed by the consuming plugin backend.
 // Keep these broker-only: views submit selections through their own backend.
 const MEDIA_ASSET_BROKER_CAPABILITIES: &[&str] = &[
+    "media-library.remote.preview",
+    "media-library.remote.preview.cancel",
+    "media-library.remote.resolve",
+    "media-library.discovery.search",
+    "media-library.acquisition.start",
+    "media-library.acquisition.status",
     "media-library.asset.get",
     "media-library.asset.verify",
     "media-library.asset.resolve",
@@ -4626,7 +4632,14 @@ mod view_external_capability_tests {
             assert!(validate_broker_capability_pattern(capability).is_ok());
             assert!(validate_external_capability_pattern(capability).is_err());
         }
-        for denied in ["media-library.asset.*", "media-library.asset.delete"] {
+        for denied in [
+            "media-library.asset.*",
+            "media-library.asset.delete",
+            "media-library.remote.*",
+            "media-library.discovery.*",
+            "media-library.acquisition.*",
+            "media-library.acquisition.delete",
+        ] {
             assert!(validate_broker_capability_pattern(denied).is_err());
         }
     }
