@@ -4456,7 +4456,10 @@ fn read_success_body(response: impl Read) -> Result<Vec<u8>, BodyFailure> {
     }
     // A clean EOF is not proof of a complete JSON response.
     let value = serde_json::from_slice::<Value>(&raw).map_err(|_| BodyFailure::Truncated)?;
-    if value.get("error").is_some() {
+    // OpenAI Responses payloads legitimately carry a top-level `"error": null`
+    // on success (DeepSeek and several relays do). Only a non-null error object
+    // means the buffered body is unusable.
+    if value.get("error").is_some_and(|error| !error.is_null()) {
         return Err(BodyFailure::Truncated);
     }
     request_runtime::trace_buffered_complete();
@@ -4905,6 +4908,23 @@ fn write_json_error(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // OpenAI Responses payloads may carry `"error": null` on success. Treating
+    // the presence of the key as a failure rejected DeepSeek and relay replies.
+    #[test]
+    fn buffered_success_body_accepts_null_error_field() {
+        let success =
+            br#"{"id":"resp_1","object":"response","status":"completed","error":null,"output":[]}"#;
+        let raw = read_success_body(std::io::Cursor::new(success.to_vec()))
+            .expect("a null error field is a successful response");
+        assert_eq!(raw, success);
+
+        let failed = br#"{"id":"resp_2","error":{"type":"server_error","message":"boom"}}"#;
+        assert_eq!(
+            read_success_body(std::io::Cursor::new(failed.to_vec())).unwrap_err(),
+            BodyFailure::Truncated
+        );
+    }
 
     /// 相邻同角色消息（尤其连续两条 user）会让要求角色交替的上游直接 400。
     fn has_adjacent_same_role(value: &Value) -> bool {
