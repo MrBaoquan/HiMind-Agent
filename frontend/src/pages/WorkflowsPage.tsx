@@ -898,27 +898,32 @@ export function WorkflowsPage({ snapshot, runtimeProfiles = [], mode, onOpenRun,
     () => runs.find(item => item.run.run_id === selectedRunId)?.run.status || '',
     [runs, selectedRunId],
   );
+  const detailStatus = runDetail?.run.status;
 
   useEffect(() => {
     const running = (status: string | undefined) => Boolean(status && ['queued', 'running', 'waiting'].includes(status));
-    const detailActive = running(runDetail?.run.status);
+    const detailActive = running(detailStatus);
     const listActive = running(selectedRunStatus);
-    const retryingInitialLoad = !runDetail && !runLoading && runDetailRetry < 3;
+    const retryingInitialLoad = !detailStatus && !runLoading && runDetailRetry < 3;
     if (runLoading || !selectedRunId || (!detailActive && !listActive && !retryingInitialLoad)) return;
     const selection = runSelectionVersion.current;
     let disposed = false;
+    let refreshing = false;
     const refreshDetail = async () => {
-      if (disposed || selection !== runSelectionVersion.current || document.visibilityState === 'hidden') return;
+      if (disposed || refreshing || selection !== runSelectionVersion.current || document.visibilityState === 'hidden') return;
+      refreshing = true;
       // 详情拿不到时保留上一份快照：列表级轮询仍是权威，闪屏比重试更糟。
       const ok = await reloadRunDetail(selectedRunId);
-      if (!disposed && !ok && !runDetail) setRunDetailRetry(current => current + 1);
+      refreshing = false;
+      if (!disposed && !ok && !detailStatus) setRunDetailRetry(current => current + 1);
     };
+    if (detailActive && selectedRunStatus && !listActive) void refreshDetail();
     const timer = window.setInterval(() => void refreshDetail(), 5000);
     return () => {
       disposed = true;
       window.clearInterval(timer);
     };
-  }, [onLoadRun, runDetail, runDetailRetry, runLoading, selectedRunStatus, selectedRunId]);
+  }, [onLoadRun, detailStatus, runDetailRetry, runLoading, selectedRunStatus, selectedRunId]);
 
   // 只要界面上有活动运行就按秒推进「现在」：列表里的相对更新时间和详情里的
   // 计时都会跟着动，用户看到的是活的进度而不是一张静止的快照。

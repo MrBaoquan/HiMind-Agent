@@ -31,9 +31,11 @@ const noop = async()=>{};
 const scenario = new URLSearchParams(location.search).get('scenario');
 function Fixture() {
  const [target,setTarget] = useState(scenario==='explicit'?'requested-run-absent-from-list':'');
+ const [listedStatus,setListedStatus] = useState(scenario==='poll'?'waiting':scenario==='terminal'?'running':'succeeded');
  window.fixture.target = setTarget;
+ window.fixture.setListedStatus = setListedStatus;
  const ids = scenario==='empty'?[]:['run-a','run-b'];
- return <WorkflowsPage mode='runs' initialRunId={target} snapshot={{workflows:[],runs:ids.map(id=>({run:makeRun(id,scenario==='poll'?'waiting':'succeeded'),workflow_id:'test-workflow',workflow_name:id==='run-a'?'列表 A':'列表 B',waiting_kind:'external_wait',business_stage:'',current_step_title:'',project_root:'',workspace_root:'',app_id:'',projection_count:0,projection_status:''}))}} loading={false} error='' onRefresh={()=>{}} onLoadRun={onLoadRun} onVerify={onVerify} onRevealArtifact={noop} onApprove={noop} onReject={noop} onResume={noop} onCancel={onCancel} onStart={noop} onPreflight={noop} onSaveCredentialFile={noop} onSaveCredentialSecret={noop} onInstallLocal={noop} onSetEnabled={noop} onRemove={noop} onRemoveDevelopment={noop} onPickDirectory={noop} onOpenExtensions={()=>{}} onScheduleWorkflow={()=>{}} onLoadPresets={async()=>({presets:[]})} onSavePreset={noop} onDeletePreset={noop}/>;
+ return <WorkflowsPage mode='runs' initialRunId={target} snapshot={{workflows:[],runs:ids.map(id=>({run:makeRun(id,listedStatus),workflow_id:'test-workflow',workflow_name:id==='run-a'?'列表 A':'列表 B',waiting_kind:'external_wait',business_stage:'',current_step_title:'',project_root:'',workspace_root:'',app_id:'',projection_count:0,projection_status:''}))}} loading={false} error='' onRefresh={()=>{}} onLoadRun={onLoadRun} onVerify={onVerify} onRevealArtifact={noop} onApprove={noop} onReject={noop} onResume={noop} onCancel={onCancel} onStart={noop} onPreflight={noop} onSaveCredentialFile={noop} onSaveCredentialSecret={noop} onInstallLocal={noop} onSetEnabled={noop} onRemove={noop} onRemoveDevelopment={noop} onPickDirectory={noop} onOpenExtensions={()=>{}} onScheduleWorkflow={()=>{}} onLoadPresets={async()=>({presets:[]})} onSavePreset={noop} onDeletePreset={noop}/>;
 }
 createRoot(document.getElementById('root')).render(<Fixture/>);
 `;
@@ -90,6 +92,14 @@ try {
  await record('late-poll-same-run',(await shown())==='run-a'&&await page.getByRole('button',{name:'验证结果',exact:true}).isVisible());
  await open('poll');await settle(0,undefined,'waiting');await page.waitForFunction(()=>window.fixture.calls.length===2,{},{timeout:7000});await page.evaluate(()=>window.fixture.reject(1));await flush();
  await record('current-poll-failure-keeps-snapshot',(await shown())==='run-a'&&await page.locator('.workflow-inline-error,.blocker').count()===0);
+ await open('terminal');await settle(0,undefined,'running');
+ assert.equal(await page.getByRole('button',{name:'取消运行',exact:true}).isVisible(),true);
+ await page.evaluate(()=>window.fixture.setListedStatus('succeeded'));
+ const refreshed = await page.waitForFunction(()=>window.fixture.calls.length===2,{},{timeout:2000}).then(()=>true,()=>false);
+ if(refreshed) await settle(1,undefined,'succeeded');
+ await record('terminal-list-refreshes-same-detail',refreshed&&(await shown())==='run-a'&&
+  await page.locator('.workflow-run-hero').getByText('已完成',{exact:true}).isVisible()&&
+  await page.getByRole('button',{name:'取消运行',exact:true}).count()===0);
  await startA();await select('run-b');await page.evaluate(()=>window.fixture.reject(1));await flush();
  await record('current-open-error-is-visible',await page.getByText('运行详情读取失败',{exact:true}).first().isVisible()&&await page.locator('.workflow-run-head').count()===0);
 
