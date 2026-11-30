@@ -225,8 +225,8 @@ function AgentApp() {
   // 一次只允许一个连接类操作：切换/登记/移除都会动到同一份本机身份文件。
   const [workbenchBusyId, setWorkbenchBusyId] = useState('');
   // 首屏可能直接落在 HiMind AI 上，激活标记必须跟着初始页走，否则内容区是空的。
-  const [builtinAiActivated, setBuiltinAiActivated] = useState(page === 'builtin-ai');
   const [builtinAiWorkspaceRequest, setBuiltinAiWorkspaceRequest] = useState<{ target: BuiltinAiWorkspaceTarget; revision: number }>({ target: null, revision: 0 });
+  const [workspaceProjectId, setWorkspaceProjectId] = useState('');
   const [mcpTestResult, setMcpTestResult] = useState<McpConnectionTestResult | null>(null);
   const [mcpTargets, setMcpTargets] = useState<McpTargetDescriptor[]>([]);
   // MCP 工具同一份世界要在市场（获得）、我的能力（拥有）和会话对话框里出现，
@@ -819,10 +819,6 @@ function AgentApp() {
         setWorkflowLoading(false);
       }
     }, { force });
-  }
-
-  async function loadWorkflowRun(runId: string): Promise<WorkflowRunSnapshot> {
-    return withTimeout(agentApi.workflowRun(runId), '工作流运行详情');
   }
 
   // One extension distribution unit can carry plugins, skills and workflows at
@@ -1548,7 +1544,6 @@ function AgentApp() {
         };
       });
     }
-    setBuiltinAiActivated(true);
     setPage('builtin-ai');
   }
 
@@ -1589,7 +1584,6 @@ function AgentApp() {
         revision: current.revision + 1,
       };
     });
-    setBuiltinAiActivated(true);
     setPage('builtin-ai');
   }
 
@@ -2112,8 +2106,9 @@ function AgentApp() {
       active={page === 'builtin-ai'}
       workspaceTarget={builtinAiWorkspaceRequest.target}
       workspaceRequestRevision={builtinAiWorkspaceRequest.revision}
-      onOpenHelp={() => navigate('help')}
       onOpenWorkflowRun={runId => navigate({ page: 'workflows', runId })}
+      onManageProject={id => { setWorkspaceProjectId(id); navigate('workspaces'); }}
+      onProjectChange={setWorkspaceProjectId}
     />;
 
   const workflowUserTodos = (workflowCenter?.runs || []).filter(workflowNeedsUser);
@@ -2152,11 +2147,6 @@ function AgentApp() {
     }
     if (typeof target !== 'string' && target.kind) setInstalledKind(target.kind);
     if (nextPage === 'help') setHelpSource(typeof target === 'string' ? '' : target.helpSource || '');
-    // 从侧栏/「查看」菜单进入 AI 对话时必须同时点亮激活标记：页面内容由
-    // builtinAiActivated 门控，只有 openBuiltinAi() 系列入口会设置它。
-    // 漏掉这一步，当应用上次停在别的页面（标记初值为 false）时，从菜单进来
-    // 会渲染成整片空白——连页面自带的工具栏都没有，只有外层导航还在。
-    if (nextPage === 'builtin-ai') setBuiltinAiActivated(true);
     if (!isSettingsWindow && nextPage === 'ai') {
       setAiConnectionsTab('mcp');
       openSettingsWindow('ai');
@@ -2186,7 +2176,6 @@ function AgentApp() {
     if (page === 'help') return <HelpCenterPage source={helpSource} onClearSource={() => setHelpSource('')}
       onOpenConversation={(projectId, name, path) => {
         setBuiltinAiWorkspaceRequest(current => ({ target: { kind: 'project', projectId, name, path }, revision: current.revision + 1 }));
-        setBuiltinAiActivated(true);
         setPage('builtin-ai');
       }} />;
     if (page === 'dashboard') return <DashboardPage
@@ -2525,7 +2514,11 @@ function AgentApp() {
     />;
     // 「我的能力」：自己装的 + 组织配发的。类型是页内页签，页面标题归容器，
     // 所以三个类型视图都按"只出内容与动作区"的方式嵌进来。
-    if (page === 'workspaces') return <WorkspaceRegistryPage onOpenWorkflowRun={runId => navigate({ page: 'workflows', runId })} />;
+    if (page === 'workspaces') return <WorkspaceRegistryPage initialProjectId={workspaceProjectId} onProjectChange={setWorkspaceProjectId} onOpenConversation={(project, path) => {
+      setWorkspaceProjectId(project.id);
+      setBuiltinAiWorkspaceRequest(current => ({ target: { kind: 'project', projectId: project.id, name: project.name, path: path || '' }, revision: current.revision + 1 }));
+      setPage('builtin-ai');
+    }} />;
     if (page === 'installed') return <InstalledPage
       kind={installedKind}
       dashboardEnabled={dashboardEnabled()}
@@ -2905,7 +2898,7 @@ function AgentApp() {
     >
       <NotificationCenter messages={messages} onClose={dismissNotification} />
       <div className={`builtin-ai-page-host ${page === 'builtin-ai' ? 'active' : 'inactive'}`} aria-hidden={page !== 'builtin-ai'}>
-        {builtinAiActivated || page === 'builtin-ai' ? builtinAiContent : null}
+        {builtinAiContent}
       </div>
       {page !== 'builtin-ai' ? <Suspense fallback={<PageLoadingState />}>{content}</Suspense> : null}
     </Shell>
@@ -2929,6 +2922,10 @@ function SettingsLoadState({ loading, error, onRetry }: { loading: boolean; erro
 
 function PageLoadingState() {
   return <div className="page-loading"><BusyIndicator size={15} />正在打开页面</div>;
+}
+
+function loadWorkflowRun(runId: string): Promise<WorkflowRunSnapshot> {
+  return withTimeout(agentApi.workflowRun(runId), '工作流运行详情');
 }
 
 function withTimeout<T>(promise: Promise<T>, label: string, timeoutMs = 12000): Promise<T> {

@@ -289,8 +289,10 @@ export const ManagedConversationTimeline = memo(function ManagedConversationTime
       const stage = onStageMessage ? (mode: 'edit' | 'quote') => onStageMessage(row, mode) : undefined;
       if (kind === 'message.user') return <article key={sequence} data-sequence={sequence} className="user">
         <strong className="managed-message-author">你</strong>
-        <p className="managed-message-text">{payload.content}</p>
-        {payload.image_count ? <small className="managed-message-attachment">包含 {payload.image_count} 张图片</small> : null}
+        <div className="managed-user-bubble">
+          <p className="managed-message-text">{payload.content}</p>
+          {payload.image_count ? <small className="managed-message-attachment">包含 {payload.image_count} 张图片</small> : null}
+        </div>
         {payload.content ? <MessageActions content={payload.content} user onStage={stage} /> : null}
       </article>;
       if (kind === 'message.assistant') return <article key={sequence} data-sequence={sequence} className="assistant">

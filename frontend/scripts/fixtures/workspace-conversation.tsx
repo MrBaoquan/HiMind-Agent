@@ -33,7 +33,10 @@ function append(session: string, type: string, turn: string, content = '', paylo
 agentApi.startBuiltinAiSession = async () => { sessionStorage.setItem('fixture-retired-start-called', 'true'); throw new Error('Retired transport must never start'); };
 agentApi.openExternalUrl = async url => { sessionStorage.setItem('fixture-opened-external-url', url); };
 agentApi.listWorkspaceCandidates = async () => ({ candidates: [] });
-agentApi.listWorkspaceSessionHistory = async () => ({ sessions: [], total: 0, sources: [] });
+agentApi.listWorkspaceSessionHistory = async () => {
+  sessionStorage.setItem('fixture-external-history-read', 'true');
+  return { sessions: [], total: 0, sources: [] };
+};
 agentApi.acpRuntimeProfiles = async () => {
   const count = Number(sessionStorage.getItem('fixture-acp-profile-reads') || '0') + 1;
   sessionStorage.setItem('fixture-acp-profile-reads', String(count));
@@ -85,21 +88,48 @@ if (isV03 && !new URLSearchParams(location.search).has('v03-fresh') && !localSto
     version: 1, selectedSessionId: threads[0].id, drafts: {}, reading: {},
   }));
 }
+const fixtureRegistry = { projects: new URLSearchParams(location.search).has('empty-registry') ? [] : [{ id: 'fixture-project', name: fixtureProjectName, aliases: [] } as never], tree: [], workspaces: new URLSearchParams(location.search).has('empty-registry') ? [] : [...fixturePaths], updated_at: '1', revision: 'fixture-revision' };
+if (new URLSearchParams(location.search).has('multiple-projects')) {
+  fixtureRegistry.projects.push({ id: 'other-project', name: '另一个项目', aliases: [] } as never);
+  fixtureRegistry.workspaces.push({ ...fixturePaths[0], id: 'other-path', project_id: 'other-project', path: 'C:/other/project' });
+}
+agentApi.pickWorkspaceDirectory = async () => ({ path: new URLSearchParams(location.search).has('registered-folder') ? fixturePaths[0].path + '/已有子目录' : 'C:/新目录/我的项目' });
+agentApi.upsertWorkspaceProject = async input => {
+  sessionStorage.setItem('fixture-register-input', JSON.stringify(input));
+  if (new URLSearchParams(location.search).has('registration-conflict')) throw new Error('PATH_CONFLICT: 目录已关联');
+  const project = { id: 'new-project', name: input.name, aliases: [] };
+  fixtureRegistry.projects.push(project as never);
+  fixtureRegistry.workspaces.push({ ...fixturePaths[0], id: 'new-path', project_id: project.id, path: String(input.initial_path) });
+  return project as never;
+};
+agentApi.bindWorkspacePath = async input => {
+  fixtureRegistry.workspaces.push({ ...fixturePaths[0], id: 'new-path', project_id: String(input.project_ref), path: String(input.path) });
+  return {} as never;
+};
 agentApi.workspaceRegistry = async () => {
   if (new URLSearchParams(location.search).has('registry-error') && !sessionStorage.getItem('fixture-registry-retried')) {
     sessionStorage.setItem('fixture-registry-retried', '1');
     throw new Error('Fixture registry unavailable');
   }
-  return { projects: [{ id: 'fixture-project', name: fixtureProjectName, aliases: [] } as never], tree: [], workspaces: fixturePaths, updated_at: '1' };
+  return { ...fixtureRegistry, tree: fixtureRegistry.projects.map(project => ({ project, paths: fixtureRegistry.workspaces.filter(path => path.project_id === project.id), children: [] })) };
 };
 managedSessions.list = async input => {
+  if (new URLSearchParams(location.search).has('hold-catalog') && !sessionStorage.getItem('fixture-catalog-released')) {
+    await new Promise(resolve => window.addEventListener('fixture-release-catalog', resolve, { once: true }));
+    sessionStorage.setItem('fixture-catalog-released', 'true');
+  }
+  if (new URLSearchParams(location.search).has('catalog-error') && !sessionStorage.getItem('fixture-catalog-retried')) {
+    sessionStorage.setItem('fixture-catalog-retried', '1');
+    throw new Error('session access migration found unsupported custom schema objects');
+  }
   const summaries: ManagedCatalog['summaries'] = Object.fromEntries(backend.sessions.map(session => {
     const organization = backend.organization?.[session.session_id];
     return [session.session_id, { title: organization?.title || backend.events.find(event => event.session_id === session.session_id && event.event.event_type === 'message.user')?.event.payload.content || null, created_at: '1794981081', updated_at: '1794981081', custom_title: organization?.title || null, pinned: Boolean(organization?.pinned), archived: Boolean(organization?.archived), deleted: Boolean(organization?.deleted) }];
   }));
   const sessions = backend.sessions.filter(session => {
     const summary = summaries[session.session_id];
-    return summary.deleted === Boolean(input.deleted)
+    return (!input.project_id || session.project_id === input.project_id)
+      && summary.deleted === Boolean(input.deleted)
       && (input.archived === undefined || summary.archived === input.archived)
       && (summary.title || '新对话').toLowerCase().includes((input.query || '').toLowerCase());
   }).sort((a, b) => Number(summaries[b.session_id].pinned) - Number(summaries[a.session_id].pinned));
@@ -367,7 +397,7 @@ managedSessions.request = async (id, reconcile) => {
   if (params.has('retry-delayed')) await new Promise<void>(resolve => window.addEventListener('fixture-settle-retry', () => resolve(), { once: true }));
   if (!reconcile && params.has('turn-failure') && !params.has('request-unconfirmed') && backend.receipts[id]) {
     const receipt = backend.receipts[id];
-    return { request: { request_id: id, state: 'accepted', payload: params.has('request-mismatch') ? { ...receipt, session: { ...receipt.session, session_id: 'managed:other' } } : receipt } };
+    return { request: { request_id: id, operation: 'send', state: 'accepted', payload: params.has('request-mismatch') ? { ...receipt, session: { ...receipt.session, session_id: 'managed:other' } } : receipt } };
   }
   return (reconcile ? backend.receipts[id] : undefined)
     || { request: { request_id: id, state: rejected.has(id) ? 'rejected' : 'indeterminate', payload: {} } };
@@ -397,7 +427,9 @@ function UnifiedAiFixture() {
   </div>;
 }
 function ConversationShellFixture() {
-  const [page, setPage] = useState<PageKey>('builtin-ai');
+  const [page, setPage] = useState<PageKey>(new URLSearchParams(location.search).has('workspace-entry') ? 'workspaces' : 'builtin-ai');
+  const [target, setTarget] = useState({ kind: 'project' as const, projectId: 'fixture-project', name: fixtureProjectName, path: fixturePaths[0].path });
+  const [revision, setRevision] = useState(1);
   const navigate = (target: NavigationTarget) => setPage(typeof target === 'string' ? target : target.page);
   return <ConfirmProvider>
     <Shell currentPage={page} approvalCount={0} workflowApprovalCount={0} identity={null} dashboardEnabled={false} agentVersion="fixture"
@@ -406,20 +438,18 @@ function ConversationShellFixture() {
       onNavigate={navigate} onOpenBuiltinAi={() => navigate('builtin-ai')} onOpenDashboard={() => navigate('dashboard')}
       onOpenSettings={() => navigate('settings')} onOpenPluginView={() => {}} onCheckUpdate={() => {}} onOpenAgentDirectory={() => {}} onQuit={() => {}}>
       <div className={`builtin-ai-page-host ${page === 'builtin-ai' ? 'active' : 'inactive'}`} aria-hidden={page !== 'builtin-ai'}>
-        <BuiltinAiPage active={page === 'builtin-ai'} workspaceRequestRevision={1}
-          workspaceTarget={{ kind: 'project', projectId: 'fixture-project', name: fixtureProjectName, path: fixturePaths[0].path }} />
+        <BuiltinAiPage active={page === 'builtin-ai'} workspaceRequestRevision={revision} workspaceTarget={target} onManageProject={() => navigate('workspaces')} />
       </div>
-      {page === 'builtin-ai' ? null : <h1>普通页面</h1>}
+      {page === 'workspaces' && new URLSearchParams(location.search).has('workspace-entry') ? <WorkspaceRegistryPage initialProjectId={target.projectId} onOpenConversation={(project, path) => {
+        setTarget({ kind: 'project', projectId: project.id, name: project.name, path: path || '' });
+        setRevision(value => value + 1); navigate('builtin-ai');
+      }} /> : page === 'builtin-ai' ? null : <h1>普通页面</h1>}
     </Shell>
   </ConfirmProvider>;
 }
 const workspaceEntry = new URLSearchParams(location.search).has('workspace-entry');
-createRoot(document.getElementById('root')!).render(new URLSearchParams(location.search).has('shell-entry') ? <ConversationShellFixture /> : new URLSearchParams(location.search).has('unified-entry') ? <UnifiedAiFixture /> : workspaceEntry
-  ? <ConfirmProvider><div className="shell">
-      <div className="app-menu-bar" aria-hidden="true">桌面菜单</div>
-      <div className="shell-body"><aside className="sidebar" aria-hidden="true" /><main className="main"><div className="main-content"><WorkspaceRegistryPage /></div></main></div>
-    </div></ConfirmProvider>
-  : <main className="workspace-registry" style={{ height: 'calc(100vh - 32px)', minHeight: 0, display: 'flex', padding: '16px', overflow: 'hidden' }}>
+createRoot(document.getElementById('root')!).render(new URLSearchParams(location.search).has('shell-entry') || workspaceEntry ? <ConversationShellFixture /> : new URLSearchParams(location.search).has('unified-entry') ? <UnifiedAiFixture /> :
+<main className="workspace-registry" style={{ height: 'calc(100vh - 32px)', minHeight: 0, display: 'flex', padding: '16px', overflow: 'hidden' }}>
   {new URLSearchParams(location.search).has('ai-entry')
     ? <ProjectAiFixture />
     : <WorkspaceConversationPanel projectId="fixture-project" includeChildren={false} paths={fixturePaths} onRevealResult={new URLSearchParams(location.search).has('result-actions') ? revealResult : undefined} />}

@@ -1841,3 +1841,4 @@ fn workspace_root_arg(input: &Value) -> Result<String, Box<dyn std::error::Error
 mod tests;
 
 pub(crate) mod hierarchy;
+pub(crate) mod removal;

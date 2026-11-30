@@ -68,8 +68,8 @@ export function opencodeAccessScope(access: string | undefined) {
     : '尚未确认工具权限。';
 }
 
-export function ManagedConversationSettings({ id, session, capabilities, executor, onClose }: {
-  id: string; session: ManagedSession; capabilities?: ManagedStatus['runtime_capabilities']; executor?: ManagedExecutorRecord; onClose: () => void;
+export function ManagedConversationSettings({ id, headingId, session, capabilities, executor, onClose }: {
+  id: string; headingId: string; session: ManagedSession; capabilities?: ManagedStatus['runtime_capabilities']; executor?: ManagedExecutorRecord; onClose: () => void;
 }) {
   const [settings, setSettings] = useState<ManagedSettings | null>(null);
   const [loading, setLoading] = useState(true);
@@ -81,7 +81,6 @@ export function ManagedConversationSettings({ id, session, capabilities, executo
   const [modelNotice, setModelNotice] = useState('');
   const modelInputId = useId();
   const modelIssueId = useId();
-  const headingId = useId();
   const heading = useRef<HTMLHeadingElement>(null);
   const body = useRef<HTMLDivElement>(null);
   const modelForm = useRef<HTMLFormElement>(null);
@@ -179,7 +178,7 @@ export function ManagedConversationSettings({ id, session, capabilities, executo
   }
   return <section id={id} className="workspace-conversation-settings" aria-labelledby={headingId}>
     <header className="workspace-conversation-settings-toolbar">
-      <h3 id={headingId} ref={heading} tabIndex={-1}>会话设置</h3>
+      <h3 id={headingId} ref={heading} tabIndex={-1} data-initial-focus>会话设置</h3>
       <div className="workspace-conversation-settings-actions">
         {!retired ? <button type="button" className="btn btn-icon" aria-label="刷新设置" title="刷新设置"
           disabled={loading || savingModel} onClick={() => setRefresh(value => value + 1)}><RefreshCw size={15} aria-hidden="true" /></button> : null}

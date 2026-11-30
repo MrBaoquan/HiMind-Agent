@@ -32,7 +32,7 @@ async function failedFixture(query = '', viewport = { width: 1200, height: 850 }
   const input = page.getByRole('textbox', { name: '消息', exact: true });
   await input.waitFor();
   if (query.includes('retry-attachment')) {
-    await page.locator('.workspace-conversation-attachments summary').click();
+    await page.getByRole('button', { name: '添加附件', exact: true }).click();
     await page.getByRole('button', { name: '选择图片', exact: true }).click();
   }
   await input.fill(original);
@@ -237,13 +237,14 @@ try {
   const conversationActions = actions.locator('summary[aria-label="更多会话操作"]');
   await conversationActions.click();
   await actions.getByRole('button', { name: '删除对话', exact: true }).click();
-  await actions.getByRole('group', { name: '删除对话确认' }).getByRole('button', { name: '取消' }).click();
+  await actions.getByRole('dialog', { name: '删除对话确认' }).getByRole('button', { name: '取消' }).click();
   await actions.waitForFunction(() => document.activeElement?.getAttribute('aria-label') === '更多会话操作');
   await conversationActions.click();
   await actions.getByRole('button', { name: '删除对话', exact: true }).click();
   await actions.getByRole('button', { name: '确认删除', exact: true }).click();
   await actions.getByRole('heading', { name: '想在这个工作区做什么？' }).waitFor();
   await actions.getByRole('combobox', { name: '对话状态' }).selectOption('deleted');
+  await actions.locator('.workspace-conversations-list > button[aria-pressed]').first().click();
   await actions.getByText('此对话已删除。恢复后可继续。').waitFor();
   assert.equal(await draft.count(), 0);
   await actions.locator('article.user').last().waitFor();

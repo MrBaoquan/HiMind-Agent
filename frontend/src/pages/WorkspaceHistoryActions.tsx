@@ -38,7 +38,7 @@ export function WorkspaceHistoryActions({ projectId, session }: { projectId: str
     } finally { if (id === generation.current) setBusy(false); }
   };
   return <div className="workspace-history-actions">
-    <button type="button" className="btn" disabled={busy || !session.capabilities.can_resume} title={!session.capabilities.can_resume ? '未检测到可用客户端或会话标识不支持恢复' : '在原客户端中继续指定会话'} onClick={() => void run(false)}>继续会话</button>
+    <button type="button" className="btn" disabled={busy || !session.capabilities.can_resume} title={!session.capabilities.can_resume ? '未检测到可用客户端或会话标识不支持恢复' : '在原客户端中继续指定会话'} onClick={() => void run(false)}>在 {session.source === 'codex' ? 'Codex' : 'Claude Code'} 中继续</button>
     <button type="button" className="btn" disabled={busy} onClick={() => void run(true)}>复制恢复命令</button>
     {!session.capabilities.can_resume ? <span>原客户端暂不可用</span> : null}
     {notice ? <span role="status">{notice}</span> : null}

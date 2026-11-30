@@ -3,7 +3,7 @@ import { Activity, AppWindow, Blocks, BookOpen, Cable, CalendarDays, CheckCircle
 import { BusyIndicator } from './BusyIndicator';
 import { useModalFocus } from './useModalFocus';
 import type { NavigationTarget, PageKey } from '../types';
-import { pageLabel, visibleNavigationSections, type NavigationItem } from '../navigation';
+import { pageLabel, visibleNavigationSections, primaryNavigationItems, navigationSectionForPage, type NavigationItem } from '../navigation';
 import type { CurrentTaskStatus, DashboardIdentityStatus, PluginQuickAccessView } from '../services/agentApi';
 import { compareQuickViews, dedupeQuickAccessViews, pickUniqueQuickAccessLabels, quickAccessKey, quickAccessLabel } from '../data/quickAccess';
 import { shortRunId, taskElapsedSeconds, taskTypeLabel } from '../pages/taskView';
@@ -493,6 +493,14 @@ function AppMenuBar({ currentPage, inboxCount, agentVersion, updateBusy, dashboa
 export function Shell({ currentPage, approvalCount, workflowApprovalCount, identity, dashboardEnabled, agentVersion, updateBusy, currentTask, activeRunCount, activeRun, quickPluginViews, onNavigate, onOpenPluginView, onOpenSettings, onOpenDashboard, onOpenBuiltinAi, onCheckUpdate, onOpenAgentDirectory, onQuit, children }: ShellProps) {
   const conversationMode = currentPage === 'builtin-ai';
   const [conversationSidebarOpen, setConversationSidebarOpen] = useState(false);
+  const [wideNavigation, setWideNavigation] = useState(() => window.matchMedia('(min-width: 1024px)').matches);
+  useEffect(() => {
+    const media = window.matchMedia('(min-width: 1024px)');
+    const sync = () => setWideNavigation(media.matches);
+    sync();
+    media.addEventListener('change', sync);
+    return () => media.removeEventListener('change', sync);
+  }, []);
   const [sidebarCollapsed, setSidebarCollapsed] = useState(() => {
     try {
       return window.localStorage.getItem('himind.sidebar.collapsed') === '1';
@@ -510,6 +518,7 @@ export function Shell({ currentPage, approvalCount, workflowApprovalCount, ident
   const sidebarDrawerClose = useRef<HTMLButtonElement>(null);
   const sidebarNavRef = useRef<HTMLElement>(null);
   const contentRef = useRef<HTMLDivElement>(null);
+  const focusConversationEntry = useRef(false);
   const accountMenuRef = useRef<HTMLDivElement>(null);
   const quickAccessTriggerRef = useRef<HTMLButtonElement>(null);
   const favoriteQuickAccessSet = useMemo(() => new Set(favoriteQuickAccessKeys), [favoriteQuickAccessKeys]);
@@ -544,8 +553,13 @@ export function Shell({ currentPage, approvalCount, workflowApprovalCount, ident
   useLayoutEffect(() => {
     // Reset navigation scroll while keeping the AI conversation host mounted.
     if (contentRef.current) contentRef.current.scrollTop = 0;
+    if (conversationMode && focusConversationEntry.current) {
+      focusConversationEntry.current = false;
+      contentRef.current?.querySelector<HTMLElement>('[data-conversation-entry]')?.focus({ preventScroll: true });
+    }
   }, [currentPage]);
   const drawerOpen = conversationMode && conversationSidebarOpen;
+  const conversationRail = conversationMode && wideNavigation;
   const closeConversationSidebar = () => {
     setAccountMenuOpen(false);
     setConversationSidebarOpen(false);
@@ -663,19 +677,22 @@ export function Shell({ currentPage, approvalCount, workflowApprovalCount, ident
         else if (drawerOpen) closeConversationSidebar();
         else setConversationSidebarOpen(true);
       }} onNavigate={onNavigate} onOpenDashboard={onOpenDashboard} onOpenBuiltinAi={onOpenBuiltinAi} onCheckUpdate={onCheckUpdate} onOpenAgentDirectory={onOpenAgentDirectory} onQuit={onQuit} />
-      <div className="shell-body">
+      <div className={`shell-body${drawerOpen && conversationRail ? ' conversation-drawer-over-rail' : ''}`}>
         {drawerOpen ? <div className="conversation-nav-scrim" aria-hidden="true" onClick={closeConversationSidebar} /> : null}
-        <aside ref={sidebarDrawer} id="shell-sidebar" className={`sidebar${conversationMode ? ' conversation-nav-drawer' : sidebarCollapsed ? ' collapsed' : ''}`} hidden={conversationMode && !drawerOpen} role={conversationMode ? 'dialog' : undefined} aria-modal={drawerOpen || undefined} aria-label={conversationMode ? '主导航' : undefined}>
+        <aside ref={sidebarDrawer} id="shell-sidebar" className={`sidebar${drawerOpen ? ' conversation-nav-drawer' : conversationRail ? ' collapsed conversation-nav-rail' : sidebarCollapsed && !conversationMode ? ' collapsed' : ''}`} hidden={conversationMode && !drawerOpen && !conversationRail} role={drawerOpen ? 'dialog' : undefined} aria-modal={drawerOpen || undefined} aria-label={drawerOpen ? '主导航' : undefined}>
         {drawerOpen ? <header className="conversation-nav-head"><strong>HiMind Agent</strong><button ref={sidebarDrawerClose} type="button" className="btn btn-icon" aria-label="关闭主导航" onClick={closeConversationSidebar}><X size={17} aria-hidden="true" /></button></header> : null}
         <nav ref={sidebarNavRef} aria-label="主导航">
-          {visibleNavigationSections({ dashboardEnabled }).map(section => <div className="sidebar-nav-group" key={section.id}>
-            {section.label ? <span className="sidebar-section-label">{section.label}</span> : null}
-            {section.items.map(item => <button
+          <div className="sidebar-nav-group">
+            {primaryNavigationItems.map(item => <button
               type="button"
               key={item.key}
-              className={currentPage === item.key ? 'active' : ''}
-              onClick={() => { if (drawerOpen) closeConversationSidebar(); onNavigate(item.key); }}
-              aria-current={currentPage === item.key ? 'page' : undefined}
+              className={item.pages.includes(currentPage) ? 'active' : ''}
+              onClick={() => {
+                if (item.key === 'builtin-ai' && !conversationMode && !wideNavigation) focusConversationEntry.current = true;
+                if (drawerOpen) closeConversationSidebar();
+                onNavigate(item.key);
+              }}
+              aria-current={item.pages.includes(currentPage) ? 'page' : undefined}
               aria-label={item.label}
               title={item.label}
             >
@@ -684,7 +701,7 @@ export function Shell({ currentPage, approvalCount, workflowApprovalCount, ident
               {item.badgeKey === 'inbox' && approvalCount + workflowApprovalCount > 0 ? <span className="badge">{approvalCount + workflowApprovalCount}</span> : null}
               {item.key === 'workflows' && activeRunCount > 0 ? <span className="nav-live-badge" title={`${activeRunCount} 个任务运行中`}><span className="nav-live-dot" aria-hidden="true" />{activeRunCount}</span> : null}
             </button>)}
-          </div>)}
+          </div>
         </nav>
         <div className="sidebar-footer" ref={accountMenuRef}>
           <button
@@ -781,6 +798,9 @@ export function Shell({ currentPage, approvalCount, workflowApprovalCount, ident
             />
           ) : null}
           <div className="main-content" ref={contentRef}>
+            {(navigationSectionForPage(currentPage)?.items.length ?? 0) > 1 ? <nav className="section-navigation" aria-label={`${navigationSectionForPage(currentPage)?.label}导航`}>
+              {navigationSectionForPage(currentPage)?.items.filter(item => !item.visibleIf || item.visibleIf({ dashboardEnabled })).map(item => <button type="button" key={item.key} className={currentPage === item.key ? 'active' : ''} aria-current={currentPage === item.key ? 'page' : undefined} onClick={() => onNavigate(item.key)}>{item.label}{item.badgeKey === 'inbox' && approvalCount + workflowApprovalCount > 0 ? ` (${approvalCount + workflowApprovalCount})` : ''}</button>)}
+            </nav> : null}
             {currentPage === 'builtin-ai' ? null : dashboardEnabled && currentTask ? (
               <button type="button" className="current-task-strip" onClick={() => onNavigate('tasks')} title="查看我的任务">
                 <BusyIndicator size={15} />

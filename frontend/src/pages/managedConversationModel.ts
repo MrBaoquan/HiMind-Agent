@@ -75,6 +75,7 @@ export function pairManagedActivities(entries: ManagedEvent[]) {
 export function managedError(reason: unknown): { message: string; detail: string } {
   const detail = String(reason).replace(/^Error:\s*/, '');
   const hints: Array<[string, string]> = [
+    ['session access migration', '会话存储升级失败，请更新 Agent 后重新读取。已有对话和草稿保留。'],
     ['SESSION_STEER_UNAVAILABLE', '当前连接尚未提供轮次追加，请保留草稿。'],
     ['SESSION_STEER_REJECTED', '当前轮次未接受追加，草稿已保留。'],
     ['DEEPSEEK_HARNESS_REQUEST_BUSY', '执行器正在处理另一项请求，请稍后重试。'],

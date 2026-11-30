@@ -14,7 +14,7 @@ rmSync(resolve(evidence, 'result.json'), { force: true });
 const wireText = readFileSync(process.env.WORKSPACE_SOURCE_WIRE_FIXTURE || resolve(root, '../target/workspace-source-wire.json'), 'utf8');
 const rustFixture = JSON.parse(wireText);
 const wire = rustFixture.source_keys;
-assert.deepEqual(wire, ['dsh', 'acp', 'claude_code', 'codex', 'opencode']);
+assert.deepEqual(wire, ['dsh', 'acp', 'claude_code', 'codex', 'opencode', 'deepseek-harness']);
 assert.deepEqual(rustFixture.history.sources.map(s => s.source), wire);
 assert.deepEqual(rustFixture.history.sessions.map(s => s.source), wire);
 const require = createRequire(import.meta.url);
@@ -41,7 +41,7 @@ page.on('console', e => { if (e.type() === 'error') errors.push(e.text()); });
 async function open(scenario = 'normal', wrapper = 'shell') {
   await page.goto(`${origin}/__workspace-ui?scenario=${scenario}&wrapper=${wrapper}`);
   await page.locator('.workspace-registry-head').waitFor();
-  if (!['registry-error', 'empty', 'legacy-modal'].includes(scenario)) await page.getByRole('button', { name: '会话历史', exact: true }).click();
+  if (!['registry-error', 'empty', 'legacy-modal'].includes(scenario)) await page.getByRole('button', { name: '外部会话历史', exact: true }).click();
   if (!['registry-error', 'empty', 'history-error', 'legacy-modal'].includes(scenario)) await page.locator('.workspace-session-history-row').first().waitFor();
 }
 async function check(name, run) { await run(); results.push(name); console.log(`PASS ${name}`); }
@@ -74,14 +74,38 @@ try {
     await page.keyboard.press('Escape'); assert.equal(await dialog.count(), 0);
     assert.equal(await page.getByRole('button', { name: '新建项目', exact: true }).evaluate(e => e === document.activeElement), true);
   });
-  await check('嵌套删除确认只关闭顶层并恢复删除按钮', async () => {
+  await check('移除预览保留子项目、取消不更改登记', async () => {
     await page.getByRole('button', { name: '编辑项目', exact: true }).click();
-    await page.getByRole('dialog').getByRole('button', { name: '删除', exact: true }).click();
-    assert.equal(await page.getByRole('dialog').count(), 2);
-    assert.equal(await page.locator('.confirm-modal').getByRole('button', { name: '取消', exact: true }).evaluate(e => e === document.activeElement), true);
-    await page.keyboard.press('Escape'); assert.equal(await page.getByRole('dialog').count(), 1);
-    assert.equal(await page.getByRole('dialog').getByRole('button', { name: '删除', exact: true }).evaluate(e => e === document.activeElement), true);
+    await page.getByRole('dialog').getByRole('button', { name: '移除项目', exact: true }).click();
+    const dialog = page.getByRole('dialog');
+    await dialog.getByText('保留 1 个子项目').waitFor();
+    await dialog.getByRole('combobox', { name: '子项目移至' }).selectOption('p3');
+    for (const width of [1024, 320]) {
+      await page.setViewportSize({ width, height: 780 });
+      await dialog.getByText('保留 1 个子项目').waitFor();
+      const geometry = await dialog.evaluate(element => {
+        const box = node => {
+          const rect = node.getBoundingClientRect(), css = getComputedStyle(node);
+          const paddingLeft = parseFloat(css.paddingLeft), paddingRight = parseFloat(css.paddingRight);
+          return { left:rect.left, right:rect.right, paddingLeft, paddingRight, contentLeft:rect.left+paddingLeft+parseFloat(css.borderLeftWidth), contentRight:rect.right-paddingRight-parseFloat(css.borderRightWidth), scrollWidth:node.scrollWidth, clientWidth:node.clientWidth };
+        };
+        return { head:box(element.querySelector('.modal-head')), body:box(element.querySelector('.workspace-removal-body')), footer:box(element.querySelector('.modal-actions')), documentWidth:document.documentElement.scrollWidth };
+      });
+      measurements.containers.push({ scenario:'removal-preview', width, ...geometry });
+      for (const side of ['contentLeft','contentRight']) {
+        assert.ok(Math.abs(geometry.head[side]-geometry.body[side])<=1);
+        assert.ok(Math.abs(geometry.footer[side]-geometry.body[side])<=1);
+      }
+      assert.equal(geometry.body.paddingLeft,16); assert.equal(geometry.body.paddingRight,16);
+      assert.ok(geometry.body.scrollWidth<=geometry.body.clientWidth+1);
+      assert.equal(geometry.documentWidth,width);
+      await page.screenshot({path:resolve(evidence,`removal-preview-${width}.png`)});
+    }
+    await page.setViewportSize({ width:1024, height:680 });
     await page.keyboard.press('Escape');
+    assert.equal(await dialog.count(), 0);
+    assert.equal(await page.evaluate(() => Boolean(document.activeElement?.closest('.workspace-registry-detail-head'))),true, 'cancel returns focus to the project actions');
+    assert.equal(await page.evaluate(() => window.workspaceFixture.removals || 0), 0);
   });
   await check('共享确认框兼容旧模态键盘管理', async () => {
     await open('legacy-modal');
@@ -96,12 +120,28 @@ try {
     await page.keyboard.press('Escape'); assert.equal(await page.locator('.legacy-modal-fixture').count(),0);
     await open();
   });
-  await check('删除失败给出实际可执行动作', async () => {
-    await page.getByRole('button', { name: '编辑项目', exact: true }).click();
-    await page.getByRole('dialog').getByRole('button', { name: '删除', exact: true }).click();
-    await page.locator('.confirm-modal').getByRole('button', { name: '删除', exact: true }).click();
-    await page.getByRole('alert').waitFor(); assert.match(await page.getByRole('alert').textContent(), /调整子项目的上级/);
-    assert.doesNotMatch(await page.getByRole('alert').textContent(), /强制/); await page.keyboard.press('Escape');
+  await check('占用拒绝、登记变化拒绝、移除后可恢复', async () => {
+    await open('removal-busy');
+    await page.getByRole('button', { name: '移除项目', exact: true }).click();
+    const dialog = page.getByRole('dialog');
+    await dialog.getByText('请先结束以下占用').waitFor();
+    assert.equal(await dialog.getByRole('button', { name: '移除项目', exact: true }).isDisabled(), true);
+    await page.keyboard.press('Escape');
+    await open('removal-stale');
+    await page.getByRole('button', { name: '移除项目', exact: true }).click();
+    await page.getByRole('dialog').getByRole('button', { name: '移除项目', exact: true }).click();
+    await page.getByRole('alert').waitFor();
+    assert.match(await page.getByRole('alert').innerText(), /重新预览|变化/);
+    await page.keyboard.press('Escape');
+    await open();
+    await page.getByRole('button', { name: '移除项目', exact: true }).click();
+    await page.getByRole('dialog').getByRole('button', { name: '移除项目', exact: true }).click();
+    await page.getByRole('button', { name: '恢复项目', exact: true }).waitFor();
+    assert.equal(await page.evaluate(() => window.workspaceFixture.removals), 1);
+    await page.reload();
+    await page.getByRole('button', { name: '恢复项目', exact: true }).click();
+    await page.waitForFunction(() => window.workspaceFixture.restores === 1);
+    assert.equal(await page.getByRole('button', { name: '恢复项目', exact: true }).count(), 0);
   });
   await check('保存失败在抽屉内宣布、保留输入并可重试', async () => {
     await open('save-error'); await page.getByRole('button', { name: '新建项目', exact: true }).click();
@@ -159,7 +199,7 @@ try {
   await check('登记读取错误可重试', async () => {
     await open('registry-error'); await page.getByRole('alert').waitFor(); assert.match(await page.getByRole('alert').textContent(), /读取失败/);
     await page.getByRole('button', { name: '重新加载', exact: true }).click();
-    await page.getByRole('button', { name: '会话历史', exact: true }).click();
+    await page.getByRole('button', { name: '外部会话历史', exact: true }).click();
     await page.locator('.workspace-session-history-row').first().waitFor();
   });
   await check('历史游标错误刷新后恢复', async () => {
@@ -207,7 +247,7 @@ try {
     assert.equal(await page.locator('.workspace-registry-head').evaluate(e=>e.getBoundingClientRect().top),chromeBefore);
     assert.equal(await page.locator('.workspace-session-history-results > footer').evaluate(e=>e.getBoundingClientRect().top),footerBefore);
     await page.getByRole('button',{name:/^项目目录/}).click();
-    await page.getByRole('button',{name:'会话历史',exact:true}).click();
+    await page.getByRole('button',{name:'外部会话历史',exact:true}).click();
     assert.ok(Math.abs(await list.evaluate(e=>e.scrollTop)-scroll)<=2);
     await list.focus(); await page.keyboard.press('PageDown');
     await page.waitForFunction(previous=>document.querySelector('.workspace-session-history-list').scrollTop > previous, scroll);
@@ -241,7 +281,7 @@ try {
     await page.waitForFunction(()=>document.querySelector('.workspace-session-history').getAttribute('aria-busy')==='false');
     assert.ok(Math.abs(await list.evaluate(e=>e.scrollTop)-before)<=2);
     await page.getByRole('combobox',{name:'按来源筛选',exact:true}).selectOption('codex');
-    await page.waitForFunction(()=>document.querySelector('.workspace-session-history').getAttribute('aria-busy')==='false' && document.querySelectorAll('.workspace-session-history-row').length===11);
+    await page.waitForFunction(()=>document.querySelector('.workspace-session-history').getAttribute('aria-busy')==='false' && document.querySelectorAll('.workspace-session-history-row').length===9);
     assert.equal(await list.evaluate(e=>e.scrollTop),0);
     assert.equal(await page.locator('.main-content').evaluate(e=>e.scrollTop),0);
   });
@@ -291,17 +331,18 @@ try {
     assert.deepEqual(await page.evaluate(()=>window.workspaceFixture.openedPaths),[path]);
     await item.getByRole('button',{name:'复制路径',exact:true}).click();
     assert.equal(await page.evaluate(()=>navigator.clipboard.readText()),path);
-    await page.getByRole('button',{name:'会话历史',exact:true}).click();
+    await page.getByRole('button',{name:'外部会话历史',exact:true}).click();
     await page.getByRole('button',{name:/^预览会话/}).first().click();
     await page.setViewportSize({width:768,height:680});
     assert.equal(await page.getByRole('combobox',{name:'切换项目',exact:true}).isVisible(),true);
     await page.getByRole('combobox',{name:'切换项目',exact:true}).selectOption('p3');
+    await page.getByRole('button',{name:'外部会话历史',exact:true}).click();
     await page.locator('.workspace-session-history-empty').waitFor();
     assert.equal(await page.locator('.workspace-session-history-preview').count(),0);
     await page.setViewportSize({width:1024,height:680});
   });
-  await check('Rust 实际序列化五来源贯穿状态、筛选、列表和正文', async () => {
-    await open(); const labels=['HiMind AI','ACP','Claude Code','Codex','OpenCode'];
+  await check('Rust 实际序列化六来源贯穿状态、筛选、列表和正文', async () => {
+    await open(); const labels=['HiMind AI','ACP','Claude Code','Codex','OpenCode','DeepSeek Harness'];
     for (let i=0;i<wire.length;i++) {
       await page.getByRole('combobox', { name: '按来源筛选' }).selectOption(wire[i]);
       await page.waitForFunction(label => { const rows = [...document.querySelectorAll('.workspace-session-history-source')]; return rows.length > 0 && rows.every(e => e.textContent.split(' · ').slice(-1)[0] === label); }, labels[i]);

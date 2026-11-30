@@ -11,6 +11,7 @@ export function workspaceIssue(reason: unknown, fallback: string): WorkspaceIssu
     ['PROJECT_NOT_FOUND', '项目已不存在，请刷新工作区。'],
     ['PROJECT_HAS_CHILDREN', '请先调整子项目的上级，再删除此项目。'],
     ['PROJECT_HAS_WORKSPACES', '请先解除目录关联，再删除此项目。'],
+    ['PROJECT_IN_USE', '项目正在使用，请先结束占用后重新预览。'],
     ['PARENT_CYCLE', '项目不能互为上级，请更换上级项目。'],
     ['ALIAS_CONFLICT', '别名已被占用，请更换别名。'],
     ['PATH_NOT_ABSOLUTE', '请使用盘符或 UNC 开头的绝对路径。'],

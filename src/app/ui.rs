@@ -414,6 +414,8 @@ pub(crate) fn run_tauri_app(options: Options) -> Result<(), Box<dyn std::error::
             super::commands::restore_workspace_subprojects,
             super::commands::upsert_workspace_project,
             super::commands::delete_workspace_project,
+            super::commands::preview_workspace_project_removal,
+            super::commands::remove_workspace_project,
             super::commands::bind_workspace_path,
             super::commands::list_workspace_candidates,
             super::commands::accept_workspace_candidate,

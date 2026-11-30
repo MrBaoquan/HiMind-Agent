@@ -37,18 +37,22 @@ export const navigationSections: NavigationSection[] = [
     ],
   },
   {
+    id: 'projects',
+    label: '项目',
+    items: [{ key: 'workspaces', icon: FolderTree, label: '项目' }],
+  },
+  {
     id: 'work',
-    label: '我的工作',
+    label: '任务',
     items: [
       { key: 'dashboard', icon: Home, label: '首页' },
       { key: 'tasks', icon: ListTodo, label: '我的任务' },
       { key: 'inbox', icon: Inbox, label: '待处理', badgeKey: 'inbox' },
-      { key: 'workspaces', icon: FolderTree, label: '工作区' },
     ],
   },
   {
     id: 'automation',
-    label: '自动化工作流',
+    label: '自动化',
     items: [
       { key: 'workflows', icon: Workflow, label: '工作流' },
       { key: 'schedules', icon: CalendarClock, label: '定时计划' },
@@ -56,22 +60,24 @@ export const navigationSections: NavigationSection[] = [
   },
   {
     id: 'capability',
-    label: '能力拓展',
+    label: '扩展',
     items: [
       { key: 'extensions', icon: Store, label: '市场' },
       { key: 'installed', icon: Library, label: '我的能力' },
-    ],
-  },
-  {
-    id: 'developer',
-    label: '扩展开发',
-    items: [
       { key: 'development', icon: Hammer, label: '开发工作区' },
     ],
   },
 ];
 
 export const navigationItems = navigationSections.flatMap(section => section.items);
+
+export const primaryNavigationItems: Array<NavigationItem & { pages: PageKey[] }> = [
+  { key: 'builtin-ai', label: '对话', icon: MessageCircle, pages: ['builtin-ai'] },
+  { key: 'workspaces', label: '项目', icon: FolderTree, pages: ['workspaces'] },
+  { key: 'tasks', label: '任务', icon: ListTodo, badgeKey: 'inbox', pages: ['tasks', 'inbox', 'dashboard'] },
+  { key: 'workflows', label: '自动化', icon: Workflow, pages: ['workflows', 'schedules'] },
+  { key: 'installed', label: '扩展', icon: Library, pages: ['extensions', 'installed', 'development'] },
+];
 
 export function visibleNavigationSections(context: NavigationVisibilityContext) {
   return navigationSections

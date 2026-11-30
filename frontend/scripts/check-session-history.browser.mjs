@@ -227,7 +227,7 @@ try {
   await page.getByRole('button', { name: '复制恢复命令' }).click();
   await page.getByText('已复制 PowerShell 恢复命令').waitFor();
   assert.match(await page.evaluate(() => window.historyFixtureClipboard), /'resume' 'synthetic-054'/);
-  await page.getByRole('button', { name: '继续会话', exact: true }).click();
+  await page.getByRole('button', { name: '在 Codex 中继续', exact: true }).click();
   await page.getByText('已打开终端；请在原客户端继续操作').waitFor();
   assert.equal(await page.evaluate(() => window.historyFixtureActions.filter(action => action.kind === 'resume').length), 1);
   await page.getByRole('button', { name: '较新消息' }).click();
@@ -297,7 +297,7 @@ try {
   await page.goto(`http://127.0.0.1:${address.port}/__session-history-fixture?resume-error`);
   await sourceFilter.selectOption('codex');
   await rows.first().getByRole('button', { name: /^预览会话/ }).click();
-  await page.getByRole('button', { name: '继续会话', exact: true }).click();
+  await page.getByRole('button', { name: '在 Codex 中继续', exact: true }).click();
   await page.getByText('目录归属已变化，请刷新列表。').waitFor();
   await page.goto(`http://127.0.0.1:${address.port}/__session-history-fixture?missing-message`);
   await page.getByRole('button', { name: '搜索正文', exact: true }).click();

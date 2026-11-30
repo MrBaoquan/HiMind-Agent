@@ -9,16 +9,16 @@ import {
   type WorkspaceRegistryTree,
   type WorkspaceRegistryValidation,
   type WorkspaceSubprojectPreview,
+  type WorkspaceProjectRemovalPreview,
 } from '../services/agentApi';
 import { BusyIndicator } from '../components/BusyIndicator';
-import { managedSessions } from '../services/managedSessions';
 import { useConfirm } from '../components/ConfirmDialog';
 import { Pill } from '../components/Common';
 import './WorkspaceRegistryPage.css';
 import { WorkspaceSessionHistoryPanel } from './WorkspaceSessionHistoryPanel';
-import { WorkspaceConversationPanel } from './WorkspaceConversationPanel';
 import { ModalSurface } from '../components/ModalSurface';
 import { WorkspaceSubprojectsDialog } from './WorkspaceSubprojectsDialog';
+import { WorkspaceProjectRemovalDialog } from './WorkspaceProjectRemovalDialog';
 import { WorkspaceFeedback, workspaceIssue, type WorkspaceIssue } from './WorkspaceFeedback';
 import { chineseProjectAliases, descendantProjectIds, hasChinese, projectAncestors, projectDisplayName, projectQualifiedName, projectSearchText, projectTechnicalName } from './workspaceProjectModel';
 
@@ -79,7 +79,12 @@ function splitList(value: string): string[] {
   return value.split(/[,，]/).map(part => part.trim()).filter(Boolean);
 }
 
-export function WorkspaceRegistryPage({ onOpenWorkflowRun }: { onOpenWorkflowRun?: (id: string) => void }) {
+export function WorkspaceRegistryPage({ onOpenConversation, initialProjectId = '', onProjectChange }: {
+  onOpenWorkflowRun?: (id: string) => void;
+  onOpenConversation?: (project: WorkspaceRegistryProject, path?: string) => void;
+  initialProjectId?: string;
+  onProjectChange?: (id: string) => void;
+}) {
   const confirm = useConfirm();
   const [tab, setTab] = useState<Tab>('projects');
   const [snapshot, setSnapshot] = useState<WorkspaceRegistrySnapshot | null>(null);
@@ -92,9 +97,23 @@ export function WorkspaceRegistryPage({ onOpenWorkflowRun }: { onOpenWorkflowRun
   const [edit, setEdit] = useState<EditState | null>(null);
   const [organize, setOrganize] = useState<{ parent: WorkspaceRegistryProject; paths: WorkspaceRegistryBinding[]; revision: string; initialId?: string } | null>(null);
   const [rollback, setRollback] = useState<WorkspaceSubprojectPreview | null>(null);
+  const [removal, setRemoval] = useState<WorkspaceRegistryProject | null>(null);
+  const [removedProject, setRemovedProject] = useState<WorkspaceProjectRemovalPreview | null>(() => {
+    try {
+      const stored = JSON.parse(localStorage.getItem('workspace-last-removal.v1') || 'null');
+      return stored?.project?.id && stored.rollback_revision && stored.applied_revision ? stored : null;
+    } catch { return null; }
+  });
+  useEffect(() => {
+    try {
+      if (removedProject) localStorage.setItem('workspace-last-removal.v1', JSON.stringify(removedProject));
+      else localStorage.removeItem('workspace-last-removal.v1');
+    } catch { /* Removal remains available if local storage is unavailable. */ }
+  }, [removedProject]);
   const [filter, setFilter] = useState('');
   const [pathFilter, setPathFilter] = useState('');
-  const [selectedProjectId, setSelectedProjectId] = useState('');
+  const [selectedProjectId, setSelectedProjectId] = useState(initialProjectId);
+  useEffect(() => { if (selectedProjectId) onProjectChange?.(selectedProjectId); }, [selectedProjectId, onProjectChange]);
   const [expandedProjectIds, setExpandedProjectIds] = useState<Set<string>>(() => new Set());
   const alive = useRef(true);
   const loadInFlight = useRef(false);
@@ -108,11 +127,6 @@ export function WorkspaceRegistryPage({ onOpenWorkflowRun }: { onOpenWorkflowRun
     } catch { return {}; }
   });
   const [projectScopes, setProjectScopes] = useState<Record<string, boolean>>({});
-  const previousProjectViews = useRef<Record<string, 'children' | 'history' | 'directories'>>({});
-  const chatBack = useRef<HTMLButtonElement>(null);
-  const chatProjectPicker = useRef<HTMLSelectElement>(null);
-  const projectChatEntry = useRef<HTMLButtonElement>(null);
-  const focusChatNavigation = useRef<'chat' | 'picker' | 'entry' | null>(null);
   const historyVisited = useRef(new Set<string>());
   const initializedTree = useRef(false);
   const treeRef = useRef<HTMLUListElement>(null);
@@ -176,9 +190,8 @@ export function WorkspaceRegistryPage({ onOpenWorkflowRun }: { onOpenWorkflowRun
   const scopedPaths = includeChildren ? workspaces.filter(item => scopeIds.has(item.project_id)) : selectedPaths;
   const projectNames = Object.fromEntries(projects.map(project => [project.id, projectDisplayName(project)]));
   const savedView = projectViews[selectedProjectId];
-  const projectView = savedView === 'children' && !selectedChildren.length ? 'history' : savedView ?? (selectedChildren.length ? 'children' : 'history');
+  const projectView = savedView === 'conversations' ? 'directories' : savedView === 'children' && !selectedChildren.length ? 'directories' : savedView ?? (selectedChildren.length ? 'children' : 'directories');
   if (projectView === 'history') historyVisited.current.add(selectedProjectId);
-  const showProjectChat = tab === 'projects' && Boolean(selectedProject) && projectView === 'conversations' && !edit && !organize;
   const setProjectView = (view: 'children' | 'history' | 'directories' | 'conversations', projectId = selectedProjectId) => {
     setProjectViews(current => {
       const next = { ...current, [projectId]: view };
@@ -190,14 +203,6 @@ export function WorkspaceRegistryPage({ onOpenWorkflowRun }: { onOpenWorkflowRun
     setSelectedProjectId(id);
     setExpandedProjectIds(current => new Set([...current, ...projectAncestors(projects, id).map(project => project.id)]));
   }
-  useEffect(() => {
-    const target = focusChatNavigation.current;
-    if (!target) return;
-    focusChatNavigation.current = null;
-    if (target === 'chat') chatBack.current?.focus();
-    if (target === 'picker') chatProjectPicker.current?.focus();
-    if (target === 'entry') projectChatEntry.current?.focus();
-  }, [showProjectChat, selectedProjectId]);
   useEffect(() => {
     const tree = treeRef.current;
     const item = tree?.querySelector<HTMLElement>('.workspace-registry-node.selected');
@@ -321,25 +326,19 @@ export function WorkspaceRegistryPage({ onOpenWorkflowRun }: { onOpenWorkflowRun
   }
 
   async function removeProject(project: WorkspaceRegistryProject) {
-    const ok = await confirm({
-      title: `删除「${projectDisplayName(project)}」？`,
-      description: '如果它还有子项目或绑定的路径，删除会被拒绝；先移走它们再删。',
-      confirmText: '删除',
-      danger: true,
-    });
-    if (!ok) return;
-    setBusy(`delete:${project.id}`);
-    setError(null);
+    setEdit(null);
+    setRemoval(project);
+  }
+
+  async function restoreRemovedProject() {
+    if (!removedProject?.rollback_revision || !removedProject.applied_revision || busy) return;
+    setBusy('restore-removal'); setError(null);
     try {
-      await agentApi.deleteWorkspaceProject(project.id);
-      setNotice(`已删除：${projectDisplayName(project)}`);
-      await load();
-      if (edit?.id === project.id) setEdit(null);
-    } catch (deleteError) {
-      setError(workspaceIssue(deleteError, '项目未删除，请重试。'));
-    } finally {
-      setBusy('');
-    }
+      await agentApi.restoreWorkspaceSubprojects(removedProject.rollback_revision, removedProject.applied_revision);
+      setSelectedProjectId(removedProject.project.id);
+      setRemovedProject(null); setNotice('已恢复项目及目录关联'); await load();
+    } catch (reason) { setError(workspaceIssue(reason, '项目未恢复，请核对后续修改。')); }
+    finally { setBusy(''); }
   }
 
   async function bindPath(project: WorkspaceRegistryProject) {
@@ -463,38 +462,11 @@ export function WorkspaceRegistryPage({ onOpenWorkflowRun }: { onOpenWorkflowRun
     ['pending', '待确认目录', candidates.length],
   ];
 
-  if (showProjectChat && selectedProject) {
-    const projectChoices = projects.map(project => ({ id: project.id, name: projectQualifiedName(projects, project) }))
-      .sort((left, right) => left.name.localeCompare(right.name, 'zh-CN'));
-    const context = <>
-      <button ref={chatBack} type="button" className="btn" onClick={() => {
-        focusChatNavigation.current = 'entry';
-        const previous = previousProjectViews.current[selectedProjectId];
-        setProjectView(previous && (previous !== 'children' || selectedChildren.length) ? previous : 'directories');
-      }}><ArrowLeft size={16} aria-hidden="true" />返回工作区</button>
-      <label className="workspace-conversations-context-select"><span>项目</span><select ref={chatProjectPicker} aria-label="切换项目" value={selectedProjectId} onChange={event => {
-        const id = event.target.value;
-        const previous = projectViews[id];
-        if (previous && previous !== 'conversations') previousProjectViews.current[id] = previous;
-        focusChatNavigation.current = 'picker';
-        selectProject(id);
-        setProjectView('conversations', id);
-      }}>{projectChoices.map(project => <option key={project.id} value={project.id}>{project.name}</option>)}</select></label>
-      {selectedChildren.length > 0 ? <label className="workspace-conversations-context-select"><span>范围</span><select aria-label="项目数据范围" value={includeChildren ? 'descendants' : 'self'} onChange={event => {
-        const include = event.target.value === 'descendants';
-        setProjectScopes(current => ({ ...current, [selectedProjectId]: include }));
-      }}><option value="self">仅此项目</option><option value="descendants">包含子项目</option></select></label> : null}
-    </>;
-    return <section className="workspace-registry workspace-registry-chat">
-      <WorkspaceConversationPanel key={`${selectedProjectId}:${includeChildren}`} projectId={selectedProjectId} includeChildren={includeChildren} paths={scopedPaths} projectLabels={new Map(projectChoices.map(({ id, name }) => [id, name]))} context={context} onRevealResult={(path, sessionId) => managedSessions.revealResult(sessionId, path).then(() => undefined)} onOpenWorkflowRun={onOpenWorkflowRun} />
-    </section>;
-  }
-
   return (
     <section className="workspace-registry" aria-busy={loading}>
       <header className="workspace-registry-head">
         <div>
-          <h2 ref={pageHeading} tabIndex={-1}>工作区</h2>
+          <h2 ref={pageHeading} tabIndex={-1}>项目</h2>
           <p>目录关联帮助 Agent 识别项目，不改变会话权限。</p>
         </div>
         <div className="actions-row">
@@ -514,6 +486,7 @@ export function WorkspaceRegistryPage({ onOpenWorkflowRun }: { onOpenWorkflowRun
       {error && !edit ? <WorkspaceFeedback issue={error} /> : null}
       <div className="workspace-registry-status" role="status">{loading && snapshot ? '正在刷新工作区…' : notice}</div>
       {rollback ? <div className="workspace-registry-restore"><span>已保存 {rollback.changes.length} 个子项目</span><button type="button" className="btn" disabled={Boolean(busy)} onClick={() => void restoreOrganization()}>恢复本次整理</button><button type="button" className="btn" onClick={() => setRollback(null)}>关闭提示</button></div> : null}
+      {removedProject ? <div className="workspace-registry-restore" role="status"><span>已移除「{projectDisplayName(removedProject.project)}」</span><button type="button" className="btn" disabled={Boolean(busy)} onClick={() => void restoreRemovedProject()}>恢复项目</button></div> : null}
 
       <nav className="workspace-registry-tabs" role="tablist" aria-label="工作区视图">
         {tabItems.map(([key, label, count], index) => (
@@ -604,17 +577,14 @@ export function WorkspaceRegistryPage({ onOpenWorkflowRun }: { onOpenWorkflowRun
                         <button type="button" className="btn" title="编辑项目" onClick={() => startEdit(selectedProject)} disabled={loading || Boolean(busy)}>
                           <Pencil size={14} /><span className="workspace-registry-action-label">编辑项目</span>
                         </button>
+                        <button type="button" className="btn" title="移除项目" disabled={loading || Boolean(busy)} onClick={() => void removeProject(selectedProject)}><Trash2 size={14} /><span className="workspace-registry-action-label">移除项目</span></button>
                       </div>
                     </header>
 
                     <nav className="workspace-registry-detail-tabs" aria-label="项目内容">
                       {selectedChildren.length ? <button type="button" className={projectView === 'children' ? 'active' : ''} aria-pressed={projectView === 'children'} onClick={() => setProjectView('children')}>子项目 <span>{selectedChildren.length}</span></button> : null}
-                      <button ref={projectChatEntry} type="button" aria-pressed={projectView === 'conversations'} onClick={() => {
-                        if (projectView !== 'conversations') previousProjectViews.current[selectedProjectId] = projectView;
-                        focusChatNavigation.current = 'chat';
-                        setProjectView('conversations');
-                      }}>对话</button>
-                      <button type="button" className={projectView === 'history' ? 'active' : ''} aria-pressed={projectView === 'history'} onClick={() => setProjectView('history')}>会话历史</button>
+                      {onOpenConversation ? <button type="button" onClick={() => onOpenConversation(selectedProject, selectedPaths.length === 1 ? selectedPaths[0].path : undefined)}>打开对话</button> : null}
+                      <button type="button" className={projectView === 'history' ? 'active' : ''} aria-pressed={projectView === 'history'} onClick={() => setProjectView('history')}>外部会话历史</button>
                       <button type="button" className={projectView === 'directories' ? 'active' : ''} aria-pressed={projectView === 'directories'} onClick={() => setProjectView('directories')}>项目目录 <span>{scopedPaths.length}</span></button>
                     {projectView !== 'children' && selectedChildren.length ? <label className="workspace-registry-scope">
                       <span>范围</span>
@@ -788,6 +758,7 @@ export function WorkspaceRegistryPage({ onOpenWorkflowRun }: { onOpenWorkflowRun
       ) : null}
 
       {organize ? <WorkspaceSubprojectsDialog {...organize} onClose={() => setOrganize(null)} onApplied={result => { setOrganize(null); setRollback(result); setNotice('子项目已保存'); void load(); }} /> : null}
+      {removal && snapshot?.revision ? <WorkspaceProjectRemovalDialog project={removal} revision={snapshot.revision} parents={projects.filter(project => !descendantProjectIds(projects, removal.id).has(project.id))} onClose={() => setRemoval(null)} onRemoved={result => { setRemoval(null); setRemovedProject(result); setNotice(''); void load(); }} /> : null}
       {edit ? (
         <ModalSurface className="workspace-registry-editor" titleId="workspace-editor-title" onClose={() => { if (!busy) setEdit(null); }} fallbackFocus={() => pageHeading.current}>
           <div className="workspace-registry-editor-head">
@@ -902,7 +873,7 @@ export function WorkspaceRegistryPage({ onOpenWorkflowRun }: { onOpenWorkflowRun
                     if (project) void removeProject(project);
                   }}
                 >
-                  <Trash2 size={15} />删除
+                  <Trash2 size={15} />移除项目
                 </button>
               ) : null}
               <span className="workspace-registry-spacer" />

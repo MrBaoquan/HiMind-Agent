@@ -26,7 +26,7 @@ const url = `http://127.0.0.1:${server.httpServer.address().port}/__workspace-hi
 const title = page.locator('#workspace-selected-project-title');
 const children = page.locator('.workspace-registry-child-list');
 async function check(name, run) { await run(); results.push(name); console.log(`PASS ${name}`); }
-async function history() { await page.getByRole('button', { name: '会话历史', exact: true }).click(); await page.locator('.workspace-session-history-row').first().waitFor(); }
+async function history() { await page.getByRole('button', { name: '外部会话历史', exact: true }).click(); await page.locator('.workspace-session-history-row').first().waitFor(); }
 async function select(id) {
   if (await page.getByRole('combobox', { name: '切换项目', exact: true }).isVisible()) await page.getByRole('combobox', { name: '切换项目', exact: true }).selectOption(id);
   else await page.locator('.workspace-registry-node-select').filter({ has: page.locator('strong', { hasText: id === 'root' ? /^IO 设备平台$/ : id === 'cinema' ? /^动感影院播控$/ : /^TechnicalTool$/ }) }).click();
@@ -84,7 +84,7 @@ try {
     await page.getByRole('button', { name: '预览会话：合成会话 03', exact: true }).click();
     await page.getByRole('button', { name: '复制恢复命令', exact: true }).click();
     await page.waitForFunction(() => window.fixtureCopied === 'synthetic --resume');
-    await page.getByRole('button', { name: '继续会话', exact: true }).click();
+    await page.getByRole('button', { name: '在 Codex 中继续', exact: true }).click();
     assert.equal(await page.evaluate(() => window.hierarchyFixture.calls.findLast(c => c.kind === 'transcript').owner), 'plugins');
     assert.equal(await page.evaluate(() => window.hierarchyFixture.calls.findLast(c => c.kind === 'plan').owner), 'plugins');
     assert.equal(await page.evaluate(() => window.hierarchyFixture.actions.findLast(c => c.sessionId).owner), 'plugins');

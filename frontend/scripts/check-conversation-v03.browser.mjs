@@ -44,7 +44,7 @@ const message = page => page.getByRole('textbox', { name: '消息', exact: true 
 const send = page => page.getByRole('button', { name: '发送', exact: true });
 const stop = page => page.getByRole('button', { name: '停止本轮', exact: true });
 const thumb = page => page.locator('.workspace-conversation-thumbnail img');
-const history = page => page.getByRole('button', { name: '对话列表', exact: true });
+const history = page => page.locator('.conversation-history-toggle');
 const settings = page => page.getByRole('button', { name: '会话设置', exact: true });
 const settingsPanel = page => page.getByRole('region', { name: '会话设置', exact: true });
 const themeValues = {
@@ -118,11 +118,14 @@ async function geometry(page) {
     const settingsFacts = box('.workspace-conversation-settings-facts');
     const settingsLimits = box('.workspace-conversation-settings-limits');
     const settingsActions = box('.workspace-conversation-settings-actions');
+    const settingsDrawer = box('.conversation-settings-drawer[open]');
+    const userBubble = box('.managed-user-bubble');
+    const userActions = box('article.user .managed-message-actions');
     const welcome = box('.workspace-conversation-welcome');
     return {
       viewport: { width: innerWidth, height: innerHeight, scrollWidth: document.documentElement.scrollWidth },
       page, sidebar, transcript, composer, input, action, attachment, image, settings, welcome,
-      settingsHeader, settingsBody, settingsFacts, settingsLimits, settingsActions,
+      settingsHeader, settingsBody, settingsFacts, settingsLimits, settingsActions, settingsDrawer, userBubble, userActions,
       contrast: {
         text: contrast(input.color, composer.background),
         action: contrast(action.color, action.background),
@@ -158,7 +161,12 @@ function assertGeometry(measured, theme, state) {
   if (state === 'pasted') {
     assert.ok(image?.width >= 64 && image?.height >= 56, 'thumbnail is legible: ' + label);
   }
-  for (const item of [input, action, attachment, image, settings]) {
+  const { settingsDrawer } = measured;
+  if (measured.userBubble && measured.userActions) {
+    assert.ok(measured.userActions.y >= measured.userBubble.bottom, 'message actions stay outside the bubble: ' + label);
+    if (viewport.width === 1440) assert.ok(measured.userBubble.height <= 49, 'the sample message keeps its single-line density: ' + label);
+  }
+  for (const item of settingsDrawer ? [settingsDrawer, settings] : [input, action, attachment, image, settings]) {
     if (!item) continue;
     assert.ok(item.hit && item.x >= 0 && item.right <= viewport.width + 1 && item.y >= 0 && item.bottom <= viewport.height + 1,
       'control is covered or outside the viewport: ' + label);
@@ -180,9 +188,13 @@ function assertGeometry(measured, theme, state) {
     }
     assert.ok(Math.abs(settingsActions.right - settingsBody.contentRight) <= 1, 'settings action right baseline: ' + label);
     assert.ok(contrast.settings >= 4.5 && settings.scrollWidth <= settings.clientWidth + 1, 'settings text is legible: ' + label);
-    assert.ok(transcript.height >= 120 && transcript.hit, 'settings leave space to read: ' + label);
-    assert.ok(settings.right <= input.x + 1 || settings.x >= input.right - 1 || settings.bottom <= input.y + 1,
-      'settings leave the composer available: ' + label);
+    if (settingsDrawer) {
+      assert.ok(!input.hit && !action.hit && settingsDrawer.height === viewport.height, 'settings drawer owns the viewport and pointer: ' + label);
+    } else {
+      assert.ok(transcript.height >= 120 && transcript.hit, 'settings leave space to read: ' + label);
+      assert.ok(settings.right <= input.x + 1 || settings.x >= input.right - 1 || settings.bottom <= input.y + 1,
+        'settings leave the composer available: ' + label);
+    }
   }
 }
 
@@ -237,8 +249,10 @@ async function openSettings(page) {
   await settings(page).press('Enter');
   await settingsPanel(page).getByRole('heading', { name: '会话设置', exact: true }).waitFor();
   await settingsPanel(page).getByText(/existing-codex-model/).waitFor();
-  assert.equal(await settings(page).getAttribute('aria-expanded'), 'true');
-  assert.equal(await settingsPanel(page).locator('details').getAttribute('open'), null, 'long capability details start folded');
+  assert.equal(await page.locator('.conversation-settings-toggle').getAttribute('aria-expanded'), 'true');
+  const capability = settingsPanel(page).locator('details').filter({ has: page.getByText('详细能力', { exact: true }) });
+  assert.equal(await capability.getAttribute('open'), null, 'long capability details start folded');
+  assert.equal(await settingsPanel(page).locator('details[aria-label="执行器实例记录"]').getAttribute('open'), null, 'instance details start folded');
 }
 
 const imageActions = page => page.evaluate(() => JSON.parse(sessionStorage.getItem('fixture-v03-image-actions') || '[]'));

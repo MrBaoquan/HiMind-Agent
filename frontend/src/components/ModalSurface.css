@@ -3,3 +3,8 @@
 .modal-surface.confirm-modal { max-width: calc(100vw - var(--space-6)); max-height: calc(100dvh - var(--space-6)); overflow: auto; }
 .confirm-modal-details { margin-bottom: var(--space-4); overflow-wrap: anywhere; }
 .confirm-modal-details ul { margin: var(--space-1) 0 var(--space-3); padding-inline-start: var(--space-5); }
+/* Project lifecycle dialogs share the same content inset across all sections. */
+:is(.workspace-removal-dialog, .conversation-folder-dialog, .conversation-external-history) { border: 1px solid var(--border-strong); border-radius: var(--radius-lg); box-shadow: var(--shadow-3); }
+:is(.workspace-removal-dialog, .conversation-folder-dialog, .conversation-external-history) > .modal-head { flex-shrink: 0; display: flex; align-items: center; justify-content: space-between; gap: var(--space-3); padding: var(--space-4); border-bottom: 1px solid var(--border); }
+:is(.workspace-removal-dialog, .conversation-folder-dialog, .conversation-external-history) .modal-head strong { min-width: 0; overflow-wrap: anywhere; }
+:is(.workspace-removal-dialog, .conversation-folder-dialog) .modal-actions { flex-shrink: 0; justify-content: flex-end; flex-wrap: wrap; margin: 0; padding: var(--space-4); }

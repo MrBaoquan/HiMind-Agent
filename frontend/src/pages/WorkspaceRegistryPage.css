@@ -17,6 +17,14 @@
 .workspace-registry-tabs button.active { border-bottom-color: var(--primary); color: var(--primary); font-weight: 600; }
 .workspace-registry-tabs button.active span { color: var(--primary); background: var(--primary-soft); }
 .workspace-registry-view { min-width: 0; min-height: 0; flex: 1 1 0; }
+.workspace-removal-dialog { width: min(560px, calc(100vw - var(--space-5))); max-height: calc(100dvh - var(--space-5)); display: flex; flex-direction: column; }
+.workspace-removal-body { min-height: 0; overflow: auto; padding: var(--space-4); display: grid; gap: var(--space-3); }
+.workspace-removal-body p, .workspace-removal-body h3 { margin: 0; }
+.workspace-removal-body h3 { font-size: var(--fs-body); }
+.workspace-removal-body ul { margin: var(--space-2) 0; padding-inline-start: var(--space-4); }
+.workspace-removal-body li, .workspace-removal-body code { overflow-wrap: anywhere; }
+.workspace-removal-body label { display: grid; gap: var(--space-2); }
+.workspace-removal-body select { min-height: var(--control-h-lg); max-width: 100%; }
 .workspace-registry-project-layout { display: grid; grid-template-columns: minmax(220px, 28%) minmax(0, 1fr); grid-template-rows: minmax(0, 1fr); overflow: hidden; border: 1px solid var(--border); border-radius: var(--radius-lg); background: var(--surface); }
 .workspace-registry-project-picker { display: none; }
 .workspace-registry-breadcrumbs { min-width: 0; display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-1); font-size: var(--fs-meta); }

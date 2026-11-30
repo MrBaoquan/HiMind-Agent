@@ -94,12 +94,16 @@
 .managed-markdown > :first-child { margin-block-start: var(--space-1); }
 .managed-markdown-code { border-radius: var(--radius-lg); }
 .managed-message-actions { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-1); padding-top: var(--space-1); color: var(--text-muted); font-size: var(--fs-meta); }
-.managed-message-actions .btn { width: var(--control-h-lg); min-height: var(--control-h-lg); padding: 0; border-color: transparent; background: transparent; color: var(--text-muted); }
+.user .managed-message-actions { justify-content: flex-end; }
+.managed-message-actions .btn { width: 32px; min-height: 32px; padding: 0; border-color: transparent; background: transparent; color: var(--text-muted); }
 .managed-message-actions .btn:hover { background: var(--surface-muted); color: var(--text); }
 .managed-message-actions .btn:focus-visible { outline: 2px solid var(--primary); outline-offset: 2px; }
 @media (hover: hover) and (pointer: fine) {
-  .workspace-conversation-messages .managed-message-actions:not(:has([role="status"]:not(:empty))) { opacity: .64; transition: opacity 120ms ease-out; }
+  .workspace-conversation-messages .managed-message-actions:not(:has([role="status"]:not(:empty))) { opacity: .82; transition: opacity 120ms ease-out; }
   .workspace-conversation-messages article:is(:hover, :focus-within) .managed-message-actions { opacity: 1; }
+}
+@media (pointer: coarse) {
+  .managed-message-actions .btn { width: 44px; min-height: 44px; }
 }
 @media (prefers-reduced-motion: reduce) { .managed-message-actions { transition: none !important; } }
 .managed-result-action { display: inline-flex; flex-wrap: wrap; align-items: center; gap: var(--space-1) var(--space-2); min-width: 0; max-width: 100%; color: var(--text-muted); font-size: var(--fs-meta); }

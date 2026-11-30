@@ -10,6 +10,7 @@ type Props = {
   projectId: string;
   includeChildren?: boolean;
   projectNames?: Record<string, string>;
+  externalOnly?: boolean;
   loadHistory?: (projectId: string, cursor?: string, query?: string, source?: SessionHistorySource, sort?: WorkspaceSessionHistorySort, includeChildren?: boolean) => Promise<WorkspaceSessionHistory>;
   loadTranscript?: (projectId: string, sessionId: string, cursor?: string) => Promise<WorkspaceSessionTranscriptPage>;
 };
@@ -76,6 +77,7 @@ export function WorkspaceSessionHistoryPanel({
   projectId,
   includeChildren = false,
   projectNames = {},
+  externalOnly = false,
   loadHistory = agentApi.listWorkspaceSessionHistory,
   loadTranscript = agentApi.getWorkspaceSessionTranscriptPage,
 }: Props) {
@@ -186,7 +188,7 @@ export function WorkspaceSessionHistoryPanel({
     return () => { active = false; };
   }, [projectId, includeChildren, cursor, query, sourceFilter, sort, refreshToken, loadHistory]);
 
-  const sourceStatuses = snapshot?.sources ?? [];
+  const sourceStatuses = snapshot?.sources.filter(source => !externalOnly || source.error_code !== 'runtime_retired') ?? [];
   const pageStart = snapshot?.total ? (Number(cursor ?? 0) + 1) : 0;
   const pageEnd = Math.min(Number(cursor ?? 0) + (snapshot?.sessions.length ?? 0), snapshot?.total ?? 0);
 
@@ -282,7 +284,7 @@ export function WorkspaceSessionHistoryPanel({
       <header className="workspace-session-history-head">
         <div className="workspace-session-history-title">
           <History size={17} aria-hidden="true" />
-          <h4 ref={historyTitle} tabIndex={-1} id="workspace-session-history-title">会话历史</h4>
+          <h4 ref={historyTitle} tabIndex={-1} id="workspace-session-history-title">{externalOnly ? '客户端记录' : '会话历史'}</h4>
           {snapshot ? <span className="workspace-session-history-total">{snapshot.total}</span> : null}
           {loading && snapshot ? <span className="workspace-session-history-total" role="status">更新中…</span> : null}
           <button type="button" className="btn btn-icon" hidden={Boolean(selectedSession) || inspectionVisible} title="搜索正文" aria-label="搜索正文" onClick={() => showInspector('text')}><Search size={14} aria-hidden="true" /></button>

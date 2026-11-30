@@ -160,7 +160,7 @@ pub(crate) fn plan(
     ))
 }
 
-fn snapshot_path(path: &Path, revision: &str) -> Result<PathBuf, Box<dyn Error>> {
+pub(super) fn snapshot_path(path: &Path, revision: &str) -> Result<PathBuf, Box<dyn Error>> {
     if revision.len() != 64 || !revision.bytes().all(|b| b.is_ascii_hexdigit()) {
         return Err("SCHEMA_INVALID: 快照标识无效".into());
     }

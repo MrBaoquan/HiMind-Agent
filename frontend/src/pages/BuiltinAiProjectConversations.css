@@ -9,7 +9,26 @@
   color: var(--conversation-text);
   isolation: isolate;
 }
-.builtin-ai-project-conversations > .workspace-feedback { color: var(--text); }
+.conversation-folder-dialog { width: min(520px, calc(100vw - 28px)); max-height: calc(100dvh - 28px); overflow: auto; }
+.conversation-folder-body { display: grid; gap: var(--space-4); padding: var(--space-4); min-width: 0; }
+.conversation-folder-body code { overflow-wrap: anywhere; }
+.conversation-folder-body label { display: grid; gap: var(--space-2); min-width: 0; }
+.conversation-folder-body :is(select, input) { width: 100%; min-width: 0; color: var(--text); background: var(--surface); border-color: var(--control-border); }
+.conversation-folder-dialog .btn:not(.btn-primary, .btn-danger) { color: var(--text); background: var(--surface); }
+.conversation-delete-dialog .conversation-folder-body p { margin: 0; overflow-wrap: anywhere; }
+.conversation-project-menu { position: relative; flex-shrink: 0; }
+.conversation-project-menu > summary { list-style: none; }
+.conversation-project-menu > summary::-webkit-details-marker { display: none; }
+.conversation-project-menu > div { position: absolute; z-index: 10; inset: calc(100% + 4px) 0 auto auto; width: max-content; min-width: 148px; max-width: min(240px, 58vw); display: grid; gap: var(--space-1); padding: var(--space-2); border: 1px solid var(--conversation-divider); border-radius: var(--radius-lg); background: var(--conversation-surface); box-shadow: var(--shadow-2); }
+.conversation-project-menu > div .btn { justify-content: flex-start; color: var(--conversation-text); background: var(--conversation-surface); }
+.conversation-project-menu > div .btn:hover:not(:disabled) { background: var(--conversation-neutral); }
+.conversation-project-directory { padding: 0 var(--space-1) var(--space-1); border-bottom: 1px solid var(--conversation-divider); }
+.conversation-project-directory .workspace-conversation-directory-label { white-space: normal; overflow-wrap: anywhere; }
+.conversation-project-directory .workspace-conversations-context-select { display: grid; gap: var(--space-1); }
+.conversation-project-directory .workspace-conversations-context-select select { width: 100%; max-width: 100%; border-color: var(--conversation-divider); }
+.conversation-context-picker > .workspace-conversations-context-select { flex: 1 1 auto; }
+.conversation-context-picker > .workspace-conversations-context-select select { width: 100%; }
+.workspace-conversations-toolbar .conversation-context-picker { flex-wrap: nowrap; }
 .conversation-shell .app-menu-bar {
   min-height: 38px;
   flex-basis: 38px;
@@ -36,7 +55,20 @@
   display: none;
 }
 .conversation-shell .app-menu-drag-space { min-width: 8px; }
-.conversation-shell .conversation-nav-drawer[hidden] { display: none; }
+.conversation-shell .sidebar[hidden] { display: none; }
+.conversation-shell .conversation-nav-rail {
+  --sidebar: var(--conversation-sidebar);
+  --sidebar-border: var(--conversation-divider);
+  --sidebar-text: var(--conversation-text);
+  --sidebar-icon: var(--conversation-muted);
+  --sidebar-active: var(--conversation-neutral);
+  --sidebar-hover: var(--conversation-neutral);
+  width: 56px;
+  flex-basis: 56px;
+  padding-top: var(--space-2);
+  transition: none;
+}
+.conversation-drawer-over-rail { padding-inline-start: 56px; }
 .conversation-shell .conversation-nav-drawer {
   position: fixed;
   z-index: 1200;
@@ -96,19 +128,28 @@
 .conversation-shell .app-sidebar-toggle {
   display: grid;
   margin-inline-end: 0;
-  width: 32px;
+  width: 36px;
+  height: 32px;
 }
 .conversation-shell .main.builtin-ai-main > .main-content { min-height: 0; }
-.builtin-ai-project-picker { --text: var(--conversation-text); --text-muted: var(--conversation-muted); }
+.builtin-ai-project-picker { --text: var(--conversation-text); --text-muted: var(--conversation-muted); min-height: 44px; align-content: center; }
 .builtin-ai-project-picker > label { max-width: 100%; }
 .builtin-ai-project-picker .conversation-context-picker { width: 100%; }
 .builtin-ai-project-picker select:focus-visible { outline: 2px solid var(--conversation-accent); outline-offset: 2px; }
 
 .builtin-ai-project-welcome { min-width: 0; min-height: 0; flex: 1; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: var(--space-2); padding: var(--space-5); text-align: center; }
-.builtin-ai-project-welcome > svg { color: var(--conversation-accent); margin-bottom: var(--space-2); }
 .builtin-ai-project-welcome h2 { margin: 0; font-size: clamp(18px, 2vw, 24px); font-weight: 600; }
 .builtin-ai-project-welcome p { margin: 0; color: var(--conversation-muted); font-size: var(--fs-body); }
 .builtin-ai-project-welcome code { max-width: 100%; color: var(--conversation-muted); font-size: var(--fs-meta); overflow-wrap: anywhere; }
+.conversation-start-actions { display: flex; flex-wrap: wrap; justify-content: center; gap: var(--space-2); max-width: 100%; margin-block-start: var(--space-2); }
+.conversation-start-actions label { min-width: 0; max-width: 100%; color: var(--conversation-muted); }
+.conversation-start-actions select { min-width: 0; max-width: 100%; min-height: var(--control-h-lg); padding-inline: var(--space-2); border: 1px solid var(--conversation-divider); border-radius: var(--radius); background: var(--conversation-surface); color: var(--conversation-text); }
+.conversation-start-actions .btn { min-height: var(--control-h-lg); }
+.conversation-external-history[open] { box-sizing: border-box; display: flex; flex-direction: column; width: min(760px, calc(100vw - 24px)); max-height: calc(100dvh - 24px); overflow: hidden; }
+.conversation-external-history > .modal-head { position: sticky; top: 0; z-index: 2; background: var(--surface); }
+.conversation-external-history > .workspace-session-history { flex: 0 1 auto; min-height: 0; overflow: auto; overscroll-behavior: contain; padding: var(--space-4); }
+.conversation-external-history :is(.btn, input, select) { color: var(--text); background: var(--surface); border-color: var(--control-border); }
+.conversation-external-history .btn:hover:not(:disabled) { background: var(--conversation-neutral); }
 
 /* The AI page owns the viewport while the shell remains a navigation frame. */
 .builtin-ai-page-host.active,
@@ -121,7 +162,7 @@
 @media (max-width: 560px) {
   .builtin-ai-project-conversations .workspace-conversations-context {
     order: 0;
-    flex: 1 1 102px;
+    flex: 1 1 0;
   }
   .builtin-ai-project-conversations .workspace-conversations-context-select select {
     max-width: min(22ch, 43cqi);

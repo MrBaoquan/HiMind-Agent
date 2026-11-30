@@ -70,6 +70,7 @@ async function measureSettings(page) {
     return {
       documentWidth: document.documentElement.scrollWidth,
       panel: measure('.workspace-conversation-settings'),
+      drawer: document.querySelector('.conversation-settings-drawer[open]') ? measure('.conversation-settings-drawer[open]') : null,
       stage: measure('.workspace-conversation-stage'),
       head: measure('.workspace-conversation-settings-toolbar'),
       title: measure('.workspace-conversation-settings-toolbar h3'),
@@ -160,7 +161,7 @@ try {
       await project.waitFor();
       const selectedProject = await project.inputValue();
       await project.selectOption('');
-      await page.getByRole('heading', { name: '选择一个项目，开始对话', exact: true }).waitFor();
+      await page.getByRole('heading', { name: '开始新对话', exact: true }).waitFor();
       for (const theme of ['light', 'dark']) {
         await page.emulateMedia({ colorScheme: theme });
         await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
@@ -200,7 +201,7 @@ try {
       const search = page.getByRole('searchbox', { name: '搜索对话', exact: true });
       const newConversation = page.getByRole('button', { name: '新建对话', exact: true });
       await newConversation.waitFor();
-      if (width >= 1024) await page.getByRole('complementary', { name: '对话列表' }).getByRole('button', { name: '新建对话', exact: true }).waitFor();
+      if (width >= 1024) await page.getByRole('navigation', { name: '主导航', exact: true }).getByRole('button', { name: '项目', exact: true }).waitFor();
       const emptyScreenshot = resolve(evidence, 'empty-' + width + '.png');
       const input = page.getByRole('textbox', { name: '消息', exact: true });
       const send = page.getByRole('button', { name: '发送', exact: true });
@@ -243,7 +244,7 @@ try {
           log: boxOf('.workspace-conversation-messages'), composer: boxOf('.workspace-conversation-composer-card'),
           input: boxOf('.workspace-conversation-composer-card textarea'),
           send: boxOf('.workspace-conversation-composer-card button[type="submit"]'),
-          project: boxOf('[aria-label="项目"]'), history: boxOf('button[aria-label="对话列表"]'),
+          project: boxOf('select[aria-label="项目"]'), history: boxOf('button[aria-label="对话列表"]'),
           minimize: boxOf('button[aria-label="最小化"]'),
           maximize: boxOf('button[aria-label="最大化或还原"]'),
           close: boxOf('button[aria-label="关闭窗口"]'),
@@ -251,7 +252,7 @@ try {
         };
       });
       assert.equal(layout.total, width, 'page must not overflow horizontally at ' + width);
-      assert.equal(Math.round(layout.panel.width), width, 'global navigation must not reserve conversation width');
+      assert.equal(Math.round(layout.panel.width), width - (width >= 1024 ? 56 : 0), 'only the desktop rail reserves conversation width');
       assert.ok(layout.hidesQuickAccess, 'plugin shortcuts do not occupy the conversation title area');
       for (const key of ['composer', 'input', 'send', 'project', 'history', 'minimize', 'maximize', 'close']) {
         const item = layout[key];
@@ -262,17 +263,28 @@ try {
       assert.ok(layout.log.bottom <= layout.composer.top, 'composer should remain after the independently scrolling transcript');
       assert.ok(layout.composer.bottom >= height - 72, 'composer should stay near the bottom on a populated session');
       assert.ok(Math.abs((layout.log.left + layout.log.right) / 2 - (layout.composer.left + layout.composer.right) / 2) < 2, 'reading column should be centered within its pane');
+      if (width === 768) {
+        const widths = [];
+        for (const resized of [760, 761]) {
+          await page.setViewportSize({ width: resized, height });
+          await page.waitForFunction(w => innerWidth === w, resized);
+          widths.push(await page.locator('.workspace-conversation-composer-card').evaluate(node => node.getBoundingClientRect().width));
+        }
+        assert.ok(widths[1] >= widths[0] && widths[1] - widths[0] <= 1, 'growing the window keeps the reading column continuous');
+        await page.setViewportSize({ width, height });
+        await page.waitForFunction(w => innerWidth === w, width);
+      }
       const screenshot = resolve(evidence, 'conversation-' + width + '.png');
       await page.screenshot({ path: screenshot });
       screenshots.push({ width, height, emptyScreenshot, screenshot, layout });
 
       const settings = page.getByRole('button', { name: '会话设置', exact: true });
-      assert.equal(await settings.locator('span').textContent(), '设置');
+      assert.equal(await settings.locator('span').textContent(), '会话设置');
       assert.ok(await settings.isVisible(), 'settings control keeps a visible name beside its icon');
       const settingsPanel = page.getByRole('region', { name: '会话设置', exact: true });
       const closeSettings = settingsPanel.getByRole('button', { name: '关闭会话设置', exact: true });
       await settings.press('Enter');
-      assert.equal(await settings.getAttribute('aria-expanded'), 'true');
+      assert.equal(await page.locator('.conversation-settings-toggle').getAttribute('aria-expanded'), 'true');
       await settingsPanel.getByText('existing-route · existing-codex-model · low', { exact: true }).waitFor();
       assert.ok(await settingsPanel.getByRole('heading', { name: '会话设置' }).evaluate(el => el === document.activeElement));
       await page.keyboard.press('Tab');
@@ -291,15 +303,20 @@ try {
         assert.equal(measured.background, background);
         assert.equal(measured.activeColor, colorScheme === 'dark' ? 'rgb(184, 169, 255)' : 'rgb(83, 57, 232)');
         assert.equal(measured.documentWidth, width);
-        assert.ok(panel.left >= stage.left && panel.right <= stage.right && panel.top >= stage.top && panel.bottom <= stage.bottom + 1);
         assert.ok(body.scrollWidth <= body.clientWidth + 1);
         for (const control of [toggle, draft, sendBox]) {
-          assert.ok(control.hits && control.left >= 0 && control.right <= width && control.top >= 0 && control.bottom <= height);
+          assert.ok(control.left >= 0 && control.right <= width && control.top >= 0 && control.bottom <= height);
         }
-        assert.ok(log.width >= (width < 710 ? width : 390) && log.height >= 120 && log.hits,
-          'the transcript remains available while settings are open');
-        const noOverlap = (a, b) => a.right <= b.left + 1 || a.left >= b.right - 1 || a.bottom <= b.top + 1 || a.top >= b.bottom - 1;
-        assert.ok(noOverlap(panel, draft) && noOverlap(panel, sendBox) && noOverlap(panel, log));
+        if (width < 900) {
+          assert.ok(measured.drawer?.hits && measured.drawer.height === height);
+          assert.ok(!toggle.hits && !draft.hits && !sendBox.hits && !log.hits, 'drawer shields background controls');
+          for (const side of ['top', 'bottom', 'left', 'right']) same(log[side], layout.log[side], 'drawer preserves transcript geometry');
+        } else {
+          assert.ok(panel.left >= stage.left && panel.right <= stage.right && panel.top >= stage.top && panel.bottom <= stage.bottom + 1);
+          assert.ok(toggle.hits && draft.hits && sendBox.hits && log.hits && log.height >= 120, 'wide settings leave transcript and input usable');
+          const noOverlap = (a, b) => a.right <= b.left + 1 || a.left >= b.right - 1 || a.bottom <= b.top + 1 || a.top >= b.bottom - 1;
+          assert.ok(noOverlap(panel, draft) && noOverlap(panel, sendBox) && noOverlap(panel, log));
+        }
         assert.ok(toggle.width >= 40 && toggle.height >= 40);
         assert.equal(measured.focusWidth, '2px');
         assert.ok(contrast.text >= 4.5 && contrast.secondary >= 4.5 && contrast.activeIcon >= 3 && contrast.closeIcon >= 3 && contrast.focus >= 3);
@@ -334,10 +351,14 @@ try {
       await closeSettings.press('Enter');
       await settingsPanel.waitFor({ state: 'hidden' });
       assert.ok(await settings.evaluate(el => el === document.activeElement), 'Close returns focus to the settings trigger');
-      await settings.click();
-      await input.click();
-      await settingsPanel.waitFor({ state: 'hidden' });
-      assert.ok(await input.evaluate(el => el === document.activeElement), 'click-away preserves the composer click');
+      if (width > 400) {
+        await settings.click();
+        if (width < 900) await page.mouse.click(4, height / 2);
+        else await input.click();
+        await settingsPanel.waitFor({ state: 'hidden' });
+        const focus = width < 900 ? settings : input;
+        assert.ok(await focus.evaluate(el => el === document.activeElement), 'click-away restores the correct focus');
+      }
 
       if (await history.getAttribute('aria-expanded') === 'true') {
         await history.focus();
@@ -348,11 +369,17 @@ try {
       await history.focus();
       await page.keyboard.press('Enter');
       await search.waitFor();
+      if (width < 900) {
+        await page.waitForFunction(() => document.activeElement?.getAttribute('aria-label') === '搜索对话');
+        assert.equal(await settings.count(), 0, 'history hides session-only actions');
+        assert.equal(await page.getByRole('heading', { name: '对话历史', exact: true }).count(), 1);
+        if (width === 360) await page.screenshot({ path: resolve(evidence, 'history-360.png') });
+      }
       await search.fill('检查对话');
       await page.getByRole('button', { name: /^检查对话阅读列/ }).waitFor();
       await search.fill('');
       if (width < 900) {
-        await search.focus();
+        await page.getByRole('button', { name: '返回对话', exact: true }).focus();
         await page.keyboard.press('Escape');
         assert.equal(await search.isVisible(), false);
         assert.ok(await history.evaluate(button => button === document.activeElement), 'history dismissal must restore keyboard focus');
@@ -376,9 +403,10 @@ try {
       assert.equal(await page.locator('main').getAttribute('inert'), null);
 
       await mainNav.click();
-      await drawer.getByRole('button', { name: '工作区', exact: true }).click();
+      assert.equal(await drawer.getByRole('navigation', { name: '主导航' }).getByRole('button').count(), 5);
+      await drawer.getByRole('button', { name: '项目', exact: true }).click();
       await page.getByRole('heading', { name: '普通页面' }).waitFor();
-      await page.getByRole('navigation', { name: '主导航' }).getByRole('button', { name: 'AI 对话', exact: true }).click();
+      await page.getByRole('navigation', { name: '主导航' }).getByRole('button', { name: '对话', exact: true }).click();
       await mainNav.waitFor();
       assert.equal(await mainNav.getAttribute('aria-expanded'), 'false');
       await page.getByRole('textbox', { name: '消息', exact: true }).waitFor();

@@ -1521,6 +1521,21 @@ export type WorkspaceSubprojectInput = {
   parent_name?: string;
   entries: Array<{ workspace_id: string; name: string; aliases: string[]; kind: string }>;
 };
+export type WorkspaceProjectRemovalInput = {
+  project_id: string;
+  expected_revision: string;
+  child_parent_id: string;
+};
+export type WorkspaceProjectRemovalPreview = {
+  revision: string;
+  project: WorkspaceRegistryProject;
+  paths: WorkspaceRegistryBinding[];
+  children: WorkspaceRegistryProject[];
+  child_parent_id: string;
+  blockers: string[];
+  rollback_revision?: string | null;
+  applied_revision?: string | null;
+};
 export type WorkspaceSubprojectPreview = {
   revision: string;
   parent: WorkspaceRegistryProject;
@@ -4612,6 +4627,8 @@ export const agentApi = {
     cancelWorkspaceSessionInspection: (projectId: string, token: string) => invoke<void>('cancel_workspace_session_inspection', { projectId, token }),
     upsertWorkspaceProject: (input: Record<string, unknown>) => invoke<WorkspaceRegistryProject>('upsert_workspace_project', { input }),
     deleteWorkspaceProject: (projectId: string, force = false) => invoke<{ deleted: string }>('delete_workspace_project', { projectId, force }),
+    previewWorkspaceProjectRemoval: (input: WorkspaceProjectRemovalInput) => invoke<WorkspaceProjectRemovalPreview>('preview_workspace_project_removal', { input }),
+    removeWorkspaceProject: (input: WorkspaceProjectRemovalInput) => invoke<WorkspaceProjectRemovalPreview>('remove_workspace_project', { input }),
     bindWorkspacePath: (input: Record<string, unknown>) => invoke<unknown>('bind_workspace_path', { input }),
     listWorkspaceCandidates: (status?: string) => invoke<{ candidates: WorkspaceRegistryCandidate[]; status: string }>('list_workspace_candidates', { status: status ?? null }),
     acceptWorkspaceCandidate: (path: string, mode: 'create' | 'bind', projectRef?: string, parentRef?: string) => invoke<unknown>('accept_workspace_candidate', { path, mode, projectRef: projectRef ?? null, parentRef: parentRef ?? null }),

@@ -9106,6 +9106,28 @@ pub(crate) async fn restore_workspace_subprojects(
 }
 
 #[tauri::command]
+pub(crate) async fn preview_workspace_project_removal(
+    input: crate::workspace_registry::removal::RemovalInput,
+) -> Result<crate::workspace_registry::removal::RemovalPreview, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        crate::workspace_registry::removal::preview(&input).map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub(crate) async fn remove_workspace_project(
+    input: crate::workspace_registry::removal::RemovalInput,
+) -> Result<crate::workspace_registry::removal::RemovalPreview, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        crate::workspace_registry::removal::apply(&input).map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
 pub(crate) async fn delete_workspace_project(
     project_id: String,
     force: Option<bool>,

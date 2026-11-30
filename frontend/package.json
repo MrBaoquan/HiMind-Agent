@@ -1,5 +1,6 @@
 {
   "scripts": {
+    "check:workspace-conversation-remediation-browser": "node scripts/check-workspace-conversation-remediation.browser.mjs",
     "check:help-center": "node --experimental-strip-types scripts/check-help-center.mts",
     "check:help-center-browser": "node scripts/check-help-center.browser.mjs",
     "check:managed-conversation": "node --experimental-strip-types scripts/check-managed-conversation.mts",
