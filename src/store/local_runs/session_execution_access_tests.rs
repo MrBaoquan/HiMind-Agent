@@ -334,9 +334,32 @@ fn old_access_database(
 fn old_access_table_copy_upgrades_twice_without_regranting_or_losing_bindings() {
     let ledger = ledger();
     let (text, tools) = old_access_database(&ledger, false);
+    let connection = Connection::open(ledger.path()).unwrap();
+    channel_session_profiles::migrate(&connection).unwrap();
+    connection.execute_batch(
+        "CREATE INDEX access_policy_index ON managed_session_execution_access(execution_access);
+         CREATE TRIGGER access_policy_guard BEFORE UPDATE ON managed_session_execution_access
+         WHEN NEW.execution_access='full_access'
+         BEGIN SELECT RAISE(ABORT,'TEST_ACCESS_POLICY'); END;",
+    ).unwrap();
+    let schema_objects = |connection: &Connection| {
+        connection.prepare(
+            "SELECT name,sql FROM sqlite_master WHERE tbl_name='managed_session_execution_access'
+             AND sql IS NOT NULL AND type IN ('index','trigger') ORDER BY name",
+        ).unwrap().query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)))
+            .unwrap().collect::<Result<Vec<_>, _>>().unwrap()
+    };
+    let original_objects = schema_objects(&connection);
+    assert_eq!(original_objects.len(), 4);
+    drop(connection);
     for _ in 0..2 {
         let connection = Connection::open(ledger.path()).unwrap();
         initialize_schema(&connection).unwrap();
+        assert_eq!(schema_objects(&connection), original_objects);
+        assert!(connection.execute(
+            "UPDATE managed_session_execution_access SET execution_access='full_access' WHERE session_id=?1",
+            params![tools.session_id],
+        ).unwrap_err().to_string().contains("TEST_ACCESS_POLICY"));
         assert_eq!(connection.query_row("SELECT execution_access FROM managed_session_execution_access WHERE session_id=?1",
             params![tools.session_id], |row| row.get::<_,String>(0)).unwrap(), "workspace_tools");
         assert_eq!(

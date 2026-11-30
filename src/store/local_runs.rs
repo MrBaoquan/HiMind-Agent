@@ -2231,15 +2231,16 @@ fn migrate_managed_session_execution_access(connection: &Connection) -> Result<(
         .iter()
         .any(|mode| !sql.contains(mode))
     {
-        let custom_objects: i64 = transaction.query_row(
-            "SELECT COUNT(*) FROM sqlite_master WHERE tbl_name='managed_session_execution_access'
-             AND type IN ('index','trigger') AND sql IS NOT NULL",
-            [],
-            |row| row.get(0),
-        )?;
-        if custom_objects != 0 {
-            return Err("session access migration found unsupported custom schema objects".into());
-        }
+        // Rebuilding the table drops its indexes and triggers, including the
+        // personal chat access guards. Restore their original definitions in
+        // this transaction so reopening an existing ledger retains its policy.
+        let schema_objects = transaction
+            .prepare(
+                "SELECT sql FROM sqlite_master WHERE tbl_name='managed_session_execution_access'
+                 AND type IN ('index','trigger') AND sql IS NOT NULL ORDER BY type,name",
+            )?
+            .query_map([], |row| row.get::<_, String>(0))?
+            .collect::<Result<Vec<_>, _>>()?;
         transaction.execute_batch(
             "CREATE TABLE managed_session_execution_access_upgrade(
                 session_id TEXT PRIMARY KEY REFERENCES managed_sessions(session_id) ON DELETE CASCADE,
@@ -2252,6 +2253,9 @@ fn migrate_managed_session_execution_access(connection: &Connection) -> Result<(
              ALTER TABLE managed_session_execution_access_upgrade
                 RENAME TO managed_session_execution_access;",
         )?;
+        for definition in schema_objects {
+            transaction.execute_batch(&definition)?;
+        }
     }
     transaction.commit()?;
     Ok(())
