@@ -41,7 +41,14 @@ function Invoke-AgentBuildPipeline {
     if ($Explain -or $DryRun) {
         return [pscustomobject]@{ schema = 'himind.build-plan.v1'; mode = $Mode; read_only = $true; root = $storageRoot;
             slot = Join-Path $storageRoot "slots\$slot\target"; source_hash = $source.hash; impact = $impact; plan=$plan;
-            steps = @($(if ($plan.frontend) { 'frontend dependencies/build/checks' }),$(if ($Mode -eq 'local') { 'Rust format; complete baseline admission (no current Rust tests)' } elseif ($plan.rust) { 'Rust check/selected tests (toolchain change may widen)' }),$(if ($plan.integration) { 'VS Code integration' }),$impact.script_checks,$(if ($Build) { 'freeze canonical four binaries' }));
+            steps = @(
+                if ($impact.script_checks.Count) { 'PowerShell syntax'; $impact.script_checks }
+                if ($plan.frontend) { 'frontend dependencies/build/checks' }
+                if ($Mode -eq 'local') { 'Rust format; complete baseline admission (no current Rust tests)' }
+                elseif ($plan.rust) { 'Rust check/selected tests (toolchain change may widen)' }
+                if ($plan.integration) { 'VS Code integration' }
+                if ($Build) { 'freeze canonical four binaries' }
+            );
             fallback = 'Unknown changes widen verification; missing or modified receipts/outputs execute again.' }
     }
     # A docs-only (or unchanged) development run must not require or start a
@@ -98,6 +105,9 @@ function Invoke-AgentBuildPipeline {
             $result['baseline'] = Assert-LocalVerificationBaseline $source.files $tools $BuildChannel $Configuration $runtime $baseline
             $plan.coverage = 'complete-baseline-plus-current-ui-adapter'
         }
+        # Fail cheap, independent validation before frontend preparation or Rust
+        # tests. Script receipts retain their own full inputs and original logs.
+        if ($impact.script_checks.Count) { Invoke-BuildScriptChecks $context $Repository $changes.changed $impact.script_checks $tools }
         $rustFiles = Select-BuildSource $source.files '^(src/|Cargo\.(toml|lock)$|build\.rs$|\.cargo/|tauri\.conf\.json$|icons/|capabilities/|contracts/|resources/|third-party/octop-gateway/)'
         $frontendFiles = Select-BuildSource $source.files '^frontend/'
         $supportFiles = Select-BuildSource $source.files '^scripts/(build|verify|verification-plan|check-build)'
@@ -199,7 +209,6 @@ function Invoke-AgentBuildPipeline {
                 Invoke-BuildCommand 'npm.cmd' @('test') $integration (Join-Path $context.evidence 'integration-tests.log')
             }
         }
-        if ($impact.script_checks.Count) { Invoke-BuildScriptChecks $context $Repository $changes.changed $impact.script_checks $tools }
         $buildIdentity = [ordered]@{ source=$source.hash; rust=$rustIdentity; frontend=$frontOutputHash;
             configuration=$Configuration; binaries=@('himind-agent','himind-agent-launcher','himind-agent-updater'); mcp=@{binary='himind-agent-mcp'; features=@('mcp-console')}; runtime=$runtime }
         $result.build_input_hash = Get-BuildHash $buildIdentity

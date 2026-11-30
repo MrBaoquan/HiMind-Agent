@@ -127,6 +127,19 @@ $sourceTwo.files['src/main.rs']='changed'
 Assert-Check ((Get-BuildHash $one) -ne (Get-BuildHash (Get-BuildTestIdentity $sourceTwo @{rustc='same'} $fixture 'local' 'same-ui' 'ALL'))) 'Rust input did not invalidate tests'
 Assert-Check ((Get-BuildHash $one) -ne (Get-BuildHash (Get-BuildTestIdentity $sourceOne @{rustc='changed'} $fixture 'local' 'same-ui' 'ALL'))) 'Tools did not invalidate tests'
 $results.Add('test-cache-content-tools-not-git-commit')
+$scriptSource = [pscustomobject]@{files=[ordered]@{'src/main.rs'='one';'scripts/check-build-pipeline.ps1'='first'}}
+$scriptIdentity = Get-BuildHash (Get-BuildTestIdentity $scriptSource @{rustc='same'} $fixture 'local' 'same-ui' 'ALL')
+$scriptSource.files['scripts/check-build-pipeline.ps1']='fixed parser fixture'
+Assert-Check ($scriptIdentity -eq (Get-BuildHash (Get-BuildTestIdentity $scriptSource @{rustc='same'} $fixture 'local' 'same-ui' 'ALL'))) 'Standalone validation change invalidated Rust tests'
+foreach ($input in @('scripts/runtime-workspace-permissions.ps1','scripts/build-pipeline.ps1','scripts/verification-plan.ps1','build.rs','tests/fixture.json','unknown/new-input')) {
+    $scriptSource.files[$input]='first'
+    $beforeIdentity = Get-BuildHash (Get-BuildTestIdentity $scriptSource @{rustc='same'} $fixture 'local' 'same-ui' 'ALL')
+    $scriptSource.files[$input]='changed'
+    Assert-Check ($beforeIdentity -ne (Get-BuildHash (Get-BuildTestIdentity $scriptSource @{rustc='same'} $fixture 'local' 'same-ui' 'ALL'))) "Required test input excluded: $input"
+}
+Assert-Check ((Get-BuildHash $one) -ne (Get-BuildHash (Get-BuildTestIdentity $sourceOne @{rustc='same'} $fixture 'local' 'changed-ui' 'ALL'))) 'Frontend output identity ignored'
+Assert-Check ((Get-BuildHash $one) -ne (Get-BuildHash (Get-BuildTestIdentity $sourceOne @{rustc='same'} $fixture 'local' 'same-ui' 'mission::'))) 'Test selector identity ignored'
+$results.Add('standalone-validator-reuse-runtime-harness-unknown-still-invalidated')
 $tree = Join-Path $root 'tree'
 [IO.Directory]::CreateDirectory($tree) | Out-Null
 $treeFile = Join-Path $tree 'input.txt'

@@ -145,6 +145,35 @@ $child=Get-Content (Join-Path $fixture 'second-process.json') -Raw|ConvertFrom-J
 Assert-Pipeline (@($child.steps | Where-Object disposition -ne 'REUSED').Count -eq 0) 'Different PowerShell process missed identical receipts'
 $checks.Add('independent-powershell-process-all-reused')
 
+# Isolated validators in this small fixture exercise gate ordering and receipts;
+# they do not stand in for the real Agent validation scripts or business tests.
+[IO.Directory]::CreateDirectory((Join-Path $repository 'scripts')) | Out-Null
+Write-Fixture 'scripts/check-build-support.ps1' 'param('
+Write-Fixture 'scripts/check-build-pipeline.ps1' 'param([string]$FixtureRoot)'
+$scriptPlan = Invoke-AgentBuildPipeline -Repository $repository -BuildRoot $storage -Mode candidate -Explain
+Assert-Pipeline ($scriptPlan.steps[0] -eq 'PowerShell syntax' -and @($scriptPlan.steps | Where-Object { $_ -isnot [string] }).Count -eq 0) 'Explain lost flat gate order'
+$syntaxFailure = $null
+try { Invoke-AgentBuildPipeline -Repository $repository -BuildRoot $storage -Mode candidate -Configuration debug } catch { $syntaxFailure = $_.Exception.Message }
+Assert-Pipeline ([bool]$syntaxFailure) 'Malformed script accepted'
+$latest = Get-ChildItem -LiteralPath (Join-Path $storage 'evidence') -Directory | Sort-Object Name -Descending | Select-Object -First 1
+$failedCheap = Get-Content -LiteralPath (Join-Path $latest.FullName 'result.json') -Raw | ConvertFrom-Json
+Assert-Pipeline ($failedCheap.steps.Count -eq 1 -and $failedCheap.steps[0].step -eq 'powershell-syntax' -and $failedCheap.steps[0].disposition -eq 'FAILED') 'Syntax failure reached expensive checks'
+Write-Fixture 'scripts/check-build-support.ps1' 'param([string]$FixtureRoot); throw "injected cheap gate failure"'
+$fixtureFailure = $null
+try { Invoke-AgentBuildPipeline -Repository $repository -BuildRoot $storage -Mode candidate -Configuration debug } catch { $fixtureFailure = $_.Exception.Message }
+Assert-Pipeline ([bool]$fixtureFailure) 'Failing isolated validator accepted'
+$latest = Get-ChildItem -LiteralPath (Join-Path $storage 'evidence') -Directory | Sort-Object Name -Descending | Select-Object -First 1
+$failedCheap = Get-Content -LiteralPath (Join-Path $latest.FullName 'result.json') -Raw | ConvertFrom-Json
+Assert-Pipeline ($failedCheap.steps[-1].step -eq 'check-build-support' -and $failedCheap.steps[-1].disposition -eq 'FAILED' -and @($failedCheap.steps | Where-Object step -match '^(rust|frontend|integration)-').Count -eq 0) 'Fixture failure reached expensive checks'
+Write-Fixture 'scripts/check-build-support.ps1' 'param([string]$FixtureRoot)'
+$scriptFixed = Invoke-AgentBuildPipeline -Repository $repository -BuildRoot $storage -Mode candidate -Configuration debug
+Assert-Pipeline ($scriptFixed.steps[0].step -eq 'powershell-syntax' -and ($scriptFixed.steps | Where-Object step -eq 'rust-tests-ALL').disposition -eq 'REUSED') 'Validator repair reran Rust tests or lost gate order'
+Write-Fixture 'scripts/check-build-support.ps1' 'param([string]$FixtureRoot); "fixture revision two" | Out-Null'
+$scriptRevised = Invoke-AgentBuildPipeline -Repository $repository -BuildRoot $storage -Mode candidate -Configuration debug
+Assert-Pipeline (($scriptRevised.steps | Where-Object step -eq 'check-build-support').disposition -eq 'EXECUTED' -and ($scriptRevised.steps | Where-Object step -eq 'rust-tests-ALL').disposition -eq 'REUSED') 'Changed validator reused its own stale receipt or invalidated Rust tests'
+$checks.Add('cheap-syntax-and-fixture-failures-before-expensive-checks')
+$checks.Add('validator-repair-and-revision-reuse-independent-rust-success')
+
 $firstManifest = Read-BuildManifest $hot.manifest -RequireVerification
 $executable = Join-Path (Split-Path -Parent $hot.manifest) 'himind-agent.exe'
 $executableHash = Get-BuildFileHash $executable

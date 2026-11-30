@@ -86,10 +86,14 @@ function Get-BuildChanges {
 
 function Get-BuildTestIdentity {
     param([object]$Source, [object]$Tools, [string]$Repository, [string]$Channel, [string]$FrontendHash, [string]$Selector)
-    # Commit is provenance, not a semantic test input. All executable inputs,
-    # tests, fixtures, script support and tool options remain conservative inputs.
+    # Commit is provenance, not a semantic test input. Only these audited,
+    # standalone validation drivers are covered by their own script receipts.
+    # Keep the executing harness, embedded runtime scripts and unknown inputs.
     $inputs = Select-BuildSource $Source.files '^(?!docs/|(?:README|AGENTS|CLAUDE)\.md$|\.github/copilot-instructions\.md$)'
-    return [ordered]@{ schema='himind.test-input.v2'; repository=$Repository; files=$inputs;
+    foreach ($driver in @('check-build-support','check-build-pipeline','check-build-cache','check-deploy-local','check-external-agent-package')) {
+        $inputs.Remove("scripts/$driver.ps1")
+    }
+    return [ordered]@{ schema='himind.test-input.v3'; repository=$Repository; files=$inputs;
         tools=$Tools; channel=$Channel; frontend=$FrontendHash; selector=$Selector; serial=$true }
 }
 
