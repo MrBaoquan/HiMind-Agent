@@ -29,6 +29,10 @@ pwsh -File scripts/build.ps1 -Mode local -BaselineManifest '<完整 candidate ve
 pwsh -File scripts/package.ps1 -ArtifactManifest '<build-manifest.verified-*.json>' -BuildRoot $env:HIMIND_BUILD_ROOT
 # 直接安装返回的 verified manifest；不调用 Cargo/rustc/npm。
 pwsh -File scripts/deploy-local.ps1 -ArtifactManifest '<build-manifest.verified-*.json>'
+# 开发期：编译当前工作树并直接装到本机；不跑全量、不产生验证收据。
+pwsh -File scripts/deploy-working-tree.ps1 -BaseRef '<任务起始提交>' -TestFilter 'api::client::tests'
+# 只想看影响面和测试选择，不编译不安装。
+pwsh -File scripts/deploy-working-tree.ps1 -BaseRef '<任务起始提交>' -DryRun
 # 显示可回收项；Apply 才删除。预算按实际项目大小调整。
 pwsh -File scripts/build-cache.ps1 -TargetBudgetBytes 40GB
 pwsh -File scripts/build-cache.ps1 -TargetBudgetBytes 40GB -Apply
@@ -44,6 +48,17 @@ affected/quick 使用开发增量，candidate/local 关闭增量并固定较小�
 机器预检会在安装依赖或编译之前检查 Windows x64、PowerShell、Git、Rust host target/format、Node/npm、Visual Studio C++ 工具、Windows SDK 和构建卷空间；缺项时打印安装/配置提示并停止。候选收据必须声明 external-clients 政策，旧 bundled Runtime 收据不可作为新制品的验证证明。
 
 构建根、Cargo/npm 缓存、验证收据、证据和 verified manifest 是本机数据。身份包含 repository、工具链和外部客户端政策；不要在开发机间复制或合并 `HIMIND_BUILD_ROOT`。每台机器独立运行 candidate 验证和构建；要传给另一台机器的是最终 package/installer，而不是带有绝对证据路径的 verified manifest。Git 分支和源码可通过团队正常 Git 流程同步。公钥可单独分发，签名私钥只留在受控签名环境。
+
+## 开发期直接安装
+
+`scripts/deploy-working-tree.ps1` 是开发期的常用入口：编译当前工作树并安装到本机生产目录，不运行完整候选，也不产生验证收据。它不替代正式发布门禁——正式发布前、大功能模块完成或需要对外分发时，仍用 `build.ps1` 生成 candidate，审计后用 `deploy-local.ps1` 安装同一 verified manifest。
+
+安装前门禁：机器与工具链校验；改动脚本的 PowerShell 语法；改动 Rust 文件的 `rustfmt --check`；定向 Rust 测试（测试编译即编译门禁；使用 `-SkipTests` 时由 release 构建承担编译门禁）。定向测试默认取 `verify.ps1 -Explain` 影响计划里的模块选择器，每个筛选器先 `--list` 断言匹配数大于零再单线程执行。影响计划没有定向入口（例如未分类的共享路径）时脚本直接拒绝，必须显式传 `-TestFilter`，或在别处已覆盖后传 `-SkipTests`；不会在零测试状态下静默安装。`-DryRun` 只输出影响面与选择结果。
+
+安装保留 `deploy-local.ps1` 的安全动作：部署锁；停机前证明监听端口属于已安装 Agent；四个二进制先备份；任一步失败自动恢复备份并重启旧版本。装后核验安装哈希、进程与端口身份、版本/渠道/commit、Dashboard Worker、更新签名信任根、Runtime 状态、能力目录和 MCP stdio 边界。
+
+产物与证据写入 `<build-root>/dev-install/<时间戳>-<源码哈希前12位>/`，包含 `build-record.json`、构建与测试日志、`artifacts/` 和 `result.json`；不写入 verified `artifacts/` 区域，不生成可部署 manifest。脚本强制 `HIMIND_BUILD_CHANNEL=local` 并嵌入官方更新/扩展公钥，安装版仍保留生产更新信任根。
+
 ## Python 环境
 
 在运行 Agent 的 Windows 账户下一次性执行 `uv python install 3.12`，使用 uv 默认受管目录。新开的终端和桌面 Agent 都能发现该目录，不需要改 PATH。直接运行仓库脚本使用同一机器预检；统一入口要求 PowerShell 7.3+，以完整传递 Python 命令行参数：
