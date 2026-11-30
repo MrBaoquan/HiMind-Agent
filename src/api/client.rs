@@ -418,7 +418,7 @@ pub fn heartbeat_with_runtime_installations(
     // local SVN configuration instead of authorizing Edge against a ghost.
     payload["svn_username"] = json!(svn_username.map(str::trim).unwrap_or(""));
     if let Some(items) = runtime_installations {
-        payload["runtime_installations"] = serde_json::to_value(items)?;
+        payload["runtime_installations"] = Value::Array(heartbeat_runtime_installations(items));
     }
     if let Some(settings) = remote_execution {
         payload["remote_execution"] = serde_json::to_value(settings)?;
@@ -440,6 +440,30 @@ pub fn heartbeat_with_runtime_installations(
     }
     response.error_for_status()?;
     Ok(true)
+}
+
+/// The Dashboard heartbeat contract accepts only `ready | unavailable |
+/// unsupported`; any other value rejects the whole heartbeat with HTTP 400 and
+/// takes the Agent offline. Local runtime states are richer than that closed
+/// set (a retired embedded runtime reports `retired`), so project each report
+/// onto the wire contract while keeping provider, version and capabilities
+/// intact. Never promote a non-executable local state to `ready`.
+fn heartbeat_runtime_installations(items: &[RuntimeInstallationReport]) -> Vec<Value> {
+    items
+        .iter()
+        .map(|report| {
+            let mut wire = serde_json::to_value(report).unwrap_or_else(|_| json!({}));
+            if let Some(object) = wire.as_object_mut() {
+                if !matches!(
+                    report.status.as_str(),
+                    "ready" | "unavailable" | "unsupported"
+                ) {
+                    object.insert("status".into(), json!("unsupported"));
+                }
+            }
+            wire
+        })
+        .collect()
 }
 
 pub fn poll_tasks(
@@ -895,5 +919,50 @@ mod tests {
         assert!(migrated.contains("credential_protected"));
         assert!(loaded.credential_updated_at > 0);
         let _ = fs::remove_file(path);
+    }
+
+    #[test]
+    fn heartbeat_projects_local_runtime_status_onto_the_wire_contract() {
+        use super::heartbeat_runtime_installations;
+        use crate::api::types::RuntimeInstallationReport;
+        use serde_json::json;
+
+        // Local states outside the Dashboard's closed set must not take the
+        // whole heartbeat offline; a retired runtime is not executable, so it
+        // is reported as `unsupported` rather than being promoted to `ready`.
+        let reports = vec![
+            RuntimeInstallationReport {
+                provider: "himind.builtin".into(),
+                version: String::new(),
+                status: "retired".into(),
+                capabilities: json!({"retired": true}),
+            },
+            RuntimeInstallationReport {
+                provider: "acp.codex".into(),
+                version: "1.12.0".into(),
+                status: "ready".into(),
+                capabilities: json!({"streaming": true}),
+            },
+            RuntimeInstallationReport {
+                provider: "personal.github-copilot".into(),
+                version: String::new(),
+                status: "unavailable".into(),
+                capabilities: json!({}),
+            },
+        ];
+        let wire = heartbeat_runtime_installations(&reports);
+        assert_eq!(wire.len(), 3);
+        for item in &wire {
+            let status = item["status"].as_str().expect("status is a string");
+            assert!(
+                matches!(status, "ready" | "unavailable" | "unsupported"),
+                "wire status {status:?} is outside the Dashboard contract"
+            );
+        }
+        assert_eq!(wire[0]["provider"], json!("himind.builtin"));
+        assert_eq!(wire[0]["status"], json!("unsupported"));
+        assert_eq!(wire[0]["capabilities"], json!({"retired": true}));
+        assert_eq!(wire[1]["status"], json!("ready"));
+        assert_eq!(wire[2]["status"], json!("unavailable"));
     }
 }
