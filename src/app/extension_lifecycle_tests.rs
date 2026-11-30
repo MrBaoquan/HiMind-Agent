@@ -110,6 +110,55 @@ fn plugin_input(draft: &crate::plugin_authoring::PluginDraft) -> ActivationInput
         workspace_root: draft.workspace_path.clone().unwrap(),
     }
 }
+
+#[test]
+fn deactivation_checks_pinned_identity_and_retires_missing_source_without_deleting_archive() {
+    let _lock = crate::store::paths::test_env_lock();
+    let env = Environment::new();
+    let draft = env.plugin("1.0.0");
+    crate::plugin_authoring::test(&draft.manifest.id, &draft.manifest.version).unwrap();
+    let draft =
+        crate::plugin_authoring::confirm(&draft.manifest.id, &draft.manifest.version).unwrap();
+    activate_plugin(plugin_input(&draft)).unwrap();
+    let store = ActivationStore::new(env.root.join("home/data/extension-activations.json"));
+    let mut receipt = store
+        .load()
+        .unwrap()
+        .into_values()
+        .find(|r| r.extension_id == draft.manifest.id)
+        .unwrap();
+    let missing = env.root.join("removed-source");
+    receipt.target.workspace_root = missing.to_string_lossy().into_owned();
+    store.record(&receipt).unwrap();
+    let make_input = |hash: String, workspace_root: PathBuf| DeactivationInput {
+        kind: ActivationKind::Plugin,
+        id: draft.manifest.id.clone(),
+        candidate_sha256: hash,
+        workspace_root,
+    };
+    let registry = env.root.join("home/plugin-development.json");
+    let before = fs::read(&registry).unwrap();
+    assert!(deactivate(make_input("0".repeat(64), missing.clone())).is_err());
+    assert!(deactivate(make_input(
+        draft.candidate_sha256.clone(),
+        env.root.join("foreign")
+    ))
+    .is_err());
+    assert_eq!(fs::read(&registry).unwrap(), before);
+    let result = deactivate(make_input(draft.candidate_sha256.clone(), missing.clone())).unwrap();
+    assert_eq!(result["retired"], true);
+    assert_eq!(result["receipt"]["status"], "retired");
+    assert!(!crate::capability::plugin::development_plugin_entries()
+        .iter()
+        .any(|(id, _)| id == &draft.manifest.id));
+    assert!(draft.candidate_path.is_file());
+    assert!(!missing.exists());
+    assert_eq!(
+        deactivate(make_input(draft.candidate_sha256.clone(), missing)).unwrap()["changed"],
+        false
+    );
+    env.assert_no_distribution_write();
+}
 fn workflow_input(draft: &crate::workflow::WorkflowDraft) -> ActivationInput {
     ActivationInput {
         id: draft.package_id.clone(),

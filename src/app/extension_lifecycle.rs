@@ -25,6 +25,91 @@ fn validate_id(id: &str) -> Result<(), Box<dyn Error>> {
 
 pub(crate) const CONTRACT_VERSION: &str = "1.0.0";
 
+/// Stop a pinned development activation, retaining its archive and audit receipt.
+/// A missing source directory must not make an orphaned activation undeletable.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct DeactivationInput {
+    pub kind: ActivationKind,
+    pub id: String,
+    pub candidate_sha256: String,
+    pub workspace_root: PathBuf,
+}
+
+pub(crate) fn deactivate(input: DeactivationInput) -> Result<Value, Box<dyn Error>> {
+    validate_id(&input.id)?;
+    crate::extension_contracts::validate_sha256("candidate_sha256", &input.candidate_sha256)?;
+    if !input.workspace_root.is_absolute()
+        || !matches!(
+            input.kind,
+            ActivationKind::Plugin | ActivationKind::Skill | ActivationKind::Workflow
+        )
+    {
+        return Err(
+            "deactivation requires an absolute workspace and plugin, skill or workflow kind".into(),
+        );
+    }
+    let _lock = operation_lock(input.kind, &input.id)?;
+    let profile = crate::store::paths::profile_name();
+    let store = ActivationStore::new(
+        crate::store::paths::agent_home().join("data/extension-activations.json"),
+    );
+    let mut active = store
+        .load()?
+        .into_values()
+        .find(|receipt| {
+            receipt.kind == input.kind
+                && receipt.extension_id == input.id
+                && receipt.target.profile == profile
+                && super::extension_activation::ensure_receipt_workspace(
+                    receipt,
+                    &input.workspace_root,
+                )
+                .is_ok()
+        })
+        .ok_or("development activation does not belong to this workspace")?;
+    if !active
+        .candidate_sha256
+        .eq_ignore_ascii_case(&input.candidate_sha256)
+    {
+        return Err("active candidate changed; inspect its receipt before deactivation".into());
+    }
+    if active.status == ActivationStatus::Retired {
+        return Ok(json!({"retired":true,"changed":false,"receipt":active}));
+    }
+    if active.status != ActivationStatus::Active {
+        return Err("only an active development candidate can be deactivated".into());
+    }
+    match input.kind {
+        ActivationKind::Plugin => {
+            crate::capability::plugin::unregister_development_plugin(&input.id)?
+        }
+        ActivationKind::Skill => crate::skill::development::unregister_skill(&input.id)?,
+        ActivationKind::Workflow => {
+            crate::workflow::retire_workflow(&input.id)?;
+        }
+        _ => unreachable!(),
+    }
+    if crate::extension_projects::list()?
+        .iter()
+        .any(|project| project.id == active.project_id)
+    {
+        crate::extension_projects::remove(&active.project_id)?;
+    }
+    active.status = ActivationStatus::Retired;
+    active.updated_at = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)?
+        .as_millis()
+        .to_string();
+    for surface in &mut active.surfaces {
+        surface.state = super::extension_activation::ActivationSurfaceState::Skipped;
+        surface.detail = "Development activation retired; archive and history retained".into();
+    }
+    store.record(&active)?;
+    crate::capability::service::invalidate_capability_discovery();
+    Ok(json!({"retired":true,"changed":true,"receipt":active}))
+}
+
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct ActivationInput {

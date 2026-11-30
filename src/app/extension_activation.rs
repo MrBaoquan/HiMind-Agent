@@ -278,6 +278,7 @@ pub(crate) enum ActivationStatus {
     Active,
     Partial,
     RolledBack,
+    Retired,
     Failed,
 }
 

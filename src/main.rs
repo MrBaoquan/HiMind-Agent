@@ -2317,6 +2317,14 @@ fn draft_confirm_value(
 /// provenance.  Every action returns the same JSON the UI consumes.
 fn run_extension_cli(options: &Options, arguments: &[String]) -> Result<(), Box<dyn Error>> {
     match arguments {
+        [action, input_path] if action == "deactivate" => {
+            let path = input_path.strip_prefix('@').unwrap_or(input_path);
+            let input = serde_json::from_slice(&std::fs::read(path)?)?;
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&app::extension_lifecycle::deactivate(input)?)?
+            );
+        }
         // 提审链路：列出草稿与提交状态，便于验收与排障，不必依赖 GUI。
         [group, action] if group == "draft" && action == "list" => {
             let drafts = serde_json::json!({
