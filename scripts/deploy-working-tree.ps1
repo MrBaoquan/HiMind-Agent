@@ -86,6 +86,7 @@ if (-not $StatePath) { $StatePath = Join-Path $AgentHome 'data/agent-state.json'
 $buildRootLock = $null
 $deploymentLock = $null
 $buildEnvironment = $null
+$previousMode = $null
 $result = [ordered]@{
     schema = 'himind.dev-install.v1'
     result = 'FAILED'
@@ -138,6 +139,7 @@ function Start-AgentProcess([string]$Executable, [string]$Evidence) {
     $stdout = Join-Path $logDirectory "deploy-agent-$stamp.stdout.log"
     $stderr = Join-Path $logDirectory "deploy-agent-$stamp.stderr.log"
     $arguments = @('--api', $ApiBase, '--local-app', '--local-port', "$LocalPort", '--show', '--state', "`"$StatePath`"")
+    if ($previousMode) { $arguments += @('--mode', $previousMode) }
     $process = Start-Process -FilePath $Executable -ArgumentList $arguments -PassThru -WindowStyle Hidden -RedirectStandardOutput $stdout -RedirectStandardError $stderr
     [pscustomobject]@{ process = $process; stdout = $stdout; stderr = $stderr }
 }
@@ -151,6 +153,29 @@ function Wait-AgentHealthy([int]$Seconds = 60) {
         } catch { }
     }
     return $null
+}
+function Test-AgentServiceHealth($Health, [string]$PreviousMode) {
+    if (-not $Health.local_service_online -or ($PreviousMode -and $Health.mode -ne $PreviousMode)) { return $false }
+    switch ($Health.mode) {
+        'connected' { return $Health.dashboard_worker_expected -and $Health.dashboard_worker_state -eq 'online' }
+        'independent' { return -not $Health.dashboard_worker_expected -and $Health.dashboard_worker_state -eq 'not_applicable' }
+        default { return $false }
+    }
+}
+function Get-McpToolInventory {
+    $tools = [Collections.Generic.List[string]]::new()
+    $cursors = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+    $parameters = @{}
+    do {
+        $page = Invoke-Rpc 'tools/list' $parameters
+        foreach ($tool in $page.tools) { $tools.Add([string]$tool.name) }
+        $cursor = [string]$page.nextCursor
+        if ($cursor -and (-not $cursors.Add($cursor) -or $cursors.Count -gt 64)) {
+            throw 'MCP tools/list did not complete within the cursor limit'
+        }
+        $parameters = @{ cursor = $cursor }
+    } while ($cursor)
+    return [pscustomobject]@{ names = @($tools.ToArray()); pages = ($cursors.Count + 1) }
 }
 function Invoke-Captured([string]$File, [string[]]$Arguments) {
     $info = [Diagnostics.ProcessStartInfo]::new()
@@ -197,12 +222,6 @@ try {
     $selectors = @($plan.impact.selectors | Where-Object { $_ -and $_ -ne 'ALL' })
     $result.impact = $plan.impact
     $result.plan = $plan.plan
-    if ($DryRun) {
-        $result.result = 'DRY-RUN'
-        return [pscustomobject]$result
-    }
-    $machine = Assert-BuildMachineReady $Repository $storageRoot -RequirePython:(-not $SkipTests)
-    $result.machine = @{ tools = $machine.tool_versions; os = $machine.host; python = $machine.python }
     # Impact selectors are only a starting point. An unknown/shared change must
     # be covered explicitly, never silently installed without any test.
     # Always keep this an array: an if-statement that yields @() collapses to
@@ -210,9 +229,20 @@ try {
     $filters = @()
     if ($TestFilter.Count) { $filters = @($TestFilter) }
     elseif (-not $SkipTests) { $filters = @($selectors) }
+    if ($filters -contains 'ALL' -or @($filters | Where-Object { $_.StartsWith('-') }).Count) {
+        throw 'Use explicit Cargo test name filters. ALL and command options are unsupported in a development install.'
+    }
+    $result.test_filters = $filters
+    $result.full_tests = $false
+    if ($DryRun) {
+        $result.result = 'DRY-RUN'
+        return [pscustomobject]$result
+    }
     if (-not $filters.Count -and -not $SkipTests) {
         throw 'The impact plan selected no targeted test filter for these changes. Pass -TestFilter <cargo filter> or -SkipTests after covering the change elsewhere.'
     }
+    $machine = Assert-BuildMachineReady $Repository $storageRoot -RequirePython:($filters.Count -gt 0)
+    $result.machine = @{ tools = $machine.tool_versions; os = $machine.host; python = $machine.python }
 
     $stamp = [DateTime]::UtcNow.ToString('yyyyMMddTHHmmss') + '-' + $source.hash.Substring(0, 12)
     $evidence = Join-Path $storageRoot "dev-install\$stamp"
@@ -325,7 +355,14 @@ try {
     if ($runningPid) {
         $owner = Get-CimInstance Win32_Process -Filter "ProcessId=$runningPid"
         Assert-Check 'port-owner' ($owner.ExecutablePath -eq $targets['himind-agent.exe']) $owner.ExecutablePath
+        if ($before) {
+            Assert-Check 'previous-profile' ($before.profile -eq $AgentProfile) $before.profile
+            Assert-Check 'previous-mode' ($before.mode -in @('connected', 'independent')) $before.mode
+            $previousMode = [string]$before.mode
+        }
     }
+    $currentSource = Get-BuildSource $Repository
+    Assert-Check 'source-unchanged' ($currentSource.hash -eq $source.hash -and $currentSource.commit -eq $source.commit) $currentSource.hash
     $stamp = (Get-Date -Format 'yyyyMMdd-HHmmss') + '-dev'
     $backups = @()
     foreach ($name in $targets.Keys) {
@@ -367,9 +404,9 @@ try {
         $health = Invoke-RestMethod "http://127.0.0.1:$LocalPort/health" -TimeoutSec 5
     }
     Write-BuildJson (Join-Path $evidence 'http-health-settled.json') $health
-    Assert-Check 'dashboard-worker' ($health.mode -eq 'connected' -and $health.local_service_online -and $health.dashboard_worker_expected -and $health.dashboard_worker_state -eq 'online') @{ mode = $health.mode; worker = $health.dashboard_worker_state; reason = $health.dashboard_worker_reason_code; error = $health.dashboard_worker_error }
+    Assert-Check 'dashboard-worker' (Test-AgentServiceHealth $health $previousMode) @{ mode = $health.mode; previous_mode = $previousMode; worker = $health.dashboard_worker_state; reason = $health.dashboard_worker_reason_code; error = $health.dashboard_worker_error }
     Assert-Check 'update-trust' ($health.agent_update_signature_required -and $health.agent_update_trusted_key_ids -contains 'himind-production-2026') $health.agent_update_trusted_key_ids
-    $common = @('--profile', $AgentProfile, '--state', $StatePath, '--mode', 'connected', '--api', $ApiBase)
+    $common = @('--profile', $AgentProfile, '--state', $StatePath, '--mode', $health.mode, '--api', $ApiBase)
     $runtimeStatus = Invoke-AgentCli 'runtime-status' $targets['himind-agent.exe'] ($common + @('runtime','status')) $evidence
     Assert-Check 'builtin-runtime-retired' ($runtimeStatus.status -eq 'retired') @{ provider = $runtimeStatus.provider; status = $runtimeStatus.status }
     $providers = @(Invoke-AgentCli 'runtime-providers' $targets['himind-agent.exe'] ($common + @('runtime','providers')) $evidence)
@@ -416,8 +453,8 @@ try {
         Assert-Check 'mcp-initialize' ($initialized.serverInfo.name -eq 'himind-agent' -and $initialized.serverInfo.version -eq $version) $initialized.serverInfo
         $mcp.StandardInput.WriteLine('{"jsonrpc":"2.0","method":"notifications/initialized"}')
         $mcp.StandardInput.Flush()
-        $tools = Invoke-Rpc 'tools/list' @{}
-        Assert-Check 'mcp-bootstrap-tools' ($tools.tools.name -contains 'system.health' -and $tools.tools.name -contains 'system.capability.activate') @{ count = @($tools.tools).Count }
+        $tools = Get-McpToolInventory
+        Assert-Check 'mcp-bootstrap-tools' ($tools.names -contains 'system.health' -and $tools.names -contains 'system.capability.activate') @{ count = $tools.names.Count; pages = $tools.pages }
         $mcpHealth = Invoke-McpTool 'system.health' @{}
         Write-BuildJson (Join-Path $evidence 'mcp-health.json') $mcpHealth
         Assert-Check 'mcp-identity' ($mcpHealth.version -eq $version -and $mcpHealth.build.channel -eq 'local' -and $source.commit.StartsWith([string]$mcpHealth.build.commit) -and (Split-Path -Parent $mcpHealth.executable_path) -eq $versionDirectory) $mcpHealth.build

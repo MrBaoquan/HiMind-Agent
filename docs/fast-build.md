@@ -56,6 +56,7 @@ affected/quick 使用开发增量，candidate/local 关闭增量并固定较小�
 安装前门禁：机器与工具链校验；改动脚本的 PowerShell 语法；改动 Rust 文件的 `rustfmt --check`；定向 Rust 测试（测试编译即编译门禁；使用 `-SkipTests` 时由 release 构建承担编译门禁）。定向测试默认取 `verify.ps1 -Explain` 影响计划里的模块选择器，每个筛选器先 `--list` 断言匹配数大于零再单线程执行。影响计划没有定向入口（例如未分类的共享路径）时脚本直接拒绝，必须显式传 `-TestFilter`，或在别处已覆盖后传 `-SkipTests`；不会在零测试状态下静默安装。`-DryRun` 只输出影响面与选择结果。
 
 安装保留 `deploy-local.ps1` 的安全动作：部署锁；停机前证明监听端口属于已安装 Agent；四个二进制先备份；任一步失败自动恢复备份并重启旧版本。装后核验安装哈希、进程与端口身份、版本/渠道/commit、Dashboard Worker、更新签名信任根、Runtime 状态、能力目录和 MCP stdio 边界。
+已有实例运行时，开发安装沿用其运行模式。连接模式要求 Dashboard Worker 在线，独立模式要求本地服务在线且 Worker 显示 `not_applicable`。停机前还会核对制品对应的工作树哈希。`-DryRun` 中的 `test_filters` 和 `full_tests` 显示开发安装实际选择的验证范围。
 
 产物与证据写入 `<build-root>/dev-install/<时间戳>-<源码哈希前12位>/`，包含 `build-record.json`、构建与测试日志、`artifacts/` 和 `result.json`；不写入 verified `artifacts/` 区域，不生成可部署 manifest。脚本强制 `HIMIND_BUILD_CHANNEL=local` 并嵌入官方更新/扩展公钥，安装版仍保留生产更新信任根。
 
