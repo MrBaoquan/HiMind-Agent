@@ -1,0 +1,448 @@
+//! Native DeepSeek Harness client wiring.
+//!
+//! The managed ACP connection gets its route from the Agent at launch. The
+//! separately installed client reads `~/.dsh/profiles/<name>/cordis.patch.yml`
+//! plus its own credential store instead, so a model distributed to DeepSeek
+//! Harness stays invisible there unless this file writes the same shape the
+//! client's "Add model provider" page writes: a route under `llm-pi-ai`'s
+//! `providers`, the key in `.env` and `.credentials.yaml`, and the start model
+//! in `agent-default-model`.
+//!
+//! Only HiMind's own entries are touched. Other providers, other config keys
+//! and the user's comments are preserved, and every file is backed up before a
+//! write.
+use serde_json::Value;
+use serde_yaml::{Mapping, Value as Yaml};
+use std::error::Error;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+pub(crate) const ROUTE: &str = "himind";
+const ROUTE_ENV: &str = "HIMIND_DSH_KEY";
+const ROUTE_NAME: &str = "HiMind";
+const PI_ROW: &str = "llm-pi-ai";
+const PI_PLUGIN: &str = "@deepseek-ai/dsh-llm-pi-ai";
+const DEFAULT_ROW: &str = "agent-default-model";
+const DEFAULT_PLUGIN: &str = "@deepseek-ai/dsh-agent-default-model";
+const STREAM_IDLE_MS: u64 = 600_000;
+
+/// DSH home of the separately installed client (`DSH_HOME`, else `~/.dsh`).
+pub(crate) fn home() -> Option<PathBuf> {
+    if let Some(value) = std::env::var_os("DSH_HOME") {
+        let path = PathBuf::from(value);
+        if path.is_absolute() {
+            return Some(path);
+        }
+    }
+    std::env::var_os("USERPROFILE")
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute())
+        .map(|path| path.join(".dsh"))
+}
+
+fn profile_patches(home: &Path) -> Vec<PathBuf> {
+    let mut patches = Vec::new();
+    if let Ok(entries) = fs::read_dir(home.join("profiles")) {
+        for entry in entries.flatten() {
+            let patch = entry.path().join("cordis.patch.yml");
+            if patch.is_file() {
+                patches.push(patch);
+            }
+        }
+    }
+    patches.sort();
+    patches
+}
+
+fn key(name: &str) -> Yaml {
+    Yaml::String(name.to_string())
+}
+
+fn ensure_mapping(value: &mut Yaml) -> &mut Mapping {
+    if !value.is_mapping() {
+        *value = Yaml::Mapping(Mapping::new());
+    }
+    value.as_mapping_mut().expect("mapping")
+}
+
+fn item_mut<'a>(items: &'a mut Vec<Yaml>, id: &str, plugin: &str) -> &'a mut Mapping {
+    let position = items.iter().position(|item| {
+        item.as_mapping()
+            .and_then(|map| map.get(key("id")))
+            .and_then(Yaml::as_str)
+            == Some(id)
+    });
+    let index = match position {
+        Some(index) => index,
+        None => {
+            let mut item = Mapping::new();
+            item.insert(key("id"), Yaml::String(id.into()));
+            item.insert(key("name"), Yaml::String(plugin.into()));
+            items.push(Yaml::Mapping(item));
+            items.len() - 1
+        }
+    };
+    ensure_mapping(&mut items[index])
+}
+
+fn route_models(route: &Value, declared: &[String]) -> Vec<Yaml> {
+    let mut models = Vec::new();
+    if let Some(items) = route.get("models").and_then(Value::as_array) {
+        for item in items {
+            let mut model = Mapping::new();
+            match item {
+                Value::String(id) => {
+                    model.insert(key("id"), Yaml::String(id.clone()));
+                }
+                Value::Object(fields) => {
+                    if let Some(id) = fields.get("id").and_then(Value::as_str) {
+                        model.insert(key("id"), Yaml::String(id.into()));
+                    }
+                    for (name, value) in fields {
+                        if name == "id" {
+                            continue;
+                        }
+                        if let Some(number) = value.as_u64() {
+                            model.insert(key(name), Yaml::Number(number.into()));
+                        }
+                    }
+                }
+                _ => continue,
+            }
+            if model.contains_key(key("id")) {
+                models.push(Yaml::Mapping(model));
+            }
+        }
+    }
+    if models.is_empty() {
+        for id in declared {
+            let mut model = Mapping::new();
+            model.insert(key("id"), Yaml::String(id.clone()));
+            models.push(Yaml::Mapping(model));
+        }
+    }
+    models
+}
+
+fn route_value(route: &Value, models: &[String]) -> Result<Yaml, Box<dyn Error>> {
+    let api = match route.get("api").and_then(Value::as_str).unwrap_or_default() {
+        "openai-chat" => "openai-completions",
+        "openai-responses" => "openai-responses",
+        "anthropic" => "anthropic-messages",
+        other => return Err(format!("DeepSeek Harness 暂不支持该协议：{other}").into()),
+    };
+    let base_url = route
+        .get("baseURL")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    if base_url.trim().is_empty() {
+        return Err("DeepSeek Harness 的来源缺少 baseURL".into());
+    }
+    let mut value = Mapping::new();
+    value.insert(key("displayName"), Yaml::String(ROUTE_NAME.into()));
+    value.insert(key("apiKeyEnv"), Yaml::String(ROUTE_ENV.into()));
+    value.insert(key("api"), Yaml::String(api.into()));
+    value.insert(key("baseURL"), Yaml::String(base_url.into()));
+    value.insert(key("models"), Yaml::Sequence(route_models(route, models)));
+    value.insert(
+        key("streamIdleTimeoutMs"),
+        Yaml::Number(STREAM_IDLE_MS.into()),
+    );
+    Ok(Yaml::Mapping(value))
+}
+
+fn backup_and_write(path: &Path, content: &[u8]) -> Result<(), Box<dyn Error>> {
+    if let Ok(previous) = fs::read(path) {
+        let backup = crate::store::atomic_file::backup_path(path);
+        crate::store::atomic_file::write_without_backup(&backup, &previous)?;
+    }
+    crate::store::atomic_file::atomic_write(path, content)?;
+    Ok(())
+}
+
+fn write_patch(path: &Path, items: &[Yaml]) -> Result<(), Box<dyn Error>> {
+    let body = serde_yaml::to_string(&items)?;
+    let text =
+        format!("# HiMind: 本文件由 HiMind 维护 hiMind 路由；其余条目与用户配置保持原样。\n{body}");
+    backup_and_write(path, text.as_bytes())
+}
+
+fn upsert_env(path: &Path, token: &str) -> Result<(), Box<dyn Error>> {
+    let text = fs::read_to_string(path).unwrap_or_default();
+    let prefix = format!("{ROUTE_ENV}=");
+    let mut lines: Vec<String> = text.lines().map(str::to_string).collect();
+    let mut replaced = false;
+    for line in lines.iter_mut() {
+        if line.starts_with(&prefix) {
+            *line = format!("{prefix}{token}");
+            replaced = true;
+        }
+    }
+    if !replaced {
+        lines.push(format!("{prefix}{token}"));
+    }
+    let mut text = lines.join("\n");
+    text.push('\n');
+    backup_and_write(path, text.as_bytes())
+}
+
+fn upsert_credentials(path: &Path, token: &str) -> Result<(), Box<dyn Error>> {
+    let text = fs::read_to_string(path).unwrap_or_default();
+    let mut root: Yaml = if text.trim().is_empty() {
+        Yaml::Mapping(Mapping::new())
+    } else {
+        serde_yaml::from_str(&text)?
+    };
+    let mapping = ensure_mapping(&mut root);
+    let refs = mapping
+        .entry(key("refs"))
+        .or_insert_with(|| Yaml::Mapping(Mapping::new()));
+    ensure_mapping(refs).insert(key(ROUTE_ENV), Yaml::String(token.into()));
+    let body = serde_yaml::to_string(&root)?;
+    backup_and_write(path, body.as_bytes())
+}
+
+fn remove_from_text(path: &Path, token: &str) -> Result<(), Box<dyn Error>> {
+    let text = fs::read_to_string(path).unwrap_or_default();
+    let prefix = format!("{ROUTE_ENV}=");
+    let kept: Vec<&str> = text
+        .lines()
+        .filter(|line| !(line.starts_with(&prefix) && &line[prefix.len()..] == token))
+        .collect();
+    if kept.len() == text.lines().count() {
+        return Ok(());
+    }
+    let mut body = kept.join("\n");
+    body.push('\n');
+    backup_and_write(path, body.as_bytes())
+}
+
+fn remove_from_credentials(path: &Path, token: &str) -> Result<(), Box<dyn Error>> {
+    let Ok(text) = fs::read_to_string(path) else {
+        return Ok(());
+    };
+    let Ok(mut root) = serde_yaml::from_str::<Yaml>(&text) else {
+        return Ok(());
+    };
+    let Some(mapping) = root.as_mapping_mut() else {
+        return Ok(());
+    };
+    let Some(refs) = mapping.get_mut(key("refs")) else {
+        return Ok(());
+    };
+    let Some(refs) = refs.as_mapping_mut() else {
+        return Ok(());
+    };
+    if refs.get(key(ROUTE_ENV)).and_then(Yaml::as_str) != Some(token) {
+        return Ok(());
+    }
+    refs.remove(key(ROUTE_ENV));
+    let body = serde_yaml::to_string(&root)?;
+    backup_and_write(path, body.as_bytes())
+}
+
+/// Wire the separately installed client to this source. Returns the patched
+/// profile files; an absent DSH home is a no-op.
+pub(super) fn apply(
+    home: &Path,
+    route: &Value,
+    models: &[String],
+    default_model: &str,
+    token: &str,
+) -> Result<Vec<PathBuf>, Box<dyn Error>> {
+    if !home.is_dir() {
+        return Ok(Vec::new());
+    }
+    let value = route_value(route, models)?;
+    let patches = profile_patches(home);
+    let mut written = Vec::new();
+    for path in &patches {
+        let previous = fs::read_to_string(path)?;
+        let mut items: Vec<Yaml> = if previous.trim().is_empty() {
+            Vec::new()
+        } else {
+            serde_yaml::from_str(&previous)?
+        };
+        {
+            let item = item_mut(&mut items, PI_ROW, PI_PLUGIN);
+            let config = item
+                .entry(key("config"))
+                .or_insert_with(|| Yaml::Mapping(Mapping::new()));
+            let providers = ensure_mapping(config)
+                .entry(key("providers"))
+                .or_insert_with(|| Yaml::Mapping(Mapping::new()));
+            ensure_mapping(providers).insert(key(ROUTE), value.clone());
+        }
+        {
+            let item = item_mut(&mut items, DEFAULT_ROW, DEFAULT_PLUGIN);
+            let config = item
+                .entry(key("config"))
+                .or_insert_with(|| Yaml::Mapping(Mapping::new()));
+            let config = ensure_mapping(config);
+            config.insert(key("provider"), Yaml::String(ROUTE.into()));
+            config.insert(key("model"), Yaml::String(default_model.into()));
+        }
+        write_patch(path, &items)?;
+        written.push(path.clone());
+    }
+    upsert_env(&home.join(".env"), token)?;
+    upsert_credentials(&home.join(".credentials.yaml"), token)?;
+    Ok(written)
+}
+
+/// Take HiMind's route back out. User entries and other providers stay.
+pub(super) fn remove(home: &Path) -> Result<Vec<PathBuf>, Box<dyn Error>> {
+    let mut written = Vec::new();
+    for path in profile_patches(home) {
+        let Ok(previous) = fs::read_to_string(&path) else {
+            continue;
+        };
+        let Ok(mut items) = serde_yaml::from_str::<Vec<Yaml>>(&previous) else {
+            continue;
+        };
+        let mut changed = false;
+        if let Some(index) = items.iter().position(|item| {
+            item.as_mapping()
+                .and_then(|map| map.get(key("id")))
+                .and_then(Yaml::as_str)
+                == Some(PI_ROW)
+        }) {
+            if let Some(config) = items[index]
+                .as_mapping_mut()
+                .and_then(|item| item.get_mut(key("config")))
+                .and_then(Yaml::as_mapping_mut)
+                .and_then(|config| config.get_mut(key("providers")))
+                .and_then(Yaml::as_mapping_mut)
+            {
+                if config.remove(key(ROUTE)).is_some() {
+                    changed = true;
+                }
+            }
+        }
+        if let Some(index) = items.iter().position(|item| {
+            item.as_mapping()
+                .and_then(|map| map.get(key("id")))
+                .and_then(Yaml::as_str)
+                == Some(DEFAULT_ROW)
+        }) {
+            if let Some(config) = items[index]
+                .as_mapping_mut()
+                .and_then(|item| item.get_mut(key("config")))
+                .and_then(Yaml::as_mapping_mut)
+            {
+                if config.get(key("provider")).and_then(Yaml::as_str) == Some(ROUTE) {
+                    config.remove(key("provider"));
+                    config.remove(key("model"));
+                    changed = true;
+                }
+            }
+        }
+        if changed {
+            write_patch(&path, &items)?;
+            written.push(path);
+        }
+    }
+    let token = fs::read_to_string(home.join(".env"))
+        .ok()
+        .and_then(|text| {
+            text.lines().find_map(|line| {
+                line.strip_prefix(&format!("{ROUTE_ENV}="))
+                    .map(str::to_string)
+            })
+        })
+        .or_else(|| {
+            fs::read_to_string(home.join(".credentials.yaml"))
+                .ok()
+                .and_then(|text| {
+                    serde_yaml::from_str::<Yaml>(&text).ok().and_then(|root| {
+                        root.as_mapping()
+                            .and_then(|map| map.get(key("refs")))
+                            .and_then(Yaml::as_mapping)
+                            .and_then(|refs| refs.get(key(ROUTE_ENV)))
+                            .and_then(Yaml::as_str)
+                            .map(str::to_string)
+                    })
+                })
+        });
+    if let Some(token) = token {
+        remove_from_text(&home.join(".env"), &token)?;
+        remove_from_credentials(&home.join(".credentials.yaml"), &token)?;
+    }
+    Ok(written)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn fixture() -> (PathBuf, PathBuf) {
+        let root = std::env::temp_dir().join(format!(
+            "himind-dsh-native-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let profile = root.join("profiles/desktop");
+        fs::create_dir_all(&profile).unwrap();
+        let patch = profile.join("cordis.patch.yml");
+        fs::write(
+            &patch,
+            "- id: llm-pi-ai\n  name: \"@deepseek-ai/dsh-llm-pi-ai\"\n  config:\n    providers:\n      opencode-go:\n        apiKeyEnv: OPENCODE_GO_API_KEY\n- id: agent-default-model\n  config:\n    provider: opencode-go\n    model: deepseek-v4.1-flash\n- id: ui-chat\n  config:\n    transcriptView: detailed\n",
+        )
+        .unwrap();
+        fs::write(root.join(".env"), "OPENCODE_GO_API_KEY=oc_sk_existing\n").unwrap();
+        fs::write(
+            root.join(".credentials.yaml"),
+            "version: 1\nrefs:\n  OPENCODE_GO_API_KEY: oc_sk_existing\n",
+        )
+        .unwrap();
+        (root, patch)
+    }
+
+    #[test]
+    fn writes_route_default_and_credentials_without_touching_the_users_entries() {
+        let (root, patch) = fixture();
+        let route = json!({
+            "api": "openai-responses",
+            "baseURL": "https://vectide.cn/v1",
+            "models": [{"id": "deepseek-v4.1-flash-1017"}, {"id": "deepseek-v4.1-flash"}]
+        });
+        let written = apply(
+            &root,
+            &route,
+            &["deepseek-v4.1-flash-1017".into()],
+            "deepseek-v4.1-flash-1017",
+            "sk-test-token",
+        )
+        .unwrap();
+        assert_eq!(written.len(), 1);
+        let text = fs::read_to_string(&patch).unwrap();
+        assert!(text.contains("opencode-go"));
+        assert!(text.contains("OPENCODE_GO_API_KEY"));
+        assert!(text.contains("himind"));
+        assert!(text.contains("https://vectide.cn/v1"));
+        assert!(text.contains("deepseek-v4.1-flash-1017"));
+        assert!(text.contains("transcriptView"));
+        assert!(fs::read_to_string(root.join(".env"))
+            .unwrap()
+            .contains("HIMIND_DSH_KEY=sk-test-token"));
+        assert!(fs::read_to_string(root.join(".credentials.yaml"))
+            .unwrap()
+            .contains("HIMIND_DSH_KEY: sk-test-token"));
+
+        remove(&root).unwrap();
+        let text = fs::read_to_string(&patch).unwrap();
+        assert!(!text.contains("himind"));
+        assert!(text.contains("opencode-go"));
+        assert!(!fs::read_to_string(root.join(".env"))
+            .unwrap()
+            .contains("HIMIND_DSH_KEY"));
+        assert!(!fs::read_to_string(root.join(".credentials.yaml"))
+            .unwrap()
+            .contains("HIMIND_DSH_KEY"));
+        let _ = fs::remove_dir_all(root);
+    }
+}

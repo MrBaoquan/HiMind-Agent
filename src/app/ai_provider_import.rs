@@ -27,6 +27,7 @@ pub(crate) mod client_source;
 mod client_sqlite;
 mod client_transaction;
 pub(crate) mod deepseek_harness;
+pub(crate) mod deepseek_harness_native;
 mod gateway_access;
 mod gateway_registration;
 mod route_priority;

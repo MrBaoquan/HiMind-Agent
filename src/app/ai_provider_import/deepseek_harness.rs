@@ -439,6 +439,22 @@ fn import_registered_with_revision(
             if read_optional(&path)?.as_deref() != Some(bytes.as_slice()) {
                 return Err("模型来源已被其他操作修改，请重新核对".into());
             }
+            // The separately installed client keeps its own provider file.
+            // Wire it to the same source so the model is visible there too;
+            // a partial write is undone before the source/binding rollback.
+            #[cfg(not(test))]
+            if let Some(home) = super::deepseek_harness_native::home() {
+                if let Err(error) = super::deepseek_harness_native::apply(
+                    &home,
+                    &source.route,
+                    &source.models,
+                    &source.default_model,
+                    &credential.api_key,
+                ) {
+                    let _ = super::deepseek_harness_native::remove(&home);
+                    return Err(format!("DeepSeek Harness 客户端配置写入失败：{error}").into());
+                }
+            }
             Ok(())
         })();
         if let Err(error) = outcome {
@@ -524,6 +540,10 @@ pub(crate) fn cancel_registration(
             }
             remove_client_file(&source_path)?;
             backup_path = backup.to_string_lossy().into_owned();
+            #[cfg(not(test))]
+            if let Some(home) = super::deepseek_harness_native::home() {
+                let _ = super::deepseek_harness_native::remove(&home);
+            }
         }
         if let Some(bytes) = binding_update.as_deref() {
             let update = (|| -> Result<(), Box<dyn Error>> {

@@ -62,7 +62,7 @@ impl ExecutionAccess {
 }
 
 pub(crate) fn runtime_home() -> PathBuf {
-    crate::store::paths::agent_home().join("deepseek-harness")
+    crate::store::paths::agent_home().join("dsh-acp")
 }
 
 pub(crate) fn installation_report() -> crate::api::types::RuntimeInstallationReport {
@@ -333,23 +333,26 @@ impl Installation {
         access: ExecutionAccess,
     ) -> Result<Command, String> {
         let managed = runtime_home();
-        let state = managed.join("runtime");
+        let state = crate::app::ai_provider_import::deepseek_harness_native::home()
+            .ok_or("DEEPSEEK_HARNESS_HOME_UNAVAILABLE")?;
         let patch = managed.join("managed-profile.json");
         let _guard = crate::store::atomic_file::lock(&patch)
             .map_err(|_| "DEEPSEEK_HARNESS_PROFILE_UNAVAILABLE")?;
+        // The external client owns providers and credentials: this session patch
+        // only pins the workspace, permission mode and credential store. The
+        // model comes from the client's own profile, the same way Codex and
+        // Claude Code sessions use their own configuration.
+        let native_credentials = state.join(".credentials.yaml");
         let source = crate::app::ai_provider_import::deepseek_harness::launch_source()
             .map_err(|_| "DEEPSEEK_HARNESS_SOURCE_UNAVAILABLE")?;
-        let native_credentials = std::env::var_os("USERPROFILE")
-            .map(PathBuf::from)
-            .filter(|path| path.is_absolute())
-            .map(|path| path.join(".dsh/.credentials.yaml"));
         let content = profile_patch(
             workspace,
             access,
-            native_credentials.as_deref(),
+            Some(&native_credentials),
             source
                 .as_ref()
                 .map(|source| (&source.route, source.default_model.as_str())),
+            false,
         );
         // The overlay is content addressed. Concurrent launches in different
         // workspaces cannot change another process's workspace or model route.
@@ -375,10 +378,6 @@ impl Installation {
             .env("DSH_HOME", state)
             .env("DSH_PERMISSION_MODE", access.sandbox())
             .env("DSH_TELEMETRY_DISABLED", "1");
-        command.env_remove(CREDENTIAL_REF);
-        if let Some(source) = source {
-            command.env(CREDENTIAL_REF, source.token);
-        }
         crate::runtime::process::remove_himind_secret_environment(&mut command);
         crate::runtime::process::configure_hidden_process(&mut command);
         Ok(command)
@@ -434,6 +433,7 @@ fn profile_patch(
     access: ExecutionAccess,
     native_credentials: Option<&Path>,
     source: Option<(&Value, &str)>,
+    include_route: bool,
 ) -> Vec<u8> {
     let mut rows = vec![
         json!({"id":"sandbox-policy","disabled":false,"config":{"mode":access.sandbox(),"workspaceRoot":workspace}}),
@@ -467,8 +467,12 @@ fn profile_patch(
         rows.push(json!({"id":"credentials","config":{"path":path}}));
     }
     if let Some((route, model)) = source {
-        rows.push(json!({"id":"llm-pi-ai","config":{"providers":{(ROUTE):route}}}));
-        rows.push(json!({"id":"acp","config":{"provider":ROUTE,"model":model}}));
+        if include_route {
+            rows.push(json!({"id":"llm-pi-ai","config":{"providers":{(ROUTE):route}}}));
+        }
+        // The route itself comes from the client's own profile; the session
+        // still names the provider and model it runs on.
+        rows.push(json!({"id":"acp","config":{"provider":crate::app::ai_provider_import::deepseek_harness_native::ROUTE,"model":model}}));
     }
     serde_json::to_vec(&rows).expect("managed DSH overlay contains serializable fields")
 }
@@ -532,6 +536,7 @@ mod tests {
             ExecutionAccess::ReadOnly,
             Some(Path::new("C:/Users/test/.dsh/.credentials.yaml")),
             Some((&route, "probe")),
+            true,
         );
         let rows: Vec<Value> = serde_json::from_slice(&bytes).unwrap();
         let row = |id| rows.iter().find(|row| row["id"] == id).unwrap();
@@ -545,7 +550,10 @@ mod tests {
             row("llm-pi-ai")["config"]["providers"][ROUTE]["apiKeyEnv"],
             CREDENTIAL_REF
         );
-        assert_eq!(row("acp")["config"]["provider"], ROUTE);
+        assert_eq!(
+            row("acp")["config"]["provider"],
+            crate::app::ai_provider_import::deepseek_harness_native::ROUTE
+        );
         for id in [
             "tool-pwsh",
             "tool-bash",
@@ -598,7 +606,7 @@ mod tests {
             (ExecutionAccess::WorkspaceWrite, "workspace-write", "ask"),
             (ExecutionAccess::FullAccess, "danger-full-access", "never"),
         ] {
-            let bytes = profile_patch(Path::new("C:/workspace/项目"), access, None, None);
+            let bytes = profile_patch(Path::new("C:/workspace/项目"), access, None, None, true);
             let rows: Vec<Value> = serde_json::from_slice(&bytes).unwrap();
             let row = |id| rows.iter().find(|row| row["id"] == id).unwrap();
             assert_eq!(row("sandbox-policy")["config"]["mode"], sandbox);
@@ -615,6 +623,7 @@ mod tests {
                 ExecutionAccess::ReadOnly,
                 None,
                 None,
+                true,
             );
             assert_ne!(bytes, readonly);
         }
@@ -623,13 +632,15 @@ mod tests {
                 Path::new("C:/workspace"),
                 ExecutionAccess::WorkspaceWrite,
                 None,
-                None
+                None,
+                true
             ),
             profile_patch(
                 Path::new("C:/workspace"),
                 ExecutionAccess::FullAccess,
                 None,
-                None
+                None,
+                true
             ),
         );
     }
