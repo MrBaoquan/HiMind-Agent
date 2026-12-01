@@ -43,6 +43,15 @@ pub(crate) fn home() -> Option<PathBuf> {
         .map(|path| path.join(".dsh"))
 }
 
+/// Whether the separately installed client has HiMind's MCP row in every
+/// profile patch, in some of them, or only a stale copy pointing elsewhere.
+pub(crate) struct McpStatus {
+    pub(crate) state: &'static str,
+    pub(crate) error: String,
+    pub(crate) profiles: usize,
+    pub(crate) configured: usize,
+}
+
 fn profile_patches(home: &Path) -> Vec<PathBuf> {
     let mut patches = Vec::new();
     if let Ok(entries) = fs::read_dir(home.join("profiles")) {
@@ -163,11 +172,15 @@ fn backup_and_write(path: &Path, content: &[u8]) -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
-fn write_patch(path: &Path, items: &[Yaml]) -> Result<(), Box<dyn Error>> {
+fn patch_text(items: &[Yaml]) -> Result<String, Box<dyn Error>> {
     let body = serde_yaml::to_string(&items)?;
-    let text =
-        format!("# HiMind: 本文件由 HiMind 维护 hiMind 路由；其余条目与用户配置保持原样。\n{body}");
-    backup_and_write(path, text.as_bytes())
+    Ok(format!(
+        "# HiMind: 本文件由 HiMind 维护 hiMind 路由与 MCP 接入；其余条目与用户配置保持原样。\n{body}"
+    ))
+}
+
+fn write_patch(path: &Path, items: &[Yaml]) -> Result<(), Box<dyn Error>> {
+    backup_and_write(path, patch_text(items)?.as_bytes())
 }
 
 /// A DSH MCP client row. DSH has no MCP file: each server is a row of the
@@ -253,6 +266,141 @@ fn add_mcp_insert(items: &mut Vec<Yaml>, launcher: &str, arguments: &[String]) {
         Yaml::Sequence(vec![mcp_row(launcher, arguments)]),
     );
     items.push(Yaml::Mapping(insert));
+}
+
+fn our_mcp_row<'a>(items: &'a [Yaml]) -> Option<&'a Yaml> {
+    items
+        .iter()
+        .filter_map(insert_rows)
+        .flatten()
+        .find(|row| is_our_mcp_row(row))
+}
+
+fn mcp_row_matches(row: &Yaml, launcher: &str, arguments: &[String]) -> bool {
+    let Some(config) = row
+        .as_mapping()
+        .and_then(|row| row.get(&key("config")))
+        .and_then(Yaml::as_mapping)
+    else {
+        return false;
+    };
+    let command_matches = config.get(&key("command")).and_then(Yaml::as_str) == Some(launcher);
+    let args_match = config
+        .get(&key("args"))
+        .and_then(Yaml::as_sequence)
+        .is_some_and(|items| {
+            items.len() == arguments.len()
+                && items
+                    .iter()
+                    .zip(arguments)
+                    .all(|(item, expected)| item.as_str() == Some(expected.as_str()))
+        });
+    command_matches && args_match
+}
+
+pub(crate) fn mcp_status(home: &Path, launcher: &str, arguments: &[String]) -> McpStatus {
+    let patches = profile_patches(home);
+    if patches.is_empty() {
+        return McpStatus {
+            state: "not_configured",
+            error: String::new(),
+            profiles: 0,
+            configured: 0,
+        };
+    }
+    let mut configured = 0;
+    let mut present = 0;
+    for path in &patches {
+        let text = match fs::read_to_string(path) {
+            Ok(text) => text,
+            Err(error) => {
+                return McpStatus {
+                    state: "invalid_config",
+                    error: format!("{}: {error}", path.display()),
+                    profiles: patches.len(),
+                    configured,
+                }
+            }
+        };
+        let items: Vec<Yaml> = match serde_yaml::from_str(&text) {
+            Ok(items) => items,
+            Err(error) => {
+                return McpStatus {
+                    state: "invalid_config",
+                    error: format!("{}: {error}", path.display()),
+                    profiles: patches.len(),
+                    configured,
+                }
+            }
+        };
+        if let Some(row) = our_mcp_row(&items) {
+            present += 1;
+            if mcp_row_matches(row, launcher, arguments) {
+                configured += 1;
+            }
+        }
+    }
+    let state = if present == 0 {
+        "not_configured"
+    } else if configured == patches.len() {
+        "configured"
+    } else {
+        "needs_repair"
+    };
+    McpStatus {
+        state,
+        error: String::new(),
+        profiles: patches.len(),
+        configured,
+    }
+}
+
+/// Add HiMind's MCP row to every existing profile patch without touching the
+/// user's other inserts. Only files that actually change are rewritten.
+pub(crate) fn configure_mcp(
+    home: &Path,
+    launcher: &str,
+    arguments: &[String],
+) -> Result<Vec<PathBuf>, Box<dyn Error>> {
+    let mut written = Vec::new();
+    for path in profile_patches(home) {
+        let previous = fs::read_to_string(&path)?;
+        let mut items: Vec<Yaml> = if previous.trim().is_empty() {
+            Vec::new()
+        } else {
+            serde_yaml::from_str(&previous)?
+        };
+        strip_our_mcp(&mut items);
+        add_mcp_insert(&mut items, launcher, arguments);
+        let text = patch_text(&items)?;
+        if previous.trim_end() == text.trim_end() {
+            continue;
+        }
+        backup_and_write(&path, text.as_bytes())?;
+        written.push(path);
+    }
+    Ok(written)
+}
+
+/// Remove only HiMind's MCP row. The route is left alone: model distribution
+/// has its own remove path.
+pub(crate) fn remove_mcp(home: &Path) -> Result<Vec<PathBuf>, Box<dyn Error>> {
+    let mut written = Vec::new();
+    for path in profile_patches(home) {
+        let Ok(previous) = fs::read_to_string(&path) else {
+            continue;
+        };
+        let Ok(mut items) = serde_yaml::from_str::<Vec<Yaml>>(&previous) else {
+            continue;
+        };
+        if !strip_our_mcp(&mut items) {
+            continue;
+        }
+        let text = patch_text(&items)?;
+        backup_and_write(&path, text.as_bytes())?;
+        written.push(path);
+    }
+    Ok(written)
 }
 
 fn upsert_env(path: &Path, token: &str) -> Result<(), Box<dyn Error>> {
@@ -545,6 +693,49 @@ mod tests {
         assert!(!fs::read_to_string(root.join(".credentials.yaml"))
             .unwrap()
             .contains("HIMIND_DSH_KEY"));
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn mcp_insert_is_idempotent_and_removable_without_touching_user_rows() {
+        let (root, patch) = fixture();
+        let extra = root.join("profiles/acp/cordis.patch.yml");
+        fs::create_dir_all(extra.parent().unwrap()).unwrap();
+        fs::write(&extra, "").unwrap();
+        let launcher = "C:/HiMind/himind-agent-launcher.exe";
+        let arguments = vec![
+            "--mcp".to_string(),
+            "--state".to_string(),
+            "state.json".to_string(),
+        ];
+
+        assert_eq!(
+            mcp_status(&root, launcher, &arguments).state,
+            "not_configured"
+        );
+        let written = configure_mcp(&root, launcher, &arguments).unwrap();
+        assert_eq!(written.len(), 2);
+        let status = mcp_status(&root, launcher, &arguments);
+        assert_eq!(status.state, "configured");
+        assert_eq!(status.profiles, 2);
+        assert_eq!(status.configured, 2);
+
+        let text = fs::read_to_string(&patch).unwrap();
+        assert!(text.contains("himind-mcp"));
+        assert!(text.contains("user-mcp"));
+        assert!(configure_mcp(&root, launcher, &arguments)
+            .unwrap()
+            .is_empty());
+        assert_eq!(
+            mcp_status(&root, "C:/Other/launcher.exe", &arguments).state,
+            "needs_repair"
+        );
+
+        let removed = remove_mcp(&root).unwrap();
+        assert_eq!(removed.len(), 2);
+        let text = fs::read_to_string(&patch).unwrap();
+        assert!(!text.contains("himind-mcp"));
+        assert!(text.contains("user-mcp"));
         let _ = fs::remove_dir_all(root);
     }
 }

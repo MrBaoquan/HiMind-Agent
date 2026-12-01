@@ -17,6 +17,7 @@ pub(crate) use super::mcp_target_types::{
 use crate::Options;
 
 pub(crate) const DSH_TARGET_ID: &str = "himind-ai";
+pub(crate) const DSH_CLIENT_TARGET_ID: &str = "deepseek-harness";
 
 #[derive(Clone, Debug)]
 struct JsonTargetDefinition {
@@ -51,6 +52,7 @@ pub(crate) fn list(options: &Options) -> Result<Vec<McpTargetDescriptor>, Box<dy
         ));
     }
     targets.push(dsh_target(options));
+    targets.push(dsh_client_target(&launch));
     targets.sort_by(|left, right| left.id.cmp(&right.id));
     Ok(targets)
 }
@@ -127,6 +129,7 @@ pub(crate) fn apply(
         "codex" | "github-copilot" | "workbuddy" => {
             super::ai_clients::configure(options, &target.id, reset_invalid)?
         }
+        DSH_CLIENT_TARGET_ID => apply_dsh_client_mcp(options)?,
         _ => apply_json_target(options, &target, reset_invalid)?,
     };
     Ok(result)
@@ -176,6 +179,9 @@ pub(crate) fn remove(
     }
     if matches!(target.id.as_str(), "codex" | "github-copilot" | "workbuddy") {
         return super::ai_clients::remove_configuration(options, &target.id);
+    }
+    if target.id == DSH_CLIENT_TARGET_ID {
+        return remove_dsh_client_mcp(options);
     }
     remove_json_target(options, &target)
 }
@@ -248,6 +254,121 @@ fn dsh_target(options: &Options) -> McpTargetDescriptor {
         config_preview: String::new(),
         error: String::new(),
     }
+}
+
+fn dsh_client_target(launch: &super::ai_clients::AgentMcpLaunchSpec) -> McpTargetDescriptor {
+    let home = super::ai_provider_import::deepseek_harness_native::home();
+    let (detected, state, error, config_path, config_directory) = match home {
+        Some(home) => {
+            let status = super::ai_provider_import::deepseek_harness_native::mcp_status(
+                &home,
+                &launch.command,
+                &launch.args,
+            );
+            let profiles = home.join("profiles");
+            (
+                profiles.is_dir(),
+                status.state.to_string(),
+                status.error,
+                profiles.to_string_lossy().to_string(),
+                home.to_string_lossy().to_string(),
+            )
+        }
+        None => (
+            false,
+            "not_configured".to_string(),
+            String::new(),
+            String::new(),
+            String::new(),
+        ),
+    };
+    McpTargetDescriptor {
+        id: DSH_CLIENT_TARGET_ID.to_string(),
+        name: "DeepSeek Harness".to_string(),
+        kind: "dsh".to_string(),
+        detected,
+        detection_message: if detected {
+            "已检测到客户端".to_string()
+        } else {
+            "未检测到客户端".to_string()
+        },
+        config_path,
+        config_directory,
+        config_format: "YAML".to_string(),
+        state,
+        supported_transports: vec!["stdio".to_string()],
+        supports_auto_configure: true,
+        supports_skills: false,
+        skill_client_id: String::new(),
+        skill_client_name: String::new(),
+        restart_required: true,
+        manual_snippet: dsh_manual_snippet(&launch.command, &launch.args),
+        config_preview: dsh_manual_snippet(&launch.command, &launch.args),
+        error,
+    }
+}
+
+fn dsh_manual_snippet(command: &str, args: &[String]) -> String {
+    let row = json!([{
+        "insert": [{
+            "id": "himind-mcp",
+            "name": "@deepseek-ai/dsh-mcp-client",
+            "config": {
+                "serverName": "himind",
+                "transport": "stdio",
+                "command": command,
+                "args": args
+            }
+        }]
+    }]);
+    serde_yaml::to_string(&row).unwrap_or_default()
+}
+
+fn apply_dsh_client_mcp(options: &Options) -> Result<McpTargetOperationResult, Box<dyn Error>> {
+    let launch = super::ai_clients::launch_spec(options)?;
+    let home = super::ai_provider_import::deepseek_harness_native::home()
+        .ok_or("未检测到 DeepSeek Harness 的用户目录")?;
+    if !home.join("profiles").is_dir() {
+        return Err("DeepSeek Harness 还没有 profile，先启动一次客户端再接入".into());
+    }
+    let written = super::ai_provider_import::deepseek_harness_native::configure_mcp(
+        &home,
+        &launch.command,
+        &launch.args,
+    )?;
+    Ok(McpTargetOperationResult {
+        target: dsh_client_target(&launch),
+        changed: !written.is_empty(),
+        backup_path: written
+            .iter()
+            .map(|path| path.to_string_lossy().to_string())
+            .collect::<Vec<_>>()
+            .join("; "),
+        message: "DeepSeek Harness 的 MCP 接入已应用".to_string(),
+    })
+}
+
+fn remove_dsh_client_mcp(options: &Options) -> Result<McpTargetOperationResult, Box<dyn Error>> {
+    let launch = super::ai_clients::launch_spec(options)?;
+    let Some(home) = super::ai_provider_import::deepseek_harness_native::home() else {
+        return Ok(McpTargetOperationResult {
+            target: dsh_client_target(&launch),
+            changed: false,
+            backup_path: String::new(),
+            message: "未检测到 DeepSeek Harness".to_string(),
+        });
+    };
+    let written = super::ai_provider_import::deepseek_harness_native::remove_mcp(&home)?;
+    Ok(McpTargetOperationResult {
+        target: dsh_client_target(&launch),
+        changed: !written.is_empty(),
+        backup_path: written
+            .iter()
+            .map(|path| path.to_string_lossy().to_string())
+            .collect::<Vec<_>>()
+            .join("; "),
+        message: "DeepSeek Harness 的 MCP 接入已移除".to_string(),
+    })
 }
 
 fn home_directory() -> PathBuf {
