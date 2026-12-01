@@ -416,8 +416,19 @@ try {
         Assert-Check 'mcp-initialize' ($initialized.serverInfo.name -eq 'himind-agent' -and $initialized.serverInfo.version -eq $version) $initialized.serverInfo
         $mcp.StandardInput.WriteLine('{"jsonrpc":"2.0","method":"notifications/initialized"}')
         $mcp.StandardInput.Flush()
-        $tools = Invoke-Rpc 'tools/list' @{}
-        Assert-Check 'mcp-bootstrap-tools' ($tools.tools.name -contains 'system.health' -and $tools.tools.name -contains 'system.capability.activate') @{ count = @($tools.tools).Count }
+        # The catalog is paged. Bootstrap tools can sit on a later page once the
+        # capability catalog grows, so read every page before asserting.
+        $toolNames = @()
+        $toolCursor = $null
+        $toolPages = 0
+        do {
+            $toolParams = if ($toolCursor) { @{ cursor = $toolCursor } } else { @{} }
+            $toolPage = Invoke-Rpc 'tools/list' $toolParams
+            $toolNames += @($toolPage.tools | ForEach-Object { $_.name })
+            $toolCursor = $toolPage.nextCursor
+            $toolPages++
+        } while ($toolCursor -and $toolPages -lt 20)
+        Assert-Check 'mcp-bootstrap-tools' ($toolNames -contains 'system.health' -and $toolNames -contains 'system.capability.activate') @{ count = $toolNames.Count; pages = $toolPages }
         $mcpHealth = Invoke-McpTool 'system.health' @{}
         Write-BuildJson (Join-Path $evidence 'mcp-health.json') $mcpHealth
         Assert-Check 'mcp-identity' ($mcpHealth.version -eq $version -and $mcpHealth.build.channel -eq 'local' -and $source.commit.StartsWith([string]$mcpHealth.build.commit) -and (Split-Path -Parent $mcpHealth.executable_path) -eq $versionDirectory) $mcpHealth.build
