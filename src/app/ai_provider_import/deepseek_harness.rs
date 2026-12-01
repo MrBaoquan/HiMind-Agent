@@ -444,12 +444,23 @@ fn import_registered_with_revision(
             // a partial write is undone before the source/binding rollback.
             #[cfg(not(test))]
             if let Some(home) = super::deepseek_harness_native::home() {
+                let launch = crate::app::ai_clients::launch_spec(options).ok();
+                let launcher = launch
+                    .as_ref()
+                    .map(|value| value.command.as_str())
+                    .unwrap_or_default();
+                let arguments = launch
+                    .as_ref()
+                    .map(|value| value.args.as_slice())
+                    .unwrap_or_default();
                 if let Err(error) = super::deepseek_harness_native::apply(
                     &home,
                     &source.route,
                     &source.models,
                     &source.default_model,
                     &credential.api_key,
+                    launcher,
+                    arguments,
                 ) {
                     let _ = super::deepseek_harness_native::remove(&home);
                     return Err(format!("DeepSeek Harness 客户端配置写入失败：{error}").into());

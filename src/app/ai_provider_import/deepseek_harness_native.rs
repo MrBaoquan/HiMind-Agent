@@ -20,6 +20,9 @@ use std::path::{Path, PathBuf};
 pub(crate) const ROUTE: &str = "himind";
 const ROUTE_ENV: &str = "HIMIND_DSH_KEY";
 const ROUTE_NAME: &str = "HiMind";
+const MCP_SERVER_ID: &str = "himind-mcp";
+const MCP_SERVER_NAME: &str = "himind";
+const MCP_PLUGIN: &str = "@deepseek-ai/dsh-mcp-client";
 const PI_ROW: &str = "llm-pi-ai";
 const PI_PLUGIN: &str = "@deepseek-ai/dsh-llm-pi-ai";
 const DEFAULT_ROW: &str = "agent-default-model";
@@ -167,6 +170,91 @@ fn write_patch(path: &Path, items: &[Yaml]) -> Result<(), Box<dyn Error>> {
     backup_and_write(path, text.as_bytes())
 }
 
+/// A DSH MCP client row. DSH has no MCP file: each server is a row of the
+/// `dsh-mcp-client` plugin inside a top-level `insert` of the patch list.
+fn mcp_row(launcher: &str, arguments: &[String]) -> Yaml {
+    let mut config = Mapping::new();
+    config.insert(key("serverName"), Yaml::String(MCP_SERVER_NAME.into()));
+    config.insert(key("transport"), Yaml::String("stdio".into()));
+    config.insert(key("command"), Yaml::String(launcher.into()));
+    config.insert(
+        key("args"),
+        Yaml::Sequence(
+            arguments
+                .iter()
+                .map(|argument| Yaml::String(argument.clone()))
+                .collect(),
+        ),
+    );
+    let mut row = Mapping::new();
+    row.insert(key("id"), Yaml::String(MCP_SERVER_ID.into()));
+    row.insert(key("name"), Yaml::String(MCP_PLUGIN.into()));
+    row.insert(key("config"), Yaml::Mapping(config));
+    Yaml::Mapping(row)
+}
+
+fn insert_rows(item: &Yaml) -> Option<&Vec<Yaml>> {
+    item.as_mapping()
+        .and_then(|item| item.get(&key("insert")))
+        .and_then(Yaml::as_sequence)
+}
+
+fn is_our_mcp_row(row: &Yaml) -> bool {
+    let Some(row) = row.as_mapping() else {
+        return false;
+    };
+    if row.get(&key("id")).and_then(Yaml::as_str) == Some(MCP_SERVER_ID) {
+        return true;
+    }
+    let plugin = row.get(&key("name")).and_then(Yaml::as_str) == Some(MCP_PLUGIN);
+    let server = row
+        .get(&key("config"))
+        .and_then(Yaml::as_mapping)
+        .and_then(|config| config.get(&key("serverName")))
+        .and_then(Yaml::as_str);
+    plugin && server == Some(MCP_SERVER_NAME)
+}
+
+/// Drop HiMind's MCP rows from every insert, and inserts left empty. The
+/// user's other inserts and rows stay exactly as they were.
+fn strip_our_mcp(items: &mut Vec<Yaml>) -> bool {
+    let mut changed = false;
+    let mut index = 0;
+    while index < items.len() {
+        let keep = {
+            let Some(item) = items[index].as_mapping_mut() else {
+                index += 1;
+                continue;
+            };
+            let Some(insert) = item.get_mut(&key("insert")).and_then(Yaml::as_sequence_mut) else {
+                index += 1;
+                continue;
+            };
+            let before = insert.len();
+            insert.retain(|row| !is_our_mcp_row(row));
+            if insert.len() != before {
+                changed = true;
+            }
+            !insert.is_empty()
+        };
+        if keep {
+            index += 1;
+        } else {
+            items.remove(index);
+        }
+    }
+    changed
+}
+
+fn add_mcp_insert(items: &mut Vec<Yaml>, launcher: &str, arguments: &[String]) {
+    let mut insert = Mapping::new();
+    insert.insert(
+        Yaml::String("insert".into()),
+        Yaml::Sequence(vec![mcp_row(launcher, arguments)]),
+    );
+    items.push(Yaml::Mapping(insert));
+}
+
 fn upsert_env(path: &Path, token: &str) -> Result<(), Box<dyn Error>> {
     let text = fs::read_to_string(path).unwrap_or_default();
     let prefix = format!("{ROUTE_ENV}=");
@@ -249,6 +337,8 @@ pub(super) fn apply(
     models: &[String],
     default_model: &str,
     token: &str,
+    launcher: &str,
+    arguments: &[String],
 ) -> Result<Vec<PathBuf>, Box<dyn Error>> {
     if !home.is_dir() {
         return Ok(Vec::new());
@@ -282,6 +372,10 @@ pub(super) fn apply(
             config.insert(key("provider"), Yaml::String(ROUTE.into()));
             config.insert(key("model"), Yaml::String(default_model.into()));
         }
+        strip_our_mcp(&mut items);
+        if !launcher.trim().is_empty() {
+            add_mcp_insert(&mut items, launcher, arguments);
+        }
         write_patch(path, &items)?;
         written.push(path.clone());
     }
@@ -300,7 +394,7 @@ pub(super) fn remove(home: &Path) -> Result<Vec<PathBuf>, Box<dyn Error>> {
         let Ok(mut items) = serde_yaml::from_str::<Vec<Yaml>>(&previous) else {
             continue;
         };
-        let mut changed = false;
+        let mut changed = strip_our_mcp(&mut items);
         if let Some(index) = items.iter().position(|item| {
             item.as_mapping()
                 .and_then(|map| map.get(key("id")))
@@ -390,7 +484,7 @@ mod tests {
         let patch = profile.join("cordis.patch.yml");
         fs::write(
             &patch,
-            "- id: llm-pi-ai\n  name: \"@deepseek-ai/dsh-llm-pi-ai\"\n  config:\n    providers:\n      opencode-go:\n        apiKeyEnv: OPENCODE_GO_API_KEY\n- id: agent-default-model\n  config:\n    provider: opencode-go\n    model: deepseek-v4.1-flash\n- id: ui-chat\n  config:\n    transcriptView: detailed\n",
+            "- id: llm-pi-ai\n  name: \"@deepseek-ai/dsh-llm-pi-ai\"\n  config:\n    providers:\n      opencode-go:\n        apiKeyEnv: OPENCODE_GO_API_KEY\n- id: agent-default-model\n  config:\n    provider: opencode-go\n    model: deepseek-v4.1-flash\n- id: ui-chat\n  config:\n    transcriptView: detailed\n- insert:\n    - id: user-mcp\n      name: \"@deepseek-ai/dsh-mcp-client\"\n      config:\n        serverName: user\n        transport: stdio\n        command: npx\n",
         )
         .unwrap();
         fs::write(root.join(".env"), "OPENCODE_GO_API_KEY=oc_sk_existing\n").unwrap();
@@ -416,6 +510,8 @@ mod tests {
             &["deepseek-v4.1-flash-1017".into()],
             "deepseek-v4.1-flash-1017",
             "sk-test-token",
+            "C:/HiMind/himind-agent-launcher.exe",
+            &["--mcp".into(), "--state".into(), "state.json".into()],
         )
         .unwrap();
         assert_eq!(written.len(), 1);
@@ -426,6 +522,10 @@ mod tests {
         assert!(text.contains("https://vectide.cn/v1"));
         assert!(text.contains("deepseek-v4.1-flash-1017"));
         assert!(text.contains("transcriptView"));
+        assert!(text.contains("himind-mcp"));
+        assert!(text.contains("serverName: himind"));
+        assert!(text.contains("himind-agent-launcher.exe"));
+        assert!(text.contains("user-mcp"));
         assert!(fs::read_to_string(root.join(".env"))
             .unwrap()
             .contains("HIMIND_DSH_KEY=sk-test-token"));
@@ -435,8 +535,10 @@ mod tests {
 
         remove(&root).unwrap();
         let text = fs::read_to_string(&patch).unwrap();
-        assert!(!text.contains("himind"));
+        assert!(!text.contains("himind-mcp"));
+        assert!(!text.contains("serverName: himind"));
         assert!(text.contains("opencode-go"));
+        assert!(text.contains("user-mcp"));
         assert!(!fs::read_to_string(root.join(".env"))
             .unwrap()
             .contains("HIMIND_DSH_KEY"));
