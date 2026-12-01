@@ -234,6 +234,12 @@ fn isolated_native_v2_dispatch_runs_tools_functional_checks_and_readonly_verify_
 
 #[test]
 #[cfg(windows)]
+fn isolated_read_only_preauthorization_reconciles_two_natural_occurrences() {
+    isolated_native_v2_execution_case("read-only");
+}
+
+#[test]
+#[cfg(windows)]
 fn isolated_native_v2_continuation_executes_runner_with_suspended_original_grant() {
     isolated_native_v2_execution_case("continuation");
 }
@@ -1296,6 +1302,11 @@ fn native_v2_contract_and_auto_confirmation(
 ) {
     use crate::mission::schedule_authorization::{NativeExecutionPolicy, NATIVE_POLICY};
     let execution_case = std::env::var("HIMIND_SCHEDULE_PREAUTH_NATIVE_EXECUTION").ok();
+    #[cfg(windows)]
+    if execution_case.as_deref() == Some("read-only") {
+        read_only_preauthorized_occurrences(workspace, roles, legacy_plan, budget, now);
+        return;
+    }
     if execution_case.is_some() {
         // The assertion runs as a real host-required command after the native
         // implementation; it cannot pass on the untouched source snapshot.
@@ -1945,6 +1956,220 @@ fn native_continuation_keeps_one_occurrence_and_requires_exact_approval(
     assert_eq!(continuation::get(id, now).unwrap()["status"], "revoked");
     assert!(gate(&changed, now).is_err());
     assert!(continuation::enable(id, now).is_err());
+}
+
+#[cfg(windows)]
+fn read_only_preauthorized_occurrences(
+    source: &Path,
+    roles: &[MissionRoleAssignment],
+    template_plan: &MissionPlanProposal,
+    budget: &MissionBudget,
+    now: u64,
+) {
+    use crate::mission::schedule_authorization::{DIFF_CHECK, NATIVE_POLICY};
+
+    let schedule_id = "read-only-plan";
+    crate::scheduler::set(&json!({
+        "id":schedule_id,"kind":"mission","target_id":"workspace","cron":"* * * * *",
+        "input":{"project_id":"project","title":"定时只读检查","objective":"实现前检查文件并报告",
+            "acceptance_criteria":["交付修复候选"],"approval_policy":"human_confirm",
+            "execution_mode":"native_tools","permission_mode":"read_only",
+            "result_notification":"personal_weixin","result_notification_route":{
+                "instance_id":"weixin-fixture","generation":2,
+                "revision":"cafebabe-cafe-4abe-8afe-000000000001"
+            }}
+    }), now as i64).unwrap();
+    let initial = schedule(schedule_id).unwrap();
+    let queued = scheduled_mission::enqueue_manual(
+        &[initial],
+        schedule_id,
+        "read-only-template",
+        now as i64,
+    )
+    .unwrap();
+    let created = scheduled_mission::dispatch(queued).unwrap();
+    let template_id = created["occurrence"]["mission_id"].as_str().unwrap();
+    let store = MissionStore::open_default().unwrap();
+    let assignment = MissionAssignmentInput {
+        roles: roles.to_vec(),
+        task_roles: vec![],
+        applied_by: "fixture".into(),
+        recommended: false,
+    };
+    store.assign_roles(template_id, &assignment).unwrap();
+    crate::mission::draft_workspace::prepare(template_id, 0, "prepare-read-only-template").unwrap();
+    let mut plan = template_plan.clone();
+    plan.tasks[0].read_paths = vec![".".into()];
+    plan.tasks[0].write_paths.clear();
+    plan.tasks[0].required_checks = vec![DIFF_CHECK.into()];
+    plan.budget = budget.clone();
+    let proposed = store.propose_plan(template_id, &plan).unwrap();
+    store
+        .confirm_plan(
+            template_id,
+            &proposed.plan_sha256,
+            &["fix".into()],
+            &[],
+            &[],
+            &[],
+            "fixture",
+        )
+        .unwrap();
+    let manager = ApprovalManager::global();
+    manager.update_profile("full_access", true).unwrap();
+    let authorization: AuthorizationRecord = serde_json::from_value(request(&json!({
+        "contract_version":NATIVE_POLICY,"schedule_id":schedule_id,"template_mission_id":template_id,
+        "read_paths":["."],"write_paths":[],"max_tasks":1,"budget":budget,
+        "expires_at":now+3600,"max_occurrences":2
+    }), now).unwrap()).unwrap();
+    assert_eq!(authorization.status, "active");
+    assert!(!manager
+        .list_pending()
+        .iter()
+        .any(|item| item.id == authorization.approval_id));
+    enable(&authorization.reference.id, now).unwrap();
+    let enabled = schedule(schedule_id).unwrap();
+    manager.update_profile("balanced", false).unwrap();
+    assert!(active(&authorization.reference, now).is_err());
+    manager.update_profile("full_access", true).unwrap();
+    assert!(active(&authorization.reference, now).is_ok());
+    let mut completed_ids = Vec::new();
+    for offset in [60, 120] {
+        let due = now as i64 - now as i64 % 60 + offset;
+        let queued = scheduled_mission::enqueue_automatic(&enabled, due, due).unwrap();
+        let created = scheduled_mission::dispatch(queued.clone()).unwrap();
+        let id = created["occurrence"]["mission_id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let replay = scheduled_mission::dispatch(
+            scheduled_mission::enqueue_automatic(&enabled, due, due).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(replay["occurrence"]["mission_id"], id);
+        store.assign_roles(&id, &assignment).unwrap();
+        let proposal = store.propose_plan(&id, &plan).unwrap();
+        let mut bound = binding(&queued.id).unwrap().unwrap();
+        bound.plan_sha256 = proposal.plan_sha256.clone();
+        bound.phase = "admitted".into();
+        save_binding(&bound).unwrap();
+        let mission = store
+            .confirm_scheduled_candidate_plan(
+                &id,
+                &proposal.plan_sha256,
+                &authorization.reference.id,
+            )
+            .unwrap();
+        let root = Path::new(&mission.workspace.root);
+        let check =
+            candidate::run_diff_check(root, std::time::Duration::from_secs(20), &|| Ok(false))
+                .unwrap();
+        assert_eq!(check.exit_code, 0);
+        store
+            .begin_task_attempt_in_workspace(
+                &id,
+                "fix",
+                "fixture-read",
+                Some(&mission.workspace.root),
+            )
+            .unwrap();
+        store
+            .await_task_verification(&id, "fix", "fixture-read", "review")
+            .unwrap();
+        store
+            .begin_verification_attempt(&id, "fix", "fixture-review")
+            .unwrap();
+        let event = store.append_event(&id, "host_verification_checked", "fix", "fixture verification", json!({
+            "passed":true,"plan_sha256":mission.plan_sha256,"implementation_run_id":"fixture-read",
+            "verification_run_id":"fixture-review","checks":[check]
+        })).unwrap();
+        let completed = store
+            .record_verification_result(
+                &id,
+                "fix",
+                "fixture-read",
+                "fixture-review",
+                true,
+                &[format!("mission-event:{}", event.event_id)],
+                "",
+            )
+            .unwrap();
+        let result =
+            scheduled_mission::recover_completed_result(&store, &completed, &queued.id).unwrap();
+        assert_eq!(result["occurrence_id"], queued.id);
+        assert!(result.get("checkpoint").is_none());
+        scheduled_mission::persist_terminal_result(&queued.id, &id, &result).unwrap();
+        scheduled_mission::persist_terminal_result(&queued.id, &id, &result).unwrap();
+        bound.phase = "read_only_ready".into();
+        save_binding(&bound).unwrap();
+        completed_ids.push(id);
+    }
+    assert_ne!(completed_ids[0], completed_ids[1]);
+    scheduled_mission::reconcile_tracked().unwrap();
+    scheduled_mission::reconcile_notices(now as i64).unwrap();
+    let notices = scheduled_mission::weixin_notices("weixin-fixture", 2, 0).unwrap();
+    assert_eq!(
+        notices
+            .iter()
+            .filter_map(|(_, notice)| notice.as_ref())
+            .count(),
+        2
+    );
+    let projection = || {
+        let db = rusqlite::Connection::open(
+            crate::scheduler::store_path().with_file_name("schedule-occurrences.sqlite3"),
+        )
+        .unwrap();
+        let mut statement = db
+            .prepare(
+                "SELECT id,result_json FROM scheduled_mission
+             WHERE schedule_id=?1 AND trigger='automatic' AND status='completed'
+             ORDER BY cursor",
+            )
+            .unwrap();
+        statement
+            .query_map([schedule_id], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap()
+    };
+    let original = projection();
+    assert_eq!(original.len(), 2);
+    for (occurrence, raw) in &original {
+        let result: Value = serde_json::from_str(raw).unwrap();
+        let mission = result["mission_id"].as_str().unwrap();
+        assert!(completed_ids.iter().any(|id| id == mission));
+        let marker = &result["personal_weixin_notification"];
+        assert_eq!(
+            marker["notification_id"],
+            format!("scheduled-mission:{occurrence}:read_only_ready")
+        );
+        assert_eq!(
+            marker["result_sha256"],
+            crate::scheduler::result_refs::published_digest(&result, occurrence, mission).unwrap()
+        );
+        assert!(result.get("terminal_notification_attempts").is_none());
+    }
+    scheduled_mission::reconcile_tracked().unwrap();
+    scheduled_mission::reconcile_notices(now as i64).unwrap();
+    assert_eq!(projection(), original);
+    assert_eq!(
+        scheduled_mission::weixin_notices("weixin-fixture", 2, 0)
+            .unwrap()
+            .len(),
+        2
+    );
+    revoke(&authorization.reference.id).unwrap();
+    assert!(scheduled_mission::weixin_notices("weixin-fixture", 2, 0)
+        .unwrap()
+        .iter()
+        .all(|(_, notice)| notice.is_none()));
+    assert_eq!(
+        fs::read_to_string(source.join("src/file.txt")).unwrap(),
+        "original dirty source\n"
+    );
 }
 
 /// Real scheduler authorization and WorkflowRunner lifecycle with a synthetic

@@ -1,9 +1,12 @@
 //! Durable, endpoint-bound references for canceling a personal chat turn.
 use super::channel_bindings::{
-    admit_channel_event_on, read_endpoint, revalidate_channel_admission_on,
+    admit_channel_event_on, admit_weixin_turn_stop_on, read_endpoint,
+    revalidate_channel_admission_on, revalidate_weixin_turn_stop_on,
 };
 use super::channel_records::{require_live_lease, ChannelReceiverLease};
 use super::channel_session_profiles::{read_owned_profile, PersonalChatExecutionProfile};
+use super::personal_chat_selection::selected_profile_before;
+use super::weixin_interrupt_grants::require_matching_inbox_grant;
 use super::LocalRunLedger;
 use crate::channels::contracts::{
     AdmittedRequest, ChannelAction, ChannelRealm, ConversationKind, InboundEvent,
@@ -11,10 +14,18 @@ use crate::channels::contracts::{
 use crate::channels::registry::ProviderRegistry;
 use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBehavior};
 use std::error::Error;
+use std::time::Duration;
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 pub(crate) const CONTROL_UNAVAILABLE: &str = "CHANNEL_PERSONAL_TURN_CONTROL_UNAVAILABLE";
 const REF_TTL_SECONDS: i64 = 300;
+const STOP_DISPATCH_BUSY_TIMEOUT: Duration = Duration::from_millis(250);
+
+/// Hold the transaction through the exact native enqueue, then release it before waiting.
+#[must_use]
+pub(crate) struct PersonalTurnStopDispatchGuard {
+    _connection: Connection,
+}
 
 pub(super) fn migrate(connection: &Connection) -> Result<()> {
     connection.execute_batch(
@@ -67,15 +78,43 @@ pub(super) struct TurnRef {
 pub(crate) fn is_turn_control_word(text: &str) -> bool {
     matches!(
         text.split_ascii_whitespace().next(),
-        Some("/turn" | "/stop")
+        Some("/turn" | "/stop" | "/context" | "/list" | "/switch" | "/resume" | "/new")
     )
 }
 
-pub(super) fn control_action(text: &str) -> Option<ChannelAction> {
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum PersonalControlCommand {
+    Turn,
+    Stop,
+    Context,
+    List,
+    Switch,
+    New,
+}
+
+impl PersonalControlCommand {
+    pub(super) fn action(self) -> ChannelAction {
+        match self {
+            Self::Turn | Self::Context | Self::List | Self::Switch => ChannelAction::Query,
+            Self::Stop => ChannelAction::Interrupt,
+            Self::New => ChannelAction::Chat,
+        }
+    }
+}
+
+pub(super) fn control_command(text: &str) -> Option<PersonalControlCommand> {
     if is_turn_command(text) {
-        Some(ChannelAction::Query)
+        Some(PersonalControlCommand::Turn)
+    } else if is_context_command(text) {
+        Some(PersonalControlCommand::Context)
+    } else if is_list_command(text) {
+        Some(PersonalControlCommand::List)
+    } else if parse_switch_command(text).is_some() {
+        Some(PersonalControlCommand::Switch)
+    } else if parse_new_command(text).is_some() {
+        Some(PersonalControlCommand::New)
     } else {
-        parse_stop_command(text).map(|_| ChannelAction::Interrupt)
+        parse_stop_command(text).map(|_| PersonalControlCommand::Stop)
     }
 }
 
@@ -97,6 +136,69 @@ pub(crate) fn denied_control(code: &str) -> bool {
 pub(crate) fn is_turn_command(text: &str) -> bool {
     let mut parts = text.split_ascii_whitespace();
     parts.next() == Some("/turn") && parts.next().is_none()
+}
+
+pub(crate) fn is_context_command(text: &str) -> bool {
+    let mut parts = text.split_ascii_whitespace();
+    parts.next() == Some("/context") && parts.next().is_none()
+}
+
+pub(crate) fn is_list_command(text: &str) -> bool {
+    let mut parts = text.split_ascii_whitespace();
+    parts.next() == Some("/list") && parts.next().is_none()
+}
+
+pub(crate) fn parse_switch_command(text: &str) -> Option<&str> {
+    let mut parts = text.split_ascii_whitespace();
+    let (Some("/switch" | "/resume"), Some(suffix), None) =
+        (parts.next(), parts.next(), parts.next())
+    else {
+        return None;
+    };
+    (suffix.len() == 12
+        && suffix
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')))
+    .then_some(suffix)
+}
+
+pub(crate) enum NewChatProvider {
+    Current,
+    Explicit(&'static str),
+}
+
+pub(crate) struct NewChatCommand<'a> {
+    pub provider: NewChatProvider,
+    pub workspace_grant: Option<&'a str>,
+}
+
+pub(crate) fn parse_new_command(text: &str) -> Option<NewChatCommand<'_>> {
+    let mut parts = text.split_ascii_whitespace();
+    if parts.next() != Some("/new") {
+        return None;
+    }
+    let provider = match parts.next() {
+        None => NewChatProvider::Current,
+        Some("codex") => NewChatProvider::Explicit(crate::runtime::PROVIDER_CODEX),
+        Some("claude") => {
+            NewChatProvider::Explicit(crate::session_service::runtime::claude::PROVIDER)
+        }
+        Some("deepseek") => {
+            NewChatProvider::Explicit(crate::session_service::runtime::deepseek_harness::PROVIDER)
+        }
+        _ => return None,
+    };
+    let workspace_grant = parts.next();
+    if parts.next().is_some()
+        || workspace_grant
+            .is_some_and(|id| !crate::channels::personal_text_dispatch::valid_grant(id))
+    {
+        return None;
+    }
+    Some(NewChatCommand {
+        provider,
+        workspace_grant,
+    })
 }
 
 pub(crate) fn parse_stop_command(text: &str) -> Option<&str> {
@@ -129,13 +231,14 @@ impl LocalRunLedger {
             providers,
             lease,
             event_id,
-            ChannelAction::Query,
+            PersonalControlCommand::Turn,
             now,
         )?;
         if let Some(prior) = read_ref(&tx, "query_request_id", &query.request_id)? {
             tx.commit()?;
             return Ok((now < prior.expires_at).then_some(prior.turn_ref));
         }
+        let profile = selected_profile_before(self, &tx, &query)?.unwrap_or(profile);
         let Some((start_sequence, turn_id)) = latest_turn(&tx, &profile)? else {
             tx.commit()?;
             return Ok(None);
@@ -143,7 +246,7 @@ impl LocalRunLedger {
         let reference = TurnRef {
             turn_ref: format!("turn-{:032x}", rand::random::<u128>()),
             query_request_id: query.request_id,
-            session_id: query.managed_session_id,
+            session_id: profile.binding.session_id.clone(),
             turn_id,
             start_sequence,
             expires_at: now
@@ -183,6 +286,68 @@ impl LocalRunLedger {
         self.resolve_personal_turn_stop(providers, lease, event_id, now, true)
     }
 
+    pub(crate) fn guard_personal_turn_stop_dispatch(
+        &self,
+        lease: &ChannelReceiverLease,
+        event_id: &str,
+        profile: &PersonalChatExecutionProfile,
+        turn_id: &str,
+        clock: impl FnOnce() -> i64,
+    ) -> Result<PersonalTurnStopDispatchGuard> {
+        let mut cx = self.connection()?;
+        cx.busy_timeout(STOP_DISPATCH_BUSY_TIMEOUT)?;
+        let mut tx = cx.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let now = clock();
+        require_live_lease(&tx, lease, now)?;
+        let request_id =
+            crate::channels::contracts::inbound_request_id(&lease.instance_id, event_id)?;
+        let stop = live_control(&tx, &request_id, ChannelAction::Interrupt, now)?;
+        let event = persisted_event(&tx, &lease.instance_id, event_id)?;
+        let (reference, owned) = check_stop_reference(self, &tx, &stop, &event.text, now)?;
+        let claimed: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM channel_personal_turn_stop_attempts
+             WHERE request_id=?1 AND turn_ref=?2 AND session_id=?3 AND turn_id=?4)",
+            params![
+                request_id,
+                reference.turn_ref,
+                reference.session_id,
+                turn_id
+            ],
+            |row| row.get(0),
+        )?;
+        if !claimed
+            || stop.instance_id != lease.instance_id
+            || stop.instance_generation != lease.generation
+            || stop.external_event_id != event_id
+            || reference.turn_id != turn_id
+            || now >= reference.expires_at
+            || &owned != profile
+            || exact_terminal(&tx, &reference, &owned)?.is_some()
+            || latest_turn(&tx, &owned)?.as_ref()
+                != Some(&(reference.start_sequence, turn_id.to_owned()))
+        {
+            return Err(CONTROL_UNAVAILABLE.into());
+        }
+        // The owning guard closes the connection and rolls back this read-only reservation.
+        tx.set_drop_behavior(rusqlite::DropBehavior::Ignore);
+        drop(tx);
+        Ok(PersonalTurnStopDispatchGuard { _connection: cx })
+    }
+
+    pub(crate) fn revalidate_weixin_turn_reply(
+        &self,
+        request_id: &str,
+        now: i64,
+    ) -> Result<AdmittedRequest> {
+        let mut cx = self.connection()?;
+        let tx = cx.transaction()?;
+        let source =
+            super::channel_bindings::read_admission(&tx, request_id)?.ok_or(CONTROL_UNAVAILABLE)?;
+        let admission = live_control(&tx, request_id, source.action, now)?;
+        tx.commit()?;
+        Ok(admission)
+    }
+
     /// Read back an exact result in tests without authorizing another attempt.
     #[cfg(test)]
     pub(crate) fn observe_personal_turn_stop(
@@ -208,22 +373,17 @@ impl LocalRunLedger {
     ) -> Result<PersonalStopClaim> {
         let mut connection = self.connection()?;
         let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let (stop, profile) = admit_control(
+        let (stop, _) = admit_control(
             self,
             &tx,
             providers,
             lease,
             event_id,
-            ChannelAction::Interrupt,
+            PersonalControlCommand::Stop,
             now,
         )?;
         let event = persisted_event(&tx, &stop.instance_id, event_id)?;
-        let key = parse_stop_command(&event.text).ok_or(CONTROL_UNAVAILABLE)?;
-        let reference = read_ref(&tx, "turn_ref", key)?.ok_or(CONTROL_UNAVAILABLE)?;
-        let source = live_control(&tx, &reference.query_request_id, ChannelAction::Query, now)?;
-        if reference.session_id != stop.managed_session_id || !same_scope(&source, &stop) {
-            return Err(CONTROL_UNAVAILABLE.into());
-        }
+        let (reference, profile) = check_stop_reference(self, &tx, &stop, &event.text, now)?;
         let existing: bool = tx.query_row(
             "SELECT EXISTS(SELECT 1 FROM channel_personal_turn_stop_attempts
                 WHERE session_id=?1 AND turn_id=?2)",
@@ -264,6 +424,39 @@ impl LocalRunLedger {
             turn_id: reference.turn_id,
         })
     }
+}
+
+pub(super) fn check_stop_reference(
+    ledger: &LocalRunLedger,
+    tx: &Transaction<'_>,
+    stop: &AdmittedRequest,
+    command: &str,
+    now: i64,
+) -> Result<(TurnRef, PersonalChatExecutionProfile)> {
+    let key = parse_stop_command(command).ok_or(CONTROL_UNAVAILABLE)?;
+    let reference = read_ref(tx, "turn_ref", key)?.ok_or(CONTROL_UNAVAILABLE)?;
+    let query = live_control(tx, &reference.query_request_id, ChannelAction::Query, now)?;
+    if !same_scope(&query, stop) {
+        return Err(CONTROL_UNAVAILABLE.into());
+    }
+    if stop.provider_id == "weixin" {
+        require_matching_inbox_grant(tx, &query.request_id, &stop.request_id)?;
+    }
+    let profile = match selected_profile_before(ledger, tx, &query)? {
+        Some(profile) => profile,
+        None => read_owned_profile(
+            ledger,
+            tx,
+            &query.managed_session_id,
+            &query.installation_id,
+            &query.local_principal_id,
+        )?
+        .ok_or(CONTROL_UNAVAILABLE)?,
+    };
+    if reference.session_id != profile.binding.session_id {
+        return Err(CONTROL_UNAVAILABLE.into());
+    }
+    Ok((reference, profile))
 }
 
 pub(super) fn read_ref(
@@ -360,29 +553,28 @@ pub(super) fn persisted_event(
     Ok(serde_json::from_str(&json)?)
 }
 
-fn admit_control(
+pub(super) fn admit_control(
     ledger: &LocalRunLedger,
     tx: &Transaction<'_>,
     providers: &ProviderRegistry,
     lease: &ChannelReceiverLease,
     event_id: &str,
-    action: ChannelAction,
+    command: PersonalControlCommand,
     now: i64,
 ) -> Result<(AdmittedRequest, PersonalChatExecutionProfile)> {
     require_live_lease(tx, lease, now)?;
     let event = persisted_event(tx, &lease.instance_id, event_id)?;
-    if event.conversation_kind != ConversationKind::Direct {
+    if event.conversation_kind != ConversationKind::Direct
+        || control_command(&event.text) != Some(command)
+    {
         return Err(CONTROL_UNAVAILABLE.into());
     }
-    if !match action {
-        ChannelAction::Query => is_turn_command(&event.text),
-        ChannelAction::Interrupt => parse_stop_command(&event.text).is_some(),
-        _ => false,
-    } {
-        return Err(CONTROL_UNAVAILABLE.into());
-    }
-    let (_, saved) =
-        admit_channel_event_on(tx, providers, &lease.instance_id, event_id, action, now)?;
+    let action = command.action();
+    let (_, saved) = if action == ChannelAction::Interrupt && lease.provider_id == "weixin" {
+        admit_weixin_turn_stop_on(tx, providers, &lease.instance_id, event_id, now)?
+    } else {
+        admit_channel_event_on(tx, providers, &lease.instance_id, event_id, action, now)?
+    };
     let admission = live_control(tx, &saved.request_id, action, now)?;
     let profile = read_owned_profile(
         ledger,
@@ -401,7 +593,11 @@ pub(super) fn live_control(
     action: ChannelAction,
     now: i64,
 ) -> Result<AdmittedRequest> {
-    let admission = revalidate_channel_admission_on(tx, request_id, now)?;
+    let admission = if action == ChannelAction::Interrupt {
+        revalidate_weixin_turn_stop_on(tx, request_id, now)?
+    } else {
+        revalidate_channel_admission_on(tx, request_id, now)?
+    };
     let target = &admission.reply_target;
     if admission.action != action
         || admission.realm != ChannelRealm::Personal

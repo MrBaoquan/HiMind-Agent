@@ -14,6 +14,8 @@ type Props = ScheduleAuthorizationActions & {
 };
 
 export function ScheduleAuthorizationPanel({ schedule, onLoadHistory, onLoadScheduleAuthorization, onRequestScheduleAuthorization, onEnableScheduleAuthorization, onRevokeScheduleAuthorization, onOpenApprovals, onChanged }: Props) {
+  const readOnly = schedule.input.permission_mode === 'read_only';
+  const title = readOnly ? '自动只读检查' : '自动代码候选';
   const [authorization, setAuthorization] = useState<ScheduleAuthorization | null>(null);
   const [history, setHistory] = useState<MissionScheduleHistory | null>(null);
   const [historyError, setHistoryError] = useState('');
@@ -105,8 +107,11 @@ export function ScheduleAuthorizationPanel({ schedule, onLoadHistory, onLoadSche
     event.preventDefault();
     if (!onRequestScheduleAuthorization) return;
     const reads = readPaths.split('\n').map(value => value.trim()).filter(Boolean);
-    const writes = writePaths.split('\n').map(value => value.trim()).filter(Boolean);
-    if (!templateId || !reads.length || !writes.length) { setFormError('请选择已确认团队和计划的任务，并填写读取与候选改动范围。'); return; }
+    const writes = readOnly ? [] : writePaths.split('\n').map(value => value.trim()).filter(Boolean);
+    if (!templateId || !reads.length || (!readOnly && !writes.length)) {
+      setFormError(readOnly ? '请选择已确认的只读任务模板，并填写读取范围。' : '请选择已确认团队和计划的任务，并填写读取与候选改动范围。');
+      return;
+    }
     setBusy('request'); setFormError('');
     try {
       const signature = JSON.stringify({ schedule: schedule.id, templateId, reads, writes, tasks, rounds, minutes, tokens, days, uses });
@@ -137,23 +142,23 @@ export function ScheduleAuthorizationPanel({ schedule, onLoadHistory, onLoadSche
   const templates = [...new Map((history?.occurrences || [])
     .filter(item => item.mission_id && !item.mission_unavailable)
     .map(item => [item.mission_id, item])).values()];
-  return <section className="workflow-section schedule-authorization" aria-label="自动代码候选">
-    <div className="schedule-authorization-head"><div><strong>自动代码候选</strong><p>在授权范围内自动确认并执行计划，独立复核后发布候选结果。</p></div>
+  return <section className="workflow-section schedule-authorization" aria-label={title}>
+    <div className="schedule-authorization-head"><div><strong>{title}</strong><p>{readOnly ? '到点执行已授权的只读检查，经独立复核后发布结果。' : '在授权范围内自动确认并执行计划，独立复核后发布候选结果。'}</p></div>
       {authorization ? <span className="schedule-authorization-status">{nativeContract ? enabled ? '已启用' : STATUS[authorization.status] : '旧合同 · 需重新审批'}</span> : null}
     </div>
     {authorizationReadError ? <div role="alert" className="workflow-inline-error">无法读取预授权合同。 <button className="btn" type="button" onClick={() => setReload(value => value + 1)}>重试读取合同</button></div> : null}
     {actionError ? <div role="alert" className="workflow-inline-error">{actionError}</div> : null}
     {loading ? <p role="status"><BusyIndicator size={14} />正在读取预授权合同</p> : !onRequestScheduleAuthorization ? <p>预授权入口暂未就绪。</p> : null}
     {authorization ? <>
-      <div className="schedule-authorization-facts"><div><span>运行次数</span><strong>{authorization.used_occurrences} / {authorization.policy.max_occurrences}</strong></div><div><span>有效期至</span><strong>{formatStamp(authorization.policy.expires_at)}</strong></div><div><span>候选改动范围</span><strong>{authorization.policy.write_paths.join('、')}</strong></div></div>
+      <div className="schedule-authorization-facts"><div><span>运行次数</span><strong>{authorization.used_occurrences} / {authorization.policy.max_occurrences}</strong></div><div><span>有效期至</span><strong>{formatStamp(authorization.policy.expires_at)}</strong></div><div><span>{readOnly ? '读取范围' : '候选改动范围'}</span><strong>{(readOnly ? authorization.policy.read_paths : authorization.policy.write_paths).join('、')}</strong></div></div>
       <details><summary>查看已提交合同</summary><dl><dt>固定团队与模型</dt>{authorization.policy.roles.map(role => <dd key={role.role_id}>{role.label || role.role_id} · {role.model} · {role.expert?.expert_version || '通用协作专家'}</dd>)}<dt>执行限额</dt><dd>{authorization.policy.budget.max_rounds} 轮 · {authorization.policy.budget.max_minutes} 分钟 · 最多 {authorization.policy.max_tasks} 项任务</dd><dt>原工作区</dt><dd>{authorization.policy.source_root}</dd></dl><pre>{JSON.stringify(authorization.policy, null, 2)}</pre></details>
       {nativeContract && authorization.status === 'awaiting_approval' ? <p role="status">合同已提交，请由本人在全局审批中心决定。{onOpenApprovals ? <button className="btn" type="button" onClick={onOpenApprovals}>打开审批中心</button> : null}</p> : null}
       <div className="schedule-authorization-actions">
         {nativeContract && authorization.status === 'active' && !enabled ? <button className="btn btn-primary" type="button" disabled={Boolean(busy)} onClick={() => void change('enable')}>启用此预授权</button> : null}
         {['active', 'awaiting_approval'].includes(authorization.status) ? <button className="btn" type="button" disabled={Boolean(busy)} onClick={() => void change('revoke')}>撤销预授权</button> : null}
       </div>
-    </> : !loading ? <p>先确认一次原生开发任务，再复用其团队、模型和方法。</p> : null}
-    {onRequestScheduleAuthorization ? <button className="btn" type="button" disabled={Boolean(busy)} aria-expanded={expanded} onClick={() => { historyFocus.current = null; setFormError(''); setExpanded(value => !value); }}>{expanded ? '收起设置' : authorization ? '新建预授权合同' : '设置自动代码候选'}</button> : null}
+    </> : !loading ? <p>{readOnly ? '先确认一次只读任务，再复用其团队、模型和方法。' : '先确认一次原生开发任务，再复用其团队、模型和方法。'}</p> : null}
+    {onRequestScheduleAuthorization ? <button className="btn" type="button" disabled={Boolean(busy)} aria-expanded={expanded} onClick={() => { historyFocus.current = null; setFormError(''); setExpanded(value => !value); }}>{expanded ? '收起设置' : authorization ? '新建预授权合同' : `设置${title}`}</button> : null}
     {expanded ? <form onSubmit={event => void submit(event)} className="schedule-authorization-form">
       <label className="schedule-authorization-wide">
         <span id={templateLabelId}>任务模板</span>
@@ -161,14 +166,14 @@ export function ScheduleAuthorizationPanel({ schedule, onLoadHistory, onLoadSche
           <option value="">选择本计划中的任务</option>
           {templates.map(item => <option key={item.mission_id} value={item.mission_id}>{item.mission_id} · {formatStamp(item.recorded_at)}</option>)}
         </select>
-        <small id={templateHelpId}>请选择已确认团队和计划的原生开发任务，提交时会再次核对。</small>
+        <small id={templateHelpId}>{readOnly ? '请选择已确认团队和计划的原生只读任务。' : '请选择已确认团队和计划的原生开发任务，提交时会再次核对。'}</small>
       </label>
       {historyBusy ? <p role="status" className="schedule-authorization-wide"><BusyIndicator size={14} />正在读取任务模板</p> : null}
       {historyError ? <div role="alert" className="workflow-inline-error schedule-authorization-wide">{historyError} <button ref={historyRetryButton} className="btn" type="button" disabled={historyBusy || Boolean(busy)} onClick={event => { rememberHistoryFocus(event.currentTarget); if (history) void loadOlderTemplates(); else setHistoryRetry(value => value + 1); }}>重试读取模板</button></div> : null}
       {history && !templates.length ? <p className="schedule-authorization-wide">已加载记录无可用模板。请创建任务并确认团队和计划。</p> : null}
       {history?.next_before != null ? <div className="schedule-authorization-actions schedule-authorization-wide"><button className="btn" type="button" disabled={historyBusy || Boolean(busy)} onClick={event => { rememberHistoryFocus(event.currentTarget); void loadOlderTemplates(); }}>查看更早的任务</button></div> : null}
       <label><span>读取范围（每行一项）</span><textarea value={readPaths} onChange={event => setReadPaths(event.target.value)} rows={3} required /></label>
-      <label><span>候选改动范围（每行一项）</span><textarea value={writePaths} onChange={event => setWritePaths(event.target.value)} placeholder="例如 frontend/src" rows={3} required /></label>
+      {readOnly ? null : <label><span>候选改动范围（每行一项）</span><textarea value={writePaths} onChange={event => setWritePaths(event.target.value)} placeholder="例如 frontend/src" rows={3} required /></label>}
       <label><span>每次最多任务数</span><input type="number" min={1} max={16} value={tasks} onChange={event => setTasks(Number(event.target.value))} required /></label>
       <label><span>每次最多执行轮数</span><input type="number" min={1} max={64} value={rounds} onChange={event => setRounds(Number(event.target.value))} required /></label>
       <label><span>每次总时限（分钟）</span><input type="number" min={1} max={240} value={minutes} onChange={event => setMinutes(Number(event.target.value))} required /></label>
@@ -176,9 +181,9 @@ export function ScheduleAuthorizationPanel({ schedule, onLoadHistory, onLoadSche
       <label><span>最多触发次数</span><input type="number" min={1} max={1000} value={uses} onChange={event => setUses(Number(event.target.value))} required /></label>
       <label><span>有效天数</span><input type="number" min={1} max={366} value={days} onChange={event => setDays(Number(event.target.value))} required /></label>
       <div className="schedule-authorization-wide schedule-authorization-contract">
-        <p>结果保存到候选目录，HiMind 不会自动应用到源工作区。</p>
+        {readOnly ? <p>在独立副本执行只读检查，复核通过后发布结果。</p> : <><p>结果保存到候选目录，HiMind 不会自动应用到源工作区。</p>
         <p>执行已确认的功能检查，再由独立执行器只读复核。</p>
-        <p>读写范围是执行约定。完全访问可读写候选目录之外的文件。</p>
+        <p>读写范围是执行约定。完全访问可读写候选目录之外的文件。</p></>}
         <p>token 累计计量，单次请求可能超限。</p>
         <p>总时限包含冻结、规划、执行和复核。</p>
         <p>规划最多两次，每次四分钟。失败后等待人工处理。</p>

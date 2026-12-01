@@ -43,7 +43,7 @@ export function activityStatusLabel(item: Pick<AgentActivityItem, 'status' | 'pa
 }
 export function clientLabel(value: string) {
   return ({codex:'Codex', 'claude-code':'Claude Code', 'agent-ui':'HiMind Agent', 'himind-agent':'HiMind Agent',
-    'builtin-ai':'AI 对话', copilot:'Copilot'} as Record<string,string>)[value] || value || '未记录';
+    'builtin-ai':'AI 对话', copilot:'Copilot', 'personal-im-native':'个人微信'} as Record<string,string>)[value] || value || '未记录';
 }
 export function workspaceKey(value: string) {
   const normalized = value.trim().replace(/\\/g, '/').replace(/\/+$/, '');

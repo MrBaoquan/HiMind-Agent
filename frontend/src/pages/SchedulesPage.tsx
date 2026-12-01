@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
+import { personalImApi, type PersonalImInstance } from '../services/personalIm';
 import { BookOpen, CalendarClock, CircleAlert, FolderOpen, Pause, Pencil, Play, Power, Search, Store, Trash2, X } from 'lucide-react';
 import { BusyIndicator } from '../components/BusyIndicator';
 import { EmptyState, PageHeader, Pill } from '../components/Common';
@@ -203,6 +204,18 @@ function missionText(input: Record<string, unknown> | undefined, key: string) {
   return typeof value === 'string' ? value : '';
 }
 
+function weixinInstanceKey(route: Pick<PersonalImInstance, 'instance_id' | 'generation'>) {
+  return `${route.instance_id}:${route.generation}`;
+}
+
+function weixinNotificationKey(input: Record<string, unknown> | undefined) {
+  const route = input?.result_notification_route;
+  if (!route || typeof route !== 'object') return '';
+  const { instance_id, generation } = route as Partial<PersonalImInstance>;
+  return typeof instance_id === 'string' && typeof generation === 'number'
+    ? weixinInstanceKey({instance_id, generation}) : '';
+}
+
 function missionCriteria(input: Record<string, unknown> | undefined) {
   const criteria = input?.acceptance_criteria;
   return Array.isArray(criteria) ? criteria.filter((value): value is string => typeof value === 'string') : [];
@@ -210,6 +223,7 @@ function missionCriteria(input: Record<string, unknown> | undefined) {
 
 const MISSION_PERMISSION_LABELS = {
   legacy: '原有受限模式',
+  read_only: '只读检查（原生工具）',
   workspace_write: '工作区开发（原生工具）',
   full_access: '完全访问（原生工具）',
 };
@@ -217,7 +231,7 @@ type MissionSchedulePermission = keyof typeof MISSION_PERMISSION_LABELS;
 
 function storedMissionPermission(input: Record<string, unknown>): MissionSchedulePermission {
   if (input.execution_mode !== 'native_tools') return 'legacy';
-  if (input.permission_mode === 'full_access' || input.permission_mode === 'workspace_write') {
+  if (input.permission_mode === 'full_access' || input.permission_mode === 'workspace_write' || input.permission_mode === 'read_only') {
     return input.permission_mode;
   }
   return 'legacy';
@@ -476,6 +490,8 @@ export function SchedulesPage({ snapshot, skills, onRefreshWorkflows, onLoadSche
   const [scheduleStatusFilter, setScheduleStatusFilter] = useState<'all' | 'enabled' | 'paused' | 'failed'>('all');
   const [registry, setRegistry] = useState<WorkspaceRegistrySnapshot | null>(null);
   const [registryError, setRegistryError] = useState(false);
+  const [weixinRoutes, setWeixinRoutes] = useState<PersonalImInstance[]>([]);
+  const [weixinRoutesError, setWeixinRoutesError] = useState(false);
   const [registryRefresh, setRegistryRefresh] = useState(0);
   const [historyRefresh, setHistoryRefresh] = useState(0);
   const [manualReceipt, setManualReceipt] = useState<{ scheduleId: string; receipt: MissionScheduleOccurrence } | null>(null);
@@ -519,10 +535,25 @@ export function SchedulesPage({ snapshot, skills, onRefreshWorkflows, onLoadSche
   const shouldLoadRegistry = selected?.kind === 'mission' || (editMode && draft.kind === 'mission');
   const missionProjectId = missionText(draft.form, 'project_id');
   const storedMission = selected && selected.id === storedId && selected.kind === 'mission' ? selected : null;
+  const editWeixinNotification = editMode && draft.kind === 'mission' && storedMission?.input.approval_policy !== 'preauthorized';
+  useEffect(() => {
+    if (!editWeixinNotification) return;
+    let active = true;
+    setWeixinRoutesError(false);
+    void personalImApi.list().then(({ instances }) => {
+      if (active) setWeixinRoutes(instances.filter(route => route.active && route.sender_verified && !route.reconnect_required));
+    }).catch(() => {
+      if (active) {
+        setWeixinRoutes([]);
+        setWeixinRoutesError(true);
+      }
+    });
+    return () => { active = false; };
+  }, [editWeixinNotification]);
   const storedPermission = storedMission ? storedMissionPermission(storedMission.input) : null;
   const requiresUpgrade = Boolean(selected && isLegacyMissionSchedule(selected));
   const permissionChoice = missionText(draft.form, 'permission_mode');
-  const missionPermission = permissionChoice === 'full_access' || permissionChoice === 'workspace_write'
+  const missionPermission = permissionChoice === 'full_access' || permissionChoice === 'workspace_write' || permissionChoice === 'read_only'
     ? permissionChoice
     : storedPermission === 'legacy' ? '' : storedPermission ?? 'workspace_write';
   const permissionSelect = useRef<HTMLSelectElement>(null);
@@ -703,6 +734,7 @@ export function SchedulesPage({ snapshot, skills, onRefreshWorkflows, onLoadSche
         objective: missionText(input, 'objective'),
         criteria: missionCriteria(input).join('\n'),
         permission_mode: storedMissionPermission(input),
+        weixin_notification_route: weixinNotificationKey(input),
       } : fields.length ? jsonToFormValues(fields, input) : {},
       presetId: item.preset_id || '',
     };
@@ -919,6 +951,12 @@ export function SchedulesPage({ snapshot, skills, onRefreshWorkflows, onLoadSche
         throw new Error(invalid[1]);
       }
       const criteria = missionText(draft.form, 'criteria');
+      const weixinRouteKey = missionText(draft.form, 'weixin_notification_route');
+      const storedRouteKey = weixinNotificationKey(storedMission?.input);
+      const route = weixinRoutes.find(instance => weixinInstanceKey(instance) === weixinRouteKey);
+      if (weixinRouteKey && weixinRouteKey !== storedRouteKey && !route) {
+        throw new Error('所选微信连接已变更，请重新选择');
+      }
       if (storedMission
         && projectId === missionText(storedMission.input, 'project_id')
         && draft.targetId === storedMission.target_id
@@ -926,6 +964,7 @@ export function SchedulesPage({ snapshot, skills, onRefreshWorkflows, onLoadSche
         && missionText(draft.form, 'objective') === missionText(storedMission.input, 'objective')
         && criteria === missionCriteria(storedMission.input).join('\n')
         && draft.cron.trim() === storedMission.cron
+        && weixinRouteKey === storedRouteKey
         && missionPermission === storedPermission) {
         // Name and enablement are not part of the approved execution contract.
         return storedMission.input;
@@ -938,6 +977,12 @@ export function SchedulesPage({ snapshot, skills, onRefreshWorkflows, onLoadSche
         approval_policy: 'human_confirm',
         execution_mode: 'native_tools',
         permission_mode: missionPermission,
+        ...(weixinRouteKey ? {
+          result_notification: 'personal_weixin',
+          result_notification_route: weixinRouteKey === storedRouteKey
+            ? storedMission?.input.result_notification_route
+            : {instance_id: route?.instance_id, generation: route?.generation, revision: crypto.randomUUID()},
+        } : {}),
       };
     }
     if (draft.kind === 'workflow' && draft.inputMode === 'form' && workflowFields.length) {
@@ -1421,7 +1466,7 @@ export function SchedulesPage({ snapshot, skills, onRefreshWorkflows, onLoadSche
                   {!requiresUpgrade ? <button type="button" className="btn btn-primary" disabled={Boolean(busy)} onClick={() => void runNow(selected)}>
                     {busy.startsWith('run:') ? <BusyIndicator size={14} /> : <Play size={14} />}
                     {selected.kind === 'mission'
-                      ? busy.startsWith('run:') ? '正在创建' : selected.input.approval_policy === 'preauthorized' ? '立即生成候选' : '立即创建任务'
+                      ? busy.startsWith('run:') ? '正在创建' : selected.input.approval_policy === 'preauthorized' && selected.input.permission_mode !== 'read_only' ? '立即生成候选' : '立即创建任务'
                       : busy.startsWith('run:') ? '启动中' : '立即运行'}
                   </button> : null}
                   <button type="button" className={requiresUpgrade ? 'btn btn-primary' : 'btn'} disabled={Boolean(busy)} onClick={beginEdit}><Pencil size={14} />{requiresUpgrade ? '升级执行权限' : '编辑'}</button>
@@ -1710,6 +1755,7 @@ export function SchedulesPage({ snapshot, skills, onRefreshWorkflows, onLoadSche
                     <span>执行权限</span>
                     <select ref={permissionSelect} id="schedule-mission-permission_mode" value={missionPermission} aria-invalid={Boolean(fieldErrors.permission_mode)} aria-describedby="schedule-mission-permission-hint" onChange={event => editMissionField('permission_mode', event.target.value)}>
                       {requiresUpgrade ? <option value="" disabled>选择原生执行权限</option> : null}
+                      <option value="read_only">{MISSION_PERMISSION_LABELS.read_only}</option>
                       <option value="workspace_write">{MISSION_PERMISSION_LABELS.workspace_write}</option>
                       <option value="full_access">{MISSION_PERMISSION_LABELS.full_access}</option>
                     </select>
@@ -1719,8 +1765,20 @@ export function SchedulesPage({ snapshot, skills, onRefreshWorkflows, onLoadSche
                       ? '可访问账户有权访问的文件并运行命令。工作区不是沙箱。'
                       : missionPermission === 'workspace_write'
                         ? '按执行器的规则在登记工作区内开发。'
-                        : '选择权限并保存后，才能恢复触发。')}
+                        : missionPermission === 'read_only'
+                          ? '在已确认的读取范围内检查，由另一轮只读运行独立复核。'
+                          : '选择权限并保存后，才能恢复触发。')}
                   </small>
+                  {editWeixinNotification ? <div className="workflow-start-field-wide">
+                    <label htmlFor="schedule-mission-weixin-notification">验收结果通知</label>
+                    <select id="schedule-mission-weixin-notification" aria-describedby="schedule-mission-weixin-notification-hint" value={missionText(draft.form, 'weixin_notification_route')} onChange={event => editMissionField('weixin_notification_route', event.target.value)}>
+                      <option value="">关闭</option>
+                      {weixinNotificationKey(storedMission?.input) && !weixinRoutes.some(route => weixinInstanceKey(route) === weixinNotificationKey(storedMission?.input))
+                        ? <option value={weixinNotificationKey(storedMission?.input)}>已绑定的微信连接当前不可用</option> : null}
+                      {weixinRoutes.map(route => <option key={weixinInstanceKey(route)} value={weixinInstanceKey(route)}>个人微信 · {route.instance_id.slice(-8)} · 第 {route.generation} 代</option>)}
+                    </select>
+                    <small id="schedule-mission-weixin-notification-hint">{weixinRoutesError ? '暂时无法读取个人微信连接。' : '向所选连接发送验收摘要，详细产物保存在桌面。'}</small>
+                  </div> : null}
                   <div className="workflow-start-empty workflow-start-field-wide">
                     {storedMission?.input.approval_policy === 'preauthorized'
                       ? '改需求、权限、工作区或周期，需重新人工确认。'
@@ -1812,7 +1870,7 @@ export function SchedulesPage({ snapshot, skills, onRefreshWorkflows, onLoadSche
                     </div>
                   ) : null}
                   {selectedWorkspace ? <div><span>工作区</span><strong title={selectedWorkspace}>{tailPath(selectedWorkspace)}</strong></div> : null}
-                  {selected.kind === 'mission' ? <div><span>执行确认</span><strong>{selected.input.approval_policy === 'preauthorized' ? '预授权生成候选，人工应用' : '人工确认计划'}</strong></div> : null}
+                  {selected.kind === 'mission' ? <div><span>执行确认</span><strong>{selected.input.approval_policy === 'preauthorized' ? selected.input.permission_mode === 'read_only' ? '预授权只读检查' : '预授权生成候选，人工应用' : '人工确认计划'}</strong></div> : null}
                   {selectedGroupPlan?.groups.length ? (
                     <div>
                       <span>采集组</span>

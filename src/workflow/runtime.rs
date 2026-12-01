@@ -822,6 +822,10 @@ fn recheck_native_authority(
     let store = crate::mission::MissionStore::open_default()?;
     match &authority.source {
         NativeAuthoritySource::Prepared(prepared) => {
+            crate::mission::draft_workspace::require_native_candidate_origin(
+                &authority.mission,
+                prepared,
+            )?;
             store.require_scheduled_claim_authority(&authority.mission, prepared, task)?;
         }
         NativeAuthoritySource::Preauthorized(original) => {

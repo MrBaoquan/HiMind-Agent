@@ -439,10 +439,108 @@ fn dispatch_next_from_desktop(
         let store = MissionStore::open_default()?;
         let mission = store.get(mission_id)?;
         if crate::store::local_runs::personal_index_workflow::is_personal_source(&mission) {
+            if is_personal_workspace_check(&mission) {
+                return dispatch_personal_workspace_check(&store, mission_id, true);
+            }
             return crate::store::local_runs::personal_index_workflow::dispatch(&store, mission_id);
         }
     }
     dispatch_next(gateway, options, mission_id)
+}
+
+#[cfg(windows)]
+fn is_personal_workspace_check(mission: &crate::mission::MissionView) -> bool {
+    mission.workflow.as_ref().is_some_and(|pin| {
+        pin.workflow_id == crate::store::local_runs::personal_workspace_check::WORKFLOW_ID
+    })
+}
+
+#[cfg(windows)]
+fn dispatch_personal_workspace_check(
+    store: &MissionStore,
+    mission_id: &str,
+    allow_start: bool,
+) -> Result<Value, Box<dyn Error>> {
+    crate::mission::require_id("mission_id", mission_id)?;
+    let home = crate::store::paths::agent_home();
+    let lock_root = home.join("mission-dispatch-locks");
+    std::fs::create_dir_all(&lock_root)?;
+    let dispatch_lock = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(lock_root.join(format!("{mission_id}.lock")))?;
+    if !dispatch_lock.try_lock_exclusive()? {
+        return Ok(json!({"dispatched": false, "reason": "mission dispatch is already active"}));
+    }
+    let _cancel_cleanup = CanceledClaimCleanup {
+        store: store.clone(),
+        mission_id: mission_id.to_owned(),
+    };
+    crate::store::local_runs::personal_workspace_check::dispatch_locked(
+        store,
+        mission_id,
+        &home,
+        allow_start,
+    )
+}
+
+pub(crate) fn dispatch_next_from_supervisor(
+    gateway: &CapabilityGateway,
+    options: &Options,
+    store: &MissionStore,
+    mission_id: &str,
+) -> Result<Value, Box<dyn Error>> {
+    let mission = store.get(mission_id)?;
+    if crate::store::local_runs::personal_mission_request_store::require_generic_mission_runtime(
+        &mission,
+    )
+    .is_err()
+    {
+        #[cfg(windows)]
+        if is_personal_workspace_check(&mission)
+            && crate::store::local_runs::personal_index_workflow::is_personal_source(&mission)
+            && mission.tasks.iter().any(|task| {
+                !task.attempt_run_id.is_empty()
+                    && matches!(
+                        task.status,
+                        crate::mission::TaskStatus::Running
+                            | crate::mission::TaskStatus::AwaitingVerification
+                    )
+            })
+        {
+            return dispatch_personal_workspace_check(store, mission_id, false);
+        }
+        return Ok(
+            json!({"dispatched": false, "reason": "personal task requires desktop dispatch"}),
+        );
+    }
+    dispatch_next(gateway, options, mission_id)
+}
+
+/// Queue a consumed response through the existing Mission dispatcher. The
+/// supervisor will start the already bound LocalRun using its frozen input.
+pub(crate) fn apply_personal_mission_response(
+    responses: &crate::store::local_runs::personal_mission_response::PersonalMissionResponses<'_>,
+    admitted: &crate::store::local_runs::personal_mission_response::AdmittedMissionAnswer,
+    lease: &crate::store::local_runs::channel_records::ChannelReceiverLease,
+    event_id: &str,
+    now: i64,
+) -> Result<bool, Box<dyn Error>> {
+    let mission = responses.missions.get(&admitted.mission_id)?;
+    let lock_root = crate::store::paths::agent_home().join("mission-dispatch-locks");
+    std::fs::create_dir_all(&lock_root)?;
+    let dispatch_lock = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(lock_root.join(format!("{}.lock", mission.mission_id)))?;
+    if !dispatch_lock.try_lock_exclusive()? {
+        return Err("MISSION_DISPATCH_BUSY".into());
+    }
+    responses.apply(admitted, lease, event_id, now)
 }
 
 pub(crate) fn dispatch_next(
@@ -1058,9 +1156,15 @@ fn mission_should_stop(id: &str, _original: &crate::mission::MissionView) -> boo
 fn scheduled_candidate_gate(
     mission: &crate::mission::MissionView,
 ) -> Result<Option<crate::scheduler::authorization::Binding>, Box<dyn Error>> {
+    if mission.workspace.permission_mode == "read_only"
+        && !crate::mission::completion::is_read_only_scheduled(mission)
+    {
+        return Err("native read-only execution requires a scheduled Mission".into());
+    }
     crate::store::local_runs::personal_mission_request_store::require_generic_mission_runtime(
         mission,
     )?;
+    crate::mission::draft_workspace::require_live_personal_candidate(mission)?;
     crate::scheduler::authorization::gate(mission, chrono::Utc::now().timestamp().max(0) as u64)
 }
 
@@ -1117,10 +1221,9 @@ fn scheduled_runtime_lease(
     recovering_succeeded_review: bool,
 ) -> Result<Option<crate::workspace_lease::RuntimeLeaseGuard>, Box<dyn Error>> {
     let Some(handoff) = mission.handoff.as_ref().filter(|handoff| {
-        matches!(
-            handoff.source_client.as_str(),
-            "scheduler" | "scheduler-candidate"
-        )
+        crate::mission::completion::is_scheduled(mission)
+            || handoff.source_client
+                == crate::store::local_runs::personal_mission_request_store::NATIVE_SOURCE_CLIENT
     }) else {
         return Ok(None);
     };
@@ -1825,7 +1928,7 @@ fn run_verification_inner(
     let ledger = crate::store::local_runs::LocalRunLedger::open_default()?;
     // The runtime budget controls new execution. An already succeeded, bound
     // review needs only the host lease to validate and publish saved evidence.
-    let recovering_succeeded_review = crate::mission::completion::is_scheduled(mission)
+    let recovering_succeeded_review = crate::mission::completion::requires_publication(mission)
         && mission_time_remaining(mission).is_zero()
         && !pending.verification_run_id.is_empty()
         && ledger
@@ -2033,8 +2136,8 @@ fn run_verification_inner(
                 // gate() binds execution_mode to the exact approved policy.
                 // Only historical v1 candidates are diff-only; native v2 must
                 // execute every frozen functional check before verification.
-                let mut host_checks = if scheduled_binding.is_some()
-                    && mission.workspace.execution_mode.is_empty()
+                let mut host_checks = if crate::mission::completion::is_read_only_scheduled(mission)
+                    || (scheduled_binding.is_some() && mission.workspace.execution_mode.is_empty())
                 {
                     vec![crate::scheduler::candidate::run_diff_check(
                         Path::new(&mission.workspace.root),
@@ -2341,7 +2444,10 @@ fn run_verification_inner(
     final_evidence.push(format!("mission-event:{}", host_event.event_id));
     // Freeze the candidate while this verifier still owns the write lease.
     // The final verification transaction stores this preparation with Completed.
-    let checkpoint = if passed && crate::mission::completion::is_scheduled(mission) {
+    let checkpoint = if passed
+        && crate::mission::completion::requires_publication(mission)
+        && !crate::mission::completion::is_read_only_scheduled(mission)
+    {
         let current = store.get(&mission.mission_id)?;
         let handoff = current
             .handoff
@@ -2350,11 +2456,15 @@ fn run_verification_inner(
         let lease = runtime_lease
             .as_ref()
             .ok_or("scheduled verification has no runtime lease")?;
-        let project_id = crate::scheduler::scheduled_mission::project_id_for_occurrence(
-            &handoff.source_reference,
-            &mission.mission_id,
-        )?;
         let proof = store.require_confirmed_draft_workspace(&current)?;
+        let project_id = if let Some(proof) = &proof {
+            proof.target.project_id.clone()
+        } else {
+            crate::scheduler::scheduled_mission::project_id_for_occurrence(
+                &handoff.source_reference,
+                &mission.mission_id,
+            )?
+        };
         let native_origin = crate::mission::completion::native_candidate_origin(&current)?;
         let target_id = proof
             .as_ref()
@@ -2364,7 +2474,7 @@ fn run_verification_inner(
         let checkpoint_input = json!({
             "workspace_root": current.workspace.root, "project_id": project_id,
             "target_id": target_id,
-            "created_by":{"client":"scheduler", "session_id":current.mission_id,
+            "created_by":{"client":crate::mission::completion::checkpoint_client(&current), "session_id":current.mission_id,
                 "lease_id":lease.lease_id()},
             "tests":crate::mission::completion::check_commands(&current, &task.id),
         });
@@ -2403,19 +2513,25 @@ fn run_verification_inner(
     } else {
         updated
     };
-    if updated.status == crate::mission::MissionStatus::Completed {
+    if updated.status == crate::mission::MissionStatus::Completed
+        && !crate::mission::completion::is_read_only_scheduled(&updated)
+    {
         if let (Some(lease), Some(handoff)) = (runtime_lease.as_ref(), mission.handoff.as_ref()) {
-            if crate::mission::completion::is_scheduled(&updated) {
+            if crate::mission::completion::requires_publication(&updated) {
                 let prepared = store
                     .scheduled_completion_preparation(&mission.mission_id)?
                     .ok_or("completed scheduled Mission has no frozen result evidence")?;
                 let result =
                     crate::mission::completion::publish(&updated, &prepared, lease.lease_id())?;
-                crate::scheduler::scheduled_mission::persist_terminal_result(
-                    &handoff.source_reference,
-                    &mission.mission_id,
-                    &result,
-                )?;
+                if crate::mission::draft_workspace::is_personal_candidate(&updated) {
+                    store.record_personal_candidate_publication(&updated, &result)?;
+                } else {
+                    crate::scheduler::scheduled_mission::persist_terminal_result(
+                        &handoff.source_reference,
+                        &mission.mission_id,
+                        &result,
+                    )?;
+                }
             }
         }
     }
@@ -2686,11 +2802,13 @@ fn mission_task_package(
     task: &MissionTaskSpec,
 ) -> Result<WorkflowPackage, Box<dyn Error>> {
     let expert_context = mission_expert_context(mission, task)?;
+    let read_only_schedule = crate::mission::completion::is_read_only_scheduled(mission);
     let mut package = task_package(
         &mission.mission_id,
         &mission.title,
         task,
         &mission.workspace.root,
+        read_only_schedule,
     )?;
     for step in &mut package.steps {
         if let Some(runtime) = &mut step.runtime {
@@ -2702,23 +2820,30 @@ fn mission_task_package(
                 runtime.prompt.push_str(&expert_context);
             }
             if mission.workspace.execution_mode == "native_tools" {
+                let permission = if read_only_schedule {
+                    ""
+                } else {
+                    &mission.workspace.permission_mode
+                };
                 if let Some(provider) =
                     crate::mission::native_runtime::Provider::from_id(&task.execution.executor)
                 {
                     provider.permissions(
                         &mission.workspace.execution_mode,
                         &mission.workspace.permission_mode,
-                        &mission.workspace.permission_mode,
+                        permission,
                         false,
                         task.write_paths.is_empty(),
                     )?;
                 }
-                runtime.permission_mode = mission.workspace.permission_mode.clone();
-                runtime.prompt.push_str("\n本轮使用原生开发工具：自行探索任务相关项目文件，按已确认的工作区或模块范围修改和新增文件，实际运行功能测试并在预算内修复。不得仅返回补丁让宿主代写，不得伪造工具或测试记录。完全访问下 cwd 仅为开发组织位置，不是文件系统沙箱；仍应遵守本任务目标和已确认范围。最终 JSON 只是结果报告，宿主独立复核、检查点与发布另行执行。");
+                runtime.permission_mode = permission.into();
+                if !read_only_schedule {
+                    runtime.prompt.push_str("\n本轮使用原生开发工具：自行探索任务相关项目文件，按已确认的工作区或模块范围修改和新增文件，实际运行功能测试并在预算内修复。不得仅返回补丁让宿主代写，不得伪造工具或测试记录。完全访问下 cwd 仅为开发组织位置，不是文件系统沙箱；仍应遵守本任务目标和已确认范围。最终 JSON 只是结果报告，宿主独立复核、检查点与发布另行执行。");
+                }
             }
         }
     }
-    if crate::workflow::supports_full_access(&task.execution.executor) {
+    if !read_only_schedule && crate::workflow::supports_full_access(&task.execution.executor) {
         let mode = store.runtime_mode(&mission.mission_id, &mission.plan_sha256)?;
         if mode == "files_only" && task.execution.executor == "himind.builtin" {
             if let Some(role) = package.roles.get_mut(&task.execution.role_id) {
@@ -2740,8 +2865,11 @@ fn task_package(
     mission_title: &str,
     task: &MissionTaskSpec,
     workspace_root: &str,
+    read_only_schedule: bool,
 ) -> Result<WorkflowPackage, Box<dyn Error>> {
-    let readiness = if task.write_paths.is_empty() && task.execution.executor == "himind.builtin" {
+    let readiness = if read_only_schedule {
+        "使用原生只读工具检查已授权的文件。记录观察、相关路径、发现的缺陷和局限。passed 表示本次检查报告是否具备确凿文件证据、可以送交独立复核。发现缺陷时应记录在报告中，只有检查无法完成或报告证据不足时才返回 false。宿主随后执行必需的完整性检查并独立复核。请将检查标为 pending_host_checks，禁止执行项目脚本、写入文件或伪造检查结果。"
+    } else if task.write_paths.is_empty() && task.execution.executor == "himind.builtin" {
         "本阶段是只读文件审查，工具不提供 Shell。passed 仅表示基于实际文件审阅的送验材料是否就绪，不表示必需检查通过。计划中的命令由宿主在下一阶段实际执行，再交给独立实例复核；evidence 必须明确标注这些命令 pending_host_checks，不得伪造执行或通过。不要仅因本阶段没有 Shell 或宿主检查尚未开始而拒绝送验；发现实际缺陷、文件依据缺失或其他交付未完成时必须返回 false。"
     } else {
         "本阶段 passed 只表示当前任务交付是否就绪、必需检查是否真实通过，是送验建议，不代表 Mission 或独立验收已通过。交付未完成、必需检查失败或证据不足时必须如实返回 false。"
@@ -2757,9 +2885,12 @@ fn task_package(
         task.required_checks.join("；"),
         readiness,
     );
-    let prompt = format!(
-        "{prompt}\n宿主输入 host_runtime_resources 是已分配的生成输出资源，与业务源码授权分开：可以在该专用根内写本任务测试、构建、截图和临时缓存并读取所引用证据；执行器已预置其环境，SERVICE_UI_RUNTIME_ROOT 是兼容配置，无须再请求用户批准该根。不能据此读取其他宿主路径或扩大源码修改范围。生成物应保留在资源根，只有明确交付报告写入原获准范围；原必需检查不得在验收期改写交付候选。"
-    );
+    let resources = if read_only_schedule {
+        "通过最终 JSON 交付报告。读取范围以本次已确认的文件为准。"
+    } else {
+        "宿主输入 host_runtime_resources 是已分配的生成输出资源，与业务源码授权分开：可以在该专用根内写本任务测试、构建、截图和临时缓存并读取所引用证据；执行器已预置其环境，SERVICE_UI_RUNTIME_ROOT 是兼容配置，无须再请求用户批准该根。不能据此读取其他宿主路径或扩大源码修改范围。生成物应保留在资源根，只有明确交付报告写入原获准范围；原必需检查不得在验收期改写交付候选。"
+    };
+    let prompt = format!("{prompt}\n{resources}");
     let prompt = format!("{prompt}\n{}", crate::mission::FEEDBACK_CONTEXT_POLICY);
     let mut value = json!({
         "schema_version": "workflow_package.v1",
@@ -2851,7 +2982,7 @@ fn verification_package(
                 .ok_or_else(|| "scheduled candidate reviewer is missing".into())
         })
         .transpose()?;
-    let reviewer = if crate::mission::is_human_scheduled(mission) {
+    let reviewer = if crate::mission::draft_workspace::requires_preparation(mission) {
         Some(crate::mission::human_scheduled_reviewer(mission)?.clone())
     } else {
         reviewer
@@ -2864,8 +2995,13 @@ fn verification_package(
         .as_ref()
         .map(|role| role.model.as_str())
         .unwrap_or(&task.execution.model);
+    let review_target = if crate::mission::completion::is_read_only_scheduled(mission) {
+        "独立读取授权文件，核对报告中的观察、缺陷和局限。passed 表示检查报告与文件证据一致并且达到报告要求，报告中有准确且有据可查的缺陷时仍可通过。核对宿主完整性检查，保持文件原样。"
+    } else {
+        "检查实际改动、验收标准和必需检查。"
+    };
     let prompt = format!(
-        "你是独立验证 Agent，不得修改代码，不得相信开发 Agent 自报通过。检查任务 {} 的实际改动、验收标准和必需检查。只读审查。输入 host_checks 是宿主在当前候选上实际执行的独立检查记录，含退出码、输出哈希和经脱敏的测试摘要；它是宿主证据，不是 worker 自报。你必须在输出 checks 中逐条引用这些宿主记录：command 与 exit_code 原样复制，detail 注明 source=host 并引用对应输出哈希。本阶段不安装依赖、不构建、不重跑测试；不得伪造 worker 执行，也不得因未重跑而拒绝宿主已核验且与当前 candidate 绑定的全绿检查。仍须独立检查代码、授权范围和完成标准；宿主检查全绿不自动代表全部标准满足。只输出 JSON：{{\"passed\":true|false,\"verified_task_ids\":[\"{}\"],\"plan_sha256\":\"复制输入中的 expected_plan_sha256\",\"candidate\":{{\"candidate_id\":\"复制输入 candidate_before.candidate_id\",\"commit_sha\":\"复制输入 candidate_before.commit_sha\",\"tree_digest\":\"复制输入 candidate_before.tree_digest\",\"status_digest\":\"复制输入 candidate_before.status_digest\"}},\"checks\":[{{\"command\":\"宿主检查命令原样\",\"exit_code\":0,\"detail\":\"source=host; output_sha256=...\"}}],\"reasons\":[]}}。每一条 checks 必须能追溯到宿主记录，保留实际 exit_code；只有全部 exit_code 为 0 才可 passed=true；没有任务覆盖、当前计划 hash 或 candidate identity 时 passed 必须为 false。",
+        "你是独立验证 Agent，不得修改代码，不得相信开发 Agent 自报通过。当前任务 {}。{review_target}输入 host_checks 是宿主在当前候选上实际执行的独立检查记录，含退出码、输出哈希和经脱敏的测试摘要；它是宿主证据，不是 worker 自报。你必须在输出 checks 中逐条引用这些宿主记录：command 与 exit_code 原样复制，detail 注明 source=host 并引用对应输出哈希。本阶段不安装依赖、不构建、不重跑测试；不得伪造 worker 执行，也不得因未重跑而拒绝宿主已核验且与当前 candidate 绑定的全绿检查。仍须独立检查代码、授权范围和完成标准；宿主检查全绿不自动代表全部标准满足。只输出 JSON：{{\"passed\":true|false,\"verified_task_ids\":[\"{}\"],\"plan_sha256\":\"复制输入中的 expected_plan_sha256\",\"candidate\":{{\"candidate_id\":\"复制输入 candidate_before.candidate_id\",\"commit_sha\":\"复制输入 candidate_before.commit_sha\",\"tree_digest\":\"复制输入 candidate_before.tree_digest\",\"status_digest\":\"复制输入 candidate_before.status_digest\"}},\"checks\":[{{\"command\":\"宿主检查命令原样\",\"exit_code\":0,\"detail\":\"source=host; output_sha256=...\"}}],\"reasons\":[]}}。每一条 checks 必须能追溯到宿主记录，保留实际 exit_code；只有全部 exit_code 为 0 才可 passed=true；没有任务覆盖、当前计划 hash 或 candidate identity 时 passed 必须为 false。",
         task.id, task.id
     );
     let tools = if executor == "personal.codex"
@@ -3033,6 +3169,7 @@ mod tests {
                 &mission.title,
                 task,
                 root.to_str().unwrap(),
+                false,
             )
             .unwrap();
             let mut run = runner
@@ -3437,6 +3574,7 @@ mod tests {
                 &mission.title,
                 task,
                 isolation.isolated_root().to_str().unwrap(),
+                false,
             )
             .unwrap();
             let mut run = runner
@@ -3664,7 +3802,7 @@ mod tests {
         let outcomes = super::run_parallel_workers(&decision.admitted_task_ids, &|id| {
             (||->Result<serde_json::Value,Box<dyn std::error::Error>> {
                 let task=&mission.tasks.iter().find(|task|task.spec.id==id).unwrap().spec;
-                let package=super::task_package(&mission.mission_id,&mission.title,task,env.root.to_str().unwrap())?;
+                let package=super::task_package(&mission.mission_id,&mission.title,task,env.root.to_str().unwrap(),false)?;
                 let runner=crate::workflow::WorkflowRunner::open_default()?;
                 let run=runner.start("fixture",&package,&format!("parallel-{id}"),&json!({}))?;
                 store.begin_task_attempt(&mission.mission_id,id,&run.run_id)?;
@@ -3813,6 +3951,7 @@ mod tests {
             &current.title,
             task,
             env.root.to_str().unwrap(),
+            false,
         )
         .unwrap();
         let runner = crate::workflow::WorkflowRunner::open_default().unwrap();
@@ -4053,6 +4192,7 @@ mod tests {
             &active.title,
             &task,
             root.to_str().unwrap(),
+            false,
         )
         .unwrap();
         let runner = crate::workflow::WorkflowRunner::open_default().unwrap();
@@ -4343,6 +4483,7 @@ mod tests {
                 &mission.title,
                 &pending.spec,
                 env.root.to_str().unwrap(),
+                false,
             )
             .unwrap();
             assert!(package.steps[0]
@@ -4503,6 +4644,7 @@ mod tests {
             &active.title,
             &task,
             root.to_str().unwrap(),
+            false,
         )
         .unwrap();
         (store, active, task, package)
@@ -5984,6 +6126,30 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
+    fn scheduled_read_only_report_defers_host_integrity_checks_without_rejecting_findings() {
+        crate::mission::draft_workspace::with_native_codex_dispatch_fixture(
+            |store, original, _, _| {
+                let mut mission = original.clone();
+                mission.workspace.permission_mode = "read_only".into();
+                let mut task = mission.tasks[0].spec.clone();
+                task.write_paths.clear();
+                task.required_checks = vec!["git diff --check".into()];
+
+                let package = super::mission_task_package(store, &mission, &task).unwrap();
+                let step = &package.steps[0];
+                let runtime = step.runtime.as_ref().unwrap();
+                assert_eq!(step.risk_level, "read_only");
+                assert!(runtime.permission_mode.is_empty());
+                assert!(runtime.prompt.contains("发现缺陷时应记录在报告中"));
+                assert!(runtime.prompt.contains("pending_host_checks"));
+                assert!(!runtime.prompt.contains("必需检查是否真实通过"));
+                assert!(!runtime.prompt.contains("可以在该专用根内写"));
+            },
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
     fn native_packages_validate_acp_permissions_before_any_transport_or_runtime_override() {
         crate::mission::draft_workspace::with_native_codex_dispatch_fixture(
             |store, original, source, fixture| {
@@ -6056,7 +6222,8 @@ mod tests {
                 "expert":{"expert_id":expert.id,"expert_version":expert.version,"expert_digest":expert.digest}
             }
         })).unwrap();
-        let package = super::task_package("mission_test", "Test", &task, "F:/fixture").unwrap();
+        let package =
+            super::task_package("mission_test", "Test", &task, "F:/fixture", false).unwrap();
         assert!(package.roles["reviewer"]
             .brief
             .contains("PACKAGE_EXPERT_METHOD"));
@@ -6074,7 +6241,7 @@ mod tests {
             serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
         definition["instructions"] = json!("CHANGED_METHOD");
         std::fs::write(&path, serde_json::to_vec(&definition).unwrap()).unwrap();
-        assert!(super::task_package("mission_test", "Test", &task, "F:/fixture").is_err());
+        assert!(super::task_package("mission_test", "Test", &task, "F:/fixture", false).is_err());
         // The test writes only its own randomly named temporary expert store.
     }
 
@@ -6311,6 +6478,7 @@ mod tests {
             &mission.title,
             &task,
             env.root.to_str().unwrap(),
+            false,
         )
         .unwrap();
         assert_eq!(
@@ -6338,6 +6506,7 @@ mod tests {
             &mission.title,
             &task,
             env.root.to_str().unwrap(),
+            false,
         )
         .unwrap();
         assert!(

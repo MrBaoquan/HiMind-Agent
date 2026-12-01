@@ -528,6 +528,7 @@ pub(crate) fn run_tauri_app(options: Options) -> Result<(), Box<dyn std::error::
             super::mission_dispatch::dispatch_next_mission_task,
             super::mission_dispatch::retry_mission_verification,
             super::mission_commands::generate_mission_plan,
+            super::mission_commands::prepare_mission_workspace,
             super::mission_commands::generate_mission_follow_up,
             super::commands::get_plugin_catalog,
             super::commands::query_plugin_catalog,

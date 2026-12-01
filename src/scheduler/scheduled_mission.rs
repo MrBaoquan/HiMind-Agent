@@ -16,14 +16,18 @@ const HISTORY_LIMIT: u32 = 20;
 const GRACE_SECONDS: i64 = 300;
 const PROJECTION_UPDATE_ATTEMPTS: usize = 4;
 pub(super) const NATIVE_DEVELOPMENT_REQUIRED: &str =
-    "旧协作计划不能创建新任务，请明确选择原生工具和工作区开发或完全访问权限";
+    "旧协作计划不能创建新任务，请明确选择原生工具和执行权限";
 
-pub(super) fn has_native_development_scope(input: &Value) -> bool {
+pub(super) fn has_native_execution_scope(input: &Value) -> bool {
     input["execution_mode"] == "native_tools"
-        && matches!(
-            input["permission_mode"].as_str(),
-            Some("workspace_write" | "full_access")
-        )
+        && match input["permission_mode"].as_str() {
+            Some("workspace_write" | "full_access") => true,
+            Some("read_only") => matches!(
+                input["approval_policy"].as_str(),
+                Some("human_confirm" | "preauthorized")
+            ),
+            _ => false,
+        }
 }
 
 #[cfg(test)]
@@ -57,6 +61,20 @@ mod native_mode_tests {
         assert_eq!(intent.workspace.write_scope, vec!["."]);
     }
     #[test]
+    fn explicit_read_only_schedule_freezes_empty_write_scope() {
+        let mut target = target();
+        target.input["execution_mode"] = json!("native_tools");
+        target.input["permission_mode"] = json!("read_only");
+        assert!(has_native_execution_scope(&target.input));
+        let intent = target.intent("schedule-native-fixture").unwrap();
+        assert_eq!(intent.workspace.permission_mode, "read_only");
+        assert_eq!(intent.workspace.read_scope, ["."]);
+        assert!(intent.workspace.write_scope.is_empty());
+        target.input["approval_policy"] = json!("preauthorized");
+        assert!(has_native_execution_scope(&target.input));
+        assert!(target.intent("schedule-native-fixture").is_err());
+    }
+    #[test]
     fn legacy_authorization_does_not_silently_grant_native_or_full_access() {
         let mut target = target();
         target.input["permission_mode"] = json!("full_access");
@@ -88,6 +106,8 @@ struct Request {
     #[serde(default)]
     result_notification: Option<notice::ResultNotification>,
     #[serde(default)]
+    result_notification_route: Option<notice::WeixinSubscription>,
+    #[serde(default)]
     authorization: Option<crate::mission::schedule_authorization::AuthorizationRef>,
 }
 
@@ -96,6 +116,13 @@ struct Request {
 enum ApprovalPolicy {
     HumanConfirm,
     Preauthorized,
+}
+
+impl Request {
+    fn allows_weixin_notification(&self) -> bool {
+        matches!(self.approval_policy, ApprovalPolicy::HumanConfirm)
+            || (self.execution_mode == "native_tools" && self.permission_mode == "read_only")
+    }
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -120,18 +147,24 @@ impl FrozenTarget {
     fn intent(&self, id: &str) -> Result<entry::MissionIntentInput, Box<dyn Error>> {
         let request: Request = serde_json::from_value(self.input.clone())
             .map_err(|_| "协作任务计划需要项目、标题、需求和人工确认策略")?;
-        if request.result_notification.is_some()
-            && !matches!(request.approval_policy, ApprovalPolicy::HumanConfirm)
-        {
+        if request.result_notification.is_some() && !request.allows_weixin_notification() {
             return Err("SCHEDULE_PERSONAL_NOTIFICATION_POLICY_UNSUPPORTED".into());
         }
+        if let Some(route) = &request.result_notification_route {
+            if request.result_notification != Some(notice::ResultNotification::PersonalWeixin) {
+                return Err("SCHEDULE_PERSONAL_NOTIFICATION_ROUTE_WITHOUT_SUBSCRIPTION".into());
+            }
+            route.validate()?;
+        }
         let native_tools = request.execution_mode == "native_tools";
+        let read_only = request.permission_mode == "read_only";
         if !matches!(request.execution_mode.as_str(), "" | "native_tools")
             || !matches!(
                 request.permission_mode.as_str(),
-                "" | "workspace_write" | "full_access"
+                "" | "read_only" | "workspace_write" | "full_access"
             )
             || (!native_tools && request.permission_mode == "full_access")
+            || (read_only && !native_tools)
         {
             return Err(
                 "该计划执行模式或权限不受当前授权合同支持；旧预授权合同不授予原生工具或完全访问"
@@ -183,7 +216,7 @@ impl FrozenTarget {
                 } else {
                     Vec::new()
                 },
-                write_scope: if native_tools {
+                write_scope: if native_tools && !read_only {
                     vec![".".into()]
                 } else {
                     Vec::new()
@@ -275,10 +308,16 @@ pub(super) struct Occurrence {
     pub(super) result: Option<Value>,
     #[serde(skip)]
     result_json: String,
+    #[serde(skip)]
+    personal_weixin_notification: bool,
 }
 
 const SELECT: &str = "SELECT cursor, id, schedule_id, trigger, scheduled_at, recorded_at,
-    covered_until, status, mission_id, error, result_json FROM scheduled_mission";
+    covered_until, status, mission_id, error, result_json,
+    CASE WHEN json_valid(frozen_target) THEN COALESCE(
+        json_extract(frozen_target, '$.input.result_notification') = 'personal_weixin', 0
+    ) ELSE 1 END
+    FROM scheduled_mission";
 
 fn occurrence(row: &Row<'_>) -> rusqlite::Result<Occurrence> {
     let raw_result: String = row.get(10)?;
@@ -308,6 +347,7 @@ fn occurrence(row: &Row<'_>) -> rusqlite::Result<Occurrence> {
         error: row.get(9)?,
         result: (!result.as_object().is_some_and(|object| object.is_empty())).then_some(result),
         result_json: raw_result,
+        personal_weixin_notification: row.get(11)?,
     })
 }
 
@@ -437,7 +477,7 @@ pub(super) fn enqueue_automatic(
         Some(scheduled_at),
         now,
         now.saturating_sub(scheduled_at) > GRACE_SECONDS,
-        !has_native_development_scope(&schedule.input),
+        !has_native_execution_scope(&schedule.input),
     )
 }
 
@@ -514,7 +554,7 @@ fn enqueue_manual_inner(
         .iter()
         .find(|schedule| schedule.id == schedule_id && schedule.kind == "mission")
         .ok_or("找不到该协作任务计划")?;
-    if !historical_fixture && !has_native_development_scope(&schedule.input) {
+    if !historical_fixture && !has_native_execution_scope(&schedule.input) {
         return Err(NATIVE_DEVELOPMENT_REQUIRED.into());
     }
     let connection = OccurrenceStore::default().open()?;
@@ -555,6 +595,12 @@ pub(super) fn reconcile_tracked() -> Result<usize, Box<dyn Error>> {
               OR (status = 'completed'
                   AND (json_type(result_json, '$.scheduled_result') IS NULL
                        OR json_type(result_json, '$.scheduled_result') = 'null'))
+              OR (trigger = 'automatic' AND status = 'completed'
+                  AND json_type(result_json, '$.personal_weixin_notification') IS NULL
+                  AND CASE WHEN json_valid(frozen_target) THEN
+                      json_extract(frozen_target, '$.input.result_notification') = 'personal_weixin'
+                      AND json_type(frozen_target, '$.notification_snapshot') = 'text'
+                  END)
               OR json_extract(result_json, '$.terminal_notification.state') = 'pending')
          ORDER BY cursor"
     ))?;
@@ -672,7 +718,7 @@ fn dispatch_inner(queued: Occurrence, historical_fixture: bool) -> Result<Value,
         })();
         let allow_new = target
             .as_ref()
-            .is_ok_and(|target| historical_fixture || has_native_development_scope(&target.input));
+            .is_ok_and(|target| historical_fixture || has_native_execution_scope(&target.input));
         let create = || -> Result<Option<crate::mission::MissionView>, Box<dyn Error>> {
             let target = target?;
             if target.input["approval_policy"] == "preauthorized" {
@@ -874,6 +920,203 @@ fn replay_retired_candidate(
     Ok(committed)
 }
 
+pub(crate) struct WeixinNotice {
+    pub notice_id: String,
+    pub mission_id: String,
+    pub occurrence_id: String,
+    pub instance_id: String,
+    pub generation: u64,
+    pub read_only: bool,
+}
+
+pub(crate) fn weixin_notices(
+    instance_id: &str,
+    generation: u64,
+    after: i64,
+) -> Result<Vec<(i64, Option<WeixinNotice>)>, Box<dyn Error>> {
+    let store = OccurrenceStore::default();
+    if !store.path.is_file() {
+        return Ok(Vec::new());
+    }
+    let connection = store.open()?;
+    let schedules = super::load_snapshot(false)?;
+    let mut scan = connection.prepare(
+        "SELECT o.cursor,n.notice_id,n.mission_id,o.id,o.schedule_id,n.schedule_snapshot,
+                o.frozen_target,o.result_json
+         FROM scheduled_mission_notice n JOIN scheduled_mission o ON o.id=n.occurrence_id
+         WHERE n.provider_id='weixin' AND o.status='completed' AND o.cursor>?1
+           AND o.mission_id=n.mission_id
+           AND CASE WHEN json_valid(o.frozen_target) THEN
+               json_extract(o.frozen_target,'$.input.result_notification_route.instance_id')=?2
+               AND json_extract(o.frozen_target,'$.input.result_notification_route.generation')=?3
+           END
+           AND CASE WHEN json_valid(o.result_json) THEN
+               json_extract(o.result_json,'$.scheduled_result.schema_version')
+                   IN ('scheduled_mission_result.v1',?4)
+           END
+         ORDER BY o.cursor LIMIT 12",
+    )?;
+    let rows = scan.query_map(
+        params![
+            after,
+            instance_id,
+            generation,
+            crate::mission::completion::READ_ONLY_RESULT_SCHEMA
+        ],
+        |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, String>(3)?,
+                row.get::<_, String>(4)?,
+                row.get::<_, String>(5)?,
+                row.get::<_, String>(6)?,
+                row.get::<_, String>(7)?,
+            ))
+        },
+    )?;
+    let mut result = Vec::new();
+    for row in rows {
+        let (
+            cursor,
+            notice_id,
+            mission_id,
+            occurrence_id,
+            schedule_id,
+            fingerprint,
+            frozen_target,
+            result_json,
+        ) = row?;
+        let item = weixin_notice_from_snapshot(
+            &schedules,
+            notice_id,
+            mission_id,
+            occurrence_id,
+            &schedule_id,
+            &fingerprint,
+            &frozen_target,
+            &result_json,
+        )?;
+        result.push((cursor, item));
+    }
+    Ok(result)
+}
+
+fn weixin_notice_from_snapshot(
+    schedules: &[Schedule],
+    notice_id: String,
+    mission_id: String,
+    occurrence_id: String,
+    schedule_id: &str,
+    fingerprint: &str,
+    frozen_target: &str,
+    result_json: &str,
+) -> Result<Option<WeixinNotice>, Box<dyn Error>> {
+    if !schedules.iter().any(|schedule| {
+        schedule.id == schedule_id
+            && schedule.enabled
+            && notice::snapshot(schedule).as_deref() == Some(fingerprint)
+    }) {
+        return Ok(None);
+    }
+    let Ok(frozen) = serde_json::from_str::<FrozenTarget>(frozen_target) else {
+        return Ok(None);
+    };
+    if frozen.notification_snapshot.as_deref() != Some(fingerprint) {
+        return Ok(None);
+    }
+    let Ok(request) = serde_json::from_value::<Request>(frozen.input) else {
+        return Ok(None);
+    };
+    if request.result_notification != Some(notice::ResultNotification::PersonalWeixin)
+        || !request.allows_weixin_notification()
+        || [&request.project_id, &mission_id, &occurrence_id]
+            .into_iter()
+            .any(|id| !super::result_refs::valid_id(id))
+    {
+        return Ok(None);
+    }
+    if matches!(request.approval_policy, ApprovalPolicy::Preauthorized)
+        && !request.authorization.as_ref().is_some_and(|reference| {
+            super::authorization::active(reference, now_epoch().max(0) as u64).is_ok()
+        })
+    {
+        return Ok(None);
+    }
+    let Some(subscription) = request.result_notification_route else {
+        return Ok(None);
+    };
+    if subscription.validate().is_err() {
+        return Ok(None);
+    }
+    let Ok(result) = serde_json::from_str::<Value>(result_json) else {
+        return Ok(None);
+    };
+    let Some(publication) = personal_weixin_publication(&result, &occurrence_id, &mission_id)
+    else {
+        return Ok(None);
+    };
+    if result.get("personal_weixin_notification") != Some(&publication) {
+        return Ok(None);
+    }
+    let refs = super::result_refs::resolve(&json!({
+        "project_id":request.project_id,"mission_id":mission_id,"occurrence_id":occurrence_id
+    }))?;
+    Ok(
+        (refs["result_state"] == "available").then_some(WeixinNotice {
+            notice_id,
+            mission_id,
+            occurrence_id,
+            instance_id: subscription.instance_id,
+            generation: subscription.generation,
+            read_only: refs["references"]["kind"] == "read_only_check",
+        }),
+    )
+}
+
+pub(crate) fn weixin_notice(notice_id: &str) -> Result<Option<WeixinNotice>, Box<dyn Error>> {
+    let store = OccurrenceStore::default();
+    if !store.path.is_file() {
+        return Ok(None);
+    }
+    let connection = store.open_read_only()?;
+    let row: Option<(String, String, String, String, String, String)> = connection
+        .query_row(
+            "SELECT n.mission_id,o.id,o.schedule_id,n.schedule_snapshot,o.frozen_target,o.result_json
+         FROM scheduled_mission_notice n JOIN scheduled_mission o ON o.id=n.occurrence_id
+         WHERE n.notice_id=?1 AND n.provider_id='weixin' AND o.status='completed'
+           AND o.mission_id=n.mission_id",
+            [notice_id],
+            |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                    row.get(5)?,
+                ))
+            },
+        )
+        .optional()?;
+    let Some((mission_id, occurrence_id, schedule_id, fingerprint, frozen_target, result_json)) =
+        row
+    else {
+        return Ok(None);
+    };
+    weixin_notice_from_snapshot(
+        &super::load_snapshot(false)?,
+        notice_id.into(),
+        mission_id,
+        occurrence_id,
+        &schedule_id,
+        &fingerprint,
+        &frozen_target,
+        &result_json,
+    )
+}
+
 pub(super) fn reconcile_notices(now: i64) -> Result<(), Box<dyn Error>> {
     let store = OccurrenceStore::default();
     if !store.path.is_file() {
@@ -912,7 +1155,7 @@ fn project_status(item: &Occurrence, connection: &Connection) -> Value {
         }
     }
     match notice::read(connection, &item.id, &item.mission_id) {
-        Ok(Some(notice)) => result["result_notification"] = json!(notice),
+        Ok(Some(notice)) => result["result_notification"] = json!(notice.with_delivery_status()),
         Ok(None) => {}
         Err(_) => result["result_notification_unavailable"] = json!(true),
     }
@@ -934,6 +1177,8 @@ pub(crate) struct ScheduledDraftTarget {
     pub objective: String,
     pub acceptance_criteria: Vec<String>,
     pub frozen_target_sha256: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub personal_executor: Option<String>,
 }
 
 pub(crate) fn human_confirm_draft_target(
@@ -988,6 +1233,7 @@ pub(crate) fn human_confirm_draft_target(
         objective: intent.objective.trim().into(),
         acceptance_criteria: intent.acceptance_criteria,
         frozen_target_sha256: format!("{:x}", Sha256::digest(raw.as_bytes())),
+        personal_executor: None,
     })
 }
 
@@ -1175,6 +1421,30 @@ fn terminal_notification_status(status: &str) -> Option<&'static str> {
     }
 }
 
+pub(super) fn personal_weixin_publication(
+    result: &Value,
+    occurrence_id: &str,
+    mission_id: &str,
+) -> Option<Value> {
+    let digest = super::result_refs::published_digest(result, occurrence_id, mission_id)?;
+    let status = match result["scheduled_result"]["schema_version"].as_str()? {
+        crate::mission::completion::READ_ONLY_RESULT_SCHEMA => "read_only_ready",
+        "scheduled_mission_result.v1" => "candidate_ready",
+        _ => return None,
+    };
+    let notification = crate::notification_channels::scheduled_mission_notification(
+        occurrence_id,
+        mission_id,
+        status,
+    )?;
+    Some(json!({
+        "state": "published",
+        "status": status,
+        "notification_id": notification.dedupe_key,
+        "result_sha256": digest,
+    }))
+}
+
 fn apply_terminal_notification(
     result: &mut Value,
     previous: Option<&Value>,
@@ -1231,7 +1501,7 @@ fn claim_terminal_notification(
         let Some(item) = OccurrenceStore::get(connection, occurrence_id)? else {
             return Ok(None);
         };
-        if item.mission_id != mission_id {
+        if item.mission_id != mission_id || item.personal_weixin_notification {
             return Ok(None);
         }
         let Some(marker) = item
@@ -1260,7 +1530,7 @@ fn claim_terminal_notification(
         claimed["attempt_id"] = json!(attempt_id);
         claimed["dispatch_started_at"] = json!(now_epoch());
         let mut result = item.result.clone().unwrap_or_else(|| json!({}));
-        let result_sha256 = (status == "candidate_ready")
+        let result_sha256 = matches!(status, "candidate_ready" | "read_only_ready")
             .then(|| super::result_refs::published_digest(&result, occurrence_id, mission_id))
             .flatten();
         if let Some(digest) = result_sha256.as_ref() {
@@ -1489,6 +1759,9 @@ fn reconcile_mission(
         let missing_result = result.get("scheduled_result").map_or(true, Value::is_null);
         let mut notification_status = terminal_notification_status(status);
         if mission.status == MissionStatus::Completed {
+            if crate::mission::completion::is_read_only_scheduled(&mission) {
+                notification_status = Some("read_only_ready");
+            }
             if missing_result {
                 // Only the final verification transaction's frozen evidence
                 // authorizes publication. Completed and the current directory
@@ -1530,10 +1803,21 @@ fn reconcile_mission(
                 result["completion_publication"] = json!({"state":"published"});
             }
         }
+        if occurrence.personal_weixin_notification
+            && occurrence.trigger == "automatic"
+            && status == "completed"
+            && result.get("personal_weixin_notification").is_none()
+        {
+            if let Some(publication) =
+                personal_weixin_publication(&result, &occurrence.id, &occurrence.mission_id)
+            {
+                result["personal_weixin_notification"] = publication;
+            }
+        }
         let should_notify = apply_terminal_notification(
             &mut result,
             occurrence.result.as_ref(),
-            notification_status,
+            notification_status.filter(|_| !occurrence.personal_weixin_notification),
             now_epoch(),
         );
         if occurrence.status == status
@@ -1638,7 +1922,7 @@ fn validate_completion_occurrence_binding(
     Ok(())
 }
 
-fn recover_completed_result(
+pub(super) fn recover_completed_result(
     missions: &MissionStore,
     mission: &crate::mission::MissionView,
     occurrence_id: &str,
@@ -1647,6 +1931,22 @@ fn recover_completed_result(
         .scheduled_completion_preparation(&mission.mission_id)?
         .ok_or("缺少最终验证事务冻结的结果准备证据，请人工核对后接管")?;
     let project_id = project_id_for_occurrence(occurrence_id, &mission.mission_id)?;
+    if crate::mission::completion::is_read_only_scheduled(mission) {
+        if prepared["result"]["occurrence_id"] != occurrence_id
+            || prepared["result"]["project_id"] != project_id
+        {
+            return Err(
+                "scheduled read-only result is bound to another occurrence or project".into(),
+            );
+        }
+        let proof = missions.require_confirmed_draft_workspace(mission)?;
+        crate::mission::completion::validate_read_only_preparation(
+            mission,
+            proof.as_ref(),
+            &prepared,
+        )?;
+        return Ok(prepared["result"].clone());
+    }
     validate_completion_occurrence_binding(&prepared, mission, occurrence_id, &project_id)?;
     crate::mission::completion::validate_preparation(mission, &prepared)?;
     let lease = match crate::workspace_lease::RuntimeLeaseGuard::acquire(
@@ -1804,6 +2104,274 @@ mod tests {
             }
             std::fs::remove_dir_all(&self.root).unwrap();
         }
+    }
+
+    #[test]
+    fn read_only_occurrence_freezes_verified_result_and_reconciles_once() {
+        let _lock = crate::store::paths::test_env_lock();
+        let env = Environment::new();
+        let source = env.root.join("workspace");
+        std::fs::write(source.join("fixture.txt"), "unchanged\n").unwrap();
+        for args in [
+            &["init", "--quiet"][..],
+            &["add", "fixture.txt"],
+            &[
+                "-c",
+                "user.name=Fixture",
+                "-c",
+                "user.email=fixture@localhost",
+                "-c",
+                "commit.gpgsign=false",
+                "commit",
+                "--quiet",
+                "-m",
+                "baseline",
+            ],
+        ] {
+            assert!(crate::runtime::process::hidden_command("git")
+                .current_dir(&source)
+                .args(args)
+                .status()
+                .unwrap()
+                .success());
+        }
+        let mut schedule = env.schedule();
+        schedule.input["permission_mode"] = json!("read_only");
+        let occurrence = enqueue_automatic(&schedule, 1_020, 1_020).unwrap();
+        dispatch(occurrence.clone()).unwrap();
+        let connection = OccurrenceStore::default().open().unwrap();
+        let linked = OccurrenceStore::get(&connection, &occurrence.id)
+            .unwrap()
+            .unwrap();
+        let store = MissionStore::open_default().unwrap();
+        let id = linked.mission_id.as_str();
+        let model = "cli:codex:gpt-6.1-sol";
+        let roles = ["implementer", "reviewer"].map(|role_id| {
+            json!({
+                "role_id":role_id,"executor":"personal.codex","label":role_id,
+                "expert_selection":"generic","model":model,"service_id":"",
+            })
+        });
+        let assignment = serde_json::from_value(json!({
+            "roles": roles,
+            "task_roles":[],"applied_by":"fixture","recommended":false
+        }))
+        .unwrap();
+        store.assign_roles(id, &assignment).unwrap();
+        let prepared =
+            crate::mission::draft_workspace::prepare(id, 0, "prepare-read-only").unwrap();
+        let plan = serde_json::from_value(json!({
+            "summary":"Check project inputs","required_acceptance":["通过检查"],
+            "budget":{"max_rounds":4,"max_minutes":10,"max_repair_attempts":1},
+            "tasks":[{"id":"check","title":"Check","objective":"Inspect fixture.txt",
+                "read_paths":["fixture.txt"],"write_paths":[],"required_checks":["git diff --check"],
+                "acceptance_criteria":["Report fixture contents"],"execution":{
+                    "role_id":"implementer","executor":"personal.codex","model":model}}],
+        })).unwrap();
+        let mission = store.propose_plan(id, &plan).unwrap();
+        let tasks = ["check".to_string()];
+        assert!(store
+            .confirm_plan(
+                id,
+                &mission.plan_sha256,
+                &tasks,
+                &["fixture.txt".into()],
+                &[],
+                &[],
+                "fixture"
+            )
+            .is_err());
+        store
+            .confirm_plan(id, &mission.plan_sha256, &tasks, &[], &[], &[], "fixture")
+            .unwrap();
+        store
+            .begin_task_attempt_in_workspace(
+                id,
+                "check",
+                "fixture-check",
+                Some(&prepared.workspace.root),
+            )
+            .unwrap();
+        store
+            .await_task_verification(id, "check", "fixture-check", "observed")
+            .unwrap();
+        store
+            .begin_verification_attempt(id, "check", "fixture-review")
+            .unwrap();
+        let path = Path::new(&prepared.workspace.root);
+        let check =
+            crate::scheduler::candidate::run_diff_check(path, Duration::from_secs(20), &|| {
+                Ok(false)
+            })
+            .unwrap();
+        assert_eq!(check.exit_code, 0);
+        let event = store
+            .append_event(
+                id,
+                "host_verification_checked",
+                "check",
+                "fixture review",
+                json!({
+                    "passed":true,"plan_sha256":mission.plan_sha256,
+                    "implementation_run_id":"fixture-check","verification_run_id":"fixture-review",
+                    "checks":[check],
+                }),
+            )
+            .unwrap();
+        let references = vec![
+            format!("mission-event:{}", event.event_id),
+            "local-run:fixture-review".into(),
+        ];
+        let finish = || {
+            store.record_verification_result(
+                id,
+                "check",
+                "fixture-check",
+                "fixture-review",
+                true,
+                &references,
+                "",
+            )
+        };
+        let candidate_file = path.join("fixture.txt");
+        let original = std::fs::read(&candidate_file).unwrap();
+        std::fs::write(&candidate_file, "unexpected change\n").unwrap();
+        assert!(finish().is_err());
+        assert!(store
+            .scheduled_completion_preparation(id)
+            .unwrap()
+            .is_none());
+        std::fs::write(&candidate_file, original).unwrap();
+        let completed = finish().unwrap();
+        assert_eq!(completed.status, MissionStatus::Completed);
+        assert_eq!(finish().unwrap(), completed);
+        let frozen = store.scheduled_completion_preparation(id).unwrap().unwrap();
+        assert!(frozen.get("checkpoint").is_none());
+        let published = reconcile_mission(&connection, linked).unwrap();
+        let repeated = reconcile_mission(&connection, published.clone()).unwrap();
+        let result = repeated.result.unwrap();
+        assert_eq!(result["scheduled_result"], frozen["result"]);
+        assert_eq!(
+            result["scheduled_result"]["schema_version"],
+            crate::mission::completion::READ_ONLY_RESULT_SCHEMA
+        );
+        assert_eq!(
+            result["scheduled_result"]["checks"][0]["verification_run_id"],
+            "fixture-review"
+        );
+        assert_eq!(
+            std::fs::read_to_string(source.join("fixture.txt")).unwrap(),
+            "unchanged\n"
+        );
+    }
+
+    #[test]
+    fn weixin_notice_scan_keeps_valid_publication_after_invalid_rows() {
+        let env = Environment::new();
+        let mut schedule = env.schedule();
+        let instance = "weixin-fixture";
+        schedule.input["result_notification"] = json!("personal_weixin");
+        schedule.input["result_notification_route"] = json!({
+            "instance_id": instance, "generation": 2,
+            "revision": "cafebabe-cafe-4abe-8afe-000000000001",
+        });
+        super::super::save(std::slice::from_ref(&schedule)).unwrap();
+        let target = serde_json::to_value(FrozenTarget::new(&schedule)).unwrap();
+        let fingerprint = notice::snapshot(&schedule).unwrap();
+        let mut publication = super::super::result_refs::tests::result();
+        publication["personal_weixin_notification"] =
+            personal_weixin_publication(&publication, "occurrence", "mission").unwrap();
+        let publication = publication.to_string();
+        let mut invalid_scope = target.clone();
+        invalid_scope["input"]["result_notification_route"]
+            .as_object_mut()
+            .unwrap()
+            .remove("revision");
+
+        let db = OccurrenceStore::default().open().unwrap();
+        for (id, frozen, result) in [
+            ("invalid-target-json", "{".to_owned(), publication.clone()),
+            ("invalid-result-json", target.to_string(), "{".to_owned()),
+            (
+                "invalid-scope",
+                invalid_scope.to_string(),
+                publication.clone(),
+            ),
+            ("occurrence", target.to_string(), publication),
+        ] {
+            // A legacy manual row can predate or bypass the automatic notice index.
+            let trigger = if id == "invalid-target-json" {
+                "manual"
+            } else {
+                "automatic"
+            };
+            db.execute(
+                "INSERT INTO scheduled_mission
+                   (id,schedule_id,trigger,recorded_at,status,frozen_target,mission_id,result_json)
+                 VALUES(?1,?2,?3,1,'completed',?4,'mission',?5)",
+                params![id, schedule.id, trigger, frozen, result],
+            )
+            .unwrap();
+            db.execute(
+                "INSERT INTO scheduled_mission_notice
+                   (occurrence_id,mission_id,terminal_event_id,schedule_snapshot,notice_id,
+                    provider_id,reason,observed_at)
+                 VALUES(?1,'mission','terminal',?2,?1,'weixin','fixture',2)",
+                params![id, fingerprint],
+            )
+            .unwrap();
+        }
+
+        let page = weixin_notices(instance, 2, 0).unwrap();
+        assert_eq!(page.len(), 2);
+        assert!(page[0].1.is_none());
+        let (cursor, valid) = &page[1];
+        let valid = valid.as_ref().unwrap();
+        assert_eq!(valid.occurrence_id, "occurrence");
+        assert_eq!(valid.mission_id, "mission");
+        assert_eq!(valid.notice_id, "occurrence");
+        assert!(!valid.read_only);
+        assert!(weixin_notices(instance, 2, *cursor).unwrap().is_empty());
+        assert!(weixin_notices(instance, 3, 0).unwrap().is_empty());
+        assert!(weixin_notice("invalid-target-json").unwrap().is_none());
+        assert!(weixin_notice("invalid-scope").unwrap().is_none());
+        assert!(weixin_notice("occurrence").unwrap().is_some());
+
+        schedule.input["permission_mode"] = json!("read_only");
+        super::super::save(std::slice::from_ref(&schedule)).unwrap();
+        let target = FrozenTarget::new(&schedule);
+        let mut publication = super::super::result_refs::tests::read_only_result();
+        publication["personal_weixin_notification"] =
+            personal_weixin_publication(&publication, "occurrence", "mission").unwrap();
+        db.execute(
+            "UPDATE scheduled_mission SET frozen_target=?1,result_json=?2 WHERE id='occurrence'",
+            params![
+                serde_json::to_string(&target).unwrap(),
+                publication.to_string()
+            ],
+        )
+        .unwrap();
+        db.execute(
+            "UPDATE scheduled_mission_notice SET schedule_snapshot=?1 WHERE occurrence_id='occurrence'",
+            [notice::snapshot(&schedule).unwrap()],
+        )
+        .unwrap();
+        assert!(weixin_notice("occurrence").unwrap().unwrap().read_only);
+        let page = weixin_notices(instance, 2, 0).unwrap();
+        assert!(page.last().unwrap().1.as_ref().unwrap().read_only);
+        publication["personal_weixin_notification"]["notification_id"] = json!("other-occurrence");
+        db.execute(
+            "UPDATE scheduled_mission SET result_json=?1 WHERE id='occurrence'",
+            [publication.to_string()],
+        )
+        .unwrap();
+        assert!(weixin_notice("occurrence").unwrap().is_none());
+        assert!(weixin_notices(instance, 2, 0)
+            .unwrap()
+            .last()
+            .unwrap()
+            .1
+            .is_none());
     }
 
     fn file_snapshot(root: &Path) -> Vec<(PathBuf, Vec<u8>)> {
@@ -2083,6 +2651,32 @@ mod tests {
             .unwrap();
         assert_eq!(result["terminal_notification"]["state"], "handed_off");
         assert_eq!(result["terminal_notification"]["channels_delivered"], 1);
+    }
+
+    #[test]
+    fn explicit_personal_weixin_route_does_not_claim_a_global_notification() {
+        let _lock = crate::store::paths::test_env_lock();
+        let (_env, connection, id, mission_id) = pending_notification_fixture("private-route");
+        connection.execute(
+            "UPDATE scheduled_mission
+             SET frozen_target=json_set(frozen_target,'$.input.result_notification','personal_weixin')
+             WHERE id=?1",
+            [&id],
+        ).unwrap();
+        assert!(!dispatch_terminal_notification_with(
+            &connection,
+            &id,
+            &mission_id,
+            "candidate_ready",
+            |_| panic!("personal Weixin subscription must not use the global dispatcher"),
+        )
+        .unwrap());
+        let result = OccurrenceStore::get(&connection, &id)
+            .unwrap()
+            .unwrap()
+            .result
+            .unwrap();
+        assert!(result.get("terminal_notification_attempts").is_none());
     }
 
     #[test]

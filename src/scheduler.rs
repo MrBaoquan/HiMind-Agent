@@ -693,7 +693,7 @@ fn set_inner(input: &Value, now: i64, historical_fixture: bool) -> Result<Value,
     }
     if kind == "mission"
         && !historical_fixture
-        && !scheduled_mission::has_native_development_scope(&run_input)
+        && !scheduled_mission::has_native_execution_scope(&run_input)
     {
         return Err(scheduled_mission::NATIVE_DEVELOPMENT_REQUIRED.into());
     }

@@ -3,6 +3,7 @@
 //!
 //! Gateway/MCP authority and tool activation remain unchanged. A requested project
 //! ID is an identity constraint, not a new per-project access grant.
+use crate::mission::completion::READ_ONLY_RESULT_SCHEMA;
 use rusqlite::{Connection, OpenFlags, OptionalExtension};
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -19,7 +20,7 @@ struct Request {
     occurrence_id: String,
 }
 
-fn valid_id(value: &str) -> bool {
+pub(super) fn valid_id(value: &str) -> bool {
     !value.is_empty()
         && value.len() <= 256
         && value
@@ -69,6 +70,10 @@ struct Target {
 #[derive(Deserialize)]
 struct TargetInput {
     project_id: String,
+    #[serde(default)]
+    execution_mode: String,
+    #[serde(default)]
+    permission_mode: String,
 }
 
 type CommittedRow = (String, String, String, Option<String>, Option<String>);
@@ -162,7 +167,7 @@ fn resolve_at_with(
         "provenance":"committed_occurrence_record",
         "artifact_content_validation":"not_opened"
     });
-    project_references(&mut output, &result, request, &target.workspace_id, &status);
+    project_references(&mut output, &result, request, &target, &status);
     desktop(&mut output, &result)?;
     Ok(output)
 }
@@ -171,7 +176,7 @@ fn project_references(
     output: &mut Value,
     result: &Value,
     request: &Request,
-    workspace_id: &str,
+    target: &Target,
     status: &str,
 ) {
     let Some(published) = result
@@ -206,12 +211,24 @@ fn project_references(
         output["reason_code"] = json!("conflicting_terminal_status");
         return;
     }
-    if published["schema_version"] != "scheduled_mission_result.v1" {
-        output["result_state"] = json!("unavailable");
-        output["reason_code"] = json!("unsupported_result_schema");
-        return;
-    }
-    match references(published, request, workspace_id) {
+    let read_only = target.input.permission_mode == "read_only";
+    let refs = match published["schema_version"].as_str() {
+        Some("scheduled_mission_result.v1") if !read_only => {
+            references(published, request, &target.workspace_id, "scheduler")
+        }
+        Some(READ_ONLY_RESULT_SCHEMA)
+            if read_only && target.input.execution_mode == "native_tools" =>
+        {
+            read_only_references(published, request, &target.workspace_id)
+        }
+        Some("scheduled_mission_result.v1" | READ_ONLY_RESULT_SCHEMA) => None,
+        _ => {
+            output["result_state"] = json!("unavailable");
+            output["reason_code"] = json!("unsupported_result_schema");
+            return;
+        }
+    };
+    match refs {
         Some(references) => {
             // Result publication may commit before occurrence status projection.
             output["result_state"] = json!("available");
@@ -230,8 +247,10 @@ pub(crate) fn published_digest(
     mission_id: &str,
 ) -> Option<String> {
     let published = result.get("scheduled_result")?;
-    if published["schema_version"] != "scheduled_mission_result.v1"
-        || published["mission_status"] != "completed"
+    if !matches!(
+        published["schema_version"].as_str(),
+        Some("scheduled_mission_result.v1" | READ_ONLY_RESULT_SCHEMA)
+    ) || published["mission_status"] != "completed"
         || text(published, "occurrence_id")? != occurrence_id
         || text(published, "mission_id")? != mission_id
     {
@@ -267,6 +286,26 @@ fn desktop_request(
 pub(crate) fn desktop_delivery(
     mission: &crate::mission::MissionView,
 ) -> Result<Value, Box<dyn Error>> {
+    if crate::mission::draft_workspace::is_personal_candidate(mission) {
+        let handoff = mission.handoff.as_ref().ok_or("missing Mission handoff")?;
+        let mut projection = json!({
+            "mission_id":mission.mission_id,
+            "occurrence_id":handoff.source_reference,
+            "result_state":"publication_pending",
+            "reason_code":"not_published",
+        });
+        if let Some((result, refs)) = personal_delivery(mission)? {
+            projection["result_state"] = json!("available");
+            projection["result_refs"] = refs;
+            projection["project_id"] = result["checkpoint"]["project_id"].clone();
+            projection["result_sha256"] = json!(format!(
+                "{:x}",
+                Sha256::digest(serde_json::to_vec(&result)?)
+            ));
+            projection.as_object_mut().unwrap().remove("reason_code");
+        }
+        return Ok(projection);
+    }
     let Some(request) = desktop_request(mission)? else {
         return Ok(Value::Null);
     };
@@ -278,19 +317,38 @@ pub(crate) fn desktop_delivery(
         if let Some(digest) = digest.as_ref() {
             output["result_sha256"] = json!(digest);
         }
-        if let Some(marker) = result.get("terminal_notification") {
+        let personal = result.get("personal_weixin_notification").filter(|marker| {
+            digest.is_some()
+                && super::scheduled_mission::personal_weixin_publication(
+                    result,
+                    &request.occurrence_id,
+                    &request.mission_id,
+                )
+                .as_ref()
+                    == Some(*marker)
+        });
+        if let Some(marker) = personal.or_else(|| result.get("terminal_notification")) {
             let state = marker["state"].as_str().unwrap_or_default();
             let status = marker["status"].as_str().unwrap_or_default();
-            if matches!(
+            let webhook = matches!(
                 state,
                 "pending" | "dispatching" | "handed_off" | "uncertain" | "superseded"
             ) && matches!(
                 status,
-                "candidate_ready" | "needs_attention" | "failed" | "skipped" | "canceled"
-            ) {
+                "candidate_ready"
+                    | "read_only_ready"
+                    | "needs_attention"
+                    | "failed"
+                    | "skipped"
+                    | "canceled"
+            );
+            if personal.is_some() || webhook {
                 let mut notification = json!({"state":state,"status":status});
                 if let Some(attempt_id) = text(marker, "attempt_id") {
                     notification["attempt_id"] = json!(attempt_id);
+                }
+                if let Some(notification_id) = text(marker, "notification_id") {
+                    notification["notification_id"] = json!(notification_id);
                 }
                 for key in ["channels_delivered", "channels_failed"] {
                     if let Some(count) = marker[key].as_u64() {
@@ -415,88 +473,137 @@ pub(crate) fn desktop_artifact(
     occurrence_id: &str,
     artifact_id: &str,
 ) -> Result<Value, Box<dyn Error>> {
-    const MAX_PREVIEW_BYTES: usize = 256 * 1024;
+    if crate::mission::draft_workspace::is_personal_candidate(mission) {
+        let (result, refs) = personal_delivery(mission)?.ok_or("正式交付产物尚不可用")?;
+        if result["occurrence_id"] != occurrence_id || !valid_id(artifact_id) {
+            return Err("artifact request does not match the open Mission".into());
+        }
+        return artifact_preview(mission, occurrence_id, artifact_id, &result, &refs);
+    }
     let request = desktop_request(mission)?
         .filter(|request| request.occurrence_id == occurrence_id && valid_id(artifact_id))
         .ok_or("artifact request does not match the open Mission")?;
     let path = super::store_path().with_file_name("schedule-occurrences.sqlite3");
-    let origin = mission.handoff.as_ref().ok_or("missing schedule handoff")?;
     let mut preview = None;
     resolve_at_with(&path, &request, |output, result| {
         if output["result_state"] != "available" {
             return Ok(());
         }
-        let reference = output["references"]["artifacts"]
-            .as_array()
-            .and_then(|items| items.iter().find(|item| item["artifact_id"] == artifact_id))
-            .ok_or("artifact was not published for this Mission")?;
-        let published = &result["scheduled_result"];
-        let artifact = published["artifacts"]
-            .as_array()
-            .and_then(|items| items.iter().find(|item| item["artifact_id"] == artifact_id))
-            .ok_or("artifact metadata missing from the committed result")?;
-        let sha256 = digest(reference, "sha256").ok_or("artifact digest is invalid")?;
-        let size = reference["size_bytes"]
-            .as_u64()
-            .and_then(|size| usize::try_from(size).ok())
-            .ok_or("artifact size is invalid")?;
-        let uri = artifact["uri"]
-            .as_str()
-            .ok_or("artifact reference has no file")?;
-        let bytes = match reference["kind"].as_str() {
-            Some("scheduled_diff") => {
-                let storage = if origin.source_client == "scheduler-candidate" {
-                    super::candidate::scheduled_storage_root()
-                } else {
-                    crate::mission::draft_workspace::storage_root()
-                };
-                super::candidate::read_mission_diff(&storage, occurrence_id, uri, &sha256, size)?
-            }
-            Some("development_checkpoint") => {
-                if size > MAX_JSON_BYTES as usize {
-                    return Err("checkpoint exceeds the artifact size limit".into());
-                }
-                let checkpoint = &published["checkpoint"];
-                let id = text(checkpoint, "checkpoint_id")
-                    .filter(|id| {
-                        id.strip_prefix("devcp_").is_some_and(|sha| {
-                            sha.len() == 64 && sha.bytes().all(|byte| byte.is_ascii_hexdigit())
-                        })
-                    })
-                    .ok_or("checkpoint ID is invalid")?;
-                let root = Path::new(&mission.workspace.root).canonicalize()?;
-                let repository = Path::new(
-                    checkpoint["repository_root"]
-                        .as_str()
-                        .ok_or("checkpoint has no repository")?,
-                )
-                .canonicalize()?;
-                if !root.starts_with(&repository) {
-                    return Err("checkpoint does not belong to this Mission workspace".into());
-                }
-                let expected = repository
-                    .join(".himind")
-                    .join("checkpoints")
-                    .join(format!("{id}.json"));
-                if Path::new(uri) != expected {
-                    return Err("checkpoint file does not match the published identity".into());
-                }
-                super::candidate::read_frozen_artifact(&expected, &sha256, size)?
-            }
-            _ => return Err("unsupported scheduled artifact type".into()),
-        };
-        let size = bytes.len().min(MAX_PREVIEW_BYTES);
-        let mut end = size;
-        while end > 0 && end < bytes.len() && bytes[end] & 0b1100_0000 == 0b1000_0000 {
-            end -= 1;
-        }
-        preview = Some(json!({
-            "artifact_id":artifact_id, "sha256":sha256,
-            "text":String::from_utf8_lossy(&bytes[..end]), "truncated":end < bytes.len()
-        }));
+        preview = Some(artifact_preview(
+            mission,
+            occurrence_id,
+            artifact_id,
+            &result["scheduled_result"],
+            &output["references"],
+        )?);
         Ok(())
     })?;
     preview.ok_or_else(|| "正式交付产物尚不可用".into())
+}
+
+fn personal_delivery(
+    mission: &crate::mission::MissionView,
+) -> Result<Option<(Value, Value)>, Box<dyn Error>> {
+    let store = crate::mission::MissionStore::open_default()?;
+    let Some((_, result)) = store.personal_candidate_publication(&mission.mission_id)? else {
+        return Ok(None);
+    };
+    let handoff = mission.handoff.as_ref().ok_or("missing Mission handoff")?;
+    let proof = store
+        .require_confirmed_draft_workspace(mission)?
+        .ok_or("completed Mission has no workspace receipt")?;
+    let request = Request {
+        project_id: proof.target.project_id,
+        mission_id: mission.mission_id.clone(),
+        occurrence_id: handoff.source_reference.clone(),
+    };
+    let refs = references(
+        &result,
+        &request,
+        &proof.target.workspace_id,
+        &handoff.source_client,
+    )
+    .filter(|refs| refs["plan_sha256"] == mission.plan_sha256)
+    .ok_or("published result does not match the confirmed Mission")?;
+    Ok(Some((result, refs)))
+}
+
+fn artifact_preview(
+    mission: &crate::mission::MissionView,
+    occurrence_id: &str,
+    artifact_id: &str,
+    published: &Value,
+    references: &Value,
+) -> Result<Value, Box<dyn Error>> {
+    const MAX_PREVIEW_BYTES: usize = 256 * 1024;
+    let origin = mission.handoff.as_ref().ok_or("missing Mission handoff")?;
+    let reference = references["artifacts"]
+        .as_array()
+        .and_then(|items| items.iter().find(|item| item["artifact_id"] == artifact_id))
+        .ok_or("artifact was not published for this Mission")?;
+    let artifact = published["artifacts"]
+        .as_array()
+        .and_then(|items| items.iter().find(|item| item["artifact_id"] == artifact_id))
+        .ok_or("artifact metadata missing from the committed result")?;
+    let sha256 = digest(reference, "sha256").ok_or("artifact digest is invalid")?;
+    let size = reference["size_bytes"]
+        .as_u64()
+        .and_then(|size| usize::try_from(size).ok())
+        .ok_or("artifact size is invalid")?;
+    let uri = artifact["uri"]
+        .as_str()
+        .ok_or("artifact reference has no file")?;
+    let bytes = match reference["kind"].as_str() {
+        Some("scheduled_diff") => {
+            let storage = if origin.source_client == "scheduler-candidate" {
+                super::candidate::scheduled_storage_root()
+            } else {
+                crate::mission::draft_workspace::storage_root()
+            };
+            super::candidate::read_mission_diff(&storage, occurrence_id, uri, &sha256, size)?
+        }
+        Some("development_checkpoint") => {
+            if size > MAX_JSON_BYTES as usize {
+                return Err("checkpoint exceeds the artifact size limit".into());
+            }
+            let checkpoint = &published["checkpoint"];
+            let id = text(checkpoint, "checkpoint_id")
+                .filter(|id| {
+                    id.strip_prefix("devcp_").is_some_and(|sha| {
+                        sha.len() == 64 && sha.bytes().all(|byte| byte.is_ascii_hexdigit())
+                    })
+                })
+                .ok_or("checkpoint ID is invalid")?;
+            let root = Path::new(&mission.workspace.root).canonicalize()?;
+            let repository = Path::new(
+                checkpoint["repository_root"]
+                    .as_str()
+                    .ok_or("checkpoint has no repository")?,
+            )
+            .canonicalize()?;
+            if !root.starts_with(&repository) {
+                return Err("checkpoint does not belong to this Mission workspace".into());
+            }
+            let expected = repository
+                .join(".himind")
+                .join("checkpoints")
+                .join(format!("{id}.json"));
+            if Path::new(uri) != expected {
+                return Err("checkpoint file does not match the published identity".into());
+            }
+            super::candidate::read_frozen_artifact(&expected, &sha256, size)?
+        }
+        _ => return Err("unsupported scheduled artifact type".into()),
+    };
+    let size = bytes.len().min(MAX_PREVIEW_BYTES);
+    let mut end = size;
+    while end > 0 && end < bytes.len() && bytes[end] & 0b1100_0000 == 0b1000_0000 {
+        end -= 1;
+    }
+    Ok(json!({
+        "artifact_id":artifact_id, "sha256":sha256,
+        "text":String::from_utf8_lossy(&bytes[..end]), "truncated":end < bytes.len()
+    }))
 }
 
 fn text<'a>(value: &'a Value, key: &str) -> Option<&'a str> {
@@ -515,7 +622,55 @@ fn git_object_id<'a>(value: &'a Value, key: &str) -> Option<&'a str> {
     (raw.len() == 40 && raw.bytes().all(|byte| byte.is_ascii_hexdigit())).then_some(raw)
 }
 
-fn references(published: &Value, request: &Request, workspace_id: &str) -> Option<Value> {
+fn read_only_references(published: &Value, request: &Request, workspace_id: &str) -> Option<Value> {
+    if published["mission_status"] != "completed"
+        || text(published, "mission_id")? != request.mission_id
+        || text(published, "occurrence_id")? != request.occurrence_id
+        || text(published, "project_id")? != request.project_id
+        || text(published, "workspace_id")? != workspace_id
+        || published.get("checkpoint").is_some()
+        || published.get("artifacts").is_some()
+    {
+        return None;
+    }
+    let recorded_checks = published.get("checks")?.as_array()?;
+    if recorded_checks.is_empty() || recorded_checks.len() > 128 {
+        return None;
+    }
+    let mut task_ids = std::collections::BTreeSet::new();
+    let mut checks = Vec::with_capacity(recorded_checks.len());
+    for check in recorded_checks {
+        let task_id = text(check, "task_id")?;
+        let implementation = text(check, "implementation_run_id")?;
+        let verification = text(check, "verification_run_id")?;
+        if check["verification_passed"] != true
+            || implementation == verification
+            || !task_ids.insert(task_id)
+        {
+            return None;
+        }
+        checks.push(json!({
+            "task_id":task_id,
+            "implementation_run_id":implementation,
+            "verified_by_task_id":text(check,"verified_by_task_id")?,
+            "verification_run_id":verification,
+            "recorded_verification_passed":true
+        }));
+    }
+    Some(json!({
+        "kind":"read_only_check",
+        "plan_sha256":digest(published, "plan_sha256")?,
+        "checks":checks,
+        "artifacts":[]
+    }))
+}
+
+fn references(
+    published: &Value,
+    request: &Request,
+    workspace_id: &str,
+    client: &str,
+) -> Option<Value> {
     if text(published, "mission_id")? != request.mission_id
         || text(published, "occurrence_id")? != request.occurrence_id
         || published["mission_status"] != "completed"
@@ -527,7 +682,7 @@ fn references(published: &Value, request: &Request, workspace_id: &str) -> Optio
     if checkpoint["schema_version"] != "development_checkpoint.v1"
         || text(checkpoint, "project_id")? != request.project_id
         || text(checkpoint, "target_id")? != workspace_id
-        || checkpoint.pointer("/created_by/client")?.as_str()? != "scheduler"
+        || checkpoint.pointer("/created_by/client")?.as_str()? != client
         || checkpoint.pointer("/created_by/session_id")?.as_str()? != request.mission_id
     {
         return None;
@@ -614,4 +769,4 @@ fn references(published: &Value, request: &Request, workspace_id: &str) -> Optio
 }
 
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;

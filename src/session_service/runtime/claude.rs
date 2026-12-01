@@ -258,6 +258,17 @@ impl PersonalChatRuntime {
         self.0.reconcile(&session)
     }
 
+    pub(in crate::session_service) fn interrupt_guarded<G>(
+        &self,
+        session_id: &str,
+        expected_turn_id: &str,
+        authorize_enqueue: impl FnOnce() -> Result<G, String>,
+    ) -> Result<Value, String> {
+        let session = self.0.personal_profile(session_id)?.binding;
+        self.0
+            .interrupt_guarded(&session, expected_turn_id, authorize_enqueue)
+    }
+
     pub(in crate::session_service) fn interrupt(
         &self,
         session_id: &str,
@@ -335,8 +346,6 @@ impl Owner {
             || profile.binding.workspace_ref.is_some()
             || profile.binding.project_id.is_some()
             || profile.binding.history_session_id.is_some()
-            || profile.create_binding.scope
-                != crate::store::local_runs::channel_session_profiles::PersonalChatExecutionScope::ChatOnlyNoWorkspace
             || profile.runtime_cwd != expected_cwd
             || canonical_cwd != canonical_profile_cwd
             || !metadata.is_dir()
@@ -369,6 +378,15 @@ impl Owner {
         session: &SessionRuntimeReference,
         expected_turn_id: &str,
     ) -> Result<Value, String> {
+        self.interrupt_guarded(session, expected_turn_id, || Ok(()))
+    }
+
+    fn interrupt_guarded<G>(
+        &self,
+        session: &SessionRuntimeReference,
+        expected_turn_id: &str,
+        authorize_enqueue: impl FnOnce() -> Result<G, String>,
+    ) -> Result<Value, String> {
         let (reply, receipt) = mpsc::channel();
         {
             let active = self.active.lock().map_err(|_| "CLAUDE_OWNER_UNAVAILABLE")?;
@@ -376,6 +394,7 @@ impl Owner {
                 .get(&session.session_id)
                 .filter(|live| live.turn == expected_turn_id)
                 .ok_or("CLAUDE_TURN_NOT_OWNED")?;
+            let _authorization = authorize_enqueue()?;
             turn.stop
                 .try_send(reply)
                 .map_err(|_| "CLAUDE_STOP_UNAVAILABLE")?;
@@ -867,7 +886,16 @@ impl Owner {
         drop(revoke_on_exit);
         drop(process);
         drop(bridge);
-        self.record(s, turn, kind, turn, json!({"outcome":outcome}))
+        let payload = if self.personal.is_some() {
+            json!({
+                "outcome": outcome,
+                "origin": "native_prompt_response",
+                "request_id": provider_id,
+            })
+        } else {
+            json!({"outcome":outcome})
+        };
+        self.record(s, turn, kind, turn, payload)
     }
 }
 
@@ -1075,6 +1103,7 @@ fn serve(
 #[cfg(all(test, windows))]
 mod tests {
     use super::*;
+    use crate::session_service::personal_chat_reply::{self, PersonalChatReply};
     use crate::store::local_runs::channel_session_profiles::{
         PersonalChatChannelRoutePin, PersonalChatCreateIntent, PersonalChatExecutionScope,
     };
@@ -1418,7 +1447,15 @@ foreach ($frame in $frames) { [Console]::Out.WriteLine(($frame | ConvertTo-Json 
         let log = root.join("invocations.log");
         let script = fake_claude_script(&log);
         let (fixture_root, owner, session) = personal_fixture(script.clone(), matching_pin);
-        let profile = owner.personal_profile(&session.session_id).unwrap();
+        let profile = owner
+            .ledger
+            .personal_chat_session_profile(
+                &session.session_id,
+                PERSONAL_INSTALLATION,
+                PERSONAL_PRINCIPAL,
+            )
+            .unwrap()
+            .unwrap();
         assert!(profile.binding.workspace_ref.is_none());
         assert!(profile.binding.project_id.is_none());
         assert_eq!(
@@ -1437,8 +1474,18 @@ foreach ($frame in $frames) { [Console]::Out.WriteLine(($frame | ConvertTo-Json 
             ("fixture-request-1", "first question"),
             ("fixture-request-2", "second question"),
         ] {
-            let accepted = runtime.send(&session.session_id, text, request).unwrap();
-            assert_eq!(accepted["result"]["value"]["accepted"], true);
+            let accepted = crate::session_service::requests::send_without_workspace(
+                &owner.ledger,
+                &profile.binding,
+                text,
+                request,
+                |provider_id| runtime.send(&session.session_id, text, provider_id),
+            )
+            .unwrap();
+            assert_eq!(
+                accepted["acknowledgement"]["result"]["value"]["accepted"],
+                true
+            );
             let deadline = Instant::now() + Duration::from_secs(15);
             while owner
                 .active
@@ -1449,6 +1496,15 @@ foreach ($frame in $frames) { [Console]::Out.WriteLine(($frame | ConvertTo-Json 
                 assert!(Instant::now() < deadline, "fake Claude turn did not finish");
                 thread::sleep(Duration::from_millis(20));
             }
+            let reply = personal_chat_reply::read(
+                &owner.ledger,
+                &profile,
+                request,
+                accepted["provider_request_id"].as_str().unwrap(),
+                accepted["turn_id"].as_str().unwrap(),
+            )
+            .unwrap();
+            assert!(matches!(reply, PersonalChatReply::Completed(text) if text == "fake reply"));
         }
 
         let invocations = std::fs::read_to_string(&log).unwrap();
@@ -1466,7 +1522,7 @@ foreach ($frame in $frames) { [Console]::Out.WriteLine(($frame | ConvertTo-Json 
         );
         assert_eq!(
             std::fs::canonicalize(rows[0].split('|').nth(2).unwrap()).unwrap(),
-            profile.runtime_cwd
+            std::fs::canonicalize(&profile.runtime_cwd).unwrap()
         );
         assert_eq!(
             owner

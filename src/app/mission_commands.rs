@@ -1651,6 +1651,18 @@ pub(crate) fn generate_scheduled_mission_plan(
     )
 }
 
+#[tauri::command]
+pub(crate) async fn prepare_mission_workspace(
+    mission_id: String,
+    request_id: String,
+) -> Result<MissionView, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        prepare_mission_workspace_sync(&mission_id, 0, &request_id)
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
 pub(crate) fn prepare_mission_workspace_sync(
     mission_id: &str,
     expected_plan_revision: u64,
@@ -1785,11 +1797,9 @@ fn require_initial_plan_workspace(
     store: &MissionStore,
     mission: &MissionView,
 ) -> Result<(), String> {
-    if mission
-        .handoff
-        .as_ref()
-        .is_some_and(|handoff| handoff.source_client == "scheduler")
-    {
+    if crate::mission::draft_workspace::requires_preparation(mission) {
+        crate::mission::draft_workspace::require_live_personal_candidate(mission)
+            .map_err(|e| e.to_string())?;
         crate::mission::draft_workspace::require_prepared_workspace(store, mission)
             .map_err(|e| e.to_string())?;
     }
@@ -1828,8 +1838,23 @@ fn initial_plan_prompt(
     format_error: Option<&str>,
 ) -> Result<String, String> {
     let mut prompt = crate::mission::plan_prompt(mission);
+    if crate::mission::completion::is_read_only_scheduled(mission) {
+        prompt.push_str("\n本计划只检查已登记工作区。所有任务的 write_paths 必须为空，read_paths 使用相对路径，required_checks 固定为 [\"git diff --check\"]，由宿主检查候选完整性。不要添加修复任务或项目脚本。由独立只读 reviewer 核验实际观察。");
+    }
+    if crate::mission::draft_workspace::is_personal_candidate(mission) {
+        let store = MissionStore::open_default().map_err(|error| error.to_string())?;
+        let proof = crate::mission::draft_workspace::require_prepared_workspace(&store, mission)
+            .map_err(|error| error.to_string())?;
+        let executor = proof
+            .target
+            .personal_executor
+            .ok_or("微信开发请求缺少固定的执行器")?;
+        prompt.push_str(&format!("\n每个实现任务必须使用原微信会话的执行器 {executor}，工作目录使用已准备的独立候选。计划使用相对路径并提供功能验收命令。独立复核由单独指派的 reviewer 负责。"));
+    }
     if let Some(authority) = authority {
-        if authority.policy.is_native() {
+        if authority.policy.is_read_only() {
+            prompt.push_str(&format!("\n执行合同：{}。逐项保持固定团队、模型、读取范围和时限。生成的计划预算不得超过合同，任务串行，max_repair_attempts 必须为 0。", serde_json::to_string(&authority.policy).map_err(|e|e.to_string())?));
+        } else if authority.policy.is_native() {
             prompt.push_str(&format!("\n宿主固定的原生定时合同优先于上述通用规划建议。当前调用只读，只返回计划 JSON。计划获准后，实现执行器在独立候选内自行探索项目、使用原生工具修改或新增文件、实际运行功能测试并在单轮预算内修复；不要返回补丁要求宿主代写。只向独立候选交付，不自动应用源目录。实现权限模式是 {}；完全访问下 cwd 不是文件系统沙箱。每项 required_checks 必须完整且恰为冻结集合 {}，不得删掉功能检查、增加未批准命令或用 diff-only 替代。完整保留验收、固定团队、模型、专家和工作区/模块范围。此版本尚不支持跨尝试自动 repair，初始计划不添加 repair 且 max_repair_attempts=0；这不禁止原生工具在同一轮内测试修复。预算不得超过合同，任务串行，独立只读复核由宿主启动。合同数据：{}",
                 authority.policy.permission_mode(),
                 serde_json::to_string(authority.policy.required_checks()).map_err(|e|e.to_string())?,
@@ -2077,6 +2102,12 @@ fn check_initial_plan_environment(
         }
     }
     proposal.scheduling.get_or_insert_with(Default::default);
+    if crate::mission::draft_workspace::is_personal_candidate(mission) {
+        proposal
+            .scheduling
+            .get_or_insert_with(Default::default)
+            .max_active_tasks = 1;
+    }
     if let Some((_, authority)) = initial_plan_authority(mission, scheduled)? {
         proposal.scheduling = Some(crate::mission::parallel::MissionScheduling {
             max_active_tasks: 1,

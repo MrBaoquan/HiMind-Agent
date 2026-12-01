@@ -1,4 +1,4 @@
-//! Host-only checks shared by confirmed scheduled native runtime admission.
+//! Host-only checks shared by confirmed candidate runtime admission.
 //! The private sparse implementation authority below remains Codex-only.
 use super::{resolve_role, resolve_workspace, strip_cli_model_prefix, ScheduledCandidateRuntime};
 use crate::agent_core_contracts::{LocalRun, LocalRunStatus, LocalStepStatus, RunPauseKind};
@@ -165,14 +165,8 @@ pub(super) fn check_confirmed_candidate(
     }
     let pinned_provider = crate::mission::native_runtime::Provider::from_id(provider)
         .ok_or("scheduled native provider is unsupported")?;
-    if native_tools
-        && mission
-            .handoff
-            .as_ref()
-            .map(|handoff| handoff.source_client.as_str())
-            != Some("scheduler")
-    {
-        return Err("native Codex execution requires its persisted scheduler Mission".into());
+    if native_tools {
+        crate::mission::draft_workspace::require_native_candidate_origin(mission, receipt)?;
     }
     let id = &mission.mission_id;
     let candidate = receipt.candidate.candidate_root.as_str();

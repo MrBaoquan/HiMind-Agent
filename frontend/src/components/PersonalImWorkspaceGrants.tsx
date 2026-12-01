@@ -47,7 +47,7 @@ const isChoice = (choice: Choice) => Boolean(choice)
 const isGrant = (grant: Grant) => Boolean(grant?.grant_id && grant.workspace_label)
   && Number.isSafeInteger(grant.revision) && grant.revision > 0
   && isAccess(grant.access) && isExpiry(grant.expires_at);
-const isIndexGrant = (grant: Grant) => grant.access === 'read_only'
+const isReadOnlyGrant = (grant: Grant) => grant.access === 'read_only'
   && typeof grant.grant_id === 'string'
   && /^workspace-grant-[0-9a-f]{32}/.exec(grant.grant_id)?.[0] === grant.grant_id;
 
@@ -55,12 +55,23 @@ function formatExpiry(seconds: number) {
   return dateFormat.format(seconds * 1000);
 }
 
-function IndexCommand({ grant, locked }: { grant: Grant; locked: boolean }) {
+const commandLabels = {
+  index: '索引命令',
+  check: '目录检查命令',
+  develop: '开发命令',
+} as const;
+
+function WorkspaceCommand({ grant, locked, action }: {
+  grant: Grant;
+  locked: boolean;
+  action: keyof typeof commandLabels;
+}) {
   const inputId = useId();
   const input = useRef<HTMLInputElement>(null);
   const [active, setActive] = useState(() => future(grant.expires_at));
   const [feedback, setFeedback] = useState('');
-  const command = '/index ' + grant.grant_id;
+  const label = commandLabels[action];
+  const command = '/' + action + ' ' + grant.grant_id + (action === 'develop' ? ' ' : '');
 
   useEffect(() => {
     let timer = 0;
@@ -80,7 +91,7 @@ function IndexCommand({ grant, locked }: { grant: Grant; locked: boolean }) {
     }
     try {
       await navigator.clipboard.writeText(command);
-      setFeedback('已复制索引命令。');
+      setFeedback(action === 'develop' ? '已复制开发命令，请在微信补上任务要求后发送。' : '已复制' + label + '。');
     } catch {
       const field = input.current;
       if (!field) return;
@@ -93,7 +104,7 @@ function IndexCommand({ grant, locked }: { grant: Grant; locked: boolean }) {
   if (!active) return null;
   return (
     <div>
-      <label htmlFor={inputId}>微信索引命令</label>
+      <label htmlFor={inputId}>微信{label}</label>
       <div className="actions-row">
         <input
           ref={input}
@@ -102,37 +113,39 @@ function IndexCommand({ grant, locked }: { grant: Grant; locked: boolean }) {
           value={command}
           readOnly
           style={{ flex: '1 1 16rem', minWidth: 0 }}
-          aria-label={grant.workspace_label + '的微信索引命令'}
+          aria-label={grant.workspace_label + '的微信' + label}
         />
         <button
           type="button"
           className="btn"
           disabled={locked}
-          aria-label={grant.workspace_label + '的复制索引命令'}
+          aria-label={grant.workspace_label + '的复制' + label}
           onClick={() => void copy()}
-        >复制索引命令</button>
+        >复制{label}</button>
       </div>
       <div role="status">{feedback}</div>
     </div>
   );
 }
 
-export function PersonalImWorkspaceGrants({ instance }: { instance: WorkspaceInstance }) {
+type WorkspaceGrantProps = { instance: WorkspaceInstance; canRespond: boolean };
+
+export function PersonalImWorkspaceGrants({ instance, canRespond }: WorkspaceGrantProps) {
   const { instance_id, generation } = instance;
-  return <WorkspaceGrantDisclosure key={JSON.stringify([instance_id, generation])} instance={{ instance_id, generation }} />;
+  return <WorkspaceGrantDisclosure key={JSON.stringify([instance_id, generation])} instance={{ instance_id, generation }} canRespond={canRespond} />;
 }
 
-function WorkspaceGrantDisclosure({ instance }: { instance: WorkspaceInstance }) {
+function WorkspaceGrantDisclosure({ instance, canRespond }: WorkspaceGrantProps) {
   const [open, setOpen] = useState(false);
   return (
     <details onToggle={event => setOpen(event.currentTarget.open)}>
       <summary>管理工作区授权</summary>
-      {open ? <WorkspaceGrantControls instance={instance} /> : null}
+      {open ? <WorkspaceGrantControls instance={instance} canRespond={canRespond} /> : null}
     </details>
   );
 }
 
-function WorkspaceGrantControls({ instance }: { instance: WorkspaceInstance }) {
+function WorkspaceGrantControls({ instance, canRespond }: WorkspaceGrantProps) {
   const headingId = useId();
   const [catalog, setCatalog] = useState<Catalog | null>(null);
   const [workspaceKey, setWorkspaceKey] = useState('');
@@ -329,8 +342,16 @@ function WorkspaceGrantControls({ instance }: { instance: WorkspaceInstance }) {
                   }}
                 >撤销授权</button>
               </div>
-              {isIndexGrant(grant) ? (
-                <IndexCommand key={grant.revision + ':' + grant.expires_at} grant={grant} locked={locked} />
+              {isReadOnlyGrant(grant) ? (
+                <>
+                  <WorkspaceCommand key={'index:' + grant.revision + ':' + grant.expires_at} action="index" grant={grant} locked={locked} />
+                  {canRespond ? (
+                    <WorkspaceCommand key={'check:' + grant.revision + ':' + grant.expires_at} action="check" grant={grant} locked={locked} />
+                  ) : null}
+                </>
+              ) : null}
+              {grant.access === 'candidate_only' ? (
+                <WorkspaceCommand key={grant.revision + ':' + grant.expires_at} action="develop" grant={grant} locked={locked} />
               ) : null}
             </div>
           ))}

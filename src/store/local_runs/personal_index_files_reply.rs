@@ -6,6 +6,7 @@ use super::{
         require_live_lease, ChannelDeliveryAuthorization, ChannelDeliveryIntent,
         ChannelDeliveryRecord, ChannelInboxRecord, ChannelReceiverLease,
     },
+    channel_work_queue::INDEX_FILES_DELIVERY_PREFIX,
     personal_markdown_index::PersonalIndexArtifactKind,
     LocalRunLedger,
 };
@@ -232,7 +233,7 @@ fn build_intent(
 ) -> Result<ChannelDeliveryIntent> {
     let part_index = u32::try_from(part)?;
     let body = serde_json::to_vec(&(&inbox.request_id, &admission.reply_target, part_index))?;
-    let delivery_id = format!("imindexfiles-{:x}", Sha256::digest(body));
+    let delivery_id = format!("{INDEX_FILES_DELIVERY_PREFIX}{:x}", Sha256::digest(body));
     Ok(ChannelDeliveryIntent {
         client_message_id: delivery_id.clone(),
         delivery_id,

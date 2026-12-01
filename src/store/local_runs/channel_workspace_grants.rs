@@ -42,7 +42,8 @@ pub(crate) enum WorkspaceOperationClass {
     CandidateOnly,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct WorkspaceGrantRef {
     pub(crate) grant_id: String,
     pub(crate) revision: u64,
@@ -259,18 +260,67 @@ pub(super) fn resolve_channel_workspace_grant_on(
     operation: WorkspaceOperationClass,
     now: i64,
 ) -> StoreResult<String> {
+    let (root, _) = resolve_channel_workspace_scope_on(
+        ledger,
+        tx,
+        owner,
+        reference,
+        endpoint,
+        instance_generation,
+        registry,
+        Some(operation),
+        now,
+    )?;
+    Ok(root)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn resolve_channel_workspace_scope_on(
+    ledger: &LocalRunLedger,
+    tx: &rusqlite::Transaction<'_>,
+    owner: &LocalChannelIdentity,
+    reference: &WorkspaceGrantRef,
+    endpoint: &EndpointBinding,
+    instance_generation: u64,
+    registry: &Registry,
+    required_operation: Option<WorkspaceOperationClass>,
+    now: i64,
+) -> StoreResult<(String, WorkspaceOperationClass)> {
     let row = read_owned(tx, owner, reference)?.ok_or("CHANNEL_WORKSPACE_GRANT_UNAVAILABLE")?;
     if row.revision != reference.revision
         || row.revoked_at.is_some()
         || row.scope.endpoint != *endpoint
         || row.scope.instance_generation != instance_generation
-        || row.scope.operation != operation
+        || required_operation.is_some_and(|operation| row.scope.operation != operation)
     {
         return Err("CHANNEL_WORKSPACE_GRANT_STALE".into());
     }
     check_route(ledger, tx, owner, &row.scope, now)?;
     check_scope(&row.scope, registry, now)?;
-    Ok(row.scope.workspace_root.canonical_path)
+    Ok((row.scope.workspace_root.canonical_path, row.scope.operation))
+}
+
+pub(super) fn native_candidate_grant_identity(
+    connection: &Connection,
+    owner: &LocalChannelIdentity,
+    reference: &WorkspaceGrantRef,
+    endpoint: &EndpointBinding,
+    generation: u64,
+) -> StoreResult<(String, String, String)> {
+    let row =
+        read_owned(connection, owner, reference)?.ok_or("CHANNEL_WORKSPACE_GRANT_UNAVAILABLE")?;
+    if reference.revision != 1
+        || row.scope.operation != WorkspaceOperationClass::CandidateOnly
+        || row.scope.endpoint != *endpoint
+        || row.scope.instance_generation != generation
+    {
+        return Err("CHANNEL_WORKSPACE_GRANT_STALE".into());
+    }
+    Ok((
+        row.scope.project_id,
+        row.scope.workspace_id,
+        row.scope.workspace_root.canonical_path,
+    ))
 }
 
 fn read_owned(

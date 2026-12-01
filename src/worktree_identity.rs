@@ -137,6 +137,7 @@ mod tests {
     #[test]
     fn tree_digest_reads_objects_beyond_max_path() {
         use std::fs;
+        use std::os::windows::ffi::OsStrExt;
 
         let base = std::env::temp_dir().join(format!(
             "himind-longpath-{}-{}",
@@ -146,32 +147,24 @@ mod tests {
                 .unwrap()
                 .as_nanos()
         ));
-        let mut root = base.clone();
+        let staging = base.join("staging");
+        let mut root = base.join("deep");
         let mut index = 0;
-        while root.as_os_str().len() < 215 {
+        while root.as_os_str().encode_wide().count() < 215 {
             root.push(format!("n{index:02}-padding-padding"));
             index += 1;
         }
         assert!(
-            root.as_os_str().len() < 250,
-            "fixture directory must stay creatable: {} bytes",
-            root.as_os_str().len()
+            root.as_os_str().encode_wide().count() < 250,
+            "fixture directory must stay usable as the working directory"
         );
-        let sample = root
-            .join(".git")
-            .join("objects")
-            .join("ab")
-            .join("c".repeat(38));
-        assert!(
-            sample.as_os_str().len() > 260,
-            "fixture must place objects beyond MAX_PATH: {} bytes",
-            sample.as_os_str().len()
-        );
-        fs::create_dir_all(&root).unwrap();
-        fs::write(root.join("tracked.txt"), "baseline\n").unwrap();
+        // Seed loose objects at a short path. Some Git for Windows versions
+        // cannot create those objects at the deep path even with core.longpaths.
+        fs::create_dir_all(&staging).unwrap();
+        fs::write(staging.join("tracked.txt"), "baseline\n").unwrap();
         let git = |args: &[&str]| {
             let output = crate::runtime::process::hidden_command("git")
-                .current_dir(&root)
+                .current_dir(&staging)
                 .args(["-c", "core.longpaths=true"])
                 .args(args)
                 .output()
@@ -181,6 +174,7 @@ mod tests {
                 "{args:?}: {}",
                 String::from_utf8_lossy(&output.stderr)
             );
+            String::from_utf8(output.stdout).unwrap().trim().to_owned()
         };
         git(&["init", "--quiet"]);
         git(&["add", "--all"]);
@@ -194,9 +188,14 @@ mod tests {
             "-m",
             "baseline",
         ]);
-        let digest = super::worktree_tree_digest(&root).unwrap();
-        assert_eq!(digest.len(), 40);
-        assert!(digest.bytes().all(|byte| byte.is_ascii_hexdigit()));
+        let tree = git(&["rev-parse", "HEAD^{tree}"]);
+        fs::create_dir_all(root.parent().unwrap()).unwrap();
+        fs::rename(&staging, &root).unwrap();
+        let (prefix, suffix) = tree.split_at(2);
+        let object = root.join(".git/objects").join(prefix).join(suffix);
+        assert!(object.as_os_str().encode_wide().count() > 260);
+        assert!(object.is_file());
+        assert_eq!(super::worktree_tree_digest(&root).unwrap(), tree);
         let _ = fs::remove_dir_all(&base);
     }
 }

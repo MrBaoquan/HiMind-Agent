@@ -2828,7 +2828,7 @@ impl CapabilityGateway {
             registration(
                 "schedule.mission.authorization.request",
                 "审阅定时协作授权合同",
-                "从此计划已确认的原生开发任务生成冻结合同，进入本机人工审批队列；此请求本身不授权执行。",
+                "从此计划已确认的原生任务生成冻结合同。原生只读合同可按本机完全放行策略批准，其他合同由本人审批。启用计划需单独操作。",
                 "local_write",
                 json!({"type":"object","additionalProperties":false,
                     "required":["contract_version","schedule_id","template_mission_id","read_paths","write_paths","max_tasks","budget","expires_at","max_occurrences"],
@@ -2837,7 +2837,7 @@ impl CapabilityGateway {
                         "schedule_id":{"type":"string","minLength":1,"maxLength":64},
                         "template_mission_id":{"type":"string","minLength":1,"maxLength":160},
                         "read_paths":{"type":"array","minItems":1,"maxItems":128,"uniqueItems":true,"items":{"type":"string","minLength":1}},
-                        "write_paths":{"type":"array","minItems":1,"maxItems":128,"uniqueItems":true,"items":{"type":"string","minLength":1}},
+                        "write_paths":{"type":"array","maxItems":128,"uniqueItems":true,"items":{"type":"string","minLength":1},"description":"只读任务必须传入空数组，开发任务必须指定写入范围"},
                         "max_tasks":{"type":"integer","minimum":1,"maximum":16},
                         "budget":{"type":"object","additionalProperties":false,"required":["max_rounds","max_minutes","max_repair_attempts"],
                             "properties":{"max_rounds":{"type":"integer","minimum":1,"maximum":64},
@@ -2852,7 +2852,7 @@ impl CapabilityGateway {
             registration(
                 "schedule.mission.authorization.get",
                 "查看定时协作授权",
-                "读取冻结合同、人工审批状态、运行次数和停用原因。",
+                "读取冻结合同、审批状态、运行次数和停用原因。",
                 "read_only",
                 json!({"type":"object","additionalProperties":false,
                     "properties":{"id":{"type":"string","minLength":1,"maxLength":160},"schedule_id":{"type":"string","minLength":1,"maxLength":64}},
@@ -2862,7 +2862,7 @@ impl CapabilityGateway {
             registration(
                 "schedule.mission.authorization.enable",
                 "启用已批准的定时协作授权",
-                "仅在人工审批事实与冻结合同完全匹配时启用隔离代码候选；不自动应用源目录。",
+                "审批事实与冻结合同完全匹配且有效时，启用定时只读或隔离候选任务。",
                 "local_write",
                 json!({"type":"object","additionalProperties":false,"required":["id"],"properties":{"id":{"type":"string","minLength":1,"maxLength":160}}}),
                 CapabilityHandler::ScheduleAuthorizationEnable,
@@ -11376,6 +11376,15 @@ mod tests {
             }
         };
         validate_capability_input_schema(schema, &input).unwrap();
+        let mut read_only = input.clone();
+        read_only["write_paths"] = json!([]);
+        validate_capability_input_schema(schema, &read_only).unwrap();
+        let mut missing_write_paths = read_only.clone();
+        missing_write_paths
+            .as_object_mut()
+            .unwrap()
+            .remove("write_paths");
+        assert!(validate_capability_input_schema(schema, &missing_write_paths).is_err());
         let mut missing_version = input.clone();
         missing_version
             .as_object_mut()
@@ -11388,7 +11397,7 @@ mod tests {
         let mut unsupported_repair = input.clone();
         unsupported_repair["budget"]["max_repair_attempts"] = json!(1);
         assert!(validate_capability_input_schema(schema, &unsupported_repair).is_err());
-        let mut old_payload = input;
+        let mut old_payload = read_only;
         old_payload["budget"]["max_cost"] = Value::Null;
         assert!(validate_capability_input_schema(schema, &old_payload).is_err());
     }

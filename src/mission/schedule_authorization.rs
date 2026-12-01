@@ -130,10 +130,11 @@ impl NativeExecutionPolicy {
 
     fn validate(&self) -> Result<(), Box<dyn Error>> {
         let provider = self.provider()?;
+        let read_only = self.permission_mode == "read_only";
         if self.execution_mode != "native_tools"
             || !matches!(
                 self.permission_mode.as_str(),
-                "workspace_write" | "full_access"
+                "read_only" | "workspace_write" | "full_access"
             )
             || self.approval_policy != provider.policy_approval(&self.permission_mode)
             || self.network_policy != "config_default_not_isolated"
@@ -145,10 +146,16 @@ impl NativeExecutionPolicy {
         provider.permissions(
             "native_tools",
             &self.permission_mode,
-            &self.permission_mode,
+            if read_only { "" } else { &self.permission_mode },
             false,
-            false,
+            read_only,
         )?;
+        if read_only {
+            if self.required_checks != [DIFF_CHECK] {
+                return Err("原生只读预授权只支持宿主候选完整性检查".into());
+            }
+            return Ok(());
+        }
         if self.required_checks.is_empty() || self.required_checks.len() > 32 {
             return Err("原生预授权需要 1–32 项已冻结的真实检查".into());
         }
@@ -261,6 +268,10 @@ impl CandidatePolicy {
             .map_or("workspace_write", |native| native.permission_mode.as_str())
     }
 
+    pub(crate) fn is_read_only(&self) -> bool {
+        self.permission_mode() == "read_only"
+    }
+
     pub(crate) fn required_checks(&self) -> &[String] {
         static LEGACY_CHECKS: std::sync::LazyLock<[String; 1]> =
             std::sync::LazyLock::new(|| [DIFF_CHECK.into()]);
@@ -280,7 +291,10 @@ impl CandidatePolicy {
     /// Its new execution window is bounded independently from the original
     /// confirmation clock; this does not widen a recurring authorization.
     pub(crate) fn validate_continuation(&self, now: u64) -> Result<(), Box<dyn Error>> {
-        if !self.is_native() || self.expires_at > now.saturating_add(240 * 60) {
+        if !self.is_native()
+            || self.is_read_only()
+            || self.expires_at > now.saturating_add(240 * 60)
+        {
             return Err("原生候选续跑需要独立的四小时内有效期".into());
         }
         self.validate_with_minutes_limit(now, 525_600)
@@ -299,8 +313,13 @@ impl CandidatePolicy {
             }
             _ => return Err("预授权版本与执行合同不匹配；旧合同不会授予原生工具权限".into()),
         };
+        let delivery = if self.is_read_only() {
+            "read_only_result"
+        } else {
+            "candidate_review"
+        };
         if (!native && self.schema_version != LEGACY_POLICY)
-            || self.delivery != "candidate_review"
+            || self.delivery != delivery
             || self.overlap != "skip"
             || (!native && self.checks != ["host.diff-check.v1", "read-only-review.v1"])
             || (native && self.checks != ["host.required-checks.v1", "read-only-review.v1"])
@@ -336,7 +355,13 @@ impl CandidatePolicy {
             return Err("预授权必须绑定宿主解析的完整工作区路径".into());
         }
         validate_scopes(&self.read_paths, true)?;
-        validate_scopes(&self.write_paths, true)?;
+        if self.is_read_only() {
+            if !self.write_paths.is_empty() {
+                return Err("只读预授权的写入范围必须为空".into());
+            }
+        } else {
+            validate_scopes(&self.write_paths, true)?;
+        }
         // Native tools may iterate and repair within an admitted turn. The
         // scheduled cross-attempt repair admission is not wired yet: reject a
         // nonzero request rather than silently ignoring it or replaying work.
@@ -468,6 +493,9 @@ impl CandidatePolicy {
             return Err("生成计划预算超出预授权合同".into());
         }
         for task in &proposal.tasks {
+            if self.is_read_only() && (task.read_paths.is_empty() || !task.write_paths.is_empty()) {
+                return Err("只读预授权任务必须有读取范围且不授予写入权限".into());
+            }
             if !task.read_paths.is_empty() {
                 validate_scopes(&task.read_paths, true)?;
             }
@@ -681,6 +709,33 @@ mod tests {
             "read-only-review.v1".into(),
         ];
         policy
+    }
+
+    #[test]
+    fn read_only_preauthorization_freezes_empty_writes_and_host_check() {
+        use super::super::native_runtime::Provider;
+        let mut policy = native_policy(Provider::Codex);
+        policy.native = Some(
+            NativeExecutionPolicy::for_roles(&policy.roles, "read_only", vec![DIFF_CHECK.into()])
+                .unwrap(),
+        );
+        policy.delivery = "read_only_result".into();
+        let now = 1_795_580_000;
+        assert!(policy.validate(now).is_err());
+        policy.write_paths.clear();
+        policy.validate(now).unwrap();
+        assert!(policy.validate_continuation(now).is_err());
+        let authorized = policy.subject("fixture", 1).unwrap().sha256;
+        assert!(NativeExecutionPolicy::for_roles(
+            &policy.roles,
+            "read_only",
+            vec!["node check.js".into()]
+        )
+        .is_err());
+        policy.read_paths = vec!["docs".into()];
+        assert_ne!(policy.subject("fixture", 1).unwrap().sha256, authorized);
+        policy.delivery = "candidate_review".into();
+        assert!(policy.validate(now).is_err());
     }
 
     #[test]

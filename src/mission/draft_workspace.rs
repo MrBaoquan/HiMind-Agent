@@ -4,6 +4,9 @@
 use super::{MissionStatus, MissionStore, MissionView};
 use crate::scheduler::candidate::{self, CandidateReceipt, SourceState};
 use crate::scheduler::scheduled_mission::{self, ScheduledDraftTarget};
+use crate::store::local_runs::personal_mission_request_store::{
+    weixin_native_draft_target, NATIVE_SOURCE_CLIENT,
+};
 use crate::workspace_lease::WorkspaceLease;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -130,15 +133,81 @@ fn validate_origin(mission: &MissionView, target: &ScheduledDraftTarget) -> Resu
         .handoff
         .as_ref()
         .ok_or("scheduled Mission handoff missing")?;
+    let expected_client = if target.personal_executor.is_some() {
+        NATIVE_SOURCE_CLIENT
+    } else {
+        "scheduler"
+    };
     if mission.mission_id != target.mission_id
-        || handoff.source_client != "scheduler"
+        || handoff.source_client != expected_client
         || handoff.source_reference != target.occurrence_id
-        || handoff.idempotency_key != target.occurrence_id
+        || (expected_client == "scheduler" && handoff.idempotency_key != target.occurrence_id)
         || mission.title != target.title
         || mission.objective != target.objective
         || mission.acceptance_criteria != target.acceptance_criteria
     {
         return Err("Mission identity does not match the persisted scheduled occurrence".into());
+    }
+    Ok(())
+}
+
+pub(crate) fn is_personal_candidate(mission: &MissionView) -> bool {
+    mission
+        .handoff
+        .as_ref()
+        .is_some_and(|handoff| handoff.source_client == NATIVE_SOURCE_CLIENT)
+}
+
+pub(crate) fn requires_preparation(mission: &MissionView) -> bool {
+    super::is_human_scheduled(mission) || is_personal_candidate(mission)
+}
+
+fn resolve_target(mission: &MissionView, live: bool) -> Result<ScheduledDraftTarget> {
+    let handoff = mission.handoff.as_ref().ok_or("Mission handoff missing")?;
+    if is_personal_candidate(mission) {
+        weixin_native_draft_target(mission, live)
+    } else {
+        scheduled_mission::human_confirm_draft_target(
+            &handoff.source_reference,
+            &mission.mission_id,
+        )
+    }
+}
+
+pub(crate) fn require_live_personal_candidate(mission: &MissionView) -> Result<()> {
+    if is_personal_candidate(mission) {
+        let target = weixin_native_draft_target(mission, true)?;
+        let executor = target
+            .personal_executor
+            .as_deref()
+            .ok_or("微信开发请求缺少固定的执行器")?;
+        if mission
+            .tasks
+            .iter()
+            .any(|task| task.spec.execution.executor != executor)
+        {
+            return Err("开发任务的执行器必须与原微信请求的会话绑定相同".into());
+        }
+    }
+    Ok(())
+}
+
+/// Bind native runtime admission to the same origin that prepared the candidate.
+pub(crate) fn require_native_candidate_origin(
+    mission: &MissionView,
+    proof: &PreparedWorkspace,
+) -> Result<()> {
+    if is_personal_candidate(mission) {
+        let target = weixin_native_draft_target(mission, true)?;
+        if target != proof.target || mission.workspace.permission_mode != "workspace_write" {
+            return Err(
+                "native Weixin runtime authority differs from the confirmed candidate".into(),
+            );
+        }
+    } else if !super::is_human_scheduled(mission) || proof.target.personal_executor.is_some() {
+        return Err(
+            "native execution requires a persisted scheduler or Weixin candidate Mission".into(),
+        );
     }
     Ok(())
 }
@@ -200,13 +269,8 @@ pub(crate) fn prepare(
         return Ok(current);
     }
     let original = store.get(mission_id)?;
-    let occurrence_id = original
-        .handoff
-        .as_ref()
-        .ok_or("scheduled Mission handoff missing")?
-        .source_reference
-        .clone();
-    let target = scheduled_mission::human_confirm_draft_target(&occurrence_id, mission_id)?;
+    let target = resolve_target(&original, true)?;
+    let occurrence_id = target.occurrence_id.clone();
     let source = Path::new(&target.workspace.root);
     let storage = storage_root();
     candidate::validate_snapshot_storage(source, &storage)?;
@@ -244,8 +308,8 @@ pub(crate) fn prepare(
                 .into(),
         );
     }
-    if scheduled_mission::human_confirm_draft_target(&occurrence_id, mission_id)? != target {
-        return Err("scheduled frozen target changed during workspace preparation".into());
+    if resolve_target(&original, true)? != target {
+        return Err("frozen target changed during workspace preparation".into());
     }
     let receipt = PreparedWorkspace {
         schema_version: "mission_prepared_workspace.v1".into(),
@@ -342,14 +406,8 @@ pub(crate) fn validate_prepared_workspace(
         &proof.request_id,
     )?;
     validate_origin(mission, &proof.target)?;
-    if scheduled_mission::human_confirm_draft_target(
-        &proof.target.occurrence_id,
-        &mission.mission_id,
-    )? != proof.target
-    {
-        return Err(
-            "prepared workspace is not bound to the actual frozen scheduled occurrence".into(),
-        );
+    if resolve_target(mission, false)? != proof.target {
+        return Err("prepared workspace does not match its frozen origin".into());
     }
     candidate::validate_prepared_snapshot(&proof.candidate, &storage_root())?;
     Ok(())

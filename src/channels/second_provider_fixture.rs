@@ -425,7 +425,7 @@ fn second_provider_routes_through_durable_inbox_admission_and_outbox() {
     let mut sink = LoopbackSink::default();
     let outcome = sink.submit(&sending.intent);
     let accepted = ledger
-        .finish_channel_delivery(&intent.delivery_id, sending.attempts, &outcome)
+        .finish_channel_delivery(&intent.delivery_id, sending.attempts, &outcome, 105)
         .unwrap();
     assert_eq!(accepted.state, ChannelDeliveryState::Accepted);
     assert_eq!(sink.0, vec![intent.clone()]);

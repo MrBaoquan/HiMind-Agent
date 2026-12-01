@@ -32,10 +32,12 @@ const notificationLabels = {
   handed_off: '已交给通知通道',
   uncertain: '发送结果待核对',
   superseded: '已由新状态替代',
+  published: '已发布个人微信通知',
 };
 
 const notificationStatusLabels = {
   candidate_ready: '候选已就绪',
+  read_only_ready: '只读检查已完成',
   needs_attention: '需要处理',
   failed: '任务失败',
   skipped: '本次触发已跳过',
@@ -103,6 +105,7 @@ function OccurrenceNotification({ delivery }: { delivery: MissionScheduledDelive
     {delivered > 0 || failed > 0 ? <dd>通道报告送达 {delivered} 个，失败 {failed} 个</dd> : null}
     {notification.state === 'handed_off' && delivered === 0 ? <dd>尚无送达回执</dd> : null}
     {delivery.result_state === 'available' ? <dd>{bound ? '已关联本次发布结果' : '与本次发布结果的关联未确认'}</dd> : null}
+    {notification.notification_id ? <dd>通知编号 <code>{notification.notification_id}</code></dd> : null}
     {notification.attempt_id ? <dd>通知尝试 <code>{notification.attempt_id}</code></dd> : null}
   </div>;
 }
@@ -183,12 +186,18 @@ export function MissionScheduledDeliveryEvidence({ missionId, occurrenceId, miss
           <div><dt>触发状态</dt><dd>{occurrenceLabels[delivery.occurrence_status ?? ''] ?? '状态待核对'}</dd></div>
           <OccurrenceNotification delivery={delivery}/>
           {refs ? <>
-            <div>
+            {refs.checkpoint ? <div>
               <dt>检查点</dt>
               <dd><code>{refs.checkpoint.checkpoint_id}</code></dd>
               <dd>基线 <code>{refs.checkpoint.baseline_head}</code></dd>
               <dd>候选树 <code>{refs.checkpoint.tree_digest}</code></dd>
-            </div>
+            </div> : null}
+            {refs.kind === 'read_only_check' ? <div>
+              <dt>只读检查</dt>
+              {refs.checks.map(check => <dd key={check.task_id}>
+                <code>{check.task_id}</code> · 复核 <code>{check.verification_run_id}</code>
+              </dd>)}
+            </div> : null}
             {refs.artifacts.map(artifact => <div key={artifact.artifact_id}>
               <dt>{artifactLabels[artifact.kind]}</dt>
               <dd>产物 ID <code>{artifact.artifact_id}</code></dd>

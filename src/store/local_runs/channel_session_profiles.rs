@@ -1,5 +1,8 @@
 //! Personal managed-session execution profiles and the host-only create receipt.
-use super::{unix_now_string, LocalRunLedger, SessionRequestRecord};
+use super::{
+    channel_workspace_grants::{WorkspaceGrantRef, WorkspaceOperationClass},
+    unix_now_string, LocalRunLedger, SessionRequestRecord,
+};
 use crate::channels::contracts::require_identifier;
 use crate::session_service::runtime::{control::SessionRuntimeReference, deepseek_harness};
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
@@ -190,11 +193,18 @@ pub(crate) struct PersonalChatChannelRoutePin {
     pub generation: u64,
 }
 
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub(crate) enum PersonalChatExecutionScope {
     #[default]
     ChatOnlyNoWorkspace,
+    /// A host-authorized target for explicit Mission commands. The ChatOnly
+    /// runtime still uses its own scratch directory and cannot use workspace tools.
+    Workspace {
+        grant: WorkspaceGrantRef,
+        canonical_root: String,
+        access: WorkspaceOperationClass,
+    },
 }
 
 #[derive(Serialize, Deserialize)]
@@ -550,6 +560,21 @@ fn validate_intent(intent: &PersonalChatCreateIntent) -> StoreResult<()> {
             return Err("PERSONAL_CHAT_CHANNEL_ROUTE_INVALID".into());
         }
     }
+    if let PersonalChatExecutionScope::Workspace {
+        grant,
+        canonical_root,
+        ..
+    } = &intent.create_binding.scope
+    {
+        if intent.create_binding.channel_route.is_none()
+            || intent.create_binding.execution_provider.is_none()
+            || grant.revision == 0
+            || !crate::channels::personal_text_dispatch::valid_grant(&grant.grant_id)
+            || !std::path::Path::new(canonical_root).is_absolute()
+        {
+            return Err("PERSONAL_CHAT_WORKSPACE_SCOPE_INVALID".into());
+        }
+    }
     Ok(())
 }
 
@@ -673,6 +698,8 @@ fn read_accepted_profile(
     Ok(profile)
 }
 
+pub(crate) const PERSONAL_CHAT_PROFILE_RELOCATED: &str = "PERSONAL_CHAT_PROFILE_RELOCATED";
+
 pub(super) fn read_owned_profile(
     ledger: &LocalRunLedger,
     connection: &Connection,
@@ -782,10 +809,11 @@ pub(super) fn read_owned_profile(
         || binding.workspace_ref.is_some()
         || binding.project_id.is_some()
         || has_access
-        || profile.create_binding.scope != PersonalChatExecutionScope::ChatOnlyNoWorkspace
-        || profile.runtime_cwd != ledger.personal_chat_runtime_cwd(session_id)?
     {
         return Err("PERSONAL_CHAT_PROFILE_INVALID".into());
+    }
+    if profile.runtime_cwd != ledger.personal_chat_runtime_cwd(session_id)? {
+        return Err(PERSONAL_CHAT_PROFILE_RELOCATED.into());
     }
     Ok(Some(profile))
 }

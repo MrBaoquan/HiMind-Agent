@@ -1,5 +1,6 @@
 import { useEffect, useId, useLayoutEffect, useRef, useState, type FormEvent } from 'react';
 import { invoke } from '@tauri-apps/api/core';
+import { RefreshCw } from 'lucide-react';
 import { BusyIndicator } from './BusyIndicator';
 
 type Message = {
@@ -28,6 +29,14 @@ type SendReceipt = { session_id: string; request_id: string; accepted: true };
 type StopReceipt = { session_id: string; turn_id: string; accepted: true };
 type Direction = 'latest' | 'after' | 'before';
 type PendingSend = { request_id: string; content: string };
+type CurrentSession = {
+  session_id: string;
+  session_suffix: string;
+  execution_mode: 'chat_only';
+  execution_provider_label: string;
+  workspace_label: string;
+  workspace_access: string;
+};
 
 const MAX_TEXT = 32_000;
 const PAGE_SIZE = 40;
@@ -79,11 +88,71 @@ function operationError(failure: unknown, fallback: string) {
   }
 }
 
-export function PersonalImChat({ sessionId }: { sessionId: string }) {
-  return <PersonalImChatSession key={sessionId} sessionId={sessionId} />;
+export function PersonalImChat({ instanceId, generation, offlineSessionId }: {
+  instanceId: string;
+  generation: number;
+  offlineSessionId?: string;
+}) {
+  if (offlineSessionId) {
+    return <PersonalImChatSession key={offlineSessionId} sessionId={offlineSessionId} />;
+  }
+  return <CurrentPersonalImChat key={JSON.stringify([instanceId, generation])} instanceId={instanceId} generation={generation} />;
 }
 
-function PersonalImChatSession({ sessionId }: { sessionId: string }) {
+function CurrentPersonalImChat({ instanceId, generation }: { instanceId: string; generation: number }) {
+  const titleId = useId();
+  const [selection, setSelection] = useState<CurrentSession>();
+  const [revision, setRevision] = useState(0);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState(false);
+
+  useEffect(() => {
+    let disposed = false;
+    call<{ sessions: CurrentSession[] }>({ operation: 'list', instance_id: instanceId, generation })
+      .then(({ sessions }) => {
+        const current = sessions[0];
+        if (sessions.length !== 1 || !current?.session_id || current.execution_mode !== 'chat_only') {
+          throw new Error('PERSONAL_CHAT_SESSION_UNAVAILABLE');
+        }
+        if (!disposed) setSelection(current);
+      })
+      .catch(() => { if (!disposed) setError(true); })
+      .finally(() => { if (!disposed) setLoading(false); });
+    return () => { disposed = true; };
+  }, [instanceId, generation, revision]);
+
+  function refreshSelection() {
+    setLoading(true);
+    setError(false);
+    setRevision(value => value + 1);
+  }
+
+  if (selection) {
+    return <PersonalImChatSession key={selection.session_id} sessionId={selection.session_id}
+      selection={selection} selectionLoading={loading} selectionError={error} onRefreshSelection={refreshSelection} />;
+  }
+  return (
+    <section className="card settings-section" aria-labelledby={titleId}>
+      <div className="card-header"><h3 id={titleId}>个人微信会话</h3></div>
+      <div className="card-body">
+        {error ? (
+          <>
+            <p className="workflow-inline-error" role="alert">暂时无法读取当前微信会话。</p>
+            <button type="button" className="btn" onClick={refreshSelection}><RefreshCw size={14} aria-hidden="true" />读取当前微信会话</button>
+          </>
+        ) : <p role="status">正在读取当前微信会话</p>}
+      </div>
+    </section>
+  );
+}
+
+function PersonalImChatSession({ sessionId, selection, selectionLoading, selectionError, onRefreshSelection }: {
+  sessionId: string;
+  selection?: CurrentSession;
+  selectionLoading?: boolean;
+  selectionError?: boolean;
+  onRefreshSelection?: () => void;
+}) {
   const titleId = useId();
   const inputId = useId();
   const [messages, setMessages] = useState<Message[]>([]);
@@ -190,7 +259,7 @@ function PersonalImChatSession({ sessionId }: { sessionId: string }) {
   async function send(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     const content = pendingSend?.content ?? draft;
-    if (actionLock.current || refreshing || readError || !turn || turn.active_turn
+    if (actionLock.current || selectionLoading || selectionError || refreshing || readError || !turn || turn.active_turn
       || !content.trim() || content.length > MAX_TEXT) return;
     const request = pendingSend ?? { content, request_id: crypto.randomUUID() };
     actionLock.current = true;
@@ -259,7 +328,7 @@ function PersonalImChatSession({ sessionId }: { sessionId: string }) {
 
   const activeTurn = turn?.active_turn;
   const stateUnavailable = refreshing || Boolean(readError) || !turn;
-  const sendDisabled = stateUnavailable || Boolean(action || activeTurn) || !draft.trim();
+  const sendDisabled = selectionLoading || selectionError || stateUnavailable || Boolean(action || activeTurn) || !draft.trim();
   const status = action === 'stop' ? '正在停止回复'
     : action === 'send' ? '正在发送消息'
     : activeTurn ? (live ? '正在回复' : '等待恢复回复')
@@ -271,9 +340,21 @@ function PersonalImChatSession({ sessionId }: { sessionId: string }) {
     <section className="card settings-section" aria-labelledby={titleId}>
       <div className="card-header">
         <h3 id={titleId}>个人微信会话</h3>
+        {onRefreshSelection ? (
+          <button className="btn" type="button" onClick={onRefreshSelection}
+            disabled={Boolean(selectionLoading || action || pendingSend || draft.trim())}
+            title="读取当前微信会话">
+            {selectionLoading ? <BusyIndicator size={14} /> : <RefreshCw size={14} aria-hidden="true" />}
+            读取当前微信会话
+          </button>
+        ) : null}
         {readError ? <button className="btn" type="button" onClick={refresh}>刷新会话</button> : null}
       </div>
       <div className="card-body setting-list">
+        {selection ? <p className="muted" style={{ overflowWrap: 'anywhere' }}>
+          {selection.execution_provider_label} · {selection.session_suffix} · {selection.workspace_label} · {selection.workspace_access}
+        </p> : null}
+        {selectionError ? <p className="workflow-inline-error" role="alert">暂时无法读取当前微信会话。</p> : null}
         {readError ? <p className="workflow-inline-error" role="alert">{readError}</p> : null}
         {historyError ? <p className="workflow-inline-error" role="alert">{historyError}</p> : null}
         {previousCursor !== undefined ? (
@@ -304,7 +385,7 @@ function PersonalImChatSession({ sessionId }: { sessionId: string }) {
               value={draft}
               maxLength={MAX_TEXT}
               rows={3}
-              disabled={Boolean(action) || Boolean(pendingSend)}
+              disabled={Boolean(selectionLoading || selectionError || action || pendingSend)}
               onChange={event => setDraft(event.target.value)}
               style={{
                 boxSizing: 'border-box', width: '100%', resize: 'vertical', font: 'inherit',

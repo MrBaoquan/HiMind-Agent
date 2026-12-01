@@ -1,5 +1,4 @@
-//! Purpose-bound, person-approved scheduled candidate contracts.
-//! None of these APIs resolves or approves an approval request.
+//! Purpose-bound scheduled Mission contracts and their approval lifecycle.
 
 use super::Schedule;
 use crate::approval::manager::ApprovalManager;
@@ -38,10 +37,10 @@ fn skipped(reason: String) -> Box<dyn Error> {
     Box::new(CandidateSkipped(reason))
 }
 
-fn terminal_phase(phase: &str) -> bool {
+pub(super) fn terminal_phase(phase: &str) -> bool {
     matches!(
         phase,
-        "candidate_ready" | "needs_attention" | "canceled" | "skipped"
+        "candidate_ready" | "read_only_ready" | "needs_attention" | "canceled" | "skipped"
     )
 }
 
@@ -200,6 +199,17 @@ fn subject(record: &AuthorizationRecord) -> Result<ApprovalSubject> {
         .subject(&record.reference.id, record.reference.revision)
 }
 
+fn verify_approval(record: &AuthorizationRecord) -> Result<()> {
+    let manager = ApprovalManager::global();
+    let subject = subject(record)?;
+    if record.policy.is_native() && record.policy.is_read_only() {
+        manager.verify_read_only_schedule_approval(&record.approval_id, &subject)?;
+    } else {
+        manager.verify_subject_approval(&record.approval_id, &subject)?;
+    }
+    Ok(())
+}
+
 fn schedule(id: &str) -> Result<Schedule> {
     super::load()?
         .into_iter()
@@ -271,6 +281,7 @@ fn request_contract(request: Request, version: &str, now: u64) -> Result<Value> 
         if template.workspace.execution_mode != "native_tools"
             || target.workspace.execution_mode != "native_tools"
             || template.workspace.permission_mode != target.workspace.permission_mode
+            || current.input["permission_mode"] != template.workspace.permission_mode
         {
             return Err("v2 原生合同必须来自已确认、权限一致的 native_tools 定时模板".into());
         }
@@ -315,6 +326,7 @@ fn request_contract(request: Request, version: &str, now: u64) -> Result<Value> 
         }
         None
     };
+    let read_only = template.workspace.permission_mode == "read_only";
     let policy = CandidatePolicy {
         schema_version: version.into(),
         schedule_id: current.id.clone(),
@@ -340,7 +352,12 @@ fn request_contract(request: Request, version: &str, now: u64) -> Result<Value> 
         budget: request.budget,
         expires_at: request.expires_at,
         max_occurrences: request.max_occurrences,
-        delivery: "candidate_review".into(),
+        delivery: if read_only {
+            "read_only_result"
+        } else {
+            "candidate_review"
+        }
+        .into(),
         checks: vec![
             if native.is_some() {
                 "host.required-checks.v1".into()
@@ -373,16 +390,34 @@ fn request_contract(request: Request, version: &str, now: u64) -> Result<Value> 
         (id, revision)
     };
     tx.commit()?;
-    let approval_detail = if let Some(native) =
-        policy.native.as_ref().filter(|_| policy.is_native())
-    {
+    let approval_detail = if read_only {
+        let route = current.input["result_notification_route"]["instance_id"]
+            .as_str()
+            .unwrap_or("无");
+        format!("按 {} 在已指定的工作区执行原生只读任务，独立只读复核后发布结果。宿主检查独立副本的完整性。个人微信连接为 {}，连接代次为 {}。读取范围是执行约定，系统读取能力由执行器决定。\n",
+            current.cron, route, current.input["result_notification_route"]["generation"])
+    } else if let Some(native) = policy.native.as_ref().filter(|_| policy.is_native()) {
         format!("执行器 {} 使用原生开发工具在独立候选目录完成目标、实际运行已冻结的功能检查，并由宿主组织只读规划和独立只读复核。完全访问下候选目录只是开发与归属位置，不是文件系统沙箱；不会自动应用源目录。实现的原生审批映射为 {}，规划和复核使用执行器只读策略；网络沿用执行器配置且不保证隔离，不承诺全部插件或额外能力可用。本版跨执行尝试自动 repair 尚未接入，失败或不确定回执保留证据并停止自动推进；原生轮次内允许测试与修复。", native.provider()?.id(), native.approval_policy)
     } else {
         "仅向独立候选目录生成代码，原工作区不写入，结果需人工应用。只做固定差异检查和独立只读复核；模板中的 npm/cargo 等项目脚本不会自动执行。读取范围是业务策略，不是操作系统读取沙箱。".into()
     };
-    let fact=ApprovalManager::global().begin_subject_approval(policy.subject(&id,revision)?,
-        format!("允许定时生成代码候选：{}",policy.title),
-        format!("{approval_detail}执行 token 限额为累计停止阈值，单次推理可能超过阈值。总时限包含冻结、规划、执行及复核；规划最多两次，每次四分钟。\n完整不可变合同：\n{}",serde_json::to_string_pretty(&policy)?))?;
+    let manager = ApprovalManager::global();
+    let subject = policy.subject(&id, revision)?;
+    let action = if read_only {
+        "允许定时只读检查"
+    } else {
+        "允许定时生成代码候选"
+    };
+    let title = format!("{action}：{}", policy.title);
+    let description = format!(
+        "{approval_detail}执行 token 限额为累计停止阈值，单次推理可能超过阈值。总时限包含冻结、规划、执行及复核；规划最多两次，每次四分钟。\n完整不可变合同：\n{}",
+        serde_json::to_string_pretty(&policy)?
+    );
+    let fact = if policy.is_native() && policy.is_read_only() {
+        manager.begin_read_only_schedule_approval(subject, title, description)?
+    } else {
+        manager.begin_subject_approval(subject, title, description)?
+    };
     connection.execute(
         "UPDATE schedule_authorizations SET approval_id=?2 WHERE id=?1",
         params![id, fact.id],
@@ -409,20 +444,14 @@ pub(super) fn record_snapshot(reference: &AuthorizationRef) -> Result<Option<Aut
     Ok(item)
 }
 
-/// Polling may materialize a grant only after the global manager verifies a
-/// real, exact user decision. Pending/rejected facts never authorize work.
+/// Polling materializes a grant only after verifying the exact approved contract.
 pub(crate) fn get(id: &str, now: u64) -> Result<Value> {
     let connection = open()?;
     let mut item = record(&connection, id)?.ok_or("找不到预授权合同")?;
     if item.status == "awaiting_approval" && !item.approval_id.is_empty() {
-        if let Some(fact) = ApprovalManager::global()
-            .list_recent_facts()
-            .into_iter()
-            .find(|fact| fact.id == item.approval_id)
-        {
+        if let Some(fact) = ApprovalManager::global().subject_approval_fact(&item.approval_id)? {
             if fact.status == ApprovalFactStatus::Approved {
-                ApprovalManager::global()
-                    .verify_subject_approval(&item.approval_id, &subject(&item)?)?;
+                verify_approval(&item)?;
                 verify_schedule(&item)?;
                 item.policy.validate(now)?;
                 connection.execute("UPDATE schedule_authorizations SET status='active' WHERE id=?1 AND status='awaiting_approval'",[id])?;
@@ -459,7 +488,7 @@ pub(crate) fn active(reference: &AuthorizationRef, now: u64) -> Result<Authoriza
     if item.reference != *reference || item.status != "active" || item.policy.expires_at <= now {
         return Err("预授权未生效、已撤销或已到期，自动执行已停止".into());
     }
-    ApprovalManager::global().verify_subject_approval(&item.approval_id, &subject(&item)?)?;
+    verify_approval(&item)?;
     let current = verify_schedule(&item)?;
     if !current.enabled {
         return Err("计划已暂停，自动执行已停止".into());
@@ -499,7 +528,7 @@ pub(crate) fn validate_native_reference(
         return Err("原生执行模式、权限或合同引用与已批准的 v2 合同不一致".into());
     }
     item.policy.validate(now)?;
-    ApprovalManager::global().verify_subject_approval(&item.approval_id, &subject(&item)?)?;
+    verify_approval(&item)?;
     Ok(())
 }
 
@@ -518,7 +547,7 @@ pub(crate) fn validate_prospective_schedule(schedule: &Schedule, now: u64) -> Re
     {
         return Err("预授权合同与待保存计划不匹配或未生效".into());
     }
-    ApprovalManager::global().verify_subject_approval(&item.approval_id, &subject(&item)?)?;
+    verify_approval(&item)?;
     item.policy.validate(now)
 }
 
@@ -539,7 +568,7 @@ fn enable_with_scheduler(
     let raw = get(id, now)?;
     let item: AuthorizationRecord = serde_json::from_value(raw)?;
     if item.status != "active" {
-        return Err("请先由用户本人在全局审批中心批准这份合同".into());
+        return Err("预授权合同尚未获批或已失效".into());
     }
     let mut current = verify_schedule(&item)?;
     current.input["approval_policy"] = json!("preauthorized");

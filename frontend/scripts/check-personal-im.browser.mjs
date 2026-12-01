@@ -71,6 +71,8 @@ async function createPage(browser, origin, providerCatalog = [], executionProvid
     const unknown = [];
     window.personalImFixture = {
       calls,
+      currentChatCalls: [],
+      currentChat: undefined,
       metadataCalls: [],
       executionProviderCalls: [],
       unknown,
@@ -95,6 +97,17 @@ async function createPage(browser, origin, providerCatalog = [], executionProvid
           return executionProvidersError
             ? Promise.reject(executionProvidersError)
             : Promise.resolve({ execution_providers: executionProviders });
+        }
+        if (command === chatCommand && params?.action?.operation === 'list') {
+          window.personalImFixture.currentChatCalls.push(params.action);
+          return Promise.resolve({ sessions: [window.personalImFixture.currentChat ?? {
+            session_id: 'managed:synthetic-weixin-session',
+            session_suffix: 'weixin-session',
+            execution_mode: 'chat_only',
+            execution_provider_label: 'Claude Code',
+            workspace_label: '未绑定',
+            workspace_access: '仅聊天',
+          }] });
         }
         if (!Object.hasOwn(calls, command)) {
           unknown.push(command);
@@ -497,6 +510,7 @@ async function conversationScenario(page, url) {
   check('conversation-loads-after-route-refresh-and-merges-history-in-order');
 
   await field.fill(draft);
+  assert(await button(conversation, '读取当前微信会话').isDisabled());
   await button(conversation, '发送消息').click();
   const send = await actionAt(page, 3, chatIpc);
   assert.match(send.request_id, /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i);
@@ -534,6 +548,31 @@ async function conversationScenario(page, url) {
   await page.screenshot({ path: resolve(evidence, 'conversation-interrupted-760x520.png') });
   assert.deepEqual(await operations(page), ['list']);
   check('conversation-interrupt-targets-exact-live-turn');
+
+  const nextSession = 'managed:synthetic-deepseek-session';
+  await page.evaluate(session_id => {
+    window.personalImFixture.currentChat = {
+      session_id, session_suffix: '123456789abc', execution_mode: 'chat_only',
+      execution_provider_label: 'DeepSeek Harness ACP',
+      workspace_label: 'positive-total', workspace_access: '仅写入候选副本',
+    };
+  }, nextSession);
+  await button(conversation, '读取当前微信会话').click();
+  await waitAction(page, 9, { ...readLatest, session_id: nextSession }, chatIpc);
+  await reply(page, 9, chatState({
+    session: { session_id: nextSession, execution_mode: 'chat_only' },
+    events: [event(1, 'message.user', '新的微信会话')],
+  }), undefined, chatIpc);
+  await visible(conversation.getByText('DeepSeek Harness ACP · 123456789abc · positive-total · 仅写入候选副本', { exact: true }));
+  await visible(transcript.getByText('新的微信会话', { exact: true }));
+  assert.equal(await transcript.getByText(draft, { exact: true }).count(), 0);
+  assert.deepEqual(await page.evaluate(() => window.personalImFixture.currentChatCalls), [
+    { operation: 'list', instance_id: active.instance_id, generation: active.generation },
+    { operation: 'list', instance_id: active.instance_id, generation: active.generation },
+  ]);
+  await measure(page, 'conversation-current-weixin-selection');
+  await conversation.screenshot({ path: resolve(evidence, 'conversation-current-weixin-selection.png') });
+  check('conversation-refresh-follows-phone-selection-with-exact-route-and-isolated-history');
 }
 
 async function listErrorScenario(page, url) {
@@ -750,7 +789,12 @@ async function settingsProviderScenario(browser, origin) {
 }
 
 async function workspaceGrantScenario(page, url) {
-  const instance = { ...active, managed_session_id: null };
+  const instance = { ...active, managed_session_id: null, respond_permission: { enabled: false, revision: 1 } };
+  await page.addInitScript(() => {
+    Object.defineProperty(navigator, 'clipboard', {
+      value: { writeText: async text => { window.fixtureClipboardText = text; } },
+    });
+  });
   await page.goto(url + '?section=services&tab=personal-im');
   await waitAction(page, 0, { operation: 'list' });
   await reply(page, 0, { instances: [instance] });
@@ -766,7 +810,7 @@ async function workspaceGrantScenario(page, url) {
   const expiresAt = Math.floor(Date.now() / 1000) + 3600;
   const preview = { workspace_label: choice.label, canonical_root: 'C:/Users/fixture/Documents/资料',
     access: 'read_only', expires_at: expiresAt };
-  const grant = { grant_id: 'fixture-grant', revision: 1, workspace_label: choice.label,
+  const grant = { grant_id: 'workspace-grant-' + 'a'.repeat(32), revision: 1, workspace_label: choice.label,
     access: 'read_only', expires_at: expiresAt };
   const showPreview = async (request, previewId) => {
     await button(region, '预览授权').click();
@@ -803,6 +847,30 @@ async function workspaceGrantScenario(page, url) {
   await visible(revoke);
   check('workspace-grant-stale-preview-requires-renewal-and-confirmation-reloads-list');
 
+  const indexCommand = region.getByRole('textbox', { name: choice.label + '的微信索引命令', exact: true });
+  const checkCommand = region.getByRole('textbox', { name: choice.label + '的微信目录检查命令', exact: true });
+  assert.equal(await indexCommand.inputValue(), '/index ' + grant.grant_id);
+  assert.equal(await checkCommand.count(), 0);
+  await button(panel, '允许微信回答待办提问').click();
+  const prompt = page.getByRole('dialog', { name: '允许微信回答待办提问？', exact: true });
+  await button(prompt, '确认允许').click();
+  await waitAction(page, 1, { operation: 'set_control', ...target, control: 'respond', expected_revision: 1, enabled: true });
+  await reply(page, 1, { ...target, permission: { enabled: true, revision: 2 } });
+  await visible(checkCommand);
+  assert.equal(await checkCommand.inputValue(), '/check ' + grant.grant_id);
+  const copyCheck = region.getByRole('button', { name: choice.label + '的复制目录检查命令', exact: true });
+  await copyCheck.click();
+  await visible(region.getByText('已复制目录检查命令。', { exact: true }));
+  assert.equal(await page.evaluate(() => window.fixtureClipboardText), '/check ' + grant.grant_id);
+  await page.screenshot({ path: resolve(evidence, 'workspace-check-command.png') });
+  await measure(page, 'workspace-check-command');
+  await button(panel, '撤销微信回答权限').click();
+  await waitAction(page, 2, { operation: 'set_control', ...target, control: 'respond', expected_revision: 2, enabled: false });
+  await reply(page, 2, { ...target, permission: { enabled: false, revision: 3 } });
+  await checkCommand.waitFor({ state: 'detached' });
+  assert.equal(await indexCommand.inputValue(), '/index ' + grant.grant_id);
+  check('workspace-check-copy-requires-enabled-answer-permission-and-preserves-index');
+
   await revoke.click();
   await button(region, '取消').click();
   await revoke.click();
@@ -816,6 +884,43 @@ async function workspaceGrantScenario(page, url) {
   await button(panel, '断开微信').click();
   assert.equal(await entry.count(), 0);
   check('workspace-grant-revokes-exact-revision-and-disconnect-closes-controls');
+}
+
+async function controlPermissionScenario(page, url) {
+  const target = { instance_id: active.instance_id, generation: active.generation };
+  await page.goto(url + '?section=services&tab=personal-im');
+  await waitAction(page, 0, { operation: 'list' });
+  await reply(page, 0, { instances: [{
+    ...active, managed_session_id: null,
+    respond_permission: { enabled: false, revision: 0 },
+    interrupt_permission: { enabled: false, revision: 0 },
+  }] });
+  const panel = panelFor(page);
+  const allow = button(panel, '允许微信回答待办提问');
+  const revoke = button(panel, '撤销微信回答权限');
+  const stop = button(panel, '允许微信停止对话轮次');
+  const dialog = page.getByRole('dialog', { name: '允许微信回答待办提问？', exact: true });
+  await allow.click();
+  await button(dialog, '取消').click();
+  assert.deepEqual(await operations(page), ['list']);
+  await allow.click();
+  await button(dialog, '确认允许').click();
+  await waitAction(page, 1, {
+    operation: 'set_control', ...target, control: 'respond', expected_revision: 0, enabled: true,
+  });
+  await reply(page, 1, { ...target, permission: { enabled: true, revision: 1 } });
+  await visible(revoke);
+  await visible(stop);
+  await page.screenshot({ path: resolve(evidence, 'independent-wechat-permissions.png') });
+  await measure(page, 'independent-wechat-permissions');
+  await revoke.click();
+  await waitAction(page, 2, {
+    operation: 'set_control', ...target, control: 'respond', expected_revision: 1, enabled: false,
+  });
+  await reply(page, 2, { ...target, permission: { enabled: false, revision: 2 } });
+  await visible(allow);
+  await visible(stop);
+  check('respond-grant-confirmation-cancel-cas-revocation-and-independent-stop');
 }
 
 const sha256 = file => createHash('sha256').update(readFileSync(resolve(root, file))).digest('hex');
@@ -860,6 +965,7 @@ try {
     'disconnect-recovery': () => runPageScenario(disconnectRecoveryScenario),
     'reconnect-required': () => runPageScenario(reconnectRequiredScenario),
     'workspace-grant': () => runPageScenario(workspaceGrantScenario),
+    'control-permission': () => runPageScenario(controlPermissionScenario),
     'active-provider-health': () => activeProviderHealthScenario(browser, origin, origin + fixtureRoute),
     'execution-provider-empty': () => executionProviderEmptyScenario(browser, origin, origin + fixtureRoute + '?section=services&tab=personal-im'),
     'provider-availability': () => providerAvailabilityMatrixScenario(browser, origin, origin + fixtureRoute + '?section=services&tab=personal-im'),

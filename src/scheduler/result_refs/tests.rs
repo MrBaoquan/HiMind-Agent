@@ -30,18 +30,25 @@ impl Fixture {
     }
 
     fn insert(&self, status: &str, result: Value) {
+        self.insert_record(status, result, None);
+    }
+
+    fn insert_with_permission(&self, status: &str, result: Value, permission: &str) {
+        self.insert_record(status, result, Some(permission));
+    }
+
+    fn insert_record(&self, status: &str, result: Value, permission: Option<&str>) {
         let connection = Connection::open(&self.path).unwrap();
+        let mut target = json!({"workspace_id":"workspace","workspace_root":"Z:/private",
+            "input":{"project_id":"project","objective":"do not disclose"}});
+        if let Some(permission) = permission {
+            target["input"]["execution_mode"] = json!("native_tools");
+            target["input"]["permission_mode"] = json!(permission);
+        }
         connection
             .execute(
                 "INSERT INTO scheduled_mission VALUES (?1,'schedule','mission',?2,?3,?4)",
-                params![
-                    "occurrence",
-                    status,
-                    json!({"workspace_id":"workspace","workspace_root":"Z:/private",
-                    "input":{"project_id":"project","objective":"do not disclose"}})
-                    .to_string(),
-                    result.to_string()
-                ],
+                params!["occurrence", status, target.to_string(), result.to_string()],
             )
             .unwrap();
     }
@@ -78,7 +85,7 @@ impl Drop for Fixture {
     }
 }
 
-fn result() -> Value {
+pub(in crate::scheduler) fn result() -> Value {
     let plan = "a".repeat(64);
     let sha = "b".repeat(64);
     let diff = json!({
@@ -108,6 +115,56 @@ fn result() -> Value {
             "evidence_refs":["Z:/private/not-a-public-link"]
         }
     })
+}
+
+pub(in crate::scheduler) fn read_only_result() -> Value {
+    json!({"scheduled_result":{
+        "schema_version":READ_ONLY_RESULT_SCHEMA,"mission_status":"completed",
+        "occurrence_id":"occurrence","mission_id":"mission","project_id":"project",
+        "workspace_id":"workspace","plan_sha256":"a".repeat(64),
+        "checks":[{"task_id":"inspect","implementation_run_id":"inspect-run",
+            "verified_by_task_id":"inspect","verification_run_id":"verify-run",
+            "verification_passed":true,"evidence_refs":["Z:/private/check.log"]}]
+    }})
+}
+
+#[test]
+fn read_only_result_refs_require_exact_scope_and_distinct_review_evidence() {
+    let fixture = Fixture::new();
+    let valid = read_only_result();
+    fixture.insert_with_permission("completed", valid.clone(), "read_only");
+    let before = fixture.files();
+    let read = fixture.resolve("project", "mission", "occurrence");
+    assert_eq!(read["result_state"], "available");
+    assert_eq!(read["references"]["kind"], "read_only_check");
+    assert_eq!(
+        read["references"]["checks"][0]["verification_run_id"],
+        "verify-run"
+    );
+    assert!(read["references"]["checkpoint"].is_null());
+    assert_eq!(read["references"]["artifacts"], json!([]));
+    assert!(!read.to_string().contains("Z:/private"));
+    assert_eq!(fixture.files(), before);
+
+    let mut wrong_workspace = valid.clone();
+    wrong_workspace["scheduled_result"]["workspace_id"] = json!("another-workspace");
+    let mut same_run = valid.clone();
+    same_run["scheduled_result"]["checks"][0]["verification_run_id"] = json!("inspect-run");
+    let mut fake_artifacts = valid.clone();
+    fake_artifacts["scheduled_result"]["artifacts"] = json!([]);
+    for (publication, permission) in [
+        (wrong_workspace, "read_only"),
+        (same_run, "read_only"),
+        (fake_artifacts, "read_only"),
+        (valid, "workspace_write"),
+        (result(), "read_only"),
+    ] {
+        let rejected = Fixture::new();
+        rejected.insert_with_permission("completed", publication, permission);
+        let read = rejected.resolve("project", "mission", "occurrence");
+        assert_eq!(read["result_state"], "unavailable");
+        assert_eq!(read["reason_code"], "invalid_result_identity");
+    }
 }
 
 #[test]

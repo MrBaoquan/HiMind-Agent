@@ -22,6 +22,16 @@
 
 ## 证据边界
 
+Octop 的 `slash/runner.py` 在聊天处理前匹配已知命令，`slash/catalog.py` 和 `slash/handlers/composite.py` 从当前会话生成 `/status`。HiMind 沿用这种交互，实现只读 `/context`，复用原生 IM 的端点授权和持久回复。`/status <任务引用>` 继续查询 Mission。会话选择参考 `slash/handlers/session.py` 的短 ID 列表、显式切换和确认。 [Octop 固定源码](https://github.com/TencentCloud/Octop/tree/30f4aecd2e14e7eeee639b8c6c33c9f404463df8/src/octop/infra/gateway/slash)
+
+Octop 的 `src/octop/infra/cron/delivery.py` 按已选会话及所属用户确定投递，octop-gateway 的 `src/octop_gateway/manager.py` 按通道 ID 和 `ChannelSubject` 调用推送。`tests/test_manager.py` 检查文本、富内容和不存在的通道。微信开发结果移植其固定通道与收件主体的思路。HiMind 由 Mission 发布已验收结果，并用原请求、授权修订、端点修订、连接代与发布事件 ID 构造持久化出站身份。借鉴实现的来源均为本页固定的 MIT 提交。 [Octop 投递实现](https://github.com/TencentCloud/Octop/blob/30f4aecd2e14e7eeee639b8c6c33c9f404463df8/src/octop/infra/cron/delivery.py) · [octop-gateway 投递实现](https://github.com/TencentCloud/octop-gateway/blob/f7b419dc61e62b1387ed8196e94d572097662f75/src/octop_gateway/manager.py)
+
+发送限流采用 octop-gateway 的 5 次／60 秒滑动窗口和每个微信消息分片占用一个额度的规则。HiMind 在现有出站事务按微信账号保存额度，回复、文件、待答和任务结果共用。额度耗尽时保留原消息及尝试计数，worker 继续收件。文件上传等在途尝试持续占用额度，结算或崩溃恢复后再计 60 秒。HTTP 429 缺少明确的未提交回执时保留送达未知和原尝试。 [限流实现](https://github.com/TencentCloud/octop-gateway/blob/f7b419dc61e62b1387ed8196e94d572097662f75/src/octop_gateway/constraints.py#L128) · [微信默认策略](https://github.com/TencentCloud/octop-gateway/blob/f7b419dc61e62b1387ed8196e94d572097662f75/src/octop_gateway/channels/weixin/channel.py#L226) · [限流测试](https://github.com/TencentCloud/octop-gateway/blob/f7b419dc61e62b1387ed8196e94d572097662f75/tests/test_constraints.py#L193)
+
+发送回执解析采用上游可省略状态码的响应合同。HiMind 在无状态码且无错误内容时，以响应顶层的正整数微信消息编号确认该次提交。回环覆盖数字编号、无损十进制字符串编号、错误、缺少编号及旧 unknown 的恢复。本人手机实收单独核验。 [上游发送响应](https://github.com/TencentCloud/octop-gateway/blob/f7b419dc61e62b1387ed8196e94d572097662f75/src/octop_gateway/channels/weixin/types.py#L87)
+
+定时计划选定个人微信后，HiMind 将通用通知编号与正式结果哈希一起写入原触发记录。微信沿冻结的连接代次和订阅接收该通知。桌面可用通知编号对应正式结果，原微信出站身份用于追踪投递。 [Octop 定时投递](https://github.com/TencentCloud/Octop/blob/30f4aecd2e14e7eeee639b8c6c33c9f404463df8/src/octop/infra/cron/delivery.py)
+
 上游源文件、固定 blob SHA-256、Windows 检出字节哈希和逐文件行号保存在工作区长任务 `evidence/r001-start/octop/`。上游复用评审基于源码和本地协议夹具。
 
 HiMind 的 Rust 适配器已在私人电脑用本人账号完成扫码、两轮微信对话以及从微信到桌面再回到微信的同会话接续。对应 A01、A03 的人工确认和脱敏账本在长任务 `evidence/r001-start/r038-followup/production-pilot.md`。三次微信回复的手机实收均已确认，旧构建的账本仍记录送达未知。主动发送窗口、上下文有效期、稳定 `client_id` 的平台去重保证和媒体限制仍需按[验收合同](native-im-acceptance-scenarios-20261121.md)分别验证。

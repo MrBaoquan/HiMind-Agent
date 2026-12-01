@@ -1,4 +1,4 @@
-//! Frozen scheduled completion evidence. Recovery publishes this exact snapshot;
+//! Frozen isolated completion evidence. Recovery publishes this exact snapshot;
 //! it never infers a successful delivery from a terminal status and live files.
 
 use super::{MissionStatus, MissionView, TaskStatus};
@@ -11,6 +11,9 @@ use std::error::Error;
 use std::path::{Path, PathBuf};
 
 const SCHEMA: &str = "scheduled_mission_completion.v1";
+pub(crate) const READ_ONLY_RESULT_SCHEMA: &str = "scheduled_mission_read_only_result.v1";
+pub(crate) const READ_ONLY_CHECK: &str = super::schedule_authorization::DIFF_CHECK;
+const READ_ONLY_PREPARATION_SCHEMA: &str = "scheduled_mission_read_only_completion.v1";
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -54,6 +57,7 @@ pub(crate) struct NativeCandidateOrigin {
 impl NativeCandidateOrigin {
     pub(crate) fn checkpoint_origin(&self) -> IsolatedCheckpointOrigin<'_> {
         IsolatedCheckpointOrigin {
+            client: "scheduler",
             candidate: &self.receipt,
             storage: &self.storage,
             mission_id: &self.mission_id,
@@ -127,6 +131,7 @@ pub(crate) fn freeze_prepared_diff(
     freeze_diff(
         mission,
         IsolatedCheckpointOrigin {
+            client: checkpoint_client(mission),
             candidate: &proof.candidate,
             storage: &storage,
             mission_id: &proof.mission_id,
@@ -162,7 +167,7 @@ fn freeze_diff(
     if checkpoint.project_id != origin.project_id
         || checkpoint.target_id != origin.target_id
         || checkpoint.commit_sha != origin.candidate.baseline_head
-        || checkpoint.created_by.client != "scheduler"
+        || checkpoint.created_by.client != checkpoint_client(mission)
         || checkpoint.created_by.session_id != origin.mission_id
         || Path::new(&checkpoint.workspace_root).canonicalize()?
             != Path::new(&mission.workspace.root).canonicalize()?
@@ -250,7 +255,7 @@ pub(crate) fn validate_checkpoint_diff(
     };
     let diff: DiffArtifact = serde_json::from_value(value.clone())?;
     let valid_source = mission.handoff.as_ref().is_some_and(|handoff| {
-        (handoff.source_client == "scheduler" || uses_native_candidate(mission))
+        (super::draft_workspace::requires_preparation(mission) || uses_native_candidate(mission))
             && handoff.source_reference == diff.occurrence_id
     });
     if !valid_source
@@ -304,6 +309,140 @@ pub(crate) fn is_scheduled(mission: &MissionView) -> bool {
     })
 }
 
+pub(crate) fn requires_publication(mission: &MissionView) -> bool {
+    is_scheduled(mission) || super::draft_workspace::is_personal_candidate(mission)
+}
+
+pub(crate) fn is_read_only_scheduled(mission: &MissionView) -> bool {
+    is_scheduled(mission)
+        && mission.workspace.execution_mode == "native_tools"
+        && mission.workspace.permission_mode == "read_only"
+}
+
+pub(crate) fn prepare_read_only(
+    mission: &MissionView,
+    proof: Option<&super::draft_workspace::PreparedWorkspace>,
+    verify_initial: bool,
+) -> Result<Value, Box<dyn Error>> {
+    let confirmation = mission
+        .confirmation
+        .as_ref()
+        .ok_or("missing Mission confirmation")?;
+    let handoff = mission.handoff.as_ref().ok_or("missing Mission handoff")?;
+    if !is_read_only_scheduled(mission)
+        || mission.status != MissionStatus::Completed
+        || !mission.workspace.write_scope.is_empty()
+        || confirmation.plan_sha256 != mission.plan_sha256
+        || !confirmation.approved_paths.is_empty()
+        || !confirmation.approved_absolute_write_paths.is_empty()
+        || !confirmation.approved_absolute_read_paths.is_empty()
+    {
+        return Err(
+            "scheduled read-only result does not match the confirmed Mission and workspace".into(),
+        );
+    }
+    let (project_id, workspace_id, receipt_sha256) = if let Some(proof) = proof {
+        let target = &proof.target;
+        if !super::is_human_scheduled(mission)
+            || proof.mission_id != mission.mission_id
+            || target.mission_id != mission.mission_id
+            || target.occurrence_id != handoff.source_reference
+            || target.schedule_id.is_empty()
+            || target.project_id.is_empty()
+            || target.workspace_id.is_empty()
+            || target.workspace.execution_mode != "native_tools"
+            || target.workspace.permission_mode != "read_only"
+            || !target.workspace.write_scope.is_empty()
+            || target.personal_executor.is_some()
+        {
+            return Err("scheduled read-only result has a different prepared workspace".into());
+        }
+        if verify_initial {
+            super::draft_workspace::validate_initial_prepared_workspace(proof)?;
+        }
+        (
+            target.project_id.clone(),
+            target.workspace_id.clone(),
+            super::draft_workspace::prepared_workspace_sha256(proof)?,
+        )
+    } else {
+        let origin = native_candidate_origin(mission)?
+            .ok_or("scheduled read-only result requires its frozen workspace evidence")?;
+        if verify_initial {
+            candidate::validate_initial_snapshot(&origin.receipt)?;
+        }
+        (origin.project_id, origin.target_id, origin.receipt_sha256)
+    };
+    super::require_sha256(&mission.plan_sha256)?;
+    let mut checks = Vec::new();
+    for task in &mission.tasks {
+        if !task.spec.write_paths.is_empty()
+            || !task.spec.repair_of.is_empty()
+            || task.spec.required_checks != [READ_ONLY_CHECK]
+        {
+            return Err("scheduled read-only result contains unexpected work".into());
+        }
+        if task.status == TaskStatus::Canceled {
+            continue;
+        }
+        if task.status != TaskStatus::Completed
+            || task.verification_passed != Some(true)
+            || task.attempt_run_id.is_empty()
+            || task.verification_run_id.is_empty()
+            || task.attempt_run_id == task.verification_run_id
+            || task.evidence_refs.is_empty()
+        {
+            return Err(
+                "scheduled read-only result requires independent verification evidence".into(),
+            );
+        }
+        checks.push(json!({
+            "task_id": task.spec.id,
+            "implementation_run_id": task.attempt_run_id,
+            "verified_by_task_id": task.spec.id,
+            "verification_run_id": task.verification_run_id,
+            "verification_passed": true,
+            "evidence_refs": task.evidence_refs,
+        }));
+    }
+    if checks.is_empty() || checks.len() > 128 {
+        return Err("scheduled read-only result has an invalid number of checks".into());
+    }
+    Ok(json!({
+        "schema_version": READ_ONLY_PREPARATION_SCHEMA,
+        "workspace_receipt_sha256": receipt_sha256,
+        "result": {
+            "schema_version": READ_ONLY_RESULT_SCHEMA,
+            "occurrence_id": handoff.source_reference,
+            "mission_id": mission.mission_id,
+            "mission_status": "completed",
+            "plan_sha256": mission.plan_sha256,
+            "project_id": project_id,
+            "workspace_id": workspace_id,
+            "checks": checks,
+        },
+    }))
+}
+
+pub(crate) fn validate_read_only_preparation(
+    mission: &MissionView,
+    proof: Option<&super::draft_workspace::PreparedWorkspace>,
+    prepared: &Value,
+) -> Result<(), Box<dyn Error>> {
+    if prepare_read_only(mission, proof, false)? != *prepared {
+        return Err("scheduled read-only preparation conflicts with the verified Mission".into());
+    }
+    Ok(())
+}
+
+pub(crate) fn checkpoint_client(mission: &MissionView) -> &'static str {
+    if super::draft_workspace::is_personal_candidate(mission) {
+        crate::store::local_runs::personal_mission_request_store::NATIVE_SOURCE_CLIENT
+    } else {
+        "scheduler"
+    }
+}
+
 /// Command labels in the checkpoint identify the independently verified tasks.
 /// Actual outcomes remain linked by each task's immutable evidence references.
 pub(crate) fn check_commands(mission: &MissionView, completing_task: &str) -> Vec<String> {
@@ -342,8 +481,8 @@ pub(crate) fn prepare(
     let handoff = mission
         .handoff
         .as_ref()
-        .filter(|_| is_scheduled(mission))
-        .ok_or("scheduled completion requires a scheduler handoff")?;
+        .filter(|_| requires_publication(mission))
+        .ok_or("isolated completion requires a matching handoff")?;
     if mission.status != MissionStatus::Completed
         || !mission
             .tasks
@@ -354,7 +493,7 @@ pub(crate) fn prepare(
             .iter()
             .any(|task| !matches!(task.status, TaskStatus::Completed | TaskStatus::Canceled))
         || checkpoint.project_id.trim().is_empty()
-        || checkpoint.created_by.client != "scheduler"
+        || checkpoint.created_by.client != checkpoint_client(mission)
         || checkpoint.created_by.session_id != mission.mission_id
         || checkpoint.created_by.lease_id.trim().is_empty()
         || Path::new(&checkpoint.workspace_root).canonicalize()?

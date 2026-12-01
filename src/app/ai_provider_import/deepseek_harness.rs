@@ -96,6 +96,14 @@ fn read_source() -> Result<Option<RegisteredSource>, Box<dyn Error>> {
     read_source_at(&config_path())
 }
 
+pub(crate) fn require_registered_source() -> Result<(), &'static str> {
+    match read_source() {
+        Ok(Some(_)) => Ok(()),
+        Ok(None) => Err("DEEPSEEK_CHAT_ONLY_MODEL_SOURCE_REQUIRED"),
+        Err(_) => Err("DEEPSEEK_HARNESS_SOURCE_UNAVAILABLE"),
+    }
+}
+
 fn read_source_at(path: &Path) -> Result<Option<RegisteredSource>, Box<dyn Error>> {
     let _registry = crate::store::ai_registry::lock()?;
     recover_source_owner(path)?;
@@ -1011,6 +1019,10 @@ mod tests {
     #[cfg(windows)]
     fn legacy_source_reads_and_adapter_mutations_use_registered_owner_and_bookkeeping() {
         let fixture = RegistrationFixture::new();
+        assert_eq!(
+            require_registered_source(),
+            Err("DEEPSEEK_CHAT_ONLY_MODEL_SOURCE_REQUIRED")
+        );
         fs::create_dir_all(config_path().parent().unwrap()).unwrap();
         fs::write(
             config_path(),
@@ -1020,6 +1032,7 @@ mod tests {
             .unwrap(),
         )
         .unwrap();
+        assert_eq!(require_registered_source(), Ok(()));
         assert_eq!(launch_source().unwrap().unwrap().default_model, "old-model");
         assert!(!owner_path(&config_path()).exists());
         let _override =
@@ -1042,6 +1055,10 @@ mod tests {
             .cancel(&fixture.options, None)
             .unwrap();
         assert!(launch_source().unwrap().is_none());
+        assert_eq!(
+            require_registered_source(),
+            Err("DEEPSEEK_CHAT_ONLY_MODEL_SOURCE_REQUIRED")
+        );
         assert!(!load_import_bindings(&fixture.options)
             .unwrap()
             .clients

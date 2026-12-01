@@ -487,6 +487,28 @@ impl MissionStore {
         workflow: MissionWorkflowPin,
         workflows: &crate::workflow::WorkflowStore,
     ) -> Result<MissionView, Box<dyn Error>> {
+        self.create_host_personal_handoff(intent, workflow, workflows, false)
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn create_host_personal_check_handoff(
+        &self,
+        intent: &super::entry::MissionIntentInput,
+        workflow: MissionWorkflowPin,
+        workflows: &crate::workflow::WorkflowStore,
+    ) -> Result<MissionView, Box<dyn Error>> {
+        self.create_host_personal_handoff(intent, workflow, workflows, true)
+    }
+
+    #[cfg(windows)]
+    fn create_host_personal_handoff(
+        &self,
+        intent: &super::entry::MissionIntentInput,
+        workflow: MissionWorkflowPin,
+        workflows: &crate::workflow::WorkflowStore,
+        check: bool,
+    ) -> Result<MissionView, Box<dyn Error>> {
+        use crate::store::local_runs::{personal_index_workflow, personal_workspace_check};
         super::entry::validate(intent)?;
         let input = MissionHandoffInput {
             idempotency_key: intent.idempotency_key.clone(),
@@ -500,11 +522,17 @@ impl MissionStore {
             acceptance_criteria: intent.acceptance_criteria.clone(),
             workflow,
             plan_mode: MissionPlanMode::Imported,
-            imported_plan: Some(crate::store::local_runs::personal_index_workflow::fixed_plan()),
+            imported_plan: Some(if check {
+                personal_workspace_check::fixed_plan()
+            } else {
+                personal_index_workflow::fixed_plan()
+            }),
         };
-        crate::store::local_runs::personal_index_workflow::validate_fixed_handoff(
-            &input, workflows,
-        )?;
+        if check {
+            personal_workspace_check::validate_fixed_handoff(&input, workflows)?;
+        } else {
+            personal_index_workflow::validate_fixed_handoff(&input, workflows)?;
+        }
         self.persist_handoff(&input, super::entry::fingerprint(intent)?, true)
     }
 
@@ -949,7 +977,7 @@ impl MissionStore {
             return Err("不支持的执行权限模式".into());
         }
         let (mission, proposal) = self.get_with_optional_plan(mission_id)?;
-        if is_human_scheduled(&mission) {
+        if super::draft_workspace::requires_preparation(&mission) {
             return Err("scheduled Mission permission is fixed to its isolated workspace".into());
         }
         if !matches!(
@@ -1086,6 +1114,9 @@ impl MissionStore {
         let mut connection = self.connection()?;
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let mission = load_mission(&transaction, mission_id)?.ok_or("mission not found")?;
+        if super::draft_workspace::is_personal_candidate(&mission) && mode != "default" {
+            return Err("微信开发请求的执行权限来自工作区授权，恢复时不能改变权限".into());
+        }
         if mission.status != MissionStatus::Waiting
             || mission.plan_sha256 != plan_sha256
             || !runtime_blocked_on(&transaction, &mission)?
@@ -1712,7 +1743,17 @@ impl MissionStore {
         if fixed_host {
             #[cfg(windows)]
             if let Some(workflows) = desktop_workflows {
-                crate::store::local_runs::personal_index_workflow::validate_confirmation(
+                use crate::store::local_runs::{personal_index_workflow, personal_workspace_check};
+                let validate = if mission
+                    .workflow
+                    .as_ref()
+                    .is_some_and(|pin| pin.workflow_id == personal_workspace_check::WORKFLOW_ID)
+                {
+                    personal_workspace_check::validate_confirmation
+                } else {
+                    personal_index_workflow::validate_confirmation
+                };
+                validate(
                     workflows,
                     &mission,
                     &proposal,
@@ -1751,6 +1792,15 @@ impl MissionStore {
             );
         }
         let selected = selected_task_ids.iter().cloned().collect::<BTreeSet<_>>();
+        if super::completion::is_read_only_scheduled(&mission)
+            && (!approved_paths.is_empty()
+                || !approved_absolute_read_paths.is_empty()
+                || !approved_absolute_write_paths.is_empty())
+        {
+            return Err(
+                "scheduled read-only confirmation only permits frozen relative reads".into(),
+            );
+        }
         if mission.workspace.permission_mode == "full_access"
             && proposal.tasks.iter().any(|task| {
                 selected.contains(&task.id)
@@ -1793,8 +1843,8 @@ impl MissionStore {
         };
         let mut connection = self.connection()?;
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let human_scheduled = is_human_scheduled(&mission);
-        let prepared_workspace_sha256 = if human_scheduled {
+        let prepared_workspace_sha256 = if super::draft_workspace::requires_preparation(&mission) {
+            super::draft_workspace::require_live_personal_candidate(&mission)?;
             let current = load_mission(&transaction, mission_id)?.ok_or("mission not found")?;
             if current != mission
                 || plan_hash_with_prepared_workspace_on(&transaction, &current, &proposal)?
@@ -4338,7 +4388,9 @@ impl MissionStore {
         };
         if mission.status != MissionStatus::Completed
             || !mission.handoff.as_ref().is_some_and(|handoff| {
-                handoff.source_client == "scheduler"
+                (handoff.source_client == "scheduler"
+                    || (handoff.source_client == "scheduler-candidate"
+                        && super::completion::is_read_only_scheduled(&mission)))
                     && handoff.source_reference == occurrence_id
                     && handoff.idempotency_key == occurrence_id
             })
@@ -5433,6 +5485,98 @@ impl MissionStore {
             .transpose()
     }
 
+    pub(crate) fn pending_personal_candidate_publications(
+        &self,
+        limit: usize,
+    ) -> Result<Vec<String>, Box<dyn Error>> {
+        let connection = self.connection()?;
+        let mut statement = connection.prepare(
+            "SELECT r.mission_id FROM mission_runs r
+             WHERE r.status='completed'
+               AND json_extract(r.handoff_json,'$.source_client')=?1
+               AND EXISTS (SELECT 1 FROM mission_events e WHERE e.mission_id=r.mission_id
+                 AND e.event_type='scheduled_completion_prepared')
+               AND NOT EXISTS (SELECT 1 FROM mission_events e WHERE e.mission_id=r.mission_id
+                 AND e.event_type='personal_candidate_result_published')
+             ORDER BY r.updated_at, r.mission_id LIMIT ?2",
+        )?;
+        let rows = statement.query_map(
+            params![
+                crate::store::local_runs::personal_mission_request_store::NATIVE_SOURCE_CLIENT,
+                limit
+            ],
+            |row| row.get(0),
+        )?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    pub(crate) fn personal_candidate_publication(
+        &self,
+        mission_id: &str,
+    ) -> Result<Option<(String, serde_json::Value)>, Box<dyn Error>> {
+        let connection = self.connection()?;
+        let published: Option<(String, String)> = connection
+            .query_row(
+                "SELECT e.event_id,e.payload_json FROM mission_events e
+             JOIN mission_runs r ON r.mission_id=e.mission_id
+             WHERE e.mission_id=?1 AND e.event_type='personal_candidate_result_published'
+               AND r.status='completed'",
+                [mission_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?;
+        published
+            .map(|(id, value)| Ok((id, serde_json::from_str(&value)?)))
+            .transpose()
+    }
+
+    pub(crate) fn record_personal_candidate_publication(
+        &self,
+        mission: &MissionView,
+        result: &serde_json::Value,
+    ) -> Result<(), Box<dyn Error>> {
+        let mut connection = self.connection()?;
+        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let current = load_mission(&transaction, &mission.mission_id)?.ok_or("mission missing")?;
+        if !super::draft_workspace::is_personal_candidate(&current)
+            || current.status != MissionStatus::Completed
+            || current.plan_sha256 != mission.plan_sha256
+            || result["mission_id"] != mission.mission_id
+            || result["plan_sha256"] != mission.plan_sha256
+            || current
+                .handoff
+                .as_ref()
+                .is_none_or(|handoff| result["occurrence_id"] != handoff.source_reference)
+        {
+            return Err("published result does not match the completed Mission".into());
+        }
+        let prior: Option<String> = transaction
+            .query_row(
+                "SELECT payload_json FROM mission_events WHERE mission_id=?1
+             AND event_type='personal_candidate_result_published'",
+                [&mission.mission_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if let Some(prior) = prior {
+            if serde_json::from_str::<serde_json::Value>(&prior)? != *result {
+                return Err("recorded Mission publication conflicts with this result".into());
+            }
+        } else {
+            append_event_tx(
+                &transaction,
+                &mission.mission_id,
+                "personal_candidate_result_published",
+                "",
+                "候选工作区结果已发布",
+                result.clone(),
+                &now_stamp(),
+            )?;
+        }
+        transaction.commit()?;
+        Ok(())
+    }
+
     pub(crate) fn record_verification_result_with_checkpoint(
         &self,
         mission_id: &str,
@@ -5563,6 +5707,15 @@ impl MissionStore {
             {
                 return Err("stale or failed host verification evidence".into());
             }
+            if super::completion::is_read_only_scheduled(&mission)
+                && !evidence["checks"].as_array().is_some_and(|checks| {
+                    checks.len() == 1
+                        && checks[0]["command"] == super::completion::READ_ONLY_CHECK
+                        && checks[0]["exit_code"] == 0
+                })
+            {
+                return Err("scheduled read-only result requires its passing host check".into());
+            }
         }
         transaction.execute(
             "UPDATE mission_tasks SET status = ?3, verification_passed = ?4,
@@ -5654,27 +5807,42 @@ impl MissionStore {
         if passed && remaining == 0 {
             let mut completed = load_mission(&transaction, mission_id)?.ok_or("mission missing")?;
             completed.status = MissionStatus::Completed;
-            if super::completion::is_scheduled(&completed) {
-                let mut checkpoint = checkpoint
-                    .ok_or("scheduled completion requires a prepared checkpoint")?
-                    .clone();
-                crate::workspace_lease::validate_active(
-                    &checkpoint.created_by.lease_id,
-                    std::path::Path::new(&completed.workspace.root),
-                    "write",
-                )?;
-                if let Some(proof) = confirmed_draft_workspace_on(&transaction, &completed)? {
-                    super::completion::freeze_prepared_diff(&completed, &proof, &mut checkpoint)?;
+            if super::completion::requires_publication(&completed) {
+                let prepared = if super::completion::is_read_only_scheduled(&completed) {
+                    if checkpoint.is_some() {
+                        return Err("scheduled read-only result cannot publish a checkpoint".into());
+                    }
+                    let proof = confirmed_draft_workspace_on(&transaction, &completed)?;
+                    super::completion::prepare_read_only(&completed, proof.as_ref(), true)?
                 } else {
-                    super::completion::freeze_native_candidate_diff(&completed, &mut checkpoint)?;
-                }
-                let prepared = super::completion::prepare(&completed, &checkpoint)?;
+                    let mut checkpoint = checkpoint
+                        .ok_or("scheduled completion requires a prepared checkpoint")?
+                        .clone();
+                    crate::workspace_lease::validate_active(
+                        &checkpoint.created_by.lease_id,
+                        std::path::Path::new(&completed.workspace.root),
+                        "write",
+                    )?;
+                    if let Some(proof) = confirmed_draft_workspace_on(&transaction, &completed)? {
+                        super::completion::freeze_prepared_diff(
+                            &completed,
+                            &proof,
+                            &mut checkpoint,
+                        )?;
+                    } else {
+                        super::completion::freeze_native_candidate_diff(
+                            &completed,
+                            &mut checkpoint,
+                        )?;
+                    }
+                    super::completion::prepare(&completed, &checkpoint)?
+                };
                 append_event_tx(
                     &transaction,
                     mission_id,
                     "scheduled_completion_prepared",
                     "",
-                    "定时协作完成证据已冻结，等待幂等发布",
+                    "独立工作区的验收证据已冻结，等待发布",
                     prepared,
                     &now,
                 )?;
@@ -6431,8 +6599,9 @@ fn validate_native_scheduled_executor(
     if workspace.execution_mode != "native_tools"
         || !matches!(
             workspace.permission_mode.as_str(),
-            "workspace_write" | "full_access"
+            "read_only" | "workspace_write" | "full_access"
         )
+        || (workspace.permission_mode == "read_only" && !workspace.write_scope.is_empty())
     {
         return Err(
             "native scheduled execution requires an explicit native workspace permission".into(),
@@ -6444,13 +6613,13 @@ fn validate_native_scheduled_executor(
     provider.permissions(
         &workspace.execution_mode,
         &workspace.permission_mode,
-        if review {
+        if review || workspace.permission_mode == "read_only" {
             ""
         } else {
             &workspace.permission_mode
         },
         review,
-        review,
+        review || workspace.permission_mode == "read_only",
     )?;
     if !provider.scheduled_admitted() {
         return Err("native scheduled executor is not yet admitted".into());
@@ -6468,13 +6637,14 @@ fn validate_native_scheduled_plan(
     super::contract::validate_approved_paths("workspace.read_scope", &workspace.read_scope)?;
     super::contract::validate_approved_paths("workspace.write_scope", &workspace.write_scope)?;
     validate_task_paths(&proposal.tasks, &workspace.root)?;
+    let read_only = workspace.permission_mode == "read_only";
     if workspace.execution_mode != "native_tools"
         || !matches!(
             workspace.permission_mode.as_str(),
-            "workspace_write" | "full_access"
+            "read_only" | "workspace_write" | "full_access"
         )
         || workspace.read_scope.is_empty()
-        || workspace.write_scope.is_empty()
+        || workspace.write_scope.is_empty() != read_only
         || workspace
             .read_scope
             .iter()
@@ -6485,13 +6655,22 @@ fn validate_native_scheduled_plan(
             .as_ref()
             .is_some_and(|p| p.max_active_tasks != 1)
     {
-        return Err("native scheduled development requires an explicit native permission, workspace scopes and one active writer".into());
+        return Err(
+            "native scheduled execution requires explicit native permission and matching workspace scopes"
+                .into(),
+        );
     }
     for task in &proposal.tasks {
-        let mut has_functional_check = false;
-        for check in &task.required_checks {
-            has_functional_check |= super::checks::is_functional_required_check(check)?;
-        }
+        let has_required_checks = if read_only {
+            task.required_checks == [super::completion::READ_ONLY_CHECK]
+                && task.repair_of.is_empty()
+        } else {
+            let mut functional = false;
+            for check in &task.required_checks {
+                functional |= super::checks::is_functional_required_check(check)?;
+            }
+            functional
+        };
         if task
             .read_paths
             .iter()
@@ -6516,7 +6695,7 @@ fn validate_native_scheduled_plan(
                 .iter()
                 .chain(&task.write_paths)
                 .any(|p| is_absolute_path(p))
-            || !has_functional_check
+            || !has_required_checks
             || task.acceptance_criteria.is_empty()
         {
             return Err("native scheduled tasks require a supported pinned executor, workspace/module scopes and functional checks".into());
@@ -6540,12 +6719,21 @@ fn plan_hash_with_prepared_workspace_on(
         &mission.acceptance_criteria,
         proposal,
     )?;
-    if !is_human_scheduled(mission) {
+    if !super::draft_workspace::requires_preparation(mission) {
         return Ok(plan_sha256);
     }
     let proof = prepared_workspace_on(connection, &mission.mission_id)?
         .ok_or("prepare the scheduled Mission's independent workspace before proposing a plan")?;
     super::draft_workspace::validate_prepared_workspace(mission, &proof)?;
+    if let Some(executor) = proof.target.personal_executor.as_deref() {
+        if proposal
+            .tasks
+            .iter()
+            .any(|task| task.execution.executor != executor)
+        {
+            return Err("开发计划的执行器必须与微信请求的会话绑定相同".into());
+        }
+    }
     if mission.workspace.execution_mode == "native_tools" {
         validate_native_scheduled_plan(&mission.workspace, proposal)?;
         let reviewer = human_scheduled_reviewer(mission)?;
@@ -6607,7 +6795,7 @@ fn confirmed_draft_workspace_on(
     connection: &Connection,
     mission: &MissionView,
 ) -> Result<Option<super::draft_workspace::PreparedWorkspace>, Box<dyn Error>> {
-    if !is_human_scheduled(mission) {
+    if !super::draft_workspace::requires_preparation(mission) {
         return Ok(None);
     }
     let confirmation = mission
@@ -6622,10 +6810,13 @@ fn confirmed_draft_workspace_on(
             !matches!(
                 mission.workspace.permission_mode.as_str(),
                 "workspace_write" | "full_access"
-            )
+            ) && !super::completion::is_read_only_scheduled(mission)
         } else {
             mission.workspace.permission_mode != "workspace_write"
         }
+        || (super::completion::is_read_only_scheduled(mission)
+            && (!mission.workspace.write_scope.is_empty()
+                || !confirmation.approved_paths.is_empty()))
         || !confirmation.approved_absolute_read_paths.is_empty()
         || !confirmation.approved_absolute_write_paths.is_empty()
     {
@@ -7319,7 +7510,7 @@ fn maybe_complete_mission_tx(
     if complete && !has_pending_mission_instruction(tx, mission_id)? {
         let now = now_stamp();
         let mut completed = load_mission(tx, mission_id)?.ok_or("mission missing")?;
-        if super::completion::is_scheduled(&completed) {
+        if super::completion::requires_publication(&completed) {
             // An instruction may defer the final state after verification has
             // frozen the delivery. Reuse only that exact evidence; never derive
             // a new snapshot from files when the instruction is acknowledged.
@@ -7335,7 +7526,16 @@ fn maybe_complete_mission_tx(
                 &raw.ok_or("scheduled completion requires frozen verification evidence")?,
             )?;
             completed.status = MissionStatus::Completed;
-            super::completion::validate_preparation(&completed, &prepared)?;
+            if super::completion::is_read_only_scheduled(&completed) {
+                let proof = confirmed_draft_workspace_on(tx, &completed)?;
+                super::completion::validate_read_only_preparation(
+                    &completed,
+                    proof.as_ref(),
+                    &prepared,
+                )?;
+            } else {
+                super::completion::validate_preparation(&completed, &prepared)?;
+            }
         }
         if tx.execute("UPDATE mission_runs SET status='completed',updated_at=?2 WHERE mission_id=?1 AND status IN ('active','waiting')",
             params![mission_id,now])?==1 {

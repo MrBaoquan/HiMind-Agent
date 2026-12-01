@@ -80,17 +80,18 @@ fn schema_eight_upgrades_through_formal_entry_without_rewriting_v1_interactions(
         .collect::<Result<_, _>>()
         .unwrap();
     assert_eq!(versions, vec![8, SCHEMA_VERSION]);
-    assert_eq!(SCHEMA_VERSION, 18);
+    assert_eq!(SCHEMA_VERSION, 19);
     let count: i64 = connection.query_row(
         "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name IN
          ('channel_instances','channel_inbox','channel_cursors','channel_receiver_leases','channel_deliveries',
           'channel_principal_bindings','channel_endpoint_bindings','channel_admissions',
           'channel_skipped_events','channel_inbox_reply_contexts','channel_personal_workspace_grants',
           'channel_inbox_purpose','channel_personal_mission_requests','channel_personal_mission_query_receipts',
-          'channel_personal_turn_refs','channel_personal_turn_stop_attempts','channel_personal_turn_replies')",
+          'channel_personal_turn_refs','channel_personal_turn_stop_attempts','channel_personal_turn_replies',
+          'channel_weixin_send_slots')",
         [], |row| row.get(0),
     ).unwrap();
-    assert_eq!(count, 17);
+    assert_eq!(count, 18);
     drop(connection);
     drop(ledger);
     let reopened = LocalRunLedger::new(path);

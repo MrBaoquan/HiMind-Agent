@@ -47,6 +47,11 @@ try {
   const permission = page.getByRole('combobox', { name: '执行权限', exact: true });
   assert.equal(await permission.inputValue(), 'workspace_write');
   assert.equal(await permission.locator('option[value="legacy"]').count(), 0);
+  const resultNotification = page.getByRole('combobox', { name: '验收结果通知', exact: true });
+  await resultNotification.locator('option[value="fixture-weixin-device:2"]').waitFor({ state: 'attached' });
+  assert.equal(await resultNotification.inputValue(), '');
+  assert.equal(await resultNotification.locator('option[value="fixture-disabled-device:1"]').count(), 0);
+  await resultNotification.selectOption('fixture-weixin-device:2');
   const permissionGeometry = [];
   for (const width of [1440, 1024, 768, 360, 320]) {
     await page.setViewportSize({ width, height: 1000 });
@@ -72,6 +77,11 @@ try {
   assert.equal(saved.input.project_id, 'project');
   assert.equal(saved.target_id, 'workspace');
   assert.deepEqual(saved.input.acceptance_criteria, ['真实构建时动画持续变化', '失败时可重试']);
+  assert.equal(saved.input.result_notification, 'personal_weixin');
+  assert.equal(saved.input.result_notification_route.instance_id, 'fixture-weixin-device');
+  assert.equal(saved.input.result_notification_route.generation, 2);
+  assert.match(saved.input.result_notification_route.revision, /^[a-f0-9-]{36}$/);
+  checks.push('Weixin results require explicit selection of an active verified connection');
   checks.push('registered scope and human confirmation saved; validation focus; empty history');
   await page.getByRole('button', { name: '立即创建任务', exact: true }).click();
   await page.getByText('连接中断，请重试', { exact: true }).waitFor();
@@ -216,7 +226,7 @@ try {
   await upgrade.click();
   await permission.and(page.locator(':focus')).waitFor();
   assert.equal(await permission.inputValue(), '');
-  assert.deepEqual(await permission.locator('option').evaluateAll(options => options.map(option => option.value)), ['', 'workspace_write', 'full_access']);
+  assert.deepEqual(await permission.locator('option').evaluateAll(options => options.map(option => option.value)), ['', 'read_only', 'workspace_write', 'full_access']);
   await page.getByRole('textbox', { name: '任务需求', exact: true }).fill('旧任务的需求更新');
   await save.click();
   await permission.and(page.locator(':focus')).waitFor();
@@ -268,6 +278,15 @@ try {
   assert.equal(changed.permission_mode, 'workspace_write');
   assert.equal(Object.hasOwn(changed, 'authorization'), false);
   checks.push('quick enable and disable and form pause preserve exact approved input; user permission edit invalidates prior authorization');
+  await edit.click();
+  await permission.selectOption('read_only');
+  await save.click();
+  await edit.waitFor();
+  assert.equal((await latestSave()).input.permission_mode, 'read_only');
+  await edit.click();
+  assert.equal(await permission.inputValue(), 'read_only');
+  await page.screenshot({ path: resolve(evidence, 'read-only-schedule.png'), fullPage: true });
+  checks.push('read-only native permission is saved and restored in the schedule editor');
   await page.goto(`${url}?auth-template&legacy-contract`);
   await panel.getByText('旧合同 · 需重新审批', { exact: true }).waitFor();
   assert.equal(await panel.getByRole('button', { name: '启用此预授权', exact: true }).count(), 0);

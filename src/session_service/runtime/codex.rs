@@ -8,10 +8,9 @@ use super::{
 };
 use crate::channels::contracts::require_identifier;
 use crate::runtime::codex_policy;
+use crate::store::local_runs::channel_records::ChannelReceiverLease;
 use crate::store::local_runs::{
-    channel_session_profiles::{
-        PersonalChatExecutionProfile, PersonalChatExecutionProviderPin, PersonalChatExecutionScope,
-    },
+    channel_session_profiles::{PersonalChatExecutionProfile, PersonalChatExecutionProviderPin},
     LocalRunLedger,
 };
 use serde::{Deserialize, Serialize};
@@ -48,6 +47,18 @@ pub(crate) struct Request {
     pub image_data: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub execution_access: Option<String>,
+}
+
+const CHANNEL_INTERRUPT: &str = "personal_interrupt_from_channel";
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct ChannelInterrupt {
+    operation: String,
+    session_id: String,
+    expected_turn_id: String,
+    lease: ChannelReceiverLease,
+    event_id: String,
 }
 
 #[derive(Clone)]
@@ -151,6 +162,32 @@ impl PersonalChatRuntime {
                 execution_access: None,
             },
         )
+    }
+
+    pub(crate) fn interrupt_from_channel(
+        &self,
+        session_id: &str,
+        expected_turn_id: &str,
+        lease: &ChannelReceiverLease,
+        event_id: &str,
+    ) -> Result<Value, String> {
+        let profile = self.profile(session_id)?;
+        let workspace = crate::workspace_registry::normalize_path(
+            profile
+                .runtime_cwd
+                .to_str()
+                .ok_or("PERSONAL_CHAT_SCRATCH_ROOT_INVALID")?,
+        )?;
+        let client = controller::existing(PERSONAL_CONTROLLER_PROVIDER, &workspace)
+            .ok_or("PERSONAL_CHAT_SESSION_UNAVAILABLE")?;
+        let request = ChannelInterrupt {
+            operation: CHANNEL_INTERRUPT.into(),
+            session_id: session_id.into(),
+            expected_turn_id: expected_turn_id.into(),
+            lease: lease.clone(),
+            event_id: event_id.into(),
+        };
+        client.call(serde_json::to_value(request).map_err(|_| "CODEX_COMMAND_INVALID")?)
     }
 
     pub(crate) fn interrupt(
@@ -330,7 +367,6 @@ fn validate_personal_profile(
         || profile.binding.project_id.is_some()
         || profile.binding.history_session_id.is_some()
         || profile.create_binding.channel_route.is_none()
-        || profile.create_binding.scope != PersonalChatExecutionScope::ChatOnlyNoWorkspace
         || canonical_cwd != canonical_profile_cwd
         || !crate::workspace_registry::paths_equal(
             workspace,
@@ -341,8 +377,7 @@ fn validate_personal_profile(
     {
         return Err("PERSONAL_CHAT_PROFILE_INVALID".into());
     }
-    let mut profile = profile;
-    profile.runtime_cwd = canonical_cwd;
+    // Keep the ledger's path spelling in the profile used by the dispatch guard.
     Ok(profile)
 }
 
@@ -896,8 +931,29 @@ fn handler_with_runtime(
         None
     });
     Arc::new(move |input| {
-        let request: Request =
-            serde_json::from_value(input).map_err(|_| "CODEX_COMMAND_INVALID")?;
+        let (request, channel_interrupt) =
+            if input.get("operation").and_then(Value::as_str) == Some(CHANNEL_INTERRUPT) {
+                if personal.is_none() {
+                    return Err("PERSONAL_CHAT_SCOPE_DENIED".into());
+                }
+                let command: ChannelInterrupt =
+                    serde_json::from_value(input).map_err(|_| "CODEX_COMMAND_INVALID")?;
+                let request = Request {
+                    operation: "interrupt".into(),
+                    session_id: Some(command.session_id.clone()),
+                    content: None,
+                    request_id: None,
+                    expected_turn_id: Some(command.expected_turn_id.clone()),
+                    image_data: None,
+                    execution_access: None,
+                };
+                (request, Some(command))
+            } else {
+                (
+                    serde_json::from_value(input).map_err(|_| "CODEX_COMMAND_INVALID")?,
+                    None,
+                )
+            };
         if personal.is_some()
             && !matches!(
                 request.operation.as_str(),
@@ -976,7 +1032,7 @@ fn handler_with_runtime(
         if reference.runtime_provider != PROVIDER {
             return Err("SESSION_RUNTIME_PROVIDER_UNSUPPORTED".into());
         }
-        if let Some(owner) = personal.as_ref() {
+        let personal_profile = if let Some(owner) = personal.as_ref() {
             if request.image_data.is_some() || request.execution_access.is_some() {
                 return Err("PERSONAL_CHAT_EXECUTION_ACCESS_DENIED".into());
             }
@@ -984,6 +1040,7 @@ fn handler_with_runtime(
             if profile.binding != reference {
                 return Err("PERSONAL_CHAT_SESSION_UNAVAILABLE".into());
             }
+            Some(profile)
         } else {
             let scope = crate::workspace_registry::normalize_path(
                 reference
@@ -994,7 +1051,8 @@ fn handler_with_runtime(
             if !crate::workspace_registry::paths_equal(&scope, &workspace) {
                 return Err("SESSION_WORKSPACE_MISMATCH".into());
             }
-        }
+            None
+        };
         if request.operation == "preview" {
             return Ok(json!(preview::snapshot(session_id)));
         }
@@ -1288,7 +1346,13 @@ fn handler_with_runtime(
                 if request.operation == "snapshot" {
                     codex_events::snapshot(&thread)
                 } else {
-                    Ok(json!({"projected_events":events.len(),"complete_at_snapshot":true}))
+                    let live = thread["status"]["type"] == "active"
+                        || thread["turns"].as_array().is_some_and(|turns| {
+                            turns.iter().any(|turn| turn["status"] == "inProgress")
+                        });
+                    Ok(
+                        json!({"projected_events":events.len(),"complete_at_snapshot":true,"live":live}),
+                    )
                 }
             }
             "interrupt" => {
@@ -1297,7 +1361,36 @@ fn handler_with_runtime(
                     .as_deref()
                     .filter(|s| !s.is_empty() && s.len() <= 512)
                     .ok_or("SESSION_TURN_REQUIRED")?;
-                let result = rpc.call("turn/interrupt", json!({"threadId":native,"turnId":turn}));
+                let call = rpc.submit_guarded(
+                    "turn/interrupt",
+                    json!({"threadId":native,"turnId":turn}),
+                    || {
+                        let Some(command) = channel_interrupt.as_ref() else {
+                            return Ok(None);
+                        };
+                        let profile = personal_profile
+                            .as_ref()
+                            .ok_or("PERSONAL_CHAT_SCOPE_DENIED")?;
+                        ledger
+                            .guard_personal_turn_stop_dispatch(
+                                &command.lease,
+                                &command.event_id,
+                                profile,
+                                turn,
+                                || {
+                                    std::time::SystemTime::now()
+                                        .duration_since(std::time::UNIX_EPOCH)
+                                        .map_or(-1, |elapsed| elapsed.as_secs() as i64)
+                                },
+                            )
+                            .map(Some)
+                            .map_err(|_| {
+                                crate::store::local_runs::personal_turn_control::CONTROL_UNAVAILABLE
+                                    .into()
+                            })
+                    },
+                )?;
+                let result = call.wait(Duration::from_secs(30));
                 // Block steering this turn while its cancellation is settling,
                 // including transport failures after possible delivery.
                 let should_remember = match &result {
@@ -1591,6 +1684,7 @@ mod tests {
     use super::*;
     use crate::store::local_runs::channel_session_profiles::{
         PersonalChatChannelRoutePin, PersonalChatCreateBinding, PersonalChatCreateIntent,
+        PersonalChatExecutionScope,
     };
 
     const PERSONAL_SESSION: &str = "managed:20000000-0000-4000-8000-000000000009";
@@ -2338,7 +2432,14 @@ readline.on('line', line => {
                     instance_id: "weixin-fixture".into(),
                     generation: 3,
                 }),
-                scope: PersonalChatExecutionScope::ChatOnlyNoWorkspace,
+                scope: PersonalChatExecutionScope::Workspace {
+                    grant: crate::store::local_runs::channel_workspace_grants::WorkspaceGrantRef {
+                        grant_id: format!("workspace-grant-{}", "a".repeat(32)),
+                        revision: 1,
+                    },
+                    canonical_root: root.join("workspace-target").to_string_lossy().into_owned(),
+                    access: crate::store::local_runs::channel_workspace_grants::WorkspaceOperationClass::CandidateOnly,
+                },
             },
         };
         ledger
@@ -2432,11 +2533,7 @@ readline.on('line', line => {
 
         let validated_profile =
             validate_personal_profile(&ledger, &owner, PERSONAL_SESSION, &workspace).unwrap();
-        assert_eq!(validated_profile.binding, profile.binding);
-        assert_eq!(
-            validated_profile.runtime_cwd,
-            std::fs::canonicalize(&profile.runtime_cwd).unwrap()
-        );
+        assert_eq!(validated_profile, profile);
         let wrong_owner = PersonalOwner {
             local_principal_id: "foreign-principal".into(),
             ..owner.clone()
@@ -2472,6 +2569,11 @@ readline.on('line', line => {
             "content":"first","request_id":"provider-request-first"}))
         .unwrap();
         let first_turn = first["result"]["value"]["turn_id"].as_str().unwrap();
+        assert_eq!(
+            execute(json!({"operation":"reconcile","session_id":PERSONAL_SESSION})).unwrap()
+                ["live"],
+            true
+        );
         assert!(
             execute(json!({"operation":"send","session_id":PERSONAL_SESSION,
             "content":"widen scope","request_id":"provider-request-forged",
@@ -2483,6 +2585,11 @@ readline.on('line', line => {
             "expected_turn_id":first_turn}),
         )
         .unwrap();
+        assert_eq!(
+            execute(json!({"operation":"reconcile","session_id":PERSONAL_SESSION})).unwrap()
+                ["live"],
+            false
+        );
         let second = execute(json!({"operation":"send","session_id":PERSONAL_SESSION,
             "content":"second","request_id":"provider-request-second"}))
         .unwrap();

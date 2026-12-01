@@ -215,6 +215,22 @@ impl ReplyProjection {
             {
                 return Ok(Some(PersonalChatReply::TerminalWithoutReply));
             }
+            // Old Claude adapters saved only the outcome. With an exact
+            // accepted dispatch this is terminal, but provides no authority to
+            // publish its text. Closing the inbox item lets later work proceed.
+            "turn.completed" | "turn.failed" | "turn.canceled"
+                if self.dispatched
+                    && runtime_provider == super::runtime::claude::PROVIDER
+                    && payload.as_object().is_some_and(|fields| fields.len() == 1)
+                    && matches!(
+                        (event.event_type.as_str(), payload["outcome"].as_str()),
+                        ("turn.completed", Some("succeeded"))
+                            | ("turn.failed", Some("failed" | "authentication_required"))
+                            | ("turn.canceled", Some("canceled"))
+                    ) =>
+            {
+                return Ok(Some(PersonalChatReply::TerminalWithoutReply));
+            }
             "turn.started" | "message.user" | "message.assistant" | "turn.completed"
             | "turn.failed" | "turn.canceled" => return Err(EVIDENCE_INVALID),
             _ => {}
@@ -228,7 +244,10 @@ impl ReplyProjection {
         }
         let separator_units = if self.text.is_empty() { 0 } else { 2 };
         let utf16_units = self.utf16_units + separator_units + text.encode_utf16().count();
-        if utf16_units > MAX_REPLY_UTF16 || text.contains('\0') {
+        // Some model routes return DSML tool requests inside plain text blocks.
+        // Protect the channel even when the runtime recorded no tool event.
+        if utf16_units > MAX_REPLY_UTF16 || text.contains('\0') || text.contains("<｜｜DSML｜｜")
+        {
             // A deliberately suppressed reply is never returned as a prefix.
             self.suppress_text = true;
             self.text.clear();
@@ -385,13 +404,20 @@ mod tests {
 
         fn start(&mut self) {
             self.append_turn(true, "turn.started", json!({}));
+            let evidence = if self.profile.binding.runtime_provider
+                == super::super::runtime::claude::PROVIDER
+            {
+                "exclusive_native_response"
+            } else {
+                "local_dispatch"
+            };
             self.append_turn(
                 true,
                 "message.user",
                 json!({
                     "content":"fixture question",
                     "request_id":self.provider_request,
-                    "delivery_evidence":"local_dispatch"
+                    "delivery_evidence":evidence
                 }),
             );
         }
@@ -462,6 +488,19 @@ mod tests {
         assert!(matches!(
             fixture.read(),
             Ok(PersonalChatReply::Completed(text)) if text == "Codex reply"
+        ));
+    }
+
+    #[test]
+    fn legacy_claude_terminal_closes_the_accepted_item_without_releasing_text() {
+        let mut fixture = Fixture::for_provider(super::super::runtime::claude::PROVIDER);
+        fixture.start();
+        fixture.accept();
+        fixture.append_turn(true, "message.assistant", json!({"content":"old reply"}));
+        fixture.append_turn(true, "turn.completed", json!({"outcome":"succeeded"}));
+        assert!(matches!(
+            fixture.read(),
+            Ok(PersonalChatReply::TerminalWithoutReply)
         ));
     }
 
@@ -569,6 +608,33 @@ mod tests {
             json!({"content":"界".repeat(MAX_REPLY_UTF16)}),
         );
         fixture.append_turn(true, "message.assistant", json!({"content":"🙂"}));
+        fixture.success();
+        assert!(matches!(
+            fixture.read(),
+            Ok(PersonalChatReply::TerminalWithoutReply)
+        ));
+    }
+
+    #[test]
+    fn suppresses_unexecuted_claude_tool_markup_from_channel_reply() {
+        let mut fixture = Fixture::for_provider(super::super::runtime::claude::PROVIDER);
+        fixture.start();
+        fixture.accept();
+        fixture.append_turn(
+            true,
+            "message.assistant",
+            json!({"content":"partial reply"}),
+        );
+        fixture.append_turn(
+            true,
+            "message.assistant",
+            json!({"content":"<｜｜DSML｜｜ calls>\n<｜｜DSML｜｜ invoke name=\"Write\">"}),
+        );
+        fixture.append_turn(
+            true,
+            "message.assistant",
+            json!({"content":"another reply"}),
+        );
         fixture.success();
         assert!(matches!(
             fixture.read(),
