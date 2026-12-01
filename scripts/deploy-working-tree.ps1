@@ -381,7 +381,19 @@ try {
     foreach ($name in $targets.Keys) {
         $target = $targets[$name]
         [void][IO.Directory]::CreateDirectory((Split-Path -Parent $target))
-        Copy-Item -LiteralPath $artifacts[$name].path -Destination $target -Force
+        try {
+            Copy-Item -LiteralPath $artifacts[$name].path -Destination $target -Force -ErrorAction Stop
+        } catch {
+            # An external MCP client (DeepSeek Harness, Codex, ...) can respawn
+            # the console companion right after Stop-InstalledAgentProcesses.
+            # Windows keeps the running image open but allows renaming it, so
+            # park the in-use copy and put the new one at the original path.
+            if ($_.Exception.Message -notmatch 'being used by another process|cannot access the file') { throw }
+            if (Test-Path -LiteralPath $target -PathType Leaf) {
+                Move-Item -LiteralPath $target -Destination "$target.replaced-$stamp" -Force
+            }
+            Copy-Item -LiteralPath $artifacts[$name].path -Destination $target -Force
+        }
         Assert-Check ("installed-" + $name) ((Get-BuildFileHash $target) -eq $artifacts[$name].sha256) @{ path = $target; sha256 = (Get-BuildFileHash $target) }
     }
     Set-Content -LiteralPath $versionFile -Value $version -Encoding ASCII -NoNewline
