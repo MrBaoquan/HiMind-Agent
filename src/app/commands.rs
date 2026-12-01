@@ -6850,6 +6850,7 @@ pub(crate) async fn invoke_plugin_view_capability(
     input: serde_json::Value,
 ) -> Result<serde_json::Value, String> {
     let label = window.label().to_string();
+    let url = window.url().map_err(|error| error.to_string())?;
     let gateway = state.capability_gateway.clone();
     tauri::async_runtime::spawn_blocking(move || {
         let (plugin, view) = crate::capability::plugin::scan_plugins()
@@ -6867,6 +6868,18 @@ pub(crate) async fn invoke_plugin_view_capability(
                     .map(|view| (plugin, view))
             })
             .ok_or_else(|| "plugin view identity is unavailable".to_string())?;
+        let context = InvocationContext::new(
+            crate::capability::types::InvocationSource::Tauri,
+            format!("plugin-view:{}", plugin.id),
+        );
+        if capability_id == super::plugin_conversation::ENTRY {
+            if !super::plugin_view_shell::matches_view(&label, &url, &plugin.id, &view.id) {
+                return Err("plugin window identity does not match its document".into());
+            }
+            return super::plugin_conversation::invoke(
+                &gateway, &context, &plugin, &view.id, input,
+            );
+        }
         let owns_capability = plugin
             .capabilities
             .iter()
@@ -6880,14 +6893,7 @@ pub(crate) async fn invoke_plugin_view_capability(
             ));
         }
         gateway
-            .invoke(
-                &InvocationContext::new(
-                    crate::capability::types::InvocationSource::Tauri,
-                    format!("plugin-view:{}", plugin.id),
-                ),
-                &capability_id,
-                input,
-            )
+            .invoke(&context, &capability_id, input)
             .map_err(|error| error.to_string())
     })
     .await

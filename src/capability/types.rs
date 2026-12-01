@@ -222,6 +222,7 @@ pub(crate) struct InvocationContext {
     pub business_context: Value,
     pub session_id_hash: String,
     pub request_id: String,
+    pub plugin_conversation: bool,
     pub record_agent_core_run: bool,
     /// Registered capabilities already traversed in this invocation chain.
     /// The plugin capability broker uses it to reject cycles and excessive nesting.
@@ -277,6 +278,7 @@ impl InvocationContext {
             business_context: Value::Object(serde_json::Map::new()),
             session_id_hash: String::new(),
             request_id: next_request_id(),
+            plugin_conversation: false,
             record_agent_core_run: true,
             capability_chain: Vec::new(),
             channel_origin: None,

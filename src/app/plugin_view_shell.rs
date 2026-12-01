@@ -29,11 +29,17 @@ pub(crate) fn initialization_script(
         "description": plugin.description,
         "icon": icon,
         "brand": brand,
+        "conversation": plugin.permissions.iter().any(|permission| permission == super::plugin_conversation::PERMISSION),
     });
     format!(
-        "(() => {{ const metadata = {metadata}; const stylesheet = {}; {} }})();",
+        "(() => {{ const metadata = {metadata}; const stylesheet = {}; {} }})();\n{}",
         serde_json::to_string(include_str!("../../integrations/plugin-view/shell.css")).unwrap(),
-        include_str!("../../integrations/plugin-view/shell.js")
+        include_str!("../../integrations/plugin-view/shell.js"),
+        if metadata["conversation"] == true {
+            include_str!("../../integrations/plugin-view/conversation.js")
+        } else {
+            ""
+        }
     )
 }
 
@@ -47,7 +53,7 @@ pub(crate) enum PluginWindowAction {
     Close,
 }
 
-fn matches_view(label: &str, url: &url::Url, plugin_id: &str, view_id: &str) -> bool {
+pub(super) fn matches_view(label: &str, url: &url::Url, plugin_id: &str, view_id: &str) -> bool {
     crate::capability::plugin::is_plugin_ui_origin(url)
         && label == super::ui::plugin_view_window_label(plugin_id, view_id)
         && url

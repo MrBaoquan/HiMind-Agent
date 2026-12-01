@@ -4707,6 +4707,16 @@ impl CapabilityGateway {
         mut input: Value,
         mut execution: Option<&mut CapabilityExecutionContext<'_>>,
     ) -> Result<Value, Box<dyn Error>> {
+        if capability_id
+            .trim()
+            .starts_with("workspace.session.managed.")
+            && input["request_id"]
+                .as_str()
+                .is_some_and(|id| id.starts_with(crate::app::plugin_conversation::REQUEST_PREFIX))
+            && !context.plugin_conversation
+        {
+            return Err("SESSION_REQUEST_NAMESPACE_RESERVED".into());
+        }
         // Channel-origin calls are host-created, single-purpose chat dispatches.
         // Do this before registry/policy lookup so they cannot reach plugin,
         // workflow, arbitrary capabilities or another managed session.

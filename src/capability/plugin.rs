@@ -1529,18 +1529,24 @@ pub(crate) fn embedded_plugin_sdk_resource(
         .path_segments()
         .ok_or("missing plugin UI path")?
         .collect::<Vec<_>>();
-    if segments.len() != 5 || segments[2] != "_himind" || segments[3] != "ai-v1" {
+    if segments.len() != 5
+        || segments[2] != "_himind"
+        || !matches!(segments[3], "ai-v1" | "conversation-v1")
+    {
         return Ok(None);
     }
     if plugin_view_entry(segments[0], segments[1])?.is_none() {
         return Err("plugin UI view is unavailable".into());
     }
-    match segments[4] {
-        "client.mjs" => Ok(Some(include_bytes!(
+    match (segments[3], segments[4]) {
+        ("ai-v1", "client.mjs") => Ok(Some(include_bytes!(
             "../../integrations/plugin-ai/client.mjs"
         ))),
-        "service-selector.mjs" => Ok(Some(include_bytes!(
+        ("ai-v1", "service-selector.mjs") => Ok(Some(include_bytes!(
             "../../integrations/plugin-ai/service-selector.mjs"
+        ))),
+        ("conversation-v1", "panel.mjs") => Ok(Some(include_bytes!(
+            "../../integrations/plugin-conversation/panel.mjs"
         ))),
         _ => Err("unknown plugin SDK resource".into()),
     }
@@ -4498,6 +4504,14 @@ mod view_external_capability_tests {
         assert!(std::str::from_utf8(bytes)
             .unwrap()
             .contains("createAiClient"));
+        let panel = url.join("../conversation-v1/panel.mjs").unwrap();
+        let bytes = embedded_plugin_sdk_resource(&panel)
+            .unwrap()
+            .expect("embedded conversation panel");
+        assert!(std::str::from_utf8(bytes)
+            .unwrap()
+            .contains("export function mountConversationPanel"));
+        assert!(embedded_plugin_sdk_resource(&panel.join("client.mjs").unwrap()).is_err());
         assert!(embedded_plugin_sdk_resource(
             &url::Url::parse(
                 "https://example.com/com.test.ai-assets/main/_himind/ai-v1/client.mjs"
@@ -4514,6 +4528,7 @@ mod view_external_capability_tests {
         .is_err());
         fs::write(plugin.join("disabled"), "disabled").unwrap();
         assert!(embedded_plugin_sdk_resource(&url).is_err());
+        assert!(embedded_plugin_sdk_resource(&panel).is_err());
         match previous {
             Some(value) => std::env::set_var("HIMIND_AGENT_HOME", value),
             None => std::env::remove_var("HIMIND_AGENT_HOME"),
