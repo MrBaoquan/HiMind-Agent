@@ -1,6 +1,7 @@
 import { useEffect, useId, useRef, useState } from 'react';
 import { QRCodeSVG } from 'qrcode.react';
 import { BusyIndicator } from './BusyIndicator';
+import { useConfirm } from './ConfirmDialog';
 import { ChannelSettingsFields, type ProviderSettingsView } from './ChannelSettingsFields';
 import { Pill } from './Common';
 import { PersonalImChat } from './PersonalImChat';
@@ -8,6 +9,7 @@ import { PersonalImWorkspaceGrants } from './PersonalImWorkspaceGrants';
 import {
   personalImApi,
   personalImErrorText,
+  type PersonalImControl,
   type PersonalImExecutionProvider,
   type PersonalImInstance,
   type PersonalImStatus,
@@ -47,6 +49,9 @@ const messages: Record<PersonalImStatus['state'], string> = {
 };
 
 export function PersonalImPanel() {
+  const confirm = useConfirm();
+  const [savingControl, setSavingControl] = useState(false);
+  const pendingControl = useRef(false);
   const id = useId();
   const [providers, setProviders] = useState<ProviderSettingsView[]>([]);
   const [executionProviders, setExecutionProviders] = useState<PersonalImExecutionProvider[]>([]);
@@ -76,7 +81,7 @@ export function PersonalImPanel() {
   const disconnectTrigger = useRef<HTMLButtonElement | null>(null);
 
   async function loadInstances() {
-    if (disconnectTarget || pendingDisconnect.current) return;
+    if (disconnectTarget || pendingDisconnect.current || pendingControl.current) return;
     const request = ++listRead.current;
     setLoading(true);
     setError('');
@@ -339,7 +344,48 @@ export function PersonalImPanel() {
   const canShowQr = attempt?.kind === 'qr' && canRenderQr(attempt.display);
   const canContinuePoll = attempt?.kind === 'sender' || canShowQr;
   const pairingBusy = beginning || Boolean(attempt) || activatingId !== null;
-  const busy = pairingBusy || disconnectTarget !== null || disconnecting;
+  const busy = pairingBusy || disconnectTarget !== null || disconnecting || savingControl;
+
+  async function setControl(instance: PersonalImInstance, control: PersonalImControl) {
+    const key = control === 'respond' ? 'respond_permission' : 'interrupt_permission';
+    const current = instance[key];
+    if (!current || busy || loading || !listAvailable || pendingControl.current) return;
+    const enabled = !current.enabled;
+    const label = control === 'respond' ? '回答待办提问' : '停止对话轮次';
+    const listVersion = listRead.current;
+    pendingControl.current = true;
+    setSavingControl(true);
+    try {
+      if (enabled && !await confirm({
+        title: `允许微信${label}？`,
+        description: '权限仅授予此账号中已验证的本人发送者，可随时撤销。',
+        confirmText: '确认允许',
+        danger: false,
+      })) return;
+      if (!mounted.current || listVersion !== listRead.current) return;
+      const result = await personalImApi.setControl(
+        instance.instance_id, instance.generation, control, current.revision, enabled,
+      );
+      if (!mounted.current) return;
+      if (result.instance_id !== instance.instance_id || result.generation !== instance.generation
+        || result.permission.enabled !== enabled || result.permission.revision !== current.revision + 1) {
+        throw new Error('权限状态已变更');
+      }
+      setInstances(previous => previous.map(row =>
+        row.instance_id === instance.instance_id && row.generation === instance.generation
+          ? { ...row, [key]: result.permission }
+          : row,
+      ));
+    } catch (failure) {
+      if (mounted.current) {
+        setListAvailable(false);
+        setError(personalImErrorText(failure, '暂时无法更新微信权限，请刷新列表后重试。'));
+      }
+    } finally {
+      pendingControl.current = false;
+      if (mounted.current) setSavingControl(false);
+    }
+  }
   const availableExecutionProviders = executionProviders.filter(provider => provider.available);
   const executionProviderLabel = (providerId: string) => executionProviders.find(provider =>
     provider.provider_id === providerId,
@@ -481,10 +527,25 @@ export function PersonalImPanel() {
                 </div>
               ) : null}
               {instance.active && instance.sender_verified && !instance.reconnect_required && listAvailable && !loading && !confirming ? (
-                <PersonalImWorkspaceGrants instance={instance} />
+                <>
+                  <div role="group" aria-label="个人微信交互权限" className="actions-row">
+                    {instance.respond_permission ? (
+                      <button type="button" className="btn" disabled={busy} onClick={() => void setControl(instance, 'respond')}>
+                        {instance.respond_permission.enabled ? '撤销微信回答权限' : '允许微信回答待办提问'}
+                      </button>
+                    ) : null}
+                    {instance.interrupt_permission ? (
+                      <button type="button" className="btn" disabled={busy} onClick={() => void setControl(instance, 'interrupt')}>
+                        {instance.interrupt_permission.enabled ? '撤销微信停止权限' : '允许微信停止对话轮次'}
+                      </button>
+                    ) : null}
+                  </div>
+                  <PersonalImWorkspaceGrants instance={instance} canRespond={instance.respond_permission?.enabled === true} />
+                </>
               ) : null}
               {(instance.active || instance.reconnect_required) && instance.managed_session_id ? (
-                <PersonalImChat sessionId={instance.managed_session_id} />
+                <PersonalImChat instanceId={instance.instance_id} generation={instance.generation}
+                  offlineSessionId={instance.active ? undefined : instance.managed_session_id} />
               ) : null}
             </div>
           );

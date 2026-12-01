@@ -20,8 +20,8 @@ use super::providers::weixin::{
     WeixinToken, WEIXIN_TEXT_LIMIT,
 };
 use crate::store::local_runs::channel_records::{
-    ChannelDeliveryIntent, ChannelDeliveryOutcome, ChannelDeliveryRecord, ChannelDeliveryState,
-    ChannelReceiverLease,
+    weixin_question_notice, weixin_result_notice, ChannelDeliveryIntent, ChannelDeliveryOutcome,
+    ChannelDeliveryRecord, ChannelDeliveryState, ChannelReceiverLease, WeixinPreflightDenial,
 };
 use crate::store::local_runs::personal_index_files_reply::{
     PersonalIndexReplyBody, FILES_UNAVAILABLE,
@@ -110,13 +110,148 @@ impl<'a> WeixinDelivery<'a> {
         if record.state != ChannelDeliveryState::Pending {
             return Err(WeixinDeliveryError::DeliveryNotPending);
         }
-        let admission = self.revalidate_admission(admission_request_id, now)?;
+        let admission =
+            self.revalidate_reply_admission(&record.intent, admission_request_id, now)?;
         validate_direct_reply(&instance, &admission, &record.intent)?;
         Ok(WeixinDirectReplyGrant {
             admission,
             intent: record.intent,
             expected_attempt: record.attempts,
         })
+    }
+
+    pub(super) fn send_weixin_question_notice(
+        &self,
+        lease: &ChannelReceiverLease,
+        pending: &ChannelDeliveryRecord,
+        owner: &LocalChannelIdentity,
+        now: impl FnMut() -> i64,
+    ) -> Result<ChannelDeliveryRecord, WeixinDeliveryError> {
+        self.send_host_notice_with(
+            lease,
+            pending,
+            now,
+            |stamp, allowed| {
+                self.ledger
+                    .begin_weixin_question_delivery(lease, stamp, pending, allowed)
+            },
+            |delivery_id, stamp| {
+                weixin_question_notice::authorize(self.ledger, lease, owner, delivery_id, stamp)
+                    .map_err(|_| WeixinDeliveryError::LedgerReadFailed)
+            },
+            |token| {
+                WeixinClient::official(token, None)
+                    .map_err(|_| WeixinDeliveryError::TransportUnavailable)
+            },
+            |transport, request| transport.send_text(request),
+        )
+    }
+
+    pub(super) fn send_weixin_result_notice(
+        &self,
+        lease: &ChannelReceiverLease,
+        pending: &ChannelDeliveryRecord,
+        owner: &LocalChannelIdentity,
+        now: impl FnMut() -> i64,
+    ) -> Result<ChannelDeliveryRecord, WeixinDeliveryError> {
+        self.send_host_notice_with(
+            lease,
+            pending,
+            now,
+            |stamp, allowed| {
+                self.ledger
+                    .begin_weixin_result_delivery(lease, stamp, pending, allowed)
+            },
+            |_, stamp| {
+                weixin_result_notice::authorize(self.ledger, lease, owner, pending, stamp)
+                    .map_err(|_| WeixinDeliveryError::LedgerReadFailed)
+            },
+            |token| {
+                WeixinClient::official(token, None)
+                    .map_err(|_| WeixinDeliveryError::TransportUnavailable)
+            },
+            |transport, request| transport.send_text(request),
+        )
+    }
+
+    fn send_host_notice_with<Transport>(
+        &self,
+        lease: &ChannelReceiverLease,
+        pending: &ChannelDeliveryRecord,
+        mut now: impl FnMut() -> i64,
+        begin: impl Fn(i64, bool) -> Result<ChannelDeliveryRecord, Box<dyn std::error::Error>>,
+        expected: impl Fn(&str, i64) -> Result<Option<ChannelDeliveryIntent>, WeixinDeliveryError>,
+        prepare: impl FnOnce(WeixinToken) -> Result<Transport, WeixinDeliveryError>,
+        send: impl FnOnce(Transport, &TextSendRequest<'_>) -> Result<SendReceipt, WeixinError>,
+    ) -> Result<ChannelDeliveryRecord, WeixinDeliveryError> {
+        let started_at = now();
+        let instance = self.require_instance(lease, started_at)?;
+        self.require_lease(lease, started_at)?;
+        let id = &pending.intent.delivery_id;
+        let authorized =
+            |stamp| expected(id, stamp).map(|intent| intent.as_ref() == Some(&pending.intent));
+        let claim = |stamp, allowed| {
+            begin(stamp, allowed).map_err(|_| WeixinDeliveryError::LedgerBeginFailed)
+        };
+        if !authorized(started_at)? {
+            return claim(started_at, false);
+        }
+        let sender = &pending.intent.target.external_recipient_id;
+        let prepared = (|| {
+            let context = self.resolve_context(&instance, &pending.intent, sender)?;
+            let transport = prepare(self.resolve_account(&instance)?)?;
+            Ok((context, transport))
+        })();
+
+        let begin_at = now();
+        if begin_at < started_at {
+            return Err(WeixinDeliveryError::ClockRegression);
+        }
+        if !authorized(begin_at)? {
+            return claim(begin_at, false);
+        }
+        let (context, transport) = match prepared {
+            Ok(prepared) => prepared,
+            Err(error) => {
+                return self.reject_preflight(
+                    lease,
+                    begin_at,
+                    &pending.intent,
+                    pending.attempts,
+                    error,
+                );
+            }
+        };
+        let claimed = claim(begin_at, true)?;
+        if claimed == *pending
+            || (claimed.state == ChannelDeliveryState::Rejected
+                && claimed.attempts == pending.attempts)
+        {
+            return Ok(claimed);
+        }
+        if claimed.state != ChannelDeliveryState::Sending || claimed.intent != pending.intent {
+            return Err(WeixinDeliveryError::LedgerBeginFailed);
+        }
+        let stamp = now();
+        let outcome = if stamp >= begin_at
+            && self.require_lease(lease, stamp).is_ok()
+            && authorized(stamp).unwrap_or(false)
+        {
+            to_ledger_outcome(send(
+                transport,
+                &TextSendRequest {
+                    to_user_id: sender,
+                    client_id: &claimed.intent.client_message_id,
+                    text: &claimed.intent.text,
+                    context_token: Some(&context),
+                },
+            ))
+        } else {
+            not_submitted("WEIXIN_MISSION_NOTICE_AUTHORIZATION_CHANGED")
+        };
+        self.ledger
+            .finish_channel_delivery(id, claimed.attempts, &outcome, now())
+            .map_err(|_| WeixinDeliveryError::LedgerFinishFailed)
     }
 
     /// The supervisor owns the live account lease. This sends at most one frozen
@@ -170,7 +305,7 @@ impl<'a> WeixinDelivery<'a> {
         };
         if !matches!(
             grant.admission.action,
-            ChannelAction::Query | ChannelAction::Interrupt
+            ChannelAction::Chat | ChannelAction::Query | ChannelAction::Interrupt
         ) {
             return deny_if_stale(now());
         }
@@ -271,7 +406,7 @@ impl<'a> WeixinDelivery<'a> {
                 claim_time,
             )
             .map_err(|_| WeixinDeliveryError::LedgerBeginFailed)?;
-        if claimed.state == ChannelDeliveryState::Rejected {
+        if claimed == *pending || claimed.state == ChannelDeliveryState::Rejected {
             return Ok(claimed);
         }
         let mut valid_now = || {
@@ -322,7 +457,7 @@ impl<'a> WeixinDelivery<'a> {
         let outcome =
             send().unwrap_or_else(|_| not_submitted("WEIXIN_INDEX_FILES_CONTEXT_UNAVAILABLE"));
         self.ledger
-            .finish_channel_delivery(&intent.delivery_id, claimed.attempts, &outcome)
+            .finish_channel_delivery(&intent.delivery_id, claimed.attempts, &outcome, now())
             .map_err(|_| WeixinDeliveryError::LedgerFinishFailed)
     }
 
@@ -405,7 +540,7 @@ impl<'a> WeixinDelivery<'a> {
         )
     }
 
-    fn send_once_checked<Transport>(
+    pub(crate) fn send_once_checked<Transport>(
         &self,
         lease: &ChannelReceiverLease,
         grant: &WeixinDirectReplyGrant,
@@ -420,7 +555,11 @@ impl<'a> WeixinDelivery<'a> {
         let started_at = now();
         let instance = self.require_instance(lease, started_at)?;
         self.require_lease(lease, started_at)?;
-        let admission = self.revalidate_admission(&grant.admission.request_id, started_at)?;
+        let admission = self.revalidate_reply_admission(
+            &grant.intent,
+            &grant.admission.request_id,
+            started_at,
+        )?;
         if admission != grant.admission {
             return Err(WeixinDeliveryError::GrantMismatch);
         }
@@ -446,15 +585,17 @@ impl<'a> WeixinDelivery<'a> {
         if begin_at < started_at {
             return Err(WeixinDeliveryError::ClockRegression);
         }
-        let admission = self.revalidate_admission(&grant.admission.request_id, begin_at)?;
+        let admission =
+            self.revalidate_reply_admission(&grant.intent, &grant.admission.request_id, begin_at)?;
         if admission != grant.admission {
             return Err(WeixinDeliveryError::GrantMismatch);
         }
         let claimed = claim(begin_at, &record)?;
-        if claimed.state == ChannelDeliveryState::Rejected
-            && claimed.attempts == record.attempts
-            && claimed.failure_code.as_deref()
-                == Some(crate::store::local_runs::channel_records::DELIVERY_POLICY_DENIAL)
+        if claimed == record
+            || (claimed.state == ChannelDeliveryState::Rejected
+                && claimed.attempts == record.attempts
+                && claimed.failure_code.as_deref()
+                    == Some(crate::store::local_runs::channel_records::DELIVERY_POLICY_DENIAL))
         {
             return Ok(claimed);
         }
@@ -471,7 +612,7 @@ impl<'a> WeixinDelivery<'a> {
         } else if submission_at < begin_at || submission_at >= lease.expires_at {
             not_submitted("WEIXIN_FENCE_TIME_INVALID")
         } else if self
-            .revalidate_admission(&grant.admission.request_id, submission_at)
+            .revalidate_reply_admission(&grant.intent, &grant.admission.request_id, submission_at)
             .ok()
             .as_ref()
             != Some(&grant.admission)
@@ -492,7 +633,31 @@ impl<'a> WeixinDelivery<'a> {
         };
         // A write failure after submission deliberately leaves Sending for recovery.
         self.ledger
-            .finish_channel_delivery(&claimed.intent.delivery_id, claimed.attempts, &outcome)
+            .finish_channel_delivery(
+                &claimed.intent.delivery_id,
+                claimed.attempts,
+                &outcome,
+                now(),
+            )
+            .map_err(|_| WeixinDeliveryError::LedgerFinishFailed)
+    }
+
+    fn reject_preflight(
+        &self,
+        lease: &ChannelReceiverLease,
+        now: i64,
+        intent: &ChannelDeliveryIntent,
+        attempts: u64,
+        error: WeixinDeliveryError,
+    ) -> Result<ChannelDeliveryRecord, WeixinDeliveryError> {
+        let denial = match error {
+            WeixinDeliveryError::ContextUnavailable => WeixinPreflightDenial::Context,
+            WeixinDeliveryError::AccountUnavailable => WeixinPreflightDenial::Account,
+            WeixinDeliveryError::TransportUnavailable => WeixinPreflightDenial::ClientSetup,
+            _ => return Err(error),
+        };
+        self.ledger
+            .reject_weixin_delivery_preflight(lease, now, intent, attempts, denial)
             .map_err(|_| WeixinDeliveryError::LedgerFinishFailed)
     }
 
@@ -528,6 +693,24 @@ impl<'a> WeixinDelivery<'a> {
         self.ledger
             .revalidate_channel_admission(request_id, now)
             .map_err(|_| WeixinDeliveryError::AdmissionDenied)
+    }
+
+    fn revalidate_reply_admission(
+        &self,
+        intent: &ChannelDeliveryIntent,
+        request_id: &str,
+        now: i64,
+    ) -> Result<AdmittedRequest, WeixinDeliveryError> {
+        if intent
+            .delivery_id
+            .starts_with(crate::store::local_runs::personal_turn_control_reply::DELIVERY_PREFIX)
+        {
+            self.ledger
+                .revalidate_weixin_turn_reply(request_id, now)
+                .map_err(|_| WeixinDeliveryError::AdmissionDenied)
+        } else {
+            self.revalidate_admission(request_id, now)
+        }
     }
 
     fn resolve_context(
@@ -1020,7 +1203,7 @@ mod tests {
             f.seal_for("verified-sender", None, "fixture-context").0,
         ));
         f.reserve(&intent);
-        let mut times = [104, 105, 120].into_iter();
+        let mut times = [104, 105, 120, 120].into_iter();
         let result = f
             .adapter()
             .send_once(

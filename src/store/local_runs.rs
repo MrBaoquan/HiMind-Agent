@@ -58,6 +58,7 @@ pub(crate) mod channel_records;
 pub(crate) mod channel_session_profiles;
 pub(crate) mod channel_work_queue;
 pub(crate) mod channel_workspace_grants;
+mod personal_chat_selection;
 #[cfg(windows)]
 pub(crate) mod personal_index_files_reply;
 #[cfg(windows)]
@@ -66,9 +67,13 @@ pub(crate) mod personal_markdown_index;
 pub(crate) mod personal_mission_query;
 #[cfg(all(test, windows))]
 mod personal_mission_query_e2e;
+#[cfg(all(test, windows))]
+pub(crate) use personal_mission_query_e2e::activate_weixin_for_notification_fixture;
 pub(crate) mod personal_mission_request_store;
+pub(crate) mod personal_mission_response;
 pub(crate) mod personal_turn_control;
 pub(crate) mod personal_turn_control_reply;
+pub(crate) mod personal_workspace_check;
 mod session_catalog;
 mod session_events;
 #[cfg(test)]
@@ -78,13 +83,15 @@ pub(crate) mod session_executor;
 #[cfg(test)]
 mod session_executor_tests;
 mod session_window;
+pub(crate) mod weixin_interrupt_grants;
 pub(crate) mod weixin_provisioning;
+pub(crate) mod weixin_respond_grants;
 mod workflow_executor;
 #[cfg(test)]
 mod workflow_executor_tests;
 
 pub(crate) const LOCAL_RUN_DB_FILE: &str = "local-runs.sqlite3";
-const SCHEMA_VERSION: i64 = 18;
+const SCHEMA_VERSION: i64 = 19;
 const DEFAULT_BUSY_TIMEOUT: Duration = Duration::from_secs(30);
 /// Workflow steps may block in a long model call without touching SQLite for
 /// several minutes. Keep a generous lease TTL; the renewal thread refreshes it
@@ -669,14 +676,20 @@ impl LocalRunLedger {
         run: &LocalRun,
         channel_recorder: bool,
     ) -> Result<bool, Box<dyn Error>> {
+        let mut connection = self.connection()?;
+        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let written = Self::save_run_in(&transaction, run, channel_recorder)?;
+        transaction.commit()?;
+        Ok(written)
+    }
+
+    pub(crate) fn save_run_in(
+        transaction: &Transaction<'_>,
+        run: &LocalRun,
+        channel_recorder: bool,
+    ) -> Result<bool, Box<dyn Error>> {
         run.validate().map_err(std::io::Error::other)?;
         let payload = serde_json::to_string(run)?;
-        let mut connection = self.connection()?;
-        // save_run performs a read-before-write status check. Start it as an
-        // immediate transaction so concurrent cancellation and runner writes
-        // wait on busy_timeout instead of failing a deferred snapshot upgrade.
-        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-
         let existing: Option<(String, String)> = transaction
             .query_row(
                 "SELECT status, payload_json
@@ -688,7 +701,6 @@ impl LocalRunLedger {
             .optional()?;
         if let Some((existing_status, existing_payload)) = existing {
             if existing_payload == payload {
-                transaction.commit()?;
                 return Ok(false);
             }
             // Recheck the original owner under the write transaction. Generic
@@ -815,7 +827,6 @@ impl LocalRunLedger {
                 ],
             )?;
         }
-        transaction.commit()?;
         Ok(true)
     }
 
@@ -1497,7 +1508,7 @@ impl LocalRunLedger {
         Ok(inserted)
     }
 
-    fn append_event_in(
+    pub(crate) fn append_event_in(
         transaction: &Transaction<'_>,
         event: &RuntimeEvent,
     ) -> Result<bool, Box<dyn Error>> {
@@ -1598,7 +1609,7 @@ impl LocalRunLedger {
         Ok(sequence)
     }
 
-    fn next_runtime_sequence_in(
+    pub(crate) fn next_runtime_sequence_in(
         transaction: &Transaction<'_>,
         run_id: &str,
     ) -> Result<u64, Box<dyn Error>> {
@@ -2178,6 +2189,7 @@ fn initialize_schema(connection: &Connection) -> Result<(), Box<dyn Error>> {
     // schema-8 ledgers must get it even after the sequence backfill ran.
     connection.execute_batch(mission_proposals::SCHEMA)?;
     connection.execute_batch(workflow_executor::SCHEMA)?;
+    connection.execute_batch(personal_chat_selection::SCHEMA)?;
 
     let migration_applied: bool = connection.query_row(
         "SELECT EXISTS(
@@ -2187,7 +2199,7 @@ fn initialize_schema(connection: &Connection) -> Result<(), Box<dyn Error>> {
         |row| row.get(0),
     )?;
     if migration_applied {
-        return Ok(());
+        return personal_mission_request_store::ensure_executor_source_session(connection);
     }
 
     let transaction = connection.unchecked_transaction()?;
@@ -2199,6 +2211,9 @@ fn initialize_schema(connection: &Connection) -> Result<(), Box<dyn Error>> {
     channel_workspace_grants::migrate(&transaction)?;
     personal_mission_request_store::migrate(&transaction)?;
     personal_mission_query::migrate(&transaction)?;
+    personal_mission_response::migrate(&transaction)?;
+    weixin_respond_grants::migrate(&transaction)?;
+    weixin_interrupt_grants::migrate(&transaction)?;
     personal_turn_control::migrate(&transaction)?;
     personal_turn_control_reply::migrate(&transaction)?;
     let inserted = transaction.execute(
@@ -2206,6 +2221,7 @@ fn initialize_schema(connection: &Connection) -> Result<(), Box<dyn Error>> {
         params![SCHEMA_VERSION],
     )?;
     if inserted > 0 {
+        channel_records::backfill_weixin_send_slots(&transaction)?;
         transaction.execute(
             "INSERT OR IGNORE INTO runtime_sequence_allocations(run_id, next_sequence)
              SELECT run_id, COALESCE(MAX(sequence), -1) + 1
@@ -2215,7 +2231,7 @@ fn initialize_schema(connection: &Connection) -> Result<(), Box<dyn Error>> {
         )?;
     }
     transaction.commit()?;
-    Ok(())
+    personal_mission_request_store::ensure_executor_source_session(connection)
 }
 
 /// Upgrade only the private access table's CHECK contract, in one transaction.

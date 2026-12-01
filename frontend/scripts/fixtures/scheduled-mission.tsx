@@ -9,6 +9,13 @@ const plans: Schedule[] = [];
 const occurrences: MissionScheduleOccurrence[] = [];
 const requests: string[] = [];
 const query = new URLSearchParams(location.search);
+Object.assign(window, { __TAURI_INTERNALS__: { invoke: async (command: string) => {
+  if (command !== 'plugin:personal-im|pairing') throw new Error(`Unexpected fixture IPC ${command}`);
+  return { instances: [
+    { instance_id: 'fixture-weixin-device', generation: 2, active: true, sender_verified: true },
+    { instance_id: 'fixture-disabled-device', generation: 1, active: false, sender_verified: true },
+  ] };
+} } });
 let registryAttempts = 0;
 let triggerAttempts = 0;
 let authorization: ScheduleAuthorization | null = null;

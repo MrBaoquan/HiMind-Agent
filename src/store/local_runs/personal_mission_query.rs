@@ -7,9 +7,10 @@ use sha2::{Digest, Sha256};
 use super::{
     channel_bindings::{admit_channel_event_on, read_endpoint, revalidate_channel_admission_on},
     channel_records::{
-        require_live_lease, ChannelDeliveryAuthorization, ChannelDeliveryIntent,
+        read_delivery, require_live_lease, ChannelDeliveryAuthorization, ChannelDeliveryIntent,
         ChannelDeliveryRecord, ChannelInboxRecord, ChannelReceiverLease,
     },
+    channel_workspace_grants::WorkspaceOperationClass,
     personal_mission_request_store::{
         freeze_purpose_on, read_personal_mission_by_ref_on, read_purpose_on,
         revalidate_personal_mission_request_on, PersonalInboxPurpose, PersonalMissionRequest,
@@ -17,8 +18,11 @@ use super::{
     LocalRunLedger,
 };
 use crate::channels::{
-    contracts::{inbound_request_id, AdmittedRequest, ChannelAction, ChannelRealm, InboundEvent},
+    contracts::{
+        inbound_request_id, AdmittedRequest, ChannelAction, ChannelRealm, InboundEvent, ReplyTarget,
+    },
     local_identity::LocalChannelIdentity,
+    personal_text_dispatch::develop_needs_objective,
     presentation::{render_reply, ReplyBody, ReplyTextLimit},
     registry::ProviderRegistry,
 };
@@ -27,6 +31,11 @@ use crate::workspace_registry::Registry;
 
 pub(crate) const QUERY_UNAVAILABLE: &str = "CHANNEL_PERSONAL_MISSION_QUERY_UNAVAILABLE";
 const DENIED: &str = QUERY_UNAVAILABLE;
+
+const WORKSPACE_SELECTION: &str =
+    "请在 HiMind 桌面的个人消息设置中选择已授权目录，复制对应命令后重新发送。";
+const DEVELOP_OBJECTIVE_REQUIRED: &str =
+    "开发命令缺少任务描述。请在原命令后加一个空格和任务描述，然后整条重新发送。";
 
 #[derive(Debug, PartialEq, Serialize)]
 pub(crate) struct PersonalMissionStatus {
@@ -331,13 +340,63 @@ impl LocalRunLedger {
     ) -> QueryResult<Vec<ChannelDeliveryIntent>> {
         let (source, prefix, text) = match read_purpose_on(tx, request_id)? {
             Some(PersonalInboxPurpose::MissionQuery) => {
-                let (source, status) =
-                    self.frozen_mission_query_receipt(tx, owner, workspaces, request_id, now)?;
-                (
-                    source,
-                    "imstatus",
-                    format!("任务状态：{}", status_label(status)),
-                )
+                let event_json: String = tx.query_row(
+                    "SELECT event_json FROM channel_inbox WHERE request_id=?1",
+                    [request_id],
+                    |row| row.get(0),
+                )?;
+                let event: InboundEvent = serde_json::from_str(&event_json)?;
+                if crate::channels::personal_text_dispatch::is_workspace_command(&event.text) {
+                    let source = live_query_on(tx, request_id, now).map_err(|_| DENIED)?;
+                    if source.provider_id != "weixin"
+                        || source.installation_id != owner.installation_id
+                        || source.local_principal_id != owner.local_principal_id
+                        || event.conversation_kind
+                            != crate::channels::contracts::ConversationKind::Direct
+                        || event.instance_id != source.instance_id
+                        || event.generation != source.instance_generation
+                        || event.external_event_id != source.external_event_id
+                        || event.external_sender_id != source.reply_target.external_recipient_id
+                        || event.external_conversation_id
+                            != source.reply_target.external_conversation_id
+                        || source.reply_target.external_thread_id.is_some()
+                        || event.external_thread_id.is_some()
+                        || !event.attachment_handles.is_empty()
+                    {
+                        return Err(DENIED.into());
+                    }
+                    let text = if develop_needs_objective(&event.text) {
+                        let provider = providers.get(&source.provider_id).ok_or(DENIED)?;
+                        let legacy = render_reply(
+                            provider,
+                            text_limit,
+                            ReplyBody::Text(WORKSPACE_SELECTION),
+                        )?;
+                        let first_id =
+                            mission_reply_id("imworkspace", request_id, 0, &source.reply_target)?;
+                        // A reply reserved before the wording change must retain its payload.
+                        if read_delivery(tx, &first_id)?.is_some_and(|existing| {
+                            legacy
+                                .first()
+                                .is_some_and(|part| existing.intent.text == part.text)
+                        }) {
+                            WORKSPACE_SELECTION
+                        } else {
+                            DEVELOP_OBJECTIVE_REQUIRED
+                        }
+                    } else {
+                        WORKSPACE_SELECTION
+                    };
+                    (source, "imworkspace", text.into())
+                } else {
+                    let (source, status) =
+                        self.frozen_mission_query_receipt(tx, owner, workspaces, request_id, now)?;
+                    (
+                        source,
+                        "imstatus",
+                        format!("任务状态：{}", status_label(status)),
+                    )
+                }
             }
             Some(PersonalInboxPurpose::PersonalMission) => {
                 let (request, source) = revalidate_personal_mission_request_on(
@@ -350,32 +409,56 @@ impl LocalRunLedger {
                     |row| row.get(0),
                 )?;
                 let event: InboundEvent = serde_json::from_str(&event_json)?;
-                if request.mission_id.is_none()
-                    || request.frozen_intent()?.is_none()
-                    || crate::channels::personal_text_dispatch::parse_index_command(&event.text)
-                        != Some(request.grant.grant_id.as_str())
-                {
+                if request.mission_id.is_none() || request.frozen_intent()?.is_none() {
                     return Err(DENIED.into());
                 }
-                (
-                    source.clone(),
-                    "imindex",
-                    format!(
-                        "资料索引任务已创建。请在桌面确认并检查验收。\n查询进度：/status {}{}",
-                        request.managed_ref,
-                        if providers
-                            .get(&source.provider_id)
-                            .is_some_and(|provider| provider
-                                .capabilities
-                                .content_kinds
-                                .contains(&crate::channels::contracts::ContentKind::File))
-                        {
-                            format!("\n验收通过后领取：/files {}", request.managed_ref)
-                        } else {
-                            String::new()
-                        }
-                    ),
-                )
+                use crate::channels::personal_text_dispatch::{
+                    parse_check_command, parse_develop_command, parse_index_command,
+                };
+                let grant = Some(request.grant.grant_id.as_str());
+                if parse_index_command(&event.text) == grant {
+                    (
+                        source.clone(),
+                        "imindex",
+                        format!(
+                            "资料索引任务已创建。请在桌面确认并检查验收。\n查询进度：/status {}{}",
+                            request.managed_ref,
+                            if providers
+                                .get(&source.provider_id)
+                                .is_some_and(|provider| provider
+                                    .capabilities
+                                    .content_kinds
+                                    .contains(&crate::channels::contracts::ContentKind::File))
+                            {
+                                format!("\n验收通过后领取：/files {}", request.managed_ref)
+                            } else {
+                                String::new()
+                            }
+                        ),
+                    )
+                } else if parse_check_command(&event.text) == grant {
+                    (
+                        source,
+                        "imcheck",
+                        format!(
+                            "目录检查任务已创建。请在桌面确认。\n查询进度：/status {}",
+                            request.managed_ref
+                        ),
+                    )
+                } else if parse_develop_command(&event.text).map(|(grant_id, _)| grant_id) == grant
+                    && request.operation == WorkspaceOperationClass::CandidateOnly
+                {
+                    (
+                        source,
+                        "imdevelop",
+                        format!(
+                            "开发任务已创建。请在桌面准备候选工作区并确认计划。\n查询进度：/status {}",
+                            request.managed_ref
+                        ),
+                    )
+                } else {
+                    return Err(DENIED.into());
+                }
             }
             _ => return Err(DENIED.into()),
         };
@@ -393,8 +476,7 @@ impl LocalRunLedger {
             .enumerate()
             .map(|(part, body)| {
                 let part_index = u32::try_from(part)?;
-                let encoded = serde_json::to_vec(&(request_id, part_index, &source.reply_target))?;
-                let id = format!("{prefix}-{:x}", Sha256::digest(encoded));
+                let id = mission_reply_id(prefix, request_id, part_index, &source.reply_target)?;
                 Ok(ChannelDeliveryIntent {
                     delivery_id: id.clone(),
                     client_message_id: id,
@@ -432,6 +514,16 @@ impl LocalRunLedger {
         }
         Ok((live.query, MissionStatus::parse(&status)?))
     }
+}
+
+fn mission_reply_id(
+    prefix: &str,
+    request_id: &str,
+    part_index: u32,
+    target: &ReplyTarget,
+) -> serde_json::Result<String> {
+    let encoded = serde_json::to_vec(&(request_id, part_index, target))?;
+    Ok(format!("{prefix}-{:x}", Sha256::digest(encoded)))
 }
 
 fn status_label(status: MissionStatus) -> &'static str {
@@ -511,8 +603,16 @@ pub(super) fn require_same_mission_scope(
     origin: &AdmittedRequest,
     query: &AdmittedRequest,
 ) -> Result<(), &'static str> {
+    require_same_mission_scope_for_action(origin, query, ChannelAction::Query)
+}
+
+pub(super) fn require_same_mission_scope_for_action(
+    origin: &AdmittedRequest,
+    query: &AdmittedRequest,
+    action: ChannelAction,
+) -> Result<(), &'static str> {
     if origin.request_id == query.request_id
-        || query.action != ChannelAction::Query
+        || query.action != action
         || !matches!(
             origin.action,
             ChannelAction::Chat | ChannelAction::CreateMission
@@ -543,7 +643,7 @@ pub(super) fn require_same_mission_scope(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::channels::contracts::{ReplyTarget, CHANNEL_PROTOCOL_VERSION};
+    use crate::channels::contracts::CHANNEL_PROTOCOL_VERSION;
 
     fn admitted(provider: &str, action: ChannelAction, request_id: &str) -> AdmittedRequest {
         AdmittedRequest {

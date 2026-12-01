@@ -2,18 +2,24 @@
 
 use std::{
     collections::HashMap,
-    sync::{Arc, Mutex, OnceLock, Weak},
+    sync::{mpsc, Arc, Mutex, OnceLock, Weak},
     thread,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
+use futures::{
+    future::{select, Either},
+    pin_mut,
+};
 use serde::Serialize;
+use tokio::sync::watch;
 
 use crate::{
     capability::service::CapabilityGateway,
     channels::{
         credentials::ChannelSecretStore,
         local_identity::{self, LocalChannelIdentity},
+        providers::weixin::WeixinUpdateClient,
         weixin_delivery::WeixinDelivery,
         weixin_receive::{WeixinReceiveError, WeixinReceiver},
         weixin_work::WeixinWork,
@@ -25,6 +31,7 @@ use crate::{
 };
 
 const LEASE_SECONDS: i64 = 180;
+const EXIT_WAIT: Duration = Duration::from_secs(3);
 const DISCOVERY_DELAY: Duration = Duration::from_secs(5);
 const PROCESS_DELAY: Duration = Duration::from_secs(1);
 const FIRST_FAILURE_DELAY: Duration = Duration::from_secs(5);
@@ -134,13 +141,59 @@ pub(super) fn now_seconds() -> i64 {
         .unwrap_or(-1)
 }
 
-pub(super) fn start(gateway: CapabilityGateway) {
-    let _ = thread::Builder::new()
+pub(super) struct ReceiverSupervisor {
+    stop: watch::Sender<bool>,
+    exited: Mutex<mpsc::Receiver<()>>,
+}
+
+impl ReceiverSupervisor {
+    pub(super) fn stop_for_exit(&self) {
+        self.stop.send_replace(true);
+        if let Ok(exited) = self.exited.lock() {
+            // An in-flight dispatch may outlive this budget. Only its own
+            // worker may release the lease; process exit then uses the TTL.
+            let _ = exited.recv_timeout(EXIT_WAIT);
+        }
+    }
+}
+
+fn stopping(stop: &watch::Receiver<bool>) -> bool {
+    *stop.borrow() || stop.has_changed().is_err()
+}
+
+async fn wait_for_stop(stop: &mut watch::Receiver<bool>) {
+    let _ = stop.wait_for(|requested| *requested).await;
+}
+
+fn sleep_or_stop(stop: &mut watch::Receiver<bool>, delay: Duration) -> bool {
+    tauri::async_runtime::block_on(async {
+        tokio::time::timeout(delay, wait_for_stop(stop))
+            .await
+            .is_ok()
+    })
+}
+
+async fn until_stop<T>(
+    stop: &mut watch::Receiver<bool>,
+    operation: impl std::future::Future<Output = T>,
+) -> Option<T> {
+    let shutdown = wait_for_stop(stop);
+    pin_mut!(shutdown, operation);
+    match select(shutdown, operation).await {
+        Either::Left(_) => None,
+        Either::Right((result, _)) => Some(result),
+    }
+}
+
+pub(super) fn start(gateway: CapabilityGateway) -> std::io::Result<ReceiverSupervisor> {
+    let (signal, mut stop) = watch::channel(false);
+    let (exit_notice, exited) = mpsc::channel();
+    thread::Builder::new()
         .name("personal-im-supervisor".into())
         .spawn(move || {
             let root = agent_home();
             let mut accounts = HashMap::<String, thread::JoinHandle<()>>::new();
-            loop {
+            while !stopping(&stop) {
                 accounts.retain(|_, thread| !thread.is_finished());
                 if let Ok(Some(identity)) = local_identity::load(&root) {
                     if let Ok(ledger) = LocalRunLedger::open_default() {
@@ -151,6 +204,9 @@ pub(super) fn start(gateway: CapabilityGateway) {
                             32,
                         ) {
                             for retired in pending {
+                                if stopping(&stop) {
+                                    break;
+                                }
                                 if secrets.retire_instance(&retired).is_ok() {
                                     let _ = ledger.complete_weixin_credential_cleanup(
                                         &retired,
@@ -168,6 +224,9 @@ pub(super) fn start(gateway: CapabilityGateway) {
                             &secrets,
                         ) {
                             for route in routes {
+                                if stopping(&stop) {
+                                    break;
+                                }
                                 let activation = route.activation;
                                 if accounts.contains_key(&activation.instance_id) {
                                     continue;
@@ -176,10 +235,17 @@ pub(super) fn start(gateway: CapabilityGateway) {
                                 let gateway = gateway.clone();
                                 let ledger = ledger.clone();
                                 let identity = identity.clone();
+                                let account_stop = stop.clone();
                                 if let Ok(handle) = thread::Builder::new()
                                     .name("personal-weixin-receiver".into())
                                     .spawn(move || {
-                                        run_account(ledger, identity, gateway, activation);
+                                        run_account(
+                                            ledger,
+                                            identity,
+                                            gateway,
+                                            activation,
+                                            account_stop,
+                                        );
                                     })
                                 {
                                     accounts.insert(key, handle);
@@ -188,9 +254,19 @@ pub(super) fn start(gateway: CapabilityGateway) {
                         }
                     }
                 }
-                thread::sleep(DISCOVERY_DELAY);
+                if sleep_or_stop(&mut stop, DISCOVERY_DELAY) {
+                    break;
+                }
             }
-        });
+            for (_, account) in accounts {
+                let _ = account.join();
+            }
+            let _ = exit_notice.send(());
+        })?;
+    Ok(ReceiverSupervisor {
+        stop: signal,
+        exited: Mutex::new(exited),
+    })
 }
 
 fn run_account(
@@ -198,7 +274,11 @@ fn run_account(
     identity: LocalChannelIdentity,
     gateway: CapabilityGateway,
     activation: WeixinActivation,
+    mut stop: watch::Receiver<bool>,
 ) {
+    if stopping(&stop) {
+        return;
+    }
     let secrets = ChannelSecretStore::default();
     let Ok(work) = WeixinWork::new(&ledger, &secrets, &gateway, &identity) else {
         return;
@@ -215,13 +295,13 @@ fn run_account(
     ) else {
         return;
     };
-    if delivery.recover_startup(&lease, now_seconds()).is_err() {
+    if stopping(&stop) || delivery.recover_startup(&lease, now_seconds()).is_err() {
         let _ = ledger.release_channel_receiver(&lease, now_seconds());
         return;
     }
     let observation = receive_observations().start(&identity, &activation);
     let mut failure_delay = FIRST_FAILURE_DELAY;
-    loop {
+    while !stopping(&stop) {
         if !ledger
             .weixin_active_route(
                 &activation.instance_id,
@@ -241,7 +321,10 @@ fn run_account(
             };
             lease = renewed;
         }
-        let progress = work.step(&lease, now_seconds);
+        let progress = work.step(&lease, now_seconds, || stopping(&stop));
+        if stopping(&stop) {
+            break;
+        }
         // A pending native turn can occupy the first inbox row until it ends.
         // Keep receiving while that turn runs so an exact control event can
         // enter the same durable inbox through the original account lease.
@@ -250,19 +333,37 @@ fn run_account(
             &lease,
             now_seconds,
             !matches!(progress, Ok(false)),
+            |token, cursor, timeout| {
+                tauri::async_runtime::block_on(async {
+                    until_stop(&mut stop, async {
+                        WeixinUpdateClient::official(token)?
+                            .get_updates(cursor, timeout)
+                            .await
+                    })
+                    .await
+                    .transpose()
+                })
+            },
         );
+        if stopping(&stop) {
+            break;
+        }
         if let Ok(mut health) = observation.lock() {
             health.record(&received, now_seconds(), failure_delay);
         }
         if matches!(received, Err(WeixinReceiveError::AuthorizationExpired)) {
             break;
         }
-        if progress.is_ok() && received.is_ok() {
+        let delay = if progress.is_ok() && received.is_ok() {
             failure_delay = FIRST_FAILURE_DELAY;
-            thread::sleep(PROCESS_DELAY);
+            PROCESS_DELAY
         } else {
-            thread::sleep(failure_delay);
+            let delay = failure_delay;
             failure_delay = (failure_delay * 2).min(MAX_FAILURE_DELAY);
+            delay
+        };
+        if sleep_or_stop(&mut stop, delay) {
+            break;
         }
     }
     let _ = ledger.release_channel_receiver(&lease, now_seconds());
@@ -285,6 +386,37 @@ mod tests {
             generation,
             managed_session_id: "managed:test-session".into(),
         }
+    }
+
+    #[test]
+    fn shutdown_drops_in_flight_poll_and_wakes_retry_wait() {
+        struct Probe(Arc<std::sync::atomic::AtomicBool>);
+        impl Drop for Probe {
+            fn drop(&mut self) {
+                self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+        }
+
+        let (signal, mut poll_stop) = watch::channel(false);
+        let mut retry_stop = signal.subscribe();
+        let (started, start_rx) = mpsc::channel();
+        let dropped = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let probe = Probe(dropped.clone());
+        let poll = thread::spawn(move || {
+            tauri::async_runtime::block_on(until_stop(&mut poll_stop, async {
+                let _probe = probe;
+                started.send(()).unwrap();
+                std::future::pending::<()>().await;
+            }))
+        });
+        let retry = thread::spawn(move || sleep_or_stop(&mut retry_stop, MAX_FAILURE_DELAY));
+
+        start_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(!dropped.load(std::sync::atomic::Ordering::SeqCst));
+        signal.send_replace(true);
+        assert_eq!(poll.join().unwrap(), None);
+        assert!(dropped.load(std::sync::atomic::Ordering::SeqCst));
+        assert!(retry.join().unwrap());
     }
 
     #[test]

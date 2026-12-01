@@ -17,7 +17,12 @@ export type PersonalImInstance = {
   execution_provider_health?: 'ready' | 'pin_missing' | 'unavailable' | 'version_drift' | 'unverifiable';
   reconnect_required?: boolean;
   receive_health?: PersonalImReceiveHealth;
+  respond_permission?: PersonalImPermission | null;
+  interrupt_permission?: PersonalImPermission | null;
 };
+
+type PersonalImPermission = { enabled: boolean; revision: number };
+export type PersonalImControl = 'respond' | 'interrupt';
 
 export type PersonalImExecutionProvider = {
   provider_id: string;
@@ -45,7 +50,8 @@ type PersonalImAction =
   | { operation: 'qr_poll' | 'qr_cancel' | 'sender_poll' | 'sender_cancel'; attempt_id: string }
   | { operation: 'sender_begin'; instance_id: string }
   | { operation: 'activate'; instance_id: string; generation: number; execution_provider_id: string }
-  | { operation: 'disconnect'; instance_id: string; generation: number };
+  | { operation: 'disconnect'; instance_id: string; generation: number }
+  | { operation: 'set_control'; instance_id: string; generation: number; expected_revision: number; enabled: boolean; control: PersonalImControl };
 
 function pairing<T>(action: PersonalImAction) {
   return invoke<T>('plugin:personal-im|pairing', { action });
@@ -65,6 +71,10 @@ export const personalImApi = {
   disconnect: (instance_id: string, generation: number) => pairing<PersonalImDisconnection>({
     operation: 'disconnect', instance_id, generation,
   }),
+  setControl: (instance_id: string, generation: number, control: PersonalImControl, expected_revision: number, enabled: boolean) =>
+    pairing<{ instance_id: string; generation: number; permission: PersonalImPermission }>({
+      operation: 'set_control', instance_id, generation, control, expected_revision, enabled,
+    }),
   poll: (kind: 'qr' | 'sender', attempt_id: string) => pairing<PersonalImStatus>({
     operation: kind === 'qr' ? 'qr_poll' : 'sender_poll', attempt_id,
   }),

@@ -8,6 +8,7 @@ use crate::{
             ContentKind, ConversationKind, EndpointBinding, InboundEvent, PrincipalBinding,
             ProactiveSend, ProviderDefinition, ReceiptCapability, CHANNEL_PROTOCOL_VERSION,
         },
+        credentials::{ChannelSecretStore, SecretPurpose},
         local_identity::LocalChannelIdentity,
         personal_text_dispatch::{self, PersonalText},
         presentation::{ReplyTextLimit, TextUnits},
@@ -520,6 +521,7 @@ fn second_provider_queries_owned_mission_and_replays_frozen_status() -> TestResu
         &ChannelDeliveryOutcome::Accepted {
             receipt_id: Some("loopback-accepted".into()),
         },
+        114,
     )?;
     let replayed = ledger.reserve_personal_mission_reply(
         &lease, &first_row, &owner, &registry, &providers, text_limit, 114,
@@ -598,4 +600,131 @@ fn second_provider_queries_owned_mission_and_replays_frozen_status() -> TestResu
     assert_eq!(next(116)?, [other_id]);
     assert_eq!(missions.list(10)?.len(), 1);
     Ok(())
+}
+
+fn prepare_fixture_chat_session(
+    ledger: &LocalRunLedger,
+    owner: &LocalChannelIdentity,
+) -> TestResult<()> {
+    let create = PersonalChatCreateIntent {
+        managed_session_id: SESSION.into(),
+        installation_id: owner.installation_id.clone(),
+        local_principal_id: owner.local_principal_id.clone(),
+        policy_version: 1,
+        policy_sha256: "a".repeat(64),
+        create_binding:
+            crate::store::local_runs::channel_session_profiles::test_personal_chat_binding(),
+    };
+    ledger.reserve_personal_chat_session_create("query-session-create", &create)?;
+    ledger.mark_personal_chat_native_created(
+        "query-session-create",
+        &owner.installation_id,
+        &owner.local_principal_id,
+        "query-fixture-native-session",
+    )?;
+    ledger.finish_personal_chat_session_create(
+        "query-session-create",
+        &owner.installation_id,
+        &owner.local_principal_id,
+    )?;
+    Ok(())
+}
+
+pub(crate) fn activate_weixin_for_notification_fixture(
+    ledger: &LocalRunLedger,
+    owner: &LocalChannelIdentity,
+    secrets: &ChannelSecretStore,
+) -> TestResult<ChannelInstance> {
+    prepare_fixture_chat_session(ledger, owner)?;
+    activate_answer_weixin(ledger, owner, secrets).map(|(instance, _)| instance)
+}
+
+fn activate_answer_weixin(
+    ledger: &LocalRunLedger,
+    owner: &LocalChannelIdentity,
+    secrets: &ChannelSecretStore,
+) -> TestResult<(ChannelInstance, EndpointBinding)> {
+    use crate::channels::providers::weixin::{UpdateBatch, WeixinItem, WeixinMessage};
+    use crate::channels::weixin_self_proof::WeixinSelfProof;
+
+    const SENDER: &str = "answer-owner@fixture";
+    let mut candidate = ChannelInstance {
+        instance_id: "answer-weixin".into(),
+        installation_id: owner.installation_id.clone(),
+        provider_id: "weixin".into(),
+        external_account_id: "answer-bot@fixture".into(),
+        realm: ChannelRealm::Personal,
+        generation: 1,
+        enabled: false,
+        credential_handle: None,
+    };
+    candidate.credential_handle = Some(
+        secrets
+            .put(
+                &candidate,
+                &SecretPurpose::AccountToken,
+                None,
+                "fixture-answer-token",
+            )?
+            .handle,
+    );
+    let staged =
+        ledger.stage_weixin_provisioning(&candidate, &owner.local_principal_id, SENDER, secrets)?;
+    let mut proof = WeixinSelfProof::begin(&candidate, SENDER)?;
+    let challenge = proof
+        .display_text()
+        .ok_or("no fixture challenge")?
+        .to_owned();
+    let verified = proof
+        .verify_authenticated_batch(&UpdateBatch {
+            next_cursor: None,
+            long_poll_timeout_ms: 35_000,
+            messages: vec![WeixinMessage {
+                message_id: "answer-self-proof".into(),
+                sequence: None,
+                from_user_id: SENDER.into(),
+                to_user_id: Some(candidate.external_account_id.clone()),
+                session_id: None,
+                create_time_ms: None,
+                message_type: 1,
+                items: vec![WeixinItem {
+                    item_type: 1,
+                    text: Some(challenge),
+                }],
+                context_token: None,
+            }],
+        })
+        .ok_or("fixture sender proof failed")?;
+    let verified = ledger.verify_weixin_provisioning(
+        &candidate.instance_id,
+        &owner.installation_id,
+        &owner.local_principal_id,
+        staged.revision,
+        &verified,
+    )?;
+    let activation = ledger.activate_weixin_provisioning(
+        &candidate.instance_id,
+        &owner.installation_id,
+        &owner.local_principal_id,
+        verified.revision,
+        SESSION,
+        99,
+        secrets,
+    )?;
+    let route = ledger
+        .weixin_active_route(
+            &candidate.instance_id,
+            &owner.installation_id,
+            &owner.local_principal_id,
+            activation.generation,
+            secrets,
+        )?
+        .ok_or("verified account did not become active")?;
+    let instance = ledger
+        .channel_instance(&candidate.instance_id)?
+        .ok_or("verified account missing")?;
+    assert_eq!(instance.generation, route.activation.generation);
+    assert_eq!(route.endpoint.external_sender_id, SENDER);
+    assert_eq!(route.endpoint.external_conversation_id, SENDER);
+    Ok((instance, route.endpoint))
 }

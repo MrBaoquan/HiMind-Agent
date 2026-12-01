@@ -153,6 +153,23 @@ this ADR does not assert that those paths are already connected.
     unpinned; a migration must not invent a historical version or silently
     rebind them.
 
+17. **Keep session selection independent of pairing.** A verified personal
+    endpoint starts with a default ChatOnly session. It can list and select
+    explicitly authorized managed sessions, including eligible desktop sessions.
+    The selected session retains its execution provider and scope. IM can show
+    the active session, provider, workspace and permission mode. Selection
+    changes the destination for new requests. Existing admissions, pending
+    responses and Missions retain their original session and scope, subject to
+    current revocation and expiry checks. The host resolves separate workspace
+    grants before dispatch and asks the user to select an ambiguous target.
+    On WeChat, `/new <codex|claude|deepseek> <workspace-grant-id>`
+    selects a grant already confirmed in desktop settings. The ID is the
+    one shown in the workspace's existing index or development command.
+    `/context` shows the workspace name and its granted operation. The
+    grant targets explicit Mission commands. Ordinary turns use the personal
+    ChatOnly runtime, and the workspace remains governed by the Mission
+    permission and candidate workflow.
+
 ## Architecture
 
 ```mermaid

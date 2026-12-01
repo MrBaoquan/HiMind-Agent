@@ -29,6 +29,28 @@ fn native_scheduled_plan_accepts_workspace_scope_full_access_and_bounded_repairs
 }
 
 #[test]
+fn native_read_only_plan_rejects_writes_repairs_and_project_commands() {
+    let (mut workspace, mut plan) = native();
+    workspace.permission_mode = "read_only".into();
+    workspace.write_scope.clear();
+    plan.tasks[0].required_checks = vec![super::super::completion::READ_ONLY_CHECK.into()];
+    assert!(validate_native_scheduled_plan(&workspace, &plan).is_err());
+    plan.tasks[0].write_paths.clear();
+    validate_native_scheduled_plan(&workspace, &plan).unwrap();
+    let provider = crate::mission::native_runtime::Provider::Codex;
+    let native_access = |risk| provider.permissions("native_tools", "read_only", "", false, risk);
+    assert_eq!(
+        native_access(true).unwrap(),
+        Some(crate::runtime::deepseek_harness::WorkflowAccess::Read),
+    );
+    assert!(native_access(false).is_err());
+    plan.tasks[0]
+        .required_checks
+        .insert(0, "node check.js".into());
+    assert!(validate_native_scheduled_plan(&workspace, &plan).is_err());
+}
+
+#[test]
 fn native_scheduled_plan_refuses_legacy_inference_unsupported_executor_and_diff_only() {
     let (workspace, plan) = native();
     let mut wrong = workspace.clone();
@@ -147,6 +169,10 @@ fn native_scheduled_provider_checks_pin_and_permission_before_admission() {
                     .to_string()
                     .contains("WORKSPACE_SANDBOX_UNAVAILABLE"));
             }
+            let mut read_only = workspace.clone();
+            read_only.permission_mode = "read_only".into();
+            read_only.write_scope.clear();
+            validate_native_scheduled_executor(&read_only, executor, model, "", review).unwrap();
             for mode in ["", "read_only", "full_access ", "unknown"] {
                 let mut unsupported = workspace.clone();
                 unsupported.permission_mode = mode.into();

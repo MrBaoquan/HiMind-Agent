@@ -24,14 +24,17 @@ use crate::{
         personal_chat_reply::{self, PersonalChatReply},
     },
     store::local_runs::{
-        channel_records::{ChannelInboxRecord, ChannelReceiverLease},
-        channel_work_queue::ChannelInboxOutcome,
+        channel_records::{weixin_question_notice, ChannelInboxRecord, ChannelReceiverLease},
+        channel_work_queue::{ChannelInboxOutcome, INDEX_FILES_DELIVERY_PREFIX},
         channel_workspace_grants::{WorkspaceGrantRef, WorkspaceOperationClass},
         personal_index_files_reply::FILES_UNAVAILABLE,
         personal_mission_query::QUERY_UNAVAILABLE,
         personal_mission_request_store::PersonalInboxPurpose,
+        personal_mission_response::{self, PersonalMissionResponses, RESPONSE_UNAVAILABLE},
         personal_turn_control::{self, PersonalStopClaim, CONTROL_UNAVAILABLE},
-        personal_turn_control_reply::{PersonalTurnReply, DELIVERY_PREFIX},
+        personal_turn_control_reply::{
+            PersonalTurnReply, WeixinChatCreationOutcome, DELIVERY_PREFIX,
+        },
         LocalRunLedger,
     },
     workflow::WorkflowStore,
@@ -41,7 +44,52 @@ use crate::{
 const CAPABILITY: &str = "workspace.session.managed.send";
 const MIN_SEND_LEASE_SECONDS: i64 = 48;
 const MIN_FILES_LEASE_SECONDS: i64 = 115;
+const MIN_CREATE_LEASE_SECONDS: i64 = 115;
 type WorkResult<T> = Result<T, Box<dyn std::error::Error>>;
+
+pub(crate) fn process_mission_answer(
+    responses: &PersonalMissionResponses<'_>,
+    providers: &ProviderRegistry,
+    lease: &ChannelReceiverLease,
+    inbox: &ChannelInboxRecord,
+    now: i64,
+) -> WorkResult<Option<ChannelInboxOutcome>> {
+    let event_id = &inbox.event.external_event_id;
+    if responses
+        .ledger
+        .channel_inbox_record(&lease.instance_id, event_id)?
+        .as_ref()
+        != Some(inbox)
+    {
+        return Err("CHANNEL_PERSONAL_TEXT_SOURCE_INVALID".into());
+    }
+    if let Some(outcome) = responses
+        .ledger
+        .channel_inbox_outcome(lease, now, event_id)?
+    {
+        return Ok(Some(outcome));
+    }
+    let result = (|| -> WorkResult<()> {
+        if personal_mission_response::parse_answer(&inbox.event.text).is_none() {
+            return Err(RESPONSE_UNAVAILABLE.into());
+        }
+        let admitted = responses.admit(providers, lease, event_id, now)?;
+        crate::app::mission_dispatch::apply_personal_mission_response(
+            responses, &admitted, lease, event_id, now,
+        )?;
+        Ok(())
+    })();
+    let outcome = match result {
+        Ok(()) => return Ok(Some(ChannelInboxOutcome::Completed)),
+        Err(ref error) if error.to_string() == "MISSION_DISPATCH_BUSY" => return Ok(None),
+        Err(ref error) if personal_mission_response::denied_answer(&error.to_string()) => {
+            ChannelInboxOutcome::Ignored
+        }
+        Err(error) => return Err(error),
+    };
+    responses.ignore_with_feedback(providers, lease, event_id, now)?;
+    Ok(Some(outcome))
+}
 
 pub(crate) fn personal_provider_registry() -> Result<ProviderRegistry, String> {
     let mut registry = ProviderRegistry::new();
@@ -79,6 +127,9 @@ pub(crate) struct WeixinWork<'a> {
     gateway: &'a CapabilityGateway,
     owner: &'a LocalChannelIdentity,
     registry: ProviderRegistry,
+    question_cursor: std::cell::Cell<i64>,
+    result_cursor: std::cell::Cell<i64>,
+    schedule_result_cursor: std::cell::Cell<i64>,
 }
 
 impl<'a> WeixinWork<'a> {
@@ -95,6 +146,9 @@ impl<'a> WeixinWork<'a> {
             gateway,
             owner,
             registry,
+            question_cursor: std::cell::Cell::new(0),
+            result_cursor: std::cell::Cell::new(0),
+            schedule_result_cursor: std::cell::Cell::new(0),
         })
     }
 
@@ -104,11 +158,33 @@ impl<'a> WeixinWork<'a> {
         &self,
         lease: &ChannelReceiverLease,
         mut now: impl FnMut() -> i64,
+        stopping: impl Fn() -> bool,
     ) -> WorkResult<bool> {
         let mut had_work = false;
+        if stopping() {
+            return Ok(false);
+        }
         if let Some(pending) = self.ledger.pending_personal_turn_command(lease, now())? {
             had_work = true;
             self.process_turn_control(lease, &pending.record, &mut now)?;
+        }
+        if stopping() {
+            return Ok(had_work);
+        }
+        if let Some(pending) = self.ledger.pending_personal_mission_answer(lease, now())? {
+            let missions = MissionStore::open_default()?;
+            let registry = Registry::load()?;
+            let responses = PersonalMissionResponses {
+                ledger: self.ledger,
+                missions: &missions,
+                owner: self.owner,
+                workspaces: &registry,
+            };
+            process_mission_answer(&responses, &self.registry, lease, &pending.record, now())?;
+            had_work = true;
+        }
+        if stopping() {
+            return Ok(had_work);
         }
         if let Some(pending) = self
             .ledger
@@ -116,13 +192,44 @@ impl<'a> WeixinWork<'a> {
             .pop()
         {
             had_work = true;
-            if !personal_turn_control::is_turn_control_word(&pending.record.event.text) {
+            if !personal_turn_control::is_turn_control_word(&pending.record.event.text)
+                && !personal_mission_response::is_answer_command_word(&pending.record.event.text)
+            {
                 self.process(lease, &pending.record, &mut now)?;
             }
         }
         let stamp = now();
-        if lease.expires_at.saturating_sub(stamp) < MIN_SEND_LEASE_SECONDS {
+        if stopping() || lease.expires_at.saturating_sub(stamp) < MIN_SEND_LEASE_SECONDS {
             return Ok(had_work);
+        }
+        let mut cursor = self.question_cursor.get();
+        had_work |= weixin_question_notice::enqueue_waiting_questions(
+            self.ledger,
+            lease,
+            self.owner,
+            &mut cursor,
+            stamp,
+        )?;
+        self.question_cursor.set(cursor);
+        if let Some(pending) = self.ledger.pending_weixin_question_delivery(lease, stamp)? {
+            WeixinDelivery::new(self.ledger, self.secrets)
+                .send_weixin_question_notice(lease, &pending, self.owner, now)?;
+            return Ok(true);
+        }
+        let mut cursor = self.result_cursor.get();
+        had_work |=
+            self.ledger
+                .enqueue_weixin_candidate_results(lease, self.owner, &mut cursor, stamp)?;
+        self.result_cursor.set(cursor);
+        let mut cursor = self.schedule_result_cursor.get();
+        had_work |=
+            self.ledger
+                .enqueue_weixin_schedule_results(lease, self.owner, &mut cursor, stamp)?;
+        self.schedule_result_cursor.set(cursor);
+        if let Some(pending) = self.ledger.pending_weixin_result_delivery(lease, stamp)? {
+            WeixinDelivery::new(self.ledger, self.secrets)
+                .send_weixin_result_notice(lease, &pending, self.owner, now)?;
+            return Ok(true);
         }
         if let Some(pending) = self.ledger.pending_channel_outbox(lease, stamp, 1)?.pop() {
             had_work = true;
@@ -131,7 +238,11 @@ impl<'a> WeixinWork<'a> {
                 &lease.instance_id,
                 &pending.intent.source_event_id,
             )?;
-            if pending.intent.delivery_id.starts_with("imindexfiles-") {
+            if pending
+                .intent
+                .delivery_id
+                .starts_with(INDEX_FILES_DELIVERY_PREFIX)
+            {
                 if lease.expires_at.saturating_sub(stamp) >= MIN_FILES_LEASE_SECONDS {
                     delivery.send_index_files_part(
                         lease,
@@ -177,7 +288,19 @@ impl<'a> WeixinWork<'a> {
             if inbox.reply_context_handle.is_none() {
                 return Err(CONTROL_UNAVAILABLE.into());
             }
-            if !self.ledger.has_personal_turn_reply(&inbox.request_id)? {
+            if personal_turn_control::parse_new_command(&event.text).is_some() {
+                self.create_chat(lease, event_id, now)?;
+            } else if personal_turn_control::is_context_command(&event.text)
+                || personal_turn_control::is_list_command(&event.text)
+                || personal_turn_control::parse_switch_command(&event.text).is_some()
+            {
+                self.ledger.freeze_personal_context_reply(
+                    &self.registry,
+                    lease,
+                    event_id,
+                    now(),
+                )?;
+            } else if !self.ledger.has_personal_turn_reply(&inbox.request_id)? {
                 let reply = if personal_turn_control::is_turn_command(&event.text) {
                     self.ledger
                         .issue_personal_turn_ref(&self.registry, lease, event_id, now())?
@@ -196,7 +319,39 @@ impl<'a> WeixinWork<'a> {
                         .claim_personal_turn_stop(&self.registry, lease, event_id, now())?
                     {
                         self.ledger.validate_channel_receiver(lease, now())?;
-                        let _ = personal_chat::interrupt(self.ledger, &profile, &turn_id);
+                        let started = std::time::Instant::now();
+                        let result = personal_chat::interrupt_from_channel(
+                            self.ledger,
+                            &profile,
+                            &turn_id,
+                            lease,
+                            event_id,
+                            &mut *now,
+                        );
+                        let (level, outcome) = match result.as_ref().map_err(String::as_str) {
+                            Ok(_) => ("info", "executor_acknowledged"),
+                            Err("PERSONAL_CHAT_SESSION_UNAVAILABLE") => {
+                                ("warn", "owner_unavailable")
+                            }
+                            Err(CONTROL_UNAVAILABLE) => ("warn", "dispatch_guard_denied"),
+                            Err("CODEX_RPC_WRITER_UNAVAILABLE" | "CODEX_RPC_DISCONNECTED") => {
+                                ("warn", "transport_unavailable")
+                            }
+                            Err("CODEX_RPC_REJECTED") => ("warn", "provider_rejected"),
+                            Err(
+                                "SESSION_CONTROLLER_UNAVAILABLE" | "CODEX_RPC_OUTCOME_UNCERTAIN",
+                            ) => ("warn", "acknowledgement_unknown"),
+                            Err(_) => ("warn", "unconfirmed"),
+                        };
+                        crate::approval::manager::append_event_log(
+                            level,
+                            &format!(
+                                "weixin_turn_stop request={} outcome={} elapsed_ms={}",
+                                inbox.request_id,
+                                outcome,
+                                started.elapsed().as_millis(),
+                            ),
+                        );
                     }
                     // Reconstruct the outward status exclusively from the
                     // exact native evidence, even if the API call timed out.
@@ -218,6 +373,70 @@ impl<'a> WeixinWork<'a> {
         self.ledger
             .finish_channel_inbox(lease, now(), event_id, outcome)?;
         Ok(())
+    }
+
+    fn create_chat(
+        &self,
+        lease: &ChannelReceiverLease,
+        event_id: &str,
+        now: &mut impl FnMut() -> i64,
+    ) -> WorkResult<()> {
+        use crate::runtime::acp::deepseek_chat_only;
+
+        let stamp = now();
+        let Some(creation) =
+            self.ledger
+                .prepare_weixin_chat_creation(&self.registry, lease, event_id, stamp)?
+        else {
+            return Ok(());
+        };
+        let Some(scope) = creation.scope else {
+            return self.ledger.finish_weixin_chat_creation(
+                lease,
+                event_id,
+                WeixinChatCreationOutcome::WorkspaceUnavailable,
+                now(),
+            );
+        };
+        if lease.expires_at.saturating_sub(stamp) < MIN_CREATE_LEASE_SECONDS {
+            return Err("CHANNEL_CHAT_CREATE_RENEWAL_NEEDED".into());
+        }
+        let created = personal_chat::create_for_provider(
+            self.ledger,
+            &creation.installation_id,
+            &creation.local_principal_id,
+            &creation.request_id,
+            creation.route,
+            deepseek_chat_only::POLICY_VERSION,
+            &deepseek_chat_only::policy_hash(),
+            &creation.provider_id,
+            scope,
+        );
+        let outcome = match &created {
+            Ok(session) => WeixinChatCreationOutcome::Created(
+                session["session"]["session_id"]
+                    .as_str()
+                    .ok_or("PERSONAL_CHAT_CREATE_RECEIPT_INVALID")?,
+            ),
+            Err(error) if error == "PERSONAL_CHAT_CREATE_STORE_UNAVAILABLE" => {
+                return Err("PERSONAL_CHAT_CREATE_STORE_UNAVAILABLE".into());
+            }
+            Err(error) if error == "PERSONAL_CHAT_CREATE_INDETERMINATE" => {
+                WeixinChatCreationOutcome::Unconfirmed
+            }
+            Err(error)
+                if matches!(
+                    error.as_str(),
+                    "DEEPSEEK_CHAT_ONLY_MODEL_SOURCE_REQUIRED"
+                        | "DEEPSEEK_HARNESS_SOURCE_UNAVAILABLE"
+                ) =>
+            {
+                WeixinChatCreationOutcome::ModelSourceRequired
+            }
+            Err(_) => WeixinChatCreationOutcome::Unavailable,
+        };
+        self.ledger
+            .finish_weixin_chat_creation(lease, event_id, outcome, now())
     }
 
     fn process(
@@ -245,7 +464,11 @@ impl<'a> WeixinWork<'a> {
             PersonalText::Chat(admitted) => admitted,
             PersonalText::Ignore => return finish(now(), ChannelInboxOutcome::Ignored),
             PersonalText::Mission => return finish(now(), ChannelInboxOutcome::Ignored),
-            PersonalText::Index { grant_id } => {
+            PersonalText::WorkspaceSelection => {
+                let outcome = self.reply_workspace_selection(lease, inbox, now())?;
+                return finish(now(), outcome);
+            }
+            PersonalText::Develop { grant_id } => {
                 let workspaces = Registry::load()?;
                 let result: WorkResult<()> = (|| {
                     let request = self.ledger.queue_personal_mission_event(
@@ -258,12 +481,10 @@ impl<'a> WeixinWork<'a> {
                             grant_id,
                             revision: 1,
                         },
-                        WorkspaceOperationClass::ReadOnly,
+                        WorkspaceOperationClass::CandidateOnly,
                         now(),
                     )?;
-                    self.ledger.create_from_index_request(
-                        &MissionStore::open_default()?,
-                        &WorkflowStore::open_default()?,
+                    self.ledger.create_native_weixin_mission(
                         self.owner,
                         &workspaces,
                         &request.request_id,
@@ -282,7 +503,76 @@ impl<'a> WeixinWork<'a> {
                 })();
                 return match result {
                     Ok(()) => finish(now(), ChannelInboxOutcome::Completed),
-                    Err(error) if denied_index_request(&error.to_string()) => {
+                    Err(error) if denied_workspace_request(&error.to_string()) => {
+                        let outcome = self.reply_workspace_selection(lease, inbox, now())?;
+                        finish(now(), outcome)
+                    }
+                    Err(error) => Err(error),
+                };
+            }
+            instruction @ (PersonalText::Index { .. } | PersonalText::Check { .. }) => {
+                let (grant_id, check) = match instruction {
+                    PersonalText::Index { grant_id } => (grant_id, false),
+                    PersonalText::Check { grant_id } => (grant_id, true),
+                    _ => unreachable!(),
+                };
+                let workspaces = Registry::load()?;
+                let request = match self.ledger.queue_personal_mission_event(
+                    &self.registry,
+                    lease,
+                    &event.external_event_id,
+                    self.owner,
+                    &workspaces,
+                    &WorkspaceGrantRef {
+                        grant_id,
+                        revision: 1,
+                    },
+                    WorkspaceOperationClass::ReadOnly,
+                    now(),
+                ) {
+                    Ok(request) => request,
+                    Err(error) if denied_workspace_request(&error.to_string()) => {
+                        let outcome = self.reply_workspace_selection(lease, inbox, now())?;
+                        return finish(now(), outcome);
+                    }
+                    Err(error) => return Err(error),
+                };
+                let result: WorkResult<()> = (|| {
+                    let missions = MissionStore::open_default()?;
+                    let workflows = WorkflowStore::open_default()?;
+                    if check {
+                        self.ledger.create_from_check_request(
+                            &missions,
+                            &workflows,
+                            self.owner,
+                            &workspaces,
+                            &request.request_id,
+                            now(),
+                        )?;
+                    } else {
+                        self.ledger.create_from_index_request(
+                            &missions,
+                            &workflows,
+                            self.owner,
+                            &workspaces,
+                            &request.request_id,
+                            now(),
+                        )?;
+                    }
+                    self.ledger.reserve_personal_mission_reply(
+                        lease,
+                        inbox,
+                        self.owner,
+                        &workspaces,
+                        &self.registry,
+                        WEIXIN_QUERY_TEXT_LIMIT,
+                        now(),
+                    )?;
+                    Ok(())
+                })();
+                return match result {
+                    Ok(()) => finish(now(), ChannelInboxOutcome::Completed),
+                    Err(error) if denied_workspace_request(&error.to_string()) => {
                         finish(now(), ChannelInboxOutcome::Ignored)
                     }
                     Err(error) => Err(error),
@@ -416,18 +706,75 @@ impl<'a> WeixinWork<'a> {
             }
         }
     }
+    fn reply_workspace_selection(
+        &self,
+        lease: &ChannelReceiverLease,
+        inbox: &ChannelInboxRecord,
+        now: i64,
+    ) -> WorkResult<ChannelInboxOutcome> {
+        use super::contracts::ConversationKind;
+
+        let event = &inbox.event;
+        let Some(route) = self.ledger.weixin_active_route(
+            &lease.instance_id,
+            &self.owner.installation_id,
+            &self.owner.local_principal_id,
+            lease.generation,
+            self.secrets,
+        )?
+        else {
+            return Ok(ChannelInboxOutcome::Ignored);
+        };
+        if event.conversation_kind != ConversationKind::Direct
+            || event.external_thread_id.is_some()
+            || !event.attachment_handles.is_empty()
+            || event.external_sender_id != route.endpoint.external_sender_id
+            || event.external_conversation_id != route.endpoint.external_conversation_id
+        {
+            return Ok(ChannelInboxOutcome::Ignored);
+        }
+        let result = (|| -> WorkResult<()> {
+            self.ledger.admit_personal_mission_query_event(
+                &self.registry,
+                lease,
+                &event.external_event_id,
+                now,
+            )?;
+            self.ledger.reserve_personal_mission_reply(
+                lease,
+                inbox,
+                self.owner,
+                &Registry::default(),
+                &self.registry,
+                WEIXIN_QUERY_TEXT_LIMIT,
+                now,
+            )?;
+            Ok(())
+        })();
+        match result {
+            Ok(()) => Ok(ChannelInboxOutcome::Completed),
+            Err(error) if denied_workspace_request(&error.to_string()) => {
+                Ok(ChannelInboxOutcome::Ignored)
+            }
+            Err(error) => Err(error),
+        }
+    }
 }
 
-fn denied_index_request(code: &str) -> bool {
+pub(crate) fn denied_workspace_request(code: &str) -> bool {
     matches!(
         code,
         QUERY_UNAVAILABLE
             | "CHANNEL_ACTION_DENIED"
             | "CHANNEL_ADMISSION_DENIED"
+            | "CHANNEL_ADMISSION_STALE"
             | "CHANNEL_ENDPOINT_BINDING_NOT_FOUND"
+            | "CHANNEL_ENDPOINT_BINDING_MISMATCH"
+            | "CHANNEL_PRINCIPAL_BINDING_NOT_FOUND"
             | "CHANNEL_PRINCIPAL_BINDING_DENIED"
             | "PERSONAL_MISSION_OWNER_MISMATCH"
             | "PERSONAL_MISSION_SOURCE_INVALID"
+            | "PERSONAL_WORKSPACE_CHECK_INVALID"
             | "CHANNEL_WORKSPACE_GRANT_UNAVAILABLE"
             | "CHANNEL_WORKSPACE_GRANT_STALE"
             | "CHANNEL_WORKSPACE_GRANT_ROUTE_CHANGED"

@@ -5,8 +5,10 @@ use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBe
 use sha2::{Digest, Sha256};
 
 use super::channel_records::{require_live_lease, ChannelReceiverLease};
+use super::channel_session_profiles::PersonalChatExecutionScope;
 use super::channel_workspace_grants::{
-    resolve_channel_workspace_grant_on, WorkspaceGrantRef, WorkspaceOperationClass,
+    native_candidate_grant_identity, resolve_channel_workspace_grant_on, WorkspaceGrantRef,
+    WorkspaceOperationClass,
 };
 use super::{channel_bindings, LocalRunLedger};
 use crate::channels::contracts::{
@@ -23,6 +25,7 @@ use crate::workspace_registry::Registry;
 
 type StoreResult<T> = Result<T, Box<dyn Error>>;
 pub(super) const SOURCE_CLIENT: &str = "personal-im";
+pub(crate) const NATIVE_SOURCE_CLIENT: &str = "personal-im-native";
 const REFERENCE_PREFIX: &str = "personal-mission:";
 
 pub(super) fn migrate(connection: &Connection) -> StoreResult<()> {
@@ -43,8 +46,37 @@ pub(super) fn migrate(connection: &Connection) -> StoreResult<()> {
             mission_id TEXT UNIQUE,
             CHECK((intent_sha256 IS NULL)=(intent_json IS NULL)),
             CHECK(mission_id IS NULL OR intent_json IS NOT NULL)
+         );
+         CREATE TABLE IF NOT EXISTS channel_personal_mission_executors (
+            request_id TEXT PRIMARY KEY REFERENCES channel_personal_mission_requests(request_id),
+            executor TEXT NOT NULL,
+            source_session_id TEXT REFERENCES managed_sessions(session_id)
          );",
     )?;
+    Ok(())
+}
+
+pub(super) fn ensure_executor_source_session(connection: &Connection) -> StoreResult<()> {
+    fn has_source_session(connection: &Connection) -> rusqlite::Result<bool> {
+        connection.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('channel_personal_mission_executors')
+              WHERE name='source_session_id')",
+            [],
+            |row| row.get(0),
+        )
+    }
+    if has_source_session(connection)? {
+        return Ok(());
+    }
+    let tx = Transaction::new_unchecked(connection, TransactionBehavior::Immediate)?;
+    if !has_source_session(&tx)? {
+        tx.execute(
+            "ALTER TABLE channel_personal_mission_executors
+             ADD COLUMN source_session_id TEXT REFERENCES managed_sessions(session_id)",
+            [],
+        )?;
+    }
+    tx.commit()?;
     Ok(())
 }
 
@@ -103,6 +135,59 @@ impl FrozenMissionIntent {
 }
 
 impl LocalRunLedger {
+    pub(crate) fn create_native_weixin_mission(
+        &self,
+        owner: &LocalChannelIdentity,
+        registry: &Registry,
+        request_id: &str,
+        now: i64,
+    ) -> StoreResult<MissionView> {
+        let workspace = {
+            let mut connection = self.connection()?;
+            let tx = connection.transaction()?;
+            let request = required_request_on(&tx, request_id)?;
+            let (source, root) = revalidate_source_on(self, &tx, owner, registry, &request, now)?;
+            if source.provider_id != "weixin"
+                || request.operation != WorkspaceOperationClass::CandidateOnly
+            {
+                return Err("PERSONAL_MISSION_SOURCE_INVALID".into());
+            }
+            let event = super::personal_turn_control::persisted_event(
+                &tx,
+                &source.instance_id,
+                &source.external_event_id,
+            )?;
+            let (grant_id, objective) =
+                crate::channels::personal_text_dispatch::parse_develop_command(&event.text)
+                    .ok_or("PERSONAL_MISSION_SOURCE_INVALID")?;
+            if grant_id != request.grant.grant_id {
+                return Err("PERSONAL_MISSION_SOURCE_INVALID".into());
+            }
+            MissionIntentInput {
+                idempotency_key: request.managed_ref,
+                source_client: NATIVE_SOURCE_CLIENT.into(),
+                source_reference: request_id.to_owned(),
+                source_message_refs: vec![source.external_event_id],
+                context_summary: String::new(),
+                title: objective.chars().take(80).collect(),
+                objective: objective.into(),
+                workspace: crate::mission::MissionWorkspace {
+                    root,
+                    permission_mode: "workspace_write".into(),
+                    execution_mode: "native_tools".into(),
+                    adjustment_mode: crate::mission::MissionAdjustmentMode::ConfirmChanges,
+                    read_scope: vec![".".into()],
+                    write_scope: vec![".".into()],
+                },
+                acceptance_criteria: Vec::new(),
+            }
+        };
+        self.freeze_personal_mission_intent(request_id, owner, registry, &workspace, now)?;
+        let mission = entry::create(&workspace)?;
+        self.link_personal_mission_receipt(request_id, &mission)?;
+        Ok(mission)
+    }
+
     /// Read before classifying a recovered event. History does not authorize a send or execution.
     pub(crate) fn personal_inbox_purpose(
         &self,
@@ -128,7 +213,7 @@ impl LocalRunLedger {
         require_live_lease(&tx, lease, now)?;
         let request_id = inbound_request_id(&lease.instance_id, event_id)?;
         freeze_purpose_on(&tx, &request_id, PersonalInboxPurpose::Chat)?;
-        let (_, admitted) = channel_bindings::admit_channel_event_on(
+        let (created, mut admitted) = channel_bindings::admit_channel_event_on(
             &tx,
             providers,
             &lease.instance_id,
@@ -137,6 +222,22 @@ impl LocalRunLedger {
             now,
         )?;
         require_personal_source(&admitted, lease)?;
+        if created {
+            if let Some(profile) =
+                super::personal_chat_selection::selected_profile_before(self, &tx, &admitted)?
+            {
+                admitted.managed_session_id = profile.binding.session_id;
+                tx.execute(
+                    "UPDATE channel_admissions SET managed_session_id=?2,record_json=?3
+                     WHERE request_id=?1",
+                    params![
+                        admitted.request_id,
+                        admitted.managed_session_id,
+                        serde_json::to_string(&admitted)?
+                    ],
+                )?;
+            }
+        }
         tx.commit()?;
         Ok(admitted)
     }
@@ -188,7 +289,21 @@ impl LocalRunLedger {
             }
             request = prior;
         } else {
-            revalidate_source_on(self, &tx, owner, registry, &request, now)?;
+            let (_, root) = revalidate_source_on(self, &tx, owner, registry, &request, now)?;
+            if let Some(profile) =
+                super::personal_chat_selection::selected_profile_before(self, &tx, &admitted)?
+            {
+                if let PersonalChatExecutionScope::Workspace {
+                    grant: pinned_grant,
+                    canonical_root,
+                    access,
+                } = &profile.create_binding.scope
+                {
+                    if pinned_grant != grant || canonical_root != &root || *access != operation {
+                        return Err("CHANNEL_WORKSPACE_GRANT_STALE".into());
+                    }
+                }
+            }
             tx.execute(
                 "INSERT INTO channel_personal_mission_requests
                  (request_id,managed_ref,grant_id,grant_revision,operation,source_fingerprint)
@@ -202,6 +317,20 @@ impl LocalRunLedger {
                     request.source_fingerprint
                 ],
             )?;
+            if admitted.provider_id == "weixin"
+                && operation == WorkspaceOperationClass::CandidateOnly
+            {
+                let event = super::personal_turn_control::persisted_event(
+                    &tx,
+                    &admitted.instance_id,
+                    &admitted.external_event_id,
+                )?;
+                if crate::channels::personal_text_dispatch::parse_develop_command(&event.text)
+                    .is_some_and(|(id, _)| id == grant.grant_id)
+                {
+                    insert_native_weixin_target(self, &tx, &admitted)?;
+                }
+            }
         }
         tx.commit()?;
         Ok(request)
@@ -220,14 +349,24 @@ impl LocalRunLedger {
         let mut connection = self.connection()?;
         let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let mut request = required_request_on(&tx, request_id)?;
-        let (_, source_root) = revalidate_source_on(self, &tx, owner, registry, &request, now)?;
+        let (source, source_root) =
+            revalidate_source_on(self, &tx, owner, registry, &request, now)?;
         validate_intent_identity(&request, input)?;
+        let same_root = crate::workspace_registry::paths_equal(&input.workspace.root, &source_root);
         if input.workspace.permission_mode != "workspace_write"
-            || match request.operation {
-                WorkspaceOperationClass::ReadOnly => {
-                    input.workspace.root != source_root || !input.workspace.write_scope.is_empty()
+            || match (request.operation, input.source_client.as_str()) {
+                (WorkspaceOperationClass::ReadOnly, _) => {
+                    !same_root || !input.workspace.write_scope.is_empty()
                 }
-                WorkspaceOperationClass::CandidateOnly => input.workspace.root == source_root,
+                (WorkspaceOperationClass::CandidateOnly, NATIVE_SOURCE_CLIENT) => {
+                    !same_root
+                        || input.workspace.execution_mode != "native_tools"
+                        || input.workspace.adjustment_mode
+                            != crate::mission::MissionAdjustmentMode::ConfirmChanges
+                        || input.workspace.read_scope != ["."]
+                        || input.workspace.write_scope != ["."]
+                }
+                (WorkspaceOperationClass::CandidateOnly, _) => same_root,
             }
         {
             return Err("PERSONAL_MISSION_INTENT_SCOPE_MISMATCH".into());
@@ -240,6 +379,17 @@ impl LocalRunLedger {
         } else {
             entry::validate(input)?;
             let sha256 = entry::fingerprint(input)?;
+            if input.source_client == NATIVE_SOURCE_CLIENT {
+                let already_pinned: bool = tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM channel_personal_mission_executors WHERE request_id=?1)",
+                    [request_id],
+                    |row| row.get(0),
+                )?;
+                // A request queued by an older version may still need its first pin.
+                if !already_pinned {
+                    insert_native_weixin_target(self, &tx, &source)?;
+                }
+            }
             tx.execute(
                 "UPDATE channel_personal_mission_requests SET intent_json=?2,intent_sha256=?3
                  WHERE request_id=?1 AND intent_json IS NULL",
@@ -271,7 +421,10 @@ impl LocalRunLedger {
             .handoff
             .as_ref()
             .ok_or("PERSONAL_MISSION_RECEIPT_MISMATCH")?;
-        if handoff.source_client != SOURCE_CLIENT
+        let intent = request
+            .frozen_intent()?
+            .ok_or("PERSONAL_MISSION_INTENT_NOT_FROZEN")?;
+        if handoff.source_client != intent.source_client
             || handoff.idempotency_key != request.managed_ref
             || handoff.source_reference != request.request_id
             || handoff.request_sha256 != *digest
@@ -294,6 +447,107 @@ impl LocalRunLedger {
         tx.commit()?;
         Ok(request)
     }
+}
+
+pub(crate) fn weixin_native_draft_target(
+    mission: &MissionView,
+    live: bool,
+) -> StoreResult<crate::scheduler::scheduled_mission::ScheduledDraftTarget> {
+    use crate::{channels::local_identity, store::paths::agent_home};
+
+    let handoff = mission
+        .handoff
+        .as_ref()
+        .ok_or("PERSONAL_MISSION_SOURCE_INVALID")?;
+    let owner = local_identity::load(&agent_home())?.ok_or("PERSONAL_MISSION_SOURCE_INVALID")?;
+    let ledger = LocalRunLedger::open_default()?;
+    let mut connection = ledger.connection()?;
+    let tx = connection.transaction()?;
+    let request = required_request_on(&tx, &handoff.source_reference)?;
+    let frozen = request
+        .frozen
+        .as_ref()
+        .ok_or("PERSONAL_MISSION_INTENT_NOT_FROZEN")?;
+    let intent = frozen.decode(&request)?;
+    if request.mission_id.as_deref() != Some(&mission.mission_id)
+        || handoff.idempotency_key != intent.idempotency_key
+        || handoff.request_sha256 != frozen.sha256
+        || handoff.source_client != NATIVE_SOURCE_CLIENT
+        || intent.source_client != NATIVE_SOURCE_CLIENT
+    {
+        return Err("PERSONAL_MISSION_SOURCE_INVALID".into());
+    }
+    let source = if live {
+        let registry = Registry::load()?;
+        let now = chrono::Utc::now().timestamp();
+        revalidate_source_on(&ledger, &tx, &owner, &registry, &request, now)?.0
+    } else {
+        channel_bindings::read_admission(&tx, &request.request_id)?
+            .ok_or("PERSONAL_MISSION_SOURCE_INVALID")?
+    };
+    let endpoint = personal_endpoint_for_admission(&source);
+    let (project_id, workspace_id, root) = native_candidate_grant_identity(
+        &tx,
+        &owner,
+        &request.grant,
+        &endpoint,
+        source.instance_generation,
+    )?;
+    if source.provider_id != "weixin"
+        || !crate::workspace_registry::paths_equal(&intent.workspace.root, &root)
+    {
+        return Err("PERSONAL_MISSION_SOURCE_INVALID".into());
+    }
+    let executor: String = tx.query_row(
+        "SELECT executor FROM channel_personal_mission_executors WHERE request_id=?1",
+        [&request.request_id],
+        |row| row.get(0),
+    )?;
+    Ok(crate::scheduler::scheduled_mission::ScheduledDraftTarget {
+        occurrence_id: request.request_id,
+        mission_id: mission.mission_id.clone(),
+        schedule_id: String::new(),
+        project_id,
+        workspace_id,
+        workspace: intent.workspace,
+        title: intent.title,
+        objective: intent.objective,
+        acceptance_criteria: intent.acceptance_criteria,
+        frozen_target_sha256: frozen.sha256.clone(),
+        personal_executor: Some(executor),
+    })
+}
+
+fn insert_native_weixin_target(
+    ledger: &LocalRunLedger,
+    connection: &Connection,
+    source: &AdmittedRequest,
+) -> StoreResult<()> {
+    let profile = match super::personal_chat_selection::selected_profile_before(
+        ledger, connection, source,
+    )? {
+        Some(profile) => profile,
+        None => super::channel_session_profiles::read_owned_profile(
+            ledger,
+            connection,
+            &source.managed_session_id,
+            &source.installation_id,
+            &source.local_principal_id,
+        )?
+        .ok_or("PERSONAL_MISSION_SOURCE_INVALID")?,
+    };
+    let executor = match profile.binding.runtime_provider.as_str() {
+        crate::runtime::PROVIDER_CODEX => crate::runtime::PROVIDER_CODEX,
+        crate::session_service::runtime::claude::PROVIDER => "acp.claude",
+        crate::session_service::runtime::deepseek_harness::PROVIDER => "acp.deepseek-harness",
+        _ => return Err("PERSONAL_MISSION_SOURCE_INVALID".into()),
+    };
+    connection.execute(
+        "INSERT INTO channel_personal_mission_executors(request_id,executor,source_session_id)
+         VALUES(?1,?2,?3)",
+        params![source.request_id, executor, profile.binding.session_id],
+    )?;
+    Ok(())
 }
 
 /// All `_on` reads are historical unless the caller explicitly uses revalidation.
@@ -371,7 +625,7 @@ pub(super) fn read_purpose_on(
 }
 
 pub(super) fn freeze_purpose_on(
-    tx: &Transaction<'_>,
+    tx: &Connection,
     request_id: &str,
     expected: PersonalInboxPurpose,
 ) -> StoreResult<()> {
@@ -556,7 +810,10 @@ fn validate_intent_identity(
     request: &PersonalMissionRequest,
     input: &MissionIntentInput,
 ) -> StoreResult<()> {
-    if input.source_client != SOURCE_CLIENT
+    let source_allowed = input.source_client == SOURCE_CLIENT
+        || (request.operation == WorkspaceOperationClass::CandidateOnly
+            && input.source_client == NATIVE_SOURCE_CLIENT);
+    if !source_allowed
         || input.source_reference != request.request_id
         || input.idempotency_key != request.managed_ref
     {

@@ -134,8 +134,10 @@ fn dispatch(
         )
         .map_err(|_| UNAVAILABLE)?
         .ok_or(UNAVAILABLE)?;
-    // A05 is the only operation in this integration candidate.
-    let access_classes = [WorkspaceOperationClass::ReadOnly];
+    let access_classes = [
+        WorkspaceOperationClass::ReadOnly,
+        WorkspaceOperationClass::CandidateOnly,
+    ];
     let registry = Registry::load().map_err(|_| UNAVAILABLE)?;
     let now = now_seconds();
     if now < 0 {

@@ -452,6 +452,7 @@ pub(crate) fn scheduled_mission_notification(
     }
     let (title, summary) = match status {
         "candidate_ready" => ("定时协作任务已生成候选", "候选结果和项目检查已就绪"),
+        "read_only_ready" => ("定时只读检查已完成", "只读检查结果已通过独立复核"),
         "needs_attention" => ("定时协作任务需要处理", "任务已暂停，等待人工检查或接管"),
         "failed" => ("定时协作任务失败", "任务未能完成，请检查失败原因后恢复"),
         "skipped" => ("定时协作任务已跳过", "任务未运行，请检查计划状态"),
@@ -646,6 +647,7 @@ mod tests {
             let link = format!("himind-agent://open?open=mission&mission_id={mission_id}");
             for status in [
                 "candidate_ready",
+                "read_only_ready",
                 "needs_attention",
                 "failed",
                 "skipped",

@@ -43,7 +43,7 @@ pub(crate) fn current_provider_pin(
     pin_executable(provider_id, &executable, &reported_version)
 }
 
-fn supported_execution_providers() -> [(&'static str, &'static str); 3] {
+pub(crate) fn supported_execution_providers() -> [(&'static str, &'static str); 3] {
     [
         (
             super::runtime::deepseek_harness::PROVIDER,
@@ -64,10 +64,18 @@ pub(crate) fn execution_provider_choices() -> Vec<Value> {
             json!({
                 "provider_id": provider_id,
                 "label": label,
-                "available": current_provider_pin(provider_id).is_ok(),
+                "available": current_provider_pin(provider_id).is_ok()
+                    && require_create_prerequisites(provider_id).is_ok(),
             })
         })
         .collect()
+}
+
+fn require_create_prerequisites(provider_id: &str) -> Result<(), String> {
+    if provider_id == super::runtime::deepseek_harness::PROVIDER {
+        crate::app::ai_provider_import::deepseek_harness::require_registered_source()?;
+    }
+    Ok(())
 }
 
 pub(crate) fn current_claude_provider_identity(
@@ -185,6 +193,37 @@ pub(crate) fn interrupt(
     runtime_for_profile(ledger, profile)?.interrupt(&profile.binding.session_id, expected_turn_id)
 }
 
+/// A remote stop is bound to the original channel event and its receive lease.
+/// The provider owner obtains the durable fence only around its enqueue.
+pub(crate) fn interrupt_from_channel(
+    ledger: &LocalRunLedger,
+    profile: &PersonalChatExecutionProfile,
+    expected_turn_id: &str,
+    lease: &crate::store::local_runs::channel_records::ChannelReceiverLease,
+    event_id: &str,
+    clock: impl FnOnce() -> i64,
+) -> Result<Value, String> {
+    let session_id = &profile.binding.session_id;
+    let authorize_enqueue = || {
+        ledger
+            .guard_personal_turn_stop_dispatch(lease, event_id, profile, expected_turn_id, clock)
+            .map_err(|_| {
+                crate::store::local_runs::personal_turn_control::CONTROL_UNAVAILABLE.into()
+            })
+    };
+    match runtime_for_profile(ledger, profile)? {
+        PersonalChatRuntime::DeepSeek(runtime) => {
+            runtime.interrupt_guarded(session_id, expected_turn_id, authorize_enqueue)
+        }
+        PersonalChatRuntime::Claude(runtime) => {
+            runtime.interrupt_guarded(session_id, expected_turn_id, authorize_enqueue)
+        }
+        PersonalChatRuntime::Codex(runtime) => {
+            runtime.interrupt_from_channel(session_id, expected_turn_id, lease, event_id)
+        }
+    }
+}
+
 enum PersonalChatRuntime {
     DeepSeek(super::runtime::deepseek_harness::PersonalChatRuntime),
     Claude(super::runtime::claude::PersonalChatRuntime),
@@ -283,6 +322,7 @@ pub(crate) fn create(
         policy_version,
         policy_sha256,
         super::runtime::deepseek_harness::PROVIDER,
+        PersonalChatExecutionScope::ChatOnlyNoWorkspace,
     )
 }
 
@@ -297,13 +337,22 @@ pub(crate) fn create_for_provider(
     policy_version: u16,
     policy_sha256: &str,
     provider_id: &str,
+    scope: PersonalChatExecutionScope,
 ) -> Result<Value, String> {
     let provider = current_provider_pin(provider_id)?;
+    if provider_id == super::runtime::deepseek_harness::PROVIDER
+        && ledger
+            .session_request(request_id)
+            .map_err(safe_store_error)?
+            .is_none()
+    {
+        require_create_prerequisites(provider_id)?;
+    }
     let provider_id = provider_id.to_owned();
     let create_binding = PersonalChatCreateBinding {
         execution_provider: Some(provider),
         channel_route: Some(channel_route),
-        scope: PersonalChatExecutionScope::ChatOnlyNoWorkspace,
+        scope,
     };
     let ledger_for_create = ledger.clone();
     let installation_for_create = installation_id.to_owned();

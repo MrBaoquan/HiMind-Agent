@@ -157,6 +157,12 @@ pub(crate) fn scan_once(
     options: &Options,
     store: &MissionStore,
 ) -> Result<Vec<(String, String)>, Box<dyn Error>> {
+    let mut publication_errors = Vec::new();
+    for mission_id in store.pending_personal_candidate_publications(SCAN_LIMIT)? {
+        if let Err(error) = recover_personal_candidate_publication(store, &mission_id) {
+            publication_errors.push((mission_id, error.to_string()));
+        }
+    }
     for mission in store.list(SCAN_LIMIT)? {
         if let Err(error) = crate::app::mission_commands::recover_mission_coordination(
             options,
@@ -169,18 +175,38 @@ pub(crate) fn scan_once(
             );
         }
     }
-    scan_with(
+    publication_errors.extend(scan_with(
         store,
         |mission_id| {
-            crate::app::mission_dispatch::dispatch_next(gateway, options, mission_id)
-                .map(|_| ())
-                .map_err(|error| error.to_string())
+            crate::app::mission_dispatch::dispatch_next_from_supervisor(
+                gateway, options, store, mission_id,
+            )
+            .map(|_| ())
+            .map_err(|error| error.to_string())
         },
         |mission_id| {
             crate::app::mission_commands::generate_mission_follow_up_sync(options, mission_id)
                 .map(|_| ())
         },
-    )
+    )?);
+    Ok(publication_errors)
+}
+
+fn recover_personal_candidate_publication(
+    store: &MissionStore,
+    mission_id: &str,
+) -> Result<(), Box<dyn Error>> {
+    let mission = store.get(mission_id)?;
+    let prepared = store
+        .scheduled_completion_preparation(mission_id)?
+        .ok_or("completed Mission has no frozen result evidence")?;
+    let lease = crate::workspace_lease::RuntimeLeaseGuard::acquire(
+        std::path::Path::new(&mission.workspace.root),
+        &format!("personal-candidate-completion:{mission_id}"),
+        120,
+    )?;
+    let result = crate::mission::completion::publish(&mission, &prepared, lease.lease_id())?;
+    store.record_personal_candidate_publication(&mission, &result)
 }
 
 /// Scan with injected dispatch and follow-up functions. Production uses the

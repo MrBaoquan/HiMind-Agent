@@ -159,6 +159,17 @@ impl PersonalChatRuntime {
         self.0.start(session, request)
     }
 
+    pub(in crate::session_service) fn interrupt_guarded<G>(
+        &self,
+        session_id: &str,
+        expected_turn_id: &str,
+        authorize_enqueue: impl FnOnce() -> Result<G, String>,
+    ) -> Result<Value, String> {
+        let session = self.0.personal_profile(session_id)?.binding;
+        self.0
+            .interrupt_guarded(&session, expected_turn_id, authorize_enqueue)
+    }
+
     pub(in crate::session_service) fn interrupt(
         &self,
         session_id: &str,
@@ -220,6 +231,15 @@ impl Owner {
         session: &SessionRuntimeReference,
         expected: &str,
     ) -> Result<Value, String> {
+        self.interrupt_guarded(session, expected, || Ok(()))
+    }
+
+    fn interrupt_guarded<G>(
+        &self,
+        session: &SessionRuntimeReference,
+        expected: &str,
+        authorize_enqueue: impl FnOnce() -> Result<G, String>,
+    ) -> Result<Value, String> {
         let (send, receive) = mpsc::channel();
         {
             let active = self.active_now()?;
@@ -227,6 +247,7 @@ impl Owner {
                 .get(&session.session_id)
                 .filter(|entry| entry.turn == expected)
                 .ok_or("DEEPSEEK_HARNESS_TURN_NOT_OWNED")?;
+            let _authorization = authorize_enqueue()?;
             turn.cancel
                 .try_send(send)
                 .map_err(|_| "DEEPSEEK_HARNESS_STOP_UNAVAILABLE")?;

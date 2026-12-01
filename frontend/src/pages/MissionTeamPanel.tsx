@@ -163,9 +163,24 @@ function MissionPlanFingerprint({ value }: { value: string }) {
   </div>;
 }
 
-function MissionWorkspaceIdentity({ mission, events }: { mission: MissionView; events: MissionEvent[] }) {
+function MissionWorkspaceIdentity({ mission, events, onPrepared }: { mission: MissionView; events: MissionEvent[]; onPrepared: (mission: MissionView) => void }) {
   const recorded = missionWorkspaceReview(mission, events);
   const [scheduled, setScheduled] = useState<{proof?: unknown; loading?: boolean; error?: string}>({});
+  const [preparing, setPreparing] = useState(false);
+  const [preparationError, setPreparationError] = useState('');
+  const canPrepare = mission.status === 'planned' && mission.plan_revision === 0
+    && mission.handoff?.source_client === 'personal-im-native' && !recorded;
+  async function prepare() {
+    setPreparing(true);
+    setPreparationError('');
+    try {
+      onPrepared(await agentApi.prepareMissionWorkspace(mission.mission_id, `agent-ui:prepare:${mission.mission_id}`));
+    } catch (cause) {
+      setPreparationError(formatError(cause, '候选工作区准备失败'));
+    } finally {
+      setPreparing(false);
+    }
+  }
   useEffect(() => {
     if (recorded || mission.handoff?.source_client !== 'scheduler-candidate') {
       setScheduled({});
@@ -191,6 +206,8 @@ function MissionWorkspaceIdentity({ mission, events }: { mission: MissionView; e
         <div><dt>项目 / 工作区</dt><dd><code>{prepared.projectId} / {prepared.workspaceId}</code></dd></div>
       </> : null}
     </dl>
+    {canPrepare ? <button type="button" className="btn" disabled={preparing} onClick={() => void prepare()}>{preparing ? '正在准备候选工作区' : '准备候选工作区'}</button> : null}
+    {preparationError ? <p role="alert">{preparationError}</p> : null}
     {prepared ? <details><summary>准备收据与基线</summary><dl>
       <div><dt>源 HEAD</dt><dd><code>{prepared.sourceHead || '未记录'}</code></dd></div>
       <div><dt>候选基线</dt><dd><code>{prepared.baselineHead || '未记录'}</code></dd></div>
@@ -203,10 +220,11 @@ function MissionWorkspaceIdentity({ mission, events }: { mission: MissionView; e
 function MissionPermissionPanel({ mission, events, onSaved }: { mission: MissionView; events: MissionEvent[]; onSaved: (mission: MissionView) => void }) {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
-  const scheduled = mission.handoff?.source_client === 'scheduler';
+  const scheduled = mission.handoff?.source_client === 'scheduler' || mission.handoff?.source_client === 'personal-im-native';
   const editable = !scheduled && ['draft','awaiting_assignment','planned','awaiting_confirmation'].includes(mission.status);
   const recovery = [...events].reverse().find(event => event.event_type === 'runtime_workspace_resolved' && event.payload?.plan_sha256 === mission.plan_sha256);
   const full = recovery ? recovery.payload?.mode === 'full_access' : mission.workspace.permission_mode === 'full_access';
+  const readOnly = mission.workspace.permission_mode === 'read_only';
   async function save(mode: 'workspace_write' | 'full_access') {
     setBusy(true); setError('');
     try { onSaved(await agentApi.setMissionPermissionMode(mission.mission_id, mission.plan_sha256, mode)); }
@@ -214,7 +232,7 @@ function MissionPermissionPanel({ mission, events, onSaved }: { mission: Mission
     finally { setBusy(false); }
   }
   return <section className="mission-detail-panel"><h3>执行权限</h3>
-    {editable ? <label><span>任务访问模式</span><select value={full ? 'full_access' : 'workspace_write'} disabled={busy} onChange={event => void save(event.target.value as 'workspace_write' | 'full_access')}><option value="workspace_write">工作区访问</option><option value="full_access">完全访问</option></select></label> : <strong>{full ? '完全访问' : recovery?.payload?.mode === 'files_only' ? '仅文件工具' : '工作区访问'}</strong>}
+    {editable ? <label><span>任务访问模式</span><select value={full ? 'full_access' : 'workspace_write'} disabled={busy} onChange={event => void save(event.target.value as 'workspace_write' | 'full_access')}><option value="workspace_write">工作区访问</option><option value="full_access">完全访问</option></select></label> : <strong>{readOnly ? '只读检查' : full ? '完全访问' : recovery?.payload?.mode === 'files_only' ? '仅文件工具' : '工作区访问'}</strong>}
     <p>运行中计划调整：{mission.workspace.adjustment_mode === 'confirm_changes' ? '每次变更前确认' : '已授权范围内自动调整'}</p>
     <p>{scheduled ? '权限不可在此调整；准备独立候选并确认计划后才可派发。' : full ? <>按当前用户权限访问工作区外文件；ACP 请求自动批准。<br />目标与验收标准仍有效。</> : <>按已确认路径执行；文件、命令与审批由执行器适配器落实。<br />授权不等同系统沙箱。</>}</p>
     {scheduled ? <small>相对路径以独立候选为准。</small> : null}
@@ -481,7 +499,9 @@ export function CollaborationTaskDetail({ missionId, openAssignmentRevision = 0,
   const stage = missionStage(mission);
   const progress = missionProgress(mission);
   const scheduledDelivery = mission.mission_id === missionId &&
-    (mission.handoff?.source_client === 'scheduler' || mission.handoff?.source_client === 'scheduler-candidate');
+    ['scheduler', 'scheduler-candidate', 'personal-im-native'].includes(mission.handoff?.source_client || '');
+  const needsPersonalCandidate = mission.handoff?.source_client === 'personal-im-native'
+    && mission.status === 'planned' && !missionWorkspaceReview(mission, events);
   const runningTasks = missionRunningTasks(mission, relatedActivities);
   const flow = missionFlow(mission);
   const verificationExplanation = missionVerificationExplanation(mission, events, relatedActivities);
@@ -736,6 +756,7 @@ export function CollaborationTaskDetail({ missionId, openAssignmentRevision = 0,
           setContextPanel('coordination');
         }}>{pendingPlanChange.action}</button>
         : mission.status==='awaiting_assignment' ? <button className="btn btn-primary" onClick={()=>setAssignmentOpen(true)}>选择协作专家</button>
+        : needsPersonalCandidate ? <button className="btn btn-primary" onClick={() => setTab('plan')}>查看工作区授权</button>
         : ['draft','planned'].includes(mission.status) ? <button className="btn btn-primary" disabled={planning} onClick={()=>void generatePlan()}>{planning?'生成中':'生成执行计划'}</button>
         : mission.status==='awaiting_confirmation' ? <button className="btn btn-primary" onClick={()=>setTab('plan')}>审查计划与访问范围</button>
         : (verificationRunLive || mission.status==='active') && progress.awaitingVerification > 0 ? <button className="btn btn-primary" onClick={()=>setTab('plan')}>查看验收详情</button>
@@ -799,7 +820,7 @@ export function CollaborationTaskDetail({ missionId, openAssignmentRevision = 0,
       </nav> : null}
       <div className="mission-detail-foot"><span>计划 {mission.plan_sha256 || '尚未生成'}</span><span>快照 {wait ? `${wait.contract_version} · ${wait.cursor}` : '关联未确认'}</span></div><MissionExecutionOverview mission={mission} events={events} activities={relatedActivities}/><MissionBudgetSummary mission={mission} events={events} historyComplete={historyComplete} now={now}/><dl className="task-facts"><div><dt>工作区</dt><dd>{mission.workspace.root || '未记录'}</dd></div><div><dt>来源</dt><dd>{clientLabel(mission.handoff?.source_client || '')}</dd></div><div><dt>当前阶段</dt><dd>{detailStageLabel}</dd></div><div><dt>更新时间</dt><dd>{new Date(mission.updated_at).toLocaleString()}</dd></div></dl></>:null}
       {tab==='plan'?<div role="tabpanel" aria-label="执行计划">
-      <MissionWorkspaceIdentity mission={mission} events={events} />
+      <MissionWorkspaceIdentity mission={mission} events={events} onPrepared={next => { setMission(next); void poll(true); void onRefresh(); }} />
       <MissionPermissionPanel mission={mission} events={events} onSaved={next => { setMission(next); void poll(true); void onRefresh(); }} />
       {mission.status === 'awaiting_confirmation' ? <CollaborationAuthorizationPanel
         mission={mission}
@@ -810,7 +831,7 @@ export function CollaborationTaskDetail({ missionId, openAssignmentRevision = 0,
         onToggleWritePath={path => setApprovedAbsoluteWritePaths(current => togglePath(current, path))}
       /> : null}
       <div className="mission-detail-grid">
-        <section className="mission-detail-panel mission-plan-approval"><div className="mission-detail-panel-head"><h3>计划与确认</h3><span>r{mission.plan_revision || 0}</span></div>{mission.plan_summary ? <p>{mission.plan_summary}</p> : <p className="muted">还没有执行计划，确认前不会派发写任务。</p>}{(mission.status === 'draft' || mission.status === 'planned') ? <button type="button" className="btn" disabled={planning} onClick={() => void generatePlan()}>{planning ? <BusyIndicator size={14} /> : <ShieldCheck size={14} />}{planning ? '协调中' : '生成执行计划'}</button> : null}{mission.confirmation ? <div className="mission-confirmation"><strong>已确认</strong><small>{mission.confirmation.confirmed_by} · 相对写入：{mission.confirmation.approved_paths.join('、') || '无'} · 绝对读取：{mission.confirmation.approved_absolute_read_paths.join('、') || '无'} · 绝对写入：{mission.confirmation.approved_absolute_write_paths.join('、') || '无'}</small><MissionPlanFingerprint key={mission.confirmation.plan_sha256} value={mission.confirmation.plan_sha256} /></div> : mission.plan_sha256 ? <div className="mission-confirmation is-pending"><strong>等待确认</strong><MissionPlanFingerprint key={mission.plan_sha256} value={mission.plan_sha256} /></div> : null}{mission.status === 'awaiting_confirmation' && mission.plan_sha256 ? <button type="button" className="btn btn-primary" disabled={confirming || eligibleMissionTasks(mission.proposed_tasks, approvedAbsoluteReadPaths, approvedAbsoluteWritePaths, selectedTaskIds).length === 0} onClick={() => void confirmPlan()}>{confirming ? <BusyIndicator size={14} /> : <CheckCircle2 size={14} />}{confirming ? '确认中' : '确认计划并允许派发'}</button> : null}</section>
+        <section className="mission-detail-panel mission-plan-approval"><div className="mission-detail-panel-head"><h3>计划与确认</h3><span>r{mission.plan_revision || 0}</span></div>{mission.plan_summary ? <p>{mission.plan_summary}</p> : <p className="muted">还没有执行计划，确认前不会派发写任务。</p>}{!needsPersonalCandidate && (mission.status === 'draft' || mission.status === 'planned') ? <button type="button" className="btn" disabled={planning} onClick={() => void generatePlan()}>{planning ? <BusyIndicator size={14} /> : <ShieldCheck size={14} />}{planning ? '协调中' : '生成执行计划'}</button> : null}{mission.confirmation ? <div className="mission-confirmation"><strong>已确认</strong><small>{mission.confirmation.confirmed_by} · 相对写入：{mission.confirmation.approved_paths.join('、') || '无'} · 绝对读取：{mission.confirmation.approved_absolute_read_paths.join('、') || '无'} · 绝对写入：{mission.confirmation.approved_absolute_write_paths.join('、') || '无'}</small><MissionPlanFingerprint key={mission.confirmation.plan_sha256} value={mission.confirmation.plan_sha256} /></div> : mission.plan_sha256 ? <div className="mission-confirmation is-pending"><strong>等待确认</strong><MissionPlanFingerprint key={mission.plan_sha256} value={mission.plan_sha256} /></div> : null}{mission.status === 'awaiting_confirmation' && mission.plan_sha256 ? <button type="button" className="btn btn-primary" disabled={confirming || eligibleMissionTasks(mission.proposed_tasks, approvedAbsoluteReadPaths, approvedAbsoluteWritePaths, selectedTaskIds).length === 0} onClick={() => void confirmPlan()}>{confirming ? <BusyIndicator size={14} /> : <CheckCircle2 size={14} />}{confirming ? '确认中' : '确认计划并允许派发'}</button> : null}</section>
         <section className="mission-detail-panel">
           <div className="mission-detail-panel-head">
             <h3>{mission.status === 'awaiting_confirmation' ? '待确认任务' : selectedWorkId ? '当前任务详情' : '执行子任务'}</h3>{selectedWorkId ? <button className="btn" onClick={()=>setSelectedWorkId('')}>查看全部任务</button> : null}

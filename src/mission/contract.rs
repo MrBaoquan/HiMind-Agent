@@ -917,13 +917,18 @@ fn validate_workspace_execution_contract(
     if workspace.execution_mode == "native_tools"
         && !matches!(
             workspace.permission_mode.as_str(),
-            "workspace_write" | "full_access"
+            "read_only" | "workspace_write" | "full_access"
         )
     {
         return Err(
-            "native_tools requires an explicit workspace_write or full_access permission_mode"
+            "native_tools requires an explicit read_only, workspace_write or full_access permission_mode"
                 .into(),
         );
+    }
+    if workspace.permission_mode == "read_only"
+        && (workspace.execution_mode != "native_tools" || !workspace.write_scope.is_empty())
+    {
+        return Err("read_only requires native_tools and an empty workspace write scope".into());
     }
     Ok(())
 }
@@ -1283,9 +1288,9 @@ pub(crate) fn validate_create(input: &MissionCreateInput) -> Result<(), Box<dyn 
     validate_workspace_execution_contract(&input.workspace)?;
     if !matches!(
         input.workspace.permission_mode.as_str(),
-        "" | "workspace_write" | "full_access"
+        "" | "read_only" | "workspace_write" | "full_access"
     ) {
-        return Err("permission_mode must be workspace_write or full_access".into());
+        return Err("permission_mode must be read_only, workspace_write or full_access".into());
     }
     require_text("title", &input.title, MAX_TITLE_CHARS)?;
     if input.objective.chars().count() > MAX_SUMMARY_CHARS {
@@ -2005,6 +2010,7 @@ mod workspace_execution_mode_tests {
 
     #[test]
     fn native_execution_requires_an_explicit_supported_permission() {
+        // The fixture has a non-empty write scope, so it cannot claim read-only.
         for permission in ["", "read_only", "full-access"] {
             let mut workspace = workspace();
             workspace.permission_mode = permission.into();

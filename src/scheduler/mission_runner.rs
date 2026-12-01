@@ -134,10 +134,7 @@ pub(super) fn run_worker(gateway: &CapabilityGateway, occurrence_id: &str) -> Re
     if let Err(error) = &result {
         if !error.is::<RetryCandidatePublication>() {
             if let Ok(Some(mut current)) = authorization::binding(occurrence_id) {
-                if !matches!(
-                    current.phase.as_str(),
-                    "candidate_ready" | "needs_attention" | "canceled" | "skipped"
-                ) {
+                if !authorization::terminal_phase(&current.phase) {
                     if let Err(projection_error) = fail(&mut current, &error.to_string()) {
                         eprintln!(
                             "scheduled candidate failure could not be recorded: {projection_error}"
@@ -152,14 +149,29 @@ pub(super) fn run_worker(gateway: &CapabilityGateway, occurrence_id: &str) -> Re
 
 pub(super) fn run_one(gateway: &CapabilityGateway, occurrence_id: &str) -> Result<()> {
     let mut binding = authorization::binding(occurrence_id)?.ok_or("代码候选触发记录不存在")?;
-    if matches!(
-        binding.phase.as_str(),
-        "candidate_ready" | "needs_attention" | "canceled" | "skipped"
-    ) {
+    if authorization::terminal_phase(&binding.phase) {
         return Ok(());
     }
     let store = MissionStore::open_default()?;
     let mut mission = store.get(&binding.mission_id)?;
+    if mission.status == MissionStatus::Completed
+        && crate::mission::completion::is_read_only_scheduled(&mission)
+    {
+        // The final review already committed. Publication and recovery only
+        // validate that receipt and do not depend on a live execution grant.
+        let result =
+            super::scheduled_mission::recover_completed_result(&store, &mission, occurrence_id)
+                .map_err(retry_publication)?;
+        super::scheduled_mission::persist_terminal_result(
+            occurrence_id,
+            &mission.mission_id,
+            &result,
+        )
+        .map_err(retry_publication)?;
+        binding.phase = "read_only_ready".into();
+        binding.error.clear();
+        return authorization::save_binding(&binding).map_err(retry_publication);
+    }
     // Explicit pauses and budget stops are recoverable Mission states. Keep
     // their grant/binding intact; only a later explicit resume can dispatch.
     if mission.status == MissionStatus::Waiting {

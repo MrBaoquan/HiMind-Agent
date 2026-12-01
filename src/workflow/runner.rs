@@ -2039,6 +2039,91 @@ impl WorkflowRunner {
         Ok(true)
     }
 
+    /// Commit the exact currently waiting loop question and queue its original
+    /// run. The caller owns the Mission dispatch lock and verifies the channel,
+    /// Mission revision and task attempt in the same ledger transaction.
+    pub(crate) fn resolve_mission_feedback_on(
+        tx: &rusqlite::Transaction<'_>,
+        question: &crate::store::local_runs::personal_mission_response::PendingMissionQuestion,
+        pending_id: &str,
+        feedback: &str,
+    ) -> Result<(), Box<dyn Error>> {
+        use crate::agent_core_contracts::RunPauseKind;
+        use crate::store::local_runs::personal_mission_response::RESPONSE_UNAVAILABLE;
+        use rusqlite::OptionalExtension;
+
+        let feedback = feedback.trim();
+        if feedback.is_empty() || feedback.len() > 8000 {
+            return Err(RESPONSE_UNAVAILABLE.into());
+        }
+        let payload: String = tx
+            .query_row(
+                "SELECT payload_json FROM local_runs WHERE run_id=?1 AND status='waiting'",
+                [&question.run_id],
+                |row| row.get(0),
+            )
+            .optional()?
+            .ok_or(RESPONSE_UNAVAILABLE)?;
+        let mut run = LocalRun::decode_persisted(&payload)?;
+        require_runner_owned_source(&run)?;
+        if run.run_id != question.run_id
+            || run.status != LocalRunStatus::Waiting
+            || run.current_step_id != question.step_id
+            || run.pause_kind != RunPauseKind::Feedback
+        {
+            return Err(RESPONSE_UNAVAILABLE.into());
+        }
+        let step = run
+            .steps
+            .iter_mut()
+            .find(|step| {
+                step.step_id == question.step_id
+                    && step.status == LocalStepStatus::Waiting
+                    && step.attempt == question.step_attempt
+            })
+            .ok_or(RESPONSE_UNAVAILABLE)?;
+        if crate::store::local_runs::personal_mission_response::read_question(
+            tx,
+            &question.run_id,
+            &question.step_id,
+        )? != Some((question.question_event_id.clone(), question.iteration))
+        {
+            return Err(RESPONSE_UNAVAILABLE.into());
+        }
+        let occurred_at = timestamp();
+        let event = RuntimeEvent {
+            schema_version: RUNTIME_EVENT_SCHEMA_VERSION.to_string(),
+            event_id: format!("mission-response:{pending_id}"),
+            run_id: run.run_id.clone(),
+            step_id: step.step_id.clone(),
+            capability_id: step.capability_id.clone(),
+            sequence: LocalRunLedger::next_runtime_sequence_in(tx, &run.run_id)?,
+            occurred_at: occurred_at.clone(),
+            provider: run.runtime_provider.clone(),
+            event_type: RuntimeEventType::QuestionResolved,
+            payload: serde_json::json!({
+                "question_event_id": question.question_event_id,
+                "loop_id": question.step_id,
+                "iteration": question.iteration,
+                "feedback": feedback,
+                "resolved_at": occurred_at,
+                "mission_response_id": pending_id,
+            }),
+        };
+        if !LocalRunLedger::append_event_in(tx, &event)? {
+            return Err(RESPONSE_UNAVAILABLE.into());
+        }
+        step.status = LocalStepStatus::Pending;
+        run.status = LocalRunStatus::Queued;
+        run.pause_kind = RunPauseKind::None;
+        run.current_step_id.clear();
+        run.updated_at = occurred_at;
+        if !LocalRunLedger::save_run_in(tx, &run, false)? {
+            return Err(RESPONSE_UNAVAILABLE.into());
+        }
+        Ok(())
+    }
+
     pub(crate) fn record_loop_feedback(
         &self,
         package: &WorkflowPackage,

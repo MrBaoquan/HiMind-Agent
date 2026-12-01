@@ -13,6 +13,7 @@ use crate::channels::contracts::{inbound_request_id, require_identifier, Inbound
 
 type StoreResult<T> = Result<T, Box<dyn Error>>;
 const MAX_WORK_PAGE: usize = 64;
+pub(crate) const INDEX_FILES_DELIVERY_PREFIX: &str = "imindexfiles-";
 
 pub(super) fn migrate(connection: &Connection) -> StoreResult<()> {
     connection.execute_batch(
@@ -65,7 +66,7 @@ impl LocalRunLedger {
         after_rowid: Option<i64>,
         limit: usize,
     ) -> StoreResult<Vec<PendingChannelInbox>> {
-        self.pending_channel_inbox_filtered(lease, now, after_rowid, limit, false)
+        self.pending_channel_inbox_filtered(lease, now, after_rowid, limit, None)
     }
 
     /// Select one reserved control event independently of the oldest pending
@@ -76,7 +77,17 @@ impl LocalRunLedger {
         now: i64,
     ) -> StoreResult<Option<PendingChannelInbox>> {
         Ok(self
-            .pending_channel_inbox_filtered(lease, now, None, 1, true)?
+            .pending_channel_inbox_filtered(lease, now, None, 1, Some("turn"))?
+            .pop())
+    }
+
+    pub(crate) fn pending_personal_mission_answer(
+        &self,
+        lease: &ChannelReceiverLease,
+        now: i64,
+    ) -> StoreResult<Option<PendingChannelInbox>> {
+        Ok(self
+            .pending_channel_inbox_filtered(lease, now, None, 1, Some("answer"))?
             .pop())
     }
 
@@ -86,7 +97,7 @@ impl LocalRunLedger {
         now: i64,
         after_rowid: Option<i64>,
         limit: usize,
-        only_turn_control: bool,
+        control_kind: Option<&str>,
     ) -> StoreResult<Vec<PendingChannelInbox>> {
         let limit = page_limit(limit)?;
         let after_rowid = after_rowid.unwrap_or(0);
@@ -109,8 +120,17 @@ impl LocalRunLedger {
                  )
                  SELECT rowid,external_event_id,event_json,request_id,received_at,context_handle
                  FROM pending
-                 WHERE NOT ?5 OR (substr(command,1,5) IN ('/turn','/stop')
-                     AND (substr(command,6,1)='' OR instr(char(9,10,12,13,32),substr(command,6,1))>0))
+                 WHERE ?5 IS NULL
+                    OR (?5='answer' AND substr(command,1,7)='/answer'
+                        AND (substr(command,8,1)='' OR instr(char(9,10,12,13,32),substr(command,8,1))>0))
+                    OR (?5='turn' AND ((substr(command,1,5) IN ('/turn','/stop','/list')
+                        AND (substr(command,6,1)='' OR instr(char(9,10,12,13,32),substr(command,6,1))>0))
+                    OR (substr(command,1,8)='/context'
+                        AND (substr(command,9,1)='' OR instr(char(9,10,12,13,32),substr(command,9,1))>0))
+                    OR (substr(command,1,7) IN ('/switch','/resume')
+                        AND (substr(command,8,1)='' OR instr(char(9,10,12,13,32),substr(command,8,1))>0))
+                    OR (substr(command,1,4)='/new'
+                        AND (substr(command,5,1)='' OR instr(char(9,10,12,13,32),substr(command,5,1))>0))))
                  ORDER BY rowid LIMIT ?4",
             )?;
             let rows = statement.query_map(
@@ -119,7 +139,7 @@ impl LocalRunLedger {
                     lease.generation,
                     after_rowid,
                     limit,
-                    only_turn_control
+                    control_kind
                 ],
                 |row| {
                     Ok((
@@ -160,46 +180,30 @@ impl LocalRunLedger {
         source_event_id: &str,
         outcome: ChannelInboxOutcome,
     ) -> StoreResult<bool> {
-        require_identifier("SOURCE_EVENT_ID", source_event_id).map_err(std::io::Error::other)?;
         let mut connection = self.connection()?;
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        require_live_lease(&transaction, lease, now)?;
-        let (json, request_id): (String, String) = transaction
-            .query_row(
-                "SELECT event_json,request_id FROM channel_inbox
-                 WHERE instance_id=?1 AND external_event_id=?2",
-                params![lease.instance_id, source_event_id],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            )
-            .optional()?
-            .ok_or("CHANNEL_INBOX_SOURCE_NOT_FOUND")?;
-        parse_source(lease, source_event_id, &json, &request_id)?;
-        let previous: Option<(u64, String)> = transaction
-            .query_row(
-                "SELECT generation,outcome FROM channel_inbox_processing
-                 WHERE instance_id=?1 AND external_event_id=?2",
-                params![lease.instance_id, source_event_id],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            )
-            .optional()?;
-        if let Some((generation, prior)) = previous {
-            if generation != lease.generation || prior != outcome.as_str() {
-                return Err("CHANNEL_INBOX_PROCESSING_CONFLICT".into());
-            }
-            transaction.commit()?;
-            return Ok(false);
-        }
-        transaction.execute(
-            "INSERT INTO channel_inbox_processing(instance_id,external_event_id,generation,outcome,processed_at)
-             VALUES(?1,?2,?3,?4,?5)",
-            params![lease.instance_id, source_event_id, lease.generation, outcome.as_str(), now],
-        )?;
+        let written = finish_channel_inbox_on(&transaction, lease, now, source_event_id, outcome)?;
         transaction.commit()?;
-        Ok(true)
+        Ok(written)
     }
 
-    /// A completed source exposes its first eligible part only. A missing,
-    /// pending, sending, rejected or uncertain predecessor holds later parts.
+    pub(crate) fn channel_inbox_outcome(
+        &self,
+        lease: &ChannelReceiverLease,
+        now: i64,
+        source_event_id: &str,
+    ) -> StoreResult<Option<ChannelInboxOutcome>> {
+        let mut connection = self.connection()?;
+        let transaction = connection.transaction()?;
+        require_live_lease(&transaction, lease, now)?;
+        let result = read_inbox_outcome(&transaction, lease, source_event_id)?;
+        transaction.commit()?;
+        Ok(result)
+    }
+
+    /// Ordinary replies wait for accepted predecessors. The explicit Weixin
+    /// index export sends independently useful parts in submission order.
+    /// A finished attempt with uncertain delivery cannot be submitted again.
     pub(crate) fn pending_channel_outbox(
         &self,
         lease: &ChannelReceiverLease,
@@ -227,7 +231,13 @@ impl LocalRunLedger {
                    AND json_extract(d.intent_json,'$.part_index')=(
                        SELECT COUNT(DISTINCT json_extract(predecessor.intent_json,'$.part_index'))
                        FROM channel_deliveries predecessor
-                       WHERE predecessor.instance_id=d.instance_id AND predecessor.state='accepted'
+                       WHERE predecessor.instance_id=d.instance_id
+                         AND (predecessor.state='accepted' OR (
+                             ?4='weixin' AND d.delivery_id GLOB (?5 || '*')
+                             AND predecessor.delivery_id GLOB (?5 || '*')
+                             AND predecessor.state IN ('unknown','rejected')
+                             AND predecessor.attempts>0
+                         ))
                          AND json_extract(predecessor.intent_json,'$.instance_generation')=?2
                          AND json_extract(predecessor.intent_json,'$.source_event_id')=i.external_event_id
                          AND json_extract(predecessor.intent_json,'$.target')=json_extract(d.intent_json,'$.target')
@@ -237,7 +247,13 @@ impl LocalRunLedger {
                  ORDER BY i.rowid,json_extract(d.intent_json,'$.part_index'),d.rowid LIMIT ?3",
             )?;
             let rows = statement.query_map(
-                params![lease.instance_id, lease.generation, limit],
+                params![
+                    lease.instance_id,
+                    lease.generation,
+                    limit,
+                    lease.provider_id,
+                    INDEX_FILES_DELIVERY_PREFIX
+                ],
                 |row| {
                     Ok((
                         row.get::<_, String>(0)?,
@@ -275,6 +291,57 @@ impl LocalRunLedger {
         }
         transaction.commit()?;
         Ok(records)
+    }
+}
+
+pub(super) fn finish_channel_inbox_on(
+    connection: &Connection,
+    lease: &ChannelReceiverLease,
+    now: i64,
+    source_event_id: &str,
+    outcome: ChannelInboxOutcome,
+) -> StoreResult<bool> {
+    require_live_lease(connection, lease, now)?;
+    if let Some(previous) = read_inbox_outcome(connection, lease, source_event_id)? {
+        if previous != outcome {
+            return Err("CHANNEL_INBOX_PROCESSING_CONFLICT".into());
+        }
+        return Ok(false);
+    }
+    connection.execute(
+        "INSERT INTO channel_inbox_processing(instance_id,external_event_id,generation,outcome,processed_at)
+         VALUES(?1,?2,?3,?4,?5)",
+        params![lease.instance_id, source_event_id, lease.generation, outcome.as_str(), now],
+    )?;
+    Ok(true)
+}
+
+pub(super) fn read_inbox_outcome(
+    connection: &Connection,
+    lease: &ChannelReceiverLease,
+    source_event_id: &str,
+) -> StoreResult<Option<ChannelInboxOutcome>> {
+    require_identifier("SOURCE_EVENT_ID", source_event_id).map_err(std::io::Error::other)?;
+    let (json, request_id, generation, outcome): (String, String, Option<u64>, Option<String>) =
+        connection
+            .query_row(
+                "SELECT i.event_json,i.request_id,p.generation,p.outcome FROM channel_inbox i
+                 LEFT JOIN channel_inbox_processing p USING(instance_id,external_event_id)
+                 WHERE i.instance_id=?1 AND i.external_event_id=?2",
+                params![lease.instance_id, source_event_id],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            )
+            .optional()?
+            .ok_or("CHANNEL_INBOX_SOURCE_NOT_FOUND")?;
+    parse_source(lease, source_event_id, &json, &request_id)?;
+    match (generation, outcome.as_deref()) {
+        (None, None) => Ok(None),
+        (Some(generation), Some(outcome)) if generation == lease.generation => match outcome {
+            "completed" => Ok(Some(ChannelInboxOutcome::Completed)),
+            "ignored" => Ok(Some(ChannelInboxOutcome::Ignored)),
+            _ => Err("CHANNEL_INBOX_PROCESSING_CONFLICT".into()),
+        },
+        _ => Err("CHANNEL_INBOX_PROCESSING_CONFLICT".into()),
     }
 }
 
@@ -326,13 +393,17 @@ mod tests {
 
     impl Fixture {
         fn new() -> Self {
+            Self::with_provider("fixture-transport")
+        }
+
+        fn with_provider(provider: &str) -> Self {
             let root = std::env::temp_dir()
                 .join(format!("himind-channel-queue-{:x}", rand::random::<u128>()));
             let ledger = LocalRunLedger::new(root.join("local-runs.sqlite3"));
             let instance = ChannelInstance {
                 instance_id: INSTANCE.into(),
                 installation_id: "fixture-queue-installation".into(),
-                provider_id: "fixture-transport".into(),
+                provider_id: provider.into(),
                 external_account_id: ACCOUNT.into(),
                 realm: ChannelRealm::Personal,
                 generation: 1,
@@ -378,7 +449,11 @@ mod tests {
         }
 
         fn part(&self, event_id: &str, part_index: u32) -> String {
-            let id = format!("fixture-{event_id}-{part_index}");
+            self.part_with_prefix(event_id, part_index, "fixture-")
+        }
+
+        fn part_with_prefix(&self, event_id: &str, part_index: u32, prefix: &str) -> String {
+            let id = format!("{prefix}{event_id}-{part_index}");
             self.ledger
                 .reserve_channel_delivery(&ChannelDeliveryIntent {
                     delivery_id: id.clone(),
@@ -414,7 +489,7 @@ mod tests {
                 .begin_channel_delivery(&self.lease, 104, id, 0)
                 .unwrap();
             self.ledger
-                .finish_channel_delivery(id, 1, &outcome)
+                .finish_channel_delivery(id, 1, &outcome, 104)
                 .unwrap();
         }
     }
@@ -569,5 +644,56 @@ mod tests {
             fixture.ledger.channel_delivery(&a1).unwrap().unwrap().state,
             ChannelDeliveryState::Pending
         );
+    }
+
+    #[test]
+    fn weixin_index_files_continue_once_after_an_unconfirmed_summary() {
+        let fixture = Fixture::with_provider("weixin");
+        fixture.inbox(&["index-export"]);
+        let [summary, csv, markdown] = [0, 1, 2].map(|part| {
+            fixture.part_with_prefix("index-export", part, INDEX_FILES_DELIVERY_PREFIX)
+        });
+        fixture
+            .ledger
+            .finish_channel_inbox(
+                &fixture.lease,
+                103,
+                "index-export",
+                ChannelInboxOutcome::Completed,
+            )
+            .unwrap();
+        assert_eq!(fixture.pending_delivery_ids(), [summary.clone()]);
+        fixture
+            .ledger
+            .begin_channel_delivery(&fixture.lease, 104, &summary, 0)
+            .unwrap();
+        assert!(fixture.pending_delivery_ids().is_empty());
+        fixture
+            .ledger
+            .finish_channel_delivery(
+                &summary,
+                1,
+                &ChannelDeliveryOutcome::Unknown {
+                    code: "WEIXIN_SEND_MISSING_STATUS".into(),
+                },
+                104,
+            )
+            .unwrap();
+        assert_eq!(fixture.pending_delivery_ids(), [csv.clone()]);
+        fixture.delivery_result(
+            &csv,
+            ChannelDeliveryOutcome::Rejected {
+                code: "FIXTURE_UPLOAD_REJECTED".into(),
+            },
+        );
+        assert_eq!(fixture.pending_delivery_ids(), [markdown.clone()]);
+        fixture.delivery_result(
+            &markdown,
+            ChannelDeliveryOutcome::Accepted { receipt_id: None },
+        );
+        assert!(fixture.pending_delivery_ids().is_empty());
+        let summary = fixture.ledger.channel_delivery(&summary).unwrap().unwrap();
+        assert_eq!(summary.state, ChannelDeliveryState::Unknown);
+        assert_eq!(summary.attempts, 1);
     }
 }

@@ -282,7 +282,7 @@ export type MissionPlanProposal = {
 export type MissionWorkspace = {
     root: string;
     execution_mode?: '' | 'native_tools';
-    permission_mode?: 'workspace_write' | 'full_access';
+    permission_mode?: 'read_only' | 'workspace_write' | 'full_access';
     adjustment_mode?: 'automatic' | 'confirm_changes';
     read_scope: string[];
     write_scope: string[];
@@ -540,16 +540,18 @@ export type MissionScheduledDelivery = {
         receipt_sha256: string;
     } | null;
     result_refs?: {
+        kind?: 'read_only_check';
         plan_sha256: string;
-        checkpoint: {
+        checkpoint?: {
             checkpoint_id: string;
             target_id: string;
             tree_digest: string;
             baseline_head: string;
         };
-        workspace_receipt_sha256: string;
+        workspace_receipt_sha256?: string;
         checks: {
             task_id: string;
+            implementation_run_id?: string;
             verified_by_task_id: string;
             verification_run_id: string;
             recorded_verification_passed: true;
@@ -557,9 +559,10 @@ export type MissionScheduledDelivery = {
         artifacts: MissionScheduledDeliveryArtifactRef[];
     } | null;
     notification?: {
-        state: 'pending' | 'dispatching' | 'handed_off' | 'uncertain' | 'superseded';
-        status: 'candidate_ready' | 'needs_attention' | 'failed' | 'skipped' | 'canceled';
+        state: 'pending' | 'dispatching' | 'handed_off' | 'uncertain' | 'superseded' | 'published';
+        status: 'candidate_ready' | 'read_only_ready' | 'needs_attention' | 'failed' | 'skipped' | 'canceled';
         attempt_id?: string | null;
+        notification_id?: string | null;
         channels_delivered?: number | null;
         channels_failed?: number | null;
         result_sha256?: string | null;
@@ -4137,6 +4140,7 @@ export const agentApi = {
         invoke<MissionView>('add_mission_follow_up_tasks', { missionId, tasks, reason }),
     missionSnapshot: (missionId: string, afterSequence = 0) => invoke<MissionSnapshot>('get_mission_snapshot', { missionId, afterSequence }),
     missionScheduledDelivery: (missionId: string, includePreparation = false) => invoke<MissionScheduledDelivery | null>('get_mission_scheduled_delivery', { missionId, includePreparation }),
+    prepareMissionWorkspace: (missionId: string, requestId: string) => invoke<MissionView>('prepare_mission_workspace', { missionId, requestId }),
     readMissionScheduledDeliveryArtifact: (missionId: string, occurrenceId: string, artifactId: string) => invoke<MissionScheduledDeliveryArtifact>('read_mission_scheduled_delivery_artifact', { missionId, occurrenceId, artifactId }),
     submitMissionMessage: (missionId: string, input: MissionMessageInput) => invoke<MissionMessageResult>('submit_mission_message_ui', { missionId, input }),
     withdrawMissionInstruction: (missionId: string, requestId: string) => invoke<number>('withdraw_mission_instruction_ui', { missionId, requestId }),

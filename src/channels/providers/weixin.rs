@@ -70,6 +70,7 @@ pub struct WeixinError {
 enum SendUnconfirmed {
     Transport,
     HttpStatus,
+    RateLimited,
     BodyRead,
     BodyTooLarge,
     EmptyBody,
@@ -87,6 +88,7 @@ impl SendUnconfirmed {
         match self {
             Self::Transport => "WEIXIN_SEND_TRANSPORT_UNCONFIRMED",
             Self::HttpStatus => "WEIXIN_SEND_HTTP_STATUS_UNCONFIRMED",
+            Self::RateLimited => "WEIXIN_SEND_RATE_LIMIT_UNCONFIRMED",
             Self::BodyRead => "WEIXIN_SEND_BODY_READ_UNCONFIRMED",
             Self::BodyTooLarge => "WEIXIN_SEND_BODY_TOO_LARGE",
             Self::EmptyBody => "WEIXIN_SEND_EMPTY_BODY",
@@ -111,6 +113,7 @@ impl WeixinError {
         let variants = [
             Transport,
             HttpStatus,
+            RateLimited,
             BodyRead,
             BodyTooLarge,
             EmptyBody,
@@ -222,6 +225,76 @@ pub struct PreparedWeixinFile {
     item: Value,
 }
 
+/// Read-only transport for the desktop receiver. Its request can be dropped on
+/// shutdown without aborting, retrying or misclassifying a message submission.
+pub(crate) struct WeixinUpdateClient {
+    client: reqwest::Client,
+    origin: Url,
+    token: WeixinToken,
+}
+
+impl WeixinUpdateClient {
+    pub(crate) fn official(token: WeixinToken) -> Result<Self, WeixinError> {
+        let origin = validate_origin(OFFICIAL_ORIGIN)?;
+        let client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .retry(reqwest::retry::never())
+            .connect_timeout(Duration::from_secs(10))
+            .build()
+            .map_err(|_| transport_error())?;
+        Ok(Self {
+            client,
+            origin,
+            token,
+        })
+    }
+
+    pub(crate) async fn get_updates(
+        &self,
+        cursor: &str,
+        timeout_ms: u32,
+    ) -> Result<UpdateBatch, WeixinError> {
+        let body = update_request_body(cursor, timeout_ms)?;
+        let mut response = self
+            .client
+            .post(
+                self.origin
+                    .join("ilink/bot/getupdates")
+                    .map_err(|_| invalid_input())?,
+            )
+            .headers(bot_headers(&self.token)?)
+            .json(&body)
+            .timeout(update_request_timeout(timeout_ms))
+            .send()
+            .await
+            .map_err(|_| transport_error())?;
+        require_http_ok(response.status(), false)?;
+        let mut bytes = Vec::new();
+        while let Some(chunk) = response.chunk().await.map_err(|_| transport_error())? {
+            if (bytes.len() + chunk.len()) as u64 > MAX_RESPONSE_BYTES {
+                return Err(invalid_response());
+            }
+            bytes.extend_from_slice(&chunk);
+        }
+        parse_update_batch(&decode_json_body(&bytes, false)?)
+    }
+}
+
+fn update_request_body(cursor: &str, timeout_ms: u32) -> Result<Value, WeixinError> {
+    if cursor.len() > MAX_SECRET_BYTES || timeout_ms == 0 || timeout_ms > MAX_LONG_POLL_MS {
+        return Err(invalid_input());
+    }
+    Ok(json!({
+        "get_updates_buf": cursor,
+        "longpolling_timeout_ms": timeout_ms,
+        "base_info": { "channel_version": CHANNEL_VERSION },
+    }))
+}
+
+fn update_request_timeout(timeout_ms: u32) -> Duration {
+    Duration::from_millis(u64::from(timeout_ms) + 5_000)
+}
+
 pub struct WeixinClient {
     client: Client,
     origin: Url,
@@ -294,17 +367,10 @@ impl WeixinClient {
 
     /// Returns the batch and candidate cursor without committing either one.
     pub fn get_updates(&self, cursor: &str, timeout_ms: u32) -> Result<UpdateBatch, WeixinError> {
-        if cursor.len() > MAX_SECRET_BYTES || timeout_ms == 0 || timeout_ms > MAX_LONG_POLL_MS {
-            return Err(invalid_input());
-        }
         let value = self.post(
             "ilink/bot/getupdates",
-            &json!({
-                "get_updates_buf": cursor,
-                "longpolling_timeout_ms": timeout_ms,
-                "base_info": { "channel_version": CHANNEL_VERSION },
-            }),
-            Duration::from_millis(u64::from(timeout_ms) + 5_000),
+            &update_request_body(cursor, timeout_ms)?,
+            update_request_timeout(timeout_ms),
             false,
         )?;
         parse_update_batch(&value)
@@ -433,20 +499,10 @@ impl WeixinClient {
         sending: bool,
     ) -> Result<Value, WeixinError> {
         let token = self.token.as_ref().ok_or_else(invalid_input)?;
-        let mut header_token =
-            reqwest::header::HeaderValue::from_str(&format!("Bearer {}", token.expose_secret()))
-                .map_err(|_| invalid_input())?;
-        header_token.set_sensitive(true);
-        let uin =
-            base64::engine::general_purpose::STANDARD.encode(rand::random::<u32>().to_be_bytes());
         let response = self
             .client
             .post(self.endpoint(endpoint)?)
-            .header("AuthorizationType", "ilink_bot_token")
-            .header(reqwest::header::AUTHORIZATION, header_token)
-            .header("X-WECHAT-UIN", uin)
-            .header("iLink-App-Id", "bot")
-            .header("iLink-App-ClientVersion", "131584")
+            .headers(bot_headers(token)?)
             .json(body)
             .timeout(timeout)
             .send()
@@ -496,25 +552,51 @@ fn validate_origin(input: &str) -> Result<Url, WeixinError> {
     Ok(url)
 }
 
-fn decode_response(mut response: Response, sending: bool) -> Result<Value, WeixinError> {
-    let status = response.status();
-    // Even 429/5xx can be emitted by an intermediary after the upstream accepted a send.
-    // Only a parsed protocol rejection on a normal 200 response is definite here.
-    if status.as_u16() != 200 {
-        if sending {
-            return Err(SendUnconfirmed::HttpStatus.error());
-        }
-        let mut error = WeixinError::new(WeixinErrorKind::Transport, "unexpected HTTP status");
-        error.http_status = Some(status.as_u16());
-        return Err(error);
+fn bot_headers(token: &WeixinToken) -> Result<reqwest::header::HeaderMap, WeixinError> {
+    use reqwest::header::{HeaderMap, HeaderValue, AUTHORIZATION};
+
+    let mut authorization = HeaderValue::from_str(&format!("Bearer {}", token.expose_secret()))
+        .map_err(|_| invalid_input())?;
+    authorization.set_sensitive(true);
+    let uin = base64::engine::general_purpose::STANDARD.encode(rand::random::<u32>().to_be_bytes());
+    let mut headers = HeaderMap::new();
+    headers.insert(AUTHORIZATION, authorization);
+    headers.insert(
+        "authorizationtype",
+        HeaderValue::from_static("ilink_bot_token"),
+    );
+    headers.insert(
+        "x-wechat-uin",
+        HeaderValue::from_str(&uin).map_err(|_| invalid_input())?,
+    );
+    headers.insert("ilink-app-id", HeaderValue::from_static("bot"));
+    headers.insert(
+        "ilink-app-clientversion",
+        HeaderValue::from_static("131584"),
+    );
+    Ok(headers)
+}
+
+fn require_http_ok(status: reqwest::StatusCode, sending: bool) -> Result<(), WeixinError> {
+    if status == reqwest::StatusCode::OK {
+        return Ok(());
     }
-    let decode_error = |shape: SendUnconfirmed| {
-        if sending {
-            shape.error()
+    // Even 429/5xx can follow an upstream acceptance. Only a parsed protocol
+    // rejection on a normal 200 response is definite when sending.
+    if sending {
+        return Err(if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
+            SendUnconfirmed::RateLimited.error()
         } else {
-            invalid_response()
-        }
-    };
+            SendUnconfirmed::HttpStatus.error()
+        });
+    }
+    let mut error = WeixinError::new(WeixinErrorKind::Transport, "unexpected HTTP status");
+    error.http_status = Some(status.as_u16());
+    Err(error)
+}
+
+fn decode_response(mut response: Response, sending: bool) -> Result<Value, WeixinError> {
+    require_http_ok(response.status(), sending)?;
     let mut bytes = Vec::new();
     response
         .by_ref()
@@ -527,6 +609,17 @@ fn decode_response(mut response: Response, sending: bool) -> Result<Value, Weixi
                 transport_error()
             }
         })?;
+    decode_json_body(&bytes, sending)
+}
+
+fn decode_json_body(bytes: &[u8], sending: bool) -> Result<Value, WeixinError> {
+    let decode_error = |shape: SendUnconfirmed| {
+        if sending {
+            shape.error()
+        } else {
+            invalid_response()
+        }
+    };
     if bytes.len() as u64 > MAX_RESPONSE_BYTES {
         return Err(decode_error(SendUnconfirmed::BodyTooLarge));
     }
@@ -537,7 +630,7 @@ fn decode_response(mut response: Response, sending: bool) -> Result<Value, Weixi
         return Err(decode_error(SendUnconfirmed::EmptyBody));
     }
     let value: Value =
-        serde_json::from_slice(&bytes).map_err(|_| decode_error(SendUnconfirmed::InvalidJson))?;
+        serde_json::from_slice(bytes).map_err(|_| decode_error(SendUnconfirmed::InvalidJson))?;
     if !value.is_object() {
         return Err(decode_error(SendUnconfirmed::NonObject));
     }
@@ -689,21 +782,30 @@ fn parse_send_receipt(value: &Value) -> Result<SendReceipt, WeixinError> {
             SendUnconfirmed::InvalidStatus.error()
         }
     })?;
-    if !explicit_success {
-        return Err(
-            if value.as_object().is_some_and(|fields| fields.is_empty()) {
-                SendUnconfirmed::EmptyObject.error()
-            } else {
-                SendUnconfirmed::NoStatus.error()
-            },
-        );
+    if value.as_object().is_some_and(|fields| fields.is_empty()) {
+        return Err(SendUnconfirmed::EmptyObject.error());
     }
     let nested = value.get("data").filter(|v| v.is_object());
-    let platform_message_id = native_id(
-        field(value, "message_id", "messageId")
-            .or_else(|| nested.and_then(|data| field(data, "message_id", "messageId"))),
-    )
+    let root_message_id = field(value, "message_id", "messageId");
+    let platform_message_id = native_id(if explicit_success {
+        root_message_id.or_else(|| nested.and_then(|data| field(data, "message_id", "messageId")))
+    } else {
+        root_message_id
+    })
     .map_err(|_| SendUnconfirmed::InvalidMessageId.error())?;
+    if !explicit_success {
+        // A successful Weixin send may omit ret and errcode. Only a positive
+        // server message ID on the documented response can confirm that shape.
+        let has_server_id = platform_message_id.as_deref().is_some_and(|id| {
+            id.bytes().all(|byte| byte.is_ascii_digit())
+                && id.parse::<u64>().is_ok_and(|number| number > 0)
+        });
+        let has_error_message = !matches!(value.get("errmsg"), None | Some(Value::Null))
+            && value.get("errmsg").and_then(Value::as_str) != Some("");
+        if !has_server_id || has_error_message {
+            return Err(SendUnconfirmed::NoStatus.error());
+        }
+    }
     let context_token =
         match parse_context(value).map_err(|_| SendUnconfirmed::InvalidContext.error())? {
             Some(token) => Some(token),
@@ -848,6 +950,37 @@ mod tests {
             Some(WeixinToken::new("fixture-token".into()).unwrap()),
         );
         (client, rx, handle)
+    }
+
+    #[test]
+    fn async_receiver_uses_same_cursor_timeout_and_protocol_rejection() {
+        for (body, expired) in [
+            (r#"{"ret":0,"get_updates_buf":"next","msgs":[]}"#, false),
+            (r#"{"ret":-14}"#, true),
+        ] {
+            let (fixture_client, request, server) = fixture(200, Some(body));
+            let client = WeixinUpdateClient {
+                client: reqwest::Client::builder().no_proxy().build().unwrap(),
+                origin: fixture_client.origin,
+                token: fixture_client.token.unwrap(),
+            };
+            let result = tauri::async_runtime::block_on(client.get_updates("from-durable", 60_000));
+            if expired {
+                assert!(result.err().unwrap().requires_reconnect_after_getupdates());
+            } else {
+                assert_eq!(result.unwrap().next_cursor.as_deref(), Some("next"));
+            }
+            let request = request.recv_timeout(Duration::from_secs(2)).unwrap();
+            let (headers, body) = request.split_once("\r\n\r\n").unwrap();
+            assert!(headers.starts_with("POST /ilink/bot/getupdates "));
+            assert!(headers
+                .to_ascii_lowercase()
+                .contains("authorization: bearer fixture-token"));
+            let payload: Value = serde_json::from_str(body).unwrap();
+            assert_eq!(payload["get_updates_buf"], "from-durable");
+            assert_eq!(payload["longpolling_timeout_ms"], 60_000);
+            server.join().unwrap();
+        }
     }
 
     fn send_request<'a>() -> TextSendRequest<'a> {
@@ -1117,13 +1250,33 @@ mod tests {
 
     #[test]
     fn explicit_api_rejection_is_distinct_and_omits_body() {
-        let (client, rx, handle) = fixture(200, Some(r#"{"ret":-2,"errmsg":"secret-body-token"}"#));
+        let (client, rx, handle) = fixture(
+            200,
+            Some(r#"{"ret":-2,"message_id":1234,"errmsg":"secret-body-token"}"#),
+        );
         let error = client.send_text(&send_request()).err().unwrap();
         assert_eq!(error.kind, WeixinErrorKind::Rejected);
         assert_eq!(error.api_code, Some(-2));
         assert!(!format!("{error:?} {error}").contains("secret-body-token"));
         rx.recv().unwrap();
         handle.join().unwrap();
+    }
+
+    #[test]
+    fn send_receipt_accepts_optional_status_with_a_positive_server_message_id() {
+        for (body, expected_id) in [
+            (r#"{"message_id":1234}"#, "1234"),
+            (
+                r#"{"messageId":"18446744073709551615","ret":null,"errmsg":""}"#,
+                "18446744073709551615",
+            ),
+        ] {
+            let (client, rx, handle) = fixture(200, Some(body));
+            let receipt = client.send_text(&send_request()).unwrap();
+            assert_eq!(receipt.platform_message_id.as_deref(), Some(expected_id));
+            rx.recv().unwrap();
+            handle.join().unwrap();
+        }
     }
 
     #[test]
@@ -1147,6 +1300,11 @@ mod tests {
         for (status, body, expected) in [
             (200, None, "WEIXIN_SEND_TRANSPORT_UNCONFIRMED"),
             (
+                429,
+                Some("PRIVATE_FIXTURE_BODY"),
+                "WEIXIN_SEND_RATE_LIMIT_UNCONFIRMED",
+            ),
+            (
                 503,
                 Some("PRIVATE_FIXTURE_BODY"),
                 "WEIXIN_SEND_HTTP_STATUS_UNCONFIRMED",
@@ -1162,7 +1320,17 @@ mod tests {
             (200, Some("{}"), "WEIXIN_SEND_EMPTY_OBJECT"),
             (
                 200,
-                Some(r#"{"message_id":1234}"#),
+                Some(r#"{"message_id":0}"#),
+                "WEIXIN_SEND_MISSING_STATUS",
+            ),
+            (
+                200,
+                Some(r#"{"data":{"message_id":1234}}"#),
+                "WEIXIN_SEND_MISSING_STATUS",
+            ),
+            (
+                200,
+                Some(r#"{"message_id":1234,"errmsg":"PRIVATE_FIXTURE_BODY"}"#),
                 "WEIXIN_SEND_MISSING_STATUS",
             ),
             (200, Some(r#"{"ret":null}"#), "WEIXIN_SEND_MISSING_STATUS"),

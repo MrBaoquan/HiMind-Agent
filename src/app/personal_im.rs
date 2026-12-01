@@ -1,6 +1,6 @@
 //! Desktop pairing and activation. Registration is scoped to the Settings webview.
 
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
@@ -53,6 +53,20 @@ enum PairingAction {
         instance_id: String,
         generation: u64,
     },
+    SetControl {
+        instance_id: String,
+        generation: u64,
+        expected_revision: u32,
+        enabled: bool,
+        control: WeixinControl,
+    },
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum WeixinControl {
+    Respond,
+    Interrupt,
 }
 
 pub(super) fn plugin(
@@ -62,8 +76,22 @@ pub(super) fn plugin(
         .setup(move |app, _| {
             app.manage(PairingState::default());
             app.manage(super::personal_im_workspace::WorkspaceState::default());
-            super::personal_im_worker::start(gateway);
+            match super::personal_im_worker::start(gateway) {
+                Ok(supervisor) => {
+                    app.manage(supervisor);
+                }
+                Err(_) => crate::app::crash::record_event("error", "个人消息接收器未启动"),
+            }
             Ok(())
+        })
+        .on_event(|app, event| {
+            if matches!(event, tauri::RunEvent::Exit) {
+                if let Some(supervisor) =
+                    app.try_state::<super::personal_im_worker::ReceiverSupervisor>()
+                {
+                    supervisor.stop_for_exit();
+                }
+            }
         })
         .invoke_handler(tauri::generate_handler![
             pairing,
@@ -147,22 +175,43 @@ fn dispatch(slot: &HostSlot, action: PairingAction) -> Result<Value, String> {
                 )
                 .map_err(|_| "PERSONAL_IM_STORE_UNAVAILABLE")?
                 .into_iter()
-                .map(|route| (route.activation.instance_id, route.activation.generation))
-                .collect::<HashSet<_>>();
+                .map(|route| {
+                    (
+                        (
+                            route.activation.instance_id.clone(),
+                            route.activation.generation,
+                        ),
+                        route,
+                    )
+                })
+                .collect::<HashMap<_, _>>();
             let configured = ledger
                 .list_weixin_configured(&identity.installation_id, &identity.local_principal_id, 32)
                 .map_err(|_| "PERSONAL_IM_STORE_UNAVAILABLE")?;
             let configured_views = configured
                 .into_iter()
-                .map(|activation| {
-                    let active =
-                        ready.contains(&(activation.instance_id.clone(), activation.generation));
-                    let execution_provider_pin = personal_chat_provider_pin_for_session(
+                .map(|mut activation| {
+                    let route = ready.get(&(activation.instance_id.clone(), activation.generation));
+                    let active = route.is_some();
+                    if let Some(route) = route {
+                        activation.managed_session_id = ledger
+                            .selected_weixin_chat(
+                                route,
+                                &identity.installation_id,
+                                &identity.local_principal_id,
+                            )
+                            .map_err(|_| "PERSONAL_IM_STORE_UNAVAILABLE")?;
+                    }
+                    let execution_provider_pin = match personal_chat_provider_pin_for_session(
                         &ledger,
                         &identity.installation_id,
                         &identity.local_principal_id,
                         &activation.managed_session_id,
-                    )?;
+                    ) {
+                        Ok(pin) => pin,
+                        Err(error) if !active && error == crate::store::local_runs::channel_session_profiles::PERSONAL_CHAT_PROFILE_RELOCATED => None,
+                        Err(error) => return Err(error),
+                    };
                     let execution_provider_health =
                         personal_chat_provider_pin_health(execution_provider_pin.as_ref());
                     let mut view = configured_instance_view(
@@ -174,6 +223,24 @@ fn dispatch(slot: &HostSlot, action: PairingAction) -> Result<Value, String> {
                         Some(execution_provider_health),
                     );
                     if active {
+                        view["respond_permission"] = json!(ledger
+                            .weixin_respond_grant(
+                                &identity.installation_id,
+                                &identity.local_principal_id,
+                                &activation.instance_id,
+                                activation.generation,
+                                &secrets,
+                            )
+                            .map_err(|_| "PERSONAL_IM_RESPOND_UNAVAILABLE")?);
+                        view["interrupt_permission"] = json!(ledger
+                            .weixin_interrupt_grant(
+                                &identity.installation_id,
+                                &identity.local_principal_id,
+                                &activation.instance_id,
+                                activation.generation,
+                                &secrets,
+                            )
+                            .map_err(|_| "PERSONAL_IM_INTERRUPT_UNAVAILABLE")?);
                         if let Some(health) =
                             super::personal_im_worker::receive_health(&identity, &activation)
                         {
@@ -216,6 +283,47 @@ fn dispatch(slot: &HostSlot, action: PairingAction) -> Result<Value, String> {
             generation,
         } => {
             return disconnect_weixin(&instance_id, generation);
+        }
+        PairingAction::SetControl {
+            instance_id,
+            generation,
+            expected_revision,
+            enabled,
+            control,
+        } => {
+            let (ledger, identity, secrets) = activation_inputs()?;
+            let args = (
+                &identity.installation_id,
+                &identity.local_principal_id,
+                &instance_id,
+            );
+            let permission = match control {
+                WeixinControl::Respond => json!(ledger
+                    .set_weixin_respond_grant(
+                        args.0,
+                        args.1,
+                        args.2,
+                        generation,
+                        expected_revision,
+                        enabled,
+                        &secrets,
+                    )
+                    .map_err(|_| "PERSONAL_IM_RESPOND_UNAVAILABLE")?),
+                WeixinControl::Interrupt => json!(ledger
+                    .set_weixin_interrupt_grant(
+                        args.0,
+                        args.1,
+                        args.2,
+                        generation,
+                        expected_revision,
+                        enabled,
+                        &secrets,
+                    )
+                    .map_err(|_| "PERSONAL_IM_INTERRUPT_UNAVAILABLE")?),
+            };
+            return Ok(
+                json!({"instance_id": instance_id, "generation": generation, "permission": permission}),
+            );
         }
     };
     status.map(status_view).map_err(fault)
@@ -288,8 +396,9 @@ fn activate_weixin(
     let key = serde_json::to_vec(&(installation, principal, instance_id, generation))
         .map_err(|_| "PERSONAL_IM_ACTIVATION_STALE")?;
     let request_id = format!("personal-weixin-{:x}", Sha256::digest(key));
-    let session =
-        create_personal_chat_with_selected_provider(execution_provider_id, |provider_id| {
+    let session = create_personal_chat_with_selected_provider(
+        execution_provider_id,
+        |provider_id| {
             crate::session_service::personal_chat::create_for_provider(
                 &ledger,
                 installation,
@@ -302,8 +411,10 @@ fn activate_weixin(
                 deepseek_chat_only::POLICY_VERSION,
                 &deepseek_chat_only::policy_hash(),
                 provider_id,
+                crate::store::local_runs::channel_session_profiles::PersonalChatExecutionScope::ChatOnlyNoWorkspace,
             )
-        })?;
+        },
+    )?;
     let session_id = session["session"]["session_id"]
         .as_str()
         .ok_or("PERSONAL_IM_CHAT_UNAVAILABLE")?;
@@ -368,7 +479,13 @@ fn personal_chat_provider_pin_for_session(
                     .filter(|pin| pin.provider_id == profile.binding.runtime_provider)
             })
         })
-        .map_err(|_| "PERSONAL_IM_STORE_UNAVAILABLE".into())
+        .map_err(|error| {
+            if error.to_string() == crate::store::local_runs::channel_session_profiles::PERSONAL_CHAT_PROFILE_RELOCATED {
+                crate::store::local_runs::channel_session_profiles::PERSONAL_CHAT_PROFILE_RELOCATED.into()
+            } else {
+                "PERSONAL_IM_STORE_UNAVAILABLE".into()
+            }
+        })
 }
 
 fn personal_chat_provider_pin_health(

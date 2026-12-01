@@ -5,7 +5,7 @@ use super::{
 };
 use crate::channels::contracts::{
     inbound_request_id, require_identifier, validate_realm, ChannelAction, ChannelInstance,
-    EndpointBinding, InboundEvent, ReplyTarget, CHANNEL_PROTOCOL_VERSION,
+    ChannelRealm, EndpointBinding, InboundEvent, ReplyTarget, CHANNEL_PROTOCOL_VERSION,
 };
 use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBehavior};
 use serde::{Deserialize, Serialize};
@@ -13,11 +13,20 @@ use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::error::Error;
 
+#[path = "weixin_question_notice.rs"]
+pub(crate) mod weixin_question_notice;
+#[path = "weixin_result_notice.rs"]
+pub(crate) mod weixin_result_notice;
+
 type StoreResult<T> = Result<T, Box<dyn Error>>;
 const MAX_BATCH_EVENTS: usize = 256;
 const MAX_BATCH_BYTES: usize = 4 * 1024 * 1024;
 const MAX_EVENT_BYTES: usize = 256 * 1024;
 const MAX_LEASE_SECONDS: i64 = 3600;
+// octop-gateway (MIT), f7b419dc: channels/weixin/channel.py and
+// constraints.py. The local account window survives receiver handoff.
+const WEIXIN_SEND_LIMIT: u32 = 5;
+const WEIXIN_SEND_WINDOW_SECONDS: i64 = 60;
 
 /// Called only by the parent ledger's formal schema migration transaction.
 pub(super) fn migrate(connection: &Connection) -> StoreResult<()> {
@@ -84,7 +93,42 @@ pub(super) fn migrate(connection: &Connection) -> StoreResult<()> {
             UNIQUE(instance_id,client_message_id)
          );
          CREATE INDEX IF NOT EXISTS idx_channel_delivery_state
-            ON channel_deliveries(instance_id,state,delivery_id);",
+            ON channel_deliveries(instance_id,state,delivery_id);
+         CREATE TABLE IF NOT EXISTS channel_weixin_send_slots(
+            delivery_id TEXT NOT NULL REFERENCES channel_deliveries(delivery_id),
+            attempt INTEGER NOT NULL CHECK(attempt>0),
+            external_account_id TEXT NOT NULL,
+            reserved_at INTEGER NOT NULL CHECK(reserved_at>=0),
+            finished_at INTEGER CHECK(finished_at>=reserved_at),
+            PRIMARY KEY(delivery_id,attempt)
+         );
+         CREATE INDEX IF NOT EXISTS idx_channel_weixin_send_slots_account
+            ON channel_weixin_send_slots(external_account_id,finished_at);",
+    )?;
+    Ok(())
+}
+
+pub(super) fn backfill_weixin_send_slots(connection: &Connection) -> StoreResult<()> {
+    // Legacy attempts have no submission timestamps. Keep up to one window
+    // of that account's recorded usage without changing its delivery records.
+    connection.execute(
+        "WITH offsets(n) AS (VALUES(0),(1),(2),(3),(4)),
+         recent AS (
+            SELECT d.delivery_id, d.attempts-o.n AS attempt, i.external_account_id,
+                   ROW_NUMBER() OVER (
+                       PARTITION BY i.external_account_id ORDER BY d.rowid DESC,o.n
+                   ) AS slot
+            FROM channel_deliveries d
+            JOIN channel_instances i ON i.instance_id=d.instance_id
+            JOIN offsets o ON o.n<d.attempts
+            WHERE i.provider_id='weixin'
+         )
+         INSERT OR IGNORE INTO channel_weixin_send_slots(
+            delivery_id,attempt,external_account_id,reserved_at,finished_at
+         )
+         SELECT delivery_id,attempt,external_account_id,unixepoch(),unixepoch()
+         FROM recent WHERE slot<=?1",
+        params![WEIXIN_SEND_LIMIT],
     )?;
     Ok(())
 }
@@ -199,6 +243,42 @@ pub(crate) enum ChannelDeliveryOutcome {
 pub(super) enum ChannelDeliveryAuthorization {
     Submit,
     NoLongerAuthorized,
+    WeixinPreflightDenied(WeixinPreflightDenial),
+}
+
+/// A known local cause before any Weixin submission. Codes contain no provider data.
+#[derive(Clone, Copy)]
+pub(crate) enum WeixinPreflightDenial {
+    Context,
+    Account,
+    ClientSetup,
+}
+
+impl WeixinPreflightDenial {
+    fn code(self) -> &'static str {
+        match self {
+            Self::Context => "WEIXIN_DELIVERY_CONTEXT_UNAVAILABLE",
+            Self::Account => "WEIXIN_DELIVERY_ACCOUNT_UNAVAILABLE",
+            Self::ClientSetup => "WEIXIN_DELIVERY_TRANSPORT_UNAVAILABLE",
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DeliveryLane {
+    DirectReply,
+    MissionQuestion,
+    MissionResult,
+}
+
+fn delivery_lane(id: &str) -> DeliveryLane {
+    if id.starts_with(weixin_question_notice::DELIVERY_PREFIX) {
+        DeliveryLane::MissionQuestion
+    } else if id.starts_with(weixin_result_notice::DELIVERY_PREFIX) {
+        DeliveryLane::MissionResult
+    } else {
+        DeliveryLane::DirectReply
+    }
 }
 
 pub(crate) const DELIVERY_POLICY_DENIAL: &str = "CHANNEL_DELIVERY_AUTHORIZATION_REVOKED";
@@ -561,6 +641,29 @@ impl LocalRunLedger {
         &self,
         intent: &ChannelDeliveryIntent,
     ) -> StoreResult<(bool, ChannelDeliveryRecord)> {
+        self.reserve_channel_delivery_for(intent, DeliveryLane::DirectReply)
+    }
+
+    fn reserve_channel_delivery_for(
+        &self,
+        intent: &ChannelDeliveryIntent,
+        lane: DeliveryLane,
+    ) -> StoreResult<(bool, ChannelDeliveryRecord)> {
+        let mut connection = self.connection()?;
+        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let reserved = Self::reserve_channel_delivery_on(&transaction, intent, lane)?;
+        transaction.commit()?;
+        Ok(reserved)
+    }
+
+    fn reserve_channel_delivery_on(
+        transaction: &Transaction<'_>,
+        intent: &ChannelDeliveryIntent,
+        lane: DeliveryLane,
+    ) -> StoreResult<(bool, ChannelDeliveryRecord)> {
+        if delivery_lane(&intent.delivery_id) != lane {
+            return Err(invalid("CHANNEL_DELIVERY_LANE_MISMATCH"));
+        }
         validate_delivery(intent)?;
         let json = serde_json::to_string(intent)?;
         let fingerprint = sha256(json.as_bytes());
@@ -569,10 +672,8 @@ impl LocalRunLedger {
             intent.part_index,
             &intent.target,
         ))?);
-        let mut connection = self.connection()?;
-        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
         live_instance(
-            &transaction,
+            transaction,
             &intent.target.instance_id,
             intent.instance_generation,
         )?;
@@ -593,9 +694,8 @@ impl LocalRunLedger {
             if id != intent.delivery_id || prior_fingerprint != fingerprint {
                 return Err(invalid("CHANNEL_DELIVERY_ID_CONFLICT"));
             }
-            let record = read_delivery(&transaction, &id)?
+            let record = read_delivery(transaction, &id)?
                 .ok_or_else(|| invalid("CHANNEL_DELIVERY_NOT_FOUND"))?;
-            transaction.commit()?;
             return Ok((false, record));
         }
         transaction.execute(
@@ -603,9 +703,8 @@ impl LocalRunLedger {
              VALUES(?1,?2,?3,?4,?5,?6,'pending',0)",
             params![intent.delivery_id,intent.target.instance_id,intent.client_message_id,logical_key,fingerprint,json],
         )?;
-        let record = read_delivery(&transaction, &intent.delivery_id)?
+        let record = read_delivery(transaction, &intent.delivery_id)?
             .ok_or_else(|| invalid("CHANNEL_DELIVERY_NOT_FOUND"))?;
-        transaction.commit()?;
         Ok((true, record))
     }
 
@@ -654,7 +753,98 @@ impl LocalRunLedger {
             &ChannelDeliveryRecord,
         ) -> StoreResult<ChannelDeliveryAuthorization>,
     ) -> StoreResult<ChannelDeliveryRecord> {
+        self.begin_channel_delivery_for(
+            lease,
+            now,
+            delivery_id,
+            expected_attempt,
+            DeliveryLane::DirectReply,
+            authorize,
+        )
+    }
+
+    fn begin_host_notice_delivery(
+        &self,
+        lease: &ChannelReceiverLease,
+        now: i64,
+        pending: &ChannelDeliveryRecord,
+        authorized: bool,
+        lane: DeliveryLane,
+    ) -> StoreResult<ChannelDeliveryRecord> {
+        self.begin_channel_delivery_for(
+            lease,
+            now,
+            &pending.intent.delivery_id,
+            pending.attempts,
+            lane,
+            |_, record| {
+                Ok(
+                    if authorized && record.intent == pending.intent && record.attempts == 0 {
+                        ChannelDeliveryAuthorization::Submit
+                    } else {
+                        ChannelDeliveryAuthorization::NoLongerAuthorized
+                    },
+                )
+            },
+        )
+    }
+
+    pub(crate) fn begin_weixin_result_delivery(
+        &self,
+        lease: &ChannelReceiverLease,
+        now: i64,
+        pending: &ChannelDeliveryRecord,
+        authorized: bool,
+    ) -> StoreResult<ChannelDeliveryRecord> {
+        self.begin_host_notice_delivery(
+            lease,
+            now,
+            pending,
+            authorized,
+            DeliveryLane::MissionResult,
+        )
+    }
+
+    fn pending_host_notice_delivery(
+        &self,
+        lease: &ChannelReceiverLease,
+        now: i64,
+        prefix: &str,
+    ) -> StoreResult<Option<ChannelDeliveryRecord>> {
+        let mut cx = self.connection()?;
+        let tx = cx.transaction()?;
+        require_live_lease(&tx, lease, now)?;
+        let id: Option<String> = tx
+            .query_row(
+                "SELECT delivery_id FROM channel_deliveries
+             WHERE instance_id=?1 AND state='pending'
+               AND json_extract(intent_json,'$.instance_generation')=?2
+               AND substr(delivery_id,1,length(?3))=?3 ORDER BY rowid LIMIT 1",
+                params![lease.instance_id, lease.generation, prefix],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let value = id.map(|id| read_delivery(&tx, &id)).transpose()?.flatten();
+        tx.commit()?;
+        Ok(value)
+    }
+
+    fn begin_channel_delivery_for(
+        &self,
+        lease: &ChannelReceiverLease,
+        now: i64,
+        delivery_id: &str,
+        expected_attempt: u64,
+        lane: DeliveryLane,
+        authorize: impl FnOnce(
+            &Transaction<'_>,
+            &ChannelDeliveryRecord,
+        ) -> StoreResult<ChannelDeliveryAuthorization>,
+    ) -> StoreResult<ChannelDeliveryRecord> {
         identifier("DELIVERY_ID", delivery_id)?;
+        if delivery_lane(delivery_id) != lane {
+            return Err(invalid("CHANNEL_DELIVERY_LANE_MISMATCH"));
+        }
         let mut connection = self.connection()?;
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
         require_live_lease(&transaction, lease, now)?;
@@ -668,14 +858,16 @@ impl LocalRunLedger {
         {
             return Err(invalid("CHANNEL_DELIVERY_LEASE_MISMATCH"));
         }
-        if matches!(
-            authorize(&transaction, &record)?,
-            ChannelDeliveryAuthorization::NoLongerAuthorized
-        ) {
+        let rejection = match authorize(&transaction, &record)? {
+            ChannelDeliveryAuthorization::Submit => None,
+            ChannelDeliveryAuthorization::NoLongerAuthorized => Some(DELIVERY_POLICY_DENIAL),
+            ChannelDeliveryAuthorization::WeixinPreflightDenied(denial) => Some(denial.code()),
+        };
+        if let Some(code) = rejection {
             let changed = transaction.execute(
                 "UPDATE channel_deliveries SET state='rejected',platform_receipt_id=NULL,failure_code=?3
                  WHERE delivery_id=?1 AND state='pending' AND attempts=?2",
-                params![delivery_id, expected_attempt, DELIVERY_POLICY_DENIAL],
+                params![delivery_id, expected_attempt, code],
             )?;
             if changed != 1 {
                 return Err(invalid("CHANNEL_DELIVERY_STATE_CONFLICT"));
@@ -689,6 +881,13 @@ impl LocalRunLedger {
             .checked_add(1)
             .ok_or_else(|| invalid("CHANNEL_DELIVERY_ATTEMPT_EXHAUSTED"))?;
         positive(attempt, "CHANNEL_DELIVERY_ATTEMPT_EXHAUSTED")?;
+        if lease.provider_id == "weixin"
+            && !reserve_weixin_send_slot(&transaction, lease, now, delivery_id, attempt)?
+        {
+            // The worker can continue polling. No provider attempt was started.
+            transaction.commit()?;
+            return Ok(record);
+        }
         transaction.execute(
             "UPDATE channel_deliveries SET state='sending',attempts=?2,platform_receipt_id=NULL,failure_code=NULL
              WHERE delivery_id=?1 AND state='pending' AND attempts=?3",
@@ -700,11 +899,42 @@ impl LocalRunLedger {
         Ok(result)
     }
 
+    /// Drop an immutable pending part from the send queue without consuming a
+    /// submission attempt. The same lease, generation and record fence as a
+    /// normal claim prevents an old worker from settling a replaced attempt.
+    pub(crate) fn reject_weixin_delivery_preflight(
+        &self,
+        lease: &ChannelReceiverLease,
+        now: i64,
+        intent: &ChannelDeliveryIntent,
+        expected_attempt: u64,
+        denial: WeixinPreflightDenial,
+    ) -> StoreResult<ChannelDeliveryRecord> {
+        if lease.provider_id != "weixin" {
+            return Err(invalid("CHANNEL_DELIVERY_LEASE_MISMATCH"));
+        }
+        self.begin_channel_delivery_for(
+            lease,
+            now,
+            &intent.delivery_id,
+            expected_attempt,
+            delivery_lane(&intent.delivery_id),
+            |tx, record| {
+                let instance = live_instance(tx, &lease.instance_id, lease.generation)?;
+                if instance.realm != ChannelRealm::Personal || record.intent != *intent {
+                    return Err(invalid("CHANNEL_DELIVERY_STATE_CONFLICT"));
+                }
+                Ok(ChannelDeliveryAuthorization::WeixinPreflightDenied(denial))
+            },
+        )
+    }
+
     pub(crate) fn finish_channel_delivery(
         &self,
         delivery_id: &str,
         attempt: u64,
         outcome: &ChannelDeliveryOutcome,
+        finished_at: i64,
     ) -> StoreResult<ChannelDeliveryRecord> {
         identifier("DELIVERY_ID", delivery_id)?;
         positive(attempt, "CHANNEL_DELIVERY_ATTEMPT_INVALID")?;
@@ -734,6 +964,11 @@ impl LocalRunLedger {
         if changed != 1 {
             return Err(invalid("CHANNEL_DELIVERY_STATE_CONFLICT"));
         }
+        transaction.execute(
+            "UPDATE channel_weixin_send_slots SET finished_at=MAX(reserved_at,?3)
+             WHERE delivery_id=?1 AND attempt=?2 AND finished_at IS NULL",
+            params![delivery_id, attempt, finished_at],
+        )?;
         let record = read_delivery(&transaction, delivery_id)?
             .ok_or_else(|| invalid("CHANNEL_DELIVERY_NOT_FOUND"))?;
         transaction.commit()?;
@@ -748,6 +983,9 @@ impl LocalRunLedger {
     ) -> StoreResult<bool> {
         identifier("DELIVERY_ID", delivery_id)?;
         positive(attempt, "CHANNEL_DELIVERY_ATTEMPT_INVALID")?;
+        if delivery_lane(delivery_id) != DeliveryLane::DirectReply {
+            return Ok(false);
+        }
         Ok(self.connection()?.execute(
             "UPDATE channel_deliveries SET state='pending',failure_code=NULL
              WHERE delivery_id=?1 AND attempts=?2 AND state='rejected' AND failure_code IS NOT ?3",
@@ -769,12 +1007,52 @@ impl LocalRunLedger {
         require_live_lease(&transaction, lease, now)?;
         let changed=transaction.execute(
             "UPDATE channel_deliveries SET state='unknown',failure_code='HOST_RECOVERY_OUTCOME_UNCERTAIN'
-             WHERE instance_id=?1 AND state='sending'",
-            params![lease.instance_id],
+             WHERE state='sending' AND (instance_id=?1 OR (?2='weixin' AND instance_id IN (
+                 SELECT instance_id FROM channel_instances
+                 WHERE provider_id='weixin' AND external_account_id=?3)))",
+            params![lease.instance_id, lease.provider_id, lease.external_account_id],
         )?;
+        if lease.provider_id == "weixin" {
+            transaction.execute(
+                "UPDATE channel_weixin_send_slots SET finished_at=MAX(reserved_at,?2)
+                 WHERE external_account_id=?1 AND finished_at IS NULL",
+                params![lease.external_account_id, now],
+            )?;
+        }
         transaction.commit()?;
         Ok(changed)
     }
+}
+
+fn reserve_weixin_send_slot(
+    tx: &Transaction<'_>,
+    lease: &ChannelReceiverLease,
+    now: i64,
+    delivery_id: &str,
+    attempt: u64,
+) -> StoreResult<bool> {
+    // Count in-flight attempts until they settle. A file can take time to
+    // upload before the visible send. Counting from settlement keeps the full
+    // window even after a delayed submission or a crash.
+    tx.execute(
+        "DELETE FROM channel_weixin_send_slots
+         WHERE external_account_id=?1 AND finished_at<=?2",
+        params![lease.external_account_id, now - WEIXIN_SEND_WINDOW_SECONDS],
+    )?;
+    let occupied: u32 = tx.query_row(
+        "SELECT COUNT(*) FROM channel_weixin_send_slots WHERE external_account_id=?1",
+        params![lease.external_account_id],
+        |row| row.get(0),
+    )?;
+    if occupied >= WEIXIN_SEND_LIMIT {
+        return Ok(false);
+    }
+    tx.execute(
+        "INSERT INTO channel_weixin_send_slots(delivery_id,attempt,external_account_id,reserved_at)
+         VALUES(?1,?2,?3,?4)",
+        params![delivery_id, attempt, lease.external_account_id, now],
+    )?;
+    Ok(true)
 }
 
 fn validate_ingress_endpoint(
@@ -1609,6 +1887,94 @@ mod tests {
     }
 
     #[test]
+    fn inbox_and_cursor_recover_from_failed_transaction_at_each_write_boundary() {
+        let (_root, ledger) = ledger();
+        let lease = setup_receiver(&ledger);
+        let initial = ledger
+            .commit_channel_batch(&lease, None, "sealed-cursor-1", &[], 100)
+            .unwrap();
+        let event_a = event("personal-a", "platform-1");
+        for (table, operation) in [
+            ("channel_inbox", "BEFORE INSERT"),
+            ("channel_cursors", "BEFORE UPDATE"),
+            ("channel_cursors", "AFTER UPDATE"),
+        ] {
+            let db = ledger.connection().unwrap();
+            db.execute_batch(&format!(
+                "CREATE TRIGGER a10_fixture_fault {operation} ON {table}
+                 BEGIN SELECT RAISE(ABORT, 'A10 fixture interrupted write'); END;"
+            ))
+            .unwrap();
+            drop(db);
+            let error = ledger
+                .commit_channel_batch(
+                    &lease,
+                    Some(&initial.cursor),
+                    "sealed-cursor-2",
+                    std::slice::from_ref(&event_a),
+                    101,
+                )
+                .unwrap_err();
+            assert!(error.to_string().contains("A10 fixture interrupted write"));
+            let reopened = LocalRunLedger::new(ledger.path().to_path_buf());
+            assert_eq!(
+                reopened.channel_cursor("personal-a").unwrap(),
+                Some(initial.cursor.clone())
+            );
+            assert!(reopened
+                .channel_inbox_record("personal-a", "platform-1")
+                .unwrap()
+                .is_none());
+            reopened
+                .connection()
+                .unwrap()
+                .execute_batch("DROP TRIGGER a10_fixture_fault")
+                .unwrap();
+        }
+        let committed = ledger
+            .commit_channel_batch(
+                &lease,
+                Some(&initial.cursor),
+                "sealed-cursor-2",
+                std::slice::from_ref(&event_a),
+                102,
+            )
+            .unwrap();
+        assert_eq!(committed.inserted, 1);
+
+        let reopened = LocalRunLedger::new(ledger.path().to_path_buf());
+        let original = reopened
+            .channel_inbox_record("personal-a", "platform-1")
+            .unwrap()
+            .unwrap();
+        let mut updates = vec![event_a.clone(); 10];
+        let event_b = event("personal-a", "platform-2");
+        assert_eq!(event_a.text, event_b.text);
+        updates.push(event_b);
+        let replayed = reopened
+            .commit_channel_batch(
+                &lease,
+                Some(&committed.cursor),
+                "sealed-cursor-3",
+                &updates,
+                103,
+            )
+            .unwrap();
+        assert_eq!((replayed.inserted, replayed.replayed), (1, 10));
+        assert_eq!(
+            reopened
+                .channel_inbox_record("personal-a", "platform-1")
+                .unwrap(),
+            Some(original.clone())
+        );
+        let independent = reopened
+            .channel_inbox_record("personal-a", "platform-2")
+            .unwrap()
+            .unwrap();
+        assert_ne!(original.request_id, independent.request_id);
+    }
+
+    #[test]
     fn stale_cursor_cas_cannot_insert_events_or_skip_a_receive_position() {
         let (_root, ledger) = ledger();
         let lease = setup_receiver(&ledger);
@@ -1772,6 +2138,248 @@ mod tests {
     }
 
     #[test]
+    fn weixin_window_survives_handoff_and_shares_slots_between_replies_and_notices() {
+        let (_root, ledger) = ledger();
+        let mut original = instance("personal-a", "account-a");
+        original.provider_id = "weixin".into();
+        ledger.register_channel_instance(&original).unwrap();
+        let lease = ledger
+            .acquire_channel_receiver("personal-a", 1, "host-a", 100, 400)
+            .unwrap();
+        let accepted = ChannelDeliveryOutcome::Accepted { receipt_id: None };
+        let unknown = ChannelDeliveryOutcome::Unknown {
+            code: "WEIXIN_SEND_RATE_LIMIT_UNCONFIRMED".into(),
+        };
+        for (index, outcome) in [&accepted, &unknown, &accepted, &accepted]
+            .into_iter()
+            .enumerate()
+        {
+            let intent = delivery(&format!("reply-{index}"));
+            ledger.reserve_channel_delivery(&intent).unwrap();
+            let claimed = ledger
+                .begin_channel_delivery(&lease, 101, &intent.delivery_id, 0)
+                .unwrap();
+            assert_eq!(claimed.state, ChannelDeliveryState::Sending);
+            let settled = ledger
+                .finish_channel_delivery(&intent.delivery_id, 1, outcome, 180)
+                .unwrap();
+            if outcome == &unknown {
+                assert_eq!(settled.state, ChannelDeliveryState::Unknown);
+                assert!(!ledger
+                    .retry_rejected_channel_delivery(&intent.delivery_id, 1)
+                    .unwrap());
+            }
+        }
+        let notice = delivery(&format!(
+            "{}fixture-window",
+            weixin_result_notice::DELIVERY_PREFIX
+        ));
+        let pending_notice = ledger
+            .reserve_channel_delivery_for(&notice, DeliveryLane::MissionResult)
+            .unwrap()
+            .1;
+        let sending = ledger
+            .begin_weixin_result_delivery(&lease, 181, &pending_notice, true)
+            .unwrap();
+        assert_eq!(sending.state, ChannelDeliveryState::Sending);
+
+        let deferred = delivery("reply-deferred");
+        let pending = ledger.reserve_channel_delivery(&deferred).unwrap().1;
+        let reopened = LocalRunLedger::new(ledger.path());
+        assert_eq!(
+            reopened
+                .begin_channel_delivery(&lease, 239, &deferred.delivery_id, 0)
+                .unwrap(),
+            pending
+        );
+        assert_eq!(
+            reopened
+                .begin_channel_delivery(&lease, 240, &deferred.delivery_id, 0)
+                .unwrap()
+                .state,
+            ChannelDeliveryState::Sending
+        );
+
+        // A fresh owner's recovery keeps uncertain old attempts in the window
+        // even when the account acquired a new instance or generation.
+        assert!(reopened.release_channel_receiver(&lease, 241).unwrap());
+        let mut alias = instance("personal-new", "account-a");
+        alias.provider_id = "weixin".into();
+        reopened.register_channel_instance(&alias).unwrap();
+        let new_lease = reopened
+            .acquire_channel_receiver("personal-new", 1, "host-b", 242, 400)
+            .unwrap();
+        assert_eq!(
+            reopened.recover_channel_sending(&new_lease, 242).unwrap(),
+            2
+        );
+        assert_eq!(
+            reopened.recover_channel_sending(&new_lease, 243).unwrap(),
+            0
+        );
+        for id in [&notice.delivery_id, &deferred.delivery_id] {
+            let record = reopened.channel_delivery(id).unwrap().unwrap();
+            assert_eq!(record.state, ChannelDeliveryState::Unknown);
+            assert_eq!(record.attempts, 1);
+        }
+        let mut next = delivery("new-route");
+        next.target.instance_id = alias.instance_id.clone();
+        for part in 0..3 {
+            let intent = delivery(&format!("new-reply-{part}"));
+            let intent = ChannelDeliveryIntent {
+                target: next.target.clone(),
+                ..intent
+            };
+            reopened.reserve_channel_delivery(&intent).unwrap();
+            assert_eq!(
+                reopened
+                    .begin_channel_delivery(&new_lease, 244, &intent.delivery_id, 0)
+                    .unwrap()
+                    .state,
+                ChannelDeliveryState::Sending
+            );
+        }
+        let pending = reopened.reserve_channel_delivery(&next).unwrap().1;
+        assert_eq!(
+            reopened
+                .begin_channel_delivery(&new_lease, 301, &next.delivery_id, 0)
+                .unwrap(),
+            pending
+        );
+        assert_eq!(
+            reopened
+                .begin_channel_delivery(&new_lease, 302, &next.delivery_id, 0)
+                .unwrap()
+                .state,
+            ChannelDeliveryState::Sending
+        );
+    }
+
+    #[test]
+    fn upgrading_legacy_weixin_attempts_preserves_deliveries_and_applies_one_cooldown() {
+        let (_root, ledger) = ledger();
+        let mut original = instance("personal-a", "account-a");
+        original.provider_id = "weixin".into();
+        ledger.register_channel_instance(&original).unwrap();
+        let mut replacement = instance("personal-new", "account-a");
+        replacement.provider_id = "weixin".into();
+        ledger.register_channel_instance(&replacement).unwrap();
+        let intent = delivery("legacy-delivery");
+        ledger.reserve_channel_delivery(&intent).unwrap();
+        let mut next = delivery("new-delivery");
+        next.target.instance_id = replacement.instance_id.clone();
+        let pending = ledger.reserve_channel_delivery(&next).unwrap().1;
+        let cx = Connection::open(ledger.path()).unwrap();
+        cx.execute_batch(
+            "DROP TABLE channel_weixin_send_slots;
+             DELETE FROM local_schema_migrations;
+             INSERT INTO local_schema_migrations(version) VALUES(18);
+             UPDATE channel_deliveries SET state='sending',attempts=6
+             WHERE delivery_id='legacy-delivery';",
+        )
+        .unwrap();
+        let original = ledger
+            .channel_delivery(&intent.delivery_id)
+            .unwrap()
+            .unwrap();
+        super::super::initialize_schema(&cx).unwrap();
+        assert_eq!(
+            ledger.channel_delivery(&intent.delivery_id).unwrap(),
+            Some(original)
+        );
+        let (count, stamp): (u32, i64) = cx
+            .query_row(
+                "SELECT COUNT(*),MIN(finished_at) FROM channel_weixin_send_slots
+                 WHERE external_account_id='account-a'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(count, WEIXIN_SEND_LIMIT);
+        let lease = ledger
+            .acquire_channel_receiver("personal-new", 1, "host-b", stamp, 400)
+            .unwrap();
+        assert_eq!(ledger.recover_channel_sending(&lease, stamp).unwrap(), 1);
+        let recovered = ledger
+            .channel_delivery(&intent.delivery_id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(recovered.state, ChannelDeliveryState::Unknown);
+        assert_eq!(recovered.attempts, 6);
+        assert_eq!(recovered.intent, intent);
+        assert_eq!(
+            ledger
+                .begin_channel_delivery(&lease, stamp + 59, &next.delivery_id, 0)
+                .unwrap(),
+            pending
+        );
+        assert_eq!(
+            ledger
+                .begin_channel_delivery(&lease, stamp + 60, &next.delivery_id, 0)
+                .unwrap()
+                .state,
+            ChannelDeliveryState::Sending
+        );
+        super::super::initialize_schema(&cx).unwrap();
+        let count: u32 = cx
+            .query_row(
+                "SELECT COUNT(*) FROM channel_weixin_send_slots",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(count, 1);
+    }
+
+    #[test]
+    fn weixin_slots_are_claimed_atomically_and_isolated_by_account() {
+        let (_root, ledger) = ledger();
+        let mut weixin = instance("personal-a", "account-a");
+        weixin.provider_id = "weixin".into();
+        ledger.register_channel_instance(&weixin).unwrap();
+        let lease = ledger
+            .acquire_channel_receiver("personal-a", 1, "host-a", 100, 90)
+            .unwrap();
+        let ids: Vec<String> = (0..6).map(|n| format!("concurrent-{n}")).collect();
+        for id in &ids {
+            ledger.reserve_channel_delivery(&delivery(id)).unwrap();
+        }
+        let submitted: usize = std::thread::scope(|scope| {
+            let attempts: Vec<_> = ids
+                .iter()
+                .map(|id| {
+                    let ledger = &ledger;
+                    let lease = &lease;
+                    scope.spawn(move || ledger.begin_channel_delivery(lease, 110, id, 0).unwrap())
+                })
+                .collect();
+            attempts
+                .into_iter()
+                .map(|attempt| attempt.join().unwrap())
+                .filter(|record| record.state == ChannelDeliveryState::Sending)
+                .count()
+        });
+        assert_eq!(submitted, 5);
+
+        let mut second = instance("personal-b", "account-b");
+        second.provider_id = "weixin".into();
+        ledger.register_channel_instance(&second).unwrap();
+        let other_lease = ledger
+            .acquire_channel_receiver("personal-b", 1, "host-b", 110, 90)
+            .unwrap();
+        let mut other = delivery("another-account");
+        other.target.instance_id = second.instance_id;
+        ledger.reserve_channel_delivery(&other).unwrap();
+        assert_eq!(
+            ledger
+                .begin_channel_delivery(&other_lease, 110, &other.delivery_id, 0)
+                .unwrap()
+                .state,
+            ChannelDeliveryState::Sending
+        );
+    }
+
+    #[test]
     fn unknown_delivery_never_becomes_pending_or_begins_an_automatic_retry() {
         let (_root, ledger) = ledger();
         let lease = setup_receiver(&ledger);
@@ -1789,7 +2397,8 @@ mod tests {
             .finish_channel_delivery(
                 "delivery-1",
                 2,
-                &ChannelDeliveryOutcome::Accepted { receipt_id: None }
+                &ChannelDeliveryOutcome::Accepted { receipt_id: None },
+                102,
             )
             .is_err());
         let unknown = ledger
@@ -1799,6 +2408,7 @@ mod tests {
                 &ChannelDeliveryOutcome::Unknown {
                     code: "SEND_RESPONSE_LOST".into(),
                 },
+                102,
             )
             .unwrap();
         assert_eq!(unknown.state, ChannelDeliveryState::Unknown);
@@ -1841,6 +2451,7 @@ mod tests {
                 &ChannelDeliveryOutcome::Rejected {
                     code: "RATE_LIMIT_NOT_ACCEPTED".into(),
                 },
+                102,
             )
             .unwrap();
         assert!(ledger
@@ -1860,7 +2471,8 @@ mod tests {
             .finish_channel_delivery(
                 "delivery-1",
                 1,
-                &ChannelDeliveryOutcome::Accepted { receipt_id: None }
+                &ChannelDeliveryOutcome::Accepted { receipt_id: None },
+                102,
             )
             .is_err());
         let accepted = ledger
@@ -1870,6 +2482,7 @@ mod tests {
                 &ChannelDeliveryOutcome::Accepted {
                     receipt_id: Some("platform-receipt-1".into()),
                 },
+                103,
             )
             .unwrap();
         assert_eq!(accepted.state, ChannelDeliveryState::Accepted);

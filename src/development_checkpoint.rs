@@ -51,6 +51,7 @@ pub(crate) fn prepare(input: &Value) -> Result<DevelopmentCheckpoint, Box<dyn Er
 }
 
 pub(crate) struct IsolatedCheckpointOrigin<'a> {
+    pub client: &'a str,
     pub candidate: &'a crate::scheduler::candidate::CandidateReceipt,
     pub storage: &'a Path,
     pub mission_id: &'a str,
@@ -64,6 +65,11 @@ impl<'a> IsolatedCheckpointOrigin<'a> {
         storage: &'a Path,
     ) -> Self {
         Self {
+            client: if proof.target.personal_executor.is_some() {
+                crate::store::local_runs::personal_mission_request_store::NATIVE_SOURCE_CLIENT
+            } else {
+                "scheduler"
+            },
             candidate: &proof.candidate,
             storage,
             mission_id: &proof.mission_id,
@@ -200,7 +206,7 @@ fn freeze_checkpoint(
         crate::workspace_lease::validate_active(&created_by.lease_id, &workspace, "write")?;
     }
     if let Some(proof) = proof {
-        if created_by.client != "scheduler"
+        if created_by.client != proof.client
             || created_by.session_id != proof.mission_id
             || project_id != proof.project_id
             || input.get("target_id").and_then(Value::as_str) != Some(proof.target_id)
@@ -247,8 +253,8 @@ fn freeze_checkpoint(
         "{}:{}:{}:{}",
         project_id, commit_sha, tree_digest, status_digest
     );
-    if created_by.client == "scheduler" && !created_by.session_id.is_empty() {
-        identity.push_str(&format!(":scheduler:{}", created_by.session_id));
+    if (created_by.client == "scheduler" || proof.is_some()) && !created_by.session_id.is_empty() {
+        identity.push_str(&format!(":{}:{}", created_by.client, created_by.session_id));
     }
     let checkpoint_id = format!("devcp_{:x}", Sha256::digest(identity.as_bytes()));
     let tests = input

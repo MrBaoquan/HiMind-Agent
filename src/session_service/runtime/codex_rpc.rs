@@ -58,6 +58,16 @@ impl Rpc {
         params: Value,
         timeout: Duration,
     ) -> Result<Value, String> {
+        self.submit_guarded(method, params, || Ok(()))?
+            .wait(timeout)
+    }
+
+    pub(super) fn submit_guarded<G>(
+        &self,
+        method: &str,
+        params: Value,
+        authorize_enqueue: impl FnOnce() -> Result<G, String>,
+    ) -> Result<SubmittedCall<'_>, String> {
         let id = self.sequence.fetch_add(1, Ordering::Relaxed);
         let (sender, receiver) = mpsc::channel();
         {
@@ -67,22 +77,39 @@ impl Rpc {
             }
             pending.insert(id, sender);
         }
-        if let Err(error) = self.notify(json!({"id":id,"method":method,"params":params})) {
+        let frame = json!({"id":id,"method":method,"params":params});
+        let submitted = authorize_enqueue().and_then(|_authorization| self.notify(frame));
+        if let Err(error) = submitted {
             if let Ok(mut pending) = self.pending.lock() {
                 pending.remove(&id);
             }
             return Err(error);
         }
-        match receiver.recv_timeout(timeout) {
+        Ok(SubmittedCall {
+            rpc: self,
+            id,
+            receiver,
+        })
+    }
+}
+
+pub(super) struct SubmittedCall<'a> {
+    rpc: &'a Rpc,
+    id: u64,
+    receiver: mpsc::Receiver<Result<Value, String>>,
+}
+
+impl SubmittedCall<'_> {
+    pub(super) fn wait(self, timeout: Duration) -> Result<Value, String> {
+        match self.receiver.recv_timeout(timeout) {
             Ok(response) => response,
             Err(_) => {
-                if let Ok(mut pending) = self.pending.lock() {
-                    pending.remove(&id);
+                if let Ok(mut pending) = self.rpc.pending.lock() {
+                    pending.remove(&self.id);
                 }
-                // An uncertain call is not retried. Stop this transport so the
-                // owner can terminate the process and reconcile native state.
-                self.shutdown.store(true, Ordering::Release);
-                fail_pending(&self.pending);
+                // Do not retry an uncertain submission. The owner reconciles it.
+                self.rpc.shutdown.store(true, Ordering::Release);
+                fail_pending(&self.rpc.pending);
                 Err("CODEX_RPC_OUTCOME_UNCERTAIN".into())
             }
         }

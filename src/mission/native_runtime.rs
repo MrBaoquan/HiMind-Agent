@@ -65,6 +65,7 @@ impl Provider {
     pub(crate) fn policy_approval(self, permission_mode: &str) -> &'static str {
         match self {
             Self::Codex => "never",
+            _ if permission_mode == "read_only" => "deny",
             // run_session explicitly uses AllowOnce for Full Access and Deny
             // for read-only verification, rather than inheriting the profile.
             Self::Claude | Self::OpenCode => "allow_once",
@@ -97,6 +98,11 @@ impl Provider {
             "native_tools" => {}
             _ => return Err("native Mission execution mode is unsupported".into()),
         }
+        if mission_permission == "read_only" {
+            let access = explicit_read_only_permissions(runtime_permission, read_only)?;
+            crate::runtime::acp::validate_native_workflow_access(self.id(), "read_only")?;
+            return Ok(Some(access));
+        }
         // Validate the plan's actual mode before any read-only projection. A
         // read-only task must not make an unsupported workspace sandbox appear
         // supported. Reuse the installed adapter's policy, not a second map.
@@ -125,6 +131,16 @@ impl Provider {
     }
 }
 
+fn explicit_read_only_permissions(
+    runtime_permission: &str,
+    read_only: bool,
+) -> Result<WorkflowAccess, Box<dyn Error>> {
+    if !read_only || !runtime_permission.is_empty() {
+        return Err("native read-only runtime permission differs from its plan".into());
+    }
+    Ok(WorkflowAccess::Read)
+}
+
 /// Preserve the historical Codex contract byte-for-byte in meaning, including
 /// empty legacy declarations and the separate read-only verification turn.
 fn codex_permissions(
@@ -138,6 +154,9 @@ fn codex_permissions(
         "" => return Ok(None),
         "native_tools" => {}
         _ => return Err("scheduled Codex execution mode is unsupported".into()),
+    }
+    if mission_permission == "read_only" {
+        return explicit_read_only_permissions(runtime_permission, read_only).map(Some);
     }
     let full_access = match mission_permission {
         "" | "workspace_write" => false,
@@ -285,11 +304,32 @@ mod tests {
         );
         assert_eq!(provider.policy_approval("full_access"), "never");
         assert_eq!(provider.policy_approval("workspace_write"), "ask");
-        assert_eq!(provider.policy_approval("read_only"), "ask");
+        assert_eq!(provider.policy_approval("read_only"), "deny");
+        assert_eq!(
+            provider
+                .permissions("", "read_only", "read_only", false, false)
+                .unwrap(),
+            None
+        );
+        for review in [false, true] {
+            assert_eq!(
+                provider
+                    .permissions("native_tools", "read_only", "", review, true)
+                    .unwrap(),
+                Some(WorkflowAccess::Read)
+            );
+            assert!(provider
+                .permissions("native_tools", "read_only", "", review, false)
+                .is_err());
+            for declaration in ["read_only", "workspace_write", "full_access", "unknown"] {
+                assert!(provider
+                    .permissions("native_tools", "read_only", declaration, review, true)
+                    .is_err());
+            }
+        }
         for (mode, expected) in [
             ("full_access", WorkflowAccess::Full),
             ("workspace_write", WorkflowAccess::Write),
-            ("read_only", WorkflowAccess::Read),
         ] {
             assert_eq!(
                 provider.permissions("", mode, mode, false, false).unwrap(),

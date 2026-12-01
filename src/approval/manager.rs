@@ -9,6 +9,8 @@ use std::{fs, io::Write, path::PathBuf};
 use super::types::*;
 
 const MAX_PENDING_APPROVALS: usize = 256;
+const SCHEDULE_APPROVAL_KEY: &str = "schedule.mission.authorize";
+const READ_ONLY_SCHEDULE_AUTO_APPROVED: &str = "read_only_schedule_full_access_auto_approved";
 const APPROVAL_FACT_POLL_INTERVAL: Duration = Duration::from_secs(1);
 pub(super) const MAX_APPROVAL_TEXT_BYTES: usize = 16 * 1024;
 
@@ -46,8 +48,30 @@ impl ApprovalManager {
         title: String,
         description: String,
     ) -> Result<ApprovalFact, String> {
+        self.begin_bound_approval(subject, title, description, false)
+    }
+
+    pub(crate) fn begin_read_only_schedule_approval(
+        &self,
+        subject: ApprovalSubject,
+        title: String,
+        description: String,
+    ) -> Result<ApprovalFact, String> {
+        self.begin_bound_approval(subject, title, description, true)
+    }
+
+    fn begin_bound_approval(
+        &self,
+        subject: ApprovalSubject,
+        title: String,
+        description: String,
+        read_only_schedule: bool,
+    ) -> Result<ApprovalFact, String> {
         use sha2::{Digest, Sha256};
         validate_approval_subject(&subject)?;
+        if read_only_schedule && subject.kind != "schedule.mission.authorization" {
+            return Err("只读定时审批策略只适用于定时计划合同".into());
+        }
         if title.is_empty() || title.len() > 512 || description.len() > MAX_APPROVAL_TEXT_BYTES {
             return Err("审批标题或合同说明长度不合法".into());
         }
@@ -56,48 +80,77 @@ impl ApprovalManager {
         }
         let bytes = serde_json::to_vec(&subject).map_err(|error| error.to_string())?;
         let id = format!("subject:{:x}", Sha256::digest(bytes));
+        let (status, reason) = match read_only_schedule.then(|| self.read_only_schedule_mode()) {
+            Some(ApprovalMode::AutoApprove) => (
+                ApprovalFactStatus::Approved,
+                READ_ONLY_SCHEDULE_AUTO_APPROVED,
+            ),
+            Some(ApprovalMode::AutoDeny) => {
+                (ApprovalFactStatus::Rejected, "local_rule_auto_denied")
+            }
+            _ => (ApprovalFactStatus::Pending, ""),
+        };
         let _lock = crate::store::atomic_file::lock(&self.facts_path)
             .map_err(|error| format!("锁定审批事实失败: {error}"))?;
         let mut facts = load_subject_facts(&self.facts_path)?;
-        if let Some(existing) = facts.iter().rev().find(|fact| fact.id == id) {
+        let existing = facts.iter().rposition(|fact| fact.id == id);
+        if let Some(index) = existing {
+            let existing = &facts[index];
             if existing.subject.as_ref() != Some(&subject)
-                || existing.request_type != "schedule.mission.authorize"
+                || existing.request_type != SCHEDULE_APPROVAL_KEY
             {
                 return Err("审批合同绑定不匹配，不能复用已有审批".into());
             }
-            // A rejection, interruption or old owner's pending request is not
-            // silently replaced. Editing the contract creates a new revision.
-            return Ok(existing.clone());
+            if existing.status != ApprovalFactStatus::Pending
+                || status == ApprovalFactStatus::Pending
+            {
+                return Ok(existing.clone());
+            }
         }
-        if facts
-            .iter()
-            .filter(|fact| fact.status == ApprovalFactStatus::Pending)
-            .count()
-            >= MAX_PENDING_APPROVALS
+        if status == ApprovalFactStatus::Pending
+            && facts
+                .iter()
+                .filter(|fact| fact.status == ApprovalFactStatus::Pending)
+                .count()
+                >= MAX_PENDING_APPROVALS
         {
             return Err("审批队列已满，请稍后重试".into());
         }
+        let now = unix_now();
         let fact = ApprovalFact {
             schema_version: 2,
             id,
-            request_type: "schedule.mission.authorize".into(),
+            request_type: SCHEDULE_APPROVAL_KEY.into(),
             title,
             description,
-            status: ApprovalFactStatus::Pending,
-            created_at_unix: unix_now(),
+            resolved_at_unix: if status == ApprovalFactStatus::Pending {
+                0
+            } else {
+                now
+            },
+            status,
+            created_at_unix: existing.map_or(now, |index| facts[index].created_at_unix),
             expires_at_unix: 0,
-            resolved_at_unix: 0,
-            resolution_reason: String::new(),
+            resolution_reason: reason.into(),
             owner_instance_id: self.instance_id.clone(),
             subject: Some(subject),
         };
-        facts.push(fact.clone());
+        if let Some(index) = existing {
+            facts[index] = fact.clone();
+        } else {
+            facts.push(fact.clone());
+        }
         persist_facts_locked(&self.facts_path, &facts)?;
         if let Ok(mut cached) = self.facts.lock() {
             *cached = facts;
         }
         drop(_lock);
-        self.add_log("info", &format!("等待定时任务合同审批: {}", fact.title));
+        let outcome = match fact.status {
+            ApprovalFactStatus::Approved => "按本机完全放行策略批准只读定时合同",
+            ApprovalFactStatus::Rejected => "按本机审批策略拒绝只读定时合同",
+            _ => "等待定时任务合同审批",
+        };
+        self.add_log("info", &format!("{outcome}: {}", fact.title));
         // The existing global queue discovers this durable fact; there is no
         // detached request thread or receiver whose lifetime controls the grant.
         Ok(fact)
@@ -108,26 +161,71 @@ impl ApprovalManager {
         approval_id: &str,
         subject: &ApprovalSubject,
     ) -> Result<ApprovalFact, String> {
-        validate_approval_subject(subject)?;
+        self.verify_bound_approval(approval_id, subject, false)
+    }
+
+    pub(crate) fn verify_read_only_schedule_approval(
+        &self,
+        approval_id: &str,
+        subject: &ApprovalSubject,
+    ) -> Result<ApprovalFact, String> {
+        self.verify_bound_approval(approval_id, subject, true)
+    }
+
+    pub(crate) fn subject_approval_fact(
+        &self,
+        approval_id: &str,
+    ) -> Result<Option<ApprovalFact>, String> {
         let _lock = crate::store::atomic_file::lock(&self.facts_path)
             .map_err(|error| format!("锁定审批事实失败: {error}"))?;
-        let facts = load_subject_facts(&self.facts_path)?;
-        let fact = facts
+        Ok(load_subject_facts(&self.facts_path)?
             .into_iter()
             .rev()
-            .find(|fact| fact.id == approval_id)
+            .find(|fact| fact.id == approval_id))
+    }
+
+    fn verify_bound_approval(
+        &self,
+        approval_id: &str,
+        subject: &ApprovalSubject,
+        read_only_schedule: bool,
+    ) -> Result<ApprovalFact, String> {
+        validate_approval_subject(subject)?;
+        let fact = self
+            .subject_approval_fact(approval_id)?
             .ok_or("定时授权审批不存在")?;
         if fact.schema_version < 2
             || fact.subject.as_ref() != Some(subject)
-            || fact.request_type != "schedule.mission.authorize"
+            || fact.request_type != SCHEDULE_APPROVAL_KEY
             || fact.status != ApprovalFactStatus::Approved
-            || fact.resolution_reason != "user_approved"
             || fact.resolved_at_unix == 0
             || (fact.expires_at_unix != 0 && fact.expires_at_unix <= unix_now())
         {
-            return Err("定时授权需要人工批准完全匹配的合同版本".into());
+            return Err("定时授权需要完全匹配且有效的合同审批".into());
         }
-        Ok(fact)
+        match fact.resolution_reason.as_str() {
+            "user_approved" => Ok(fact),
+            READ_ONLY_SCHEDULE_AUTO_APPROVED
+                if read_only_schedule && subject.kind == "schedule.mission.authorization" =>
+            {
+                if !matches!(self.read_only_schedule_mode(), ApprovalMode::AutoApprove) {
+                    return Err("只读定时合同的完全放行授权已失效，自动执行已停止".into());
+                }
+                Ok(fact)
+            }
+            _ => Err("定时授权需要有效的合同审批来源".into()),
+        }
+    }
+
+    fn read_only_schedule_mode(&self) -> ApprovalMode {
+        self.get_mode_for_key_with_source(
+            SCHEDULE_APPROVAL_KEY,
+            ApprovalMode::Manual,
+            true,
+            Some("R3"),
+            true,
+        )
+        .0
     }
 
     /// All invocation adapters share one local queue so the desktop popup can
@@ -412,8 +510,13 @@ impl ApprovalManager {
         if is_canceled()? {
             return Ok(None);
         }
-        let configured =
-            self.get_mode_for_key_with_source(request_key, default_mode, manual_only, risk_level);
+        let configured = self.get_mode_for_key_with_source(
+            request_key,
+            default_mode,
+            manual_only,
+            risk_level,
+            false,
+        );
         // Requiring a fresh human approval must not weaken an effective deny
         // policy. All callers without this override retain configured policy.
         let (mode, full_access_profile_auto_approved) =
@@ -942,19 +1045,22 @@ impl ApprovalManager {
         manual_only: bool,
         risk_level: Option<&str>,
     ) -> ApprovalMode {
-        self.get_mode_for_key_with_source(request_key, default_mode, manual_only, risk_level)
+        self.get_mode_for_key_with_source(request_key, default_mode, manual_only, risk_level, false)
             .0
     }
 
     /// Returns the resolved mode and whether the automatic approval came from
     /// the global full-access profile itself. This keeps audit facts accurate
     /// when an explicit rule is also present while full access is enabled.
+    /// Restricted callers still honor manual and deny rules, and require an
+    /// effective full-access profile for automatic approval.
     fn get_mode_for_key_with_source(
         &self,
         request_key: &str,
         default_mode: ApprovalMode,
         manual_only: bool,
         risk_level: Option<&str>,
+        full_access_only: bool,
     ) -> (ApprovalMode, bool) {
         if let Ok((_file_lock, settings)) = self.lock_settings() {
             // A different workbench account must never inherit the previous
@@ -1000,7 +1106,10 @@ impl ApprovalManager {
                 match settings.rules.get(key).map(String::as_str) {
                     Some("auto_deny") => return (ApprovalMode::AutoDeny, false),
                     Some("manual") => return (ApprovalMode::Manual, false),
-                    Some("auto_approve") if !manual_only || elevated_approval || full_access => {
+                    Some("auto_approve")
+                        if full_access
+                            || (!full_access_only && (!manual_only || elevated_approval)) =>
+                    {
                         return (ApprovalMode::AutoApprove, false)
                     }
                     _ => {}
@@ -1015,7 +1124,7 @@ impl ApprovalManager {
             if silent_deny {
                 return (ApprovalMode::AutoDeny, false);
             }
-            if profile == "strict" {
+            if full_access_only || profile == "strict" {
                 return (ApprovalMode::Manual, false);
             }
             if risk_level

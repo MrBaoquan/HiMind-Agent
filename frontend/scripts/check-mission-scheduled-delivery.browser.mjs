@@ -69,6 +69,14 @@ agentApi.missionSnapshot = async () => ({ mission, events: [], cursor: 0 });
 agentApi.missionScheduledDelivery = async (id) => {
   window.deliveryCalls.push(id);
   switch (scenario) {
+    case 'read-only': return { ...delivery, notification: { state: 'published', status: 'read_only_ready',
+      notification_id: 'scheduled-mission:' + occurrenceId + ':read_only_ready', result_sha256: resultSha },
+      result_refs: {
+      kind: 'read_only_check', plan_sha256: plan, artifacts: [],
+      checks: [{ task_id: 'inspect', implementation_run_id: 'inspect-1',
+        verified_by_task_id: 'inspect', verification_run_id: 'inspect-review-1',
+        recorded_verification_passed: true }],
+    } };
     case 'running-pending': return { ...delivery, occurrence_status: 'running', result_state: 'publication_pending', result_refs: null, result_sha256: null, notification: null };
     case 'pending': return { ...delivery, result_state: 'publication_pending', result_refs: null, result_sha256: null, notification: null };
     case 'unavailable': return { mission_id: mission.mission_id, occurrence_id: occurrenceId,
@@ -198,6 +206,25 @@ try {
   await page.getByRole('button', { name: '返回我的任务', exact: true }).click();
   await runStrip.waitFor({ state: 'visible' });
   records.push({ scenario: 'narrow delivery first screen with unrelated run strip', firstScreen });
+
+  await page.setViewportSize({ width: 420, height: 1000 });
+  await open('read-only');
+  await panel.getByRole('status').filter({ hasText: '执行完成 · 已发布' }).waitFor();
+  await technical.locator('summary').click();
+  await technical.getByText('inspect-review-1', { exact: true }).waitFor();
+  await technical.getByText('已发布个人微信通知 · 只读检查已完成', { exact: true }).waitFor();
+  await technical.getByText('scheduled-mission:' + occurrenceId + ':read_only_ready', { exact: true }).waitFor();
+  await technical.getByText('已关联本次发布结果', { exact: true }).waitFor();
+  assert.equal(await technical.getByText('通道报告送达', { exact: false }).count(), 0);
+  assert.equal(await technical.getByText('检查点', { exact: true }).count(), 0);
+  assert.equal(await artifacts.count(), 0);
+  assert.deepEqual(await page.evaluate(() => window.artifactCalls), []);
+  const readOnlyGeometry = await panel.evaluate(element => ({
+    width: element.clientWidth, scrollWidth: element.scrollWidth,
+  }));
+  assert.ok(readOnlyGeometry.scrollWidth <= readOnlyGeometry.width + 1);
+  await panel.screenshot({ path: resolve(evidence, 'read-only-420.png') });
+  records.push({ scenario: 'read-only publication with review evidence', geometry: readOnlyGeometry });
 
   for (const width of [1440, 1024, 768, 420, 360, 320]) {
     await page.setViewportSize({ width, height: 1000 });

@@ -5,7 +5,7 @@ use std::fmt;
 use super::contracts::{ChannelInstance, ChannelRealm};
 use super::credentials::{ChannelSecretStore, SecretPurpose};
 use super::local_identity::LocalChannelIdentity;
-use super::providers::weixin::{UpdateBatch, WeixinClient, WeixinError, WeixinToken};
+use super::providers::weixin::{UpdateBatch, WeixinError, WeixinToken};
 use super::weixin_intake::{WeixinIntake, WeixinIntakeError};
 use crate::store::local_runs::channel_records::{ChannelBatchResult, ChannelReceiverLease};
 use crate::store::local_runs::weixin_provisioning::WeixinActiveRoute;
@@ -68,23 +68,19 @@ impl<'a> WeixinReceiver<'a> {
         lease: &ChannelReceiverLease,
         now: impl FnMut() -> i64,
         pending_work: bool,
+        receive: impl FnOnce(WeixinToken, &str, u32) -> Result<Option<UpdateBatch>, WeixinError>,
     ) -> Result<Option<ChannelBatchResult>, WeixinReceiveError> {
-        self.poll_with(
-            identity,
-            lease,
-            now,
-            |token| WeixinClient::official(token, None),
-            |client, cursor, timeout| {
-                client.get_updates(
-                    cursor,
-                    if pending_work {
-                        ACTIVE_POLL_MS
-                    } else {
-                        timeout
-                    },
-                )
-            },
-        )
+        self.poll_with(identity, lease, now, Ok, |token, cursor, timeout| {
+            receive(
+                token,
+                cursor,
+                if pending_work {
+                    ACTIVE_POLL_MS
+                } else {
+                    timeout
+                },
+            )
+        })
     }
 
     fn poll_with<T>(
@@ -93,7 +89,7 @@ impl<'a> WeixinReceiver<'a> {
         lease: &ChannelReceiverLease,
         mut now: impl FnMut() -> i64,
         prepare: impl FnOnce(WeixinToken) -> Result<T, WeixinError>,
-        receive: impl FnOnce(T, &str, u32) -> Result<UpdateBatch, WeixinError>,
+        receive: impl FnOnce(T, &str, u32) -> Result<Option<UpdateBatch>, WeixinError>,
     ) -> Result<Option<ChannelBatchResult>, WeixinReceiveError> {
         let mut observed_at = 0;
         let mut sample_clock = || {
@@ -120,7 +116,13 @@ impl<'a> WeixinReceiver<'a> {
         self.require_route(identity, lease, &route)?;
         self.require_lease(lease, sample_clock()?)?;
         require_wire_budget(lease, sample_clock()?)?;
-        let result = receive(transport, cursor.transport_value(), LONG_POLL_MS);
+        let result = match receive(transport, cursor.transport_value(), LONG_POLL_MS) {
+            // The request was canceled before yielding a batch. Leave both the
+            // durable cursor and inbox alone so the next worker can resume.
+            Ok(None) => return Ok(None),
+            Ok(Some(batch)) => Ok(batch),
+            Err(error) => Err(error),
+        };
 
         // Both checks use the original snapshot. Never refresh it against a
         // late response, even when renewal preserved the receiver's owner/fence.
@@ -420,7 +422,7 @@ mod tests {
                     assert_eq!(token.expose_secret(), TOKEN);
                     assert!(cursor.is_empty());
                     assert_eq!(timeout, LONG_POLL_MS);
-                    Ok(batch())
+                    Ok(Some(batch()))
                 },
             )
             .unwrap()
@@ -443,14 +445,58 @@ mod tests {
             Ok,
             |_, cursor, _| {
                 assert_eq!(cursor, "fixture-next-cursor");
-                Ok(UpdateBatch {
+                Ok(Some(UpdateBatch {
                     next_cursor: None,
                     long_poll_timeout_ms: LONG_POLL_MS,
                     messages: Vec::new(),
-                })
+                }))
             },
         );
         assert!(next.unwrap().is_none());
+    }
+
+    #[test]
+    fn canceled_poll_preserves_cursor_and_only_worker_release_allows_takeover() {
+        let f = Fixture::new(90);
+        let canceled = f.receiver().poll_once(
+            &f.identity,
+            &f.lease,
+            || 100,
+            false,
+            |_, cursor, timeout| {
+                assert!(cursor.is_empty());
+                assert_eq!(timeout, LONG_POLL_MS);
+                Ok(None)
+            },
+        );
+        assert!(canceled.unwrap().is_none());
+        f.assert_not_committed();
+        assert!(f
+            .ledger
+            .acquire_channel_receiver(INSTANCE, f.lease.generation, "successor", 101, 90)
+            .is_err());
+        assert!(f.ledger.release_channel_receiver(&f.lease, 101).unwrap());
+
+        let successor = f
+            .ledger
+            .acquire_channel_receiver(INSTANCE, f.lease.generation, "successor", 101, 90)
+            .unwrap();
+        assert_eq!(successor.fence, f.lease.fence + 1);
+        let resumed = f
+            .receiver()
+            .poll_once(
+                &f.identity,
+                &successor,
+                || 101,
+                false,
+                |_, cursor, _| {
+                    assert!(cursor.is_empty());
+                    Ok(Some(batch()))
+                },
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!((resumed.inserted, resumed.replayed), (1, 0));
     }
 
     #[test]
@@ -496,7 +542,7 @@ mod tests {
                 Ok,
                 |_, cursor, _| {
                     assert!(cursor.is_empty());
-                    Ok(batch())
+                    Ok(Some(batch()))
                 },
             )
             .unwrap()
@@ -516,7 +562,7 @@ mod tests {
                 Ok,
                 |_, cursor, _| {
                     assert_eq!(cursor, "fixture-next-cursor");
-                    Ok(batch())
+                    Ok(Some(batch()))
                 },
             )
             .unwrap()
@@ -634,7 +680,7 @@ mod tests {
                 let renewed = f.ledger.renew_channel_receiver(&f.lease, 101, 100).unwrap();
                 assert_eq!(renewed.fence, f.lease.fence);
                 assert!(renewed.expires_at > f.lease.expires_at);
-                Ok(batch())
+                Ok(Some(batch()))
             },
         );
         assert!(matches!(result, Err(WeixinReceiveError::LeaseUnavailable)));
@@ -660,7 +706,7 @@ mod tests {
                     )
                     .unwrap();
                 assert!(successor.fence > f.lease.fence);
-                Ok(batch())
+                Ok(Some(batch()))
             },
         );
         assert!(matches!(result, Err(WeixinReceiveError::LeaseUnavailable)));

@@ -9,7 +9,11 @@ use crate::channels::contracts::CHANNEL_REQUEST_ID_PREFIX;
 use crate::channels::credentials::ChannelSecretStore;
 use crate::channels::local_identity::{self, LocalChannelIdentity};
 use crate::session_service::{personal_chat, runtime::events::native_item_id};
-use crate::store::local_runs::channel_session_profiles::PersonalChatExecutionProfile;
+use crate::store::local_runs::channel_session_profiles::{
+    PersonalChatExecutionProfile, PersonalChatExecutionScope,
+};
+use crate::store::local_runs::channel_workspace_grants::WorkspaceOperationClass;
+use crate::store::local_runs::weixin_provisioning::WeixinActiveRoute;
 use crate::store::{local_runs::LocalRunLedger, paths::agent_home};
 
 const SESSION_UNAVAILABLE: &str = "PERSONAL_CHAT_SESSION_UNAVAILABLE";
@@ -25,7 +29,10 @@ const CONTENT_MAX: usize = 32_000;
 #[derive(Deserialize)]
 #[serde(tag = "operation", rename_all = "snake_case", deny_unknown_fields)]
 pub(super) enum ChatAction {
-    List,
+    List {
+        instance_id: Option<String>,
+        generation: Option<u64>,
+    },
     State {
         session_id: String,
         cursor: Option<String>,
@@ -101,7 +108,7 @@ fn dispatch(action: ChatAction) -> Result<Value, String> {
     let home = agent_home();
     let Some(identity) = local_identity::load(&home).map_err(|_| READ_UNAVAILABLE)? else {
         return match action {
-            ChatAction::List => Ok(json!({"sessions":[]})),
+            ChatAction::List { .. } => Ok(json!({"sessions":[]})),
             _ => Err(SESSION_UNAVAILABLE.into()),
         };
     };
@@ -124,18 +131,33 @@ fn dispatch_owned_with_reconcile(
     reconcile: impl FnOnce(&LocalRunLedger, &PersonalChatExecutionProfile) -> Result<Value, String>,
 ) -> Result<Value, String> {
     let session_id = match &action {
-        ChatAction::List => {
-            let sessions = ledger
+        ChatAction::List {
+            instance_id,
+            generation,
+        } => {
+            if instance_id.is_some() != generation.is_some() {
+                return Err(SESSION_UNAVAILABLE.into());
+            }
+            let routes = ledger
                 .list_weixin_active_routes(
                     &identity.installation_id,
                     &identity.local_principal_id,
                     LIST_MAX,
                     &ChannelSecretStore::default(),
                 )
-                .map_err(|_| READ_UNAVAILABLE)?
-                .iter()
-                .map(|route| session_view(&route.activation.managed_session_id))
-                .collect::<Vec<_>>();
+                .map_err(|_| READ_UNAVAILABLE)?;
+            let selected_routes = routes.iter().filter(|route| {
+                instance_id
+                    .as_deref()
+                    .is_none_or(|id| route.activation.instance_id == id)
+                    && generation.is_none_or(|value| route.activation.generation == value)
+            });
+            let sessions = selected_routes
+                .map(|route| session_view(ledger, identity, route))
+                .collect::<Result<Vec<_>, _>>()?;
+            if instance_id.is_some() && sessions.len() != 1 {
+                return Err(SESSION_UNAVAILABLE.into());
+            }
             return Ok(json!({"sessions":sessions}));
         }
         ChatAction::State { session_id, .. }
@@ -172,12 +194,87 @@ fn dispatch_owned_with_reconcile(
         ChatAction::Interrupt {
             expected_turn_id, ..
         } => interrupt(ledger, &profile, &expected_turn_id),
-        ChatAction::List => unreachable!(),
+        ChatAction::List { .. } => unreachable!(),
     }
 }
 
-fn session_view(id: &str) -> Value {
-    json!({"session_id":id,"execution_mode":"chat_only"})
+fn session_view(
+    ledger: &LocalRunLedger,
+    identity: &LocalChannelIdentity,
+    route: &WeixinActiveRoute,
+) -> Result<Value, String> {
+    let session_id = ledger
+        .selected_weixin_chat(
+            route,
+            &identity.installation_id,
+            &identity.local_principal_id,
+        )
+        .map_err(|_| READ_UNAVAILABLE)?;
+    let profile = ledger
+        .personal_chat_session_profile(
+            &session_id,
+            &identity.installation_id,
+            &identity.local_principal_id,
+        )
+        .map_err(|_| READ_UNAVAILABLE)?
+        .ok_or(SESSION_UNAVAILABLE)?;
+    let provider_id = &profile.binding.runtime_provider;
+    let provider_label = personal_chat::supported_execution_providers()
+        .into_iter()
+        .find_map(|(id, label)| (id == provider_id).then_some(label))
+        .unwrap_or("未知执行器");
+    let (workspace_label, workspace_access) = describe_workspace(ledger, identity, route, &profile);
+    Ok(json!({
+        "session_id":session_id,
+        "session_suffix":session_id.rsplit('-').next().unwrap_or_default(),
+        "execution_mode":"chat_only",
+        "execution_provider_id":provider_id,
+        "execution_provider_label":provider_label,
+        "workspace_label":workspace_label,
+        "workspace_access":workspace_access,
+    }))
+}
+
+fn describe_workspace(
+    ledger: &LocalRunLedger,
+    identity: &LocalChannelIdentity,
+    route: &WeixinActiveRoute,
+    profile: &PersonalChatExecutionProfile,
+) -> (String, &'static str) {
+    match &profile.create_binding.scope {
+        PersonalChatExecutionScope::ChatOnlyNoWorkspace => ("未绑定".into(), "仅聊天"),
+        PersonalChatExecutionScope::Workspace {
+            grant,
+            canonical_root,
+            access,
+        } => {
+            let registry = match crate::workspace_registry::Registry::load() {
+                Ok(registry) => registry,
+                Err(_) => return ("授权状态暂不可用".into(), "仅聊天"),
+            };
+            let current = ledger.resolve_channel_workspace_grant(
+                identity,
+                grant,
+                &route.endpoint,
+                route.activation.generation,
+                &registry,
+                *access,
+                chrono::Utc::now().timestamp(),
+            );
+            if !current.is_ok_and(|root| root == *canonical_root) {
+                return ("授权已失效".into(), "仅聊天");
+            }
+            let label = std::path::Path::new(canonical_root)
+                .file_name()
+                .and_then(|name| name.to_str())
+                .unwrap_or("已授权工作区");
+            let access = match access {
+                WorkspaceOperationClass::ReadOnly => "只读任务",
+                WorkspaceOperationClass::CandidateOnly => "仅写入候选副本",
+            };
+            (label.into(), access)
+        }
+    }
 }
 
 fn history_with_reconcile(
@@ -205,7 +302,7 @@ fn history_with_reconcile(
         .filter_map(message_view)
         .collect::<Vec<_>>();
     result["events"] = json!(messages);
-    result["session"] = session_view(session_id);
+    result["session"] = json!({"session_id":session_id,"execution_mode":"chat_only"});
     result["live"] = json!(status["live"].as_bool().ok_or(READ_UNAVAILABLE)?);
     Ok(result)
 }
@@ -391,7 +488,10 @@ mod tests {
             )
         };
         let current = state(&identity, SESSION).unwrap();
-        assert_eq!(current["session"], session_view(SESSION));
+        assert_eq!(
+            current["session"],
+            json!({"session_id":SESSION,"execution_mode":"chat_only"})
+        );
         assert_eq!(current["events"].as_array().unwrap().len(), 2);
         assert_eq!(
             current["events"][1]["event"]["event_type"],

@@ -237,6 +237,31 @@ pub(super) fn revalidate_channel_admission_on(
     request_id: &str,
     now: i64,
 ) -> StoreResult<AdmittedRequest> {
+    revalidate_on(connection, request_id, now, None)
+}
+
+pub(super) fn revalidate_weixin_mission_answer_on(
+    connection: &Connection,
+    request_id: &str,
+    now: i64,
+) -> StoreResult<AdmittedRequest> {
+    revalidate_on(connection, request_id, now, Some(ChannelAction::Respond))
+}
+
+pub(super) fn revalidate_weixin_turn_stop_on(
+    connection: &Connection,
+    request_id: &str,
+    now: i64,
+) -> StoreResult<AdmittedRequest> {
+    revalidate_on(connection, request_id, now, Some(ChannelAction::Interrupt))
+}
+
+fn revalidate_on(
+    connection: &Connection,
+    request_id: &str,
+    now: i64,
+    weixin_control_action: Option<ChannelAction>,
+) -> StoreResult<AdmittedRequest> {
     identifier("REQUEST_ID", request_id)?;
     if now < 0 {
         return Err(invalid("CHANNEL_ADMISSION_TIME_INVALID"));
@@ -244,12 +269,46 @@ pub(super) fn revalidate_channel_admission_on(
     let request = read_admission(connection, request_id)?
         .ok_or_else(|| invalid("CHANNEL_ADMISSION_NOT_FOUND"))?;
     let instance = required_instance(connection, &request.instance_id)?;
-    let principal = read_principal(
+    let mut principal = read_principal(
         connection,
         &request.instance_id,
         &request.principal_binding_id,
     )?
     .ok_or_else(|| invalid("CHANNEL_PRINCIPAL_BINDING_NOT_FOUND"))?;
+    if instance.provider_id == "weixin"
+        && matches!(
+            request.action,
+            ChannelAction::Respond | ChannelAction::Interrupt
+        )
+    {
+        if weixin_control_action != Some(request.action) {
+            return Err(invalid("CHANNEL_ACTION_DENIED"));
+        }
+        let target = &request.reply_target;
+        let endpoint = read_endpoint(
+            connection,
+            &instance.instance_id,
+            &target.external_conversation_id,
+            target.external_thread_id.as_deref(),
+            &target.external_recipient_id,
+        )?
+        .ok_or_else(|| invalid("CHANNEL_ENDPOINT_BINDING_NOT_FOUND"))?;
+        validate_endpoint_records(&endpoint, &instance, &principal)?;
+        if endpoint.revision != request.endpoint_revision
+            || endpoint.managed_session_id != request.managed_session_id
+            || endpoint.workspace_ref != request.workspace_ref
+        {
+            return Err(invalid("CHANNEL_ADMISSION_STALE"));
+        }
+        authorize_weixin_control(
+            connection,
+            request.action,
+            &instance,
+            &mut principal,
+            &endpoint,
+            request_id,
+        )?;
+    }
     admission::revalidate(&request, &instance, &principal, now).map_err(std::io::Error::other)?;
     validate_session_workspace(
         connection,
@@ -260,12 +319,68 @@ pub(super) fn revalidate_channel_admission_on(
 }
 
 pub(super) fn admit_channel_event_on(
-    transaction: &rusqlite::Transaction<'_>,
+    transaction: &Connection,
     registry: &ProviderRegistry,
     instance_id: &str,
     event_id: &str,
     action: ChannelAction,
     now: i64,
+) -> StoreResult<(bool, AdmittedRequest)> {
+    admit_event_on(
+        transaction,
+        registry,
+        instance_id,
+        event_id,
+        action,
+        now,
+        None,
+    )
+}
+
+pub(super) fn admit_weixin_mission_answer_on(
+    transaction: &rusqlite::Transaction<'_>,
+    registry: &ProviderRegistry,
+    instance_id: &str,
+    event_id: &str,
+    now: i64,
+) -> StoreResult<(bool, AdmittedRequest)> {
+    admit_event_on(
+        transaction,
+        registry,
+        instance_id,
+        event_id,
+        ChannelAction::Respond,
+        now,
+        Some(ChannelAction::Respond),
+    )
+}
+
+pub(super) fn admit_weixin_turn_stop_on(
+    transaction: &rusqlite::Transaction<'_>,
+    registry: &ProviderRegistry,
+    instance_id: &str,
+    event_id: &str,
+    now: i64,
+) -> StoreResult<(bool, AdmittedRequest)> {
+    admit_event_on(
+        transaction,
+        registry,
+        instance_id,
+        event_id,
+        ChannelAction::Interrupt,
+        now,
+        Some(ChannelAction::Interrupt),
+    )
+}
+
+fn admit_event_on(
+    transaction: &Connection,
+    registry: &ProviderRegistry,
+    instance_id: &str,
+    event_id: &str,
+    action: ChannelAction,
+    now: i64,
+    weixin_control_action: Option<ChannelAction>,
 ) -> StoreResult<(bool, AdmittedRequest)> {
     identifier("INSTANCE_ID", instance_id)?;
     identifier("EVENT_ID", event_id)?;
@@ -280,6 +395,12 @@ pub(super) fn admit_channel_event_on(
         return Err(invalid("CHANNEL_INBOX_REQUEST_ID_MISMATCH"));
     }
     if let Some(prior) = read_admission(transaction, &request_id)? {
+        if prior.provider_id == "weixin"
+            && matches!(action, ChannelAction::Respond | ChannelAction::Interrupt)
+            && weixin_control_action != Some(action)
+        {
+            return Err(invalid("CHANNEL_ACTION_DENIED"));
+        }
         if prior.instance_id != instance_id
             || prior.external_event_id != event_id
             || prior.action != action
@@ -304,7 +425,7 @@ pub(super) fn admit_channel_event_on(
         &event.external_sender_id,
     )?
     .ok_or_else(|| invalid("CHANNEL_ENDPOINT_BINDING_NOT_FOUND"))?;
-    let principal = read_principal(transaction, instance_id, &endpoint.principal_binding_id)?
+    let mut principal = read_principal(transaction, instance_id, &endpoint.principal_binding_id)?
         .ok_or_else(|| invalid("CHANNEL_PRINCIPAL_BINDING_NOT_FOUND"))?;
     validate_endpoint_records(&endpoint, &instance, &principal)?;
     validate_session_workspace(
@@ -312,6 +433,21 @@ pub(super) fn admit_channel_event_on(
         &endpoint.managed_session_id,
         endpoint.workspace_ref.as_deref(),
     )?;
+    if instance.provider_id == "weixin"
+        && matches!(action, ChannelAction::Respond | ChannelAction::Interrupt)
+    {
+        if weixin_control_action != Some(action) {
+            return Err(invalid("CHANNEL_ACTION_DENIED"));
+        }
+        authorize_weixin_control(
+            transaction,
+            action,
+            &instance,
+            &mut principal,
+            &endpoint,
+            &request_id,
+        )?;
+    }
     // Never rewrite an old raw event with the new instance generation.
     let request = admission::admit(
         &request_id,
@@ -339,6 +475,25 @@ pub(super) fn admit_channel_event_on(
         ],
     )?;
     Ok((true, request))
+}
+
+fn authorize_weixin_control(
+    cx: &Connection,
+    action: ChannelAction,
+    instance: &ChannelInstance,
+    principal: &mut PrincipalBinding,
+    endpoint: &EndpointBinding,
+    request_id: &str,
+) -> StoreResult<()> {
+    match action {
+        ChannelAction::Interrupt => super::weixin_interrupt_grants::authorize_event(
+            cx, instance, principal, endpoint, request_id,
+        ),
+        ChannelAction::Respond => super::weixin_respond_grants::authorize_event(
+            cx, instance, principal, endpoint, request_id,
+        ),
+        _ => Err(invalid("CHANNEL_ACTION_DENIED")),
+    }
 }
 
 pub(super) fn write_principal_binding(

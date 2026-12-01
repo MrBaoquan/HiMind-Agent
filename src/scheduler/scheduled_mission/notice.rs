@@ -1,6 +1,10 @@
 //! Local reconciliation of completed Mission occurrences for personal IM.
 //! Outbound promotion requires an approved route and a verified provider policy.
 use super::super::Schedule;
+use crate::store::local_runs::channel_records::{
+    weixin_result_notice::{scheduled_delivery_status, ScheduledDeliveryStatus},
+    ChannelDeliveryState,
+};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -16,9 +20,40 @@ pub(super) enum ResultNotification {
     PersonalWeixin,
 }
 
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct WeixinSubscription {
+    pub instance_id: String,
+    pub generation: u64,
+    revision: String,
+}
+
+impl WeixinSubscription {
+    pub(super) fn validate(&self) -> Result<()> {
+        crate::channels::contracts::require_identifier("INSTANCE_ID", &self.instance_id)?;
+        if self.generation == 0
+            || self.revision.len() != 36
+            || !self.revision.bytes().enumerate().all(|(index, byte)| {
+                if matches!(index, 8 | 13 | 18 | 23) {
+                    byte == b'-'
+                } else {
+                    byte.is_ascii_hexdigit()
+                }
+            })
+        {
+            return Err("SCHEDULE_PERSONAL_NOTIFICATION_ROUTE_INVALID".into());
+        }
+        Ok(())
+    }
+}
+
 pub(super) fn snapshot(schedule: &Schedule) -> Option<String> {
+    let approval = schedule.input.get("approval_policy")?.as_str()?;
     if schedule.input.get("result_notification")?.as_str()? != "personal_weixin"
-        || schedule.input.get("approval_policy")?.as_str()? != "human_confirm"
+        || !(approval == "human_confirm"
+            || (approval == "preauthorized"
+                && schedule.input["execution_mode"] == "native_tools"
+                && schedule.input["permission_mode"] == "read_only"))
     {
         return None;
     }
@@ -49,9 +84,9 @@ pub(super) fn migrate(db: &Connection) -> Result<()> {
             id INTEGER PRIMARY KEY CHECK(id = 1),
             cursor INTEGER NOT NULL CHECK(cursor >= 0)
          );
-         CREATE INDEX IF NOT EXISTS idx_scheduled_mission_notice_due
+         CREATE INDEX IF NOT EXISTS idx_scheduled_mission_notice_pending
            ON scheduled_mission(cursor)
-           WHERE trigger = 'automatic' AND status = 'created'
+           WHERE trigger = 'automatic' AND status IN ('created','completed')
              AND json_extract(frozen_target, '$.notification_snapshot') IS NOT NULL;",
     )?;
     Ok(())
@@ -73,7 +108,7 @@ pub(super) fn reconcile(
     let mut query = db.prepare(
         "SELECT o.cursor, o.id, o.mission_id, json_extract(o.frozen_target, '$.notification_snapshot')
          FROM scheduled_mission o
-         WHERE o.cursor > ?1 AND o.trigger = 'automatic' AND o.status = 'created'
+         WHERE o.cursor > ?1 AND o.trigger = 'automatic' AND o.status IN ('created','completed')
            AND json_extract(o.frozen_target, '$.notification_snapshot') IS NOT NULL
            AND NOT EXISTS (
                SELECT 1 FROM scheduled_mission_notice n WHERE n.occurrence_id = o.id
@@ -132,8 +167,37 @@ pub(super) struct Notice {
     provider_id: String,
     terminal_event_id: String,
     state: &'static str,
-    reason: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reason: Option<String>,
     observed_at: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    delivery: Option<ScheduledDeliveryStatus>,
+}
+
+impl Notice {
+    pub(super) fn with_delivery_status(mut self) -> Self {
+        let ledger_path =
+            crate::store::paths::agent_home().join(crate::store::local_runs::LOCAL_RUN_DB_FILE);
+        match scheduled_delivery_status(&ledger_path, &self.notice_id) {
+            Ok(Some(delivery)) => {
+                self.state = match delivery.state {
+                    ChannelDeliveryState::Pending => "pending",
+                    ChannelDeliveryState::Sending => "sending",
+                    ChannelDeliveryState::Accepted => "accepted",
+                    ChannelDeliveryState::Rejected => "rejected",
+                    ChannelDeliveryState::Unknown => "unknown",
+                };
+                self.reason = None;
+                self.delivery = Some(delivery);
+            }
+            Ok(None) => {}
+            Err(_) => {
+                self.state = "delivery_status_unavailable";
+                self.reason = None;
+            }
+        }
+        self
+    }
 }
 
 pub(super) fn read(
@@ -152,8 +216,9 @@ pub(super) fn read(
                     provider_id: r.get(1)?,
                     terminal_event_id: r.get(2)?,
                     state: "not_submitted",
-                    reason: r.get(3)?,
+                    reason: Some(r.get(3)?),
                     observed_at: r.get(4)?,
+                    delivery: None,
                 })
             },
         )
@@ -174,7 +239,7 @@ mod tests {
             );
             INSERT INTO scheduled_mission VALUES
               (1,'tick-1','mission-1','automatic','created','{"notification_snapshot":"hash-a"}'),
-              (2,'tick-2','mission-2','automatic','created','{"notification_snapshot":"hash-a"}'),
+              (2,'tick-2','mission-2','automatic','completed','{"notification_snapshot":"hash-a"}'),
               (3,'manual','mission-3','manual','created','{"notification_snapshot":"hash-a"}'),
               (4,'ordinary','mission-4','automatic','created','{}'),
               (5,'canceled','mission-5','automatic','canceled','{"notification_snapshot":"hash-a"}');"#,
@@ -195,7 +260,7 @@ mod tests {
         assert_ne!(one.notice_id, two.notice_id);
         assert_eq!(one.observed_at, 2);
         assert_eq!(one.state, "not_submitted");
-        assert_eq!(one.reason, HOLD_REASON);
+        assert_eq!(one.reason.as_deref(), Some(HOLD_REASON));
         assert!(read(&db, "tick-1", "mission-2").unwrap().is_none());
     }
 }

@@ -88,6 +88,83 @@ fn subject_review_stays_manual_under_full_access_and_exact_auto_rule() {
 }
 
 #[test]
+fn read_only_schedule_uses_effective_full_access_without_queuing_a_review() {
+    let root = home("read-only-full-access");
+    let manager = ApprovalManager::new_in(root.clone());
+    let request = |contract| {
+        manager
+            .begin_read_only_schedule_approval(contract, "只读定时合同".into(), String::new())
+            .unwrap()
+    };
+    manager.update_profile("full_access", true).unwrap();
+    let contract = subject(1);
+    let fact = request(contract.clone());
+    assert_eq!(fact.status, ApprovalFactStatus::Approved);
+    assert_eq!(fact.resolution_reason, READ_ONLY_SCHEDULE_AUTO_APPROVED);
+    assert_eq!(request(contract.clone()).id, fact.id);
+    assert!(manager.list_pending().is_empty());
+    assert!(manager
+        .verify_subject_approval(&fact.id, &contract)
+        .is_err());
+    assert!(manager
+        .verify_read_only_schedule_approval(&fact.id, &subject(2))
+        .is_err());
+    let mut changed = contract.clone();
+    changed.sha256 = "b".repeat(64);
+    assert!(manager
+        .verify_read_only_schedule_approval(&fact.id, &changed)
+        .is_err());
+    changed = contract.clone();
+    changed.kind = "schedule.mission.continuation".into();
+    assert!(manager
+        .verify_read_only_schedule_approval(&fact.id, &changed)
+        .is_err());
+    assert!(manager
+        .begin_read_only_schedule_approval(changed, "续跑合同".into(), String::new())
+        .is_err());
+    manager
+        .verify_read_only_schedule_approval(&fact.id, &contract)
+        .unwrap();
+
+    manager
+        .update_rule(SCHEDULE_APPROVAL_KEY, "manual")
+        .unwrap();
+    assert!(manager
+        .verify_read_only_schedule_approval(&fact.id, &contract)
+        .is_err());
+    let manual = request(subject(2));
+    assert_eq!(manual.status, ApprovalFactStatus::Pending);
+    manager.respond(&manual.id, true).unwrap();
+    manager
+        .verify_read_only_schedule_approval(&manual.id, &subject(2))
+        .unwrap();
+    manager
+        .update_rule(SCHEDULE_APPROVAL_KEY, "auto_deny")
+        .unwrap();
+    let denied = request(subject(3));
+    assert_eq!(denied.status, ApprovalFactStatus::Rejected);
+    assert!(manager.list_pending().is_empty());
+
+    manager
+        .update_rule(SCHEDULE_APPROVAL_KEY, "inherit")
+        .unwrap();
+    assert_eq!(request(subject(3)).status, ApprovalFactStatus::Rejected);
+    manager.update_profile("trusted", true).unwrap();
+    assert!(manager
+        .verify_read_only_schedule_approval(&fact.id, &contract)
+        .is_err());
+    let pending = request(subject(4));
+    assert_eq!(pending.status, ApprovalFactStatus::Pending);
+    manager.update_profile("full_access", true).unwrap();
+    let resubmitted = request(subject(4));
+    assert_eq!(resubmitted.id, pending.id);
+    assert_eq!(resubmitted.status, ApprovalFactStatus::Approved);
+    assert!(manager.list_pending().is_empty());
+    drop(manager);
+    let _ = fs::remove_dir_all(root);
+}
+
+#[test]
 fn continuation_subject_cannot_reuse_a_schedule_approval() {
     let root = home("continuation-purpose");
     let manager = ApprovalManager::new_in(root.clone());
