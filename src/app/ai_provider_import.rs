@@ -2068,6 +2068,9 @@ fn require_direct_risk_acknowledgement(
 
 /// 本机网关地址：优先使用当前进程已启动的网关；命令行或诊断进程没有网关单例时，
 /// 回退到当前 profile 的持久化端口，并确认该端口确实由 HiMind 网关监听。
+///
+/// **调用方不得持有 `ai_registry` 租约**：网关解析请求路由时会反向申请同一把跨进程
+/// 锁，持锁探测会把自己锁到 2 秒超时，最终误报“本机推理网关未启动”。
 fn local_gateway_url(options: &Options) -> Option<String> {
     if let Some(url) = crate::app::inference_gateway::url() {
         return Some(url);
@@ -2088,6 +2091,10 @@ fn local_gateway_url(options: &Options) -> Option<String> {
     (status == 401 && body.contains("himind_gateway_unknown_token")).then_some(url)
 }
 
+fn required_gateway_url(options: &Options) -> Result<String, Box<dyn Error>> {
+    local_gateway_url(options).ok_or_else(|| "本机推理网关未启动，无法切换到网关模式".into())
+}
+
 /// 切换到本机网关模式（ADR 0113）。客户端只拿到本机地址与令牌，真实凭据留在 Agent。
 pub(crate) fn enable_gateway_binding(
     options: &Options,
@@ -2095,13 +2102,14 @@ pub(crate) fn enable_gateway_binding(
     target: &str,
     service: &str,
 ) -> Result<AIProviderImportResult, Box<dyn Error>> {
+    // 网关探测必须在 `ai_registry` 租约之外完成：网关每次请求都会反向申请同一把
+    // 锁来解析绑定，持锁探测在 CLI/MCP 等独立进程里必然超时（见 local_gateway_url）。
+    let gateway_url = required_gateway_url(options)?;
     let mut result = client_transaction::run(&import_bindings_path(options), || {
         let _registry = crate::store::ai_registry::lock()?;
         load_import_bindings(options)?;
         let target = target.trim();
         let adapter = adapter_for(target).ok_or_else(|| format!("不支持的 AI 客户端：{target}"))?;
-        let gateway_url =
-            local_gateway_url(options).ok_or("本机推理网关未启动，无法切换到网关模式")?;
         let credential = resolve_credential(options, expected_user_id, "gateway-binding", service)?;
         let models = available_models(&credential)?;
         let preferred = preferred_model(&credential)?;
@@ -2223,6 +2231,8 @@ pub(crate) fn enable_gateway_profile_binding(
     profile_id: &str,
     direct_service: Option<&str>,
 ) -> Result<AIProviderImportResult, Box<dyn Error>> {
+    // 同上：网关探测必须在 `ai_registry` 租约之外完成。
+    let gateway_url = required_gateway_url(options)?;
     let mut result = client_transaction::run(&import_bindings_path(options), || {
         let _registry = crate::store::ai_registry::lock()?;
         load_import_bindings(options)?;
@@ -2246,8 +2256,6 @@ pub(crate) fn enable_gateway_profile_binding(
             )
             .into());
         }
-        let gateway_url =
-            local_gateway_url(options).ok_or("本机推理网关未启动，无法切换到网关模式")?;
         let service_source = direct_service
             .filter(|value| !value.trim().is_empty())
             .map(str::to_string)
@@ -2413,6 +2421,7 @@ fn build_profile_binding_projection(
     profile_id: &str,
     direct_service: Option<&str>,
     token: String,
+    gateway_url: &str,
 ) -> Result<ProfileBindingProjection, Box<dyn Error>> {
     let adapter = adapter_for(target).ok_or_else(|| format!("不支持的 AI 客户端：{target}"))?;
     let profile = crate::store::gateway_profiles::get(profile_id)?;
@@ -2432,8 +2441,6 @@ fn build_profile_binding_projection(
         )
         .into());
     }
-    let gateway_url =
-        crate::app::inference_gateway::url().ok_or("本机推理网关未启动，无法切换到网关模式")?;
     let service_source = direct_service
         .filter(|value| !value.trim().is_empty())
         .map(str::to_string)
@@ -2457,7 +2464,7 @@ fn build_profile_binding_projection(
         models.first().cloned().unwrap_or_default()
     };
     let mut client_access = credential.access.clone();
-    client_access.base_url = gateway_url.clone();
+    client_access.base_url = gateway_url.to_string();
     client_access.protocol = entry_protocol.as_str().to_string();
     client_access.model = default_model.clone();
     client_access.models = models.clone();
@@ -2478,7 +2485,7 @@ fn build_profile_binding_projection(
         models,
         default_model,
         entry_protocol,
-        gateway_url,
+        gateway_url: gateway_url.to_string(),
         profile_revision: revision,
     })
 }
@@ -3197,11 +3204,13 @@ fn sync_profile_binding(
     expected_user_id: &str,
     target: &str,
     binding: &AIProviderImportBinding,
+    gateway_url: Option<&str>,
 ) -> Result<AIProviderImportResult, Box<dyn Error>> {
     let gateway = binding
         .gateway
         .as_ref()
         .ok_or("聚合 Profile 绑定缺少网关事实")?;
+    let gateway_url = gateway_url.ok_or("本机推理网关未启动，无法切换到网关模式")?;
     let token =
         crate::store::credentials::unprotect_secret_for_current_user(&gateway.token_protected)?;
     let projection = build_profile_binding_projection(
@@ -3211,6 +3220,7 @@ fn sync_profile_binding(
         &gateway.profile_id,
         Some(binding.service.as_str()),
         token,
+        gateway_url,
     )?;
     let mut result = {
         let _guard = set_gateway_override(&projection.service_source, projection.client_credential);
@@ -3274,13 +3284,13 @@ fn sync_legacy_gateway_binding(
     expected_user_id: &str,
     target: &str,
     binding: &AIProviderImportBinding,
+    gateway_url: Option<&str>,
 ) -> Result<AIProviderImportResult, Box<dyn Error>> {
     let adapter = adapter_for(target).ok_or_else(|| format!("不支持的 AI 客户端：{target}"))?;
     let gateway = binding.gateway.as_ref().ok_or("网关绑定缺少网关事实")?;
     let token =
         crate::store::credentials::unprotect_secret_for_current_user(&gateway.token_protected)?;
-    let gateway_url =
-        crate::app::inference_gateway::url().ok_or("本机推理网关未启动，无法同步网关绑定")?;
+    let gateway_url = gateway_url.ok_or("本机推理网关未启动，无法同步网关绑定")?;
     let credential = resolve_credential(
         options,
         expected_user_id,
@@ -3293,7 +3303,7 @@ fn sync_legacy_gateway_binding(
     fill_known_model_metadata(&models, &mut model_metadata);
     let proxy_protocol = gateway_proxy_protocol(adapter.id(), &credential.access.protocol)?;
     let mut client_access = credential.access.clone();
-    client_access.base_url = gateway_url.clone();
+    client_access.base_url = gateway_url.to_string();
     client_access.protocol = proxy_protocol.to_string();
     let client_credential = AIClientCredential {
         access: client_access,
@@ -3332,7 +3342,7 @@ fn sync_legacy_gateway_binding(
         protocol: credential.access.protocol.clone(),
         models: models.clone(),
         default_model: preferred.clone(),
-        gateway_endpoint: gateway_url.clone(),
+        gateway_endpoint: gateway_url.to_string(),
         profile_revision: String::new(),
     });
     binding.service_revision =
@@ -3363,6 +3373,9 @@ pub(crate) fn sync_binding_with_drift_consent(
     expected_revision: Option<&str>,
     accept_drift: bool,
 ) -> Result<AIProviderSyncResult, Box<dyn Error>> {
+    // 网关 URL 也在租约外解析：网关解析路由会反向申请同一把 `ai_registry` 锁。
+    // 没有在跑的网关时这里只是快速失败，直连绑定不会因此被拒绝。
+    let resolved_gateway_url = local_gateway_url(options);
     client_transaction::run(&import_bindings_path(options), || {
         let _registry = crate::store::ai_registry::lock()?;
         let target = target.trim();
@@ -3396,9 +3409,21 @@ pub(crate) fn sync_binding_with_drift_consent(
                 .as_ref()
                 .is_some_and(|gateway| !gateway.profile_id.trim().is_empty())
             {
-                sync_profile_binding(options, expected_user_id, target, &binding)
+                sync_profile_binding(
+                    options,
+                    expected_user_id,
+                    target,
+                    &binding,
+                    resolved_gateway_url.as_deref(),
+                )
             } else {
-                sync_legacy_gateway_binding(options, expected_user_id, target, &binding)
+                sync_legacy_gateway_binding(
+                    options,
+                    expected_user_id,
+                    target,
+                    &binding,
+                    resolved_gateway_url.as_deref(),
+                )
             }
         } else {
             import(
@@ -4628,6 +4653,20 @@ fn codex_default_reasoning_effort(credential: &AIClientCredential, model: &str) 
         .unwrap_or_else(|| "high".to_string())
 }
 
+/// 清掉旧版 HiMind 写入的登录方式键。
+///
+/// `preferred_auth_method` 在 Codex 0.171 已不被识别；`forced_login_method = "api"`
+/// 会在本机已有 ChatGPT 凭据时让 CLI 直接登出并删除 `auth.json`。导入不再写这两个
+/// 键，同时对旧版本留下的同一组值做一次清理；用户自己选的其他登录方式保持原样。
+fn strip_codex_legacy_login_fields(document: &mut DocumentMut) {
+    if document.get("preferred_auth_method").and_then(Item::as_str) == Some("apikey") {
+        document.remove("preferred_auth_method");
+    }
+    if document.get("forced_login_method").and_then(Item::as_str) == Some("api") {
+        document.remove("forced_login_method");
+    }
+}
+
 fn build_codex_config_toml(
     original: &str,
     credential: &AIClientCredential,
@@ -4640,8 +4679,7 @@ fn build_codex_config_toml(
         .map_err(|error| format!("Codex config.toml 格式无效：{error}"))?;
     document["model"] = value(model);
     document["model_provider"] = value(CODEX_PROVIDER_ID);
-    document["preferred_auth_method"] = value("apikey");
-    document["forced_login_method"] = value("api");
+    strip_codex_legacy_login_fields(&mut document);
     if document.get("model_reasoning_effort").is_none() {
         document["model_reasoning_effort"] =
             value(codex_default_reasoning_effort(credential, model).as_str());
@@ -4836,9 +4874,10 @@ fn read_codex_managed_models(
     read_codex_model_catalog(models_path)
 }
 
-/// Codex 的导入会接管 `model`、`model_provider`、登录方式、推理档位、模型目录与
-/// `[model_providers.himind]`。其中前几项多半是用户自己的选择，取消导入必须还原，
-/// 而不是删掉 —— 否则用户自选的模型与推理档位会被永久改成 HiMind 的默认值。
+/// Codex 的导入会接管 `model`、`model_provider`、模型目录、推理档位与
+/// `[model_providers.himind]`，并清理旧版写入的强制登录方式；其中前几项多半是
+/// 用户自己的选择，取消导入必须还原，而不是删掉 —— 否则用户自选的模型与推理档位
+/// 会被永久改成 HiMind 的默认值。
 fn codex_owned_snapshot() -> Option<Value> {
     let config_file = codex_config_path().join("config.toml");
     let text = match fs::read_to_string(&config_file) {
@@ -4846,7 +4885,25 @@ fn codex_owned_snapshot() -> Option<Value> {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
         Err(_) => return None,
     };
-    Some(json!({ "config": text }))
+    Some(json!({ "config": sanitize_codex_restore_config(&text) }))
+}
+
+/// 快照里也不能保留旧版 HiMind 写的强制登录方式。
+///
+/// 否则“取消导入”会按快照把 `forced_login_method = "api"` 写回去，用户下次运行
+/// Codex CLI 再次被登出。只清理 HiMind 写过的同一组值，其余配置原样返回。
+fn sanitize_codex_restore_config(text: &str) -> String {
+    let Ok(document) = text.parse::<DocumentMut>() else {
+        return text.to_string();
+    };
+    let has_legacy = document.get("preferred_auth_method").and_then(Item::as_str) == Some("apikey")
+        || document.get("forced_login_method").and_then(Item::as_str) == Some("api");
+    if !has_legacy {
+        return text.to_string();
+    }
+    let mut document = document;
+    strip_codex_legacy_login_fields(&mut document);
+    document.to_string()
 }
 
 fn cancel_codex(
@@ -4932,6 +4989,19 @@ fn strip_codex_himind(
     };
     let mut changed = false;
     for key in CODEX_OWNED_KEYS {
+        // 旧快照可能仍带着旧版 HiMind 写的强制登录方式；取消导入不能把它写回去。
+        let legacy_login_value = match key {
+            "preferred_auth_method" => Some("apikey"),
+            "forced_login_method" => Some("api"),
+            _ => None,
+        };
+        if let Some(legacy) = legacy_login_value {
+            let previous = previous_document.as_table().get(key).and_then(Item::as_str);
+            if previous == Some(legacy) {
+                changed |= document.as_table_mut().remove(key).is_some();
+                continue;
+            }
+        }
         changed |= restore_document_key(document.as_table_mut(), key, &previous_document);
     }
     if let Some(providers) = document
@@ -5003,6 +5073,24 @@ fn strip_codex_himind_conservative(
         == Some(CODEX_PROVIDER_ID)
     {
         document.remove("model_provider");
+        changed = true;
+    }
+    // 旧簿记没有快照时也要清掉旧版写入的登录方式；只认 HiMind 写过的同一组值，
+    // 用户自己选的登录方式保持原样。
+    if document
+        .get("preferred_auth_method")
+        .and_then(|item| item.as_str())
+        == Some("apikey")
+    {
+        document.remove("preferred_auth_method");
+        changed = true;
+    }
+    if document
+        .get("forced_login_method")
+        .and_then(|item| item.as_str())
+        == Some("api")
+    {
+        document.remove("forced_login_method");
         changed = true;
     }
     Ok((document.to_string(), changed))
@@ -11363,6 +11451,167 @@ mod tests {
         }
     }
     #[test]
+    fn gateway_binding_probe_runs_outside_the_registry_lease() {
+        use crate::store::ai_services::{AIServiceProtocol, CustomAIServiceInput};
+
+        let _guard = crate::store::paths::test_env_lock();
+        let previous_home = std::env::var_os("HIMIND_AGENT_HOME");
+        let previous_codex = std::env::var_os("CODEX_HOME");
+        let previous_port = std::env::var_os(crate::app::inference_gateway::GATEWAY_PORT_ENV);
+        let root = std::env::temp_dir().join(format!(
+            "himind-gateway-lock-order-{}-{}",
+            std::process::id(),
+            rand::random::<u64>()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("codex")).unwrap();
+        std::env::set_var("HIMIND_AGENT_HOME", &root);
+        std::env::set_var("CODEX_HOME", root.join("codex"));
+        std::env::remove_var(crate::app::inference_gateway::GATEWAY_PORT_ENV);
+        // 确保走“进程外网关”的兜底探测，而不是进程内单例。
+        crate::app::inference_gateway::stop();
+
+        let options = crate::Options::from_env();
+        let gateway = LockingGateway::start(&options);
+        crate::store::ai_services::upsert(CustomAIServiceInput {
+            id: "lock-order".to_string(),
+            display_name: "锁顺序夹具".to_string(),
+            base_url: "https://fixture.example/v1".to_string(),
+            protocol: AIServiceProtocol::OpenaiResponses,
+            model: "fixture-a".to_string(),
+            models: vec!["fixture-a".to_string(), "fixture-b".to_string()],
+            image_model: String::new(),
+            image_adapter: String::new(),
+            media: Default::default(),
+            api_key: "sk-fixture".to_string(),
+            endpoints: Vec::new(),
+        })
+        .unwrap();
+
+        // 修复前：enable_gateway_binding 先拿 ai_registry 租约再探测网关；夹具网关
+        // 解析请求时也要拿同一把锁，于是探测在 2 秒后超时并误报“网关未启动”。
+        let result = super::enable_gateway_binding(&options, "", "codex", "custom:lock-order");
+        let result = result.unwrap_or_else(|error| panic!("网关绑定失败：{error}"));
+
+        assert!(result.ok);
+        assert_eq!(result.model, "fixture-a");
+        assert_eq!(result.model_count, 2);
+        let config = std::fs::read_to_string(root.join("codex").join("config.toml")).unwrap();
+        assert!(config.contains("model_provider = \"himind\""));
+        assert!(config.contains(&format!("base_url = \"{}\"", gateway.url())));
+        assert!(!config.contains("forced_login_method"));
+        assert!(!config.contains("preferred_auth_method"));
+        assert!(super::load_import_bindings(&options)
+            .unwrap()
+            .clients
+            .get("codex")
+            .is_some_and(|binding| binding.mode == super::BINDING_MODE_GATEWAY));
+
+        drop(gateway);
+        let _ = std::fs::remove_dir_all(&root);
+        match previous_home {
+            Some(value) => std::env::set_var("HIMIND_AGENT_HOME", value),
+            None => std::env::remove_var("HIMIND_AGENT_HOME"),
+        }
+        match previous_codex {
+            Some(value) => std::env::set_var("CODEX_HOME", value),
+            None => std::env::remove_var("CODEX_HOME"),
+        }
+        match previous_port {
+            Some(value) => {
+                std::env::set_var(crate::app::inference_gateway::GATEWAY_PORT_ENV, value)
+            }
+            None => std::env::remove_var(crate::app::inference_gateway::GATEWAY_PORT_ENV),
+        }
+    }
+
+    /// 模拟生产网关：每个请求先申请 `ai_registry` 租约来解析绑定，再回答。
+    /// 这样只要调用方持锁探测，就会稳定复现 2 秒超时。
+    struct LockingGateway {
+        port: u16,
+        stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        handle: Option<std::thread::JoinHandle<()>>,
+    }
+
+    impl LockingGateway {
+        fn start(options: &crate::Options) -> Self {
+            let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+            let port = listener.local_addr().unwrap().port();
+            listener.set_nonblocking(true).unwrap();
+            crate::app::inference_gateway::set_configured_port(&options.state_path, port).unwrap();
+            let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let stop_thread = stop.clone();
+            let handle = std::thread::spawn(move || {
+                while !stop_thread.load(std::sync::atomic::Ordering::Relaxed) {
+                    match listener.accept() {
+                        Ok((mut stream, _)) => Self::serve(&mut stream),
+                        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                            std::thread::sleep(std::time::Duration::from_millis(2))
+                        }
+                        Err(_) => break,
+                    }
+                }
+            });
+            Self {
+                port,
+                stop,
+                handle: Some(handle),
+            }
+        }
+
+        fn url(&self) -> String {
+            format!("http://127.0.0.1:{}", self.port)
+        }
+
+        fn serve(stream: &mut std::net::TcpStream) {
+            use std::io::{Read, Write};
+            let mut request = Vec::new();
+            let mut chunk = [0u8; 1024];
+            while !request.windows(4).any(|window| window == b"\r\n\r\n") {
+                match stream.read(&mut chunk) {
+                    Ok(0) => break,
+                    Ok(read) => request.extend_from_slice(&chunk[..read]),
+                    Err(_) => return,
+                }
+            }
+            let text = String::from_utf8_lossy(&request);
+            let token = text.lines().find_map(|line| {
+                let (name, value) = line.split_once(':')?;
+                name.eq_ignore_ascii_case("authorization")
+                    .then(|| value.trim().strip_prefix("Bearer ").map(str::to_string))
+                    .flatten()
+            });
+            // 生产网关在解析路由时会反向申请注册表锁；夹具照做。
+            let _registry = crate::store::ai_registry::lock().unwrap();
+            let (status, body) = if token.as_deref() == Some("himind-binding-probe") {
+                (
+                    401,
+                    r#"{"type":"error","error":{"code":"himind_gateway_unknown_token"}}"#,
+                )
+            } else if text.starts_with("GET /v1/models") {
+                (200, r#"{"data":[{"id":"fixture-a"},{"id":"fixture-b"}]}"#)
+            } else {
+                (404, "{}")
+            };
+            drop(_registry);
+            let response = format!(
+                "HTTP/1.1 {status} X\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = stream.write_all(response.as_bytes());
+        }
+    }
+
+    impl Drop for LockingGateway {
+        fn drop(&mut self) {
+            self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
+            if let Some(handle) = self.handle.take() {
+                let _ = handle.join();
+            }
+        }
+    }
+
+    #[test]
     fn client_entry_filters_models_before_registration() {
         use crate::store::ai_services::AIServiceProtocol;
         use crate::store::gateway_profiles::{GatewayModelRoute, GatewayProfile};
@@ -12343,8 +12592,10 @@ wire_api = "responses"
         .unwrap();
         assert!(config.contains("model_provider = \"himind\""));
         assert!(config.contains("model = \"deepseek-v4-flash\""));
-        assert!(config.contains("preferred_auth_method = \"apikey\""));
-        assert!(config.contains("forced_login_method = \"api\""));
+        // Codex 0.171 起 preferred_auth_method 不被识别；强制 api 登录会让 CLI
+        // 在已有 ChatGPT 凭据时登出。导入只写 provider/模型，不再写登录方式。
+        assert!(!config.contains("preferred_auth_method"));
+        assert!(!config.contains("forced_login_method"));
         assert!(
             config.contains("model_catalog_json = \"C:/Users/Admin/.codex/himind-models.json\"")
         );
@@ -12357,6 +12608,75 @@ wire_api = "responses"
         assert!(config.contains("[mcp_servers.unityMCP]"));
         assert!(config.contains("[model_providers.deepseek]"));
         assert!(config.contains("base_url = \"https://api.deepseek.com/\""));
+    }
+
+    #[test]
+    fn codex_import_clears_legacy_forced_login_but_keeps_user_choice() {
+        let legacy = r#"model_provider = "himind"
+preferred_auth_method = "apikey"
+forced_login_method = "api"
+"#;
+        let cleaned = build_codex_config_toml(
+            legacy,
+            &credential(&["deepseek-v4-flash"]),
+            None,
+            "deepseek-v4-flash",
+        )
+        .unwrap();
+        assert!(!cleaned.contains("preferred_auth_method"));
+        assert!(!cleaned.contains("forced_login_method"));
+
+        // 用户自己选的登录方式不是 HiMind 写的，导入必须保留。
+        let user_choice = r#"forced_login_method = "chatgpt"
+preferred_auth_method = "chatgpt"
+"#;
+        let kept = build_codex_config_toml(
+            user_choice,
+            &credential(&["deepseek-v4-flash"]),
+            None,
+            "deepseek-v4-flash",
+        )
+        .unwrap();
+        assert!(kept.contains("forced_login_method = \"chatgpt\""));
+        assert!(kept.contains("preferred_auth_method = \"chatgpt\""));
+    }
+
+    #[test]
+    fn codex_restore_snapshot_drops_legacy_forced_login() {
+        let legacy = r#"model = "gpt-5"
+preferred_auth_method = "apikey"
+forced_login_method = "api"
+"#;
+        let snapshot = super::sanitize_codex_restore_config(legacy);
+        assert!(snapshot.contains("model = \"gpt-5\""));
+        assert!(!snapshot.contains("preferred_auth_method"));
+        assert!(!snapshot.contains("forced_login_method"));
+
+        let user_choice = r#"model = "gpt-5"
+forced_login_method = "chatgpt"
+"#;
+        let snapshot = super::sanitize_codex_restore_config(user_choice);
+        assert!(snapshot.contains("forced_login_method = \"chatgpt\""));
+
+        // 旧簿记里已存在的快照也可能带着这对键：取消导入同样不能写回。
+        let previous = r#"model = "gpt-5"
+preferred_auth_method = "apikey"
+forced_login_method = "api"
+"#;
+        let imported = r#"model = "himind-model"
+model_provider = "himind"
+preferred_auth_method = "apikey"
+forced_login_method = "api"
+"#;
+        let (updated, _) = super::strip_codex_himind(
+            imported,
+            Path::new(r"C:\Users\Admin\.codex\himind-models.json"),
+            Some(previous),
+        )
+        .unwrap();
+        assert!(updated.contains("model = \"gpt-5\""));
+        assert!(!updated.contains("preferred_auth_method"));
+        assert!(!updated.contains("forced_login_method"));
     }
 
     #[test]
@@ -12425,7 +12745,8 @@ command = "uvx.exe"
         assert!(!updated.contains("[model_providers.himind]"));
         assert!(!updated.contains("experimental_bearer_token"));
         assert!(updated.contains("model = \"deepseek-v4-flash\""));
-        assert!(updated.contains("preferred_auth_method = \"apikey\""));
+        assert!(!updated.contains("preferred_auth_method"));
+        assert!(!updated.contains("forced_login_method"));
         assert!(updated.contains("notify = [\"codex-notify.exe\"]"));
         assert!(updated.contains("[mcp_servers.unityMCP]"));
     }

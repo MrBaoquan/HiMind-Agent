@@ -1,7 +1,8 @@
 import { ExtensionSearch, useExtensionSearch } from '../components/ExtensionSearch';
 import { useEffect, useMemo, useState } from 'react';
 import { AppWindow, ArrowLeft, Blocks, Bot, Download, ExternalLink, FolderOpen, MonitorUp, Plus, RefreshCw, Search, ShieldCheck, Store, Trash2, X } from 'lucide-react';
-import type { CapabilityItem, ExtensionDesiredItem, ExtensionDesiredState, PluginCatalogItem, PluginInstallPlan, PluginItem, PluginRegistry } from '../services/agentApi';
+import type { AgentEnvironmentDeclaration, CapabilityItem, ExtensionDesiredItem, ExtensionDesiredState, PluginCatalogItem, PluginInstallPlan, PluginItem, PluginRegistry } from '../services/agentApi';
+import { agentApi } from '../services/agentApi';
 import { BusyIndicator } from '../components/BusyIndicator';
 import { EmptyState, Pill, Tags } from '../components/Common';
 import { ActionMenu, ActionMenuItem } from '../components/ActionMenu';
@@ -245,6 +246,42 @@ function PluginDetail({ item, capabilities, catalog, catalogEnabled, onLoadVersi
   }, [catalogEnabled, item.development, item.id, onLoadVersions, tab]);
 
   const governanceTag = governanceBadge(item);
+  const [environmentRows, setEnvironmentRows] = useState<Array<{ declaration: AgentEnvironmentDeclaration; missing: boolean; source: string; version: string }>>([]);
+  const [environmentBusy, setEnvironmentBusy] = useState('');
+  const [environmentError, setEnvironmentError] = useState('');
+
+  async function loadEnvironment() {
+    try {
+      const status = await agentApi.environmentStatus();
+      const owner = status.plugins.find(entry => entry.id === item.id);
+      if (!owner) { setEnvironmentRows([]); return; }
+      setEnvironmentRows(owner.environment.map(declaration => {
+        const tool = status.tools.find(entry => entry.id === declaration.id);
+        const missing = status.missing.some(entry => entry.id === declaration.id && entry.required_by.includes(item.id));
+        return { declaration, missing, source: tool?.source ?? '', version: tool?.version ?? '' };
+      }));
+    } catch {
+      setEnvironmentRows([]);
+    }
+  }
+
+  useEffect(() => {
+    if (item.development) { setEnvironmentRows([]); return; }
+    void loadEnvironment();
+  }, [item.id, item.development]);
+
+  async function installDeclaredEnvironment(environmentId: string) {
+    setEnvironmentBusy(environmentId);
+    setEnvironmentError('');
+    try {
+      await agentApi.installEnvironment(item.id, environmentId);
+      await loadEnvironment();
+    } catch (error) {
+      setEnvironmentError(`安装 ${environmentId} 失败：${error instanceof Error ? error.message : String(error)}`);
+    } finally {
+      setEnvironmentBusy('');
+    }
+  }
   return (
     <>
       <div className="plugin-detail-header">
@@ -286,6 +323,27 @@ function PluginDetail({ item, capabilities, catalog, catalogEnabled, onLoadVersi
           </div>
         </section>
         <section className="plugin-detail-section"><div className="plugin-section-heading"><div><h4>依赖</h4></div></div><div className="plugin-product-dependencies">{(item.plugin_dependencies || []).map(dependency => <div key={dependency.plugin_id}><span className="status-dot success" /><PluginDependencyName pluginId={dependency.plugin_id} catalog={catalog} /><span>{dependency.required ? '必需' : '可选'}</span><strong>{dependency.min_version ? `v${dependency.min_version} 及以上` : '不限版本'}</strong></div>)}{!item.plugin_dependencies?.length ? <div className="plugin-section-empty">无依赖</div> : null}</div></section>
+        <section className="plugin-detail-section">
+          <div className="plugin-section-heading">
+            <div><h4>运行环境</h4></div>
+            <button type="button" className="btn" onClick={() => void agentApi.openSettingsWindow('settings', 'diagnostics', 'environment')}>管理运行环境</button>
+          </div>
+          <div className="plugin-product-dependencies">
+            {environmentRows.map(row => <div key={row.declaration.id}>
+              <span className={`status-dot ${row.missing ? 'danger' : 'success'}`} />
+              <strong>{row.declaration.id}</strong>
+              <span>{row.declaration.constraint || '任意版本'}</span>
+              <span>{row.missing ? '缺失' : row.source === 'store' ? `托管 ${row.version}` : row.source === 'path' ? `系统 PATH ${row.version}` : row.source === 'external' ? '外部应用' : row.version}</span>
+              {row.missing && row.declaration.source
+                ? <button type="button" className="btn btn-primary" disabled={Boolean(environmentBusy)} onClick={() => void installDeclaredEnvironment(row.declaration.id)}>
+                  {environmentBusy === row.declaration.id ? <BusyIndicator size={15} /> : <Download size={15} />}安装 {row.declaration.source.version || ''}
+                </button>
+                : null}
+            </div>)}
+            {!environmentRows.length ? <div className="plugin-section-empty">未声明运行环境</div> : null}
+          </div>
+          {environmentError ? <div className="plugin-section-empty">{environmentError}</div> : null}
+        </section>
         {friendlyPermissionItems.length ? <section className="plugin-detail-section"><div className="plugin-section-heading"><div><h4>权限</h4></div></div><div className="plugin-permission-list"><Tags items={friendlyPermissionItems} /></div></section> : null}
         {/* 插件声明了凭据需求才出现：值由 Agent 保管，界面只做录入与状态展示。 */}
         <PluginCredentialsPanel pluginId={item.id} />

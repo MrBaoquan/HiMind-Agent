@@ -340,10 +340,11 @@ pub(crate) fn preflight(
 
     for declared in &package.dependencies.plugins {
         let plugin_id = declared.id();
-        let source = format!("plugin:{plugin_id}");
+        // 按拥有者身份判断，而不是按 `plugin:` 前缀：application 角色的插件注册为
+        // `app:<id>`，它的能力同样算「这个插件可用」。
         if !available_capabilities
             .iter()
-            .any(|capability| capability.source == source)
+            .any(|capability| capability.owned_by(plugin_id))
         {
             if declared.required {
                 push_blocker(

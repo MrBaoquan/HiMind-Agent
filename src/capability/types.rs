@@ -36,20 +36,42 @@ pub(crate) struct CapabilityDescriptor {
 }
 
 impl CapabilityDescriptor {
+    /// 契约归属的稳定身份：优先读 `contract_source`（它描述契约由谁发布），
+    /// 退化为剥掉 `source` 的已知前缀。返回 `None` 表示内建实现。
+    pub(crate) fn owner_id(&self) -> Option<&str> {
+        if let Some(rest) = self.contract_source.strip_prefix("plugin:") {
+            if let Some(id) = rest.strip_suffix(":manifest") {
+                let id = id.trim();
+                if !id.is_empty() {
+                    return Some(id);
+                }
+            }
+        }
+        crate::capability::owner::owner_id_of(&self.source)
+    }
+
+    /// 依赖匹配的唯一入口：比较拥有者身份，不比较表面前缀。
+    pub(crate) fn owned_by(&self, expected: &str) -> bool {
+        if crate::capability::owner::owner_matches(&self.source, expected) {
+            return true;
+        }
+        let Some(expected) = crate::capability::owner::normalize_owner(expected) else {
+            return false;
+        };
+        self.owner_id() == Some(expected)
+    }
+
     /// Domain-neutral capability ownership kind.
     ///
     /// `source` remains the concrete owner identity for compatibility, while
     /// this method answers only "who owns the contract" so the Agent does not
     /// need to understand any application's domain.
     pub(crate) fn source_kind(&self) -> &'static str {
-        if self.source.starts_with("app:") {
-            "app"
-        } else if self.source.starts_with("plugin:") {
-            "extension"
-        } else if self.source.starts_with("mcp:") {
-            "mcp"
-        } else {
-            "core"
+        match crate::capability::owner::owner_kind_of(&self.source) {
+            crate::capability::owner::OwnerKind::Plugin => "extension",
+            crate::capability::owner::OwnerKind::Application => "app",
+            crate::capability::owner::OwnerKind::Mcp => "mcp",
+            _ => "core",
         }
     }
 

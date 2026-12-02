@@ -438,11 +438,54 @@ fn render_skill(
         }
         if receipt.target_kind != target.target_kind || receipt.workspace_id != target.workspace_id
         {
-            return Err(format!(
-                "{client_name} Skill 托管收据属于其他安装目标，拒绝覆盖: {}",
-                rendered_root.display()
-            )
-            .into());
+            let project_id = target
+                .workspace_root
+                .as_deref()
+                .and_then(crate::skill::target::project_id_for);
+            let identity = crate::skill::adoption::TargetIdentity {
+                target_kind: &target.target_kind,
+                workspace_root: target.workspace_root.as_deref(),
+                workspace_id: target.workspace_id.as_deref().unwrap_or_default(),
+                project_id: project_id.as_deref(),
+            };
+            let content_unchanged = validate_rendered_skill(&rendered_root, &receipt).is_ok();
+            match crate::skill::adoption::classify(
+                &receipt,
+                &identity,
+                content_unchanged,
+                client_name,
+            ) {
+                crate::skill::adoption::ExistingProjection::Same => {}
+                crate::skill::adoption::ExistingProjection::Adopt => {
+                    let adopted =
+                        crate::skill::adoption::adopt(&receipt, &identity, &rendered_root, &stamp);
+                    fs::write(
+                        rendered_root.join(RECEIPT_NAME),
+                        serde_json::to_vec_pretty(&adopted)?,
+                    )?;
+                    crate::skill::target::record_deployment(
+                        target,
+                        client_id,
+                        &record.manifest.id,
+                        &record.manifest.version,
+                        &rendered_root,
+                        &sync_mode,
+                        &adopted.files,
+                    )?;
+                    crate::skill::target::record_workspace_skill(target, record, "himind-store")?;
+                    return Ok(RenderOutcome {
+                        skill_id: record.manifest.id.clone(),
+                        version: record.manifest.version.clone(),
+                        state: "skipped".to_string(),
+                        reason: Some("投影随工作区移动，已接管".to_string()),
+                        rendered_root,
+                        files: adopted.files,
+                    });
+                }
+                crate::skill::adoption::ExistingProjection::Reject(reason) => {
+                    return Err(reason.into())
+                }
+            }
         }
         validate_rendered_skill(&rendered_root, &receipt)?;
         if receipt.version == record.manifest.version
@@ -478,6 +521,12 @@ fn render_skill(
         return Err(error);
     }
     let receipt = SkillReceipt {
+        schema_version: 2,
+        project_id: target
+            .workspace_root
+            .as_deref()
+            .and_then(crate::skill::target::project_id_for),
+        adopted_from: None,
         skill_id: record.manifest.id.clone(),
         version: record.manifest.version.clone(),
         client: client_id.to_string(),
@@ -853,6 +902,7 @@ mod tests {
         );
         checksums.insert("checksums.sha256".to_string(), internal);
         let mut receipt = super::SkillReceipt {
+            schema_version: 1,
             skill_id: "com.himind.skill.copilot-test".to_string(),
             version: "1.0.0".to_string(),
             client: CLIENT_ID.to_string(),
@@ -864,6 +914,8 @@ mod tests {
             target_kind: crate::skill::target::TARGET_KIND_GLOBAL.to_string(),
             workspace_root: None,
             workspace_id: None,
+            project_id: None,
+            adopted_from: None,
             files: Vec::new(),
             checksums,
         };
@@ -991,6 +1043,42 @@ mod tests {
             .remove_tree_guarded(&workspace, "卸载 Skill")
             .is_err());
         assert!(workspace.join(".agents").join("skills").is_dir());
+        let _ = fs::remove_dir_all(root);
+    }
+
+    /// 技能目录搬家后，旧收据里的工作区已经不存在：这是「搬家」不是「副本」，
+    /// 应当接管而不是拒绝；接管只改目标身份，内容与校验和保持不变。
+    #[test]
+    fn adopts_a_projection_that_moved_with_its_workspace() {
+        let root = env::temp_dir().join(format!("himind-copilot-adopt-{}", unique_stamp()));
+        let record = record(&root);
+        let workspace = root.join("workspace");
+        fs::create_dir_all(&workspace).unwrap();
+        let target = SkillTarget::workspace(&workspace, ".claude/skills", "workspace").unwrap();
+
+        let first = render_skill(&target, &record, CLIENT_ID, "Copilot").unwrap();
+        let mut receipt = read_receipt(&first.rendered_root).unwrap();
+        let mut checksums_before = receipt.checksums.clone();
+        checksums_before.retain(|_, _| true);
+
+        // 模拟搬家：把收据指向一个已经不存在的旧工作区。
+        receipt.schema_version = 1;
+        receipt.workspace_root = Some(root.join("old-workspace").to_string_lossy().to_string());
+        receipt.workspace_id = Some("sha256:departed".to_string());
+        receipt.adopted_from = None;
+        fs::write(
+            first.rendered_root.join(RECEIPT_NAME),
+            serde_json::to_vec_pretty(&receipt).unwrap(),
+        )
+        .unwrap();
+
+        let second = render_skill(&target, &record, CLIENT_ID, "Copilot").unwrap();
+        assert_eq!(second.state, "skipped");
+        let adopted = read_receipt(&second.rendered_root).unwrap();
+        assert_eq!(adopted.schema_version, 2);
+        assert_eq!(adopted.checksums, checksums_before);
+        let trace = adopted.adopted_from.expect("adoption trace");
+        assert_eq!(trace.workspace_id.as_deref(), Some("sha256:departed"));
         let _ = fs::remove_dir_all(root);
     }
 }

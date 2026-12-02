@@ -38,10 +38,12 @@ mod distribution_native;
 #[allow(dead_code)]
 mod ecc_import;
 mod engineering_project;
+mod environment;
 mod expert;
 mod expert_authoring;
 mod extension_authoring;
 mod extension_build;
+mod extension_build_workspace;
 mod extension_category;
 mod extension_contracts;
 mod extension_projects;

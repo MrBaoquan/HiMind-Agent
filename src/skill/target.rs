@@ -306,6 +306,37 @@ fn write_workspace_lock(
     Ok(())
 }
 
+/// 显式把工作区里某个 Skill 的锁定版本改成给定版本。
+///
+/// 这是「更新工作区版本」这个动作的最小实现：普通同步不得隐式升级工作区版本，
+/// 但用户/调用方明确要求时必须有一条能真正落盘的路径。只改版本与启用状态，
+/// 保留原有来源、管理与摘要字段（摘要由后续投影重新计算）。
+pub(crate) fn pin_workspace_skill_version(
+    workspace_root: &Path,
+    skill_id: &str,
+    version: &str,
+) -> Result<bool, Box<dyn Error>> {
+    let workspace_root = canonical_workspace_root(workspace_root)?;
+    let mut lock = read_workspace_lock(&workspace_root)?;
+    let entry =
+        lock.skills
+            .entry(skill_id.to_string())
+            .or_insert_with(|| SkillWorkspaceLockEntry {
+                version: version.to_string(),
+                sha256: String::new(),
+                source: "himind-store".to_string(),
+                management: MANAGEMENT_MODE_MANAGED.to_string(),
+                enabled: true,
+            });
+    if entry.version == version && entry.enabled {
+        return Ok(false);
+    }
+    entry.version = version.to_string();
+    entry.enabled = true;
+    write_workspace_lock(&workspace_root, &lock)?;
+    Ok(true)
+}
+
 /// Record a successful HiMind-managed deployment in the project lock file.
 /// The lock is deliberately project-local and contains no client-specific
 /// paths, so it can be committed or copied independently of the machine-wide
@@ -1101,16 +1132,39 @@ pub(crate) fn canonical_workspace_root(path: &Path) -> Result<PathBuf, Box<dyn E
 }
 
 pub(crate) fn workspace_id(root: &Path) -> String {
-    // Windows paths are case-insensitive.  Normalizing separators and case
-    // keeps the identity stable when the same checkout is supplied in a
-    // different spelling.  The prefix makes the value self-describing in
-    // diagnostics and leaves room for future fingerprint algorithms.
     let normalized = root
         .to_string_lossy()
         .replace('\\', "/")
         .trim_end_matches('/')
         .to_ascii_lowercase();
     format!("sha256:{:x}", Sha256::digest(normalized.as_bytes()))
+}
+
+/// 工作区所属项目 id（best-effort）。
+///
+/// 路径是「位置」，项目 id 是「目标」：技能目录搬家后路径变了，项目 id 不变。收据里带上它，
+/// 以后判断「还是不是同一个安装目标」就不必只依赖路径指纹。登记表读不到时返回 `None`，
+/// 由调用方回落到路径指纹——查不到身份不该让构建失败。
+pub(crate) fn project_id_for(root: &Path) -> Option<String> {
+    let registry = crate::workspace_registry::Registry::load().ok()?;
+    let wanted = root
+        .to_string_lossy()
+        .replace('\\', "/")
+        .trim_end_matches('/')
+        .to_ascii_lowercase();
+    registry
+        .workspaces
+        .iter()
+        .find(|workspace| {
+            workspace
+                .path
+                .replace('\\', "/")
+                .trim_end_matches('/')
+                .to_ascii_lowercase()
+                == wanted
+        })
+        .map(|workspace| workspace.project_id.clone())
+        .filter(|project_id| !project_id.trim().is_empty())
 }
 
 /// Format a canonical path for display.  Windows canonicalization adds a

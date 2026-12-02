@@ -80,6 +80,10 @@ pub(crate) struct SkillPointer {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct SkillReceipt {
+    /// 收据格式版本。v2 起新增 `project_id` 与 `adopted_from`，字段只增不改名，
+    /// 旧版本 Agent 仍能按 v1 语义读取同一份文件。
+    #[serde(default = "default_receipt_schema_version")]
+    pub schema_version: u32,
     pub skill_id: String,
     pub version: String,
     pub client: String,
@@ -98,8 +102,26 @@ pub(crate) struct SkillReceipt {
     pub workspace_root: Option<String>,
     #[serde(default)]
     pub workspace_id: Option<String>,
+    /// 工作区注册表里的项目 id。位置变化时它不变，是比路径更稳的目标身份。
+    #[serde(default)]
+    pub project_id: Option<String>,
+    /// 接管记录：只在这份投影是「搬家后的旧收据」被重新认领时写入。
+    #[serde(default)]
+    pub adopted_from: Option<SkillReceiptAdoption>,
     pub files: Vec<String>,
     pub checksums: BTreeMap<String, String>,
+}
+
+/// 一次接管留下的痕迹：从哪个目标身份换到了当前身份。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct SkillReceiptAdoption {
+    pub workspace_root: Option<String>,
+    pub workspace_id: Option<String>,
+    pub at: String,
+}
+
+fn default_receipt_schema_version() -> u32 {
+    1
 }
 
 fn default_render_mode() -> String {

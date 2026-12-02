@@ -447,7 +447,51 @@ fn render_skill(
         if existing.target_kind != target.target_kind
             || existing.workspace_id != target.workspace_id
         {
-            return Err("Codex Skill 托管收据属于其他安装目标，拒绝覆盖".into());
+            let project_id = target
+                .workspace_root
+                .as_deref()
+                .and_then(crate::skill::target::project_id_for);
+            let identity = crate::skill::adoption::TargetIdentity {
+                target_kind: &target.target_kind,
+                workspace_root: target.workspace_root.as_deref(),
+                workspace_id: target.workspace_id.as_deref().unwrap_or_default(),
+                project_id: project_id.as_deref(),
+            };
+            let content_unchanged = validate_rendered_skill(&render_root, &existing).is_ok();
+            match crate::skill::adoption::classify(&existing, &identity, content_unchanged, "Codex")
+            {
+                crate::skill::adoption::ExistingProjection::Same => {}
+                crate::skill::adoption::ExistingProjection::Adopt => {
+                    let adopted =
+                        crate::skill::adoption::adopt(&existing, &identity, &render_root, &stamp);
+                    fs::write(
+                        render_root.join(RECEIPT_NAME),
+                        serde_json::to_vec_pretty(&adopted)?,
+                    )?;
+                    let _ = target.remove_tree_guarded(&staging_dir, "清理渲染暂存目录");
+                    target::record_deployment(
+                        target,
+                        "codex",
+                        &record.manifest.id,
+                        &record.manifest.version,
+                        &render_root,
+                        &sync_mode,
+                        &adopted.files,
+                    )?;
+                    target::record_workspace_skill(target, record, "himind-store")?;
+                    return Ok(RenderOutcome {
+                        skill_id: record.manifest.id.clone(),
+                        version: record.manifest.version.clone(),
+                        state: "skipped".to_string(),
+                        reason: Some("投影随工作区移动，已接管".to_string()),
+                        rendered_root: render_root,
+                        files: adopted.files,
+                    });
+                }
+                crate::skill::adoption::ExistingProjection::Reject(reason) => {
+                    return Err(reason.into())
+                }
+            }
         }
         validate_rendered_skill(&render_root, &existing)?;
         if existing.version == record.manifest.version
@@ -485,6 +529,12 @@ fn render_skill(
         return Err(error);
     }
     let receipt = SkillReceipt {
+        schema_version: 2,
+        project_id: target
+            .workspace_root
+            .as_deref()
+            .and_then(crate::skill::target::project_id_for),
+        adopted_from: None,
         skill_id: record.manifest.id.clone(),
         version: record.manifest.version.clone(),
         client: "codex".to_string(),

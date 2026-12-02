@@ -9,13 +9,17 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::path::PathBuf;
 use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::mpsc;
+use std::sync::{mpsc, LazyLock};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 static REQUEST_SEQUENCE: AtomicU64 = AtomicU64::new(1);
 static ACTIVE_INVOCATIONS: AtomicUsize = AtomicUsize::new(0);
-const MAX_PLUGIN_INVOCATIONS: usize = 4;
+const DEFAULT_MAX_PLUGIN_INVOCATIONS: usize = 8;
+static MAX_PLUGIN_INVOCATIONS: LazyLock<usize> = LazyLock::new(|| {
+    let configured = env::var("HIMIND_AGENT_MAX_PLUGIN_INVOCATIONS").ok();
+    parse_plugin_invocation_limit(configured.as_deref())
+});
 const PLUGIN_TIMEOUT: Duration = Duration::from_secs(30);
 /// 单条插件响应的传输上限。
 ///
@@ -27,11 +31,29 @@ const DEFAULT_MAX_PLUGIN_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
 const MAX_PLUGIN_STDERR_BYTES: usize = 64 * 1024;
 const PLUGIN_EXIT_GRACE_PERIOD: Duration = Duration::from_secs(2);
 
-struct ActiveInvocationGuard;
+fn parse_plugin_invocation_limit(configured: Option<&str>) -> usize {
+    configured
+        .and_then(|value| value.trim().parse::<usize>().ok())
+        .filter(|limit| *limit > 0)
+        .unwrap_or(DEFAULT_MAX_PLUGIN_INVOCATIONS)
+}
 
-impl Drop for ActiveInvocationGuard {
+struct ActiveInvocationGuard<'a>(&'a AtomicUsize);
+
+impl<'a> ActiveInvocationGuard<'a> {
+    fn try_acquire(active: &'a AtomicUsize, limit: usize) -> Option<Self> {
+        active
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |count| {
+                (count < limit).then(|| count + 1)
+            })
+            .ok()
+            .map(|_| Self(active))
+    }
+}
+
+impl Drop for ActiveInvocationGuard<'_> {
     fn drop(&mut self) {
-        ACTIVE_INVOCATIONS.fetch_sub(1, Ordering::Release);
+        self.0.fetch_sub(1, Ordering::Release);
     }
 }
 
@@ -347,6 +369,11 @@ pub(crate) struct PluginManifest {
     /// separately in `plugin_dependencies`.
     #[serde(default)]
     pub capability_dependencies: Vec<String>,
+    /// 插件运行期需要的外部工具（ffmpeg / node / yt-dlp 等）。
+    ///
+    /// 只声明需求，不写下载逻辑：Agent 负责解析、供给与注入。缺声明等于维持旧行为。
+    #[serde(default)]
+    pub environment: Vec<crate::environment::EnvironmentRequirement>,
     #[serde(default)]
     pub contributes: PluginContributions,
 }
@@ -441,6 +468,9 @@ pub(crate) struct PluginRegistryItem {
     pub permissions: Vec<String>,
     pub plugin_dependencies: Vec<PluginDependencyManifest>,
     pub capability_dependencies: Vec<String>,
+    /// 插件声明的运行期环境需求（只读解析用；不下发安装动作）。
+    #[serde(default)]
+    pub environment: Vec<crate::environment::EnvironmentRequirement>,
     pub views: Vec<PluginViewContribution>,
     pub commands: Vec<PluginCommandContribution>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1163,6 +1193,7 @@ pub(crate) fn plugin_manifest_dependency_issues(manifest: &PluginManifest) -> Ve
                 permissions: manifest.permissions.clone(),
                 plugin_dependencies: manifest.plugin_dependencies.clone(),
                 capability_dependencies: manifest.capability_dependencies.clone(),
+                environment: manifest.environment.clone(),
                 views: manifest.contributes.views.clone(),
                 commands: manifest.contributes.commands.clone(),
                 error: None,
@@ -1477,6 +1508,7 @@ fn builtin_plugin(
             .collect(),
         plugin_dependencies: Vec::new(),
         capability_dependencies: Vec::new(),
+        environment: Vec::new(),
         views: Vec::new(),
         commands: Vec::new(),
         error: None,
@@ -1705,6 +1737,7 @@ fn read_plugin_item(path: PathBuf, development: bool) -> PluginRegistryItem {
                 permissions: manifest.permissions,
                 plugin_dependencies: manifest.plugin_dependencies,
                 capability_dependencies: manifest.capability_dependencies,
+                environment: manifest.environment,
                 views: manifest.contributes.views,
                 commands: manifest.contributes.commands,
                 error: validation
@@ -1746,6 +1779,7 @@ fn read_plugin_item(path: PathBuf, development: bool) -> PluginRegistryItem {
             permissions: Vec::new(),
             plugin_dependencies: Vec::new(),
             capability_dependencies: Vec::new(),
+            environment: Vec::new(),
             views: Vec::new(),
             commands: Vec::new(),
             error: Some(error.to_string()),
@@ -2014,13 +2048,13 @@ fn invoke_plugin_capability_for_item(
         .find(|capability| capability.id == capability_id)
         .ok_or_else(|| format!("plugin capability not found: {capability_id}"))?;
     validate_input_schema(&capability.input_schema, &input)?;
+    // 环境不满足时在宿主侧直接阻断：这是「这台机器还缺工具」，不是插件故障，
+    // 因此不计入插件健康计数（否则连续几次会把插件熔断）。
+    crate::environment::preflight(&plugin.id, &plugin.environment)?;
     let timeout = plugin_invocation_timeout(capability, &input);
-    let active = ACTIVE_INVOCATIONS.fetch_add(1, Ordering::AcqRel);
-    if active >= MAX_PLUGIN_INVOCATIONS {
-        ACTIVE_INVOCATIONS.fetch_sub(1, Ordering::Release);
-        return Err("plugin invocation limit reached".into());
-    }
-    let _active_invocation = ActiveInvocationGuard;
+    let _active_invocation =
+        ActiveInvocationGuard::try_acquire(&ACTIVE_INVOCATIONS, *MAX_PLUGIN_INVOCATIONS)
+            .ok_or("plugin invocation limit reached")?;
 
     let result = invoke_plugin_process(
         &plugin,
@@ -2201,6 +2235,11 @@ fn invoke_plugin_process(
         .into());
     }
     command.env("HIMIND_PLUGIN_DATA_ROOT", &data_dir);
+    // 环境声明由宿主解析后注入绝对路径；插件只消费，不自己收录或持久化路径。
+    // 没有声明时这里什么都不做，也不产生探测开销。
+    for (key, value) in crate::environment::plugin_environment(&plugin.environment) {
+        command.env(key, value);
+    }
     // 媒体预览由 Agent 统一提供 Range 端点；插件进程是短生命周期，不能自己常驻
     // 回环服务。票据用每台 Agent 独立的密钥签发，插件只拿到 URL。
     if let Some(base) = crate::app::media_stream::base_url() {
@@ -2914,6 +2953,35 @@ fn default_view_icon() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn plugin_invocation_limit_defaults_to_eight_and_accepts_positive_overrides() {
+        assert_eq!(parse_plugin_invocation_limit(None), 8);
+        for invalid in ["", "0", "-1", "invalid", "18446744073709551616"] {
+            assert_eq!(parse_plugin_invocation_limit(Some(invalid)), 8);
+        }
+        assert_eq!(parse_plugin_invocation_limit(Some("2")), 2);
+        assert_eq!(parse_plugin_invocation_limit(Some(" 12 ")), 12);
+    }
+
+    #[test]
+    fn plugin_invocation_limit_releases_slots_after_a_call() {
+        let active = AtomicUsize::new(0);
+        for configured in [None, Some("2"), Some("12")] {
+            let limit = parse_plugin_invocation_limit(configured);
+            let mut calls: Vec<_> = (0..limit)
+                .map(|_| ActiveInvocationGuard::try_acquire(&active, limit).unwrap())
+                .collect();
+            assert!(ActiveInvocationGuard::try_acquire(&active, limit).is_none());
+            assert_eq!(active.load(Ordering::Acquire), limit);
+
+            drop(calls.pop());
+            calls.push(ActiveInvocationGuard::try_acquire(&active, limit).unwrap());
+            assert!(ActiveInvocationGuard::try_acquire(&active, limit).is_none());
+            drop(calls);
+            assert_eq!(active.load(Ordering::Acquire), 0);
+        }
+    }
 
     #[test]
     fn package_role_defaults_to_extension_and_accepts_application() {
@@ -3760,6 +3828,7 @@ mod tests {
             permissions: Vec::new(),
             plugin_dependencies: Vec::new(),
             capability_dependencies: Vec::new(),
+            environment: Vec::new(),
             contributes: PluginContributions {
                 help: None,
                 views: vec![PluginViewContribution {
@@ -3822,6 +3891,7 @@ mod tests {
                 "workspace.registry.path.bind".to_string(),
                 "media.image.generate".to_string(),
             ],
+            environment: Vec::new(),
             contributes: PluginContributions::default(),
         };
 
@@ -3892,6 +3962,7 @@ mod tests {
             permissions: Vec::new(),
             plugin_dependencies: Vec::new(),
             capability_dependencies: Vec::new(),
+            environment: Vec::new(),
             contributes: PluginContributions::default(),
         };
         assert!(validate_manifest_contributions(&root, &manifest).is_ok());
@@ -3941,6 +4012,7 @@ mod tests {
             permissions: Vec::new(),
             plugin_dependencies: Vec::new(),
             capability_dependencies: Vec::new(),
+            environment: Vec::new(),
             contributes: PluginContributions {
                 help: None,
                 views: vec![PluginViewContribution {
@@ -3992,6 +4064,7 @@ mod tests {
             permissions: Vec::new(),
             plugin_dependencies: Vec::new(),
             capability_dependencies: Vec::new(),
+            environment: Vec::new(),
             contributes: PluginContributions {
                 help: None,
                 views: vec![PluginViewContribution {

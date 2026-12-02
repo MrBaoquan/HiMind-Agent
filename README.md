@@ -53,6 +53,8 @@ cargo build --release
 
 运行模式持久化在 Agent 状态目录旁的 `agent-preferences.json`，模式切换必须重启进程，避免同一进程内出现服务边界不一致。Independent 不是离线模式，仍可访问 GitHub、第三方 AI Provider 和原生 DSH 网络服务；组织调度、策略、审计、组织商城和 Dashboard AI 服务属于 Connected 模式的可选控制面能力。
 
+每个 Agent 进程默认最多同时执行 **8** 个插件调用，所有插件共享名额。可以在启动环境中将 `HIMIND_AGENT_MAX_PLUGIN_INVOCATIONS` 设为正整数，重启 Agent 后生效。未设置或值无效时使用默认值 8。
+
 本地服务当前接口：
 
 1. `GET /health`：本地服务、原生文件夹选择、打开文件夹、远控客户端唤起和登录状态能力。

@@ -1748,6 +1748,81 @@ export type AgentStorageCleanupResult = {
     failures: string[];
 };
 
+/** 一个已解析到的外部工具。`source` 是 store / path / external。 */
+export type AgentEnvironmentTool = {
+    id: string;
+    required_by: string[];
+    path: string;
+    version: string;
+    source: string;
+    store_version?: string;
+    variant?: string;
+    artifact_sha256?: string;
+    features: string[];
+    features_verified: boolean;
+    version_unknown: boolean;
+    warnings?: string[];
+};
+
+export type AgentEnvironmentMissing = {
+    id: string;
+    constraint: string;
+    required_by: string[];
+    reason: string;
+};
+
+/** 插件在清单里声明的环境需求（`source` 只有携带来源时才有值）。 */
+export type AgentEnvironmentDeclaration = {
+    id: string;
+    constraint?: string;
+    features?: string[];
+    required?: boolean;
+    fallback?: string;
+    source?: { id?: string; version?: string; url?: string; sha256?: string; size?: number } | null;
+};
+
+export type AgentEnvironmentStatus = {
+    schema_version: number;
+    root: { path: string; source: string; exists: boolean; platform: string; previous?: string | null };
+    tools: AgentEnvironmentTool[];
+    missing: AgentEnvironmentMissing[];
+    plugins: Array<{ id: string; name: string; environment: AgentEnvironmentDeclaration[] }>;
+    warnings: string[];
+};
+
+export type AgentEnvironmentInstallResult = {
+    state: 'planned' | 'installed' | 'satisfied';
+    plan: Record<string, unknown>;
+    installed?: { state: string; directory?: string; version?: string; reused?: boolean };
+    reused?: boolean;
+};
+
+export type AgentEnvironmentVerify = {
+    schema_version: number;
+    state: 'ok' | 'corrupt' | 'empty';
+    entries: Array<{
+        id: string;
+        version: string;
+        variant?: string;
+        directory: string;
+        state: 'ok' | 'corrupt';
+        problems: string[];
+    }>;
+};
+
+export type AgentEnvironmentMigrateResult = {
+    state: 'planned' | 'migrated';
+    ready?: boolean;
+    blocker?: string | null;
+    warnings?: string[];
+    files?: number;
+    bytes?: number;
+    source?: string;
+    target?: string;
+    location?: { version: number; root: string; previous_root?: string | null; updated_at?: string };
+    previous_root_kept?: boolean;
+};
+
 export type PluginRegistry = {
     registry_ready: boolean;
     registry_dir?: string;
@@ -4643,6 +4718,15 @@ export const agentApi = {
     cleanupVersions: () => invoke<AgentStorageCleanupResult>('cleanup_agent_versions'),
     cleanupCache: () => invoke<AgentStorageCleanupResult>('cleanup_agent_cache'),
     pickStorageLocation: () => invoke<{ canceled: true } | { canceled: false; path: string }>('pick_storage_location'),
+    environmentStatus: () => invoke<AgentEnvironmentStatus>('get_environment_status'),
+    installEnvironment: (pluginId: string, environmentId: string, dryRun = false) =>
+      invoke<AgentEnvironmentInstallResult>('install_environment', { pluginId, environmentId, dryRun }),
+    verifyEnvironment: (id: string) => invoke<AgentEnvironmentVerify>('verify_environment', { id }),
+    removeEnvironment: (id: string, version: string, force = false) =>
+      invoke<{ state: string; removed: string }>('remove_environment', { id, version, force }),
+    setEnvironmentRoot: (root: string) => invoke('set_environment_root', { root }),
+    migrateEnvironmentRoot: (root: string, dryRun = false) =>
+      invoke<AgentEnvironmentMigrateResult>('migrate_environment_root', { root, dryRun }),
     planStorageMigration: (target: string) => invoke<{ plan: AgentStorageMigrationPlan }>('plan_storage_migration', { target }),
     queueStorageMigration: (target: string) => invoke<{ queued: boolean; plan: AgentStorageMigrationPlan }>('queue_storage_migration', { target }),
     cancelStorageMigration: () => invoke<boolean>('cancel_storage_migration'),

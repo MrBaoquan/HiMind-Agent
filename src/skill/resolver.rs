@@ -359,16 +359,20 @@ fn resolve_dependency(
 
 fn provider_matches(expected: &str, actual: &str) -> bool {
     let expected = expected.trim();
+    if expected.is_empty() {
+        return true;
+    }
+    // 身份比较走统一原语：`plugin:com.x`、`app:com.x`、`com.x` 是同一个拥有者。
+    if crate::capability::owner::owner_matches(actual, expected) {
+        return true;
+    }
+    // 内置插件的实现随内核发布，能力事实的 source 只有 "builtin"。清单里 pin 了内置插件
+    // ID（例如扩展开发工具）时，必须按同一个身份匹配，否则能力明明已注册，技能预检仍会
+    // 报 "missing required capability"。
     let actual_is_builtin = actual == "builtin" || actual.starts_with("builtin:");
-    expected.is_empty()
-        || expected == actual
-        // 内置插件的实现随内核发布，能力事实的 source 只有 "builtin"。清单里
-        // pin 了内置插件 ID（例如扩展开发工具）时，必须按同一个身份匹配，
-        // 否则能力明明已注册，技能预检仍会报 "missing required capability"。
-        || (actual_is_builtin
-            && (matches!(expected, "agent" | "builtin")
-                || crate::capability::plugin::builtin_plugin_entry(expected).is_some()))
-        || actual == format!("plugin:{expected}")
+    actual_is_builtin
+        && (matches!(expected, "agent" | "builtin")
+            || crate::capability::plugin::builtin_plugin_entry(expected).is_some())
 }
 
 pub(crate) fn compare_versions(left: &str, right: &str) -> Ordering {

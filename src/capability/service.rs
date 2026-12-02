@@ -344,6 +344,14 @@ enum CapabilityHandler {
     MarketInstalled,
     MarketInstallPlan,
     MarketInstall,
+    EnvironmentStatus,
+    EnvironmentInstall,
+    EnvironmentVerify,
+    EnvironmentRemove,
+    EnvironmentSetLocation,
+    EnvironmentMigrateLocation,
+    /// 工作区级批量构建：界面「全量构建」与 MCP 共用同一条路径。
+    ExtensionWorkspaceBuild,
     /// 工作区项目树能力，全部由 `crate::workspace_registry` 实现。
     WorkspaceSession(&'static str),
     WorkspaceRegistryResolve,
@@ -2072,6 +2080,116 @@ impl CapabilityGateway {
                     "additionalProperties": false
                 }),
                 CapabilityHandler::MarketInstall,
+            ),
+            registration(
+                "environment.status",
+                "插件运行环境状态",
+                "只读盘点插件依赖的外部工具（ffmpeg、node、yt-dlp 等）：环境根位置、已解析到的路径与版本、来源（托管或系统安装）、被哪些插件声明。不安装、不修改 PATH。",
+                "read_only",
+                json!({
+                    "type": "object",
+                    "properties": {
+                        "plugin_id": { "type": "string", "maxLength": 200 }
+                    },
+                    "additionalProperties": false
+                }),
+                CapabilityHandler::EnvironmentStatus,
+            ),
+            registration(
+                "environment.install",
+                "安装插件运行环境",
+                "按插件清单里声明的来源安装一个外部工具（下载 → 校验 sha256 → 原子落库）。落库前会重新校验计划；dry_run 只返回将要发生的事，不写盘。这是写入本机的操作，须由用户确认后执行，模型不得替用户批准。",
+                "local_write",
+                json!({
+                    "type": "object",
+                    "properties": {
+                        "plugin_id": { "type": "string", "minLength": 1, "maxLength": 200 },
+                        "environment_id": { "type": "string", "minLength": 1, "maxLength": 100 },
+                        "path": { "type": "string", "maxLength": 1000, "description": "离线包路径：仍按清单声明的 size/sha256 校验" },
+                        "dry_run": { "type": "boolean" }
+                    },
+                    "required": ["plugin_id", "environment_id"],
+                    "additionalProperties": false
+                }),
+                CapabilityHandler::EnvironmentInstall,
+            ),
+            registration(
+                "environment.verify",
+                "校验已安装环境",
+                "按 install.json 复核托管环境的文件摘要与可执行性，报告被替换或损坏的条目。只读。",
+                "read_only",
+                json!({
+                    "type": "object",
+                    "properties": {
+                        "id": { "type": "string", "maxLength": 100 }
+                    },
+                    "additionalProperties": false
+                }),
+                CapabilityHandler::EnvironmentVerify,
+            ),
+            registration(
+                "environment.remove",
+                "移除已安装环境",
+                "移除某个已装版本的环境目录；仍被插件声明时拒绝，需显式 force。只删该版本，不动其它版本。",
+                "local_write",
+                json!({
+                    "type": "object",
+                    "properties": {
+                        "id": { "type": "string", "minLength": 1, "maxLength": 100 },
+                        "version": { "type": "string", "minLength": 1, "maxLength": 64 },
+                        "force": { "type": "boolean" }
+                    },
+                    "required": ["id", "version"],
+                    "additionalProperties": false
+                }),
+                CapabilityHandler::EnvironmentRemove,
+            ),
+            registration(
+                "environment.set_location",
+                "设置插件环境根位置",
+                "原子写入环境根指针。目标目录必须是本机绝对路径，迁移已有内容请使用 environment.migrate_location。",
+                "local_write",
+                json!({
+                    "type": "object",
+                    "properties": { "root": { "type": "string", "minLength": 1, "maxLength": 4000 } },
+                    "required": ["root"],
+                    "additionalProperties": false
+                }),
+                CapabilityHandler::EnvironmentSetLocation,
+            ),
+            registration(
+                "environment.migrate_location",
+                "迁移插件环境根",
+                "复制并校验现有托管环境后切换环境根指针，迁移过程不会删除旧根。",
+                "local_write",
+                json!({
+                    "type": "object",
+                    "properties": {
+                        "root": { "type": "string", "minLength": 1, "maxLength": 4000 },
+                        "dry_run": { "type": "boolean" }
+                    },
+                    "required": ["root"],
+                    "additionalProperties": false
+                }),
+                CapabilityHandler::EnvironmentMigrateLocation,
+            ),
+            registration(
+                "extension.workspace.build",
+                "构建扩展工作区",
+                "按工作区枚举扩展项目、计算依赖计划并按顺序构建，返回成功/失败/依赖阻断的逐项账。scope=full 构建全部，incremental 只补未构建项。",
+                "local_action",
+                json!({
+                    "type": "object",
+                    "properties": {
+                        "workspace_root": { "type": "string", "minLength": 1, "maxLength": 1000 },
+                        "scope": { "enum": ["full", "incremental"] },
+                        "update_workspace_versions": { "type": "boolean", "description": "等于界面上的「更新工作区版本」：显式允许把被锁在旧版本的 Skill 升到当前 Store 版本" },
+                        "project_ids": { "type": "array", "maxItems": 200, "items": { "type": "string", "maxLength": 200 } }
+                    },
+                    "required": ["workspace_root"],
+                    "additionalProperties": false
+                }),
+                CapabilityHandler::ExtensionWorkspaceBuild,
             ),
             registration(
                 "system.health",
@@ -5791,6 +5909,22 @@ impl CapabilityGateway {
                     &input,
                     context.source,
                 )?)
+            }
+            CapabilityHandler::EnvironmentStatus => crate::environment::status(&input),
+            CapabilityHandler::EnvironmentInstall => crate::environment::install(&input),
+            CapabilityHandler::EnvironmentVerify => crate::environment::verify(&input),
+            CapabilityHandler::EnvironmentRemove => crate::environment::remove(&input),
+            CapabilityHandler::EnvironmentSetLocation => crate::environment::set_location(&input),
+            CapabilityHandler::EnvironmentMigrateLocation => {
+                crate::environment::migrate_location(&input)
+            }
+            CapabilityHandler::ExtensionWorkspaceBuild => {
+                let facts = crate::skill::capability_facts_from_gateway(
+                    &self.options,
+                    Arc::clone(&self.worker_status),
+                    context,
+                )?;
+                crate::extension_build_workspace::build_workspace(&input, &facts)
             }
             CapabilityHandler::WorkspaceSession(operation) => {
                 if operation == "managed_send"
@@ -9989,7 +10123,14 @@ fn availability_for_handler(handler: &CapabilityHandler) -> CapabilityAvailabili
         CapabilityHandler::MarketSearch
         | CapabilityHandler::MarketInstalled
         | CapabilityHandler::MarketInstallPlan
-        | CapabilityHandler::MarketInstall => CapabilityAvailability::Local,
+        | CapabilityHandler::MarketInstall
+        | CapabilityHandler::EnvironmentStatus
+        | CapabilityHandler::EnvironmentInstall
+        | CapabilityHandler::EnvironmentVerify
+        | CapabilityHandler::EnvironmentRemove
+        | CapabilityHandler::EnvironmentSetLocation
+        | CapabilityHandler::EnvironmentMigrateLocation
+        | CapabilityHandler::ExtensionWorkspaceBuild => CapabilityAvailability::Local,
         CapabilityHandler::WorkflowSubmissionSubmit
         | CapabilityHandler::WorkflowSubmissionStatus
         | CapabilityHandler::PluginSubmissionSubmit

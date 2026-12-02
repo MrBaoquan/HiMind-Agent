@@ -1765,6 +1765,90 @@ pub(crate) async fn get_agent_storage_report(
 }
 
 #[tauri::command]
+pub(crate) async fn get_environment_status() -> Result<serde_json::Value, String> {
+    tauri::async_runtime::spawn_blocking(|| {
+        crate::environment::status(&json!({})).map_err(|error| error.to_string())
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
+#[tauri::command]
+pub(crate) async fn install_environment(
+    plugin_id: String,
+    environment_id: String,
+    path: Option<String>,
+    dry_run: Option<bool>,
+) -> Result<serde_json::Value, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut input = json!({
+            "plugin_id": plugin_id,
+            "environment_id": environment_id,
+            "dry_run": dry_run.unwrap_or(false),
+        });
+        if let Some(path) = path.filter(|value| !value.trim().is_empty()) {
+            input["path"] = json!(path);
+        }
+        crate::environment::install(&input).map_err(|error| error.to_string())
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
+#[tauri::command]
+pub(crate) async fn verify_environment(id: String) -> Result<serde_json::Value, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        crate::environment::verify(&json!({ "id": id })).map_err(|error| error.to_string())
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
+#[tauri::command]
+pub(crate) async fn remove_environment(
+    id: String,
+    version: String,
+    force: Option<bool>,
+) -> Result<serde_json::Value, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        crate::environment::remove(&json!({
+            "id": id,
+            "version": version,
+            "force": force.unwrap_or(false),
+        }))
+        .map_err(|error| error.to_string())
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
+#[tauri::command]
+pub(crate) async fn set_environment_root(root: String) -> Result<serde_json::Value, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        crate::environment::set_location(&json!({ "root": root }))
+            .map_err(|error| error.to_string())
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
+#[tauri::command]
+pub(crate) async fn migrate_environment_root(
+    root: String,
+    dry_run: Option<bool>,
+) -> Result<serde_json::Value, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        crate::environment::migrate_location(&json!({
+            "root": root,
+            "dry_run": dry_run.unwrap_or(false),
+        }))
+        .map_err(|error| error.to_string())
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
+#[tauri::command]
 pub(crate) async fn cleanup_agent_drafts(
     state: State<'_, AgentState>,
     keep: Option<u32>,

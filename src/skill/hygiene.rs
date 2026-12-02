@@ -261,6 +261,7 @@ mod tests {
 
     fn receipt(skill_id: &str) -> String {
         serde_json::to_string_pretty(&SkillReceipt {
+            schema_version: 1,
             skill_id: skill_id.to_string(),
             version: "1.0.0".to_string(),
             client: "codex".to_string(),
@@ -272,6 +273,8 @@ mod tests {
             target_kind: crate::skill::target::TARGET_KIND_GLOBAL.to_string(),
             workspace_root: None,
             workspace_id: None,
+            project_id: None,
+            adopted_from: None,
             files: vec!["SKILL.md".to_string()],
             checksums: BTreeMap::new(),
         })

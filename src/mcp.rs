@@ -43,6 +43,7 @@ const BOOTSTRAP_TOOL_IDS: &[&str] = &[
     "market.installed",
     "market.install.plan",
     "market.install",
+    "environment.status",
     "system.health",
 ];
 

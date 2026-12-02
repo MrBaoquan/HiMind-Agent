@@ -13,6 +13,7 @@ import { WorkbenchConnectionsPanel, type WorkbenchConnectionDraft } from '../com
 import { CredentialCenterPanel } from '../components/CredentialCenterPanel';
 import { LogsPage } from './LogsPage';
 import { StoragePage } from './StoragePage';
+import { EnvironmentPage } from './EnvironmentPage';
 import { localRuntimeMeta } from './runtimeProviderView';
 import { settingsSectionMeta, settingsSectionTabFor, settingsSectionTabs, type SettingsSection, type SettingsTab } from '../settingsModel';
 
@@ -977,6 +978,7 @@ export function SettingsPage({
           {section === 'diagnostics' && activeTab === 'logs' ? <LogsPage embedded logs={logs} onExport={onExportDiagnostics} /> : null}
 
           {section === 'diagnostics' && activeTab === 'storage' ? <StoragePage /> : null}
+          {section === 'diagnostics' && activeTab === 'environment' ? <EnvironmentPage /> : null}
 
           {section === 'diagnostics' && activeTab === 'backup' ? <>
             <section className="card settings-section">
