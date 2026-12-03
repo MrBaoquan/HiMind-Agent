@@ -51,6 +51,19 @@
 .managed-tool-activity[data-outcome="failed"] .managed-tool-status { background: var(--danger-soft); }
 .managed-tool-activity:is([data-outcome="unknown"], [data-outcome="started"]) .managed-tool-status { background: var(--warning-soft); color: var(--warning-strong); }
 .managed-tool-result { min-width: 0; margin-block-end: var(--space-2); border: 1px solid var(--border); border-radius: var(--radius-lg); }
+.managed-tool-with-sidebar { position: relative; }
+.managed-tool-with-sidebar .managed-tool-result > summary { padding-inline-end: 44px; }
+.managed-tool-with-sidebar .managed-tool-sidebar {
+  position: absolute;
+  inset-block-start: var(--space-1);
+  inset-inline-end: var(--space-1);
+  min-width: 32px;
+  min-height: 32px;
+  border-color: transparent;
+  background: transparent;
+  color: var(--text-muted);
+}
+.managed-tool-with-sidebar .managed-tool-sidebar:hover { background: var(--neutral-soft); color: var(--text); }
 .managed-tool-result > summary {
   min-height: var(--control-h-lg);
   margin: 0;
@@ -89,6 +102,15 @@
 
 .user .managed-message-author { position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
 .user .managed-message-text { margin: 0; }
+.managed-prompt-time { align-self: center; color: var(--text-muted); font-size: 11px; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.workspace-conversation-messages article.user { position: relative; display: flex; align-items: center; gap: 10px; }
+.managed-user-bubble { min-width: 0; }
+.workspace-conversation-messages article.assistant:not(.managed-conversation-preview) { position: relative; }
+.managed-turn-process { margin-block: 8px; color: var(--text-muted); font-size: 12px; }
+.managed-turn-process > summary { display: flex; min-height: 30px; align-items: center; gap: 5px; padding-inline: 4px; list-style: none; cursor: pointer; }
+.managed-turn-process > summary::-webkit-details-marker { display: none; }
+.managed-turn-process[open] > summary > svg { rotate: 90deg; }
+.managed-turn-process > .managed-tool-activity { margin-inline-start: 12px; border-inline-start: 1px solid var(--border); }
 .managed-markdown > * { margin-top: var(--space-3); }
 .managed-markdown :is(h1,h2,h3,h4) { margin-block-start: var(--space-4); }
 .managed-markdown > :first-child { margin-block-start: var(--space-1); }
@@ -99,8 +121,14 @@
 .managed-message-actions .btn:hover { background: var(--surface-muted); color: var(--text); }
 .managed-message-actions .btn:focus-visible { outline: 2px solid var(--primary); outline-offset: 2px; }
 @media (hover: hover) and (pointer: fine) {
-  .workspace-conversation-messages .managed-message-actions:not(:has([role="status"]:not(:empty))) { opacity: .82; transition: opacity 120ms ease-out; }
+  .workspace-conversation-messages article > .managed-message-actions { position: absolute; inset-block-start: 100%; inset-inline-end: 0; z-index: 1; padding: 0; border-radius: var(--radius); pointer-events: none; }
+  .workspace-conversation-messages article:is(:hover, :focus-within) > .managed-message-actions { pointer-events: auto; }
+  .workspace-conversation-messages article:is(:hover, :focus-within) > .managed-message-actions { background: var(--surface); box-shadow: var(--shadow-1); }
+  .workspace-conversation-messages .managed-message-actions:not(:has([role="status"]:not(:empty))) { opacity: 0; transition: opacity 120ms ease-out; }
   .workspace-conversation-messages article:is(:hover, :focus-within) .managed-message-actions { opacity: 1; }
+}
+@container conversation-content (max-width: 380px) {
+  .managed-prompt-time { display: none; }
 }
 @media (pointer: coarse) {
   .managed-message-actions .btn { width: 44px; min-height: 44px; }

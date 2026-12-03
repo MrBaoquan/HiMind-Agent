@@ -1,0 +1,34 @@
+import assert from 'node:assert/strict';
+import { mergeConversationWork, projectConversationActions, conversationWorkStatus, type ConversationWorkState, type ConversationWorkSnapshot } from '../src/work/conversationActions.ts';
+import { buildActionCatalog } from '../src/work/actionCatalog.ts';
+import { projectWork } from '../src/work/model.ts';
+const row: ConversationWorkState = { session: { session_id:'managed:session',runtime_provider:'personal.codex',provider_session_id:'native',project_id:'p',workspace_ref:'C:/project' },
+  title:'待回答的对话',updated_at:'123',turn_state:{as_of_sequence:42,active_turn:'turn',outcome:''},queued_count:0,queue_revision:'123:4',owner_available:true,input_state:'available',
+  requests:[{id:'question-1',turn_id:'turn',kind:'question'},{id:'approval-1',turn_id:'turn',kind:'approval'}] };
+const snapshot=(states:ConversationWorkState[],values:Partial<ConversationWorkSnapshot>={}):ConversationWorkSnapshot=>({schema_version:'work.actions.v1',states,total:states.length,complete:true,unknown_inputs:0,...values});
+const actions=projectConversationActions(snapshot([row]));
+assert.equal(actions.length,2);
+assert.equal(actions[0].source.id,'question-1');assert.equal(actions[0].source.version,'turn:42');assert.equal(actions[0].source.ownerId,'managed:session');
+assert.equal(typeof actions[0].target==='object'&&actions[0].target.sessionId,'managed:session');
+assert.deepEqual(actions[1].supportedActions,['open']);
+assert.equal(conversationWorkStatus(row).lifecycle,'waiting');
+assert.equal(projectWork({conversations:null,conversationStates:snapshot([row]),missions:[],activities:[]})[0].needsUser,true,'an active conversation outside the metadata page is discoverable');
+assert.equal(buildActionCatalog({approvals:[],workflowRuns:[],missionTodos:[],conversationActions:[...actions,...actions]}).total,2);
+const missing=snapshot([{...row,requests:null,input_state:'unknown',owner_available:false}],{complete:false,unknown_inputs:1});
+const retained=mergeConversationWork(snapshot([row]),missing);
+assert.equal(projectConversationActions(retained).length,2);assert.match(projectConversationActions(retained)[0].reason,/上次记录/);
+assert.equal(conversationWorkStatus(retained.states[0]).lifecycle,'unknown');
+const terminal={...row,turn_state:{as_of_sequence:43,active_turn:'',outcome:'turn.completed'},input_state:'not_active' as const,requests:[]};
+assert.equal(projectConversationActions(mergeConversationWork(retained,snapshot([terminal]))).length,0);
+assert.equal(conversationWorkStatus(terminal).statusLabel,'已完成');
+assert.equal(projectConversationActions(mergeConversationWork(snapshot([row]),snapshot([]))).length,0,'a complete candidate scan removes resolved or hidden sources');
+assert.equal(projectConversationActions(mergeConversationWork(snapshot([row]),snapshot([],{complete:false,total:300}))).length,2,'a truncated candidate scan retains known actions');
+const changedTurn={...row,turn_state:{as_of_sequence:45,active_turn:'another',outcome:''},requests:null,input_state:'unknown' as const};
+assert.equal(projectConversationActions(mergeConversationWork(snapshot([row]),snapshot([changedTurn],{complete:false}))).length,0,'a new turn never inherits an old request');
+const paused={...terminal,paused_reason:'interrupted',queued_count:2};
+assert.equal(projectConversationActions(snapshot([paused])).length,1);assert.equal(conversationWorkStatus(paused).lifecycle,'waiting');
+assert.equal(projectConversationActions(snapshot([{...paused,queued_count:0}])).length,0);
+assert.equal(projectConversationActions(snapshot([{...paused,queued_count:0,paused_reason:'delivery_unknown'}])).length,1);
+assert.equal(conversationWorkStatus({...row,requests:[]}).lifecycle,'running');
+assert.equal(conversationWorkStatus({...row,requests:null,input_state:'not_exposed',owner_available:false}).lifecycle,'unknown');
+console.log('Conversation actions: source identity/version, old active discovery, deduplication, stale retention, terminal/turn isolation, truncated coverage and paused queue gates passed.');

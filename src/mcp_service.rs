@@ -66,6 +66,7 @@ pub(crate) fn run(options: Options) -> Result<(), Box<dyn Error>> {
     let runtime_dir = scope.runtime_dir(&crate::store::paths::agent_home());
     let gateway =
         CapabilityGateway::new(options, Arc::new(Mutex::new(LocalWorkerStatus::default())));
+    let _conversation_worker = crate::app::conversation_worker::start(gateway.clone(), false)?;
     serve_with_gateway(gateway, &scope, &runtime_dir, VERSION, None)
 }
 

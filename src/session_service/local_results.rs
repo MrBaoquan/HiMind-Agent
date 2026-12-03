@@ -3,7 +3,7 @@ use std::error::Error;
 use std::fs::{self, Metadata};
 use std::path::{Component, Path, PathBuf};
 
-fn local_path(value: &str) -> Result<PathBuf, Box<dyn Error>> {
+pub(super) fn local_path(value: &str) -> Result<PathBuf, Box<dyn Error>> {
     if value.is_empty()
         || value.len() > 4096
         || value.trim() != value
@@ -64,7 +64,7 @@ fn local_path(value: &str) -> Result<PathBuf, Box<dyn Error>> {
     Ok(path)
 }
 
-fn is_reparse(metadata: &Metadata) -> bool {
+pub(super) fn is_reparse(metadata: &Metadata) -> bool {
     if metadata.file_type().is_symlink() {
         return true;
     }
@@ -77,7 +77,7 @@ fn is_reparse(metadata: &Metadata) -> bool {
     false
 }
 
-fn ordinary_chain(path: &Path) -> Result<Metadata, Box<dyn Error>> {
+pub(super) fn ordinary_chain(path: &Path) -> Result<Metadata, Box<dyn Error>> {
     let mut current = PathBuf::new();
     let mut last = None;
     for component in path.components() {
@@ -111,6 +111,145 @@ fn within(path: &Path, root: &Path) -> bool {
         #[cfg(not(windows))]
         return actual == expected;
     })
+}
+
+/// Names only. The selected path does not authorize reading or sending bytes.
+pub(crate) fn search_workspace_files(
+    workspace_root: &str,
+    query: &str,
+) -> Result<Vec<String>, Box<dyn Error>> {
+    if query.len() > 240 || query.chars().any(char::is_control) {
+        return Err("SESSION_FILE_QUERY_INVALID".into());
+    }
+    let root = local_path(workspace_root)?;
+    if !root.is_absolute() || !ordinary_chain(&root)?.is_dir() {
+        return Err("SESSION_RESULT_WORKSPACE_UNAVAILABLE".into());
+    }
+    let query = query.replace('\\', "/").to_lowercase();
+    let mut matches = Vec::new();
+    for entry in walkdir::WalkDir::new(&root)
+        .min_depth(1)
+        .max_depth(10)
+        .follow_links(false)
+        .into_iter()
+        .filter_entry(|entry| {
+            let name = entry.file_name().to_string_lossy();
+            !name.starts_with('.')
+                && !matches!(name.as_ref(), "node_modules" | "target" | "dist")
+                && entry
+                    .metadata()
+                    .is_ok_and(|metadata| !is_reparse(&metadata))
+        })
+        .take(10_000)
+        .flatten()
+    {
+        if !entry.file_type().is_file() {
+            continue;
+        }
+        let Some(path) = entry.path().strip_prefix(&root).ok().and_then(Path::to_str) else {
+            continue;
+        };
+        let path = path.replace('\\', "/");
+        if local_path(&path).is_err() || path.contains(['\n', '\r', '\u{fffd}']) {
+            continue;
+        }
+        let lower = path.to_lowercase();
+        if lower.contains(&query) {
+            let file_name = lower.rsplit('/').next().unwrap_or(&lower);
+            matches.push((!file_name.starts_with(&query), path));
+        }
+    }
+    matches.sort_unstable();
+    Ok(matches.into_iter().take(24).map(|(_, path)| path).collect())
+}
+
+#[derive(Clone, Debug, serde::Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct WorkspaceFileReference {
+    pub path: String,
+    pub identity: String,
+}
+
+/// A label and filesystem identity only. The adapter's existing permission
+/// mode still determines whether the executor can read or edit the path.
+pub(crate) fn reference_workspace_file(
+    workspace: &str,
+    relative: &str,
+) -> Result<WorkspaceFileReference, Box<dyn Error>> {
+    let path = local_path(relative)?;
+    if relative.len() > 1024
+        || path.components().any(|part| !matches!(
+            part, Component::Normal(name) if name.to_str().is_some_and(|name| !name.starts_with('.'))
+        ))
+    {
+        return Err("SESSION_FILE_REFERENCE_INVALID".into());
+    }
+    let workspace = local_path(workspace)?;
+    let target = workspace.join(path);
+    if !workspace.is_absolute() || !ordinary_chain(&target)?.is_file() {
+        return Err("SESSION_FILE_REFERENCE_INVALID".into());
+    }
+    #[cfg(windows)]
+    let (path, identity) = super::runtime::workspace_file_identity(&workspace, &target)?;
+    #[cfg(unix)]
+    let (path, identity) = {
+        use sha2::{Digest, Sha256};
+        use std::os::unix::fs::MetadataExt;
+        let root = workspace.canonicalize()?;
+        let resolved = target.canonicalize()?;
+        let metadata = ordinary_chain(&target)?;
+        let path = resolved
+            .strip_prefix(&root)?
+            .to_str()
+            .ok_or("SESSION_FILE_REFERENCE_INVALID")?;
+        let identity = format!(
+            "{:x}",
+            Sha256::digest(format!("{}:{}", metadata.dev(), metadata.ino()))
+        );
+        (path.to_owned(), identity)
+    };
+    #[cfg(not(any(unix, windows)))]
+    return Err("SESSION_FILE_REFERENCE_INVALID".into());
+    #[cfg(any(unix, windows))]
+    Ok(WorkspaceFileReference { path, identity })
+}
+
+pub(crate) fn verify_file_references(
+    workspace: &str,
+    references: &[WorkspaceFileReference],
+) -> Result<(), &'static str> {
+    if references.len() > 8 {
+        return Err("SESSION_FILE_REFERENCE_INVALID");
+    }
+    let mut paths = std::collections::HashSet::new();
+    for reference in references {
+        let current = reference_workspace_file(workspace, &reference.path)
+            .map_err(|_| "SESSION_FILE_REFERENCE_STALE")?;
+        if current.identity != reference.identity || current.path != reference.path {
+            return Err("SESSION_FILE_REFERENCE_STALE");
+        }
+        if !paths.insert(&reference.path) {
+            return Err("SESSION_FILE_REFERENCE_INVALID");
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn file_reference_message(
+    content: &str,
+    paths: &[WorkspaceFileReference],
+) -> Result<String, &'static str> {
+    let labels = paths
+        .iter()
+        .map(|reference| &reference.path)
+        .collect::<Vec<_>>();
+    let labels = serde_json::to_string(&labels).map_err(|_| "SESSION_FILE_REFERENCE_INVALID")?;
+    let labels = labels.replace('$', "\\u0024");
+    let message = format!("{content}\n\nReferenced workspace paths: {labels}");
+    if message.encode_utf16().count() > 32_000 {
+        return Err("SESSION_MESSAGE_INVALID");
+    }
+    Ok(message)
 }
 
 /// The caller supplies the persisted session workspace, never a caller-chosen root.
@@ -187,6 +326,17 @@ mod tests {
                 let _ = fs::remove_dir_all(&self.0);
             }
         }
+    }
+
+    #[test]
+    fn file_search_returns_only_matching_workspace_relative_names() {
+        let fixture = Fixture::new();
+        let root = fixture.workspace();
+        fs::write(Path::new(&root).join(".result.md"), "hidden").unwrap();
+        fs::write(fixture.0.join("工作区-other/result.md"), "outside").unwrap();
+        let paths = search_workspace_files(&root, "RESULT").unwrap();
+        assert_eq!(paths, ["src/result file.md"]);
+        assert!(search_workspace_files(&root, "bad\nquery").is_err());
     }
 
     #[test]

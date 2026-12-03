@@ -692,7 +692,7 @@ mod tests {
                     "negative" => json!({"negative":true}),
                     "no-turn" => json!({"no_turn":true}),
                     "no-thread" => json!({"no_thread":true}),
-                    "timeout" | "cancel" => json!({"no_reader":true,"output_before_input":true}),
+                    "timeout" | "cancel" => json!({"no_reader":true}),
                     _ => json!({"output_before_input":true}),
                 };
                 env.case(&case);
@@ -736,10 +736,8 @@ mod tests {
                 } else {
                     (None, None)
                 };
-                // Only the timeout case should compete with the one-second
-                // execution deadline. The positive case moves megabytes through
-                // Windows process and file I/O, and cancellation has its own
-                // readiness signal from the two process probes.
+                // Measure the deadline against an idle process tree. The positive
+                // case separately verifies pipe pressure before reading the prompt.
                 let timeout_seconds = if mode == "timeout" { 1 } else { 15 };
                 let started = std::time::Instant::now();
                 let result = super::execute_invocation(

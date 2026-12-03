@@ -5,6 +5,8 @@ use serde_json::Value;
 use std::{
     error::Error,
     process::{Command, Stdio},
+    sync::atomic::{AtomicU64, Ordering},
+    time::{Duration, Instant},
 };
 const RUNTIME_OUTPUT_LIMIT: usize = 64 * 1024;
 #[cfg(all(test, windows))]
@@ -69,6 +71,8 @@ pub(crate) fn execute(
     let completion = std::sync::Arc::new(std::sync::Mutex::new(CodexCompletion::default()));
     let observed = completion.clone();
     let observed_journal = journal.clone();
+    let output_progress = std::sync::Arc::new(AtomicU64::new(0));
+    let observed_progress = output_progress.clone();
     let stdout = child.stdout.take().map(|pipe| {
         process::capture_runtime_output_typed(pipe, true, move |reader| {
             // Parse and validate outside the completion mutex. Large tool records
@@ -86,7 +90,11 @@ pub(crate) fn execute(
             observed
                 .lock()
                 .map(|mut state| state.observe_event(event))
-                .map_err(|_| process::CaptureIssue::new(process::CaptureFailureKind::ObserverLock))
+                .map_err(|_| {
+                    process::CaptureIssue::new(process::CaptureFailureKind::ObserverLock)
+                })?;
+            observed_progress.fetch_add(1, Ordering::Relaxed);
+            Ok(())
         })
     });
     let stderr = child
@@ -140,12 +148,8 @@ pub(crate) fn execute(
                 }
             });
         }
-        // The root has exited (or was terminated). Close the owned Job before
-        // draining: inherited pipe writers must not consume the entire drain
-        // deadline and keep descendants running after their root is gone.
-        // Let reader threads consume root-exit EOF before classifying output.
-        // Activity alone does not prove a member still owns a pipe writer.
-        // This short grace fits inside the existing two-second drain bound.
+        // Give the readers a short grace before querying whether the owned
+        // Job still has a descendant that may hold an inherited pipe.
         let drain_started = std::time::Instant::now();
         while status.is_ok()
             && (stdout.as_ref().is_some_and(|p| !p.finished())
@@ -169,13 +173,33 @@ pub(crate) fn execute(
             Ok(false)
         };
         drop(tree);
+        // A cleanly exited tree can leave complete records buffered in the
+        // pipe. While durable progress continues, use the remaining execution
+        // budget to read them. Retain the short deadline when a writer may
+        // still be alive or the reader stops making progress.
+        let drain_limit = if status.as_ref().is_ok_and(|status| status.success())
+            && matches!(&surviving_members, Ok(false))
+        {
+            Duration::from_secs(timeout)
+                .saturating_sub(started.elapsed())
+                .max(Duration::from_secs(2))
+        } else {
+            Duration::from_secs(2)
+        };
+        let mut last_progress = (output_progress.load(Ordering::Relaxed), drain_started);
         while stdout.as_ref().is_some_and(|p| !p.finished())
             || stderr.as_ref().is_some_and(|p| !p.finished())
         {
             if is_canceled()? {
                 return Err("Codex workflow runtime execution was canceled".into());
             }
-            if drain_started.elapsed() >= std::time::Duration::from_secs(2) {
+            let count = output_progress.load(Ordering::Relaxed);
+            if count != last_progress.0 {
+                last_progress = (count, Instant::now());
+            }
+            if drain_started.elapsed() >= drain_limit
+                || last_progress.1.elapsed() >= Duration::from_secs(2)
+            {
                 break;
             }
             std::thread::sleep(std::time::Duration::from_millis(10));

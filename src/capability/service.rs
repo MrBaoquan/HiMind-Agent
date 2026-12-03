@@ -4311,7 +4311,11 @@ impl CapabilityGateway {
             registration_versioned("workspace.session.managed.model.set", "1.0.0", "设置会话模型", "仅在空闲 DeepSeek Harness 会话中选择当前官方模型列表中的明确选项；不修改客户端默认、凭据或工作区权限。", "local_write", crate::session_service::capability_schema("managed_model_update"), CapabilityHandler::WorkspaceSession("managed_model_update")),
             registration_versioned("workspace.session.managed.list", "1.0.0", "列出受管会话", "按项目、子项目或目录分页列出本机受管会话与安全消息标题。", "read_only", crate::session_service::capability_schema("managed_list"), CapabilityHandler::WorkspaceSession("managed_list")),
             registration_versioned("workspace.session.managed.update", "1.0.0", "整理受管会话", "重命名、置顶、归档或恢复本机会话；保留原生绑定和消息历史。", "local_write", crate::session_service::capability_schema("managed_update"), CapabilityHandler::WorkspaceSession("managed_update")),
-            registration_versioned("workspace.session.managed.send", "1.0.0", "向受管会话发送消息", "按持久工作区与原生会话绑定投递消息；支持请求回执去重。", "network_write", crate::session_service::capability_schema("managed_send"), CapabilityHandler::WorkspaceSession("managed_send")),
+            registration_versioned("workspace.session.managed.send", "2.0.0", "向受管会话发送消息", "持久接收输入并按 FIFO 派发；执行器回执和真实轮次通过原请求查询。", "network_write", crate::session_service::capability_schema("managed_send"), CapabilityHandler::WorkspaceSession("managed_send")),
+            registration_versioned("workspace.session.managed.inbox.list", "1.0.0", "读取会话队列", "读取未完成队列、当前派发与暂停原因。", "read_only", crate::session_service::capability_schema("managed_inbox_list"), CapabilityHandler::WorkspaceSession("managed_inbox_list")),
+            registration_versioned("workspace.session.managed.inbox.update", "1.0.0", "修改待处理消息", "仅修改尚未派发且版本匹配的普通文本；不更换冻结插件上下文。", "local_write", crate::session_service::capability_schema("managed_inbox_update"), CapabilityHandler::WorkspaceSession("managed_inbox_update")),
+            registration_versioned("workspace.session.managed.inbox.cancel", "1.0.0", "取消待处理消息", "仅取消尚未派发且版本匹配的消息，不停止当前轮次。", "local_write", crate::session_service::capability_schema("managed_inbox_cancel"), CapabilityHandler::WorkspaceSession("managed_inbox_cancel")),
+            registration_versioned("workspace.session.managed.inbox.resume", "1.0.0", "继续会话队列", "明确继续已暂停队列；未知送达必须先核对原请求。", "network_write", crate::session_service::capability_schema("managed_inbox_resume"), CapabilityHandler::WorkspaceSession("managed_inbox_resume")),
             registration_versioned("workspace.session.managed.steer", "1.0.0", "追加到当前轮次", "仅向明确匹配的当前 Codex 轮次追加文字；不新建轮次，不重放不确定的请求。", "network_write", crate::session_service::capability_schema("managed_steer"), CapabilityHandler::WorkspaceSession("managed_steer")),
             registration_versioned("workspace.session.managed.snapshot", "1.0.0", "读取受管会话快照", "按持久绑定读取执行器的有限可见消息快照。", "read_only", crate::session_service::capability_schema("managed_snapshot"), CapabilityHandler::WorkspaceSession("managed_snapshot")),
             registration_versioned("workspace.session.managed.interrupt", "1.0.0", "停止受管会话", "向该受管会话发送停止请求；回执不代表运行已经结束。", "network_write", crate::session_service::capability_schema("managed_interrupt"), CapabilityHandler::WorkspaceSession("managed_interrupt")),
@@ -5927,6 +5931,25 @@ impl CapabilityGateway {
                 crate::extension_build_workspace::build_workspace(&input, &facts)
             }
             CapabilityHandler::WorkspaceSession(operation) => {
+                if operation == "managed_send"
+                    && input.get("skill_references").is_some()
+                    && (context.source != crate::capability::types::InvocationSource::Tauri
+                        || context.plugin_conversation)
+                {
+                    return Err("SESSION_SKILL_REFERENCE_DESKTOP_REQUIRED".into());
+                }
+                if operation == "managed_send"
+                    && input.get("file_references").is_some()
+                    && context.source != crate::capability::types::InvocationSource::Tauri
+                {
+                    return Err("SESSION_FILE_REFERENCE_DESKTOP_REQUIRED".into());
+                }
+                if operation == "managed_send"
+                    && input.get("context").is_some()
+                    && !context.plugin_conversation
+                {
+                    return Err("SESSION_INBOX_CONTEXT_HOST_REQUIRED".into());
+                }
                 if operation == "managed_send"
                     && input.get("file_grant_id").is_some()
                     && context.source != crate::capability::types::InvocationSource::Tauri
@@ -11704,6 +11727,20 @@ mod tests {
             Arc::new(Mutex::new(LocalWorkerStatus::default())),
         );
         let registry = gateway.build_registry_scoped(false).unwrap();
+        let desktop = InvocationContext::tauri();
+        let claimed = json!({
+            "session_id":"managed:00000000-0000-4000-8000-000000000000",
+            "content":"fixture",
+            "context":{"plugin_id":"untrusted"},
+        });
+        assert_eq!(
+            gateway
+                .invoke(&desktop, "workspace.session.managed.send", claimed)
+                .unwrap_err()
+                .to_string(),
+            "SESSION_INBOX_CONTEXT_HOST_REQUIRED"
+        );
+        assert!(!registry.contains_key("workspace.session.managed.inbox.enqueue"));
         for operation in [
             "sources",
             "list",

@@ -15,7 +15,8 @@ import { LogsPage } from './LogsPage';
 import { StoragePage } from './StoragePage';
 import { EnvironmentPage } from './EnvironmentPage';
 import { localRuntimeMeta } from './runtimeProviderView';
-import { settingsSectionMeta, settingsSectionTabFor, settingsSectionTabs, type SettingsSection, type SettingsTab } from '../settingsModel';
+import { settingsRoute, settingsSectionMeta, settingsSectionTabFor, settingsSectionTabs, type SettingsSection, type SettingsTab } from '../settingsModel';
+import { AppearancePanel } from '../components/AppearancePanel';
 
 const BUILTIN_APPROVAL_RULES = new Set(['remote_connect', 'upload_code', 'upload_placeholder', 'controlled_operation', '*', 'risk:R1', 'risk:R2', 'risk:R3', 'risk:R4']);
 
@@ -61,6 +62,7 @@ const APPROVAL_RULE_OPTIONS = [
 const APPROVAL_CREATE_RULE_OPTIONS = APPROVAL_RULE_OPTIONS.filter(option => option.value !== 'inherit');
 
 export function SettingsPage({
+  runtimeStatus,
   settings,
   remoteExecutionSettings,
   remoteClients,
@@ -118,9 +120,10 @@ export function SettingsPage({
   logs,
   onExportDiagnostics,
   independentMode = false,
-  section,
-  tab = null,
+  section: requestedSection,
+  tab: requestedTab = null,
   onTabChange,
+  onNavigateSection,
   extensionAutoInstall,
   onToggleExtensionAutoInstall,
 }: {
@@ -180,17 +183,21 @@ export function SettingsPage({
   onInstallUpdate: () => void;
   onUpdatePreferences: (autoCheck: boolean, autoDownload: boolean) => void;
   logs: LogItem[];
+  runtimeStatus?: ReactNode;
   onExportDiagnostics: () => void;
   independentMode?: boolean;
   section: SettingsSection;
   /** 页内页签：条目把无先后关系的板块并在一处，默认落到第一块。 */
   tab?: SettingsTab | null;
   onTabChange?: (tab: SettingsTab) => void;
+  onNavigateSection?: (section: SettingsSection, tab?: SettingsTab) => void;
   /// 扩展开发偏好：构建成功后是否直接装到本机。
   extensionAutoInstall: boolean;
   onToggleExtensionAutoInstall: (next: boolean) => void;
 }) {
   const confirm = useConfirm();
+  const route = settingsRoute({ section: requestedSection, tab: requestedTab });
+  const section = route.section, tab = route.tab;
   const [connectorStates, setConnectorStates] = useState<ConnectorStateItem[]>([]);
   const [connectorBusy, setConnectorBusy] = useState('');
   const [githubAccount, setGithubAccount] = useState<GithubAccountStatus | null>(null);
@@ -487,10 +494,10 @@ export function SettingsPage({
     });
   }, [remoteClients]);
   useEffect(() => {
-    if (section === 'services' && settingsSectionTabFor(section, tab) === 'connectors') void refreshConnectors();
+    if (section === 'connectors') void refreshConnectors();
   }, [section, tab]);
   useEffect(() => {
-    if (section !== 'diagnostics' || settingsSectionTabFor(section, tab) !== 'backup' || backupScope) return;
+    if (section !== 'data' || settingsSectionTabFor(section, tab) !== 'backup' || backupScope) return;
     let disposed = false;
     void agentApi.backupScope()
       .then(scope => { if (!disposed) setBackupScope(scope); })
@@ -669,8 +676,8 @@ export function SettingsPage({
   const activeTab = settingsSectionTabFor(section, tab);
   return (
     <>
+      <div className="settings-page-heading">
       <PageHeader title={sectionMeta.label} description={sectionMeta.description} />
-        <div className="settings-content">
           {sectionTabs.length ? <div className="settings-tabs" role="tablist" aria-label={`${sectionMeta.label}分类`}>
             {sectionTabs.map(item => <button
               key={item.key}
@@ -681,19 +688,22 @@ export function SettingsPage({
               onClick={() => onTabChange?.(item.key)}
             >{item.label}</button>)}
           </div> : null}
+      </div>
 
+        <div className="settings-content">
+          {section === 'appearance' ? <AppearancePanel /> : null}
           {section === 'automation' ? <>
             <section className="card settings-section">
               <div className="card-header"><span>远程任务</span><Pill kind={remoteExecutionSettings.enabled ? 'success' : 'neutral'}>{remoteExecutionSettings.enabled ? '已启用' : '已关闭'}</Pill></div>
               <div className="card-body setting-list">
-                <SettingRow title="接受远程任务" description="只接收当前 HiMind 账号发给这台电脑的任务"><label className="toggle"><input type="checkbox" checked={remoteExecutionSettings.enabled} onChange={event => updateRemoteExecution({ enabled: event.target.checked })} /><span className="slider"></span></label></SettingRow>
-                <SettingRow title="远程任务访问范围" description={remoteExecutionSettings.enabled ? '限制可访问的文件范围；不改审批设置' : '启用远程任务后生效'}>
+                <SettingRow title="接受远程任务" anchor="remote-accept" description="只接收当前 HiMind 账号发给这台电脑的任务"><label className="toggle"><input type="checkbox" checked={remoteExecutionSettings.enabled} onChange={event => updateRemoteExecution({ enabled: event.target.checked })} /><span className="slider"></span></label></SettingRow>
+                <SettingRow title="远程任务访问范围" anchor="remote-access" description={remoteExecutionSettings.enabled ? '限制可访问的文件范围；不改审批设置' : '启用远程任务后生效'}>
                   <select aria-label="远程任务访问范围" disabled={!remoteExecutionSettings.enabled} value={remoteExecutionSettings.access_mode} onChange={event => updateRemoteExecution({ access_mode: event.target.value as RemoteExecutionSettings['access_mode'] })}>
                     <option value="exhibit_linked">仅限项目目录（推荐）</option>
                     <option value="full_access">允许访问本机全部文件（高风险）</option>
                   </select>
                 </SettingRow>
-                <SettingRow title="执行工具" description={remoteExecutionSettings.enabled ? '新任务的默认值；自动模式需解析可用工具' : '启用远程任务后生效；不覆盖任务显式选择'}>
+                <SettingRow title="执行工具" anchor="remote-provider" description={remoteExecutionSettings.enabled ? '新任务的默认值；自动模式需解析可用工具' : '启用远程任务后生效；不覆盖任务显式选择'}>
                   <select aria-label="远程任务执行工具" value={remoteExecutionSettings.default_provider} onChange={event => updateRemoteExecution({ default_provider: event.target.value as RemoteExecutionSettings['default_provider'] })}>
                     {remoteExecutionSettings.default_provider === 'himind.builtin' ? <option value="himind.builtin" disabled>{localRuntimeMeta('himind.builtin').name}（已退役，请重新选择）</option> : null}
                     <option value="personal.codex">{localRuntimeMeta('personal.codex').name}（推荐）</option>
@@ -706,17 +716,20 @@ export function SettingsPage({
             </section>
           </> : null}
 
+          {section === 'notifications' ? <>
+            <section className="card settings-section" data-setting="notification-mode">
+              <div className="card-header">本机提醒</div>
+              <div className="card-body"><ChoiceGroup className="approval-notification-options" label="审批提醒方式" value={settings?.notification_mode || 'popup'} options={APPROVAL_NOTIFICATION_OPTIONS} onChange={onApprovalNotificationModeChange} /><p className="field-hint">提醒方式不影响待处理数量。</p></div>
+            </section>
+            <div data-setting="notification-subscriptions"><NotificationChannelsPanel mode="subscriptions" onOpenConnections={() => onNavigateSection?.('channels', 'outbound')} /></div>
+          </> : null}
           {section === 'approval' ? <section className="card settings-section approval-settings-card">
-              <div className="card-header"><span>操作审批</span><Pill kind={approvalProfile === 'trusted' || approvalProfile === 'full_access' ? 'warn' : approvalProfile === 'silent_deny' ? 'neutral' : 'success'}>{profileOption.label}</Pill></div>
+              <div className="card-header"><span>当前策略</span><Pill kind={approvalProfile === 'trusted' || approvalProfile === 'full_access' ? 'warn' : approvalProfile === 'silent_deny' ? 'neutral' : 'success'}>{profileOption.label}</Pill></div>
               <div className="approval-settings-body">
-                <div className="approval-identity-row">
-                  <div><strong>授权归属</strong><span>{independentMode ? '审批设置只保存在本机' : settings.owner_user_id ? '审批设置与当前工作台账号和这台电脑绑定' : '当前审批设置仅保存在本机'}</span></div>
-                  <Pill kind={independentMode || settings.owner_user_id ? 'success' : 'neutral'}>{independentMode ? '工作台未连接' : settings.owner_user_id ? '已绑定账号' : '仅本机'}</Pill>
-                </div>
-                {independentMode ? <div className="security-note compact approval-independent-note"><ShieldCheck size={16} /><span>未连接 AI 工作台时，记录与提醒只存在本机。<br />其他工具直接执行的操作不经过这里。</span></div> : null}
+                <p className="approval-scope-summary">{independentMode || !settings.owner_user_id ? '设置与审批记录保存在本机。' : '设置与当前账号和这台电脑绑定。'} 其他工具直接执行的操作不经过这里。</p>
                 {approvalProfile === 'full_access' && settings.risk_acknowledged ? <div className="security-note compact approval-independent-note"><LockKeyhole size={16} /><span>受控操作不再询问，工作流确认步骤也跳过。<br />工作台侧授权与远程目录限制不受影响。</span></div> : null}
 
-                <div className="approval-settings-group">
+                <div className="approval-settings-group" data-setting="approval-profile">
                   <div className="approval-group-heading"><strong>什么时候需要我确认</strong><span>单项例外会优先于整体设置</span></div>
                   <ChoiceGroup className="approval-profile-grid" label="操作审批确认程度" value={approvalProfile} options={APPROVAL_PROFILE_OPTIONS} onChange={changeApprovalProfile} />
                   {(approvalProfile === 'trusted' || approvalProfile === 'full_access') && (settings.risk_acknowledged ? (
@@ -726,15 +739,9 @@ export function SettingsPage({
                   ))}
                 </div>
 
-                <div className="approval-settings-group">
-                  <div className="approval-group-heading"><strong>怎么提醒我</strong><span>不影响审批中心和托盘中的待处理数量</span></div>
-                  <ChoiceGroup className="approval-notification-options" label="审批提醒方式" value={settings.notification_mode || 'popup'} options={APPROVAL_NOTIFICATION_OPTIONS} onChange={onApprovalNotificationModeChange} />
-                </div>
+                <div className="settings-scope-links"><span>提醒方式不会改变审批规则。</span>{onNavigateSection ? <button type="button" className="btn btn-quiet" onClick={() => onNavigateSection('notifications')}>管理通知</button> : null}</div>
 
-                {/* 本机提醒之外的外部通道：人不在电脑前时唯一能看到的途径。 */}
-                <NotificationChannelsPanel />
-
-                <div className="approval-settings-group approval-effective-group">
+                <div className="approval-settings-group approval-effective-group" data-setting="approval-effective">
                   <div className="approval-group-heading"><strong>当前实际行为</strong><span>{exactRuleCount ? `另有 ${exactRuleCount} 条单项例外优先生效` : '没有额外的单项例外'}</span></div>
                   <div className="approval-effective-summary">
                     <ApprovalEffectiveItem icon={Search} label="查询与预览" mode={effectiveModes.read} />
@@ -747,24 +754,24 @@ export function SettingsPage({
                 <details className="approval-advanced">
                   <summary><span><strong>高级设置与单项例外</strong><small>按操作类别或功能 ID 精确调整</small></span><ChevronDown size={16} /></summary>
                   <div className="approval-advanced-body setting-list">
-                    <SettingRow title="远程协助" description="由运维工作台发起的远程连接"><Pill kind="success">自动允许</Pill></SettingRow>
-                    <SettingRow title="文件上传" description="代码、清单表和制品上传到本机"><ApprovalRuleChoice label="文件上传" value={approvalRuleValue(settings, 'upload_code')} onChange={mode => onRuleChange('upload_code', mode)} /></SettingRow>
-                    <SettingRow title="查询与预览" description="只读取信息，不修改文件或业务数据"><ApprovalRuleChoice label="查询与预览" value={approvalRuleValue(settings, 'risk:R1')} onChange={mode => onRuleChange('risk:R1', mode)} /></SettingRow>
-                    <SettingRow title="新增与普通修改" description="新增记录、更新项目或写入普通文件"><ApprovalRuleChoice label="新增与普通修改" value={approvalRuleValue(settings, 'risk:R2')} onChange={mode => onRuleChange('risk:R2', mode)} /></SettingRow>
-                    <SettingRow title="删除、发布与权限变更" description="高风险操作；自动允许仅在完全信任或完全放行下可用"><ApprovalRuleChoice label="删除、发布与权限变更" value={approvalRuleValue(settings, 'risk:R3')} autoApproveDisabled={!['trusted', 'full_access'].includes(approvalProfile)} onChange={mode => onRuleChange('risk:R3', mode)} /></SettingRow>
-                    <SettingRow title="系统级操作" description="仅在完全放行时可设为自动允许"><ApprovalRuleChoice label="系统级操作" value={approvalRuleValue(settings, 'risk:R4')} autoApproveDisabled={approvalProfile !== 'full_access'} onChange={mode => onRuleChange('risk:R4', mode)} /></SettingRow>
-                <SettingRow title="系统保护边界" description="系统目录、应用数据、安装目录、磁盘根与越界路径"><Pill kind="danger">始终阻止</Pill></SettingRow>
-                    <SettingRow title="其他受控操作" description="没有单独分类但仍需审批的操作"><ApprovalRuleChoice label="其他受控操作" value={approvalRuleValue(settings, 'controlled_operation')} onChange={mode => onRuleChange('controlled_operation', mode)} /></SettingRow>
-                    <SettingRow title="未分类普通操作" description="尚未分类的非高风险操作"><ApprovalRuleChoice label="未分类普通操作" value={approvalRuleValue(settings, '*')} onChange={mode => onRuleChange('*', mode)} /></SettingRow>
+                    <SettingRow title="远程协助" anchor="approval-remote-assistance" description="由运维工作台发起的远程连接"><Pill kind="success">自动允许</Pill></SettingRow>
+                    <SettingRow title="文件上传" anchor="approval-upload" description="代码、清单表和制品上传到本机"><ApprovalRuleChoice label="文件上传" value={approvalRuleValue(settings, 'upload_code')} onChange={mode => onRuleChange('upload_code', mode)} /></SettingRow>
+                    <SettingRow title="查询与预览" anchor="approval-read" description="只读取信息，不修改文件或业务数据"><ApprovalRuleChoice label="查询与预览" value={approvalRuleValue(settings, 'risk:R1')} onChange={mode => onRuleChange('risk:R1', mode)} /></SettingRow>
+                    <SettingRow title="新增与普通修改" anchor="approval-write" description="新增记录、更新项目或写入普通文件"><ApprovalRuleChoice label="新增与普通修改" value={approvalRuleValue(settings, 'risk:R2')} onChange={mode => onRuleChange('risk:R2', mode)} /></SettingRow>
+                    <SettingRow title="删除、发布与权限变更" anchor="approval-high-risk" description="高风险操作；自动允许仅在完全信任或完全放行下可用"><ApprovalRuleChoice label="删除、发布与权限变更" value={approvalRuleValue(settings, 'risk:R3')} autoApproveDisabled={!['trusted', 'full_access'].includes(approvalProfile)} onChange={mode => onRuleChange('risk:R3', mode)} /></SettingRow>
+                    <SettingRow title="系统级操作" anchor="approval-system" description="仅在完全放行时可设为自动允许"><ApprovalRuleChoice label="系统级操作" value={approvalRuleValue(settings, 'risk:R4')} autoApproveDisabled={approvalProfile !== 'full_access'} onChange={mode => onRuleChange('risk:R4', mode)} /></SettingRow>
+                <SettingRow title="系统保护边界" anchor="approval-protection" description="系统目录、应用数据、安装目录、磁盘根与越界路径"><Pill kind="danger">始终阻止</Pill></SettingRow>
+                    <SettingRow title="其他受控操作" anchor="approval-controlled" description="没有单独分类但仍需审批的操作"><ApprovalRuleChoice label="其他受控操作" value={approvalRuleValue(settings, 'controlled_operation')} onChange={mode => onRuleChange('controlled_operation', mode)} /></SettingRow>
+                    <SettingRow title="未分类普通操作" anchor="approval-unclassified" description="尚未分类的非高风险操作"><ApprovalRuleChoice label="未分类普通操作" value={approvalRuleValue(settings, '*')} onChange={mode => onRuleChange('*', mode)} /></SettingRow>
                     {exactApprovalRules.map(([requestType, mode]) => <SettingRow key={requestType} title={requestType} description="功能单项例外"><ApprovalRuleChoice label={requestType} value={mode as ApprovalRuleMode} autoApproveDisabled={(requestType === 'risk:R4' && approvalProfile !== 'full_access') || (isHighRiskRuleKey(requestType) && !['trusted', 'full_access'].includes(approvalProfile))} onChange={next => onRuleChange(requestType, next)} /></SettingRow>)}
-                    <SettingRow title="新增功能例外" description="按功能 ID 设置精确授权">
+                    <SettingRow title="新增功能例外" anchor="approval-exception" description="按功能 ID 设置精确授权">
                       <div className="approval-rule-editor">
                         <input aria-label="功能 ID" placeholder="例如 ai.client.import" value={approvalCapabilityId} onChange={event => setApprovalCapabilityId(event.target.value)} />
                         <ChoiceGroup className="approval-create-rule-options" label="新规则处理方式" value={approvalCapabilityMode} options={APPROVAL_CREATE_RULE_OPTIONS} onChange={value => setApprovalCapabilityMode(value as Exclude<ApprovalRuleMode, 'inherit'>)} />
                         <button type="button" className="btn" disabled={!approvalCapabilityId.trim()} onClick={() => { onRuleChange(approvalCapabilityId.trim(), approvalCapabilityMode); setApprovalCapabilityId(''); }}>保存</button>
                       </div>
                     </SettingRow>
-                    <SettingRow title="等待确认时间" description="到期未处理时自动拒绝">
+                    <SettingRow title="等待确认时间" anchor="approval-timeout" description="到期未处理时自动拒绝">
                       <ChoiceGroup className="approval-timeout-options" label="审批等待时间" value={String(settings.timeout_seconds)} options={[{ value: '15', label: '15 秒' }, { value: '30', label: '30 秒' }, { value: '60', label: '1 分钟' }, { value: '120', label: '2 分钟' }]} onChange={value => onTimeoutChange(Number(value))} />
                     </SettingRow>
                   </div>
@@ -772,7 +779,7 @@ export function SettingsPage({
               </div>
             </section> : null}
 
-          {section === 'services' && activeTab === 'remote-clients' ? <section className="card settings-section remote-client-settings">
+          {section === 'tooling' && activeTab === 'remote-clients' ? <section className="card settings-section remote-client-settings" data-setting="remote-clients">
               <div className="card-header"><span>远程控制</span><div className="card-header-actions"><button type="button" className="btn btn-icon" title="重新检测本机客户端" aria-label="重新检测本机客户端" disabled={remoteClientBusy !== null} onClick={() => void detectRemoteClients()}>{remoteClientBusy === 'detect' ? <BusyIndicator size={16} /> : <ScanSearch size={16} />}</button></div></div>
             <div className="remote-client-body">
               <div className="remote-client-list">
@@ -782,7 +789,7 @@ export function SettingsPage({
           </section> : null}
 
           {section === 'accounts' ? <>
-          <WorkbenchConnectionsPanel
+          <div data-setting="workbench-account"><WorkbenchConnectionsPanel
             snapshot={workbenchConnections}
             error={workbenchConnectionsError || ''}
             identity={identity}
@@ -799,16 +806,16 @@ export function SettingsPage({
             onProbe={onProbeWorkbenchConnection}
             onAuthorize={onAuthorizeWorkbenchConnection}
             onRevoke={onRevokeAuthorization}
-          />
-          <CredentialCenterPanel
+          /></div>
+          <div data-setting="credentials"><CredentialCenterPanel
             onOpenAiServices={onOpenAiServices}
             onOpenInnerAccount={onOpenLoginModal}
             onOpenSvnAccount={onOpenSvnModal}
             onTestSvn={onTestSvnConnection}
             onRemoveSvn={onRemoveSvnConnection}
             svnBusy={svnTesting}
-          />
-          <details className="card settings-section settings-credentials settings-credentials-details" id="github-account-card">
+          /></div>
+          <details className="card settings-section settings-credentials settings-credentials-details" id="github-account-card" data-setting="github-account">
             <summary className="card-header settings-credentials-summary"><span role="heading" aria-level={2}>GitHub 发布账号</span><span className="settings-summary-hint"><span className="when-closed">展开管理</span><span className="when-open">收起</span></span></summary>
             <div className="credential-section">
               <div className="credential-heading"><span>授权方式</span><Pill kind={githubAccount?.authorized ? 'success' : 'neutral'}>{githubAccount?.authorized ? '已授权' : '未授权'}</Pill></div>
@@ -897,7 +904,7 @@ export function SettingsPage({
           </details>
           </> : null}
 
-          {section === 'services' && activeTab === 'connectors' ? <section className="card settings-section">
+          {section === 'connectors' ? <section className="card settings-section" data-setting="workflow-connectors">
             <div className="card-header">
               <span>工作流连接器</span>
               <Pill kind={connectorStates.some(item => item.revoked || !item.enabled) ? 'warn' : connectorStates.length ? 'success' : 'neutral'}>{connectorStates.length}</Pill>
@@ -922,9 +929,10 @@ export function SettingsPage({
             </div>
           </section> : null}
 
-          {section === 'services' && activeTab === 'personal-im' ? <PersonalImPanel /> : null}
+          {section === 'channels' && activeTab === 'personal-im' ? <div data-setting="personal-im"><PersonalImPanel /></div> : null}
+          {section === 'channels' && activeTab === 'outbound' ? <div data-setting="outbound-channels"><NotificationChannelsPanel mode="connections" onOpenSubscriptions={() => onNavigateSection?.('notifications')} /></div> : null}
 
-          {section === 'tooling' && activeTab === 'skills' ? <section className="card settings-section">
+          {section === 'tooling' && activeTab === 'skills' ? <section className="card settings-section" data-setting="skill-sync">
             <div className="card-header">技能写入方式</div>
             <div className="card-body skill-settings-body">
               <div className="actions-row">
@@ -949,7 +957,7 @@ export function SettingsPage({
           {section === 'tooling' && activeTab === 'tools' ? <section className="card settings-section unity-editor-card">
             <div className="card-header"><span>引擎与编辑器</span><Pill kind={editorState?.valid || unrealState?.valid ? 'success' : 'warn'}>{editorStatus}</Pill></div>
             <div className="unity-editor-body">
-              <div className="engine-editor-row">
+              <div className="engine-editor-row" data-setting="unity-editor">
                 <div className="engine-editor-head"><strong>Unity</strong><Pill kind={editorState?.valid ? 'success' : 'warn'}>{engineSourceLabel(editorState?.source)}</Pill></div>
                 <div className="unity-editor-input">
                   <input aria-label="Unity.exe 路径" value={unityEditorPath} onChange={event => { setUnityEditorPath(event.target.value); setEditorFeedback(''); }} onBlur={() => { if (editorDirty && unityEditorPath.trim()) void saveEngineEditor('unity', unityEditorPath); }} placeholder="请选择 Unity.exe" />
@@ -957,7 +965,7 @@ export function SettingsPage({
                   <button type="button" className="btn btn-icon" title="恢复 Unity 默认" aria-label="恢复 Unity 默认" disabled={editorSaving || (!editorDirty && editorState?.source !== 'agent')} onClick={() => void saveEngineEditor('unity', '')}><RotateCcw size={16} /></button>
                 </div>
               </div>
-              <div className="engine-editor-row">
+              <div className="engine-editor-row" data-setting="unreal-editor">
                 <div className="engine-editor-head"><strong>Unreal</strong><Pill kind={unrealState?.valid ? 'success' : 'warn'}>{engineSourceLabel(unrealState?.source)}</Pill></div>
                 <div className="unity-editor-input">
                   <input aria-label="UnrealEditor.exe 路径" value={unrealEditorPath} onChange={event => { setUnrealEditorPath(event.target.value); setEditorFeedback(''); }} onBlur={() => { if (unrealDirty && unrealEditorPath.trim()) void saveEngineEditor('unreal', unrealEditorPath); }} placeholder="请选择 UnrealEditor.exe" />
@@ -969,18 +977,29 @@ export function SettingsPage({
                 <span>本机已安装</span>
                 <div>{engineInstallations.map(item => <button type="button" key={`${item.engine}-${item.version}-${item.path}`} className="engine-installation" title={item.path} disabled={editorSaving} onClick={() => void saveEngineEditor(item.engine, item.path)}>{item.engine === 'unity' ? 'Unity' : 'Unreal'} {item.version || '未知版本'}</button>)}</div>
               </div> : null}
-              <div className="unity-editor-footer">
+              <div className="unity-editor-footer" hidden={!editorFeedback}>
                 <span className={editorFeedback ? 'inline-feedback visible' : 'inline-feedback'}>{editorFeedback}</span>
               </div>
             </div>
           </section> : null}
 
-          {section === 'diagnostics' && activeTab === 'logs' ? <LogsPage embedded logs={logs} onExport={onExportDiagnostics} /> : null}
+          {section === 'tooling' && activeTab === 'tools' ? <>            <section className="card settings-section">
+              <div className="card-header">扩展开发</div>
+              <div className="card-body setting-list">
+                <SettingRow title="构建后自动安装" anchor="development-install" description="关掉后只保留候选，装不装由你决定。">
+                  <label className="toggle"><input type="checkbox" checked={extensionAutoInstall} onChange={event => onToggleExtensionAutoInstall(event.target.checked)} /><span className="slider"></span></label>
+                </SettingRow>
+              </div>
+            </section></> : null}
 
-          {section === 'diagnostics' && activeTab === 'storage' ? <StoragePage /> : null}
-          {section === 'diagnostics' && activeTab === 'environment' ? <EnvironmentPage /> : null}
+          {section === 'diagnostics' && activeTab === 'logs' ? <div data-setting="runtime-logs"><LogsPage embedded logs={logs} onExport={onExportDiagnostics} /></div> : null}
 
-          {section === 'diagnostics' && activeTab === 'backup' ? <>
+          {section === 'diagnostics' && activeTab === 'status' ? <div data-setting="runtime-status">{runtimeStatus}</div> : null}
+
+          {section === 'data' && activeTab === 'storage' ? <div data-setting="data-storage"><StoragePage /></div> : null}
+          {section === 'diagnostics' && activeTab === 'environment' ? <div data-setting="runtime-environment"><EnvironmentPage /></div> : null}
+
+          {section === 'data' && activeTab === 'backup' ? <>
             <section className="card settings-section">
               <div className="card-header"><span>备份包</span><Pill kind="neutral">配置与凭据</Pill></div>
               {/* 口令输入要落在 <form> 里：口令是这一屏的主输入，回车提交给「导出备份包」才是自然动作，
@@ -992,17 +1011,17 @@ export function SettingsPage({
                 }}
               >
                 <div className="card-body setting-list">
-                  <SettingRow title="口令" description={`加密账号与凭据，至少 ${backupMinPassphrase} 位；不写入备份包，忘记无法找回。`}>
+                  <SettingRow title="口令" anchor="backup-passphrase" description={`加密账号与凭据，至少 ${backupMinPassphrase} 位；不写入备份包，忘记无法找回。`}>
                     <input type="password" aria-label="备份包口令" autoComplete="new-password" value={backupPassphrase} placeholder={`至少 ${backupMinPassphrase} 位`} onChange={event => setBackupPassphrase(event.target.value)} />
                   </SettingRow>
-                  <SettingRow title="包含设备身份" description="只在本机重装时勾选；换机恢复保留新机器身份。">
+                  <SettingRow title="包含设备身份" anchor="backup-device" description="只在本机重装时勾选；换机恢复保留新机器身份。">
                     <label className="toggle"><input type="checkbox" checked={backupIncludeDeviceIdentity} onChange={event => setBackupIncludeDeviceIdentity(event.target.checked)} /><span className="slider"></span></label>
                   </SettingRow>
                 </div>
                 <div className="card-body actions-row backup-actions">
-                  <button type="submit" className="btn btn-primary" disabled={Boolean(backupBusy)}>{backupBusy === 'export' ? <BusyIndicator size={15} /> : <Download size={15} />}导出备份包</button>
-                  <button type="button" className="btn" disabled={Boolean(backupBusy)} onClick={() => void inspectBackup()}>{backupBusy === 'inspect' ? <BusyIndicator size={15} /> : <ScanSearch size={15} />}查看备份包</button>
-                  <button type="button" className="btn" disabled={Boolean(backupBusy)} onClick={() => setPendingBackupRestore(true)}>{backupBusy === 'restore' ? <BusyIndicator size={15} /> : <RotateCcw size={15} />}从备份包恢复</button>
+                  <button type="submit" data-setting="backup-export" className="btn btn-primary" disabled={Boolean(backupBusy)}>{backupBusy === 'export' ? <BusyIndicator size={15} /> : <Download size={15} />}导出备份包</button>
+                  <button type="button" data-setting="backup-inspect" className="btn" disabled={Boolean(backupBusy)} onClick={() => void inspectBackup()}>{backupBusy === 'inspect' ? <BusyIndicator size={15} /> : <ScanSearch size={15} />}查看备份包</button>
+                  <button type="button" data-setting="backup-restore" className="btn" disabled={Boolean(backupBusy)} onClick={() => setPendingBackupRestore(true)}>{backupBusy === 'restore' ? <BusyIndicator size={15} /> : <RotateCcw size={15} />}从备份包恢复</button>
                 </div>
               </form>
               {backupFeedback ? <div className="card-body"><div className="inline-feedback visible" role="status">{backupFeedback}</div></div> : null}
@@ -1072,14 +1091,14 @@ export function SettingsPage({
 
           {section === 'general' ? <>
             <section className="card settings-section">
-              <div className="card-header">软件更新</div>
+              <div className="card-header" data-setting="software-update">软件更新</div>
               <div className="software-update-summary">
                 <div><span>当前版本</span><strong>v{updateStatus?.current_version || '—'}{updateStatus?.build_channel && updateStatus.build_channel !== 'release' ? <small className="update-build-mark">本地构建{updateStatus.build_commit ? ` ${updateStatus.build_commit}` : ''}</small> : null}</strong></div>
                 <div><span>最近检查</span><strong>{formatUpdateTime(updateStatus?.last_checked_at)}</strong></div>
               </div>
               <div className="card-body setting-list">
-                <SettingRow title="自动检查更新"><label className="toggle"><input type="checkbox" checked={updateStatus?.auto_check ?? true} onChange={event => onUpdatePreferences(event.target.checked, event.target.checked && (updateStatus?.auto_download ?? true))} /><span className="slider"></span></label></SettingRow>
-                <SettingRow title="自动下载更新" description="安装前会通知你"><label className="toggle"><input type="checkbox" disabled={!updateStatus?.auto_check} checked={updateStatus?.auto_download ?? true} onChange={event => onUpdatePreferences(updateStatus?.auto_check ?? true, event.target.checked)} /><span className="slider"></span></label></SettingRow>
+                <SettingRow title="自动检查更新" anchor="update-check"><label className="toggle"><input type="checkbox" checked={updateStatus?.auto_check ?? true} onChange={event => onUpdatePreferences(event.target.checked, event.target.checked && (updateStatus?.auto_download ?? true))} /><span className="slider"></span></label></SettingRow>
+                <SettingRow title="自动下载更新" anchor="update-download" description="安装前会通知你"><label className="toggle"><input type="checkbox" disabled={!updateStatus?.auto_check} checked={updateStatus?.auto_download ?? true} onChange={event => onUpdatePreferences(updateStatus?.auto_check ?? true, event.target.checked)} /><span className="slider"></span></label></SettingRow>
               </div>
               <div className="software-update-state">
                 <div>
@@ -1099,17 +1118,10 @@ export function SettingsPage({
             <section className="card settings-section">
               <div className="card-header">启动设置</div>
               <div className="card-body setting-list">
-                <SettingRow title="开机自启"><label className="toggle"><input type="checkbox" checked={settings.auto_start} onChange={event => onAutoStartChange(event.target.checked)} /><span className="slider"></span></label></SettingRow>
+                <SettingRow title="开机自启" anchor="auto-start"><label className="toggle"><input type="checkbox" checked={settings.auto_start} onChange={event => onAutoStartChange(event.target.checked)} /><span className="slider"></span></label></SettingRow>
               </div>
             </section>
-            <section className="card settings-section">
-              <div className="card-header">扩展开发</div>
-              <div className="card-body setting-list">
-                <SettingRow title="构建后自动安装" description="关掉后只保留候选，装不装由你决定。">
-                  <label className="toggle"><input type="checkbox" checked={extensionAutoInstall} onChange={event => onToggleExtensionAutoInstall(event.target.checked)} /><span className="slider"></span></label>
-                </SettingRow>
-              </div>
-            </section>
+
           </> : null}
         </div>
       {loginModalOpen ? <LoginModal configured={configured} username={loginUsername} password={loginPassword} onClose={onCloseLoginModal} onUsernameChange={onUsernameChange} onPasswordChange={onPasswordChange} onSave={onSaveLogin} onLogout={onLogoutLogin} onOpenInnerAdmin={onOpenInnerAdmin} /> : null}
@@ -1317,9 +1329,9 @@ function SvnConnectionModal({ draft, exists, onClose, onChange, onSave }: { draf
  * 设置项说明只写「非默认行为」和「后果」。
  * 默认值、一目了然的行为不写；`description` 省略时整行不渲染。
  */
-function SettingRow({ title, description, children }: { title: string; description?: string; children: ReactNode }) {
+function SettingRow({ title, description, children, anchor }: { title: string; description?: string; children: ReactNode; anchor?: string }) {
   return (
-    <div className="setting-row">
+    <div className="setting-row" data-setting={anchor}>
       <div><div className="label-text">{title}</div>{description ? <div className="label-desc">{description}</div> : null}</div>
       <div className="setting-control">{children}</div>
     </div>

@@ -4,25 +4,58 @@ use crate::capability::types::InvocationContext;
 use serde_json::{json, Value};
 use tauri::State;
 
+pub(super) fn registered_workspace(requested: &str) -> Result<String, String> {
+    let workspace = crate::workspace_registry::normalize_path(requested)?;
+    let registry =
+        crate::workspace_registry::Registry::load().map_err(|error| error.to_string())?;
+    let binding = crate::workspace_registry::resolve_path(&registry, &workspace)?
+        .ok_or("SESSION_WORKSPACE_REQUIRED")?;
+    if !crate::workspace_registry::paths_equal(&binding.workspace.path, &workspace) {
+        return Err("SESSION_WORKSPACE_REQUIRED".into());
+    }
+    Ok(workspace)
+}
+
 #[tauri::command]
 pub(crate) async fn invoke_managed_session(
     state: State<'_, AgentState>,
+    window: tauri::WebviewWindow,
     operation: String,
     input: Value,
 ) -> Result<Value, String> {
+    if operation == "browser.native" {
+        #[cfg(windows)]
+        return super::workspace_browser_native::invoke(window, input).await;
+        #[cfg(not(windows))]
+        return Err("WORKBENCH_BROWSER_UNAVAILABLE".into());
+    }
     if !matches!(
         operation.as_str(),
         "create"
             | "get"
             | "settings"
+            | "codex.models"
+            | "acp.models"
             | "model.set"
             | "result.reveal"
             | "artifact.list"
             | "artifact.link"
             | "artifact.source"
+            | "artifact.preview"
             | "list"
             | "update"
             | "send"
+            | "inbox.list"
+            | "inbox.update"
+            | "inbox.cancel"
+            | "inbox.reorder"
+            | "inbox.steer"
+            | "side-chat.create"
+            | "side-chat.result"
+            | "native-fork.create"
+            | "native-revert.start"
+            | "native-revert.check"
+            | "inbox.resume"
             | "steer"
             | "select_files"
             | "select_image"
@@ -31,18 +64,453 @@ pub(crate) async fn invoke_managed_session(
             | "snapshot"
             | "interrupt"
             | "events"
+            | "messages.search"
+            | "workspace.git.list"
+            | "workspace.git.status"
+            | "workspace.git.review"
+            | "workspace.git.integrate"
+            | "workspace.git.resume"
+            | "preview.live"
             | "reconcile"
             | "request.get"
             | "request.reconcile"
+            | "question.answer"
+            | "files.search"
+            | "workspace.directory"
+            | "workspace.read"
+            | "workspace.reveal"
+            | "workspace.changes"
+            | "workspace.diff"
+            | "terminal.open"
+            | "terminal.write"
+            | "terminal.resize"
+            | "terminal.poll"
+            | "terminal.close"
+            | "references.file"
+            | "skills.list"
+            | "skills.refresh"
+            | "skills.select"
+            | "commands.context"
+            | "commands.compact"
+            | "commands.acp.list"
+            | "commands.acp.run"
     ) {
         return Err("SESSION_OPERATION_UNSUPPORTED".into());
     }
     let gateway = state.capability_gateway.clone();
+    let main_window = window.label() == "main";
     tauri::async_runtime::spawn_blocking(move || {
         if matches!(
             operation.as_str(),
-            "artifact.list" | "artifact.link" | "artifact.source"
+            "workspace.git.review" | "workspace.git.integrate" | "workspace.git.resume"
         ) {
+            if !main_window {
+                return Err("SESSION_OPERATION_UNSUPPORTED".into());
+            }
+            return super::git_workspaces::integration::invoke(&operation, input);
+        }
+        if operation == "preview.live" {
+            if !main_window {
+                return Err("SESSION_OPERATION_UNSUPPORTED".into());
+            }
+            let id = input["session_id"].as_str().ok_or("SESSION_NOT_FOUND")?;
+            let known = input["stream_id"].as_str().zip(
+                input["size"]
+                    .as_u64()
+                    .and_then(|size| usize::try_from(size).ok()),
+            );
+            return crate::session_service::desktop_preview(id, known);
+        }
+        if matches!(
+            operation.as_str(),
+            "workspace.git.list" | "workspace.git.status"
+        ) {
+            if !main_window {
+                return Err("SESSION_OPERATION_UNSUPPORTED".into());
+            }
+            #[derive(serde::Deserialize)]
+            #[serde(deny_unknown_fields)]
+            struct WorkspaceGitRequest {
+                project_id: String,
+                workspace_root: Option<String>,
+            }
+            let request: WorkspaceGitRequest =
+                serde_json::from_value(input).map_err(|_| "SESSION_WORKSPACE_REQUEST_INVALID")?;
+            return match (operation.as_str(), request.workspace_root.as_deref()) {
+                ("workspace.git.list", None) => {
+                    serde_json::to_value(super::git_workspaces::list(&request.project_id)?)
+                }
+                ("workspace.git.status", Some(path)) => {
+                    serde_json::to_value(super::git_workspaces::status(&request.project_id, path)?)
+                }
+                _ => return Err("SESSION_WORKSPACE_REQUEST_INVALID".into()),
+            }
+            .map_err(|error| error.to_string());
+        }
+        if operation == "messages.search" {
+            if !main_window {
+                return Err("SESSION_OPERATION_UNSUPPORTED".into());
+            }
+            #[derive(serde::Deserialize)]
+            #[serde(deny_unknown_fields)]
+            struct Search {
+                project_id: String,
+                query: String,
+                before: Option<i64>,
+            }
+            let search: Search =
+                serde_json::from_value(input).map_err(|_| "SESSION_MESSAGE_SEARCH_INVALID")?;
+            let registry =
+                crate::workspace_registry::Registry::load().map_err(|error| error.to_string())?;
+            if registry.project(&search.project_id).is_none() {
+                return Err("PROJECT_NOT_FOUND".into());
+            }
+            let ledger = crate::store::local_runs::LocalRunLedger::open_default()
+                .map_err(|error| error.to_string())?;
+            return ledger
+                .search_project_messages(&search.project_id, &search.query, search.before)
+                .map_err(|error| error.to_string());
+        }
+        if matches!(
+            operation.as_str(),
+            "native-revert.start" | "native-revert.check"
+        ) {
+            if !main_window {
+                return Err("SESSION_OPERATION_UNSUPPORTED".into());
+            }
+            #[derive(serde::Deserialize)]
+            #[serde(deny_unknown_fields)]
+            struct Revert {
+                session_id: String,
+                request_id: String,
+                before_turn_id: Option<String>,
+            }
+            let request: Revert =
+                serde_json::from_value(input).map_err(|_| "SESSION_REQUEST_INVALID")?;
+            if (operation == "native-revert.start") != request.before_turn_id.is_some() {
+                return Err("SESSION_REQUEST_INVALID".into());
+            }
+            return crate::session_service::revert_conversation(
+                &request.session_id,
+                &request.request_id,
+                request.before_turn_id.as_deref(),
+            );
+        }
+        if operation == "native-fork.create" {
+            if !main_window {
+                return Err("SESSION_OPERATION_UNSUPPORTED".into());
+            }
+            #[derive(serde::Deserialize)]
+            #[serde(deny_unknown_fields)]
+            struct NativeFork {
+                session_id: String,
+                request_id: String,
+                turn_id: String,
+            }
+            let request: NativeFork =
+                serde_json::from_value(input).map_err(|_| "SESSION_REQUEST_INVALID")?;
+            return crate::session_service::fork_conversation(
+                &request.session_id,
+                &request.request_id,
+                &request.turn_id,
+            );
+        }
+        if matches!(operation.as_str(), "side-chat.create" | "side-chat.result") {
+            if !main_window {
+                return Err("SESSION_OPERATION_UNSUPPORTED".into());
+            }
+            #[derive(serde::Deserialize)]
+            #[serde(deny_unknown_fields)]
+            struct SideChat {
+                session_id: String,
+                request_id: Option<String>,
+                sequence: Option<u64>,
+            }
+            let request: SideChat =
+                serde_json::from_value(input).map_err(|_| "SESSION_SIDE_CHAT_INVALID")?;
+            return match (operation.as_str(), request.request_id, request.sequence) {
+                ("side-chat.create", Some(id), None) => {
+                    crate::session_service::create_conversation_side_chat(&request.session_id, &id)
+                }
+                ("side-chat.result", None, Some(sequence)) => {
+                    crate::session_service::conversation_side_chat_result(
+                        &request.session_id,
+                        sequence,
+                    )
+                }
+                _ => Err("SESSION_SIDE_CHAT_INVALID".into()),
+            };
+        }
+        if operation == "inbox.steer" {
+            if !main_window {
+                return Err("SESSION_OPERATION_UNSUPPORTED".into());
+            }
+            #[derive(serde::Deserialize)]
+            #[serde(deny_unknown_fields)]
+            struct Promote {
+                session_id: String,
+                item_id: String,
+                revision: u64,
+                expected_turn_id: String,
+            }
+            let request: Promote =
+                serde_json::from_value(input).map_err(|_| "SESSION_INBOX_INPUT_INVALID")?;
+            return crate::session_service::promote_conversation_inbox_steer(
+                &request.session_id,
+                &request.item_id,
+                request.revision,
+                &request.expected_turn_id,
+            )
+            .map_err(|error| error.to_string());
+        }
+        if operation == "inbox.reorder" {
+            if !main_window {
+                return Err("SESSION_OPERATION_UNSUPPORTED".into());
+            }
+            #[derive(serde::Deserialize)]
+            #[serde(deny_unknown_fields)]
+            struct Reorder {
+                session_id: String,
+                item_id: String,
+                revision: u64,
+                neighbor_id: String,
+                neighbor_revision: u64,
+            }
+            let request: Reorder =
+                serde_json::from_value(input).map_err(|_| "SESSION_INBOX_STATE_CHANGED")?;
+            return crate::session_service::reorder_conversation_inbox(
+                &request.session_id,
+                (&request.item_id, request.revision),
+                (&request.neighbor_id, request.neighbor_revision),
+            )
+            .map_err(|error| error.to_string());
+        }
+        if operation.starts_with("terminal.") {
+            if !main_window {
+                return Err("SESSION_OPERATION_UNSUPPORTED".into());
+            }
+            #[cfg(windows)]
+            {
+                let request =
+                    serde_json::from_value(input).map_err(|_| "SESSION_TERMINAL_INVALID")?;
+                return super::workspace_terminal::invoke(&operation, request)
+                    .map_err(String::from);
+            }
+            #[cfg(not(windows))]
+            return Err("SESSION_TERMINAL_UNAVAILABLE".into());
+        }
+        if operation == "commands.compact" {
+            if !main_window {
+                return Err("SESSION_COMMAND_UNSUPPORTED".into());
+            }
+            #[derive(serde::Deserialize)]
+            #[serde(deny_unknown_fields)]
+            struct CompactRequest {
+                session_id: String,
+                request_id: String,
+            }
+            let request: CompactRequest =
+                serde_json::from_value(input).map_err(|_| "SESSION_COMMAND_INVALID")?;
+            return crate::session_service::compact_conversation(
+                &request.session_id,
+                &request.request_id,
+            )
+            .map_err(|error| error.to_string());
+        }
+        if matches!(operation.as_str(), "commands.acp.list" | "commands.acp.run") {
+            if !main_window {
+                return Err("SESSION_COMMAND_UNSUPPORTED".into());
+            }
+            #[derive(serde::Deserialize)]
+            #[serde(deny_unknown_fields)]
+            struct CommandRequest {
+                session_id: String,
+                request_id: Option<String>,
+                content: Option<String>,
+                catalog_revision: Option<String>,
+                model_id: Option<String>,
+            }
+            let request: CommandRequest =
+                serde_json::from_value(input).map_err(|_| "SESSION_COMMAND_INVALID")?;
+            let invocation = match (
+                operation.as_str(),
+                request.request_id.as_deref(),
+                request.content.as_deref(),
+                request.catalog_revision.as_deref(),
+                request.model_id.as_deref(),
+            ) {
+                ("commands.acp.list", None, None, None, None) => None,
+                ("commands.acp.run", Some(id), Some(content), Some(revision), model_id) => {
+                    Some((id, content, revision, model_id))
+                }
+                _ => return Err("SESSION_COMMAND_INVALID".into()),
+            };
+            return crate::session_service::conversation_acp_command(
+                &request.session_id,
+                invocation,
+            );
+        }
+        if operation == "commands.context" {
+            if !main_window {
+                return Err("SESSION_COMMAND_UNSUPPORTED".into());
+            }
+            #[derive(serde::Deserialize)]
+            #[serde(deny_unknown_fields)]
+            struct ContextRequest {
+                session_id: String,
+            }
+            let request: ContextRequest =
+                serde_json::from_value(input).map_err(|_| "SESSION_COMMAND_INVALID")?;
+            return crate::session_service::conversation_context_usage(&request.session_id)
+                .map_err(|error| error.to_string());
+        }
+        if matches!(
+            operation.as_str(),
+            "files.search"
+                | "references.file"
+                | "workspace.directory"
+                | "workspace.read"
+                | "workspace.reveal"
+                | "workspace.changes"
+                | "workspace.diff"
+        ) {
+            if !main_window {
+                return Err("SESSION_WORKSPACE_REQUIRED".into());
+            }
+            #[derive(serde::Deserialize)]
+            #[serde(deny_unknown_fields)]
+            struct Search {
+                workspace_root: String,
+                query: String,
+            }
+            let request: Search =
+                serde_json::from_value(input).map_err(|_| "SESSION_FILE_QUERY_INVALID")?;
+            let workspace = registered_workspace(&request.workspace_root)?;
+            use crate::session_service::workspace_browser;
+            let value = match operation.as_str() {
+                "workspace.directory" => Some(serde_json::to_value(workspace_browser::directory(
+                    &workspace,
+                    &request.query,
+                )?)),
+                "workspace.read" => Some(serde_json::to_value(workspace_browser::read(
+                    &workspace,
+                    &request.query,
+                )?)),
+                "workspace.changes" => Some(serde_json::to_value(workspace_browser::changes(
+                    &workspace,
+                )?)),
+                "workspace.diff" => Some(serde_json::to_value(workspace_browser::diff(
+                    &workspace,
+                    &request.query,
+                )?)),
+                "workspace.reveal" => {
+                    let directory = workspace_browser::reveal(&workspace, &request.query)?;
+                    crate::app::system::open_folder(&crate::extension_workspace::display_path(
+                        &directory,
+                    ))
+                    .map_err(|error| error.to_string())?;
+                    return Ok(json!({"revealed":true}));
+                }
+                _ => None,
+            };
+            if let Some(value) = value {
+                return value.map_err(|error| error.to_string());
+            }
+            if operation == "references.file" {
+                let reference = crate::session_service::local_results::reference_workspace_file(
+                    &workspace,
+                    &request.query,
+                )
+                .map_err(|_| "SESSION_FILE_REFERENCE_STALE")?;
+                return serde_json::to_value(reference).map_err(|error| error.to_string());
+            }
+            return crate::session_service::local_results::search_workspace_files(
+                &workspace,
+                &request.query,
+            )
+            .map(|files| json!(files))
+            .map_err(|error| error.to_string());
+        }
+        if matches!(
+            operation.as_str(),
+            "skills.list" | "skills.refresh" | "skills.select"
+        ) {
+            if !main_window {
+                return Err("SESSION_WORKSPACE_REQUIRED".into());
+            }
+            #[derive(serde::Deserialize)]
+            #[serde(deny_unknown_fields)]
+            struct SkillCatalogRequest {
+                workspace_root: String,
+                runtime_provider: String,
+                skill_id: Option<String>,
+            }
+            let request: SkillCatalogRequest =
+                serde_json::from_value(input).map_err(|_| "SESSION_SKILL_CATALOG_INVALID")?;
+            if request.runtime_provider != crate::runtime::PROVIDER_CODEX {
+                return Err("SESSION_RUNTIME_PROVIDER_UNSUPPORTED".into());
+            }
+            if (operation == "skills.select") != request.skill_id.is_some() {
+                return Err("CODEX_SKILL_REFERENCE_INVALID".into());
+            }
+            let workspace = crate::workspace_registry::normalize_path(&request.workspace_root)?;
+            let registry =
+                crate::workspace_registry::Registry::load().map_err(|error| error.to_string())?;
+            let binding = crate::workspace_registry::resolve_path(&registry, &workspace)?
+                .ok_or("SESSION_WORKSPACE_REQUIRED")?;
+            if !crate::workspace_registry::paths_equal(&binding.workspace.path, &workspace) {
+                return Err("SESSION_WORKSPACE_REQUIRED".into());
+            }
+            return crate::session_service::skill_catalog(
+                &request.runtime_provider,
+                &workspace,
+                operation == "skills.refresh",
+                request.skill_id.as_deref(),
+            );
+        }
+        if matches!(operation.as_str(), "codex.models" | "acp.models") {
+            #[derive(serde::Deserialize)]
+            #[serde(deny_unknown_fields)]
+            struct CatalogRequest {
+                workspace_root: String,
+                runtime_provider: Option<String>,
+                runtime_instance_id: Option<String>,
+            }
+            let request: CatalogRequest =
+                serde_json::from_value(input).map_err(|error| error.to_string())?;
+            let workspace = crate::workspace_registry::normalize_path(&request.workspace_root)?;
+            let registry =
+                crate::workspace_registry::Registry::load().map_err(|error| error.to_string())?;
+            if crate::workspace_registry::resolve_path(&registry, &workspace)?.is_none() {
+                return Err("SESSION_WORKSPACE_REQUIRED".into());
+            }
+            if operation == "acp.models" {
+                let backend = request
+                    .runtime_provider
+                    .as_deref()
+                    .and_then(crate::runtime::acp::managed::Backend::for_provider)
+                    .ok_or("SESSION_RUNTIME_PROVIDER_UNSUPPORTED")?;
+                return crate::session_service::runtime::deepseek_harness::discover_models(
+                    backend,
+                    &workspace,
+                    request.runtime_instance_id.as_deref(),
+                );
+            }
+            let models = crate::session_service::runtime::codex_models::discover(&workspace)?;
+            return Ok(json!(models
+                .into_iter()
+                .map(|model| json!({
+                    "id": model.model, "label": model.label
+                }))
+                .collect::<Vec<_>>()));
+        }
+        if matches!(
+            operation.as_str(),
+            "artifact.list" | "artifact.link" | "artifact.source" | "artifact.preview"
+        ) {
+            if operation == "artifact.preview" && !main_window {
+                return Err("SESSION_OPERATION_UNSUPPORTED".into());
+            }
             let id = input["session_id"].as_str().ok_or("SESSION_NOT_FOUND")?;
             let session = gateway
                 .invoke(
@@ -97,6 +565,9 @@ pub(crate) async fn invoke_managed_session(
                     json!({"session_id":id}),
                 )
                 .map_err(|error| error.to_string())?;
+            if session["runtime_capabilities"]["supports_file_context"] != true {
+                return Err("SESSION_RUNTIME_PROVIDER_UNSUPPORTED".into());
+            }
             let session = &session["session"];
             if session["runtime_provider"] != crate::session_service::runtime::claude::PROVIDER {
                 return Err("SESSION_RUNTIME_PROVIDER_UNSUPPORTED".into());
@@ -126,6 +597,9 @@ pub(crate) async fn invoke_managed_session(
             operation.as_str(),
             "select_image" | "paste_image" | "release_image"
         ) {
+            if !main_window {
+                return Err("CODEX_IMAGE_DESKTOP_REQUIRED".into());
+            }
             use crate::session_service::runtime::codex_images;
             let id = input["session_id"].as_str().ok_or("SESSION_NOT_FOUND")?;
             let status = gateway
@@ -175,55 +649,85 @@ pub(crate) async fn invoke_managed_session(
             return codex_images::select_file(id, std::path::Path::new(workspace), &path)
                 .map_err(str::to_owned);
         }
-        let include_preview = input["direction"] != "before";
+        let context = InvocationContext::tauri();
+        if operation == "send" && input.get("image_grant_id").is_some() && !main_window {
+            return Err("CODEX_IMAGE_DESKTOP_REQUIRED".into());
+        }
+        if operation == "send" && input.get("file_references").is_some() && !main_window {
+            return Err("SESSION_FILE_REFERENCE_DESKTOP_REQUIRED".into());
+        }
+        if operation == "send" && input.get("skill_references").is_some() && !main_window {
+            return Err("SESSION_SKILL_REFERENCE_DESKTOP_REQUIRED".into());
+        }
+        if operation == "question.answer" {
+            if !main_window {
+                return Err("SESSION_INTERACTION_UNAVAILABLE".into());
+            }
+            let mut input = input;
+            let id = input["session_id"].as_str().ok_or("SESSION_NOT_FOUND")?;
+            let status = gateway
+                .invoke(
+                    &context,
+                    "workspace.session.managed.get",
+                    json!({"session_id":id}),
+                )
+                .map_err(|error| error.to_string())?;
+            let workspace = status["session"]["workspace_ref"]
+                .as_str()
+                .ok_or("SESSION_WORKSPACE_REQUIRED")?;
+            if status["deleted"] == true {
+                return Err("SESSION_INTERACTION_UNAVAILABLE".into());
+            }
+            input["operation"] = json!(operation);
+            return match status["session"]["runtime_provider"].as_str() {
+                Some(crate::runtime::PROVIDER_CODEX) => {
+                    crate::session_service::runtime::codex::question_control(workspace, input)
+                }
+                Some(crate::session_service::runtime::claude::PROVIDER) => {
+                    crate::session_service::runtime::claude::question_control(workspace, input)
+                }
+                Some(crate::runtime::acp::managed::OPENCODE_PROVIDER) => {
+                    crate::session_service::runtime::deepseek_harness::question_control(
+                        workspace, input,
+                    )
+                }
+                _ => Err("SESSION_INTERACTION_UNAVAILABLE".into()),
+            };
+        }
         let mut result = gateway
             .invoke(
-                &InvocationContext::tauri(),
+                &context,
                 &format!("workspace.session.managed.{operation}"),
                 input,
             )
             .map_err(|e| e.to_string())?;
-        if operation == "events" && include_preview && result["has_more"] == false {
-            let session = &result["session"];
-            use crate::session_service::runtime::{claude, codex, deepseek_harness, preview};
-            let current = session["session_id"].as_str().and_then(|id| {
-                match session["runtime_provider"].as_str() {
-                    Some(crate::runtime::PROVIDER_BUILTIN) => preview::snapshot(id),
+        if main_window && operation == "get" && result["deleted"] != true {
+            if let (Some(workspace), Some(id), Some(turn)) = (
+                result["session"]["workspace_ref"].as_str(),
+                result["session"]["session_id"].as_str(),
+                result["turn_state"]["active_turn"]
+                    .as_str()
+                    .filter(|turn| !turn.is_empty()),
+            ) {
+                let input = json!({"operation":"question.list","session_id":id,"turn_id":turn});
+                let questions = match result["session"]["runtime_provider"].as_str() {
                     Some(crate::runtime::PROVIDER_CODEX) => {
-                        codex::read_preview(session["workspace_ref"].as_str()?, id)
+                        crate::session_service::runtime::codex::question_control(workspace, input)
                     }
                     Some(crate::session_service::runtime::claude::PROVIDER) => {
-                        claude::read_preview(session["workspace_ref"].as_str()?, id)
-                    }
-                    Some(deepseek_harness::PROVIDER) => {
-                        deepseek_harness::read_preview(session["workspace_ref"].as_str()?, id)
+                        crate::session_service::runtime::claude::question_control(workspace, input)
                     }
                     Some(crate::runtime::acp::managed::OPENCODE_PROVIDER) => {
-                        deepseek_harness::read_preview_for(
-                            crate::runtime::acp::managed::Backend::OpenCode,
-                            session["workspace_ref"].as_str()?,
-                            id,
+                        crate::session_service::runtime::deepseek_harness::question_control(
+                            workspace, input,
                         )
                     }
-                    _ => None,
-                }
-            });
-            if current.is_some() && std::env::var_os("HIMIND_SESSION_STREAM_DIAGNOSTICS").is_some()
-            {
-                use std::sync::atomic::{AtomicBool, Ordering};
-                static DSH: AtomicBool = AtomicBool::new(false);
-                static CODEX: AtomicBool = AtomicBool::new(false);
-                let provider = session["runtime_provider"].as_str();
-                let reported = match provider {
-                    Some(crate::runtime::PROVIDER_BUILTIN) => Some(&DSH),
-                    Some(crate::runtime::PROVIDER_CODEX) => Some(&CODEX),
-                    _ => None,
+                    _ => Err("SESSION_INTERACTION_UNAVAILABLE".into()),
                 };
-                if reported.is_some_and(|reported| !reported.swap(true, Ordering::Relaxed)) {
-                    eprintln!("managed preview reached desktop bridge: {provider:?}");
+                if let Ok(questions) = questions {
+                    result["questions"] = questions;
                 }
             }
-            result["preview"] = json!(current);
         }
         Ok(result)
     })

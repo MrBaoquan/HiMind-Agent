@@ -99,6 +99,15 @@ pub(crate) fn take(session: &str, id: &str) -> Result<String, &'static str> {
     all.remove(id).map(|grant| grant.data).ok_or(EXPIRED)
 }
 
+pub(crate) fn snapshot_for_queue(session: &str, id: &str) -> Result<String, &'static str> {
+    let all = GRANTS.get().ok_or(EXPIRED)?.lock().map_err(|_| EXPIRED)?;
+    let grant = all
+        .get(id)
+        .filter(|grant| grant.session == session && grant.expires > Instant::now())
+        .ok_or(EXPIRED)?;
+    Ok(grant.data.clone())
+}
+
 pub(crate) fn revoke(session: &str, id: &str) -> Result<(), &'static str> {
     let Some(all) = GRANTS.get() else {
         return Ok(());

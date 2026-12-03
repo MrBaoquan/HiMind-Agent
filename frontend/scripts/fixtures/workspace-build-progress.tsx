@@ -135,10 +135,16 @@ api.planExtensionBuild = async (projectIds: unknown) => {
 };
 
 window.workspaceBuildProgressFixture = { currentStage: null };
+const alignment = new URLSearchParams(location.search).has('alignment');
+const workspaces = alignment ? [
+  { ...props.workspaces[0], name: '项目扩展' },
+  { ...props.workspaces[0], root: 'C:/extensions/archives', name: '发布扩展', extension_count: 0 },
+] : props.workspaces;
+const development = <ExtensionDevelopmentPage {...props} workspaces={workspaces} />;
 createRoot(document.getElementById('root')!).render(
   <StrictMode>
     <ConfirmProvider>
-      <ExtensionDevelopmentPage {...props} />
+      {alignment ? <div className="main"><div className="main-content">{development}</div></div> : development}
     </ConfirmProvider>
   </StrictMode>,
 );

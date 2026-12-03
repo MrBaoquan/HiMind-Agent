@@ -1,5 +1,5 @@
 import { createContext, isValidElement, memo, useContext, useEffect, useRef, useState, type ReactNode } from 'react';
-import { Check, ChevronRight, CircleAlert, Copy, FolderOpen, Link2, Pencil, Quote, RotateCcw, Wrench } from 'lucide-react';
+import { Check, ChevronRight, CircleAlert, Copy, CornerUpLeft, FolderOpen, GitFork, History, Link2, PanelRight, Pencil, Quote, RotateCcw, Wrench } from 'lucide-react';
 import Markdown, { type Components } from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import { BusyIndicator } from '../components/BusyIndicator';
@@ -7,14 +7,17 @@ import { copyText } from '../lib/clipboard';
 import { agentApi } from '../services/agentApi';
 import { managedSessions, type ManagedCommandReview, type ManagedEvent, type ManagedFileReview, type ManagedNativeEditReview, type ManagedNativePatchReview, type ManagedWorkflowArtifact } from '../services/managedSessions';
 import { pairManagedActivities } from './managedConversationModel';
-import { readManagedFileReview } from './managedToolReview';
+import { completedToolReview, workflowArtifactFor, type ManagedConversationResult } from './managedToolReview';
 import { managedLocalFilePath, managedLocalResultPath } from './managedLocalResults';
+import { UnifiedDiff } from './ConversationDiff';
+import type { DiffCommentControls } from './conversationReviewComments';
+import { messageReferences, type MessageReference } from './conversationMessageReferences';
 import './ManagedConversationTimeline.css';
 
 const markdownPlugins = [remarkGfm];
 const RevealResultContext = createContext<((path: string) => Promise<void>) | undefined>(undefined);
 
-function RevealResult({ path }: { path: string }) {
+function RevealResult({ path, compact = false }: { path: string; compact?: boolean }) {
   const reveal = useContext(RevealResultContext);
   const [state, setState] = useState('');
   const operation = useRef(0);
@@ -35,9 +38,9 @@ function RevealResult({ path }: { path: string }) {
         : /PATH_INVALID|REPARSE_POINT/.test(detail) ? '此路径无法从对话中打开。' : '未能打开文件夹，请重试。');
     }
   }
-  return <span className="managed-result-action">
+  return <span className={`managed-result-action${compact ? ' is-compact' : ''}`}>
     <button type="button" className="btn" aria-label={`在文件夹中查看：${path}`} title={path} disabled={state === 'opening'} aria-busy={state === 'opening'} onClick={() => void open()}>
-      {state === 'opening' ? <BusyIndicator size={14} /> : <FolderOpen size={14} aria-hidden="true" />}在文件夹中查看
+      {state === 'opening' ? <BusyIndicator size={14} /> : <FolderOpen size={14} aria-hidden="true" />}{compact ? null : '在文件夹中查看'}
     </button>
     <span role="status">{state === 'opening' ? '正在打开文件夹…' : state}</span>
   </span>;
@@ -75,7 +78,9 @@ function CodeBlock({ children }: { children?: ReactNode }) {
   return <CopyableCode code={code.replace(/\n$/, '')} language={raw.className?.match(/^language-([\w+#.-]+)$/)?.[1]}>{children}</CopyableCode>;
 }
 
-function CopyableCode({ code, language, copyLabel = '复制代码', children }: { code: string; language?: string; copyLabel?: string; children?: ReactNode }) {
+function CopyableCode({ code, language, copyLabel = '复制代码', heading, children }: {
+  code: string; language?: string; copyLabel?: string; heading?: ReactNode; children?: ReactNode;
+}) {
   const [result, setResult] = useState<'copied' | 'failed' | null>(null);
   const timer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
   useEffect(() => () => clearTimeout(timer.current), []);
@@ -85,11 +90,11 @@ function CopyableCode({ code, language, copyLabel = '复制代码', children }: 
     clearTimeout(timer.current);
     timer.current = setTimeout(() => setResult(null), 2500);
   }
-  return <div className="managed-markdown-code">
+  return <div className={`managed-markdown-code${heading ? ' managed-review-diff' : ''}`}>
     <div className="managed-markdown-code-bar">
-      <span>{language || '代码'}</span>
-      <button type="button" className="btn" onClick={() => void copy()}>
-        {result === 'copied' ? <Check size={14} aria-hidden="true" /> : <Copy size={14} aria-hidden="true" />}{copyLabel}
+      {heading || <span>{language || '代码'}</span>}
+      <button type="button" className="btn" aria-label={copyLabel} title={heading ? copyLabel : undefined} onClick={() => void copy()}>
+        {result === 'copied' ? <Check size={14} aria-hidden="true" /> : <Copy size={14} aria-hidden="true" />}{heading ? null : copyLabel}
       </button>
     </div>
     <pre>{children}</pre>
@@ -104,15 +109,21 @@ const markdownComponents: Components = {
   table: ({ children }) => <div className="managed-markdown-table"><table>{children}</table></div>,
 };
 
-const AssistantMarkdown = memo(function AssistantMarkdown({ content }: { content: string }) {
+export const AssistantMarkdown = memo(function AssistantMarkdown({ content }: { content: string }) {
   return <div className="managed-markdown">
     <Markdown remarkPlugins={markdownPlugins} components={markdownComponents} skipHtml urlTransform={value => webLink(value) || (managedLocalResultPath(value) ? value : '')}>{content}</Markdown>
   </div>;
 });
 
-function MessageActions({ content, user, onStage, onRegenerate, onLinkArtifact }: {
+function MessageActions({ content, user, onStage, onInsertMessageReference, onRegenerate, onLinkArtifact, onReturnSideReply, onFork, onHandoff, onEditRevert, onRevert }: {
   content: string; user: boolean; onStage?: (mode: 'edit' | 'quote') => void; onRegenerate?: () => void;
   onLinkArtifact?: (button: HTMLButtonElement) => void;
+  onReturnSideReply?: () => void;
+  onInsertMessageReference?: () => void;
+  onFork?: () => void;
+  onHandoff?: () => void;
+  onEditRevert?: () => void;
+  onRevert?: () => void;
 }) {
   const [result, setResult] = useState<'copied' | 'failed' | null>(null);
   const timer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
@@ -128,9 +139,15 @@ function MessageActions({ content, user, onStage, onRegenerate, onLinkArtifact }
       {result === 'copied' ? <Check size={15} aria-hidden="true" /> : <Copy size={15} aria-hidden="true" />}
     </button>
     {onStage ? <button type="button" className="btn btn-icon" aria-label="引用到草稿" title="引用到草稿" onClick={() => onStage('quote')}><Quote size={15} aria-hidden="true" /></button> : null}
+    {onInsertMessageReference ? <button type="button" className="btn btn-icon" aria-label="插入消息引用" title="插入可跳转的消息引用" onClick={onInsertMessageReference}><Link2 size={15} aria-hidden="true" /></button> : null}
     {user && onStage ? <button type="button" className="btn btn-icon" aria-label="编辑后重发" title="编辑后重发" onClick={() => onStage('edit')}><Pencil size={15} aria-hidden="true" /></button> : null}
     {onRegenerate ? <button type="button" className="btn btn-icon" aria-label="重新生成回复" title="重新生成回复（添加一轮对话）" onClick={onRegenerate}><RotateCcw size={15} aria-hidden="true" /></button> : null}
     {onLinkArtifact ? <button type="button" className="btn btn-icon" aria-label="关联工作流产物" title="关联工作流产物" onClick={event => onLinkArtifact(event.currentTarget)}><Link2 size={15} aria-hidden="true" /></button> : null}
+    {onReturnSideReply ? <button type="button" className="btn btn-icon" aria-label="带回来源草稿" title="带回来源草稿" onClick={onReturnSideReply}><CornerUpLeft size={15} aria-hidden="true" /></button> : null}
+    {onFork ? <button type="button" className="btn btn-icon" aria-label="从此轮创建分支" title="从此轮创建分支" onClick={onFork}><GitFork size={15} aria-hidden="true" /></button> : null}
+    {onHandoff ? <button type="button" className="btn btn-icon" aria-label="从此轮交接" title="从此轮交接" onClick={onHandoff}><CornerUpLeft size={15} aria-hidden="true" /></button> : null}
+    {onEditRevert ? <button type="button" className="btn btn-icon" aria-label="编辑并回滚到此轮" title="编辑并回滚到此轮" onClick={onEditRevert}><History size={15} aria-hidden="true" /></button> : null}
+    {onRevert ? <button type="button" className="btn btn-icon" aria-label="回滚到此轮之前" title="回滚到此轮之前" onClick={onRevert}><History size={15} aria-hidden="true" /></button> : null}
     <span role="status">{result === 'copied' ? (user ? '消息已复制' : '回复已复制') : result === 'failed' ? '复制失败，请选中内容后手动复制。' : ''}</span>
   </div>;
 }
@@ -186,30 +203,38 @@ function ToolActivity({ status, label, state, scope }: { status: ActivityStatus;
   </>;
 }
 
-function ToolResult({ sequence, status, summary, children }: {
+function ToolResult({ sequence, status, summary, children, openInSidebar }: {
   sequence: number;
   status: ActivityStatus;
   summary: ReactNode;
   children: () => ReactNode;
+  openInSidebar?: (button: HTMLButtonElement) => void;
 }) {
   const [open, setOpen] = useState(false);
-  return <details className="managed-tool-result" data-sequence={sequence} onToggle={event => setOpen(event.currentTarget.open)}>
+  const disclosure = <details className="managed-tool-result" data-sequence={sequence} onToggle={event => setOpen(event.currentTarget.open)}>
     <summary className="managed-tool-activity" data-outcome={status}>
       {summary}<ChevronRight size={14} aria-hidden="true" className="managed-tool-disclosure" />
     </summary>
     {open ? children() : null}
   </details>;
+  return openInSidebar ? <div className="managed-tool-with-sidebar">
+    {disclosure}
+    <button type="button" className="btn btn-icon managed-tool-sidebar" aria-label="在右侧查看结果"
+      title="在右侧查看结果" onClick={event => openInSidebar(event.currentTarget)}><PanelRight size={16} aria-hidden="true" /></button>
+  </div> : disclosure;
 }
 
-function ResultHeading({ title, meta, path }: { title: string; meta: string; path?: string }) {
+function ResultHeading({ title, meta, path, compact = false }: { title: string; meta: string; path?: string; compact?: boolean }) {
   return <div className="managed-file-review-heading">
     <strong>{title}</strong>
     <span>{meta}</span>
-    {path ? <RevealResult path={path} /> : null}
+    {path ? <RevealResult path={path} compact={compact} /> : null}
   </div>;
 }
 
-function FileReview({ review }: { review: ManagedFileReview }) {
+type TurnCommentControls = Omit<DiffCommentControls, 'path'>;
+
+function FileReview({ review, sidebar = false, comments }: { review: ManagedFileReview; sidebar?: boolean; comments?: TurnCommentControls }) {
   const lines = review.unified_diff.split('\n');
   return <section className="managed-file-review" aria-label={`${review.path} 的文件变更`}>
       <ResultHeading title={review.path} meta={`−${review.removed_lines} / +${review.added_lines} 行`} path={review.path} />
@@ -220,9 +245,9 @@ function FileReview({ review }: { review: ManagedFileReview }) {
       </p>
       {review.truncated ? <p className="managed-file-review-notice" role="note">差异较长，仅显示部分内容。完整文件请在项目中核对。</p> : null}
       {review.unified_diff ? <CopyableCode code={review.unified_diff} language={review.truncated ? '差异预览' : '文件差异'} copyLabel={review.truncated ? '复制预览' : '复制差异'}>
-        <code>{lines.map((line, index) => <span key={index} className={
+        {sidebar ? <UnifiedDiff value={review.unified_diff} comments={comments && { ...comments, path: review.path }} /> : <code>{lines.map((line, index) => <span key={index} className={
           line.startsWith('+') && !line.startsWith('+++') ? 'managed-diff-added' : line.startsWith('-') && !line.startsWith('---') ? 'managed-diff-removed' : undefined
-        }>{line}{index < lines.length - 1 ? '\n' : ''}</span>)}</code>
+        }>{line}{index < lines.length - 1 ? '\n' : ''}</span>)}</code>}
       </CopyableCode> : <p className="managed-file-review-notice">文件内容未变化。</p>}
   </section>;
 }
@@ -241,7 +266,7 @@ function NativeEditReview({ review }: { review: ManagedNativeEditReview }) {
   </section>;
 }
 
-function NativeResultReview({ review }: { review: ManagedCommandReview | ManagedNativePatchReview }) {
+function NativeResultReview({ review, fileIndex, comments }: { review: ManagedCommandReview | ManagedNativePatchReview; fileIndex?: number; comments?: TurnCommentControls }) {
   const isCommand = review.kind === 'command_result';
   return <section className="managed-file-review" aria-label={isCommand ? '命令结果' : '原生文件变更'}>
       {isCommand ? <>
@@ -252,70 +277,129 @@ function NativeResultReview({ review }: { review: ManagedCommandReview | Managed
           {review.output ? <CopyableCode code={review.output} language="原生输出" copyLabel="复制输出"><code>{review.output}</code></CopyableCode>
             : <p className="managed-file-review-notice">没有输出。</p>}
         </div>
-      </> : review.changes.map(({ path, operation, diff }, index) => <div key={index} className="managed-native-fragment">
-        <ResultHeading title={path} meta={{ add: '新增', update: '修改', delete: '删除' }[operation]}
-          path={operation !== 'delete' ? path : undefined} />
-        {diff ? <CopyableCode code={diff} language="原生差异" copyLabel="复制预览"><code>{diff.split('\n').map((line, index, lines) =>
-          <span key={index} className={line.startsWith('+') && !line.startsWith('+++') ? 'managed-diff-added' : line.startsWith('-') && !line.startsWith('---') ? 'managed-diff-removed' : undefined}>{line}{index < lines.length - 1 ? '\n' : ''}</span>
-        )}</code></CopyableCode> : <p className="managed-file-review-notice">执行器未返回差异文本。</p>}
-      </div>)}
+      </> : review.changes.map(({ path, operation, diff }, index) => {
+        if (fileIndex !== undefined && index !== fileIndex) return null;
+        const compact = fileIndex !== undefined;
+        const heading = <ResultHeading title={path} meta={{ add: '新增', update: '修改', delete: '删除' }[operation]}
+          compact={compact} path={operation !== 'delete' ? path : undefined} />;
+        return <div key={index} className="managed-native-fragment">
+          {compact && diff ? <CopyableCode code={diff} copyLabel="复制预览" heading={heading}><UnifiedDiff value={diff} comments={comments && { ...comments, path }} /></CopyableCode> : <>
+            {heading}
+            {diff ? <CopyableCode code={diff} language="原生差异" copyLabel="复制预览"><code>{diff.split('\n').map((line, index, lines) =>
+              <span key={index} className={line.startsWith('+') && !line.startsWith('+++') ? 'managed-diff-added' : line.startsWith('-') && !line.startsWith('---') ? 'managed-diff-removed' : undefined}>{line}{index < lines.length - 1 ? '\n' : ''}</span>
+            )}</code></CopyableCode> : <p className="managed-file-review-notice">执行器未返回差异文本。</p>}
+          </>}
+        </div>;
+      })}
       {review.truncated ? <p className="managed-file-review-notice" role="note">内容较长，仅显示部分内容。</p> : null}
   </section>;
 }
 
-export function ManagedConversationPreview({ content, provider }: { content: string; provider: string }) {
+export function ManagedResultContent({ result, fileIndex, onRevealResult, onOpenWorkflowRun, comments }: {
+  result: ManagedConversationResult;
+  fileIndex?: number;
+  onRevealResult?: (path: string) => Promise<void>;
+  onOpenWorkflowRun?: (runId: string) => void;
+  comments?: TurnCommentControls;
+}) {
+  return <RevealResultContext.Provider value={onRevealResult}>
+    {result.kind === 'artifact' ? <WorkflowArtifactReview row={result.row} artifact={result.artifact} onOpen={onOpenWorkflowRun} />
+      : result.review.kind === 'file_change' ? <FileReview review={result.review} sidebar comments={comments} />
+      : result.review.kind === 'file_edit' ? <NativeEditReview review={result.review} />
+      : <NativeResultReview review={result.review} fileIndex={fileIndex} comments={comments} />}
+  </RevealResultContext.Provider>;
+}
+
+export function ManagedConversationPreview({ content, continuation, provider }: { content: string; continuation?: string | null; provider: string }) {
   return <article className="assistant managed-conversation-preview" aria-live="off">
     <strong className="managed-message-author">{provider} · 生成中</strong>
     <AssistantMarkdown content={content} />
+    {continuation ? <>
+      <p className="managed-markdown-notice">中段将在回复完成后显示。</p>
+      <AssistantMarkdown content={continuation} />
+    </> : null}
   </article>;
 }
 
-export const ManagedConversationTimeline = memo(function ManagedConversationTimeline({ entries, provider, activeTurn, onRevealResult, onStageMessage, regenerate, onLinkArtifact, onOpenWorkflowRun }: {
+export const ManagedConversationTimeline = memo(function ManagedConversationTimeline({ entries, provider, activeTurn, onRevealResult, onStageMessage, onInsertMessageReference, onLocateMessageReference, regenerate, onLinkArtifact, onOpenWorkflowRun, onOpenResult, onReturnSideReply, onFork, onHandoff, onEditRevert, onRevert, completedTurns }: {
   entries: ManagedEvent[];
   provider: string;
   activeTurn: string;
   onRevealResult?: (path: string) => Promise<void>;
   onStageMessage?: (row: ManagedEvent, mode: 'edit' | 'quote') => void;
+  onInsertMessageReference?: (row: ManagedEvent) => void;
+  onLocateMessageReference?: (reference: MessageReference) => void;
   regenerate?: { answerSequence: number; run: () => void };
   onLinkArtifact?: (row: ManagedEvent, button: HTMLButtonElement) => void;
   onOpenWorkflowRun?: (runId: string) => void;
+  onOpenResult?: (sequence: number, button: HTMLButtonElement) => void;
+  onReturnSideReply?: (row: ManagedEvent) => void;
+  onFork?: (turn: string) => void;
+  onHandoff?: (turn: string) => void;
+  onEditRevert?: (row: ManagedEvent) => void;
+  onRevert?: (turn: string) => void;
+  completedTurns?: ReadonlySet<string>;
 }) {
   const { pairs, consumed } = pairManagedActivities(entries);
-  return <RevealResultContext.Provider value={onRevealResult}>
-    {entries.map(row => {
+  const visibleRows = entries.filter(row => !consumed.has(row.sequence));
+  function linkedMessage(content: string) {
+    if (!onLocateMessageReference) return content;
+    const parts: ReactNode[] = [];
+    let offset = 0;
+    for (const reference of messageReferences(content)) {
+      parts.push(content.slice(offset, reference.start), <button key={reference.start} type="button" className="btn conversation-message-reference"
+        onClick={() => onLocateMessageReference(reference)} title="定位引用的消息">消息 #{reference.sequence}</button>);
+      offset = reference.end;
+    }
+    return [...parts, content.slice(offset)];
+  }
+  function renderRow(row: ManagedEvent) {
       const { session_id, sequence, event } = row;
-      if (consumed.has(sequence)) return null;
       const { event_type: kind, payload, turn_id: turn } = event;
       const stage = onStageMessage ? (mode: 'edit' | 'quote') => onStageMessage(row, mode) : undefined;
+      const stamp = new Date(/^\d+$/.test(row.observed_at) ? Number(row.observed_at) * 1000 : row.observed_at);
       if (kind === 'message.user') return <article key={sequence} data-sequence={sequence} className="user">
         <strong className="managed-message-author">你</strong>
+        {Number.isNaN(stamp.getTime()) ? null : <time className="managed-prompt-time" dateTime={stamp.toISOString()}>{stamp.toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit' })}</time>}
         <div className="managed-user-bubble">
-          <p className="managed-message-text">{payload.content}</p>
+          <p className="managed-message-text">{linkedMessage(payload.content ?? '')}</p>
           {payload.image_count ? <small className="managed-message-attachment">包含 {payload.image_count} 张图片</small> : null}
         </div>
-        {payload.content ? <MessageActions content={payload.content} user onStage={stage} /> : null}
+        {payload.content ? <MessageActions content={payload.content} user onStage={stage}
+          onInsertMessageReference={onInsertMessageReference ? () => onInsertMessageReference(row) : undefined}
+          onEditRevert={onEditRevert && turn && completedTurns?.has(turn) && !payload.image_count ? () => onEditRevert(row) : undefined}
+          onRevert={onRevert && turn && completedTurns?.has(turn) ? () => onRevert(turn) : undefined} /> : null}
       </article>;
       if (kind === 'message.assistant') return <article key={sequence} data-sequence={sequence} className="assistant">
-        <strong className="managed-message-author">{provider}</strong>
+        <strong className="managed-message-author sr-only">{provider}</strong>
         <AssistantMarkdown content={payload.content ?? ''} />
         {payload.content ? <MessageActions content={payload.content} user={false} onStage={stage}
+          onInsertMessageReference={onInsertMessageReference ? () => onInsertMessageReference(row) : undefined}
           onRegenerate={regenerate?.answerSequence === sequence ? regenerate.run : undefined}
+          onReturnSideReply={onReturnSideReply && turn && completedTurns?.has(turn) ? () => onReturnSideReply(row) : undefined}
+          onFork={onFork && turn && completedTurns?.has(turn) ? () => onFork(turn) : undefined}
+          onHandoff={onHandoff && turn && completedTurns?.has(turn) ? () => onHandoff(turn) : undefined}
           onLinkArtifact={turn && onLinkArtifact ? button => onLinkArtifact(row, button) : undefined} /> : null}
       </article>;
       if (kind === 'host.workflow_artifact') {
-        const artifact = payload.artifact;
-        if (!artifact || !event.provider_event_id.startsWith('host:workflow-artifact:') || !/^[a-f0-9]{64}$/.test(artifact.sha256)) return null;
+        const artifact = workflowArtifactFor(row);
+        if (!artifact) return null;
         const activity = <ToolActivity status="ended" label={artifact.name} state="由你关联" scope="工作流产物" />;
-        return <ToolResult key={sequence} sequence={sequence} status="ended" summary={activity}>
+        return <ToolResult key={sequence} sequence={sequence} status="ended" summary={activity}
+          openInSidebar={onOpenResult ? button => onOpenResult(sequence, button) : undefined}>
           {() => <WorkflowArtifactReview row={row} artifact={artifact} onOpen={onOpenWorkflowRun} />}
         </ToolResult>;
       }
-      const completion = pairs.get(sequence)?.event.payload;
+      if (kind === 'context.compaction.completed') return <div key={sequence} data-sequence={sequence}>
+        <ToolActivity status="ended" label="上下文压缩" state="已完成" />
+      </div>;
+      const paired = pairs.get(sequence);
+      const completion = paired?.event.payload;
       const unmatchedStart = !completion && kind === 'tool.started';
       const running = unmatchedStart && activeTurn === turn && Boolean(payload.activity_id);
       const outcome = completion?.outcome ?? payload.outcome;
-      const observedReview = completion || kind === 'tool.completed' ? readManagedFileReview(completion?.review ?? payload.review) : null;
-      const review = outcome === 'succeeded' || observedReview?.kind === 'command_result' ? observedReview : null;
+      const review = completion ? completedToolReview(completion, payload)
+        : kind === 'tool.completed' ? completedToolReview(payload) : null;
       const command = review?.kind === 'command_result' ? review : null;
       const commandState = command ? (command.exit_code === null ? '退出码未知' : `退出码 ${command.exit_code}`) : undefined;
       let status: ActivityStatus = 'ended';
@@ -356,7 +440,8 @@ export const ManagedConversationTimeline = memo(function ManagedConversationTime
           break;
       }
       const activity = <ToolActivity status={status} label={label} state={state} scope={scope} />;
-      if (review) return <ToolResult key={`${session_id}:${sequence}`} sequence={sequence} status={status} summary={activity}>
+      if (review) return <ToolResult key={`${session_id}:${sequence}`} sequence={sequence} status={status} summary={activity}
+        openInSidebar={onOpenResult && review.kind !== 'command_result' ? button => onOpenResult(paired?.sequence ?? sequence, button) : undefined}>
         {() => review.kind === 'file_change' ? <FileReview review={review} />
           : review.kind === 'file_edit' ? <NativeEditReview review={review} />
           : <NativeResultReview review={review} />}
@@ -364,6 +449,41 @@ export const ManagedConversationTimeline = memo(function ManagedConversationTime
       return <div key={`${session_id}:${sequence}`} data-sequence={sequence} className="managed-tool-activity" data-outcome={status}>
         {activity}
       </div>;
-    })}
+  }
+  const timeline: ReactNode[] = [];
+  let completed: Array<{ row: ManagedEvent; hasResult: boolean }> = [];
+  let deliveries: typeof completed = [];
+  function flushDeliveries() {
+    timeline.push(...deliveries.map(({ row }) => renderRow(row)));
+    deliveries = [];
+  }
+  function flushCompleted() {
+    const ordinary = completed.filter(step => !step.hasResult);
+    if (ordinary.length > 1) {
+      timeline.push(<details className="managed-turn-process" key={ordinary[0].row.sequence}>
+        <summary data-sequence={ordinary[0].row.sequence}><ChevronRight size={13} aria-hidden="true" />执行过程 · {completed.length} 步</summary>
+        {ordinary.map(({ row }) => renderRow(row))}
+      </details>);
+      deliveries.push(...completed.filter(step => step.hasResult));
+    } else {
+      timeline.push(...completed.map(({ row }) => renderRow(row)));
+    }
+    completed = [];
+  }
+  for (const row of visibleRows) {
+    const { event } = row;
+    const completion = pairs.get(row.sequence)?.event.payload ?? (event.event_type === 'tool.completed' ? event.payload : undefined);
+    const review = completion && completedToolReview(completion, event.payload);
+    const quietStep = Boolean(event.turn_id && event.turn_id !== activeTurn && completion?.outcome === 'succeeded' && review?.kind !== 'command_result');
+    if (!quietStep || completed[0]?.row.event.turn_id !== event.turn_id) flushCompleted();
+    if (deliveries.length && (event.turn_id !== deliveries[0].row.event.turn_id || event.event_type === 'message.user')) flushDeliveries();
+    if (quietStep) completed.push({ row, hasResult: Boolean(review) });
+    else timeline.push(renderRow(row));
+    if (event.event_type === 'message.assistant') flushDeliveries();
+  }
+  flushCompleted();
+  flushDeliveries();
+  return <RevealResultContext.Provider value={onRevealResult}>
+    {timeline}
   </RevealResultContext.Provider>;
 });

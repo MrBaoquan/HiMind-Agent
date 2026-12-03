@@ -22,7 +22,7 @@ pub(crate) struct NativeModel {
 #[path = "codex_models_test_support.rs"]
 pub(crate) mod test_support;
 
-fn identifier(value: &str) -> bool {
+pub(crate) fn valid_identifier(value: &str) -> bool {
     !value.is_empty()
         && value.len() <= 160
         && value.as_bytes()[0].is_ascii_alphanumeric()
@@ -88,7 +88,10 @@ fn discover_with_command(
             if hidden {
                 continue;
             }
-            let Some(model) = item["model"].as_str().filter(|model| identifier(model)) else {
+            let Some(model) = item["model"]
+                .as_str()
+                .filter(|model| valid_identifier(model))
+            else {
                 return Err("CODEX_MODEL_CATALOG_INVALID".into());
             };
             let label = item["displayName"]

@@ -1,6 +1,6 @@
 // Browser-only UI fixture. Never used as production or native-runtime evidence.
 import { createRoot } from 'react-dom/client';
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import '../../styles.css';
 import { ConfirmProvider } from '../../src/components/ConfirmDialog';
 import { Shell } from '../../src/components/Shell';
@@ -9,16 +9,29 @@ import { BuiltinAiPage } from '../../src/pages/BuiltinAiPage';
 import { BuiltinAiProjectConversations } from '../../src/pages/BuiltinAiProjectConversations';
 import { WorkspaceConversationPanel } from '../../src/pages/WorkspaceConversationPanel';
 import { WorkspaceRegistryPage } from '../../src/pages/WorkspaceRegistryPage';
-import { agentApi } from '../../src/services/agentApi';
-import { managedSessions, type ManagedCatalog, type ManagedEvent, type ManagedExecutorRecord, type ManagedPreview, type ManagedReceipt, type ManagedSession } from '../../src/services/managedSessions';
+import { WorkPage } from '../../src/pages/WorkPage';
+import { agentApi, type BuiltinAiWorkspaceTarget } from '../../src/services/agentApi';
+import { managedSessions, type ManagedCatalog, type ManagedEvent, type ManagedExecutorRecord, type ManagedInboxItem, type ManagedPreview, type ManagedReceipt, type ManagedSession } from '../../src/services/managedSessions';
 import { managedConversation } from '../../src/pages/managedConversationModel';
+import type { ConversationWorkSnapshot } from '../../src/work/conversationActions';
 
 const storage = 'managed-conversation-browser-backend';
+const queueEnabled = new URLSearchParams(location.search).has('queue');
 const isV03 = new URLSearchParams(location.search).has('v03');
-const fixtureProjectName = isV03 ? 'HiMind-Agent' : '项目会话夹具';
-type Backend = { sessions: ManagedSession[]; events: ManagedEvent[]; receipts: Record<string, ManagedReceipt>; interrupted: string[]; executionAccess?: Record<string, string>; runtimeInstances?: Record<string, string>; organization?: Record<string, { title?: string; pinned?: boolean; archived?: boolean; deleted?: boolean }> };
+const workspacePreview = new URLSearchParams(location.search).has('workspace-preview');
+const livePreview = new URLSearchParams(location.search).has('live-preview');
+const streamTiming = new URLSearchParams(location.search).get('stream-timing');
+const approvalPreview = new URLSearchParams(location.search).has('approval-preview');
+const sideChatPreview = new URLSearchParams(location.search).has('side-chat');
+const nativeForkPreview = new URLSearchParams(location.search).has('native-fork');
+const nativeRevertPreview = new URLSearchParams(location.search).has('native-revert');
+const acpCommandsPreview = new URLSearchParams(location.search).has('acp-commands');
+const contextStress = new URLSearchParams(location.search).has('context-stress');
+const fixtureProjectName = contextStress ? '项目看板 · 跨团队交付与版本管理 · 需要完整保留的长项目名称' : workspacePreview || new URLSearchParams(location.search).has('alignment-project') ? '项目看板' : isV03 ? 'HiMind-Agent' : '项目会话夹具';
+type Backend = { sessions: ManagedSession[]; events: ManagedEvent[]; receipts: Record<string, ManagedReceipt>; interrupted: string[]; inbox?: ManagedInboxItem[]; pauses?: Record<string, string>; executionAccess?: Record<string, string>; runtimeInstances?: Record<string, string>; organization?: Record<string, { title?: string; pinned?: boolean; archived?: boolean; deleted?: boolean; updated_at?: string }>; sideChats?: Record<string, string> };
 const backend: Backend = JSON.parse(localStorage.getItem(storage) || 'null') || { sessions: [], events: [], receipts: {}, interrupted: [] };
 const previews = new Map<string, ManagedPreview>();
+const timingStreams = new Map<string, { id: string; size: number }>();
 const rejected = new Set<string>();
 const pastedImages = new Map<string, string>();
 function recordImageAction(action: 'issued' | 'consumed' | 'released' | 'replaced', session: string, grant: string) {
@@ -29,7 +42,105 @@ function save() { localStorage.setItem(storage, JSON.stringify(backend)); }
 function append(session: string, type: string, turn: string, content = '', payload: ManagedEvent['event']['payload'] = {}) {
   const sequence = backend.events.filter(event => event.session_id === session).length + 1;
   backend.events.push({ session_id: session, sequence, observed_at: '1794981081', event: { provider_event_id: `${session}-${sequence}`, event_type: type, turn_id: turn, payload: { content, ...payload } } }); save();
+  if (livePreview) window.dispatchEvent(new CustomEvent('fixture-conversation-changed', { detail: session }));
 }
+if (acpCommandsPreview) {
+  const sessionId = 'managed:acp-command-preview';
+  if (!backend.sessions.some(session => session.session_id === sessionId)) {
+    backend.sessions.unshift({ session_id: sessionId, runtime_provider: 'acp.opencode',
+      workspace_ref: 'C:/fixture/dashboard-web', project_id: 'fixture-project', provider_session_id: 'acp-command-preview' });
+    (backend.organization ||= {})[sessionId] = { title: 'OpenCode 原生指令' };
+    save();
+  }
+  managedSessions.acpCommands = async session => session === sessionId
+    ? [{ name: 'summarize', description: '整理当前工作', argument_hint: '主题', revision: '1'.repeat(64) },
+      { name: 'review', description: '生成审阅摘要', revision: '2'.repeat(64) }] : [];
+  managedSessions.runAcpCommand = async (session, request, content, revision) => {
+    if (session !== sessionId) throw new Error('SESSION_COMMAND_UNSUPPORTED');
+    if (fixtureTurn(session).active_turn) throw new Error('SESSION_COMMAND_BUSY');
+    const previous = backend.receipts[request];
+    if (previous) return previous;
+    const item: ManagedInboxItem = { inbox_id: (backend.inbox?.length ?? 0) + 1, item_id: 'acp-' + request,
+      request_id: request, session_id: session, content, native_command: 'acp', editable: false,
+      state: 'queued', revision: 1, created_at: 1, updated_at: 1 };
+    (backend.inbox ||= []).push(item);
+    const receipt: ManagedReceipt = { session: backend.sessions.find(row => row.session_id === session)!,
+      request_id: request, delivery_state: 'queued', inbox_item: { ...item } };
+    backend.receipts[request] = receipt;
+    save();
+    window.setTimeout(() => {
+      if (sessionStorage.getItem('fixture-acp-command-withdrawn') === revision) {
+        item.state = 'failed';
+        item.command_error = 'SESSION_COMMAND_STALE';
+        (backend.pauses ||= {})[session] = 'failed';
+        save();
+        window.dispatchEvent(new CustomEvent('fixture-conversation-changed', { detail: session }));
+        return;
+      }
+      item.state = 'completed';
+      const turn = 'acp-turn-' + item.inbox_id;
+      append(session, 'turn.started', turn);
+      append(session, 'message.user', turn, content);
+      append(session, 'message.assistant', turn, '已运行执行器原生指令。');
+      append(session, 'turn.completed', turn);
+    }, 150);
+    return receipt;
+  };
+}
+function fixtureInbox(id: string) {
+  const items = (backend.inbox || []).filter(item => item.session_id === id &&
+    (['queued', 'dispatching', 'delivery_unknown', 'failed'].includes(item.state) || item.native_command === 'compact' && item.state === 'accepted'));
+  const unknown = items.find(item => item.state === 'delivery_unknown');
+  return { items, paused_reason: backend.pauses?.[id], active_item_id: unknown?.item_id };
+}
+window.addEventListener('fixture-seed-failed-attachment', () => {
+  const session = backend.sessions.find(item => item.session_id === 'managed:workspace-preview');
+  if (!session) return;
+  const inbox = backend.inbox ||= [];
+  inbox.push({ inbox_id: 900, item_id: 'failed-image-recovery', session_id: session.session_id,
+    request_id: 'failed-image-request', content: '检查刚才选的截图', editable: false, had_attachments: true,
+    state: 'failed', revision: 1, created_at: 1, updated_at: 1 });
+  save();
+  window.dispatchEvent(new CustomEvent('fixture-conversation-changed', { detail: session.session_id }));
+});
+function advanceFixtureInbox(id: string) {
+  if (!queueEnabled || fixtureTurn(id).active_turn || backend.pauses?.[id]) return;
+  if (fixtureInbox(id).items.some(item => item.steer_request_id)) return;
+  if (fixtureInbox(id).items.some(item => item.native_command === 'compact' && item.state === 'accepted')) return;
+  const item = fixtureInbox(id).items.find(row => row.state === 'queued');
+  if (!item) return;
+  item.state = 'accepted';
+  item.turn_id = 'queue-turn-' + item.inbox_id;
+  backend.receipts[item.request_id] = { session: backend.sessions.find(session => session.session_id === id)!, request_id: item.request_id, turn_id: item.turn_id, delivery_state: 'accepted' };
+  append(id, 'turn.started', item.turn_id);
+  append(id, 'message.user', item.turn_id, item.content);
+}
+window.addEventListener('fixture-compact-complete', () => {
+  const item = backend.inbox?.find(row => row.native_command === 'compact' && row.state === 'accepted');
+  if (!item) return;
+  item.state = 'completed';
+  const id = item.session_id, turn = `compact-turn-${item.inbox_id}`;
+  append(id, 'turn.started', turn);
+  append(id, 'context.compaction.completed', turn);
+  append(id, 'turn.completed', turn);
+  advanceFixtureInbox(id);
+});
+window.addEventListener('fixture-queue-complete', () => {
+  const id = backend.sessions[0]?.session_id;
+  if (!id) return;
+  const turn = fixtureTurn(id).active_turn;
+  if (turn) append(id, 'turn.completed', turn);
+  advanceFixtureInbox(id);
+});
+window.addEventListener('fixture-queue-unknown', () => {
+  const id = backend.sessions[0]?.session_id;
+  if (!id) return;
+  const item = fixtureInbox(id).items.find(row => row.state === 'queued');
+  if (!item) return;
+  item.state = 'delivery_unknown';
+  (backend.pauses ||= {})[id] = 'delivery_unknown';
+  save();
+});
 agentApi.startBuiltinAiSession = async () => { sessionStorage.setItem('fixture-retired-start-called', 'true'); throw new Error('Retired transport must never start'); };
 agentApi.openExternalUrl = async url => { sessionStorage.setItem('fixture-opened-external-url', url); };
 agentApi.listWorkspaceCandidates = async () => ({ candidates: [] });
@@ -57,7 +168,90 @@ agentApi.acpRuntimeProfiles = async () => {
   }
 };
 agentApi.probeAcpRuntimeProfile = async () => { sessionStorage.setItem('fixture-unexpected-probe', 'true'); throw new Error('Passive selection must never probe'); };
-const fixturePaths = [{ id: 'fixture-path', project_id: 'fixture-project', path: 'C:/fixture/项目目录', role: 'root', source: 'fixture', confidence: 'verified', created_at: '1' }];
+const fixturePaths = [{ id: 'fixture-path', project_id: 'fixture-project', path: contextStress ? 'C:/工作区/跨团队交付/版本管理/包含很长名称的子目录/dashboard-web' : workspacePreview ? 'C:/fixture/dashboard-web' : 'C:/fixture/项目目录', role: 'root', source: 'fixture', confidence: 'verified', created_at: '1' }];
+if (contextStress) fixturePaths.push({ ...fixturePaths[0], id: 'fixture-second-path', path: 'C:/工作区/跨团队交付/另一个工作目录' });
+if (workspacePreview && !backend.sessions.some(session => session.session_id === 'managed:workspace-preview')) {
+  const session_id = 'managed:workspace-preview';
+  const turn = session_id + ':release';
+  backend.sessions.unshift({ session_id, runtime_provider: 'personal.codex', workspace_ref: fixturePaths[0].path, project_id: 'fixture-project', provider_session_id: 'workspace-preview' });
+  backend.organization = { ...backend.organization, [session_id]: { title: '发布前检查' } };
+  append(session_id, 'message.user', turn, '先核对发布配置，准备构建前检查。');
+  append(session_id, 'turn.started', turn);
+  for (const label of ['读取发布配置', '核对构建目标']) {
+    append(session_id, 'tool.completed', turn, '', { label, outcome: 'succeeded' });
+  }
+  append(session_id, 'tool.completed', turn, '', { label: '更新构建检查', outcome: 'succeeded', review: {
+    version: 1, kind: 'native_patch', origin: 'codex', truncated: false, changes: [
+      { path: 'scripts/verify-release.mjs', operation: 'update', diff: '@@ -1 +1,2 @@\n await verifyBuild();\n+await verifyArtifacts();' },
+      { path: 'config/release.json', operation: 'update', diff: '@@ -1,3 +1,3 @@\n {\n-  "verifyArtifacts": false\n+  "verifyArtifacts": true\n }' },
+    ],
+  } });
+  append(session_id, 'message.assistant', turn, '构建检查已更新。发布前还需跑一次应用构建并核对安装包清单。');
+  append(session_id, 'turn.completed', turn);
+  localStorage.setItem('workspace-conversation-ui.v1:fixture-project', JSON.stringify({
+    version: 1, selectedSessionId: session_id, drafts: {}, reading: {},
+  }));
+}
+if (workspacePreview && !backend.sessions.some(session => session.session_id === 'managed:workspace-preview-followup')) {
+  const session_id = 'managed:workspace-preview-followup';
+  backend.sessions.push({ session_id, runtime_provider: 'personal.codex', workspace_ref: fixturePaths[0].path,
+    project_id: 'fixture-project', provider_session_id: 'workspace-preview-followup' });
+  backend.organization = { ...backend.organization, [session_id]: { title: '优化项目筛选体验' } };
+  append(session_id, 'message.user', session_id, '检查项目列表里的筛选条件。');
+  append(session_id, 'message.assistant', session_id, '先确认当前筛选规则，再核对切换项目后是否保留用户选择。');
+  append(session_id, 'turn.completed', session_id);
+}
+if (new URLSearchParams(location.search).has('reading-polish')) {
+  const session = 'managed:workspace-preview';
+  if (!backend.events.some(row => row.event.turn_id === 'reading-polish-1')) {
+    for (let i = 1; i <= 90; i++) {
+      const turn = 'reading-polish-' + i;
+      append(session, 'message.user', turn, `阅读回归 ${String(i).padStart(3, '0')}`);
+      append(session, 'message.assistant', turn, '这一条用于验证滚动位置、历史定位和最新消息跟随。\n\n' + '保留工作区和草稿，向上阅读时不跳回底部。'.repeat(5));
+      append(session, 'turn.completed', turn);
+    }
+  }
+  window.addEventListener('fixture-polish-message', () => {
+    const turn = 'reading-incoming-' + Date.now();
+    append(session, 'message.assistant', turn, '新增消息：验证阅读历史时保持位置，以及回到底部后重新跟随。');
+    append(session, 'turn.completed', turn);
+    window.dispatchEvent(new CustomEvent('fixture-conversation-changed', { detail: session }));
+  });
+}
+if (nativeForkPreview && !sessionStorage.getItem('fixture-applied-revert') && !backend.events.some(row => row.event.turn_id === 'fixture-later-native-turn')) {
+  const session = 'managed:workspace-preview';
+  append(session, 'turn.started', 'fixture-later-native-turn');
+  append(session, 'message.user', 'fixture-later-native-turn', '验证撤回边界');
+  append(session, 'message.assistant', 'fixture-later-native-turn', '只留在来源会话的后续回复');
+  append(session, 'turn.completed', 'fixture-later-native-turn');
+}
+if (nativeRevertPreview) {
+  managedSessions.revertConversation = async (id, request, turn) => {
+    const saved = JSON.parse(sessionStorage.getItem('fixture-applied-revert') || 'null');
+    if (saved && saved.request_id === request) return saved;
+    if (!turn) throw new Error('SESSION_REQUEST_NOT_FOUND');
+    const boundary = backend.events.find(row => row.session_id === id && row.event.turn_id === turn);
+    if (!boundary) throw new Error('SESSION_REVERT_BOUNDARY_CHANGED');
+    backend.events = backend.events.filter(row => row.session_id !== id || row.sequence < boundary.sequence);
+    const receipt = { session_id: id, request_id: request, removed_count: 1 };
+    sessionStorage.setItem('fixture-applied-revert', JSON.stringify(receipt));
+    save();
+    if (new URLSearchParams(location.search).has('revert-reply-lost')) throw new Error('SESSION_REVERT_OUTCOME_UNCERTAIN');
+    return receipt;
+  };
+}
+if (workspacePreview && livePreview && !sessionStorage.getItem('fixture-preview-interaction-seeded')) {
+  const id = 'managed:workspace-preview';
+  append(id, 'turn.started', 'preview-question');
+  append(id, 'message.user', 'preview-question', '整理一份可以直接发给团队的发布检查单。');
+  sessionStorage.setItem('fixture-preview-interaction-seeded', '1');
+}
+if (workspacePreview && livePreview && approvalPreview && !sessionStorage.getItem('fixture-preview-command-seeded')) {
+  const id = 'managed:workspace-preview';
+  append(id, 'turn.started', 'preview-command');
+  append(id, 'message.user', 'preview-command', '检查当前工作区的 Git 状态。');
+  sessionStorage.setItem('fixture-preview-command-seeded', '1');
+}
 if (isV03 && !new URLSearchParams(location.search).has('v03-fresh') && !localStorage.getItem(storage)) {
   const threads = [
     {
@@ -93,6 +287,61 @@ if (new URLSearchParams(location.search).has('multiple-projects')) {
   fixtureRegistry.projects.push({ id: 'other-project', name: '另一个项目', aliases: [] } as never);
   fixtureRegistry.workspaces.push({ ...fixturePaths[0], id: 'other-path', project_id: 'other-project', path: 'C:/other/project' });
 }
+if (workspacePreview) {
+  const previewProjects = [
+    { id: 'preview-release', name: '交付工具' },
+    { id: 'preview-integrations', name: '集成测试' },
+    { id: 'preview-design', name: '设计资料' },
+  ];
+  for (const project of previewProjects) {
+    fixtureRegistry.projects.push({ ...project, aliases: [] } as never);
+    fixtureRegistry.workspaces.push({ ...fixturePaths[0], id: `path:${project.id}`, project_id: project.id, path: `C:/fixture/${project.id}` });
+  }
+  const addPreviewThread = (id: string, title: string, updated_at: string, pinned = false) => {
+    const session_id = `managed:${id}`;
+    if (backend.sessions.some(session => session.session_id === session_id)) return;
+    backend.sessions.push({ session_id, runtime_provider: 'personal.codex', workspace_ref: 'C:/fixture/preview-release',
+      project_id: 'preview-release', provider_session_id: id });
+    backend.organization ??= {};
+    backend.organization[session_id] = { title, updated_at, pinned };
+    append(session_id, 'message.user', `turn:${id}`, title);
+    append(session_id, 'message.assistant', `turn:${id}`, `已整理「${title}」的检查记录。`);
+    append(session_id, 'turn.completed', `turn:${id}`);
+  };
+  addPreviewThread('preview-release-notes', '整理安装包发布说明', '1794981079');
+  addPreviewThread('preview-release-checklist', '部署回滚清单', '1794981078', true);
+  if (new URLSearchParams(location.search).has('project-history-stress')) {
+    for (let i = 1; i <= 101; i += 1) {
+      addPreviewThread(`preview-release-build-${i}`, `交付构建记录 ${i}`, String(1794981100 + i));
+    }
+  }
+  save();
+}
+const craftProjects = Number(new URLSearchParams(location.search).get('craft-projects') || 0);
+if (workspacePreview && craftProjects) {
+  for (let i = fixtureRegistry.projects.length; i < craftProjects; i++) fixtureRegistry.projects.push({ id: 'craft-project-' + i,
+    name: '项目 ' + String(i).padStart(2, '0') + ' · 较长的中文项目名称', aliases: [], updated_at: String(i) } as never);
+  for (let i = 0; i < (craftProjects >= 50 ? 32 : 8); i++) {
+    const session_id = 'managed:craft-recent-' + i;
+    if (backend.sessions.some(session => session.session_id === session_id)) continue;
+    backend.sessions.push({ session_id, runtime_provider: 'personal.codex', workspace_ref: 'C:/fixture/preview-release',
+      project_id: 'preview-release', provider_session_id: 'craft-recent-' + i });
+    (backend.organization ||= {})[session_id] = { title: '最近工作记录 ' + i, updated_at: String(1794981200 + i) };
+  }
+  save();
+}
+if (new URLSearchParams(location.search).has('section-preview')) {
+  fixtureRegistry.projects.push({ id: 'section-child', name: '视频流程', parent_id: 'fixture-project', aliases: [], updated_at: '9999999999' } as never);
+  fixtureRegistry.workspaces.push({ ...fixturePaths[0], id: 'section-child-path', project_id: 'section-child', path: 'C:/fixture/video-flow' });
+  if (!backend.sessions.some(session => session.session_id === 'managed:section-child')) {
+    backend.sessions.push({ session_id: 'managed:section-child', runtime_provider: 'personal.codex', provider_session_id: 'section-child', project_id: 'section-child', workspace_ref: 'C:/fixture/video-flow' });
+    (backend.organization ||= {})['managed:section-child'] = { title: '剪辑流程检查', updated_at: '1794981111' };
+    append('managed:section-child', 'message.user', 'section-turn', '核对剪辑流程');
+    append('managed:section-child', 'message.assistant', 'section-turn', '剪辑流程可用。');
+    append('managed:section-child', 'turn.completed', 'section-turn');
+    save();
+  }
+}
 agentApi.pickWorkspaceDirectory = async () => ({ path: new URLSearchParams(location.search).has('registered-folder') ? fixturePaths[0].path + '/已有子目录' : 'C:/新目录/我的项目' });
 agentApi.upsertWorkspaceProject = async input => {
   sessionStorage.setItem('fixture-register-input', JSON.stringify(input));
@@ -113,7 +362,23 @@ agentApi.workspaceRegistry = async () => {
   }
   return { ...fixtureRegistry, tree: fixtureRegistry.projects.map(project => ({ project, paths: fixtureRegistry.workspaces.filter(path => path.project_id === project.id), children: [] })) };
 };
+managedSessions.gitWorkspaces = async project => {
+  if (!new URLSearchParams(location.search).has('git-workspaces') || project !== 'fixture-project') return { workspaces: [], incomplete: false };
+  return { workspaces: [
+    { path: fixturePaths[0].path, main: true, branch: 'trunk', external: false, locked: false, target_path: null, target_branch: null },
+    { path: 'C:/fixture/linked-workspace', main: false, branch: 'feature/linked', external: true, locked: false, target_path: fixturePaths[0].path, target_branch: 'trunk' },
+  ], incomplete: false };
+};
+managedSessions.gitWorkspaceStatus = async (_project, workspace) => {
+  const calls = JSON.parse(sessionStorage.getItem('fixture-git-status-reads') || '[]');
+  sessionStorage.setItem('fixture-git-status-reads', JSON.stringify([...calls, workspace]));
+  return { has_local_changes: workspace !== fixturePaths[0].path, has_submodules: false, ahead: null, behind: null };
+};
 managedSessions.list = async input => {
+  if (new URLSearchParams(location.search).has('section-preview')) {
+    const calls = JSON.parse(sessionStorage.getItem('fixture-directory-reads') || '[]');
+    sessionStorage.setItem('fixture-directory-reads', JSON.stringify([...calls, input]));
+  }
   if (new URLSearchParams(location.search).has('hold-catalog') && !sessionStorage.getItem('fixture-catalog-released')) {
     await new Promise(resolve => window.addEventListener('fixture-release-catalog', resolve, { once: true }));
     sessionStorage.setItem('fixture-catalog-released', 'true');
@@ -124,16 +389,25 @@ managedSessions.list = async input => {
   }
   const summaries: ManagedCatalog['summaries'] = Object.fromEntries(backend.sessions.map(session => {
     const organization = backend.organization?.[session.session_id];
-    return [session.session_id, { title: organization?.title || backend.events.find(event => event.session_id === session.session_id && event.event.event_type === 'message.user')?.event.payload.content || null, created_at: '1794981081', updated_at: '1794981081', custom_title: organization?.title || null, pinned: Boolean(organization?.pinned), archived: Boolean(organization?.archived), deleted: Boolean(organization?.deleted) }];
+    return [session.session_id, { title: organization?.title || backend.events.find(event => event.session_id === session.session_id && event.event.event_type === 'message.user')?.event.payload.content || null, created_at: '1794981081', updated_at: organization?.updated_at || '1794981081', custom_title: organization?.title || null, pinned: Boolean(organization?.pinned), archived: Boolean(organization?.archived), deleted: Boolean(organization?.deleted) }];
   }));
   const sessions = backend.sessions.filter(session => {
     const summary = summaries[session.session_id];
     return (!input.project_id || session.project_id === input.project_id)
+      && (!input.workspace_root || session.workspace_ref === input.workspace_root)
       && summary.deleted === Boolean(input.deleted)
       && (input.archived === undefined || summary.archived === input.archived)
       && (summary.title || '新对话').toLowerCase().includes((input.query || '').toLowerCase());
-  }).sort((a, b) => Number(summaries[b.session_id].pinned) - Number(summaries[a.session_id].pinned));
-  return { sessions, total: sessions.length, summaries };
+  }).sort((a, b) => Number(summaries[b.session_id].pinned) - Number(summaries[a.session_id].pinned)
+    || Number(summaries[b.session_id].updated_at) - Number(summaries[a.session_id].updated_at));
+  const offset = Number(input.cursor || 0);
+  const page = sessions.slice(offset, offset + (input.limit ?? 100));
+  return {
+    sessions: page,
+    total: sessions.length,
+    summaries: Object.fromEntries(page.map(session => [session.session_id, summaries[session.session_id]])),
+    next_cursor: offset + page.length < sessions.length ? String(offset + page.length) : null,
+  };
 };
 managedSessions.update = async (session_id, patch) => {
   if (new URLSearchParams(location.search).has('organization-error') && !sessionStorage.getItem('fixture-organization-retried')) {
@@ -146,6 +420,8 @@ managedSessions.update = async (session_id, patch) => {
   save(); return { session_id };
 };
 managedSessions.create = async input => {
+  const lifecycle: string[] = JSON.parse(sessionStorage.getItem('fixture-model-lifecycle') || '[]');
+  lifecycle.push('create'); sessionStorage.setItem('fixture-model-lifecycle', JSON.stringify(lifecycle));
   sessionStorage.setItem('fixture-last-create-input', JSON.stringify(input));
   sessionStorage.setItem('fixture-create-count', String(Number(sessionStorage.getItem('fixture-create-count') || '0') + 1));
   if (input.runtime_provider === 'acp.opencode' && new URLSearchParams(location.search).has('opencode-profile-missing')) throw new Error('OPENCODE_PROFILE_UNAVAILABLE');
@@ -172,7 +448,7 @@ function fixtureAccess(id: string) {
 function fixtureExecutor(id: string): ManagedExecutorRecord | undefined {
   const params = new URLSearchParams(location.search);
   const state = params.get('executor-record');
-  if (!state && !params.has('instance-selection')) return undefined;
+  if (!state && !params.has('instance-selection') && !acpCommandsPreview) return undefined;
   if (state && state !== 'bound') return { state: state === 'unbound' ? 'unbound' : 'unavailable' };
   const session = backend.sessions.find(session => session.session_id === id)!;
   const acp = params.has('executor-acp') || session.runtime_provider === 'acp.opencode';
@@ -185,15 +461,251 @@ function fixtureExecutor(id: string): ManagedExecutorRecord | undefined {
     observed_at: '2026-11-25T12:00:00Z',
   } };
 }
+const workspaceFiles = new Map([
+  ['README.md', '# 项目看板\n\n发布前运行构建验证，并核对安装包清单。'],
+  ['config/release.json', '{\n  "verifyArtifacts": true\n}'],
+  ['scripts/verify-release.mjs', 'await verifyBuild();\nawait verifyArtifacts();\n'],
+  ['src/draft.md', '# 工作区草稿\n'],
+]);
+managedSessions.workspaceDirectory = async (_workspace, query) => {
+  const prefix = query ? query + '/' : '';
+  const entries = new Map<string, { name: string; path: string; directory: boolean }>();
+  for (const path of workspaceFiles.keys()) {
+    if (!path.startsWith(prefix)) continue;
+    const [name, nested] = path.slice(prefix.length).split('/');
+    entries.set(name, { name, path: prefix + name, directory: Boolean(nested) });
+  }
+  return { entries: [...entries.values()].sort((a, b) => Number(b.directory) - Number(a.directory) || a.name.localeCompare(b.name)), truncated: false };
+};
+managedSessions.workspaceRead = async (_workspace, path) => {
+  const text = workspaceFiles.get(path);
+  if (text === undefined) throw new Error('SESSION_WORKSPACE_RESOURCE_UNAVAILABLE');
+  return { text };
+};
+managedSessions.workspaceReveal = async (workspace, path) => {
+  sessionStorage.setItem('fixture-workspace-reveal', JSON.stringify({ workspace, path }));
+  return { revealed: true };
+};
+managedSessions.workspaceChanges = async () => ({ repository: true, entries: [
+  { path: 'config/release.json', staged: 'M', unstaged: 'M' },
+  { path: 'src/draft.md', staged: '?', unstaged: '?' },
+], truncated: false });
+managedSessions.workspaceDiff = async () => ({
+  staged: '@@ -1 +1 @@\n-false\n+true\n',
+  unstaged: '@@ -1 +1 @@\n-true\n+true, // 已核对\n',
+  truncated: false,
+});
+const fixtureTerminals = new Map<string, { output: string; exit: number | null }>();
+managedSessions.terminalOpen = async (id, workspace) => {
+  fixtureTerminals.set(id, { output: workspace + '>\r\n', exit: null });
+  return { opened: true };
+};
+managedSessions.terminalResize = async () => ({ accepted: true });
+managedSessions.terminalWrite = async (id, input) => {
+  const terminal = fixtureTerminals.get(id);
+  if (!terminal) throw new Error('SESSION_TERMINAL_UNAVAILABLE');
+  terminal.output += input.includes('\r') ? '\r\nHIMIND_TERMINAL_READBACK\r\n' : input;
+  if (input.includes('\r')) terminal.exit = 7;
+  return { accepted: true };
+};
+managedSessions.terminalPoll = async (id, cursor) => {
+  const terminal = fixtureTerminals.get(id);
+  if (!terminal) throw new Error('SESSION_TERMINAL_UNAVAILABLE');
+  const output = new TextEncoder().encode(terminal.output);
+  return { cursor: output.length, reset: false, data: btoa(String.fromCharCode(...output.slice(cursor))), exit_code: terminal.exit };
+};
+managedSessions.terminalClose = async id => {
+  fixtureTerminals.delete(id);
+  sessionStorage.setItem('fixture-terminal-closed', id);
+  return { closed: true };
+};
+managedSessions.referenceFile = async (_workspace, path) => {
+  if (!workspaceFiles.has(path)) throw new Error('SESSION_FILE_REFERENCE_STALE');
+  return { path, identity: 'a'.repeat(64) };
+};
+if (livePreview) {
+  managedSessions.searchFiles = async (workspace, query) => {
+    if (workspace !== fixturePaths[0].path) return [];
+    return ['config/release.json', 'scripts/verify-release.mjs'].filter(path => path.includes(query));
+  };
+  managedSessions.codexSkills = async (workspace, forceReload = false) => {
+    const reads = JSON.parse(sessionStorage.getItem('fixture-skill-catalog-reads') || '[]');
+    sessionStorage.setItem('fixture-skill-catalog-reads', JSON.stringify([...reads, { workspace, forceReload }]));
+    if (workspace !== fixturePaths[0].path) return [];
+    return [
+      { id: 'b'.repeat(64), name: 'review', display_name: '代码审查', description: '检查变更中的缺陷', scope: 'repo' },
+      { id: 'c'.repeat(64), name: 'release-check', display_name: '发布检查', description: '核对发布准备情况', scope: 'user' },
+    ];
+  };
+  managedSessions.referenceSkill = async (workspace, id) => {
+    if (workspace !== fixturePaths[0].path || id !== 'b'.repeat(64)) throw new Error('CODEX_SKILL_REFERENCE_STALE');
+    return { id, name: 'review', revision: 'd'.repeat(64) };
+  };
+  managedSessions.onChange = async (id, refresh) => {
+    const changed = (event: Event) => {
+      if ((event as CustomEvent).detail === id) refresh();
+    };
+    window.addEventListener('fixture-conversation-changed', changed);
+    return () => window.removeEventListener('fixture-conversation-changed', changed);
+  };
+  managedSessions.onPreview = async (id, refresh) => {
+    const changed = (event: Event) => {
+      if ((event as CustomEvent).detail === id) refresh();
+    };
+    window.addEventListener('fixture-preview-changed', changed);
+    return () => window.removeEventListener('fixture-preview-changed', changed);
+  };
+  managedSessions.livePreview = async (session, known) => {
+    const preview = previews.get(session);
+    const stream = timingStreams.get(session);
+    if (!preview || !stream) return null;
+    const tail = new TextEncoder().encode(preview.continuation ?? preview.content);
+    const tail_start = stream.size - tail.length;
+    const delta = known?.id === stream.id && known.size >= tail_start && known.size <= stream.size
+      && (!preview.continuation || known.size > 16 * 1024)
+      ? new TextDecoder().decode(tail.slice(known.size - tail_start)) : null;
+    const result = { ...stream, tail_start, preview: delta === null ? preview : null, delta };
+    if (streamTiming) window.dispatchEvent(new CustomEvent('fixture-stream-timing', { detail: { session, stage: 'previewRead',
+      bytes: new TextEncoder().encode(JSON.stringify(result)).length } }));
+    return result;
+  };
+  managedSessions.answerQuestion = async (id, request, answers) => {
+    if (request.turn_id !== fixtureTurn(id).active_turn || sessionStorage.getItem('fixture-question-answered')) {
+      throw new Error('SESSION_INTERACTION_EXPIRED');
+    }
+    sessionStorage.setItem('fixture-question-answered', JSON.stringify(answers));
+    append(id, 'message.assistant', request.turn_id, `收到。我会按「${answers.priority}」整理检查单。`);
+    append(id, 'turn.completed', request.turn_id);
+    return { submitted: true };
+  };
+  managedSessions.decideApproval = async (id, request, decision) => {
+    if (request.turn_id !== fixtureTurn(id).active_turn || sessionStorage.getItem('fixture-command-decision')) {
+      throw new Error('SESSION_INTERACTION_EXPIRED');
+    }
+    sessionStorage.setItem('fixture-command-decision', decision);
+    append(id, 'message.assistant', request.turn_id, decision === 'accept' ? '已收到本次授权。' : '已拒绝执行该命令。');
+    append(id, 'turn.completed', request.turn_id);
+    return { submitted: true };
+  };
+}
+if (new URLSearchParams(location.search).has('context-preview')) {
+  managedSessions.compact = async (id, request) => {
+    const session = backend.sessions.find(row => row.session_id === id)!;
+    if (fixtureTurn(id).active_turn || fixtureInbox(id).items.length) throw new Error('SESSION_COMPACTION_BUSY');
+    const inbox = backend.inbox ||= [];
+    const item: ManagedInboxItem = { inbox_id: inbox.length + 1, item_id: 'compact-' + request, request_id: request,
+      session_id: id, content: '/compact', native_command: 'compact', editable:false, state:'accepted', revision:1, created_at:1, updated_at:1 };
+    inbox.push(item);
+    save();
+    window.dispatchEvent(new CustomEvent('fixture-conversation-changed', {detail:id}));
+    return {session, request_id:request, operation:'compact', delivery_state:'queued', inbox_item:item};
+  };
+  managedSessions.contextUsage = async id => {
+    const session = backend.sessions.find(session => session.session_id === id);
+    if (session?.runtime_provider !== 'personal.codex') throw new Error('SESSION_COMMAND_UNSUPPORTED');
+    const reads = JSON.parse(sessionStorage.getItem('fixture-context-reads') || '[]');
+    sessionStorage.setItem('fixture-context-reads', JSON.stringify([...reads, id]));
+    return { usage: { used_tokens: 8240, window_tokens: 128000 } };
+  };
+}
+if (sideChatPreview) {
+  managedSessions.createSideChat = async (id, request) => {
+    const source = backend.sessions.find(session => session.session_id === id);
+    if (!source || source.runtime_provider !== 'personal.codex') throw new Error('SESSION_SIDE_CHAT_UNAVAILABLE');
+    const previous = backend.receipts[request];
+    if (previous) return previous;
+    const child = { ...source, session_id: 'managed:' + crypto.randomUUID(), provider_session_id: crypto.randomUUID() };
+    backend.sessions.push(child);
+    (backend.sideChats ||= {})[child.session_id] = id;
+    (backend.organization ||= {})[child.session_id] = { title: '侧会话', updated_at: '1794982081' };
+    const receipt = { session: child, request_id: request };
+    backend.receipts[request] = receipt;
+    if (new URLSearchParams(location.search).has('side-scroll')) {
+      for (let index = 1; index <= 18; index++) {
+        const turn = `side-history-${index}`;
+        append(child.session_id, 'turn.started', turn);
+        append(child.session_id, 'message.assistant', turn, `侧会话历史 ${index}\n\n这是一段用于验证独立阅读位置的记录。`);
+        append(child.session_id, 'turn.completed', turn);
+      }
+    }
+    append(child.session_id, 'turn.started', 'child-only-turn');
+    append(child.session_id, 'message.assistant', 'child-only-turn', '侧会话独立回复');
+    append(child.session_id, 'turn.completed', 'child-only-turn');
+    if (new URLSearchParams(location.search).has('side-reply-lost')) throw new Error('SESSION_SIDE_CHAT_UNCERTAIN');
+    return receipt;
+  };
+  managedSessions.sideChatResult = async (id, sequence) => {
+    const message = backend.events.find(row => row.session_id === id && row.sequence === sequence && row.event.event_type === 'message.assistant');
+    const source = backend.sideChats?.[id];
+    if (!source || !message?.event.payload.content) throw new Error('SESSION_SIDE_CHAT_RESULT_REQUIRED');
+    return { source_session_id: source, content: message.event.payload.content };
+  };
+}
+if (nativeForkPreview) {
+  managedSessions.forkConversation = async (id, request, turn) => {
+    const source = backend.sessions.find(session => session.session_id === id);
+    const retained = backend.events.filter(row => row.session_id === id);
+    const boundary = retained.findIndex(row => row.event.turn_id === turn && row.event.event_type === 'turn.completed');
+    if (!source || boundary < 0) throw new Error('SESSION_FORK_TURN_UNAVAILABLE');
+    const child = { ...source, session_id: 'managed:' + crypto.randomUUID(), provider_session_id: crypto.randomUUID() };
+    backend.sessions.push(child);
+    (backend.organization ||= {})[child.session_id] = { title: '对话分支', updated_at: '1794982081' };
+    backend.events.push(...retained.slice(0, boundary + 1).map(row => ({ ...row, session_id: child.session_id })));
+    const receipt = { session: child, request_id: request };
+    backend.receipts[request] = receipt;
+    save();
+    return receipt;
+  };
+}
 managedSessions.get = async id => ({
   session: backend.sessions.find(session => session.session_id === id)!,
   executor: fixtureExecutor(id),
   deleted: Boolean(backend.organization?.[id]?.deleted),
+  history_revision: Number(JSON.parse(sessionStorage.getItem('fixture-applied-revert') || 'null')?.session_id === id),
+  ...(sideChatPreview ? { side_chat: {
+    source_session_id: backend.sideChats?.[id] || null,
+    inherited_turn_count: backend.sideChats?.[id] ? 1 : null,
+    children: Object.entries(backend.sideChats ?? {}).flatMap(([child, source]) => source === id
+      ? [{ session_id: child, title: backend.organization?.[child]?.title ?? '侧会话' }] : []),
+  } } : {}),
+  native_commands: new URLSearchParams(location.search).has('context-preview') &&
+    backend.sessions.find(session => session.session_id === id)?.runtime_provider === 'personal.codex' ? ['context', 'compact'] : [],
   turn_state: fixtureTurn(id),
+  ...(queueEnabled ? { inbox: fixtureInbox(id) } : {}),
   pending_input: JSON.parse(sessionStorage.getItem('fixture-pending-input') || '{}')[id] ?? null,
+  questions: livePreview && fixtureTurn(id).active_turn === 'preview-command' && !sessionStorage.getItem('fixture-command-decision') ? [{
+    id: 'fixture-preview-approval', turn_id: 'preview-command', questions: [],
+    approval: { detail: 'git status --short', cwd: fixturePaths[0].path, reason: '确认发布前有哪些改动。' },
+  }] : livePreview && fixtureTurn(id).active_turn === 'preview-question' && !sessionStorage.getItem('fixture-question-answered') ? [{
+    id: 'fixture-preview-question', turn_id: 'preview-question', questions: [{
+      id: 'priority', header: '发布范围', question: '这次优先核对哪一部分？', secret: false, allow_custom: true,
+      options: [
+        { label: '发布前验证', description: '确认构建、测试和上线前检查。' },
+        { label: '回滚准备', description: '确认备份位置、回退步骤和负责人。' },
+      ],
+    }],
+  }] : [],
   subscription: { state: sessionStorage.getItem('fixture-stream-state') || new URLSearchParams(location.search).get('fixture-stream') || 'live', stale: sessionStorage.getItem('fixture-stream-state') === 'stale' },
-  runtime_capabilities: { supports_turn_steer: backend.sessions.find(session => session.session_id === id)?.runtime_provider === 'personal.codex' && new URLSearchParams(location.search).has('steer'), supports_message_queue: false, supports_turn_interrupt: sessionStorage.getItem('fixture-native-interrupt') !== 'false', supports_image_context: (backend.sessions.find(session => session.session_id === id)?.runtime_provider === 'personal.codex' || (new URLSearchParams(location.search).has('image-capability-mismatch') && backend.sessions.find(session => session.session_id === id)?.runtime_provider === 'acp.deepseek-harness')) && !new URLSearchParams(location.search).has('image-unsupported'), execution_access: fixtureAccess(id) },
+  runtime_capabilities: { supports_side_chat: sideChatPreview && backend.sessions.find(session => session.session_id === id)?.runtime_provider === 'personal.codex', supports_native_fork: nativeForkPreview && backend.sessions.find(session => session.session_id === id)?.runtime_provider === 'personal.codex', supports_turn_steer: backend.sessions.find(session => session.session_id === id)?.runtime_provider === 'personal.codex' && new URLSearchParams(location.search).has('steer'), supports_message_queue: new URLSearchParams(location.search).has('queue'), supports_turn_interrupt: sessionStorage.getItem('fixture-native-interrupt') !== 'false', supports_image_context: (backend.sessions.find(session => session.session_id === id)?.runtime_provider === 'personal.codex' || (new URLSearchParams(location.search).has('image-capability-mismatch') && backend.sessions.find(session => session.session_id === id)?.runtime_provider === 'acp.deepseek-harness')) && !new URLSearchParams(location.search).has('image-unsupported'), execution_access: fixtureAccess(id) },
 });
+managedSessions.codexModels = async () => [
+  { id: 'gpt-5.6-sol', label: 'GPT-5.6 Sol' },
+  { id: 'gpt-5.6-terra', label: 'GPT-5.6 Terra' },
+];
+if (new URLSearchParams(location.search).has('action-location')) {
+  const originalGet = managedSessions.get;
+  managedSessions.get = async id => {
+    const value = await originalGet(id);
+    if (sessionStorage.getItem('fixture-action-questions-unavailable')) return { ...value, questions: undefined };
+    const first = value.questions?.find(request => request.id === 'fixture-preview-question');
+    return first ? { ...value, questions: [...value.questions!, { ...first, id: 'fixture-preview-question-second',
+      questions: first.questions.map(question => ({ ...question, question: '第二条追问：这次优先核对哪一部分？' })) }] } : value;
+  };
+}
+managedSessions.acpModels = async (_workspace, provider) => [{
+  id: provider === 'acp.deepseek-harness' ? JSON.stringify(['himind', 'fixture-model']) : 'himind/route-b/model-b',
+  label: provider === 'acp.deepseek-harness' ? 'Harness Model' : 'Model B · route-b',
+}];
 managedSessions.settings = async id => {
   const params = new URLSearchParams(location.search);
   const reads: string[] = JSON.parse(sessionStorage.getItem('fixture-settings-reads') || '[]');
@@ -215,10 +727,20 @@ managedSessions.settings = async id => {
       new_conversation_default: {provider: 'himind', model: 'route-a/model-a'}, can_change_model: true, current_model_id: model,
       available_models: [{id: 'himind/route-a/model-a',label: 'Model A · route-a'}, {id: 'himind/route-b/model-b',label: 'Model B · route-b'}], execution_access: fixtureAccess(id), ...policyVerification, observed_at: '1794981081000' };
   }
+  if (session.runtime_provider === 'acp.deepseek-harness' && sessionStorage.getItem('fixture-opencode-model')) {
+    const model = sessionStorage.getItem('fixture-opencode-model')!;
+    return { session_id: id, runtime_provider: session.runtime_provider, state: 'ready',
+      current_model: { provider: 'himind', model: 'fixture-model' }, current_source: 'session_selection',
+      last_used_model: null, new_conversation_default: null, can_change_model: true, current_model_id: model,
+      available_models: [{ id: model, label: 'Harness Model' }], execution_access: fixtureAccess(id), observed_at: '1794981081000' };
+  }
   return { session_id: params.has('settings-mismatch') ? 'different-session' : id, runtime_provider: session.runtime_provider, executor: fixtureExecutor(id), state: unknown ? 'unavailable' : 'ready', current_model: unknown ? null : { model: codex ? 'existing-codex-model' : 'existing-dsh-model', provider: 'existing-route', reasoning_effort: 'low' }, current_source: unknown ? 'unknown' : codex ? 'native_configuration' : 'session_selection', last_used_model: codex || unknown ? null : { model: 'previous-dsh-model', provider: 'existing-route' }, new_conversation_default: unknown ? null : { model: 'new-default-model', provider: 'default-route', reasoning_effort: 'high' }, can_change_model: false, execution_access: fixtureAccess(id), ...policyVerification, observed_at: '1794981081000' };
 };
 managedSessions.setModel = async (id, model) => {
   sessionStorage.setItem('fixture-opencode-requested-model', model);
+  const lifecycle: string[] = JSON.parse(sessionStorage.getItem('fixture-model-lifecycle') || '[]');
+  lifecycle.push('model.set'); sessionStorage.setItem('fixture-model-lifecycle', JSON.stringify(lifecycle));
+  if (new URLSearchParams(location.search).has('harness-model-error')) throw new Error('SESSION_MODEL_CHANGE_UNCONFIRMED');
   if (new URLSearchParams(location.search).has('opencode-model-error') && !sessionStorage.getItem('fixture-opencode-model-failed')) {
     sessionStorage.setItem('fixture-opencode-model-failed','1'); throw new Error('SESSION_MODEL_CHANGE_UNCONFIRMED');
   }
@@ -226,7 +748,8 @@ managedSessions.setModel = async (id, model) => {
   return managedSessions.settings(id);
 };
 managedSessions.events = async (id, cursor, direction = 'after') => {
-  const events=backend.events.filter(event=>event.session_id===id);
+  const hidden = sessionStorage.getItem('fixture-hidden-message');
+  const events=backend.events.filter(event=>event.session_id===id && `${id}:${event.sequence}` !== hidden);
   const position=Number(cursor?.split(':').at(-1) || 0);
   const page=direction==='latest' ? events.slice(-100) : direction==='before' ? events.filter(row=>row.sequence<position).slice(-100) : events.filter(row=>row.sequence>position).slice(0,100);
   const first=page[0]?.sequence ?? position;
@@ -234,7 +757,21 @@ managedSessions.events = async (id, cursor, direction = 'after') => {
   const calls=JSON.parse(sessionStorage.getItem('fixture-history-reads') || '[]');
   calls.push({ id,cursor,direction,count:page.length });
   sessionStorage.setItem('fixture-history-reads',JSON.stringify(calls.slice(-100)));
-  return { events: page, cursor: `${id}:${last}`, previous_cursor: `${id}:${first}`, head_sequence:events.at(-1)?.sequence||0, turn_state:fixtureTurn(id), has_more:events.some(row=>row.sequence>last),has_previous:events.some(row=>row.sequence<first),preview: direction==='before' ? null : previews.get(id) };
+  const result = { events: page, cursor: `${id}:${last}`, previous_cursor: `${id}:${first}`, head_sequence:events.at(-1)?.sequence||0, history_revision: Number(JSON.parse(sessionStorage.getItem('fixture-applied-revert') || 'null')?.session_id === id), turn_state:fixtureTurn(id), has_more:events.some(row=>row.sequence>last),has_previous:events.some(row=>row.sequence<first),preview: direction==='before' ? null : previews.get(id) };
+  if (streamTiming) window.dispatchEvent(new CustomEvent('fixture-stream-timing', { detail: { session: id, stage: 'events', bytes: new TextEncoder().encode(JSON.stringify(result)).length } }));
+  return result;
+};
+managedSessions.searchMessages = async (project, query, before) => {
+  const found = backend.events.map((row, index) => ({ row, index: index + 1 })).reverse().filter(({ row, index }) => {
+    const owner = backend.sessions.find(session => session.session_id === row.session_id);
+    return owner?.project_id === project && !backend.organization?.[row.session_id]?.deleted
+      && (before === undefined || index < before)
+      && ['message.assistant', 'message.user'].includes(row.event.event_type)
+      && row.event.payload.content?.toLowerCase().includes(query.toLowerCase());
+  });
+  return { matches: found.slice(0, 50).map(({ row }) => ({ session_id: row.session_id, sequence: row.sequence,
+    title: backend.organization?.[row.session_id]?.title || '新对话', snippet: row.event.payload.content! })),
+    next_before: found.length > 50 ? found[49].index : null };
 };
 window.addEventListener('fixture-append-history', () => {
   const session=backend.sessions[0];
@@ -290,9 +827,34 @@ managedSessions.pasteImage = async (session, file) => {
   recordImageAction('issued', session, id);
   return { id, name: file.type === 'image/png' ? '截图.png' : '截图.jpg', preview_url };
 };
-managedSessions.send = async (id, content, request, grant, imageGrant) => {
+managedSessions.send = async (id, content, request, grant, imageGrant, model, files, skills) => {
+  const lifecycle: string[] = JSON.parse(sessionStorage.getItem('fixture-model-lifecycle') || '[]');
+  lifecycle.push('send'); sessionStorage.setItem('fixture-model-lifecycle', JSON.stringify(lifecycle));
   const attempts = JSON.parse(sessionStorage.getItem('fixture-send-attempts') || '[]');
-  sessionStorage.setItem('fixture-send-attempts', JSON.stringify([...attempts, { id, request }]));
+  sessionStorage.setItem('fixture-send-attempts', JSON.stringify([...attempts, { id, request,
+    ...(files?.length ? { files } : {}), ...(skills?.length ? { skills } : {}),
+  }]));
+  if (queueEnabled) {
+    const inbox = backend.inbox ||= [];
+    const existing = inbox.find(item => item.request_id === request);
+    if (!existing && imageGrant) {
+      if (pastedImages.get(imageGrant) !== id) throw new Error('CODEX_IMAGE_SELECTION_EXPIRED');
+      pastedImages.delete(imageGrant);
+      recordImageAction('consumed', id, imageGrant);
+    }
+    const item: ManagedInboxItem = existing || {
+      inbox_id: inbox.length + 1, item_id: 'inbox-' + request, request_id: request, session_id: id,
+      content, model_id: model, state: 'queued', revision: 1, editable: !imageGrant, created_at: 1, updated_at: 1,
+      ...(imageGrant ? { had_attachments: true } : {}),
+      ...(files?.length ? { file_references: files.map(file => file.path) } : {}),
+      ...(skills?.length ? { skill_references: skills.map(skill => skill.name) } : {}),
+    };
+    if (!existing) inbox.push(item);
+    save();
+    const admission: ManagedReceipt = { session: backend.sessions.find(session => session.session_id === id)!, request_id: request, delivery_state: 'queued', inbox_item: { ...item } };
+    advanceFixtureInbox(id);
+    return admission;
+  }
   if (new URLSearchParams(location.search).has('codex-write-busy')
     && backend.sessions.find(session => session.session_id === id)?.runtime_provider === 'personal.codex') {
     rejected.add(request);
@@ -305,6 +867,7 @@ managedSessions.send = async (id, content, request, grant, imageGrant) => {
   }
   sessionStorage.setItem('fixture-last-file-grant', grant || '');
   sessionStorage.setItem('fixture-last-image-grant', imageGrant || '');
+  sessionStorage.setItem('fixture-last-sent-model', model || '');
   if (new URLSearchParams(location.search).has('rejected')) {
     rejected.add(request);
     throw new Error('CODEX_THREAD_UNAVAILABLE');
@@ -319,6 +882,48 @@ managedSessions.send = async (id, content, request, grant, imageGrant) => {
   const resultFixture = scenario.has('turn-failure');
   const receipt = { session: backend.sessions.find(session => session.session_id === id)!, request_id: request, turn_id: turn, ...(resultFixture ? { provider_request_id: `provider-${request}` } : {}) };
   backend.receipts[request] = receipt; append(id, 'turn.started', turn); append(id, 'message.user', turn, content, { ...(imageGrant ? { image_count: 1 } : {}), ...(resultFixture ? { request_id: `provider-${request}` } : {}) });
+  if (streamTiming) {
+    const time = (stage: string) => window.dispatchEvent(new CustomEvent('fixture-stream-timing', { detail: { session: id, stage } }));
+    time('admitted');
+    const parts = streamTiming === 'long' ? 24 : streamTiming === 'tools' ? 8 : 3;
+    const text = (i: number) => streamTiming === 'long'
+      ? ('## 流式块 ' + i + '\n\n' + '工作区 Markdown 段落。 '.repeat(128) + '\n\n')
+      : ('## 流式块 ' + i + '\n\n正文。\n\n');
+    let content = '';
+    setTimeout(() => {
+      time('dispatched');
+      for (let i = 0; i < parts; i++) setTimeout(() => {
+        if (i === 0) time('firstText');
+        content += text(i);
+        const buffer = new TextEncoder().encode(content);
+        timingStreams.set(id, { id: turn, size: buffer.length });
+        let end = Math.min(buffer.length, 16 * 1024);
+        while ((buffer[end] & 0xc0) === 0x80) end--;
+        let tail = Math.max(0, buffer.length - 12 * 1024);
+        while ((buffer[tail] & 0xc0) === 0x80) tail++;
+        if (end < buffer.length) {
+          end = 4 * 1024;
+          while ((buffer[end] & 0xc0) === 0x80) end--;
+        }
+        const decoder = new TextDecoder();
+        previews.set(id, { turn_id: turn, after_provider_sequence: null, settled_event_id: null,
+          content: decoder.decode(buffer.slice(0, end)), ...(tail > end ? { continuation: decoder.decode(buffer.slice(tail)) } : {}) });
+        if (streamTiming === 'tools') {
+          append(id, 'tool.started', turn, '', { label: '读取夹具', activity_id: 'tool-' + i });
+          append(id, 'tool.completed', turn, '', { outcome: 'succeeded', activity_id: 'tool-' + i });
+        }
+        window.dispatchEvent(new CustomEvent('fixture-preview-changed', { detail: id }));
+      }, 40 * i + 20);
+      setTimeout(() => {
+        previews.delete(id);
+        timingStreams.delete(id);
+        append(id, 'message.assistant', turn, content + '最终回执。');
+        append(id, 'turn.completed', turn);
+        time('settled');
+      }, 40 * parts + 180);
+    }, 30);
+    return receipt;
+  }
   const harnessIdle = new URLSearchParams(location.search).get('harness-idle');
   if (receipt.session.runtime_provider === 'acp.deepseek-harness' && harnessIdle) {
     const outcome = harnessIdle === 'unknown' ? 'unknown' : 'authentication_required';
@@ -382,17 +987,123 @@ managedSessions.send = async (id, content, request, grant, imageGrant) => {
 };
 managedSessions.interrupt = async (id, turn) => {
   if (!turn) throw new Error('fixture expected exact turn');
+  if (queueEnabled) (backend.pauses ||= {})[id] = 'interrupted';
   backend.interrupted.push(turn); save();
   if (new URLSearchParams(location.search).has('stop-confirmation-pending')) {
     window.addEventListener('fixture-confirm-stop', () => append(id, 'turn.canceled', turn), { once: true });
   } else append(id, 'turn.canceled', turn);
   return {};
 };
+managedSessions.updateInbox = async (id, item, revision, content) => {
+  const row = fixtureInbox(id).items.find(entry => entry.item_id === item && entry.revision === revision && entry.state === 'queued');
+  if (!row) throw new Error('SESSION_INBOX_STATE_CHANGED');
+  row.content = content;
+  row.revision++;
+  save();
+  return fixtureInbox(id);
+};
+managedSessions.cancelInbox = async (id, item, revision) => {
+  const row = fixtureInbox(id).items.find(entry => entry.item_id === item && entry.revision === revision && entry.state === 'queued');
+  if (!row) throw new Error('SESSION_INBOX_STATE_CHANGED');
+  row.state = 'canceled';
+  save();
+  return fixtureInbox(id);
+};
+managedSessions.reorderInbox = async (item, neighbor) => {
+  const items = backend.inbox ?? [];
+  const first = items.findIndex(entry => entry.item_id === item.item_id && entry.revision === item.revision && entry.state === 'queued');
+  const second = items.findIndex(entry => entry.item_id === neighbor.item_id && entry.revision === neighbor.revision && entry.state === 'queued');
+  if (first < 0 || second < 0 || item.session_id !== neighbor.session_id) throw new Error('SESSION_INBOX_STATE_CHANGED');
+  items[first].revision++;
+  items[second].revision++;
+  [items[first], items[second]] = [items[second], items[first]];
+  save();
+  return fixtureInbox(item.session_id);
+};
+managedSessions.resumeInbox = async id => {
+  if (backend.pauses?.[id] === 'delivery_unknown') throw new Error('SESSION_DELIVERY_RECONCILE_REQUIRED');
+  if (backend.pauses) delete backend.pauses[id];
+  save();
+  advanceFixtureInbox(id);
+  return fixtureInbox(id);
+};
+managedSessions.steer = async (id, content, request, expected) => {
+  const params = new URLSearchParams(location.search);
+  const attempts = JSON.parse(sessionStorage.getItem('fixture-steer-calls') || '[]');
+  const call = { id, expected, request, content };
+  attempts.push(call);
+  sessionStorage.setItem('fixture-steer-calls', JSON.stringify(attempts));
+  if (params.has('steer-before-ledger') && attempts.length === 1) {
+    throw new Error('SESSION_REQUEST_NOT_FOUND');
+  }
+  if (params.has('steer-delayed')) {
+    window.addEventListener('fixture-start-next-turn', () => {
+      append(id, 'turn.completed', expected);
+      append(id, 'turn.started', 'turn-next');
+    }, { once: true });
+    await new Promise<void>(resolve => window.addEventListener('fixture-settle-steer', () => resolve(), { once: true }));
+    if (fixtureTurn(id).active_turn !== expected) {
+      rejected.add(request);
+      throw new Error('SESSION_STEER_REJECTED');
+    }
+  }
+  if (params.has('steer-expired')) {
+    rejected.add(request);
+    throw new Error('SESSION_STEER_REJECTED');
+  }
+  if (fixtureTurn(id).active_turn !== expected) {
+    rejected.add(request);
+    throw new Error('SESSION_STEER_REJECTED');
+  }
+  const receipt = { session: backend.sessions.find(session => session.session_id === id)!, request_id: request, turn_id: expected, operation: 'steer' as const };
+  backend.receipts[request] = receipt;
+  append(id, 'message.user', expected, content);
+  if (params.has('steer-uncertain')) throw new Error('SESSION_STEER_OUTCOME_UNCERTAIN');
+  return receipt;
+};
 managedSessions.reconcile = async () => ({});
+managedSessions.steerInbox = async (item, expected) => {
+  const row = fixtureInbox(item.session_id).items.find(entry => entry.item_id === item.item_id && entry.revision === item.revision && entry.state === 'queued');
+  if (!row || row.file_references?.length || row.skill_references?.length || row.had_attachments) throw new Error('SESSION_INBOX_STATE_CHANGED');
+  const request = 'inbox-steer:' + row.item_id;
+  row.revision++;
+  if (row.content.startsWith('拒绝')) {
+    save();
+    throw new Error('SESSION_STEER_REJECTED');
+  }
+  const receipt = await managedSessions.steer(row.session_id, row.content, request, expected);
+  if (row.content.startsWith('待确认')) {
+    row.state = 'delivery_unknown';
+    row.steer_request_id = request;
+    save();
+    throw new Error('SESSION_STEER_OUTCOME_UNCERTAIN:' + request);
+  }
+  row.state = 'completed';
+  save();
+  return receipt;
+};
 managedSessions.request = async (id, reconcile) => {
   const params = new URLSearchParams(location.search);
   const calls = JSON.parse(sessionStorage.getItem('fixture-request-reads') || '[]');
   calls.push({ id, reconcile: Boolean(reconcile) }); sessionStorage.setItem('fixture-request-reads', JSON.stringify(calls));
+  const promotion = backend.inbox?.find(item => item.steer_request_id === id);
+  if (promotion && reconcile && backend.receipts[id]) {
+    promotion.state = 'completed';
+    delete promotion.steer_request_id;
+    save();
+    advanceFixtureInbox(promotion.session_id);
+    return backend.receipts[id];
+  }
+  if (reconcile && params.has('steer-before-ledger') && !backend.receipts[id]) {
+    const steerCalls = JSON.parse(sessionStorage.getItem('fixture-steer-calls') || '[]') as { request: string }[];
+    if (steerCalls.some(call => call.request === id)) {
+      if (params.has('steer-prepared-race')) {
+        const previousReconcile = calls.slice(0, -1).some((call: { id: string; reconcile: boolean }) => call.id === id && call.reconcile);
+        if (previousReconcile) return { request: { request_id: id, state: 'prepared', payload: {} } };
+      }
+      throw new Error('SESSION_REQUEST_NOT_FOUND');
+    }
+  }
   if (params.has('instance-create-uncertain') && sessionStorage.getItem('fixture-instance-receipt-visible') !== 'true') return { request: { request_id: id, state: 'indeterminate', payload: {} } };
   if (params.has('retry-delayed')) await new Promise<void>(resolve => window.addEventListener('fixture-settle-retry', () => resolve(), { once: true }));
   if (!reconcile && params.has('turn-failure') && !params.has('request-unconfirmed') && backend.receipts[id]) {
@@ -426,31 +1137,114 @@ function UnifiedAiFixture() {
     <BuiltinAiPage active workspaceTarget={workspaceTarget} workspaceRequestRevision={revision} />
   </div>;
 }
+const recordConversationLocation = (target: NavigationTarget) => { (window as Window & { conversationFixtureLocation?: NavigationTarget }).conversationFixtureLocation = target; };
 function ConversationShellFixture() {
-  const [page, setPage] = useState<PageKey>(new URLSearchParams(location.search).has('workspace-entry') ? 'workspaces' : 'builtin-ai');
-  const [target, setTarget] = useState({ kind: 'project' as const, projectId: 'fixture-project', name: fixtureProjectName, path: fixturePaths[0].path });
+  const [statePhase, setStatePhase] = useState(0);
+  const sidebarState = new URLSearchParams(location.search).has('sidebar-state');
+  const sidebarSnapshot: ConversationWorkSnapshot | undefined = sidebarState ? {
+    schema_version: 'work.actions.v1', total: 1, complete: true, unknown_inputs: 0,
+    states: backend.sessions.filter(session => session.session_id === 'managed:workspace-preview-followup').map(session => {
+      const active = statePhase === 1 || statePhase === 2;
+      return {
+        session, title: '优化项目筛选体验', updated_at: '1', owner_available: active, paused_reason: null, queued_count: 0, queue_revision: '0',
+        input_state: active ? 'available' : 'not_active',
+        requests: statePhase === 2 ? [{ id: 'sidebar-question', kind: 'question', turn_id: 'sidebar-turn' }] : [],
+        turn_state: { as_of_sequence: statePhase ? 3 + statePhase : 3, active_turn: active ? 'sidebar-turn' : '',
+          turn_id: statePhase ? 'sidebar-turn' : session.session_id, outcome: statePhase === 3 ? 'turn.failed' : active ? '' : 'turn.completed' },
+      };
+    }),
+  } : undefined;
+  useEffect(() => {
+    if (!sidebarState) return;
+    function advance() {
+      const id = 'managed:workspace-preview-followup';
+      append(id, 'message.assistant', 'sidebar-turn', '侧栏状态验证');
+      if (backend.events.filter(event => event.session_id === id).length === 6) append(id, 'turn.completed', 'sidebar-turn');
+      setStatePhase(value => value + 1);
+    }
+    window.addEventListener('fixture-advance-sidebar-state', advance);
+    return () => window.removeEventListener('fixture-advance-sidebar-state', advance);
+  }, [sidebarState]);
+  const [page, setPage] = useState<PageKey>(new URLSearchParams(location.search).has('work-entry') ? 'work' : new URLSearchParams(location.search).has('workspace-entry') ? 'workspaces' : 'builtin-ai');
+  const [target, setTarget] = useState<Extract<BuiltinAiWorkspaceTarget, { kind: 'project' }> | null>(
+    new URLSearchParams(location.search).get('target') === 'home' ? null
+      : { kind: 'project', projectId: 'fixture-project', name: fixtureProjectName, path: fixturePaths[0].path },
+  );
   const [revision, setRevision] = useState(1);
-  const navigate = (target: NavigationTarget) => setPage(typeof target === 'string' ? target : target.page);
+  const [newConversationRequest, setNewConversationRequest] = useState(0);
+  const navigate = (target: NavigationTarget) => {
+    const page = target === 'work' && !new URLSearchParams(location.search).has('product-preview') ? 'builtin-ai' : typeof target === 'string' ? target : target.page;
+    if (typeof target !== 'string' && target.newConversation) {
+      setTarget(current => current ? { ...current, sessionId: undefined } : null); setRevision(value => value + 1); setNewConversationRequest(value => value + 1);
+    } else if (typeof target !== 'string' && target.sessionId) {
+      setTarget({ kind: 'project', projectId: target.projectId || 'fixture-project', name: fixtureProjectName, path: target.workspace || fixturePaths[0].path, sessionId: target.sessionId, action: target.conversationAction });
+      setRevision(value => value + 1);
+    }
+    if (workspacePreview && new URLSearchParams(location.search).has('product-preview') && page !== 'builtin-ai') {
+      location.assign(`/scripts/fixtures/desktop-ui.html?product-preview&page=${encodeURIComponent(page)}`);
+    } else setPage(page);
+  };
+  (window as Window & { navigateConversationFixture?: (target: NavigationTarget) => void }).navigateConversationFixture = navigate;
   return <ConfirmProvider>
     <Shell currentPage={page} approvalCount={0} workflowApprovalCount={0} identity={null} dashboardEnabled={false} agentVersion="fixture"
       updateBusy={false} currentTask={null} activeRunCount={0} activeRun={null}
       quickPluginViews={[{ plugin_id: 'fixture', view_id: 'tools', plugin_name: '示例工具', title: '打开示例', icon: 'wrench' } as never]}
-      onNavigate={navigate} onOpenBuiltinAi={() => navigate('builtin-ai')} onOpenDashboard={() => navigate('dashboard')}
+      onNavigate={navigate} onOpenSearch={() => { sessionStorage.setItem('fixture-global-search-opened', 'true'); }} onOpenBuiltinAi={() => navigate('builtin-ai')} onOpenDashboard={() => navigate('dashboard')}
       onOpenSettings={() => navigate('settings')} onOpenPluginView={() => {}} onCheckUpdate={() => {}} onOpenAgentDirectory={() => {}} onQuit={() => {}}>
-      <div className={`builtin-ai-page-host ${page === 'builtin-ai' ? 'active' : 'inactive'}`} aria-hidden={page !== 'builtin-ai'}>
-        <BuiltinAiPage active={page === 'builtin-ai'} workspaceRequestRevision={revision} workspaceTarget={target} onManageProject={() => navigate('workspaces')} />
+      <div className={`builtin-ai-page-host ${page === 'builtin-ai' ? 'active' : 'inactive'}`}>
+        <BuiltinAiPage active={page === 'builtin-ai'} conversationStates={sidebarSnapshot} workspaceRequestRevision={revision} newConversationRequest={newConversationRequest} workspaceTarget={target} onManageProject={() => navigate('workspaces')} onLocationChange={recordConversationLocation} />
       </div>
-      {page === 'workspaces' && new URLSearchParams(location.search).has('workspace-entry') ? <WorkspaceRegistryPage initialProjectId={target.projectId} onOpenConversation={(project, path) => {
-        setTarget({ kind: 'project', projectId: project.id, name: project.name, path: path || '' });
+      {page === 'work' && new URLSearchParams(location.search).has('work-entry') ? <WorkPage catalog={{ items: [], registry: fixtureRegistry, coverage: [], loading: false, refresh: async () => {}, hasMore: false } as never} onNavigate={navigate} /> : page === 'workspaces' && new URLSearchParams(location.search).has('workspace-entry') ? <WorkspaceRegistryPage initialProjectId={target?.projectId} onOpenConversation={(project, path, sessionId) => {
+        setTarget({ kind: 'project', projectId: project.id, name: project.name, path: path || '', sessionId });
         setRevision(value => value + 1); navigate('builtin-ai');
-      }} /> : page === 'builtin-ai' ? null : <h1>普通页面</h1>}
+      }} /> : page === 'builtin-ai' || page === 'plugin-apps' ? null : <h1>普通页面</h1>}
     </Shell>
   </ConfirmProvider>;
 }
 const workspaceEntry = new URLSearchParams(location.search).has('workspace-entry');
-createRoot(document.getElementById('root')!).render(new URLSearchParams(location.search).has('shell-entry') || workspaceEntry ? <ConversationShellFixture /> : new URLSearchParams(location.search).has('unified-entry') ? <UnifiedAiFixture /> :
+const resultSidebar = new URLSearchParams(location.search).has('result-sidebar');
+if (resultSidebar) managedSessions.artifactSource = async (sessionId, sequence) => {
+  const artifact = backend.events.find(row => row.session_id === sessionId && row.sequence === sequence)?.event.payload.artifact;
+  if (!artifact) throw new Error('SESSION_ARTIFACT_SOURCE_VERIFICATION_FAILED');
+  return { run_id: artifact.run_id, artifact_id: artifact.artifact_id };
+};
+if (resultSidebar) managedSessions.artifactPreview = async (sessionId, sequence) => {
+  const artifact = backend.events.find(row => row.session_id === sessionId && row.sequence === sequence)?.event.payload.artifact;
+  if (artifact?.artifact_id === 'artifact-markdown') return { kind: 'markdown', text: '# 发布说明\n\n**验证已完成**' };
+  if (artifact?.artifact_id === 'artifact-code') return { kind: 'text', text: 'const buildPassed = true;' };
+  if (artifact?.artifact_id === 'artifact-image') return {
+    kind: 'image', url: 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jP1sAAAAASUVORK5CYII=',
+  };
+  if (artifact?.artifact_id === 'artifact-fixture') {
+    const stream = (tone: string) => {
+      const code = tone + ' rg 25 25 130 85 re f\n';
+      return '<< /Length ' + code.length + ' >>\nstream\n' + code + 'endstream';
+    };
+    const objects = [
+      '<< /Type /Catalog /Pages 2 0 R >>',
+      '<< /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 >>',
+      '<< /Type /Page /Parent 2 0 R /MediaBox [0 0 180 140] /Resources <<>> /Contents 5 0 R >>',
+      '<< /Type /Page /Parent 2 0 R /MediaBox [0 0 180 140] /Resources <<>> /Contents 6 0 R >>',
+      stream('0.25 0.2 0.6'),
+      stream('0.3 0.65 0.4'),
+    ];
+    let pdf = '%PDF-1.4\n';
+    const offsets = objects.map((object, index) => {
+      const offset = pdf.length;
+      pdf += (index + 1) + ' 0 obj\n' + object + '\nendobj\n';
+      return offset.toString().padStart(10, '0') + ' 00000 n \n';
+    });
+    const indexStart = pdf.length;
+    pdf += 'xref\n0 7\n0000000000 65535 f \n' + offsets.join('')
+      + 'trailer\n<< /Size 7 /Root 1 0 R >>\nstartxref\n' + indexStart + '\n%%EOF\n';
+    return { kind: 'pdf', base64: btoa(pdf) };
+  }
+  throw new Error('SESSION_ARTIFACT_SOURCE_CHANGED');
+};
+createRoot(document.getElementById('root')!).render(new URLSearchParams(location.search).has('shell-entry') || new URLSearchParams(location.search).has('work-entry') || workspaceEntry ? <ConversationShellFixture /> : new URLSearchParams(location.search).has('unified-entry') ? <UnifiedAiFixture /> :
 <main className="workspace-registry" style={{ height: 'calc(100vh - 32px)', minHeight: 0, display: 'flex', padding: '16px', overflow: 'hidden' }}>
   {new URLSearchParams(location.search).has('ai-entry')
     ? <ProjectAiFixture />
-    : <WorkspaceConversationPanel projectId="fixture-project" includeChildren={false} paths={fixturePaths} onRevealResult={new URLSearchParams(location.search).has('result-actions') ? revealResult : undefined} />}
+    : <WorkspaceConversationPanel projectId="fixture-project" includeChildren={false} paths={fixturePaths} onRevealResult={new URLSearchParams(location.search).has('result-actions') ? revealResult : undefined}
+      onOpenWorkflowRun={resultSidebar ? run => sessionStorage.setItem('fixture-opened-result-run', run) : undefined} />}
 </main>);

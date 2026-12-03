@@ -109,7 +109,7 @@ try {
     assert.match(await page.locator('.workspace-registry-technical-name').innerText(), /TechnicalTool/);
   });
   await check('批量整理预览、保存及版本保护恢复入口', async () => {
-    await select('root'); await page.getByRole('button', { name: /^项目目录/ }).click();
+    await select('root'); await page.getByRole('navigation', { name: '项目内容' }).getByRole('button', { name: /^目录/ }).click();
     await page.getByRole('button', { name: '整理子项目', exact: true }).click();
     const dialog = page.getByRole('dialog');
     await dialog.getByRole('checkbox', { name: 'NewTool' }).check();

@@ -1,0 +1,51 @@
+import { AppWindow, Blocks, BookOpen, Cable, CalendarDays, Clapperboard, Database, Download, FileCode2, FileText, FolderOpen, LayoutDashboard, LayoutGrid, MonitorPlay, Music, Package, Puzzle, Radar, Settings, Sparkles, Terminal, Video, Workflow, Wrench, type LucideIcon } from 'lucide-react';
+const quickViewIconMap: Record<string, LucideIcon> = {
+  'app-window': AppWindow,
+  appwindow: AppWindow,
+  app: AppWindow,
+  window: AppWindow,
+  blocks: Blocks,
+  book: BookOpen,
+  'book-open': BookOpen,
+  cable: Cable,
+  calendar: CalendarDays,
+  'calendar-days': CalendarDays,
+  clapperboard: Clapperboard,
+  code: FileCode2,
+  download: Download,
+  database: Database,
+  file: FileText,
+  'file-code': FileCode2,
+  'file-code-2': FileCode2,
+  folder: FolderOpen,
+  'folder-open': FolderOpen,
+  grid: LayoutGrid,
+  'layout-grid': LayoutGrid,
+  dashboard: LayoutDashboard,
+  chart: LayoutGrid,
+  table: LayoutGrid,
+  extension: Puzzle,
+  plugin: Puzzle,
+  film: Clapperboard,
+  media: Video,
+  music: Music,
+  monitor: MonitorPlay,
+  'monitor-play': MonitorPlay,
+  package: Package,
+  puzzle: Puzzle,
+  radar: Radar,
+  settings: Settings,
+  sparkles: Sparkles,
+  terminal: Terminal,
+  video: Video,
+  play: MonitorPlay,
+  flow: Workflow,
+  workflow: Workflow,
+  wrench: Wrench,
+};
+
+export function pluginApplicationIcon(icon: string | undefined) {
+  const key = (icon || '').trim().toLowerCase().replace(/[ _]+/g, '-');
+  return quickViewIconMap[key] || AppWindow;
+}
+

@@ -1,0 +1,30 @@
+{
+  "reviewed_at": "2026-12-03T02:58:55.9349591Z",
+  "production": {
+    "node_count": 687,
+    "project_count": 24,
+    "pid": 111236,
+    "current_chat": [
+      {
+        "name": "你好 馆长助手 · 12/3 08:54 Codex",
+        "offscreen": true,
+        "bounds": "2568,32209,265,36"
+      }
+    ],
+    "recent": [
+      {
+        "offscreen": true,
+        "bounds": "2568,32146,295,27"
+      }
+    ]
+  },
+  "fixture_screenshots": 41,
+  "uncaught_page_errors": 0,
+  "page_overflow_cases": 0,
+  "code_modified": false,
+  "rust_tests_run": false,
+  "build_run": false,
+  "deployed": false,
+  "issues": 12,
+  "report": "README.md"
+}

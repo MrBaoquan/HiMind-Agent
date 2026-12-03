@@ -1,0 +1,12 @@
+Executor brand graphics are used to identify the corresponding products.
+Codex, Claude Code, DeepSeek and OpenCode marks belong to their respective owners.
+
+Source distribution: Codex Host, commit 3359eb3851debd36d336c344392ef92aa284c246.
+https://github.com/BytePioneer-AI/codex-host/tree/3359eb3851debd36d336c344392ef92aa284c246
+Codex: docs/imgs/harness-icon-codex.svg
+Claude Code: packages/adapters/claude-code/assets/icon.svg
+DeepSeek Harness: packages/adapters/deepseek-harness/assets/icon.svg
+OpenCode: packages/adapters/opencode/assets/icon.svg
+
+The files are unchanged. The source repository distributes them under its
+GNU Lesser General Public License version 3. See LICENSE-LGPL-3.0.txt.

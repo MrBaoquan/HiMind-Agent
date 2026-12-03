@@ -1467,13 +1467,15 @@ pub(crate) async fn open_settings_window(
     section: Option<String>,
     tab: Option<String>,
     ai_tab: Option<String>,
+    field: Option<String>,
 ) -> Result<(), String> {
-    crate::app::ui::open_settings_window(
+    crate::app::ui::open_settings_window_at_field(
         &app,
         panel.as_deref(),
         section.as_deref(),
         tab.as_deref(),
         ai_tab.as_deref(),
+        field.as_deref(),
     )
 }
 
@@ -4335,7 +4337,23 @@ pub(crate) fn extension_development_readiness() -> serde_json::Value {
     crate::extension_toolchain::readiness()
 }
 
-/// 扩展开发偏好：目前只有「构建后自动安装」。
+/// Shared appearance configuration for all native windows in this profile.
+#[tauri::command]
+pub(crate) fn get_appearance_preferences(
+) -> Result<Option<crate::store::appearance::AppearancePreferences>, String> {
+    crate::store::appearance::load().map_err(|error| error.to_string())
+}
+
+#[tauri::command]
+pub(crate) fn patch_appearance_preferences(
+    app: AppHandle,
+    patch: crate::store::appearance::AppearancePatch,
+) -> Result<crate::store::appearance::AppearancePreferences, String> {
+    let preferences = crate::store::appearance::save(patch).map_err(|error| error.to_string())?;
+    let _ = app.emit("himind:appearance-changed", &preferences);
+    Ok(preferences)
+}
+
 #[tauri::command]
 pub(crate) fn get_extension_dev_settings(
 ) -> crate::store::extension_dev_settings::ExtensionDevSettings {
@@ -6936,7 +6954,18 @@ pub(crate) async fn invoke_plugin_view_capability(
     let label = window.label().to_string();
     let url = window.url().map_err(|error| error.to_string())?;
     let gateway = state.capability_gateway.clone();
-    tauri::async_runtime::spawn_blocking(move || {
+    let wait_for_change =
+        capability_id == super::plugin_conversation::ENTRY && input["operation"] == "wait_change";
+    static CHANGE_WAITS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(32);
+    let change_wait = if wait_for_change {
+        let permit = CHANGE_WAITS
+            .try_acquire()
+            .map_err(|_| "PLUGIN_CONVERSATION_OBSERVATION_BUSY")?;
+        Some((permit, crate::session_service::changes::subscribe()))
+    } else {
+        None
+    };
+    let result = tauri::async_runtime::spawn_blocking(move || {
         let (plugin, view) = crate::capability::plugin::scan_plugins()
             .map_err(|error| error.to_string())?
             .into_iter()
@@ -6981,7 +7010,20 @@ pub(crate) async fn invoke_plugin_view_capability(
             .map_err(|error| error.to_string())
     })
     .await
-    .map_err(|error| error.to_string())?
+    .map_err(|error| error.to_string())??;
+    let Some((_permit, changes)) = change_wait else {
+        return Ok(result);
+    };
+    let session = result
+        .as_str()
+        .ok_or("PLUGIN_CONVERSATION_CREATE_UNCONFIRMED")?;
+    let changed = crate::session_service::changes::wait_for_session(
+        changes,
+        session,
+        std::time::Duration::from_secs(3),
+    )
+    .await;
+    Ok(serde_json::json!({"changed":changed}))
 }
 
 #[tauri::command]

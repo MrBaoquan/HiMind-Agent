@@ -31,12 +31,56 @@ impl LocalRunLedger {
         if !(1..=200).contains(&limit) || offset > 1_000_000 {
             return Err("SESSION_LIMIT_INVALID".into());
         }
+        let mut sessions = Vec::new();
+        let mut summaries = serde_json::Map::new();
+        let total = self.visit_session_catalog(
+            limit,
+            offset,
+            project_ids,
+            workspace,
+            query,
+            archived,
+            deleted,
+            |reference, summary| {
+                summaries.insert(reference.session_id.clone(), summary);
+                sessions.push(reference);
+                Ok(())
+            },
+        )?;
+        let next = (offset + sessions.len() < total).then(|| (offset + sessions.len()).to_string());
+        Ok(json!({"sessions":sessions,"summaries":summaries,"total":total,"next_cursor":next}))
+    }
+
+    // The legacy offset API and the desktop snapshot share the same SQL and
+    // public-session exclusions. A snapshot reads this metadata once, not one
+    // independently changing query per page.
+    pub(super) fn visit_session_catalog(
+        &self,
+        limit: usize,
+        offset: usize,
+        project_ids: Option<&[String]>,
+        workspace: Option<&str>,
+        query: Option<&str>,
+        archived: Option<bool>,
+        deleted: bool,
+        mut visit: impl FnMut(
+            crate::session_service::runtime::control::SessionRuntimeReference,
+            Value,
+        ) -> Result<(), Box<dyn Error>>,
+    ) -> Result<usize, Box<dyn Error>> {
         let query = query.unwrap_or("").trim().to_lowercase();
         if query.chars().count() > 200 {
             return Err("SESSION_QUERY_TOO_LONG".into());
         }
         let projects = project_ids.map(serde_json::to_string).transpose()?;
-        let connection = self.connection()?;
+        let mut connection = self.connection()?;
+        let unbounded = limit == usize::MAX;
+        if unbounded {
+            // Snapshot construction streams the ordered SQL output to disk.
+            connection.pragma_update(None, "temp_store", "FILE")?;
+        }
+        let transaction = connection.transaction()?;
+        let connection = &transaction;
         // Match with the registry's platform path semantics (including Unicode
         // case folding on Windows), rather than SQLite's ASCII-only lower().
         let matching_workspaces = if let Some(workspace) = workspace {
@@ -62,79 +106,127 @@ impl LocalRunLedger {
         } else {
             None
         };
-        let filter = "(?1 IS NULL OR s.project_id IN (SELECT value FROM json_each(?1)))
-            AND (?2 IS NULL OR s.workspace_ref IN (SELECT value FROM json_each(?2)))
-            AND (?3 IS NULL OR COALESCE(o.archived,0)=?3)
-            AND NOT EXISTS (SELECT 1 FROM managed_personal_chat_profiles p WHERE p.session_id=s.session_id)
-            AND (d.session_id IS NOT NULL)=?4";
-        let mut statement = connection.prepare(&format!(
-            "SELECT s.session_id,s.runtime_provider,s.provider_session_id,s.history_session_id,
+        let mut filter = String::from(
+            "NOT EXISTS (SELECT 1 FROM managed_personal_chat_profiles p WHERE p.session_id=s.session_id)",
+        );
+        let mut values: Vec<rusqlite::types::Value> = Vec::new();
+        if let Some(projects) = projects {
+            filter.push_str(" AND s.project_id IN (SELECT value FROM json_each(?))");
+            values.push(projects.into());
+        }
+        if let Some(workspaces) = matching_workspaces {
+            filter.push_str(" AND s.workspace_ref IN (SELECT value FROM json_each(?))");
+            values.push(workspaces.into());
+        }
+        if let Some(archived) = archived {
+            filter.push_str(" AND COALESCE(o.archived,0)=?");
+            values.push(i64::from(archived).into());
+        }
+        filter.push_str(if deleted {
+            " AND EXISTS (SELECT 1 FROM managed_session_deletions d WHERE d.session_id=s.session_id)"
+        } else {
+            " AND NOT EXISTS (SELECT 1 FROM managed_session_deletions d WHERE d.session_id=s.session_id)"
+        });
+        const ORGANIZATION: &str =
+            "LEFT JOIN managed_session_organization o ON o.session_id=s.session_id";
+        const FIRST_MESSAGE_TITLE: &str =
+            "(SELECT substr(json_extract(e.payload_json,'$.payload.content'),1,80)
+              FROM managed_session_events e WHERE e.session_id=s.session_id
+              AND json_extract(e.payload_json,'$.event_type')='message.user'
+              ORDER BY e.sequence ASC LIMIT 1)";
+        if !query.is_empty() {
+            connection.create_scalar_function(
+                "himind_title_contains",
+                2,
+                rusqlite::functions::FunctionFlags::SQLITE_UTF8
+                    | rusqlite::functions::FunctionFlags::SQLITE_DETERMINISTIC,
+                |context| {
+                    let title = context.get::<String>(0)?;
+                    let query = context.get::<String>(1)?;
+                    Ok(title.to_lowercase().contains(&query))
+                },
+            )?;
+            filter.push_str(&format!(
+                " AND himind_title_contains(COALESCE(o.title,{FIRST_MESSAGE_TITLE},'新对话'),?)"
+            ));
+            values.push(query.clone().into());
+        }
+        let count_organization = if archived.is_some() || !query.is_empty() {
+            ORGANIZATION
+        } else {
+            ""
+        };
+        let mut total = 0;
+        let select = if unbounded {
+            format!(
+                "SELECT s.session_id,s.runtime_provider,s.provider_session_id,s.history_session_id,
+                    s.workspace_ref,s.project_id,s.created_at,s.updated_at,COALESCE(o.title,{FIRST_MESSAGE_TITLE}),
+                    COALESCE(o.pinned,0) AS pinned,COALESCE(o.archived,0),o.title
+                 FROM managed_sessions s {ORGANIZATION} WHERE {filter}
+                 ORDER BY pinned DESC,CAST(s.updated_at AS INTEGER) DESC,s.session_id ASC"
+            )
+        } else {
+            total = connection.query_row(
+                &format!(
+                    "SELECT COUNT(*) FROM managed_sessions s {count_organization} WHERE {filter}"
+                ),
+                rusqlite::params_from_iter(&values),
+                |row| row.get(0),
+            )?;
+            values.push(i64::try_from(limit)?.into());
+            values.push(i64::try_from(offset)?.into());
+            // Keep title lookup outside selection unless search needs it.
+            format!(
+            "WITH page AS MATERIALIZED (
+                SELECT s.session_id,s.runtime_provider,s.provider_session_id,s.history_session_id,
+                    s.workspace_ref,s.project_id,s.created_at,s.updated_at,o.title AS custom_title,
+                    COALESCE(o.pinned,0) AS pinned,COALESCE(o.archived,0) AS archived
+                FROM managed_sessions s {ORGANIZATION}
+                WHERE {filter}
+                ORDER BY pinned DESC,CAST(s.updated_at AS INTEGER) DESC,s.session_id ASC LIMIT ? OFFSET ?
+             )
+             SELECT s.session_id,s.runtime_provider,s.provider_session_id,s.history_session_id,
                 s.workspace_ref,s.project_id,s.created_at,s.updated_at,
-                COALESCE(o.title,(SELECT substr(json_extract(e.payload_json,'$.payload.content'),1,80)
-                 FROM managed_session_events e WHERE e.session_id=s.session_id
-                 AND json_extract(e.payload_json,'$.event_type')='message.user'
-                 ORDER BY e.sequence ASC LIMIT 1)),
-                COALESCE(o.pinned,0),COALESCE(o.archived,0),o.title
-             FROM managed_sessions s LEFT JOIN managed_session_organization o ON o.session_id=s.session_id
-             LEFT JOIN managed_session_deletions d ON d.session_id=s.session_id
-             WHERE {filter}
-             ORDER BY COALESCE(o.pinned,0) DESC,CAST(s.updated_at AS INTEGER) DESC,s.session_id ASC"
-        ))?;
-        let rows = statement.query_map(
-            params![projects, matching_workspaces, archived, deleted],
-            |row| {
-                let reference = crate::session_service::runtime::control::SessionRuntimeReference {
-                    session_id: row.get(0)?,
-                    runtime_provider: row.get(1)?,
-                    provider_session_id: row.get(2)?,
-                    history_session_id: row.get(3)?,
-                    workspace_ref: row
-                        .get::<_, String>(4)
-                        .map(|s| (!s.is_empty()).then_some(s))?,
-                    project_id: row
-                        .get::<_, String>(5)
-                        .map(|s| (!s.is_empty()).then_some(s))?,
-                };
-                Ok((
-                    reference,
-                    row.get::<_, String>(6)?,
-                    row.get::<_, String>(7)?,
-                    row.get::<_, Option<String>>(8)?,
-                    row.get::<_, bool>(9)?,
-                    row.get::<_, bool>(10)?,
-                    row.get::<_, Option<String>>(11)?,
-                ))
-            },
-        )?;
-        let mut sessions = Vec::new();
-        let mut summaries = serde_json::Map::new();
-        let mut total = 0usize;
+                COALESCE(s.custom_title,{FIRST_MESSAGE_TITLE}),s.pinned,s.archived,s.custom_title
+             FROM page s ORDER BY s.pinned DESC,CAST(s.updated_at AS INTEGER) DESC,s.session_id ASC"
+            )
+        };
+        let mut statement = connection.prepare(&select)?;
+        let rows = statement.query_map(rusqlite::params_from_iter(&values), |row| {
+            let reference = crate::session_service::runtime::control::SessionRuntimeReference {
+                session_id: row.get(0)?,
+                runtime_provider: row.get(1)?,
+                provider_session_id: row.get(2)?,
+                history_session_id: row.get(3)?,
+                workspace_ref: row
+                    .get::<_, String>(4)
+                    .map(|s| (!s.is_empty()).then_some(s))?,
+                project_id: row
+                    .get::<_, String>(5)
+                    .map(|s| (!s.is_empty()).then_some(s))?,
+            };
+            Ok((
+                reference,
+                row.get::<_, String>(6)?,
+                row.get::<_, String>(7)?,
+                row.get::<_, Option<String>>(8)?,
+                row.get::<_, bool>(9)?,
+                row.get::<_, bool>(10)?,
+                row.get::<_, Option<String>>(11)?,
+            ))
+        })?;
         for row in rows {
             let (reference, created, updated, title, pinned, archived, custom_title) = row?;
-            // Rust Unicode case folding is consistent with the desktop search;
-            // only this page's bindings are retained, never conversation bodies.
-            if !query.is_empty()
-                && !title
-                    .as_deref()
-                    .unwrap_or("新对话")
-                    .to_lowercase()
-                    .contains(&query)
-            {
-                continue;
-            }
-            total += 1;
-            if total <= offset || sessions.len() >= limit {
-                continue;
-            }
             reference.validate().map_err(std::io::Error::other)?;
-            summaries.insert(
-                reference.session_id.clone(),
+            visit(
+                reference,
                 json!({"title":title,"created_at":created,"updated_at":updated,"pinned":pinned,"archived":archived,"deleted":deleted,"custom_title":custom_title}),
-            );
-            sessions.push(reference);
+            )?;
+            if unbounded {
+                total += 1;
+            }
         }
-        let next = (offset + sessions.len() < total).then(|| (offset + sessions.len()).to_string());
-        Ok(json!({"sessions":sessions,"summaries":summaries,"total":total,"next_cursor":next}))
+        Ok(total)
     }
 
     pub(crate) fn update_session_organization(
@@ -181,8 +273,14 @@ impl LocalRunLedger {
                     let unresolved_send = transaction.query_row(
                         "SELECT EXISTS(
                             SELECT 1 FROM managed_session_requests WHERE operation='send'
-                            AND state IN ('prepared','indeterminate')
+                            AND state IN ('prepared','queued','dispatching','indeterminate')
                             AND json_extract(payload_json,'$.session_id')=?1
+                        ) OR EXISTS(
+                            SELECT 1 FROM managed_session_inbox_control WHERE session_id=?1
+                            AND active_item_id IS NOT NULL AND active_turn_id IS NULL
+                            AND (active_owner IS NOT NULL OR paused_reason='delivery_unknown')
+                        ) OR EXISTS(
+                            SELECT 1 FROM managed_session_history_revert WHERE session_id=?1
                         )",
                         params![session_id],
                         |row| row.get::<_, bool>(0),
@@ -444,6 +542,87 @@ mod tests {
         assert!(reopened
             .session_catalog(10, 0, None, None, Some(&"中".repeat(201)), None, false)
             .is_err());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn bounded_pages_keep_exact_totals_order_and_unicode_literal_search() {
+        let root = std::env::temp_dir().join(format!(
+            "himind-catalog-page-{:016x}",
+            rand::random::<u64>()
+        ));
+        let ledger = LocalRunLedger::new(root.join(LOCAL_RUN_DB_FILE));
+        let project = vec!["page-fixture".to_owned()];
+        let mut ids = Vec::new();
+        for index in 0..27 {
+            let reference = SessionRuntimeReference::new_managed(
+                "himind.builtin",
+                &format!("page-{index}"),
+                Some("C:/fixture/pages".into()),
+                Some(project[0].clone()),
+            )
+            .unwrap();
+            ledger.register_session_binding(&reference).unwrap();
+            ledger
+                .update_session_organization(
+                    &reference.session_id,
+                    Some(if index % 2 == 0 {
+                        "ÉTÉ İΣ中文_%🙂"
+                    } else {
+                        "普通标题"
+                    }),
+                    Some(false),
+                    None,
+                    None,
+                )
+                .unwrap();
+            ids.push(reference.session_id);
+        }
+        let connection = ledger.connection().unwrap();
+        connection
+            .execute("UPDATE managed_sessions SET updated_at='10'", [])
+            .unwrap();
+        drop(connection);
+        ids.sort();
+        let first = ledger
+            .session_catalog(24, 0, Some(&project), None, None, None, false)
+            .unwrap();
+        let last = ledger
+            .session_catalog(24, 24, Some(&project), None, None, None, false)
+            .unwrap();
+        let empty = ledger
+            .session_catalog(24, 30, Some(&project), None, None, None, false)
+            .unwrap();
+        assert_eq!(
+            (first["total"].as_u64(), first["next_cursor"].as_str()),
+            (Some(27), Some("24"))
+        );
+        assert_eq!(last["sessions"].as_array().unwrap().len(), 3);
+        assert!(last["next_cursor"].is_null());
+        assert_eq!(empty["total"], 27);
+        assert!(empty["sessions"].as_array().unwrap().is_empty());
+        assert!(empty["next_cursor"].is_null());
+        let actual: Vec<_> = first["sessions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .chain(last["sessions"].as_array().unwrap().iter())
+            .map(|session| session["session_id"].as_str().unwrap())
+            .collect();
+        assert_eq!(actual, ids.iter().map(String::as_str).collect::<Vec<_>>());
+        let needle = "été i\u{307}ς中文_%🙂";
+        let result = ledger
+            .session_catalog(1, 13, Some(&project), None, Some(needle), None, false)
+            .unwrap();
+        assert_eq!(result["total"], 14);
+        assert_eq!(result["sessions"].as_array().unwrap().len(), 1);
+        assert!(result["next_cursor"].is_null());
+        assert_eq!(
+            ledger
+                .session_catalog(24, 0, Some(&project), None, Some("%_"), None, false)
+                .unwrap()["total"],
+            0
+        );
         std::fs::remove_dir_all(root).unwrap();
     }
 }

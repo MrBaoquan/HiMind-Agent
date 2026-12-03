@@ -1,0 +1,18 @@
+:root[data-visual-style='paper'], .appearance-style-preview[data-preview-style='paper'] {
+  --color-canvas: light-dark(#faf7f0, #1c1a17);
+  --color-sidebar: light-dark(#f0ebe0, #25221d);
+  --color-panel: light-dark(#fffdf8, #2a2620);
+  --color-text: light-dark(#30291f, #f3eadd);
+  --color-muted: light-dark(#695b49, #c6b79f);
+  --color-divider: light-dark(#e0d7c8, #463d31);
+  --color-control-border: light-dark(#887c68, #a99a82);
+  --color-selected: light-dark(#e9e0cf, #3a3226);
+  --color-user-message: light-dark(#f1e3ce, #403122);
+  --color-accent: light-dark(#875329, #e4be8a);
+  --color-on-accent: light-dark(#ffffff, #302313);
+  --radius-control: 8px;
+  --radius-panel: 12px;
+  --radius-composer: 20px;
+  --shadow-panel: 0 1px 3px #0000000a;
+  --shadow-floating: 0 10px 30px #00000030;
+}

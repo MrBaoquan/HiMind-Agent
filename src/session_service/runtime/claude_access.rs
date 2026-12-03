@@ -4,6 +4,7 @@ pub(super) enum Access {
     #[default]
     Legacy,
     ReadOnly,
+    Approval,
     Full,
 }
 
@@ -12,6 +13,7 @@ impl Access {
         match value {
             None => Ok(Self::Legacy),
             Some("read_only") => Ok(Self::ReadOnly),
+            Some("approval_required") => Ok(Self::Approval),
             Some("full_access") => Ok(Self::Full),
             // acceptEdits is an approval policy, not a filesystem sandbox.
             Some("workspace_write") => Err("CLAUDE_EXECUTION_ACCESS_UNAVAILABLE".into()),
@@ -23,15 +25,16 @@ impl Access {
         match self {
             Self::Legacy => None,
             Self::ReadOnly => Some("read_only"),
+            Self::Approval => Some("approval_required"),
             Self::Full => Some("full_access"),
         }
     }
 
     pub(super) fn permission_mode(self) -> &'static str {
-        if self == Self::Full {
-            "bypassPermissions"
-        } else {
-            "dontAsk"
+        match self {
+            Self::Full => "bypassPermissions",
+            Self::Approval => "default",
+            _ => "dontAsk",
         }
     }
 
@@ -39,7 +42,7 @@ impl Access {
         match self {
             Self::Legacy => "",
             Self::ReadOnly => "Read,Glob,Grep",
-            Self::Full => "default",
+            Self::Full | Self::Approval => "default",
         }
     }
 }

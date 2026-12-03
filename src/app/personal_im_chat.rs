@@ -92,16 +92,21 @@ impl HistoryDirection {
 
 #[tauri::command]
 pub(super) async fn chat(window: WebviewWindow, action: ChatAction) -> Result<Value, String> {
-    if window.label() != "settings"
-        || !window
-            .url()
-            .is_ok_and(|url| super::personal_im::is_settings_document(&url))
+    if !window
+        .url()
+        .is_ok_and(|url| is_chat_surface(window.label(), &url))
     {
         return Err("PERSONAL_CHAT_DESKTOP_REQUIRED".into());
     }
     tauri::async_runtime::spawn_blocking(move || dispatch(action))
         .await
         .map_err(|_| "PERSONAL_CHAT_DESKTOP_UNAVAILABLE")?
+}
+
+fn is_chat_surface(label: &str, url: &tauri::Url) -> bool {
+    // Both trusted desktop surfaces continue the same private-channel owner.
+    // Pairing, credentials and workspace grants keep their settings-only IPC.
+    matches!(label, "main" | "settings") && super::personal_im::is_settings_document(url)
 }
 
 fn dispatch(action: ChatAction) -> Result<Value, String> {
@@ -409,6 +414,31 @@ mod tests {
     const OTHER: &str = "managed:10000000-0000-4000-8000-000000000002";
     const CREATE: &str = "fixture-create-chat";
     const NATIVE: &str = "fixture-native-chat";
+
+    #[test]
+    fn chat_surface_allows_only_embedded_main_and_settings_documents() {
+        let embedded = if cfg!(windows) {
+            "http://tauri.localhost/index.html"
+        } else {
+            "tauri://localhost/index.html"
+        };
+        let url = embedded.parse().unwrap();
+        assert!(is_chat_surface("main", &url));
+        assert!(is_chat_surface("settings", &url));
+        for label in ["plugin", "conversation-preview", "settings-copy", ""] {
+            assert!(!is_chat_surface(label, &url));
+        }
+        for invalid in [
+            "http://127.0.0.1:18181/index.html",
+            "http://plugin-ui.localhost/index.html",
+            "http://tauri.localhost:18181/index.html",
+            "http://tauri.localhost/other.html",
+            "data:text/html,hello",
+        ] {
+            assert!(!is_chat_surface("main", &invalid.parse().unwrap()));
+            assert!(!is_chat_surface("settings", &invalid.parse().unwrap()));
+        }
+    }
 
     struct TestRoot(PathBuf);
 

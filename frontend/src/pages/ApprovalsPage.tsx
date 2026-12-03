@@ -161,29 +161,33 @@ function ApprovalHistory({ history }: { history: ApprovalFact[] }) {
   );
 }
 
-export function ApprovalsPage({ approvals, history, independentMode = false, onRefresh, onRespond, onOpenSettings }: {
+export function ApprovalsPage({ approvals, history, independentMode = false, onRefresh, onRespond, onOpenSettings, onBackToInbox }: {
   approvals: ApprovalItem[];
   history: ApprovalFact[];
   independentMode?: boolean;
   onRefresh: () => void;
   onRespond: (id: string, approved: boolean) => void;
   onOpenSettings: () => void;
+  onBackToInbox?: () => void;
 }) {
-  const [activeTab, setActiveTab] = useState<ApprovalTab>('pending');
+  const [activeTab, setActiveTab] = useState<ApprovalTab>(onBackToInbox ? 'history' : 'pending');
 
   return (
     <>
-      <PageHeader title="审批" description="处理需要确认的敏感操作。" actions={<div className="page-header-actions"><button type="button" className="btn" onClick={onOpenSettings}><Settings2 size={15} />审批策略</button></div>} />
+      <PageHeader title={onBackToInbox ? '审批记录' : '审批'} actions={<div className="page-header-actions">
+        {onBackToInbox ? <button type="button" className="btn" onClick={onBackToInbox}>返回待处理</button> : null}
+        <button type="button" className="btn" onClick={onOpenSettings}><Settings2 size={15} />权限与审批</button>
+      </div>} />
         {independentMode ? <div className="security-note compact approval-independent-note"><ShieldAlert size={16} /><span>未连接 AI 工作台时，审批记录只保存在本机；其他工具直接执行的操作不经过这里。</span></div> : null}
       <div className="card approval-workspace">
         <div className="approval-workspace-header">
-          <ApprovalTabs activeTab={activeTab} pendingCount={approvals.length} historyCount={history.length} onChange={setActiveTab} />
+          {onBackToInbox ? <strong>最近记录</strong> : <ApprovalTabs activeTab={activeTab} pendingCount={approvals.length} historyCount={history.length} onChange={setActiveTab} />}
           <span className="approval-workspace-meta">{activeTab === 'pending' ? '需要你决定的请求' : '只读记录'}</span>
         </div>
         <div id="approval-panel-pending" role="tabpanel" aria-labelledby="approval-tab-pending" hidden={activeTab !== 'pending'} className="card-body approval-tab-panel">
           <PendingApprovals approvals={approvals} onRespond={onRespond} />
         </div>
-        <div id="approval-panel-history" role="tabpanel" aria-labelledby="approval-tab-history" hidden={activeTab !== 'history'} className="card-body approval-tab-panel">
+        <div id="approval-panel-history" role={onBackToInbox ? undefined : 'tabpanel'} aria-labelledby={onBackToInbox ? undefined : 'approval-tab-history'} hidden={activeTab !== 'history'} className="card-body approval-tab-panel">
           <ApprovalHistory history={history} />
         </div>
       </div>

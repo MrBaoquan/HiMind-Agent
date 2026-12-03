@@ -1,0 +1,5 @@
+.inbox-page .inbox-summary { grid-template-columns: repeat(auto-fit, minmax(128px, 1fr)); }
+.inbox-coverage { display: flex; align-items: flex-start; gap: 8px; margin-block: 12px; color: var(--text-muted); font-size: 12px; line-height: 1.5; }
+.inbox-coverage > svg { flex-shrink: 0; margin-top: 2px; }
+.inbox-coverage > span { min-width: 0; overflow-wrap: anywhere; }
+.inbox-page .inbox-summary strong { font-variant-numeric: tabular-nums; }

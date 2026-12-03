@@ -1,10 +1,11 @@
 import { invoke } from './agentApi';
+import { listen } from '@tauri-apps/api/event';
 import type { ManagedProvider } from './managedProviders';
 
 export { managedProviderNames, managedCreatableProviders, type ManagedProvider } from './managedProviders';
 export type NativeExecutionAccess = 'read_only' | 'workspace_write' | 'full_access';
 export type CodexExecutionAccess = 'text_suggestions' | 'workspace_tools' | 'workspace_tools_unelevated' | NativeExecutionAccess;
-export type ClaudeExecutionAccess = 'read_only' | 'full_access';
+export type ClaudeExecutionAccess = 'read_only' | 'approval_required' | 'full_access';
 export type ManagedSession = {
   session_id: string;
   runtime_provider: ManagedProvider;
@@ -12,6 +13,23 @@ export type ManagedSession = {
   history_session_id?: string | null;
   workspace_ref?: string | null;
   project_id?: string | null;
+};
+export type ManagedWorkspaceObservation = {
+  path: string; branch: string | null; main: boolean; external: boolean; locked: boolean;
+  target_path: string | null; target_branch: string | null;
+};
+export type ManagedWorkspaceInventory = { workspaces: ManagedWorkspaceObservation[]; incomplete: boolean };
+export type ManagedWorkspaceStatus = {
+  has_local_changes: boolean; has_submodules: boolean | null; ahead: number | null; behind: number | null;
+};
+export type ManagedWorkspaceIntegration = {
+  state: 'preparing' | 'needs_commit' | 'conflict' | 'pending_sync' | 'integrated';
+  source_head: string; target_head: string; prepared: string | null; checkout: string;
+};
+export type ManagedWorkspaceReview = {
+  source_head: string; target_head: string; target_path: string; target_branch: string;
+  source_dirty: boolean; target_dirty: boolean; diff: string; truncated: boolean;
+  integration: ManagedWorkspaceIntegration | null;
 };
 export type ManagedCatalog = {
   sessions: ManagedSession[];
@@ -83,9 +101,16 @@ export type ManagedPreview = {
   after_provider_sequence: number | null;
   settled_event_id: string | null;
   content: string;
+  continuation?: string | null;
+};
+export type ManagedLivePreview = {
+  id: string; size: number; tail_start: number;
+  preview: ManagedPreview | null; delta: string | null;
 };
 export type ManagedTurnState = { as_of_sequence: number; turn_id?: string | null; active_turn: string; outcome: string; outcome_detail?: 'unknown' | 'authentication_required' | null };
-export type ManagedEventPage = { events: ManagedEvent[]; cursor: string; previous_cursor: string; has_more: boolean; has_previous: boolean; head_sequence: number; turn_state: ManagedTurnState; preview?: ManagedPreview | null };
+export type ManagedEventPage = { events: ManagedEvent[]; cursor: string; previous_cursor: string; has_more: boolean; has_previous: boolean; head_sequence: number; history_revision?: number; turn_state: ManagedTurnState; preview?: ManagedPreview | null };
+export type ManagedMessageMatch = { session_id: string; sequence: number; title: string; snippet: string };
+export type ManagedMessageMatches = { matches: ManagedMessageMatch[]; next_before: number | null };
 export type ManagedExecutorBinding = {
   schema_version: 'session_executor.v1';
   instance: {
@@ -100,16 +125,42 @@ export type ManagedExecutorBinding = {
   observed_at: string;
 };
 export type ManagedExecutorRecord = { state: 'bound'; binding: ManagedExecutorBinding } | { state: 'unbound' | 'unavailable' };
+export type ManagedQuestionRequest = {
+  id: string;
+  turn_id: string;
+  questions: { id: string; header: string; question: string; secret: boolean; allow_custom: boolean; multiple?: boolean; options: { label: string; description: string }[] }[];
+  approval?: { detail: string; cwd: string; reason: string };
+};
 export type ManagedStatus = {
   session: ManagedSession;
   executor?: ManagedExecutorRecord;
   deleted?: boolean;
   turn_state?: ManagedTurnState;
+  inbox?: { items: ManagedInboxItem[]; paused_reason?: string | null; active_item_id?: string | null; active_turn_id?: string | null };
   pending_input?: Array<'approval' | 'question' | 'other'> | null;
+  questions?: ManagedQuestionRequest[];
+  native_commands?: ManagedNativeCommand[];
+  side_chat?: { source_session_id: string | null; source_branch_id?: string | null; inherited_turn_count: number | null; children: { session_id: string; title: string }[]; branches?: { session_id: string; title: string }[] };
+  pending_revert?: string | null;
+  history_revision?: number;
   subscription?: { state: string; stale: boolean; last_error?: string } | null;
-  runtime_capabilities: { supports_turn_interrupt: boolean; supports_turn_steer?: boolean; supports_message_queue?: boolean; supports_image_context?: boolean; execution_access: string };
+  runtime_capabilities: { supports_turn_interrupt: boolean; supports_turn_steer?: boolean; supports_side_chat?: boolean; supports_native_fork?: boolean; supports_message_queue?: boolean; supports_image_context?: boolean; supports_file_context?: boolean; execution_access: string };
 };
+export type ManagedNativeCommand = 'context' | 'compact';
+export type ManagedAcpCommand = { name: string; description: string; argument_hint?: string | null; revision: string };
+export type ManagedContextUsage = { used_tokens: number; window_tokens: number | null };
+export type ManagedFileReference = { path: string; identity: string };
+export type WorkspaceDirectoryEntry = { name: string; path: string; directory: boolean };
+export type WorkspaceListing<T> = { entries: T[]; truncated: boolean };
+export type WorkspaceGitEntry = { path: string; staged: string; unstaged: string };
+export type WorkspaceGitChanges = WorkspaceListing<WorkspaceGitEntry> & { repository: boolean };
+export type WorkspaceGitDiff = { staged: string; unstaged: string; truncated: boolean };
+export type ManagedArtifactPreview = { kind: 'text' | 'markdown'; text: string }
+  | { kind: 'image'; url: string } | { kind: 'pdf'; base64: string };
+export type WorkspaceTerminalPage = { cursor: number; reset: boolean; data: string; exit_code: number | null };
+export type ManagedSkillReference = { id: string; name: string; revision: string };
 export type ManagedModel = { model: string; provider?: string | null; reasoning_effort?: string | null };
+export type ManagedModelOption = { id: string; label: string; provider?: string; model?: string };
 export type ManagedSettings = {
   session_id: string;
   runtime_provider: ManagedProvider;
@@ -120,16 +171,18 @@ export type ManagedSettings = {
   last_used_model: ManagedModel | null;
   new_conversation_default: ManagedModel | null;
   can_change_model: boolean;
-  available_models?: Array<{ id: string; label: string; provider?: string; model?: string }>;
+  available_models?: ManagedModelOption[];
   current_model_id?: string | null;
   execution_access: string;
   session_policy_verified?: boolean;
   observed_at: string;
 };
-export type ManagedReceipt = { session: ManagedSession; request_id: string; provider_request_id?: string; turn_id?: string | null; operation?: 'steer' };
+export type ManagedReceipt = { session: ManagedSession; request_id: string; provider_request_id?: string; turn_id?: string | null; operation?: 'steer' | 'compact' | 'acp_command'; delivery_state?: 'queued' | 'accepted'; inbox_item?: ManagedInboxItem };
+export type ManagedInboxItem = { inbox_id: number; item_id: string; session_id: string; request_id: string; content: string; model_id?: string | null; editable: boolean; had_attachments?: boolean; file_references?: string[]; skill_references?: string[]; native_command?: 'compact' | 'acp' | null; command_error?: string | null; state: 'queued' | 'dispatching' | 'accepted' | 'running' | 'completed' | 'failed' | 'canceled' | 'delivery_unknown'; revision: number; turn_id?: string | null; steer_request_id?: string; created_at: number; updated_at: number };
 export type ManagedFileGrant = { id: string; files: string[]; writable: boolean };
 export type ManagedImageGrant = { id: string; name: string; preview_url?: string };
-export type ManagedRequestState = ManagedReceipt | { request: { request_id: string; operation?: string; state: string; payload: unknown }; delivery?: string; recovery_message?: ManagedEvent | null };
+export type ManagedSkill = { id: string; name: string; display_name: string; description: string; scope: 'user' | 'repo' | 'system' | 'admin' };
+export type ManagedRequestState = ManagedReceipt | { request: { request_id: string; operation?: string; state: string; payload: unknown }; admission?: ManagedReceipt | null; delivery?: string; recovery_message?: ManagedEvent | null };
 
 function call<T>(operation: string, input: Record<string, unknown>): Promise<T> {
   return invoke<T>('invoke_managed_session', { operation, input });
@@ -153,11 +206,57 @@ function readClipboardImage(file: File): Promise<string> {
 }
 
 export const managedSessions = {
+  onChange: (sessionId: string | null, refresh: () => void) => listen<string | null>('managed-conversation-changed', event => {
+    if (sessionId === null || event.payload === sessionId || event.payload === null) refresh();
+  }),
+  onPreview: (sessionId: string, refresh: () => void) => listen<string | null>('managed-conversation-preview', event => {
+    if (event.payload === sessionId || event.payload === null) refresh();
+  }),
+  livePreview: (session_id: string, known?: Pick<ManagedLivePreview, 'id' | 'size'>) => call<ManagedLivePreview | null>(
+    'preview.live', { session_id, ...(known ? { stream_id: known.id, size: known.size } : {}) },
+  ),
   list: (input: { project_id?: string; include_children?: boolean; workspace_root?: string; cursor?: string; limit?: number; query?: string; archived?: boolean; deleted?: boolean }) => call<ManagedCatalog>('list', input),
   update: (session_id: string, patch: { title?: string; pinned?: boolean; archived?: boolean; deleted?: boolean }) => call<{ session_id: string }>('update', { session_id, ...patch }),
-  create: (input: { project_id?: string; workspace_root: string; runtime_provider: ManagedProvider; runtime_instance_id?: string; request_id: string; execution_access?: CodexExecutionAccess }) => call<ManagedReceipt>('create', input),
+  create: (input: { project_id?: string; workspace_root: string; runtime_provider: ManagedProvider; runtime_instance_id?: string; request_id: string; execution_access?: CodexExecutionAccess | ClaudeExecutionAccess }) => call<ManagedReceipt>('create', input),
   get: (session_id: string) => call<ManagedStatus>('get', { session_id }),
+  contextUsage: (session_id: string) => call<{ usage: ManagedContextUsage | null }>('commands.context', { session_id }),
+  compact: (session_id: string, request_id: string) => call<ManagedReceipt>('commands.compact', { session_id, request_id }),
+  acpCommands: (session_id: string) => call<ManagedAcpCommand[]>('commands.acp.list', { session_id }),
+  runAcpCommand: (session_id: string, request_id: string, content: string, catalog_revision: string, model_id?: string) =>
+    call<ManagedReceipt>('commands.acp.run', { session_id, request_id, content, catalog_revision, model_id }),
+  searchFiles: (workspace_root: string, query: string) => call<string[]>('files.search', { workspace_root, query }),
+  referenceFile: (workspace_root: string, query: string) => call<ManagedFileReference>('references.file', { workspace_root, query }),
+  workspaceDirectory: (workspace_root: string, query: string) => call<WorkspaceListing<WorkspaceDirectoryEntry>>('workspace.directory', { workspace_root, query }),
+  workspaceRead: (workspace_root: string, query: string) => call<{ text: string }>('workspace.read', { workspace_root, query }),
+  workspaceReveal: (workspace_root: string, query: string) => call<{ revealed: boolean }>('workspace.reveal', { workspace_root, query }),
+  gitWorkspaces: (project_id: string) => call<ManagedWorkspaceInventory>('workspace.git.list', { project_id }),
+  gitWorkspaceStatus: (project_id: string, workspace_root: string) =>
+    call<ManagedWorkspaceStatus>('workspace.git.status', { project_id, workspace_root }),
+  reviewGitWorkspace: (project_id: string, workspace_root: string) =>
+    call<ManagedWorkspaceReview>('workspace.git.review', { project_id, workspace_root }),
+  integrateGitWorkspace: (project_id: string, workspace_root: string, source_head: string, target_head: string, method: 'squash' | 'merge') =>
+    call<ManagedWorkspaceIntegration>('workspace.git.integrate', { project_id, workspace_root, source_head, target_head, method }),
+  resumeGitWorkspace: (project_id: string, workspace_root: string) =>
+    call<ManagedWorkspaceIntegration>('workspace.git.resume', { project_id, workspace_root }),
+  workspaceChanges: (workspace_root: string) => call<WorkspaceGitChanges>('workspace.changes', { workspace_root, query: '' }),
+  workspaceDiff: (workspace_root: string, query: string) => call<WorkspaceGitDiff>('workspace.diff', { workspace_root, query }),
+  terminalOpen: (terminal_id: string, workspace_root: string, rows: number, cols: number) =>
+    call<{ opened: boolean }>('terminal.open', { terminal_id, workspace_root, rows, cols }),
+  terminalPoll: (terminal_id: string, cursor: number) => call<WorkspaceTerminalPage>('terminal.poll', { terminal_id, cursor }),
+  terminalWrite: (terminal_id: string, data: string) => call<{ accepted: boolean }>('terminal.write', { terminal_id, data }),
+  terminalResize: (terminal_id: string, rows: number, cols: number) =>
+    call<{ accepted: boolean }>('terminal.resize', { terminal_id, rows, cols }),
+  terminalClose: (terminal_id: string) => call<{ closed: boolean }>('terminal.close', { terminal_id }),
+  codexSkills: (workspace_root: string, forceReload = false) => call<ManagedSkill[]>(forceReload ? 'skills.refresh' : 'skills.list', { workspace_root, runtime_provider: 'personal.codex' }),
+  referenceSkill: (workspace_root: string, skill_id: string) => call<ManagedSkillReference>('skills.select', { workspace_root, skill_id, runtime_provider: 'personal.codex' }),
+  answerQuestion: (session_id: string, request: ManagedQuestionRequest, answers: Record<string, string>) =>
+    call<{ submitted: boolean }>('question.answer', { session_id, turn_id: request.turn_id, interaction_id: request.id, answers }),
+  decideApproval: (session_id: string, request: ManagedQuestionRequest, decision: 'accept' | 'decline') =>
+    call<{ submitted: boolean }>('question.answer', { session_id, turn_id: request.turn_id, interaction_id: request.id, decision }),
   settings: (session_id: string) => call<ManagedSettings>('settings', { session_id }),
+  codexModels: (workspace_root: string) => call<ManagedModelOption[]>('codex.models', { workspace_root }),
+  acpModels: (workspace_root: string, runtime_provider: 'acp.deepseek-harness' | 'acp.opencode', runtime_instance_id?: string) =>
+    call<ManagedModelOption[]>('acp.models', { workspace_root, runtime_provider, ...(runtime_instance_id ? { runtime_instance_id } : {}) }),
   setModel: (session_id: string, model_id: string) => call<ManagedSettings>('model.set', { session_id, model_id }),
   revealResult: (session_id: string, path: string) => call<{ revealed: boolean }>('result.reveal', { session_id, path }),
   artifacts: (session_id: string) => call<{ items: ManagedWorkflowArtifact[] }>('artifact.list', { session_id }),
@@ -165,14 +264,40 @@ export const managedSessions = {
     call<ManagedEvent>('artifact.link', { session_id, message_sequence, run_id, artifact_id, sha256 }),
   artifactSource: (session_id: string, sequence: number) =>
     call<{ run_id: string; artifact_id: string }>('artifact.source', { session_id, sequence }),
+  artifactPreview: (session_id: string, sequence: number) =>
+    call<ManagedArtifactPreview>('artifact.preview', { session_id, sequence }),
   selectFiles: (session_id: string, writable: boolean) => call<ManagedFileGrant | null>('select_files', { session_id, writable }),
   selectImage: (session_id: string) => call<ManagedImageGrant | null>('select_image', { session_id }),
   pasteImage: async (session_id: string, file: File) =>
     call<ManagedImageGrant>('paste_image', { session_id, image_base64: await readClipboardImage(file) }),
   releaseImage: (session_id: string, image_grant_id: string) => call<{ released: boolean }>('release_image', { session_id, image_grant_id }),
-  send: (session_id: string, content: string, request_id: string, file_grant_id?: string, image_grant_id?: string) => call<ManagedReceipt>('send', { session_id, content, request_id, ...(file_grant_id ? { file_grant_id } : {}), ...(image_grant_id ? { image_grant_id } : {}) }),
+  send: (session_id: string, content: string, request_id: string, file_grant_id?: string, image_grant_id?: string, model_id?: string, fileReferences?: ManagedFileReference[], skillReferences?: ManagedSkillReference[]) => call<ManagedReceipt>('send', {
+    session_id, content, request_id, ...(file_grant_id ? { file_grant_id } : {}), ...(image_grant_id ? { image_grant_id } : {}),
+    ...(model_id ? { model_id } : {}), ...(fileReferences?.length ? { file_references: fileReferences } : {}),
+    ...(skillReferences?.length ? { skill_references: skillReferences } : {}),
+  }),
+  updateInbox: (session_id: string, item_id: string, revision: number, content: string, model_id?: string) => call<{ items: ManagedInboxItem[] }>('inbox.update', { session_id, item_id, revision, content, ...(model_id ? { model_id } : {}) }),
+  cancelInbox: (session_id: string, item_id: string, revision: number) => call<{ items: ManagedInboxItem[] }>('inbox.cancel', { session_id, item_id, revision }),
+  reorderInbox: (item: ManagedInboxItem, neighbor: ManagedInboxItem) => call<{ items: ManagedInboxItem[] }>('inbox.reorder', {
+    session_id: item.session_id, item_id: item.item_id, revision: item.revision,
+    neighbor_id: neighbor.item_id, neighbor_revision: neighbor.revision,
+  }),
+  steerInbox: (item: ManagedInboxItem, expected_turn_id: string) => call<ManagedReceipt>('inbox.steer', {
+    session_id: item.session_id, item_id: item.item_id, revision: item.revision, expected_turn_id,
+  }),
+  createSideChat: (session_id: string, request_id: string) =>
+    call<{ session: ManagedSession; request_id: string }>('side-chat.create', { session_id, request_id }),
+  forkConversation: (session_id: string, request_id: string, turn_id: string) =>
+    call<{ session: ManagedSession; request_id: string }>('native-fork.create', { session_id, request_id, turn_id }),
+  revertConversation: (session_id: string, request_id: string, before_turn_id?: string) =>
+    call<{ session_id: string; request_id: string; removed_count: number }>(before_turn_id ? 'native-revert.start' : 'native-revert.check',
+      { session_id, request_id, ...(before_turn_id ? { before_turn_id } : {}) }),
+  sideChatResult: (session_id: string, sequence: number) =>
+    call<{ source_session_id: string; content: string }>('side-chat.result', { session_id, sequence }),
+  resumeInbox: (session_id: string) => call<{ items: ManagedInboxItem[]; paused_reason?: string | null }>('inbox.resume', { session_id }),
   steer: (session_id: string, content: string, request_id: string, expected_turn_id: string) => call<ManagedReceipt>('steer', { session_id, content, request_id, expected_turn_id }),
   events: (session_id: string, cursor?: string, direction: 'after' | 'before' | 'latest' = 'after') => call<ManagedEventPage>('events', { session_id, cursor, direction, limit: 100 }),
+  searchMessages: (project_id: string, query: string, before?: number) => call<ManagedMessageMatches>('messages.search', { project_id, query, before }),
   reconcile: (session_id: string) => call<unknown>('reconcile', { session_id }),
   interrupt: (session_id: string, expected_turn_id?: string) => call<unknown>('interrupt', { session_id, expected_turn_id }),
   request: (request_id: string, reconcile = false) => call<ManagedRequestState>(reconcile ? 'request.reconcile' : 'request.get', { request_id }),

@@ -1,4 +1,19 @@
-import type { ManagedEvent, ManagedPreview } from '../services/managedSessions';
+import type { ManagedEvent, ManagedLivePreview, ManagedPreview } from '../services/managedSessions';
+
+export type LivePreviewState = Pick<ManagedLivePreview, 'id' | 'size' | 'tail_start'> & { value: ManagedPreview };
+
+export function applyLivePreview(previous: LivePreviewState | null, update: ManagedLivePreview | null): LivePreviewState | null {
+  if (!update) return null;
+  if (update.preview) return { id: update.id, size: update.size, tail_start: update.tail_start, value: update.preview };
+  if (!previous || update.id !== previous.id || update.delta === null
+    || update.tail_start < previous.tail_start || update.tail_start > previous.size || update.size < previous.size) return null;
+  const { value } = previous;
+  const trim = update.tail_start - previous.tail_start;
+  const tail = value.continuation ?? value.content;
+  const retained = trim ? new TextDecoder().decode(new TextEncoder().encode(tail).subarray(trim)) : tail;
+  return { id: update.id, size: update.size, tail_start: update.tail_start,
+    value: value.continuation == null ? { ...value, content: retained + update.delta } : { ...value, continuation: retained + update.delta } };
+}
 
 export function mergeManagedEvents(current: ManagedEvent[], incoming: ManagedEvent[]): ManagedEvent[] {
   const bySequence = new Map(current.map(item => [item.sequence, item]));
@@ -31,7 +46,7 @@ export function managedConversation(events: ManagedEvent[]) {
     if (['message.user', 'message.assistant'].includes(event.event_type)) {
       messages.push(record);
       entries.push(record);
-    } else if (['tool.started', 'tool.completed', 'host.workflow_artifact'].includes(event.event_type)) {
+    } else if (['tool.started', 'tool.completed', 'host.workflow_artifact', 'context.compaction.completed'].includes(event.event_type)) {
       entries.push(record);
     }
   }
@@ -78,6 +93,16 @@ export function managedError(reason: unknown): { message: string; detail: string
     ['session access migration', '会话存储升级失败，请更新 Agent 后重新读取。已有对话和草稿保留。'],
     ['SESSION_STEER_UNAVAILABLE', '当前连接尚未提供轮次追加，请保留草稿。'],
     ['SESSION_STEER_REJECTED', '当前轮次未接受追加，草稿已保留。'],
+    ['SESSION_SIDE_CHAT_UNCERTAIN', '侧会话创建结果待核对，请使用原请求继续核对。'],
+    ['SESSION_SIDE_CHAT_UNAVAILABLE', '当前会话无法创建侧会话。'],
+    ['SESSION_SIDE_CHAT_RESULT_REQUIRED', '该回复尚未保存为已完成结果。'],
+    ['SESSION_SIDE_CHAT_INVALID', '无法确认侧会话与来源会话的关系。'],
+    ['SESSION_FORK_TURN_UNAVAILABLE', '此轮次暂不可用于创建分支。'],
+    ['SESSION_REVERT_BUSY', '等当前轮次和待处理消息结束后再回滚。'],
+    ['SESSION_REVERT_BOUNDARY_CHANGED', '对话历史已变化，请重新选择回滚位置。'],
+    ['SESSION_REVERT_REJECTED', '执行器未应用对话回滚。'],
+    ['SESSION_REVERT_OUTCOME_UNCERTAIN', '回滚结果待核对，可以使用原请求继续核对。'],
+    ['SESSION_SIDE_CHAT_PREFLIGHT', '侧会话未创建。请核对来源会话和执行器连接后再试。'],
     ['DEEPSEEK_HARNESS_REQUEST_BUSY', '执行器正在处理另一项请求，请稍后重试。'],
     ['SESSION_WORKSPACE_MISMATCH', '会话目录不一致，请核对项目目录后重试。'],
     ['SESSION_TITLE_INVALID', '标题需在 120 字以内，不能包含换行或控制字符。'],
@@ -85,6 +110,12 @@ export function managedError(reason: unknown): { message: string; detail: string
     ['SESSION_DELETE_BUSY', '会话正在运行或等待处理。请在本轮结束后删除。'],
     ['SESSION_DELETED', '此对话已删除。恢复后可继续发送消息。'],
     ['SESSION_BUSY', '上一轮还在运行，完成或停止后再发送。'],
+    ['SESSION_COMPACTION_BUSY', '等当前轮次或待处理消息结束后，再压缩上下文。'],
+    ['SESSION_COMMAND_BUSY', '等当前轮次和待处理消息结束后，可运行执行器指令。'],
+    ['SESSION_COMMAND_STALE', '执行器已更新这条指令，请重新选择。'],
+    ['SESSION_COMMAND_CATALOG_UNAVAILABLE', '暂时无法读取执行器指令。'],
+    ['SESSION_COMMAND_INVALID', '请核对指令名称和参数。'],
+    ['SESSION_COMPACTION_NO_HISTORY', '发送一条消息并等它完成后，即可压缩上下文。'],
     ['OPENCODE_PROFILE_UNAVAILABLE', '所选 OpenCode 配置不可用，请到「AI 连接 → 运行环境」核对。'],
     ['SESSION_EXECUTOR_INSTANCE_INVALID', '执行器配置标识无效，请刷新配置后重新选择。'],
     ['SESSION_EXECUTOR_INSTANCE_UNSUPPORTED', '此执行器暂不支持所选配置实例，请重新选择。'],
@@ -108,12 +139,13 @@ export function managedError(reason: unknown): { message: string; detail: string
     ['DEEPSEEK_HARNESS_EXECUTION_ACCESS_INVALID', 'Harness 会话权限记录无效，请刷新核对；已有会话不会自动提权。'],
     ['DEEPSEEK_HARNESS_EXECUTION_ACCESS_UNAVAILABLE', 'Harness 不支持所选权限，请核对权限模式后新建对话。'],
     ['DEEPSEEK_HARNESS_WORKSPACE_WRITE_BUSY', '有其他任务正在修改此工作区，消息未发送。请稍后再试。'],
-    ['CODEX_AUTH_REQUIRED', 'Codex 尚未登录，请在原客户端登录后重试。'],
+    ['CODEX_AUTH_REQUIRED', '当前 Codex 模型来源需要网关授权。请在原客户端完成授权后重试。'],
     ['CODEX_WORKSPACE_WRITE_BUSY', '有其他任务正在修改此工作区，消息未发送。请稍后再试。'],
     ['CODEX_EXECUTION_ACCESS', '工具权限不可用，消息未发送。请检查本机沙箱。'],
     ['SESSION_EXECUTION_ACCESS_CONFLICT', '对话权限不一致，请核对原对话或新建。'],
     ['SESSION_EXECUTION_ACCESS_IMMUTABLE', '已有对话不能切换工具权限，请按所需权限新建对话。'],
     ['CODEX_IMAGE_INVALID', '无法使用这张图片。请选择 PNG 或 JPEG 图片，并确认文件尺寸和分辨率符合限制。'],
+    ['CODEX_IMAGE_MESSAGE_TOO_LONG', '附带图片时，正文和批注最多 16000 字。请缩短内容或移除图片。'],
     ['CODEX_IMAGE_OUTSIDE_WORKSPACE', '图片必须位于当前项目工作区内。'],
     ['CODEX_IMAGE_PLATFORM_UNAVAILABLE', '当前平台暂不支持安全的图片文件选择。'],
     ['CODEX_IMAGE_SELECTION_EXPIRED', '图片选择已过期，请重新选择。'],

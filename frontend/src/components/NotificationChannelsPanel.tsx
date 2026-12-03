@@ -53,7 +53,9 @@ const EMPTY_DRAFT: Draft = {
   webhook: '',
 };
 
-export function NotificationChannelsPanel() {
+export function NotificationChannelsPanel({ mode = 'all', onOpenConnections, onOpenSubscriptions }: {
+  mode?: 'all' | 'connections' | 'subscriptions'; onOpenConnections?: () => void; onOpenSubscriptions?: () => void;
+} = {}) {
   const [channels, setChannels] = useState<NotificationChannelView[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
@@ -122,13 +124,14 @@ export function NotificationChannelsPanel() {
     <section className="card settings-section notification-channels-card">
       <div className="notification-channels-heading">
         <div>
-          <strong>外部通知</strong>
+          <strong>{mode === 'connections' ? '外部通知连接' : mode === 'subscriptions' ? '通知订阅' : '外部通知'}</strong>
           {/* 只写后果，不介绍功能：这里最需要讲清的是「发出去的是什么、收不到的后果」。 */}
-          <span>接收审批、运行失败和定时协作结果。只推摘要，不含代码、产物路径或凭据。</span>
+          <span>{mode === 'connections' ? '管理通道地址与连接凭据；事件选择在通知订阅中设置。' : '接收审批、运行失败和定时协作结果。只推摘要，不含代码、产物路径或凭据。'}</span>
         </div>
-        <button type="button" className="btn" onClick={() => setDraft({ ...EMPTY_DRAFT, id: `channel-${Date.now().toString(36)}` })}>
+        {mode !== 'subscriptions' ? <button type="button" className="btn" onClick={() => setDraft({ ...EMPTY_DRAFT, enabled: mode !== 'connections', id: `channel-${Date.now().toString(36)}` })}>
           <Plus size={14} />添加通道
-        </button>
+        </button> : onOpenConnections ? <button type="button" className="btn" onClick={onOpenConnections}>管理通道连接</button> : null}
+        {mode === 'connections' && onOpenSubscriptions ? <button type="button" className="btn" onClick={onOpenSubscriptions}>通知订阅</button> : null}
       </div>
 
       {error ? <div className="workflow-inline-error" role="alert">{error}</div> : null}
@@ -138,7 +141,7 @@ export function NotificationChannelsPanel() {
       ) : channels.length === 0 ? (
         <div className="notification-channels-empty">
           <Bell size={18} aria-hidden="true" />
-          <span>还没有配置通道。添加后可选择接收哪些通知。</span>
+          <span>{mode === 'subscriptions' ? '还没有通知通道，请先添加连接。' : '还没有配置通道。添加后可选择接收哪些通知。'}</span>
         </div>
       ) : (
         <ul className="notification-channels-list">
@@ -156,12 +159,12 @@ export function NotificationChannelsPanel() {
                 {/* 凭据状态必须显式：配了但没存凭据的通道看起来是好的、实际推不出去。 */}
                 {!channel.configured ? <small className="notification-channel-warning">缺少 Webhook 地址，不会投递</small> : null}
               </div>
-              <span className={`notification-channel-state ${channel.enabled ? 'on' : 'off'}`}>{channel.enabled ? '已启用' : '已停用'}</span>
+              <span className={`notification-channel-state ${channel.enabled ? 'on' : 'off'}`}>{channel.enabled ? '通知已启用' : '通知已停用'}</span>
               <button
                 type="button"
                 className="btn btn-icon"
-                title="编辑"
-                aria-label="编辑"
+                title={mode === 'subscriptions' ? '调整通知订阅' : '编辑连接'}
+                aria-label={mode === 'subscriptions' ? `调整 ${channel.label || channel.id} 的通知订阅` : `编辑 ${channel.label || channel.id} 的连接`}
                 onClick={() => setDraft({
                   id: channel.id,
                   kind: channel.kind,
@@ -174,7 +177,7 @@ export function NotificationChannelsPanel() {
               >
                 <Send size={14} />
               </button>
-              <button
+              {mode !== 'subscriptions' ? <button
                 type="button"
                 className="btn btn-icon"
                 title="删除"
@@ -183,15 +186,15 @@ export function NotificationChannelsPanel() {
                 onClick={() => void remove(channel.id)}
               >
                 <Trash2 size={14} />
-              </button>
+              </button> : null}
             </li>
           ))}
         </ul>
       )}
 
       {draft ? (
-        <div className="notification-channel-editor" role="dialog" aria-label="编辑通知通道">
-          <label className="notification-channel-field">
+        <div className="notification-channel-editor" role="region" aria-label={mode === 'subscriptions' ? '调整通知订阅' : '编辑通知通道'}>
+          {mode !== 'subscriptions' ? <><label className="notification-channel-field">
             <span>通道类型</span>
             <select value={draft.kind} onChange={event => setDraft({ ...draft, kind: event.target.value })}>
               {KIND_OPTIONS.map(option => (
@@ -219,7 +222,8 @@ export function NotificationChannelsPanel() {
             {/* 说清存储方式：用户有权知道这个地址会不会明文落盘。 */}
             <small>地址加密保存在本机凭据里，不会明文写入配置或日志。</small>
           </label>
-          <fieldset className="notification-channel-field">
+          </> : <strong>{draft.label || draft.id}</strong>}
+          {mode !== 'connections' ? <><fieldset className="notification-channel-field">
             <span>推送哪些事件</span>
             <div className="notification-channel-events">
               {EVENT_OPTIONS.map(option => (
@@ -252,6 +256,7 @@ export function NotificationChannelsPanel() {
             <input type="checkbox" checked={draft.enabled} onChange={event => setDraft({ ...draft, enabled: event.target.checked })} />
             <span>启用这个通道</span>
           </label>
+          </> : <p className="field-hint">新连接默认不发送通知。保存后在「通知订阅」中选择事件并启用。</p>}
           <div className="notification-channel-actions">
             <button type="button" className="btn" onClick={() => { setDraft(null); setError(''); }}>取消</button>
             <button type="button" className="btn btn-primary" disabled={busy === 'save'} onClick={() => void save()}>

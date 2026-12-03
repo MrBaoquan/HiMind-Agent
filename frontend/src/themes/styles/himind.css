@@ -1,0 +1,18 @@
+:root[data-visual-style='himind'], .appearance-style-preview[data-preview-style='himind'] {
+  --color-canvas: light-dark(#fefeff, #17171b);
+  --color-sidebar: light-dark(#f7f7f8, #202024);
+  --color-panel: light-dark(#ffffff, #222128);
+  --color-text: light-dark(#191921, #f2f1f7);
+  --color-muted: light-dark(#5e5d70, #b7b5c5);
+  --color-divider: light-dark(#e7e6ed, #34333c);
+  --color-control-border: light-dark(#7c788b, #8a8599);
+  --color-selected: light-dark(#eeeef1, #303037);
+  --color-user-message: light-dark(#efebff, #312a44);
+  --color-accent: light-dark(#5339e8, #b8a9ff);
+  --color-on-accent: light-dark(#ffffff, #23163e);
+  --radius-control: 6px;
+  --radius-panel: 8px;
+  --radius-composer: 16px;
+  --shadow-panel: none;
+  --shadow-floating: 0 8px 28px #00000026;
+}

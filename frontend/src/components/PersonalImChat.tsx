@@ -1,5 +1,5 @@
 import { useEffect, useId, useLayoutEffect, useRef, useState, type FormEvent } from 'react';
-import { invoke } from '@tauri-apps/api/core';
+import { personalChatApi } from '../services/personalChat';
 import { RefreshCw } from 'lucide-react';
 import { BusyIndicator } from './BusyIndicator';
 
@@ -29,7 +29,7 @@ type SendReceipt = { session_id: string; request_id: string; accepted: true };
 type StopReceipt = { session_id: string; turn_id: string; accepted: true };
 type Direction = 'latest' | 'after' | 'before';
 type PendingSend = { request_id: string; content: string };
-type CurrentSession = {
+export type CurrentSession = {
   session_id: string;
   session_suffix: string;
   execution_mode: 'chat_only';
@@ -43,7 +43,13 @@ const PAGE_SIZE = 40;
 const POLL_MS = 2000;
 
 function call<T>(action: Record<string, unknown>) {
-  return invoke<T>('plugin:personal-im|chat', { action });
+  return personalChatApi.request<T>(action);
+}
+
+export async function readPersonalImSessions(scope: { instanceId?: string; generation?: number } = {}) {
+  const result = await call<{ sessions: CurrentSession[] }>({ operation: 'list', ...(scope.instanceId ? { instance_id: scope.instanceId, generation: scope.generation } : {}) });
+  if (!Array.isArray(result.sessions) || result.sessions.length > 32 || result.sessions.some(row => !row.session_id || row.execution_mode !== 'chat_only') || new Set(result.sessions.map(row => row.session_id)).size !== result.sessions.length) throw new Error('PERSONAL_CHAT_STATE_MISMATCH');
+  return result.sessions;
 }
 
 async function readState(sessionId: string, direction: Direction, cursor?: string) {
@@ -146,12 +152,13 @@ function CurrentPersonalImChat({ instanceId, generation }: { instanceId: string;
   );
 }
 
-function PersonalImChatSession({ sessionId, selection, selectionLoading, selectionError, onRefreshSelection }: {
+export function PersonalImChatSession({ sessionId, selection, selectionLoading, selectionError, onRefreshSelection, visible = true }: {
   sessionId: string;
   selection?: CurrentSession;
   selectionLoading?: boolean;
   selectionError?: boolean;
   onRefreshSelection?: () => void;
+  visible?: boolean;
 }) {
   const titleId = useId();
   const inputId = useId();
@@ -190,6 +197,7 @@ function PersonalImChatSession({ sessionId, selection, selectionLoading, selecti
   }, []);
 
   useEffect(() => {
+    if (!visible) return;
     let disposed = false;
     let timer: ReturnType<typeof setTimeout>;
 
@@ -226,7 +234,7 @@ function PersonalImChatSession({ sessionId, selection, selectionLoading, selecti
       disposed = true;
       clearTimeout(timer);
     };
-  }, [pollRevision, sessionId]);
+  }, [pollRevision, sessionId, visible]);
 
   function refresh() {
     setRefreshing(true);
@@ -259,7 +267,7 @@ function PersonalImChatSession({ sessionId, selection, selectionLoading, selecti
   async function send(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     const content = pendingSend?.content ?? draft;
-    if (actionLock.current || selectionLoading || selectionError || refreshing || readError || !turn || turn.active_turn
+    if (!visible || actionLock.current || selectionLoading || selectionError || refreshing || readError || !turn || turn.active_turn
       || !content.trim() || content.length > MAX_TEXT) return;
     const request = pendingSend ?? { content, request_id: crypto.randomUUID() };
     actionLock.current = true;
@@ -304,7 +312,7 @@ function PersonalImChatSession({ sessionId, selection, selectionLoading, selecti
 
   async function stop() {
     const expectedTurn = turn?.active_turn;
-    if (actionLock.current || !expectedTurn || !live || refreshing || readError) return;
+    if (!visible || actionLock.current || !expectedTurn || !live || refreshing || readError) return;
     actionLock.current = true;
     setAction('stop');
     setActionError('');
@@ -328,7 +336,7 @@ function PersonalImChatSession({ sessionId, selection, selectionLoading, selecti
 
   const activeTurn = turn?.active_turn;
   const stateUnavailable = refreshing || Boolean(readError) || !turn;
-  const sendDisabled = selectionLoading || selectionError || stateUnavailable || Boolean(action || activeTurn) || !draft.trim();
+  const sendDisabled = !visible || selectionLoading || selectionError || stateUnavailable || Boolean(action || activeTurn) || !draft.trim();
   const status = action === 'stop' ? '正在停止回复'
     : action === 'send' ? '正在发送消息'
     : activeTurn ? (live ? '正在回复' : '等待恢复回复')
@@ -337,7 +345,7 @@ function PersonalImChatSession({ sessionId, selection, selectionLoading, selecti
     : turn?.outcome === 'turn.canceled' ? '已停止回复' : '';
 
   return (
-    <section className="card settings-section" aria-labelledby={titleId}>
+    <section className="card settings-section personal-im-chat" aria-labelledby={titleId}>
       <div className="card-header">
         <h3 id={titleId}>个人微信会话</h3>
         {onRefreshSelection ? (
@@ -364,9 +372,9 @@ function PersonalImChatSession({ sessionId, selection, selectionLoading, selecti
         ) : null}
         {!stateUnavailable && messages.length === 0 ? <p className="muted">还没有消息。</p> : null}
         {messages.length > 0 ? (
-          <ol ref={transcript} aria-label="会话消息" style={{ paddingInlineStart: 0, listStyle: 'none', maxHeight: 380, overflowY: 'auto', overflowAnchor: 'none' }} tabIndex={0}>
+          <ol ref={transcript} className="personal-im-transcript" aria-label="会话消息" style={{ paddingInlineStart: 0, listStyle: 'none', maxHeight: 'var(--personal-chat-history-height, 380px)', overflowY: 'auto', overflowAnchor: 'none' }} tabIndex={0}>
             {messages.map(({ sequence, event }) => (
-              <li key={sequence} style={{ marginBlockEnd: 'var(--space-3)' }}>
+              <li key={sequence} data-speaker={event.event_type === 'message.user' ? 'user' : 'assistant'} style={{ marginBlockEnd: 'var(--space-3)' }}>
                 <strong>{event.event_type === 'message.user' ? '你' : 'HiMind'}</strong>
                 <p style={{ marginBlock: 'var(--space-1)', whiteSpace: 'pre-wrap', overflowWrap: 'anywhere' }}>
                   {event.payload.content}
@@ -399,7 +407,7 @@ function PersonalImChatSession({ sessionId, selection, selectionLoading, selecti
               {pendingSend ? '检查发送结果' : '发送消息'}
             </button>
             {activeTurn && live ? (
-              <button className="btn" type="button" disabled={Boolean(action) || stateUnavailable} onClick={() => void stop()}>
+              <button className="btn" type="button" disabled={!visible || Boolean(action) || stateUnavailable} onClick={() => void stop()}>
                 停止回复
               </button>
             ) : null}

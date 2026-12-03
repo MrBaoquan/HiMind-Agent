@@ -223,7 +223,7 @@ createRoot(document.getElementById('root')).render(<React.StrictMode><App/></Rea
     const actions=()=>page.evaluate(()=>(window as any).fixtureActions);
     const load=async(scenario='recommended')=>{await page.goto(`${url}?scenario=${scenario}`);await dialog.waitFor();await page.getByLabel('审查专门专家',{exact:true}).waitFor();};
     const openCreate=async()=>{
-      await page.keyboard.press('Escape');await page.getByRole('button',{name:'返回我的任务'}).click();
+      await page.keyboard.press('Escape');await page.getByRole('button',{name:'返回任务列表'}).click();
       await page.getByRole('button',{name:'新建任务',exact:true}).click();await page.getByRole('button',{name:'新建协作任务',exact:true}).click();
       await page.getByLabel('需求描述').waitFor();
     };

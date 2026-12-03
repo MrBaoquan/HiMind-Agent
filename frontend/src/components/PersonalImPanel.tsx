@@ -4,7 +4,6 @@ import { BusyIndicator } from './BusyIndicator';
 import { useConfirm } from './ConfirmDialog';
 import { ChannelSettingsFields, type ProviderSettingsView } from './ChannelSettingsFields';
 import { Pill } from './Common';
-import { PersonalImChat } from './PersonalImChat';
 import { PersonalImWorkspaceGrants } from './PersonalImWorkspaceGrants';
 import {
   personalImApi,
@@ -396,7 +395,7 @@ export function PersonalImPanel() {
       <div className="card-header">
         <div>
           <h3>个人微信</h3>
-          <p>微信问答仅限个人会话，无工作区权限。</p>
+          <p>配对、验证发送者并管理个人微信的会话授权。</p>
         </div>
         <button type="button" className="btn btn-primary" disabled={busy || loading || !listAvailable || instances.length > 0} onClick={() => void begin('qr')}>
           {beginning ? <BusyIndicator size={15} /> : null}扫码连接
@@ -544,8 +543,7 @@ export function PersonalImPanel() {
                 </>
               ) : null}
               {(instance.active || instance.reconnect_required) && instance.managed_session_id ? (
-                <PersonalImChat instanceId={instance.instance_id} generation={instance.generation}
-                  offlineSessionId={instance.active ? undefined : instance.managed_session_id} />
+                  <button className="btn" onClick={() => { void personalImApi.openWork(instance.active ? { instanceId: instance.instance_id, generation: instance.generation } : { sessionId: instance.managed_session_id! }).catch(failure => { if (mounted.current) setError(personalImErrorText(failure, '无法打开微信工作区，请返回主窗口后重试。')); }); }}>在工作中打开会话</button>
               ) : null}
             </div>
           );

@@ -1,5 +1,5 @@
 /* Inherit the conversation palette so controls and reading surfaces use one theme. */
-:where(.workspace-conversations, .conversation-settings-drawer) {
+:where(.workspace-conversations, .conversation-settings-drawer, .conversation-details-popover) {
   --session-settings-surface: var(--conversation-surface);
   --session-settings-subtle-surface: var(--conversation-neutral);
   --session-settings-text: var(--conversation-text);
@@ -54,10 +54,17 @@
   min-height: 0;
 }
 
-.workspace-conversation-stage-grid.has-session-settings {
-  grid-template-columns: minmax(0, 1fr) minmax(300px, 340px);
+.conversation-details-popover {
+  position: fixed; z-index: 1400; display: flex; flex-direction: column;
+  width: min(360px, calc(100vw - 16px)); max-height: min(640px, calc(100dvh - 80px));
+  color: var(--conversation-text); background: var(--conversation-surface);
+  border: 1px solid var(--conversation-divider); border-radius: var(--radius-xl);
+  box-shadow: var(--shadow-2); overflow: hidden;
 }
-.workspace-conversation-stage-grid.has-session-settings > .workspace-conversation { grid-column: 1; grid-row: 1; }
+.conversation-details-popover > .workspace-conversation-settings {
+  flex: 1; width: 100%; max-height: inherit; min-height: 0;
+  margin: 0; border: 0; border-radius: 0; box-shadow: none;
+}
 
 .workspace-conversation-settings {
   --session-settings-inset: var(--space-4);
