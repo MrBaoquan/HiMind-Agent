@@ -27,6 +27,7 @@ import type {
 import type { AIServiceCapability } from './aiServiceCapabilities';
 
 type AiConnectionsPageProps = {
+  addServiceRequest?: number;
   initialTab?: AiConnectionsTab;
   onTabChange?: (tab: AiConnectionsTab) => void;
   identity: DashboardIdentityStatus | null;
@@ -107,6 +108,7 @@ const TAB_ORDER = AI_CONNECTIONS_TAB_ORDER;
 const TAB_LABELS = AI_CONNECTIONS_TAB_LABELS;
 
 export function AiConnectionsPage({
+  addServiceRequest,
   initialTab = 'mcp',
   onTabChange,
   identity,
@@ -206,6 +208,7 @@ export function AiConnectionsPage({
       ) : activeTab === 'services' ? (
         <div id="ai-panel-services" role="tabpanel" aria-labelledby="ai-tab-services" data-setting="model-services">
           <AiProvidersPanel
+            addServiceRequest={addServiceRequest}
             aiServices={aiServices}
             loadError={aiServicesError}
             templates={aiServiceTemplates}

@@ -76,6 +76,7 @@ fn codex_request(
             .and_then(Value::as_str)
             .map(str::to_owned),
         skill_references: payload.get("skill_references").cloned(),
+        service_route: None,
     }
 }
 
@@ -228,21 +229,20 @@ pub(super) fn create(
     prepared: Prepared,
     execution_access: Option<&str>,
     plugin_proposal: bool,
+    route: Option<&super::service_routes::ServiceRoute>,
 ) -> Result<Created, String> {
+    if route.is_some() && (plugin_proposal || !matches!(&prepared, Prepared::Codex(_))) {
+        return Err("SESSION_AI_SERVICE_EXECUTOR_UNSUPPORTED".into());
+    }
     match prepared {
         Prepared::Codex(workspace) => {
-            let value = runtime::codex::call(
-                &workspace,
-                codex_request(
-                    if plugin_proposal {
-                        "create-plugin-proposal"
-                    } else {
-                        "create"
-                    },
-                    None,
-                    &json!({"execution_access":execution_access}),
-                ),
-            )?;
+            let mut request = codex_request(
+                if plugin_proposal { "create-plugin-proposal" } else { "create" },
+                None,
+                &json!({"execution_access":execution_access}),
+            );
+            request.service_route = route.cloned();
+            let value = runtime::codex::call(&workspace, request)?;
             let native_id = value["provider_session_id"]
                 .as_str()
                 .ok_or("CODEX_THREAD_INVALID")?
@@ -313,6 +313,7 @@ impl runtime::control::SessionRuntimeAdapter for CodexAdapter {
         use runtime::control::SessionControlOutcome as Outcome;
         let operation = match command.command_type {
             "message.inject" => "send",
+            "tools.inspect" => "tools.inspect",
             "message.steer" => "steer",
             "session.snapshot" => "snapshot",
             "session.interrupt" => "interrupt",
@@ -326,14 +327,14 @@ impl runtime::control::SessionRuntimeAdapter for CodexAdapter {
         let Some(workspace) = command.session.workspace_ref.as_deref() else {
             return Outcome::Failed("SESSION_WORKSPACE_REQUIRED".into());
         };
-        match runtime::codex::call(
-            workspace,
-            codex_request(
-                operation,
-                Some(command.session.session_id.clone()),
-                command.payload,
-            ),
-        ) {
+        let mut request = codex_request(operation, Some(command.session.session_id.clone()), command.payload);
+        if let Some(route) = command.payload.get("service_route").filter(|route| !route.is_null()) {
+            match serde_json::from_value(route.clone()) {
+                Ok(route) if operation == "send" => request.service_route = Some(route),
+                _ => return Outcome::Failed("SESSION_AI_SERVICE_INVALID".into()),
+            }
+        }
+        match runtime::codex::call(workspace, request) {
             Ok(value) => Outcome::Succeeded(if operation == "snapshot" {
                 json!({"result":{"ok":true,"value":value}})
             } else {

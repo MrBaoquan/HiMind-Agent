@@ -126,6 +126,7 @@ impl LocalRunLedger {
             Ok(event)
         };
         let mut state = "running";
+        let mut failure = None;
         if let Some((_, payload)) = terminal.as_ref() {
             let event = valid(payload)?;
             state = match event.event_type.as_str() {
@@ -134,6 +135,11 @@ impl LocalRunLedger {
                 _ if event.payload["outcome"] == "unknown" => "outcome_unknown",
                 _ => "failed",
             };
+            if state == "failed" && event.runtime_provider == crate::runtime::PROVIDER_CODEX {
+                failure = event.payload.get("failure").filter(|value| {
+                    crate::session_service::runtime::codex_events::valid_failure(value)
+                }).cloned();
+            }
         }
         let text = answer
             .as_deref()
@@ -142,8 +148,10 @@ impl LocalRunLedger {
             .and_then(|event| event.payload["content"].as_str().map(str::to_owned))
             .unwrap_or_default();
         transaction.commit()?;
-        Ok(
-            json!({"state":state,"turn_id":turn,"text":text,"cursor":format!("{}:{cursor}",reference.session_id)}),
-        )
+        let mut result = json!({"state":state,"turn_id":turn,"text":text,"cursor":format!("{}:{cursor}",reference.session_id)});
+        if let Some(failure) = failure {
+            result["failure"] = failure;
+        }
+        Ok(result)
     }
 }

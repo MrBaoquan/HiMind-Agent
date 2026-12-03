@@ -63,6 +63,7 @@ enum Operation {
 }
 
 struct Terminal {
+    workspace: PathBuf,
     operations: mpsc::SyncSender<Operation>,
     output: Arc<Mutex<Output>>,
     stop: Arc<AtomicBool>,
@@ -77,6 +78,22 @@ impl Drop for Terminal {
 fn terminals() -> &'static Mutex<HashMap<String, Terminal>> {
     static TERMINALS: OnceLock<Mutex<HashMap<String, Terminal>>> = OnceLock::new();
     TERMINALS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+pub(super) fn workspace_in_use(workspace: &str) -> bool {
+    let Ok(workspace) = canonical_workspace(workspace) else {
+        return true;
+    };
+    let Ok(active) = terminals().lock() else {
+        return true;
+    };
+    active.values().any(|terminal| {
+        terminal.workspace == workspace
+            && !terminal
+                .output
+                .lock()
+                .is_ok_and(|output| output.exit_code.is_some())
+    })
 }
 
 pub(super) fn stop_all() {
@@ -154,6 +171,7 @@ fn spawn(workspace: &str, dimensions: PtySize) -> Result<Terminal> {
         .recv_timeout(Duration::from_secs(8))
         .map_err(|_| UNAVAILABLE)?;
     Ok(Terminal {
+        workspace,
         operations,
         output,
         stop,

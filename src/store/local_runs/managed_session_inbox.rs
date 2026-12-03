@@ -63,9 +63,13 @@ pub(super) fn migrate(connection: &rusqlite::Connection) -> StoreResult<()> {
             item_id TEXT PRIMARY KEY REFERENCES managed_session_inbox(item_id) ON DELETE CASCADE,
             encrypted_image TEXT NOT NULL
          );
-         CREATE TRIGGER IF NOT EXISTS managed_session_inbox_release_image
+         DROP TRIGGER IF EXISTS managed_session_inbox_release_image;
+         CREATE TRIGGER managed_session_inbox_release_image
             AFTER UPDATE OF state ON managed_session_inbox
-            WHEN NEW.state IN ('accepted','running','completed','failed','canceled')
+            WHEN NEW.state IN ('completed','canceled')
+              OR (NEW.state='failed'
+                AND COALESCE(json_extract(NEW.context_json,'$.delivery_error'),'') != 'CODEX_IMAGE_INPUT_UNSUPPORTED'
+                AND COALESCE(json_extract(NEW.context_json,'$.execution_error'),'') != 'CODEX_IMAGE_INPUT_UNSUPPORTED')
             BEGIN DELETE FROM managed_session_inbox_images WHERE item_id=NEW.item_id; END;",
     )?;
     let mut fields = connection.prepare("PRAGMA table_info(managed_session_inbox)")?;
@@ -142,6 +146,39 @@ fn validate_input(
     Ok(())
 }
 
+pub(super) fn move_service_dispatch(
+    transaction: &Transaction<'_>,
+    source: &str,
+    target: &str,
+    item: &str,
+    owner: &str,
+) -> StoreResult<()> {
+    if transaction.execute(
+        "UPDATE managed_session_inbox_control SET session_id=?2
+         WHERE session_id=?1 AND active_item_id=?3 AND active_owner=?4 AND active_turn_id IS NULL
+           AND paused_reason IS NULL",
+        params![source,target,item,owner],
+    )? != 1 {
+        return Err("SESSION_AI_SERVICE_BINDING_CHANGED".into());
+    }
+    transaction.execute(
+        "UPDATE managed_session_requests
+         SET payload_json=json_set(payload_json,'$.session_id',?2,'$.admission_session_id',
+                COALESCE(json_extract(payload_json,'$.admission_session_id'),?1))
+         WHERE request_id IN (
+             SELECT request_id FROM managed_session_inbox WHERE session_id=?1
+               AND (state='queued' OR (item_id=?3 AND claim_owner=?4 AND state='dispatching'))
+         )",
+        params![source,target,item,owner],
+    )?;
+    transaction.execute(
+        "UPDATE managed_session_inbox SET session_id=?2 WHERE session_id=?1
+         AND (state='queued' OR (item_id=?3 AND claim_owner=?4 AND state='dispatching'))",
+        params![source,target,item,owner],
+    )?;
+    Ok(())
+}
+
 fn read_item(
     transaction: &Transaction<'_>,
     session_id: &str,
@@ -210,7 +247,11 @@ impl LocalRunLedger {
     ) -> StoreResult<Option<ManagedSessionInboxItem>> {
         let mut connection = self.connection()?;
         let transaction = connection.transaction()?;
-        read_item(&transaction, session_id, &item_id(session_id, request_id))
+        let item: Option<String> = transaction.query_row(
+            "SELECT item_id FROM managed_session_inbox WHERE session_id=?1 AND request_id=?2",
+            params![session_id,request_id], |row| row.get(0),
+        ).optional()?;
+        item.map(|item| read_item(&transaction, session_id, &item)).transpose().map(Option::flatten)
     }
 
     pub(crate) fn touch_managed_session_inbox(&self, session_id: &str) -> StoreResult<()> {
@@ -259,7 +300,8 @@ impl LocalRunLedger {
             let mut statement = transaction.prepare(
                 "SELECT item_id FROM managed_session_inbox WHERE session_id=?1
                  AND (state IN ('queued','dispatching','accepted','running','delivery_unknown') OR
-                 (state='failed' AND item_id=(SELECT active_item_id FROM managed_session_inbox_control WHERE session_id=?1)))
+                 (state='failed' AND (item_id=(SELECT active_item_id FROM managed_session_inbox_control WHERE session_id=?1)
+                     OR EXISTS(SELECT 1 FROM managed_session_inbox_images i WHERE i.item_id=managed_session_inbox.item_id))))
                  ORDER BY (state='queued'), COALESCE(queue_position,inbox_id) LIMIT 64",
             )?;
             let rows = statement.query_map(params![session_id], |row| row.get::<_, String>(0))?;
@@ -271,6 +313,13 @@ impl LocalRunLedger {
                 let item =
                     read_item(&transaction, session_id, id)?.ok_or("SESSION_INBOX_ITEM_MISSING")?;
                 let mut view = crate::session_service::inbox_item_view(&item);
+                if item.state == "failed" && item.context["durable_image"] == true {
+                    view["image_recoverable"] = json!(transaction.query_row(
+                        "SELECT EXISTS(SELECT 1 FROM managed_session_inbox_images WHERE item_id=?1)",
+                        [id],
+                        |row| row.get::<_, bool>(0),
+                    )?);
+                }
                 if let Some((_, request, state)) =
                     promotion.as_ref().filter(|(item, _, _)| item == id)
                 {
@@ -411,6 +460,11 @@ impl LocalRunLedger {
             )
             .optional()?;
         if let Some(item_id) = item_id {
+            if state != "accepted" {
+                super::session_service_routes::record_accepted_route(
+                    &transaction, session_id, &item_id, request_id,
+                )?;
+            }
             transaction.execute(
                 "UPDATE managed_session_inbox SET state='accepted',turn_id=?3,claim_owner=NULL,
                 claim_expires_at=NULL,updated_at=?4 WHERE session_id=?1 AND item_id=?2",
@@ -709,8 +763,7 @@ impl LocalRunLedger {
         let changed = transaction.execute(
             "UPDATE managed_session_inbox SET state=?4,turn_id=?5,claim_owner=NULL,
              claim_expires_at=NULL,updated_at=?6,
-             context_json=CASE WHEN ?7 IS NULL THEN context_json
-                ELSE json_set(context_json,'$.command_error',?7) END
+             context_json=json_patch(context_json,?7)
              WHERE session_id=?1 AND item_id=?2
                AND state='dispatching' AND claim_owner=?3",
             params![
@@ -720,15 +773,23 @@ impl LocalRunLedger {
                 state,
                 turn_id,
                 now,
-                receipt
-                    .filter(|_| outcome == "rejected")
-                    .and_then(|receipt| receipt["command_error"].as_str())
+                serde_json::to_string(&if outcome == "rejected" {
+                    json!({
+                        "command_error":receipt.and_then(|receipt| receipt["command_error"].as_str()),
+                        "delivery_error":receipt.and_then(|receipt| receipt["delivery_error"].as_str())
+                    })
+                } else {
+                    json!({})
+                })?
             ],
         )?;
         if changed != 1 {
             return Err("SESSION_INBOX_STATE_CHANGED".into());
         }
         if outcome == "accepted" {
+            super::session_service_routes::record_accepted_route(
+                &transaction, session_id, item_id, &request_id,
+            )?;
             transaction.execute(
                 "UPDATE managed_session_requests SET state='accepted',payload_json=?2,updated_at=?3
                  WHERE request_id=?1 AND state='dispatching'",
@@ -746,8 +807,10 @@ impl LocalRunLedger {
         } else {
             transaction.execute(
                 "UPDATE managed_session_requests SET state=?2,
-                 payload_json=json_set(payload_json,'$.delivery',?3),updated_at=?4 WHERE request_id=?1 AND state='dispatching'",
-                params![request_id,if outcome == "rejected" {"rejected"} else {"indeterminate"},state,now],
+                 payload_json=json_patch(json_set(payload_json,'$.delivery',?3),?5),updated_at=?4 WHERE request_id=?1 AND state='dispatching'",
+                params![request_id,if outcome == "rejected" {"rejected"} else {"indeterminate"},state,now,
+                    serde_json::to_string(&json!({"delivery_error":receipt
+                        .filter(|_| outcome == "rejected").and_then(|receipt| receipt["delivery_error"].as_str())}))?],
             )?;
             transaction.execute(
                 "UPDATE managed_session_inbox_control SET paused_reason=?3,active_owner=NULL,
@@ -860,10 +923,15 @@ impl LocalRunLedger {
             return Ok(false);
         }
         if let Some(item_id) = active_item.as_deref() {
+            let execution_error = (item_state == "failed"
+                && turn_state["failure"]["kind"] == "image_input_unsupported")
+                .then_some(crate::session_service::runtime::codex_images::UNSUPPORTED);
             let changed = transaction.execute(
-                "UPDATE managed_session_inbox SET state=?4,updated_at=?5 WHERE session_id=?1 AND item_id=?2
+                "UPDATE managed_session_inbox SET state=?4,updated_at=?5,
+                    context_json=json_patch(context_json,json_object('execution_error',?6))
+                 WHERE session_id=?1 AND item_id=?2
                  AND state IN ('accepted','running','delivery_unknown') AND turn_id=?3",
-                params![session_id,item_id,turn_id,item_state,now],
+                params![session_id,item_id,turn_id,item_state,now,execution_error],
             )?;
             if changed == 0 {
                 transaction.commit()?;
@@ -911,6 +979,15 @@ impl LocalRunLedger {
         }
         if active_turn.is_some() {
             return Err("SESSION_TURN_ACTIVE".into());
+        }
+        let queued: bool = transaction.query_row(
+            "SELECT EXISTS(SELECT 1 FROM managed_session_inbox WHERE session_id=?1 AND state='queued')",
+            [session_id],
+            |row| row.get(0),
+        )?;
+        if !queued {
+            transaction.commit()?;
+            return Ok(false);
         }
         if let Some(item_id) = item_id.as_deref() {
             let state: Option<String> = transaction
@@ -990,7 +1067,11 @@ impl LocalRunLedger {
             if stored_operation != operation || stored_fingerprint != fingerprint {
                 return Err("SESSION_REQUEST_ID_CONFLICT".into());
             }
-            let item = read_item(&transaction, session_id, &item_id)?
+            let owner: String = transaction.query_row(
+                "SELECT session_id FROM managed_session_inbox WHERE item_id=?1 AND request_id=?2",
+                params![item_id,request_id], |row| row.get(0),
+            ).optional()?.ok_or("SESSION_REQUEST_ID_CONFLICT")?;
+            let item = read_item(&transaction, &owner, &item_id)?
                 .ok_or("SESSION_REQUEST_ID_CONFLICT")?;
             transaction.commit()?;
             return Ok((false, item));
@@ -1035,6 +1116,17 @@ impl LocalRunLedger {
         if pending >= MAX_ITEMS_PER_SESSION {
             return Err("SESSION_INBOX_FULL".into());
         }
+        if image_grant.is_some() {
+            let images: i64 = transaction.query_row(
+                "SELECT COUNT(*) FROM managed_session_inbox m
+                 JOIN managed_session_inbox_images i USING(item_id) WHERE m.session_id=?1",
+                [session_id],
+                |row| row.get(0),
+            )?;
+            if images >= MAX_ITEMS_PER_SESSION {
+                return Err("SESSION_INBOX_FULL".into());
+            }
+        }
         if matches!(operation, "compact" | "acp_command") {
             let active: bool = transaction.query_row(
                 "SELECT EXISTS(SELECT 1 FROM managed_session_inbox_control
@@ -1060,6 +1152,21 @@ impl LocalRunLedger {
             }
         }
 
+        // A fresh prompt after a definite failure may start when it is the
+        // only item to dispatch. Preserve the pause when it would also release
+        // older queued messages, or when any delivery is still uncertain.
+        if operation == "send" && pending == 0 && !context["plugin_id"].is_string() {
+            transaction.execute(
+                "UPDATE managed_session_inbox_control SET paused_reason=NULL,active_item_id=NULL,
+                 active_turn_id=NULL,active_owner=NULL,active_expires_at=NULL,updated_at=?2
+                 WHERE session_id=?1 AND paused_reason='failed' AND active_turn_id IS NULL AND active_owner IS NULL
+                 AND (active_item_id IS NULL OR EXISTS(SELECT 1 FROM managed_session_inbox item
+                     WHERE item.item_id=managed_session_inbox_control.active_item_id
+                       AND item.session_id=?1 AND item.state='failed' AND item.turn_id IS NULL))",
+                params![session_id, now],
+            )?;
+        }
+
         let provider_request_id = format!(
             "himind-{:x}",
             Sha256::digest(format!("{session_id}:{request_id}").as_bytes())
@@ -1079,6 +1186,13 @@ impl LocalRunLedger {
              VALUES(?1,?2,?3,?4,?5,?6,?7,'queued',?8,?8)",
             params![item_id,session_id,request_id,fingerprint,content,model_id,serde_json::to_string(context)?,now],
         )?;
+        if operation == "send" {
+            transaction.execute(
+                "DELETE FROM managed_session_completion WHERE session_id=COALESCE(
+                    (SELECT root_id FROM managed_session_segments WHERE internal_id=?1),?1)",
+                [session_id],
+            )?;
+        }
         if image_grant.is_some() {
             let image = new_image()?.ok_or("CODEX_IMAGE_SELECTION_EXPIRED")?;
             if image.is_empty() || image.len() > 384 * 1024 {
@@ -1093,6 +1207,25 @@ impl LocalRunLedger {
             read_item(&transaction, session_id, &item_id)?.ok_or("SESSION_INBOX_ITEM_MISSING")?;
         transaction.commit()?;
         Ok((true, item))
+    }
+
+    pub(crate) fn recoverable_inbox_image(
+        &self,
+        session_id: &str,
+        item_id: &str,
+        revision: u64,
+    ) -> StoreResult<Option<String>> {
+        Ok(self.connection()?.query_row(
+            "SELECT i.encrypted_image FROM managed_session_inbox_images i
+             JOIN managed_session_inbox m USING(item_id)
+             WHERE m.session_id=?1 AND m.item_id=?2 AND m.revision=?3 AND m.state='failed'
+               AND NOT EXISTS (SELECT 1 FROM managed_session_deletions d WHERE d.session_id=m.session_id)
+               AND NOT EXISTS (SELECT 1 FROM managed_personal_chat_profiles p WHERE p.session_id=m.session_id)
+               AND NOT EXISTS (SELECT 1 FROM managed_session_inbox_control c WHERE c.session_id=m.session_id
+                  AND c.paused_reason IN ('delivery_unknown','outcome_unknown'))",
+            params![session_id, item_id, i64::try_from(revision)?],
+            |row| row.get(0),
+        ).optional()?)
     }
 
     pub(crate) fn claimed_inbox_image(
@@ -1447,12 +1580,32 @@ impl LocalRunLedger {
         Ok(revision + 1)
     }
 
-    /// Cancels only an undispatched item and changes its durable request receipt atomically.
+    /// Cancels only an undispatched item and changes its durable receipt atomically.
     pub(crate) fn cancel_managed_session_inbox_item(
         &self,
         session_id: &str,
         item_id: &str,
         expected_revision: u64,
+    ) -> StoreResult<bool> {
+        self.remove_managed_session_inbox_item(session_id, item_id, expected_revision, "queued")
+    }
+
+    /// Removes a definite failure from the desktop inbox without rewriting the attempt receipt.
+    pub(crate) fn dismiss_failed_managed_session_inbox_item(
+        &self,
+        session_id: &str,
+        item_id: &str,
+        expected_revision: u64,
+    ) -> StoreResult<bool> {
+        self.remove_managed_session_inbox_item(session_id, item_id, expected_revision, "failed")
+    }
+
+    fn remove_managed_session_inbox_item(
+        &self,
+        session_id: &str,
+        item_id: &str,
+        expected_revision: u64,
+        state: &str,
     ) -> StoreResult<bool> {
         if expected_revision == 0 {
             return Err("SESSION_INBOX_REVISION_INVALID".into());
@@ -1463,9 +1616,9 @@ impl LocalRunLedger {
         let request_id: Option<String> = transaction
             .query_row(
                 "SELECT request_id FROM managed_session_inbox
-             WHERE session_id=?1 AND item_id=?2 AND revision=?3 AND state='queued'
+             WHERE session_id=?1 AND item_id=?2 AND revision=?3 AND state=?4
                AND NOT EXISTS(SELECT 1 FROM managed_session_inbox_steer WHERE item_id=?2)",
-                params![session_id, item_id, expected_revision as i64],
+                params![session_id, item_id, expected_revision as i64, state],
                 |row| row.get(0),
             )
             .optional()?;
@@ -1474,17 +1627,26 @@ impl LocalRunLedger {
         };
         let changed = transaction.execute(
             "UPDATE managed_session_inbox SET state='canceled',updated_at=?4
-             WHERE session_id=?1 AND item_id=?2 AND revision=?3 AND state='queued'",
-            params![session_id, item_id, expected_revision as i64, now],
+             WHERE session_id=?1 AND item_id=?2 AND revision=?3 AND state=?5",
+            params![session_id, item_id, expected_revision as i64, now, state],
         )?;
         if changed != 1 {
             return Err("SESSION_INBOX_STATE_CHANGED".into());
         }
-        transaction.execute(
-            "UPDATE managed_session_requests SET state='canceled',payload_json=json_set(payload_json,'$.delivery','canceled'),updated_at=?2
+        if state == "queued" {
+            transaction.execute(
+                "UPDATE managed_session_requests SET state='canceled',payload_json=json_set(payload_json,'$.delivery','canceled'),updated_at=?2
              WHERE request_id=?1 AND state='queued'",
-            params![request_id,now],
-        )?;
+                params![request_id,now],
+            )?;
+        } else {
+            transaction.execute(
+                "UPDATE managed_session_inbox_control SET active_item_id=NULL,updated_at=?3
+             WHERE session_id=?1 AND active_item_id=?2 AND paused_reason='failed'
+               AND active_owner IS NULL AND active_turn_id IS NULL",
+                params![session_id, item_id, now],
+            )?;
+        }
         transaction.commit()?;
         Ok(true)
     }
@@ -1825,6 +1987,59 @@ mod tests {
     }
 
     #[test]
+    fn fresh_message_after_reopen_can_dispatch_after_only_a_definite_failure() {
+        let (ledger, root) = fixture();
+        let session = "managed:fixture";
+        let (_, failed) = enqueue(&ledger, "failed-original", "first").unwrap();
+        let now = super::super::unix_now_i64();
+        ledger
+            .claim_next_managed_session_inbox_item(session, "worker", now, 30, true)
+            .unwrap()
+            .unwrap();
+        ledger
+            .settle_managed_session_inbox_claim(
+                session,
+                &failed.item_id,
+                "worker",
+                "rejected",
+                None,
+                Some(&json!({"delivery_error":"CODEX_THREAD_UNAVAILABLE"})),
+            )
+            .unwrap();
+        drop(ledger);
+        let ledger = LocalRunLedger::new(root.join("local-runs.sqlite3"));
+        assert!(!ledger.resume_managed_session_inbox(session).unwrap());
+        assert_eq!(
+            ledger.managed_session_inbox_snapshot(session).unwrap()["paused_reason"],
+            "failed"
+        );
+        assert!(!enqueue(&ledger, "failed-original", "first").unwrap().0);
+        let (_, next) = enqueue(&ledger, "fresh-attempt", "first").unwrap();
+        assert_ne!(next.item_id, failed.item_id);
+        assert_eq!(
+            ledger
+                .claim_next_managed_session_inbox_item(session, "worker", now, 30, true)
+                .unwrap()
+                .unwrap()
+                .item_id,
+            next.item_id
+        );
+        assert!(!ledger
+            .cancel_managed_session_inbox_item(session, &failed.item_id, 1)
+            .unwrap());
+        assert!(ledger
+            .dismiss_failed_managed_session_inbox_item(session, &failed.item_id, 1)
+            .unwrap());
+        let receipt = ledger.session_request("failed-original").unwrap().unwrap();
+        assert_eq!(receipt.state, "rejected");
+        assert_eq!(
+            receipt.payload["delivery_error"],
+            "CODEX_THREAD_UNAVAILABLE"
+        );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn expired_dispatch_becomes_unknown_and_cannot_be_replayed() {
         let (ledger, root) = fixture();
         let session = "managed:fixture";
@@ -1920,6 +2135,74 @@ mod tests {
             .unwrap_err()
             .to_string()
             .contains("SESSION_DELIVERY_RECONCILE_REQUIRED"));
+        assert!(!ledger
+            .dismiss_failed_managed_session_inbox_item(session, &item.item_id, page[0].revision)
+            .unwrap());
+        enqueue(&ledger, "fresh-while-unknown", "leave queued").unwrap();
+        assert!(ledger
+            .claim_next_managed_session_inbox_item(session, "worker-b", 111, 10, true)
+            .unwrap()
+            .is_none());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn image_recovery_requires_a_definite_rejection_and_survives_reopen() {
+        let (ledger, root) = fixture();
+        let session = "managed:fixture";
+        let mut sequence = 0;
+        let mut admit = |ledger: &LocalRunLedger| {
+            sequence += 1;
+            let (created, item) = ledger.enqueue_managed_session_with_image(
+                session, &format!("image-recovery-{sequence}"), &"a".repeat(64), "查看截图", None,
+                &json!({"durable_image":true,"image_grant_id":format!("grant-{sequence}")}),
+                || Ok(Some("protected-image".into())),
+            ).unwrap();
+            assert!(created);
+            let claim = ledger.claim_next_managed_session_inbox_item(session, "worker", 100, 30, true)
+                .unwrap().unwrap();
+            assert_eq!(claim.item_id, item.item_id);
+            item
+        };
+        let rejected = admit(&ledger);
+        ledger.settle_managed_session_inbox_claim(session, &rejected.item_id, "worker", "rejected", None,
+            Some(&json!({"delivery_error":"CODEX_IMAGE_INPUT_UNSUPPORTED"}))).unwrap();
+        assert_eq!(
+            ledger.recoverable_inbox_image(session, &rejected.item_id, rejected.revision).unwrap().as_deref(),
+            Some("protected-image")
+        );
+        ledger.dismiss_failed_managed_session_inbox_item(session, &rejected.item_id, rejected.revision).unwrap();
+        assert!(ledger.recoverable_inbox_image(session, &rejected.item_id, rejected.revision).unwrap().is_none());
+
+        let accepted = admit(&ledger);
+        ledger.settle_managed_session_inbox_claim(session, &accepted.item_id, "worker", "accepted", Some("image-turn"),
+            Some(&json!({"request_id":accepted.request_id,"turn_id":"image-turn"}))).unwrap();
+        assert!(ledger.recoverable_inbox_image(session, &accepted.item_id, accepted.revision).unwrap().is_none());
+        ledger.finish_managed_session_turn_from_state(session, &json!({
+            "active_turn":"","turn_id":"image-turn","outcome":"turn.failed",
+            "failure":{"kind":"image_input_unsupported","http_status":400}
+        })).unwrap();
+        drop(ledger);
+
+        let ledger = LocalRunLedger::new(root.join("local-runs.sqlite3"));
+        let snapshot = ledger.managed_session_inbox_snapshot(session).unwrap();
+        assert_eq!(snapshot["items"][0]["image_recoverable"], true);
+        assert_eq!(snapshot["items"][0]["execution_error"], "CODEX_IMAGE_INPUT_UNSUPPORTED");
+        assert_eq!(snapshot["items"][0]["turn_id"], "image-turn");
+        assert_eq!(ledger.session_request(&accepted.request_id).unwrap().unwrap().state, "accepted");
+        assert!(ledger.recoverable_inbox_image("managed:other", &accepted.item_id, accepted.revision).unwrap().is_none());
+        assert!(ledger.recoverable_inbox_image(session, &accepted.item_id, accepted.revision + 1).unwrap().is_none());
+        assert_eq!(
+            ledger.recoverable_inbox_image(session, &accepted.item_id, accepted.revision).unwrap().as_deref(),
+            Some("protected-image")
+        );
+
+        let uncertain = admit(&ledger);
+        ledger.settle_managed_session_inbox_claim(session, &uncertain.item_id, "worker", "delivery_unknown", None, None)
+            .unwrap();
+        assert!(ledger.recoverable_inbox_image(session, &uncertain.item_id, uncertain.revision).unwrap().is_none());
+        assert!(ledger.recoverable_inbox_image(session, &accepted.item_id, accepted.revision).unwrap().is_none());
+        assert_eq!(ledger.session_request(&uncertain.request_id).unwrap().unwrap().state, "indeterminate");
         std::fs::remove_dir_all(root).unwrap();
     }
 
@@ -2031,6 +2314,20 @@ mod tests {
         let inbox = ledger.managed_session_inbox_snapshot(session).unwrap();
         assert_eq!(inbox["paused_reason"], "failed");
         assert_eq!(inbox["items"][0]["command_error"], "SESSION_COMMAND_STALE");
+        enqueue(&ledger, "third-while-paused", "after the second message").unwrap();
+        assert!(ledger
+            .claim_next_managed_session_inbox_item(session, "last-owner", now, 30, true)
+            .unwrap()
+            .is_none());
+        assert!(ledger.resume_managed_session_inbox(session).unwrap());
+        assert_eq!(
+            ledger
+                .claim_next_managed_session_inbox_item(session, "last-owner", now, 30, true)
+                .unwrap()
+                .unwrap()
+                .item_id,
+            second.item_id
+        );
         std::fs::remove_dir_all(root).unwrap();
     }
 

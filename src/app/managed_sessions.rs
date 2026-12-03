@@ -48,6 +48,7 @@ pub(crate) async fn invoke_managed_session(
             | "inbox.list"
             | "inbox.update"
             | "inbox.cancel"
+            | "inbox.dismiss_failed"
             | "inbox.reorder"
             | "inbox.steer"
             | "side-chat.create"
@@ -60,6 +61,7 @@ pub(crate) async fn invoke_managed_session(
             | "select_files"
             | "select_image"
             | "paste_image"
+            | "restore_image"
             | "release_image"
             | "snapshot"
             | "interrupt"
@@ -70,6 +72,26 @@ pub(crate) async fn invoke_managed_session(
             | "workspace.git.review"
             | "workspace.git.integrate"
             | "workspace.git.resume"
+            | "workspace.git.reprepare"
+            | "workspace.git.pr.create"
+            | "workspace.git.pr.refresh"
+            | "workspace.git.pr.sync"
+            | "workspace.git.create"
+            | "workspace.git.finish-create"
+            | "workspace.git.reclaim"
+            | "workspace.git.restore"
+            | "workspace.git.submodules.list"
+            | "workspace.git.submodules.stage"
+            | "tools.inspect"
+            | "tools.probe"
+            | "service.catalog"
+            | "service.select"
+            | "service.apply"
+            | "executor.preview"
+            | "executor.select"
+            | "executor.cancel"
+            | "organize.complete"
+            | "organize.archive-batch"
             | "preview.live"
             | "reconcile"
             | "request.get"
@@ -98,11 +120,61 @@ pub(crate) async fn invoke_managed_session(
         return Err("SESSION_OPERATION_UNSUPPORTED".into());
     }
     let gateway = state.capability_gateway.clone();
+    let state_path = state.state_path.clone();
     let main_window = window.label() == "main";
     tauri::async_runtime::spawn_blocking(move || {
+        if matches!(operation.as_str(), "organize.complete" | "organize.archive-batch") {
+            if !main_window {
+                return Err("SESSION_OPERATION_UNSUPPORTED".into());
+            }
+            return organize(&operation, input);
+        }
+        if matches!(operation.as_str(), "tools.inspect" | "tools.probe") {
+            if !main_window {
+                return Err("SESSION_OPERATION_UNSUPPORTED".into());
+            }
+            return crate::session_service::desktop_conversation_tools(&operation, input, &state_path);
+        }
+        if matches!(operation.as_str(), "service.catalog" | "service.select" | "service.apply") {
+            if !main_window {
+                return Err("SESSION_OPERATION_UNSUPPORTED".into());
+            }
+            return crate::session_service::desktop_session_service(&operation, input);
+        }
+        if matches!(operation.as_str(), "executor.preview" | "executor.select" | "executor.cancel") {
+            if !main_window {
+                return Err("SESSION_OPERATION_UNSUPPORTED".into());
+            }
+            return crate::session_service::select_desktop_executor(&operation, input);
+        }
+        if operation == "inbox.dismiss_failed" {
+            if !main_window {
+                return Err("SESSION_OPERATION_UNSUPPORTED".into());
+            }
+            return crate::session_service::dismiss_failed_inbox_item(input);
+        }
         if matches!(
             operation.as_str(),
-            "workspace.git.review" | "workspace.git.integrate" | "workspace.git.resume"
+            "workspace.git.submodules.list" | "workspace.git.submodules.stage"
+        ) {
+            if !main_window {
+                return Err("SESSION_OPERATION_UNSUPPORTED".into());
+            }
+            return super::git_workspaces::submodules::invoke(&operation, input);
+        }
+        if matches!(
+            operation.as_str(),
+            "workspace.git.create" | "workspace.git.finish-create" | "workspace.git.reclaim" | "workspace.git.restore"
+        ) {
+            if !main_window {
+                return Err("SESSION_OPERATION_UNSUPPORTED".into());
+            }
+            return super::git_workspaces::lifecycle::invoke(&operation, input);
+        }
+        if matches!(
+            operation.as_str(),
+            "workspace.git.review" | "workspace.git.integrate" | "workspace.git.resume" | "workspace.git.reprepare"
+                | "workspace.git.pr.create" | "workspace.git.pr.refresh" | "workspace.git.pr.sync"
         ) {
             if !main_window {
                 return Err("SESSION_OPERATION_UNSUPPORTED".into());
@@ -595,13 +667,18 @@ pub(crate) async fn invoke_managed_session(
         }
         if matches!(
             operation.as_str(),
-            "select_image" | "paste_image" | "release_image"
+            "select_image" | "paste_image" | "restore_image" | "release_image"
         ) {
             if !main_window {
                 return Err("CODEX_IMAGE_DESKTOP_REQUIRED".into());
             }
             use crate::session_service::runtime::codex_images;
             let id = input["session_id"].as_str().ok_or("SESSION_NOT_FOUND")?;
+            if operation == "restore_image" {
+                let item = input["item_id"].as_str().ok_or("SESSION_INBOX_ITEM_MISSING")?;
+                let revision = input["revision"].as_u64().ok_or("SESSION_INBOX_REVISION_INVALID")?;
+                return crate::session_service::restore_desktop_inbox_image(id, item, revision);
+            }
             let status = gateway
                 .invoke(
                     &InvocationContext::tauri(),
@@ -678,6 +755,7 @@ pub(crate) async fn invoke_managed_session(
             if status["deleted"] == true {
                 return Err("SESSION_INTERACTION_UNAVAILABLE".into());
             }
+            input["session_id"] = json!(crate::session_service::active_desktop_session(id)?);
             input["operation"] = json!(operation);
             return match status["session"]["runtime_provider"].as_str() {
                 Some(crate::runtime::PROVIDER_CODEX) => {
@@ -709,6 +787,7 @@ pub(crate) async fn invoke_managed_session(
                     .as_str()
                     .filter(|turn| !turn.is_empty()),
             ) {
+                let id = crate::session_service::active_desktop_session(id)?;
                 let input = json!({"operation":"question.list","session_id":id,"turn_id":turn});
                 let questions = match result["session"]["runtime_provider"].as_str() {
                     Some(crate::runtime::PROVIDER_CODEX) => {
@@ -733,4 +812,62 @@ pub(crate) async fn invoke_managed_session(
     })
     .await
     .map_err(|e| e.to_string())?
+}
+
+fn organize(operation: &str, input: Value) -> Result<Value, String> {
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Complete {
+        session_id: String,
+        completed: bool,
+    }
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Batch {
+        session_ids: Vec<String>,
+        #[serde(default)]
+        draft_sessions: Vec<String>,
+        apply: bool,
+    }
+    let ledger = crate::store::local_runs::LocalRunLedger::open_default().map_err(|error| error.to_string())?;
+    if operation == "organize.complete" {
+        let request: Complete = serde_json::from_value(input).map_err(|_| "SESSION_ORGANIZATION_INVALID")?;
+        if ledger.get_public_session_binding(&request.session_id).map_err(|error| error.to_string())?.is_none()
+            || ledger.session_segment_root(&request.session_id).map_err(|error| error.to_string())?.is_some()
+        {
+            return Err("SESSION_NOT_FOUND".into());
+        }
+        ledger.mark_session_complete(&request.session_id, request.completed).map_err(|error| error.to_string())?;
+        return Ok(json!({"completed":request.completed}));
+    }
+    let request: Batch = serde_json::from_value(input).map_err(|_| "SESSION_ORGANIZATION_INVALID")?;
+    if request.session_ids.len() > 100 || request.draft_sessions.len() > 500 {
+        return Err("SESSION_ORGANIZATION_INVALID".into());
+    }
+    let drafts: std::collections::HashSet<_> = request.draft_sessions.iter().map(String::as_str).collect();
+    let mut seen = std::collections::HashSet::new();
+    let mut eligible = Vec::new();
+    let mut protected = Vec::new();
+    let mut workspaces = std::collections::HashMap::new();
+    for id in &request.session_ids {
+        if !seen.insert(id) {
+            continue;
+        }
+        let Some(reference) = ledger.get_public_session_binding(id).map_err(|error| error.to_string())? else {
+            continue;
+        };
+        if drafts.contains(id.as_str()) || !ledger.organize_completed_session(id, false).map_err(|error| error.to_string())? {
+            protected.push(id);
+            continue;
+        }
+        let key = (reference.project_id, reference.workspace_ref);
+        let safe = *workspaces.entry(key.clone()).or_insert_with(||
+            super::git_workspaces::archive_safe(key.0.as_deref(), key.1.as_deref()).unwrap_or(false));
+        if safe && (!request.apply || ledger.organize_completed_session(id, true).map_err(|error| error.to_string())?) {
+            eligible.push(id);
+        } else {
+            protected.push(id);
+        }
+    }
+    Ok(json!({"eligible":eligible,"protected":protected}))
 }

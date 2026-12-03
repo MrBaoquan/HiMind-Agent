@@ -2,6 +2,7 @@
 import { createRoot } from 'react-dom/client';
 import { useEffect, useState } from 'react';
 import '../../styles.css';
+import imageRecoveryPreview from '../../../docs/ui-reviews/conversation-v03/sample-build.png?inline';
 import { ConfirmProvider } from '../../src/components/ConfirmDialog';
 import { Shell } from '../../src/components/Shell';
 import type { NavigationTarget, PageKey } from '../../src/types';
@@ -11,15 +12,17 @@ import { WorkspaceConversationPanel } from '../../src/pages/WorkspaceConversatio
 import { WorkspaceRegistryPage } from '../../src/pages/WorkspaceRegistryPage';
 import { WorkPage } from '../../src/pages/WorkPage';
 import { agentApi, type BuiltinAiWorkspaceTarget } from '../../src/services/agentApi';
-import { managedSessions, type ManagedCatalog, type ManagedEvent, type ManagedExecutorRecord, type ManagedInboxItem, type ManagedPreview, type ManagedReceipt, type ManagedSession } from '../../src/services/managedSessions';
+import { managedSessions, type ManagedCatalog, type ManagedEvent, type ManagedExecutorRecord, type ManagedInboxItem, type ManagedServiceRoute, type ManagedPreview, type ManagedReceipt, type ManagedSession, type ManagedStatus } from '../../src/services/managedSessions';
 import { managedConversation } from '../../src/pages/managedConversationModel';
 import type { ConversationWorkSnapshot } from '../../src/work/conversationActions';
 
 const storage = 'managed-conversation-browser-backend';
 const queueEnabled = new URLSearchParams(location.search).has('queue');
+const sendRecovery = new URLSearchParams(location.search).get('send-recovery');
 const isV03 = new URLSearchParams(location.search).has('v03');
 const workspacePreview = new URLSearchParams(location.search).has('workspace-preview');
 const livePreview = new URLSearchParams(location.search).has('live-preview');
+const conversationServicePreview = new URLSearchParams(location.search).has('conversation-service');
 const streamTiming = new URLSearchParams(location.search).get('stream-timing');
 const approvalPreview = new URLSearchParams(location.search).has('approval-preview');
 const sideChatPreview = new URLSearchParams(location.search).has('side-chat');
@@ -28,11 +31,40 @@ const nativeRevertPreview = new URLSearchParams(location.search).has('native-rev
 const acpCommandsPreview = new URLSearchParams(location.search).has('acp-commands');
 const contextStress = new URLSearchParams(location.search).has('context-stress');
 const fixtureProjectName = contextStress ? '项目看板 · 跨团队交付与版本管理 · 需要完整保留的长项目名称' : workspacePreview || new URLSearchParams(location.search).has('alignment-project') ? '项目看板' : isV03 ? 'HiMind-Agent' : '项目会话夹具';
-type Backend = { sessions: ManagedSession[]; events: ManagedEvent[]; receipts: Record<string, ManagedReceipt>; interrupted: string[]; inbox?: ManagedInboxItem[]; pauses?: Record<string, string>; executionAccess?: Record<string, string>; runtimeInstances?: Record<string, string>; organization?: Record<string, { title?: string; pinned?: boolean; archived?: boolean; deleted?: boolean; updated_at?: string }>; sideChats?: Record<string, string> };
+type Backend = { sessions: ManagedSession[]; events: ManagedEvent[]; receipts: Record<string, ManagedReceipt>; interrupted: string[]; inbox?: ManagedInboxItem[]; pauses?: Record<string, string>; executionAccess?: Record<string, string>; runtimeInstances?: Record<string, string>; organization?: Record<string, { title?: string; pinned?: boolean; archived?: boolean; deleted?: boolean; completed?: boolean; updated_at?: string }>; sideChats?: Record<string, string> };
 const backend: Backend = JSON.parse(localStorage.getItem(storage) || 'null') || { sessions: [], events: [], receipts: {}, interrupted: [] };
 const previews = new Map<string, ManagedPreview>();
 const timingStreams = new Map<string, { id: string; size: number }>();
 const rejected = new Set<string>();
+if (new URLSearchParams(location.search).has('conversation-tools')) {
+  let probeCount = 0;
+  managedSessions.conversationTools = async () => ({
+    state:'loaded', workspace:'C:/fixture/dashboard-web', executor:{ instance:'personal.codex', version:'0.150.1' },
+    native_permission:'native', skills_observed:true, mcp_observed:true, registered_observed:true,
+    skills:[{ name:'项目核对', scope:'repo', version:'1.2.0', source:'HiMind', discovery:'discovered', dependencies:['fixture-mcp'] }],
+    servers:[{ name:'himind-agent-development', registration:'reported', state:'connected', tools:6 }],
+    downstream:[{ id:'fixture-mcp', name:'项目工具', enabled:true, permission:'managed_approval' }],
+  });
+  managedSessions.probeConversationTool = async (_, id) => {
+    const connected = ++probeCount > 1;
+    return { id, state:connected ? 'connected' : 'failed', tool_count:connected ? 1 : 0, observed_at:'2026-12-03T12:00:00Z' };
+  };
+}
+if (conversationServicePreview) {
+  const groups = ['primary', 'backup'].map(id => ({ id, name: id, models: ['shared-model'], protocol: 'openai-responses', codex_compatible: true }));
+  managedSessions.serviceCatalog = async id => {
+    const selected: ManagedServiceRoute | null = JSON.parse(localStorage.getItem('fixture-route:' + id) || 'null');
+    return { groups, selected, accepted: null, pending: Boolean(selected), supported: true, selection_available: true };
+  };
+  managedSessions.selectService = async (id, service_id, model_id) => {
+    const route = service_id && model_id ? { service_id, model_id, protocol: 'openai-responses', revision: 'test' } : null;
+    localStorage.setItem('fixture-route:' + id, JSON.stringify(route));
+  };
+  managedSessions.onServiceDirectoryChange = async () => () => {};
+  agentApi.openSettingsWindow = async (_, _section, _tab, aiTab, field) => {
+    sessionStorage.setItem('fixture-service-settings', JSON.stringify({ aiTab, field }));
+  };
+}
 const pastedImages = new Map<string, string>();
 function recordImageAction(action: 'issued' | 'consumed' | 'released' | 'replaced', session: string, grant: string) {
   const actions = JSON.parse(sessionStorage.getItem('fixture-v03-image-actions') || '[]');
@@ -114,6 +146,17 @@ function advanceFixtureInbox(id: string) {
   backend.receipts[item.request_id] = { session: backend.sessions.find(session => session.session_id === id)!, request_id: item.request_id, turn_id: item.turn_id, delivery_state: 'accepted' };
   append(id, 'turn.started', item.turn_id);
   append(id, 'message.user', item.turn_id, item.content);
+  if (sendRecovery && item.model_id === 'gpt-6-luna') {
+    item.state = 'failed';
+    (backend.pauses ||= {})[id] = 'failed';
+    append(id, 'turn.failed', item.turn_id, '', {
+      outcome: 'failed', failure: { kind: 'model_unavailable', http_status: 404, model: 'gpt-6-luna' },
+    });
+  } else if (sendRecovery) {
+    item.state = 'completed';
+    append(id, 'message.assistant', item.turn_id, '原对话已继续。');
+    append(id, 'turn.completed', item.turn_id);
+  }
 }
 window.addEventListener('fixture-compact-complete', () => {
   const item = backend.inbox?.find(row => row.native_command === 'compact' && row.state === 'accepted');
@@ -191,6 +234,27 @@ if (workspacePreview && !backend.sessions.some(session => session.session_id ===
   localStorage.setItem('workspace-conversation-ui.v1:fixture-project', JSON.stringify({
     version: 1, selectedSessionId: session_id, drafts: {}, reading: {},
   }));
+  if (sendRecovery) {
+    (backend.executionAccess ||= {})[session_id] = 'full_access';
+    const item: ManagedInboxItem = { inbox_id: 1, item_id: 'previous-attempt', session_id,
+      request_id: 'previous-request', content: '等待恢复的消息', editable: true,
+      state: sendRecovery === 'unknown' ? 'delivery_unknown' : 'failed',
+      revision: 1, created_at: 1, updated_at: 1 };
+    if (item.state === 'failed') item.delivery_error = 'CODEX_THREAD_UNAVAILABLE';
+    if (sendRecovery === 'image') {
+      item.editable = false;
+      item.had_attachments = true;
+      item.image_recoverable = true;
+      item.delivery_error = 'CODEX_IMAGE_INPUT_UNSUPPORTED';
+    }
+    (backend.inbox ||= []).push(item);
+    (backend.pauses ||= {})[session_id] = item.state === 'failed' ? 'failed' : 'delivery_unknown';
+    if (sendRecovery === 'fifo') backend.inbox.push({
+      ...item, inbox_id: 2, item_id: 'previous-queued', request_id: 'previous-queued-request',
+      content: '更早排队的消息', state: 'queued', delivery_error: undefined,
+    });
+    save();
+  }
 }
 if (workspacePreview && !backend.sessions.some(session => session.session_id === 'managed:workspace-preview-followup')) {
   const session_id = 'managed:workspace-preview-followup';
@@ -372,8 +436,42 @@ managedSessions.gitWorkspaces = async project => {
 managedSessions.gitWorkspaceStatus = async (_project, workspace) => {
   const calls = JSON.parse(sessionStorage.getItem('fixture-git-status-reads') || '[]');
   sessionStorage.setItem('fixture-git-status-reads', JSON.stringify([...calls, workspace]));
-  return { has_local_changes: workspace !== fixturePaths[0].path, has_submodules: false, ahead: null, behind: null };
+  return { has_local_changes: workspace !== fixturePaths[0].path && !new URLSearchParams(location.search).has('git-integration'),
+    has_submodules: false, ahead: null, behind: null };
 };
+if (new URLSearchParams(location.search).has('git-integration')) {
+  const tip = 'a'.repeat(40);
+  const previous = 'b'.repeat(40);
+  const target = 'c'.repeat(40);
+  let integration: Awaited<ReturnType<typeof managedSessions.integrateGitWorkspace>> | null = null;
+  managedSessions.reviewGitWorkspace = async (_project, _workspace, through) => ({
+    source_head: tip, target_head: integration?.prepared ?? target,
+    target_branch: 'trunk', target_path: fixturePaths[0].path, source_dirty: false, target_dirty: false,
+    reviewed_commit: through || tip, source_commits: [tip, previous], truncated: false, pull_requests: true,
+    diff: through ? 'diff for first change' : 'diff includes follow-up', integration,
+  });
+  managedSessions.integrateGitWorkspace = async (_project, _workspace, source_head, target_head, method, through_commit) => {
+    sessionStorage.setItem('fixture-git-integration-call', JSON.stringify({ source_head, target_head, method, through_commit }));
+    integration = { state: 'integrated', source_head, target_head, through_commit, prepared: 'd'.repeat(40), checkout: '' };
+    return integration;
+  };
+  managedSessions.createWorkspacePullRequest = async (_project, _workspace, source_head, target_head, title) => {
+    sessionStorage.setItem('fixture-git-pr-call', JSON.stringify({ source_head, target_head, title }));
+    integration = { state: 'remote_open', source_head, target_head, prepared: null, checkout: '',
+      pull_request: { number: 12, url: 'https://github.com/fixture/workspace/pull/12', repository: 'fixture/workspace' } };
+    return integration;
+  };
+  managedSessions.refreshWorkspacePullRequest = async () => {
+    if (!integration?.pull_request) throw new Error('PROJECT_GIT_PR_UNAVAILABLE');
+    integration = { ...integration, state: 'remote_pending_sync', prepared: 'e'.repeat(40) };
+    return integration;
+  };
+  managedSessions.synchronizeWorkspacePullRequest = async () => {
+    if (integration?.state !== 'remote_pending_sync') throw new Error('PROJECT_GIT_PR_UNAVAILABLE');
+    integration = { ...integration, state: 'integrated' };
+    return integration;
+  };
+}
 managedSessions.list = async input => {
   if (new URLSearchParams(location.search).has('section-preview')) {
     const calls = JSON.parse(sessionStorage.getItem('fixture-directory-reads') || '[]');
@@ -389,7 +487,7 @@ managedSessions.list = async input => {
   }
   const summaries: ManagedCatalog['summaries'] = Object.fromEntries(backend.sessions.map(session => {
     const organization = backend.organization?.[session.session_id];
-    return [session.session_id, { title: organization?.title || backend.events.find(event => event.session_id === session.session_id && event.event.event_type === 'message.user')?.event.payload.content || null, created_at: '1794981081', updated_at: organization?.updated_at || '1794981081', custom_title: organization?.title || null, pinned: Boolean(organization?.pinned), archived: Boolean(organization?.archived), deleted: Boolean(organization?.deleted) }];
+    return [session.session_id, { title: organization?.title || backend.events.find(event => event.session_id === session.session_id && event.event.event_type === 'message.user')?.event.payload.content || null, created_at: '1794981081', updated_at: organization?.updated_at || '1794981081', custom_title: organization?.title || null, pinned: Boolean(organization?.pinned), archived: Boolean(organization?.archived), deleted: Boolean(organization?.deleted), completed: Boolean(organization?.completed) }];
   }));
   const sessions = backend.sessions.filter(session => {
     const summary = summaries[session.session_id];
@@ -397,6 +495,7 @@ managedSessions.list = async input => {
       && (!input.workspace_root || session.workspace_ref === input.workspace_root)
       && summary.deleted === Boolean(input.deleted)
       && (input.archived === undefined || summary.archived === input.archived)
+      && (input.completed === undefined || summary.completed === input.completed)
       && (summary.title || '新对话').toLowerCase().includes((input.query || '').toLowerCase());
   }).sort((a, b) => Number(summaries[b.session_id].pinned) - Number(summaries[a.session_id].pinned)
     || Number(summaries[b.session_id].updated_at) - Number(summaries[a.session_id].updated_at));
@@ -436,9 +535,10 @@ function fixtureTurn(id: string) {
   const events=backend.events.filter(event=>event.session_id===id);
   const state=managedConversation(events);
   const turn = events.findLast(row=>row.event.event_type==='turn.started')?.event.turn_id;
-  const detail = events.findLast(row=>row.event.turn_id===turn && row.event.event_type===state.outcome)?.event.payload.outcome;
+  const terminal = events.findLast(row=>row.event.turn_id===turn && row.event.event_type===state.outcome)?.event.payload;
+  const detail = terminal?.outcome;
   return { as_of_sequence: events.at(-1)?.sequence || 0, active_turn: state.activeTurn, outcome: state.outcome, turn_id: turn,
-    outcome_detail: detail === 'unknown' || detail === 'authentication_required' ? detail : null };
+    outcome_detail: detail === 'unknown' || detail === 'authentication_required' ? detail : null, failure: terminal?.failure };
 }
 function fixtureAccess(id: string) {
   const provider = backend.sessions.find(session => session.session_id === id)?.runtime_provider;
@@ -688,7 +788,10 @@ managedSessions.get = async id => ({
   subscription: { state: sessionStorage.getItem('fixture-stream-state') || new URLSearchParams(location.search).get('fixture-stream') || 'live', stale: sessionStorage.getItem('fixture-stream-state') === 'stale' },
   runtime_capabilities: { supports_side_chat: sideChatPreview && backend.sessions.find(session => session.session_id === id)?.runtime_provider === 'personal.codex', supports_native_fork: nativeForkPreview && backend.sessions.find(session => session.session_id === id)?.runtime_provider === 'personal.codex', supports_turn_steer: backend.sessions.find(session => session.session_id === id)?.runtime_provider === 'personal.codex' && new URLSearchParams(location.search).has('steer'), supports_message_queue: new URLSearchParams(location.search).has('queue'), supports_turn_interrupt: sessionStorage.getItem('fixture-native-interrupt') !== 'false', supports_image_context: (backend.sessions.find(session => session.session_id === id)?.runtime_provider === 'personal.codex' || (new URLSearchParams(location.search).has('image-capability-mismatch') && backend.sessions.find(session => session.session_id === id)?.runtime_provider === 'acp.deepseek-harness')) && !new URLSearchParams(location.search).has('image-unsupported'), execution_access: fixtureAccess(id) },
 });
-managedSessions.codexModels = async () => [
+managedSessions.codexModels = async () => sendRecovery ? [
+  { id: 'gpt-6-luna', label: 'GPT-6 Luna' },
+  { id: 'gpt-6.2-sol', label: 'GPT-6.2 Sol' },
+] : [
   { id: 'gpt-5.6-sol', label: 'GPT-5.6 Sol' },
   { id: 'gpt-5.6-terra', label: 'GPT-5.6 Terra' },
 ];
@@ -807,6 +910,14 @@ managedSessions.releaseImage = async (_id, grant) => {
   }
   return { released: true };
 };
+managedSessions.restoreImage = async ({ session_id, item_id, revision }) => {
+  const item = fixtureInbox(session_id).items.find(row => row.item_id === item_id && row.revision === revision);
+  if (item?.state !== 'failed' || !item.image_recoverable) throw new Error('CODEX_IMAGE_SELECTION_EXPIRED');
+  const id = crypto.randomUUID();
+  pastedImages.set(id, session_id);
+  recordImageAction('issued', session_id, id);
+  return { id, name: '截图.png', preview_url: imageRecoveryPreview };
+};
 managedSessions.pasteImage = async (session, file) => {
   if (!isV03 || backend.sessions.find(row => row.session_id === session)?.runtime_provider !== 'personal.codex'
     || new URLSearchParams(location.search).has('image-unsupported')) throw new Error('SESSION_RUNTIME_PROVIDER_UNSUPPORTED');
@@ -849,7 +960,11 @@ managedSessions.send = async (id, content, request, grant, imageGrant, model, fi
       ...(files?.length ? { file_references: files.map(file => file.path) } : {}),
       ...(skills?.length ? { skill_references: skills.map(skill => skill.name) } : {}),
     };
-    if (!existing) inbox.push(item);
+    if (!existing) {
+      if (sendRecovery && backend.pauses?.[id] === 'failed'
+        && !fixtureInbox(id).items.some(row => row.state !== 'failed')) delete backend.pauses[id];
+      inbox.push(item);
+    }
     save();
     const admission: ManagedReceipt = { session: backend.sessions.find(session => session.session_id === id)!, request_id: request, delivery_state: 'queued', inbox_item: { ...item } };
     advanceFixtureInbox(id);
@@ -883,7 +998,7 @@ managedSessions.send = async (id, content, request, grant, imageGrant, model, fi
   const receipt = { session: backend.sessions.find(session => session.session_id === id)!, request_id: request, turn_id: turn, ...(resultFixture ? { provider_request_id: `provider-${request}` } : {}) };
   backend.receipts[request] = receipt; append(id, 'turn.started', turn); append(id, 'message.user', turn, content, { ...(imageGrant ? { image_count: 1 } : {}), ...(resultFixture ? { request_id: `provider-${request}` } : {}) });
   if (streamTiming) {
-    const time = (stage: string) => window.dispatchEvent(new CustomEvent('fixture-stream-timing', { detail: { session: id, stage } }));
+    const time = (stage: string, sequence?: number) => window.dispatchEvent(new CustomEvent('fixture-stream-timing', { detail: { session: id, stage, sequence } }));
     time('admitted');
     const parts = streamTiming === 'long' ? 24 : streamTiming === 'tools' ? 8 : 3;
     const text = (i: number) => streamTiming === 'long'
@@ -918,8 +1033,9 @@ managedSessions.send = async (id, content, request, grant, imageGrant, model, fi
         previews.delete(id);
         timingStreams.delete(id);
         append(id, 'message.assistant', turn, content + '最终回执。');
+        const sequence = backend.events.at(-1)!.sequence;
         append(id, 'turn.completed', turn);
-        time('settled');
+        time('settled', sequence);
       }, 40 * parts + 180);
     }, 30);
     return receipt;
@@ -1004,6 +1120,13 @@ managedSessions.updateInbox = async (id, item, revision, content) => {
 };
 managedSessions.cancelInbox = async (id, item, revision) => {
   const row = fixtureInbox(id).items.find(entry => entry.item_id === item && entry.revision === revision && entry.state === 'queued');
+  if (!row) throw new Error('SESSION_INBOX_STATE_CHANGED');
+  row.state = 'canceled';
+  save();
+  return fixtureInbox(id);
+};
+managedSessions.dismissFailedInbox = async (id, item, revision) => {
+  const row = fixtureInbox(id).items.find(entry => entry.item_id === item && entry.revision === revision && entry.state === 'failed');
   if (!row) throw new Error('SESSION_INBOX_STATE_CHANGED');
   row.state = 'canceled';
   save();
@@ -1241,6 +1364,81 @@ if (resultSidebar) managedSessions.artifactPreview = async (sessionId, sequence)
   }
   throw new Error('SESSION_ARTIFACT_SOURCE_CHANGED');
 };
+if (new URLSearchParams(location.search).has('archive-completed')) {
+  const rows = (backend.organization ||= {});
+  for (const id of ['managed:workspace-preview', 'managed:workspace-preview-followup']) {
+    rows[id] = { ...rows[id], completed: true };
+  }
+  const key = 'workspace-conversation-ui.v1:fixture-project';
+  if (!sessionStorage.getItem('fixture-archive-started')) {
+    const ui = JSON.parse(localStorage.getItem(key) || '{}');
+    ui.drafts = { ...ui.drafts, 'managed:workspace-preview-followup': '仍需处理的草稿' };
+    localStorage.setItem(key, JSON.stringify(ui));
+    sessionStorage.setItem('fixture-archive-started', 'true');
+  }
+  save();
+  managedSessions.markTaskComplete = async (id, completed) => {
+    rows[id] = { ...rows[id], completed };
+    save();
+    return { completed };
+  };
+  managedSessions.archiveCompleted = async (ids, drafts, apply) => {
+    const eligible = ids.filter(id => rows[id]?.completed && !rows[id]?.archived && !drafts.includes(id));
+    if (apply) {
+      for (const id of eligible) rows[id].archived = true;
+      save();
+    }
+    return { eligible, protected: ids.filter(id => !eligible.includes(id)) };
+  };
+}
+if (new URLSearchParams(location.search).has('executor-switch')) {
+  const read = managedSessions.get;
+  type Switch = { provider: ManagedSession['runtime_provider']; handoff: string };
+  type Segment = NonNullable<ManagedStatus['executor_switch']>['segments'][number];
+  const state: { pending: Switch | null; segments: Segment[] } =
+    JSON.parse(sessionStorage.getItem('fixture-executor-switch') || 'null') || { pending: null, segments: [] };
+  const persist = () => sessionStorage.setItem('fixture-executor-switch', JSON.stringify(state));
+  managedSessions.get = async id => {
+    const result = await read(id);
+    return { ...result, executor_switch: { available: true, pending: state.pending, segments: state.segments } };
+  };
+  managedSessions.previewExecutorSwitch = async (id, provider) => {
+    const session = backend.sessions.find(row => row.session_id === id)!;
+    return { provider, workspace: session.workspace_ref!, access: 'read_only', handoff: '沿用项目筛选与构建约束。' };
+  };
+  managedSessions.selectExecutorSwitch = async (_id, provider, handoff) => {
+    state.pending = { provider, handoff };
+    persist();
+    return { pending: { provider } };
+  };
+  managedSessions.cancelExecutorSwitch = async () => {
+    state.pending = null;
+    persist();
+    return { pending: null };
+  };
+  managedSessions.send = async (id, content, request) => {
+    const session = backend.sessions.find(row => row.session_id === id)!;
+    const previous = backend.receipts[request];
+    if (previous) return previous;
+    if (state.pending) {
+      const from = session.runtime_provider;
+      const to = state.pending.provider;
+      state.segments.push({ number: state.segments.length + 1, provider: to, native_session_id: crypto.randomUUID(), executor: null });
+      state.pending = null;
+      session.runtime_provider = to;
+      persist();
+      append(id, 'host.executor.switched', '', '', { from, to });
+    }
+    const turn = crypto.randomUUID();
+    const receipt: ManagedReceipt = { session: { ...session }, request_id: request, turn_id: turn, delivery_state: 'accepted' };
+    backend.receipts[request] = receipt;
+    append(id, 'turn.started', turn);
+    append(id, 'message.user', turn, content);
+    append(id, 'message.assistant', turn, '已由 ' + session.runtime_provider + ' 续答。');
+    append(id, 'turn.completed', turn);
+    return receipt;
+  };
+}
 createRoot(document.getElementById('root')!).render(new URLSearchParams(location.search).has('shell-entry') || new URLSearchParams(location.search).has('work-entry') || workspaceEntry ? <ConversationShellFixture /> : new URLSearchParams(location.search).has('unified-entry') ? <UnifiedAiFixture /> :
 <main className="workspace-registry" style={{ height: 'calc(100vh - 32px)', minHeight: 0, display: 'flex', padding: '16px', overflow: 'hidden' }}>
   {new URLSearchParams(location.search).has('ai-entry')

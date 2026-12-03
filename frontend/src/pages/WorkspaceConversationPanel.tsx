@@ -3,7 +3,7 @@ import { createPortal } from 'react-dom';
 import { useConversationSidebar } from '../components/ConversationSidebarContext';
 import { Archive, ArrowDown, ArrowLeft, ArrowRight, ArrowUp, CornerDownRight, Check, ChevronDown, CircleAlert, Clock, FileCode2, Folder, ImagePlus, Info, LoaderCircle, MessageSquarePlus, MoreHorizontal, PanelLeft, PanelRight, Pencil, Pin, Plus, RotateCcw, Search, Shield, SlidersHorizontal, Square, Trash2, X } from 'lucide-react';
 import { agentApi, type AcpRuntimeProfile, type WorkspaceRegistryBinding } from '../services/agentApi';
-import { managedCreatableProviders, managedProviderNames, managedSessions, type ClaudeExecutionAccess, type CodexExecutionAccess, type NativeExecutionAccess, type ManagedCatalog, type ManagedEvent, type ManagedFileGrant, type ManagedFileReference, type ManagedImageGrant, type ManagedPreview, type ManagedProvider, type ManagedReceipt, type ManagedSettings, type ManagedSession, type ManagedStatus, type ManagedTurnState, type ManagedInboxItem } from '../services/managedSessions';
+import { managedCreatableProviders, managedProviderNames, managedSessions, type ClaudeExecutionAccess, type CodexExecutionAccess, type NativeExecutionAccess, type ManagedCatalog, type ManagedEvent, type ManagedFileGrant, type ManagedFileReference, type ManagedImageGrant, type ManagedPreview, type ManagedProvider, type ManagedReceipt, type ManagedSettings, type ManagedSession, type ManagedStatus, type ManagedTurnState, type ManagedInboxItem, type ManagedServiceCatalog } from '../services/managedSessions';
 import { applyLivePreview, boundedManagedEvents, managedConversation, managedError, visibleManagedPreview, type LivePreviewState } from './managedConversationModel';
 import { readConversationReadThrough, readManagedConversationUiState, writeConversationReadThrough, writeManagedConversationUiState, type ConversationReadingPosition, type ManagedConversationUiState } from './managedConversationUiState';
 import type { ManagedSkill, ManagedSkillReference } from '../services/managedSessions';
@@ -14,6 +14,7 @@ import { PanelSplitter } from '../components/PanelSplitter';
 import { ConversationHeaderContext } from './ConversationHeaderContext';
 import { ConversationDetailsPopover } from './ConversationDetailsPopover';
 import { ConversationModelMenu } from './ConversationModelMenu';
+import { ConversationTools } from './ConversationTools';
 import { useConversationCommandMenu } from './ConversationCommandMenu';
 import { ConversationQuestions } from './ConversationQuestions';
 import { ConversationFind } from './ConversationFind';
@@ -44,7 +45,7 @@ import './WorkspaceConversationPanel.css';
 import '../components/ProductWorkspace.css';
 
 type SidePane = { session: ManagedSession; bringReply: (sessionId: string, sequence: number) => Promise<void> };
-type Props = { active?: boolean; conversationStates?: ConversationWorkSnapshot | null; onAddDirectory?: () => void; projectId: string; includeChildren: boolean; paths: WorkspaceRegistryBinding[]; projectLabels?: ReadonlyMap<string, string>; initialPath?: string; initialSessionId?: string; initialActionTarget?: ConversationActionTarget; initialSelection?: ConversationSelection; initialDraft?: boolean; initialReadingView?: boolean; projectNavigation?: ConversationProjectNavigation; welcome?: ReactNode; context?: (directory?: ReactNode, showProject?: boolean) => ReactNode; onRevealResult?: (path: string, sessionId: string) => Promise<void>; onOpenWorkflowRun?: (runId: string) => void; onLocationChange?: (target: NavigationTarget) => void; sidePane?: SidePane };
+type Props = { active?: boolean; conversationStates?: ConversationWorkSnapshot | null; onAddDirectory?: () => void; projectId: string; includeChildren: boolean; paths: WorkspaceRegistryBinding[]; projectLabels?: ReadonlyMap<string, string>; initialPath?: string; initialSessionId?: string; initialActionTarget?: ConversationActionTarget; initialSelection?: ConversationSelection; initialDraft?: boolean; initialReadingView?: boolean; projectNavigation?: ConversationProjectNavigation; welcome?: ReactNode; context?: (directory?: ReactNode, showProject?: boolean) => ReactNode; onRevealResult?: (path: string, sessionId: string) => Promise<void>; onOpenWorkflowRun?: (runId: string) => void; onManageSkills?: () => void; onLocationChange?: (target: NavigationTarget) => void; sidePane?: SidePane };
 type SessionMenu = ConversationSelection & { trigger: HTMLElement; x: number; y: number };
 type SessionDialog = ConversationSelection & { kind: 'rename' | 'delete'; trigger: HTMLElement };
 
@@ -114,12 +115,20 @@ function appendCatalog(current: ManagedCatalog, page: ManagedCatalog): ManagedCa
   };
 }
 
-export function WorkspaceConversationPanel({ active = true, conversationStates, projectId, includeChildren, paths, projectLabels, initialPath, initialSessionId, initialActionTarget, initialSelection, initialDraft, initialReadingView, projectNavigation, welcome, context, onRevealResult, onOpenWorkflowRun, onAddDirectory, onLocationChange, sidePane }: Props) {
+type CachedConversation = {
+  events: ManagedEvent[];
+  cursor: string;
+  historyRevision: number;
+  turn: ManagedTurnState;
+};
+
+export function WorkspaceConversationPanel({ active = true, conversationStates, projectId, includeChildren, paths, projectLabels, initialPath, initialSessionId, initialActionTarget, initialSelection, initialDraft, initialReadingView, projectNavigation, welcome, context, onRevealResult, onOpenWorkflowRun, onManageSkills, onAddDirectory, onLocationChange, sidePane }: Props) {
   const [catalog, setCatalog] = useState<ManagedCatalog | null>(null);
   const [selected, setSelected] = useState<ManagedSession | null>(sidePane?.session ?? initialSelection?.session ?? null);
   const [sideSessions, setSideSessions] = useState<Record<string, ManagedSession>>({});
   const [openedSelection, setOpenedSelection] = useState(initialSelection);
   const [events, setEvents] = useState<ManagedEvent[]>([]);
+  const recentWindows = useRef(new Map<string, CachedConversation>());
   const [preview, setPreview] = useState<{ session: string; current: ManagedPreview } | null>(null);
   const [findSession, setFindSession] = useState('');
   const [findTarget, setFindTarget] = useState<{ session: string; sequence: number }>();
@@ -128,6 +137,7 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
   const [projectSearch, setProjectSearch] = useState(false);
   const [messageJump, setMessageJump] = useState<MessageReference>();
   const [status, setStatus] = useState<ManagedStatus | null>(null);
+  const [executorSwitch, setExecutorSwitch] = useState<{ session: string; provider: ManagedProvider; handoff: string; workspace: string; access: string }>();
   const [provider, setProvider] = useState<ManagedProvider>(() => {
     const preferred = readManagedConversationUiState(projectId).defaultProvider;
     return managedCreatableProviders.find(id => id === preferred) || 'personal.codex';
@@ -201,7 +211,7 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
   const [contextReadback, setContextReadback] = useState<{ session: string; text: string } | null>(null);
   const contextReadSequence = useRef(0);
   const [retryChoice, setRetryChoice] = useState('');
-  const [messageDraft, setMessageDraft] = useState<{ session: string; content: string; mode: 'edit' | 'quote'; hadAttachments?: boolean; hadReferences?: boolean } | null>(null);
+  const [messageDraft, setMessageDraft] = useState<{ session: string; content: string; mode: 'edit' | 'quote'; hadAttachments?: boolean; hadReferences?: boolean; imageItem?: ManagedInboxItem } | null>(null);
   const [stateWarning, setStateWarning] = useState('');
   const [reload, setReload] = useState(0);
   const [refresh, setRefresh] = useState(0);
@@ -281,6 +291,51 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
   const historyVersion = useRef(0);
   const historyMode = useRef({ session: '', past: false });
   const selectedId = selected?.session_id;
+  const [conversationServices, setConversationServices] = useState<{ id: string; value: ManagedServiceCatalog }>();
+  const serviceCatalog = conversationServices?.id === selectedId ? conversationServices?.value : undefined;
+  const [serviceRefresh, setServiceRefresh] = useState(0);
+  const serviceProvider = selected?.runtime_provider;
+
+  useEffect(() => {
+    if (!active || !selectedId || !serviceProvider || serviceProvider === 'himind.builtin') return;
+    let disposed = false;
+    let directoryUnlisten: (() => void) | undefined;
+    let version = 0;
+    function refreshServices() {
+      if (!selectedId || disposed) return;
+      const local = ++version;
+      void managedSessions.serviceCatalog(selectedId).then(value => {
+        if (!disposed && local === version) setConversationServices({ id: selectedId, value });
+      }).catch(() => {});
+    }
+    refreshServices();
+    void Promise.resolve().then(() => managedSessions.onServiceDirectoryChange(refreshServices))
+      .then(stop => { if (disposed) stop(); else directoryUnlisten = stop; })
+      .catch(() => {});
+    window.addEventListener('focus', refreshServices);
+    return () => {
+      disposed = true;
+      directoryUnlisten?.();
+      window.removeEventListener('focus', refreshServices);
+    };
+  }, [active, selectedId, serviceProvider, serviceRefresh, status?.service_accepted_request, status?.executor_switch?.pending?.provider]);
+
+  async function chooseConversationService(serviceId?: string, modelId?: string) {
+    if (!selectedId) return false;
+    try {
+      await managedSessions.selectService(selectedId, serviceId, modelId);
+      setServiceRefresh(current => current + 1);
+      return true;
+    } catch (error) {
+      setIssue(managedError(error));
+      return false;
+    }
+  }
+
+  function openServiceSettings(add: boolean) {
+    void agentApi.openSettingsWindow('ai', undefined, undefined, 'services', add ? 'conversation-add-service' : undefined)
+      .catch(error => setIssue(managedError(error)));
+  }
   const revealResult = useMemo(() => selectedId && onRevealResult ? (path: string) => onRevealResult(path, selectedId) : undefined, [selectedId, onRevealResult]);
   const compact = layout !== 'wide';
   const applicationSidebar = useConversationSidebar();
@@ -334,7 +389,7 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
   const workspaceKey = selectedId || `draft:${currentPath}`;
   const fileDraftKey = selectedId || `file-draft:${conversationPathKey(currentPath)}`;
   const selectedFileReferences = draftFiles[fileDraftKey] ?? [];
-  const selectedSkillReferences = (selected?.runtime_provider ?? provider) === 'personal.codex' ? draftSkills[fileDraftKey] ?? [] : [];
+  const selectedSkillReferences = draftSkills[fileDraftKey] ?? [];
   const selectedDiffComments = draftDiffComments[fileDraftKey] ?? [];
   const selectedWebComments = draftWebComments[fileDraftKey] ?? [];
   const hasReviewComments = selectedDiffComments.length + selectedWebComments.length > 0;
@@ -388,6 +443,7 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
   const maxReviewWidth = Math.min(reviewSize.max, panelWidth - conversationMin - (historyDocked ? visibleHistoryWidth : 0));
   const visibleReviewWidth = reviewDocked ? Math.min(reviewWidth ?? reviewDefault, maxReviewWidth) : 0;
   const control = turnState && turnState.session === selectedId ? turnState.value : null;
+  const turnFailure = control?.outcome === 'turn.failed' ? control.failure : null;
   const view = { ...projection, activeTurn: control?.active_turn ?? projection.activeTurn, outcome: control?.outcome ?? projection.outcome };
   const nativeAuthRequired = view.outcome === 'turn.failed'
     && (control?.outcome_detail === 'authentication_required' || selectedEvents.some(({ event }) => event.turn_id === control?.turn_id && event.event_type === 'turn.failed' && event.payload.outcome === 'authentication_required'));
@@ -831,10 +887,40 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
     let previewDirty = false;
     let previewRevision = 0;
     let livePreview: LivePreviewState | null = null;
+    const cache = recentWindows.current;
+    const reading = uiState.current?.reading[selectedId];
+    const cached = reading?.follow === false ? undefined : cache.get(selectedId);
+    let retained = cached?.events ?? [];
     historyVersion.current += 1;
     historyMode.current = { session: selectedId, past: false };
     readingRestore.current = null;
     setEvents([]); setPreview(null); setStatus(null); setTurnState(null); setBrowsingHistory(false); setHistoryBusy(false); setLoadedSession(''); hydratedSession.current = ''; follow.current = true;
+    if (cached) {
+      cursor = cached.cursor;
+      historyRevision = cached.historyRevision;
+      activeTurn = cached.turn.active_turn;
+      initialized = true;
+      setEvents(retained);
+      observeTurn(selectedId, cached.turn);
+      setLoadedSession(selectedId);
+    }
+    function remember(turn: ManagedTurnState) {
+      if (!cursor || historyMode.current.past) return;
+      let budget = 384 * 1024;
+      let first = retained.length;
+      while (first > Math.max(0, retained.length - 60)) {
+        const cost = JSON.stringify(retained[first - 1]).length;
+        if (cost > budget) break;
+        budget -= cost;
+        first -= 1;
+      }
+      // Retain a recent suffix. The anchored reader can fetch any older page.
+      cache.delete(selectedId!);
+      if (first !== retained.length) {
+        cache.set(selectedId!, { events: retained.slice(first), cursor, historyRevision, turn });
+        if (cache.size > 4) cache.delete(cache.keys().next().value!);
+      }
+    }
     function schedule(delay: number) {
       clearTimeout(timer);
       if (!cancelled) timer = setTimeout(() => void poll(), delay);
@@ -842,12 +928,12 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
     function wake() {
       if (dirty) return;
       dirty = true;
-      if (!readingNow) schedule(60);
+      if (!readingNow) schedule(activeTurn ? 60 : 16);
     }
     function wakePreview() {
       if (cancelled || !activeRef.current || document.hidden || historyMode.current.past) return;
       previewDirty = true;
-      if (!previewReading && previewTimer === undefined) previewTimer = setTimeout(readPreview, 24);
+      if (!previewReading && previewTimer === undefined) previewTimer = setTimeout(readPreview, livePreview ? 30 : 0);
     }
     async function readPreview() {
       previewTimer = undefined;
@@ -894,7 +980,9 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
           historyRevision = result.history_revision ?? 0;
           historyMode.current.past = Boolean(result.has_more || reading?.follow === false);
           setBrowsingHistory(historyMode.current.past);
-          setEvents(boundedManagedEvents([], result.events, 'newer'));
+          retained = boundedManagedEvents([], result.events, 'newer');
+          setEvents(retained);
+          remember(result.turn_state);
           observeTurn(selectedId!, result.turn_state);
           activeTurn = result.turn_state.active_turn;
           if (observedPreviewRevision === previewRevision && !previewReading) {
@@ -906,6 +994,7 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
           const result = await managedSessions.events(selectedId!, cursor);
           if (cancelled) return;
           if ((result.history_revision ?? 0) !== historyRevision) {
+            cache.delete(selectedId!);
             resetReadingAfterRevert(selectedId!);
             setRefresh(value => value + 1);
             return;
@@ -914,9 +1003,13 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
           activeTurn = result.turn_state.active_turn;
           if (historyMode.current.past) break;
           cursor = result.cursor;
-          if (result.events.length) setEvents(current => boundedManagedEvents(current, result.events, 'newer'));
+          if (result.events.length) {
+            retained = boundedManagedEvents(retained, result.events, 'newer');
+            setEvents(retained);
+          }
           more = result.has_more;
           if (!more) {
+            remember(result.turn_state);
             if (observedPreviewRevision === previewRevision && !previewReading) {
               setPreview(result.preview ? { session: selectedId!, current: result.preview } : null);
             }
@@ -928,11 +1021,14 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
           const next = await managedSessions.get(selectedId!);
           if (cancelled) return;
           if ((next.history_revision ?? 0) !== historyRevision) {
+            cache.delete(selectedId!);
             resetReadingAfterRevert(selectedId!);
             setRefresh(value => value + 1);
             return;
           }
           setStatus(next);
+          setSelected(current => current?.session_id === next.session.session_id && current.runtime_provider !== next.session.runtime_provider
+            ? next.session : current);
           observeTurn(selectedId!, next.turn_state);
           if (next.turn_state) activeTurn = next.turn_state.active_turn;
         } else if (refreshStatus) {
@@ -1132,7 +1228,13 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
     return true;
   }
   async function showRequestFailure(request: Pending, reason: unknown) {
-    if (alive.current) setIssue(managedError(reason));
+    const issue = managedError(reason);
+    if (alive.current) setIssue(issue);
+    if (request.operation === 'send' && /SESSION_SWITCH_(DRAIN_QUEUE|ATTACHMENTS_REQUIRE_RESELECT|CREATE_PENDING|HANDOFF_TOO_LONG|BINDING_CHANGED)/.test(issue.detail)) {
+      clearPending(request);
+      setRefresh(value => value + 1);
+      return;
+    }
     if (!readPending(projectId).some(item => item.request_id === request.request_id)) return;
     try {
       const result = await managedSessions.request(request.request_id);
@@ -1251,6 +1353,11 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
   async function submitToSession(sessionId: string, content: string, grantId?: string, imageGrantId?: string, modelId?: string) {
     const files = uiState.current?.draftFiles?.[sessionId];
     const skills = uiState.current?.draftSkills?.[sessionId];
+    const target = status?.session.session_id === sessionId ? status.executor_switch?.pending?.provider ?? status.session.runtime_provider : undefined;
+    if (skills?.length && target && target !== 'personal.codex') {
+      setNotice('目标执行器无法接收 Codex 技能引用。请核对草稿中的技能后再发送。');
+      return;
+    }
     const comments = uiState.current?.draftDiffComments?.[sessionId] ?? [];
     const pages = uiState.current?.draftWebComments?.[sessionId] ?? [];
     const submittedText = formatReviewMessage(content, comments, pages);
@@ -1296,9 +1403,10 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
     if (busy) return;
     setBusy('取消待处理消息');
     try {
-      await managedSessions.cancelInbox(item.session_id, item.item_id, item.revision);
+      const remove = item.state === 'failed' ? managedSessions.dismissFailedInbox : managedSessions.cancelInbox;
+      await remove(item.session_id, item.item_id, item.revision);
       setRefresh(value => value + 1);
-      setNotice('待处理消息已取消');
+      setNotice(item.state === 'failed' ? '失败消息已从待处理列表移除' : '待处理消息已取消');
     } catch (reason) { setIssue(managedError(reason)); setRefresh(value => value + 1); }
     finally { setBusy(''); }
   }
@@ -1315,12 +1423,27 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
     }
   }
   async function resumeQueuedItems() {
-    if (!selected) return;
+    if (!selected || busy) return;
+    setBusy('继续队列');
     try {
-      await managedSessions.resumeInbox(selected.session_id);
+      const result = await managedSessions.resumeInbox(selected.session_id);
       setRefresh(value => value + 1);
-      setNotice('会话队列已继续');
+      setNotice(result.paused_reason ? '队列仍处于暂停状态' : '会话队列已继续');
     } catch (reason) { setIssue(managedError(reason)); }
+    finally { if (alive.current) setBusy(''); }
+  }
+  async function retryUndeliveredItem(item: ManagedInboxItem) {
+    if (!selected || selectedId !== item.session_id || busy || pendingDelivery || inProgress
+      || waitingForInput || draft || hasDraftReferences || selectedGrant || selectedImage
+      || item.state !== 'failed' || item.turn_id || item.native_command || !item.editable
+      || item.had_attachments || item.file_references?.length || item.skill_references?.length
+      || !item.content.trim() || queuedItems.some(row => row.state !== 'failed')) return;
+    setBusy('重试未送达消息');
+    setIssue(null);
+    setNotice('');
+    try {
+      await sendWithSelectedModel(selected, item.content);
+    } finally { if (alive.current) setBusy(''); }
   }
   async function promoteQueuedItem(item: ManagedInboxItem, turn: string) {
     if (busy) return;
@@ -1378,6 +1501,10 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
     if (next.state === 'choose') { setMessageDraft(item); return; }
     setMessageDraft(null);
     if (next.state === 'too_long') { setNotice('超过 32000 字。请先缩短草稿，或手动复制原文的一部分。'); return; }
+    if (item.imageItem) {
+      void restoreFailedImage(item.imageItem, current, next.content);
+      return;
+    }
     saveDraft(item.session, next.content);
     setNotice(item.hadReferences
       ? '发送前请重新选择本条消息的引用。'
@@ -1385,6 +1512,36 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
       ? '消息已放回草稿，原附件未保留，请重新添加后发送。'
       : item.mode === 'edit' ? '已放入草稿。修改后可作为新消息发送。' : '引用已加入草稿。');
     requestAnimationFrame(() => draftInput.current?.focus());
+  }
+  async function restoreFailedImage(item: ManagedInboxItem, expectedDraft: string, nextDraft: string) {
+    if (selectedImage || selectedGrant || imageRequest.current || queueNeedsReconciliation) return;
+    imageRequest.current = true;
+    setImageBusy(true);
+    setAttachmentIssue('');
+    try {
+      const grant = await managedSessions.restoreImage(item);
+      const session = item.session_id;
+      if (!alive.current || (sidePane?.session.session_id ?? uiState.current?.selectedSessionId) !== session
+        || (uiState.current?.drafts[session] ?? '') !== expectedDraft) {
+        void managedSessions.releaseImage(session, grant.id).catch(() => {});
+        return;
+      }
+      const held = { session, value: grant };
+      imageGrantRef.current = held;
+      setImageGrant(held);
+      saveDraft(session, nextDraft);
+      setNotice('图文已放回草稿。请选择识图模型，再发送。');
+      requestAnimationFrame(() => {
+        const menu = draftInput.current?.form?.querySelector<HTMLDetailsElement>('.conversation-composer-model-menu');
+        if (menu) menu.open = true;
+        menu?.querySelector('summary')?.focus({ preventScroll: true });
+      });
+    } catch (error) {
+      if (alive.current) setAttachmentIssue(managedError(error).message);
+    } finally {
+      imageRequest.current = false;
+      if (alive.current) setImageBusy(false);
+    }
   }
   async function steer() {
     if (!selected || selected.runtime_provider !== 'personal.codex' || selectedDeleted || !historyReady || busy || imageRequest.current || pendingDelivery
@@ -1441,7 +1598,7 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
   }
   async function retryTextTurn() {
     const { selectedId: sessionId, candidate } = retryContext.current;
-    if (!sessionId || !candidate || !canRetryTextTurn || busy) return;
+    if (!sessionId || selected?.session_id !== sessionId || !candidate || !canRetryTextTurn || busy) return;
     setBusy('核对原消息');
     setIssue(null);
     setNotice('');
@@ -1456,7 +1613,7 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
         return;
       }
       saveDraft(sessionId, original);
-      await submitToSession(sessionId, original, undefined, undefined, candidate.submission.modelId);
+      await sendWithSelectedModel(selected, original);
     } catch (reason) {
       if (alive.current && retryContext.current.selectedId === sessionId) setIssue(managedError(reason));
     } finally {
@@ -1896,9 +2053,15 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
     try {
       if (patch.deleted === true) {
         const latest = await managedSessions.get(id);
+        const scope = session.project_id ?? (projectNavigation ? '' : projectId);
+        const local = readManagedConversationUiState(scope);
+        const hasDraft = [local.drafts, local.draftFiles, local.draftSkills, local.draftDiffComments, local.draftWebComments]
+          .some(drafts => Boolean(drafts?.[id]));
         if (latest.session.session_id !== id || latest.turn_state?.active_turn || latest.pending_input?.length
-          || awaitingStart?.session === id || readPending(session.project_id ?? (projectNavigation ? '' : projectId)).some(row => row.operation !== 'create' && (!row.session_id || row.session_id === id))) {
-          setIssue({ message: '此对话还有运行或待处理的操作，请处理后再删除。' });
+          || latest.turn_state?.outcome_detail === 'unknown' || latest.executor_switch?.pending || hasDraft
+          || latest.inbox?.items.some(row => !['failed', 'canceled', 'completed'].includes(row.state))
+          || awaitingStart?.session === id || readPending(scope).some(row => row.operation !== 'create' && (!row.session_id || row.session_id === id))) {
+          setIssue({ message: '请先处理此对话的运行、待核对消息或草稿。' });
           return;
         }
       }
@@ -2041,6 +2204,30 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
   }
   const streamState = status?.subscription?.state;
   const capabilities = status?.session.session_id === selectedId ? status?.runtime_capabilities : undefined;
+  const executorOptions = status?.session.session_id === selectedId ? status?.executor_switch : undefined;
+  const pendingExecutor = executorOptions?.pending?.provider;
+  const executorReceipt = executorOptions?.pending?.reconcile_request;
+  async function changeExecutor(action: 'preview' | 'select' | 'cancel', provider?: ManagedProvider) {
+    if (!selectedId || busy || pendingDelivery) return;
+    const session = selectedId;
+    setBusy('更新对话执行器');
+    setIssue(null);
+    try {
+      if (action === 'preview' && provider) {
+        setExecutorSwitch({ session, ...await managedSessions.previewExecutorSwitch(session, provider) });
+      } else if (action === 'cancel') {
+        const { pending } = await managedSessions.cancelExecutorSwitch(session);
+        setStatus(current => current?.session.session_id === session && current.executor_switch
+          ? { ...current, executor_switch: { ...current.executor_switch, pending } } : current);
+      } else if (action === 'select' && executorSwitch?.session === session) {
+        const { pending } = await managedSessions.selectExecutorSwitch(session, executorSwitch.provider, executorSwitch.handoff);
+        setStatus(current => current?.session.session_id === session && current.executor_switch
+          ? { ...current, executor_switch: { ...current.executor_switch, pending } } : current);
+        setExecutorSwitch(undefined);
+      }
+    } catch (reason) { setIssue(managedError(reason)); }
+    finally { setBusy(''); }
+  }
   const activeCompaction = status?.session.session_id === selectedId && status?.inbox?.items.some(item =>
     item.native_command === 'compact' && item.item_id === status.inbox?.active_item_id);
   const canSteer = selected?.runtime_provider === 'personal.codex' && capabilities?.supports_turn_steer === true && !activeCompaction;
@@ -2342,7 +2529,7 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
   </div> : null;
   const skillReferenceChips = selectedSkillReferences.length > 0 ? <div className="conversation-file-references" role="group" aria-label="引用的 Codex 技能">
     {selectedSkillReferences.map(skill => <span className="conversation-file-reference" key={skill.id} title={skill.name}>
-      <span>{`$${skill.name}`}</span>
+      <span>{`$${skill.name}`}{(selected?.runtime_provider ?? provider) !== 'personal.codex' ? ' · 待核对' : ''}</span>
       <button type="button" className="btn btn-icon" aria-label={`移除技能引用 ${skill.name}`} title="移除技能引用"
         disabled={Boolean(busy || pendingDelivery || pendingCreate)}
         onClick={() => saveDraftSkills(fileDraftKey, selectedSkillReferences.filter(item => item.id !== skill.id))}><X size={13} aria-hidden="true" /></button>
@@ -2407,6 +2594,9 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
   const queueState = status && status.session.session_id === selectedId ? status.inbox : undefined;
   const queuedItems = (queueState?.items ?? []).filter(item => ['queued','dispatching','delivery_unknown','failed'].includes(item.state)
     || item.native_command === 'compact' && item.state === 'accepted');
+  const canResumeQueue = queuedItems.some(item => item.state === 'queued');
+  const queueNeedsReconciliation = ['delivery_unknown','outcome_unknown'].includes(queueState?.paused_reason || '');
+  const showQueuePause = Boolean(queueState?.paused_reason && (canResumeQueue || queueNeedsReconciliation || queuedItems.length));
   const queueSteerTurn = canSteer && historyReady && !waitingForInput && !selectedDeleted && !stoppingCodexTurn
     && !pendingDelivery && !queueState?.paused_reason && !queuedItems.some(item => item.steer_request_id) ? view.activeTurn : '';
   const draftAccess = provider === 'personal.codex' ? codexAccess : provider === 'personal.claude' ? claudeAccess
@@ -2723,6 +2913,16 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
           <button type="button" role="menuitem" onClick={() => useRowAction(session => void organize(session, { archived: !menuSummary?.archived }))}>
             <Archive size={15} aria-hidden="true" />{menuSummary?.archived ? '恢复会话' : '归档'}
           </button>
+          <button type="button" role="menuitem" disabled={Boolean(busy)}
+            onClick={() => useRowAction(async session => {
+              setBusy('更新任务状态');
+              try {
+                const next = await managedSessions.markTaskComplete(session.session_id, !menuSummary?.completed);
+                setNotice(next.completed ? '任务已标为完成。' : '任务已重新打开。');
+                setReload(value => value + 1);
+              } catch (reason) { setIssue(managedError(reason)); }
+              finally { setBusy(''); focusSessionAction(); }
+            })}><Check size={15} aria-hidden="true" />{menuSummary?.completed ? '重新打开任务' : '标记任务完成'}</button>
           <button type="button" role="menuitem" disabled={menuSession.project_id !== projectId}
             onClick={() => useRowAction(session => showSessionDetails(session, true))}><ArrowRight size={15} aria-hidden="true" />交接到另一对话</button>
           <button type="button" role="menuitem" onClick={() => useRowAction(session => showSessionDetails(session))}>
@@ -2792,6 +2992,9 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
                   onClick={event => openConversationResult(latestChange.row.sequence, event.currentTarget)}>
                   <FileCode2 size={16} aria-hidden="true" />
                 </button> : null}
+                {!sidePane && active && selectedId && selected.workspace_ref && selected.runtime_provider === 'personal.codex' && !selectedDeleted
+                  ? <ConversationTools key={selectedId} sessionId={selectedId} onManageSkills={onManageSkills} />
+                  : null}
                 {!sidePane && selected.project_id && selected.workspace_ref ? <ConversationGitWorkspaceButton
                   project={selected.project_id} revision={projectNavigation?.registryRevision} workspace={selected.workspace_ref}
                   active={active} label={projectLabels?.get(selected.project_id) || projectName} snapshot={conversationStates}
@@ -2858,14 +3061,18 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
                 : nativeAuthRequired && selected.runtime_provider === 'acp.deepseek-harness' ? 'Harness 未通过认证，请在官方客户端检查登录后再试。'
                 : nativeAuthRequired && selected.runtime_provider === 'acp.opencode' ? 'OpenCode 未通过认证，请在原客户端检查模型来源后再试。'
                 : nativeOutcomeUnknown ? '连接中断，结果未知。核对文件和工具结果后再续聊。'
-                : '可发送新消息继续。'}</p>
+                : turnFailure?.kind === 'image_input_unsupported' ? '已送达，执行失败。当前服务或模型不支持图片输入。'
+                : turnFailure?.kind === 'route_not_found' ? '已送达，执行失败。服务找不到所选模型或接口（HTTP 404）。请检查 AI 服务配置或更换模型后重试。'
+                : turnFailure?.kind === 'model_unavailable' ? `已送达，执行失败。当前服务不支持${turnFailure.model ? `模型 ${turnFailure.model}` : '所选模型'}（HTTP ${turnFailure.http_status}）。请选择可用模型再发送。`
+                : turnFailure?.kind === 'http_error' ? `已送达，执行服务返回 HTTP ${turnFailure.http_status}。`
+                : '已送达，执行失败。可编辑原消息或发送新消息。'}</p>
               {retryCandidate ? <div className="workspace-conversation-retry">
               {retryChoice === retryCandidate.key ? <>
                 <p>当前已有草稿，可以把原消息追加到末尾。</p>
                 <button type="button" className="btn" disabled={Boolean(busy)} onClick={() => void editFailedMessage(true)}>追加到草稿</button>
                 <button type="button" className="btn" disabled={Boolean(busy)} onClick={() => setRetryChoice('')}>取消</button>
               </> : <>
-                {canRetryTextTurn ? <button type="button" className="btn" disabled={Boolean(busy)} onClick={() => void retryTextTurn()}>重试消息</button> : null}
+                {canRetryTextTurn ? <button type="button" className="btn" disabled={Boolean(busy)} onClick={() => void retryTextTurn()}>用当前模型重试</button> : null}
                 <button type="button" className="btn" disabled={Boolean(busy)} onClick={() => void editFailedMessage()}>编辑为新消息</button>
               </>}
               </div> : null}
@@ -2879,6 +3086,24 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
           <p className="workspace-conversation-retired">此对话已删除。恢复后可继续。</p>
         </> : <form className="workspace-conversation-compose" onSubmit={event => { event.preventDefault(); void send(); }}>
           {connectionStatus ? <div className={`conversation-composer-status${pendingDelivery || waitingForInput || disconnected ? ' needs-attention' : ''}`} role="status">{connectionStatus}</div> : null}
+          {pendingExecutor ? <div className="conversation-composer-status" role="status">
+            下一轮使用 {providerName(pendingExecutor)}
+            {executorReceipt ? <button type="button" className="btn btn-quiet" disabled={Boolean(busy)} onClick={async () => {
+              setBusy('核对执行器连接');
+              try { await managedSessions.request(executorReceipt, true); }
+              catch (reason) { setIssue(managedError(reason)); }
+              finally { setRefresh(value => value + 1); setBusy(''); }
+            }}>核对执行器连接</button> : null}
+            <button type="button" className="btn btn-quiet" disabled={Boolean(busy)} onClick={() => void changeExecutor('cancel')}>取消切换</button>
+          </div> : null}
+          {executorSwitch && executorSwitch.session === selectedId ? <div className="workspace-conversation-retry" role="group" aria-label="执行器交接">
+            <p>下一轮交给 {providerName(executorSwitch.provider)}</p>
+            <p title={executorSwitch.workspace}>{executorSwitch.workspace}</p>
+            <label>交接记录 <textarea value={executorSwitch.handoff} maxLength={6000} rows={4}
+              onChange={event => setExecutorSwitch({ ...executorSwitch, handoff: event.target.value })} /></label>
+            <button type="button" className="btn" disabled={Boolean(busy)} onClick={() => void changeExecutor('select')}>确认下一轮切换</button>
+            <button type="button" className="btn" disabled={Boolean(busy)} onClick={() => setExecutorSwitch(undefined)}>取消</button>
+          </div> : null}
           {contextReadback && contextReadback.session === selectedId ? <div className="conversation-composer-status" role="status">
             <span>{contextReadback.text}</span>
             <button type="button" className="btn btn-icon" title="关闭上下文用量" aria-label="关闭上下文用量"
@@ -2892,10 +3117,10 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
             <button type="button" className="btn" autoFocus onClick={() => applyMessageDraft(messageDraft, true)}>追加到草稿</button>
             <button type="button" className="btn" onClick={() => { setMessageDraft(null); draftInput.current?.focus(); }}>取消</button>
           </div> : null}
-          {!historyView && (queuedItems.length > 0 || queueState?.paused_reason) ? <section className="workspace-conversation-inbox" aria-label="待处理消息">
-            <header><span>待处理 · {queuedItems.length}</span>{queueState?.paused_reason ? <>
-              <span role="status">{queueState.paused_reason === 'interrupted' ? '已暂停' : queueState.paused_reason === 'failed' ? '上一轮失败，已暂停' : queueState.paused_reason === 'context_stale' ? '对象已更新' : queueState.paused_reason === 'permission_revoked' ? '插件授权已撤销' : queueState.paused_reason === 'outcome_unknown' ? '执行结果待核对' : '投递待核对'}</span>
-              {!['delivery_unknown','outcome_unknown'].includes(queueState.paused_reason) ? <button type="button" className="btn" disabled={Boolean(busy) || inProgress} onClick={() => void resumeQueuedItems()}>继续队列</button> : <button type="button" className="btn" disabled={Boolean(busy)} onClick={async () => {
+          {!historyView && (queuedItems.length > 0 || showQueuePause) ? <section className="workspace-conversation-inbox" aria-label="待处理消息">
+            <header><span>待处理 · {queuedItems.length}</span>{showQueuePause && queueState?.paused_reason ? <>
+              <span role="status">{queueState.paused_reason === 'interrupted' ? '已暂停' : queueState.paused_reason === 'failed' ? canResumeQueue ? '发送失败后，待派发消息已暂停' : '可编辑或重试失败消息' : queueState.paused_reason === 'context_stale' ? '对象已更新' : queueState.paused_reason === 'permission_revoked' ? '插件授权已撤销' : queueState.paused_reason === 'outcome_unknown' ? '执行结果待核对' : '投递待核对'}</span>
+              {!queueNeedsReconciliation ? canResumeQueue ? <button type="button" className="btn" disabled={Boolean(busy) || inProgress} onClick={() => void resumeQueuedItems()}>继续队列</button> : null : <button type="button" className="btn" disabled={Boolean(busy)} onClick={async () => {
                 const request = queueState.items.find(item => item.item_id === queueState.active_item_id)?.request_id;
                 if (!request) return;
                 setBusy('核对投递');
@@ -2918,9 +3143,23 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
                 <span className="workspace-conversation-inbox-content" title={text}>{item.native_command === 'compact' ? '压缩上下文' : text}</span>
                 <small>{item.steer_request_id ? '追加待核对' : item.state === 'accepted' ? '等待 Codex 确认'
                   : item.state === 'queued' ? '排队中' : item.state === 'dispatching' ? '正在提交'
-                  : item.state === 'failed' ? item.command_error ? managedError(item.command_error).message : item.file_references?.length || item.skill_references?.length ? '未送达 · 请核对引用' : item.had_attachments ? '未送达 · 需重新添加附件' : '未送达'
+                  : item.state === 'failed' ? item.turn_id ? item.execution_error
+                    ? <>已送达 · <span>{managedError(item.execution_error).message}</span></> : '已送达 · 执行失败'
+                    : item.command_error || item.delivery_error ? <>未送达 · <span>{managedError(item.command_error || item.delivery_error).message}</span></>
+                    : item.file_references?.length || item.skill_references?.length ? '未送达 · 请核对引用' : item.had_attachments ? '未送达 · 需重新添加附件' : '未送达'
                     : item.turn_id ? '结果未知' : '投递未知'}</small>
                 <div className="workspace-conversation-inbox-actions">
+                {item.state === 'queued' && !item.native_command && !item.steer_request_id && serviceCatalog?.supported
+                  && serviceCatalog.selection_available && !serviceCatalog.pending_executor
+                  && (item.service_route?.model_id !== serviceCatalog.selected?.model_id
+                    || item.service_route?.service_id !== serviceCatalog.selected?.service_id
+                    || item.service_route?.revision !== serviceCatalog.selected?.revision) ? <button type="button" className="btn"
+                    disabled={Boolean(busy)} onClick={async () => {
+                      try {
+                        await managedSessions.applyServiceToQueuedItem(item.session_id, item.item_id, item.revision);
+                        setRefresh(current => current + 1);
+                      } catch (error) { setIssue(managedError(error)); }
+                    }}>应用到这条待发消息</button> : null}
                 {promote ? <button type="button" className="btn btn-icon"
                   aria-label={'追加待处理消息 ' + (index + 1) + ' 到当前轮次'} title="使用当前轮次的模型追加"
                   disabled={Boolean(busy) || editingInboxItem === editKey} onClick={() => void promoteQueuedItem(item, queueSteerTurn)}>
@@ -2941,12 +3180,25 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
                     catch (reason) { setIssue(managedError(reason)); }
                     finally { setBusy(''); }
                   }}>核对压缩</button> : null}
-                {item.state === 'failed' && (item.editable || item.had_attachments || item.native_command === 'acp') ? <button type="button" className="btn btn-icon"
+                {item.state === 'failed' && !item.turn_id && item.editable && !item.native_command && !item.had_attachments
+                  && !item.file_references?.length && !item.skill_references?.length && !canResumeQueue ? <button type="button" className="btn"
+                    disabled={Boolean(busy || draft || pendingDelivery || inProgress || waitingForInput || queueNeedsReconciliation || selectedGrant || selectedImage || hasDraftReferences)}
+                    onClick={() => void retryUndeliveredItem(item)}>用当前模型重试</button> : null}
+                {item.state === 'failed' && item.image_recoverable ? <button type="button" className="btn"
+                  disabled={Boolean(busy || imageBusy || pendingDelivery || selectedImage || selectedGrant || queueNeedsReconciliation)}
+                  onClick={() => applyMessageDraft({ session: item.session_id, content: item.content, mode: 'edit', imageItem: item })}>换识图模型</button> : null}
+                {item.state === 'failed' && !item.image_recoverable && (item.editable || item.had_attachments || item.native_command === 'acp') ? <button type="button" className="btn"
                   title={item.had_attachments ? '带回草稿，附件需重新添加' : '带回草稿'} aria-label="带回草稿" disabled={Boolean(busy)}
-                  onClick={() => applyMessageDraft({session:item.session_id, content:item.content, mode:'edit', hadAttachments:item.had_attachments, hadReferences:Boolean(item.file_references?.length || item.skill_references?.length)})}><Pencil size={15} aria-hidden="true" /></button> : null}
+                  onClick={() => applyMessageDraft({session:item.session_id, content:item.content, mode:'edit', hadAttachments:item.had_attachments, hadReferences:Boolean(item.file_references?.length || item.skill_references?.length)})}>带回草稿</button> : null}
+                {item.state === 'failed' ? <button type="button" className="btn" aria-label="移除失败消息" disabled={Boolean(busy)}
+                  onClick={() => void cancelQueuedItem(item)}>移除</button> : null}
                 {editable ? <button type="button" className="btn btn-icon" aria-label={`编辑待处理消息 ${index + 1}`} title="编辑消息" disabled={Boolean(busy)} onClick={() => setEditingInboxItem(editKey)}><Pencil size={15} aria-hidden="true" /></button> : null}
                 {item.state === 'queued' ? <button type="button" className="btn btn-icon" aria-label="取消待处理消息" title="取消待处理消息" disabled={Boolean(busy)} onClick={() => void cancelQueuedItem(item)}><X size={15} aria-hidden="true" /></button> : null}
                 </div>
+                {item.service_route ? <div className="conversation-inbox-file-references">
+                  <span>{serviceCatalog?.groups.find(group => group.id === item.service_route?.service_id)?.name
+                    ?? item.service_route.service_id} · {item.service_route.model_id}</span>
+                </div> : null}
                 {item.file_references?.length ? <div className="conversation-inbox-file-references" aria-label="引用的工作区文件">
                   <FileCode2 size={13} aria-hidden="true" /><span title={item.file_references.join('\n')}>{item.file_references.join('、')}</span>
                 </div> : null}
@@ -3018,15 +3270,29 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
             {selected.runtime_provider === 'personal.codex' && selected.workspace_ref
               ? <ConversationModelMenu key={selected.session_id} workspace={selected.workspace_ref} provider="personal.codex"
                 selectedModelId={modelSelections[selected.session_id]} onSelect={id => rememberModel(selected.session_id, id)}
+                services={serviceCatalog} onSelectService={chooseConversationService} onOpenServices={openServiceSettings}
                 disabled={Boolean(pendingDelivery) || Boolean(busy)} />
               : selected.runtime_provider === 'acp.deepseek-harness' || selected.runtime_provider === 'acp.opencode'
               ? <ConversationModelMenu key={selected.session_id} session={selected}
                 settings={composerModelSettings?.session_id === selectedId ? composerModelSettings : null}
                 pendingModelId={modelSelections[selected.session_id]}
                 onSettings={setComposerModelSettings} onSelect={applyComposerModel}
+                services={serviceCatalog} onOpenServices={openServiceSettings} onSelectService={chooseConversationService}
+                onSwitchToCodex={executorOptions?.available ? () => void changeExecutor('preview', 'personal.codex') : undefined}
                 disabled={Boolean(busy) || Boolean(pendingDelivery)} locked={inProgress || waitingForInput} /> : null}
-            <span className="conversation-composer-executor" role="img" aria-label={providerName(selected.runtime_provider)}
+            {!sidePane && executorOptions?.available && !pendingExecutor
+              ? <ConversationToolbarMenu label="切换对话执行器" value={providerName(selected.runtime_provider)}
+                  kind="executor" icon={<ExecutorLogo provider={selected.runtime_provider} />} disabled={Boolean(busy || pendingDelivery)}>
+                {close => {
+                  const target = selected.runtime_provider === 'personal.codex' ? 'acp.opencode' : 'personal.codex';
+                  return <button type="button" onClick={() => { close(); void changeExecutor('preview', target); }}>
+                    <ExecutorLogo provider={target} /><span>{providerName(target)}</span>
+                  </button>;
+                }}
+              </ConversationToolbarMenu>
+              : <span className="conversation-composer-executor" role="img" aria-label={providerName(selected.runtime_provider)}
               title={providerName(selected.runtime_provider)}><ExecutorLogo provider={selected.runtime_provider} /></span>
+            }
             </div>
             {!retired && view.activeTurn && historyReady && capabilities?.supports_message_queue === true ? <button type="button" className="btn btn-icon conversation-queue-action" aria-label="加入队列" title="加入队列，当前轮次完成后发送" disabled={Boolean(busy) || Boolean(pendingDelivery) || (!draft.trim() && !hasSendableContext) || waitingForInput || imageBusy || Boolean(selectedGrant)} onClick={() => void send()}><ArrowUp size={16} aria-hidden="true" /></button> : null}
             {!retired && view.activeTurn && historyReady && canSteer && !stoppingCodexTurn ? <button type="button" className="btn conversation-composer-steer" disabled={Boolean(busy) || Boolean(pendingDelivery) || (!draft.trim() && !hasSendableContext) || waitingForInput || imageBusy || Boolean(selectedGrant) || Boolean(selectedImage) || hasDraftReferences} aria-label="追加到当前轮次" title={hasDraftReferences ? '含引用的消息可加入队列' : '追加到当前轮次'} onClick={() => void steer()}><CornerDownRight size={16} aria-hidden="true" /></button> : null}

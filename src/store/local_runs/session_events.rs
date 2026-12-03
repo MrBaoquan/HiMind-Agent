@@ -408,6 +408,9 @@ impl LocalRunLedger {
         transaction.commit()?;
         if let Some(record) = &record {
             crate::session_service::changes::notify(&record.session_id);
+            if let Ok(Some(root)) = self.session_segment_root(&record.session_id) {
+                crate::session_service::changes::notify(&root);
+            }
         }
         Ok(record)
     }
@@ -427,6 +430,18 @@ impl LocalRunLedger {
         let Some(session_id) = session_id else {
             return Ok(None);
         };
+        let record = Self::append_session_event_for(transaction, &session_id, event)?;
+        if let Some(root) = super::session_segments::segment_root(transaction, &session_id)? {
+            Self::append_session_event_for(transaction, &root, event)?;
+        }
+        Ok(Some(record))
+    }
+
+    pub(super) fn append_session_event_for(
+        transaction: &rusqlite::Transaction<'_>,
+        session_id: &str,
+        event: &SessionRuntimeEvent,
+    ) -> Result<SessionEventRecord, Box<dyn Error>> {
         let existing: Option<(u64, String, String)> = transaction
             .query_row(
                 "SELECT sequence, observed_at, payload_json FROM managed_session_events
@@ -436,16 +451,79 @@ impl LocalRunLedger {
             )
             .optional()?;
         if let Some((sequence, observed_at, payload)) = existing {
-            let stored: SessionRuntimeEvent = serde_json::from_str(&payload)?;
+            let mut stored: SessionRuntimeEvent = serde_json::from_str(&payload)?;
             if !stored.matches_replay(event) {
-                return Err(std::io::Error::other("SESSION_EVENT_ID_CONFLICT").into());
+                let diagnostic = |value: &SessionRuntimeEvent| {
+                    (value.runtime_provider == crate::runtime::PROVIDER_CODEX
+                        && value.event_type == "turn.failed")
+                        .then(|| value.payload.get("failure"))
+                        .flatten()
+                        .filter(|failure| {
+                            crate::session_service::runtime::codex_events::valid_failure(failure)
+                        })
+                        .cloned()
+                };
+                let without_diagnostic = |value: &SessionRuntimeEvent| {
+                    let mut base = value.clone();
+                    base.payload.as_object_mut().unwrap().remove("failure");
+                    base
+                };
+                let same_failure_source =
+                    |left: &SessionRuntimeEvent, right: &SessionRuntimeEvent| {
+                        let mut left = without_diagnostic(left);
+                        let mut right = without_diagnostic(right);
+                        // Retain the original receipt metadata. Codex can omit the
+                        // paired fields on a history read after restart.
+                        let no_origin = |event: &SessionRuntimeEvent| {
+                            event.payload.get("request_id").is_none()
+                                && event.payload.get("origin").is_none()
+                        };
+                        let drop_origin = |event: &mut SessionRuntimeEvent| {
+                            if event.payload["origin"] == "native_prompt_response"
+                                && event.payload["request_id"]
+                                    .as_str()
+                                    .and_then(
+                                        crate::session_service::runtime::events::native_item_id,
+                                    )
+                                    .is_some()
+                            {
+                                let payload = event.payload.as_object_mut().unwrap();
+                                payload.remove("request_id");
+                                payload.remove("origin");
+                            }
+                        };
+                        if no_origin(&left) {
+                            drop_origin(&mut right);
+                        } else if no_origin(&right) {
+                            drop_origin(&mut left);
+                        }
+                        left == right
+                    };
+                match (diagnostic(&stored), diagnostic(event)) {
+                    (None, Some(failure))
+                        if stored.payload.get("failure").is_none()
+                            && same_failure_source(&stored, event) =>
+                    {
+                        stored.payload["failure"] = failure;
+                        transaction.execute(
+                            "UPDATE managed_session_events SET payload_json=?3 WHERE session_id=?1 AND sequence=?2",
+                            params![session_id, sequence, serde_json::to_string(&stored)?],
+                        )?;
+                    }
+                    (Some(_), None)
+                        if event.payload.get("failure").is_none()
+                            && same_failure_source(&stored, event) => {}
+                    (Some(left), Some(right))
+                        if left == right && same_failure_source(&stored, event) => {}
+                    _ => return Err(std::io::Error::other("SESSION_EVENT_ID_CONFLICT").into()),
+                }
             }
-            return Ok(Some(SessionEventRecord {
-                session_id,
+            return Ok(SessionEventRecord {
+                session_id: session_id.into(),
                 sequence,
                 observed_at,
                 event: stored,
-            }));
+            });
         }
         let sequence: u64 = transaction.query_row(
             "SELECT COALESCE(MAX(sequence), 0) + 1 FROM managed_session_events WHERE session_id = ?1",
@@ -462,12 +540,12 @@ impl LocalRunLedger {
             "UPDATE managed_sessions SET updated_at=?2 WHERE session_id=?1",
             params![session_id, observed_at],
         )?;
-        Ok(Some(SessionEventRecord {
-            session_id,
+        Ok(SessionEventRecord {
+            session_id: session_id.into(),
             sequence,
             observed_at,
             event: event.clone(),
-        }))
+        })
     }
 
     pub(crate) fn list_session_events(
@@ -593,6 +671,50 @@ mod tests {
             runs, 0,
             "session observations must not create fabricated runs"
         );
+    }
+
+    #[test]
+    fn codex_failure_replay_enriches_legacy_event_and_keeps_original_receipt() {
+        let (ledger, _, mut event) = fixture();
+        let reference = SessionRuntimeReference::new_managed(
+            crate::runtime::PROVIDER_CODEX,
+            "failure-native",
+            None,
+            None,
+        )
+        .unwrap();
+        ledger.register_session_binding(&reference).unwrap();
+        event.runtime_provider = reference.runtime_provider.clone();
+        event.provider_session_id = reference.provider_session_id.clone();
+        ledger.append_session_event(&event).unwrap();
+        event.provider_event_id = "failed-event".into();
+        event.event_type = "turn.failed".into();
+        event.payload = json!({
+            "content":"","label":"","outcome":"failed",
+            "request_id":"original-request","origin":"native_prompt_response"
+        });
+        let first = ledger.append_session_event(&event).unwrap().unwrap();
+        let mut history = event.clone();
+        history.payload = json!({
+            "content":"","label":"","outcome":"failed",
+            "failure":{"kind":"model_unavailable","http_status":404,"model":"gpt-6-luna"}
+        });
+        let enriched = ledger.append_session_event(&history).unwrap().unwrap();
+        assert_eq!(enriched.sequence, first.sequence);
+        assert_eq!(enriched.observed_at, first.observed_at);
+        assert_eq!(enriched.event.payload["request_id"], "original-request");
+        assert_eq!(
+            ledger.append_session_event(&event).unwrap(),
+            Some(enriched.clone())
+        );
+        let reopened = LocalRunLedger::new(ledger.path().to_path_buf());
+        assert_eq!(
+            reopened.session_turn_state(&reference.session_id).unwrap()["failure"],
+            history.payload["failure"],
+        );
+        history.payload["request_id"] = json!("different-request");
+        history.payload["origin"] = json!("native_prompt_response");
+        assert!(ledger.append_session_event(&history).is_err());
     }
 
     #[test]

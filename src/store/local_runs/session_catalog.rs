@@ -1,6 +1,23 @@
 //! A bounded presentation of the existing bindings and safe observations.
 use super::*;
+use crate::session_service::runtime::control::SessionRuntimeReference;
 use serde_json::json;
+
+#[derive(Deserialize, Serialize)]
+pub(super) struct CatalogSummary {
+    pub(super) title: Option<String>,
+    pub(super) created_at: String,
+    pub(super) updated_at: String,
+    pub(super) pinned: bool,
+    pub(super) archived: bool,
+    pub(super) deleted: bool,
+    pub(super) custom_title: Option<String>,
+    pub(super) completed: bool,
+}
+
+#[cfg(test)]
+#[path = "session_catalog_scale.rs"]
+mod scale;
 
 pub(super) fn session_is_deleted_in(
     connection: &Connection,
@@ -28,6 +45,29 @@ impl LocalRunLedger {
         archived: Option<bool>,
         deleted: bool,
     ) -> Result<Value, Box<dyn Error>> {
+        self.session_catalog_filtered(
+            limit,
+            offset,
+            project_ids,
+            workspace,
+            query,
+            archived,
+            deleted,
+            None,
+        )
+    }
+
+    pub(crate) fn session_catalog_filtered(
+        &self,
+        limit: usize,
+        offset: usize,
+        project_ids: Option<&[String]>,
+        workspace: Option<&str>,
+        query: Option<&str>,
+        archived: Option<bool>,
+        deleted: bool,
+        completed: Option<bool>,
+    ) -> Result<Value, Box<dyn Error>> {
         if !(1..=200).contains(&limit) || offset > 1_000_000 {
             return Err("SESSION_LIMIT_INVALID".into());
         }
@@ -41,8 +81,9 @@ impl LocalRunLedger {
             query,
             archived,
             deleted,
+            completed,
             |reference, summary| {
-                summaries.insert(reference.session_id.clone(), summary);
+                summaries.insert(reference.session_id.clone(), serde_json::to_value(summary)?);
                 sessions.push(reference);
                 Ok(())
             },
@@ -63,10 +104,75 @@ impl LocalRunLedger {
         query: Option<&str>,
         archived: Option<bool>,
         deleted: bool,
-        mut visit: impl FnMut(
-            crate::session_service::runtime::control::SessionRuntimeReference,
-            Value,
-        ) -> Result<(), Box<dyn Error>>,
+        completed: Option<bool>,
+        mut visit: impl FnMut(SessionRuntimeReference, CatalogSummary) -> Result<(), Box<dyn Error>>,
+    ) -> Result<usize, Box<dyn Error>> {
+        self.visit_catalog_rows(
+            limit, offset, project_ids, workspace, query, archived, deleted, completed, false,
+            |row| {
+                let reference = SessionRuntimeReference {
+                    session_id: row.get(0)?,
+                    runtime_provider: row.get(1)?,
+                    provider_session_id: row.get(2)?,
+                    history_session_id: row.get(3)?,
+                    workspace_ref: row.get::<_, String>(4).map(|s| (!s.is_empty()).then_some(s))?,
+                    project_id: row.get::<_, String>(5).map(|s| (!s.is_empty()).then_some(s))?,
+                };
+                reference.validate().map_err(std::io::Error::other)?;
+                visit(reference, CatalogSummary {
+                    title: row.get(8)?,
+                    created_at: row.get(6)?,
+                    updated_at: row.get(7)?,
+                    pinned: row.get(9)?,
+                    archived: row.get(10)?,
+                    deleted,
+                    custom_title: row.get(11)?,
+                    completed: row.get(12)?,
+                })
+            },
+        )
+    }
+
+    pub(super) fn visit_snapshot_records(
+        &self,
+        project_ids: Option<&[String]>,
+        mut visit: impl FnMut(&str) -> Result<(), Box<dyn Error>>,
+    ) -> Result<usize, Box<dyn Error>> {
+        use rusqlite::types::ValueRef;
+        self.visit_catalog_rows(
+            usize::MAX, 0, project_ids, None, None, Some(false), false, None, true,
+            |row| {
+                let history = match row.get_ref(3)? {
+                    ValueRef::Null => None,
+                    value => Some(value.as_str()?),
+                };
+                let workspace = row.get_ref(4)?.as_str()?;
+                let project = row.get_ref(5)?.as_str()?;
+                SessionRuntimeReference::validate_fields(
+                    row.get_ref(0)?.as_str()?,
+                    row.get_ref(1)?.as_str()?,
+                    row.get_ref(2)?.as_str()?,
+                    history,
+                    (!workspace.is_empty()).then_some(workspace),
+                    (!project.is_empty()).then_some(project),
+                ).map_err(std::io::Error::other)?;
+                visit(row.get_ref(6)?.as_str()?)
+            },
+        )
+    }
+
+    fn visit_catalog_rows(
+        &self,
+        limit: usize,
+        offset: usize,
+        project_ids: Option<&[String]>,
+        workspace: Option<&str>,
+        query: Option<&str>,
+        archived: Option<bool>,
+        deleted: bool,
+        completed: Option<bool>,
+        snapshot_record: bool,
+        mut visit: impl FnMut(&rusqlite::Row<'_>) -> Result<(), Box<dyn Error>>,
     ) -> Result<usize, Box<dyn Error>> {
         let query = query.unwrap_or("").trim().to_lowercase();
         if query.chars().count() > 200 {
@@ -78,6 +184,10 @@ impl LocalRunLedger {
         if unbounded {
             // Snapshot construction streams the ordered SQL output to disk.
             connection.pragma_update(None, "temp_store", "FILE")?;
+            if project_ids.is_none() {
+                // Only the global frozen scan can sort the entire catalog.
+                connection.pragma_update(None, "threads", 2)?;
+            }
         }
         let transaction = connection.transaction()?;
         let connection = &transaction;
@@ -127,12 +237,27 @@ impl LocalRunLedger {
         } else {
             " AND NOT EXISTS (SELECT 1 FROM managed_session_deletions d WHERE d.session_id=s.session_id)"
         });
+        filter.push_str(" AND NOT EXISTS (SELECT 1 FROM managed_session_segments g WHERE g.internal_id=s.session_id)");
+        if let Some(completed) = completed {
+            filter.push_str(" AND EXISTS (SELECT 1 FROM managed_session_completion c WHERE c.session_id=s.session_id) = ?");
+            values.push(i64::from(completed).into());
+        }
         const ORGANIZATION: &str =
             "LEFT JOIN managed_session_organization o ON o.session_id=s.session_id";
+        // The catalog order depends on pinned in a second table. For a global
+        // scan the timestamp index causes scattered table and title lookups
+        // while SQLite still needs a sorter. Keep index choice for scoped
+        // queries and for locating the rows of individual pages.
+        let full_scan_source = if project_ids.is_none() && workspace.is_none() {
+            "managed_sessions s NOT INDEXED"
+        } else {
+            "managed_sessions s"
+        };
         const FIRST_MESSAGE_TITLE: &str =
             "(SELECT substr(json_extract(e.payload_json,'$.payload.content'),1,80)
               FROM managed_session_events e WHERE e.session_id=s.session_id
-              AND json_extract(e.payload_json,'$.event_type')='message.user'
+              AND CASE WHEN json_valid(e.payload_json)
+                   THEN json_extract(e.payload_json,'$.event_type')='message.user' ELSE 0 END
               ORDER BY e.sequence ASC LIMIT 1)";
         if !query.is_empty() {
             connection.create_scalar_function(
@@ -141,9 +266,9 @@ impl LocalRunLedger {
                 rusqlite::functions::FunctionFlags::SQLITE_UTF8
                     | rusqlite::functions::FunctionFlags::SQLITE_DETERMINISTIC,
                 |context| {
-                    let title = context.get::<String>(0)?;
-                    let query = context.get::<String>(1)?;
-                    Ok(title.to_lowercase().contains(&query))
+                    let title = context.get_raw(0).as_str()?;
+                    let query = context.get_raw(1).as_str()?;
+                    Ok(title.to_lowercase().contains(query))
                 },
             )?;
             filter.push_str(&format!(
@@ -151,77 +276,133 @@ impl LocalRunLedger {
             ));
             values.push(query.clone().into());
         }
-        let count_organization = if archived.is_some() || !query.is_empty() {
-            ORGANIZATION
-        } else {
-            ""
-        };
-        let mut total = 0;
-        let select = if unbounded {
+
+        let quick_count = project_ids.is_none()
+            && workspace.is_none()
+            && query.is_empty()
+            && archived != Some(true)
+            && !deleted
+            && completed.is_none();
+        let mut total: usize = 0;
+        let select = if snapshot_record {
+            // The process-local frozen file stores the same positional JSON
+            // record as the typed search path. Keep the six binding columns
+            // separate so the stream validates them before writing any row.
+            format!(
+                "SELECT s.session_id,s.runtime_provider,s.provider_session_id,s.history_session_id,
+                    s.workspace_ref,s.project_id,
+                    json_array(s.session_id,s.runtime_provider,s.provider_session_id,s.history_session_id,
+                        NULLIF(s.workspace_ref,''),NULLIF(s.project_id,''),
+                        COALESCE(o.title,{FIRST_MESSAGE_TITLE}),s.created_at,s.updated_at,
+                        iif(o.pinned,json('true'),json('false')),json('false'),json('false'),o.title,
+                        iif(EXISTS(SELECT 1 FROM managed_session_completion c
+                                   WHERE c.session_id=s.session_id),json('true'),json('false')))
+                 FROM {full_scan_source} {ORGANIZATION} WHERE {filter}
+                 ORDER BY COALESCE(o.pinned,0) DESC,CAST(s.updated_at AS INTEGER) DESC,s.session_id ASC"
+            )
+        } else if unbounded {
             format!(
                 "SELECT s.session_id,s.runtime_provider,s.provider_session_id,s.history_session_id,
                     s.workspace_ref,s.project_id,s.created_at,s.updated_at,COALESCE(o.title,{FIRST_MESSAGE_TITLE}),
-                    COALESCE(o.pinned,0) AS pinned,COALESCE(o.archived,0),o.title
-                 FROM managed_sessions s {ORGANIZATION} WHERE {filter}
+                    COALESCE(o.pinned,0) AS pinned,COALESCE(o.archived,0),o.title,
+                    EXISTS(SELECT 1 FROM managed_session_completion c WHERE c.session_id=s.session_id)
+                 FROM {full_scan_source} {ORGANIZATION} WHERE {filter}
                  ORDER BY pinned DESC,CAST(s.updated_at AS INTEGER) DESC,s.session_id ASC"
             )
         } else {
-            total = connection.query_row(
-                &format!(
-                    "SELECT COUNT(*) FROM managed_sessions s {count_organization} WHERE {filter}"
-                ),
-                rusqlite::params_from_iter(&values),
-                |row| row.get(0),
+            let count_sql = if quick_count {
+                // Exclusions are usually sparse. Subtract their union in the
+                // same snapshot as the page so archived/deleted overlaps count once.
+                format!(
+                    "WITH excluded AS MATERIALIZED (
+                         SELECT session_id FROM managed_personal_chat_profiles
+                         UNION SELECT session_id FROM managed_session_deletions
+                         UNION SELECT internal_id FROM managed_session_segments
+                         {}
+                     )
+                     SELECT (SELECT COUNT(*) FROM managed_sessions) -
+                            (SELECT COUNT(*) FROM excluded
+                             JOIN managed_sessions s USING(session_id)),
+                         (SELECT COUNT(*) FROM managed_session_organization o
+                          JOIN managed_sessions s USING(session_id)
+                          WHERE o.pinned=1 AND o.session_id NOT IN
+                              (SELECT session_id FROM excluded WHERE session_id IS NOT NULL))",
+                    if archived == Some(false) {
+                        "UNION SELECT session_id FROM managed_session_organization WHERE archived=1"
+                    } else {
+                        ""
+                    }
+                )
+            } else {
+                format!(
+                    "SELECT COUNT(*),COALESCE(SUM(o.pinned),0)
+                     FROM {full_scan_source} {ORGANIZATION} WHERE {filter}"
+                )
+            };
+            let empty = [];
+            let count_values = if quick_count { &empty[..] } else { &values };
+            let (count, pinned): (usize, usize) = connection.query_row(
+                &count_sql,
+                rusqlite::params_from_iter(count_values),
+                |row| Ok((row.get(0)?, row.get(1)?)),
             )?;
-            values.push(i64::try_from(limit)?.into());
-            values.push(i64::try_from(offset)?.into());
-            // Keep title lookup outside selection unless search needs it.
+            total = count;
+            let end = offset.saturating_add(limit).min(total);
+            let mut page_sql = Vec::new();
+            let mut page_values = Vec::new();
+
+            // Pinned and unpinned are contiguous groups. Use the timestamp
+            // index for each intersecting group; the final sort sees at most
+            // one page and title extraction only happens for those rows.
+            for (group, first, last) in [(1, 0, pinned), (0, pinned, total)] {
+                let start = offset.max(first);
+                let stop = end.min(last);
+                if start >= stop {
+                    continue;
+                }
+                let forward = start - first;
+                let backward = last - stop;
+                let (order, skip) = if forward <= backward {
+                    (
+                        "CAST(s.updated_at AS INTEGER) DESC,s.session_id ASC",
+                        forward,
+                    )
+                } else {
+                    (
+                        "CAST(s.updated_at AS INTEGER) ASC,s.session_id DESC",
+                        backward,
+                    )
+                };
+                page_sql.push(format!(
+                    "SELECT * FROM (
+                        SELECT s.session_id,CAST(s.updated_at AS INTEGER) AS stamp,{group} AS pinned
+                        FROM managed_sessions s {ORGANIZATION} WHERE {filter} AND COALESCE(o.pinned,0)={group}
+                        ORDER BY {order} LIMIT ? OFFSET ?
+                    )"
+                ));
+                page_values.extend(values.iter().cloned());
+                page_values.push(i64::try_from(stop - start)?.into());
+                page_values.push(i64::try_from(skip)?.into());
+            }
+            if page_sql.is_empty() {
+                return Ok(total);
+            }
+            values = page_values;
+            let page = page_sql.join(" UNION ALL ");
             format!(
-            "WITH page AS MATERIALIZED (
-                SELECT s.session_id,s.runtime_provider,s.provider_session_id,s.history_session_id,
-                    s.workspace_ref,s.project_id,s.created_at,s.updated_at,o.title AS custom_title,
-                    COALESCE(o.pinned,0) AS pinned,COALESCE(o.archived,0) AS archived
-                FROM managed_sessions s {ORGANIZATION}
-                WHERE {filter}
-                ORDER BY pinned DESC,CAST(s.updated_at AS INTEGER) DESC,s.session_id ASC LIMIT ? OFFSET ?
-             )
-             SELECT s.session_id,s.runtime_provider,s.provider_session_id,s.history_session_id,
-                s.workspace_ref,s.project_id,s.created_at,s.updated_at,
-                COALESCE(s.custom_title,{FIRST_MESSAGE_TITLE}),s.pinned,s.archived,s.custom_title
-             FROM page s ORDER BY s.pinned DESC,CAST(s.updated_at AS INTEGER) DESC,s.session_id ASC"
+                "WITH page AS MATERIALIZED ({page})
+                 SELECT s.session_id,s.runtime_provider,s.provider_session_id,s.history_session_id,
+                    s.workspace_ref,s.project_id,s.created_at,s.updated_at,
+                    COALESCE(o.title,{FIRST_MESSAGE_TITLE}),page.pinned,COALESCE(o.archived,0),o.title,
+                    EXISTS(SELECT 1 FROM managed_session_completion c WHERE c.session_id=s.session_id)
+                 FROM page JOIN managed_sessions s ON s.session_id=page.session_id {ORGANIZATION}
+                 ORDER BY page.pinned DESC,page.stamp DESC,s.session_id ASC"
             )
         };
         let mut statement = connection.prepare(&select)?;
-        let rows = statement.query_map(rusqlite::params_from_iter(&values), |row| {
-            let reference = crate::session_service::runtime::control::SessionRuntimeReference {
-                session_id: row.get(0)?,
-                runtime_provider: row.get(1)?,
-                provider_session_id: row.get(2)?,
-                history_session_id: row.get(3)?,
-                workspace_ref: row
-                    .get::<_, String>(4)
-                    .map(|s| (!s.is_empty()).then_some(s))?,
-                project_id: row
-                    .get::<_, String>(5)
-                    .map(|s| (!s.is_empty()).then_some(s))?,
-            };
-            Ok((
-                reference,
-                row.get::<_, String>(6)?,
-                row.get::<_, String>(7)?,
-                row.get::<_, Option<String>>(8)?,
-                row.get::<_, bool>(9)?,
-                row.get::<_, bool>(10)?,
-                row.get::<_, Option<String>>(11)?,
-            ))
-        })?;
-        for row in rows {
-            let (reference, created, updated, title, pinned, archived, custom_title) = row?;
-            reference.validate().map_err(std::io::Error::other)?;
-            visit(
-                reference,
-                json!({"title":title,"created_at":created,"updated_at":updated,"pinned":pinned,"archived":archived,"deleted":deleted,"custom_title":custom_title}),
-            )?;
+        let mut rows = statement.query(rusqlite::params_from_iter(&values))?;
+        while let Some(row) = rows.next()? {
+            visit(row)?;
             if unbounded {
                 total += 1;
             }
@@ -267,31 +448,8 @@ impl LocalRunLedger {
         let archived = if is_deleted { Some(false) } else { archived };
         match deleted {
             Some(true) => {
-                if !was_deleted {
-                    let head = session_window::head(&transaction, session_id)?;
-                    let turn = session_window::turn_state(&transaction, session_id, head)?;
-                    let unresolved_send = transaction.query_row(
-                        "SELECT EXISTS(
-                            SELECT 1 FROM managed_session_requests WHERE operation='send'
-                            AND state IN ('prepared','queued','dispatching','indeterminate')
-                            AND json_extract(payload_json,'$.session_id')=?1
-                        ) OR EXISTS(
-                            SELECT 1 FROM managed_session_inbox_control WHERE session_id=?1
-                            AND active_item_id IS NOT NULL AND active_turn_id IS NULL
-                            AND (active_owner IS NOT NULL OR paused_reason='delivery_unknown')
-                        ) OR EXISTS(
-                            SELECT 1 FROM managed_session_history_revert WHERE session_id=?1
-                        )",
-                        params![session_id],
-                        |row| row.get::<_, bool>(0),
-                    )?;
-                    if unresolved_send
-                        || turn["active_turn"]
-                            .as_str()
-                            .is_some_and(|id| !id.is_empty())
-                    {
-                        return Err("SESSION_DELETE_BUSY".into());
-                    }
+                if !was_deleted && !organization_idle(&transaction, session_id)? {
+                    return Err("SESSION_DELETE_BUSY".into());
                 }
                 transaction.execute(
                     "INSERT OR IGNORE INTO managed_session_deletions(session_id) VALUES(?1)",
@@ -328,11 +486,240 @@ impl LocalRunLedger {
         transaction.commit()?;
         Ok(json!({"session_id":session_id,"organization":organization}))
     }
+
+    pub(crate) fn mark_session_complete(
+        &self,
+        id: &str,
+        completed: bool,
+    ) -> Result<(), Box<dyn Error>> {
+        let mut connection = self.connection()?;
+        let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if completed {
+            if !organization_idle(&tx, id)? {
+                return Err("SESSION_ORGANIZATION_BUSY".into());
+            }
+            tx.execute(
+                "INSERT OR IGNORE INTO managed_session_completion(session_id,completed_at) VALUES(?1,?2)",
+                params![id, unix_now_string()],
+            )?;
+        } else {
+            tx.execute(
+                "DELETE FROM managed_session_completion WHERE session_id=?1",
+                [id],
+            )?;
+        }
+        tx.commit()?;
+        crate::session_service::changes::notify(id);
+        Ok(())
+    }
+
+    pub(crate) fn organize_completed_session(
+        &self,
+        id: &str,
+        apply: bool,
+    ) -> Result<bool, Box<dyn Error>> {
+        let mut connection = self.connection()?;
+        let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let eligible: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM managed_session_completion c WHERE c.session_id=?1)
+                    AND NOT EXISTS(SELECT 1 FROM managed_session_organization o WHERE o.session_id=?1 AND (o.pinned=1 OR o.archived=1))",
+            [id],
+            |row| row.get(0),
+        )?;
+        if !eligible || !organization_idle(&tx, id)? {
+            return Ok(false);
+        }
+        if apply {
+            tx.execute(
+                "INSERT INTO managed_session_organization(session_id,archived,updated_at) VALUES(?1,1,?2)
+                 ON CONFLICT(session_id) DO UPDATE SET archived=1,updated_at=excluded.updated_at",
+                params![id, unix_now_string()],
+            )?;
+        }
+        tx.commit()?;
+        if apply {
+            crate::session_service::changes::notify(id);
+        }
+        Ok(true)
+    }
+}
+
+impl LocalRunLedger {
+    pub(crate) fn session_workspace_idle(&self, id: &str) -> Result<bool, Box<dyn Error>> {
+        let mut connection = self.connection()?;
+        let tx = connection.transaction()?;
+        let idle = organization_idle(&tx, id)?;
+        tx.commit()?;
+        Ok(idle)
+    }
+}
+
+fn organization_idle(tx: &rusqlite::Transaction<'_>, id: &str) -> Result<bool, Box<dyn Error>> {
+    if crate::session_service::runtime::codex_images::has_active_draft(id)? {
+        return Ok(false);
+    }
+    let state = session_window::turn_state(tx, id, session_window::head(tx, id)?)?;
+    if state["active_turn"] != "" || state["outcome_detail"] == "unknown" {
+        return Ok(false);
+    }
+    {
+        let mut segments = tx.prepare("SELECT internal_id FROM managed_session_segments WHERE root_id=?1")?;
+        for segment in segments.query_map([id], |row| row.get::<_, String>(0))? {
+            let segment = segment?;
+            let state = session_window::turn_state(tx, &segment, session_window::head(tx, &segment)?)?;
+            if state["active_turn"] != "" || state["outcome_detail"] == "unknown" {
+                return Ok(false);
+            }
+        }
+    }
+    let blocked: bool = tx.query_row(
+        "WITH scope(id) AS (
+            SELECT ?1 UNION ALL SELECT internal_id FROM managed_session_segments WHERE root_id=?1
+         ) SELECT
+            EXISTS(SELECT 1 FROM managed_session_requests WHERE state IN ('prepared','queued','dispatching','indeterminate')
+                   AND json_extract(payload_json,'$.session_id') IN (SELECT id FROM scope))
+         OR EXISTS(SELECT 1 FROM managed_session_inbox WHERE session_id IN (SELECT id FROM scope)
+                   AND state IN ('queued','dispatching','accepted','running','delivery_unknown'))
+         OR EXISTS(SELECT 1 FROM managed_session_inbox_control WHERE session_id IN (SELECT id FROM scope)
+                   AND (paused_reason IN ('delivery_unknown','outcome_unknown')
+                     OR (active_item_id IS NOT NULL AND active_turn_id IS NULL AND active_owner IS NOT NULL)))
+         OR EXISTS(SELECT 1 FROM managed_session_history_revert WHERE session_id IN (SELECT id FROM scope))
+         OR EXISTS(SELECT 1 FROM managed_session_switches WHERE root_id=?1)
+         OR EXISTS(SELECT 1 FROM managed_session_deletions WHERE session_id=?1)",
+        [id],
+        |row| row.get(0),
+    )?;
+    Ok(!blocked)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn deletion_waits_for_the_current_execution_segment_queue() {
+        let directory = std::env::temp_dir().join(format!(
+            "himind-delete-segment-{:016x}",
+            rand::random::<u64>()
+        ));
+        let ledger = LocalRunLedger::new(directory.join("ledger.sqlite"));
+        let root = SessionRuntimeReference::new_managed(
+            crate::runtime::PROVIDER_CODEX,
+            "delete-root",
+            Some("C:/fixture".into()),
+            None,
+        )
+        .unwrap();
+        let segment = SessionRuntimeReference::new_managed(
+            crate::runtime::acp::managed::OPENCODE_PROVIDER,
+            "delete-segment",
+            root.workspace_ref.clone(),
+            None,
+        )
+        .unwrap();
+        ledger.register_session_binding(&root).unwrap();
+        ledger.register_session_binding(&segment).unwrap();
+        ledger
+            .activate_session_segment(
+                &root.session_id,
+                &segment.session_id,
+                &crate::store::local_runs::session_segments::SwitchIntent {
+                    provider: segment.runtime_provider.clone(),
+                    access: "read_only".into(),
+                    from: root.runtime_provider.clone(),
+                    handoff: String::new(),
+                    create_request: "delete-segment-bind".into(),
+                    first_request: None,
+                },
+            )
+            .unwrap();
+        let delete = || ledger.update_session_organization(
+            &root.session_id, None, None, None, Some(true)
+        );
+        ledger
+            .enqueue_managed_session_message(
+                &segment.session_id,
+                "delete-segment-queued",
+                &"a".repeat(64),
+                "queued on the current executor",
+                None,
+                &json!({}),
+            )
+            .unwrap();
+        assert_eq!(delete().unwrap_err().to_string(), "SESSION_DELETE_BUSY");
+        assert!(!ledger.session_is_deleted(&root.session_id).unwrap());
+        assert!(!ledger.session_is_deleted(&segment.session_id).unwrap());
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn completion_and_archiving_are_separate_and_new_messages_reopen_the_task() {
+        let directory = std::env::temp_dir().join(format!(
+            "himind-organization-{:016x}",
+            rand::random::<u64>()
+        ));
+        let ledger = LocalRunLedger::new(directory.join("ledger.sqlite"));
+        let reference =
+            crate::session_service::runtime::control::SessionRuntimeReference::new_managed(
+                crate::runtime::PROVIDER_CODEX,
+                "organization-case",
+                Some("C:/fixture".into()),
+                None,
+            )
+            .unwrap();
+        ledger.register_session_binding(&reference).unwrap();
+        let id = reference.session_id.as_str();
+        ledger.mark_session_complete(id, true).unwrap();
+        assert_eq!(
+            ledger
+                .session_catalog_filtered(20, 0, None, None, None, Some(false), false, Some(true))
+                .unwrap()["total"],
+            1
+        );
+        ledger
+            .update_session_organization(id, None, Some(true), None, None)
+            .unwrap();
+        assert!(!ledger.organize_completed_session(id, true).unwrap());
+        ledger
+            .update_session_organization(id, None, Some(false), None, None)
+            .unwrap();
+        assert!(ledger.organize_completed_session(id, false).unwrap());
+        use crate::session_service::runtime::codex_images;
+        use base64::Engine;
+        let png = base64::engine::general_purpose::STANDARD
+            .encode(include_bytes!("../../../docs/ui-reviews/conversation-v03/sample-build.png"));
+        let image = codex_images::paste(id, &png).unwrap();
+        assert!(!ledger.session_workspace_idle(id).unwrap());
+        assert!(!ledger.organize_completed_session(id, false).unwrap());
+        assert!(!ledger.organize_completed_session(id, true).unwrap());
+        codex_images::revoke(id, image["id"].as_str().unwrap()).unwrap();
+        assert!(ledger.session_workspace_idle(id).unwrap());
+        assert!(ledger.organize_completed_session(id, false).unwrap());
+        assert_eq!(
+            ledger
+                .session_catalog(20, 0, None, None, None, Some(true), false)
+                .unwrap()["total"],
+            0
+        );
+        ledger
+            .enqueue_managed_session_message(
+                id,
+                "organization-request",
+                &"a".repeat(64),
+                "new work",
+                None,
+                &json!({}),
+            )
+            .unwrap();
+        assert!(ledger.mark_session_complete(id, true).is_err());
+        assert!(!ledger.organize_completed_session(id, true).unwrap());
+        assert_eq!(
+            ledger
+                .session_catalog_filtered(20, 0, None, None, None, Some(false), false, Some(true))
+                .unwrap()["total"],
+            0
+        );
+    }
     use crate::session_service::runtime::{
         control::SessionRuntimeReference, events::SessionRuntimeEvent,
     };
@@ -452,6 +839,22 @@ mod tests {
         }
         let first = &sessions[0].session_id;
         let events = ledger.list_session_events(first, 0, 100).unwrap();
+        {
+            let connection = ledger.connection().unwrap();
+            // Exercise schema initialization on existing events from the
+            // sequence-only index, as seen when an old ledger is reopened.
+            connection
+                .execute_batch(
+                    "DROP INDEX idx_managed_events_first_title;
+                     CREATE INDEX idx_managed_events_user_title
+                     ON managed_session_events(session_id, sequence)
+                     WHERE CASE WHEN json_valid(payload_json)
+                         THEN json_extract(payload_json,'$.event_type')='message.user' ELSE 0 END;",
+                )
+                .unwrap();
+            initialize_schema(&connection).unwrap();
+            initialize_schema(&connection).unwrap();
+        }
         ledger
             .update_session_organization(first, Some("  ÉTÉ 中文标题  "), Some(true), None, None)
             .unwrap();

@@ -8,6 +8,9 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
 
+#[path = "git_workspace_pull.rs"]
+pub(super) mod pull;
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Request {
@@ -15,6 +18,8 @@ struct Request {
     workspace_root: String,
     source_head: Option<String>,
     target_head: Option<String>,
+    through_commit: Option<String>,
+    title: Option<String>,
     method: Option<Method>,
 }
 
@@ -29,6 +34,12 @@ enum Method {
 struct Integration {
     source: String,
     source_head: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    through_commit: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pull_request: Option<pull::PullRequest>,
+    #[serde(default)]
+    submodules: bool,
     target: String,
     target_head: String,
     target_branch: String,
@@ -38,7 +49,21 @@ struct Integration {
     state: String,
 }
 
-fn run(path: &str, args: &[&str], limit: usize) -> Result<workspace_browser::GitOutput, String> {
+impl Integration {
+    fn included_head(&self) -> &str {
+        self.through_commit.as_deref().unwrap_or(&self.source_head)
+    }
+
+    fn finished(&self) -> bool {
+        matches!(self.state.as_str(), "integrated" | "remote_closed")
+    }
+}
+
+pub(super) fn run(
+    path: &str,
+    args: &[&str],
+    limit: usize,
+) -> Result<workspace_browser::GitOutput, String> {
     let mut command = workspace_browser::git(Path::new(path), &[])?;
     command.args([
         "-c",
@@ -56,7 +81,7 @@ fn run(path: &str, args: &[&str], limit: usize) -> Result<workspace_browser::Git
     Ok(workspace_browser::git_output(command, limit)?)
 }
 
-fn text(path: &str, args: &[&str]) -> Result<String, String> {
+pub(super) fn text(path: &str, args: &[&str]) -> Result<String, String> {
     let output = run(path, args, 128 * 1024)?;
     if !output.status.success() || output.truncated {
         return Err(format!(
@@ -67,7 +92,7 @@ fn text(path: &str, args: &[&str]) -> Result<String, String> {
     String::from_utf8(output.bytes).map_err(|_| "PROJECT_GIT_OUTPUT_INVALID".into())
 }
 
-fn oid(path: &str, args: &[&str]) -> Result<String, String> {
+pub(super) fn oid(path: &str, args: &[&str]) -> Result<String, String> {
     let value = text(path, args)?;
     let hash = value.trim();
     if !matches!(hash.len(), 40 | 64) || !hash.bytes().all(|byte| byte.is_ascii_hexdigit()) {
@@ -76,7 +101,7 @@ fn oid(path: &str, args: &[&str]) -> Result<String, String> {
     Ok(hash.into())
 }
 
-fn ensure_repository(source: &str, target: &str) -> Result<String, String> {
+pub(super) fn ensure_repository(source: &str, target: &str) -> Result<String, String> {
     for path in [source, target] {
         let normalized = normalize_path(path)?;
         if !git_path(path, "--show-toplevel")?.is_some_and(|top| paths_equal(&top, &normalized)) {
@@ -90,7 +115,7 @@ fn ensure_repository(source: &str, target: &str) -> Result<String, String> {
     Ok(common)
 }
 
-fn ensure_target(target: &str, branch: &str) -> Result<String, String> {
+pub(super) fn ensure_target(target: &str, branch: &str) -> Result<String, String> {
     let current = text(target, &["symbolic-ref", "--short", "HEAD"])?;
     if current.trim_end() != branch {
         return Err("PROJECT_GIT_TARGET_CHANGED".into());
@@ -98,18 +123,7 @@ fn ensure_target(target: &str, branch: &str) -> Result<String, String> {
     oid(target, &["rev-parse", "HEAD"])
 }
 
-fn require_plain_workspace(path: &str) -> Result<(), String> {
-    let output = run(path, &["ls-files", "--stage", "-z"], 8 * 1024 * 1024)?;
-    if output.truncated || !output.status.success() {
-        return Err("PROJECT_GIT_INDEX_UNAVAILABLE".into());
-    }
-    if output
-        .bytes
-        .split(|byte| *byte == 0)
-        .any(|row| row.starts_with(b"160000 "))
-    {
-        return Err("PROJECT_GIT_SUBMODULE_FLOW_REQUIRED".into());
-    }
+pub(super) fn require_local_processing(path: &str) -> Result<(), String> {
     // The host does not execute repository-defined merge drivers.
     let drivers = run(
         path,
@@ -156,11 +170,105 @@ fn identity(row: &GitWorkspace) -> Result<(&str, &str), String> {
     ))
 }
 
-fn review(row: &GitWorkspace, previous: Option<Integration>) -> Result<Value, String> {
+fn target_repository(row: &GitWorkspace, target: &str) -> Result<String, String> {
+    if !row.independent_clone {
+        return ensure_repository(&row.path, target);
+    }
+    if row.managed_id.is_none() {
+        return Err("PROJECT_GIT_WORKSPACE_CHANGED".into());
+    }
+    for path in [row.path.as_str(), target] {
+        if !git_path(path, "--show-toplevel")?.is_some_and(|top| paths_equal(&top, path)) {
+            return Err("PROJECT_GIT_WORKSPACE_CHANGED".into());
+        }
+    }
+    git_path(target, "--git-common-dir")?.ok_or_else(|| "PROJECT_GIT_WORKSPACE_CHANGED".into())
+}
+
+const REVIEW_COMMIT_LIMIT: usize = 100;
+
+fn source_commits(path: &str, target: &str, source: &str) -> Result<Vec<String>, String> {
+    let range = format!("{target}..{source}");
+    let output = text(
+        path,
+        &["rev-list", "--first-parent", "--max-count=101", &range],
+    )?;
+    Ok(output.lines().map(str::to_owned).collect())
+}
+
+fn reviewed_commit<'a>(
+    commits: &[String],
+    source: &'a str,
+    selected: Option<&'a str>,
+) -> Result<&'a str, String> {
+    match selected {
+        None => Ok(source),
+        Some(commit)
+            if commits
+                .iter()
+                .take(REVIEW_COMMIT_LIMIT)
+                .any(|candidate| candidate == commit) =>
+        {
+            Ok(commit)
+        }
+        _ => Err("PROJECT_GIT_COMMIT_OUTSIDE_REVIEW".into()),
+    }
+}
+
+fn receipt_in_target(target: &str, tip: &str, receipt: &Integration) -> bool {
+    receipt.prepared.as_deref().is_some_and(|prepared| {
+        run(
+            target,
+            &["merge-base", "--is-ancestor", prepared, tip],
+            8192,
+        )
+        .is_ok_and(|result| result.status.success())
+    })
+}
+
+pub(super) fn fully_integrated(project: &str, source: &str, head: &str) -> Result<bool, String> {
+    let registry = Registry::load().map_err(|error| error.to_string())?;
+    let inventory = read_project(&registry, project)?;
+    let row = inventory
+        .workspaces
+        .iter()
+        .find(|row| paths_equal(&row.path, source))
+        .ok_or("PROJECT_GIT_WORKSPACE_NOT_FOUND")?;
+    let (target, branch) = identity(row)?;
+    let common = target_repository(row, target)?;
+    let target_tip = ensure_target(target, branch)?;
+    let directory = crate::store::paths::agent_home()
+        .join("data")
+        .join("git-integration");
+    let key = format!("{:x}", Sha256::digest(format!("{common}\0{branch}")));
+    let current = load(&directory.join(format!("{key}.json")))?
+        .filter(|record| paths_equal(&record.source, source));
+    let receipt = match current {
+        Some(receipt) => Some(receipt),
+        None => {
+            let identity = format!("{:x}", Sha256::digest(source));
+            load(&directory.join(&key).join(format!("{identity}.json")))?
+        }
+    };
+    Ok(receipt.is_some_and(|record| {
+        record.state == "integrated"
+            && record.source_head == head
+            && record.through_commit.is_none()
+            && receipt_in_target(target, &target_tip, &record)
+    }))
+}
+
+fn review(
+    row: &GitWorkspace,
+    previous: Option<Integration>,
+    selected: Option<&str>,
+) -> Result<Value, String> {
     let (target, branch) = identity(row)?;
     let source = oid(&row.path, &["rev-parse", "HEAD"])?;
     let target_head = ensure_target(target, branch)?;
-    let range = format!("{target_head}...{source}");
+    let commits = source_commits(&row.path, &target_head, &source)?;
+    let included = reviewed_commit(&commits, &source, selected)?;
+    let range = format!("{target_head}...{included}");
     let output = run(
         &row.path,
         &[
@@ -179,10 +287,14 @@ fn review(row: &GitWorkspace, previous: Option<Integration>) -> Result<Value, St
     }
     Ok(json!({
         "source_head": source, "target_head": target_head, "target_path": target, "target_branch": branch,
+        "reviewed_commit": included, "source_commits": commits.iter().take(REVIEW_COMMIT_LIMIT).collect::<Vec<_>>(),
+        "pull_requests": row.branch.as_deref().is_some_and(|source| source != branch)
+            && pull::repository(target, branch).is_ok(),
         "source_dirty": workspace_browser::changes(&row.path)?.has_changes(),
         "target_dirty": workspace_browser::changes(target)?.has_changes(),
         "diff": String::from_utf8_lossy(&output.bytes), "truncated": output.truncated,
-        "integration": previous.filter(|record| paths_equal(&row.path, &record.source)),
+        "integration": previous.filter(|record| paths_equal(&row.path, &record.source)
+            && (record.state != "integrated" || receipt_in_target(target, &target_head, record))),
     }))
 }
 
@@ -197,6 +309,12 @@ fn start(
     directory: &Path,
 ) -> Result<Integration, String> {
     let (target, branch) = identity(row)?;
+    let _source = crate::workspace_lease::RuntimeLeaseGuard::acquire(
+        Path::new(&row.path),
+        "git-integration-source",
+        120,
+    )
+    .map_err(|_| "PROJECT_GIT_WORKSPACE_OCCUPIED")?;
     let target_head = ensure_target(target, branch)?;
     let source_head = oid(&row.path, &["rev-parse", "HEAD"])?;
     if request.target_head.as_deref() != Some(&target_head)
@@ -204,35 +322,74 @@ fn start(
     {
         return Err("PROJECT_GIT_REVIEW_CHANGED".into());
     }
-    require_plain_workspace(&row.path)?;
-    require_plain_workspace(target)?;
+    let submodules = row.independent_clone
+        || super::submodules::has_gitlinks(&row.path)?
+        || super::submodules::has_gitlinks(target)?;
+    require_local_processing(&row.path)?;
+    require_local_processing(target)?;
     if workspace_browser::changes(&row.path)?.has_changes() {
         return Err("PROJECT_GIT_SOURCE_DIRTY".into());
+    }
+    let method = request.method.unwrap_or(Method::Squash);
+    let commits = source_commits(&row.path, &target_head, &source_head)?;
+    let included = reviewed_commit(&commits, &source_head, request.through_commit.as_deref())?;
+    let through_commit = (included != source_head).then(|| included.to_owned());
+    if through_commit.is_some() && method != Method::Squash {
+        return Err("PROJECT_GIT_PARTIAL_REQUIRES_SQUASH".into());
+    }
+    if submodules {
+        super::submodules::validate_parent_commit(
+            &request.project_id,
+            &row.path,
+            &target_head,
+            included,
+        )?;
+    }
+    if row.independent_clone {
+        // Import the reviewed commit into the target object store before using
+        // the ordinary isolated checkout. A checkout is never shared by clones.
+        let source_ref = format!("refs/himind/integration/{included}");
+        text(
+            target,
+            &[
+                "-c",
+                "protocol.allow=never",
+                "-c",
+                "protocol.file.allow=always",
+                "fetch",
+                "--no-tags",
+                "--no-write-fetch-head",
+                "--no-recurse-submodules",
+                "--",
+                &row.path,
+                &format!("{included}:{source_ref}"),
+            ],
+        )?;
+        if oid(target, &["rev-parse", &source_ref])? != included {
+            return Err("PROJECT_GIT_WORKSPACE_CHANGED".into());
+        }
     }
     let mut integration = Integration {
         source: row.path.clone(),
         source_head,
+        through_commit,
+        pull_request: None,
+        submodules,
         target: target.into(),
         target_head,
         target_branch: branch.into(),
         prepared: None,
-        method: request.method.unwrap_or(Method::Squash),
+        method,
         checkout: checkout_path(directory),
         state: "preparing".into(),
     };
-    let _source = crate::workspace_lease::RuntimeLeaseGuard::acquire(
-        Path::new(&row.path),
-        "git-integration-source",
-        120,
-    )
-    .map_err(|_| "PROJECT_GIT_WORKSPACE_OCCUPIED")?;
     save(record, &integration)?;
     prepare_merge(&mut integration, record)?;
     if integration.state == "conflict" {
         return Ok(integration);
     }
     prepare_commit(&mut integration, record)?;
-    synchronize(&mut integration, record)?;
+    synchronize(&request.project_id, &mut integration, record)?;
     Ok(integration)
 }
 
@@ -276,7 +433,12 @@ fn prepare_merge(integration: &mut Integration, record: &Path) -> Result<(), Str
     };
     let merged = run(
         checkout,
-        &["merge", strategy, "--no-commit", &integration.source_head],
+        &[
+            "merge",
+            strategy,
+            "--no-commit",
+            integration.included_head(),
+        ],
         96 * 1024,
     )?;
     if !merged.status.success() {
@@ -298,7 +460,7 @@ fn prepare_commit(integration: &mut Integration, record: &Path) -> Result<(), St
     ensure_repository(checkout, &integration.target)?;
     let head = oid(checkout, &["rev-parse", "HEAD"])?;
     if head != integration.target_head {
-        let expected = format!("HiMind-Source: {}", integration.source_head);
+        let expected = format!("HiMind-Source: {}", integration.included_head());
         if !text(checkout, &["log", "-1", "--format=%B"])?
             .lines()
             .any(|line| line == expected)
@@ -327,7 +489,8 @@ fn prepare_commit(integration: &mut Integration, record: &Path) -> Result<(), St
     } else {
         let message = format!(
             "Integrate workspace into {}\n\nHiMind-Source: {}",
-            integration.target_branch, integration.source_head
+            integration.target_branch,
+            integration.included_head()
         );
         let mut command = workspace_browser::git(Path::new(checkout), &[])?;
         command.env_remove("GIT_CONFIG_GLOBAL").args([
@@ -354,7 +517,7 @@ fn prepare_commit(integration: &mut Integration, record: &Path) -> Result<(), St
     save(record, integration)
 }
 
-fn synchronize(integration: &mut Integration, record: &Path) -> Result<(), String> {
+fn synchronize(project: &str, integration: &mut Integration, record: &Path) -> Result<(), String> {
     let _target = crate::workspace_lease::RuntimeLeaseGuard::acquire(
         Path::new(&integration.target),
         "git-integration-target",
@@ -366,10 +529,27 @@ fn synchronize(integration: &mut Integration, record: &Path) -> Result<(), Strin
         .as_deref()
         .ok_or("PROJECT_GIT_PREPARATION_REQUIRED")?;
     let target_head = ensure_target(&integration.target, &integration.target_branch)?;
-    if target_head != prepared {
-        if target_head != integration.target_head {
-            return Err("PROJECT_GIT_TARGET_CHANGED".into());
+    if target_head != prepared && target_head != integration.target_head {
+        return Err("PROJECT_GIT_TARGET_CHANGED".into());
+    }
+    match super::submodules::validate_pointer_changes(
+        project,
+        &integration.source,
+        &integration.target,
+        &integration.target_head,
+        prepared,
+    ) {
+        Ok(changed) => integration.submodules |= changed,
+        Err(error) => {
+            if target_head != prepared {
+                integration.prepared = None;
+                integration.state = "needs_commit".into();
+                save(record, integration)?;
+            }
+            return Err(error);
         }
+    }
+    if target_head != prepared {
         let result = run(
             &integration.target,
             &["merge", "--ff-only", "--no-autostash", prepared],
@@ -381,6 +561,12 @@ fn synchronize(integration: &mut Integration, record: &Path) -> Result<(), Strin
     }
     if ensure_target(&integration.target, &integration.target_branch)? != prepared {
         return Err("PROJECT_GIT_TARGET_CHANGED".into());
+    }
+    if integration.submodules
+        && super::submodules::initialized_links_need_sync(&integration.target)?
+    {
+        integration.state = "submodules_pending_sync".into();
+        return save(record, integration);
     }
     integration.state = "integrated".into();
     save(record, integration)?;
@@ -404,29 +590,72 @@ pub(crate) fn invoke(operation: &str, input: Value) -> Result<Value, String> {
         .find(|row| !row.main && paths_equal(&row.path, &workspace))
         .ok_or("PROJECT_GIT_WORKSPACE_NOT_FOUND")?;
     let (target, branch) = identity(row)?;
-    let common = ensure_repository(&row.path, target)?;
+    let common = target_repository(row, target)?;
     let directory = crate::store::paths::agent_home()
         .join("data")
         .join("git-integration");
     let key = format!("{:x}", Sha256::digest(format!("{common}\0{branch}")));
     let record = directory.join(format!("{key}.json"));
+    let history = directory.join(&key);
+    let receipt_path = |source: &str| {
+        let identity = format!("{:x}", Sha256::digest(source));
+        history.join(format!("{identity}.json"))
+    };
     if operation == "workspace.git.review" {
-        return review(row, load(&record)?);
+        let latest = load(&record)?.filter(|receipt| paths_equal(&receipt.source, &row.path));
+        let latest = match latest {
+            Some(receipt) => Some(receipt),
+            None => load(&receipt_path(&row.path))?,
+        };
+        return review(row, latest, request.through_commit.as_deref());
     }
     let _lock = atomic_file::lock(&record).map_err(|error| error.to_string())?;
     let mut previous = load(&record)?;
     if let Some(existing) = &previous {
         let same =
             paths_equal(&existing.source, &row.path) && paths_equal(&existing.target, target);
-        if existing.state != "integrated" && !same {
+        if !existing.finished() && !same {
             return Err("PROJECT_GIT_TARGET_PENDING".into());
         }
-        if same
-            && existing.state == "integrated"
-            && request.source_head.as_deref() == Some(&existing.source_head)
-        {
-            return serde_json::to_value(existing).map_err(|error| error.to_string());
+    }
+    if operation.starts_with("workspace.git.pr.") {
+        if operation == "workspace.git.pr.create" {
+            if let Some(existing) = previous.as_ref().filter(|item| item.finished()) {
+                save(&receipt_path(&existing.source), existing)?;
+            }
+            return serde_json::to_value(pull::create(row, &request, previous.as_ref(), &record)?)
+                .map_err(|error| error.to_string());
         }
+        let integration = previous.as_mut().ok_or("PROJECT_GIT_PR_UNAVAILABLE")?;
+        if !paths_equal(&integration.source, &row.path) || !paths_equal(&integration.target, target)
+        {
+            return Err("PROJECT_GIT_TARGET_PENDING".into());
+        }
+        pull::refresh(integration, &record)?;
+        if operation == "workspace.git.pr.sync" && integration.state == "remote_pending_sync" {
+            pull::synchronize(integration, &record, &key)?;
+        }
+        return serde_json::to_value(integration).map_err(|error| error.to_string());
+    }
+    if operation == "workspace.git.reprepare" {
+        let old = previous
+            .as_ref()
+            .ok_or("PROJECT_GIT_PREPARATION_REQUIRED")?;
+        if old.finished()
+            || old.pull_request.is_some()
+            || !paths_equal(&old.source, &row.path)
+            || request.target_head.as_deref() == Some(old.target_head.as_str())
+            || request.target_head.as_deref() == old.prepared.as_deref()
+            || request.through_commit != old.through_commit
+        {
+            return Err("PROJECT_GIT_REVIEW_CHANGED".into());
+        }
+        let saved = directory
+            .join("recovery")
+            .join(format!("{key}-{:016x}.json", rand::random::<u64>()));
+        save(&saved, old)?;
+        return serde_json::to_value(start(row, &request, &record, &directory)?)
+            .map_err(|error| error.to_string());
     }
     let result = if operation == "workspace.git.resume" {
         let integration = previous
@@ -445,16 +674,32 @@ pub(crate) fn invoke(operation: &str, input: Value) -> Result<Value, String> {
         if matches!(integration.state.as_str(), "conflict" | "needs_commit") {
             prepare_commit(integration, &record)?;
         }
-        if integration.state == "pending_sync" {
-            synchronize(integration, &record)?;
+        if matches!(
+            integration.state.as_str(),
+            "pending_sync" | "submodules_pending_sync"
+        ) {
+            synchronize(&request.project_id, integration, &record)?;
         }
         serde_json::to_value(integration)
     } else {
-        if previous
-            .as_ref()
-            .is_some_and(|item| item.state != "integrated")
-        {
+        if previous.as_ref().is_some_and(|item| !item.finished()) {
             return Err("PROJECT_GIT_TARGET_PENDING".into());
+        }
+        if let Some(existing) = &previous {
+            save(&receipt_path(&existing.source), existing)?;
+        }
+        if let Some(receipt) = load(&receipt_path(&row.path))? {
+            let requested = request
+                .through_commit
+                .as_deref()
+                .or(request.source_head.as_deref());
+            let current_target = ensure_target(target, branch)?;
+            if request.source_head.as_deref() == Some(receipt.source_head.as_str())
+                && requested == Some(receipt.included_head())
+                && receipt_in_target(target, &current_target, &receipt)
+            {
+                return serde_json::to_value(receipt).map_err(|error| error.to_string());
+            }
         }
         serde_json::to_value(start(row, &request, &record, &directory)?)
     };
@@ -467,7 +712,7 @@ mod tests {
     use super::*;
     use std::fs;
 
-    fn fixture(conflict: bool) -> (Fixture, GitWorkspace, Request, PathBuf) {
+    pub(super) fn fixture(conflict: bool) -> (Fixture, GitWorkspace, Request, PathBuf) {
         let fixture = Fixture::new();
         let main = fixture.0.join("main");
         fs::create_dir(&main).unwrap();
@@ -496,6 +741,8 @@ mod tests {
             workspace_root: source.clone(),
             source_head: Some(oid(&source, &["rev-parse", "HEAD"]).unwrap()),
             target_head: Some(oid(&target, &["rev-parse", "HEAD"]).unwrap()),
+            through_commit: None,
+            title: None,
             method: None,
         };
         let row = GitWorkspace {
@@ -506,6 +753,8 @@ mod tests {
             locked: false,
             target_path: Some(target),
             target_branch: Some("trunk".into()),
+            managed_id: None,
+            independent_clone: false,
             head: request.source_head.clone(),
             prunable: false,
         };
@@ -519,7 +768,7 @@ mod tests {
         let (_fixture, row, request, operations) = fixture(false);
         let (target, _) = identity(&row).unwrap();
         fs::write(Path::new(target).join("other.txt"), "user edit\n").unwrap();
-        assert!(review(&row, None).unwrap()["diff"]
+        assert!(review(&row, None, None).unwrap()["diff"]
             .as_str()
             .unwrap()
             .contains("feature.txt"));
@@ -544,6 +793,80 @@ mod tests {
     }
 
     #[test]
+    fn squash_through_reviewed_commit_leaves_the_rest_of_the_snapshot_out() {
+        let (_fixture, row, mut request, operations) = fixture(false);
+        let selected = request.source_head.clone().unwrap();
+        let (target, _) = identity(&row).unwrap();
+        fs::write(Path::new(&row.path).join("follow-up.txt"), "follow-up\n").unwrap();
+        git(Path::new(&row.path), &["add", "follow-up.txt"]);
+        git(Path::new(&row.path), &["commit", "-m", "follow-up"]);
+        request.source_head = Some(oid(&row.path, &["rev-parse", "HEAD"]).unwrap());
+        request.through_commit = Some(selected.clone());
+        let summary = review(&row, None, Some(&selected)).unwrap();
+        assert_eq!(summary["reviewed_commit"], selected);
+        let diff = summary["diff"].as_str().unwrap();
+        assert!(diff.contains("feature.txt"));
+        assert!(!diff.contains("follow-up.txt"));
+        let receipt = operations.join("record.json");
+        let first = start(&row, &request, &receipt, &operations).unwrap();
+        assert_eq!(first.state, "integrated");
+        assert_eq!(first.through_commit.as_deref(), Some(selected.as_str()));
+        assert!(!Path::new(target).join("follow-up.txt").exists());
+        assert_eq!(
+            fs::read_to_string(Path::new(target).join("feature.txt")).unwrap(),
+            "source\n"
+        );
+        request.target_head = first.prepared;
+        request.through_commit = None;
+        let next = start(&row, &request, &receipt, &operations).unwrap();
+        assert_eq!(next.state, "integrated");
+        assert!(next.through_commit.is_none());
+        assert!(Path::new(target).join("follow-up.txt").exists());
+    }
+
+    #[test]
+    fn conflict_resolution_cannot_publish_an_unverified_submodule_pointer() {
+        let (_fixture, row, request, operations) = fixture(true);
+        let (target, _) = identity(&row).unwrap();
+        let original = request.target_head.as_deref().unwrap();
+        let receipt = operations.join("record.json");
+        let mut record = start(&row, &request, &receipt, &operations).unwrap();
+        assert_eq!(record.state, "conflict");
+        fs::write(record.checkout.join("feature.txt"), "resolved\n").unwrap();
+        fs::write(
+            record.checkout.join(".gitmodules"),
+            "[submodule \"dependency\"]\n\tpath = dependency\n\turl = https://github.com/fixture/dependency.git\n",
+        )
+        .unwrap();
+        git(&record.checkout, &["add", "feature.txt", ".gitmodules"]);
+        let unverified = format!("160000,{original},dependency");
+        git(
+            &record.checkout,
+            &["update-index", "--add", "--cacheinfo", &unverified],
+        );
+        fs::create_dir(record.checkout.join("dependency")).unwrap();
+        prepare_commit(&mut record, &receipt).unwrap();
+        assert_eq!(
+            synchronize("fixture", &mut record, &receipt).unwrap_err(),
+            "PROJECT_GIT_SUBMODULE_NOT_VERIFIED"
+        );
+        assert_eq!(oid(target, &["rev-parse", "HEAD"]).unwrap(), original);
+        assert!(record.prepared.is_none());
+        assert_eq!(load(&receipt).unwrap().unwrap().state, "needs_commit");
+
+        git(&record.checkout, &["update-index", "--force-remove", "dependency"]);
+        git(&record.checkout, &["rm", ".gitmodules"]);
+        git(&record.checkout, &["commit", "--amend", "--no-edit"]);
+        prepare_commit(&mut record, &receipt).unwrap();
+        synchronize("fixture", &mut record, &receipt).unwrap();
+        assert_eq!(record.state, "integrated");
+        assert_eq!(
+            fs::read_to_string(Path::new(target).join("feature.txt")).unwrap(),
+            "resolved\n"
+        );
+    }
+
+    #[test]
     fn conflict_resolution_isolated_and_overlap_in_target_defers_sync() {
         let (_fixture, row, mut request, operations) = fixture(true);
         request.method = Some(Method::Merge);
@@ -558,11 +881,11 @@ mod tests {
         git(&record.checkout, &["add", "feature.txt"]);
         prepare_commit(&mut record, &receipt).unwrap();
         fs::write(&target_file, "new user edit\n").unwrap();
-        synchronize(&mut record, &receipt).unwrap();
+        synchronize("fixture", &mut record, &receipt).unwrap();
         assert_eq!(record.state, "pending_sync");
         assert_eq!(fs::read_to_string(&target_file).unwrap(), "new user edit\n");
         fs::write(&target_file, "target\n").unwrap();
-        synchronize(&mut record, &receipt).unwrap();
+        synchronize("fixture", &mut record, &receipt).unwrap();
         assert_eq!(record.state, "integrated");
         assert_eq!(fs::read_to_string(&target_file).unwrap(), "resolved\n");
         assert_eq!(

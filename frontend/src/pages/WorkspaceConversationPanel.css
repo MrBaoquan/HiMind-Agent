@@ -917,7 +917,12 @@
   box-shadow: var(--shadow-2);
 }
 .conversation-composer-model-menu:not([open]) > .conversation-composer-model-options { display: none; }
-.conversation-composer-model-options > button {
+.conversation-service-model-group { display: grid; gap: 2px; padding-block: 4px; border-top: 1px solid var(--border); }
+.conversation-service-model-group > div { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.conversation-service-model-group > div,
+.conversation-service-model-group > p { margin: 0; padding: 4px 8px; color: var(--text-muted); font-size: 11px; }
+.conversation-composer-model-options > button,
+.conversation-service-model-group > button {
   min-width: 0;
   min-height: 32px;
   display: grid;
@@ -934,11 +939,11 @@
   font-size: 12px;
   cursor: pointer;
 }
-.conversation-composer-model-options > button:hover:not(:disabled),
-.conversation-composer-model-options > button[aria-pressed="true"] { background: var(--neutral-soft); }
-.conversation-composer-model-options > button > :first-child { display: grid; place-items: center; width: 18px; height: 18px; color: var(--primary); }
-.conversation-composer-model-options > button > span:last-child { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.conversation-composer-model-options > button:disabled { opacity: .55; cursor: default; }
+.conversation-composer-model-options > button:hover:not(:disabled), .conversation-service-model-group > button:hover:not(:disabled),
+.conversation-composer-model-options > button[aria-pressed="true"], .conversation-service-model-group > button[aria-pressed="true"] { background: var(--neutral-soft); }
+.conversation-composer-model-options > button > :first-child, .conversation-service-model-group > button > :first-child { display: grid; place-items: center; width: 18px; height: 18px; color: var(--primary); }
+.conversation-composer-model-options > button > span:last-child, .conversation-service-model-group > button > span:last-child { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.conversation-composer-model-options > button:disabled, .conversation-service-model-group > button:disabled { opacity: .55; cursor: default; }
 .conversation-composer-model-options > p { margin: 0; padding: 7px 8px; color: var(--text-muted); font-size: 11px; }
 .conversation-composer-model-options > p[role="status"] { display: flex; align-items: center; gap: 6px; }
 
@@ -1217,3 +1222,37 @@ button.conversation-toolbar-option:is(:hover, :focus-visible, [aria-pressed="tru
 .conversation-header-context > button { font: inherit; font-size: 12px; border: 0; background: transparent; }
 
 .conversation-row-menu.in-main-sidebar { position: fixed; z-index: 1300; }
+
+
+.conversation-tools { position: relative; }
+.conversation-tools > summary { position: relative; list-style: none; }
+.conversation-tools > summary::-webkit-details-marker { display: none; }
+.conversation-tools-badge {
+  position: absolute; inset-block-start: -2px; inset-inline-end: -3px;
+  min-width: 15px; border-radius: 10px; padding-inline: 3px;
+  font-size: 10px; line-height: 15px; text-align: center;
+  color: var(--surface); background: var(--primary);
+}
+.conversation-tools-panel {
+  position: fixed; inset-block-start: 88px; inset-inline-end: 10px;
+  z-index: 24; width: min(360px, calc(100vw - 20px)); max-height: min(65vh, 500px);
+  overflow: auto; padding: 10px; border: 1px solid var(--border); border-radius: 10px;
+  color: var(--text); background: var(--surface); box-shadow: var(--shadow-2);
+}
+.conversation-tools-panel header,
+.conversation-tools-tabs { display: flex; align-items: center; gap: 6px; }
+.conversation-tools-panel header strong { flex: 1; }
+.conversation-tools-scope { display: grid; gap: 3px; padding-block: 6px; }
+.conversation-tools-scope span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.conversation-tools-scope,
+.conversation-tools-panel p,
+.conversation-tools-panel small { color: var(--text-muted); font-size: 12px; }
+.conversation-tools-tabs button[aria-pressed="true"] { background: var(--neutral-soft); }
+.conversation-tools-panel article {
+  display: grid; grid-template-columns: minmax(0, 1fr) auto;
+  gap: 4px 8px; align-items: center; padding-block: 8px; border-top: 1px solid var(--border);
+}
+.conversation-tools-panel article strong, .conversation-tools-panel article small { overflow-wrap: anywhere; }
+.conversation-tools-panel article small { grid-column: 1 / -1; }
+.conversation-tools-panel article button { justify-self: start; }
+.conversation-tools-panel footer { padding-block-start: 6px; }

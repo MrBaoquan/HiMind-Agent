@@ -88,7 +88,9 @@ pub(crate) mod session_executor;
 mod session_executor_tests;
 mod session_request_results;
 mod session_result_catalog;
+pub(crate) mod session_segments;
 mod session_window;
+mod session_service_routes;
 mod session_work_catalog;
 pub(crate) mod weixin_interrupt_grants;
 pub(crate) mod weixin_provisioning;
@@ -2104,6 +2106,41 @@ fn initialize_schema(connection: &Connection) -> Result<(), Box<dyn Error>> {
          );
          CREATE INDEX IF NOT EXISTS idx_managed_sessions_project_updated
             ON managed_sessions(project_id, updated_at DESC);
+         CREATE INDEX IF NOT EXISTS idx_managed_sessions_recent
+            ON managed_sessions(CAST(updated_at AS INTEGER) DESC, session_id ASC);
+         CREATE TABLE IF NOT EXISTS managed_session_segments(
+            root_id TEXT NOT NULL REFERENCES managed_sessions(session_id) ON DELETE CASCADE,
+            number INTEGER NOT NULL,
+            internal_id TEXT NOT NULL UNIQUE REFERENCES managed_sessions(session_id) ON DELETE CASCADE,
+            activation_request TEXT NOT NULL,
+            PRIMARY KEY(root_id, number)
+         );
+         CREATE TABLE IF NOT EXISTS managed_session_switches(
+            root_id TEXT PRIMARY KEY REFERENCES managed_sessions(session_id) ON DELETE CASCADE,
+            intent_json TEXT NOT NULL
+         );
+         CREATE TABLE IF NOT EXISTS managed_session_switch_prompts(
+            request_id TEXT PRIMARY KEY,
+            root_id TEXT NOT NULL REFERENCES managed_sessions(session_id) ON DELETE CASCADE,
+            input_sha256 TEXT NOT NULL
+         );
+         CREATE TABLE IF NOT EXISTS managed_session_service_selection(
+            root_id TEXT PRIMARY KEY REFERENCES managed_sessions(session_id) ON DELETE CASCADE,
+            route_json TEXT NOT NULL
+         );
+         CREATE TABLE IF NOT EXISTS managed_session_service_route(
+            session_id TEXT PRIMARY KEY REFERENCES managed_sessions(session_id) ON DELETE CASCADE,
+            route_json TEXT NOT NULL
+         );
+         CREATE TABLE IF NOT EXISTS managed_session_service_acceptance(
+            root_id TEXT PRIMARY KEY REFERENCES managed_sessions(session_id) ON DELETE CASCADE,
+            request_id TEXT NOT NULL,
+            route_json TEXT NOT NULL
+         );
+         CREATE TABLE IF NOT EXISTS managed_session_completion(
+            session_id TEXT PRIMARY KEY REFERENCES managed_sessions(session_id) ON DELETE CASCADE,
+            completed_at TEXT NOT NULL
+         );
          CREATE TABLE IF NOT EXISTS managed_session_execution_access(
             session_id TEXT PRIMARY KEY REFERENCES managed_sessions(session_id) ON DELETE CASCADE,
             execution_access TEXT NOT NULL CHECK(execution_access IN ('workspace_tools','workspace_tools_unelevated','read_only','workspace_write','full_access','approval_required'))
@@ -2119,6 +2156,10 @@ fn initialize_schema(connection: &Connection) -> Result<(), Box<dyn Error>> {
             archived INTEGER NOT NULL DEFAULT 0 CHECK(archived IN (0,1)),
             updated_at TEXT NOT NULL
          );
+         CREATE INDEX IF NOT EXISTS idx_managed_session_pinned
+            ON managed_session_organization(session_id) WHERE pinned=1;
+         CREATE INDEX IF NOT EXISTS idx_managed_session_archived
+            ON managed_session_organization(session_id) WHERE archived=1;
          CREATE TABLE IF NOT EXISTS managed_session_deletions(
             session_id TEXT PRIMARY KEY REFERENCES managed_sessions(session_id) ON DELETE CASCADE
          );
@@ -2153,6 +2194,15 @@ fn initialize_schema(connection: &Connection) -> Result<(), Box<dyn Error>> {
             PRIMARY KEY(session_id, sequence),
             UNIQUE(session_id, provider_event_id)
          );
+         CREATE INDEX IF NOT EXISTS idx_managed_events_first_title
+            ON managed_session_events(session_id, sequence, substr(json_extract(payload_json,'$.payload.content'),1,80))
+            WHERE CASE WHEN json_valid(payload_json)
+                   THEN json_extract(payload_json,'$.event_type')='message.user' ELSE 0 END;
+         DROP INDEX IF EXISTS idx_managed_events_user_title;
+         CREATE INDEX IF NOT EXISTS idx_managed_events_turn_started
+            ON managed_session_events(session_id, sequence)
+            WHERE CASE WHEN json_valid(payload_json)
+                   THEN json_extract(payload_json,'$.event_type')='turn.started' ELSE 0 END;
          CREATE TABLE IF NOT EXISTS managed_session_checkpoints(
             session_id TEXT PRIMARY KEY REFERENCES managed_sessions(session_id) ON DELETE CASCADE,
             provider_sequence INTEGER NOT NULL,

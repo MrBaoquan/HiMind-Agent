@@ -372,10 +372,10 @@ impl CodexProcess {
                             Some(
                                 "item/tool/requestUserInput"
                                     | "item/commandExecution/requestApproval"
+                                    | "mcpServer/elicitation/request"
                             )
                         ) {
-                            let approval =
-                                message["method"] == "item/commandExecution/requestApproval";
+                            let approval = message["method"] != "item/tool/requestUserInput";
                             let secret = message["params"]["questions"].as_array().is_some_and(
                                 |questions| questions.iter().any(|item| item["isSecret"] == true),
                             );

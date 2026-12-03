@@ -57,14 +57,14 @@ async function measure(page, name) {
 try {
   const replay = await failedFixture('text-failure');
   const beforeRetry = Object.keys((await backend(replay.page)).receipts);
-  await replay.page.getByRole('button', { name: '重试消息', exact: true }).click();
+  await replay.page.getByRole('button', { name: '用当前模型重试', exact: true }).click();
   await replay.page.waitForFunction(() => document.querySelectorAll('article.user').length === 2);
   assert.deepEqual(await messages(replay.page), [original, original]);
   const afterRetry = Object.keys((await backend(replay.page)).receipts);
   assert.equal(afterRetry.filter(id => !beforeRetry.includes(id)).length, 1);
   cases.push('confirmed-text-retry-uses-one-fresh-request');
   const { page, input } = await failedFixture('result-actions=1');
-  assert.equal(await page.getByRole('button', { name: '重试消息', exact: true }).count(), 0, 'a failed turn with a tool result requires manual review before resending');
+  assert.equal(await page.getByRole('button', { name: '用当前模型重试', exact: true }).count(), 0, 'a failed turn with a tool result requires manual review before resending');
   assert.equal(await input.inputValue(), '');
   const originalBackend = await backend(page);
   await page.reload();

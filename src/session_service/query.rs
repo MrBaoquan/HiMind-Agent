@@ -103,6 +103,7 @@ pub(crate) fn capability_schema(operation: &str) -> Value {
                 "include_children":{"type":"boolean"},
                 "query":{"type":"string","maxLength":200},
                 "archived":{"type":"boolean"},
+                "completed":{"type":"boolean"},
                 "deleted":{"type":"boolean","default":false,"description":"When true, list only deleted conversations"},
                 "workspace_root":{"type":"string","minLength":1,"maxLength":4096}
             },"additionalProperties":false});

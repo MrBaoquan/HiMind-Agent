@@ -119,10 +119,19 @@ fn question_metadata(value: &Value, turn: &str) -> Result<Vec<Value>, ()> {
 }
 
 fn observe(row: &mut Value) {
+    // Resolve runtime observations using the current segment. The desktop
+    // response uses the stable application conversation id.
+    let runtime_session_id = row
+        .as_object_mut()
+        .and_then(|row| row.remove("runtime_session_id"));
     let provider = row["session"]["runtime_provider"]
         .as_str()
         .unwrap_or_default();
-    let id = row["session"]["session_id"].as_str().unwrap_or_default();
+    let id = runtime_session_id
+        .as_ref()
+        .and_then(Value::as_str)
+        .or_else(|| row["session"]["session_id"].as_str())
+        .unwrap_or_default();
     let workspace = row["session"]["workspace_ref"].as_str().unwrap_or_default();
     let turn = row["turn_state"]["active_turn"]
         .as_str()
@@ -206,6 +215,19 @@ pub(crate) async fn get_work_actions_snapshot(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn work_snapshot_keeps_the_execution_segment_internal() {
+        let mut row = json!({
+            "session":{"session_id":"managed:application"},
+            "runtime_session_id":"managed:executor",
+            "turn_state":{"active_turn":""}
+        });
+        observe(&mut row);
+        assert_eq!(row["session"]["session_id"], "managed:application");
+        assert_eq!(row["input_state"], "not_active");
+        assert!(row.get("runtime_session_id").is_none());
+    }
+
     #[test]
     fn metadata_search_request_accepts_query_but_not_body_or_private_access() {
         assert!(serde_json::from_value::<ConversationPageRequest>(

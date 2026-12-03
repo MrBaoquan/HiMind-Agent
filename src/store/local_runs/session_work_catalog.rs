@@ -22,41 +22,68 @@ impl LocalRunLedger {
         let mut connection = self.connection()?;
         let transaction = connection.transaction()?;
         let requested = serde_json::to_string(requested)?;
-        // Match the authoritative turn reader: an old turn's late terminal event
-        // must not hide a newer active turn. Active and paused work precedes the
-        // explicitly requested idle rows, so an old pending question is discoverable.
-        let active = "EXISTS(SELECT 1 FROM managed_session_events e
-            WHERE e.session_id=s.session_id AND json_extract(e.payload_json,'$.event_type')='turn.started'
-            AND e.sequence=(SELECT MAX(n.sequence) FROM managed_session_events n WHERE n.session_id=s.session_id
-                AND json_extract(n.payload_json,'$.event_type')='turn.started')
-            AND NOT EXISTS(SELECT 1 FROM managed_session_events t WHERE t.session_id=s.session_id AND t.sequence>e.sequence
-                AND json_extract(t.payload_json,'$.event_type') IN ('turn.completed','turn.failed','turn.canceled')
-                AND (json_extract(e.payload_json,'$.turn_id') IS NULL OR json_extract(t.payload_json,'$.turn_id')=json_extract(e.payload_json,'$.turn_id'))))
-            OR EXISTS(SELECT 1 FROM managed_session_inbox i WHERE i.session_id=s.session_id
-                AND i.state IN ('queued','dispatching','accepted','running','delivery_unknown'))
-            OR EXISTS(SELECT 1 FROM managed_session_inbox_control c WHERE c.session_id=s.session_id
-                AND (c.paused_reason IS NOT NULL OR c.active_item_id IS NOT NULL))";
-        let filter = format!("NOT EXISTS(SELECT 1 FROM managed_session_deletions d WHERE d.session_id=s.session_id)
-            AND NOT EXISTS(SELECT 1 FROM managed_personal_chat_profiles p WHERE p.session_id=s.session_id)
-            AND (s.session_id IN (SELECT value FROM json_each(?1)) OR ({active}))");
-        let total: usize = transaction.query_row(
-            &format!("SELECT COUNT(*) FROM managed_sessions s WHERE {filter}"),
-            params![requested],
-            |row| row.get(0),
-        )?;
+        // Match the authoritative turn reader: only the last visible start
+        // and a terminal from that same turn determine active status.
+        let mut total = 0;
         let entries = {
-            let mut statement = transaction.prepare(&format!(
-                "SELECT s.session_id,s.runtime_provider,s.provider_session_id,s.history_session_id,s.workspace_ref,s.project_id,
+            let mut statement = transaction.prepare(
+                "WITH requested AS (SELECT value AS session_id FROM json_each(?1)),
+                 started AS (
+                    SELECT e.session_id,MAX(e.sequence) AS sequence
+                    FROM managed_session_events e
+                    WHERE CASE WHEN json_valid(e.payload_json)
+                            THEN json_extract(e.payload_json,'$.event_type')='turn.started' ELSE 0 END
+                      AND NOT EXISTS(SELECT 1 FROM managed_session_reverted_turns r
+                          WHERE r.session_id=e.session_id AND r.turn_id=json_extract(e.payload_json,'$.turn_id'))
+                    GROUP BY e.session_id
+                 ), activity AS MATERIALIZED (
+                    SELECT e.session_id FROM started
+                    JOIN managed_session_events e USING(session_id,sequence)
+                    WHERE json_extract(e.payload_json,'$.turn_id') <> ''
+                      AND NOT EXISTS(SELECT 1 FROM managed_session_events t
+                          WHERE t.session_id=e.session_id AND t.sequence>e.sequence
+                            AND json_extract(t.payload_json,'$.turn_id')=json_extract(e.payload_json,'$.turn_id')
+                            AND json_extract(t.payload_json,'$.event_type') IN ('turn.completed','turn.failed','turn.canceled'))
+                    UNION SELECT session_id FROM managed_session_inbox
+                    WHERE state IN ('queued','dispatching','accepted','running','delivery_unknown')
+                    UNION SELECT session_id FROM managed_session_inbox_control
+                    WHERE paused_reason IS NOT NULL OR active_item_id IS NOT NULL
+                 ), candidates AS (
+                    SELECT COALESCE(g.root_id,a.session_id) AS session_id FROM activity a
+                    LEFT JOIN managed_session_segments g ON g.internal_id=a.session_id
+                    UNION SELECT session_id FROM requested
+                 ), visible AS MATERIALIZED (
+                    SELECT s.session_id,COALESCE((
+                        SELECT g.internal_id FROM managed_session_segments g
+                        WHERE g.root_id=s.session_id ORDER BY g.number DESC LIMIT 1
+                    ), s.session_id) AS runtime_id
+                    FROM candidates JOIN managed_sessions s USING(session_id)
+                    WHERE NOT EXISTS(SELECT 1 FROM managed_session_deletions d WHERE d.session_id=s.session_id)
+                      AND NOT EXISTS(SELECT 1 FROM managed_personal_chat_profiles p WHERE p.session_id=s.session_id)
+                      AND NOT EXISTS(SELECT 1 FROM managed_session_segments g WHERE g.internal_id=s.session_id)
+                ), matching AS (
+                    SELECT visible.*,activity.session_id IS NOT NULL AS active,COUNT(*) OVER () AS total
+                    FROM visible LEFT JOIN activity ON activity.session_id=visible.runtime_id
+                    WHERE (activity.session_id IS NOT NULL OR visible.session_id IN (SELECT session_id FROM requested))
+                      AND NOT EXISTS(SELECT 1 FROM managed_personal_chat_profiles p WHERE p.session_id=visible.runtime_id)
+                      AND NOT EXISTS(SELECT 1 FROM managed_session_deletions d WHERE d.session_id=visible.runtime_id)
+                )
+                 SELECT s.session_id,r.runtime_provider,r.provider_session_id,r.history_session_id,s.workspace_ref,s.project_id,
                     COALESCE(o.title,(SELECT substr(json_extract(e.payload_json,'$.payload.content'),1,80)
-                        FROM managed_session_events e WHERE e.session_id=s.session_id AND json_extract(e.payload_json,'$.event_type')='message.user'
+                        FROM managed_session_events e WHERE e.session_id=s.session_id
+                        AND CASE WHEN json_valid(e.payload_json)
+                            THEN json_extract(e.payload_json,'$.event_type')='message.user' ELSE 0 END
                         ORDER BY e.sequence LIMIT 1),'新对话'),s.updated_at,
                     c.paused_reason,c.active_item_id,COALESCE(c.updated_at,0),
-                    (SELECT COUNT(*) FROM managed_session_inbox i WHERE i.session_id=s.session_id AND i.state IN ('queued','dispatching','delivery_unknown')),
-                    COALESCE((SELECT MAX(i.revision) FROM managed_session_inbox i WHERE i.session_id=s.session_id),0)
-                 FROM managed_sessions s LEFT JOIN managed_session_organization o ON o.session_id=s.session_id
-                 LEFT JOIN managed_session_inbox_control c ON c.session_id=s.session_id
-                 WHERE {filter} ORDER BY CASE WHEN ({active}) THEN 0 ELSE 1 END,CAST(s.updated_at AS INTEGER) DESC,s.session_id LIMIT ?2"
-            ))?;
+                    (SELECT COUNT(*) FROM managed_session_inbox i WHERE i.session_id=r.session_id AND i.state IN ('queued','dispatching','delivery_unknown')),
+                    COALESCE((SELECT MAX(i.revision) FROM managed_session_inbox i WHERE i.session_id=r.session_id),0),
+                    r.session_id,matching.total
+                 FROM matching JOIN managed_sessions s ON s.session_id=matching.session_id
+                 JOIN managed_sessions r ON r.session_id=matching.runtime_id
+                 LEFT JOIN managed_session_organization o ON o.session_id=s.session_id
+                 LEFT JOIN managed_session_inbox_control c ON c.session_id=r.session_id
+                 ORDER BY matching.active DESC,CAST(s.updated_at AS INTEGER) DESC,s.session_id LIMIT ?2"
+            )?;
             let rows = statement.query_map(params![requested, limit as i64], |row| {
                 let reference = SessionRuntimeReference {
                     session_id: row.get(0)?,
@@ -79,6 +106,8 @@ impl LocalRunLedger {
                     row.get::<_, i64>(10)?,
                     row.get::<_, u64>(11)?,
                     row.get::<_, u64>(12)?,
+                    row.get::<_, String>(13)?,
+                    row.get::<_, usize>(14)?,
                 ))
             })?;
             rows.collect::<Result<Vec<_>, _>>()?
@@ -93,14 +122,17 @@ impl LocalRunLedger {
             queue_updated,
             queued_count,
             queue_revision,
+            runtime_id,
+            matched,
         ) in entries
         {
+            total = matched;
             reference.validate().map_err(std::io::Error::other)?;
-            let head = super::session_window::head(&transaction, &reference.session_id)?;
-            let turn_state =
-                super::session_window::turn_state(&transaction, &reference.session_id, head)?;
+            let head = super::session_window::head(&transaction, &runtime_id)?;
+            let turn_state = super::session_window::turn_state(&transaction, &runtime_id, head)?;
             states.push(json!({"session":reference,"title":title,"updated_at":updated,"turn_state":turn_state,
                 "paused_reason":pause,"active_item_id":active_item,"queued_count":queued_count,
+                "runtime_session_id":runtime_id,
                 "queue_revision":format!("{queue_updated}:{queue_revision}")}));
         }
         transaction.commit()?;
@@ -199,6 +231,53 @@ mod tests {
         assert_eq!(page["states"][0]["turn_state"]["as_of_sequence"], 3);
         assert!(!page.to_string().contains("private-tool-and-queue-body"));
     }
+
+    #[test]
+    fn work_status_uses_the_current_executor_under_the_application_conversation() {
+        use crate::store::local_runs::session_segments::SwitchIntent;
+
+        let fixture = Fixture::new();
+        let ledger = fixture.ledger();
+        let root = session(&ledger, "original");
+        let child = SessionRuntimeReference::new_managed(
+            crate::runtime::acp::managed::OPENCODE_PROVIDER,
+            "switched",
+            root.workspace_ref.clone(),
+            root.project_id.clone(),
+        )
+        .unwrap();
+        ledger.register_session_binding(&child).unwrap();
+        ledger
+            .activate_session_segment(
+                &root.session_id,
+                &child.session_id,
+                &SwitchIntent {
+                    provider: child.runtime_provider.clone(),
+                    access: "read_only".into(),
+                    from: root.runtime_provider.clone(),
+                    handoff: String::new(),
+                    create_request: "switch-fixture".into(),
+                    first_request: None,
+                },
+            )
+            .unwrap();
+        event(&ledger, &child, "start", "switched-turn", "turn.started");
+        let page = ledger
+            .session_work_catalog(&[root.session_id.clone(), child.session_id.clone()], 10)
+            .unwrap();
+        let row = &page["states"][0];
+        assert_eq!(page["total"], 1);
+        assert_eq!(row["session"]["session_id"], root.session_id);
+        assert_eq!(row["session"]["runtime_provider"], child.runtime_provider);
+        assert_eq!(row["runtime_session_id"], child.session_id);
+        assert_eq!(row["title"], "工作标题");
+        assert_eq!(row["turn_state"]["active_turn"], "switched-turn");
+
+        event(&ledger, &child, "finish", "switched-turn", "turn.completed");
+        let page = ledger.session_work_catalog(&[child.session_id], 10).unwrap();
+        assert_eq!(page["total"], 0);
+    }
+
     #[test]
     fn deleted_rows_are_excluded_and_paused_queue_metadata_is_discoverable() {
         let fixture = Fixture::new();

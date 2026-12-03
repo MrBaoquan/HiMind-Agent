@@ -1,6 +1,7 @@
 //! Short-lived, bounded metadata snapshots for stable desktop work pagination.
 //! These are read projections; native sessions and their permissions stay owned
 //! by the existing session service. No snapshot is an execution authorization.
+use super::session_catalog::CatalogSummary;
 use super::*;
 use crate::session_service::runtime::control::SessionRuntimeReference;
 use serde_json::json;
@@ -13,6 +14,7 @@ const TTL: Duration = Duration::from_secs(15 * 60);
 const MAX_ROW_BYTES: usize = 32 * 1024;
 const MAX_ROWS: usize = 250_000;
 const MAX_SNAPSHOT_BYTES: u64 = 80 * 1024 * 1024;
+const WRITE_BUFFER_BYTES: usize = 64 * 1024;
 // Reserve room for one snapshot being built while the cache is at its limit.
 const MAX_CACHE_BYTES: u64 = 240 * 1024 * 1024 - MAX_SNAPSHOT_BYTES;
 const MAX_SNAPSHOTS: usize = 8;
@@ -42,11 +44,24 @@ impl Drop for SnapshotFile {
     }
 }
 
-#[derive(Deserialize, Serialize)]
-struct Record {
-    reference: SessionRuntimeReference,
-    summary: Value,
-}
+// This process-local cache already stores the row boundaries. Store fields
+// positionally to avoid writing the same JSON keys for every conversation.
+type Record = (
+    String,
+    String,
+    String,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    String,
+    String,
+    bool,
+    bool,
+    bool,
+    Option<String>,
+    bool,
+);
 
 fn snapshot_directory(ledger: &Path) -> Result<PathBuf, Box<dyn Error>> {
     let root = ledger.parent().ok_or("WORK_CATALOG_SNAPSHOT_UNAVAILABLE")?;
@@ -84,13 +99,17 @@ fn snapshot_directory(ledger: &Path) -> Result<PathBuf, Box<dyn Error>> {
     Ok(directory)
 }
 
-fn matches_metadata(reference: &SessionRuntimeReference, summary: &Value, query: &str) -> bool {
+fn matches_metadata(
+    reference: &SessionRuntimeReference,
+    summary: &CatalogSummary,
+    query: &str,
+) -> bool {
     if query.is_empty() {
         return true;
     }
     let text = [
-        summary["custom_title"].as_str(),
-        summary["title"].as_str(),
+        summary.custom_title.as_deref(),
+        summary.title.as_deref(),
         Some(reference.session_id.as_str()),
         reference.project_id.as_deref(),
         reference.workspace_ref.as_deref(),
@@ -122,34 +141,51 @@ fn build_snapshot(
         offsets: Vec::new(),
         bytes: 0,
     };
-    let mut writer = BufWriter::new(opened);
-    let mut bytes = Vec::new();
-    ledger.visit_session_catalog(
-        usize::MAX,
-        0,
-        projects,
-        None,
-        None,
-        Some(false),
-        false,
-        |reference, summary| {
-            if !matches_metadata(&reference, &summary, query) {
-                return Ok(());
-            }
-            bytes.clear();
-            serde_json::to_writer(&mut bytes, &Record { reference, summary })?;
-            if bytes.len() > MAX_ROW_BYTES
-                || file.offsets.len() == MAX_ROWS
-                || file.bytes + bytes.len() as u64 > MAX_SNAPSHOT_BYTES
-            {
-                return Err("WORK_CATALOG_SNAPSHOT_TOO_LARGE".into());
-            }
-            writer.write_all(&bytes)?;
-            file.offsets.push(file.bytes);
-            file.bytes += bytes.len() as u64;
-            Ok(())
-        },
-    )?;
+    let mut writer = BufWriter::with_capacity(WRITE_BUFFER_BYTES, opened);
+    let mut write_record = |bytes: &[u8]| -> Result<(), Box<dyn Error>> {
+        if bytes.len() > MAX_ROW_BYTES
+            || file.offsets.len() == MAX_ROWS
+            || file.bytes + bytes.len() as u64 > MAX_SNAPSHOT_BYTES
+        {
+            return Err("WORK_CATALOG_SNAPSHOT_TOO_LARGE".into());
+        }
+        writer.write_all(bytes)?;
+        file.offsets.push(file.bytes);
+        file.bytes += bytes.len() as u64;
+        Ok(())
+    };
+    if query.is_empty() {
+        ledger.visit_snapshot_records(projects, |record| write_record(record.as_bytes()))?;
+    } else {
+        let mut bytes = Vec::new();
+        ledger.visit_session_catalog(
+            usize::MAX, 0, projects, None, None, Some(false), false, None,
+            |reference, summary| {
+                if !matches_metadata(&reference, &summary, query) {
+                    return Ok(());
+                }
+                bytes.clear();
+                let record: Record = (
+                    reference.session_id,
+                    reference.runtime_provider,
+                    reference.provider_session_id,
+                    reference.history_session_id,
+                    reference.workspace_ref,
+                    reference.project_id,
+                    summary.title,
+                    summary.created_at,
+                    summary.updated_at,
+                    summary.pinned,
+                    summary.archived,
+                    summary.deleted,
+                    summary.custom_title,
+                    summary.completed,
+                );
+                serde_json::to_writer(&mut bytes, &record)?;
+                write_record(&bytes)
+            },
+        )?;
+    }
     writer.flush()?;
     Ok(Snapshot {
         id,
@@ -205,9 +241,29 @@ fn page(snapshot: &Snapshot, offset: usize, limit: usize) -> Result<Value, Box<d
                 .unwrap_or(snapshot.file.bytes);
             bytes.resize((row_end - offsets[index]) as usize, 0);
             reader.read_exact(&mut bytes)?;
-            let Record { reference, summary } =
+            let (session_id, runtime_provider, provider_session_id, history_session_id,
+                workspace_ref, project_id, title, created_at, updated_at, pinned, archived,
+                deleted, custom_title, completed): Record =
                 serde_json::from_slice(&bytes).map_err(|_| "WORK_CATALOG_SNAPSHOT_INVALID")?;
-            summaries.insert(reference.session_id.clone(), summary);
+            let reference = SessionRuntimeReference {
+                session_id,
+                runtime_provider,
+                provider_session_id,
+                history_session_id,
+                workspace_ref,
+                project_id,
+            };
+            let summary = CatalogSummary {
+                title,
+                created_at,
+                updated_at,
+                pinned,
+                archived,
+                deleted,
+                custom_title,
+                completed,
+            };
+            summaries.insert(reference.session_id.clone(), serde_json::to_value(summary)?);
             sessions.push(reference);
         }
     }
@@ -330,6 +386,7 @@ impl LocalRunLedger {
 
 #[cfg(test)]
 mod tests {
+    use super::session_catalog::CatalogSummary;
     use super::*;
     use crate::session_service::runtime::control::SessionRuntimeReference;
     fn fixture() -> (PathBuf, LocalRunLedger) {
@@ -354,6 +411,30 @@ mod tests {
             .unwrap();
         reference.session_id
     }
+
+    #[test]
+    fn encoded_snapshot_matches_typed_rows_for_titles_and_flags() {
+        let (root, ledger) = fixture();
+        let pinned = add(&ledger, r#"测试 "引用" \ ÉTÉ"#, "project-a");
+        let unpinned = add(&ledger, "未置顶", "project-a");
+        ledger
+            .update_session_organization(&pinned, None, Some(true), None, None)
+            .unwrap();
+        ledger.mark_session_complete(&pinned, true).unwrap();
+        ledger
+            .update_session_organization(&unpinned, Some(""), None, None, None)
+            .unwrap();
+        let scope = vec!["project-a".to_owned()];
+        let typed = ledger
+            .session_catalog(20, 0, Some(&scope), None, None, Some(false), false)
+            .unwrap();
+        let encoded = ledger.session_catalog_page(20, None, Some(&scope)).unwrap();
+        for key in ["sessions", "summaries", "total"] {
+            assert_eq!(encoded[key], typed[key], "{key}");
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
     #[test]
     fn metadata_search_is_unicode_tokenized_frozen_and_query_bound_without_changing_legacy() {
         let (root, ledger) = fixture();

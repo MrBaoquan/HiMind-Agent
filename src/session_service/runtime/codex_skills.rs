@@ -14,6 +14,7 @@ pub(crate) struct Skill {
     pub description: String,
     pub display_name: String,
     pub scope: String,
+    pub mcp_dependencies: Vec<String>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -204,6 +205,11 @@ pub(crate) fn available(
                     .collect(),
                 display_name: display_name.to_owned(),
                 scope,
+                mcp_dependencies: skill.pointer("/dependencies/tools")
+                    .and_then(Value::as_array).into_iter().flatten()
+                    .filter(|tool| tool["type"] == "mcp")
+                    .filter_map(|tool| tool["value"].as_str().filter(|value| valid_skill_name(value)))
+                    .take(32).map(str::to_owned).collect(),
             });
         }
     }
@@ -262,6 +268,7 @@ mod tests {
             description: "Review changes".into(),
             display_name: "Code review".into(),
             scope: "repo".into(),
+            mcp_dependencies: Vec::new(),
         };
         let value = serde_json::to_value(SkillSummary::from(&skill)).unwrap();
         assert_eq!(value["name"], "review");

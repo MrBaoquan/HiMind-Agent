@@ -35,6 +35,8 @@ struct Request {
 
 #[derive(Serialize)]
 struct Approval {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    kind: Option<&'static str>,
     detail: String,
     cwd: String,
     reason: String,
@@ -63,13 +65,14 @@ impl Questions {
         let thread = params["threadId"].as_str().and_then(native_item_id);
         let turn = params["turnId"].as_str().and_then(native_item_id);
         let invalid = "CODEX_QUESTION_INVALID";
+        let method = frame["method"].as_str();
         if !(native_id.is_i64() || native_id.as_str().and_then(native_item_id).is_some())
             || self.0.iter().any(|item| item.native_id == *native_id)
-            || params["itemId"].as_str().and_then(native_item_id).is_none()
+            || (method != Some("mcpServer/elicitation/request")
+                && params["itemId"].as_str().and_then(native_item_id).is_none())
         {
             return Err(invalid.into());
         }
-        let method = frame["method"].as_str();
         let approval = match method {
             Some("item/commandExecution/requestApproval") => {
                 if !params["networkApprovalContext"].is_null()
@@ -78,9 +81,34 @@ impl Questions {
                     return Err("CODEX_APPROVAL_UNSUPPORTED".into());
                 }
                 Some(Approval {
+                    kind: None,
                     detail: plain(&params["command"], 8192).ok_or(invalid)?.into(),
                     cwd: plain(&params["cwd"], 4096).ok_or(invalid)?.into(),
                     reason: plain(&params["reason"], 2048).unwrap_or_default().into(),
+                })
+            }
+            Some("mcpServer/elicitation/request") => {
+                if params["mode"] != "form"
+                    || params["_meta"]["codex_approval_kind"] != "mcp_tool_call"
+                    || params["requestedSchema"]["type"] != "object"
+                    || !params["requestedSchema"]["properties"]
+                        .as_object()
+                        .is_some_and(serde_json::Map::is_empty)
+                {
+                    return Err("CODEX_APPROVAL_UNSUPPORTED".into());
+                }
+                let server = plain(&params["serverName"], 160)
+                    .filter(|name| {
+                        name.bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+                    })
+                    .ok_or(invalid)?;
+                let description = plain(&params["message"], 2048).ok_or(invalid)?;
+                Some(Approval {
+                    kind: Some("mcp"),
+                    detail: crate::approval::manager::redact_message(description),
+                    cwd: String::new(),
+                    reason: server.into(),
                 })
             }
             Some("item/tool/requestUserInput") => None,
@@ -176,13 +204,18 @@ impl Questions {
             .position(|item| item.thread == thread && item.turn_id == turn && item.id == id)
             .ok_or("SESSION_INTERACTION_EXPIRED")?;
         let item = &self.0[index];
-        if item.approval.is_some() {
+        if let Some(approval) = item.approval.as_ref() {
+            let is_mcp = approval.kind == Some("mcp");
             let decision = decision
                 .filter(|value| matches!(*value, "accept" | "decline"))
                 .filter(|_| answers.is_none())
                 .ok_or("SESSION_INTERACTION_ANSWER_INVALID")?;
             let item = self.0.remove(index);
-            return send(json!({"id":item.native_id,"result":{"decision":decision}}));
+            return send(if is_mcp {
+                json!({"id":item.native_id,"result":{"action":decision,"content":null}})
+            } else {
+                json!({"id":item.native_id,"result":{"decision":decision}})
+            });
         }
         let answers = answers
             .filter(|_| decision.is_none())
@@ -241,6 +274,44 @@ impl Questions {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mcp_tool_approval_is_scoped_and_accepts_once_without_persistence() {
+        let mut questions = Questions::default();
+        let mut frame = json!({"id":8,"method":"mcpServer/elicitation/request","params":{
+            "threadId":"thread-a","turnId":"turn-a","serverName":"fixture","mode":"form",
+            "message":"Allow fixture to run value?",
+            "_meta":{"codex_approval_kind":"mcp_tool_call","persist":["session","always"]},
+            "requestedSchema":{"type":"object","properties":{}}
+        }});
+        questions.receive(&frame).unwrap();
+        let list = questions.list("thread-a", "turn-a");
+        let id = list[0]["id"].as_str().unwrap();
+        assert_eq!(list[0]["approval"]["kind"], "mcp");
+        assert!(questions
+            .answer("thread-a", "turn-b", id, None, Some("accept"), |_| Ok(()))
+            .is_err());
+        assert!(questions
+            .answer("thread-a", "turn-a", id, None, Some("always"), |_| Ok(()))
+            .is_err());
+        questions
+            .answer("thread-a", "turn-a", id, None, Some("accept"), |answer| {
+                assert_eq!(
+                    answer,
+                    json!({"id":8,"result":{"action":"accept","content":null}})
+                );
+                Ok(())
+            })
+            .unwrap();
+        assert!(questions
+            .answer("thread-a", "turn-a", id, None, Some("accept"), |_| Ok(()))
+            .is_err());
+        frame["params"]["mode"] = json!("url");
+        assert!(questions.receive(&frame).is_err());
+        frame["params"]["mode"] = json!("form");
+        frame["params"]["requestedSchema"]["properties"]["value"] = json!({"type":"string"});
+        assert!(questions.receive(&frame).is_err());
+    }
 
     #[test]
     fn proposal_questions_exclude_secrets_and_approvals() {

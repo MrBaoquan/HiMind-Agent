@@ -3196,6 +3196,7 @@ pub(crate) fn save_ai_service(
             "clients": affected_clients,
         }),
     );
+    let _ = app.emit("himind:ai-service-directory-changed", ());
     let active_service_id = crate::store::ai_services::active_id().map_err(|e| e.to_string())?;
     if active_service_id.as_deref() == Some(service.id.as_str()) {
         let _ = app.emit(
@@ -3223,6 +3224,7 @@ pub(crate) fn clone_ai_service(
     crate::app::ai_provider_import::ensure_binding_store_available(&state.options)
         .map_err(|error| error.to_string())?;
     let service = crate::store::ai_services::duplicate(&id).map_err(|e| e.to_string())?;
+    let _ = app.emit("himind:ai-service-directory-changed", ());
     let affected_clients =
         crate::app::ai_provider_import::refresh_all_binding_sync_states(&state.options)
             .map_err(|error| error.to_string())?;
@@ -3253,6 +3255,7 @@ pub(crate) fn remove_ai_service(
     let removed = removal.removed;
     let was_active = removal.was_active;
     if removed {
+        let _ = app.emit("himind:ai-service-directory-changed", ());
         if was_active {
             let _ = app.emit(
                 "himind:ai-service-changed",
