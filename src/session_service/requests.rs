@@ -41,6 +41,13 @@ fn receipt(reference: &SessionRuntimeReference, id: &str) -> Value {
     json!({"session":reference,"request_id":id,"provider_request_id":provider_request_id,"acknowledgement":{"result":{"ok":true,"value":{"accepted":true}}}})
 }
 
+fn inherit_admission_identity(response: &mut Value, payload: &Value) {
+    if let Some(origin) = payload.get("admission_session_id") {
+        response["admission_session_id"] = origin.clone();
+        response["provider_request_id"] = payload["provider_request_id"].clone();
+    }
+}
+
 fn prior(record: &SessionRequestRecord) -> Result<Value, String> {
     match record.state.as_str() {
         "accepted" => Ok(record.payload.clone()),
@@ -87,6 +94,7 @@ pub(super) fn get(ledger: &LocalRunLedger, id: &str) -> Result<Value, String> {
                 .map_err(|error| error.to_string())?
             {
                 admission = admission_receipt(&reference, id, &item, false);
+                inherit_admission_identity(&mut admission, &record.payload);
             }
             let inbox = ledger
                 .managed_session_inbox_snapshot(session_id)
@@ -184,14 +192,22 @@ pub(super) fn enqueue(
     if let Some(model_id) = model_id {
         identity["model_id"] = json!(model_id);
     }
-    if context.as_object().is_some_and(|value| !value.is_empty()) {
-        identity["context"] = context.clone();
+    let mut user_context = context.clone();
+    if let Some(fields) = user_context.as_object_mut() {
+        fields.remove("service_route");
+        if !fields.is_empty() {
+            identity["context"] = user_context;
+        }
     }
     let hash = fingerprint(&identity)?;
     let image_grant = context["image_grant_id"]
         .as_str()
         .filter(|_| context["durable_image"] == true);
     let (created, item) = if let Some(grant) = image_grant {
+        let attachment_session = ledger
+            .session_segment_root(&reference.session_id)
+            .map_err(|error| error.to_string())?
+            .unwrap_or_else(|| reference.session_id.clone());
         let result = ledger.enqueue_managed_session_with_image(
             &reference.session_id,
             &id,
@@ -201,7 +217,7 @@ pub(super) fn enqueue(
             context,
             || {
                 let image =
-                    super::runtime::codex_images::snapshot_for_queue(&reference.session_id, grant)?;
+                    super::runtime::codex_images::snapshot_for_queue(&attachment_session, grant)?;
                 super::runtime::codex_images::turn_input(content, Some(&image))?;
                 Ok(Some(
                     crate::store::credentials::protect_secret_for_current_user(&image)
@@ -210,7 +226,7 @@ pub(super) fn enqueue(
             },
         );
         if result.as_ref().is_ok_and(|(created, _)| *created) {
-            let _ = super::runtime::codex_images::revoke(&reference.session_id, grant);
+            let _ = super::runtime::codex_images::revoke(&attachment_session, grant);
         }
         result
     } else {
@@ -288,6 +304,7 @@ fn send_workspace_message(
     stored_image: Option<String>,
     model_id: Option<&str>,
     skill_references: Option<&Value>,
+    route: Option<&super::service_routes::ServiceRoute>,
 ) -> Result<Value, String> {
     validate_model(reference, model_id)?;
     if file_grant_id.is_some() && reference.runtime_provider != super::runtime::claude::PROVIDER {
@@ -314,6 +331,9 @@ fn send_workspace_message(
         }
         if let Some(references) = skill_references {
             payload["skill_references"] = references.clone();
+        }
+        if let Some(route) = route {
+            payload["service_route"] = json!(route);
         }
         super::provider::command(reference, "message.inject", &payload)
     }
@@ -420,6 +440,7 @@ fn known_send_rejection(error: &str) -> bool {
             | "CODEX_IMAGE_INVALID"
             | "CODEX_IMAGE_SELECTION_EXPIRED"
             | "CODEX_IMAGE_MESSAGE_TOO_LONG"
+            | "CODEX_IMAGE_INPUT_UNSUPPORTED"
             | "CODEX_SKILL_CATALOG_UNAVAILABLE"
             | "CODEX_SKILL_REFERENCE_INVALID"
             | "CODEX_SKILL_REFERENCE_STALE"
@@ -482,6 +503,15 @@ pub(super) fn dispatch_next(
     if turn_state["outcome_detail"] == "unknown" {
         return Err("SESSION_DELIVERY_RECONCILE_REQUIRED".into());
     }
+    let root = ledger.session_segment_root(&reference.session_id)
+        .map_err(|error| error.to_string())?.unwrap_or_else(|| reference.session_id.clone());
+    let route_lock = super::switch_executor::lock(&root).map_err(|error| error.to_string())?;
+    if ledger.current_session_segment(&root)
+        .map_err(|error| error.to_string())?
+        .as_deref().unwrap_or(&root) != reference.session_id
+    {
+        return Ok(None);
+    }
     let owner = format!("queue-worker-{:032x}", rand::random::<u128>());
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -528,11 +558,23 @@ pub(super) fn dispatch_next(
             return Err(error);
         }
     }
-    let provider_id = format!(
-        "himind-{:x}",
-        Sha256::digest(format!("{}:{}", reference.session_id, item.request_id).as_bytes())
-    );
+    let record = ledger.session_request(&item.request_id)
+        .map_err(|error| error.to_string())?.ok_or("SESSION_REQUEST_NOT_FOUND")?;
+    let provider_id = record.payload["provider_request_id"].as_str().ok_or("SESSION_REQUEST_INVALID")?;
+    let route = super::service_routes::queued_route(&item.context);
+    let transition = route.as_ref().map_err(Clone::clone).and_then(|route| {
+        super::service_routes::ensure_segment(ledger, &root, reference, &item, &owner, route.as_ref())
+    });
+    drop(route_lock);
+    let (reference, handoff, preflight) = match transition {
+        Ok(Some((target, handoff))) => (target, handoff, Ok(())),
+        Ok(None) => (reference.clone(), String::new(), Ok(())),
+        Err(error) => (reference.clone(), String::new(), Err(error)),
+    };
+    let reference = &reference;
     let delivery = (|| {
+        preflight?;
+        let route = route?;
         if item.context["native_command"] == "compact" {
             return super::provider::command(
                 reference,
@@ -576,13 +618,20 @@ pub(super) fn dispatch_next(
         };
         send_workspace_message(
             reference,
-            &content,
-            &provider_id,
+            &if handoff.is_empty() { content } else {
+                let available = 32_000usize.saturating_sub(content.chars().count() + 55);
+                let context = handoff.chars().take(available).collect::<String>();
+                if context.is_empty() { content } else {
+                    format!("交接记录（供参考，请遵循当前消息）\n\n{context}\n\n当前消息\n\n{content}")
+                }
+            },
+            provider_id,
             item.context["file_grant_id"].as_str(),
             item.context["image_grant_id"].as_str(),
             stored_image,
             item.model_id.as_deref(),
             item.context.get("skill_references"),
+            route.as_ref(),
         )
     })();
     match delivery {
@@ -594,6 +643,14 @@ pub(super) fn dispatch_next(
         }
         Ok(acknowledgement) => {
             let mut response = receipt(reference, &item.request_id);
+            if reference.session_id != item.session_id {
+                response["admission_session_id"] = record.payload.get("admission_session_id")
+                    .cloned().unwrap_or_else(|| json!(item.session_id));
+                response["provider_request_id"] = json!(provider_id);
+            } else {
+                inherit_admission_identity(&mut response, &record.payload);
+            }
+            response["service_route"] = item.context["service_route"].clone();
             if item.context["native_command"] == "compact" {
                 response["operation"] = json!("compact");
             } else if item.context["native_command"] == "acp" {
@@ -621,14 +678,19 @@ pub(super) fn dispatch_next(
             Ok(Some(response))
         }
         Err(error) => {
-            let known = known_send_rejection(&error);
+            let known = known_send_rejection(&error) || super::service_routes::known_rejection(&error);
             let outcome = if known {
                 "rejected"
             } else {
                 "delivery_unknown"
             };
-            let failure = (known && item.context["native_command"] == "acp")
-                .then(|| json!({"command_error":error}));
+            let failure = known.then(|| {
+                if item.context["native_command"] == "acp" {
+                    json!({"command_error":error})
+                } else {
+                    json!({"delivery_error":error})
+                }
+            });
             ledger
                 .settle_managed_session_inbox_claim(
                     &reference.session_id,
@@ -951,6 +1013,11 @@ fn finish_create(ledger: &LocalRunLedger, id: &str, payload: &Value) -> Result<V
         payload.get("execution_access").and_then(Value::as_str),
         executor.as_ref(),
     )?;
+    if let Some(route) = payload.get("service_route") {
+        let route = serde_json::from_value(route.clone()).map_err(|_| "SESSION_AI_SERVICE_INVALID")?;
+        ledger.register_native_session_service_route(&reference.session_id, &route)
+            .map_err(|error| error.to_string())?;
+    }
     let response = json!({"session":reference,"request_id":id});
     ledger
         .update_session_request(id, "external_created", "accepted", &response)
@@ -986,6 +1053,19 @@ pub(super) fn create_for_instance(
     execution_access: Option<&str>,
     instance: Option<&str>,
 ) -> Result<Value, String> {
+    create_with_service(ledger, workspace, project, supplied, provider, execution_access, instance, None)
+}
+
+pub(super) fn create_with_service(
+    ledger: &LocalRunLedger,
+    workspace: &str,
+    project: Option<String>,
+    supplied: Option<&str>,
+    provider: &str,
+    execution_access: Option<&str>,
+    instance: Option<&str>,
+    route: Option<&super::service_routes::ServiceRoute>,
+) -> Result<Value, String> {
     super::provider::validate_instance(provider, instance)?;
     let id = request_id(supplied)?;
     let mut intent = json!({"workspace_ref":workspace,"project_id":project});
@@ -1000,6 +1080,9 @@ pub(super) fn create_for_instance(
     if let Some(access) = super::provider::creation_access(provider, execution_access)? {
         intent["execution_access"] = json!(access);
     }
+    if let Some(route) = route {
+        intent["service_route"] = serde_json::to_value(route).map_err(|_| "SESSION_AI_SERVICE_INVALID")?;
+    }
     let hash = fingerprint(&json!({"operation":"create","intent":intent}))?;
     let (new, record) = ledger
         .reserve_session_request(&id, "create", &hash, &intent)
@@ -1010,7 +1093,11 @@ pub(super) fn create_for_instance(
         }
         return prior(&record);
     }
-    let prepared = match super::provider::prepare_instance(provider, workspace, instance) {
+    let prepared = match if route.is_some() && provider == crate::runtime::PROVIDER_CODEX {
+        Ok(super::provider::Prepared::Codex(workspace.into()))
+    } else {
+        super::provider::prepare_instance(provider, workspace, instance)
+    } {
         Ok(value) => value,
         Err(error) => {
             ledger
@@ -1020,7 +1107,7 @@ pub(super) fn create_for_instance(
         }
     };
     let plugin_proposal = id.starts_with(crate::app::plugin_conversation::REQUEST_PREFIX);
-    match super::provider::create(prepared, execution_access, plugin_proposal) {
+    match super::provider::create(prepared, execution_access, plugin_proposal, route) {
         Ok(created) => {
             let mut payload = intent;
             payload["provider_session_id"] = json!(created.native_id);
@@ -1033,7 +1120,7 @@ pub(super) fn create_for_instance(
             finish_create(ledger, &id, &payload)
         }
         Err(error) => {
-            let rejected = error == "CODEX_RPC_REJECTED";
+            let rejected = error == "CODEX_RPC_REJECTED" || super::service_routes::known_rejection(&error);
             ledger
                 .update_session_request(
                     &id,
@@ -1144,7 +1231,16 @@ pub(super) fn reconcile(ledger: &LocalRunLedger, id: &str) -> Result<Value, Stri
         return Err("SESSION_STEER_UNAVAILABLE".into());
     }
     let mut response = receipt(&reference, id);
-    if response["provider_request_id"].as_str() != Some(provider_id) {
+    inherit_admission_identity(&mut response, &record.payload);
+    if inbox_prompt {
+        if let Some(item) = ledger.managed_session_inbox_request(session_id, id)
+            .map_err(|error| error.to_string())? {
+            response["service_route"] = item.context["service_route"].clone();
+        }
+    }
+    let origin = record.payload["admission_session_id"].as_str().unwrap_or(session_id);
+    let expected_provider_id = format!("himind-{:x}", Sha256::digest(format!("{origin}:{id}").as_bytes()));
+    if expected_provider_id != provider_id {
         return Err("SESSION_REQUEST_INVALID".into());
     }
     let mut observation = find_observation(ledger, session_id, provider_id, expected_turn)?;

@@ -5,7 +5,7 @@ import remarkGfm from 'remark-gfm';
 import { BusyIndicator } from '../components/BusyIndicator';
 import { copyText } from '../lib/clipboard';
 import { agentApi } from '../services/agentApi';
-import { managedSessions, type ManagedCommandReview, type ManagedEvent, type ManagedFileReview, type ManagedNativeEditReview, type ManagedNativePatchReview, type ManagedWorkflowArtifact } from '../services/managedSessions';
+import { managedProviderNames, managedSessions, type ManagedCommandReview, type ManagedEvent, type ManagedFileReview, type ManagedNativeEditReview, type ManagedNativePatchReview, type ManagedWorkflowArtifact } from '../services/managedSessions';
 import { pairManagedActivities } from './managedConversationModel';
 import { completedToolReview, workflowArtifactFor, type ManagedConversationResult } from './managedToolReview';
 import { managedLocalFilePath, managedLocalResultPath } from './managedLocalResults';
@@ -358,6 +358,14 @@ export const ManagedConversationTimeline = memo(function ManagedConversationTime
       const { event_type: kind, payload, turn_id: turn } = event;
       const stage = onStageMessage ? (mode: 'edit' | 'quote') => onStageMessage(row, mode) : undefined;
       const stamp = new Date(/^\d+$/.test(row.observed_at) ? Number(row.observed_at) * 1000 : row.observed_at);
+      if (kind === 'host.executor.switched' && payload.from && payload.to) {
+        return <div key={sequence} data-sequence={sequence} className="workspace-conversations-feedback">
+          {managedProviderNames[payload.from] || payload.from} → {managedProviderNames[payload.to] || payload.to}
+        </div>;
+      }
+      if (kind === 'host.service.switched') return <div key={sequence} data-sequence={sequence} className="workspace-conversations-feedback">
+        已更新本轮的 AI 服务连接
+      </div>;
       if (kind === 'message.user') return <article key={sequence} data-sequence={sequence} className="user">
         <strong className="managed-message-author">你</strong>
         {Number.isNaN(stamp.getTime()) ? null : <time className="managed-prompt-time" dateTime={stamp.toISOString()}>{stamp.toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit' })}</time>}
@@ -371,7 +379,7 @@ export const ManagedConversationTimeline = memo(function ManagedConversationTime
           onRevert={onRevert && turn && completedTurns?.has(turn) ? () => onRevert(turn) : undefined} /> : null}
       </article>;
       if (kind === 'message.assistant') return <article key={sequence} data-sequence={sequence} className="assistant">
-        <strong className="managed-message-author sr-only">{provider}</strong>
+        <strong className="managed-message-author sr-only">{event.runtime_provider ? managedProviderNames[event.runtime_provider] || event.runtime_provider : provider}</strong>
         <AssistantMarkdown content={payload.content ?? ''} />
         {payload.content ? <MessageActions content={payload.content} user={false} onStage={stage}
           onInsertMessageReference={onInsertMessageReference ? () => onInsertMessageReference(row) : undefined}

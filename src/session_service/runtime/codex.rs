@@ -50,6 +50,8 @@ pub(crate) struct Request {
     pub execution_access: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub skill_references: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub service_route: Option<crate::session_service::service_routes::ServiceRoute>,
 }
 
 const CHANNEL_INTERRUPT: &str = "personal_interrupt_from_channel";
@@ -150,6 +152,7 @@ impl PersonalChatRuntime {
                 model_id: None,
                 execution_access: None,
                 skill_references: None,
+                service_route: None,
             },
         )
     }
@@ -167,6 +170,7 @@ impl PersonalChatRuntime {
                 model_id: None,
                 execution_access: None,
                 skill_references: None,
+                service_route: None,
             },
         )
     }
@@ -214,6 +218,7 @@ impl PersonalChatRuntime {
                 model_id: None,
                 execution_access: None,
                 skill_references: None,
+                service_route: None,
             },
         )
     }
@@ -269,6 +274,7 @@ pub(in crate::session_service) fn create_personal_chat_native(
             model_id: None,
             execution_access: None,
             skill_references: None,
+            service_route: None,
         },
     )?;
     created["provider_session_id"]
@@ -799,8 +805,9 @@ fn ensure_thread_idle(
     config: &Value,
     access: Access,
     plugin_proposal: bool,
+    route: Option<&crate::session_service::service_routes::ServiceRoute>,
     failed_turn: impl FnOnce() -> Result<String, String>,
-) -> Result<Option<String>, String> {
+) -> Result<(Option<String>, Option<String>), String> {
     let metadata = rpc.call(
         "thread/read",
         json!({"threadId":native,"includeTurns":false}),
@@ -809,18 +816,23 @@ fn ensure_thread_idle(
     // A just-created thread is already loaded, but may have no rollout until
     // its first turn. Resume only a thread reported as unloaded by Codex.
     if thread["status"]["type"] == "notLoaded" {
-        let resumed = rpc.call(
-            "thread/resume",
-            json!({
-                "threadId":native,"cwd":workspace,"sandbox":access.sandbox(),"approvalPolicy":access.approval_policy(),
-                "config":thread_config(access, config, plugin_proposal),"developerInstructions":thread_instructions(access, plugin_proposal),"excludeTurns":true
-            }),
-        )?;
+        let mut params = json!({
+            "threadId":native,"cwd":workspace,"sandbox":access.sandbox(),"approvalPolicy":access.approval_policy(),
+            "config":thread_config(access, config, plugin_proposal),"developerInstructions":thread_instructions(access, plugin_proposal),"excludeTurns":true
+        });
+        if let Some(route) = route {
+            crate::session_service::service_routes::configure_codex(&mut params, route)?;
+        }
+        let resumed = rpc.call("thread/resume", params)?;
         thread = thread_from(&resumed, native, workspace)?;
     }
+    if route.is_some() && thread["modelProvider"] != crate::session_service::service_routes::CODEX_PROVIDER {
+        return Err("SESSION_AI_SERVICE_BINDING_CHANGED".into());
+    }
+    let model = thread["model"].as_str().map(str::to_owned);
     match thread["status"]["type"].as_str() {
-        Some("idle") => Ok(None),
-        Some("systemError") if access == Access::Text => {
+        Some("idle") => Ok((None, model)),
+        Some("systemError") => {
             // Some native errors leave the turn running. Require the same
             // completed failure in the local ledger and the native thread.
             let failed_turn = failed_turn()?;
@@ -845,7 +857,7 @@ fn ensure_thread_idle(
             }) {
                 return Err("CODEX_THREAD_STATE_INVALID".into());
             }
-            Ok(Some(failed_turn))
+            Ok((Some(failed_turn), model))
         }
         Some("active") => Err("SESSION_BUSY".into()),
         _ => Err("CODEX_THREAD_STATE_INVALID".into()),
@@ -1136,6 +1148,7 @@ fn handler_with_runtime(
                     model_id: None,
                     execution_access: None,
                     skill_references: None,
+                    service_route: None,
                 };
                 (request, Some(command))
             } else {
@@ -1216,7 +1229,11 @@ fn handler_with_runtime(
             if let Some(launch) = &launch {
                 launch.validate_file()?;
             }
-            gateway_ready(&rpc)?;
+            if request.service_route.is_none() {
+                gateway_ready(&rpc)?;
+            } else if personal.is_some() || request.operation == "create-plugin-proposal" {
+                return Err("SESSION_AI_SERVICE_EXECUTOR_UNSUPPORTED".into());
+            }
             if personal.is_some() && request.execution_access.is_some() {
                 return Err("PERSONAL_CHAT_EXECUTION_ACCESS_DENIED".into());
             }
@@ -1231,7 +1248,15 @@ fn handler_with_runtime(
             if !plugin_proposal && personal.is_none() && cfg!(windows) {
                 params["dynamicTools"] = super::workbench_control::codex_tools();
             }
+            if let Some(route) = request.service_route.as_ref() {
+                crate::session_service::service_routes::configure_codex(&mut params, route)?;
+            }
             let created = rpc.call("thread/start", params)?;
+            if request.service_route.is_some()
+                && created["modelProvider"] != crate::session_service::service_routes::CODEX_PROVIDER
+            {
+                return Err("SESSION_AI_SERVICE_CREATE_UNCONFIRMED".into());
+            }
             let native = created
                 .get("thread")
                 .and_then(|t| t.get("id"))
@@ -1324,6 +1349,19 @@ fn handler_with_runtime(
         let _guard = lock.lock().map_err(|_| "CODEX_SESSION_LOCK_FAILED")?;
         let native = &reference.provider_session_id;
         match request.operation.as_str() {
+            "tools.inspect" => {
+                if personal.is_some() {
+                    return Err("SESSION_OPERATION_UNSUPPORTED".into());
+                }
+                let read = rpc.call("thread/read", json!({"threadId":native,"includeTurns":false}));
+                let thread = read.and_then(|value| thread_from(&value, native, &workspace));
+                let saved = ledger.session_execution_access(session_id)
+                    .map_err(|_| "CODEX_EXECUTION_ACCESS_UNAVAILABLE")?;
+                let access = Access::parse(saved.as_deref())?;
+                Ok(super::super::conversation_tools::inspect_native(
+                    &rpc, &workspace, native, thread.ok().as_ref(), access.is_native(),
+                ))
+            }
             "native_revert" | "native_revert_check" => {
                 let request_id = request
                     .request_id
@@ -1404,6 +1442,8 @@ fn handler_with_runtime(
                             &config,
                             access,
                             false,
+                            ledger.native_session_service_route(session_id)
+                                .map_err(|error| error.to_string())?.as_ref(),
                             || Err("CODEX_THREAD_STATE_INVALID".into()),
                         )?;
                         let turns = read_turns()?;
@@ -1436,6 +1476,11 @@ fn handler_with_runtime(
                 }
             }
             "side_chat" | "native_fork" => {
+                if ledger.native_session_service_route(session_id)
+                    .map_err(|_| "SESSION_AI_SERVICE_BINDING_CHANGED")?.is_some()
+                {
+                    return Err("SESSION_SIDE_CHAT_UNAVAILABLE".into());
+                }
                 let request_id = request
                     .request_id
                     .as_deref()
@@ -1644,13 +1689,17 @@ fn handler_with_runtime(
                     return Err("SESSION_COMMAND_UNSUPPORTED".into());
                 }
                 let startup = (|| {
-                    gateway_ready(&rpc)?;
+                    let route = ledger.native_session_service_route(session_id)
+                        .map_err(|error| error.to_string())?;
+                    if route.is_none() {
+                        gateway_ready(&rpc)?;
+                    }
                     let saved = ledger
                         .session_execution_access(session_id)
                         .map_err(|error| error.to_string())?;
                     let access = Access::parse(saved.as_deref())?;
                     let (config, _) = settings_for_access(&rpc, &legacy_settings, access)?;
-                    ensure_thread_idle(&rpc, native, &workspace, &config, access, false, || {
+                    ensure_thread_idle(&rpc, native, &workspace, &config, access, false, route.as_ref(), || {
                         Err("CODEX_THREAD_STATE_INVALID".into())
                     })?;
                     let history = rpc.call(
@@ -1812,14 +1861,24 @@ fn handler_with_runtime(
                 if plugin_proposal && !references.is_empty() {
                     return Err("SESSION_SKILL_REFERENCE_DESKTOP_REQUIRED".into());
                 }
-                gateway_ready(&rpc)?;
-                let failed_turn = ensure_thread_idle(
+                let segment_route = ledger.native_session_service_route(session_id)
+                    .map_err(|_| "SESSION_AI_SERVICE_BINDING_CHANGED")?;
+                if segment_route.is_some() != request.service_route.is_some() {
+                    return Err("SESSION_AI_SERVICE_BINDING_CHANGED".into());
+                }
+                if let Some(route) = request.service_route.as_ref() {
+                    crate::session_service::service_routes::register_route(route)?;
+                } else {
+                    gateway_ready(&rpc)?;
+                }
+                let (failed_turn, thread_model) = ensure_thread_idle(
                     &rpc,
                     native,
                     &workspace,
                     &config,
                     access,
                     plugin_proposal,
+                    request.service_route.as_ref(),
                     || {
                         let state = ledger
                             .session_turn_state(session_id)
@@ -1854,6 +1913,18 @@ fn handler_with_runtime(
                     }
                 })?;
                 let image = request.image_data.as_deref();
+                let service_model = request.service_route.as_ref().map(|route| route.alias());
+                let effective_model = service_model.as_deref().or(request.model_id.as_deref());
+                if image.is_some() {
+                    if let Some(route) = &request.service_route {
+                        crate::session_service::service_routes::check_image_input(route)?;
+                    }
+                    if effective_model.or(thread_model.as_deref())
+                        .and_then(|model| super::codex_models::image_input(&rpc, model)) == Some(false)
+                    {
+                        return Err(super::codex_images::UNSUPPORTED.into());
+                    }
+                }
                 let input = if !references.is_empty() {
                     super::codex_skills::turn_input(&rpc, &workspace, content, image, &references)?
                 } else {
@@ -1861,7 +1932,7 @@ fn handler_with_runtime(
                 };
                 let mut params = json!({"threadId":native,"input":input,"clientUserMessageId":request_id,
                     "approvalPolicy":access.approval_policy(),"sandboxPolicy":access.turn_policy(&workspace)});
-                if let Some(model_id) = request.model_id.as_deref() {
+                if let Some(model_id) = effective_model {
                     if !super::codex_models::valid_identifier(model_id) {
                         return Err("CODEX_MODEL_INVALID".into());
                     }

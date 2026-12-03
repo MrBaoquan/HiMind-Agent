@@ -34,10 +34,10 @@ export function ConversationQuestions({ sessionId, provider, request, disabled, 
       onSettled();
     }
   }
-  if (request.approval) return <section className="conversation-questions" aria-label="命令审批" tabIndex={-1} data-native-request-id={request.id} data-native-turn-id={request.turn_id}>
-    <header><ShieldAlert size={16} aria-hidden="true" /><strong>{provider === 'Codex' || !provider ? 'Codex 请求执行命令' : `${provider} 请求审批`}</strong></header>
+  if (request.approval) return <section className="conversation-questions" aria-label={request.approval.kind === 'mcp' ? 'MCP 工具审批' : '命令审批'} tabIndex={-1} data-native-request-id={request.id} data-native-turn-id={request.turn_id}>
+    <header><ShieldAlert size={16} aria-hidden="true" /><strong>{request.approval.kind === 'mcp' ? 'Codex 请求调用 MCP 工具' : provider === 'Codex' || !provider ? 'Codex 请求执行命令' : `${provider} 请求审批`}</strong></header>
     <div className="conversation-question-list">
-      <small>工作目录 {request.approval.cwd}</small>
+      {request.approval.cwd ? <small>工作目录 {request.approval.cwd}</small> : null}
       <pre>{request.approval.detail}</pre>
       {request.approval.reason ? <p>{request.approval.reason}</p> : null}
     </div>

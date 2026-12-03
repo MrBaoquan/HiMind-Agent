@@ -13,6 +13,93 @@ fn text(value: &str, max: usize) -> String {
     value.chars().take(max).collect()
 }
 
+fn safe_model_label(value: &str) -> bool {
+    value.len() <= 80
+        && value
+            .as_bytes()
+            .first()
+            .is_some_and(u8::is_ascii_alphanumeric)
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"-_.".contains(&byte))
+        && !value.starts_with("sk-")
+}
+
+pub(crate) fn valid_failure(value: &Value) -> bool {
+    let Some(fields) = value.as_object() else {
+        return false;
+    };
+    let status = value["http_status"].as_u64();
+    match value["kind"].as_str() {
+        Some("model_unavailable") => {
+            status == Some(404)
+                && match fields.get("model") {
+                    Some(model) => {
+                        fields.len() == 3 && model.as_str().is_some_and(safe_model_label)
+                    }
+                    None => fields.len() == 2,
+                }
+        }
+        Some("route_not_found") => fields.len() == 2 && status == Some(404),
+        Some("image_input_unsupported") => (fields.len() == 1
+            && !fields.contains_key("http_status"))
+            || (fields.len() == 2 && status.is_some_and(|code| matches!(code, 400 | 415 | 422))),
+        Some("http_error") => {
+            fields.len() == 2 && status.is_some_and(|code| (400..=599).contains(&code))
+        }
+        _ => false,
+    }
+}
+
+fn turn_failure(error: &Value) -> Option<Value> {
+    // Persist only a typed HTTP code and a validated model identifier.
+    // The native message/additionalDetails can include URLs, tokens and input.
+    let message = error["message"].as_str().unwrap_or_default();
+    let http_status = error["codexErrorInfo"]["httpConnectionFailed"]["httpStatusCode"]
+        .as_u64()
+        .or_else(|| {
+            error["codexErrorInfo"]["responseStreamConnectionFailed"]["httpStatusCode"].as_u64()
+        })
+        .or_else(|| {
+            message
+                .strip_prefix("unexpected status ")
+                .and_then(|part| part.split_whitespace().next()?.parse().ok())
+        })
+        .filter(|code| (400..=599).contains(code));
+    let native_error = message.find('{').and_then(|start| {
+        serde_json::Deserializer::from_str(&message[start..])
+            .into_iter::<Value>().next()?.ok()
+    });
+    if native_error.as_ref().is_some_and(|error| {
+        super::codex_images::definite_rejection(http_status.map(|status| status as u16), error)
+    }) {
+        // Some Codex versions retain the structured error body without the
+        // HTTP status. Preserve that distinction in the ledger.
+        return Some(match http_status {
+            Some(status) => json!({"kind":"image_input_unsupported","http_status":status}),
+            None => json!({"kind":"image_input_unsupported"}),
+        });
+    }
+    let http_status = http_status?;
+    if http_status == 404 && message.contains(crate::session_service::service_routes::UPSTREAM_NOT_FOUND) {
+        return Some(json!({"kind":"route_not_found","http_status":404}));
+    }
+    let model = (http_status == 404)
+        .then(|| {
+            let (_, rest) = message.split_once("Model \"")?;
+            let (identifier, rest) = rest.split_once('"')?;
+            rest.starts_with(" is not supported").then_some(identifier)
+        })
+        .flatten();
+    Some(match model {
+        Some(model) if safe_model_label(model) => {
+            json!({"kind":"model_unavailable","http_status":http_status,"model":model})
+        }
+        Some(_) => json!({"kind":"model_unavailable","http_status":http_status}),
+        None => json!({"kind":"http_error","http_status":http_status}),
+    })
+}
+
 fn observation(
     native: &str,
     turn: &str,
@@ -236,6 +323,11 @@ pub(super) fn project(message: &Value) -> Result<Option<SessionRuntimeEvent>, St
     };
     let mut payload =
         json!({"content":text(&content,64*1024),"label":text(&label,240),"outcome":outcome});
+    if kind == "turn.failed" {
+        if let Some(diagnostic) = turn_failure(&params["turn"]["error"]) {
+            payload["failure"] = diagnostic;
+        }
+    }
     if image_count > 0 {
         // Native rollout payloads can contain image URLs or data URIs. Persist
         // only their count in the managed ledger.
@@ -359,6 +451,40 @@ mod tests {
     use super::*;
 
     #[test]
+    fn model_failure_projection_discards_urls_and_credentials() {
+        for model in [
+            "https://fixture.invalid/token",
+            "sk-fixture-token",
+            "gpt-6-luna",
+        ] {
+            let error = json!({
+                "message":format!("unexpected status 404 Not Found: Model \"{model}\" is not supported by any configured account in this group"),
+                "additionalDetails":"private input and bearer token"
+            });
+            let diagnostic = turn_failure(&error).unwrap();
+            assert!(valid_failure(&diagnostic));
+            assert_eq!(diagnostic["kind"], "model_unavailable");
+            if model == "gpt-6-luna" {
+                assert_eq!(diagnostic["model"], model);
+            } else {
+                assert!(diagnostic.get("model").is_none());
+            }
+            assert!(!diagnostic.to_string().contains("private"));
+        }
+    }
+
+    #[test]
+    fn conversation_service_404_preserves_upstream_status_without_route_credentials() {
+        let diagnostic = turn_failure(&json!({
+            "message": format!("unexpected status 404 Not Found: {}, url: http://127.0.0.1:1234/v1/responses",
+                crate::session_service::service_routes::UPSTREAM_NOT_FOUND),
+            "additionalDetails":"private fixture"
+        })).unwrap();
+        assert_eq!(diagnostic, json!({"kind":"route_not_found","http_status":404}));
+        assert!(valid_failure(&diagnostic));
+    }
+
+    #[test]
     fn context_usage_records_latest_window_without_cumulative_or_private_fields() {
         let mut frame = json!({"method":"thread/tokenUsage/updated","params":{
             "threadId":"thread-1","turnId":"turn-1",
@@ -435,6 +561,31 @@ mod tests {
             "message.assistant" | "tool.completed" | "turn.completed"
         )));
         assert_eq!(snapshot(&thread).unwrap()["active_turn_id"], "turn-1");
+    }
+
+    #[test]
+    fn only_explicit_image_modality_rejection_gets_recovery_code() {
+        for (status, code, message, expected) in [
+            (400, "unsupported_modality", "This model does not support image input.", "image_input_unsupported"),
+            (422, "image_input_not_supported", "credential-like payload omitted", "image_input_unsupported"),
+            (400, "invalid_image_format", "Invalid image format.", "http_error"),
+            (429, "image_input_not_supported", "Rate limit reached.", "http_error"),
+            (504, "timeout", "Timed out submitting image.", "http_error"),
+        ] {
+            let error = json!({"error":{"code":code,"message":message}});
+            let diagnostic = turn_failure(&json!({
+                "message":format!("unexpected status {status} Error: {error}, url: https://private.invalid/?secret=key")
+            })).unwrap();
+            assert_eq!(diagnostic, json!({"kind":expected,"http_status":status}));
+            assert!(valid_failure(&diagnostic));
+        }
+        let body = json!({"type":"error","error":{"code":"himind_image_input_unsupported",
+            "message":crate::session_service::service_routes::IMAGE_NOT_SUPPORTED}});
+        let diagnostic = turn_failure(&json!({"message":body.to_string(),"codexErrorInfo":"other"})).unwrap();
+        assert_eq!(diagnostic, json!({"kind":"image_input_unsupported"}));
+        assert!(valid_failure(&diagnostic));
+        let direct = json!({"error":{"code":"unsupported_modality","message":"This model does not support image input."}});
+        assert_eq!(turn_failure(&json!({"message":direct.to_string(),"codexErrorInfo":"other"})), Some(diagnostic));
     }
 
     #[test]

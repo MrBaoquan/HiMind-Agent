@@ -21,6 +21,7 @@ const JPEG_URI: &str = "data:image/jpeg;base64,";
 const PNG_URI: &str = "data:image/png;base64,";
 const INVALID: &str = "CODEX_IMAGE_INVALID";
 const EXPIRED: &str = "CODEX_IMAGE_SELECTION_EXPIRED";
+pub(crate) const UNSUPPORTED: &str = "CODEX_IMAGE_INPUT_UNSUPPORTED";
 const TTL: Duration = Duration::from_secs(15 * 60);
 
 struct Grant {
@@ -58,6 +59,26 @@ pub(crate) fn paste(session: &str, encoded: &str) -> Result<Value, &'static str>
         _ => return Err(INVALID),
     };
     issue_grant(session, name, &decoded, format)
+}
+
+pub(crate) fn restore(session: &str, data: &str) -> Result<Value, &'static str> {
+    let encoded = data.strip_prefix(PNG_URI).or_else(|| data.strip_prefix(JPEG_URI)).ok_or(INVALID)?;
+    paste(session, encoded)
+}
+
+pub(crate) fn definite_rejection(status: Option<u16>, error: &Value) -> bool {
+    if status.is_some_and(|status| !matches!(status, 400 | 415 | 422)) {
+        return false;
+    }
+    let error = &error["error"];
+    match error["code"].as_str() {
+        Some("image_input_not_supported" | "unsupported_image_modality" | "himind_image_input_unsupported") => true,
+        Some("unsupported_modality") => matches!(
+            error["message"].as_str().map(str::to_ascii_lowercase).as_deref(),
+            Some("this model does not support image input." | "image input is not supported." | "unsupported input modality: image")
+        ),
+        _ => false,
+    }
 }
 
 fn issue_grant(
@@ -117,6 +138,15 @@ pub(crate) fn revoke(session: &str, id: &str) -> Result<(), &'static str> {
         all.remove(id);
     }
     Ok(())
+}
+
+pub(crate) fn has_active_draft(session: &str) -> Result<bool, &'static str> {
+    let Some(all) = GRANTS.get() else {
+        return Ok(false);
+    };
+    let all = all.lock().map_err(|_| INVALID)?;
+    let now = Instant::now();
+    Ok(all.values().any(|grant| grant.session == session && grant.expires > now))
 }
 
 fn decode(bytes: &[u8]) -> Result<(DynamicImage, ImageFormat), &'static str> {

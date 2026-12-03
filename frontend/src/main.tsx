@@ -2232,6 +2232,7 @@ function AgentApp() {
   // The unified conversation page keeps project selection; drafts and reading
   // positions are restored per session when returning from another page.
   const builtinAiContent = <BuiltinAiPage
+      onManageSkills={() => navigate({ page: 'installed', kind: 'skill', capabilityView: 'manage', navigation: 'push' })}
       active={page === 'builtin-ai'}
       conversationStates={workCatalog.conversationStates}
       workspaceTarget={builtinAiWorkspaceRequest.target}
@@ -2440,6 +2441,7 @@ function AgentApp() {
     // 按钮不必为此多转一圈。
     if (page === 'ai') return <AiConnectionsPage
       initialTab={aiConnectionsTab}
+      addServiceRequest={settingsFieldRequest?.id === 'conversation-add-service' ? settingsFieldRequest.revision : undefined}
       onTabChange={setAiConnectionsTab}
       identity={dashboardIdentity}
       dashboardEnabled={dashboardEnabled()}

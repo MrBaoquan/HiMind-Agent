@@ -6,11 +6,16 @@ use std::path::Path;
 
 #[path = "git_workspace_merge.rs"]
 pub(super) mod integration;
+#[path = "git_workspace_lifecycle.rs"]
+pub(super) mod lifecycle;
+#[path = "git_workspace_submodules.rs"]
+pub(super) mod submodules;
 
 #[derive(Debug, Serialize)]
 pub(crate) struct GitWorkspaces {
     workspaces: Vec<GitWorkspace>,
     incomplete: bool,
+    recovery: Vec<lifecycle::Workspace>,
 }
 
 #[derive(Debug, Serialize)]
@@ -22,6 +27,8 @@ struct GitWorkspace {
     locked: bool,
     target_path: Option<String>,
     target_branch: Option<String>,
+    managed_id: Option<String>,
+    independent_clone: bool,
     #[serde(skip)]
     head: Option<String>,
     #[serde(skip)]
@@ -71,6 +78,8 @@ fn parse_worktrees(output: &str) -> Vec<GitWorkspace> {
                 locked: false,
                 target_path: None,
                 target_branch: None,
+                managed_id: None,
+                independent_clone: false,
                 head: None,
                 prunable: false,
             });
@@ -96,9 +105,15 @@ fn read_project(registry: &Registry, project_id: &str) -> Result<GitWorkspaces, 
         return Err("PROJECT_NOT_FOUND".into());
     }
     let bindings = registry.workspaces_of(project_id);
+    let managed = lifecycle::records(project_id);
     let mut result = GitWorkspaces {
         workspaces: Vec::new(),
         incomplete: false,
+        recovery: managed
+            .iter()
+            .filter(|row| row.state != "active")
+            .cloned()
+            .collect(),
     };
     let mut visited = Vec::<String>::new();
     for binding in &bindings {
@@ -176,11 +191,27 @@ fn read_project(registry: &Registry, project_id: &str) -> Result<GitWorkspaces, 
                 .map(|branch| (row.path.clone(), branch.clone()))
         });
         for mut row in rows.drain(..) {
+            if let Some(managed) = managed
+                .iter()
+                .find(|managed| managed.state == "active" && paths_equal(&managed.path, &row.path))
+            {
+                row.managed_id = Some(managed.id.clone());
+                row.independent_clone = managed.clone;
+                if managed.clone {
+                    row.main = false;
+                    row.target_path = Some(managed.source.clone());
+                    row.target_branch =
+                        read_git(&managed.source, &["symbolic-ref", "--short", "HEAD"], 2048)
+                            .ok()
+                            .flatten()
+                            .map(|branch| branch.trim_end().to_owned());
+                }
+            }
             row.external = !bindings
                 .iter()
                 .any(|binding| paths_equal(&binding.path, &row.path));
             if !row.main {
-                if let Some((path, branch)) = &target {
+                if let Some((path, branch)) = target.as_ref().filter(|_| !row.independent_clone) {
                     row.target_path = Some(path.clone());
                     row.target_branch = Some(branch.clone());
                 }
@@ -204,6 +235,46 @@ pub(crate) fn list(project_id: &str) -> Result<GitWorkspaces, String> {
 
 pub(crate) fn status(project_id: &str, path: &str) -> Result<GitWorkspaceStatus, String> {
     inspect(&list(project_id)?, path)
+}
+
+pub(super) fn archive_safe(project: Option<&str>, workspace: Option<&str>) -> Result<bool, String> {
+    let Some(workspace) = workspace else {
+        return Ok(true);
+    };
+    if !Path::new(workspace).is_dir() {
+        return Ok(false);
+    }
+    if project.is_some_and(|project| {
+        lifecycle::records(project).iter().any(|record| {
+            record.clone && record.state == "active" && paths_equal(workspace, &record.path)
+        })
+    }) {
+        return Ok(false);
+    }
+    let Some(top) = git_path(workspace, "--show-toplevel")? else {
+        return Ok(true);
+    };
+    if workspace_browser::changes(&top)?.has_changes() {
+        return Ok(false);
+    }
+    let branch = integration::text(&top, &["symbolic-ref", "--short", "HEAD"]).ok();
+    let main = read_git(&top, &["worktree", "list", "--porcelain"], 512 * 1024)?
+        .and_then(|text| parse_worktrees(&text).into_iter().next())
+        .is_some_and(|row| paths_equal(&row.path, &top));
+    if main && branch.is_some() {
+        let upstream = integration::run(&top, &["rev-parse", "--verify", "@{upstream}"], 2048)?;
+        if !upstream.status.success() {
+            // A repository without remotes can be fully local.
+            return Ok(integration::text(&top, &["remote"])?.trim().is_empty());
+        }
+        let counts = integration::text(&top, &["rev-list", "--count", "@{upstream}..HEAD"])?;
+        return Ok(counts.trim() == "0");
+    }
+    let Some(project) = project else {
+        return Ok(false);
+    };
+    let head = integration::oid(&top, &["rev-parse", "HEAD"])?;
+    integration::fully_integrated(project, &top, &head)
 }
 
 fn inspect(inventory: &GitWorkspaces, path: &str) -> Result<GitWorkspaceStatus, String> {

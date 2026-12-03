@@ -206,29 +206,62 @@ fn failed_text_turn_allows_new_request_on_same_thread() {
 }
 
 #[test]
-fn system_error_keeps_tool_enabled_thread_closed_before_dispatch() {
+fn system_error_recovers_same_thread_after_model_rejection_in_full_access() {
     let _lock = crate::store::paths::test_env_lock();
     let fixture = Fixture::new(false);
     let (_process, _launch, execute) = fixture.start(None).unwrap();
-    let (session, _) = fixture.created(&execute);
-
-    std::fs::write(fixture.root.join("fail-next-turn"), "").unwrap();
-    fixture
-        .send(&execute, &session, "tool-mode-failed")
-        .unwrap();
+    let (session, _) = fixture.create_with_access(&execute, "full_access");
+    let send = |id, model| {
+        execute(json!({
+            "operation":"send","session_id":session.session_id,"content":"synthetic RPC input",
+            "request_id":id,"model_id":model
+        }))
+    };
+    let first = send("first-failed-turn", "gpt-6-luna").unwrap();
+    assert_eq!(first["result"]["value"]["turn_id"], "first-failed-turn");
+    execute(json!({"operation":"snapshot","session_id":session.session_id})).unwrap();
+    let ledger = crate::store::local_runs::LocalRunLedger::new(fixture.ledger().path().to_owned());
+    let failed = ledger.session_turn_state(&session.session_id).unwrap();
+    assert_eq!(failed["outcome"], "turn.failed");
     assert_eq!(
-        fixture
-            .send(&execute, &session, "tool-mode-retry")
-            .unwrap_err(),
-        "CODEX_THREAD_UNAVAILABLE"
+        failed["failure"],
+        json!({"kind":"model_unavailable","http_status":404,"model":"gpt-6-luna"})
     );
+    assert!(!failed.to_string().contains("fixture-secret"));
+    let second = send("fresh-retry-turn", "gpt-6.2-sol").unwrap();
+    assert_eq!(second["result"]["value"]["turn_id"], "fresh-retry-turn");
+    execute(json!({"operation":"snapshot","session_id":session.session_id})).unwrap();
+    assert_eq!(
+        ledger.session_turn_state(&session.session_id).unwrap()["outcome"],
+        "turn.completed"
+    );
+    let calls = std::fs::read_to_string(fixture.root.join("calls.jsonl")).unwrap();
+    let turns: Vec<_> = calls
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).unwrap())
+        .filter(|call| call["method"] == "turn/start")
+        .collect();
+    assert_eq!(turns.len(), 2);
+    assert_eq!(
+        turns[0]["params"]["threadId"],
+        turns[1]["params"]["threadId"]
+    );
+    assert_eq!(
+        turns[0]["params"]["sandboxPolicy"],
+        turns[1]["params"]["sandboxPolicy"]
+    );
+    assert_eq!(
+        turns[0]["params"]["approvalPolicy"],
+        turns[1]["params"]["approvalPolicy"]
+    );
+    assert_eq!(turns[1]["params"]["model"], "gpt-6.2-sol");
     assert_eq!(
         fixture
             .methods()
             .iter()
             .filter(|method| *method == "turn/start")
             .count(),
-        1
+        2
     );
 }
 
@@ -538,6 +571,7 @@ fn unbound_history_stays_unbound_and_cannot_issue_native_reads_or_sends() {
                 model_id: None,
                 execution_access: None,
                 skill_references: None,
+                service_route: None,
             }
         )
         .unwrap_err(),
@@ -761,12 +795,14 @@ case 'thread/read':return reply(m.id,{thread:{...meta,turns}});
 case 'thread/resume':meta.status={type:'idle'};return reply(m.id,{thread:meta});
 case 'turn/start':{
  if(m.params.threadId!==meta.id)throw Error('wrong native thread');
- const failed=fs.existsSync(path.join(root,'fail-next-turn'));
+ const badModel=m.params.model==='gpt-6-luna';
+ const failed=badModel||fs.existsSync(path.join(root,'fail-next-turn'));
  const turn={id:m.params.clientUserMessageId,status:'inProgress',items:[]};turns.push(turn);
  emit({method:'turn/started',params:{threadId:meta.id,turn}});reply(m.id,{turn});
  if(!fs.existsSync(path.join(root,'hold'))){
    meta.status={type:failed?'systemError':'idle'};
    turn.status=failed?'failed':'completed';
+   if(badModel)turn.error={message:'unexpected status 404 Not Found: Model "gpt-6-luna" is not supported by any configured account in this group. url: https://fixture.invalid/responses?token=fixture-secret',additionalDetails:'fixture-secret'};
    emit({method:'turn/completed',params:{threadId:meta.id,turn}});
  }else{meta.status={type:'systemError'};}return;}
 case 'turn/interrupt':return reply(m.id,{});

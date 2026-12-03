@@ -46,7 +46,7 @@ export function managedConversation(events: ManagedEvent[]) {
     if (['message.user', 'message.assistant'].includes(event.event_type)) {
       messages.push(record);
       entries.push(record);
-    } else if (['tool.started', 'tool.completed', 'host.workflow_artifact', 'context.compaction.completed'].includes(event.event_type)) {
+    } else if (['tool.started', 'tool.completed', 'host.workflow_artifact', 'host.executor.switched', 'host.service.switched', 'context.compaction.completed'].includes(event.event_type)) {
       entries.push(record);
     }
   }
@@ -90,6 +90,21 @@ export function pairManagedActivities(entries: ManagedEvent[]) {
 export function managedError(reason: unknown): { message: string; detail: string } {
   const detail = String(reason).replace(/^Error:\s*/, '');
   const hints: Array<[string, string]> = [
+    ['SESSION_AI_SERVICE_CHANGED', '服务配置已更新。请重新选用服务，再重试未送达的消息。'],
+    ['SESSION_AI_SERVICE_MODEL_UNAVAILABLE', '该模型已从服务目录移除。请选择另一个模型。'],
+    ['SESSION_AI_SERVICE_UNAVAILABLE', '服务或凭据不可用。请在 AI 服务中检查后重试。'],
+    ['SESSION_AI_SERVICE_PROTOCOL_UNSUPPORTED', 'Codex 需要 OpenAI 兼容的服务端点。'],
+    ['SESSION_AI_SERVICE_EXECUTOR_UNSUPPORTED', '当前执行器不支持会话级服务绑定。'],
+    ['SESSION_AI_SERVICE_HANDOFF_FAILED', '服务交接未完成，原消息未送达。可以重新选用服务后重试。'],
+    ['SESSION_AI_SERVICE_BINDING_CHANGED', '执行器服务绑定核对失败。请重新选用服务。'],
+    ['SESSION_SWITCH_DRAIN_QUEUE', '请先完成当前轮次并处理待派发或待核对的消息。切换将用于之后发送的消息。'],
+    ['SESSION_SWITCH_DELIVERY_PENDING', '交接或首条消息待核对。请先核对原请求。'],
+    ['SESSION_SWITCH_SKILL_REVIEW_REQUIRED', '目标执行器无法接收 Codex 技能引用。请核对草稿中的技能后再发送。'],
+    ['SESSION_SWITCH_ATTACHMENTS_REQUIRE_RESELECT', '请先移除当前附件和引用，完成切换后重新添加。'],
+    ['SESSION_SWITCH_CREATE_PENDING', '下一执行器尚未接纳消息。请核对切换状态，草稿已保留。'],
+    ['SESSION_SWITCH_ACCESS_UNSUPPORTED', '目标执行器目前无法提供相同的访问权限。'],
+    ['SESSION_SWITCH_HANDOFF_TOO_LONG', '交接记录和新消息合计超过长度上限。请缩短后重试。'],
+    ['SESSION_ORGANIZATION_BUSY', '请先完成当前轮次并处理待派发或待核对的消息。'],
     ['session access migration', '会话存储升级失败，请更新 Agent 后重新读取。已有对话和草稿保留。'],
     ['SESSION_STEER_UNAVAILABLE', '当前连接尚未提供轮次追加，请保留草稿。'],
     ['SESSION_STEER_REJECTED', '当前轮次未接受追加，草稿已保留。'],
@@ -145,6 +160,7 @@ export function managedError(reason: unknown): { message: string; detail: string
     ['SESSION_EXECUTION_ACCESS_CONFLICT', '对话权限不一致，请核对原对话或新建。'],
     ['SESSION_EXECUTION_ACCESS_IMMUTABLE', '已有对话不能切换工具权限，请按所需权限新建对话。'],
     ['CODEX_IMAGE_INVALID', '无法使用这张图片。请选择 PNG 或 JPEG 图片，并确认文件尺寸和分辨率符合限制。'],
+    ['CODEX_IMAGE_INPUT_UNSUPPORTED', '所选模型不支持图片输入。'],
     ['CODEX_IMAGE_MESSAGE_TOO_LONG', '附带图片时，正文和批注最多 16000 字。请缩短内容或移除图片。'],
     ['CODEX_IMAGE_OUTSIDE_WORKSPACE', '图片必须位于当前项目工作区内。'],
     ['CODEX_IMAGE_PLATFORM_UNAVAILABLE', '当前平台暂不支持安全的图片文件选择。'],

@@ -34,20 +34,23 @@ pub(super) fn turn_state(
          ORDER BY sequence DESC LIMIT 1", params![id,head], |row| Ok((row.get(0)?,row.get(1)?)),
     ).optional()?;
     let (started, turn) = start.unwrap_or((0, None));
-    let terminal: Option<(String,Option<String>)> = connection.query_row(
+    let terminal: Option<(String,Option<String>,Option<String>)> = connection.query_row(
         "SELECT json_extract(payload_json,'$.event_type'),
          CASE WHEN json_extract(payload_json,'$.payload.outcome') IN ('unknown','authentication_required')
-         THEN json_extract(payload_json,'$.payload.outcome') ELSE NULL END FROM managed_session_events e
+         THEN json_extract(payload_json,'$.payload.outcome') ELSE NULL END,
+         CASE WHEN json_type(payload_json,'$.payload.failure')='object'
+         THEN json_extract(payload_json,'$.payload.failure') ELSE NULL END FROM managed_session_events e
          WHERE e.session_id=?1 AND sequence>?2 AND sequence<=?3
          AND (?4 IS NULL OR json_extract(payload_json,'$.turn_id')=?4)
          AND NOT EXISTS(SELECT 1 FROM managed_session_reverted_turns r
              WHERE r.session_id=e.session_id AND r.turn_id=json_extract(e.payload_json,'$.turn_id'))
          AND json_extract(payload_json,'$.event_type') IN ('turn.completed','turn.canceled','turn.failed')
-         ORDER BY sequence DESC LIMIT 1",params![id,started,head,turn],|row| Ok((row.get(0)?,row.get(1)?)),
+         ORDER BY sequence DESC LIMIT 1",params![id,started,head,turn],|row| Ok((row.get(0)?,row.get(1)?,row.get(2)?)),
     ).optional()?;
-    let (outcome, detail) = terminal.unwrap_or_default();
+    let (outcome, detail, failure) = terminal.unwrap_or_default();
+    let failure = failure.and_then(|value| serde_json::from_str::<Value>(&value).ok());
     Ok(
-        json!({"as_of_sequence":head,"turn_id":turn,"active_turn":if outcome.is_empty(){turn.clone().unwrap_or_default()}else{String::new()},"outcome":outcome,"outcome_detail":detail}),
+        json!({"as_of_sequence":head,"turn_id":turn,"active_turn":if outcome.is_empty(){turn.clone().unwrap_or_default()}else{String::new()},"outcome":outcome,"outcome_detail":detail,"failure":failure}),
     )
 }
 
