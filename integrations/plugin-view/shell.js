@@ -15,8 +15,77 @@ const invoke = (action) => {
   if (!bridge) return Promise.reject(new Error('窗口桥接暂不可用'));
   return bridge('plugin_view_window_action', {action});
 };
+let presentation = 'detached', visible = true, dirty = false;
+let supported = ['detached'];
+const dirtySources = new Map();
+let dirtySync = Promise.resolve();
+const presentationListeners = new Set(), visibilityListeners = new Set();
+const self = request => {
+  const bridge = window.__TAURI_INTERNALS__?.invoke;
+  return bridge ? bridge('plugin_view_self', {request}) : Promise.reject(new Error('应用桥接暂不可用'));
+};
+function hostUpdate(state) {
+  if (!state) return;
+  const previous = presentation, wasVisible = visible;
+  presentation = state.presentation; visible = state.visible; dirty = state.dirty;
+  if (Array.isArray(state.supported)) supported = state.supported.filter(mode => ['embedded','detached'].includes(mode));
+  document.documentElement.dataset.himindPresentation = presentation;
+  if (host) host.dataset.presentation = presentation;
+  const dock = shadow?.querySelector('.dock');
+  if (dock) dock.hidden = !supported.includes('embedded');
+  if (previous !== presentation) presentationListeners.forEach(listener => { try { listener(presentation); } catch {} });
+  if (wasVisible !== visible) visibilityListeners.forEach(listener => { try { listener(visible); } catch {} });
+}
+Object.defineProperty(window, '__himindHostUpdate', {value: hostUpdate, configurable: false, writable: false});
 const api = Object.freeze({
   version: 1,
+  resourceUrl(value, fallbackMime = 'application/octet-stream') {
+    if(value?.stream_url){
+      const url=new URL(value.stream_url);
+      if(url.protocol!=='http:' || url.hostname!=='127.0.0.1' || !url.port || url.username || url.password || url.pathname!=='/plugin-media' || !url.searchParams.get('ticket') || (metadata.media_base && url.origin!==new URL(metadata.media_base).origin)) throw new Error('无效的宿主资源地址');
+      return url.href;
+    }
+    if(!value?.base64)throw new Error(value?.blockers?.map(item=>item.message).filter(Boolean).join('；')||'素材内容暂不可用');
+    if(value.base64.length>Math.ceil(8*1024*1024/3)*4)throw new Error('内联资源超过上限，请使用宿主资源引用');
+    const bytes=Uint8Array.from(atob(value.base64),character=>character.charCodeAt(0));
+    return URL.createObjectURL(new Blob([bytes],{type:value.mime||fallbackMime}));
+  },
+  releaseResource(url) {if(typeof url==='string' && url.startsWith('blob:'))URL.revokeObjectURL(url);},
+  async submitJob(capabilityId,input={},options={}) {
+    if(!options.requestId && !input.request_id)throw new Error('作业提交需要稳定的请求 ID');
+    if(options.requestId && input.request_id && options.requestId!==input.request_id)throw new Error('作业请求 ID 不一致');
+    return api.callCapability(capabilityId,{...input,request_id:input.request_id||options.requestId},options);
+  },
+  async callCapability(capabilityId, input = {}, options = {}) {
+    const bridge = window.__TAURI_INTERNALS__?.invoke;
+    if (!bridge) throw new Error('应用桥接暂不可用');
+    const signal = options.signal;
+    if (signal?.aborted) throw new DOMException('Aborted', 'AbortError');
+    const requestId = typeof crypto.randomUUID === 'function' ? crypto.randomUUID()
+      : 'request_' + Array.from(crypto.getRandomValues(new Uint8Array(16)),byte=>byte.toString(16).padStart(2,'0')).join('');
+    let settled = false;
+    const cancel = () => { if (!settled) void bridge('cancel_plugin_view_capability', {requestId}).catch(() => {}); };
+    signal?.addEventListener('abort', cancel, {once:true});
+    try {
+      const result = await bridge('invoke_plugin_view_capability', {capabilityId, input, requestId});
+      if (signal?.aborted) throw new DOMException('Aborted', 'AbortError');
+      return result;
+    } catch (error) {
+      if (signal?.aborted) throw new DOMException('Aborted', 'AbortError');
+      throw error;
+    } finally { settled = true; signal?.removeEventListener('abort', cancel); }
+  },
+  async watchJob({capabilityId, input, onChange, signal}) {
+    let cursor = 0;
+    while (!signal?.aborted) {
+      const result = await api.callCapability(capabilityId, {...input, cursor, wait_seconds:15}, {signal});
+      if (result?.schema !== 'himind.plugin-job.v1' || !Number.isSafeInteger(result.cursor) || result.cursor < 0 || !result.job) throw new Error('作业事件协议不匹配');
+      cursor = result.cursor;
+      onChange?.(result.job, result.events || []);
+      if (result.terminal) return result.job;
+    }
+    throw new DOMException('Aborted', 'AbortError');
+  },
   begin(text) { if (phase === 'ready') return; explicit = true; if (text) message = String(text).slice(0, 160); paint(); },
   update(text) { if (phase === 'ready' || phase === 'failed') return; message = String(text || '').slice(0, 160); paint(); },
   ready() {
@@ -34,6 +103,22 @@ const api = Object.freeze({
     failure = failure.slice(0, 400); phase = 'failed'; paint();
   },
   get state() { return phase; },
+  get presentation() { return presentation; },
+  get visible() { return visible; },
+  get dirty() { return dirty; },
+  get supported() { return Object.freeze([...supported]); },
+  onPresentationChange(listener) { presentationListeners.add(listener); return () => presentationListeners.delete(listener); },
+  onVisibilityChange(listener) { visibilityListeners.add(listener); return () => visibilityListeners.delete(listener); },
+  async setDirty(value, source = 'default') {
+    dirtySources.set(String(source), Boolean(value));
+    dirtySync = dirtySync.catch(() => {}).then(async () => {
+      const next = [...dirtySources.values()].some(Boolean);
+      if (next !== dirty) hostUpdate(await self({action:'dirty',dirty:next}));
+    });
+    return dirtySync;
+  },
+  async detach() { hostUpdate(await self({action:'detach'})); },
+  async attach() { hostUpdate(await self({action:'attach'})); },
 });
 Object.defineProperty(window, 'HiMindView', {value: api, configurable: false, writable: false});
 
@@ -153,6 +238,7 @@ function mount() {
   mounted = true;
   host = document.createElement('himind-plugin-shell');
   host.id = 'himind-plugin-shell';
+  host.dataset.presentation = presentation;
   host.style.cssText = 'position:fixed!important;inset:0!important;width:auto!important;height:auto!important;margin:0!important;padding:0!important;border:0!important;overflow:visible!important;background:transparent!important;z-index:2147483647!important;pointer-events:none!important;';
   shadow = host.attachShadow({mode: 'open'});
   const style = document.createElement('style');
@@ -169,7 +255,16 @@ function mount() {
   shadow.querySelector('.signature img').src = metadata.brand;
   const layout = document.createElement('style');
   layout.id = 'himind-plugin-viewport-style';
-  layout.textContent = 'html{--himind-titlebar-height:48px;--himind-viewport-height:calc(100dvh - 48px);overflow:hidden!important}body{position:absolute!important;inset:48px 0 0!important;box-sizing:border-box!important;height:var(--himind-viewport-height)!important;min-height:0!important;margin:0!important;transform:translateZ(0)}body>himind-plugin-viewport{box-sizing:border-box;display:inherit;flex:1;flex-flow:inherit;justify-content:inherit;align-items:inherit;align-content:inherit;grid-template-columns:inherit;grid-template-rows:inherit;gap:inherit;width:100%;height:100%;min-width:0;min-height:0;overflow:auto}';
+  layout.textContent = 'html{--himind-titlebar-height:48px;--himind-viewport-height:calc(100dvh - var(--himind-titlebar-height));overflow:hidden!important}html[data-himind-presentation="embedded"]{--himind-titlebar-height:0px}body{position:absolute!important;inset:var(--himind-titlebar-height) 0 0!important;box-sizing:border-box!important;height:var(--himind-viewport-height)!important;min-height:0!important;margin:0!important;transform:translateZ(0)}body>himind-plugin-viewport{box-sizing:border-box;display:inherit;flex:1;flex-flow:inherit;justify-content:inherit;align-items:inherit;align-content:inherit;grid-template-columns:inherit;grid-template-rows:inherit;gap:inherit;width:100%;height:100%;min-width:0;min-height:0;overflow:auto}';
+  if (metadata.hosted) {
+    const dock = document.createElement('button');
+    dock.type = 'button'; dock.className = 'caption dock'; dock.title = '收回主窗口'; dock.setAttribute('aria-label',dock.title);
+    dock.hidden = !supported.includes('embedded');
+    dock.innerHTML = '<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><rect x="3" y="3" width="18" height="18" rx="2"/><path d="M9 3v18m8-12-3 3 3 3"/></svg>';
+    dock.addEventListener('click', async () => { if (dock.disabled) return; dock.disabled = true; try { await api.attach(); } catch (error) { commandError(error); } finally { dock.disabled = false; } });
+    shadow.querySelector('.controls').prepend(dock);
+    void self({action:'state'}).then(hostUpdate).catch(() => {});
+  }
   document.documentElement.append(layout, host);
   savedFocus = document.activeElement;
   shadow.addEventListener('click', event => {

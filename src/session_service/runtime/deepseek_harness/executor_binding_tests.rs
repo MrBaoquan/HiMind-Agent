@@ -38,14 +38,22 @@ impl Fixture {
         std::fs::write(&script,r#"const fs=require('node:fs'),rl=require('node:readline');
 const [backend,log,version]=process.argv.slice(2);
 const config={sessionId:process.env.ACP_TEST_NATIVE_ID||'native-fixture',configOptions:[{id:'mode',currentValue:'build',options:[{value:'build'}]}]};
+function catalog(sessionId,availableCommands) {
+ process.stdout.write(JSON.stringify({jsonrpc:'2.0',method:'session/update',params:{sessionId,update:{sessionUpdate:'available_commands_update',availableCommands}}})+'\n');
+}
 rl.createInterface({input:process.stdin}).on('line',line=>{
- const request=JSON.parse(line);fs.appendFileSync(log,JSON.stringify({method:request.method,pid:process.pid})+'\n');
+ const request=JSON.parse(line);fs.appendFileSync(log,JSON.stringify({method:request.method,pid:process.pid,prompt:request.params?.prompt})+'\n');
  if(request.id===undefined)return;
  let result={};
  if(request.method==='initialize')result={protocolVersion:1,agentInfo:{name:backend==='opencode'?'OpenCode':'deepseek-harness-acp',version:fs.readFileSync(version,'utf8')},agentCapabilities:{sessionCapabilities:{resume:{},close:{}}}};
  else if(['session/new','session/resume'].includes(request.method))result=config;
  else if(request.method==='session/prompt')result={stopReason:'end_turn'};
+ if(request.method==='session/resume'){
+  catalog(config.sessionId,[{name:'summarize',description:'Summarize',input:{hint:'topic'}}]);
+  catalog('other-native',[{name:'foreign',description:'Wrong session'}]);
+ }
  process.stdout.write(JSON.stringify({jsonrpc:'2.0',id:request.id,result})+'\n');
+ if(request.method==='session/resume'&&fs.existsSync(log+'.withdraw'))catalog(config.sessionId,[]);
 });"#).unwrap();
         let workspace = crate::workspace_registry::normalize_path(&root.to_string_lossy()).unwrap();
         let installation = Installation::protocol_fixture(
@@ -188,6 +196,73 @@ fn managed_acp_real_create_reopen_and_resume_keep_exact_binding_and_original_tur
 }
 
 #[test]
+fn managed_acp_command_checks_session_catalog_again_before_sending_native_prompt() {
+    for backend in [Backend::Harness, Backend::OpenCode] {
+        let fixture = Fixture::new(backend, false);
+        let owner = fixture.owner();
+        let created = owner
+            .dispatch(json!({"operation":"create","execution_access":"read_only"}))
+            .unwrap();
+        let executor = serde_json::from_value(created["executor_binding"].clone()).unwrap();
+        let session = crate::session_service::register_managed_session_with_executor(
+            &owner.ledger,
+            backend.provider(),
+            &fixture.workspace,
+            None,
+            created["provider_session_id"].as_str().unwrap(),
+            Some("read_only"),
+            Some(&executor),
+        )
+        .unwrap();
+        let list = || {
+            owner
+                .dispatch(json!({"operation":"commands","session_id":session.session_id}))
+                .unwrap()
+        };
+        let catalog = list();
+        assert_eq!(catalog.as_array().unwrap().len(), 1);
+        assert_eq!(catalog[0]["name"], "summarize");
+        let revision = catalog[0]["revision"].as_str().unwrap();
+        let command = |request_id: &str| {
+            owner.dispatch(json!({"operation":"command",
+            "session_id":session.session_id,"content":"/summarize work","request_id":request_id,
+            "catalog_revision":revision}))
+        };
+        let wait_for_idle = || {
+            let until = Instant::now() + Duration::from_secs(5);
+            while !owner.active.lock().unwrap().is_empty() {
+                assert!(Instant::now() < until, "ACP fixture turn did not settle");
+                thread::sleep(Duration::from_millis(10));
+            }
+        };
+        command("fixture-native-command").unwrap();
+        wait_for_idle();
+        let withdrawal = fixture.log.with_extension("jsonl.withdraw");
+        std::fs::write(withdrawal, "").unwrap();
+        assert_eq!(list(), json!([]));
+        assert_eq!(
+            command("fixture-withdrawn-command").unwrap_err(),
+            "SESSION_COMMAND_STALE"
+        );
+        wait_for_idle();
+        owner
+            .dispatch(json!({"operation":"send", "session_id":session.session_id,
+            "content":"/summarize work","request_id":"fixture-literal-command"}))
+            .unwrap();
+        wait_for_idle();
+        let prompts: Vec<_> = fixture
+            .calls()
+            .into_iter()
+            .filter_map(|call| call["prompt"][0]["text"].as_str().map(str::to_owned))
+            .collect();
+        assert_eq!(
+            prompts,
+            ["/summarize work", "User message:\n/summarize work"]
+        );
+    }
+}
+
+#[test]
 fn managed_opencode_242_rejects_unverified_old_session_before_dispatch() {
     let fixture = Fixture::new(Backend::OpenCode, false);
     std::fs::write(&fixture.version, "2.4.2").unwrap();
@@ -213,6 +288,9 @@ fn managed_opencode_242_rejects_unverified_old_session_before_dispatch() {
             "opencode-unverified",
             "request-unverified",
             "synthetic prompt must stay local",
+            None,
+            None,
+            &Mutex::new(approvals::Approvals::default()),
             controls,
             &delivered,
             ExecutionAccess::ReadOnly,

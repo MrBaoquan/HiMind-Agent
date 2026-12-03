@@ -8,13 +8,18 @@ use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::PathBuf;
 use std::process::Stdio;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{mpsc, LazyLock};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+mod performance;
+pub(crate) mod registry_snapshot;
+mod resident;
+pub(crate) mod scheduler;
+pub(crate) use registry_snapshot::get as registry_snapshot;
+
 static REQUEST_SEQUENCE: AtomicU64 = AtomicU64::new(1);
-static ACTIVE_INVOCATIONS: AtomicUsize = AtomicUsize::new(0);
 const DEFAULT_MAX_PLUGIN_INVOCATIONS: usize = 8;
 static MAX_PLUGIN_INVOCATIONS: LazyLock<usize> = LazyLock::new(|| {
     let configured = env::var("HIMIND_AGENT_MAX_PLUGIN_INVOCATIONS").ok();
@@ -28,6 +33,7 @@ const PLUGIN_TIMEOUT: Duration = Duration::from_secs(30);
 /// 默认 16 MiB，并可用 `HIMIND_AGENT_MAX_PLUGIN_RESPONSE_BYTES` 覆盖；真正的超大传输应
 /// 由能力改成分页或返回引用，而不是继续抬高上限。
 const DEFAULT_MAX_PLUGIN_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
+const MAX_PLUGIN_REQUEST_BYTES: usize = 8 * 1024 * 1024;
 const MAX_PLUGIN_STDERR_BYTES: usize = 64 * 1024;
 const PLUGIN_EXIT_GRACE_PERIOD: Duration = Duration::from_secs(2);
 
@@ -36,25 +42,6 @@ fn parse_plugin_invocation_limit(configured: Option<&str>) -> usize {
         .and_then(|value| value.trim().parse::<usize>().ok())
         .filter(|limit| *limit > 0)
         .unwrap_or(DEFAULT_MAX_PLUGIN_INVOCATIONS)
-}
-
-struct ActiveInvocationGuard<'a>(&'a AtomicUsize);
-
-impl<'a> ActiveInvocationGuard<'a> {
-    fn try_acquire(active: &'a AtomicUsize, limit: usize) -> Option<Self> {
-        active
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |count| {
-                (count < limit).then(|| count + 1)
-            })
-            .ok()
-            .map(|_| Self(active))
-    }
-}
-
-impl Drop for ActiveInvocationGuard<'_> {
-    fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::Release);
-    }
 }
 
 /// "最近失败"作为降级信号的有效窗口。
@@ -420,6 +407,22 @@ pub(crate) struct PluginViewContribution {
     /// Exact IDs or trailing `.*` namespace patterns; management namespaces are rejected.
     #[serde(default)]
     pub external_capabilities: Vec<String>,
+    /// Opt-in to the single-instance native host. Omitted views stay standalone.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub presentation: Option<PluginViewPresentation>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct PluginViewPresentation {
+    pub default: PluginViewMode,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum PluginViewMode {
+    Embedded,
+    Detached,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -881,6 +884,11 @@ pub(crate) fn record_capability_conflict(plugin: &PluginRegistryItem, detail: &s
 }
 
 pub(crate) fn scan_plugins() -> Result<Vec<PluginRegistryItem>, Box<dyn Error>> {
+    Ok(registry_snapshot()?.items.clone())
+}
+
+fn scan_plugins_uncached() -> Result<Vec<PluginRegistryItem>, Box<dyn Error>> {
+    let mut trace = performance::Trace::new("plugin.registry.scan", "", "");
     let mut items = builtin_plugin_items();
     let builtin_ids: std::collections::HashSet<String> =
         items.iter().map(|item| item.id.clone()).collect();
@@ -945,6 +953,8 @@ pub(crate) fn scan_plugins() -> Result<Vec<PluginRegistryItem>, Box<dyn Error>> 
             break;
         }
     }
+    trace.value("plugins", items.len());
+    trace.outcome("ok");
     Ok(items)
 }
 
@@ -1519,9 +1529,7 @@ fn builtin_plugin(
 }
 
 pub(crate) fn find_plugin(plugin_id: &str) -> Result<Option<PluginRegistryItem>, Box<dyn Error>> {
-    Ok(scan_plugins()?
-        .into_iter()
-        .find(|item| item.id == plugin_id))
+    Ok(registry_snapshot()?.plugin(plugin_id).cloned())
 }
 
 pub(crate) fn plugin_view_entry(
@@ -1940,20 +1948,14 @@ pub(crate) fn invoke_plugin_capability(
     trusted_dashboard_url: Option<&str>,
     extra_env: &[(String, String)],
 ) -> Result<Value, Box<dyn Error>> {
-    let plugin = scan_plugins()?
-        .into_iter()
-        .find(|item| {
-            item.enabled
-                && item.runtime == "process-jsonrpc-stdio"
-                && item
-                    .capabilities
-                    .iter()
-                    .any(|capability| capability.id == capability_id)
-        })
+    let snapshot = registry_snapshot()?;
+    let plugin = snapshot
+        .owner(capability_id)
+        .filter(|item| item.runtime == "process-jsonrpc-stdio")
         .ok_or_else(|| format!("plugin capability not found: {capability_id}"))?;
 
     invoke_plugin_capability_for_item(
-        &plugin,
+        plugin,
         capability_id,
         input,
         trusted_dashboard_url,
@@ -2022,12 +2024,13 @@ pub(crate) fn invoke_plugin_capability_for_plugin(
     trusted_dashboard_url: Option<&str>,
     extra_env: &[(String, String)],
 ) -> Result<Value, Box<dyn Error>> {
-    let plugin = scan_plugins()?
-        .into_iter()
-        .find(|item| item.id == plugin_id && item.enabled)
+    let snapshot = registry_snapshot()?;
+    let plugin = snapshot
+        .plugin(plugin_id)
+        .filter(|item| item.enabled)
         .ok_or_else(|| format!("plugin not found or unavailable: {plugin_id}"))?;
     invoke_plugin_capability_for_item(
-        &plugin,
+        plugin,
         capability_id,
         input,
         trusted_dashboard_url,
@@ -2042,19 +2045,37 @@ fn invoke_plugin_capability_for_item(
     trusted_dashboard_url: Option<&str>,
     extra_env: &[(String, String)],
 ) -> Result<Value, Box<dyn Error>> {
+    let mut trace = performance::Trace::new("plugin.invocation", &plugin.id, capability_id);
+    let _scope = scheduler::ensure_scope();
     let capability = plugin
         .capabilities
         .iter()
         .find(|capability| capability.id == capability_id)
         .ok_or_else(|| format!("plugin capability not found: {capability_id}"))?;
     validate_input_schema(&capability.input_schema, &input)?;
+    trace.mark("schema");
     // 环境不满足时在宿主侧直接阻断：这是「这台机器还缺工具」，不是插件故障，
     // 因此不计入插件健康计数（否则连续几次会把插件熔断）。
     crate::environment::preflight(&plugin.id, &plugin.environment)?;
+    trace.mark("preflight");
     let timeout = plugin_invocation_timeout(capability, &input);
     let _active_invocation =
-        ActiveInvocationGuard::try_acquire(&ACTIVE_INVOCATIONS, *MAX_PLUGIN_INVOCATIONS)
-            .ok_or("plugin invocation limit reached")?;
+        scheduler::acquire(&plugin.id, timeout, capability_id.ends_with(".watch"))
+            .map_err(|error| Box::<dyn Error>::from(error))?;
+    scheduler::check_cancelled()?;
+    trace.mark("admission");
+
+    // Admission may wait. Never execute an old permission/health/installation
+    // snapshot or reuse credentials prepared for a different plugin revision.
+    let snapshot = registry_snapshot()?;
+    let current = snapshot
+        .plugin(&plugin.id)
+        .filter(|item| item.enabled)
+        .ok_or("plugin became unavailable while queued")?;
+    if serde_json::to_value(current)? != serde_json::to_value(plugin)? {
+        return Err("plugin registry changed while queued; retry authorization".into());
+    }
+    let timeout = scheduler::remaining(timeout)?;
 
     let result = invoke_plugin_process(
         &plugin,
@@ -2065,6 +2086,7 @@ fn invoke_plugin_capability_for_item(
         extra_env,
         timeout,
     );
+    trace.mark("process");
     let health_root = plugin_health_root(
         std::path::Path::new(&plugin.path),
         plugin.development,
@@ -2078,10 +2100,12 @@ fn invoke_plugin_capability_for_item(
             .downcast_ref::<PluginInvocationError>()
             .map(PluginInvocationError::records_health)
             .unwrap_or(true);
-        if records {
+        if records && scheduler::check_cancelled().is_ok() {
             record_plugin_failure(&health_root, &error.to_string());
         }
     }
+    trace.mark("health");
+    trace.outcome(if result.is_ok() { "ok" } else { "failed" });
     result
 }
 
@@ -2137,6 +2161,8 @@ fn invoke_plugin_process(
     extra_env: &[(String, String)],
     timeout: Duration,
 ) -> Result<Value, Box<dyn Error>> {
+    let mut trace = performance::Trace::new("plugin.process", &plugin.id, capability_id);
+    let deadline = Instant::now() + scheduler::remaining(timeout)?;
     if plugin.status != "installed" {
         return Err(format!("plugin is not installed: {}", plugin.id).into());
     }
@@ -2170,6 +2196,17 @@ fn invoke_plugin_process(
         "method": capability_id,
         "params": input,
     });
+    trace.value("rpc_request_id", request["id"].clone());
+    let mut request_bytes = serde_json::to_vec(&request)?;
+    if request_bytes.len() > MAX_PLUGIN_REQUEST_BYTES {
+        return Err(PluginInvocationError::Capability {
+            capability: capability_id.into(),
+            message: "request exceeds 8 MiB; use commands, pagination or resource references"
+                .into(),
+        }
+        .into());
+    }
+    request_bytes.push(b'\n');
 
     let broker_session = if capability_id == "credential.import.verify" {
         None
@@ -2248,101 +2285,129 @@ fn invoke_plugin_process(
             crate::app::media_stream::secret(),
         );
     }
-    let mut child = command
-        .spawn()
-        .map_err(|error| format!("failed to start plugin {}: {error}", plugin.id))?;
-
-    // The Agent launches one short-lived plugin process per capability call.
-    // Close the request pipe after the single JSON-RPC message so a normal
-    // stdio server can observe EOF and exit after writing its response. If we
-    // leave `ChildStdin` attached to the child, the response is readable but
-    // `child.wait()` blocks until the plugin timeout because the server keeps
-    // waiting for another request.
-    {
-        let Some(mut stdin) = child.stdin.take() else {
-            terminate_plugin_child(&mut child);
-            return Err(format!("plugin stdin unavailable: {}", plugin.id).into());
+    trace.mark("prepare");
+    let response_bytes = if resident::eligible(plugin, capability)? {
+        if broker_session.is_some()
+            || extra_env
+                .iter()
+                .any(|(key, _)| key.contains("BROKER") || key == "HIMIND_VERIFIED_BINDING")
+        {
+            return Err("resident plugin calls cannot retain per-call broker credentials".into());
+        }
+        resident::invoke(command, plugin, request.clone(), timeout)?
+    } else {
+        let manifest: Value =
+            serde_json::from_slice(&fs::read(plugin_execution_dir(plugin).join("plugin.json"))?)?;
+        let managed = managed_observation_allowed(
+            &manifest["runtime_options"],
+            capability_id,
+            &capability.risk_level,
+        )?;
+        let (mut child, mut process_tree) = if managed {
+            let (child, tree) = crate::runtime::owned_tree::OwnedTree::spawn(&mut command)?;
+            (child, Some(tree))
+        } else {
+            (
+                command
+                    .spawn()
+                    .map_err(|error| format!("failed to start plugin {}: {error}", plugin.id))?,
+                None,
+            )
         };
-        if let Err(error) = writeln!(stdin, "{}", request) {
-            terminate_plugin_child(&mut child);
-            return Err(error.into());
-        }
-    }
+        trace.mark("spawn");
+        trace.value("child_pid", child.id());
 
-    let Some(stdout) = child.stdout.take() else {
-        terminate_plugin_child(&mut child);
-        return Err(format!("plugin stdout unavailable: {}", plugin.id).into());
-    };
-    let Some(stderr) = child.stderr.take() else {
-        terminate_plugin_child(&mut child);
-        return Err(format!("plugin stderr unavailable: {}", plugin.id).into());
-    };
-    let (response_tx, response_rx) = mpsc::channel();
-    thread::spawn(move || {
-        let mut reader = BufReader::new(stdout);
-        let mut bytes = Vec::new();
-        let result = reader
-            .by_ref()
-            .take((max_plugin_response_bytes() + 1) as u64)
-            .read_until(b'\n', &mut bytes)
-            .map(|_| bytes);
-        let _ = response_tx.send(result);
-    });
-    thread::spawn(move || {
-        let mut reader = stderr.take((MAX_PLUGIN_STDERR_BYTES + 1) as u64);
-        let mut bytes = Vec::new();
-        let _ = reader.read_to_end(&mut bytes);
-    });
-
-    let response_bytes = match response_rx.recv_timeout(timeout) {
-        Ok(Ok(bytes)) => bytes,
-        Ok(Err(error)) => {
-            terminate_plugin_child(&mut child);
-            return Err(error.into());
+        // The Agent launches one short-lived plugin process per capability call.
+        // Close the request pipe after the single JSON-RPC message so a normal
+        // stdio server can observe EOF and exit after writing its response. If we
+        // leave `ChildStdin` attached to the child, the response is readable but
+        // `child.wait()` blocks until the plugin timeout because the server keeps
+        // waiting for another request.
+        let Some(mut stdin) = child.stdin.take() else {
+            terminate_owned_plugin_child(&mut child, &mut process_tree);
+            return Err("plugin stdin unavailable".into());
+        };
+        let Some(stdout) = child.stdout.take() else {
+            terminate_owned_plugin_child(&mut child, &mut process_tree);
+            return Err(format!("plugin stdout unavailable: {}", plugin.id).into());
+        };
+        let Some(stderr) = child.stderr.take() else {
+            terminate_owned_plugin_child(&mut child, &mut process_tree);
+            return Err(format!("plugin stderr unavailable: {}", plugin.id).into());
+        };
+        let (response_tx, response_rx) = mpsc::channel();
+        thread::spawn(move || {
+            let mut reader = BufReader::new(stdout);
+            let mut bytes = Vec::new();
+            let result = reader
+                .by_ref()
+                .take((max_plugin_response_bytes() + 1) as u64)
+                .read_until(b'\n', &mut bytes)
+                .map(|_| bytes);
+            let _ = response_tx.send(result);
+        });
+        thread::spawn(move || drain_plugin_stderr(stderr));
+        // Read/drain before writing. A plugin can emit stderr before reading a
+        // large request; both pipes must keep progressing under the same deadline.
+        let (write_tx, write_rx) = mpsc::channel();
+        trace.value("request_bytes", request_bytes.len());
+        thread::spawn(move || {
+            let _ = write_tx.send(stdin.write_all(&request_bytes));
+        });
+        if let Err(error) =
+            wait_plugin_io(&write_rx, deadline).and_then(|result| result.map_err(Into::into))
+        {
+            terminate_owned_plugin_child(&mut child, &mut process_tree);
+            return Err(error);
         }
-        Err(mpsc::RecvTimeoutError::Timeout) => {
-            terminate_plugin_child(&mut child);
-            return Err(format!(
-                "plugin timed out after {} seconds: {}",
-                timeout.as_secs(),
-                plugin.id
-            )
+        trace.mark("write");
+
+        let response_bytes = match wait_plugin_io(&response_rx, deadline) {
+            Ok(Ok(bytes)) => bytes,
+            Ok(Err(error)) => {
+                terminate_owned_plugin_child(&mut child, &mut process_tree);
+                return Err(error.into());
+            }
+            Err(error) => {
+                terminate_owned_plugin_child(&mut child, &mut process_tree);
+                return Err(error);
+            }
+        };
+
+        trace.mark("read");
+        trace.value("response_bytes", response_bytes.len());
+        let response_limit = max_plugin_response_bytes();
+        if response_bytes.len() > response_limit {
+            terminate_owned_plugin_child(&mut child, &mut process_tree);
+            return Err(PluginInvocationError::ResponseTooLarge {
+                plugin: plugin.id.clone(),
+                capability: capability_id.into(),
+                observed_bytes: response_bytes.len(),
+                limit: response_limit,
+            }
             .into());
         }
-        Err(mpsc::RecvTimeoutError::Disconnected) => {
-            terminate_plugin_child(&mut child);
-            return Err(format!("plugin output channel closed: {}", plugin.id).into());
+        let status = match wait_plugin_child(&mut child) {
+            Ok(Some(status)) => status,
+            Ok(None) => {
+                terminate_owned_plugin_child(&mut child, &mut process_tree);
+                return Err(format!(
+                    "plugin did not exit after returning a response: {}",
+                    plugin.id
+                )
+                .into());
+            }
+            Err(error) => {
+                terminate_owned_plugin_child(&mut child, &mut process_tree);
+                return Err(error.into());
+            }
+        };
+        trace.mark("exit");
+        if !status.success() {
+            return Err(format!("plugin exited with status: {status}").into());
         }
+        response_bytes
     };
-
-    let status = match wait_plugin_child(&mut child) {
-        Ok(Some(status)) => status,
-        Ok(None) => {
-            terminate_plugin_child(&mut child);
-            return Err(format!(
-                "plugin did not exit after returning a response: {}",
-                plugin.id
-            )
-            .into());
-        }
-        Err(error) => {
-            terminate_plugin_child(&mut child);
-            return Err(error.into());
-        }
-    };
-    if !status.success() {
-        return Err(format!("plugin exited with status: {status}").into());
-    }
-    let response_limit = max_plugin_response_bytes();
-    if response_bytes.len() > response_limit {
-        return Err(PluginInvocationError::ResponseTooLarge {
-            plugin: plugin.id.clone(),
-            capability: capability_id.to_string(),
-            observed_bytes: response_bytes.len(),
-            limit: response_limit,
-        }
-        .into());
-    }
     let response_line = String::from_utf8(response_bytes)?;
     if response_line.trim().is_empty() {
         return Err(format!("plugin returned empty response: {}", plugin.id).into());
@@ -2350,12 +2415,13 @@ fn invoke_plugin_process(
 
     let response: Value =
         serde_json::from_str(response_line.trim()).map_err(|_| "invalid plugin JSON response")?;
+    validate_plugin_response(&response, &request["id"])?;
     let response = if let Some(broker) = broker_session.as_ref() {
         broker.redact_output(response)
     } else {
         response
     };
-    if let Some(error) = response.get("error") {
+    if let Some(error) = response.get("error").filter(|error| !error.is_null()) {
         // 插件正常应答、只是这次能力调用报了错（例如参数不合法或业务前置不满足）：
         // 这是能力层结果，不属于插件健康问题，不能据此把插件和它的依赖者一起判死。
         return Err(PluginInvocationError::Capability {
@@ -2365,10 +2431,110 @@ fn invoke_plugin_process(
         .into());
     }
     drop(broker_session);
+    trace.mark("decode");
+    trace.outcome("ok");
     Ok(response.get("result").cloned().unwrap_or(response))
 }
 
+fn validate_plugin_response(response: &Value, request_id: &Value) -> Result<(), Box<dyn Error>> {
+    // Older plugins returned a raw object. Keep that established one-shot
+    // behavior; correlated envelopes must carry the correct identity.
+    if response.get("jsonrpc").is_none() && response.get("id").is_none() {
+        return Ok(());
+    }
+    if response["jsonrpc"] != "2.0"
+        || &response["id"] != request_id
+        || (response.get("result").is_some()
+            == response.get("error").is_some_and(|error| !error.is_null()))
+    {
+        return Err("invalid plugin JSON-RPC version, request identity or result envelope".into());
+    }
+    Ok(())
+}
+
+fn wait_plugin_io<T>(receiver: &mpsc::Receiver<T>, deadline: Instant) -> Result<T, Box<dyn Error>> {
+    loop {
+        scheduler::check_cancelled().map_err(|error| {
+            Box::<dyn Error>::from(PluginInvocationError::Capability {
+                capability: "runtime".into(),
+                message: error.to_string(),
+            })
+        })?;
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err("plugin invocation deadline exceeded".into());
+        }
+        match receiver.recv_timeout(remaining.min(Duration::from_millis(20))) {
+            Ok(value) => return Ok(value),
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                return Err("plugin IO channel closed".into())
+            }
+        }
+    }
+}
+
+fn drain_plugin_stderr(mut reader: impl Read) {
+    let mut captured = Vec::with_capacity(MAX_PLUGIN_STDERR_BYTES);
+    let mut buffer = [0u8; 8192];
+    loop {
+        match reader.read(&mut buffer) {
+            Ok(0) | Err(_) => break,
+            Ok(count) => captured.extend_from_slice(
+                &buffer[..count.min(MAX_PLUGIN_STDERR_BYTES.saturating_sub(captured.len()))],
+            ),
+        }
+    }
+}
+
+fn managed_observation_allowed(options: &Value, id: &str, risk: &str) -> Result<bool, String> {
+    let enabled = options["managed_observations"]
+        .as_array()
+        .is_some_and(|ids| ids.iter().any(|value| value == id));
+    if enabled && (risk != "read_only" || !id.ends_with(".watch")) {
+        return Err(
+            "managed observations require an explicitly declared read-only .watch capability"
+                .into(),
+        );
+    }
+    Ok(enabled)
+}
+
+fn terminate_owned_plugin_child(
+    child: &mut std::process::Child,
+    tree: &mut Option<crate::runtime::owned_tree::OwnedTree>,
+) {
+    if let Some(tree) = tree.take() {
+        let _ = tree.terminate(child);
+        drop(tree);
+        let _ = child.kill();
+        let _ = child.wait();
+    } else {
+        terminate_plugin_child(child);
+    }
+}
+
 fn terminate_plugin_child(child: &mut std::process::Child) {
+    #[cfg(windows)]
+    if child.try_wait().ok().flatten().is_none() {
+        // A failed/cancelled one-shot call must reap helpers it started. Keep
+        // success unchanged: legacy plugins intentionally launch background
+        // workers before replying. The live Child handle pins this PID while
+        // taskkill walks only this invocation's descendants.
+        let mut stop = crate::runtime::process::hidden_command("taskkill");
+        stop.args(["/PID", &child.id().to_string(), "/T", "/F"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        if let Ok(mut killer) = stop.spawn() {
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while killer.try_wait().ok().flatten().is_none() && Instant::now() < deadline {
+                thread::sleep(Duration::from_millis(10));
+            }
+            let _ = killer.kill();
+            let _ = killer.wait();
+        }
+    }
     let _ = child.kill();
     let _ = child.wait();
 }
@@ -2376,15 +2542,50 @@ fn terminate_plugin_child(child: &mut std::process::Child) {
 fn wait_plugin_child(
     child: &mut std::process::Child,
 ) -> Result<Option<std::process::ExitStatus>, std::io::Error> {
-    let deadline = Instant::now() + PLUGIN_EXIT_GRACE_PERIOD;
-    loop {
-        if let Some(status) = child.try_wait()? {
-            return Ok(Some(status));
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::{
+            Foundation::{WAIT_OBJECT_0, WAIT_TIMEOUT},
+            System::Threading::WaitForSingleObject,
+        };
+        let deadline = Instant::now() + PLUGIN_EXIT_GRACE_PERIOD;
+        loop {
+            scheduler::check_cancelled().map_err(|error| {
+                std::io::Error::new(std::io::ErrorKind::Interrupted, error.to_string())
+            })?;
+            let remaining =
+                scheduler::remaining(deadline.saturating_duration_since(Instant::now())).map_err(
+                    |error| std::io::Error::new(std::io::ErrorKind::TimedOut, error.to_string()),
+                )?;
+            if remaining.is_zero() {
+                return Ok(None);
+            }
+            let result = unsafe {
+                WaitForSingleObject(
+                    child.as_raw_handle() as _,
+                    remaining.min(Duration::from_millis(20)).as_millis().max(1) as u32,
+                )
+            };
+            match result {
+                WAIT_OBJECT_0 => return child.try_wait(),
+                WAIT_TIMEOUT => {}
+                _ => return Err(std::io::Error::last_os_error()),
+            }
         }
-        if Instant::now() >= deadline {
-            return Ok(None);
+    }
+    #[cfg(not(windows))]
+    {
+        let deadline = Instant::now() + PLUGIN_EXIT_GRACE_PERIOD;
+        loop {
+            if let Some(status) = child.try_wait()? {
+                return Ok(Some(status));
+            }
+            if Instant::now() >= deadline {
+                return Ok(None);
+            }
+            thread::sleep(Duration::from_millis(25));
         }
-        thread::sleep(Duration::from_millis(25));
     }
 }
 
@@ -2953,6 +3154,113 @@ fn default_view_icon() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn managed_observation_requires_exact_readonly_watch_opt_in() {
+        let options = json!({"managed_observations":["test.job.watch","test.write"]});
+        assert!(managed_observation_allowed(&options, "test.job.watch", "read_only").unwrap());
+        assert!(managed_observation_allowed(&options, "test.job.watch", "write").is_err());
+        assert!(managed_observation_allowed(&options, "test.write", "read_only").is_err());
+        assert!(!managed_observation_allowed(&json!({}), "test.job.watch", "read_only").unwrap());
+    }
+    #[test]
+    #[cfg(windows)]
+    fn managed_observation_cancel_reaps_helpers_without_taskkill_delay() {
+        use windows_sys::Win32::{
+            Foundation::WAIT_OBJECT_0, System::Threading::WaitForSingleObject,
+        };
+        let mut command = crate::runtime::process::hidden_command("pwsh");
+        command.args(["-NoProfile","-Command","$p=Start-Process pwsh -WindowStyle Hidden -ArgumentList '-NoProfile','-Command','Start-Sleep -Seconds 60' -PassThru;[Console]::WriteLine($p.Id);Start-Sleep -Seconds 60"]).stdout(Stdio::piped()).stderr(Stdio::null());
+        let (mut child, tree) = crate::runtime::owned_tree::OwnedTree::spawn(&mut command).unwrap();
+        let mut line = String::new();
+        BufReader::new(child.stdout.take().unwrap())
+            .read_line(&mut line)
+            .unwrap();
+        let helper = line.trim().parse::<u32>().unwrap();
+        let handle =
+            unsafe { windows_sys::Win32::System::Threading::OpenProcess(0x00100000, 0, helper) };
+        assert!(!handle.is_null());
+        let started = Instant::now();
+        terminate_owned_plugin_child(&mut child, &mut Some(tree));
+        let exited = unsafe { WaitForSingleObject(handle, 1000) };
+        unsafe { windows_sys::Win32::Foundation::CloseHandle(handle) };
+        assert_eq!(exited, WAIT_OBJECT_0);
+        assert!(started.elapsed() < Duration::from_secs(2));
+    }
+    #[test]
+    #[cfg(windows)]
+    fn cancelled_one_shot_reaps_owned_helper_tree() {
+        use windows_sys::Win32::{
+            Foundation::WAIT_OBJECT_0, System::Threading::WaitForSingleObject,
+        };
+        let mut command = crate::runtime::process::hidden_command("pwsh");
+        command.args(["-NoProfile","-Command","$p=Start-Process pwsh -WindowStyle Hidden -ArgumentList '-NoProfile','-Command','Start-Sleep -Seconds 60' -PassThru;[Console]::WriteLine($p.Id);Start-Sleep -Seconds 60"]).stdout(Stdio::piped()).stderr(Stdio::null());
+        let mut child = command.spawn().unwrap();
+        let mut line = String::new();
+        BufReader::new(child.stdout.take().unwrap())
+            .read_line(&mut line)
+            .unwrap();
+        let helper = line.trim().parse::<u32>().unwrap();
+        let handle =
+            unsafe { windows_sys::Win32::System::Threading::OpenProcess(0x00100000, 0, helper) };
+        assert!(!handle.is_null());
+        let started = Instant::now();
+        terminate_plugin_child(&mut child);
+        assert!(child.try_wait().unwrap().is_some());
+        let exited = unsafe { WaitForSingleObject(handle, 2000) };
+        unsafe { windows_sys::Win32::Foundation::CloseHandle(handle) };
+        assert_eq!(exited, WAIT_OBJECT_0, "one-shot helper leaked");
+        assert!(started.elapsed() < Duration::from_secs(5));
+    }
+
+    #[test]
+    fn response_identity_and_envelope_are_checked() {
+        let id = json!("call-1");
+        assert!(
+            validate_plugin_response(&json!({"jsonrpc":"2.0","id":id,"result":null}), &id).is_ok()
+        );
+        for response in [
+            json!({"jsonrpc":"1.0","id":id,"result":null}),
+            json!({"jsonrpc":"2.0","id":"other","result":null}),
+            json!({"jsonrpc":"2.0","id":id}),
+            json!({"jsonrpc":"2.0","id":id,"result":null,"error":{}}),
+        ] {
+            assert!(validate_plugin_response(&response, &id).is_err());
+        }
+    }
+    #[test]
+    fn stderr_is_drained_after_capture_limit() {
+        let mut input = std::io::Cursor::new(vec![b'x'; MAX_PLUGIN_STDERR_BYTES * 5]);
+        drain_plugin_stderr(&mut input);
+        assert_eq!(input.position(), (MAX_PLUGIN_STDERR_BYTES * 5) as u64);
+    }
+    #[test]
+    fn blocked_io_honors_cancellation_and_deadline() {
+        let (_sender, receiver) = mpsc::channel::<()>();
+        let control = scheduler::Control::new(scheduler::Priority::Interactive);
+        let _scope = scheduler::InvocationScope::enter(
+            "cancel-test",
+            scheduler::Priority::Interactive,
+            Some(control.clone()),
+        );
+        let canceller = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(40));
+            control.cancel();
+        });
+        let start = Instant::now();
+        assert!(wait_plugin_io(&receiver, start + Duration::from_secs(5))
+            .unwrap_err()
+            .to_string()
+            .contains("canceled"));
+        assert!(start.elapsed() < Duration::from_secs(1));
+        canceller.join().unwrap();
+        drop(_scope);
+        assert!(
+            wait_plugin_io(&receiver, Instant::now() + Duration::from_millis(20))
+                .unwrap_err()
+                .to_string()
+                .contains("deadline")
+        );
+    }
 
     #[test]
     fn plugin_invocation_limit_defaults_to_eight_and_accepts_positive_overrides() {
@@ -2966,20 +3274,63 @@ mod tests {
 
     #[test]
     fn plugin_invocation_limit_releases_slots_after_a_call() {
-        let active = AtomicUsize::new(0);
         for configured in [None, Some("2"), Some("12")] {
             let limit = parse_plugin_invocation_limit(configured);
+            let scheduler = std::sync::Arc::new(scheduler::Scheduler::new(limit));
             let mut calls: Vec<_> = (0..limit)
-                .map(|_| ActiveInvocationGuard::try_acquire(&active, limit).unwrap())
+                .map(|index| {
+                    scheduler
+                        .acquire(
+                            &format!("plugin-{index}"),
+                            format!("call-{index}"),
+                            scheduler::Priority::Interactive,
+                            Duration::from_secs(1),
+                            || false,
+                        )
+                        .unwrap()
+                })
                 .collect();
-            assert!(ActiveInvocationGuard::try_acquire(&active, limit).is_none());
-            assert_eq!(active.load(Ordering::Acquire), limit);
+            assert!(scheduler
+                .acquire(
+                    "overflow",
+                    "overflow".into(),
+                    scheduler::Priority::Interactive,
+                    Duration::from_millis(1),
+                    || false
+                )
+                .is_err());
 
             drop(calls.pop());
-            calls.push(ActiveInvocationGuard::try_acquire(&active, limit).unwrap());
-            assert!(ActiveInvocationGuard::try_acquire(&active, limit).is_none());
+            calls.push(
+                scheduler
+                    .acquire(
+                        "replacement",
+                        "replacement".into(),
+                        scheduler::Priority::Interactive,
+                        Duration::from_secs(1),
+                        || false,
+                    )
+                    .unwrap(),
+            );
+            assert!(scheduler
+                .acquire(
+                    "overflow",
+                    "overflow".into(),
+                    scheduler::Priority::Interactive,
+                    Duration::from_millis(1),
+                    || false
+                )
+                .is_err());
             drop(calls);
-            assert_eq!(active.load(Ordering::Acquire), 0);
+            assert!(scheduler
+                .acquire(
+                    "released",
+                    "released".into(),
+                    scheduler::Priority::Interactive,
+                    Duration::from_millis(50),
+                    || false
+                )
+                .is_ok());
         }
     }
 
@@ -3841,6 +4192,7 @@ mod tests {
                     location: "plugin_navigation".to_string(),
                     entry: "ui/index.html".to_string(),
                     external_capabilities: Vec::new(),
+                    presentation: None,
                 }],
                 commands: Vec::new(),
             },
@@ -4025,6 +4377,7 @@ mod tests {
                     location: "plugin_navigation".to_string(),
                     entry: "ui/index.js".to_string(),
                     external_capabilities: Vec::new(),
+                    presentation: None,
                 }],
                 commands: Vec::new(),
             },
@@ -4077,6 +4430,7 @@ mod tests {
                     location: "plugin_navigation".to_string(),
                     entry: format!("../{}", outside.file_name().unwrap().to_string_lossy()),
                     external_capabilities: Vec::new(),
+                    presentation: None,
                 }],
                 commands: Vec::new(),
             },
@@ -4549,6 +4903,7 @@ mod view_external_capability_tests {
             location: "plugin_navigation".to_string(),
             entry: "ui/index.html".to_string(),
             external_capabilities: patterns.iter().map(|item| item.to_string()).collect(),
+            presentation: None,
         }
     }
 

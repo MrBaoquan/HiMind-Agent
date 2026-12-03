@@ -4,6 +4,7 @@ use crate::agent_core_contracts::{
     InteractionEnvelope, InteractionSource, LocalRun, LocalRunStatus,
 };
 use crate::store::local_runs::LocalRunLedger;
+use base64::Engine;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -45,6 +46,59 @@ struct Artifact {
     name: String,
     sha256: String,
     updated_at: String,
+}
+
+const MAX_DOCUMENT_BYTES: usize = 12 * 1024 * 1024;
+const MAX_TEXT_BYTES: usize = 256 * 1024;
+
+fn preview_format(path: &Path, bytes: Vec<u8>) -> Result<Value> {
+    let extension = path
+        .extension()
+        .and_then(|value| value.to_str())
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    if extension == "pdf" {
+        if !bytes.starts_with(b"%PDF-") {
+            return Err("SESSION_ARTIFACT_PREVIEW_FORMAT".into());
+        }
+        return Ok(
+            json!({ "kind": "pdf", "base64": base64::engine::general_purpose::STANDARD.encode(bytes) }),
+        );
+    }
+    if matches!(extension.as_str(), "png" | "jpg" | "jpeg" | "webp") {
+        let (format, mime) = match extension.as_str() {
+            "png" => (image::ImageFormat::Png, "image/png"),
+            "webp" => (image::ImageFormat::WebP, "image/webp"),
+            _ => (image::ImageFormat::Jpeg, "image/jpeg"),
+        };
+        if image::guess_format(&bytes).ok() != Some(format) {
+            return Err("SESSION_ARTIFACT_PREVIEW_FORMAT".into());
+        }
+        let (width, height) = image::ImageReader::with_format(std::io::Cursor::new(&bytes), format)
+            .into_dimensions()
+            .map_err(|_| "SESSION_ARTIFACT_PREVIEW_FORMAT")?;
+        if width == 0 || height == 0 || u64::from(width) * u64::from(height) > 24_000_000 {
+            return Err("SESSION_ARTIFACT_PREVIEW_TOO_LARGE".into());
+        }
+        let encoded = base64::engine::general_purpose::STANDARD.encode(bytes);
+        return Ok(json!({ "kind": "image", "url": format!("data:{mime};base64,{encoded}") }));
+    }
+    if bytes.len() > MAX_TEXT_BYTES {
+        return Err("SESSION_ARTIFACT_PREVIEW_TOO_LARGE".into());
+    }
+    let text = String::from_utf8(bytes).map_err(|_| "SESSION_ARTIFACT_PREVIEW_FORMAT")?;
+    if text
+        .chars()
+        .any(|ch| ch.is_control() && !matches!(ch, '\t' | '\n' | '\r'))
+    {
+        return Err("SESSION_ARTIFACT_PREVIEW_FORMAT".into());
+    }
+    let kind = if matches!(extension.as_str(), "md" | "markdown") {
+        "markdown"
+    } else {
+        "text"
+    };
+    Ok(json!({ "kind": kind, "text": text }))
 }
 
 fn scoped_workspace(reference: &SessionRuntimeReference) -> Result<PathBuf> {
@@ -204,7 +258,7 @@ pub(crate) fn invoke(
             )?;
             Ok(serde_json::to_value(linked)?)
         }
-        "artifact.source" => {
+        "artifact.source" | "artifact.preview" => {
             let request: SourceInput = serde_json::from_value(input)?;
             if request.session_id != reference.session_id {
                 return Err("SESSION_ARTIFACT_SESSION_MISMATCH".into());
@@ -247,14 +301,76 @@ pub(crate) fn invoke(
                 .ok_or("SESSION_ARTIFACT_SOURCE_CHANGED")?;
             let verified = crate::app::workflow_manager::verify_historical_run(&interaction, &run)
                 .map_err(|_| "SESSION_ARTIFACT_VERIFICATION_FAILED")?;
-            if !verified.artifacts.iter().any(|item| {
-                item.artifact_id == artifact.artifact_id
-                    && item.sha256.eq_ignore_ascii_case(&artifact.sha256)
-            }) {
-                return Err("SESSION_ARTIFACT_VERIFICATION_FAILED".into());
+            let verified_artifact = verified
+                .artifacts
+                .iter()
+                .find(|item| {
+                    item.artifact_id == artifact.artifact_id
+                        && item.sha256.eq_ignore_ascii_case(&artifact.sha256)
+                })
+                .ok_or("SESSION_ARTIFACT_VERIFICATION_FAILED")?;
+            if operation == "artifact.preview" {
+                let path = crate::workflow::artifact_path(&verified_artifact.uri)
+                    .ok_or("SESSION_ARTIFACT_SOURCE_UNAVAILABLE")?;
+                let size = usize::try_from(verified_artifact.size_bytes)
+                    .map_err(|_| "SESSION_ARTIFACT_PREVIEW_TOO_LARGE")?;
+                if size > MAX_DOCUMENT_BYTES {
+                    return Err("SESSION_ARTIFACT_PREVIEW_TOO_LARGE".into());
+                }
+                let bytes = crate::scheduler::candidate::read_frozen_artifact(
+                    &path,
+                    &artifact.sha256,
+                    size,
+                )
+                .map_err(|_| "SESSION_ARTIFACT_SOURCE_CHANGED")?;
+                return preview_format(&path, bytes);
             }
             Ok(json!({"run_id":artifact.run_id, "artifact_id":artifact.artifact_id}))
         }
         _ => Err("SESSION_OPERATION_UNSUPPORTED".into()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn previews_markdown_and_code_as_inert_text() {
+        let code = b"<script>alert(1)</script>";
+        assert_eq!(
+            preview_format(Path::new("output.html"), code.to_vec()).unwrap(),
+            json!({"kind":"text", "text":"<script>alert(1)</script>"})
+        );
+        assert_eq!(
+            preview_format(Path::new("report.md"), b"# Title".to_vec()).unwrap(),
+            json!({"kind":"markdown", "text":"# Title"})
+        );
+        assert!(preview_format(Path::new("binary"), b"a\0b".to_vec()).is_err());
+        assert!(preview_format(Path::new("too-large.rs"), vec![b'x'; MAX_TEXT_BYTES + 1]).is_err());
+    }
+
+    #[test]
+    fn document_preview_requires_matching_type_and_preserves_verified_bytes() {
+        let pdf = b"%PDF-1.4\n";
+        let preview = preview_format(Path::new("report.PDF"), pdf.to_vec()).unwrap();
+        assert_eq!(preview["kind"], "pdf");
+        assert_eq!(
+            base64::engine::general_purpose::STANDARD
+                .decode(preview["base64"].as_str().unwrap())
+                .unwrap(),
+            pdf
+        );
+        assert!(preview_format(Path::new("report.pdf"), b"<html>".to_vec()).is_err());
+        assert!(preview_format(Path::new("image.png"), pdf.to_vec()).is_err());
+        let png = base64::engine::general_purpose::STANDARD
+            .decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jP1sAAAAASUVORK5CYII=")
+            .unwrap();
+        let preview = preview_format(Path::new("artifact.png"), png).unwrap();
+        assert_eq!(preview["kind"], "image");
+        assert!(preview["url"]
+            .as_str()
+            .unwrap()
+            .starts_with("data:image/png;base64,"));
     }
 }

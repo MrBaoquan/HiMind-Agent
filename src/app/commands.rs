@@ -1467,13 +1467,15 @@ pub(crate) async fn open_settings_window(
     section: Option<String>,
     tab: Option<String>,
     ai_tab: Option<String>,
+    field: Option<String>,
 ) -> Result<(), String> {
-    crate::app::ui::open_settings_window(
+    crate::app::ui::open_settings_window_at_field(
         &app,
         panel.as_deref(),
         section.as_deref(),
         tab.as_deref(),
         ai_tab.as_deref(),
+        field.as_deref(),
     )
 }
 
@@ -1505,6 +1507,7 @@ pub(crate) fn window_close(window: WebviewWindow) -> Result<(), String> {
 
 #[tauri::command]
 pub(crate) fn quit_agent(app: AppHandle) -> Result<(), String> {
+    super::plugin_view_host::guard_exit()?;
     app.exit(0);
     Ok(())
 }
@@ -4335,7 +4338,23 @@ pub(crate) fn extension_development_readiness() -> serde_json::Value {
     crate::extension_toolchain::readiness()
 }
 
-/// 扩展开发偏好：目前只有「构建后自动安装」。
+/// Shared appearance configuration for all native windows in this profile.
+#[tauri::command]
+pub(crate) fn get_appearance_preferences(
+) -> Result<Option<crate::store::appearance::AppearancePreferences>, String> {
+    crate::store::appearance::load().map_err(|error| error.to_string())
+}
+
+#[tauri::command]
+pub(crate) fn patch_appearance_preferences(
+    app: AppHandle,
+    patch: crate::store::appearance::AppearancePatch,
+) -> Result<crate::store::appearance::AppearancePreferences, String> {
+    let preferences = crate::store::appearance::save(patch).map_err(|error| error.to_string())?;
+    let _ = app.emit("himind:appearance-changed", &preferences);
+    Ok(preferences)
+}
+
 #[tauri::command]
 pub(crate) fn get_extension_dev_settings(
 ) -> crate::store::extension_dev_settings::ExtensionDevSettings {
@@ -6614,9 +6633,11 @@ pub(crate) fn install_plugin(
 
 #[tauri::command]
 pub(crate) fn uninstall_plugin(
+    app: AppHandle,
     state: State<'_, AgentState>,
     plugin_id: String,
 ) -> Result<(), String> {
+    super::plugin_view_host::guard_plugin_change(&plugin_id)?;
     let agent_id = local_worker_snapshot(&state.worker_status)
         .get("dashboard_agent_id")
         .and_then(|value| value.as_str())
@@ -6624,6 +6645,9 @@ pub(crate) fn uninstall_plugin(
         .to_string();
     let previous = crate::app::plugin_manager::local_status(&plugin_id).current_version;
     let result = crate::app::plugin_manager::uninstall(&plugin_id);
+    if result.is_ok() {
+        super::plugin_view_host::retire_plugin(app, plugin_id.clone());
+    }
     let report_error = result
         .as_ref()
         .err()
@@ -6642,9 +6666,11 @@ pub(crate) fn uninstall_plugin(
 
 #[tauri::command]
 pub(crate) fn rollback_plugin(
+    app: AppHandle,
     state: State<'_, AgentState>,
     plugin_id: String,
 ) -> Result<(), String> {
+    super::plugin_view_host::guard_plugin_change(&plugin_id)?;
     let agent_id = local_worker_snapshot(&state.worker_status)
         .get("dashboard_agent_id")
         .and_then(|value| value.as_str())
@@ -6652,6 +6678,9 @@ pub(crate) fn rollback_plugin(
         .to_string();
     let previous = crate::app::plugin_manager::local_status(&plugin_id).current_version;
     let result = crate::app::plugin_manager::rollback(&plugin_id);
+    if result.is_ok() {
+        super::plugin_view_host::retire_plugin(app, plugin_id.clone());
+    }
     let report_error = result
         .as_ref()
         .err()
@@ -6670,16 +6699,23 @@ pub(crate) fn rollback_plugin(
 
 #[tauri::command]
 pub(crate) fn set_plugin_enabled(
+    app: AppHandle,
     state: State<'_, AgentState>,
     plugin_id: String,
     enabled: bool,
 ) -> Result<(), String> {
+    if !enabled {
+        super::plugin_view_host::guard_plugin_change(&plugin_id)?;
+    }
     let agent_id = local_worker_snapshot(&state.worker_status)
         .get("dashboard_agent_id")
         .and_then(|value| value.as_str())
         .unwrap_or_default()
         .to_string();
     let result = crate::app::plugin_manager::set_enabled(&plugin_id, enabled);
+    if result.is_ok() && !enabled {
+        super::plugin_view_host::retire_plugin(app, plugin_id.clone());
+    }
     let report_error = result
         .as_ref()
         .err()
@@ -6794,32 +6830,32 @@ pub(crate) fn invoke_development_plugin(
 
 #[tauri::command]
 pub(crate) async fn open_plugin_view(
+    view: tauri::Webview,
     app: AppHandle,
     plugin_id: String,
     view_id: String,
 ) -> Result<(), String> {
-    super::ui::open_plugin_view(&app, &plugin_id, &view_id)
+    if !super::plugin_view_host::trusted_shell(&view) {
+        return Err("PLUGIN_VIEW_IDENTITY".into());
+    }
+    tauri::async_runtime::spawn_blocking(move || {
+        super::ui::open_plugin_view(&app, &plugin_id, &view_id)
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 /// Return the context supplied to a plugin view without coupling the Agent to
 /// any particular plugin.  Plugin UIs can use this to resolve the currently
 /// bound authoring/project workspace and keep their own recent-path fallback.
 #[tauri::command]
-pub(crate) fn get_plugin_view_context(window: WebviewWindow) -> Result<serde_json::Value, String> {
+pub(crate) fn get_plugin_view_context(window: tauri::Webview) -> Result<serde_json::Value, String> {
     let label = window.label().to_string();
     if !label.starts_with("plugin-view-") {
         return Err("only plugin windows can use this command".to_string());
     }
-    let (plugin_id, view_id) = crate::capability::plugin::scan_plugins()
-        .map_err(|error| error.to_string())?
-        .into_iter()
-        .find_map(|plugin| {
-            plugin.views.iter().find_map(|view| {
-                (crate::app::ui::plugin_view_window_label(&plugin.id, &view.id) == label)
-                    .then(|| (plugin.id.clone(), view.id.clone()))
-            })
-        })
-        .ok_or_else(|| "plugin view identity is unavailable".to_string())?;
+    let (plugin, definition) = super::plugin_view_host::identity(&window)?;
+    let (plugin_id, view_id) = (plugin.id, definition.id);
     let workspace =
         crate::extension_projects::current_workspace(None).map_err(|error| error.to_string())?;
     let workspace_root = workspace
@@ -6858,11 +6894,12 @@ pub(crate) fn pick_workspace_directory() -> Result<serde_json::Value, String> {
 /// not receive the full local schedule list. Return only category-id counts.
 #[tauri::command]
 pub(crate) fn get_plugin_view_schedule_reference_counts(
-    window: WebviewWindow,
+    window: tauri::Webview,
 ) -> Result<serde_json::Value, String> {
     if !window.label().starts_with("plugin-view-") {
         return Err("only plugin windows can use this command".to_string());
     }
+    super::plugin_view_host::identity(&window)?;
     let result =
         crate::scheduler::list(crate::scheduler::now_epoch()).map_err(|error| error.to_string())?;
     let mut counts = std::collections::BTreeMap::<String, usize>::new();
@@ -6915,47 +6952,67 @@ pub(crate) fn create_plugin_view_shortcut(
 }
 
 #[tauri::command]
-pub(crate) fn close_plugin_view(window: WebviewWindow) -> Result<(), String> {
-    if !window.label().starts_with("plugin-view-") {
-        return Err("only plugin windows can use this command".to_string());
+pub(crate) async fn close_plugin_view(
+    window: tauri::Webview,
+    app: AppHandle,
+) -> Result<(), String> {
+    if !super::plugin_view_host::is_managed(window.label()) {
+        super::plugin_view_host::identity(&window)?;
+        thread::spawn(move || {
+            let parent = window.window();
+            let _ = window.close();
+            let _ = parent.destroy();
+        });
+        return Ok(());
     }
-    thread::spawn(move || {
-        thread::sleep(std::time::Duration::from_millis(20));
-        let _ = window.destroy();
-    });
-    Ok(())
+    super::plugin_view_host::plugin_view_self(
+        window,
+        app,
+        super::plugin_view_host::SelfRequest::Close {},
+    )
+    .await
+    .map(|_| ())
 }
-
 #[tauri::command]
 pub(crate) async fn invoke_plugin_view_capability(
-    window: WebviewWindow,
+    window: tauri::Webview,
     state: State<'_, AgentState>,
     capability_id: String,
     input: serde_json::Value,
+    request_id: Option<String>,
 ) -> Result<serde_json::Value, String> {
     let label = window.label().to_string();
     let url = window.url().map_err(|error| error.to_string())?;
     let gateway = state.capability_gateway.clone();
-    tauri::async_runtime::spawn_blocking(move || {
-        let (plugin, view) = crate::capability::plugin::scan_plugins()
-            .map_err(|error| error.to_string())?
-            .into_iter()
-            .find_map(|plugin| {
-                if !plugin.enabled {
-                    return None;
-                }
-                plugin
-                    .views
-                    .iter()
-                    .find(|view| super::ui::plugin_view_window_label(&plugin.id, &view.id) == label)
-                    .cloned()
-                    .map(|view| (plugin, view))
-            })
-            .ok_or_else(|| "plugin view identity is unavailable".to_string())?;
-        let context = InvocationContext::new(
+    let request = request_id
+        .as_deref()
+        .map(|id| crate::capability::plugin::scheduler::ViewRequest::register(&label, id))
+        .transpose()?;
+    let control = request.as_ref().map(|request| request.control.clone());
+    let wait_for_change =
+        capability_id == super::plugin_conversation::ENTRY && input["operation"] == "wait_change";
+    static CHANGE_WAITS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(32);
+    let change_wait = if wait_for_change {
+        let permit = CHANGE_WAITS
+            .try_acquire()
+            .map_err(|_| "PLUGIN_CONVERSATION_OBSERVATION_BUSY")?;
+        Some((permit, crate::session_service::changes::subscribe()))
+    } else {
+        None
+    };
+    let result = tauri::async_runtime::spawn_blocking(move || {
+        if let Some(control) = &control {
+            control.check()?;
+        }
+        let (plugin, view) = super::plugin_view_host::identity_from_document(&label, &url)?;
+        if let Some(control) = &control {
+            control.check()?;
+        }
+        let mut context = InvocationContext::new(
             crate::capability::types::InvocationSource::Tauri,
             format!("plugin-view:{}", plugin.id),
         );
+        context.plugin_control = control;
         if capability_id == super::plugin_conversation::ENTRY {
             if !super::plugin_view_shell::matches_view(&label, &url, &plugin.id, &view.id) {
                 return Err("plugin window identity does not match its document".into());
@@ -6981,7 +7038,38 @@ pub(crate) async fn invoke_plugin_view_capability(
             .map_err(|error| error.to_string())
     })
     .await
-    .map_err(|error| error.to_string())?
+    .map_err(|error| error.to_string())??;
+    let Some((_permit, changes)) = change_wait else {
+        return Ok(result);
+    };
+    let session = result
+        .as_str()
+        .ok_or("PLUGIN_CONVERSATION_CREATE_UNCONFIRMED")?;
+    let changed = crate::session_service::changes::wait_for_session(
+        changes,
+        session,
+        std::time::Duration::from_secs(3),
+    )
+    .await;
+    Ok(serde_json::json!({"changed":changed}))
+}
+
+#[tauri::command]
+pub(crate) fn cancel_plugin_view_capability(
+    window: tauri::Webview,
+    request_id: String,
+) -> Result<bool, String> {
+    let url = window.url().map_err(|error| error.to_string())?;
+    let mut path = url.path_segments().ok_or("plugin document path missing")?;
+    let plugin = path.next().ok_or("plugin identity missing")?;
+    let view = path.next().ok_or("plugin view missing")?;
+    if !super::plugin_view_shell::matches_view(window.label(), &url, plugin, view) {
+        return Err("plugin view identity mismatch".into());
+    }
+    Ok(crate::capability::plugin::scheduler::cancel_view_request(
+        window.label(),
+        &request_id,
+    ))
 }
 
 #[tauri::command]
@@ -7595,9 +7683,10 @@ fn workflow_canvas_package_summary(
 
 #[tauri::command]
 pub(crate) fn list_installed_workflow_packages(
-    window: WebviewWindow,
+    window: tauri::Webview,
 ) -> Result<serde_json::Value, String> {
     const MEDIA_WORKBENCH_PLUGIN_ID: &str = "com.himind.media-workbench";
+    super::plugin_view_host::identity(&window)?;
     let label = window.label();
     let is_media_workbench_view = crate::capability::plugin::scan_plugins()
         .map_err(|error| error.to_string())?

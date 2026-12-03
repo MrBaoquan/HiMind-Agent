@@ -1,4 +1,6 @@
 import { invoke } from '@tauri-apps/api/core';
+import { emitTo } from '@tauri-apps/api/event';
+import { PERSONAL_CHAT_OPEN_EVENT, personalChatTarget, type PersonalChatTarget } from '../work/personalChatNavigation';
 import type { ProviderSettingsView } from '../components/ChannelSettingsFields';
 
 export type PersonalImReceiveHealth = {
@@ -58,6 +60,12 @@ function pairing<T>(action: PersonalImAction) {
 }
 
 export const personalImApi = {
+  openWork: async (target: PersonalChatTarget = {}) => {
+    const selected = personalChatTarget(target);
+    if (!selected) throw new Error('PERSONAL_CHAT_TARGET_INVALID');
+    await emitTo('main', PERSONAL_CHAT_OPEN_EVENT, selected);
+    await invoke('show_main_window');
+  },
   executionProviders: () => pairing<{ execution_providers: PersonalImExecutionProvider[] }>({
     operation: 'execution_providers',
   }),

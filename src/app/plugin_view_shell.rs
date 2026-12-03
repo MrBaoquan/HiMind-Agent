@@ -1,7 +1,7 @@
 //! Host-owned chrome for plugin documents. No plugin receives arbitrary window labels.
 use base64::Engine;
 use serde_json::json;
-use tauri::WebviewWindow;
+use tauri::{Manager, Webview};
 
 use crate::capability::plugin::{PluginRegistryItem, PluginViewContribution};
 
@@ -30,6 +30,8 @@ pub(crate) fn initialization_script(
         "icon": icon,
         "brand": brand,
         "conversation": plugin.permissions.iter().any(|permission| permission == super::plugin_conversation::PERMISSION),
+        "hosted": view.presentation.is_some(),
+        "media_base": super::media_stream::base_url(),
     });
     format!(
         "(() => {{ const metadata = {metadata}; const stylesheet = {}; {} }})();\n{}",
@@ -63,11 +65,11 @@ pub(super) fn matches_view(label: &str, url: &url::Url, plugin_id: &str, view_id
 }
 
 #[tauri::command]
-pub(crate) fn plugin_view_window_action(
-    window: WebviewWindow,
+pub(crate) async fn plugin_view_window_action(
+    view: Webview,
     action: PluginWindowAction,
 ) -> Result<serde_json::Value, String> {
-    let url = window.url().map_err(|error| error.to_string())?;
+    let url = view.url().map_err(|error| error.to_string())?;
     let mut segments = url
         .path_segments()
         .ok_or("plugin document path is missing")?;
@@ -77,9 +79,19 @@ pub(crate) fn plugin_view_window_action(
     // the plugin is disabled or its registry entry disappears after opening.
     let valid = !plugin_id.is_empty()
         && !view_id.is_empty()
-        && matches_view(window.label(), &url, plugin_id, view_id);
+        && matches_view(view.label(), &url, plugin_id, view_id);
     if !valid {
         return Err("plugin window identity does not match its document".into());
+    }
+    let window = view.window();
+    let embedded = window.label() != view.label();
+    if embedded
+        && !matches!(
+            action,
+            PluginWindowAction::State | PluginWindowAction::Close
+        )
+    {
+        return Err("PLUGIN_VIEW_PRESENTATION_UNSUPPORTED".into());
     }
     match action {
         PluginWindowAction::State => {}
@@ -93,6 +105,22 @@ pub(crate) fn plugin_view_window_action(
         }
         PluginWindowAction::Drag => window.start_dragging().map_err(|error| error.to_string())?,
         PluginWindowAction::Close => {
+            if embedded {
+                let app = view.app_handle().clone();
+                super::plugin_view_host::plugin_view_self(
+                    view,
+                    app,
+                    super::plugin_view_host::SelfRequest::Close {},
+                )
+                .await?;
+                return Ok(json!({"closing":true}));
+            }
+            if super::plugin_view_host::close_container(
+                view.app_handle().clone(),
+                view.label().to_string(),
+            ) {
+                return Ok(json!({"closing": true}));
+            }
             // Match native plugin close, including the existing reopen/recreate path.
             // Run off the IPC callback to avoid WebView2 destruction deadlocks.
             std::thread::spawn(move || {
@@ -105,6 +133,7 @@ pub(crate) fn plugin_view_window_action(
     Ok(json!({
         "maximized": window.is_maximized().map_err(|error| error.to_string())?,
         "focused": window.is_focused().map_err(|error| error.to_string())?,
+        "embedded": embedded,
     }))
 }
 

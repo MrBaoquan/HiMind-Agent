@@ -4,6 +4,8 @@ use crate::store::local_runs::{LocalRunLedger, SessionRequestRecord};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
+const INBOX_STEER_PREFIX: &str = "inbox-steer:";
+
 fn fingerprint(value: &Value) -> Result<String, String> {
     Ok(format!(
         "{:x}",
@@ -14,6 +16,7 @@ fn fingerprint(value: &Value) -> Result<String, String> {
 pub(super) fn request_id(supplied: Option<&str>) -> Result<String, String> {
     if let Some(id) = supplied {
         if !(8..=128).contains(&id.len())
+            || id.starts_with(INBOX_STEER_PREFIX)
             || !id
                 .bytes()
                 .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b':' | b'.'))
@@ -62,7 +65,65 @@ pub(super) fn get(ledger: &LocalRunLedger, id: &str) -> Result<Value, String> {
         return Err("SESSION_REQUEST_NOT_FOUND".into());
     }
     let recovery_message = recovery_message(ledger, &record)?;
-    Ok(json!({"request":record,"recovery_message":recovery_message}))
+    let mut result = json!({"state":match record.state.as_str() {
+        "indeterminate" | "prepared" => "delivery_unknown",
+        "accepted" => "checking",
+        state => state,
+    },"request_id":id});
+    if record.state == "promoted" {
+        result["steer_request_id"] = record.payload["steer_request_id"].clone();
+    }
+    let mut admission = Value::Null;
+    let session_id = record.payload["session_id"]
+        .as_str()
+        .or_else(|| record.payload["session"]["session_id"].as_str());
+    if let Some(session_id) = session_id {
+        if let Some(reference) = ledger
+            .get_public_session_binding(session_id)
+            .map_err(|error| error.to_string())?
+        {
+            if let Some(item) = ledger
+                .managed_session_inbox_request(session_id, id)
+                .map_err(|error| error.to_string())?
+            {
+                admission = admission_receipt(&reference, id, &item, false);
+            }
+            let inbox = ledger
+                .managed_session_inbox_snapshot(session_id)
+                .map_err(|error| error.to_string())?;
+            result["paused_reason"] = inbox["paused_reason"].clone();
+            if record.state == "accepted" {
+                let observed = ledger
+                    .session_request_observation(
+                        &reference,
+                        record.payload["provider_request_id"]
+                            .as_str()
+                            .unwrap_or_default(),
+                        record.payload["turn_id"].as_str(),
+                    )
+                    .map_err(|error| error.to_string())?;
+                if let Some(turn) = record.payload["turn_id"].as_str().or_else(|| {
+                    observed
+                        .as_ref()
+                        .and_then(|row| row.event.turn_id.as_deref())
+                }) {
+                    let mut projected = ledger
+                        .session_turn_result(&reference, turn)
+                        .map_err(|error| error.to_string())?;
+                    projected["request_id"] = json!(id);
+                    projected["paused_reason"] = inbox["paused_reason"].clone();
+                    let preview = super::provider::preview(&reference);
+                    if projected["state"] == "running" && preview["turn_id"] == turn {
+                        projected["preview"] = preview;
+                    }
+                    result = projected;
+                }
+            }
+        }
+    }
+    Ok(
+        json!({"request":record,"admission":admission,"recovery_message":recovery_message,"result":result}),
+    )
 }
 
 fn recovery_message(
@@ -103,31 +164,84 @@ fn recovery_message(
         .map_err(|e| e.to_string())
 }
 
-pub(super) fn send(
+/// Durable queue-aware input. Unlike `send`, the receipt means the Host has
+/// accepted the item into its inbox; provider acceptance is a later transition.
+pub(super) fn enqueue(
     ledger: &LocalRunLedger,
     reference: &SessionRuntimeReference,
     content: &str,
     supplied: Option<&str>,
-    file_grant_id: Option<&str>,
-    image_grant_id: Option<&str>,
+    model_id: Option<&str>,
+    context: &Value,
 ) -> Result<Value, String> {
-    reserve_and_send(
-        ledger,
-        reference,
-        content,
-        supplied,
-        file_grant_id,
-        image_grant_id,
-        |provider_id| {
-            send_workspace_message(
-                reference,
-                content,
-                provider_id,
-                file_grant_id,
-                image_grant_id,
-            )
-        },
-    )
+    if !super::provider::supports_queue(&reference.runtime_provider) {
+        return Err("SESSION_MESSAGE_QUEUE_UNSUPPORTED".into());
+    }
+    let id = request_id(supplied)?;
+    validate_model(reference, model_id)?;
+    let operation = crate::store::local_runs::managed_session_inbox::inbox_operation(context);
+    let mut identity = json!({"operation":operation,"session":reference,"content":content});
+    if let Some(model_id) = model_id {
+        identity["model_id"] = json!(model_id);
+    }
+    if context.as_object().is_some_and(|value| !value.is_empty()) {
+        identity["context"] = context.clone();
+    }
+    let hash = fingerprint(&identity)?;
+    let image_grant = context["image_grant_id"]
+        .as_str()
+        .filter(|_| context["durable_image"] == true);
+    let (created, item) = if let Some(grant) = image_grant {
+        let result = ledger.enqueue_managed_session_with_image(
+            &reference.session_id,
+            &id,
+            &hash,
+            content,
+            model_id,
+            context,
+            || {
+                let image =
+                    super::runtime::codex_images::snapshot_for_queue(&reference.session_id, grant)?;
+                super::runtime::codex_images::turn_input(content, Some(&image))?;
+                Ok(Some(
+                    crate::store::credentials::protect_secret_for_current_user(&image)
+                        .map_err(|_| "CODEX_IMAGE_INVALID")?,
+                ))
+            },
+        );
+        if result.as_ref().is_ok_and(|(created, _)| *created) {
+            let _ = super::runtime::codex_images::revoke(&reference.session_id, grant);
+        }
+        result
+    } else {
+        ledger.enqueue_managed_session_message(
+            &reference.session_id,
+            &id,
+            &hash,
+            content,
+            model_id,
+            context,
+        )
+    }
+    .map_err(|error| error.to_string())?;
+    Ok(admission_receipt(reference, &id, &item, created))
+}
+
+fn admission_receipt(
+    reference: &SessionRuntimeReference,
+    id: &str,
+    item: &crate::store::local_runs::managed_session_inbox::ManagedSessionInboxItem,
+    created: bool,
+) -> Value {
+    let provider_request_id = receipt(reference, id)["provider_request_id"].clone();
+    json!({
+        "session":reference,
+        "request_id":id,
+        "provider_request_id":provider_request_id,
+        "delivery_state":"queued",
+        "inbox_item":super::inbox_item_view(item),
+        "created":created
+    })
 }
 
 pub(super) fn send_without_workspace(
@@ -144,8 +258,25 @@ pub(super) fn send_without_workspace(
         Some(request_id),
         None,
         None,
+        None,
         send,
     )
+}
+
+fn validate_model(reference: &SessionRuntimeReference, model: Option<&str>) -> Result<(), String> {
+    let Some(model) = model else { return Ok(()) };
+    if reference.runtime_provider == crate::runtime::PROVIDER_CODEX {
+        return super::runtime::codex_models::valid_identifier(model)
+            .then_some(())
+            .ok_or_else(|| "CODEX_MODEL_INVALID".into());
+    }
+    if crate::runtime::acp::managed::Backend::for_provider(&reference.runtime_provider).is_none() {
+        return Err("SESSION_MODEL_UNSUPPORTED".into());
+    }
+    if model.trim().is_empty() || model.len() > 256 || model.chars().any(char::is_control) {
+        return Err("SESSION_MODEL_INVALID".into());
+    }
+    Ok(())
 }
 
 fn send_workspace_message(
@@ -154,21 +285,35 @@ fn send_workspace_message(
     provider_id: &str,
     file_grant_id: Option<&str>,
     image_grant_id: Option<&str>,
+    stored_image: Option<String>,
+    model_id: Option<&str>,
+    skill_references: Option<&Value>,
 ) -> Result<Value, String> {
+    validate_model(reference, model_id)?;
     if file_grant_id.is_some() && reference.runtime_provider != super::runtime::claude::PROVIDER {
         Err("SESSION_RUNTIME_PROVIDER_UNSUPPORTED".into())
-    } else if image_grant_id.is_some()
+    } else if (image_grant_id.is_some() || stored_image.is_some())
         && (file_grant_id.is_some() || reference.runtime_provider != crate::runtime::PROVIDER_CODEX)
     {
         Err("SESSION_RUNTIME_PROVIDER_UNSUPPORTED".into())
-    } else if let Some(grant) = image_grant_id {
-        let image = super::runtime::codex_images::take(&reference.session_id, grant)?;
-        let payload = json!({"content":content,"request_id":provider_id,"image_data":image});
-        super::provider::command(reference, "message.inject", &payload)
     } else {
         let mut payload = json!({"content":content,"request_id":provider_id});
+        if let Some(image) = stored_image {
+            payload["image_data"] = json!(image);
+        } else if let Some(grant) = image_grant_id {
+            payload["image_data"] = json!(super::runtime::codex_images::take(
+                &reference.session_id,
+                grant
+            )?);
+        }
         if let Some(grant) = file_grant_id {
             payload["file_grant_id"] = json!(grant);
+        }
+        if let Some(model_id) = model_id {
+            payload["model_id"] = json!(model_id);
+        }
+        if let Some(references) = skill_references {
+            payload["skill_references"] = references.clone();
         }
         super::provider::command(reference, "message.inject", &payload)
     }
@@ -181,6 +326,7 @@ fn reserve_and_send(
     supplied: Option<&str>,
     file_grant_id: Option<&str>,
     image_grant_id: Option<&str>,
+    model_id: Option<&str>,
     send: impl FnOnce(&str) -> Result<Value, String>,
 ) -> Result<Value, String> {
     let id = request_id(supplied)?;
@@ -194,6 +340,9 @@ fn reserve_and_send(
     }
     if let Some(grant) = image_grant_id {
         identity["image_grant_id"] = json!(grant);
+    }
+    if let Some(model_id) = model_id {
+        identity["model_id"] = json!(model_id);
     }
     let hash = fingerprint(&identity)?;
     let intent = json!({"session_id":reference.session_id,"provider_request_id":provider_id});
@@ -216,60 +365,7 @@ fn reserve_and_send(
             Ok(response)
         }
         Err(error) => {
-            let known_rejection = matches!(
-                error.as_str(),
-                "SESSION_RUNTIME_NOT_RUNNING_FOR_WORKSPACE"
-                    | "SESSION_RUNTIME_RETIRED"
-                    | "SESSION_RUNTIME_AMBIGUOUS_FOR_WORKSPACE"
-                    | "SESSION_BUSY"
-                    | "DEEPSEEK_HARNESS_REQUEST_BUSY"
-                    | "DEEPSEEK_HARNESS_OWNER_BUSY"
-                    | "DEEPSEEK_HARNESS_TURN_RECOVERY_REQUIRED"
-                    | "CODEX_AUTH_REQUIRED"
-                    | "CODEX_THREAD_UNAVAILABLE"
-                    | "CODEX_RUNTIME_UNAVAILABLE"
-                    | "CODEX_EXECUTION_ACCESS_UNAVAILABLE"
-                    | "CODEX_RPC_REJECTED"
-                    | "PERSONAL_CHAT_EXECUTION_ACCESS_DENIED"
-                    | "PERSONAL_CHAT_SCOPE_DENIED"
-                    | "PERSONAL_CHAT_PROFILE_INVALID"
-                    | "CODEX_EXECUTION_ACCESS_INVALID"
-                    | "CLAUDE_RUNTIME_UNAVAILABLE"
-                    | "CLAUDE_OWNER_BUSY"
-                    | "CLAUDE_TURN_RECOVERY_REQUIRED"
-                    | "CLAUDE_FILE_SELECTION_INVALID"
-                    | "CLAUDE_FILE_SELECTION_EXPIRED"
-                    | "CLAUDE_FILE_OUTSIDE_WORKSPACE"
-                    | "CLAUDE_FILE_UNAVAILABLE"
-                    | "CLAUDE_FILE_PLATFORM_UNAVAILABLE"
-                    | "CLAUDE_FILE_CONTENT_INVALID"
-                    | "CLAUDE_FILE_TOOLS_UNAVAILABLE"
-                    | "CLAUDE_WORKSPACE_WRITE_BUSY"
-                    | "CODEX_IMAGE_INVALID"
-                    | "CODEX_IMAGE_SELECTION_EXPIRED"
-                    | "CODEX_IMAGE_MESSAGE_TOO_LONG"
-                    | "SESSION_WORKSPACE_MISMATCH"
-                    | "SESSION_RUNTIME_PROVIDER_UNSUPPORTED"
-                    | "CODEX_WORKSPACE_WRITE_BUSY"
-                    | "CODEX_CONTROL_CLOSED"
-                    | "OPENCODE_RUNTIME_UNAVAILABLE"
-                    | "OPENCODE_PROFILE_UNAVAILABLE"
-                    | "OPENCODE_SESSION_BINDING_UNCONFIRMED"
-                    | "OPENCODE_SESSION_POLICY_UNAVAILABLE"
-                    | "OPENCODE_SESSION_POLICY_TIMED_OUT"
-                    | "CLAUDE_EXECUTION_ACCESS_INVALID"
-                    | "CLAUDE_EXECUTION_ACCESS_UNAVAILABLE"
-                    | "CLAUDE_FILE_GRANT_MODE_MISMATCH"
-                    | "DEEPSEEK_HARNESS_EXECUTION_ACCESS_INVALID"
-                    | "DEEPSEEK_HARNESS_EXECUTION_ACCESS_UNAVAILABLE"
-                    | "DEEPSEEK_HARNESS_WORKSPACE_WRITE_BUSY"
-                    | "SESSION_EXECUTION_ACCESS_IMMUTABLE"
-                    | "SESSION_EXECUTOR_UNBOUND"
-                    | "SESSION_EXECUTOR_BINDING_INVALID"
-                    | "SESSION_EXECUTOR_BINDING_CONFLICT"
-                    | "SESSION_EXECUTOR_EXECUTABLE_UNAVAILABLE"
-                    | "SESSION_EXECUTOR_EXECUTABLE_CHANGED"
-            );
+            let known_rejection = known_send_rejection(&error);
             ledger
                 .update_session_request(
                     &id,
@@ -286,6 +382,270 @@ fn reserve_and_send(
                 Err(error)
             } else {
                 Err(format!("SESSION_SEND_OUTCOME_UNCERTAIN:{id}:{error}"))
+            }
+        }
+    }
+}
+
+fn known_send_rejection(error: &str) -> bool {
+    matches!(
+        error,
+        "SESSION_RUNTIME_NOT_RUNNING_FOR_WORKSPACE"
+            | "SESSION_RUNTIME_RETIRED"
+            | "SESSION_RUNTIME_AMBIGUOUS_FOR_WORKSPACE"
+            | "SESSION_BUSY"
+            | "DEEPSEEK_HARNESS_REQUEST_BUSY"
+            | "DEEPSEEK_HARNESS_OWNER_BUSY"
+            | "DEEPSEEK_HARNESS_TURN_RECOVERY_REQUIRED"
+            | "CODEX_AUTH_REQUIRED"
+            | "CODEX_THREAD_UNAVAILABLE"
+            | "CODEX_RUNTIME_UNAVAILABLE"
+            | "CODEX_EXECUTION_ACCESS_UNAVAILABLE"
+            | "CODEX_RPC_REJECTED"
+            | "PERSONAL_CHAT_EXECUTION_ACCESS_DENIED"
+            | "PERSONAL_CHAT_SCOPE_DENIED"
+            | "PERSONAL_CHAT_PROFILE_INVALID"
+            | "CODEX_EXECUTION_ACCESS_INVALID"
+            | "CLAUDE_RUNTIME_UNAVAILABLE"
+            | "CLAUDE_OWNER_BUSY"
+            | "CLAUDE_TURN_RECOVERY_REQUIRED"
+            | "CLAUDE_FILE_SELECTION_INVALID"
+            | "CLAUDE_FILE_SELECTION_EXPIRED"
+            | "CLAUDE_FILE_OUTSIDE_WORKSPACE"
+            | "CLAUDE_FILE_UNAVAILABLE"
+            | "CLAUDE_FILE_PLATFORM_UNAVAILABLE"
+            | "CLAUDE_FILE_CONTENT_INVALID"
+            | "CLAUDE_FILE_TOOLS_UNAVAILABLE"
+            | "CLAUDE_WORKSPACE_WRITE_BUSY"
+            | "CODEX_IMAGE_INVALID"
+            | "CODEX_IMAGE_SELECTION_EXPIRED"
+            | "CODEX_IMAGE_MESSAGE_TOO_LONG"
+            | "CODEX_SKILL_CATALOG_UNAVAILABLE"
+            | "CODEX_SKILL_REFERENCE_INVALID"
+            | "CODEX_SKILL_REFERENCE_STALE"
+            | "SESSION_SKILL_REFERENCE_DESKTOP_REQUIRED"
+            | "SESSION_FILE_REFERENCE_STALE"
+            | "SESSION_FILE_REFERENCE_INVALID"
+            | "SESSION_COMPACTION_PREFLIGHT_FAILED"
+            | "SESSION_COMMAND_STALE"
+            | "SESSION_COMMAND_INVALID"
+            | "SESSION_COMMAND_CATALOG_UNAVAILABLE"
+            | "SESSION_COMMAND_UNSUPPORTED"
+            | "SESSION_MESSAGE_INVALID"
+            | "CODEX_MODEL_INVALID"
+            | "SESSION_WORKSPACE_MISMATCH"
+            | "SESSION_RUNTIME_PROVIDER_UNSUPPORTED"
+            | "SESSION_MODEL_UNSUPPORTED"
+            | "SESSION_MODEL_INVALID"
+            | "SESSION_MODEL_UNAVAILABLE"
+            | "SESSION_TURN_MODEL_UNCONFIRMED"
+            | "SESSION_WORKSPACE_REQUIRED"
+            | "SESSION_WORKSPACE_INVALID"
+            | "SESSION_DELETED"
+            | "SESSION_CONTROLLER_INPUT_INVALID"
+            | "CODEX_WORKSPACE_WRITE_BUSY"
+            | "CODEX_CONTROL_CLOSED"
+            | "OPENCODE_RUNTIME_UNAVAILABLE"
+            | "OPENCODE_PROFILE_UNAVAILABLE"
+            | "OPENCODE_SESSION_BINDING_UNCONFIRMED"
+            | "OPENCODE_SESSION_POLICY_UNAVAILABLE"
+            | "OPENCODE_SESSION_POLICY_TIMED_OUT"
+            | "CLAUDE_EXECUTION_ACCESS_INVALID"
+            | "CLAUDE_EXECUTION_ACCESS_UNAVAILABLE"
+            | "CLAUDE_FILE_GRANT_MODE_MISMATCH"
+            | "DEEPSEEK_HARNESS_EXECUTION_ACCESS_INVALID"
+            | "DEEPSEEK_HARNESS_EXECUTION_ACCESS_UNAVAILABLE"
+            | "DEEPSEEK_HARNESS_WORKSPACE_WRITE_BUSY"
+            | "SESSION_EXECUTION_ACCESS_IMMUTABLE"
+            | "SESSION_EXECUTOR_UNBOUND"
+            | "SESSION_EXECUTOR_BINDING_INVALID"
+            | "SESSION_EXECUTOR_BINDING_CONFLICT"
+            | "SESSION_EXECUTOR_EXECUTABLE_UNAVAILABLE"
+            | "SESSION_EXECUTOR_EXECUTABLE_CHANGED"
+    )
+}
+
+/// Dispatch only the FIFO head when no provider turn is active. The claim is
+/// persisted before the provider call, so restart never blindly replays it.
+pub(super) fn dispatch_next(
+    ledger: &LocalRunLedger,
+    reference: &SessionRuntimeReference,
+    gateway: &crate::capability::service::CapabilityGateway,
+    desktop_attachments: bool,
+) -> Result<Option<Value>, String> {
+    let turn_state = ledger
+        .session_turn_state(&reference.session_id)
+        .map_err(|error| error.to_string())?;
+    ledger
+        .finish_managed_session_turn_from_state(&reference.session_id, &turn_state)
+        .map_err(|error| error.to_string())?;
+    if turn_state["outcome_detail"] == "unknown" {
+        return Err("SESSION_DELIVERY_RECONCILE_REQUIRED".into());
+    }
+    let owner = format!("queue-worker-{:032x}", rand::random::<u128>());
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|value| value.as_secs() as i64)
+        .unwrap_or_default();
+    let Some(item) = ledger
+        .claim_next_managed_session_inbox_item(
+            &reference.session_id,
+            &owner,
+            now,
+            120,
+            desktop_attachments,
+        )
+        .map_err(|error| error.to_string())?
+    else {
+        return Ok(None);
+    };
+    if item.context.get("plugin_id").is_some() {
+        if let Err(error) = crate::app::plugin_conversation::validate_queued_context(
+            gateway,
+            reference,
+            &item.context,
+        ) {
+            ledger
+                .settle_managed_session_inbox_claim(
+                    &reference.session_id,
+                    &item.item_id,
+                    &owner,
+                    "rejected",
+                    None,
+                    None,
+                )
+                .map_err(|error| error.to_string())?;
+            ledger
+                .pause_managed_session_inbox(
+                    &reference.session_id,
+                    if error == "PLUGIN_CONVERSATION_CONTEXT_STALE" {
+                        "context_stale"
+                    } else {
+                        "permission_revoked"
+                    },
+                )
+                .map_err(|error| error.to_string())?;
+            return Err(error);
+        }
+    }
+    let provider_id = format!(
+        "himind-{:x}",
+        Sha256::digest(format!("{}:{}", reference.session_id, item.request_id).as_bytes())
+    );
+    let delivery = (|| {
+        if item.context["native_command"] == "compact" {
+            return super::provider::command(
+                reference,
+                "context.compact",
+                &json!({"request_id":item.request_id}),
+            );
+        }
+        if item.context["native_command"] == "acp" {
+            return super::provider::command(
+                reference,
+                "native.command",
+                &json!({"request_id":provider_id,"content":item.content,"model_id":item.model_id,
+                    "catalog_revision":item.context["catalog_revision"]}),
+            );
+        }
+        let content = if let Some(references) = item.context.get("file_references") {
+            let references = serde_json::from_value::<
+                Vec<super::local_results::WorkspaceFileReference>,
+            >(references.clone())
+            .map_err(|_| "SESSION_FILE_REFERENCE_INVALID")?;
+            let workspace = reference
+                .workspace_ref
+                .as_deref()
+                .ok_or("SESSION_WORKSPACE_REQUIRED")?;
+            super::local_results::verify_file_references(workspace, &references)?;
+            super::local_results::file_reference_message(&item.content, &references)?
+        } else {
+            item.content.clone()
+        };
+        let stored_image = if item.context["durable_image"] == true {
+            let protected = ledger
+                .claimed_inbox_image(&reference.session_id, &item.item_id, &owner)
+                .map_err(|_| "CODEX_IMAGE_SELECTION_EXPIRED")?
+                .ok_or("CODEX_IMAGE_SELECTION_EXPIRED")?;
+            Some(
+                crate::store::credentials::unprotect_secret_for_current_user(&protected)
+                    .map_err(|_| "CODEX_IMAGE_SELECTION_EXPIRED")?,
+            )
+        } else {
+            None
+        };
+        send_workspace_message(
+            reference,
+            &content,
+            &provider_id,
+            item.context["file_grant_id"].as_str(),
+            item.context["image_grant_id"].as_str(),
+            stored_image,
+            item.model_id.as_deref(),
+            item.context.get("skill_references"),
+        )
+    })();
+    match delivery {
+        Err(error) if error == "SESSION_COMMAND_CATALOG_READING" => {
+            ledger
+                .defer_unsubmitted_managed_inbox_claim(&reference.session_id, &item.item_id, &owner)
+                .map_err(|error| error.to_string())?;
+            Ok(None)
+        }
+        Ok(acknowledgement) => {
+            let mut response = receipt(reference, &item.request_id);
+            if item.context["native_command"] == "compact" {
+                response["operation"] = json!("compact");
+            } else if item.context["native_command"] == "acp" {
+                response["operation"] = json!("acp_command");
+            }
+            response["delivery_state"] = json!("accepted");
+            response["acknowledgement"] = acknowledgement.clone();
+            let turn = acknowledgement["result"]["value"]["turn_id"].as_str();
+            if let Some(turn) = turn {
+                response["turn_id"] = json!(turn);
+            }
+            if !ledger
+                .settle_managed_session_inbox_claim(
+                    &reference.session_id,
+                    &item.item_id,
+                    &owner,
+                    "accepted",
+                    turn,
+                    Some(&response),
+                )
+                .map_err(|error| error.to_string())?
+            {
+                return Err("SESSION_INBOX_STATE_CHANGED".into());
+            }
+            Ok(Some(response))
+        }
+        Err(error) => {
+            let known = known_send_rejection(&error);
+            let outcome = if known {
+                "rejected"
+            } else {
+                "delivery_unknown"
+            };
+            let failure = (known && item.context["native_command"] == "acp")
+                .then(|| json!({"command_error":error}));
+            ledger
+                .settle_managed_session_inbox_claim(
+                    &reference.session_id,
+                    &item.item_id,
+                    &owner,
+                    outcome,
+                    None,
+                    failure.as_ref(),
+                )
+                .map_err(|settle_error| settle_error.to_string())?;
+            if known {
+                Err(error)
+            } else {
+                Err(format!(
+                    "SESSION_SEND_OUTCOME_UNCERTAIN:{}:{error}",
+                    item.request_id
+                ))
             }
         }
     }
@@ -310,6 +670,65 @@ pub(super) fn steer(
     if !new {
         return prior(&record);
     }
+    dispatch_steer(ledger, reference, content, &id, expected_turn, &intent)
+}
+
+pub(super) fn promote_inbox_steer(
+    ledger: &LocalRunLedger,
+    reference: &SessionRuntimeReference,
+    item_id: &str,
+    revision: u64,
+    expected_turn: &str,
+) -> Result<Value, String> {
+    let hash = fingerprint(&json!({"operation":"promote_steer","session":reference,
+        "item_id":item_id,"revision":revision,"expected_turn_id":expected_turn}))?;
+    let id = format!("{INBOX_STEER_PREFIX}{hash}");
+    let response = receipt(reference, &id);
+    let intent = json!({"session_id":reference.session_id,"provider_request_id":response["provider_request_id"],
+        "expected_turn_id":expected_turn,"inbox_item_id":item_id});
+    let content = ledger
+        .reserve_inbox_steer(
+            &reference.session_id,
+            item_id,
+            revision,
+            &id,
+            &hash,
+            &intent,
+        )
+        .map_err(|error| error.to_string())?;
+    if let Some(content) = content {
+        return dispatch_steer(ledger, reference, &content, &id, expected_turn, &intent);
+    }
+    let record = ledger
+        .session_request(&id)
+        .map_err(|error| error.to_string())?
+        .ok_or("SESSION_REQUEST_NOT_FOUND")?;
+    prior(&record)
+}
+
+fn update_steer_request(
+    ledger: &LocalRunLedger,
+    id: &str,
+    expected: &str,
+    next: &str,
+    payload: &Value,
+) -> Result<(), String> {
+    let result = if id.starts_with(INBOX_STEER_PREFIX) {
+        ledger.settle_inbox_steer(id, expected, next, payload)
+    } else {
+        ledger.update_session_request(id, expected, next, payload)
+    };
+    result.map_err(|error| error.to_string())
+}
+
+fn dispatch_steer(
+    ledger: &LocalRunLedger,
+    reference: &SessionRuntimeReference,
+    content: &str,
+    id: &str,
+    expected_turn: &str,
+    intent: &Value,
+) -> Result<Value, String> {
     let outcome = (|| {
         if reference.runtime_provider == crate::runtime::PROVIDER_BUILTIN {
             return Err("SESSION_RUNTIME_RETIRED".into());
@@ -343,18 +762,14 @@ pub(super) fn steer(
     match outcome {
         Ok(acknowledgement) => {
             if acknowledgement["result"]["value"]["turn_id"].as_str() != Some(expected_turn) {
-                ledger
-                    .update_session_request(&id, "prepared", "indeterminate", &intent)
-                    .map_err(|e| e.to_string())?;
+                update_steer_request(ledger, id, "prepared", "indeterminate", intent)?;
                 return Err(format!("SESSION_STEER_OUTCOME_UNCERTAIN:{id}"));
             }
-            let mut response = response;
+            let mut response = receipt(reference, id);
             response["turn_id"] = json!(expected_turn);
             response["operation"] = json!("steer");
             response["acknowledgement"] = acknowledgement;
-            ledger
-                .update_session_request(&id, "prepared", "accepted", &response)
-                .map_err(|e| e.to_string())?;
+            update_steer_request(ledger, id, "prepared", "accepted", &response)?;
             Ok(response)
         }
         Err(error) => {
@@ -373,18 +788,17 @@ pub(super) fn steer(
                     | "SESSION_RUNTIME_NOT_RUNNING_FOR_WORKSPACE"
                     | "CODEX_AUTH_REQUIRED"
             );
-            ledger
-                .update_session_request(
-                    &id,
-                    "prepared",
-                    if rejected {
-                        "rejected"
-                    } else {
-                        "indeterminate"
-                    },
-                    &intent,
-                )
-                .map_err(|e| e.to_string())?;
+            update_steer_request(
+                ledger,
+                id,
+                "prepared",
+                if rejected {
+                    "rejected"
+                } else {
+                    "indeterminate"
+                },
+                intent,
+            )?;
             if rejected {
                 Err(error)
             } else {
@@ -392,6 +806,96 @@ pub(super) fn steer(
             }
         }
     }
+}
+
+pub(super) fn create_codex_child(
+    ledger: &LocalRunLedger,
+    source: &SessionRuntimeReference,
+    supplied: &str,
+    branch_turn: Option<&str>,
+) -> Result<Value, String> {
+    let id = request_id(Some(supplied))?;
+    let (operation, command) = if branch_turn.is_some() {
+        ("native_fork", "session.fork")
+    } else {
+        ("side_chat", "session.side_chat")
+    };
+    let intent = json!({"session_id":source.session_id,"branch_turn":branch_turn});
+    let hash =
+        fingerprint(&json!({"operation":operation,"source":source,"branch_turn":branch_turn}))?;
+    let (new, record) = ledger
+        .reserve_session_request(&id, operation, &hash, &intent)
+        .map_err(|error| error.to_string())?;
+    if !new {
+        return prior(&record);
+    }
+    let result = super::provider::command(source, command, &json!({"request_id":id}));
+    match result {
+        Ok(created) => Ok(created),
+        Err(error)
+            if matches!(
+                error.as_str(),
+                "SESSION_SIDE_CHAT_PREFLIGHT"
+                    | "SESSION_FORK_TURN_UNAVAILABLE"
+                    | "CODEX_AUTH_REQUIRED"
+            ) =>
+        {
+            ledger
+                .update_session_request(&id, "prepared", "rejected", &intent)
+                .map_err(|e| e.to_string())?;
+            Err(error)
+        }
+        Err(error) => {
+            if let Some(record) = ledger.session_request(&id).map_err(|e| e.to_string())? {
+                if record.state == "accepted" {
+                    return prior(&record);
+                }
+            }
+            Err(format!("SESSION_SIDE_CHAT_UNCERTAIN:{id}:{error}"))
+        }
+    }
+}
+
+pub(super) fn revert_codex_conversation(
+    ledger: &LocalRunLedger,
+    reference: &SessionRuntimeReference,
+    supplied: &str,
+    before_turn: Option<&str>,
+) -> Result<Value, String> {
+    let id = request_id(Some(supplied))?;
+    let Some(before_turn) = before_turn else {
+        return super::provider::command(
+            reference,
+            "session.revert.check",
+            &json!({"request_id":id}),
+        );
+    };
+    let before_turn =
+        super::runtime::events::native_item_id(before_turn).ok_or("SESSION_TURN_REQUIRED")?;
+    let intent = json!({"session_id":reference.session_id,"before_turn_id":before_turn});
+    let hash = fingerprint(&intent)?;
+    let (new, record) = ledger
+        .reserve_session_request(&id, "native_revert", &hash, &intent)
+        .map_err(|error| error.to_string())?;
+    if !new {
+        return prior(&record);
+    }
+    let result = super::provider::command(reference, "session.revert", &json!({"request_id":id}));
+    if let Err(error) = &result {
+        if matches!(
+            error.as_str(),
+            "CODEX_AUTH_REQUIRED"
+                | "SESSION_REVERT_BUSY"
+                | "SESSION_REVERT_BOUNDARY_CHANGED"
+                | "SESSION_REVERT_PREFLIGHT_FAILED"
+                | "SESSION_REVERT_HISTORY_LIMIT"
+        ) {
+            ledger
+                .update_session_request(&id, "prepared", "rejected", &intent)
+                .map_err(|e| e.to_string())?;
+        }
+    }
+    result
 }
 
 fn finish_create(ledger: &LocalRunLedger, id: &str, payload: &Value) -> Result<Value, String> {
@@ -515,7 +1019,8 @@ pub(super) fn create_for_instance(
             return Err(error);
         }
     };
-    match super::provider::create(prepared, execution_access) {
+    let plugin_proposal = id.starts_with(crate::app::plugin_conversation::REQUEST_PREFIX);
+    match super::provider::create(prepared, execution_access, plugin_proposal) {
         Ok(created) => {
             let mut payload = intent;
             payload["provider_session_id"] = json!(created.native_id);
@@ -555,19 +1060,56 @@ pub(super) fn reconcile(ledger: &LocalRunLedger, id: &str) -> Result<Value, Stri
         .session_request(id)
         .map_err(|e| e.to_string())?
         .ok_or("SESSION_REQUEST_NOT_FOUND")?;
+    if record.operation == "compact" {
+        return reconcile_compaction(ledger, &record, true);
+    }
+    let inbox_prompt = matches!(record.operation.as_str(), "send" | "acp_command");
     if record.operation
         == crate::store::local_runs::channel_session_profiles::PERSONAL_CHAT_CREATE_OPERATION
     {
         return Err("SESSION_REQUEST_NOT_FOUND".into());
     }
-    if record.state == "accepted" {
+    if record.state == "accepted" && (!inbox_prompt || record.payload["turn_id"].is_string()) {
+        if inbox_prompt {
+            let session_id = record.payload["session"]["session_id"]
+                .as_str()
+                .ok_or("SESSION_REQUEST_INVALID")?;
+            let turn = record.payload["turn_id"]
+                .as_str()
+                .ok_or("SESSION_TURN_REQUIRED")?;
+            ledger
+                .reconcile_managed_session_inbox_receipt(session_id, id, &record.payload)
+                .map_err(|error| error.to_string())?;
+            let reference = ledger
+                .get_public_session_binding(session_id)
+                .map_err(|error| error.to_string())?
+                .ok_or("SESSION_NOT_FOUND")?;
+            let observed = ledger
+                .session_turn_result(&reference, turn)
+                .map_err(|error| error.to_string())?;
+            if observed["state"] == "outcome_unknown" {
+                super::provider::reconcile(ledger, &reference)?;
+                super::settle_observed_inbox_turn(ledger, &reference, turn)?;
+            }
+        }
         return Ok(record.payload);
     }
     if record.operation == "create" && record.state == "external_created" {
         return finish_create(ledger, id, &record.payload);
     }
-    if !matches!(record.operation.as_str(), "send" | "steer")
-        || !matches!(record.state.as_str(), "prepared" | "indeterminate")
+    if inbox_prompt
+        && matches!(
+            record.state.as_str(),
+            "queued" | "dispatching" | "canceled" | "rejected" | "promoted"
+        )
+    {
+        return get(ledger, id);
+    }
+    if (!inbox_prompt && record.operation != "steer")
+        || !matches!(
+            record.state.as_str(),
+            "prepared" | "dispatching" | "accepted" | "indeterminate"
+        )
     {
         return Ok(json!({"request":record}));
     }
@@ -575,6 +1117,7 @@ pub(super) fn reconcile(ledger: &LocalRunLedger, id: &str) -> Result<Value, Stri
         .payload
         .get("session_id")
         .and_then(Value::as_str)
+        .or_else(|| record.payload["session"]["session_id"].as_str())
         .ok_or("SESSION_REQUEST_INVALID")?;
     let provider_id = record
         .payload
@@ -612,18 +1155,80 @@ pub(super) fn reconcile(ledger: &LocalRunLedger, id: &str) -> Result<Value, Stri
     if let Some(observation) = observation {
         if record.operation == "steer" {
             response["operation"] = json!("steer");
+        } else if record.operation == "acp_command" {
+            response["operation"] = json!("acp_command");
         }
         if let Some(turn) = observation.event.turn_id {
             response["turn_id"] = json!(turn);
             response["acknowledgement"]["result"]["value"]["turn_id"] = response["turn_id"].clone();
         }
-        ledger
-            .update_session_request(id, &record.state, "accepted", &response)
-            .map_err(|e| e.to_string())?;
+        if inbox_prompt {
+            ledger
+                .reconcile_managed_session_inbox_receipt(session_id, id, &response)
+                .map_err(|e| e.to_string())?;
+        } else {
+            update_steer_request(ledger, id, &record.state, "accepted", &response)?;
+        }
         Ok(response)
     } else {
         Ok(json!({"request":record,"delivery":"indeterminate"}))
     }
+}
+
+pub(super) fn reconcile_compaction(
+    ledger: &LocalRunLedger,
+    record: &SessionRequestRecord,
+    refresh: bool,
+) -> Result<Value, String> {
+    if !matches!(record.state.as_str(), "accepted" | "indeterminate") {
+        return get(ledger, &record.request_id);
+    }
+    let session_id = record.payload["session_id"]
+        .as_str()
+        .or_else(|| record.payload["session"]["session_id"].as_str())
+        .ok_or("SESSION_REQUEST_INVALID")?;
+    let reference = ledger
+        .get_public_session_binding(session_id)
+        .map_err(|error| error.to_string())?
+        .ok_or("SESSION_NOT_FOUND")?;
+    let item = ledger
+        .managed_session_inbox_request(session_id, &record.request_id)
+        .map_err(|error| error.to_string())?
+        .ok_or("SESSION_REQUEST_NOT_FOUND")?;
+    if !matches!(item.state.as_str(), "accepted" | "delivery_unknown") {
+        return get(ledger, &record.request_id);
+    }
+    let turn = if let Some(turn) = item.turn_id {
+        Some(turn)
+    } else {
+        let Some(boundary) = item.context["after_sequence"].as_u64() else {
+            return get(ledger, &record.request_id);
+        };
+        let observe = || {
+            ledger
+                .managed_compaction_turn(&reference, boundary)
+                .map_err(|error| error.to_string())
+        };
+        let mut turn = observe()?;
+        if turn.is_none() && refresh {
+            super::provider::reconcile(ledger, &reference)?;
+            turn = observe()?;
+        }
+        if let Some(turn) = turn.as_deref() {
+            let mut response = receipt(&reference, &record.request_id);
+            response["operation"] = json!("compact");
+            response["turn_id"] = json!(turn);
+            response["delivery_state"] = json!("accepted");
+            ledger
+                .reconcile_managed_session_inbox_receipt(session_id, &record.request_id, &response)
+                .map_err(|error| error.to_string())?;
+        }
+        turn
+    };
+    if let Some(turn) = turn.as_deref() {
+        super::settle_observed_inbox_turn(ledger, &reference, turn)?;
+    }
+    get(ledger, &record.request_id)
 }
 
 fn find_observation(
@@ -632,54 +1237,13 @@ fn find_observation(
     provider_id: &str,
     expected_turn: Option<&str>,
 ) -> Result<Option<super::runtime::events::SessionEventRecord>, String> {
-    let mut after = 0;
-    let mut local_dispatch: Option<super::runtime::events::SessionEventRecord> = None;
-    for _ in 0..50 {
-        let (events, more) = ledger
-            .list_session_events(session_id, after, 200)
-            .map_err(|e| e.to_string())?;
-        after = events.last().map(|e| e.sequence).unwrap_or(after);
-        for row in events {
-            let event = &row.event;
-            if event.payload["request_id"].as_str() != Some(provider_id)
-                || expected_turn.is_some_and(|turn| event.turn_id.as_deref() != Some(turn))
-            {
-                continue;
-            }
-            if event.event_type == "message.user" {
-                if event.payload["delivery_evidence"] == "local_dispatch" {
-                    match event.runtime_provider.as_str() {
-                        super::runtime::deepseek_harness::PROVIDER if event.turn_id.is_some() => {
-                            local_dispatch = Some(row);
-                            continue;
-                        }
-                        crate::runtime::PROVIDER_CODEX if event.turn_id.is_some() => {
-                            return Ok(Some(row));
-                        }
-                        _ => continue,
-                    }
-                }
-                return Ok(Some(row));
-            }
-            if let Some(local) = local_dispatch.as_ref() {
-                // The pre-send user event is only intent. Accept recovery when
-                // this exact native turn later proves a successful prompt reply.
-                if event.event_type == "turn.completed"
-                    && event.payload["origin"] == "native_prompt_response"
-                    && event.payload["outcome"] == "succeeded"
-                    && event.runtime_provider == local.event.runtime_provider
-                    && event.provider_session_id == local.event.provider_session_id
-                    && event.turn_id == local.event.turn_id
-                {
-                    return Ok(local_dispatch);
-                }
-            }
-        }
-        if !more {
-            break;
-        }
-    }
-    Ok(None)
+    let reference = ledger
+        .get_session_binding(session_id)
+        .map_err(|e| e.to_string())?
+        .ok_or("SESSION_NOT_FOUND")?;
+    ledger
+        .session_request_observation(&reference, provider_id, expected_turn)
+        .map_err(|e| e.to_string())
 }
 
 #[cfg(test)]
@@ -716,6 +1280,71 @@ mod recovery_tests {
             std::process::id()
         ));
         LocalRunLedger::new(root.join("local-runs.sqlite3"))
+    }
+
+    #[test]
+    fn exact_request_result_survives_later_hundreds_of_events_and_reopen() {
+        let ledger = test_steer_ledger("result-cursor");
+        let reference = SessionRuntimeReference::new_managed(
+            crate::runtime::PROVIDER_CODEX,
+            "result-native",
+            None,
+            None,
+        )
+        .unwrap();
+        ledger.register_session_binding(&reference).unwrap();
+        let id = "request-exact-result";
+        let response = receipt(&reference, id);
+        let provider_id = response["provider_request_id"].as_str().unwrap();
+        ledger
+            .reserve_session_request(
+                id,
+                "send",
+                &fingerprint(&json!({"test":true})).unwrap(),
+                &json!({"session_id":reference.session_id,"provider_request_id":provider_id}),
+            )
+            .unwrap();
+        for (seq, kind, payload) in [
+            (1, "turn.started", json!({})),
+            (
+                2,
+                "message.user",
+                json!({"request_id":provider_id,"content":"original"}),
+            ),
+            (3, "message.assistant", json!({"content":"stable answer"})),
+            (4, "turn.completed", json!({"outcome":"succeeded"})),
+        ] {
+            ledger
+                .append_session_event(&observation(
+                    &reference,
+                    seq,
+                    kind,
+                    "original-turn",
+                    payload,
+                ))
+                .unwrap();
+        }
+        for seq in 5..210 {
+            ledger
+                .append_session_event(&observation(
+                    &reference,
+                    seq,
+                    "message.assistant",
+                    "later-turn",
+                    json!({"content":"unrelated"}),
+                ))
+                .unwrap();
+        }
+        let reopened = LocalRunLedger::new(ledger.path());
+        let reconciled = reconcile(&reopened, id).unwrap();
+        assert_eq!(reconciled["turn_id"], "original-turn");
+        let recovered = get(&reopened, id).unwrap();
+        assert_eq!(recovered["result"]["state"], "completed");
+        assert_eq!(recovered["result"]["text"], "stable answer");
+        assert!(recovered["result"]["cursor"]
+            .as_str()
+            .unwrap()
+            .starts_with(&reference.session_id));
     }
 
     #[test]
@@ -803,17 +1432,31 @@ mod recovery_tests {
             ),
         ] {
             assert_eq!(
-                reserve_and_send(&ledger, &reference, "hello", Some(id), None, None, |_| {
-                    Err(error.into())
-                })
+                reserve_and_send(
+                    &ledger,
+                    &reference,
+                    "hello",
+                    Some(id),
+                    None,
+                    None,
+                    None,
+                    |_| { Err(error.into()) }
+                )
                 .unwrap_err(),
                 error
             );
             assert_eq!(get(&ledger, id).unwrap()["request"]["state"], "rejected");
             assert_eq!(
-                reserve_and_send(&ledger, &reference, "hello", Some(id), None, None, |_| {
-                    panic!("rejected request was offered again")
-                })
+                reserve_and_send(
+                    &ledger,
+                    &reference,
+                    "hello",
+                    Some(id),
+                    None,
+                    None,
+                    None,
+                    |_| { panic!("rejected request was offered again") }
+                )
                 .unwrap_err(),
                 "SESSION_REQUEST_REJECTED"
             );
@@ -850,13 +1493,13 @@ mod recovery_tests {
             "SESSION_REQUEST_ID_CONFLICT"
         );
         assert_eq!(
-            send(
+            enqueue(
                 &ledger,
                 &reference,
                 "additional notes",
                 Some(id),
                 None,
-                None
+                &json!({})
             )
             .unwrap_err(),
             "SESSION_REQUEST_ID_CONFLICT"
@@ -931,6 +1574,155 @@ mod recovery_tests {
             steer(&ledger, &reference, content, id, turn).unwrap(),
             reconciled
         );
+    }
+
+    #[test]
+    fn inbox_steer_preserves_fifo_after_rejection_and_reconciles_exactly_once() {
+        let ledger = test_steer_ledger("promotion");
+        let reference = SessionRuntimeReference::new_managed(
+            crate::runtime::PROVIDER_CODEX,
+            "promotion-native",
+            Some("C:/fixture".into()),
+            None,
+        )
+        .unwrap();
+        ledger.register_session_binding(&reference).unwrap();
+        let session = &reference.session_id;
+        enqueue(
+            &ledger,
+            &reference,
+            "promote me",
+            Some("queue-original"),
+            None,
+            &json!({}),
+        )
+        .unwrap();
+        enqueue(
+            &ledger,
+            &reference,
+            "next",
+            Some("queue-followup"),
+            None,
+            &json!({}),
+        )
+        .unwrap();
+        let item = ledger
+            .managed_session_inbox_request(session, "queue-original")
+            .unwrap()
+            .unwrap();
+        let turn = "current-turn";
+        ledger
+            .append_session_event(&observation(&reference, 1, "turn.started", turn, json!({})))
+            .unwrap();
+        let reserve = |ledger: &LocalRunLedger, revision, expected: &str| {
+            let hash = fingerprint(&json!({"operation":"promote_steer","session":reference,
+                "item_id":item.item_id,"revision":revision,"expected_turn_id":expected}))
+            .unwrap();
+            let id = format!("{INBOX_STEER_PREFIX}{hash}");
+            let intent = json!({"session_id":session,"provider_request_id":receipt(&reference, &id)["provider_request_id"],
+                "expected_turn_id":expected,"inbox_item_id":item.item_id});
+            let result =
+                ledger.reserve_inbox_steer(session, &item.item_id, revision, &id, &hash, &intent);
+            (id, intent, result)
+        };
+        assert_eq!(
+            reserve(&ledger, item.revision, "old-turn")
+                .2
+                .unwrap_err()
+                .to_string(),
+            "SESSION_TURN_CHANGED"
+        );
+        let (rejected, intent, result) = reserve(&ledger, item.revision, turn);
+        assert_eq!(result.unwrap().as_deref(), Some("promote me"));
+        assert!(reserve(&ledger, item.revision, turn).2.unwrap().is_none());
+        assert!(!ledger
+            .cancel_managed_session_inbox_item(session, &item.item_id, item.revision + 1)
+            .unwrap());
+        assert!(ledger
+            .edit_managed_session_inbox_item(
+                session,
+                &item.item_id,
+                item.revision + 1,
+                "changed",
+                None
+            )
+            .unwrap()
+            .is_none());
+        update_steer_request(&ledger, &rejected, "prepared", "rejected", &intent).unwrap();
+        let restored = ledger.managed_session_inbox_snapshot(session).unwrap();
+        assert_eq!(restored["items"][0]["item_id"], item.item_id);
+        assert_eq!(restored["items"][0]["state"], "queued");
+        let (request, intent, result) = reserve(&ledger, item.revision + 1, turn);
+        assert_eq!(result.unwrap().as_deref(), Some("promote me"));
+        update_steer_request(&ledger, &request, "prepared", "indeterminate", &intent).unwrap();
+        ledger
+            .append_session_event(&observation(
+                &reference,
+                2,
+                "turn.completed",
+                turn,
+                json!({}),
+            ))
+            .unwrap();
+        let reopened = LocalRunLedger::new(ledger.path().to_path_buf());
+        assert_eq!(
+            reopened.managed_session_inbox_snapshot(session).unwrap()["items"][0]
+                ["steer_request_id"],
+            request
+        );
+        assert!(reopened
+            .claim_next_managed_session_inbox_item(session, "worker", 100, 30, true)
+            .unwrap()
+            .is_none());
+        assert_eq!(
+            promote_inbox_steer(
+                &reopened,
+                &reference,
+                &item.item_id,
+                item.revision + 1,
+                turn
+            )
+            .unwrap_err(),
+            format!("SESSION_REQUEST_INDETERMINATE:{request}")
+        );
+        let provider_id = intent["provider_request_id"].as_str().unwrap();
+        let evidence = json!({"content":"promote me","request_id":provider_id});
+        reopened
+            .append_session_event(&observation(
+                &reference,
+                3,
+                "message.user",
+                "wrong-turn",
+                evidence.clone(),
+            ))
+            .unwrap();
+        assert!(
+            find_observation(&reopened, session, provider_id, Some(turn))
+                .unwrap()
+                .is_none()
+        );
+        reopened
+            .append_session_event(&observation(&reference, 4, "message.user", turn, evidence))
+            .unwrap();
+        let accepted = reconcile(&reopened, &request).unwrap();
+        assert_eq!(accepted["turn_id"], turn);
+        assert_eq!(
+            promote_inbox_steer(
+                &reopened,
+                &reference,
+                &item.item_id,
+                item.revision + 1,
+                turn
+            )
+            .unwrap(),
+            accepted
+        );
+        let original = get(&reopened, "queue-original").unwrap();
+        assert_eq!(original["result"]["state"], "promoted");
+        assert_eq!(original["result"]["steer_request_id"], request);
+        let snapshot = reopened.managed_session_inbox_snapshot(session).unwrap();
+        assert_eq!(snapshot["items"].as_array().unwrap().len(), 1);
+        assert_eq!(snapshot["items"][0]["request_id"], "queue-followup");
     }
 
     fn fixture() -> (

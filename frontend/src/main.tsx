@@ -3,12 +3,15 @@ import { Suspense, useEffect, useMemo, useRef, useState } from 'react';
 import { createRoot } from 'react-dom/client';
 import { RefreshCw, ShieldAlert } from 'lucide-react';
 import '../styles.css';
+import './appearance/bootstrap';
 import { BusyIndicator } from './components/BusyIndicator';
 import { ConfirmProvider, useConfirm } from './components/ConfirmDialog';
 import { NotificationCenter, PageHeader } from './components/Common';
 import { Shell, type ActiveRunSummary } from './components/Shell';
+import { RetainedRegionPages } from './components/RetainedRegionPages';
 import { workflowActivity } from './pages/workflowActivity';
 import { SettingsWindow } from './components/SettingsWindow';
+import { settingsWindowTarget } from './settingsWindowTarget';
 import { isSettingsRailKey, settingsRailKey, settingsRailNavigation, settingsRoute, type SettingsSection, type SettingsTab, type SettingsWindowPanel } from './settingsModel';
 import { lazyNamed } from './utils/lazyNamed';
 import { managedItems } from './utils/managedItems';
@@ -22,6 +25,10 @@ const HelpCenterPage = lazyNamed(() => import('./pages/HelpCenterPage'), 'HelpCe
 import { PluginsPage, userInstalledPlugins } from './pages/PluginsPage';
 import { SkillsWorkspacePage, installedSkills, skillClientDescriptors, targetForSkillClient } from './pages/SkillsWorkspacePage';
 const InstalledPage = lazyNamed(() => import('./pages/InstalledPage'), 'InstalledPage');
+const CapabilityLibraryPage = lazyNamed(() => import('./pages/CapabilityLibraryPage'), 'CapabilityLibraryPage');
+import type { CapabilityListContext } from './pages/CapabilityLibraryPage';
+import { useCapabilityCatalog } from './capabilities/useCapabilityCatalog';
+import { capabilitySearchItem } from './capabilities/model';
 const WorkspaceRegistryPage = lazyNamed(() => import('./pages/WorkspaceRegistryPage'), 'WorkspaceRegistryPage');
 const ExpertStudioPanel = lazyNamed(() => import('./components/ExpertStudioPanel'), 'ExpertStudioPanel');
 const InstructionProjectionPanel = lazyNamed(() => import('./components/InstructionProjectionPanel'), 'InstructionProjectionPanel');
@@ -30,6 +37,7 @@ const ExtensionDevelopmentPage = lazyNamed(() => import('./pages/ExtensionDevelo
 import type { ExtensionBuildStage } from './pages/ExtensionDevelopmentPage';
 const ExtensionsPage = lazyNamed(() => import('./pages/ExtensionsPage'), 'ExtensionsPage');
 import type { MarketLoadError } from './pages/ExtensionsPage';
+import type { ProjectActivityContext } from './pages/WorkspaceProjectOverview';
 const InboxPage = lazyNamed(() => import('./pages/InboxPage'), 'InboxPage');
 const SettingsPage = lazyNamed(() => import('./pages/SettingsPage'), 'SettingsPage');
 import { McpConnectionsPanel } from './components/McpConnectionsPanel';
@@ -37,14 +45,29 @@ import { useMcpManager } from './components/useMcpManager';
 import type { WorkbenchConnectionDraft } from './components/WorkbenchConnectionsPanel';
 const TaskCenterPage = lazyNamed(() => import('./pages/TaskCenterPage'), 'TaskCenterPage');
 const WorkflowsPage = lazyNamed(() => import('./pages/WorkflowsPage'), 'WorkflowsPage');
+const ResultsPage = lazyNamed(() => import('./pages/ResultsPage'), 'ResultsPage');
+const GlobalSearch = lazyNamed(() => import('./components/GlobalSearch'), 'GlobalSearch');
+const PersonalChatWorkPage = lazyNamed(() => import('./pages/PersonalChatWorkPage'), 'PersonalChatWorkPage');
+import { PERSONAL_CHAT_OPEN_EVENT, personalChatTarget, type PersonalChatTarget } from './work/personalChatNavigation';
+import { useGlobalSearchShortcut } from './search/useGlobalSearchShortcut';
+import type { ResultListContext } from './pages/ResultsPage';
 const SchedulesPage = lazyNamed(() => import('./pages/SchedulesPage'), 'SchedulesPage');
 import { agentApi, type AIServiceListResult, type AIServiceTemplateListResult, type AcpRuntimeProfileSnapshot, type AgentStatus, type AgentUpdateStatus, type AiUsageRange, type ApprovalFact, type ApprovalItem, type ApprovalSettings, type BuiltinAiWorkspaceTarget, type CapabilityItem, type ClientCapabilityMatrix, type CodexSkillStatusResponse, type CreateExtensionProjectInput, type DashboardAuthorizationProgress, type DashboardIdentityStatus, type ExpertCatalogItem, type ExpertSummary, type ExtensionActivationReceipt, type ExtensionCollaborationInvitation, type ExtensionProject, type ExtensionProjectKind, type ExtensionProjectSourceInput, type ExtensionRemoteProject, type ExtensionSourceAcquisition, type ExtensionSourceConfig, type ExtensionSourceSettings, type ExtensionSourceSnapshot, type ExtensionWorkspaceEntry, type ExtensionWorkspaceSettings, type InferenceGatewayStatus, type GatewayProfile, type GatewayProfileInput, type InstructionPackCatalogItem, type InstructionPackDraft, type LocalUsageOverview, type McpConnectionTestResult, type McpTargetDescriptor, type ProjectionSyncStatus, type SkillCatalogResponse, type OrganizationSkillCatalogItem, type AuthoringPluginDraft, type AuthoringSkillDraft, type AuthoringWorkflowDraft, type PluginSubmissionStatus, type SkillSubmissionStatus, type LogItem, type LoginState, type PluginQuickAccessView, type PluginRegistry, type RemoteClientOverview, type RemoteExecutionSettings, type SkillSyncSettings, type SkillWorkspaceStatus, type SvnConnection, type SvnConnectionInput, type WorkbenchConnection, type WorkbenchConnectionsSnapshot, type WorkbenchProbe, type WorkflowCenterSnapshot, type WorkflowRunSnapshot, type WorkflowRunVerification } from './services/agentApi';
 
 import { hydrateWorkflowOptionSources } from './pages/workflowOptionSources';
 import { useMissionCatalog } from './pages/useMissionCatalog';
+import { useWorkCatalog } from './work/useWorkCatalog';
+import { useResultCatalog } from './work/useResultCatalog';
+import { useDashboardHistory } from './work/useDashboardHistory';
+import { advanceNavigation, navigationLocation, navigationMode, popNavigation, returnToNavigation, type NavigationFrame, type NavigationMode } from './navigationHistory';
+import { restoreNavigationFocus } from './components/navigationReturnFocus';
+import { captureWorkflowViewContext, workflowLibraryContext, type WorkflowViewContext } from './work/viewContext';
+import { pageLabel } from './navigation';
+import { buildActionCatalog } from './work/actionCatalog';
+const WorkPage = lazyNamed(() => import('./pages/WorkPage'), 'WorkPage');
 import { EMPTY_TASK_CONTEXT, missionTodo, workflowNeedsUser, workflowWaitingNotification, type TaskListContext } from './pages/taskCenterModel';
 import { MISSION_OPEN_EVENT, missionIdFromBootstrap, type MissionOpenBootstrap } from './pages/missionDeepLink';
-import { errorDetail, formatError, type InstalledKind, type NavigationTarget, type PageKey, type UiMessage } from './types';
+import { errorDetail, formatError, type InstalledKind, type NavigationTarget, type PageKey, type TaskViewRequest, type WorkViewRequest, type UiMessage } from './types';
 import { AssetPackPanel } from './components/AssetPackPanel';
 import { assetPacks, type AssetPackList } from './services/assetPacks';
 import { listen } from '@tauri-apps/api/event';
@@ -112,11 +135,11 @@ function isNativeSettingsWindow(): boolean {
   }
 }
 
-function settingsWindowQuery(): { panel: SettingsWindowPanel; section: SettingsSection; tab: SettingsTab | null; aiTab: AiConnectionsTab } | null {
+function settingsWindowQuery(): ReturnType<typeof settingsWindowTarget> | null {
   try {
     const params = new URLSearchParams(window.location.search);
     const bootstrap = (window as Window & {
-      __HIMIND_SETTINGS_WINDOW__?: { panel?: string; section?: string; tab?: string; aiTab?: string };
+      __HIMIND_SETTINGS_WINDOW__?: { panel?: string; section?: string; tab?: string; aiTab?: string; field?: string };
     }).__HIMIND_SETTINGS_WINDOW__;
     if (params.get('window') !== 'settings' && !bootstrap && !isNativeSettingsWindow()) return null;
     const panel = params.get('panel') || bootstrap?.panel;
@@ -125,13 +148,7 @@ function settingsWindowQuery(): { panel: SettingsWindowPanel; section: SettingsS
     const aiTab = params.get('aiTab') || bootstrap?.aiTab;
     // 旧深链（section=remote / skills / logs……）与未知键位都从同一套规则里落位，
     // 否则设置窗口会静默回到「通用」，入口看起来像坏了。
-    const route = settingsRoute({ panel, section, tab });
-    return {
-      panel: route.panel,
-      section: route.section,
-      tab: route.tab,
-      aiTab: aiTab === 'services' || aiTab === 'gateway' || aiTab === 'routes' || aiTab === 'acp' ? aiTab : 'mcp',
-    };
+    return settingsWindowTarget({ panel, section, tab, aiTab, field: params.get('field') || bootstrap?.field });
   } catch {
     return null;
   }
@@ -153,14 +170,6 @@ function initialPage(): PageKey {
     // Opening an assignment link is an explicit request to land on Tasks even
     // when the previous session was left on another page.
     if (initialMissionOpen()) return 'tasks';
-    const saved = window.localStorage.getItem('himind.page');
-    const allowed: PageKey[] = ['dashboard', 'builtin-ai', 'ai', 'approvals', 'inbox', 'tasks', 'workflows', 'schedules', 'extensions', 'installed', 'development', 'settings'];
-    // 旧版本把插件、技能各存成一个页面；现在它们是我能力里的页签，读回时落到对应页签。
-    if (saved === 'plugins') return 'installed';
-    if (saved === 'skills') return 'installed';
-    // 运行日志也从独立页面收进了「数据与诊断」页签。
-    if (saved === 'logs') return 'settings';
-    if (saved && allowed.includes(saved as PageKey)) return saved as PageKey;
   } catch {
     // Webview storage can be unavailable; fall back to the overview.
   }
@@ -200,16 +209,31 @@ function AgentApp() {
   // 破坏性操作统一走站内确认弹窗，不再用 WebView 自带的 window.confirm。
   const confirm = useConfirm();
   const [page, setPage] = useState<PageKey>(initialPage);
+  const [searchOpen, setSearchOpen] = useState(false);
+  const [personalChatRequest, setPersonalChatRequest] = useState<{ target: PersonalChatTarget; revision: number }>({ target: {}, revision: 0 });
+  const [personalChatVisited, setPersonalChatVisited] = useState(false);
+  const personalChatLocation = useRef<PersonalChatTarget>({});
+  const savePersonalChatLocation = useRef((target: PersonalChatTarget) => { personalChatLocation.current = target; }).current;
+  const openPersonalChat = useRef<(target: PersonalChatTarget) => void>(() => {});
+  useEffect(() => { if (page === 'personal-chat') setPersonalChatVisited(true); }, [page]);
+  useGlobalSearchShortcut(!isSettingsWindow, () => setSearchOpen(true));
   const [helpSource, setHelpSource] = useState('');
   const [installedKind, setInstalledKind] = useState<InstalledKind>(initialInstalledKind);
+  const [installedTargetId, setInstalledTargetId] = useState('');
+  const [installedTargetVersion, setInstalledTargetVersion] = useState('');
+  const [installedTargetSource, setInstalledTargetSource] = useState('');
+  const [capabilityManagement, setCapabilityManagement] = useState(() => { try { return ['plugins', 'skills'].includes(window.localStorage.getItem('himind.page') || ''); } catch { return false; } });
+  const capabilityListContext = useRef<CapabilityListContext | undefined>(undefined);
+  const saveCapabilityListContext = useRef((context: CapabilityListContext) => { capabilityListContext.current = context; }).current;
   const [assetPackCount, setAssetPackCount] = useState(0);
   useEffect(() => {
-    if (page !== 'installed') return;
+    if (page !== 'installed' || !capabilityManagement) return;
     let disposed = false;
     void assetPacks.request<AssetPackList>('list', { installed_only: true }).then(result => { if (!disposed) setAssetPackCount(result.total); }).catch(() => undefined);
     return () => { disposed = true; };
-  }, [page]);
+  }, [page, capabilityManagement]);
   const [settingsSection, setSettingsSection] = useState<SettingsSection>(settingsWindow?.section || (legacyLogsLanding() ? 'diagnostics' : 'general'));
+  const [settingsFieldRequest, setSettingsFieldRequest] = useState<{ id: string; revision: number } | undefined>(() => settingsWindow?.field ? { id: settingsWindow.field, revision: 0 } : undefined);
   const [settingsTab, setSettingsTab] = useState<SettingsTab | null>(settingsWindow?.tab ?? (legacyLogsLanding() ? 'logs' : null));
   const [status, setStatus] = useState<AgentStatus | null>(null);
   const [projectionSyncStatus, setProjectionSyncStatus] = useState<ProjectionSyncStatus | null>(null);
@@ -225,14 +249,15 @@ function AgentApp() {
   // 一次只允许一个连接类操作：切换/登记/移除都会动到同一份本机身份文件。
   const [workbenchBusyId, setWorkbenchBusyId] = useState('');
   // 首屏可能直接落在 HiMind AI 上，激活标记必须跟着初始页走，否则内容区是空的。
-  const [builtinAiWorkspaceRequest, setBuiltinAiWorkspaceRequest] = useState<{ target: BuiltinAiWorkspaceTarget; revision: number }>({ target: null, revision: 0 });
+  const [builtinAiWorkspaceRequest, setBuiltinAiWorkspaceRequest] = useState<{ target: BuiltinAiWorkspaceTarget; revision: number; newDraft?: boolean }>({ target: null, revision: 0 });
   const [workspaceProjectId, setWorkspaceProjectId] = useState('');
+  const projectActivityContexts = useRef(new Map<string, ProjectActivityContext>());
   const [mcpTestResult, setMcpTestResult] = useState<McpConnectionTestResult | null>(null);
   const [mcpTargets, setMcpTargets] = useState<McpTargetDescriptor[]>([]);
   // MCP 工具同一份世界要在市场（获得）、我的能力（拥有）和会话对话框里出现，
   // 所以状态机放主壳里，三处只画同一份数据；只有真看得见的地方才去读写。
   const mcp = useMcpManager({
-    active: page === 'extensions' || page === 'installed',
+    active: page === 'extensions' || page === 'installed' || searchOpen,
     withCatalog: page === 'extensions',
   });
   // 「浏览 MCP 工具」是一次性跳转请求：市场消费掉之后清零，否则每次进市场都会再切一次页签。
@@ -252,6 +277,7 @@ function AgentApp() {
   const [aiConnectionsTab, setAiConnectionsTab] = useState<AiConnectionsTab>(settingsWindow?.aiTab || 'mcp');
   const [aiOperation, setAiOperation] = useState<string | null>(null);
   const [approvals, setApprovals] = useState<ApprovalItem[]>([]);
+  const [approvalLoadError, setApprovalLoadError] = useState('');
   const [approvalHistory, setApprovalHistory] = useState<ApprovalFact[]>([]);
   const [settings, setSettings] = useState<ApprovalSettings | null>(null);
   const [remoteExecutionSettings, setRemoteExecutionSettings] = useState<RemoteExecutionSettings | null>(null);
@@ -261,6 +287,7 @@ function AgentApp() {
   const [loginState, setLoginState] = useState<LoginState | null>(null);
   const [logs, setLogs] = useState<LogItem[]>([]);
   const [pluginRegistry, setPluginRegistry] = useState<PluginRegistry | null>(null);
+  const [pluginReadError, setPluginReadError] = useState('');
   const [extensionDesiredState, setExtensionDesiredState] = useState<import('./services/agentApi').ExtensionDesiredState | null>(null);
   const [extensionDesiredError, setExtensionDesiredError] = useState<string | null>(null);
   const [extensionDesiredLoading, setExtensionDesiredLoading] = useState(false);
@@ -270,16 +297,61 @@ function AgentApp() {
   const [schedulePresetTarget, setSchedulePresetTarget] = useState('');
   // 跨页面打开 Workflow Run 时保留目标，避免只能回到列表里手动查找。
   const [workflowRunTarget, setWorkflowRunTarget] = useState('');
+  const [artifactTarget, setArtifactTarget] = useState<{ artifactId?: string; artifactSha256?: string }>({});
+  const [missionResultTarget, setMissionResultTarget] = useState<{ missionView?: 'collaboration' | 'delivery'; missionTaskId?: string; resultSha256?: string }>({});
+  const [resultsScope, setResultsScope] = useState({ runId: '', projectId: '' });
+  const resultsScopeKey = JSON.stringify(resultsScope);
+  const resultsContexts = useRef(new Map<string, ResultListContext>());
+  const saveResultsContext = useMemo(() => (context: ResultListContext) => { const contexts = resultsContexts.current; contexts.delete(resultsScopeKey); contexts.set(resultsScopeKey, context); if (contexts.size > 24) contexts.delete(contexts.keys().next().value!); }, [resultsScopeKey]);
+  const [workflowLibraryTarget, setWorkflowLibraryTarget] = useState('');
+  const [taskViewRequest, setTaskViewRequest] = useState<TaskViewRequest | undefined>();
+  const [taskActivityTarget, setTaskActivityTarget] = useState('');
+  const [taskActivitySource, setTaskActivitySource] = useState<'dashboard' | 'local' | undefined>();
+  const [navigationFrames, setNavigationFrames] = useState<NavigationFrame[]>([]);
+  const navigationHistory = useRef<NavigationFrame[]>([]);
+  const navigationFocus = useRef<(() => void) | null>(null);
+  const workflowLocation = useRef('');
+  const workflowViewContext = useRef<WorkflowViewContext | undefined>(undefined);
+  const [workflowReturnContext, setWorkflowReturnContext] = useState<WorkflowViewContext>();
+  const [workflowNavigationRevision, setWorkflowNavigationRevision] = useState(0);
+  const saveWorkflowContext = useRef((context: WorkflowViewContext) => { workflowViewContext.current = context; }).current;
+  const activityLocation = useRef<{ id: string; source?: 'dashboard' | 'local' }>({ id: '' });
+  const conversationLocation = useRef<NavigationTarget | null>(null);
+  const saveWorkflowLocation = useRef((id: string) => { workflowLocation.current = id; }).current;
+  const saveActivityLocation = useRef((id: string, source?: 'dashboard' | 'local') => { activityLocation.current = { id, source }; }).current;
+  const saveConversationLocation = useRef((target: NavigationTarget) => { conversationLocation.current = target; }).current;
+  const [workViewRequest, setWorkViewRequest] = useState<{ view: WorkViewRequest; revision: number }>();
+  const lastWorkPage = useRef<PageKey>(['work', 'builtin-ai', 'tasks', 'results', 'personal-chat'].includes(page) ? page : 'builtin-ai');
+  useEffect(() => { if (['work', 'builtin-ai', 'tasks', 'results', 'personal-chat'].includes(page)) lastWorkPage.current = page; }, [page]);
+  const consumeTaskViewRequest = useRef(() => setTaskViewRequest(undefined)).current;
   const missionCatalog = useMissionCatalog(!isSettingsWindow);
+  const dashboardHistory = useDashboardHistory(!isSettingsWindow && workbenchEnabled(), JSON.stringify([
+    status?.provider?.connection_id || workbenchConnections?.api_base || status?.dashboard_base || '',
+    status?.provider?.agent_id || status?.dashboard_agent_id || '', status?.provider?.user_id || '',
+  ]));
+  const workCatalog = useWorkCatalog(missionCatalog, !isSettingsWindow, dashboardHistory);
   const taskListContext = useRef<TaskListContext>(EMPTY_TASK_CONTEXT);
   const [returnToTasks, setReturnToTasks] = useState(false);
+  const [approvalHistoryOnly, setApprovalHistoryOnly] = useState(false);
+  const [returnToProjectActivity, setReturnToProjectActivity] = useState(false);
   const saveTaskListContext = useRef((context: TaskListContext) => { taskListContext.current = context; }).current;
-  const saveTaskMission = useRef((missionId: string) => { setMissionTarget(current => ({...current, missionId})); }).current;
+  const saveTaskMission = useRef((missionId: string) => { setMissionResultTarget({}); setMissionTarget(current => ({...current, missionId})); }).current;
+  const sourceBackLabel = navigationFrames.length ? `返回${navigationFrames[navigationFrames.length - 1].label}` : undefined;
+  const hasProjectReturn = navigationFrames.some(frame => frame.target.page === 'workspaces' && frame.label === '项目工作记录');
+  useEffect(() => {
+    const back = (event: KeyboardEvent) => {
+      if (event.defaultPrevented || event.isComposing || event.repeat || !event.altKey || event.ctrlKey || event.metaKey || event.key !== 'ArrowLeft' || !navigationHistory.current.length || [...document.querySelectorAll('[aria-modal="true"]')].some(element => element.getClientRects().length)) return;
+      event.preventDefault(); navigateBack();
+    };
+    window.addEventListener('keydown', back);
+    return () => window.removeEventListener('keydown', back);
+  }, [navigationFrames]);
   // Deep links carry a revision as well as an ID: reopening the same Mission after
   // returning to the list must still be observable by TaskCenterPage.
   const [missionTarget, setMissionTarget] = useState(() => ({ missionId: initialMissionOpen(), revision: 0 }));
   const [workflowLoading, setWorkflowLoading] = useState(true);
   const [workflowError, setWorkflowError] = useState('');
+  const resultCatalog = useResultCatalog({ enabled: !isSettingsWindow && (page === 'results' || searchOpen), workflows: workflowCenter, workflowError, workflowLoading, refreshWorkflows: () => refreshWorkflowCenter(false, true), missions: missionCatalog, registry: workCatalog.registry });
   // 工作流中心的瞬时读失败（启动瞬间控制面还没就绪、快照接口偶发超时）不该把整页刷成
   // 红色错误条：保留上一份快照静默降级，只在连续拿不到数据时才提示。
   const workflowCenterSnapshot = useRef<WorkflowCenterSnapshot | null>(null);
@@ -290,6 +362,8 @@ function AgentApp() {
   const [instructionPacks, setInstructionPacks] = useState<InstructionPackCatalogItem[]>([]);
   const [instructionPackError, setInstructionPackError] = useState<string | null>(null);
   const [experts, setExperts] = useState<ExpertSummary[]>([]);
+  const [expertsLoading, setExpertsLoading] = useState(true);
+  const [expertReadError, setExpertReadError] = useState('');
   const [expertCatalog, setExpertCatalog] = useState<ExpertCatalogItem[]>([]);
   const [activeExpert, setActiveExpert] = useState<{ expert_id: string; version: string } | null>(null);
   const [pluginDrafts, setPluginDrafts] = useState<AuthoringPluginDraft[]>([]);
@@ -379,6 +453,21 @@ function AgentApp() {
     refreshInFlight.current.set(key, current);
     return current;
   }
+
+  const catalogDashboardEnabled = dashboardEnabled();
+  const capabilityInputs = useMemo(() => ({
+    plugins: userInstalledPlugins(pluginRegistry?.items || [], extensionDesiredState, catalogDashboardEnabled),
+    skills: installedSkills(skillStatus, extensionDesiredState, organizationSkills, catalogDashboardEnabled),
+    workflows: workflowCenter, experts,
+    managed: catalogDashboardEnabled ? managedItems(extensionDesiredState, pluginRegistry, skillStatus) : [],
+    pluginFacts: pluginRegistry?.items || [], skillFacts: skillStatus?.items || [], mcp: mcp.servers, probes: mcp.probes,
+  }), [pluginRegistry, skillStatus, extensionDesiredState, organizationSkills, workflowCenter, experts, mcp.servers, mcp.probes, catalogDashboardEnabled]);
+  const capabilityCatalog = useCapabilityCatalog({ enabled: !isSettingsWindow && (page === 'installed' && !capabilityManagement || searchOpen), input: capabilityInputs,
+    ownerIssues: { plugin: pluginReadError, skill: skillError || '', workflow: workflowError, expert: expertReadError, mcp: mcp.error, unknown: extensionDesiredError || '' },
+    ownerLoading: Boolean(!pluginRegistry && !pluginReadError && pluginsLoading || !skillStatus && !skillError || !workflowCenter && workflowLoading || expertsLoading || mcp.loading),
+    refreshOwners: () => Promise.allSettled([refreshPluginRegistry(), refreshSkills(), refreshWorkflowCenter(false, true), refreshExperts(true), refreshExtensionDesiredState(), mcp.loadServers()]),
+  });
+  useEffect(() => { if (!isSettingsWindow && searchOpen && !skillStatus) void refreshSkills(); }, [searchOpen, isSettingsWindow]);
 
   async function refreshStatus() {
     return singleFlight('status', async () => {
@@ -600,9 +689,12 @@ function AgentApp() {
   }
   async function refreshApprovals() {
     return singleFlight('approvals', async () => {
-      const [pending, history] = await Promise.all([agentApi.approvals(), agentApi.approvalHistory()]);
-      setApprovals(pending);
-      setApprovalHistory(history);
+      const [pending, history] = await Promise.allSettled([agentApi.approvals(), agentApi.approvalHistory()]);
+      if (pending.status === 'fulfilled') { setApprovals(pending.value); setApprovalLoadError(''); }
+      else setApprovalLoadError('操作审批读取失败，保留上次事项。');
+      if (history.status === 'fulfilled') setApprovalHistory(history.value);
+      if (pending.status === 'rejected') throw pending.reason;
+      if (history.status === 'rejected') throw history.reason;
     });
   }
   async function refreshSettings() { setSettings(await agentApi.settings()); }
@@ -765,10 +857,15 @@ function AgentApp() {
 
   async function refreshExperts(force = false) {
     return singleFlight('experts', async () => {
+      setExpertsLoading(true);
+      try {
       const [items, active, catalog] = await Promise.all([agentApi.experts(), agentApi.activeExpert(), agentApi.expertCatalog().catch(() => [])]);
       setExperts(Array.isArray(items) ? items : []);
       setActiveExpert(active ? { expert_id: active.expert_id, version: active.version } : null);
       setExpertCatalog(Array.isArray(catalog) ? catalog : []);
+      setExpertReadError('');
+      } catch (error) { setExpertReadError('专家目录读取失败，保留上次记录。'); throw error; }
+      finally { setExpertsLoading(false); }
     }, { force });
   }
 
@@ -919,8 +1016,10 @@ function AgentApp() {
           withTimeout(agentApi.capabilities(), '本机能力清单'),
         ]);
         setPluginRegistry(registry);
+          setPluginReadError('');
         setCapabilities(Array.isArray(capabilityItems) ? capabilityItems : []);
       } catch (error) {
+          setPluginReadError('插件目录读取失败，保留上次记录。');
         console.error('Plugin registry refresh unavailable', error);
       }
     });
@@ -1227,14 +1326,24 @@ function AgentApp() {
   }, [isSettingsWindow]);
 
   useEffect(() => {
+    if (isSettingsWindow) return;
+    let remove: (() => void) | undefined;
+    void listen<unknown>(PERSONAL_CHAT_OPEN_EVENT, event => {
+      const target = personalChatTarget(event.payload);
+      if (target) openPersonalChat.current(target);
+    }).then(unlisten => { remove = unlisten; }).catch(error => console.error('微信工作导航监听失败', error));
+    return () => remove?.();
+  }, [isSettingsWindow]);
+
+  useEffect(() => {
     if (!isSettingsWindow) return;
     let unlisten: (() => void) | undefined;
-    void listen<{ panel?: string; section?: string; tab?: string; aiTab?: string }>('himind:settings-navigate', event => {
-      const aiTab = event.payload.aiTab;
-      const route = settingsRoute(event.payload);
+    void listen<{ panel?: string; section?: string; tab?: string; aiTab?: string; field?: string }>('himind:settings-navigate', event => {
+      const route = settingsWindowTarget(event.payload);
       setSettingsSection(route.section);
       setSettingsTab(route.tab);
-      if (aiTab === 'mcp' || aiTab === 'services' || aiTab === 'gateway' || aiTab === 'routes' || aiTab === 'acp') setAiConnectionsTab(aiTab);
+      setAiConnectionsTab(route.aiTab);
+      setSettingsFieldRequest(previous => route.field ? { id: route.field, revision: (previous?.revision || 0) + 1 } : undefined);
       setPage(route.panel);
     }).then(remove => { unlisten = remove; }).catch(error => console.error('设置窗口导航监听失败', error));
     return () => unlisten?.();
@@ -1329,6 +1438,24 @@ function AgentApp() {
     operation.catch(console.error);
   }, [page]);
 
+  const runtimeStatusVisible = page === 'settings' && settingsSection === 'diagnostics' && settingsTab === 'status';
+  function loadRuntimeStatus(forceUsage = false) {
+    return [
+      refreshStatus(), refreshApprovals(), refreshDashboardIdentity(), refreshMcpTargets(),
+      refreshRemoteExecutionSettings(), refreshProjectionSyncStatus(),
+      refreshLocalUsage({ force: forceUsage }), refreshInferenceGateway(),
+    ];
+  }
+  useEffect(() => {
+    if (!runtimeStatusVisible) return;
+    const refresh = () => void Promise.allSettled(loadRuntimeStatus());
+    refresh();
+    const timer = window.setInterval(() => {
+      if (document.visibilityState !== 'hidden') refresh();
+    }, 10000);
+    return () => window.clearInterval(timer);
+  }, [runtimeStatusVisible]);
+
   // 各页面都不再挂手动刷新按钮，统一留一个逃生口：F5 / Ctrl+R 强制刷新当前页数据。
   // 设置窗口里的连接状态同样会随外部工具变化，所以这个逃生口也覆盖设置窗口。
   useEffect(() => {
@@ -1342,11 +1469,12 @@ function AgentApp() {
         : [refreshStatus(), refreshApprovals(), refreshWorkflowCenter(), refreshProjectionSyncStatus()];
       // 设置窗口里 F5 只刷当前这一块：运行日志页签和主窗口用的是同一份数据。
       if (page === 'settings' && settingsTab === 'logs') tasks.push(refreshLogs());
+      if (runtimeStatusVisible) tasks.push(...loadRuntimeStatus(true));
       if (page === 'dashboard' || page === 'ai') tasks.push(refreshDashboardIdentity(), refreshMcpTargets(), refreshRemoteExecutionSettings());
       if (page === 'dashboard') tasks.push(refreshLocalUsage({ force: true }));
       if (page === 'ai') tasks.push(refreshAIServices(), refreshGatewayProfiles(), refreshAIServiceTemplates(), refreshAcpRuntimeProfiles());
       if (page === 'ai') tasks.push(refreshInferenceGateway());
-      if (page === 'installed') tasks.push(refreshPlugins(), refreshSkills(), refreshExtensionDesiredState());
+      if (page === 'installed' || searchOpen) tasks.push(capabilityCatalog.refresh());
       if (page === 'extensions') tasks.push(refreshExtensionSurfaces(), refreshExtensionDesiredState());
       if (page === 'development') tasks.push(refreshDevelopment());
       if (page === 'settings') tasks.push(refreshWorkbenchConnections(), refreshSettingsPageData());
@@ -1357,7 +1485,7 @@ function AgentApp() {
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [page, isSettingsWindow, settingsTab]);
+  }, [page, isSettingsWindow, settingsTab, runtimeStatusVisible, searchOpen]);
 
   useEffect(() => {
     if (isSettingsWindow) return;
@@ -1513,8 +1641,8 @@ function AgentApp() {
    * 设置窗口只有一个入口：面板 + 条目 + 页签。panel='ai' 时 section/tab 传空，
    * 让「AI 连接」自己决定落到哪个页签。
    */
-  function openSettingsWindow(panel: SettingsWindowPanel = 'settings', section?: SettingsSection, tab?: SettingsTab, aiTab?: AiConnectionsTab) {
-    void run(() => agentApi.openSettingsWindow(panel, section, tab, aiTab), undefined, '打开设置窗口失败');
+  function openSettingsWindow(panel: SettingsWindowPanel = 'settings', section?: SettingsSection, tab?: SettingsTab, aiTab?: AiConnectionsTab, field?: string) {
+    void run(() => agentApi.openSettingsWindow(panel, section, tab, aiTab, field), undefined, '打开设置窗口失败');
   }
 
   /// 运行日志藏在「数据与诊断」的页签里，导出入口跟着它走，行为与原来的日志页一致。
@@ -1785,6 +1913,7 @@ function AgentApp() {
           plugin_id: plugin.id,
           plugin_name: plugin.name?.trim() || plugin.id,
           view_id: view.id,
+          presentation: view.presentation,
           title,
           short_title: shortTitle,
           icon: view.icon?.trim() || 'app-window',
@@ -2104,24 +2233,29 @@ function AgentApp() {
   // positions are restored per session when returning from another page.
   const builtinAiContent = <BuiltinAiPage
       active={page === 'builtin-ai'}
+      conversationStates={workCatalog.conversationStates}
       workspaceTarget={builtinAiWorkspaceRequest.target}
       workspaceRequestRevision={builtinAiWorkspaceRequest.revision}
+      newConversationRequest={builtinAiWorkspaceRequest.newDraft ? builtinAiWorkspaceRequest.revision : 0}
+      onLocationChange={saveConversationLocation}
       onOpenWorkflowRun={runId => navigate({ page: 'workflows', runId })}
-      onManageProject={id => { setWorkspaceProjectId(id); navigate('workspaces'); }}
-      onProjectChange={setWorkspaceProjectId}
+      onManageProject={id => navigate({ page: 'workspaces', projectId: id })}
+      onBackToProjectActivity={hasProjectReturn ? navigateBackToProject : returnToProjectActivity ? () => { setReturnToProjectActivity(false); navigate('workspaces'); } : undefined}
     />;
 
   const workflowUserTodos = (workflowCenter?.runs || []).filter(workflowNeedsUser);
   const missionTodos = missionCatalog.missions.flatMap(mission => { const todo = missionTodo(mission, missionCatalog.activities); return todo ? [todo] : []; });
-  const workflowApprovalCount = workflowUserTodos.length + missionTodos.length;
+  const actionCatalog = buildActionCatalog({ approvals, workflowRuns: workflowUserTodos, missionTodos,
+    conversationActions: workCatalog.conversationActions,
+    issues: [approvalLoadError, missionCatalog.error, missionCatalog.activityError || '', workflowError, workCatalog.conversationActionsIssue], partial: !workCatalog.conversationActionsComplete || missionCatalog.loading || missionCatalog.missions.length >= 500 || !workflowCenter });
+  const workflowApprovalCount = actionCatalog.total - actionCatalog.approvals.length;
   const workflowStatus = workflowActivity(workflowCenter?.runs || []);
-  const activeRunCount = workflowStatus.runningCount;
-  const activeRunSummary: ActiveRunSummary | null = workflowStatus.summary;
+  const activeRunCount = workCatalog.items.filter(item => item.lifecycle === 'running').length;
+  const activeRunSummary: ActiveRunSummary | null = workflowStatus.summary ? { ...workflowStatus.summary, count: activeRunCount || workflowStatus.summary.count } : null;
 
   /// 「我的能力」的类型页签：切换时记住选择，跨页跳转（市场"管理"、快捷工具"更多"）也落到指定页签。
-  function openInstalled(kind?: InstalledKind) {
-    if (kind) setInstalledKind(kind);
-    setPage('installed');
+  function openInstalled(kind?: InstalledKind, id = '') {
+    navigate({ page: 'installed', kind: kind || installedKind, assetId: id, navigation: 'push' });
   }
   useEffect(() => {
     if (page !== 'installed') return;
@@ -2134,18 +2268,95 @@ function AgentApp() {
     setPage('extensions');
   }
 
-  function navigate(target: NavigationTarget) {
-    const nextPage = typeof target === 'string' ? target : target.page;
+  function captureNavigationFrame(): NavigationFrame {
+    let target: NavigationTarget = { page };
+    if (page === 'tasks') target = missionTarget.missionId ? { page, missionId: missionTarget.missionId, ...missionResultTarget } : { page, activityId: activityLocation.current.id || undefined, activitySource: activityLocation.current.source };
+    else if (page === 'results') target = { page, runId: resultsScope.runId || undefined, projectId: resultsScope.projectId || undefined };
+    else if (page === 'personal-chat') target = { page, personalChat: personalChatLocation.current };
+    else if (page === 'workspaces') target = { page, projectId: workspaceProjectId || undefined };
+    else if (page === 'workflows') {
+      const context = workflowViewContext.current ? captureWorkflowViewContext(workflowViewContext.current) : undefined;
+      workflowViewContext.current = context;
+      target = context ? { page, runId: context.view === 'runs' ? context.runId || undefined : undefined, workflowId: context.view === 'library' ? context.workflowId || undefined : undefined, workflowContext: context } : { page, runId: workflowLocation.current || workflowRunTarget || undefined, workflowId: workflowLibraryTarget || undefined };
+      if (typeof target !== 'string' && target.runId === workflowRunTarget) target = { ...target, ...artifactTarget };
+    }
+    else if (page === 'installed') target = capabilityManagement ? { page, kind: installedKind, assetId: installedTargetId || undefined, assetVersion: installedTargetVersion || undefined, assetSource: installedTargetSource || undefined, capabilityView: 'manage' } : { page, capabilityView: 'catalog' };
+    else if (page === 'approvals') target = { page, approvalHistory: approvalHistoryOnly };
+    else if (page === 'builtin-ai') {
+      const requested = builtinAiWorkspaceRequest.target;
+      target = conversationLocation.current || (requested?.kind === 'project' ? { page, sessionId: requested.sessionId, projectId: requested.projectId, projectName: requested.name, workspace: requested.path } : { page });
+    }
+    const location = navigationLocation(target);
+    const label = page === 'workspaces' ? '项目' : page === 'workflows' && location.runId ? '运行记录' : page === 'tasks' ? location.missionId ? '协作任务' : '任务列表' : pageLabel(page);
+    const active = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    const row = active?.closest<HTMLElement>('[data-work-id],[data-task-id]');
+    const workId = row?.dataset.workId || (page === 'workspaces' && active?.closest('.project-overview') ? projectActivityContexts.current.get(workspaceProjectId)?.selected : undefined);
+    const taskId = row?.dataset.taskId;
+    const buttons = row?.querySelectorAll('button');
+    const buttonIndex = buttons && active ? Math.max(0, [...buttons].indexOf(active as HTMLButtonElement)) : 0;
+    return { target: location, label, ...((workId || taskId) ? { focus: { workId, taskId, buttonIndex } } : {}) };
+  }
+  function setNavigationHistory(frames: NavigationFrame[]) { navigationHistory.current = frames; setNavigationFrames(frames); }
+  function navigateBack() {
+    const previous = popNavigation(navigationHistory.current);
+    if (!previous.frame) return;
+    setNavigationHistory(previous.stack); navigate(previous.frame.target, 'replace');
+    navigationFocus.current = restoreNavigationFocus(previous.frame);
+  }
+  function navigateBackToProject() {
+    const previous = returnToNavigation(navigationHistory.current, 'workspaces', frame => frame.label === '项目工作记录');
+    if (!previous.frame) return;
+    setNavigationHistory(previous.stack); navigate(previous.frame.target, 'replace');
+    navigationFocus.current = restoreNavigationFocus(previous.frame);
+  }
+  function navigate(target: NavigationTarget, historyMode?: NavigationMode, sourceLabel?: string) {
+    navigationFocus.current?.(); navigationFocus.current = null;
+    const source = captureNavigationFrame();
+    if (sourceLabel) source.label = sourceLabel;
+    const resumingWork = target === 'work';
+    const nextPage = resumingWork ? lastWorkPage.current : typeof target === 'string' ? target : target.page;
+    if (nextPage === 'personal-chat' && !resumingWork) {
+      const selected = personalChatTarget(typeof target === 'string' ? {} : target.personalChat || {});
+      if (!selected) { notify('error', '微信会话定位参数无效'); return; }
+      setPersonalChatRequest(current => ({ target: selected, revision: current.revision + 1 }));
+    }
+    if (nextPage === 'work' && typeof target !== 'string' && target.workView) setWorkViewRequest(current => ({ view: target.workView!, revision: (current?.revision || 0) + 1 }));
     setReturnToTasks(false);
+    setReturnToProjectActivity(false);
+    setApprovalHistoryOnly(nextPage === 'approvals' && typeof target !== 'string' && target.approvalHistory === true);
+    if (nextPage === 'tasks' && !resumingWork) {
+      setMissionResultTarget(typeof target === 'string' ? {} : { missionView: target.missionView, missionTaskId: target.missionTaskId, resultSha256: target.resultSha256 });
+      setTaskViewRequest(typeof target === 'string' ? undefined : target.taskView);
+      setTaskActivityTarget(typeof target === 'string' ? '' : target.activityId || '');
+      setTaskActivitySource(typeof target === 'string' ? undefined : target.activitySource);
+      activityLocation.current = { id: typeof target === 'string' ? '' : target.activityId || '', source: typeof target === 'string' ? undefined : target.activitySource };
+    }
     const missionId = typeof target !== 'string' ? missionIdFromBootstrap({ mission_id: target.missionId }) : '';
     if (missionId) {
       setMissionTarget(current => ({ missionId, revision: current.revision + 1 }));
-    } else if (nextPage === 'tasks') {
+    } else if (nextPage === 'tasks' && !resumingWork) {
       // A normal Tasks navigation means the list, not the Mission last opened
       // through a deep link.
       setMissionTarget(current => ({ missionId: '', revision: current.revision + 1 }));
     }
-    if (typeof target !== 'string' && target.kind) setInstalledKind(target.kind);
+    if (nextPage === 'installed') {
+      setCapabilityManagement(typeof target !== 'string' && (target.capabilityView === 'manage' || Boolean(target.kind || target.assetId)));
+      setInstalledTargetId(typeof target === 'string' ? '' : target.assetId || '');
+      setInstalledTargetVersion(typeof target === 'string' ? '' : target.assetVersion || '');
+      setInstalledTargetSource(typeof target === 'string' ? '' : target.assetSource || '');
+      if (typeof target !== 'string' && target.kind) setInstalledKind(target.kind);
+    }
+    if (nextPage === 'builtin-ai' && typeof target !== 'string') {
+      if (target.sessionId) setBuiltinAiWorkspaceRequest(current => ({ revision: current.revision + 1, target: {
+        kind: 'project', projectId: target.projectId || '', name: target.projectName || '个人工作', path: target.workspace || '', sessionId: target.sessionId, action: target.conversationAction,
+      } }));
+      else if (target.newConversation) {
+        setBuiltinAiWorkspaceRequest(current => ({ revision: current.revision + 1, newDraft: true,
+          target: target.projectId !== undefined || target.workspace !== undefined ? { kind: 'project', projectId: target.projectId || '', name: target.projectName || '个人工作', path: target.workspace || '' } : current.target?.kind === 'project' ? { ...current.target, sessionId: undefined, action: undefined } : current.target }));
+      }
+      else if (target.projectId !== undefined || target.workspace !== undefined) setBuiltinAiWorkspaceRequest(current => ({ revision: current.revision + 1, target: { kind: 'project', projectId: target.projectId || '', name: target.projectName || '个人工作', path: target.workspace || '' } }));
+      conversationLocation.current = navigationLocation(target);
+    }
     if (nextPage === 'help') setHelpSource(typeof target === 'string' ? '' : target.helpSource || '');
     if (!isSettingsWindow && nextPage === 'ai') {
       setAiConnectionsTab('mcp');
@@ -2165,20 +2376,24 @@ function AgentApp() {
     if (nextPage === 'ai') setAiConnectionsTab('mcp');
     if (nextPage === 'settings') { setSettingsSection('general'); setSettingsTab(null); }
     if (nextPage === 'logs') { setSettingsSection('diagnostics'); setSettingsTab('logs'); }
-    if (typeof target !== 'string' && target.runId) setWorkflowRunTarget(target.runId);
-    else if (nextPage === 'workflows') setWorkflowRunTarget('');
-    if (typeof target !== 'string' && target.workflowId) setSchedulePresetTarget(target.workflowId);
-    else if (nextPage !== 'schedules') setSchedulePresetTarget('');
+    setNavigationHistory(advanceNavigation(navigationHistory.current, source, { ...navigationLocation(target), page: nextPage }, historyMode || navigationMode(target)));
+    if (nextPage === 'workspaces' && typeof target !== 'string' && target.projectId) setWorkspaceProjectId(target.projectId);
+    if (nextPage === 'workflows') {
+      setArtifactTarget(typeof target === 'string' ? {} : { artifactId: target.artifactId, artifactSha256: target.artifactSha256 });
+      const context = typeof target !== 'string' && target.workflowContext ? target.workflowContext : typeof target === 'string' || !target.runId && !target.workflowId ? workflowViewContext.current : undefined;
+      setWorkflowReturnContext(context); workflowViewContext.current = context;
+      setWorkflowNavigationRevision(current => current + 1);
+      workflowLocation.current = typeof target === 'string' ? '' : target.runId || '';
+    }
+    if (nextPage === 'workflows') setWorkflowRunTarget(typeof target === 'string' ? '' : target.runId || '');
+    if (nextPage === 'results' && !resumingWork) setResultsScope({ runId: typeof target === 'string' ? '' : target.runId || '', projectId: typeof target === 'string' ? '' : target.projectId || '' });
+    const workflowId = typeof target === 'string' ? '' : target.workflowId || '';
+    setWorkflowLibraryTarget(nextPage === 'workflows' ? workflowId : '');
+    if (nextPage === 'schedules') setSchedulePresetTarget(workflowId);
     setPage(nextPage);
   }
-  const content = (() => {
-    if (page === 'builtin-ai') return null;
-    if (page === 'help') return <HelpCenterPage source={helpSource} onClearSource={() => setHelpSource('')}
-      onOpenConversation={(projectId, name, path) => {
-        setBuiltinAiWorkspaceRequest(current => ({ target: { kind: 'project', projectId, name, path }, revision: current.revision + 1 }));
-        setPage('builtin-ai');
-      }} />;
-    if (page === 'dashboard') return <DashboardPage
+  openPersonalChat.current = target => navigate({ page: 'personal-chat', personalChat: target, navigation: 'push' });
+  const renderRuntimeStatus = (embedded = false) => <DashboardPage embedded={embedded}
       status={status}
       projectionSyncStatus={projectionSyncStatus}
       approvals={approvals}
@@ -2212,11 +2427,20 @@ function AgentApp() {
       onDownloadUpdate={() => runUpdateOperation(agentApi.downloadUpdate, result => `v${result.available_version} 更新已下载`)}
       onInstallUpdate={() => runUpdateOperation(agentApi.installUpdate)}
     />;
+  const content = (() => {
+    if (page === 'builtin-ai' || page === 'work') return null;
+    if (page === 'help') return <HelpCenterPage source={helpSource} onClearSource={() => setHelpSource('')}
+      onOpenConversation={(projectId, name, path) => {
+        setBuiltinAiWorkspaceRequest(current => ({ target: { kind: 'project', projectId, name, path }, revision: current.revision + 1 }));
+        setPage('builtin-ai');
+      }} />;
+    if (page === 'dashboard') return renderRuntimeStatus();
     // 分发模型服务只写这些 AI 工具自身的服务配置，不动 HiMind 的 MCP 注册，
     // 所以分发/取消分发后只回读模型服务列表：少跑一趟要 1s 的 MCP 目标探测，
     // 按钮不必为此多转一圈。
     if (page === 'ai') return <AiConnectionsPage
       initialTab={aiConnectionsTab}
+      onTabChange={setAiConnectionsTab}
       identity={dashboardIdentity}
       dashboardEnabled={dashboardEnabled()}
       testResult={mcpTestResult}
@@ -2232,7 +2456,13 @@ function AgentApp() {
       onStopGateway={() => void stopGatewayAndUnbind()}
       onSetGatewayPort={setGatewayPort}
       acpProfiles={acpRuntimeProfiles}
-      onOpenAccount={() => setPage('dashboard')}
+      onOpenAccount={() => {
+        if (isSettingsWindow) {
+          setSettingsSection('accounts');
+          setSettingsTab(null);
+          setPage('settings');
+        } else openSettingsWindow('settings', 'accounts');
+      }}
       targets={mcpTargets}
       onRefresh={() => run(async () => { await Promise.all([refreshDashboardIdentity(), refreshMcpTargets(), refreshAIServices(), refreshGatewayProfiles(), refreshAIServiceTemplates(), refreshAcpRuntimeProfiles()]); })}
       onApplyTarget={applyMcpTarget}
@@ -2320,30 +2550,49 @@ function AgentApp() {
     />;
     if (page === 'inbox') return <InboxPage
       approvals={approvals}
+      catalog={actionCatalog}
+      onOpenConversation={navigate}
       workflowRuns={workflowUserTodos}
       missionTodos={missionTodos}
       missionError={missionCatalog.error}
       onOpenMission={(missionId) => navigate({page:'tasks', missionId})}
-      onRefresh={() => { void run(async () => { await Promise.all([refreshApprovals(), refreshWorkflowCenter(), missionCatalog.refresh()]); }); }}
+      onRefresh={() => { void run(async () => { await Promise.all([refreshApprovals(), refreshWorkflowCenter(), workCatalog.refresh()]); }); }}
       onRespond={(id, approved) => run(async () => { await agentApi.respondApproval(id, approved); await Promise.all([refreshApprovals(), refreshWorkflowCenter(false, true), refreshStatus()]); }, undefined, '审批处理失败')}
       onOpenWorkflowRun={(runId) => navigate({ page: 'workflows', runId })}
-      onOpenApprovalHistory={() => navigate('approvals')}
+      onOpenApprovalHistory={() => navigate({ page: 'approvals', approvalHistory: true })}
     />;
-    if (page === 'approvals') return <ApprovalsPage independentMode={!dashboardEnabled()} approvals={approvals} history={approvalHistory} onRefresh={() => run(refreshApprovals)} onRespond={(id, approved) => run(async () => { await agentApi.respondApproval(id, approved); await refreshApprovals(); await refreshStatus(); }, undefined, '审批处理失败')} onOpenSettings={() => openSettingsWindow('settings', 'approval')} />;
+    if (page === 'approvals') return <ApprovalsPage key={String(approvalHistoryOnly)} independentMode={!dashboardEnabled()} approvals={approvals} history={approvalHistory} onRefresh={() => run(refreshApprovals)} onRespond={(id, approved) => run(async () => { await agentApi.respondApproval(id, approved); await refreshApprovals(); await refreshStatus(); }, undefined, '审批处理失败')} onOpenSettings={() => openSettingsWindow('settings', 'approval')} onBackToInbox={approvalHistoryOnly ? () => navigate('inbox') : undefined} />;
+    if (page === 'results') return <ResultsPage key={resultsScopeKey} catalog={resultCatalog} {...resultsScope} initialContext={resultsContexts.current.get(resultsScopeKey)} onContextChange={saveResultsContext} onNavigate={navigate} />;
     if (page === 'tasks') return <TaskCenterPage
       dashboardEnabled={dashboardEnabled()}
       currentTask={status?.current_task || null}
       initialMissionId={missionTarget.missionId}
+      missionResultTarget={missionResultTarget}
+      initialActivityId={taskActivityTarget}
+      initialActivitySource={taskActivitySource}
+      onActivitySelectionChange={saveActivityLocation}
+      onBackToSource={navigationFrames.length ? navigateBack : undefined}
+      sourceBackLabel={sourceBackLabel}
+      dashboardHistory={dashboardHistory}
       missionNavigationRevision={missionTarget.revision}
+      requestedView={taskViewRequest}
+      onViewRequestConsumed={consumeTaskViewRequest}
+      onReturnToProjectActivity={returnToProjectActivity ? () => { setReturnToProjectActivity(false); navigate('workspaces'); } : undefined}
       missionCatalog={missionCatalog}
       initialContext={taskListContext.current}
       onContextChange={saveTaskListContext}
       onMissionSelectionChange={saveTaskMission}
-      onOpenWorkflowLibrary={() => { setReturnToTasks(true); setWorkflowRunTarget(''); setPage('workflows'); }}
+      onOpenRuntimeStatus={() => openSettingsWindow('settings', 'diagnostics', 'status')}
+      onOpenWorkflowLibrary={() => navigate({ page: 'workflows', navigation: 'push', workflowContext: workflowLibraryContext() })}
       onLoadTaskHistory={agentApi.taskHistory}
       onLoadLocalActivity={agentApi.localActivity}
       onOpenDashboard={() => run(agentApi.openDashboard)}
-      onOpenWorkflowRun={(runId) => { setReturnToTasks(true); setWorkflowRunTarget(runId); setPage('workflows'); }}
+      onOpenWorkflowRun={(runId) => {
+        const returnToProject = returnToProjectActivity;
+        navigate({ page: 'workflows', runId });
+        if (returnToProject) setReturnToProjectActivity(true);
+        else setReturnToTasks(true);
+      }}
       onCancelRun={cancelWorkflowRun}
       onApproveRun={approveWorkflowRun}
       onRejectRun={rejectWorkflowRun}
@@ -2402,7 +2651,7 @@ function AgentApp() {
       onMcpRequestHandled={() => setOpenMcpRequest(0)}
       onManageMcp={() => openInstalled('mcp')}
       onInstallUnit={installExtensionUnit}
-      onOpenKind={(kind) => openInstalled(kind === 'plugin' ? 'plugin' : kind === 'skill' ? 'skill' : kind === 'expert' ? 'expert' : 'workflow')}
+      onOpenKind={(kind, id) => openInstalled(kind === 'plugin' ? 'plugin' : kind === 'skill' ? 'skill' : kind === 'expert' ? 'expert' : 'workflow', id)}
       onPlanPlugin={agentApi.planPluginInstall}
       onInstallPlugin={async (pluginId, version, source, artifactId, sha256) => { try { await agentApi.installPlugin(pluginId, version, source, artifactId, sha256); await refreshExtensionSurfaces(); notify('success', `已安装插件${version ? ` v${version}` : ''}`); } catch (error) { notify('error', formatError(error, '安装插件失败')); } }}
       onPlanSkill={agentApi.planOrganizationSkillInstall}
@@ -2427,9 +2676,23 @@ function AgentApp() {
       snapshot={workflowCenter}
       runtimeProfiles={acpRuntimeProfiles?.profiles ?? []}
       mode="runs"
-      onOpenCapabilities={() => openInstalled('workflow')}
+      onManageInstallation={(workflowId) => openInstalled('workflow', workflowId)}
       initialRunId={workflowRunTarget}
-      onBackToTasks={returnToTasks ? () => { setReturnToTasks(false); setPage('tasks'); } : undefined}
+      initialArtifactId={artifactTarget.artifactId}
+      initialArtifactSha256={artifactTarget.artifactSha256}
+      onOpenResults={runId => navigate({ page: 'results', runId })}
+      onRunSelectionChange={saveWorkflowLocation}
+      initialContext={workflowReturnContext}
+      contextRevision={workflowNavigationRevision}
+      onContextChange={saveWorkflowContext}
+      initialWorkflowId={workflowLibraryTarget}
+      onBackToTasks={navigationFrames.length ? navigateBack : returnToTasks
+        ? () => { setReturnToTasks(false); setPage('tasks'); }
+        : returnToProjectActivity
+          ? () => { setReturnToProjectActivity(false); navigate('workspaces'); }
+          : undefined}
+      backLabel={sourceBackLabel || (returnToProjectActivity ? '返回项目工作记录' : undefined)}
+      onReturnToProject={hasProjectReturn && navigationFrames[navigationFrames.length - 1]?.target.page !== 'workspaces' ? navigateBackToProject : undefined}
       loading={workflowLoading}
       error={workflowError}
       onRefresh={() => { void refreshWorkflowCenter(); }}
@@ -2469,6 +2732,8 @@ function AgentApp() {
       onLoadMissionHistory={agentApi.missionScheduleHistory}
       onTriggerMission={agentApi.triggerMissionSchedule}
       onOpenMission={(missionId) => navigate({ page: 'tasks', missionId })}
+      onOpenWorkflow={workflowId => navigate({ page: 'workflows', workflowId })}
+      onOpenWorkflowRun={runId => navigate({ page: 'workflows', runId })}
       onOpenWorkspaces={() => navigate({ page: 'workspaces' })}
       onOpenApprovals={() => navigate('approvals')}
       // 计划页要拿到保存后的句柄（名称留空时后端按目标生成），并且要能就地显示失败原因，
@@ -2500,8 +2765,7 @@ function AgentApp() {
         const preflight = await agentApi.preflightWorkflowRun(targetId, input);
         if (!preflight.ready) throw new Error(preflight.blockers[0] || '启动前检查未通过');
         const started = await startWorkflowRun(targetId, input);
-        setWorkflowRunTarget(started.run_id);
-        setPage('workflows');
+        navigate({ page: 'workflows', runId: started.run_id });
       }}
       onRunSkill={(skillId, input) => run(async () => { await agentApi.runSkill(skillId, input); }, '技能已开始运行', '运行技能失败')}
       onLoadWorkflowPresets={(workflowId) => agentApi.workflowPresets(workflowId)}
@@ -2514,22 +2778,34 @@ function AgentApp() {
     />;
     // 「我的能力」：自己装的 + 组织配发的。类型是页内页签，页面标题归容器，
     // 所以三个类型视图都按"只出内容与动作区"的方式嵌进来。
-    if (page === 'workspaces') return <WorkspaceRegistryPage initialProjectId={workspaceProjectId} onProjectChange={setWorkspaceProjectId} onOpenConversation={(project, path) => {
-      setWorkspaceProjectId(project.id);
-      setBuiltinAiWorkspaceRequest(current => ({ target: { kind: 'project', projectId: project.id, name: project.name, path: path || '' }, revision: current.revision + 1 }));
-      setPage('builtin-ai');
+    if (page === 'workspaces') return <WorkspaceRegistryPage initialProjectId={workspaceProjectId} onProjectChange={setWorkspaceProjectId} activityContexts={projectActivityContexts.current}
+      missions={missionCatalog.missions} activities={missionCatalog.activities} conversationStates={workCatalog.conversationStates} catalogLoading={missionCatalog.loading} catalogIssue={[missionCatalog.error, missionCatalog.activityError].filter(Boolean).join('；')} workflowCenter={workflowCenter}
+      onOpenWork={target => navigate(target, undefined, '项目工作记录')}
+      onOpenMission={missionId => { navigate({ page: 'tasks', missionId }); setReturnToProjectActivity(true); }}
+      onOpenWorkflowRun={runId => { navigate({ page: 'workflows', runId }); setReturnToProjectActivity(true); }}
+      onOpenActivityConversation={(projectId, sessionId, name, path) => {
+        navigate({ page: 'builtin-ai', projectId, sessionId, projectName: name, workspace: path }, undefined, '项目工作记录');
+      }}
+      onOpenConversation={(project, path, sessionId) => {
+      navigate({ page: 'builtin-ai', projectId: project.id, projectName: project.name, workspace: path || '', sessionId });
     }} />;
+    if (page === 'installed' && !capabilityManagement) return <CapabilityLibraryPage catalog={capabilityCatalog} initialContext={capabilityListContext.current} onContextChange={saveCapabilityListContext} onNavigate={navigate} onManageKind={kind => navigate({ page: 'installed', kind, capabilityView: 'manage', navigation: 'push' })} />;
     if (page === 'installed') return <InstalledPage
+      key={installedTargetId}
+      targetId={installedTargetId}
+        targetVersion={installedTargetVersion}
+        targetSource={installedTargetSource}
+        onBackToLibrary={() => { if (navigationFrames[navigationFrames.length - 1]?.target.page === 'installed' && !navigationFrames[navigationFrames.length - 1]?.target.kind) navigateBack(); else navigate({ page: 'installed', capabilityView: 'catalog', navigation: 'replace' }); }}
       kind={installedKind}
       dashboardEnabled={dashboardEnabled()}
-      onSelectKind={setInstalledKind}
+        onSelectKind={kind => { setInstalledKind(kind); setInstalledTargetVersion(''); setInstalledTargetSource(''); }}
       counts={{
-        asset_pack: assetPackCount,
+          asset_pack: capabilityCatalog.assetCount ?? assetPackCount,
         plugin: userInstalledPlugins(pluginRegistry?.items || [], extensionDesiredState, dashboardEnabled()).length,
         skill: installedSkills(skillStatus, extensionDesiredState, organizationSkills, dashboardEnabled()).length,
         workflow: (workflowCenter?.workflows || []).length,
         expert: experts.length,
-        instruction: instructionDrafts.length,
+          instruction: capabilityCatalog.ruleCount ?? instructionDrafts.length,
         mcp: mcp.servers.length,
         policy: managedItems(extensionDesiredState, pluginRegistry, skillStatus).length,
       }}
@@ -2674,7 +2950,8 @@ function AgentApp() {
         snapshot={workflowCenter}
         runtimeProfiles={acpRuntimeProfiles?.profiles ?? []}
         mode="library"
-        onOpenRun={(runId) => { setWorkflowRunTarget(runId); setPage('workflows'); }}
+        initialWorkflowId={installedTargetId}
+        onOpenAutomation={workflowId => navigate({ page: 'workflows', workflowId })}
         loading={workflowLoading}
         error={workflowError}
         onRefresh={() => { void refreshWorkflowCenter(); }}
@@ -2850,10 +3127,11 @@ function AgentApp() {
     if (page === 'settings' && (!settings || !remoteExecutionSettings || !loginState)) {
       return <SettingsLoadState loading={settingsLoading} error={settingsLoadError} onRetry={refreshSettingsPageData} />;
     }
-      if (page === 'settings') return <SettingsPage section={settingsSection} tab={settingsTab} extensionAutoInstall={developmentAutoInstall} onToggleExtensionAutoInstall={async (next: boolean) => { await agentApi.setExtensionDevSettings(next); setDevelopmentAutoInstall(next); }} onTabChange={setSettingsTab} logs={logs} onExportDiagnostics={exportDiagnostics} identity={dashboardIdentity} onRevokeAuthorization={revokeDashboardAuthorization} workbenchConnections={workbenchConnections} workbenchConnectionsError={workbenchConnectionsError} workbenchBusyId={workbenchBusyId} workbenchAuthorization={dashboardAuthorization} onRefreshWorkbenchConnections={refreshWorkbenchConnections} onAddWorkbenchConnection={addWorkbenchConnection} onRenameWorkbenchConnection={renameWorkbenchConnection} onRemoveWorkbenchConnection={removeWorkbenchConnection} onSwitchWorkbenchConnection={switchWorkbenchConnection} onEnrollWorkbenchConnection={enrollWorkbenchConnection} onProbeWorkbenchConnection={probeWorkbenchConnection} onAuthorizeWorkbenchConnection={authorizeWorkbenchConnection} onOpenAiServices={() => { setPage('ai'); setAiConnectionsTab('services'); setSettingsSection('services'); setSettingsTab(null); }} independentMode={!dashboardEnabled()} settings={settings} remoteExecutionSettings={remoteExecutionSettings} remoteClients={remoteClients} loginState={loginState} loginModalOpen={loginModalOpen} loginUsername={loginUsername} loginPassword={loginPassword} onOpenLoginModal={openLoginModal} onCloseLoginModal={() => setLoginModalOpen(false)} onUsernameChange={setLoginUsername} onPasswordChange={setLoginPassword} onSaveLogin={() => run(async () => { await agentApi.saveLogin(loginUsername, loginPassword); setLoginPassword(''); setLoginModalOpen(false); await refreshStatus(); await refreshLogin(); await refreshLogs(); }, '内网账号已保存', '保存内网账号失败')} onLogoutLogin={() => run(async () => { await agentApi.logoutLogin(); setLoginPassword(''); setLoginModalOpen(false); await refreshStatus(); await refreshLogin(); await refreshLogs(); }, '已清除内网账号', '清除内网账号失败')} onOpenInnerAdmin={() => run(agentApi.openInnerAdmin)} onRemoteExecutionChange={(next, confirmed) => run(async () => { await agentApi.saveRemoteExecutionSettings(next, confirmed); await refreshRemoteExecutionSettings(); await refreshLogs(); }, next.enabled ? '远程任务设置已更新' : '已关闭远程任务', '远程任务设置更新失败')} onRemoteClientsChange={setRemoteClients} onRuleChange={(requestType, mode) => run(async () => { await agentApi.setRule(requestType, mode); await refreshSettings(); }, '审批规则已更新', '审批规则更新失败')} onApprovalProfileChange={(profile, confirmed, durationSeconds) => run(async () => { await agentApi.setApprovalProfile(profile, confirmed ?? false, durationSeconds); await refreshSettings(); await refreshLogs(); }, '审批档位已更新', '审批档位更新失败')} onApprovalNotificationModeChange={mode => run(async () => { await agentApi.setApprovalNotificationMode(mode); await refreshSettings(); }, '审批提醒方式已更新', '审批提醒方式更新失败')} onTimeoutChange={seconds => run(async () => { await agentApi.setTimeout(seconds); await refreshSettings(); }, '审批超时已更新', '审批超时更新失败')} onAutoStartChange={enabled => run(async () => { const result = await agentApi.setAutoStart(enabled); await refreshSettings(); await refreshLogs(); notify('success', result.auto_start ? '已启用开机自启' : '已关闭开机自启'); }, undefined, '开机自启更新失败')} onUnityEditorSettingsChange={editors => setSettings(current => current ? { ...current, editors } : current)} svnConnections={svnConnections} svnModalOpen={svnModalOpen} svnDraft={svnDraft} onOpenSvnModal={() => setSvnModalOpen(true)} onCloseSvnModal={() => setSvnModalOpen(false)} onSvnDraftChange={setSvnDraft} onSaveSvnConnection={() => run(async () => { await agentApi.saveSvnConnection(svnDraft); setSvnModalOpen(false); await refreshSvnConnections(); }, 'SVN 账号已保存', '保存 SVN 账号失败')} onTestSvnConnection={testSvnConnection} svnTesting={svnTesting} onRemoveSvnConnection={() => run(async () => { await agentApi.removeSvnConnection(); await refreshSvnConnections(); }, 'SVN 账号已删除', '删除 SVN 账号失败')} updateStatus={updateStatus} updateBusy={updateBusy} onCheckUpdate={() => runUpdateOperation(agentApi.checkUpdate, result => result.available_version ? `发现新版本 v${result.available_version}` : '当前已是最新版本')} onDownloadUpdate={() => runUpdateOperation(agentApi.downloadUpdate, result => `v${result.available_version} 更新已下载`)} onCancelUpdateDownload={cancelUpdateDownload} onInstallUpdate={() => runUpdateOperation(agentApi.installUpdate)} onUpdatePreferences={(autoCheck, autoDownload) => runUpdateOperation(() => agentApi.setUpdatePreferences(autoCheck, autoDownload))} />;
+      if (page === 'settings') return <SettingsPage section={settingsSection} tab={settingsTab} onNavigateSection={(section, tab) => { const next = settingsRoute({ section, tab }); setSettingsSection(next.section); setSettingsTab(next.tab); setPage('settings'); }} runtimeStatus={settingsTab === 'status' ? renderRuntimeStatus(true) : undefined} extensionAutoInstall={developmentAutoInstall} onToggleExtensionAutoInstall={async (next: boolean) => { await agentApi.setExtensionDevSettings(next); setDevelopmentAutoInstall(next); }} onTabChange={setSettingsTab} logs={logs} onExportDiagnostics={exportDiagnostics} identity={dashboardIdentity} onRevokeAuthorization={revokeDashboardAuthorization} workbenchConnections={workbenchConnections} workbenchConnectionsError={workbenchConnectionsError} workbenchBusyId={workbenchBusyId} workbenchAuthorization={dashboardAuthorization} onRefreshWorkbenchConnections={refreshWorkbenchConnections} onAddWorkbenchConnection={addWorkbenchConnection} onRenameWorkbenchConnection={renameWorkbenchConnection} onRemoveWorkbenchConnection={removeWorkbenchConnection} onSwitchWorkbenchConnection={switchWorkbenchConnection} onEnrollWorkbenchConnection={enrollWorkbenchConnection} onProbeWorkbenchConnection={probeWorkbenchConnection} onAuthorizeWorkbenchConnection={authorizeWorkbenchConnection} onOpenAiServices={() => { setPage('ai'); setAiConnectionsTab('services'); setSettingsSection('services'); setSettingsTab(null); }} independentMode={!dashboardEnabled()} settings={settings} remoteExecutionSettings={remoteExecutionSettings} remoteClients={remoteClients} loginState={loginState} loginModalOpen={loginModalOpen} loginUsername={loginUsername} loginPassword={loginPassword} onOpenLoginModal={openLoginModal} onCloseLoginModal={() => setLoginModalOpen(false)} onUsernameChange={setLoginUsername} onPasswordChange={setLoginPassword} onSaveLogin={() => run(async () => { await agentApi.saveLogin(loginUsername, loginPassword); setLoginPassword(''); setLoginModalOpen(false); await refreshStatus(); await refreshLogin(); await refreshLogs(); }, '内网账号已保存', '保存内网账号失败')} onLogoutLogin={() => run(async () => { await agentApi.logoutLogin(); setLoginPassword(''); setLoginModalOpen(false); await refreshStatus(); await refreshLogin(); await refreshLogs(); }, '已清除内网账号', '清除内网账号失败')} onOpenInnerAdmin={() => run(agentApi.openInnerAdmin)} onRemoteExecutionChange={(next, confirmed) => run(async () => { await agentApi.saveRemoteExecutionSettings(next, confirmed); await refreshRemoteExecutionSettings(); await refreshLogs(); }, next.enabled ? '远程任务设置已更新' : '已关闭远程任务', '远程任务设置更新失败')} onRemoteClientsChange={setRemoteClients} onRuleChange={(requestType, mode) => run(async () => { await agentApi.setRule(requestType, mode); await refreshSettings(); }, '审批规则已更新', '审批规则更新失败')} onApprovalProfileChange={(profile, confirmed, durationSeconds) => run(async () => { await agentApi.setApprovalProfile(profile, confirmed ?? false, durationSeconds); await refreshSettings(); await refreshLogs(); }, '审批档位已更新', '审批档位更新失败')} onApprovalNotificationModeChange={mode => run(async () => { await agentApi.setApprovalNotificationMode(mode); await refreshSettings(); }, '审批提醒方式已更新', '审批提醒方式更新失败')} onTimeoutChange={seconds => run(async () => { await agentApi.setTimeout(seconds); await refreshSettings(); }, '审批超时已更新', '审批超时更新失败')} onAutoStartChange={enabled => run(async () => { const result = await agentApi.setAutoStart(enabled); await refreshSettings(); await refreshLogs(); notify('success', result.auto_start ? '已启用开机自启' : '已关闭开机自启'); }, undefined, '开机自启更新失败')} onUnityEditorSettingsChange={editors => setSettings(current => current ? { ...current, editors } : current)} svnConnections={svnConnections} svnModalOpen={svnModalOpen} svnDraft={svnDraft} onOpenSvnModal={() => setSvnModalOpen(true)} onCloseSvnModal={() => setSvnModalOpen(false)} onSvnDraftChange={setSvnDraft} onSaveSvnConnection={() => run(async () => { await agentApi.saveSvnConnection(svnDraft); setSvnModalOpen(false); await refreshSvnConnections(); }, 'SVN 账号已保存', '保存 SVN 账号失败')} onTestSvnConnection={testSvnConnection} svnTesting={svnTesting} onRemoveSvnConnection={() => run(async () => { await agentApi.removeSvnConnection(); await refreshSvnConnections(); }, 'SVN 账号已删除', '删除 SVN 账号失败')} updateStatus={updateStatus} updateBusy={updateBusy} onCheckUpdate={() => runUpdateOperation(agentApi.checkUpdate, result => result.available_version ? `发现新版本 v${result.available_version}` : '当前已是最新版本')} onDownloadUpdate={() => runUpdateOperation(agentApi.downloadUpdate, result => `v${result.available_version} 更新已下载`)} onCancelUpdateDownload={cancelUpdateDownload} onInstallUpdate={() => runUpdateOperation(agentApi.installUpdate)} onUpdatePreferences={(autoCheck, autoDownload) => runUpdateOperation(() => agentApi.setUpdatePreferences(autoCheck, autoDownload))} />;
     // 到这里 page 只剩设置窗口的面板：设置、AI 连接。运行日志已经是页签，不再有独立页面。
     return null;
   })();
+
 
   if (isSettingsWindow) {
     const settingsPanel: SettingsWindowPanel = page === 'ai' ? 'ai' : 'settings';
@@ -2861,10 +3139,13 @@ function AgentApp() {
     return (
       <SettingsWindow
         activeKey={activeRailKey}
-        onSelect={key => {
+        fieldRequest={settingsFieldRequest}
+        onSelect={(key, field) => {
           if (!isSettingsRailKey(key)) return;
           const next = settingsRailNavigation(key);
           if (next.section) setSettingsSection(next.section);
+          setSettingsTab(field?.tab ?? next.tab);
+          if (field?.aiTab) setAiConnectionsTab(field.aiTab);
           setPage(next.panel);
         }}
       >
@@ -2877,8 +3158,10 @@ function AgentApp() {
   return (
     <Shell
       currentPage={page}
-      approvalCount={approvals.length}
+      onOpenSearch={() => setSearchOpen(true)}
+      approvalCount={actionCatalog.approvals.length}
       workflowApprovalCount={workflowApprovalCount}
+      inboxComplete={actionCatalog.complete}
       identity={dashboardIdentity}
       dashboardEnabled={dashboardEnabled()}
       agentVersion={status?.version || '--'}
@@ -2888,19 +3171,34 @@ function AgentApp() {
       activeRun={activeRunSummary}
       quickPluginViews={quickPluginViews}
       onNavigate={navigate}
+      onBack={navigationFrames.length ? navigateBack : undefined}
+      backLabel={sourceBackLabel}
       onOpenSettings={() => openSettingsWindow('settings')}
-      onOpenPluginView={(pluginId, viewId) => run(() => agentApi.openPluginView(pluginId, viewId), '插件窗口已打开', '打开插件窗口失败')}
+      onPluginViewError={error => notify('error',formatError(error,'打开插件应用失败'))}
+      onOpenPluginView={async (pluginId, viewId) => {
+        try { await agentApi.openPluginView(pluginId,viewId); notify('success','插件窗口已打开'); }
+        catch (error) { notify('error',formatError(error,'打开插件窗口失败')); throw error; }
+      }}
       onOpenDashboard={() => run(agentApi.openDashboard)}
       onOpenBuiltinAi={() => { void openBuiltinAi(); }}
       onCheckUpdate={() => runUpdateOperation(agentApi.checkUpdate, result => result.available_version ? `发现新版本 v${result.available_version}` : '当前已是最新版本')}
       onOpenAgentDirectory={() => run(agentApi.openAgentDirectory, '数据目录已打开', '打开数据目录失败')}
-      onQuit={() => { void agentApi.quitAgent(); }}
+      onQuit={() => { void agentApi.quitAgent().catch(error => notify('error',formatError(error,'暂时无法退出'))); }}
     >
       <NotificationCenter messages={messages} onClose={dismissNotification} />
-      <div className={`builtin-ai-page-host ${page === 'builtin-ai' ? 'active' : 'inactive'}`} aria-hidden={page !== 'builtin-ai'}>
+      <div className="work-page-host" hidden={page !== 'work'}><Suspense fallback={<PageLoadingState />}><WorkPage catalog={workCatalog} requestedView={workViewRequest} onNavigate={navigate} /></Suspense></div>
+      {(page === 'personal-chat' || personalChatVisited) ? <div className="personal-chat-page-host" hidden={page !== 'personal-chat'}><Suspense fallback={<PageLoadingState />}><PersonalChatWorkPage visible={page === 'personal-chat'} target={personalChatRequest.target} revision={personalChatRequest.revision} onLocationChange={savePersonalChatLocation} onConfigure={() => openSettingsWindow('settings', 'channels', 'personal-im', undefined, 'personal-im')} /></Suspense></div> : null}
+      {searchOpen ? <Suspense fallback={<PageLoadingState />}><GlobalSearch work={workCatalog.items} registry={workCatalog.registry} results={resultCatalog}
+        capabilities={capabilityCatalog.items.map(capabilitySearchItem)}
+        issues={[...workCatalog.coverage.filter(item => item.state !== 'complete').map(item => `${item.label}：${item.error || (item.state === 'loading' ? '正在读取' : '部分来源暂未完整读取')}`), ...capabilityCatalog.issues, ...(capabilityCatalog.loading ? ['能力目录正在读取，当前显示已读取记录。'] : [])]}
+        onClose={() => setSearchOpen(false)} onAction={action => {
+          if (action.kind === 'setting') { const target = settingsWindowTarget({ field: action.fieldId }); openSettingsWindow(target.panel, target.section, target.tab || undefined, target.aiTab, action.fieldId); }
+          else navigate(typeof action.target === 'string' ? { page: action.target, navigation: 'push' } : { ...action.target, navigation: action.target.navigation || 'push' });
+        }} /></Suspense> : null}
+      <div className={`builtin-ai-page-host ${page === 'builtin-ai' ? 'active' : 'inactive'}`}>
         {builtinAiContent}
       </div>
-      {page !== 'builtin-ai' ? <Suspense fallback={<PageLoadingState />}>{content}</Suspense> : null}
+      <Suspense fallback={<PageLoadingState />}><RetainedRegionPages currentPage={page}>{content}</RetainedRegionPages></Suspense>
     </Shell>
   );
 }

@@ -70,6 +70,9 @@ static CAPABILITY_DISCOVERY_EPOCH: AtomicU64 = AtomicU64::new(1);
 pub(crate) fn invalidate_capability_discovery() {
     CAPABILITY_DISCOVERY_EPOCH.fetch_add(1, Ordering::AcqRel);
 }
+pub(crate) fn capability_discovery_epoch() -> u64 {
+    CAPABILITY_DISCOVERY_EPOCH.load(Ordering::Acquire)
+}
 
 #[derive(Clone)]
 pub(crate) struct CapabilityGateway {
@@ -87,6 +90,7 @@ struct RegistryCache {
     epoch: u64,
     refreshed_at: Option<Instant>,
     registry: Option<BTreeMap<String, CapabilityRegistration>>,
+    plugin_snapshot: Option<Arc<crate::capability::plugin::registry_snapshot::Snapshot>>,
 }
 
 #[derive(Clone)]
@@ -508,6 +512,49 @@ struct CapabilityRegistration {
     handler: CapabilityHandler,
 }
 
+fn run_plugin_cancellable(
+    context: &InvocationContext,
+    execution: &mut CapabilityExecutionContext<'_>,
+    operation: impl FnOnce() -> Result<Value, Box<dyn Error>> + Send,
+) -> Result<Value, Box<dyn Error>> {
+    execution.check_cancelled()?;
+    let control = crate::capability::plugin::scheduler::current_control()
+        .ok_or("plugin invocation control unavailable")?;
+    std::thread::scope(|scope| {
+        let (send, receive) = std::sync::mpsc::sync_channel(1);
+        let worker_control = control.clone();
+        scope.spawn(move || {
+            let _scope = crate::capability::plugin::scheduler::InvocationScope::enter(
+                &context.request_id,
+                crate::capability::plugin::scheduler::Priority::Background,
+                Some(worker_control),
+            );
+            let _ = send.send(operation().map_err(|error| error.to_string()));
+        });
+        let mut cancelled = None;
+        loop {
+            match receive.recv_timeout(std::time::Duration::from_millis(20)) {
+                Ok(result) => {
+                    return match cancelled {
+                        Some(error) => Err(error),
+                        None => result.map_err(Into::into),
+                    }
+                }
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                    return Err("plugin execution worker disconnected".into())
+                }
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+            }
+            if cancelled.is_none() {
+                if let Err(error) = execution.check_cancelled() {
+                    control.cancel();
+                    cancelled = Some(error);
+                }
+            }
+        }
+    })
+}
+
 impl CapabilityGateway {
     pub(crate) fn new(options: Options, worker_status: Arc<Mutex<LocalWorkerStatus>>) -> Self {
         Self::new_with_approval_manager(options, worker_status, ApprovalManager::global())
@@ -792,6 +839,7 @@ impl CapabilityGateway {
 
     fn registry(&self) -> Result<BTreeMap<String, CapabilityRegistration>, Box<dyn Error>> {
         loop {
+            let plugin_snapshot = crate::capability::plugin::registry_snapshot()?;
             let revision = {
                 let cache = self
                     .registry_cache
@@ -811,6 +859,10 @@ impl CapabilityGateway {
                     .refreshed_at
                     .is_some_and(|refreshed_at| refreshed_at.elapsed() < REGISTRY_CACHE_TTL)
                     && epoch_current
+                    && cache
+                        .plugin_snapshot
+                        .as_ref()
+                        .is_some_and(|previous| Arc::ptr_eq(previous, &plugin_snapshot))
                 {
                     if let Some(registry) = cache.registry.as_ref() {
                         return Ok(registry.clone());
@@ -824,6 +876,12 @@ impl CapabilityGateway {
             // guard prevents an older concurrent build from overwriting a
             // newer invalidated catalog.
             let registry = self.build_registry()?;
+            if !Arc::ptr_eq(
+                &plugin_snapshot,
+                &crate::capability::plugin::registry_snapshot()?,
+            ) {
+                continue;
+            }
             let mut cache = self
                 .registry_cache
                 .lock()
@@ -834,6 +892,7 @@ impl CapabilityGateway {
             cache.epoch = CAPABILITY_DISCOVERY_EPOCH.load(Ordering::Acquire);
             cache.refreshed_at = Some(Instant::now());
             cache.registry = Some(registry.clone());
+            cache.plugin_snapshot = Some(plugin_snapshot);
             return Ok(registry);
         }
     }
@@ -2082,7 +2141,7 @@ impl CapabilityGateway {
                 CapabilityHandler::MarketInstall,
             ),
             registration(
-                "environment.status",
+                "extension.environment.status",
                 "插件运行环境状态",
                 "只读盘点插件依赖的外部工具（ffmpeg、node、yt-dlp 等）：环境根位置、已解析到的路径与版本、来源（托管或系统安装）、被哪些插件声明。不安装、不修改 PATH。",
                 "read_only",
@@ -2096,7 +2155,7 @@ impl CapabilityGateway {
                 CapabilityHandler::EnvironmentStatus,
             ),
             registration(
-                "environment.install",
+                "extension.environment.install",
                 "安装插件运行环境",
                 "按插件清单里声明的来源安装一个外部工具（下载 → 校验 sha256 → 原子落库）。落库前会重新校验计划；dry_run 只返回将要发生的事，不写盘。这是写入本机的操作，须由用户确认后执行，模型不得替用户批准。",
                 "local_write",
@@ -2114,7 +2173,7 @@ impl CapabilityGateway {
                 CapabilityHandler::EnvironmentInstall,
             ),
             registration(
-                "environment.verify",
+                "extension.environment.verify",
                 "校验已安装环境",
                 "按 install.json 复核托管环境的文件摘要与可执行性，报告被替换或损坏的条目。只读。",
                 "read_only",
@@ -2128,7 +2187,7 @@ impl CapabilityGateway {
                 CapabilityHandler::EnvironmentVerify,
             ),
             registration(
-                "environment.remove",
+                "extension.environment.remove",
                 "移除已安装环境",
                 "移除某个已装版本的环境目录；仍被插件声明时拒绝，需显式 force。只删该版本，不动其它版本。",
                 "local_write",
@@ -2145,7 +2204,7 @@ impl CapabilityGateway {
                 CapabilityHandler::EnvironmentRemove,
             ),
             registration(
-                "environment.set_location",
+                "extension.environment.location.set",
                 "设置插件环境根位置",
                 "原子写入环境根指针。目标目录必须是本机绝对路径，迁移已有内容请使用 environment.migrate_location。",
                 "local_write",
@@ -2158,7 +2217,7 @@ impl CapabilityGateway {
                 CapabilityHandler::EnvironmentSetLocation,
             ),
             registration(
-                "environment.migrate_location",
+                "extension.environment.location.migrate",
                 "迁移插件环境根",
                 "复制并校验现有托管环境后切换环境根指针，迁移过程不会删除旧根。",
                 "local_write",
@@ -4311,7 +4370,11 @@ impl CapabilityGateway {
             registration_versioned("workspace.session.managed.model.set", "1.0.0", "设置会话模型", "仅在空闲 DeepSeek Harness 会话中选择当前官方模型列表中的明确选项；不修改客户端默认、凭据或工作区权限。", "local_write", crate::session_service::capability_schema("managed_model_update"), CapabilityHandler::WorkspaceSession("managed_model_update")),
             registration_versioned("workspace.session.managed.list", "1.0.0", "列出受管会话", "按项目、子项目或目录分页列出本机受管会话与安全消息标题。", "read_only", crate::session_service::capability_schema("managed_list"), CapabilityHandler::WorkspaceSession("managed_list")),
             registration_versioned("workspace.session.managed.update", "1.0.0", "整理受管会话", "重命名、置顶、归档或恢复本机会话；保留原生绑定和消息历史。", "local_write", crate::session_service::capability_schema("managed_update"), CapabilityHandler::WorkspaceSession("managed_update")),
-            registration_versioned("workspace.session.managed.send", "1.0.0", "向受管会话发送消息", "按持久工作区与原生会话绑定投递消息；支持请求回执去重。", "network_write", crate::session_service::capability_schema("managed_send"), CapabilityHandler::WorkspaceSession("managed_send")),
+            registration_versioned("workspace.session.managed.send", "2.0.0", "向受管会话发送消息", "持久接收输入并按 FIFO 派发；执行器回执和真实轮次通过原请求查询。", "network_write", crate::session_service::capability_schema("managed_send"), CapabilityHandler::WorkspaceSession("managed_send")),
+            registration_versioned("workspace.session.managed.inbox.list", "1.0.0", "读取会话队列", "读取未完成队列、当前派发与暂停原因。", "read_only", crate::session_service::capability_schema("managed_inbox_list"), CapabilityHandler::WorkspaceSession("managed_inbox_list")),
+            registration_versioned("workspace.session.managed.inbox.update", "1.0.0", "修改待处理消息", "仅修改尚未派发且版本匹配的普通文本；不更换冻结插件上下文。", "local_write", crate::session_service::capability_schema("managed_inbox_update"), CapabilityHandler::WorkspaceSession("managed_inbox_update")),
+            registration_versioned("workspace.session.managed.inbox.cancel", "1.0.0", "取消待处理消息", "仅取消尚未派发且版本匹配的消息，不停止当前轮次。", "local_write", crate::session_service::capability_schema("managed_inbox_cancel"), CapabilityHandler::WorkspaceSession("managed_inbox_cancel")),
+            registration_versioned("workspace.session.managed.inbox.resume", "1.0.0", "继续会话队列", "明确继续已暂停队列；未知送达必须先核对原请求。", "network_write", crate::session_service::capability_schema("managed_inbox_resume"), CapabilityHandler::WorkspaceSession("managed_inbox_resume")),
             registration_versioned("workspace.session.managed.steer", "1.0.0", "追加到当前轮次", "仅向明确匹配的当前 Codex 轮次追加文字；不新建轮次，不重放不确定的请求。", "network_write", crate::session_service::capability_schema("managed_steer"), CapabilityHandler::WorkspaceSession("managed_steer")),
             registration_versioned("workspace.session.managed.snapshot", "1.0.0", "读取受管会话快照", "按持久绑定读取执行器的有限可见消息快照。", "read_only", crate::session_service::capability_schema("managed_snapshot"), CapabilityHandler::WorkspaceSession("managed_snapshot")),
             registration_versioned("workspace.session.managed.interrupt", "1.0.0", "停止受管会话", "向该受管会话发送停止请求；回执不代表运行已经结束。", "network_write", crate::session_service::capability_schema("managed_interrupt"), CapabilityHandler::WorkspaceSession("managed_interrupt")),
@@ -4825,6 +4888,15 @@ impl CapabilityGateway {
         mut input: Value,
         mut execution: Option<&mut CapabilityExecutionContext<'_>>,
     ) -> Result<Value, Box<dyn Error>> {
+        let _plugin_scope = crate::capability::plugin::scheduler::InvocationScope::enter(
+            &context.request_id,
+            if context.source == crate::capability::types::InvocationSource::Tauri {
+                crate::capability::plugin::scheduler::Priority::Interactive
+            } else {
+                crate::capability::plugin::scheduler::Priority::Background
+            },
+            context.plugin_control.clone(),
+        );
         if capability_id
             .trim()
             .starts_with("workspace.session.managed.")
@@ -4990,7 +5062,7 @@ impl CapabilityGateway {
                 .unwrap_or_else(|| policy::target_description(capability_id, &input));
             let approved = self
                 .approval_manager
-                .request_capability_approval(
+                .request_capability_approval_with_cancel(
                     capability_id,
                     risk_level,
                     format!("受控操作审批：{}", registration.descriptor.name),
@@ -5001,8 +5073,18 @@ impl CapabilityGateway {
                         target,
                         context.source.as_str()
                     ),
+                    || {
+                        if let Some(execution) = execution.as_deref_mut() {
+                            if execution.check_cancelled().is_err() {
+                                if let Some(control) = crate::capability::plugin::scheduler::current_control() { control.cancel(); }
+                                return Ok(true);
+                            }
+                        }
+                        Ok(crate::capability::plugin::scheduler::check_cancelled().is_err())
+                    },
                 )
-                .map_err(|error| format!("审批请求失败：{error}"))?;
+                .map_err(|error| format!("审批请求失败：{error}"))?
+                .ok_or("capability approval canceled")?;
             // The Agent is the only interactive decision surface for an
             // agent_local request. Create the Dashboard fact only after the
             // local decision so Dashboard never exposes a second pending
@@ -5927,6 +6009,25 @@ impl CapabilityGateway {
                 crate::extension_build_workspace::build_workspace(&input, &facts)
             }
             CapabilityHandler::WorkspaceSession(operation) => {
+                if operation == "managed_send"
+                    && input.get("skill_references").is_some()
+                    && (context.source != crate::capability::types::InvocationSource::Tauri
+                        || context.plugin_conversation)
+                {
+                    return Err("SESSION_SKILL_REFERENCE_DESKTOP_REQUIRED".into());
+                }
+                if operation == "managed_send"
+                    && input.get("file_references").is_some()
+                    && context.source != crate::capability::types::InvocationSource::Tauri
+                {
+                    return Err("SESSION_FILE_REFERENCE_DESKTOP_REQUIRED".into());
+                }
+                if operation == "managed_send"
+                    && input.get("context").is_some()
+                    && !context.plugin_conversation
+                {
+                    return Err("SESSION_INBOX_CONTEXT_HOST_REQUIRED".into());
+                }
                 if operation == "managed_send"
                     && input.get("file_grant_id").is_some()
                     && context.source != crate::capability::types::InvocationSource::Tauri
@@ -7046,12 +7147,19 @@ impl CapabilityGateway {
                     .as_ref()
                     .map(|b| b.execution_lock())
                     .transpose()?;
-                let mut output = invoke_plugin_capability(
-                    &id,
-                    input.clone(),
-                    self.trusted_dashboard_url().as_deref(),
-                    &capability_env,
-                )?;
+                let invoke = || {
+                    invoke_plugin_capability(
+                        &id,
+                        input.clone(),
+                        self.trusted_dashboard_url().as_deref(),
+                        &capability_env,
+                    )
+                };
+                let mut output = if let Some(execution) = execution.as_deref_mut() {
+                    run_plugin_cancellable(context, execution, invoke)?
+                } else {
+                    invoke()?
+                };
                 if let Some(binding) = &prepared_binding {
                     binding.complete(&input, &mut output)?;
                 }
@@ -8285,16 +8393,10 @@ impl CapabilityGateway {
         if capability_id.is_empty() {
             return Err("capability_id is required".into());
         }
-        let plugin = scan_plugins()?
-            .into_iter()
-            .find(|item| {
-                item.enabled
-                    && item.runtime == "process-jsonrpc-stdio"
-                    && item
-                        .capabilities
-                        .iter()
-                        .any(|capability| capability.id == capability_id)
-            })
+        let snapshot = crate::capability::plugin::registry_snapshot()?;
+        let plugin = snapshot
+            .owner(capability_id)
+            .filter(|item| item.runtime == "process-jsonrpc-stdio")
             .ok_or_else(|| format!("plugin capability not found: {capability_id}"))?;
         let capability = plugin
             .capabilities
@@ -8333,13 +8435,8 @@ impl CapabilityGateway {
         ),
         Box<dyn Error>,
     > {
-        let Some(plugin) = scan_plugins()?.into_iter().find(|plugin| {
-            plugin.enabled
-                && plugin
-                    .capabilities
-                    .iter()
-                    .any(|capability| capability.id == capability_id)
-        }) else {
+        let snapshot = crate::capability::plugin::registry_snapshot()?;
+        let Some(plugin) = snapshot.owner(capability_id) else {
             return Ok((None, Vec::new()));
         };
         if plugin.capability_dependencies.is_empty() {
@@ -8349,10 +8446,16 @@ impl CapabilityGateway {
         let plugin_id = plugin.id.clone();
         let parent_capability = capability_id.to_string();
         let parent_context = context.clone();
+        let parent_control = crate::capability::plugin::scheduler::current_control();
         let gateway = self.clone();
         let dispatch: crate::capability::capability_broker::Dispatcher =
             Arc::new(move |child_capability, child_input| {
+                let _parent_slot = crate::capability::plugin::scheduler::suspend(
+                    &parent_context.request_id,
+                    parent_control.clone(),
+                );
                 let mut child_context = parent_context.clone();
+                child_context.plugin_control = parent_control.clone();
                 child_context.source = crate::capability::types::InvocationSource::Plugin;
                 child_context.transport = crate::capability::types::InvocationTransport::Internal;
                 child_context.principal = format!("plugin:{plugin_id}");
@@ -10706,6 +10809,12 @@ fn media_registration(
 /// 保留窗口：至少 2 个发布周期；退役 ID 永久禁止复用。
 fn capability_id_aliases(capability_id: &str) -> Option<&'static str> {
     match capability_id.trim() {
+        "environment.status" => Some("extension.environment.status"),
+        "environment.install" => Some("extension.environment.install"),
+        "environment.verify" => Some("extension.environment.verify"),
+        "environment.remove" => Some("extension.environment.remove"),
+        "environment.set_location" => Some("extension.environment.location.set"),
+        "environment.migrate_location" => Some("extension.environment.location.migrate"),
         "mission.follow_up.add" => Some("mission.follow-up.add"),
         "mission.task.cancel_pending" => Some("mission.task.cancel-pending"),
         "runtime.workspace.check" => Some("workspace.runtime.check"),
@@ -11704,6 +11813,20 @@ mod tests {
             Arc::new(Mutex::new(LocalWorkerStatus::default())),
         );
         let registry = gateway.build_registry_scoped(false).unwrap();
+        let desktop = InvocationContext::tauri();
+        let claimed = json!({
+            "session_id":"managed:00000000-0000-4000-8000-000000000000",
+            "content":"fixture",
+            "context":{"plugin_id":"untrusted"},
+        });
+        assert_eq!(
+            gateway
+                .invoke(&desktop, "workspace.session.managed.send", claimed)
+                .unwrap_err()
+                .to_string(),
+            "SESSION_INBOX_CONTEXT_HOST_REQUIRED"
+        );
+        assert!(!registry.contains_key("workspace.session.managed.inbox.enqueue"));
         for operation in [
             "sources",
             "list",
@@ -14490,6 +14613,18 @@ mod tests {
     #[test]
     fn retired_ids_resolve_to_the_current_namespace() {
         for (legacy, current) in [
+            ("environment.status", "extension.environment.status"),
+            ("environment.install", "extension.environment.install"),
+            ("environment.verify", "extension.environment.verify"),
+            ("environment.remove", "extension.environment.remove"),
+            (
+                "environment.set_location",
+                "extension.environment.location.set",
+            ),
+            (
+                "environment.migrate_location",
+                "extension.environment.location.migrate",
+            ),
             ("mission.follow_up.add", "mission.follow-up.add"),
             ("mission.task.cancel_pending", "mission.task.cancel-pending"),
             ("runtime.workspace.check", "workspace.runtime.check"),

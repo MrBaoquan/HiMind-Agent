@@ -1,4 +1,41 @@
-import type { ManagedCommandReview, ManagedFileReview, ManagedNativeEditReview, ManagedNativePatchReview, ManagedToolReview } from '../services/managedSessions';
+import type { ManagedCommandReview, ManagedEvent, ManagedFileReview, ManagedNativeEditReview, ManagedNativePatchReview, ManagedToolReview, ManagedWorkflowArtifact } from '../services/managedSessions';
+import { pairManagedActivities } from './managedConversationModel.ts';
+
+type ChangeReview = Exclude<ManagedToolReview, ManagedCommandReview>;
+
+export type ManagedConversationResult =
+  | { row: ManagedEvent; kind: 'change'; review: ChangeReview }
+  | { row: ManagedEvent; kind: 'artifact'; artifact: ManagedWorkflowArtifact };
+
+export function completedToolReview(payload: ManagedEvent['event']['payload'], start?: ManagedEvent['event']['payload']) {
+  const review = readManagedFileReview(payload.review ?? start?.review);
+  return (payload.outcome ?? start?.outcome) === 'succeeded' || review?.kind === 'command_result' ? review : null;
+}
+
+export function workflowArtifactFor(row: ManagedEvent) {
+  const { event } = row;
+  const artifact = event.payload.artifact;
+  return event.event_type === 'host.workflow_artifact' && artifact && event.provider_event_id.startsWith('host:workflow-artifact:')
+    && /^[a-f0-9]{64}$/.test(artifact.sha256) ? artifact : null;
+}
+
+export function conversationResults(entries: ManagedEvent[]): ManagedConversationResult[] {
+  const { pairs } = pairManagedActivities(entries);
+  const startByCompletion = new Map<number, ManagedEvent['event']['payload']>();
+  for (const row of entries) {
+    const completed = pairs.get(row.sequence);
+    if (completed) startByCompletion.set(completed.sequence, row.event.payload);
+  }
+  const results: ManagedConversationResult[] = [];
+  for (const row of entries) {
+    const artifact = workflowArtifactFor(row);
+    if (artifact) results.push({ row, kind: 'artifact', artifact });
+    if (row.event.event_type !== 'tool.completed') continue;
+    const review = completedToolReview(row.event.payload, startByCompletion.get(row.sequence));
+    if (review && review.kind !== 'command_result') results.push({ row, kind: 'change', review });
+  }
+  return results;
+}
 
 const text = (value: unknown): value is string => typeof value === 'string' && !/[\x00-\x08\x0b-\x1f\x7f-\x9f]/.test(value);
 const bytes = (value: string) => new TextEncoder().encode(value).length;

@@ -249,6 +249,8 @@ pub(crate) struct InvocationContext {
     /// Registered capabilities already traversed in this invocation chain.
     /// The plugin capability broker uses it to reject cycles and excessive nesting.
     pub capability_chain: Vec<String>,
+    /// Host-owned cancellation/deadline inherited by nested plugin calls.
+    pub plugin_control: Option<crate::capability::plugin::scheduler::Control>,
     /// Typed audit provenance from a host-owned durable admission. Never an
     /// authorization proof and never accepted directly from a caller payload.
     pub channel_origin: Option<crate::agent_core_contracts::ChannelOriginReference>,
@@ -303,6 +305,7 @@ impl InvocationContext {
             plugin_conversation: false,
             record_agent_core_run: true,
             capability_chain: Vec::new(),
+            plugin_control: None,
             channel_origin: None,
             managed_session_id: String::new(),
             managed_workspace_ref: None,

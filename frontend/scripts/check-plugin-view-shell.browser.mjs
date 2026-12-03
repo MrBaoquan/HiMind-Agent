@@ -6,8 +6,8 @@ import {fileURLToPath} from 'node:url';
 import {chromium} from 'playwright';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
-const output = path.resolve(root, '../.himind/reviews/plugin-startup-20261124/implementation-browser');
-const pluginRoot = path.resolve(root, '../himind-extensions/plugins');
+const output = path.resolve(process.env.HIMIND_PLUGIN_SHELL_EVIDENCE || path.join(root, '../.himind/reviews/plugin-startup-20261124/implementation-browser'));
+const pluginRoot = path.resolve(process.env.HIMIND_PLUGIN_SHELL_ROOT || path.join(root, '../himind-extensions/plugins'));
 await mkdir(output, {recursive: true});
 const shell = await readFile(path.join(root, 'integrations/plugin-view/shell.js'), 'utf8');
 const stylesheet = await readFile(path.join(root, 'integrations/plugin-view/shell.css'), 'utf8');
@@ -30,7 +30,7 @@ const initializationScript = `(() => {
   const stylesheet = ${JSON.stringify(stylesheet)};
   ${shell}
 })();`;
-const browser = await chromium.launch({headless: true});
+const browser = await chromium.launch({headless: true, channel: process.env.HIMIND_BROWSER_CHANNEL || undefined});
 const context = await browser.newContext({viewport: {width: 1100, height: 760}});
 await context.addInitScript(initializationScript);
 const errors = [];
@@ -231,18 +231,30 @@ try {
   await reduced.screenshot({path: path.join(output, 'shell-light-loading-flow.png')});
   await reduced.evaluate(() => { document.documentElement.dataset.theme = 'dark'; });
   await reduced.screenshot({path: path.join(output, 'shell-dark-loading-flow.png')});
-  await reduced.emulateMedia({reducedMotion: 'reduce'});
-  assert.equal((await geometry(reduced)).animations, 0);
-  await reduced.screenshot({path: path.join(output, 'shell-dark-loading.png')});
-  await reduced.evaluate(() => { document.documentElement.dataset.theme = 'light'; });
-  await reduced.screenshot({path: path.join(output, 'shell-light-loading.png')});
-  await ready(reduced);
   await reduced.close();
+  // A CSSAnimation paused through JS stays observable after animation:none in
+  // Edge. Test reduced motion in a fresh document without screenshot freezing.
+  const still = await fresh();
+  await still.emulateMedia({reducedMotion: 'reduce'});
+  await still.waitForFunction(() => {
+    const node=document.querySelector('himind-plugin-shell').shadowRoot.querySelector('.traveller');
+    return getComputedStyle(node).animationName === 'none' && node.getAnimations().length === 0;
+  });
+  assert.equal((await geometry(still)).animations, 0);
+  await still.evaluate(() => { document.documentElement.dataset.theme = 'dark'; });
+  await still.screenshot({path: path.join(output, 'shell-dark-loading.png')});
+  await still.evaluate(() => { document.documentElement.dataset.theme = 'light'; });
+  await still.screenshot({path: path.join(output, 'shell-light-loading.png')});
+  await ready(still);
+  await still.close();
   assert.deepEqual(errors, []);
   await writeFile(path.join(output, 'browser-contracts.json'), JSON.stringify({
     kind: 'mock-native-bridge browser contracts, not production native E2E', results, errors,
   }, null, 2));
   console.log(`PASS ${results.length} browser contract scenarios; native E2E still required. Evidence: ${output}`);
+} catch (error) {
+  await writeFile(path.join(output, 'failure.json'), JSON.stringify({error:String(error),results,errors},null,2));
+  throw error;
 } finally {
   await context.close();
   await browser.close();

@@ -1,0 +1,538 @@
+{
+  "kind": "real-components-with-fixture-backend",
+  "checks": [
+    "one-project-conversation-sidebar-without-module-rail-or-business-tabs",
+    "history-list-keeps-row-actions-without-horizontal-scrollbar",
+    "auxiliary-page-retains-sidebar-draft-and-per-conversation-right-panel",
+    "session-switch-preserves-independent-drafts",
+    "runtime-waiting-failure-unread-remain-conversation-state",
+    "named-secondary-routes-and-menu-keyboard-return",
+    "sidebar-row-menu-opens-at-source-and-keeps-session-details-reachable",
+    "sidebar-width-keyboard-reset-project-expansion-and-draft-survive-reload",
+    "three-styles-two-modes-two-densities-share-navigation-and-draft",
+    "desktop-collapse-persists-and-restores-single-sidebar",
+    "responsive-1024-768-420-360-320-drawer-focus-inert-and-selection",
+    "new-conversation-button-and-shortcut-stage-draft-without-creating-session"
+  ],
+  "matrix": [
+    {
+      "styleId": "himind",
+      "colorMode": "light",
+      "density": "compact",
+      "viewport": 1440,
+      "sidebar": {
+        "x": 0,
+        "y": 48,
+        "width": 260,
+        "height": 852,
+        "right": 260,
+        "bottom": 900
+      },
+      "chat": {
+        "x": 260,
+        "y": 84,
+        "width": 1180,
+        "height": 816,
+        "right": 1440,
+        "bottom": 900
+      },
+      "composer": {
+        "x": 490,
+        "y": 796,
+        "width": 720,
+        "height": 89,
+        "right": 1210,
+        "bottom": 885
+      },
+      "tools": null,
+      "overflow": false
+    },
+    {
+      "styleId": "himind",
+      "colorMode": "light",
+      "density": "comfortable",
+      "viewport": 1440,
+      "sidebar": {
+        "x": 0,
+        "y": 48,
+        "width": 260,
+        "height": 852,
+        "right": 260,
+        "bottom": 900
+      },
+      "chat": {
+        "x": 260,
+        "y": 84,
+        "width": 1180,
+        "height": 816,
+        "right": 1440,
+        "bottom": 900
+      },
+      "composer": {
+        "x": 490,
+        "y": 796,
+        "width": 720,
+        "height": 89,
+        "right": 1210,
+        "bottom": 885
+      },
+      "tools": null,
+      "overflow": false
+    },
+    {
+      "styleId": "himind",
+      "colorMode": "dark",
+      "density": "compact",
+      "viewport": 1440,
+      "sidebar": {
+        "x": 0,
+        "y": 48,
+        "width": 260,
+        "height": 852,
+        "right": 260,
+        "bottom": 900
+      },
+      "chat": {
+        "x": 260,
+        "y": 84,
+        "width": 1180,
+        "height": 816,
+        "right": 1440,
+        "bottom": 900
+      },
+      "composer": {
+        "x": 490,
+        "y": 796,
+        "width": 720,
+        "height": 89,
+        "right": 1210,
+        "bottom": 885
+      },
+      "tools": null,
+      "overflow": false
+    },
+    {
+      "styleId": "himind",
+      "colorMode": "dark",
+      "density": "comfortable",
+      "viewport": 1440,
+      "sidebar": {
+        "x": 0,
+        "y": 48,
+        "width": 260,
+        "height": 852,
+        "right": 260,
+        "bottom": 900
+      },
+      "chat": {
+        "x": 260,
+        "y": 84,
+        "width": 1180,
+        "height": 816,
+        "right": 1440,
+        "bottom": 900
+      },
+      "composer": {
+        "x": 490,
+        "y": 796,
+        "width": 720,
+        "height": 89,
+        "right": 1210,
+        "bottom": 885
+      },
+      "tools": null,
+      "overflow": false
+    },
+    {
+      "styleId": "graphite",
+      "colorMode": "light",
+      "density": "compact",
+      "viewport": 1440,
+      "sidebar": {
+        "x": 0,
+        "y": 48,
+        "width": 260,
+        "height": 852,
+        "right": 260,
+        "bottom": 900
+      },
+      "chat": {
+        "x": 260,
+        "y": 84,
+        "width": 1180,
+        "height": 816,
+        "right": 1440,
+        "bottom": 900
+      },
+      "composer": {
+        "x": 490,
+        "y": 796,
+        "width": 720,
+        "height": 89,
+        "right": 1210,
+        "bottom": 885
+      },
+      "tools": null,
+      "overflow": false
+    },
+    {
+      "styleId": "graphite",
+      "colorMode": "light",
+      "density": "comfortable",
+      "viewport": 1440,
+      "sidebar": {
+        "x": 0,
+        "y": 48,
+        "width": 260,
+        "height": 852,
+        "right": 260,
+        "bottom": 900
+      },
+      "chat": {
+        "x": 260,
+        "y": 84,
+        "width": 1180,
+        "height": 816,
+        "right": 1440,
+        "bottom": 900
+      },
+      "composer": {
+        "x": 490,
+        "y": 796,
+        "width": 720,
+        "height": 89,
+        "right": 1210,
+        "bottom": 885
+      },
+      "tools": null,
+      "overflow": false
+    },
+    {
+      "styleId": "graphite",
+      "colorMode": "dark",
+      "density": "compact",
+      "viewport": 1440,
+      "sidebar": {
+        "x": 0,
+        "y": 48,
+        "width": 260,
+        "height": 852,
+        "right": 260,
+        "bottom": 900
+      },
+      "chat": {
+        "x": 260,
+        "y": 84,
+        "width": 1180,
+        "height": 816,
+        "right": 1440,
+        "bottom": 900
+      },
+      "composer": {
+        "x": 490,
+        "y": 796,
+        "width": 720,
+        "height": 89,
+        "right": 1210,
+        "bottom": 885
+      },
+      "tools": null,
+      "overflow": false
+    },
+    {
+      "styleId": "graphite",
+      "colorMode": "dark",
+      "density": "comfortable",
+      "viewport": 1440,
+      "sidebar": {
+        "x": 0,
+        "y": 48,
+        "width": 260,
+        "height": 852,
+        "right": 260,
+        "bottom": 900
+      },
+      "chat": {
+        "x": 260,
+        "y": 84,
+        "width": 1180,
+        "height": 816,
+        "right": 1440,
+        "bottom": 900
+      },
+      "composer": {
+        "x": 490,
+        "y": 796,
+        "width": 720,
+        "height": 89,
+        "right": 1210,
+        "bottom": 885
+      },
+      "tools": null,
+      "overflow": false
+    },
+    {
+      "styleId": "paper",
+      "colorMode": "light",
+      "density": "compact",
+      "viewport": 1440,
+      "sidebar": {
+        "x": 0,
+        "y": 48,
+        "width": 260,
+        "height": 852,
+        "right": 260,
+        "bottom": 900
+      },
+      "chat": {
+        "x": 260,
+        "y": 84,
+        "width": 1180,
+        "height": 816,
+        "right": 1440,
+        "bottom": 900
+      },
+      "composer": {
+        "x": 490,
+        "y": 796,
+        "width": 720,
+        "height": 89,
+        "right": 1210,
+        "bottom": 885
+      },
+      "tools": null,
+      "overflow": false
+    },
+    {
+      "styleId": "paper",
+      "colorMode": "light",
+      "density": "comfortable",
+      "viewport": 1440,
+      "sidebar": {
+        "x": 0,
+        "y": 48,
+        "width": 260,
+        "height": 852,
+        "right": 260,
+        "bottom": 900
+      },
+      "chat": {
+        "x": 260,
+        "y": 84,
+        "width": 1180,
+        "height": 816,
+        "right": 1440,
+        "bottom": 900
+      },
+      "composer": {
+        "x": 490,
+        "y": 796,
+        "width": 720,
+        "height": 89,
+        "right": 1210,
+        "bottom": 885
+      },
+      "tools": null,
+      "overflow": false
+    },
+    {
+      "styleId": "paper",
+      "colorMode": "dark",
+      "density": "compact",
+      "viewport": 1440,
+      "sidebar": {
+        "x": 0,
+        "y": 48,
+        "width": 260,
+        "height": 852,
+        "right": 260,
+        "bottom": 900
+      },
+      "chat": {
+        "x": 260,
+        "y": 84,
+        "width": 1180,
+        "height": 816,
+        "right": 1440,
+        "bottom": 900
+      },
+      "composer": {
+        "x": 490,
+        "y": 796,
+        "width": 720,
+        "height": 89,
+        "right": 1210,
+        "bottom": 885
+      },
+      "tools": null,
+      "overflow": false
+    },
+    {
+      "styleId": "paper",
+      "colorMode": "dark",
+      "density": "comfortable",
+      "viewport": 1440,
+      "sidebar": {
+        "x": 0,
+        "y": 48,
+        "width": 260,
+        "height": 852,
+        "right": 260,
+        "bottom": 900
+      },
+      "chat": {
+        "x": 260,
+        "y": 84,
+        "width": 1180,
+        "height": 816,
+        "right": 1440,
+        "bottom": 900
+      },
+      "composer": {
+        "x": 490,
+        "y": 796,
+        "width": 720,
+        "height": 89,
+        "right": 1210,
+        "bottom": 885
+      },
+      "tools": null,
+      "overflow": false
+    },
+    {
+      "width": 1024,
+      "viewport": 1024,
+      "sidebar": {
+        "x": 0,
+        "y": 48,
+        "width": 260,
+        "height": 712,
+        "right": 260,
+        "bottom": 760
+      },
+      "chat": {
+        "x": 260,
+        "y": 84,
+        "width": 764,
+        "height": 676,
+        "right": 1024,
+        "bottom": 760
+      },
+      "composer": {
+        "x": 282,
+        "y": 656,
+        "width": 720,
+        "height": 89,
+        "right": 1002,
+        "bottom": 745
+      },
+      "tools": null,
+      "overflow": false
+    },
+    {
+      "width": 768,
+      "viewport": 768,
+      "sidebar": null,
+      "chat": {
+        "x": 0,
+        "y": 84,
+        "width": 768,
+        "height": 676,
+        "right": 768,
+        "bottom": 760
+      },
+      "composer": {
+        "x": 30,
+        "y": 656,
+        "width": 708,
+        "height": 89,
+        "right": 738,
+        "bottom": 745
+      },
+      "tools": null,
+      "overflow": false
+    },
+    {
+      "width": 420,
+      "viewport": 420,
+      "sidebar": null,
+      "chat": {
+        "x": 0,
+        "y": 84,
+        "width": 420,
+        "height": 676,
+        "right": 420,
+        "bottom": 760
+      },
+      "composer": {
+        "x": 21,
+        "y": 656,
+        "width": 378,
+        "height": 89,
+        "right": 399,
+        "bottom": 745
+      },
+      "tools": null,
+      "overflow": false
+    },
+    {
+      "width": 360,
+      "viewport": 360,
+      "sidebar": null,
+      "chat": {
+        "x": 0,
+        "y": 84,
+        "width": 360,
+        "height": 676,
+        "right": 360,
+        "bottom": 760
+      },
+      "composer": {
+        "x": 18,
+        "y": 656,
+        "width": 324,
+        "height": 89,
+        "right": 342,
+        "bottom": 745
+      },
+      "tools": null,
+      "overflow": false
+    },
+    {
+      "width": 320,
+      "viewport": 320,
+      "sidebar": null,
+      "chat": {
+        "x": 0,
+        "y": 84,
+        "width": 320,
+        "height": 676,
+        "right": 320,
+        "bottom": 760
+      },
+      "composer": {
+        "x": 16,
+        "y": 641.625,
+        "width": 288,
+        "height": 103.375,
+        "right": 304,
+        "bottom": 745
+      },
+      "tools": null,
+      "overflow": false
+    }
+  ],
+  "inputs": {
+    "src/components/Shell.tsx": "64b3f09f01d34b4dda403402fb6d4327620d196249bf8e0f24b8ccc823ff52a6",
+    "src/components/ConversationShell.css": "144652a94bb2043d0a1a6ecb36bcb15a06723f87f36c7021b5d59c675d3374d9",
+    "src/components/ConversationSidebarContext.tsx": "6b2604a81a3430f5aa6b2b9e4eb46f70de5c337365cbbb4b414d26894fdb74ab",
+    "src/main.tsx": "2aaa48dd0e10ca3cc28821b6e0e170f7f9533662c6717b7e85f223cdd2a49041",
+    "src/navigation.ts": "02b0dcf640d1ee2ddc4ed31716c9f39fa54a209059c5b1e0badb4edefc42a6b4",
+    "src/pages/BuiltinAiProjectConversations.tsx": "67c33b041f671dc127f41fe832c91b3ff682225f8342e50292337dc75d446d68",
+    "src/pages/WorkspaceConversationPanel.tsx": "e8bfefb43f80e640f868319b1b996760ef7469cafe6c77941fff0a3655e9a973",
+    "src/pages/ConversationProjectList.tsx": "6798253a10a77512d93448ba13c915e4249df5fd8c03faefbc69c4505119ee01",
+    "scripts/fixtures/workspace-conversation.tsx": "29a2aab39ae43fdab0f871f70c8d17c24fb87899262fc6bc20cfc725727b8c63",
+    "scripts/check-codex-workspace.browser.mjs": "b3c36eccab6f45cb64818641a82d3eb04c453e4597984761f61313f8690b7907"
+  },
+  "errors": []
+}

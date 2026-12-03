@@ -1,20 +1,26 @@
 import { useState } from 'react';
 import type { BuiltinAiWorkspaceTarget } from '../services/agentApi';
 import { BuiltinAiProjectConversations } from './BuiltinAiProjectConversations';
+import type { NavigationTarget } from '../types';
+import type { ConversationWorkSnapshot } from '../work/conversationActions';
 
 type BuiltinAiPageProps = {
   active: boolean;
+  conversationStates?: ConversationWorkSnapshot | null;
   workspaceTarget: BuiltinAiWorkspaceTarget;
   workspaceRequestRevision: number;
+  newConversationRequest?: number;
   onOpenWorkflowRun?: (id: string) => void;
   onManageProject?: (id: string) => void;
+  onBackToProjectActivity?: () => void;
   onProjectChange?: (id: string) => void;
+  onLocationChange?: (target: NavigationTarget) => void;
 };
 
 const lastProjectKey = 'himind.conversation.last-project.v1';
 
-export function BuiltinAiPage({ active, workspaceTarget, workspaceRequestRevision, onOpenWorkflowRun, onManageProject, onProjectChange }: BuiltinAiPageProps) {
-  const requestKey = JSON.stringify([workspaceRequestRevision, workspaceTarget?.kind, workspaceTarget?.path, workspaceTarget?.kind === 'project' ? workspaceTarget.projectId : null]);
+export function BuiltinAiPage({ active, conversationStates, workspaceTarget, workspaceRequestRevision, newConversationRequest = 0, onOpenWorkflowRun, onManageProject, onBackToProjectActivity, onProjectChange, onLocationChange }: BuiltinAiPageProps) {
+  const requestKey = JSON.stringify([workspaceRequestRevision, newConversationRequest, workspaceTarget?.kind, workspaceTarget?.path, workspaceTarget?.kind === 'project' ? workspaceTarget.projectId : null]);
   const [selection, setSelection] = useState<{ request: string; project: string } | null>(null);
   const [lastProject, setLastProject] = useState(() => {
     try { return window.localStorage.getItem(lastProjectKey) || ''; }
@@ -34,13 +40,20 @@ export function BuiltinAiPage({ active, workspaceTarget, workspaceRequestRevisio
   return <section className="builtin-ai-page" aria-label="AI 对话">
     <BuiltinAiProjectConversations
       active={active}
+      conversationStates={conversationStates}
       requestKey={requestKey}
+      draftRequestKey={String(newConversationRequest)}
+      requestDraft={newConversationRequest > 0 && !manuallySelected && !(workspaceTarget?.kind === 'project' && workspaceTarget.sessionId)}
       chooseUniqueProject={!workspaceTarget && !manuallySelected}
       projectId={manuallySelected ? selection.project : initialProject}
       workspacePath={manuallySelected ? undefined : workspaceTarget?.path}
+      sessionId={!manuallySelected && workspaceTarget?.kind === 'project' ? workspaceTarget.sessionId : undefined}
+      actionTarget={!manuallySelected && workspaceTarget?.kind === 'project' && workspaceTarget.sessionId ? workspaceTarget.action : undefined}
       onProjectChange={chooseProject}
       onOpenWorkflowRun={onOpenWorkflowRun}
       onManageProject={onManageProject}
+      onBackToProjectActivity={onBackToProjectActivity}
+      onLocationChange={onLocationChange}
     />
   </section>;
 }

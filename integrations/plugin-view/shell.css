@@ -78,3 +78,6 @@ h1 { margin: 0; font-size: 26px; line-height: 1.35; font-weight: 600; overflow-w
 @media (max-width: 560px) { .startup { padding: 24px; } h1 { font-size: 24px; } .plugin-icon { width: 56px; height: 56px; flex-basis: 56px; } }
 @media (max-height: 460px) { .startup { padding-top: 24px; } .composition { margin-top: 0; } .signature { margin-top: 0; } }
 @media (prefers-reduced-motion: reduce) { .traveller,.echo { animation: none; opacity: 0; } .breath { animation: none; opacity: .5; } .startup,.caption { transition: none; } }
+:host([data-presentation="embedded"]) .titlebar { display: none; }
+:host([data-presentation="embedded"]) .startup { inset-block-start: 0; }
+.caption.dock { display: grid; place-items: center; }

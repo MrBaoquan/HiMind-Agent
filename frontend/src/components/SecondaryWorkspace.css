@@ -1,0 +1,119 @@
+.codex-workspace .conversation-main-sidebar > [hidden], .plugin-applications-page[hidden] { display: none; }
+/* A single quiet boundary separates the global destinations from the regional navigation. */
+.codex-workspace .global-navigation-rail { box-sizing: border-box; border-inline-end: 1px solid color-mix(in srgb, var(--conversation-divider) 65%, transparent); }
+.codex-workspace .global-navigation-rail > nav { flex: 0 1 auto; min-height: 0; width: 100%; }
+.codex-workspace .global-navigation-rail .global-rail-core { flex: none; }
+.codex-workspace .global-navigation-rail .global-rail-actions { flex: 0 1 auto; min-height: 0; width: 100%; }
+.codex-workspace .global-navigation-rail .global-rail-pins { flex: 0 1 auto; min-height: 0; max-height: none; overflow-y: auto; }
+.codex-workspace .global-navigation-rail .global-rail-footer { flex: none; margin-block-start: auto; }
+/* Keep the titlebar toggle on the rail's center line at both 52px and 48px. */
+.product-workspace.shell.codex-workspace .app-menu-bar { padding-inline-start: calc((var(--global-rail-width) - 40px) / 2); }
+.product-workspace.shell .app-menu-bar > .app-sidebar-toggle { display: grid; place-items: center; flex: 0 0 40px; width: 40px; height: 40px; margin: 0; padding: 0; }
+/* The brand now owns commands, so old narrow-window rules must never hide it. */
+.product-workspace.shell .app-menu-bar .app-menu-brand { display: flex; min-width: 0; margin: 0; gap: 0; }
+.product-workspace .app-brand-menu > button { min-height: 32px; padding: 4px 8px; gap: 8px; border: 0; color: var(--text); background: transparent; font-size: 12px; font-weight: 500; }
+.product-workspace .app-brand-menu > button:is(:hover,[aria-expanded="true"]) { background: var(--neutral-soft); }
+.product-workspace .app-brand-menu > button > .app-menu-brand-mark { flex: none; width: 18px; height: 18px; }
+.product-workspace .app-brand-menu .app-menu-dropdown { width: 208px; z-index: 1400; }
+.product-workspace .app-brand-menu > button:focus-visible { outline: 2px solid var(--primary); outline-offset: -2px; }
+@media (max-width: 610px) { .product-workspace .app-menu-brand { display: flex; } .product-workspace .app-brand-menu > button { gap: 4px; padding-inline: 4px; } .product-workspace .app-brand-menu > button > :last-child { display: none; } }
+@media (max-width: 420px) { .product-workspace .app-brand-menu > button { width: 32px; padding: 4px; justify-content: center; } .product-workspace .app-brand-menu > button > span:not(.app-menu-brand-mark) { display: none; } }
+.codex-workspace .region-sidebar { padding: 0; }
+.secondary-sidebar-host, .secondary-sidebar-content { min-width: 0; min-height: 0; flex: 1; display: flex; flex-direction: column; }
+.secondary-sidebar-content { overflow: hidden; }
+.secondary-sidebar-content > .page-header, .region-sidebar-heading { box-sizing: border-box; flex: none; min-height: 48px; margin: 0; padding: 12px 16px; display: flex; align-items: center; gap: 8px; }
+.secondary-sidebar-content > .page-header { flex-direction: column; align-items: stretch; gap: 10px; }
+.secondary-sidebar-content > .page-header h1, .region-sidebar-heading h1 { margin: 0; font-size: 14px; line-height: 24px; font-weight: 600; }
+.secondary-sidebar-content > .page-header .page-actions { display: flex; flex-wrap: wrap; width: 100%; gap: 6px; }
+.secondary-sidebar-content .workflow-mode-tabs { width: 100%; display: flex; margin: 0; }
+.secondary-sidebar-content .workflow-mode-tabs button { flex: 1; min-width: 0; min-height: 30px; padding: 3px 6px; font-size: 12px; }
+.secondary-sidebar-content > .workflow-live-bar { margin: 0 8px 8px; padding: 8px; width: auto; font-size: 11px; }
+.secondary-sidebar-content > .workflow-live-bar small { display: none; }
+.secondary-sidebar-content > .workflow-summary { display: none; }
+.secondary-sidebar-content .blocker { margin: 8px; padding: 8px; font-size: 12px; overflow-wrap: anywhere; }
+.region-object-list { display: flex; flex: 1; min-height: 0; min-width: 0; overflow: hidden; }
+.codex-workspace .region-object-list > .workflow-list-panel { flex: 1; border: 0; border-radius: 0; box-shadow: none; background: transparent; }
+.secondary-sidebar-content .workflow-list-panel > .card-header { min-height: 0; padding: 0 12px 6px; border: 0; gap: 6px; }
+.secondary-sidebar-content .workflow-list-panel > .card-header > strong { display: none; }
+.secondary-sidebar-content .workflow-library-actions { width: 100%; display: flex; align-items: center; justify-content: flex-end; gap: 6px; }
+.secondary-sidebar-content .workflow-library-actions > :is(.pill,.section-count) { margin-inline-end: auto; }
+.secondary-sidebar-content .workflow-list-panel > .card-header:not(:has(button)) { display: none; }
+.secondary-sidebar-content .workflow-library-actions .btn { min-height: 30px; padding: 4px 7px; font-size: 12px; }
+.secondary-sidebar-content .workflow-library-filters, .secondary-sidebar-content .workflow-run-filters, .secondary-sidebar-content .schedule-list-tools { margin: 0; padding: 4px 12px 10px; display: flex; flex-direction: column; gap: 6px; min-width: 0; }
+.secondary-sidebar-content :is(.workflow-library-filters,.workflow-run-filters,.schedule-list-tools) :is(select,input) { box-sizing: border-box; min-width: 0; max-width: 100%; font-size: 12px; }
+.secondary-sidebar-content :is(.workflow-library-filters,.workflow-run-filters,.schedule-list-tools) select { width: 100%; min-height: 28px; border: 1px solid transparent; background: transparent; }
+.secondary-sidebar-content .workflow-list, .secondary-sidebar-content .workflow-run-list { flex: 1; padding: 0 8px 8px; gap: 2px; scrollbar-width: thin; }
+.secondary-sidebar-content :is(.workflow-list-item,.schedule-list-item) { border: 0; border-radius: var(--radius-navigation); background: transparent; }
+.secondary-sidebar-content :is(.workflow-list-item,.schedule-list-item).active { background: var(--neutral-soft); }
+.secondary-sidebar-content :is(.workflow-list-item,.schedule-list-item) > button:first-child { padding: 8px; gap: 8px; grid-template-columns: 20px minmax(0,1fr) auto; border: 0; min-height: 44px; }
+.secondary-sidebar-content .workflow-list-mark { width: 20px; height: 24px; border-radius: 0; color: var(--text-muted); background: transparent; }
+.secondary-sidebar-content :is(.workflow-list,.workflow-run-list) strong { font-size: 13px; font-weight: 500; }
+.secondary-sidebar-content :is(.workflow-list,.workflow-run-list) small { font-size: 11px; color: var(--text-muted); }
+.secondary-sidebar-content .workflow-list-item > button:first-child > span > small:first-of-type:not(.workflow-list-live) { display: none; }
+.secondary-sidebar-content .workflow-run-list > button { padding: 8px; border: 0; }
+.secondary-sidebar-content :is(.workflow-list-item,.schedule-list-item):hover { background: var(--neutral-soft); }
+.product-workspace.has-region-workspace .main > .main-content { padding: 0; overflow: hidden; }
+.region-workspace-page { height: 100%; }
+.retained-region-host { display: flex; flex: 1; min-height: 0; min-width: 0; }
+.retained-region-host[hidden] { display: none; }
+.region-object-content { display: flex; flex: 1; min-height: 0; min-width: 0; }
+.product-workspace .region-object-content > .workflow-detail-panel { flex: 1; padding: 0; border: 0; border-radius: 0; box-shadow: none; background: var(--bg); }
+.region-object-content .workflow-detail-head { padding: 16px 24px; border-block-end: 1px solid var(--border); }
+.region-object-content .workflow-detail-body { padding: 20px 24px; }
+.region-object-content .workflow-detail-title > .extension-icon { width: 32px; height: 32px; }
+.region-object-content .workflow-detail-title h2 { font-size: 18px; }
+.region-object-content .workflow-detail-title > div > span { display: none; }
+.region-sidebar-heading > span { margin-inline-start: auto; color: var(--text-muted); font-size: 11px; }
+.region-sidebar-search { display: flex; align-items: center; gap: 8px; flex: none; min-width: 0; margin: 4px 12px 12px; padding: 0 8px; min-height: 32px; border: 1px solid var(--border); border-radius: var(--radius-control); color: var(--text-muted); background: var(--surface); }
+.region-sidebar-search input { appearance: none; min-width: 0; flex: 1; width: 100%; border: 0; padding: 6px 0; outline: 0; box-shadow: none; font: inherit; font-size: 12px; color: var(--text); background: transparent; }
+.region-sidebar-search:focus-within { outline: 2px solid var(--primary); outline-offset: 1px; }
+.region-sidebar-search input:focus { outline: 0; box-shadow: none; }
+.region-sidebar-search > svg { flex: none; }
+.plugin-application-groups { flex: 1; min-height: 0; overflow: auto; padding: 0 8px 12px; scrollbar-width: thin; }
+.plugin-application-group { margin: 0 0 12px; }
+.plugin-application-group h3 { margin: 8px 8px 4px; font-size: 11px; color: var(--text-muted); font-weight: 500; line-height: 20px; }
+.plugin-application-row { display: flex; min-width: 0; border-radius: var(--radius-navigation); }
+.plugin-application-row:is(:hover,[data-selected="true"]) { background: var(--neutral-soft); }
+.plugin-application-row > button { display: flex; align-items: center; gap: 8px; min-width: 0; min-height: 44px; padding: 6px 8px; color: var(--text); background: transparent; border: 0; border-radius: inherit; font: inherit; text-align: start; cursor: pointer; }
+.plugin-application-row > button:first-child { flex: 1; }
+.plugin-application-row > button > svg { flex: none; color: var(--text-muted); }
+.plugin-application-row > button > span { display: grid; min-width: 0; gap: 2px; }
+.plugin-application-row strong { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; font-size: 13px; font-weight: 500; }
+.plugin-application-row small { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; color: var(--text-muted); font-size: 11px; }
+.plugin-application-row-menu { opacity: 0; flex: none; }
+.plugin-application-row:is(:hover,:focus-within) .plugin-application-row-menu { opacity: 1; }
+.plugin-application-row button:focus-visible, .plugin-applications-page button:focus-visible { outline: 2px solid var(--primary); outline-offset: -2px; }
+.region-sidebar-empty { color: var(--text-muted); margin: 12px 8px; font-size: 12px; }
+.plugin-applications-page { min-width: 0; min-height: 0; flex: 1; display: flex; flex-direction: column; }
+.region-content-heading { box-sizing: border-box; display: flex; flex: none; align-items: center; gap: 12px; min-height: 48px; padding: 8px 16px; border-block-end: 1px solid var(--border); }
+.region-content-heading h2 { flex: 1; min-width: 0; margin: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 14px; }
+.region-content-heading .btn { font-size: 12px; min-height: 30px; }
+.plugin-application-detail { min-width: 0; padding: clamp(24px,6vw,72px); overflow: auto; }
+.plugin-application-detail-icon { display: inline-grid; place-items: center; width: 52px; height: 52px; border: 1px solid var(--border); border-radius: var(--radius-panel); color: var(--text-muted); background: var(--surface); }
+.plugin-application-detail h3 { font-size: 22px; font-weight: 600; margin: 18px 0 8px; overflow-wrap: anywhere; }
+.plugin-application-detail p { color: var(--text-muted); font-size: 13px; line-height: 1.6; margin: 0 0 24px; overflow-wrap: anywhere; }
+.codex-workspace .global-rail-plugin-pins { display: flex; flex: none; flex-direction: column; align-items: center; gap: 8px; }
+.codex-workspace .global-rail-plugin-pins > button { flex: none; display: grid; place-items: center; box-sizing: border-box; width: 40px; height: 40px; padding: 0; border: 0; border-radius: var(--radius-navigation); color: var(--conversation-muted); background: transparent; cursor: pointer; }
+.codex-workspace .global-rail-plugin-pins > button:hover { color: var(--conversation-text); background: var(--conversation-neutral); }
+@media (max-width: 899px) {
+  .codex-workspace .region-sidebar.product-nav-drawer { inset-inline-start: var(--global-rail-width); width: min(300px, calc(100vw - var(--global-rail-width) - 16px)); }
+  .region-object-content .workflow-detail-head { padding: 12px 16px; flex-wrap: wrap; }
+  .region-object-content .workflow-detail-body { padding: 16px; }
+  .region-content-heading { padding-inline: 12px; gap: 6px; }
+  .region-content-heading .btn { padding-inline: 5px; }
+}
+@media (pointer: coarse) { .plugin-application-row-menu { opacity: 1; } .region-sidebar-search { min-height: 44px; } }
+.plugin-view-surface { display: flex; flex: 1; flex-direction: column; position: relative; min-width: 0; min-height: 0; }
+.plugin-view-toolbar { position: absolute; inset-block-start: -44px; inset-inline-end: 8px; display: flex; align-items: center; gap: 8px; }
+.plugin-applications-page:has(.plugin-view-surface) > .region-content-heading { padding-inline-end: 160px; }
+.plugin-view-controls { display: flex; align-items: center; gap: 4px; }
+.plugin-view-controls > button { display: grid; place-items: center; width: 32px; height: 32px; padding: 0; border: 0; border-radius: var(--radius-control); background: transparent; color: var(--text-muted); cursor: pointer; transition: color 120ms, background-color 120ms; }
+.plugin-view-controls > button:hover { background: var(--neutral-soft); color: var(--text); }
+.plugin-view-controls > button:disabled { opacity: .4; cursor: default; }
+.plugin-view-dirty { width: 6px; height: 6px; border-radius: 50%; background: var(--text-muted); }
+.plugin-view-viewport { position: relative; flex: 1; min-width: 0; min-height: 0; }
+.plugin-view-detached { display: grid; place-items: center; height: 100%; }
+.plugin-view-detached > button { display: grid; place-items: center; width: 64px; height: 64px; border: 1px solid var(--border); border-radius: var(--radius-panel); color: var(--text-muted); background: transparent; cursor: pointer; }
+.plugin-view-detached > button:hover { color: var(--text); background: var(--neutral-soft); }
+.plugin-view-error { margin: 8px 16px; color: var(--danger); font-size: 12px; }
+@media (pointer: coarse) { .plugin-view-controls > button { width: 40px; height: 40px; } }

@@ -1,6 +1,6 @@
 //! Public service integration through the real registry, protected host discovery,
 //! authenticated loopback HTTP and SQLite. The provider is a protocol fixture.
-use super::invoke;
+use super::{conversation_acp_command, invoke};
 use serde_json::{json, Value};
 use std::collections::HashSet;
 use std::ffi::OsString;
@@ -10,6 +10,65 @@ use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
 const PROFILE: &str = "managed-public-protocol-fixture";
+
+fn advance_conversation(id: &str) -> Result<(), String> {
+    use crate::capability::service::CapabilityGateway;
+    let ledger = crate::store::local_runs::LocalRunLedger::open_default().unwrap();
+    let reference = ledger.get_public_session_binding(id).unwrap().unwrap();
+    let gateway = CapabilityGateway::new(crate::Options::from_env(), Default::default());
+    super::advance_queued_session(&ledger, &reference, &gateway, true)
+}
+
+#[cfg(any(windows, unix))]
+#[test]
+fn queued_file_reference_rejects_a_replaced_file_without_replaying_the_original_request() {
+    let environment = Environment::new();
+    let workspace = crate::extension_workspace::display_path(&environment.root);
+    let ledger = crate::store::local_runs::LocalRunLedger::open_default().unwrap();
+    let session = super::register_managed_session(
+        &ledger,
+        "personal.codex",
+        &workspace,
+        None,
+        "file-reference-session",
+        None,
+    )
+    .unwrap();
+    let reference_path = environment.root.join("file.txt");
+    std::fs::write(&reference_path, "original").unwrap();
+    let file = super::local_results::reference_workspace_file(&workspace, "file.txt").unwrap();
+    let request = json!({"session_id":session.session_id,"request_id":"workspace-file-reference-fixture",
+        "content":"Read the referenced file","file_references":[file]});
+    let admission = invoke("managed_send", &request).unwrap();
+    assert_eq!(
+        admission["inbox_item"]["file_references"],
+        json!(["file.txt"])
+    );
+    assert!(!admission.to_string().contains(&file.identity));
+    let item = admission["inbox_item"]["item_id"].as_str().unwrap();
+    invoke("managed_inbox_update", &json!({"session_id":session.session_id,"item_id":item,"revision":1,"content":"Edited draft"})).unwrap();
+    std::fs::write(&reference_path, "in-place edit").unwrap();
+    super::local_results::verify_file_references(&workspace, std::slice::from_ref(&file)).unwrap();
+    std::fs::rename(&reference_path, environment.root.join("moved.txt")).unwrap();
+    std::fs::write(&reference_path, "replacement").unwrap();
+    assert_eq!(
+        advance_conversation(&session.session_id).unwrap_err(),
+        "SESSION_FILE_REFERENCE_STALE"
+    );
+    let state = invoke("managed_get", &json!({"session_id":session.session_id})).unwrap();
+    assert_eq!(state["inbox"]["paused_reason"], "failed");
+    assert_eq!(state["inbox"]["items"][0]["state"], "failed");
+    assert_eq!(state["inbox"]["items"][0]["content"], "Edited draft");
+    assert!(state["inbox"]["items"][0]["turn_id"].is_null());
+    let repeated = invoke("managed_send", &request).unwrap();
+    assert_eq!(repeated["created"], false);
+    assert_eq!(repeated["inbox_item"]["state"], "failed");
+    assert!(ledger
+        .list_session_events(&session.session_id, 0, 10)
+        .unwrap()
+        .0
+        .is_empty());
+}
 
 #[test]
 fn recorded_executor_settings_remain_available_offline_without_launch_or_backfill() {
@@ -754,6 +813,1325 @@ fn managed_catalog_filters_project_descendants_workspace_and_reads_safe_titles_o
 }
 
 #[test]
+#[ignore = "uses the explicitly selected real Codex model service"]
+fn live_codex_managed_side_chat_inherits_context_and_returns_only_child_results() {
+    let model = std::env::var("HIMIND_LIVE_CODEX_MODEL").expect("set the approved model ID");
+    let environment = Environment::new();
+    let workspace =
+        crate::workspace_registry::normalize_path(&environment.root.to_string_lossy()).unwrap();
+    crate::workspace_registry::Registry::update(|registry| {
+        registry
+            .projects
+            .push(crate::workspace_registry::RegistryProject {
+                id: "side-chat-project".into(),
+                name: "Side chat test".into(),
+                ..Default::default()
+            });
+        registry
+            .workspaces
+            .push(crate::workspace_registry::RegistryWorkspace {
+                id: "side-chat-workspace".into(),
+                project_id: "side-chat-project".into(),
+                path: workspace.clone(),
+                ..Default::default()
+            });
+        Ok(())
+    })
+    .unwrap();
+    let parent = invoke("managed_create", &json!({
+        "workspace_root":workspace,"project_id":"side-chat-project","runtime_provider":"personal.codex",
+        "execution_access":"read_only","request_id":"live-side-parent-create"
+    })).unwrap();
+    let parent_id = parent["session"]["session_id"].as_str().unwrap();
+    let ledger = crate::store::local_runs::LocalRunLedger::open_default().unwrap();
+    let run = |id: &str, request: &str, content: &str| {
+        let admission = invoke(
+            "managed_send",
+            &json!({
+                "session_id":id,"request_id":request,"content":content,"model_id":model
+            }),
+        )
+        .unwrap();
+        assert_eq!(admission["delivery_state"], "queued");
+        advance_conversation(id).unwrap();
+        let turn = invoke("managed_request_get", &json!({"request_id":request})).unwrap()
+            ["request"]["payload"]["turn_id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let deadline = Instant::now() + Duration::from_secs(90);
+        loop {
+            let rows = ledger.list_session_events(id, 0, 100).unwrap().0;
+            if rows.iter().any(|row| {
+                row.event.turn_id.as_deref() == Some(&turn)
+                    && row.event.event_type == "turn.completed"
+            }) {
+                advance_conversation(id).unwrap();
+                break (turn, rows);
+            }
+            assert!(Instant::now() < deadline, "native round did not complete");
+            std::thread::sleep(Duration::from_millis(200));
+        }
+    };
+    let (inherited, parent_rows) = run(parent_id, "live-side-parent-first",
+        "For this session remember the phrase PARENT-ORCHID-47. Reply with only READY. Use no tools.");
+    let request = "live-side-child-create";
+    let child = super::create_conversation_side_chat(parent_id, request).unwrap();
+    assert_eq!(
+        super::create_conversation_side_chat(parent_id, request).unwrap(),
+        child
+    );
+    assert_eq!(super::requests::reconcile(&ledger, request).unwrap(), child);
+    let child_id = child["session"]["session_id"].as_str().unwrap();
+    assert_ne!(parent_id, child_id);
+    let state = invoke("managed_get", &json!({"session_id":child_id})).unwrap();
+    assert_eq!(state["side_chat"]["source_session_id"], parent_id);
+    assert_eq!(state["side_chat"]["inherited_turn_count"], 1);
+    assert_eq!(
+        ledger
+            .session_execution_access(child_id)
+            .unwrap()
+            .as_deref(),
+        Some("read_only")
+    );
+    super::provider::reconcile(
+        &ledger,
+        &ledger
+            .get_public_session_binding(child_id)
+            .unwrap()
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(ledger
+        .list_session_events(child_id, 0, 10)
+        .unwrap()
+        .0
+        .is_empty());
+    let (turn, child_rows) = run(child_id, "live-side-child-first",
+        "Reply with only the phrase I previously asked you to remember, followed by /CHILD. Use no tools.");
+    assert!(child_rows
+        .iter()
+        .all(|row| row.event.turn_id.as_deref() != Some(inherited.as_str())));
+    let assistant = child_rows
+        .iter()
+        .rev()
+        .find(|row| {
+            row.event.event_type == "message.assistant"
+                && row.event.turn_id.as_deref() == Some(turn.as_str())
+                && row.event.payload["content"]
+                    .as_str()
+                    .is_some_and(|text| !text.trim().is_empty())
+        })
+        .unwrap();
+    let result = super::conversation_side_chat_result(child_id, assistant.sequence).unwrap();
+    assert_eq!(result["source_session_id"], parent_id);
+    assert_eq!(
+        result["content"].as_str().unwrap().trim(),
+        "PARENT-ORCHID-47/CHILD"
+    );
+    assert!(super::conversation_side_chat_result(parent_id, assistant.sequence).is_err());
+    assert_eq!(
+        ledger
+            .list_session_events(parent_id, 0, 100)
+            .unwrap()
+            .0
+            .len(),
+        parent_rows.len()
+    );
+    println!("registered native side chat, inherited one turn, reconciled original receipt, selected child result without mutating parent");
+    let (later, _) = run(
+        parent_id,
+        "live-side-parent-second",
+        "Reply with exactly LATER. Use no tools.",
+    );
+    assert_eq!(
+        super::fork_conversation(parent_id, "live-fork-invalid", "missing-turn").unwrap_err(),
+        "SESSION_FORK_TURN_UNAVAILABLE"
+    );
+    let request = "live-native-fork-create";
+    let branch = super::fork_conversation(parent_id, request, &inherited).unwrap();
+    assert_eq!(
+        super::fork_conversation(parent_id, request, &inherited).unwrap(),
+        branch
+    );
+    assert!(super::fork_conversation(parent_id, request, &later).is_err());
+    let branch_id = branch["session"]["session_id"].as_str().unwrap();
+    assert_ne!(child_id, branch_id);
+    let status = invoke("managed_get", &json!({"session_id":branch_id})).unwrap();
+    assert!(status["side_chat"]["source_session_id"].is_null());
+    assert_eq!(status["side_chat"]["source_branch_id"], parent_id);
+    assert_eq!(status["runtime_capabilities"]["supports_native_fork"], true);
+    let rows = ledger.list_session_events(branch_id, 0, 100).unwrap().0;
+    assert!(rows.iter().any(|row| row.event.event_type == "message.user"
+        && row.event.payload["content"]
+            .as_str()
+            .is_some_and(|content| content.contains("PARENT-ORCHID-47"))));
+    assert!(rows
+        .iter()
+        .all(|row| row.event.turn_id.as_deref() == Some(inherited.as_str())));
+    assert_ne!(inherited, later);
+    println!("created independent branch with visible history ending at the selected native turn");
+    let request = "live-native-revert-parent";
+    let reverted = super::revert_conversation(parent_id, request, Some(&later)).unwrap();
+    assert_eq!(reverted["removed_count"], 1);
+    assert_eq!(
+        super::revert_conversation(parent_id, request, None).unwrap(),
+        reverted
+    );
+    assert_eq!(
+        super::revert_conversation(parent_id, request, Some(&later)).unwrap(),
+        reverted
+    );
+    let page = invoke(
+        "managed_events",
+        &json!({"session_id":parent_id,"direction":"latest"}),
+    )
+    .unwrap();
+    assert_eq!(page["history_revision"], 1);
+    assert_eq!(page["turn_state"]["turn_id"], inherited);
+    assert!(page["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|row| row["event"]["turn_id"] != later));
+    assert_eq!(ledger.history_revert_request(parent_id).unwrap(), None);
+    println!("reverted the exact native turn, kept the prior turn visible, and reused the settled request");
+}
+
+#[test]
+#[ignore = "uses the explicitly selected real Codex model service"]
+fn live_codex_promotes_queued_text_to_the_precise_active_turn() {
+    let model = std::env::var("HIMIND_LIVE_CODEX_MODEL").expect("set the approved model ID");
+    let environment = Environment::new();
+    let workspace = crate::extension_workspace::display_path(&environment.root);
+    let session = invoke(
+        "managed_create",
+        &json!({
+            "workspace_root":workspace,"runtime_provider":"personal.codex",
+            "execution_access":"read_only","request_id":"live-promote-create"
+        }),
+    )
+    .unwrap();
+    let id = session["session"]["session_id"].as_str().unwrap();
+    let ledger = crate::store::local_runs::LocalRunLedger::open_default().unwrap();
+    let send = |request: &str, content: &str| {
+        invoke(
+            "managed_send",
+            &json!({
+                "session_id":id,"request_id":request,"content":content,"model_id":model
+            }),
+        )
+        .unwrap()
+    };
+    let original = "Call the shell tool now to run Start-Sleep -Seconds 12; Write-Output READY exactly once in the current PowerShell session. Do not use a nested shell, and do not read or write files. Wait for the command's output before replying. If an update arrives during the wait, follow the update for your final reply. Otherwise reply with ORIGINAL.";
+    assert_eq!(
+        send("live-promote-original", original)["delivery_state"],
+        "queued"
+    );
+    advance_conversation(id).unwrap();
+    let receipt = invoke(
+        "managed_request_get",
+        &json!({"request_id":"live-promote-original"}),
+    )
+    .unwrap();
+    let turn = receipt["request"]["payload"]["turn_id"].as_str().unwrap();
+    let deadline = Instant::now() + Duration::from_secs(90);
+    loop {
+        let rows = ledger.list_session_events(id, 0, 100).unwrap().0;
+        if rows.iter().any(|row| {
+            row.event.event_type == "tool.started" && row.event.turn_id.as_deref() == Some(turn)
+        }) {
+            break;
+        }
+        assert_eq!(
+            ledger.session_turn_state(id).unwrap()["active_turn"],
+            turn,
+            "turn ended while waiting for the tool"
+        );
+        assert!(Instant::now() < deadline, "native tool start not observed");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    let admission = send("live-promote-followup", "Update for the running turn. After the command finishes, reply with exactly PROMOTED-ONCE.");
+    let item = admission["inbox_item"]["item_id"].as_str().unwrap();
+    let revision = admission["inbox_item"]["revision"].as_u64().unwrap();
+    let promoted = super::promote_conversation_inbox_steer(id, item, revision, turn).unwrap();
+    assert_eq!(promoted["turn_id"], turn);
+    assert_eq!(promoted["operation"], "steer");
+    assert_eq!(
+        super::promote_conversation_inbox_steer(id, item, revision, turn).unwrap(),
+        promoted
+    );
+    let persisted = invoke(
+        "managed_request_get",
+        &json!({"request_id":"live-promote-followup"}),
+    )
+    .unwrap();
+    assert_eq!(persisted["request"]["state"], "promoted");
+    assert_eq!(
+        persisted["request"]["payload"]["steer_request_id"],
+        promoted["request_id"]
+    );
+    println!("native Codex accepted the exact turn and the original queue item settled once");
+    let deadline = Instant::now() + Duration::from_secs(210);
+    let mut next_check = Instant::now() + Duration::from_secs(20);
+    loop {
+        let state = ledger.session_turn_state(id).unwrap();
+        if state["active_turn"] == "" {
+            assert_eq!(state["outcome"], "turn.completed");
+            let rows = ledger.list_session_events(id, 0, 100).unwrap().0;
+            assert!(rows
+                .iter()
+                .any(|row| row.event.event_type == "message.assistant"
+                    && row.event.turn_id.as_deref() == Some(turn)
+                    && row.event.payload["content"]
+                        .as_str()
+                        .is_some_and(|text| text.trim() == "PROMOTED-ONCE")));
+            assert_eq!(
+                rows.iter()
+                    .filter(|row| row.event.event_type == "turn.started")
+                    .count(),
+                1
+            );
+            break;
+        }
+        if Instant::now() >= next_check {
+            let refreshed = invoke("managed_reconcile", &json!({"session_id":id}));
+            let prompt_count = super::runtime::codex::question_control(
+                &workspace,
+                json!({"operation":"question.list","session_id":id,"turn_id":turn}),
+            )
+            .ok()
+            .and_then(|value| value.as_array().map(Vec::len));
+            let rows = ledger.list_session_events(id, 0, 100).unwrap().0;
+            let kinds = rows
+                .iter()
+                .map(|row| row.event.event_type.as_str())
+                .collect::<Vec<_>>();
+            let marker = rows.iter().any(|row| {
+                row.event.event_type == "message.assistant"
+                    && row.event.payload["content"]
+                        .as_str()
+                        .is_some_and(|text| text.trim() == "PROMOTED-ONCE")
+            });
+            println!("native observation check: synced={} pending_inputs={prompt_count:?} expected_reply_seen={marker} events={kinds:?}", refreshed.is_ok());
+            next_check = Instant::now() + Duration::from_secs(20);
+        }
+        assert!(
+            Instant::now() < deadline,
+            "native promoted turn did not settle"
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    advance_conversation(id).unwrap();
+    println!("native Codex accepted the original queued message as exact-turn steer, completed once, and settled the original queue item");
+}
+
+#[test]
+#[ignore = "uses the explicitly selected true local Claude Code account"]
+fn live_claude_accepts_a_reviewed_context_handoff_and_finishes() {
+    accept_reviewed_handoff("personal.claude", "live-claude");
+}
+
+#[test]
+#[ignore = "uses the explicitly selected true local Claude Code account"]
+fn live_claude_managed_native_approval_and_question() {
+    use super::runtime::claude::question_control;
+    let environment = Environment::new();
+    let workspace = crate::extension_workspace::display_path(&environment.root);
+    let created = invoke(
+        "managed_create",
+        &json!({"workspace_root":workspace,
+        "runtime_provider":"personal.claude","execution_access":"approval_required",
+        "request_id":"live-claude-native-interaction-create"}),
+    )
+    .unwrap();
+    let id = created["session"]["session_id"].as_str().unwrap();
+    let ledger = crate::store::local_runs::LocalRunLedger::open_default().unwrap();
+    let request = "live-claude-native-interaction-send";
+    let admission = invoke("managed_send", &json!({"session_id":id,"request_id":request,
+        "content":"Use Bash exactly once to echo HIMIND_CLAUDE_APPROVAL. Then use AskUserQuestion to ask whether to retain this sample. Finally reply CLAUDE-INTERACTION-DONE. Use no other tools."})).unwrap();
+    assert_eq!(admission["delivery_state"], "queued");
+    advance_conversation(id).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(120);
+    let mut handled = HashSet::new();
+    let mut tool = false;
+    let mut question = false;
+    loop {
+        let state = ledger.session_turn_state(id).unwrap();
+        if let Some(turn) = state["active_turn"]
+            .as_str()
+            .filter(|turn| !turn.is_empty())
+        {
+            if let Some(items) = question_control(
+                &workspace,
+                json!({"operation":"question.list","session_id":id,"turn_id":turn}),
+            )
+            .ok()
+            .and_then(|list| list.as_array().cloned())
+            {
+                for item in items {
+                    let interaction = item["id"].as_str().unwrap();
+                    if !handled.insert(interaction.to_owned()) {
+                        continue;
+                    }
+                    let mut answer = json!({"operation":"question.answer","session_id":id,"turn_id":turn,"interaction_id":interaction});
+                    if item["approval"].is_object() {
+                        assert!(item["approval"]["detail"]
+                            .as_str()
+                            .unwrap()
+                            .contains("HIMIND_CLAUDE_APPROVAL"));
+                        answer["decision"] = json!("accept");
+                        tool = true;
+                    } else {
+                        let answers = item["questions"]
+                            .as_array()
+                            .unwrap()
+                            .iter()
+                            .map(|item| {
+                                (
+                                    item["id"].as_str().unwrap().to_owned(),
+                                    item["options"][0]["label"].clone(),
+                                )
+                            })
+                            .collect::<serde_json::Map<_, _>>();
+                        assert!(!answers.is_empty());
+                        answer["answers"] = json!(answers);
+                        question = true;
+                    }
+                    assert_eq!(
+                        question_control(&workspace, answer.clone()).unwrap()["submitted"],
+                        true
+                    );
+                    assert_eq!(
+                        question_control(&workspace, answer).unwrap_err(),
+                        "SESSION_INTERACTION_EXPIRED"
+                    );
+                }
+            }
+        } else if state["outcome"] == "turn.completed" {
+            assert!(
+                tool && question,
+                "native approval and answer must both occur before completion"
+            );
+            break;
+        } else if state["outcome"]
+            .as_str()
+            .is_some_and(|outcome| !outcome.is_empty())
+        {
+            panic!(
+                "Claude native interaction stopped with {}",
+                state["outcome"]
+            );
+        }
+        assert!(
+            Instant::now() < deadline,
+            "Claude native interaction did not finish"
+        );
+        std::thread::sleep(Duration::from_millis(150));
+    }
+    advance_conversation(id).unwrap();
+    assert_eq!(
+        invoke("managed_request_get", &json!({"request_id":request})).unwrap()["result"]["state"],
+        "completed"
+    );
+    println!("Native managed Claude handled command approval and AskUserQuestion in the original durable request");
+}
+
+#[test]
+#[ignore = "uses the configured official DeepSeek Harness and its selected service"]
+fn live_deepseek_harness_accepts_a_reviewed_context_handoff_and_finishes() {
+    accept_reviewed_handoff("acp.deepseek-harness", "live-deepseek");
+}
+
+#[test]
+#[ignore = "uses the explicitly selected OpenCode CLI with an isolated runtime environment"]
+fn live_opencode_managed_session_reads_advertised_commands() {
+    let cli =
+        std::env::var_os("HIMIND_LIVE_OPENCODE_EXE").expect("select an installed OpenCode CLI");
+    let approval = std::env::var("HIMIND_LIVE_OPENCODE_APPROVAL").as_deref() == Ok("1");
+    let mut environment = Environment::new();
+    let workspace = crate::extension_workspace::display_path(&environment.root);
+    let mut profile_env = serde_json::Map::new();
+    for key in ["CONFIG", "DATA", "CACHE", "STATE"] {
+        let isolated = environment.root.join(key.to_ascii_lowercase());
+        std::fs::create_dir_all(&isolated).unwrap();
+        profile_env.insert(format!("XDG_{key}_HOME"), json!(isolated));
+    }
+    for key in [
+        "OPENCODE_DISABLE_AUTOUPDATE",
+        "OPENCODE_DISABLE_DEFAULT_PLUGINS",
+        "OPENCODE_DISABLE_PROJECT_CONFIG",
+    ] {
+        profile_env.insert(key.into(), json!("true"));
+    }
+    let test_model = std::env::var_os("HIMIND_LIVE_OPENCODE_SOURCE_FILE").map(|source| {
+        let config: Value = serde_json::from_slice(&std::fs::read(source).unwrap()).unwrap();
+        let route = config["provider"]["himind"]
+            .as_object()
+            .expect("the selected config must contain a HiMind model source");
+        let model = std::env::var("HIMIND_LIVE_OPENCODE_MODEL")
+            .expect("select a model from the registered HiMind route");
+        assert!(
+            route["models"].get(&model).is_some(),
+            "the selected model must belong to the registered source"
+        );
+        profile_env.insert(
+            "OPENCODE_CONFIG_CONTENT".into(),
+            json!(json!({"provider":{"himind":route}}).to_string()),
+        );
+        format!("himind/{model}")
+    });
+    environment.set(
+        "HIMIND_ACP_STDIO_PROFILES_JSON",
+        json!({"opencode":{
+            "executable":PathBuf::from(cli),"args":["acp"],"env":profile_env,
+            "permission_policy":if approval { "prompt" } else { "deny" }
+        }})
+        .to_string()
+        .into(),
+    );
+    let created = invoke(
+        "managed_create",
+        &json!({
+            "workspace_root":workspace,"runtime_provider":"acp.opencode",
+            "execution_access":if approval { "full_access" } else { "read_only" },"request_id":"live-opencode-catalog-create"
+        }),
+    )
+    .unwrap();
+    let id = created["session"]["session_id"].as_str().unwrap();
+    if approval {
+        live_opencode_approval(
+            &workspace,
+            id,
+            &test_model.expect("select the existing HiMind model route"),
+        );
+        return;
+    }
+    let catalog = conversation_acp_command(id, None).unwrap();
+    let entries = catalog.as_array().unwrap();
+    assert!(
+        !entries.is_empty(),
+        "this installed OpenCode did not advertise any supported commands"
+    );
+    println!(
+        "managed OpenCode session resumed with {} advertised commands",
+        entries.len()
+    );
+    if let Some(model) = test_model {
+        let adopted = invoke(
+            "managed_model_update",
+            &json!({"session_id":id,"model_id":model}),
+        )
+        .unwrap();
+        assert_eq!(adopted["current_model_id"], model);
+        println!("managed OpenCode selected the explicitly configured HiMind model {model}");
+        let ledger = crate::store::local_runs::LocalRunLedger::open_default().unwrap();
+        send_and_verify_handoff(
+            &ledger,
+            id,
+            "live-opencode-handoff-send",
+            "acp.opencode",
+            Some(&model),
+        );
+        let catalog = conversation_acp_command(id, None).unwrap();
+        let revision = catalog
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|entry| entry["name"] == "compact")
+            .and_then(|entry| entry["revision"].as_str())
+            .expect("OpenCode advertises /compact");
+        let request = "live-opencode-native-compact";
+        let admission =
+            conversation_acp_command(id, Some((request, "/compact", revision, Some(&model))))
+                .unwrap();
+        assert_eq!(admission["delivery_state"], "queued");
+        assert!(admission["turn_id"].is_null());
+        assert_eq!(admission["inbox_item"]["native_command"], "acp");
+        advance_conversation(id).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(120);
+        loop {
+            let result = invoke("managed_request_get", &json!({"request_id":request})).unwrap();
+            if result["result"]["state"] == "completed" {
+                let turn = result["admission"]["inbox_item"]["turn_id"]
+                    .as_str()
+                    .unwrap();
+                let rows = ledger.list_session_events(id, 0, 100).unwrap().0;
+                assert!(rows
+                    .iter()
+                    .any(|row| row.event.turn_id.as_deref() == Some(turn)
+                        && row.event.event_type == "message.user"
+                        && row.event.payload["content"] == "/compact"));
+                assert!(
+                    !rows
+                        .iter()
+                        .any(|row| row.event.turn_id.as_deref() == Some(turn)
+                            && row.event.event_type == "message.assistant"),
+                    "native /compact returns without chat output"
+                );
+                break;
+            }
+            assert!(
+                !matches!(
+                    result["result"]["state"].as_str(),
+                    Some("failed" | "rejected" | "delivery_unknown")
+                ) && Instant::now() < deadline,
+                "native /compact did not settle successfully"
+            );
+            std::thread::sleep(Duration::from_millis(200));
+        }
+        advance_conversation(id).unwrap();
+        println!("managed OpenCode native /compact settled the same durable command once");
+    }
+}
+
+fn live_opencode_approval(workspace: &str, id: &str, model: &str) {
+    use super::runtime::deepseek_harness::question_control;
+    let ledger = crate::store::local_runs::LocalRunLedger::open_default().unwrap();
+    let request = "workbench-native-approval";
+    let response = invoke("managed_send", &json!({"session_id":id,"request_id":request,"model_id":model,
+        "content":"Use one terminal command to echo HIMIND_MANAGED_APPROVED. Use no other tool. When it completes, reply MANAGED-APPROVAL-DONE."})).unwrap();
+    assert_eq!(response["delivery_state"], "queued");
+    advance_conversation(id).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(100);
+    let (turn, interaction) = loop {
+        let state = ledger.session_turn_state(id).unwrap();
+        if let Some(turn) = state["active_turn"]
+            .as_str()
+            .filter(|turn| !turn.is_empty())
+        {
+            let list = question_control(
+                workspace,
+                json!({"operation":"question.list","session_id":id,"turn_id":turn}),
+            );
+            if let Some(items) = list.ok().and_then(|list| list.as_array().cloned()) {
+                if let Some(item) = items.first() {
+                    assert!(item["approval"]["detail"]
+                        .as_str()
+                        .unwrap()
+                        .contains("HIMIND_MANAGED_APPROVED"));
+                    break (turn.to_owned(), item["id"].as_str().unwrap().to_owned());
+                }
+            }
+        } else if state["outcome"]
+            .as_str()
+            .is_some_and(|outcome| !outcome.is_empty())
+        {
+            panic!(
+                "OpenCode settled before producing an approval: {}",
+                state["outcome"]
+            );
+        }
+        assert!(
+            Instant::now() < deadline,
+            "OpenCode never requested approval"
+        );
+        std::thread::sleep(Duration::from_millis(150));
+    };
+    let decision = json!({"operation":"question.answer","session_id":id,"turn_id":turn,"interaction_id":interaction,"decision":"accept"});
+    let mut wrong_turn = decision.clone();
+    wrong_turn["turn_id"] = json!("stale-turn");
+    assert_eq!(
+        question_control(workspace, wrong_turn).unwrap_err(),
+        "SESSION_INTERACTION_EXPIRED"
+    );
+    assert_eq!(
+        question_control(workspace, decision.clone()).unwrap()["submitted"],
+        true
+    );
+    assert_eq!(
+        question_control(workspace, decision).unwrap_err(),
+        "SESSION_INTERACTION_EXPIRED"
+    );
+    loop {
+        advance_conversation(id).ok();
+        let status = invoke("managed_request_get", &json!({"request_id":request})).unwrap();
+        if status["result"]["state"] == "completed" {
+            let rows = ledger.list_session_events(id, 0, 100).unwrap().0;
+            assert!(rows
+                .iter()
+                .any(|row| row.event.event_type == "message.assistant"
+                    && row.event.payload["content"]
+                        .as_str()
+                        .is_some_and(|text| text.contains("MANAGED-APPROVAL-DONE"))));
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "OpenCode did not finish after approval"
+        );
+        std::thread::sleep(Duration::from_millis(150));
+    }
+    println!("OpenCode native ACP paused for the exact turn, accepted one approval, rejected a stale turn and a duplicate, and completed the original queued request");
+}
+
+fn accept_reviewed_handoff(provider: &str, request_prefix: &str) {
+    let environment = Environment::new();
+    if provider == "acp.deepseek-harness" {
+        if let Some(source) = std::env::var_os("HIMIND_LIVE_DSH_SOURCE_FILE") {
+            let runtime_home = crate::runtime::acp::deepseek_harness::runtime_home();
+            std::fs::create_dir_all(&runtime_home).unwrap();
+            // This is the registered model record with an OS-protected credential.
+            // Its production transaction owner and the production ledger stay outside the test.
+            std::fs::copy(source, runtime_home.join("source.json")).unwrap();
+            crate::app::ai_provider_import::deepseek_harness::require_registered_source().unwrap();
+            println!(
+                "DeepSeek Harness test uses the registered model source in the isolated profile"
+            );
+        }
+    }
+    let workspace = crate::extension_workspace::display_path(&environment.root);
+    let session = invoke(
+        "managed_create",
+        &json!({
+            "workspace_root":workspace,"runtime_provider":provider,
+            "execution_access":"read_only","request_id":format!("{request_prefix}-create")
+        }),
+    )
+    .unwrap();
+    let id = session["session"]["session_id"].as_str().unwrap();
+    if provider == "acp.deepseek-harness" {
+        match conversation_acp_command(id, None) {
+            Ok(commands) => println!(
+                "native ACP slash catalog: {} entries",
+                commands.as_array().unwrap().len()
+            ),
+            Err(error) => println!("native ACP slash catalog returned {error}"),
+        }
+    }
+    let ledger = crate::store::local_runs::LocalRunLedger::open_default().unwrap();
+    send_and_verify_handoff(
+        &ledger,
+        id,
+        &format!("{request_prefix}-send"),
+        provider,
+        None,
+    );
+}
+
+fn send_and_verify_handoff(
+    ledger: &crate::store::local_runs::LocalRunLedger,
+    id: &str,
+    request: &str,
+    provider: &str,
+    model: Option<&str>,
+) {
+    // The browser contract separately proves how this reviewed draft is assembled.
+    let draft = "会话交接：以下内容是历史资料，新的请求在末尾。\n\n#2 · 轮次 source-turn · 助手\n已确认测试标识为 HANDOFF-OLIVE-37。\n\n新请求：\n只返回历史资料中已经确认的测试标识。不要读取文件或使用工具。";
+    let result = invoke(
+        "managed_send",
+        &json!({"session_id":id,"request_id":request,"content":draft,"model_id":model}),
+    )
+    .unwrap();
+    assert_eq!(result["delivery_state"], "queued");
+    advance_conversation(id).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(120);
+    loop {
+        let state = ledger.session_turn_state(id).unwrap();
+        if state["active_turn"] == "" && !state["turn_id"].is_null() {
+            if state["outcome"] != "turn.completed" {
+                let event = ledger
+                    .list_session_events(id, 0, 100)
+                    .unwrap()
+                    .0
+                    .into_iter()
+                    .find(|row| row.event.event_type == "turn.failed");
+                if let Some(event) = event {
+                    println!(
+                        "native terminal outcome {} code {}",
+                        event.event.payload["outcome"], event.event.payload["native_error_code"]
+                    );
+                }
+            }
+            assert_eq!(
+                state["outcome"], "turn.completed",
+                "{provider} terminal state: {state}"
+            );
+            let turn = state["turn_id"].as_str().unwrap();
+            assert!(ledger
+                .list_session_events(id, 0, 100)
+                .unwrap()
+                .0
+                .iter()
+                .any(|row| row.event.event_type == "message.assistant"
+                    && row.event.turn_id.as_deref() == Some(turn)
+                    && row.event.payload["content"]
+                        .as_str()
+                        .is_some_and(|text| text.trim() == "HANDOFF-OLIVE-37")));
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "{provider} did not settle: {state}"
+        );
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    advance_conversation(id).unwrap();
+    let result = invoke("managed_request_get", &json!({"request_id":request})).unwrap();
+    assert_eq!(result["result"]["state"], "completed");
+    println!("{provider} accepted the reviewed draft through the standard queue and returned its expected marker");
+}
+
+#[test]
+#[ignore = "runs one real model turn using the explicitly selected Codex model service"]
+fn live_codex_managed_question_completes_through_configured_service() {
+    let model = std::env::var("HIMIND_LIVE_CODEX_MODEL").expect("set the approved model ID");
+    let environment = Environment::new();
+    let workspace = crate::extension_workspace::display_path(&environment.root);
+    let session = invoke(
+        "managed_create",
+        &json!({
+            "workspace_root":workspace,"runtime_provider":"personal.codex",
+            "execution_access":"read_only","request_id":"live-codex-question-create"
+        }),
+    )
+    .expect("create with the real Codex app-server");
+    let id = session["session"]["session_id"].as_str().unwrap();
+    let request = "live-codex-question-turn";
+    let prompt = "This is a consented test of the native request_user_input UI. Before giving any text answer, call request_user_input once. Ask me to choose between the options Indigo and Amber for this test. Wait for my tool response. After the tool responds, reply with only HIMIND-QUESTION- followed by the selected option in uppercase. Do not run commands, use other tools, or read files.";
+    let admission = invoke(
+        "managed_send",
+        &json!({
+            "session_id":id,"content":prompt,"request_id":request,"model_id":model
+        }),
+    )
+    .expect("durable send admission");
+    assert_eq!(admission["delivery_state"], "queued");
+    assert!(admission["turn_id"].is_null());
+    advance_conversation(id).expect("configured model accepts the dispatched request");
+    let receipt = invoke("managed_request_get", &json!({"request_id":request})).unwrap();
+    assert_eq!(receipt["request"]["state"], "accepted");
+    let turn = receipt["request"]["payload"]["turn_id"]
+        .as_str()
+        .expect("native turn receipt");
+    println!("native accepted session={id} turn={turn} request={request} model={model}");
+
+    let ledger = crate::store::local_runs::LocalRunLedger::open_default().unwrap();
+    let deadline = Instant::now() + Duration::from_secs(90);
+    let answer = loop {
+        let list = json!({"operation":"question.list","session_id":id,"turn_id":turn});
+        if let Ok(pending) = super::runtime::codex::question_control(&workspace, list) {
+            if let Some(question) = pending.as_array().and_then(|items| items.first()) {
+                let fields = question["questions"].as_array().unwrap();
+                assert_eq!(fields.len(), 1);
+                let field = fields.first().unwrap();
+                assert_eq!(field["secret"], false);
+                let option = field["options"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find_map(|option| {
+                        option["label"]
+                            .as_str()
+                            .filter(|name| name.eq_ignore_ascii_case("Indigo"))
+                    })
+                    .expect("model provided the requested option");
+                let field_id = field["id"].as_str().unwrap();
+                break json!({"operation":"question.answer","session_id":id,"turn_id":turn,
+                    "interaction_id":question["id"],"answers":{(field_id):option}});
+            }
+        }
+        let state = ledger.session_turn_state(id).unwrap();
+        assert_eq!(
+            state["active_turn"], turn,
+            "turn ended without native interaction: {state}"
+        );
+        assert!(Instant::now() < deadline, "no native interaction observed");
+        std::thread::sleep(Duration::from_millis(200));
+    };
+    assert_eq!(
+        super::runtime::codex::question_control(&workspace, answer.clone()).unwrap()["submitted"],
+        true
+    );
+    assert!(super::runtime::codex::question_control(&workspace, answer).is_err());
+    println!("native single-choice question answered once");
+
+    let deadline = Instant::now() + Duration::from_secs(90);
+    loop {
+        let state = ledger.session_turn_state(id).unwrap();
+        if state["active_turn"] == "" {
+            assert_eq!(
+                state["outcome"], "turn.completed",
+                "native terminal state: {state}"
+            );
+            let records = ledger.list_session_events(id, 0, 100).unwrap().0;
+            assert!(records
+                .iter()
+                .any(|record| record.event.turn_id.as_deref() == Some(turn)
+                    && record.event.event_type == "message.assistant"
+                    && record.event.payload["content"]
+                        .as_str()
+                        .is_some_and(|text| text.contains("HIMIND-QUESTION-INDIGO"))));
+            advance_conversation(id).expect("observe original queued request settling");
+            let settled = invoke("managed_request_get", &json!({"request_id":request})).unwrap();
+            assert_eq!(settled["result"]["state"], "completed");
+            println!("native final answer settled original turn with the expected marker");
+            break;
+        }
+        assert!(Instant::now() < deadline, "native turn did not settle");
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    let command = "live-codex-compact";
+    assert_eq!(
+        super::compact_conversation(id, command).unwrap()["delivery_state"],
+        "queued"
+    );
+    let deadline = Instant::now() + Duration::from_secs(90);
+    loop {
+        advance_conversation(id).unwrap();
+        let result = invoke("managed_request_get", &json!({"request_id":command})).unwrap();
+        if result["result"]["state"] == "completed" {
+            let compact_turn = result["request"]["payload"]["turn_id"].as_str().unwrap();
+            assert_ne!(compact_turn, turn);
+            let rows = ledger.list_session_events(id, 0, 100).unwrap().0;
+            assert!(rows
+                .iter()
+                .any(|row| row.event.turn_id.as_deref() == Some(compact_turn)
+                    && row.event.event_type == "context.compaction.completed"));
+            assert!(!rows
+                .iter()
+                .any(|row| row.event.turn_id.as_deref() == Some(compact_turn)
+                    && row.event.event_type == "message.user"));
+            println!("real compact turn {compact_turn} completed without creating a user message");
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "real compact did not settle: {result}"
+        );
+        std::thread::sleep(Duration::from_millis(200));
+    }
+}
+
+#[test]
+fn public_codex_interactions_are_answered_once_through_the_bound_native_owner() {
+    let environment = Environment::new();
+    let workspace = environment.root.join("codex-question");
+    std::fs::create_dir_all(&workspace).unwrap();
+    let workspace = crate::extension_workspace::display_path(&workspace);
+    let mut owner = PublishedHost(
+        Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "session_service::runtime::codex::tests::controller_fixture_child",
+            ])
+            .env("HIMIND_CODEX_CONTROLLER_TEST_WORKSPACE", &workspace)
+            .env("HIMIND_CODEX_FIXTURE_ACCESS", "workspace_write")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while !super::runtime::controller::is_available(crate::runtime::PROVIDER_CODEX, &workspace) {
+        assert!(owner.0.try_wait().unwrap().is_none());
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let created = invoke("managed_create", &json!({"workspace_root":workspace,
+        "runtime_provider":"personal.codex","execution_access":"workspace_write","request_id":"fixture-question-create"})).unwrap();
+    let id = created["session"]["session_id"].as_str().unwrap();
+    invoke(
+        "managed_send",
+        &json!({"session_id":id,"content":"fixture question","request_id":"fixture-question-send"}),
+    )
+    .unwrap();
+    advance_conversation(id).unwrap();
+    let list = json!({"operation":"question.list","session_id":id,"turn_id":"native-turn-1"});
+    let deadline = Instant::now() + Duration::from_secs(8);
+    let question = loop {
+        if let Ok(result) = super::runtime::codex::question_control(&workspace, list.clone()) {
+            if let Some(question) = result.get(0) {
+                break question.clone();
+            }
+        }
+        assert!(Instant::now() < deadline, "native question was not visible");
+        std::thread::sleep(Duration::from_millis(40));
+    };
+    let mut answer = json!({"operation":"question.answer","session_id":id,"turn_id":"wrong-turn",
+        "interaction_id":question["id"],"answers":{"direction":"Review"}});
+    assert!(super::runtime::codex::question_control(&workspace, answer.clone()).is_err());
+    answer["turn_id"] = json!("native-turn-1");
+    assert_eq!(
+        super::runtime::codex::question_control(&workspace, answer.clone()).unwrap()["submitted"],
+        true
+    );
+    assert!(super::runtime::codex::question_control(&workspace, answer).is_err());
+    let ledger = crate::store::local_runs::LocalRunLedger::open_default().unwrap();
+    let deadline = Instant::now() + Duration::from_secs(8);
+    loop {
+        let page = ledger.session_event_window(id, 0, "after", 20).unwrap();
+        let events = page["events"].as_array().unwrap();
+        if events
+            .iter()
+            .any(|row| row["event"]["event_type"] == "turn.completed")
+        {
+            assert_eq!(
+                events
+                    .iter()
+                    .filter(|row| row["event"]["payload"]["content"] == "answered in HiMind")
+                    .count(),
+                1
+            );
+            break;
+        }
+        assert!(Instant::now() < deadline, "native turn did not complete");
+        std::thread::sleep(Duration::from_millis(40));
+    }
+    invoke(
+        "managed_send",
+        &json!({"session_id":id,"content":"fixture approval","request_id":"fixture-approval-send"}),
+    )
+    .unwrap();
+    advance_conversation(id).unwrap();
+    let list = json!({"operation":"question.list","session_id":id,"turn_id":"native-turn-2"});
+    let deadline = Instant::now() + Duration::from_secs(8);
+    let approval = loop {
+        if let Ok(result) = super::runtime::codex::question_control(&workspace, list.clone()) {
+            if let Some(approval) = result.get(0) {
+                break approval.clone();
+            }
+        }
+        assert!(Instant::now() < deadline, "native approval was not visible");
+        std::thread::sleep(Duration::from_millis(40));
+    };
+    assert_eq!(approval["approval"]["detail"], "git status --short");
+    let mut decision = json!({"operation":"question.answer","session_id":id,"turn_id":"native-turn-2",
+        "interaction_id":approval["id"],"decision":"acceptForSession"});
+    assert!(super::runtime::codex::question_control(&workspace, decision.clone()).is_err());
+    decision["decision"] = json!("decline");
+    assert_eq!(
+        super::runtime::codex::question_control(&workspace, decision.clone()).unwrap()["submitted"],
+        true
+    );
+    assert!(super::runtime::codex::question_control(&workspace, decision).is_err());
+    let deadline = Instant::now() + Duration::from_secs(8);
+    loop {
+        let page = ledger.session_event_window(id, 0, "after", 30).unwrap();
+        if page["turn_state"]["outcome"] == "turn.completed"
+            && page["turn_state"]["turn_id"] == "native-turn-2"
+        {
+            assert!(page["events"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|row| row["event"]["payload"]["content"] == "command declined in HiMind"));
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "native approval turn did not complete"
+        );
+        std::thread::sleep(Duration::from_millis(40));
+    }
+    advance_conversation(id).unwrap();
+    let compact_id = "fixture-native-compact";
+    let compact = super::compact_conversation(id, compact_id).unwrap();
+    assert_eq!(compact["inbox_item"]["native_command"], "compact");
+    assert!(compact["turn_id"].is_null());
+    assert_eq!(
+        super::compact_conversation(id, compact_id).unwrap()["created"],
+        false
+    );
+    assert_eq!(
+        super::compact_conversation(id, "fixture-duplicate-compact")
+            .unwrap_err()
+            .to_string(),
+        "SESSION_COMPACTION_BUSY"
+    );
+    let pending_id = "fixture-post-compact-send";
+    invoke(
+        "managed_send",
+        &json!({"session_id":id,"request_id":pending_id,"content":"send after compaction"}),
+    )
+    .unwrap();
+    advance_conversation(id).unwrap();
+    let accepted = invoke("managed_request_get", &json!({"request_id":compact_id})).unwrap();
+    assert_eq!(accepted["request"]["operation"], "compact");
+    assert!(accepted["request"]["payload"]["turn_id"].is_null());
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        advance_conversation(id).unwrap();
+        let result = invoke("managed_request_get", &json!({"request_id":compact_id})).unwrap();
+        if result["result"]["state"] == "completed" {
+            assert_eq!(result["request"]["payload"]["turn_id"], "native-turn-3");
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "compaction did not settle: {result}"
+        );
+        std::thread::sleep(Duration::from_millis(40));
+    }
+    let events = ledger.list_session_events(id, 0, 100).unwrap().0;
+    let compact_completed = events
+        .iter()
+        .find(|row| row.event.event_type == "context.compaction.completed")
+        .unwrap()
+        .sequence;
+    assert!(!events
+        .iter()
+        .any(|row| row.event.turn_id.as_deref() == Some("native-turn-3")
+            && row.event.event_type == "message.user"));
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        advance_conversation(id).unwrap();
+        let events = ledger.list_session_events(id, 0, 100).unwrap().0;
+        if let Some(after) = events.iter().find(|row| {
+            row.event.turn_id.as_deref() == Some("native-turn-4")
+                && row.event.event_type == "turn.started"
+        }) {
+            assert!(after.sequence > compact_completed);
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the next FIFO item did not start"
+        );
+        std::thread::sleep(Duration::from_millis(40));
+    }
+}
+
+#[test]
+fn compaction_lost_reply_requires_native_evidence_before_fifo_resumes() {
+    use super::runtime::events::SessionRuntimeEvent;
+    let environment = Environment::new();
+    let workspace = crate::extension_workspace::display_path(&environment.root);
+    let ledger = crate::store::local_runs::LocalRunLedger::open_default().unwrap();
+    let reference = super::register_managed_session(
+        &ledger,
+        "personal.codex",
+        &workspace,
+        None,
+        "fixture-compaction-recovery",
+        None,
+    )
+    .unwrap();
+    let id = &reference.session_id;
+    let append = |turn: &str, event_type: &str| {
+        ledger
+            .append_session_event(&SessionRuntimeEvent {
+                runtime_provider: reference.runtime_provider.clone(),
+                provider_session_id: reference.provider_session_id.clone(),
+                provider_event_id: format!("{turn}-{event_type}"),
+                provider_sequence: None,
+                turn_id: Some(turn.into()),
+                event_type: event_type.into(),
+                occurred_at_ms: None,
+                payload: json!({}),
+            })
+            .unwrap()
+            .unwrap();
+    };
+    append("older", "turn.started");
+    append("older", "context.compaction.completed");
+    append("older", "turn.completed");
+    let command = "fixture-lost-compaction";
+    let context = json!({"native_command":"compact"});
+    let first = super::requests::enqueue(
+        &ledger,
+        &reference,
+        "/compact",
+        Some(command),
+        None,
+        &context,
+    )
+    .unwrap();
+    let item = first["inbox_item"]["item_id"].as_str().unwrap();
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64;
+    assert_eq!(
+        ledger
+            .claim_next_managed_session_inbox_item(id, "first-worker", now, 120, true)
+            .unwrap()
+            .unwrap()
+            .item_id,
+        item
+    );
+    ledger.prepare_managed_compaction(id, command).unwrap();
+    ledger
+        .settle_managed_session_inbox_claim(
+            id,
+            item,
+            "first-worker",
+            "delivery_unknown",
+            None,
+            None,
+        )
+        .unwrap();
+    let later = "fixture-later-message";
+    super::requests::enqueue(
+        &ledger,
+        &reference,
+        "after compact",
+        Some(later),
+        None,
+        &json!({}),
+    )
+    .unwrap();
+
+    let reopened = crate::store::local_runs::LocalRunLedger::new(ledger.path().to_path_buf());
+    let record = reopened.session_request(command).unwrap().unwrap();
+    assert_eq!(
+        super::requests::reconcile_compaction(&reopened, &record, false).unwrap()["request"]
+            ["state"],
+        "indeterminate"
+    );
+    assert!(reopened
+        .claim_next_managed_session_inbox_item(id, "second-worker", now, 120, true)
+        .unwrap()
+        .is_none());
+    assert!(reopened.resume_managed_session_inbox(id).is_err());
+    append("new", "turn.started");
+    append("new", "context.compaction.started");
+    assert_eq!(
+        super::requests::reconcile_compaction(&reopened, &record, false).unwrap()["result"]
+            ["state"],
+        "running"
+    );
+    assert!(reopened
+        .claim_next_managed_session_inbox_item(id, "second-worker", now, 120, true)
+        .unwrap()
+        .is_none());
+    append("new", "context.compaction.completed");
+    append("new", "turn.completed");
+    let accepted = reopened.session_request(command).unwrap().unwrap();
+    assert_eq!(
+        super::requests::reconcile_compaction(&reopened, &accepted, false).unwrap()["result"]
+            ["state"],
+        "completed"
+    );
+    assert_eq!(
+        reopened
+            .claim_next_managed_session_inbox_item(id, "second-worker", now, 120, true)
+            .unwrap()
+            .unwrap()
+            .request_id,
+        later
+    );
+}
+
+#[test]
+fn plugin_codex_question_is_bound_to_the_accepted_inbox_request() {
+    let environment = Environment::new();
+    let root = environment.root.join("plugin-codex-question");
+    std::fs::create_dir_all(&root).unwrap();
+    let workspace = crate::extension_workspace::display_path(&root);
+    let mut owner = PublishedHost(
+        Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "session_service::runtime::codex::tests::controller_fixture_child",
+            ])
+            .env("HIMIND_CODEX_CONTROLLER_TEST_WORKSPACE", &workspace)
+            .env("HIMIND_CODEX_EXPECT_PLUGIN_QUESTIONS", "1")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while !super::runtime::controller::is_available(crate::runtime::PROVIDER_CODEX, &workspace) {
+        assert!(owner.0.try_wait().unwrap().is_none());
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let prefix = crate::app::plugin_conversation::REQUEST_PREFIX;
+    let created = invoke(
+        "managed_create",
+        &json!({"workspace_root":workspace,
+        "runtime_provider":"personal.codex","execution_access":"text_suggestions",
+        "request_id":format!("{prefix}question-fixture-create")}),
+    )
+    .unwrap();
+    let reference: super::runtime::control::SessionRuntimeReference =
+        serde_json::from_value(created["session"].clone()).unwrap();
+    let ledger = crate::store::local_runs::LocalRunLedger::open_default().unwrap();
+    let id = &reference.session_id;
+    let request = format!("{prefix}question-fixture-send");
+    ledger
+        .enqueue_managed_session_message(
+            id,
+            &request,
+            &"b".repeat(64),
+            "fixture question",
+            None,
+            &json!({"plugin_id":"com.test.fixture"}),
+        )
+        .unwrap();
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64;
+    let claim = ledger
+        .claim_next_managed_session_inbox_item(id, "plugin-fixture-worker", now, 120, true)
+        .unwrap()
+        .unwrap();
+    let acknowledgement = super::provider::command(
+        &reference,
+        "message.inject",
+        &json!({"content":claim.content,"request_id":"fixture-plugin-native-1"}),
+    )
+    .unwrap();
+    let turn = acknowledgement["result"]["value"]["turn_id"]
+        .as_str()
+        .unwrap();
+    let mut list = json!({"operation":"question.list","session_id":id,"turn_id":turn});
+    let control = |body| super::runtime::codex::question_control(&workspace, body);
+    assert_eq!(
+        control(list.clone()).unwrap_err(),
+        "SESSION_INTERACTION_UNAVAILABLE"
+    );
+    list["plugin_request_id"] = json!(request);
+    assert_eq!(
+        control(list.clone()).unwrap_err(),
+        "SESSION_INTERACTION_EXPIRED"
+    );
+    assert!(ledger.settle_managed_session_inbox_claim(id, &claim.item_id, "plugin-fixture-worker", "accepted", Some(turn),
+        Some(&json!({"session":reference,"request_id":request,"provider_request_id":"fixture-plugin-native-1","turn_id":turn}))).unwrap());
+    let deadline = Instant::now() + Duration::from_secs(8);
+    let interaction = loop {
+        if let Ok(result) = control(list.clone()) {
+            if let Some(question) = result.get(0) {
+                break question["id"].clone();
+            }
+        }
+        assert!(Instant::now() < deadline, "plugin question was not visible");
+        std::thread::sleep(Duration::from_millis(40));
+    };
+    let mut answer = json!({"operation":"question.answer","session_id":id,"turn_id":turn,
+        "plugin_request_id":format!("{prefix}foreign-request"),"interaction_id":interaction,"answers":{"direction":"Review"}});
+    assert_eq!(
+        control(answer.clone()).unwrap_err(),
+        "SESSION_INTERACTION_EXPIRED"
+    );
+    answer["plugin_request_id"] = json!(request);
+    assert_eq!(control(answer.clone()).unwrap()["submitted"], true);
+    assert_eq!(control(answer).unwrap_err(), "SESSION_INTERACTION_EXPIRED");
+    let deadline = Instant::now() + Duration::from_secs(8);
+    loop {
+        let page = ledger.session_event_window(id, 0, "after", 20).unwrap();
+        if page["turn_state"]["outcome"] == "turn.completed" {
+            assert!(page["events"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|row| row["event"]["payload"]["content"] == "answered in HiMind"));
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "plugin question did not resume its turn"
+        );
+        std::thread::sleep(Duration::from_millis(40));
+    }
+}
+
+#[test]
 fn public_codex_sessions_reuse_protected_cross_process_owner_and_persist_native_turn_identity() {
     let environment = Environment::new();
     let workspace = environment.root.join("跨客户端 Codex workspace");
@@ -798,15 +2176,41 @@ fn public_codex_sessions_reuse_protected_cross_process_owner_and_persist_native_
         &json!({"session_id":id,"content":"first","request_id":"cross-client-first"}),
     )
     .unwrap();
-    assert_eq!(first["turn_id"], "native-turn-1");
-    assert_eq!(
-        invoke(
-            "managed_send",
-            &json!({"session_id":id,"content":"first","request_id":"cross-client-first"})
-        )
-        .unwrap(),
-        first
+    assert_eq!(first["delivery_state"], "queued");
+    assert!(first["turn_id"].is_null());
+    let gateway = crate::capability::service::CapabilityGateway::new(
+        crate::Options::from_env(),
+        Default::default(),
     );
+    let supervisor = crate::app::conversation_worker::start(gateway, false).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(8);
+    let accepted_first = loop {
+        let request = invoke(
+            "managed_request_get",
+            &json!({"request_id":"cross-client-first"}),
+        )
+        .unwrap();
+        if request["request"]["state"] == "accepted" {
+            break request;
+        }
+        assert!(Instant::now() < deadline, "{request}");
+        std::thread::sleep(Duration::from_millis(100));
+    };
+    drop(supervisor);
+    assert_eq!(
+        accepted_first["request"]["payload"]["turn_id"],
+        "native-turn-1"
+    );
+    let duplicate = invoke(
+        "managed_send",
+        &json!({"session_id":id,"content":"first","request_id":"cross-client-first"}),
+    )
+    .unwrap();
+    assert_eq!(
+        duplicate["inbox_item"]["item_id"],
+        first["inbox_item"]["item_id"]
+    );
+    assert_eq!(duplicate["created"], false);
     let steer = json!({
         "session_id": id,
         "content": "append to the first turn",
@@ -852,13 +2256,53 @@ fn public_codex_sessions_reuse_protected_cross_process_owner_and_persist_native_
         &json!({"session_id":id,"expected_turn_id":"native-turn-1"}),
     )
     .unwrap();
+    invoke("managed_reconcile", &json!({"session_id":id})).unwrap();
+    let paused = invoke("managed_inbox_list", &json!({"session_id":id})).unwrap();
+    assert_eq!(paused["paused_reason"], "interrupted");
     let second = invoke(
         "managed_send",
         &json!({"session_id":id,"content":"second","request_id":"cross-client-second"}),
     )
     .unwrap();
-    assert_eq!(second["turn_id"], "native-turn-2");
+    assert_eq!(second["delivery_state"], "queued");
+    assert!(second["turn_id"].is_null());
+    let canceled = invoke(
+        "managed_send",
+        &json!({"session_id":id,"content":"cancel this","request_id":"cross-client-cancel"}),
+    )
+    .unwrap();
+    advance_conversation(id).unwrap();
+    assert_eq!(
+        invoke(
+            "managed_request_get",
+            &json!({"request_id":"cross-client-second"})
+        )
+        .unwrap()["request"]["state"],
+        "queued"
+    );
+    assert_eq!(
+        invoke("managed_update", &json!({"session_id":id,"deleted":true}))
+            .unwrap_err()
+            .to_string(),
+        "SESSION_DELETE_BUSY"
+    );
+    invoke(
+        "managed_inbox_cancel",
+        &json!({"session_id":id,"item_id":canceled["inbox_item"]["item_id"],"revision":1}),
+    )
+    .unwrap();
+    invoke("managed_inbox_resume", &json!({"session_id":id})).unwrap();
+    advance_conversation(id).unwrap();
     invoke("managed_reconcile", &json!({"session_id":id})).unwrap();
+    let second_result = invoke(
+        "managed_request_get",
+        &json!({"request_id":"cross-client-second"}),
+    )
+    .unwrap();
+    assert_eq!(
+        second_result["request"]["payload"]["turn_id"],
+        "native-turn-2"
+    );
     let snapshot = invoke("managed_snapshot", &json!({"session_id":id})).unwrap();
     let messages = snapshot["snapshot"]["result"]["value"]["messages"]
         .as_array()
@@ -873,7 +2317,10 @@ fn public_codex_sessions_reuse_protected_cross_process_owner_and_persist_native_
     // so the public contract must include an explicit empty recovery result.
     assert!(request.get("recovery_message").is_some());
     assert!(request["recovery_message"].is_null());
-    assert_eq!(request["request"]["payload"], first);
+    assert_eq!(
+        request["request"]["payload"],
+        accepted_first["request"]["payload"]
+    );
     for content in [&steer["content"], &uncertain["content"]] {
         let matching: Vec<_> = messages
             .iter()
@@ -886,7 +2333,7 @@ fn public_codex_sessions_reuse_protected_cross_process_owner_and_persist_native_
         invoke("managed_get", &json!({"session_id":id})).unwrap()["runtime_capabilities"].clone();
     assert_eq!(capabilities["supports_turn_interrupt"], true);
     assert_eq!(capabilities["supports_turn_steer"], true);
-    assert_eq!(capabilities["supports_message_queue"], false);
+    assert_eq!(capabilities["supports_message_queue"], true);
     assert_eq!(capabilities["supports_image_context"], cfg!(windows));
     let events = invoke("managed_events", &json!({"session_id":id})).unwrap();
     assert_eq!(events["events"].as_array().unwrap().len(), 9);
@@ -896,14 +2343,14 @@ fn public_codex_sessions_reuse_protected_cross_process_owner_and_persist_native_
         crate::runtime::PROVIDER_CODEX,
         &workspace_ref
     ));
-    // Accepted receipts remain available after the native owner exits.
+    let after_owner_exit = invoke(
+        "managed_request_get",
+        &json!({"request_id":"cross-client-second"}),
+    )
+    .unwrap();
     assert_eq!(
-        invoke(
-            "managed_send",
-            &json!({"session_id":id,"content":"second","request_id":"cross-client-second"})
-        )
-        .unwrap(),
-        second
+        after_owner_exit["request"]["payload"],
+        second_result["request"]["payload"]
     );
     let unavailable_capabilities =
         invoke("managed_get", &json!({"session_id":id})).unwrap()["runtime_capabilities"].clone();
@@ -955,8 +2402,10 @@ fn public_codex_foreign_write_lease_is_rejected_persisted_and_not_replayed() {
     let ledger = crate::store::local_runs::LocalRunLedger::open_default().unwrap();
     let rejected =
         json!({"session_id":id,"content":"must not dispatch","request_id":"codex-lease-rejected"});
+    let admission = invoke("managed_send", &rejected).unwrap();
+    assert_eq!(admission["delivery_state"], "queued");
     assert_eq!(
-        invoke("managed_send", &rejected).unwrap_err().to_string(),
+        advance_conversation(id).unwrap_err(),
         "CODEX_WORKSPACE_WRITE_BUSY"
     );
     assert_eq!(
@@ -980,10 +2429,13 @@ fn public_codex_foreign_write_lease_is_rejected_persisted_and_not_replayed() {
         assert!(Instant::now() < release_deadline);
         std::thread::sleep(Duration::from_millis(10));
     }
+    let duplicate = invoke("managed_send", &rejected).unwrap();
     assert_eq!(
-        invoke("managed_send", &rejected).unwrap_err().to_string(),
-        "SESSION_REQUEST_REJECTED"
+        duplicate["inbox_item"]["item_id"],
+        admission["inbox_item"]["item_id"]
     );
+    assert_eq!(duplicate["created"], false);
+    invoke("managed_inbox_resume", &json!({"session_id":id})).unwrap();
     assert_eq!(
         invoke(
             "managed_request_reconcile",
@@ -1004,7 +2456,14 @@ fn public_codex_foreign_write_lease_is_rejected_persisted_and_not_replayed() {
         "request_id":"codex-lease-after-release"}),
     )
     .unwrap();
-    assert_eq!(accepted["turn_id"], "native-turn-1");
+    assert_eq!(accepted["delivery_state"], "queued");
+    advance_conversation(id).unwrap();
+    let confirmed = invoke(
+        "managed_request_get",
+        &json!({"request_id":"codex-lease-after-release"}),
+    )
+    .unwrap();
+    assert_eq!(confirmed["request"]["payload"]["turn_id"], "native-turn-1");
     invoke(
         "managed_interrupt",
         &json!({"session_id":id,"expected_turn_id":"native-turn-1"}),

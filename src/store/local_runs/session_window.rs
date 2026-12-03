@@ -3,6 +3,9 @@ use super::*;
 use crate::session_service::runtime::events::SessionEventRecord;
 use serde_json::json;
 
+const VISIBLE_TURN: &str = "NOT EXISTS(SELECT 1 FROM managed_session_reverted_turns r
+    WHERE r.session_id=e.session_id AND r.turn_id=json_extract(e.payload_json,'$.turn_id'))";
+
 pub(super) fn head(connection: &Connection, id: &str) -> Result<u64, Box<dyn Error>> {
     if !connection.query_row(
         "SELECT EXISTS(SELECT 1 FROM managed_sessions WHERE session_id=?1)",
@@ -24,17 +27,21 @@ pub(super) fn turn_state(
     head: u64,
 ) -> Result<Value, Box<dyn Error>> {
     let start: Option<(u64, Option<String>)> = connection.query_row(
-        "SELECT sequence,json_extract(payload_json,'$.turn_id') FROM managed_session_events
-         WHERE session_id=?1 AND sequence<=?2 AND json_extract(payload_json,'$.event_type')='turn.started'
+        "SELECT sequence,json_extract(payload_json,'$.turn_id') FROM managed_session_events e
+         WHERE e.session_id=?1 AND sequence<=?2 AND json_extract(payload_json,'$.event_type')='turn.started'
+         AND NOT EXISTS(SELECT 1 FROM managed_session_reverted_turns r
+             WHERE r.session_id=e.session_id AND r.turn_id=json_extract(e.payload_json,'$.turn_id'))
          ORDER BY sequence DESC LIMIT 1", params![id,head], |row| Ok((row.get(0)?,row.get(1)?)),
     ).optional()?;
     let (started, turn) = start.unwrap_or((0, None));
     let terminal: Option<(String,Option<String>)> = connection.query_row(
         "SELECT json_extract(payload_json,'$.event_type'),
          CASE WHEN json_extract(payload_json,'$.payload.outcome') IN ('unknown','authentication_required')
-         THEN json_extract(payload_json,'$.payload.outcome') ELSE NULL END FROM managed_session_events
-         WHERE session_id=?1 AND sequence>?2 AND sequence<=?3
+         THEN json_extract(payload_json,'$.payload.outcome') ELSE NULL END FROM managed_session_events e
+         WHERE e.session_id=?1 AND sequence>?2 AND sequence<=?3
          AND (?4 IS NULL OR json_extract(payload_json,'$.turn_id')=?4)
+         AND NOT EXISTS(SELECT 1 FROM managed_session_reverted_turns r
+             WHERE r.session_id=e.session_id AND r.turn_id=json_extract(e.payload_json,'$.turn_id'))
          AND json_extract(payload_json,'$.event_type') IN ('turn.completed','turn.canceled','turn.failed')
          ORDER BY sequence DESC LIMIT 1",params![id,started,head,turn],|row| Ok((row.get(0)?,row.get(1)?)),
     ).optional()?;
@@ -80,9 +87,10 @@ impl LocalRunLedger {
         } else {
             position
         };
+        let visible = format!("e.session_id=?1 AND {VISIBLE_TURN}");
         let mut statement=transaction.prepare(&format!(
-            "SELECT sequence,observed_at,payload_json FROM managed_session_events
-             WHERE session_id=?1 AND sequence {comparison} ?2 AND sequence<=?3 ORDER BY sequence {order} LIMIT ?4"
+            "SELECT sequence,observed_at,payload_json FROM managed_session_events e
+             WHERE {visible} AND sequence {comparison} ?2 AND sequence<=?3 ORDER BY sequence {order} LIMIT ?4"
         ))?;
         let mut events = Vec::new();
         for row in statement.query_map(params![id, boundary, head, limit as u64], |row| {
@@ -112,13 +120,69 @@ impl LocalRunLedger {
             .last()
             .map(|event| event.sequence)
             .unwrap_or(position);
-        let has_previous: bool=transaction.query_row("SELECT EXISTS(SELECT 1 FROM managed_session_events WHERE session_id=?1 AND sequence<?2)",params![id,first],|row|row.get(0))?;
-        let has_more: bool=transaction.query_row("SELECT EXISTS(SELECT 1 FROM managed_session_events WHERE session_id=?1 AND sequence>?2 AND sequence<=?3)",params![id,last,head],|row|row.get(0))?;
+        let has_previous: bool=transaction.query_row(&format!("SELECT EXISTS(SELECT 1 FROM managed_session_events e WHERE {visible} AND sequence<?2)"),params![id,first],|row|row.get(0))?;
+        let has_more: bool=transaction.query_row(&format!("SELECT EXISTS(SELECT 1 FROM managed_session_events e WHERE {visible} AND sequence>?2 AND sequence<=?3)"),params![id,last,head],|row|row.get(0))?;
+        let history_revision = super::session_history_revert::history_revision(&transaction, id)?;
         let state = turn_state(&transaction, id, head)?;
         transaction.commit()?;
         Ok(
-            json!({"events":events,"cursor":format!("{id}:{last}"),"previous_cursor":format!("{id}:{first}"),"has_more":has_more,"has_previous":has_previous,"head_sequence":head,"turn_state":state}),
+            json!({"events":events,"cursor":format!("{id}:{last}"),"previous_cursor":format!("{id}:{first}"),"has_more":has_more,"has_previous":has_previous,"head_sequence":head,"history_revision":history_revision,"turn_state":state}),
         )
+    }
+
+    pub(crate) fn search_project_messages(
+        &self,
+        project: &str,
+        query: &str,
+        before: Option<i64>,
+    ) -> Result<Value, Box<dyn Error>> {
+        const PAGE_SIZE: usize = 50;
+        let query = query.trim().to_lowercase();
+        if query.is_empty() || query.chars().count() > 200 || before.is_some_and(|id| id < 1) {
+            return Err("SESSION_MESSAGE_SEARCH_INVALID".into());
+        }
+        let connection = self.connection()?;
+        let mut statement = connection.prepare(&format!(
+            "SELECT e.rowid,e.session_id,e.sequence,coalesce(o.title,'新对话'),
+                json_extract(e.payload_json,'$.payload.content') AS text
+             FROM managed_session_events e
+             JOIN managed_sessions s ON s.session_id=e.session_id
+             LEFT JOIN managed_session_organization o ON o.session_id=e.session_id
+             WHERE s.project_id=?1 AND s.runtime_provider<>'himind.builtin'
+               AND (?2 IS NULL OR e.rowid<?2)
+               AND json_extract(e.payload_json,'$.event_type') IN ('message.user','message.assistant')
+               AND typeof(text)='text' AND {VISIBLE_TURN}
+               AND NOT EXISTS(SELECT 1 FROM managed_session_deletions d WHERE d.session_id=e.session_id)
+               AND NOT EXISTS(SELECT 1 FROM managed_personal_chat_profiles p WHERE p.session_id=e.session_id)
+             ORDER BY e.rowid DESC"
+        ))?;
+        let mut rows = statement.query(params![project, before])?;
+        let mut matches = Vec::new();
+        let mut last = None;
+        let mut more = false;
+        while let Some(row) = rows.next()? {
+            let content = row.get_ref(4)?.as_str()?;
+            let folded = content.to_lowercase();
+            let Some(offset) = folded.find(&query) else {
+                continue;
+            };
+            if matches.len() == PAGE_SIZE {
+                more = true;
+                break;
+            }
+            let center = folded[..offset].chars().count();
+            let snippet = content
+                .chars()
+                .skip(center.saturating_sub(48))
+                .take(160)
+                .collect::<String>();
+            last = Some(row.get::<_, i64>(0)?);
+            matches.push(
+                json!({"session_id":row.get::<_, String>(1)?, "sequence":row.get::<_, u64>(2)?,
+                "title":row.get::<_, String>(3)?, "snippet":snippet}),
+            );
+        }
+        Ok(json!({"matches":matches,"next_before":last.filter(|_| more)}))
     }
 }
 
@@ -128,6 +192,63 @@ mod tests {
     use crate::session_service::runtime::{
         control::SessionRuntimeReference, events::SessionRuntimeEvent,
     };
+
+    #[test]
+    fn project_message_search_paginates_and_excludes_reverted_deleted_and_foreign_events() {
+        let root = std::env::temp_dir().join(format!(
+            "himind-message-find-{}-{}",
+            std::process::id(),
+            super::super::unix_now_i64()
+        ));
+        let ledger = LocalRunLedger::new(root.join(LOCAL_RUN_DB_FILE));
+        let mut connection = ledger.connection().unwrap();
+        let transaction = connection.transaction().unwrap();
+        for (session, project) in [
+            ("managed:source", "fixture"),
+            ("managed:foreign", "other"),
+            ("managed:deleted", "fixture"),
+        ] {
+            transaction.execute(
+                "INSERT INTO managed_sessions(session_id,runtime_provider,provider_session_id,project_id,created_at,updated_at)
+                 VALUES(?1,'personal.codex',?1,?2,'1','1')", params![session, project],
+            ).unwrap();
+            let count = if session == "managed:source" { 53 } else { 1 };
+            for sequence in 1..=count {
+                let event = json!({"event_type":"message.assistant", "turn_id":format!("turn-{sequence}"),
+                    "payload":{"content":format!("结果 ÉCLAIR {sequence}")}});
+                transaction.execute(
+                    "INSERT INTO managed_session_events(session_id,sequence,provider_event_id,observed_at,payload_json)
+                     VALUES(?1,?2,CAST(?2 AS TEXT),'1',?3)", params![session,sequence,event.to_string()],
+                ).unwrap();
+            }
+        }
+        transaction.execute("INSERT INTO managed_session_reverted_turns VALUES('managed:source','turn-53','revert')", []).unwrap();
+        transaction
+            .execute(
+                "INSERT INTO managed_session_deletions(session_id) VALUES('managed:deleted')",
+                [],
+            )
+            .unwrap();
+        transaction.commit().unwrap();
+        drop(connection);
+        let first = ledger
+            .search_project_messages("fixture", "éclair", None)
+            .unwrap();
+        assert_eq!(first["matches"].as_array().unwrap().len(), 50);
+        assert_eq!(first["matches"][0]["sequence"], 52);
+        assert!(first["matches"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|row| row["session_id"] == "managed:source"));
+        let last = ledger
+            .search_project_messages("fixture", "éclair", first["next_before"].as_i64())
+            .unwrap();
+        assert_eq!(last["matches"].as_array().unwrap().len(), 2);
+        assert_eq!(last["matches"][1]["sequence"], 1);
+        assert!(last["next_before"].is_null());
+        std::fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn thousand_event_windows_stay_bounded_with_stable_backfill_live_append_and_independent_turn_state(

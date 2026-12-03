@@ -20,8 +20,16 @@ use crate::approval::manager::ApprovalManager;
 use crate::store::types::LocalWorkerStatus;
 use crate::Options;
 
+#[path = "git_workspaces.rs"]
+mod git_workspaces;
 #[path = "managed_sessions.rs"]
 mod managed_sessions;
+#[path = "work_catalog.rs"]
+mod work_catalog;
+#[cfg(windows)]
+pub(crate) mod workspace_browser_native;
+#[cfg(windows)]
+mod workspace_terminal;
 
 /// WebView2 页面加载阶段。静态配置窗口由 Tauri 在 setup 之前创建，创建失败时
 /// 旧版本只有一个永远存在的 `WebviewWindow` 句柄，既没有错误也没有页面事件。
@@ -158,6 +166,9 @@ pub(crate) fn run_tauri_app(options: Options) -> Result<(), Box<dyn std::error::
     }
 
     let builder = tauri::Builder::default()
+        .plugin(super::conversation_worker::plugin(
+            state.capability_gateway.clone(),
+        ))
         .plugin(super::personal_im::plugin(state.capability_gateway.clone()));
     // 单实例键 = identifier + profile（见 app::single_instance）：生产 profile 与
     // 历史键逐字一致，其它 profile 各占一个键，开发实例与已安装产品互不顶替。
@@ -238,6 +249,11 @@ pub(crate) fn run_tauri_app(options: Options) -> Result<(), Box<dyn std::error::
                 api.prevent_close();
                 let _ = window.hide();
             }
+            #[cfg(windows)]
+            ("main", WindowEvent::Destroyed) => {
+                workspace_browser_native::close_all();
+                workspace_terminal::stop_all();
+            }
             ("approval-popup", WindowEvent::CloseRequested { api, .. }) => {
                 api.prevent_close();
                 let _ = window.hide();
@@ -246,6 +262,9 @@ pub(crate) fn run_tauri_app(options: Options) -> Result<(), Box<dyn std::error::
                 if label.starts_with("plugin-view-") =>
             {
                 api.prevent_close();
+                if super::plugin_view_host::close_container(window.app_handle().clone(), label.to_string()) {
+                    return;
+                }
                 let plugin_window = window.clone();
                 thread::spawn(move || {
                     thread::sleep(Duration::from_millis(20));
@@ -382,6 +401,11 @@ pub(crate) fn run_tauri_app(options: Options) -> Result<(), Box<dyn std::error::
             super::commands::open_agent_directory,
             super::commands::show_main_window,
             super::commands::open_settings_window,
+            super::commands::get_appearance_preferences,
+            super::commands::patch_appearance_preferences,
+            work_catalog::get_work_actions_snapshot,
+            work_catalog::get_work_conversations_page,
+            work_catalog::get_work_result_links_snapshot,
             super::commands::window_start_dragging,
             super::commands::window_minimize,
             super::commands::window_toggle_maximize,
@@ -694,10 +718,13 @@ pub(crate) fn run_tauri_app(options: Options) -> Result<(), Box<dyn std::error::
             super::commands::create_plugin_view_shortcut,
             super::commands::close_plugin_view,
             super::plugin_view_shell::plugin_view_window_action,
+            super::plugin_view_host::plugin_view_host,
+            super::plugin_view_host::plugin_view_self,
             super::commands::get_plugin_view_context,
             super::commands::get_plugin_view_schedule_reference_counts,
             super::commands::pick_workspace_directory,
             super::commands::invoke_plugin_view_capability,
+            super::commands::cancel_plugin_view_capability,
         ])
         .setup(move |app| {
             crate::app::crash::record_event(
@@ -804,7 +831,9 @@ pub(crate) fn run_tauri_app(options: Options) -> Result<(), Box<dyn std::error::
                 show_main_window(app.handle());
             }
             if let Some(launch) = initial_plugin_view.as_ref() {
-                open_plugin_view(app.handle(), &launch.plugin_id, &launch.view_id)?;
+                let handle=app.handle().clone();
+                let plugin=launch.plugin_id.clone(); let view=launch.view_id.clone();
+                thread::spawn(move|| { let _=open_plugin_view(&handle,&plugin,&view); });
             } else if let Some(target) = initial_open_target {
                 open_agent_open_target(app.handle(), target);
             }
@@ -812,6 +841,8 @@ pub(crate) fn run_tauri_app(options: Options) -> Result<(), Box<dyn std::error::
         });
 
     let run_result = builder.run(tauri::generate_context!());
+    #[cfg(windows)]
+    workspace_terminal::stop_all();
     match &run_result {
         Ok(()) => crate::app::crash::record_event("info", "界面已退出"),
         Err(error) => {
@@ -844,7 +875,9 @@ fn create_main_window(
     };
     let window_builder =
         WebviewWindowBuilder::new(app, "main", WebviewUrl::App("index.html".into()))
+            .initialization_script(crate::store::appearance::initialization_script())
             .title("HiMind Agent")
+            .disable_drag_drop_handler()
             .inner_size(1280.0, 820.0)
             .min_inner_size(MAIN_WINDOW_MIN_WIDTH, MAIN_WINDOW_MIN_HEIGHT)
             .visible(false)
@@ -1135,6 +1168,15 @@ fn setup_tray(app: &tauri::App, port: u16) -> Result<(), Box<dyn std::error::Err
                 }
             }
             "quit" => {
+                if let Err(error) = super::plugin_view_host::guard_exit() {
+                    thread::spawn(move || {
+                        rfd::MessageDialog::new()
+                            .set_title("有未保存的更改")
+                            .set_description(&error)
+                            .show();
+                    });
+                    return;
+                }
                 app.exit(0);
             }
             "check-update" => {
@@ -1471,6 +1513,56 @@ pub(crate) fn open_settings_window(
     tab: Option<&str>,
     ai_tab: Option<&str>,
 ) -> Result<(), String> {
+    open_settings_window_at_field(app, panel, section, tab, ai_tab, None)
+}
+
+fn settings_field_id(value: Option<&str>) -> Result<Option<&str>, String> {
+    match value {
+        None | Some("") => Ok(None),
+        Some(value)
+            if value.len() <= 80
+                && value.bytes().all(|byte| {
+                    byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-'
+                }) =>
+        {
+            Ok(Some(value))
+        }
+        _ => Err("SETTINGS_FIELD_INVALID".into()),
+    }
+}
+
+#[cfg(test)]
+mod settings_field_tests {
+    use super::settings_field_id;
+    #[test]
+    fn field_target_is_bounded_data_for_both_bootstrap_and_existing_window() {
+        assert_eq!(
+            settings_field_id(Some("visual-style")).unwrap(),
+            Some("visual-style")
+        );
+        assert_eq!(settings_field_id(None).unwrap(), None);
+        assert_eq!(settings_field_id(Some("")).unwrap(), None);
+        for invalid in [
+            "../secret",
+            "a\nfield",
+            "<script>",
+            "UpperCase",
+            &"a".repeat(81),
+        ] {
+            assert!(settings_field_id(Some(invalid)).is_err());
+        }
+    }
+}
+
+pub(crate) fn open_settings_window_at_field(
+    app: &tauri::AppHandle,
+    panel: Option<&str>,
+    section: Option<&str>,
+    tab: Option<&str>,
+    ai_tab: Option<&str>,
+    field: Option<&str>,
+) -> Result<(), String> {
+    let field = settings_field_id(field)?;
     let panel = match panel.unwrap_or("settings") {
         "settings" | "ai" | "logs" => panel.unwrap_or("settings"),
         _ => "settings",
@@ -1483,6 +1575,7 @@ pub(crate) fn open_settings_window(
             matches!(
                 *value,
                 "accounts"
+                    | "appearance"
                     | "ai"
                     | "services"
                     | "automation"
@@ -1490,6 +1583,10 @@ pub(crate) fn open_settings_window(
                     | "general"
                     | "tooling"
                     | "diagnostics"
+                    | "environment"
+                    | "notifications"
+                    | "channels"
+                    | "data"
                     | "remote"
                     | "remote-tools"
                     | "connectors"
@@ -1505,6 +1602,7 @@ pub(crate) fn open_settings_window(
             matches!(
                 *value,
                 "connectors"
+                    | "outbound"
                     | "remote-clients"
                     | "personal-im"
                     | "tools"
@@ -1512,14 +1610,15 @@ pub(crate) fn open_settings_window(
                     | "backup"
                     | "logs"
                     | "storage"
+                    | "status"
+                    | "environment"
             )
         })
         .unwrap_or("");
     let ai_tab = ai_tab
-        .filter(|value| matches!(*value, "mcp" | "services" | "routes" | "acp"))
+        .filter(|value| matches!(*value, "mcp" | "services" | "gateway" | "routes" | "acp"))
         .unwrap_or("mcp");
-    let payload =
-        serde_json::json!({ "panel": panel, "section": section, "tab": tab, "aiTab": ai_tab });
+    let payload = serde_json::json!({ "panel": panel, "section": section, "tab": tab, "aiTab": ai_tab, "field":field });
 
     if let Some(window) = app.get_webview_window("settings") {
         window
@@ -1537,6 +1636,7 @@ pub(crate) fn open_settings_window(
     // single signal.
     let bootstrap = serde_json::to_string(&payload).map_err(|error| error.to_string())?;
     WebviewWindowBuilder::new(app, "settings", WebviewUrl::App("index.html".into()))
+        .initialization_script(crate::store::appearance::initialization_script())
         .on_navigation(super::personal_im::is_settings_document)
         .initialization_script(format!("window.__HIMIND_SETTINGS_WINDOW__ = {bootstrap};"))
         .title("HiMind Agent 设置")
@@ -1606,6 +1706,14 @@ pub(crate) fn open_plugin_view(
     plugin_id: &str,
     view_id: &str,
 ) -> Result<(), String> {
+    super::plugin_view_host::open_standalone(app, plugin_id, view_id)
+}
+
+pub(crate) fn create_plugin_view(
+    app: &tauri::AppHandle,
+    plugin_id: &str,
+    view_id: &str,
+) -> Result<(), String> {
     let Some((plugin, view, entry)) =
         crate::capability::plugin::plugin_view_entry(plugin_id, view_id)
             .map_err(|error| error.to_string())?
@@ -1613,18 +1721,17 @@ pub(crate) fn open_plugin_view(
         return Err(format!("plugin view not found: {plugin_id}/{view_id}"));
     };
     let label = plugin_view_window_label(plugin_id, view_id);
-    if let Some(window) = app.get_webview_window(&label) {
+    if let Some(view) = app.get_webview(&label) {
+        let window = view.window();
         let _ = window.unminimize();
         // 页面里 window.close() 关掉窗口后，Tauri 有时仍留有窗口对象且 is_visible()
         // 仍返回 true；此时 show/reload 都是空操作，再点导航看起来像“打不开”。
         // 用一次 eval 确认 webview 还活着，不活就销毁重建。
-        let alive = window.is_visible().unwrap_or(false) && window.eval("void 0").is_ok();
+        let alive = view.eval("void 0").is_ok();
         if alive {
             let _ = window.show();
             let _ = window.set_focus();
-            // 插件源码可能在窗口保持打开期间被重新构建；再次打开同一视图时
-            // 必须重新加载，否则开发者和用户会继续看到旧页面。
-            let _ = window.reload();
+            let _ = view.set_focus();
             return Ok(());
         }
         let _ = window.destroy();
@@ -1644,36 +1751,47 @@ pub(crate) fn open_plugin_view(
         plugin.id, view.id, relative_entry
     );
     let plugin_log_name = format!("{}/{}", plugin.id, view.id);
-    WebviewWindowBuilder::new(
+    let builder = WebviewWindowBuilder::new(
         app,
         &label,
         WebviewUrl::CustomProtocol(resource.parse().map_err(|_| "plugin view URL is invalid")?),
-    )
-    .title(&view.title)
-    .inner_size(1100.0, 760.0)
-    .min_inner_size(480.0, 360.0)
-    .decorations(false)
-    .background_color(tauri::window::Color(245, 246, 244, 255))
-    .initialization_script(super::plugin_view_shell::initialization_script(
-        &plugin, &view,
-    ))
-    .resizable(true)
-    .on_navigation(crate::capability::plugin::is_plugin_ui_navigation)
-    .on_page_load(move |window, payload| {
-        if let Some(state) = window.app_handle().try_state::<AgentState>() {
-            state.approval_manager.add_log(
-                "info",
-                &format!(
-                    "插件窗口页面 {:?}: {} ({plugin_log_name})",
-                    payload.event(),
-                    payload.url()
-                ),
-            );
-        }
-    })
-    .build()
-    .map(|_| ())
-    .map_err(|error| error.to_string())
+    );
+    // Reuse the main window's Wry context key as well as WebView2's profile.
+    // A second context with the same environment override can fail native
+    // creation asynchronously while leaving a phantom Tauri resource behind.
+    let builder = if let Some(directory) = crate::store::paths::explicit_webview_user_data_dir() {
+        builder.data_directory(directory)
+    } else {
+        builder
+    };
+    builder
+        .title(&view.title)
+        .inner_size(1100.0, 760.0)
+        .min_inner_size(480.0, 360.0)
+        .decorations(false)
+        .background_color(tauri::window::Color(245, 246, 244, 255))
+        .initialization_script(super::plugin_view_shell::initialization_script(
+            &plugin, &view,
+        ))
+        .resizable(true)
+        .visible(view.presentation.is_none())
+        .focused(view.presentation.is_none())
+        .on_navigation(crate::capability::plugin::is_plugin_ui_navigation)
+        .on_page_load(move |window, payload| {
+            if let Some(state) = window.app_handle().try_state::<AgentState>() {
+                state.approval_manager.add_log(
+                    "info",
+                    &format!(
+                        "插件窗口页面 {:?}: {} ({plugin_log_name})",
+                        payload.event(),
+                        payload.url()
+                    ),
+                );
+            }
+        })
+        .build()
+        .map(|_| ())
+        .map_err(|error| error.to_string())
 }
 
 /// Compatibility for host paths that used to stop the embedded runtime.

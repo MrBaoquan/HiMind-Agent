@@ -1,0 +1,65 @@
+import assert from 'node:assert/strict';
+import { createRequire } from 'node:module';
+import { dirname, resolve } from 'node:path';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+import { writeFileSync } from 'node:fs';
+import { createServer } from 'vite';
+import react from '@vitejs/plugin-react';
+import { createRuntime } from './remediation/service-ui-runtime.mjs';
+const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
+const runtime = createRuntime('dashboard-history', { shortTemporary: true });
+const require = createRequire(import.meta.url);
+const { chromium } = process.env.PLAYWRIGHT_MODULE ? await import(pathToFileURL(process.env.PLAYWRIGHT_MODULE).href) : require('playwright');
+const server = await createServer({ root, cacheDir: runtime.cache, configFile: false, plugins: [react()], server: { host: '127.0.0.1', port: 0 } });
+await server.listen();
+const browser = await chromium.launch({ headless: true, channel: 'msedge' });
+const page = await browser.newPage({ viewport: { width: 1013, height: 680 } });
+const checks = [], matrix = [], errors = [];
+page.on('pageerror', error => errors.push(error.message));
+const workRows = () => page.locator('.work-page:visible [data-work-id]');
+try {
+  await page.goto(`http://127.0.0.1:${server.httpServer.address().port}/scripts/fixtures/dashboard-history.html`, { timeout: 120000, waitUntil: 'domcontentloaded' });
+  await page.locator('[data-work-id="dashboard-task:A:same-id"]').waitFor();
+  assert.equal(await workRows().count(), 3);
+  await page.locator('[data-work-id="dashboard-task:A:same-id"]').click();
+  await page.locator('.mission-detail').getByText('工作台 A 的原始执行记录', { exact: true }).waitFor();
+  assert.equal(await page.locator('.mission-detail h2').innerText(), '工作台 A 任务');
+  await page.getByRole('button', { name: '返回任务列表', exact: true }).click();
+  assert.equal(await page.locator('[data-task-id]').count(), 3);
+  assert.equal(await page.locator('[data-task-id="activity:same-id"]').count(), 1);
+  assert.equal(await page.locator('[data-task-id="dashboard-task:same-id"]').count(), 1);
+  assert.equal(await page.evaluate(() => window.dashboardHistoryCalls.length), 1, 'detail and list consume the same history snapshot');
+  checks.push('same-id-local-and-dashboard-remain-distinct-and-open-original-detail-with-one-source-read');
+  await page.getByRole('button', { name: '最近工作', exact: true }).click();
+  await page.evaluate(async () => { window.dashboardHistoryFailure = true; await window.dashboardHistoryFixture.refresh(); });
+  await page.locator('.work-coverage').getByText(/工作台任务读取失败/).waitFor();
+  assert.equal(await workRows().count(), 3);
+  assert.equal(await page.locator('[data-work-id="dashboard-task:A:remote-failed"] .work-row-state').innerText(), '失败');
+  checks.push('source-failure-retains-current-records-and-failed-outcome');
+  await page.evaluate(async () => { window.dashboardHistoryFailure = false; window.dashboardHistoryDelay = true; void window.dashboardHistoryFixture.refresh(); });
+  await page.waitForFunction(() => window.dashboardHistoryPending.length === 1);
+  await page.evaluate(() => { window.dashboardHistoryDelay = false; window.dashboardHistoryFixture.setSource('B'); });
+  await page.locator('[data-work-id="dashboard-task:B:same-id"]').waitFor();
+  await page.evaluate(() => window.dashboardHistoryPending.shift().resolve([{ id: 'late-A', task_type: '过期的 A 记录', status: 'running', progress: 1, created_at: '1', updated_at: '1' }]));
+  assert.equal(await page.locator('[data-work-id^="dashboard-task:A:"]').count(), 0);
+  assert.equal(await workRows().count(), 2);
+  assert.equal(await page.getByText('过期的 A 记录', { exact: true }).count(), 0);
+  checks.push('source-switch-discards-late-old-owner-response');
+  for (const styleId of ['himind', 'graphite', 'paper']) for (const colorMode of ['light', 'dark']) {
+    await page.evaluate(async preferences => (await import('/src/appearance/store.ts')).updateAppearance(preferences), { styleId, colorMode, density: 'compact' });
+    assert.equal(await page.evaluate(() => document.documentElement.scrollWidth > innerWidth), false);
+    await page.screenshot({ path: resolve(runtime.directory, `${styleId}-${colorMode}.png`) });
+    matrix.push({ styleId, colorMode });
+  }
+  await page.evaluate(() => window.dashboardHistoryFixture.setEnabled(false));
+  await page.locator('[data-work-id^="dashboard-task:"]').waitFor({ state: 'detached' });
+  assert.equal(await workRows().count(), 1);
+  assert.ok((await page.evaluate(() => window.dashboardHistoryCalls)).every(call => call.limit === 100));
+  checks.push('six-theme-surfaces-and-disable-remove-remote-rows-without-changing-local-work');
+  assert.deepEqual(errors, []);
+  writeFileSync(resolve(runtime.directory, 'result.json'), JSON.stringify({ passed: true, coverage: 'real-shared-hooks-and-source-detail-fixture-no-production-connection', checks, matrix, errors }, null, 2));
+  console.log(JSON.stringify({ passed: true, checks, evidence: runtime.directory }));
+} catch (error) {
+  await page.screenshot({ path: resolve(runtime.directory, 'failure.png') }).catch(() => {});
+  writeFileSync(resolve(runtime.directory, 'failure.txt'), String(error) + '\n' + JSON.stringify({ checks, matrix, errors })); throw error;
+} finally { await browser.close(); await server.close(); }

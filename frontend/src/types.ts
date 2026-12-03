@@ -1,4 +1,9 @@
-export type PageKey = 'dashboard' | 'builtin-ai' | 'ai' | 'approvals' | 'inbox' | 'tasks' | 'workflows' | 'schedules' | 'extensions' | 'installed' | 'workspaces' | 'development' | 'settings' | 'logs' | 'help';
+import type { ConversationActionTarget } from './work/requestLocation';
+import type { WorkflowViewContext } from './work/viewContext';
+import type { PersonalChatTarget } from './work/personalChatNavigation';
+export type PageKey = 'dashboard' | 'work' | 'personal-chat' | 'results' | 'builtin-ai' | 'ai' | 'approvals' | 'inbox' | 'tasks' | 'workflows' | 'schedules' | 'plugin-apps' | 'extensions' | 'installed' | 'workspaces' | 'development' | 'settings' | 'logs' | 'help';
+export type TaskViewRequest = 'running' | 'waiting' | 'missions' | 'independent' | 'create';
+export type WorkViewRequest = 'recent' | 'pinned' | 'running' | 'waiting' | 'conversations' | 'missions' | 'runs';
 
 /**
  * 「我的能力」页内的类型页签：三类可安装能力 + 组织策略。
@@ -12,7 +17,11 @@ export type InstalledKind = 'plugin' | 'skill' | 'workflow' | 'expert' | 'instru
  */
 export type NavigationTarget =
   | PageKey
-  | { page: PageKey; runId?: string; workflowId?: string; missionId?: string; kind?: InstalledKind; helpSource?: string };
+  | { page: PageKey; runId?: string; workflowId?: string; missionId?: string; activityId?: string; activitySource?: 'dashboard' | 'local'; taskView?: TaskViewRequest; kind?: InstalledKind; helpSource?: string; approvalHistory?: boolean;
+      sessionId?: string; projectId?: string; projectName?: string; workspace?: string; newConversation?: boolean; workView?: WorkViewRequest; conversationAction?: ConversationActionTarget;
+      navigation?: 'push' | 'root' | 'replace'; assetId?: string; artifactId?: string; artifactSha256?: string; workflowContext?: WorkflowViewContext;
+      missionView?: 'collaboration' | 'delivery'; missionTaskId?: string; resultSha256?: string; personalChat?: PersonalChatTarget;
+      capabilityView?: 'catalog' | 'manage'; assetVersion?: string; assetSource?: string };
 
 export type UiMessage = {
     id: number;

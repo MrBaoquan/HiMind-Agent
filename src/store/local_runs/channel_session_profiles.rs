@@ -979,6 +979,8 @@ mod tests {
             reopened.get_session_binding(ID).unwrap().unwrap()
         );
         assert!(reopened.get_public_session_binding(ID).unwrap().is_none());
+        assert_eq!(reopened.session_work_catalog(&[ID.to_string()],256).unwrap()["total"],0,
+            "the global work projection must not expose channel-owned personal sessions, even by explicit ID");
         assert_eq!(
             reopened
                 .session_catalog(10, 0, None, None, None, None, false)

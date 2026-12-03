@@ -479,7 +479,7 @@ pub(crate) fn serve(
     request: &str,
     query: &str,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    if method != "GET" && method != "HEAD" {
+    if method != "GET" && method != "HEAD" && method != "OPTIONS" {
         return write_status(stream, 405, "Method Not Allowed", "method not allowed");
     }
     let token = crate::app::http::query_param(query, "ticket").unwrap_or_default();
@@ -487,6 +487,16 @@ pub(crate) fn serve(
         Ok(ticket) => ticket,
         Err(message) => return write_status(stream, 403, "Forbidden", &message),
     };
+    // Media elements don't need CORS, but waveform/thumbnail fetches do. Only
+    // the existing plugin document origin may read a signed resource via JS.
+    let cors = media_cors_headers(request);
+    if method == "OPTIONS" {
+        if cors.is_empty() {
+            return write_status(stream, 403, "Forbidden", "plugin origin required");
+        }
+        stream.write_all(format!("HTTP/1.1 204 No Content\r\n{cors}Access-Control-Allow-Methods: GET, HEAD, OPTIONS\r\nAccess-Control-Allow-Headers: Range\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").as_bytes())?;
+        return Ok(());
+    }
     let path = PathBuf::from(&ticket.p);
     let mut file = match File::open(&path) {
         Ok(file) => file,
@@ -537,6 +547,7 @@ pub(crate) fn serve(
         "HTTP/1.1 {status} {status_text}\r\nContent-Type: {}\r\nContent-Length: {length}\r\nAccept-Ranges: bytes\r\nETag: {etag}\r\nCache-Control: private, max-age=300\r\nX-Content-Type-Options: nosniff\r\nConnection: close\r\n",
         content_type_for(&path)
     );
+    headers.push_str(&cors);
     if let Some(value) = content_range {
         headers.push_str(&format!("Content-Range: {value}\r\n"));
     }
@@ -546,6 +557,25 @@ pub(crate) fn serve(
         return Ok(());
     }
     write_range(stream, &mut file, layout.as_ref(), total, start, length)
+}
+
+fn media_cors_headers(request: &str) -> String {
+    let Some(origin) = crate::app::security::header_value(request, "origin") else {
+        return String::new();
+    };
+    let allowed = url::Url::parse(origin).is_ok_and(|url| {
+        crate::capability::plugin::is_plugin_ui_origin(&url)
+            && url.path() == "/"
+            && url.query().is_none()
+            && url.fragment().is_none()
+            && url.username().is_empty()
+            && url.password().is_none()
+    });
+    if allowed {
+        format!("Access-Control-Allow-Origin: {origin}\r\nAccess-Control-Expose-Headers: Content-Length, Content-Range, Accept-Ranges, ETag\r\nVary: Origin\r\n")
+    } else {
+        String::new()
+    }
 }
 
 fn write_status(
@@ -567,6 +597,25 @@ fn write_status(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn only_plugin_origins_can_fetch_signed_media() {
+        assert!(
+            media_cors_headers("GET / HTTP/1.1\r\nOrigin: http://plugin-ui.localhost\r\n\r\n")
+                .contains("Access-Control-Allow-Origin")
+        );
+        for origin in [
+            "https://example.com",
+            "http://127.0.0.1:3000",
+            "null",
+            "http://plugin-ui.localhost.evil",
+            "http://user@plugin-ui.localhost",
+        ] {
+            assert!(
+                media_cors_headers(&format!("GET / HTTP/1.1\r\nOrigin: {origin}\r\n\r\n"))
+                    .is_empty()
+            );
+        }
+    }
 
     fn ticket_for(path: &str, expires_in: i64) -> String {
         let now = SystemTime::now()

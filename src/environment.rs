@@ -1241,7 +1241,7 @@ pub(crate) fn preflight(
                     "severity": "error",
                     "message": format!("插件 {plugin_id} 需要 {}：{reason}", requirement.id),
                     "remediation": format!(
-                        "安装 {} 后重试；或调用 environment.status 查看当前解析到的工具",
+                        "安装 {} 后重试；或调用 extension.environment.status 查看当前解析到的工具",
                         requirement.id
                     ),
                     "retryable": true,
@@ -1261,7 +1261,7 @@ pub(crate) fn preflight(
         "environment": missing,
         "blockers": blockers,
         "next_steps": [
-            "调用 environment.status 查看本机已解析的环境与来源",
+            "调用 extension.environment.status 查看本机已解析的环境与来源",
             "安装缺失的工具后重新调用该能力"
         ],
     });
@@ -1275,7 +1275,7 @@ pub(crate) fn preflight(
 /// 一个插件的声明（id、名称、环境需求）。状态组装与探测分离，便于单测。
 type PluginDeclaration = (String, String, Vec<EnvironmentRequirement>);
 
-/// `environment.status`：只读盘点。
+/// `extension.environment.status`：只读盘点。
 pub(crate) fn status(input: &Value) -> Result<Value, Box<dyn Error>> {
     let only_plugin = input
         .get("plugin_id")
@@ -1866,7 +1866,7 @@ fn now_stamp() -> String {
         .unwrap_or_else(|_| "0".to_string())
 }
 
-/// `environment.install`：按插件声明的来源安装一个环境。
+/// `extension.environment.install`：按插件声明的来源安装一个环境。
 pub(crate) fn install(input: &Value) -> Result<Value, Box<dyn Error>> {
     let plugin_id = input_text(input, "plugin_id");
     let environment_id = input_text(input, "environment_id");
@@ -1935,7 +1935,7 @@ pub(crate) fn install(input: &Value) -> Result<Value, Box<dyn Error>> {
     Ok(json!({"state": "installed", "plan": plan, "installed": installed}))
 }
 
-/// `environment.verify`：按 install.json 复核落库文件，发现被替换/损坏。
+/// `extension.environment.verify`：按 install.json 复核落库文件，发现被替换/损坏。
 pub(crate) fn verify(input: &Value) -> Result<Value, Box<dyn Error>> {
     verify_in(&PathBuf::from(root().path), &input_text(input, "id"))
 }
@@ -2035,7 +2035,7 @@ fn installed_manifests(base: &Path) -> Vec<(PathBuf, Value)> {
     found
 }
 
-/// `environment.remove`：移除一个已装版本。被插件引用且未 force 时拒绝。
+/// `extension.environment.remove`：移除一个已装版本。被插件引用且未 force 时拒绝。
 pub(crate) fn remove(input: &Value) -> Result<Value, Box<dyn Error>> {
     let id = input_text(input, "id");
     let version = input_text(input, "version");
@@ -2375,7 +2375,7 @@ mod tests {
     /// 真机烟雾：只断言结构不变量，不依赖这台机器装了哪些工具。
     #[test]
     fn status_smoke_keeps_structural_invariants() {
-        let output = status(&json!({})).expect("environment.status");
+        let output = status(&json!({})).expect("extension.environment.status");
         assert_eq!(output["schema_version"], SCHEMA_VERSION);
         let root = output["root"]["path"].as_str().unwrap_or_default();
         assert!(!root.is_empty());

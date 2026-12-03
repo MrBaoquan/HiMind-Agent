@@ -23,7 +23,7 @@ function resolve(name) {
     if (!match) break;
     value = vars.get(match[1]);
   }
-  return value;
+  return value?.match(/^light-dark\((#[a-f0-9]+),\s*#[a-f0-9]+\)$/i)?.[1] ?? value;
 }
 function rgb(name) {
   const value = resolve(name);

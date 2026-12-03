@@ -4,6 +4,7 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use std::path::Path;
 
+pub(crate) mod changes;
 pub(crate) mod host;
 pub(crate) mod local_results;
 mod managed_history;
@@ -17,7 +18,17 @@ pub(crate) mod runtime;
 mod settings;
 mod snapshots;
 pub(crate) mod workflow_artifacts;
+pub(crate) mod workspace_browser;
 pub(crate) use query::capability_schema;
+
+pub(crate) fn skill_catalog(
+    provider_id: &str,
+    workspace: &str,
+    force_reload: bool,
+    select_id: Option<&str>,
+) -> Result<Value, String> {
+    provider::skill_catalog(provider_id, workspace, force_reload, select_id)
+}
 
 #[cfg(test)]
 mod managed_integration_tests;
@@ -72,6 +83,22 @@ struct ManagedSendRequest {
     request_id: Option<String>,
     file_grant_id: Option<String>,
     image_grant_id: Option<String>,
+    #[serde(default)]
+    file_references: Vec<local_results::WorkspaceFileReference>,
+    #[serde(default)]
+    skill_references: Vec<runtime::codex_skills::SkillReference>,
+    model_id: Option<String>,
+    context: Option<Value>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ManagedInboxMutation {
+    session_id: String,
+    item_id: String,
+    revision: u64,
+    content: Option<String>,
+    model_id: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -107,6 +134,143 @@ struct ManagedEventsRequest {
 
 fn managed_ledger() -> Result<crate::store::local_runs::LocalRunLedger, String> {
     crate::store::local_runs::LocalRunLedger::open_default().map_err(|error| error.to_string())
+}
+
+pub(crate) fn inbox_item_view(
+    item: &crate::store::local_runs::managed_session_inbox::ManagedSessionInboxItem,
+) -> Value {
+    let is_plugin = item.context["plugin_id"].is_string();
+    let content = if is_plugin {
+        item.context["user_message"]
+            .as_str()
+            .unwrap_or("插件发起的消息")
+    } else {
+        &item.content
+    };
+    let had_attachments =
+        item.context["file_grant_id"].is_string() || item.context["image_grant_id"].is_string();
+    let file_references = item.context["file_references"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|entry| entry["path"].as_str())
+        .collect::<Vec<_>>();
+    let skill_references = item.context["skill_references"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|entry| entry["name"].as_str())
+        .collect::<Vec<_>>();
+    json!({
+        "inbox_id":item.inbox_id,"item_id":item.item_id,"session_id":item.session_id,
+        "request_id":item.request_id,"content":content,"model_id":item.model_id,
+        "had_attachments":had_attachments,
+        "file_references":file_references,
+        "skill_references":skill_references,
+        "native_command":item.context["native_command"].as_str(),
+        "command_error":item.context["command_error"].as_str(),
+        "editable":!is_plugin && item.context.as_object().is_some_and(|context|context.keys().all(|key| matches!(key.as_str(), "file_references" | "skill_references"))),
+        "state":item.state,"revision":item.revision,"turn_id":item.turn_id,
+        "created_at":item.created_at,"updated_at":item.updated_at
+    })
+}
+
+#[cfg(test)]
+mod inbox_item_view_tests {
+    use super::*;
+
+    #[test]
+    fn failed_attachment_item_exposes_recovery_state_without_grant_identity() {
+        let item = crate::store::local_runs::managed_session_inbox::ManagedSessionInboxItem {
+            inbox_id: 1,
+            item_id: "inbox-attachment-failed".into(),
+            session_id: "managed:attachment-test".into(),
+            request_id: "attachment-failed-request".into(),
+            fingerprint: "f".repeat(64),
+            content: "检查这张截图".into(),
+            model_id: None,
+            context: json!({"image_grant_id":"private-grant-identity"}),
+            state: "failed".into(),
+            revision: 1,
+            turn_id: None,
+            created_at: 1,
+            updated_at: 1,
+        };
+
+        let view = inbox_item_view(&item);
+        let serialized = view.to_string();
+        assert_eq!(view["had_attachments"], true);
+        assert_eq!(view["editable"], false);
+        assert!(!serialized.contains("private-grant-identity"));
+    }
+}
+
+pub(crate) fn advance_queued_session(
+    ledger: &crate::store::local_runs::LocalRunLedger,
+    reference: &runtime::control::SessionRuntimeReference,
+    gateway: &crate::capability::service::CapabilityGateway,
+    desktop_attachments: bool,
+) -> Result<(), String> {
+    ledger
+        .touch_managed_session_inbox(&reference.session_id)
+        .map_err(|e| e.to_string())?;
+    let inbox = ledger
+        .managed_session_inbox_snapshot(&reference.session_id)
+        .map_err(|e| e.to_string())?;
+    let active = inbox["active_item_id"].as_str();
+    let active_item = inbox["items"]
+        .as_array()
+        .and_then(|items| items.iter().find(|item| item["item_id"].as_str() == active));
+    if let Some(request) = active_item
+        .filter(|item| {
+            matches!(
+                item["state"].as_str(),
+                Some("delivery_unknown" | "accepted")
+            )
+        })
+        .filter(|_| inbox["active_turn_id"].is_null())
+        .and_then(|item| item["request_id"].as_str())
+    {
+        // Reconcile the original request; never send its content again.
+        if active_item.is_some_and(|item| item["native_command"] == "compact") {
+            if let Ok(Some(record)) = ledger.session_request(request) {
+                let refresh = !provider::owner_available(reference);
+                let _ = requests::reconcile_compaction(ledger, &record, refresh);
+            }
+        } else {
+            let _ = requests::reconcile(ledger, request);
+        }
+    }
+    if let Some(turn) = inbox["active_turn_id"].as_str() {
+        if !provider::owner_available(reference) {
+            provider::reconcile(ledger, reference)?;
+        }
+        settle_observed_inbox_turn(ledger, reference, turn)?;
+    }
+    requests::dispatch_next(ledger, reference, gateway, desktop_attachments)?;
+    Ok(())
+}
+
+fn settle_observed_inbox_turn(
+    ledger: &crate::store::local_runs::LocalRunLedger,
+    reference: &runtime::control::SessionRuntimeReference,
+    turn: &str,
+) -> Result<(), String> {
+    let result = ledger
+        .session_turn_result(reference, turn)
+        .map_err(|error| error.to_string())?;
+    let (outcome, detail) = match result["state"].as_str() {
+        Some("completed") => ("turn.completed", None),
+        Some("canceled") => ("turn.canceled", None),
+        Some("failed") => ("turn.failed", None),
+        Some("outcome_unknown") => ("turn.failed", Some("unknown")),
+        _ => return Ok(()),
+    };
+    let state = json!({"turn_id":turn,"outcome":outcome,"outcome_detail":detail});
+    ledger
+        .finish_managed_session_turn_from_state(&reference.session_id, &state)
+        .map_err(|error| error.to_string())?;
+    Ok(())
 }
 
 fn register_managed_session(
@@ -178,6 +342,198 @@ fn managed_reference(
         return Err("SESSION_WORKSPACE_REQUIRED".into());
     }
     Ok(reference)
+}
+
+pub(crate) fn conversation_context_usage(
+    session_id: &str,
+) -> Result<Value, Box<dyn std::error::Error>> {
+    let reference = managed_reference(session_id)?;
+    let ledger = managed_ledger().map_err(std::io::Error::other)?;
+    if reference.runtime_provider != crate::runtime::PROVIDER_CODEX
+        || ledger.is_plugin_proposal_session(session_id)?
+        || ledger.session_is_deleted(session_id)?
+        || settings::executor_record(&ledger, session_id)["state"] != "bound"
+    {
+        return Err("SESSION_COMMAND_UNSUPPORTED".into());
+    }
+    Ok(json!({"usage":ledger.latest_session_context_usage(&reference)?}))
+}
+
+pub(crate) fn reorder_conversation_inbox(
+    session_id: &str,
+    first: (&str, u64),
+    second: (&str, u64),
+) -> Result<Value, Box<dyn std::error::Error>> {
+    let reference = managed_reference(session_id)?;
+    let ledger = managed_ledger().map_err(std::io::Error::other)?;
+    if ledger.is_plugin_proposal_session(session_id)? || ledger.session_is_deleted(session_id)? {
+        return Err("SESSION_NOT_FOUND".into());
+    }
+    ledger.swap_managed_session_inbox_neighbors(&reference.session_id, first, second)?;
+    ledger.managed_session_inbox_snapshot(&reference.session_id)
+}
+
+pub(crate) fn promote_conversation_inbox_steer(
+    session_id: &str,
+    item_id: &str,
+    revision: u64,
+    expected_turn: &str,
+) -> Result<Value, Box<dyn std::error::Error>> {
+    if revision == 0
+        || !item_id.starts_with("inbox-")
+        || item_id.len() != 70
+        || expected_turn.is_empty()
+        || expected_turn.len() > 512
+        || expected_turn.chars().any(char::is_control)
+    {
+        return Err("SESSION_INBOX_INPUT_INVALID".into());
+    }
+    let reference = managed_reference(session_id)?;
+    let ledger = managed_ledger().map_err(std::io::Error::other)?;
+    if reference.runtime_provider != crate::runtime::PROVIDER_CODEX
+        || ledger.is_plugin_proposal_session(session_id)?
+        || settings::executor_record(&ledger, session_id)["state"] != "bound"
+    {
+        return Err("SESSION_STEER_UNAVAILABLE".into());
+    }
+    requests::promote_inbox_steer(&ledger, &reference, item_id, revision, expected_turn)
+        .map_err(|error| std::io::Error::other(error).into())
+}
+
+pub(crate) fn create_conversation_side_chat(
+    session_id: &str,
+    request_id: &str,
+) -> Result<Value, String> {
+    create_conversation_child(session_id, request_id, None)
+}
+
+pub(crate) fn fork_conversation(
+    session_id: &str,
+    request_id: &str,
+    turn_id: &str,
+) -> Result<Value, String> {
+    let turn_id = runtime::events::native_item_id(turn_id).ok_or("SESSION_TURN_REQUIRED")?;
+    create_conversation_child(session_id, request_id, Some(turn_id))
+}
+
+fn create_conversation_child(
+    session_id: &str,
+    request_id: &str,
+    turn_id: Option<&str>,
+) -> Result<Value, String> {
+    let reference = managed_reference(session_id).map_err(|e| e.to_string())?;
+    let ledger = managed_ledger()?;
+    if reference.runtime_provider != crate::runtime::PROVIDER_CODEX
+        || reference.project_id.is_none()
+        || ledger
+            .is_plugin_proposal_session(session_id)
+            .map_err(|e| e.to_string())?
+        || ledger
+            .session_is_deleted(session_id)
+            .map_err(|e| e.to_string())?
+        || settings::executor_record(&ledger, session_id)["state"] != "bound"
+    {
+        return Err("SESSION_SIDE_CHAT_UNAVAILABLE".into());
+    }
+    requests::create_codex_child(&ledger, &reference, request_id, turn_id)
+}
+
+pub(crate) fn conversation_side_chat_result(
+    session_id: &str,
+    sequence: u64,
+) -> Result<Value, String> {
+    let reference = managed_reference(session_id).map_err(|e| e.to_string())?;
+    managed_ledger()?
+        .side_chat_result(&reference.session_id, sequence)
+        .map_err(|e| e.to_string())
+}
+
+pub(crate) fn revert_conversation(
+    session_id: &str,
+    request_id: &str,
+    before_turn: Option<&str>,
+) -> Result<Value, String> {
+    let reference = managed_reference(session_id).map_err(|e| e.to_string())?;
+    let ledger = managed_ledger()?;
+    if reference.runtime_provider != crate::runtime::PROVIDER_CODEX
+        || reference.project_id.is_none()
+        || ledger
+            .is_plugin_proposal_session(session_id)
+            .map_err(|e| e.to_string())?
+        || settings::executor_record(&ledger, session_id)["state"] != "bound"
+    {
+        return Err("SESSION_REVERT_UNAVAILABLE".into());
+    }
+    requests::revert_codex_conversation(&ledger, &reference, request_id, before_turn)
+}
+
+pub(crate) fn compact_conversation(
+    session_id: &str,
+    request_id: &str,
+) -> Result<Value, Box<dyn std::error::Error>> {
+    let reference = managed_reference(session_id)?;
+    let ledger = managed_ledger().map_err(std::io::Error::other)?;
+    if reference.runtime_provider != crate::runtime::PROVIDER_CODEX
+        || ledger.is_plugin_proposal_session(session_id)?
+        || settings::executor_record(&ledger, session_id)["state"] != "bound"
+        || request_id.starts_with(crate::channels::contracts::CHANNEL_REQUEST_ID_PREFIX)
+        || request_id.starts_with(crate::app::plugin_conversation::REQUEST_PREFIX)
+    {
+        return Err("SESSION_COMMAND_UNSUPPORTED".into());
+    }
+    let result = requests::enqueue(
+        &ledger,
+        &reference,
+        "/compact",
+        Some(request_id),
+        None,
+        &json!({"native_command":"compact"}),
+    )
+    .map_err(std::io::Error::other)?;
+    changes::notify(session_id);
+    Ok(result)
+}
+
+pub(crate) fn conversation_acp_command(
+    session_id: &str,
+    invocation: Option<(&str, &str, &str, Option<&str>)>,
+) -> Result<Value, String> {
+    let reference = managed_reference(session_id).map_err(|error| error.to_string())?;
+    let ledger = managed_ledger()?;
+    if crate::runtime::acp::managed::Backend::for_provider(&reference.runtime_provider).is_none()
+        || ledger
+            .is_plugin_proposal_session(session_id)
+            .map_err(|error| error.to_string())?
+        || ledger
+            .session_is_deleted(session_id)
+            .map_err(|error| error.to_string())?
+        || settings::executor_record(&ledger, session_id)["state"] != "bound"
+    {
+        return Err("SESSION_COMMAND_UNSUPPORTED".into());
+    }
+    let Some((request_id, content, revision, model_id)) = invocation else {
+        return provider::command(&reference, "native.commands", &Value::Null);
+    };
+    use runtime::deepseek_harness::commands;
+    let content = content.trim();
+    if content.len() > 8_000
+        || commands::invocation(content).is_none()
+        || !commands::valid_revision(revision)
+        || request_id.starts_with(crate::channels::contracts::CHANNEL_REQUEST_ID_PREFIX)
+        || request_id.starts_with(crate::app::plugin_conversation::REQUEST_PREFIX)
+    {
+        return Err("SESSION_COMMAND_INVALID".into());
+    }
+    let result = requests::enqueue(
+        &ledger,
+        &reference,
+        content,
+        Some(request_id),
+        model_id,
+        &json!({"native_command":"acp","catalog_revision":revision}),
+    )?;
+    changes::notify(session_id);
+    Ok(result)
 }
 
 fn invoke_managed(operation: &str, input: &Value) -> Result<Value, Box<dyn std::error::Error>> {
@@ -317,16 +673,39 @@ fn invoke_managed(operation: &str, input: &Value) -> Result<Value, Box<dyn std::
                 crate::runtime::PROVIDER_BUILTIN => "read_only_history".into(),
                 _ => "native_runtime".into(),
             };
-            let supports_image_context =
-                reference.runtime_provider == crate::runtime::PROVIDER_CODEX && cfg!(windows);
-            let supports_turn_steer = reference.runtime_provider == crate::runtime::PROVIDER_CODEX
+            let proposal_session = ledger.is_plugin_proposal_session(&reference.session_id)?;
+            let supports_image_context = !proposal_session
+                && reference.runtime_provider == crate::runtime::PROVIDER_CODEX
+                && cfg!(windows);
+            let supports_file_context = !proposal_session
+                && reference.runtime_provider == runtime::claude::PROVIDER
+                && access == runtime::claude::EXECUTION_ACCESS;
+            let inbox = ledger.managed_session_inbox_snapshot(&reference.session_id)?;
+            let supports_turn_steer = !proposal_session
+                && reference.runtime_provider == crate::runtime::PROVIDER_CODEX
                 && reference
                     .workspace_ref
                     .as_deref()
                     .is_some_and(runtime::codex::supports_steer);
             let executor = settings::executor_record(&ledger, &reference.session_id);
+            let bound_codex = !deleted
+                && !proposal_session
+                && reference.runtime_provider == crate::runtime::PROVIDER_CODEX
+                && executor["state"] == "bound";
+            let side_chat = ledger.side_chat_status(&reference.session_id)?;
+            let supports_side_chat = bound_codex && reference.project_id.is_some();
+            let supports_native_fork =
+                supports_side_chat && side_chat["source_session_id"].is_null();
+            let pending_revert = ledger.history_revert_request(&reference.session_id)?;
+            let native_commands = if bound_codex {
+                json!(["context", "compact"])
+            } else {
+                json!([])
+            };
             Ok(
-                json!({"session": reference,"executor":executor,"deleted":deleted,"subscription":subscription,"turn_state":turn_state,"pending_input":pending_input,"runtime_capabilities":{"supports_turn_interrupt":turn_interrupt,"supports_turn_steer":supports_turn_steer,"supports_message_queue":false,"supports_image_context":supports_image_context,"execution_access":access}}),
+                json!({"session": reference,"executor":executor,"deleted":deleted,"subscription":subscription,"turn_state":turn_state,"inbox":inbox,"pending_input":pending_input,"native_commands":native_commands,
+                  "side_chat":side_chat,"pending_revert":pending_revert,"history_revision":ledger.history_revision(&reference.session_id)?,
+                  "runtime_capabilities":{"supports_side_chat":supports_side_chat,"supports_native_fork":supports_native_fork,"supports_turn_interrupt":turn_interrupt,"supports_turn_steer":supports_turn_steer,"supports_message_queue":provider::supports_queue(&reference.runtime_provider) && reference.workspace_ref.is_some() && !deleted,"supports_image_context":supports_image_context,"supports_file_context":supports_file_context,"execution_access":access}}),
             )
         }
         "managed_list" => {
@@ -406,8 +785,12 @@ fn invoke_managed(operation: &str, input: &Value) -> Result<Value, Box<dyn std::
                 return Err("SESSION_TURN_INVALID".into());
             }
             let reference = managed_reference(&request.session_id)?;
+            let ledger = managed_ledger().map_err(std::io::Error::other)?;
+            if ledger.is_plugin_proposal_session(&reference.session_id)? {
+                return Err("SESSION_STEER_UNAVAILABLE".into());
+            }
             requests::steer(
-                &managed_ledger().map_err(std::io::Error::other)?,
+                &ledger,
                 &reference,
                 &request.content,
                 &request.request_id,
@@ -421,31 +804,144 @@ fn invoke_managed(operation: &str, input: &Value) -> Result<Value, Box<dyn std::
                 return Err("SESSION_MANAGED_ID_REQUIRED".into());
             }
             let content = request.content.as_str();
-            if content.trim().is_empty() || content.chars().count() > 32_000 {
+            if (content.trim().is_empty() && request.skill_references.is_empty())
+                || content.chars().count() > 32_000
+            {
                 return Err("SESSION_MESSAGE_INVALID".into());
             }
             let ledger = managed_ledger().map_err(std::io::Error::other)?;
+            if ledger.session_is_deleted(&request.session_id)? {
+                return Err("SESSION_DELETED".into());
+            }
             let reference = ledger
                 .get_public_session_binding(&request.session_id)?
                 .ok_or("SESSION_NOT_FOUND")?;
+            if reference.runtime_provider == crate::runtime::PROVIDER_BUILTIN {
+                return Err("SESSION_RUNTIME_RETIRED".into());
+            }
             if !provider::supported(&reference.runtime_provider) {
                 return Err("SESSION_RUNTIME_PROVIDER_UNSUPPORTED".into());
             }
             if reference.workspace_ref.is_none() {
                 return Err("SESSION_WORKSPACE_REQUIRED".into());
             }
-            requests::send(
+            let mut context = request.context.unwrap_or_else(|| json!({}));
+            if !context.is_object() {
+                return Err("SESSION_INBOX_INPUT_INVALID".into());
+            }
+            if [
+                "native_command",
+                "durable_image",
+                "image_grant_id",
+                "file_grant_id",
+            ]
+            .iter()
+            .any(|key| context.get(*key).is_some())
+            {
+                return Err("SESSION_COMMAND_UNSUPPORTED".into());
+            }
+            let plugin_proposal = ledger.is_plugin_proposal_session(&reference.session_id)?;
+            if plugin_proposal
+                && (!context["plugin_id"].is_string()
+                    || !request.request_id.as_deref().is_some_and(|id| {
+                        id.starts_with(crate::app::plugin_conversation::REQUEST_PREFIX)
+                    }))
+            {
+                return Err("PLUGIN_CONVERSATION_PERMISSION_REQUIRED".into());
+            }
+            if request.file_grant_id.is_some() || request.image_grant_id.is_some() {
+                if !context
+                    .as_object()
+                    .is_some_and(|context| context.is_empty())
+                    || plugin_proposal
+                {
+                    return Err("PLUGIN_CONVERSATION_ATTACHMENTS_DENIED".into());
+                }
+                if (request.file_grant_id.is_some()
+                    && reference.runtime_provider != runtime::claude::PROVIDER)
+                    || (request.image_grant_id.is_some()
+                        && reference.runtime_provider != crate::runtime::PROVIDER_CODEX)
+                {
+                    return Err("SESSION_RUNTIME_PROVIDER_UNSUPPORTED".into());
+                }
+            }
+            if !request.file_references.is_empty() || !request.skill_references.is_empty() {
+                if plugin_proposal
+                    || !context
+                        .as_object()
+                        .is_some_and(|context| context.is_empty())
+                {
+                    return Err("SESSION_FILE_REFERENCE_DESKTOP_REQUIRED".into());
+                }
+            }
+            if !request.file_references.is_empty() {
+                context["file_references"] = json!(request.file_references);
+            }
+            if !request.skill_references.is_empty() {
+                if reference.runtime_provider != crate::runtime::PROVIDER_CODEX {
+                    return Err("SESSION_RUNTIME_PROVIDER_UNSUPPORTED".into());
+                }
+                runtime::codex_skills::validate_references(&request.skill_references)?;
+                context["skill_references"] = json!(request.skill_references);
+            }
+            if let Some(grant) = request.file_grant_id {
+                context["file_grant_id"] = json!(grant);
+            }
+            if let Some(grant) = request.image_grant_id {
+                context["image_grant_id"] = json!(grant);
+                context["durable_image"] = json!(true);
+            }
+            requests::enqueue(
                 &ledger,
                 &reference,
                 content,
                 request.request_id.as_deref(),
-                request.file_grant_id.as_deref(),
-                request.image_grant_id.as_deref(),
+                request.model_id.as_deref(),
+                &context,
             )
-            .map_err(|e| std::io::Error::other(e).into())
+            .map_err(|error| std::io::Error::other(error).into())
+        }
+        "managed_inbox_list" | "managed_inbox_resume" => {
+            let request: ManagedGetRequest = serde_json::from_value(input.clone())?;
+            let reference = managed_reference(&request.session_id)?;
+            let ledger = managed_ledger().map_err(std::io::Error::other)?;
+            if operation == "managed_inbox_resume" {
+                ledger.resume_managed_session_inbox(&reference.session_id)?;
+            }
+            ledger.managed_session_inbox_snapshot(&reference.session_id)
+        }
+        "managed_inbox_update" | "managed_inbox_cancel" => {
+            let request: ManagedInboxMutation = serde_json::from_value(input.clone())?;
+            let reference = managed_reference(&request.session_id)?;
+            let ledger = managed_ledger().map_err(std::io::Error::other)?;
+            if operation == "managed_inbox_cancel" {
+                let canceled = ledger.cancel_managed_session_inbox_item(
+                    &reference.session_id,
+                    &request.item_id,
+                    request.revision,
+                )?;
+                if !canceled {
+                    return Err("SESSION_INBOX_STATE_CHANGED".into());
+                }
+            } else {
+                let updated = ledger.edit_managed_session_inbox_item(
+                    &reference.session_id,
+                    &request.item_id,
+                    request.revision,
+                    request
+                        .content
+                        .as_deref()
+                        .ok_or("SESSION_MESSAGE_INVALID")?,
+                    request.model_id.as_deref(),
+                )?;
+                if updated.is_none() {
+                    return Err("SESSION_INBOX_STATE_CHANGED".into());
+                }
+            }
+            ledger.managed_session_inbox_snapshot(&reference.session_id)
         }
         "managed_snapshot" | "managed_interrupt" => {
-            let (session_id, payload) = if operation == "managed_interrupt" {
+            let (session_id, mut payload) = if operation == "managed_interrupt" {
                 let request: ManagedInterruptRequest = serde_json::from_value(input.clone())?;
                 if request.expected_turn_id.as_ref().is_some_and(|id| {
                     id.is_empty() || id.len() > 512 || id.chars().any(char::is_control)
@@ -467,6 +963,17 @@ fn invoke_managed(operation: &str, input: &Value) -> Result<Value, Box<dyn std::
             } else {
                 "session.interrupt"
             };
+            if operation == "managed_interrupt" {
+                // Pause before contacting the provider. A terminal notification
+                // may race its acknowledgement and must not advance the FIFO.
+                let expected = managed_ledger()
+                    .map_err(std::io::Error::other)?
+                    .pause_managed_session_inbox_for_interrupt(
+                        &reference.session_id,
+                        payload["expected_turn_id"].as_str(),
+                    )?;
+                payload["expected_turn_id"] = json!(expected);
+            }
             let response = provider::command(&reference, command_type, &payload)
                 .map_err(std::io::Error::other)?;
             if operation == "managed_snapshot" {
@@ -478,11 +985,10 @@ fn invoke_managed(operation: &str, input: &Value) -> Result<Value, Box<dyn std::
         "managed_reconcile" => {
             let request: ManagedGetRequest = serde_json::from_value(input.clone())?;
             let reference = managed_reference(&request.session_id)?;
-            let result = provider::reconcile(
-                &managed_ledger().map_err(std::io::Error::other)?,
-                &reference,
-            )
-            .map_err(std::io::Error::other)?;
+            let ledger = managed_ledger().map_err(std::io::Error::other)?;
+            let result = provider::reconcile(&ledger, &reference).map_err(std::io::Error::other)?;
+            let turn_state = ledger.session_turn_state(&reference.session_id)?;
+            ledger.finish_managed_session_turn_from_state(&reference.session_id, &turn_state)?;
             Ok(json!({"session": reference, "reconciliation": result}))
         }
         "managed_request_get" | "managed_request_reconcile" => {
@@ -539,6 +1045,9 @@ fn invoke_managed(operation: &str, input: &Value) -> Result<Value, Box<dyn std::
                 .ok_or("SESSION_NOT_FOUND")?;
             let mut page =
                 ledger.session_event_window(&request.session_id, after, direction, limit)?;
+            if direction != "before" && page["has_more"] == false {
+                page["preview"] = provider::preview(&reference);
+            }
             page["session"] = serde_json::to_value(reference)?;
             Ok(page)
         }
@@ -552,6 +1061,17 @@ pub(crate) fn invoke(operation: &str, input: &Value) -> Result<Value, Box<dyn st
         return invoke_managed(operation, input);
     }
     query::invoke(operation, input)
+}
+
+pub(crate) fn desktop_preview(
+    session_id: &str,
+    known: Option<(&str, usize)>,
+) -> Result<Value, String> {
+    let reference = managed_ledger()?
+        .get_public_session_binding(session_id)
+        .map_err(|error| error.to_string())?
+        .ok_or("SESSION_NOT_FOUND")?;
+    Ok(runtime::preview::live(&reference.session_id, known))
 }
 
 pub(crate) fn available_sources() -> Result<Vec<crate::session_history::SessionSource>, String> {

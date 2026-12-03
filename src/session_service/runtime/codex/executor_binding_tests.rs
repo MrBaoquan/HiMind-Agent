@@ -535,7 +535,9 @@ fn unbound_history_stays_unbound_and_cannot_issue_native_reads_or_sends() {
                 request_id: Some("unbound-cold-start".into()),
                 expected_turn_id: None,
                 image_data: None,
-                execution_access: None
+                model_id: None,
+                execution_access: None,
+                skill_references: None,
             }
         )
         .unwrap_err(),

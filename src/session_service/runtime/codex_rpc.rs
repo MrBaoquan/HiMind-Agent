@@ -1,7 +1,8 @@
 //! Public Codex app-server JSONL protocol over an owned local process.
 //! This transport does not read personal config or auth files.
+use super::codex_questions::Questions;
 use serde_json::{json, Value};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, BufReader, Write};
 use std::process::{Child, Command, Stdio};
 use std::sync::{
@@ -14,6 +15,54 @@ use std::time::Duration;
 const MAX_FRAME: usize = 4 * 1024 * 1024;
 type Pending = Arc<Mutex<HashMap<u64, mpsc::Sender<Result<Value, String>>>>>;
 pub(crate) type Observer = Arc<dyn Fn(Value) -> Result<(), String> + Send + Sync>;
+type QuestionScope = Arc<dyn Fn(&str, bool, bool) -> Option<String> + Send + Sync>;
+type DynamicTool = Arc<dyn Fn(&Value) -> Value + Send + Sync>;
+
+#[derive(Default)]
+struct BrowserCalls {
+    attempted: HashMap<(String, String), HashSet<String>>,
+}
+
+impl BrowserCalls {
+    fn reserve(&mut self, params: &Value) -> Result<(), &'static str> {
+        if params["tool"] != "himind_browser"
+            || !matches!(
+                params["arguments"]["action"].as_str(),
+                Some("navigate" | "click" | "type")
+            )
+        {
+            return Ok(());
+        }
+        let id = |field: &str| {
+            params[field]
+                .as_str()
+                .and_then(super::events::native_item_id)
+                .ok_or("WORKBENCH_BROWSER_CALL_ID")
+        };
+        let key = (id("threadId")?.to_owned(), id("turnId")?.to_owned());
+        let call = id("callId")?;
+        if self.attempted.len() >= 64 && !self.attempted.contains_key(&key) {
+            return Err("WORKBENCH_BROWSER_CALL_LIMIT");
+        }
+        let attempted = self.attempted.entry(key).or_default();
+        if attempted.contains(call) {
+            return Err("WORKBENCH_BROWSER_CALL_ALREADY_ATTEMPTED");
+        }
+        if attempted.len() >= 256 {
+            return Err("WORKBENCH_BROWSER_CALL_LIMIT");
+        }
+        attempted.insert(call.to_owned());
+        Ok(())
+    }
+
+    fn finish(&mut self, params: &Value) {
+        if let (Some(thread), Some(turn)) =
+            (params["threadId"].as_str(), params["turn"]["id"].as_str())
+        {
+            self.attempted.remove(&(thread.to_owned(), turn.to_owned()));
+        }
+    }
+}
 
 #[derive(Clone)]
 pub(crate) struct Rpc {
@@ -21,6 +70,7 @@ pub(crate) struct Rpc {
     pending: Pending,
     sequence: Arc<AtomicU64>,
     shutdown: Arc<AtomicBool>,
+    pub(super) questions: Arc<Mutex<Questions>>,
 }
 
 fn fail_pending(pending: &Pending) {
@@ -32,6 +82,10 @@ fn fail_pending(pending: &Pending) {
 }
 
 impl Rpc {
+    pub(super) fn connected(&self) -> bool {
+        !self.shutdown.load(Ordering::Acquire)
+    }
+
     pub(super) fn notify(&self, message: Value) -> Result<(), String> {
         if self.shutdown.load(Ordering::Acquire) {
             return Err("CODEX_RPC_DISCONNECTED".into());
@@ -135,7 +189,32 @@ impl CodexProcess {
         observer: Observer,
         initialize_timeout: Duration,
     ) -> Result<Self, String> {
-        Self::start_inner(command, observer, initialize_timeout, false, false)
+        Self::start_inner(
+            command,
+            observer,
+            initialize_timeout,
+            false,
+            false,
+            None,
+            None,
+        )
+    }
+
+    pub(super) fn start_managed(
+        command: &mut Command,
+        observer: Observer,
+        question_scope: QuestionScope,
+        dynamic_tool: DynamicTool,
+    ) -> Result<Self, String> {
+        Self::start_inner(
+            command,
+            observer,
+            Duration::from_secs(30),
+            false,
+            true,
+            Some(question_scope),
+            Some(dynamic_tool),
+        )
     }
 
     /// A private host operation cannot ask a person for input or accept a
@@ -146,7 +225,15 @@ impl CodexProcess {
         observer: Observer,
         initialize_timeout: Duration,
     ) -> Result<Self, String> {
-        Self::start_inner(command, observer, initialize_timeout, true, false)
+        Self::start_inner(
+            command,
+            observer,
+            initialize_timeout,
+            true,
+            false,
+            None,
+            None,
+        )
     }
 
     /// Only the proposal adapter needs the official experimental empty-
@@ -157,7 +244,15 @@ impl CodexProcess {
         observer: Observer,
         initialize_timeout: Duration,
     ) -> Result<Self, String> {
-        Self::start_inner(command, observer, initialize_timeout, true, true)
+        Self::start_inner(
+            command,
+            observer,
+            initialize_timeout,
+            true,
+            true,
+            None,
+            None,
+        )
     }
 
     fn start_inner(
@@ -166,6 +261,8 @@ impl CodexProcess {
         initialize_timeout: Duration,
         strict_server_requests: bool,
         experimental_api: bool,
+        question_scope: Option<QuestionScope>,
+        dynamic_tool: Option<DynamicTool>,
     ) -> Result<Self, String> {
         command
             .stdin(Stdio::piped())
@@ -184,6 +281,7 @@ impl CodexProcess {
             pending: pending.clone(),
             sequence: Arc::new(AtomicU64::new(1)),
             shutdown: shutdown.clone(),
+            questions: Arc::default(),
         };
         let writer_shutdown = shutdown.clone();
         let writer_pending = pending.clone();
@@ -223,6 +321,7 @@ impl CodexProcess {
         let reader_rpc = rpc.clone();
         let reader_thread = thread::spawn(move || {
             let mut output = BufReader::new(output);
+            let mut browser_calls = BrowserCalls::default();
             loop {
                 let mut line = Vec::new();
                 let read = std::io::Read::take(&mut output, (MAX_FRAME + 1) as u64)
@@ -252,13 +351,75 @@ impl CodexProcess {
                             eprintln!("codex_rpc_reader_exit=strict_server_request");
                             break;
                         }
-                        // Unimplemented approval/question requests fail closed.
+                        if message["method"] == "item/tool/call" {
+                            if let Some(tool) = &dynamic_tool {
+                                let params = &message["params"];
+                                let result = match browser_calls.reserve(params) {
+                                    Ok(()) => tool(params),
+                                    Err(error) => json!({
+                                        "success":false,
+                                        "contentItems":[{"type":"inputText","text":error}]
+                                    }),
+                                };
+                                if reader_rpc.notify(json!({"id":id,"result":result})).is_err() {
+                                    break;
+                                }
+                                continue;
+                            }
+                        }
+                        if matches!(
+                            message["method"].as_str(),
+                            Some(
+                                "item/tool/requestUserInput"
+                                    | "item/commandExecution/requestApproval"
+                            )
+                        ) {
+                            let approval =
+                                message["method"] == "item/commandExecution/requestApproval";
+                            let secret = message["params"]["questions"].as_array().is_some_and(
+                                |questions| questions.iter().any(|item| item["isSecret"] == true),
+                            );
+                            let session =
+                                message["params"]["threadId"].as_str().and_then(|thread| {
+                                    question_scope
+                                        .as_ref()
+                                        .and_then(|scope| scope(thread, approval, secret))
+                                });
+                            if let Some(session) = session {
+                                if reader_rpc
+                                    .questions
+                                    .lock()
+                                    .is_ok_and(|mut questions| questions.receive(&message).is_ok())
+                                {
+                                    crate::session_service::changes::notify(&session);
+                                    continue;
+                                }
+                            }
+                        }
+                        // Unsupported and unbound requests fail closed.
                         if reader_rpc.notify(json!({"id":id,"error":{"code":-32601,"message":"This integration does not support interactive requests"}})).is_err(){
                             #[cfg(test)]
                             eprintln!("codex_rpc_reader_exit=decline_unavailable");
                             break;
                         }
                     } else {
+                        if message["method"] == "turn/completed" {
+                            browser_calls.finish(&message["params"]);
+                        }
+                        if let Ok(mut questions) = reader_rpc.questions.lock() {
+                            questions.observe(&message);
+                        }
+                        if message["method"] == "serverRequest/resolved" {
+                            if let Some(session) =
+                                message["params"]["threadId"].as_str().and_then(|thread| {
+                                    question_scope
+                                        .as_ref()
+                                        .and_then(|scope| scope(thread, false, false))
+                                })
+                            {
+                                crate::session_service::changes::notify(&session);
+                            }
+                        }
                         let observed =
                             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                                 observer(message)
@@ -380,6 +541,27 @@ impl Drop for CodexProcess {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn browser_mutations_reserve_native_call_before_dispatch() {
+        let mut calls = BrowserCalls::default();
+        let mut params = json!({
+            "threadId":"thread","turnId":"turn","callId":"call","tool":"himind_browser",
+            "arguments":{"action":"click"}
+        });
+        assert_eq!(calls.reserve(&params), Ok(()));
+        params["arguments"]["action"] = json!("type");
+        assert_eq!(
+            calls.reserve(&params),
+            Err("WORKBENCH_BROWSER_CALL_ALREADY_ATTEMPTED")
+        );
+        params["callId"] = Value::Null;
+        assert_eq!(calls.reserve(&params), Err("WORKBENCH_BROWSER_CALL_ID"));
+        params["arguments"]["action"] = json!("view");
+        assert_eq!(calls.reserve(&params), Ok(()));
+        calls.finish(&json!({"threadId":"thread","turn":{"id":"turn"}}));
+        assert!(calls.attempted.is_empty());
+    }
 
     const FIXTURE: &str = r#"
 const rl=require('readline').createInterface({input:process.stdin});

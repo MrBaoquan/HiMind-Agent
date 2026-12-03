@@ -8,12 +8,13 @@ import './ScheduleAuthorization.css';
 const STATUS: Record<string, string> = { awaiting_approval: '等待本人审批', active: '已批准', revoked: '已撤销', approval_rejected: '未获批准', expired: '已到期', needs_attention: '需要处理' };
 
 type Props = ScheduleAuthorizationActions & {
+  visible?: boolean;
   schedule: Schedule;
   onLoadHistory: (id: string, before?: number | null) => Promise<MissionScheduleHistory>;
   onChanged: () => void;
 };
 
-export function ScheduleAuthorizationPanel({ schedule, onLoadHistory, onLoadScheduleAuthorization, onRequestScheduleAuthorization, onEnableScheduleAuthorization, onRevokeScheduleAuthorization, onOpenApprovals, onChanged }: Props) {
+export function ScheduleAuthorizationPanel({ visible = true, schedule, onLoadHistory, onLoadScheduleAuthorization, onRequestScheduleAuthorization, onEnableScheduleAuthorization, onRevokeScheduleAuthorization, onOpenApprovals, onChanged }: Props) {
   const readOnly = schedule.input.permission_mode === 'read_only';
   const title = readOnly ? '自动只读检查' : '自动代码候选';
   const [authorization, setAuthorization] = useState<ScheduleAuthorization | null>(null);
@@ -46,6 +47,7 @@ export function ScheduleAuthorizationPanel({ schedule, onLoadHistory, onLoadSche
   const [days, setDays] = useState(7);
   const pendingRequest = useRef<{ signature: string; input: ScheduleAuthorizationRequest } | null>(null);
   useEffect(() => {
+    if (!visible) return;
     let active = true;
     async function refresh() {
       if (!onLoadScheduleAuthorization) { if (active) setLoading(false); return; }
@@ -57,7 +59,7 @@ export function ScheduleAuthorizationPanel({ schedule, onLoadHistory, onLoadSche
     void refresh();
     const timer = window.setInterval(() => { if (document.visibilityState !== 'hidden') void refresh(); }, 5000);
     return () => { active = false; window.clearInterval(timer); };
-  }, [schedule.id, onLoadScheduleAuthorization, reload]);
+  }, [visible,schedule.id, onLoadScheduleAuthorization, reload]);
   useEffect(() => {
     if (!expanded) return;
     const request = ++historyRequest.current;

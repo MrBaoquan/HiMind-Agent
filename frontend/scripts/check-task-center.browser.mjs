@@ -65,7 +65,7 @@ try {
  await page.getByRole('tab',{name:/全部/}).click();
  await page.getByRole('button',{name:'暂停的协作任务',exact:true}).click();
  assert.equal(await page.locator('[data-todo-id="'+executionId+'"]').count(),1);
- await page.getByRole('button',{name:'返回我的任务',exact:true}).click();
+ await page.getByRole('button',{name:'返回任务列表',exact:true}).click();
 
  await page.getByRole('button',{name:'已交付任务',exact:true}).click();
  await page.getByRole('heading',{name:'交付结果与验收'}).waitFor();
@@ -76,7 +76,7 @@ try {
  await page.getByRole('button',{name:'任务详情',exact:true}).click();
  await page.getByRole('tab',{name:'计划与授权',exact:true}).click();
  assert.equal(await page.getByText('执行尝试与重试',{exact:true}).count(),1);
- await page.getByRole('button',{name:'返回我的任务',exact:true}).click();
+ await page.getByRole('button',{name:'返回任务列表',exact:true}).click();
  await page.getByRole('button',{name:'待验收任务',exact:true}).click();
  assert.equal(await page.locator('.mission-detail-head .collaboration-task-status').textContent(),'待核验');
  await page.getByText(/系统将运行必需检查并由另一位专家核对/).waitFor();
@@ -92,7 +92,7 @@ try {
  assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth+1),true);
  await page.screenshot({path:resolve(evidence,'mission-awaiting-verification-mobile.png')});
  await page.setViewportSize({width:1280,height:900});
- await page.getByRole('button',{name:'返回我的任务',exact:true}).click();
+ await page.getByRole('button',{name:'返回任务列表',exact:true}).click();
  const search=page.getByRole('textbox',{name:'搜索任务'});
  await search.fill('报告');
  await page.getByRole('combobox',{name:'工作区筛选'}).selectOption('f:/project');
@@ -103,7 +103,7 @@ try {
  await page.getByRole('heading',{name:'工作流运行',exact:true}).waitFor();
  await page.locator('.workflow-run-context').getByText('未记录模型信息',{exact:true}).waitFor();
  assert.equal(await page.locator('.workflow-run-context').getByText('该运行未调用 AI',{exact:true}).count(),0,'missing workflow definition is not proof that no AI was called');
- await page.getByRole('button',{name:'返回我的任务',exact:true}).click();
+ await page.getByRole('button',{name:'返回任务列表',exact:true}).click();
  await rows.first().waitFor();
  assert.equal(await search.inputValue(),'报告');
  assert.equal(await page.getByRole('combobox',{name:'工作区筛选'}).inputValue(),'f:/project');
