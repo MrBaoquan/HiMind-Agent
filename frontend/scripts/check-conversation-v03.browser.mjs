@@ -47,6 +47,7 @@ const send = page => page.getByRole('button', { name: '发送', exact: true });
 const stop = page => page.getByRole('button', { name: '停止本轮', exact: true });
 const thumb = page => page.locator('.workspace-conversation-thumbnail img');
 const history = page => page.locator('button[aria-controls="shell-sidebar"], .conversation-history-toggle').first();
+const newConversation = page => page.getByRole('button', { name: '新对话', exact: true });
 const settingsPanel = sessionDetails;
 const themeValues = {
   light: { background: 'rgb(254, 254, 255)', history: 'rgb(247, 247, 248)', text: 'rgb(25, 25, 33)', composerBorder: 'rgb(221, 221, 227)', accent: 'rgb(83, 57, 232)' },
@@ -106,7 +107,7 @@ async function geometry(page) {
       return Number(((Math.max(...values) + 0.05) / (Math.min(...values) + 0.05)).toFixed(2));
     };
     const page = box('.workspace-conversations');
-    const sidebar = box('.workspace-conversations-list');
+    const sidebar = box('.conversation-main-sidebar') ?? box('.workspace-conversations-list');
     const transcript = box('.workspace-conversation-messages');
     const composer = box('.workspace-conversation-composer-card');
     const input = box('.workspace-conversation-composer-card textarea');
@@ -120,13 +121,14 @@ async function geometry(page) {
     const settingsLimits = box('.workspace-conversation-settings-limits');
     const settingsActions = box('.workspace-conversation-settings-actions');
     const settingsDrawer = box('.conversation-settings-drawer[open]');
+    const detailsPopover = box('.conversation-details-popover');
     const userBubble = box('.managed-user-bubble');
     const userActions = box('article.user .managed-message-actions');
     const welcome = box('.workspace-conversation-welcome');
     return {
       viewport: { width: innerWidth, height: innerHeight, scrollWidth: document.documentElement.scrollWidth },
       page, sidebar, transcript, composer, input, action, attachment, image, settings, welcome,
-      settingsHeader, settingsBody, settingsFacts, settingsLimits, settingsActions, settingsDrawer, userBubble, userActions,
+      settingsHeader, settingsBody, settingsFacts, settingsLimits, settingsActions, settingsDrawer, detailsPopover, userBubble, userActions,
       contrast: {
         text: contrast(input.color, composer.background),
         action: contrast(action.color, action.background),
@@ -162,7 +164,7 @@ function assertGeometry(measured, theme, state) {
   if (state === 'pasted') {
     assert.ok(image?.width >= 64 && image?.height >= 56, 'thumbnail is legible: ' + label);
   }
-  const { settingsDrawer } = measured;
+  const { settingsDrawer, detailsPopover } = measured;
   if (measured.userBubble && measured.userActions) {
     assert.ok(measured.userActions.y >= measured.userBubble.bottom, 'message actions stay outside the bubble: ' + label);
     if (viewport.width === 1440) assert.ok(measured.userBubble.height <= 49, 'the sample message keeps its single-line density: ' + label);
@@ -172,8 +174,9 @@ function assertGeometry(measured, theme, state) {
     assert.ok(item.hit && item.x >= 0 && item.right <= viewport.width + 1 && item.y >= 0 && item.bottom <= viewport.height + 1,
       'control is covered or outside the viewport: ' + label);
   }
-  const minimumWidth = viewport.width <= 360 ? viewport.width - 48 : settings ? 390 : 510;
+  const minimumWidth = viewport.width <= 360 ? page.width - 32 : settings ? 390 : 510;
   assert.ok(composer.width >= minimumWidth, 'composer width: ' + label);
+  assert.ok(composer.x >= page.x && composer.right <= page.right, 'composer stays within the reading region: ' + label);
   if (settings) {
     assert.equal(settings.background, palette.background, 'shared settings theme: ' + label);
     const { settingsHeader, settingsBody, settingsFacts, settingsLimits, settingsActions } = measured;
@@ -191,6 +194,10 @@ function assertGeometry(measured, theme, state) {
     assert.ok(contrast.settings >= 4.5 && settings.scrollWidth <= settings.clientWidth + 1, 'settings text is legible: ' + label);
     if (settingsDrawer) {
       assert.ok(!input.hit && !action.hit && settingsDrawer.height === viewport.height, 'settings drawer owns the viewport and pointer: ' + label);
+    } else if (detailsPopover) {
+      assert.ok(detailsPopover.hit && detailsPopover.x >= 0 && detailsPopover.right <= viewport.width
+        && detailsPopover.y >= 0 && detailsPopover.bottom <= viewport.height, 'session details fit in the viewport: ' + label);
+      assert.ok(detailsPopover.bottom <= input.y, 'session details leave the composer available: ' + label);
     } else {
       assert.ok(transcript.height >= 120 && transcript.hit, 'settings leave space to read: ' + label);
       assert.ok(settings.right <= input.x + 1 || settings.x >= input.right - 1 || settings.bottom <= input.y + 1,
@@ -460,17 +467,19 @@ try {
           await page.setViewportSize({ width, height: 900 });
           await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(() => requestAnimationFrame(resolve)))));
           if (await history(page).getAttribute('aria-expanded') === 'true') await history(page).click();
-          const create = page.getByRole('button', { name: '新建对话', exact: true });
-          await create.waitFor();
+          await newConversation(page).waitFor({ state: 'hidden' });
           await page.screenshot({ path: resolve(evidence, `collapsed-toolbar-${theme}-${width}.png`), animations: 'disabled' });
+          await history(page).click();
+          const create = newConversation(page);
+          await create.waitFor();
           const bounds = await create.evaluate(node => {
             const rect = node.getBoundingClientRect();
             return { x: rect.x, right: rect.right, width: rect.width,
               hit: node.contains(document.elementFromPoint(rect.x + rect.width / 2, rect.y + rect.height / 2)) };
           });
-          receipts.push({ check: 'collapsed history keeps new conversation reachable', theme, width, bounds });
+          receipts.push({ check: 'new conversation is reachable by reopening the sidebar', theme, width, bounds });
           assert.ok(bounds.x >= 0 && bounds.right <= width && bounds.hit,
-            `new conversation clipped with collapsed history: ${theme} at ${width}px (${bounds.x}–${bounds.right})`);
+            `new conversation clipped in the sidebar: ${theme} at ${width}px (${bounds.x}–${bounds.right})`);
         }
       } finally {
         await context.close();
@@ -485,9 +494,16 @@ try {
       try {
         const page = await usePage(context);
         await openFixture(page, url);
-        await screenshot(page, theme, width < 768 ? 'narrow' : 'desktop', width === 1440 ? 'desktop' : width === 360 ? 'narrow' : undefined);
+        const reading = await screenshot(page, theme, width < 768 ? 'narrow' : 'desktop', width === 1440 ? 'desktop' : width === 360 ? 'narrow' : undefined);
         await openSettings(page);
-        await screenshot(page, theme, 'settings', width === 1440 ? 'desktop' : width === 360 ? 'narrow' : undefined);
+        const details = await screenshot(page, theme, 'settings', width === 1440 ? 'desktop' : width === 360 ? 'narrow' : undefined);
+        assert.ok(details.detailsPopover, 'session details open as a floating panel');
+        for (const region of ['transcript', 'composer']) {
+          for (const coordinate of ['x', 'y', 'width', 'height']) {
+            assert.ok(Math.abs(details[region][coordinate] - reading[region][coordinate]) <= 1,
+              `session details moved ${region} ${coordinate} at ${width}px (${theme})`);
+          }
+        }
         await page.keyboard.press('Escape');
         await settingsPanel(page).waitFor({ state: 'hidden' });
         await waitForSessionFocus(page);
@@ -518,7 +534,12 @@ try {
       try {
         const page = await usePage(context);
         await openFixture(page, url);
-        await page.getByRole('button', { name: '新建对话', exact: true }).click();
+        if (width === 360) {
+          assert.equal(await history(page).getAttribute('aria-expanded'), 'false');
+          await page.keyboard.press('Control+n');
+        } else {
+          await newConversation(page).click();
+        }
         await page.getByRole('heading', { name: '想在这个工作区做什么？' }).waitFor();
         await page.mouse.move(0, 0);
         await screenshot(page, theme, 'empty', width === 1440 ? 'empty' : undefined);
