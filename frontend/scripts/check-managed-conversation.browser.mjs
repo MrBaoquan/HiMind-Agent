@@ -521,7 +521,10 @@ try {
   assert.ok(Math.abs(restoredAnchorOffset - historicAnchor.offset) <= 2, 'distant anchor was not restored');
   const reads = await historyPage.evaluate(() => JSON.parse(sessionStorage.getItem('fixture-history-reads')));
   assert.equal(reads[0].direction, 'latest');
-  assert.ok(reads.length <= 2, 'distant restore must not replay the full transcript');
+  assert.equal(reads.filter(read => read.direction === 'latest').length, 1);
+  assert.ok(reads[1]?.cursor?.endsWith(':' + (historicAnchor.anchor - 1)), 'distant restore seeks the saved anchor');
+  assert.ok(reads.slice(2).every(read => Number(read.cursor?.split(':').at(-1)) >= 1102),
+    'after the anchor seek only the live cursor should advance');
   assert.ok(reads.every(read => read.count <= 100));
   await historyPage.evaluate(() => window.dispatchEvent(new Event('fixture-append-history')));
   await historyPage.getByRole('button', { name: '返回最新消息', exact: true }).click();
@@ -535,7 +538,7 @@ try {
   await pendingInput.waitFor();
   assert.equal(await historyPage.getByText('正在运行', { exact: true }).count(), 0);
   await historyPage.getByRole('button', { name: '加载更早的消息', exact: true }).click();
-  await historyPage.getByText('正在查看历史消息', { exact: true }).waitFor();
+  await historyPage.getByRole('button', { name: '返回最新消息', exact: true }).waitFor();
   await pendingInput.waitFor();
   await historyPage.reload();
   await pendingInput.waitFor();
@@ -620,6 +623,7 @@ try {
   await prepareConversation(settingsPage);
   await permissionTrigger(settingsPage).waitFor();
   await settingsPage.getByRole('textbox', { name: '消息', exact: true }).fill('设置读取保留草稿');
+  const settingsDraftBefore = await settingsPage.getByRole('textbox', { name: '消息', exact: true }).boundingBox();
   assert.equal(await settingsPage.evaluate(() => sessionStorage.getItem('fixture-settings-reads')), null);
   await showSessionDetails(settingsPage);
   const settingsPanel = settingsPage.getByRole('region', { name: '会话详情', exact: true });
@@ -632,9 +636,11 @@ try {
   const settingsGeometry = await settingsPage.evaluate(() => {
     const panel = document.querySelector('.workspace-conversation-settings').getBoundingClientRect();
     const draft = document.querySelector('.workspace-conversation-compose textarea').getBoundingClientRect();
-    return { panelLeft: panel.left, draftRight: draft.right, draftBottom: draft.bottom, height: innerHeight, overflow: document.documentElement.scrollWidth > innerWidth };
+    return { panelLeft: panel.left, panelRight: panel.right, panelBottom: panel.bottom, width: innerWidth, height: innerHeight,
+      draft: { x: draft.x, y: draft.y, width: draft.width, height: draft.height }, overflow: document.documentElement.scrollWidth > innerWidth };
   });
-  assert.ok(settingsGeometry.panelLeft >= settingsGeometry.draftRight && settingsGeometry.draftBottom < settingsGeometry.height);
+  assert.deepEqual(settingsGeometry.draft, settingsDraftBefore, 'floating settings preserve the composer geometry');
+  assert.ok(settingsGeometry.panelLeft >= 0 && settingsGeometry.panelRight <= settingsGeometry.width && settingsGeometry.panelBottom <= settingsGeometry.height);
   assert.equal(settingsGeometry.overflow, false);
   await settingsPage.screenshot({ path: resolve(evidence, 'native-model-settings-fixture.png') });
   // Executor selection is a new-conversation setting. Verify Harness in a
@@ -843,8 +849,11 @@ try {
   assert.match(await claudePage.evaluate(() => sessionStorage.getItem('fixture-last-file-grant')), /^[\da-f-]{36}$/);
   await claudePage.getByText('本轮已停止', { exact: true }).waitFor();
   await claudePage.reload();
-  assert.match(await claudePage.locator('.conversation-composer-executor').getAttribute('title'), /Claude Code/,
-    'the icon-only session settings control exposes the executor name');
+  const existingExecutor = claudePage.locator('summary[aria-label="切换对话执行器"]');
+  assert.match(await existingExecutor.getAttribute('title'), /Claude Code/, 'the existing executor trigger exposes the executor name');
+  await existingExecutor.click();
+  await claudePage.getByRole('group', { name: '切换对话执行器' }).getByText('此会话的执行器暂不支持切换。').waitFor();
+  await existingExecutor.press('Escape');
   assert.equal(await executorTrigger(claudePage).count(), 0, 'draft settings appear only in a new draft');
   await claudePage.getByText('本轮已停止', { exact: true }).waitFor();
   const claudeBackend = await claudePage.evaluate(() => JSON.parse(localStorage.getItem('managed-conversation-browser-backend')));

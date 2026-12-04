@@ -3,7 +3,8 @@ export const permissionTrigger = page => page.locator('summary[aria-label="权�
 export const permissionMenu = page => page.locator('.is-permission[open] .conversation-toolbar-options');
 export const sessionRows = page => page.locator('.conversation-session-link');
 export const historyToggle = page => page.locator('.conversation-history-toggle');
-export const sessionDetails = page => page.getByRole('region', { name: '会话详情', exact: true });
+export const sessionDetails = page => page.getByRole('region', { name: '会话详情', exact: true })
+  .or(page.getByRole('dialog', { name: '会话详情', exact: true })).first();
 export const openCodeConfig = page => page.getByRole('region', { name: 'OpenCode 运行配置', exact: true });
 
 export async function selectExecutor(page, provider) {
@@ -23,14 +24,23 @@ export async function showOpenCodeConfig(page) {
 }
 
 export async function showHistory(page) {
-  if (!await page.getByRole('combobox', { name: '对话状态' }).isVisible()) await historyToggle(page).click();
+  const list = page.getByRole('complementary', { name: '对话列表', exact: true });
+  if (!await list.isVisible()) {
+    await historyToggle(page).or(page.getByRole('button', { name: '主导航', exact: true })).first().click();
+    await list.waitFor();
+  }
 }
 
 export async function sessionAction(page, name, row = sessionRows(page).and(page.locator('[aria-pressed="true"]'))) {
   const menu = page.getByRole('menu', { name: /^对话操作 · / });
   if (!await menu.isVisible()) {
-    await showHistory(page);
-    await row.press('Shift+F10');
+    const titleMenu = page.getByRole('button', { name: '会话操作', exact: true });
+    if (await titleMenu.isVisible() && await row.and(page.locator('[aria-pressed="true"]')).count()) {
+      await titleMenu.click();
+    } else {
+      await showHistory(page);
+      await row.first().press('Shift+F10');
+    }
   }
   return menu.getByRole('menuitem', { name, exact: true });
 }
@@ -41,5 +51,5 @@ export async function showSessionDetails(page) {
 }
 
 export async function waitForSessionFocus(page) {
-  await page.waitForFunction(() => document.activeElement?.matches('.conversation-session-link, .conversation-history-toggle'));
+  await page.waitForFunction(() => document.activeElement?.matches('.conversation-session-link, .conversation-history-toggle, .conversation-title-menu'));
 }
