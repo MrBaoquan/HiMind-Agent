@@ -753,7 +753,7 @@ impl Owner {
                 &next.binding,
             )
             .map_err(|error| {
-                tracing::warn!(%error, "OpenCode access changed before the ledger update completed");
+                eprintln!("OpenCode access changed before the ledger update completed: {error}");
                 "OPENCODE_SESSION_ACCESS_UPDATE_UNCONFIRMED".to_owned()
             })?;
         Ok(json!({"execution_access":access.as_str()}))
