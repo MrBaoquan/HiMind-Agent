@@ -598,6 +598,10 @@ const workspaceFiles = new Map([
   ['src/preview.png', ''],
   ['src/preview.pdf', ''],
 ]);
+if (new URLSearchParams(location.search).has('context-instructions')) {
+  workspaceFiles.set('AGENTS.md', '保留工作区验收记录。');
+  workspaceFiles.set('nested/CLAUDE.md', '子目录示例。');
+}
 managedSessions.workspaceDirectory = async (_workspace, query) => {
   const prefix = query ? query + '/' : '';
   const entries = new Map<string, { name: string; path: string; directory: boolean }>();

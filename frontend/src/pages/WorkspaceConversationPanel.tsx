@@ -126,6 +126,7 @@ function supportsNativeImageInput(provider: ManagedProvider | undefined, reporte
   return provider === 'personal.codex' && reported === true;
 }
 const maxComposerImages = 4;
+const projectInstructionNames = new Set(['AGENTS.md', 'AGENTS.override.md', 'CLAUDE.md']);
 type DraftAccessDefaults = {
   'personal.codex'?: CodexExecutionAccess;
   'personal.claude'?: ClaudeExecutionAccess | 'selected_workspace_files';
@@ -312,6 +313,8 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
   const [unresolvedCreate, setUnresolvedCreate] = useState<string>();
   const reconcilingRequests = useRef(new Set<string>());
   const [contextReadback, setContextReadback] = useState<{ session: string; text: string } | null>(null);
+  const [contextFiles, setContextFiles] = useState<{ session: string; workspace: string; files: string[] }>();
+  const contextFilesRevision = useRef(0);
   const contextReadSequence = useRef(0);
   const [retryChoice, setRetryChoice] = useState('');
   const [messageDraft, setMessageDraft] = useState<{ session: string; content: string; mode: 'edit' | 'quote'; hadAttachments?: boolean; hadReferences?: boolean; imageItem?: ManagedInboxItem } | null>(null);
@@ -350,7 +353,7 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
   const [reviewWidth, setReviewWidth] = useState(() => savedPaneWidth('review', reviewSize));
   const [workspaceStates, setWorkspaceStates] = useState<Record<string, ConversationWorkspaceState>>({});
   const [reviewExpanded, setReviewExpanded] = useState(false);
-  const reviewOrigin = useRef<HTMLButtonElement | null>(null);
+  const reviewOrigin = useRef<HTMLElement | null>(null);
   const reviewToggle = useRef<HTMLButtonElement>(null);
   const reviewId = useId();
   const reviewTitleId = useId();
@@ -3276,6 +3279,15 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
     requestAnimationFrame(() => document.getElementById(reviewTitleId)?.focus({ preventScroll: true }));
   };
   const reviewWorkspace = selectedId ? selected?.workspace_ref ?? undefined : currentPath;
+  async function readContextFiles() {
+    if (!selectedId || !reviewWorkspace || sidePane) return;
+    const revision = ++contextFilesRevision.current;
+    const files = await managedSessions.workspaceDirectory(reviewWorkspace, '').then(result => result.entries
+      .filter(entry => !entry.directory && projectInstructionNames.has(entry.path)).map(entry => entry.path), () => []);
+    if (alive.current && currentConversation.current === selectedId && revision === contextFilesRevision.current) {
+      setContextFiles({ session: selectedId, workspace: reviewWorkspace, files });
+    }
+  }
   const resourceOpenRevision = useRef(0);
   const resources = useMemo<ConversationResourceAccess | undefined>(() => selectedId && reviewWorkspace && !sidePane ? {
     workspace: reviewWorkspace,
@@ -4282,11 +4294,19 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
             {selectedGrant ? <small>{selectedGrant.writable ? '可修改' : '只读'} · {selectedGrant.files.length} 个文件</small> : null}
             <div className="conversation-composer-models">
             {historyReady && !retired ? <ConversationToolbarMenu label="上下文" icon={<ChartPie size={14} aria-hidden="true" />}
-              kind="context" value="">
+              kind="context" value="" onOpen={() => void readContextFiles()}>
               {close => <>
                 <p className="conversation-toolbar-note" title={selected.workspace_ref || undefined}>{directoryName(selected.workspace_ref) || '会话工作区'}</p>
                 {selectedFileReferences.map(file => <p className="conversation-toolbar-note" key={file.identity} title={file.path}>{file.path}</p>)}
                 {selectedImages.length ? <p className="conversation-toolbar-note">{selectedImages.length} 张图片</p> : null}
+                {contextFiles?.session === selectedId && contextFiles?.workspace === reviewWorkspace && contextFiles?.files.length && resources ? <>
+                  <p className="conversation-toolbar-note">工作区指令文件</p>
+                  {contextFiles.files.map(path => <button key={path} type="button" className="conversation-toolbar-option"
+                    onClick={event => {
+                      const trigger = event.currentTarget.closest('details')?.querySelector<HTMLElement>('summary') ?? event.currentTarget;
+                      void resources.open({ path }, trigger).then(close, reason => setIssue(managedError(reason)));
+                    }}><FileCode2 size={14} aria-hidden="true" /><span>{path}</span></button>)}
+                </> : null}
                 {executorOptions?.pending || readCompactionContext() ? <button type="button" className="conversation-toolbar-option"
                   onClick={() => { close(); setHandoffCompaction(false); setHandoffBoundary(undefined); setHandoffSource(selected.session_id); }}>查看交接</button> : null}
                 {scopedStatus?.native_commands?.includes('context') && selectedId
