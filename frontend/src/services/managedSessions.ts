@@ -307,7 +307,8 @@ export const managedSessions = {
   livePreview: (session_id: string, known?: Pick<ManagedLivePreview, 'id' | 'size'>) => call<ManagedLivePreview | null>(
     'preview.live', { session_id, ...(known ? { stream_id: known.id, size: known.size } : {}) },
   ),
-  backgroundActivity: (session_id: string) => call<ManagedBackgroundActivity>('background.list', { session_id }),
+  backgroundActivity: (session_id: string) =>
+    call<{ groups: ManagedBackgroundActivity[] }>('background.list', { session_id, all_segments: true }),
   stopBackgroundActivity: (session_id: string, process_id: string, { owner, segment }: ManagedBackgroundActivity) =>
     call<{ active: boolean }>('background.stop', { session_id, process_id, owner, segment }),
   list: (input: { project_id?: string; include_children?: boolean; workspace_root?: string; cursor?: string; limit?: number; query?: string; archived?: boolean; deleted?: boolean; completed?: boolean }) => call<ManagedCatalog>('list', input),

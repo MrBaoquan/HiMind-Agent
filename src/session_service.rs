@@ -1206,6 +1206,8 @@ pub(crate) fn desktop_background_activity(input: Value, stop: bool) -> Result<Va
         process_id: Option<String>,
         owner: Option<String>,
         segment: Option<String>,
+        #[serde(default)]
+        all_segments: bool,
     }
     let request: Request =
         serde_json::from_value(input).map_err(|_| "SESSION_BACKGROUND_UNAVAILABLE")?;
@@ -1229,19 +1231,44 @@ pub(crate) fn desktop_background_activity(input: Value, stop: bool) -> Result<Va
         || stop != request.process_id.is_some()
         || stop != request.owner.is_some()
         || stop != request.segment.is_some()
+        || (stop && request.all_segments)
     {
         return Err("SESSION_BACKGROUND_UNAVAILABLE".into());
     }
-    let active = ledger
-        .current_session_segment(&root)
-        .map_err(|e| e.to_string())?;
-    let reference =
-        managed_reference(active.as_deref().unwrap_or(&root)).map_err(|e| e.to_string())?;
+    let root_reference = managed_reference(&root).map_err(|e| e.to_string())?;
+    if request.all_segments {
+        return runtime::codex::conversation_background_terminals(
+            root_reference
+                .workspace_ref
+                .as_deref()
+                .ok_or("SESSION_WORKSPACE_REQUIRED")?,
+            &root,
+        );
+    }
+    let segment = if let Some(segment) = request.segment {
+        if segment != root
+            && ledger
+                .session_segment_root(&segment)
+                .map_err(|e| e.to_string())?
+                .as_deref()
+                != Some(&root)
+        {
+            return Err("SESSION_BACKGROUND_OWNER_CHANGED".into());
+        }
+        segment
+    } else {
+        ledger
+            .current_session_segment(&root)
+            .map_err(|e| e.to_string())?
+            .unwrap_or(root.clone())
+    };
+    let reference = if segment == root {
+        root_reference
+    } else {
+        managed_reference(&segment).map_err(|e| e.to_string())?
+    };
     if reference.runtime_provider != crate::runtime::PROVIDER_CODEX {
         return Err("SESSION_BACKGROUND_UNAVAILABLE".into());
-    }
-    if stop && request.segment.as_deref() != Some(reference.session_id.as_str()) {
-        return Err("SESSION_BACKGROUND_OWNER_CHANGED".into());
     }
     let workspace = reference
         .workspace_ref

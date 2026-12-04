@@ -806,9 +806,9 @@ if (nativeForkPreview) {
   };
 }
 let managedBackgroundIds = ['12345'];
-managedSessions.backgroundActivity = async id => ({
-  owner: 'fixture-owner', segment: id,
-  process_ids: new URLSearchParams(location.search).has('background-activity') ? managedBackgroundIds : [],
+managedSessions.backgroundActivity = async id => ({ groups:
+  new URLSearchParams(location.search).has('background-activity') && managedBackgroundIds.length
+    ? [{ owner: 'fixture-owner', segment: id, process_ids: managedBackgroundIds }] : [],
 });
 managedSessions.stopBackgroundActivity = async (id, processId, snapshot) => {
   if (snapshot.segment !== id || snapshot.owner !== 'fixture-owner' || !managedBackgroundIds.includes(processId)) {
@@ -1581,6 +1581,7 @@ if (new URLSearchParams(location.search).has('executor-switch')) {
       state.segments.push({ number: state.segments.length + 1, provider: to, native_session_id: crypto.randomUUID(), executor: null });
       state.pending = null;
       session.runtime_provider = to;
+      session.provider_session_id = state.segments[state.segments.length - 1].native_session_id;
       backend.executionAccess = { ...backend.executionAccess, [id]: access };
       persist();
       append(id, 'host.executor.switched', '', '', { from, to });
