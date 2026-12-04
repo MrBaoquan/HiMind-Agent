@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useState, useRef, useLayoutEffect, useId, type CSSProperties } from 'react';
-import { Activity, AlertCircle, Search } from 'lucide-react';
+import { Activity, AlertCircle, MessageCircle, Search } from 'lucide-react';
 import { tailPath } from './pathDisplay';
 // 状态图标链吃的是图标数据：同一个图标位在等待/运行/完成之间形变。
 import { CircleAlert, CircleCheck, CircleDashed, Clock, LoaderCircle as loaderIconData } from 'lucide';
@@ -8,6 +8,10 @@ import { EmptyState, PageHeader } from '../components/Common';
 import { MorphIcon } from '../components/MorphIcon';
 import { PanelSplitter } from '../components/PanelSplitter';
 import { usePanelWidth } from '../components/usePanelWidth';
+import { managedSessions } from '../services/managedSessions';
+import type { NavigationTarget } from '../types';
+import { conversationWorkStatus, projectConversationActions, type ConversationWorkSnapshot, type ConversationWorkState } from '../work/conversationActions';
+import { readConversationReadThrough } from './managedConversationUiState';
 import type { AgentActivityItem, AgentTaskHistoryItem, CurrentTaskStatus } from '../services/agentApi';
 import {
   TASK_ACTIVE_STATUSES,
@@ -46,6 +50,8 @@ type ActivitySource = 'dashboard' | 'workflow' | 'skill' | 'schedule';
 
 type TaskCenterPageProps = {
   currentTask: CurrentTaskStatus | null;
+  conversationStates?: ConversationWorkSnapshot | null;
+  onOpenConversation?: (target: NavigationTarget) => void;
   missionCatalog?: MissionCatalog;
   initialContext?: TaskListContext;
   onContextChange?: (context: TaskListContext) => void;
@@ -210,7 +216,7 @@ function activityTime(entry: ActivityEntry) {
   return entry.finishedAt || entry.updatedAt || entry.createdAt;
 }
 
-export function TaskCenterPage({ currentTask, dashboardEnabled, initialMissionId, missionResultTarget, initialActivityId, initialActivitySource, dashboardHistory, missionNavigationRevision, requestedView, onViewRequestConsumed, onReturnToProjectActivity, onOpenRuntimeStatus,
+export function TaskCenterPage({ currentTask, conversationStates, onOpenConversation, dashboardEnabled, initialMissionId, missionResultTarget, initialActivityId, initialActivitySource, dashboardHistory, missionNavigationRevision, requestedView, onViewRequestConsumed, onReturnToProjectActivity, onOpenRuntimeStatus,
   missionCatalog, initialContext = EMPTY_TASK_CONTEXT, onContextChange, onMissionSelectionChange, onActivitySelectionChange, onBackToSource, sourceBackLabel, onOpenWorkflowLibrary,
   onLoadTaskHistory, onLoadLocalActivity, onOpenDashboard, onOpenWorkflowRun, ...actions }: TaskCenterPageProps) {
   const fallbackCatalog = useMissionCatalog(!missionCatalog);
@@ -220,6 +226,10 @@ export function TaskCenterPage({ currentTask, dashboardEnabled, initialMissionId
   const contextRef = useRef(context);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
+  const [locatingConversation, setLocatingConversation] = useState('');
+  const [conversationIssue, setConversationIssue] = useState('');
+  const conversationNavigation = useRef(0);
+  useEffect(() => () => { conversationNavigation.current += 1; }, []);
   const [missionId, setMissionId] = useState(initialMissionId || '');
   const initialActivityKey = initialActivityId ? `${initialActivitySource === 'dashboard' ? 'dashboard-task' : 'activity'}:${initialActivityId}` : '';
   const [activityId, setActivityId] = useState(initialActivityKey);
@@ -315,9 +325,67 @@ export function TaskCenterPage({ currentTask, dashboardEnabled, initialMissionId
     && (!context.method || row.method === context.method)
     && (!context.query.trim() || (row.search + ' ' + row.client).toLowerCase().includes(context.query.trim().toLowerCase())));
   const lifecycle = (row: typeof rows[number]) => taskLifecycle(row, catalog.activities || allItems);
-  const counts = {all:scoped.length, attention:scoped.filter(r=>r.needsUser).length, running:scoped.filter(r=>lifecycle(r)==='running').length, waiting:scoped.filter(r=>lifecycle(r)==='waiting').length, ended:scoped.filter(r=>r.ended).length};
+  const readThrough = readConversationReadThrough();
+  const attentionTargets = new Map(projectConversationActions(conversationStates ?? null).map(action => [action.source.ownerId, action.target]));
+  const conversations = (onOpenConversation && !context.kind && !context.method ? conversationStates?.states ?? [] : [])
+    .filter(({ session, title }) => (!context.workspace || (context.workspace === '__unknown' ? !session.workspace_ref
+      : workspaceKey(session.workspace_ref || '') === context.workspace))
+      && (!context.query.trim() || `${title} ${session.workspace_ref || ''}`.toLowerCase().includes(context.query.trim().toLowerCase())))
+    .map(row => {
+      const state = conversationWorkStatus(row);
+      const seen = readThrough[row.session.session_id];
+      const unread = seen !== undefined && !row.turn_state.active_turn && row.turn_state.outcome === 'turn.completed'
+        && row.turn_state.as_of_sequence > seen;
+      return { row, state, unread, seen };
+    }).filter(({ state, unread }) => unread || state.needsUser || ['running', 'queued', 'unknown'].includes(state.lifecycle));
+  const counts = {
+    all: scoped.length + conversations.length,
+    attention: scoped.filter(row => row.needsUser).length + conversations.filter(({ state }) => state.needsUser).length,
+    running: scoped.filter(row => lifecycle(row) === 'running').length + conversations.filter(({ state }) => state.lifecycle === 'running').length,
+    waiting: scoped.filter(row => lifecycle(row) === 'waiting').length + conversations.filter(({ state }) => state.lifecycle === 'waiting').length,
+    ended: scoped.filter(row => row.ended).length + conversations.filter(({ state }) => state.lifecycle === 'ended').length,
+    unread: conversations.filter(({ unread }) => unread).length,
+  };
   const filtered = scoped.filter(row => context.view === 'all' || (context.view === 'attention' ? row.needsUser : context.view === 'ended' ? row.ended : lifecycle(row) === context.view));
-  const workspaces = new Map(rows.filter(r=>r.workspace).map(r=>[workspaceKey(r.workspace), r.workspace]));
+  const visibleConversations = conversations.filter(({ state, unread }) => context.view === 'all'
+    || (context.view === 'attention' ? state.needsUser : context.view === 'unread' ? unread : state.lifecycle === context.view));
+  const conversationWorkspaces = (conversationStates?.states ?? []).flatMap(({ session }) => session.workspace_ref ? [session.workspace_ref] : []);
+  const workspaces = new Map([...rows.flatMap(row => row.workspace ? [row.workspace] : []), ...conversationWorkspaces]
+    .map(path => [workspaceKey(path), path]));
+  async function showConversation(row: ConversationWorkState, unreadAfter?: number) {
+    const { session } = row;
+    const target = { page: 'builtin-ai' as const, sessionId: session.session_id,
+      projectId: session.project_id || '', workspace: session.workspace_ref || '' };
+    if (unreadAfter === undefined) {
+      conversationNavigation.current += 1;
+      setLocatingConversation('');
+      onOpenConversation?.(attentionTargets.get(session.session_id) ?? target);
+      return;
+    }
+    const token = ++conversationNavigation.current;
+    setLocatingConversation(session.session_id);
+    setConversationIssue('');
+    try {
+      let cursor = `${session.session_id}:${unreadAfter}`;
+      for (let index = 0; index < 4; index += 1) {
+        const page = await managedSessions.events(session.session_id, cursor, 'after');
+        if (token !== conversationNavigation.current) return;
+        const result = page.events.find(({ session_id, sequence, event }) => session_id === session.session_id
+          && sequence > unreadAfter && event.event_type === 'message.assistant');
+        if (result) {
+          onOpenConversation?.({ ...target, conversationSequence: result.sequence });
+          return;
+        }
+        if (!page.has_more || cursor === page.cursor) break;
+        cursor = page.cursor;
+      }
+      onOpenConversation?.(target);
+    } catch {
+      if (token === conversationNavigation.current) setConversationIssue('暂时无法定位未读消息，请重试。');
+    } finally {
+      if (token === conversationNavigation.current) setLocatingConversation('');
+    }
+  }
   const update = (patch: Partial<TaskListContext>) => {
     const next = {...contextRef.current, ...patch, scrollTop:0};
     contextRef.current = next; restoreTarget.current = 0; setContext(next);
@@ -410,11 +478,28 @@ export function TaskCenterPage({ currentTask, dashboardEnabled, initialMissionId
           <label className="task-select-filter"><span>类型</span><select aria-label="任务类型" value={context.kind || ''} onChange={event => update({kind: event.target.value ? event.target.value as 'mission' | 'activity' : undefined})}><option value="">全部类型</option><option value="mission">协作任务</option><option value="activity">运行记录</option></select></label>
           <details className="task-more-filters"><summary>更多筛选</summary><label>执行方式<select aria-label="执行方式筛选" value={context.method} onChange={e=>update({method:e.target.value})}><option value="">全部执行方式</option>{[...new Set(rows.map(r=>r.method))].map(v=><option key={v}>{v}</option>)}</select></label></details>
         </div>
-        <div className="task-center-filters" role="tablist" aria-label="任务视图">{([{id:'all',label:'全部'},{id:'attention',label:'待我处理'},{id:'running',label:'执行中'},{id:'waiting',label:'等待中'},{id:'ended',label:'已结束'}] as const).map(v=><button key={v.id} role="tab" aria-selected={context.view===v.id} className={context.view===v.id?'active':''} onClick={()=>update({view:v.id})}>{v.label}<small>{counts[v.id]}</small></button>)}</div>
+        <div className="task-center-filters" role="tablist" aria-label="任务视图">{([{id:'all',label:'全部'},{id:'attention',label:'待我处理'},{id:'running',label:'执行中'},{id:'waiting',label:'等待中'},{id:'ended',label:'已结束'},{id:'unread',label:'未读结果'}] as const)
+          .filter(view => view.id !== 'unread' || onOpenConversation).map(v=><button key={v.id} role="tab" aria-selected={context.view===v.id} className={context.view===v.id?'active':''} onClick={()=>update({view:v.id})}>{v.label}<small>{counts[v.id]}</small></button>)}</div>
         </div>
         {activityId && !selectedActivity && !loading && !dashboardHistory?.loading ? <div className="task-center-alert" role="status"><AlertCircle size={16}/><span>这项任务记录暂不可用，可返回来源位置或重新读取。</span>{onBackToSource ? <button className="btn" onClick={onBackToSource}>{sourceBackLabel || '返回来源'}</button> : null}<button className="btn" onClick={() => { void load(); void dashboardHistory?.refresh(); }}>重新读取</button></div> : null}
         {sourceError || catalog.error ? <div className="task-center-alert" role="alert"><AlertCircle size={16}/><span>{sourceError || catalog.error}</span><button className="btn" onClick={()=>{void load();void catalog.refresh();void dashboardHistory?.refresh();}}>重新读取</button></div> : null}
-        {(loading || catalog.loading) && !rows.length ? <div className="task-center-loading"><BusyIndicator/>正在读取任务</div>
+        {conversationIssue ? <p className="task-center-alert" role="alert">{conversationIssue}</p> : null}
+        {visibleConversations.length ? <div className="task-center-list" aria-label="对话执行">
+          {visibleConversations.map(({ row, state, unread, seen }) => <article className="task-center-row" key={row.session.session_id}>
+            <MessageCircle size={16} aria-hidden="true" />
+            <div className="task-center-row-main">
+              <div className="task-center-row-title"><button className="task-title-link" type="button"
+                disabled={locatingConversation === row.session.session_id}
+                onClick={() => void showConversation(row, unread ? seen : undefined)}>{row.title || '对话'}</button>
+                <span>{unread ? '未读结果' : state.statusLabel}</span>
+              </div>
+              <div className="task-center-row-meta"><span className="task-workspace-label" title={row.session.workspace_ref || undefined}>
+                {row.session.workspace_ref ? tailPath(row.session.workspace_ref, 1) : '未记录工作区'}
+              </span></div>
+            </div>
+          </article>)}
+        </div> : null}
+        {(loading || catalog.loading) && !rows.length && !visibleConversations.length ? <div className="task-center-loading"><BusyIndicator/>正在读取任务</div>
           : filtered.length ? <div className="task-center-list">{filtered.map(row=>{
             if (row.mission) {
               const mission=row.mission; const progress=missionProgress(mission); const activities=missionActivities(mission.mission_id); const todo=missionTodo(mission, activities); const wait=missionWait(mission);
@@ -432,7 +517,7 @@ export function TaskCenterPage({ currentTask, dashboardEnabled, initialMissionId
               <div className="task-entry-context"><span title={row.workspace}>{row.workspace || '未记录工作区'}</span><span>来源：{row.client}</span><span>{row.method}{row.trigger?' · '+row.trigger:''}</span>{!item.workflow_run_id?<button className="task-center-row-action" aria-current={activityId === activitySelectionKey(item) ? 'true' : undefined} onClick={event=>{rememberTaskTrigger(row.id, event.currentTarget);rememberScroll();setActivityId(activitySelectionKey(item));}}>查看任务</button>:null}</div>
               {children.length ? <details className="task-related-runs"><summary>{children.length} 次关联执行（委派 / 重试）</summary>{children.map(child=><div key={child.id}><span>{child.title} · {activityStatusLabel(child)||taskStatusLabel(child.status)}</span>{openRun&&child.workflow_run_id?<button className="task-center-row-action" onClick={()=>openRun(child.workflow_run_id!)}>查看执行</button>:null}</div>)}</details>:null}
             </div>;
-          })}</div> : <EmptyState icon={Activity} title={rows.length?'没有匹配的任务':'还没有任务'} text={rows.length?'调整搜索或筛选条件。':'新建协作任务或运行工作流后，在这里跟踪进展。'}/>}
+          })}</div> : !visibleConversations.length ? <EmptyState icon={Activity} title={rows.length?'没有匹配的任务':'还没有任务'} text={rows.length?'调整搜索或筛选条件。':'新建协作任务或运行工作流后，在这里跟踪进展。'}/> : null}
       </section>
     </> : null}
     {docked ? <PanelSplitter label="调整任务列表宽度" controls={taskListId} width={taskListPane.width} min={280} max={taskListPane.max}

@@ -51,7 +51,7 @@ import './WorkspaceConversationPanel.css';
 import '../components/ProductWorkspace.css';
 
 type SidePane = { session: ManagedSession; bringReply: (sessionId: string, sequence: number) => Promise<void> };
-type Props = { active?: boolean; conversationStates?: ConversationWorkSnapshot | null; onAddDirectory?: () => void; projectId: string; includeChildren: boolean; paths: WorkspaceRegistryBinding[]; projectLabels?: ReadonlyMap<string, string>; initialPath?: string; initialSessionId?: string; initialActionTarget?: ConversationActionTarget; initialSelection?: ConversationSelection; initialDraft?: boolean; initialReadingView?: boolean; workItemRequest?: string; projectNavigation?: ConversationProjectNavigation; welcome?: ReactNode; context?: (directory?: ReactNode, showProject?: boolean) => ReactNode; onRevealResult?: (path: string, sessionId: string) => Promise<void>; onOpenWorkflowRun?: (runId: string) => void; onManageSkills?: () => void; onLocationChange?: (target: NavigationTarget) => void; sidePane?: SidePane };
+type Props = { active?: boolean; conversationStates?: ConversationWorkSnapshot | null; onAddDirectory?: () => void; projectId: string; includeChildren: boolean; paths: WorkspaceRegistryBinding[]; projectLabels?: ReadonlyMap<string, string>; initialPath?: string; initialSessionId?: string; initialActionTarget?: ConversationActionTarget; initialMessageSequence?: number; initialSelection?: ConversationSelection; initialDraft?: boolean; initialReadingView?: boolean; workItemRequest?: string; projectNavigation?: ConversationProjectNavigation; welcome?: ReactNode; context?: (directory?: ReactNode, showProject?: boolean) => ReactNode; onRevealResult?: (path: string, sessionId: string) => Promise<void>; onOpenWorkflowRun?: (runId: string) => void; onManageSkills?: () => void; onLocationChange?: (target: NavigationTarget) => void; sidePane?: SidePane };
 type SessionMenu = ConversationSelection & { trigger: HTMLElement; x: number; y: number };
 type SessionDialog = ConversationSelection & { kind: 'rename' | 'delete'; trigger: HTMLElement };
 
@@ -176,7 +176,7 @@ function SubmittedMessageBubble({ text, image = false }: { text: string; image?:
   </article>;
 }
 
-export function WorkspaceConversationPanel({ active = true, conversationStates, projectId, includeChildren, paths, projectLabels, initialPath, initialSessionId, initialActionTarget, initialSelection, initialDraft, initialReadingView, workItemRequest, projectNavigation, welcome, context, onRevealResult, onOpenWorkflowRun, onManageSkills, onAddDirectory, onLocationChange, sidePane }: Props) {
+export function WorkspaceConversationPanel({ active = true, conversationStates, projectId, includeChildren, paths, projectLabels, initialPath, initialSessionId, initialActionTarget, initialMessageSequence, initialSelection, initialDraft, initialReadingView, workItemRequest, projectNavigation, welcome, context, onRevealResult, onOpenWorkflowRun, onManageSkills, onAddDirectory, onLocationChange, sidePane }: Props) {
   const [catalog, setCatalog] = useState<ManagedCatalog | null>(null);
   const [selected, setSelected] = useState<ManagedSession | null>(sidePane?.session ?? initialSelection?.session ?? null);
   const [sideSessions, setSideSessions] = useState<Record<string, ManagedSession>>({});
@@ -190,7 +190,8 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
   const findRequest = useRef(0);
   const [projectSearch, setProjectSearch] = useState(false);
   const [messageJump, setMessageJump] = useState<MessageReference | undefined>(() => initialSelection?.messageSequence
-    ? { session_id: initialSelection.session.session_id, sequence: initialSelection.messageSequence } : undefined);
+    ? { session_id: initialSelection.session.session_id, sequence: initialSelection.messageSequence }
+    : initialSessionId && initialMessageSequence ? { session_id: initialSessionId, sequence: initialMessageSequence } : undefined);
   const [status, setStatus] = useState<ManagedStatus | null>(null);
   const [executorSwitch, setExecutorSwitch] = useState<ExecutorSwitchPreview & { session: string; advanced: boolean }>();
   const executorMutation = useRef<string | null>(null);

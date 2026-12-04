@@ -18,7 +18,7 @@ export type InstalledKind = 'plugin' | 'skill' | 'workflow' | 'expert' | 'instru
 export type NavigationTarget =
   | PageKey
   | { page: PageKey; runId?: string; workflowId?: string; missionId?: string; activityId?: string; activitySource?: 'dashboard' | 'local'; taskView?: TaskViewRequest; kind?: InstalledKind; helpSource?: string; approvalHistory?: boolean;
-      sessionId?: string; projectId?: string; projectName?: string; workspace?: string; newConversation?: boolean; workView?: WorkViewRequest; conversationAction?: ConversationActionTarget;
+      sessionId?: string; projectId?: string; projectName?: string; workspace?: string; newConversation?: boolean; workView?: WorkViewRequest; conversationAction?: ConversationActionTarget; conversationSequence?: number;
       navigation?: 'push' | 'root' | 'replace'; assetId?: string; artifactId?: string; artifactSha256?: string; workflowContext?: WorkflowViewContext;
       missionView?: 'collaboration' | 'delivery'; missionTaskId?: string; resultSha256?: string; personalChat?: PersonalChatTarget;
       capabilityView?: 'catalog' | 'manage'; assetVersion?: string; assetSource?: string };

@@ -18,7 +18,7 @@ import { ConversationEntryDraft } from './ConversationEntryDraft';
 import { inspectEntryDraft, readEntryDraft, transferEntryDraft, type EntryDraftTransfer } from './conversationEntryDraftModel';
 import './BuiltinAiProjectConversations.css';
 
-export function BuiltinAiProjectConversations({ active = true, conversationStates, requestKey = '', draftRequestKey = '', requestDraft = false, workItemRequest, chooseUniqueProject = false, projectId, workspacePath: requestedPath, sessionId, actionTarget, onProjectChange, onOpenWorkflowRun, onManageSkills, onManageProject, onBackToProjectActivity, onLocationChange }: {
+export function BuiltinAiProjectConversations({ active = true, conversationStates, requestKey = '', draftRequestKey = '', requestDraft = false, workItemRequest, chooseUniqueProject = false, projectId, workspacePath: requestedPath, sessionId, actionTarget, messageSequence, onProjectChange, onOpenWorkflowRun, onManageSkills, onManageProject, onBackToProjectActivity, onLocationChange }: {
   active?: boolean;
   conversationStates?: ConversationWorkSnapshot | null;
   requestKey?: string;
@@ -27,6 +27,7 @@ export function BuiltinAiProjectConversations({ active = true, conversationState
   workItemRequest?: string;
   chooseUniqueProject?: boolean;
   projectId: string;
+  messageSequence?: number;
   workspacePath?: string;
   sessionId?: string;
   actionTarget?: ConversationActionTarget;
@@ -271,7 +272,7 @@ export function BuiltinAiProjectConversations({ active = true, conversationState
         key={JSON.stringify([panelProjectId, includeChildren, initialPath, sessionId ? requestKey : '', draftRequestKey, entryRevision, !selected && Boolean(navigation?.selection)])}
         active={active} projectId={panelProjectId} includeChildren={includeChildren} paths={paths}
         conversationStates={conversationStates}
-        initialPath={initialPath} initialSessionId={sessionId} initialActionTarget={actionTarget} initialSelection={navigation?.selection}
+        initialPath={initialPath} initialSessionId={sessionId} initialActionTarget={actionTarget} initialMessageSequence={messageSequence} initialSelection={navigation?.selection}
         initialDraft={requestDraft || Boolean(folderTarget) || Boolean(navigation && !navigation.selection)} initialReadingView={Boolean(folderTarget)}
         workItemRequest={initialPath && !sessionId && !navigation && !folderTarget ? workItemRequest : undefined}
         projectLabels={projectLabels} context={selected ? picker : undefined}

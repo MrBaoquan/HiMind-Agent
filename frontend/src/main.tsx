@@ -2372,7 +2372,8 @@ function AgentApp() {
     }
     if (nextPage === 'builtin-ai' && typeof target !== 'string') {
       if (target.sessionId) setBuiltinAiWorkspaceRequest(current => ({ revision: current.revision + 1, target: {
-        kind: 'project', projectId: target.projectId || '', name: target.projectName || '个人工作', path: target.workspace || '', sessionId: target.sessionId, action: target.conversationAction,
+        kind: 'project', projectId: target.projectId || '', name: target.projectName || '个人工作', path: target.workspace || '', sessionId: target.sessionId,
+        action: target.conversationAction, messageSequence: target.conversationSequence,
       } }));
       else if (target.newConversation) {
         setBuiltinAiWorkspaceRequest(current => ({ revision: current.revision + 1, newDraft: true,
@@ -2589,6 +2590,8 @@ function AgentApp() {
     if (page === 'approvals') return <ApprovalsPage key={String(approvalHistoryOnly)} independentMode={!dashboardEnabled()} approvals={approvals} history={approvalHistory} onRefresh={() => run(refreshApprovals)} onRespond={(id, approved) => run(async () => { await agentApi.respondApproval(id, approved); await refreshApprovals(); await refreshStatus(); }, undefined, '审批处理失败')} onOpenSettings={() => openSettingsWindow('settings', 'approval')} onBackToInbox={approvalHistoryOnly ? () => navigate('inbox') : undefined} />;
     if (page === 'results') return <ResultsPage key={resultsScopeKey} catalog={resultCatalog} {...resultsScope} initialContext={resultsContexts.current.get(resultsScopeKey)} onContextChange={saveResultsContext} onNavigate={navigate} />;
     if (page === 'tasks') return <TaskCenterPage
+      conversationStates={workCatalog.conversationStates}
+      onOpenConversation={target => navigate(target, undefined, '执行动态')}
       dashboardEnabled={dashboardEnabled()}
       currentTask={status?.current_task || null}
       initialMissionId={missionTarget.missionId}

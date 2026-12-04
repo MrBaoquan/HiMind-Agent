@@ -6,6 +6,8 @@ import {WorkflowsPage} from '/src/pages/WorkflowsPage';
 import {useMissionCatalog} from '/src/pages/useMissionCatalog';
 import {EMPTY_TASK_CONTEXT,missionTodo} from '/src/pages/taskCenterModel';
 import {agentApi} from '/src/services/agentApi';
+import {managedSessions} from '/src/services/managedSessions';
+import {writeConversationReadThrough} from '/src/pages/managedConversationUiState';
 import '/styles.css';
 const stamp='2026-11-11T08:00:00Z';
 const spec={id:'t1',title:'修复搜索',objective:'支持中文',depends_on:[],read_paths:['src'],write_paths:['src'],acceptance_criteria:['搜索通过'],required_checks:[],execution:{role_id:'reviewer',executor:'himind.builtin',model:''},repair_of:''};
@@ -44,6 +46,28 @@ for(const name of ['dispatchNextMissionTask','controlMission','generateMissionPl
 const loadActivity=async()=>activities;
 const loadHistory=async()=>[];
 const noop=()=>{};
+const showParallel = new URLSearchParams(location.search).has('parallel');
+const parallelStates = Array.from({length:16}, (_, index) => {
+ const running = index < 12;
+ const approval = index === 3;
+ const session_id = 'managed:parallel-' + index;
+ const turn = 'parallel-turn-' + index;
+ return {
+  session: {session_id, project_id:'fixture-project', workspace_ref:'F:/project', provider_session_id:session_id, runtime_provider:'personal.codex'},
+  title:'并行对话 '+index, updated_at:stamp,
+  turn_state:{active_turn:running ? turn : '', turn_id:turn, outcome:running ? '' : 'turn.completed', as_of_sequence:10},
+  queued_count:0, queue_revision:'0', owner_available:running, input_state:running?'available':'not_active',
+  requests:approval ? [{id:'fixture-approval',kind:'approval',turn_id:turn}] : [],
+ };
+});
+if (showParallel) {
+ writeConversationReadThrough(Object.fromEntries(parallelStates.slice(12).map(row=>[row.session.session_id,5])));
+ managedSessions.events=async (sessionId,cursor)=>{
+  const row=parallelStates.find(item=>item.session.session_id===sessionId);
+  if (!row || cursor!==sessionId+':5') throw new Error('Unexpected unread cursor');
+  return {events:[{session_id:sessionId,sequence:7,event:{event_type:'message.assistant',payload:{content:'后台完成'}}}],has_more:false,cursor:sessionId+':10'};
+ };
+}
 const workflowProps={
  snapshot:{workflows:[],runs:[]},mode:'runs',loading:false,error:'',onRefresh:noop,
  onLoadRun:async(id)=>({run:{run_id:id,interaction_id:'i1',status:'succeeded',current_step_id:'',runtime_provider:'himind.builtin',workspace_ref:'',steps:[],approvals:[],artifacts:[],error:'',created_at:'1794370000',updated_at:'1794370010'},interaction:null,events:[],projections:[],workflow:null}),
@@ -60,7 +84,9 @@ function App(){
  return <div style={{height:'100vh',display:'flex',flexDirection:'column'}}>
   <nav><button onClick={()=>{setMissionId('');setPage('tasks')}}>任务入口</button><button onClick={()=>setPage('inbox')}>待处理入口</button><span data-testid="badge">{todos.length+1}</span></nav>
   <main className="main"><div className="main-content">
-   {page==='tasks'?<TaskCenterPage currentTask={null} dashboardEnabled={false} missionCatalog={catalog} initialMissionId={missionId} initialContext={saved.current} onContextChange={save} onMissionSelectionChange={openMission} onLoadTaskHistory={loadHistory} onLoadLocalActivity={loadActivity} onOpenDashboard={noop} onOpenWorkflowRun={id=>{setRunId(id);setPage('run')}} onApproveRun={forbidden} onRejectRun={forbidden}/>
+   {page==='tasks'?<TaskCenterPage currentTask={null} dashboardEnabled={false} missionCatalog={catalog} initialMissionId={missionId} initialContext={saved.current} onContextChange={save} onMissionSelectionChange={openMission} onLoadTaskHistory={loadHistory} onLoadLocalActivity={loadActivity} onOpenDashboard={noop} onOpenWorkflowRun={id=>{setRunId(id);setPage('run')}} onApproveRun={forbidden} onRejectRun={forbidden}
+    conversationStates={showParallel ? {schema_version:'work.actions.v1',states:parallelStates,total:parallelStates.length,complete:true,unknown_inputs:0}:undefined}
+    onOpenConversation={showParallel ? target=>{window.openedFixtureConversation=target}:undefined}/>
     :page==='inbox'?<InboxPage approvals={[]} workflowRuns={[{workflow_name:'反馈请求',waiting_kind:'feedback',run:{run_id:'feedback',current_step_id:'s1',status:'waiting',updated_at:stamp}}]} missionTodos={todos} onOpenMission={id=>{setMissionId(id);setPage('tasks')}} onRefresh={catalog.refresh} onRespond={noop} onOpenWorkflowRun={noop} onOpenApprovalHistory={noop}/>
     :<WorkflowsPage {...workflowProps} initialRunId={runId} onBackToTasks={()=>setPage('tasks')}/>}
   </div></main>

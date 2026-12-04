@@ -52,6 +52,7 @@ export function BuiltinAiPage({ active, conversationStates, workspaceTarget, wor
       workspacePath={manuallySelected ? undefined : workspaceTarget?.path}
       sessionId={!manuallySelected && workspaceTarget?.kind === 'project' ? workspaceTarget.sessionId : undefined}
       actionTarget={!manuallySelected && workspaceTarget?.kind === 'project' && workspaceTarget.sessionId ? workspaceTarget.action : undefined}
+      messageSequence={!manuallySelected && workspaceTarget?.kind === 'project' ? workspaceTarget.messageSequence : undefined}
       onProjectChange={chooseProject}
       onOpenWorkflowRun={onOpenWorkflowRun}
       onManageSkills={onManageSkills}
