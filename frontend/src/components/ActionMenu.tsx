@@ -11,7 +11,7 @@ const PANEL_MARGIN = 8;
 
 let activeMenuCloser: (() => void) | null = null;
 
-export function ActionMenu({ label, icon, title, variant = 'default', disabled = false, className, panelClassName = 'app-menu-dropdown', panelWidth, align = 'end', onOpen, children }: {
+export function ActionMenu({ label, icon, title, variant = 'default', disabled = false, className, panelClassName = 'app-menu-dropdown', panelWidth, topBoundary, align = 'end', onOpen, children }: {
   /** 可见文字。给了就是"页面级/详情级"入口；不给则渲染成纯图标按钮 */
   label?: string;
   icon: ReactNode;
@@ -22,12 +22,13 @@ export function ActionMenu({ label, icon, title, variant = 'default', disabled =
   panelClassName?: string;
   /** 用于定位估算的面板宽度；缺省按菜单皮肤 208px */
   panelWidth?: number;
+  topBoundary?: string;
   align?: 'start' | 'end';
   onOpen?: () => void;
   children: (close: () => void) => ReactNode;
 }) {
   const [open, setOpen] = useState(false);
-  const [position, setPosition] = useState<{ top: number; left: number } | null>(null);
+  const [position, setPosition] = useState<{ top: number; left: number; maxHeight?: number } | null>(null);
   const triggerRef = useRef<HTMLButtonElement | null>(null);
   const panelRef = useRef<HTMLDivElement | null>(null);
 
@@ -41,15 +42,17 @@ export function ActionMenu({ label, icon, title, variant = 'default', disabled =
     const rect = triggerRef.current?.getBoundingClientRect();
     if (!rect) return;
     const width = panelRef.current?.offsetWidth || panelWidth || 208;
-    const height = panelRef.current?.offsetHeight || 0;
+    const height = panelRef.current?.scrollHeight || 0;
     const preferred = align === 'end' ? rect.right - width : rect.left;
     const left = Math.max(PANEL_MARGIN, Math.min(preferred, window.innerWidth - width - PANEL_MARGIN));
     const below = rect.bottom + PANEL_GAP;
+    const floor = topBoundary ? document.querySelector(topBoundary)?.getBoundingClientRect().bottom ?? PANEL_MARGIN : PANEL_MARGIN;
+    const available = window.innerHeight - PANEL_MARGIN - floor;
     const top = height && below + height > window.innerHeight - PANEL_MARGIN
-      ? Math.max(PANEL_MARGIN, rect.top - PANEL_GAP - height)
+      ? Math.max(floor, rect.top - PANEL_GAP - height)
       : below;
-    setPosition({ top, left });
-  }, [align, panelWidth]);
+    setPosition({ top, left, ...(topBoundary ? { maxHeight: Math.max(0, Math.min(available, window.innerHeight - PANEL_MARGIN - top)) } : {}) });
+  }, [align, panelWidth, topBoundary]);
 
   // 先渲染再测量，测量发生在绘制前，所以不会闪一下错位。
   useLayoutEffect(() => {

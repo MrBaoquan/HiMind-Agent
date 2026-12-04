@@ -105,7 +105,7 @@
 .codex-workspace .global-navigation-rail .sidebar-account { grid-template-columns: 1fr; }
 .codex-workspace .global-navigation-rail .sidebar-account-avatar { width: 28px; height: 28px; background: var(--color-panel); }
 .codex-workspace .global-navigation-rail .sidebar-account-menu { inset-inline-start: calc(100% + 8px); bottom: 0; z-index: 100; }
-.codex-workspace .global-navigation-rail .main-more-menu .app-menu-dropdown { width: 208px; z-index: 1000; }
+.codex-workspace .global-navigation-rail .main-more-menu .app-menu-dropdown { width: 208px; z-index: 1000; overflow-y: auto; }
 .codex-workspace .global-navigation-rail .app-menu-dropdown button { justify-content: start; padding: 8px; gap: 8px; }
 .codex-workspace .global-navigation-rail nav .app-menu-dropdown button > span { display: block; }
 .codex-workspace .conversation-main-sidebar.product-nav-drawer { position: absolute; inset: 0 auto 0 var(--global-rail-width); width: min(300px, calc(100vw - var(--global-rail-width) - 16px)); z-index: 51; }
