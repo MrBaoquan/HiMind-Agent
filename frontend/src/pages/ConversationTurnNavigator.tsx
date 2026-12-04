@@ -3,9 +3,10 @@ import { useEffect, useId, useRef, useState } from 'react';
 import { ModalSurface } from '../components/ModalSurface';
 import { managedSessions, type ManagedMessageMatch } from '../services/managedSessions';
 
-export function ConversationTurnNavigator({ session, revision, onLocate }: {
+export function ConversationTurnNavigator({ session, revision, bookmarks, onLocate }: {
   session: string;
   revision: number;
+  bookmarks?: readonly number[];
   onLocate: (sequence: number) => void;
 }) {
   const [open, setOpen] = useState(false);
@@ -52,6 +53,12 @@ export function ConversationTurnNavigator({ session, revision, onLocate }: {
           <X size={15} aria-hidden="true" />
         </button>
       </header>
+      {bookmarks?.length ? <div className="conversation-project-search-results" aria-label="书签">
+        {bookmarks.map(sequence => <button key={sequence} type="button" className="btn" onClick={() => {
+          close();
+          onLocate(sequence);
+        }}><span>书签 #{sequence}</span></button>)}
+      </div> : null}
       <div className="conversation-project-search-results" aria-busy={status === 'loading'}>
         {items.map(item => <button key={item.sequence} type="button" className="btn" onClick={() => {
           close();

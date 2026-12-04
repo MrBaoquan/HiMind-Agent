@@ -187,6 +187,21 @@ window.addEventListener('fixture-queue-unknown', () => {
   (backend.pauses ||= {})[id] = 'delivery_unknown';
   save();
 });
+window.addEventListener('fixture-seed-long-inbox', () => {
+  const session = backend.sessions[0]?.session_id;
+  if (!session) return;
+  const items = backend.inbox ||= [];
+  for (let index = 1; index <= 24; index++) {
+    const id = 1000 + index;
+    const state = index === 24 ? 'delivery_unknown' : index === 23 ? 'failed' : 'queued';
+    items.push({ inbox_id: id, item_id: `long-inbox-${id}`, session_id: session,
+      request_id: `long-inbox-request-${id}`, content: `待处理样本 ${index}`, editable: state === 'queued',
+      state, revision: 1, created_at: id, updated_at: id });
+  }
+  (backend.pauses ||= {})[session] = 'delivery_unknown';
+  save();
+  window.dispatchEvent(new CustomEvent('fixture-conversation-changed', { detail: session }));
+});
 agentApi.startBuiltinAiSession = async () => { sessionStorage.setItem('fixture-retired-start-called', 'true'); throw new Error('Retired transport must never start'); };
 agentApi.openExternalUrl = async url => { sessionStorage.setItem('fixture-opened-external-url', url); };
 agentApi.listWorkspaceCandidates = async () => ({ candidates: [] });

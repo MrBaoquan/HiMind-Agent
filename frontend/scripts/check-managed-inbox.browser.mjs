@@ -606,6 +606,34 @@ try {
   assert.equal((await backend(desktop)).events.some(row => row.event.payload.content === '待核对的消息'), false);
   cases.push('desktop stop pauses; resume sends edited head; unknown delivery does not replay');
 
+  const longQueue = await browser.newPage({viewport: {width: 360, height: 680}});
+  longQueue.on('pageerror', error => pageErrors.push(error.message));
+  await longQueue.goto(origin + '/__inbox?queue=1&workspace-preview=1');
+  const longQueueInput = longQueue.getByRole('textbox', {name: '消息', exact: true});
+  await longQueueInput.waitFor();
+  await longQueue.evaluate(() => window.dispatchEvent(new Event('fixture-seed-long-inbox')));
+  const longInbox = longQueue.getByRole('region', {name: '待处理消息'});
+  const queueRows = longInbox.locator('.workspace-conversation-inbox-content');
+  const expandQueue = longInbox.getByRole('button', {name: '还有 19 条'});
+  await expandQueue.waitFor();
+  assert.deepEqual(await queueRows.allTextContents(),
+    [1, 2, 3, 23, 24].map(index => `待处理样本 ${index}`));
+  assert.ok(await longQueueInput.isEditable());
+  await snapshot(longQueue, 'mobile-long-queue-collapsed');
+  await expandQueue.click();
+  assert.equal(await queueRows.count(), 24);
+  await longInbox.getByRole('button', {name: '上移待处理消息 22', exact: true}).click();
+  await eventually(async () => (await backend(longQueue)).inbox[20]?.content === '待处理样本 22',
+    'moving a previously collapsed item must preserve the true queue order');
+  const movedItem = longInbox.locator('.workspace-conversation-inbox-item').filter({hasText: '待处理样本 22'});
+  await movedItem.getByRole('button', {name: '取消待处理消息'}).click();
+  await eventually(async () => (await backend(longQueue)).inbox.some(item => item.content === '待处理样本 22' && item.state === 'canceled'),
+    'canceling a previously collapsed item must act on the original queue entry');
+  await longInbox.getByRole('button', {name: '收起', exact: true}).click();
+  assert.ok(await longQueueInput.isEditable());
+  await longQueue.close();
+  cases.push('long inbox shows three ordinary rows plus exceptions, with working controls in a narrow viewport');
+
   const promotion = await browser.newPage({viewport: {width: 1440, height: 900}});
   promotion.on('pageerror', error => pageErrors.push(error.message));
   await promotion.goto(origin + '/__inbox?queue=1&steer=1');

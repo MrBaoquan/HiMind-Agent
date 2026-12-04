@@ -994,7 +994,7 @@
 .conversation-composer-feedback { margin-block-end: var(--space-2); }
 .workspace-conversation-inbox {
   flex: none;
-  max-height: 128px;
+  max-height: min(148px, 30dvh);
   overflow: auto;
   margin: 0 auto var(--space-2);
   width: min(720px, calc(100% - 32px));
@@ -1002,13 +1002,18 @@
   border-radius: var(--radius);
   background: var(--surface);
 }
-.workspace-conversation-inbox > header { display: flex; align-items: center; gap: var(--space-2); min-height: 32px; padding: 2px var(--space-2); border-bottom: 1px solid var(--border); color: var(--text-muted); font-size: var(--fs-meta); }
+.workspace-conversation-inbox > header { position: sticky; top: 0; z-index: 1; display: flex; align-items: center; gap: var(--space-2); min-height: 32px; padding: 2px var(--space-2); border-bottom: 1px solid var(--border); background: var(--surface); color: var(--text-muted); font-size: var(--fs-meta); }
 .workspace-conversation-inbox > header > span[role="status"] { margin-inline-start: auto; }
 .workspace-conversation-inbox-item { display: grid; grid-template-columns: 14px minmax(0,1fr) auto auto; align-items: center; gap: var(--space-2); min-height: 35px; padding: 3px var(--space-2); border-bottom: 1px solid var(--border); }
 .workspace-conversation-inbox-item:last-child { border-bottom: 0; }
 .workspace-conversation-inbox-index,.workspace-conversation-inbox-item > small { color: var(--text-muted); font-size: var(--fs-meta); font-variant-numeric: tabular-nums; }
 .workspace-conversation-inbox-content { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: var(--fs-meta); }
 .workspace-conversation-inbox-actions { display: flex; gap: 2px; }
+@media (hover: hover) and (pointer: fine) {
+  .workspace-conversation-inbox-item[data-quiet="true"]:not(:hover):not(:focus-within) .workspace-conversation-inbox-actions {
+    opacity: 0;
+  }
+}
 .workspace-conversation-inbox .btn-icon { width: 28px; height: 28px; padding: 0; }
 .workspace-conversation-inbox-editor { grid-column: 2 / -1; display: flex; align-items: flex-start; gap: 4px; padding-bottom: 4px; }
 .workspace-conversation-compose .workspace-conversation-inbox-editor textarea { flex: 1; width: auto; min-width: 0; min-height: 44px; max-height: 64px; padding: 5px 7px; resize: none; border: 1px solid var(--border); border-radius: 4px; font-size: var(--fs-meta); }
