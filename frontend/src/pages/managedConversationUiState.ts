@@ -23,13 +23,79 @@ export type ManagedConversationUiState = {
 export interface StorageLike {
   getItem(key: string): string | null;
   setItem(key: string, value: string): void;
+  readonly length?: number;
+  key?(index: number): string | null;
 }
+
+export type ConversationDraftScope = 'drafts' | 'firstDrafts';
+export type ConversationDraftCopy = { key: string; content: string };
 
 const MAX_SESSIONS = 200;
 const MAX_DRAFT_LENGTH = 32_000;
 const emptyState = (): ManagedConversationUiState => ({ selectedSessionId: null, drafts: {}, reading: {} });
 const storageKey = (projectId: string) => `workspace-conversation-ui.v1:${projectId}`;
 const readThroughKey = 'workspace-conversation-read-through.v1';
+const draftPrefix = (projectId: string) => `workspace-conversation-draft.v2:${encodeURIComponent(projectId)}:`;
+
+export function conversationDraftStorageKey(projectId: string, scope: ConversationDraftScope, id: string) {
+  return `${draftPrefix(projectId)}${scope}:${encodeURIComponent(id)}`;
+}
+
+export function conversationDraftStorageTarget(projectId: string, key: string) {
+  const prefix = draftPrefix(projectId);
+  if (!key.startsWith(prefix)) return;
+  const [scope, encodedId, suffix] = key.slice(prefix.length).split(':', 3);
+  if ((scope !== 'drafts' && scope !== 'firstDrafts') || !encodedId || suffix !== undefined) return;
+  try { return { scope, id: decodeURIComponent(encodedId) } as const; }
+  catch { return undefined; }
+}
+
+function parseDrafts(value: unknown): Record<string, string> {
+  if (!isRecord(value)) return {};
+  return Object.fromEntries(Object.entries(value).filter(([id, text]) =>
+    id.length > 0 && typeof text === 'string').map(([id, text]) => [id, (text as string).slice(0, MAX_DRAFT_LENGTH)]));
+}
+
+function readDrafts(projectId: string, value: Record<string, unknown>, storage: StorageLike) {
+  const result = { drafts: parseDrafts(value.drafts), firstDrafts: parseDrafts(value.firstDrafts) };
+  if (!storage.key || storage.length === undefined) return result;
+  for (let index = 0; index < storage.length; index += 1) {
+    const key = storage.key(index);
+    if (!key) continue;
+    const target = conversationDraftStorageTarget(projectId, key);
+    if (!target) continue;
+    const content = storage.getItem(key);
+    if (content === null) continue;
+    if (content || target.scope === 'firstDrafts' && target.id.startsWith('work-item:wi-')) {
+      Object.defineProperty(result[target.scope], target.id, {
+        value: content.slice(0, MAX_DRAFT_LENGTH), enumerable: true, configurable: true, writable: true,
+      });
+    } else delete result[target.scope][target.id];
+  }
+  return result;
+}
+
+export function writeConversationDraft(projectId: string, scope: ConversationDraftScope, id: string, content: string) {
+  localStorage.setItem(conversationDraftStorageKey(projectId, scope, id), content.slice(0, MAX_DRAFT_LENGTH));
+}
+
+export function readConversationDraftCopy(draftKey: string): ConversationDraftCopy | undefined {
+  const prefix = `${draftKey}:copy:`;
+  try {
+    for (let index = 0; index < localStorage.length; index += 1) {
+      const key = localStorage.key(index);
+      if (!key?.startsWith(prefix)) continue;
+      const content = localStorage.getItem(key);
+      if (content) return { key, content: content.slice(0, MAX_DRAFT_LENGTH) };
+    }
+  } catch { /* A later focus or storage event can retry access. */ }
+}
+
+export function keepConversationDraftCopy(draftKey: string, content: string) {
+  const key = `${draftKey}:copy:${crypto.randomUUID()}`;
+  localStorage.setItem(key, content.slice(0, MAX_DRAFT_LENGTH));
+  return { key, content };
+}
 
 export function readConversationReadThrough(): Record<string, number> {
   try {
@@ -82,10 +148,9 @@ function parseDraftSkills(item: unknown): ManagedSkillReference[] | null {
 export function readManagedConversationUiState(projectId: string, storage: StorageLike = localStorage): ManagedConversationUiState {
   try {
     const raw = storage.getItem(storageKey(projectId));
-    if (!raw) return emptyState();
-    const value: unknown = JSON.parse(raw);
-    if (!isRecord(value) || value.version !== 1) return emptyState();
-    const drafts = boundedEntries(value.drafts, item => typeof item === 'string' ? item.slice(0, MAX_DRAFT_LENGTH) : null);
+    const parsed: unknown = raw ? JSON.parse(raw) : null;
+    const value = isRecord(parsed) && parsed.version === 1 ? parsed : {};
+    const { drafts, firstDrafts } = readDrafts(projectId, value, storage);
     const draftFiles = boundedEntries(value.draftFiles, parseDraftFiles);
     const draftSkills = boundedEntries(value.draftSkills, parseDraftSkills);
     const draftDiffComments = boundedEntries(value.draftDiffComments, parseDiffComments);
@@ -119,7 +184,6 @@ export function readManagedConversationUiState(projectId: string, storage: Stora
       const modelId = typeof item.modelId === 'string' && /^[A-Za-z0-9][A-Za-z0-9._:+\/-]{0,159}$/.test(item.modelId) ? item.modelId : undefined;
       return { requestId: item.requestId, ...(identity(item.turnId) ? { turnId: identity(item.turnId) } : {}), ...(identity(item.providerRequestId) ? { providerRequestId: identity(item.providerRequestId) } : {}), ...(modelId ? { modelId } : {}), ...(item.hadAttachments === true ? { hadAttachments: true } : {}), ...(item.hadReferences === true ? { hadReferences: true } : {}) };
     });
-    const firstDrafts = boundedEntries(value.firstDrafts, item => typeof item === 'string' ? item.slice(0, MAX_DRAFT_LENGTH) : null);
     return { selectedSessionId, drafts, reading, ...(Object.keys(draftFiles).length ? { draftFiles } : {}), ...(Object.keys(draftSkills).length ? { draftSkills } : {}), ...(Object.keys(draftDiffComments).length ? { draftDiffComments } : {}), ...(Object.keys(draftWebComments).length ? { draftWebComments } : {}), ...(selectedSessionLabel ? { selectedSessionLabel } : {}), ...(Object.keys(firstDrafts).length ? { firstDrafts } : {}), ...(defaultProvider ? { defaultProvider } : {}), ...(defaultOpenCodeInstance ? { defaultOpenCodeInstance } : {}), ...(Object.keys(modelSelections).length ? { modelSelections } : {}), ...(Object.keys(lastSubmission).length ? { lastSubmission } : {}) };
   } catch {
     return emptyState();
@@ -130,17 +194,36 @@ export function writeManagedConversationUiState(
   projectId: string,
   state: ManagedConversationUiState,
   storage: StorageLike = localStorage,
+  writeDrafts = true,
 ): void {
+  const separateDrafts = Boolean(storage.key && storage.length !== undefined);
+  let legacy: Record<string, unknown> = {};
+  if (separateDrafts) {
+    const raw = storage.getItem(storageKey(projectId));
+    const value: unknown = raw ? JSON.parse(raw) : null;
+    if (isRecord(value) && value.version === 1) legacy = value;
+    if (writeDrafts) {
+      const stored = readDrafts(projectId, legacy, storage);
+      for (const scope of ['drafts', 'firstDrafts'] as const) {
+        const next = state[scope] ?? {};
+        for (const id of new Set([...Object.keys(stored[scope]), ...Object.keys(next)])) {
+          if (stored[scope][id] !== next[id]) {
+            storage.setItem(conversationDraftStorageKey(projectId, scope, id), (next[id] ?? '').slice(0, MAX_DRAFT_LENGTH));
+          }
+        }
+      }
+    }
+  }
   const bounded = {
     version: 1,
     selectedSessionId: state.selectedSessionId,
     ...(state.selectedSessionLabel && state.selectedSessionLabel.id === state.selectedSessionId
       ? { selectedSessionLabel: { id: state.selectedSessionLabel.id, title: state.selectedSessionLabel.title.slice(0, 512) } } : {}),
-    ...(state.firstDrafts ? { firstDrafts: boundedEntries(state.firstDrafts, item => typeof item === 'string' ? item.slice(0, MAX_DRAFT_LENGTH) : null) } : {}),
+    firstDrafts: parseDrafts(separateDrafts ? legacy.firstDrafts : state.firstDrafts),
     ...(state.defaultProvider ? { defaultProvider: state.defaultProvider } : {}),
     ...(state.defaultOpenCodeInstance ? { defaultOpenCodeInstance: state.defaultOpenCodeInstance } : {}),
     ...(state.modelSelections ? { modelSelections: boundedEntries(state.modelSelections, modelIdentifier) } : {}),
-    drafts: Object.fromEntries(Object.entries(state.drafts).slice(-MAX_SESSIONS)),
+    drafts: parseDrafts(separateDrafts ? legacy.drafts : state.drafts),
     ...(state.draftFiles ? { draftFiles: boundedEntries(state.draftFiles, parseDraftFiles) } : {}),
     ...(state.draftSkills ? { draftSkills: boundedEntries(state.draftSkills, parseDraftSkills) } : {}),
     ...(state.draftDiffComments ? { draftDiffComments: boundedEntries(state.draftDiffComments, parseDiffComments) } : {}),

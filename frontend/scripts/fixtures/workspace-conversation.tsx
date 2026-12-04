@@ -1517,6 +1517,8 @@ if (new URLSearchParams(location.search).has('executor-switch')) {
 }
 if (new URLSearchParams(location.search).has('conversation-flow')) {
   const readStatus = managedSessions.get;
+  const readEvents = managedSessions.events;
+  const readRequest = managedSessions.request;
   const create = managedSessions.create;
   const readModels = managedSessions.codexModels;
   const waitFor = (event: string) => new Promise<void>(resolve => window.addEventListener(event, () => resolve(), { once: true }));
@@ -1526,6 +1528,26 @@ if (new URLSearchParams(location.search).has('conversation-flow')) {
     return count;
   };
   let newSession = '';
+  let delayedReceipt: ManagedReceipt | undefined;
+  let offline = false;
+  const phase = (name: string) => performance.mark('fixture-flow:' + name);
+  window.addEventListener('fixture-flow-disconnect', () => { offline = true; });
+  window.addEventListener('fixture-flow-reconnect', () => {
+    offline = false;
+    window.dispatchEvent(new Event('online'));
+  });
+  managedSessions.events = async (...args) => {
+    if (offline) throw new Error('fixture transport unavailable');
+    return readEvents(...args);
+  };
+  managedSessions.request = async (id, reconcile) => {
+    if (offline) throw new Error('fixture transport unavailable');
+    if (delayedReceipt?.request_id === id) {
+      increment(reconcile ? 'fixture-flow-reconcile' : 'fixture-flow-readback');
+      return delayedReceipt;
+    }
+    return readRequest(id, reconcile);
+  };
   let releaseStatus!: () => void;
   const statusGate = new Promise<void>(resolve => { releaseStatus = resolve; });
   window.addEventListener('fixture-flow-release-status', releaseStatus);
@@ -1540,6 +1562,7 @@ if (new URLSearchParams(location.search).has('conversation-flow')) {
     return receipt;
   };
   managedSessions.get = async id => {
+    if (offline) throw new Error('fixture transport unavailable');
     if (id === newSession) {
       increment('fixture-flow-status');
       await statusGate;
@@ -1564,15 +1587,24 @@ if (new URLSearchParams(location.search).has('conversation-flow')) {
     const turn = 'fixture-flow-turn-' + count;
     const providerRequest = 'fixture-flow-request-' + request;
     const receipt: ManagedReceipt = { session, request_id: request, turn_id: turn, provider_request_id: providerRequest, delivery_state: 'accepted' };
+    phase('received-' + count);
     const begin = () => {
+      phase('started-' + count);
       append(id, 'turn.started', turn);
       append(id, 'message.user', turn, content, { request_id: providerRequest });
     };
     const complete = () => {
+      phase('reply-' + count);
       append(id, 'message.assistant', turn, `短回复 ${count}。`);
       append(id, 'turn.completed', turn);
     };
     window.addEventListener('fixture-flow-complete-' + count, complete, { once: true });
+    if (sessionStorage.getItem('fixture-flow-send-disconnect') === '1') {
+      begin();
+      delayedReceipt = receipt;
+      offline = true;
+      throw new Error('fixture transport disconnected before receipt');
+    }
     if (id === newSession) {
       begin();
       await waitFor('fixture-flow-release-send');

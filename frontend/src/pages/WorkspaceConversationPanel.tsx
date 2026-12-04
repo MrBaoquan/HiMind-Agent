@@ -5,7 +5,10 @@ import { Archive, ArrowDown, ArrowLeft, ArrowRight, ArrowUp, CornerDownRight, Ch
 import { agentApi, type AcpRuntimeProfile, type WorkspaceRegistryBinding } from '../services/agentApi';
 import { managedCreatableProviders, managedProviderNames, managedSessions, type ClaudeExecutionAccess, type CodexExecutionAccess, type NativeExecutionAccess, type ManagedCatalog, type ManagedEvent, type ManagedFileGrant, type ManagedFileReference, type ManagedImageGrant, type ManagedPreview, type ManagedProvider, type ManagedReceipt, type ManagedSettings, type ManagedSession, type ManagedStatus, type ManagedTurnState, type ManagedInboxItem, type ManagedServiceCatalog } from '../services/managedSessions';
 import { applyLivePreview, boundedManagedEvents, managedConversation, managedError, visibleManagedPreview, type LivePreviewState } from './managedConversationModel';
-import { readConversationReadThrough, readManagedConversationUiState, writeConversationReadThrough, writeManagedConversationUiState, type ConversationReadingPosition, type ManagedConversationUiState } from './managedConversationUiState';
+import { conversationDraftStorageKey, conversationDraftStorageTarget, keepConversationDraftCopy, readConversationDraftCopy,
+  readConversationReadThrough, readManagedConversationUiState, writeConversationDraft, writeConversationReadThrough,
+  writeManagedConversationUiState, type ConversationDraftCopy, type ConversationDraftScope,
+  type ConversationReadingPosition, type ManagedConversationUiState } from './managedConversationUiState';
 import type { ManagedSkill, ManagedSkillReference } from '../services/managedSessions';
 import { WorkspaceFeedback, type WorkspaceIssue } from './WorkspaceFeedback';
 import { BusyIndicator } from '../components/BusyIndicator';
@@ -41,7 +44,7 @@ import { ManagedConversationSettings } from './ManagedConversationSettings';
 import { ManagedConversationHandoff } from './ManagedConversationHandoff';
 import { ManagedWorkflowArtifactPicker } from './ManagedWorkflowArtifactPicker';
 import { conversationPathKey } from './conversationWorkspaceTarget';
-import { conversationDraftKey, workItemDraftScope } from './workItemConversation';
+import { conversationDraftKey } from './workItemConversation';
 import { failedManagedSubmission, recoveredManagedMessage, retryDraft } from './managedConversationRetry';
 import './WorkspaceConversationPanel.css';
 import '../components/ProductWorkspace.css';
@@ -87,8 +90,29 @@ function ConversationComposerCard({ cardProps, beforeInput, input, children }: {
     {children}
   </div>;
 }
-type Pending = { request_id: string; operation: 'create' | 'send' | 'steer' | 'acp-command' | 'side-chat' | 'native-fork' | 'native-revert'; session_id?: string; expected_turn_id?: string; content?: string; catalog_revision?: string; workspace_root?: string; runtime_provider?: ManagedProvider; runtime_instance_id?: string; project_id?: string; execution_access?: CodexExecutionAccess | ClaudeExecutionAccess; model_id?: string; had_attachments?: boolean; had_references?: boolean; had_diff_comments?: boolean };
+type ComposerSubmission = {
+  text: string;
+  files: ManagedFileReference[];
+  skills: ManagedSkillReference[];
+  comments: DiffComment[];
+  pages: WebComment[];
+  grantId?: string;
+  imageGrantId?: string;
+};
+type Pending = { request_id: string; operation: 'create' | 'send' | 'steer' | 'acp-command' | 'side-chat' | 'native-fork' | 'native-revert'; session_id?: string; expected_turn_id?: string; content?: string; catalog_revision?: string; workspace_root?: string; runtime_provider?: ManagedProvider; runtime_instance_id?: string; project_id?: string; execution_access?: CodexExecutionAccess | ClaudeExecutionAccess; model_id?: string; had_attachments?: boolean; had_references?: boolean; had_diff_comments?: boolean;
+  snapshot?: ComposerSubmission;
+  consumedDraft?: boolean;
+  recovery?: boolean;
+};
 const isInboxSubmission = (request: Pending) => request.operation === 'send' || request.operation === 'acp-command';
+function receiptFromLedger(payload: unknown): ManagedReceipt | undefined {
+  if (!payload || typeof payload !== 'object' || !('request_id' in payload) || typeof payload.request_id !== 'string'
+    || !('session' in payload) || !payload.session || typeof payload.session !== 'object'
+    || !('session_id' in payload.session) || typeof payload.session.session_id !== 'string'
+    || !('runtime_provider' in payload.session) || typeof payload.session.runtime_provider !== 'string'
+    || !Object.prototype.hasOwnProperty.call(managedProviderNames, payload.session.runtime_provider)) return;
+  return payload as ManagedReceipt;
+}
 const providerName = (provider: ManagedProvider) => managedProviderNames[provider] ?? provider;
 const directoryName = (path?: string | null) => path?.split(/[\\/]/).filter(Boolean).pop() || path || '';
 function supportsNativeImageInput(provider: ManagedProvider | undefined, reported: boolean | undefined) {
@@ -109,6 +133,7 @@ function readPending(project: string): Pending[] {
   } catch { return []; }
 }
 function blocks(held: Pending, request: Pending): boolean {
+  if (held.recovery) return false;
   if ([held.operation, request.operation].some(operation => ['side-chat', 'native-fork', 'native-revert'].includes(operation))) {
     return held.operation === request.operation && held.session_id === request.session_id;
   }
@@ -171,8 +196,9 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
   const [executorChoosing, setExecutorChoosing] = useState(false);
   const [executorRevision, setExecutorRevision] = useState(0);
   const [executorIssue, setExecutorIssue] = useState<{ session: string; message: string }>();
+  const [initialUiState] = useState(() => readManagedConversationUiState(projectId));
   const [provider, setProvider] = useState<ManagedProvider>(() => {
-    const preferred = readManagedConversationUiState(projectId).defaultProvider;
+    const preferred = initialUiState.defaultProvider;
     return managedCreatableProviders.find(id => id === preferred) || 'personal.codex';
   });
   const [path, setPath] = useState(initialPath || paths[0]?.path || '');
@@ -188,7 +214,7 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
   const [claudeAccess, setClaudeAccess] = useState<ClaudeExecutionAccess | 'selected_workspace_files'>('selected_workspace_files');
   const [harnessAccess, setHarnessAccess] = useState<NativeExecutionAccess>('read_only');
   const [opencodeAccess, setOpencodeAccess] = useState<Exclude<NativeExecutionAccess, 'workspace_write'>>('read_only');
-  const [opencodeInstance, setOpencodeInstance] = useState(() => readManagedConversationUiState(projectId).defaultOpenCodeInstance || 'acp.opencode');
+  const [opencodeInstance, setOpencodeInstance] = useState(initialUiState.defaultOpenCodeInstance || 'acp.opencode');
   const [profileReload, setProfileReload] = useState(0);
   const [opencodeProfiles, setOpencodeProfiles] = useState<{ project: string; state: 'loading' | 'ready' | 'error'; items: AcpRuntimeProfile[] }>({ project: projectId, state: 'loading', items: [] });
   useEffect(() => {
@@ -216,15 +242,15 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
     : !opencodeProfiles.items.length ? '没有 OpenCode 原生配置，请到「AI 连接 → 运行环境」添加。'
     : !opencodeProfile ? '所选配置不存在或不再是 OpenCode 原生配置，请核对后主动选择。'
     : !opencodeProfile.enabled ? '所选配置已停用，请启用或主动选择其他配置。' : '';
-  const [drafts, setDrafts] = useState(() => readManagedConversationUiState(projectId).drafts);
-  const [draftFiles, setDraftFiles] = useState(() => readManagedConversationUiState(projectId).draftFiles ?? {});
-  const [draftSkills, setDraftSkills] = useState(() => readManagedConversationUiState(projectId).draftSkills ?? {});
-  const [draftDiffComments, setDraftDiffComments] = useState(() => readManagedConversationUiState(projectId).draftDiffComments ?? {});
-  const [draftWebComments, setDraftWebComments] = useState(() => readManagedConversationUiState(projectId).draftWebComments ?? {});
+  const [drafts, setDrafts] = useState(initialUiState.drafts);
+  const [draftFiles, setDraftFiles] = useState(initialUiState.draftFiles ?? {});
+  const [draftSkills, setDraftSkills] = useState(initialUiState.draftSkills ?? {});
+  const [draftDiffComments, setDraftDiffComments] = useState(initialUiState.draftDiffComments ?? {});
+  const [draftWebComments, setDraftWebComments] = useState(initialUiState.draftWebComments ?? {});
   const [diffJump, setDiffJump] = useState<{ scope: string; comment: DiffComment }>();
   const [browserJump, setBrowserJump] = useState<{ scope: string; tab: `browser:${string}` | 'browser'; jump: WorkspaceBrowserJump }>();
-  const [firstDrafts, setFirstDrafts] = useState(() => readManagedConversationUiState(projectId).firstDrafts ?? {});
-  const [modelSelections, setModelSelections] = useState(() => readManagedConversationUiState(projectId).modelSelections ?? {});
+  const [firstDrafts, setFirstDrafts] = useState(initialUiState.firstDrafts ?? {});
+  const [modelSelections, setModelSelections] = useState(initialUiState.modelSelections ?? {});
   const [workItemDraft, setWorkItemDraft] = useState(workItemRequest);
   const draftRequestFor = (workspace?: string) => workspace && conversationPathKey(workspace) === conversationPathKey(initialPath) ? workItemDraft : undefined;
   const firstDraft = firstDrafts[conversationDraftKey(path, draftRequestFor(path))] ?? '';
@@ -246,11 +272,13 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
   const [issue, setIssue] = useState<WorkspaceIssue | null>(null);
   const [notice, setNotice] = useState('');
   const [unresolvedCreate, setUnresolvedCreate] = useState<string>();
+  const reconcilingRequests = useRef(new Set<string>());
   const [contextReadback, setContextReadback] = useState<{ session: string; text: string } | null>(null);
   const contextReadSequence = useRef(0);
   const [retryChoice, setRetryChoice] = useState('');
   const [messageDraft, setMessageDraft] = useState<{ session: string; content: string; mode: 'edit' | 'quote'; hadAttachments?: boolean; hadReferences?: boolean; imageItem?: ManagedInboxItem } | null>(null);
   const [stateWarning, setStateWarning] = useState('');
+  const [readbackHealth, setReadbackHealth] = useState<{ session: string; statusFailed: boolean; eventsFailed: boolean }>();
   const [reload, setReload] = useState(0);
   const [refresh, setRefresh] = useState(0);
   const [loadedSession, setLoadedSession] = useState('');
@@ -321,8 +349,10 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
   const log = useRef<HTMLDivElement>(null);
   const follow = useRef(true);
   const lastScrollTop = useRef(0);
-  const uiState = useRef<ManagedConversationUiState | null>(null);
-  if (uiState.current === null) uiState.current = readManagedConversationUiState(projectId);
+  const uiState = useRef<ManagedConversationUiState>(initialUiState);
+  const draftWrites = useRef(new Map<string, { scope: ConversationDraftScope; id: string; content: string; base: string }>());
+  const draftTimer = useRef<number | undefined>(undefined);
+  const [draftCopy, setDraftCopy] = useState<ConversationDraftCopy>();
   const hydratedSession = useRef('');
   const readingTimer = useRef<number | null>(null);
   const pendingReading = useRef<(ConversationReadingPosition & { sessionId: string }) | null>(null);
@@ -428,7 +458,7 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
   }, [startInHistory]);
   const selectedGrant = fileGrant?.session === selectedId ? fileGrant?.value : undefined;
   const selectedImage = imageGrant?.session === selectedId ? imageGrant?.value : undefined;
-  const pendingCreate = pending.find(request => request.operation === 'create');
+  const pendingCreate = pending.find(request => request.operation === 'create' && !request.recovery);
   const pendingPath = pendingCreate && paths.find(item => conversationPathKey(item.path) === conversationPathKey(pendingCreate.workspace_root))?.path;
   const currentPath = pendingPath || (paths.some(item => item.path === path) ? path : paths[0]?.path || '');
   const draftModelKey = provider === 'personal.codex' ? `draft:${conversationPathKey(currentPath)}`
@@ -444,10 +474,17 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
   const hasSendableContext = Boolean(selectedSkillReferences.length || hasReviewComments);
   const currentFileDraft = useRef(fileDraftKey);
   currentFileDraft.current = fileDraftKey;
+  const activeTextDraftKey = selectedId ? conversationDraftStorageKey(projectId, 'drafts', selectedId)
+    : conversationDraftStorageKey(projectId, 'firstDrafts', conversationDraftKey(currentPath, draftRequestFor(currentPath)));
+  const currentTextDraft = useRef(activeTextDraftKey);
+  currentTextDraft.current = activeTextDraftKey;
+  const recoverableDraft = pending.find(request => request.recovery && (selectedId
+    ? request.session_id === selectedId
+    : request.operation === 'create' && `file-draft:${conversationDraftKey(request.workspace_root, request.request_id)}` === fileDraftKey));
   const workspace = workspaceStates[workspaceKey] ?? emptyConversationWorkspace;
   const setWorkspace = (next: ConversationWorkspaceState) => setWorkspaceStates(current => ({ ...current, [workspaceKey]: next }));
   const pendingDelivery = selectedId
-    ? pending.find(request => ['send', 'steer'].includes(request.operation) && (!request.session_id || request.session_id === selectedId))
+    ? pending.find(request => !request.recovery && ['send', 'steer', 'acp-command'].includes(request.operation) && (!request.session_id || request.session_id === selectedId))
     : undefined;
   const uncheckedDelivery = pendingDelivery?.request_id === transportRequest?.request_id ? undefined : pendingDelivery;
   const pendingSideChat = pending.find(request => request.operation === 'side-chat' && request.session_id === selectedId);
@@ -466,9 +503,7 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
     document.addEventListener('pointerdown', dismiss);
     return () => document.removeEventListener('pointerdown', dismiss);
   }, [createSettings, compact]);
-  const draft = selectedId
-    ? (pendingDelivery?.session_id === selectedId ? pendingDelivery.content || '' : drafts[selectedId] ?? '')
-    : '';
+  const draft = selectedId ? drafts[selectedId] ?? '' : '';
   const selectedEvents = events[0]?.session_id === selectedId ? events : emptyEvents;
   const projection = useMemo(() => managedConversation(selectedEvents), [selectedEvents]);
   const results = useMemo(() => conversationResults(projection.entries), [projection.entries]);
@@ -673,6 +708,8 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
   useEffect(() => {
     const onStorage = (event: StorageEvent) => {
       if (event.key === null || event.key === pendingKey(projectId)) setPending(readPending(projectId));
+      const target = event.key && conversationDraftStorageTarget(projectId, event.key);
+      if (target && !draftWrites.current.has(event.key!)) applyDraftText(target.scope, target.id, event.newValue ?? '');
     };
     window.addEventListener('storage', onStorage);
     return () => window.removeEventListener('storage', onStorage);
@@ -683,18 +720,44 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
       if (project !== projectId) return;
       if (!state) { setPending(readPending(projectId)); return; }
       if (state === uiState.current) return;
-      uiState.current = state;
-      setDrafts(state.drafts);
+      uiState.current = { ...state, drafts: uiState.current.drafts, firstDrafts: uiState.current.firstDrafts };
       setDraftFiles(state.draftFiles ?? {});
       setDraftSkills(state.draftSkills ?? {});
       setDraftDiffComments(state.draftDiffComments ?? {});
       setDraftWebComments(state.draftWebComments ?? {});
-      setFirstDrafts(state.firstDrafts ?? {});
       setModelSelections(state.modelSelections ?? {});
     }
     window.addEventListener('himind-conversation-local-change', sync);
     return () => window.removeEventListener('himind-conversation-local-change', sync);
   }, [projectId]);
+  useEffect(() => {
+    function syncDraft(event: Event) {
+      const { key, content } = (event as CustomEvent<{ key: string; content: string }>).detail;
+      const target = conversationDraftStorageTarget(projectId, key);
+      if (target) applyDraftText(target.scope, target.id, content);
+    }
+    function onVisibility() { if (document.hidden) flushDrafts(); }
+    window.addEventListener('himind-conversation-draft-change', syncDraft);
+    window.addEventListener('pagehide', flushDrafts);
+    document.addEventListener('visibilitychange', onVisibility);
+    return () => {
+      window.removeEventListener('himind-conversation-draft-change', syncDraft);
+      window.removeEventListener('pagehide', flushDrafts);
+      document.removeEventListener('visibilitychange', onVisibility);
+      flushDrafts();
+    };
+  }, [projectId]);
+  useEffect(() => () => { flushDrafts(); }, [selectedId, fileDraftKey]);
+  useEffect(() => {
+    const refreshCopy = () => setDraftCopy(readConversationDraftCopy(activeTextDraftKey));
+    const onStorage = (event: StorageEvent) => {
+      if (event.key === null || event.key?.startsWith(`${activeTextDraftKey}:copy:`)) refreshCopy();
+    };
+    refreshCopy();
+    window.addEventListener('storage', onStorage);
+    return () => window.removeEventListener('storage', onStorage);
+  }, [activeTextDraftKey]);
+
   function publishLocalChange(state?: ManagedConversationUiState) {
     window.dispatchEvent(new CustomEvent('himind-conversation-local-change', { detail: { project: projectId, state } }));
   }
@@ -708,14 +771,21 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
     if (alive.current) setPending(value);
     publishLocalChange();
   }
-  function stagePending(request: Pending): boolean {
+  function stagePending(request: Pending, replaceRecovery?: string): boolean {
     const current = readPending(projectId);
     if (current.some(held => blocks(held, request))) {
       if (alive.current) setPending(current);
       return false;
     }
-    savePending([...current, request]);
+    savePending([...current.filter(held => !held.recovery || held.request_id !== replaceRecovery), request]);
     return true;
+  }
+
+  function markReadback(session: string, field: 'statusFailed' | 'eventsFailed', failed: boolean) {
+    setReadbackHealth(current => {
+      const scoped = current?.session === session ? current : { session, statusFailed: false, eventsFailed: false };
+      return scoped[field] === failed && current === scoped ? current : { ...scoped, [field]: failed };
+    });
   }
   function clearPending(request: Pending): boolean {
     const current = readPending(projectId);
@@ -724,11 +794,24 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
     return true;
   }
 
+  function keepForRecovery(request: Pending, restoreEmptyDraft = true) {
+    const current = readPending(projectId);
+    if (!current.some(item => item.request_id === request.request_id && !item.recovery)) return;
+    if (!request.consumedDraft && !request.snapshot) { clearPending(request); return; }
+    const recovery = { ...request, recovery: true };
+    savePending(current.map(item => item.request_id === request.request_id ? recovery : item));
+    if (restoreEmptyDraft && request.session_id && request.consumedDraft && request.content
+      && !request.had_references && !request.had_attachments && !uiState.current.drafts[request.session_id]) {
+      saveDraft(request.session_id, request.content);
+      if (flushDrafts()) clearPending(recovery);
+    }
+  }
+
   function updateUiState(update: (state: ManagedConversationUiState) => ManagedConversationUiState) {
     const next = update(uiState.current || readManagedConversationUiState(projectId));
     uiState.current = next;
     try {
-      writeManagedConversationUiState(projectId, next);
+      writeManagedConversationUiState(projectId, next, localStorage, false);
       publishLocalChange(next);
       if (alive.current) setStateWarning('');
     } catch {
@@ -745,21 +828,126 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
       reading: { ...state.reading, [reading.sessionId]: { top: reading.top, follow: reading.follow, anchor: reading.anchor, offset: reading.offset } },
     }));
   }
+  function applyDraftText(scope: ConversationDraftScope, id: string, content: string) {
+    const state = uiState.current;
+    const current = state[scope] ?? {};
+    const retainEmpty = scope === 'firstDrafts' && id.startsWith('work-item:wi-');
+    if (current[id] === (content || retainEmpty ? content : undefined)) return;
+    const { [id]: _previous, ...next } = current;
+    if (content || retainEmpty) Object.defineProperty(next, id, { value: content, enumerable: true, configurable: true });
+    uiState.current = { ...state, [scope]: next };
+    if (alive.current) (scope === 'drafts' ? setDrafts : setFirstDrafts)(next);
+  }
+  function flushDrafts() {
+    window.clearTimeout(draftTimer.current);
+    draftTimer.current = undefined;
+    if (!draftWrites.current.size) return true;
+    let conflict = false;
+    for (const [key, draft] of draftWrites.current) {
+      try {
+        const stored = localStorage.getItem(key);
+        if (stored !== null && stored !== draft.base && stored !== draft.content) {
+          if (draft.content) {
+            const copy = keepConversationDraftCopy(key, draft.content);
+            if (alive.current && key === currentTextDraft.current) setDraftCopy(copy);
+          }
+          draftWrites.current.delete(key);
+          applyDraftText(draft.scope, draft.id, stored);
+          conflict = true;
+          continue;
+        }
+        writeConversationDraft(projectId, draft.scope, draft.id, draft.content);
+        draftWrites.current.delete(key);
+      } catch { /* Keep the value in memory and allow the next flush to retry. */ }
+    }
+    const saved = draftWrites.current.size === 0;
+    if (alive.current) setStateWarning(saved ? '' : '草稿未能保存到本机。请保留窗口并检查存储空间。');
+    return saved && !conflict;
+  }
+  function saveDraftText(scope: ConversationDraftScope, id: string, value: string) {
+    const content = value.slice(0, 32_000);
+    const previous = uiState.current[scope]?.[id] ?? '';
+    if (previous === content) return;
+    const key = conversationDraftStorageKey(projectId, scope, id);
+    const base = draftWrites.current.get(key)?.base ?? previous;
+    applyDraftText(scope, id, content);
+    draftWrites.current.set(key, { scope, id, content, base });
+    window.clearTimeout(draftTimer.current);
+    draftTimer.current = window.setTimeout(flushDrafts, 125);
+    window.dispatchEvent(new CustomEvent('himind-conversation-draft-change', { detail: { key, content } }));
+  }
   function saveDraft(sessionId: string, value: string) {
-    const { [sessionId]: previous, ...otherDrafts } = uiState.current?.drafts ?? {};
-    if (previous === value) return;
-    const next = value ? { ...otherDrafts, [sessionId]: value } : otherDrafts;
-    updateUiState(state => ({ ...state, drafts: next }));
-    if (alive.current) setDrafts(next);
+    saveDraftText('drafts', sessionId, value);
   }
   function saveFirstDraft(workspace: string, value: string, requestId = draftRequestFor(workspace)) {
     const key = conversationDraftKey(workspace, requestId);
     if (!key) return;
-    const next = { ...uiState.current?.firstDrafts };
-    if (value || workItemDraftScope(requestId)) next[key] = value;
-    else delete next[key];
-    updateUiState(state => ({ ...state, firstDrafts: next }));
-    if (alive.current) setFirstDrafts(next);
+    saveDraftText('firstDrafts', key, value);
+  }
+
+  function consumeComposerText(request: Pending, scope: ConversationDraftScope, id: string) {
+    if (!request.consumedDraft) return;
+    saveDraftText(scope, id, '');
+    if (!flushDrafts()) {
+      keepForRecovery(request);
+      throw new Error('无法保存草稿，请检查本机存储后再发送。');
+    }
+  }
+
+  function captureSubmission(key: string, content: string, grantId?: string, imageGrantId?: string): ComposerSubmission {
+    const state = uiState.current;
+    return {
+      text: content,
+      files: state?.draftFiles?.[key] ?? [],
+      skills: state?.draftSkills?.[key] ?? [],
+      comments: state?.draftDiffComments?.[key] ?? [],
+      pages: state?.draftWebComments?.[key] ?? [],
+      grantId, imageGrantId,
+    };
+  }
+
+  function clearSubmissionReferences(key: string, snapshot: ComposerSubmission) {
+    if (snapshot.files.length) saveDraftFiles(key, []);
+    if (snapshot.skills.length) saveDraftSkills(key, []);
+    if (snapshot.comments.length) saveDiffComments(key, []);
+    if (snapshot.pages.length) saveWebComments(key, []);
+  }
+
+  function restoreSubmission(request: Pending) {
+    if (!request.recovery || !readPending(projectId).some(item => item.request_id === request.request_id && item.recovery)) return;
+    const scope = request.session_id ? 'drafts' : 'firstDrafts';
+    const id = request.session_id ?? conversationDraftKey(request.workspace_root, request.request_id);
+    const current = uiState.current?.[scope]?.[id] ?? '';
+    const text = request.snapshot ? formatReviewMessage(request.snapshot.text, request.snapshot.comments, request.snapshot.pages) : request.content ?? '';
+    const next = retryDraft(current, text, true);
+    if (next.state !== 'ready') { setNotice('草稿空间不足，请先处理当前草稿。'); return; }
+    saveDraftText(scope, id, text ? next.content : current);
+    const key = request.session_id ?? `file-draft:${id}`;
+    if (request.snapshot && !current && !uiState.current.draftFiles?.[key]?.length && !uiState.current.draftSkills?.[key]?.length) {
+      if (request.snapshot.files.length) saveDraftFiles(key, request.snapshot.files);
+      if (request.snapshot.skills.length && (request.session_id ? composerProvider : provider) === 'personal.codex') {
+        saveDraftSkills(key, request.snapshot.skills);
+      }
+    }
+    if (!flushDrafts()) return;
+    clearPending(request);
+    if (request.had_attachments || request.had_references || request.snapshot?.files.length || request.snapshot?.skills.length) {
+      setNotice('已取回原消息。发送前请核对引用和附件。');
+    }
+    draftInput.current?.focus();
+  }
+
+  function mergeDraftCopy(copy: ConversationDraftCopy) {
+    const target = conversationDraftStorageTarget(projectId, currentTextDraft.current);
+    if (!target || !copy.key.startsWith(`${currentTextDraft.current}:copy:`)) return;
+    const current = uiState.current[target.scope]?.[target.id] ?? '';
+    const merged = retryDraft(current, copy.content, true);
+    if (merged.state !== 'ready') { setNotice('草稿空间不足，请先处理当前草稿。'); return; }
+    saveDraftText(target.scope, target.id, merged.content);
+    if (!flushDrafts()) return;
+    try { localStorage.removeItem(copy.key); }
+    catch { setStateWarning('已保存合并草稿。另一份草稿暂时无法移除。'); }
+    setDraftCopy(readConversationDraftCopy(currentTextDraft.current));
   }
 
   function saveDraftFiles(key: string, files: ManagedFileReference[]) {
@@ -957,6 +1145,8 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
     let historyRevision = 0;
     let subscribed = false;
     let readingNow = false;
+    let eventFailures = 0;
+    let statusFailures = 0;
     let dirty = false;
     let unlisten: (() => void) | undefined;
     let stopPreview: (() => void) | undefined;
@@ -1006,7 +1196,14 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
     function wake() {
       if (dirty) return;
       dirty = true;
-      if (!readingNow) schedule(activeTurn ? 60 : 16);
+      if (!readingNow && !eventFailures) schedule(activeTurn ? 60 : 16);
+    }
+    function wakeAfterConnection() {
+      eventFailures = 0;
+      statusFailures = 0;
+      readCount = 0;
+      dirty = true;
+      if (!readingNow) schedule(0);
     }
     function wakePreview() {
       if (cancelled || !activeRef.current || document.hidden || historyMode.current.past) return;
@@ -1049,16 +1246,19 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
           setRefresh(value => value + 1);
           return;
         }
-        setStatus(next);
+        statusFailures = 0;
+        markReadback(selectedId!, 'statusFailed', false);
+        setStatus(current => current?.session.session_id === selectedId
+          && (current.turn_state?.as_of_sequence ?? 0) > (next.turn_state?.as_of_sequence ?? 0) ? current : next);
         setSelected(current => current?.session_id === next.session.session_id
           && (current.runtime_provider !== next.session.runtime_provider || current.provider_session_id !== next.session.provider_session_id)
           ? next.session : current);
         observeTurn(selectedId!, next.turn_state);
         if (next.turn_state) activeTurn = next.turn_state.active_turn;
-      } catch (reason) {
+      } catch {
         if (!cancelled && executorRevisionAtRead === executorReadRevision.current) {
-          setStatus(null);
-          setIssue(managedError(reason));
+          statusFailures += 1;
+          markReadback(selectedId!, 'statusFailed', true);
         }
       } finally {
         statusReading = false;
@@ -1076,9 +1276,11 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
       try {
         // Capability reads and event catch-up have separate latency. A slow
         // status snapshot must not prevent the next event page or preview.
-        if (Date.now() - readCount >= (refreshStatus ? 250 : activeTurn || historyMode.current.past ? 1000 : 5000)) {
+        const statusDelay = statusFailures ? Math.min(8000, 250 * 2 ** Math.min(statusFailures, 5))
+          : refreshStatus ? 250 : activeTurn || historyMode.current.past ? 1000 : 5000;
+        if (Date.now() - readCount >= statusDelay) {
           void pollStatus();
-        } else if (refreshStatus && !statusReading) {
+        } else if (refreshStatus && !statusReading && !statusFailures) {
           statusRetry = true;
         }
         let more = false;
@@ -1146,13 +1348,18 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
         // Cursor reads are single-flight. Slow catch-up also covers writes by a
         // companion process and lost wakeups during registration or suspension.
         delay = more ? 100 : subscribed ? (activeTurn ? 1000 : 2500) : activeTurn ? 300 : 1000;
-      } catch (reason) {
+        eventFailures = 0;
+        markReadback(selectedId!, 'eventsFailed', false);
+        if (statusFailures) delay = Math.min(delay, Math.min(8000, 250 * 2 ** Math.min(statusFailures, 5)));
+      } catch {
         if (cancelled) return;
-        setPreview(null);
-        setIssue(managedError(reason));
+        eventFailures += 1;
+        markReadback(selectedId!, 'eventsFailed', true);
+        delay = Math.min(8000, 250 * 2 ** Math.min(eventFailures, 5));
       } finally {
         readingNow = false;
-        if (dirty) schedule(60);
+        if (eventFailures) schedule(delay);
+        else if (dirty) schedule(60);
         else if (statusRetry) {
           dirty = true;
           schedule(250);
@@ -1172,6 +1379,7 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
       stopPreview = stop;
     }).catch(() => {});
     document.addEventListener('visibilitychange', wake);
+    window.addEventListener('online', wakeAfterConnection);
     void poll();
     return () => {
       cancelled = true;
@@ -1182,6 +1390,7 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
       unlisten?.();
       stopPreview?.();
       document.removeEventListener('visibilitychange', wake);
+      window.removeEventListener('online', wakeAfterConnection);
     };
   }, [selectedId, refresh]);
   useLayoutEffect(() => {
@@ -1233,15 +1442,25 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
       || (operation === 'acp-command' && receipt.operation !== 'acp_command' && receipt.inbox_item?.native_command !== 'acp')
       || (operation === 'create' && (
         (request.runtime_provider && receipt.session.runtime_provider !== request.runtime_provider)
-        || (request.workspace_root && conversationPathKey(receipt.session.workspace_ref) !== conversationPathKey(request.workspace_root))))
-      || !clearPending(request)) return false;
+        || (request.workspace_root && conversationPathKey(receipt.session.workspace_ref) !== conversationPathKey(request.workspace_root))))) return false;
+    const firstSubmission = operation === 'create' && request.snapshot && receipt.session.runtime_provider !== 'himind.builtin';
+    const current = readPending(projectId);
+    if (!current.some(item => item.request_id === request.request_id && !item.recovery)) return false;
+    if (firstSubmission) {
+      savePending(current.map(item => item.request_id === request.request_id
+        ? { ...item, operation: 'send', session_id: receipt.session.session_id, recovery: true } : item));
+    } else if (!clearPending(request)) return false;
+    const isCurrentSession = currentConversation.current === receipt.session.session_id;
+    const draftKey = conversationDraftKey(request.workspace_root, request.request_id);
+    const shouldOpenCreated = operation === 'create' && alive.current && !currentConversation.current
+      && currentFileDraft.current === `file-draft:${draftKey}`;
     if (operation === 'create' && receipt.session.runtime_provider === 'himind.builtin') {
       setNotice('已核对原请求，可以新建对话。');
       return true;
     }
     if (operation === 'steer') {
-      if (uiState.current?.drafts[receipt.session.session_id] === request.content) saveDraft(receipt.session.session_id, '');
-      if (alive.current && receipt.session.session_id === selectedId) {
+      if (!request.consumedDraft && uiState.current?.drafts[receipt.session.session_id] === request.content) saveDraft(receipt.session.session_id, '');
+      if (alive.current && isCurrentSession) {
         focusComposerAfterSteer.current = true;
         setNotice('已追加到原轮次。');
         setRefresh(value => value + 1);
@@ -1250,8 +1469,8 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
     }
     if (operation === 'acp-command') {
       commands.clearAcpSelection(receipt.session.session_id);
-      if (uiState.current?.drafts[receipt.session.session_id] === request.content) saveDraft(receipt.session.session_id, '');
-      if (alive.current && selectedId === receipt.session.session_id) {
+      if (!request.consumedDraft && uiState.current?.drafts[receipt.session.session_id] === request.content) saveDraft(receipt.session.session_id, '');
+      if (alive.current && isCurrentSession) {
         setNotice('指令已提交');
         setRefresh(value => value + 1);
         conversationWake.current?.();
@@ -1260,16 +1479,10 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
     }
     if (operation === 'send') {
       const held = imageGrantRef.current;
-      if (request.had_attachments && held?.session === receipt.session.session_id) {
+      if (request.snapshot?.imageGrantId && held?.session === receipt.session.session_id
+        && held.value.id === request.snapshot.imageGrantId) {
         imageGrantRef.current = null;
         setImageGrant(null);
-      }
-      saveDraft(receipt.session.session_id, '');
-      saveDraftFiles(receipt.session.session_id, []);
-      saveDraftSkills(receipt.session.session_id, []);
-      if (request.had_diff_comments) {
-        saveDiffComments(receipt.session.session_id, []);
-        saveWebComments(receipt.session.session_id, []);
       }
       updateUiState(state => ({ ...state,
         lastSubmission: { ...state.lastSubmission, [receipt.session.session_id]: {
@@ -1281,16 +1494,20 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
           ...(request.had_references ? { hadReferences: true } : {}),
         } },
       }));
-      setRetryChoice('');
+      if (isCurrentSession) setRetryChoice('');
       setSubmittedMessage(current => current?.request === request.request_id
         ? { ...current, providerRequest: receipt.provider_request_id, turn: receipt.turn_id } : current);
     }
     if (operation === 'create') {
-      const draftKey = conversationDraftKey(request.workspace_root, request.request_id);
       const latestDraft = request.workspace_root ? uiState.current?.firstDrafts?.[draftKey] : undefined;
-      const restoredDraft = latestDraft ?? request.content;
-      if (restoredDraft !== undefined) saveDraft(receipt.session.session_id, restoredDraft);
-      if (request.workspace_root && latestDraft !== undefined) saveFirstDraft(request.workspace_root, '', request.request_id);
+      const restoredDraft = latestDraft ?? (request.snapshot ? undefined : request.content);
+      if (restoredDraft !== undefined && !uiState.current?.drafts[receipt.session.session_id]) {
+        saveDraft(receipt.session.session_id, restoredDraft);
+        if (flushDrafts() && request.workspace_root && latestDraft !== undefined) {
+          saveFirstDraft(request.workspace_root, '', request.request_id);
+          flushDrafts();
+        }
+      }
       if (request.workspace_root) {
         const key = `file-draft:${draftKey}`;
         const files = uiState.current?.draftFiles?.[key];
@@ -1317,10 +1534,12 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
       if (request.model_id) {
         rememberSessionModel(receipt.session.session_id, receipt.session.runtime_provider, request.model_id);
       }
-      updateUiState(state => ({ ...state, selectedSessionId: receipt.session.session_id }));
+      if (shouldOpenCreated) updateUiState(state => ({ ...state, selectedSessionId: receipt.session.session_id }));
     }
     if (!alive.current) return true;
     if (operation === 'create') {
+      setReload(value => value + 1);
+      if (!shouldOpenCreated) return true;
       setWorkItemDraft(undefined);
       targetSelectionHandled.current = true;
       setCodexAccess('text_suggestions');
@@ -1331,14 +1550,14 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
       focusComposerAfterCreate.current = true;
       if (!historyCanDock) setCompactHistoryOpen(false);
       setSelected(receipt.session);
-      setReload(value => value + 1);
     }
-    else if (receipt.delivery_state !== 'queued' && (receipt.session.session_id === selectedId || uiState.current?.selectedSessionId === receipt.session.session_id)) {
+    else if (receipt.delivery_state !== 'queued' && (isCurrentSession || currentConversation.current === undefined
+      && uiState.current?.selectedSessionId === receipt.session.session_id)) {
       setAwaitingStart({session:receipt.session.session_id,after:events[events.length - 1]?.sequence || 0,request:receipt.provider_request_id,turn:receipt.turn_id});
     }
-    setNotice('');
+    if (operation === 'create' || isCurrentSession) setNotice('');
     if (operation === 'send') {
-      if (selectedId === receipt.session.session_id) conversationWake.current?.();
+      if (isCurrentSession) conversationWake.current?.();
     } else {
       setRefresh(value => value + 1);
     }
@@ -1346,10 +1565,12 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
   }
   async function showRequestFailure(request: Pending, reason: unknown) {
     const issue = managedError(reason);
-    if (alive.current) setIssue(issue);
+    const visibleScope = () => request.session_id ? currentConversation.current === request.session_id
+      : !currentConversation.current && currentFileDraft.current === `file-draft:${conversationDraftKey(request.workspace_root, request.request_id)}`;
     if (request.operation === 'send' && /SESSION_SWITCH_(DRAIN_QUEUE|ATTACHMENTS_REQUIRE_RESELECT|CREATE_PENDING|HANDOFF_TOO_LONG|BINDING_CHANGED|SELECTION_CHANGED)/.test(issue.detail)) {
       setSubmittedMessage(current => current?.request === request.request_id ? undefined : current);
-      clearPending(request);
+      keepForRecovery(request);
+      if (alive.current && visibleScope()) setIssue(issue);
       setRefresh(value => value + 1);
       return;
     }
@@ -1369,13 +1590,18 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
         return;
       }
       // Only a durable rejection can unblock another submission.
-      if ('request' in result && result.request.request_id === request.request_id && result.request.state === 'rejected' && clearPending(request) && request.operation !== 'create' && alive.current) {
+      if ('request' in result && result.request.request_id === request.request_id && ['rejected', 'canceled'].includes(result.request.state)) {
+        keepForRecovery(request);
+        if (!alive.current || !visibleScope()) return;
+        setIssue(issue);
+        if (request.operation === 'create') return;
         if (request.operation === 'steer') focusComposerAfterSteer.current = true;
         setNotice(request.operation === 'steer' ? '追加未被接受，草稿已保留。请核对当前轮次。' : '消息未被接受，草稿已保留。编辑后可重新发送。');
       }
     } catch {
       // Keep the pending receipt for manual reconciliation.
     }
+    if (alive.current && visibleScope() && !readPending(projectId).some(item => item.request_id === request.request_id)) setIssue(issue);
     setSubmittedMessage(current => current?.request === request.request_id ? undefined : current);
   }
   async function createFromComposer(intent: 'prepare' | 'send' | 'attach' | 'paste', image?: File) {
@@ -1396,9 +1622,17 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
       ...(provider !== 'personal.claude' && modelSelections[draftModelKey] ? { model_id: modelSelections[draftModelKey] } : {}),
       ...(provider === 'acp.opencode' ? { runtime_instance_id: opencodeInstance } : {}),
       ...(firstDraft ? { content: firstDraft } : {}),
+      ...(intent === 'send' ? { snapshot: captureSubmission(fileDraftKey, firstDraft), consumedDraft: true } : {}),
     };
     try {
+      if (!flushDrafts()) return;
       if (!stagePending(request)) return;
+      if (request.snapshot) {
+        const text = formatReviewMessage(request.snapshot.text, request.snapshot.comments, request.snapshot.pages);
+        if (!validSubmissionText(text)) { clearPending(request); return; }
+        consumeComposerText(request, 'firstDrafts', conversationDraftKey(path, request.request_id));
+        clearSubmissionReferences(fileDraftKey, request.snapshot);
+      }
       setTransportRequest(request);
       const receipt = await managedSessions.create({ workspace_root: path, runtime_provider: provider, project_id: owner, request_id: request.request_id, ...(access ? { execution_access: access } : {}), ...(request.runtime_instance_id ? { runtime_instance_id: request.runtime_instance_id } : {}) });
       if (receipt.request_id !== request.request_id || receipt.session.runtime_provider !== provider
@@ -1406,12 +1640,13 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
         setNotice('新对话身份待核对，草稿已保留。');
         return;
       }
-      openAttachmentsAfterCreate.current = intent === 'attach';
+      openAttachmentsAfterCreate.current = intent === 'attach' && !currentConversation.current && currentFileDraft.current === fileDraftKey;
       if (accepted(receipt, request) && alive.current) {
         if (request.model_id && (provider === 'acp.deepseek-harness' || provider === 'acp.opencode')) {
           if (!await applyNativeSessionModel(receipt.session, request.model_id)) return;
         }
-        if (intent === 'send') await sendWithSelectedModel(receipt.session, firstDraft);
+        if (request.snapshot) await submitToSession(receipt.session.session_id, request.snapshot,
+          request.model_id, provider === 'personal.codex' || provider === 'acp.opencode' ? provider : undefined, request.request_id);
         if (intent === 'paste' && image) await prepareImage(receipt.session.session_id, image);
       }
     } catch (reason) { await showRequestFailure(request, reason); }
@@ -1441,10 +1676,16 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
         model_id: selected ? sessionModel(selected, selected.runtime_provider) : undefined };
       setBusy('提交执行器指令'); setIssue(null); setNotice('');
       try {
-        if (stagePending(request)) accepted(await submitAcpCommand(request), request);
+        if (!flushDrafts()) return;
+        request.consumedDraft = true;
+        if (stagePending(request)) {
+          consumeComposerText(request, 'drafts', selectedId);
+          setTransportRequest(request);
+          accepted(await submitAcpCommand(request), request);
+        }
       } catch (reason) {
         await showAcpCommandFailure(request, reason);
-      } finally { if (alive.current) setBusy(''); }
+      } finally { if (alive.current) { setTransportRequest(undefined); setBusy(''); } }
       return;
     }
     if (!selected || selected.runtime_provider === 'himind.builtin' || selectedDeleted || !historyReady || busy || imageRequest.current || pendingDelivery || (!content.trim() && !hasSendableContext)
@@ -1468,7 +1709,7 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
     const issue = managedError(reason);
     if (['SESSION_COMMAND_BUSY', 'SESSION_COMMAND_INVALID', 'SESSION_COMMAND_UNSUPPORTED', 'SESSION_INBOX_FULL',
       'SESSION_DELETED', 'SESSION_NOT_FOUND'].includes(issue.detail)) {
-      clearPending(request);
+      keepForRecovery(request);
       if (alive.current) setIssue(issue);
       return;
     }
@@ -1478,34 +1719,36 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
     const target = session.session_id === selectedId ? pendingExecutor ?? session.runtime_provider : session.runtime_provider;
     const modelId = target === 'personal.claude' ? undefined : sessionModel(session, target);
     const expected = target === 'personal.codex' || target === 'acp.opencode' ? target : undefined;
-    await submitToSession(session.session_id, content, grantId, imageGrantId, modelId, expected);
+    await submitToSession(session.session_id, captureSubmission(session.session_id, content, grantId, imageGrantId), modelId, expected);
   }
-  async function submitToSession(sessionId: string, content: string, grantId?: string, imageGrantId?: string, modelId?: string,
-    expectedProvider?: ManagedProvider) {
+  function validSubmissionText(text: string) {
+    if (text.length <= 32_000 && new TextEncoder().encode(text).length <= 128 * 1024) return true;
+    setNotice('草稿和批注合计过长，请缩短正文或移除部分批注。');
+    return false;
+  }
+  async function submitToSession(sessionId: string, snapshot: ComposerSubmission, modelId?: string,
+    expectedProvider?: ManagedProvider, replaceRecovery?: string) {
     if (executorMutation.current === sessionId) return;
-    const files = uiState.current?.draftFiles?.[sessionId];
-    const skills = uiState.current?.draftSkills?.[sessionId];
-    const target = status?.session.session_id === sessionId ? status.executor_switch?.pending?.provider ?? status.session.runtime_provider : undefined;
+    const { text: content, files, skills, comments, pages, grantId, imageGrantId } = snapshot;
+    const target = expectedProvider ?? (status?.session.session_id === sessionId ? status.session.runtime_provider : undefined);
     if (skills?.length && target && target !== 'personal.codex') {
       setNotice('目标执行器无法接收 Codex 技能引用。请核对草稿中的技能后再发送。');
       return;
     }
-    const comments = uiState.current?.draftDiffComments?.[sessionId] ?? [];
-    const pages = uiState.current?.draftWebComments?.[sessionId] ?? [];
     const submittedText = formatReviewMessage(content, comments, pages);
-    if (submittedText.length > 32_000 || new TextEncoder().encode(submittedText).length > 128 * 1024) {
-      setNotice('草稿和批注合计过长，请缩短正文或移除部分批注。');
-      return;
-    }
+    if (!validSubmissionText(submittedText) || !flushDrafts()) return;
     const request: Pending = {
       operation: 'send', request_id: crypto.randomUUID(), session_id: sessionId, content,
+      snapshot, consumedDraft: !replaceRecovery && (uiState.current?.drafts[sessionId] ?? '') === content,
       ...(modelId ? { model_id: modelId } : {}),
       ...(grantId || imageGrantId ? { had_attachments: true } : {}),
       ...(files?.length || skills?.length || comments.length || pages.length ? { had_references: true } : {}),
       ...(comments.length || pages.length ? { had_diff_comments: true } : {}),
     };
     try {
-      if (!stagePending(request)) return;
+      if (!stagePending(request, replaceRecovery)) return;
+      consumeComposerText(request, 'drafts', sessionId);
+      if (!replaceRecovery) clearSubmissionReferences(sessionId, snapshot);
       setTransportRequest(request);
       if ((sessionId !== selectedId || !inProgress) && (submittedText.trim() || imageGrantId)) {
         setSubmittedMessage({ session: sessionId, request: request.request_id, after: sessionId === selectedId
@@ -1520,7 +1763,7 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
       const problem = managedError(reason);
       if (imageGrantId && /\bCODEX_IMAGE_(SELECTION_EXPIRED|INVALID|MESSAGE_TOO_LONG|DESKTOP_REQUIRED)\b/.test(problem.detail)) {
         setSubmittedMessage(current => current?.request === request.request_id ? undefined : current);
-        clearPending(request);
+        keepForRecovery(request);
         if (alive.current) setAttachmentIssue(problem.message);
         return;
       }
@@ -1689,14 +1932,16 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
     if (!selected || selected.runtime_provider !== 'personal.codex' || selectedDeleted || !historyReady || busy || imageRequest.current || pendingDelivery
       || !draft.trim() || !view.activeTurn || waitingForInput || !canSteer || stoppingCodexTurn || selectedGrant || selectedImage || hasDraftReferences) return;
     const request: Pending = { operation: 'steer', request_id: crypto.randomUUID(), session_id: selected.session_id,
-      expected_turn_id: view.activeTurn, content: draft };
+      expected_turn_id: view.activeTurn, content: draft, consumedDraft: true };
     setBusy('追加消息'); setIssue(null); setNotice('');
     try {
-      if (!stagePending(request)) return;
+      if (!flushDrafts() || !stagePending(request)) return;
+      consumeComposerText(request, 'drafts', selected.session_id);
+      setTransportRequest(request);
       const receipt = await managedSessions.steer(selected.session_id, draft, request.request_id, request.expected_turn_id!);
       accepted(receipt, request);
     } catch (reason) { await showRequestFailure(request, reason); }
-    finally { if (alive.current) setBusy(''); }
+    finally { if (alive.current) { setTransportRequest(undefined); setBusy(''); } }
   }
   async function selectFiles(writable: boolean) {
     if (!selected || selected.runtime_provider !== 'personal.claude' || busy || pendingDelivery || view.activeTurn) return;
@@ -1839,15 +2084,17 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
     if (held) await managedSessions.releaseImage(held.session, held.value.id).catch(() => {});
   }
   async function reconcilePending(request: Pending, restoreSteer = false) {
-    if (busy || !readPending(projectId).some(item => item.request_id === request.request_id)) return;
+    if (busy || reconcilingRequests.current.has(request.request_id)
+      || !readPending(projectId).some(item => item.request_id === request.request_id && !item.recovery)) return;
+    reconcilingRequests.current.add(request.request_id);
     setBusy(restoreSteer ? '恢复追加' : '核对投递'); setIssue(null);
     setMissingSteerRequest('');
     try {
       const result = await managedSessions.request(request.request_id, true);
       if ('session' in result) accepted(result, request);
       else if (result.admission && isInboxSubmission(request) && !['rejected', 'canceled'].includes(result.request.state)) accepted(result.admission, request);
-      else if (result.request.request_id === request.request_id && ['rejected', 'canceled'].includes(result.request.state) && clearPending(request)) {
-        if (request.operation !== 'steer' && request.session_id && request.content) saveDraft(request.session_id, request.content);
+      else if (result.request.request_id === request.request_id && ['rejected', 'canceled'].includes(result.request.state)) {
+        keepForRecovery(request);
         if (alive.current) {
           if (request.operation === 'steer') focusComposerAfterSteer.current = true;
           setNotice(request.operation === 'steer' ? '追加未被接受，草稿已保留。请核对当前轮次。' : '请求未被接受，可以重新发送。');
@@ -1859,11 +2106,6 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
       }
     } catch (reason) {
       const problem = managedError(reason);
-      if (request.operation === 'acp-command' && problem.detail === 'SESSION_REQUEST_NOT_FOUND') {
-        try { accepted(await submitAcpCommand(request), request); }
-        catch (error) { await showAcpCommandFailure(request, error); }
-        return;
-      }
       if (request.operation !== 'steer' || !request.session_id || !request.content?.trim()
         || !request.expected_turn_id || problem.detail !== 'SESSION_REQUEST_NOT_FOUND') {
         if (alive.current) setIssue(problem);
@@ -1879,13 +2121,61 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
         setNotice('');
       }
     }
-    finally { if (alive.current) setBusy(''); }
+    finally {
+      reconcilingRequests.current.delete(request.request_id);
+      if (alive.current) setBusy('');
+    }
   }
+  const automaticReceipt = selectedId ? uncheckedDelivery : pendingCreate?.request_id !== transportRequest?.request_id ? pendingCreate : undefined;
+  useEffect(() => {
+    if (!automaticReceipt || !active || busy) return;
+    const request = automaticReceipt;
+    let disposed = false;
+    let timer: number | undefined;
+    let attempt = 0;
+    const delays = [500, 1500, 3500, 7000];
+    function schedule() {
+      if (!disposed && attempt < delays.length) timer = window.setTimeout(() => void check(), delays[attempt++]);
+    }
+    async function check() {
+      if (disposed || !readPending(projectId).some(item => item.request_id === request.request_id && !item.recovery)) return;
+      if (document.hidden || reconcilingRequests.current.has(request.request_id)) { schedule(); return; }
+      reconcilingRequests.current.add(request.request_id);
+      try {
+        const result = await managedSessions.request(request.request_id);
+        if (disposed) return;
+        if ('session' in result) { if (accepted(result, request)) return; }
+        else if (result.request.request_id === request.request_id) {
+          if (result.admission && isInboxSubmission(request) && !['rejected', 'canceled'].includes(result.request.state)) {
+            if (accepted(result.admission, request)) return;
+          } else if (result.request.state === 'accepted' && (request.operation === 'create' || request.operation === 'steer')) {
+            const receipt = receiptFromLedger(result.request.payload);
+            if (receipt && accepted(receipt, request)) return;
+          } else if (['rejected', 'canceled'].includes(result.request.state)) {
+            keepForRecovery(request);
+            return;
+          }
+        }
+      } catch { /* A missing or unreachable receipt provides no evidence of non-delivery. */ }
+      finally { reconcilingRequests.current.delete(request.request_id); }
+      schedule();
+    }
+    function online() {
+      if (reconcilingRequests.current.has(request.request_id)) return;
+      window.clearTimeout(timer);
+      attempt = 0;
+      void check();
+    }
+    schedule();
+    window.addEventListener('online', online);
+    return () => { disposed = true; window.clearTimeout(timer); window.removeEventListener('online', online); };
+  }, [automaticReceipt?.request_id, active, busy, projectId]);
   function stopWaitingForCreate(request: Pending) {
-    if (busy || unresolvedCreate !== request.request_id || !clearPending(request)) return;
+    if (busy || unresolvedCreate !== request.request_id) return;
+    keepForRecovery(request, false);
     setUnresolvedCreate(undefined);
     setIssue(null);
-    setNotice('草稿已保留。再次发送将发起一次新会话。');
+    setNotice('已结束核对。可取回原消息，或继续编辑草稿。');
     requestAnimationFrame(() => draftInput.current?.focus({ preventScroll: true }));
   }
   async function reconnect() {
@@ -2175,14 +2465,11 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
     return stageConversationDraft(target, text, false);
   }
   function stageConversationDraft(target: ManagedSession, text: string, append: boolean): string | undefined {
-    if (readPending(projectId).some(row => ['send', 'steer'].includes(row.operation) && (!row.session_id || row.session_id === target.session_id))) {
-      return '目标会话有投递待核对，请先处理该请求。';
-    }
+    if (!flushDrafts()) return '无法保存现有草稿，请检查本机存储后再试。';
     flushReading();
     const current = readManagedConversationUiState(projectId);
     const previous = current.drafts[target.session_id];
     if (previous && !append) return '目标已有草稿，请选择其他会话或先处理该草稿。';
-    if (!previous && Object.keys(current.drafts).length >= 200) return '本机已保存 200 份草稿，请先处理一份旧草稿。';
     const content = previous ? previous + '\n\n' + text : text;
     if (content.length > 32_000) return '合并后超过 32000 字，请缩短来源草稿后再试。';
     const next = { ...current, selectedSessionId: target.session_id, drafts: { ...current.drafts, [target.session_id]: content } };
@@ -2500,7 +2787,7 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
     }
     setNotice(historyMode.current.past ? '已关联产物。返回最新消息可查看。' : '已关联工作流产物');
   }
-  const canDraftNew = Boolean(currentPath) && !busy;
+  const canDraftNew = Boolean(currentPath);
   async function readContextUsage(session: string) {
     const sequence = ++contextReadSequence.current;
     setContextReadback({ session, text: '正在读取上下文用量…' });
@@ -2605,7 +2892,7 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
   );
   const closeCommands = commands.close;
   useEffect(() => { closeCommands(); }, [closeCommands, selectedId, currentPath, active]);
-  const canCreate = canDraftNew && !pendingCreate && !catalogIssue && Boolean(catalog) && (provider !== 'acp.opencode' || opencodeSelectionReady);
+  const canCreate = canDraftNew && !busy && !pendingCreate && !catalogIssue && Boolean(catalog) && (provider !== 'acp.opencode' || opencodeSelectionReady);
   const toolSettingsOpen = active && Boolean(selectedId) && settingsSession === selectedId && !historyView;
   const [composerModelSettings, setComposerModelSettings] = useState<{ identity: string; value: ManagedSettings }>();
   const [optimisticModel, setOptimisticModel] = useState<{ session: string; id: string }>();
@@ -2893,8 +3180,26 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
       : <button className="btn" type="button" disabled={Boolean(busy)} onClick={() => void reconcilePending(uncheckedDelivery)}>核对投递</button>}</>
     : stoppingCodexTurn ? <span><BusyIndicator />正在等待执行器确认停止</span>
     : activeQuestion ? null : waitingForInput ? <span><Shield size={14} aria-hidden="true" />此会话等待你处理{inputLabels.join('、')}，请在原客户端继续。</span>
+    : executorReceipt ? <><span>执行器连接待核对</span>
+      <button type="button" className="btn btn-quiet" disabled={Boolean(busy)} onClick={async () => {
+        setBusy('核对执行器连接');
+        try { await managedSessions.request(executorReceipt, true); }
+        catch (reason) { setIssue(managedError(reason)); }
+        finally { setRefresh(value => value + 1); setBusy(''); }
+      }}>核对执行器连接</button></>
     : disconnected ? <><span>连接待恢复，已保存的消息仍可查看。</span><button className="btn" type="button" disabled={Boolean(busy)} onClick={() => void reconnect()}>重新连接</button></>
+    : readbackHealth?.session === selectedId && (readbackHealth?.statusFailed || readbackHealth?.eventsFailed)
+      ? <span>暂时无法更新对话，正在恢复连接。</span>
     : null;
+  const restoreSubmissionButton = recoverableDraft && !busy && !uncheckedDelivery && !activeQuestion && !connectionStatus
+    ? <div className="conversation-composer-status needs-attention" role="status">
+      <span>原消息可以取回</span>
+      <button className="btn btn-quiet" type="button" onClick={() => restoreSubmission(recoverableDraft)}>取回原消息</button>
+    </div> : draftCopy?.key.startsWith(`${activeTextDraftKey}:copy:`) && !busy && !uncheckedDelivery && !activeQuestion && !connectionStatus
+    ? <div className="conversation-composer-status needs-attention" role="status">
+      <span>另一窗口的草稿已保留</span>
+      <button className="btn btn-quiet" type="button" onClick={() => mergeDraftCopy(draftCopy)}>追加到当前草稿</button>
+    </div> : null;
   const queueState = status && status.session.session_id === selectedId ? status.inbox : undefined;
   const queuedItems = (queueState?.items ?? []).filter(item => ['queued','dispatching','delivery_unknown','failed'].includes(item.state)
     || item.native_command === 'compact' && item.state === 'accepted');
@@ -3188,7 +3493,8 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
         </footer>
       </form>
     </ModalSurface> : null}
-    {catalogIssue ? !catalogFeedbackInComposer && catalogFeedback : issue && !rowDialog ? <WorkspaceFeedback issue={issue} /> : null}
+    {catalogIssue ? !catalogFeedbackInComposer && catalogFeedback : issue && !rowDialog
+      && !uncheckedDelivery && !activeQuestion && !(pendingCreate && !selectedId) ? <WorkspaceFeedback issue={issue} /> : null}
     <div className="workspace-conversations-feedback" role="status">{busy && !['发送消息', '建立会话', '切换模型', '更新对话执行器'].includes(busy) ? <><BusyIndicator />{busy}…</> : stateWarning || noticeText || (!selectedId && provider === 'acp.opencode' ? opencodeSelectionIssue : '')}</div>
     {pendingCreate && !selected && pendingCreate.request_id !== transportRequest?.request_id ? <div className="workspace-conversations-pending">
       <span>{unresolvedCreate === pendingCreate.request_id ? '原会话可能已创建。结束等待后可以使用当前草稿新建会话。' : '新对话创建结果待核对，草稿可继续编辑。'}</span>
@@ -3401,15 +3707,7 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
           <p className="workspace-conversation-retired">此对话已删除。恢复后可继续。</p>
         </> : <form className="workspace-conversation-compose" onSubmit={event => { event.preventDefault(); void send(); }}>
           {connectionStatus ? <div className={`conversation-composer-status${pendingDelivery || waitingForInput || disconnected ? ' needs-attention' : ''}`} role="status">{connectionStatus}</div> : null}
-          {executorReceipt ? <div className="conversation-composer-status needs-attention" role="status">
-            <span>执行器连接待核对</span>
-            <button type="button" className="btn btn-quiet" disabled={Boolean(busy)} onClick={async () => {
-              setBusy('核对执行器连接');
-              try { await managedSessions.request(executorReceipt, true); }
-              catch (reason) { setIssue(managedError(reason)); }
-              finally { setRefresh(value => value + 1); setBusy(''); }
-            }}>核对执行器连接</button>
-          </div> : null}
+          {restoreSubmissionButton}
           {contextReadback && contextReadback.session === selectedId ? <div className="conversation-composer-status" role="status">
             <span>{contextReadback.text}</span>
             <button type="button" className="btn btn-icon" title="关闭上下文用量" aria-label="关闭上下文用量"
@@ -3424,7 +3722,7 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
             <button type="button" className="btn" onClick={() => { setMessageDraft(null); draftInput.current?.focus(); }}>取消</button>
           </div> : null}
           {!historyView && (queuedItems.length > 0 || showQueuePause) ? <section className="workspace-conversation-inbox" aria-label="待处理消息">
-            <header><span>待处理 · {queuedItems.length}</span>{showQueuePause && queueState?.paused_reason ? <>
+            <header><span>待处理 · {queuedItems.length}</span>{showQueuePause && queueState?.paused_reason && !connectionStatus && !activeQuestion ? <>
               <span role="status">{queueState.paused_reason === 'interrupted' ? '已暂停' : queueState.paused_reason === 'failed' ? canResumeQueue ? '发送失败后，待派发消息已暂停' : '可编辑或重试失败消息' : queueState.paused_reason === 'context_stale' ? '对象已更新' : queueState.paused_reason === 'permission_revoked' ? '插件授权已撤销' : queueState.paused_reason === 'outcome_unknown' ? '执行结果待核对' : '投递待核对'}</span>
               {!queueNeedsReconciliation ? canResumeQueue ? <button type="button" className="btn" disabled={Boolean(busy) || inProgress} onClick={() => void resumeQueuedItems()}>继续队列</button> : null : <button type="button" className="btn" disabled={Boolean(busy)} onClick={async () => {
                 const request = queueState.items.find(item => item.item_id === queueState.active_item_id)?.request_id;
@@ -3562,7 +3860,7 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
             onClick={() => void openProjectMatch(reference)} title="定位引用的消息">消息 #{reference.sequence}</button>)}
           </>} input={{
             ...commands.inputProps, ref: draftInput, 'aria-label': sidePane ? '侧会话消息' : '消息', 'aria-describedby': composerShortcutsId,
-            value: creatingForSend || pendingLocalMessage ? '' : draft, disabled: retired || Boolean(busy) || Boolean(pendingDelivery),
+            value: draft, disabled: retired, onBlur: () => { flushDrafts(); },
             onChange: event => commands.onChange(event.currentTarget, (event.nativeEvent as InputEvent).inputType),
             placeholder: retired ? '此会话保留为历史记录' : inProgress ? capabilities?.supports_message_queue ? '继续输入，Enter 加入队列…' : '写下下一条消息…' : '输入消息…',
             onPaste: event => { closeCommands(); pasteImage(event); }, onKeyDown: event => {
@@ -3645,6 +3943,7 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
           </div>
         </div>}
         {paths.length ? <form className="workspace-conversation-compose" onSubmit={event => { event.preventDefault(); void createFromComposer('send'); }}>
+          {restoreSubmissionButton}
           {catalogFeedbackInComposer && catalogFeedback ? <div id={composerStatusId} className="conversation-composer-feedback">{catalogFeedback}</div>
             : !catalog && !catalogIssue && firstDraft ? <div id={composerStatusId} className="workspace-conversation-compose-meta conversation-composer-feedback" role="status">正在核对会话列表，草稿已保存。</div> : null}
           <ConversationComposerCard cardProps={{ ...attachmentDrop, onKeyDown: event => {
@@ -3661,7 +3960,7 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
             </>} input={{
               ...commands.inputProps, ref: draftInput, 'aria-label': '消息',
               'aria-describedby': catalogFeedback || !catalog && firstDraft ? `${composerShortcutsId} ${composerStatusId}` : composerShortcutsId,
-              value: sendingFirst ? '' : firstDraft, disabled: !canDraftNew, placeholder: '输入消息…',
+              value: firstDraft, disabled: !canDraftNew, onBlur: () => { flushDrafts(); }, placeholder: '输入消息…',
               onChange: event => { targetSelectionHandled.current = true; commands.onChange(event.currentTarget, (event.nativeEvent as InputEvent).inputType); },
               onPaste: event => { closeCommands(); pasteImage(event); },
               onKeyDown: event => {
