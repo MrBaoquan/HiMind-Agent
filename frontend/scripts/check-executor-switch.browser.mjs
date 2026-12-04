@@ -72,11 +72,20 @@ try {
   assert.deepEqual([...new Set(receipts.map(row => row.session.session_id))], ['managed:workspace-preview']);
   assert.deepEqual([...new Set(receipts.map(row => row.session.workspace_ref))], ['C:/fixture/dashboard-web']);
   await page.screenshot({ path: resolve(runtime.directory, 'executor-boundaries.png') });
+
+  await page.goto(url + '?unified-entry&workspace-preview&target=work-item', { waitUntil: 'domcontentloaded' });
+  await textbox.waitFor();
+  await button('打开反馈草稿').click();
+  await page.waitForFunction(() => document.querySelector('textarea[aria-label="消息"]')?.value === '先核对这条反馈，再由我发送。');
+  assert.equal(await page.getByText('为草稿关联工作目录').count(), 0);
+  assert.equal(await page.getByRole('log', { name: '对话消息' }).getByText('先核对这条反馈，再由我发送。').count(), 0);
+  await page.screenshot({ path: resolve(runtime.directory, 'work-item-newly-registered.png') });
+
   assert.deepEqual(failures, []);
   writeFileSync(resolve(runtime.directory, 'result.json'), JSON.stringify({
-    checks: ['incompatible source requires explicit access', 'pending intent and draft survive reload', 'both directions keep app identity and workspace', 'segment boundaries and distinct receipts'],
+    checks: ['incompatible source requires explicit access', 'pending intent and draft survive reload', 'both directions keep app identity and workspace', 'segment boundaries and distinct receipts', 'handoff refreshes a newly registered workspace and opens the unsent draft'],
   }, null, 2));
-  console.log(JSON.stringify({ passed: true, groups: 4, evidence: runtime.directory }));
+  console.log(JSON.stringify({ passed: true, groups: 5, evidence: runtime.directory }));
 } catch (error) {
   await page.screenshot({ path: resolve(runtime.directory, 'failure.png') }).catch(() => {});
   throw error;

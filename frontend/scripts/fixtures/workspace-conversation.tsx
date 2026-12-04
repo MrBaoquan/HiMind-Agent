@@ -14,6 +14,7 @@ import { WorkPage } from '../../src/pages/WorkPage';
 import { agentApi, type BuiltinAiWorkspaceTarget } from '../../src/services/agentApi';
 import { managedSessions, type ManagedCatalog, type ManagedEvent, type ManagedExecutorRecord, type ManagedInboxItem, type ManagedServiceRoute, type ManagedPreview, type ManagedReceipt, type ManagedSession, type ManagedStatus } from '../../src/services/managedSessions';
 import { managedConversation } from '../../src/pages/managedConversationModel';
+import { seedWorkItemDraft } from '../../src/pages/workItemConversation';
 import type { ConversationWorkSnapshot } from '../../src/work/conversationActions';
 
 const storage = 'managed-conversation-browser-backend';
@@ -426,7 +427,7 @@ agentApi.workspaceRegistry = async () => {
     sessionStorage.setItem('fixture-registry-retried', '1');
     throw new Error('Fixture registry unavailable');
   }
-  return { ...fixtureRegistry, tree: fixtureRegistry.projects.map(project => ({ project, paths: fixtureRegistry.workspaces.filter(path => path.project_id === project.id), children: [] })) };
+  return { ...fixtureRegistry, projects: [...fixtureRegistry.projects], workspaces: [...fixtureRegistry.workspaces], tree: fixtureRegistry.projects.map(project => ({ project, paths: fixtureRegistry.workspaces.filter(path => path.project_id === project.id), children: [] })) };
 };
 managedSessions.gitWorkspaces = async project => {
   if (!new URLSearchParams(location.search).has('git-workspaces') || project !== 'fixture-project') return { workspaces: [], incomplete: false };
@@ -1251,15 +1252,26 @@ function ProjectAiFixture() {
 function UnifiedAiFixture() {
   const [child, setChild] = useState(false);
   const [revision, setRevision] = useState(1);
+  const [workItem, setWorkItem] = useState<{ projectId: string; name: string; path: string; requestId: string }>();
   const target = new URLSearchParams(location.search).get('target');
   const root = target === 'missing' ? 'C:/unregistered' : fixturePaths[0].path;
   const path = child || target === 'extension' ? root + '/嵌套工作区' : root;
-  const workspaceTarget = target === 'home' ? null : target === 'extension' || target === 'missing'
+  const workspaceTarget = workItem ? { kind: 'project' as const, ...workItem } : target === 'home' ? null : target === 'extension' || target === 'missing'
     ? { kind: 'extension-workspace' as const, name: '扩展工作区', path }
     : { kind: 'project' as const, projectId: 'fixture-project', name: fixtureProjectName, path };
   return <ConfirmProvider><div style={{ height: '100vh', display: 'flex', flexDirection: 'column', minHeight: 0 }}>
     {!new URLSearchParams(location.search).has('visual-only') ? <button type="button" onClick={() => { setChild(true); setRevision(value => value + 1); }}>打开指定子目录</button> : null}
-    <BuiltinAiPage active workspaceTarget={workspaceTarget} workspaceRequestRevision={revision} />
+    {target === 'work-item' ? <button type="button" onClick={async () => {
+      const path = 'C:/fixture/newly-registered';
+      const project = await agentApi.upsertWorkspaceProject({ name: '反馈工作项目', initial_path: path, create_only: true });
+      const requestId = 'work-item:wi-newly-registered:0';
+      seedWorkItemDraft({ scope: 'work-item:wi-newly-registered', request_id: requestId, project_id: project.id,
+        project_name: project.name, path, draft: '先核对这条反馈，再由我发送。' });
+      setWorkItem({ projectId: project.id, name: project.name, path, requestId });
+      setRevision(value => value + 1);
+    }}>打开反馈草稿</button> : null}
+    <BuiltinAiPage active workspaceTarget={workspaceTarget} workspaceRequestRevision={revision}
+      newConversationRequest={workItem ? revision : 0} workItemRequest={workItem?.requestId} />
   </div></ConfirmProvider>;
 }
 const recordConversationLocation = (target: NavigationTarget) => { (window as Window & { conversationFixtureLocation?: NavigationTarget }).conversationFixtureLocation = target; };

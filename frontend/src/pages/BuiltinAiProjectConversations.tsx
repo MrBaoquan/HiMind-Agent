@@ -59,6 +59,9 @@ export function BuiltinAiProjectConversations({ active = true, conversationState
   const [entryContinuation, setEntryContinuation] = useState<{ request: EntryDraftTransfer; proceed: () => void } | null>(null);
   const [entryRevision, setEntryRevision] = useState(0);
   const [entryMode, setEntryMode] = useState<string | null>(null);
+  const registryRequest = workItemRequest ? requestKey : '';
+  const [loadedRegistryRequest, setLoadedRegistryRequest] = useState('');
+  const resolvingHandoff = registryRequest !== loadedRegistryRequest && Boolean(registryRequest);
   const entryScope = requestedPath || '';
   function continueEntry(id: string, path: string | undefined, proceed: () => void) {
     if (!path || sessionId || selected && paths.length) { proceed(); return; }
@@ -82,7 +85,7 @@ export function BuiltinAiProjectConversations({ active = true, conversationState
     }
   }
   const registryRevision = useRef(0);
-  const registryRead = useRef<Promise<WorkspaceRegistrySnapshot> | null>(null);
+  const registryRead = useRef<{ request: string; pending: Promise<WorkspaceRegistrySnapshot> } | null>(null);
   const hasRegistry = useRef(false);
   hasRegistry.current = Boolean(registry);
   const folderTarget = openedFolder?.project === projectId && openedFolder.request === requestKey ? openedFolder : null;
@@ -154,21 +157,26 @@ export function BuiltinAiProjectConversations({ active = true, conversationState
     let canceled = false;
     const read = () => {
       const revision = ++registryRevision.current;
-      const pending = registryRead.current ?? agentApi.workspaceRegistry();
-      registryRead.current = pending;
+      const previous = registryRead.current;
+      const pending = previous?.request === registryRequest ? previous.pending : agentApi.workspaceRegistry();
+      registryRead.current = { request: registryRequest, pending };
       void pending.then(snapshot => {
-        if (!canceled && revision === registryRevision.current) { setRegistry(snapshot); setIssue(null); }
+        if (!canceled && revision === registryRevision.current) {
+          setRegistry(snapshot);
+          setLoadedRegistryRequest(registryRequest);
+          setIssue(null);
+        }
       }).catch(error => {
         if (!canceled && revision === registryRevision.current) setIssue(workspaceIssue(error, '无法读取项目，请重试。'));
       }).finally(() => {
-        if (registryRead.current === pending) registryRead.current = null;
+        if (registryRead.current?.pending === pending) registryRead.current = null;
       });
     };
     // Warm just the project directory while the user is on another page.
     const warmup = active ? undefined : window.setTimeout(read, 250);
     if (active) read();
     return () => { canceled = true; window.clearTimeout(warmup); };
-  }, [active, retry]);
+  }, [active, retry, registryRequest]);
 
   const projects = useMemo(() => registry?.projects.map(project => ({
     id: project.id,
@@ -257,13 +265,15 @@ export function BuiltinAiProjectConversations({ active = true, conversationState
     {issue ? <WorkspaceFeedback issue={issue} onRetry={() => { setIssue(null); setRetry(value => value + 1); }} /> : null}
     {entryIssue && !entryContinuation ? <p className="conversation-entry-notice" role="status">{entryIssue}</p> : null}
     {selected && readEntryDraft(entryScope) ? <div className="conversation-entry-notice"><button className="btn btn-quiet" onClick={() => { setEntryMode(requestKey); setOpenedFolder(null); setNavigationTarget(null); }}>未关联草稿</button></div> : null}
-    {registry && !unresolvedDirectory ? <WorkspaceConversationPanel
+    {resolvingHandoff ? <div className="builtin-ai-project-welcome">
+      {!issue ? <p role="status"><BusyIndicator />正在读取项目…</p> : null}
+    </div> : registry && !unresolvedDirectory ? <WorkspaceConversationPanel
         key={JSON.stringify([panelProjectId, includeChildren, initialPath, sessionId ? requestKey : '', draftRequestKey, entryRevision, !selected && Boolean(navigation?.selection)])}
         active={active} projectId={panelProjectId} includeChildren={includeChildren} paths={paths}
         conversationStates={conversationStates}
         initialPath={initialPath} initialSessionId={sessionId} initialActionTarget={actionTarget} initialSelection={navigation?.selection}
         initialDraft={requestDraft || Boolean(folderTarget) || Boolean(navigation && !navigation.selection)} initialReadingView={Boolean(folderTarget)}
-        workItemRequest={initialPath && !navigation && !folderTarget ? workItemRequest : undefined}
+        workItemRequest={initialPath && !sessionId && !navigation && !folderTarget ? workItemRequest : undefined}
         projectLabels={projectLabels} context={selected ? picker : undefined}
         welcome={!selected || !paths.length ? welcome : undefined}
         projectNavigation={{

@@ -1321,7 +1321,7 @@ function AgentApp() {
         setBuiltinAiWorkspaceRequest(current => ({
           revision: current.revision + 1,
           newDraft: !target.session_id,
-          workItemRequest: target.session_id ? undefined : target.request_id,
+          workItemRequest: target.request_id,
           target: { kind: 'project', projectId: target.project_id, name: target.project_name, path: target.path, sessionId: target.session_id },
         }));
         setPage('builtin-ai');
