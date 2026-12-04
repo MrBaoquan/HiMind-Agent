@@ -970,6 +970,8 @@
 .conversation-composer-model-options > button:disabled, .conversation-service-model-group > button:disabled { opacity: .55; cursor: default; }
 .conversation-composer-model-options > p { margin: 0; padding: 7px 8px; color: var(--text-muted); font-size: 11px; }
 .conversation-composer-model-options > p[role="status"] { display: flex; align-items: center; gap: 6px; }
+.conversation-model-effort { display: flex; justify-content: space-between; align-items: center; gap: 8px; padding: 6px 8px; color: var(--text-muted); font-size: var(--fs-meta); }
+.conversation-model-effort select { min-width: 0; max-width: 65%; min-height: 30px; border: 1px solid var(--border); border-radius: var(--radius-md); padding-inline: 6px; color: var(--text); background: var(--conversation-surface); font: inherit; }
 
 .conversation-composer-controls > small {
   overflow: hidden;

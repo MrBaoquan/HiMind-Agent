@@ -90,6 +90,7 @@ export function pairManagedActivities(entries: ManagedEvent[]) {
 export function managedError(reason: unknown): { message: string; detail: string } {
   const detail = String(reason).replace(/^Error:\s*/, '');
   const hints: Array<[string, string]> = [
+    ['CODEX_REASONING_ROUTE_CHANGED', '服务线路已切换。请核对模型后再发送。'],
     ['SESSION_AI_SERVICE_CHANGED', '服务配置已更新。请重新选用服务，再重试未送达的消息。'],
     ['SESSION_AI_SERVICE_MODEL_UNAVAILABLE', '该模型已从服务目录移除。请选择另一个模型。'],
     ['SESSION_AI_SERVICE_UNAVAILABLE', '服务或凭据不可用。请在 AI 服务中检查后重试。'],

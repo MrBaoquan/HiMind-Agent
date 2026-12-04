@@ -17,6 +17,7 @@ pub(crate) struct NativeModel {
     pub label: String,
     pub is_default: bool,
     pub image_input: Option<bool>,
+    pub reasoning_efforts: Vec<String>,
 }
 
 #[cfg(test)]
@@ -31,6 +32,13 @@ pub(crate) fn valid_identifier(value: &str) -> bool {
             .bytes()
             .all(|c| c.is_ascii_alphanumeric() || b"-_.:/+".contains(&c))
         && !value.starts_with("cli:")
+}
+
+pub(crate) fn valid_reasoning_effort(value: &str) -> bool {
+    matches!(
+        value,
+        "none" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max" | "ultra"
+    )
 }
 
 fn remaining(start: Instant, timeout: Duration) -> Result<Duration, String> {
@@ -124,6 +132,16 @@ fn list(rpc: &Rpc, start: Instant, timeout: Duration) -> Result<Vec<NativeModel>
                         .any(|value| value == "text" || value == "image")
                         .then(|| modalities.iter().any(|value| value == "image"))
                 }),
+                reasoning_efforts: item["supportedReasoningEfforts"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|option| option["reasoningEffort"].as_str())
+                    .filter(|effort| valid_reasoning_effort(effort))
+                    .collect::<std::collections::BTreeSet<_>>()
+                    .into_iter()
+                    .map(str::to_owned)
+                    .collect(),
             };
             if let Some(previous) = models.insert(model.into(), entry.clone()) {
                 if previous != entry {
@@ -168,7 +186,7 @@ const scenario=process.argv[1];
 const readline=require('readline').createInterface({input:process.stdin});
 let page=0;
 const a={model:'native-a',displayName:'Native A',hidden:false,isDefault:false};
-const b={model:'native-b',displayName:'Native B',hidden:false,isDefault:true};
+const b={model:'native-b',displayName:'Native B',hidden:false,isDefault:true,supportedReasoningEfforts:[{reasoningEffort:'low'},{reasoningEffort:'unsupported'},{reasoningEffort:'high'},{reasoningEffort:'low'}]};
 readline.on('line',line=>{
  const m=JSON.parse(line);
  if(m.method==='initialized')return;
@@ -210,6 +228,8 @@ readline.on('line',line=>{
             ["native-b", "native-a"]
         );
         assert_eq!(result[0].label, "Native B");
+        assert_eq!(result[0].reasoning_efforts, ["high", "low"]);
+        assert!(result[1].reasoning_efforts.is_empty());
     }
 
     #[test]

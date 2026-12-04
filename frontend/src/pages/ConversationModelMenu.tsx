@@ -8,6 +8,11 @@ import { managedError } from './managedConversationModel';
 
 const catalogTtl = 5 * 60_000;
 const opencodeCatalogTtl = 15_000;
+const effortLabels = { none: '无', minimal: '最低', low: '低', medium: '中', high: '高', xhigh: '极高', max: '最大', ultra: 'Ultra' };
+export type ReasoningEffort = keyof typeof effortLabels;
+export function isReasoningEffort(value: unknown): value is ReasoningEffort {
+  return typeof value === 'string' && Object.prototype.hasOwnProperty.call(effortLabels, value);
+}
 type ModelCatalog = { options: ManagedModelOption[]; readAt: number; settings?: ManagedSettings };
 const catalogs = new Map<string, ModelCatalog>();
 const catalogReads = new Map<string, Promise<ModelCatalog>>();
@@ -75,6 +80,7 @@ type Props = (DraftProps | SessionProps) & {
   onOpenServices?: (add: boolean) => void;
   executorChoices?: (close: () => void) => ReactNode;
   executorBusy?: boolean;
+  reasoning?: { value: string; inherit?: ReasoningEffort; projectDefault: boolean; onChange: (value: string) => void };
 };
 
 export function ConversationModelMenu(props: Props) {
@@ -104,6 +110,9 @@ export function ConversationModelMenu(props: Props) {
   const displayId = draft ? currentId : props.optimisticModelId || props.pendingModelId || currentId;
   const service = props.services;
   const selectedRoute = service?.selected;
+  const advertisedEfforts = draft && executor === 'personal.codex' && !selectedRoute && props.reasoning
+    ? options.find(option => option.id === currentId)?.reasoning_efforts ?? [] : [];
+  const efforts = (Object.keys(effortLabels) as ReasoningEffort[]).filter(effort => advertisedEfforts.includes(effort));
   const selectedService = service?.groups.find(group => group.id === selectedRoute?.service_id);
   const serviceStatus = selectedRoute && !service?.supported ? '已保留选择，切回 Codex 生效'
     : !service?.selection_available && selectedRoute ? '服务配置已变更，重新选用'
@@ -274,6 +283,16 @@ export function ConversationModelMenu(props: Props) {
         </button>)
         : !loading && !modelIssue ? <p>{model ? `当前模型 · ${model.model}` : '执行器未提供可选模型'}</p> : null}
       {!loading && !modelIssue && locked ? <p>当前轮次结束后可切换模型</p> : null}
+      {efforts.length > 0 && props.reasoning ? <label className="conversation-model-effort"
+        title={props.reasoning.projectDefault ? '记为这个项目的默认值' : undefined}>
+        <span>推理强度</span>
+        <select aria-label="推理强度" value={props.reasoning.value} disabled={props.disabled} onChange={event => props.reasoning?.onChange(event.target.value)}>
+          <option value="">{props.reasoning.inherit ? `项目默认 · ${effortLabels[props.reasoning.inherit]}` : '默认'}</option>
+          {isReasoningEffort(props.reasoning.value) && !efforts.includes(props.reasoning.value)
+            ? <option value={props.reasoning.value} disabled>{effortLabels[props.reasoning.value]} · 当前不可用</option> : null}
+          {efforts.map(effort => <option key={effort} value={effort}>{effortLabels[effort]}</option>)}
+        </select>
+      </label> : null}
       {service && props.onOpenServices ? <>
         {serviceStatus ? <p role="status">{selectedService?.name || selectedRoute?.service_id} {serviceStatus}</p> : null}
         {selectedRoute ? <button type="button" onClick={() => void chooseService()} disabled={props.disabled}>

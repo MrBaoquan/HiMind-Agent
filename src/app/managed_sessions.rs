@@ -683,7 +683,7 @@ pub(crate) async fn invoke_managed_session(
             return Ok(json!(models
                 .into_iter()
                 .map(|model| json!({
-                    "id": model.model, "label": model.label
+                    "id": model.model, "label": model.label, "reasoning_efforts": model.reasoning_efforts
                 }))
                 .collect::<Vec<_>>()));
         }
@@ -863,6 +863,9 @@ pub(crate) async fn invoke_managed_session(
         }
         if operation == "send" && input.get("skill_references").is_some() && !main_window {
             return Err("SESSION_SKILL_REFERENCE_DESKTOP_REQUIRED".into());
+        }
+        if operation == "send" && input.get("reasoning_effort").is_some() && !main_window {
+            return Err("CODEX_MODEL_INVALID".into());
         }
         if operation == "question.answer" {
             if !main_window {

@@ -268,7 +268,10 @@ try {
 
   const handoffPage = await browser.newPage({viewport:{width:1440,height:900}});
   handoffPage.on('pageerror', error => pageErrors.push(error.message));
-  await handoffPage.goto(origin + '/__inbox?queue=1&workspace-preview=1&native-fork=1&native-revert=1');
+  const sourceDraftKey = 'workspace-conversation-draft.v2:fixture-project:firstDrafts:work-item%3Awi-handoff-fixture';
+  const sourceDraftText = '保留工作项自己的草稿。';
+  await handoffPage.addInitScript(({ key, text }) => localStorage.setItem(key, text), { key: sourceDraftKey, text: sourceDraftText });
+  await handoffPage.goto(origin + '/__inbox?queue=1&workspace-preview=1&native-fork=1&native-revert=1&handoff-from-work-item=1');
   const answer = handoffPage.locator('article.assistant').first();
   await answer.hover();
   await answer.getByRole('button', {name:'从此轮交接'}).click();
@@ -286,8 +289,56 @@ try {
   await handoff.waitFor({state:'detached'});
   assert.equal(await handoffPage.getByRole('textbox', {name:'消息', exact:true}).inputValue(), revisedPreview);
   assert.equal((await backend(handoffPage)).inbox?.length ?? 0, 0);
-  cases.push('handoff opens a new conversation draft using the exact visible completed turn boundary');
+  assert.equal(await handoffPage.evaluate(key => localStorage.getItem(key), sourceDraftKey), sourceDraftText);
+  const stagedDraftKey = 'workspace-conversation-draft.v2:fixture-project:firstDrafts:c%3A%2Ffixture%2Fdashboard-web';
+  assert.equal(await handoffPage.evaluate(key => localStorage.getItem(key), stagedDraftKey), revisedPreview);
+  cases.push('handoff persists an unsent workspace draft from the visible turn and preserves the separate work-item draft');
   await handoffPage.close();
+
+  const effortPage = await browser.newPage({viewport:{width:1280,height:820}});
+  effortPage.on('pageerror', error => pageErrors.push(error.message));
+  await effortPage.addInitScript(() => {
+    const key = 'conversation.reasoning.v1:fixture-project';
+    if (!localStorage.getItem(key)) localStorage.setItem(key, JSON.stringify({'project:gpt-5.6-sol': 'low'}));
+  });
+  await effortPage.goto(origin + '/__inbox?workspace-preview=1');
+  const effortTrigger = effortPage.locator('summary[data-executor="personal.codex"]');
+  await effortTrigger.click();
+  await effortPage.getByRole('button', {name:'GPT-5.6 Sol', exact:true}).click();
+  await effortTrigger.click();
+  const effortSelect = effortPage.getByRole('combobox', {name:'推理强度'});
+  await effortSelect.waitFor();
+  assert.deepEqual(await effortSelect.locator('option').allTextContents(), ['项目默认 · 低', '低', '高']);
+  await effortSelect.selectOption('high');
+  await snapshot(effortPage, 'desktop-reasoning-override');
+  await effortPage.reload();
+  await effortTrigger.click();
+  await effortSelect.waitFor();
+  assert.equal(await effortSelect.inputValue(), 'high');
+  await effortPage.getByRole('textbox', {name:'消息', exact:true}).fill('按当前对话的强度处理。');
+  await effortPage.getByRole('button', {name:'发送', exact:true}).click();
+  await effortPage.waitForFunction(() => sessionStorage.getItem('fixture-send-attempts')?.includes('"effort":"high"'));
+  assert.equal(await effortPage.evaluate(() => JSON.parse(sessionStorage.getItem('fixture-send-attempts'))[0].model), 'gpt-5.6-sol');
+  await effortPage.close();
+  cases.push('Codex exposes only advertised effort choices, keeps the session override across reload and sends it with the exact model');
+
+  const newEffortPage = await browser.newPage({viewport:{width:1280,height:820}});
+  newEffortPage.on('pageerror', error => pageErrors.push(error.message));
+  await newEffortPage.goto(origin + '/__inbox?workspace-preview=1&shell-entry=1');
+  await newEffortPage.getByRole('button', {name:'新对话', exact:true}).click();
+  const draftModelTrigger = newEffortPage.locator('.conversation-composer-model-menu > summary');
+  await draftModelTrigger.click();
+  await newEffortPage.getByRole('button', {name:'GPT-5.6 Sol', exact:true}).click();
+  await draftModelTrigger.click();
+  await newEffortPage.getByRole('combobox', {name:'推理强度'}).selectOption('low');
+  const projectEffort = await newEffortPage.evaluate(() => JSON.parse(localStorage.getItem('conversation.reasoning.v1:fixture-project')));
+  assert.deepEqual(projectEffort, {'project:gpt-5.6-sol':'low'});
+  await newEffortPage.getByRole('textbox', {name:'消息', exact:true}).fill('用项目默认强度开始。');
+  await newEffortPage.getByRole('button', {name:'发送', exact:true}).click();
+  await newEffortPage.waitForFunction(() => sessionStorage.getItem('fixture-send-attempts')?.includes('"effort":"low"'));
+  assert.equal(await newEffortPage.evaluate(() => JSON.parse(sessionStorage.getItem('fixture-send-attempts'))[0].model), 'gpt-5.6-sol');
+  await newEffortPage.close();
+  cases.push('new conversation remembers project reasoning by model and carries it across create and first send');
 
   const revertPage = await browser.newPage({viewport:{width:1440,height:900}});
   revertPage.on('pageerror', error => pageErrors.push(error.message));

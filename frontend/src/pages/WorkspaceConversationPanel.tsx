@@ -17,7 +17,7 @@ import { ModalSurface } from '../components/ModalSurface';
 import { PanelSplitter } from '../components/PanelSplitter';
 import { ConversationHeaderContext } from './ConversationHeaderContext';
 import { ConversationDetailsPopover } from './ConversationDetailsPopover';
-import { ConversationModelMenu } from './ConversationModelMenu';
+import { ConversationModelMenu, isReasoningEffort, type ReasoningEffort } from './ConversationModelMenu';
 import { ConversationTools } from './ConversationTools';
 import { useConversationCommandMenu } from './ConversationCommandMenu';
 import { ConversationPromptSnippets } from './ConversationPromptSnippets';
@@ -106,6 +106,7 @@ type ComposerSubmission = {
 };
 type Pending = { request_id: string; operation: 'create' | 'send' | 'steer' | 'acp-command' | 'side-chat' | 'native-fork' | 'native-revert'; session_id?: string; expected_turn_id?: string; content?: string; catalog_revision?: string; workspace_root?: string; runtime_provider?: ManagedProvider; runtime_instance_id?: string; project_id?: string; execution_access?: CodexExecutionAccess | ClaudeExecutionAccess; model_id?: string; had_attachments?: boolean; had_references?: boolean; had_diff_comments?: boolean;
   snapshot?: ComposerSubmission;
+  reasoning_effort?: ReasoningEffort;
   consumedDraft?: boolean;
   recovery?: boolean;
 };
@@ -138,6 +139,10 @@ function normalizeDraftAccessDefaults(value: unknown): DraftAccessDefaults {
     const access = (value as Record<string, unknown>)[provider];
     return isConversationAccess(provider, access) ? [[provider, access]] : [];
   }));
+}
+function normalizeReasoningPreferences(value: unknown): Record<string, ReasoningEffort> {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return {};
+  return Object.fromEntries(Object.entries(value).filter(([, effort]) => isReasoningEffort(effort)).slice(-400));
 }
 const pendingKey = (project: string) => `workspace-conversation-pending.v1:${project}`;
 function normalizeBookmarks(value: unknown): Record<string, number[]> {
@@ -242,6 +247,9 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
   }, [active, selected, projectId, projectLabels, path, initialSessionId, onLocationChange]);
   const defaultAccess = useNavigationPreference(
     `conversation.project-access.v1:${encodeURIComponent(projectId)}`, normalizeDraftAccessDefaults,
+  );
+  const reasoning = useNavigationPreference(
+    `conversation.reasoning.v1:${encodeURIComponent(projectId)}`, normalizeReasoningPreferences,
   );
   const [accessOverrides, setAccessOverrides] = useState<{ path: string; choices: DraftAccessDefaults }>();
   const [opencodeInstance, setOpencodeInstance] = useState(initialUiState.defaultOpenCodeInstance || 'acp.opencode');
@@ -1122,6 +1130,22 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
     updateUiState(state => ({ ...state, modelSelections: next }));
     setModelSelections(next);
   }
+  function reasoningChoice(model: string | undefined, sessionId?: string) {
+    if (!model || !projectId) return;
+    const projectKey = `project:${model}`;
+    const key = sessionId ? `session:${sessionId}:${model}` : projectKey;
+    return {
+      value: reasoning.value[key] ?? '',
+      inherit: sessionId ? reasoning.value[projectKey] : undefined,
+      projectDefault: !sessionId,
+      onChange: (value: string) => reasoning.update(current => {
+        const next = { ...current };
+        delete next[key];
+        if (isReasoningEffort(value)) next[key] = value;
+        return next;
+      }),
+    };
+  }
   useEffect(() => {
     if (!active || !hasProjectScope) return;
     let cancelled = false;
@@ -1623,7 +1647,7 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
     const issue = managedError(reason);
     const visibleScope = () => request.session_id ? currentConversation.current === request.session_id
       : !currentConversation.current && currentFileDraft.current === `file-draft:${conversationDraftKey(request.workspace_root, request.request_id)}`;
-    if (request.operation === 'send' && /SESSION_SWITCH_(DRAIN_QUEUE|ATTACHMENTS_REQUIRE_RESELECT|CREATE_PENDING|HANDOFF_TOO_LONG|HANDOFF_HISTORY_CHANGED|BINDING_CHANGED|SELECTION_CHANGED)/.test(issue.detail)) {
+    if (request.operation === 'send' && /CODEX_REASONING_ROUTE_CHANGED|SESSION_SWITCH_(DRAIN_QUEUE|ATTACHMENTS_REQUIRE_RESELECT|CREATE_PENDING|HANDOFF_TOO_LONG|HANDOFF_HISTORY_CHANGED|BINDING_CHANGED|SELECTION_CHANGED)/.test(issue.detail)) {
       setSubmittedMessage(current => current?.request === request.request_id ? undefined : current);
       keepForRecovery(request);
       if (alive.current && visibleScope()) setIssue(issue);
@@ -1672,10 +1696,13 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
       : provider === 'personal.claude' && claudeAccess !== 'selected_workspace_files' ? claudeAccess
       : provider === 'acp.deepseek-harness' ? harnessAccess
       : provider === 'acp.opencode' ? opencodeAccess : undefined;
+    const modelId = provider !== 'personal.claude' ? modelSelections[draftModelKey] : undefined;
+    const effort = provider === 'personal.codex' && ownsCurrentPath ? reasoningChoice(modelId)?.value : undefined;
     const request: Pending = {
       operation: 'create', request_id: draftRequestFor(path) || crypto.randomUUID(), workspace_root: path,
       runtime_provider: provider, project_id: owner, ...(access ? { execution_access: access } : {}),
-      ...(provider !== 'personal.claude' && modelSelections[draftModelKey] ? { model_id: modelSelections[draftModelKey] } : {}),
+      ...(modelId ? { model_id: modelId } : {}),
+      ...(isReasoningEffort(effort) ? { reasoning_effort: effort } : {}),
       ...(provider === 'acp.opencode' ? { runtime_instance_id: opencodeInstance } : {}),
       ...(firstDraft ? { content: firstDraft } : {}),
       ...(intent === 'send' ? { snapshot: captureSubmission(fileDraftKey, firstDraft), consumedDraft: true } : {}),
@@ -1702,7 +1729,7 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
           if (!await applyNativeSessionModel(receipt.session, request.model_id)) return;
         }
         if (request.snapshot) await submitToSession(receipt.session.session_id, request.snapshot,
-          request.model_id, provider === 'personal.codex' || provider === 'acp.opencode' ? provider : undefined, request.request_id);
+          request.model_id, provider === 'personal.codex' || provider === 'acp.opencode' ? provider : undefined, request.request_id, request.reasoning_effort);
         if (intent === 'paste' && images?.length) await prepareImages(receipt.session.session_id, images);
       }
     } catch (reason) { await showRequestFailure(request, reason); }
@@ -1775,7 +1802,11 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
     const target = session.session_id === selectedId ? pendingExecutor ?? session.runtime_provider : session.runtime_provider;
     const modelId = target === 'personal.claude' ? undefined : sessionModel(session, target);
     const expected = target === 'personal.codex' || target === 'acp.opencode' ? target : undefined;
-    await submitToSession(session.session_id, captureSubmission(session.session_id, content, grantId, imageGrantIds), modelId, expected);
+    const choice = target === 'personal.codex' && session.project_id === projectId && !serviceCatalog?.selected
+      ? reasoningChoice(modelId, session.session_id) : undefined;
+    const effort = choice?.value || choice?.inherit;
+    await submitToSession(session.session_id, captureSubmission(session.session_id, content, grantId, imageGrantIds), modelId, expected,
+      undefined, isReasoningEffort(effort) ? effort : undefined);
   }
   function validSubmissionText(text: string) {
     if (text.length <= 32_000 && new TextEncoder().encode(text).length <= 128 * 1024) return true;
@@ -1783,7 +1814,7 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
     return false;
   }
   async function submitToSession(sessionId: string, snapshot: ComposerSubmission, modelId?: string,
-    expectedProvider?: ManagedProvider, replaceRecovery?: string) {
+    expectedProvider?: ManagedProvider, replaceRecovery?: string, effort?: ReasoningEffort) {
     if (executorMutation.current === sessionId) return;
     const { text: content, files, skills, comments, pages, grantId, imageGrantIds } = snapshot;
     const hasImages = Boolean(imageGrantIds?.length);
@@ -1798,6 +1829,7 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
       operation: 'send', request_id: crypto.randomUUID(), session_id: sessionId, content,
       snapshot, consumedDraft: !replaceRecovery && (uiState.current?.drafts[sessionId] ?? '') === content,
       ...(modelId ? { model_id: modelId } : {}),
+      ...(effort ? { reasoning_effort: effort } : {}),
       ...(grantId || hasImages ? { had_attachments: true } : {}),
       ...(files?.length || skills?.length || comments.length || pages.length ? { had_references: true } : {}),
       ...(comments.length || pages.length ? { had_diff_comments: true } : {}),
@@ -1815,7 +1847,7 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
       if (sessionId === selectedId) latestMessages();
       if (grantId) setFileGrant(null);
       if (!accepted(await managedSessions.send(sessionId, submittedText, request.request_id, grantId, imageGrantIds, modelId,
-        files, skills, expectedProvider), request)) setSubmittedMessage(current => current?.request === request.request_id ? undefined : current);
+        files, skills, expectedProvider, effort), request)) setSubmittedMessage(current => current?.request === request.request_id ? undefined : current);
     } catch (reason) {
       const problem = managedError(reason);
       if (hasImages && /\bCODEX_IMAGE_(SELECTION_EXPIRED|INVALID|MESSAGE_TOO_LONG|DESKTOP_REQUIRED)\b/.test(problem.detail)) {
@@ -2585,10 +2617,16 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
     if (!workspace || !selected || !paths.some(item => conversationPathKey(item.path) === conversationPathKey(workspace))) {
       return '无法确认新对话的工作区。';
     }
-    const previous = uiState.current?.firstDrafts?.[conversationDraftKey(workspace, draftRequestFor(workspace))];
-    const draft = previous ? `${previous}\n\n${text}` : text;
+    const draftKey = conversationDraftKey(workspace);
+    if (busy) return '请等待当前会话操作结束。';
+    if (!flushDrafts()) return '暂时无法保存草稿，请检查本机存储后重试。';
+    // openDraft clears the incoming work-item request. Stage into its ordinary
+    // workspace draft, leaving the original work-item draft with its owner.
+    const previous = uiState.current.firstDrafts?.[draftKey] ?? '';
+    const draft = !previous ? text : previous === text || previous.endsWith(`\n\n${text}`) ? previous : `${previous}\n\n${text}`;
     if (draft.length > 32_000) return '合并后超过 32000 字，请缩短现有新对话草稿。';
-    saveFirstDraft(workspace, draft);
+    saveDraftText('firstDrafts', draftKey, draft);
+    if (!flushDrafts()) return '交接草稿未写入，请检查本机存储后重试。';
     setProvider(selected.runtime_provider);
     closeHandoff();
     openDraft();
@@ -3796,7 +3834,7 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
       && !uncheckedDelivery && !activeQuestion && !(pendingCreate && !selectedId) ? <WorkspaceFeedback issue={issue}
         onRetry={selectedId && !sidePane && issue.detail?.includes('_WORKSPACE_WRITE_BUSY') ? () => void locateWorkspaceWriter(selectedId) : undefined}
         retryLabel="查看占用" /> : null}
-    <div className="workspace-conversations-feedback" role="status">{busy && !['发送消息', '建立会话', '切换模型', '更新对话执行器'].includes(busy) ? <><BusyIndicator />{busy}…</> : stateWarning || noticeText || (!selectedId && provider === 'acp.opencode' ? opencodeSelectionIssue : '')}</div>
+    <div className="workspace-conversations-feedback" role="status">{busy && !['发送消息', '建立会话', '切换模型', '更新对话执行器'].includes(busy) ? <><BusyIndicator />{busy}…</> : stateWarning || (reasoning.error && '推理强度暂未保存到本机。') || noticeText || (!selectedId && provider === 'acp.opencode' ? opencodeSelectionIssue : '')}</div>
     {pendingCreate && !selected && pendingCreate.request_id !== transportRequest?.request_id ? <div className="workspace-conversations-pending">
       <span>{unresolvedCreate === pendingCreate.request_id ? '原会话可能已创建。结束等待后可以使用当前草稿新建会话。' : '新对话创建结果待核对，草稿可继续编辑。'}</span>
       <button className="btn" type="button" disabled={Boolean(busy)} onClick={() => void reconcilePending(pendingCreate)}>核对创建</button>
@@ -4263,6 +4301,8 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
                 instanceRevision={draftInstanceRevision} runtimeRevision={executorRevision}
                 selectedModelId={sessionModel(selected, composerProvider)}
                 onSelect={id => rememberSessionModel(selected.session_id, composerProvider, id)}
+                reasoning={composerProvider === 'personal.codex' && selected.project_id === projectId
+                  ? reasoningChoice(sessionModel(selected, composerProvider), selected.session_id) : undefined}
                 services={composerProvider === 'personal.codex' ? serviceCatalog : undefined}
                 onSelectService={chooseConversationService} onOpenServices={openServiceSettings}
                 executorChoices={!retired ? executorChoices : undefined} executorBusy={executorChoosing}
@@ -4365,6 +4405,7 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
                   runtimeInstanceId={provider === 'acp.opencode' ? opencodeInstance : undefined}
                   instanceRevision={provider === 'acp.opencode' ? draftInstanceRevision : undefined}
                   selectedModelId={modelSelections[draftModelKey]} onSelect={id => rememberModel(draftModelKey, id)}
+                  reasoning={provider === 'personal.codex' && ownsCurrentPath ? reasoningChoice(modelSelections[draftModelKey]) : undefined}
                   disabled={!canCreate} />
                 : null}
               <ConversationToolbarMenu label="对话执行器" value={providerName(provider)} icon={<ExecutorLogo provider={provider} />}

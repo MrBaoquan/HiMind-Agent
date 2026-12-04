@@ -1,5 +1,6 @@
 //! Shared history and managed-session service for desktop commands and the capability gateway.
 
+use crate::store::local_runs::managed_session_inbox::QUEUED_EXECUTION;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::path::Path;
@@ -99,6 +100,7 @@ struct ManagedSendRequest {
     #[serde(default)]
     skill_references: Vec<runtime::codex_skills::SkillReference>,
     model_id: Option<String>,
+    reasoning_effort: Option<String>,
     context: Option<Value>,
 }
 
@@ -150,7 +152,6 @@ fn managed_ledger() -> Result<crate::store::local_runs::LocalRunLedger, String> 
 pub(crate) fn inbox_item_view(
     item: &crate::store::local_runs::managed_session_inbox::ManagedSessionInboxItem,
 ) -> Value {
-    use crate::store::local_runs::managed_session_inbox::QUEUED_EXECUTION;
     let is_plugin = item.context["plugin_id"].is_string();
     let content = if is_plugin {
         item.context["user_message"]
@@ -925,7 +926,7 @@ fn invoke_managed(operation: &str, input: &Value) -> Result<Value, Box<dyn std::
                 "image_grant_ids",
                 "file_grant_id",
                 "service_route",
-                crate::store::local_runs::managed_session_inbox::QUEUED_EXECUTION,
+                QUEUED_EXECUTION,
             ]
             .iter()
             .any(|key| context.get(*key).is_some())
@@ -995,6 +996,17 @@ fn invoke_managed(operation: &str, input: &Value) -> Result<Value, Box<dyn std::
                 if let Some(route) = ledger.session_service_selection(&root)? {
                     context["service_route"] = serde_json::to_value(route)?;
                 }
+            }
+            if let Some(effort) = request.reasoning_effort.as_deref() {
+                let model = request.model_id.as_deref().ok_or("CODEX_MODEL_INVALID")?;
+                if plugin_proposal
+                    || reference.runtime_provider != crate::runtime::PROVIDER_CODEX
+                    || !runtime::codex_models::valid_reasoning_effort(effort)
+                {
+                    return Err("CODEX_MODEL_INVALID".into());
+                }
+                context[QUEUED_EXECUTION] =
+                    json!({"native_model":{"model":model,"reasoning_effort":effort}});
             }
             requests::enqueue(
                 &ledger,

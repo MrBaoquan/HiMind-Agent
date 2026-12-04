@@ -204,7 +204,7 @@ export type ManagedArtifactPreview = { kind: 'text' | 'markdown'; text: string }
 export type WorkspaceTerminalPage = { cursor: number; reset: boolean; data: string; exit_code: number | null };
 export type ManagedSkillReference = { id: string; name: string; revision: string };
 export type ManagedModel = { model: string; provider?: string | null; reasoning_effort?: string | null };
-export type ManagedModelOption = { id: string; label: string; provider?: string; model?: string };
+export type ManagedModelOption = { id: string; label: string; provider?: string; model?: string; reasoning_efforts?: string[] };
 export type ManagedSettings = {
   session_id: string;
   runtime_provider: ManagedProvider;
@@ -412,11 +412,12 @@ export const managedSessions = {
     call<ManagedImageGrant | { images: ManagedImageGrant[] }>('restore_image', { session_id, item_id, revision })
       .then(result => 'images' in result ? result.images : [result]),
   releaseImage: (session_id: string, image_grant_id: string) => call<{ released: boolean }>('release_image', { session_id, image_grant_id }),
-  send: (session_id: string, content: string, request_id: string, file_grant_id?: string, imageGrantIds?: readonly string[], model_id?: string, fileReferences?: ManagedFileReference[], skillReferences?: ManagedSkillReference[], expectedProvider?: ManagedProvider) => call<ManagedReceipt>('send', {
+  send: (session_id: string, content: string, request_id: string, file_grant_id?: string, imageGrantIds?: readonly string[], model_id?: string, fileReferences?: ManagedFileReference[], skillReferences?: ManagedSkillReference[], expectedProvider?: ManagedProvider, reasoningEffort?: string) => call<ManagedReceipt>('send', {
     session_id, content, request_id, ...(file_grant_id ? { file_grant_id } : {}),
     ...(imageGrantIds?.length === 1 ? { image_grant_id: imageGrantIds[0] }
       : imageGrantIds?.length ? { image_grant_ids: imageGrantIds } : {}),
     ...(model_id ? { model_id } : {}), ...(expectedProvider ? { expected_provider: expectedProvider } : {}), ...(fileReferences?.length ? { file_references: fileReferences } : {}),
+    ...(reasoningEffort ? { reasoning_effort: reasoningEffort } : {}),
     ...(skillReferences?.length ? { skill_references: skillReferences } : {}),
   }),
   updateInbox: (session_id: string, item_id: string, revision: number, content: string, model_id?: string) => call<{ items: ManagedInboxItem[] }>('inbox.update', { session_id, item_id, revision, content, ...(model_id ? { model_id } : {}) }),

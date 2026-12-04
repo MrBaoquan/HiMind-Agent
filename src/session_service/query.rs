@@ -138,6 +138,7 @@ pub(crate) fn capability_schema(operation: &str) -> Value {
                     "required":["path","identity"],"additionalProperties":false
                 }}
                 ,"model_id":{"type":"string","minLength":1,"maxLength":2048,"description":"Optional native model ID selected for this turn."}
+                ,"reasoning_effort":{"type":"string","enum":["none","minimal","low","medium","high","xhigh","max","ultra"],"description":"Optional Codex reasoning effort for an explicit native model in the desktop conversation."}
                 ,"expected_provider":{"type":"string","enum":["personal.codex","acp.opencode"],"description":"Expected composer provider for a new send. Existing request replay takes precedence."}
                 ,"skill_references":{"type":"array","minItems":1,"maxItems":8,"items":{
                     "type":"object","properties":{"name":{"type":"string","minLength":1,"maxLength":160},"id":{"type":"string","pattern":"^[a-f0-9]{64}$"},"revision":{"type":"string","pattern":"^[a-f0-9]{64}$"}},
