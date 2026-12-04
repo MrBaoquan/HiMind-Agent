@@ -99,7 +99,7 @@ export function managedError(reason: unknown): { message: string; detail: string
     ['SESSION_AI_SERVICE_BINDING_CHANGED', '执行器服务绑定核对失败。请重新选用服务。'],
     ['CODEX_CREATE_PREFLIGHT_FAILED', 'Codex 连接准备失败，会话尚未提交。草稿已保留，可以重试。'],
     ['SESSION_SWITCH_DRAIN_QUEUE', '请先处理当前轮次、待发和待核对消息，再切换执行器。'],
-    ['SESSION_QUEUED_EXECUTION_CHANGED', '执行器或访问权限已变化。消息未发送，可以带回草稿核对后再提交。'],
+    ['SESSION_QUEUED_EXECUTION_CHANGED', '执行器或权限已变化，消息未发送。'],
     ['SESSION_SWITCH_DELIVERY_PENDING', '交接或首条消息待核对。请先核对原请求。'],
     ['SESSION_SWITCH_SELECTION_CHANGED', '执行器选择已更新，请确认后再发送。'],
     ['SESSION_SWITCH_PREVIEW_EXPIRED', '切换预览已失效，请重新选择执行器。'],
