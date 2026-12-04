@@ -805,6 +805,19 @@ if (nativeForkPreview) {
     return receipt;
   };
 }
+let managedBackgroundIds = ['12345'];
+managedSessions.backgroundActivity = async id => ({
+  owner: 'fixture-owner', segment: id,
+  process_ids: new URLSearchParams(location.search).has('background-activity') ? managedBackgroundIds : [],
+});
+managedSessions.stopBackgroundActivity = async (id, processId, snapshot) => {
+  if (snapshot.segment !== id || snapshot.owner !== 'fixture-owner' || !managedBackgroundIds.includes(processId)) {
+    throw new Error('SESSION_BACKGROUND_OWNER_CHANGED');
+  }
+  sessionStorage.setItem('fixture-background-stop', JSON.stringify({ id, processId }));
+  managedBackgroundIds = managedBackgroundIds.filter(value => value !== processId);
+  return { active: false };
+};
 managedSessions.get = async id => ({
   session: backend.sessions.find(session => session.session_id === id)!,
   executor: fixtureExecutor(id),

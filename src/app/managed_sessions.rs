@@ -101,6 +101,8 @@ pub(crate) async fn invoke_managed_session(
             | "organize.archive-candidates"
             | "organize.archive-batch"
             | "preview.live"
+            | "background.list"
+            | "background.stop"
             | "reconcile"
             | "request.get"
             | "request.reconcile"
@@ -217,6 +219,12 @@ pub(crate) async fn invoke_managed_session(
                 return Err("SESSION_OPERATION_UNSUPPORTED".into());
             }
             return super::git_workspaces::integration::invoke(&operation, input);
+        }
+        if matches!(operation.as_str(), "background.list" | "background.stop") {
+            if !main_window {
+                return Err("SESSION_OPERATION_UNSUPPORTED".into());
+            }
+            return crate::session_service::desktop_background_activity(input, operation == "background.stop");
         }
         if operation == "preview.live" {
             if !main_window {

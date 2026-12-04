@@ -155,15 +155,25 @@ pub(super) struct SubmittedCall<'a> {
 
 impl SubmittedCall<'_> {
     pub(super) fn wait(self, timeout: Duration) -> Result<Value, String> {
+        self.wait_inner(timeout, true)
+    }
+
+    pub(super) fn wait_preserving_connection(self, timeout: Duration) -> Result<Value, String> {
+        self.wait_inner(timeout, false)
+    }
+
+    fn wait_inner(self, timeout: Duration, disconnect: bool) -> Result<Value, String> {
         match self.receiver.recv_timeout(timeout) {
             Ok(response) => response,
             Err(_) => {
                 if let Ok(mut pending) = self.rpc.pending.lock() {
                     pending.remove(&self.id);
                 }
-                // Do not retry an uncertain submission. The owner reconciles it.
-                self.rpc.shutdown.store(true, Ordering::Release);
-                fail_pending(&self.rpc.pending);
+                if disconnect {
+                    // Do not retry an uncertain submission. The owner reconciles it.
+                    self.rpc.shutdown.store(true, Ordering::Release);
+                    fail_pending(&self.rpc.pending);
+                }
                 Err("CODEX_RPC_OUTCOME_UNCERTAIN".into())
             }
         }
@@ -667,6 +677,24 @@ process.stdout.write(JSON.stringify({id:m.id,result:{experimental}})+'\n');});
         assert_eq!(
             process.rpc.call("reject", json!({})).unwrap_err(),
             "CODEX_RPC_REJECTED"
+        );
+    }
+
+    #[test]
+    fn background_query_timeout_preserves_other_native_requests() {
+        let mut process = CodexProcess::start(&mut command(), Arc::new(|_| Ok(()))).unwrap();
+        let rpc = process.rpc.clone();
+        assert_eq!(
+            rpc.submit_guarded("hang", json!({}), || Ok(()))
+                .unwrap()
+                .wait_preserving_connection(Duration::from_millis(50))
+                .unwrap_err(),
+            "CODEX_RPC_OUTCOME_UNCERTAIN"
+        );
+        assert!(process.is_alive());
+        assert_eq!(
+            rpc.call("echo", json!({"value":1})).unwrap()["echo"]["value"],
+            1
         );
     }
 

@@ -581,6 +581,99 @@ pub(crate) fn read_settings(workspace: &str, session_id: &str) -> Result<Value, 
         .call(json!({"operation":"settings","session_id":session_id}))
 }
 
+pub(crate) fn background_terminals(
+    workspace: &str,
+    session_id: &str,
+    stop: Option<(&str, &str)>,
+) -> Result<Value, String> {
+    let owner =
+        controller::existing(PROVIDER, workspace).ok_or("SESSION_BACKGROUND_UNAVAILABLE")?;
+    let input = match stop {
+        Some((id, owner)) => {
+            json!({"operation":"background.stop","session_id":session_id,"content":id,"request_id":owner})
+        }
+        None => json!({"operation":"background.list","session_id":session_id}),
+    };
+    owner.call_with_timeout(input, Duration::from_secs(6))
+}
+
+fn native_background_terminals(rpc: &Rpc, native: &str) -> Result<Vec<String>, String> {
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let mut ids = Vec::new();
+    let mut cursors = HashSet::new();
+    let mut cursor: Option<String> = None;
+    for _ in 0..8 {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        let mut params = json!({"threadId":native});
+        if let Some(cursor) = cursor.take() {
+            params["cursor"] = json!(cursor);
+        }
+        let value = rpc
+            .submit_guarded("thread/backgroundTerminals/list", params, || Ok(()))?
+            .wait_preserving_connection(remaining)?;
+        let data = value["data"]
+            .as_array()
+            .ok_or("SESSION_BACKGROUND_UNCONFIRMED")?;
+        for item in data {
+            let id = item["processId"]
+                .as_str()
+                .filter(|id| valid_background_process_id(id))
+                .ok_or("SESSION_BACKGROUND_UNCONFIRMED")?;
+            if !ids.iter().any(|known| known == id) {
+                if ids.len() == 128 {
+                    return Err("SESSION_BACKGROUND_UNCONFIRMED".into());
+                }
+                ids.push(id.to_owned());
+            }
+        }
+        match value.get("nextCursor") {
+            Some(Value::Null) => return Ok(ids),
+            Some(Value::String(next))
+                if !next.is_empty() && next.len() <= 512 && cursors.insert(next.clone()) =>
+            {
+                cursor = Some(next.clone())
+            }
+            _ => break,
+        }
+    }
+    Err("SESSION_BACKGROUND_UNCONFIRMED".into())
+}
+
+fn valid_background_process_id(id: &str) -> bool {
+    id.len() <= 32 && !id.is_empty() && id.bytes().all(|byte| byte.is_ascii_digit())
+}
+
+fn stop_background_terminal(rpc: &Rpc, native: &str, id: &str) -> Result<Value, String> {
+    if !valid_background_process_id(id) {
+        return Err("SESSION_BACKGROUND_ID_INVALID".into());
+    }
+    if !native_background_terminals(rpc, native)?
+        .iter()
+        .any(|known| known == id)
+    {
+        return Ok(json!({"active":false}));
+    }
+    // Submit once. A missing response can only be resolved by observing the
+    // native list again, without disconnecting the process that owns the jobs.
+    let result = rpc
+        .submit_guarded(
+            "thread/backgroundTerminals/terminate",
+            json!({"threadId":native,"processId":id}),
+            || Ok(()),
+        )?
+        .wait_preserving_connection(Duration::from_secs(1));
+    if result.is_ok_and(|value| value["terminated"] == true) {
+        return Ok(json!({"active":false}));
+    }
+    let active = native_background_terminals(rpc, native)?
+        .iter()
+        .any(|known| known == id);
+    Ok(json!({"active":active}))
+}
+
 pub(crate) fn observed_queue_model(workspace: &str, session_id: &str) -> Option<QueueModel> {
     let owner = controller::existing(PROVIDER, workspace)?;
     let value = owner
@@ -1091,6 +1184,7 @@ fn handler_with_runtime(
     let locks: Arc<Mutex<HashMap<String, Arc<Mutex<()>>>>> = Arc::new(Mutex::new(HashMap::new()));
     let unstarted: Arc<Mutex<HashSet<String>>> = Arc::new(Mutex::new(HashSet::new()));
     let observed_models = Mutex::new(VecDeque::<(String, QueueModel)>::new());
+    let background_owner = format!("{:032x}", rand::random::<u128>());
     let stopping = Mutex::new(HashMap::<String, String>::new());
     let legacy_settings = Mutex::new(if personal.is_some() {
         Some((config, plugins))
@@ -1413,6 +1507,35 @@ fn handler_with_runtime(
                 .iter()
                 .find(|(id, _)| id == &reference.provider_session_id)
                 .map(|(_, model)| model)));
+        }
+        if matches!(
+            request.operation.as_str(),
+            "background.list" | "background.stop"
+        ) {
+            if ledger
+                .is_plugin_proposal_session(session_id)
+                .map_err(|e| e.to_string())?
+                || ledger
+                    .session_is_deleted(session_id)
+                    .map_err(|e| e.to_string())?
+            {
+                return Err("SESSION_BACKGROUND_UNAVAILABLE".into());
+            }
+            let native = &reference.provider_session_id;
+            return if request.operation == "background.stop" {
+                if request.request_id.as_deref() != Some(background_owner.as_str()) {
+                    return Err("SESSION_BACKGROUND_OWNER_CHANGED".into());
+                }
+                let id = request
+                    .content
+                    .as_deref()
+                    .ok_or("SESSION_BACKGROUND_ID_INVALID")?;
+                stop_background_terminal(&rpc, native, id)
+            } else {
+                Ok(
+                    json!({"process_ids":native_background_terminals(&rpc, native)?,"owner":background_owner}),
+                )
+            };
         }
         // File replacement must not prevent stopping the original live owner.
         if request.operation != "interrupt" {
@@ -2657,6 +2780,53 @@ mod tests {
     const PERSONAL_SESSION: &str = "managed:20000000-0000-4000-8000-000000000009";
     const PERSONAL_INSTALLATION: &str = "fixture-installation";
     const PERSONAL_PRINCIPAL: &str = "fixture-principal";
+
+    #[test]
+    fn background_terminal_stop_checks_membership_and_reconciles_unconfirmed_reply() {
+        let mut command =
+            Command::new(crate::runtime::process::resolve_executable("node").unwrap());
+        command.args([
+            "-e",
+            r#"
+const input = require('readline').createInterface({input: process.stdin});
+let active = true;
+input.on('line', line => {
+  const {id, method, params} = JSON.parse(line);
+  const reply = result => console.log(JSON.stringify({id, result}));
+  if (method === 'initialize') return reply({userAgent: 'fixture'});
+  if (method === 'initialized') return;
+  if (params.threadId !== 'owned-thread') process.exit(3);
+  if (method === 'thread/backgroundTerminals/list') {
+    if (!params.cursor) return reply({data: [], nextCursor: 'second'});
+    if (params.cursor !== 'second') process.exit(4);
+    return reply({data: active ? [{processId: '123'}] : [], nextCursor: null});
+  }
+  if (method === 'thread/backgroundTerminals/terminate') {
+    if (params.processId !== '123' || !active) process.exit(5);
+    active = false;
+  }
+});
+"#,
+        ]);
+        let process = CodexProcess::start(&mut command, Arc::new(|_| Ok(()))).unwrap();
+        let rpc = &process.rpc;
+        assert_eq!(
+            native_background_terminals(rpc, "owned-thread").unwrap(),
+            ["123"]
+        );
+        assert_eq!(
+            stop_background_terminal(rpc, "owned-thread", "987").unwrap(),
+            json!({"active":false})
+        );
+        assert!(stop_background_terminal(rpc, "owned-thread", "../123").is_err());
+        assert_eq!(
+            stop_background_terminal(rpc, "owned-thread", "123").unwrap(),
+            json!({"active":false})
+        );
+        assert!(native_background_terminals(rpc, "owned-thread")
+            .unwrap()
+            .is_empty());
+    }
 
     fn matching_personal_pin(
         pin: Option<&PersonalChatExecutionProviderPin>,

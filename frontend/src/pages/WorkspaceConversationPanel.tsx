@@ -24,6 +24,7 @@ import { ConversationPromptSnippets } from './ConversationPromptSnippets';
 import { ConversationDelivery } from './ConversationDelivery';
 import { isConversationDocument, readConversationDocument } from './conversationDocumentImport';
 import { ConversationQuestions } from './ConversationQuestions';
+import { ConversationActivity } from './ConversationActivity';
 import { ConversationFind } from './ConversationFind';
 import { ConversationTurnNavigator } from './ConversationTurnNavigator';
 import { ConversationHistoryDirectory } from './ConversationHistoryDirectory';
@@ -4092,19 +4093,10 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
             <button type="button" className="btn btn-icon" title="关闭上下文用量" aria-label="关闭上下文用量"
               onClick={() => { ++contextReadSequence.current; setContextReadback(null); }}><X size={14} aria-hidden="true" /></button>
           </div> : null}
-          {activity.length ? <details className="conversation-composer-activity">
-            <summary>
-              <Clock size={13} aria-hidden="true" />
-              <span>{activity[activity.length - 1].event.payload.label || '工具活动'}</span>
-              <small>{activity[activity.length - 1].event.turn_id === view.activeTurn ? '进行中' : '结果待核对'}</small>
-            </summary>
-            <ul>{activity.slice(-6).map(row => <li key={row.sequence}>
-              <button type="button" className="btn btn-quiet" onClick={() => void locateMessage(row.sequence, 'tool.started')}>
-                {row.event.payload.label || '工具活动'}
-              </button>
-              <small>{row.event.turn_id === view.activeTurn ? '进行中' : '结果待核对'}</small>
-            </li>)}</ul>
-          </details> : null}
+          {selectedId ? <ConversationActivity key={selectedId + ':' + (selected?.provider_session_id ?? '')}
+            sessionId={selectedId} observeBackground={active && historyReady && !historyView && !sidePane && !selectedDeleted
+              && selected?.runtime_provider === 'personal.codex' && Boolean(control?.turn_id)}
+            activeTurn={view.activeTurn} pendingTools={activity} locate={sequence => void locateMessage(sequence, 'tool.started')} /> : null}
           {activeQuestion && selectedId ? <ConversationQuestions key={activeQuestion.id} sessionId={selectedId}
             provider={providerName(selected.runtime_provider)} request={activeQuestion} disabled={Boolean(busy) || stoppingCodexTurn}
             onSettled={() => conversationWake.current?.()} /> : null}

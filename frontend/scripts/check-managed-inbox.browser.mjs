@@ -306,6 +306,18 @@ try {
   await instructionsPage.getByLabel('文件内容', {exact:true}).getByText('保留工作区验收记录。', {exact:true}).waitFor();
   await instructionsPage.close();
   cases.push('context shows instruction files in the bound workspace root and opens the scoped file preview');
+  const backgroundPage = await browser.newPage({ viewport: { width: 420, height: 840 } });
+  await backgroundPage.goto(origin + '/__inbox?workspace-preview=1&background-activity=1');
+  const activity = backgroundPage.locator('.conversation-composer-activity');
+  await activity.getByText('后台终端 · 1', {exact: true}).click();
+  await activity.getByRole('button', {name: '停止后台终端 12345', exact: true}).waitFor();
+  await snapshot(backgroundPage, 'desktop-background-terminal');
+  await activity.getByRole('button', {name: '停止后台终端 12345', exact: true}).click();
+  await activity.waitFor({state: 'hidden'});
+  assert.deepEqual(await backgroundPage.evaluate(() => JSON.parse(sessionStorage.getItem('fixture-background-stop'))),
+    {id: 'managed:workspace-preview', processId: '12345'});
+  await backgroundPage.close();
+  cases.push('a confirmed Codex terminal stays visible after turn completion and stops on its own scoped action');
 
   const effortPage = await browser.newPage({viewport:{width:1280,height:820}});
   effortPage.on('pageerror', error => pageErrors.push(error.message));
