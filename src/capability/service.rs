@@ -2333,7 +2333,7 @@ impl CapabilityGateway {
             registration(
                 "extension.environment.status",
                 "插件运行环境状态",
-                "只读盘点插件依赖的外部工具（ffmpeg、node、yt-dlp 等）：环境根位置、已解析到的路径与版本、来源（托管或系统安装）、被哪些插件声明。不安装、不修改 PATH。",
+                "只读盘点插件声明的外部工具：环境根位置、已解析到的路径与版本、来源（托管或系统安装）、被哪些插件声明。盘点范围来自已装插件的声明与托管 store，Agent 不内置工具清单；不安装、不修改 PATH。",
                 "read_only",
                 json!({
                     "type": "object",

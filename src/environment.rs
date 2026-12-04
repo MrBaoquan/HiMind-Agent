@@ -31,74 +31,101 @@ pub(crate) const SCHEMA_VERSION: u32 = 1;
 /// 探测超时。工具挂了不能把一次能力调用拖住。
 const PROBE_TIMEOUT: Duration = Duration::from_secs(3);
 
-const DEFAULT_TOOL_IDS: [&str; 7] = [
+/// 内置种子工具的 id。只为兼容「历史插件已声明、但没写 probe」这一种情况存在，
+/// 不是允许清单，也不再参与盘点；新工具一律由插件声明探活方式。
+#[cfg(test)]
+const SEED_TOOL_IDS: [&str; 7] = [
     "ffmpeg", "ffprobe", "node", "npm", "python", "yt-dlp", "chrome",
 ];
 
-struct ToolSpec {
-    id: &'static str,
+/// 一个工具的探活规格。
+///
+/// 来源有两处：插件清单里声明的 `probe`（首选），或内置种子（仅历史兼容）。
+/// 底座不再持有环境清单，只按这份规格去解析、注入。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ToolSpec {
+    pub id: String,
     /// 按顺序尝试的命令名。
-    binaries: &'static [&'static str],
+    pub binaries: Vec<String>,
     /// 取版本的参数。
-    version_args: &'static [&'static str],
-    /// 是否可能由托管 store 提供。外部 GUI 软件只能探测。
-    managed: bool,
+    pub version_args: Vec<String>,
+    /// 是否可能由托管 store 提供。外部已装的软件只能探测。
+    pub managed: bool,
 }
 
-const TOOLS: &[ToolSpec] = &[
-    ToolSpec {
-        id: "ffmpeg",
-        binaries: &["ffmpeg.exe", "ffmpeg"],
-        version_args: &["-version"],
-        managed: true,
-    },
-    ToolSpec {
-        id: "ffprobe",
-        binaries: &["ffprobe.exe", "ffprobe"],
-        version_args: &["-version"],
-        managed: true,
-    },
-    ToolSpec {
-        id: "node",
-        binaries: &["node.exe", "node"],
-        version_args: &["--version"],
-        managed: true,
-    },
-    ToolSpec {
-        id: "npm",
-        binaries: &["npm.cmd", "npm"],
-        version_args: &["--version"],
-        managed: true,
-    },
-    ToolSpec {
-        id: "python",
-        binaries: &[
-            "python.exe",
-            "python",
-            "python3.exe",
-            "python3",
-            "py.exe",
-            "py",
-        ],
-        version_args: &["--version"],
-        managed: true,
-    },
-    ToolSpec {
-        id: "yt-dlp",
-        binaries: &["yt-dlp.exe", "yt-dlp"],
-        version_args: &["--version"],
-        managed: true,
-    },
-    ToolSpec {
-        id: "chrome",
-        binaries: &["chrome.exe", "msedge.exe"],
-        version_args: &[],
-        managed: false,
-    },
-];
+fn seed_spec(id: &str) -> Option<ToolSpec> {
+    let (binaries, version_args, managed): (&[&str], &[&str], bool) = match id {
+        "ffmpeg" => (&["ffmpeg.exe", "ffmpeg"], &["-version"], true),
+        "ffprobe" => (&["ffprobe.exe", "ffprobe"], &["-version"], true),
+        "node" => (&["node.exe", "node"], &["--version"], true),
+        "npm" => (&["npm.cmd", "npm"], &["--version"], true),
+        "python" => (
+            &[
+                "python.exe",
+                "python",
+                "python3.exe",
+                "python3",
+                "py.exe",
+                "py",
+            ],
+            &["--version"],
+            true,
+        ),
+        "yt-dlp" => (&["yt-dlp.exe", "yt-dlp"], &["--version"], true),
+        "chrome" => (&["chrome.exe", "msedge.exe"], &[], false),
+        _ => return None,
+    };
+    Some(ToolSpec {
+        id: id.to_string(),
+        binaries: binaries.iter().map(|value| (*value).to_string()).collect(),
+        version_args: version_args
+            .iter()
+            .map(|value| (*value).to_string())
+            .collect(),
+        managed,
+    })
+}
 
-fn tool_spec(id: &str) -> Option<&'static ToolSpec> {
-    TOOLS.iter().find(|spec| spec.id == id)
+/// 兼容入口：只按内置种子解析。既有调用方（媒体、下载等）继续用它。
+fn tool_spec(id: &str) -> Option<ToolSpec> {
+    seed_spec(id)
+}
+
+/// 解析一条环境需求对应的探活规格：声明优先，内置种子兜底。
+///
+/// - 只声明 `probe`：表示「本机已装、只探测」，与历史 chrome 同类，Agent 不代装。
+/// - 同时声明 `source`：表示「可托管安装」，安装后由 store 提供。
+fn spec_for(requirement: &EnvironmentRequirement) -> Option<ToolSpec> {
+    if !safe_segment(&requirement.id) || !requirement.id.as_bytes()[0].is_ascii_alphanumeric() {
+        return None;
+    }
+    let mut spec = seed_spec(&requirement.id);
+    if let Some(probe) = requirement.probe.as_ref() {
+        let binaries = probe.declared_binaries();
+        let version_args = &probe.version_args;
+        if binaries.is_empty()
+            || !(version_args.is_empty()
+                || (version_args.len() == 1
+                    && matches!(
+                        version_args[0].as_str(),
+                        "--version" | "-version" | "version" | "-v" | "-V"
+                    )))
+        {
+            return None;
+        }
+        spec = Some(ToolSpec {
+            id: requirement.id.clone(),
+            binaries,
+            version_args: version_args.clone(),
+            managed: requirement.source.is_some(),
+        });
+    }
+    if let Some(found) = spec.as_mut() {
+        if requirement.source.is_some() {
+            found.managed = true;
+        }
+    }
+    spec
 }
 
 fn default_true() -> bool {
@@ -134,9 +161,39 @@ pub(crate) struct EnvironmentRequirement {
     /// `degrade` 表示缺失时按插件自己的降级策略处理；默认阻断。
     #[serde(default)]
     pub fallback: String,
+    /// 探活方式：按顺序尝试的命令名与取版本参数。
+    ///
+    /// 声明后底座不再依赖内置知识；不声明时回落到内置种子（仅历史兼容）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub probe: Option<EnvironmentProbe>,
     /// 插件携带的来源身份。没有来源时只能命中已装 store / PATH / 官方目录。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source: Option<EnvironmentSource>,
+}
+
+/// 插件自己声明的探活方式：底座照此解析，不再替插件维护工具清单。
+#[derive(Debug, Clone, Default, Deserialize, Serialize, PartialEq, Eq)]
+pub(crate) struct EnvironmentProbe {
+    /// 按顺序尝试的可执行文件名（Windows 可写 `.exe` / `.cmd`）。
+    #[serde(default)]
+    pub binaries: Vec<String>,
+    /// 取版本的参数，例如 `--version`；留空表示不探测版本。
+    #[serde(default)]
+    pub version_args: Vec<String>,
+}
+
+impl EnvironmentProbe {
+    fn declared_binaries(&self) -> Vec<String> {
+        let mut binaries = Vec::new();
+        for name in &self.binaries {
+            let trimmed = name.trim();
+            if !safe_segment(trimmed) || !trimmed.as_bytes()[0].is_ascii_alphanumeric() {
+                return Vec::new();
+            }
+            binaries.push(trimmed.to_string());
+        }
+        binaries
+    }
 }
 
 impl Default for EnvironmentRequirement {
@@ -147,6 +204,7 @@ impl Default for EnvironmentRequirement {
             features: Vec::new(),
             required: true,
             fallback: String::new(),
+            probe: None,
             source: None,
         }
     }
@@ -739,7 +797,7 @@ fn probe_cache() -> &'static Mutex<HashMap<String, Option<String>>> {
     CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-/// 读工具版本。同一进程内按「路径 + 大小 + 修改时间」缓存，避免每次能力调用都拉进程。
+/// 读工具版本。缓存键包含文件身份与探活参数。
 fn probe_version(spec: &ToolSpec, path: &Path) -> Option<String> {
     if spec.version_args.is_empty() {
         return None;
@@ -760,6 +818,7 @@ fn probe_version(spec: &ToolSpec, path: &Path) -> Option<String> {
             ))
         })
         .unwrap_or_else(|| path.display().to_string());
+    let stamp = format!("{stamp}|{:?}", spec.version_args);
     if let Ok(cache) = probe_cache().lock() {
         if let Some(hit) = cache.get(&stamp) {
             return hit.clone();
@@ -778,7 +837,7 @@ fn probe_version(spec: &ToolSpec, path: &Path) -> Option<String> {
 fn run_probe(spec: &ToolSpec, path: &Path) -> Option<String> {
     let mut command = crate::runtime::process::hidden_command(path);
     command
-        .args(spec.version_args)
+        .args(&spec.version_args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -862,7 +921,7 @@ fn scan_store(root: &Path, spec: &ToolSpec) -> Vec<ResolvedTool> {
     if !spec.managed {
         return Vec::new();
     }
-    let base = root.join(spec.id);
+    let base = root.join(&spec.id);
     let Ok(versions) = std::fs::read_dir(&base) else {
         return Vec::new();
     };
@@ -1024,6 +1083,19 @@ pub(crate) fn resolve_with(
     expected_sha256: Option<&str>,
 ) -> Option<ResolvedTool> {
     let spec = tool_spec(id)?;
+    resolve_spec(&spec, constraint, features, expected_sha256)
+}
+
+/// 按给定规格解析：托管 store → 外部已装位置 → 系统 PATH/已知目录。
+///
+/// 规格来自插件声明或内置种子，因此这条路径不依赖任何全局工具清单。
+fn resolve_spec(
+    spec: &ToolSpec,
+    constraint: &str,
+    features: &[String],
+    expected_sha256: Option<&str>,
+) -> Option<ResolvedTool> {
+    let id = spec.id.as_str();
     let root = PathBuf::from(root().path);
     if let Some(tool) = pick_store(
         scan_store(&root, spec),
@@ -1056,7 +1128,7 @@ pub(crate) fn resolve_with(
             warnings: vec!["外部安装的软件，版本未探测".to_string()],
         });
     }
-    for name in spec.binaries {
+    for name in &spec.binaries {
         let Some(path) = crate::runtime::process::resolve_executable(name) else {
             continue;
         };
@@ -1100,16 +1172,19 @@ pub(crate) fn resolve_with(
 pub(crate) fn requirement_state(
     requirement: &EnvironmentRequirement,
 ) -> Result<ResolvedTool, String> {
-    if tool_spec(&requirement.id).is_none() {
-        return Err(format!("未知环境 id: {}", requirement.id));
-    }
+    let Some(spec) = spec_for(requirement) else {
+        return Err(format!(
+            "未知环境 id: {}：插件没有声明 probe，底座也不再内置这个工具",
+            requirement.id
+        ));
+    };
     let expected_sha256 = requirement
         .source
         .as_ref()
         .map(|source| source.sha256.as_str())
         .filter(|value| !value.trim().is_empty());
-    let Some(tool) = resolve_with(
-        &requirement.id,
+    let Some(tool) = resolve_spec(
+        &spec,
         &requirement.constraint,
         &requirement.features,
         expected_sha256,
@@ -1287,7 +1362,7 @@ pub(crate) fn status(input: &Value) -> Result<Value, Box<dyn Error>> {
         .filter(|plugin| plugin.enabled && !plugin.environment.is_empty())
         .map(|plugin| (plugin.id, plugin.name, plugin.environment))
         .collect::<Vec<_>>();
-    let probe = |id: &str, constraint: &str, features: &[String]| resolve(id, constraint, features);
+    let probe = |spec: &ToolSpec| resolve_spec(spec, "", &[], None);
     let mut output = status_from(&declarations, only_plugin, &root(), &probe);
     // 迁移后的旧根只读展示：让用户知道「还有一份旧的」而不是凭空多出空间。
     if let Some(previous) = read_pointer_entry(&crate::store::paths::shared_agent_root())
@@ -1302,7 +1377,7 @@ fn status_from(
     plugins: &[PluginDeclaration],
     only_plugin: Option<&str>,
     root: &EnvironmentRoot,
-    resolve: &dyn Fn(&str, &str, &[String]) -> Option<ResolvedTool>,
+    resolve: &dyn Fn(&ToolSpec) -> Option<ResolvedTool>,
 ) -> Value {
     let plugins = plugins
         .iter()
@@ -1311,42 +1386,58 @@ fn status_from(
         })
         .collect::<Vec<_>>();
 
-    let mut declared: BTreeMap<String, Vec<(String, bool, String)>> = BTreeMap::new();
+    // 一条声明：(constraint, required, plugin_id, 由该声明推导出的探活规格)
+    let mut declared: BTreeMap<String, Vec<(String, bool, String, Option<ToolSpec>)>> =
+        BTreeMap::new();
     for (id, _, environment) in &plugins {
         for requirement in environment {
             declared.entry(requirement.id.clone()).or_default().push((
                 requirement.constraint.clone(),
                 requirement.required,
                 (*id).clone(),
+                spec_for(requirement),
             ));
         }
     }
+    // 盘点范围 = 插件声明 ∪ 托管 store 里实际存在的目录；底座不再内置工具清单。
     let mut ids = BTreeSet::new();
-    ids.extend(DEFAULT_TOOL_IDS.iter().map(|id| id.to_string()));
     ids.extend(declared.keys().cloned());
+    if let Ok(entries) = fs::read_dir(&root.path) {
+        for entry in entries.flatten() {
+            let is_dir = entry.file_type().map(|kind| kind.is_dir()).unwrap_or(false);
+            let name = entry.file_name().to_string_lossy().to_string();
+            if is_dir && !name.starts_with('.') {
+                ids.insert(name);
+            }
+        }
+    }
 
     let mut tools = Vec::new();
     let mut missing = Vec::new();
     for id in ids {
-        if tool_spec(&id).is_none() {
+        let requirements = declared.get(&id).cloned().unwrap_or_default();
+        let spec = requirements
+            .iter()
+            .find_map(|(_, _, _, spec)| spec.clone())
+            .or_else(|| tool_spec(&id));
+        let Some(spec) = spec else {
             missing.push(json!({
                 "id": id,
                 "constraint": "",
                 "required_by": [],
-                "reason": "未知环境 id：Agent 不认识这个工具，插件需要升级约定",
+                "reason": "插件没有声明 probe，底座无法探测这个工具",
             }));
             continue;
-        }
-        let requirements = declared.get(&id).cloned().unwrap_or_default();
+        };
         let required_by = requirements
             .iter()
-            .map(|(_, _, plugin_id)| plugin_id.clone())
+            .map(|(_, _, plugin_id, _)| plugin_id.clone())
             .collect::<BTreeSet<_>>()
             .into_iter()
             .collect::<Vec<_>>();
-        match resolve(&id, "", &[]) {
+        match resolve(&spec) {
             Some(tool) => {
-                for (constraint, _, plugin_id) in &requirements {
+                for (constraint, _, plugin_id, _) in &requirements {
                     if satisfies(&tool.version, constraint) == Some(false) {
                         missing.push(json!({
                             "id": id,
@@ -1376,7 +1467,7 @@ fn status_from(
                     "id": id,
                     "constraint": requirements
                         .first()
-                        .map(|(constraint, _, _)| constraint.clone())
+                        .map(|(constraint, _, _, _)| constraint.clone())
                         .unwrap_or_default(),
                     "required_by": required_by,
                     "reason": "未找到",
@@ -1662,14 +1753,14 @@ fn acquire_lock(root: &Path, key: &str) -> Result<InstallLock, Box<dyn Error>> {
 /// 把一份制品装进托管 store。`local` 为离线导入路径，None 时按清单下载。
 pub(crate) fn install_source(
     root: &Path,
-    id: &str,
+    spec: &ToolSpec,
     source: &EnvironmentSource,
     digest: &str,
     local: Option<&Path>,
 ) -> Result<Value, Box<dyn Error>> {
-    let spec = tool_spec(id).ok_or_else(|| format!("未知环境 id: {id}"))?;
+    let id = spec.id.as_str();
     if !spec.managed {
-        return Err(format!("{id} 只能探测，不能由 Agent 安装").into());
+        return Err(format!("{id} 只声明了 probe，没有声明来源，Agent 不代装").into());
     }
     let staging = root
         .join(".staging")
@@ -1762,8 +1853,14 @@ pub(crate) fn install_source(
             return Err(format!("制品里没有找到 {name}").into());
         };
         if probed_version.is_empty() {
-            if let Some(spec) = tool_spec(name) {
-                probed_version = probe_version(spec, &path).unwrap_or_default();
+            // 优先用本条需求的规格；一个制品提供多个工具时回落到内置种子。
+            let probe_spec = if name == &spec.id {
+                Some(spec.clone())
+            } else {
+                tool_spec(name)
+            };
+            if let Some(probe_spec) = probe_spec {
+                probed_version = probe_version(&probe_spec, &path).unwrap_or_default();
             }
         }
         let relative = path
@@ -1882,12 +1979,15 @@ pub(crate) fn install(input: &Value) -> Result<Value, Box<dyn Error>> {
         .iter()
         .find(|requirement| requirement.id == environment_id)
         .ok_or_else(|| format!("插件 {plugin_id} 没有声明 {environment_id}"))?;
+    let spec = spec_for(requirement).ok_or_else(|| {
+        format!("插件 {plugin_id} 的 {environment_id} 没有可用的探活规格（缺少 probe）")
+    })?;
     let source = requirement.source.as_ref().ok_or_else(|| {
         format!("插件 {plugin_id} 没有为 {environment_id} 声明来源，Agent 不猜来源")
     })?;
     let digest = validate_source(source)?;
-    if let Some(tool) = resolve_with(
-        &environment_id,
+    if let Some(tool) = resolve_spec(
+        &spec,
         &requirement.constraint,
         &requirement.features,
         Some(&digest),
@@ -1931,7 +2031,7 @@ pub(crate) fn install(input: &Value) -> Result<Value, Box<dyn Error>> {
         return Ok(json!({"state": "planned", "plan": plan}));
     }
     let _lock = acquire_lock(&root, &format!("{environment_id}-{}", &digest[..12]))?;
-    let installed = install_source(&root, &environment_id, source, &digest, local.as_deref())?;
+    let installed = install_source(&root, &spec, source, &digest, local.as_deref())?;
     Ok(json!({"state": "installed", "plan": plan, "installed": installed}))
 }
 
@@ -2209,18 +2309,18 @@ mod tests {
         .unwrap();
 
         let spec = tool_spec("ffmpeg").unwrap();
-        let candidates = scan_store(&root, spec);
+        let candidates = scan_store(&root, &spec);
         assert_eq!(candidates.len(), 1);
         assert!(pick_store(
-            scan_store(&root, spec),
+            scan_store(&root, &spec),
             ">=6.0 <7",
             &["libx264".to_string()],
             None
         )
         .is_some());
-        assert!(pick_store(scan_store(&root, spec), ">=7", &[], None).is_none());
+        assert!(pick_store(scan_store(&root, &spec), ">=7", &[], None).is_none());
         assert!(pick_store(
-            scan_store(&root, spec),
+            scan_store(&root, &spec),
             ">=6",
             &["libx265".to_string()],
             None
@@ -2275,6 +2375,87 @@ mod tests {
     fn unknown_tool_id_is_reported_not_silently_ignored() {
         let state = requirement_state(&requirement("no-such-tool", ""));
         assert!(state.is_err());
+        // 没有声明 probe 时必须说清原因，而不是只报「未知」。
+        assert!(state.unwrap_err().contains("没有声明 probe"));
+    }
+
+    #[test]
+    fn declared_probe_makes_an_unknown_tool_resolvable() {
+        // 关键行为：底座不再持有工具清单，插件声明探活方式即可参与解析。
+        let mut declared = requirement("dws", "");
+        declared.probe = Some(EnvironmentProbe {
+            binaries: vec!["dws-not-installed-on-this-machine".to_string()],
+            version_args: vec!["--version".to_string()],
+        });
+        let spec = spec_for(&declared).expect("declared probe should produce a spec");
+        assert_eq!(spec.id, "dws");
+        assert_eq!(spec.binaries, vec!["dws-not-installed-on-this-machine"]);
+        // 只声明 probe 表示「本机已装、只探测」，Agent 不代装。
+        assert!(!spec.managed);
+
+        // 探不到的报错是「未找到」，不再是「未知环境 id」。
+        let state = requirement_state(&declared);
+        assert!(state.is_err());
+        assert!(state.unwrap_err().contains("未找到"));
+    }
+
+    #[test]
+    fn probes_require_tool_names_and_single_version_flags() {
+        let mut declared = requirement("../dws", "");
+        let mut probe = EnvironmentProbe {
+            binaries: vec!["dws.cmd".into()],
+            version_args: vec!["--version".into()],
+        };
+        declared.probe = Some(probe.clone());
+        assert!(spec_for(&declared).is_none());
+        declared.id = "dws".into();
+        probe.binaries = vec!["C:/tools/dws.cmd".into()];
+        declared.probe = Some(probe.clone());
+        assert!(spec_for(&declared).is_none());
+        probe.binaries = vec!["dws.cmd".into()];
+        probe.version_args = vec!["--version".into(), "extra".into()];
+        declared.probe = Some(probe);
+        assert!(spec_for(&declared).is_none());
+    }
+
+    #[test]
+    fn declared_probe_overrides_the_seed_spec() {
+        let mut overridden = requirement("node", "");
+        overridden.probe = Some(EnvironmentProbe {
+            binaries: vec!["custom-node-binary".to_string()],
+            version_args: vec!["-v".to_string()],
+        });
+        let spec = spec_for(&overridden).unwrap();
+        assert_eq!(spec.binaries, vec!["custom-node-binary"]);
+        assert_eq!(spec.version_args, vec!["-v"]);
+    }
+
+    #[test]
+    fn seeded_tools_still_resolve_without_any_probe() {
+        // 历史插件没写 probe，仍按内置种子解析。
+        for id in SEED_TOOL_IDS {
+            let spec = spec_for(&requirement(id, "")).unwrap_or_else(|| panic!("{id} seed lost"));
+            assert_eq!(spec.id, id);
+            assert!(!spec.binaries.is_empty(), "{id} seed lost binaries");
+        }
+    }
+
+    #[test]
+    fn declared_source_marks_the_tool_as_installable() {
+        let mut declared = requirement("dws", "");
+        declared.probe = Some(EnvironmentProbe {
+            binaries: vec!["dws.cmd".to_string()],
+            version_args: vec!["--version".to_string()],
+        });
+        // 只声明 probe 时不可托管；补上来源后变得可托管。
+        assert!(!spec_for(&declared).unwrap().managed);
+        declared.source = Some(EnvironmentSource {
+            url: "https://example.com/dws.zip".to_string(),
+            size: 1,
+            sha256: "00".repeat(32),
+            ..EnvironmentSource::default()
+        });
+        assert!(spec_for(&declared).unwrap().managed);
     }
 
     fn fake_tool(id: &str, version: &str) -> ResolvedTool {
@@ -2319,7 +2500,7 @@ mod tests {
                 ],
             ),
         ];
-        let resolve = |id: &str, _constraint: &str, _features: &[String]| match id {
+        let resolve = |spec: &ToolSpec| match spec.id.as_str() {
             "ffmpeg" => Some(fake_tool("ffmpeg", "6.1.1")),
             _ => None,
         };
@@ -2339,7 +2520,7 @@ mod tests {
 
         let filtered = status_from(&plugins, Some("com.himind.a"), &root, &resolve);
         assert_eq!(filtered["plugins"].as_array().unwrap().len(), 1);
-        // 默认工具集始终盘点，因此 node 仍会出现在 missing 里；被过滤掉的是 B 的约束。
+        // 过滤的是插件，不是工具：ffmpeg 仍按 A 的声明盘点，B 的 >=7 约束被过滤掉。
         let ffmpeg = filtered["tools"]
             .as_array()
             .unwrap()
@@ -2449,21 +2630,28 @@ mod tests {
         let source = sample_source(size, &digest);
         let root = base.join("environments");
 
-        let outcome = install_source(&root, "yt-dlp", &source, &digest, Some(&artifact)).unwrap();
+        let outcome = install_source(
+            &root,
+            &tool_spec("yt-dlp").unwrap(),
+            &source,
+            &digest,
+            Some(&artifact),
+        )
+        .unwrap();
         assert_eq!(outcome["state"], "installed");
         let directory = outcome["directory"].as_str().unwrap().to_string();
         assert!(directory.contains(&digest[..12]), "{directory}");
         assert!(Path::new(&directory).join("install.json").is_file());
         assert!(Path::new(&directory).join("yt-dlp.exe").is_file());
 
-        let found = scan_store(&root, tool_spec("yt-dlp").unwrap());
+        let found = scan_store(&root, &tool_spec("yt-dlp").unwrap());
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].artifact_sha256, digest);
         assert!(pick_store(found, ">=2024", &[], Some(&digest)).is_some());
         let other = "b".repeat(64);
         assert!(
             pick_store(
-                scan_store(&root, tool_spec("yt-dlp").unwrap()),
+                scan_store(&root, &tool_spec("yt-dlp").unwrap()),
                 ">=2024",
                 &[],
                 Some(&other)
@@ -2478,7 +2666,14 @@ mod tests {
         assert_eq!(report["state"], "corrupt");
 
         // 同摘要重复安装是幂等的
-        let again = install_source(&root, "yt-dlp", &source, &digest, Some(&artifact)).unwrap();
+        let again = install_source(
+            &root,
+            &tool_spec("yt-dlp").unwrap(),
+            &source,
+            &digest,
+            Some(&artifact),
+        )
+        .unwrap();
         assert_eq!(again["reused"], true);
 
         std::fs::remove_dir_all(&base).ok();
@@ -2508,7 +2703,8 @@ mod tests {
             provides: Vec::new(),
         };
         let digest = validate_source(&source).unwrap();
-        let outcome = install_source(&root, "yt-dlp", &source, &digest, None).unwrap();
+        let outcome =
+            install_source(&root, &tool_spec("yt-dlp").unwrap(), &source, &digest, None).unwrap();
         let report = verify_in(&root, "yt-dlp").unwrap();
         println!(
             "{}",
@@ -2649,7 +2845,14 @@ mod tests {
         let root = base.join("environments");
 
         let wrong = "f".repeat(64);
-        let error = install_source(&root, "yt-dlp", &source, &wrong, Some(&artifact)).unwrap_err();
+        let error = install_source(
+            &root,
+            &tool_spec("yt-dlp").unwrap(),
+            &source,
+            &wrong,
+            Some(&artifact),
+        )
+        .unwrap_err();
         assert!(error.to_string().contains("摘要不符"), "{error}");
         assert!(!root.join("yt-dlp").exists());
 
