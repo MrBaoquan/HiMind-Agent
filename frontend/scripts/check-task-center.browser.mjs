@@ -122,6 +122,26 @@ try {
  await page.screenshot({path:resolve(evidence,'task-overview-mobile.png')});
  assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth+1),true);
  assert.deepEqual(await page.evaluate(()=>window.fixtureMutations),['confirm-memory-only']);
+ const parallel=await browser.newPage({viewport:{width:1280,height:900}});
+ parallel.on('pageerror',error=>errors.push(error.message));
+ await parallel.goto('http://127.0.0.1:'+address.port+'/scripts/fixtures/task-center.html?parallel');
+ const conversations=parallel.locator('[aria-label="对话执行"]');
+ await conversations.waitFor();
+ assert.equal(await conversations.locator('article').count(),16);
+ await parallel.getByRole('tab',{name:/执行中/}).click();
+ assert.equal(await conversations.locator('article').count(),11);
+ await parallel.getByRole('tab',{name:/待我处理/}).click();
+ assert.equal(await conversations.locator('article').count(),1);
+ await conversations.getByRole('button',{name:'并行对话 3',exact:true}).click();
+ assert.deepEqual(await parallel.evaluate(()=>window.openedFixtureConversation.conversationAction),
+   {requestId:'fixture-approval',turnId:'parallel-turn-3'});
+ await parallel.getByRole('tab',{name:/未读结果/}).click();
+ assert.equal(await conversations.locator('article').count(),4);
+ await conversations.getByRole('button',{name:'并行对话 12',exact:true}).click();
+ await parallel.waitForFunction(()=>window.openedFixtureConversation?.conversationSequence===7);
+ assert.equal(await parallel.evaluate(()=>window.openedFixtureConversation.sessionId),'managed:parallel-12');
+ await parallel.screenshot({path:resolve(evidence,'conversation-activity-unread.png')});
+ await parallel.close();
  assert.deepEqual(errors,[]);
  writeFileSync(resolve(evidence,'task-center-browser-result.json'),JSON.stringify({passed:true,checks:['single-list','explicit-ownership','unknown-visible','attention-user-only','shared-todo-id','memory-confirm-clears-inbox-and-badge','two-workbench-tabs-contextual-details','delivery-evidence','optional-export','attempt-hierarchy','real-workflow-detail-return','missing-workflow-model-is-unknown','search-workspace-scroll-restored','desktop-mobile-layout'],pageErrors:errors},null,2));
  console.log('Task center browser integration passed');

@@ -290,32 +290,28 @@ async function verifyPastingAndIsolation(page) {
   await waitForInputValue(page, '中文输入法候选词');
   await clipboardPaste(page, 'image');
   await waitForThumbnail(page);
-  const replaced = (await imageActions(page)).at(-1);
+  const firstImage = (await imageActions(page)).at(-1);
   await clipboardPaste(page, 'image');
-  await page.waitForFunction(grant => JSON.parse(sessionStorage.getItem('fixture-v03-image-actions') || '[]')
-    .some(event => event.grant === grant && event.action === 'replaced'), replaced.grant);
-  await waitForThumbnail(page);
-  const switching = (await imageActions(page)).at(-1);
+  await page.getByRole('button', { name: '移除第 2 张图片', exact: true }).waitFor();
+  const secondImage = (await imageActions(page)).at(-1);
+  assert.equal(secondImage.action, 'issued');
+  assert.notEqual(secondImage.grant, firstImage.grant);
   await openThread(page, releaseTitle);
   await waitForInputValue(page, '');
   await thumb(page).waitFor({ state: 'hidden' });
-  assert.deepEqual((await imageActions(page)).at(-1), { ...switching, action: 'released' });
   await input.fill('另一个会话的独立草稿');
   await openThread(page, buildTitle);
   await waitForInputValue(page, '中文输入法候选词');
-  await thumb(page).waitFor({ state: 'hidden' });
+  await page.getByRole('button', { name: '移除第 2 张图片', exact: true }).waitFor();
   await openThread(page, releaseTitle);
   await waitForInputValue(page, '另一个会话的独立草稿');
   await openThread(page, buildTitle);
   await waitForInputValue(page, '中文输入法候选词');
   await input.fill(pastedDraft);
-  await clipboardPaste(page, 'image');
-  await waitForThumbnail(page);
-  const used = (await imageActions(page)).at(-1);
   await send(page).click();
   await stop(page).waitFor();
   await thumb(page).waitFor({ state: 'hidden' });
-  assert.deepEqual((await imageActions(page)).at(-1), { ...used, action: 'consumed' });
+  assert.deepEqual((await imageActions(page)).at(-1), { ...secondImage, action: 'consumed' });
   await stop(page).click();
   await send(page).waitFor();
   await input.fill('下一轮只发送文字');
@@ -323,10 +319,11 @@ async function verifyPastingAndIsolation(page) {
   await stop(page).waitFor();
   const sent = await sentTurns(page);
   assert.deepEqual(sent.map(row => [row.session_id, row.event.payload.content, row.event.payload.image_count]), [
-    ['managed:v03-build', pastedDraft, 1],
+    ['managed:v03-build', pastedDraft, 2],
     ['managed:v03-build', '下一轮只发送文字', undefined],
   ]);
-  assert.deepEqual((await imageActions(page)).filter(event => event.action === 'consumed'), [{ ...used, action: 'consumed' }]);
+  assert.deepEqual((await imageActions(page)).filter(event => event.action === 'consumed'),
+    [firstImage, secondImage].map(event => ({ ...event, action: 'consumed' })));
   receipts.push({
     name: 'Clipboard keyboard paste, removable thumbnail, composition guard, Shift+Enter, Enter, reload, draft isolation, and authorization release or one-time use',
     clipboard: 'Chromium Clipboard API + Control+v',

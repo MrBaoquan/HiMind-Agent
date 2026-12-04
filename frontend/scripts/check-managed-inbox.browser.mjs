@@ -177,7 +177,7 @@ try {
   await sideRegion.getByText('侧会话历史 18', {exact:false}).waitFor();
   await sideLog.evaluate(log => { log.scrollTop = 320; });
   await eventually(() => sidePage.evaluate(() => {
-    const state = Object.keys(localStorage).filter(key => key.includes('conversation'))
+    const state = Object.keys(localStorage).filter(key => key.startsWith('workspace-conversation-ui.v1:'))
       .map(key => JSON.parse(localStorage.getItem(key)));
     return state.some(item => Object.values(item?.reading ?? {}).some(position => position.top === 320 && !position.follow));
   }), 'independent reading position must persist');
@@ -277,9 +277,14 @@ try {
   await handoff.getByRole('textbox', {name:'新请求'}).fill('继续检查发布步骤。');
   const preview = await handoff.getByLabel('草稿预览').textContent();
   assert.match(preview, /截至事件 #\d+/);
+  await handoff.getByRole('button', {name:'编辑交接内容'}).click();
+  await handoff.getByRole('textbox', {name:'交接内容', exact:true}).fill('只带入已核对的交付说明。');
+  const revisedPreview = await handoff.getByLabel('草稿预览').textContent();
+  assert.notEqual(revisedPreview, preview);
+  assert.match(revisedPreview, /只带入已核对的交付说明/);
   await handoff.getByRole('button', {name:'放入目标草稿'}).click();
   await handoff.waitFor({state:'detached'});
-  assert.equal(await handoffPage.getByRole('textbox', {name:'消息', exact:true}).inputValue(), preview);
+  assert.equal(await handoffPage.getByRole('textbox', {name:'消息', exact:true}).inputValue(), revisedPreview);
   assert.equal((await backend(handoffPage)).inbox?.length ?? 0, 0);
   cases.push('handoff opens a new conversation draft using the exact visible completed turn boundary');
   await handoffPage.close();
@@ -388,6 +393,21 @@ try {
   await conversation.getByText('上下文压缩', {exact:true}).waitFor();
   assert.equal(await conversation.evaluate(() => sessionStorage.getItem('fixture-send-attempts')), null);
   cases.push('native compaction survives reload and records completion without submitting the draft');
+  if (await conversation.getByRole('button', {name:'会话操作', exact:true}).count()) {
+    await conversation.getByRole('button', {name:'会话操作', exact:true}).click();
+    await conversation.getByRole('menuitem', {name:'压缩前保留交接', exact:true}).click();
+    const compactHandoff = conversation.getByRole('dialog', {name:'压缩前保留交接', exact:true});
+    await compactHandoff.getByRole('button', {name:'编辑交接内容', exact:true}).click();
+    await compactHandoff.getByRole('textbox', {name:'交接内容', exact:true}).fill('压缩前手动保留这项约束。');
+    await compactHandoff.getByRole('button', {name:'保留并压缩', exact:true}).click();
+    await compactHandoff.waitFor({state:'detached'});
+    await conversation.getByRole('button', {name:'会话操作', exact:true}).click();
+    await conversation.getByRole('menuitem', {name:'取回压缩前的交接', exact:true}).click();
+    await conversation.waitForFunction(() => document.querySelector('textarea[aria-label="消息"]').value.includes('压缩前手动保留这项约束。'));
+    assert.equal(await conversation.evaluate(() => sessionStorage.getItem('fixture-send-attempts')), null);
+    await conversation.evaluate(() => window.dispatchEvent(new Event('fixture-compact-complete')));
+    cases.push('compaction can preserve an edited handoff and explicitly return it to the draft without sending it');
+  }
   await contextInput.fill('');
   cases.push('Codex context command reads observed usage through a distinct route without submitting the draft');
   await conversation.getByRole('button',{name:'新建对话',exact:true}).click();
@@ -471,11 +491,43 @@ try {
   cases.push('failed queued attachments can recover the message text and explicitly require reselecting the attachment');
   await conversation.getByRole('textbox', {name:'消息',exact:true}).evaluate(element => {
     const transfer = new DataTransfer();
-    transfer.items.add(new File(['fixture'], 'example.txt', {type:'text/plain'}));
+    transfer.items.add(new File(['fixture'], 'example.bin', {type:'application/octet-stream'}));
     element.dispatchEvent(new DragEvent('drop', {bubbles:true,cancelable:true,dataTransfer:transfer}));
   });
-  await conversation.getByRole('alert').getByText('请一次拖入一张 PNG 或 JPEG 图片。').waitFor();
+  await conversation.getByRole('alert').getByText('请拖入 PNG 或 JPEG 图片。').waitFor();
   cases.push('dropping an unsupported file retains the draft and reports the supported image types');
+  await composer.fill('保留原稿');
+  await composer.evaluate(element => {
+    const transfer = new DataTransfer();
+    transfer.items.add(new File(['交付验证样本'], '交付.txt', {type:'text/plain'}));
+    element.dispatchEvent(new DragEvent('drop', {bubbles:true,cancelable:true,dataTransfer:transfer}));
+  });
+  await eventually(async () => (await composer.inputValue()) === '保留原稿\n\n附件摘录 · 交付.txt\n交付验证样本',
+    'UTF-8 document must append to the existing editable draft');
+  assert.equal((await backend(conversation)).events.some(row => row.event.payload.content?.includes('交付验证样本')), false);
+  const pdfStream = 'BT /F1 12 Tf 10 22 Td (PDF import fixture) Tj ET\n';
+  const pdfObjects = [
+    '<< /Type /Catalog /Pages 2 0 R >>',
+    '<< /Type /Pages /Kids [3 0 R] /Count 1 >>',
+    '<< /Type /Page /Parent 2 0 R /MediaBox [0 0 240 100] /Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >>',
+    '<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>',
+    `<< /Length ${pdfStream.length} >>\nstream\n${pdfStream}endstream`,
+  ];
+  let pdf = '%PDF-1.4\n';
+  const offsets = [0];
+  for (const object of pdfObjects) {
+    offsets.push(pdf.length);
+    pdf += `${offsets.length - 1} 0 obj\n${object}\nendobj\n`;
+  }
+  const xref = pdf.length;
+  pdf += 'xref\n0 6\n0000000000 65535 f \n';
+  for (const offset of offsets.slice(1)) pdf += `${String(offset).padStart(10,'0')} 00000 n \n`;
+  pdf += `trailer\n<< /Size 6 /Root 1 0 R >>\nstartxref\n${xref}\n%%EOF\n`;
+  await conversation.locator('input[type=file][accept$=".pdf"]').setInputFiles({name:'报告.pdf',mimeType:'application/pdf',buffer:Buffer.from(pdf)});
+  await eventually(async () => (await composer.inputValue()).endsWith('附件摘录 · 报告.pdf · 1 页\n第 1 页\nPDF import fixture'),
+    'PDF text must retain the source and page');
+  assert.equal((await backend(conversation)).events.some(row => row.event.payload.content?.includes('PDF import fixture')), false);
+  cases.push('explicit text and PDF excerpts extend the current draft without dispatching or granting file access');
   await conversation.close();
 
   const skillOnly = await browser.newPage({viewport:{width:1024,height:768}});
@@ -585,6 +637,34 @@ try {
   await desktop.evaluate(() => window.dispatchEvent(new Event('fixture-queue-complete')));
   assert.equal((await backend(desktop)).events.some(row => row.event.payload.content === '待核对的消息'), false);
   cases.push('desktop stop pauses; resume sends edited head; unknown delivery does not replay');
+
+  const longQueue = await browser.newPage({viewport: {width: 360, height: 680}});
+  longQueue.on('pageerror', error => pageErrors.push(error.message));
+  await longQueue.goto(origin + '/__inbox?queue=1&workspace-preview=1');
+  const longQueueInput = longQueue.getByRole('textbox', {name: '消息', exact: true});
+  await longQueueInput.waitFor();
+  await longQueue.evaluate(() => window.dispatchEvent(new Event('fixture-seed-long-inbox')));
+  const longInbox = longQueue.getByRole('region', {name: '待处理消息'});
+  const queueRows = longInbox.locator('.workspace-conversation-inbox-content');
+  const expandQueue = longInbox.getByRole('button', {name: '还有 19 条'});
+  await expandQueue.waitFor();
+  assert.deepEqual(await queueRows.allTextContents(),
+    [1, 2, 3, 23, 24].map(index => `待处理样本 ${index}`));
+  assert.ok(await longQueueInput.isEditable());
+  await snapshot(longQueue, 'mobile-long-queue-collapsed');
+  await expandQueue.click();
+  assert.equal(await queueRows.count(), 24);
+  await longInbox.getByRole('button', {name: '上移待处理消息 22', exact: true}).click();
+  await eventually(async () => (await backend(longQueue)).inbox[20]?.content === '待处理样本 22',
+    'moving a previously collapsed item must preserve the true queue order');
+  const movedItem = longInbox.locator('.workspace-conversation-inbox-item').filter({hasText: '待处理样本 22'});
+  await movedItem.getByRole('button', {name: '取消待处理消息'}).click();
+  await eventually(async () => (await backend(longQueue)).inbox.some(item => item.content === '待处理样本 22' && item.state === 'canceled'),
+    'canceling a previously collapsed item must act on the original queue entry');
+  await longInbox.getByRole('button', {name: '收起', exact: true}).click();
+  assert.ok(await longQueueInput.isEditable());
+  await longQueue.close();
+  cases.push('long inbox shows three ordinary rows plus exceptions, with working controls in a narrow viewport');
 
   const promotion = await browser.newPage({viewport: {width: 1440, height: 900}});
   promotion.on('pageerror', error => pageErrors.push(error.message));

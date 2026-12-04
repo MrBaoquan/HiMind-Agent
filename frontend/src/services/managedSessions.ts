@@ -133,8 +133,9 @@ export type ManagedTurnState = {
   outcome_detail?: 'unknown' | 'authentication_required' | null; failure?: ManagedTurnFailure | null;
 };
 export type ManagedEventPage = { events: ManagedEvent[]; cursor: string; previous_cursor: string; has_more: boolean; has_previous: boolean; head_sequence: number; history_revision?: number; turn_state: ManagedTurnState; preview?: ManagedPreview | null };
-export type ManagedMessageMatch = { session_id: string; sequence: number; title: string; snippet: string };
+export type ManagedMessageMatch = { session_id: string; sequence: number; title: string; snippet: string; project_id?: string | null };
 export type ManagedMessageMatches = { matches: ManagedMessageMatch[]; next_before: number | null };
+export type ConversationHandoffContext = { session_id: string; history_revision: number; through: number; text: string };
 export type ManagedExecutorBinding = {
   schema_version: 'session_executor.v1';
   instance: {
@@ -191,6 +192,7 @@ export type ExecutorSwitchPreview = {
 };
 export type ManagedAcpCommand = { name: string; description: string; argument_hint?: string | null; revision: string };
 export type ManagedContextUsage = { used_tokens: number; window_tokens: number | null };
+export type ManagedDelivery = { completed: boolean; completed_at?: string; summary?: string | null };
 export type ManagedFileReference = { path: string; identity: string };
 export type WorkspaceDirectoryEntry = { name: string; path: string; directory: boolean };
 export type WorkspaceListing<T> = { entries: T[]; truncated: boolean };
@@ -257,7 +259,7 @@ export type ManagedServiceCatalog = {
   groups: Array<{ id: string; name: string; models: string[]; protocol: string; codex_compatible: boolean }>;
 };
 
-export type ManagedInboxItem = { service_route?: ManagedServiceRoute | null; inbox_id: number; item_id: string; session_id: string; request_id: string; content: string; model_id?: string | null; editable: boolean; had_attachments?: boolean; image_recoverable?: boolean; file_references?: string[]; skill_references?: string[]; native_command?: 'compact' | 'acp' | null; command_error?: string | null; delivery_error?: string | null; execution_error?: string | null; state: 'queued' | 'dispatching' | 'accepted' | 'running' | 'completed' | 'failed' | 'canceled' | 'delivery_unknown'; revision: number; turn_id?: string | null; steer_request_id?: string; created_at: number; updated_at: number };
+export type ManagedInboxItem = { service_route?: ManagedServiceRoute | null; execution?: { provider: ManagedProvider; access?: string | null; instance?: string | null } | null; inbox_id: number; item_id: string; session_id: string; request_id: string; content: string; model_id?: string | null; editable: boolean; had_attachments?: boolean; image_count?: number; image_recoverable?: boolean; file_references?: string[]; skill_references?: string[]; native_command?: 'compact' | 'acp' | null; command_error?: string | null; delivery_error?: string | null; execution_error?: string | null; state: 'queued' | 'dispatching' | 'accepted' | 'running' | 'completed' | 'failed' | 'canceled' | 'delivery_unknown'; revision: number; turn_id?: string | null; steer_request_id?: string; created_at: number; updated_at: number };
 export type ManagedFileGrant = { id: string; files: string[]; writable: boolean };
 export type ManagedImageGrant = { id: string; name: string; preview_url?: string };
 export type ManagedSkill = { id: string; name: string; display_name: string; description: string; scope: 'user' | 'repo' | 'system' | 'admin' };
@@ -308,7 +310,8 @@ export const managedSessions = {
     call('service.apply', { session_id, item_id, revision }),
   onServiceDirectoryChange: (refresh: () => void) => listen('himind:ai-service-directory-changed', refresh),
   contextUsage: (session_id: string) => call<{ usage: ManagedContextUsage | null }>('commands.context', { session_id }),
-  compact: (session_id: string, request_id: string) => call<ManagedReceipt>('commands.compact', { session_id, request_id }),
+  compact: (session_id: string, request_id: string, history_revision?: number) =>
+    call<ManagedReceipt>('commands.compact', { session_id, request_id, history_revision }),
   acpCommands: (session_id: string) => call<ManagedAcpCommand[]>('commands.acp.list', { session_id }),
   runAcpCommand: (session_id: string, request_id: string, content: string, catalog_revision: string, model_id?: string) =>
     call<ManagedReceipt>('commands.acp.run', { session_id, request_id, content, catalog_revision, model_id }),
@@ -329,10 +332,13 @@ export const managedSessions = {
     call<{ migrated: boolean; native_session_verified: boolean }>('executor.repair', { session_id }),
   changeExecutionAccess: (session_id: string, execution_access: string) =>
     call<{ execution_access: string }>('execution-access.select', { session_id, execution_access }),
-  markTaskComplete: (session_id: string, completed: boolean) =>
-    call<{ completed: boolean }>('organize.complete', { session_id, completed }),
-  archiveCompleted: (session_ids: string[], draft_sessions: string[], apply: boolean) =>
-    call<{ eligible: string[]; protected: string[] }>('organize.archive-batch', { session_ids, draft_sessions, apply }),
+  taskDelivery: (session_id: string) => call<ManagedDelivery>('organize.delivery', { session_id }),
+  markTaskComplete: (session_id: string, completed: boolean, summary?: string) =>
+    call<ManagedDelivery>('organize.complete', { session_id, completed, ...(summary === undefined ? {} : { summary }) }),
+  archiveCandidates: (days: 7 | 30, after?: string) =>
+    call<{ session_ids: string[] }>('organize.archive-candidates', { days, after }),
+  archiveCompleted: (session_ids: string[], draft_sessions: string[], apply: boolean, archive_after_days?: 7 | 30) =>
+    call<{ eligible: string[]; protected: string[] }>('organize.archive-batch', { session_ids, draft_sessions, apply, archive_after_days }),
   createGitWorkspace: (project_id: string, workspace_root: string, name: string) =>
     call<ManagedWorkspaceRecovery>('workspace.git.create', { project_id, workspace_root, name }),
   manageGitWorkspace: (action: 'reclaim' | 'restore' | 'finish-create', project_id: string, workspace_id: string, draft_sessions?: string[]) =>
@@ -393,10 +399,13 @@ export const managedSessions = {
   pasteImage: async (session_id: string, file: File) =>
     call<ManagedImageGrant>('paste_image', { session_id, image_base64: await readClipboardImage(file) }),
   restoreImage: ({ session_id, item_id, revision }: ManagedInboxItem) =>
-    call<ManagedImageGrant>('restore_image', { session_id, item_id, revision }),
+    call<ManagedImageGrant | { images: ManagedImageGrant[] }>('restore_image', { session_id, item_id, revision })
+      .then(result => 'images' in result ? result.images : [result]),
   releaseImage: (session_id: string, image_grant_id: string) => call<{ released: boolean }>('release_image', { session_id, image_grant_id }),
-  send: (session_id: string, content: string, request_id: string, file_grant_id?: string, image_grant_id?: string, model_id?: string, fileReferences?: ManagedFileReference[], skillReferences?: ManagedSkillReference[], expectedProvider?: ManagedProvider) => call<ManagedReceipt>('send', {
-    session_id, content, request_id, ...(file_grant_id ? { file_grant_id } : {}), ...(image_grant_id ? { image_grant_id } : {}),
+  send: (session_id: string, content: string, request_id: string, file_grant_id?: string, imageGrantIds?: readonly string[], model_id?: string, fileReferences?: ManagedFileReference[], skillReferences?: ManagedSkillReference[], expectedProvider?: ManagedProvider) => call<ManagedReceipt>('send', {
+    session_id, content, request_id, ...(file_grant_id ? { file_grant_id } : {}),
+    ...(imageGrantIds?.length === 1 ? { image_grant_id: imageGrantIds[0] }
+      : imageGrantIds?.length ? { image_grant_ids: imageGrantIds } : {}),
     ...(model_id ? { model_id } : {}), ...(expectedProvider ? { expected_provider: expectedProvider } : {}), ...(fileReferences?.length ? { file_references: fileReferences } : {}),
     ...(skillReferences?.length ? { skill_references: skillReferences } : {}),
   }),
@@ -424,6 +433,16 @@ export const managedSessions = {
   steer: (session_id: string, content: string, request_id: string, expected_turn_id: string) => call<ManagedReceipt>('steer', { session_id, content, request_id, expected_turn_id }),
   events: (session_id: string, cursor?: string, direction: 'after' | 'before' | 'latest' = 'after') => call<ManagedEventPage>('events', { session_id, cursor, direction, limit: 100 }),
   searchMessages: (project_id: string, query: string, before?: number) => call<ManagedMessageMatches>('messages.search', { project_id, query, before }),
+  searchAllMessages: (query: string, before?: number) => call<ManagedMessageMatches>('messages.search', { all_projects: true, query, before }),
+  searchSessionMessages: (session_id: string, query: string, history_revision: number, before?: number) =>
+    call<ManagedMessageMatches>('messages.search.session', { session_id, query, history_revision, before }),
+  conversationTurns: (session_id: string, history_revision: number, before?: number) =>
+    call<ManagedMessageMatches>('messages.search.session', { session_id, history_revision, before }),
+  handoffContext: (session_id: string, boundary?: { sequence: number; turn: string }) =>
+    call<ConversationHandoffContext>('context.handoff', { session_id, before: boundary && [boundary.sequence, boundary.turn] }),
+  workspaceWriter: (session_id: string) => call<
+    { state: 'free' | 'occupied' } | { state: 'conversation'; session: ManagedSession } | { state: 'mission'; mission_id: string; title: string }
+  >('workspace.writer', { session_id }),
   reconcile: (session_id: string) => call<{ reconciliation?: { native_session_verified?: boolean } }>('reconcile', { session_id }),
   interrupt: (session_id: string, expected_turn_id?: string) => call<unknown>('interrupt', { session_id, expected_turn_id }),
   request: (request_id: string, reconcile = false) => call<ManagedRequestState>(reconcile ? 'request.reconcile' : 'request.get', { request_id }),

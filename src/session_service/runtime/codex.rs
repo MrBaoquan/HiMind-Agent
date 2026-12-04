@@ -1958,10 +1958,15 @@ fn handler_with_runtime(
                         error
                     }
                 })?;
-                let image = request.image_data.as_deref();
+                let images = request
+                    .image_data
+                    .as_deref()
+                    .map(super::codex_images::unpack)
+                    .transpose()?
+                    .unwrap_or_default();
                 let service_model = request.service_route.as_ref().map(|route| route.alias());
                 let effective_model = service_model.as_deref().or(request.model_id.as_deref());
-                if image.is_some() {
+                if !images.is_empty() {
                     if let Some(route) = &request.service_route {
                         crate::session_service::service_routes::check_image_input(route)?;
                     }
@@ -1974,9 +1979,15 @@ fn handler_with_runtime(
                     }
                 }
                 let input = if !references.is_empty() {
-                    super::codex_skills::turn_input(&rpc, &workspace, content, image, &references)?
+                    super::codex_skills::turn_input(
+                        &rpc,
+                        &workspace,
+                        content,
+                        &images,
+                        &references,
+                    )?
                 } else {
-                    super::codex_images::turn_input(content, image).map_err(str::to_owned)?
+                    super::codex_images::turn_input(content, &images).map_err(str::to_owned)?
                 };
                 let mut params = json!({"threadId":native,"input":input,"clientUserMessageId":request_id,
                     "approvalPolicy":access.approval_policy(),"sandboxPolicy":access.turn_policy(&workspace)});
@@ -2001,7 +2012,13 @@ fn handler_with_runtime(
                 let writable = write_leases
                     .lock()
                     .map_err(|_| "CODEX_SESSION_LOCK_FAILED")?
-                    .reserve(&workspace, native, request_id, access)?;
+                    .reserve(
+                        &workspace,
+                        native,
+                        request_id,
+                        access,
+                        personal.is_none().then_some(session_id),
+                    )?;
                 // A rejected write lease has not submitted a native turn and
                 // must preserve the newly-created thread's empty-history fact.
                 // Once submitted, an uncertain receipt must not restore it.

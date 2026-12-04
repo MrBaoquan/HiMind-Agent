@@ -205,11 +205,20 @@ pub(crate) fn available(
                     .collect(),
                 display_name: display_name.to_owned(),
                 scope,
-                mcp_dependencies: skill.pointer("/dependencies/tools")
-                    .and_then(Value::as_array).into_iter().flatten()
+                mcp_dependencies: skill
+                    .pointer("/dependencies/tools")
+                    .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten()
                     .filter(|tool| tool["type"] == "mcp")
-                    .filter_map(|tool| tool["value"].as_str().filter(|value| valid_skill_name(value)))
-                    .take(32).map(str::to_owned).collect(),
+                    .filter_map(|tool| {
+                        tool["value"]
+                            .as_str()
+                            .filter(|value| valid_skill_name(value))
+                    })
+                    .take(32)
+                    .map(str::to_owned)
+                    .collect(),
             });
         }
     }
@@ -229,15 +238,15 @@ pub(crate) fn turn_input(
     rpc: &Rpc,
     workspace: &str,
     content: &str,
-    image: Option<&str>,
+    images: &[String],
     references: &[SkillReference],
 ) -> Result<Value, String> {
     validate_references(references)?;
     let catalog = available(rpc, workspace, true).map_err(|_| "CODEX_SKILL_CATALOG_UNAVAILABLE")?;
-    let mut parts = if content.trim().is_empty() && image.is_none() {
+    let mut parts = if content.trim().is_empty() && images.is_empty() {
         Vec::new()
     } else {
-        super::codex_images::turn_input(content, image)
+        super::codex_images::turn_input(content, images)
             .map_err(str::to_owned)?
             .as_array()
             .cloned()

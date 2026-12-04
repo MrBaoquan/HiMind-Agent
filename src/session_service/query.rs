@@ -132,6 +132,7 @@ pub(crate) fn capability_schema(operation: &str) -> Value {
                 ,"request_id":{"type":"string","minLength":8,"maxLength":128,"pattern":"^[A-Za-z0-9_.:-]+$"}
                 ,"file_grant_id":{"type":"string","minLength":36,"maxLength":36,"description":"One-turn Claude Code file selection issued by the local desktop picker."}
                 ,"image_grant_id":{"type":"string","minLength":36,"maxLength":36,"description":"One-turn Codex image selection issued by the local desktop picker."}
+                ,"image_grant_ids":{"type":"array","minItems":2,"maxItems":4,"uniqueItems":true,"items":{"type":"string","minLength":36,"maxLength":36},"description":"Ordered one-turn Codex image selections issued by the local desktop."}
                 ,"file_references":{"type":"array","minItems":1,"maxItems":8,"items":{
                     "type":"object","properties":{"path":{"type":"string","minLength":1,"maxLength":1024},"identity":{"type":"string","pattern":"^[a-f0-9]{64}$"}},
                     "required":["path","identity"],"additionalProperties":false

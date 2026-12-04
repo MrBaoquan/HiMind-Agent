@@ -3190,7 +3190,7 @@ export type ExtensionWorkspaceSettings = {
     error: string;
 };
 
-export type BuiltinAiWorkspaceTarget = { kind: 'project'; projectId: string; name: string; path: string; sessionId?: string; action?: ConversationActionTarget } | { kind: 'extension-workspace'; name: string; path: string } | null;
+export type BuiltinAiWorkspaceTarget = { kind: 'project'; projectId: string; name: string; path: string; sessionId?: string; action?: ConversationActionTarget; messageSequence?: number } | { kind: 'extension-workspace'; name: string; path: string } | null;
 
 /**
  * 「扩展开发」里的一行工作区。`available=false` 表示登记过但目录当前不可用，

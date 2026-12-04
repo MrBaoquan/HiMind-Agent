@@ -1,11 +1,15 @@
 import { Fragment, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type ClipboardEvent, type ComponentPropsWithRef, type CSSProperties, type HTMLAttributes, type KeyboardEvent as ReactKeyboardEvent, type ReactNode, type SyntheticEvent } from 'react';
 import { createPortal } from 'react-dom';
 import { useConversationSidebar } from '../components/ConversationSidebarContext';
-import { Archive, ArrowDown, ArrowLeft, ArrowRight, ArrowUp, CornerDownRight, Check, ChevronDown, CircleAlert, Clock, FileCode2, Folder, ImagePlus, Info, LoaderCircle, MessageSquarePlus, MoreHorizontal, PanelLeft, PanelRight, Pencil, Pin, Plus, RotateCcw, Search, Shield, SlidersHorizontal, Square, Trash2, X } from 'lucide-react';
+import { useNavigationPreference } from '../components/useNavigationPreference';
+import { Archive, ArrowDown, ArrowLeft, ArrowRight, ArrowUp, ChartPie, CornerDownRight, Check, ChevronDown, CircleAlert, Clock, FileCode2, Folder, ImagePlus, Info, LoaderCircle, MessageSquarePlus, MoreHorizontal, PanelLeft, PanelRight, Pencil, Pin, Plus, RotateCcw, Search, Shield, SlidersHorizontal, Square, Trash2, X } from 'lucide-react';
 import { agentApi, type AcpRuntimeProfile, type WorkspaceRegistryBinding } from '../services/agentApi';
 import { managedCreatableProviders, managedProviderNames, managedSessions, type ClaudeExecutionAccess, type CodexExecutionAccess, type NativeExecutionAccess, type ManagedCatalog, type ManagedEvent, type ManagedFileGrant, type ManagedFileReference, type ManagedImageGrant, type ManagedPreview, type ManagedProvider, type ManagedReceipt, type ManagedSettings, type ManagedSession, type ManagedStatus, type ManagedTurnState, type ManagedInboxItem, type ManagedServiceCatalog } from '../services/managedSessions';
-import { applyLivePreview, boundedManagedEvents, managedConversation, managedError, visibleManagedPreview, type LivePreviewState } from './managedConversationModel';
-import { readConversationReadThrough, readManagedConversationUiState, writeConversationReadThrough, writeManagedConversationUiState, type ConversationReadingPosition, type ManagedConversationUiState } from './managedConversationUiState';
+import { applyLivePreview, boundedManagedEvents, managedConversation, managedError, pairManagedActivities, visibleManagedPreview, type LivePreviewState } from './managedConversationModel';
+import { conversationDraftStorageKey, conversationDraftStorageTarget, keepConversationDraftCopy, readConversationDraftCopy,
+  readConversationReadThrough, readManagedConversationUiState, writeConversationDraft, writeConversationReadThrough,
+  writeManagedConversationUiState, type ConversationDraftCopy, type ConversationDraftScope,
+  type ConversationReadingPosition, type ManagedConversationUiState } from './managedConversationUiState';
 import type { ManagedSkill, ManagedSkillReference } from '../services/managedSessions';
 import { WorkspaceFeedback, type WorkspaceIssue } from './WorkspaceFeedback';
 import { BusyIndicator } from '../components/BusyIndicator';
@@ -16,15 +20,19 @@ import { ConversationDetailsPopover } from './ConversationDetailsPopover';
 import { ConversationModelMenu } from './ConversationModelMenu';
 import { ConversationTools } from './ConversationTools';
 import { useConversationCommandMenu } from './ConversationCommandMenu';
+import { ConversationPromptSnippets } from './ConversationPromptSnippets';
+import { ConversationDelivery } from './ConversationDelivery';
+import { isConversationDocument, readConversationDocument } from './conversationDocumentImport';
 import { ConversationQuestions } from './ConversationQuestions';
 import { ConversationFind } from './ConversationFind';
+import { ConversationTurnNavigator } from './ConversationTurnNavigator';
 import { ConversationHistoryDirectory } from './ConversationHistoryDirectory';
 import { ProjectMessageSearch } from './ProjectMessageSearch';
 import { messageReferenceToken, messageReferences, type MessageReference } from './conversationMessageReferences';
 import { locateConversationRequest, type ConversationActionTarget } from '../work/requestLocation';
 import { conversationWorkStatus, type ConversationWorkSnapshot } from '../work/conversationActions';
 import type { NavigationTarget } from '../types';
-import { ConversationPermissionMenu, executionAccessLabel } from './ConversationPermissionMenu';
+import { ConversationPermissionMenu, executionAccessLabel, isConversationAccess } from './ConversationPermissionMenu';
 import type { ExecutorSwitchPreview } from '../services/managedSessions';
 import { ConversationProjectList, type ConversationProjectNavigation, type ConversationSelection } from './ConversationProjectList';
 import { ConversationGitWorkspaceButton } from './ConversationGitWorkspaces';
@@ -41,13 +49,13 @@ import { ManagedConversationSettings } from './ManagedConversationSettings';
 import { ManagedConversationHandoff } from './ManagedConversationHandoff';
 import { ManagedWorkflowArtifactPicker } from './ManagedWorkflowArtifactPicker';
 import { conversationPathKey } from './conversationWorkspaceTarget';
-import { conversationDraftKey, workItemDraftScope } from './workItemConversation';
+import { conversationDraftKey } from './workItemConversation';
 import { failedManagedSubmission, recoveredManagedMessage, retryDraft } from './managedConversationRetry';
 import './WorkspaceConversationPanel.css';
 import '../components/ProductWorkspace.css';
 
 type SidePane = { session: ManagedSession; bringReply: (sessionId: string, sequence: number) => Promise<void> };
-type Props = { active?: boolean; conversationStates?: ConversationWorkSnapshot | null; onAddDirectory?: () => void; projectId: string; includeChildren: boolean; paths: WorkspaceRegistryBinding[]; projectLabels?: ReadonlyMap<string, string>; initialPath?: string; initialSessionId?: string; initialActionTarget?: ConversationActionTarget; initialSelection?: ConversationSelection; initialDraft?: boolean; initialReadingView?: boolean; workItemRequest?: string; projectNavigation?: ConversationProjectNavigation; welcome?: ReactNode; context?: (directory?: ReactNode, showProject?: boolean) => ReactNode; onRevealResult?: (path: string, sessionId: string) => Promise<void>; onOpenWorkflowRun?: (runId: string) => void; onManageSkills?: () => void; onLocationChange?: (target: NavigationTarget) => void; sidePane?: SidePane };
+type Props = { active?: boolean; conversationStates?: ConversationWorkSnapshot | null; onAddDirectory?: () => void; projectId: string; includeChildren: boolean; paths: WorkspaceRegistryBinding[]; projectLabels?: ReadonlyMap<string, string>; initialPath?: string; initialSessionId?: string; initialActionTarget?: ConversationActionTarget; initialMessageSequence?: number; initialSelection?: ConversationSelection; initialDraft?: boolean; initialReadingView?: boolean; workItemRequest?: string; projectNavigation?: ConversationProjectNavigation; welcome?: ReactNode; context?: (directory?: ReactNode, showProject?: boolean) => ReactNode; onRevealResult?: (path: string, sessionId: string) => Promise<void>; onOpenWorkflowRun?: (runId: string) => void; onOpenMission?: (id: string) => void; onManageSkills?: () => void; onLocationChange?: (target: NavigationTarget) => void; sidePane?: SidePane };
 type SessionMenu = ConversationSelection & { trigger: HTMLElement; x: number; y: number };
 type SessionDialog = ConversationSelection & { kind: 'rename' | 'delete'; trigger: HTMLElement };
 
@@ -87,15 +95,59 @@ function ConversationComposerCard({ cardProps, beforeInput, input, children }: {
     {children}
   </div>;
 }
-type Pending = { request_id: string; operation: 'create' | 'send' | 'steer' | 'acp-command' | 'side-chat' | 'native-fork' | 'native-revert'; session_id?: string; expected_turn_id?: string; content?: string; catalog_revision?: string; workspace_root?: string; runtime_provider?: ManagedProvider; runtime_instance_id?: string; project_id?: string; execution_access?: CodexExecutionAccess | ClaudeExecutionAccess; model_id?: string; had_attachments?: boolean; had_references?: boolean; had_diff_comments?: boolean };
+type ComposerSubmission = {
+  text: string;
+  files: ManagedFileReference[];
+  skills: ManagedSkillReference[];
+  comments: DiffComment[];
+  pages: WebComment[];
+  grantId?: string;
+  imageGrantIds?: readonly string[];
+};
+type Pending = { request_id: string; operation: 'create' | 'send' | 'steer' | 'acp-command' | 'side-chat' | 'native-fork' | 'native-revert'; session_id?: string; expected_turn_id?: string; content?: string; catalog_revision?: string; workspace_root?: string; runtime_provider?: ManagedProvider; runtime_instance_id?: string; project_id?: string; execution_access?: CodexExecutionAccess | ClaudeExecutionAccess; model_id?: string; had_attachments?: boolean; had_references?: boolean; had_diff_comments?: boolean;
+  snapshot?: ComposerSubmission;
+  consumedDraft?: boolean;
+  recovery?: boolean;
+};
 const isInboxSubmission = (request: Pending) => request.operation === 'send' || request.operation === 'acp-command';
+function receiptFromLedger(payload: unknown): ManagedReceipt | undefined {
+  if (!payload || typeof payload !== 'object' || !('request_id' in payload) || typeof payload.request_id !== 'string'
+    || !('session' in payload) || !payload.session || typeof payload.session !== 'object'
+    || !('session_id' in payload.session) || typeof payload.session.session_id !== 'string'
+    || !('runtime_provider' in payload.session) || typeof payload.session.runtime_provider !== 'string'
+    || !Object.prototype.hasOwnProperty.call(managedProviderNames, payload.session.runtime_provider)) return;
+  return payload as ManagedReceipt;
+}
 const providerName = (provider: ManagedProvider) => managedProviderNames[provider] ?? provider;
 const directoryName = (path?: string | null) => path?.split(/[\\/]/).filter(Boolean).pop() || path || '';
 function supportsNativeImageInput(provider: ManagedProvider | undefined, reported: boolean | undefined) {
   // The current native grant and request contract is implemented for Codex only.
   return provider === 'personal.codex' && reported === true;
 }
+const maxComposerImages = 4;
+type DraftAccessDefaults = {
+  'personal.codex'?: CodexExecutionAccess;
+  'personal.claude'?: ClaudeExecutionAccess | 'selected_workspace_files';
+  'acp.deepseek-harness'?: NativeExecutionAccess;
+  'acp.opencode'?: Exclude<NativeExecutionAccess, 'workspace_write'>;
+};
+
+function normalizeDraftAccessDefaults(value: unknown): DraftAccessDefaults {
+  if (!value || typeof value !== 'object') return {};
+  return Object.fromEntries(managedCreatableProviders.flatMap(provider => {
+    const access = (value as Record<string, unknown>)[provider];
+    return isConversationAccess(provider, access) ? [[provider, access]] : [];
+  }));
+}
 const pendingKey = (project: string) => `workspace-conversation-pending.v1:${project}`;
+function normalizeBookmarks(value: unknown): Record<string, number[]> {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return {};
+  return Object.fromEntries(Object.entries(value).slice(-200).flatMap(([session, sequences]) => {
+    if (!session.startsWith('managed:') || !Array.isArray(sequences)) return [];
+    return [[session, [...new Set(sequences.filter((item): item is number =>
+      typeof item === 'number' && Number.isSafeInteger(item) && item > 0))].slice(-100)]];
+  }));
+}
 function readPending(project: string): Pending[] {
   try {
     const value = JSON.parse(localStorage.getItem(pendingKey(project)) || 'null') as (Pending & { additional?: unknown }) | null;
@@ -109,6 +161,7 @@ function readPending(project: string): Pending[] {
   } catch { return []; }
 }
 function blocks(held: Pending, request: Pending): boolean {
+  if (held.recovery) return false;
   if ([held.operation, request.operation].some(operation => ['side-chat', 'native-fork', 'native-revert'].includes(operation))) {
     return held.operation === request.operation && held.session_id === request.session_id;
   }
@@ -150,7 +203,7 @@ function SubmittedMessageBubble({ text, image = false }: { text: string; image?:
   </article>;
 }
 
-export function WorkspaceConversationPanel({ active = true, conversationStates, projectId, includeChildren, paths, projectLabels, initialPath, initialSessionId, initialActionTarget, initialSelection, initialDraft, initialReadingView, workItemRequest, projectNavigation, welcome, context, onRevealResult, onOpenWorkflowRun, onManageSkills, onAddDirectory, onLocationChange, sidePane }: Props) {
+export function WorkspaceConversationPanel({ active = true, conversationStates, projectId, includeChildren, paths, projectLabels, initialPath, initialSessionId, initialActionTarget, initialMessageSequence, initialSelection, initialDraft, initialReadingView, workItemRequest, projectNavigation, welcome, context, onRevealResult, onOpenWorkflowRun, onOpenMission, onManageSkills, onAddDirectory, onLocationChange, sidePane }: Props) {
   const [catalog, setCatalog] = useState<ManagedCatalog | null>(null);
   const [selected, setSelected] = useState<ManagedSession | null>(sidePane?.session ?? initialSelection?.session ?? null);
   const [sideSessions, setSideSessions] = useState<Record<string, ManagedSession>>({});
@@ -163,7 +216,9 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
   const findOrigin = useRef<HTMLElement | null>(null);
   const findRequest = useRef(0);
   const [projectSearch, setProjectSearch] = useState(false);
-  const [messageJump, setMessageJump] = useState<MessageReference>();
+  const [messageJump, setMessageJump] = useState<MessageReference | undefined>(() => initialSelection?.messageSequence
+    ? { session_id: initialSelection.session.session_id, sequence: initialSelection.messageSequence }
+    : initialSessionId && initialMessageSequence ? { session_id: initialSessionId, sequence: initialMessageSequence } : undefined);
   const [status, setStatus] = useState<ManagedStatus | null>(null);
   const [executorSwitch, setExecutorSwitch] = useState<ExecutorSwitchPreview & { session: string; advanced: boolean }>();
   const executorMutation = useRef<string | null>(null);
@@ -171,8 +226,9 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
   const [executorChoosing, setExecutorChoosing] = useState(false);
   const [executorRevision, setExecutorRevision] = useState(0);
   const [executorIssue, setExecutorIssue] = useState<{ session: string; message: string }>();
+  const [initialUiState] = useState(() => readManagedConversationUiState(projectId));
   const [provider, setProvider] = useState<ManagedProvider>(() => {
-    const preferred = readManagedConversationUiState(projectId).defaultProvider;
+    const preferred = initialUiState.defaultProvider;
     return managedCreatableProviders.find(id => id === preferred) || 'personal.codex';
   });
   const [path, setPath] = useState(initialPath || paths[0]?.path || '');
@@ -184,11 +240,11 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
     const owner = selected?.project_id || projectId;
     onLocationChange?.({ page: 'builtin-ai', projectId: owner, projectName: projectLabels?.get(owner), workspace: selected?.workspace_ref || path, ...(selected ? { sessionId: selected.session_id } : { newConversation: true }) });
   }, [active, selected, projectId, projectLabels, path, initialSessionId, onLocationChange]);
-  const [codexAccess, setCodexAccess] = useState<CodexExecutionAccess>('text_suggestions');
-  const [claudeAccess, setClaudeAccess] = useState<ClaudeExecutionAccess | 'selected_workspace_files'>('selected_workspace_files');
-  const [harnessAccess, setHarnessAccess] = useState<NativeExecutionAccess>('read_only');
-  const [opencodeAccess, setOpencodeAccess] = useState<Exclude<NativeExecutionAccess, 'workspace_write'>>('read_only');
-  const [opencodeInstance, setOpencodeInstance] = useState(() => readManagedConversationUiState(projectId).defaultOpenCodeInstance || 'acp.opencode');
+  const defaultAccess = useNavigationPreference(
+    `conversation.project-access.v1:${encodeURIComponent(projectId)}`, normalizeDraftAccessDefaults,
+  );
+  const [accessOverrides, setAccessOverrides] = useState<{ path: string; choices: DraftAccessDefaults }>();
+  const [opencodeInstance, setOpencodeInstance] = useState(initialUiState.defaultOpenCodeInstance || 'acp.opencode');
   const [profileReload, setProfileReload] = useState(0);
   const [opencodeProfiles, setOpencodeProfiles] = useState<{ project: string; state: 'loading' | 'ready' | 'error'; items: AcpRuntimeProfile[] }>({ project: projectId, state: 'loading', items: [] });
   useEffect(() => {
@@ -216,15 +272,15 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
     : !opencodeProfiles.items.length ? '没有 OpenCode 原生配置，请到「AI 连接 → 运行环境」添加。'
     : !opencodeProfile ? '所选配置不存在或不再是 OpenCode 原生配置，请核对后主动选择。'
     : !opencodeProfile.enabled ? '所选配置已停用，请启用或主动选择其他配置。' : '';
-  const [drafts, setDrafts] = useState(() => readManagedConversationUiState(projectId).drafts);
-  const [draftFiles, setDraftFiles] = useState(() => readManagedConversationUiState(projectId).draftFiles ?? {});
-  const [draftSkills, setDraftSkills] = useState(() => readManagedConversationUiState(projectId).draftSkills ?? {});
-  const [draftDiffComments, setDraftDiffComments] = useState(() => readManagedConversationUiState(projectId).draftDiffComments ?? {});
-  const [draftWebComments, setDraftWebComments] = useState(() => readManagedConversationUiState(projectId).draftWebComments ?? {});
+  const [drafts, setDrafts] = useState(initialUiState.drafts);
+  const [draftFiles, setDraftFiles] = useState(initialUiState.draftFiles ?? {});
+  const [draftSkills, setDraftSkills] = useState(initialUiState.draftSkills ?? {});
+  const [draftDiffComments, setDraftDiffComments] = useState(initialUiState.draftDiffComments ?? {});
+  const [draftWebComments, setDraftWebComments] = useState(initialUiState.draftWebComments ?? {});
   const [diffJump, setDiffJump] = useState<{ scope: string; comment: DiffComment }>();
   const [browserJump, setBrowserJump] = useState<{ scope: string; tab: `browser:${string}` | 'browser'; jump: WorkspaceBrowserJump }>();
-  const [firstDrafts, setFirstDrafts] = useState(() => readManagedConversationUiState(projectId).firstDrafts ?? {});
-  const [modelSelections, setModelSelections] = useState(() => readManagedConversationUiState(projectId).modelSelections ?? {});
+  const [firstDrafts, setFirstDrafts] = useState(initialUiState.firstDrafts ?? {});
+  const [modelSelections, setModelSelections] = useState(initialUiState.modelSelections ?? {});
   const [workItemDraft, setWorkItemDraft] = useState(workItemRequest);
   const draftRequestFor = (workspace?: string) => workspace && conversationPathKey(workspace) === conversationPathKey(initialPath) ? workItemDraft : undefined;
   const firstDraft = firstDrafts[conversationDraftKey(path, draftRequestFor(path))] ?? '';
@@ -236,8 +292,8 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
   const [missingSteerRequest, setMissingSteerRequest] = useState('');
   const [stopRequestedTurn, setStopRequestedTurn] = useState<{session: string; turn: string} | null>(null);
   const [fileGrant, setFileGrant] = useState<{ session: string; value: ManagedFileGrant } | null>(null);
-  const [imageGrant, setImageGrant] = useState<{ session: string; value: ManagedImageGrant } | null>(null);
-  const imageGrantRef = useRef<{ session: string; value: ManagedImageGrant } | null>(null);
+  const [imageGrants, setImageGrants] = useState<Record<string, ManagedImageGrant[]>>({});
+  const imageGrantsRef = useRef(imageGrants);
   const imageRequest = useRef(false);
   const [imageBusy, setImageBusy] = useState(false);
   const [attachmentIssue, setAttachmentIssue] = useState('');
@@ -246,11 +302,13 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
   const [issue, setIssue] = useState<WorkspaceIssue | null>(null);
   const [notice, setNotice] = useState('');
   const [unresolvedCreate, setUnresolvedCreate] = useState<string>();
+  const reconcilingRequests = useRef(new Set<string>());
   const [contextReadback, setContextReadback] = useState<{ session: string; text: string } | null>(null);
   const contextReadSequence = useRef(0);
   const [retryChoice, setRetryChoice] = useState('');
   const [messageDraft, setMessageDraft] = useState<{ session: string; content: string; mode: 'edit' | 'quote'; hadAttachments?: boolean; hadReferences?: boolean; imageItem?: ManagedInboxItem } | null>(null);
   const [stateWarning, setStateWarning] = useState('');
+  const [readbackHealth, setReadbackHealth] = useState<{ session: string; statusFailed: boolean; eventsFailed: boolean }>();
   const [reload, setReload] = useState(0);
   const [refresh, setRefresh] = useState(0);
   const [loadedSession, setLoadedSession] = useState('');
@@ -264,9 +322,14 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
   const [deleted, setDeleted] = useState(false);
   const [rowMenu, setRowMenu] = useState<SessionMenu | null>(null);
   const [rowDialog, setRowDialog] = useState<SessionDialog | null>(null);
+  const [deliveryDialog, setDeliveryDialog] = useState<{ session: string; title: string }>();
   const [rename, setRename] = useState('');
   const [settingsSession, setSettingsSession] = useState(initialSelection?.details ? initialSelection.session.session_id : '');
   const [handoffSource, setHandoffSource] = useState('');
+  const [expandedQueueSession, setExpandedQueueSession] = useState<string>();
+  const [showPromptSnippets, setShowPromptSnippets] = useState(false);
+  const exportInProgress = useRef(false);
+  const [handoffCompaction, setHandoffCompaction] = useState(false);
   const [handoffBoundary, setHandoffBoundary] = useState<{ turn: string; sequence: number }>();
   const [artifactPicker, setArtifactPicker] = useState<{ source: ManagedEvent; trigger: HTMLButtonElement } | null>(null);
   const [turnState, setTurnState] = useState<{ session: string; value: ManagedTurnState } | null>(null);
@@ -289,6 +352,8 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
   const [awaitingStart, setAwaitingStart] = useState<{session: string; after: number; request?: string; turn?: string | null} | null>(null);
   const panel = useRef<HTMLElement>(null);
   const draftInput = useRef<HTMLTextAreaElement>(null);
+  const documentPicker = useRef<HTMLInputElement>(null);
+  const documentRead = useRef(false);
   const rowMenuElement = useRef<HTMLDivElement>(null);
   const actionOrigin = useRef<HTMLElement>(null);
   const pinFocus = useRef<{ sessionId: string; pinned: boolean; trigger: HTMLElement | null }>(null);
@@ -321,8 +386,10 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
   const log = useRef<HTMLDivElement>(null);
   const follow = useRef(true);
   const lastScrollTop = useRef(0);
-  const uiState = useRef<ManagedConversationUiState | null>(null);
-  if (uiState.current === null) uiState.current = readManagedConversationUiState(projectId);
+  const uiState = useRef<ManagedConversationUiState>(initialUiState);
+  const draftWrites = useRef(new Map<string, { scope: ConversationDraftScope; id: string; content: string; base: string }>());
+  const draftTimer = useRef<number | undefined>(undefined);
+  const [draftCopy, setDraftCopy] = useState<ConversationDraftCopy>();
   const hydratedSession = useRef('');
   const readingTimer = useRef<number | null>(null);
   const pendingReading = useRef<(ConversationReadingPosition & { sessionId: string }) | null>(null);
@@ -330,6 +397,11 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
   const historyVersion = useRef(0);
   const historyMode = useRef({ session: '', past: false });
   const selectedId = selected?.session_id;
+  const bookmarks = useNavigationPreference(
+    `workspace-conversation-bookmarks.v1:${encodeURIComponent(projectId)}`,
+    normalizeBookmarks,
+  );
+  const selectedBookmarks = selectedId ? bookmarks.value[selectedId] : undefined;
   const currentConversation = useRef(selectedId);
   currentConversation.current = selectedId;
   const executorOptions = status?.session.session_id === selectedId ? status?.executor_switch : undefined;
@@ -427,10 +499,18 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
     return () => observer.disconnect();
   }, [startInHistory]);
   const selectedGrant = fileGrant?.session === selectedId ? fileGrant?.value : undefined;
-  const selectedImage = imageGrant?.session === selectedId ? imageGrant?.value : undefined;
-  const pendingCreate = pending.find(request => request.operation === 'create');
+  const selectedImages = selectedId ? imageGrants[selectedId] ?? [] : [];
+  const selectedImage = selectedImages[0];
+  const pendingCreate = pending.find(request => request.operation === 'create' && !request.recovery);
   const pendingPath = pendingCreate && paths.find(item => conversationPathKey(item.path) === conversationPathKey(pendingCreate.workspace_root))?.path;
   const currentPath = pendingPath || (paths.some(item => item.path === path) ? path : paths[0]?.path || '');
+  const ownsCurrentPath = Boolean(projectId && paths.find(row => row.path === currentPath)?.project_id === projectId);
+  const projectAccess = ownsCurrentPath ? defaultAccess.value : {};
+  const accessChoices = accessOverrides?.path === currentPath ? accessOverrides.choices : {};
+  const codexAccess = accessChoices['personal.codex'] ?? projectAccess['personal.codex'] ?? 'text_suggestions';
+  const claudeAccess = accessChoices['personal.claude'] ?? projectAccess['personal.claude'] ?? 'selected_workspace_files';
+  const harnessAccess = accessChoices['acp.deepseek-harness'] ?? projectAccess['acp.deepseek-harness'] ?? 'read_only';
+  const opencodeAccess = accessChoices['acp.opencode'] ?? projectAccess['acp.opencode'] ?? 'read_only';
   const draftModelKey = provider === 'personal.codex' ? `draft:${conversationPathKey(currentPath)}`
     : `draft:${provider}:${provider === 'acp.opencode' ? opencodeInstance : ''}:${conversationPathKey(currentPath)}`;
   const workspaceKey = selectedId || `draft:${currentPath}`;
@@ -444,10 +524,17 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
   const hasSendableContext = Boolean(selectedSkillReferences.length || hasReviewComments);
   const currentFileDraft = useRef(fileDraftKey);
   currentFileDraft.current = fileDraftKey;
+  const activeTextDraftKey = selectedId ? conversationDraftStorageKey(projectId, 'drafts', selectedId)
+    : conversationDraftStorageKey(projectId, 'firstDrafts', conversationDraftKey(currentPath, draftRequestFor(currentPath)));
+  const currentTextDraft = useRef(activeTextDraftKey);
+  currentTextDraft.current = activeTextDraftKey;
+  const recoverableDraft = pending.find(request => request.recovery && (selectedId
+    ? request.session_id === selectedId
+    : request.operation === 'create' && `file-draft:${conversationDraftKey(request.workspace_root, request.request_id)}` === fileDraftKey));
   const workspace = workspaceStates[workspaceKey] ?? emptyConversationWorkspace;
   const setWorkspace = (next: ConversationWorkspaceState) => setWorkspaceStates(current => ({ ...current, [workspaceKey]: next }));
   const pendingDelivery = selectedId
-    ? pending.find(request => ['send', 'steer'].includes(request.operation) && (!request.session_id || request.session_id === selectedId))
+    ? pending.find(request => !request.recovery && ['send', 'steer', 'acp-command'].includes(request.operation) && (!request.session_id || request.session_id === selectedId))
     : undefined;
   const uncheckedDelivery = pendingDelivery?.request_id === transportRequest?.request_id ? undefined : pendingDelivery;
   const pendingSideChat = pending.find(request => request.operation === 'side-chat' && request.session_id === selectedId);
@@ -466,9 +553,7 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
     document.addEventListener('pointerdown', dismiss);
     return () => document.removeEventListener('pointerdown', dismiss);
   }, [createSettings, compact]);
-  const draft = selectedId
-    ? (pendingDelivery?.session_id === selectedId ? pendingDelivery.content || '' : drafts[selectedId] ?? '')
-    : '';
+  const draft = selectedId ? drafts[selectedId] ?? '' : '';
   const selectedEvents = events[0]?.session_id === selectedId ? events : emptyEvents;
   const projection = useMemo(() => managedConversation(selectedEvents), [selectedEvents]);
   const results = useMemo(() => conversationResults(projection.entries), [projection.entries]);
@@ -493,6 +578,11 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
   const control = turnState && turnState.session === selectedId ? turnState.value : null;
   const turnFailure = control?.outcome === 'turn.failed' ? control.failure : null;
   const view = { ...projection, activeTurn: control?.active_turn ?? projection.activeTurn, outcome: control?.outcome ?? projection.outcome };
+  const activity = useMemo(() => {
+    const { pairs } = pairManagedActivities(projection.entries);
+    return projection.entries.filter(row => row.event.event_type === 'tool.started'
+      && row.event.payload.activity_id && !pairs.has(row.sequence));
+  }, [projection.entries]);
   const visibleSequence = selectedEvents[selectedEvents.length - 1]?.sequence ?? 0;
   const replyTurn = view.activeTurn || (control?.outcome === 'turn.completed' && control.as_of_sequence > visibleSequence
     ? control.turn_id ?? '' : '');
@@ -644,19 +734,23 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
     setRevertEdit(undefined);
     setHandoffSource(value => value === selectedId ? value : '');
     setArtifactPicker(value => value?.source.session_id === selectedId ? value : null);
-    const held = imageGrantRef.current;
-    if (held && held.session !== selectedId) {
-      imageGrantRef.current = null;
-      setImageGrant(null);
-      void managedSessions.releaseImage(held.session, held.value.id).catch(() => {});
-    }
   }, [selectedId]);
 
   useEffect(() => { alive.current = true; return () => { alive.current = false; }; }, []);
-  useEffect(() => () => {
-    const held = imageGrantRef.current;
-    if (held) void managedSessions.releaseImage(held.session, held.value.id).catch(() => {});
+  useEffect(() => {
+    const refresh = () => setReload(value => value + 1);
+    window.addEventListener('conversation:archived', refresh);
+    return () => window.removeEventListener('conversation:archived', refresh);
   }, []);
+  useEffect(() => () => {
+    const pendingImageIds = new Set(readPending(projectId).filter(request => !request.recovery)
+      .flatMap(request => request.snapshot?.imageGrantIds ?? []));
+    for (const [session, images] of Object.entries(imageGrantsRef.current)) {
+      for (const image of images) {
+        if (!pendingImageIds.has(image.id)) void managedSessions.releaseImage(session, image.id).catch(() => {});
+      }
+    }
+  }, [projectId]);
   useEffect(() => {
     if (path !== currentPath) setPath(currentPath);
   }, [path, currentPath]);
@@ -673,6 +767,8 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
   useEffect(() => {
     const onStorage = (event: StorageEvent) => {
       if (event.key === null || event.key === pendingKey(projectId)) setPending(readPending(projectId));
+      const target = event.key && conversationDraftStorageTarget(projectId, event.key);
+      if (target && !draftWrites.current.has(event.key!)) applyDraftText(target.scope, target.id, event.newValue ?? '');
     };
     window.addEventListener('storage', onStorage);
     return () => window.removeEventListener('storage', onStorage);
@@ -683,18 +779,44 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
       if (project !== projectId) return;
       if (!state) { setPending(readPending(projectId)); return; }
       if (state === uiState.current) return;
-      uiState.current = state;
-      setDrafts(state.drafts);
+      uiState.current = { ...state, drafts: uiState.current.drafts, firstDrafts: uiState.current.firstDrafts };
       setDraftFiles(state.draftFiles ?? {});
       setDraftSkills(state.draftSkills ?? {});
       setDraftDiffComments(state.draftDiffComments ?? {});
       setDraftWebComments(state.draftWebComments ?? {});
-      setFirstDrafts(state.firstDrafts ?? {});
       setModelSelections(state.modelSelections ?? {});
     }
     window.addEventListener('himind-conversation-local-change', sync);
     return () => window.removeEventListener('himind-conversation-local-change', sync);
   }, [projectId]);
+  useEffect(() => {
+    function syncDraft(event: Event) {
+      const { key, content } = (event as CustomEvent<{ key: string; content: string }>).detail;
+      const target = conversationDraftStorageTarget(projectId, key);
+      if (target) applyDraftText(target.scope, target.id, content);
+    }
+    function onVisibility() { if (document.hidden) flushDrafts(); }
+    window.addEventListener('himind-conversation-draft-change', syncDraft);
+    window.addEventListener('pagehide', flushDrafts);
+    document.addEventListener('visibilitychange', onVisibility);
+    return () => {
+      window.removeEventListener('himind-conversation-draft-change', syncDraft);
+      window.removeEventListener('pagehide', flushDrafts);
+      document.removeEventListener('visibilitychange', onVisibility);
+      flushDrafts();
+    };
+  }, [projectId]);
+  useEffect(() => () => { flushDrafts(); }, [selectedId, fileDraftKey]);
+  useEffect(() => {
+    const refreshCopy = () => setDraftCopy(readConversationDraftCopy(activeTextDraftKey));
+    const onStorage = (event: StorageEvent) => {
+      if (event.key === null || event.key?.startsWith(`${activeTextDraftKey}:copy:`)) refreshCopy();
+    };
+    refreshCopy();
+    window.addEventListener('storage', onStorage);
+    return () => window.removeEventListener('storage', onStorage);
+  }, [activeTextDraftKey]);
+
   function publishLocalChange(state?: ManagedConversationUiState) {
     window.dispatchEvent(new CustomEvent('himind-conversation-local-change', { detail: { project: projectId, state } }));
   }
@@ -708,14 +830,21 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
     if (alive.current) setPending(value);
     publishLocalChange();
   }
-  function stagePending(request: Pending): boolean {
+  function stagePending(request: Pending, replaceRecovery?: string): boolean {
     const current = readPending(projectId);
     if (current.some(held => blocks(held, request))) {
       if (alive.current) setPending(current);
       return false;
     }
-    savePending([...current, request]);
+    savePending([...current.filter(held => !held.recovery || held.request_id !== replaceRecovery), request]);
     return true;
+  }
+
+  function markReadback(session: string, field: 'statusFailed' | 'eventsFailed', failed: boolean) {
+    setReadbackHealth(current => {
+      const scoped = current?.session === session ? current : { session, statusFailed: false, eventsFailed: false };
+      return scoped[field] === failed && current === scoped ? current : { ...scoped, [field]: failed };
+    });
   }
   function clearPending(request: Pending): boolean {
     const current = readPending(projectId);
@@ -724,11 +853,24 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
     return true;
   }
 
+  function keepForRecovery(request: Pending, restoreEmptyDraft = true) {
+    const current = readPending(projectId);
+    if (!current.some(item => item.request_id === request.request_id && !item.recovery)) return;
+    if (!request.consumedDraft && !request.snapshot) { clearPending(request); return; }
+    const recovery = { ...request, recovery: true };
+    savePending(current.map(item => item.request_id === request.request_id ? recovery : item));
+    if (restoreEmptyDraft && request.session_id && request.consumedDraft && request.content
+      && !request.had_references && !request.had_attachments && !uiState.current.drafts[request.session_id]) {
+      saveDraft(request.session_id, request.content);
+      if (flushDrafts()) clearPending(recovery);
+    }
+  }
+
   function updateUiState(update: (state: ManagedConversationUiState) => ManagedConversationUiState) {
     const next = update(uiState.current || readManagedConversationUiState(projectId));
     uiState.current = next;
     try {
-      writeManagedConversationUiState(projectId, next);
+      writeManagedConversationUiState(projectId, next, localStorage, false);
       publishLocalChange(next);
       if (alive.current) setStateWarning('');
     } catch {
@@ -745,21 +887,126 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
       reading: { ...state.reading, [reading.sessionId]: { top: reading.top, follow: reading.follow, anchor: reading.anchor, offset: reading.offset } },
     }));
   }
+  function applyDraftText(scope: ConversationDraftScope, id: string, content: string) {
+    const state = uiState.current;
+    const current = state[scope] ?? {};
+    const retainEmpty = scope === 'firstDrafts' && id.startsWith('work-item:wi-');
+    if (current[id] === (content || retainEmpty ? content : undefined)) return;
+    const { [id]: _previous, ...next } = current;
+    if (content || retainEmpty) Object.defineProperty(next, id, { value: content, enumerable: true, configurable: true });
+    uiState.current = { ...state, [scope]: next };
+    if (alive.current) (scope === 'drafts' ? setDrafts : setFirstDrafts)(next);
+  }
+  function flushDrafts() {
+    window.clearTimeout(draftTimer.current);
+    draftTimer.current = undefined;
+    if (!draftWrites.current.size) return true;
+    let conflict = false;
+    for (const [key, draft] of draftWrites.current) {
+      try {
+        const stored = localStorage.getItem(key);
+        if (stored !== null && stored !== draft.base && stored !== draft.content) {
+          if (draft.content) {
+            const copy = keepConversationDraftCopy(key, draft.content);
+            if (alive.current && key === currentTextDraft.current) setDraftCopy(copy);
+          }
+          draftWrites.current.delete(key);
+          applyDraftText(draft.scope, draft.id, stored);
+          conflict = true;
+          continue;
+        }
+        writeConversationDraft(projectId, draft.scope, draft.id, draft.content);
+        draftWrites.current.delete(key);
+      } catch { /* Keep the value in memory and allow the next flush to retry. */ }
+    }
+    const saved = draftWrites.current.size === 0;
+    if (alive.current) setStateWarning(saved ? '' : '草稿未能保存到本机。请保留窗口并检查存储空间。');
+    return saved && !conflict;
+  }
+  function saveDraftText(scope: ConversationDraftScope, id: string, value: string) {
+    const content = value.slice(0, 32_000);
+    const previous = uiState.current[scope]?.[id] ?? '';
+    if (previous === content) return;
+    const key = conversationDraftStorageKey(projectId, scope, id);
+    const base = draftWrites.current.get(key)?.base ?? previous;
+    applyDraftText(scope, id, content);
+    draftWrites.current.set(key, { scope, id, content, base });
+    window.clearTimeout(draftTimer.current);
+    draftTimer.current = window.setTimeout(flushDrafts, 125);
+    window.dispatchEvent(new CustomEvent('himind-conversation-draft-change', { detail: { key, content } }));
+  }
   function saveDraft(sessionId: string, value: string) {
-    const { [sessionId]: previous, ...otherDrafts } = uiState.current?.drafts ?? {};
-    if (previous === value) return;
-    const next = value ? { ...otherDrafts, [sessionId]: value } : otherDrafts;
-    updateUiState(state => ({ ...state, drafts: next }));
-    if (alive.current) setDrafts(next);
+    saveDraftText('drafts', sessionId, value);
   }
   function saveFirstDraft(workspace: string, value: string, requestId = draftRequestFor(workspace)) {
     const key = conversationDraftKey(workspace, requestId);
     if (!key) return;
-    const next = { ...uiState.current?.firstDrafts };
-    if (value || workItemDraftScope(requestId)) next[key] = value;
-    else delete next[key];
-    updateUiState(state => ({ ...state, firstDrafts: next }));
-    if (alive.current) setFirstDrafts(next);
+    saveDraftText('firstDrafts', key, value);
+  }
+
+  function consumeComposerText(request: Pending, scope: ConversationDraftScope, id: string) {
+    if (!request.consumedDraft) return;
+    saveDraftText(scope, id, '');
+    if (!flushDrafts()) {
+      keepForRecovery(request);
+      throw new Error('无法保存草稿，请检查本机存储后再发送。');
+    }
+  }
+
+  function captureSubmission(key: string, content: string, grantId?: string, imageGrantIds?: readonly string[]): ComposerSubmission {
+    const state = uiState.current;
+    return {
+      text: content,
+      files: state?.draftFiles?.[key] ?? [],
+      skills: state?.draftSkills?.[key] ?? [],
+      comments: state?.draftDiffComments?.[key] ?? [],
+      pages: state?.draftWebComments?.[key] ?? [],
+      grantId, imageGrantIds,
+    };
+  }
+
+  function clearSubmissionReferences(key: string, snapshot: ComposerSubmission) {
+    if (snapshot.files.length) saveDraftFiles(key, []);
+    if (snapshot.skills.length) saveDraftSkills(key, []);
+    if (snapshot.comments.length) saveDiffComments(key, []);
+    if (snapshot.pages.length) saveWebComments(key, []);
+  }
+
+  function restoreSubmission(request: Pending) {
+    if (!request.recovery || !readPending(projectId).some(item => item.request_id === request.request_id && item.recovery)) return;
+    const scope = request.session_id ? 'drafts' : 'firstDrafts';
+    const id = request.session_id ?? conversationDraftKey(request.workspace_root, request.request_id);
+    const current = uiState.current?.[scope]?.[id] ?? '';
+    const text = request.snapshot ? formatReviewMessage(request.snapshot.text, request.snapshot.comments, request.snapshot.pages) : request.content ?? '';
+    const next = retryDraft(current, text, true);
+    if (next.state !== 'ready') { setNotice('草稿空间不足，请先处理当前草稿。'); return; }
+    saveDraftText(scope, id, text ? next.content : current);
+    const key = request.session_id ?? `file-draft:${id}`;
+    if (request.snapshot && !current && !uiState.current.draftFiles?.[key]?.length && !uiState.current.draftSkills?.[key]?.length) {
+      if (request.snapshot.files.length) saveDraftFiles(key, request.snapshot.files);
+      if (request.snapshot.skills.length && (request.session_id ? composerProvider : provider) === 'personal.codex') {
+        saveDraftSkills(key, request.snapshot.skills);
+      }
+    }
+    if (!flushDrafts()) return;
+    clearPending(request);
+    if (request.had_attachments || request.had_references || request.snapshot?.files.length || request.snapshot?.skills.length) {
+      setNotice('已取回原消息。发送前请核对引用和附件。');
+    }
+    draftInput.current?.focus();
+  }
+
+  function mergeDraftCopy(copy: ConversationDraftCopy) {
+    const target = conversationDraftStorageTarget(projectId, currentTextDraft.current);
+    if (!target || !copy.key.startsWith(`${currentTextDraft.current}:copy:`)) return;
+    const current = uiState.current[target.scope]?.[target.id] ?? '';
+    const merged = retryDraft(current, copy.content, true);
+    if (merged.state !== 'ready') { setNotice('草稿空间不足，请先处理当前草稿。'); return; }
+    saveDraftText(target.scope, target.id, merged.content);
+    if (!flushDrafts()) return;
+    try { localStorage.removeItem(copy.key); }
+    catch { setStateWarning('已保存合并草稿。另一份草稿暂时无法移除。'); }
+    setDraftCopy(readConversationDraftCopy(currentTextDraft.current));
   }
 
   function saveDraftFiles(key: string, files: ManagedFileReference[]) {
@@ -957,6 +1204,8 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
     let historyRevision = 0;
     let subscribed = false;
     let readingNow = false;
+    let eventFailures = 0;
+    let statusFailures = 0;
     let dirty = false;
     let unlisten: (() => void) | undefined;
     let stopPreview: (() => void) | undefined;
@@ -1006,7 +1255,14 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
     function wake() {
       if (dirty) return;
       dirty = true;
-      if (!readingNow) schedule(activeTurn ? 60 : 16);
+      if (!readingNow && !eventFailures) schedule(activeTurn ? 60 : 16);
+    }
+    function wakeAfterConnection() {
+      eventFailures = 0;
+      statusFailures = 0;
+      readCount = 0;
+      dirty = true;
+      if (!readingNow) schedule(0);
     }
     function wakePreview() {
       if (cancelled || !activeRef.current || document.hidden || historyMode.current.past) return;
@@ -1049,16 +1305,19 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
           setRefresh(value => value + 1);
           return;
         }
-        setStatus(next);
+        statusFailures = 0;
+        markReadback(selectedId!, 'statusFailed', false);
+        setStatus(current => current?.session.session_id === selectedId
+          && (current.turn_state?.as_of_sequence ?? 0) > (next.turn_state?.as_of_sequence ?? 0) ? current : next);
         setSelected(current => current?.session_id === next.session.session_id
           && (current.runtime_provider !== next.session.runtime_provider || current.provider_session_id !== next.session.provider_session_id)
           ? next.session : current);
         observeTurn(selectedId!, next.turn_state);
         if (next.turn_state) activeTurn = next.turn_state.active_turn;
-      } catch (reason) {
+      } catch {
         if (!cancelled && executorRevisionAtRead === executorReadRevision.current) {
-          setStatus(null);
-          setIssue(managedError(reason));
+          statusFailures += 1;
+          markReadback(selectedId!, 'statusFailed', true);
         }
       } finally {
         statusReading = false;
@@ -1076,9 +1335,11 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
       try {
         // Capability reads and event catch-up have separate latency. A slow
         // status snapshot must not prevent the next event page or preview.
-        if (Date.now() - readCount >= (refreshStatus ? 250 : activeTurn || historyMode.current.past ? 1000 : 5000)) {
+        const statusDelay = statusFailures ? Math.min(8000, 250 * 2 ** Math.min(statusFailures, 5))
+          : refreshStatus ? 250 : activeTurn || historyMode.current.past ? 1000 : 5000;
+        if (Date.now() - readCount >= statusDelay) {
           void pollStatus();
-        } else if (refreshStatus && !statusReading) {
+        } else if (refreshStatus && !statusReading && !statusFailures) {
           statusRetry = true;
         }
         let more = false;
@@ -1146,13 +1407,18 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
         // Cursor reads are single-flight. Slow catch-up also covers writes by a
         // companion process and lost wakeups during registration or suspension.
         delay = more ? 100 : subscribed ? (activeTurn ? 1000 : 2500) : activeTurn ? 300 : 1000;
-      } catch (reason) {
+        eventFailures = 0;
+        markReadback(selectedId!, 'eventsFailed', false);
+        if (statusFailures) delay = Math.min(delay, Math.min(8000, 250 * 2 ** Math.min(statusFailures, 5)));
+      } catch {
         if (cancelled) return;
-        setPreview(null);
-        setIssue(managedError(reason));
+        eventFailures += 1;
+        markReadback(selectedId!, 'eventsFailed', true);
+        delay = Math.min(8000, 250 * 2 ** Math.min(eventFailures, 5));
       } finally {
         readingNow = false;
-        if (dirty) schedule(60);
+        if (eventFailures) schedule(delay);
+        else if (dirty) schedule(60);
         else if (statusRetry) {
           dirty = true;
           schedule(250);
@@ -1172,6 +1438,7 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
       stopPreview = stop;
     }).catch(() => {});
     document.addEventListener('visibilitychange', wake);
+    window.addEventListener('online', wakeAfterConnection);
     void poll();
     return () => {
       cancelled = true;
@@ -1182,6 +1449,7 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
       unlisten?.();
       stopPreview?.();
       document.removeEventListener('visibilitychange', wake);
+      window.removeEventListener('online', wakeAfterConnection);
     };
   }, [selectedId, refresh]);
   useLayoutEffect(() => {
@@ -1233,15 +1501,25 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
       || (operation === 'acp-command' && receipt.operation !== 'acp_command' && receipt.inbox_item?.native_command !== 'acp')
       || (operation === 'create' && (
         (request.runtime_provider && receipt.session.runtime_provider !== request.runtime_provider)
-        || (request.workspace_root && conversationPathKey(receipt.session.workspace_ref) !== conversationPathKey(request.workspace_root))))
-      || !clearPending(request)) return false;
+        || (request.workspace_root && conversationPathKey(receipt.session.workspace_ref) !== conversationPathKey(request.workspace_root))))) return false;
+    const firstSubmission = operation === 'create' && request.snapshot && receipt.session.runtime_provider !== 'himind.builtin';
+    const current = readPending(projectId);
+    if (!current.some(item => item.request_id === request.request_id && !item.recovery)) return false;
+    if (firstSubmission) {
+      savePending(current.map(item => item.request_id === request.request_id
+        ? { ...item, operation: 'send', session_id: receipt.session.session_id, recovery: true } : item));
+    } else if (!clearPending(request)) return false;
+    const isCurrentSession = currentConversation.current === receipt.session.session_id;
+    const draftKey = conversationDraftKey(request.workspace_root, request.request_id);
+    const shouldOpenCreated = operation === 'create' && alive.current && !currentConversation.current
+      && currentFileDraft.current === `file-draft:${draftKey}`;
     if (operation === 'create' && receipt.session.runtime_provider === 'himind.builtin') {
       setNotice('已核对原请求，可以新建对话。');
       return true;
     }
     if (operation === 'steer') {
-      if (uiState.current?.drafts[receipt.session.session_id] === request.content) saveDraft(receipt.session.session_id, '');
-      if (alive.current && receipt.session.session_id === selectedId) {
+      if (!request.consumedDraft && uiState.current?.drafts[receipt.session.session_id] === request.content) saveDraft(receipt.session.session_id, '');
+      if (alive.current && isCurrentSession) {
         focusComposerAfterSteer.current = true;
         setNotice('已追加到原轮次。');
         setRefresh(value => value + 1);
@@ -1250,8 +1528,8 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
     }
     if (operation === 'acp-command') {
       commands.clearAcpSelection(receipt.session.session_id);
-      if (uiState.current?.drafts[receipt.session.session_id] === request.content) saveDraft(receipt.session.session_id, '');
-      if (alive.current && selectedId === receipt.session.session_id) {
+      if (!request.consumedDraft && uiState.current?.drafts[receipt.session.session_id] === request.content) saveDraft(receipt.session.session_id, '');
+      if (alive.current && isCurrentSession) {
         setNotice('指令已提交');
         setRefresh(value => value + 1);
         conversationWake.current?.();
@@ -1259,17 +1537,10 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
       return true;
     }
     if (operation === 'send') {
-      const held = imageGrantRef.current;
-      if (request.had_attachments && held?.session === receipt.session.session_id) {
-        imageGrantRef.current = null;
-        setImageGrant(null);
-      }
-      saveDraft(receipt.session.session_id, '');
-      saveDraftFiles(receipt.session.session_id, []);
-      saveDraftSkills(receipt.session.session_id, []);
-      if (request.had_diff_comments) {
-        saveDiffComments(receipt.session.session_id, []);
-        saveWebComments(receipt.session.session_id, []);
+      if (request.snapshot?.imageGrantIds?.length) {
+        const session = receipt.session.session_id;
+        storeImageGrants(session, (imageGrantsRef.current[session] ?? [])
+          .filter(image => !request.snapshot?.imageGrantIds?.includes(image.id)));
       }
       updateUiState(state => ({ ...state,
         lastSubmission: { ...state.lastSubmission, [receipt.session.session_id]: {
@@ -1281,16 +1552,20 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
           ...(request.had_references ? { hadReferences: true } : {}),
         } },
       }));
-      setRetryChoice('');
+      if (isCurrentSession) setRetryChoice('');
       setSubmittedMessage(current => current?.request === request.request_id
         ? { ...current, providerRequest: receipt.provider_request_id, turn: receipt.turn_id } : current);
     }
     if (operation === 'create') {
-      const draftKey = conversationDraftKey(request.workspace_root, request.request_id);
       const latestDraft = request.workspace_root ? uiState.current?.firstDrafts?.[draftKey] : undefined;
-      const restoredDraft = latestDraft ?? request.content;
-      if (restoredDraft !== undefined) saveDraft(receipt.session.session_id, restoredDraft);
-      if (request.workspace_root && latestDraft !== undefined) saveFirstDraft(request.workspace_root, '', request.request_id);
+      const restoredDraft = latestDraft ?? (request.snapshot ? undefined : request.content);
+      if (restoredDraft !== undefined && !uiState.current?.drafts[receipt.session.session_id]) {
+        saveDraft(receipt.session.session_id, restoredDraft);
+        if (flushDrafts() && request.workspace_root && latestDraft !== undefined) {
+          saveFirstDraft(request.workspace_root, '', request.request_id);
+          flushDrafts();
+        }
+      }
       if (request.workspace_root) {
         const key = `file-draft:${draftKey}`;
         const files = uiState.current?.draftFiles?.[key];
@@ -1317,28 +1592,28 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
       if (request.model_id) {
         rememberSessionModel(receipt.session.session_id, receipt.session.runtime_provider, request.model_id);
       }
-      updateUiState(state => ({ ...state, selectedSessionId: receipt.session.session_id }));
+      if (shouldOpenCreated) updateUiState(state => ({ ...state, selectedSessionId: receipt.session.session_id }));
     }
     if (!alive.current) return true;
     if (operation === 'create') {
+      setReload(value => value + 1);
+      if (!shouldOpenCreated) return true;
       setWorkItemDraft(undefined);
       targetSelectionHandled.current = true;
-      setCodexAccess('text_suggestions');
-      setClaudeAccess('selected_workspace_files');
-      setHarnessAccess('read_only');
+      setAccessOverrides(undefined);
       setSearch(''); setQuery(''); setArchived(false); setDeleted(false);
       setCreateSettings(false);
       focusComposerAfterCreate.current = true;
       if (!historyCanDock) setCompactHistoryOpen(false);
       setSelected(receipt.session);
-      setReload(value => value + 1);
     }
-    else if (receipt.delivery_state !== 'queued' && (receipt.session.session_id === selectedId || uiState.current?.selectedSessionId === receipt.session.session_id)) {
+    else if (receipt.delivery_state !== 'queued' && (isCurrentSession || currentConversation.current === undefined
+      && uiState.current?.selectedSessionId === receipt.session.session_id)) {
       setAwaitingStart({session:receipt.session.session_id,after:events[events.length - 1]?.sequence || 0,request:receipt.provider_request_id,turn:receipt.turn_id});
     }
-    setNotice('');
+    if (operation === 'create' || isCurrentSession) setNotice('');
     if (operation === 'send') {
-      if (selectedId === receipt.session.session_id) conversationWake.current?.();
+      if (isCurrentSession) conversationWake.current?.();
     } else {
       setRefresh(value => value + 1);
     }
@@ -1346,10 +1621,12 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
   }
   async function showRequestFailure(request: Pending, reason: unknown) {
     const issue = managedError(reason);
-    if (alive.current) setIssue(issue);
-    if (request.operation === 'send' && /SESSION_SWITCH_(DRAIN_QUEUE|ATTACHMENTS_REQUIRE_RESELECT|CREATE_PENDING|HANDOFF_TOO_LONG|BINDING_CHANGED|SELECTION_CHANGED)/.test(issue.detail)) {
+    const visibleScope = () => request.session_id ? currentConversation.current === request.session_id
+      : !currentConversation.current && currentFileDraft.current === `file-draft:${conversationDraftKey(request.workspace_root, request.request_id)}`;
+    if (request.operation === 'send' && /SESSION_SWITCH_(DRAIN_QUEUE|ATTACHMENTS_REQUIRE_RESELECT|CREATE_PENDING|HANDOFF_TOO_LONG|HANDOFF_HISTORY_CHANGED|BINDING_CHANGED|SELECTION_CHANGED)/.test(issue.detail)) {
       setSubmittedMessage(current => current?.request === request.request_id ? undefined : current);
-      clearPending(request);
+      keepForRecovery(request);
+      if (alive.current && visibleScope()) setIssue(issue);
       setRefresh(value => value + 1);
       return;
     }
@@ -1369,16 +1646,21 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
         return;
       }
       // Only a durable rejection can unblock another submission.
-      if ('request' in result && result.request.request_id === request.request_id && result.request.state === 'rejected' && clearPending(request) && request.operation !== 'create' && alive.current) {
+      if ('request' in result && result.request.request_id === request.request_id && ['rejected', 'canceled'].includes(result.request.state)) {
+        keepForRecovery(request);
+        if (!alive.current || !visibleScope()) return;
+        setIssue(issue);
+        if (request.operation === 'create') return;
         if (request.operation === 'steer') focusComposerAfterSteer.current = true;
         setNotice(request.operation === 'steer' ? '追加未被接受，草稿已保留。请核对当前轮次。' : '消息未被接受，草稿已保留。编辑后可重新发送。');
       }
     } catch {
       // Keep the pending receipt for manual reconciliation.
     }
+    if (alive.current && visibleScope() && !readPending(projectId).some(item => item.request_id === request.request_id)) setIssue(issue);
     setSubmittedMessage(current => current?.request === request.request_id ? undefined : current);
   }
-  async function createFromComposer(intent: 'prepare' | 'send' | 'attach' | 'paste', image?: File) {
+  async function createFromComposer(intent: 'prepare' | 'send' | 'attach' | 'paste', images?: File[]) {
     if (selectedId || busy || pendingCreate || catalogIssue || !catalog || !path || path !== currentPath || !managedCreatableProviders.some(id => id === provider)) return;
     if (provider === 'acp.opencode' && !opencodeSelectionReady) return;
     if (intent === 'send' && !firstDraft.trim() && !hasSendableContext) return;
@@ -1396,9 +1678,17 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
       ...(provider !== 'personal.claude' && modelSelections[draftModelKey] ? { model_id: modelSelections[draftModelKey] } : {}),
       ...(provider === 'acp.opencode' ? { runtime_instance_id: opencodeInstance } : {}),
       ...(firstDraft ? { content: firstDraft } : {}),
+      ...(intent === 'send' ? { snapshot: captureSubmission(fileDraftKey, firstDraft), consumedDraft: true } : {}),
     };
     try {
+      if (!flushDrafts()) return;
       if (!stagePending(request)) return;
+      if (request.snapshot) {
+        const text = formatReviewMessage(request.snapshot.text, request.snapshot.comments, request.snapshot.pages);
+        if (!validSubmissionText(text)) { clearPending(request); return; }
+        consumeComposerText(request, 'firstDrafts', conversationDraftKey(path, request.request_id));
+        clearSubmissionReferences(fileDraftKey, request.snapshot);
+      }
       setTransportRequest(request);
       const receipt = await managedSessions.create({ workspace_root: path, runtime_provider: provider, project_id: owner, request_id: request.request_id, ...(access ? { execution_access: access } : {}), ...(request.runtime_instance_id ? { runtime_instance_id: request.runtime_instance_id } : {}) });
       if (receipt.request_id !== request.request_id || receipt.session.runtime_provider !== provider
@@ -1406,13 +1696,14 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
         setNotice('新对话身份待核对，草稿已保留。');
         return;
       }
-      openAttachmentsAfterCreate.current = intent === 'attach';
+      openAttachmentsAfterCreate.current = intent === 'attach' && !currentConversation.current && currentFileDraft.current === fileDraftKey;
       if (accepted(receipt, request) && alive.current) {
         if (request.model_id && (provider === 'acp.deepseek-harness' || provider === 'acp.opencode')) {
           if (!await applyNativeSessionModel(receipt.session, request.model_id)) return;
         }
-        if (intent === 'send') await sendWithSelectedModel(receipt.session, firstDraft);
-        if (intent === 'paste' && image) await prepareImage(receipt.session.session_id, image);
+        if (request.snapshot) await submitToSession(receipt.session.session_id, request.snapshot,
+          request.model_id, provider === 'personal.codex' || provider === 'acp.opencode' ? provider : undefined, request.request_id);
+        if (intent === 'paste' && images?.length) await prepareImages(receipt.session.session_id, images);
       }
     } catch (reason) { await showRequestFailure(request, reason); }
     finally { if (alive.current) { setTransportRequest(undefined); setBusy(''); } }
@@ -1441,10 +1732,16 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
         model_id: selected ? sessionModel(selected, selected.runtime_provider) : undefined };
       setBusy('提交执行器指令'); setIssue(null); setNotice('');
       try {
-        if (stagePending(request)) accepted(await submitAcpCommand(request), request);
+        if (!flushDrafts()) return;
+        request.consumedDraft = true;
+        if (stagePending(request)) {
+          consumeComposerText(request, 'drafts', selectedId);
+          setTransportRequest(request);
+          accepted(await submitAcpCommand(request), request);
+        }
       } catch (reason) {
         await showAcpCommandFailure(request, reason);
-      } finally { if (alive.current) setBusy(''); }
+      } finally { if (alive.current) { setTransportRequest(undefined); setBusy(''); } }
       return;
     }
     if (!selected || selected.runtime_provider === 'himind.builtin' || selectedDeleted || !historyReady || busy || imageRequest.current || pendingDelivery || (!content.trim() && !hasSendableContext)
@@ -1455,7 +1752,7 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
     }
     setBusy('发送消息'); setIssue(null); setNotice('');
     try {
-      await sendWithSelectedModel(selected, content, selectedGrant?.id, selectedImage?.id);
+      await sendWithSelectedModel(selected, content, selectedGrant?.id, selectedImages.map(image => image.id));
     }
     finally { if (alive.current) setBusy(''); }
   }
@@ -1468,59 +1765,62 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
     const issue = managedError(reason);
     if (['SESSION_COMMAND_BUSY', 'SESSION_COMMAND_INVALID', 'SESSION_COMMAND_UNSUPPORTED', 'SESSION_INBOX_FULL',
       'SESSION_DELETED', 'SESSION_NOT_FOUND'].includes(issue.detail)) {
-      clearPending(request);
+      keepForRecovery(request);
       if (alive.current) setIssue(issue);
       return;
     }
     await showRequestFailure(request, reason);
   }
-  async function sendWithSelectedModel(session: ManagedSession, content: string, grantId?: string, imageGrantId?: string) {
+  async function sendWithSelectedModel(session: ManagedSession, content: string, grantId?: string, imageGrantIds?: readonly string[]) {
     const target = session.session_id === selectedId ? pendingExecutor ?? session.runtime_provider : session.runtime_provider;
     const modelId = target === 'personal.claude' ? undefined : sessionModel(session, target);
     const expected = target === 'personal.codex' || target === 'acp.opencode' ? target : undefined;
-    await submitToSession(session.session_id, content, grantId, imageGrantId, modelId, expected);
+    await submitToSession(session.session_id, captureSubmission(session.session_id, content, grantId, imageGrantIds), modelId, expected);
   }
-  async function submitToSession(sessionId: string, content: string, grantId?: string, imageGrantId?: string, modelId?: string,
-    expectedProvider?: ManagedProvider) {
+  function validSubmissionText(text: string) {
+    if (text.length <= 32_000 && new TextEncoder().encode(text).length <= 128 * 1024) return true;
+    setNotice('草稿和批注合计过长，请缩短正文或移除部分批注。');
+    return false;
+  }
+  async function submitToSession(sessionId: string, snapshot: ComposerSubmission, modelId?: string,
+    expectedProvider?: ManagedProvider, replaceRecovery?: string) {
     if (executorMutation.current === sessionId) return;
-    const files = uiState.current?.draftFiles?.[sessionId];
-    const skills = uiState.current?.draftSkills?.[sessionId];
-    const target = status?.session.session_id === sessionId ? status.executor_switch?.pending?.provider ?? status.session.runtime_provider : undefined;
+    const { text: content, files, skills, comments, pages, grantId, imageGrantIds } = snapshot;
+    const hasImages = Boolean(imageGrantIds?.length);
+    const target = expectedProvider ?? (status?.session.session_id === sessionId ? status.session.runtime_provider : undefined);
     if (skills?.length && target && target !== 'personal.codex') {
       setNotice('目标执行器无法接收 Codex 技能引用。请核对草稿中的技能后再发送。');
       return;
     }
-    const comments = uiState.current?.draftDiffComments?.[sessionId] ?? [];
-    const pages = uiState.current?.draftWebComments?.[sessionId] ?? [];
     const submittedText = formatReviewMessage(content, comments, pages);
-    if (submittedText.length > 32_000 || new TextEncoder().encode(submittedText).length > 128 * 1024) {
-      setNotice('草稿和批注合计过长，请缩短正文或移除部分批注。');
-      return;
-    }
+    if (!validSubmissionText(submittedText) || !flushDrafts()) return;
     const request: Pending = {
       operation: 'send', request_id: crypto.randomUUID(), session_id: sessionId, content,
+      snapshot, consumedDraft: !replaceRecovery && (uiState.current?.drafts[sessionId] ?? '') === content,
       ...(modelId ? { model_id: modelId } : {}),
-      ...(grantId || imageGrantId ? { had_attachments: true } : {}),
+      ...(grantId || hasImages ? { had_attachments: true } : {}),
       ...(files?.length || skills?.length || comments.length || pages.length ? { had_references: true } : {}),
       ...(comments.length || pages.length ? { had_diff_comments: true } : {}),
     };
     try {
-      if (!stagePending(request)) return;
+      if (!stagePending(request, replaceRecovery)) return;
+      consumeComposerText(request, 'drafts', sessionId);
+      if (!replaceRecovery) clearSubmissionReferences(sessionId, snapshot);
       setTransportRequest(request);
-      if ((sessionId !== selectedId || !inProgress) && (submittedText.trim() || imageGrantId)) {
+      if ((sessionId !== selectedId || !inProgress) && (submittedText.trim() || hasImages)) {
         setSubmittedMessage({ session: sessionId, request: request.request_id, after: sessionId === selectedId
           ? selectedEvents[selectedEvents.length - 1]?.sequence ?? 0 : 0, text: content.trim() || submittedText,
-          sentText: submittedText, image: Boolean(imageGrantId) });
+          sentText: submittedText, image: hasImages });
       }
       if (sessionId === selectedId) latestMessages();
       if (grantId) setFileGrant(null);
-      if (!accepted(await managedSessions.send(sessionId, submittedText, request.request_id, grantId, imageGrantId, modelId,
+      if (!accepted(await managedSessions.send(sessionId, submittedText, request.request_id, grantId, imageGrantIds, modelId,
         files, skills, expectedProvider), request)) setSubmittedMessage(current => current?.request === request.request_id ? undefined : current);
     } catch (reason) {
       const problem = managedError(reason);
-      if (imageGrantId && /\bCODEX_IMAGE_(SELECTION_EXPIRED|INVALID|MESSAGE_TOO_LONG|DESKTOP_REQUIRED)\b/.test(problem.detail)) {
+      if (hasImages && /\bCODEX_IMAGE_(SELECTION_EXPIRED|INVALID|MESSAGE_TOO_LONG|DESKTOP_REQUIRED)\b/.test(problem.detail)) {
         setSubmittedMessage(current => current?.request === request.request_id ? undefined : current);
-        clearPending(request);
+        keepForRecovery(request);
         if (alive.current) setAttachmentIssue(problem.message);
         return;
       }
@@ -1661,16 +1961,14 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
     setImageBusy(true);
     setAttachmentIssue('');
     try {
-      const grant = await managedSessions.restoreImage(item);
+      const grants = await managedSessions.restoreImage(item);
       const session = item.session_id;
       if (!alive.current || (sidePane?.session.session_id ?? uiState.current?.selectedSessionId) !== session
         || (uiState.current?.drafts[session] ?? '') !== expectedDraft) {
-        void managedSessions.releaseImage(session, grant.id).catch(() => {});
+        releaseImageGrants(session, grants);
         return;
       }
-      const held = { session, value: grant };
-      imageGrantRef.current = held;
-      setImageGrant(held);
+      storeImageGrants(session, grants);
       saveDraft(session, nextDraft);
       setNotice('图文已放回草稿。请选择识图模型，再发送。');
       requestAnimationFrame(() => {
@@ -1689,14 +1987,16 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
     if (!selected || selected.runtime_provider !== 'personal.codex' || selectedDeleted || !historyReady || busy || imageRequest.current || pendingDelivery
       || !draft.trim() || !view.activeTurn || waitingForInput || !canSteer || stoppingCodexTurn || selectedGrant || selectedImage || hasDraftReferences) return;
     const request: Pending = { operation: 'steer', request_id: crypto.randomUUID(), session_id: selected.session_id,
-      expected_turn_id: view.activeTurn, content: draft };
+      expected_turn_id: view.activeTurn, content: draft, consumedDraft: true };
     setBusy('追加消息'); setIssue(null); setNotice('');
     try {
-      if (!stagePending(request)) return;
+      if (!flushDrafts() || !stagePending(request)) return;
+      consumeComposerText(request, 'drafts', selected.session_id);
+      setTransportRequest(request);
       const receipt = await managedSessions.steer(selected.session_id, draft, request.request_id, request.expected_turn_id!);
       accepted(receipt, request);
     } catch (reason) { await showRequestFailure(request, reason); }
-    finally { if (alive.current) setBusy(''); }
+    finally { if (alive.current) { setTransportRequest(undefined); setBusy(''); } }
   }
   async function selectFiles(writable: boolean) {
     if (!selected || selected.runtime_provider !== 'personal.claude' || busy || pendingDelivery || view.activeTurn) return;
@@ -1762,25 +2062,42 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
       if (alive.current) setBusy('');
     }
   }
-  async function prepareImage(sessionId: string, image?: File) {
+  function storeImageGrants(session: string, grants: ManagedImageGrant[]) {
+    const next = { ...imageGrantsRef.current };
+    if (grants.length) next[session] = grants;
+    else delete next[session];
+    imageGrantsRef.current = next;
+    if (alive.current) setImageGrants(next);
+  }
+  function releaseImageGrants(session: string, grants: readonly ManagedImageGrant[]) {
+    for (const grant of grants) void managedSessions.releaseImage(session, grant.id).catch(() => {});
+  }
+  async function prepareImages(sessionId: string, files?: File[]) {
     if (imageRequest.current) return false;
+    const existing = imageGrantsRef.current[sessionId] ?? [];
+    if (existing.length + (files?.length ?? 1) > maxComposerImages) {
+      setAttachmentIssue('一条消息最多添加 4 张图片。');
+      return false;
+    }
     imageRequest.current = true;
     setImageBusy(true);
     setAttachmentIssue('');
+    const grants: ManagedImageGrant[] = [];
     try {
-      const grant = image ? await managedSessions.pasteImage(sessionId, image) : await managedSessions.selectImage(sessionId);
-      if (grant && alive.current && (sidePane?.session.session_id ?? uiState.current?.selectedSessionId) === sessionId) {
-        const held = { session: sessionId, value: grant };
-        imageGrantRef.current = held;
-        setImageGrant(held);
+      if (files) {
+        for (const file of files) grants.push(await managedSessions.pasteImage(sessionId, file));
+      } else {
+        const grant = await managedSessions.selectImage(sessionId);
+        if (grant) grants.push(grant);
+      }
+      if (grants.length && alive.current && (sidePane?.session.session_id ?? uiState.current?.selectedSessionId) === sessionId) {
+        storeImageGrants(sessionId, [...existing, ...grants]);
         const disclosure = draftInput.current?.form?.querySelector<HTMLDetailsElement>('.workspace-conversation-attachments');
         if (disclosure?.open) {
           disclosure.open = false;
           draftInput.current?.focus({ preventScroll: true });
         }
         return true;
-      } else if (grant) {
-        void managedSessions.releaseImage(sessionId, grant.id).catch(() => {});
       }
     } catch (reason) {
       if (alive.current && (sidePane?.session.session_id ?? uiState.current?.selectedSessionId) === sessionId) setAttachmentIssue(managedError(reason).message);
@@ -1788,17 +2105,18 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
       imageRequest.current = false;
       if (alive.current) setImageBusy(false);
     }
+    releaseImageGrants(sessionId, grants);
     return false;
   }
   function acceptImages(images: File[], source: 'paste' | 'drop') {
-    const recipient = selected?.runtime_provider ?? provider;
+    const recipient = pendingExecutor ?? selected?.runtime_provider ?? provider;
     // Image input is a runtime capability, not an executor name. A fresh
     // session can only be preflighted for providers with a known image path;
     // existing sessions must use the capability reported by the runtime.
     const imageSupported = selected
       ? supportsNativeImageInput(recipient, capabilities?.supports_image_context)
       : supportsNativeImageInput(recipient, recipient === 'personal.codex');
-    if (!imageSupported) {
+    if (!imageSupported || pendingExecutor) {
       setAttachmentIssue(source === 'paste' ? '此会话不能粘贴图片。' : '此会话不能添加图片。');
       return;
     }
@@ -1806,18 +2124,52 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
       setAttachmentIssue('当前无法添加图片，请稍后再试。');
       return;
     }
-    if (images.length !== 1 || !['image/png', 'image/jpeg'].includes(images[0].type)) {
-      setAttachmentIssue(source === 'paste' ? '请一次粘贴一张 PNG 或 JPEG 图片。' : '请一次拖入一张 PNG 或 JPEG 图片。');
+    if (!images.length || images.some(image => !['image/png', 'image/jpeg'].includes(image.type))) {
+      setAttachmentIssue(source === 'paste' ? '请选择 PNG 或 JPEG 图片粘贴。' : '请拖入 PNG 或 JPEG 图片。');
       return;
     }
-    if (selected) void prepareImage(selected.session_id, images[0]);
-    else if (canCreate) void createFromComposer('paste', images[0]);
+    if (selectedImages.length + images.length > maxComposerImages) {
+      setAttachmentIssue('一条消息最多添加 4 张图片。');
+      return;
+    }
+    if (selected) void prepareImages(selected.session_id, images);
+    else if (canCreate) void createFromComposer('paste', images);
   }
   function pasteImage(event: ClipboardEvent<HTMLTextAreaElement>) {
-    const images = Array.from(event.clipboardData.files).filter(file => file.type.startsWith('image/'));
+    const files = Array.from(event.clipboardData.files);
+    if (files.length === 1 && isConversationDocument(files[0])) {
+      event.preventDefault();
+      void importDocument(files[0]);
+      return;
+    }
+    const images = files.filter(file => file.type.startsWith('image/'));
     if (!images.length) return;
     event.preventDefault();
     acceptImages(images, 'paste');
+  }
+  async function importDocument(file: File) {
+    if (retired || selectedDeleted || (!selectedId && !currentPath) || documentRead.current) return;
+    const scope = currentFileDraft.current;
+    const input = draftInput.current;
+    const firstDraftId = conversationDraftKey(currentPath, draftRequestFor(currentPath));
+    const isCurrent = () => alive.current && currentFileDraft.current === scope && draftInput.current === input;
+    documentRead.current = true;
+    setAttachmentIssue('');
+    try {
+      const excerpt = await readConversationDocument(file);
+      if (!isCurrent()) return;
+      const draft = selectedId ? uiState.current?.drafts[selectedId] : uiState.current?.firstDrafts?.[firstDraftId];
+      const combined = retryDraft(draft ?? '', excerpt, true);
+      if (combined.state !== 'ready') throw new Error('导入后超过 32000 字，请先缩短草稿。');
+      if (selectedId) saveDraft(selectedId, combined.content);
+      else saveFirstDraft(currentPath, combined.content);
+      if (!flushDrafts()) throw new Error('暂时无法保存草稿。');
+      input?.focus({ preventScroll: true });
+    } catch (error) {
+      if (isCurrent()) setAttachmentIssue(error instanceof Error ? error.message : '无法读取文档。');
+    } finally {
+      documentRead.current = false;
+    }
   }
   const attachmentDrop = {
     onDragOver(event: React.DragEvent<HTMLElement>) {
@@ -1827,27 +2179,30 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
       if (!event.dataTransfer.types.includes('Files')) return;
       event.preventDefault();
       event.stopPropagation();
-      acceptImages(Array.from(event.dataTransfer.files), 'drop');
+      const files = Array.from(event.dataTransfer.files);
+      if (files.length === 1 && isConversationDocument(files[0])) void importDocument(files[0]);
+      else acceptImages(files, 'drop');
     },
   };
-  async function clearImage() {
-    const held = imageGrantRef.current;
-    imageGrantRef.current = null;
-    setImageGrant(null);
+  function clearImage(image: ManagedImageGrant) {
+    if (!selectedId) return;
+    storeImageGrants(selectedId, selectedImages.filter(other => other.id !== image.id));
     setAttachmentIssue('');
     draftInput.current?.focus({ preventScroll: true });
-    if (held) await managedSessions.releaseImage(held.session, held.value.id).catch(() => {});
+    releaseImageGrants(selectedId, [image]);
   }
   async function reconcilePending(request: Pending, restoreSteer = false) {
-    if (busy || !readPending(projectId).some(item => item.request_id === request.request_id)) return;
+    if (busy || reconcilingRequests.current.has(request.request_id)
+      || !readPending(projectId).some(item => item.request_id === request.request_id && !item.recovery)) return;
+    reconcilingRequests.current.add(request.request_id);
     setBusy(restoreSteer ? '恢复追加' : '核对投递'); setIssue(null);
     setMissingSteerRequest('');
     try {
       const result = await managedSessions.request(request.request_id, true);
       if ('session' in result) accepted(result, request);
       else if (result.admission && isInboxSubmission(request) && !['rejected', 'canceled'].includes(result.request.state)) accepted(result.admission, request);
-      else if (result.request.request_id === request.request_id && ['rejected', 'canceled'].includes(result.request.state) && clearPending(request)) {
-        if (request.operation !== 'steer' && request.session_id && request.content) saveDraft(request.session_id, request.content);
+      else if (result.request.request_id === request.request_id && ['rejected', 'canceled'].includes(result.request.state)) {
+        keepForRecovery(request);
         if (alive.current) {
           if (request.operation === 'steer') focusComposerAfterSteer.current = true;
           setNotice(request.operation === 'steer' ? '追加未被接受，草稿已保留。请核对当前轮次。' : '请求未被接受，可以重新发送。');
@@ -1859,11 +2214,6 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
       }
     } catch (reason) {
       const problem = managedError(reason);
-      if (request.operation === 'acp-command' && problem.detail === 'SESSION_REQUEST_NOT_FOUND') {
-        try { accepted(await submitAcpCommand(request), request); }
-        catch (error) { await showAcpCommandFailure(request, error); }
-        return;
-      }
       if (request.operation !== 'steer' || !request.session_id || !request.content?.trim()
         || !request.expected_turn_id || problem.detail !== 'SESSION_REQUEST_NOT_FOUND') {
         if (alive.current) setIssue(problem);
@@ -1879,13 +2229,61 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
         setNotice('');
       }
     }
-    finally { if (alive.current) setBusy(''); }
+    finally {
+      reconcilingRequests.current.delete(request.request_id);
+      if (alive.current) setBusy('');
+    }
   }
+  const automaticReceipt = selectedId ? uncheckedDelivery : pendingCreate?.request_id !== transportRequest?.request_id ? pendingCreate : undefined;
+  useEffect(() => {
+    if (!automaticReceipt || !active || busy) return;
+    const request = automaticReceipt;
+    let disposed = false;
+    let timer: number | undefined;
+    let attempt = 0;
+    const delays = [500, 1500, 3500, 7000];
+    function schedule() {
+      if (!disposed && attempt < delays.length) timer = window.setTimeout(() => void check(), delays[attempt++]);
+    }
+    async function check() {
+      if (disposed || !readPending(projectId).some(item => item.request_id === request.request_id && !item.recovery)) return;
+      if (document.hidden || reconcilingRequests.current.has(request.request_id)) { schedule(); return; }
+      reconcilingRequests.current.add(request.request_id);
+      try {
+        const result = await managedSessions.request(request.request_id);
+        if (disposed) return;
+        if ('session' in result) { if (accepted(result, request)) return; }
+        else if (result.request.request_id === request.request_id) {
+          if (result.admission && isInboxSubmission(request) && !['rejected', 'canceled'].includes(result.request.state)) {
+            if (accepted(result.admission, request)) return;
+          } else if (result.request.state === 'accepted' && (request.operation === 'create' || request.operation === 'steer')) {
+            const receipt = receiptFromLedger(result.request.payload);
+            if (receipt && accepted(receipt, request)) return;
+          } else if (['rejected', 'canceled'].includes(result.request.state)) {
+            keepForRecovery(request);
+            return;
+          }
+        }
+      } catch { /* A missing or unreachable receipt provides no evidence of non-delivery. */ }
+      finally { reconcilingRequests.current.delete(request.request_id); }
+      schedule();
+    }
+    function online() {
+      if (reconcilingRequests.current.has(request.request_id)) return;
+      window.clearTimeout(timer);
+      attempt = 0;
+      void check();
+    }
+    schedule();
+    window.addEventListener('online', online);
+    return () => { disposed = true; window.clearTimeout(timer); window.removeEventListener('online', online); };
+  }, [automaticReceipt?.request_id, active, busy, projectId]);
   function stopWaitingForCreate(request: Pending) {
-    if (busy || unresolvedCreate !== request.request_id || !clearPending(request)) return;
+    if (busy || unresolvedCreate !== request.request_id) return;
+    keepForRecovery(request, false);
     setUnresolvedCreate(undefined);
     setIssue(null);
-    setNotice('草稿已保留。再次发送将发起一次新会话。');
+    setNotice('已结束核对。可取回原消息，或继续编辑草稿。');
     requestAnimationFrame(() => draftInput.current?.focus({ preventScroll: true }));
   }
   async function reconnect() {
@@ -1901,6 +2299,31 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
       }
     } catch (reason) { if (alive.current) setIssue(managedError(reason)); }
     finally { if (alive.current) setBusy(''); }
+  }
+  async function locateWorkspaceWriter(session: string) {
+    try {
+      const owner = await managedSessions.workspaceWriter(session);
+      if (!alive.current || currentConversation.current !== session) return;
+      switch (owner.state) {
+        case 'conversation':
+          setIssue(null);
+          if (owner.session.session_id === session) setNotice('此对话正在占用工作区。');
+          else openHistorySession({ session: owner.session });
+          return;
+        case 'mission':
+          if (onOpenMission) { onOpenMission(owner.mission_id); return; }
+          setNotice(`占用任务 · ${owner.title}`);
+          return;
+        case 'free':
+          setIssue(null);
+          setNotice('工作区写入占用已解除。');
+          return;
+        default:
+          setNotice('工作区仍被占用，暂时无法定位占用来源。');
+      }
+    } catch (reason) {
+      if (alive.current && currentConversation.current === session) setIssue(managedError(reason));
+    }
   }
   async function stop() {
     if (!selected || busy || !view.activeTurn || stoppingCodexTurn) return;
@@ -2146,12 +2569,14 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
   }, [rowMenu, showList, active]);
   function closeHandoff() {
     setHandoffSource('');
+    setHandoffCompaction(false);
     setHandoffBoundary(undefined);
     focusSessionAction();
   }
   function handoffAtTurn(turn: string) {
     const completed = selectedEvents.find(row => row.event.turn_id === turn && row.event.event_type === 'turn.completed');
     if (!selectedId || !completed) return;
+    setHandoffCompaction(false);
     setHandoffBoundary({ turn, sequence: completed.sequence });
     setHandoffSource(selectedId);
   }
@@ -2172,17 +2597,16 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
     if (selected?.project_id !== projectId || target.runtime_provider === 'himind.builtin' || target.project_id !== projectId || handoffSource !== selectedId || target.session_id === selectedId || text.length > 32_000) {
       return '无法把交接草稿放入此对话。';
     }
+    if (readPending(projectId).some(request => !request.recovery && request.session_id === target.session_id
+      && ['send', 'steer', 'acp-command'].includes(request.operation))) return '目标会话有投递待核对。';
     return stageConversationDraft(target, text, false);
   }
   function stageConversationDraft(target: ManagedSession, text: string, append: boolean): string | undefined {
-    if (readPending(projectId).some(row => ['send', 'steer'].includes(row.operation) && (!row.session_id || row.session_id === target.session_id))) {
-      return '目标会话有投递待核对，请先处理该请求。';
-    }
+    if (!flushDrafts()) return '无法保存现有草稿，请检查本机存储后再试。';
     flushReading();
     const current = readManagedConversationUiState(projectId);
     const previous = current.drafts[target.session_id];
     if (previous && !append) return '目标已有草稿，请选择其他会话或先处理该草稿。';
-    if (!previous && Object.keys(current.drafts).length >= 200) return '本机已保存 200 份草稿，请先处理一份旧草稿。';
     const content = previous ? previous + '\n\n' + text : text;
     if (content.length > 32_000) return '合并后超过 32000 字，请缩短来源草稿后再试。';
     const next = { ...current, selectedSessionId: target.session_id, drafts: { ...current.drafts, [target.session_id]: content } };
@@ -2279,7 +2703,7 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
     findRequest.current += 1;
     if (findOrigin.current?.isConnected) findOrigin.current.focus({ preventScroll: true });
   }
-  async function locateMessage(sequence: number) {
+  async function locateMessage(sequence: number, eventType?: 'tool.started') {
     if (!selectedId) return;
     const operation = ++findRequest.current;
     const version = historyVersion.current;
@@ -2287,7 +2711,9 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
     try {
       const result = await managedSessions.events(session, `${session}:${sequence - 1}`);
       if (!alive.current || version !== historyVersion.current || operation !== findRequest.current) return;
-      if (!result.events.some(row => row.sequence === sequence && ['message.user', 'message.assistant'].includes(row.event.event_type))) {
+      if (!result.events.some(row => row.sequence === sequence && (eventType
+        ? row.event.event_type === eventType
+        : ['message.user', 'message.assistant'].includes(row.event.event_type)))) {
         setNotice('该消息已不在可见历史中。');
         return;
       }
@@ -2305,13 +2731,95 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
       if (alive.current && version === historyVersion.current && operation === findRequest.current) setIssue(managedError(reason));
     }
   }
-  async function openProjectMatch(match: MessageReference) {
+  async function downloadConversation(session: ManagedSession, format: 'md' | 'json') {
+    if (exportInProgress.current) return;
+    exportInProgress.current = true;
+    setIssue(null);
+    try {
+      const initial = await managedSessions.get(session.session_id);
+      if (initial.deleted || initial.session.project_id !== session.project_id || initial.session.session_id !== session.session_id) {
+        throw new Error('SESSION_NOT_FOUND');
+      }
+      const head = initial.turn_state?.as_of_sequence;
+      if (head === undefined) throw new Error('SESSION_EXPORT_HISTORY_UNAVAILABLE');
+      const revision = initial.history_revision ?? 0;
+      const messages: Array<{
+        sequence: number;
+        turn_id: string | undefined;
+        runtime_provider: string | undefined;
+        role: 'user' | 'assistant';
+        content: string;
+        observed_at: string;
+        image_count?: number;
+      }> = [];
+      let cursor: string | undefined;
+      let size = 0;
+      for (;;) {
+        const page = await managedSessions.events(session.session_id, cursor);
+        if (!alive.current) return;
+        if ((page.history_revision ?? 0) !== revision) throw new Error('SESSION_MESSAGE_HISTORY_CHANGED');
+        for (const row of page.events) {
+          if (row.session_id !== session.session_id) throw new Error('SESSION_NOT_FOUND');
+          if (row.sequence > head) break;
+          const { event_type, payload } = row.event;
+          if (event_type !== 'message.user' && event_type !== 'message.assistant') continue;
+          const content = payload.content ?? '';
+          size += content.length;
+          if (size > 8_000_000 || messages.length >= 10_000) throw new Error('SESSION_EXPORT_TOO_LARGE');
+          messages.push({
+            sequence: row.sequence,
+            turn_id: row.event.turn_id ?? undefined,
+            runtime_provider: row.event.runtime_provider,
+            role: event_type === 'message.user' ? 'user' : 'assistant',
+            content,
+            observed_at: row.observed_at,
+            ...(payload.image_count ? { image_count: payload.image_count } : {}),
+          });
+        }
+        if (!page.has_more || (page.events[page.events.length - 1]?.sequence ?? 0) >= head) break;
+        if (cursor === page.cursor) throw new Error('SESSION_EXPORT_HISTORY_UNAVAILABLE');
+        cursor = page.cursor;
+      }
+      const current = await managedSessions.get(session.session_id);
+      if (current.deleted || current.session.session_id !== session.session_id
+        || current.session.project_id !== session.project_id || (current.history_revision ?? 0) !== revision) {
+        throw new Error('SESSION_MESSAGE_HISTORY_CHANGED');
+      }
+      if (!alive.current) return;
+      const data = format === 'json'
+        ? JSON.stringify({ session_id: session.session_id, history_revision: revision, through: head, messages }, null, 2)
+        : [`# 对话 ${session.session_id}`, ...messages.map(row => {
+          const heading = `## #${row.sequence} · ${row.role === 'user' ? '用户' : '助手'}`;
+          const source = [row.observed_at, row.runtime_provider, row.turn_id].filter(Boolean).join(' · ');
+          const images = row.image_count ? `\n\n图片附件 · ${row.image_count} 张` : '';
+          return `${heading}\n\n${source}\n\n${row.content}${images}`;
+        })].join('\n\n');
+      const url = URL.createObjectURL(new Blob([data], { type: format === 'json' ? 'application/json' : 'text/markdown;charset=utf-8' }));
+      const link = document.createElement('a');
+      link.href = url;
+      link.download = `conversation-${session.session_id.replace(/[^a-zA-Z0-9_-]/g, '-')}.${format}`;
+      link.click();
+      window.setTimeout(() => URL.revokeObjectURL(url), 3000);
+    } catch (reason) {
+      if (alive.current) setIssue(managedError(reason));
+    } finally { exportInProgress.current = false; }
+  }
+  async function openProjectMatch(match: MessageReference, allowOtherProject = false) {
     setProjectSearch(false);
     if (sidePane && match.session_id !== selectedId) return;
     try {
       const target = await managedSessions.get(match.session_id);
       if (!alive.current) return;
-      if (target.deleted || target.session.project_id !== projectId) { setNotice('该消息的来源对话不可用。'); return; }
+      if (target.deleted) { setNotice('该消息的来源对话不可用。'); return; }
+      if (target.session.project_id !== projectId) {
+        const owner = target.session.project_id;
+        if (!allowOtherProject || !projectNavigation?.projects.some(project => project.id === owner) || !owner) {
+          setNotice('该消息的来源对话不可用。');
+          return;
+        }
+        openHistorySession({ session: target.session, messageSequence: match.sequence });
+        return;
+      }
       if (target.session.session_id !== selectedId) selectSession(target.session);
       setCompactHistoryOpen(false);
       setMessageJump(match);
@@ -2500,7 +3008,7 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
     }
     setNotice(historyMode.current.past ? '已关联产物。返回最新消息可查看。' : '已关联工作流产物');
   }
-  const canDraftNew = Boolean(currentPath) && !busy;
+  const canDraftNew = Boolean(currentPath);
   async function readContextUsage(session: string) {
     const sequence = ++contextReadSequence.current;
     setContextReadback({ session, text: '正在读取上下文用量…' });
@@ -2532,6 +3040,48 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
     } finally {
       if (alive.current) setBusy('');
     }
+  }
+  const compactionContextKey = selectedId ? `workspace-conversation-compaction.v1:${encodeURIComponent(selectedId)}` : '';
+  function readCompactionContext(): { text: string; revision: number } | undefined {
+    if (!compactionContextKey) return;
+    try {
+      const value = JSON.parse(localStorage.getItem(compactionContextKey) || 'null');
+      if (value && typeof value.text === 'string' && value.text.length <= 12_000
+        && Number.isSafeInteger(value.revision)) return value;
+    } catch { /* An inaccessible snapshot is never applied to a draft. */ }
+  }
+  async function compactWithHandoff(text: string, revision: number) {
+    if (!selectedId || busy || pendingDelivery || selectedDeleted || pendingExecutor || inProgress || !compactionContextKey) return '请先完成当前轮次。';
+    const session = selectedId;
+    setBusy('提交上下文压缩');
+    try {
+      if (text.trim()) localStorage.setItem(compactionContextKey, JSON.stringify({ text, revision }));
+      else localStorage.removeItem(compactionContextKey);
+      await managedSessions.compact(session, crypto.randomUUID(), revision);
+      if (alive.current && currentConversation.current === session) {
+        closeHandoff();
+        conversationWake.current?.();
+      }
+    } catch (reason) { return managedError(reason).message; }
+    finally { if (alive.current) setBusy(''); }
+  }
+  async function restoreCompactionHandoff() {
+    const held = readCompactionContext();
+    const session = selectedId;
+    if (!session || !held || busy) return;
+    try {
+      const context = await managedSessions.handoffContext(session);
+      if (!alive.current || currentConversation.current !== session) return;
+      if (context.history_revision !== held.revision) {
+        setNotice('会话历史已更新，请重新生成交接内容。');
+        return;
+      }
+      const current = uiState.current.drafts[session] || '';
+      const combined = retryDraft(current, `压缩前的会话交接 · 历史资料\n\n${held.text}`, true);
+      if (combined.state !== 'ready') { setNotice('草稿空间不足，请先处理当前草稿。'); return; }
+      saveDraft(session, combined.content);
+      if (flushDrafts()) localStorage.removeItem(compactionContextKey);
+    } catch (reason) { if (alive.current && currentConversation.current === session) setIssue(managedError(reason)); }
   }
   const inProgress = !retired && (Boolean(view.activeTurn) || awaitingStart?.session === selectedId && Boolean(selectedId));
   const executorTarget: ManagedProvider = selected?.runtime_provider === 'personal.codex' ? 'acp.opencode' : 'personal.codex';
@@ -2602,10 +3152,14 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
       && status.executor?.state === 'bound' && selected
       && (selected.runtime_provider === 'acp.deepseek-harness' || selected.runtime_provider === 'acp.opencode')
       ? { session: selectedId, providerLabel: providerName(selected.runtime_provider), busy: inProgress || Boolean(pendingDelivery) } : undefined,
+    !retired && !selectedDeleted && (selectedId || canDraftNew) ? {
+      snippets: () => setShowPromptSnippets(true),
+      document: () => documentPicker.current?.click(),
+    } : undefined,
   );
   const closeCommands = commands.close;
-  useEffect(() => { closeCommands(); }, [closeCommands, selectedId, currentPath, active]);
-  const canCreate = canDraftNew && !pendingCreate && !catalogIssue && Boolean(catalog) && (provider !== 'acp.opencode' || opencodeSelectionReady);
+  useEffect(() => { closeCommands(); setShowPromptSnippets(false); }, [closeCommands, selectedId, currentPath, active]);
+  const canCreate = canDraftNew && !busy && !pendingCreate && !catalogIssue && Boolean(catalog) && (provider !== 'acp.opencode' || opencodeSelectionReady);
   const toolSettingsOpen = active && Boolean(selectedId) && settingsSession === selectedId && !historyView;
   const [composerModelSettings, setComposerModelSettings] = useState<{ identity: string; value: ManagedSettings }>();
   const [optimisticModel, setOptimisticModel] = useState<{ session: string; id: string }>();
@@ -2752,8 +3306,8 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
       paths={paths} sidePane={{ session: sideSessions[id], bringReply: bringSideReply }} onRevealResult={onRevealResult} /> : null}
     onBrowserComment={reviewWorkspace && !retired && !selectedDeleted && !pendingDelivery ? addWebComment : undefined}
     onBrowserAttach={selectedId && !selectedDeleted && historyReady && !busy && !waitingForInput && !pendingDelivery
-      && supportsNativeImageInput(selected?.runtime_provider, capabilities?.supports_image_context)
-      ? image => prepareImage(selectedId, image) : undefined}
+      && !pendingExecutor && supportsNativeImageInput(selected?.runtime_provider, capabilities?.supports_image_context)
+      ? image => prepareImages(selectedId, [image]) : undefined}
     onExpand={window.innerWidth > 800 ? toggleReviewExpansion : undefined} onClose={closeReview}
     resources={resources} onOpenWorkflowRun={selectedDeleted ? undefined : onOpenWorkflowRun} /> : null;
   const workspaceTrigger = <button ref={reviewToggle} type="button" className="btn btn-icon conversation-subtle-action conversation-result-toggle"
@@ -2893,11 +3447,39 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
       : <button className="btn" type="button" disabled={Boolean(busy)} onClick={() => void reconcilePending(uncheckedDelivery)}>核对投递</button>}</>
     : stoppingCodexTurn ? <span><BusyIndicator />正在等待执行器确认停止</span>
     : activeQuestion ? null : waitingForInput ? <span><Shield size={14} aria-hidden="true" />此会话等待你处理{inputLabels.join('、')}，请在原客户端继续。</span>
+    : executorReceipt ? <><span>执行器连接待核对</span>
+      <button type="button" className="btn btn-quiet" disabled={Boolean(busy)} onClick={async () => {
+        setBusy('核对执行器连接');
+        try { await managedSessions.request(executorReceipt, true); }
+        catch (reason) { setIssue(managedError(reason)); }
+        finally { setRefresh(value => value + 1); setBusy(''); }
+      }}>核对执行器连接</button></>
     : disconnected ? <><span>连接待恢复，已保存的消息仍可查看。</span><button className="btn" type="button" disabled={Boolean(busy)} onClick={() => void reconnect()}>重新连接</button></>
+    : readbackHealth?.session === selectedId && (readbackHealth?.statusFailed || readbackHealth?.eventsFailed)
+      ? <span>暂时无法更新对话，正在恢复连接。</span>
     : null;
+  const restoreSubmissionButton = recoverableDraft && !busy && !uncheckedDelivery && !activeQuestion && !connectionStatus
+    ? <div className="conversation-composer-status needs-attention" role="status">
+      <span>原消息可以取回</span>
+      <button className="btn btn-quiet" type="button" onClick={() => restoreSubmission(recoverableDraft)}>取回原消息</button>
+    </div> : draftCopy?.key.startsWith(`${activeTextDraftKey}:copy:`) && !busy && !uncheckedDelivery && !activeQuestion && !connectionStatus
+    ? <div className="conversation-composer-status needs-attention" role="status">
+      <span>另一窗口的草稿已保留</span>
+      <button className="btn btn-quiet" type="button" onClick={() => mergeDraftCopy(draftCopy)}>追加到当前草稿</button>
+    </div> : null;
   const queueState = status && status.session.session_id === selectedId ? status.inbox : undefined;
   const queuedItems = (queueState?.items ?? []).filter(item => ['queued','dispatching','delivery_unknown','failed'].includes(item.state)
     || item.native_command === 'compact' && item.state === 'accepted');
+  const expandedQueue = Boolean(selectedId && expandedQueueSession === selectedId);
+  const queuedRows = queuedItems.map((item, index) => ({ item, index }));
+  let normalQueueRows = 0;
+  const previewQueue = queuedRows.filter(({ item }) => {
+    if (item.state !== 'queued' || item.steer_request_id || editingInboxItem === `${item.item_id}:${item.revision}`) return true;
+    return normalQueueRows++ < 3;
+  });
+  const hiddenQueueCount = queuedRows.length - previewQueue.length;
+  const queueWriterConflict = queuedItems.some(item => item.state === 'failed'
+    && item.delivery_error?.includes('_WORKSPACE_WRITE_BUSY'));
   const canResumeQueue = queuedItems.some(item => item.state === 'queued');
   const queueNeedsReconciliation = ['delivery_unknown','outcome_unknown'].includes(queueState?.paused_reason || '');
   const showQueuePause = Boolean(queueState?.paused_reason && (canResumeQueue || queueNeedsReconciliation || queuedItems.length));
@@ -2906,10 +3488,8 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
   const draftAccess = provider === 'personal.codex' ? codexAccess : provider === 'personal.claude' ? claudeAccess
     : provider === 'acp.deepseek-harness' ? harnessAccess : opencodeAccess;
   function selectDraftAccess(value: string) {
-    if (provider === 'personal.codex') setCodexAccess(value as CodexExecutionAccess);
-    else if (provider === 'personal.claude') setClaudeAccess(value as ClaudeExecutionAccess | 'selected_workspace_files');
-    else if (provider === 'acp.deepseek-harness') setHarnessAccess(value as NativeExecutionAccess);
-    else if (provider === 'acp.opencode') setOpencodeAccess(value as Exclude<NativeExecutionAccess, 'workspace_write'>);
+    if (!isConversationAccess(provider, value)) return;
+    setAccessOverrides({ path: currentPath, choices: { ...accessChoices, [provider]: value } });
   }
   const creationFields = createSettings ? <>
       {provider === 'acp.opencode' ? <>
@@ -3035,7 +3615,7 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
     if (selectedId === session.session_id) readingRestore.current = captureReading();
     else if (!openHistorySession({ session, summary: menuSummary, details: !handoff })) return;
     if (!historyCanDock) setCompactHistoryOpen(false);
-    if (handoff) { setHandoffBoundary(undefined); setHandoffSource(session.session_id); }
+    if (handoff) { setHandoffCompaction(false); setHandoffBoundary(undefined); setHandoffSource(session.session_id); }
     else setSettingsSession(session.session_id);
   }
   const renderHistoryMenu = (node: ReactNode) => sharedSidebar?.host ? createPortal(node, sharedSidebar.visible ? sharedSidebar.host : document.body) : node;
@@ -3139,8 +3719,32 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
         {newConversation}
       </div>
     </div> : null}
-    {active && projectSearch ? <ProjectMessageSearch project={projectId} onClose={() => setProjectSearch(false)}
-      onOpen={match => void openProjectMatch(match)} /> : null}
+    {active && projectSearch ? <ProjectMessageSearch project={projectId} allAvailable={Boolean(projectNavigation)}
+      projectLabels={projectLabels} onClose={() => setProjectSearch(false)}
+      onOpen={match => void openProjectMatch(match, Boolean(match.project_id))} /> : null}
+    {active && deliveryDialog ? <ConversationDelivery key={deliveryDialog.session} {...deliveryDialog}
+      onClose={() => { setDeliveryDialog(undefined); focusSessionAction(); }}
+      onSaved={() => {
+        setDeliveryDialog(undefined);
+        setNotice('交付记录已保存。');
+        setReload(value => value + 1);
+        focusSessionAction();
+      }} /> : null}
+    <input ref={documentPicker} type="file" hidden accept=".txt,.md,.log,.csv,.pdf" onChange={event => {
+      const file = event.currentTarget.files?.[0];
+      event.currentTarget.value = '';
+      if (file) void importDocument(file);
+    }} />
+    {active && showPromptSnippets ? <ConversationPromptSnippets key={projectId} project={projectId}
+      onClose={() => setShowPromptSnippets(false)} onInsert={text => {
+        const current = selectedId ? uiState.current?.drafts[selectedId]
+          : uiState.current?.firstDrafts?.[conversationDraftKey(currentPath, draftRequestFor(currentPath))];
+        const combined = retryDraft(current ?? '', text, true);
+        if (combined.state !== 'ready') return '合并后超过 32000 字，请缩短当前草稿。';
+        if (selectedId) saveDraft(selectedId, combined.content);
+        else saveFirstDraft(currentPath, combined.content);
+        if (!flushDrafts()) return '暂时无法保存草稿。';
+      }} /> : null}
     {active && createSettings && compact ? <ModalSurface className="conversation-settings-drawer" titleId={createSettingsHeadingId} onClose={closeCreateSettings} dismissOnBackdrop>
       <section id={createSettingsId} className="workspace-conversation-settings" aria-labelledby={createSettingsHeadingId}>
         <header className="workspace-conversation-settings-toolbar">
@@ -3188,7 +3792,10 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
         </footer>
       </form>
     </ModalSurface> : null}
-    {catalogIssue ? !catalogFeedbackInComposer && catalogFeedback : issue && !rowDialog ? <WorkspaceFeedback issue={issue} /> : null}
+    {catalogIssue ? !catalogFeedbackInComposer && catalogFeedback : issue && !rowDialog
+      && !uncheckedDelivery && !activeQuestion && !(pendingCreate && !selectedId) ? <WorkspaceFeedback issue={issue}
+        onRetry={selectedId && !sidePane && issue.detail?.includes('_WORKSPACE_WRITE_BUSY') ? () => void locateWorkspaceWriter(selectedId) : undefined}
+        retryLabel="查看占用" /> : null}
     <div className="workspace-conversations-feedback" role="status">{busy && !['发送消息', '建立会话', '切换模型', '更新对话执行器'].includes(busy) ? <><BusyIndicator />{busy}…</> : stateWarning || noticeText || (!selectedId && provider === 'acp.opencode' ? opencodeSelectionIssue : '')}</div>
     {pendingCreate && !selected && pendingCreate.request_id !== transportRequest?.request_id ? <div className="workspace-conversations-pending">
       <span>{unresolvedCreate === pendingCreate.request_id ? '原会话可能已创建。结束等待后可以使用当前草稿新建会话。' : '新对话创建结果待核对，草稿可继续编辑。'}</span>
@@ -3222,20 +3829,36 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
           <button type="button" role="menuitem" onClick={() => useRowAction(session => void organize(session, { archived: !menuSummary?.archived }))}>
             <Archive size={15} aria-hidden="true" />{menuSummary?.archived ? '恢复会话' : '归档'}
           </button>
-          <button type="button" role="menuitem" disabled={Boolean(busy)}
+          <button type="button" role="menuitem" disabled={Boolean(busy)} onClick={() => useRowAction(session => {
+            setDeliveryDialog({ session: session.session_id, title: rowTitle(menuSummary) });
+          })}><Check size={15} aria-hidden="true" />{menuSummary?.completed ? '交付记录' : '标记任务完成'}</button>
+          {menuSummary?.completed ? <button type="button" role="menuitem" disabled={Boolean(busy)}
             onClick={() => useRowAction(async session => {
               setBusy('更新任务状态');
               try {
-                const next = await managedSessions.markTaskComplete(session.session_id, !menuSummary?.completed);
-                setNotice(next.completed ? '任务已标为完成。' : '任务已重新打开。');
+                await managedSessions.markTaskComplete(session.session_id, false);
+                setNotice('任务已重新打开。');
                 setReload(value => value + 1);
               } catch (reason) { setIssue(managedError(reason)); }
               finally { setBusy(''); focusSessionAction(); }
-            })}><Check size={15} aria-hidden="true" />{menuSummary?.completed ? '重新打开任务' : '标记任务完成'}</button>
+            })}><RotateCcw size={15} aria-hidden="true" />重新打开任务</button> : null}
           <button type="button" role="menuitem" disabled={menuSession.project_id !== projectId}
             onClick={() => useRowAction(session => showSessionDetails(session, true))}><ArrowRight size={15} aria-hidden="true" />交接到另一对话</button>
+          {menuSession.session_id === selectedId && scopedStatus?.native_commands?.includes('compact') && !pendingExecutor && !inProgress && !pendingDelivery ? <button
+            type="button" role="menuitem" disabled={Boolean(busy)} onClick={() => useRowAction(session => {
+              setHandoffBoundary(undefined); setHandoffCompaction(true); setHandoffSource(session.session_id);
+            })}><FileCode2 size={15} aria-hidden="true" />压缩前保留交接</button> : null}
+          {menuSession.session_id === selectedId && readCompactionContext() ? <button type="button" role="menuitem"
+            disabled={Boolean(busy)} onClick={() => useRowAction(() => void restoreCompactionHandoff())}>
+            <ArrowRight size={15} aria-hidden="true" />取回压缩前的交接</button> : null}
           <button type="button" role="menuitem" onClick={() => useRowAction(session => showSessionDetails(session))}>
             <Info size={15} aria-hidden="true" />会话详情
+          </button>
+          <button type="button" role="menuitem" disabled={Boolean(busy)} onClick={() => useRowAction(session => void downloadConversation(session, 'md'))}>
+            <FileCode2 size={15} aria-hidden="true" />导出 Markdown
+          </button>
+          <button type="button" role="menuitem" disabled={Boolean(busy)} onClick={() => useRowAction(session => void downloadConversation(session, 'json'))}>
+            <FileCode2 size={15} aria-hidden="true" />导出 JSON
           </button>
           <hr />
           <button type="button" role="menuitem" className="conversation-row-menu-danger"
@@ -3272,6 +3895,9 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
                 {headerContext}
               </div>
               <div className="workspace-conversation-actions">
+                {!sidePane && !retired && !selectedDeleted && selectedId && historyReady ? <ConversationTurnNavigator key={`turn-navigation:${selectedId}`}
+                  session={selectedId} revision={scopedStatus?.history_revision ?? 0} bookmarks={selectedBookmarks}
+                  onLocate={sequence => void locateMessage(sequence)} /> : null}
                 {!sidePane && selected ? <button type="button" className="btn btn-icon conversation-title-menu" aria-label="会话操作" title="会话操作"
                   onClick={event => openRowMenu({ session: selected, summary }, event.currentTarget)}><MoreHorizontal size={16} aria-hidden="true" /></button> : null}
                 {!sidePane && !selectedDeleted && scopedStatus?.runtime_capabilities.supports_side_chat && selected.project_id === projectId
@@ -3316,10 +3942,13 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
         <div className="workspace-conversation-content">
 
           {findSession === selectedId && selectedId ? <ConversationFind key={`find:${selectedId}`} session={selectedId}
-            revision={scopedStatus?.history_revision ?? 0} onLocate={sequence => void locateMessage(sequence)} onClose={closeFind} /> : null}
+            revision={scopedStatus?.history_revision ?? 0} onLocate={sequence => void locateMessage(sequence)}
+            onSearchProject={projectId && sharedSidebar && !sidePane ? () => setProjectSearch(true) : undefined}
+            onClose={closeFind} /> : null}
 
           {active && handoffSource === selectedId ? <ManagedConversationHandoff key={`handoff:${handoffSource}`} projectId={projectId} source={selected}
-            boundary={handoffBoundary} close={closeHandoff} stage={stageHandoff} stageNew={handoffBoundary ? stageNewHandoff : undefined} /> : null}
+            boundary={handoffBoundary} close={closeHandoff} stage={stageHandoff} stageNew={handoffBoundary ? stageNewHandoff : undefined}
+            compact={handoffCompaction ? compactWithHandoff : undefined} /> : null}
           {pendingSideChat && !selectedDeleted ? <div className="workspace-conversations-pending">
             <span>侧会话创建结果待核对。</span>
             <button className="btn" type="button" disabled={Boolean(busy)} onClick={() => void createOrCheckChildConversation(pendingSideChat)}>核对侧会话</button>
@@ -3342,6 +3971,12 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
               resources={resources} onStageMessage={!retired && !selectedDeleted && historyReady && !busy && !pendingDelivery ? stageMessage : undefined} regenerate={regenerate}
               onInsertMessageReference={!retired && !selectedDeleted && historyReady && !busy && !pendingDelivery ? insertMessageReference : undefined}
               onLocateMessageReference={reference => void openProjectMatch(reference)}
+              bookmarks={selectedBookmarks} onBookmark={selectedId && !sidePane && !selectedDeleted && historyReady && !retired
+                ? sequence => bookmarks.update(current => {
+                  const rows = current[selectedId] ?? [];
+                  return { ...current, [selectedId]: rows.includes(sequence) ? rows.filter(existing => existing !== sequence) : [...rows, sequence] };
+                })
+                : undefined}
               onReturnSideReply={!selectedDeleted && historyReady && !busy && sideChat?.source_session_id
                 ? row => sidePane ? void sidePane.bringReply(row.session_id, row.sequence)
                   : void openRelatedConversation(sideChat.source_session_id!, row) : undefined}
@@ -3401,20 +4036,25 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
           <p className="workspace-conversation-retired">此对话已删除。恢复后可继续。</p>
         </> : <form className="workspace-conversation-compose" onSubmit={event => { event.preventDefault(); void send(); }}>
           {connectionStatus ? <div className={`conversation-composer-status${pendingDelivery || waitingForInput || disconnected ? ' needs-attention' : ''}`} role="status">{connectionStatus}</div> : null}
-          {executorReceipt ? <div className="conversation-composer-status needs-attention" role="status">
-            <span>执行器连接待核对</span>
-            <button type="button" className="btn btn-quiet" disabled={Boolean(busy)} onClick={async () => {
-              setBusy('核对执行器连接');
-              try { await managedSessions.request(executorReceipt, true); }
-              catch (reason) { setIssue(managedError(reason)); }
-              finally { setRefresh(value => value + 1); setBusy(''); }
-            }}>核对执行器连接</button>
-          </div> : null}
+          {restoreSubmissionButton}
           {contextReadback && contextReadback.session === selectedId ? <div className="conversation-composer-status" role="status">
             <span>{contextReadback.text}</span>
             <button type="button" className="btn btn-icon" title="关闭上下文用量" aria-label="关闭上下文用量"
               onClick={() => { ++contextReadSequence.current; setContextReadback(null); }}><X size={14} aria-hidden="true" /></button>
           </div> : null}
+          {activity.length ? <details className="conversation-composer-activity">
+            <summary>
+              <Clock size={13} aria-hidden="true" />
+              <span>{activity[activity.length - 1].event.payload.label || '工具活动'}</span>
+              <small>{activity[activity.length - 1].event.turn_id === view.activeTurn ? '进行中' : '结果待核对'}</small>
+            </summary>
+            <ul>{activity.slice(-6).map(row => <li key={row.sequence}>
+              <button type="button" className="btn btn-quiet" onClick={() => void locateMessage(row.sequence, 'tool.started')}>
+                {row.event.payload.label || '工具活动'}
+              </button>
+              <small>{row.event.turn_id === view.activeTurn ? '进行中' : '结果待核对'}</small>
+            </li>)}</ul>
+          </details> : null}
           {activeQuestion && selectedId ? <ConversationQuestions key={activeQuestion.id} sessionId={selectedId}
             provider={providerName(selected.runtime_provider)} request={activeQuestion} disabled={Boolean(busy) || stoppingCodexTurn}
             onSettled={() => conversationWake.current?.()} /> : null}
@@ -3424,7 +4064,7 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
             <button type="button" className="btn" onClick={() => { setMessageDraft(null); draftInput.current?.focus(); }}>取消</button>
           </div> : null}
           {!historyView && (queuedItems.length > 0 || showQueuePause) ? <section className="workspace-conversation-inbox" aria-label="待处理消息">
-            <header><span>待处理 · {queuedItems.length}</span>{showQueuePause && queueState?.paused_reason ? <>
+            <header><span>待处理 · {queuedItems.length}</span>{showQueuePause && queueState?.paused_reason && !connectionStatus && !activeQuestion ? <>
               <span role="status">{queueState.paused_reason === 'interrupted' ? '已暂停' : queueState.paused_reason === 'failed' ? canResumeQueue ? '发送失败后，待派发消息已暂停' : '可编辑或重试失败消息' : queueState.paused_reason === 'context_stale' ? '对象已更新' : queueState.paused_reason === 'permission_revoked' ? '插件授权已撤销' : queueState.paused_reason === 'outcome_unknown' ? '执行结果待核对' : '投递待核对'}</span>
               {!queueNeedsReconciliation ? canResumeQueue ? <button type="button" className="btn" disabled={Boolean(busy) || inProgress} onClick={() => void resumeQueuedItems()}>继续队列</button> : null : <button type="button" className="btn" disabled={Boolean(busy)} onClick={async () => {
                 const request = queueState.items.find(item => item.item_id === queueState.active_item_id)?.request_id;
@@ -3434,8 +4074,14 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
                 catch (reason) { setIssue(managedError(reason)); }
                 finally { setBusy(''); }
               }}>核对原请求</button>}
-            </> : null}</header>
-            {queuedItems.map((item,index) => {
+            </> : null}{selectedId && !sidePane && queueWriterConflict && !connectionStatus && !activeQuestion
+              ? <button type="button" className="btn btn-quiet" disabled={Boolean(busy)}
+                onClick={() => void locateWorkspaceWriter(selectedId)}>查看占用</button> : null}
+              {hiddenQueueCount ? <button type="button" className="btn btn-quiet" aria-expanded={expandedQueue}
+                onClick={() => setExpandedQueueSession(expandedQueue ? undefined : selectedId)}>
+                {expandedQueue ? '收起' : `还有 ${hiddenQueueCount} 条`}
+              </button> : null}</header>
+            {(expandedQueue ? queuedRows : previewQueue).map(({ item, index }) => {
               const editKey = `${item.item_id}:${item.revision}`;
               const editable = item.state === 'queued' && item.editable;
               const text = item.content;
@@ -3444,7 +4090,8 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
               const reorderable = item.state === 'queued' && !item.native_command;
               const promote = queueSteerTurn && editable && !item.file_references?.length && !item.skill_references?.length && !item.had_attachments;
               const changed = (inboxEdits[editKey] ?? item.content) !== item.content;
-              return <div className="workspace-conversation-inbox-item" key={item.item_id}>
+              return <div className="workspace-conversation-inbox-item" key={item.item_id}
+                data-quiet={item.state === 'queued' && !item.steer_request_id}>
                 <span className="workspace-conversation-inbox-index">{index + 1}</span>
                 <span className="workspace-conversation-inbox-content" title={text}>{item.native_command === 'compact' ? '压缩上下文' : text}</span>
                 <small>{item.steer_request_id ? '追加待核对' : item.state === 'accepted' ? '等待 Codex 确认'
@@ -3501,9 +4148,17 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
                 {editable ? <button type="button" className="btn btn-icon" aria-label={`编辑待处理消息 ${index + 1}`} title="编辑消息" disabled={Boolean(busy)} onClick={() => setEditingInboxItem(editKey)}><Pencil size={15} aria-hidden="true" /></button> : null}
                 {item.state === 'queued' ? <button type="button" className="btn btn-icon" aria-label="取消待处理消息" title="取消待处理消息" disabled={Boolean(busy)} onClick={() => void cancelQueuedItem(item)}><X size={15} aria-hidden="true" /></button> : null}
                 </div>
-                {item.service_route ? <div className="conversation-inbox-file-references">
-                  <span>{serviceCatalog?.groups.find(group => group.id === item.service_route?.service_id)?.name
-                    ?? item.service_route.service_id} · {item.service_route.model_id}</span>
+                {(expandedQueue || item.state !== 'queued') && (item.execution || item.service_route || item.model_id) ?
+                  <div className="conversation-inbox-file-references">
+                    <span title={item.execution?.instance ?? undefined}>{[
+                      item.execution && providerName(item.execution.provider),
+                      item.service_route && (serviceCatalog?.groups.find(group => group.id === item.service_route?.service_id)?.name ?? item.service_route.service_id),
+                      item.service_route?.model_id || item.model_id,
+                      item.execution?.access && executionAccessLabel(item.execution.access),
+                    ].filter(Boolean).join(' · ')}</span>
+                  </div> : null}
+                {item.image_count ? <div className="conversation-inbox-file-references">
+                  <ImagePlus size={13} aria-hidden="true" /><span>{item.image_count} 张图片</span>
                 </div> : null}
                 {item.file_references?.length ? <div className="conversation-inbox-file-references" aria-label="引用的工作区文件">
                   <FileCode2 size={13} aria-hidden="true" /><span title={item.file_references.join('\n')}>{item.file_references.join('、')}</span>
@@ -3537,22 +4192,29 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
             {selectedGrant ? <p role="status">{selectedGrant.writable ? '允许读取及修改' : '只读'}：{selectedGrant.files.join('、')}</p> : null}
             </fieldset>
           </details> : null}
-          {selected && supportsNativeImageInput(selected.runtime_provider, capabilities?.supports_image_context) ? <details className="workspace-conversation-attachments" key={`images:${selectedId}`}>
+          {selected && !pendingExecutor && supportsNativeImageInput(selected.runtime_provider, capabilities?.supports_image_context) ? <details className="workspace-conversation-attachments" key={`images:${selectedId}`}>
             <summary aria-label="添加附件" title="选择图片或直接粘贴截图"><Plus size={20} aria-hidden="true" /></summary>
             <fieldset className="workspace-conversation-files workspace-conversation-images" disabled={Boolean(busy) || imageBusy || Boolean(pendingDelivery) || waitingForInput}>
             <legend>本轮图片上下文</legend>
             <div>
-              <button type="button" className="btn" onClick={() => void prepareImage(selected.session_id)}><ImagePlus size={14} aria-hidden="true" />选择图片</button>
+              <button type="button" className="btn" disabled={selectedImages.length >= maxComposerImages}
+                onClick={() => void prepareImages(selected.session_id)}><ImagePlus size={14} aria-hidden="true" />选择图片</button>
+              <button type="button" className="btn" onClick={() => documentPicker.current?.click()}>
+                <FileCode2 size={14} aria-hidden="true" />导入文档文本
+              </button>
             </div>
-            {selectedImage ? <p role="status">{selectedImage.name} · 仅随下一条消息发送；执行器可能保留图片历史。</p>
-              : <p>仅 PNG/JPEG；选择范围限当前工作区。也可以直接粘贴截图。</p>}
+            <p>PNG / JPEG · {selectedImages.length}/{maxComposerImages}</p>
             </fieldset>
           </details> : null}
-          {selectedImage ? <div className="workspace-conversation-thumbnail" title={selectedImage.name}>
-            {selectedImage.preview_url?.startsWith('data:image/png;base64,')
-              ? <img src={selectedImage.preview_url} alt={selectedImage.name} width={76} height={68} />
-              : <span className="workspace-conversation-thumbnail-fallback">{selectedImage.name}</span>}
-            <button type="button" aria-label="移除图片" title="移除图片" disabled={imageBusy || Boolean(busy) || Boolean(pendingDelivery)} onClick={() => void clearImage()}><span><X size={13} aria-hidden="true" /></span></button>
+          {selectedImages.length ? <div className="workspace-conversation-thumbnails" role="group" aria-label="本轮图片">
+            {selectedImages.map((image, index) => <div key={image.id} className="workspace-conversation-thumbnail" title={image.name}>
+              {image.preview_url?.startsWith('data:image/png;base64,')
+                ? <img src={image.preview_url} alt={image.name} width={76} height={68} />
+                : <span className="workspace-conversation-thumbnail-fallback">{image.name}</span>}
+              <button type="button" aria-label={selectedImages.length === 1 ? '移除图片' : `移除第 ${index + 1} 张图片`}
+                title={`移除 ${image.name}`} disabled={imageBusy || Boolean(busy) || Boolean(pendingDelivery)}
+                onClick={() => clearImage(image)}><span><X size={13} aria-hidden="true" /></span></button>
+            </div>)}
           </div> : null}
           {fileReferenceChips}
           {diffCommentCards}
@@ -3562,7 +4224,7 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
             onClick={() => void openProjectMatch(reference)} title="定位引用的消息">消息 #{reference.sequence}</button>)}
           </>} input={{
             ...commands.inputProps, ref: draftInput, 'aria-label': sidePane ? '侧会话消息' : '消息', 'aria-describedby': composerShortcutsId,
-            value: creatingForSend || pendingLocalMessage ? '' : draft, disabled: retired || Boolean(busy) || Boolean(pendingDelivery),
+            value: draft, disabled: retired, onBlur: () => { flushDrafts(); },
             onChange: event => commands.onChange(event.currentTarget, (event.nativeEvent as InputEvent).inputType),
             placeholder: retired ? '此会话保留为历史记录' : inProgress ? capabilities?.supports_message_queue ? '继续输入，Enter 加入队列…' : '写下下一条消息…' : '输入消息…',
             onPaste: event => { closeCommands(); pasteImage(event); }, onKeyDown: event => {
@@ -3579,6 +4241,19 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
               /> : null}
             {selectedGrant ? <small>{selectedGrant.writable ? '可修改' : '只读'} · {selectedGrant.files.length} 个文件</small> : null}
             <div className="conversation-composer-models">
+            {historyReady && !retired ? <ConversationToolbarMenu label="上下文" icon={<ChartPie size={14} aria-hidden="true" />}
+              kind="context" value="">
+              {close => <>
+                <p className="conversation-toolbar-note" title={selected.workspace_ref || undefined}>{directoryName(selected.workspace_ref) || '会话工作区'}</p>
+                {selectedFileReferences.map(file => <p className="conversation-toolbar-note" key={file.identity} title={file.path}>{file.path}</p>)}
+                {selectedImages.length ? <p className="conversation-toolbar-note">{selectedImages.length} 张图片</p> : null}
+                {executorOptions?.pending || readCompactionContext() ? <button type="button" className="conversation-toolbar-option"
+                  onClick={() => { close(); setHandoffCompaction(false); setHandoffBoundary(undefined); setHandoffSource(selected.session_id); }}>查看交接</button> : null}
+                {scopedStatus?.native_commands?.includes('context') && selectedId
+                  ? <button type="button" className="conversation-toolbar-option" onClick={() => { close(); void readContextUsage(selectedId); }}>读取执行器用量</button>
+                  : <p className="conversation-toolbar-note">上下文用量未知</p>}
+              </>}
+            </ConversationToolbarMenu> : null}
             {composerProvider === 'personal.codex' && selected.workspace_ref
               || composerProvider === 'acp.opencode' && pendingExecutor && selected.workspace_ref
               ? <ConversationModelMenu workspace={selected.workspace_ref!} provider={composerProvider}
@@ -3645,6 +4320,7 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
           </div>
         </div>}
         {paths.length ? <form className="workspace-conversation-compose" onSubmit={event => { event.preventDefault(); void createFromComposer('send'); }}>
+          {restoreSubmissionButton}
           {catalogFeedbackInComposer && catalogFeedback ? <div id={composerStatusId} className="conversation-composer-feedback">{catalogFeedback}</div>
             : !catalog && !catalogIssue && firstDraft ? <div id={composerStatusId} className="workspace-conversation-compose-meta conversation-composer-feedback" role="status">正在核对会话列表，草稿已保存。</div> : null}
           <ConversationComposerCard cardProps={{ ...attachmentDrop, onKeyDown: event => {
@@ -3661,7 +4337,7 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
             </>} input={{
               ...commands.inputProps, ref: draftInput, 'aria-label': '消息',
               'aria-describedby': catalogFeedback || !catalog && firstDraft ? `${composerShortcutsId} ${composerStatusId}` : composerShortcutsId,
-              value: sendingFirst ? '' : firstDraft, disabled: !canDraftNew, placeholder: '输入消息…',
+              value: firstDraft, disabled: !canDraftNew, onBlur: () => { flushDrafts(); }, placeholder: '输入消息…',
               onChange: event => { targetSelectionHandled.current = true; commands.onChange(event.currentTarget, (event.nativeEvent as InputEvent).inputType); },
               onPaste: event => { closeCommands(); pasteImage(event); },
               onKeyDown: event => {
@@ -3677,7 +4353,10 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
             </button> : null}
             <div className="conversation-composer-controls">
               <ConversationPermissionMenu key={provider} provider={provider} value={draftAccess}
-                disabled={Boolean(busy) || Boolean(pendingCreate)} onSelect={selectDraftAccess} />
+                disabled={Boolean(busy) || Boolean(pendingCreate)} onSelect={selectDraftAccess}
+                onRemember={ownsCurrentPath ? value => {
+                  defaultAccess.update(current => ({ ...current, [provider]: value }));
+                } : undefined} />
               <div className="conversation-composer-models">
               {provider === 'personal.codex' || provider === 'acp.deepseek-harness' || provider === 'acp.opencode'
                 ? <ConversationModelMenu key={draftModelKey} workspace={currentPath} provider={provider}

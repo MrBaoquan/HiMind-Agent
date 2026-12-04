@@ -1235,11 +1235,14 @@ fn scheduled_runtime_lease(
         "{}:{}:{}",
         handoff.source_reference, mission.mission_id, task_id
     );
-    Ok(Some(crate::workspace_lease::RuntimeLeaseGuard::acquire(
-        Path::new(&mission.workspace.root),
-        &session,
-        remaining.as_secs().max(60),
-    )?))
+    Ok(Some(
+        crate::workspace_lease::RuntimeLeaseGuard::acquire_for_target(
+            Path::new(&mission.workspace.root),
+            &session,
+            &format!("mission:{}", mission.mission_id),
+            remaining.as_secs().max(60),
+        )?,
+    ))
 }
 
 fn is_succeeded_bound_review(

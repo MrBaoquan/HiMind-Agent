@@ -21,7 +21,9 @@ pub(crate) mod service_routes;
 mod settings;
 mod switch_executor;
 pub(crate) use service_routes::desktop_operation as desktop_session_service;
-pub(crate) use switch_executor::{active_desktop_session, selection as select_desktop_executor};
+pub(crate) use switch_executor::{
+    active_desktop_session, desktop_handoff, selection as select_desktop_executor,
+};
 mod snapshots;
 pub(crate) mod workflow_artifacts;
 pub(crate) mod workspace_browser;
@@ -91,6 +93,8 @@ struct ManagedSendRequest {
     file_grant_id: Option<String>,
     image_grant_id: Option<String>,
     #[serde(default)]
+    image_grant_ids: Vec<String>,
+    #[serde(default)]
     file_references: Vec<local_results::WorkspaceFileReference>,
     #[serde(default)]
     skill_references: Vec<runtime::codex_skills::SkillReference>,
@@ -146,6 +150,7 @@ fn managed_ledger() -> Result<crate::store::local_runs::LocalRunLedger, String> 
 pub(crate) fn inbox_item_view(
     item: &crate::store::local_runs::managed_session_inbox::ManagedSessionInboxItem,
 ) -> Value {
+    use crate::store::local_runs::managed_session_inbox::QUEUED_EXECUTION;
     let is_plugin = item.context["plugin_id"].is_string();
     let content = if is_plugin {
         item.context["user_message"]
@@ -154,8 +159,11 @@ pub(crate) fn inbox_item_view(
     } else {
         &item.content
     };
-    let had_attachments =
-        item.context["file_grant_id"].is_string() || item.context["image_grant_id"].is_string();
+    let image_count = item.context["image_grant_ids"].as_array().map_or_else(
+        || usize::from(item.context["image_grant_id"].is_string()),
+        |grants| grants.len(),
+    );
+    let had_attachments = item.context["file_grant_id"].is_string() || image_count > 0;
     let file_references = item.context["file_references"]
         .as_array()
         .into_iter()
@@ -172,6 +180,8 @@ pub(crate) fn inbox_item_view(
         "inbox_id":item.inbox_id,"item_id":item.item_id,"session_id":item.session_id,
         "request_id":item.request_id,"content":content,"model_id":item.model_id,
         "had_attachments":had_attachments,
+        "image_count":image_count,
+        "execution":item.context[QUEUED_EXECUTION],
         "service_route":item.context["service_route"],
         "file_references":file_references,
         "skill_references":skill_references,
@@ -179,7 +189,7 @@ pub(crate) fn inbox_item_view(
         "command_error":item.context["command_error"].as_str(),
         "delivery_error":item.context["delivery_error"].as_str(),
         "execution_error":item.context["execution_error"].as_str(),
-        "editable":!is_plugin && item.context.as_object().is_some_and(|context|context.keys().all(|key| matches!(key.as_str(), "file_references" | "skill_references" | "delivery_error" | "service_route"))),
+        "editable":!is_plugin && item.context.as_object().is_some_and(|context|context.keys().all(|key| matches!(key.as_str(), "file_references" | "skill_references" | "delivery_error" | "service_route" | QUEUED_EXECUTION))),
         "state":item.state,"revision":item.revision,"turn_id":item.turn_id,
         "created_at":item.created_at,"updated_at":item.updated_at
     })
@@ -206,9 +216,28 @@ pub(crate) fn restore_desktop_inbox_image(
         .recoverable_inbox_image(&reference.session_id, item_id, revision)
         .map_err(|_| "CODEX_IMAGE_SELECTION_EXPIRED")?
         .ok_or("CODEX_IMAGE_SELECTION_EXPIRED")?;
-    let image = crate::store::credentials::unprotect_secret_for_current_user(&encrypted)
+    let bundle = crate::store::credentials::unprotect_secret_for_current_user(&encrypted)
         .map_err(|_| "CODEX_IMAGE_SELECTION_EXPIRED")?;
-    runtime::codex_images::restore(session_id, &image).map_err(str::to_owned)
+    let images = runtime::codex_images::unpack(&bundle)?;
+    let mut restored = Vec::with_capacity(images.len());
+    for image in images {
+        match runtime::codex_images::restore(session_id, &image) {
+            Ok(grant) => restored.push(grant),
+            Err(error) => {
+                for grant in restored {
+                    if let Some(id) = grant["id"].as_str() {
+                        let _ = runtime::codex_images::revoke(session_id, id);
+                    }
+                }
+                return Err(error.into());
+            }
+        }
+    }
+    if restored.len() == 1 {
+        Ok(restored.remove(0))
+    } else {
+        Ok(json!({"images":restored}))
+    }
 }
 
 #[cfg(test)]
@@ -507,6 +536,14 @@ pub(crate) fn compact_conversation(
     session_id: &str,
     request_id: &str,
 ) -> Result<Value, Box<dyn std::error::Error>> {
+    compact_conversation_with_revision(session_id, request_id, None)
+}
+
+pub(crate) fn compact_conversation_with_revision(
+    session_id: &str,
+    request_id: &str,
+    history_revision: Option<u64>,
+) -> Result<Value, Box<dyn std::error::Error>> {
     let reference = managed_reference(session_id)?;
     let ledger = managed_ledger().map_err(std::io::Error::other)?;
     if reference.runtime_provider != crate::runtime::PROVIDER_CODEX
@@ -516,6 +553,11 @@ pub(crate) fn compact_conversation(
         || request_id.starts_with(crate::app::plugin_conversation::REQUEST_PREFIX)
     {
         return Err("SESSION_COMMAND_UNSUPPORTED".into());
+    }
+    if let Some(revision) = history_revision {
+        if ledger.history_revision(session_id)? != revision {
+            return Err("SESSION_SWITCH_HANDOFF_HISTORY_CHANGED".into());
+        }
     }
     let result = requests::enqueue(
         &ledger,
@@ -880,8 +922,10 @@ fn invoke_managed(operation: &str, input: &Value) -> Result<Value, Box<dyn std::
                 "native_command",
                 "durable_image",
                 "image_grant_id",
+                "image_grant_ids",
                 "file_grant_id",
                 "service_route",
+                crate::store::local_runs::managed_session_inbox::QUEUED_EXECUTION,
             ]
             .iter()
             .any(|key| context.get(*key).is_some())
@@ -897,7 +941,9 @@ fn invoke_managed(operation: &str, input: &Value) -> Result<Value, Box<dyn std::
             {
                 return Err("PLUGIN_CONVERSATION_PERMISSION_REQUIRED".into());
             }
-            if request.file_grant_id.is_some() || request.image_grant_id.is_some() {
+            let has_images =
+                request.image_grant_id.is_some() || !request.image_grant_ids.is_empty();
+            if request.file_grant_id.is_some() || has_images {
                 if !context
                     .as_object()
                     .is_some_and(|context| context.is_empty())
@@ -907,8 +953,7 @@ fn invoke_managed(operation: &str, input: &Value) -> Result<Value, Box<dyn std::
                 }
                 if (request.file_grant_id.is_some()
                     && reference.runtime_provider != runtime::claude::PROVIDER)
-                    || (request.image_grant_id.is_some()
-                        && reference.runtime_provider != crate::runtime::PROVIDER_CODEX)
+                    || (has_images && reference.runtime_provider != crate::runtime::PROVIDER_CODEX)
                 {
                     return Err("SESSION_RUNTIME_PROVIDER_UNSUPPORTED".into());
                 }
@@ -937,6 +982,10 @@ fn invoke_managed(operation: &str, input: &Value) -> Result<Value, Box<dyn std::
             }
             if let Some(grant) = request.image_grant_id {
                 context["image_grant_id"] = json!(grant);
+                context["durable_image"] = json!(true);
+            }
+            if !request.image_grant_ids.is_empty() {
+                context["image_grant_ids"] = json!(request.image_grant_ids);
                 context["durable_image"] = json!(true);
             }
             if reference.runtime_provider == crate::runtime::PROVIDER_CODEX && !plugin_proposal {

@@ -57,6 +57,9 @@ import { agentApi, type AIServiceListResult, type AIServiceTemplateListResult, t
 import { hydrateWorkflowOptionSources } from './pages/workflowOptionSources';
 import { useMissionCatalog } from './pages/useMissionCatalog';
 import { useWorkCatalog } from './work/useWorkCatalog';
+import { useNavigationPreference } from './components/useNavigationPreference';
+import { useConversationAutoArchive } from './pages/useConversationAutoArchive';
+import { CONVERSATION_ALERTS_KEY, conversationAlertEntries, normalizeConversationAlerts } from './work/conversationActions';
 import { useResultCatalog } from './work/useResultCatalog';
 import { useDashboardHistory } from './work/useDashboardHistory';
 import { advanceNavigation, navigationLocation, navigationMode, popNavigation, returnToNavigation, type NavigationFrame, type NavigationMode } from './navigationHistory';
@@ -237,6 +240,9 @@ function AgentApp() {
   const [settingsFieldRequest, setSettingsFieldRequest] = useState<{ id: string; revision: number } | undefined>(() => settingsWindow?.field ? { id: settingsWindow.field, revision: 0 } : undefined);
   const [settingsTab, setSettingsTab] = useState<SettingsTab | null>(settingsWindow?.tab ?? (legacyLogsLanding() ? 'logs' : null));
   const [status, setStatus] = useState<AgentStatus | null>(null);
+  useConversationAutoArchive(!isSettingsWindow && Boolean(status), count => {
+    notify('success', `已归档 ${count} 个完成的对话`);
+  });
   const [projectionSyncStatus, setProjectionSyncStatus] = useState<ProjectionSyncStatus | null>(null);
   const [projectionRequeueBusy, setProjectionRequeueBusy] = useState(false);
   const statusRef = useRef<AgentStatus | null>(null);
@@ -331,6 +337,8 @@ function AgentApp() {
     status?.provider?.agent_id || status?.dashboard_agent_id || '', status?.provider?.user_id || '',
   ]));
   const workCatalog = useWorkCatalog(missionCatalog, !isSettingsWindow, dashboardHistory);
+  const conversationAlerts = useNavigationPreference(CONVERSATION_ALERTS_KEY, normalizeConversationAlerts);
+  const seenConversationAlerts = useRef<Set<string> | null>(null);
   const taskListContext = useRef<TaskListContext>(EMPTY_TASK_CONTEXT);
   const [returnToTasks, setReturnToTasks] = useState(false);
   const [approvalHistoryOnly, setApprovalHistoryOnly] = useState(false);
@@ -1372,6 +1380,26 @@ function AgentApp() {
   }, [isSettingsWindow]);
 
   useEffect(() => {
+    const snapshot = workCatalog.conversationStates;
+    if (!snapshot || isSettingsWindow) return;
+    const previous = seenConversationAlerts.current;
+    const seen = previous ?? new Set<string>();
+    const location = conversationLocation.current;
+    const activeSession = page === 'builtin-ai' && document.hasFocus() && typeof location === 'object' ? location?.sessionId : undefined;
+    for (const item of conversationAlertEntries(snapshot)) {
+      if (seen.has(item.key)) continue;
+      seen.add(item.key);
+      if (previous && conversationAlerts.value && activeSession !== item.session) notify('info', item.text);
+    }
+    while (seen.size > 2_000) {
+      const first = seen.values().next();
+      if (first.done) break;
+      seen.delete(first.value);
+    }
+    seenConversationAlerts.current = seen;
+  }, [workCatalog.conversationStates, conversationAlerts.value, isSettingsWindow, page]);
+
+  useEffect(() => {
     if (!workflowCenter) return;
     for (const item of workflowCenter.runs) {
       const message = workflowWaitingNotification(item);
@@ -2263,6 +2291,7 @@ function AgentApp() {
       workItemRequest={builtinAiWorkspaceRequest.workItemRequest}
       onLocationChange={saveConversationLocation}
       onOpenWorkflowRun={runId => navigate({ page: 'workflows', runId })}
+      onOpenMission={missionId => navigate({ page: 'tasks', missionId }, undefined, '对话')}
       onManageProject={id => navigate({ page: 'workspaces', projectId: id })}
       onBackToProjectActivity={hasProjectReturn ? navigateBackToProject : returnToProjectActivity ? () => { setReturnToProjectActivity(false); navigate('workspaces'); } : undefined}
     />;
@@ -2372,7 +2401,8 @@ function AgentApp() {
     }
     if (nextPage === 'builtin-ai' && typeof target !== 'string') {
       if (target.sessionId) setBuiltinAiWorkspaceRequest(current => ({ revision: current.revision + 1, target: {
-        kind: 'project', projectId: target.projectId || '', name: target.projectName || '个人工作', path: target.workspace || '', sessionId: target.sessionId, action: target.conversationAction,
+        kind: 'project', projectId: target.projectId || '', name: target.projectName || '个人工作', path: target.workspace || '', sessionId: target.sessionId,
+        action: target.conversationAction, messageSequence: target.conversationSequence,
       } }));
       else if (target.newConversation) {
         setBuiltinAiWorkspaceRequest(current => ({ revision: current.revision + 1, newDraft: true,
@@ -2589,6 +2619,8 @@ function AgentApp() {
     if (page === 'approvals') return <ApprovalsPage key={String(approvalHistoryOnly)} independentMode={!dashboardEnabled()} approvals={approvals} history={approvalHistory} onRefresh={() => run(refreshApprovals)} onRespond={(id, approved) => run(async () => { await agentApi.respondApproval(id, approved); await refreshApprovals(); await refreshStatus(); }, undefined, '审批处理失败')} onOpenSettings={() => openSettingsWindow('settings', 'approval')} onBackToInbox={approvalHistoryOnly ? () => navigate('inbox') : undefined} />;
     if (page === 'results') return <ResultsPage key={resultsScopeKey} catalog={resultCatalog} {...resultsScope} initialContext={resultsContexts.current.get(resultsScopeKey)} onContextChange={saveResultsContext} onNavigate={navigate} />;
     if (page === 'tasks') return <TaskCenterPage
+      conversationStates={workCatalog.conversationStates}
+      onOpenConversation={target => navigate(target, undefined, '执行动态')}
       dashboardEnabled={dashboardEnabled()}
       currentTask={status?.current_task || null}
       initialMissionId={missionTarget.missionId}

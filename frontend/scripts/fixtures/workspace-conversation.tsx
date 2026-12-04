@@ -1,5 +1,6 @@
 // Browser-only UI fixture. Never used as production or native-runtime evidence.
 import { createRoot } from 'react-dom/client';
+import { useConversationAutoArchive } from '../../src/pages/useConversationAutoArchive';
 import { useEffect, useState } from 'react';
 import '../../styles.css';
 import imageRecoveryPreview from '../../../docs/ui-reviews/conversation-v03/sample-build.png?inline';
@@ -15,6 +16,7 @@ import { agentApi, type BuiltinAiWorkspaceTarget } from '../../src/services/agen
 import { managedSessions, type ManagedCatalog, type ManagedEvent, type ManagedExecutorRecord, type ManagedInboxItem, type ManagedServiceRoute, type ManagedPreview, type ManagedReceipt, type ManagedSession, type ManagedStatus } from '../../src/services/managedSessions';
 import { managedConversation } from '../../src/pages/managedConversationModel';
 import { seedWorkItemDraft } from '../../src/pages/workItemConversation';
+import { conversationHandoff } from '../../src/pages/composeConversationHandoff';
 import type { ConversationWorkSnapshot } from '../../src/work/conversationActions';
 
 const storage = 'managed-conversation-browser-backend';
@@ -147,7 +149,7 @@ function advanceFixtureInbox(id: string) {
   item.turn_id = 'queue-turn-' + item.inbox_id;
   backend.receipts[item.request_id] = { session: backend.sessions.find(session => session.session_id === id)!, request_id: item.request_id, turn_id: item.turn_id, delivery_state: 'accepted' };
   append(id, 'turn.started', item.turn_id);
-  append(id, 'message.user', item.turn_id, item.content);
+  append(id, 'message.user', item.turn_id, item.content, item.image_count ? { image_count: item.image_count } : undefined);
   if (sendRecovery && item.model_id === 'gpt-6-luna') {
     item.state = 'failed';
     (backend.pauses ||= {})[id] = 'failed';
@@ -185,6 +187,21 @@ window.addEventListener('fixture-queue-unknown', () => {
   item.state = 'delivery_unknown';
   (backend.pauses ||= {})[id] = 'delivery_unknown';
   save();
+});
+window.addEventListener('fixture-seed-long-inbox', () => {
+  const session = backend.sessions[0]?.session_id;
+  if (!session) return;
+  const items = backend.inbox ||= [];
+  for (let index = 1; index <= 24; index++) {
+    const id = 1000 + index;
+    const state = index === 24 ? 'delivery_unknown' : index === 23 ? 'failed' : 'queued';
+    items.push({ inbox_id: id, item_id: `long-inbox-${id}`, session_id: session,
+      request_id: `long-inbox-request-${id}`, content: `待处理样本 ${index}`, editable: state === 'queued',
+      state, revision: 1, created_at: id, updated_at: id });
+  }
+  (backend.pauses ||= {})[session] = 'delivery_unknown';
+  save();
+  window.dispatchEvent(new CustomEvent('fixture-conversation-changed', { detail: session }));
 });
 agentApi.startBuiltinAiSession = async () => { sessionStorage.setItem('fixture-retired-start-called', 'true'); throw new Error('Retired transport must never start'); };
 agentApi.openExternalUrl = async url => { sessionStorage.setItem('fixture-opened-external-url', url); };
@@ -891,18 +908,53 @@ managedSessions.events = async (id, cursor, direction = 'after') => {
   if (streamTiming) window.dispatchEvent(new CustomEvent('fixture-stream-timing', { detail: { session: id, stage: 'events', bytes: new TextEncoder().encode(JSON.stringify(result)).length } }));
   return result;
 };
-managedSessions.searchMessages = async (project, query, before) => {
+managedSessions.handoffContext = async (id, boundary) => {
+  const session = backend.sessions.find(row => row.session_id === id);
+  if (!session || backend.organization?.[id]?.deleted) throw new Error('SESSION_NOT_FOUND');
+  const page = boundary ? await managedSessions.events(id, `${id}:${boundary.sequence + 1}`, 'before')
+    : await managedSessions.events(id, undefined, 'latest');
+  if (boundary && !page.events.some(row => row.sequence === boundary.sequence
+    && row.event.turn_id === boundary.turn && row.event.event_type === 'turn.completed')) {
+    throw new Error('SESSION_HANDOFF_BOUNDARY_INVALID');
+  }
+  const through = boundary?.sequence ?? page.head_sequence;
+  const { history } = conversationHandoff(session, { ...page, head_sequence: through }, '');
+  return { session_id: id, history_revision: page.history_revision ?? 0, through, text: history };
+};
+const fixtureSearchProjectMessages = async (project: string | null, query: string, before?: number) => {
   const found = backend.events.map((row, index) => ({ row, index: index + 1 })).reverse().filter(({ row, index }) => {
     const owner = backend.sessions.find(session => session.session_id === row.session_id);
-    return owner?.project_id === project && !backend.organization?.[row.session_id]?.deleted
+    return owner?.project_id && (!project || owner.project_id === project) && !backend.organization?.[row.session_id]?.deleted
       && (before === undefined || index < before)
       && ['message.assistant', 'message.user'].includes(row.event.event_type)
       && row.event.payload.content?.toLowerCase().includes(query.toLowerCase());
   });
   return { matches: found.slice(0, 50).map(({ row }) => ({ session_id: row.session_id, sequence: row.sequence,
-    title: backend.organization?.[row.session_id]?.title || '新对话', snippet: row.event.payload.content! })),
+    title: backend.organization?.[row.session_id]?.title || '新对话', snippet: row.event.payload.content!,
+    project_id: backend.sessions.find(session => session.session_id === row.session_id)?.project_id })),
     next_before: found.length > 50 ? found[49].index : null };
 };
+managedSessions.searchMessages = fixtureSearchProjectMessages;
+managedSessions.searchAllMessages = (query, before) => fixtureSearchProjectMessages(null, query, before);
+const fixtureSearchSession = async (id: string, query: string | undefined, revision: number, before?: number) => {
+  const appliedRevert = JSON.parse(sessionStorage.getItem('fixture-applied-revert') || 'null');
+  if (revision !== Number(appliedRevert?.session_id === id)) throw new Error('SESSION_MESSAGE_HISTORY_CHANGED');
+  const hidden = sessionStorage.getItem('fixture-hidden-message');
+  const matches = backend.events.filter(row => row.session_id === id && (before === undefined || row.sequence < before)
+    && `${id}:${row.sequence}` !== hidden && !backend.organization?.[id]?.deleted
+    && (query === undefined ? row.event.event_type === 'message.user' : ['message.assistant', 'message.user'].includes(row.event.event_type))
+    && (query === undefined ? row.event.payload.content?.trim() : row.event.payload.content?.toLowerCase().includes(query.trim().toLowerCase())))
+    .sort((left, right) => right.sequence - left.sequence);
+  const calls = JSON.parse(sessionStorage.getItem('fixture-session-search-reads') || '[]');
+  sessionStorage.setItem('fixture-session-search-reads', JSON.stringify([...calls, { id, query, revision, before }]));
+  return {
+    matches: matches.slice(0, 50).map(row => ({ session_id: id, sequence: row.sequence,
+      title: backend.organization?.[id]?.title || '新对话', snippet: row.event.payload.content!.slice(0, 160) })),
+    next_before: matches.length > 50 ? matches[49].sequence : null,
+  };
+};
+managedSessions.searchSessionMessages = fixtureSearchSession;
+managedSessions.conversationTurns = (id, revision, before) => fixtureSearchSession(id, undefined, revision, before);
 window.addEventListener('fixture-append-history', () => {
   const session=backend.sessions[0];
   if (session) append(session.session_id,'message.assistant','long-active','读取旧页期间到达的新消息');
@@ -924,6 +976,7 @@ managedSessions.selectImage = async id => {
   if (new URLSearchParams(location.search).has('image-error')) throw new Error('CODEX_IMAGE_OUTSIDE_WORKSPACE');
   if (new URLSearchParams(location.search).has('image-cancel')) return null;
   const grant = { id: crypto.randomUUID(), name: 'diagram.png' };
+  pastedImages.set(grant.id, id);
   sessionStorage.setItem('fixture-last-selected-image-grant', grant.id);
   return grant;
 };
@@ -940,10 +993,12 @@ managedSessions.releaseImage = async (_id, grant) => {
 managedSessions.restoreImage = async ({ session_id, item_id, revision }) => {
   const item = fixtureInbox(session_id).items.find(row => row.item_id === item_id && row.revision === revision);
   if (item?.state !== 'failed' || !item.image_recoverable) throw new Error('CODEX_IMAGE_SELECTION_EXPIRED');
-  const id = crypto.randomUUID();
-  pastedImages.set(id, session_id);
-  recordImageAction('issued', session_id, id);
-  return { id, name: '截图.png', preview_url: imageRecoveryPreview };
+  return Array.from({ length: item.image_count ?? 1 }, () => {
+    const id = crypto.randomUUID();
+    pastedImages.set(id, session_id);
+    recordImageAction('issued', session_id, id);
+    return { id, name: '截图.png', preview_url: imageRecoveryPreview };
+  });
 };
 managedSessions.pasteImage = async (session, file) => {
   if (!isV03 || backend.sessions.find(row => row.session_id === session)?.runtime_provider !== 'personal.codex'
@@ -956,16 +1011,11 @@ managedSessions.pasteImage = async (session, file) => {
     reader.readAsDataURL(file);
   });
   const id = crypto.randomUUID();
-  for (const [grant, owner] of pastedImages) {
-    if (owner !== session) continue;
-    pastedImages.delete(grant);
-    recordImageAction('replaced', session, grant);
-  }
   pastedImages.set(id, session);
   recordImageAction('issued', session, id);
   return { id, name: file.type === 'image/png' ? '截图.png' : '截图.jpg', preview_url };
 };
-managedSessions.send = async (id, content, request, grant, imageGrant, model, files, skills) => {
+managedSessions.send = async (id, content, request, grant, imageGrantIds = [], model, files, skills) => {
   const lifecycle: string[] = JSON.parse(sessionStorage.getItem('fixture-model-lifecycle') || '[]');
   lifecycle.push('send'); sessionStorage.setItem('fixture-model-lifecycle', JSON.stringify(lifecycle));
   const attempts = JSON.parse(sessionStorage.getItem('fixture-send-attempts') || '[]');
@@ -975,15 +1025,17 @@ managedSessions.send = async (id, content, request, grant, imageGrant, model, fi
   if (queueEnabled) {
     const inbox = backend.inbox ||= [];
     const existing = inbox.find(item => item.request_id === request);
-    if (!existing && imageGrant) {
-      if (pastedImages.get(imageGrant) !== id) throw new Error('CODEX_IMAGE_SELECTION_EXPIRED');
-      pastedImages.delete(imageGrant);
-      recordImageAction('consumed', id, imageGrant);
+    if (!existing && imageGrantIds.length) {
+      if (imageGrantIds.some(grantId => pastedImages.get(grantId) !== id)) throw new Error('CODEX_IMAGE_SELECTION_EXPIRED');
+      for (const grantId of imageGrantIds) {
+        pastedImages.delete(grantId);
+        recordImageAction('consumed', id, grantId);
+      }
     }
     const item: ManagedInboxItem = existing || {
       inbox_id: inbox.length + 1, item_id: 'inbox-' + request, request_id: request, session_id: id,
-      content, model_id: model, state: 'queued', revision: 1, editable: !imageGrant, created_at: 1, updated_at: 1,
-      ...(imageGrant ? { had_attachments: true } : {}),
+      content, model_id: model, state: 'queued', revision: 1, editable: !imageGrantIds.length, created_at: 1, updated_at: 1,
+      ...(imageGrantIds.length ? { had_attachments: true, image_count: imageGrantIds.length } : {}),
       ...(files?.length ? { file_references: files.map(file => file.path) } : {}),
       ...(skills?.length ? { skill_references: skills.map(skill => skill.name) } : {}),
     };
@@ -1008,22 +1060,24 @@ managedSessions.send = async (id, content, request, grant, imageGrant, model, fi
     throw new Error('DEEPSEEK_HARNESS_WORKSPACE_WRITE_BUSY');
   }
   sessionStorage.setItem('fixture-last-file-grant', grant || '');
-  sessionStorage.setItem('fixture-last-image-grant', imageGrant || '');
+  sessionStorage.setItem('fixture-last-image-grant', imageGrantIds[0] || '');
   sessionStorage.setItem('fixture-last-sent-model', model || '');
   if (new URLSearchParams(location.search).has('rejected')) {
     rejected.add(request);
     throw new Error('CODEX_THREAD_UNAVAILABLE');
   }
-  if (isV03 && imageGrant) {
-    if (pastedImages.get(imageGrant) !== id) throw new Error('CODEX_IMAGE_GRANT_INVALID');
-    pastedImages.delete(imageGrant);
-    recordImageAction('consumed', id, imageGrant);
+  if (isV03 && imageGrantIds.length) {
+    if (imageGrantIds.some(grantId => pastedImages.get(grantId) !== id)) throw new Error('CODEX_IMAGE_GRANT_INVALID');
+    for (const grantId of imageGrantIds) {
+      pastedImages.delete(grantId);
+      recordImageAction('consumed', id, grantId);
+    }
   }
   const turn = `turn-${backend.events.length + 1}`;
   const scenario = new URLSearchParams(location.search);
   const resultFixture = scenario.has('turn-failure');
   const receipt = { session: backend.sessions.find(session => session.session_id === id)!, request_id: request, turn_id: turn, ...(resultFixture ? { provider_request_id: `provider-${request}` } : {}) };
-  backend.receipts[request] = receipt; append(id, 'turn.started', turn); append(id, 'message.user', turn, content, { ...(imageGrant ? { image_count: 1 } : {}), ...(resultFixture ? { request_id: `provider-${request}` } : {}) });
+  backend.receipts[request] = receipt; append(id, 'turn.started', turn); append(id, 'message.user', turn, content, { ...(imageGrantIds.length ? { image_count: imageGrantIds.length } : {}), ...(resultFixture ? { request_id: `provider-${request}` } : {}) });
   if (streamTiming) {
     const time = (stage: string, sequence?: number) => window.dispatchEvent(new CustomEvent('fixture-stream-timing', { detail: { session: id, stage, sequence } }));
     time('admitted');
@@ -1415,10 +1469,20 @@ if (new URLSearchParams(location.search).has('archive-completed')) {
     sessionStorage.setItem('fixture-archive-started', 'true');
   }
   save();
-  managedSessions.markTaskComplete = async (id, completed) => {
+  managedSessions.taskDelivery = async id => ({
+    completed: rows[id]?.completed === true,
+    summary: sessionStorage.getItem('fixture-delivery:' + id),
+  });
+  managedSessions.markTaskComplete = async (id, completed, summary) => {
     rows[id] = { ...rows[id], completed };
+    if (completed && summary !== undefined) sessionStorage.setItem('fixture-delivery:' + id, summary);
+    if (!completed) sessionStorage.removeItem('fixture-delivery:' + id);
     save();
     return { completed };
+  };
+  managedSessions.archiveCandidates = async days => {
+    sessionStorage.setItem('fixture-archive-after', String(days));
+    return { session_ids: Object.keys(rows).filter(id => rows[id].completed && !rows[id].archived) };
   };
   managedSessions.archiveCompleted = async (ids, drafts, apply) => {
     const eligible = ids.filter(id => rows[id]?.completed && !rows[id]?.archived && !drafts.includes(id));
@@ -1517,6 +1581,8 @@ if (new URLSearchParams(location.search).has('executor-switch')) {
 }
 if (new URLSearchParams(location.search).has('conversation-flow')) {
   const readStatus = managedSessions.get;
+  const readEvents = managedSessions.events;
+  const readRequest = managedSessions.request;
   const create = managedSessions.create;
   const readModels = managedSessions.codexModels;
   const waitFor = (event: string) => new Promise<void>(resolve => window.addEventListener(event, () => resolve(), { once: true }));
@@ -1526,6 +1592,26 @@ if (new URLSearchParams(location.search).has('conversation-flow')) {
     return count;
   };
   let newSession = '';
+  let delayedReceipt: ManagedReceipt | undefined;
+  let offline = false;
+  const phase = (name: string) => performance.mark('fixture-flow:' + name);
+  window.addEventListener('fixture-flow-disconnect', () => { offline = true; });
+  window.addEventListener('fixture-flow-reconnect', () => {
+    offline = false;
+    window.dispatchEvent(new Event('online'));
+  });
+  managedSessions.events = async (...args) => {
+    if (offline) throw new Error('fixture transport unavailable');
+    return readEvents(...args);
+  };
+  managedSessions.request = async (id, reconcile) => {
+    if (offline) throw new Error('fixture transport unavailable');
+    if (delayedReceipt?.request_id === id) {
+      increment(reconcile ? 'fixture-flow-reconcile' : 'fixture-flow-readback');
+      return delayedReceipt;
+    }
+    return readRequest(id, reconcile);
+  };
   let releaseStatus!: () => void;
   const statusGate = new Promise<void>(resolve => { releaseStatus = resolve; });
   window.addEventListener('fixture-flow-release-status', releaseStatus);
@@ -1540,6 +1626,7 @@ if (new URLSearchParams(location.search).has('conversation-flow')) {
     return receipt;
   };
   managedSessions.get = async id => {
+    if (offline) throw new Error('fixture transport unavailable');
     if (id === newSession) {
       increment('fixture-flow-status');
       await statusGate;
@@ -1564,15 +1651,24 @@ if (new URLSearchParams(location.search).has('conversation-flow')) {
     const turn = 'fixture-flow-turn-' + count;
     const providerRequest = 'fixture-flow-request-' + request;
     const receipt: ManagedReceipt = { session, request_id: request, turn_id: turn, provider_request_id: providerRequest, delivery_state: 'accepted' };
+    phase('received-' + count);
     const begin = () => {
+      phase('started-' + count);
       append(id, 'turn.started', turn);
       append(id, 'message.user', turn, content, { request_id: providerRequest });
     };
     const complete = () => {
+      phase('reply-' + count);
       append(id, 'message.assistant', turn, `短回复 ${count}。`);
       append(id, 'turn.completed', turn);
     };
     window.addEventListener('fixture-flow-complete-' + count, complete, { once: true });
+    if (sessionStorage.getItem('fixture-flow-send-disconnect') === '1') {
+      begin();
+      delayedReceipt = receipt;
+      offline = true;
+      throw new Error('fixture transport disconnected before receipt');
+    }
     if (id === newSession) {
       begin();
       await waitFor('fixture-flow-release-send');
@@ -1584,10 +1680,14 @@ if (new URLSearchParams(location.search).has('conversation-flow')) {
     return receipt;
   };
 }
-createRoot(document.getElementById('root')!).render(new URLSearchParams(location.search).has('shell-entry') || new URLSearchParams(location.search).has('work-entry') || workspaceEntry ? <ConversationShellFixture /> : new URLSearchParams(location.search).has('unified-entry') ? <UnifiedAiFixture /> :
+function AutoArchiveFixture() {
+  useConversationAutoArchive(true, count => sessionStorage.setItem('fixture-auto-archived', String(count)));
+  return null;
+}
+createRoot(document.getElementById('root')!).render(<>{new URLSearchParams(location.search).has('archive-completed') ? <AutoArchiveFixture /> : null}{new URLSearchParams(location.search).has('shell-entry') || new URLSearchParams(location.search).has('work-entry') || workspaceEntry ? <ConversationShellFixture /> : new URLSearchParams(location.search).has('unified-entry') ? <UnifiedAiFixture /> :
 <main className="workspace-registry" style={{ height: 'calc(100vh - 32px)', minHeight: 0, display: 'flex', padding: '16px', overflow: 'hidden' }}>
   {new URLSearchParams(location.search).has('ai-entry')
     ? <ProjectAiFixture />
     : <WorkspaceConversationPanel projectId="fixture-project" includeChildren={false} paths={fixturePaths} onRevealResult={new URLSearchParams(location.search).has('result-actions') ? revealResult : undefined}
       onOpenWorkflowRun={resultSidebar ? run => sessionStorage.setItem('fixture-opened-result-run', run) : undefined} />}
-</main>);
+</main>}</>);

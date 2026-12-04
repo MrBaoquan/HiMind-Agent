@@ -119,18 +119,21 @@ try {
   const deliveryLabel = uncertain.page.getByText('有一项投递待核对', { exact: true });
   await uncertain.page.locator('form.workspace-conversation-compose').getByRole('status').filter({ has: deliveryLabel }).waitFor();
   assert.equal(await deliveryLabel.count(), 1);
-  assert.equal(await uncertain.input.inputValue(), addition);
+  assert.equal(await uncertain.input.inputValue(), '');
+  await uncertain.input.fill('追加待核对时写的新草稿。');
   const pending = await uncertain.page.evaluate(() => JSON.parse(localStorage.getItem('workspace-conversation-pending.v1:fixture-project')));
   assert.equal(pending.operation, 'steer'); assert.equal(pending.expected_turn_id, (await calls(uncertain.page))[0].expected);
   await uncertain.page.reload();
   await uncertain.page.getByRole('button', { name: '核对投递', exact: true }).waitFor();
   assert.equal((await calls(uncertain.page)).length, 1);
   assert.equal(await uncertain.append.isDisabled(), true);
-  assert.equal(await uncertain.input.isDisabled(), true, 'an uncertain steer keeps the draft and blocks another submission');
+  assert.equal(await uncertain.input.inputValue(), '追加待核对时写的新草稿。');
+  assert.equal(await uncertain.input.isEditable(), true, 'an uncertain steer blocks submission while the next draft remains editable');
   await uncertain.page.getByRole('button', { name: '停止本轮', exact: true }).click();
   await uncertain.page.getByRole('button', { name: '核对投递', exact: true }).waitFor();
   await uncertain.page.getByRole('button', { name: '核对投递', exact: true }).click();
   await uncertain.page.getByText('已追加到原轮次。', { exact: true }).waitFor();
+  assert.equal(await uncertain.input.inputValue(), '追加待核对时写的新草稿。');
   assert.equal((await calls(uncertain.page)).length, 1);
   assert.equal((await backend(uncertain.page)).events.filter(row => row.event.event_type === 'turn.started').length, 1);
   assert.equal((await backend(uncertain.page)).events.filter(row => row.event.event_type === 'message.user').length, 2);
@@ -146,7 +149,7 @@ try {
   const restore = missing.page.getByRole('button', { name: '恢复追加', exact: true });
   await restore.waitFor();
   assert.equal((await calls(missing.page)).length, 1);
-  assert.equal(await missing.input.inputValue(), addition);
+  assert.equal(await missing.input.inputValue(), '');
   await restore.click();
   await missing.page.getByText('已追加到原轮次。', { exact: true }).waitFor();
   const attempts = await calls(missing.page);
@@ -163,7 +166,7 @@ try {
   await prepared.page.getByRole('button', { name: '恢复追加', exact: true }).click();
   await prepared.page.getByText('投递结果仍待确认，消息未重新发送。', { exact: true }).waitFor();
   assert.equal((await calls(prepared.page)).length, 1);
-  assert.equal(await prepared.input.inputValue(), addition);
+  assert.equal(await prepared.input.inputValue(), '');
   cases.push('recovery-rechecks-ledger-and-never-dispatches-a-prepared-request');
 
   const delayed = await fixture('steer=1&steer-delayed=1');

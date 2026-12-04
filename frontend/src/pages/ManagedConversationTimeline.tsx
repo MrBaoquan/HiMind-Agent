@@ -1,5 +1,5 @@
 import { createContext, isValidElement, memo, useContext, useEffect, useRef, useState, type ReactNode } from 'react';
-import { Check, ChevronRight, CircleAlert, Copy, CornerUpLeft, FolderOpen, GitFork, History, Link2, PanelRight, Pencil, Quote, RotateCcw, Wrench } from 'lucide-react';
+import { Bookmark, Check, ChevronRight, CircleAlert, Copy, CornerUpLeft, FolderOpen, GitFork, History, Link2, PanelRight, Pencil, Quote, RotateCcw, Wrench } from 'lucide-react';
 import Markdown, { type Components } from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import { BusyIndicator } from '../components/BusyIndicator';
@@ -106,7 +106,7 @@ export const AssistantMarkdown = memo(function AssistantMarkdown({ content }: { 
   </div>;
 });
 
-function MessageActions({ content, user, onStage, onInsertMessageReference, onRegenerate, onLinkArtifact, onReturnSideReply, onFork, onHandoff, onEditRevert, onRevert }: {
+function MessageActions({ content, user, onStage, onInsertMessageReference, onRegenerate, onLinkArtifact, onReturnSideReply, onFork, onHandoff, onEditRevert, onRevert, onBookmark, bookmarked }: {
   content: string; user: boolean; onStage?: (mode: 'edit' | 'quote') => void; onRegenerate?: () => void;
   onLinkArtifact?: (button: HTMLButtonElement) => void;
   onReturnSideReply?: () => void;
@@ -115,6 +115,8 @@ function MessageActions({ content, user, onStage, onInsertMessageReference, onRe
   onHandoff?: () => void;
   onEditRevert?: () => void;
   onRevert?: () => void;
+  onBookmark?: () => void;
+  bookmarked?: boolean;
 }) {
   const [result, setResult] = useState<'copied' | 'failed' | null>(null);
   const timer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
@@ -131,6 +133,8 @@ function MessageActions({ content, user, onStage, onInsertMessageReference, onRe
     </button>
     {onStage ? <button type="button" className="btn btn-icon" aria-label="引用到草稿" title="引用到草稿" onClick={() => onStage('quote')}><Quote size={15} aria-hidden="true" /></button> : null}
     {onInsertMessageReference ? <button type="button" className="btn btn-icon" aria-label="插入消息引用" title="插入可跳转的消息引用" onClick={onInsertMessageReference}><Link2 size={15} aria-hidden="true" /></button> : null}
+    {onBookmark ? <button type="button" className="btn btn-icon" aria-label={bookmarked ? '移除书签' : '添加书签'} title={bookmarked ? '移除书签' : '添加书签'}
+      aria-pressed={Boolean(bookmarked)} onClick={onBookmark}><Bookmark size={15} fill={bookmarked ? 'currentColor' : 'none'} aria-hidden="true" /></button> : null}
     {user && onStage ? <button type="button" className="btn btn-icon" aria-label="编辑后重发" title="编辑后重发" onClick={() => onStage('edit')}><Pencil size={15} aria-hidden="true" /></button> : null}
     {onRegenerate ? <button type="button" className="btn btn-icon" aria-label="重新生成回复" title="重新生成回复（添加一轮对话）" onClick={onRegenerate}><RotateCcw size={15} aria-hidden="true" /></button> : null}
     {onLinkArtifact ? <button type="button" className="btn btn-icon" aria-label="关联工作流产物" title="关联工作流产物" onClick={event => onLinkArtifact(event.currentTarget)}><Link2 size={15} aria-hidden="true" /></button> : null}
@@ -300,7 +304,7 @@ export function ManagedConversationPreview({ content, continuation, provider }: 
   </article>;
 }
 
-export const ManagedConversationTimeline = memo(function ManagedConversationTimeline({ entries, provider, activeTurn, resources, onStageMessage, onInsertMessageReference, onLocateMessageReference, regenerate, onLinkArtifact, onOpenWorkflowRun, onOpenResult, onReturnSideReply, onFork, onHandoff, onEditRevert, onRevert, completedTurns }: {
+export const ManagedConversationTimeline = memo(function ManagedConversationTimeline({ entries, provider, activeTurn, resources, onStageMessage, onInsertMessageReference, onLocateMessageReference, regenerate, onLinkArtifact, onOpenWorkflowRun, onOpenResult, onReturnSideReply, onFork, onHandoff, onEditRevert, onRevert, completedTurns, onBookmark, bookmarks }: {
   entries: ManagedEvent[];
   provider: string;
   activeTurn: string;
@@ -318,6 +322,8 @@ export const ManagedConversationTimeline = memo(function ManagedConversationTime
   onEditRevert?: (row: ManagedEvent) => void;
   onRevert?: (turn: string) => void;
   completedTurns?: ReadonlySet<string>;
+  onBookmark?: (sequence: number) => void;
+  bookmarks?: readonly number[];
 }) {
   const { pairs, consumed } = pairManagedActivities(entries);
   const visibleRows = entries.filter(row => !consumed.has(row.sequence));
@@ -353,6 +359,7 @@ export const ManagedConversationTimeline = memo(function ManagedConversationTime
           {payload.image_count ? <small className="managed-message-attachment">包含 {payload.image_count} 张图片</small> : null}
         </div>
         {payload.content ? <MessageActions content={payload.content} user onStage={stage}
+          bookmarked={bookmarks?.includes(sequence)} onBookmark={onBookmark && (() => onBookmark(sequence))}
           onInsertMessageReference={onInsertMessageReference ? () => onInsertMessageReference(row) : undefined}
           onEditRevert={onEditRevert && turn && completedTurns?.has(turn) && !payload.image_count ? () => onEditRevert(row) : undefined}
           onRevert={onRevert && turn && completedTurns?.has(turn) ? () => onRevert(turn) : undefined} /> : null}
@@ -361,6 +368,7 @@ export const ManagedConversationTimeline = memo(function ManagedConversationTime
         <strong className="managed-message-author sr-only">{event.runtime_provider ? managedProviderNames[event.runtime_provider] || event.runtime_provider : provider}</strong>
         <AssistantMarkdown content={payload.content ?? ''} />
         {payload.content ? <MessageActions content={payload.content} user={false} onStage={stage}
+          bookmarked={bookmarks?.includes(sequence)} onBookmark={onBookmark && (() => onBookmark(sequence))}
           onInsertMessageReference={onInsertMessageReference ? () => onInsertMessageReference(row) : undefined}
           onRegenerate={regenerate?.answerSequence === sequence ? regenerate.run : undefined}
           onReturnSideReply={onReturnSideReply && turn && completedTurns?.has(turn) ? () => onReturnSideReply(row) : undefined}

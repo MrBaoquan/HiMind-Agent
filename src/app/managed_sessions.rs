@@ -68,8 +68,11 @@ pub(crate) async fn invoke_managed_session(
             | "interrupt"
             | "events"
             | "messages.search"
+            | "messages.search.session"
+            | "context.handoff"
             | "workspace.git.list"
             | "workspace.git.status"
+            | "workspace.writer"
             | "workspace.git.review"
             | "workspace.git.integrate"
             | "workspace.git.resume"
@@ -94,6 +97,8 @@ pub(crate) async fn invoke_managed_session(
             | "executor.repair"
             | "execution-access.select"
             | "organize.complete"
+            | "organize.delivery"
+            | "organize.archive-candidates"
             | "organize.archive-batch"
             | "preview.live"
             | "reconcile"
@@ -129,7 +134,10 @@ pub(crate) async fn invoke_managed_session(
     tauri::async_runtime::spawn_blocking(move || {
         if matches!(
             operation.as_str(),
-            "organize.complete" | "organize.archive-batch"
+            "organize.complete"
+                | "organize.delivery"
+                | "organize.archive-batch"
+                | "organize.archive-candidates"
         ) {
             if !main_window {
                 return Err("SESSION_OPERATION_UNSUPPORTED".into());
@@ -255,7 +263,9 @@ pub(crate) async fn invoke_managed_session(
             #[derive(serde::Deserialize)]
             #[serde(deny_unknown_fields)]
             struct Search {
-                project_id: String,
+                project_id: Option<String>,
+                #[serde(default)]
+                all_projects: bool,
                 query: String,
                 before: Option<i64>,
             }
@@ -263,13 +273,79 @@ pub(crate) async fn invoke_managed_session(
                 serde_json::from_value(input).map_err(|_| "SESSION_MESSAGE_SEARCH_INVALID")?;
             let registry =
                 crate::workspace_registry::Registry::load().map_err(|error| error.to_string())?;
-            if registry.project(&search.project_id).is_none() {
-                return Err("PROJECT_NOT_FOUND".into());
+            let ledger = crate::store::local_runs::LocalRunLedger::open_default()
+                .map_err(|error| error.to_string())?;
+            return match (search.project_id, search.all_projects) {
+                (Some(project), false) if registry.project(&project).is_some() => {
+                    ledger.search_project_messages(&project, &search.query, search.before)
+                }
+                (None, true) => {
+                    let projects: Vec<&str> = registry
+                        .projects
+                        .iter()
+                        .map(|project| project.id.as_str())
+                        .collect();
+                    ledger.search_registered_messages(&projects, &search.query, search.before)
+                }
+                (Some(_), false) => return Err("PROJECT_NOT_FOUND".into()),
+                _ => return Err("SESSION_MESSAGE_SEARCH_INVALID".into()),
+            }
+            .map_err(|error| error.to_string());
+        }
+        if operation == "workspace.writer" {
+            if !main_window {
+                return Err("SESSION_OPERATION_UNSUPPORTED".into());
+            }
+            let id = input["session_id"].as_str().ok_or("SESSION_NOT_FOUND")?;
+            return workspace_writer(id).map_err(|error| error.to_string());
+        }
+        if operation == "context.handoff" {
+            if !main_window {
+                return Err("SESSION_OPERATION_UNSUPPORTED".into());
+            }
+            #[derive(serde::Deserialize)]
+            #[serde(deny_unknown_fields)]
+            struct HandoffRequest {
+                session_id: String,
+                before: Option<(u64, String)>,
+            }
+            let request: HandoffRequest =
+                serde_json::from_value(input).map_err(|_| "SESSION_HANDOFF_BOUNDARY_INVALID")?;
+            return crate::session_service::desktop_handoff(&request.session_id, request.before);
+        }
+        if operation == "messages.search.session" {
+            if !main_window {
+                return Err("SESSION_OPERATION_UNSUPPORTED".into());
+            }
+            #[derive(serde::Deserialize)]
+            #[serde(deny_unknown_fields)]
+            struct Search {
+                session_id: String,
+                query: Option<String>,
+                before: Option<i64>,
+                history_revision: u64,
+            }
+            let search: Search =
+                serde_json::from_value(input).map_err(|_| "SESSION_MESSAGE_SEARCH_INVALID")?;
+            let status = gateway
+                .invoke(
+                    &InvocationContext::tauri(),
+                    "workspace.session.managed.get",
+                    json!({"session_id":search.session_id}),
+                )
+                .map_err(|error| error.to_string())?;
+            if status["deleted"] == true {
+                return Err("SESSION_NOT_FOUND".into());
             }
             let ledger = crate::store::local_runs::LocalRunLedger::open_default()
                 .map_err(|error| error.to_string())?;
             return ledger
-                .search_project_messages(&search.project_id, &search.query, search.before)
+                .search_session_messages(
+                    &search.session_id,
+                    search.query.as_deref(),
+                    search.before,
+                    search.history_revision,
+                )
                 .map_err(|error| error.to_string());
         }
         if matches!(
@@ -409,12 +485,14 @@ pub(crate) async fn invoke_managed_session(
             struct CompactRequest {
                 session_id: String,
                 request_id: String,
+                history_revision: Option<u64>,
             }
             let request: CompactRequest =
                 serde_json::from_value(input).map_err(|_| "SESSION_COMMAND_INVALID")?;
-            return crate::session_service::compact_conversation(
+            return crate::session_service::compact_conversation_with_revision(
                 &request.session_id,
                 &request.request_id,
+                request.history_revision,
             )
             .map_err(|error| error.to_string());
         }
@@ -774,7 +852,10 @@ pub(crate) async fn invoke_managed_session(
                 .map_err(str::to_owned);
         }
         let context = InvocationContext::tauri();
-        if operation == "send" && input.get("image_grant_id").is_some() && !main_window {
+        if operation == "send"
+            && (input.get("image_grant_id").is_some() || input.get("image_grant_ids").is_some())
+            && !main_window
+        {
             return Err("CODEX_IMAGE_DESKTOP_REQUIRED".into());
         }
         if operation == "send" && input.get("file_references").is_some() && !main_window {
@@ -861,12 +942,68 @@ pub(crate) async fn invoke_managed_session(
     .map_err(|e| e.to_string())?
 }
 
+fn workspace_writer(id: &str) -> Result<Value, Box<dyn std::error::Error>> {
+    let ledger = crate::store::local_runs::LocalRunLedger::open_default()?;
+    let source = ledger
+        .get_public_session_binding(id)?
+        .ok_or("SESSION_NOT_FOUND")?;
+    let workspace = source
+        .workspace_ref
+        .as_deref()
+        .ok_or("SESSION_WORKSPACE_REQUIRED")?;
+    registered_workspace(workspace)?;
+    if ledger.session_is_deleted(id)? || ledger.is_plugin_proposal_session(id)? {
+        return Err("SESSION_NOT_FOUND".into());
+    }
+    let leases = crate::workspace_lease::list(&json!({"workspace_root":workspace}))?;
+    let writer = leases["leases"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|lease| lease["mode"] == "write");
+    let Some(writer) = writer else {
+        return Ok(json!({"state":"free"}));
+    };
+    if writer["runtime_managed"] == true && writer["owner_client"] == "himind-runtime" {
+        let target = writer["target_id"].as_str().unwrap_or_default();
+        if let Some(session) = target.strip_prefix("conversation:") {
+            let root = ledger
+                .session_segment_root(session)?
+                .unwrap_or_else(|| session.into());
+            if let Some(owner) = ledger.get_public_session_binding(&root)? {
+                if owner.project_id == source.project_id
+                    && !ledger.session_is_deleted(&root)?
+                    && !ledger.is_plugin_proposal_session(&root)?
+                    && owner
+                        .workspace_ref
+                        .as_deref()
+                        .is_some_and(|path| crate::workspace_registry::paths_equal(path, workspace))
+                {
+                    return Ok(json!({"state":"conversation","session":owner}));
+                }
+            }
+        } else if let Some(id) = target.strip_prefix("mission:") {
+            if let Ok(mission) =
+                crate::mission::MissionStore::open_default().and_then(|store| store.get(id))
+            {
+                if crate::workspace_registry::paths_equal(&mission.workspace.root, workspace) {
+                    return Ok(
+                        json!({"state":"mission","mission_id":mission.mission_id,"title":mission.title}),
+                    );
+                }
+            }
+        }
+    }
+    Ok(json!({"state":"occupied"}))
+}
+
 fn organize(operation: &str, input: Value) -> Result<Value, String> {
     #[derive(serde::Deserialize)]
     #[serde(deny_unknown_fields)]
     struct Complete {
         session_id: String,
-        completed: bool,
+        completed: Option<bool>,
+        summary: Option<String>,
     }
     #[derive(serde::Deserialize)]
     #[serde(deny_unknown_fields)]
@@ -875,10 +1012,29 @@ fn organize(operation: &str, input: Value) -> Result<Value, String> {
         #[serde(default)]
         draft_sessions: Vec<String>,
         apply: bool,
+        archive_after_days: Option<u8>,
     }
     let ledger = crate::store::local_runs::LocalRunLedger::open_default()
         .map_err(|error| error.to_string())?;
-    if operation == "organize.complete" {
+    if operation == "organize.archive-candidates" {
+        #[derive(serde::Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Candidates {
+            days: u8,
+            after: Option<String>,
+        }
+        let request: Candidates =
+            serde_json::from_value(input).map_err(|_| "SESSION_ORGANIZATION_INVALID")?;
+        let after = request.after.as_deref().unwrap_or_default();
+        if !matches!(request.days, 7 | 30) || after.len() > 512 {
+            return Err("SESSION_ORGANIZATION_INVALID".into());
+        }
+        let ids = ledger
+            .completed_archive_candidates(request.days, after)
+            .map_err(|error| error.to_string())?;
+        return Ok(json!({"session_ids":ids}));
+    }
+    if matches!(operation, "organize.complete" | "organize.delivery") {
         let request: Complete =
             serde_json::from_value(input).map_err(|_| "SESSION_ORGANIZATION_INVALID")?;
         if ledger
@@ -889,17 +1045,37 @@ fn organize(operation: &str, input: Value) -> Result<Value, String> {
                 .session_segment_root(&request.session_id)
                 .map_err(|error| error.to_string())?
                 .is_some()
+            || ledger
+                .is_plugin_proposal_session(&request.session_id)
+                .map_err(|error| error.to_string())?
+            || ledger
+                .session_is_deleted(&request.session_id)
+                .map_err(|error| error.to_string())?
         {
             return Err("SESSION_NOT_FOUND".into());
         }
-        ledger
-            .mark_session_complete(&request.session_id, request.completed)
-            .map_err(|error| error.to_string())?;
-        return Ok(json!({"completed":request.completed}));
+        if operation == "organize.complete" {
+            let completed = request.completed.ok_or("SESSION_ORGANIZATION_INVALID")?;
+            ledger
+                .complete_session_with_delivery(
+                    &request.session_id,
+                    completed,
+                    request.summary.as_deref(),
+                )
+                .map_err(|error| error.to_string())?;
+        }
+        return ledger
+            .session_delivery(&request.session_id)
+            .map_err(|error| error.to_string());
     }
     let request: Batch =
         serde_json::from_value(input).map_err(|_| "SESSION_ORGANIZATION_INVALID")?;
-    if request.session_ids.len() > 100 || request.draft_sessions.len() > 500 {
+    if request.session_ids.len() > 100
+        || request.draft_sessions.len() > 500
+        || request
+            .archive_after_days
+            .is_some_and(|days| !matches!(days, 7 | 30))
+    {
         return Err("SESSION_ORGANIZATION_INVALID".into());
     }
     let drafts: std::collections::HashSet<_> =
@@ -919,8 +1095,11 @@ fn organize(operation: &str, input: Value) -> Result<Value, String> {
             continue;
         };
         if drafts.contains(id.as_str())
+            || ledger
+                .is_plugin_proposal_session(id)
+                .map_err(|error| error.to_string())?
             || !ledger
-                .organize_completed_session(id, false)
+                .organize_completed_session(id, false, request.archive_after_days)
                 .map_err(|error| error.to_string())?
         {
             protected.push(id);
@@ -933,7 +1112,7 @@ fn organize(operation: &str, input: Value) -> Result<Value, String> {
         if safe
             && (!request.apply
                 || ledger
-                    .organize_completed_session(id, true)
+                    .organize_completed_session(id, true, request.archive_after_days)
                     .map_err(|error| error.to_string())?)
         {
             eligible.push(id);

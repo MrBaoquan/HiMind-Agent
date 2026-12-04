@@ -100,6 +100,7 @@ impl WriteLeases {
         native: &str,
         request: &str,
         access: Access,
+        target: Option<&str>,
     ) -> Result<bool, String> {
         if self.closed {
             return Err("CODEX_CONTROL_CLOSED".into());
@@ -116,8 +117,12 @@ impl WriteLeases {
                 serde_json::to_vec(&(native, request)).map_err(|_| "CODEX_COMMAND_INVALID")?
             )
         );
-        let guard = RuntimeLeaseGuard::acquire(Path::new(workspace), &identity, 900)
-            .map_err(|_| "CODEX_WORKSPACE_WRITE_BUSY")?;
+        let target = target
+            .map(|id| format!("conversation:{id}"))
+            .unwrap_or_default();
+        let guard =
+            RuntimeLeaseGuard::acquire_for_target(Path::new(workspace), &identity, &target, 900)
+                .map_err(|_| "CODEX_WORKSPACE_WRITE_BUSY")?;
         self.held = Some(Held {
             guard,
             native: native.into(),
@@ -240,7 +245,8 @@ mod tests {
                 workspace,
                 "native",
                 "request",
-                Access::Native(Sandbox::FullAccess)
+                Access::Native(Sandbox::FullAccess),
+                None,
             )
             .unwrap());
         leases
@@ -260,7 +266,9 @@ mod tests {
         let foreign = RuntimeLeaseGuard::acquire(Path::new(&root), "foreign", 60).unwrap();
         let mut leases = WriteLeases::default();
         for access in [Access::Text, Access::Native(Sandbox::ReadOnly)] {
-            assert!(!leases.reserve(&root, "native", "request", access).unwrap());
+            assert!(!leases
+                .reserve(&root, "native", "request", access, None)
+                .unwrap());
         }
         for access in [
             Access::Workspace,
@@ -270,7 +278,7 @@ mod tests {
         ] {
             assert_eq!(
                 leases
-                    .reserve(&root, "native", "request", access)
+                    .reserve(&root, "native", "request", access, None)
                     .unwrap_err(),
                 "CODEX_WORKSPACE_WRITE_BUSY"
             );
@@ -335,7 +343,7 @@ mod tests {
         leases.process_drained();
         for access in [Access::Workspace, Access::Text] {
             assert_eq!(
-                leases.reserve(&root, "native", "late-request", access),
+                leases.reserve(&root, "native", "late-request", access, None),
                 Err("CODEX_CONTROL_CLOSED".into())
             );
         }
@@ -361,7 +369,7 @@ mod tests {
         leases.rejected("native");
         assert!(leases.held.is_none());
         assert!(leases
-            .reserve(&root, "native", "new-request", Access::Workspace)
+            .reserve(&root, "native", "new-request", Access::Workspace, None)
             .unwrap());
         leases.observe(&command("item/started", "turn-1", Value::Null));
         leases.rejected("native");
