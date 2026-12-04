@@ -4,7 +4,7 @@
  * Mission IDs arrive from an OS protocol URL. Keep this validation pure so the
  * security boundary is directly testable and both entry paths cannot drift.
  */
-export type MissionOpenBootstrap = { mission_id?: unknown };
+export type MissionOpenBootstrap = { mission_id?: unknown; mission_view?: unknown };
 
 export const MISSION_OPEN_EVENT = 'himind:mission-navigate';
 

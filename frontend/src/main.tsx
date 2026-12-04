@@ -1342,6 +1342,8 @@ function AgentApp() {
         return;
       }
       setMissionTarget(current => ({ missionId, revision: current.revision + 1 }));
+      const view = event.payload.mission_view;
+      setMissionResultTarget(view === 'delivery' || view === 'collaboration' ? { missionView: view } : {});
       setPage('tasks');
     }).then(remove => { unlisten = remove; }).catch(error => console.error('协作任务导航监听失败', error));
     return () => unlisten?.();

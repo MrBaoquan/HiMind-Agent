@@ -7037,6 +7037,9 @@ pub(crate) async fn invoke_plugin_view_capability(
             {
                 return Err("插件视图未声明工作项交接入口".into());
             }
+            if input.get("operation").is_some() && plugin.id != "com.himind.work-log" {
+                return Err("只能从来源工作台查看关联 Mission".into());
+            }
             return super::personal_workbench::invoke(&app, &gateway, &context, input);
         }
         if capability_id == super::plugin_conversation::ENTRY {
