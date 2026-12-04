@@ -259,7 +259,17 @@ export type ManagedServiceCatalog = {
   groups: Array<{ id: string; name: string; models: string[]; protocol: string; codex_compatible: boolean }>;
 };
 
-export type ManagedInboxItem = { service_route?: ManagedServiceRoute | null; execution?: { provider: ManagedProvider; access?: string | null; instance?: string | null } | null; inbox_id: number; item_id: string; session_id: string; request_id: string; content: string; model_id?: string | null; editable: boolean; had_attachments?: boolean; image_count?: number; image_recoverable?: boolean; file_references?: string[]; skill_references?: string[]; native_command?: 'compact' | 'acp' | null; command_error?: string | null; delivery_error?: string | null; execution_error?: string | null; state: 'queued' | 'dispatching' | 'accepted' | 'running' | 'completed' | 'failed' | 'canceled' | 'delivery_unknown'; revision: number; turn_id?: string | null; steer_request_id?: string; created_at: number; updated_at: number };
+export type ManagedInboxItem = {
+  service_route?: ManagedServiceRoute | null;
+  execution?: { provider: ManagedProvider; access?: string | null; instance?: string | null;
+    native_model?: { model: string; reasoning_effort?: string | null } | null } | null;
+  inbox_id: number; item_id: string; session_id: string; request_id: string; content: string; model_id?: string | null;
+  editable: boolean; had_attachments?: boolean; image_count?: number; image_recoverable?: boolean;
+  file_references?: string[]; skill_references?: string[]; native_command?: 'compact' | 'acp' | null;
+  command_error?: string | null; delivery_error?: string | null; execution_error?: string | null;
+  state: 'queued' | 'dispatching' | 'accepted' | 'running' | 'completed' | 'failed' | 'canceled' | 'delivery_unknown';
+  revision: number; turn_id?: string | null; steer_request_id?: string; created_at: number; updated_at: number;
+};
 export type ManagedFileGrant = { id: string; files: string[]; writable: boolean };
 export type ManagedImageGrant = { id: string; name: string; preview_url?: string };
 export type ManagedSkill = { id: string; name: string; display_name: string; description: string; scope: 'user' | 'repo' | 'system' | 'admin' };

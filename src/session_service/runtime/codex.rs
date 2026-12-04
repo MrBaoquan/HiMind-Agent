@@ -47,6 +47,8 @@ pub(crate) struct Request {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_effort: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub execution_access: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub skill_references: Option<Value>,
@@ -152,6 +154,7 @@ impl PersonalChatRuntime {
                 expected_turn_id: None,
                 image_data: None,
                 model_id: None,
+                reasoning_effort: None,
                 execution_access: None,
                 skill_references: None,
                 service_route: None,
@@ -171,6 +174,7 @@ impl PersonalChatRuntime {
                 expected_turn_id: None,
                 image_data: None,
                 model_id: None,
+                reasoning_effort: None,
                 execution_access: None,
                 skill_references: None,
                 service_route: None,
@@ -220,6 +224,7 @@ impl PersonalChatRuntime {
                 expected_turn_id: Some(expected_turn_id.into()),
                 image_data: None,
                 model_id: None,
+                reasoning_effort: None,
                 execution_access: None,
                 skill_references: None,
                 service_route: None,
@@ -277,6 +282,7 @@ pub(in crate::session_service) fn create_personal_chat_native(
             expected_turn_id: None,
             image_data: None,
             model_id: None,
+            reasoning_effort: None,
             execution_access: None,
             skill_references: None,
             service_route: None,
@@ -575,6 +581,61 @@ pub(crate) fn read_settings(workspace: &str, session_id: &str) -> Result<Value, 
         .call(json!({"operation":"settings","session_id":session_id}))
 }
 
+pub(crate) fn observed_queue_model(workspace: &str, session_id: &str) -> Option<QueueModel> {
+    let owner = controller::existing(PROVIDER, workspace)?;
+    let value = owner
+        .call_with_timeout(
+            json!({"operation":"queue-model","session_id":session_id}),
+            Duration::from_millis(250),
+        )
+        .ok()?;
+    serde_json::from_value(value).ok()
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct QueueModel {
+    pub model: String,
+    pub reasoning_effort: Option<String>,
+}
+
+impl QueueModel {
+    fn observed(response: &Value) -> Option<Self> {
+        let model = response["model"]
+            .as_str()
+            .filter(|model| super::codex_models::valid_identifier(model))?;
+        Some(Self {
+            model: model.into(),
+            reasoning_effort: response["reasoningEffort"]
+                .as_str()
+                .filter(|effort| valid_queue_effort(effort))
+                .map(str::to_owned),
+        })
+    }
+}
+
+fn valid_queue_effort(effort: &str) -> bool {
+    matches!(
+        effort,
+        "none" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max" | "ultra"
+    )
+}
+
+fn remember_queue_model(
+    models: &Mutex<VecDeque<(String, QueueModel)>>,
+    native: &str,
+    model: Option<QueueModel>,
+) {
+    if let Ok(mut models) = models.lock() {
+        models.retain(|(id, _)| id != native);
+        if let Some(model) = model {
+            if models.len() == 128 {
+                models.pop_front();
+            }
+            models.push_back((native.into(), model));
+        }
+    }
+}
+
 #[derive(Default)]
 struct LiveNotifications {
     turns: HashMap<String, (String, String, Option<String>)>,
@@ -820,12 +881,13 @@ fn ensure_thread_idle(
     plugin_proposal: bool,
     route: Option<&crate::session_service::service_routes::ServiceRoute>,
     failed_turn: impl FnOnce() -> Result<String, String>,
-) -> Result<(Option<String>, Option<String>), String> {
+) -> Result<(Option<String>, Option<QueueModel>), String> {
     let metadata = rpc.call(
         "thread/read",
         json!({"threadId":native,"includeTurns":false}),
     )?;
     let mut thread = thread_from(&metadata, native, workspace)?;
+    let mut model = QueueModel::observed(&thread);
     // A just-created thread is already loaded, but may have no rollout until
     // its first turn. Resume only a thread reported as unloaded by Codex.
     if thread["status"]["type"] == "notLoaded" {
@@ -838,13 +900,13 @@ fn ensure_thread_idle(
         }
         let resumed = rpc.call("thread/resume", params)?;
         thread = thread_from(&resumed, native, workspace)?;
+        model = QueueModel::observed(&resumed).or_else(|| QueueModel::observed(&thread));
     }
     if route.is_some()
         && thread["modelProvider"] != crate::session_service::service_routes::CODEX_PROVIDER
     {
         return Err("SESSION_AI_SERVICE_BINDING_CHANGED".into());
     }
-    let model = thread["model"].as_str().map(str::to_owned);
     match thread["status"]["type"].as_str() {
         Some("idle") => Ok((None, model)),
         Some("systemError") => {
@@ -1035,6 +1097,7 @@ fn handler_with_runtime(
 ) -> controller::Handler {
     let locks: Arc<Mutex<HashMap<String, Arc<Mutex<()>>>>> = Arc::new(Mutex::new(HashMap::new()));
     let unstarted: Arc<Mutex<HashSet<String>>> = Arc::new(Mutex::new(HashSet::new()));
+    let observed_models = Mutex::new(VecDeque::<(String, QueueModel)>::new());
     let stopping = Mutex::new(HashMap::<String, String>::new());
     let legacy_settings = Mutex::new(if personal.is_some() {
         Some((config, plugins))
@@ -1161,6 +1224,7 @@ fn handler_with_runtime(
                     expected_turn_id: Some(command.expected_turn_id.clone()),
                     image_data: None,
                     model_id: None,
+                    reasoning_effort: None,
                     execution_access: None,
                     skill_references: None,
                     service_route: None,
@@ -1288,7 +1352,14 @@ fn handler_with_runtime(
                 .and_then(Value::as_str)
                 .filter(|id| !id.is_empty() && id.len() <= 512)
                 .ok_or("CODEX_THREAD_INVALID")?;
-            thread_from(&created, native, &workspace)?;
+            let thread = thread_from(&created, native, &workspace)?;
+            if request.service_route.is_none() && personal.is_none() && !plugin_proposal {
+                remember_queue_model(
+                    &observed_models,
+                    native,
+                    QueueModel::observed(&created).or_else(|| QueueModel::observed(&thread)),
+                );
+            }
             unstarted
                 .lock()
                 .map_err(|_| "CODEX_SESSION_LOCK_FAILED")?
@@ -1341,6 +1412,14 @@ fn handler_with_runtime(
                 .map_err(|e| e.to_string())?;
         } else if personal.is_none() {
             return Err("SESSION_EXECUTOR_UNBOUND".into());
+        }
+        if request.operation == "queue-model" {
+            return Ok(json!(observed_models
+                .lock()
+                .map_err(|_| "CODEX_SESSION_LOCK_FAILED")?
+                .iter()
+                .find(|(id, _)| id == &reference.provider_session_id)
+                .map(|(_, model)| model)));
         }
         // File replacement must not prevent stopping the original live owner.
         if request.operation != "interrupt" {
@@ -1971,7 +2050,7 @@ fn handler_with_runtime(
                         crate::session_service::service_routes::check_image_input(route)?;
                     }
                     if effective_model
-                        .or(thread_model.as_deref())
+                        .or(thread_model.as_ref().map(|value| value.model.as_str()))
                         .and_then(|model| super::codex_models::image_input(&rpc, model))
                         == Some(false)
                     {
@@ -1996,6 +2075,17 @@ fn handler_with_runtime(
                         return Err("CODEX_MODEL_INVALID".into());
                     }
                     params["model"] = json!(model_id);
+                }
+                if let Some(effort) = request.reasoning_effort.as_deref() {
+                    if personal.is_some()
+                        || plugin_proposal
+                        || service_model.is_some()
+                        || effective_model.is_none()
+                        || !valid_queue_effort(effort)
+                    {
+                        return Err("CODEX_MODEL_INVALID".into());
+                    }
+                    params["effort"] = json!(effort);
                 }
                 if !access.is_native() {
                     params["disabledPluginIds"] = json!(plugins);
@@ -2035,6 +2125,9 @@ fn handler_with_runtime(
                 let response = match rpc.call("turn/start", params) {
                     Ok(response) => response,
                     Err(error) => {
+                        if error != "CODEX_RPC_REJECTED" {
+                            remember_queue_model(&observed_models, native, None);
+                        }
                         if writable && error == "CODEX_RPC_REJECTED" {
                             write_leases
                                 .lock()
@@ -2052,14 +2145,29 @@ fn handler_with_runtime(
                         return Err(error);
                     }
                 };
-                let turn = response.get("turn").ok_or("CODEX_TURN_INVALID")?;
-                let id = turn
-                    .get("id")
-                    .and_then(Value::as_str)
-                    .filter(|id| {
-                        !id.is_empty() && id.len() <= 512 && failed_turn.as_deref() != Some(*id)
-                    })
-                    .ok_or("CODEX_TURN_INVALID")?;
+                let Some(id) = response["turn"]["id"].as_str().filter(|id| {
+                    !id.is_empty() && id.len() <= 512 && failed_turn.as_deref() != Some(*id)
+                }) else {
+                    remember_queue_model(&observed_models, native, None);
+                    return Err("CODEX_TURN_INVALID".into());
+                };
+                if service_model.is_none() && personal.is_none() && !plugin_proposal {
+                    let selected = match effective_model {
+                        Some(model) => Some(QueueModel {
+                            model: model.into(),
+                            reasoning_effort: request.reasoning_effort.clone().or_else(|| {
+                                thread_model
+                                    .as_ref()
+                                    .filter(|value| value.model == model)
+                                    .and_then(|value| value.reasoning_effort.clone())
+                            }),
+                        }),
+                        None => thread_model,
+                    };
+                    if selected.is_some() {
+                        remember_queue_model(&observed_models, native, selected);
+                    }
+                }
                 if writable {
                     write_leases
                         .lock()
@@ -2652,8 +2760,10 @@ const expectedType=access==='full_access'?'dangerFullAccess':(access==='read_onl
 if(p.approvalPolicy!==approvalPolicy||p.sandboxPolicy.type!==expectedType)throw Error('turn policy mismatch');
 const skillInputs=p.input.filter(item=>item.type==='skill');
 if(skillInputs.length){const path=require('node:path');if(skillInputs.length!==1||skillInputs[0].name!=='review'||skillInputs[0].path!==path.join(cwd,'.agents','skills','review','SKILL.md'))throw Error('unverified skill reference');}
-const expectedModel=p.input[0]?.text==='first with chosen model'?'fixture-selected-model':undefined;
+const frozenSelection=p.clientUserMessageId==='second-provider-request';
+const expectedModel=p.input[0]?.text==='first with chosen model'?'fixture-selected-model':frozenSelection?'existing-model':undefined;
 if(p.model!==expectedModel)throw Error('turn model mismatch');
+if(p.effort!==(frozenSelection?'low':undefined))throw Error('turn reasoning mismatch');
 if(native){if(p.disabledPluginIds!==undefined||p.sandboxPolicy.networkAccess!==undefined||p.sandboxPolicy.excludeTmpdirEnvVar!==undefined)throw Error('native policy narrowed');
 if(access==='workspace_write'&&(p.sandboxPolicy.writableRoots.length!==1||p.sandboxPolicy.writableRoots[0]!==cwd))throw Error('native workspace mismatch');
 if(access!=='workspace_write'&&p.sandboxPolicy.writableRoots!==undefined)throw Error('unexpected native roots');}
@@ -3204,6 +3314,12 @@ readline.on('line', line => {
         assert_eq!(settings["current_model"]["model"], "existing-model");
         assert_eq!(settings["new_conversation_default"]["model"], "new-model");
         assert!(!settings.to_string().contains("not-to-leave-owner"));
+        let queue_model =
+            execute(json!({"operation":"queue-model","session_id":reference.session_id})).unwrap();
+        assert_eq!(
+            queue_model,
+            json!({"model":"existing-model","reasoning_effort":"low"})
+        );
         assert!(ledger
             .list_session_events(&reference.session_id, 0, 10)
             .unwrap()
@@ -3310,7 +3426,8 @@ readline.on('line', line => {
         let skill =
             execute(json!({"operation":"skills.select","content":skills[0]["id"]})).unwrap();
         let second_request = json!({"operation":"send","session_id":reference.session_id,"content":"second",
-            "request_id":"second-provider-request","execution_access":"full_access","skill_references":[skill]});
+            "request_id":"second-provider-request","execution_access":"full_access","skill_references":[skill],
+            "model_id":queue_model["model"],"reasoning_effort":queue_model["reasoning_effort"]});
         std::fs::write(&skill_path, "replacement review skill").unwrap();
         assert_eq!(
             execute(second_request.clone()).unwrap_err(),

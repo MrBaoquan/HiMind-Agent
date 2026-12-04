@@ -1264,7 +1264,11 @@ impl LocalRunLedger {
         }
         let mut stored_context = context.clone();
         if operation == "send" && !context["plugin_id"].is_string() {
-            stored_context[QUEUED_EXECUTION] = execution_snapshot(&transaction, session_id)?;
+            let mut execution = execution_snapshot(&transaction, session_id)?;
+            if let Some(model) = context[QUEUED_EXECUTION].get("native_model") {
+                execution["native_model"] = model.clone();
+            }
+            stored_context[QUEUED_EXECUTION] = execution;
         }
         transaction.execute(
             "INSERT INTO managed_session_requests(request_id,operation,fingerprint,state,payload_json,updated_at)
@@ -2160,13 +2164,30 @@ mod tests {
                 &"b".repeat(64),
                 "Check this.",
                 Some("fixture-model"),
-                &json!({}),
+                &json!({QUEUED_EXECUTION:{"native_model":{"model":"fixture-model","reasoning_effort":"low"}}}),
             )
             .unwrap();
         assert_eq!(item.context[QUEUED_EXECUTION]["access"], "text_suggestions");
         assert_eq!(item.model_id.as_deref(), Some("fixture-model"));
+        assert_eq!(
+            item.context[QUEUED_EXECUTION]["native_model"]["reasoning_effort"],
+            "low"
+        );
         drop(ledger);
         let ledger = LocalRunLedger::new(root.join("local-runs.sqlite3"));
+        let (created, recovered) = ledger.enqueue_managed_session_message(
+            session,
+            "request-frozen-access",
+            &"b".repeat(64),
+            "Check this.",
+            Some("fixture-model"),
+            &json!({QUEUED_EXECUTION:{"native_model":{"model":"fixture-model","reasoning_effort":"high"}}}),
+        ).unwrap();
+        assert!(!created);
+        assert_eq!(
+            recovered.context[QUEUED_EXECUTION],
+            item.context[QUEUED_EXECUTION]
+        );
         assert!(ledger
             .verify_queued_execution(session, &item.context)
             .unwrap());

@@ -72,6 +72,7 @@ fn codex_request(
             .get("model_id")
             .and_then(Value::as_str)
             .map(str::to_string),
+        reasoning_effort: payload["reasoning_effort"].as_str().map(str::to_owned),
         execution_access: payload
             .get("execution_access")
             .and_then(Value::as_str)
