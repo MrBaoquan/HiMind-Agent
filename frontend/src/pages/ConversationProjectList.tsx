@@ -9,7 +9,7 @@ import { ModalSurface } from '../components/ModalSurface';
 import { useConfirm } from '../components/ConfirmDialog';
 import { useNavigationPreference } from '../components/useNavigationPreference';
 import { PROJECT_SECTIONS_KEY, normalizeProjectSections, removeProjectSection, sectionName } from '../navigationPreferences';
-import { ConversationHistoryDirectory } from './ConversationHistoryDirectory';
+import { BusyIndicator } from '../components/BusyIndicator';
 
 import { ConversationGitWorkspaceButton } from './ConversationGitWorkspaces';
 import { useConversationDirectory } from './useConversationDirectory';
@@ -42,26 +42,16 @@ function ProjectChats({ id, revision, enabled, render }: {
   render: (catalog: ManagedCatalog) => ReactNode;
 }) {
   const { catalog, loading, failed, retry, more } = useConversationDirectory({ enabled, revision, projectId: id, limit: 24 });
-  const end = useRef<HTMLDivElement>(null);
   const next = catalog?.next_cursor;
+  const readingMore = enabled && (loading || Boolean(next && !failed));
   useEffect(() => {
-    const target = end.current;
-    const scroll = target?.closest('.conversation-history-rows');
-    if (!enabled || !target || !scroll || !next || loading || failed) return;
-    const observer = new IntersectionObserver(([entry]) => {
-      if (!entry.isIntersecting) return;
-      observer.disconnect();
-      more();
-    }, { root: scroll, rootMargin: '0px 0px 96px' });
-    observer.observe(target);
-    return () => observer.disconnect();
+    if (enabled && next && !loading && !failed) more();
   }, [enabled, next, loading, failed, more]);
-  return <div className="conversation-project-chats" aria-busy={loading}>
+  return <div className="conversation-project-chats" aria-busy={readingMore}>
     {catalog ? render(catalog) : null}
     {failed ? <button type="button" className="conversation-project-more" disabled={loading} onClick={retry}>重试读取会话</button>
-      : loading && !catalog ? <p role="status">正在读取会话…</p>
+      : readingMore ? <p role="status"><BusyIndicator size={12} />{catalog ? '正在读取其余会话…' : '正在读取会话…'}</p>
       : catalog && !catalog.sessions.length && !next ? <p>暂无会话</p> : null}
-    {next && !failed ? <div ref={end} className="conversation-project-chat-end" aria-hidden="true" /> : null}
   </div>;
 }
 
@@ -79,7 +69,6 @@ export function ConversationProjectList({ navigation, currentProject, revision, 
   const [directoryPage, setDirectoryPage] = useState(0);
   const [form, setForm] = useState<{ id?: string; project?: string; name: string } | null>(null);
   const [formError, setFormError] = useState('');
-  const [history, setHistory] = useState<string>();
   const [rowMenu, setRowMenu] = useState<{ kind: 'project' | 'section' | 'default'; id: string; name: string; x: number; y: number; trigger: HTMLElement } | null>(null);
   function openMenu(event: MouseEvent<HTMLElement> | KeyboardEvent<HTMLElement>, kind: 'project' | 'section' | 'default', key: string, name: string) {
     if ('key' in event && event.key !== 'ContextMenu' && !(event.shiftKey && event.key === 'F10')) return;
@@ -170,7 +159,6 @@ export function ConversationProjectList({ navigation, currentProject, revision, 
               {assignments[project.id] ? <ActionMenuItem icon={<X size={14} />} label="从分区移除" onClick={() => { assign(project.id, ''); close(); }} /> : null}
               <ActionMenuItem icon={<Plus size={14} />} label="新建分区" disabled={sections.length >= 32} onClick={() => { close(); openForm({ name: '', project: project.id }); }} />
             </div></details>
-            <ActionMenuItem icon={<Search size={14} />} label="查看全部会话" onClick={() => { close(); setHistory(project.id); }} />
             {onManage ? <ActionMenuItem icon={<Settings size={15} />} label="管理项目" onClick={() => { close(); onManage(project.id); }} /> : null}
 </>;
   }
@@ -249,6 +237,5 @@ export function ConversationProjectList({ navigation, currentProject, revision, 
         <p>仅整理侧栏，不改变项目、目录或权限。</p>{formError ? <p role="alert">{formError}</p> : null}
         <footer><button className="btn" type="button" onClick={() => setForm(null)}>取消</button><button className="btn btn-primary" type="submit">保存分区</button></footer></form>
     </ModalSurface> : null}
-    {history ? <ConversationHistoryDirectory projectId={history} title={(projects.find(project => project.id === history)?.name || '项目') + ' · 全部会话'} onClose={() => setHistory(undefined)} onSelect={selection => navigation.onSelect(history, selection)} /> : null}
   </div>;
 }
