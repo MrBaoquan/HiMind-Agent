@@ -55,6 +55,31 @@ pub(super) fn turn_state(
 }
 
 impl LocalRunLedger {
+    pub(crate) fn handoff_opening_messages(
+        &self,
+        id: &str,
+        through: u64,
+        expected_revision: u64,
+    ) -> Result<Vec<(u64, String)>, Box<dyn Error>> {
+        let mut connection = self.connection()?;
+        let transaction = connection.transaction()?;
+        if super::session_history_revert::history_revision(&transaction, id)? != expected_revision {
+            return Err("SESSION_SWITCH_HANDOFF_HISTORY_CHANGED".into());
+        }
+        let mut statement = transaction.prepare(&format!(
+            "SELECT sequence, json_extract(payload_json,'$.payload.content') AS content
+             FROM managed_session_events e
+             WHERE e.session_id=?1 AND sequence<=?2 AND {VISIBLE_TURN}
+               AND json_extract(payload_json,'$.event_type')='message.user'
+               AND typeof(content)='text' AND length(trim(content))>0
+             ORDER BY sequence LIMIT 4"
+        ))?;
+        let messages = statement
+            .query_map(params![id, through], |row| Ok((row.get(0)?, row.get(1)?)))?
+            .collect::<rusqlite::Result<_>>()?;
+        Ok(messages)
+    }
+
     pub(crate) fn session_turn_state(&self, id: &str) -> Result<Value, Box<dyn Error>> {
         let mut connection = self.connection()?;
         let transaction = connection.transaction()?;
