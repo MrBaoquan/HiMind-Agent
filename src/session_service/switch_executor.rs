@@ -129,7 +129,6 @@ fn handoff_context(
     root: &str,
     boundary: Option<(u64, String)>,
 ) -> ServiceResult<Value> {
-    let first = ledger.session_event_window(root, 0, "after", 50)?;
     let latest = if let Some((sequence, turn)) = &boundary {
         let before = sequence
             .checked_add(1)
@@ -147,34 +146,48 @@ fn handoff_context(
     } else {
         ledger.session_event_window(root, 0, "latest", 50)?
     };
-    if first["history_revision"] != latest["history_revision"] {
-        return Err("SESSION_SWITCH_HANDOFF_HISTORY_CHANGED".into());
-    }
     let head = boundary.map_or_else(
         || latest["head_sequence"].as_u64().unwrap_or_default(),
         |(sequence, _)| sequence,
     );
-    let opening = first["events"]
+    let revision = latest["history_revision"]
+        .as_u64()
+        .ok_or("SESSION_SWITCH_HANDOFF_HISTORY_CHANGED")?;
+    let recent = latest["events"]
         .as_array()
-        .into_iter()
-        .flatten()
-        .find(|row| {
-            row["sequence"]
-                .as_u64()
-                .is_some_and(|sequence| sequence <= head)
-                && row["event"]["event_type"] == "message.user"
-                && row["event"]["payload"]["content"]
-                    .as_str()
-                    .is_some_and(|text| !text.trim().is_empty())
-        });
-    let mut messages = latest["events"]
-        .as_array()
-        .into_iter()
-        .flatten()
+        .map(Vec::as_slice)
+        .unwrap_or_default();
+    let recent_start = recent
+        .first()
+        .and_then(|row| row["sequence"].as_u64())
+        .unwrap_or(0);
+    let mut early = ledger
+        .handoff_opening_messages(root, head, revision)?
+        .into_iter();
+    let opening = early.next();
+    let opening_sequence = opening.as_ref().map(|(sequence, _)| *sequence);
+    let mut messages = Vec::new();
+    if let Some((sequence, content)) = opening {
+        messages.push(handoff_excerpt(
+            &format!("#{sequence} · 用户最初的请求"),
+            content.trim(),
+            1_800,
+        ));
+    }
+    for (sequence, content) in early.filter(|(sequence, _)| *sequence < recent_start) {
+        messages.push(handoff_excerpt(
+            &format!("#{sequence} · 用户早期补充"),
+            content.trim(),
+            450,
+        ));
+    }
+    let recent_messages = recent
+        .iter()
         .rev()
         .filter_map(|row| {
             let event = &row["event"];
-            if opening.is_some_and(|source| source["sequence"] == row["sequence"]) {
+            let sequence = row["sequence"].as_u64()?;
+            if opening_sequence == Some(sequence) {
                 return None;
             }
             let label = match event["event_type"].as_str()? {
@@ -183,22 +196,14 @@ fn handoff_context(
                 _ => return None,
             };
             let content = event["payload"]["content"].as_str()?.trim();
-            let completed = latest["events"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .any(|end| {
-                    end["event"]["event_type"] == "turn.completed"
-                        && end["event"]["turn_id"] == event["turn_id"]
-                });
+            let completed = recent.iter().any(|end| {
+                end["event"]["event_type"] == "turn.completed"
+                    && end["event"]["turn_id"] == event["turn_id"]
+            });
             (!content.is_empty()).then(|| {
-                let reference = format!(
-                    "#{} · 轮次 {} · {label}",
-                    row["sequence"],
-                    event["turn_id"].as_str().unwrap_or("未知")
-                );
+                let reference = format!("#{sequence} · {label}");
                 if label == "用户" || completed {
-                    handoff_excerpt(&reference, content, 650)
+                    handoff_excerpt(&reference, content, 480)
                 } else {
                     format!("{reference}（原文见源会话）")
                 }
@@ -206,19 +211,7 @@ fn handoff_context(
         })
         .take(5)
         .collect::<Vec<_>>();
-    messages.reverse();
-    if let Some(row) = opening {
-        if let Some(content) = row["event"]["payload"]["content"].as_str() {
-            messages.insert(
-                0,
-                handoff_excerpt(
-                    &format!("#{} · 用户最初的请求", row["sequence"]),
-                    content.trim(),
-                    1_900,
-                ),
-            );
-        }
-    }
+    messages.extend(recent_messages.into_iter().rev());
     let text = if messages.is_empty() {
         String::new()
     } else {
@@ -232,7 +225,7 @@ fn handoff_context(
     };
     Ok(json!({
         "session_id": root,
-        "history_revision": latest["history_revision"],
+        "history_revision": revision,
         "through": head,
         "text": text,
     }))
@@ -254,14 +247,15 @@ fn handoff_excerpt(reference: &str, content: &str, limit: usize) -> String {
         .any(|marker| folded.contains(marker))
     });
     let text = excerpts.collect::<Vec<_>>().join("\n");
-    let mut chars = text.chars();
-    let preview: String = chars.by_ref().take(limit).collect();
-    let suffix = if chars.next().is_some() {
-        "\n…原文见来源"
-    } else {
-        ""
-    };
-    format!("{reference}\n{preview}{suffix}")
+    let length = text.chars().count();
+    if length <= limit {
+        return format!("{reference}\n{text}");
+    }
+    let start_length = limit * 3 / 4;
+    let end_length = limit - start_length;
+    let start: String = text.chars().take(start_length).collect();
+    let end: String = text.chars().skip(length - end_length).collect();
+    format!("{reference}\n{start}\n…原文见来源…\n{end}")
 }
 
 pub(crate) fn selection(operation: &str, value: Value) -> Result<Value, String> {
@@ -834,6 +828,10 @@ pub(super) fn invoke(operation: &str, value: &Value) -> ServiceResult<Value> {
             });
         }
         if active != root {
+            // Events from each native segment also live in the root history.
+            // Use the same sequence as the desktop's event window so an
+            // executor change can't make a fresh status look older.
+            result["turn_state"] = ledger.session_turn_state(root)?;
             result["runtime_capabilities"]["supports_native_fork"] = json!(false);
             result["runtime_capabilities"]["supports_side_chat"] = json!(false);
             result["runtime_capabilities"]["supports_file_context"] = json!(false);
@@ -857,7 +855,8 @@ mod tests {
     fn handoff_keeps_the_opening_request_outside_the_recent_window() {
         let directory =
             std::env::temp_dir().join(format!("himind-handoff-{:016x}", rand::random::<u64>()));
-        let ledger = LocalRunLedger::new(directory.join("ledger.sqlite"));
+        let database = directory.join("ledger.sqlite");
+        let ledger = LocalRunLedger::new(database.clone());
         let session = SessionRuntimeReference::new_managed(
             crate::runtime::PROVIDER_CODEX,
             "handoff",
@@ -874,9 +873,21 @@ mod tests {
             turn_id: Some("opening".into()),
             event_type: "message.user".into(),
             occurred_at_ms: None,
-            payload: json!({"content": format!("{}\n只在批准的目录改动\napi_key=fixture-excluded-value", "目标。".repeat(300))}),
+            payload: json!({"content": format!("开头目标。\n{}\n只在批准的目录改动\napi_key=fixture-excluded-value", "背景。".repeat(900))}),
         };
         ledger.append_session_event(&row).unwrap();
+        row.event_type = "tool.started".into();
+        row.payload = json!({});
+        for index in 0..52 {
+            row.provider_event_id = format!("activity-{index}");
+            ledger.append_session_event(&row).unwrap();
+        }
+        row.event_type = "message.user".into();
+        row.provider_event_id = "early-constraint".into();
+        row.turn_id = Some("early-constraint".into());
+        row.payload = json!({"content": "另请保留只读审批约束"});
+        ledger.append_session_event(&row).unwrap();
+        row.turn_id = Some("opening".into());
         row.event_type = "message.assistant".into();
         for index in 0..60 {
             row.provider_event_id = format!("answer-{index}");
@@ -889,16 +900,35 @@ mod tests {
         ledger.append_session_event(&row).unwrap();
         let context = handoff(&ledger, &session.session_id).unwrap();
         assert!(context.contains("#1 · 用户最初的请求"));
+        assert!(context.contains("开头目标"));
         assert!(context.contains("只在批准的目录改动"));
+        assert!(context.contains("#54 · 用户早期补充\n另请保留只读审批约束"));
         assert!(context.contains("结果 59"));
         assert!(!context.contains("fixture-excluded-value"));
         assert!(context.chars().count() < 6_000);
         let boundary =
-            handoff_context(&ledger, &session.session_id, Some((62, "opening".into()))).unwrap();
-        assert_eq!(boundary["through"], 62);
+            handoff_context(&ledger, &session.session_id, Some((115, "opening".into()))).unwrap();
+        assert_eq!(boundary["through"], 115);
         assert!(
-            handoff_context(&ledger, &session.session_id, Some((61, "opening".into()))).is_err()
+            handoff_context(&ledger, &session.session_id, Some((114, "opening".into()))).is_err()
         );
+        rusqlite::Connection::open(database)
+            .unwrap()
+            .execute(
+                "INSERT INTO managed_session_reverted_turns(session_id,turn_id,request_id)
+                 VALUES(?1,'early-constraint','revert-fixture')",
+                [&session.session_id],
+            )
+            .unwrap();
+        assert!(ledger
+            .handoff_opening_messages(&session.session_id, 115, 0)
+            .is_err());
+        let reverted = handoff_context(&ledger, &session.session_id, None).unwrap();
+        assert_eq!(reverted["history_revision"], 1);
+        assert!(!reverted["text"]
+            .as_str()
+            .unwrap()
+            .contains("另请保留只读审批约束"));
         std::fs::remove_dir_all(directory).unwrap();
     }
 
