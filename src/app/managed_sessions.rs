@@ -38,6 +38,7 @@ pub(crate) async fn invoke_managed_session(
             | "acp.models"
             | "model.set"
             | "result.reveal"
+            | "result.locate"
             | "artifact.list"
             | "artifact.link"
             | "artifact.source"
@@ -102,6 +103,7 @@ pub(crate) async fn invoke_managed_session(
             | "files.search"
             | "workspace.directory"
             | "workspace.read"
+            | "workspace.preview_media"
             | "workspace.reveal"
             | "workspace.changes"
             | "workspace.diff"
@@ -469,6 +471,7 @@ pub(crate) async fn invoke_managed_session(
                 | "references.file"
                 | "workspace.directory"
                 | "workspace.read"
+                | "workspace.preview_media"
                 | "workspace.reveal"
                 | "workspace.changes"
                 | "workspace.diff"
@@ -495,6 +498,9 @@ pub(crate) async fn invoke_managed_session(
                     &workspace,
                     &request.query,
                 )?)),
+                "workspace.preview_media" => {
+                    return workspace_browser::preview_media(&workspace, &request.query)
+                }
                 "workspace.changes" => Some(serde_json::to_value(workspace_browser::changes(
                     &workspace,
                 )?)),
@@ -625,7 +631,10 @@ pub(crate) async fn invoke_managed_session(
             )
             .map_err(|error| error.to_string());
         }
-        if operation == "result.reveal" {
+        if matches!(operation.as_str(), "result.reveal" | "result.locate") {
+            if operation == "result.locate" && !main_window {
+                return Err("SESSION_OPERATION_UNSUPPORTED".into());
+            }
             #[derive(serde::Deserialize)]
             #[serde(deny_unknown_fields)]
             struct Reveal {
@@ -645,6 +654,13 @@ pub(crate) async fn invoke_managed_session(
                 .pointer("/session/workspace_ref")
                 .and_then(Value::as_str)
                 .ok_or("SESSION_WORKSPACE_REQUIRED")?;
+            if operation == "result.locate" {
+                let workspace = registered_workspace(workspace)?;
+                let result =
+                    crate::session_service::local_results::locate(&workspace, &request.path)
+                        .map_err(|error| error.to_string())?;
+                return serde_json::to_value(result).map_err(|error| error.to_string());
+            }
             let directory =
                 crate::session_service::local_results::resolve(workspace, &request.path)
                     .map_err(|error| error.to_string())?;

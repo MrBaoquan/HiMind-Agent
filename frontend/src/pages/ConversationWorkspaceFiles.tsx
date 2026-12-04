@@ -1,9 +1,11 @@
 import { ChevronRight, Copy, FileCode2, Folder, FolderOpen, Plus, RotateCw } from 'lucide-react';
-import { useEffect, useState, type CSSProperties } from 'react';
+import { useEffect, useLayoutEffect, useRef, useState, type CSSProperties } from 'react';
 import { copyText } from '../lib/clipboard';
-import { managedSessions, type WorkspaceDirectoryEntry, type WorkspaceGitChanges, type WorkspaceGitDiff, type WorkspaceGitEntry, type WorkspaceListing } from '../services/managedSessions';
+import { managedSessions, type ManagedArtifactPreview, type WorkspaceDirectoryEntry, type WorkspaceGitChanges, type WorkspaceGitDiff, type WorkspaceGitEntry, type WorkspaceListing } from '../services/managedSessions';
 import { PanelSplitter } from '../components/PanelSplitter';
 import { usePanelWidth } from '../components/usePanelWidth';
+import { ConversationMediaPreview } from './ManagedConversationReviewPanel';
+import type { ConversationResourceTarget } from './managedLocalResults';
 import { UnifiedDiff } from './ConversationDiff';
 import type { DiffCommentControls } from './conversationReviewComments';
 
@@ -60,28 +62,32 @@ function FileActionButtons({ workspace, path, onOpen, onReference }: FileActions
   </div>;
 }
 
-function DirectoryBranch({ workspace, path, reload, expanded, onToggle, onOpen }: {
+function DirectoryBranch({ workspace, path, reload, expanded, target, onToggle, onOpen }: {
   workspace: string;
   path: string;
   reload: number;
   expanded: readonly string[];
+  target?: string;
   onToggle: (path: string) => void;
   onOpen: (path: string) => void;
 }) {
   const directory = useWorkspaceResource<WorkspaceListing<WorkspaceDirectoryEntry>>(
     () => managedSessions.workspaceDirectory(workspace, path), JSON.stringify([workspace, path]), reload,
   );
+  const active = useRef<HTMLButtonElement>(null);
+  useLayoutEffect(() => { active.current?.scrollIntoView({ block: 'nearest' }); }, [target, directory]);
   if (!directory) return <p className="conversation-workspace-notice" role="status">正在读取目录…</p>;
   if (!directory.value) return <p className="conversation-workspace-notice" role="status">无法读取此目录。</p>;
   if (!directory.value.entries.length) return <p className="conversation-workspace-notice">目录为空</p>;
   return <ul className="conversation-workspace-file-list">
     {directory.value.entries.map(entry => <li key={entry.path}>
       {entry.directory ? <>
-        <button type="button" className="btn" aria-expanded={expanded.includes(entry.path)} title={entry.path} onClick={() => onToggle(entry.path)}>
+        <button type="button" className="btn" aria-expanded={expanded.includes(entry.path)} title={entry.path}
+          aria-current={entry.path === target ? 'location' : undefined} ref={entry.path === target ? active : undefined} onClick={() => onToggle(entry.path)}>
           <ChevronRight size={13} aria-hidden="true" /><Folder size={14} aria-hidden="true" /><span>{entry.name}</span>
         </button>
         {expanded.includes(entry.path) ? <DirectoryBranch workspace={workspace} path={entry.path} reload={reload}
-          expanded={expanded} onToggle={onToggle} onOpen={onOpen} /> : null}
+          expanded={expanded} target={target} onToggle={onToggle} onOpen={onOpen} /> : null}
       </> : <button type="button" className="btn" title={entry.path} onClick={() => onOpen(entry.path)}>
         <FileCode2 size={14} aria-hidden="true" /><span>{entry.name}</span>
       </button>}
@@ -90,9 +96,10 @@ function DirectoryBranch({ workspace, path, reload, expanded, onToggle, onOpen }
   </ul>;
 }
 
-export function WorkspaceFiles({ workspace, expanded, onToggle, onOpen }: {
+export function WorkspaceFiles({ workspace, expanded, target, onToggle, onOpen }: {
   workspace: string;
   expanded: readonly string[];
+  target?: string;
   onToggle: (path: string) => void;
   onOpen: (path: string) => void;
 }) {
@@ -102,22 +109,54 @@ export function WorkspaceFiles({ workspace, expanded, onToggle, onOpen }: {
       <strong title={workspace}>{workspace.split(/[\\/]/).filter(Boolean).pop()}</strong>
       <Refresh label="刷新文件列表" onClick={() => setReload(value => value + 1)} />
     </div>
-    <DirectoryBranch workspace={workspace} path="" reload={reload} expanded={expanded} onToggle={onToggle} onOpen={onOpen} />
+    <DirectoryBranch workspace={workspace} path="" reload={reload} expanded={expanded} target={target} onToggle={onToggle} onOpen={onOpen} />
   </>;
 }
 
-export function WorkspaceDocument({ workspace, path, onReference }: FileActions & { workspace: string; path: string }) {
+function WorkspaceText({ text, location }: { text: string; location?: ConversationResourceTarget }) {
+  const active = useRef<HTMLSpanElement>(null);
+  const scroll = useRef<HTMLPreElement>(null);
+  const lines = location?.line ? text.split(/\r?\n/) : undefined;
+  const line = location?.line ?? 0;
+  const found = Boolean(lines && line <= lines.length);
+  useLayoutEffect(() => {
+    if (active.current && scroll.current) {
+      scroll.current.scrollTop += active.current.getBoundingClientRect().top - scroll.current.getBoundingClientRect().top - 18;
+    }
+  }, [location, text]);
+  return <>
+    {lines && !found ? <p className="conversation-workspace-notice" role="status">文件没有第 {line} 行。</p> : null}
+    <pre ref={scroll} className="conversation-workspace-document" tabIndex={0} aria-label="文件内容">
+      {found && lines ? <>
+        {line > 1 ? lines.slice(0, line - 1).join('\n') + '\n' : ''}
+        <span ref={active} data-source-line={line} className="conversation-workspace-source-line">
+          {lines.slice(line - 1, location?.endLine ?? line).join('\n') || '\u00a0'}
+        </span>
+        {(location?.endLine ?? line) < lines.length ? '\n' + lines.slice(location?.endLine ?? line).join('\n') : ''}
+      </> : text}
+    </pre>
+  </>;
+}
+
+export function WorkspaceDocument({ workspace, path, location, onReference }: FileActions & {
+  workspace: string; path: string; location?: ConversationResourceTarget;
+}) {
   const [reload, setReload] = useState(0);
-  const file = useWorkspaceResource(() => managedSessions.workspaceRead(workspace, path), JSON.stringify([workspace, path]), reload);
-  const problem = file?.error?.includes('NOT_TEXT') ? '此文件格式暂不能在文件标签中预览。'
-    : file?.error?.includes('TOO_LARGE') ? '此文件超过 256 KB 预览上限。' : '文件已移动或无法读取。';
+  const file = useWorkspaceResource<{ text: string } | ManagedArtifactPreview>(
+    () => /\.(pdf|png|jpe?g|webp)$/i.test(path)
+      ? managedSessions.workspacePreviewMedia(workspace, path) : managedSessions.workspaceRead(workspace, path),
+    JSON.stringify([workspace, path]), reload,
+  );
+  const problem = /NOT_TEXT|PREVIEW_FORMAT/.test(file?.error ?? '') ? '此文件格式暂不能预览，可在文件夹中定位。'
+    : file?.error?.includes('TOO_LARGE') ? '此文件超过预览上限，可在文件夹中定位。' : '文件已移动或无法读取。';
   return <>
     <div className="conversation-result-toolbar conversation-workspace-resource-toolbar">
       <strong title={path}>{path}</strong>
       <FileActionButtons key={path} workspace={workspace} path={path} onReference={onReference} />
       <Refresh label="刷新文件内容" onClick={() => setReload(value => value + 1)} />
     </div>
-    {file?.value ? <pre className="conversation-workspace-document" tabIndex={0} aria-label="文件内容">{file.value.text}</pre>
+    {file?.value ? 'text' in file.value ? <WorkspaceText text={file.value.text} location={location} />
+      : <ConversationMediaPreview preview={file.value} name={path.split('/').pop() || path} />
       : <p className="conversation-workspace-notice" role="status">{file?.error ? problem : '正在读取文件…'}</p>}
   </>;
 }

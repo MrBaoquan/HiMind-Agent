@@ -159,7 +159,7 @@ export type ManagedStatus = {
   service_accepted_request?: string | null;
   session: ManagedSession;
   executor?: ManagedExecutorRecord;
-  executor_switch?: { available: boolean; pending: { provider: ManagedProvider; reconcile_request?: string | null } | null; segments: {
+  executor_switch?: { available: boolean; pending: ExecutorSwitchSelection | null; segments: {
     number: number; provider: ManagedProvider; native_session_id: string; executor: ManagedExecutorBinding | null;
   }[] };
   deleted?: boolean;
@@ -175,6 +175,12 @@ export type ManagedStatus = {
   runtime_capabilities: { supports_turn_interrupt: boolean; supports_turn_steer?: boolean; supports_side_chat?: boolean; supports_native_fork?: boolean; supports_message_queue?: boolean; supports_image_context?: boolean; supports_file_context?: boolean; execution_access: string; editable_execution_access?: string[] };
 };
 export type ManagedNativeCommand = 'context' | 'compact';
+export type ExecutorSwitchSelection = {
+  provider: ManagedProvider;
+  access?: string;
+  runtime_instance_id?: string | null;
+  reconcile_request?: string | null;
+};
 export type ExecutorSwitchPreview = {
   provider: ManagedProvider;
   handoff: string;
@@ -310,12 +316,13 @@ export const managedSessions = {
   referenceFile: (workspace_root: string, query: string) => call<ManagedFileReference>('references.file', { workspace_root, query }),
   workspaceDirectory: (workspace_root: string, query: string) => call<WorkspaceListing<WorkspaceDirectoryEntry>>('workspace.directory', { workspace_root, query }),
   workspaceRead: (workspace_root: string, query: string) => call<{ text: string }>('workspace.read', { workspace_root, query }),
+  workspacePreviewMedia: (workspace_root: string, query: string) => call<ManagedArtifactPreview>('workspace.preview_media', { workspace_root, query }),
   workspaceReveal: (workspace_root: string, query: string) => call<{ revealed: boolean }>('workspace.reveal', { workspace_root, query }),
   gitWorkspaces: (project_id: string) => call<ManagedWorkspaceInventory>('workspace.git.list', { project_id }),
   previewExecutorSwitch: (session_id: string, provider: ManagedProvider, execution_access?: string) =>
     call<ExecutorSwitchPreview>('executor.preview', { session_id, provider, execution_access }),
   selectExecutorSwitch: (session_id: string, provider: ManagedProvider, handoff: string, execution_access: string, preview_token: string) =>
-    call<{ pending: { provider: ManagedProvider } }>('executor.select', { session_id, provider, handoff, execution_access, preview_token }),
+    call<{ pending: ExecutorSwitchSelection }>('executor.select', { session_id, provider, handoff, execution_access, preview_token }),
   cancelExecutorSwitch: (session_id: string) =>
     call<{ pending: null }>('executor.cancel', { session_id }),
   repairExecutor: (session_id: string) =>
@@ -371,6 +378,8 @@ export const managedSessions = {
   acpModels: (workspace_root: string, runtime_provider: 'acp.deepseek-harness' | 'acp.opencode', runtime_instance_id?: string) =>
     call<ManagedModelOption[]>('acp.models', { workspace_root, runtime_provider, ...(runtime_instance_id ? { runtime_instance_id } : {}) }),
   setModel: (session_id: string, model_id: string) => call<ManagedSettings>('model.set', { session_id, model_id }),
+  locateResult: (session_id: string, path: string) =>
+    call<{ path: string; absolute_path: string; directory: boolean }>('result.locate', { session_id, path }),
   revealResult: (session_id: string, path: string) => call<{ revealed: boolean }>('result.reveal', { session_id, path }),
   artifacts: (session_id: string) => call<{ items: ManagedWorkflowArtifact[] }>('artifact.list', { session_id }),
   linkArtifact: (session_id: string, message_sequence: number, { run_id, artifact_id, sha256 }: ManagedWorkflowArtifact) =>
@@ -386,9 +395,9 @@ export const managedSessions = {
   restoreImage: ({ session_id, item_id, revision }: ManagedInboxItem) =>
     call<ManagedImageGrant>('restore_image', { session_id, item_id, revision }),
   releaseImage: (session_id: string, image_grant_id: string) => call<{ released: boolean }>('release_image', { session_id, image_grant_id }),
-  send: (session_id: string, content: string, request_id: string, file_grant_id?: string, image_grant_id?: string, model_id?: string, fileReferences?: ManagedFileReference[], skillReferences?: ManagedSkillReference[]) => call<ManagedReceipt>('send', {
+  send: (session_id: string, content: string, request_id: string, file_grant_id?: string, image_grant_id?: string, model_id?: string, fileReferences?: ManagedFileReference[], skillReferences?: ManagedSkillReference[], expectedProvider?: ManagedProvider) => call<ManagedReceipt>('send', {
     session_id, content, request_id, ...(file_grant_id ? { file_grant_id } : {}), ...(image_grant_id ? { image_grant_id } : {}),
-    ...(model_id ? { model_id } : {}), ...(fileReferences?.length ? { file_references: fileReferences } : {}),
+    ...(model_id ? { model_id } : {}), ...(expectedProvider ? { expected_provider: expectedProvider } : {}), ...(fileReferences?.length ? { file_references: fileReferences } : {}),
     ...(skillReferences?.length ? { skill_references: skillReferences } : {}),
   }),
   updateInbox: (session_id: string, item_id: string, revision: number, content: string, model_id?: string) => call<{ items: ManagedInboxItem[] }>('inbox.update', { session_id, item_id, revision, content, ...(model_id ? { model_id } : {}) }),

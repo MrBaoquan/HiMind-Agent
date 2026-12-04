@@ -23,12 +23,12 @@ try {
     const page = await browser.newPage({ viewport: { width, height: 820 }, colorScheme, reducedMotion: 'reduce' });
     const errors = [];
     page.on('pageerror', error => errors.push(error.message));
-    const choice = page.getByLabel('选择对话模型', { exact: true });
+    const choice = page.getByLabel('选择执行器和模型', { exact: true });
     const service = name => page.getByRole('group', { name, exact: true }).getByRole('button', { name: 'shared-model' });
     await page.goto(url, { waitUntil: 'domcontentloaded', timeout: 120000 });
     await choice.click();
     await service('backup').click();
-    await page.waitForFunction(() => document.querySelector('[aria-label="选择对话模型"]')?.getAttribute('aria-description') === '下一轮生效');
+    await page.waitForFunction(() => document.querySelector('[aria-label="选择执行器和模型"]')?.getAttribute('aria-description')?.endsWith('下一轮生效'));
     assert.match(await choice.getAttribute('title'), /backup/);
     assert.equal(await choice.evaluate(el => el === document.activeElement), true);
     await page.reload({ waitUntil: 'domcontentloaded' });

@@ -30,7 +30,7 @@ import { ConversationProjectList, type ConversationProjectNavigation, type Conve
 import { ConversationGitWorkspaceButton } from './ConversationGitWorkspaces';
 import { useConversationDirectory } from './useConversationDirectory';
 import { ConversationToolbarMenu, ExecutorLogo, navigateMenu } from './ConversationToolbarMenu';
-import { ManagedConversationPreview, ManagedConversationTimeline } from './ManagedConversationTimeline';
+import { ManagedConversationPreview, ManagedConversationTimeline, type ConversationResourceAccess } from './ManagedConversationTimeline';
 import { activateWorkspaceTab, ConversationWorkspace, emptyConversationWorkspace, type ConversationWorkspaceState } from './ConversationWorkspace';
 import type { WorkspaceBrowserJump } from './WorkspaceBrowser';
 import { conversationResults } from './managedToolReview';
@@ -165,7 +165,10 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
   const [projectSearch, setProjectSearch] = useState(false);
   const [messageJump, setMessageJump] = useState<MessageReference>();
   const [status, setStatus] = useState<ManagedStatus | null>(null);
-  const [executorSwitch, setExecutorSwitch] = useState<ExecutorSwitchPreview & { session: string }>();
+  const [executorSwitch, setExecutorSwitch] = useState<ExecutorSwitchPreview & { session: string; advanced: boolean }>();
+  const executorMutation = useRef<string | null>(null);
+  const executorReadRevision = useRef(0);
+  const [executorChoosing, setExecutorChoosing] = useState(false);
   const [executorRevision, setExecutorRevision] = useState(0);
   const [executorIssue, setExecutorIssue] = useState<{ session: string; message: string }>();
   const [provider, setProvider] = useState<ManagedProvider>(() => {
@@ -327,6 +330,12 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
   const historyVersion = useRef(0);
   const historyMode = useRef({ session: '', past: false });
   const selectedId = selected?.session_id;
+  const currentConversation = useRef(selectedId);
+  currentConversation.current = selectedId;
+  const executorOptions = status?.session.session_id === selectedId ? status?.executor_switch : undefined;
+  const pendingExecutor = executorOptions?.pending?.provider;
+  const executorReceipt = executorOptions?.pending?.reconcile_request;
+  const composerProvider = pendingExecutor ?? selected?.runtime_provider;
   const [conversationServices, setConversationServices] = useState<{ id: string; value: ManagedServiceCatalog }>();
   const serviceCatalog = conversationServices?.id === selectedId ? conversationServices?.value : undefined;
   const [serviceRefresh, setServiceRefresh] = useState(0);
@@ -855,6 +864,17 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
     updateUiState(state => ({ ...state, modelSelections: next }));
     setModelSelections(next);
   }
+  function sessionModel(session: ManagedSession, target: ManagedProvider) {
+    const choices = uiState.current?.modelSelections ?? modelSelections;
+    const scoped = choices[session.session_id + ':' + target];
+    return scoped !== undefined ? scoped || undefined : target === session.runtime_provider
+      && !executorOptions?.segments?.length ? choices[session.session_id] : undefined;
+  }
+  function rememberSessionModel(session: string, target: ManagedProvider, modelId: string) {
+    const next = { ...uiState.current?.modelSelections, [session + ':' + target]: modelId };
+    updateUiState(state => ({ ...state, modelSelections: next }));
+    setModelSelections(next);
+  }
   useEffect(() => {
     if (!active || !hasProjectScope) return;
     let cancelled = false;
@@ -1017,9 +1037,10 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
       if (statusReading) return;
       statusReading = true;
       readCount = Date.now();
+      const executorRevisionAtRead = executorReadRevision.current;
       try {
         const next = await managedSessions.get(selectedId!);
-        if (cancelled || next.session.session_id !== selectedId) return;
+        if (cancelled || next.session.session_id !== selectedId || executorRevisionAtRead !== executorReadRevision.current) return;
         const revision = next.history_revision ?? 0;
         if (initialized && revision < historyRevision) return;
         if (initialized && revision > historyRevision) {
@@ -1035,7 +1056,7 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
         observeTurn(selectedId!, next.turn_state);
         if (next.turn_state) activeTurn = next.turn_state.active_turn;
       } catch (reason) {
-        if (!cancelled) {
+        if (!cancelled && executorRevisionAtRead === executorReadRevision.current) {
           setStatus(null);
           setIssue(managedError(reason));
         }
@@ -1294,7 +1315,7 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
         }
       }
       if (request.model_id) {
-        rememberModel(receipt.session.session_id, request.model_id);
+        rememberSessionModel(receipt.session.session_id, receipt.session.runtime_provider, request.model_id);
       }
       updateUiState(state => ({ ...state, selectedSessionId: receipt.session.session_id }));
     }
@@ -1326,7 +1347,7 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
   async function showRequestFailure(request: Pending, reason: unknown) {
     const issue = managedError(reason);
     if (alive.current) setIssue(issue);
-    if (request.operation === 'send' && /SESSION_SWITCH_(DRAIN_QUEUE|ATTACHMENTS_REQUIRE_RESELECT|CREATE_PENDING|HANDOFF_TOO_LONG|BINDING_CHANGED)/.test(issue.detail)) {
+    if (request.operation === 'send' && /SESSION_SWITCH_(DRAIN_QUEUE|ATTACHMENTS_REQUIRE_RESELECT|CREATE_PENDING|HANDOFF_TOO_LONG|BINDING_CHANGED|SELECTION_CHANGED)/.test(issue.detail)) {
       setSubmittedMessage(current => current?.request === request.request_id ? undefined : current);
       clearPending(request);
       setRefresh(value => value + 1);
@@ -1397,12 +1418,13 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
     finally { if (alive.current) { setTransportRequest(undefined); setBusy(''); } }
   }
   async function send(content = draft) {
-    if (selectedId && !hasReviewComments && content.trim() === '/compact' && status?.session.session_id === selectedId
+    if (selectedId && executorMutation.current === selectedId) return;
+    if (selectedId && !pendingExecutor && !hasReviewComments && content.trim() === '/compact' && status?.session.session_id === selectedId
       && status.native_commands?.includes('compact')) {
       await startCompaction(selectedId);
       return;
     }
-    const acpCommand = commands.resolveAcpCommand(content);
+    const acpCommand = pendingExecutor ? undefined : commands.resolveAcpCommand(content);
     if (selectedId && acpCommand) {
       if (busy || pendingDelivery || selectedDeleted || !historyReady) return;
       if (selectedGrant || selectedImage || hasDraftReferences) {
@@ -1416,7 +1438,7 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
       }
       const request: Pending = { operation: 'acp-command', session_id: selectedId,
         request_id: crypto.randomUUID(), content, catalog_revision: acpCommand.revision,
-        model_id: uiState.current?.modelSelections?.[selectedId] };
+        model_id: selected ? sessionModel(selected, selected.runtime_provider) : undefined };
       setBusy('提交执行器指令'); setIssue(null); setNotice('');
       try {
         if (stagePending(request)) accepted(await submitAcpCommand(request), request);
@@ -1453,11 +1475,14 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
     await showRequestFailure(request, reason);
   }
   async function sendWithSelectedModel(session: ManagedSession, content: string, grantId?: string, imageGrantId?: string) {
-    const modelId = uiState.current?.modelSelections?.[session.session_id];
-    await submitToSession(session.session_id, content, grantId, imageGrantId,
-      session.runtime_provider === 'personal.claude' ? undefined : modelId);
+    const target = session.session_id === selectedId ? pendingExecutor ?? session.runtime_provider : session.runtime_provider;
+    const modelId = target === 'personal.claude' ? undefined : sessionModel(session, target);
+    const expected = target === 'personal.codex' || target === 'acp.opencode' ? target : undefined;
+    await submitToSession(session.session_id, content, grantId, imageGrantId, modelId, expected);
   }
-  async function submitToSession(sessionId: string, content: string, grantId?: string, imageGrantId?: string, modelId?: string) {
+  async function submitToSession(sessionId: string, content: string, grantId?: string, imageGrantId?: string, modelId?: string,
+    expectedProvider?: ManagedProvider) {
+    if (executorMutation.current === sessionId) return;
     const files = uiState.current?.draftFiles?.[sessionId];
     const skills = uiState.current?.draftSkills?.[sessionId];
     const target = status?.session.session_id === sessionId ? status.executor_switch?.pending?.provider ?? status.session.runtime_provider : undefined;
@@ -1490,7 +1515,7 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
       if (sessionId === selectedId) latestMessages();
       if (grantId) setFileGrant(null);
       if (!accepted(await managedSessions.send(sessionId, submittedText, request.request_id, grantId, imageGrantId, modelId,
-        files, skills), request)) setSubmittedMessage(current => current?.request === request.request_id ? undefined : current);
+        files, skills, expectedProvider), request)) setSubmittedMessage(current => current?.request === request.request_id ? undefined : current);
     } catch (reason) {
       const problem = managedError(reason);
       if (imageGrantId && /\bCODEX_IMAGE_(SELECTION_EXPIRED|INVALID|MESSAGE_TOO_LONG|DESKTOP_REQUIRED)\b/.test(problem.detail)) {
@@ -2349,44 +2374,50 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
   }
   const streamState = status?.subscription?.state;
   const capabilities = status?.session.session_id === selectedId ? status?.runtime_capabilities : undefined;
-  const executorOptions = status?.session.session_id === selectedId ? status?.executor_switch : undefined;
-  const pendingExecutor = executorOptions?.pending?.provider;
-  const executorReceipt = executorOptions?.pending?.reconcile_request;
-  async function changeExecutor(action: 'preview' | 'select' | 'cancel', provider?: ManagedProvider, showInMenu = false, access?: string) {
-    if (!selectedId || busy || pendingDelivery) return false;
+  async function changeExecutor(target: ManagedProvider, close: () => void, options?: { access?: string; advanced?: boolean; save?: boolean }) {
+    if (!selectedId || !selected || busy || executorMutation.current || executorReason
+      || readPending(projectId).some(request => request.session_id === selectedId && ['send', 'steer'].includes(request.operation))) return;
     const session = selectedId;
-    setBusy('更新对话执行器');
-    setIssue(null);
+    const previous = executorSwitch?.session === session && executorSwitch.provider === target ? executorSwitch : undefined;
+    executorMutation.current = session;
+    setExecutorChoosing(true);
     setExecutorIssue(undefined);
     try {
-      if (action === 'preview' && provider) {
-        const preview = await managedSessions.previewExecutorSwitch(session, provider, access);
-        setExecutorSwitch(current => ({
-          ...preview, session, handoff: access && current?.session === session ? current.handoff : preview.handoff,
-        }));
-      } else if (action === 'cancel') {
-        const { pending } = await managedSessions.cancelExecutorSwitch(session);
-        setStatus(current => current?.session.session_id === session && current.executor_switch
-          ? { ...current, executor_switch: { ...current.executor_switch, pending } } : current);
-      } else if (action === 'select' && executorSwitch?.session === session && executorSwitch.access && executorSwitch.preview_token) {
-        const { pending } = await managedSessions.selectExecutorSwitch(session, executorSwitch.provider,
-          executorSwitch.handoff, executorSwitch.access, executorSwitch.preview_token);
-        setStatus(current => current?.session.session_id === session && current.executor_switch
-          ? { ...current, executor_switch: { ...current.executor_switch, pending } } : current);
-        setExecutorSwitch(undefined);
+      let pending;
+      if (target === selected.runtime_provider) {
+        if (!pendingExecutor) { close(); return; }
+        ({ pending } = await managedSessions.cancelExecutorSwitch(session));
+      } else {
+        const access = options?.access ?? (options?.save ? previous?.access ?? undefined : undefined);
+        const preview = await managedSessions.previewExecutorSwitch(session, target, access);
+        if (!alive.current || currentConversation.current !== session) return;
+        const handoff = previous?.advanced ? previous.handoff : preview.handoff;
+        if (!preview.access || !preview.preview_token || options?.advanced) {
+          setExecutorSwitch({ ...preview, handoff, session, advanced: Boolean(options?.advanced || previous?.advanced) });
+          return;
+        }
+        ({ pending } = await managedSessions.selectExecutorSwitch(session, target, handoff, preview.access, preview.preview_token));
       }
-      return true;
+      executorReadRevision.current += 1;
+      if (!alive.current || currentConversation.current !== session) return;
+      setStatus(current => current?.session.session_id === session && current.executor_switch
+        ? { ...current, executor_switch: { ...current.executor_switch, pending } } : current);
+      setExecutorSwitch(undefined);
+      close();
     } catch (reason) {
+      if (!alive.current || currentConversation.current !== session) return;
       const failure = managedError(reason);
-      if (showInMenu) setExecutorIssue({ session, message: failure.detail === 'SESSION_SWITCH_UNAVAILABLE'
-        ? '目标执行器暂不可用。' : failure.message });
-      else setIssue(failure);
-      return false;
+      setExecutorIssue({ session, message: failure.detail === 'SESSION_SWITCH_UNAVAILABLE' ? '目标执行器暂不可用。' : failure.message });
+    } finally {
+      executorMutation.current = null;
+      if (alive.current) {
+        setExecutorChoosing(false);
+        conversationWake.current?.();
+      }
     }
-    finally { setBusy(''); }
   }
   async function changeExecutionAccess(value: string) {
-    if (!selectedId || busy || pendingDelivery || value === capabilities?.execution_access) return;
+    if (!selectedId || executorMutation.current || busy || pendingDelivery || value === capabilities?.execution_access) return;
     const session = selectedId;
     setBusy('更新访问权限');
     setIssue(null);
@@ -2503,31 +2534,71 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
     }
   }
   const inProgress = !retired && (Boolean(view.activeTurn) || awaitingStart?.session === selectedId && Boolean(selectedId));
-  const executorTarget = selected?.runtime_provider === 'personal.codex' ? 'acp.opencode' : 'personal.codex';
+  const executorTarget: ManagedProvider = selected?.runtime_provider === 'personal.codex' ? 'acp.opencode' : 'personal.codex';
   const executorReason = sidePane ? '请在主对话中切换执行器。'
     : inProgress || waitingForInput ? '当前轮次结束后可切换执行器。'
     : uncheckedDelivery ? '核对投递后可切换执行器。'
-    : pendingExecutor ? `已有待生效的切换 · ${providerName(pendingExecutor)}`
+    : executorReceipt ? '请先核对执行器连接。'
+    : selectedGrant || selectedImage || selectedFileReferences.length ? '请先移除草稿的附件和文件引用。'
+    : selectedSkillReferences.length && executorTarget === 'acp.opencode' && !pendingExecutor ? '请先移除草稿中的 Codex 技能引用。'
     : selected?.runtime_provider !== 'personal.codex' && selected?.runtime_provider !== 'acp.opencode' ? '此会话的执行器暂不支持切换。'
     : !scopedStatus ? '正在读取执行器状态…'
     : !executorOptions ? '此会话暂不支持切换执行器。'
     : !executorOptions.available ? '此会话暂不支持切换执行器。' : '';
+  function executorChoices(close: () => void) {
+    if (!selected || !composerProvider) return null;
+    const picking = executorSwitch?.session === selectedId ? executorSwitch : undefined;
+    const choices = ['personal.codex', 'acp.opencode'].includes(selected.runtime_provider)
+      ? [selected.runtime_provider, executorTarget] : [selected.runtime_provider];
+    const disabled = Boolean(busy || pendingDelivery || executorChoosing || executorReason);
+    return <>
+      {choices.map(target => <button type="button" key={target} aria-pressed={target === composerProvider}
+        disabled={disabled} onClick={() => {
+          if (target === composerProvider) { setExecutorSwitch(undefined); close(); }
+          else void changeExecutor(target, close);
+        }}>
+        <ExecutorLogo provider={target} /><span>{providerName(target)}</span>
+        {target === composerProvider ? <Check size={14} aria-hidden="true" /> : null}
+      </button>)}
+      {executorReason ? <p role="status">{executorReason}</p> : null}
+      {executorIssue && executorIssue.session === selectedId ? <p role="alert">{executorIssue.message}</p> : null}
+      {picking && !executorReason ? <div className="conversation-executor-edit" role="group" aria-label={picking.advanced ? '编辑交接' : '选择访问权限'}>
+        {!picking.access || picking.advanced ? <p>{providerName(picking.provider)} · 访问权限</p> : null}
+        {!picking.access ? picking.access_options.map(access => <button key={access} type="button" disabled={disabled}
+          onClick={() => void changeExecutor(picking.provider, close, { access, advanced: picking.advanced })}>
+          <span>{executionAccessLabel(access)}</span>
+        </button>) : null}
+        {picking.advanced ? <>
+          <label>交接记录<textarea value={picking.handoff} maxLength={6000} rows={3} disabled={disabled}
+            onChange={event => setExecutorSwitch({ ...picking, handoff: event.target.value })} /></label>
+          {picking.access ? <p>{executionAccessLabel(picking.access)}</p> : null}
+          {picking.access ? <button type="button" disabled={disabled} onClick={() => void changeExecutor(picking.provider, close, { save: true })}>
+            <span>保存交接</span>
+          </button> : null}
+        </> : null}
+        <button type="button" disabled={disabled} onClick={() => setExecutorSwitch(undefined)}><span>取消</span></button>
+      </div> : !executorReason && choices.length > 1 ? <button type="button" disabled={disabled}
+        onClick={() => void changeExecutor(executorTarget, close, { advanced: true })}>
+        <span>编辑交接…</span>
+      </button> : null}
+    </>;
+  }
   const commands = useConversationCommandMenu(
     selected ? retired || busy || pendingDelivery ? [] : selected.runtime_provider === 'personal.claude' ? ['permissions'] : ['model', 'permissions']
       : !canDraftNew || pendingCreate ? [] : provider === 'personal.claude' ? ['permissions', 'executor'] : ['model', 'permissions', 'executor'],
     busy || pendingDelivery || retired ? undefined : (selected ? selected.workspace_ref ?? undefined : currentPath),
-    selected?.runtime_provider ?? provider,
+    composerProvider ?? provider,
     value => selectedId ? saveDraft(selectedId, value) : saveFirstDraft(currentPath, value),
     addDraftFile,
     addDraftSkill,
-    selectedId && !selectedDeleted && status?.session.session_id === selectedId && !historyView ? {
+    selectedId && !pendingExecutor && !selectedDeleted && status?.session.session_id === selectedId && !historyView ? {
       allowed: status.native_commands ?? [],
       run: command => {
         if (command === 'context') void readContextUsage(selectedId);
         if (command === 'compact') void startCompaction(selectedId);
       },
     } : undefined,
-    selectedId && !selectedDeleted && !historyView && status?.session.session_id === selectedId
+    selectedId && !pendingExecutor && !selectedDeleted && !historyView && status?.session.session_id === selectedId
       && status.executor?.state === 'bound' && selected
       && (selected.runtime_provider === 'acp.deepseek-harness' || selected.runtime_provider === 'acp.opencode')
       ? { session: selectedId, providerLabel: providerName(selected.runtime_provider), busy: inProgress || Boolean(pendingDelivery) } : undefined,
@@ -2545,7 +2616,7 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
   const composerModelIdentity = JSON.stringify([selectedId, selected?.runtime_provider, selected?.provider_session_id, modelInstanceRevision]);
   const storeComposerModelSettings = (value: ManagedSettings) => setComposerModelSettings({ identity: composerModelIdentity, value });
   async function applyComposerModel(modelId: string) {
-    if (!selected || busy || pendingDelivery || inProgress || waitingForInput) return;
+    if (!selected || executorMutation.current || busy || pendingDelivery || inProgress || waitingForInput) return;
     setOptimisticModel({ session: selected.session_id, id: modelId });
     setBusy('切换模型');
     setIssue(null);
@@ -2557,7 +2628,7 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
       const settings = await managedSessions.setModel(session.session_id, modelId);
       if (settings.session_id !== session.session_id || settings.runtime_provider !== session.runtime_provider
         || settings.state === 'unavailable' || settings.current_model_id !== modelId) throw new Error('Unconfirmed model change');
-      rememberModel(session.session_id, modelId);
+      rememberSessionModel(session.session_id, session.runtime_provider, modelId);
       if (alive.current && session.session_id === selectedId) storeComposerModelSettings(settings);
       return true;
     } catch {
@@ -2613,6 +2684,33 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
     requestAnimationFrame(() => document.getElementById(reviewTitleId)?.focus({ preventScroll: true }));
   };
   const reviewWorkspace = selectedId ? selected?.workspace_ref ?? undefined : currentPath;
+  const resourceOpenRevision = useRef(0);
+  const resources = useMemo<ConversationResourceAccess | undefined>(() => selectedId && reviewWorkspace && !sidePane ? {
+    workspace: reviewWorkspace,
+    locate: path => managedSessions.locateResult(selectedId, path),
+    reveal: revealResult,
+    open: async (target, trigger) => {
+      const revision = ++resourceOpenRevision.current;
+      const located = await managedSessions.locateResult(selectedId, target.path);
+      if (!alive.current || currentConversation.current !== selectedId || revision !== resourceOpenRevision.current) return;
+      readingRestore.current = captureReading();
+      if (!reviewOpen) reviewOrigin.current = trigger;
+      setSettingsSession('');
+      setWorkspaceStates(current => {
+        const state = current[selectedId] ?? emptyConversationWorkspace;
+        if (!located.directory) return { ...current, [selectedId]: {
+          ...activateWorkspaceTab(state, `file:${located.path}`), open: true,
+          documentLocation: { ...target, path: located.path },
+        } };
+        const directories = located.path ? located.path.split('/').map((_, index, parts) => parts.slice(0, index + 1).join('/')) : [];
+        return { ...current, [selectedId]: {
+          ...activateWorkspaceTab(state, 'files'), open: true, directoryTarget: located.path,
+          expandedDirectories: [...new Set([...(state.expandedDirectories ?? []), ...directories])],
+        } };
+      });
+      requestAnimationFrame(() => document.getElementById(reviewTitleId)?.focus({ preventScroll: true }));
+    },
+  } : undefined, [selectedId, reviewWorkspace, sidePane, reviewOpen, reviewTitleId, revealResult]);
   function locateDiffComment(comment: DiffComment) {
     const changes = activateWorkspaceTab({ ...workspace, open: true }, 'changes');
     const source = comment.source;
@@ -2657,7 +2755,7 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
       && supportsNativeImageInput(selected?.runtime_provider, capabilities?.supports_image_context)
       ? image => prepareImage(selectedId, image) : undefined}
     onExpand={window.innerWidth > 800 ? toggleReviewExpansion : undefined} onClose={closeReview}
-    onRevealResult={revealResult} onOpenWorkflowRun={selectedDeleted ? undefined : onOpenWorkflowRun} /> : null;
+    resources={resources} onOpenWorkflowRun={selectedDeleted ? undefined : onOpenWorkflowRun} /> : null;
   const workspaceTrigger = <button ref={reviewToggle} type="button" className="btn btn-icon conversation-subtle-action conversation-result-toggle"
     title={reviewOpen ? '收起右侧栏' : '打开右侧栏'} aria-label="打开右侧栏" aria-expanded={reviewOpen}
     aria-controls={reviewOpen ? reviewId : undefined} onClick={event => toggleReview(event.currentTarget)}>
@@ -2743,7 +2841,7 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
   </div> : null;
   const settingsPanel = selected && toolSettingsOpen ? <ManagedConversationSettings id={settingsId} headingId={settingsHeadingId} key={selectedId} session={selected}
     capabilities={capabilities} executor={status?.session.session_id === selectedId ? status.executor : undefined}
-    onModelApplied={value => { rememberModel(value.session_id, value.current_model_id ?? ''); storeComposerModelSettings(value); }}
+    onModelApplied={value => { rememberSessionModel(value.session_id, value.runtime_provider, value.current_model_id ?? ''); storeComposerModelSettings(value); }}
     onClose={closeSessionSettings} /> : null;
   const retryCatalog = () => { setIssue(null); setReload(value => value + 1); };
   const catalogFeedback = catalogIssue && issue ? <WorkspaceFeedback issue={issue} onRetry={retryCatalog} retryLabel="重新读取" disabled={loading} /> : null;
@@ -3241,7 +3339,7 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
             <div className="workspace-conversation-transcript">
             {(selectedEvents[0]?.sequence ?? 0) > 1 ? <button type="button" className="btn" disabled={historyBusy || !historyReady} onClick={() => void earlierMessages()}>{historyBusy ? '正在读取历史…' : '加载更早的消息'}</button> : null}
             <ManagedConversationTimeline key={selectedId} entries={view.entries} provider={providerName(selected.runtime_provider)} activeTurn={retired ? "" : view.activeTurn}
-              onRevealResult={revealResult} onStageMessage={!retired && !selectedDeleted && historyReady && !busy && !pendingDelivery ? stageMessage : undefined} regenerate={regenerate}
+              resources={resources} onStageMessage={!retired && !selectedDeleted && historyReady && !busy && !pendingDelivery ? stageMessage : undefined} regenerate={regenerate}
               onInsertMessageReference={!retired && !selectedDeleted && historyReady && !busy && !pendingDelivery ? insertMessageReference : undefined}
               onLocateMessageReference={reference => void openProjectMatch(reference)}
               onReturnSideReply={!selectedDeleted && historyReady && !busy && sideChat?.source_session_id
@@ -3303,27 +3401,14 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
           <p className="workspace-conversation-retired">此对话已删除。恢复后可继续。</p>
         </> : <form className="workspace-conversation-compose" onSubmit={event => { event.preventDefault(); void send(); }}>
           {connectionStatus ? <div className={`conversation-composer-status${pendingDelivery || waitingForInput || disconnected ? ' needs-attention' : ''}`} role="status">{connectionStatus}</div> : null}
-          {pendingExecutor ? <div className="conversation-composer-status" role="status">
-            下一轮使用 {providerName(pendingExecutor)}
-            {executorReceipt ? <button type="button" className="btn btn-quiet" disabled={Boolean(busy)} onClick={async () => {
+          {executorReceipt ? <div className="conversation-composer-status needs-attention" role="status">
+            <span>执行器连接待核对</span>
+            <button type="button" className="btn btn-quiet" disabled={Boolean(busy)} onClick={async () => {
               setBusy('核对执行器连接');
               try { await managedSessions.request(executorReceipt, true); }
               catch (reason) { setIssue(managedError(reason)); }
               finally { setRefresh(value => value + 1); setBusy(''); }
-            }}>核对执行器连接</button> : null}
-            <button type="button" className="btn btn-quiet" disabled={Boolean(busy)} onClick={() => void changeExecutor('cancel')}>取消切换</button>
-          </div> : null}
-          {executorSwitch && executorSwitch.session === selectedId ? <div className="workspace-conversation-retry" role="group" aria-label="执行器交接">
-            <p>下一轮交给 {providerName(executorSwitch.provider)}</p>
-            <label>访问权限 <select value={executorSwitch.access ?? ''} disabled={Boolean(busy)}
-              onChange={event => void changeExecutor('preview', executorSwitch.provider, false, event.target.value)}>
-              {!executorSwitch.access ? <option value="" disabled>选择访问权限</option> : null}
-              {executorSwitch.access_options.map(mode => <option key={mode} value={mode}>{executionAccessLabel(mode)}</option>)}
-            </select></label>
-            <label>交接记录 <textarea value={executorSwitch.handoff} maxLength={6000} rows={4}
-              onChange={event => setExecutorSwitch({ ...executorSwitch, handoff: event.target.value })} /></label>
-            <button type="button" className="btn" disabled={Boolean(busy) || !executorSwitch.preview_token} onClick={() => void changeExecutor('select')}>确认下一轮切换</button>
-            <button type="button" className="btn" disabled={Boolean(busy)} onClick={() => setExecutorSwitch(undefined)}>取消</button>
+            }}>核对执行器连接</button>
           </div> : null}
           {contextReadback && contextReadback.session === selectedId ? <div className="conversation-composer-status" role="status">
             <span>{contextReadback.text}</span>
@@ -3486,53 +3571,45 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
           }}>
           <div className="conversation-composer-controls">
             {selected.runtime_provider !== 'himind.builtin' ? <ConversationPermissionMenu key={selectedId}
-              provider={selected.runtime_provider} value={capabilities?.execution_access}
+              provider={composerProvider ?? selected.runtime_provider} value={pendingExecutor ? executorOptions?.pending?.access : capabilities?.execution_access}
               nextTurnOptions={capabilities?.editable_execution_access}
               onSelect={capabilities?.editable_execution_access?.length && !sidePane && !inProgress
-                && !waitingForInput && !pendingExecutor && !uncheckedDelivery && !busy
+                && !waitingForInput && !pendingExecutor && !uncheckedDelivery && !busy && !executorChoosing
                 ? value => void changeExecutionAccess(value) : undefined}
               /> : null}
             {selectedGrant ? <small>{selectedGrant.writable ? '可修改' : '只读'} · {selectedGrant.files.length} 个文件</small> : null}
             <div className="conversation-composer-models">
-            {selected.runtime_provider === 'personal.codex' && selected.workspace_ref
-              ? <ConversationModelMenu key={selected.session_id} workspace={selected.workspace_ref} provider="personal.codex"
-                selectedModelId={modelSelections[selected.session_id]} onSelect={id => rememberModel(selected.session_id, id)}
-                services={serviceCatalog} onSelectService={chooseConversationService} onOpenServices={openServiceSettings}
-                disabled={Boolean(pendingDelivery) || Boolean(busy)} />
-              : selected.runtime_provider === 'acp.deepseek-harness' || selected.runtime_provider === 'acp.opencode'
-              ? <ConversationModelMenu key={selected.session_id} session={selected}
+            {composerProvider === 'personal.codex' && selected.workspace_ref
+              || composerProvider === 'acp.opencode' && pendingExecutor && selected.workspace_ref
+              ? <ConversationModelMenu workspace={selected.workspace_ref!} provider={composerProvider}
+                runtimeInstanceId={executorOptions?.pending?.runtime_instance_id ?? undefined}
+                instanceRevision={draftInstanceRevision} runtimeRevision={executorRevision}
+                selectedModelId={sessionModel(selected, composerProvider)}
+                onSelect={id => rememberSessionModel(selected.session_id, composerProvider, id)}
+                services={composerProvider === 'personal.codex' ? serviceCatalog : undefined}
+                onSelectService={chooseConversationService} onOpenServices={openServiceSettings}
+                executorChoices={!retired ? executorChoices : undefined} executorBusy={executorChoosing}
+                disabled={Boolean(pendingDelivery || busy || executorChoosing)} />
+              : composerProvider === 'acp.deepseek-harness' || composerProvider === 'acp.opencode'
+              ? <ConversationModelMenu session={selected}
                 settings={composerModelSettings?.identity === composerModelIdentity ? composerModelSettings.value : null}
                 instanceRevision={modelInstanceRevision}
                 optimisticModelId={optimisticModel?.session === selectedId ? optimisticModel?.id : undefined}
-                pendingModelId={modelSelections[selected.session_id]}
+                pendingModelId={sessionModel(selected, composerProvider)}
                 onSettings={storeComposerModelSettings} onSelect={applyComposerModel}
                 runtimeRevision={executorRevision}
-                onRepair={selected.runtime_provider === 'acp.opencode' && !sidePane && !inProgress ? repairExecutor : undefined}
-                services={serviceCatalog} onOpenServices={openServiceSettings} onSelectService={chooseConversationService}
-                onSwitchToCodex={!executorReason && !busy ? () => void changeExecutor('preview', 'personal.codex') : undefined}
-                disabled={Boolean(busy) || Boolean(pendingDelivery)} locked={inProgress || waitingForInput} /> : null}
-            {!retired
-              ? <ConversationToolbarMenu label="切换对话执行器" value={providerName(selected.runtime_provider)}
-                  kind="executor" icon={<ExecutorLogo provider={selected.runtime_provider} />}>
-                {close => <>
-                  <div className="conversation-toolbar-option"><ExecutorLogo provider={selected.runtime_provider} />
-                    <span>{providerName(selected.runtime_provider)}</span><Check size={14} aria-hidden="true" /></div>
-                  {executorReason ? <p className="conversation-toolbar-note" role="status">{executorReason}</p>
-                    : <button type="button" className="conversation-toolbar-option" disabled={Boolean(busy || pendingDelivery)}
-                        onClick={async () => { if (await changeExecutor('preview', executorTarget, true)) close(); }}>
-                        <ExecutorLogo provider={executorTarget} /><span>{providerName(executorTarget)}</span>
-                      </button>}
-                  {executorIssue && executorIssue.session === selectedId ? <p className="conversation-toolbar-note" role="alert">{executorIssue.message}</p> : null}
-                </>}
-              </ConversationToolbarMenu>
-              : <span className="conversation-composer-executor" role="img" aria-label={providerName(selected.runtime_provider)}
-              title={providerName(selected.runtime_provider)}><ExecutorLogo provider={selected.runtime_provider} /></span>
-            }
+                onRepair={composerProvider === 'acp.opencode' && !sidePane && !inProgress ? repairExecutor : undefined}
+                executorChoices={!retired && composerProvider === 'acp.opencode' ? executorChoices : undefined} executorBusy={executorChoosing}
+                disabled={Boolean(busy || pendingDelivery || executorChoosing)} locked={inProgress || waitingForInput} />
+              : !retired && composerProvider
+              ? <ConversationToolbarMenu label="切换对话执行器" value={providerName(composerProvider)}
+                  kind="executor" icon={<ExecutorLogo provider={composerProvider} />}>{executorChoices}</ConversationToolbarMenu>
+              : null}
             </div>
             {!retired && view.activeTurn && historyReady && capabilities?.supports_message_queue === true ? <button type="button" className="btn btn-icon conversation-queue-action" aria-label="加入队列" title="加入队列，当前轮次完成后发送" disabled={Boolean(busy) || Boolean(pendingDelivery) || (!draft.trim() && !hasSendableContext) || waitingForInput || imageBusy || Boolean(selectedGrant)} onClick={() => void send()}><ArrowUp size={16} aria-hidden="true" /></button> : null}
             {!retired && view.activeTurn && historyReady && canSteer && !stoppingCodexTurn ? <button type="button" className="btn conversation-composer-steer" disabled={Boolean(busy) || Boolean(pendingDelivery) || (!draft.trim() && !hasSendableContext) || waitingForInput || imageBusy || Boolean(selectedGrant) || Boolean(selectedImage) || hasDraftReferences} aria-label="追加到当前轮次" title={hasDraftReferences ? '含引用的消息可加入队列' : '追加到当前轮次'} onClick={() => void steer()}><CornerDownRight size={16} aria-hidden="true" /></button> : null}
           </div>
-          {!retired && view.activeTurn && historyReady ? <button type="button" className="workspace-conversation-send-action" aria-label={stoppingCodexTurn ? '正在停止' : nativeInterrupt ? '停止本轮' : '停止会话'} disabled={Boolean(busy) || stoppingCodexTurn} onClick={() => void stop()} title={commandsPossible ? '停止本轮生成；已启动命令可能继续运行' : nativeInterrupt ? '停止当前轮次' : '停止会话'}><Square size={16} fill="currentColor" aria-hidden="true" /></button> : <button type="submit" className="workspace-conversation-send-action" aria-label="发送" title="发送" disabled={retired || !historyReady || Boolean(busy) || imageBusy || Boolean(pendingDelivery) || (!draft.trim() && !hasSendableContext) || waitingForInput || awaitingStart?.session === selectedId}><ArrowUp size={20} aria-hidden="true" /></button>}
+          {!retired && view.activeTurn && historyReady ? <button type="button" className="workspace-conversation-send-action" aria-label={stoppingCodexTurn ? '正在停止' : nativeInterrupt ? '停止本轮' : '停止会话'} disabled={Boolean(busy) || stoppingCodexTurn} onClick={() => void stop()} title={commandsPossible ? '停止本轮生成；已启动命令可能继续运行' : nativeInterrupt ? '停止当前轮次' : '停止会话'}><Square size={16} fill="currentColor" aria-hidden="true" /></button> : <button type="submit" className="workspace-conversation-send-action" aria-label="发送" title="发送" disabled={retired || !historyReady || Boolean(busy) || executorChoosing || imageBusy || Boolean(pendingDelivery) || (!draft.trim() && !hasSendableContext) || waitingForInput || awaitingStart?.session === selectedId}><ArrowUp size={20} aria-hidden="true" /></button>}
           </ConversationComposerCard>
           {attachmentIssue || imageBusy ? <div className="workspace-conversation-compose-meta">
             {attachmentIssue ? <span role="alert" className="workspace-conversation-attachment-error">{attachmentIssue}</span> : <span role="status">正在准备图片…</span>}

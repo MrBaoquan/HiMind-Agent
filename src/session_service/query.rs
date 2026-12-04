@@ -136,7 +136,8 @@ pub(crate) fn capability_schema(operation: &str) -> Value {
                     "type":"object","properties":{"path":{"type":"string","minLength":1,"maxLength":1024},"identity":{"type":"string","pattern":"^[a-f0-9]{64}$"}},
                     "required":["path","identity"],"additionalProperties":false
                 }}
-                ,"model_id":{"type":"string","minLength":1,"maxLength":160,"description":"Optional Codex model ID selected from the native model catalog for this turn."}
+                ,"model_id":{"type":"string","minLength":1,"maxLength":2048,"description":"Optional native model ID selected for this turn."}
+                ,"expected_provider":{"type":"string","enum":["personal.codex","acp.opencode"],"description":"Expected composer provider for a new send. Existing request replay takes precedence."}
                 ,"skill_references":{"type":"array","minItems":1,"maxItems":8,"items":{
                     "type":"object","properties":{"name":{"type":"string","minLength":1,"maxLength":160},"id":{"type":"string","pattern":"^[a-f0-9]{64}$"},"revision":{"type":"string","pattern":"^[a-f0-9]{64}$"}},
                     "required":["name","id","revision"],"additionalProperties":false

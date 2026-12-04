@@ -100,21 +100,27 @@ try {
   assert.notEqual(sendReceipts[0].request_id, sendReceipts[1].request_id);
   cases.push('explicit-send-creates-new-request-and-keeps-original-message-and-result');
 
-  const reveal = page.getByRole('button', { name: '在文件夹中查看：src/result file.md', exact: true }).last();
+  const resource = name => page.getByRole('button', { name, exact: true }).last();
+  const reveal = resource('结果文件');
   await reveal.click();
-  await reveal.locator('..').getByText('已打开文件夹。', { exact: true }).waitFor();
+  await page.locator('[data-source-line="12"]').getByText('示例第 12 行', { exact: true }).waitFor();
+  await reveal.click({ button: 'right' });
+  await page.getByRole('menuitem', { name: '在系统文件夹中查看', exact: true }).click();
   const calls = await page.evaluate(() => JSON.parse(sessionStorage.getItem('fixture-result-reveals')));
   assert.deepEqual(calls.at(-1), { path: 'src/result file.md', sessionId: afterSend.sessions[0].session_id });
-  assert.equal(await page.getByRole('button', { name: /在文件夹中查看：.*private/ }).count(), 0);
-  const deleted = page.getByRole('button', { name: '在文件夹中查看：src/deleted.md', exact: true }).last();
-  await deleted.click();
-  await deleted.locator('..').getByText('文件或目录已不存在。', { exact: true }).waitFor();
+  assert.equal(await page.getByRole('button', { name: '越界', exact: true }).count(), 0);
+  await resource('协议').click();
+  await page.getByText('路径超出会话工作区', { exact: true }).waitFor();
+  await resource('已删除').click();
+  await page.getByText('文件或目录已不存在', { exact: true }).waitFor();
   await page.locator('.managed-tool-result summary').last().click();
-  const reviewReveal = page.getByRole('button', { name: '在文件夹中查看：src/edited.md', exact: true }).last();
-  await reviewReveal.focus(); await page.keyboard.press('Enter');
-  await reviewReveal.locator('..').getByText('已打开文件夹。', { exact: true }).waitFor();
+  const reviewLink = resource('src/edited.md');
+  await reviewLink.focus();
+  await reviewLink.press('Shift+F10');
+  await page.getByRole('menuitem', { name: '在右侧打开', exact: true }).click();
+  await page.getByRole('tabpanel').getByText('原生编辑结果', { exact: true }).waitFor();
   assert.equal(await page.evaluate(() => sessionStorage.getItem('fixture-opened-external-url')), null);
-  cases.push('local-markdown-result-decodes-path-and-strips-source-location', 'unsafe-links-have-no-local-open-action', 'missing-result-reports-native-error', 'native-edit-result-opens-by-keyboard-without-opening-web-url');
+  cases.push('local-markdown-opens-source-line', 'unsafe-links-are-scoped', 'missing-result-reports-native-error', 'native-edit-result-opens-by-keyboard-without-opening-web-url');
   await measure(page, 'desktop-expanded-result');
   await page.screenshot({ path: resolve(evidence, 'local-results-desktop.png') });
   await page.setViewportSize({ width: 1013, height: 675 });
@@ -136,24 +142,51 @@ try {
     localStorage.setItem(key, JSON.stringify(data));
   });
   await encoded.page.reload();
-  for (const path of ['reports/a%20b.md', 'reports/100%done.md', 'reports/file#L12']) {
-    const button = encoded.page.getByRole('button', { name: `在文件夹中查看：${path}`, exact: true });
-    await button.click();
-    await button.locator('..').getByText('已打开文件夹。', { exact: true }).waitFor();
+  for (const [label, path] of [['编码片段', 'reports/a%20b.md'], ['百分号', 'reports/100%done.md'], ['字面位置', 'reports/file#L12']]) {
+    const link = encoded.page.getByRole('button', { name: label, exact: true });
+    await link.click({ button: 'right' });
+    await encoded.page.getByRole('menuitem', { name: '在系统文件夹中查看', exact: true }).click();
     assert.equal(await encoded.page.evaluate(() => JSON.parse(sessionStorage.getItem('fixture-result-reveals')).at(-1).path), path);
   }
   cases.push('markdown-percent-encoded-destinations-decode-exactly-once', 'encoded-hash-remains-a-literal-file-name');
   for (const path of ['native/100%done.md', 'native/a%20b.md', 'native/file#L12']) {
     const review = encoded.page.locator('.managed-tool-result').filter({ hasText: `修改文件 · ${path}` });
     await review.locator('summary').click();
-    const button = review.getByRole('button', { name: `在文件夹中查看：${path}`, exact: true });
-    await button.click();
-    await button.locator('..').getByText('已打开文件夹。', { exact: true }).waitFor();
+    const button = review.getByRole('button', { name: path, exact: true });
+    await button.click({ button: 'right' });
+    await encoded.page.getByRole('menuitem', { name: '在系统文件夹中查看', exact: true }).click();
     assert.equal(await encoded.page.evaluate(() => JSON.parse(sessionStorage.getItem('fixture-result-reveals')).at(-1).path), path);
   }
   assert.equal(await encoded.page.evaluate(() => sessionStorage.getItem('fixture-opened-external-url')), null);
   cases.push('native-tool-paths-preserve-literal-percent-and-location-like-suffixes');
   await encoded.page.screenshot({ path: resolve(evidence, 'local-results-percent-paths.png') });
+
+  const dense = await failedFixture('result-actions=1', { width: 560, height: 820 });
+  await dense.page.evaluate(() => {
+    const key = 'managed-conversation-browser-backend';
+    const data = JSON.parse(localStorage.getItem(key));
+    data.events.find(row => row.event.event_type === 'message.assistant').event.payload.content =
+      Array.from({ length: 20 }, (_, index) => `[查看第 ${index + 1} 行](src/result%20file.md#L${index + 1})`).join(' · ')
+      + '\n\n[同名文件](reports/edited.md) · [目录](reports) · [图片](src/preview.png)';
+    localStorage.setItem(key, JSON.stringify(data));
+  });
+  await dense.page.reload();
+  await dense.page.getByRole('button', { name: '查看第 20 行', exact: true }).waitFor();
+  assert.equal(await dense.page.locator('article.assistant .conversation-resource-link').count(), 23);
+  assert.equal(await dense.page.getByText('在系统文件夹中查看', { exact: true }).count(), 0);
+  assert.notEqual(await dense.page.getByRole('button', { name: '同名文件', exact: true }).getAttribute('title'),
+    await dense.page.getByRole('button', { name: '查看第 20 行', exact: true }).getAttribute('title'));
+  await dense.page.getByRole('button', { name: '目录', exact: true }).click();
+  await dense.page.locator('[aria-current="location"][title="reports"]').waitFor();
+  await dense.page.getByRole('button', { name: '收起右侧栏', exact: true }).click();
+  await dense.page.getByRole('button', { name: '图片', exact: true }).click();
+  await dense.page.getByRole('img', { name: 'preview.png', exact: true }).waitFor();
+  await dense.page.getByRole('button', { name: '收起右侧栏', exact: true }).click();
+  for (const scheme of ['light', 'dark']) {
+    await dense.page.emulateMedia({ colorScheme: scheme });
+    await dense.page.screenshot({ path: resolve(evidence, `dense-resources-${scheme}.png`) });
+  }
+  cases.push('twenty-links-keep-inline-density-in-both-themes', 'directory-locates-the-tree-and-image-opens-in-the-panel');
 
   const attachment = await failedFixture('retry-attachment=1');
   await attachment.page.getByRole('button', { name: '编辑为新消息', exact: true }).click();
@@ -197,7 +230,8 @@ try {
   cases.push('late-request-check-cannot-restore-old-message-into-new-active-turn');
 
   const lateReveal = await failedFixture('result-actions=1&reveal-delayed=1');
-  await lateReveal.page.getByRole('button', { name: '在文件夹中查看：src/result file.md', exact: true }).click();
+  await lateReveal.page.getByRole('button', { name: '结果文件', exact: true }).last().click({ button: 'right' });
+  await lateReveal.page.getByRole('menuitem', { name: '在系统文件夹中查看', exact: true }).click();
   await lateReveal.page.getByRole('button', { name: '新建对话', exact: true }).click();
   await lateReveal.page.getByText('想在这个工作区做什么？', { exact: true }).waitFor();
   await lateReveal.page.evaluate(() => window.dispatchEvent(new Event('fixture-settle-reveal')));

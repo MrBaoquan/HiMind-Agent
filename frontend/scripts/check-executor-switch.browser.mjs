@@ -25,42 +25,69 @@ try {
   const log = page.getByRole('log', { name: '对话消息' });
   const textbox = page.getByRole('textbox', { name: '消息', exact: true });
   const button = name => page.getByRole('button', { name, exact: true });
-  async function select(target, targetAccess, initialAccess) {
-    const trigger = page.locator('.conversation-toolbar-menu summary[aria-label="切换对话执行器"]');
+  const trigger = page.locator('summary[data-executor]');
+  const options = page.getByRole('group', { name: '执行器', exact: true });
+  const waitProvider = provider => page.waitForFunction(provider =>
+    document.querySelector('summary[data-executor]')?.dataset.executor === provider, provider);
+  async function pick(target) {
     await trigger.click();
-    await button(target).click();
-    const group = page.getByRole('group', { name: '执行器交接' });
-    const pack = group.getByRole('textbox', { name: '交接记录' });
-    const access = group.getByRole('combobox', { name: '访问权限' });
-    const confirm = group.getByRole('button', { name: '确认下一轮切换' });
-    assert.equal(await access.inputValue(), initialAccess);
-    if (!initialAccess) assert.ok(await confirm.isDisabled());
-    assert.match(await pack.inputValue(), /项目筛选/);
-    await pack.fill('保留工作目录，继续处理筛选。');
-    if (initialAccess !== targetAccess) {
-      await access.selectOption(targetAccess);
-      await page.waitForFunction(value => document.querySelector('[aria-label="执行器交接"] select')?.value === value, targetAccess);
-      assert.equal(await pack.inputValue(), '保留工作目录，继续处理筛选。');
-    }
-    const bounds = await group.boundingBox();
-    assert.ok(bounds && bounds.x >= 0 && bounds.x + bounds.width <= page.viewportSize().width);
-    await page.screenshot({ path: resolve(runtime.directory, 'switch-to-' + target.toLowerCase() + '.png') });
-    await confirm.click();
-    await page.getByText('下一轮使用 ' + target).waitFor();
+    await options.getByRole('button', { name: target, exact: true }).click();
   }
-  await select('OpenCode', 'read_only', '');
+
+  await waitProvider('personal.codex');
+  await page.evaluate(() => sessionStorage.setItem('fixture-executor-unavailable', '1'));
+  await pick('OpenCode');
+  await options.getByRole('alert').getByText(/OpenCode/).waitFor();
+  await waitProvider('personal.codex');
+  await trigger.press('Escape');
+  await page.evaluate(() => sessionStorage.removeItem('fixture-executor-unavailable'));
+
+  await pick('OpenCode');
+  const access = page.getByRole('group', { name: '选择访问权限' });
+  await access.getByRole('button', { name: '只读', exact: true }).waitFor();
+  assert.equal(await page.getByRole('textbox', { name: '交接记录' }).count(), 0);
+  const bounds = await access.boundingBox();
+  assert.ok(bounds && bounds.x >= 0 && bounds.x + bounds.width <= page.viewportSize().width);
+  await page.screenshot({ path: resolve(runtime.directory, 'switch-explicit-access.png') });
+  await access.getByRole('button', { name: '只读', exact: true }).click();
+  await waitProvider('acp.opencode');
+  assert.equal(await page.getByText(/下一轮使用|确认下一轮切换|取消切换/).count(), 0);
+
+  // A stale status snapshot captured before cancellation cannot restore OpenCode.
+  await page.evaluate(() => sessionStorage.setItem('fixture-stale-executor-status', 'armed'));
+  await page.waitForFunction(() => sessionStorage.getItem('fixture-stale-executor-status') === 'waiting');
+  await pick('Codex');
+  await waitProvider('personal.codex');
+  await page.evaluate(() => window.dispatchEvent(new Event('fixture-settle-executor-status')));
+  await page.waitForTimeout(350);
+  assert.equal(await trigger.getAttribute('data-executor'), 'personal.codex');
+  await pick('OpenCode');
+  await access.getByRole('button', { name: '只读', exact: true }).click();
+  await waitProvider('acp.opencode');
+  await trigger.click();
+  await button('Model B · route-b').click();
+  assert.match(await trigger.innerText(), /Model B/);
+  assert.equal(await page.getByRole('button', { name: '添加服务', exact: true }).count(), 0);
   await textbox.fill('继续原对话');
   await page.reload({ waitUntil: 'domcontentloaded' });
-  await page.getByText('下一轮使用 OpenCode').waitFor();
+  await waitProvider('acp.opencode');
   assert.equal(await textbox.inputValue(), '继续原对话');
   await button('发送').click();
   await log.getByText('Codex → OpenCode', { exact: true }).waitFor();
   await log.getByText('已由 acp.opencode 续答。', { exact: true }).waitFor();
-  await select('Codex', 'read_only', 'read_only');
+
+  await pick('Codex');
+  await waitProvider('personal.codex');
+  assert.equal(await access.count(), 0);
   await textbox.fill('切回 Codex');
   await button('发送').click();
   await log.getByText('OpenCode → Codex', { exact: true }).waitFor();
   await log.getByText('已由 personal.codex 续答。', { exact: true }).waitFor();
+  const sent = await page.evaluate(() => JSON.parse(sessionStorage.getItem('fixture-executor-send-choices')));
+  assert.deepEqual(sent, [
+    { provider: 'acp.opencode', model: 'himind/route-b/model-b', expectedProvider: 'acp.opencode' },
+    { provider: 'personal.codex', expectedProvider: 'personal.codex' },
+  ]);
   const evidence = await page.evaluate(() => ({
     state: JSON.parse(sessionStorage.getItem('fixture-executor-switch')),
     backend: JSON.parse(localStorage.getItem('managed-conversation-browser-backend')),
@@ -83,9 +110,9 @@ try {
 
   assert.deepEqual(failures, []);
   writeFileSync(resolve(runtime.directory, 'result.json'), JSON.stringify({
-    checks: ['incompatible source requires explicit access', 'pending intent and draft survive reload', 'both directions keep app identity and workspace', 'segment boundaries and distinct receipts', 'handoff refreshes a newly registered workspace and opens the unsent draft'],
+    checks: ['failed preview preserves selection', 'stale status cannot undo cancellation', 'target model and provider are sent together', 'compatible selection completes with one pick', 'incompatible source requires explicit access', 'pending intent and draft survive reload', 'both directions keep app identity and workspace', 'segment boundaries and distinct receipts', 'handoff refreshes a newly registered workspace and opens the unsent draft'],
   }, null, 2));
-  console.log(JSON.stringify({ passed: true, groups: 5, evidence: runtime.directory }));
+  console.log(JSON.stringify({ passed: true, groups: 9, evidence: runtime.directory }));
 } catch (error) {
   await page.screenshot({ path: resolve(runtime.directory, 'failure.png') }).catch(() => {});
   throw error;

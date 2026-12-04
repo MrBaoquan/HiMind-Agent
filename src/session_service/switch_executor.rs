@@ -164,28 +164,16 @@ fn select(operation: &str, value: Value) -> ServiceResult<Value> {
         }
         return Ok(super::provider::repair_executor(&reference)?);
     }
+    let pending = ledger.session_switch(&id)?;
+    if let Some(intent) = &pending {
+        if operation == "executor.cancel" || request.provider.as_deref() == Some(&intent.provider) {
+            ensure_editable_intent(&ledger, &active, intent)?;
+        } else {
+            return Err("SESSION_SWITCH_ALREADY_PENDING".into());
+        }
+    }
     if operation == "executor.cancel" {
-        if let Some(intent) = ledger.session_switch(&id)? {
-            if intent
-                .first_request
-                .as_deref()
-                .map(|request| ledger.session_request(request))
-                .transpose()?
-                .flatten()
-                .is_some_and(|record| {
-                    matches!(
-                        record.state.as_str(),
-                        "prepared" | "dispatching" | "indeterminate"
-                    )
-                })
-                || ledger
-                    .session_request(&intent.create_request)?
-                    .is_some_and(|record| {
-                        matches!(record.state.as_str(), "prepared" | "indeterminate")
-                    })
-            {
-                return Err("SESSION_SWITCH_DELIVERY_PENDING".into());
-            }
+        if pending.is_some() {
             ledger.save_session_switch(&id, None)?;
         }
         super::changes::notify(&id);
@@ -200,9 +188,6 @@ fn select(operation: &str, value: Value) -> ServiceResult<Value> {
         return Err("SESSION_SWITCH_UNAVAILABLE".into());
     }
     ready(&ledger, &active)?;
-    if ledger.session_switch(&id)?.is_some() {
-        return Err("SESSION_SWITCH_ALREADY_PENDING".into());
-    }
     let source_access = effective_access(&ledger, &active, &reference.runtime_provider)?;
     let options = target_accesses(provider);
     let workspace = reference
@@ -210,14 +195,18 @@ fn select(operation: &str, value: Value) -> ServiceResult<Value> {
         .as_deref()
         .ok_or("SESSION_WORKSPACE_REQUIRED")?;
     if operation == "executor.preview" {
-        let mut result = json!({"handoff":handoff(&ledger, &id)?,"provider":provider,
+        let mut result = json!({"handoff":match &pending { Some(intent) => intent.handoff.clone(), None => handoff(&ledger, &id)? },"provider":provider,
                                 "source_access":source_access,"access_options":options,
                                 "access":null,"preview_token":null,"workspace":workspace});
-        let chosen = request.execution_access.as_deref().or_else(|| {
-            options
-                .contains(&source_access.as_str())
-                .then_some(source_access.as_str())
-        });
+        let chosen = request
+            .execution_access
+            .as_deref()
+            .or_else(|| pending.as_ref().map(|intent| intent.access.as_str()))
+            .or_else(|| {
+                options
+                    .contains(&source_access.as_str())
+                    .then_some(source_access.as_str())
+            });
         let Some(chosen) = chosen else {
             return Ok(result);
         };
@@ -275,14 +264,44 @@ fn select(operation: &str, value: Value) -> ServiceResult<Value> {
         access: preview.access.clone(),
         from: reference.runtime_provider,
         handoff,
-        create_request: format!("switch-{:032x}", rand::random::<u128>()),
+        create_request: pending
+            .map(|intent| intent.create_request)
+            .unwrap_or_else(|| format!("switch-{:032x}", rand::random::<u128>())),
         first_request: None,
         approval: Some(preview.approval.clone()),
     };
     ledger.save_session_switch(&id, Some(&intent))?;
     previews.remove(&id);
     super::changes::notify(&id);
-    Ok(json!({"pending":{"provider":intent.provider}}))
+    Ok(json!({"pending":pending_selection(&intent, None)}))
+}
+
+fn pending_selection(intent: &SwitchIntent, reconcile_request: Option<String>) -> Value {
+    json!({
+        "provider": intent.provider,
+        "access": intent.access,
+        "runtime_instance_id": intent.approval.as_ref().map(|approval| &approval.target.instance.instance_id),
+        "reconcile_request": reconcile_request,
+    })
+}
+
+fn ensure_editable_intent(
+    ledger: &LocalRunLedger,
+    active: &str,
+    intent: &SwitchIntent,
+) -> ServiceResult<()> {
+    ready(ledger, active)?;
+    if intent.first_request.is_some()
+        || ledger
+            .session_request(&intent.create_request)?
+            .is_some_and(|record| {
+                !matches!(record.state.as_str(), "rejected" | "canceled")
+                    || record.payload["provider_session_id"].is_string()
+            })
+    {
+        return Err("SESSION_SWITCH_DELIVERY_PENDING".into());
+    }
+    Ok(())
 }
 
 fn ready(ledger: &LocalRunLedger, active: &str) -> ServiceResult<()> {
@@ -424,7 +443,10 @@ fn first_send(
     ledger.reserve_switch_prompt(id, request, &input_fingerprint)?;
     ledger.save_session_switch(id, Some(&intent))?;
     input["content"] = json!(message);
-    input.as_object_mut().unwrap().remove("model_id");
+    // Legacy callers may still send a model from the source provider.
+    if value["expected_provider"].is_null() {
+        input.as_object_mut().unwrap().remove("model_id");
+    }
     let result = routed("managed_send", id, &active, &input)?;
     ledger.save_session_switch(id, None)?;
     super::changes::notify(id);
@@ -432,10 +454,13 @@ fn first_send(
 }
 
 fn routed(operation: &str, root: &str, active: &str, value: &Value) -> ServiceResult<Value> {
-    if root == active {
+    if root == active && value.get("expected_provider").is_none() {
         return invoke_managed(operation, value);
     }
     let mut input = value.clone();
+    if operation == "managed_send" {
+        input.as_object_mut().unwrap().remove("expected_provider");
+    }
     input["session_id"] = json!(active);
     let mut result = invoke_managed(operation, &input)?;
     project_id(&mut result, active, root);
@@ -574,10 +599,25 @@ pub(super) fn invoke(operation: &str, value: &Value) -> ServiceResult<Value> {
                 );
             }
         }
-        if let Some(intent) = ledger.session_switch(root)? {
+        let pending = ledger.session_switch(root)?;
+        let reference = ledger.get_public_session_binding(&active)?;
+        if let Some(expected) = value["expected_provider"].as_str() {
+            let chosen = pending
+                .as_ref()
+                .map(|intent| intent.provider.as_str())
+                .or_else(|| {
+                    reference
+                        .as_ref()
+                        .map(|binding| binding.runtime_provider.as_str())
+                });
+            if chosen != Some(expected) {
+                return Err("SESSION_SWITCH_SELECTION_CHANGED".into());
+            }
+        }
+        if let Some(intent) = pending {
             return first_send(&ledger, root, active, intent, value);
         }
-        if let Some(reference) = ledger.get_public_session_binding(&active)? {
+        if let Some(reference) = reference {
             if super::provider::runtime_repair_required(&ledger, &reference) {
                 super::provider::repair_executor(&reference)?;
             }
@@ -619,7 +659,7 @@ pub(super) fn invoke(operation: &str, value: &Value) -> ServiceResult<Value> {
                     let reconcile = ledger.session_request(&intent.create_request).ok().flatten()
                         .filter(|record| matches!(record.state.as_str(), "prepared" | "indeterminate"))
                         .map(|record| record.request_id);
-                    json!({"provider":intent.provider,"reconcile_request":reconcile})
+                    pending_selection(intent, reconcile)
                 }),
                 "segments":ledger.conversation_segments(root)?,
             });

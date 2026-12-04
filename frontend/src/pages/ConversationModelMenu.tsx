@@ -1,8 +1,8 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useRef, useState, type ReactNode } from 'react';
 import { Check, ChevronDown, CircleAlert, Clock, Cpu, Plus, RotateCw, Settings2 } from 'lucide-react';
-import { managedSessions, type ManagedModelOption, type ManagedSession, type ManagedSettings } from '../services/managedSessions';
+import { managedProviderNames, managedSessions, type ManagedModelOption, type ManagedSession, type ManagedSettings } from '../services/managedSessions';
 import { BusyIndicator } from '../components/BusyIndicator';
-import { navigateMenu } from './ConversationToolbarMenu';
+import { ExecutorLogo, navigateMenu } from './ConversationToolbarMenu';
 import { conversationPathKey } from './conversationWorkspaceTarget';
 import { managedError } from './managedConversationModel';
 
@@ -73,7 +73,8 @@ type Props = (DraftProps | SessionProps) & {
   services?: import('../services/managedSessions').ManagedServiceCatalog;
   onSelectService?: (serviceId?: string, modelId?: string) => Promise<boolean>;
   onOpenServices?: (add: boolean) => void;
-  onSwitchToCodex?: () => void;
+  executorChoices?: (close: () => void) => ReactNode;
+  executorBusy?: boolean;
 };
 
 export function ConversationModelMenu(props: Props) {
@@ -84,7 +85,7 @@ export function ConversationModelMenu(props: Props) {
   const executor = draft ? props.provider : props.session.runtime_provider;
   const catalogLifetime = executor === 'acp.opencode' ? opencodeCatalogTtl : catalogTtl;
   const key = JSON.stringify(draft
-    ? [props.provider, conversationPathKey(props.workspace), props.runtimeInstanceId, props.instanceRevision]
+    ? [props.provider, conversationPathKey(props.workspace), props.runtimeInstanceId, props.instanceRevision, props.runtimeRevision]
     : [props.session.runtime_provider, conversationPathKey(props.session.workspace_ref), props.session.session_id, props.session.provider_session_id, props.instanceRevision, props.runtimeRevision]);
   const cached = catalogs.get(key);
   const [catalog, setCatalog] = useState<{ key: string; value: ModelCatalog }>();
@@ -239,33 +240,39 @@ export function ConversationModelMenu(props: Props) {
     event.currentTarget.open = false;
     trigger.current?.focus({ preventScroll: true });
   }}>
-    <summary ref={trigger} className="conversation-composer-model-trigger" aria-label="选择对话模型" aria-disabled={props.disabled}
+    <summary ref={trigger} className="conversation-composer-model-trigger" data-executor={props.executorChoices ? executor : undefined}
+      aria-label={props.executorChoices ? '选择执行器和模型' : '选择对话模型'} aria-disabled={props.disabled && !props.executorChoices}
+      aria-busy={props.executorBusy || undefined}
       title={selectedRoute ? [label, selectedService?.name ?? selectedRoute.service_id, serviceStatus].filter(Boolean).join(' · ')
         : displayId ? label : draft ? '模型 · 执行器默认' : model?.model || '选择对话模型'}
-      aria-description={serviceStatus || undefined}
-      onClick={event => { if (props.disabled) event.preventDefault(); }}>
-      <Cpu size={14} aria-hidden="true" className="conversation-model-compact-icon" />
+      aria-description={[props.executorChoices ? managedProviderNames[executor] : '', serviceStatus].filter(Boolean).join(' · ') || undefined}
+      onClick={event => { if (props.disabled && !props.executorChoices) event.preventDefault(); }}>
+      {props.executorBusy ? <BusyIndicator size={14} /> : props.executorChoices ? <ExecutorLogo provider={executor} />
+        : <Cpu size={14} aria-hidden="true" className="conversation-model-compact-icon" />}
       <span>{label}</span>
       {selectedRoute && !service?.selection_available ? <CircleAlert size={13} aria-hidden="true" />
         : service?.pending ? <Clock size={13} aria-hidden="true" />
         : <ChevronDown size={12} aria-hidden="true" />}
     </summary>
     <div className="conversation-composer-model-options" role="group" aria-label="对话模型">
+      {props.executorChoices ? <div className="conversation-executor-options" role="group" aria-label="执行器">
+        {props.executorChoices(close)}
+      </div> : null}
       {draft ? <button type="button" aria-pressed={!currentId} disabled={props.disabled} onClick={() => choose('')}>
         {!currentId ? <Check size={14} aria-hidden="true" /> : <span aria-hidden="true" />}
         <span>执行器默认</span>
       </button> : null}
-      {loading ? <p role="status"><BusyIndicator size={14} />读取模型…</p>
-        : modelIssue ? <>
+      {loading ? <p role="status"><BusyIndicator size={14} />读取模型…</p> : null}
+      {modelIssue ? <>
           <p role="status"><CircleAlert size={14} aria-hidden="true" />{modelIssue.message}</p>
           <button type="button" disabled={props.disabled} onClick={() => void recoverCatalog()}><RotateCw size={14} aria-hidden="true" /><span>{modelIssue.action}</span></button>
-        </>
-        : options.length ? options.map(option => <button key={option.id} type="button"
+        </> : null}
+      {options.length ? options.map(option => <button key={option.id} type="button"
           aria-pressed={option.id === currentId} disabled={props.disabled || locked} title={option.label} onClick={() => choose(option.id)}>
           {option.id === currentId ? <Check size={14} aria-hidden="true" /> : <span aria-hidden="true" />}
           <span>{option.label}</span>
         </button>)
-        : <p>{model ? `当前模型 · ${model.model}` : '执行器未提供可选模型'}</p>}
+        : !loading && !modelIssue ? <p>{model ? `当前模型 · ${model.model}` : '执行器未提供可选模型'}</p> : null}
       {!loading && !modelIssue && locked ? <p>当前轮次结束后可切换模型</p> : null}
       {service && props.onOpenServices ? <>
         {serviceStatus ? <p role="status">{selectedService?.name || selectedRoute?.service_id} {serviceStatus}</p> : null}
@@ -286,8 +293,6 @@ export function ConversationModelMenu(props: Props) {
             </button>;
           })}
         </div>)}
-        {!service.supported && props.onSwitchToCodex && !service.pending_executor ? <button type="button" disabled={props.disabled}
-          onClick={() => { close(); props.onSwitchToCodex?.(); }}><Cpu size={14} aria-hidden="true" /><span>切换到 Codex</span></button> : null}
         <button type="button" onClick={() => { close(); props.onOpenServices?.(true); }}>
           <Plus size={14} aria-hidden="true" /><span>添加服务</span>
         </button>

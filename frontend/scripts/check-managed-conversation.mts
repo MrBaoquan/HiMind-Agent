@@ -3,7 +3,7 @@ import { boundedManagedEvents, managedConversation, managedError, mergeManagedEv
 import { readManagedFileReview } from '../src/pages/managedToolReview.ts';
 import { readManagedConversationUiState, updateManagedConversationUiState } from '../src/pages/managedConversationUiState.ts';
 import type { ManagedEvent } from '../src/services/managedSessions.ts';
-import { managedLocalFilePath, managedLocalResultPath } from '../src/pages/managedLocalResults.ts';
+import { managedLocalFilePath, managedLocalResult, managedLocalResultPath } from '../src/pages/managedLocalResults.ts';
 import { acceptedManagedSubmission, failedManagedSubmission, recoveredManagedMessage, retryDraft } from '../src/pages/managedConversationRetry.ts';
 for (const [code, message] of [
   ['DEEPSEEK_HARNESS_EXECUTION_ACCESS_INVALID', 'Harness 会话权限记录无效，请刷新核对；已有会话不会自动提权。'],
@@ -120,7 +120,9 @@ for (const [code, hint] of [
 }
 console.log('managed conversation: Claude command evidence keeps unknown exit/cwd and precise permission errors');
 
-assert.equal(managedLocalResultPath('src/result%20file.md#L12-L20'), 'src/result file.md');
+assert.deepEqual(managedLocalResult('src/result%20file.md#L12-L20'), { path: 'src/result file.md', line: 12, endLine: 20 });
+assert.deepEqual(managedLocalResult('file:///C:/工作区/file%23L12.md:9:4'), { path: 'C:/工作区/file#L12.md', line: 9, column: 4 });
+assert.equal(managedLocalResult('file://server/share/private'), null);
 assert.equal(managedLocalResultPath('C:\\workspace\\result.md:12:4'), 'C:/workspace/result.md');
 assert.equal(managedLocalResultPath('reports/a%2520b.md'), 'reports/a%20b.md');
 assert.equal(managedLocalResultPath('reports/100%25done.md'), 'reports/100%done.md');
@@ -132,7 +134,7 @@ for (const path of ['native/a%20b.md', 'native/100%done.md', 'native/file#L12', 
 assert.equal(managedLocalFilePath('native/file.md:12'), null, 'native paths never strip source locations');
 assert.equal(managedLocalResultPath('native/file.md:12'), 'native/file.md');
 assert.equal(managedLocalResultPath('native/100%done.md'), null, 'malformed URI encoding is not a native literal path');
-for (const invalid of ['file:///C:/private.md', 'https://example.invalid', 'javascript:noop', '//server/share', '%2f%2fserver/share', '../secret', 'src/%2e%2e/secret', '#section', 'src/file.md%00', 'C:relative', 'file.md?mode=run']) {
+for (const invalid of ['file://server/private.md', 'https://example.invalid', 'javascript:noop', '//server/share', '%2f%2fserver/share', '../secret', 'src/%2e%2e/secret', '#section', 'src/file.md%00', 'C:relative', 'file.md?mode=run']) {
   assert.equal(managedLocalResultPath(invalid), null, invalid);
 }
 for (const invalid of ['file:///C:/private.md', 'https://example.invalid', '//server/share', '../secret', 'src/file.md\0', 'C:relative', 'file.md?mode=run']) {

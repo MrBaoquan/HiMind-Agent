@@ -134,9 +134,18 @@
   .managed-message-actions .btn { width: 44px; min-height: 44px; }
 }
 @media (prefers-reduced-motion: reduce) { .managed-message-actions { transition: none !important; } }
-.managed-result-action { display: inline-flex; flex-wrap: wrap; align-items: center; gap: var(--space-1) var(--space-2); min-width: 0; max-width: 100%; color: var(--text-muted); font-size: var(--fs-meta); }
-.managed-result-action .btn { min-height: var(--control-h-lg); gap: var(--space-1); padding: var(--space-1) var(--space-2); font-size: inherit; }
-.managed-result-action [role="status"] { overflow-wrap: anywhere; }
-.managed-local-result { display: inline-flex; align-items: baseline; flex-wrap: wrap; gap: var(--space-1); max-width: 100%; overflow-wrap: anywhere; }
-.managed-file-review-heading > .managed-result-action { flex: 1 1 100%; }
+.conversation-resource { position: relative; }
+.conversation-resource-link {
+  display: inline; max-width: 100%; padding: 0 .22em; border: 0; border-radius: var(--radius-xs);
+  background: var(--neutral-soft); color: var(--text); cursor: pointer; text-align: start;
+  font: inherit; overflow-wrap: anywhere; box-decoration-break: clone;
+}
+.conversation-resource-link > svg { vertical-align: -.15em; margin-inline-end: .25em; color: var(--text-muted); }
+.conversation-resource-link:hover { color: var(--primary); text-decoration: underline; }
+.conversation-resource-link:focus-visible { outline: 2px solid var(--primary); outline-offset: 2px; }
+.conversation-resource-issue {
+  position: absolute; pointer-events: none; z-index: 3; inset-block-start: 100%; inset-inline-start: 0;
+  width: max-content; max-width: min(52vw, 20rem); padding: .2rem .45rem; border-radius: var(--radius-xs);
+  background: var(--surface-panel, var(--neutral-soft)); color: var(--text); box-shadow: var(--shadow-sm); font-size: var(--fs-meta);
+}
 .managed-workflow-artifact-identity { overflow-wrap: anywhere; }

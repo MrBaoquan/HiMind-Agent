@@ -100,6 +100,7 @@ export function managedError(reason: unknown): { message: string; detail: string
     ['CODEX_CREATE_PREFLIGHT_FAILED', 'Codex 连接准备失败，会话尚未提交。草稿已保留，可以重试。'],
     ['SESSION_SWITCH_DRAIN_QUEUE', '请先处理当前轮次、待发和待核对消息，再切换执行器。'],
     ['SESSION_SWITCH_DELIVERY_PENDING', '交接或首条消息待核对。请先核对原请求。'],
+    ['SESSION_SWITCH_SELECTION_CHANGED', '执行器选择已更新，请确认后再发送。'],
     ['SESSION_SWITCH_PREVIEW_EXPIRED', '切换预览已失效，请重新选择执行器。'],
     ['SESSION_SWITCH_SKILL_REVIEW_REQUIRED', '目标执行器无法接收 Codex 技能引用。请核对草稿中的技能后再发送。'],
     ['SESSION_SWITCH_ATTACHMENTS_REQUIRE_RESELECT', '请先移除当前附件和引用，完成切换后重新添加。'],

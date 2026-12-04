@@ -8,42 +8,33 @@ import { agentApi } from '../services/agentApi';
 import { managedProviderNames, managedSessions, type ManagedCommandReview, type ManagedEvent, type ManagedFileReview, type ManagedNativeEditReview, type ManagedNativePatchReview, type ManagedWorkflowArtifact } from '../services/managedSessions';
 import { pairManagedActivities } from './managedConversationModel';
 import { completedToolReview, workflowArtifactFor, type ManagedConversationResult } from './managedToolReview';
-import { managedLocalFilePath, managedLocalResultPath } from './managedLocalResults';
+import { managedLocalFilePath, managedLocalResult, managedLocalResultPath, type ConversationResourceTarget } from './managedLocalResults';
+import { ConversationResourceLink, resourceCopyAction, resourceRevealAction } from './ConversationResourceLink';
 import { UnifiedDiff } from './ConversationDiff';
 import type { DiffCommentControls } from './conversationReviewComments';
 import { messageReferences, type MessageReference } from './conversationMessageReferences';
 import './ManagedConversationTimeline.css';
 
 const markdownPlugins = [remarkGfm];
-const RevealResultContext = createContext<((path: string) => Promise<void>) | undefined>(undefined);
+export type ConversationResourceAccess = {
+  workspace: string;
+  open: (target: ConversationResourceTarget, trigger: HTMLButtonElement) => Promise<void>;
+  locate: (path: string) => ReturnType<typeof managedSessions.locateResult>;
+  reveal?: (path: string) => Promise<void>;
+};
 
-function RevealResult({ path, compact = false }: { path: string; compact?: boolean }) {
-  const reveal = useContext(RevealResultContext);
-  const [state, setState] = useState('');
-  const operation = useRef(0);
-  useEffect(() => () => { operation.current += 1; }, [path]);
-  const target = managedLocalFilePath(path);
-  if (!reveal || !target) return null;
-  async function open() {
-    const version = ++operation.current;
-    setState('opening');
-    try {
-      await reveal!(target!);
-      if (version === operation.current) setState('已打开文件夹。');
-    } catch (error) {
-      if (version !== operation.current) return;
-      const detail = String(error);
-      setState(detail.includes('NOT_FOUND') ? '文件或目录已不存在。'
-        : detail.includes('OUTSIDE_WORKSPACE') ? '此路径不在当前会话工作区内。'
-        : /PATH_INVALID|REPARSE_POINT/.test(detail) ? '此路径无法从对话中打开。' : '未能打开文件夹，请重试。');
-    }
-  }
-  return <span className={`managed-result-action${compact ? ' is-compact' : ''}`}>
-    <button type="button" className="btn" aria-label={`在文件夹中查看：${path}`} title={path} disabled={state === 'opening'} aria-busy={state === 'opening'} onClick={() => void open()}>
-      {state === 'opening' ? <BusyIndicator size={14} /> : <FolderOpen size={14} aria-hidden="true" />}{compact ? null : '在文件夹中查看'}
-    </button>
-    <span role="status">{state === 'opening' ? '正在打开文件夹…' : state}</span>
-  </span>;
+const ResourceContext = createContext<ConversationResourceAccess | undefined>(undefined);
+
+function LocalResource({ target, children }: { target: ConversationResourceTarget; children: ReactNode }) {
+  const access = useContext(ResourceContext);
+  if (!access) return <>{children}</>;
+  const path = target.path;
+  const fullPath = /^(?:[A-Za-z]:)?\//.test(path) ? path : access.workspace.replace(/[\\/]+$/, '') + '/' + path;
+  return <ConversationResourceLink path={fullPath} open={trigger => access.open(target, trigger)} actions={[
+    ...(access.reveal ? [resourceRevealAction(() => access.reveal!(path))] : []),
+    resourceCopyAction('复制相对路径', async () => (await access.locate(path)).path || '.'),
+    resourceCopyAction('复制完整路径', async () => (await access.locate(path)).absolute_path),
+  ]}>{children}</ConversationResourceLink>;
 }
 
 function webLink(value: string): string {
@@ -59,8 +50,8 @@ function webLink(value: string): string {
 function MarkdownLink({ href, children }: { href?: string; children?: ReactNode }) {
   const [failed, setFailed] = useState(false);
   if (!href) return <span>{children}</span>;
-  const local = managedLocalResultPath(href);
-  if (local) return <span className="managed-local-result">{children}<RevealResult path={local} /></span>;
+  const local = managedLocalResult(href);
+  if (local) return <LocalResource target={local}>{children}</LocalResource>;
   return <>
     <a href={href} title={href} onClick={event => {
       event.preventDefault();
@@ -152,38 +143,26 @@ function MessageActions({ content, user, onStage, onInsertMessageReference, onRe
   </div>;
 }
 
-function WorkflowArtifactReview({ row, artifact, onOpen }: { row: ManagedEvent; artifact: ManagedWorkflowArtifact; onOpen?: (runId: string) => void }) {
-  const [checking, setChecking] = useState(false);
-  const [issue, setIssue] = useState('');
-  const mounted = useRef(false);
-  useEffect(() => {
-    mounted.current = true;
-    return () => { mounted.current = false; };
-  }, []);
-  async function open() {
-    if (!onOpen || checking) return;
-    setChecking(true);
-    setIssue('');
-    try {
+function WorkflowArtifactReference({ row, artifact, onOpen, onPreview }: {
+  row: ManagedEvent; artifact: ManagedWorkflowArtifact; onOpen?: (runId: string) => void;
+  onPreview?: (trigger: HTMLButtonElement) => void;
+}) {
+  return <ConversationResourceLink path={artifact.name} open={onPreview} actions={onOpen ? [{
+    label: '查看来源运行', icon: <Link2 size={14} />, run: async () => {
       const origin = await managedSessions.artifactSource(row.session_id, row.sequence);
-      if (!mounted.current) return;
       if (origin.run_id !== artifact.run_id || origin.artifact_id !== artifact.artifact_id) throw new Error('SESSION_ARTIFACT_SOURCE_CHANGED');
       onOpen(origin.run_id);
-    } catch (error) {
-      if (mounted.current) setIssue(String(error).includes('VERIFICATION_FAILED')
-        ? '源产物未通过验证。它可能已变更或丢失。'
-        : '无法打开来源运行，请重试。');
-    } finally {
-      if (mounted.current) setChecking(false);
-    }
-  }
+    },
+  }] : []}>{artifact.name}</ConversationResourceLink>;
+}
+
+function WorkflowArtifactReview({ row, artifact, onOpen }: { row: ManagedEvent; artifact: ManagedWorkflowArtifact; onOpen?: (runId: string) => void }) {
   return <section className="managed-file-review" aria-label="工作流产物">
-    <ResultHeading title={artifact.name} meta={artifact.workflow_id} />
+    <div className="managed-file-review-heading">
+      <strong><WorkflowArtifactReference row={row} artifact={artifact} onOpen={onOpen} /></strong>
+      <span>{artifact.workflow_id}</span>
+    </div>
     <p className="managed-file-review-hashes"><span>产物摘要 <code title={artifact.sha256}>{artifact.sha256.slice(0, 12)}</code></span></p>
-    {onOpen ? <button type="button" className="btn" disabled={checking} onClick={() => void open()}>
-      {checking ? <><BusyIndicator size={14} />正在验证产物…</> : '查看来源运行'}
-    </button> : null}
-    {issue ? <p role="alert">{issue}</p> : null}
   </section>;
 }
 
@@ -224,11 +203,11 @@ function ToolResult({ sequence, status, summary, children, openInSidebar }: {
   </div> : disclosure;
 }
 
-function ResultHeading({ title, meta, path, compact = false }: { title: string; meta: string; path?: string; compact?: boolean }) {
+function ResultHeading({ title, meta, path }: { title: string; meta: string; path?: string }) {
+  const literal = path && managedLocalFilePath(path);
   return <div className="managed-file-review-heading">
-    <strong>{title}</strong>
+    <strong>{literal ? <LocalResource target={{ path: literal }}>{title}</LocalResource> : title}</strong>
     <span>{meta}</span>
-    {path ? <RevealResult path={path} compact={compact} /> : null}
   </div>;
 }
 
@@ -281,7 +260,7 @@ function NativeResultReview({ review, fileIndex, comments }: { review: ManagedCo
         if (fileIndex !== undefined && index !== fileIndex) return null;
         const compact = fileIndex !== undefined;
         const heading = <ResultHeading title={path} meta={{ add: '新增', update: '修改', delete: '删除' }[operation]}
-          compact={compact} path={operation !== 'delete' ? path : undefined} />;
+          path={operation !== 'delete' ? path : undefined} />;
         return <div key={index} className="managed-native-fragment">
           {compact && diff ? <CopyableCode code={diff} copyLabel="复制预览" heading={heading}><UnifiedDiff value={diff} comments={comments && { ...comments, path }} /></CopyableCode> : <>
             {heading}
@@ -295,19 +274,19 @@ function NativeResultReview({ review, fileIndex, comments }: { review: ManagedCo
   </section>;
 }
 
-export function ManagedResultContent({ result, fileIndex, onRevealResult, onOpenWorkflowRun, comments }: {
+export function ManagedResultContent({ result, fileIndex, resources, onOpenWorkflowRun, comments }: {
   result: ManagedConversationResult;
   fileIndex?: number;
-  onRevealResult?: (path: string) => Promise<void>;
+  resources?: ConversationResourceAccess;
   onOpenWorkflowRun?: (runId: string) => void;
   comments?: TurnCommentControls;
 }) {
-  return <RevealResultContext.Provider value={onRevealResult}>
+  return <ResourceContext.Provider value={resources}>
     {result.kind === 'artifact' ? <WorkflowArtifactReview row={result.row} artifact={result.artifact} onOpen={onOpenWorkflowRun} />
       : result.review.kind === 'file_change' ? <FileReview review={result.review} sidebar comments={comments} />
       : result.review.kind === 'file_edit' ? <NativeEditReview review={result.review} />
       : <NativeResultReview review={result.review} fileIndex={fileIndex} comments={comments} />}
-  </RevealResultContext.Provider>;
+  </ResourceContext.Provider>;
 }
 
 export function ManagedConversationPreview({ content, continuation, provider }: { content: string; continuation?: string | null; provider: string }) {
@@ -321,11 +300,11 @@ export function ManagedConversationPreview({ content, continuation, provider }: 
   </article>;
 }
 
-export const ManagedConversationTimeline = memo(function ManagedConversationTimeline({ entries, provider, activeTurn, onRevealResult, onStageMessage, onInsertMessageReference, onLocateMessageReference, regenerate, onLinkArtifact, onOpenWorkflowRun, onOpenResult, onReturnSideReply, onFork, onHandoff, onEditRevert, onRevert, completedTurns }: {
+export const ManagedConversationTimeline = memo(function ManagedConversationTimeline({ entries, provider, activeTurn, resources, onStageMessage, onInsertMessageReference, onLocateMessageReference, regenerate, onLinkArtifact, onOpenWorkflowRun, onOpenResult, onReturnSideReply, onFork, onHandoff, onEditRevert, onRevert, completedTurns }: {
   entries: ManagedEvent[];
   provider: string;
   activeTurn: string;
-  onRevealResult?: (path: string) => Promise<void>;
+  resources?: ConversationResourceAccess;
   onStageMessage?: (row: ManagedEvent, mode: 'edit' | 'quote') => void;
   onInsertMessageReference?: (row: ManagedEvent) => void;
   onLocateMessageReference?: (reference: MessageReference) => void;
@@ -392,11 +371,10 @@ export const ManagedConversationTimeline = memo(function ManagedConversationTime
       if (kind === 'host.workflow_artifact') {
         const artifact = workflowArtifactFor(row);
         if (!artifact) return null;
-        const activity = <ToolActivity status="ended" label={artifact.name} state="由你关联" scope="工作流产物" />;
-        return <ToolResult key={sequence} sequence={sequence} status="ended" summary={activity}
-          openInSidebar={onOpenResult ? button => onOpenResult(sequence, button) : undefined}>
-          {() => <WorkflowArtifactReview row={row} artifact={artifact} onOpen={onOpenWorkflowRun} />}
-        </ToolResult>;
+        return <div key={sequence} data-sequence={sequence} className="managed-artifact-reference">
+          <WorkflowArtifactReference row={row} artifact={artifact} onOpen={onOpenWorkflowRun}
+            onPreview={onOpenResult ? button => onOpenResult(sequence, button) : undefined} />
+        </div>;
       }
       if (kind === 'context.compaction.completed') return <div key={sequence} data-sequence={sequence}>
         <ToolActivity status="ended" label="上下文压缩" state="已完成" />
@@ -491,7 +469,7 @@ export const ManagedConversationTimeline = memo(function ManagedConversationTime
   }
   flushCompleted();
   flushDeliveries();
-  return <RevealResultContext.Provider value={onRevealResult}>
+  return <ResourceContext.Provider value={resources}>
     {timeline}
-  </RevealResultContext.Provider>;
+  </ResourceContext.Provider>;
 });

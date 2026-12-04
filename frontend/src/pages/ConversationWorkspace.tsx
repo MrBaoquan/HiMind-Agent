@@ -6,6 +6,8 @@ import { WorkspaceDocument, WorkspaceFiles, WorkspaceGitReview } from './Convers
 import { ManagedConversationReviewPanel } from './ManagedConversationReviewPanel';
 import { emptyWorkspaceBrowser, WorkspaceBrowser, type WorkspaceBrowserJump, type WorkspaceBrowserState } from './WorkspaceBrowser';
 import { closeNativeWorkspaceBrowser } from './NativeWorkspaceBrowser';
+import type { ConversationResourceAccess } from './ManagedConversationTimeline';
+import type { ConversationResourceTarget } from './managedLocalResults';
 import type { ManagedConversationResult } from './managedToolReview';
 import type { DiffCommentControls } from './conversationReviewComments';
 import './ConversationWorkspace.css';
@@ -30,6 +32,8 @@ export type ConversationWorkspaceState = {
   artifact?: ManagedConversationResult;
   fileIndex: number;
   expandedDirectories?: string[];
+  directoryTarget?: string;
+  documentLocation?: ConversationResourceTarget;
   changeSource?: 'turn' | 'workspace';
   gitPath?: string;
   terminalId?: string;
@@ -49,7 +53,7 @@ export function workspacePanelTitle(tab: ConversationWorkspaceTab | null) {
 
 const isBrowser = (tab: ConversationWorkspaceTab | null) => tab === 'browser' || tab?.startsWith('browser:');
 
-export function ConversationWorkspace({ id, titleId, state, onStateChange, results, turn, workspaceRoot, expanded, onExpand, onClose, onReference, onRevealResult, onOpenWorkflowRun, diffComments, browserJump, controlledBrowserSession, onBrowserAttach, onBrowserComment, sideChatTitles, renderSideChat }: {
+export function ConversationWorkspace({ id, titleId, state, onStateChange, results, turn, workspaceRoot, expanded, onExpand, onClose, onReference, resources, onOpenWorkflowRun, diffComments, browserJump, controlledBrowserSession, onBrowserAttach, onBrowserComment, sideChatTitles, renderSideChat }: {
   id: string;
   titleId: string;
   state: ConversationWorkspaceState;
@@ -61,7 +65,7 @@ export function ConversationWorkspace({ id, titleId, state, onStateChange, resul
   onExpand?: () => void;
   onClose: () => void;
   onReference?: (path: string) => Promise<boolean>;
-  onRevealResult?: (path: string) => Promise<void>;
+  resources?: ConversationResourceAccess;
   onOpenWorkflowRun?: (runId: string) => void;
   diffComments?: Omit<DiffCommentControls, 'source' | 'path'>;
   browserJump?: { tab: ConversationWorkspaceTab; jump: WorkspaceBrowserJump };
@@ -125,7 +129,9 @@ export function ConversationWorkspace({ id, titleId, state, onStateChange, resul
   const selection = (category === 'artifact' ? state.artifact : state.change) ?? candidates[candidates.length - 1];
   const changeSource = state.changeSource ?? (selection || !workspaceRoot ? 'turn' : 'workspace');
   const filePath = active?.startsWith('file:') ? active.slice(5) : undefined;
-  const openFile = (path: string) => activate(('file:' + path) as DocumentTab);
+  const openFile = (path: string) => onStateChange({
+    ...activateWorkspaceTab(state, `file:${path}`), documentLocation: undefined,
+  });
   const expandedDirectories = state.expandedDirectories ?? [];
   const shortcuts = Object.entries(tools) as Array<[Tool, (typeof tools)[Tool]]>;
   function tabCaption(tab: ConversationWorkspaceTab) {
@@ -185,12 +191,13 @@ export function ConversationWorkspace({ id, titleId, state, onStateChange, resul
         sourceControls={sourceControls} selection={selection} results={candidates} fileIndex={state.fileIndex}
         onSelect={result => onStateChange({ ...state, [category]: result, fileIndex: 0 })}
         onSelectFile={fileIndex => onStateChange({ ...state, fileIndex })}
-        onRevealResult={onRevealResult} onOpenWorkflowRun={onOpenWorkflowRun} diffComments={diffComments} />
+        resources={resources} onOpenWorkflowRun={onOpenWorkflowRun} diffComments={diffComments} />
         : <div className="conversation-workspace-empty"><FileCode2 size={21} /><strong>{active === 'artifact' ? '暂无工作流产物' : '当前轮次没有变更记录'}</strong></div> : null}
-      {active === 'files' && workspaceRoot ? <WorkspaceFiles workspace={workspaceRoot} expanded={expandedDirectories} onOpen={openFile}
+      {active === 'files' && workspaceRoot ? <WorkspaceFiles workspace={workspaceRoot} expanded={expandedDirectories} target={state.directoryTarget} onOpen={openFile}
         onToggle={path => onStateChange({ ...state, expandedDirectories: expandedDirectories.includes(path)
           ? expandedDirectories.filter(entry => entry !== path) : [...expandedDirectories, path] })} /> : null}
-      {filePath && workspaceRoot ? <WorkspaceDocument key={filePath} workspace={workspaceRoot} path={filePath} onReference={onReference} /> : null}
+      {filePath && workspaceRoot ? <WorkspaceDocument key={filePath} workspace={workspaceRoot} path={filePath}
+        location={state.documentLocation?.path === filePath ? state.documentLocation : undefined} onReference={onReference} /> : null}
       {(filePath || active === 'files') && !workspaceRoot ? <p className="conversation-workspace-notice">请先选择一个工作区。</p> : null}
       {active && isBrowser(active) ? <WorkspaceBrowser key={active} state={state.browserTabs?.[active] ?? emptyWorkspaceBrowser}
         jump={browserJump?.tab === active ? browserJump.jump : undefined}

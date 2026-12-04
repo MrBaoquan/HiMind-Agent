@@ -928,6 +928,8 @@
 .conversation-service-model-group > div { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .conversation-service-model-group > div,
 .conversation-service-model-group > p { margin: 0; padding: 4px 8px; color: var(--text-muted); font-size: 11px; }
+.conversation-executor-options > button,
+.conversation-executor-edit > button,
 .conversation-composer-model-options > button,
 .conversation-service-model-group > button {
   min-width: 0;
@@ -946,6 +948,21 @@
   font-size: 12px;
   cursor: pointer;
 }
+.conversation-executor-options {
+  border-block-end: 1px solid var(--border);
+  padding-block-end: 4px;
+  margin-block-end: 4px;
+}
+.conversation-executor-options > button, .conversation-executor-edit > button { width: 100%; }
+.conversation-executor-options > button { grid-template-columns: 18px minmax(0, 1fr) 14px; }
+.conversation-executor-options > button:not(:has(svg:last-child:not(:first-child))) { grid-template-columns: 18px minmax(0, 1fr); }
+.conversation-executor-options > button:disabled, .conversation-executor-edit > button:disabled { opacity: .55; cursor: default; }
+.conversation-executor-options > button > span:only-child, .conversation-executor-edit > button > span:only-child { grid-column: 2; }
+.conversation-executor-options > p, .conversation-executor-edit > p { margin: 0; padding: 5px 8px; color: var(--text-muted); }
+.conversation-executor-edit label { display: grid; gap: 4px; padding: 4px 8px; }
+.conversation-executor-edit textarea { width: 100%; resize: vertical; font: inherit; }
+.conversation-executor-options > button:hover:not(:disabled), .conversation-executor-options > button[aria-pressed="true"],
+.conversation-executor-edit > button:hover:not(:disabled),
 .conversation-composer-model-options > button:hover:not(:disabled), .conversation-service-model-group > button:hover:not(:disabled),
 .conversation-composer-model-options > button[aria-pressed="true"], .conversation-service-model-group > button[aria-pressed="true"] { background: var(--neutral-soft); }
 .conversation-composer-model-options > button > :first-child, .conversation-service-model-group > button > :first-child { display: grid; place-items: center; width: 18px; height: 18px; color: var(--primary); }

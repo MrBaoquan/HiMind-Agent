@@ -569,6 +569,17 @@ const workspaceFiles = new Map([
   ['config/release.json', '{\n  "verifyArtifacts": true\n}'],
   ['scripts/verify-release.mjs', 'await verifyBuild();\nawait verifyArtifacts();\n'],
   ['src/draft.md', '# 工作区草稿\n'],
+  ['src/result file.md', Array.from({ length: 32 }, (_, index) => '示例第 ' + (index + 1) + ' 行').join('\n')],
+  ['src/edited.md', '原生编辑结果'],
+  ['reports/edited.md', '同名文件'],
+  ['reports/a%20b.md', '编码路径'],
+  ['reports/100%done.md', '百分号路径'],
+  ['reports/file#L12', '字面位置'],
+  ['native/100%done.md', '原生百分号路径'],
+  ['native/a%20b.md', '原生转义路径'],
+  ['native/file#L12', '原生字面位置'],
+  ['src/preview.png', ''],
+  ['src/preview.pdf', ''],
 ]);
 managedSessions.workspaceDirectory = async (_workspace, query) => {
   const prefix = query ? query + '/' : '';
@@ -584,6 +595,19 @@ managedSessions.workspaceRead = async (_workspace, path) => {
   const text = workspaceFiles.get(path);
   if (text === undefined) throw new Error('SESSION_WORKSPACE_RESOURCE_UNAVAILABLE');
   return { text };
+};
+managedSessions.locateResult = async (sessionId, requested) => {
+  const session = backend.sessions.find(item => item.session_id === sessionId);
+  const root = session?.workspace_ref ?? fixturePaths[0].path;
+  const path = requested.startsWith(root + '/') ? requested.slice(root.length + 1) : requested;
+  if (/^[A-Za-z]:\/|^\//.test(path)) throw new Error('SESSION_RESULT_OUTSIDE_WORKSPACE');
+  const directory = [...workspaceFiles.keys()].some(file => file.startsWith(path + '/'));
+  if (!directory && !workspaceFiles.has(path)) throw new Error('SESSION_RESULT_NOT_FOUND');
+  return { path, absolute_path: root + '/' + path, directory };
+};
+managedSessions.workspacePreviewMedia = async (_workspace, path) => {
+  if (path.endsWith('.png')) return { kind: 'image', url: 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVQIHWP4z8DwHwAFgAI/ScLttAAAAABJRU5ErkJggg==' };
+  throw new Error('SESSION_ARTIFACT_PREVIEW_FORMAT');
 };
 managedSessions.workspaceReveal = async (workspace, path) => {
   sessionStorage.setItem('fixture-workspace-reveal', JSON.stringify({ workspace, path }));
@@ -1418,6 +1442,11 @@ if (new URLSearchParams(location.search).has('executor-switch')) {
   let preview: { id: string; provider: ManagedSession['runtime_provider']; access: string; token: string } | undefined;
   managedSessions.get = async id => {
     const result = await read(id);
+    const snapshot = structuredClone(state);
+    if (sessionStorage.getItem('fixture-stale-executor-status') === 'armed') {
+      sessionStorage.setItem('fixture-stale-executor-status', 'waiting');
+      await new Promise<void>(resolve => window.addEventListener('fixture-settle-executor-status', () => resolve(), { once: true }));
+    }
     return {
       ...result,
       runtime_capabilities: {
@@ -1425,7 +1454,7 @@ if (new URLSearchParams(location.search).has('executor-switch')) {
         execution_access: accessFor(id),
         editable_execution_access: accessOptions(result.session.runtime_provider),
       },
-      executor_switch: { available: true, pending: state.pending, segments: state.segments },
+      executor_switch: { available: true, pending: snapshot.pending, segments: snapshot.segments },
     };
   };
   managedSessions.changeExecutionAccess = async (id, execution_access) => {
@@ -1434,6 +1463,7 @@ if (new URLSearchParams(location.search).has('executor-switch')) {
     return { execution_access };
   };
   managedSessions.previewExecutorSwitch = async (id, provider, requested) => {
+    if (sessionStorage.getItem('fixture-executor-unavailable') === '1') throw new Error('OPENCODE_PROFILE_UNAVAILABLE');
     const source_access = accessFor(id);
     const access_options = accessOptions(provider);
     const access = requested ?? (access_options.includes(source_access) ? source_access : null);
@@ -1448,17 +1478,22 @@ if (new URLSearchParams(location.search).has('executor-switch')) {
     preview = undefined;
     state.pending = { provider, handoff, access };
     persist();
-    return { pending: { provider } };
+    return { pending: state.pending };
   };
   managedSessions.cancelExecutorSwitch = async () => {
     state.pending = null;
     persist();
     return { pending: null };
   };
-  managedSessions.send = async (id, content, request) => {
+  managedSessions.send = async (id, content, request, _file, _image, model, _references, _skills, expectedProvider) => {
     const session = backend.sessions.find(row => row.session_id === id)!;
     const previous = backend.receipts[request];
     if (previous) return previous;
+    const provider = state.pending?.provider ?? session.runtime_provider;
+    if (expectedProvider && expectedProvider !== provider) throw new Error('SESSION_SWITCH_SELECTION_CHANGED');
+    const choices = JSON.parse(sessionStorage.getItem('fixture-executor-send-choices') || '[]');
+    choices.push({ provider, model, expectedProvider });
+    sessionStorage.setItem('fixture-executor-send-choices', JSON.stringify(choices));
     if (state.pending) {
       const from = session.runtime_provider;
       const { provider: to, access } = state.pending;

@@ -252,9 +252,10 @@ pub(crate) fn file_reference_message(
     Ok(message)
 }
 
-/// The caller supplies the persisted session workspace, never a caller-chosen root.
-/// The returned folder must be opened with the host's existing directory action.
-pub(crate) fn resolve(workspace_root: &str, requested: &str) -> Result<PathBuf, Box<dyn Error>> {
+fn resolve_target(
+    workspace_root: &str,
+    requested: &str,
+) -> Result<(PathBuf, PathBuf, Metadata), Box<dyn Error>> {
     let workspace = local_path(workspace_root)?;
     if !workspace.is_absolute() || !ordinary_chain(&workspace)?.is_dir() {
         return Err("SESSION_RESULT_WORKSPACE_UNAVAILABLE".into());
@@ -275,6 +276,46 @@ pub(crate) fn resolve(workspace_root: &str, requested: &str) -> Result<PathBuf, 
     if !within(&target, &root) {
         return Err("SESSION_RESULT_OUTSIDE_WORKSPACE".into());
     }
+    Ok((root, target, metadata))
+}
+
+#[derive(Debug, serde::Serialize)]
+pub(crate) struct LocatedResult {
+    pub path: String,
+    pub absolute_path: String,
+    pub directory: bool,
+}
+
+/// Resolve a literal path from the persisted conversation workspace.
+pub(crate) fn locate(
+    workspace_root: &str,
+    requested: &str,
+) -> Result<LocatedResult, Box<dyn Error>> {
+    let (root, target, metadata) = resolve_target(workspace_root, requested)?;
+    let relative = target
+        .components()
+        .skip(root.components().count())
+        .collect::<PathBuf>();
+    let path = relative
+        .to_str()
+        .ok_or("SESSION_RESULT_PATH_INVALID")?
+        .replace('\\', "/");
+    if path
+        .split('/')
+        .any(|part| part.eq_ignore_ascii_case(".git"))
+    {
+        return Err("SESSION_RESULT_PATH_INVALID".into());
+    }
+    Ok(LocatedResult {
+        path,
+        absolute_path: crate::extension_workspace::display_path(&target),
+        directory: metadata.is_dir(),
+    })
+}
+
+/// Reveal a result's containing directory using the host directory action.
+pub(crate) fn resolve(workspace_root: &str, requested: &str) -> Result<PathBuf, Box<dyn Error>> {
+    let (root, target, metadata) = resolve_target(workspace_root, requested)?;
     let folder = if metadata.is_file() {
         target
             .parent()
@@ -293,6 +334,26 @@ pub(crate) fn resolve(workspace_root: &str, requested: &str) -> Result<PathBuf, 
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicU64, Ordering};
+
+    #[test]
+    fn locates_files_and_directories_within_the_conversation_workspace() {
+        let fixture = Fixture::new();
+        let workspace = fixture.workspace();
+        let file = locate(&workspace, "src/result file.md").unwrap();
+        assert_eq!(file.path, "src/result file.md");
+        assert!(!file.directory);
+        assert_eq!(
+            locate(&workspace, &file.absolute_path).unwrap().path,
+            file.path
+        );
+        assert!(locate(&workspace, "src").unwrap().directory);
+        assert!(locate(&workspace, ".").unwrap().path.is_empty());
+        assert!(locate(&workspace, "../工作区-other").is_err());
+        assert!(locate(&workspace, "missing")
+            .unwrap_err()
+            .to_string()
+            .contains("NOT_FOUND"));
+    }
 
     static NEXT: AtomicU64 = AtomicU64::new(1);
     struct Fixture(PathBuf);

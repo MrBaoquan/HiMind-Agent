@@ -3,7 +3,7 @@ import { lazy, Suspense, useEffect, useId, useState, type CSSProperties, type Re
 import { PanelSplitter } from '../components/PanelSplitter';
 import { usePanelWidth } from '../components/usePanelWidth';
 import { managedSessions, type ManagedArtifactPreview } from '../services/managedSessions';
-import { AssistantMarkdown, ManagedResultContent } from './ManagedConversationTimeline';
+import { AssistantMarkdown, ManagedResultContent, type ConversationResourceAccess } from './ManagedConversationTimeline';
 import type { ManagedConversationResult } from './managedToolReview';
 import type { DiffCommentControls } from './conversationReviewComments';
 
@@ -15,6 +15,16 @@ export function resultLabel(result: ManagedConversationResult) {
 }
 
 const PdfPreview = lazy(() => import('./WorkspacePdfPreview'));
+
+export function ConversationMediaPreview({ preview, name }: {
+  preview: Extract<ManagedArtifactPreview, { kind: 'pdf' | 'image' }>;
+  name: string;
+}) {
+  if (preview.kind === 'pdf') return <Suspense fallback={<p className="conversation-workspace-notice" role="status">正在载入 PDF 预览…</p>}>
+    <PdfPreview base64={preview.base64} />
+  </Suspense>;
+  return <img className="conversation-workspace-artifact-image" src={preview.url} alt={name} />;
+}
 
 function ArtifactPreview({ result }: { result: Extract<ManagedConversationResult, { kind: 'artifact' }> }) {
   const { session_id, sequence } = result.row;
@@ -34,10 +44,7 @@ function ArtifactPreview({ result }: { result: Extract<ManagedConversationResult
   }, [session_id, sequence]);
 
   if (!preview) return <p className="conversation-workspace-notice" role="status">{issue || '正在验证产物…'}</p>;
-  if (preview.kind === 'pdf') return <Suspense fallback={<p className="conversation-workspace-notice" role="status">正在载入 PDF 预览…</p>}>
-    <PdfPreview base64={preview.base64} />
-  </Suspense>;
-  if (preview.kind === 'image') return <img className="conversation-workspace-artifact-image" src={preview.url} alt={result.artifact.name} />;
+  if (preview.kind === 'pdf' || preview.kind === 'image') return <ConversationMediaPreview preview={preview} name={result.artifact.name} />;
   if (preview.kind === 'markdown') return <div className="conversation-workspace-artifact-markdown"><AssistantMarkdown content={preview.text} /></div>;
   return <pre className="conversation-workspace-document" tabIndex={0} aria-label="产物内容">{preview.text}</pre>;
 }
@@ -67,14 +74,14 @@ export function resultCounts(result: ManagedConversationResult) {
   }, { added: 0, removed: 0 });
 }
 
-export function ManagedConversationReviewPanel({ selection, results, fileIndex, onSelect, onSelectFile, onRevealResult, onOpenWorkflowRun, diffComments, sourceControls }: {
+export function ManagedConversationReviewPanel({ selection, results, fileIndex, onSelect, onSelectFile, resources, onOpenWorkflowRun, diffComments, sourceControls }: {
   sourceControls?: ReactNode;
   selection: ManagedConversationResult;
   results: ManagedConversationResult[];
   fileIndex: number;
   onSelect: (result: ManagedConversationResult) => void;
   onSelectFile: (index: number) => void;
-  onRevealResult?: (path: string) => Promise<void>;
+  resources?: ConversationResourceAccess;
   onOpenWorkflowRun?: (runId: string) => void;
   diffComments?: Omit<DiffCommentControls, 'source' | 'path'>;
 }) {
@@ -113,7 +120,7 @@ export function ManagedConversationReviewPanel({ selection, results, fileIndex, 
         <ManagedResultContent key={selection.row.sequence} result={selection} fileIndex={fileIndex} comments={diffComments && {
           ...diffComments, source: { kind: 'turn', sequence: selection.row.sequence },
         }}
-          onRevealResult={onRevealResult} onOpenWorkflowRun={onOpenWorkflowRun} />
+          resources={resources} onOpenWorkflowRun={onOpenWorkflowRun} />
         {selection.kind === 'artifact' ? <ArtifactPreview key={'preview-' + selection.row.sequence} result={selection} /> : null}
       </div>
       {files.length > 1 ? <>

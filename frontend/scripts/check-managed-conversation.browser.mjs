@@ -1371,8 +1371,7 @@ try {
   await resultsPage.waitForFunction(() => document.activeElement?.getAttribute('aria-label') === '打开右侧栏');
   assert.equal(await resultsInput.inputValue(), '检查结果展开时继续输入');
   await resultsPage.goto(url + '?result-sidebar');
-  await resultsPage.locator('.managed-tool-with-sidebar').filter({ hasText: '构建报告' })
-    .getByRole('button', { name: '在右侧查看结果', exact: true }).click();
+  await resultsPage.getByRole('button', { name: '构建报告', exact: true }).click();
   const artifactDialog = resultsPage.getByRole('dialog', { name: '工作流产物', exact: true });
   await artifactDialog.getByRole('img', { name: 'PDF 第 1 页' }).waitFor();
   await artifactDialog.getByRole('button', { name: '下一页' }).click();
@@ -1390,7 +1389,8 @@ try {
   const artifactImage = artifactDialog.getByRole('img', { name: '构建截图' });
   await artifactImage.waitFor();
   assert.equal(await artifactImage.evaluate(image => image.decode().then(() => image.naturalWidth)), 1);
-  await artifactDialog.getByRole('button', { name: '查看来源运行', exact: true }).click();
+  await artifactDialog.getByRole('button', { name: '构建截图', exact: true }).click();
+  await resultsPage.getByRole('menuitem', { name: '查看来源运行', exact: true }).click();
   await resultsPage.waitForFunction(() => sessionStorage.getItem('fixture-opened-result-run') === 'run-fixture');
   await resultsPage.close();
 

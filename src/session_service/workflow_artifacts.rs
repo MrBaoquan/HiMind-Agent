@@ -48,10 +48,10 @@ struct Artifact {
     updated_at: String,
 }
 
-const MAX_DOCUMENT_BYTES: usize = 12 * 1024 * 1024;
+pub(super) const MAX_DOCUMENT_BYTES: usize = 12 * 1024 * 1024;
 const MAX_TEXT_BYTES: usize = 256 * 1024;
 
-fn preview_format(path: &Path, bytes: Vec<u8>) -> Result<Value> {
+pub(super) fn preview_format(path: &Path, bytes: Vec<u8>) -> Result<Value> {
     let extension = path
         .extension()
         .and_then(|value| value.to_str())

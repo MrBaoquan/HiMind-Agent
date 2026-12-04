@@ -131,17 +131,39 @@ fn text_preview(bytes: Vec<u8>) -> Result<TextPreview, &'static str> {
 }
 
 pub(crate) fn read(workspace: &str, path: &str) -> Result<TextPreview, &'static str> {
+    text_preview(read_file(workspace, path, MAX_TEXT)?)
+}
+
+pub(crate) fn preview_media(workspace: &str, path: &str) -> Result<serde_json::Value, String> {
+    let target = relative(path)?;
+    let extension = target
+        .extension()
+        .and_then(OsStr::to_str)
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    if !matches!(extension.as_str(), "pdf" | "png" | "jpg" | "jpeg" | "webp") {
+        return Err(NO_TEXT.into());
+    }
+    let bytes = read_file(
+        workspace,
+        path,
+        super::workflow_artifacts::MAX_DOCUMENT_BYTES,
+    )?;
+    super::workflow_artifacts::preview_format(&target, bytes).map_err(|error| error.to_string())
+}
+
+fn read_file(workspace: &str, path: &str, limit: usize) -> Result<Vec<u8>, &'static str> {
     let root = root(workspace)?;
     let target = root.join(relative(path)?);
     let metadata = ordinary_chain(&target).map_err(|_| UNAVAILABLE)?;
     if !metadata.is_file() {
         return Err(UNAVAILABLE);
     }
-    if metadata.len() > MAX_TEXT as u64 {
+    if metadata.len() > limit as u64 {
         return Err(TOO_LARGE);
     }
     #[cfg(windows)]
-    let bytes = super::runtime::read_workspace_preview(&root, &target, MAX_TEXT)
+    let bytes = super::runtime::read_workspace_preview(&root, &target, limit)
         .map_err(|_| UNAVAILABLE)?
         .bytes()
         .to_vec();
@@ -157,15 +179,15 @@ pub(crate) fn read(workspace: &str, path: &str) -> Result<TextPreview, &'static 
         let mut bytes = Vec::new();
         fs::File::open(resolved)
             .map_err(|_| UNAVAILABLE)?
-            .take(MAX_TEXT as u64 + 1)
+            .take(limit as u64 + 1)
             .read_to_end(&mut bytes)
             .map_err(|_| UNAVAILABLE)?;
-        if bytes.len() > MAX_TEXT {
+        if bytes.len() > limit {
             return Err(TOO_LARGE);
         }
         bytes
     };
-    text_preview(bytes)
+    Ok(bytes)
 }
 
 pub(crate) fn reveal(workspace: &str, path: &str) -> Result<PathBuf, &'static str> {
