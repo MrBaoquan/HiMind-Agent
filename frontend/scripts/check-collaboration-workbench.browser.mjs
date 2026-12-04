@@ -218,9 +218,12 @@ try {
   assert.deepEqual(await readCanvas(), after);
   report.performance.push({ scene: 'incremental snapshot to rendered geometry, including browser interactions', tasks: 68,
     elapsedMs: performance.now() - incremental });
-  const performanceMark = await page.evaluate(() => performance.memory ? { usedJSHeapSize: performance.memory.usedJSHeapSize,
-    totalJSHeapSize: performance.memory.totalJSHeapSize, provenance: 'Chromium reported JS heap, process scope' } : null);
-  report.performance.push({ scene: '68-node canvas memory', ...performanceMark });
+  const cdp = await page.context().newCDPSession(page);
+  const heap = await cdp.send('Runtime.getHeapUsage');
+  await cdp.detach();
+  assert.ok(heap.usedSize > 0 && heap.totalSize >= heap.usedSize);
+  report.performance.push({ scene: '68-node canvas memory', usedBytes: heap.usedSize, committedBytes: heap.totalSize,
+    provenance: 'Chromium target JavaScript heap via DevTools' });
 
   for (const [width, height] of [[1440, 900], [1024, 720], [768, 640], [420, 680], [360, 680], [320, 680]]) {
     await page.setViewportSize({ width, height });
