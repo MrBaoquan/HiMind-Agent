@@ -110,7 +110,21 @@ try {
   assert.match(await aside.innerText(), /记录已开始独立验收/);
   assert.equal(await action('重新核验同一实现').count(), 0);
   await details().click();
-  await lane.getByRole('button', { name: '查看来源运行' }).click();
+  const reviewRun = lane.locator('[data-run-id=verify-qa]');
+  const nativeLog = reviewRun.getByRole('region', { name: '原生事件', exact: true });
+  await nativeLog.getByRole('button', { name: '读取原生事件', exact: true }).click();
+  await nativeLog.getByText('原生轮次已开始', { exact: true }).waitFor();
+  assert.match(await nativeLog.innerText(), /VERIFY · 尝试 2/);
+  await page.evaluate(() => { window.workbenchFixture.foreignNativePage = true; });
+  await nativeLog.getByRole('button', { name: '读取下一页原生事件' }).click();
+  await nativeLog.getByRole('status').filter({ hasText: '原生记录归属不匹配' }).waitFor();
+  assert.equal(await nativeLog.getByText('退出码 0').count(), 0);
+  await page.evaluate(() => { window.workbenchFixture.foreignNativePage = false; });
+  await nativeLog.getByRole('button', { name: '重新读取原生事件' }).click();
+  await nativeLog.getByRole('button', { name: '读取下一页原生事件' }).click();
+  await nativeLog.getByText('退出码 0', { exact: true }).waitFor();
+  await capture('native-execution-timeline');
+  await reviewRun.getByRole('button', { name: '查看来源运行' }).click();
   assert.equal(await page.evaluate(() => window.workbenchFixture.openRun), 'verify-qa');
   await view('任务图').click();
   await scene('repair');
@@ -122,7 +136,7 @@ try {
   assert.equal(await page.locator('.mission-graph-node').count(), 4);
   await view('交付').click();
   assert.equal(await page.locator('.mission-matrix tbody tr').count(), 3);
-  passed('live independent verification, linked source run and event, and stable repair denominator');
+  passed('live verification, bound native paging and foreign-page rejection, source links and stable repair denominator');
 
   await scene('same-review');
   await view('任务图').click();

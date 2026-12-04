@@ -26,6 +26,19 @@ agentApi.missionSnapshot=async(id,after=0)=>{
  if(holdSnapshot){holdSnapshot=false;await new Promise(resolve=>{releaseSnapshot=resolve;});}
  return value;
 };
+agentApi.readMissionExecutorEvents=async input=>{
+ const {mission_id,run_id,after_sequence}=input;
+ const steps=[
+  {event_kind:'turn.started',item_kind:null,exit_code:null},
+  {event_kind:'item.completed',item_kind:'command_execution',exit_code:0}
+ ];
+ const foreign=window.workbenchFixture.foreignNativePage && after_sequence===1;
+ return {schema_version:'mission_executor_events.v1',mission_id:foreign?'different-mission':mission_id,run_id,
+  executor_identity:run_id+':VERIFY:2',observation_only:true,
+  page:{after_sequence,next_sequence:Math.min(after_sequence+1,2),last_sequence:2,has_more:after_sequence===0,
+   evidence:{native_thread_id:'fixture-thread'},events:steps.slice(after_sequence,after_sequence+1).map((observation,index)=>(
+    {sequence:after_sequence+index+1,observed_at:new Date().toISOString(),observation:{...observation,native_item_id:'observed-'+index}}))}};
+};
 agentApi.listMissions=async()=>[snapshot()];
 agentApi.submitMissionMessage=async(id,input)=>{window.workbenchFixture.submissions.push(input);const question=input.message.includes('为什么');const status=question?'answered':'awaiting_confirmation';event('mission_message_submitted',{request_id:input.request_id,input,status,answer:question?'验收依赖界面和数据实现，尚未交付。本次询问未修改计划。':'已分析影响，等待确认。'});return {request_id:input.request_id,status,answer:question?'已回答':'待确认'};};
 agentApi.applyMissionPlanChange=async()=>{mission={...mission,plan_revision:4,plan_sha256:'plan4',confirmation:{...mission.confirmation,plan_sha256:'plan4'}};event('mission_instruction_status_changed',{request_id:'request-offline',status:'applied',answer:'宿主已应用增量变更，界面工作继续。'});return {status:'applied',mission:snapshot()};};
@@ -64,7 +77,7 @@ function App(){
   if(scene==='empty'){events=[];}
   if(scene==='waiting')mission.tasks[1].status='ready';
   if(scene==='failed')mission.tasks[1].status='failed';
-  if(scene==='verification'){mission.tasks[0].status='completed';mission.tasks[1].status='completed';mission.tasks[2]={...mission.tasks[2],status:'awaiting_verification',verification_run_id:'verify-qa'};}
+  if(scene==='verification'){mission.workspace.execution_mode='native_tools';mission.tasks[0].status='completed';mission.tasks[1].status='completed';mission.tasks[2]={...mission.tasks[2],status:'awaiting_verification',verification_run_id:'verify-qa'};}
   if(scene==='completed')mission.tasks=mission.tasks.map(t=>({...t,status:'completed',verification_passed:true}));
   if(scene==='confirmation'){event('mission_message_submitted',{request_id:'request-offline',input:{kind:'instruction',message:'增加离线能力，界面工作继续'},status:'awaiting_confirmation'});event('mission_plan_change_proposed',{proposal,status:'awaiting_authorization',write_scope_delta:['offline/'],read_scope_delta:[]});}
   if(scene==='verification')event('verification_started',{implementation_run_id:'run-qa',verification_run_id:'verify-qa'},'记录已开始独立验收','qa');

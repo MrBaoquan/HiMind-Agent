@@ -112,6 +112,8 @@
 .mission-timeline-run dl > div { display: flex; align-items: baseline; gap: 5px; }
 .mission-timeline-run dt, .mission-timeline-run time { color: var(--text-muted); font-size: 12px; }
 .mission-timeline-run dd { margin: 0; overflow-wrap: anywhere; }
+.mission-native-run-events { border-block-start: 1px solid var(--border); padding-block: 8px; }
+.mission-native-run-events > p { margin: 0 0 5px; }
 .mission-timeline-run ol { padding: 0; margin: 8px 0; list-style: none; }
 .mission-timeline-run li { display: flex; align-items: baseline; flex-wrap: wrap; gap: 2px 7px; padding: 5px 0; border-top: 1px solid var(--border); }
 .mission-timeline-run pre, .mission-selected-task pre { max-width: 100%; max-height: 240px; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; }

@@ -2,6 +2,7 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import { ArrowUpRight, Clock3 } from 'lucide-react';
 import type { AgentActivityItem, MissionEvent } from '../services/agentApi';
 import { activityStatusLabel } from './taskCenterModel';
+import { MissionNativeRunEvents } from './MissionNativeRunEvents';
 import { executionEventLabel } from './MissionExecutionOverview';
 import { workbenchTaskEvents, type MissionTaskSelection, type MissionWorkbench } from './missionWorkbench';
 
@@ -31,9 +32,9 @@ function RecordedTime({ value }: { value?: string | null }) {
     : <span className="muted">未上报</span>;
 }
 
-export function MissionExecutionTimeline({ model, missionId, events, activities, historyComplete, selectedId, visible, onSelect, onOpenRun }: {
+export function MissionExecutionTimeline({ model, missionId, events, activities, historyComplete, nativeTools, selectedId, visible, onSelect, onOpenRun }: {
   model: MissionWorkbench; missionId: string; events: MissionEvent[]; activities: AgentActivityItem[];
-  historyComplete: boolean; selectedId: string; visible: boolean;
+  historyComplete: boolean; nativeTools: boolean; selectedId: string; visible: boolean;
   onSelect: (selection: MissionTaskSelection) => void; onOpenRun?: (id: string) => void;
 }) {
   const grouped = useMemo(() => workbenchTaskEvents(events, missionId), [events, missionId]);
@@ -58,7 +59,8 @@ export function MissionExecutionTimeline({ model, missionId, events, activities,
     if (lane) { lane.open = true; lane.scrollIntoView({ block: 'nearest' }); }
   }, [selectedId, visible]);
 
-  if (!events.length && !executions.size) return <p className="muted">{historyComplete ? '暂无执行事件。' : '暂无执行事件，历史完整性待确认。'}</p>;
+  const hasBoundRuns = model.tasks.some(task => task.attempt_run_id || task.verification_run_id);
+  if (!events.length && !executions.size && !hasBoundRuns) return <p className="muted">{historyComplete ? '暂无执行事件。' : '暂无执行事件，历史完整性待确认。'}</p>;
   return <div className="mission-workbench-timeline">
     {!historyComplete ? <p role="status" className="muted">历史尚未完整读取。当前展示已取得的记录。</p> : null}
     {visibleLanes.map(id => {
@@ -72,7 +74,9 @@ export function MissionExecutionTimeline({ model, missionId, events, activities,
         group.push(event);
         byRun.set(run, group);
       }
-      for (const run of runs) if (!byRun.has(run.workflow_run_id!)) byRun.set(run.workflow_run_id!, []);
+      for (const id of [task?.attempt_run_id, task?.verification_run_id, ...runs.map(run => run.workflow_run_id)]) {
+        if (id && !byRun.has(id)) byRun.set(id, []);
+      }
       return <details key={id} data-timeline-task={id} ref={node => { if (node) laneRefs.current.set(id, node); else laneRefs.current.delete(id); }}
         onToggle={event => {
           const open = event.currentTarget.open;
@@ -89,7 +93,9 @@ export function MissionExecutionTimeline({ model, missionId, events, activities,
             const verification = runId && (runId === task?.verification_run_id || runEvents.some(event => event.payload.verification_run_id === runId));
             const limitKey = JSON.stringify([id, runId]);
             const limit = limits[limitKey] ?? PAGE_SIZE;
-            return <section className="mission-timeline-run" key={runId}>
+            const nativeStep = !nativeTools || !task || !runId ? ''
+              : runId === task.verification_run_id ? 'VERIFY' : runId === task.attempt_run_id ? task.spec.id : '';
+            return <section className="mission-timeline-run" key={runId} data-run-id={runId || undefined}>
               <header><strong>{verification ? '独立验收' : runId ? '执行尝试' : '执行与计划记录'}</strong>
                 {runId && onOpenRun ? <button type="button" className="btn btn-quiet" onClick={() => onOpenRun(runId)}>查看来源运行 <ArrowUpRight size={13} /></button> : null}
               </header>
@@ -104,6 +110,7 @@ export function MissionExecutionTimeline({ model, missionId, events, activities,
                 {task ? <button type="button" className="btn btn-quiet" onClick={() => onSelect({ id, event, runId, part: eventPart(event) })}>{executionEventLabel(event)}</button>
                   : <details><summary>{executionEventLabel(event)}</summary><p>{event.summary}</p><code>{event.event_id}</code><pre>{JSON.stringify(event.payload, null, 2)}</pre></details>}
               </li>)}</ol> : <p className="muted">暂无该运行的细粒度事件。</p>}
+              {nativeStep ? <MissionNativeRunEvents key={nativeStep} missionId={missionId} runId={runId} stepId={nativeStep} /> : null}
               {limit < runEvents.length ? <button type="button" className="btn" onClick={() => setLimits(current => ({ ...current, [limitKey]: limit + PAGE_SIZE }))}>显示更早的记录</button> : null}
             </section>;
           })}

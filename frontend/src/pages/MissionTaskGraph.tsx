@@ -84,7 +84,9 @@ export function MissionTaskGraph({ model, missionId, selectedId, onSelect, narro
     const Icon = live ? (facts.verification ? ShieldCheck : Play)
       : task.status === 'completed' ? CircleCheck : task.status === 'failed' ? CircleAlert
       : task.status === 'blocked' ? GitBranch : task.status === 'running' || task.status === 'awaiting_verification' ? Clock3 : Circle;
-    const attemptCount = group?.attempts.length || 0;
+    const lineage = groupByAttempt.get(id)?.attempts || [];
+    const attemptLabel = lineage.length <= 1 ? '' : expanded
+      ? '第 ' + (lineage.indexOf(task) + 1) + ' 次尝试' : lineage.length + ' 次尝试';
     const waiting = task.status === 'blocked' && upstream.length ? '等待 ' + upstream.map(taskName).join('、') : label;
     return <button key={id} type="button" className="mission-graph-node" data-graph-task={id} data-state={live ? 'live' : task.status}
       data-upstream={predecessorIds.has(display.spec.id) && id !== rootId(selectedId)}
@@ -93,7 +95,7 @@ export function MissionTaskGraph({ model, missionId, selectedId, onSelect, narro
       style={position ? { left: position.x - GRAPH_NODE.width / 2, top: position.y - GRAPH_NODE.height / 2, ...GRAPH_NODE } : undefined}
       onClick={() => onSelect({ id: display.spec.id })}>
       <Icon size={15} aria-hidden="true" /><strong>{taskName(id)}</strong>
-      <small>{waiting}</small><small>{[role, attemptCount > 1 ? attemptCount + ' 次尝试' : ''].filter(Boolean).join(' · ')}</small>
+      <small>{waiting}</small><small>{[role, attemptLabel].filter(Boolean).join(' · ')}</small>
     </button>;
   }
 

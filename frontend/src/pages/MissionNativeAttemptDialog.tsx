@@ -3,12 +3,11 @@ import { BusyIndicator } from '../components/BusyIndicator';
 import { agentApi, type MissionEvent, type MissionView } from '../services/agentApi';
 import { formatError } from '../types';
 import { CollaborationDialog } from './CollaborationDialog';
-import { clearNativeDisposition, nativeDispositionReceipt, pendingNativeDisposition, retainNativeDisposition, reviewedNativeAttempt, type NativeDispositionRequest, type NativeExecutorEvent, type NativeExecutorEvents } from '../services/missionNativeAttempt';
+import { clearNativeDisposition, nativeDispositionReceipt, pendingNativeDisposition, retainNativeDisposition, reviewedNativeAttempt, nativeObservationLabel, type NativeDispositionRequest, type NativeExecutorEvent, type NativeExecutorEvents } from '../services/missionNativeAttempt';
 import './MissionNativeAttemptDialog.css';
 
 const risks = ['执行回执仍为未知。', '原生命令是否停止尚未证实。', '不自动重试或重发原尝试。', '保留原运行、日志和工作区占用。'];
-const eventLabels: Record<string, string> = { 'thread.started': '原生会话已建立', 'session.started': '原生会话已建立', 'turn.started': '原生轮次已开始', 'prompt.dispatch_started': '原生请求开始派发', 'prompt.failed': '观察到请求失败', 'item.started': '操作已开始', 'item.updated': '操作记录更新', 'item.completed': '操作已结束', 'turn.completed': '观察到轮次结束', 'turn.failed': '观察到轮次失败', error: '执行器错误', other: '其他原生事件' };
-const itemLabels: Record<string, string> = { command_execution: '命令', file_change: '文件变更', agent_message: '回答', reasoning: '分析', mcp_tool_call: '工具调用', web_search: '网络搜索', todo_list: '任务清单', error: '错误', other: '其他操作' };
+
 
 export function MissionNativeAttemptDialog({ mission, onClose, onUpdated }: {
   mission: MissionView; onClose: () => void; onUpdated: () => void;
@@ -115,7 +114,7 @@ export function MissionNativeAttemptDialog({ mission, onClose, onUpdated }: {
       {receipt ? <section className="native-attempt-receipt" role="status"><h3>{receipt.event_type === 'mission_attempt_takeover_recorded' ? '已登记人工接管' : '已放弃后续编排'}</h3>{receipt.event_type === 'mission_attempt_takeover_recorded' ? <p>后续编排已暂停，等待人工核对。</p> : null}<p>执行回执仍未知；原生停止与业务完成未证实，工作区占用保留。</p><p>收据：<code>{receipt.event_id}</code></p><time dateTime={receipt.occurred_at}>{new Date(receipt.occurred_at).toLocaleString()}</time></section> : <>
         {read ? <>
           <dl className="native-attempt-facts"><div><dt>原运行</dt><dd>{read.run_id}</dd></div><div><dt>原生会话</dt><dd>{read.page.evidence?.native_thread_id || '未观察到'}</dd></div><div><dt>计划版本</dt><dd>r{mission.plan_revision} · {mission.plan_sha256}</dd></div><div><dt>精确尝试</dt><dd>{read.executor_identity}</dd></div><div><dt>日志游标</dt><dd>{read.page.evidence?.observed_through_sequence ?? '未提供'}</dd></div><div><dt>未观察到结束的命令</dt><dd>{read.page.evidence?.unfinished_command_count ?? '未知'} 项</dd></div></dl>
-          {!events.length ? <p role="note">尚无原生事件，当前不能提交处置。</p> : <details><summary>原生事件 · 已读取 {events.length}/{read.page.last_sequence} 条</summary><ol className="native-attempt-events">{events.map(event => <li key={event.sequence}><span>{event.sequence} · {eventLabels[event.observation.event_kind] || '原生事件'}{event.observation.item_kind ? ' · ' + (itemLabels[event.observation.item_kind] || '操作') : ''}</span>{event.observation.exit_code !== null ? <small>退出码 {event.observation.exit_code}</small> : null}<time dateTime={event.observed_at}>{new Date(event.observed_at).toLocaleString()}</time></li>)}</ol></details>}
+          {!events.length ? <p role="note">尚无原生事件，当前不能提交处置。</p> : <details><summary>原生事件 · 已读取 {events.length}/{read.page.last_sequence} 条</summary><ol className="native-attempt-events">{events.map(event => <li key={event.sequence}><span>{event.sequence} · {nativeObservationLabel(event.observation)}</span>{event.observation.exit_code !== null ? <small>退出码 {event.observation.exit_code}</small> : null}<time dateTime={event.observed_at}>{new Date(event.observed_at).toLocaleString()}</time></li>)}</ol></details>}
           {read.page.has_more ? <button type="button" className="btn" disabled={Boolean(busy)} onClick={() => void loadMore()}>读取后续事件</button> : null}
           {!reviewed ? <p role="note">当前记录不满足精确处置条件；原任务保持。</p> : null}
         </> : null}

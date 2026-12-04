@@ -813,6 +813,11 @@ function MissionWorkbenchDetail({ missionId, resultTarget, openAssignmentRevisio
   const actionsBlocked = !canAct || messageBusy;
   const approvalRuns = [...new Map(userRuns.filter(item => item.workflow_run_id).map(item =>
     [executionTodoId(item.workflow_run_id!, item.current_step_id || '', item.pause_kind || ''), item] as const)).values()];
+  const selectedApproval = !selectedEvent && selectedTask && approvalRuns.find(item =>
+    item.mission_task_id === selectedTask.task.spec.id &&
+    [selectedTask.task.attempt_run_id, selectedTask.task.verification_run_id].includes(item.workflow_run_id!));
+  const selectedCanResume = !selectedEvent && canAct && selectedTask && resumeAction
+    && selectedTask.task.status === (resumeAction.kind === 'verification' ? 'awaiting_verification' : 'ready');
   const attentionCount = Math.max(needsAction, Number(Boolean(pendingPlanChange))) + approvalRuns.length;
   return (
     <section ref={workbenchRef} className="mission-detail mission-workbench mission-visual-workbench" data-mission-id={mission.mission_id} data-todo-id={todo?.id} data-snapshot-cursor={wait?.cursor} data-wait-reason={wait?.reason} data-wait-actor={headerFresh ? missionActionActor(mission, relatedActivities) : undefined}>
@@ -898,7 +903,7 @@ function MissionWorkbenchDetail({ missionId, resultTarget, openAssignmentRevisio
         </div>
         <div role="tabpanel" hidden={viewTab !== 'timeline'} id={tabsId + '-panel-timeline'} aria-labelledby={tabsId + '-timeline'}>
           {viewTab === 'timeline' ? <MissionExecutionTimeline model={model} missionId={missionId} events={events} activities={relatedActivities}
-            historyComplete={historyComplete} selectedId={selection?.id || ''} visible onSelect={openTask} onOpenRun={onOpenWorkflowRun} /> : null}
+            historyComplete={historyComplete} nativeTools={mission.workspace.execution_mode === 'native_tools'} selectedId={selection?.id || ''} visible onSelect={openTask} onOpenRun={onOpenWorkflowRun} /> : null}
         </div>
       {viewTab==='delivery'?<div className="mission-delivery-view" role="tabpanel" id={tabsId + '-panel-delivery'} aria-labelledby={tabsId + '-delivery'}>
         <MissionDeliveryMatrix mission={mission} model={model} events={events} hasPublicationSource={scheduledDelivery} onSelect={openTask}/>        {scheduledDelivery && mission.handoff ? (
@@ -943,6 +948,11 @@ function MissionWorkbenchDetail({ missionId, resultTarget, openAssignmentRevisio
             {viewTab !== 'delivery' ? <button type="button" className="btn" onClick={() => jumpToTaskView('delivery')}>查看交付</button> : null}
             {selectedTask.task.status === 'proposed' ? <button type="button" className="btn" onClick={() => setTab('plan')}>查看计划和权限</button> : null}
             {!selectedEvent && headerFresh && nativeUnknown && selectedTask.task.status === 'running' ? <button type="button" className="btn btn-primary" onClick={() => setNativeAttemptOpen(true)}>审阅未知执行</button> : null}
+            {headerFresh && selectedApproval && onOpenWorkflowRun ? <button type="button" className="btn btn-primary"
+              onClick={() => onOpenWorkflowRun(selectedApproval.workflow_run_id!)}>处理执行审批</button> : null}
+            {!selectedEvent && canAct && selectedTask.live && mission.status === 'active' ? <button type="button" className="btn"
+              disabled={controlling} onClick={() => void controlMission('pause')}>暂停后续派发</button> : null}
+            {selectedCanResume ? <button type="button" className="btn" disabled={controlling} onClick={() => void controlMission('resume')}>{resumeAction.label}</button> : null}
             {selectedCanRecheck && selectedRun ? <button type="button" className="btn" disabled={Boolean(rechecking)}
               onClick={() => void recheckTask(selectedTask.task.spec.id, selectedTask.task.verification_run_id, selectedOverride)}>
               {selectedOverride ? '确认覆盖并重试核验' : '重新核验同一实现'}
