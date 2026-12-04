@@ -1198,6 +1198,66 @@ pub(crate) fn desktop_preview(
     Ok(runtime::preview::live(&reference.session_id, known))
 }
 
+pub(crate) fn desktop_background_activity(input: Value, stop: bool) -> Result<Value, String> {
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Request {
+        session_id: String,
+        process_id: Option<String>,
+        owner: Option<String>,
+        segment: Option<String>,
+    }
+    let request: Request =
+        serde_json::from_value(input).map_err(|_| "SESSION_BACKGROUND_UNAVAILABLE")?;
+    let ledger = managed_ledger()?;
+    let root = request.session_id;
+    let _lock = stop
+        .then(|| switch_executor::lock(&root))
+        .transpose()
+        .map_err(|e| e.to_string())?;
+    if !root.starts_with("managed:")
+        || ledger
+            .session_segment_root(&root)
+            .map_err(|e| e.to_string())?
+            .is_some()
+        || ledger
+            .session_is_deleted(&root)
+            .map_err(|e| e.to_string())?
+        || ledger
+            .is_plugin_proposal_session(&root)
+            .map_err(|e| e.to_string())?
+        || stop != request.process_id.is_some()
+        || stop != request.owner.is_some()
+        || stop != request.segment.is_some()
+    {
+        return Err("SESSION_BACKGROUND_UNAVAILABLE".into());
+    }
+    let active = ledger
+        .current_session_segment(&root)
+        .map_err(|e| e.to_string())?;
+    let reference =
+        managed_reference(active.as_deref().unwrap_or(&root)).map_err(|e| e.to_string())?;
+    if reference.runtime_provider != crate::runtime::PROVIDER_CODEX {
+        return Err("SESSION_BACKGROUND_UNAVAILABLE".into());
+    }
+    if stop && request.segment.as_deref() != Some(reference.session_id.as_str()) {
+        return Err("SESSION_BACKGROUND_OWNER_CHANGED".into());
+    }
+    let workspace = reference
+        .workspace_ref
+        .as_deref()
+        .ok_or("SESSION_WORKSPACE_REQUIRED")?;
+    let mut result = runtime::codex::background_terminals(
+        workspace,
+        &reference.session_id,
+        request.process_id.as_deref().zip(request.owner.as_deref()),
+    )?;
+    if !stop {
+        result["segment"] = json!(reference.session_id);
+    }
+    Ok(result)
+}
+
 pub(crate) fn dismiss_failed_inbox_item(input: Value) -> Result<Value, String> {
     let mut request: ManagedInboxMutation =
         serde_json::from_value(input).map_err(|_| "SESSION_INBOX_INPUT_INVALID")?;

@@ -1001,6 +1001,7 @@
 .conversation-composer-activity :is(summary, li) small { margin-inline-start: auto; white-space: nowrap; }
 .conversation-composer-activity ul { margin: 0; padding: 0; max-height: 100px; overflow: auto; list-style: none; }
 .conversation-composer-activity li { display: flex; align-items: center; gap: var(--space-2); }
+.conversation-composer-activity li > .btn-icon { margin-inline-start: auto; }
 .conversation-snippets form, .conversation-snippets form label { display: grid; gap: var(--space-2); }
 .conversation-snippets form label > :is(input, textarea) {
   width: 100%;

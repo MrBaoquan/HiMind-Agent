@@ -123,6 +123,7 @@ export type ManagedLivePreview = {
   id: string; size: number; tail_start: number;
   preview: ManagedPreview | null; delta: string | null;
 };
+export type ManagedBackgroundActivity = { process_ids: string[]; segment: string; owner: string };
 export type ManagedTurnFailure =
   | { kind: 'model_unavailable'; http_status: number; model?: string }
   | { kind: 'image_input_unsupported'; http_status?: number }
@@ -306,6 +307,9 @@ export const managedSessions = {
   livePreview: (session_id: string, known?: Pick<ManagedLivePreview, 'id' | 'size'>) => call<ManagedLivePreview | null>(
     'preview.live', { session_id, ...(known ? { stream_id: known.id, size: known.size } : {}) },
   ),
+  backgroundActivity: (session_id: string) => call<ManagedBackgroundActivity>('background.list', { session_id }),
+  stopBackgroundActivity: (session_id: string, process_id: string, { owner, segment }: ManagedBackgroundActivity) =>
+    call<{ active: boolean }>('background.stop', { session_id, process_id, owner, segment }),
   list: (input: { project_id?: string; include_children?: boolean; workspace_root?: string; cursor?: string; limit?: number; query?: string; archived?: boolean; deleted?: boolean; completed?: boolean }) => call<ManagedCatalog>('list', input),
   update: (session_id: string, patch: { title?: string; pinned?: boolean; archived?: boolean; deleted?: boolean }) => call<{ session_id: string }>('update', { session_id, ...patch }),
   create: (input: { project_id?: string; workspace_root: string; runtime_provider: ManagedProvider; runtime_instance_id?: string; request_id: string; execution_access?: CodexExecutionAccess | ClaudeExecutionAccess }) => call<ManagedReceipt>('create', input),
