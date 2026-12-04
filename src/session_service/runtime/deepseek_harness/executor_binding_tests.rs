@@ -47,7 +47,14 @@ rl.createInterface({input:process.stdin}).on('line',line=>{
  let result={};
  if(request.method==='initialize')result={protocolVersion:1,agentInfo:{name:backend==='opencode'?'OpenCode':'deepseek-harness-acp',version:fs.readFileSync(version,'utf8')},agentCapabilities:{sessionCapabilities:{resume:{},close:{}}}};
  else if(['session/new','session/resume'].includes(request.method))result=config;
- else if(request.method==='session/prompt')result={stopReason:'end_turn'};
+ else if(request.method==='session/prompt'){
+  if(fs.existsSync(log+'.disconnect')){
+   const chunk={jsonrpc:'2.0',method:'session/update',params:{sessionId:request.params.sessionId,update:{sessionUpdate:'agent_message_chunk',messageId:'partial',content:{type:'text',text:'Partial native reply'}}}};
+   process.stdout.write(JSON.stringify(chunk)+'\n',()=>process.exit(2));return;
+  }
+  result={stopReason:'end_turn'};
+ }
+ if(request.method==='session/close'&&fs.existsSync(log+'.close-disconnect')){process.exit(3);return;}
  if(request.method==='session/resume'){
   catalog(config.sessionId,[{name:'summarize',description:'Summarize',input:{hint:'topic'}}]);
   catalog('other-native',[{name:'foreign',description:'Wrong session'}]);
@@ -193,6 +200,97 @@ fn managed_acp_real_create_reopen_and_resume_keep_exact_binding_and_original_tur
             1
         );
     }
+}
+
+#[test]
+fn managed_harness_reconnect_preserves_partial_reply_without_resending() {
+    let fixture = Fixture::new(Backend::Harness, false);
+    let owner = fixture.owner();
+    let created = owner
+        .dispatch(json!({"operation":"create","execution_access":"read_only"}))
+        .unwrap();
+    let executor = serde_json::from_value(created["executor_binding"].clone()).unwrap();
+    let session = crate::session_service::register_managed_session_with_executor(
+        &owner.ledger,
+        Backend::Harness.provider(),
+        &fixture.workspace,
+        None,
+        created["provider_session_id"].as_str().unwrap(),
+        Some("read_only"),
+        Some(&executor),
+    )
+    .unwrap();
+    let marker = fixture.log.with_extension("jsonl.disconnect");
+    std::fs::write(&marker, "").unwrap();
+    let send = |id| {
+        owner
+            .dispatch(json!({
+                "operation":"send","session_id":session.session_id,
+                "content":"synthetic protocol turn","request_id":id
+            }))
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !owner.active.lock().unwrap().is_empty() {
+            assert!(Instant::now() < deadline, "ACP fixture did not finish");
+            thread::sleep(Duration::from_millis(10));
+        }
+    };
+    let read_events = || {
+        owner
+            .ledger
+            .session_event_window(&session.session_id, 0, "after", 50)
+            .unwrap()["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|row| row["event"].clone())
+            .collect::<Vec<_>>()
+    };
+    send("disconnect-fixture-request");
+    let events = read_events();
+    assert!(events.iter().any(|event| {
+        event["event_type"] == "message.assistant"
+            && event["payload"]["content"] == "Partial native reply"
+    }));
+    assert_eq!(
+        events.last().unwrap()["payload"]["native_outcome"],
+        "unknown"
+    );
+    std::fs::remove_file(marker).unwrap();
+    let reconnected = owner
+        .dispatch(json!({"operation":"reconnect","session_id":session.session_id}))
+        .unwrap();
+    assert_eq!(reconnected["native_session_verified"], true);
+    assert_eq!(read_events(), events);
+    let calls = fixture.calls();
+    assert_eq!(
+        calls
+            .iter()
+            .filter(|row| row["method"] == "session/new")
+            .count(),
+        1
+    );
+    assert_eq!(
+        calls
+            .iter()
+            .filter(|row| row["method"] == "session/prompt")
+            .count(),
+        1
+    );
+    assert_eq!(
+        calls
+            .iter()
+            .filter(|row| row["method"] == "session/resume")
+            .count(),
+        2
+    );
+
+    std::fs::write(fixture.log.with_extension("jsonl.close-disconnect"), "").unwrap();
+    send("close-disconnect-fixture-request");
+    assert_eq!(
+        read_events().last().unwrap()["event_type"],
+        "turn.completed"
+    );
 }
 
 #[test]

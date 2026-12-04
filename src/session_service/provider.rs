@@ -237,7 +237,11 @@ pub(super) fn create(
     match prepared {
         Prepared::Codex(workspace) => {
             let mut request = codex_request(
-                if plugin_proposal { "create-plugin-proposal" } else { "create" },
+                if plugin_proposal {
+                    "create-plugin-proposal"
+                } else {
+                    "create"
+                },
                 None,
                 &json!({"execution_access":execution_access}),
             );
@@ -327,8 +331,16 @@ impl runtime::control::SessionRuntimeAdapter for CodexAdapter {
         let Some(workspace) = command.session.workspace_ref.as_deref() else {
             return Outcome::Failed("SESSION_WORKSPACE_REQUIRED".into());
         };
-        let mut request = codex_request(operation, Some(command.session.session_id.clone()), command.payload);
-        if let Some(route) = command.payload.get("service_route").filter(|route| !route.is_null()) {
+        let mut request = codex_request(
+            operation,
+            Some(command.session.session_id.clone()),
+            command.payload,
+        );
+        if let Some(route) = command
+            .payload
+            .get("service_route")
+            .filter(|route| !route.is_null())
+        {
             match serde_json::from_value(route.clone()) {
                 Ok(route) if operation == "send" => request.service_route = Some(route),
                 _ => return Outcome::Failed("SESSION_AI_SERVICE_INVALID".into()),
@@ -399,6 +411,27 @@ pub(super) fn command(
         }
         _ => Err("SESSION_RUNTIME_PROVIDER_UNSUPPORTED".into()),
     }
+}
+
+pub(super) fn reconnect(
+    ledger: &crate::store::local_runs::LocalRunLedger,
+    reference: &runtime::control::SessionRuntimeReference,
+) -> Result<Value, String> {
+    if reference.runtime_provider != runtime::deepseek_harness::PROVIDER {
+        return reconcile(ledger, reference);
+    }
+    let workspace = reference
+        .workspace_ref
+        .as_deref()
+        .ok_or("SESSION_WORKSPACE_REQUIRED")?;
+    runtime::deepseek_harness::call(
+        workspace,
+        deepseek_request(
+            "reconnect",
+            Some(reference.session_id.clone()),
+            &Value::Null,
+        ),
+    )
 }
 
 pub(super) fn reconcile(

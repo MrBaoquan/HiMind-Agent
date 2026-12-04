@@ -136,6 +136,27 @@ try {
   geometry.eventsFirst = await scrollFacts();
   checks.push('first-send bubble during creation, duplicate submit rejected, durable event replaces it before receipt, executor remains operable and reports unavailable target');
 
+  await sidebar.getByRole('button', { name: '新对话', exact: true }).click();
+  await page.evaluate(() => sessionStorage.setItem('fixture-flow-create-uncertain', '1'));
+  await message.fill('必须保留的首条草稿');
+  await send.click();
+  await waitForCount('create', 2);
+  await emit('release-create');
+  await button('核对创建').waitFor();
+  assert.equal(await message.inputValue(), '必须保留的首条草稿');
+  assert.equal(await send.isDisabled(), true);
+  await button('核对创建').click();
+  await button('结束等待').waitFor();
+  await message.fill('核对后更新的草稿');
+  await shot('uncertain-create');
+  await button('结束等待').click();
+  await button('核对创建').waitFor({ state: 'detached' });
+  assert.equal(await message.inputValue(), '核对后更新的草稿');
+  assert.equal(await send.isEnabled(), true);
+  assert.equal(await readCount('create'), 2);
+  assert.equal(await readCount('send'), 2);
+  checks.push('uncertain creation can stop waiting after checking the original receipt and preserves edits without resubmitting');
+
   assert.deepEqual(errors, []);
   assert.deepEqual(hashes(), source);
   writeFileSync(resolve(runtime.directory, 'result.json'), JSON.stringify({ checks, geometry, source }, null, 2));

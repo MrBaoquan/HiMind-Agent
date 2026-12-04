@@ -1,11 +1,11 @@
-import { useEffect, useState } from 'react';
+import { useCallback, useEffect, useState } from 'react';
 import { managedSessions, type ManagedCatalog } from '../services/managedSessions';
 
 export function useConversationDirectory({ enabled, revision, projectId, workspace, query = '', archived = false, deleted = false, limit }: {
   enabled: boolean; revision: number; projectId?: string; workspace?: string; query?: string; archived?: boolean | null; deleted?: boolean; limit: number;
 }) {
   const filter = JSON.stringify([projectId, workspace, query, archived, deleted]);
-  const [result, setResult] = useState<{ filter: string; revision: number; catalog: ManagedCatalog | null; failed: boolean } | null>(null);
+  const [result, setResult] = useState<{ filter: string; revision: number; catalog: ManagedCatalog | null; failed: boolean; failedCursor?: string } | null>(null);
   const [request, setRequest] = useState<{ filter: string; revision: number; cursor?: string } | null>(null);
   const current = result?.filter === filter ? result : null;
   const catalog = current?.catalog ?? null;
@@ -30,16 +30,20 @@ export function useConversationDirectory({ enabled, revision, projectId, workspa
       setRequest(null);
     }).catch(() => {
       if (canceled) return;
-      setResult({ filter, revision, catalog, failed: true });
+      setResult({ filter, revision, catalog, failed: true, failedCursor: cursor });
       setRequest(null);
     });
     return () => { canceled = true; };
   }, [enabled, filter, revision, projectId, workspace, query, archived, deleted, limit, pending, current, catalog]);
 
+  const next = catalog?.next_cursor;
+  const more = useCallback(() => {
+    if (enabled && next && !loading) setRequest({ filter, revision, cursor: next });
+  }, [enabled, filter, revision, loading, next]);
+
   return {
-    catalog, loading, failed,
-    retry: () => setRequest({ filter, revision }),
-    more: () => { if (catalog?.next_cursor && !loading) setRequest({ filter, revision, cursor: catalog.next_cursor }); },
+    catalog, loading, failed, more,
+    retry: () => setRequest({ filter, revision, cursor: failed ? current?.failedCursor : undefined }),
   };
 }
 

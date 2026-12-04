@@ -97,6 +97,7 @@ export function managedError(reason: unknown): { message: string; detail: string
     ['SESSION_AI_SERVICE_EXECUTOR_UNSUPPORTED', '当前执行器不支持会话级服务绑定。'],
     ['SESSION_AI_SERVICE_HANDOFF_FAILED', '服务交接未完成，原消息未送达。可以重新选用服务后重试。'],
     ['SESSION_AI_SERVICE_BINDING_CHANGED', '执行器服务绑定核对失败。请重新选用服务。'],
+    ['CODEX_CREATE_PREFLIGHT_FAILED', 'Codex 连接准备失败，会话尚未提交。草稿已保留，可以重试。'],
     ['SESSION_SWITCH_DRAIN_QUEUE', '请先处理当前轮次、待发和待核对消息，再切换执行器。'],
     ['SESSION_SWITCH_DELIVERY_PENDING', '交接或首条消息待核对。请先核对原请求。'],
     ['SESSION_SWITCH_SKILL_REVIEW_REQUIRED', '目标执行器无法接收 Codex 技能引用。请核对草稿中的技能后再发送。'],

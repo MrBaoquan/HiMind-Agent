@@ -1,4 +1,4 @@
-import { Fragment, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type ClipboardEvent, type CSSProperties, type KeyboardEvent as ReactKeyboardEvent, type ReactNode, type SyntheticEvent } from 'react';
+import { Fragment, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type ClipboardEvent, type ComponentPropsWithRef, type CSSProperties, type HTMLAttributes, type KeyboardEvent as ReactKeyboardEvent, type ReactNode, type SyntheticEvent } from 'react';
 import { createPortal } from 'react-dom';
 import { useConversationSidebar } from '../components/ConversationSidebarContext';
 import { Archive, ArrowDown, ArrowLeft, ArrowRight, ArrowUp, CornerDownRight, Check, ChevronDown, CircleAlert, Clock, FileCode2, Folder, ImagePlus, Info, LoaderCircle, MessageSquarePlus, MoreHorizontal, PanelLeft, PanelRight, Pencil, Pin, Plus, RotateCcw, Search, Shield, SlidersHorizontal, Square, Trash2, X } from 'lucide-react';
@@ -71,6 +71,19 @@ function savePaneWidth(pane: string, width: number) {
 function isSendKey(event: ReactKeyboardEvent<HTMLTextAreaElement>) {
   return event.key === 'Enter' && !event.shiftKey && !event.ctrlKey && !event.altKey && !event.metaKey
     && !event.repeat && !event.nativeEvent.isComposing && event.keyCode !== 229;
+}
+
+function ConversationComposerCard({ cardProps, beforeInput, input, children }: {
+  cardProps: HTMLAttributes<HTMLDivElement>;
+  beforeInput: ReactNode;
+  input: ComponentPropsWithRef<'textarea'>;
+  children: ReactNode;
+}) {
+  return <div className="workspace-conversation-composer-card" {...cardProps}>
+    {beforeInput}
+    <textarea maxLength={32000} rows={1} {...input} />
+    {children}
+  </div>;
 }
 type Pending = { request_id: string; operation: 'create' | 'send' | 'steer' | 'acp-command' | 'side-chat' | 'native-fork' | 'native-revert'; session_id?: string; expected_turn_id?: string; content?: string; catalog_revision?: string; workspace_root?: string; runtime_provider?: ManagedProvider; runtime_instance_id?: string; project_id?: string; execution_access?: CodexExecutionAccess | ClaudeExecutionAccess; model_id?: string; had_attachments?: boolean; had_references?: boolean; had_diff_comments?: boolean };
 const isInboxSubmission = (request: Pending) => request.operation === 'send' || request.operation === 'acp-command';
@@ -224,6 +237,7 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
   const [catalogIssue, setCatalogIssue] = useState(false);
   const [issue, setIssue] = useState<WorkspaceIssue | null>(null);
   const [notice, setNotice] = useState('');
+  const [unresolvedCreate, setUnresolvedCreate] = useState<string>();
   const [contextReadback, setContextReadback] = useState<{ session: string; text: string } | null>(null);
   const contextReadSequence = useRef(0);
   const [retryChoice, setRetryChoice] = useState('');
@@ -1313,7 +1327,15 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
     }
     if (!readPending(projectId).some(item => item.request_id === request.request_id)) return;
     try {
-      const result = await managedSessions.request(request.request_id);
+      const readback = await managedSessions.request(request.request_id);
+      const result = request.operation === 'create' && 'request' in readback
+        && readback.request.request_id === request.request_id
+        && ['accepted', 'external_created'].includes(readback.request.state)
+        ? await managedSessions.request(request.request_id, true) : readback;
+      if ('session' in result && request.operation === 'create') {
+        accepted(result, request);
+        return;
+      }
       if ('request' in result && result.admission && isInboxSubmission(request) && !['rejected', 'canceled'].includes(result.request.state)) {
         if (accepted(result.admission, request) && alive.current) setIssue(null);
         return;
@@ -1798,7 +1820,11 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
           if (request.operation === 'steer') focusComposerAfterSteer.current = true;
           setNotice(request.operation === 'steer' ? '追加未被接受，草稿已保留。请核对当前轮次。' : '请求未被接受，可以重新发送。');
         }
-      } else if (alive.current) setNotice('投递结果仍待确认，消息未重新发送。');
+      } else if (alive.current) {
+        if (request.operation === 'create' && result.request.state === 'indeterminate'
+          && result.request.request_id === request.request_id) setUnresolvedCreate(request.request_id);
+        setNotice(request.operation === 'create' ? '暂未查到原会话，草稿已保留。' : '投递结果仍待确认，消息未重新发送。');
+      }
     } catch (reason) {
       const problem = managedError(reason);
       if (request.operation === 'acp-command' && problem.detail === 'SESSION_REQUEST_NOT_FOUND') {
@@ -1823,13 +1849,24 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
     }
     finally { if (alive.current) setBusy(''); }
   }
+  function stopWaitingForCreate(request: Pending) {
+    if (busy || unresolvedCreate !== request.request_id || !clearPending(request)) return;
+    setUnresolvedCreate(undefined);
+    setIssue(null);
+    setNotice('草稿已保留。再次发送将发起一次新会话。');
+    requestAnimationFrame(() => draftInput.current?.focus({ preventScroll: true }));
+  }
   async function reconnect() {
     if (!selected || selected.runtime_provider === 'himind.builtin' || busy) return;
     setBusy('重新连接'); setIssue(null); setNotice('');
     flushReading();
     try {
-      await managedSessions.reconcile(selected.session_id);
-      if (alive.current) { setRefresh(value => value + 1); setNotice('会话记录已核对'); }
+      const { reconciliation } = await managedSessions.reconcile(selected.session_id);
+      if (alive.current) {
+        setRefresh(value => value + 1);
+        setNotice(reconciliation?.native_session_verified && nativeOutcomeUnknown
+          ? '原会话可继续。中断轮次的结果仍未知。' : '会话记录已核对');
+      }
     } catch (reason) { if (alive.current) setIssue(managedError(reason)); }
     finally { if (alive.current) setBusy(''); }
   }
@@ -2358,9 +2395,11 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
   const readyClaude = selected?.runtime_provider === 'personal.claude' && !view.activeTurn;
   const readyCodex = selected?.runtime_provider === 'personal.codex' && nativeInterrupt;
   // ACP controllers close after each turn; a stopped idle stream is expected.
+  const verifiedHarnessConnection = selected?.runtime_provider === 'acp.deepseek-harness'
+    && status?.subscription?.state === 'ready';
   const readyAcp = ['acp.deepseek-harness', 'acp.opencode'].includes(selected?.runtime_provider ?? '')
-    && !view.activeTurn && !nativeOutcomeUnknown
-    && ['stopped', 'not_started'].includes(streamState ?? '');
+    && !view.activeTurn && (!nativeOutcomeUnknown || verifiedHarnessConnection)
+    && ['stopped', 'not_started', 'ready'].includes(streamState ?? '');
   const disconnected = streamState && ['stale', 'retrying', 'stopped', 'not_started'].includes(streamState)
     && !readyClaude && !readyCodex && !readyAcp;
   const retired = selected?.runtime_provider === 'himind.builtin';
@@ -3013,7 +3052,12 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
     </ModalSurface> : null}
     {catalogIssue ? !catalogFeedbackInComposer && catalogFeedback : issue && !rowDialog ? <WorkspaceFeedback issue={issue} /> : null}
     <div className="workspace-conversations-feedback" role="status">{busy && !['发送消息', '建立会话', '切换模型', '更新对话执行器'].includes(busy) ? <><BusyIndicator />{busy}…</> : stateWarning || noticeText || (!selectedId && provider === 'acp.opencode' ? opencodeSelectionIssue : '')}</div>
-    {pendingCreate && !selected && pendingCreate.request_id !== transportRequest?.request_id ? <div className="workspace-conversations-pending"><span>新对话创建结果待核对，请先核对再发送。草稿可继续编辑。{pendingCreate.runtime_instance_id ? ` · ${pendingCreate.runtime_instance_id}` : ''}</span><button className="btn" type="button" disabled={Boolean(busy)} onClick={() => void reconcilePending(pendingCreate)}>核对创建</button></div> : null}
+    {pendingCreate && !selected && pendingCreate.request_id !== transportRequest?.request_id ? <div className="workspace-conversations-pending">
+      <span>{unresolvedCreate === pendingCreate.request_id ? '原会话可能已创建。结束等待后可以使用当前草稿新建会话。' : '新对话创建结果待核对，草稿可继续编辑。'}</span>
+      <button className="btn" type="button" disabled={Boolean(busy)} onClick={() => void reconcilePending(pendingCreate)}>核对创建</button>
+      {unresolvedCreate === pendingCreate.request_id ? <button className="btn" type="button" disabled={Boolean(busy)}
+        onClick={() => stopWaitingForCreate(pendingCreate)}>结束等待</button> : null}
+    </div> : null}
     <div className={`workspace-conversations-body${historyDocked ? '' : ' is-single-pane'}${historyOverlay ? ' has-history-overlay' : ''}`}
       style={{ '--history-pane-width': `${visibleHistoryWidth}px` } as CSSProperties}>
       {historyOverlay ? <div className="conversation-history-scrim" aria-hidden="true" onClick={closeHistory} /> : null}
@@ -3346,11 +3390,11 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
               </div>;
             })}
           </section> : null}
-          <div className="workspace-conversation-composer-card" {...attachmentDrop} onKeyDown={event => {
+          <ConversationComposerCard cardProps={{ ...attachmentDrop, onKeyDown: event => {
             if (event.key !== 'Escape') return;
             const disclosure = event.currentTarget.querySelector<HTMLDetailsElement>('details[open]');
             if (disclosure) { event.stopPropagation(); disclosure.open = false; disclosure.querySelector('summary')?.focus(); }
-          }}>
+          } }} beforeInput={<>
           {claudeFilesAvailable && !view.activeTurn && awaitingStart?.session !== selectedId ? <details className="workspace-conversation-attachments" key={`files:${selectedId}`}>
             <summary aria-label="添加附件" title="选择本轮文件"><Plus size={20} aria-hidden="true" /></summary>
             <fieldset className="workspace-conversation-files" disabled={Boolean(busy) || Boolean(pendingDelivery)}>
@@ -3387,13 +3431,15 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
           {commands.menu}
           {messageReferences(draft).map(reference => <button key={reference.start} type="button" className="btn conversation-message-reference"
             onClick={() => void openProjectMatch(reference)} title="定位引用的消息">消息 #{reference.sequence}</button>)}
-          <textarea ref={draftInput} aria-label={sidePane ? '侧会话消息' : '消息'} aria-describedby={composerShortcutsId} {...commands.inputProps}
-            value={creatingForSend || pendingLocalMessage ? '' : draft} maxLength={32000} rows={1} disabled={retired || Boolean(busy) || Boolean(pendingDelivery)}
-            onChange={event => commands.onChange(event.currentTarget, (event.nativeEvent as InputEvent).inputType)}
-            placeholder={retired ? "此会话保留为历史记录" : inProgress ? capabilities?.supports_message_queue ? "继续输入，Enter 加入队列…" : "写下下一条消息…" : "继续这项工作…"}
-            onPaste={event => { closeCommands(); pasteImage(event); }} onKeyDown={event => {
+          </>} input={{
+            ...commands.inputProps, ref: draftInput, 'aria-label': sidePane ? '侧会话消息' : '消息', 'aria-describedby': composerShortcutsId,
+            value: creatingForSend || pendingLocalMessage ? '' : draft, disabled: retired || Boolean(busy) || Boolean(pendingDelivery),
+            onChange: event => commands.onChange(event.currentTarget, (event.nativeEvent as InputEvent).inputType),
+            placeholder: retired ? '此会话保留为历史记录' : inProgress ? capabilities?.supports_message_queue ? '继续输入，Enter 加入队列…' : '写下下一条消息…' : '输入消息…',
+            onPaste: event => { closeCommands(); pasteImage(event); }, onKeyDown: event => {
               if (!commands.onKeyDown(event) && isSendKey(event) && (!inProgress || capabilities?.supports_message_queue === true)) { event.preventDefault(); void send(); }
-            }} />
+            },
+          }}>
           <div className="conversation-composer-controls">
             {selected.runtime_provider !== 'himind.builtin' ? <ConversationPermissionMenu key={selectedId}
               provider={selected.runtime_provider} value={capabilities?.execution_access}
@@ -3437,7 +3483,7 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
             {!retired && view.activeTurn && historyReady && canSteer && !stoppingCodexTurn ? <button type="button" className="btn conversation-composer-steer" disabled={Boolean(busy) || Boolean(pendingDelivery) || (!draft.trim() && !hasSendableContext) || waitingForInput || imageBusy || Boolean(selectedGrant) || Boolean(selectedImage) || hasDraftReferences} aria-label="追加到当前轮次" title={hasDraftReferences ? '含引用的消息可加入队列' : '追加到当前轮次'} onClick={() => void steer()}><CornerDownRight size={16} aria-hidden="true" /></button> : null}
           </div>
           {!retired && view.activeTurn && historyReady ? <button type="button" className="workspace-conversation-send-action" aria-label={stoppingCodexTurn ? '正在停止' : nativeInterrupt ? '停止本轮' : '停止会话'} disabled={Boolean(busy) || stoppingCodexTurn} onClick={() => void stop()} title={commandsPossible ? '停止本轮生成；已启动命令可能继续运行' : nativeInterrupt ? '停止当前轮次' : '停止会话'}><Square size={16} fill="currentColor" aria-hidden="true" /></button> : <button type="submit" className="workspace-conversation-send-action" aria-label="发送" title="发送" disabled={retired || !historyReady || Boolean(busy) || imageBusy || Boolean(pendingDelivery) || (!draft.trim() && !hasSendableContext) || waitingForInput || awaitingStart?.session === selectedId}><ArrowUp size={20} aria-hidden="true" /></button>}
-          </div>
+          </ConversationComposerCard>
           {attachmentIssue || imageBusy ? <div className="workspace-conversation-compose-meta">
             {attachmentIssue ? <span role="alert" className="workspace-conversation-attachment-error">{attachmentIssue}</span> : <span role="status">正在准备图片…</span>}
           </div> : null}
@@ -3474,27 +3520,30 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
         {paths.length ? <form className="workspace-conversation-compose" onSubmit={event => { event.preventDefault(); void createFromComposer('send'); }}>
           {catalogFeedbackInComposer && catalogFeedback ? <div id={composerStatusId} className="conversation-composer-feedback">{catalogFeedback}</div>
             : !catalog && !catalogIssue && firstDraft ? <div id={composerStatusId} className="workspace-conversation-compose-meta conversation-composer-feedback" role="status">正在核对会话列表，草稿已保存。</div> : null}
-          <div className="workspace-conversation-composer-card" {...attachmentDrop} onKeyDown={event => {
+          <ConversationComposerCard cardProps={{ ...attachmentDrop, onKeyDown: event => {
             if (event.key === 'Escape' && createSettings && !compact && !event.defaultPrevented && !event.nativeEvent.isComposing) {
               event.preventDefault();
               event.stopPropagation();
               closeCreateSettings();
             }
-          }}>
+          } }} beforeInput={<>
             {fileReferenceChips}
             {diffCommentCards}
             {skillReferenceChips}
             {commands.menu}
-            <textarea ref={draftInput} aria-label="消息" aria-describedby={catalogFeedback || !catalog && firstDraft ? `${composerShortcutsId} ${composerStatusId}` : composerShortcutsId} {...commands.inputProps} value={sendingFirst ? '' : firstDraft} maxLength={32000} rows={1}
-              disabled={!canDraftNew} placeholder="输入消息…"
-              onChange={event => { targetSelectionHandled.current = true; commands.onChange(event.currentTarget, (event.nativeEvent as InputEvent).inputType); }}
-              onPaste={event => { closeCommands(); pasteImage(event); }}
-              onKeyDown={event => {
+            </>} input={{
+              ...commands.inputProps, ref: draftInput, 'aria-label': '消息',
+              'aria-describedby': catalogFeedback || !catalog && firstDraft ? `${composerShortcutsId} ${composerStatusId}` : composerShortcutsId,
+              value: sendingFirst ? '' : firstDraft, disabled: !canDraftNew, placeholder: '输入消息…',
+              onChange: event => { targetSelectionHandled.current = true; commands.onChange(event.currentTarget, (event.nativeEvent as InputEvent).inputType); },
+              onPaste: event => { closeCommands(); pasteImage(event); },
+              onKeyDown: event => {
                 if (!commands.onKeyDown(event) && isSendKey(event)) {
                   event.preventDefault();
                   void createFromComposer('send');
                 }
-              }} />
+              },
+            }}>
             {provider === 'personal.codex' || provider === 'personal.claude' && claudeAccess === 'selected_workspace_files' ? <button type="button" className="conversation-first-attachment"
               aria-label="添加附件" title="添加附件" disabled={!canCreate} onClick={() => void createFromComposer('attach')}>
               <Plus size={20} aria-hidden="true" />
@@ -3541,7 +3590,7 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
             <button type="submit" className="workspace-conversation-send-action" aria-label="发送" title="发送" disabled={!canCreate || (!firstDraft.trim() && !hasSendableContext)}>
               <ArrowUp size={20} aria-hidden="true" />
             </button>
-          </div>
+          </ConversationComposerCard>
           {attachmentIssue ? <div className="workspace-conversation-compose-meta">
             <span role="alert" className="workspace-conversation-attachment-error">{attachmentIssue}</span>
           </div> : null}
