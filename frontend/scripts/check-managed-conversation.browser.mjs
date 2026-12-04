@@ -237,6 +237,9 @@ try {
   await acpModelFailure.getByText('未能确认所选模型已应用。草稿已保留，请重新打开模型菜单核对。', { exact: true }).waitFor();
   assert.equal(await failingDraft.inputValue(), '模型切换失败后保留草稿');
   assert.deepEqual(await acpModelFailure.evaluate(() => JSON.parse(sessionStorage.getItem('fixture-model-lifecycle'))), ['create', 'model.set']);
+  await acpModelFailure.reload();
+  await acpModelFailure.waitForFunction(() => document.querySelector('textarea[aria-label="消息"]')?.value === '模型切换失败后保留草稿');
+  assert.deepEqual(await acpModelFailure.evaluate(() => JSON.parse(sessionStorage.getItem('fixture-model-lifecycle'))), ['create', 'model.set']);
   composerModelCases.push('acp-model-change-failure-preserves-first-message');
   await acpModelFailure.close();
   await page.goto(url);
@@ -283,7 +286,11 @@ try {
   });
   const saved = await page.evaluate(() => JSON.parse(localStorage.getItem('workspace-conversation-ui.v1:fixture-project')));
   const selectedBeforeReload = saved.selectedSessionId;
-  assert.ok(saved.drafts[selectedBeforeReload] === '保留在第二个会话的草稿');
+  const persistedDraft = (page, id) => page.evaluate(id => {
+    const individual = localStorage.getItem('workspace-conversation-draft.v2:fixture-project:drafts:' + encodeURIComponent(id));
+    return individual ?? JSON.parse(localStorage.getItem('workspace-conversation-ui.v1:fixture-project'))?.drafts?.[id];
+  }, id);
+  assert.equal(await persistedDraft(page, selectedBeforeReload), '保留在第二个会话的草稿');
   assert.ok(saved.reading[selectedBeforeReload].top >= 1200);
   assert.equal(saved.reading[selectedBeforeReload].follow, false);
   await page.reload();
@@ -303,7 +310,9 @@ try {
   const pendingKey = 'workspace-conversation-pending.v1:fixture-project';
   const firstPending = await page.evaluate(key => JSON.parse(localStorage.getItem(key)), pendingKey);
   assert.equal(firstPending.additional, undefined, 'one request still uses the legacy persisted shape');
-  assert.equal(await input.isDisabled(), true);
+  assert.equal(await input.isEnabled(), true);
+  assert.equal(await page.getByRole('button', {name:'发送', exact:true}).isDisabled(), true);
+  await input.fill('等待核对时写下的后续草稿');
   await conversationList.and(page.locator('[aria-pressed="false"]')).click();
   await page.getByText('有一项投递待核对').waitFor({ state: 'detached' });
   assert.equal(await input.isEnabled(), true);
@@ -319,11 +328,12 @@ try {
     'reconciling one conversation preserves the other request and its content');
   await conversationList.and(page.locator('[aria-pressed="false"]')).click();
   await page.getByText('有一项投递待核对').waitFor();
-  assert.equal(await input.inputValue(), '投递待核对');
-  assert.equal(await input.isDisabled(), true);
+  assert.equal(await input.inputValue(), '等待核对时写下的后续草稿');
+  assert.equal(await input.isEnabled(), true);
   await page.getByRole('button', { name: '核对投递' }).click();
   await page.getByRole('button', { name: '停止本轮' }).click();
   await page.getByText('本轮已停止', { exact: true }).waitFor();
+  assert.equal(await input.inputValue(), '等待核对时写下的后续草稿');
   const state = await page.evaluate(() => JSON.parse(localStorage.getItem('managed-conversation-browser-backend')));
   assert.equal(state.events.filter(event => event.event.event_type === 'message.user').length, 4);
   assert.equal(state.interrupted.length, 4);
@@ -346,7 +356,8 @@ try {
   assert.equal(await executorTrigger(page).getAttribute('aria-disabled'), 'true');
   assert.equal(await input.isEnabled(), true);
   await page.getByRole('button', { name: '核对创建' }).click();
-  await page.getByText('投递结果仍待确认，消息未重新发送。').waitFor();
+  await page.getByText('暂未查到原会话，草稿已保留。', {exact:true}).waitFor();
+  await page.getByRole('button', {name:'结束等待', exact:true}).waitFor();
   assert.equal(await page.evaluate(key => JSON.parse(localStorage.getItem(key)).request_id, pendingKey), 'fixture-unverified-create');
   await page.evaluate(key => localStorage.removeItem(key), pendingKey);
   await page.reload();
@@ -933,7 +944,7 @@ try {
   await selectExecutor(imageCancelPage, 'personal.codex');
   await prepareConversation(imageCancelPage);
   await (await attachmentButton(imageCancelPage, '选择图片')).click();
-  await imageCancelPage.getByText('仅 PNG/JPEG；选择范围限当前工作区。也可以直接粘贴截图。', { exact: true }).waitFor();
+  await imageCancelPage.getByRole('textbox', {name:'消息', exact:true}).waitFor();
   assert.equal(await imageCancelPage.getByRole('button', { name: '移除图片' }).count(), 0);
   assert.equal(await imageCancelPage.evaluate(() => sessionStorage.getItem('fixture-last-image-grant')), null);
   await imageCancelContext.close();
@@ -948,7 +959,11 @@ try {
   await imagePage.getByTitle('diagram.png', { exact: true }).waitFor();
   const oldSessionGrant = await imagePage.evaluate(() => sessionStorage.getItem('fixture-last-selected-image-grant'));
   await imagePage.getByRole('button', { name: '新建对话' }).click();
-  await imagePage.waitForFunction(id => JSON.parse(sessionStorage.getItem('fixture-released-image-grants') || '[]').includes(id), oldSessionGrant);
+  assert.equal(await imagePage.getByTitle('diagram.png', {exact:true}).count(), 0);
+  await imagePage.locator('[data-session-row]').filter({hasText:/./}).first().click();
+  await imagePage.getByTitle('diagram.png', {exact:true}).waitFor();
+  assert.equal(await imagePage.evaluate(id => JSON.parse(sessionStorage.getItem('fixture-released-image-grants') || '[]').includes(id), oldSessionGrant), false);
+  await imagePage.getByRole('button', { name: '新建对话' }).click();
   await prepareConversation(imagePage);
   await (await attachmentButton(imagePage, '选择图片')).click();
   await imagePage.getByTitle('diagram.png', { exact: true }).waitFor();
@@ -1057,7 +1072,7 @@ try {
   const savedUi = await handoff.evaluate(() => JSON.parse(localStorage.getItem('workspace-conversation-ui.v1:fixture-project')));
   const savedBackend = await handoff.evaluate(() => JSON.parse(localStorage.getItem('managed-conversation-browser-backend')));
   assert.equal(savedUi.selectedSessionId, 'managed:handoff-dsh');
-  assert.equal(savedUi.drafts['managed:handoff-claude'], '已有草稿，不能覆盖');
+  assert.equal(await persistedDraft(handoff, 'managed:handoff-claude'), '已有草稿，不能覆盖');
   assert.deepEqual(savedBackend.receipts, {});
   assert.equal(savedBackend.events.every(row => row.session_id === 'managed:handoff-source'), true);
   await handoff.reload();
@@ -1389,16 +1404,22 @@ try {
   const artifactImage = artifactDialog.getByRole('img', { name: '构建截图' });
   await artifactImage.waitFor();
   assert.equal(await artifactImage.evaluate(image => image.decode().then(() => image.naturalWidth)), 1);
-  await artifactDialog.getByRole('button', { name: '构建截图', exact: true }).click();
-  await resultsPage.getByRole('menuitem', { name: '查看来源运行', exact: true }).click();
+  const artifactLink = artifactDialog.getByRole('button', { name: '构建截图', exact: true });
+  await artifactLink.press('Shift+F10');
+  const sourceRun = artifactDialog.getByRole('menuitem', { name: '查看来源运行', exact: true });
+  await sourceRun.waitFor();
+  await sourceRun.press('Escape');
+  assert.equal(await artifactLink.evaluate(node => node === document.activeElement), true);
+  await artifactLink.click();
+  await sourceRun.click();
   await resultsPage.waitForFunction(() => sessionStorage.getItem('fixture-opened-result-run') === 'run-fixture');
   await resultsPage.close();
 
   const workbench = await browser.newPage({ viewport: { width: 1024, height: 768 } });
   workbench.on('pageerror', error => errors.push(error.message));
   await workbench.goto(url + '?shell-entry&workspace-preview');
-  const release = workbench.getByRole('button', { name: /^发布前检查/ });
-  const followup = workbench.getByRole('button', { name: /^优化项目筛选体验/ });
+  const release = workbench.getByRole('button', { name: /^发布前检查/ }).first();
+  const followup = workbench.getByRole('button', { name: /^优化项目筛选体验/ }).first();
   await release.waitFor();
   await workbench.getByRole('button', { name: '查看变更', exact: true }).click();
   await workbench.getByRole('separator', { name: '调整对话历史宽度' }).waitFor();
@@ -1860,7 +1881,9 @@ try {
         const recovery = connectionPage.getByRole('button', { name: '重新连接', exact: true });
         if (scenario.recovery) {
           await recovery.waitFor();
-          const label = connectionPage.getByText('连接待恢复，已保存的消息仍可查看。', { exact: true });
+          const label = connectionPage.getByText(scenario.outcome === 'turn.failed'
+            ? '连接中断，结果未知。核对文件和工具结果后再续聊。'
+            : '连接待恢复，已保存的消息仍可查看。', { exact: true });
           await connectionPage.locator('form.workspace-conversation-compose').getByRole('status').filter({ has: label }).waitFor();
           assert.equal(await label.count(), 1);
         }
@@ -2301,7 +2324,7 @@ try {
   cases.push(...['read_only', 'workspace_write', 'full_access'].map(mode => `harness-authentication-${mode}-guidance-binding-draft-and-no-replay`));
   cases.push('native-loss-remains-unknown-and-allows-explicit-new-draft-without-replay');
   cases.push('claude-file-selection-for-one-send-only', 'claude-file-selection-error-is-visible');
-  cases.push('codex-image-unsupported-capability-explained', 'codex-image-dialog-cancel-keeps-composer-clean', 'codex-image-grant-is-revoked-on-session-switch-and-clear', 'codex-image-sent-once-and-only-count-is-persisted', 'codex-image-outside-workspace-error-is-visible');
+  cases.push('codex-image-unsupported-capability-explained', 'codex-image-dialog-cancel-keeps-composer-clean', 'codex-image-stays-with-its-draft-and-clear-revokes-the-grant', 'codex-image-sent-once-and-only-count-is-persisted', 'codex-image-outside-workspace-error-is-visible');
   cases.push('workspace-default-composer-action-fits', 'minimum-workspace-composer-remains-keyboard-and-pointer-operable', 'narrow-composer-action-fits');
   cases.push('project-chat-uses-main-surface', 'collapse-list-returns-reading-width', 'minimum-window-single-pane-and-draft-preservation', 'return-to-workspace-restores-draft-and-navigation-focus', 'conversation-menu-keyboard-escape-restores-focus');
   cases.push('handoff-filters-foreign-sessions-and-keeps-bounded-durable-text', 'handoff-preserves-existing-draft', 'handoff-stages-without-send-and-restores-target-draft');

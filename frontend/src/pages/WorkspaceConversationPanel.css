@@ -715,16 +715,6 @@
 .workspace-conversation-running { display: flex; align-items: center; gap: var(--space-2); color: var(--text-muted); font-size: 13px; }
 .workspace-conversation-retry { display: flex; align-items: center; flex-wrap: wrap; gap: var(--space-2); padding-block: var(--space-2); font-size: var(--fs-meta); color: var(--text-muted); }
 .workspace-conversation-retry p { flex: 1 1 100%; margin: 0; }
-.workspace-conversation-turn-error {
-  margin-block: var(--space-3);
-  padding: var(--space-3) var(--space-4);
-  border: 1px solid var(--border);
-  border-inline-start: 3px solid var(--danger);
-  border-radius: var(--radius-lg);
-  color: var(--text);
-  font-size: var(--fs-body);
-}
-.workspace-conversation-turn-error > p { margin: var(--space-1) 0 0; color: var(--text-muted); }
 .workspace-conversation-pending-input { margin: 0; padding: var(--space-2) var(--conversation-gutter); border-top: 1px solid var(--border); background: var(--warning-soft); color: var(--warning-strong); font-size: var(--fs-meta); }
 .workspace-conversation-history { position: absolute; inset: auto 0 12px; z-index: 2; display: flex; justify-content: center; pointer-events: none; }
 .workspace-conversations .workspace-conversation-history .btn { pointer-events: auto; display: grid; place-items: center; width: 32px; min-width: 32px; height: 32px; min-height: 32px; padding: 0; border-radius: 50%; color: var(--text); background: var(--conversation-surface); border: 1px solid var(--border); box-shadow: var(--shadow-1); }
@@ -1065,6 +1055,11 @@
   color: light-dark(#654a25, #f2d7a7);
 }
 .conversation-composer-status svg { flex: none; }
+.conversation-turn-recovery > span { flex: 1; }
+.conversation-recovery-actions { position: relative; flex: none; }
+.conversation-recovery-actions > summary { list-style: none; }
+.conversation-recovery-actions > summary::-webkit-details-marker { display: none; }
+.conversation-recovery-actions > .conversation-toolbar-options { right: 0; left: auto; min-width: max-content; }
 .conversation-file-references {
   grid-column: 1 / -1;
   display: flex;

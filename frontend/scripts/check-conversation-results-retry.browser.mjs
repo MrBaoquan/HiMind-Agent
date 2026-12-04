@@ -38,7 +38,8 @@ async function failedFixture(query = '', viewport = { width: 1200, height: 850 }
   }
   await input.fill(original);
   await page.getByRole('button', { name: '发送', exact: true }).click();
-  await page.getByRole('button', { name: '编辑为新消息', exact: true }).waitFor();
+  await page.getByRole('button', { name: '编辑为新消息', exact: true })
+    .or(page.getByRole('button', { name: '用当前模型重试', exact: true })).waitFor();
   return { page, input };
 }
 async function messages(page) { return page.locator('article.user .managed-message-text').allTextContents(); }
@@ -56,6 +57,14 @@ async function measure(page, name) {
 }
 try {
   const replay = await failedFixture('text-failure');
+  const recovery = replay.page.getByRole('region', {name:'本轮失败', exact:true});
+  await recovery.getByRole('button', {name:'用当前模型重试', exact:true}).waitFor();
+  assert.equal(await recovery.getByRole('button', {name:'编辑为新消息', exact:true}).count(), 0);
+  await recovery.getByLabel('恢复选项', {exact:true}).click();
+  await recovery.getByRole('button', {name:'编辑为新消息', exact:true}).waitFor();
+  await recovery.getByLabel('恢复选项', {exact:true}).press('Escape');
+  await recovery.getByRole('button', {name:'编辑为新消息', exact:true}).waitFor({state:'hidden'});
+  await replay.page.screenshot({path:resolve(evidence,'single-primary-recovery.png')});
   const beforeRetry = Object.keys((await backend(replay.page)).receipts);
   await replay.page.getByRole('button', { name: '用当前模型重试', exact: true }).click();
   await replay.page.waitForFunction(() => document.querySelectorAll('article.user').length === 2);
@@ -212,9 +221,14 @@ try {
     const key = 'managed-conversation-browser-backend'; const data = JSON.parse(localStorage.getItem(key));
     data.events.findLast(row => row.event.event_type === 'turn.failed').event.payload.outcome = 'unknown';
     localStorage.setItem(key, JSON.stringify(data));
+    sessionStorage.setItem('fixture-stream-state', 'stale');
+    sessionStorage.setItem('fixture-native-interrupt', 'false');
   });
   await unknown.page.reload();
   await unknown.page.getByText('连接中断，结果未知。核对文件和工具结果后再续聊。', { exact: true }).waitFor();
+  assert.equal(await unknown.page.getByRole('button', { name: '重新连接', exact: true }).count(), 1);
+  assert.equal(await unknown.page.getByText('连接待恢复，已保存的消息仍可查看。', {exact:true}).count(), 0);
+  assert.equal(await unknown.page.getByRole('region', {name:'本轮失败', exact:true}).count(), 0);
   assert.equal(await unknown.page.getByRole('button', { name: '编辑为新消息', exact: true }).count(), 0);
   cases.push('unknown-native-outcome-has-no-retry-shortcut');
 

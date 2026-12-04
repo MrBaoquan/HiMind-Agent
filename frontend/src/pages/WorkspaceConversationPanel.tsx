@@ -865,17 +865,22 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
     return true;
   }
 
+  function restoreRejectedText(request: Pending) {
+    if (!request.session_id || !request.content || (!request.consumedDraft && !request.snapshot)
+      || request.had_references || request.had_attachments || request.snapshot?.files.length
+      || request.snapshot?.skills.length || request.snapshot?.comments.length || request.snapshot?.pages.length
+      || request.snapshot?.grantId || request.snapshot?.imageGrantIds?.length || uiState.current.drafts[request.session_id]) return;
+    saveDraft(request.session_id, request.content);
+    if (flushDrafts()) clearPending(request);
+  }
+
   function keepForRecovery(request: Pending, restoreEmptyDraft = true) {
     const current = readPending(projectId);
     if (!current.some(item => item.request_id === request.request_id && !item.recovery)) return;
     if (!request.consumedDraft && !request.snapshot) { clearPending(request); return; }
     const recovery = { ...request, recovery: true };
     savePending(current.map(item => item.request_id === request.request_id ? recovery : item));
-    if (restoreEmptyDraft && request.session_id && request.consumedDraft && request.content
-      && !request.had_references && !request.had_attachments && !uiState.current.drafts[request.session_id]) {
-      saveDraft(request.session_id, request.content);
-      if (flushDrafts()) clearPending(recovery);
-    }
+    if (restoreEmptyDraft) restoreRejectedText(recovery);
   }
 
   function updateUiState(update: (state: ManagedConversationUiState) => ManagedConversationUiState) {
@@ -1730,7 +1735,12 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
       openAttachmentsAfterCreate.current = intent === 'attach' && !currentConversation.current && currentFileDraft.current === fileDraftKey;
       if (accepted(receipt, request) && alive.current) {
         if (request.model_id && (provider === 'acp.deepseek-harness' || provider === 'acp.opencode')) {
-          if (!await applyNativeSessionModel(receipt.session, request.model_id)) return;
+          if (!await applyNativeSessionModel(receipt.session, request.model_id)) {
+            const held = readPending(projectId).find(item => item.request_id === request.request_id
+              && item.recovery && item.session_id === receipt.session.session_id);
+            if (held) restoreRejectedText(held);
+            return;
+          }
         }
         if (request.snapshot) await submitToSession(receipt.session.session_id, request.snapshot,
           request.model_id, provider === 'personal.codex' || provider === 'acp.opencode' ? provider : undefined, request.request_id, request.reasoning_effort);
@@ -3492,6 +3502,18 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
   const headerContext = context ? <ConversationHeaderContext active={active} label={projectLabels?.get(selected?.project_id || projectId) || projectName || '选择项目'} path={selected?.workspace_ref || currentPath}>
     {context(selected ? sessionDirectory : draftDirectory, true)}
   </ConversationHeaderContext> : <div className="conversation-heading-context"><span className="workspace-conversation-directory-label" title={selected?.workspace_ref || currentPath}><Folder size={12} aria-hidden="true" />{projectName || directoryName(selected?.workspace_ref || currentPath)}</span></div>;
+  const queueState = status && status.session.session_id === selectedId ? status.inbox : undefined;
+  const queueNeedsReconciliation = ['delivery_unknown','outcome_unknown'].includes(queueState?.paused_reason || '');
+  const turnFailureMessage = view.outcome !== 'turn.failed' ? '' : claudeAuthRequired
+    ? 'Claude Code 未通过认证，请在原客户端检查登录后重试。'
+    : nativeAuthRequired && selected?.runtime_provider === 'acp.deepseek-harness' ? 'Harness 未通过认证，请在官方客户端检查登录后再试。'
+    : nativeAuthRequired && selected?.runtime_provider === 'acp.opencode' ? 'OpenCode 未通过认证，请在原客户端检查模型来源后再试。'
+    : nativeOutcomeUnknown ? '连接中断，结果未知。核对文件和工具结果后再续聊。'
+    : turnFailure?.kind === 'image_input_unsupported' ? '已送达，执行失败。当前服务或模型不支持图片输入。'
+    : turnFailure?.kind === 'route_not_found' ? '消息已送达。找不到模型或接口（HTTP 404），请检查服务或换模型。'
+    : turnFailure?.kind === 'model_unavailable' ? `已送达，执行失败。当前服务不支持${turnFailure.model ? `模型 ${turnFailure.model}` : '所选模型'}（HTTP ${turnFailure.http_status}）。请选择可用模型再发送。`
+    : turnFailure?.kind === 'http_error' ? `已送达，执行服务返回 HTTP ${turnFailure.http_status}。`
+    : '已送达，执行失败。可编辑原消息或发送新消息。';
   const connectionStatus = uncheckedDelivery ? <><span>{missingSteerRequest === uncheckedDelivery.request_id ? '未找到这次追加的投递记录' : '有一项投递待核对'}</span>
     {missingSteerRequest === uncheckedDelivery.request_id
       ? <button className="btn" type="button" disabled={Boolean(busy)} onClick={() => void reconcilePending(uncheckedDelivery, true)}>恢复追加</button>
@@ -3505,20 +3527,48 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
         catch (reason) { setIssue(managedError(reason)); }
         finally { setRefresh(value => value + 1); setBusy(''); }
       }}>核对执行器连接</button></>
-    : disconnected ? <><span>连接待恢复，已保存的消息仍可查看。</span><button className="btn" type="button" disabled={Boolean(busy)} onClick={() => void reconnect()}>重新连接</button></>
+    : nativeAuthRequired ? null
+    : disconnected ? <><span>{nativeOutcomeUnknown ? turnFailureMessage : '连接待恢复，已保存的消息仍可查看。'}</span><button className="btn" type="button" disabled={Boolean(busy)} onClick={() => void reconnect()}>重新连接</button></>
     : readbackHealth?.session === selectedId && (readbackHealth?.statusFailed || readbackHealth?.eventsFailed)
       ? <span>暂时无法更新对话，正在恢复连接。</span>
     : null;
+  const urgentTurnFailure = nativeAuthRequired || nativeOutcomeUnknown;
+  const showTurnFailure = Boolean(turnFailureMessage && !connectionStatus && !activeQuestion
+    && (urgentTurnFailure || (!queueNeedsReconciliation && !recoverableDraft
+      && !(queueState?.paused_reason && queueState.items.some(item => item.state === 'queued')))));
   const restoreSubmissionButton = recoverableDraft && !busy && !uncheckedDelivery && !activeQuestion && !connectionStatus
+    && !queueNeedsReconciliation && !urgentTurnFailure
     ? <div className="conversation-composer-status needs-attention" role="status">
       <span>原消息可以取回</span>
       <button className="btn btn-quiet" type="button" onClick={() => restoreSubmission(recoverableDraft)}>取回原消息</button>
-    </div> : draftCopy?.key.startsWith(`${activeTextDraftKey}:copy:`) && !busy && !uncheckedDelivery && !activeQuestion && !connectionStatus
+    </div> : draftCopy?.key.startsWith(`${activeTextDraftKey}:copy:`) && !busy && !uncheckedDelivery && !activeQuestion && !connectionStatus && !showTurnFailure && !queueNeedsReconciliation
     ? <div className="conversation-composer-status needs-attention" role="status">
       <span>另一窗口的草稿已保留</span>
       <button className="btn btn-quiet" type="button" onClick={() => mergeDraftCopy(draftCopy)}>追加到当前草稿</button>
     </div> : null;
-  const queueState = status && status.session.session_id === selectedId ? status.inbox : undefined;
+  const turnFailureStatus = showTurnFailure ? <section className="conversation-composer-status needs-attention conversation-turn-recovery" aria-label="本轮失败">
+    <span role="status"><CircleAlert size={14} aria-hidden="true" />{retryCandidate && retryChoice === retryCandidate.key
+      ? '已有草稿，可以把原消息追加到末尾。' : turnFailureMessage}</span>
+    {retryCandidate && !selectedDeleted ? <>
+      <button type="button" className="btn btn-quiet" disabled={Boolean(busy)} onClick={() => {
+        if (retryChoice === retryCandidate.key) void editFailedMessage(true);
+        else if (canRetryTextTurn) void retryTextTurn();
+        else void editFailedMessage();
+      }}>{retryChoice === retryCandidate.key ? '追加到草稿' : canRetryTextTurn ? '用当前模型重试' : '编辑为新消息'}</button>
+      {retryChoice === retryCandidate.key ? <button type="button" className="btn btn-quiet" onClick={() => setRetryChoice('')}>取消</button>
+        : canRetryTextTurn ? <details className="conversation-toolbar-menu conversation-recovery-actions">
+          <summary className="btn btn-icon" aria-label="恢复选项" title="恢复选项" onKeyDown={event => {
+            if (event.key === 'Escape') event.currentTarget.closest('details')?.removeAttribute('open');
+          }}><MoreHorizontal size={14} aria-hidden="true" /></summary>
+          <div className="conversation-toolbar-options">
+            <button type="button" className="btn btn-quiet" disabled={Boolean(busy)} onClick={event => {
+              event.currentTarget.closest('details')?.removeAttribute('open');
+              void editFailedMessage();
+            }}>编辑为新消息</button>
+          </div>
+        </details> : null}
+    </> : null}
+  </section> : null;
   const queuedItems = (queueState?.items ?? []).filter(item => ['queued','dispatching','delivery_unknown','failed'].includes(item.state)
     || item.native_command === 'compact' && item.state === 'accepted');
   const expandedQueue = Boolean(selectedId && expandedQueueSession === selectedId);
@@ -3532,7 +3582,6 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
   const queueWriterConflict = queuedItems.some(item => item.state === 'failed'
     && item.delivery_error?.includes('_WORKSPACE_WRITE_BUSY'));
   const canResumeQueue = queuedItems.some(item => item.state === 'queued');
-  const queueNeedsReconciliation = ['delivery_unknown','outcome_unknown'].includes(queueState?.paused_reason || '');
   const showQueuePause = Boolean(queueState?.paused_reason && (canResumeQueue || queueNeedsReconciliation || queuedItems.length));
   const queueSteerTurn = canSteer && historyReady && !waitingForInput && !selectedDeleted && !stoppingCodexTurn
     && !pendingDelivery && !queueState?.paused_reason && !queuedItems.some(item => item.steer_request_id) ? view.activeTurn : '';
@@ -4056,37 +4105,17 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
               </> : <p role="status"><BusyIndicator />正在读取对话消息…</p>}
             </div> : null}
             {!inProgress && view.outcome === 'turn.canceled' ? <p>{commandsPossible ? '本轮生成已停止；已启动的命令可能继续运行。' : '本轮已停止'}</p> : null}
-            {view.outcome === 'turn.failed' ? <section className="workspace-conversation-turn-error" aria-label="本轮失败">
-              <strong>本轮未完成</strong>
-              <p role="status">{claudeAuthRequired ? 'Claude Code 未通过认证，请在原客户端检查登录后重试。'
-                : nativeAuthRequired && selected.runtime_provider === 'acp.deepseek-harness' ? 'Harness 未通过认证，请在官方客户端检查登录后再试。'
-                : nativeAuthRequired && selected.runtime_provider === 'acp.opencode' ? 'OpenCode 未通过认证，请在原客户端检查模型来源后再试。'
-                : nativeOutcomeUnknown ? '连接中断，结果未知。核对文件和工具结果后再续聊。'
-                : turnFailure?.kind === 'image_input_unsupported' ? '已送达，执行失败。当前服务或模型不支持图片输入。'
-                : turnFailure?.kind === 'route_not_found' ? '消息已送达。找不到模型或接口（HTTP 404），请检查服务或换模型。'
-                : turnFailure?.kind === 'model_unavailable' ? `已送达，执行失败。当前服务不支持${turnFailure.model ? `模型 ${turnFailure.model}` : '所选模型'}（HTTP ${turnFailure.http_status}）。请选择可用模型再发送。`
-                : turnFailure?.kind === 'http_error' ? `已送达，执行服务返回 HTTP ${turnFailure.http_status}。`
-                : '已送达，执行失败。可编辑原消息或发送新消息。'}</p>
-              {retryCandidate ? <div className="workspace-conversation-retry">
-              {retryChoice === retryCandidate.key ? <>
-                <p>当前已有草稿，可以把原消息追加到末尾。</p>
-                <button type="button" className="btn" disabled={Boolean(busy)} onClick={() => void editFailedMessage(true)}>追加到草稿</button>
-                <button type="button" className="btn" disabled={Boolean(busy)} onClick={() => setRetryChoice('')}>取消</button>
-              </> : <>
-                {canRetryTextTurn ? <button type="button" className="btn" disabled={Boolean(busy)} onClick={() => void retryTextTurn()}>用当前模型重试</button> : null}
-                <button type="button" className="btn" disabled={Boolean(busy)} onClick={() => void editFailedMessage()}>编辑为新消息</button>
-              </>}
-              </div> : null}
-            </section> : null}
             </div>
           </div>
           {browsingHistory ? <div className="workspace-conversation-history"><button type="button" className="btn btn-icon" aria-label="返回最新消息" title="返回最新消息" disabled={historyBusy} onClick={latestMessages}><ArrowDown size={17} aria-hidden="true" /></button></div> : null}
         </div>
         {selectedDeleted ? <>
           {connectionStatus ? <div className="workspace-conversation-scope conversation-session-status" role="status">{connectionStatus}</div> : null}
+          {turnFailureStatus}
           <p className="workspace-conversation-retired">此对话已删除。恢复后可继续。</p>
         </> : <form className="workspace-conversation-compose" onSubmit={event => { event.preventDefault(); void send(); }}>
           {connectionStatus ? <div className={`conversation-composer-status${pendingDelivery || waitingForInput || disconnected ? ' needs-attention' : ''}`} role="status">{connectionStatus}</div> : null}
+          {turnFailureStatus}
           {restoreSubmissionButton}
           {contextReadback && contextReadback.session === selectedId ? <div className="conversation-composer-status" role="status">
             <span>{contextReadback.text}</span>
@@ -4107,7 +4136,7 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
             <button type="button" className="btn" onClick={() => { setMessageDraft(null); draftInput.current?.focus(); }}>取消</button>
           </div> : null}
           {!historyView && (queuedItems.length > 0 || showQueuePause) ? <section className="workspace-conversation-inbox" aria-label="待处理消息">
-            <header><span>待处理 · {queuedItems.length}</span>{showQueuePause && queueState?.paused_reason && !connectionStatus && !activeQuestion ? <>
+            <header><span>待处理 · {queuedItems.length}</span>{showQueuePause && queueState?.paused_reason && !connectionStatus && !activeQuestion && (!showTurnFailure || queueNeedsReconciliation) && !restoreSubmissionButton ? <>
               <span role="status">{queueState.paused_reason === 'interrupted' ? '已暂停' : queueState.paused_reason === 'failed' ? canResumeQueue ? '发送失败后，待派发消息已暂停' : '可编辑或重试失败消息' : queueState.paused_reason === 'context_stale' ? '对象已更新' : queueState.paused_reason === 'permission_revoked' ? '插件授权已撤销' : queueState.paused_reason === 'outcome_unknown' ? '执行结果待核对' : '投递待核对'}</span>
               {!queueNeedsReconciliation ? canResumeQueue ? <button type="button" className="btn" disabled={Boolean(busy) || inProgress} onClick={() => void resumeQueuedItems()}>继续队列</button> : null : <button type="button" className="btn" disabled={Boolean(busy)} onClick={async () => {
                 const request = queueState.items.find(item => item.item_id === queueState.active_item_id)?.request_id;
