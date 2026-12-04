@@ -36,6 +36,7 @@ type ProfileDraft = {
   command: string;
   version: string;
   permissionPolicy: AcpPermissionPolicy;
+  followDesktopUpdates?: boolean;
   enabled: boolean;
 };
 
@@ -128,6 +129,7 @@ export function AcpProfilesPanel({ snapshot, busyAction, onSave, onSetEnabled, o
       command: formatCommand(profile.executable, profile.args),
       version: profile.version,
       permissionPolicy: normalizePolicy(profile.permission_policy),
+      followDesktopUpdates: profile.provider_id === 'acp.opencode' ? profile.follow_desktop_updates ?? true : undefined,
       enabled: profile.enabled,
     } : {
       mode: 'create',
@@ -211,6 +213,7 @@ export function AcpProfilesPanel({ snapshot, busyAction, onSave, onSetEnabled, o
         args: tokens.slice(1),
         version: draft.version.trim(),
         permissionPolicy: draft.permissionPolicy,
+        followDesktopUpdates: draft.followDesktopUpdates,
         enabled: draft.enabled,
       });
       setDraft(null);
@@ -284,6 +287,14 @@ export function AcpProfilesPanel({ snapshot, busyAction, onSave, onSetEnabled, o
               <span className="field-label">填写版本（可选）</span>
               <input disabled={savingDraft} value={draft.version} placeholder="1.0.0" onChange={event => setDraft({ ...draft, version: event.target.value })} />
             </label>
+            {draft.followDesktopUpdates !== undefined ? <label className="field-group">
+              <span className="field-label">版本选择</span>
+              <select value={draft.followDesktopUpdates ? 'auto' : 'fixed'} disabled={savingDraft}
+                onChange={event => setDraft({ ...draft, followDesktopUpdates: event.target.value === 'auto' })}>
+                <option value="auto">跟随当前桌面安装</option>
+                <option value="fixed">固定程序路径</option>
+              </select>
+            </label> : null}
             <label className="field-group acp-profile-wide">
               <span className="field-label">启动命令</span>
               <input disabled={savingDraft} className="acp-command-input" value={draft.command} spellCheck={false} placeholder="npx -y @agentclientprotocol/codex-acp@1.12.0" onChange={event => setDraft({ ...draft, command: event.target.value })} />

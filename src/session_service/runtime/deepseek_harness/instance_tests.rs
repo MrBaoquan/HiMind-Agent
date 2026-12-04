@@ -90,6 +90,7 @@ fn profile(fixture: &Fixture, instance: &str, native: &str) -> AcpRuntimeProfile
         env: BTreeMap::from([("ACP_TEST_NATIVE_ID".into(), native.into())]),
         version: format!("configured-{native}"),
         permission_policy: "deny".into(),
+        follow_desktop_updates: None,
         enabled: true,
     }
 }

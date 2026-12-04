@@ -110,7 +110,7 @@ pub(crate) fn discover_models(
 
 fn controller_timeout(operation: &str) -> Duration {
     match operation {
-        "settings" | "set_model" => MODEL_CONTROLLER_TIMEOUT,
+        "settings" | "model_settings" | "set_model" => MODEL_CONTROLLER_TIMEOUT,
         _ => Duration::from_secs(32),
     }
 }
@@ -126,6 +126,8 @@ pub(crate) struct Request {
     pub model_id: Option<String>,
     pub execution_access: Option<String>,
     pub catalog_revision: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_executor: Option<SessionExecutorBinding>,
 }
 
 impl Request {
@@ -137,7 +139,13 @@ impl Request {
         if self.operation != "command" && self.catalog_revision.is_some() {
             return Err("SESSION_COMMAND_INVALID".into());
         }
-        if self.operation == "create" {
+        if self.operation == "change_access" && backend == Backend::OpenCode {
+            backend.access(Some(
+                self.execution_access
+                    .as_deref()
+                    .ok_or("SESSION_EXECUTION_ACCESS_UNSUPPORTED")?,
+            ))?;
+        } else if matches!(self.operation.as_str(), "create" | "probe") {
             backend.access(self.execution_access.as_deref())?;
         } else if self.execution_access.is_some() {
             return Err("SESSION_EXECUTION_ACCESS_IMMUTABLE".into());
@@ -311,11 +319,27 @@ pub(crate) fn read_settings_for(
     workspace: &str,
     managed_id: &str,
 ) -> Result<Value, String> {
+    read_settings_for_operation(backend, workspace, managed_id, "settings")
+}
+
+pub(crate) fn read_opencode_model_settings(
+    workspace: &str,
+    managed_id: &str,
+) -> Result<Value, String> {
+    read_settings_for_operation(Backend::OpenCode, workspace, managed_id, "model_settings")
+}
+
+fn read_settings_for_operation(
+    backend: Backend,
+    workspace: &str,
+    managed_id: &str,
+    operation: &str,
+) -> Result<Value, String> {
     call_for(
         backend,
         workspace,
         Request {
-            operation: "settings".into(),
+            operation: operation.into(),
             session_id: Some(managed_id.into()),
             content: None,
             request_id: None,
@@ -323,6 +347,7 @@ pub(crate) fn read_settings_for(
             model_id: None,
             execution_access: None,
             catalog_revision: None,
+            expected_executor: None,
         },
     )
 }
@@ -436,11 +461,37 @@ impl Owner {
         request.validate_access_for(self.installation.backend())?;
         match request.operation.as_str() {
             "probe" => {
-                let _process = self.connect(ExecutionAccess::ReadOnly, None)?;
-                return Ok(json!({"available":true,"execution_access":EXECUTION_ACCESS}));
+                let access = self
+                    .installation
+                    .backend()
+                    .access(request.execution_access.as_deref())?;
+                let deadline = Some(Instant::now() + OPENCODE_ADMISSION_TIMEOUT);
+                let (mut process, launch) = Process::connect_with_launch(
+                    &self.installation,
+                    Path::new(&self.workspace),
+                    deadline,
+                    access,
+                    None,
+                    request.expected_executor.as_ref(),
+                )?;
+                if self.installation.backend() == Backend::OpenCode
+                    && request.execution_access.is_some()
+                {
+                    let config = read_default_model_config(&mut process, &self.workspace)?;
+                    crate::runtime::acp::managed::opencode_build_mode(&config)?;
+                    if model_option(&config).is_none() {
+                        return Err("OPENCODE_MODEL_CATALOG_UNAVAILABLE".into());
+                    }
+                }
+                return Ok(
+                    json!({"available":true,"execution_access":access.as_str(),"executor_binding":launch.binding}),
+                );
             }
             "create" => {
-                return self.create(request.execution_access.as_deref());
+                return self.create_bound(
+                    request.execution_access.as_deref(),
+                    request.expected_executor.as_ref(),
+                );
             }
             _ => {}
         }
@@ -466,7 +517,7 @@ impl Owner {
                 }
                 result
             }
-            "settings" | "set_model" => {
+            "settings" | "model_settings" | "set_model" => {
                 // A model operation owns this gate for its complete native
                 // exchange. Do not queue a second request past its UI timeout.
                 let active = self.active_now()?;
@@ -535,6 +586,26 @@ impl Owner {
                 Ok(
                     json!({"live":live,"complete_at_snapshot":false,"recovered_unknown_turn":recovered}),
                 )
+            }
+            "repair_executor" | "change_access"
+                if self.installation.backend() == Backend::OpenCode =>
+            {
+                {
+                    let mut active = self.active_now()?;
+                    if active.contains_key(id) || active.len() >= 8 {
+                        return Err("SESSION_BUSY".into());
+                    }
+                    active.insert(id.clone(), ActiveSession::Reconnecting);
+                }
+                let result = if let Some(access) = request.execution_access.as_deref() {
+                    self.change_opencode_access(&session, access)
+                } else {
+                    self.repair_executor(&session)
+                };
+                if let Ok(mut active) = self.active.lock() {
+                    active.remove(id);
+                }
+                result
             }
             "reconnect" if self.installation.backend() == Backend::Harness => {
                 {
@@ -619,7 +690,168 @@ impl Owner {
         )
     }
 
+    fn change_opencode_access(
+        &self,
+        session: &SessionRuntimeReference,
+        requested: &str,
+    ) -> Result<Value, String> {
+        let id = &session.session_id;
+        self.ledger
+            .require_idle_executor_migration(id)
+            .map_err(|error| error.to_string())?;
+        let expected = self.expected_executor(session)?;
+        let previous = self.access(session)?;
+        let access = Backend::OpenCode.access(Some(requested))?;
+        let supports_update = expected
+            .version
+            .reported_version
+            .as_deref()
+            .is_some_and(crate::runtime::acp::managed::supports_opencode_access_change);
+        if !supports_update {
+            return Err("OPENCODE_SESSION_ACCESS_UPDATE_UNSUPPORTED".into());
+        }
+        if previous == access {
+            return Ok(json!({"execution_access":access.as_str()}));
+        }
+
+        let workspace = Path::new(&self.workspace);
+        let installation = self.installation.current()?;
+        let deadline = Instant::now() + OPENCODE_ADMISSION_TIMEOUT;
+        let candidate = installation
+            .launch_candidates(Some(&expected.instance.executable))
+            .into_iter()
+            .next()
+            .ok_or("SESSION_EXECUTOR_BINDING_CONFLICT")?;
+        let (_process, current) = Process::connect_candidate(
+            &candidate,
+            workspace,
+            Some(deadline),
+            previous,
+            None,
+            Some(&expected),
+        )?;
+        let mut next = Launch::prepare(&candidate, workspace, access)?;
+        next.binding.version = current.binding.version.clone();
+        if next.binding.instance.executable != expected.instance.executable
+            || next.binding.instance.executable_sha256 != expected.instance.executable_sha256
+        {
+            return Err("SESSION_EXECUTOR_BINDING_CONFLICT".into());
+        }
+        current.change_opencode_session_access(
+            workspace,
+            &session.provider_session_id,
+            previous,
+            access,
+            deadline,
+        )?;
+        self.ledger
+            .update_opencode_native_access(
+                id,
+                previous.as_str(),
+                access.as_str(),
+                &expected,
+                &next.binding,
+            )
+            .map_err(|error| {
+                tracing::warn!(%error, "OpenCode access changed before the ledger update completed");
+                "OPENCODE_SESSION_ACCESS_UPDATE_UNCONFIRMED".to_owned()
+            })?;
+        Ok(json!({"execution_access":access.as_str()}))
+    }
+
+    fn repair_executor(&self, session: &SessionRuntimeReference) -> Result<Value, String> {
+        let id = &session.session_id;
+        self.ledger
+            .require_idle_executor_migration(id)
+            .map_err(|error| error.to_string())?;
+        let previous = self.expected_executor(session)?;
+        let persisted_access = self
+            .ledger
+            .session_execution_access(id)
+            .map_err(|error| error.to_string())?;
+        let access = self
+            .installation
+            .backend()
+            .access(persisted_access.as_deref())?;
+        let installation = self.installation.current()?;
+        let workspace = Path::new(&self.workspace);
+        let native = &session.provider_session_id;
+        let deadline = Instant::now() + OPENCODE_ADMISSION_TIMEOUT;
+        let mut failure = None;
+        for candidate in installation.launch_candidates(None) {
+            let launch = Launch::prepare(&candidate, workspace, access)?;
+            let next = &launch.binding.instance.executable;
+            if next != &previous.instance.executable
+                && (!installation.allows_desktop_migration(&previous.instance.executable, next)
+                    || launch.binding.instance.configuration_sha256
+                        != previous.instance.configuration_sha256
+                    || launch.binding.version.configured != previous.version.configured)
+            {
+                continue;
+            }
+            let expected = (next == &previous.instance.executable).then_some(&previous);
+            let attempt = (|| {
+                let (mut process, launch) = Process::connect_candidate(
+                    &candidate,
+                    workspace,
+                    Some(deadline),
+                    access,
+                    None,
+                    expected,
+                )?;
+                if !process.uses_opencode_session_policy() {
+                    return Err("OPENCODE_SESSION_POLICY_UNAVAILABLE".into());
+                }
+                let actual =
+                    launch.bind_opencode_session(workspace, access, Some(native), deadline)?;
+                let config = process.resume(&self.workspace, native)?;
+                if actual != *native
+                    || config
+                        .get("sessionId")
+                        .is_some_and(|value| value.as_str() != Some(native))
+                {
+                    return Err("OPENCODE_SESSION_BINDING_UNCONFIRMED".into());
+                }
+                ensure_native_mode(&mut process, native, config)?;
+                process.close_session(native)?;
+                launch.validate_file()?;
+                Ok(launch.binding)
+            })();
+            match attempt {
+                Ok(binding) => {
+                    let migrated = expected.is_none();
+                    if migrated {
+                        self.ledger
+                            .migrate_opencode_executor(
+                                session,
+                                &previous,
+                                &binding,
+                                persisted_access.as_deref(),
+                            )
+                            .map_err(|error| error.to_string())?;
+                    }
+                    return Ok(json!({"migrated":migrated,"native_session_verified":true}));
+                }
+                Err(error) => {
+                    failure.get_or_insert(error);
+                }
+            }
+            if Instant::now() >= deadline {
+                break;
+            }
+        }
+        Err(failure.unwrap_or_else(|| "SESSION_EXECUTOR_BINDING_CONFLICT".into()))
+    }
+
     fn create(&self, requested: Option<&str>) -> Result<Value, String> {
+        self.create_bound(requested, None)
+    }
+
+    fn create_bound(
+        &self,
+        requested: Option<&str>,
+        expected: Option<&SessionExecutorBinding>,
+    ) -> Result<Value, String> {
         let backend = self.installation.backend();
         let access = backend.access(requested)?;
         let workspace = Path::new(&self.workspace);
@@ -631,7 +863,7 @@ impl Owner {
             deadline,
             access,
             None,
-            None,
+            expected,
         )?;
         let session_policy = process.uses_opencode_session_policy();
         let (native_id, config) = if session_policy {
@@ -895,6 +1127,9 @@ impl Owner {
             return Err("DEEPSEEK_HARNESS_RPC_TIMEOUT".into());
         }
         process.deadline = None;
+        self.ledger
+            .record_managed_turn_access(&session.session_id, request_id, access.as_str())
+            .map_err(|error| error.to_string())?;
         // Record the locally admitted request before offering it to the child.
         // Wire failure leaves an unknown outcome, never a retry of the prompt.
         self.record(
@@ -1391,11 +1626,52 @@ impl Process {
         native_lease: Option<&crate::workspace_lease::RuntimeLeaseGuard>,
         expected: Option<&SessionExecutorBinding>,
     ) -> Result<(Self, Launch), String> {
+        let current = installation.current()?;
+        let candidates = current
+            .launch_candidates(expected.map(|binding| binding.instance.executable.as_path()));
+        let mut error = None;
+        let fallback = candidates.len() > 1;
+        for candidate in candidates {
+            let attempt_deadline = if fallback && candidate.uses_desktop_fallback() {
+                let limit = Instant::now() + Duration::from_secs(6);
+                Some(deadline.map_or(limit, |end| end.min(limit)))
+            } else {
+                deadline
+            };
+            match Self::connect_candidate(
+                &candidate,
+                workspace,
+                attempt_deadline,
+                access,
+                native_lease,
+                expected,
+            ) {
+                Ok((mut process, launch)) => {
+                    process.deadline = deadline;
+                    return Ok((process, launch));
+                }
+                Err(reason) => {
+                    error.get_or_insert(reason);
+                }
+            }
+            if deadline.is_some_and(|end| Instant::now() >= end) {
+                break;
+            }
+        }
+        Err(error.unwrap_or_else(|| "OPENCODE_RUNTIME_UNAVAILABLE".into()))
+    }
+
+    fn connect_candidate(
+        installation: &Installation,
+        workspace: &Path,
+        deadline: Option<Instant>,
+        access: ExecutionAccess,
+        native_lease: Option<&crate::workspace_lease::RuntimeLeaseGuard>,
+        expected: Option<&SessionExecutorBinding>,
+    ) -> Result<(Self, Launch), String> {
         if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
             return Err("DEEPSEEK_HARNESS_RPC_TIMEOUT".into());
         }
-        let current = installation.current()?;
-        let installation = &current;
         let mut launch = Launch::prepare(installation, workspace, access)?;
         let command = &mut launch.command;
         if let Some(lease) = native_lease {
@@ -1471,16 +1747,25 @@ impl Process {
         }
         launch.initialized(&reply, expected)?;
         process.executor = Some(launch.binding.clone());
+        process.require_opencode_session_policy(installation)?;
         Ok((process, launch))
     }
 
     fn uses_opencode_session_policy(&self) -> bool {
         self.backend == Backend::OpenCode
-            && self
-                .executor
-                .as_ref()
-                .and_then(|executor| executor.version.reported_version.as_deref())
-                == Some("2.4.2")
+            && matches!(
+                self.executor
+                    .as_ref()
+                    .and_then(|executor| executor.version.reported_version.as_deref()),
+                Some("2.4.2" | "2.4.4")
+            )
+    }
+
+    fn require_opencode_session_policy(&self, installation: &Installation) -> Result<(), String> {
+        if !installation.uses_desktop_fallback() || self.uses_opencode_session_policy() {
+            return Ok(());
+        }
+        Err("OPENCODE_SESSION_POLICY_UNAVAILABLE".into())
     }
 
     fn resume(&mut self, workspace: &str, session_id: &str) -> Result<Value, String> {

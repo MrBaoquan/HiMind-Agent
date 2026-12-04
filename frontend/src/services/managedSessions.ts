@@ -172,9 +172,17 @@ export type ManagedStatus = {
   pending_revert?: string | null;
   history_revision?: number;
   subscription?: { state: string; stale: boolean; last_error?: string } | null;
-  runtime_capabilities: { supports_turn_interrupt: boolean; supports_turn_steer?: boolean; supports_side_chat?: boolean; supports_native_fork?: boolean; supports_message_queue?: boolean; supports_image_context?: boolean; supports_file_context?: boolean; execution_access: string };
+  runtime_capabilities: { supports_turn_interrupt: boolean; supports_turn_steer?: boolean; supports_side_chat?: boolean; supports_native_fork?: boolean; supports_message_queue?: boolean; supports_image_context?: boolean; supports_file_context?: boolean; execution_access: string; editable_execution_access?: string[] };
 };
 export type ManagedNativeCommand = 'context' | 'compact';
+export type ExecutorSwitchPreview = {
+  provider: ManagedProvider;
+  handoff: string;
+  source_access: string;
+  access_options: string[];
+  access: string | null;
+  preview_token: string | null;
+};
 export type ManagedAcpCommand = { name: string; description: string; argument_hint?: string | null; revision: string };
 export type ManagedContextUsage = { used_tokens: number; window_tokens: number | null };
 export type ManagedFileReference = { path: string; identity: string };
@@ -203,6 +211,7 @@ export type ManagedSettings = {
   current_model_id?: string | null;
   execution_access: string;
   session_policy_verified?: boolean;
+  catalog_error?: string;
   observed_at: string;
 };
 export type ManagedReceipt = { session: ManagedSession; request_id: string; provider_request_id?: string; turn_id?: string | null; operation?: 'steer' | 'compact' | 'acp_command'; delivery_state?: 'queued' | 'accepted'; inbox_item?: ManagedInboxItem };
@@ -303,12 +312,16 @@ export const managedSessions = {
   workspaceRead: (workspace_root: string, query: string) => call<{ text: string }>('workspace.read', { workspace_root, query }),
   workspaceReveal: (workspace_root: string, query: string) => call<{ revealed: boolean }>('workspace.reveal', { workspace_root, query }),
   gitWorkspaces: (project_id: string) => call<ManagedWorkspaceInventory>('workspace.git.list', { project_id }),
-  previewExecutorSwitch: (session_id: string, provider: ManagedProvider) =>
-    call<{ provider: ManagedProvider; handoff: string; workspace: string; access: string }>('executor.preview', { session_id, provider }),
-  selectExecutorSwitch: (session_id: string, provider: ManagedProvider, handoff: string) =>
-    call<{ pending: { provider: ManagedProvider } }>('executor.select', { session_id, provider, handoff }),
+  previewExecutorSwitch: (session_id: string, provider: ManagedProvider, execution_access?: string) =>
+    call<ExecutorSwitchPreview>('executor.preview', { session_id, provider, execution_access }),
+  selectExecutorSwitch: (session_id: string, provider: ManagedProvider, handoff: string, execution_access: string, preview_token: string) =>
+    call<{ pending: { provider: ManagedProvider } }>('executor.select', { session_id, provider, handoff, execution_access, preview_token }),
   cancelExecutorSwitch: (session_id: string) =>
     call<{ pending: null }>('executor.cancel', { session_id }),
+  repairExecutor: (session_id: string) =>
+    call<{ migrated: boolean; native_session_verified: boolean }>('executor.repair', { session_id }),
+  changeExecutionAccess: (session_id: string, execution_access: string) =>
+    call<{ execution_access: string }>('execution-access.select', { session_id, execution_access }),
   markTaskComplete: (session_id: string, completed: boolean) =>
     call<{ completed: boolean }>('organize.complete', { session_id, completed }),
   archiveCompleted: (session_ids: string[], draft_sessions: string[], apply: boolean) =>
@@ -352,7 +365,8 @@ export const managedSessions = {
     call<{ submitted: boolean }>('question.answer', { session_id, turn_id: request.turn_id, interaction_id: request.id, answers }),
   decideApproval: (session_id: string, request: ManagedQuestionRequest, decision: 'accept' | 'decline') =>
     call<{ submitted: boolean }>('question.answer', { session_id, turn_id: request.turn_id, interaction_id: request.id, decision }),
-  settings: (session_id: string) => call<ManagedSettings>('settings', { session_id }),
+  settings: (session_id: string, refresh_models?: boolean) =>
+    call<ManagedSettings>('settings', { session_id, ...(refresh_models ? { refresh_models } : {}) }),
   codexModels: (workspace_root: string) => call<ManagedModelOption[]>('codex.models', { workspace_root }),
   acpModels: (workspace_root: string, runtime_provider: 'acp.deepseek-harness' | 'acp.opencode', runtime_instance_id?: string) =>
     call<ManagedModelOption[]>('acp.models', { workspace_root, runtime_provider, ...(runtime_instance_id ? { runtime_instance_id } : {}) }),

@@ -25,19 +25,30 @@ try {
   const log = page.getByRole('log', { name: '对话消息' });
   const textbox = page.getByRole('textbox', { name: '消息', exact: true });
   const button = name => page.getByRole('button', { name, exact: true });
-  async function select(target) {
+  async function select(target, targetAccess, initialAccess) {
     const trigger = page.locator('.conversation-toolbar-menu summary[aria-label="切换对话执行器"]');
     await trigger.click();
     await button(target).click();
     const group = page.getByRole('group', { name: '执行器交接' });
-    await group.getByText('C:/fixture/dashboard-web', { exact: true }).waitFor();
     const pack = group.getByRole('textbox', { name: '交接记录' });
+    const access = group.getByRole('combobox', { name: '访问权限' });
+    const confirm = group.getByRole('button', { name: '确认下一轮切换' });
+    assert.equal(await access.inputValue(), initialAccess);
+    if (!initialAccess) assert.ok(await confirm.isDisabled());
     assert.match(await pack.inputValue(), /项目筛选/);
     await pack.fill('保留工作目录，继续处理筛选。');
-    await button('确认下一轮切换').click();
+    if (initialAccess !== targetAccess) {
+      await access.selectOption(targetAccess);
+      await page.waitForFunction(value => document.querySelector('[aria-label="执行器交接"] select')?.value === value, targetAccess);
+      assert.equal(await pack.inputValue(), '保留工作目录，继续处理筛选。');
+    }
+    const bounds = await group.boundingBox();
+    assert.ok(bounds && bounds.x >= 0 && bounds.x + bounds.width <= page.viewportSize().width);
+    await page.screenshot({ path: resolve(runtime.directory, 'switch-to-' + target.toLowerCase() + '.png') });
+    await confirm.click();
     await page.getByText('下一轮使用 ' + target).waitFor();
   }
-  await select('OpenCode');
+  await select('OpenCode', 'read_only', '');
   await textbox.fill('继续原对话');
   await page.reload({ waitUntil: 'domcontentloaded' });
   await page.getByText('下一轮使用 OpenCode').waitFor();
@@ -45,7 +56,7 @@ try {
   await button('发送').click();
   await log.getByText('Codex → OpenCode', { exact: true }).waitFor();
   await log.getByText('已由 acp.opencode 续答。', { exact: true }).waitFor();
-  await select('Codex');
+  await select('Codex', 'read_only', 'read_only');
   await textbox.fill('切回 Codex');
   await button('发送').click();
   await log.getByText('OpenCode → Codex', { exact: true }).waitFor();
@@ -63,9 +74,9 @@ try {
   await page.screenshot({ path: resolve(runtime.directory, 'executor-boundaries.png') });
   assert.deepEqual(failures, []);
   writeFileSync(resolve(runtime.directory, 'result.json'), JSON.stringify({
-    checks: ['pending intent and draft survive reload', 'both directions keep app identity and workspace', 'segment boundaries and distinct receipts'],
+    checks: ['incompatible source requires explicit access', 'pending intent and draft survive reload', 'both directions keep app identity and workspace', 'segment boundaries and distinct receipts'],
   }, null, 2));
-  console.log(JSON.stringify({ passed: true, groups: 3, evidence: runtime.directory }));
+  console.log(JSON.stringify({ passed: true, groups: 4, evidence: runtime.directory }));
 } catch (error) {
   await page.screenshot({ path: resolve(runtime.directory, 'failure.png') }).catch(() => {});
   throw error;

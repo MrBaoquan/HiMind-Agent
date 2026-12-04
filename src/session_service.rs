@@ -644,9 +644,19 @@ fn invoke_managed(operation: &str, input: &Value) -> Result<Value, Box<dyn std::
             Ok(response)
         }
         "managed_settings" => {
-            let request: ManagedGetRequest = serde_json::from_value(input.clone())?;
+            #[derive(Deserialize)]
+            #[serde(deny_unknown_fields)]
+            struct SettingsRequest {
+                session_id: String,
+                #[serde(default)]
+                refresh_models: bool,
+            }
+            let request: SettingsRequest = serde_json::from_value(input.clone())?;
             let reference = managed_reference(&request.session_id)?;
-            Ok(settings::read(&reference))
+            Ok(settings::read_with_model_refresh(
+                &reference,
+                request.refresh_models,
+            ))
         }
         "managed_model_update" => {
             #[derive(Deserialize)]

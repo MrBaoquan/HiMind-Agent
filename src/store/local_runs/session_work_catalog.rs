@@ -258,6 +258,7 @@ mod tests {
                     handoff: String::new(),
                     create_request: "switch-fixture".into(),
                     first_request: None,
+                    approval: None,
                 },
             )
             .unwrap();
@@ -274,7 +275,9 @@ mod tests {
         assert_eq!(row["turn_state"]["active_turn"], "switched-turn");
 
         event(&ledger, &child, "finish", "switched-turn", "turn.completed");
-        let page = ledger.session_work_catalog(&[child.session_id], 10).unwrap();
+        let page = ledger
+            .session_work_catalog(&[child.session_id], 10)
+            .unwrap();
         assert_eq!(page["total"], 0);
     }
 

@@ -1103,6 +1103,30 @@ pub(super) fn create_with_service(
     instance: Option<&str>,
     route: Option<&super::service_routes::ServiceRoute>,
 ) -> Result<Value, String> {
+    create_with_pinned_executor(
+        ledger,
+        workspace,
+        project,
+        supplied,
+        provider,
+        execution_access,
+        instance,
+        route,
+        None,
+    )
+}
+
+pub(super) fn create_with_pinned_executor(
+    ledger: &LocalRunLedger,
+    workspace: &str,
+    project: Option<String>,
+    supplied: Option<&str>,
+    provider: &str,
+    execution_access: Option<&str>,
+    instance: Option<&str>,
+    route: Option<&super::service_routes::ServiceRoute>,
+    expected: Option<&crate::store::local_runs::session_executor::SessionExecutorBinding>,
+) -> Result<Value, String> {
     super::provider::validate_instance(provider, instance)?;
     let id = request_id(supplied)?;
     let mut intent = json!({"workspace_ref":workspace,"project_id":project});
@@ -1121,6 +1145,13 @@ pub(super) fn create_with_service(
         intent["service_route"] =
             serde_json::to_value(route).map_err(|_| "SESSION_AI_SERVICE_INVALID")?;
     }
+    if let Some(binding) = expected {
+        binding.validate(provider)?;
+        if binding.instance.instance_id != instance.unwrap_or(provider) {
+            return Err("SESSION_EXECUTOR_BINDING_CONFLICT".into());
+        }
+        intent["expected_executor"] = json!(binding);
+    }
     let hash = fingerprint(&json!({"operation":"create","intent":intent}))?;
     let (new, record) = ledger
         .reserve_session_request(&id, "create", &hash, &intent)
@@ -1131,8 +1162,20 @@ pub(super) fn create_with_service(
         }
         return prior(&record);
     }
-    let prepared = match if route.is_some() && provider == crate::runtime::PROVIDER_CODEX {
+    let prepared = match if (route.is_some() || expected.is_some())
+        && provider == crate::runtime::PROVIDER_CODEX
+    {
         Ok(super::provider::Prepared::Codex(workspace.into()))
+    } else if let Some(binding) = expected {
+        crate::runtime::acp::managed::Backend::for_provider(provider)
+            .map(|backend| {
+                super::provider::Prepared::Acp(
+                    backend,
+                    workspace.into(),
+                    binding.instance.instance_id.clone(),
+                )
+            })
+            .ok_or_else(|| "SESSION_SWITCH_UNAVAILABLE".into())
     } else {
         super::provider::prepare_instance(provider, workspace, instance)
     } {
@@ -1145,7 +1188,13 @@ pub(super) fn create_with_service(
         }
     };
     let plugin_proposal = id.starts_with(crate::app::plugin_conversation::REQUEST_PREFIX);
-    match super::provider::create(prepared, execution_access, plugin_proposal, route) {
+    match super::provider::create_bound(
+        prepared,
+        execution_access,
+        plugin_proposal,
+        route,
+        expected,
+    ) {
         Ok(created) => {
             let mut payload = intent;
             payload["provider_session_id"] = json!(created.native_id);
@@ -1164,6 +1213,7 @@ pub(super) fn create_with_service(
                     | "CODEX_CREATE_PREFLIGHT_FAILED"
                     | "CODEX_AUTH_REQUIRED"
                     | "CODEX_AUTH_STATE_INVALID"
+                    | "SESSION_EXECUTOR_BINDING_CONFLICT"
             ) || super::service_routes::known_rejection(&error);
             ledger
                 .update_session_request(

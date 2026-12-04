@@ -169,9 +169,11 @@ pub(super) fn check_image_input(route: &ServiceRoute) -> Result<(), String> {
         Arc::new(std::sync::atomic::AtomicBool::new(false)),
     );
     let path = crate::store::paths::agent_home().join(observations::STORE_FILE);
-    if observations::load_at(&path).ok().and_then(|snapshot| {
-        snapshot.user_image_support(&route.alias(), &route.protocol)
-    }) == Some(false) {
+    if observations::load_at(&path)
+        .ok()
+        .and_then(|snapshot| snapshot.user_image_support(&route.alias(), &route.protocol))
+        == Some(false)
+    {
         return Err(super::runtime::codex_images::UNSUPPORTED.into());
     }
     Ok(())
@@ -303,6 +305,7 @@ pub(super) fn ensure_segment(
         handoff: String::new(),
         create_request,
         first_request: None,
+        approval: None,
     };
     ledger
         .activate_service_segment(
@@ -557,6 +560,7 @@ mod tests {
             create_request: "fixture-create".into(),
             handoff: String::new(),
             first_request: None,
+            approval: None,
         };
         ledger
             .activate_service_segment(
@@ -633,8 +637,12 @@ mod tests {
             .timeout(Duration::from_secs(8))
             .build()
             .unwrap();
-        let image = format!("data:image/png;base64,{}", base64::engine::general_purpose::STANDARD.encode(
-            include_bytes!("../../docs/ui-reviews/conversation-v03/sample-build.png")));
+        let image = format!(
+            "data:image/png;base64,{}",
+            base64::engine::general_purpose::STANDARD.encode(include_bytes!(
+                "../../docs/ui-reviews/conversation-v03/sample-build.png"
+            ))
+        );
         let mut routes = Vec::new();
         for (service_id, key, protocol, image_supported) in [
             ("fixture-a", "local-key-a", "openai-responses", true),
@@ -689,13 +697,25 @@ mod tests {
                 let body: Value = serde_json::from_slice(&body).unwrap();
                 assert_eq!(body["model"], "same-model");
                 let (status, response) = if image_supported {
-                    assert!(body["input"][0]["content"].as_array().unwrap().iter()
+                    assert!(body["input"][0]["content"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
                         .any(|part| part["type"] == "input_image"));
-                    ("200 OK", json!({"id":service_id,"object":"response","status":"completed","model":"same-model","output":[]}))
+                    (
+                        "200 OK",
+                        json!({"id":service_id,"object":"response","status":"completed","model":"same-model","output":[]}),
+                    )
                 } else {
-                    assert!(body["messages"][0]["content"].as_array().unwrap().iter()
+                    assert!(body["messages"][0]["content"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
                         .any(|part| part["type"] == "image_url"));
-                    ("400 Bad Request", json!({"error":{"code":"unsupported_modality","message":"This model does not support image input."}}))
+                    (
+                        "400 Bad Request",
+                        json!({"error":{"code":"unsupported_modality","message":"This model does not support image input."}}),
+                    )
                 };
                 let response = response.to_string();
                 write!(stream,"HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{response}",response.len()).unwrap();
@@ -703,8 +723,10 @@ mod tests {
             let response = client
                 .post(format!("{}/v1/responses", router.gateway.url()))
                 .bearer_auth(&router.token)
-                .json(&json!({"model":alias,"input":[{"type":"message","role":"user","content":[
-                    {"type":"input_image","image_url":image}]}],"stream":false}))
+                .json(
+                    &json!({"model":alias,"input":[{"type":"message","role":"user","content":[
+                    {"type":"input_image","image_url":image}]}],"stream":false}),
+                )
                 .send()
                 .unwrap();
             assert_eq!(response.status().is_success(), image_supported);
@@ -718,20 +740,29 @@ mod tests {
             upstream.join().unwrap();
             routes.push((route, image_supported));
         }
-        let path = directory.path().join(crate::store::ai_capability_observations::STORE_FILE);
+        let path = directory
+            .path()
+            .join(crate::store::ai_capability_observations::STORE_FILE);
         for (route, expected) in routes {
             let start = std::time::Instant::now();
             loop {
                 let recorded = crate::store::ai_capability_observations::load_at(&path)
-                    .ok().and_then(|view| view.user_image_support(&route.alias(), &route.protocol));
+                    .ok()
+                    .and_then(|view| view.user_image_support(&route.alias(), &route.protocol));
                 if recorded == Some(expected) {
                     break;
                 }
-                assert!(start.elapsed() < Duration::from_secs(4), "missing route observation");
+                assert!(
+                    start.elapsed() < Duration::from_secs(4),
+                    "missing route observation"
+                );
                 std::thread::sleep(Duration::from_millis(20));
             }
             assert_eq!(check_image_input(&route).is_ok(), expected);
-            let rotated = ServiceRoute { revision: "rotated-fixture".into(), ..route };
+            let rotated = ServiceRoute {
+                revision: "rotated-fixture".into(),
+                ..route
+            };
             assert!(check_image_input(&rotated).is_ok());
         }
     }

@@ -89,7 +89,12 @@ pub(super) fn executor_record(
 }
 
 pub(super) fn read(reference: &SessionRuntimeReference) -> Value {
+    read_with_model_refresh(reference, false)
+}
+
+pub(super) fn read_with_model_refresh(reference: &SessionRuntimeReference, refresh: bool) -> Value {
     let workspace = reference.workspace_ref.as_deref().unwrap_or_default();
+    let mut catalog_error = None;
     let mut result = match reference.runtime_provider.as_str() {
         crate::runtime::PROVIDER_BUILTIN => Some(projection(None, None, None, "retired")),
         crate::runtime::PROVIDER_CODEX => {
@@ -99,17 +104,41 @@ pub(super) fn read(reference: &SessionRuntimeReference) -> Value {
             super::runtime::deepseek_harness::read_settings(workspace, &reference.session_id).ok()
         }
         crate::runtime::acp::managed::OPENCODE_PROVIDER => {
-            super::runtime::deepseek_harness::read_settings_for(
-                crate::runtime::acp::managed::Backend::OpenCode,
-                workspace,
-                &reference.session_id,
-            )
-            .ok()
+            let observed = if refresh {
+                super::runtime::deepseek_harness::read_opencode_model_settings(
+                    workspace,
+                    &reference.session_id,
+                )
+            } else {
+                super::runtime::deepseek_harness::read_settings_for(
+                    crate::runtime::acp::managed::Backend::OpenCode,
+                    workspace,
+                    &reference.session_id,
+                )
+            };
+            match observed {
+                Ok(settings) => Some(settings),
+                Err(error) => {
+                    catalog_error = Some(error);
+                    None
+                }
+            }
         }
         _ => None,
     }
     .unwrap_or_else(|| projection(None, None, None, "unknown"));
     result["session_id"] = json!(reference.session_id);
+    if let Some(error) = catalog_error {
+        let ledger = crate::store::local_runs::LocalRunLedger::open_default().ok();
+        result["catalog_error"] = json!(if ledger
+            .as_ref()
+            .is_some_and(|ledger| { super::provider::runtime_repair_required(ledger, reference) })
+        {
+            "OPENCODE_EXECUTOR_REPAIR_REQUIRED".to_owned()
+        } else {
+            error
+        });
+    }
     result["runtime_provider"] = json!(reference.runtime_provider);
     result["executor"] = crate::store::local_runs::LocalRunLedger::open_default()
         .map(|ledger| executor_record(&ledger, &reference.session_id))

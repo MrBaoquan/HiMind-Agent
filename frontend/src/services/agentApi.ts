@@ -1288,6 +1288,7 @@ export type AcpRuntimeProfile = {
     args: string[];
     version: string;
     permission_policy: 'deny' | 'allow_once' | 'prompt' | string;
+    follow_desktop_updates?: boolean;
     enabled: boolean;
 };
 
@@ -1318,6 +1319,7 @@ export type AcpRuntimeProfileInput = {
     args: string[];
     version: string;
     permissionPolicy: 'deny' | 'allow_once' | 'prompt';
+    followDesktopUpdates?: boolean;
     enabled: boolean;
 };
 

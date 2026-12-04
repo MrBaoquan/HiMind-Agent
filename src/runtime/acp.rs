@@ -716,16 +716,16 @@ fn opencode_desktop_bundle(local_app_data: &Path) -> Option<ProbedProgram> {
 /// `<根目录>/<版本>/opencode-cli(.exe)`：目录名就是客户端版本，顺手带出去，
 /// 面板就不用给用户看一个写死的版本号。高版本优先。
 fn versioned_cli_candidates(root: PathBuf) -> Vec<ProbedProgram> {
-    // 先按解析出的版本号排序，再脱掉版本壳，避免调用方拿到顺序不稳定的安装目录。
-    let mut candidates: Vec<(Vec<u64>, ProbedProgram)> = Vec::new();
+    let mut candidates = Vec::new();
     let Ok(entries) = fs::read_dir(&root) else {
         return Vec::new();
     };
     for entry in entries.flatten() {
-        let version = entry.file_name().to_string_lossy().to_string();
-        let Some(parsed) = parse_version(&version) else {
+        let directory_name = entry.file_name();
+        let Some(parsed) = directory_name.to_str().and_then(opencode_cli_release) else {
             continue;
         };
+        let version = parsed.to_string();
         let directory = entry.path();
         let Some(path) = [
             "opencode-cli.exe",
@@ -747,8 +747,164 @@ fn versioned_cli_candidates(root: PathBuf) -> Vec<ProbedProgram> {
             },
         ));
     }
-    candidates.sort_by(|left, right| right.0.cmp(&left.0));
+    candidates.sort_by(|left, right| {
+        right
+            .0
+            .pre
+            .is_empty()
+            .cmp(&left.0.pre.is_empty())
+            .then_with(|| right.0.cmp(&left.0))
+            .then_with(|| left.1.path.cmp(&right.1.path))
+    });
     candidates.into_iter().map(|(_, program)| program).collect()
+}
+
+#[cfg(windows)]
+fn opencode_desktop_cli_source(anchor: &Path) -> Option<(PathBuf, semver::Version)> {
+    if !anchor.is_absolute()
+        || !anchor
+            .file_name()?
+            .to_str()?
+            .eq_ignore_ascii_case("opencode-cli.exe")
+        || anchor.components().any(|part| {
+            matches!(
+                part,
+                std::path::Component::CurDir | std::path::Component::ParentDir
+            )
+        })
+    {
+        return None;
+    }
+    let directory = anchor.parent()?;
+    let release = opencode_cli_release(directory.file_name()?.to_str()?)?;
+    let root = directory.parent()?;
+    let known = [
+        env::var_os("APPDATA").map(|data| PathBuf::from(data).join("ai.opencode.desktop/cli")),
+        env::var_os("LOCALAPPDATA")
+            .map(|data| PathBuf::from(data).join("Programs/@opencodedesktop/cli")),
+    ];
+    let root = root.canonicalize().ok()?;
+    if !known
+        .into_iter()
+        .flatten()
+        .any(|path| path.canonicalize().ok().as_ref() == Some(&root))
+    {
+        return None;
+    }
+
+    Some((root, release))
+}
+
+#[cfg(windows)]
+fn resolve_opencode_desktop_cli(anchor: &Path) -> Option<PathBuf> {
+    opencode_desktop_cli_candidates(anchor).into_iter().next()
+}
+
+#[cfg(windows)]
+fn opencode_desktop_cli_candidates(anchor: &Path) -> Vec<PathBuf> {
+    use std::sync::{Mutex, OnceLock};
+    use std::time::{Duration, Instant};
+
+    struct Observation {
+        root: PathBuf,
+        channel: String,
+        checked: Instant,
+        directory_modified: Option<std::time::SystemTime>,
+        executables: Vec<PathBuf>,
+    }
+    static RECENT: OnceLock<Mutex<Vec<Observation>>> = OnceLock::new();
+
+    let Some((root, release)) = opencode_desktop_cli_source(anchor) else {
+        return Vec::new();
+    };
+    let channel = release.pre.as_str().split('.').next().unwrap_or_default();
+    let modified = fs::metadata(&root)
+        .and_then(|metadata| metadata.modified())
+        .ok();
+    let Ok(mut cache) = RECENT.get_or_init(Mutex::default).lock() else {
+        return Vec::new();
+    };
+    if let Some(previous) = cache
+        .iter()
+        .find(|row| row.root == root && row.channel == channel)
+    {
+        if previous.checked.elapsed() < Duration::from_secs(15)
+            && previous.directory_modified == modified
+            && previous.executables.iter().all(|file| file.is_file())
+        {
+            return previous.executables.clone();
+        }
+    }
+    let executables: Vec<_> = versioned_cli_candidates(root.clone())
+        .into_iter()
+        .filter(|candidate| {
+            candidate
+                .path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.eq_ignore_ascii_case("opencode-cli.exe"))
+                && semver::Version::parse(&candidate.version)
+                    .is_ok_and(|version| version.pre.as_str().split('.').next() == Some(channel))
+        })
+        .filter_map(|candidate| {
+            let canonical = candidate.path.canonicalize().ok()?;
+            let directory = canonical.parent()?;
+            // A reparse point must not turn a sibling into another installation.
+            if directory.parent()? != root
+                || directory.file_name()? != candidate.path.parent()?.file_name()?
+                || canonical.file_name()? != candidate.path.file_name()?
+                || fs::metadata(&canonical).ok()?.len() == 0
+            {
+                return None;
+            }
+            Some(canonical)
+        })
+        .collect();
+    cache.retain(|row| row.root != root || row.channel != channel);
+    if cache.len() >= 8 {
+        cache.remove(0);
+    }
+    cache.push(Observation {
+        root,
+        channel: channel.into(),
+        checked: Instant::now(),
+        directory_modified: modified,
+        executables: executables.clone(),
+    });
+    executables
+}
+
+fn opencode_cli_release(directory: &str) -> Option<semver::Version> {
+    let mut version = directory;
+    if let Some((base, arch)) = directory.rsplit_once('-') {
+        let target = match arch {
+            "x64" | "amd64" | "x86_64" => Some("x86_64"),
+            "arm64" | "aarch64" => Some("aarch64"),
+            "x86" | "ia32" => Some("x86"),
+            _ => None,
+        };
+        if let Some(target) = target {
+            if target != std::env::consts::ARCH {
+                return None;
+            }
+            version = base;
+            if let Some((base, platform)) = version.rsplit_once('-') {
+                let target = match platform {
+                    "win32" | "windows" => Some("windows"),
+                    "darwin" | "macos" => Some("macos"),
+                    "linux" => Some("linux"),
+                    _ => None,
+                };
+                if let Some(target) = target {
+                    if target != std::env::consts::OS {
+                        return None;
+                    }
+                    version = base;
+                }
+            }
+        }
+    }
+    semver::Version::parse(version).ok()
 }
 
 fn parse_version(value: &str) -> Option<Vec<u64>> {
@@ -3088,6 +3244,31 @@ mod tests {
         assert!(candidates
             .iter()
             .all(|candidate| candidate.from_install_location));
+    }
+
+    #[test]
+    fn opencode_desktop_cache_recognizes_platform_suffix_and_release_channel() {
+        use super::opencode_cli_release as release;
+        let suffix = match std::env::consts::ARCH {
+            "x86_64" => "x64",
+            "aarch64" => "arm64",
+            _ => return,
+        };
+        let foreign = if suffix == "x64" { "arm64" } else { "x64" };
+        assert_eq!(
+            release(&format!("2.4.4-{suffix}")).unwrap().to_string(),
+            "2.4.4"
+        );
+        assert_eq!(
+            release(&format!("2.5.0-beta.2-{suffix}"))
+                .unwrap()
+                .pre
+                .as_str(),
+            "beta.2"
+        );
+        assert!(release(&format!("2.4.4-{foreign}")).is_none());
+        assert!(release(&format!("2.4.4-{}-{suffix}", std::env::consts::OS)).is_some());
+        assert!(release("2.4.4.tmp").is_none());
     }
 
     #[test]

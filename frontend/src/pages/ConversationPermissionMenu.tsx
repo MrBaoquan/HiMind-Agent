@@ -31,11 +31,14 @@ const options: Record<ManagedProvider, readonly string[]> = {
   'acp.opencode': ['read_only', 'full_access'],
 };
 
-export function ConversationPermissionMenu({ provider, value, onSelect, disabled }: {
+export const executionAccessLabel = (value: string) => labels[value] ?? value;
+
+export function ConversationPermissionMenu({ provider, value, onSelect, disabled, nextTurnOptions }: {
   provider: ManagedProvider;
   value?: string;
   onSelect?: (value: string) => void;
   disabled?: boolean;
+  nextTurnOptions?: readonly string[];
 }) {
   const displayAccess = value && (options[provider].includes(value)
     || provider === 'personal.claude' && ['conversation_only', 'text_suggestions'].includes(value)) ? value : undefined;
@@ -47,14 +50,14 @@ export function ConversationPermissionMenu({ provider, value, onSelect, disabled
   return <ConversationToolbarMenu label="权限" value={mode} icon={<ShieldIcon size={15} aria-hidden="true" />}
     kind="permission" disabled={disabled}>
     {close => onSelect ? <>
-      {options[provider].map(option => <button key={option} type="button" data-permission={option}
+      {(nextTurnOptions ?? options[provider]).map(option => <button key={option} type="button" data-permission={option}
         className="conversation-toolbar-option" aria-pressed={option === value} onClick={() => { onSelect(option); close(); }}>
         <span className="conversation-toolbar-option-copy">
           <strong>{labels[option]}</strong><small>{scope(option)}</small>
         </span>
         {option === value ? <Check size={14} aria-hidden="true" /> : null}
       </button>)}
-      <p className="conversation-toolbar-note">新对话创建时生效</p>
+      <p className="conversation-toolbar-note">{nextTurnOptions ? '下一轮生效' : '新对话创建时生效'}</p>
     </> : <>
       <div className="conversation-toolbar-option conversation-permission-current">
         <span className="conversation-toolbar-option-copy">
@@ -62,7 +65,7 @@ export function ConversationPermissionMenu({ provider, value, onSelect, disabled
         </span>
         {displayAccess ? <Check size={14} aria-hidden="true" /> : null}
       </div>
-      <p className="conversation-toolbar-note">权限在创建对话时绑定</p>
+      <p className="conversation-toolbar-note">{nextTurnOptions?.length ? '当前暂不可更改' : '权限在创建对话时绑定'}</p>
     </>}
   </ConversationToolbarMenu>;
 }

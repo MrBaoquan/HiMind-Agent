@@ -14,6 +14,17 @@ use std::time::Duration;
 /// CLI version, logged-in user, successful model call or future session binding.
 pub(crate) fn probe(provider: &str) -> Result<Value, String> {
     let profile = profile_for(provider).map_err(|_| "ACP_PROFILE_UNAVAILABLE")?;
+    if provider == super::managed::OPENCODE_PROVIDER {
+        if let Ok(installation) =
+            super::managed::Installation::discover(super::managed::Backend::OpenCode)
+        {
+            let resolved = installation.workflow_profile()?;
+            let mut report = probe_selected_profile(provider, &resolved)?;
+            report["configured_executable"] = json!(profile.executable);
+            report["followed_desktop_installation"] = json!(installation.uses_desktop_fallback());
+            return Ok(report);
+        }
+    }
     probe_selected_profile(provider, &profile)
 }
 

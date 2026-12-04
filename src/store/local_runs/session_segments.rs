@@ -14,6 +14,15 @@ pub(crate) struct SwitchIntent {
     pub handoff: String,
     pub create_request: String,
     pub first_request: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approval: Option<SwitchApproval>,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+pub(crate) struct SwitchApproval {
+    pub source_session: String,
+    pub source_access: String,
+    pub target: super::session_executor::SessionExecutorBinding,
 }
 
 #[cfg(test)]
@@ -67,6 +76,7 @@ mod tests {
             handoff: "reviewed".into(),
             create_request: "request-1".into(),
             first_request: None,
+            approval: None,
         };
         ledger
             .save_session_switch(&original.session_id, Some(&intent))
@@ -276,9 +286,16 @@ impl LocalRunLedger {
             provider_event_id: format!("host:executor-switch:{number}"),
             provider_sequence: None,
             turn_id: None,
-            event_type: if claimed.is_some() { "host.service.switched" } else { "host.executor.switched" }.into(),
+            event_type: if claimed.is_some() {
+                "host.service.switched"
+            } else {
+                "host.executor.switched"
+            }
+            .into(),
             occurred_at_ms: None,
-            payload: json!({"from":intent.from,"to":provider,"segment":number}),
+            payload: json!({"from":intent.from,"to":provider,"segment":number,
+                            "previous_access":intent.approval.as_ref().map(|approval| &approval.source_access),
+                            "execution_access":intent.access}),
         };
         Self::append_session_event_for(&tx, root, &boundary)?;
         tx.commit()?;

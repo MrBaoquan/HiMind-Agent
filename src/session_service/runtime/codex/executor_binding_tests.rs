@@ -572,6 +572,7 @@ fn unbound_history_stays_unbound_and_cannot_issue_native_reads_or_sends() {
                 execution_access: None,
                 skill_references: None,
                 service_route: None,
+                expected_executor: None,
             }
         )
         .unwrap_err(),

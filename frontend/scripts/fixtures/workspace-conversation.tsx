@@ -1395,21 +1395,46 @@ if (new URLSearchParams(location.search).has('archive-completed')) {
 }
 if (new URLSearchParams(location.search).has('executor-switch')) {
   const read = managedSessions.get;
-  type Switch = { provider: ManagedSession['runtime_provider']; handoff: string };
+  type Switch = { provider: ManagedSession['runtime_provider']; handoff: string; access: string };
   type Segment = NonNullable<ManagedStatus['executor_switch']>['segments'][number];
   const state: { pending: Switch | null; segments: Segment[] } =
     JSON.parse(sessionStorage.getItem('fixture-executor-switch') || 'null') || { pending: null, segments: [] };
   const persist = () => sessionStorage.setItem('fixture-executor-switch', JSON.stringify(state));
+  const accessFor = (id: string) => state.segments.length || backend.executionAccess?.[id] ? fixtureAccess(id) : 'workspace_write';
+  const accessOptions = (provider: ManagedSession['runtime_provider']) => provider === 'acp.opencode'
+    ? ['read_only', 'full_access'] : ['read_only', 'workspace_write', 'full_access'];
+  let preview: { id: string; provider: ManagedSession['runtime_provider']; access: string; token: string } | undefined;
   managedSessions.get = async id => {
     const result = await read(id);
-    return { ...result, executor_switch: { available: true, pending: state.pending, segments: state.segments } };
+    return {
+      ...result,
+      runtime_capabilities: {
+        ...result.runtime_capabilities,
+        execution_access: accessFor(id),
+        editable_execution_access: accessOptions(result.session.runtime_provider),
+      },
+      executor_switch: { available: true, pending: state.pending, segments: state.segments },
+    };
   };
-  managedSessions.previewExecutorSwitch = async (id, provider) => {
-    const session = backend.sessions.find(row => row.session_id === id)!;
-    return { provider, workspace: session.workspace_ref!, access: 'read_only', handoff: '沿用项目筛选与构建约束。' };
+  managedSessions.changeExecutionAccess = async (id, execution_access) => {
+    backend.executionAccess = { ...backend.executionAccess, [id]: execution_access };
+    save();
+    return { execution_access };
   };
-  managedSessions.selectExecutorSwitch = async (_id, provider, handoff) => {
-    state.pending = { provider, handoff };
+  managedSessions.previewExecutorSwitch = async (id, provider, requested) => {
+    const source_access = accessFor(id);
+    const access_options = accessOptions(provider);
+    const access = requested ?? (access_options.includes(source_access) ? source_access : null);
+    if (access && !access_options.includes(access)) throw new Error('SESSION_SWITCH_ACCESS_UNSUPPORTED');
+    preview = access ? { id, provider, access, token: crypto.randomUUID() } : undefined;
+    return { provider, access, access_options, source_access, preview_token: preview?.token ?? null, handoff: '沿用项目筛选与构建约束。' };
+  };
+  managedSessions.selectExecutorSwitch = async (id, provider, handoff, access, token) => {
+    if (!preview || preview.id !== id || preview.provider !== provider || preview.access !== access || preview.token !== token) {
+      throw new Error('SESSION_SWITCH_PREVIEW_EXPIRED');
+    }
+    preview = undefined;
+    state.pending = { provider, handoff, access };
     persist();
     return { pending: { provider } };
   };
@@ -1424,16 +1449,18 @@ if (new URLSearchParams(location.search).has('executor-switch')) {
     if (previous) return previous;
     if (state.pending) {
       const from = session.runtime_provider;
-      const to = state.pending.provider;
+      const { provider: to, access } = state.pending;
       state.segments.push({ number: state.segments.length + 1, provider: to, native_session_id: crypto.randomUUID(), executor: null });
       state.pending = null;
       session.runtime_provider = to;
+      backend.executionAccess = { ...backend.executionAccess, [id]: access };
       persist();
       append(id, 'host.executor.switched', '', '', { from, to });
     }
     const turn = crypto.randomUUID();
     const receipt: ManagedReceipt = { session: { ...session }, request_id: request, turn_id: turn, delivery_state: 'accepted' };
     backend.receipts[request] = receipt;
+    save();
     append(id, 'turn.started', turn);
     append(id, 'message.user', turn, content);
     append(id, 'message.assistant', turn, '已由 ' + session.runtime_provider + ' 续答。');

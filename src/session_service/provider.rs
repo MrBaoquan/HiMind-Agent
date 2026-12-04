@@ -1,6 +1,7 @@
 //! Provider routing shared by workspace, MCP and extension session consumers.
 use super::runtime;
 use crate::runtime::acp::managed::{Backend, OPENCODE_PROVIDER};
+use crate::store::local_runs::session_executor::SessionExecutorBinding;
 use serde_json::{json, Value};
 
 pub(super) fn supported(provider: &str) -> bool {
@@ -77,6 +78,7 @@ fn codex_request(
             .map(str::to_owned),
         skill_references: payload.get("skill_references").cloned(),
         service_route: None,
+        expected_executor: None,
     }
 }
 
@@ -111,6 +113,7 @@ fn deepseek_request(
         model_id: string("model_id"),
         execution_access: string("execution_access"),
         catalog_revision: string("catalog_revision"),
+        expected_executor: None,
     }
 }
 
@@ -225,11 +228,43 @@ pub(super) fn creation_access(
     }
 }
 
+pub(super) fn switch_target(
+    provider: &str,
+    workspace: &str,
+    access: &str,
+) -> Result<SessionExecutorBinding, String> {
+    let value = match provider {
+        crate::runtime::PROVIDER_CODEX => {
+            runtime::codex::call(workspace, codex_request("probe", None, &Value::Null))?
+        }
+        OPENCODE_PROVIDER => runtime::deepseek_harness::call_for(
+            Backend::OpenCode,
+            workspace,
+            deepseek_request("probe", None, &json!({"execution_access":access})),
+        )?,
+        _ => return Err("SESSION_SWITCH_UNAVAILABLE".into()),
+    };
+    let binding: SessionExecutorBinding = serde_json::from_value(value["executor_binding"].clone())
+        .map_err(|_| "SESSION_EXECUTOR_BINDING_INVALID")?;
+    binding.validate(provider)?;
+    Ok(binding)
+}
+
 pub(super) fn create(
     prepared: Prepared,
     execution_access: Option<&str>,
     plugin_proposal: bool,
     route: Option<&super::service_routes::ServiceRoute>,
+) -> Result<Created, String> {
+    create_bound(prepared, execution_access, plugin_proposal, route, None)
+}
+
+pub(super) fn create_bound(
+    prepared: Prepared,
+    execution_access: Option<&str>,
+    plugin_proposal: bool,
+    route: Option<&super::service_routes::ServiceRoute>,
+    expected: Option<&SessionExecutorBinding>,
 ) -> Result<Created, String> {
     if route.is_some() && (plugin_proposal || !matches!(&prepared, Prepared::Codex(_))) {
         return Err("SESSION_AI_SERVICE_EXECUTOR_UNSUPPORTED".into());
@@ -246,6 +281,7 @@ pub(super) fn create(
                 &json!({"execution_access":execution_access}),
             );
             request.service_route = route.cloned();
+            request.expected_executor = expected.cloned();
             let value = runtime::codex::call(&workspace, request)?;
             let native_id = value["provider_session_id"]
                 .as_str()
@@ -278,14 +314,16 @@ pub(super) fn create(
             })
         }
         Prepared::Acp(backend, workspace, instance) => {
+            let mut request = deepseek_request(
+                "create",
+                None,
+                &json!({"execution_access":execution_access}),
+            );
+            request.expected_executor = expected.cloned();
             let value = runtime::deepseek_harness::call_for_instance(
                 backend,
                 &workspace,
-                deepseek_request(
-                    "create",
-                    None,
-                    &json!({"execution_access":execution_access}),
-                ),
+                request,
                 Some(&instance),
             )?;
             let native_id = value
@@ -432,6 +470,75 @@ pub(super) fn reconnect(
             &Value::Null,
         ),
     )
+}
+
+pub(super) fn change_opencode_access(
+    reference: &runtime::control::SessionRuntimeReference,
+    execution_access: &str,
+) -> Result<Value, String> {
+    let workspace = reference
+        .workspace_ref
+        .as_deref()
+        .ok_or("SESSION_WORKSPACE_REQUIRED")?;
+    runtime::deepseek_harness::call_for(
+        Backend::OpenCode,
+        workspace,
+        deepseek_request(
+            "change_access",
+            Some(reference.session_id.clone()),
+            &json!({"execution_access":execution_access}),
+        ),
+    )
+}
+
+pub(super) fn repair_executor(
+    reference: &runtime::control::SessionRuntimeReference,
+) -> Result<Value, String> {
+    if reference.runtime_provider != OPENCODE_PROVIDER {
+        return Err("SESSION_RUNTIME_PROVIDER_UNSUPPORTED".into());
+    }
+    let workspace = reference
+        .workspace_ref
+        .as_deref()
+        .ok_or("SESSION_WORKSPACE_REQUIRED")?;
+    runtime::deepseek_harness::call_for(
+        Backend::OpenCode,
+        workspace,
+        deepseek_request(
+            "repair_executor",
+            Some(reference.session_id.clone()),
+            &Value::Null,
+        ),
+    )
+}
+
+pub(super) fn runtime_repair_required(
+    ledger: &crate::store::local_runs::LocalRunLedger,
+    reference: &runtime::control::SessionRuntimeReference,
+) -> bool {
+    reference.runtime_provider == OPENCODE_PROVIDER
+        && ledger
+            .session_executor_binding(&reference.session_id)
+            .ok()
+            .flatten()
+            .is_some_and(|binding| {
+                let previous = &binding.instance.executable;
+                if previous.is_file() {
+                    return false;
+                }
+                crate::runtime::acp::managed::Installation::discover_instance(
+                    Backend::OpenCode,
+                    Some(&binding.instance.instance_id),
+                )
+                .ok()
+                .is_some_and(|installation| {
+                    installation
+                        .resolved_opencode_executable()
+                        .is_some_and(|candidate| {
+                            installation.allows_desktop_migration(previous, candidate)
+                        })
+                })
+            })
 }
 
 pub(super) fn reconcile(

@@ -10,6 +10,10 @@ pub(crate) mod binding;
 pub(crate) use deepseek_harness::ExecutionAccess;
 pub(crate) const OPENCODE_PROVIDER: &str = "acp.opencode";
 
+pub(crate) fn supports_opencode_access_change(version: &str) -> bool {
+    super::opencode_session::supports_access_change(version)
+}
+
 /// The protocol adapter and the selected configuration instance are distinct.
 /// Only OpenCode currently supports multiple managed ACP launch profiles.
 pub(crate) fn selected_instance(
@@ -170,6 +174,7 @@ enum Installed {
         instance_id: String,
         executable: PathBuf,
         profile: AcpProfile,
+        desktop_fallback: bool,
     },
     #[cfg(test)]
     ProtocolFixture {
@@ -210,8 +215,25 @@ impl Installation {
             Backend::OpenCode => {
                 let profile =
                     profile_for(&instance_id).map_err(|_| "OPENCODE_PROFILE_UNAVAILABLE")?;
-                let executable = resolve_executable(&profile.executable)
-                    .map_err(|_| "OPENCODE_RUNTIME_UNAVAILABLE")?;
+                let configured = resolve_executable(&profile.executable);
+                #[cfg(windows)]
+                let discovered = if configured.is_err()
+                    && instance_id == OPENCODE_PROVIDER
+                    && profile.source == "agent"
+                    && opencode_profile_candidate(Path::new(&profile.executable), &profile.args)
+                    && follows_desktop_updates(&profile)
+                {
+                    super::resolve_opencode_desktop_cli(Path::new(&profile.executable))
+                } else {
+                    None
+                };
+                #[cfg(not(windows))]
+                let discovered = None;
+                let desktop_fallback = discovered.is_some();
+                let executable = configured
+                    .ok()
+                    .or(discovered)
+                    .ok_or("OPENCODE_RUNTIME_UNAVAILABLE")?;
                 if !opencode_profile_candidate(&executable, &profile.args)
                     || (cfg!(windows)
                         && executable.extension().and_then(|ext| ext.to_str()) != Some("exe"))
@@ -222,6 +244,7 @@ impl Installation {
                     instance_id,
                     executable,
                     profile,
+                    desktop_fallback,
                 }))
             }
         }
@@ -237,6 +260,7 @@ impl Installation {
         Self(Installed::OpenCode {
             instance_id: OPENCODE_PROVIDER.into(),
             executable: PathBuf::from("unused-opencode-fixture"),
+            desktop_fallback: false,
             profile: AcpProfile {
                 executable: String::new(),
                 args: vec!["acp".into()],
@@ -254,6 +278,23 @@ impl Installation {
             Installed::OpenCode { .. } => Backend::OpenCode,
             #[cfg(test)]
             Installed::ProtocolFixture { backend, .. } => *backend,
+        }
+    }
+
+    pub(crate) fn uses_desktop_fallback(&self) -> bool {
+        matches!(
+            &self.0,
+            Installed::OpenCode {
+                desktop_fallback: true,
+                ..
+            }
+        )
+    }
+
+    pub(crate) fn resolved_opencode_executable(&self) -> Option<&Path> {
+        match &self.0 {
+            Installed::OpenCode { executable, .. } => Some(executable),
+            _ => None,
         }
     }
 
@@ -290,6 +331,80 @@ impl Installation {
             }
             _ => Ok(self.clone()),
         }
+    }
+
+    pub(crate) fn launch_candidates(&self, expected: Option<&Path>) -> Vec<Self> {
+        #[cfg(windows)]
+        if let Installed::OpenCode {
+            instance_id,
+            profile,
+            ..
+        } = &self.0
+        {
+            if instance_id == OPENCODE_PROVIDER
+                && profile.source == "agent"
+                && follows_desktop_updates(profile)
+            {
+                let anchor = Path::new(&profile.executable);
+                let mut candidates = super::opencode_desktop_cli_candidates(anchor);
+                let configured = resolve_executable(&profile.executable)
+                    .ok()
+                    .and_then(|file| file.canonicalize().ok());
+                if let Some(configured) = configured.as_ref() {
+                    candidates.retain(|file| file != configured);
+                    candidates.insert(0, configured.clone());
+                }
+                if let Some(expected) = expected {
+                    candidates.retain(|file| file == expected);
+                }
+                if !candidates.is_empty() {
+                    return candidates
+                        .into_iter()
+                        .map(|candidate| {
+                            Self(Installed::OpenCode {
+                                instance_id: instance_id.clone(),
+                                desktop_fallback: configured.as_ref() != Some(&candidate),
+                                executable: candidate,
+                                profile: profile.clone(),
+                            })
+                        })
+                        .collect();
+                }
+            }
+        }
+        let _ = expected;
+        vec![self.clone()]
+    }
+
+    pub(crate) fn allows_desktop_migration(&self, previous: &Path, next: &Path) -> bool {
+        #[cfg(windows)]
+        if let Installed::OpenCode {
+            instance_id,
+            profile,
+            ..
+        } = &self.0
+        {
+            if instance_id == OPENCODE_PROVIDER
+                && profile.source == "agent"
+                && follows_desktop_updates(profile)
+            {
+                let anchor = Path::new(&profile.executable);
+                let same_channel = |left: &semver::Version, right: &semver::Version| {
+                    left.pre.as_str().split('.').next() == right.pre.as_str().split('.').next()
+                };
+                return super::opencode_desktop_cli_source(anchor).is_some_and(
+                    |(root, channel)| {
+                        super::opencode_desktop_cli_source(previous).is_some_and(
+                            |(old_root, old)| old_root == root && same_channel(&channel, &old),
+                        ) && super::opencode_desktop_cli_source(next).is_some_and(
+                            |(new_root, new)| new_root == root && same_channel(&channel, &new),
+                        )
+                    },
+                );
+            }
+        }
+        let _ = (previous, next);
+        false
     }
 
     #[cfg(test)]
@@ -343,6 +458,22 @@ impl Installation {
     pub(super) fn prompts_for_permissions(&self) -> bool {
         matches!(&self.0, Installed::OpenCode { profile, .. } if profile.permission_policy.trim() == "prompt")
     }
+}
+
+#[cfg(windows)]
+fn follows_desktop_updates(profile: &AcpProfile) -> bool {
+    crate::store::acp_profiles::list().is_ok_and(|profiles| {
+        profiles.into_iter().any(|current| {
+            current.provider_id == OPENCODE_PROVIDER
+                && current.enabled
+                && current.executable == profile.executable
+                && current.args == profile.args
+                && current.env == profile.env
+                && current.version == profile.version
+                && current.permission_policy == profile.permission_policy
+                && current.follow_desktop_updates != Some(false)
+        })
+    })
 }
 
 /// Shared native agent-mode contract; permission policy remains independent.

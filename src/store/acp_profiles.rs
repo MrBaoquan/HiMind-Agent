@@ -25,6 +25,8 @@ pub(crate) struct AcpRuntimeProfileRecord {
     #[serde(default)]
     pub version: String,
     pub permission_policy: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub follow_desktop_updates: Option<bool>,
     #[serde(default = "default_enabled")]
     pub enabled: bool,
 }
@@ -189,6 +191,9 @@ fn validate_profile(profile: &AcpRuntimeProfileRecord) -> Result<(), String> {
     if !valid_provider_id(&profile.provider_id) {
         return Err("ACP runtime provider id is invalid".to_string());
     }
+    if profile.follow_desktop_updates == Some(true) && profile.provider_id != "acp.opencode" {
+        return Err("Automatic desktop updates require the default OpenCode profile".into());
+    }
     if profile.display_name.trim().is_empty() || profile.display_name.len() > 200 {
         return Err("ACP runtime display name is invalid".to_string());
     }
@@ -263,6 +268,7 @@ mod tests {
             env: Default::default(),
             version: "1.0.0".to_string(),
             permission_policy: "deny".to_string(),
+            follow_desktop_updates: None,
             enabled: true,
         }
     }

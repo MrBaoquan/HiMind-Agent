@@ -4,8 +4,10 @@ import { managedSessions, type ManagedModelOption, type ManagedSession, type Man
 import { BusyIndicator } from '../components/BusyIndicator';
 import { navigateMenu } from './ConversationToolbarMenu';
 import { conversationPathKey } from './conversationWorkspaceTarget';
+import { managedError } from './managedConversationModel';
 
 const catalogTtl = 5 * 60_000;
+const opencodeCatalogTtl = 15_000;
 type ModelCatalog = { options: ManagedModelOption[]; readAt: number; settings?: ManagedSettings };
 const catalogs = new Map<string, ModelCatalog>();
 const catalogReads = new Map<string, Promise<ModelCatalog>>();
@@ -66,6 +68,8 @@ type SessionProps = {
 };
 type Props = (DraftProps | SessionProps) & {
   instanceRevision?: string;
+  runtimeRevision?: number;
+  onRepair?: () => Promise<void>;
   services?: import('../services/managedSessions').ManagedServiceCatalog;
   onSelectService?: (serviceId?: string, modelId?: string) => Promise<boolean>;
   onOpenServices?: (add: boolean) => void;
@@ -77,12 +81,14 @@ export function ConversationModelMenu(props: Props) {
   const trigger = useRef<HTMLElement>(null);
   const request = useRef(0);
   const draft = 'workspace' in props;
+  const executor = draft ? props.provider : props.session.runtime_provider;
+  const catalogLifetime = executor === 'acp.opencode' ? opencodeCatalogTtl : catalogTtl;
   const key = JSON.stringify(draft
     ? [props.provider, conversationPathKey(props.workspace), props.runtimeInstanceId, props.instanceRevision]
-    : [props.session.runtime_provider, conversationPathKey(props.session.workspace_ref), props.session.session_id, props.session.provider_session_id, props.instanceRevision]);
+    : [props.session.runtime_provider, conversationPathKey(props.session.workspace_ref), props.session.session_id, props.session.provider_session_id, props.instanceRevision, props.runtimeRevision]);
   const cached = catalogs.get(key);
   const [catalog, setCatalog] = useState<{ key: string; value: ModelCatalog }>();
-  const [failedKey, setFailedKey] = useState('');
+  const [failure, setFailure] = useState<{ key: string; message: string; action: string; repair?: boolean }>();
   const [choosingService, setChoosingService] = useState<{ model?: string }>();
   const serviceWrite = useRef(false);
   const inFlight = useRef(false);
@@ -90,8 +96,8 @@ export function ConversationModelMenu(props: Props) {
   const locked = !draft && props.locked;
   const settings = draft ? null : props.settings ?? entry?.settings;
   const options = draft ? entry?.options ?? [] : settings?.can_change_model ? settings.available_models ?? [] : [];
-  const loading = !entry && !settings && failedKey !== key;
-  const failed = failedKey === key && !entry && !settings;
+  const modelIssue = failure?.key === key ? failure : undefined;
+  const loading = !entry && !settings && !modelIssue;
   const currentId = draft ? props.selectedModelId : settings?.current_model_id;
   const model = settings?.current_model;
   const displayId = draft ? currentId : props.optimisticModelId || props.pendingModelId || currentId;
@@ -132,10 +138,10 @@ export function ConversationModelMenu(props: Props) {
   }, []);
 
   async function readOptions(force = false) {
-    if ((!force && inFlight.current) || (!force && cached && Date.now() - cached.readAt < catalogTtl)) return;
+    if ((!force && inFlight.current) || (!force && cached && Date.now() - cached.readAt < catalogLifetime)) return;
     const version = ++request.current;
     inFlight.current = true;
-    setFailedKey('');
+    setFailure(undefined);
     try {
       const value = await readCatalog(key, async () => {
         if ('workspace' in props) {
@@ -145,7 +151,8 @@ export function ConversationModelMenu(props: Props) {
           return { options, readAt: Date.now() };
         }
         const { session } = props;
-        const settings = await managedSessions.settings(session.session_id);
+        const settings = await managedSessions.settings(session.session_id, session.runtime_provider === 'acp.opencode');
+        if (settings.catalog_error) throw new Error(settings.catalog_error);
         if (settings.session_id !== session.session_id || settings.runtime_provider !== session.runtime_provider || settings.state === 'unavailable') {
           throw new Error('Model metadata unavailable');
         }
@@ -154,10 +161,35 @@ export function ConversationModelMenu(props: Props) {
       if (request.current !== version) return;
       if (!draft && value.settings) props.onSettings(value.settings);
       setCatalog({ key, value });
-    } catch {
-      if (request.current === version) setFailedKey(key);
+    } catch (error) {
+      if (request.current !== version) return;
+      const { detail } = managedError(error);
+      const issue = [
+        ['OPENCODE_PROFILE_UNAVAILABLE', 'OpenCode 运行配置不可用', '重新读取'],
+        ['OPENCODE_RUNTIME_UNAVAILABLE', '找不到 OpenCode 程序', '重新检测'],
+        ['OPENCODE_NATIVE_EXECUTABLE_REQUIRED', 'OpenCode 启动项不是原生程序', '重新检测'],
+        ['OPENCODE_ACP_UNSUPPORTED', 'OpenCode 版本的 ACP 协议不兼容', '重新检测'],
+        ['OPENCODE_SESSION_POLICY_UNAVAILABLE', '无法验证 OpenCode 的会话权限', '重新检测'],
+        ['OPENCODE_RPC_TIMEOUT', 'OpenCode 响应超时', '重试'],
+        ['OPENCODE_EXECUTOR_REPAIR_REQUIRED', 'OpenCode 已更新', '修复连接'],
+        ['SESSION_EXECUTOR_BINDING_CONFLICT', '执行器与会话记录不一致', '重新读取'],
+        ['SESSION_SETTINGS_OFFLINE', '执行器连接暂不可用', '重新读取'],
+      ].find(([code]) => detail.includes(code));
+      const repair = issue?.[0] === 'OPENCODE_EXECUTOR_REPAIR_REQUIRED' && Boolean(props.onRepair);
+      setFailure({ key, message: issue?.[1] ?? '暂时无法读取模型', action: repair ? '修复连接' : issue?.[0] === 'OPENCODE_EXECUTOR_REPAIR_REQUIRED' ? '重新检测' : issue?.[2] ?? '重试', repair });
     } finally {
       if (request.current === version) inFlight.current = false;
+    }
+  }
+
+  async function recoverCatalog() {
+    if (!modelIssue?.repair || !props.onRepair) return readOptions(true);
+    try {
+      await props.onRepair();
+    } catch (error) {
+      const { detail } = managedError(error);
+      setFailure({ ...modelIssue, message: detail.includes('SESSION_DELIVERY_RECONCILE_REQUIRED')
+        ? '请先核对上一轮投递' : '无法恢复此 OpenCode 会话' });
     }
   }
 
@@ -224,14 +256,17 @@ export function ConversationModelMenu(props: Props) {
         <span>执行器默认</span>
       </button> : null}
       {loading ? <p role="status"><BusyIndicator size={14} />读取模型…</p>
-        : failed ? <button type="button" onClick={() => void readOptions()}><RotateCw size={14} aria-hidden="true" /><span>读取失败，重试</span></button>
+        : modelIssue ? <>
+          <p role="status"><CircleAlert size={14} aria-hidden="true" />{modelIssue.message}</p>
+          <button type="button" disabled={props.disabled} onClick={() => void recoverCatalog()}><RotateCw size={14} aria-hidden="true" /><span>{modelIssue.action}</span></button>
+        </>
         : options.length ? options.map(option => <button key={option.id} type="button"
           aria-pressed={option.id === currentId} disabled={props.disabled || locked} title={option.label} onClick={() => choose(option.id)}>
           {option.id === currentId ? <Check size={14} aria-hidden="true" /> : <span aria-hidden="true" />}
           <span>{option.label}</span>
         </button>)
         : <p>{model ? `当前模型 · ${model.model}` : '执行器未提供可选模型'}</p>}
-      {!loading && !failed && locked ? <p>当前轮次结束后可切换模型</p> : null}
+      {!loading && !modelIssue && locked ? <p>当前轮次结束后可切换模型</p> : null}
       {service && props.onOpenServices ? <>
         {serviceStatus ? <p role="status">{selectedService?.name || selectedRoute?.service_id} {serviceStatus}</p> : null}
         {selectedRoute ? <button type="button" onClick={() => void chooseService()} disabled={props.disabled}>

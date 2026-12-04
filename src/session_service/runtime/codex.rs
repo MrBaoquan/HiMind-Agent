@@ -52,6 +52,8 @@ pub(crate) struct Request {
     pub skill_references: Option<Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub service_route: Option<crate::session_service::service_routes::ServiceRoute>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_executor: Option<SessionExecutorBinding>,
 }
 
 const CHANNEL_INTERRUPT: &str = "personal_interrupt_from_channel";
@@ -153,6 +155,7 @@ impl PersonalChatRuntime {
                 execution_access: None,
                 skill_references: None,
                 service_route: None,
+                expected_executor: None,
             },
         )
     }
@@ -171,6 +174,7 @@ impl PersonalChatRuntime {
                 execution_access: None,
                 skill_references: None,
                 service_route: None,
+                expected_executor: None,
             },
         )
     }
@@ -219,6 +223,7 @@ impl PersonalChatRuntime {
                 execution_access: None,
                 skill_references: None,
                 service_route: None,
+                expected_executor: None,
             },
         )
     }
@@ -275,6 +280,7 @@ pub(in crate::session_service) fn create_personal_chat_native(
             execution_access: None,
             skill_references: None,
             service_route: None,
+            expected_executor: None,
         },
     )?;
     created["provider_session_id"]
@@ -1158,6 +1164,7 @@ fn handler_with_runtime(
                     execution_access: None,
                     skill_references: None,
                     service_route: None,
+                    expected_executor: None,
                 };
                 (request, Some(command))
             } else {
@@ -1201,7 +1208,7 @@ fn handler_with_runtime(
                     "supports_workspace_tools":false,"execution_access":"text_suggestions"}));
             }
             return Ok(
-                json!({"provider":PROVIDER,"supports_live_session":true,"supports_event_stream":true,"supports_message_inject":true,"supports_turn_steer":true,"supports_message_queue":false,"supports_interrupt":true,"supports_turn_interrupt":true,"supports_resume":true,"supports_approval":false,"supports_question":false,"supports_artifact":false,"supports_workspace_tools":true,"execution_access":"explicit_session_choice"}),
+                json!({"provider":PROVIDER,"supports_live_session":true,"supports_event_stream":true,"supports_message_inject":true,"supports_turn_steer":true,"supports_message_queue":false,"supports_interrupt":true,"supports_turn_interrupt":true,"supports_resume":true,"supports_approval":false,"supports_question":false,"supports_artifact":false,"supports_workspace_tools":true,"execution_access":"explicit_session_choice","executor_binding":launch.as_ref().map(|launch| &launch.binding)}),
             );
         }
         if matches!(
@@ -1235,6 +1242,10 @@ fn handler_with_runtime(
             request.operation.as_str(),
             "create" | "create-plugin-proposal"
         ) {
+            if let Some(expected) = &request.expected_executor {
+                let actual = launch.as_ref().ok_or("SESSION_EXECUTOR_UNBOUND")?;
+                expected.ensure_matches(&actual.binding)?;
+            }
             if let Some(launch) = &launch {
                 launch.validate_file()?;
             }
@@ -1977,6 +1988,15 @@ fn handler_with_runtime(
                 }
                 if !access.is_native() {
                     params["disabledPluginIds"] = json!(plugins);
+                }
+                if personal.is_none() {
+                    ledger
+                        .record_managed_turn_access(
+                            session_id,
+                            request_id,
+                            access.persisted_value().unwrap_or("text_suggestions"),
+                        )
+                        .map_err(|error| error.to_string())?;
                 }
                 let writable = write_leases
                     .lock()

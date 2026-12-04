@@ -507,6 +507,7 @@ pub(super) mod tests {
             access: "read_only".into(),
             create_request: "reclaim-test".into(),
             first_request: None,
+            approval: None,
             handoff: String::new(),
         };
         ledger

@@ -1,10 +1,18 @@
 //! Queue and create binding reuse the managed session request ledger.
 use super::{invoke_managed, managed_ledger};
-use crate::store::local_runs::{session_segments::SwitchIntent, LocalRunLedger};
+use crate::store::local_runs::{
+    session_segments::{SwitchApproval, SwitchIntent},
+    LocalRunLedger,
+};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::error::Error;
+use std::{
+    collections::HashMap,
+    sync::{LazyLock, Mutex},
+    time::{Duration, Instant},
+};
 
 type ServiceResult<T> = Result<T, Box<dyn Error>>;
 
@@ -14,6 +22,36 @@ struct Selection {
     session_id: String,
     provider: Option<String>,
     handoff: Option<String>,
+    execution_access: Option<String>,
+    preview_token: Option<String>,
+}
+
+struct Preview {
+    issued: Instant,
+    token: String,
+    access: String,
+    approval: SwitchApproval,
+}
+
+static PREVIEWS: LazyLock<Mutex<HashMap<String, Preview>>> = LazyLock::new(Mutex::default);
+const PREVIEW_TTL: Duration = Duration::from_secs(5 * 60);
+
+fn target_accesses(provider: &str) -> &'static [&'static str] {
+    match provider {
+        crate::runtime::PROVIDER_CODEX => &["read_only", "workspace_write", "full_access"],
+        crate::runtime::acp::managed::OPENCODE_PROVIDER => &["read_only", "full_access"],
+        _ => &[],
+    }
+}
+
+fn effective_access(ledger: &LocalRunLedger, id: &str, provider: &str) -> ServiceResult<String> {
+    Ok(ledger.session_execution_access(id)?.unwrap_or_else(|| {
+        if provider == crate::runtime::PROVIDER_CODEX {
+            "text_suggestions".into()
+        } else {
+            "read_only".into()
+        }
+    }))
 }
 
 fn eligible_provider(provider: &str) -> bool {
@@ -97,6 +135,35 @@ fn select(operation: &str, value: Value) -> ServiceResult<Value> {
     if ledger.session_is_deleted(&id)? || ledger.is_plugin_proposal_session(&id)? {
         return Err("SESSION_SWITCH_UNAVAILABLE".into());
     }
+    if operation == "execution-access.select" {
+        if ledger.session_switch(&id)?.is_some() {
+            return Err("SESSION_SWITCH_ALREADY_PENDING".into());
+        }
+        ready(&ledger, &active)?;
+        let access = request
+            .execution_access
+            .as_deref()
+            .ok_or("SESSION_EXECUTION_ACCESS_UNSUPPORTED")?;
+        if !target_accesses(&reference.runtime_provider).contains(&access) {
+            return Err("SESSION_EXECUTION_ACCESS_UNSUPPORTED".into());
+        }
+        if reference.runtime_provider == crate::runtime::PROVIDER_CODEX {
+            ledger.update_codex_native_access(&active, access)?;
+        } else {
+            if super::provider::runtime_repair_required(&ledger, &reference) {
+                super::provider::repair_executor(&reference)?;
+            }
+            super::provider::change_opencode_access(&reference, access)?;
+        }
+        super::changes::notify(&id);
+        return Ok(json!({"execution_access":access}));
+    }
+    if operation == "executor.repair" {
+        if ledger.session_switch(&id)?.is_some() {
+            return Err("SESSION_SWITCH_ALREADY_PENDING".into());
+        }
+        return Ok(super::provider::repair_executor(&reference)?);
+    }
     if operation == "executor.cancel" {
         if let Some(intent) = ledger.session_switch(&id)? {
             if intent
@@ -132,37 +199,88 @@ fn select(operation: &str, value: Value) -> ServiceResult<Value> {
     if !eligible_provider(&reference.runtime_provider) || provider == reference.runtime_provider {
         return Err("SESSION_SWITCH_UNAVAILABLE".into());
     }
-    let access = access(&ledger, &active)?;
-    let accepted = super::provider::creation_access(provider, Some(&access))?;
-    if accepted.as_deref() != Some(&access) {
-        return Err("SESSION_SWITCH_ACCESS_UNSUPPORTED".into());
+    ready(&ledger, &active)?;
+    if ledger.session_switch(&id)?.is_some() {
+        return Err("SESSION_SWITCH_ALREADY_PENDING".into());
     }
+    let source_access = effective_access(&ledger, &active, &reference.runtime_provider)?;
+    let options = target_accesses(provider);
     let workspace = reference
         .workspace_ref
         .as_deref()
         .ok_or("SESSION_WORKSPACE_REQUIRED")?;
-    super::provider::prepare(provider, workspace)?;
     if operation == "executor.preview" {
-        return Ok(
-            json!({"handoff":handoff(&ledger, &id)?,"provider":provider,"access":access,"workspace":workspace}),
+        let mut result = json!({"handoff":handoff(&ledger, &id)?,"provider":provider,
+                                "source_access":source_access,"access_options":options,
+                                "access":null,"preview_token":null,"workspace":workspace});
+        let chosen = request.execution_access.as_deref().or_else(|| {
+            options
+                .contains(&source_access.as_str())
+                .then_some(source_access.as_str())
+        });
+        let Some(chosen) = chosen else {
+            return Ok(result);
+        };
+        if !options.contains(&chosen) {
+            return Err("SESSION_SWITCH_ACCESS_UNSUPPORTED".into());
+        }
+        let target = super::provider::switch_target(provider, workspace, chosen)?;
+        let token = format!("{:032x}", rand::random::<u128>());
+        result["access"] = json!(chosen);
+        result["preview_token"] = json!(token);
+        let mut previews = PREVIEWS.lock().map_err(|_| "SESSION_SWITCH_UNAVAILABLE")?;
+        previews.retain(|_, preview| preview.issued.elapsed() < PREVIEW_TTL);
+        if previews.len() >= 64 {
+            if let Some(oldest) = previews
+                .iter()
+                .min_by_key(|(_, preview)| preview.issued)
+                .map(|(session, _)| session.clone())
+            {
+                previews.remove(&oldest);
+            }
+        }
+        previews.insert(
+            id,
+            Preview {
+                issued: Instant::now(),
+                token,
+                access: chosen.into(),
+                approval: SwitchApproval {
+                    source_session: active,
+                    source_access,
+                    target,
+                },
+            },
         );
-    }
-    if ledger.session_switch(&id)?.is_some() {
-        return Err("SESSION_SWITCH_ALREADY_PENDING".into());
+        return Ok(result);
     }
     let handoff = request.handoff.ok_or("SESSION_SWITCH_HANDOFF_REQUIRED")?;
     if handoff.chars().count() > 6_000 || handoff.contains('\0') {
         return Err("SESSION_SWITCH_HANDOFF_INVALID".into());
     }
+    let mut previews = PREVIEWS.lock().map_err(|_| "SESSION_SWITCH_UNAVAILABLE")?;
+    let preview = previews
+        .get(&id)
+        .filter(|preview| {
+            preview.issued.elapsed() < PREVIEW_TTL
+                && request.preview_token.as_deref() == Some(preview.token.as_str())
+                && request.execution_access.as_deref() == Some(preview.access.as_str())
+                && preview.approval.source_session == active
+                && preview.approval.source_access == source_access
+                && preview.approval.target.instance.provider_id == provider
+        })
+        .ok_or("SESSION_SWITCH_PREVIEW_EXPIRED")?;
     let intent = SwitchIntent {
         provider: provider.into(),
-        access,
+        access: preview.access.clone(),
         from: reference.runtime_provider,
         handoff,
         create_request: format!("switch-{:032x}", rand::random::<u128>()),
         first_request: None,
+        approval: Some(preview.approval.clone()),
     };
     ledger.save_session_switch(&id, Some(&intent))?;
+    previews.remove(&id);
     super::changes::notify(&id);
     Ok(json!({"pending":{"provider":intent.provider}}))
 }
@@ -255,7 +373,20 @@ fn first_send(
         let source = ledger
             .get_public_session_binding(&active)?
             .ok_or("SESSION_NOT_FOUND")?;
-        if source.runtime_provider != intent.from || access(ledger, &active)? != intent.access {
+        let current_access = effective_access(ledger, &active, &source.runtime_provider)?;
+        let expected_source = intent
+            .approval
+            .as_ref()
+            .map_or(intent.access.as_str(), |approved| {
+                approved.source_access.as_str()
+            });
+        if source.runtime_provider != intent.from
+            || current_access != expected_source
+            || intent
+                .approval
+                .as_ref()
+                .is_some_and(|approved| approved.source_session != active)
+        {
             return Err("SESSION_SWITCH_BINDING_CHANGED".into());
         }
         let workspace = source
@@ -267,7 +398,10 @@ fn first_send(
         } else {
             None
         };
-        let result = super::requests::create_with_service(
+        if intent.approval.is_none() && ledger.session_request(&intent.create_request)?.is_none() {
+            return Err("SESSION_SWITCH_PREVIEW_EXPIRED".into());
+        }
+        let result = super::requests::create_with_pinned_executor(
             ledger,
             workspace,
             source.project_id,
@@ -276,6 +410,7 @@ fn first_send(
             Some(&intent.access),
             None,
             route.as_ref(),
+            intent.approval.as_ref().map(|approved| &approved.target),
         )
         .map_err(|error| format!("SESSION_SWITCH_CREATE_PENDING:{error}"))?;
         active = result["session"]["session_id"]
@@ -442,18 +577,44 @@ pub(super) fn invoke(operation: &str, value: &Value) -> ServiceResult<Value> {
         if let Some(intent) = ledger.session_switch(root)? {
             return first_send(&ledger, root, active, intent, value);
         }
+        if let Some(reference) = ledger.get_public_session_binding(&active)? {
+            if super::provider::runtime_repair_required(&ledger, &reference) {
+                super::provider::repair_executor(&reference)?;
+            }
+        }
     }
     if operation == "managed_get" {
         let mut result = routed(operation, root, &active, value)?;
         let pending = ledger.session_switch(root)?;
         result["service_accepted_request"] = json!(ledger.session_service_accepted_request(root)?);
+        let provider = result["session"]["runtime_provider"]
+            .as_str()
+            .unwrap_or_default();
+        let editable = match provider {
+            crate::runtime::PROVIDER_CODEX => {
+                access(&ledger, &active).is_ok()
+                    && ledger.session_executor_binding(&active)?.is_some()
+            }
+            crate::runtime::acp::managed::OPENCODE_PROVIDER => result["executor"]["binding"]
+                ["version"]["reported_version"]
+                .as_str()
+                .is_some_and(crate::runtime::acp::managed::supports_opencode_access_change),
+            _ => false,
+        };
+        if editable
+            && !ledger.is_plugin_proposal_session(root)?
+            && !ledger.session_is_deleted(root)?
+        {
+            result["runtime_capabilities"]["editable_execution_access"] =
+                json!(target_accesses(provider));
+        }
         if eligible_provider(
             result["session"]["runtime_provider"]
                 .as_str()
                 .unwrap_or_default(),
         ) {
             result["executor_switch"] = json!({
-                "available": access(&ledger, &active).is_ok(),
+                "available": !ledger.is_plugin_proposal_session(root)? && !ledger.session_is_deleted(root)?,
                 "pending":pending.as_ref().map(|intent| {
                     let reconcile = ledger.session_request(&intent.create_request).ok().flatten()
                         .filter(|record| matches!(record.state.as_str(), "prepared" | "indeterminate"))
@@ -506,8 +667,11 @@ mod tests {
             handoff: "Preserve the approved workspace scope.".into(),
             create_request: "pending-switch-fixture".into(),
             first_request: None,
+            approval: None,
         };
-        ledger.save_session_switch(&session.session_id, Some(&intent)).unwrap();
+        ledger
+            .save_session_switch(&session.session_id, Some(&intent))
+            .unwrap();
         let mut event = SessionRuntimeEvent {
             runtime_provider: session.runtime_provider.clone(),
             provider_session_id: session.provider_session_id.clone(),
@@ -523,7 +687,11 @@ mod tests {
         drop(ledger);
         let ledger = LocalRunLedger::new(path);
         assert_eq!(
-            ledger.session_switch(&session.session_id).unwrap().unwrap().create_request,
+            ledger
+                .session_switch(&session.session_id)
+                .unwrap()
+                .unwrap()
+                .create_request,
             intent.create_request
         );
         assert!(ready(&ledger, &session.session_id).is_err());
@@ -537,9 +705,14 @@ mod tests {
         event.payload["outcome"] = json!("succeeded");
         ledger.append_session_event(&event).unwrap();
         assert!(ready(&ledger, &session.session_id).is_ok());
-        ledger.pause_managed_session_inbox(&session.session_id, "outcome_unknown").unwrap();
+        ledger
+            .pause_managed_session_inbox(&session.session_id, "outcome_unknown")
+            .unwrap();
         assert!(ready(&ledger, &session.session_id).is_err());
-        assert!(ledger.current_session_segment(&session.session_id).unwrap().is_none());
+        assert!(ledger
+            .current_session_segment(&session.session_id)
+            .unwrap()
+            .is_none());
         std::fs::remove_dir_all(directory).unwrap();
     }
 }

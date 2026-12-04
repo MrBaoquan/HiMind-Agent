@@ -89,8 +89,8 @@ mod session_executor_tests;
 mod session_request_results;
 mod session_result_catalog;
 pub(crate) mod session_segments;
-mod session_window;
 mod session_service_routes;
+mod session_window;
 mod session_work_catalog;
 pub(crate) mod weixin_interrupt_grants;
 pub(crate) mod weixin_provisioning;
@@ -416,11 +416,18 @@ impl LocalRunLedger {
         &self,
         session_id: &str,
     ) -> Result<Option<String>, Box<dyn Error>> {
-        let value: Option<(String,String)> = self.connection()?.query_row(
-            "SELECT a.execution_access,s.runtime_provider FROM managed_session_execution_access a
-             JOIN managed_sessions s ON s.session_id=a.session_id WHERE a.session_id=?1",
-            params![session_id], |row| Ok((row.get(0)?,row.get(1)?)),
-        ).optional()?;
+        let value: Option<(String, String)> = self
+            .connection()?
+            .query_row(
+                "SELECT COALESCE(p.execution_access,a.execution_access),s.runtime_provider
+             FROM managed_sessions s
+             LEFT JOIN managed_session_execution_access a ON a.session_id=s.session_id
+             LEFT JOIN managed_session_next_access p ON p.session_id=s.session_id
+             WHERE s.session_id=?1 AND COALESCE(p.execution_access,a.execution_access) IS NOT NULL",
+                params![session_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?;
         match value {
             None => Ok(None),
             Some((access, provider))
@@ -2148,6 +2155,23 @@ fn initialize_schema(connection: &Connection) -> Result<(), Box<dyn Error>> {
          CREATE TABLE IF NOT EXISTS managed_session_executors(
             session_id TEXT PRIMARY KEY REFERENCES managed_sessions(session_id) ON DELETE CASCADE,
             binding_json TEXT NOT NULL
+         );
+         CREATE TABLE IF NOT EXISTS managed_session_next_access(
+            session_id TEXT PRIMARY KEY REFERENCES managed_sessions(session_id) ON DELETE CASCADE,
+            execution_access TEXT NOT NULL CHECK(execution_access IN ('read_only','workspace_write','full_access'))
+         );
+         CREATE TABLE IF NOT EXISTS managed_session_access_changes(
+            id INTEGER PRIMARY KEY,
+            session_id TEXT NOT NULL REFERENCES managed_sessions(session_id) ON DELETE CASCADE,
+            previous_access TEXT NOT NULL,
+            execution_access TEXT NOT NULL,
+            changed_at TEXT NOT NULL
+         );
+         CREATE TABLE IF NOT EXISTS managed_session_turn_access(
+            session_id TEXT NOT NULL REFERENCES managed_sessions(session_id) ON DELETE CASCADE,
+            provider_request_id TEXT NOT NULL,
+            execution_access TEXT NOT NULL,
+            PRIMARY KEY(session_id,provider_request_id)
          );
          CREATE TABLE IF NOT EXISTS managed_session_organization(
             session_id TEXT PRIMARY KEY REFERENCES managed_sessions(session_id) ON DELETE CASCADE,

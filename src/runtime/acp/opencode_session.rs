@@ -1,4 +1,4 @@
-//! OpenCode 2.4.2's native session API binds permissions before ACP resumes it.
+//! OpenCode's native session API binds permissions before ACP resumes it.
 //! The local server is private to this request and exits before ACP resumes.
 use super::{launch::Executable, managed::ExecutionAccess, process, AcpProfile};
 use crate::runtime::owned_tree::OwnedTree;
@@ -183,10 +183,35 @@ impl Server {
         started: Instant,
         timeout: Duration,
     ) -> Result<Value, Box<dyn Error>> {
+        let method = if body.is_some() {
+            reqwest::Method::POST
+        } else {
+            reqwest::Method::GET
+        };
+        let mut response = self.exchange(method, route, body, started, timeout)?;
+        let mut bytes = Vec::new();
+        (&mut response)
+            .take(MAX_DOCUMENT + 1)
+            .read_to_end(&mut bytes)?;
+        if bytes.len() as u64 > MAX_DOCUMENT {
+            return Err("OPENCODE_SERVER_RESPONSE_TOO_LARGE".into());
+        }
+        Ok(serde_json::from_slice(&bytes)?)
+    }
+
+    fn exchange(
+        &self,
+        method: reqwest::Method,
+        route: &str,
+        body: Option<&Value>,
+        started: Instant,
+        timeout: Duration,
+    ) -> Result<reqwest::blocking::Response, Box<dyn Error>> {
         let url = self.endpoint.join(route)?;
-        let mut response = match body {
-            Some(body) => self.client.post(url).json(body),
-            None => self.client.get(url),
+        let request = self.client.request(method, url);
+        let response = match body {
+            Some(body) => request.json(body),
+            None => request,
         }
         .basic_auth(SERVER_USERNAME, Some(&self.password))
         .timeout(REQUEST_WAIT.min(timeout.saturating_sub(started.elapsed())))
@@ -205,14 +230,7 @@ impl Server {
         if !response.status().is_success() {
             return Err("OPENCODE_SERVER_RESPONSE_REJECTED".into());
         }
-        let mut bytes = Vec::new();
-        (&mut response)
-            .take(MAX_DOCUMENT + 1)
-            .read_to_end(&mut bytes)?;
-        if bytes.len() as u64 > MAX_DOCUMENT {
-            return Err("OPENCODE_SERVER_RESPONSE_TOO_LARGE".into());
-        }
-        Ok(serde_json::from_slice(&bytes)?)
+        Ok(response)
     }
 
     fn confirm_authentication(
@@ -487,6 +505,14 @@ pub(super) fn prepare(
 pub(super) enum Session<'a> {
     New(&'a str),
     Existing(&'a str),
+    ChangeAccess {
+        id: &'a str,
+        previous: ExecutionAccess,
+    },
+}
+
+pub(super) fn supports_access_change(version: &str) -> bool {
+    version == "2.4.4"
 }
 
 fn checked_id(id: &str) -> Result<&str, &'static str> {
@@ -511,10 +537,35 @@ pub(super) fn bind(
     timeout: Duration,
     canceled: &mut dyn FnMut() -> Result<bool, Box<dyn Error>>,
 ) -> Result<String, Box<dyn Error>> {
+    bind_versioned(
+        executable, template, workspace, access, prompt, session, started, timeout, canceled,
+        "2.4.2",
+    )
+}
+
+pub(super) fn bind_versioned(
+    executable: &Executable,
+    template: &Command,
+    workspace: &Path,
+    access: ExecutionAccess,
+    prompt: bool,
+    session: Session<'_>,
+    started: Instant,
+    timeout: Duration,
+    canceled: &mut dyn FnMut() -> Result<bool, Box<dyn Error>>,
+    observed_version: &str,
+) -> Result<String, Box<dyn Error>> {
     let rules = permissions(access, prompt)?;
     let expected_workspace = workspace.canonicalize()?;
-    if let Session::Existing(id) = session {
-        checked_id(id)?;
+    match session {
+        Session::Existing(id) | Session::ChangeAccess { id, .. } => {
+            checked_id(id)?;
+        }
+        Session::New(_) => {}
+    }
+    if matches!(session, Session::ChangeAccess { .. }) && !supports_access_change(observed_version)
+    {
+        return Err("OPENCODE_SESSION_ACCESS_UPDATE_UNSUPPORTED".into());
     }
     require_active(canceled, started, timeout)?;
     let mut server = Server::start(executable, template, workspace, canceled, started, timeout)?;
@@ -522,7 +573,7 @@ pub(super) fn bind(
         require_active(canceled, started, timeout)?;
         let info = server.request("/api/info", None, started, timeout)?;
         let server_pid = info["pid"].as_u64().and_then(|pid| u32::try_from(pid).ok());
-        if info["version"] != "2.4.2"
+        if info["version"] != observed_version
             || !server_pid
                 .is_some_and(|pid| pid == server.child.id() || server.tree.contains_pid(pid))
         {
@@ -533,6 +584,26 @@ pub(super) fn bind(
         require_active(canceled, started, timeout)?;
         let id = match session {
             Session::Existing(id) => id.to_owned(),
+            Session::ChangeAccess { id, previous } => {
+                let route = format!("/api/session/{id}");
+                let observed = server.request(&route, None, started, timeout)?;
+                if check_session(&observed, id, &expected_workspace, &rules).is_err() {
+                    let previous_rules = permissions(previous, prompt)?;
+                    check_session(&observed, id, &expected_workspace, &previous_rules)?;
+                    require_active(canceled, started, timeout)?;
+                    let changed = server.exchange(
+                        reqwest::Method::PATCH,
+                        &route,
+                        Some(&json!({"permissions":rules})),
+                        started,
+                        timeout,
+                    )?;
+                    if changed.status() != reqwest::StatusCode::NO_CONTENT {
+                        return Err("OPENCODE_SESSION_ACCESS_UPDATE_UNCONFIRMED".into());
+                    }
+                }
+                id.to_owned()
+            }
             Session::New(title) => {
                 let created = server.request(
                     "/api/session",

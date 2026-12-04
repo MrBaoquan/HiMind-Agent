@@ -108,27 +108,42 @@ impl LocalRunLedger {
         mut visit: impl FnMut(SessionRuntimeReference, CatalogSummary) -> Result<(), Box<dyn Error>>,
     ) -> Result<usize, Box<dyn Error>> {
         self.visit_catalog_rows(
-            limit, offset, project_ids, workspace, query, archived, deleted, completed, false,
+            limit,
+            offset,
+            project_ids,
+            workspace,
+            query,
+            archived,
+            deleted,
+            completed,
+            false,
             |row| {
                 let reference = SessionRuntimeReference {
                     session_id: row.get(0)?,
                     runtime_provider: row.get(1)?,
                     provider_session_id: row.get(2)?,
                     history_session_id: row.get(3)?,
-                    workspace_ref: row.get::<_, String>(4).map(|s| (!s.is_empty()).then_some(s))?,
-                    project_id: row.get::<_, String>(5).map(|s| (!s.is_empty()).then_some(s))?,
+                    workspace_ref: row
+                        .get::<_, String>(4)
+                        .map(|s| (!s.is_empty()).then_some(s))?,
+                    project_id: row
+                        .get::<_, String>(5)
+                        .map(|s| (!s.is_empty()).then_some(s))?,
                 };
                 reference.validate().map_err(std::io::Error::other)?;
-                visit(reference, CatalogSummary {
-                    title: row.get(8)?,
-                    created_at: row.get(6)?,
-                    updated_at: row.get(7)?,
-                    pinned: row.get(9)?,
-                    archived: row.get(10)?,
-                    deleted,
-                    custom_title: row.get(11)?,
-                    completed: row.get(12)?,
-                })
+                visit(
+                    reference,
+                    CatalogSummary {
+                        title: row.get(8)?,
+                        created_at: row.get(6)?,
+                        updated_at: row.get(7)?,
+                        pinned: row.get(9)?,
+                        archived: row.get(10)?,
+                        deleted,
+                        custom_title: row.get(11)?,
+                        completed: row.get(12)?,
+                    },
+                )
             },
         )
     }
@@ -140,7 +155,15 @@ impl LocalRunLedger {
     ) -> Result<usize, Box<dyn Error>> {
         use rusqlite::types::ValueRef;
         self.visit_catalog_rows(
-            usize::MAX, 0, project_ids, None, None, Some(false), false, None, true,
+            usize::MAX,
+            0,
+            project_ids,
+            None,
+            None,
+            Some(false),
+            false,
+            None,
+            true,
             |row| {
                 let history = match row.get_ref(3)? {
                     ValueRef::Null => None,
@@ -155,7 +178,8 @@ impl LocalRunLedger {
                     history,
                     (!workspace.is_empty()).then_some(workspace),
                     (!project.is_empty()).then_some(project),
-                ).map_err(std::io::Error::other)?;
+                )
+                .map_err(std::io::Error::other)?;
                 visit(row.get_ref(6)?.as_str()?)
             },
         )
@@ -563,10 +587,12 @@ fn organization_idle(tx: &rusqlite::Transaction<'_>, id: &str) -> Result<bool, B
         return Ok(false);
     }
     {
-        let mut segments = tx.prepare("SELECT internal_id FROM managed_session_segments WHERE root_id=?1")?;
+        let mut segments =
+            tx.prepare("SELECT internal_id FROM managed_session_segments WHERE root_id=?1")?;
         for segment in segments.query_map([id], |row| row.get::<_, String>(0))? {
             let segment = segment?;
-            let state = session_window::turn_state(tx, &segment, session_window::head(tx, &segment)?)?;
+            let state =
+                session_window::turn_state(tx, &segment, session_window::head(tx, &segment)?)?;
             if state["active_turn"] != "" || state["outcome_detail"] == "unknown" {
                 return Ok(false);
             }
@@ -630,12 +656,12 @@ mod tests {
                     handoff: String::new(),
                     create_request: "delete-segment-bind".into(),
                     first_request: None,
+                    approval: None,
                 },
             )
             .unwrap();
-        let delete = || ledger.update_session_organization(
-            &root.session_id, None, None, None, Some(true)
-        );
+        let delete =
+            || ledger.update_session_organization(&root.session_id, None, None, None, Some(true));
         ledger
             .enqueue_managed_session_message(
                 &segment.session_id,
@@ -686,8 +712,9 @@ mod tests {
         assert!(ledger.organize_completed_session(id, false).unwrap());
         use crate::session_service::runtime::codex_images;
         use base64::Engine;
-        let png = base64::engine::general_purpose::STANDARD
-            .encode(include_bytes!("../../../docs/ui-reviews/conversation-v03/sample-build.png"));
+        let png = base64::engine::general_purpose::STANDARD.encode(include_bytes!(
+            "../../../docs/ui-reviews/conversation-v03/sample-build.png"
+        ));
         let image = codex_images::paste(id, &png).unwrap();
         assert!(!ledger.session_workspace_idle(id).unwrap());
         assert!(!ledger.organize_completed_session(id, false).unwrap());

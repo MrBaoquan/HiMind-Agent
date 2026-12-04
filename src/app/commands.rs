@@ -2926,28 +2926,30 @@ pub(crate) fn save_acp_runtime_profile(
     version: String,
     permission_policy: String,
     enabled: bool,
+    follow_desktop_updates: Option<bool>,
 ) -> Result<serde_json::Value, String> {
     // 桌面端表单当前不编辑环境变量，保存时保留既有配置，避免 UI 一次编辑把
     // 通过 CLI / 分发写入的 env 抹掉。
-    let environment = crate::store::acp_profiles::list()
-        .ok()
-        .and_then(|profiles| {
-            let target = crate::store::acp_profiles::normalize_provider_id(&provider_id);
-            profiles
-                .into_iter()
-                .find(|profile| profile.provider_id == target)
-                .map(|profile| profile.env)
-        })
-        .unwrap_or_default();
+    let target = crate::store::acp_profiles::normalize_provider_id(&provider_id);
+    let previous = crate::store::acp_profiles::list()
+        .map_err(|error| error.to_string())?
+        .into_iter()
+        .find(|profile| profile.provider_id == target);
+    let follow_desktop_updates = follow_desktop_updates.or_else(|| {
+        previous
+            .as_ref()
+            .and_then(|profile| profile.follow_desktop_updates)
+    });
     let profile =
         crate::store::acp_profiles::upsert(crate::store::acp_profiles::AcpRuntimeProfileRecord {
             provider_id,
             display_name,
             executable,
             args,
-            env: environment,
+            env: previous.map(|profile| profile.env).unwrap_or_default(),
             version,
             permission_policy,
+            follow_desktop_updates,
             enabled,
         })
         .map_err(|error| error.to_string())?;

@@ -147,25 +147,71 @@ impl Launch {
         existing: Option<&str>,
         deadline: Instant,
     ) -> Result<String, String> {
+        self.opencode_session_policy(
+            workspace,
+            access,
+            existing.map_or(
+                opencode_session::Session::New("HiMind Session"),
+                opencode_session::Session::Existing,
+            ),
+            deadline,
+        )
+    }
+
+    pub(crate) fn change_opencode_session_access(
+        &self,
+        workspace: &Path,
+        id: &str,
+        previous: ExecutionAccess,
+        access: ExecutionAccess,
+        deadline: Instant,
+    ) -> Result<(), String> {
+        self.opencode_session_policy(
+            workspace,
+            access,
+            opencode_session::Session::ChangeAccess { id, previous },
+            deadline,
+        )
+        .map(|_| ())
+    }
+
+    fn opencode_session_policy(
+        &self,
+        workspace: &Path,
+        access: ExecutionAccess,
+        session: opencode_session::Session<'_>,
+        deadline: Instant,
+    ) -> Result<String, String> {
         let started = Instant::now();
-        let result = opencode_session::bind(
+        let observed_version = self
+            .binding
+            .version
+            .reported_version
+            .as_deref()
+            .ok_or("OPENCODE_SESSION_POLICY_UNAVAILABLE")?;
+        let result = opencode_session::bind_versioned(
             &self.executable,
             &self.command,
             workspace,
             access,
             self.prompt_for_permissions,
-            existing.map_or(opencode_session::Session::New("HiMind Session"), |id| {
-                opencode_session::Session::Existing(id)
-            }),
+            session,
             started,
             deadline.saturating_duration_since(started),
             &mut || Ok(false),
+            observed_version,
         );
         result.map_err(|error| {
             match error.to_string().as_str() {
                 "OPENCODE_SESSION_ID_INVALID"
                 | "OPENCODE_SESSION_NOT_FOUND"
                 | "OPENCODE_SESSION_BINDING_UNCONFIRMED" => "OPENCODE_SESSION_BINDING_UNCONFIRMED",
+                "OPENCODE_SESSION_ACCESS_UPDATE_UNSUPPORTED" => {
+                    "OPENCODE_SESSION_ACCESS_UPDATE_UNSUPPORTED"
+                }
+                "OPENCODE_SESSION_ACCESS_UPDATE_UNCONFIRMED" => {
+                    "OPENCODE_SESSION_ACCESS_UPDATE_UNCONFIRMED"
+                }
                 "OPENCODE_SESSION_PREPARATION_TIMED_OUT" | "OPENCODE_SERVER_REQUEST_TIMED_OUT" => {
                     "OPENCODE_SESSION_POLICY_TIMED_OUT"
                 }

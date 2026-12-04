@@ -3226,6 +3226,7 @@ fn run_acp_profile_cli(arguments: &[String]) -> Result<(), Box<dyn Error>> {
                     env: environment,
                     version,
                     permission_policy,
+                    follow_desktop_updates: None,
                     enabled,
                 },
             )?;

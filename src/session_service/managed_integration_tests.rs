@@ -823,7 +823,9 @@ fn isolated_native_executor_switch_keeps_conversation_and_first_request_identity
     assert!(fixture.is_absolute() && codex_home.starts_with(&fixture));
     assert!(codex_home.join("config.toml").is_file());
     let model_config = std::env::var("OPENCODE_CONFIG_CONTENT").unwrap();
-    assert!(model_config.contains("http://127.0.0.1:") && model_config.contains("fixture/himind-probe"));
+    assert!(
+        model_config.contains("http://127.0.0.1:") && model_config.contains("fixture/himind-probe")
+    );
     let executable = std::env::var("HIMIND_SWITCH_OPENCODE_EXE").unwrap();
     let interaction_mode = std::env::var("HIMIND_SWITCH_WAIT_INPUT").unwrap_or_default();
     let approval = interaction_mode == "approval";
@@ -832,20 +834,39 @@ fn isolated_native_executor_switch_keeps_conversation_and_first_request_identity
     let opencode = crate::runtime::acp::managed::OPENCODE_PROVIDER;
     let codex = crate::runtime::PROVIDER_CODEX;
     environment.set("HIMIND_ACP_STDIO_PROFILES_JSON", "{}".into());
-    let workspace = crate::workspace_registry::normalize_path(&environment.root.to_string_lossy()).unwrap();
-    let created = invoke("managed_create", &json!({
-        "workspace_root":workspace,"runtime_provider":codex,
-        "execution_access":if approval { "workspace_write" } else { "read_only" },
-        "request_id":"fixture-dialogue-create"
-    })).unwrap();
+    let workspace =
+        crate::workspace_registry::normalize_path(&environment.root.to_string_lossy()).unwrap();
+    let created = invoke(
+        "managed_create",
+        &json!({
+            "workspace_root":workspace,"runtime_provider":codex,
+            "execution_access":if approval { "workspace_write" } else { "read_only" },
+            "request_id":"fixture-dialogue-create"
+        }),
+    )
+    .unwrap();
     let root = created["session"]["session_id"].as_str().unwrap();
     let ledger = LocalRunLedger::open_default().unwrap();
-    let select = |operation, provider, handoff: Option<&str>| {
-        super::switch_executor::selection(operation, json!({
-            "session_id":root,"provider":provider,"handoff":handoff
-        }))
+    let preview = |provider| {
+        super::switch_executor::selection(
+            "executor.preview",
+            json!({
+                "session_id":root,"provider":provider
+            }),
+        )
     };
-    assert!(select("executor.preview", opencode, None).is_err());
+    let confirm = |provider, handoff: &str, proof: &Value| {
+        super::switch_executor::selection(
+            "executor.select",
+            json!({
+                "session_id":root,"provider":provider,"handoff":handoff,
+                "execution_access":proof["access"],"preview_token":proof["preview_token"]
+            }),
+        )
+    };
+    if !approval {
+        assert!(preview(opencode).is_err());
+    }
     assert!(ledger.session_switch(root).unwrap().is_none());
     acp_profiles::upsert(AcpRuntimeProfileRecord {
         provider_id: opencode.into(),
@@ -855,11 +876,16 @@ fn isolated_native_executor_switch_keeps_conversation_and_first_request_identity
         env: Default::default(),
         version: "2.4.4".into(),
         permission_policy: "prompt".into(),
+        follow_desktop_updates: None,
         enabled: true,
-    }).unwrap();
+    })
+    .unwrap();
 
     let enqueue = |request, content| {
-        invoke("managed_send", &json!({"session_id":root,"request_id":request,"content":content}))
+        invoke(
+            "managed_send",
+            &json!({"session_id":root,"request_id":request,"content":content}),
+        )
     };
     let finish = |segment: &str, request: &str| {
         advance_conversation(segment).unwrap();
@@ -878,28 +904,43 @@ fn isolated_native_executor_switch_keeps_conversation_and_first_request_identity
         }
     };
     if approval {
-        enqueue("fixture-original", "Run the single isolated approval command.").unwrap();
+        enqueue(
+            "fixture-original",
+            "Run the single isolated approval command.",
+        )
+        .unwrap();
         advance_conversation(root).unwrap();
         let deadline = Instant::now() + Duration::from_secs(30);
         let (turn, interaction) = loop {
             let state = ledger.session_turn_state(root).unwrap();
-            if let Some(turn) = state["active_turn"].as_str().filter(|turn| !turn.is_empty()) {
-                if let Ok(items) = super::runtime::codex::question_snapshot(&workspace, root, turn) {
+            if let Some(turn) = state["active_turn"]
+                .as_str()
+                .filter(|turn| !turn.is_empty())
+            {
+                if let Ok(items) = super::runtime::codex::question_snapshot(&workspace, root, turn)
+                {
                     if let Some(id) = items[0]["id"].as_str() {
                         let detail = items[0]["approval"]["detail"].as_str().unwrap();
-                        assert!(detail.contains("HIMIND_SWITCH_APPROVAL_FIXTURE"), "{detail}");
+                        assert!(
+                            detail.contains("HIMIND_SWITCH_APPROVAL_FIXTURE"),
+                            "{detail}"
+                        );
                         break (turn.to_owned(), id.to_owned());
                     }
                 }
             }
-            assert!(state["outcome"] != "turn.failed" && Instant::now() < deadline, "{state}");
+            assert!(
+                state["outcome"] != "turn.failed" && Instant::now() < deadline,
+                "{state}"
+            );
             std::thread::sleep(Duration::from_millis(50));
         };
         let reopened = LocalRunLedger::new(ledger.path().to_path_buf());
-        assert_eq!(reopened.session_turn_state(root).unwrap()["active_turn"], turn);
-        let error = select("executor.select", opencode, Some("Fixture approval remains with Codex."))
-            .unwrap_err();
-        assert_eq!(error, "OPENCODE_WORKSPACE_SANDBOX_UNAVAILABLE");
+        assert_eq!(
+            reopened.session_turn_state(root).unwrap()["active_turn"],
+            turn
+        );
+        assert_eq!(preview(opencode).unwrap_err(), "SESSION_SWITCH_DRAIN_QUEUE");
         assert!(reopened.session_switch(root).unwrap().is_none());
         assert!(reopened.current_session_segment(root).unwrap().is_none());
         let mut answer = json!({
@@ -912,18 +953,22 @@ fn isolated_native_executor_switch_keeps_conversation_and_first_request_identity
         assert_eq!(control(answer.clone()).unwrap()["submitted"], true);
         assert!(control(answer).is_err());
         finish(root, "fixture-original");
-        assert_eq!(reopened.session_execution_access(root).unwrap().as_deref(), Some("workspace_write"));
+        assert_eq!(
+            reopened.session_execution_access(root).unwrap().as_deref(),
+            Some("workspace_write")
+        );
         let completed = reopened.list_session_events(root, 0, 100).unwrap().0;
-        assert_eq!(completed.iter().filter(|row| row.event.event_type == "turn.completed").count(), 1);
+        assert_eq!(
+            completed
+                .iter()
+                .filter(|row| row.event.event_type == "turn.completed")
+                .count(),
+            1
+        );
         return;
     }
     enqueue("fixture-original", "Reply from the original thread.").unwrap();
-    let preview = select("executor.preview", opencode, None).unwrap();
-    assert_eq!(preview["access"], "read_only");
-    assert_eq!(preview["workspace"], workspace);
-    select("executor.select", opencode, Some("Confirmed context for OpenCode.")).unwrap();
-    assert!(enqueue("fixture-switch-to-open", "Reply through OpenCode.")
-        .unwrap_err().to_string().contains("SESSION_SWITCH_DRAIN_QUEUE"));
+    assert_eq!(preview(opencode).unwrap_err(), "SESSION_SWITCH_DRAIN_QUEUE");
     assert!(ledger.current_session_segment(root).unwrap().is_none());
     if interaction_mode == "question" {
         advance_conversation(root).unwrap();
@@ -932,7 +977,8 @@ fn isolated_native_executor_switch_keeps_conversation_and_first_request_identity
             let state = ledger.session_turn_state(root).unwrap();
             let turn = state["active_turn"].as_str().unwrap();
             if !turn.is_empty() {
-                if let Ok(items) = super::runtime::codex::question_snapshot(&workspace, root, turn) {
+                if let Ok(items) = super::runtime::codex::question_snapshot(&workspace, root, turn)
+                {
                     if let Some(id) = items[0]["id"].as_str() {
                         assert_eq!(items[0]["questions"][0]["id"], "fixture_direction");
                         break (turn.to_string(), id.to_string());
@@ -943,35 +989,72 @@ fn isolated_native_executor_switch_keeps_conversation_and_first_request_identity
             std::thread::sleep(Duration::from_millis(50));
         };
         let reopened = LocalRunLedger::new(ledger.path().to_path_buf());
-        assert_eq!(reopened.session_switch(root).unwrap().unwrap().provider, opencode);
-        assert_eq!(reopened.session_turn_state(root).unwrap()["active_turn"], turn);
-        assert!(enqueue("fixture-switch-to-open", "Reply through OpenCode.")
-            .unwrap_err().to_string().contains("SESSION_SWITCH_DRAIN_QUEUE"));
+        assert!(reopened.session_switch(root).unwrap().is_none());
+        assert_eq!(
+            reopened.session_turn_state(root).unwrap()["active_turn"],
+            turn
+        );
+        assert_eq!(preview(opencode).unwrap_err(), "SESSION_SWITCH_DRAIN_QUEUE");
         assert!(reopened.current_session_segment(root).unwrap().is_none());
-        super::runtime::codex::question_control(&workspace, json!({
-            "operation":"question.answer","session_id":root,"turn_id":turn,
-            "interaction_id":interaction,"answers":{"fixture_direction":"Current workspace"}
-        })).unwrap();
+        super::runtime::codex::question_control(
+            &workspace,
+            json!({
+                "operation":"question.answer","session_id":root,"turn_id":turn,
+                "interaction_id":interaction,"answers":{"fixture_direction":"Current workspace"}
+            }),
+        )
+        .unwrap();
     }
     finish(root, "fixture-original");
+    let open_preview = preview(opencode).unwrap();
+    assert_eq!(open_preview["access"], "read_only");
+    assert_eq!(open_preview["workspace"], workspace);
+    assert!(confirm(
+        opencode,
+        "Unconfirmed context.",
+        &json!({"access":"full_access","preview_token":open_preview["preview_token"]})
+    )
+    .is_err());
+    confirm(opencode, "Confirmed context for OpenCode.", &open_preview).unwrap();
 
     for (provider, request, prompt) in [
-        (opencode, "fixture-switch-to-open", "Reply through OpenCode."),
-        (codex, "fixture-switch-back-to-codex", "Reply through the new Codex thread."),
+        (
+            opencode,
+            "fixture-switch-to-open",
+            "Reply through OpenCode.",
+        ),
+        (
+            codex,
+            "fixture-switch-back-to-codex",
+            "Reply through the new Codex thread.",
+        ),
     ] {
         if provider == codex {
-            select("executor.select", codex, Some("Confirmed context for Codex.")).unwrap();
+            let codex_preview = preview(codex).unwrap();
+            confirm(codex, "Confirmed context for Codex.", &codex_preview).unwrap();
         }
         let admission = enqueue(request, prompt).unwrap();
         assert_eq!(admission["session"]["session_id"], root);
         let segment = ledger.current_session_segment(root).unwrap().unwrap();
-        let reference = ledger.get_public_session_binding(&segment).unwrap().unwrap();
+        let reference = ledger
+            .get_public_session_binding(&segment)
+            .unwrap()
+            .unwrap();
         assert_eq!(reference.runtime_provider, provider);
         assert_eq!(reference.workspace_ref.as_deref(), Some(workspace.as_str()));
-        assert_eq!(ledger.session_execution_access(&segment).unwrap().as_deref(), Some("read_only"));
+        assert_eq!(
+            ledger
+                .session_execution_access(&segment)
+                .unwrap()
+                .as_deref(),
+            Some("read_only")
+        );
         finish(&segment, request);
         let replay = enqueue(request, prompt).unwrap();
-        assert_eq!(replay["inbox_item"]["item_id"], admission["inbox_item"]["item_id"]);
+        assert_eq!(
+            replay["inbox_item"]["item_id"],
+            admission["inbox_item"]["item_id"]
+        );
         assert!(enqueue(request, "Changed text for an existing request.").is_err());
     }
     let reopened = LocalRunLedger::open_default().unwrap();
@@ -979,18 +1062,36 @@ fn isolated_native_executor_switch_keeps_conversation_and_first_request_identity
     assert_eq!(segments.len(), 2);
     assert_eq!(segments[0]["provider"], opencode);
     assert_eq!(segments[1]["provider"], codex);
-    assert_ne!(segments[1]["native_session_id"], created["session"]["provider_session_id"]);
+    assert_ne!(
+        segments[1]["native_session_id"],
+        created["session"]["provider_session_id"]
+    );
     let events = reopened.list_session_events(root, 0, 100).unwrap().0;
-    assert_eq!(events.iter().filter(|row| row.event.event_type == "host.executor.switched").count(), 2);
-    assert_eq!(events.iter().filter(|row| row.event.event_type == "turn.completed").count(), 3);
-    assert_eq!(invoke("managed_get", &json!({"session_id":root})).unwrap()["session"]["session_id"], root);
+    assert_eq!(
+        events
+            .iter()
+            .filter(|row| row.event.event_type == "host.executor.switched")
+            .count(),
+        2
+    );
+    assert_eq!(
+        events
+            .iter()
+            .filter(|row| row.event.event_type == "turn.completed")
+            .count(),
+        3
+    );
+    assert_eq!(
+        invoke("managed_get", &json!({"session_id":root})).unwrap()["session"]["session_id"],
+        root
+    );
 }
 
 #[test]
 #[ignore = "uses an isolated Codex app-server profile with a loopback image endpoint"]
 fn isolated_native_codex_image_recovers_on_the_bound_route() {
-    use base64::Engine as _;
     use crate::store::{ai_services, local_runs::LocalRunLedger};
+    use base64::Engine as _;
 
     let fixture = PathBuf::from(std::env::var_os("HIMIND_IMAGE_FIXTURE").expect("fixture root"));
     let codex_home = PathBuf::from(std::env::var_os("CODEX_HOME").expect("isolated Codex profile"));
@@ -998,7 +1099,8 @@ fn isolated_native_codex_image_recovers_on_the_bound_route() {
     assert!(fixture.is_absolute() && codex_home.starts_with(&fixture));
     assert!(endpoint.starts_with("http://127.0.0.1:") && codex_home.join("config.toml").is_file());
     let environment = Environment::new();
-    let workspace = crate::workspace_registry::normalize_path(&environment.root.to_string_lossy()).unwrap();
+    let workspace =
+        crate::workspace_registry::normalize_path(&environment.root.to_string_lossy()).unwrap();
     for (service, model) in [
         ("image-unsupported", "fixture-image-unsupported"),
         ("image-supported", "fixture-image-supported"),
@@ -1009,16 +1111,24 @@ fn isolated_native_codex_image_recovers_on_the_bound_route() {
             "model":model,"models":[model],"api_key":"local-image-fixture-key"
         })).unwrap()).unwrap();
     }
-    let created = invoke("managed_create", &json!({
-        "workspace_root":workspace,"runtime_provider":"personal.codex",
-        "execution_access":"read_only","request_id":"fixture-image-create"
-    })).unwrap();
+    let created = invoke(
+        "managed_create",
+        &json!({
+            "workspace_root":workspace,"runtime_provider":"personal.codex",
+            "execution_access":"read_only","request_id":"fixture-image-create"
+        }),
+    )
+    .unwrap();
     let root = created["session"]["session_id"].as_str().unwrap();
     let ledger = LocalRunLedger::open_default().unwrap();
     let select = |service, model| {
-        super::desktop_session_service("service.select", json!({
-            "session_id":root,"service_id":service,"model_id":model
-        })).unwrap();
+        super::desktop_session_service(
+            "service.select",
+            json!({
+                "session_id":root,"service_id":service,"model_id":model
+            }),
+        )
+        .unwrap();
     };
     let paste = || {
         let example = include_bytes!("../../docs/ui-reviews/conversation-v03/sample-build.png");
@@ -1044,8 +1154,10 @@ fn isolated_native_codex_image_recovers_on_the_bound_route() {
             let receipt = ledger.session_request(request).unwrap().unwrap();
             let state = ledger.session_turn_state(&active).unwrap();
             assert_ne!(receipt.state, "rejected", "{receipt:?}");
-            if receipt.state == "accepted" && receipt.payload["turn_id"] == state["turn_id"]
-                && state["active_turn"] == "" && state["outcome"] == outcome
+            if receipt.state == "accepted"
+                && receipt.payload["turn_id"] == state["turn_id"]
+                && state["active_turn"] == ""
+                && state["outcome"] == outcome
             {
                 advance_conversation(&active).unwrap();
                 return state;
@@ -1061,27 +1173,55 @@ fn isolated_native_codex_image_recovers_on_the_bound_route() {
     let failed = finish("fixture-image-first", "turn.failed");
     assert_eq!(failed["failure"]["kind"], "image_input_unsupported");
     let status = invoke("managed_get", &json!({"session_id":root})).unwrap();
-    assert_eq!(status["runtime_capabilities"]["supports_image_context"], true);
+    assert_eq!(
+        status["runtime_capabilities"]["supports_image_context"],
+        true
+    );
     assert_eq!(status["inbox"]["items"][0]["image_recoverable"], true);
     let item = initial["inbox_item"]["item_id"].as_str().unwrap();
     let restored = super::restore_desktop_inbox_image(root, item, 1).unwrap();
-    enqueue("fixture-image-recovered", "Recovered image fixture.", &restored);
+    enqueue(
+        "fixture-image-recovered",
+        "Recovered image fixture.",
+        &restored,
+    );
     finish("fixture-image-recovered", "turn.completed");
 
     select("image-unsupported", "fixture-image-unsupported");
     let rebound = enqueue("fixture-image-rebind", "Rebound image fixture.", &paste());
     select("image-rebind", "fixture-image-rebound");
-    super::desktop_session_service("service.apply", json!({
-        "session_id":root,"item_id":rebound["inbox_item"]["item_id"],"revision":1,
-    })).unwrap();
+    super::desktop_session_service(
+        "service.apply",
+        json!({
+            "session_id":root,"item_id":rebound["inbox_item"]["item_id"],"revision":1,
+        }),
+    )
+    .unwrap();
     finish("fixture-image-rebind", "turn.completed");
     let active = super::active_desktop_session(root).unwrap();
-    assert_eq!(ledger.session_execution_access(&active).unwrap().as_deref(),Some("read_only"));
+    assert_eq!(
+        ledger.session_execution_access(&active).unwrap().as_deref(),
+        Some("read_only")
+    );
     let events = ledger.list_session_events(root, 0, 100).unwrap().0;
-    assert_eq!(events.iter().filter(|row| row.event.event_type == "turn.completed").count(), 2);
-    assert_eq!(events.iter().filter(|row| row.event.event_type == "message.user"
-        && row.event.payload["image_count"] == 1).count(), 3);
-    assert!(!serde_json::to_string(&events).unwrap().contains("data:image/"));
+    assert_eq!(
+        events
+            .iter()
+            .filter(|row| row.event.event_type == "turn.completed")
+            .count(),
+        2
+    );
+    assert_eq!(
+        events
+            .iter()
+            .filter(|row| row.event.event_type == "message.user"
+                && row.event.payload["image_count"] == 1)
+            .count(),
+        3
+    );
+    assert!(!serde_json::to_string(&events)
+        .unwrap()
+        .contains("data:image/"));
 }
 
 #[test]

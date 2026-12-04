@@ -63,6 +63,162 @@ fn reference(native: &str) -> SessionRuntimeReference {
 }
 
 #[test]
+fn opencode_migration_retains_previous_identity_and_rejects_unknown_delivery() {
+    let fixture = Fixture::new();
+    let ledger = &fixture.0;
+    let mut previous = fixture.binding();
+    previous.version.reported_version = Some("2.2.7".into());
+    let mut replacement = previous.clone();
+    replacement.instance.executable = previous
+        .instance
+        .executable
+        .with_file_name("replacement.exe");
+    replacement.instance.executable_sha256 = "c".repeat(64);
+    replacement.version.reported_version = Some("2.4.4".into());
+
+    let blocked = reference("migration-unknown");
+    ledger
+        .register_session_binding_with_executor(&blocked, Some("read_only"), Some(&previous))
+        .unwrap();
+    let request = "migration-unknown-send";
+    let intent = serde_json::json!({"session_id":blocked.session_id});
+    ledger
+        .reserve_session_request(request, "send", &"a".repeat(64), &intent)
+        .unwrap();
+    ledger
+        .update_session_request(request, "prepared", "indeterminate", &intent)
+        .unwrap();
+    assert_eq!(
+        ledger
+            .migrate_opencode_executor(&blocked, &previous, &replacement, Some("read_only"))
+            .unwrap_err()
+            .to_string(),
+        "SESSION_DELIVERY_RECONCILE_REQUIRED"
+    );
+    assert_eq!(
+        ledger
+            .session_executor_binding(&blocked.session_id)
+            .unwrap(),
+        Some(previous.clone())
+    );
+    assert_eq!(
+        ledger.session_request(request).unwrap().unwrap().state,
+        "indeterminate"
+    );
+
+    let resumed = reference("migration-resumed");
+    ledger
+        .register_session_binding_with_executor(&resumed, Some("read_only"), Some(&previous))
+        .unwrap();
+    assert!(ledger
+        .migrate_opencode_executor(&resumed, &previous, &replacement, Some("full_access"))
+        .is_err());
+    ledger
+        .migrate_opencode_executor(&resumed, &previous, &replacement, Some("read_only"))
+        .unwrap();
+    assert!(ledger
+        .migrate_opencode_executor(&resumed, &previous, &replacement, Some("read_only"))
+        .is_err());
+
+    let reopened = LocalRunLedger::new(ledger.path());
+    assert_eq!(
+        reopened
+            .session_executor_binding(&resumed.session_id)
+            .unwrap(),
+        Some(replacement.clone())
+    );
+    assert_eq!(
+        reopened
+            .session_execution_access(&resumed.session_id)
+            .unwrap()
+            .as_deref(),
+        Some("read_only")
+    );
+    let events = reopened
+        .list_session_events(&resumed.session_id, 0, 30)
+        .unwrap()
+        .0;
+    let migrations: Vec<_> = events
+        .iter()
+        .filter(|row| row.event.event_type == "host.executor.migrated")
+        .collect();
+    assert_eq!(migrations.len(), 1);
+    let migration = &migrations[0].event;
+    assert_eq!(migration.provider_session_id, resumed.provider_session_id);
+    assert_eq!(
+        migration.payload["previous"],
+        serde_json::to_value(previous).unwrap()
+    );
+    assert_eq!(
+        migration.payload["current"],
+        serde_json::to_value(replacement).unwrap()
+    );
+}
+
+#[test]
+fn codex_next_turn_access_leaves_creation_and_previous_requests_intact() {
+    let fixture = Fixture::new();
+    let ledger = &fixture.0;
+    let codex = crate::runtime::PROVIDER_CODEX;
+    let mut binding = fixture.binding();
+    binding.instance.provider_id = codex.into();
+    binding.instance.instance_id = codex.into();
+    binding.instance.execution_type = ExecutionType::AppServer;
+    binding.version.reported_name = None;
+    binding.version.reported_version = None;
+    binding.version.source = None;
+    let session = SessionRuntimeReference::new_managed(
+        codex,
+        "access-change-native",
+        Some("C:/synthetic workspace".into()),
+        None,
+    )
+    .unwrap();
+    let id = &session.session_id;
+    ledger
+        .register_session_binding_with_executor(&session, Some("read_only"), Some(&binding))
+        .unwrap();
+    ledger
+        .record_managed_turn_access(id, "original-turn-request", "read_only")
+        .unwrap();
+    ledger
+        .update_codex_native_access(id, "full_access")
+        .unwrap();
+    ledger
+        .record_managed_turn_access(id, "new-turn-request", "full_access")
+        .unwrap();
+    assert!(ledger
+        .record_managed_turn_access(id, "original-turn-request", "full_access")
+        .is_err());
+
+    let reopened = LocalRunLedger::new(ledger.path());
+    assert_eq!(
+        reopened.session_execution_access(id).unwrap().as_deref(),
+        Some("full_access")
+    );
+    let original: String = reopened
+        .connection()
+        .unwrap()
+        .query_row(
+            "SELECT execution_access FROM managed_session_execution_access WHERE session_id=?1",
+            [id],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(original, "read_only");
+    reopened
+        .pause_managed_session_inbox(id, "outcome_unknown")
+        .unwrap();
+    assert!(reopened
+        .update_codex_native_access(id, "workspace_write")
+        .is_err());
+    assert_eq!(
+        reopened.session_execution_access(id).unwrap().as_deref(),
+        Some("full_access")
+    );
+}
+
+#[test]
 fn executor_and_access_commit_together_and_first_observation_survives_reopen() {
     let fixture = Fixture::new();
     let binding = fixture.binding();
