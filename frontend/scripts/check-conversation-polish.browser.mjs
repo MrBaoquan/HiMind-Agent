@@ -20,6 +20,7 @@ const message=page.getByRole('textbox',{name:'消息',exact:true}),sidebar=page.
 const shot=name=>page.screenshot({path:resolve(runtime.directory,name+'.png'),animations:'disabled'});
 const rect=locator=>locator.evaluate(node=>{const r=node.getBoundingClientRect();return{x:r.x,y:r.y,width:r.width,height:r.height,right:r.right,bottom:r.bottom}});
 const scroll=async bottom=>{await log.evaluate((node,bottom)=>{node.scrollTop=bottom?node.scrollHeight:Math.max(0,node.scrollHeight-node.clientHeight-350);node.dispatchEvent(new Event('scroll'));},bottom);};
+const readingAnchor=()=>log.evaluate(node=>{const top=node.getBoundingClientRect().top;const row=[...node.querySelectorAll('[data-sequence]')].find(element=>element.getBoundingClientRect().bottom>top+2);return row?{sequence:row.dataset.sequence,offset:Math.round(row.getBoundingClientRect().top-top)}:null;});
 const openDetails=async()=>{await page.getByRole('button',{name:'会话操作',exact:true}).click();await page.getByRole('menuitem',{name:'会话详情',exact:true}).click();await page.getByRole('dialog',{name:'会话详情',exact:true}).waitFor();};
 try{
  await page.goto(url,{timeout:120000,waitUntil:'domcontentloaded'});await message.waitFor();await log.locator('[data-sequence]').first().waitFor();
@@ -27,11 +28,13 @@ try{
  assert.equal(await sidebar.locator('.main-new-conversation svg.lucide-square-pen').count(),1);
  assert.equal(await sidebar.locator('.conversation-project-new,.conversation-project-add').count(),0);
  const tall=await sidebar.locator('.conversation-project-toggle').count();assert.ok(tall>6&&tall<=24);
- const listBox=await rect(sidebar.locator('.conversation-history-rows')),footer=await rect(sidebar.locator('.conversation-project-directory-actions'));
- assert.ok(listBox.bottom-footer.bottom>=0 && listBox.bottom-footer.bottom<100,JSON.stringify({listBox,footer}));geometry.push({height:1030,projects:tall,listBox,footer});await shot('sidebar-tall');
- await page.setViewportSize({width:1440,height:680});await page.waitForFunction(count=>document.querySelectorAll('.conversation-project-toggle').length<count,tall);
+ const listBox=await rect(sidebar.locator('.conversation-history-rows'));
+ assert.equal(await sidebar.locator('.conversation-project-directory-actions').count(),0);
+ geometry.push({height:1030,projects:tall,listBox});await shot('sidebar-tall');
+ const tallCapacity=Number(await sidebar.locator('.conversation-projects').getAttribute('data-project-capacity'));
+ await page.setViewportSize({width:1440,height:680});await page.waitForFunction(count=>Number(document.querySelector('.conversation-projects')?.dataset.projectCapacity)<count,tallCapacity);
  const short=await sidebar.locator('.conversation-project-toggle').count();assert.ok(short>=6);geometry.push({height:680,projects:short});
- await message.fill('保留草稿及滚动');await page.setViewportSize({width:1440,height:1030});await page.waitForFunction(count=>document.querySelectorAll('.conversation-project-toggle').length===count,tall);
+ await message.fill('保留草稿及滚动');await page.setViewportSize({width:1440,height:1030});await page.waitForFunction(count=>Number(document.querySelector('.conversation-projects')?.dataset.projectCapacity)===count,tallCapacity);
  assert.equal(await message.inputValue(),'保留草稿及滚动');checks.push('new-compose-icon-no-plus-actions-and-height-aware-bounded-projects');
  const project=sidebar.locator('.conversation-project-toggle').first();await project.press('Shift+F10');await page.getByRole('menuitem',{name:'新建对话',exact:true}).waitFor();await page.keyboard.press('Escape');
  await sidebar.locator('.conversation-projects > details > summary').first().press('Shift+F10');await page.getByRole('menuitem',{name:'打开项目文件夹',exact:true}).waitFor();await page.keyboard.press('Escape');checks.push('removed-plus-actions-retain-project-and-default-context-paths');
@@ -46,9 +49,9 @@ try{
  const jumpBox=await rect(jump),contentBox=await rect(page.locator('.workspace-conversation-content'));assert.equal(jumpBox.width,32);assert.equal(jumpBox.height,32);assert.ok(jumpBox.bottom<=contentBox.bottom);await shot('minimal-latest-icon');
  await scroll(true);await jump.waitFor({state:'hidden'});checks.push('manual-scroll-to-actual-latest-clears-icon-without-click');
  await page.setViewportSize({width:1440,height:900});await jump.waitFor({state:'hidden'});await page.setViewportSize({width:1440,height:1030});await jump.waitFor({state:'hidden'});
- await scroll(false);await jump.waitFor();const readingTop=await log.evaluate(node=>node.scrollTop);await page.evaluate(()=>window.dispatchEvent(new Event('fixture-polish-message')));
- await page.waitForTimeout(350);assert.ok(Math.abs(await log.evaluate(node=>node.scrollTop)-readingTop)<=1,'new message does not move historical reading');await jump.click();await jump.waitFor({state:'hidden'});
- await page.getByText('新增消息：验证阅读历史时保持位置，以及回到底部后重新跟随。',{exact:true}).first().waitFor();
+ await scroll(false);await jump.waitFor();const anchor=await readingAnchor();await page.evaluate(()=>window.dispatchEvent(new Event('fixture-polish-message')));
+ await page.getByText('新增消息：验证阅读历史时保持位置，以及回到底部后重新跟随。',{exact:true}).first().waitFor({state:'attached'});
+ assert.deepEqual(await readingAnchor(),anchor,'live events still arrive without moving the visible reading anchor');await jump.click();await jump.waitFor({state:'hidden'});
  await page.evaluate(()=>window.dispatchEvent(new Event('fixture-polish-message')));await page.getByText('新增消息：验证阅读历史时保持位置，以及回到底部后重新跟随。',{exact:true}).nth(1).waitFor();await page.waitForFunction(()=>{const node=document.querySelector('.workspace-conversation-messages');return node.scrollHeight-node.scrollTop-node.clientHeight<64});checks.push('incoming-message-preserves-history-and-latest-action-resumes-follow');
  await message.focus();await page.keyboard.press('Control+f');
  const input=page.getByRole('searchbox',{name:'查找消息',exact:true});await input.fill('阅读回归 001');await page.getByRole('button',{name:'下一个匹配消息',exact:true}).click();
@@ -59,7 +62,8 @@ try{
   await shot('details-'+width);await page.keyboard.press('Escape');geometry.push({width,popover:bounds});
  }
  checks.push('floating-details-fit-desktop-and-320-360-dark-windows');
- await page.setViewportSize({width:1440,height:1030});await sidebar.getByRole('button',{name:'全部项目（24）',exact:true}).click();
+ await page.setViewportSize({width:1440,height:1030});await sidebar.locator('.conversation-projects > details > summary').first().press('Shift+F10');
+ await page.getByRole('menuitem',{name:'搜索项目',exact:true}).click();
  const directory=page.getByRole('dialog',{name:'全部项目',exact:true});await directory.getByRole('button',{name:'打开项目文件夹',exact:true}).click();
  await directory.waitFor({state:'hidden'});const folder=page.getByRole('dialog',{name:'关联项目目录',exact:true});await folder.waitFor();
  await folder.getByRole('button',{name:'取消',exact:true}).click();await folder.waitFor({state:'hidden'});assert.equal(await message.inputValue(),'保留草稿及滚动');checks.push('project-directory-opens-folder-and-cancel-preserves-conversation-draft');

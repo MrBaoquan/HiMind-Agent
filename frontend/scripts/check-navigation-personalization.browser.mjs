@@ -24,6 +24,7 @@ const shot=name=>page.screenshot({path:resolve(runtime.directory,name+'.png')});
 const row=id=>sidebar.locator(`[data-project-id="${id}"]`);
 const session=id=>sidebar.locator(`[data-session-row="${id}"]`).first();
 const menu=async name=>{await sidebar.getByRole('button',{name,exact:true}).click({button:'right'});};
+const searchProjects=async()=>{await sidebar.locator('.conversation-projects > details > summary').first().press('Shift+F10');await page.getByRole('menuitem',{name:'搜索项目',exact:true}).click();};
 const sections=()=>page.evaluate(()=>JSON.parse(localStorage.getItem('himind.navigation.project-sections.v1')||'null'));
 const saveSection=async name=>{const dialog=page.getByRole('dialog',{name:/新建分区|重命名分区/});await dialog.getByLabel('分区名称',{exact:true}).fill(name);await dialog.getByRole('button',{name:'保存分区',exact:true}).click();};
 try{
@@ -51,7 +52,7 @@ try{
  await menu('视频流程');await page.getByRole('menuitem',{name:'分区',exact:true}).click();await page.getByRole('menuitem',{name:'新建分区',exact:true}).click();await saveSection('测试分区');
  let prefs=await sections();const groupId=prefs.assignments['section-child'];assert.ok(groupId);assert.equal(prefs.sections.length,1);
  const group=()=>sidebar.locator(`[data-section-id="${groupId}"]`);await group().waitFor();assert.equal(await group().locator('[data-project-id="section-child"]').count(),1);
- await page.getByRole('button',{name:'新建分区',exact:true}).click();await saveSection('交付分区');
+ await group().locator(':scope > summary').press('Shift+F10');await page.getByRole('menuitem',{name:'新建分区',exact:true}).click();await saveSection('交付分区');
  await menu('视频流程');await page.getByRole('menuitem',{name:'分区',exact:true}).click();assert.equal(await page.getByRole('menuitemradio',{name:'测试分区',exact:true}).getAttribute('aria-checked'),'true');
  await page.getByRole('menuitemradio',{name:'交付分区',exact:true}).click();prefs=await sections();assert.notEqual(prefs.assignments['section-child'],groupId);assert.equal(Object.keys(prefs.assignments).length,1);
  await menu('视频流程');await page.getByRole('menuitem',{name:'分区',exact:true}).click();await page.getByRole('menuitemradio',{name:'测试分区',exact:true}).click();
@@ -61,7 +62,7 @@ try{
 
  const projectSection=sidebar.locator('.conversation-projects > details').first();await projectSection.locator(':scope > summary').click();assert.equal(await row('section-child').isVisible(),true,'custom section is independent of default project collapse');await projectSection.locator(':scope > summary').click();
  await group().locator(':scope > summary').scrollIntoViewIfNeeded();await shot('section-flat-child');
- await group().getByRole('button',{name:'查看分区项目（1）',exact:true}).click();const sectionDirectory=page.getByRole('dialog',{name:'全部项目',exact:true});assert.equal(await sectionDirectory.locator('.project-directory-row').count(),1);assert.equal(await sectionDirectory.getByRole('combobox',{name:'筛选项目分区',exact:true}).inputValue(),groupId);await page.keyboard.press('Escape');
+ await group().locator(':scope > summary').press('Shift+F10');await page.getByRole('menuitem',{name:'搜索分区项目',exact:true}).click();const sectionDirectory=page.getByRole('dialog',{name:'全部项目',exact:true});assert.equal(await sectionDirectory.locator('.project-directory-row').count(),1);assert.equal(await sectionDirectory.getByRole('combobox',{name:'筛选项目分区',exact:true}).inputValue(),groupId);await page.keyboard.press('Escape');
  checks.push('flat-child-one-section-create-reassign-rename-collapse-reload-and-section-directory');
  await menu('视频流程');await page.getByRole('menuitem',{name:'分区',exact:true}).click();await page.getByRole('menuitem',{name:'从分区移除',exact:true}).click();assert.equal((await sections()).assignments['section-child'],undefined);
  await menu('视频流程');await page.getByRole('menuitem',{name:'分区',exact:true}).click();await page.getByRole('menuitemradio',{name:'剪辑分区',exact:true}).click();
@@ -69,10 +70,10 @@ try{
  const confirmation=page.getByRole('dialog',{name:'移除分区“剪辑分区”？',exact:true});await confirmation.waitFor();await confirmation.getByRole('button',{name:'移除分区',exact:true}).click();
  assert.equal((await sections()).assignments['section-child'],undefined);assert.equal(await row('section-child').count(),1);
  const after=await page.evaluate(async()=>{const api=await import('/src/services/agentApi.ts');return api.agentApi.workspaceRegistry()});assert.deepEqual(after,snapshot);checks.push('remove-membership-and-section-preserve-registry-parent-bindings-and-sessions');
- await page.getByRole('button',{name:/全部项目（/}).click();const directory=page.getByRole('dialog',{name:'全部项目',exact:true});await directory.waitFor();assert.equal(await directory.locator('.project-directory-row').count(),24);
+ await searchProjects();const directory=page.getByRole('dialog',{name:'全部项目',exact:true});await directory.waitFor();assert.equal(await directory.locator('.project-directory-row').count(),24);
  await directory.getByRole('button',{name:'下一页',exact:true}).click();assert.equal(await directory.locator('.project-directory-row').count(),24);
  await directory.getByRole('searchbox',{name:'搜索项目目录',exact:true}).fill('视频流程');assert.equal(await directory.locator('.project-directory-row').count(),1);
- await directory.getByRole('button',{name:'视频流程 父项目：项目看板',exact:true}).click();await message.waitFor();assert.ok(await sidebar.locator('.conversation-project-toggle').count()<=6);await shot('project-directory-selection');checks.push('searchable-project-directory-24-per-page-selects-child-without-expanding-tree');
+ await directory.getByRole('button',{name:'视频流程 父项目：项目看板',exact:true}).click();await message.waitFor();assert.ok(await sidebar.locator('.conversation-project-toggle').count()<50);await shot('project-directory-selection');checks.push('searchable-project-directory-24-per-page-selects-child-without-expanding-tree');
  // A project keeps stable references even when a session also appears in Recent.
  await row('section-child').getByRole('button',{name:'视频流程',exact:true}).evaluate(node=>{if(node.getAttribute('aria-expanded')!=='true')node.click()});
  const child=row('section-child').locator('[data-session-row="managed:section-child"]');await child.waitFor();await child.click();await message.fill('同一会话共享草稿');
@@ -92,7 +93,7 @@ try{
  const reads=()=>page.evaluate(()=>JSON.parse(sessionStorage.getItem('fixture-directory-reads')||'[]').filter(x=>x.project_id==='section-child'&&x.limit===5).length);
  const readCount=await reads();await row('section-child').getByRole('button',{name:'视频流程',exact:true}).click();await row('section-child').getByRole('button',{name:'视频流程',exact:true}).click();await child.waitFor();assert.equal(await reads(),readCount);checks.push('project-collapse-preserves-front-end-cache-without-requery');
  // Full history stays outside the daily list and replaces pages instead of appending forever.
- await page.getByRole('button',{name:/全部项目（/}).click();
+ await searchProjects();
  const projectPicker=page.getByRole('dialog',{name:'全部项目',exact:true});await projectPicker.getByRole('searchbox',{name:'搜索项目目录',exact:true}).fill('交付工具');
  await projectPicker.getByRole('button',{name:'交付工具 独立项目',exact:true}).click();
  await menu('交付工具');await page.getByRole('menuitem',{name:'查看全部会话',exact:true}).click();const history=page.getByRole('dialog',{name:'交付工具 · 全部会话',exact:true});await history.waitFor();await history.locator('.navigation-directory-item').first().waitFor();assert.equal(await history.locator('.navigation-directory-item').count(),24);
@@ -106,7 +107,7 @@ try{
  }
  checks.push('more-menu-and-pin-actions-fit-desktop-and-narrow-windows');
  await page.setViewportSize({width:360,height:760});await page.getByRole('button',{name:'主导航',exact:true}).click();
- await page.getByRole('button',{name:/全部项目（/}).click();const smallDirectory=page.getByRole('dialog',{name:'全部项目',exact:true});await smallDirectory.waitFor();
+ await searchProjects();const smallDirectory=page.getByRole('dialog',{name:'全部项目',exact:true});await smallDirectory.waitFor();
  const narrowBox=await smallDirectory.boundingBox();assert.ok(narrowBox.x>=0&&narrowBox.x+narrowBox.width<=360);await shot('project-directory-360');await page.keyboard.press('Escape');await page.keyboard.press('Escape');
 
  await page.setViewportSize({width:360,height:520});

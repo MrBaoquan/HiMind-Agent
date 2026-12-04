@@ -246,7 +246,7 @@ try {
   const input = page.getByRole('textbox', { name: '消息', exact: true });
   await input.fill('第一轮：只返回建议');
   await page.getByRole('button', { name: '发送', exact: true }).click();
-  await page.getByText('正在运行', { exact: true }).waitFor();
+  await page.getByRole('button', { name: '停止本轮', exact: true }).waitFor();
   await input.fill('运行中草稿');
   await input.press('Enter');
   assert.equal(await input.inputValue(), '运行中草稿\n');
@@ -399,8 +399,13 @@ try {
   await richPage.goto(`${url}?ai-entry=1&registry-error=1`);
   await richPage.getByRole('alert').filter({ hasText: '无法读取项目，请重试。' }).waitFor();
   await richPage.getByRole('button', { name: '重试', exact: true }).click();
-  await richPage.getByRole('combobox', { name: '项目', exact: true }).selectOption({ label: '项目会话夹具' });
-  await richPage.locator(`[data-session-row="${richSession}"]`).click();
+  const projectPicker = richPage.getByRole('combobox', { name: '项目', exact: true });
+  const projectContext = richPage.getByRole('button', { name: '项目与目录', exact: true });
+  await projectPicker.or(projectContext).first().waitFor();
+  if (!await projectPicker.isVisible()) await projectContext.click();
+  await projectPicker.selectOption({ label: '项目会话夹具' });
+  if (await projectContext.getAttribute('aria-expanded') === 'true') await richPage.keyboard.press('Escape');
+  await richPage.locator(`[data-session-row="${richSession}"]`).first().click();
   await richPage.getByRole('heading', { name: '回答标题' }).waitFor();
   assert.equal(await richPage.getByRole('textbox', { name: '消息', exact: true }).inputValue(), '两个入口共用这份草稿');
   await richPage.screenshot({ path: resolve(evidence, 'ai-entry-fixture.png') });

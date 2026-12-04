@@ -1,4 +1,4 @@
-import { useId, useLayoutEffect, useRef, useState, type ReactNode, type SyntheticEvent, type KeyboardEvent, type MouseEvent } from 'react';
+import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type ReactNode, type SyntheticEvent, type KeyboardEvent, type MouseEvent } from 'react';
 import { ChevronDown, ChevronRight, Folder, FolderOpen, MoreHorizontal, Plus, SquarePen, Settings, Search, X, Pencil, Trash2, Check } from 'lucide-react';
 import { ContextMenuSurface } from '../components/ContextMenuSurface';
 import { ActionMenu, ActionMenuItem } from '../components/ActionMenu';
@@ -74,10 +74,14 @@ export function ConversationProjectList({ navigation, currentProject, revision, 
   }
   const id = useId();
   const confirm = useConfirm();
-  const projectById = new Map(projects.map(project => [project.id, project]));
-  const preferred = [...projects.filter(project => project.id === currentProject), ...projects.filter(project => project.id !== currentProject)];
+  const projectById = useMemo(() => new Map(projects.map(project => [project.id, project])), [projects]);
+  const preferred = useMemo(() => [
+    ...projects.filter(project => project.id === currentProject), ...projects.filter(project => project.id !== currentProject),
+  ], [projects, currentProject]);
   const root = useRef<HTMLDivElement>(null);
+  const projectEnd = useRef<HTMLDivElement>(null);
   const [capacity, setCapacity] = useState(6);
+  const [extraProjects, setExtraProjects] = useState(0);
   useLayoutEffect(() => {
     const node = root.current, scroll = node?.closest<HTMLElement>('.conversation-history-rows');
     if (!node || !scroll) return;
@@ -86,25 +90,41 @@ export function ConversationProjectList({ navigation, currentProject, revision, 
       const rowHeight = node.querySelector('.conversation-project-toggle')?.getBoundingClientRect().height || 32;
       const top = node.getBoundingClientRect().top - scroll.getBoundingClientRect().top + scroll.scrollTop;
       const headers = [...node.querySelectorAll(':scope > details > summary')].reduce((sum, header) => sum + header.getBoundingClientRect().height, 0);
-      const footer = node.querySelector('.conversation-project-directory-actions')?.getBoundingClientRect().height || 32;
       const stableProjects = new Set(preferred.slice(0, 6).map(project => project.id));
       const expanded = [...node.querySelectorAll<HTMLElement>('.conversation-project-group')]
         .filter(group => stableProjects.has(group.dataset.projectId || ''))
         .reduce((sum, group) => sum + (group.querySelector('.conversation-project-children')?.getBoundingClientRect().height || 0), 0);
       // Size the flat project list against the viewport. Expanded conversations
       // scroll normally instead of repeatedly mounting/unmounting project rows.
-      setCapacity(Math.max(6, Math.min(24, Math.floor((scroll.clientHeight - top - headers - footer - expanded - 16) / rowHeight))));
+      setCapacity(Math.max(6, Math.min(24, Math.floor((scroll.clientHeight - top - headers - expanded - 16) / rowHeight))));
     };
     const observer = new ResizeObserver(measure); observer.observe(scroll); observer.observe(node);
     for (const sibling of scroll.children) observer.observe(sibling);
     measure(); return () => observer.disconnect();
   }, [projects.length, currentProject, enabled, sections.length]);
-  const daily = preferred.slice(0, capacity);
-  const matches = projects.filter(project => {
+  const daily = preferred.slice(0, capacity + extraProjects);
+  const openSections = new Set(sections.filter(group => !group.collapsed).map(group => group.id));
+  const hasMore = preferred.slice(daily.length).some(project => {
+    const group = assignments[project.id];
+    return group ? openSections.has(group) : section.open;
+  });
+  useEffect(() => {
+    const end = projectEnd.current;
+    const scroll = root.current?.closest<HTMLElement>('.conversation-history-rows');
+    if (!enabled || !hasMore || !end || !scroll) return;
+    const observer = new IntersectionObserver(([entry]) => {
+      if (!entry.isIntersecting) return;
+      observer.disconnect();
+      setExtraProjects(count => count + 12);
+    }, { root: scroll, rootMargin: '0px 0px 80px' });
+    observer.observe(end);
+    return () => observer.disconnect();
+  }, [enabled, hasMore, daily.length]);
+  const matches = directory ? projects.filter(project => {
     if (sectionFilter !== null && (assignments[project.id] || '') !== sectionFilter) return false;
     const parent = projectById.get(project.parent_id || '');
     return [projectDisplayName(project), parent && projectDisplayName(parent), ...(project.aliases ?? [])].filter(Boolean).join(' ').toLocaleLowerCase().includes(search.trim().toLocaleLowerCase());
-  });
+  }) : [];
   const pageSize = 24;
   const lastPage = Math.max(0, Math.ceil(matches.length / pageSize) - 1);
   const currentPage = Math.min(directoryPage, lastPage);
@@ -140,9 +160,15 @@ export function ConversationProjectList({ navigation, currentProject, revision, 
 </>;
   }
   function sectionActions(group: { id: string; name: string }, close: () => void) {
-    return <><ActionMenuItem icon={<Plus size={14} />} label="新建分区" disabled={sections.length >= 32} onClick={() => { close(); openForm({ name: '' }); }} />
+    return <><ActionMenuItem icon={<Search size={14} />} label="搜索分区项目" onClick={() => { close(); openDirectory(group.id); }} />
+      <ActionMenuItem icon={<Plus size={14} />} label="新建分区" disabled={sections.length >= 32} onClick={() => { close(); openForm({ name: '' }); }} />
       <ActionMenuItem icon={<Pencil size={14} />} label="重命名分区" onClick={() => { close(); openForm({ id: group.id, name: group.name }); }} />
       <ActionMenuItem icon={<Trash2 size={14} />} label="移除分区" danger onClick={() => { close(); void deleteSection(group.id, group.name); }} /></>;
+  }
+  function defaultActions(close: () => void) {
+    return <><ActionMenuItem icon={<FolderOpen size={14} />} label="打开项目文件夹" disabled={disabled || folderBusy} onClick={() => { close(); onOpenFolder(); }} />
+      <ActionMenuItem icon={<Search size={14} />} label="搜索项目" onClick={() => { close(); openDirectory(); }} />
+      <ActionMenuItem icon={<Plus size={14} />} label="新建分区" disabled={sections.length >= 32} onClick={() => { close(); openForm({ name: '' }); }} /></>;
   }
   function projectRow(project: WorkspaceRegistryProject, groupOpen = true) {
     const open = !collapsed.has(project.id), name = projectDisplayName(project);
@@ -169,11 +195,11 @@ export function ConversationProjectList({ navigation, currentProject, revision, 
     {rowMenu ? <ContextMenuSurface label={(rowMenu.kind === 'project' ? '项目操作 · ' : '分区操作 · ') + rowMenu.name} anchor={rowMenu} onClose={() => setRowMenu(null)}>
       {close => rowMenu.kind === 'project' ? projectById.has(rowMenu.id) ? projectActions(projectById.get(rowMenu.id)!, close) : null
         : rowMenu.kind === 'section' ? sectionActions(rowMenu, close)
-        : <><ActionMenuItem icon={<FolderOpen size={14} />} label="打开项目文件夹" disabled={disabled || folderBusy} onClick={() => { close(); onOpenFolder(); }} />
-          <ActionMenuItem icon={<Plus size={14} />} label="新建分区" disabled={sections.length >= 32} onClick={() => { close(); openForm({ name: '' }); }} /></>}
+        : defaultActions(close)}
     </ContextMenuSurface> : null}
     <details className="workspace-conversations-list-section" {...section}>
-      <summary onContextMenu={event => openMenu(event, 'default', '', '项目')} onKeyDown={event => openMenu(event, 'default', '', '项目')}><span>项目</span><ChevronDown size={13} aria-hidden="true" /></summary>
+      <summary title="右键搜索或管理项目" onContextMenu={event => openMenu(event, 'default', '', '项目')} onKeyDown={event => openMenu(event, 'default', '', '项目')}><span>项目</span><ChevronDown size={13} aria-hidden="true" /></summary>
+      <ActionMenu className="project-section-actions" icon={<MoreHorizontal size={13} />} title="项目列表操作">{defaultActions}</ActionMenu>
       <div aria-label="项目列表" role="group">
         {daily.filter(project => !assignments[project.id]).map(project => projectRow(project, section.open))}
       </div>
@@ -186,12 +212,9 @@ export function ConversationProjectList({ navigation, currentProject, revision, 
             </ActionMenu>
           </summary>
           {daily.filter(project => assignments[project.id] === group.id).map(project => projectRow(project, !group.collapsed))}
-          {projects.some(project => assignments[project.id] === group.id)
-            ? <button type="button" className="conversation-project-more" onClick={() => openDirectory(group.id)}>查看分区项目（{projects.filter(project => assignments[project.id] === group.id).length}）</button>
-            : <p className="project-section-empty">暂无项目</p>}
+          {!projects.some(project => assignments[project.id] === group.id) ? <p className="project-section-empty">暂无项目</p> : null}
         </details>)}
-      <div className="conversation-project-directory-actions"><button type="button" className="conversation-project-more" onClick={() => openDirectory()}>全部项目（{projects.length}）</button>
-        <button type="button" className="conversation-project-more" disabled={sections.length >= 32} onClick={() => openForm({ name: '' })}>新建分区</button></div>
+      {hasMore ? <div ref={projectEnd} className="conversation-project-end" aria-hidden="true" /> : null}
       {preferences.error ? <p role="status">{preferences.error}</p> : null}
     {directory ? <ModalSurface className="navigation-directory" titleId={id + '-directory'} onClose={() => setDirectory(false)} dismissOnBackdrop>
       <header><h2 id={id + '-directory'}>全部项目</h2><button className="btn btn-icon" aria-label="关闭项目目录" onClick={() => setDirectory(false)}><X size={16} /></button></header>

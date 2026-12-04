@@ -3,6 +3,47 @@ import { Check, ChevronDown, CircleAlert, Clock, Cpu, Plus, RotateCw, Settings2 
 import { managedSessions, type ManagedModelOption, type ManagedSession, type ManagedSettings } from '../services/managedSessions';
 import { BusyIndicator } from '../components/BusyIndicator';
 import { navigateMenu } from './ConversationToolbarMenu';
+import { conversationPathKey } from './conversationWorkspaceTarget';
+
+const catalogTtl = 5 * 60_000;
+type ModelCatalog = { options: ManagedModelOption[]; readAt: number; settings?: ManagedSettings };
+const catalogs = new Map<string, ModelCatalog>();
+const catalogReads = new Map<string, Promise<ModelCatalog>>();
+const catalogListeners = new Set<() => void>();
+let directorySubscription: Promise<() => void> | undefined;
+
+function cacheCatalog(key: string, value: ModelCatalog) {
+  catalogs.delete(key);
+  catalogs.set(key, value);
+  if (catalogs.size > 80) catalogs.delete(catalogs.keys().next().value!);
+}
+
+function watchCatalogDirectory(refresh: () => void) {
+  catalogListeners.add(refresh);
+  directorySubscription ??= Promise.resolve().then(() => managedSessions.onServiceDirectoryChange(() => {
+    for (const value of catalogs.values()) value.readAt = 0;
+    catalogReads.clear();
+    for (const listener of catalogListeners) listener();
+  })).catch(() => {
+    directorySubscription = undefined;
+    return () => {};
+  });
+  return () => { catalogListeners.delete(refresh); };
+}
+
+function readCatalog(key: string, load: () => Promise<ModelCatalog>) {
+  const pending = catalogReads.get(key);
+  if (pending) return pending;
+  const next = load().then(value => {
+    // A directory update can supersede this read while it is in flight.
+    if (catalogReads.get(key) === next) cacheCatalog(key, value);
+    return value;
+  }).finally(() => {
+    if (catalogReads.get(key) === next) catalogReads.delete(key);
+  });
+  catalogReads.set(key, next);
+  return next;
+}
 
 type DraftProvider = 'personal.codex' | 'acp.deepseek-harness' | 'acp.opencode';
 type DraftProps = {
@@ -18,11 +59,13 @@ type SessionProps = {
   session: ManagedSession;
   settings: ManagedSettings | null;
   pendingModelId?: string;
+  optimisticModelId?: string;
   onSettings: (value: ManagedSettings) => void;
   onSelect: (id: string) => Promise<void>;
   locked: boolean;
 };
 type Props = (DraftProps | SessionProps) & {
+  instanceRevision?: string;
   services?: import('../services/managedSessions').ManagedServiceCatalog;
   onSelectService?: (serviceId?: string, modelId?: string) => Promise<boolean>;
   onOpenServices?: (add: boolean) => void;
@@ -33,26 +76,51 @@ export function ConversationModelMenu(props: Props) {
   const disclosure = useRef<HTMLDetailsElement>(null);
   const trigger = useRef<HTMLElement>(null);
   const request = useRef(0);
-  const [catalog, setCatalog] = useState<ManagedModelOption[]>([]);
-  const [loading, setLoading] = useState(true);
-  const [failed, setFailed] = useState(false);
   const draft = 'workspace' in props;
+  const key = JSON.stringify(draft
+    ? [props.provider, conversationPathKey(props.workspace), props.runtimeInstanceId, props.instanceRevision]
+    : [props.session.runtime_provider, conversationPathKey(props.session.workspace_ref), props.session.session_id, props.session.provider_session_id, props.instanceRevision]);
+  const cached = catalogs.get(key);
+  const [catalog, setCatalog] = useState<{ key: string; value: ModelCatalog }>();
+  const [failedKey, setFailedKey] = useState('');
+  const [choosingService, setChoosingService] = useState<{ model?: string }>();
+  const serviceWrite = useRef(false);
+  const inFlight = useRef(false);
+  const entry = catalog?.key === key ? catalog.value : cached;
   const locked = !draft && props.locked;
-  const settings = draft ? null : props.settings;
-  const options = draft ? catalog : settings?.can_change_model ? settings.available_models ?? [] : [];
+  const settings = draft ? null : props.settings ?? entry?.settings;
+  const options = draft ? entry?.options ?? [] : settings?.can_change_model ? settings.available_models ?? [] : [];
+  const loading = !entry && !settings && failedKey !== key;
+  const failed = failedKey === key && !entry && !settings;
   const currentId = draft ? props.selectedModelId : settings?.current_model_id;
   const model = settings?.current_model;
-  const displayId = draft ? currentId : props.pendingModelId || currentId;
+  const displayId = draft ? currentId : props.optimisticModelId || props.pendingModelId || currentId;
   const service = props.services;
   const selectedRoute = service?.selected;
   const selectedService = service?.groups.find(group => group.id === selectedRoute?.service_id);
   const serviceStatus = selectedRoute && !service?.supported ? '已保留选择，切回 Codex 生效'
     : !service?.selection_available && selectedRoute ? '服务配置已变更，重新选用'
     : service?.pending ? '下一轮生效' : selectedRoute ? '执行器已接纳' : '';
-  const label = (service?.supported ? selectedRoute?.model_id : undefined) || options.find(option => option.id === displayId)?.label
+  const routeLabel = choosingService ? choosingService.model : service?.supported ? selectedRoute?.model_id : undefined;
+  const label = routeLabel || options.find(option => option.id === displayId)?.label
     || displayId || model?.model || '模型';
 
-  useEffect(() => () => { request.current += 1; }, []);
+  useEffect(() => () => {
+    request.current += 1;
+    inFlight.current = false;
+  }, [key]);
+  const refreshOpenCatalog = useRef<() => void>(() => {});
+  refreshOpenCatalog.current = () => {
+    if (disclosure.current?.open) void readOptions(true);
+  };
+  useEffect(() => watchCatalogDirectory(() => {
+    if (disclosure.current?.open) refreshOpenCatalog.current();
+    else {
+      request.current += 1;
+      inFlight.current = false;
+    }
+  }), []);
+  useEffect(() => { refreshOpenCatalog.current(); }, [key]);
   useEffect(() => {
     function dismiss(event: PointerEvent) {
       if (event.target instanceof Node && disclosure.current?.open && !disclosure.current.contains(event.target)) {
@@ -63,29 +131,33 @@ export function ConversationModelMenu(props: Props) {
     return () => document.removeEventListener('pointerdown', dismiss, true);
   }, []);
 
-  async function readOptions() {
+  async function readOptions(force = false) {
+    if ((!force && inFlight.current) || (!force && cached && Date.now() - cached.readAt < catalogTtl)) return;
     const version = ++request.current;
-    setLoading(true);
-    setFailed(false);
+    inFlight.current = true;
+    setFailedKey('');
     try {
-      if ('workspace' in props) {
-        const result = props.provider === 'personal.codex'
-          ? await managedSessions.codexModels(props.workspace)
-          : await managedSessions.acpModels(props.workspace, props.provider, props.runtimeInstanceId);
-        if (request.current === version) setCatalog(result);
-      } else {
+      const value = await readCatalog(key, async () => {
+        if ('workspace' in props) {
+          const options = props.provider === 'personal.codex'
+            ? await managedSessions.codexModels(props.workspace)
+            : await managedSessions.acpModels(props.workspace, props.provider, props.runtimeInstanceId);
+          return { options, readAt: Date.now() };
+        }
         const { session } = props;
-        const value = await managedSessions.settings(session.session_id);
-        if (request.current !== version) return;
-        if (value.session_id !== session.session_id || value.runtime_provider !== session.runtime_provider || value.state === 'unavailable') {
+        const settings = await managedSessions.settings(session.session_id);
+        if (settings.session_id !== session.session_id || settings.runtime_provider !== session.runtime_provider || settings.state === 'unavailable') {
           throw new Error('Model metadata unavailable');
         }
-        props.onSettings(value);
-      }
+        return { options: settings.available_models ?? [], readAt: Date.now(), settings };
+      });
+      if (request.current !== version) return;
+      if (!draft && value.settings) props.onSettings(value.settings);
+      setCatalog({ key, value });
     } catch {
-      if (request.current === version) setFailed(true);
+      if (request.current === version) setFailedKey(key);
     } finally {
-      if (request.current === version) setLoading(false);
+      if (request.current === version) inFlight.current = false;
     }
   }
 
@@ -94,15 +166,32 @@ export function ConversationModelMenu(props: Props) {
     trigger.current?.focus({ preventScroll: true });
   }
 
+  async function selectService(serviceId?: string, modelId?: string) {
+    if (!props.onSelectService || serviceWrite.current) return false;
+    serviceWrite.current = true;
+    setChoosingService({ model: modelId });
+    try {
+      return await props.onSelectService(serviceId, modelId);
+    } finally {
+      serviceWrite.current = false;
+      setChoosingService(undefined);
+    }
+  }
+
   async function choose(id: string) {
-    if (props.disabled || locked) return;
-    if (selectedRoute && !await props.onSelectService?.()) return;
-    if (id !== (currentId ?? '') || (!draft && props.pendingModelId)) void props.onSelect(id);
+    if (props.disabled || locked || serviceWrite.current) return;
+    if (selectedRoute && !await selectService()) return;
+    if (id !== (currentId ?? '') || (!draft && props.pendingModelId)) {
+      // An older background read must not undo the model selected here.
+      request.current += 1;
+      inFlight.current = false;
+      void props.onSelect(id);
+    }
     close();
   }
 
   async function chooseService(serviceId?: string, modelId?: string) {
-    if (await props.onSelectService?.(serviceId, modelId)) close();
+    if (await selectService(serviceId, modelId)) close();
   }
 
   return <details ref={disclosure} className="conversation-composer-model-menu" onToggle={event => {

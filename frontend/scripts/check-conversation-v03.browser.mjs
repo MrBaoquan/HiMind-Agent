@@ -45,7 +45,7 @@ const message = page => page.getByRole('textbox', { name: '消息', exact: true 
 const send = page => page.getByRole('button', { name: '发送', exact: true });
 const stop = page => page.getByRole('button', { name: '停止本轮', exact: true });
 const thumb = page => page.locator('.workspace-conversation-thumbnail img');
-const history = page => page.locator('.conversation-history-toggle');
+const history = page => page.locator('button[aria-controls="shell-sidebar"], .conversation-history-toggle').first();
 const settingsPanel = sessionDetails;
 const themeValues = {
   light: { background: 'rgb(254, 254, 255)', history: 'rgb(247, 247, 248)', text: 'rgb(25, 25, 33)', composerBorder: 'rgb(221, 221, 227)', accent: 'rgb(83, 57, 232)' },
@@ -241,7 +241,7 @@ async function waitForThumbnail(page) {
 
 async function openThread(page, title) {
   if (await history(page).getAttribute('aria-expanded') === 'false') await history(page).click();
-  await page.getByRole('button', { name: new RegExp('^' + title) }).click();
+  await page.locator('.workspace-conversations-list').getByRole('button', { name: new RegExp('^' + title) }).first().click();
   await message(page).waitFor();
 }
 
@@ -495,7 +495,7 @@ try {
           const pasted = await screenshot(page, theme, 'pasted', width === 1440 ? 'pasted' : 'pasted-narrow');
           await send(page).click();
           await stop(page).waitFor();
-          await page.getByText('正在运行', { exact: true }).waitFor();
+          await page.getByRole('log', { name: '对话消息' }).getByText('生成中', { exact: true }).waitFor();
           await page.mouse.move(0, 0);
           const generating = await screenshot(page, theme, 'generating', width === 1440 ? 'generating' : undefined);
           assert.ok(Math.abs(pasted.action.x - generating.action.x) <= 1 && Math.abs(pasted.action.y - generating.action.y) <= 1,

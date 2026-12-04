@@ -59,6 +59,7 @@ if (conversationServicePreview) {
   managedSessions.selectService = async (id, service_id, model_id) => {
     const route = service_id && model_id ? { service_id, model_id, protocol: 'openai-responses', revision: 'test' } : null;
     localStorage.setItem('fixture-route:' + id, JSON.stringify(route));
+    return { selected: route, accepted: null, pending: Boolean(route) };
   };
   managedSessions.onServiceDirectoryChange = async () => () => {};
   agentApi.openSettingsWindow = async (_, _section, _tab, aiTab, field) => {
@@ -304,7 +305,8 @@ if (nativeRevertPreview) {
     return receipt;
   };
 }
-if (workspacePreview && livePreview && !sessionStorage.getItem('fixture-preview-interaction-seeded')) {
+if (workspacePreview && livePreview && !new URLSearchParams(location.search).has('conversation-flow')
+  && !sessionStorage.getItem('fixture-preview-interaction-seeded')) {
   const id = 'managed:workspace-preview';
   append(id, 'turn.started', 'preview-question');
   append(id, 'message.user', 'preview-question', '整理一份可以直接发给团队的发布检查单。');
@@ -1244,7 +1246,7 @@ async function revealResult(path: string, sessionId: string) {
 }
 function ProjectAiFixture() {
   const [projectId, setProjectId] = useState('');
-  return <BuiltinAiProjectConversations projectId={projectId} onProjectChange={setProjectId} />;
+  return <ConfirmProvider><BuiltinAiProjectConversations projectId={projectId} onProjectChange={setProjectId} /></ConfirmProvider>;
 }
 function UnifiedAiFixture() {
   const [child, setChild] = useState(false);
@@ -1255,10 +1257,10 @@ function UnifiedAiFixture() {
   const workspaceTarget = target === 'home' ? null : target === 'extension' || target === 'missing'
     ? { kind: 'extension-workspace' as const, name: '扩展工作区', path }
     : { kind: 'project' as const, projectId: 'fixture-project', name: fixtureProjectName, path };
-  return <div style={{ height: '100vh', display: 'flex', flexDirection: 'column', minHeight: 0 }}>
+  return <ConfirmProvider><div style={{ height: '100vh', display: 'flex', flexDirection: 'column', minHeight: 0 }}>
     {!new URLSearchParams(location.search).has('visual-only') ? <button type="button" onClick={() => { setChild(true); setRevision(value => value + 1); }}>打开指定子目录</button> : null}
     <BuiltinAiPage active workspaceTarget={workspaceTarget} workspaceRequestRevision={revision} />
-  </div>;
+  </div></ConfirmProvider>;
 }
 const recordConversationLocation = (target: NavigationTarget) => { (window as Window & { conversationFixtureLocation?: NavigationTarget }).conversationFixtureLocation = target; };
 function ConversationShellFixture() {
@@ -1436,6 +1438,72 @@ if (new URLSearchParams(location.search).has('executor-switch')) {
     append(id, 'message.user', turn, content);
     append(id, 'message.assistant', turn, '已由 ' + session.runtime_provider + ' 续答。');
     append(id, 'turn.completed', turn);
+    return receipt;
+  };
+}
+if (new URLSearchParams(location.search).has('conversation-flow')) {
+  const readStatus = managedSessions.get;
+  const create = managedSessions.create;
+  const readModels = managedSessions.codexModels;
+  const waitFor = (event: string) => new Promise<void>(resolve => window.addEventListener(event, () => resolve(), { once: true }));
+  const increment = (key: string) => {
+    const count = Number(sessionStorage.getItem(key) || 0) + 1;
+    sessionStorage.setItem(key, String(count));
+    return count;
+  };
+  let newSession = '';
+  let releaseStatus!: () => void;
+  const statusGate = new Promise<void>(resolve => { releaseStatus = resolve; });
+  window.addEventListener('fixture-flow-release-status', releaseStatus);
+  managedSessions.create = async input => {
+    increment('fixture-flow-create');
+    await waitFor('fixture-flow-release-create');
+    const receipt = await create(input);
+    newSession = receipt.session.session_id;
+    return receipt;
+  };
+  managedSessions.get = async id => {
+    if (id === newSession) {
+      increment('fixture-flow-status');
+      await statusGate;
+    }
+    const value = await readStatus(id);
+    return { ...value, executor_switch: { available: sessionStorage.getItem('fixture-flow-no-access') !== '1', pending: null, segments: [] } };
+  };
+  managedSessions.previewExecutorSwitch = async () => { throw new Error('OPENCODE_PROFILE_UNAVAILABLE'); };
+  managedSessions.onServiceDirectoryChange = async refresh => {
+    window.addEventListener('fixture-flow-directory', refresh);
+    return () => window.removeEventListener('fixture-flow-directory', refresh);
+  };
+  managedSessions.codexModels = async path => {
+    const count = increment('fixture-flow-models');
+    await waitFor('fixture-flow-release-models');
+    if (count === 2) throw new Error('Model catalog temporarily unavailable');
+    return readModels(path);
+  };
+  managedSessions.send = async (id, content, request) => {
+    const count = increment('fixture-flow-send');
+    const session = backend.sessions.find(item => item.session_id === id)!;
+    const turn = 'fixture-flow-turn-' + count;
+    const providerRequest = 'fixture-flow-request-' + request;
+    const receipt: ManagedReceipt = { session, request_id: request, turn_id: turn, provider_request_id: providerRequest, delivery_state: 'accepted' };
+    const begin = () => {
+      append(id, 'turn.started', turn);
+      append(id, 'message.user', turn, content, { request_id: providerRequest });
+    };
+    const complete = () => {
+      append(id, 'message.assistant', turn, `短回复 ${count}。`);
+      append(id, 'turn.completed', turn);
+    };
+    window.addEventListener('fixture-flow-complete-' + count, complete, { once: true });
+    if (id === newSession) {
+      begin();
+      await waitFor('fixture-flow-release-send');
+    } else {
+      window.addEventListener('fixture-flow-start-' + count, begin, { once: true });
+    }
+    backend.receipts[request] = receipt;
+    save();
     return receipt;
   };
 }

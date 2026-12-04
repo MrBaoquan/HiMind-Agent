@@ -288,7 +288,7 @@ export const managedSessions = {
     call<ManagedMcpProbe>('tools.probe', { session_id, server_id }),
   serviceCatalog: (session_id: string) => call<ManagedServiceCatalog>('service.catalog', { session_id }),
   selectService: (session_id: string, service_id?: string, model_id?: string) =>
-    call('service.select', { session_id, service_id, model_id }),
+    call<Pick<ManagedServiceCatalog, 'selected' | 'accepted' | 'pending'>>('service.select', { session_id, service_id, model_id }),
   applyServiceToQueuedItem: (session_id: string, item_id: string, revision: number) =>
     call('service.apply', { session_id, item_id, revision }),
   onServiceDirectoryChange: (refresh: () => void) => listen('himind:ai-service-directory-changed', refresh),

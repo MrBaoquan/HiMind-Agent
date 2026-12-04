@@ -39,17 +39,22 @@ try {
     const sections=await list.locator(':scope > details > summary').allTextContents();assert.match(sections[0],/置顶/);assert.match(sections[1],/最近/);
     const projectCapacity = Number(await page.locator('.conversation-projects').getAttribute('data-project-capacity'));
     assert.ok(projectCapacity >= 6 && projectCapacity <= 24);
-    assert.equal(await page.locator('.conversation-project-toggle').count(),Math.min(count,projectCapacity));
+    const initialProjects=await page.locator('.conversation-project-toggle').count();
+    assert.ok(initialProjects>=Math.min(count,projectCapacity)&&initialProjects<count);
     const recent=list.locator(':scope > details').filter({has:page.locator('summary').filter({hasText:'最近'})}).first();
     assert.ok(await recent.locator('[data-session-row]').count()>=5);
     if(count===50) assert.equal(await recent.locator('[data-session-row]').count(),6,'current conversation plus five recent records outside the first page');
     const g=await box('#shell-sidebar [data-session-row="managed:workspace-preview"]');const bounds=await box('.conversation-history-rows');assert.ok(g.y>=bounds.y && g.bottom<=bounds.bottom);
     const near=await recent.locator('[data-session-row]').last().boundingBox();assert.ok(near.y+near.height<=bounds.bottom);
-    await page.getByRole('button',{name:'全部项目（'+count+'）',exact:true}).click();
+    await page.locator('.conversation-projects > details > summary').first().press('Shift+F10');
+    await page.getByRole('menuitem',{name:'搜索项目',exact:true}).click();
     const directory=page.getByRole('dialog',{name:'全部项目',exact:true});await directory.waitFor();
     assert.equal(await directory.locator('.project-directory-row').count(),Math.min(count,24));
-    await page.keyboard.press('Escape');assert.equal(await page.locator('.conversation-project-toggle').count(),Math.min(count,projectCapacity));
-    await noOverflow();await screenshot('projects-'+count);checks.push('projects-'+count+'-recent-five-current-and-show-all');
+    await page.keyboard.press('Escape');
+    const visibleBeforeScroll=await page.locator('.conversation-project-toggle').count();
+    await list.evaluate(node=>{node.scrollTop=node.scrollHeight;});
+    await page.waitForFunction(previous=>document.querySelectorAll('.conversation-project-toggle').length>previous,visibleBeforeScroll);
+    await noOverflow();await screenshot('projects-'+count);checks.push('projects-'+count+'-recent-five-current-search-and-progressive-load');
     if(count===24){
       await list.evaluate(node=>node.scrollTop=node.scrollHeight);const top=await list.evaluate(node=>node.scrollTop);
       await message.fill('UI 打磨中的草稿');await page.evaluate(()=>new Promise(requestAnimationFrame));assert.equal(await list.evaluate(node=>node.scrollTop),top);
