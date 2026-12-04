@@ -268,7 +268,10 @@ try {
 
   const handoffPage = await browser.newPage({viewport:{width:1440,height:900}});
   handoffPage.on('pageerror', error => pageErrors.push(error.message));
-  await handoffPage.goto(origin + '/__inbox?queue=1&workspace-preview=1&native-fork=1&native-revert=1');
+  const sourceDraftKey = 'workspace-conversation-draft.v2:fixture-project:firstDrafts:work-item%3Awi-handoff-fixture';
+  const sourceDraftText = '保留工作项自己的草稿。';
+  await handoffPage.addInitScript(({ key, text }) => localStorage.setItem(key, text), { key: sourceDraftKey, text: sourceDraftText });
+  await handoffPage.goto(origin + '/__inbox?queue=1&workspace-preview=1&native-fork=1&native-revert=1&handoff-from-work-item=1');
   const answer = handoffPage.locator('article.assistant').first();
   await answer.hover();
   await answer.getByRole('button', {name:'从此轮交接'}).click();
@@ -286,7 +289,10 @@ try {
   await handoff.waitFor({state:'detached'});
   assert.equal(await handoffPage.getByRole('textbox', {name:'消息', exact:true}).inputValue(), revisedPreview);
   assert.equal((await backend(handoffPage)).inbox?.length ?? 0, 0);
-  cases.push('handoff opens a new conversation draft using the exact visible completed turn boundary');
+  assert.equal(await handoffPage.evaluate(key => localStorage.getItem(key), sourceDraftKey), sourceDraftText);
+  const stagedDraftKey = 'workspace-conversation-draft.v2:fixture-project:firstDrafts:c%3A%2Ffixture%2Fdashboard-web';
+  assert.equal(await handoffPage.evaluate(key => localStorage.getItem(key), stagedDraftKey), revisedPreview);
+  cases.push('handoff persists an unsent workspace draft from the visible turn and preserves the separate work-item draft');
   await handoffPage.close();
 
   const revertPage = await browser.newPage({viewport:{width:1440,height:900}});

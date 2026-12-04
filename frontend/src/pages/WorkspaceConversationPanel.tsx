@@ -2585,10 +2585,16 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
     if (!workspace || !selected || !paths.some(item => conversationPathKey(item.path) === conversationPathKey(workspace))) {
       return '无法确认新对话的工作区。';
     }
-    const previous = uiState.current?.firstDrafts?.[conversationDraftKey(workspace, draftRequestFor(workspace))];
-    const draft = previous ? `${previous}\n\n${text}` : text;
+    const draftKey = conversationDraftKey(workspace);
+    if (busy) return '请等待当前会话操作结束。';
+    if (!flushDrafts()) return '暂时无法保存草稿，请检查本机存储后重试。';
+    // openDraft clears the incoming work-item request. Stage into its ordinary
+    // workspace draft, leaving the original work-item draft with its owner.
+    const previous = uiState.current.firstDrafts?.[draftKey] ?? '';
+    const draft = !previous ? text : previous === text || previous.endsWith(`\n\n${text}`) ? previous : `${previous}\n\n${text}`;
     if (draft.length > 32_000) return '合并后超过 32000 字，请缩短现有新对话草稿。';
-    saveFirstDraft(workspace, draft);
+    saveDraftText('firstDrafts', draftKey, draft);
+    if (!flushDrafts()) return '交接草稿未写入，请检查本机存储后重试。';
     setProvider(selected.runtime_provider);
     closeHandoff();
     openDraft();

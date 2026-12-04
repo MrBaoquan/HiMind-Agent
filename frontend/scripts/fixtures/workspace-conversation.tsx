@@ -1689,5 +1689,7 @@ createRoot(document.getElementById('root')!).render(<>{new URLSearchParams(locat
   {new URLSearchParams(location.search).has('ai-entry')
     ? <ProjectAiFixture />
     : <WorkspaceConversationPanel projectId="fixture-project" includeChildren={false} paths={fixturePaths} onRevealResult={new URLSearchParams(location.search).has('result-actions') ? revealResult : undefined}
+      {...(new URLSearchParams(location.search).has('handoff-from-work-item') ? { initialPath: fixturePaths[0].path,
+        initialSessionId: 'managed:workspace-preview', workItemRequest: 'work-item:wi-handoff-fixture:0' } : {})}
       onOpenWorkflowRun={resultSidebar ? run => sessionStorage.setItem('fixture-opened-result-run', run) : undefined} />}
 </main>}</>);
