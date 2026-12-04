@@ -7028,9 +7028,10 @@ pub(crate) async fn invoke_plugin_view_capability(
         );
         context.plugin_control = control;
         if capability_id == super::personal_workbench::ENTRY {
-            return super::personal_workbench::invoke(
-                &app, &gateway, &context, &plugin.id, &view.id, input,
-            );
+            if !view.external_capabilities.iter().any(|id| id == super::personal_workbench::ENTRY) {
+                return Err("插件视图未声明工作项交接入口".into());
+            }
+            return super::personal_workbench::invoke(&app, &gateway, &context, input);
         }
         if capability_id == super::plugin_conversation::ENTRY {
             if !super::plugin_view_shell::matches_view(&label, &url, &plugin.id, &view.id) {

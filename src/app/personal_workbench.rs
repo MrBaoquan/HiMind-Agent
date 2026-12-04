@@ -6,10 +6,7 @@ use serde_json::{json, Value};
 use std::path::Path;
 use tauri::{AppHandle, Emitter, Manager};
 
-pub(super) const ENTRY: &str = "host.personal-workbench.handoff.v1";
-pub(crate) const PLUGIN: &str = "com.himind.work-log";
-const VIEW: &str = "work-log.timeline";
-pub(crate) const FEEDBACK_COLLECT: &str = "dingtalk.feedback.collect";
+pub(crate) const ENTRY: &str = "host.work-item.handoff.v1";
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -41,7 +38,7 @@ fn validate(handoff: &Handoff) -> Result<(), String> {
         || handoff
             .message_refs
             .iter()
-            .any(|reference| reference.len() > 2048 || !reference.starts_with("dingtalk:"))
+            .any(|reference| reference.is_empty() || reference.len() > 2048 || reference.chars().any(char::is_control))
     {
         return Err("反馈工作项或交接草稿无效".into());
     }
@@ -140,13 +137,8 @@ pub(super) fn invoke(
     app: &AppHandle,
     gateway: &CapabilityGateway,
     context: &InvocationContext,
-    plugin: &str,
-    view: &str,
     input: Value,
 ) -> Result<Value, String> {
-    if plugin != PLUGIN || view != VIEW {
-        return Err("插件视图未获准打开个人工作台交接".into());
-    }
     let handoff: Handoff = serde_json::from_value(input).map_err(|error| error.to_string())?;
     validate(&handoff)?;
     let registry = Registry::load().map_err(|error| error.to_string())?;
