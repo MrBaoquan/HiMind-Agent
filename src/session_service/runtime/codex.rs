@@ -597,8 +597,69 @@ pub(crate) fn background_terminals(
     owner.call_with_timeout(input, Duration::from_secs(6))
 }
 
+pub(crate) fn conversation_background_terminals(
+    workspace: &str,
+    root: &str,
+) -> Result<Value, String> {
+    controller::existing(PROVIDER, workspace)
+        .ok_or("SESSION_BACKGROUND_UNAVAILABLE")?
+        .call_with_timeout(
+            json!({"operation":"background.catalog","session_id":root}),
+            Duration::from_secs(6),
+        )
+}
+
+fn loaded_background_threads(rpc: &Rpc, deadline: Instant) -> Result<HashSet<String>, String> {
+    let mut threads = HashSet::new();
+    let mut cursors = HashSet::new();
+    let mut cursor: Option<String> = None;
+    for _ in 0..8 {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        let value = rpc
+            .submit_guarded(
+                "thread/loaded/list",
+                json!({"limit":128,"cursor":cursor}),
+                || Ok(()),
+            )?
+            .wait_preserving_connection(remaining)?;
+        let data = value["data"]
+            .as_array()
+            .ok_or("SESSION_BACKGROUND_UNCONFIRMED")?;
+        if data.len() > 128 {
+            return Err("SESSION_BACKGROUND_UNCONFIRMED".into());
+        }
+        for id in data {
+            let id = id
+                .as_str()
+                .filter(|id| !id.is_empty() && id.len() <= 512)
+                .ok_or("SESSION_BACKGROUND_UNCONFIRMED")?;
+            threads.insert(id.to_owned());
+        }
+        match value.get("nextCursor") {
+            None | Some(Value::Null) => return Ok(threads),
+            Some(Value::String(next))
+                if !next.is_empty() && next.len() <= 512 && cursors.insert(next.clone()) =>
+            {
+                cursor = Some(next.clone());
+            }
+            _ => break,
+        }
+    }
+    Err("SESSION_BACKGROUND_UNCONFIRMED".into())
+}
+
 fn native_background_terminals(rpc: &Rpc, native: &str) -> Result<Vec<String>, String> {
-    let deadline = Instant::now() + Duration::from_secs(2);
+    native_background_terminals_until(rpc, native, Instant::now() + Duration::from_secs(2))
+}
+
+fn native_background_terminals_until(
+    rpc: &Rpc,
+    native: &str,
+    deadline: Instant,
+) -> Result<Vec<String>, String> {
     let mut ids = Vec::new();
     let mut cursors = HashSet::new();
     let mut cursor: Option<String> = None;
@@ -1462,6 +1523,64 @@ fn handler_with_runtime(
             .session_id
             .as_deref()
             .ok_or("SESSION_MANAGED_ID_REQUIRED")?;
+        if request.operation == "background.catalog" {
+            let launch = launch
+                .as_ref()
+                .filter(|_| personal.is_none())
+                .ok_or("SESSION_BACKGROUND_UNAVAILABLE")?;
+            let root = ledger
+                .get_public_session_binding(session_id)
+                .map_err(|e| e.to_string())?
+                .ok_or("SESSION_NOT_FOUND")?;
+            if !root.matches_owner(&root.runtime_provider, &workspace)
+                || ledger
+                    .session_segment_root(session_id)
+                    .map_err(|e| e.to_string())?
+                    .is_some()
+                || ledger
+                    .is_plugin_proposal_session(session_id)
+                    .map_err(|e| e.to_string())?
+                || ledger
+                    .session_is_deleted(session_id)
+                    .map_err(|e| e.to_string())?
+            {
+                return Err("SESSION_BACKGROUND_UNAVAILABLE".into());
+            }
+            let candidates = ledger
+                .codex_conversation_segments(session_id)
+                .map_err(|e| e.to_string())?;
+            let deadline = Instant::now() + Duration::from_secs(3);
+            let loaded = loaded_background_threads(&rpc, deadline)?;
+            let mut groups = Vec::new();
+            for (segment, native) in candidates {
+                if !loaded.contains(&native) {
+                    continue;
+                }
+                let reference = ledger
+                    .get_public_session_binding(&segment)
+                    .map_err(|e| e.to_string())?
+                    .ok_or("SESSION_BACKGROUND_UNAVAILABLE")?;
+                if reference.provider_session_id != native
+                    || !reference.matches_owner(PROVIDER, &workspace)
+                    || ledger
+                        .session_is_deleted(&segment)
+                        .map_err(|e| e.to_string())?
+                    || ledger
+                        .is_plugin_proposal_session(&segment)
+                        .map_err(|e| e.to_string())?
+                {
+                    return Err("SESSION_BACKGROUND_UNAVAILABLE".into());
+                }
+                ledger
+                    .verify_session_executor(&segment, &launch.binding)
+                    .map_err(|e| e.to_string())?;
+                let process_ids = native_background_terminals_until(&rpc, &native, deadline)?;
+                if !process_ids.is_empty() {
+                    groups.push(json!({"segment":segment,"owner":background_owner,"process_ids":process_ids}));
+                }
+            }
+            return Ok(json!({"groups":groups}));
+        }
         let reference = ledger
             .get_session_binding(session_id)
             .map_err(|e| e.to_string())?
@@ -1512,9 +1631,10 @@ fn handler_with_runtime(
             request.operation.as_str(),
             "background.list" | "background.stop"
         ) {
-            if ledger
-                .is_plugin_proposal_session(session_id)
-                .map_err(|e| e.to_string())?
+            if personal.is_some()
+                || ledger
+                    .is_plugin_proposal_session(session_id)
+                    .map_err(|e| e.to_string())?
                 || ledger
                     .session_is_deleted(session_id)
                     .map_err(|e| e.to_string())?
@@ -2795,6 +2915,11 @@ input.on('line', line => {
   const reply = result => console.log(JSON.stringify({id, result}));
   if (method === 'initialize') return reply({userAgent: 'fixture'});
   if (method === 'initialized') return;
+  if (method === 'thread/loaded/list') {
+    if (params.cursor === null) return reply({data: ['unrelated-thread'], nextCursor: 'more'});
+    if (params.cursor !== 'more') process.exit(6);
+    return reply({data: ['owned-thread'], nextCursor: null});
+  }
   if (params.threadId !== 'owned-thread') process.exit(3);
   if (method === 'thread/backgroundTerminals/list') {
     if (!params.cursor) return reply({data: [], nextCursor: 'second'});
@@ -2810,6 +2935,10 @@ input.on('line', line => {
         ]);
         let process = CodexProcess::start(&mut command, Arc::new(|_| Ok(()))).unwrap();
         let rpc = &process.rpc;
+        assert_eq!(
+            loaded_background_threads(rpc, Instant::now() + Duration::from_secs(2)).unwrap(),
+            HashSet::from(["owned-thread".into(), "unrelated-thread".into()])
+        );
         assert_eq!(
             native_background_terminals(rpc, "owned-thread").unwrap(),
             ["123"]

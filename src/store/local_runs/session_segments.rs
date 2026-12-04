@@ -52,8 +52,11 @@ mod tests {
         )
         .unwrap();
         let third =
-            SessionRuntimeReference::new_managed(codex, "switch-codex", workspace, None).unwrap();
-        for reference in [&original, &second, &third] {
+            SessionRuntimeReference::new_managed(codex, "switch-codex", workspace.clone(), None)
+                .unwrap();
+        let unrelated =
+            SessionRuntimeReference::new_managed(codex, "unrelated", workspace, None).unwrap();
+        for reference in [&original, &second, &third, &unrelated] {
             ledger.register_session_binding(reference).unwrap();
         }
         let observe =
@@ -123,9 +126,18 @@ mod tests {
         assert_eq!(events[4].event.payload["content"], "third");
         assert_eq!(
             ledger
+                .codex_conversation_segments(&original.session_id)
+                .unwrap(),
+            [
+                (original.session_id, "original".into()),
+                (third.session_id, "switch-codex".into())
+            ]
+        );
+        assert_eq!(
+            ledger
                 .session_catalog(5, 0, None, None, None, None, false)
                 .unwrap()["total"],
-            1
+            2
         );
     }
 }
@@ -184,6 +196,27 @@ impl LocalRunLedger {
             "SELECT internal_id FROM managed_session_segments WHERE root_id=?1 ORDER BY number DESC LIMIT 1",
             [root], |row| row.get(0),
         ).optional()?)
+    }
+
+    pub(crate) fn codex_conversation_segments(
+        &self,
+        root: &str,
+    ) -> Result<Vec<(String, String)>, Box<dyn Error>> {
+        let connection = self.connection()?;
+        let mut statement = connection.prepare(
+            "SELECT 0 AS segment_number, s.session_id, s.provider_session_id
+             FROM managed_sessions s WHERE s.session_id=?1 AND s.runtime_provider=?2
+             UNION ALL
+             SELECT g.number, s.session_id, s.provider_session_id
+             FROM managed_session_segments g JOIN managed_sessions s ON s.session_id=g.internal_id
+             WHERE g.root_id=?1 AND s.runtime_provider=?2 ORDER BY segment_number",
+        )?;
+        let rows = statement
+            .query_map(params![root, crate::runtime::PROVIDER_CODEX], |row| {
+                Ok((row.get(1)?, row.get(2)?))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
     }
 
     pub(crate) fn session_switch(

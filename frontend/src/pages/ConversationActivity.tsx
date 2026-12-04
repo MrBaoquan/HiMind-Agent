@@ -2,22 +2,24 @@ import { useEffect, useRef, useState } from 'react';
 import { Clock, Square } from 'lucide-react';
 import { managedSessions, type ManagedBackgroundActivity, type ManagedEvent } from '../services/managedSessions';
 
-export function ConversationActivity({ sessionId, observeBackground, activeTurn, pendingTools, locate }: {
+export function ConversationActivity({ sessionId, nativeSessionId, observeBackground, activeTurn, pendingTools, locate }: {
   sessionId: string;
+  nativeSessionId?: string;
   observeBackground: boolean;
   activeTurn: string;
   pendingTools: ManagedEvent[];
   locate: (sequence: number) => void;
 }) {
-  const [snapshot, setSnapshot] = useState<ManagedBackgroundActivity>();
+  const [groups, setGroups] = useState<ManagedBackgroundActivity[]>([]);
   const [stale, setStale] = useState(false);
   const [stopIssue, setStopIssue] = useState('');
-  const [stopping, setStopping] = useState<string>();
+  const [stopping, setStopping] = useState(false);
   const [refresh, setRefresh] = useState(0);
-  const affectedStop = useRef<string | undefined>(undefined);
+  const stoppingRef = useRef(false);
+  const stopVersion = useRef(0);
   useEffect(() => {
     if (!observeBackground) {
-      setSnapshot(undefined);
+      setGroups([]);
       setStale(false);
       setStopIssue('');
       return;
@@ -26,23 +28,24 @@ export function ConversationActivity({ sessionId, observeBackground, activeTurn,
     let timer: number;
     let reading = false;
     async function read() {
-      if (disposed || reading || document.hidden || affectedStop.current) return;
+      if (disposed || reading || document.hidden || stoppingRef.current) return;
       reading = true;
+      const version = stopVersion.current;
       let delay = 12000;
       try {
         const next = await managedSessions.backgroundActivity(sessionId);
-        if (disposed || affectedStop.current) return;
-        setSnapshot(next);
+        if (disposed || version !== stopVersion.current) return;
+        setGroups(next.groups);
         setStale(false);
-        if (!next.process_ids.length) setStopIssue('');
-        delay = next.process_ids.length ? 4000 : 12000;
+        if (!next.groups.length) setStopIssue('');
+        delay = next.groups.length ? 4000 : 12000;
       } catch {
-        if (disposed || affectedStop.current) return;
+        if (disposed || version !== stopVersion.current) return;
         setStale(true);
         delay = 30000;
       } finally {
         reading = false;
-        if (!disposed && !affectedStop.current && !document.hidden) timer = window.setTimeout(read, delay);
+        if (!disposed && !stoppingRef.current && !document.hidden) timer = window.setTimeout(read, delay);
       }
     }
     const wake = () => {
@@ -56,28 +59,33 @@ export function ConversationActivity({ sessionId, observeBackground, activeTurn,
       window.clearTimeout(timer);
       document.removeEventListener('visibilitychange', wake);
     };
-  }, [observeBackground, refresh, sessionId]);
+  }, [observeBackground, refresh, sessionId, nativeSessionId]);
 
-  async function stop(processId: string) {
-    if (!snapshot || stale || affectedStop.current) return;
-    affectedStop.current = processId;
-    setStopping(processId);
+  async function stop(group: ManagedBackgroundActivity, processId: string) {
+    if (stale || stoppingRef.current) return;
+    stoppingRef.current = true;
+    stopVersion.current++;
+    setStopping(true);
     setStopIssue('');
     try {
-      const result = await managedSessions.stopBackgroundActivity(sessionId, processId, snapshot);
+      const result = await managedSessions.stopBackgroundActivity(sessionId, processId, group);
       if (result.active) setStopIssue('终端仍在运行');
-      else setSnapshot({ ...snapshot, process_ids: snapshot.process_ids.filter(id => id !== processId) });
+      else setGroups(current => current.flatMap(row => {
+        if (row.segment !== group.segment || row.owner !== group.owner) return [row];
+        const process_ids = row.process_ids.filter(id => id !== processId);
+        return process_ids.length ? [{ ...row, process_ids }] : [];
+      }));
     } catch {
       setStale(true);
       setStopIssue('停止结果待核对');
     } finally {
-      affectedStop.current = undefined;
-      setStopping(undefined);
+      stoppingRef.current = false;
+      setStopping(false);
       setRefresh(version => version + 1);
     }
   }
 
-  const terminals = observeBackground ? snapshot?.process_ids ?? [] : [];
+  const terminals = observeBackground ? groups.flatMap(group => group.process_ids.map(processId => ({ group, processId }))) : [];
   const latest = pendingTools[pendingTools.length - 1];
   if (!terminals.length && !latest && !stopIssue) return null;
   return <details className="conversation-composer-activity">
@@ -88,10 +96,10 @@ export function ConversationActivity({ sessionId, observeBackground, activeTurn,
         : latest?.event.turn_id === activeTurn ? '进行中' : '结果待核对'}</small>
     </summary>
     <ul>
-      {terminals.map(processId => <li key={processId}>
+      {terminals.map(({ group, processId }) => <li key={group.segment + ':' + processId}>
         <span>终端 {processId}</span>
-        <button type="button" className="btn btn-icon" disabled={stale || Boolean(stopping)}
-          onClick={() => void stop(processId)} aria-label={`停止后台终端 ${processId}`} title="停止后台终端">
+        <button type="button" className="btn btn-icon" disabled={stale || stopping}
+          onClick={() => void stop(group, processId)} aria-label={`停止后台终端 ${processId}`} title="停止后台终端">
           <Square size={13} aria-hidden="true" />
         </button>
       </li>)}

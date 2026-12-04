@@ -4093,9 +4093,10 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
             <button type="button" className="btn btn-icon" title="关闭上下文用量" aria-label="关闭上下文用量"
               onClick={() => { ++contextReadSequence.current; setContextReadback(null); }}><X size={14} aria-hidden="true" /></button>
           </div> : null}
-          {selectedId ? <ConversationActivity key={selectedId + ':' + (selected?.provider_session_id ?? '')}
-            sessionId={selectedId} observeBackground={active && historyReady && !historyView && !sidePane && !selectedDeleted
-              && selected?.runtime_provider === 'personal.codex' && Boolean(control?.turn_id)}
+          {selectedId ? <ConversationActivity key={'activity:' + selectedId} sessionId={selectedId} nativeSessionId={selected?.provider_session_id}
+            observeBackground={active && historyReady && !historyView && !sidePane && !selectedDeleted
+              && (Boolean(executorOptions?.segments.length)
+                || (selected?.runtime_provider === 'personal.codex' && Boolean(control?.turn_id)))}
             activeTurn={view.activeTurn} pendingTools={activity} locate={sequence => void locateMessage(sequence, 'tool.started')} /> : null}
           {activeQuestion && selectedId ? <ConversationQuestions key={activeQuestion.id} sessionId={selectedId}
             provider={providerName(selected.runtime_provider)} request={activeQuestion} disabled={Boolean(busy) || stoppingCodexTurn}

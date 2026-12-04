@@ -21,7 +21,7 @@ page.on('pageerror', error => failures.push(error.message));
 
 try {
   const url = 'http://127.0.0.1:' + server.httpServer.address().port + '/scripts/fixtures/conversation-entry.html';
-  await page.goto(url + '?shell-entry&workspace-preview&executor-switch', { timeout: 120000, waitUntil: 'domcontentloaded' });
+  await page.goto(url + '?shell-entry&workspace-preview&executor-switch&background-activity', { timeout: 120000, waitUntil: 'domcontentloaded' });
   const log = page.getByRole('log', { name: '对话消息' });
   const textbox = page.getByRole('textbox', { name: '消息', exact: true });
   const button = name => page.getByRole('button', { name, exact: true });
@@ -75,6 +75,16 @@ try {
   await button('发送').click();
   await log.getByText('Codex → OpenCode', { exact: true }).waitFor();
   await log.getByText('已由 acp.opencode 续答。', { exact: true }).waitFor();
+  const activity = page.locator('.conversation-composer-activity');
+  await activity.getByText('后台终端 · 1', {exact:true}).click();
+  const stopPrevious = activity.getByRole('button', {name:'停止后台终端 12345', exact:true});
+  await stopPrevious.waitFor();
+  await page.screenshot({ path: resolve(runtime.directory, 'previous-executor-terminal.png') });
+  await stopPrevious.click();
+  await activity.waitFor({state:'hidden'});
+  assert.deepEqual(await page.evaluate(() => JSON.parse(sessionStorage.getItem('fixture-background-stop'))),
+    {id:'managed:workspace-preview', processId:'12345'});
+  await waitProvider('acp.opencode');
 
   await pick('Codex');
   await waitProvider('personal.codex');
@@ -110,9 +120,9 @@ try {
 
   assert.deepEqual(failures, []);
   writeFileSync(resolve(runtime.directory, 'result.json'), JSON.stringify({
-    checks: ['failed preview preserves selection', 'stale status cannot undo cancellation', 'target model and provider are sent together', 'compatible selection completes with one pick', 'incompatible source requires explicit access', 'pending intent and draft survive reload', 'both directions keep app identity and workspace', 'segment boundaries and distinct receipts', 'handoff refreshes a newly registered workspace and opens the unsent draft'],
+    checks: ['failed preview preserves selection', 'stale status cannot undo cancellation', 'target model and provider are sent together', 'compatible selection completes with one pick', 'incompatible source requires explicit access', 'pending intent and draft survive reload', 'both directions keep app identity and workspace', 'segment boundaries and distinct receipts', 'handoff refreshes a newly registered workspace and opens the unsent draft', 'previous Codex terminal stays accessible after the OpenCode segment starts'],
   }, null, 2));
-  console.log(JSON.stringify({ passed: true, groups: 9, evidence: runtime.directory }));
+  console.log(JSON.stringify({ passed: true, groups: 10, evidence: runtime.directory }));
 } catch (error) {
   await page.screenshot({ path: resolve(runtime.directory, 'failure.png') }).catch(() => {});
   throw error;
