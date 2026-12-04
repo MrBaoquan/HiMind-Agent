@@ -63,6 +63,7 @@ mod personal_im;
 mod personal_im_chat;
 mod personal_im_worker;
 mod personal_im_workspace;
+pub(crate) mod personal_workbench;
 pub(crate) mod plugin_conversation;
 pub(crate) mod plugin_manager;
 pub(crate) mod plugin_view_host;

@@ -1439,7 +1439,7 @@ mod approval_popup_geometry_tests {
     }
 }
 
-fn show_main_window(app: &tauri::AppHandle) {
+pub(super) fn show_main_window(app: &tauri::AppHandle) {
     let Some(window) = app.get_webview_window("main") else {
         // The main window comes from tauri.conf.json, so its absence means
         // creation failed (typically a WebView2 environment that could not be
@@ -1461,7 +1461,7 @@ fn show_main_window(app: &tauri::AppHandle) {
 /// 深链唤起落点（ADR 0118 写通道②）：`Main` 只把主窗口带到前台；`SettingsAi`
 /// 额外把设置窗口开到「AI 连接」面板，让用户在本机完成客户端注册。设置窗口
 /// 不存在时 `open_settings_window` 会按同一路由新建。
-fn open_agent_open_target(app: &tauri::AppHandle, target: crate::AgentOpenTarget) {
+pub(super) fn open_agent_open_target(app: &tauri::AppHandle, target: crate::AgentOpenTarget) {
     match target {
         crate::AgentOpenTarget::Main => show_main_window(app),
         crate::AgentOpenTarget::MissionAssignment(mission_id) => {

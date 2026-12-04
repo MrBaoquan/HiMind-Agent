@@ -36,13 +36,29 @@ Plugins may declare capability dependencies:
 ```
 
 Broker dependencies and plugin-view `external_capabilities` have separate
-allowlists. Views retain their UI-facing `media.*`, `audio.*`, `visual.*`,
+authorization rules. Views retain their UI-facing `media.*`, `audio.*`, `visual.*`,
 `asset.*` and `render.*` allowlist. Broker dependencies retain those domains
 and additionally allow the exact read-only Agent session capabilities
 `workspace.session.sources`, `.list`, `.messages` and `.activity`; the broader
-`workspace.*` namespace is not granted. Management namespaces such as
-`system.*`, `plugin.invoke`, `workflow.run.start`, `market.install` and wildcard
-`*` remain forbidden.
+`workspace.*` namespace is not granted. An exact dependency is a request to
+resolve a capability. A registered host capability still needs the host
+policy to permit it. The broker rejects the generic `plugin.invoke` wrapper.
+
+A process plugin may set `broker_export: true` on an individual local
+capability. The broker resolves the current enabled provider through the
+Gateway and requires the caller to declare its exact ID. Read-only exports
+can be called directly from the parent. Local writes require a parent with a
+local write/action risk declaration. Privileged and unknown risk levels
+cannot be exported.
+
+An exported `network_write` is broker-only. The caller and provider must
+declare `network.external.write`. The caller's network-write parent declares
+`broker_write_scope: {"capability": "provider.entry.publish", "input_field": "publish"}`.
+The parent supplies the complete child input as the named object. Agent presents
+the provider, version, child capability and exact input in a fresh manual
+approval. Approval admits one matching child call during that parent
+invocation. A nested call cannot expand or retransmit the authorization.
+Plugin-supplied confirmation fields carry no Agent authority.
 
 As of Agent 0.3.94, a plugin may declare up to 64 distinct capability
 dependencies. The bound accommodates existing media integrations plus exact
@@ -71,10 +87,9 @@ deadline, declaration and recursion policy, then calls the normal Agent
 Gateway with `InvocationSource::Plugin`. The plugin never learns the Agent
 HTTP endpoint, provider credential or other plugins' process endpoints.
 
-Nested calls use the same Gateway resolution rules: aliases, approval,
-availability, input schemas, provider routing and audit. The parent capability's
-approval covers its declared child calls; child calls cannot request approval
-for the user themselves. The broker rejects a cycle or excessive depth.
+Nested calls use the Gateway's current registration, provider availability,
+input schemas, policy and audit. Broker calls use the registered ID directly.
+The broker rejects cycles and excessive depth.
 
 Capability dependencies do not replace plugin dependencies. `plugin_dependencies`
 controls installation/version order. `capability_dependencies` controls runtime

@@ -162,7 +162,20 @@ pub(crate) struct PluginCapabilityManifest {
     pub availability: String,
     #[serde(default = "default_plugin_capability_timeout")]
     pub timeout_seconds: u64,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub broker_export: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub broker_write_scope: Option<BrokerWriteScope>,
 }
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct BrokerWriteScope {
+    pub capability: String,
+    pub input_field: String,
+}
+
+pub(crate) const BROKER_EXTERNAL_WRITE_PERMISSION: &str = "network.external.write";
 
 /// 插件声明的一个凭据字段。
 ///
@@ -1512,6 +1525,8 @@ fn builtin_plugin(
                 risk_level: "builtin_policy".to_string(),
                 availability: "local".to_string(),
                 timeout_seconds: default_plugin_capability_timeout(),
+                broker_export: false,
+                broker_write_scope: None,
             })
             .collect(),
         credentials: builtin_credential_requests(id),
@@ -1981,6 +1996,8 @@ pub(crate) fn probe_plugin_transport(plugin_id: &str) -> Result<Value, Box<dyn E
         risk_level: "read_only".to_string(),
         availability: "local".to_string(),
         timeout_seconds: 30,
+        broker_export: false,
+        broker_write_scope: None,
     };
     let started = std::time::Instant::now();
     let outcome = invoke_plugin_process(
@@ -2048,6 +2065,24 @@ pub(crate) fn invoke_plugin_capability_for_item(
     trusted_dashboard_url: Option<&str>,
     extra_env: &[(String, String)],
 ) -> Result<Value, Box<dyn Error>> {
+    invoke_plugin_capability_checked(
+        plugin,
+        capability_id,
+        input,
+        trusted_dashboard_url,
+        extra_env,
+        false,
+    )
+}
+
+pub(super) fn invoke_plugin_capability_checked(
+    plugin: &PluginRegistryItem,
+    capability_id: &str,
+    input: Value,
+    trusted_dashboard_url: Option<&str>,
+    extra_env: &[(String, String)],
+    approved_external_write: bool,
+) -> Result<Value, Box<dyn Error>> {
     let mut trace = performance::Trace::new("plugin.invocation", &plugin.id, capability_id);
     let _scope = scheduler::ensure_scope();
     let capability = plugin
@@ -2055,6 +2090,12 @@ pub(crate) fn invoke_plugin_capability_for_item(
         .iter()
         .find(|capability| capability.id == capability_id)
         .ok_or_else(|| format!("plugin capability not found: {capability_id}"))?;
+    if (capability.broker_write_scope.is_some()
+        || capability.broker_export && capability.risk_level == "network_write")
+        && !approved_external_write
+    {
+        return Err("external write requires Gateway approval".into());
+    }
     validate_input_schema(&capability.input_schema, &input)?;
     trace.mark("schema");
     // 环境不满足时在宿主侧直接阻断：这是「这台机器还缺工具」，不是插件故障，
@@ -2124,6 +2165,8 @@ pub(crate) fn invoke_credential_import_handler(
         risk_level: "read_only".into(),
         availability: "local".into(),
         timeout_seconds: 15,
+        broker_export: false,
+        broker_write_scope: None,
     };
     invoke_plugin_process(
         plugin,
@@ -2831,6 +2874,32 @@ pub(crate) fn validate_manifest_contributions(
             return Err(format!("duplicate capability dependency: {pattern}").into());
         }
     }
+    for capability in &manifest.capabilities {
+        let network_write = capability.risk_level == "network_write";
+        let can_write = manifest
+            .permissions
+            .iter()
+            .any(|permission| permission == BROKER_EXTERNAL_WRITE_PERMISSION);
+        if capability.broker_export
+            && (manifest.runtime != "process-jsonrpc-stdio"
+                || !matches!(capability.availability.as_str(), "" | "local")
+                || !(matches!(capability.risk_level.as_str(), "read_only" | "local_write")
+                    || network_write && can_write))
+        {
+            return Err(format!("invalid broker export: {}", capability.id).into());
+        }
+        if let Some(scope) = &capability.broker_write_scope {
+            if capability.broker_export
+                || !network_write
+                || !can_write
+                || scope.capability.contains('*')
+                || !capability_dependencies.contains(scope.capability.as_str())
+                || !valid_capability_segment(&scope.input_field)
+            {
+                return Err(format!("invalid broker write scope: {}", capability.id).into());
+            }
+        }
+    }
     for view in &manifest.contributes.views {
         let mut external = std::collections::HashSet::new();
         for pattern in &view.external_capabilities {
@@ -3378,6 +3447,8 @@ mod tests {
             risk_level: default_risk_level(),
             availability: String::new(),
             timeout_seconds: default_plugin_capability_timeout(),
+            broker_export: false,
+            broker_write_scope: None,
         };
         assert_eq!(
             plugin_invocation_timeout(&capability, &Value::Null),
@@ -3650,6 +3721,8 @@ mod tests {
             risk_level: "process".to_string(),
             availability: "local".to_string(),
             timeout_seconds: 1800,
+            broker_export: false,
+            broker_write_scope: None,
         };
         assert_eq!(
             plugin_invocation_timeout(&capability, &serde_json::json!({})).as_secs(),
@@ -4258,10 +4331,6 @@ mod tests {
         for pattern in [
             "workspace.session.*",
             "workspace.*",
-            "workspace.registry.resolve",
-            "workspace.registry.project.delete",
-            "system.health",
-            "market.install",
             "*",
             "workspace.session.activity.*.bad",
             "workspace.session.activity bad",
@@ -4273,6 +4342,14 @@ mod tests {
                 validate_manifest_contributions(&root, &invalid_dependency).is_err(),
                 "unexpected broker authorization for {pattern}"
             );
+        }
+        for id in [
+            "workspace.registry.resolve",
+            "workspace.registry.project.delete",
+            "system.health",
+            "market.install",
+        ] {
+            assert!(!broker_host_capability_allowed(id));
         }
         invalid_dependency.capability_dependencies = vec![
             "workspace.session.sources".to_string(),
@@ -4790,6 +4867,9 @@ fn valid_capability_segment(segment: &str) -> bool {
 pub(crate) fn validate_external_capability_pattern(pattern: &str) -> Result<(), Box<dyn Error>> {
     validate_capability_pattern_shape(pattern)?;
     let value = pattern.trim();
+    if value == crate::app::personal_workbench::ENTRY {
+        return Ok(());
+    }
     if value.starts_with("asset.pack.") {
         if crate::asset_pack::operations()
             .iter()
@@ -4815,14 +4895,21 @@ pub(crate) fn validate_external_capability_pattern(pattern: &str) -> Result<(), 
 fn validate_broker_capability_pattern(pattern: &str) -> Result<(), Box<dyn Error>> {
     let value = pattern.trim();
     validate_capability_pattern_shape(value)?;
+    if !value.contains('*') || broker_host_capability_allowed(value) {
+        return Ok(());
+    }
+    Err(format!("plugin broker dependencies must name an exact capability: {value}").into())
+}
+
+pub(crate) fn broker_host_capability_allowed(value: &str) -> bool {
     if value.starts_with("asset.pack.") {
         if crate::asset_pack::operations()
             .iter()
             .any(|(operation, _, _)| value == format!("asset.pack.{operation}"))
         {
-            return Ok(());
+            return true;
         }
-        return Err("素材包 broker 能力必须逐项声明".into());
+        return false;
     }
     if matches!(
         value,
@@ -4842,9 +4929,9 @@ fn validate_broker_capability_pattern(pattern: &str) -> Result<(), Box<dyn Error
             .iter()
             .any(|prefix| value.starts_with(prefix))
     {
-        return Ok(());
+        return true;
     }
-    Err(format!("capability is not allowed as a plugin broker dependency: {value}").into())
+    false
 }
 
 fn validate_capability_pattern_shape(pattern: &str) -> Result<(), Box<dyn Error>> {
@@ -5060,13 +5147,10 @@ mod view_external_capability_tests {
             assert!(validate_broker_capability_pattern(capability).is_ok());
             assert!(view_can_invoke_external(&view(&[capability]), capability));
         }
-        for denied in [
-            "media-library.*",
-            "mcp.davinci_resolve.*",
-            "ai.text.generate",
-        ] {
+        for denied in ["media-library.*", "mcp.davinci_resolve.*"] {
             assert!(validate_broker_capability_pattern(denied).is_err());
         }
+        assert!(!broker_host_capability_allowed("ai.text.generate"));
         assert!(!view_can_invoke_external(
             &view(&["media-library.asset.search"]),
             "media-library.asset.adopt"
@@ -5081,14 +5165,18 @@ mod view_external_capability_tests {
         }
         for denied in [
             "media-library.asset.*",
-            "media-library.asset.delete",
             "media-library.remote.*",
             "media-library.discovery.*",
             "media-library.acquisition.*",
-            "media-library.acquisition.delete",
         ] {
             assert!(validate_broker_capability_pattern(denied).is_err());
         }
+        assert!(!broker_host_capability_allowed(
+            "media-library.asset.delete"
+        ));
+        assert!(!broker_host_capability_allowed(
+            "media-library.acquisition.delete"
+        ));
     }
 
     #[test]
@@ -5098,7 +5186,7 @@ mod view_external_capability_tests {
             assert!(validate_broker_capability_pattern(&id).is_ok());
         }
         assert!(validate_broker_capability_pattern("asset.pack.*").is_err());
-        assert!(validate_broker_capability_pattern("asset.pack.execute").is_err());
+        assert!(!broker_host_capability_allowed("asset.pack.execute"));
         assert!(!external_capability_matches(
             "asset.*",
             "asset.pack.install"

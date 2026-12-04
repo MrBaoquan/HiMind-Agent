@@ -18,12 +18,13 @@ import { ConversationEntryDraft } from './ConversationEntryDraft';
 import { inspectEntryDraft, readEntryDraft, transferEntryDraft, type EntryDraftTransfer } from './conversationEntryDraftModel';
 import './BuiltinAiProjectConversations.css';
 
-export function BuiltinAiProjectConversations({ active = true, conversationStates, requestKey = '', draftRequestKey = '', requestDraft = false, chooseUniqueProject = false, projectId, workspacePath: requestedPath, sessionId, actionTarget, onProjectChange, onOpenWorkflowRun, onManageSkills, onManageProject, onBackToProjectActivity, onLocationChange }: {
+export function BuiltinAiProjectConversations({ active = true, conversationStates, requestKey = '', draftRequestKey = '', requestDraft = false, workItemRequest, chooseUniqueProject = false, projectId, workspacePath: requestedPath, sessionId, actionTarget, onProjectChange, onOpenWorkflowRun, onManageSkills, onManageProject, onBackToProjectActivity, onLocationChange }: {
   active?: boolean;
   conversationStates?: ConversationWorkSnapshot | null;
   requestKey?: string;
   draftRequestKey?: string;
   requestDraft?: boolean;
+  workItemRequest?: string;
   chooseUniqueProject?: boolean;
   projectId: string;
   workspacePath?: string;
@@ -262,6 +263,7 @@ export function BuiltinAiProjectConversations({ active = true, conversationState
         conversationStates={conversationStates}
         initialPath={initialPath} initialSessionId={sessionId} initialActionTarget={actionTarget} initialSelection={navigation?.selection}
         initialDraft={requestDraft || Boolean(folderTarget) || Boolean(navigation && !navigation.selection)} initialReadingView={Boolean(folderTarget)}
+        workItemRequest={initialPath && !navigation && !folderTarget ? workItemRequest : undefined}
         projectLabels={projectLabels} context={selected ? picker : undefined}
         welcome={!selected || !paths.length ? welcome : undefined}
         projectNavigation={{

@@ -28,9 +28,8 @@ use crate::business_integration::{
 use crate::capability::dashboard_catalog::DashboardCatalogProvider;
 use crate::capability::execution::CapabilityExecutionContext;
 use crate::capability::plugin::{
-    find_plugin, invoke_plugin_capability_for_item, performance::Trace,
-    registry_json_for_control_plane, registry_snapshot::Snapshot as PluginSnapshot,
-    PluginRegistryItem,
+    find_plugin, performance::Trace, registry_json_for_control_plane,
+    registry_snapshot::Snapshot as PluginSnapshot, PluginRegistryItem,
 };
 use crate::capability::software_distribution::{
     attach_inspection_receipt, consume_inspection_receipt, verify_inspection_receipt,
@@ -96,6 +95,181 @@ struct RegistryCache {
 struct CapabilityCatalog {
     registrations: BTreeMap<String, CapabilityRegistration>,
     plugins: Arc<PluginSnapshot>,
+}
+
+fn broker_plugin_contract<'a>(
+    catalog: &'a CapabilityCatalog,
+    id: &str,
+) -> Option<(
+    &'a PluginRegistryItem,
+    &'a crate::capability::plugin::PluginCapabilityManifest,
+)> {
+    let registration = catalog.registrations.get(id)?;
+    if !matches!(&registration.handler, CapabilityHandler::PluginCapability(capability) if capability == id)
+    {
+        return None;
+    }
+    let owner = registration
+        .descriptor
+        .source
+        .strip_prefix("plugin:")
+        .or_else(|| registration.descriptor.source.strip_prefix("app:"))?;
+    let plugin = catalog
+        .plugins
+        .plugin(owner)
+        .filter(|plugin| plugin.enabled && plugin.runtime == "process-jsonrpc-stdio")?;
+    let contract = plugin
+        .capabilities
+        .iter()
+        .find(|capability| capability.id == id)?;
+    Some((plugin, contract))
+}
+
+fn broker_exports_write(
+    provider: &PluginRegistryItem,
+    contract: &crate::capability::plugin::PluginCapabilityManifest,
+) -> bool {
+    contract.broker_export
+        && contract.risk_level == "network_write"
+        && provider.permissions.iter().any(|permission| {
+            permission == crate::capability::plugin::BROKER_EXTERNAL_WRITE_PERMISSION
+        })
+}
+
+fn prepare_broker_write(
+    context: &InvocationContext,
+    catalog: &CapabilityCatalog,
+    parent: &CapabilityRegistration,
+    input: &Value,
+) -> Result<Option<crate::capability::capability_broker::ApprovedWrite>, Box<dyn Error>> {
+    let Some((caller, contract)) = broker_plugin_contract(catalog, &parent.descriptor.id) else {
+        return Ok(None);
+    };
+    let Some(scope) = &contract.broker_write_scope else {
+        return Ok(None);
+    };
+    use crate::capability::types::InvocationSource;
+    if !matches!(
+        context.source,
+        InvocationSource::Tauri
+            | InvocationSource::Cli
+            | InvocationSource::Mcp
+            | InvocationSource::LocalHttp
+    ) || !context.capability_chain.is_empty()
+        || !caller.permissions.iter().any(|permission| {
+            permission == crate::capability::plugin::BROKER_EXTERNAL_WRITE_PERMISSION
+        })
+        || policy::effective_risk_level(&contract.id, &contract.risk_level) != "R2"
+        || !caller.capability_dependencies.contains(&scope.capability)
+    {
+        return Err("外部写入需要由宿主发起逐次审批".into());
+    }
+    let (provider, child) = broker_plugin_contract(catalog, &scope.capability)
+        .filter(|(provider, child)| {
+            provider.id != caller.id
+                && broker_exports_write(provider, child)
+                && policy::effective_risk_level(&child.id, &child.risk_level) == "R2"
+        })
+        .ok_or("提供方未启用或未声明可委派的外部写入")?;
+    let child_input = input
+        .get(&scope.input_field)
+        .filter(|value| value.is_object())
+        .ok_or("缺少待审批的外部写入范围")?;
+    if serde_json::to_vec(child_input)?.len() > 8192 {
+        return Err("外部写入范围超过审批展示上限".into());
+    }
+    validate_capability_input_schema(&child.input_schema, child_input)?;
+    Ok(Some(crate::capability::capability_broker::ApprovedWrite {
+        capability: child.id.clone(),
+        provider: provider.id.clone(),
+        version: provider.version.clone(),
+        provider_path: provider.path.clone(),
+        contract: serde_json::to_value(child)?,
+        input: child_input.clone(),
+    }))
+}
+
+/// Returns true only for the exact external write approved in the parent call.
+fn authorize_broker_invocation(
+    context: &InvocationContext,
+    catalog: &CapabilityCatalog,
+    requested: &str,
+    resolved: &str,
+    input: &Value,
+) -> Result<bool, Box<dyn Error>> {
+    let provider = broker_plugin_contract(catalog, resolved);
+    let Some(parent_id) = context.capability_chain.last() else {
+        if provider.is_some_and(|(plugin, contract)| broker_exports_write(plugin, contract)) {
+            return Err("外部写入仅接受宿主批准的 Broker 调用".into());
+        }
+        return Ok(false);
+    };
+    let (caller, parent) =
+        broker_plugin_contract(catalog, parent_id).ok_or("调用方已禁用或父能力不存在")?;
+    if context.source != crate::capability::types::InvocationSource::Plugin
+        || context.principal != format!("plugin:{}", caller.id)
+        || requested != resolved
+        || !caller.capability_dependencies.iter().any(|pattern| {
+            crate::capability::plugin::external_capability_matches(pattern, resolved)
+        })
+    {
+        return Err("调用方未声明该 Broker 依赖".into());
+    }
+    let Some((provider, child)) = provider else {
+        let is_plugin = catalog
+            .registrations
+            .get(resolved)
+            .is_some_and(|registration| {
+                matches!(registration.handler, CapabilityHandler::PluginCapability(_))
+            });
+        let host_read_or_local = catalog
+            .registrations
+            .get(resolved)
+            .is_some_and(|registration| {
+                registration.descriptor.risk_level != "network_write"
+                    && policy::risk_rank(policy::effective_risk_level(
+                        resolved,
+                        &registration.descriptor.risk_level,
+                    )) <= policy::risk_rank("R2")
+            });
+        if !is_plugin
+            && host_read_or_local
+            && crate::capability::plugin::broker_host_capability_allowed(resolved)
+        {
+            return Ok(false);
+        }
+        return Err("Broker 无权调用该宿主能力，或插件提供方未启用".into());
+    };
+    if provider.id == caller.id
+        || !caller
+            .capability_dependencies
+            .iter()
+            .any(|id| id == resolved)
+        || !child.broker_export
+    {
+        return Err("插件提供方未公开该能力，或调用方缺少精确依赖声明".into());
+    }
+    match (
+        child.risk_level.as_str(),
+        policy::effective_risk_level(resolved, &child.risk_level),
+    ) {
+        ("read_only", "R1") => Ok(false),
+        ("local_write", "R2")
+            if matches!(parent.risk_level.as_str(), "local_write" | "local_action") =>
+        {
+            Ok(false)
+        }
+        ("network_write", "R2")
+            if broker_exports_write(provider, child)
+                && context
+                    .approved_broker_write
+                    .as_ref()
+                    .is_some_and(|proof| proof.matches(resolved, provider, child, input)) =>
+        {
+            Ok(true)
+        }
+        _ => Err("子能力超出已批准的外部写入范围".into()),
+    }
 }
 
 #[derive(Clone)]
@@ -4984,6 +5158,9 @@ impl CapabilityGateway {
         // Re-enter through the concrete contract so generic plugin.invoke cannot
         // bypass binding, risk classification, approval or execution freezing.
         if capability_id == "plugin.invoke" {
+            if !context.capability_chain.is_empty() {
+                return Err("Broker 需要直接调用已声明的能力".into());
+            }
             let id = input
                 .get("capability_id")
                 .and_then(Value::as_str)
@@ -5018,7 +5195,6 @@ impl CapabilityGateway {
             .cloned()
             .ok_or_else(|| format!("capability not found: {capability_id}"))?;
         let plugin_snapshot = catalog.plugins.clone();
-        drop(catalog);
         trace.mark("registration");
         crate::capability::plugin::scheduler::check_cancelled()?;
         if is_business_integration_handler(&registration.handler)
@@ -5039,6 +5215,16 @@ impl CapabilityGateway {
             return Err(control_plane_provider::unavailable_error(&self.options).into());
         }
         validate_capability_input_schema(&registration.descriptor.input_schema, &input)?;
+        let delegated_write = authorize_broker_invocation(
+            context,
+            &catalog,
+            original_capability_id,
+            capability_id,
+            &input,
+        )?;
+        let parent_broker_write =
+            self.review_broker_write(context, &catalog, &registration, &input)?;
+        drop(catalog);
         if capability_id == "mission.plan.confirm" {
             policy::mission_plan_confirmation_target(&input)?;
         }
@@ -5067,8 +5253,12 @@ impl CapabilityGateway {
         // capabilities only. A local plugin is allowed to define its own
         // `exhibit_id` argument with unrelated semantics.
         validate_exhibit_route_id_input(&registration.descriptor, &input)?;
-        let mut approval_proof =
-            self.enforce_high_risk_approval(context, &registration.descriptor, &input)?;
+        let externally_reviewed = delegated_write || parent_broker_write.is_some();
+        let mut approval_proof = if externally_reviewed {
+            None
+        } else {
+            self.enforce_high_risk_approval(context, &registration.descriptor, &input)?
+        };
         if (registration.descriptor.approval_required
             || policy::risk_rank(policy::effective_risk_level(
                 capability_id,
@@ -5079,6 +5269,7 @@ impl CapabilityGateway {
             && !(capability_id == "mission.attempt.takeover"
                 && input["schema_version"] == "mission.attempt.takeover.v2")
             && approval_proof.is_none()
+            && !externally_reviewed
             && matches!(
                 context.source,
                 crate::capability::types::InvocationSource::Mcp
@@ -7183,7 +7374,7 @@ impl CapabilityGateway {
                     .filter(|item| item.enabled && item.runtime == "process-jsonrpc-stdio")
                     .ok_or_else(|| format!("plugin capability not found: {id}"))?;
                 let (_capability_broker, mut capability_env) =
-                    self.capability_broker_env(context, plugin, &id)?;
+                    self.capability_broker_env(context, plugin, &id, parent_broker_write)?;
                 trace.mark("broker");
                 if prepared_binding.is_some() {
                     capability_env.push((
@@ -7196,12 +7387,13 @@ impl CapabilityGateway {
                     .map(|b| b.execution_lock())
                     .transpose()?;
                 let invoke = || {
-                    invoke_plugin_capability_for_item(
+                    crate::capability::plugin::invoke_plugin_capability_checked(
                         plugin,
                         &id,
                         input.clone(),
                         self.trusted_dashboard_url().as_deref(),
                         &capability_env,
+                        externally_reviewed,
                     )
                 };
                 let mut output = if let Some(execution) = execution.as_deref_mut() {
@@ -8436,43 +8628,37 @@ impl CapabilityGateway {
         context: &InvocationContext,
         input: Value,
     ) -> Result<Value, Box<dyn Error>> {
-        let capability_id = input
-            .get("capability_id")
-            .and_then(|value| value.as_str())
-            .unwrap_or_default()
-            .trim();
-        if capability_id.is_empty() {
-            return Err("capability_id is required".into());
-        }
-        let snapshot = crate::capability::plugin::registry_snapshot()?;
-        let plugin = snapshot
-            .owner(capability_id)
-            .filter(|item| item.runtime == "process-jsonrpc-stdio")
-            .ok_or_else(|| format!("plugin capability not found: {capability_id}"))?;
-        let capability = plugin
-            .capabilities
-            .iter()
-            .find(|capability| capability.id == capability_id)
-            .ok_or_else(|| format!("plugin capability not found: {capability_id}"))?;
-        if matches!(
-            plugin_capability_availability(&plugin, capability),
-            CapabilityAvailability::ControlPlane
-        ) && !control_plane_provider::available(&self.options)
-        {
-            return Err(control_plane_provider::unavailable_error(&self.options).into());
-        }
-        let params = input.get("input").cloned().unwrap_or_else(|| json!({}));
-        validate_mcp_capability_workspace(context, capability_id, &params)?;
-        let (_capability_broker, capability_env) =
-            self.capability_broker_env(context, plugin, capability_id)?;
-        let output = invoke_plugin_capability_for_item(
-            plugin,
-            capability_id,
-            params.clone(),
-            self.trusted_dashboard_url().as_deref(),
-            &capability_env,
+        self.invoke(context, "plugin.invoke", input)
+    }
+
+    fn review_broker_write(
+        &self,
+        context: &InvocationContext,
+        catalog: &CapabilityCatalog,
+        parent: &CapabilityRegistration,
+        input: &Value,
+    ) -> Result<Option<crate::capability::capability_broker::ApprovedWrite>, Box<dyn Error>> {
+        let Some(write) = prepare_broker_write(context, catalog, parent, input)? else {
+            return Ok(None);
+        };
+        let reviewed_input = serde_json::to_string_pretty(&write.input)?;
+        let approved = self.approval_manager.request_explicit_capability_approval(
+            &parent.descriptor.id,
+            format!("审批外部写入：{}", parent.descriptor.name),
+            format!(
+                "父操作：{}\n提供方：{}@{}\n外部操作：{}\n\n{}",
+                parent.descriptor.id,
+                write.provider,
+                write.version,
+                write.capability,
+                reviewed_input
+            ),
         )?;
-        finalize_plugin_capability(context, capability_id, &params, output)
+        if !approved {
+            return Err("外部写入未获批准".into());
+        }
+        crate::capability::plugin::scheduler::check_cancelled()?;
+        Ok(Some(write))
     }
 
     fn capability_broker_env(
@@ -8480,6 +8666,7 @@ impl CapabilityGateway {
         context: &InvocationContext,
         plugin: &PluginRegistryItem,
         capability_id: &str,
+        approved_write: Option<crate::capability::capability_broker::ApprovedWrite>,
     ) -> Result<
         (
             Option<crate::capability::capability_broker::CapabilityBrokerSession>,
@@ -8496,6 +8683,7 @@ impl CapabilityGateway {
         let parent_context = context.clone();
         let parent_control = crate::capability::plugin::scheduler::current_control();
         let gateway = self.clone();
+        let write_available = std::sync::atomic::AtomicBool::new(true);
         let dispatch: crate::capability::capability_broker::Dispatcher =
             Arc::new(move |child_capability, child_input| {
                 let _parent_slot = crate::capability::plugin::scheduler::suspend(
@@ -8515,6 +8703,15 @@ impl CapabilityGateway {
                     parent_context.request_id, parent_capability, child_capability
                 );
                 child_context.record_agent_core_run = false;
+                child_context.approved_broker_write = None;
+                if let Some(write) = &approved_write {
+                    if write.capability == child_capability && write.input == child_input {
+                        if !write_available.swap(false, std::sync::atomic::Ordering::AcqRel) {
+                            return Err("本次批准的外部写入已使用".into());
+                        }
+                        child_context.approved_broker_write = Some(write.clone());
+                    }
+                }
                 if parent_context.source == crate::capability::types::InvocationSource::Channel {
                     return Err("CHANNEL_PLUGIN_DELEGATION_NOT_ALLOWED".to_string());
                 }
@@ -8522,9 +8719,6 @@ impl CapabilityGateway {
                 child_context
                     .capability_chain
                     .push(parent_capability.clone());
-                child_context
-                    .capability_chain
-                    .push(child_capability.to_string());
                 gateway
                     .invoke(&child_context, child_capability, child_input)
                     .map_err(|error| error.to_string())
@@ -11613,6 +11807,189 @@ fn authoring_upgrade_hint(asset_kind: &str, asset_id: &str, minimum: &str) -> St
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn plugin_broker_checks_both_manifests_and_exact_approved_write() {
+        use super::*;
+        use crate::capability::types::InvocationSource;
+        let _guard = crate::store::paths::test_env_lock();
+        let root = std::env::temp_dir().join(format!("broker-contract-{}", rand::random::<u64>()));
+        let old_home = std::env::var_os("HIMIND_AGENT_HOME");
+        let old_dev = std::env::var_os("HIMIND_PLUGIN_DEVELOPMENT_REGISTRY");
+        struct Restore(Option<std::ffi::OsString>, Option<std::ffi::OsString>);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                for (key, previous) in [
+                    ("HIMIND_AGENT_HOME", &self.0),
+                    ("HIMIND_PLUGIN_DEVELOPMENT_REGISTRY", &self.1),
+                ] {
+                    if let Some(value) = previous {
+                        std::env::set_var(key, value);
+                    } else {
+                        std::env::remove_var(key);
+                    }
+                }
+            }
+        }
+        let _restore = Restore(old_home, old_dev);
+        std::env::set_var("HIMIND_AGENT_HOME", &root);
+        std::env::set_var(
+            "HIMIND_PLUGIN_DEVELOPMENT_REGISTRY",
+            root.join("development.json"),
+        );
+        let consumer = "com.test.archivist";
+        let producer = "com.test.bulletin";
+        let permission = crate::capability::plugin::BROKER_EXTERNAL_WRITE_PERMISSION;
+        let read = "bulletin.entry.read";
+        let write = "bulletin.entry.publish";
+        let parent = "archivist.entry.submit";
+        let install = |id: &str, data: &Value| {
+            let path = root.join("plugins").join(id).join("current");
+            std::fs::create_dir_all(&path).unwrap();
+            std::fs::write(path.join("plugin.json"), serde_json::to_vec(data).unwrap()).unwrap();
+            std::fs::write(path.join("plugin.exe"), b"fixture").unwrap();
+        };
+        let mut consumer_manifest = json!({
+            "id":consumer,"name":"Archivist","version":"1.0.0","entry":"plugin.exe","runtime":"process-jsonrpc-stdio",
+            "permissions":[permission],"capability_dependencies":[read,write,"plugin.invoke","market.install"],
+            "capabilities":[{"id":parent,"risk_level":"network_write",
+                "input_schema":{"type":"object"},"broker_write_scope":{"capability":write,"input_field":"publish"}}]
+        });
+        let mut producer_manifest = json!({
+            "id":producer,"name":"Bulletin","version":"1.0.0","entry":"plugin.exe","runtime":"process-jsonrpc-stdio",
+            "permissions":[permission],"capabilities":[
+                {"id":read,"risk_level":"read_only","broker_export":true,"input_schema":{"type":"object"}},
+                {"id":write,"risk_level":"network_write","broker_export":true,
+                    "input_schema":{"type":"object","properties":{"destination":{"type":"string"}},"required":["destination"],"additionalProperties":false}}
+            ]
+        });
+        install(consumer, &consumer_manifest);
+        install(producer, &producer_manifest);
+        let mut options = Options::from_env();
+        options.set_mode(crate::app::runtime_mode::AgentMode::Independent);
+        let gateway =
+            CapabilityGateway::new(options, Arc::new(Mutex::new(LocalWorkerStatus::default())));
+        let catalog = gateway.registry().unwrap();
+        let root_context = InvocationContext::tauri();
+        let mut child_context =
+            InvocationContext::new(InvocationSource::Plugin, format!("plugin:{consumer}"));
+        child_context.capability_chain.push(parent.into());
+        let request = json!({"destination":"fixture"});
+        assert!(
+            authorize_broker_invocation(&child_context, &catalog, read, read, &json!({})).is_ok()
+        );
+        assert!(authorize_broker_invocation(
+            &child_context,
+            &catalog,
+            "market.install",
+            "market.install",
+            &json!({})
+        )
+        .is_err());
+        assert!(gateway
+            .invoke(
+                &child_context,
+                "plugin.invoke",
+                json!({"capability_id":read})
+            )
+            .is_err());
+        assert!(
+            authorize_broker_invocation(&root_context, &catalog, write, write, &request).is_err()
+        );
+        assert!(
+            authorize_broker_invocation(&child_context, &catalog, write, write, &request).is_err()
+        );
+        assert!(prepare_broker_write(
+            &root_context,
+            &catalog,
+            &catalog.registrations[parent],
+            &json!({"confirmed":true})
+        )
+        .is_err());
+        let review = |approved| {
+            std::thread::scope(|scope| {
+                let call = scope.spawn(|| {
+                    gateway
+                        .review_broker_write(
+                            &root_context,
+                            &catalog,
+                            &catalog.registrations[parent],
+                            &json!({"publish":request}),
+                        )
+                        .map_err(|error| error.to_string())
+                });
+                let deadline = Instant::now() + Duration::from_secs(8);
+                let pending = loop {
+                    if let Some(pending) = gateway
+                        .approval_manager
+                        .list_pending()
+                        .into_iter()
+                        .find(|pending| pending.request_type == parent)
+                    {
+                        break pending;
+                    }
+                    assert!(Instant::now() < deadline, "host approval was not presented");
+                    std::thread::sleep(Duration::from_millis(20));
+                };
+                let binding_shown = pending.description.contains(producer)
+                    && pending.description.contains(write)
+                    && pending.description.contains("\"destination\": \"fixture\"");
+                gateway
+                    .approval_manager
+                    .respond(&pending.id, approved)
+                    .unwrap();
+                assert!(binding_shown);
+                call.join().unwrap()
+            })
+        };
+        assert!(review(false).is_err());
+        let frozen = review(true).unwrap().unwrap();
+        child_context.approved_broker_write = Some(frozen);
+        assert!(
+            authorize_broker_invocation(&child_context, &catalog, write, write, &request).unwrap()
+        );
+        assert!(authorize_broker_invocation(
+            &child_context,
+            &catalog,
+            write,
+            write,
+            &json!({"destination":"changed"})
+        )
+        .is_err());
+        consumer_manifest["capability_dependencies"] = json!([write]);
+        install(consumer, &consumer_manifest);
+        assert!(authorize_broker_invocation(
+            &child_context,
+            &gateway.registry().unwrap(),
+            read,
+            read,
+            &json!({})
+        )
+        .is_err());
+        consumer_manifest["capability_dependencies"] = json!([read, write]);
+        install(consumer, &consumer_manifest);
+        producer_manifest["capabilities"][0]["broker_export"] = json!(false);
+        install(producer, &producer_manifest);
+        assert!(authorize_broker_invocation(
+            &child_context,
+            &gateway.registry().unwrap(),
+            read,
+            read,
+            &json!({})
+        )
+        .is_err());
+        std::fs::write(root.join("plugins").join(producer).join("disabled"), b"").unwrap();
+        let disabled = gateway.registry().unwrap();
+        assert!(!disabled.registrations.contains_key(write));
+        assert!(prepare_broker_write(
+            &root_context,
+            &disabled,
+            &disabled.registrations[parent],
+            &json!({"publish":request})
+        )
+        .is_err());
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
     use super::*;
     use crate::capability::types::{InvocationSource, InvocationTransport};
 

@@ -22,6 +22,33 @@ const MAX_REQUEST_BYTES: usize = 64 * 1024;
 const MAX_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
 const MAX_CHAIN_DEPTH: usize = 8;
 
+#[derive(Debug, Clone)]
+pub(crate) struct ApprovedWrite {
+    pub capability: String,
+    pub provider: String,
+    pub version: String,
+    pub provider_path: String,
+    pub contract: Value,
+    pub input: Value,
+}
+
+impl ApprovedWrite {
+    pub(crate) fn matches(
+        &self,
+        capability: &str,
+        provider: &crate::capability::plugin::PluginRegistryItem,
+        contract: &crate::capability::plugin::PluginCapabilityManifest,
+        input: &Value,
+    ) -> bool {
+        self.capability == capability
+            && self.provider == provider.id
+            && self.version == provider.version
+            && self.provider_path == provider.path
+            && serde_json::to_value(contract).is_ok_and(|value| value == self.contract)
+            && self.input == *input
+    }
+}
+
 pub(crate) type Dispatcher =
     Arc<dyn Fn(&str, Value) -> Result<Value, String> + Send + Sync + 'static>;
 
