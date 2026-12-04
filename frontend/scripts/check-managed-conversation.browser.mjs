@@ -1418,8 +1418,8 @@ try {
   const workbench = await browser.newPage({ viewport: { width: 1024, height: 768 } });
   workbench.on('pageerror', error => errors.push(error.message));
   await workbench.goto(url + '?shell-entry&workspace-preview');
-  const release = workbench.getByRole('button', { name: /^发布前检查/ });
-  const followup = workbench.getByRole('button', { name: /^优化项目筛选体验/ });
+  const release = workbench.getByRole('button', { name: /^发布前检查/ }).first();
+  const followup = workbench.getByRole('button', { name: /^优化项目筛选体验/ }).first();
   await release.waitFor();
   await workbench.getByRole('button', { name: '查看变更', exact: true }).click();
   await workbench.getByRole('separator', { name: '调整对话历史宽度' }).waitFor();
