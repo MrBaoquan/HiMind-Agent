@@ -67,6 +67,7 @@ import { buildActionCatalog } from './work/actionCatalog';
 const WorkPage = lazyNamed(() => import('./pages/WorkPage'), 'WorkPage');
 import { EMPTY_TASK_CONTEXT, missionTodo, workflowNeedsUser, workflowWaitingNotification, type TaskListContext } from './pages/taskCenterModel';
 import { MISSION_OPEN_EVENT, missionIdFromBootstrap, type MissionOpenBootstrap } from './pages/missionDeepLink';
+import { seedWorkItemDraft, type WorkItemConversation } from './pages/workItemConversation';
 import { errorDetail, formatError, type InstalledKind, type NavigationTarget, type PageKey, type TaskViewRequest, type WorkViewRequest, type UiMessage } from './types';
 import { AssetPackPanel } from './components/AssetPackPanel';
 import { assetPacks, type AssetPackList } from './services/assetPacks';
@@ -249,7 +250,7 @@ function AgentApp() {
   // 一次只允许一个连接类操作：切换/登记/移除都会动到同一份本机身份文件。
   const [workbenchBusyId, setWorkbenchBusyId] = useState('');
   // 首屏可能直接落在 HiMind AI 上，激活标记必须跟着初始页走，否则内容区是空的。
-  const [builtinAiWorkspaceRequest, setBuiltinAiWorkspaceRequest] = useState<{ target: BuiltinAiWorkspaceTarget; revision: number; newDraft?: boolean }>({ target: null, revision: 0 });
+  const [builtinAiWorkspaceRequest, setBuiltinAiWorkspaceRequest] = useState<{ target: BuiltinAiWorkspaceTarget; revision: number; newDraft?: boolean; workItemRequest?: string }>({ target: null, revision: 0 });
   const [workspaceProjectId, setWorkspaceProjectId] = useState('');
   const projectActivityContexts = useRef(new Map<string, ProjectActivityContext>());
   const [mcpTestResult, setMcpTestResult] = useState<McpConnectionTestResult | null>(null);
@@ -1312,6 +1313,27 @@ function AgentApp() {
 
   useEffect(() => {
     if (isSettingsWindow) return;
+    let disposed = false;
+    let remove: (() => void) | undefined;
+    void listen<WorkItemConversation>('himind:work-item-conversation', ({ payload: target }) => {
+      try {
+        seedWorkItemDraft(target);
+        setBuiltinAiWorkspaceRequest(current => ({
+          revision: current.revision + 1,
+          newDraft: !target.session_id,
+          workItemRequest: target.session_id ? undefined : target.request_id,
+          target: { kind: 'project', projectId: target.project_id, name: target.project_name, path: target.path, sessionId: target.session_id },
+        }));
+        setPage('builtin-ai');
+      } catch (error) {
+        notify('error', String(error));
+      }
+    }).then(unlisten => { if (disposed) unlisten(); else remove = unlisten; }).catch(console.error);
+    return () => { disposed = true; remove?.(); };
+  }, [isSettingsWindow]);
+
+  useEffect(() => {
+    if (isSettingsWindow) return;
     let unlisten: (() => void) | undefined;
     void listen<MissionOpenBootstrap>(MISSION_OPEN_EVENT, event => {
       const missionId = missionIdFromBootstrap(event.payload);
@@ -2238,6 +2260,7 @@ function AgentApp() {
       workspaceTarget={builtinAiWorkspaceRequest.target}
       workspaceRequestRevision={builtinAiWorkspaceRequest.revision}
       newConversationRequest={builtinAiWorkspaceRequest.newDraft ? builtinAiWorkspaceRequest.revision : 0}
+      workItemRequest={builtinAiWorkspaceRequest.workItemRequest}
       onLocationChange={saveConversationLocation}
       onOpenWorkflowRun={runId => navigate({ page: 'workflows', runId })}
       onManageProject={id => navigate({ page: 'workspaces', projectId: id })}

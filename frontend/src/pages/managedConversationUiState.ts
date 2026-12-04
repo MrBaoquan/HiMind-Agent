@@ -119,7 +119,7 @@ export function readManagedConversationUiState(projectId: string, storage: Stora
       const modelId = typeof item.modelId === 'string' && /^[A-Za-z0-9][A-Za-z0-9._:+\/-]{0,159}$/.test(item.modelId) ? item.modelId : undefined;
       return { requestId: item.requestId, ...(identity(item.turnId) ? { turnId: identity(item.turnId) } : {}), ...(identity(item.providerRequestId) ? { providerRequestId: identity(item.providerRequestId) } : {}), ...(modelId ? { modelId } : {}), ...(item.hadAttachments === true ? { hadAttachments: true } : {}), ...(item.hadReferences === true ? { hadReferences: true } : {}) };
     });
-    const firstDrafts = boundedEntries(value.firstDrafts, item => typeof item === 'string' && item ? item.slice(0, MAX_DRAFT_LENGTH) : null);
+    const firstDrafts = boundedEntries(value.firstDrafts, item => typeof item === 'string' ? item.slice(0, MAX_DRAFT_LENGTH) : null);
     return { selectedSessionId, drafts, reading, ...(Object.keys(draftFiles).length ? { draftFiles } : {}), ...(Object.keys(draftSkills).length ? { draftSkills } : {}), ...(Object.keys(draftDiffComments).length ? { draftDiffComments } : {}), ...(Object.keys(draftWebComments).length ? { draftWebComments } : {}), ...(selectedSessionLabel ? { selectedSessionLabel } : {}), ...(Object.keys(firstDrafts).length ? { firstDrafts } : {}), ...(defaultProvider ? { defaultProvider } : {}), ...(defaultOpenCodeInstance ? { defaultOpenCodeInstance } : {}), ...(Object.keys(modelSelections).length ? { modelSelections } : {}), ...(Object.keys(lastSubmission).length ? { lastSubmission } : {}) };
   } catch {
     return emptyState();
@@ -136,7 +136,7 @@ export function writeManagedConversationUiState(
     selectedSessionId: state.selectedSessionId,
     ...(state.selectedSessionLabel && state.selectedSessionLabel.id === state.selectedSessionId
       ? { selectedSessionLabel: { id: state.selectedSessionLabel.id, title: state.selectedSessionLabel.title.slice(0, 512) } } : {}),
-    ...(state.firstDrafts ? { firstDrafts: boundedEntries(state.firstDrafts, item => typeof item === 'string' && item ? item.slice(0, MAX_DRAFT_LENGTH) : null) } : {}),
+    ...(state.firstDrafts ? { firstDrafts: boundedEntries(state.firstDrafts, item => typeof item === 'string' ? item.slice(0, MAX_DRAFT_LENGTH) : null) } : {}),
     ...(state.defaultProvider ? { defaultProvider: state.defaultProvider } : {}),
     ...(state.defaultOpenCodeInstance ? { defaultOpenCodeInstance: state.defaultOpenCodeInstance } : {}),
     ...(state.modelSelections ? { modelSelections: boundedEntries(state.modelSelections, modelIdentifier) } : {}),

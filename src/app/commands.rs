@@ -6979,6 +6979,7 @@ pub(crate) async fn close_plugin_view(
 #[tauri::command]
 pub(crate) async fn invoke_plugin_view_capability(
     window: tauri::Webview,
+    app: AppHandle,
     state: State<'_, AgentState>,
     capability_id: String,
     input: serde_json::Value,
@@ -7026,6 +7027,11 @@ pub(crate) async fn invoke_plugin_view_capability(
             format!("plugin-view:{}", plugin.id),
         );
         context.plugin_control = control;
+        if capability_id == super::personal_workbench::ENTRY {
+            return super::personal_workbench::invoke(
+                &app, &gateway, &context, &plugin.id, &view.id, input,
+            );
+        }
         if capability_id == super::plugin_conversation::ENTRY {
             if !super::plugin_view_shell::matches_view(&label, &url, &plugin.id, &view.id) {
                 return Err("plugin window identity does not match its document".into());

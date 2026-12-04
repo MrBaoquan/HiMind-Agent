@@ -2827,6 +2827,11 @@ pub(crate) fn validate_manifest_contributions(
     let mut capability_dependencies = std::collections::HashSet::new();
     for pattern in &manifest.capability_dependencies {
         validate_broker_capability_pattern(pattern)?;
+        if pattern == crate::app::personal_workbench::FEEDBACK_COLLECT
+            && manifest.id != crate::app::personal_workbench::PLUGIN
+        {
+            return Err("产品反馈连接器仅供个人工作台委派".into());
+        }
         if !capability_dependencies.insert(pattern.as_str()) {
             return Err(format!("duplicate capability dependency: {pattern}").into());
         }
@@ -4826,7 +4831,8 @@ fn validate_broker_capability_pattern(pattern: &str) -> Result<(), Box<dyn Error
     }
     if matches!(
         value,
-        "workspace.session.sources"
+        crate::app::personal_workbench::FEEDBACK_COLLECT
+            | "workspace.session.sources"
             | "workspace.session.source.get"
             | "workspace.session.source.configure"
             | "workspace.session.list"

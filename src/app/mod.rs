@@ -67,6 +67,7 @@ pub(crate) mod plugin_conversation;
 pub(crate) mod plugin_manager;
 pub(crate) mod plugin_view_host;
 pub(crate) mod plugin_view_shell;
+pub(crate) mod personal_workbench;
 pub(crate) mod reasoning_tags;
 pub(crate) mod release_install;
 pub(crate) mod remote_clients;

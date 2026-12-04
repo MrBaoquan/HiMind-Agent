@@ -40,12 +40,13 @@ import { ManagedConversationSettings } from './ManagedConversationSettings';
 import { ManagedConversationHandoff } from './ManagedConversationHandoff';
 import { ManagedWorkflowArtifactPicker } from './ManagedWorkflowArtifactPicker';
 import { conversationPathKey } from './conversationWorkspaceTarget';
+import { conversationDraftKey, workItemDraftScope } from './workItemConversation';
 import { failedManagedSubmission, recoveredManagedMessage, retryDraft } from './managedConversationRetry';
 import './WorkspaceConversationPanel.css';
 import '../components/ProductWorkspace.css';
 
 type SidePane = { session: ManagedSession; bringReply: (sessionId: string, sequence: number) => Promise<void> };
-type Props = { active?: boolean; conversationStates?: ConversationWorkSnapshot | null; onAddDirectory?: () => void; projectId: string; includeChildren: boolean; paths: WorkspaceRegistryBinding[]; projectLabels?: ReadonlyMap<string, string>; initialPath?: string; initialSessionId?: string; initialActionTarget?: ConversationActionTarget; initialSelection?: ConversationSelection; initialDraft?: boolean; initialReadingView?: boolean; projectNavigation?: ConversationProjectNavigation; welcome?: ReactNode; context?: (directory?: ReactNode, showProject?: boolean) => ReactNode; onRevealResult?: (path: string, sessionId: string) => Promise<void>; onOpenWorkflowRun?: (runId: string) => void; onManageSkills?: () => void; onLocationChange?: (target: NavigationTarget) => void; sidePane?: SidePane };
+type Props = { active?: boolean; conversationStates?: ConversationWorkSnapshot | null; onAddDirectory?: () => void; projectId: string; includeChildren: boolean; paths: WorkspaceRegistryBinding[]; projectLabels?: ReadonlyMap<string, string>; initialPath?: string; initialSessionId?: string; initialActionTarget?: ConversationActionTarget; initialSelection?: ConversationSelection; initialDraft?: boolean; initialReadingView?: boolean; workItemRequest?: string; projectNavigation?: ConversationProjectNavigation; welcome?: ReactNode; context?: (directory?: ReactNode, showProject?: boolean) => ReactNode; onRevealResult?: (path: string, sessionId: string) => Promise<void>; onOpenWorkflowRun?: (runId: string) => void; onManageSkills?: () => void; onLocationChange?: (target: NavigationTarget) => void; sidePane?: SidePane };
 type SessionMenu = ConversationSelection & { trigger: HTMLElement; x: number; y: number };
 type SessionDialog = ConversationSelection & { kind: 'rename' | 'delete'; trigger: HTMLElement };
 
@@ -135,7 +136,7 @@ function SubmittedMessageBubble({ text, image = false }: { text: string; image?:
   </article>;
 }
 
-export function WorkspaceConversationPanel({ active = true, conversationStates, projectId, includeChildren, paths, projectLabels, initialPath, initialSessionId, initialActionTarget, initialSelection, initialDraft, initialReadingView, projectNavigation, welcome, context, onRevealResult, onOpenWorkflowRun, onManageSkills, onAddDirectory, onLocationChange, sidePane }: Props) {
+export function WorkspaceConversationPanel({ active = true, conversationStates, projectId, includeChildren, paths, projectLabels, initialPath, initialSessionId, initialActionTarget, initialSelection, initialDraft, initialReadingView, workItemRequest, projectNavigation, welcome, context, onRevealResult, onOpenWorkflowRun, onManageSkills, onAddDirectory, onLocationChange, sidePane }: Props) {
   const [catalog, setCatalog] = useState<ManagedCatalog | null>(null);
   const [selected, setSelected] = useState<ManagedSession | null>(sidePane?.session ?? initialSelection?.session ?? null);
   const [sideSessions, setSideSessions] = useState<Record<string, ManagedSession>>({});
@@ -206,7 +207,9 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
   const [browserJump, setBrowserJump] = useState<{ scope: string; tab: `browser:${string}` | 'browser'; jump: WorkspaceBrowserJump }>();
   const [firstDrafts, setFirstDrafts] = useState(() => readManagedConversationUiState(projectId).firstDrafts ?? {});
   const [modelSelections, setModelSelections] = useState(() => readManagedConversationUiState(projectId).modelSelections ?? {});
-  const firstDraft = firstDrafts[conversationPathKey(path)] ?? '';
+  const [workItemDraft, setWorkItemDraft] = useState(workItemRequest);
+  const draftRequestFor = (workspace?: string) => workspace && conversationPathKey(workspace) === conversationPathKey(initialPath) ? workItemDraft : undefined;
+  const firstDraft = firstDrafts[conversationDraftKey(path, draftRequestFor(path))] ?? '';
   const openAttachmentsAfterCreate = useRef(false);
   const [pending, setPending] = useState<Pending[]>(() => readPending(projectId));
   const [transportRequest, setTransportRequest] = useState<Pending>();
@@ -406,7 +409,7 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
   const draftModelKey = provider === 'personal.codex' ? `draft:${conversationPathKey(currentPath)}`
     : `draft:${provider}:${provider === 'acp.opencode' ? opencodeInstance : ''}:${conversationPathKey(currentPath)}`;
   const workspaceKey = selectedId || `draft:${currentPath}`;
-  const fileDraftKey = selectedId || `file-draft:${conversationPathKey(currentPath)}`;
+  const fileDraftKey = selectedId || `file-draft:${conversationDraftKey(currentPath, draftRequestFor(currentPath))}`;
   const selectedFileReferences = draftFiles[fileDraftKey] ?? [];
   const selectedSkillReferences = draftSkills[fileDraftKey] ?? [];
   const selectedDiffComments = draftDiffComments[fileDraftKey] ?? [];
@@ -724,11 +727,11 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
     updateUiState(state => ({ ...state, drafts: next }));
     if (alive.current) setDrafts(next);
   }
-  function saveFirstDraft(workspace: string, value: string) {
-    const key = conversationPathKey(workspace);
+  function saveFirstDraft(workspace: string, value: string, requestId = draftRequestFor(workspace)) {
+    const key = conversationDraftKey(workspace, requestId);
     if (!key) return;
     const next = { ...uiState.current?.firstDrafts };
-    if (value) next[key] = value;
+    if (value || workItemDraftScope(requestId)) next[key] = value;
     else delete next[key];
     updateUiState(state => ({ ...state, firstDrafts: next }));
     if (alive.current) setFirstDrafts(next);
@@ -852,7 +855,7 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
       if (targetSelectionHandled.current || scopedQuery || scopedArchived || scopedDeleted) return;
       const explicitPath = initialPath;
       const matchesTarget = (session: ManagedSession) => !explicitPath || conversationPathKey(session.workspace_ref) === conversationPathKey(explicitPath);
-      const firstDraftKey = conversationPathKey(initialPath || paths[0]?.path);
+      const firstDraftKey = conversationDraftKey(initialPath || paths[0]?.path, workItemDraft);
       if (!initialSessionId && (readPending(projectId).some(item => item.operation === 'create')
         || uiState.current?.firstDrafts?.[firstDraftKey]
         || uiState.current?.draftFiles?.[`file-draft:${firstDraftKey}`]?.length
@@ -1246,12 +1249,13 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
         ? { ...current, providerRequest: receipt.provider_request_id, turn: receipt.turn_id } : current);
     }
     if (operation === 'create') {
-      const latestDraft = request.workspace_root ? uiState.current?.firstDrafts?.[conversationPathKey(request.workspace_root)] : undefined;
+      const draftKey = conversationDraftKey(request.workspace_root, request.request_id);
+      const latestDraft = request.workspace_root ? uiState.current?.firstDrafts?.[draftKey] : undefined;
       const restoredDraft = latestDraft ?? request.content;
       if (restoredDraft !== undefined) saveDraft(receipt.session.session_id, restoredDraft);
-      if (request.workspace_root && latestDraft !== undefined) saveFirstDraft(request.workspace_root, '');
+      if (request.workspace_root && latestDraft !== undefined) saveFirstDraft(request.workspace_root, '', request.request_id);
       if (request.workspace_root) {
-        const key = `file-draft:${conversationPathKey(request.workspace_root)}`;
+        const key = `file-draft:${draftKey}`;
         const files = uiState.current?.draftFiles?.[key];
         if (files?.length) {
           saveDraftFiles(receipt.session.session_id, files);
@@ -1280,6 +1284,7 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
     }
     if (!alive.current) return true;
     if (operation === 'create') {
+      setWorkItemDraft(undefined);
       targetSelectionHandled.current = true;
       setCodexAccess('text_suggestions');
       setClaudeAccess('selected_workspace_files');
@@ -1341,7 +1346,7 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
       : provider === 'acp.deepseek-harness' ? harnessAccess
       : provider === 'acp.opencode' ? opencodeAccess : undefined;
     const request: Pending = {
-      operation: 'create', request_id: crypto.randomUUID(), workspace_root: path,
+      operation: 'create', request_id: draftRequestFor(path) || crypto.randomUUID(), workspace_root: path,
       runtime_provider: provider, project_id: owner, ...(access ? { execution_access: access } : {}),
       ...(provider !== 'personal.claude' && modelSelections[draftModelKey] ? { model_id: modelSelections[draftModelKey] } : {}),
       ...(provider === 'acp.opencode' ? { runtime_instance_id: opencodeInstance } : {}),
@@ -2091,7 +2096,7 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
     if (!workspace || !selected || !paths.some(item => conversationPathKey(item.path) === conversationPathKey(workspace))) {
       return '无法确认新对话的工作区。';
     }
-    const previous = uiState.current?.firstDrafts?.[conversationPathKey(workspace)];
+    const previous = uiState.current?.firstDrafts?.[conversationDraftKey(workspace, draftRequestFor(workspace))];
     const draft = previous ? `${previous}\n\n${text}` : text;
     if (draft.length > 32_000) return '合并后超过 32000 字，请缩短现有新对话草稿。';
     saveFirstDraft(workspace, draft);
@@ -2624,6 +2629,7 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
     return { answerSequence: answer.sequence, run: () => void send(content) };
   })();
   function openDraft() {
+    setWorkItemDraft(undefined);
     if (busy) return;
     sharedSidebar?.activate();
     targetSelectionHandled.current = true;
