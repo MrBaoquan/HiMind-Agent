@@ -20,6 +20,7 @@ export type ConversationSelection = {
   summary?: ManagedCatalog['summaries'][string];
   details?: boolean;
   fromProject?: boolean;
+  messageSequence?: number;
 };
 
 export type ConversationProjectNavigation = {

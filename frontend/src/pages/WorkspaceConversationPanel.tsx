@@ -188,7 +188,8 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
   const findOrigin = useRef<HTMLElement | null>(null);
   const findRequest = useRef(0);
   const [projectSearch, setProjectSearch] = useState(false);
-  const [messageJump, setMessageJump] = useState<MessageReference>();
+  const [messageJump, setMessageJump] = useState<MessageReference | undefined>(() => initialSelection?.messageSequence
+    ? { session_id: initialSelection.session.session_id, sequence: initialSelection.messageSequence } : undefined);
   const [status, setStatus] = useState<ManagedStatus | null>(null);
   const [executorSwitch, setExecutorSwitch] = useState<ExecutorSwitchPreview & { session: string; advanced: boolean }>();
   const executorMutation = useRef<string | null>(null);
@@ -2592,13 +2593,22 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
       if (alive.current && version === historyVersion.current && operation === findRequest.current) setIssue(managedError(reason));
     }
   }
-  async function openProjectMatch(match: MessageReference) {
+  async function openProjectMatch(match: MessageReference, allowOtherProject = false) {
     setProjectSearch(false);
     if (sidePane && match.session_id !== selectedId) return;
     try {
       const target = await managedSessions.get(match.session_id);
       if (!alive.current) return;
-      if (target.deleted || target.session.project_id !== projectId) { setNotice('该消息的来源对话不可用。'); return; }
+      if (target.deleted) { setNotice('该消息的来源对话不可用。'); return; }
+      if (target.session.project_id !== projectId) {
+        const owner = target.session.project_id;
+        if (!allowOtherProject || !projectNavigation?.projects.some(project => project.id === owner) || !owner) {
+          setNotice('该消息的来源对话不可用。');
+          return;
+        }
+        openHistorySession({ session: target.session, messageSequence: match.sequence });
+        return;
+      }
       if (target.session.session_id !== selectedId) selectSession(target.session);
       setCompactHistoryOpen(false);
       setMessageJump(match);
@@ -3444,8 +3454,9 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
         {newConversation}
       </div>
     </div> : null}
-    {active && projectSearch ? <ProjectMessageSearch project={projectId} onClose={() => setProjectSearch(false)}
-      onOpen={match => void openProjectMatch(match)} /> : null}
+    {active && projectSearch ? <ProjectMessageSearch project={projectId} allAvailable={Boolean(projectNavigation)}
+      projectLabels={projectLabels} onClose={() => setProjectSearch(false)}
+      onOpen={match => void openProjectMatch(match, Boolean(match.project_id))} /> : null}
     {active && createSettings && compact ? <ModalSurface className="conversation-settings-drawer" titleId={createSettingsHeadingId} onClose={closeCreateSettings} dismissOnBackdrop>
       <section id={createSettingsId} className="workspace-conversation-settings" aria-labelledby={createSettingsHeadingId}>
         <header className="workspace-conversation-settings-toolbar">
@@ -3622,7 +3633,9 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
         <div className="workspace-conversation-content">
 
           {findSession === selectedId && selectedId ? <ConversationFind key={`find:${selectedId}`} session={selectedId}
-            revision={scopedStatus?.history_revision ?? 0} onLocate={sequence => void locateMessage(sequence)} onClose={closeFind} /> : null}
+            revision={scopedStatus?.history_revision ?? 0} onLocate={sequence => void locateMessage(sequence)}
+            onSearchProject={projectId && sharedSidebar && !sidePane ? () => setProjectSearch(true) : undefined}
+            onClose={closeFind} /> : null}
 
           {active && handoffSource === selectedId ? <ManagedConversationHandoff key={`handoff:${handoffSource}`} projectId={projectId} source={selected}
             boundary={handoffBoundary} close={closeHandoff} stage={stageHandoff} stageNew={handoffBoundary ? stageNewHandoff : undefined} /> : null}

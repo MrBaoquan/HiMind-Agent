@@ -177,7 +177,7 @@ try {
   await sideRegion.getByText('侧会话历史 18', {exact:false}).waitFor();
   await sideLog.evaluate(log => { log.scrollTop = 320; });
   await eventually(() => sidePage.evaluate(() => {
-    const state = Object.keys(localStorage).filter(key => key.includes('conversation'))
+    const state = Object.keys(localStorage).filter(key => key.startsWith('workspace-conversation-ui.v1:'))
       .map(key => JSON.parse(localStorage.getItem(key)));
     return state.some(item => Object.values(item?.reading ?? {}).some(position => position.top === 320 && !position.follow));
   }), 'independent reading position must persist');

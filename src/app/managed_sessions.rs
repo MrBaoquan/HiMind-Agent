@@ -68,6 +68,7 @@ pub(crate) async fn invoke_managed_session(
             | "interrupt"
             | "events"
             | "messages.search"
+            | "messages.search.session"
             | "workspace.git.list"
             | "workspace.git.status"
             | "workspace.git.review"
@@ -255,7 +256,9 @@ pub(crate) async fn invoke_managed_session(
             #[derive(serde::Deserialize)]
             #[serde(deny_unknown_fields)]
             struct Search {
-                project_id: String,
+                project_id: Option<String>,
+                #[serde(default)]
+                all_projects: bool,
                 query: String,
                 before: Option<i64>,
             }
@@ -263,13 +266,58 @@ pub(crate) async fn invoke_managed_session(
                 serde_json::from_value(input).map_err(|_| "SESSION_MESSAGE_SEARCH_INVALID")?;
             let registry =
                 crate::workspace_registry::Registry::load().map_err(|error| error.to_string())?;
-            if registry.project(&search.project_id).is_none() {
-                return Err("PROJECT_NOT_FOUND".into());
+            let ledger = crate::store::local_runs::LocalRunLedger::open_default()
+                .map_err(|error| error.to_string())?;
+            return match (search.project_id, search.all_projects) {
+                (Some(project), false) if registry.project(&project).is_some() => {
+                    ledger.search_project_messages(&project, &search.query, search.before)
+                }
+                (None, true) => {
+                    let projects: Vec<&str> = registry
+                        .projects
+                        .iter()
+                        .map(|project| project.id.as_str())
+                        .collect();
+                    ledger.search_registered_messages(&projects, &search.query, search.before)
+                }
+                (Some(_), false) => return Err("PROJECT_NOT_FOUND".into()),
+                _ => return Err("SESSION_MESSAGE_SEARCH_INVALID".into()),
+            }
+            .map_err(|error| error.to_string());
+        }
+        if operation == "messages.search.session" {
+            if !main_window {
+                return Err("SESSION_OPERATION_UNSUPPORTED".into());
+            }
+            #[derive(serde::Deserialize)]
+            #[serde(deny_unknown_fields)]
+            struct Search {
+                session_id: String,
+                query: String,
+                before: Option<i64>,
+                history_revision: u64,
+            }
+            let search: Search =
+                serde_json::from_value(input).map_err(|_| "SESSION_MESSAGE_SEARCH_INVALID")?;
+            let status = gateway
+                .invoke(
+                    &InvocationContext::tauri(),
+                    "workspace.session.managed.get",
+                    json!({"session_id":search.session_id}),
+                )
+                .map_err(|error| error.to_string())?;
+            if status["deleted"] == true {
+                return Err("SESSION_NOT_FOUND".into());
             }
             let ledger = crate::store::local_runs::LocalRunLedger::open_default()
                 .map_err(|error| error.to_string())?;
             return ledger
-                .search_project_messages(&search.project_id, &search.query, search.before)
+                .search_session_messages(
+                    &search.session_id,
+                    &search.query,
+                    search.before,
+                    search.history_revision,
+                )
                 .map_err(|error| error.to_string());
         }
         if matches!(

@@ -139,27 +139,79 @@ impl LocalRunLedger {
         query: &str,
         before: Option<i64>,
     ) -> Result<Value, Box<dyn Error>> {
+        self.search_visible_messages("s.project_id=?1", project, "e.rowid", query, before, None)
+    }
+
+    pub(crate) fn search_registered_messages(
+        &self,
+        projects: &[&str],
+        query: &str,
+        before: Option<i64>,
+    ) -> Result<Value, Box<dyn Error>> {
+        self.search_visible_messages(
+            "s.project_id IN (SELECT value FROM json_each(?1))",
+            &serde_json::to_string(projects)?,
+            "e.rowid",
+            query,
+            before,
+            None,
+        )
+    }
+
+    pub(crate) fn search_session_messages(
+        &self,
+        session: &str,
+        query: &str,
+        before: Option<i64>,
+        expected_revision: u64,
+    ) -> Result<Value, Box<dyn Error>> {
+        self.search_visible_messages(
+            "s.session_id=?1",
+            session,
+            "e.sequence",
+            query,
+            before,
+            Some(expected_revision),
+        )
+    }
+
+    fn search_visible_messages(
+        &self,
+        scope_predicate: &str,
+        scope_id: &str,
+        cursor_column: &str,
+        query: &str,
+        before: Option<i64>,
+        expected_revision: Option<u64>,
+    ) -> Result<Value, Box<dyn Error>> {
         const PAGE_SIZE: usize = 50;
         let query = query.trim().to_lowercase();
         if query.is_empty() || query.chars().count() > 200 || before.is_some_and(|id| id < 1) {
             return Err("SESSION_MESSAGE_SEARCH_INVALID".into());
         }
-        let connection = self.connection()?;
-        let mut statement = connection.prepare(&format!(
-            "SELECT e.rowid,e.session_id,e.sequence,coalesce(o.title,'新对话'),
-                json_extract(e.payload_json,'$.payload.content') AS text
+        let mut connection = self.connection()?;
+        let transaction = connection.transaction()?;
+        if let Some(revision) = expected_revision {
+            if super::session_history_revert::history_revision(&transaction, scope_id)? != revision
+            {
+                return Err("SESSION_MESSAGE_HISTORY_CHANGED".into());
+            }
+        }
+        let mut statement = transaction.prepare(&format!(
+            "SELECT {cursor_column},e.session_id,e.sequence,coalesce(o.title,'新对话'),
+                json_extract(e.payload_json,'$.payload.content') AS text,s.project_id
              FROM managed_session_events e
              JOIN managed_sessions s ON s.session_id=e.session_id
              LEFT JOIN managed_session_organization o ON o.session_id=e.session_id
-             WHERE s.project_id=?1 AND s.runtime_provider<>'himind.builtin'
-               AND (?2 IS NULL OR e.rowid<?2)
+             WHERE {scope_predicate} AND s.runtime_provider<>'himind.builtin'
+               AND (?2 IS NULL OR {cursor_column}<?2)
                AND json_extract(e.payload_json,'$.event_type') IN ('message.user','message.assistant')
                AND typeof(text)='text' AND {VISIBLE_TURN}
                AND NOT EXISTS(SELECT 1 FROM managed_session_deletions d WHERE d.session_id=e.session_id)
                AND NOT EXISTS(SELECT 1 FROM managed_personal_chat_profiles p WHERE p.session_id=e.session_id)
-             ORDER BY e.rowid DESC"
+             ORDER BY {cursor_column} DESC"
         ))?;
-        let mut rows = statement.query(params![project, before])?;
+        let mut rows = statement.query(params![scope_id, before])?;
         let mut matches = Vec::new();
         let mut last = None;
         let mut more = false;
@@ -182,7 +234,7 @@ impl LocalRunLedger {
             last = Some(row.get::<_, i64>(0)?);
             matches.push(
                 json!({"session_id":row.get::<_, String>(1)?, "sequence":row.get::<_, u64>(2)?,
-                "title":row.get::<_, String>(3)?, "snippet":snippet}),
+                "title":row.get::<_, String>(3)?, "snippet":snippet, "project_id":row.get::<_, Option<String>>(5)?}),
             );
         }
         Ok(json!({"matches":matches,"next_before":last.filter(|_| more)}))
@@ -250,6 +302,29 @@ mod tests {
         assert_eq!(last["matches"].as_array().unwrap().len(), 2);
         assert_eq!(last["matches"][1]["sequence"], 1);
         assert!(last["next_before"].is_null());
+        let revision = ledger.history_revision("managed:source").unwrap();
+        let scoped = ledger
+            .search_session_messages("managed:source", "结果", None, revision)
+            .unwrap();
+        assert_eq!(scoped["matches"], first["matches"]);
+        assert_eq!(scoped["next_before"], 3);
+        let older = ledger
+            .search_session_messages("managed:source", "ÉCLAIR", Some(3), revision)
+            .unwrap();
+        assert_eq!(older["matches"], last["matches"]);
+        assert!(ledger
+            .search_session_messages("managed:source", "结果", None, revision + 1)
+            .is_err());
+        let global = ledger
+            .search_registered_messages(&["fixture", "other"], "结果", None)
+            .unwrap();
+        assert_eq!(global["matches"][0]["project_id"], "other");
+        assert_eq!(
+            ledger
+                .search_registered_messages(&["fixture"], "结果", None)
+                .unwrap(),
+            first
+        );
         std::fs::remove_dir_all(root).unwrap();
     }
 

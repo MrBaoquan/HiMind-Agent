@@ -54,7 +54,14 @@ try{
  assert.deepEqual(await readingAnchor(),anchor,'live events still arrive without moving the visible reading anchor');await jump.click();await jump.waitFor({state:'hidden'});
  await page.evaluate(()=>window.dispatchEvent(new Event('fixture-polish-message')));await page.getByText('新增消息：验证阅读历史时保持位置，以及回到底部后重新跟随。',{exact:true}).nth(1).waitFor();await page.waitForFunction(()=>{const node=document.querySelector('.workspace-conversation-messages');return node.scrollHeight-node.scrollTop-node.clientHeight<64});checks.push('incoming-message-preserves-history-and-latest-action-resumes-follow');
  await message.focus();await page.keyboard.press('Control+f');
- const input=page.getByRole('searchbox',{name:'查找消息',exact:true});await input.fill('阅读回归 001');await page.getByRole('button',{name:'下一个匹配消息',exact:true}).click();
+ const input=page.getByRole('searchbox',{name:'查找消息',exact:true});
+ await page.evaluate(()=>sessionStorage.removeItem('fixture-history-reads'));
+ await input.fill('阅读回归 001');
+ await page.waitForFunction(()=>JSON.parse(sessionStorage.getItem('fixture-session-search-reads')||'[]').some(row=>row.query==='阅读回归 001'));
+ const historyReads=await page.evaluate(()=>JSON.parse(sessionStorage.getItem('fixture-history-reads')||'[]'));
+ assert.equal(historyReads.some(row=>row.direction==='before'),false,'search must use the host match page rather than fetch older events');
+ await page.getByRole('button',{name:'下一个匹配消息',exact:true}).click();
+ await log.locator('[data-find-match=true]').getByText('阅读回归 001',{exact:true}).waitFor();
  await scroll(true);await jump.waitFor();await shot('older-page-bottom-still-offers-latest');await jump.click();await jump.waitFor({state:'hidden'});checks.push('old-page-bottom-is-not-global-latest');
  for(const width of [1024,360,320]){
   await page.setViewportSize({width,height:760});await page.evaluate(async colorMode=> (await import('/src/appearance/store.ts')).updateAppearance({colorMode}),width===1024?'light':'dark');
@@ -67,6 +74,19 @@ try{
  const directory=page.getByRole('dialog',{name:'全部项目',exact:true});await directory.getByRole('button',{name:'打开项目文件夹',exact:true}).click();
  await directory.waitFor({state:'hidden'});const folder=page.getByRole('dialog',{name:'关联项目目录',exact:true});await folder.waitFor();
  await folder.getByRole('button',{name:'取消',exact:true}).click();await folder.waitFor({state:'hidden'});assert.equal(await message.inputValue(),'保留草稿及滚动');checks.push('project-directory-opens-folder-and-cancel-preserves-conversation-draft');
+ const crossProject=await context.newPage();
+ crossProject.on('pageerror',error=>errors.push(error.message));
+ await crossProject.goto(url+'&section-preview',{waitUntil:'domcontentloaded'});
+ await crossProject.locator('#shell-sidebar [data-session-row="managed:workspace-preview"]').first().click();
+ await crossProject.getByRole('textbox',{name:'消息',exact:true}).press('Control+f');
+ await crossProject.getByRole('button',{name:'搜索项目消息',exact:true}).click();
+ const messages=crossProject.getByRole('dialog',{name:'搜索项目消息',exact:true});
+ await messages.getByRole('combobox',{name:'搜索范围'}).selectOption('all');
+ await messages.getByRole('searchbox',{name:'搜索消息正文'}).fill('剪辑流程可用');
+ await messages.getByRole('button',{name:/视频流程.*剪辑流程可用/}).click();
+ await crossProject.locator('article[data-find-match]').getByText('剪辑流程可用。',{exact:true}).waitFor();
+ await crossProject.close();
+ checks.push('all registered projects search shows the source and opens the exact match in its owning project');
  assert.deepEqual(errors,[]);assert.deepEqual(hashes(),before);
  writeFileSync(resolve(runtime.directory,'result.json'),JSON.stringify({checks,geometry,errors,inputs:before,elapsedMs:Date.now()-started},null,2));console.log(JSON.stringify({passed:true,groups:checks.length,evidence:runtime.directory}));
 }catch(error){await shot('failure').catch(()=>{});writeFileSync(resolve(runtime.directory,'failure.json'),JSON.stringify({error:String(error),checks,geometry,errors},null,2));throw error;}

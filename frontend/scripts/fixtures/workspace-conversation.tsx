@@ -891,17 +891,37 @@ managedSessions.events = async (id, cursor, direction = 'after') => {
   if (streamTiming) window.dispatchEvent(new CustomEvent('fixture-stream-timing', { detail: { session: id, stage: 'events', bytes: new TextEncoder().encode(JSON.stringify(result)).length } }));
   return result;
 };
-managedSessions.searchMessages = async (project, query, before) => {
+const fixtureSearchProjectMessages = async (project: string | null, query: string, before?: number) => {
   const found = backend.events.map((row, index) => ({ row, index: index + 1 })).reverse().filter(({ row, index }) => {
     const owner = backend.sessions.find(session => session.session_id === row.session_id);
-    return owner?.project_id === project && !backend.organization?.[row.session_id]?.deleted
+    return owner?.project_id && (!project || owner.project_id === project) && !backend.organization?.[row.session_id]?.deleted
       && (before === undefined || index < before)
       && ['message.assistant', 'message.user'].includes(row.event.event_type)
       && row.event.payload.content?.toLowerCase().includes(query.toLowerCase());
   });
   return { matches: found.slice(0, 50).map(({ row }) => ({ session_id: row.session_id, sequence: row.sequence,
-    title: backend.organization?.[row.session_id]?.title || '新对话', snippet: row.event.payload.content! })),
+    title: backend.organization?.[row.session_id]?.title || '新对话', snippet: row.event.payload.content!,
+    project_id: backend.sessions.find(session => session.session_id === row.session_id)?.project_id })),
     next_before: found.length > 50 ? found[49].index : null };
+};
+managedSessions.searchMessages = fixtureSearchProjectMessages;
+managedSessions.searchAllMessages = (query, before) => fixtureSearchProjectMessages(null, query, before);
+managedSessions.searchSessionMessages = async (id, query, revision, before) => {
+  const appliedRevert = JSON.parse(sessionStorage.getItem('fixture-applied-revert') || 'null');
+  if (revision !== Number(appliedRevert?.session_id === id)) throw new Error('SESSION_MESSAGE_HISTORY_CHANGED');
+  const hidden = sessionStorage.getItem('fixture-hidden-message');
+  const matches = backend.events.filter(row => row.session_id === id && (before === undefined || row.sequence < before)
+    && `${id}:${row.sequence}` !== hidden && !backend.organization?.[id]?.deleted
+    && ['message.assistant', 'message.user'].includes(row.event.event_type)
+    && row.event.payload.content?.toLowerCase().includes(query.trim().toLowerCase()))
+    .sort((left, right) => right.sequence - left.sequence);
+  const calls = JSON.parse(sessionStorage.getItem('fixture-session-search-reads') || '[]');
+  sessionStorage.setItem('fixture-session-search-reads', JSON.stringify([...calls, { id, query, revision, before }]));
+  return {
+    matches: matches.slice(0, 50).map(row => ({ session_id: id, sequence: row.sequence,
+      title: backend.organization?.[id]?.title || '新对话', snippet: row.event.payload.content!.slice(0, 160) })),
+    next_before: matches.length > 50 ? matches[49].sequence : null,
+  };
 };
 window.addEventListener('fixture-append-history', () => {
   const session=backend.sessions[0];
