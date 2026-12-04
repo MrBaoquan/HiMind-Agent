@@ -511,11 +511,31 @@ impl LocalRunLedger {
         Ok(json!({"session_id":session_id,"organization":organization}))
     }
 
+    #[cfg(test)]
     pub(crate) fn mark_session_complete(
         &self,
         id: &str,
         completed: bool,
     ) -> Result<(), Box<dyn Error>> {
+        self.complete_session_with_delivery(id, completed, None)
+    }
+
+    pub(crate) fn complete_session_with_delivery(
+        &self,
+        id: &str,
+        completed: bool,
+        summary: Option<&str>,
+    ) -> Result<(), Box<dyn Error>> {
+        let summary = summary.map(str::trim);
+        if summary.is_some_and(|summary| {
+            summary.encode_utf16().count() > 6000
+                || summary.chars().any(|character| {
+                    character.is_control() && !matches!(character, '\t' | '\r' | '\n')
+                })
+        }) || summary.is_some() && !completed
+        {
+            return Err("SESSION_DELIVERY_SUMMARY_INVALID".into());
+        }
         let mut connection = self.connection()?;
         let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
         if completed {
@@ -526,6 +546,22 @@ impl LocalRunLedger {
                 "INSERT OR IGNORE INTO managed_session_completion(session_id,completed_at) VALUES(?1,?2)",
                 params![id, unix_now_string()],
             )?;
+            match summary {
+                Some("") => {
+                    tx.execute(
+                        "DELETE FROM managed_session_delivery WHERE session_id=?1",
+                        [id],
+                    )?;
+                }
+                Some(summary) => {
+                    tx.execute(
+                        "INSERT INTO managed_session_delivery(session_id,summary) VALUES(?1,?2)
+                     ON CONFLICT(session_id) DO UPDATE SET summary=excluded.summary",
+                        params![id, summary],
+                    )?;
+                }
+                None => {}
+            }
         } else {
             tx.execute(
                 "DELETE FROM managed_session_completion WHERE session_id=?1",
@@ -537,17 +573,40 @@ impl LocalRunLedger {
         Ok(())
     }
 
+    pub(crate) fn session_delivery(&self, id: &str) -> Result<Value, Box<dyn Error>> {
+        let delivery = self.connection()?.query_row(
+            "SELECT c.completed_at,d.summary FROM managed_session_completion c
+             LEFT JOIN managed_session_delivery d ON d.session_id=c.session_id WHERE c.session_id=?1",
+            [id],
+            |row| Ok(json!({"completed":true,"completed_at":row.get::<_, String>(0)?,"summary":row.get::<_, Option<String>>(1)?})),
+        ).optional()?;
+        Ok(delivery.unwrap_or_else(|| json!({"completed":false})))
+    }
+
     pub(crate) fn organize_completed_session(
         &self,
         id: &str,
         apply: bool,
+        archive_after_days: Option<u8>,
     ) -> Result<bool, Box<dyn Error>> {
         let mut connection = self.connection()?;
         let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let cutoff = archive_after_days
+            .map(|days| super::unix_now_i64().saturating_sub(i64::from(days) * 86400));
         let eligible: bool = tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM managed_session_completion c WHERE c.session_id=?1)
-                    AND NOT EXISTS(SELECT 1 FROM managed_session_organization o WHERE o.session_id=?1 AND (o.pinned=1 OR o.archived=1))",
-            [id],
+            "SELECT EXISTS(SELECT 1 FROM managed_session_completion c WHERE c.session_id=?1
+                            AND (?2 IS NULL OR CAST(c.completed_at AS INTEGER)<=?2))
+                    AND NOT EXISTS(SELECT 1 FROM managed_session_organization o WHERE o.session_id=?1
+                                   AND (o.pinned=1 OR o.archived=1 OR (?2 IS NOT NULL AND CAST(o.updated_at AS INTEGER)>?2)))
+                    AND (?2 IS NULL OR NOT EXISTS(SELECT 1 FROM managed_session_events e
+                         WHERE (e.session_id=?1 OR e.session_id IN (SELECT internal_id FROM managed_session_segments WHERE root_id=?1))
+                           AND json_extract(e.payload_json,'$.event_type') IN ('host.workflow_artifact','tool.started')
+                           AND (json_extract(e.payload_json,'$.event_type')='host.workflow_artifact'
+                                OR NOT EXISTS(SELECT 1 FROM managed_session_events f WHERE f.session_id=e.session_id
+                                     AND f.sequence>e.sequence AND json_extract(f.payload_json,'$.turn_id')=json_extract(e.payload_json,'$.turn_id')
+                                     AND json_extract(f.payload_json,'$.payload.activity_id')=json_extract(e.payload_json,'$.payload.activity_id')
+                                     AND json_extract(f.payload_json,'$.event_type') IN ('tool.completed','tool.failed')))))",
+            params![id, cutoff],
             |row| row.get(0),
         )?;
         if !eligible || !organization_idle(&tx, id)? {
@@ -565,6 +624,30 @@ impl LocalRunLedger {
             crate::session_service::changes::notify(id);
         }
         Ok(true)
+    }
+
+    pub(crate) fn completed_archive_candidates(
+        &self,
+        days: u8,
+        after: &str,
+    ) -> Result<Vec<String>, Box<dyn Error>> {
+        let cutoff = super::unix_now_i64().saturating_sub(i64::from(days) * 86400);
+        let db = self.connection()?;
+        let mut query = db.prepare(
+            "SELECT c.session_id FROM managed_session_completion c
+             LEFT JOIN managed_session_organization o ON o.session_id=c.session_id
+             WHERE c.session_id>?1 AND CAST(c.completed_at AS INTEGER)<=?2
+               AND COALESCE(o.pinned,0)=0 AND COALESCE(o.archived,0)=0
+               AND COALESCE(CAST(o.updated_at AS INTEGER),0)<=?2
+               AND NOT EXISTS(SELECT 1 FROM managed_session_deletions d WHERE d.session_id=c.session_id)
+               AND NOT EXISTS(SELECT 1 FROM managed_personal_chat_profiles p WHERE p.session_id=c.session_id)
+               AND NOT EXISTS(SELECT 1 FROM managed_session_segments s WHERE s.internal_id=c.session_id)
+             ORDER BY c.session_id LIMIT 24",
+        )?;
+        let candidates = query
+            .query_map(params![after, cutoff], |row| row.get(0))?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(candidates)
     }
 }
 
@@ -679,6 +762,69 @@ mod tests {
     }
 
     #[test]
+    fn scheduled_archive_observes_completion_age_and_recent_manual_restore() {
+        let directory = std::env::temp_dir().join(format!(
+            "himind-archive-policy-{:016x}",
+            rand::random::<u64>()
+        ));
+        let ledger = LocalRunLedger::new(directory.join("ledger.sqlite"));
+        let reference =
+            crate::session_service::runtime::control::SessionRuntimeReference::new_managed(
+                crate::runtime::PROVIDER_CODEX,
+                "archive-policy",
+                Some("C:/fixture".into()),
+                None,
+            )
+            .unwrap();
+        ledger.register_session_binding(&reference).unwrap();
+        let id = &reference.session_id;
+        ledger
+            .complete_session_with_delivery(id, true, Some("Verified three checks."))
+            .unwrap();
+        assert_eq!(
+            ledger.session_delivery(id).unwrap()["summary"],
+            "Verified three checks."
+        );
+        assert!(!ledger
+            .organize_completed_session(id, true, Some(7))
+            .unwrap());
+        ledger
+            .connection()
+            .unwrap()
+            .execute(
+                "UPDATE managed_session_completion SET completed_at=?2 WHERE session_id=?1",
+                params![id, super::super::unix_now_i64() - 8 * 86400],
+            )
+            .unwrap();
+        assert_eq!(
+            ledger.completed_archive_candidates(7, "").unwrap(),
+            vec![id.clone()]
+        );
+        assert!(!ledger
+            .organize_completed_session(id, true, Some(30))
+            .unwrap());
+        assert!(ledger
+            .organize_completed_session(id, true, Some(7))
+            .unwrap());
+        ledger
+            .update_session_organization(id, None, None, Some(false), None)
+            .unwrap();
+        assert!(!ledger
+            .organize_completed_session(id, true, Some(7))
+            .unwrap());
+        ledger
+            .complete_session_with_delivery(id, false, None)
+            .unwrap();
+        assert_eq!(ledger.session_delivery(id).unwrap()["completed"], false);
+        ledger
+            .complete_session_with_delivery(id, true, None)
+            .unwrap();
+        assert!(ledger.session_delivery(id).unwrap()["summary"].is_null());
+        drop(ledger);
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
     fn completion_and_archiving_are_separate_and_new_messages_reopen_the_task() {
         let directory = std::env::temp_dir().join(format!(
             "himind-organization-{:016x}",
@@ -705,11 +851,11 @@ mod tests {
         ledger
             .update_session_organization(id, None, Some(true), None, None)
             .unwrap();
-        assert!(!ledger.organize_completed_session(id, true).unwrap());
+        assert!(!ledger.organize_completed_session(id, true, None).unwrap());
         ledger
             .update_session_organization(id, None, Some(false), None, None)
             .unwrap();
-        assert!(ledger.organize_completed_session(id, false).unwrap());
+        assert!(ledger.organize_completed_session(id, false, None).unwrap());
         use crate::session_service::runtime::codex_images;
         use base64::Engine;
         let png = base64::engine::general_purpose::STANDARD.encode(include_bytes!(
@@ -717,11 +863,11 @@ mod tests {
         ));
         let image = codex_images::paste(id, &png).unwrap();
         assert!(!ledger.session_workspace_idle(id).unwrap());
-        assert!(!ledger.organize_completed_session(id, false).unwrap());
-        assert!(!ledger.organize_completed_session(id, true).unwrap());
+        assert!(!ledger.organize_completed_session(id, false, None).unwrap());
+        assert!(!ledger.organize_completed_session(id, true, None).unwrap());
         codex_images::revoke(id, image["id"].as_str().unwrap()).unwrap();
         assert!(ledger.session_workspace_idle(id).unwrap());
-        assert!(ledger.organize_completed_session(id, false).unwrap());
+        assert!(ledger.organize_completed_session(id, false, None).unwrap());
         assert_eq!(
             ledger
                 .session_catalog(20, 0, None, None, None, Some(true), false)
@@ -739,7 +885,7 @@ mod tests {
             )
             .unwrap();
         assert!(ledger.mark_session_complete(id, true).is_err());
-        assert!(!ledger.organize_completed_session(id, true).unwrap());
+        assert!(!ledger.organize_completed_session(id, true, None).unwrap());
         assert_eq!(
             ledger
                 .session_catalog_filtered(20, 0, None, None, None, Some(false), false, Some(true))

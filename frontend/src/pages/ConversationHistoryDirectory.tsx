@@ -3,7 +3,8 @@ import { Search, X, MessageSquare } from 'lucide-react';
 import { ModalSurface } from '../components/ModalSurface';
 import { managedSessions, type ManagedCatalog } from '../services/managedSessions';
 import type { ConversationSelection } from './ConversationProjectList';
-import { readManagedConversationUiState } from './managedConversationUiState';
+import { conversationDraftsProtectedFromArchive, readManagedConversationUiState } from './managedConversationUiState';
+import { useConversationArchivePreference } from './useConversationAutoArchive';
 
 /** Full history uses the existing cursor contract; it is separate from the bounded daily sidebar. */
 export function ConversationHistoryDirectory({ projectId, title = '全部会话', onSelect, onClose, onSearchMessages }: {
@@ -22,6 +23,7 @@ export function ConversationHistoryDirectory({ projectId, title = '全部会话'
   const [organizing, setOrganizing] = useState(false);
   const [archivePlan, setArchivePlan] = useState<{ eligible: string[]; protected: string[] }>();
   const [archiveNotice, setArchiveNotice] = useState('');
+  const archivePreference = useConversationArchivePreference();
   const filtering = query.trim() !== filter;
   const completed = page?.sessions.filter(session => page.summaries[session.session_id]?.completed) ?? [];
   const rows = status === 'completed' ? completed : page?.sessions ?? [];
@@ -30,7 +32,7 @@ export function ConversationHistoryDirectory({ projectId, title = '全部会话'
     setArchiveNotice('');
     try {
       const candidates = apply ? archivePlan?.eligible ?? [] : completed.map(item => item.session_id);
-      const drafts = new Set<string>();
+      const drafts = new Set(conversationDraftsProtectedFromArchive(candidates));
       const projects = new Set(['', ...completed.map(item => item.project_id || '')]);
       for (const project of projects) {
         const ui = readManagedConversationUiState(project);
@@ -57,6 +59,11 @@ export function ConversationHistoryDirectory({ projectId, title = '全部会话'
   }
   useEffect(() => { setArchivePlan(undefined); }, [projectId, filter, cursor, status]);
   useEffect(() => {
+    const refresh = () => setRetry(value => value + 1);
+    window.addEventListener('conversation:archived', refresh);
+    return () => window.removeEventListener('conversation:archived', refresh);
+  }, []);
+  useEffect(() => {
     const timer = window.setTimeout(() => { setFilter(query.trim()); setCursor(undefined); setPrevious([]); }, 180);
     return () => window.clearTimeout(timer);
   }, [query]);
@@ -81,6 +88,17 @@ export function ConversationHistoryDirectory({ projectId, title = '全部会话'
         <button type="button" className="btn" disabled={organizing || !archivePlan.eligible.length} onClick={() => void archive(true)}>归档这些会话</button>
         <button type="button" className="btn" disabled={organizing} onClick={() => setArchivePlan(undefined)}>取消</button>
       </> : <button type="button" className="btn" disabled={organizing || loading || filtering} onClick={() => void archive(false)}>核对本页可归档会话</button>}
+    </div> : null}
+    {status === 'completed' ? <div className="conversation-directory-filters">
+      <label>自动归档 <select value={archivePreference.value} onChange={event => {
+        const days = Number(event.target.value);
+        archivePreference.update(days === 7 || days === 30 ? days : 0);
+      }}>
+        <option value={0}>关闭</option>
+        <option value={7}>完成 7 天后</option>
+        <option value={30}>完成 30 天后</option>
+      </select></label>
+      {archivePreference.error ? <span role="alert">暂时无法保存归档偏好。</span> : null}
     </div> : null}
     {archiveNotice ? <p role="status">{archiveNotice}</p> : null}
     <div className="navigation-directory-list" aria-busy={loading || filtering}>

@@ -96,6 +96,20 @@ try {
   checks.push('PR intent uses the latest review, and remote merge stays separate from local sync');
   await page.goto(origin + '/scripts/fixtures/conversation-entry.html?shell-entry&workspace-preview&git-workspaces&archive-completed',
     { timeout: 120000, waitUntil: 'domcontentloaded' });
+  const conversationActions = page.getByRole('button', {name:'会话操作', exact:true});
+  await conversationActions.click();
+  await page.getByRole('menuitem', {name:'交付记录', exact:true}).click();
+  let delivery = page.getByRole('dialog', {name:'交付记录', exact:true});
+  await delivery.getByRole('textbox', {name:'交付摘要', exact:true}).fill('变更已检查，三个验证完成。');
+  await delivery.getByRole('button', {name:'保存', exact:true}).click();
+  await delivery.waitFor({state:'hidden'});
+  await conversationActions.click();
+  await page.getByRole('menuitem', {name:'交付记录', exact:true}).click();
+  delivery = page.getByRole('dialog', {name:'交付记录', exact:true});
+  await delivery.getByRole('textbox', {name:'交付摘要', exact:true}).waitFor();
+  assert.equal(await delivery.getByRole('textbox', {name:'交付摘要', exact:true}).inputValue(), '变更已检查，三个验证完成。');
+  await delivery.getByRole('button', {name:'取消', exact:true}).click();
+  checks.push('a completed conversation can save and reopen its explicit delivery record');
   await page.getByRole('button', { name: '查看全部会话', exact: true }).first().click();
   const directory = page.getByRole('dialog', { name: /全部会话/ });
   await directory.getByRole('button', { name: '任务已完成', exact: true }).click();
@@ -107,6 +121,18 @@ try {
   await directory.getByRole('button', { name: /发布前检查/ }).waitFor();
   assert.equal(await directory.getByRole('button', { name: /优化项目筛选体验/ }).count(), 0);
   checks.push('archive is distinct from completion and a stored draft stays protected');
+  await directory.getByRole('button', { name: '任务已完成', exact: true }).click();
+  const autoArchive = directory.getByRole('combobox', { name: '自动归档' });
+  assert.equal(await autoArchive.inputValue(), '0');
+  assert.equal(await page.evaluate(() => sessionStorage.getItem('fixture-archive-after')), null);
+  await autoArchive.selectOption('7');
+  await page.waitForFunction(() => sessionStorage.getItem('fixture-archive-after') === '7');
+  assert.equal(await page.evaluate(() => {
+    const data = JSON.parse(localStorage.getItem('managed-conversation-browser-backend'));
+    return Boolean(data.organization['managed:workspace-preview-followup'].archived);
+  }), false);
+  await autoArchive.selectOption('0');
+  checks.push('automatic archive starts only after choosing a period and protects a persisted draft');
   assert.deepEqual(errors, []);
   writeFileSync(resolve(runtime.directory, 'result.json'), JSON.stringify({ checks, errors, viewport: bounds }, null, 2));
   console.log(JSON.stringify({ passed: true, groups: checks.length, evidence: runtime.directory }));

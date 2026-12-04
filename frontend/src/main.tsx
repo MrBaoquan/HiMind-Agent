@@ -58,6 +58,7 @@ import { hydrateWorkflowOptionSources } from './pages/workflowOptionSources';
 import { useMissionCatalog } from './pages/useMissionCatalog';
 import { useWorkCatalog } from './work/useWorkCatalog';
 import { useNavigationPreference } from './components/useNavigationPreference';
+import { useConversationAutoArchive } from './pages/useConversationAutoArchive';
 import { CONVERSATION_ALERTS_KEY, conversationAlertEntries, normalizeConversationAlerts } from './work/conversationActions';
 import { useResultCatalog } from './work/useResultCatalog';
 import { useDashboardHistory } from './work/useDashboardHistory';
@@ -239,6 +240,9 @@ function AgentApp() {
   const [settingsFieldRequest, setSettingsFieldRequest] = useState<{ id: string; revision: number } | undefined>(() => settingsWindow?.field ? { id: settingsWindow.field, revision: 0 } : undefined);
   const [settingsTab, setSettingsTab] = useState<SettingsTab | null>(settingsWindow?.tab ?? (legacyLogsLanding() ? 'logs' : null));
   const [status, setStatus] = useState<AgentStatus | null>(null);
+  useConversationAutoArchive(!isSettingsWindow && Boolean(status), count => {
+    notify('success', `已归档 ${count} 个完成的对话`);
+  });
   const [projectionSyncStatus, setProjectionSyncStatus] = useState<ProjectionSyncStatus | null>(null);
   const [projectionRequeueBusy, setProjectionRequeueBusy] = useState(false);
   const statusRef = useRef<AgentStatus | null>(null);

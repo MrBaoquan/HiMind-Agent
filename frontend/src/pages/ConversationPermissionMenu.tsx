@@ -32,11 +32,14 @@ const options: Record<ManagedProvider, readonly string[]> = {
 };
 
 export const executionAccessLabel = (value: string) => labels[value] ?? value;
+export const isConversationAccess = (provider: ManagedProvider, value: unknown): value is string =>
+  typeof value === 'string' && options[provider].includes(value);
 
-export function ConversationPermissionMenu({ provider, value, onSelect, disabled, nextTurnOptions }: {
+export function ConversationPermissionMenu({ provider, value, onSelect, onRemember, disabled, nextTurnOptions }: {
   provider: ManagedProvider;
   value?: string;
   onSelect?: (value: string) => void;
+  onRemember?: (value: string) => void;
   disabled?: boolean;
   nextTurnOptions?: readonly string[];
 }) {
@@ -58,6 +61,8 @@ export function ConversationPermissionMenu({ provider, value, onSelect, disabled
         {option === value ? <Check size={14} aria-hidden="true" /> : null}
       </button>)}
       <p className="conversation-toolbar-note">{nextTurnOptions ? '下一轮生效' : '新对话创建时生效'}</p>
+      {onRemember && displayAccess ? <button type="button" className="conversation-toolbar-option"
+        onClick={() => { onRemember(displayAccess); close(); }}>设为项目新对话默认权限</button> : null}
     </> : <>
       <div className="conversation-toolbar-option conversation-permission-current">
         <span className="conversation-toolbar-option-copy">

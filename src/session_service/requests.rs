@@ -461,6 +461,7 @@ fn known_send_rejection(error: &str) -> bool {
             | "CODEX_MODEL_INVALID"
             | "SESSION_WORKSPACE_MISMATCH"
             | "SESSION_RUNTIME_PROVIDER_UNSUPPORTED"
+            | "SESSION_QUEUED_EXECUTION_CHANGED"
             | "SESSION_MODEL_UNSUPPORTED"
             | "SESSION_MODEL_INVALID"
             | "SESSION_MODEL_UNAVAILABLE"
@@ -576,16 +577,22 @@ pub(super) fn dispatch_next(
         .as_str()
         .ok_or("SESSION_REQUEST_INVALID")?;
     let route = super::service_routes::queued_route(&item.context);
-    let transition = route.as_ref().map_err(Clone::clone).and_then(|route| {
+    let transition = (|| {
+        let matched = ledger
+            .verify_queued_execution(&reference.session_id, &item.context)
+            .map_err(|_| "SESSION_QUEUED_EXECUTION_CHANGED")?;
+        if !matched {
+            return Err("SESSION_QUEUED_EXECUTION_CHANGED".into());
+        }
         super::service_routes::ensure_segment(
             ledger,
             &root,
             reference,
             &item,
             &owner,
-            route.as_ref(),
+            route.as_ref().map_err(Clone::clone)?.as_ref(),
         )
-    });
+    })();
     drop(route_lock);
     let (reference, handoff, preflight) = match transition {
         Ok(Some((target, handoff))) => (target, handoff, Ok(())),
@@ -681,6 +688,9 @@ pub(super) fn dispatch_next(
                 inherit_admission_identity(&mut response, &record.payload);
             }
             response["service_route"] = item.context["service_route"].clone();
+            response["queued_execution"] = item.context
+                [crate::store::local_runs::managed_session_inbox::QUEUED_EXECUTION]
+                .clone();
             if item.context["native_command"] == "compact" {
                 response["operation"] = json!("compact");
             } else if item.context["native_command"] == "acp" {

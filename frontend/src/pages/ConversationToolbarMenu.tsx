@@ -32,7 +32,7 @@ export function ConversationToolbarMenu({ label, value, icon, kind, disabled, ch
   label: string;
   value: string;
   icon: ReactNode;
-  kind: 'executor' | 'permission';
+  kind: 'executor' | 'permission' | 'context';
   disabled?: boolean;
   children: (close: () => void) => ReactNode;
 }) {
@@ -71,7 +71,7 @@ export function ConversationToolbarMenu({ label, value, icon, kind, disabled, ch
       }
     }}>
     <summary ref={summary} className="conversation-composer-model-trigger" aria-label={label} aria-disabled={disabled}
-      aria-description={value} title={`${label} · ${value}`} onClick={event => { if (disabled) event.preventDefault(); }}>
+      aria-description={value || undefined} title={value ? `${label} · ${value}` : label} onClick={event => { if (disabled) event.preventDefault(); }}>
       {icon}{kind === 'permission' ? <><span>{value}</span><ChevronDown size={12} aria-hidden="true" /></> : null}
     </summary>
     <div className="conversation-toolbar-options" role="group" aria-label={label}>{children(close)}</div>

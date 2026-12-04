@@ -12,6 +12,45 @@ const MAX_ITEMS_PER_SESSION: i64 = 32;
 const MAX_MESSAGE_BYTES: usize = 128 * 1024;
 const MAX_CONTEXT_BYTES: usize = 16 * 1024;
 const MAX_PAGE: usize = 100;
+pub(crate) const QUEUED_EXECUTION: &str = "queued_execution";
+
+fn execution_snapshot(connection: &rusqlite::Connection, session: &str) -> StoreResult<Value> {
+    let (provider, access, instance): (String, Option<String>, Option<String>) = connection
+        .query_row(
+            "SELECT s.runtime_provider,COALESCE(n.execution_access,a.execution_access),
+                    json_extract(e.binding_json,'$.instance.instance_id')
+             FROM managed_sessions s
+             LEFT JOIN managed_session_execution_access a ON a.session_id=s.session_id
+             LEFT JOIN managed_session_next_access n ON n.session_id=s.session_id
+             LEFT JOIN managed_session_executors e ON e.session_id=s.session_id
+             WHERE s.session_id=?1",
+            [session],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )?;
+    let access = access.as_deref().or(match provider.as_str() {
+        "personal.codex" => Some("text_suggestions"),
+        "personal.claude" => Some(crate::session_service::runtime::claude::EXECUTION_ACCESS),
+        "acp.opencode" | "acp.deepseek-harness" => {
+            Some(crate::session_service::runtime::deepseek_harness::EXECUTION_ACCESS)
+        }
+        _ => None,
+    });
+    Ok(json!({"provider":provider,"access":access,"instance":instance}))
+}
+
+fn execution_matches(
+    connection: &rusqlite::Connection,
+    session: &str,
+    context: &Value,
+) -> StoreResult<bool> {
+    let Some(expected) = context.get(QUEUED_EXECUTION) else {
+        return Ok(true);
+    };
+    let actual = execution_snapshot(connection, session)?;
+    Ok(expected["provider"] == actual["provider"]
+        && expected["access"] == actual["access"]
+        && (expected["instance"].is_null() || expected["instance"] == actual["instance"]))
+}
 
 /// Called by the parent ledger migration under its existing schema transaction.
 pub(super) fn migrate(connection: &rusqlite::Connection) -> StoreResult<()> {
@@ -1223,6 +1262,10 @@ impl LocalRunLedger {
         if serde_json::to_vec(&payload)?.len() > 65_536 {
             return Err("SESSION_INBOX_INPUT_INVALID".into());
         }
+        let mut stored_context = context.clone();
+        if operation == "send" && !context["plugin_id"].is_string() {
+            stored_context[QUEUED_EXECUTION] = execution_snapshot(&transaction, session_id)?;
+        }
         transaction.execute(
             "INSERT INTO managed_session_requests(request_id,operation,fingerprint,state,payload_json,updated_at)
              VALUES(?1,?2,?3,'queued',?4,?5)",
@@ -1231,7 +1274,7 @@ impl LocalRunLedger {
         transaction.execute(
             "INSERT INTO managed_session_inbox(item_id,session_id,request_id,fingerprint,content,model_id,context_json,state,created_at,updated_at)
              VALUES(?1,?2,?3,?4,?5,?6,?7,'queued',?8,?8)",
-            params![item_id,session_id,request_id,fingerprint,content,model_id,serde_json::to_string(context)?,now],
+            params![item_id,session_id,request_id,fingerprint,content,model_id,serde_json::to_string(&stored_context)?,now],
         )?;
         if operation == "send" {
             transaction.execute(
@@ -1281,6 +1324,14 @@ impl LocalRunLedger {
             params![session_id, item_id, i64::try_from(revision)?],
             |row| row.get(0),
         ).optional()?)
+    }
+
+    pub(crate) fn verify_queued_execution(
+        &self,
+        session: &str,
+        context: &Value,
+    ) -> StoreResult<bool> {
+        execution_matches(&self.connection()?, session, context)
     }
 
     pub(crate) fn claimed_inbox_image(
@@ -1365,7 +1416,8 @@ impl LocalRunLedger {
             || item
                 .context
                 .as_object()
-                .is_none_or(|context| !context.is_empty())
+                .is_none_or(|context| context.keys().any(|key| key != QUEUED_EXECUTION))
+            || !execution_matches(&transaction, session_id, &item.context)?
         {
             return Err("SESSION_INBOX_STEER_UNSUPPORTED".into());
         }
@@ -1566,9 +1618,12 @@ impl LocalRunLedger {
         if let Some(context) = context {
             let context: Value = serde_json::from_str(&context)?;
             if !context.as_object().is_some_and(|context| {
-                context
-                    .keys()
-                    .all(|key| matches!(key.as_str(), "file_references" | "skill_references"))
+                context.keys().all(|key| {
+                    matches!(
+                        key.as_str(),
+                        "file_references" | "skill_references" | QUEUED_EXECUTION
+                    )
+                })
             }) {
                 return Err("SESSION_INBOX_CONTEXT_IMMUTABLE".into());
             }
@@ -2091,6 +2146,54 @@ mod tests {
             receipt.payload["delivery_error"],
             "CODEX_THREAD_UNAVAILABLE"
         );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn queued_execution_detects_changed_access_without_modifying_the_original_item() {
+        let (ledger, root) = fixture();
+        let session = "managed:fixture";
+        let (_, item) = ledger
+            .enqueue_managed_session_message(
+                session,
+                "request-frozen-access",
+                &"b".repeat(64),
+                "Check this.",
+                Some("fixture-model"),
+                &json!({}),
+            )
+            .unwrap();
+        assert_eq!(item.context[QUEUED_EXECUTION]["access"], "text_suggestions");
+        assert_eq!(item.model_id.as_deref(), Some("fixture-model"));
+        drop(ledger);
+        let ledger = LocalRunLedger::new(root.join("local-runs.sqlite3"));
+        assert!(ledger
+            .verify_queued_execution(session, &item.context)
+            .unwrap());
+        ledger.connection().unwrap().execute(
+            "INSERT INTO managed_session_next_access(session_id,execution_access) VALUES(?1,'full_access')", [session],
+        ).unwrap();
+        assert!(!ledger
+            .verify_queued_execution(session, &item.context)
+            .unwrap());
+        let updated = ledger
+            .edit_managed_session_inbox_item(
+                session,
+                &item.item_id,
+                item.revision,
+                "Check just this.",
+                Some("fixture-model"),
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            updated.context[QUEUED_EXECUTION],
+            item.context[QUEUED_EXECUTION]
+        );
+        assert!(!ledger
+            .verify_queued_execution(session, &updated.context)
+            .unwrap());
+        drop(ledger);
         std::fs::remove_dir_all(root).unwrap();
     }
 

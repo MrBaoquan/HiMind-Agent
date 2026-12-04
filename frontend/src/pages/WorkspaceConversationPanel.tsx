@@ -2,10 +2,10 @@ import { Fragment, useCallback, useEffect, useId, useLayoutEffect, useMemo, useR
 import { createPortal } from 'react-dom';
 import { useConversationSidebar } from '../components/ConversationSidebarContext';
 import { useNavigationPreference } from '../components/useNavigationPreference';
-import { Archive, ArrowDown, ArrowLeft, ArrowRight, ArrowUp, CornerDownRight, Check, ChevronDown, CircleAlert, Clock, FileCode2, Folder, ImagePlus, Info, LoaderCircle, MessageSquarePlus, MoreHorizontal, PanelLeft, PanelRight, Pencil, Pin, Plus, RotateCcw, Search, Shield, SlidersHorizontal, Square, Trash2, X } from 'lucide-react';
+import { Archive, ArrowDown, ArrowLeft, ArrowRight, ArrowUp, ChartPie, CornerDownRight, Check, ChevronDown, CircleAlert, Clock, FileCode2, Folder, ImagePlus, Info, LoaderCircle, MessageSquarePlus, MoreHorizontal, PanelLeft, PanelRight, Pencil, Pin, Plus, RotateCcw, Search, Shield, SlidersHorizontal, Square, Trash2, X } from 'lucide-react';
 import { agentApi, type AcpRuntimeProfile, type WorkspaceRegistryBinding } from '../services/agentApi';
 import { managedCreatableProviders, managedProviderNames, managedSessions, type ClaudeExecutionAccess, type CodexExecutionAccess, type NativeExecutionAccess, type ManagedCatalog, type ManagedEvent, type ManagedFileGrant, type ManagedFileReference, type ManagedImageGrant, type ManagedPreview, type ManagedProvider, type ManagedReceipt, type ManagedSettings, type ManagedSession, type ManagedStatus, type ManagedTurnState, type ManagedInboxItem, type ManagedServiceCatalog } from '../services/managedSessions';
-import { applyLivePreview, boundedManagedEvents, managedConversation, managedError, visibleManagedPreview, type LivePreviewState } from './managedConversationModel';
+import { applyLivePreview, boundedManagedEvents, managedConversation, managedError, pairManagedActivities, visibleManagedPreview, type LivePreviewState } from './managedConversationModel';
 import { conversationDraftStorageKey, conversationDraftStorageTarget, keepConversationDraftCopy, readConversationDraftCopy,
   readConversationReadThrough, readManagedConversationUiState, writeConversationDraft, writeConversationReadThrough,
   writeManagedConversationUiState, type ConversationDraftCopy, type ConversationDraftScope,
@@ -21,6 +21,7 @@ import { ConversationModelMenu } from './ConversationModelMenu';
 import { ConversationTools } from './ConversationTools';
 import { useConversationCommandMenu } from './ConversationCommandMenu';
 import { ConversationPromptSnippets } from './ConversationPromptSnippets';
+import { ConversationDelivery } from './ConversationDelivery';
 import { isConversationDocument, readConversationDocument } from './conversationDocumentImport';
 import { ConversationQuestions } from './ConversationQuestions';
 import { ConversationFind } from './ConversationFind';
@@ -31,7 +32,7 @@ import { messageReferenceToken, messageReferences, type MessageReference } from 
 import { locateConversationRequest, type ConversationActionTarget } from '../work/requestLocation';
 import { conversationWorkStatus, type ConversationWorkSnapshot } from '../work/conversationActions';
 import type { NavigationTarget } from '../types';
-import { ConversationPermissionMenu, executionAccessLabel } from './ConversationPermissionMenu';
+import { ConversationPermissionMenu, executionAccessLabel, isConversationAccess } from './ConversationPermissionMenu';
 import type { ExecutorSwitchPreview } from '../services/managedSessions';
 import { ConversationProjectList, type ConversationProjectNavigation, type ConversationSelection } from './ConversationProjectList';
 import { ConversationGitWorkspaceButton } from './ConversationGitWorkspaces';
@@ -124,6 +125,20 @@ function supportsNativeImageInput(provider: ManagedProvider | undefined, reporte
   return provider === 'personal.codex' && reported === true;
 }
 const maxComposerImages = 4;
+type DraftAccessDefaults = {
+  'personal.codex'?: CodexExecutionAccess;
+  'personal.claude'?: ClaudeExecutionAccess | 'selected_workspace_files';
+  'acp.deepseek-harness'?: NativeExecutionAccess;
+  'acp.opencode'?: Exclude<NativeExecutionAccess, 'workspace_write'>;
+};
+
+function normalizeDraftAccessDefaults(value: unknown): DraftAccessDefaults {
+  if (!value || typeof value !== 'object') return {};
+  return Object.fromEntries(managedCreatableProviders.flatMap(provider => {
+    const access = (value as Record<string, unknown>)[provider];
+    return isConversationAccess(provider, access) ? [[provider, access]] : [];
+  }));
+}
 const pendingKey = (project: string) => `workspace-conversation-pending.v1:${project}`;
 function normalizeBookmarks(value: unknown): Record<string, number[]> {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return {};
@@ -225,10 +240,10 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
     const owner = selected?.project_id || projectId;
     onLocationChange?.({ page: 'builtin-ai', projectId: owner, projectName: projectLabels?.get(owner), workspace: selected?.workspace_ref || path, ...(selected ? { sessionId: selected.session_id } : { newConversation: true }) });
   }, [active, selected, projectId, projectLabels, path, initialSessionId, onLocationChange]);
-  const [codexAccess, setCodexAccess] = useState<CodexExecutionAccess>('text_suggestions');
-  const [claudeAccess, setClaudeAccess] = useState<ClaudeExecutionAccess | 'selected_workspace_files'>('selected_workspace_files');
-  const [harnessAccess, setHarnessAccess] = useState<NativeExecutionAccess>('read_only');
-  const [opencodeAccess, setOpencodeAccess] = useState<Exclude<NativeExecutionAccess, 'workspace_write'>>('read_only');
+  const defaultAccess = useNavigationPreference(
+    `conversation.project-access.v1:${encodeURIComponent(projectId)}`, normalizeDraftAccessDefaults,
+  );
+  const [accessOverrides, setAccessOverrides] = useState<{ path: string; choices: DraftAccessDefaults }>();
   const [opencodeInstance, setOpencodeInstance] = useState(initialUiState.defaultOpenCodeInstance || 'acp.opencode');
   const [profileReload, setProfileReload] = useState(0);
   const [opencodeProfiles, setOpencodeProfiles] = useState<{ project: string; state: 'loading' | 'ready' | 'error'; items: AcpRuntimeProfile[] }>({ project: projectId, state: 'loading', items: [] });
@@ -307,6 +322,7 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
   const [deleted, setDeleted] = useState(false);
   const [rowMenu, setRowMenu] = useState<SessionMenu | null>(null);
   const [rowDialog, setRowDialog] = useState<SessionDialog | null>(null);
+  const [deliveryDialog, setDeliveryDialog] = useState<{ session: string; title: string }>();
   const [rename, setRename] = useState('');
   const [settingsSession, setSettingsSession] = useState(initialSelection?.details ? initialSelection.session.session_id : '');
   const [handoffSource, setHandoffSource] = useState('');
@@ -488,6 +504,13 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
   const pendingCreate = pending.find(request => request.operation === 'create' && !request.recovery);
   const pendingPath = pendingCreate && paths.find(item => conversationPathKey(item.path) === conversationPathKey(pendingCreate.workspace_root))?.path;
   const currentPath = pendingPath || (paths.some(item => item.path === path) ? path : paths[0]?.path || '');
+  const ownsCurrentPath = Boolean(projectId && paths.find(row => row.path === currentPath)?.project_id === projectId);
+  const projectAccess = ownsCurrentPath ? defaultAccess.value : {};
+  const accessChoices = accessOverrides?.path === currentPath ? accessOverrides.choices : {};
+  const codexAccess = accessChoices['personal.codex'] ?? projectAccess['personal.codex'] ?? 'text_suggestions';
+  const claudeAccess = accessChoices['personal.claude'] ?? projectAccess['personal.claude'] ?? 'selected_workspace_files';
+  const harnessAccess = accessChoices['acp.deepseek-harness'] ?? projectAccess['acp.deepseek-harness'] ?? 'read_only';
+  const opencodeAccess = accessChoices['acp.opencode'] ?? projectAccess['acp.opencode'] ?? 'read_only';
   const draftModelKey = provider === 'personal.codex' ? `draft:${conversationPathKey(currentPath)}`
     : `draft:${provider}:${provider === 'acp.opencode' ? opencodeInstance : ''}:${conversationPathKey(currentPath)}`;
   const workspaceKey = selectedId || `draft:${currentPath}`;
@@ -555,6 +578,11 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
   const control = turnState && turnState.session === selectedId ? turnState.value : null;
   const turnFailure = control?.outcome === 'turn.failed' ? control.failure : null;
   const view = { ...projection, activeTurn: control?.active_turn ?? projection.activeTurn, outcome: control?.outcome ?? projection.outcome };
+  const activity = useMemo(() => {
+    const { pairs } = pairManagedActivities(projection.entries);
+    return projection.entries.filter(row => row.event.event_type === 'tool.started'
+      && row.event.payload.activity_id && !pairs.has(row.sequence));
+  }, [projection.entries]);
   const visibleSequence = selectedEvents[selectedEvents.length - 1]?.sequence ?? 0;
   const replyTurn = view.activeTurn || (control?.outcome === 'turn.completed' && control.as_of_sequence > visibleSequence
     ? control.turn_id ?? '' : '');
@@ -709,6 +737,11 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
   }, [selectedId]);
 
   useEffect(() => { alive.current = true; return () => { alive.current = false; }; }, []);
+  useEffect(() => {
+    const refresh = () => setReload(value => value + 1);
+    window.addEventListener('conversation:archived', refresh);
+    return () => window.removeEventListener('conversation:archived', refresh);
+  }, []);
   useEffect(() => () => {
     const pendingImageIds = new Set(readPending(projectId).filter(request => !request.recovery)
       .flatMap(request => request.snapshot?.imageGrantIds ?? []));
@@ -1567,9 +1600,7 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
       if (!shouldOpenCreated) return true;
       setWorkItemDraft(undefined);
       targetSelectionHandled.current = true;
-      setCodexAccess('text_suggestions');
-      setClaudeAccess('selected_workspace_files');
-      setHarnessAccess('read_only');
+      setAccessOverrides(undefined);
       setSearch(''); setQuery(''); setArchived(false); setDeleted(false);
       setCreateSettings(false);
       focusComposerAfterCreate.current = true;
@@ -2672,7 +2703,7 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
     findRequest.current += 1;
     if (findOrigin.current?.isConnected) findOrigin.current.focus({ preventScroll: true });
   }
-  async function locateMessage(sequence: number) {
+  async function locateMessage(sequence: number, eventType?: 'tool.started') {
     if (!selectedId) return;
     const operation = ++findRequest.current;
     const version = historyVersion.current;
@@ -2680,7 +2711,9 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
     try {
       const result = await managedSessions.events(session, `${session}:${sequence - 1}`);
       if (!alive.current || version !== historyVersion.current || operation !== findRequest.current) return;
-      if (!result.events.some(row => row.sequence === sequence && ['message.user', 'message.assistant'].includes(row.event.event_type))) {
+      if (!result.events.some(row => row.sequence === sequence && (eventType
+        ? row.event.event_type === eventType
+        : ['message.user', 'message.assistant'].includes(row.event.event_type)))) {
         setNotice('该消息已不在可见历史中。');
         return;
       }
@@ -3455,10 +3488,8 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
   const draftAccess = provider === 'personal.codex' ? codexAccess : provider === 'personal.claude' ? claudeAccess
     : provider === 'acp.deepseek-harness' ? harnessAccess : opencodeAccess;
   function selectDraftAccess(value: string) {
-    if (provider === 'personal.codex') setCodexAccess(value as CodexExecutionAccess);
-    else if (provider === 'personal.claude') setClaudeAccess(value as ClaudeExecutionAccess | 'selected_workspace_files');
-    else if (provider === 'acp.deepseek-harness') setHarnessAccess(value as NativeExecutionAccess);
-    else if (provider === 'acp.opencode') setOpencodeAccess(value as Exclude<NativeExecutionAccess, 'workspace_write'>);
+    if (!isConversationAccess(provider, value)) return;
+    setAccessOverrides({ path: currentPath, choices: { ...accessChoices, [provider]: value } });
   }
   const creationFields = createSettings ? <>
       {provider === 'acp.opencode' ? <>
@@ -3691,6 +3722,14 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
     {active && projectSearch ? <ProjectMessageSearch project={projectId} allAvailable={Boolean(projectNavigation)}
       projectLabels={projectLabels} onClose={() => setProjectSearch(false)}
       onOpen={match => void openProjectMatch(match, Boolean(match.project_id))} /> : null}
+    {active && deliveryDialog ? <ConversationDelivery key={deliveryDialog.session} {...deliveryDialog}
+      onClose={() => { setDeliveryDialog(undefined); focusSessionAction(); }}
+      onSaved={() => {
+        setDeliveryDialog(undefined);
+        setNotice('交付记录已保存。');
+        setReload(value => value + 1);
+        focusSessionAction();
+      }} /> : null}
     <input ref={documentPicker} type="file" hidden accept=".txt,.md,.log,.csv,.pdf" onChange={event => {
       const file = event.currentTarget.files?.[0];
       event.currentTarget.value = '';
@@ -3790,16 +3829,19 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
           <button type="button" role="menuitem" onClick={() => useRowAction(session => void organize(session, { archived: !menuSummary?.archived }))}>
             <Archive size={15} aria-hidden="true" />{menuSummary?.archived ? '恢复会话' : '归档'}
           </button>
-          <button type="button" role="menuitem" disabled={Boolean(busy)}
+          <button type="button" role="menuitem" disabled={Boolean(busy)} onClick={() => useRowAction(session => {
+            setDeliveryDialog({ session: session.session_id, title: rowTitle(menuSummary) });
+          })}><Check size={15} aria-hidden="true" />{menuSummary?.completed ? '交付记录' : '标记任务完成'}</button>
+          {menuSummary?.completed ? <button type="button" role="menuitem" disabled={Boolean(busy)}
             onClick={() => useRowAction(async session => {
               setBusy('更新任务状态');
               try {
-                const next = await managedSessions.markTaskComplete(session.session_id, !menuSummary?.completed);
-                setNotice(next.completed ? '任务已标为完成。' : '任务已重新打开。');
+                await managedSessions.markTaskComplete(session.session_id, false);
+                setNotice('任务已重新打开。');
                 setReload(value => value + 1);
               } catch (reason) { setIssue(managedError(reason)); }
               finally { setBusy(''); focusSessionAction(); }
-            })}><Check size={15} aria-hidden="true" />{menuSummary?.completed ? '重新打开任务' : '标记任务完成'}</button>
+            })}><RotateCcw size={15} aria-hidden="true" />重新打开任务</button> : null}
           <button type="button" role="menuitem" disabled={menuSession.project_id !== projectId}
             onClick={() => useRowAction(session => showSessionDetails(session, true))}><ArrowRight size={15} aria-hidden="true" />交接到另一对话</button>
           {menuSession.session_id === selectedId && scopedStatus?.native_commands?.includes('compact') && !pendingExecutor && !inProgress && !pendingDelivery ? <button
@@ -4000,6 +4042,19 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
             <button type="button" className="btn btn-icon" title="关闭上下文用量" aria-label="关闭上下文用量"
               onClick={() => { ++contextReadSequence.current; setContextReadback(null); }}><X size={14} aria-hidden="true" /></button>
           </div> : null}
+          {activity.length ? <details className="conversation-composer-activity">
+            <summary>
+              <Clock size={13} aria-hidden="true" />
+              <span>{activity[activity.length - 1].event.payload.label || '工具活动'}</span>
+              <small>{activity[activity.length - 1].event.turn_id === view.activeTurn ? '进行中' : '结果待核对'}</small>
+            </summary>
+            <ul>{activity.slice(-6).map(row => <li key={row.sequence}>
+              <button type="button" className="btn btn-quiet" onClick={() => void locateMessage(row.sequence, 'tool.started')}>
+                {row.event.payload.label || '工具活动'}
+              </button>
+              <small>{row.event.turn_id === view.activeTurn ? '进行中' : '结果待核对'}</small>
+            </li>)}</ul>
+          </details> : null}
           {activeQuestion && selectedId ? <ConversationQuestions key={activeQuestion.id} sessionId={selectedId}
             provider={providerName(selected.runtime_provider)} request={activeQuestion} disabled={Boolean(busy) || stoppingCodexTurn}
             onSettled={() => conversationWake.current?.()} /> : null}
@@ -4093,10 +4148,15 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
                 {editable ? <button type="button" className="btn btn-icon" aria-label={`编辑待处理消息 ${index + 1}`} title="编辑消息" disabled={Boolean(busy)} onClick={() => setEditingInboxItem(editKey)}><Pencil size={15} aria-hidden="true" /></button> : null}
                 {item.state === 'queued' ? <button type="button" className="btn btn-icon" aria-label="取消待处理消息" title="取消待处理消息" disabled={Boolean(busy)} onClick={() => void cancelQueuedItem(item)}><X size={15} aria-hidden="true" /></button> : null}
                 </div>
-                {item.service_route ? <div className="conversation-inbox-file-references">
-                  <span>{serviceCatalog?.groups.find(group => group.id === item.service_route?.service_id)?.name
-                    ?? item.service_route.service_id} · {item.service_route.model_id}</span>
-                </div> : null}
+                {(expandedQueue || item.state !== 'queued') && (item.execution || item.service_route || item.model_id) ?
+                  <div className="conversation-inbox-file-references">
+                    <span title={item.execution?.instance ?? undefined}>{[
+                      item.execution && providerName(item.execution.provider),
+                      item.service_route && (serviceCatalog?.groups.find(group => group.id === item.service_route?.service_id)?.name ?? item.service_route.service_id),
+                      item.service_route?.model_id || item.model_id,
+                      item.execution?.access && executionAccessLabel(item.execution.access),
+                    ].filter(Boolean).join(' · ')}</span>
+                  </div> : null}
                 {item.image_count ? <div className="conversation-inbox-file-references">
                   <ImagePlus size={13} aria-hidden="true" /><span>{item.image_count} 张图片</span>
                 </div> : null}
@@ -4181,6 +4241,19 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
               /> : null}
             {selectedGrant ? <small>{selectedGrant.writable ? '可修改' : '只读'} · {selectedGrant.files.length} 个文件</small> : null}
             <div className="conversation-composer-models">
+            {historyReady && !retired ? <ConversationToolbarMenu label="上下文" icon={<ChartPie size={14} aria-hidden="true" />}
+              kind="context" value="">
+              {close => <>
+                <p className="conversation-toolbar-note" title={selected.workspace_ref || undefined}>{directoryName(selected.workspace_ref) || '会话工作区'}</p>
+                {selectedFileReferences.map(file => <p className="conversation-toolbar-note" key={file.identity} title={file.path}>{file.path}</p>)}
+                {selectedImages.length ? <p className="conversation-toolbar-note">{selectedImages.length} 张图片</p> : null}
+                {executorOptions?.pending || readCompactionContext() ? <button type="button" className="conversation-toolbar-option"
+                  onClick={() => { close(); setHandoffCompaction(false); setHandoffBoundary(undefined); setHandoffSource(selected.session_id); }}>查看交接</button> : null}
+                {scopedStatus?.native_commands?.includes('context') && selectedId
+                  ? <button type="button" className="conversation-toolbar-option" onClick={() => { close(); void readContextUsage(selectedId); }}>读取执行器用量</button>
+                  : <p className="conversation-toolbar-note">上下文用量未知</p>}
+              </>}
+            </ConversationToolbarMenu> : null}
             {composerProvider === 'personal.codex' && selected.workspace_ref
               || composerProvider === 'acp.opencode' && pendingExecutor && selected.workspace_ref
               ? <ConversationModelMenu workspace={selected.workspace_ref!} provider={composerProvider}
@@ -4280,7 +4353,10 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
             </button> : null}
             <div className="conversation-composer-controls">
               <ConversationPermissionMenu key={provider} provider={provider} value={draftAccess}
-                disabled={Boolean(busy) || Boolean(pendingCreate)} onSelect={selectDraftAccess} />
+                disabled={Boolean(busy) || Boolean(pendingCreate)} onSelect={selectDraftAccess}
+                onRemember={ownsCurrentPath ? value => {
+                  defaultAccess.update(current => ({ ...current, [provider]: value }));
+                } : undefined} />
               <div className="conversation-composer-models">
               {provider === 'personal.codex' || provider === 'acp.deepseek-harness' || provider === 'acp.opencode'
                 ? <ConversationModelMenu key={draftModelKey} workspace={currentPath} provider={provider}

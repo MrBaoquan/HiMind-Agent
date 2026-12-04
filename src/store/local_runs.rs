@@ -2148,6 +2148,10 @@ fn initialize_schema(connection: &Connection) -> Result<(), Box<dyn Error>> {
             session_id TEXT PRIMARY KEY REFERENCES managed_sessions(session_id) ON DELETE CASCADE,
             completed_at TEXT NOT NULL
          );
+         CREATE TABLE IF NOT EXISTS managed_session_delivery(
+            session_id TEXT PRIMARY KEY REFERENCES managed_session_completion(session_id) ON DELETE CASCADE,
+            summary TEXT NOT NULL
+         );
          CREATE TABLE IF NOT EXISTS managed_session_execution_access(
             session_id TEXT PRIMARY KEY REFERENCES managed_sessions(session_id) ON DELETE CASCADE,
             execution_access TEXT NOT NULL CHECK(execution_access IN ('workspace_tools','workspace_tools_unelevated','read_only','workspace_write','full_access','approval_required'))

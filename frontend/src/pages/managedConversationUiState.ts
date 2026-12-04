@@ -79,6 +79,41 @@ export function writeConversationDraft(projectId: string, scope: ConversationDra
   localStorage.setItem(conversationDraftStorageKey(projectId, scope, id), content.slice(0, MAX_DRAFT_LENGTH));
 }
 
+export function conversationDraftsProtectedFromArchive(candidates: readonly string[]) {
+  const requested = new Set(candidates);
+  const protectedIds = new Set<string>();
+  const referenceFields = ['drafts', 'draftFiles', 'draftSkills', 'draftDiffComments', 'draftWebComments'];
+  for (let index = 0; index < localStorage.length; index += 1) {
+    const key = localStorage.key(index);
+    if (!key) continue;
+    const draft = /^workspace-conversation-draft\.v2:[^:]*:drafts:([^:]+)(?::copy:[^:]+)?$/.exec(key);
+    if (draft) {
+      const session = decodeURIComponent(draft[1]);
+      if (requested.has(session) && localStorage.getItem(key)) protectedIds.add(session);
+    } else if (key.startsWith('workspace-conversation-ui.v1:')) {
+      const state: unknown = JSON.parse(localStorage.getItem(key) || 'null');
+      if (!isRecord(state) || state.version !== 1) continue;
+      for (const field of referenceFields) {
+        const references = state[field];
+        if (!isRecord(references)) continue;
+        for (const session of candidates) {
+          if (Object.prototype.hasOwnProperty.call(references, session) && references[session]) protectedIds.add(session);
+        }
+      }
+    } else if (key.startsWith('workspace-conversation-pending.v1:')) {
+      const pending: unknown = JSON.parse(localStorage.getItem(key) || 'null');
+      if (!isRecord(pending)) continue;
+      const records = [pending, ...(Array.isArray(pending.additional) ? pending.additional : [])];
+      for (const record of records) {
+        if (isRecord(record) && typeof record.session_id === 'string' && requested.has(record.session_id)) {
+          protectedIds.add(record.session_id);
+        }
+      }
+    }
+  }
+  return [...protectedIds];
+}
+
 export function readConversationDraftCopy(draftKey: string): ConversationDraftCopy | undefined {
   const prefix = `${draftKey}:copy:`;
   try {

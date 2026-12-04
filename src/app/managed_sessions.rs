@@ -97,6 +97,8 @@ pub(crate) async fn invoke_managed_session(
             | "executor.repair"
             | "execution-access.select"
             | "organize.complete"
+            | "organize.delivery"
+            | "organize.archive-candidates"
             | "organize.archive-batch"
             | "preview.live"
             | "reconcile"
@@ -132,7 +134,10 @@ pub(crate) async fn invoke_managed_session(
     tauri::async_runtime::spawn_blocking(move || {
         if matches!(
             operation.as_str(),
-            "organize.complete" | "organize.archive-batch"
+            "organize.complete"
+                | "organize.delivery"
+                | "organize.archive-batch"
+                | "organize.archive-candidates"
         ) {
             if !main_window {
                 return Err("SESSION_OPERATION_UNSUPPORTED".into());
@@ -997,7 +1002,8 @@ fn organize(operation: &str, input: Value) -> Result<Value, String> {
     #[serde(deny_unknown_fields)]
     struct Complete {
         session_id: String,
-        completed: bool,
+        completed: Option<bool>,
+        summary: Option<String>,
     }
     #[derive(serde::Deserialize)]
     #[serde(deny_unknown_fields)]
@@ -1006,10 +1012,29 @@ fn organize(operation: &str, input: Value) -> Result<Value, String> {
         #[serde(default)]
         draft_sessions: Vec<String>,
         apply: bool,
+        archive_after_days: Option<u8>,
     }
     let ledger = crate::store::local_runs::LocalRunLedger::open_default()
         .map_err(|error| error.to_string())?;
-    if operation == "organize.complete" {
+    if operation == "organize.archive-candidates" {
+        #[derive(serde::Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Candidates {
+            days: u8,
+            after: Option<String>,
+        }
+        let request: Candidates =
+            serde_json::from_value(input).map_err(|_| "SESSION_ORGANIZATION_INVALID")?;
+        let after = request.after.as_deref().unwrap_or_default();
+        if !matches!(request.days, 7 | 30) || after.len() > 512 {
+            return Err("SESSION_ORGANIZATION_INVALID".into());
+        }
+        let ids = ledger
+            .completed_archive_candidates(request.days, after)
+            .map_err(|error| error.to_string())?;
+        return Ok(json!({"session_ids":ids}));
+    }
+    if matches!(operation, "organize.complete" | "organize.delivery") {
         let request: Complete =
             serde_json::from_value(input).map_err(|_| "SESSION_ORGANIZATION_INVALID")?;
         if ledger
@@ -1020,17 +1045,37 @@ fn organize(operation: &str, input: Value) -> Result<Value, String> {
                 .session_segment_root(&request.session_id)
                 .map_err(|error| error.to_string())?
                 .is_some()
+            || ledger
+                .is_plugin_proposal_session(&request.session_id)
+                .map_err(|error| error.to_string())?
+            || ledger
+                .session_is_deleted(&request.session_id)
+                .map_err(|error| error.to_string())?
         {
             return Err("SESSION_NOT_FOUND".into());
         }
-        ledger
-            .mark_session_complete(&request.session_id, request.completed)
-            .map_err(|error| error.to_string())?;
-        return Ok(json!({"completed":request.completed}));
+        if operation == "organize.complete" {
+            let completed = request.completed.ok_or("SESSION_ORGANIZATION_INVALID")?;
+            ledger
+                .complete_session_with_delivery(
+                    &request.session_id,
+                    completed,
+                    request.summary.as_deref(),
+                )
+                .map_err(|error| error.to_string())?;
+        }
+        return ledger
+            .session_delivery(&request.session_id)
+            .map_err(|error| error.to_string());
     }
     let request: Batch =
         serde_json::from_value(input).map_err(|_| "SESSION_ORGANIZATION_INVALID")?;
-    if request.session_ids.len() > 100 || request.draft_sessions.len() > 500 {
+    if request.session_ids.len() > 100
+        || request.draft_sessions.len() > 500
+        || request
+            .archive_after_days
+            .is_some_and(|days| !matches!(days, 7 | 30))
+    {
         return Err("SESSION_ORGANIZATION_INVALID".into());
     }
     let drafts: std::collections::HashSet<_> =
@@ -1050,8 +1095,11 @@ fn organize(operation: &str, input: Value) -> Result<Value, String> {
             continue;
         };
         if drafts.contains(id.as_str())
+            || ledger
+                .is_plugin_proposal_session(id)
+                .map_err(|error| error.to_string())?
             || !ledger
-                .organize_completed_session(id, false)
+                .organize_completed_session(id, false, request.archive_after_days)
                 .map_err(|error| error.to_string())?
         {
             protected.push(id);
@@ -1064,7 +1112,7 @@ fn organize(operation: &str, input: Value) -> Result<Value, String> {
         if safe
             && (!request.apply
                 || ledger
-                    .organize_completed_session(id, true)
+                    .organize_completed_session(id, true, request.archive_after_days)
                     .map_err(|error| error.to_string())?)
         {
             eligible.push(id);

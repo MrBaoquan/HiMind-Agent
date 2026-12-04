@@ -192,6 +192,7 @@ export type ExecutorSwitchPreview = {
 };
 export type ManagedAcpCommand = { name: string; description: string; argument_hint?: string | null; revision: string };
 export type ManagedContextUsage = { used_tokens: number; window_tokens: number | null };
+export type ManagedDelivery = { completed: boolean; completed_at?: string; summary?: string | null };
 export type ManagedFileReference = { path: string; identity: string };
 export type WorkspaceDirectoryEntry = { name: string; path: string; directory: boolean };
 export type WorkspaceListing<T> = { entries: T[]; truncated: boolean };
@@ -258,7 +259,7 @@ export type ManagedServiceCatalog = {
   groups: Array<{ id: string; name: string; models: string[]; protocol: string; codex_compatible: boolean }>;
 };
 
-export type ManagedInboxItem = { service_route?: ManagedServiceRoute | null; inbox_id: number; item_id: string; session_id: string; request_id: string; content: string; model_id?: string | null; editable: boolean; had_attachments?: boolean; image_count?: number; image_recoverable?: boolean; file_references?: string[]; skill_references?: string[]; native_command?: 'compact' | 'acp' | null; command_error?: string | null; delivery_error?: string | null; execution_error?: string | null; state: 'queued' | 'dispatching' | 'accepted' | 'running' | 'completed' | 'failed' | 'canceled' | 'delivery_unknown'; revision: number; turn_id?: string | null; steer_request_id?: string; created_at: number; updated_at: number };
+export type ManagedInboxItem = { service_route?: ManagedServiceRoute | null; execution?: { provider: ManagedProvider; access?: string | null; instance?: string | null } | null; inbox_id: number; item_id: string; session_id: string; request_id: string; content: string; model_id?: string | null; editable: boolean; had_attachments?: boolean; image_count?: number; image_recoverable?: boolean; file_references?: string[]; skill_references?: string[]; native_command?: 'compact' | 'acp' | null; command_error?: string | null; delivery_error?: string | null; execution_error?: string | null; state: 'queued' | 'dispatching' | 'accepted' | 'running' | 'completed' | 'failed' | 'canceled' | 'delivery_unknown'; revision: number; turn_id?: string | null; steer_request_id?: string; created_at: number; updated_at: number };
 export type ManagedFileGrant = { id: string; files: string[]; writable: boolean };
 export type ManagedImageGrant = { id: string; name: string; preview_url?: string };
 export type ManagedSkill = { id: string; name: string; display_name: string; description: string; scope: 'user' | 'repo' | 'system' | 'admin' };
@@ -331,10 +332,13 @@ export const managedSessions = {
     call<{ migrated: boolean; native_session_verified: boolean }>('executor.repair', { session_id }),
   changeExecutionAccess: (session_id: string, execution_access: string) =>
     call<{ execution_access: string }>('execution-access.select', { session_id, execution_access }),
-  markTaskComplete: (session_id: string, completed: boolean) =>
-    call<{ completed: boolean }>('organize.complete', { session_id, completed }),
-  archiveCompleted: (session_ids: string[], draft_sessions: string[], apply: boolean) =>
-    call<{ eligible: string[]; protected: string[] }>('organize.archive-batch', { session_ids, draft_sessions, apply }),
+  taskDelivery: (session_id: string) => call<ManagedDelivery>('organize.delivery', { session_id }),
+  markTaskComplete: (session_id: string, completed: boolean, summary?: string) =>
+    call<ManagedDelivery>('organize.complete', { session_id, completed, ...(summary === undefined ? {} : { summary }) }),
+  archiveCandidates: (days: 7 | 30, after?: string) =>
+    call<{ session_ids: string[] }>('organize.archive-candidates', { days, after }),
+  archiveCompleted: (session_ids: string[], draft_sessions: string[], apply: boolean, archive_after_days?: 7 | 30) =>
+    call<{ eligible: string[]; protected: string[] }>('organize.archive-batch', { session_ids, draft_sessions, apply, archive_after_days }),
   createGitWorkspace: (project_id: string, workspace_root: string, name: string) =>
     call<ManagedWorkspaceRecovery>('workspace.git.create', { project_id, workspace_root, name }),
   manageGitWorkspace: (action: 'reclaim' | 'restore' | 'finish-create', project_id: string, workspace_id: string, draft_sessions?: string[]) =>

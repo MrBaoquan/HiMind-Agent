@@ -150,6 +150,7 @@ fn managed_ledger() -> Result<crate::store::local_runs::LocalRunLedger, String> 
 pub(crate) fn inbox_item_view(
     item: &crate::store::local_runs::managed_session_inbox::ManagedSessionInboxItem,
 ) -> Value {
+    use crate::store::local_runs::managed_session_inbox::QUEUED_EXECUTION;
     let is_plugin = item.context["plugin_id"].is_string();
     let content = if is_plugin {
         item.context["user_message"]
@@ -180,6 +181,7 @@ pub(crate) fn inbox_item_view(
         "request_id":item.request_id,"content":content,"model_id":item.model_id,
         "had_attachments":had_attachments,
         "image_count":image_count,
+        "execution":item.context[QUEUED_EXECUTION],
         "service_route":item.context["service_route"],
         "file_references":file_references,
         "skill_references":skill_references,
@@ -187,7 +189,7 @@ pub(crate) fn inbox_item_view(
         "command_error":item.context["command_error"].as_str(),
         "delivery_error":item.context["delivery_error"].as_str(),
         "execution_error":item.context["execution_error"].as_str(),
-        "editable":!is_plugin && item.context.as_object().is_some_and(|context|context.keys().all(|key| matches!(key.as_str(), "file_references" | "skill_references" | "delivery_error" | "service_route"))),
+        "editable":!is_plugin && item.context.as_object().is_some_and(|context|context.keys().all(|key| matches!(key.as_str(), "file_references" | "skill_references" | "delivery_error" | "service_route" | QUEUED_EXECUTION))),
         "state":item.state,"revision":item.revision,"turn_id":item.turn_id,
         "created_at":item.created_at,"updated_at":item.updated_at
     })
@@ -923,6 +925,7 @@ fn invoke_managed(operation: &str, input: &Value) -> Result<Value, Box<dyn std::
                 "image_grant_ids",
                 "file_grant_id",
                 "service_route",
+                crate::store::local_runs::managed_session_inbox::QUEUED_EXECUTION,
             ]
             .iter()
             .any(|key| context.get(*key).is_some())

@@ -1,5 +1,6 @@
 // Browser-only UI fixture. Never used as production or native-runtime evidence.
 import { createRoot } from 'react-dom/client';
+import { useConversationAutoArchive } from '../../src/pages/useConversationAutoArchive';
 import { useEffect, useState } from 'react';
 import '../../styles.css';
 import imageRecoveryPreview from '../../../docs/ui-reviews/conversation-v03/sample-build.png?inline';
@@ -1468,10 +1469,20 @@ if (new URLSearchParams(location.search).has('archive-completed')) {
     sessionStorage.setItem('fixture-archive-started', 'true');
   }
   save();
-  managedSessions.markTaskComplete = async (id, completed) => {
+  managedSessions.taskDelivery = async id => ({
+    completed: rows[id]?.completed === true,
+    summary: sessionStorage.getItem('fixture-delivery:' + id),
+  });
+  managedSessions.markTaskComplete = async (id, completed, summary) => {
     rows[id] = { ...rows[id], completed };
+    if (completed && summary !== undefined) sessionStorage.setItem('fixture-delivery:' + id, summary);
+    if (!completed) sessionStorage.removeItem('fixture-delivery:' + id);
     save();
     return { completed };
+  };
+  managedSessions.archiveCandidates = async days => {
+    sessionStorage.setItem('fixture-archive-after', String(days));
+    return { session_ids: Object.keys(rows).filter(id => rows[id].completed && !rows[id].archived) };
   };
   managedSessions.archiveCompleted = async (ids, drafts, apply) => {
     const eligible = ids.filter(id => rows[id]?.completed && !rows[id]?.archived && !drafts.includes(id));
@@ -1669,10 +1680,14 @@ if (new URLSearchParams(location.search).has('conversation-flow')) {
     return receipt;
   };
 }
-createRoot(document.getElementById('root')!).render(new URLSearchParams(location.search).has('shell-entry') || new URLSearchParams(location.search).has('work-entry') || workspaceEntry ? <ConversationShellFixture /> : new URLSearchParams(location.search).has('unified-entry') ? <UnifiedAiFixture /> :
+function AutoArchiveFixture() {
+  useConversationAutoArchive(true, count => sessionStorage.setItem('fixture-auto-archived', String(count)));
+  return null;
+}
+createRoot(document.getElementById('root')!).render(<>{new URLSearchParams(location.search).has('archive-completed') ? <AutoArchiveFixture /> : null}{new URLSearchParams(location.search).has('shell-entry') || new URLSearchParams(location.search).has('work-entry') || workspaceEntry ? <ConversationShellFixture /> : new URLSearchParams(location.search).has('unified-entry') ? <UnifiedAiFixture /> :
 <main className="workspace-registry" style={{ height: 'calc(100vh - 32px)', minHeight: 0, display: 'flex', padding: '16px', overflow: 'hidden' }}>
   {new URLSearchParams(location.search).has('ai-entry')
     ? <ProjectAiFixture />
     : <WorkspaceConversationPanel projectId="fixture-project" includeChildren={false} paths={fixturePaths} onRevealResult={new URLSearchParams(location.search).has('result-actions') ? revealResult : undefined}
       onOpenWorkflowRun={resultSidebar ? run => sessionStorage.setItem('fixture-opened-result-run', run) : undefined} />}
-</main>);
+</main>}</>);

@@ -993,6 +993,12 @@
 .workspace-conversation-thumbnails { display: flex; flex-wrap: wrap; gap: var(--space-2); }
 .workspace-conversation-compose-meta { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 0 var(--space-2); padding: var(--space-1) var(--space-1) 0; color: var(--text-muted); font-size: var(--fs-meta); }
 .conversation-composer-feedback { margin-block-end: var(--space-2); }
+.conversation-composer-activity { width: min(720px, calc(100% - 32px)); margin: 0 auto var(--space-1); color: var(--text-muted); font-size: var(--fs-meta); }
+.conversation-composer-activity summary { display: flex; align-items: center; gap: var(--space-2); min-height: 26px; cursor: pointer; }
+.conversation-composer-activity summary span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.conversation-composer-activity :is(summary, li) small { margin-inline-start: auto; white-space: nowrap; }
+.conversation-composer-activity ul { margin: 0; padding: 0; max-height: 100px; overflow: auto; list-style: none; }
+.conversation-composer-activity li { display: flex; align-items: center; gap: var(--space-2); }
 .conversation-snippets form, .conversation-snippets form label { display: grid; gap: var(--space-2); }
 .conversation-snippets form label > :is(input, textarea) {
   width: 100%;
