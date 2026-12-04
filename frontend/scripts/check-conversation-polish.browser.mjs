@@ -63,6 +63,14 @@ try{
  await page.getByRole('button',{name:'下一个匹配消息',exact:true}).click();
  await log.locator('[data-find-match=true]').getByText('阅读回归 001',{exact:true}).waitFor();
  await scroll(true);await jump.waitFor();await shot('older-page-bottom-still-offers-latest');await jump.click();await jump.waitFor({state:'hidden'});checks.push('old-page-bottom-is-not-global-latest');
+ await input.press('Escape');
+ await page.getByRole('button',{name:'轮次导航',exact:true}).click();
+ const turns=page.getByRole('dialog',{name:'轮次导航',exact:true});
+ await turns.getByRole('button',{name:'更早的轮次',exact:true}).click();
+ await turns.getByRole('button',{name:'阅读回归 001',exact:true}).click();
+ await log.locator('[data-find-match=true]').getByText('阅读回归 001',{exact:true}).waitFor();
+ await jump.click();await jump.waitFor({state:'hidden'});
+ checks.push('turn navigator pages from the host and jumps directly to an older user prompt');
  for(const width of [1024,360,320]){
   await page.setViewportSize({width,height:760});await page.evaluate(async colorMode=> (await import('/src/appearance/store.ts')).updateAppearance({colorMode}),width===1024?'light':'dark');
   await openDetails();await page.waitForFunction(()=>{const node=document.querySelector('.conversation-details-popover');if(!node)return false;const r=node.getBoundingClientRect();return r.x>=0&&r.right<=innerWidth&&r.bottom<=innerHeight;});const bounds=await rect(panel);assert.ok(bounds.x>=0&&bounds.right<=width&&bounds.bottom<=760);assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth>innerWidth),false);

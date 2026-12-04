@@ -906,14 +906,14 @@ const fixtureSearchProjectMessages = async (project: string | null, query: strin
 };
 managedSessions.searchMessages = fixtureSearchProjectMessages;
 managedSessions.searchAllMessages = (query, before) => fixtureSearchProjectMessages(null, query, before);
-managedSessions.searchSessionMessages = async (id, query, revision, before) => {
+const fixtureSearchSession = async (id: string, query: string | undefined, revision: number, before?: number) => {
   const appliedRevert = JSON.parse(sessionStorage.getItem('fixture-applied-revert') || 'null');
   if (revision !== Number(appliedRevert?.session_id === id)) throw new Error('SESSION_MESSAGE_HISTORY_CHANGED');
   const hidden = sessionStorage.getItem('fixture-hidden-message');
   const matches = backend.events.filter(row => row.session_id === id && (before === undefined || row.sequence < before)
     && `${id}:${row.sequence}` !== hidden && !backend.organization?.[id]?.deleted
-    && ['message.assistant', 'message.user'].includes(row.event.event_type)
-    && row.event.payload.content?.toLowerCase().includes(query.trim().toLowerCase()))
+    && (query === undefined ? row.event.event_type === 'message.user' : ['message.assistant', 'message.user'].includes(row.event.event_type))
+    && (query === undefined ? row.event.payload.content?.trim() : row.event.payload.content?.toLowerCase().includes(query.trim().toLowerCase())))
     .sort((left, right) => right.sequence - left.sequence);
   const calls = JSON.parse(sessionStorage.getItem('fixture-session-search-reads') || '[]');
   sessionStorage.setItem('fixture-session-search-reads', JSON.stringify([...calls, { id, query, revision, before }]));
@@ -923,6 +923,8 @@ managedSessions.searchSessionMessages = async (id, query, revision, before) => {
     next_before: matches.length > 50 ? matches[49].sequence : null,
   };
 };
+managedSessions.searchSessionMessages = fixtureSearchSession;
+managedSessions.conversationTurns = (id, revision, before) => fixtureSearchSession(id, undefined, revision, before);
 window.addEventListener('fixture-append-history', () => {
   const session=backend.sessions[0];
   if (session) append(session.session_id,'message.assistant','long-active','读取旧页期间到达的新消息');

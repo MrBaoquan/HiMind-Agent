@@ -21,6 +21,7 @@ import { ConversationTools } from './ConversationTools';
 import { useConversationCommandMenu } from './ConversationCommandMenu';
 import { ConversationQuestions } from './ConversationQuestions';
 import { ConversationFind } from './ConversationFind';
+import { ConversationTurnNavigator } from './ConversationTurnNavigator';
 import { ConversationHistoryDirectory } from './ConversationHistoryDirectory';
 import { ProjectMessageSearch } from './ProjectMessageSearch';
 import { messageReferenceToken, messageReferences, type MessageReference } from './conversationMessageReferences';
@@ -3589,6 +3590,8 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
                 {headerContext}
               </div>
               <div className="workspace-conversation-actions">
+                {!sidePane && !retired && !selectedDeleted && selectedId && historyReady ? <ConversationTurnNavigator key={`turn-navigation:${selectedId}`}
+                  session={selectedId} revision={scopedStatus?.history_revision ?? 0} onLocate={sequence => void locateMessage(sequence)} /> : null}
                 {!sidePane && selected ? <button type="button" className="btn btn-icon conversation-title-menu" aria-label="会话操作" title="会话操作"
                   onClick={event => openRowMenu({ session: selected, summary }, event.currentTarget)}><MoreHorizontal size={16} aria-hidden="true" /></button> : null}
                 {!sidePane && !selectedDeleted && scopedStatus?.runtime_capabilities.supports_side_chat && selected.project_id === projectId

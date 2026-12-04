@@ -293,7 +293,7 @@ pub(crate) async fn invoke_managed_session(
             #[serde(deny_unknown_fields)]
             struct Search {
                 session_id: String,
-                query: String,
+                query: Option<String>,
                 before: Option<i64>,
                 history_revision: u64,
             }
@@ -314,7 +314,7 @@ pub(crate) async fn invoke_managed_session(
             return ledger
                 .search_session_messages(
                     &search.session_id,
-                    &search.query,
+                    search.query.as_deref(),
                     search.before,
                     search.history_revision,
                 )

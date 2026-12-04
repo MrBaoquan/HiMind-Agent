@@ -427,6 +427,8 @@ export const managedSessions = {
   searchAllMessages: (query: string, before?: number) => call<ManagedMessageMatches>('messages.search', { all_projects: true, query, before }),
   searchSessionMessages: (session_id: string, query: string, history_revision: number, before?: number) =>
     call<ManagedMessageMatches>('messages.search.session', { session_id, query, history_revision, before }),
+  conversationTurns: (session_id: string, history_revision: number, before?: number) =>
+    call<ManagedMessageMatches>('messages.search.session', { session_id, history_revision, before }),
   reconcile: (session_id: string) => call<{ reconciliation?: { native_session_verified?: boolean } }>('reconcile', { session_id }),
   interrupt: (session_id: string, expected_turn_id?: string) => call<unknown>('interrupt', { session_id, expected_turn_id }),
   request: (request_id: string, reconcile = false) => call<ManagedRequestState>(reconcile ? 'request.reconcile' : 'request.get', { request_id }),
