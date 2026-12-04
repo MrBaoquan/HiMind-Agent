@@ -19,6 +19,7 @@ const pastedDraft = '这是卡住时的截图。';
 const mount = '/__conversation-v03';
 const dimensions = [[1440, 900], [1024, 768], [768, 720], [360, 680], [320, 680]];
 const clipboardOnly = process.argv.includes('--clipboard-only');
+const historyOnly = process.argv.includes('--history-only');
 const receipts = [];
 const screenshots = [];
 const pairings = [];
@@ -61,7 +62,7 @@ function usePage(context) {
 }
 
 async function openFixture(page, url, extra = '') {
-  await page.goto(url + extra);
+  await page.goto(url + extra, { waitUntil: 'domcontentloaded', timeout: 20_000 });
   await message(page).waitFor();
   if (!extra.includes('v03-fresh')) {
     await page.getByText(buildQuestion, { exact: true }).waitFor();
@@ -421,10 +422,16 @@ try {
           await page.setViewportSize({ width, height: 900 });
           await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(() => requestAnimationFrame(resolve)))));
           if (await history(page).getAttribute('aria-expanded') !== 'true') await history(page).click();
+          const scroll = page.locator('.workspace-conversations-list .conversation-history-rows');
+          const project = scroll.locator('.conversation-project-group[data-project-id="fixture-project"]');
+          await project.locator('.conversation-session-link').first().waitFor();
+          await scroll.evaluate(node => { node.scrollTop = node.scrollHeight; });
+          await project.locator('[data-session-row="managed:metadata-29"]').waitFor();
+          await scroll.evaluate(node => { node.scrollTop = 0; });
           await page.screenshot({ path: resolve(evidence, 'history-metadata-' + theme + '-' + width + '.png'), animations: 'disabled' });
-          const measured = await page.locator('.workspace-conversations-list').evaluate(node => ({
+          const measured = await scroll.evaluate(node => ({
             clientWidth: node.clientWidth, scrollWidth: node.scrollWidth, clientHeight: node.clientHeight, scrollHeight: node.scrollHeight,
-            rows: [...node.querySelectorAll('.conversation-session-link')].map(button => {
+            rows: [...node.querySelectorAll('.conversation-project-group[data-project-id="fixture-project"] .conversation-session-link')].map(button => {
               const metadata = button.querySelector('.sr-only');
               return { buttonRight: button.getBoundingClientRect().right, metadataRight: metadata.getBoundingClientRect().right, provider: metadata.textContent };
             }),
@@ -439,7 +446,7 @@ try {
         await context.close();
       }
     }
-    for (const theme of ['light', 'dark']) {
+    for (const theme of historyOnly ? [] : ['light', 'dark']) {
       const context = await browser.newContext({ viewport: { width: 1024, height: 900 }, colorScheme: theme, reducedMotion: 'reduce' });
       try {
         const page = await usePage(context);
@@ -470,7 +477,7 @@ try {
       }
     }
   }
-  for (const [width, height] of clipboardOnly ? [] : dimensions) {
+  for (const [width, height] of clipboardOnly || historyOnly ? [] : dimensions) {
     for (const theme of ['light', 'dark']) {
       const context = await browser.newContext({
         viewport: { width, height }, colorScheme: theme, reducedMotion: 'reduce', permissions: ['clipboard-read', 'clipboard-write'],
@@ -505,7 +512,7 @@ try {
       }
     }
   }
-  for (const [width, height] of clipboardOnly ? [] : [dimensions[0], dimensions[3]]) {
+  for (const [width, height] of clipboardOnly || historyOnly ? [] : [dimensions[0], dimensions[3]]) {
     for (const theme of ['light', 'dark']) {
       const context = await browser.newContext({ viewport: { width, height }, colorScheme: theme, reducedMotion: 'reduce' });
       try {
@@ -521,19 +528,22 @@ try {
       }
     }
   }
-  const clipboardContext = await browser.newContext({ viewport: { width: 1024, height: 768 }, permissions: ['clipboard-read', 'clipboard-write'] });
-  try {
-    const page = await usePage(clipboardContext);
-    await openFixture(page, url);
-    await verifyPastingAndIsolation(page);
-  } finally {
-    await clipboardContext.close();
+  if (!historyOnly) {
+    const clipboardContext = await browser.newContext({ viewport: { width: 1024, height: 768 }, permissions: ['clipboard-read', 'clipboard-write'] });
+    try {
+      const page = await usePage(clipboardContext);
+      await openFixture(page, url);
+      await verifyPastingAndIsolation(page);
+    } finally {
+      await clipboardContext.close();
+    }
+    await verifyNewAndUnsupported(browser, url);
+    await pairScreenshots(browser);
   }
-  await verifyNewAndUnsupported(browser, url);
   assert.deepEqual(errors, []);
-  await pairScreenshots(browser);
   assert.deepEqual(geometryErrors, []);
-  console.log('Conversation v0.3: ' + screenshots.length + ' audited screenshots, ' + pairings.length + ' direct comparisons. Clipboard, IME guard, draft isolation and one-turn attachment handling passed.');
+  console.log(historyOnly ? 'Conversation v0.3 history: ' + receipts.length + ' scrollbar geometry checks passed.'
+    : 'Conversation v0.3: ' + screenshots.length + ' audited screenshots, ' + pairings.length + ' direct comparisons. Clipboard, IME guard, draft isolation and one-turn attachment handling passed.');
 } finally {
   writeFileSync(resolve(evidence, 'geometry.json'), JSON.stringify({ origin: 'isolated frontend fixture', receipts, screenshots, pairings, errors, geometryErrors }, null, 2));
   await browser?.close();
