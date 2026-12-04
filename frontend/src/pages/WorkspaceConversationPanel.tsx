@@ -4153,7 +4153,9 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
                     <span title={item.execution?.instance ?? undefined}>{[
                       item.execution && providerName(item.execution.provider),
                       item.service_route && (serviceCatalog?.groups.find(group => group.id === item.service_route?.service_id)?.name ?? item.service_route.service_id),
-                      item.service_route?.model_id || item.model_id,
+                      item.service_route?.model_id || item.model_id || item.execution?.native_model?.model,
+                      !item.service_route && (!item.model_id || item.model_id === item.execution?.native_model?.model)
+                        && item.execution?.native_model?.reasoning_effort,
                       item.execution?.access && executionAccessLabel(item.execution.access),
                     ].filter(Boolean).join(' · ')}</span>
                   </div> : null}

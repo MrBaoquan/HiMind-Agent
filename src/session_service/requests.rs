@@ -1,6 +1,8 @@
 //! Durable intents and receipts. Uncertain delivery is reconciled, never resent.
 use super::runtime::control::SessionRuntimeReference;
-use crate::store::local_runs::{LocalRunLedger, SessionRequestRecord};
+use crate::store::local_runs::{
+    managed_session_inbox::QUEUED_EXECUTION, LocalRunLedger, SessionRequestRecord,
+};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
@@ -200,6 +202,25 @@ pub(super) fn enqueue(
         }
     }
     let hash = fingerprint(&identity)?;
+    let mut context = context.clone();
+    if operation == "send"
+        && reference.runtime_provider == crate::runtime::PROVIDER_CODEX
+        && context.get("service_route").is_none()
+        && !context["plugin_id"].is_string()
+        && ledger
+            .session_request(&id)
+            .map_err(|error| error.to_string())?
+            .is_none()
+    {
+        if let Some(model) = reference.workspace_ref.as_deref().and_then(|workspace| {
+            super::runtime::codex::observed_queue_model(workspace, &reference.session_id)
+        }) {
+            if model_id.is_none_or(|selected| selected == model.model) {
+                context[QUEUED_EXECUTION]["native_model"] = json!(model);
+            }
+        }
+    }
+    let context = &context;
     let grants = crate::store::local_runs::managed_session_inbox::durable_image_grants(context)?;
     let (created, item) = if !grants.is_empty() {
         let attachment_session = ledger
@@ -308,6 +329,7 @@ fn send_workspace_message(
     image_grant_id: Option<&str>,
     stored_image: Option<String>,
     model_id: Option<&str>,
+    reasoning_effort: Option<&str>,
     skill_references: Option<&Value>,
     route: Option<&super::service_routes::ServiceRoute>,
 ) -> Result<Value, String> {
@@ -333,6 +355,9 @@ fn send_workspace_message(
         }
         if let Some(model_id) = model_id {
             payload["model_id"] = json!(model_id);
+        }
+        if let Some(effort) = reasoning_effort {
+            payload["reasoning_effort"] = json!(effort);
         }
         if let Some(references) = skill_references {
             payload["skill_references"] = references.clone();
@@ -644,6 +669,18 @@ pub(super) fn dispatch_next(
         } else {
             None
         };
+        let captured = &item.context[QUEUED_EXECUTION]["native_model"];
+        let captured_model = if route.is_none() {
+            captured["model"].as_str()
+        } else {
+            None
+        };
+        let model = item.model_id.as_deref().or(captured_model);
+        let effort = if model.is_some() && model == captured_model {
+            captured["reasoning_effort"].as_str()
+        } else {
+            None
+        };
         send_workspace_message(
             reference,
             &if handoff.is_empty() {
@@ -663,7 +700,8 @@ pub(super) fn dispatch_next(
             item.context["file_grant_id"].as_str(),
             item.context["image_grant_id"].as_str(),
             stored_image,
-            item.model_id.as_deref(),
+            model,
+            effort,
             item.context.get("skill_references"),
             route.as_ref(),
         )
@@ -688,9 +726,7 @@ pub(super) fn dispatch_next(
                 inherit_admission_identity(&mut response, &record.payload);
             }
             response["service_route"] = item.context["service_route"].clone();
-            response["queued_execution"] = item.context
-                [crate::store::local_runs::managed_session_inbox::QUEUED_EXECUTION]
-                .clone();
+            response["queued_execution"] = item.context[QUEUED_EXECUTION].clone();
             if item.context["native_command"] == "compact" {
                 response["operation"] = json!("compact");
             } else if item.context["native_command"] == "acp" {

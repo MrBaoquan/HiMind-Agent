@@ -569,6 +569,7 @@ fn unbound_history_stays_unbound_and_cannot_issue_native_reads_or_sends() {
                 expected_turn_id: None,
                 image_data: None,
                 model_id: None,
+                reasoning_effort: None,
                 execution_access: None,
                 skill_references: None,
                 service_route: None,
