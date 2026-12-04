@@ -3062,7 +3062,7 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
                 : nativeAuthRequired && selected.runtime_provider === 'acp.opencode' ? 'OpenCode 未通过认证，请在原客户端检查模型来源后再试。'
                 : nativeOutcomeUnknown ? '连接中断，结果未知。核对文件和工具结果后再续聊。'
                 : turnFailure?.kind === 'image_input_unsupported' ? '已送达，执行失败。当前服务或模型不支持图片输入。'
-                : turnFailure?.kind === 'route_not_found' ? '已送达，执行失败。服务找不到所选模型或接口（HTTP 404）。请检查 AI 服务配置或更换模型后重试。'
+                : turnFailure?.kind === 'route_not_found' ? '消息已送达。找不到模型或接口（HTTP 404），请检查服务或换模型。'
                 : turnFailure?.kind === 'model_unavailable' ? `已送达，执行失败。当前服务不支持${turnFailure.model ? `模型 ${turnFailure.model}` : '所选模型'}（HTTP ${turnFailure.http_status}）。请选择可用模型再发送。`
                 : turnFailure?.kind === 'http_error' ? `已送达，执行服务返回 HTTP ${turnFailure.http_status}。`
                 : '已送达，执行失败。可编辑原消息或发送新消息。'}</p>
