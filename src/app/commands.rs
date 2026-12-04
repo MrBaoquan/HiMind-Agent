@@ -6984,6 +6984,7 @@ pub(crate) async fn invoke_plugin_view_capability(
     input: serde_json::Value,
     request_id: Option<String>,
 ) -> Result<serde_json::Value, String> {
+    let received = std::time::Instant::now();
     let label = window.label().to_string();
     let url = window.url().map_err(|error| error.to_string())?;
     let gateway = state.capability_gateway.clone();
@@ -7003,11 +7004,20 @@ pub(crate) async fn invoke_plugin_view_capability(
     } else {
         None
     };
+    let queued = std::time::Instant::now();
     let result = tauri::async_runtime::spawn_blocking(move || {
+        let mut trace =
+            crate::capability::plugin::performance::Trace::new("plugin.view.dispatch", "", "");
+        trace.value(
+            "command_setup_us",
+            queued.duration_since(received).as_micros() as u64,
+        );
+        trace.value("blocking_queue_us", queued.elapsed().as_micros() as u64);
         if let Some(control) = &control {
             control.check()?;
         }
         let (plugin, view) = super::plugin_view_host::identity_from_document(&label, &url)?;
+        trace.mark("document_identity");
         if let Some(control) = &control {
             control.check()?;
         }
@@ -7020,9 +7030,11 @@ pub(crate) async fn invoke_plugin_view_capability(
             if !super::plugin_view_shell::matches_view(&label, &url, &plugin.id, &view.id) {
                 return Err("plugin window identity does not match its document".into());
             }
-            return super::plugin_conversation::invoke(
-                &gateway, &context, &plugin, &view.id, input,
-            );
+            let result =
+                super::plugin_conversation::invoke(&gateway, &context, &plugin, &view.id, input);
+            trace.mark("conversation_dispatch");
+            trace.outcome(if result.is_ok() { "ok" } else { "failed" });
+            return result;
         }
         let owns_capability = plugin
             .capabilities
@@ -7036,9 +7048,12 @@ pub(crate) async fn invoke_plugin_view_capability(
                 plugin.id, view.id, capability_id
             ));
         }
-        gateway
+        let result = gateway
             .invoke(&context, &capability_id, input)
-            .map_err(|error| error.to_string())
+            .map_err(|error| error.to_string());
+        trace.mark("gateway");
+        trace.outcome(if result.is_ok() { "ok" } else { "failed" });
+        result
     })
     .await
     .map_err(|error| error.to_string())??;

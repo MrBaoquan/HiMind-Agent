@@ -13,7 +13,7 @@ use std::sync::{mpsc, LazyLock};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-mod performance;
+pub(crate) mod performance;
 pub(crate) mod registry_snapshot;
 mod resident;
 pub(crate) mod scheduler;
@@ -917,6 +917,7 @@ fn scan_plugins_uncached() -> Result<Vec<PluginRegistryItem>, Box<dyn Error>> {
         .filter(|(item, _)| !builtin_ids.contains(&item.id))
         .collect();
     merge_development_items_with_mode(&mut items, development_items);
+    trace.mark("read_packages");
     // 同一 ID 只对应一个插件：内置条目是唯一身份，外部同 ID 副本一律忽略。
     // 不能反过来让外置覆盖内置，否则同一个 ID 会同时存在两个实现，能力归属、
     // 升级和卸载语义都会变得不可判定。这里独立成函数，便于用单测锁住优先级。
@@ -924,6 +925,7 @@ fn scan_plugins_uncached() -> Result<Vec<PluginRegistryItem>, Box<dyn Error>> {
     items.sort_by(|a, b| a.id.cmp(&b.id));
     // 来源/工作区门禁必须先于依赖解析生效，否则依赖被停用插件的插件仍会被注册。
     apply_disabled_source_gate(&mut items);
+    trace.mark("source_gate");
     for (plugin_id, issue) in plugin_dependency_cycle_issues(&items) {
         if let Some(item) = items
             .iter_mut()
@@ -954,6 +956,7 @@ fn scan_plugins_uncached() -> Result<Vec<PluginRegistryItem>, Box<dyn Error>> {
         }
     }
     trace.value("plugins", items.len());
+    trace.mark("dependencies");
     trace.outcome("ok");
     Ok(items)
 }
@@ -2075,6 +2078,7 @@ fn invoke_plugin_capability_for_item(
     if serde_json::to_value(current)? != serde_json::to_value(plugin)? {
         return Err("plugin registry changed while queued; retry authorization".into());
     }
+    trace.mark("revalidate");
     let timeout = scheduler::remaining(timeout)?;
 
     let result = invoke_plugin_process(

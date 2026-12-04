@@ -138,36 +138,63 @@ fn watch_candidate(paths: &mut Vec<PathBuf>, root: &Path) {
         root.join("disabled"),
     ]);
 }
-fn current(snapshot: &Snapshot) -> bool {
-    snapshot.home == crate::store::paths::agent_home()
-        && snapshot.development_registry == development_registry_path()
-        && snapshot.epoch == crate::capability::service::capability_discovery_epoch()
-        && unix_now() < snapshot.next_clock_change
-        && fingerprint(&snapshot.watch).is_ok_and(|identity| identity == snapshot.fingerprint)
+fn stale_reason(snapshot: &Snapshot) -> Option<&'static str> {
+    if snapshot.home != crate::store::paths::agent_home()
+        || snapshot.development_registry != development_registry_path()
+    {
+        return Some("profile");
+    }
+    if snapshot.epoch != crate::capability::service::capability_discovery_epoch() {
+        return Some("discovery_epoch");
+    }
+    if unix_now() >= snapshot.next_clock_change {
+        return Some("health_clock");
+    }
+    match fingerprint(&snapshot.watch) {
+        Ok(identity) if identity == snapshot.fingerprint => None,
+        Ok(_) => Some("watched_inputs"),
+        Err(_) => Some("watch_error"),
+    }
 }
 pub(crate) fn get() -> Result<Arc<Snapshot>, Box<dyn Error>> {
+    let mut trace = performance::Trace::new("plugin.registry.snapshot", "", "");
     let cache = CACHE.get_or_init(Mutex::default);
     let previous = cache
         .lock()
         .map_err(|_| "plugin registry cache poisoned")?
         .clone();
-    if let Some(snapshot) = previous.filter(|snapshot| current(snapshot)) {
-        return Ok(snapshot);
+    trace.mark("cache_lock");
+    if let Some(snapshot) = previous {
+        trace.value("watched_paths", snapshot.watch.len());
+        let stale = stale_reason(&snapshot);
+        trace.mark("validate");
+        if let Some(reason) = stale {
+            trace.value("miss", reason);
+        } else {
+            trace.outcome("hit");
+            return Ok(snapshot);
+        }
+    } else {
+        trace.value("miss", "empty");
     }
     let _refresh = REFRESH
         .lock()
         .map_err(|_| "plugin registry refresh poisoned")?;
-    if let Some(snapshot) = cache
+    trace.mark("refresh_lock");
+    let refreshed = cache
         .lock()
         .map_err(|_| "plugin registry cache poisoned")?
-        .clone()
-        .filter(|snapshot| current(snapshot))
-    {
+        .clone();
+    if let Some(snapshot) = refreshed.filter(|snapshot| stale_reason(snapshot).is_none()) {
+        trace.mark("validate_after_wait");
+        trace.outcome("hit_after_wait");
         return Ok(snapshot);
     }
+    trace.mark("validate_after_wait");
     // A bounded stable-input retry prevents publishing a snapshot across an
     // install/disable/permission mutation. Errors are never cached as success.
-    for _ in 0..3 {
+    for attempt in 1..=3 {
+        trace.value("refresh_attempts", attempt);
         let epoch = crate::capability::service::capability_discovery_epoch();
         let items = scan_plugins_uncached()?;
         let watch = watches(&items);
@@ -214,6 +241,8 @@ pub(crate) fn get() -> Result<Arc<Snapshot>, Box<dyn Error>> {
             epoch,
         });
         *cache.lock().map_err(|_| "plugin registry cache poisoned")? = Some(snapshot.clone());
+        trace.mark("rebuild");
+        trace.outcome("rebuilt");
         return Ok(snapshot);
     }
     Err("plugin registry changed during refresh; retry".into())

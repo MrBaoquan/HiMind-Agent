@@ -28,7 +28,7 @@ use crate::business_integration::{
 use crate::capability::dashboard_catalog::DashboardCatalogProvider;
 use crate::capability::execution::CapabilityExecutionContext;
 use crate::capability::plugin::{
-    find_plugin, invoke_plugin_capability, invoke_plugin_capability_for_plugin,
+    find_plugin, invoke_plugin_capability, invoke_plugin_capability_for_plugin, performance::Trace,
     registry_json_for_control_plane, scan_plugins,
 };
 use crate::capability::software_distribution::{
@@ -838,8 +838,10 @@ impl CapabilityGateway {
     }
 
     fn registry(&self) -> Result<BTreeMap<String, CapabilityRegistration>, Box<dyn Error>> {
+        let mut trace = Trace::new("plugin.gateway.registry", "", "");
         loop {
             let plugin_snapshot = crate::capability::plugin::registry_snapshot()?;
+            trace.mark("plugin_snapshot");
             let revision = {
                 let cache = self
                     .registry_cache
@@ -865,7 +867,10 @@ impl CapabilityGateway {
                         .is_some_and(|previous| Arc::ptr_eq(previous, &plugin_snapshot))
                 {
                     if let Some(registry) = cache.registry.as_ref() {
-                        return Ok(registry.clone());
+                        let registry = registry.clone();
+                        trace.mark("cache_lookup");
+                        trace.outcome("hit");
+                        return Ok(registry);
                     }
                 }
                 cache.revision
@@ -876,6 +881,7 @@ impl CapabilityGateway {
             // guard prevents an older concurrent build from overwriting a
             // newer invalidated catalog.
             let registry = self.build_registry()?;
+            trace.mark("catalog_build");
             if !Arc::ptr_eq(
                 &plugin_snapshot,
                 &crate::capability::plugin::registry_snapshot()?,
@@ -893,6 +899,7 @@ impl CapabilityGateway {
             cache.refreshed_at = Some(Instant::now());
             cache.registry = Some(registry.clone());
             cache.plugin_snapshot = Some(plugin_snapshot);
+            trace.outcome("rebuilt");
             return Ok(registry);
         }
     }
@@ -4888,6 +4895,13 @@ impl CapabilityGateway {
         mut input: Value,
         mut execution: Option<&mut CapabilityExecutionContext<'_>>,
     ) -> Result<Value, Box<dyn Error>> {
+        let mut trace = if context.source == crate::capability::types::InvocationSource::Tauri
+            && context.principal.starts_with("plugin-view:")
+        {
+            Trace::new("plugin.gateway.dispatch", "", "")
+        } else {
+            Trace::disabled()
+        };
         let _plugin_scope = crate::capability::plugin::scheduler::InvocationScope::enter(
             &context.request_id,
             if context.source == crate::capability::types::InvocationSource::Tauri {
@@ -4975,6 +4989,7 @@ impl CapabilityGateway {
         }
         let prepared_binding =
             crate::app::extension_binding::prepare(context, capability_id, &mut input)?;
+        trace.mark("binding");
         if is_svn_admin_capability(capability_id) {
             return Err("集中 SVN 管理能力仅由 Edge Worker 执行".into());
         }
@@ -4989,6 +5004,7 @@ impl CapabilityGateway {
             .registry()?
             .remove(capability_id)
             .ok_or_else(|| format!("capability not found: {capability_id}"))?;
+        trace.mark("registration");
         if let Some(snapshot) = self.business_provider.catalog_snapshot() {
             if is_business_integration_handler(&registration.handler)
                 && !snapshot.items.iter().any(|item| item.id == capability_id)
@@ -5149,6 +5165,7 @@ impl CapabilityGateway {
             context.session_id_hash.as_str(),
             context.request_id.as_str(),
         );
+        trace.mark("policy");
         let audit_risk_level =
             policy::effective_risk_level(capability_id, &registration.descriptor.risk_level);
         let agent_core_recording = if context.source
@@ -5189,6 +5206,7 @@ impl CapabilityGateway {
         } else {
             None
         };
+        trace.mark("audit_begin");
         let result = match registration.handler {
             CapabilityHandler::SystemHealth => Ok(self.health(context)),
             CapabilityHandler::EngineeringProjectResolve => {
@@ -7137,6 +7155,7 @@ impl CapabilityGateway {
                 validate_mcp_capability_workspace(context, &id, &input)?;
                 let (_capability_broker, mut capability_env) =
                     self.capability_broker_env(context, &id)?;
+                trace.mark("broker");
                 if prepared_binding.is_some() {
                     capability_env.push((
                         "HIMIND_VERIFIED_BINDING".into(),
@@ -7310,6 +7329,8 @@ impl CapabilityGateway {
                 )
             }
         };
+        trace.mark("handler");
+        trace.outcome(if result.is_ok() { "ok" } else { "failed" });
         if let Some((recorder, run)) = agent_core_recording {
             let recording_result = match &result {
                 Ok(value) => recorder.complete(run, value),

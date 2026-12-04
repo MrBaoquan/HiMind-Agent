@@ -16,7 +16,7 @@ static SEQUENCE: AtomicU64 = AtomicU64::new(1);
 static WRITER: Mutex<()> = Mutex::new(());
 thread_local! { static PARENT: Cell<Option<u64>> = const { Cell::new(None) }; }
 
-pub(super) struct Trace(Option<Measurement>);
+pub(crate) struct Trace(Option<Measurement>);
 struct Measurement {
     output: std::path::PathBuf,
     id: u64,
@@ -31,7 +31,11 @@ struct Measurement {
     outcome: &'static str,
 }
 impl Trace {
-    pub(super) fn new(scope: &'static str, plugin: &str, capability: &str) -> Self {
+    pub(crate) fn disabled() -> Self {
+        Self(None)
+    }
+
+    pub(crate) fn new(scope: &'static str, plugin: &str, capability: &str) -> Self {
         let Some(output) = std::env::var_os(TRACE_ENV)
             .map(std::path::PathBuf::from)
             .filter(|path| path.is_absolute())
@@ -55,7 +59,7 @@ impl Trace {
             outcome: "failed",
         }))
     }
-    pub(super) fn mark(&mut self, phase: &str) {
+    pub(crate) fn mark(&mut self, phase: &str) {
         if let Some(inner) = &mut self.0 {
             let now = Instant::now();
             inner.phases.insert(
@@ -65,12 +69,12 @@ impl Trace {
             inner.checkpoint = now;
         }
     }
-    pub(super) fn value(&mut self, key: &str, value: impl Into<Value>) {
+    pub(crate) fn value(&mut self, key: &str, value: impl Into<Value>) {
         if let Some(inner) = &mut self.0 {
             inner.values.insert(key.into(), value.into());
         }
     }
-    pub(super) fn outcome(&mut self, outcome: &'static str) {
+    pub(crate) fn outcome(&mut self, outcome: &'static str) {
         if let Some(inner) = &mut self.0 {
             inner.outcome = outcome;
         }
@@ -88,7 +92,9 @@ impl Drop for Trace {
             .append(true)
             .open(inner.output)
         {
-            let _ = writeln!(file, "{record}");
+            // One append prevents companion processes interleaving JSON fragments.
+            let line = format!("{record}\n");
+            let _ = file.write_all(line.as_bytes());
         }
     }
 }
