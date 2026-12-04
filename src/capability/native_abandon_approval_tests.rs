@@ -144,7 +144,7 @@ fn native_abandonment_background_requires_new_human_decision() {
     let _lock = crate::store::paths::test_env_lock();
     let home = Home::new();
     let gateway = gateway(&home);
-    let registry = gateway.build_registry_scoped(false).unwrap();
+    let registry = gateway.build_registry_from_snapshot(None).unwrap();
     let descriptor = &registry.get("mission.attempt.abandon").unwrap().descriptor;
     let error = gateway
         .enforce_high_risk_approval(
@@ -250,7 +250,7 @@ fn native_takeover_gateway_refuses_background_and_effective_deny_without_storage
     let gateway = gateway(&home);
     let mut input = request("takeover-background-fixture");
     input["schema_version"] = json!("mission.attempt.takeover.v2");
-    let registry = gateway.build_registry_scoped(false).unwrap();
+    let registry = gateway.build_registry_from_snapshot(None).unwrap();
     let descriptor = &registry.get("mission.attempt.takeover").unwrap().descriptor;
     let error = gateway
         .enforce_high_risk_approval(
@@ -289,7 +289,7 @@ fn native_takeover_registry_and_typed_target_reject_incomplete_or_forged_contrac
     let _lock = crate::store::paths::test_env_lock();
     let home = Home::new();
     let gateway = gateway(&home);
-    let registry = gateway.build_registry_scoped(false).unwrap();
+    let registry = gateway.build_registry_from_snapshot(None).unwrap();
     let schema = &registry
         .get("mission.attempt.takeover")
         .unwrap()
