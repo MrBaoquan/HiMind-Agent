@@ -20,8 +20,8 @@ pub(crate) mod runtime;
 pub(crate) mod service_routes;
 mod settings;
 mod switch_executor;
-pub(crate) use switch_executor::{active_desktop_session, selection as select_desktop_executor};
 pub(crate) use service_routes::desktop_operation as desktop_session_service;
+pub(crate) use switch_executor::{active_desktop_session, selection as select_desktop_executor};
 mod snapshots;
 pub(crate) mod workflow_artifacts;
 pub(crate) mod workspace_browser;
@@ -196,7 +196,10 @@ pub(crate) fn restore_desktop_inbox_image(
         return Err("SESSION_RUNTIME_PROVIDER_UNSUPPORTED".into());
     }
     let ledger = managed_ledger()?;
-    if ledger.session_is_deleted(session_id).map_err(|error| error.to_string())? {
+    if ledger
+        .session_is_deleted(session_id)
+        .map_err(|error| error.to_string())?
+    {
         return Err("SESSION_DELETED".into());
     }
     let encrypted = ledger
@@ -577,13 +580,10 @@ fn invoke_managed(operation: &str, input: &Value) -> Result<Value, Box<dyn std::
             | "managed_steer"
             | "managed_request_get"
             | "managed_request_reconcile"
-    ) && input["request_id"]
-        .as_str()
-        .is_some_and(|id| {
-            id.starts_with(crate::channels::contracts::CHANNEL_REQUEST_ID_PREFIX)
-                || id.starts_with("service-segment-")
-        })
-    {
+    ) && input["request_id"].as_str().is_some_and(|id| {
+        id.starts_with(crate::channels::contracts::CHANNEL_REQUEST_ID_PREFIX)
+            || id.starts_with("service-segment-")
+    }) {
         return Err("SESSION_REQUEST_NAMESPACE_RESERVED".into());
     }
     let result: Result<Value, Box<dyn std::error::Error>> = match operation {
@@ -930,7 +930,8 @@ fn invoke_managed(operation: &str, input: &Value) -> Result<Value, Box<dyn std::
                 context["durable_image"] = json!(true);
             }
             if reference.runtime_provider == crate::runtime::PROVIDER_CODEX && !plugin_proposal {
-                let root = ledger.session_segment_root(&reference.session_id)?
+                let root = ledger
+                    .session_segment_root(&reference.session_id)?
                     .unwrap_or_else(|| reference.session_id.clone());
                 if let Some(route) = ledger.session_service_selection(&root)? {
                     context["service_route"] = serde_json::to_value(route)?;
@@ -1031,7 +1032,7 @@ fn invoke_managed(operation: &str, input: &Value) -> Result<Value, Box<dyn std::
             let request: ManagedGetRequest = serde_json::from_value(input.clone())?;
             let reference = managed_reference(&request.session_id)?;
             let ledger = managed_ledger().map_err(std::io::Error::other)?;
-            let result = provider::reconcile(&ledger, &reference).map_err(std::io::Error::other)?;
+            let result = provider::reconnect(&ledger, &reference).map_err(std::io::Error::other)?;
             let turn_state = ledger.session_turn_state(&reference.session_id)?;
             ledger.finish_managed_session_turn_from_state(&reference.session_id, &turn_state)?;
             Ok(json!({"session": reference, "reconciliation": result}))
@@ -1091,7 +1092,8 @@ fn invoke_managed(operation: &str, input: &Value) -> Result<Value, Box<dyn std::
             let mut page =
                 ledger.session_event_window(&request.session_id, after, direction, limit)?;
             if direction != "before" && page["has_more"] == false {
-                let current = ledger.current_session_segment(&request.session_id)?
+                let current = ledger
+                    .current_session_segment(&request.session_id)?
                     .and_then(|id| ledger.get_public_session_binding(&id).ok().flatten());
                 page["preview"] = provider::preview(current.as_ref().unwrap_or(&reference));
             }
@@ -1115,7 +1117,9 @@ pub(crate) fn desktop_preview(
     known: Option<(&str, usize)>,
 ) -> Result<Value, String> {
     let ledger = managed_ledger()?;
-    let current = ledger.current_session_segment(session_id).map_err(|error| error.to_string())?;
+    let current = ledger
+        .current_session_segment(session_id)
+        .map_err(|error| error.to_string())?;
     let reference = ledger
         .get_public_session_binding(current.as_deref().unwrap_or(session_id))
         .map_err(|error| error.to_string())?
@@ -1124,18 +1128,25 @@ pub(crate) fn desktop_preview(
 }
 
 pub(crate) fn dismiss_failed_inbox_item(input: Value) -> Result<Value, String> {
-    let mut request: ManagedInboxMutation = serde_json::from_value(input)
-        .map_err(|_| "SESSION_INBOX_INPUT_INVALID")?;
+    let mut request: ManagedInboxMutation =
+        serde_json::from_value(input).map_err(|_| "SESSION_INBOX_INPUT_INVALID")?;
     request.session_id = active_desktop_session(&request.session_id)?;
     let reference = managed_reference(&request.session_id).map_err(|error| error.to_string())?;
     let ledger = managed_ledger()?;
-    if !ledger.dismiss_failed_managed_session_inbox_item(&reference.session_id, &request.item_id, request.revision)
+    if !ledger
+        .dismiss_failed_managed_session_inbox_item(
+            &reference.session_id,
+            &request.item_id,
+            request.revision,
+        )
         .map_err(|error| error.to_string())?
     {
         return Err("SESSION_INBOX_STATE_CHANGED".into());
     }
     changes::notify(&reference.session_id);
-    ledger.managed_session_inbox_snapshot(&reference.session_id).map_err(|error| error.to_string())
+    ledger
+        .managed_session_inbox_snapshot(&reference.session_id)
+        .map_err(|error| error.to_string())
 }
 
 pub(crate) fn available_sources() -> Result<Vec<crate::session_history::SessionSource>, String> {

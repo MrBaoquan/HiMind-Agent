@@ -36,17 +36,31 @@ export type ConversationProjectNavigation = {
   onSelect: (id: string, selection: ConversationSelection) => void;
 };
 
-function ProjectChats({ id, revision, enabled, render, onHistory }: {
+function ProjectChats({ id, revision, enabled, render }: {
   id: string; revision: number; enabled: boolean;
-  render: (catalog: ManagedCatalog) => ReactNode; onHistory: () => void;
+  render: (catalog: ManagedCatalog) => ReactNode;
 }) {
-  const { catalog, loading, failed, retry } = useConversationDirectory({ enabled, revision, projectId: id, limit: 5 });
-  return <div className="conversation-project-chats">
+  const { catalog, loading, failed, retry, more } = useConversationDirectory({ enabled, revision, projectId: id, limit: 24 });
+  const end = useRef<HTMLDivElement>(null);
+  const next = catalog?.next_cursor;
+  useEffect(() => {
+    const target = end.current;
+    const scroll = target?.closest('.conversation-history-rows');
+    if (!enabled || !target || !scroll || !next || loading || failed) return;
+    const observer = new IntersectionObserver(([entry]) => {
+      if (!entry.isIntersecting) return;
+      observer.disconnect();
+      more();
+    }, { root: scroll, rootMargin: '0px 0px 96px' });
+    observer.observe(target);
+    return () => observer.disconnect();
+  }, [enabled, next, loading, failed, more]);
+  return <div className="conversation-project-chats" aria-busy={loading}>
     {catalog ? render(catalog) : null}
     {failed ? <button type="button" className="conversation-project-more" disabled={loading} onClick={retry}>重试读取会话</button>
       : loading && !catalog ? <p role="status">正在读取会话…</p>
-      : catalog && !catalog.sessions.length ? <p>暂无会话</p> : null}
-    {catalog?.sessions.length ? <button type="button" className="conversation-project-more" onClick={onHistory}>查看全部会话</button> : null}
+      : catalog && !catalog.sessions.length && !next ? <p>暂无会话</p> : null}
+    {next && !failed ? <div ref={end} className="conversation-project-chat-end" aria-hidden="true" /> : null}
   </div>;
 }
 
@@ -187,7 +201,7 @@ export function ConversationProjectList({ navigation, currentProject, revision, 
         </ActionMenu>
       </div>
       <div className="conversation-project-children" hidden={!open}>
-        <ProjectChats id={project.id} revision={revision} enabled={enabled && open && groupOpen} render={render} onHistory={() => setHistory(project.id)} />
+        <ProjectChats id={project.id} revision={revision} enabled={enabled && open && groupOpen} render={render} />
       </div>
     </div>;
   }

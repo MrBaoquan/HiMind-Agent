@@ -401,7 +401,7 @@ export const managedSessions = {
   steer: (session_id: string, content: string, request_id: string, expected_turn_id: string) => call<ManagedReceipt>('steer', { session_id, content, request_id, expected_turn_id }),
   events: (session_id: string, cursor?: string, direction: 'after' | 'before' | 'latest' = 'after') => call<ManagedEventPage>('events', { session_id, cursor, direction, limit: 100 }),
   searchMessages: (project_id: string, query: string, before?: number) => call<ManagedMessageMatches>('messages.search', { project_id, query, before }),
-  reconcile: (session_id: string) => call<unknown>('reconcile', { session_id }),
+  reconcile: (session_id: string) => call<{ reconciliation?: { native_session_verified?: boolean } }>('reconcile', { session_id }),
   interrupt: (session_id: string, expected_turn_id?: string) => call<unknown>('interrupt', { session_id, expected_turn_id }),
   request: (request_id: string, reconcile = false) => call<ManagedRequestState>(reconcile ? 'request.reconcile' : 'request.get', { request_id }),
 };

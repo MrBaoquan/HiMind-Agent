@@ -102,7 +102,13 @@ impl LocalRunLedger {
     ) -> Result<(), Box<dyn Error>> {
         if !matches!(
             state,
-            "connecting" | "replaying" | "live" | "retrying" | "stopped" | "capacity_limited"
+            "connecting"
+                | "replaying"
+                | "live"
+                | "retrying"
+                | "stopped"
+                | "capacity_limited"
+                | "ready"
         ) {
             return Err(std::io::Error::other("SESSION_STREAM_STATE_INVALID").into());
         }

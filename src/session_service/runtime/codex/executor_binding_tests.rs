@@ -778,6 +778,40 @@ fn history_replay_preserves_original_launch_and_rejects_conflicting_provenance()
     }
 }
 
+#[test]
+fn managed_codex_create_distinguishes_preflight_disconnect_from_submitted_create() {
+    let fixture = Fixture::new(false);
+    let fail_preflight = fixture.root.join("disconnect-before-create");
+    std::fs::write(&fail_preflight, "").unwrap();
+    let (process, _, call) = fixture.start(None).unwrap();
+    let create = json!({"operation":"create","execution_access":"read_only"});
+    assert_eq!(
+        call(create.clone()).unwrap_err(),
+        "CODEX_CREATE_PREFLIGHT_FAILED"
+    );
+    assert!(!fixture
+        .methods()
+        .iter()
+        .any(|method| method == "thread/start"));
+    drop(call);
+    drop(process);
+    std::fs::remove_file(fail_preflight).unwrap();
+
+    std::fs::write(fixture.root.join("disconnect-after-create"), "").unwrap();
+    let (_process, _, call) = fixture.start(None).unwrap();
+    assert_eq!(call(create).unwrap_err(), "CODEX_RPC_DISCONNECTED");
+    let methods = fixture.methods();
+    assert_eq!(
+        methods
+            .iter()
+            .filter(|method| *method == "thread/start")
+            .count(),
+        1
+    );
+    assert!(!methods.iter().any(|method| method == "turn/start"));
+    assert!(fixture.root.join("native-created").is_file());
+}
+
 const PEER: &str = r#"
 const fs=require('node:fs'),path=require('node:path'),readline=require('node:readline');
 const root=__dirname,log=m=>fs.appendFileSync(path.join(root,'calls.jsonl'),JSON.stringify(m)+'\n');
@@ -788,9 +822,9 @@ readline.createInterface({input:process.stdin}).on('line',line=>{const m=JSON.pa
 switch(m.method){
 case 'initialize':return reply(m.id,{userAgent:fs.readFileSync(path.join(root,'identity.txt'),'utf8')});
 case 'initialized':return;
-case 'account/gatewayOAuth/read':return reply(m.id,{required:false});
+case 'account/gatewayOAuth/read':if(fs.existsSync(path.join(root,'disconnect-before-create')))return process.exit(2);return reply(m.id,{required:false});
 case 'mcpServerStatus/list':return reply(m.id,{data:[],nextCursor:null});
-case 'thread/start':meta.status={type:'idle'};fs.writeFileSync(path.join(root,'native-created'),'1');return reply(m.id,{thread:meta});
+case 'thread/start':meta.status={type:'idle'};fs.writeFileSync(path.join(root,'native-created'),'1');if(fs.existsSync(path.join(root,'disconnect-after-create')))return process.exit(3);return reply(m.id,{thread:meta});
 case 'thread/read':return reply(m.id,{thread:{...meta,turns}});
 case 'thread/resume':meta.status={type:'idle'};return reply(m.id,{thread:meta});
 case 'turn/start':{

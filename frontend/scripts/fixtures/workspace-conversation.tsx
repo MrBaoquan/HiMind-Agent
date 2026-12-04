@@ -1458,6 +1458,9 @@ if (new URLSearchParams(location.search).has('conversation-flow')) {
   managedSessions.create = async input => {
     increment('fixture-flow-create');
     await waitFor('fixture-flow-release-create');
+    if (sessionStorage.getItem('fixture-flow-create-uncertain') === '1') {
+      throw new Error('SESSION_CREATE_OUTCOME_UNCERTAIN');
+    }
     const receipt = await create(input);
     newSession = receipt.session.session_id;
     return receipt;

@@ -9,7 +9,7 @@ import { chromium } from 'playwright';
 import { createRuntime } from './remediation/service-ui-runtime.mjs';
 const root=resolve(dirname(fileURLToPath(import.meta.url)),'..'),runtime=createRuntime('navigation-personalization',{shortTemporary:true});
 const inputs=['src/components/Shell.tsx','src/components/GlobalNavigationRail.tsx','src/components/ContextMenuSurface.tsx','src/components/useNavigationPreference.ts','src/navigationPreferences.ts','src/components/ConversationShell.css',
- 'src/pages/ConversationProjectList.tsx','src/pages/ConversationHeaderContext.tsx','src/pages/ConversationHistoryDirectory.tsx','src/pages/WorkspaceConversationPanel.tsx','src/pages/BuiltinAiProjectConversations.tsx',
+ 'src/pages/ConversationProjectList.tsx','src/pages/ConversationHeaderContext.tsx','src/pages/ConversationHistoryDirectory.tsx','src/pages/WorkspaceConversationPanel.tsx','src/pages/WorkspaceConversationPanel.css','src/pages/useConversationDirectory.ts','src/pages/BuiltinAiProjectConversations.tsx',
  'scripts/fixtures/workspace-conversation.tsx','scripts/check-navigation-personalization.browser.mjs'];
 inputs.push(...["src/components/SecondarySidebarContext.tsx","src/components/SecondaryWorkspace.css","src/components/RetainedRegionPages.tsx","src/components/PluginApplicationIcon.ts","src/components/WorkflowSplitView.tsx","src/pages/PluginApplicationsPage.tsx","src/pluginApplicationPreferences.ts","src/navigation.ts","src/pages/WorkflowsPage.tsx","src/pages/SchedulesPage.tsx","src/pages/ScheduleAuthorizationPanel.tsx","src/work/viewContext.ts"].filter(path => !inputs.includes(path)));
 inputs.push('src/components/useModalFocus.ts');
@@ -90,12 +90,23 @@ try{
  assert.deepEqual(await row('section-child').locator('[data-session-row]').evaluateAll(nodes=>nodes.map(node=>node.getAttribute('data-session-row'))),stableIds);
  checks.push('pin-and-unpin-change-shortcut-membership-without-removing-project-rows');
  // Closing and opening the same project keeps its mounted frontend page cache.
- const reads=()=>page.evaluate(()=>JSON.parse(sessionStorage.getItem('fixture-directory-reads')||'[]').filter(x=>x.project_id==='section-child'&&x.limit===5).length);
+ const reads=()=>page.evaluate(()=>JSON.parse(sessionStorage.getItem('fixture-directory-reads')||'[]').filter(x=>x.project_id==='section-child'&&x.limit===24).length);
  const readCount=await reads();await row('section-child').getByRole('button',{name:'视频流程',exact:true}).click();await row('section-child').getByRole('button',{name:'视频流程',exact:true}).click();await child.waitFor();assert.equal(await reads(),readCount);checks.push('project-collapse-preserves-front-end-cache-without-requery');
- // Full history stays outside the daily list and replaces pages instead of appending forever.
+ // The current project pages in place; its searchable directory also remains available.
  await searchProjects();
  const projectPicker=page.getByRole('dialog',{name:'全部项目',exact:true});await projectPicker.getByRole('searchbox',{name:'搜索项目目录',exact:true}).fill('交付工具');
  await projectPicker.getByRole('button',{name:'交付工具 独立项目',exact:true}).click();
+ const release=row('preview-release');
+ await release.getByRole('button',{name:'交付工具',exact:true}).evaluate(node=>{if(node.getAttribute('aria-expanded')!=='true')node.click()});
+ await release.locator('[data-session-row]').first().waitFor();
+ await release.locator('.conversation-project-chat-end').evaluate(node=>node.scrollIntoView({block:'end'}));
+ await release.locator('[data-session-row="managed:preview-release-notes"]').waitFor();
+ assert.equal(await release.getByRole('button',{name:'查看全部会话',exact:true}).count(),0);
+ const scroller=sidebar.locator('.conversation-history-rows');
+ assert.equal(await scroller.evaluate(node=>getComputedStyle(node).scrollbarWidth),'thin');
+ assert.notEqual(await scroller.evaluate(node=>getComputedStyle(node).scrollbarColor),'auto');
+ await shot('inline-project-pagination');
+ checks.push('expanded-project-loads-the-next-cursor-in-place-with-a-themed-scrollbar');
  await menu('交付工具');await page.getByRole('menuitem',{name:'查看全部会话',exact:true}).click();const history=page.getByRole('dialog',{name:'交付工具 · 全部会话',exact:true});await history.waitFor();await history.locator('.navigation-directory-item').first().waitFor();assert.equal(await history.locator('.navigation-directory-item').count(),24);
  await history.getByRole('button',{name:'下一页',exact:true}).click();await page.waitForFunction(()=>document.querySelector('.navigation-directory footer')?.textContent?.includes('第 2 页'));assert.ok(await history.locator('.navigation-directory-item').count()<=24);await shot('history-page-two');
  await history.getByRole('searchbox',{name:'搜索完整会话历史',exact:true}).fill('整理安装包发布说明');await page.waitForTimeout(260);await history.getByRole('button',{name:/整理安装包发布说明/}).waitFor();assert.equal(await history.locator('.navigation-directory-item').count(),1);await history.getByRole('button',{name:/整理安装包发布说明/}).click();await message.waitFor();assert.equal(await history.count(),0);

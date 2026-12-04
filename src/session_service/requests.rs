@@ -503,12 +503,17 @@ pub(super) fn dispatch_next(
     if turn_state["outcome_detail"] == "unknown" {
         return Err("SESSION_DELIVERY_RECONCILE_REQUIRED".into());
     }
-    let root = ledger.session_segment_root(&reference.session_id)
-        .map_err(|error| error.to_string())?.unwrap_or_else(|| reference.session_id.clone());
-    let route_lock = super::switch_executor::lock(&root).map_err(|error| error.to_string())?;
-    if ledger.current_session_segment(&root)
+    let root = ledger
+        .session_segment_root(&reference.session_id)
         .map_err(|error| error.to_string())?
-        .as_deref().unwrap_or(&root) != reference.session_id
+        .unwrap_or_else(|| reference.session_id.clone());
+    let route_lock = super::switch_executor::lock(&root).map_err(|error| error.to_string())?;
+    if ledger
+        .current_session_segment(&root)
+        .map_err(|error| error.to_string())?
+        .as_deref()
+        .unwrap_or(&root)
+        != reference.session_id
     {
         return Ok(None);
     }
@@ -558,12 +563,23 @@ pub(super) fn dispatch_next(
             return Err(error);
         }
     }
-    let record = ledger.session_request(&item.request_id)
-        .map_err(|error| error.to_string())?.ok_or("SESSION_REQUEST_NOT_FOUND")?;
-    let provider_id = record.payload["provider_request_id"].as_str().ok_or("SESSION_REQUEST_INVALID")?;
+    let record = ledger
+        .session_request(&item.request_id)
+        .map_err(|error| error.to_string())?
+        .ok_or("SESSION_REQUEST_NOT_FOUND")?;
+    let provider_id = record.payload["provider_request_id"]
+        .as_str()
+        .ok_or("SESSION_REQUEST_INVALID")?;
     let route = super::service_routes::queued_route(&item.context);
     let transition = route.as_ref().map_err(Clone::clone).and_then(|route| {
-        super::service_routes::ensure_segment(ledger, &root, reference, &item, &owner, route.as_ref())
+        super::service_routes::ensure_segment(
+            ledger,
+            &root,
+            reference,
+            &item,
+            &owner,
+            route.as_ref(),
+        )
     });
     drop(route_lock);
     let (reference, handoff, preflight) = match transition {
@@ -618,11 +634,17 @@ pub(super) fn dispatch_next(
         };
         send_workspace_message(
             reference,
-            &if handoff.is_empty() { content } else {
+            &if handoff.is_empty() {
+                content
+            } else {
                 let available = 32_000usize.saturating_sub(content.chars().count() + 55);
                 let context = handoff.chars().take(available).collect::<String>();
-                if context.is_empty() { content } else {
-                    format!("交接记录（供参考，请遵循当前消息）\n\n{context}\n\n当前消息\n\n{content}")
+                if context.is_empty() {
+                    content
+                } else {
+                    format!(
+                        "交接记录（供参考，请遵循当前消息）\n\n{context}\n\n当前消息\n\n{content}"
+                    )
                 }
             },
             provider_id,
@@ -644,8 +666,11 @@ pub(super) fn dispatch_next(
         Ok(acknowledgement) => {
             let mut response = receipt(reference, &item.request_id);
             if reference.session_id != item.session_id {
-                response["admission_session_id"] = record.payload.get("admission_session_id")
-                    .cloned().unwrap_or_else(|| json!(item.session_id));
+                response["admission_session_id"] = record
+                    .payload
+                    .get("admission_session_id")
+                    .cloned()
+                    .unwrap_or_else(|| json!(item.session_id));
                 response["provider_request_id"] = json!(provider_id);
             } else {
                 inherit_admission_identity(&mut response, &record.payload);
@@ -678,7 +703,8 @@ pub(super) fn dispatch_next(
             Ok(Some(response))
         }
         Err(error) => {
-            let known = known_send_rejection(&error) || super::service_routes::known_rejection(&error);
+            let known =
+                known_send_rejection(&error) || super::service_routes::known_rejection(&error);
             let outcome = if known {
                 "rejected"
             } else {
@@ -1014,8 +1040,10 @@ fn finish_create(ledger: &LocalRunLedger, id: &str, payload: &Value) -> Result<V
         executor.as_ref(),
     )?;
     if let Some(route) = payload.get("service_route") {
-        let route = serde_json::from_value(route.clone()).map_err(|_| "SESSION_AI_SERVICE_INVALID")?;
-        ledger.register_native_session_service_route(&reference.session_id, &route)
+        let route =
+            serde_json::from_value(route.clone()).map_err(|_| "SESSION_AI_SERVICE_INVALID")?;
+        ledger
+            .register_native_session_service_route(&reference.session_id, &route)
             .map_err(|error| error.to_string())?;
     }
     let response = json!({"session":reference,"request_id":id});
@@ -1053,7 +1081,16 @@ pub(super) fn create_for_instance(
     execution_access: Option<&str>,
     instance: Option<&str>,
 ) -> Result<Value, String> {
-    create_with_service(ledger, workspace, project, supplied, provider, execution_access, instance, None)
+    create_with_service(
+        ledger,
+        workspace,
+        project,
+        supplied,
+        provider,
+        execution_access,
+        instance,
+        None,
+    )
 }
 
 pub(super) fn create_with_service(
@@ -1081,7 +1118,8 @@ pub(super) fn create_with_service(
         intent["execution_access"] = json!(access);
     }
     if let Some(route) = route {
-        intent["service_route"] = serde_json::to_value(route).map_err(|_| "SESSION_AI_SERVICE_INVALID")?;
+        intent["service_route"] =
+            serde_json::to_value(route).map_err(|_| "SESSION_AI_SERVICE_INVALID")?;
     }
     let hash = fingerprint(&json!({"operation":"create","intent":intent}))?;
     let (new, record) = ledger
@@ -1120,7 +1158,13 @@ pub(super) fn create_with_service(
             finish_create(ledger, &id, &payload)
         }
         Err(error) => {
-            let rejected = error == "CODEX_RPC_REJECTED" || super::service_routes::known_rejection(&error);
+            let rejected = matches!(
+                error.as_str(),
+                "CODEX_RPC_REJECTED"
+                    | "CODEX_CREATE_PREFLIGHT_FAILED"
+                    | "CODEX_AUTH_REQUIRED"
+                    | "CODEX_AUTH_STATE_INVALID"
+            ) || super::service_routes::known_rejection(&error);
             ledger
                 .update_session_request(
                     &id,
@@ -1233,13 +1277,20 @@ pub(super) fn reconcile(ledger: &LocalRunLedger, id: &str) -> Result<Value, Stri
     let mut response = receipt(&reference, id);
     inherit_admission_identity(&mut response, &record.payload);
     if inbox_prompt {
-        if let Some(item) = ledger.managed_session_inbox_request(session_id, id)
-            .map_err(|error| error.to_string())? {
+        if let Some(item) = ledger
+            .managed_session_inbox_request(session_id, id)
+            .map_err(|error| error.to_string())?
+        {
             response["service_route"] = item.context["service_route"].clone();
         }
     }
-    let origin = record.payload["admission_session_id"].as_str().unwrap_or(session_id);
-    let expected_provider_id = format!("himind-{:x}", Sha256::digest(format!("{origin}:{id}").as_bytes()));
+    let origin = record.payload["admission_session_id"]
+        .as_str()
+        .unwrap_or(session_id);
+    let expected_provider_id = format!(
+        "himind-{:x}",
+        Sha256::digest(format!("{origin}:{id}").as_bytes())
+    );
     if expected_provider_id != provider_id {
         return Err("SESSION_REQUEST_INVALID".into());
     }

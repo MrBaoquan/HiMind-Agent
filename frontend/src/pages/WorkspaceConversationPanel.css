@@ -371,6 +371,11 @@
   overflow: auto;
   overscroll-behavior: contain;
   scrollbar-width: thin;
+  scrollbar-color: color-mix(in srgb, var(--conversation-text) 22%, transparent) transparent;
+  scrollbar-gutter: stable;
+}
+.conversation-history-rows:hover, .conversation-history-rows:focus-within {
+  scrollbar-color: color-mix(in srgb, var(--conversation-text) 36%, transparent) transparent;
 }
 .is-single-pane > .workspace-conversations-list { border-inline-end: 0; }
 .workspace-conversations-list-head { display: flex; align-items: center; gap: var(--space-1); min-width: 0; margin-block-end: var(--space-1); padding-inline-start: 8px; }
@@ -490,6 +495,7 @@
 .conversation-project-icon:hover, .conversation-project-more:hover { background: var(--neutral-soft); color: var(--text); }
 .conversation-project-children { min-width: 0; margin-inline-start: 8px; padding-inline-start: 6px; border-inline-start: 1px solid var(--control-border); }
 .conversation-project-chats { min-width: 0; }
+.conversation-project-chat-end { block-size: 1px; }
 .conversation-project-chats > p { margin-block: 4px 6px; padding-inline-start: 7px; }
 .conversation-project-more { max-width: 100%; padding: 3px 7px; text-align: start; font-size: var(--fs-meta); }
 .conversation-projects :is(button, summary):focus-visible, .conversation-project-more:focus-visible { outline: 2px solid var(--primary); outline-offset: -2px; }

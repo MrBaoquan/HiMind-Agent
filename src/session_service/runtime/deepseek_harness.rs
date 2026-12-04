@@ -332,6 +332,7 @@ type Control = mpsc::SyncSender<Reply>;
 
 enum ActiveSession {
     ReadingCommands,
+    Reconnecting,
     Turn {
         turn: String,
         cancel: Control,
@@ -520,7 +521,9 @@ impl Owner {
                 let active = self.active_now()?;
                 let live = match active.get(id) {
                     Some(ActiveSession::Turn { .. }) => true,
-                    Some(ActiveSession::ReadingCommands) => return Err("SESSION_BUSY".into()),
+                    Some(ActiveSession::ReadingCommands | ActiveSession::Reconnecting) => {
+                        return Err("SESSION_BUSY".into());
+                    }
                     None => false,
                 };
                 let recovered = if live {
@@ -532,6 +535,49 @@ impl Owner {
                 Ok(
                     json!({"live":live,"complete_at_snapshot":false,"recovered_unknown_turn":recovered}),
                 )
+            }
+            "reconnect" if self.installation.backend() == Backend::Harness => {
+                {
+                    let mut active = self.active_now()?;
+                    if active.contains_key(id) || active.len() >= 8 {
+                        return Err("SESSION_BUSY".into());
+                    }
+                    active.insert(id.clone(), ActiveSession::Reconnecting);
+                }
+                let result = (|| {
+                    let state = self.turn_state(id)?;
+                    self.close_unknown(
+                        &session,
+                        state["active_turn"].as_str().unwrap_or_default(),
+                    )?;
+                    let expected = self.expected_executor(&session)?;
+                    let (mut process, _) = Process::connect_with_launch(
+                        &self.installation,
+                        Path::new(&self.workspace),
+                        Some(Instant::now() + Duration::from_secs(28)),
+                        ExecutionAccess::ReadOnly,
+                        None,
+                        Some(&expected),
+                    )?;
+                    let native = &session.provider_session_id;
+                    let resumed = process.resume(&self.workspace, native)?;
+                    if resumed
+                        .get("sessionId")
+                        .is_some_and(|id| id.as_str() != Some(native))
+                    {
+                        return Err("DEEPSEEK_HARNESS_SESSION_INVALID".into());
+                    }
+                    process.close_session(native)?;
+                    drop(process);
+                    self.ledger
+                        .set_session_stream_state(id, "ready")
+                        .map_err(|_| "DEEPSEEK_HARNESS_LEDGER_UNAVAILABLE")?;
+                    Ok(json!({"native_session_verified":true}))
+                })();
+                if let Ok(mut active) = self.active.lock() {
+                    active.remove(id);
+                }
+                result
             }
             "interrupt" => {
                 let expected = request
@@ -653,6 +699,7 @@ impl Owner {
             if let Some(operation) = active.get(&session.session_id) {
                 return Err(match operation {
                     ActiveSession::ReadingCommands => "SESSION_COMMAND_CATALOG_READING",
+                    ActiveSession::Reconnecting => "SESSION_BUSY",
                     ActiveSession::Turn { .. } => "SESSION_BUSY",
                 }
                 .into());
@@ -877,7 +924,7 @@ impl Owner {
         let deadline = Instant::now() + PROMPT_TIMEOUT;
         let mut cancel = None;
         let mut message = AssistantMessage::default();
-        let (status, native_error_code) = loop {
+        let outcome: Result<_, String> = (|| loop {
             if Instant::now() >= deadline {
                 return Err("DEEPSEEK_HARNESS_TURN_TIMEOUT".into());
             }
@@ -908,7 +955,7 @@ impl Owner {
                 continue;
             };
             if row["id"].as_u64() == Some(prompt) && row.get("method").is_none() {
-                break (turn_result(&row), row["error"]["code"].as_i64());
+                break Ok((turn_result(&row), row["error"]["code"].as_i64()));
             }
             if row["method"] == "session/update" && row["params"]["sessionId"] == *native {
                 let update = &row["params"]["update"];
@@ -944,10 +991,12 @@ impl Owner {
             } else {
                 process.reject_request(&row)?;
             }
-        };
+        })();
         process.permission_session = None;
         self.settle_message(session, turn, &mut message)?;
-        process.close_session(native)?;
+        let (status, native_error_code) = outcome?;
+        // The prompt reply is already authoritative if the close exchange fails.
+        let _ = process.close_session(native);
         // A native terminal/cancel response is not process-tree exit evidence.
         // Drain before publishing the terminal event or confirming the stop.
         drop(process);
