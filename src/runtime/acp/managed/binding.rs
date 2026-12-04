@@ -175,6 +175,20 @@ impl Launch {
         .map(|_| ())
     }
 
+    pub(crate) fn restore_legacy_opencode_read_only(
+        &self,
+        workspace: &Path,
+        id: &str,
+        deadline: Instant,
+    ) -> Result<String, String> {
+        self.opencode_session_policy(
+            workspace,
+            ExecutionAccess::ReadOnly,
+            opencode_session::Session::RestoreLegacyReadOnly(id),
+            deadline,
+        )
+    }
+
     fn opencode_session_policy(
         &self,
         workspace: &Path,

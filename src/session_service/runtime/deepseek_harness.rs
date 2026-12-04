@@ -807,8 +807,19 @@ impl Owner {
                 if !process.uses_opencode_session_policy() {
                     return Err("OPENCODE_SESSION_POLICY_UNAVAILABLE".into());
                 }
-                let actual =
-                    launch.bind_opencode_session(workspace, access, Some(native), deadline)?;
+                let migrate_legacy_read_only = expected.is_none()
+                    && persisted_access.as_deref() == Some("read_only")
+                    && previous.version.reported_name.as_deref() == Some("OpenCode")
+                    && previous.version.reported_version.as_deref() == Some("2.2.7")
+                    && launch.binding.version.reported_version.as_deref() == Some("2.4.4");
+                let actual = if migrate_legacy_read_only {
+                    self.ledger
+                        .require_idle_executor_migration(id)
+                        .map_err(|error| error.to_string())?;
+                    launch.restore_legacy_opencode_read_only(workspace, native, deadline)?
+                } else {
+                    launch.bind_opencode_session(workspace, access, Some(native), deadline)?
+                };
                 let config = process.resume(&self.workspace, native)?;
                 if actual != *native
                     || config

@@ -287,16 +287,14 @@ pub(super) fn require_active(
     Ok(())
 }
 
-fn check_session(
+fn check_session_identity(
     response: &Value,
     id: &str,
     workspace: &Path,
-    rules: &Value,
 ) -> Result<(), Box<dyn Error>> {
     let data = &response["data"];
     let directory = data.pointer("/location/directory").and_then(Value::as_str);
     if data["id"].as_str() != Some(id)
-        || &data["permissions"] != rules
         || data.get("parentID").is_some_and(|value| !value.is_null())
         || directory
             .and_then(|directory| Path::new(directory).canonicalize().ok())
@@ -306,6 +304,38 @@ fn check_session(
         return Err("OPENCODE_SESSION_BINDING_UNCONFIRMED".into());
     }
     Ok(())
+}
+
+fn check_session(
+    response: &Value,
+    id: &str,
+    workspace: &Path,
+    rules: &Value,
+) -> Result<(), Box<dyn Error>> {
+    check_session_identity(response, id, workspace)?;
+    if &response["data"]["permissions"] != rules {
+        return Err("OPENCODE_SESSION_BINDING_UNCONFIRMED".into());
+    }
+    Ok(())
+}
+
+fn legacy_read_only_needs_restore(
+    response: &Value,
+    id: &str,
+    workspace: &Path,
+    rules: &Value,
+) -> Result<bool, Box<dyn Error>> {
+    check_session_identity(response, id, workspace)?;
+    let observed = &response["data"]["permissions"];
+    if observed == rules {
+        return Ok(false);
+    }
+    // The legacy ACP-created session can have no persisted policy at all.
+    // Preserve any policy the native server reports, including an empty list.
+    if !observed.is_null() {
+        return Err("OPENCODE_SESSION_BINDING_UNCONFIRMED".into());
+    }
+    Ok(true)
 }
 
 #[cfg(test)]
@@ -345,6 +375,27 @@ mod tests {
             permissions(ExecutionAccess::WorkspaceWrite, false).unwrap_err(),
             "OPENCODE_WORKSPACE_SANDBOX_UNAVAILABLE"
         );
+    }
+
+    #[test]
+    fn restoring_legacy_read_only_requires_a_matching_session_without_native_rules() {
+        let workspace = std::env::current_dir().unwrap().canonicalize().unwrap();
+        let id = "ses_test";
+        let rules = permissions(ExecutionAccess::ReadOnly, false).unwrap();
+        let mut response = json!({"data":{"id":id,"location":{"directory":workspace}}});
+        assert!(legacy_read_only_needs_restore(&response, id, &workspace, &rules).unwrap());
+        assert!(
+            legacy_read_only_needs_restore(&response, "ses_other", &workspace, &rules).is_err()
+        );
+        response["data"]["permissions"] = rules.clone();
+        assert!(!legacy_read_only_needs_restore(&response, id, &workspace, &rules).unwrap());
+        response["data"]["permissions"] = json!([]);
+        assert!(legacy_read_only_needs_restore(&response, id, &workspace, &rules).is_err());
+        response["data"]["permissions"] = permissions(ExecutionAccess::FullAccess, false).unwrap();
+        assert!(legacy_read_only_needs_restore(&response, id, &workspace, &rules).is_err());
+        response["data"]["permissions"] = Value::Null;
+        response["data"]["parentID"] = json!("ses_parent");
+        assert!(legacy_read_only_needs_restore(&response, id, &workspace, &rules).is_err());
     }
 
     #[test]
@@ -505,6 +556,7 @@ pub(super) fn prepare(
 pub(super) enum Session<'a> {
     New(&'a str),
     Existing(&'a str),
+    RestoreLegacyReadOnly(&'a str),
     ChangeAccess {
         id: &'a str,
         previous: ExecutionAccess,
@@ -558,13 +610,21 @@ pub(super) fn bind_versioned(
     let rules = permissions(access, prompt)?;
     let expected_workspace = workspace.canonicalize()?;
     match session {
-        Session::Existing(id) | Session::ChangeAccess { id, .. } => {
+        Session::Existing(id)
+        | Session::ChangeAccess { id, .. }
+        | Session::RestoreLegacyReadOnly(id) => {
             checked_id(id)?;
         }
         Session::New(_) => {}
     }
-    if matches!(session, Session::ChangeAccess { .. }) && !supports_access_change(observed_version)
+    if matches!(
+        session,
+        Session::ChangeAccess { .. } | Session::RestoreLegacyReadOnly(_)
+    ) && !supports_access_change(observed_version)
     {
+        return Err("OPENCODE_SESSION_ACCESS_UPDATE_UNSUPPORTED".into());
+    }
+    if matches!(session, Session::RestoreLegacyReadOnly(_)) && access != ExecutionAccess::ReadOnly {
         return Err("OPENCODE_SESSION_ACCESS_UPDATE_UNSUPPORTED".into());
     }
     require_active(canceled, started, timeout)?;
@@ -584,12 +644,21 @@ pub(super) fn bind_versioned(
         require_active(canceled, started, timeout)?;
         let id = match session {
             Session::Existing(id) => id.to_owned(),
-            Session::ChangeAccess { id, previous } => {
+            Session::ChangeAccess { id, .. } | Session::RestoreLegacyReadOnly(id) => {
                 let route = format!("/api/session/{id}");
                 let observed = server.request(&route, None, started, timeout)?;
-                if check_session(&observed, id, &expected_workspace, &rules).is_err() {
+                let needs_update = if let Session::ChangeAccess { previous, .. } = session {
+                    check_session_identity(&observed, id, &expected_workspace)?;
+                    let current_rules = &observed["data"]["permissions"];
                     let previous_rules = permissions(previous, prompt)?;
-                    check_session(&observed, id, &expected_workspace, &previous_rules)?;
+                    if current_rules != &rules && current_rules != &previous_rules {
+                        return Err("OPENCODE_SESSION_BINDING_UNCONFIRMED".into());
+                    }
+                    current_rules != &rules
+                } else {
+                    legacy_read_only_needs_restore(&observed, id, &expected_workspace, &rules)?
+                };
+                if needs_update {
                     require_active(canceled, started, timeout)?;
                     let changed = server.exchange(
                         reqwest::Method::PATCH,
