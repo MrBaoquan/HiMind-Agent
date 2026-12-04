@@ -67,10 +67,15 @@ fn native_write_lease(
     workspace: &Path,
     turn: &str,
     access: ExecutionAccess,
+    target: &str,
 ) -> Result<Option<crate::workspace_lease::RuntimeLeaseGuard>, String> {
     access
         .writable()
-        .then(|| crate::workspace_lease::RuntimeLeaseGuard::acquire(workspace, turn, 900))
+        .then(|| {
+            crate::workspace_lease::RuntimeLeaseGuard::acquire_for_target(
+                workspace, turn, target, 900,
+            )
+        })
         .transpose()
         .map_err(|_| "DEEPSEEK_HARNESS_WORKSPACE_WRITE_BUSY".into())
 }
@@ -947,7 +952,12 @@ impl Owner {
             }
             let access = self.access(&session)?;
             self.expected_executor(&session)?;
-            let native_lease = native_write_lease(Path::new(&self.workspace), &turn, access)?;
+            let native_lease = native_write_lease(
+                Path::new(&self.workspace),
+                &turn,
+                access,
+                &format!("conversation:{}", session.session_id),
+            )?;
             active.insert(
                 session.session_id.clone(),
                 ActiveSession::Turn {
@@ -2022,15 +2032,16 @@ mod tests {
             std::env::temp_dir().join(format!("himind-dsh-write-fence-{}", rand::random::<u64>()));
         std::fs::create_dir_all(&root).unwrap();
         assert!(
-            native_write_lease(&root, "readonly", ExecutionAccess::ReadOnly)
+            native_write_lease(&root, "readonly", ExecutionAccess::ReadOnly, "")
                 .unwrap()
                 .is_none()
         );
         for access in [ExecutionAccess::WorkspaceWrite, ExecutionAccess::FullAccess] {
-            let lease = native_write_lease(&root, "native-turn", access)
-                .unwrap()
-                .unwrap();
-            assert!(native_write_lease(&root, "second-writer", access).is_err());
+            let lease =
+                native_write_lease(&root, "native-turn", access, "conversation:managed:fixture")
+                    .unwrap()
+                    .unwrap();
+            assert!(native_write_lease(&root, "second-writer", access, "").is_err());
             let mut command = std::process::Command::new("unused-test-command");
             lease.configure_child(&mut command);
             assert!(command
@@ -2048,9 +2059,9 @@ mod tests {
                 None,
             );
             assert!(matches!(failed, Err(error) if error == "DEEPSEEK_HARNESS_RPC_TIMEOUT"));
-            assert!(native_write_lease(&root, "after-failed-connection", access).is_err());
+            assert!(native_write_lease(&root, "after-failed-connection", access, "").is_err());
             drop(lease);
-            let replacement = native_write_lease(&root, "replacement", access)
+            let replacement = native_write_lease(&root, "replacement", access, "")
                 .unwrap()
                 .unwrap();
             drop(replacement);
@@ -2070,7 +2081,7 @@ mod tests {
         let root =
             std::env::temp_dir().join(format!("himind-dsh-owned-fence-{}", rand::random::<u64>()));
         std::fs::create_dir_all(&root).unwrap();
-        let lease = native_write_lease(&root, "owned-turn", ExecutionAccess::FullAccess)
+        let lease = native_write_lease(&root, "owned-turn", ExecutionAccess::FullAccess, "")
             .unwrap()
             .unwrap();
         let mut command = std::process::Command::new(
@@ -2099,7 +2110,8 @@ mod tests {
                 assert!(native_write_lease(
                     &workspace,
                     "during-drain",
-                    ExecutionAccess::FullAccess
+                    ExecutionAccess::FullAccess,
+                    "",
                 )
                 .is_err());
                 seen.set(true);
@@ -2128,11 +2140,18 @@ mod tests {
         unsafe {
             CloseHandle(observer);
         }
-        assert!(
-            native_write_lease(&root, "before-owner-return", ExecutionAccess::FullAccess).is_err()
-        );
+        assert!(native_write_lease(
+            &root,
+            "before-owner-return",
+            ExecutionAccess::FullAccess,
+            ""
+        )
+        .is_err());
         drop(lease);
-        drop(native_write_lease(&root, "after-owner-return", ExecutionAccess::FullAccess).unwrap());
+        drop(
+            native_write_lease(&root, "after-owner-return", ExecutionAccess::FullAccess, "")
+                .unwrap(),
+        );
         std::fs::remove_dir_all(root).unwrap();
     }
 

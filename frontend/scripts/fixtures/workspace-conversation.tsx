@@ -15,6 +15,7 @@ import { agentApi, type BuiltinAiWorkspaceTarget } from '../../src/services/agen
 import { managedSessions, type ManagedCatalog, type ManagedEvent, type ManagedExecutorRecord, type ManagedInboxItem, type ManagedServiceRoute, type ManagedPreview, type ManagedReceipt, type ManagedSession, type ManagedStatus } from '../../src/services/managedSessions';
 import { managedConversation } from '../../src/pages/managedConversationModel';
 import { seedWorkItemDraft } from '../../src/pages/workItemConversation';
+import { conversationHandoff } from '../../src/pages/composeConversationHandoff';
 import type { ConversationWorkSnapshot } from '../../src/work/conversationActions';
 
 const storage = 'managed-conversation-browser-backend';
@@ -890,6 +891,19 @@ managedSessions.events = async (id, cursor, direction = 'after') => {
   const result = { events: page, cursor: `${id}:${last}`, previous_cursor: `${id}:${first}`, head_sequence:events.at(-1)?.sequence||0, history_revision: Number(JSON.parse(sessionStorage.getItem('fixture-applied-revert') || 'null')?.session_id === id), turn_state:fixtureTurn(id), has_more:events.some(row=>row.sequence>last),has_previous:events.some(row=>row.sequence<first),preview: direction==='before' ? null : previews.get(id) };
   if (streamTiming) window.dispatchEvent(new CustomEvent('fixture-stream-timing', { detail: { session: id, stage: 'events', bytes: new TextEncoder().encode(JSON.stringify(result)).length } }));
   return result;
+};
+managedSessions.handoffContext = async (id, boundary) => {
+  const session = backend.sessions.find(row => row.session_id === id);
+  if (!session || backend.organization?.[id]?.deleted) throw new Error('SESSION_NOT_FOUND');
+  const page = boundary ? await managedSessions.events(id, `${id}:${boundary.sequence + 1}`, 'before')
+    : await managedSessions.events(id, undefined, 'latest');
+  if (boundary && !page.events.some(row => row.sequence === boundary.sequence
+    && row.event.turn_id === boundary.turn && row.event.event_type === 'turn.completed')) {
+    throw new Error('SESSION_HANDOFF_BOUNDARY_INVALID');
+  }
+  const through = boundary?.sequence ?? page.head_sequence;
+  const { history } = conversationHandoff(session, { ...page, head_sequence: through }, '');
+  return { session_id: id, history_revision: page.history_revision ?? 0, through, text: history };
 };
 const fixtureSearchProjectMessages = async (project: string | null, query: string, before?: number) => {
   const found = backend.events.map((row, index) => ({ row, index: index + 1 })).reverse().filter(({ row, index }) => {

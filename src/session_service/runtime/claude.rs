@@ -583,9 +583,14 @@ impl Owner {
             };
             let native_lease = matches!(access, Access::Full | Access::Approval)
                 .then(|| {
-                    crate::workspace_lease::RuntimeLeaseGuard::acquire(
+                    let target = personal_profile
+                        .is_none()
+                        .then(|| format!("conversation:{session_id}"))
+                        .unwrap_or_default();
+                    crate::workspace_lease::RuntimeLeaseGuard::acquire_for_target(
                         Path::new(&self.workspace),
                         &turn,
+                        &target,
                         900,
                     )
                 })

@@ -192,9 +192,19 @@ impl RuntimeLeaseGuard {
         session: &str,
         ttl: u64,
     ) -> Result<Self, Box<dyn Error>> {
+        Self::acquire_for_target(workspace, session, "", ttl)
+    }
+
+    pub(crate) fn acquire_for_target(
+        workspace: &Path,
+        session: &str,
+        target: &str,
+        ttl: u64,
+    ) -> Result<Self, Box<dyn Error>> {
         let (value, lock) = acquire_inner(
             &json!({"workspace_root": workspace,
             "owner_client": "himind-runtime", "owner_session": session,
+            "target_id":target,
             "mode": "write", "ttl_seconds": ttl.saturating_add(60)}),
             true,
         )?;
@@ -705,7 +715,16 @@ mod tests {
             std::env::temp_dir().join(format!("runtime-lease-{}", rand::random::<u64>()));
         std::fs::create_dir_all(&workspace).unwrap();
         {
-            let _guard = super::RuntimeLeaseGuard::acquire(&workspace, "run/step", 60).unwrap();
+            let _guard = super::RuntimeLeaseGuard::acquire_for_target(
+                &workspace,
+                "run/step",
+                "mission:fixture",
+                60,
+            )
+            .unwrap();
+            let writers = list(&json!({"workspace_root":workspace})).unwrap();
+            assert_eq!(writers["leases"][0]["target_id"], "mission:fixture");
+            assert_eq!(writers["leases"][0]["runtime_managed"], true);
             let inherited = (
                 _guard.lease.lease_id.clone(),
                 _guard.lease.workspace_root.clone(),

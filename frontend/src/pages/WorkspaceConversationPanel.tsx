@@ -51,7 +51,7 @@ import './WorkspaceConversationPanel.css';
 import '../components/ProductWorkspace.css';
 
 type SidePane = { session: ManagedSession; bringReply: (sessionId: string, sequence: number) => Promise<void> };
-type Props = { active?: boolean; conversationStates?: ConversationWorkSnapshot | null; onAddDirectory?: () => void; projectId: string; includeChildren: boolean; paths: WorkspaceRegistryBinding[]; projectLabels?: ReadonlyMap<string, string>; initialPath?: string; initialSessionId?: string; initialActionTarget?: ConversationActionTarget; initialMessageSequence?: number; initialSelection?: ConversationSelection; initialDraft?: boolean; initialReadingView?: boolean; workItemRequest?: string; projectNavigation?: ConversationProjectNavigation; welcome?: ReactNode; context?: (directory?: ReactNode, showProject?: boolean) => ReactNode; onRevealResult?: (path: string, sessionId: string) => Promise<void>; onOpenWorkflowRun?: (runId: string) => void; onManageSkills?: () => void; onLocationChange?: (target: NavigationTarget) => void; sidePane?: SidePane };
+type Props = { active?: boolean; conversationStates?: ConversationWorkSnapshot | null; onAddDirectory?: () => void; projectId: string; includeChildren: boolean; paths: WorkspaceRegistryBinding[]; projectLabels?: ReadonlyMap<string, string>; initialPath?: string; initialSessionId?: string; initialActionTarget?: ConversationActionTarget; initialMessageSequence?: number; initialSelection?: ConversationSelection; initialDraft?: boolean; initialReadingView?: boolean; workItemRequest?: string; projectNavigation?: ConversationProjectNavigation; welcome?: ReactNode; context?: (directory?: ReactNode, showProject?: boolean) => ReactNode; onRevealResult?: (path: string, sessionId: string) => Promise<void>; onOpenWorkflowRun?: (runId: string) => void; onOpenMission?: (id: string) => void; onManageSkills?: () => void; onLocationChange?: (target: NavigationTarget) => void; sidePane?: SidePane };
 type SessionMenu = ConversationSelection & { trigger: HTMLElement; x: number; y: number };
 type SessionDialog = ConversationSelection & { kind: 'rename' | 'delete'; trigger: HTMLElement };
 
@@ -176,7 +176,7 @@ function SubmittedMessageBubble({ text, image = false }: { text: string; image?:
   </article>;
 }
 
-export function WorkspaceConversationPanel({ active = true, conversationStates, projectId, includeChildren, paths, projectLabels, initialPath, initialSessionId, initialActionTarget, initialMessageSequence, initialSelection, initialDraft, initialReadingView, workItemRequest, projectNavigation, welcome, context, onRevealResult, onOpenWorkflowRun, onManageSkills, onAddDirectory, onLocationChange, sidePane }: Props) {
+export function WorkspaceConversationPanel({ active = true, conversationStates, projectId, includeChildren, paths, projectLabels, initialPath, initialSessionId, initialActionTarget, initialMessageSequence, initialSelection, initialDraft, initialReadingView, workItemRequest, projectNavigation, welcome, context, onRevealResult, onOpenWorkflowRun, onOpenMission, onManageSkills, onAddDirectory, onLocationChange, sidePane }: Props) {
   const [catalog, setCatalog] = useState<ManagedCatalog | null>(null);
   const [selected, setSelected] = useState<ManagedSession | null>(sidePane?.session ?? initialSelection?.session ?? null);
   const [sideSessions, setSideSessions] = useState<Record<string, ManagedSession>>({});
@@ -298,6 +298,7 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
   const [rename, setRename] = useState('');
   const [settingsSession, setSettingsSession] = useState(initialSelection?.details ? initialSelection.session.session_id : '');
   const [handoffSource, setHandoffSource] = useState('');
+  const [handoffCompaction, setHandoffCompaction] = useState(false);
   const [handoffBoundary, setHandoffBoundary] = useState<{ turn: string; sequence: number }>();
   const [artifactPicker, setArtifactPicker] = useState<{ source: ManagedEvent; trigger: HTMLButtonElement } | null>(null);
   const [turnState, setTurnState] = useState<{ session: string; value: ManagedTurnState } | null>(null);
@@ -2195,6 +2196,31 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
     } catch (reason) { if (alive.current) setIssue(managedError(reason)); }
     finally { if (alive.current) setBusy(''); }
   }
+  async function locateWorkspaceWriter(session: string) {
+    try {
+      const owner = await managedSessions.workspaceWriter(session);
+      if (!alive.current || currentConversation.current !== session) return;
+      switch (owner.state) {
+        case 'conversation':
+          setIssue(null);
+          if (owner.session.session_id === session) setNotice('此对话正在占用工作区。');
+          else openHistorySession({ session: owner.session });
+          return;
+        case 'mission':
+          if (onOpenMission) { onOpenMission(owner.mission_id); return; }
+          setNotice(`占用任务 · ${owner.title}`);
+          return;
+        case 'free':
+          setIssue(null);
+          setNotice('工作区写入占用已解除。');
+          return;
+        default:
+          setNotice('工作区仍被占用，暂时无法定位占用来源。');
+      }
+    } catch (reason) {
+      if (alive.current && currentConversation.current === session) setIssue(managedError(reason));
+    }
+  }
   async function stop() {
     if (!selected || busy || !view.activeTurn || stoppingCodexTurn) return;
     setBusy('停止会话'); setIssue(null);
@@ -2439,12 +2465,14 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
   }, [rowMenu, showList, active]);
   function closeHandoff() {
     setHandoffSource('');
+    setHandoffCompaction(false);
     setHandoffBoundary(undefined);
     focusSessionAction();
   }
   function handoffAtTurn(turn: string) {
     const completed = selectedEvents.find(row => row.event.turn_id === turn && row.event.event_type === 'turn.completed');
     if (!selectedId || !completed) return;
+    setHandoffCompaction(false);
     setHandoffBoundary({ turn, sequence: completed.sequence });
     setHandoffSource(selectedId);
   }
@@ -2465,6 +2493,8 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
     if (selected?.project_id !== projectId || target.runtime_provider === 'himind.builtin' || target.project_id !== projectId || handoffSource !== selectedId || target.session_id === selectedId || text.length > 32_000) {
       return '无法把交接草稿放入此对话。';
     }
+    if (readPending(projectId).some(request => !request.recovery && request.session_id === target.session_id
+      && ['send', 'steer', 'acp-command'].includes(request.operation))) return '目标会话有投递待核对。';
     return stageConversationDraft(target, text, false);
   }
   function stageConversationDraft(target: ManagedSession, text: string, append: boolean): string | undefined {
@@ -2831,6 +2861,48 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
     } finally {
       if (alive.current) setBusy('');
     }
+  }
+  const compactionContextKey = selectedId ? `workspace-conversation-compaction.v1:${encodeURIComponent(selectedId)}` : '';
+  function readCompactionContext(): { text: string; revision: number } | undefined {
+    if (!compactionContextKey) return;
+    try {
+      const value = JSON.parse(localStorage.getItem(compactionContextKey) || 'null');
+      if (value && typeof value.text === 'string' && value.text.length <= 12_000
+        && Number.isSafeInteger(value.revision)) return value;
+    } catch { /* An inaccessible snapshot is never applied to a draft. */ }
+  }
+  async function compactWithHandoff(text: string, revision: number) {
+    if (!selectedId || busy || pendingDelivery || selectedDeleted || pendingExecutor || inProgress || !compactionContextKey) return '请先完成当前轮次。';
+    const session = selectedId;
+    setBusy('提交上下文压缩');
+    try {
+      if (text.trim()) localStorage.setItem(compactionContextKey, JSON.stringify({ text, revision }));
+      else localStorage.removeItem(compactionContextKey);
+      await managedSessions.compact(session, crypto.randomUUID(), revision);
+      if (alive.current && currentConversation.current === session) {
+        closeHandoff();
+        conversationWake.current?.();
+      }
+    } catch (reason) { return managedError(reason).message; }
+    finally { if (alive.current) setBusy(''); }
+  }
+  async function restoreCompactionHandoff() {
+    const held = readCompactionContext();
+    const session = selectedId;
+    if (!session || !held || busy) return;
+    try {
+      const context = await managedSessions.handoffContext(session);
+      if (!alive.current || currentConversation.current !== session) return;
+      if (context.history_revision !== held.revision) {
+        setNotice('会话历史已更新，请重新生成交接内容。');
+        return;
+      }
+      const current = uiState.current.drafts[session] || '';
+      const combined = retryDraft(current, `压缩前的会话交接 · 历史资料\n\n${held.text}`, true);
+      if (combined.state !== 'ready') { setNotice('草稿空间不足，请先处理当前草稿。'); return; }
+      saveDraft(session, combined.content);
+      if (flushDrafts()) localStorage.removeItem(compactionContextKey);
+    } catch (reason) { if (alive.current && currentConversation.current === session) setIssue(managedError(reason)); }
   }
   const inProgress = !retired && (Boolean(view.activeTurn) || awaitingStart?.session === selectedId && Boolean(selectedId));
   const executorTarget: ManagedProvider = selected?.runtime_provider === 'personal.codex' ? 'acp.opencode' : 'personal.codex';
@@ -3215,6 +3287,8 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
   const queueState = status && status.session.session_id === selectedId ? status.inbox : undefined;
   const queuedItems = (queueState?.items ?? []).filter(item => ['queued','dispatching','delivery_unknown','failed'].includes(item.state)
     || item.native_command === 'compact' && item.state === 'accepted');
+  const queueWriterConflict = queuedItems.some(item => item.state === 'failed'
+    && item.delivery_error?.includes('_WORKSPACE_WRITE_BUSY'));
   const canResumeQueue = queuedItems.some(item => item.state === 'queued');
   const queueNeedsReconciliation = ['delivery_unknown','outcome_unknown'].includes(queueState?.paused_reason || '');
   const showQueuePause = Boolean(queueState?.paused_reason && (canResumeQueue || queueNeedsReconciliation || queuedItems.length));
@@ -3352,7 +3426,7 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
     if (selectedId === session.session_id) readingRestore.current = captureReading();
     else if (!openHistorySession({ session, summary: menuSummary, details: !handoff })) return;
     if (!historyCanDock) setCompactHistoryOpen(false);
-    if (handoff) { setHandoffBoundary(undefined); setHandoffSource(session.session_id); }
+    if (handoff) { setHandoffCompaction(false); setHandoffBoundary(undefined); setHandoffSource(session.session_id); }
     else setSettingsSession(session.session_id);
   }
   const renderHistoryMenu = (node: ReactNode) => sharedSidebar?.host ? createPortal(node, sharedSidebar.visible ? sharedSidebar.host : document.body) : node;
@@ -3507,7 +3581,9 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
       </form>
     </ModalSurface> : null}
     {catalogIssue ? !catalogFeedbackInComposer && catalogFeedback : issue && !rowDialog
-      && !uncheckedDelivery && !activeQuestion && !(pendingCreate && !selectedId) ? <WorkspaceFeedback issue={issue} /> : null}
+      && !uncheckedDelivery && !activeQuestion && !(pendingCreate && !selectedId) ? <WorkspaceFeedback issue={issue}
+        onRetry={selectedId && !sidePane && issue.detail?.includes('_WORKSPACE_WRITE_BUSY') ? () => void locateWorkspaceWriter(selectedId) : undefined}
+        retryLabel="查看占用" /> : null}
     <div className="workspace-conversations-feedback" role="status">{busy && !['发送消息', '建立会话', '切换模型', '更新对话执行器'].includes(busy) ? <><BusyIndicator />{busy}…</> : stateWarning || noticeText || (!selectedId && provider === 'acp.opencode' ? opencodeSelectionIssue : '')}</div>
     {pendingCreate && !selected && pendingCreate.request_id !== transportRequest?.request_id ? <div className="workspace-conversations-pending">
       <span>{unresolvedCreate === pendingCreate.request_id ? '原会话可能已创建。结束等待后可以使用当前草稿新建会话。' : '新对话创建结果待核对，草稿可继续编辑。'}</span>
@@ -3553,6 +3629,13 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
             })}><Check size={15} aria-hidden="true" />{menuSummary?.completed ? '重新打开任务' : '标记任务完成'}</button>
           <button type="button" role="menuitem" disabled={menuSession.project_id !== projectId}
             onClick={() => useRowAction(session => showSessionDetails(session, true))}><ArrowRight size={15} aria-hidden="true" />交接到另一对话</button>
+          {menuSession.session_id === selectedId && scopedStatus?.native_commands?.includes('compact') && !pendingExecutor && !inProgress && !pendingDelivery ? <button
+            type="button" role="menuitem" disabled={Boolean(busy)} onClick={() => useRowAction(session => {
+              setHandoffBoundary(undefined); setHandoffCompaction(true); setHandoffSource(session.session_id);
+            })}><FileCode2 size={15} aria-hidden="true" />压缩前保留交接</button> : null}
+          {menuSession.session_id === selectedId && readCompactionContext() ? <button type="button" role="menuitem"
+            disabled={Boolean(busy)} onClick={() => useRowAction(() => void restoreCompactionHandoff())}>
+            <ArrowRight size={15} aria-hidden="true" />取回压缩前的交接</button> : null}
           <button type="button" role="menuitem" onClick={() => useRowAction(session => showSessionDetails(session))}>
             <Info size={15} aria-hidden="true" />会话详情
           </button>
@@ -3642,7 +3725,8 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
             onClose={closeFind} /> : null}
 
           {active && handoffSource === selectedId ? <ManagedConversationHandoff key={`handoff:${handoffSource}`} projectId={projectId} source={selected}
-            boundary={handoffBoundary} close={closeHandoff} stage={stageHandoff} stageNew={handoffBoundary ? stageNewHandoff : undefined} /> : null}
+            boundary={handoffBoundary} close={closeHandoff} stage={stageHandoff} stageNew={handoffBoundary ? stageNewHandoff : undefined}
+            compact={handoffCompaction ? compactWithHandoff : undefined} /> : null}
           {pendingSideChat && !selectedDeleted ? <div className="workspace-conversations-pending">
             <span>侧会话创建结果待核对。</span>
             <button className="btn" type="button" disabled={Boolean(busy)} onClick={() => void createOrCheckChildConversation(pendingSideChat)}>核对侧会话</button>
@@ -3749,7 +3833,9 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
                 catch (reason) { setIssue(managedError(reason)); }
                 finally { setBusy(''); }
               }}>核对原请求</button>}
-            </> : null}</header>
+            </> : null}{selectedId && !sidePane && queueWriterConflict && !connectionStatus && !activeQuestion
+              ? <button type="button" className="btn btn-quiet" disabled={Boolean(busy)}
+                onClick={() => void locateWorkspaceWriter(selectedId)}>查看占用</button> : null}</header>
             {queuedItems.map((item,index) => {
               const editKey = `${item.item_id}:${item.revision}`;
               const editable = item.state === 'queued' && item.editable;

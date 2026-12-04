@@ -277,9 +277,14 @@ try {
   await handoff.getByRole('textbox', {name:'新请求'}).fill('继续检查发布步骤。');
   const preview = await handoff.getByLabel('草稿预览').textContent();
   assert.match(preview, /截至事件 #\d+/);
+  await handoff.getByRole('button', {name:'编辑交接内容'}).click();
+  await handoff.getByRole('textbox', {name:'交接内容', exact:true}).fill('只带入已核对的交付说明。');
+  const revisedPreview = await handoff.getByLabel('草稿预览').textContent();
+  assert.notEqual(revisedPreview, preview);
+  assert.match(revisedPreview, /只带入已核对的交付说明/);
   await handoff.getByRole('button', {name:'放入目标草稿'}).click();
   await handoff.waitFor({state:'detached'});
-  assert.equal(await handoffPage.getByRole('textbox', {name:'消息', exact:true}).inputValue(), preview);
+  assert.equal(await handoffPage.getByRole('textbox', {name:'消息', exact:true}).inputValue(), revisedPreview);
   assert.equal((await backend(handoffPage)).inbox?.length ?? 0, 0);
   cases.push('handoff opens a new conversation draft using the exact visible completed turn boundary');
   await handoffPage.close();
@@ -388,6 +393,21 @@ try {
   await conversation.getByText('上下文压缩', {exact:true}).waitFor();
   assert.equal(await conversation.evaluate(() => sessionStorage.getItem('fixture-send-attempts')), null);
   cases.push('native compaction survives reload and records completion without submitting the draft');
+  if (await conversation.getByRole('button', {name:'会话操作', exact:true}).count()) {
+    await conversation.getByRole('button', {name:'会话操作', exact:true}).click();
+    await conversation.getByRole('menuitem', {name:'压缩前保留交接', exact:true}).click();
+    const compactHandoff = conversation.getByRole('dialog', {name:'压缩前保留交接', exact:true});
+    await compactHandoff.getByRole('button', {name:'编辑交接内容', exact:true}).click();
+    await compactHandoff.getByRole('textbox', {name:'交接内容', exact:true}).fill('压缩前手动保留这项约束。');
+    await compactHandoff.getByRole('button', {name:'保留并压缩', exact:true}).click();
+    await compactHandoff.waitFor({state:'detached'});
+    await conversation.getByRole('button', {name:'会话操作', exact:true}).click();
+    await conversation.getByRole('menuitem', {name:'取回压缩前的交接', exact:true}).click();
+    await conversation.waitForFunction(() => document.querySelector('textarea[aria-label="消息"]').value.includes('压缩前手动保留这项约束。'));
+    assert.equal(await conversation.evaluate(() => sessionStorage.getItem('fixture-send-attempts')), null);
+    await conversation.evaluate(() => window.dispatchEvent(new Event('fixture-compact-complete')));
+    cases.push('compaction can preserve an edited handoff and explicitly return it to the draft without sending it');
+  }
   await contextInput.fill('');
   cases.push('Codex context command reads observed usage through a distinct route without submitting the draft');
   await conversation.getByRole('button',{name:'新建对话',exact:true}).click();

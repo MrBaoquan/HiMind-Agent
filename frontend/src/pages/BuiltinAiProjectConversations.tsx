@@ -18,7 +18,7 @@ import { ConversationEntryDraft } from './ConversationEntryDraft';
 import { inspectEntryDraft, readEntryDraft, transferEntryDraft, type EntryDraftTransfer } from './conversationEntryDraftModel';
 import './BuiltinAiProjectConversations.css';
 
-export function BuiltinAiProjectConversations({ active = true, conversationStates, requestKey = '', draftRequestKey = '', requestDraft = false, workItemRequest, chooseUniqueProject = false, projectId, workspacePath: requestedPath, sessionId, actionTarget, messageSequence, onProjectChange, onOpenWorkflowRun, onManageSkills, onManageProject, onBackToProjectActivity, onLocationChange }: {
+export function BuiltinAiProjectConversations({ active = true, conversationStates, requestKey = '', draftRequestKey = '', requestDraft = false, workItemRequest, chooseUniqueProject = false, projectId, workspacePath: requestedPath, sessionId, actionTarget, messageSequence, onProjectChange, onOpenWorkflowRun, onOpenMission, onManageSkills, onManageProject, onBackToProjectActivity, onLocationChange }: {
   active?: boolean;
   conversationStates?: ConversationWorkSnapshot | null;
   requestKey?: string;
@@ -28,6 +28,7 @@ export function BuiltinAiProjectConversations({ active = true, conversationState
   chooseUniqueProject?: boolean;
   projectId: string;
   messageSequence?: number;
+  onOpenMission?: (id: string) => void;
   workspacePath?: string;
   sessionId?: string;
   actionTarget?: ConversationActionTarget;
@@ -291,6 +292,7 @@ export function BuiltinAiProjectConversations({ active = true, conversationState
         }}
         onRevealResult={(path, sessionId) => managedSessions.revealResult(sessionId, path).then(() => undefined)}
         onOpenWorkflowRun={onOpenWorkflowRun}
+        onOpenMission={onOpenMission}
         onManageSkills={onManageSkills}
         onLocationChange={onLocationChange}
         onAddDirectory={() => void openFolder()}

@@ -135,6 +135,7 @@ export type ManagedTurnState = {
 export type ManagedEventPage = { events: ManagedEvent[]; cursor: string; previous_cursor: string; has_more: boolean; has_previous: boolean; head_sequence: number; history_revision?: number; turn_state: ManagedTurnState; preview?: ManagedPreview | null };
 export type ManagedMessageMatch = { session_id: string; sequence: number; title: string; snippet: string; project_id?: string | null };
 export type ManagedMessageMatches = { matches: ManagedMessageMatch[]; next_before: number | null };
+export type ConversationHandoffContext = { session_id: string; history_revision: number; through: number; text: string };
 export type ManagedExecutorBinding = {
   schema_version: 'session_executor.v1';
   instance: {
@@ -308,7 +309,8 @@ export const managedSessions = {
     call('service.apply', { session_id, item_id, revision }),
   onServiceDirectoryChange: (refresh: () => void) => listen('himind:ai-service-directory-changed', refresh),
   contextUsage: (session_id: string) => call<{ usage: ManagedContextUsage | null }>('commands.context', { session_id }),
-  compact: (session_id: string, request_id: string) => call<ManagedReceipt>('commands.compact', { session_id, request_id }),
+  compact: (session_id: string, request_id: string, history_revision?: number) =>
+    call<ManagedReceipt>('commands.compact', { session_id, request_id, history_revision }),
   acpCommands: (session_id: string) => call<ManagedAcpCommand[]>('commands.acp.list', { session_id }),
   runAcpCommand: (session_id: string, request_id: string, content: string, catalog_revision: string, model_id?: string) =>
     call<ManagedReceipt>('commands.acp.run', { session_id, request_id, content, catalog_revision, model_id }),
@@ -429,6 +431,11 @@ export const managedSessions = {
     call<ManagedMessageMatches>('messages.search.session', { session_id, query, history_revision, before }),
   conversationTurns: (session_id: string, history_revision: number, before?: number) =>
     call<ManagedMessageMatches>('messages.search.session', { session_id, history_revision, before }),
+  handoffContext: (session_id: string, boundary?: { sequence: number; turn: string }) =>
+    call<ConversationHandoffContext>('context.handoff', { session_id, before: boundary && [boundary.sequence, boundary.turn] }),
+  workspaceWriter: (session_id: string) => call<
+    { state: 'free' | 'occupied' } | { state: 'conversation'; session: ManagedSession } | { state: 'mission'; mission_id: string; title: string }
+  >('workspace.writer', { session_id }),
   reconcile: (session_id: string) => call<{ reconciliation?: { native_session_verified?: boolean } }>('reconcile', { session_id }),
   interrupt: (session_id: string, expected_turn_id?: string) => call<unknown>('interrupt', { session_id, expected_turn_id }),
   request: (request_id: string, reconcile = false) => call<ManagedRequestState>(reconcile ? 'request.reconcile' : 'request.get', { request_id }),

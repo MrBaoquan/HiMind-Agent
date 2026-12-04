@@ -2001,7 +2001,13 @@ fn handler_with_runtime(
                 let writable = write_leases
                     .lock()
                     .map_err(|_| "CODEX_SESSION_LOCK_FAILED")?
-                    .reserve(&workspace, native, request_id, access)?;
+                    .reserve(
+                        &workspace,
+                        native,
+                        request_id,
+                        access,
+                        personal.is_none().then_some(session_id),
+                    )?;
                 // A rejected write lease has not submitted a native turn and
                 // must preserve the newly-created thread's empty-history fact.
                 // Once submitted, an uncertain receipt must not restore it.

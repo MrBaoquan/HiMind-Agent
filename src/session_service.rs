@@ -21,7 +21,9 @@ pub(crate) mod service_routes;
 mod settings;
 mod switch_executor;
 pub(crate) use service_routes::desktop_operation as desktop_session_service;
-pub(crate) use switch_executor::{active_desktop_session, selection as select_desktop_executor};
+pub(crate) use switch_executor::{
+    active_desktop_session, desktop_handoff, selection as select_desktop_executor,
+};
 mod snapshots;
 pub(crate) mod workflow_artifacts;
 pub(crate) mod workspace_browser;
@@ -507,6 +509,14 @@ pub(crate) fn compact_conversation(
     session_id: &str,
     request_id: &str,
 ) -> Result<Value, Box<dyn std::error::Error>> {
+    compact_conversation_with_revision(session_id, request_id, None)
+}
+
+pub(crate) fn compact_conversation_with_revision(
+    session_id: &str,
+    request_id: &str,
+    history_revision: Option<u64>,
+) -> Result<Value, Box<dyn std::error::Error>> {
     let reference = managed_reference(session_id)?;
     let ledger = managed_ledger().map_err(std::io::Error::other)?;
     if reference.runtime_provider != crate::runtime::PROVIDER_CODEX
@@ -516,6 +526,11 @@ pub(crate) fn compact_conversation(
         || request_id.starts_with(crate::app::plugin_conversation::REQUEST_PREFIX)
     {
         return Err("SESSION_COMMAND_UNSUPPORTED".into());
+    }
+    if let Some(revision) = history_revision {
+        if ledger.history_revision(session_id)? != revision {
+            return Err("SESSION_SWITCH_HANDOFF_HISTORY_CHANGED".into());
+        }
     }
     let result = requests::enqueue(
         &ledger,

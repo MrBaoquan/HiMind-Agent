@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useState, useRef, useLayoutEffect, useId, type CSSProperties } from 'react';
-import { Activity, AlertCircle, MessageCircle, Search } from 'lucide-react';
+import { Activity, AlertCircle, Bell, BellOff, MessageCircle, Search } from 'lucide-react';
 import { tailPath } from './pathDisplay';
 // 状态图标链吃的是图标数据：同一个图标位在等待/运行/完成之间形变。
 import { CircleAlert, CircleCheck, CircleDashed, Clock, LoaderCircle as loaderIconData } from 'lucide';
@@ -10,7 +10,8 @@ import { PanelSplitter } from '../components/PanelSplitter';
 import { usePanelWidth } from '../components/usePanelWidth';
 import { managedSessions } from '../services/managedSessions';
 import type { NavigationTarget } from '../types';
-import { conversationWorkStatus, projectConversationActions, type ConversationWorkSnapshot, type ConversationWorkState } from '../work/conversationActions';
+import { CONVERSATION_ALERTS_KEY, normalizeConversationAlerts, conversationWorkStatus, projectConversationActions, type ConversationWorkSnapshot, type ConversationWorkState } from '../work/conversationActions';
+import { useNavigationPreference } from '../components/useNavigationPreference';
 import { readConversationReadThrough } from './managedConversationUiState';
 import type { AgentActivityItem, AgentTaskHistoryItem, CurrentTaskStatus } from '../services/agentApi';
 import {
@@ -228,6 +229,7 @@ export function TaskCenterPage({ currentTask, conversationStates, onOpenConversa
   const [error, setError] = useState('');
   const [locatingConversation, setLocatingConversation] = useState('');
   const [conversationIssue, setConversationIssue] = useState('');
+  const conversationAlerts = useNavigationPreference(CONVERSATION_ALERTS_KEY, normalizeConversationAlerts);
   const conversationNavigation = useRef(0);
   useEffect(() => () => { conversationNavigation.current += 1; }, []);
   const [missionId, setMissionId] = useState(initialMissionId || '');
@@ -481,6 +483,13 @@ export function TaskCenterPage({ currentTask, conversationStates, onOpenConversa
         <div className="task-center-filters" role="tablist" aria-label="任务视图">{([{id:'all',label:'全部'},{id:'attention',label:'待我处理'},{id:'running',label:'执行中'},{id:'waiting',label:'等待中'},{id:'ended',label:'已结束'},{id:'unread',label:'未读结果'}] as const)
           .filter(view => view.id !== 'unread' || onOpenConversation).map(v=><button key={v.id} role="tab" aria-selected={context.view===v.id} className={context.view===v.id?'active':''} onClick={()=>update({view:v.id})}>{v.label}<small>{counts[v.id]}</small></button>)}</div>
         </div>
+        {onOpenConversation ? <div className="task-center-toolbar">
+          <button type="button" className="btn btn-icon" aria-label="对话完成与审批提醒" title="对话完成与审批提醒"
+            aria-pressed={conversationAlerts.value} onClick={() => conversationAlerts.update(value => !value)}>
+            {conversationAlerts.value ? <Bell size={16} aria-hidden="true" /> : <BellOff size={16} aria-hidden="true" />}
+          </button>
+          {conversationAlerts.error ? <span role="status">{conversationAlerts.error}</span> : null}
+        </div> : null}
         {activityId && !selectedActivity && !loading && !dashboardHistory?.loading ? <div className="task-center-alert" role="status"><AlertCircle size={16}/><span>这项任务记录暂不可用，可返回来源位置或重新读取。</span>{onBackToSource ? <button className="btn" onClick={onBackToSource}>{sourceBackLabel || '返回来源'}</button> : null}<button className="btn" onClick={() => { void load(); void dashboardHistory?.refresh(); }}>重新读取</button></div> : null}
         {sourceError || catalog.error ? <div className="task-center-alert" role="alert"><AlertCircle size={16}/><span>{sourceError || catalog.error}</span><button className="btn" onClick={()=>{void load();void catalog.refresh();void dashboardHistory?.refresh();}}>重新读取</button></div> : null}
         {conversationIssue ? <p className="task-center-alert" role="alert">{conversationIssue}</p> : null}

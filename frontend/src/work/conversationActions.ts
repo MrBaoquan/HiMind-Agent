@@ -12,6 +12,21 @@ export type ConversationWorkState = {
 export type ConversationWorkSnapshot = {
   schema_version: 'work.actions.v1'; states: ConversationWorkState[]; total: number; complete: boolean; unknown_inputs: number;
 };
+export const CONVERSATION_ALERTS_KEY = 'himind.conversation.alerts.v1';
+export const normalizeConversationAlerts = (value: unknown) => value === true;
+
+export function conversationAlertEntries(snapshot: ConversationWorkSnapshot) {
+  return snapshot.states.flatMap(row => {
+    const session = row.session.session_id;
+    const title = row.title || '对话';
+    const entries = requests(row).filter(request => request.kind === 'approval' && !row.retained_requests)
+      .map(request => ({ key: JSON.stringify([session, request.turn_id, request.id]), session, text: `「${title}」需要审批` }));
+    if (!row.turn_state.active_turn && row.turn_state.outcome === 'turn.completed' && row.turn_state.turn_id) {
+      entries.push({ key: JSON.stringify([session, row.turn_state.turn_id, 'completed']), session, text: `「${title}」有新的回复` });
+    }
+    return entries;
+  });
+}
 export function mergeConversationWork(previous: ConversationWorkSnapshot | null, incoming: ConversationWorkSnapshot): ConversationWorkSnapshot {
   const old = new Map(previous?.states.map(row => [row.session.session_id, row]));
   const states = incoming.states.map(row => {
