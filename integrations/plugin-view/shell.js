@@ -63,17 +63,21 @@ const api = Object.freeze({
     if (signal?.aborted) throw new DOMException('Aborted', 'AbortError');
     const requestId = typeof crypto.randomUUID === 'function' ? crypto.randomUUID()
       : 'request_' + Array.from(crypto.getRandomValues(new Uint8Array(16)),byte=>byte.toString(16).padStart(2,'0')).join('');
-    let settled = false;
-    const cancel = () => { if (!settled) void bridge('cancel_plugin_view_capability', {requestId}).catch(() => {}); };
-    signal?.addEventListener('abort', cancel, {once:true});
+    const call = () => bridge('invoke_plugin_view_capability', {capabilityId, input, requestId});
+    if (!signal) return call();
+
+    let cancel;
+    const aborted = new Promise((_, reject) => {
+      cancel = () => {
+        reject(new DOMException('Aborted', 'AbortError'));
+        void Promise.resolve().then(() => bridge('cancel_plugin_view_capability', {requestId})).catch(() => {});
+      };
+    });
+    signal.addEventListener('abort', cancel, {once:true});
     try {
-      const result = await bridge('invoke_plugin_view_capability', {capabilityId, input, requestId});
-      if (signal?.aborted) throw new DOMException('Aborted', 'AbortError');
-      return result;
-    } catch (error) {
-      if (signal?.aborted) throw new DOMException('Aborted', 'AbortError');
-      throw error;
-    } finally { settled = true; signal?.removeEventListener('abort', cancel); }
+      // The native request stays observed after local abort, including its late rejection.
+      return await Promise.race([call(), aborted]);
+    } finally { signal.removeEventListener('abort', cancel); }
   },
   async watchJob({capabilityId, input, onChange, signal}) {
     let cursor = 0;
