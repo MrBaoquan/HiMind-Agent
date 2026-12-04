@@ -277,6 +277,18 @@ mod tests {
             changed.plugin("com.test.snapshot").unwrap().permissions,
             vec!["bbb"]
         );
+        let stale_authorization = invoke_plugin_capability_for_item(
+            first.owner("snapshot.read").unwrap(),
+            "snapshot.read",
+            json!({}),
+            None,
+            &[],
+        )
+        .unwrap_err();
+        assert_eq!(
+            stale_authorization.to_string(),
+            "plugin registry changed while queued; retry authorization"
+        );
         fs::write(plugin.parent().unwrap().join("disabled"), b"").unwrap();
         assert!(get().unwrap().owner("snapshot.read").is_none());
         fs::remove_file(plugin.parent().unwrap().join("disabled")).unwrap();

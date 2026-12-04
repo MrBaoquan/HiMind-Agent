@@ -28,8 +28,9 @@ use crate::business_integration::{
 use crate::capability::dashboard_catalog::DashboardCatalogProvider;
 use crate::capability::execution::CapabilityExecutionContext;
 use crate::capability::plugin::{
-    find_plugin, invoke_plugin_capability, invoke_plugin_capability_for_plugin, performance::Trace,
-    registry_json_for_control_plane, scan_plugins,
+    find_plugin, invoke_plugin_capability_for_item, performance::Trace,
+    registry_json_for_control_plane, registry_snapshot::Snapshot as PluginSnapshot,
+    PluginRegistryItem,
 };
 use crate::capability::software_distribution::{
     attach_inspection_receipt, consume_inspection_receipt, verify_inspection_receipt,
@@ -89,8 +90,12 @@ struct RegistryCache {
     revision: u64,
     epoch: u64,
     refreshed_at: Option<Instant>,
-    registry: Option<BTreeMap<String, CapabilityRegistration>>,
-    plugin_snapshot: Option<Arc<crate::capability::plugin::registry_snapshot::Snapshot>>,
+    catalog: Option<Arc<CapabilityCatalog>>,
+}
+
+struct CapabilityCatalog {
+    registrations: BTreeMap<String, CapabilityRegistration>,
+    plugins: Arc<PluginSnapshot>,
 }
 
 #[derive(Clone)]
@@ -601,7 +606,7 @@ impl CapabilityGateway {
         if let Ok(mut cache) = self.registry_cache.lock() {
             cache.revision = cache.revision.wrapping_add(1);
             cache.refreshed_at = None;
-            cache.registry = None;
+            cache.catalog = None;
         }
     }
 
@@ -641,7 +646,8 @@ impl CapabilityGateway {
                 continue;
             }
             return Ok(registry
-                .into_values()
+                .registrations
+                .values()
                 .filter(|registration| {
                     let visible_for_mode = control_plane_available
                         || registration
@@ -675,7 +681,7 @@ impl CapabilityGateway {
                     true
                 })
                 .map(|registration| {
-                    let mut descriptor = registration.descriptor;
+                    let mut descriptor = registration.descriptor.clone();
                     annotate_business_exhibit_id_contract(&mut descriptor);
                     descriptor
                 })
@@ -837,7 +843,7 @@ impl CapabilityGateway {
         }))
     }
 
-    fn registry(&self) -> Result<BTreeMap<String, CapabilityRegistration>, Box<dyn Error>> {
+    fn registry(&self) -> Result<Arc<CapabilityCatalog>, Box<dyn Error>> {
         let mut trace = Trace::new("plugin.gateway.registry", "", "");
         loop {
             let plugin_snapshot = crate::capability::plugin::registry_snapshot()?;
@@ -861,16 +867,15 @@ impl CapabilityGateway {
                     .refreshed_at
                     .is_some_and(|refreshed_at| refreshed_at.elapsed() < REGISTRY_CACHE_TTL)
                     && epoch_current
-                    && cache
-                        .plugin_snapshot
-                        .as_ref()
-                        .is_some_and(|previous| Arc::ptr_eq(previous, &plugin_snapshot))
                 {
-                    if let Some(registry) = cache.registry.as_ref() {
-                        let registry = registry.clone();
+                    if let Some(catalog) = cache
+                        .catalog
+                        .as_ref()
+                        .filter(|catalog| Arc::ptr_eq(&catalog.plugins, &plugin_snapshot))
+                    {
                         trace.mark("cache_lookup");
                         trace.outcome("hit");
-                        return Ok(registry);
+                        return Ok(catalog.clone());
                     }
                 }
                 cache.revision
@@ -880,7 +885,7 @@ impl CapabilityGateway {
             // slow. Never hold the cache lock during that work. A revision
             // guard prevents an older concurrent build from overwriting a
             // newer invalidated catalog.
-            let registry = self.build_registry()?;
+            let registrations = self.build_registry_from_snapshot(Some(&plugin_snapshot))?;
             trace.mark("catalog_build");
             if !Arc::ptr_eq(
                 &plugin_snapshot,
@@ -897,22 +902,23 @@ impl CapabilityGateway {
             }
             cache.epoch = CAPABILITY_DISCOVERY_EPOCH.load(Ordering::Acquire);
             cache.refreshed_at = Some(Instant::now());
-            cache.registry = Some(registry.clone());
-            cache.plugin_snapshot = Some(plugin_snapshot);
+            let catalog = Arc::new(CapabilityCatalog {
+                registrations,
+                plugins: plugin_snapshot,
+            });
+            cache.catalog = Some(catalog.clone());
             trace.outcome("rebuilt");
-            return Ok(registry);
+            return Ok(catalog);
         }
     }
 
     fn cached_capability_count(&self) -> Option<usize> {
-        self.registry_cache
-            .lock()
-            .ok()
-            .and_then(|cache| cache.registry.as_ref().map(BTreeMap::len))
-    }
-
-    fn build_registry(&self) -> Result<BTreeMap<String, CapabilityRegistration>, Box<dyn Error>> {
-        self.build_registry_scoped(true)
+        self.registry_cache.lock().ok().and_then(|cache| {
+            cache
+                .catalog
+                .as_ref()
+                .map(|catalog| catalog.registrations.len())
+        })
     }
 
     /// 内核内置能力 ID。
@@ -920,12 +926,15 @@ impl CapabilityGateway {
     /// 创作期冲突预检要回答「内核已经占用了哪些 ID」，但不能为此重建整张注册表：
     /// 重建会连带发现下游 MCP 与业务目录，用户侧 MCP 故障不该让插件创作测试失败。
     pub(crate) fn builtin_capability_ids(&self) -> Result<BTreeSet<String>, Box<dyn Error>> {
-        Ok(self.build_registry_scoped(false)?.into_keys().collect())
+        Ok(self
+            .build_registry_from_snapshot(None)?
+            .into_keys()
+            .collect())
     }
 
-    fn build_registry_scoped(
+    fn build_registry_from_snapshot(
         &self,
-        include_dynamic_providers: bool,
+        plugin_snapshot: Option<&PluginSnapshot>,
     ) -> Result<BTreeMap<String, CapabilityRegistration>, Box<dyn Error>> {
         let mut registry = BTreeMap::new();
         let ai_client_targets = crate::app::ai_provider_import::known_adapter_ids();
@@ -4617,31 +4626,30 @@ impl CapabilityGateway {
             insert_registration(&mut registry, item)?;
         }
 
-        if !include_dynamic_providers {
+        let Some(plugin_snapshot) = plugin_snapshot else {
             return Ok(registry);
-        }
+        };
 
-        if let Ok(plugins) = scan_plugins() {
-            for plugin in plugins
-                .into_iter()
-                .filter(|item| item.enabled && item.runtime == "process-jsonrpc-stdio")
-            {
-                let mut conflicts = Vec::new();
-                for capability in &plugin.capabilities {
-                    let availability = plugin_capability_availability(&plugin, capability);
-                    register_plugin_capability(
-                        &mut registry,
-                        &plugin.id,
-                        &plugin.version,
-                        &plugin.package_role,
-                        availability,
-                        capability,
-                        &mut conflicts,
-                    );
-                }
-                for conflict in conflicts {
-                    crate::capability::plugin::record_capability_conflict(&plugin, &conflict);
-                }
+        for plugin in plugin_snapshot
+            .items
+            .iter()
+            .filter(|item| item.enabled && item.runtime == "process-jsonrpc-stdio")
+        {
+            let mut conflicts = Vec::new();
+            for capability in &plugin.capabilities {
+                let availability = plugin_capability_availability(plugin, capability);
+                register_plugin_capability(
+                    &mut registry,
+                    &plugin.id,
+                    &plugin.version,
+                    &plugin.package_role,
+                    availability,
+                    capability,
+                    &mut conflicts,
+                );
+            }
+            for conflict in conflicts {
+                crate::capability::plugin::record_capability_conflict(plugin, &conflict);
             }
         }
         // User-managed MCP servers are discovered lazily and projected into
@@ -4958,7 +4966,10 @@ impl CapabilityGateway {
         let local_audio_configured = matches!(
             local_audio_capability,
             Some("audio.speech") | Some("audio.transcribe")
-        ) && self.registry()?.contains_key(original_capability_id)
+        ) && self
+            .registry()?
+            .registrations
+            .contains_key(original_capability_id)
             && local_audio_capability.is_some_and(|capability| {
                 crate::store::ai_services::media_capability_configured(capability).unwrap_or(false)
             });
@@ -5000,20 +5011,25 @@ impl CapabilityGateway {
                 "展项模板写入必须由 Dashboard 创建的 Edge 前置任务释放后执行；请通过展项仓库初始化任务发起".into(),
             );
         }
-        let registration = self
-            .registry()?
-            .remove(capability_id)
+        let catalog = self.registry()?;
+        let registration = catalog
+            .registrations
+            .get(capability_id)
+            .cloned()
             .ok_or_else(|| format!("capability not found: {capability_id}"))?;
+        let plugin_snapshot = catalog.plugins.clone();
+        drop(catalog);
         trace.mark("registration");
-        if let Some(snapshot) = self.business_provider.catalog_snapshot() {
-            if is_business_integration_handler(&registration.handler)
-                && !snapshot.items.iter().any(|item| item.id == capability_id)
-            {
-                return Err(format!(
-                    "capability not available in Dashboard catalog: {capability_id}"
-                )
-                .into());
-            }
+        crate::capability::plugin::scheduler::check_cancelled()?;
+        if is_business_integration_handler(&registration.handler)
+            && self
+                .business_provider
+                .catalog_snapshot()
+                .is_some_and(|snapshot| !snapshot.items.iter().any(|item| item.id == capability_id))
+        {
+            return Err(
+                format!("capability not available in Dashboard catalog: {capability_id}").into(),
+            );
         }
         if matches!(
             registration.descriptor.availability,
@@ -7153,8 +7169,21 @@ impl CapabilityGateway {
             CapabilityHandler::MediaJobCancelLocal => crate::app::local_video::job_cancel(&input),
             CapabilityHandler::PluginCapability(id) => {
                 validate_mcp_capability_workspace(context, &id, &input)?;
+                // Policy, broker grants and dispatch come from the same validated
+                // catalog. The process layer revalidates after queue admission.
+                crate::capability::plugin::scheduler::check_cancelled()?;
+                let plugin_id = registration
+                    .descriptor
+                    .source
+                    .strip_prefix("plugin:")
+                    .or_else(|| registration.descriptor.source.strip_prefix("app:"))
+                    .ok_or("plugin capability registration has no owner")?;
+                let plugin = plugin_snapshot
+                    .plugin(plugin_id)
+                    .filter(|item| item.enabled && item.runtime == "process-jsonrpc-stdio")
+                    .ok_or_else(|| format!("plugin capability not found: {id}"))?;
                 let (_capability_broker, mut capability_env) =
-                    self.capability_broker_env(context, &id)?;
+                    self.capability_broker_env(context, plugin, &id)?;
                 trace.mark("broker");
                 if prepared_binding.is_some() {
                     capability_env.push((
@@ -7167,7 +7196,8 @@ impl CapabilityGateway {
                     .map(|b| b.execution_lock())
                     .transpose()?;
                 let invoke = || {
-                    invoke_plugin_capability(
+                    invoke_plugin_capability_for_item(
+                        plugin,
                         &id,
                         input.clone(),
                         self.trusted_dashboard_url().as_deref(),
@@ -8434,9 +8464,9 @@ impl CapabilityGateway {
         let params = input.get("input").cloned().unwrap_or_else(|| json!({}));
         validate_mcp_capability_workspace(context, capability_id, &params)?;
         let (_capability_broker, capability_env) =
-            self.capability_broker_env(context, capability_id)?;
-        let output = invoke_plugin_capability_for_plugin(
-            &plugin.id,
+            self.capability_broker_env(context, plugin, capability_id)?;
+        let output = invoke_plugin_capability_for_item(
+            plugin,
             capability_id,
             params.clone(),
             self.trusted_dashboard_url().as_deref(),
@@ -8448,6 +8478,7 @@ impl CapabilityGateway {
     fn capability_broker_env(
         &self,
         context: &InvocationContext,
+        plugin: &PluginRegistryItem,
         capability_id: &str,
     ) -> Result<
         (
@@ -8456,10 +8487,6 @@ impl CapabilityGateway {
         ),
         Box<dyn Error>,
     > {
-        let snapshot = crate::capability::plugin::registry_snapshot()?;
-        let Some(plugin) = snapshot.owner(capability_id) else {
-            return Ok((None, Vec::new()));
-        };
         if plugin.capability_dependencies.is_empty() {
             return Ok((None, Vec::new()));
         }
@@ -11595,7 +11622,7 @@ mod tests {
             Options::from_env(),
             Arc::new(Mutex::new(LocalWorkerStatus::default())),
         );
-        let registry = gateway.build_registry_scoped(false).unwrap();
+        let registry = gateway.build_registry_from_snapshot(None).unwrap();
         let item = registry.get("mission.result.resolve").unwrap();
         assert_eq!(item.descriptor.availability, CapabilityAvailability::Local);
         assert_eq!(item.descriptor.risk_level, "read_only");
@@ -11631,7 +11658,7 @@ mod tests {
             Options::from_env(),
             Arc::new(Mutex::new(LocalWorkerStatus::default())),
         );
-        let registry = gateway.build_registry_scoped(false).unwrap();
+        let registry = gateway.build_registry_from_snapshot(None).unwrap();
         let schema = &registry
             .get("schedule.mission.authorization.request")
             .unwrap()
@@ -11679,7 +11706,7 @@ mod tests {
             Options::from_env(),
             Arc::new(Mutex::new(LocalWorkerStatus::default())),
         );
-        let registry = gateway.build_registry_scoped(false).unwrap();
+        let registry = gateway.build_registry_from_snapshot(None).unwrap();
         for (id, handler, risk_level, approval_required) in [
             (
                 "extension.expert.list",
@@ -11729,7 +11756,7 @@ mod tests {
             Options::from_env(),
             Arc::new(Mutex::new(LocalWorkerStatus::default())),
         );
-        let registry = gateway.build_registry_scoped(false).unwrap();
+        let registry = gateway.build_registry_from_snapshot(None).unwrap();
         for (id, valid) in [
             ("extension.expert.list", json!({})),
             (
@@ -11786,7 +11813,7 @@ mod tests {
             Options::from_env(),
             Arc::new(Mutex::new(LocalWorkerStatus::default())),
         );
-        let registry = gateway.build_registry_scoped(false).unwrap();
+        let registry = gateway.build_registry_from_snapshot(None).unwrap();
         for id in ["mission.intent.create", "mission.handoff.create"] {
             let schema = &registry.get(id).unwrap().descriptor.input_schema;
             let mut input = json!({
@@ -11833,7 +11860,7 @@ mod tests {
             Options::from_env(),
             Arc::new(Mutex::new(LocalWorkerStatus::default())),
         );
-        let registry = gateway.build_registry_scoped(false).unwrap();
+        let registry = gateway.build_registry_from_snapshot(None).unwrap();
         let desktop = InvocationContext::tauri();
         let claimed = json!({
             "session_id":"managed:00000000-0000-4000-8000-000000000000",
@@ -11954,7 +11981,7 @@ mod tests {
             Options::from_env(),
             Arc::new(Mutex::new(LocalWorkerStatus::default())),
         );
-        let registry = gateway.build_registry_scoped(false).unwrap();
+        let registry = gateway.build_registry_from_snapshot(None).unwrap();
         let registration = registry.get("mission.attempt.history").unwrap();
         assert!(matches!(
             registration.handler,
@@ -12060,7 +12087,7 @@ mod tests {
             Options::from_env(),
             Arc::new(Mutex::new(LocalWorkerStatus::default())),
         );
-        let registry = gateway.build_registry_scoped(false).unwrap();
+        let registry = gateway.build_registry_from_snapshot(None).unwrap();
         let registration = registry.get("mission.attempt.abandon").unwrap();
         let d = &registration.descriptor;
         assert!(matches!(
@@ -12150,7 +12177,7 @@ mod tests {
             Options::from_env(),
             Arc::new(Mutex::new(LocalWorkerStatus::default())),
         );
-        let registry = gateway.build_registry_scoped(false).unwrap();
+        let registry = gateway.build_registry_from_snapshot(None).unwrap();
         let registration = registry.get("mission.attempt.takeover").unwrap();
         assert!(matches!(
             registration.handler,
@@ -12254,7 +12281,7 @@ mod tests {
             Options::from_env(),
             Arc::new(Mutex::new(LocalWorkerStatus::default())),
         );
-        let registry = gateway.build_registry_scoped(false).unwrap();
+        let registry = gateway.build_registry_from_snapshot(None).unwrap();
         let registration = registry.get("mission.task.cancel-pending").unwrap();
         assert!(matches!(
             registration.handler,
@@ -12306,7 +12333,7 @@ mod tests {
             Options::from_env(),
             Arc::new(Mutex::new(LocalWorkerStatus::default())),
         );
-        let registry = gateway.build_registry_scoped(false).unwrap();
+        let registry = gateway.build_registry_from_snapshot(None).unwrap();
         let registration = registry.get("mission.follow-up.add").unwrap();
         assert!(matches!(
             registration.handler,
@@ -12449,7 +12476,7 @@ mod tests {
             Options::from_env(),
             Arc::new(Mutex::new(LocalWorkerStatus::default())),
         );
-        let registry = gateway.build_registry_scoped(false).unwrap();
+        let registry = gateway.build_registry_from_snapshot(None).unwrap();
         let registration = registry.get("mission.feedback.submit").unwrap();
         assert!(matches!(
             registration.handler,
@@ -12513,7 +12540,7 @@ mod tests {
             Options::from_env(),
             Arc::new(Mutex::new(LocalWorkerStatus::default())),
         );
-        let registry = gateway.build_registry_scoped(false).unwrap();
+        let registry = gateway.build_registry_from_snapshot(None).unwrap();
         let registration = registry.get("mission.workspace.prepare").unwrap();
         assert!(matches!(
             registration.handler,
@@ -12623,7 +12650,7 @@ mod tests {
             Options::from_env(),
             Arc::new(Mutex::new(LocalWorkerStatus::default())),
         );
-        let registry = gateway.build_registry_scoped(false).unwrap();
+        let registry = gateway.build_registry_from_snapshot(None).unwrap();
         let registration = registry.get("mission.plan.propose").unwrap();
         assert!(matches!(
             registration.handler,
@@ -12821,7 +12848,7 @@ mod tests {
             Options::from_env(),
             Arc::new(Mutex::new(LocalWorkerStatus::default())),
         );
-        let registry = gateway.build_registry_scoped(false).unwrap();
+        let registry = gateway.build_registry_from_snapshot(None).unwrap();
         let registration = registry.get("mission.plan.generate").unwrap();
         assert!(matches!(
             registration.handler,
@@ -13857,7 +13884,8 @@ mod tests {
         options.set_mode(crate::app::runtime_mode::AgentMode::Independent);
         let gateway =
             CapabilityGateway::new(options, Arc::new(Mutex::new(LocalWorkerStatus::default())));
-        let registry = gateway.registry().unwrap();
+        let catalog = gateway.registry().unwrap();
+        let registry = &catalog.registrations;
         let expected = crate::app::ai_provider_import::known_adapter_ids()
             .into_iter()
             .map(str::to_string)
@@ -13890,7 +13918,8 @@ mod tests {
         options.set_mode(crate::app::runtime_mode::AgentMode::Independent);
         let gateway =
             CapabilityGateway::new(options, Arc::new(Mutex::new(LocalWorkerStatus::default())));
-        let registry = gateway.registry().unwrap();
+        let catalog = gateway.registry().unwrap();
+        let registry = &catalog.registrations;
         for (name, risk) in [
             ("ai.client.source.plan", "read_only"),
             ("ai.client.source.apply", "local_write"),
@@ -13920,7 +13949,8 @@ mod tests {
         options.set_mode(crate::app::runtime_mode::AgentMode::Independent);
         let gateway =
             CapabilityGateway::new(options, Arc::new(Mutex::new(LocalWorkerStatus::default())));
-        let registry = gateway.registry().unwrap();
+        let catalog = gateway.registry().unwrap();
+        let registry = &catalog.registrations;
         let targets = crate::app::ai_provider_import::known_adapter_ids()
             .into_iter()
             .map(str::to_string)
@@ -14570,7 +14600,7 @@ mod tests {
         let gateway =
             CapabilityGateway::new(options, Arc::new(Mutex::new(LocalWorkerStatus::default())));
         let registry = gateway
-            .build_registry_scoped(false)
+            .build_registry_from_snapshot(None)
             .expect("builtin capability registry");
 
         // 只校验内核与内建 Provider 的能力；插件能力由插件仓库按同一规范自证。

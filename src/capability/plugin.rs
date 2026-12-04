@@ -2041,7 +2041,7 @@ pub(crate) fn invoke_plugin_capability_for_plugin(
     )
 }
 
-fn invoke_plugin_capability_for_item(
+pub(crate) fn invoke_plugin_capability_for_item(
     plugin: &PluginRegistryItem,
     capability_id: &str,
     input: Value,
