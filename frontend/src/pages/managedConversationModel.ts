@@ -169,6 +169,7 @@ export function managedError(reason: unknown): { message: string; detail: string
     ['SESSION_EXECUTION_ACCESS_CONFLICT', '对话权限不一致，请核对原对话或新建。'],
     ['SESSION_EXECUTION_ACCESS_IMMUTABLE', '已有对话不能切换工具权限，请按所需权限新建对话。'],
     ['CODEX_IMAGE_INVALID', '无法使用这张图片。请选择 PNG 或 JPEG 图片，并确认文件尺寸和分辨率符合限制。'],
+    ['CODEX_IMAGE_SELECTION_LIMIT', '待发送的图片已达本机上限，请先移除其他草稿中的图片。'],
     ['CODEX_IMAGE_INPUT_UNSUPPORTED', '所选模型不支持图片输入。'],
     ['CODEX_IMAGE_MESSAGE_TOO_LONG', '附带图片时，正文和批注最多 16000 字。请缩短内容或移除图片。'],
     ['CODEX_IMAGE_OUTSIDE_WORKSPACE', '图片必须位于当前项目工作区内。'],

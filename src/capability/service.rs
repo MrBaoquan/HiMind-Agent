@@ -6260,7 +6260,8 @@ impl CapabilityGateway {
                     return Err("CLAUDE_FILE_DESKTOP_REQUIRED".into());
                 }
                 if operation == "managed_send"
-                    && input.get("image_grant_id").is_some()
+                    && (input.get("image_grant_id").is_some()
+                        || input.get("image_grant_ids").is_some())
                     && context.source != crate::capability::types::InvocationSource::Tauri
                 {
                     return Err("CODEX_IMAGE_DESKTOP_REQUIRED".into());
@@ -12323,7 +12324,12 @@ mod tests {
                     )
                     .is_err());
                 }
-                for key in ["execution_access", "file_grant_id", "image_grant_id"] {
+                for key in [
+                    "execution_access",
+                    "file_grant_id",
+                    "image_grant_id",
+                    "image_grant_ids",
+                ] {
                     let mut expanded = valid.clone();
                     expanded[key] = json!("not-allowed");
                     assert!(validate_capability_input_schema(

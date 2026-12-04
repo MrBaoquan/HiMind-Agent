@@ -520,14 +520,18 @@ fn first_send(
         .as_str()
         .filter(|message| !message.trim().is_empty())
         .ok_or("SESSION_MESSAGE_INVALID")?;
-    if ["file_grant_id", "image_grant_id", "file_references"]
-        .iter()
-        .any(|key| {
-            input.get(key).is_some_and(|value| {
-                !value.is_null() && !value.as_array().is_some_and(Vec::is_empty)
-            })
-        })
-    {
+    if [
+        "file_grant_id",
+        "image_grant_id",
+        "image_grant_ids",
+        "file_references",
+    ]
+    .iter()
+    .any(|key| {
+        input
+            .get(key)
+            .is_some_and(|value| !value.is_null() && !value.as_array().is_some_and(Vec::is_empty))
+    }) {
         return Err("SESSION_SWITCH_ATTACHMENTS_REQUIRE_RESELECT".into());
     }
     if intent.provider != crate::runtime::PROVIDER_CODEX

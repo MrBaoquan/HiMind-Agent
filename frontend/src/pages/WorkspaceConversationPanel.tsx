@@ -20,6 +20,8 @@ import { ConversationDetailsPopover } from './ConversationDetailsPopover';
 import { ConversationModelMenu } from './ConversationModelMenu';
 import { ConversationTools } from './ConversationTools';
 import { useConversationCommandMenu } from './ConversationCommandMenu';
+import { ConversationPromptSnippets } from './ConversationPromptSnippets';
+import { isConversationDocument, readConversationDocument } from './conversationDocumentImport';
 import { ConversationQuestions } from './ConversationQuestions';
 import { ConversationFind } from './ConversationFind';
 import { ConversationTurnNavigator } from './ConversationTurnNavigator';
@@ -99,7 +101,7 @@ type ComposerSubmission = {
   comments: DiffComment[];
   pages: WebComment[];
   grantId?: string;
-  imageGrantId?: string;
+  imageGrantIds?: readonly string[];
 };
 type Pending = { request_id: string; operation: 'create' | 'send' | 'steer' | 'acp-command' | 'side-chat' | 'native-fork' | 'native-revert'; session_id?: string; expected_turn_id?: string; content?: string; catalog_revision?: string; workspace_root?: string; runtime_provider?: ManagedProvider; runtime_instance_id?: string; project_id?: string; execution_access?: CodexExecutionAccess | ClaudeExecutionAccess; model_id?: string; had_attachments?: boolean; had_references?: boolean; had_diff_comments?: boolean;
   snapshot?: ComposerSubmission;
@@ -121,6 +123,7 @@ function supportsNativeImageInput(provider: ManagedProvider | undefined, reporte
   // The current native grant and request contract is implemented for Codex only.
   return provider === 'personal.codex' && reported === true;
 }
+const maxComposerImages = 4;
 const pendingKey = (project: string) => `workspace-conversation-pending.v1:${project}`;
 function normalizeBookmarks(value: unknown): Record<string, number[]> {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return {};
@@ -274,8 +277,8 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
   const [missingSteerRequest, setMissingSteerRequest] = useState('');
   const [stopRequestedTurn, setStopRequestedTurn] = useState<{session: string; turn: string} | null>(null);
   const [fileGrant, setFileGrant] = useState<{ session: string; value: ManagedFileGrant } | null>(null);
-  const [imageGrant, setImageGrant] = useState<{ session: string; value: ManagedImageGrant } | null>(null);
-  const imageGrantRef = useRef<{ session: string; value: ManagedImageGrant } | null>(null);
+  const [imageGrants, setImageGrants] = useState<Record<string, ManagedImageGrant[]>>({});
+  const imageGrantsRef = useRef(imageGrants);
   const imageRequest = useRef(false);
   const [imageBusy, setImageBusy] = useState(false);
   const [attachmentIssue, setAttachmentIssue] = useState('');
@@ -308,6 +311,7 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
   const [settingsSession, setSettingsSession] = useState(initialSelection?.details ? initialSelection.session.session_id : '');
   const [handoffSource, setHandoffSource] = useState('');
   const [expandedQueueSession, setExpandedQueueSession] = useState<string>();
+  const [showPromptSnippets, setShowPromptSnippets] = useState(false);
   const exportInProgress = useRef(false);
   const [handoffCompaction, setHandoffCompaction] = useState(false);
   const [handoffBoundary, setHandoffBoundary] = useState<{ turn: string; sequence: number }>();
@@ -332,6 +336,8 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
   const [awaitingStart, setAwaitingStart] = useState<{session: string; after: number; request?: string; turn?: string | null} | null>(null);
   const panel = useRef<HTMLElement>(null);
   const draftInput = useRef<HTMLTextAreaElement>(null);
+  const documentPicker = useRef<HTMLInputElement>(null);
+  const documentRead = useRef(false);
   const rowMenuElement = useRef<HTMLDivElement>(null);
   const actionOrigin = useRef<HTMLElement>(null);
   const pinFocus = useRef<{ sessionId: string; pinned: boolean; trigger: HTMLElement | null }>(null);
@@ -477,7 +483,8 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
     return () => observer.disconnect();
   }, [startInHistory]);
   const selectedGrant = fileGrant?.session === selectedId ? fileGrant?.value : undefined;
-  const selectedImage = imageGrant?.session === selectedId ? imageGrant?.value : undefined;
+  const selectedImages = selectedId ? imageGrants[selectedId] ?? [] : [];
+  const selectedImage = selectedImages[0];
   const pendingCreate = pending.find(request => request.operation === 'create' && !request.recovery);
   const pendingPath = pendingCreate && paths.find(item => conversationPathKey(item.path) === conversationPathKey(pendingCreate.workspace_root))?.path;
   const currentPath = pendingPath || (paths.some(item => item.path === path) ? path : paths[0]?.path || '');
@@ -699,19 +706,18 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
     setRevertEdit(undefined);
     setHandoffSource(value => value === selectedId ? value : '');
     setArtifactPicker(value => value?.source.session_id === selectedId ? value : null);
-    const held = imageGrantRef.current;
-    if (held && held.session !== selectedId) {
-      imageGrantRef.current = null;
-      setImageGrant(null);
-      void managedSessions.releaseImage(held.session, held.value.id).catch(() => {});
-    }
   }, [selectedId]);
 
   useEffect(() => { alive.current = true; return () => { alive.current = false; }; }, []);
   useEffect(() => () => {
-    const held = imageGrantRef.current;
-    if (held) void managedSessions.releaseImage(held.session, held.value.id).catch(() => {});
-  }, []);
+    const pendingImageIds = new Set(readPending(projectId).filter(request => !request.recovery)
+      .flatMap(request => request.snapshot?.imageGrantIds ?? []));
+    for (const [session, images] of Object.entries(imageGrantsRef.current)) {
+      for (const image of images) {
+        if (!pendingImageIds.has(image.id)) void managedSessions.releaseImage(session, image.id).catch(() => {});
+      }
+    }
+  }, [projectId]);
   useEffect(() => {
     if (path !== currentPath) setPath(currentPath);
   }, [path, currentPath]);
@@ -914,7 +920,7 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
     }
   }
 
-  function captureSubmission(key: string, content: string, grantId?: string, imageGrantId?: string): ComposerSubmission {
+  function captureSubmission(key: string, content: string, grantId?: string, imageGrantIds?: readonly string[]): ComposerSubmission {
     const state = uiState.current;
     return {
       text: content,
@@ -922,7 +928,7 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
       skills: state?.draftSkills?.[key] ?? [],
       comments: state?.draftDiffComments?.[key] ?? [],
       pages: state?.draftWebComments?.[key] ?? [],
-      grantId, imageGrantId,
+      grantId, imageGrantIds,
     };
   }
 
@@ -1498,11 +1504,10 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
       return true;
     }
     if (operation === 'send') {
-      const held = imageGrantRef.current;
-      if (request.snapshot?.imageGrantId && held?.session === receipt.session.session_id
-        && held.value.id === request.snapshot.imageGrantId) {
-        imageGrantRef.current = null;
-        setImageGrant(null);
+      if (request.snapshot?.imageGrantIds?.length) {
+        const session = receipt.session.session_id;
+        storeImageGrants(session, (imageGrantsRef.current[session] ?? [])
+          .filter(image => !request.snapshot?.imageGrantIds?.includes(image.id)));
       }
       updateUiState(state => ({ ...state,
         lastSubmission: { ...state.lastSubmission, [receipt.session.session_id]: {
@@ -1624,7 +1629,7 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
     if (alive.current && visibleScope() && !readPending(projectId).some(item => item.request_id === request.request_id)) setIssue(issue);
     setSubmittedMessage(current => current?.request === request.request_id ? undefined : current);
   }
-  async function createFromComposer(intent: 'prepare' | 'send' | 'attach' | 'paste', image?: File) {
+  async function createFromComposer(intent: 'prepare' | 'send' | 'attach' | 'paste', images?: File[]) {
     if (selectedId || busy || pendingCreate || catalogIssue || !catalog || !path || path !== currentPath || !managedCreatableProviders.some(id => id === provider)) return;
     if (provider === 'acp.opencode' && !opencodeSelectionReady) return;
     if (intent === 'send' && !firstDraft.trim() && !hasSendableContext) return;
@@ -1667,7 +1672,7 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
         }
         if (request.snapshot) await submitToSession(receipt.session.session_id, request.snapshot,
           request.model_id, provider === 'personal.codex' || provider === 'acp.opencode' ? provider : undefined, request.request_id);
-        if (intent === 'paste' && image) await prepareImage(receipt.session.session_id, image);
+        if (intent === 'paste' && images?.length) await prepareImages(receipt.session.session_id, images);
       }
     } catch (reason) { await showRequestFailure(request, reason); }
     finally { if (alive.current) { setTransportRequest(undefined); setBusy(''); } }
@@ -1716,7 +1721,7 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
     }
     setBusy('发送消息'); setIssue(null); setNotice('');
     try {
-      await sendWithSelectedModel(selected, content, selectedGrant?.id, selectedImage?.id);
+      await sendWithSelectedModel(selected, content, selectedGrant?.id, selectedImages.map(image => image.id));
     }
     finally { if (alive.current) setBusy(''); }
   }
@@ -1735,11 +1740,11 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
     }
     await showRequestFailure(request, reason);
   }
-  async function sendWithSelectedModel(session: ManagedSession, content: string, grantId?: string, imageGrantId?: string) {
+  async function sendWithSelectedModel(session: ManagedSession, content: string, grantId?: string, imageGrantIds?: readonly string[]) {
     const target = session.session_id === selectedId ? pendingExecutor ?? session.runtime_provider : session.runtime_provider;
     const modelId = target === 'personal.claude' ? undefined : sessionModel(session, target);
     const expected = target === 'personal.codex' || target === 'acp.opencode' ? target : undefined;
-    await submitToSession(session.session_id, captureSubmission(session.session_id, content, grantId, imageGrantId), modelId, expected);
+    await submitToSession(session.session_id, captureSubmission(session.session_id, content, grantId, imageGrantIds), modelId, expected);
   }
   function validSubmissionText(text: string) {
     if (text.length <= 32_000 && new TextEncoder().encode(text).length <= 128 * 1024) return true;
@@ -1749,7 +1754,8 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
   async function submitToSession(sessionId: string, snapshot: ComposerSubmission, modelId?: string,
     expectedProvider?: ManagedProvider, replaceRecovery?: string) {
     if (executorMutation.current === sessionId) return;
-    const { text: content, files, skills, comments, pages, grantId, imageGrantId } = snapshot;
+    const { text: content, files, skills, comments, pages, grantId, imageGrantIds } = snapshot;
+    const hasImages = Boolean(imageGrantIds?.length);
     const target = expectedProvider ?? (status?.session.session_id === sessionId ? status.session.runtime_provider : undefined);
     if (skills?.length && target && target !== 'personal.codex') {
       setNotice('目标执行器无法接收 Codex 技能引用。请核对草稿中的技能后再发送。');
@@ -1761,7 +1767,7 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
       operation: 'send', request_id: crypto.randomUUID(), session_id: sessionId, content,
       snapshot, consumedDraft: !replaceRecovery && (uiState.current?.drafts[sessionId] ?? '') === content,
       ...(modelId ? { model_id: modelId } : {}),
-      ...(grantId || imageGrantId ? { had_attachments: true } : {}),
+      ...(grantId || hasImages ? { had_attachments: true } : {}),
       ...(files?.length || skills?.length || comments.length || pages.length ? { had_references: true } : {}),
       ...(comments.length || pages.length ? { had_diff_comments: true } : {}),
     };
@@ -1770,18 +1776,18 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
       consumeComposerText(request, 'drafts', sessionId);
       if (!replaceRecovery) clearSubmissionReferences(sessionId, snapshot);
       setTransportRequest(request);
-      if ((sessionId !== selectedId || !inProgress) && (submittedText.trim() || imageGrantId)) {
+      if ((sessionId !== selectedId || !inProgress) && (submittedText.trim() || hasImages)) {
         setSubmittedMessage({ session: sessionId, request: request.request_id, after: sessionId === selectedId
           ? selectedEvents[selectedEvents.length - 1]?.sequence ?? 0 : 0, text: content.trim() || submittedText,
-          sentText: submittedText, image: Boolean(imageGrantId) });
+          sentText: submittedText, image: hasImages });
       }
       if (sessionId === selectedId) latestMessages();
       if (grantId) setFileGrant(null);
-      if (!accepted(await managedSessions.send(sessionId, submittedText, request.request_id, grantId, imageGrantId, modelId,
+      if (!accepted(await managedSessions.send(sessionId, submittedText, request.request_id, grantId, imageGrantIds, modelId,
         files, skills, expectedProvider), request)) setSubmittedMessage(current => current?.request === request.request_id ? undefined : current);
     } catch (reason) {
       const problem = managedError(reason);
-      if (imageGrantId && /\bCODEX_IMAGE_(SELECTION_EXPIRED|INVALID|MESSAGE_TOO_LONG|DESKTOP_REQUIRED)\b/.test(problem.detail)) {
+      if (hasImages && /\bCODEX_IMAGE_(SELECTION_EXPIRED|INVALID|MESSAGE_TOO_LONG|DESKTOP_REQUIRED)\b/.test(problem.detail)) {
         setSubmittedMessage(current => current?.request === request.request_id ? undefined : current);
         keepForRecovery(request);
         if (alive.current) setAttachmentIssue(problem.message);
@@ -1924,16 +1930,14 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
     setImageBusy(true);
     setAttachmentIssue('');
     try {
-      const grant = await managedSessions.restoreImage(item);
+      const grants = await managedSessions.restoreImage(item);
       const session = item.session_id;
       if (!alive.current || (sidePane?.session.session_id ?? uiState.current?.selectedSessionId) !== session
         || (uiState.current?.drafts[session] ?? '') !== expectedDraft) {
-        void managedSessions.releaseImage(session, grant.id).catch(() => {});
+        releaseImageGrants(session, grants);
         return;
       }
-      const held = { session, value: grant };
-      imageGrantRef.current = held;
-      setImageGrant(held);
+      storeImageGrants(session, grants);
       saveDraft(session, nextDraft);
       setNotice('图文已放回草稿。请选择识图模型，再发送。');
       requestAnimationFrame(() => {
@@ -2027,25 +2031,42 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
       if (alive.current) setBusy('');
     }
   }
-  async function prepareImage(sessionId: string, image?: File) {
+  function storeImageGrants(session: string, grants: ManagedImageGrant[]) {
+    const next = { ...imageGrantsRef.current };
+    if (grants.length) next[session] = grants;
+    else delete next[session];
+    imageGrantsRef.current = next;
+    if (alive.current) setImageGrants(next);
+  }
+  function releaseImageGrants(session: string, grants: readonly ManagedImageGrant[]) {
+    for (const grant of grants) void managedSessions.releaseImage(session, grant.id).catch(() => {});
+  }
+  async function prepareImages(sessionId: string, files?: File[]) {
     if (imageRequest.current) return false;
+    const existing = imageGrantsRef.current[sessionId] ?? [];
+    if (existing.length + (files?.length ?? 1) > maxComposerImages) {
+      setAttachmentIssue('一条消息最多添加 4 张图片。');
+      return false;
+    }
     imageRequest.current = true;
     setImageBusy(true);
     setAttachmentIssue('');
+    const grants: ManagedImageGrant[] = [];
     try {
-      const grant = image ? await managedSessions.pasteImage(sessionId, image) : await managedSessions.selectImage(sessionId);
-      if (grant && alive.current && (sidePane?.session.session_id ?? uiState.current?.selectedSessionId) === sessionId) {
-        const held = { session: sessionId, value: grant };
-        imageGrantRef.current = held;
-        setImageGrant(held);
+      if (files) {
+        for (const file of files) grants.push(await managedSessions.pasteImage(sessionId, file));
+      } else {
+        const grant = await managedSessions.selectImage(sessionId);
+        if (grant) grants.push(grant);
+      }
+      if (grants.length && alive.current && (sidePane?.session.session_id ?? uiState.current?.selectedSessionId) === sessionId) {
+        storeImageGrants(sessionId, [...existing, ...grants]);
         const disclosure = draftInput.current?.form?.querySelector<HTMLDetailsElement>('.workspace-conversation-attachments');
         if (disclosure?.open) {
           disclosure.open = false;
           draftInput.current?.focus({ preventScroll: true });
         }
         return true;
-      } else if (grant) {
-        void managedSessions.releaseImage(sessionId, grant.id).catch(() => {});
       }
     } catch (reason) {
       if (alive.current && (sidePane?.session.session_id ?? uiState.current?.selectedSessionId) === sessionId) setAttachmentIssue(managedError(reason).message);
@@ -2053,17 +2074,18 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
       imageRequest.current = false;
       if (alive.current) setImageBusy(false);
     }
+    releaseImageGrants(sessionId, grants);
     return false;
   }
   function acceptImages(images: File[], source: 'paste' | 'drop') {
-    const recipient = selected?.runtime_provider ?? provider;
+    const recipient = pendingExecutor ?? selected?.runtime_provider ?? provider;
     // Image input is a runtime capability, not an executor name. A fresh
     // session can only be preflighted for providers with a known image path;
     // existing sessions must use the capability reported by the runtime.
     const imageSupported = selected
       ? supportsNativeImageInput(recipient, capabilities?.supports_image_context)
       : supportsNativeImageInput(recipient, recipient === 'personal.codex');
-    if (!imageSupported) {
+    if (!imageSupported || pendingExecutor) {
       setAttachmentIssue(source === 'paste' ? '此会话不能粘贴图片。' : '此会话不能添加图片。');
       return;
     }
@@ -2071,18 +2093,52 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
       setAttachmentIssue('当前无法添加图片，请稍后再试。');
       return;
     }
-    if (images.length !== 1 || !['image/png', 'image/jpeg'].includes(images[0].type)) {
-      setAttachmentIssue(source === 'paste' ? '请一次粘贴一张 PNG 或 JPEG 图片。' : '请一次拖入一张 PNG 或 JPEG 图片。');
+    if (!images.length || images.some(image => !['image/png', 'image/jpeg'].includes(image.type))) {
+      setAttachmentIssue(source === 'paste' ? '请选择 PNG 或 JPEG 图片粘贴。' : '请拖入 PNG 或 JPEG 图片。');
       return;
     }
-    if (selected) void prepareImage(selected.session_id, images[0]);
-    else if (canCreate) void createFromComposer('paste', images[0]);
+    if (selectedImages.length + images.length > maxComposerImages) {
+      setAttachmentIssue('一条消息最多添加 4 张图片。');
+      return;
+    }
+    if (selected) void prepareImages(selected.session_id, images);
+    else if (canCreate) void createFromComposer('paste', images);
   }
   function pasteImage(event: ClipboardEvent<HTMLTextAreaElement>) {
-    const images = Array.from(event.clipboardData.files).filter(file => file.type.startsWith('image/'));
+    const files = Array.from(event.clipboardData.files);
+    if (files.length === 1 && isConversationDocument(files[0])) {
+      event.preventDefault();
+      void importDocument(files[0]);
+      return;
+    }
+    const images = files.filter(file => file.type.startsWith('image/'));
     if (!images.length) return;
     event.preventDefault();
     acceptImages(images, 'paste');
+  }
+  async function importDocument(file: File) {
+    if (retired || selectedDeleted || (!selectedId && !currentPath) || documentRead.current) return;
+    const scope = currentFileDraft.current;
+    const input = draftInput.current;
+    const firstDraftId = conversationDraftKey(currentPath, draftRequestFor(currentPath));
+    const isCurrent = () => alive.current && currentFileDraft.current === scope && draftInput.current === input;
+    documentRead.current = true;
+    setAttachmentIssue('');
+    try {
+      const excerpt = await readConversationDocument(file);
+      if (!isCurrent()) return;
+      const draft = selectedId ? uiState.current?.drafts[selectedId] : uiState.current?.firstDrafts?.[firstDraftId];
+      const combined = retryDraft(draft ?? '', excerpt, true);
+      if (combined.state !== 'ready') throw new Error('导入后超过 32000 字，请先缩短草稿。');
+      if (selectedId) saveDraft(selectedId, combined.content);
+      else saveFirstDraft(currentPath, combined.content);
+      if (!flushDrafts()) throw new Error('暂时无法保存草稿。');
+      input?.focus({ preventScroll: true });
+    } catch (error) {
+      if (isCurrent()) setAttachmentIssue(error instanceof Error ? error.message : '无法读取文档。');
+    } finally {
+      documentRead.current = false;
+    }
   }
   const attachmentDrop = {
     onDragOver(event: React.DragEvent<HTMLElement>) {
@@ -2092,16 +2148,17 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
       if (!event.dataTransfer.types.includes('Files')) return;
       event.preventDefault();
       event.stopPropagation();
-      acceptImages(Array.from(event.dataTransfer.files), 'drop');
+      const files = Array.from(event.dataTransfer.files);
+      if (files.length === 1 && isConversationDocument(files[0])) void importDocument(files[0]);
+      else acceptImages(files, 'drop');
     },
   };
-  async function clearImage() {
-    const held = imageGrantRef.current;
-    imageGrantRef.current = null;
-    setImageGrant(null);
+  function clearImage(image: ManagedImageGrant) {
+    if (!selectedId) return;
+    storeImageGrants(selectedId, selectedImages.filter(other => other.id !== image.id));
     setAttachmentIssue('');
     draftInput.current?.focus({ preventScroll: true });
-    if (held) await managedSessions.releaseImage(held.session, held.value.id).catch(() => {});
+    releaseImageGrants(selectedId, [image]);
   }
   async function reconcilePending(request: Pending, restoreSteer = false) {
     if (busy || reconcilingRequests.current.has(request.request_id)
@@ -3062,9 +3119,13 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
       && status.executor?.state === 'bound' && selected
       && (selected.runtime_provider === 'acp.deepseek-harness' || selected.runtime_provider === 'acp.opencode')
       ? { session: selectedId, providerLabel: providerName(selected.runtime_provider), busy: inProgress || Boolean(pendingDelivery) } : undefined,
+    !retired && !selectedDeleted && (selectedId || canDraftNew) ? {
+      snippets: () => setShowPromptSnippets(true),
+      document: () => documentPicker.current?.click(),
+    } : undefined,
   );
   const closeCommands = commands.close;
-  useEffect(() => { closeCommands(); }, [closeCommands, selectedId, currentPath, active]);
+  useEffect(() => { closeCommands(); setShowPromptSnippets(false); }, [closeCommands, selectedId, currentPath, active]);
   const canCreate = canDraftNew && !busy && !pendingCreate && !catalogIssue && Boolean(catalog) && (provider !== 'acp.opencode' || opencodeSelectionReady);
   const toolSettingsOpen = active && Boolean(selectedId) && settingsSession === selectedId && !historyView;
   const [composerModelSettings, setComposerModelSettings] = useState<{ identity: string; value: ManagedSettings }>();
@@ -3212,8 +3273,8 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
       paths={paths} sidePane={{ session: sideSessions[id], bringReply: bringSideReply }} onRevealResult={onRevealResult} /> : null}
     onBrowserComment={reviewWorkspace && !retired && !selectedDeleted && !pendingDelivery ? addWebComment : undefined}
     onBrowserAttach={selectedId && !selectedDeleted && historyReady && !busy && !waitingForInput && !pendingDelivery
-      && supportsNativeImageInput(selected?.runtime_provider, capabilities?.supports_image_context)
-      ? image => prepareImage(selectedId, image) : undefined}
+      && !pendingExecutor && supportsNativeImageInput(selected?.runtime_provider, capabilities?.supports_image_context)
+      ? image => prepareImages(selectedId, [image]) : undefined}
     onExpand={window.innerWidth > 800 ? toggleReviewExpansion : undefined} onClose={closeReview}
     resources={resources} onOpenWorkflowRun={selectedDeleted ? undefined : onOpenWorkflowRun} /> : null;
   const workspaceTrigger = <button ref={reviewToggle} type="button" className="btn btn-icon conversation-subtle-action conversation-result-toggle"
@@ -3630,6 +3691,21 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
     {active && projectSearch ? <ProjectMessageSearch project={projectId} allAvailable={Boolean(projectNavigation)}
       projectLabels={projectLabels} onClose={() => setProjectSearch(false)}
       onOpen={match => void openProjectMatch(match, Boolean(match.project_id))} /> : null}
+    <input ref={documentPicker} type="file" hidden accept=".txt,.md,.log,.csv,.pdf" onChange={event => {
+      const file = event.currentTarget.files?.[0];
+      event.currentTarget.value = '';
+      if (file) void importDocument(file);
+    }} />
+    {active && showPromptSnippets ? <ConversationPromptSnippets key={projectId} project={projectId}
+      onClose={() => setShowPromptSnippets(false)} onInsert={text => {
+        const current = selectedId ? uiState.current?.drafts[selectedId]
+          : uiState.current?.firstDrafts?.[conversationDraftKey(currentPath, draftRequestFor(currentPath))];
+        const combined = retryDraft(current ?? '', text, true);
+        if (combined.state !== 'ready') return '合并后超过 32000 字，请缩短当前草稿。';
+        if (selectedId) saveDraft(selectedId, combined.content);
+        else saveFirstDraft(currentPath, combined.content);
+        if (!flushDrafts()) return '暂时无法保存草稿。';
+      }} /> : null}
     {active && createSettings && compact ? <ModalSurface className="conversation-settings-drawer" titleId={createSettingsHeadingId} onClose={closeCreateSettings} dismissOnBackdrop>
       <section id={createSettingsId} className="workspace-conversation-settings" aria-labelledby={createSettingsHeadingId}>
         <header className="workspace-conversation-settings-toolbar">
@@ -4021,6 +4097,9 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
                   <span>{serviceCatalog?.groups.find(group => group.id === item.service_route?.service_id)?.name
                     ?? item.service_route.service_id} · {item.service_route.model_id}</span>
                 </div> : null}
+                {item.image_count ? <div className="conversation-inbox-file-references">
+                  <ImagePlus size={13} aria-hidden="true" /><span>{item.image_count} 张图片</span>
+                </div> : null}
                 {item.file_references?.length ? <div className="conversation-inbox-file-references" aria-label="引用的工作区文件">
                   <FileCode2 size={13} aria-hidden="true" /><span title={item.file_references.join('\n')}>{item.file_references.join('、')}</span>
                 </div> : null}
@@ -4053,22 +4132,29 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
             {selectedGrant ? <p role="status">{selectedGrant.writable ? '允许读取及修改' : '只读'}：{selectedGrant.files.join('、')}</p> : null}
             </fieldset>
           </details> : null}
-          {selected && supportsNativeImageInput(selected.runtime_provider, capabilities?.supports_image_context) ? <details className="workspace-conversation-attachments" key={`images:${selectedId}`}>
+          {selected && !pendingExecutor && supportsNativeImageInput(selected.runtime_provider, capabilities?.supports_image_context) ? <details className="workspace-conversation-attachments" key={`images:${selectedId}`}>
             <summary aria-label="添加附件" title="选择图片或直接粘贴截图"><Plus size={20} aria-hidden="true" /></summary>
             <fieldset className="workspace-conversation-files workspace-conversation-images" disabled={Boolean(busy) || imageBusy || Boolean(pendingDelivery) || waitingForInput}>
             <legend>本轮图片上下文</legend>
             <div>
-              <button type="button" className="btn" onClick={() => void prepareImage(selected.session_id)}><ImagePlus size={14} aria-hidden="true" />选择图片</button>
+              <button type="button" className="btn" disabled={selectedImages.length >= maxComposerImages}
+                onClick={() => void prepareImages(selected.session_id)}><ImagePlus size={14} aria-hidden="true" />选择图片</button>
+              <button type="button" className="btn" onClick={() => documentPicker.current?.click()}>
+                <FileCode2 size={14} aria-hidden="true" />导入文档文本
+              </button>
             </div>
-            {selectedImage ? <p role="status">{selectedImage.name} · 仅随下一条消息发送；执行器可能保留图片历史。</p>
-              : <p>仅 PNG/JPEG；选择范围限当前工作区。也可以直接粘贴截图。</p>}
+            <p>PNG / JPEG · {selectedImages.length}/{maxComposerImages}</p>
             </fieldset>
           </details> : null}
-          {selectedImage ? <div className="workspace-conversation-thumbnail" title={selectedImage.name}>
-            {selectedImage.preview_url?.startsWith('data:image/png;base64,')
-              ? <img src={selectedImage.preview_url} alt={selectedImage.name} width={76} height={68} />
-              : <span className="workspace-conversation-thumbnail-fallback">{selectedImage.name}</span>}
-            <button type="button" aria-label="移除图片" title="移除图片" disabled={imageBusy || Boolean(busy) || Boolean(pendingDelivery)} onClick={() => void clearImage()}><span><X size={13} aria-hidden="true" /></span></button>
+          {selectedImages.length ? <div className="workspace-conversation-thumbnails" role="group" aria-label="本轮图片">
+            {selectedImages.map((image, index) => <div key={image.id} className="workspace-conversation-thumbnail" title={image.name}>
+              {image.preview_url?.startsWith('data:image/png;base64,')
+                ? <img src={image.preview_url} alt={image.name} width={76} height={68} />
+                : <span className="workspace-conversation-thumbnail-fallback">{image.name}</span>}
+              <button type="button" aria-label={selectedImages.length === 1 ? '移除图片' : `移除第 ${index + 1} 张图片`}
+                title={`移除 ${image.name}`} disabled={imageBusy || Boolean(busy) || Boolean(pendingDelivery)}
+                onClick={() => clearImage(image)}><span><X size={13} aria-hidden="true" /></span></button>
+            </div>)}
           </div> : null}
           {fileReferenceChips}
           {diffCommentCards}

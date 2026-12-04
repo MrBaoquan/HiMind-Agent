@@ -148,7 +148,7 @@ function advanceFixtureInbox(id: string) {
   item.turn_id = 'queue-turn-' + item.inbox_id;
   backend.receipts[item.request_id] = { session: backend.sessions.find(session => session.session_id === id)!, request_id: item.request_id, turn_id: item.turn_id, delivery_state: 'accepted' };
   append(id, 'turn.started', item.turn_id);
-  append(id, 'message.user', item.turn_id, item.content);
+  append(id, 'message.user', item.turn_id, item.content, item.image_count ? { image_count: item.image_count } : undefined);
   if (sendRecovery && item.model_id === 'gpt-6-luna') {
     item.state = 'failed';
     (backend.pauses ||= {})[id] = 'failed';
@@ -975,6 +975,7 @@ managedSessions.selectImage = async id => {
   if (new URLSearchParams(location.search).has('image-error')) throw new Error('CODEX_IMAGE_OUTSIDE_WORKSPACE');
   if (new URLSearchParams(location.search).has('image-cancel')) return null;
   const grant = { id: crypto.randomUUID(), name: 'diagram.png' };
+  pastedImages.set(grant.id, id);
   sessionStorage.setItem('fixture-last-selected-image-grant', grant.id);
   return grant;
 };
@@ -991,10 +992,12 @@ managedSessions.releaseImage = async (_id, grant) => {
 managedSessions.restoreImage = async ({ session_id, item_id, revision }) => {
   const item = fixtureInbox(session_id).items.find(row => row.item_id === item_id && row.revision === revision);
   if (item?.state !== 'failed' || !item.image_recoverable) throw new Error('CODEX_IMAGE_SELECTION_EXPIRED');
-  const id = crypto.randomUUID();
-  pastedImages.set(id, session_id);
-  recordImageAction('issued', session_id, id);
-  return { id, name: '截图.png', preview_url: imageRecoveryPreview };
+  return Array.from({ length: item.image_count ?? 1 }, () => {
+    const id = crypto.randomUUID();
+    pastedImages.set(id, session_id);
+    recordImageAction('issued', session_id, id);
+    return { id, name: '截图.png', preview_url: imageRecoveryPreview };
+  });
 };
 managedSessions.pasteImage = async (session, file) => {
   if (!isV03 || backend.sessions.find(row => row.session_id === session)?.runtime_provider !== 'personal.codex'
@@ -1007,16 +1010,11 @@ managedSessions.pasteImage = async (session, file) => {
     reader.readAsDataURL(file);
   });
   const id = crypto.randomUUID();
-  for (const [grant, owner] of pastedImages) {
-    if (owner !== session) continue;
-    pastedImages.delete(grant);
-    recordImageAction('replaced', session, grant);
-  }
   pastedImages.set(id, session);
   recordImageAction('issued', session, id);
   return { id, name: file.type === 'image/png' ? '截图.png' : '截图.jpg', preview_url };
 };
-managedSessions.send = async (id, content, request, grant, imageGrant, model, files, skills) => {
+managedSessions.send = async (id, content, request, grant, imageGrantIds = [], model, files, skills) => {
   const lifecycle: string[] = JSON.parse(sessionStorage.getItem('fixture-model-lifecycle') || '[]');
   lifecycle.push('send'); sessionStorage.setItem('fixture-model-lifecycle', JSON.stringify(lifecycle));
   const attempts = JSON.parse(sessionStorage.getItem('fixture-send-attempts') || '[]');
@@ -1026,15 +1024,17 @@ managedSessions.send = async (id, content, request, grant, imageGrant, model, fi
   if (queueEnabled) {
     const inbox = backend.inbox ||= [];
     const existing = inbox.find(item => item.request_id === request);
-    if (!existing && imageGrant) {
-      if (pastedImages.get(imageGrant) !== id) throw new Error('CODEX_IMAGE_SELECTION_EXPIRED');
-      pastedImages.delete(imageGrant);
-      recordImageAction('consumed', id, imageGrant);
+    if (!existing && imageGrantIds.length) {
+      if (imageGrantIds.some(grantId => pastedImages.get(grantId) !== id)) throw new Error('CODEX_IMAGE_SELECTION_EXPIRED');
+      for (const grantId of imageGrantIds) {
+        pastedImages.delete(grantId);
+        recordImageAction('consumed', id, grantId);
+      }
     }
     const item: ManagedInboxItem = existing || {
       inbox_id: inbox.length + 1, item_id: 'inbox-' + request, request_id: request, session_id: id,
-      content, model_id: model, state: 'queued', revision: 1, editable: !imageGrant, created_at: 1, updated_at: 1,
-      ...(imageGrant ? { had_attachments: true } : {}),
+      content, model_id: model, state: 'queued', revision: 1, editable: !imageGrantIds.length, created_at: 1, updated_at: 1,
+      ...(imageGrantIds.length ? { had_attachments: true, image_count: imageGrantIds.length } : {}),
       ...(files?.length ? { file_references: files.map(file => file.path) } : {}),
       ...(skills?.length ? { skill_references: skills.map(skill => skill.name) } : {}),
     };
@@ -1059,22 +1059,24 @@ managedSessions.send = async (id, content, request, grant, imageGrant, model, fi
     throw new Error('DEEPSEEK_HARNESS_WORKSPACE_WRITE_BUSY');
   }
   sessionStorage.setItem('fixture-last-file-grant', grant || '');
-  sessionStorage.setItem('fixture-last-image-grant', imageGrant || '');
+  sessionStorage.setItem('fixture-last-image-grant', imageGrantIds[0] || '');
   sessionStorage.setItem('fixture-last-sent-model', model || '');
   if (new URLSearchParams(location.search).has('rejected')) {
     rejected.add(request);
     throw new Error('CODEX_THREAD_UNAVAILABLE');
   }
-  if (isV03 && imageGrant) {
-    if (pastedImages.get(imageGrant) !== id) throw new Error('CODEX_IMAGE_GRANT_INVALID');
-    pastedImages.delete(imageGrant);
-    recordImageAction('consumed', id, imageGrant);
+  if (isV03 && imageGrantIds.length) {
+    if (imageGrantIds.some(grantId => pastedImages.get(grantId) !== id)) throw new Error('CODEX_IMAGE_GRANT_INVALID');
+    for (const grantId of imageGrantIds) {
+      pastedImages.delete(grantId);
+      recordImageAction('consumed', id, grantId);
+    }
   }
   const turn = `turn-${backend.events.length + 1}`;
   const scenario = new URLSearchParams(location.search);
   const resultFixture = scenario.has('turn-failure');
   const receipt = { session: backend.sessions.find(session => session.session_id === id)!, request_id: request, turn_id: turn, ...(resultFixture ? { provider_request_id: `provider-${request}` } : {}) };
-  backend.receipts[request] = receipt; append(id, 'turn.started', turn); append(id, 'message.user', turn, content, { ...(imageGrant ? { image_count: 1 } : {}), ...(resultFixture ? { request_id: `provider-${request}` } : {}) });
+  backend.receipts[request] = receipt; append(id, 'turn.started', turn); append(id, 'message.user', turn, content, { ...(imageGrantIds.length ? { image_count: imageGrantIds.length } : {}), ...(resultFixture ? { request_id: `provider-${request}` } : {}) });
   if (streamTiming) {
     const time = (stage: string, sequence?: number) => window.dispatchEvent(new CustomEvent('fixture-stream-timing', { detail: { session: id, stage, sequence } }));
     time('admitted');

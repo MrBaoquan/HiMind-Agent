@@ -258,7 +258,7 @@ export type ManagedServiceCatalog = {
   groups: Array<{ id: string; name: string; models: string[]; protocol: string; codex_compatible: boolean }>;
 };
 
-export type ManagedInboxItem = { service_route?: ManagedServiceRoute | null; inbox_id: number; item_id: string; session_id: string; request_id: string; content: string; model_id?: string | null; editable: boolean; had_attachments?: boolean; image_recoverable?: boolean; file_references?: string[]; skill_references?: string[]; native_command?: 'compact' | 'acp' | null; command_error?: string | null; delivery_error?: string | null; execution_error?: string | null; state: 'queued' | 'dispatching' | 'accepted' | 'running' | 'completed' | 'failed' | 'canceled' | 'delivery_unknown'; revision: number; turn_id?: string | null; steer_request_id?: string; created_at: number; updated_at: number };
+export type ManagedInboxItem = { service_route?: ManagedServiceRoute | null; inbox_id: number; item_id: string; session_id: string; request_id: string; content: string; model_id?: string | null; editable: boolean; had_attachments?: boolean; image_count?: number; image_recoverable?: boolean; file_references?: string[]; skill_references?: string[]; native_command?: 'compact' | 'acp' | null; command_error?: string | null; delivery_error?: string | null; execution_error?: string | null; state: 'queued' | 'dispatching' | 'accepted' | 'running' | 'completed' | 'failed' | 'canceled' | 'delivery_unknown'; revision: number; turn_id?: string | null; steer_request_id?: string; created_at: number; updated_at: number };
 export type ManagedFileGrant = { id: string; files: string[]; writable: boolean };
 export type ManagedImageGrant = { id: string; name: string; preview_url?: string };
 export type ManagedSkill = { id: string; name: string; display_name: string; description: string; scope: 'user' | 'repo' | 'system' | 'admin' };
@@ -395,10 +395,13 @@ export const managedSessions = {
   pasteImage: async (session_id: string, file: File) =>
     call<ManagedImageGrant>('paste_image', { session_id, image_base64: await readClipboardImage(file) }),
   restoreImage: ({ session_id, item_id, revision }: ManagedInboxItem) =>
-    call<ManagedImageGrant>('restore_image', { session_id, item_id, revision }),
+    call<ManagedImageGrant | { images: ManagedImageGrant[] }>('restore_image', { session_id, item_id, revision })
+      .then(result => 'images' in result ? result.images : [result]),
   releaseImage: (session_id: string, image_grant_id: string) => call<{ released: boolean }>('release_image', { session_id, image_grant_id }),
-  send: (session_id: string, content: string, request_id: string, file_grant_id?: string, image_grant_id?: string, model_id?: string, fileReferences?: ManagedFileReference[], skillReferences?: ManagedSkillReference[], expectedProvider?: ManagedProvider) => call<ManagedReceipt>('send', {
-    session_id, content, request_id, ...(file_grant_id ? { file_grant_id } : {}), ...(image_grant_id ? { image_grant_id } : {}),
+  send: (session_id: string, content: string, request_id: string, file_grant_id?: string, imageGrantIds?: readonly string[], model_id?: string, fileReferences?: ManagedFileReference[], skillReferences?: ManagedSkillReference[], expectedProvider?: ManagedProvider) => call<ManagedReceipt>('send', {
+    session_id, content, request_id, ...(file_grant_id ? { file_grant_id } : {}),
+    ...(imageGrantIds?.length === 1 ? { image_grant_id: imageGrantIds[0] }
+      : imageGrantIds?.length ? { image_grant_ids: imageGrantIds } : {}),
     ...(model_id ? { model_id } : {}), ...(expectedProvider ? { expected_provider: expectedProvider } : {}), ...(fileReferences?.length ? { file_references: fileReferences } : {}),
     ...(skillReferences?.length ? { skill_references: skillReferences } : {}),
   }),

@@ -99,6 +99,27 @@ try{
  const markdown=readFileSync(await (await markdownDownload).path(),'utf8');
  assert.ok(markdown.includes(`## #${firstSequence} · 用户`) && markdown.includes('阅读回归 001'));
  checks.push('conversation export downloads ordered paged transcript with source sequence in JSON and Markdown');
+ const openSnippets=async prefix=>{
+   await message.fill(prefix+'/snippets');
+   await message.press('End');
+   await page.getByRole('option',{name:/常用提示/}).click();
+   return page.getByRole('dialog',{name:'常用提示',exact:true});
+ };
+ const snippets=await openSnippets('');
+ await snippets.getByRole('button',{name:'新建提示'}).click();
+ await snippets.getByRole('textbox',{name:'名称',exact:true}).fill('验收步骤');
+ await snippets.getByRole('textbox',{name:'提示正文',exact:true}).fill('列出三项验证。');
+ await snippets.getByRole('button',{name:'保存',exact:true}).click();
+ await snippets.getByRole('button',{name:'验收步骤',exact:true}).waitFor();
+ await page.keyboard.press('Escape');
+ await page.reload({waitUntil:'domcontentloaded'});
+ const restoredSnippets=await openSnippets('现有草稿 ');
+ await restoredSnippets.getByRole('button',{name:'验收步骤',exact:true}).click();
+ await page.waitForFunction(()=>document.querySelector('textarea[aria-label="消息"]')?.value.startsWith('现有草稿')
+   && document.querySelector('textarea[aria-label="消息"]')?.value.endsWith('列出三项验证。'));
+ assert.equal(await log.getByText('列出三项验证。',{exact:true}).count(),0);
+ await message.fill('保留草稿及滚动');
+ checks.push('project prompt snippets survive reload and append only to the current editable draft');
  for(const width of [1024,360,320]){
   await page.setViewportSize({width,height:760});await page.evaluate(async colorMode=> (await import('/src/appearance/store.ts')).updateAppearance({colorMode}),width===1024?'light':'dark');
   await openDetails();await page.waitForFunction(()=>{const node=document.querySelector('.conversation-details-popover');if(!node)return false;const r=node.getBoundingClientRect();return r.x>=0&&r.right<=innerWidth&&r.bottom<=innerHeight;});const bounds=await rect(panel);assert.ok(bounds.x>=0&&bounds.right<=width&&bounds.bottom<=760);assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth>innerWidth),false);

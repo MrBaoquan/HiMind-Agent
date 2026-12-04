@@ -990,8 +990,22 @@
 .workspace-conversation-thumbnail > button { position: absolute; inset-block-start: -7px; inset-inline-end: -7px; }
 .workspace-conversation-thumbnail > button span { display: grid; place-items: center; width: 23px; height: 23px; border: 1px solid var(--border); border-radius: 50%; background: var(--surface); box-shadow: var(--shadow-1); }
 .workspace-conversation-thumbnail > button:hover span { background: var(--conversation-neutral); }
+.workspace-conversation-thumbnails { display: flex; flex-wrap: wrap; gap: var(--space-2); }
 .workspace-conversation-compose-meta { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 0 var(--space-2); padding: var(--space-1) var(--space-1) 0; color: var(--text-muted); font-size: var(--fs-meta); }
 .conversation-composer-feedback { margin-block-end: var(--space-2); }
+.conversation-snippets form, .conversation-snippets form label { display: grid; gap: var(--space-2); }
+.conversation-snippets form label > :is(input, textarea) {
+  width: 100%;
+  padding: var(--space-2);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--surface);
+  color: var(--text);
+}
+.conversation-snippets form textarea { min-height: 96px; resize: vertical; }
+.conversation-snippets .conversation-snippet-row { display: grid; grid-template-columns: minmax(0, 1fr) auto auto; gap: var(--space-1); align-items: center; }
+.conversation-snippets .conversation-snippet-row > button:first-child { justify-content: flex-start; }
+.conversation-snippets footer { display: flex; justify-content: flex-end; gap: var(--space-2); }
 .workspace-conversation-inbox {
   flex: none;
   max-height: min(148px, 30dvh);

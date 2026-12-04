@@ -847,7 +847,10 @@ pub(crate) async fn invoke_managed_session(
                 .map_err(str::to_owned);
         }
         let context = InvocationContext::tauri();
-        if operation == "send" && input.get("image_grant_id").is_some() && !main_window {
+        if operation == "send"
+            && (input.get("image_grant_id").is_some() || input.get("image_grant_ids").is_some())
+            && !main_window
+        {
             return Err("CODEX_IMAGE_DESKTOP_REQUIRED".into());
         }
         if operation == "send" && input.get("file_references").is_some() && !main_window {

@@ -1,5 +1,5 @@
 //! One-turn image attachments for desktop-owned Codex sessions. The desktop
-//! receives a small preview and a grant ID. The image for the model stays here until use.
+//! receives small previews and grant IDs. The model inputs stay here until use.
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use image::{codecs::jpeg::JpegEncoder, DynamicImage, ImageFormat, ImageReader};
 use serde_json::{json, Value};
@@ -17,6 +17,7 @@ const COMPOSER_PREVIEW_BOUND: u32 = 152;
 const MAX_TEXT_CHARS: usize = 16_000;
 const MAX_IMAGE_BYTES: usize = 96 * 1024;
 const MAX_WIRE_IMAGE_BYTES: usize = 128 * 1024 + 32;
+const MAX_IMAGES: usize = 4;
 const JPEG_URI: &str = "data:image/jpeg;base64,";
 const PNG_URI: &str = "data:image/png;base64,";
 const INVALID: &str = "CODEX_IMAGE_INVALID";
@@ -62,7 +63,10 @@ pub(crate) fn paste(session: &str, encoded: &str) -> Result<Value, &'static str>
 }
 
 pub(crate) fn restore(session: &str, data: &str) -> Result<Value, &'static str> {
-    let encoded = data.strip_prefix(PNG_URI).or_else(|| data.strip_prefix(JPEG_URI)).ok_or(INVALID)?;
+    let encoded = data
+        .strip_prefix(PNG_URI)
+        .or_else(|| data.strip_prefix(JPEG_URI))
+        .ok_or(INVALID)?;
     paste(session, encoded)
 }
 
@@ -72,10 +76,21 @@ pub(crate) fn definite_rejection(status: Option<u16>, error: &Value) -> bool {
     }
     let error = &error["error"];
     match error["code"].as_str() {
-        Some("image_input_not_supported" | "unsupported_image_modality" | "himind_image_input_unsupported") => true,
+        Some(
+            "image_input_not_supported"
+            | "unsupported_image_modality"
+            | "himind_image_input_unsupported",
+        ) => true,
         Some("unsupported_modality") => matches!(
-            error["message"].as_str().map(str::to_ascii_lowercase).as_deref(),
-            Some("this model does not support image input." | "image input is not supported." | "unsupported input modality: image")
+            error["message"]
+                .as_str()
+                .map(str::to_ascii_lowercase)
+                .as_deref(),
+            Some(
+                "this model does not support image input."
+                    | "image input is not supported."
+                    | "unsupported input modality: image"
+            )
         ),
         _ => false,
     }
@@ -96,9 +111,9 @@ fn issue_grant(
         .lock()
         .map_err(|_| INVALID)?;
     let now = Instant::now();
-    all.retain(|_, grant| grant.expires > now && grant.session != session);
+    all.retain(|_, grant| grant.expires > now);
     if all.len() >= 32 {
-        return Err(INVALID);
+        return Err("CODEX_IMAGE_SELECTION_LIMIT");
     }
     all.insert(
         id.clone(),
@@ -129,6 +144,31 @@ pub(crate) fn snapshot_for_queue(session: &str, id: &str) -> Result<String, &'st
     Ok(grant.data.clone())
 }
 
+pub(crate) fn pack(images: &[String]) -> Result<String, &'static str> {
+    match images {
+        [image] => Ok(image.clone()),
+        [_, _, ..] if images.len() <= MAX_IMAGES => {
+            serde_json::to_string(images).map_err(|_| INVALID)
+        }
+        _ => Err(INVALID),
+    }
+}
+
+pub(crate) fn unpack(payload: &str) -> Result<Vec<String>, &'static str> {
+    if payload.len() > MAX_IMAGES * (MAX_WIRE_IMAGE_BYTES + 3) + 2 {
+        return Err(INVALID);
+    }
+    if payload.starts_with('[') {
+        let images: Vec<String> = serde_json::from_str(payload).map_err(|_| INVALID)?;
+        if !(2..=MAX_IMAGES).contains(&images.len()) {
+            return Err(INVALID);
+        }
+        Ok(images)
+    } else {
+        Ok(vec![payload.to_owned()])
+    }
+}
+
 pub(crate) fn revoke(session: &str, id: &str) -> Result<(), &'static str> {
     let Some(all) = GRANTS.get() else {
         return Ok(());
@@ -146,7 +186,9 @@ pub(crate) fn has_active_draft(session: &str) -> Result<bool, &'static str> {
     };
     let all = all.lock().map_err(|_| INVALID)?;
     let now = Instant::now();
-    Ok(all.values().any(|grant| grant.session == session && grant.expires > now))
+    Ok(all
+        .values()
+        .any(|grant| grant.session == session && grant.expires > now))
 }
 
 fn decode(bytes: &[u8]) -> Result<(DynamicImage, ImageFormat), &'static str> {
@@ -211,12 +253,15 @@ fn thumbnail(image: &DynamicImage, bound: u32) -> DynamicImage {
     }
 }
 
-pub(crate) fn turn_input(content: &str, image: Option<&str>) -> Result<Value, &'static str> {
+pub(crate) fn turn_input(content: &str, images: &[String]) -> Result<Value, &'static str> {
     let mut parts = vec![json!({"type":"text","text":content,"text_elements":[]})];
-    if let Some(image) = image {
-        if content.chars().count() > MAX_TEXT_CHARS {
-            return Err("CODEX_IMAGE_MESSAGE_TOO_LONG");
-        }
+    if images.len() > MAX_IMAGES {
+        return Err(INVALID);
+    }
+    if !images.is_empty() && content.chars().count() > MAX_TEXT_CHARS {
+        return Err("CODEX_IMAGE_MESSAGE_TOO_LONG");
+    }
+    for image in images {
         let encoded = image
             .strip_prefix(JPEG_URI)
             .or_else(|| image.strip_prefix(PNG_URI))
@@ -240,7 +285,7 @@ pub(crate) fn image_count(parts: &Value) -> u64 {
         .flatten()
         .filter(|part| part.get("type").and_then(Value::as_str) == Some("image"))
         .count()
-        .min(4) as u64
+        .min(MAX_IMAGES) as u64
 }
 
 #[cfg(test)]
@@ -265,7 +310,7 @@ mod tests {
         assert_eq!(take("codex-image-test-b", id), Err(EXPIRED));
         let image = take("codex-image-test-a", id).unwrap();
         assert_eq!(take("codex-image-test-a", id), Err(EXPIRED));
-        let input = turn_input("describe", Some(&image)).unwrap();
+        let input = turn_input("describe", std::slice::from_ref(&image)).unwrap();
         assert_eq!(image_count(&input), 1);
         let bytes = STANDARD
             .decode(image.strip_prefix(PNG_URI).unwrap())
@@ -273,6 +318,26 @@ mod tests {
         let decoded = image::load_from_memory(&bytes).unwrap().to_rgb8();
         assert_eq!(decoded.dimensions(), (8, 9));
         assert_eq!(*decoded.get_pixel(2, 4), image::Rgb([23, 75, 110]));
+    }
+
+    #[test]
+    fn selected_images_share_a_session_without_revoking_each_other() {
+        let session = "codex-image-multiple";
+        let first = paste(session, &STANDARD.encode(png(7, 8))).unwrap();
+        let second = paste(session, &STANDARD.encode(png(10, 11))).unwrap();
+        let first_id = first["id"].as_str().unwrap();
+        let second_id = second["id"].as_str().unwrap();
+        assert_eq!(snapshot_for_queue("other-session", first_id), Err(EXPIRED));
+        let images = [first_id, second_id].map(|id| snapshot_for_queue(session, id).unwrap());
+        let bundle = pack(&images).unwrap();
+        assert_eq!(unpack(&bundle).unwrap(), images);
+        let input = turn_input("describe both", &images).unwrap();
+        assert_eq!(image_count(&input), 2);
+        assert_eq!(input[1]["url"], images[0]);
+        assert_eq!(input[2]["url"], images[1]);
+        revoke(session, first_id).unwrap();
+        assert_eq!(snapshot_for_queue(session, first_id), Err(EXPIRED));
+        assert_eq!(take(session, second_id).unwrap(), images[1]);
     }
 
     #[test]
@@ -287,11 +352,11 @@ mod tests {
             assert_eq!(paste("codex-image-invalid", &"A".repeat(len)), Err(INVALID));
         }
         assert_eq!(
-            turn_input("describe", Some("https://example.com/image.png")),
+            turn_input("describe", &["https://example.com/image.png".to_owned()]),
             Err(INVALID)
         );
         assert_eq!(
-            turn_input("describe", Some("data:image/png;base64,<>")),
+            turn_input("describe", &["data:image/png;base64,<>".to_owned()]),
             Err(INVALID)
         );
     }
@@ -318,17 +383,12 @@ mod tests {
     }
 
     #[test]
-    fn invalid_paste_keeps_existing_grant_and_successful_paste_replaces_it() {
+    fn invalid_paste_keeps_existing_grant_available() {
         let session = "codex-image-replace";
         let source = STANDARD.encode(png(8, 9));
         let first = paste(session, &source).unwrap();
         assert_eq!(paste(session, "invalid"), Err(INVALID));
         assert!(take(session, first["id"].as_str().unwrap()).is_ok());
-
-        let old = paste(session, &source).unwrap();
-        let new = paste(session, &source).unwrap();
-        assert_eq!(take(session, old["id"].as_str().unwrap()), Err(EXPIRED));
-        assert!(take(session, new["id"].as_str().unwrap()).is_ok());
     }
 
     #[test]

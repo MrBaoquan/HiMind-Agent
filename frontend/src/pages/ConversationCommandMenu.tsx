@@ -8,8 +8,8 @@ const actions = [
   { id: 'executor', label: '执行器', description: '选择对话执行器', icon: ScanLine },
   { id: 'skills', label: 'Codex 技能', description: '浏览当前工作区可调用的技能', icon: BookOpen },
 ] as const;
-type Action = (typeof actions)[number];
-type ActionId = Action['id'];
+type ActionId = (typeof actions)[number]['id'];
+type Action = { id: ActionId | 'snippets' | 'document'; label: string; description: string; icon: typeof FileText };
 const nativeActions = {
   context: { label: '查看上下文', description: 'Codex · 查看最近报告的上下文用量', icon: ChartPie },
   compact: { label: '压缩上下文', description: 'Codex · 会话空闲时压缩上下文', icon: Minimize2 },
@@ -58,6 +58,7 @@ export function useConversationCommandMenu(
   attachSkill: (workspace: string, skill: ManagedSkill, stillCurrent: () => boolean) => Promise<boolean>,
   nativeCommands?: { allowed: readonly ManagedNativeCommand[]; run: (command: ManagedNativeCommand) => void },
   acp?: { session: string; providerLabel: string; busy: boolean },
+  local?: { snippets?: () => void; document?: () => void },
 ) {
   const id = useId();
   const [trigger, setTrigger] = useState<Trigger | null>(null);
@@ -83,9 +84,14 @@ export function useConversationCommandMenu(
   const skillMenuOpen = skillQuery !== undefined;
   const skillsAvailable = Boolean(workspace && provider === 'personal.codex');
   const currentSkills = skillResult?.workspace === workspace ? skillResult : undefined;
+  const localActions = [
+    ...(local?.snippets ? [{ id: 'snippets', label: '常用提示', description: '插入项目提示片段', icon: FileText }] as const : []),
+    ...(local?.document ? [{ id: 'document', label: '导入文档文本', description: 'PDF 或纯文本', icon: FileText }] as const : []),
+  ];
   const matches: Candidate[] = trigger?.kind === 'action' ? [
-    ...actions.filter(action => (action.id === 'skills' ? skillsAvailable : available.includes(action.id))
-      && [action.id, action.label, action.description].some(value => value.toLowerCase().includes(trigger.query)))
+    ...[...actions.filter(action => action.id === 'skills' ? skillsAvailable : available.includes(action.id)), ...localActions]
+      .filter(action =>
+        [action.id, action.label, action.description].some(value => value.toLowerCase().includes(trigger.query)))
       .map(action => ({ type: 'action' as const, action })),
     ...(nativeCommands?.allowed ?? []).filter(command => {
       const { label, description } = nativeActions[command];
@@ -101,7 +107,7 @@ export function useConversationCommandMenu(
       : (currentFiles?.paths ?? []).map(path => ({ type: 'file', path }));
   const focused = Math.min(index, Math.max(0, matches.length - 1));
   const visible = Boolean(trigger && (trigger.kind === 'file' ? workspace : trigger.kind === 'skill'
-    ? skillsAvailable : available.length || skillsAvailable || nativeCommands?.allowed.length || acpOpen && acpSession));
+    ? skillsAvailable : available.length || skillsAvailable || localActions.length || nativeCommands?.allowed.length || acpOpen && acpSession));
 
   useEffect(() => {
     if (!acpSession || !acpOpen || acpBusy) return;
@@ -220,6 +226,12 @@ export function useConversationCommandMenu(
       requestAnimationFrame(() => {
         if (input.isConnected && document.activeElement === input) input.setSelectionRange(caret, caret);
       });
+      return;
+    }
+    if (item.action.id === 'snippets' || item.action.id === 'document') {
+      save(input.value.slice(0, current.start) + input.value.slice(current.end));
+      close();
+      local?.[item.action.id]?.();
       return;
     }
     const selector = {

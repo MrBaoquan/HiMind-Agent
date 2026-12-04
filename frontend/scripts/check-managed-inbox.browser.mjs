@@ -491,11 +491,43 @@ try {
   cases.push('failed queued attachments can recover the message text and explicitly require reselecting the attachment');
   await conversation.getByRole('textbox', {name:'消息',exact:true}).evaluate(element => {
     const transfer = new DataTransfer();
-    transfer.items.add(new File(['fixture'], 'example.txt', {type:'text/plain'}));
+    transfer.items.add(new File(['fixture'], 'example.bin', {type:'application/octet-stream'}));
     element.dispatchEvent(new DragEvent('drop', {bubbles:true,cancelable:true,dataTransfer:transfer}));
   });
-  await conversation.getByRole('alert').getByText('请一次拖入一张 PNG 或 JPEG 图片。').waitFor();
+  await conversation.getByRole('alert').getByText('请拖入 PNG 或 JPEG 图片。').waitFor();
   cases.push('dropping an unsupported file retains the draft and reports the supported image types');
+  await composer.fill('保留原稿');
+  await composer.evaluate(element => {
+    const transfer = new DataTransfer();
+    transfer.items.add(new File(['交付验证样本'], '交付.txt', {type:'text/plain'}));
+    element.dispatchEvent(new DragEvent('drop', {bubbles:true,cancelable:true,dataTransfer:transfer}));
+  });
+  await eventually(async () => (await composer.inputValue()) === '保留原稿\n\n附件摘录 · 交付.txt\n交付验证样本',
+    'UTF-8 document must append to the existing editable draft');
+  assert.equal((await backend(conversation)).events.some(row => row.event.payload.content?.includes('交付验证样本')), false);
+  const pdfStream = 'BT /F1 12 Tf 10 22 Td (PDF import fixture) Tj ET\n';
+  const pdfObjects = [
+    '<< /Type /Catalog /Pages 2 0 R >>',
+    '<< /Type /Pages /Kids [3 0 R] /Count 1 >>',
+    '<< /Type /Page /Parent 2 0 R /MediaBox [0 0 240 100] /Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >>',
+    '<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>',
+    `<< /Length ${pdfStream.length} >>\nstream\n${pdfStream}endstream`,
+  ];
+  let pdf = '%PDF-1.4\n';
+  const offsets = [0];
+  for (const object of pdfObjects) {
+    offsets.push(pdf.length);
+    pdf += `${offsets.length - 1} 0 obj\n${object}\nendobj\n`;
+  }
+  const xref = pdf.length;
+  pdf += 'xref\n0 6\n0000000000 65535 f \n';
+  for (const offset of offsets.slice(1)) pdf += `${String(offset).padStart(10,'0')} 00000 n \n`;
+  pdf += `trailer\n<< /Size 6 /Root 1 0 R >>\nstartxref\n${xref}\n%%EOF\n`;
+  await conversation.locator('input[type=file][accept$=".pdf"]').setInputFiles({name:'报告.pdf',mimeType:'application/pdf',buffer:Buffer.from(pdf)});
+  await eventually(async () => (await composer.inputValue()).endsWith('附件摘录 · 报告.pdf · 1 页\n第 1 页\nPDF import fixture'),
+    'PDF text must retain the source and page');
+  assert.equal((await backend(conversation)).events.some(row => row.event.payload.content?.includes('PDF import fixture')), false);
+  cases.push('explicit text and PDF excerpts extend the current draft without dispatching or granting file access');
   await conversation.close();
 
   const skillOnly = await browser.newPage({viewport:{width:1024,height:768}});

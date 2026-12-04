@@ -200,10 +200,8 @@ pub(super) fn enqueue(
         }
     }
     let hash = fingerprint(&identity)?;
-    let image_grant = context["image_grant_id"]
-        .as_str()
-        .filter(|_| context["durable_image"] == true);
-    let (created, item) = if let Some(grant) = image_grant {
+    let grants = crate::store::local_runs::managed_session_inbox::durable_image_grants(context)?;
+    let (created, item) = if !grants.is_empty() {
         let attachment_session = ledger
             .session_segment_root(&reference.session_id)
             .map_err(|error| error.to_string())?
@@ -216,17 +214,24 @@ pub(super) fn enqueue(
             model_id,
             context,
             || {
-                let image =
-                    super::runtime::codex_images::snapshot_for_queue(&attachment_session, grant)?;
-                super::runtime::codex_images::turn_input(content, Some(&image))?;
+                let images = grants
+                    .iter()
+                    .map(|grant| {
+                        super::runtime::codex_images::snapshot_for_queue(&attachment_session, grant)
+                    })
+                    .collect::<Result<Vec<_>, _>>()?;
+                super::runtime::codex_images::turn_input(content, &images)?;
+                let bundle = super::runtime::codex_images::pack(&images)?;
                 Ok(Some(
-                    crate::store::credentials::protect_secret_for_current_user(&image)
+                    crate::store::credentials::protect_secret_for_current_user(&bundle)
                         .map_err(|_| "CODEX_IMAGE_INVALID")?,
                 ))
             },
         );
         if result.as_ref().is_ok_and(|(created, _)| *created) {
-            let _ = super::runtime::codex_images::revoke(&attachment_session, grant);
+            for grant in grants {
+                let _ = super::runtime::codex_images::revoke(&attachment_session, grant);
+            }
         }
         result
     } else {
