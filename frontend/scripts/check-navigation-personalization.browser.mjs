@@ -18,7 +18,7 @@ const before=hashes(),checks=[],matrix=[],errors=[];
 const server=await createServer({root,configFile:false,cacheDir:runtime.cache,plugins:[react()],server:{host:'127.0.0.1',port:0,hmr:false}});await server.listen();
 const browser=await chromium.launch({headless:true,channel:'msedge'}),context=await browser.newContext({viewport:{width:1280,height:820},reducedMotion:'reduce'}),page=await context.newPage();
 page.setDefaultTimeout(10000);page.on('pageerror',e=>errors.push(e.message));
-const url=`http://127.0.0.1:${server.httpServer.address().port}/scripts/fixtures/conversation-entry.html?shell-entry&workspace-preview&section-preview&craft-projects=50`;
+const url=`http://127.0.0.1:${server.httpServer.address().port}/scripts/fixtures/conversation-entry.html?shell-entry&workspace-preview&section-preview&craft-projects=50&project-history-stress`;
 const sidebar=page.locator('#shell-sidebar'),rail=page.getByRole('complementary',{name:'全局导航',exact:true}),message=page.getByRole('textbox',{name:'消息',exact:true});
 const shot=name=>page.screenshot({path:resolve(runtime.directory,name+'.png')});
 const row=id=>sidebar.locator(`[data-project-id="${id}"]`);
@@ -92,25 +92,28 @@ try{
  // Closing and opening the same project keeps its mounted frontend page cache.
  const reads=()=>page.evaluate(()=>JSON.parse(sessionStorage.getItem('fixture-directory-reads')||'[]').filter(x=>x.project_id==='section-child'&&x.limit===24).length);
  const readCount=await reads();await row('section-child').getByRole('button',{name:'视频流程',exact:true}).click();await row('section-child').getByRole('button',{name:'视频流程',exact:true}).click();await child.waitFor();assert.equal(await reads(),readCount);checks.push('project-collapse-preserves-front-end-cache-without-requery');
- // The current project pages in place; its searchable directory also remains available.
+ // Expansion requests every internal page while displaying the first one immediately.
  await searchProjects();
  const projectPicker=page.getByRole('dialog',{name:'全部项目',exact:true});await projectPicker.getByRole('searchbox',{name:'搜索项目目录',exact:true}).fill('交付工具');
  await projectPicker.getByRole('button',{name:'交付工具 独立项目',exact:true}).click();
  const release=row('preview-release');
  await release.getByRole('button',{name:'交付工具',exact:true}).evaluate(node=>{if(node.getAttribute('aria-expanded')!=='true')node.click()});
  await release.locator('[data-session-row]').first().waitFor();
- await release.locator('.conversation-project-chat-end').evaluate(node=>node.scrollIntoView({block:'end'}));
  await release.locator('[data-session-row="managed:preview-release-notes"]').waitFor();
+ const sessionIds=await release.locator('[data-session-row]').evaluateAll(rows=>rows.map(row=>row.dataset.sessionRow));
+ assert.equal(sessionIds.length,135);assert.equal(new Set(sessionIds).size,135);
+ assert.deepEqual(sessionIds.filter(id=>id.startsWith('managed:preview-release-build-')),
+  Array.from({length:101},(_,index)=>'managed:preview-release-build-'+(101-index)));
  assert.equal(await release.getByRole('button',{name:'查看全部会话',exact:true}).count(),0);
  const scroller=sidebar.locator('.conversation-history-rows');
  assert.equal(await scroller.evaluate(node=>getComputedStyle(node).scrollbarWidth),'thin');
  assert.notEqual(await scroller.evaluate(node=>getComputedStyle(node).scrollbarColor),'auto');
  await shot('inline-project-pagination');
- checks.push('expanded-project-loads-the-next-cursor-in-place-with-a-themed-scrollbar');
- await menu('交付工具');await page.getByRole('menuitem',{name:'查看全部会话',exact:true}).click();const history=page.getByRole('dialog',{name:'交付工具 · 全部会话',exact:true});await history.waitFor();await history.locator('.navigation-directory-item').first().waitFor();assert.equal(await history.locator('.navigation-directory-item').count(),24);
- await history.getByRole('button',{name:'下一页',exact:true}).click();await page.waitForFunction(()=>document.querySelector('.navigation-directory footer')?.textContent?.includes('第 2 页'));assert.ok(await history.locator('.navigation-directory-item').count()<=24);await shot('history-page-two');
- await history.getByRole('searchbox',{name:'搜索完整会话历史',exact:true}).fill('整理安装包发布说明');await page.waitForTimeout(260);await history.getByRole('button',{name:/整理安装包发布说明/}).waitFor();assert.equal(await history.locator('.navigation-directory-item').count(),1);await history.getByRole('button',{name:/整理安装包发布说明/}).click();await message.waitFor();assert.equal(await history.count(),0);
- await shot('history-return');checks.push('full-project-history-page-replacement-search-and-original-session-open');
+ checks.push('expanded-project-automatically-loads-all-135-distinct-sessions-in-order');
+ await menu('交付工具');assert.equal(await page.getByRole('menuitem',{name:'查看全部会话',exact:true}).count(),0);await page.keyboard.press('Escape');
+ await release.locator('[data-session-row="managed:preview-release-notes"]').click();
+ await page.getByRole('log',{name:'对话消息',exact:true}).getByText('整理安装包发布说明',{exact:true}).waitFor();
+ await shot('history-return');checks.push('old-project-session-opens-directly-without-a-directory-or-more-button');
  for(const width of [1280,760,360]){
   await page.setViewportSize({width,height:760});await rail.getByRole('button',{name:'更多入口',exact:true}).click();
   const names=await page.getByRole('menuitem',{name:'协作任务',exact:true}).boundingBox();assert.ok(names.x>=0&&names.x+names.width<=width);await shot('pins-'+width);await page.keyboard.press('Escape');
@@ -123,6 +126,9 @@ try{
 
  await page.setViewportSize({width:360,height:520});
  await page.getByRole('button',{name:'更多入口',exact:true}).click();
+ const shortMenu=await page.locator('.main-more-menu [role="menu"]').boundingBox();
+ const titlebar=await page.locator('.app-menu-bar').boundingBox();
+ assert.ok(shortMenu.y>=titlebar.y+titlebar.height-1&&shortMenu.y+shortMenu.height<=520);
  for(const label of ['最近工作','协作任务','交付物','微信','项目','市场','开发工作区']) {
    const pin=page.getByRole('menuitemcheckbox',{name:'固定'+label+'到导航栏',exact:true});if(await pin.count())await pin.click();
  }

@@ -44,7 +44,7 @@ export function GlobalNavigationRail({ currentPage, dashboardEnabled, inert, onN
         {pluginPins.length ? <div className="global-rail-plugin-pins" aria-label="固定插件应用">{pluginPins.map(item => <button key={item.key} type="button" aria-label={item.label} title={`${item.label} · 右键移除快捷入口`} onClick={item.onOpen}
           onContextMenu={event => { event.preventDefault(); openRemoval(item.label,item.onRemove,event.currentTarget); }}
           onKeyDown={event => { if (event.key === 'ContextMenu' || event.shiftKey && event.key === 'F10') { event.preventDefault(); openRemoval(item.label,item.onRemove,event.currentTarget); } }}><item.icon size={20} aria-hidden="true" /></button>)}</div> : null}</div>
-        <div ref={more}><ActionMenu icon={<MoreHorizontal size={20} />} title="更多入口" align="start"
+        <div ref={more}><ActionMenu icon={<MoreHorizontal size={20} />} title="更多入口" align="start" topBoundary=".app-menu-bar"
           className={`main-more-menu${!CORE_GLOBAL_ENTRIES.includes(currentPage) && !pinned.some(active) ? ' active' : ''}`}>
           {close => <>{items.map(item => <div className="global-navigation-choice" role="none" key={item.key}>
             <ActionMenuItem icon={<item.icon size={16} />} label={item.label} onClick={() => { close(); onNavigate(item.target || item.key); }} />
