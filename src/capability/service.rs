@@ -6235,6 +6235,13 @@ impl CapabilityGateway {
             }
             CapabilityHandler::WorkspaceSession(operation) => {
                 if operation == "managed_send"
+                    && input.get("reasoning_effort").is_some()
+                    && (context.source != crate::capability::types::InvocationSource::Tauri
+                        || context.plugin_conversation)
+                {
+                    return Err("CODEX_MODEL_INVALID".into());
+                }
+                if operation == "managed_send"
                     && input.get("skill_references").is_some()
                     && (context.source != crate::capability::types::InvocationSource::Tauri
                         || context.plugin_conversation)

@@ -607,17 +607,10 @@ impl QueueModel {
             model: model.into(),
             reasoning_effort: response["reasoningEffort"]
                 .as_str()
-                .filter(|effort| valid_queue_effort(effort))
+                .filter(|effort| super::codex_models::valid_reasoning_effort(effort))
                 .map(str::to_owned),
         })
     }
-}
-
-fn valid_queue_effort(effort: &str) -> bool {
-    matches!(
-        effort,
-        "none" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max" | "ultra"
-    )
 }
 
 fn remember_queue_model(
@@ -2081,7 +2074,7 @@ fn handler_with_runtime(
                         || plugin_proposal
                         || service_model.is_some()
                         || effective_model.is_none()
-                        || !valid_queue_effort(effort)
+                        || !super::codex_models::valid_reasoning_effort(effort)
                     {
                         return Err("CODEX_MODEL_INVALID".into());
                     }

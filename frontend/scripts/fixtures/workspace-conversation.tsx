@@ -836,7 +836,7 @@ managedSessions.codexModels = async () => sendRecovery ? [
   { id: 'gpt-6-luna', label: 'GPT-6 Luna' },
   { id: 'gpt-6.2-sol', label: 'GPT-6.2 Sol' },
 ] : [
-  { id: 'gpt-5.6-sol', label: 'GPT-5.6 Sol' },
+  { id: 'gpt-5.6-sol', label: 'GPT-5.6 Sol', reasoning_efforts: ['low', 'high'] },
   { id: 'gpt-5.6-terra', label: 'GPT-5.6 Terra' },
 ];
 if (new URLSearchParams(location.search).has('action-location')) {
@@ -1015,12 +1015,12 @@ managedSessions.pasteImage = async (session, file) => {
   recordImageAction('issued', session, id);
   return { id, name: file.type === 'image/png' ? '截图.png' : '截图.jpg', preview_url };
 };
-managedSessions.send = async (id, content, request, grant, imageGrantIds = [], model, files, skills) => {
+managedSessions.send = async (id, content, request, grant, imageGrantIds = [], model, files, skills, _provider, effort) => {
   const lifecycle: string[] = JSON.parse(sessionStorage.getItem('fixture-model-lifecycle') || '[]');
   lifecycle.push('send'); sessionStorage.setItem('fixture-model-lifecycle', JSON.stringify(lifecycle));
   const attempts = JSON.parse(sessionStorage.getItem('fixture-send-attempts') || '[]');
   sessionStorage.setItem('fixture-send-attempts', JSON.stringify([...attempts, { id, request,
-    ...(files?.length ? { files } : {}), ...(skills?.length ? { skills } : {}),
+    ...(files?.length ? { files } : {}), ...(skills?.length ? { skills } : {}), ...(effort ? { effort, model } : {}),
   }]));
   if (queueEnabled) {
     const inbox = backend.inbox ||= [];

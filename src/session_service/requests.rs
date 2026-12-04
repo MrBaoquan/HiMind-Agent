@@ -205,18 +205,23 @@ pub(super) fn enqueue(
     let mut context = context.clone();
     if operation == "send"
         && reference.runtime_provider == crate::runtime::PROVIDER_CODEX
-        && context.get("service_route").is_none()
         && !context["plugin_id"].is_string()
         && ledger
             .session_request(&id)
             .map_err(|error| error.to_string())?
             .is_none()
     {
-        if let Some(model) = reference.workspace_ref.as_deref().and_then(|workspace| {
-            super::runtime::codex::observed_queue_model(workspace, &reference.session_id)
-        }) {
-            if model_id.is_none_or(|selected| selected == model.model) {
-                context[QUEUED_EXECUTION]["native_model"] = json!(model);
+        if context.get("service_route").is_some() {
+            if context.get(QUEUED_EXECUTION).is_some() {
+                return Err("CODEX_REASONING_ROUTE_CHANGED".into());
+            }
+        } else if context.get(QUEUED_EXECUTION).is_none() {
+            if let Some(model) = reference.workspace_ref.as_deref().and_then(|workspace| {
+                super::runtime::codex::observed_queue_model(workspace, &reference.session_id)
+            }) {
+                if model_id.is_none_or(|selected| selected == model.model) {
+                    context[QUEUED_EXECUTION]["native_model"] = json!(model);
+                }
             }
         }
     }
@@ -2048,6 +2053,40 @@ mod recovery_tests {
             .unwrap();
         let record = ledger.session_request(id).unwrap().unwrap();
         (ledger, reference, record)
+    }
+
+    #[test]
+    fn explicit_reasoning_effort_survives_route_change_and_rejects_request_reuse() {
+        let (ledger, reference, _) = fixture();
+        let input = |effort: &str| json!({QUEUED_EXECUTION:{"native_model":{"model":"fixture-model","reasoning_effort":effort}}});
+        let send = |id: &str, context: &Value| {
+            enqueue(
+                &ledger,
+                &reference,
+                "Continue.",
+                Some(id),
+                Some("fixture-model"),
+                context,
+            )
+        };
+        let id = "request-explicit-reasoning";
+        let admitted = send(id, &input("low")).unwrap();
+        assert_eq!(
+            admitted["inbox_item"]["execution"]["native_model"]["reasoning_effort"],
+            "low"
+        );
+        assert!(send(id, &input("high")).unwrap_err().contains("CONFLICT"));
+        let mut changed_route = input("low");
+        changed_route["service_route"] = json!({"service_id":"new-route"});
+        let repeated = send(id, &changed_route).unwrap();
+        assert_eq!(repeated["created"], false);
+        assert_eq!(repeated["inbox_item"], admitted["inbox_item"]);
+        let new_id = "request-changed-reasoning-route";
+        assert_eq!(
+            send(new_id, &changed_route).unwrap_err(),
+            "CODEX_REASONING_ROUTE_CHANGED"
+        );
+        assert!(ledger.session_request(new_id).unwrap().is_none());
     }
 
     #[test]
