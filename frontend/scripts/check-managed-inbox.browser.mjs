@@ -295,6 +295,18 @@ try {
   cases.push('handoff persists an unsent workspace draft from the visible turn and preserves the separate work-item draft');
   await handoffPage.close();
 
+  const instructionsPage = await browser.newPage({viewport:{width:1280,height:820}});
+  await instructionsPage.goto(origin + '/__inbox?workspace-preview=1&context-instructions=1');
+  await instructionsPage.locator('.conversation-toolbar-menu.is-context > summary').click();
+  const instructions = instructionsPage.getByRole('group', {name:'上下文', exact:true});
+  await instructions.getByRole('button', {name:'AGENTS.md', exact:true}).waitFor();
+  assert.equal(await instructions.getByRole('button', {name:'CLAUDE.md', exact:true}).count(), 0);
+  await snapshot(instructionsPage, 'desktop-context-instructions');
+  await instructions.getByRole('button', {name:'AGENTS.md', exact:true}).click();
+  await instructionsPage.getByLabel('文件内容', {exact:true}).getByText('保留工作区验收记录。', {exact:true}).waitFor();
+  await instructionsPage.close();
+  cases.push('context shows instruction files in the bound workspace root and opens the scoped file preview');
+
   const effortPage = await browser.newPage({viewport:{width:1280,height:820}});
   effortPage.on('pageerror', error => pageErrors.push(error.message));
   await effortPage.addInitScript(() => {

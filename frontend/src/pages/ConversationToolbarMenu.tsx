@@ -28,12 +28,13 @@ export function navigateMenu(event: KeyboardEvent<HTMLElement>) {
   items[index]?.focus();
 }
 
-export function ConversationToolbarMenu({ label, value, icon, kind, disabled, children }: {
+export function ConversationToolbarMenu({ label, value, icon, kind, disabled, onOpen, children }: {
   label: string;
   value: string;
   icon: ReactNode;
   kind: 'executor' | 'permission' | 'context';
   disabled?: boolean;
+  onOpen?: () => void;
   children: (close: () => void) => ReactNode;
 }) {
   const details = useRef<HTMLDetailsElement>(null);
@@ -53,9 +54,11 @@ export function ConversationToolbarMenu({ label, value, icon, kind, disabled, ch
 
   return <details ref={details} className={`conversation-toolbar-menu is-${kind}`}
     onToggle={event => {
-      if (event.currentTarget.open) document.querySelectorAll<HTMLDetailsElement>('.conversation-toolbar-menu[open]').forEach(menu => {
+      if (!event.currentTarget.open) return;
+      document.querySelectorAll<HTMLDetailsElement>('.conversation-toolbar-menu[open]').forEach(menu => {
         if (menu !== event.currentTarget) menu.open = false;
       });
+      onOpen?.();
     }}
     onBlur={event => {
       if (event.relatedTarget instanceof Node && !event.currentTarget.contains(event.relatedTarget)) close(false);

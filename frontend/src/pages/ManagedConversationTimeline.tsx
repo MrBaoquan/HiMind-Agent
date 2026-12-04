@@ -18,7 +18,7 @@ import './ManagedConversationTimeline.css';
 const markdownPlugins = [remarkGfm];
 export type ConversationResourceAccess = {
   workspace: string;
-  open: (target: ConversationResourceTarget, trigger: HTMLButtonElement) => Promise<void>;
+  open: (target: ConversationResourceTarget, trigger: HTMLElement) => Promise<void>;
   locate: (path: string) => ReturnType<typeof managedSessions.locateResult>;
   reveal?: (path: string) => Promise<void>;
 };
