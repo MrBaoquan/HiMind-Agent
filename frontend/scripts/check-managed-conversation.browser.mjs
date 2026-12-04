@@ -286,8 +286,10 @@ try {
   });
   const saved = await page.evaluate(() => JSON.parse(localStorage.getItem('workspace-conversation-ui.v1:fixture-project')));
   const selectedBeforeReload = saved.selectedSessionId;
-  const persistedDraft = (page, id) => page.evaluate(id =>
-    localStorage.getItem('workspace-conversation-draft.v2:fixture-project:drafts:' + encodeURIComponent(id)), id);
+  const persistedDraft = (page, id) => page.evaluate(id => {
+    const individual = localStorage.getItem('workspace-conversation-draft.v2:fixture-project:drafts:' + encodeURIComponent(id));
+    return individual ?? JSON.parse(localStorage.getItem('workspace-conversation-ui.v1:fixture-project'))?.drafts?.[id];
+  }, id);
   assert.equal(await persistedDraft(page, selectedBeforeReload), '保留在第二个会话的草稿');
   assert.ok(saved.reading[selectedBeforeReload].top >= 1200);
   assert.equal(saved.reading[selectedBeforeReload].follow, false);
