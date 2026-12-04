@@ -23,6 +23,8 @@ pub(crate) struct SwitchApproval {
     pub source_session: String,
     pub source_access: String,
     pub target: super::session_executor::SessionExecutorBinding,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub history_revision: Option<u64>,
 }
 
 #[cfg(test)]

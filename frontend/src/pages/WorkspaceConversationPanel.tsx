@@ -1568,7 +1568,7 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
     const issue = managedError(reason);
     const visibleScope = () => request.session_id ? currentConversation.current === request.session_id
       : !currentConversation.current && currentFileDraft.current === `file-draft:${conversationDraftKey(request.workspace_root, request.request_id)}`;
-    if (request.operation === 'send' && /SESSION_SWITCH_(DRAIN_QUEUE|ATTACHMENTS_REQUIRE_RESELECT|CREATE_PENDING|HANDOFF_TOO_LONG|BINDING_CHANGED|SELECTION_CHANGED)/.test(issue.detail)) {
+    if (request.operation === 'send' && /SESSION_SWITCH_(DRAIN_QUEUE|ATTACHMENTS_REQUIRE_RESELECT|CREATE_PENDING|HANDOFF_TOO_LONG|HANDOFF_HISTORY_CHANGED|BINDING_CHANGED|SELECTION_CHANGED)/.test(issue.detail)) {
       setSubmittedMessage(current => current?.request === request.request_id ? undefined : current);
       keepForRecovery(request);
       if (alive.current && visibleScope()) setIssue(issue);

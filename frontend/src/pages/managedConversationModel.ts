@@ -107,6 +107,7 @@ export function managedError(reason: unknown): { message: string; detail: string
     ['SESSION_SWITCH_CREATE_PENDING', '下一执行器尚未接纳消息。请核对切换状态，草稿已保留。'],
     ['SESSION_SWITCH_ACCESS_UNSUPPORTED', '目标执行器目前无法提供相同的访问权限。'],
     ['SESSION_SWITCH_HANDOFF_TOO_LONG', '交接记录和新消息合计超过长度上限。请缩短后重试。'],
+    ['SESSION_SWITCH_HANDOFF_HISTORY_CHANGED', '会话历史已更新。请重新选择执行器并核对交接内容。'],
     ['SESSION_ORGANIZATION_BUSY', '请先完成当前轮次并处理待派发或待核对的消息。'],
     ['session access migration', '会话存储升级失败，请更新 Agent 后重新读取。已有对话和草稿保留。'],
     ['SESSION_STEER_UNAVAILABLE', '当前连接尚未提供轮次追加，请保留草稿。'],
