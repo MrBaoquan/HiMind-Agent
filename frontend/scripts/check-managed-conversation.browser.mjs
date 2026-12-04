@@ -1404,8 +1404,14 @@ try {
   const artifactImage = artifactDialog.getByRole('img', { name: '构建截图' });
   await artifactImage.waitFor();
   assert.equal(await artifactImage.evaluate(image => image.decode().then(() => image.naturalWidth)), 1);
-  await artifactDialog.getByRole('button', { name: '构建截图', exact: true }).click();
-  await resultsPage.getByRole('menuitem', { name: '查看来源运行', exact: true }).click();
+  const artifactLink = artifactDialog.getByRole('button', { name: '构建截图', exact: true });
+  await artifactLink.press('Shift+F10');
+  const sourceRun = artifactDialog.getByRole('menuitem', { name: '查看来源运行', exact: true });
+  await sourceRun.waitFor();
+  await sourceRun.press('Escape');
+  assert.equal(await artifactLink.evaluate(node => node === document.activeElement), true);
+  await artifactLink.click();
+  await sourceRun.click();
   await resultsPage.waitForFunction(() => sessionStorage.getItem('fixture-opened-result-run') === 'run-fixture');
   await resultsPage.close();
 

@@ -23,5 +23,5 @@ export function ContextMenuSurface({ label, anchor, onClose, children }: {
     const nodes = [...event.currentTarget.querySelectorAll<HTMLElement>('button:not(:disabled),summary')].filter(node => node.getClientRects().length);
     const index = nodes.indexOf(document.activeElement as HTMLElement); if (!nodes.length) return; event.preventDefault();
     nodes[event.key === 'Home' ? 0 : event.key === 'End' ? nodes.length - 1 : (index + (event.key === 'ArrowUp' ? -1 : 1) + nodes.length) % nodes.length]?.focus();
-  }}>{children(close)}</div>, document.body);
+  }}>{children(close)}</div>, anchor.trigger.closest('dialog:modal') ?? document.body);
 }
