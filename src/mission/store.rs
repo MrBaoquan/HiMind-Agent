@@ -486,7 +486,8 @@ impl MissionStore {
         let mission = load_mission(&snapshot, &id)?;
         Ok(mission.filter(|mission| {
             mission.handoff.as_ref().is_some_and(|handoff| {
-                handoff.source_client == source_client && handoff.source_reference == source_reference
+                handoff.source_client == source_client
+                    && handoff.source_reference == source_reference
             })
         }))
     }
