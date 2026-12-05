@@ -65,6 +65,7 @@ const historySize = { min: 184, initial: 244, max: 328 };
 const historyDockMin = 640;
 const reviewSize = { min: 270, initial: 600, max: 760 };
 const conversationMin = 400;
+const draftCheckpointMs = 125;
 
 function savedPaneWidth(pane: string, size: typeof historySize) {
   try {
@@ -948,8 +949,8 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
     const base = draftWrites.current.get(key)?.base ?? previous;
     applyDraftText(scope, id, content);
     draftWrites.current.set(key, { scope, id, content, base });
-    window.clearTimeout(draftTimer.current);
-    draftTimer.current = window.setTimeout(flushDrafts, 125);
+    // Coalesce edits without postponing persistence while typing continues.
+    draftTimer.current ??= window.setTimeout(flushDrafts, draftCheckpointMs);
     window.dispatchEvent(new CustomEvent('himind-conversation-draft-change', { detail: { key, content } }));
   }
   function saveDraft(sessionId: string, value: string) {

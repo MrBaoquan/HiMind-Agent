@@ -246,6 +246,24 @@ try {
   await secondWindow.close();
   checks.push('draft updates in another window remain scoped to the original conversation');
 
+  const activeDraftKey = 'workspace-conversation-draft.v2:fixture-project:drafts:managed%3Aworkspace-preview-followup';
+  await page.clock.install();
+  await page.clock.pauseAt(new Date(Date.now() + 5000));
+  await message.fill('正在输入第一段');
+  await page.clock.runFor(70);
+  await message.fill('正在输入第一段，又写了第二段');
+  await page.clock.runFor(70);
+  assert.equal(await page.evaluate(key => localStorage.getItem(key), activeDraftKey), '正在输入第一段，又写了第二段');
+  const longDraft = '第三段为未发送的长草稿。'.repeat(800);
+  await message.fill(longDraft);
+  await message.blur();
+  assert.equal(await page.evaluate(key => localStorage.getItem(key), activeDraftKey), longDraft);
+  await page.reload({ waitUntil: 'domcontentloaded' });
+  await sidebar.locator('[data-session-row="managed:workspace-preview-followup"]').first().click();
+  await page.waitForFunction(text => document.querySelector('textarea[aria-label="消息"]')?.value === text, longDraft);
+  assert.equal(await readCount('send'), 3);
+  checks.push('continuous typing checkpoints draft text and a long paste survives reload without being sent');
+
   assert.deepEqual(errors, []);
   assert.deepEqual(hashes(), source);
   writeFileSync(resolve(runtime.directory, 'result.json'), JSON.stringify({ checks, geometry, timings, source }, null, 2));
