@@ -341,13 +341,14 @@ if (new URLSearchParams(location.search).has('reading-polish')) {
     yesterday.setDate(yesterday.getDate() - 1);
     yesterday.setHours(14, 32, 12, 0);
     const past = yesterday.getTime();
+    nativeEvent('host.service.switched', '', '');
     nativeEvent('turn.started', 'time-tools', '', past - 50_000);
     nativeEvent('message.user', 'time-tools', '昨日带工具的提问', past);
     for (const step of ['搜索线索', '读取结果']) {
       nativeEvent('tool.started', 'time-tools', '', undefined, { activity_id: step, label: step });
       nativeEvent('tool.completed', 'time-tools', '', undefined, { activity_id: step, label: step, outcome: 'succeeded' });
     }
-    nativeEvent('message.assistant', 'time-tools', '昨日带工具的回复', past - 2000);
+    nativeEvent('message.assistant', 'time-tools', '昨日带工具的回复 [验证记录](https://example.invalid/long-path)\n\n~~~bash\necho internal-tool-trace\n~~~', past - 2000);
     nativeEvent('turn.completed', 'time-tools', '', past - 2000, { outcome:'succeeded', turn_duration_ms:48_000 });
     nativeEvent('turn.started', 'time-short', '', current - 3000);
     nativeEvent('message.user', 'time-short', '今日的短问答', current - 2800);
@@ -356,6 +357,13 @@ if (new URLSearchParams(location.search).has('reading-polish')) {
     nativeEvent('turn.started', 'time-invalid', '', past, {}, 'foreign-native-segment');
     nativeEvent('message.assistant', 'time-invalid', '起点不属于这个执行段');
     nativeEvent('turn.completed', 'time-invalid', '', past + 90_000);
+    nativeEvent('message.user', 'time-nearby', '同一分钟的后续提问', current - 2800);
+    nativeEvent('tool.started', 'time-nearby', '', undefined, { activity_id: 'single-command', label: '检查摘要' });
+    nativeEvent('tool.completed', 'time-nearby', '', undefined, { activity_id: 'single-command', outcome: 'succeeded',
+      review: { version: 1, kind: 'command_result', origin: 'codex', command: 'status', cwd: '.', output: '单步检查通过', exit_code: 0, truncated: false } });
+    nativeEvent('tool.completed', 'time-nearby', '', undefined, { activity_id: 'failed-command', outcome: 'failed',
+      review: { version: 1, kind: 'command_result', origin: 'codex', command: 'status', cwd: '.', output: '单步检查失败', exit_code: 7, truncated: false } });
+    nativeEvent('turn.completed', 'time-nearby', '');
     nativeEvent('turn.started', 'time-active', '', current - 48_000);
     nativeEvent('message.user', 'time-active', '当前轮仍在运行', current - 47_000);
     window.addEventListener('fixture-stop-timing', () => {
@@ -1760,6 +1768,11 @@ if (new URLSearchParams(location.search).has('conversation-flow')) {
     const count = increment('fixture-flow-send');
     const session = backend.sessions.find(item => item.session_id === id)!;
     const turn = 'fixture-flow-turn-' + count;
+    const appendTurn = (kind: string, text = '', payload: ManagedEvent['event']['payload'] = {}) => {
+      append(id, kind, turn, text, payload);
+      Object.assign(backend.events.at(-1)!.event, { runtime_provider: session.runtime_provider, provider_session_id: session.provider_session_id });
+      save();
+    };
     const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(id + ':' + request));
     const providerRequest = 'himind-' + Array.from(new Uint8Array(digest), byte => byte.toString(16).padStart(2, '0')).join('');
     const receipt: ManagedReceipt = { session, request_id: request, turn_id: turn, provider_request_id: providerRequest, delivery_state: 'accepted' };
@@ -1776,11 +1789,13 @@ if (new URLSearchParams(location.search).has('conversation-flow')) {
       phase('reply-' + count);
       if (sessionStorage.getItem('fixture-flow-stream-tools') === '1') {
         previews.delete(id);
-        append(id, 'tool.completed', turn, '', { label: '核对隔离样本', activity_id: turn + '-tool', outcome: 'succeeded' });
-        append(id, 'tool.started', turn, '', { label: '读取样本输出', activity_id: turn + '-read' });
-        append(id, 'tool.completed', turn, '', { label: '读取样本输出', activity_id: turn + '-read', outcome: 'succeeded' });
-        append(id, 'message.assistant', turn, streamedIntro + '\n\n' + '短回复 ' + count + '。\n\n~~~text\n' + streamedCode + '\n~~~');
-        append(id, 'turn.completed', turn);
+        appendTurn('tool.completed', '', { label: '核对隔离样本', activity_id: turn + '-tool', outcome: 'succeeded' });
+        appendTurn('tool.started', '', { label: '读取样本输出', activity_id: turn + '-read' });
+        appendTurn('tool.completed', '', { label: '读取样本输出', activity_id: turn + '-read', outcome: 'succeeded' });
+        appendTurn('message.assistant', streamedIntro + '\n\n' + '短回复 ' + count + '。\n\n~~~text\n' + streamedCode + '\n~~~'
+          + '\n\n| 验收 | 文件 |' + ' 编号 |'.repeat(16) + '\n|' + ' --- |'.repeat(18)
+          + '\n| long-cell | [证据](C:/fixture/dashboard-web/src/a.ts:3) |' + ' SAMPLE_012345 |'.repeat(16));
+        appendTurn('turn.completed');
         return;
       }
       append(id, 'message.assistant', turn, `短回复 ${count}。`);
@@ -1794,7 +1809,7 @@ if (new URLSearchParams(location.search).has('conversation-flow')) {
         window.dispatchEvent(new CustomEvent('fixture-preview-changed', { detail: id }));
       };
       window.addEventListener('fixture-flow-preview-' + count, () => {
-        append(id, 'tool.started', turn, '', { label: '核对隔离样本', activity_id: turn + '-tool' });
+        appendTurn('tool.started', '', { label: '核对隔离样本', activity_id: turn + '-tool' });
         publish(streamedIntro + '\n\n片段 A');
       }, { once: true });
       window.addEventListener('fixture-flow-extend-' + count, () => {

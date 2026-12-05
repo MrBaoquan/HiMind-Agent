@@ -1628,6 +1628,7 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
       follow.current = reading?.follow ?? true;
       const anchor = reading?.anchor ? element.querySelector<HTMLElement>(`[data-sequence="${reading.anchor}"]`) : null;
       if (reading && !reading.follow && anchor && reading.offset !== undefined) {
+        revealTranscriptRow(anchor, element);
         element.scrollTop += anchor.getBoundingClientRect().top - element.getBoundingClientRect().top - reading.offset;
       } else element.scrollTop = reading?.follow ? element.scrollHeight : reading?.top ?? element.scrollHeight;
       hydratedSession.current = selectedId;
@@ -2975,12 +2976,20 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
     } catch (reason) { if (alive.current) setIssue(managedError(reason)); }
     finally { if (alive.current) setBusy(''); }
   }
+  function revealTranscriptRow(row: HTMLElement, container: HTMLElement) {
+    for (let ancestor = row.parentElement; ancestor && ancestor !== container; ancestor = ancestor.parentElement) {
+      if (ancestor instanceof HTMLDetailsElement) ancestor.open = true;
+    }
+  }
   function captureReading(): ConversationReadingPosition | null {
     const element = log.current;
     if (!element) return null;
     const revision = displayedRevision.current?.session === selectedId ? displayedRevision.current?.revision : undefined;
     const rect = element.getBoundingClientRect();
-    const anchor = [...element.querySelectorAll<HTMLElement>('[data-sequence]')].find(row => row.getBoundingClientRect().bottom > rect.top && row.getBoundingClientRect().top < rect.bottom);
+    const anchor = [...element.querySelectorAll<HTMLElement>('[data-sequence]')].find(row => {
+      const bounds = row.getBoundingClientRect();
+      return bounds.height > 0 && bounds.bottom > rect.top && bounds.top < rect.bottom;
+    });
     return { top: element.scrollTop, follow: follow.current, revision,
       ...(anchor ? { anchor: Number(anchor.dataset.sequence), offset: anchor.getBoundingClientRect().top - rect.top } : {}) };
   }
@@ -3144,6 +3153,7 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
     if (!container || !findTarget || findTarget.session !== selectedId) return;
     const target = container.querySelector<HTMLElement>(`[data-sequence="${findTarget.sequence}"]`);
     if (!target) return;
+    revealTranscriptRow(target, container);
     target.dataset.findMatch = 'true';
     target.scrollIntoView({ block: 'center', inline: 'nearest' });
     lastScrollTop.current = container.scrollTop;
@@ -4384,7 +4394,7 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
           <div className="workspace-conversation-messages" role="log" aria-label="对话消息" ref={log} tabIndex={0} onScroll={() => recordReadingPosition(true)}>
             <div className="workspace-conversation-transcript">
             {(selectedEvents[0]?.sequence ?? 0) > 1 ? <button type="button" className="btn" disabled={historyBusy || !historyReady} onClick={() => void earlierMessages()}>{historyBusy ? '正在读取历史…' : '加载更早的消息'}</button> : null}
-            <ManagedConversationTimeline key={selectedId} entries={view.entries} elapsed={timing.elapsed} provider={providerName(selected.runtime_provider)} activeTurn={retired ? "" : view.activeTurn}
+            <ManagedConversationTimeline key={selectedId} entries={view.entries} elapsed={timing.elapsed} terminalTurns={timing.terminal} provider={providerName(selected.runtime_provider)} activeTurn={retired ? "" : view.activeTurn}
               resources={resources} onStageMessage={!retired && !selectedDeleted && historyReady && !busy && !pendingDelivery ? stageMessage : undefined} regenerate={regenerate}
               onInsertMessageReference={!retired && !selectedDeleted && historyReady && !busy && !pendingDelivery ? insertMessageReference : undefined}
               onLocateMessageReference={reference => void openProjectMatch(reference)}

@@ -94,9 +94,15 @@ export function ConversationTurnNavigator({ session, revision, bookmarks, onLoca
 }
 
 const railPreview = (text: string, limit: number) => {
-  const compact = text.trim().replace(/\s+/g, ' ');
+  const compact = text
+    .replace(/^ {0,3}(`{3,}|~{3,}).*(?:\r?\n|$)[\s\S]*?(?:^ {0,3}\1[`~]*[ \t]*$|(?![\s\S]))/gm, '')
+    .replace(/!?\[([^\]\n]+)\]\((?:[^()\n]|\([^()\n]*\))*\)/g, '$1')
+    .replace(/^ {0,3}(?:#{1,6}|>|[-+*])\s+/gm, '')
+    .trim().replace(/\s+/g, ' ');
   return compact.length > limit ? compact.slice(0, limit) + '…' : compact;
 };
+
+const promptId = (row: ManagedEvent) => JSON.stringify([row.session_id, row.sequence, row.event.provider_event_id]);
 
 export function ConversationTurnRail({ prompts, events, reading, bookmarks, onLocate }: {
   prompts: readonly ManagedEvent[];
@@ -105,7 +111,7 @@ export function ConversationTurnRail({ prompts, events, reading, bookmarks, onLo
   bookmarks?: readonly number[];
   onLocate: Locate;
 }) {
-  const [highlighted, setHighlighted] = useState<number>();
+  const [highlighted, setHighlighted] = useState<{ id: string; source: 'pointer' | 'keyboard' }>();
   const previewId = useId();
   const replies = useMemo(() => {
     const result = new Map<string, string>();
@@ -116,17 +122,23 @@ export function ConversationTurnRail({ prompts, events, reading, bookmarks, onLo
     }
     return result;
   }, [events]);
+  useEffect(() => {
+    if (highlighted && !prompts.some(row => promptId(row) === highlighted.id)) setHighlighted(undefined);
+  }, [highlighted, prompts]);
   if (prompts.length < 2) return null;
   const firstAfter = reading === undefined ? -1 : prompts.findIndex(row => row.sequence > reading);
   const current = firstAfter === -1 ? prompts.length - 1 : Math.max(0, firstAfter - 1);
-  const active = highlighted === undefined ? undefined : prompts[highlighted];
-  const activeText = active && (railPreview(active.event.payload.content ?? '', 104) || '图片消息');
+  const activeIndex = highlighted ? prompts.findIndex(row => promptId(row) === highlighted.id) : -1;
+  const active = prompts[activeIndex];
+  const activeText = active && (railPreview(active.event.payload.content ?? '', 104)
+    || (active.event.payload.image_count ? '图片消息' : '查看提问'));
   const activeKey = active && turnTimingKey(active);
-  const reply = activeKey && replies.get(activeKey);
+  const reply = activeKey ? railPreview(replies.get(activeKey) ?? '', 220) : '';
   const timestamp = active && conversationTimestamp(active).value;
   const markCount = Math.min(22, prompts.length);
   const mark = (index: number) => Math.floor((index + .5) * markCount / prompts.length);
-  const position = highlighted === undefined ? 50 : (highlighted + 0.5) * 100 / prompts.length;
+  const position = (activeIndex + 0.5) * 100 / prompts.length;
+  const select = (index: number, source: 'pointer' | 'keyboard') => ({ id: promptId(prompts[index]), source });
 
   function indexAt(event: MouseEvent<HTMLButtonElement> | PointerEvent<HTMLButtonElement>) {
     const box = event.currentTarget.getBoundingClientRect();
@@ -138,16 +150,23 @@ export function ConversationTurnRail({ prompts, events, reading, bookmarks, onLo
     style={{ blockSize: Math.min(220, prompts.length * 12) }}>
     <button className="conversation-turn-track" type="button" aria-label={activeText ? `定位轮次 · ${activeText}` : '浏览轮次刻度'}
       aria-describedby={active ? previewId : undefined}
-      onFocus={() => setHighlighted(index => index ?? current)} onBlur={() => setHighlighted(undefined)}
-      onPointerMove={event => { if (event.pointerType === 'mouse' && !event.buttons) setHighlighted(indexAt(event)); }}
-      onPointerLeave={event => { if (!event.currentTarget.matches(':focus-visible')) setHighlighted(undefined); }}
+      onFocus={event => {
+        if (event.currentTarget.matches(':focus-visible')) setHighlighted(previous => previous ?? select(current, 'keyboard'));
+      }} onBlur={() => setHighlighted(undefined)}
+      onPointerMove={event => {
+        if (event.pointerType !== 'mouse' || event.buttons) return;
+        const next = select(indexAt(event), 'pointer');
+        setHighlighted(previous => previous?.id === next.id && previous.source === 'pointer' ? previous : next);
+      }}
+      onPointerLeave={() => setHighlighted(previous => previous?.source === 'pointer' ? undefined : previous)}
       onClick={event => {
-        const index = event.detail === 0 ? highlighted ?? current : indexAt(event);
+        const target = highlighted && (event.detail === 0 || highlighted.source === 'pointer')
+          ? active : prompts[event.detail === 0 ? current : indexAt(event)];
         setHighlighted(undefined);
-        onLocate(prompts[index].sequence);
+        if (target) onLocate(target.sequence);
       }}
       onKeyDown={event => {
-        const index = highlighted ?? current;
+        const index = activeIndex >= 0 ? activeIndex : current;
         let next: number;
         switch (event.key) {
           case 'ArrowUp': next = Math.max(0, index - 1); break;
@@ -160,17 +179,17 @@ export function ConversationTurnRail({ prompts, events, reading, bookmarks, onLo
           default: return;
         }
         event.preventDefault();
-        setHighlighted(next);
+        setHighlighted(select(next, 'keyboard'));
       }}>
       {Array.from({ length: markCount }, (_, index) => <span key={index} aria-hidden="true"
         data-current={mark(current) === index || undefined}
-        data-preview={active && highlighted !== undefined && mark(highlighted) === index || undefined} />)}
+        data-preview={activeIndex >= 0 && mark(activeIndex) === index || undefined} />)}
     </button>
     {active ? <div className="conversation-turn-preview" role="tooltip" id={previewId} style={{ insetBlockStart: `${position}%` }}>
       <div className="conversation-turn-preview-title">
         <strong>{activeText}</strong>{bookmarks?.includes(active.sequence) ? <Bookmark size={13} aria-label="已加书签" /> : null}
       </div>
-      {reply ? <p>{railPreview(reply, 220)}</p> : null}
+      {reply ? <p>{reply}</p> : null}
       {timestamp !== undefined ? <time dateTime={new Date(timestamp).toISOString()}>{formatConversationTimestamp(timestamp)}</time> : null}
     </div> : null}
   </nav>;

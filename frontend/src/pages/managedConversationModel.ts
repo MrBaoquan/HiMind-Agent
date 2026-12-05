@@ -95,7 +95,7 @@ export function pairManagedActivities(entries: ManagedEvent[]) {
   for (const row of entries) {
     const { event: { event_type, payload, turn_id } } = row;
     if (!turn_id || !payload.activity_id) continue;
-    const key = JSON.stringify([row.session_id, turn_id, payload.activity_id]);
+    const key = JSON.stringify([row.session_id, row.event.runtime_provider, row.event.provider_session_id, turn_id, payload.activity_id]);
     if (event_type === 'tool.started') starts.set(key, row);
     if (event_type === 'tool.completed') {
       const start = starts.get(key);

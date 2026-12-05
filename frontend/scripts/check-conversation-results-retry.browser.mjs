@@ -263,7 +263,12 @@ try {
   await draft.fill('请解释这个构建步骤。');
   await post.click();
   const reply = actions.locator('article.assistant').first();
-  await reply.getByRole('button', { name: '重新生成回复' }).press('Enter');
+  const openMessageAction = async (article, user, label) => {
+    const menu = user ? '更多消息操作' : '更多回复操作';
+    await article.getByRole('button', { name: menu, exact: true }).press('Enter');
+    await actions.getByRole('menu', { name: menu, exact: true }).getByRole('menuitem', { name: label, exact: true }).press('Enter');
+  };
+  await openMessageAction(reply, false, '重新生成回复');
   await actions.waitForFunction(() => document.querySelectorAll('article.assistant').length === 2);
   assert.deepEqual(await messages(actions), ['请解释这个构建步骤。', '请解释这个构建步骤。']);
   cases.push('regenerate-adds-a-new-text-turn-and-keeps-original');
@@ -271,11 +276,11 @@ try {
   await actions.locator('article.assistant').last().getByRole('button', { name: '引用到草稿' }).press('Enter');
   assert.equal(await draft.inputValue(), '> 这是可以重新生成的文字回复。\n\n');
   await actions.waitForFunction(() => document.activeElement === document.querySelector('textarea[aria-label="消息"]'));
-  await actions.locator('article.user').first().getByRole('button', { name: '编辑后重发' }).press('Enter');
+  await openMessageAction(actions.locator('article.user').first(), true, '编辑后重发');
   await actions.getByRole('group', { name: '保留当前草稿' }).getByRole('button', { name: '取消' }).click();
   assert.ok((await draft.inputValue()).startsWith('> '));
   await draft.fill('');
-  await actions.locator('article.user').first().getByRole('button', { name: '编辑后重发' }).press('Enter');
+  await openMessageAction(actions.locator('article.user').first(), true, '编辑后重发');
   assert.equal(await draft.inputValue(), '请解释这个构建步骤。');
   await draft.fill('请用两句话解释这个构建步骤。');
   await post.click();
