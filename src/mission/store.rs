@@ -456,6 +456,41 @@ impl MissionStore {
         handoff_replay_on(&snapshot, key, fingerprint)
     }
 
+    /// Resolve a committed handoff by both its caller and stable source reference.
+    pub(crate) fn handoff_source_snapshot_default(
+        source_client: &str,
+        source_reference: &str,
+    ) -> Result<Option<MissionView>, Box<dyn Error>> {
+        Self::new(crate::store::paths::agent_home().join(MISSION_DB_FILE))
+            .handoff_source_snapshot(source_client, source_reference)
+    }
+
+    pub(crate) fn handoff_source_snapshot(
+        &self,
+        source_client: &str,
+        source_reference: &str,
+    ) -> Result<Option<MissionView>, Box<dyn Error>> {
+        if !self.path.try_exists()? {
+            return Ok(None);
+        }
+        let mut connection = self.authority_connection()?;
+        let snapshot = connection.transaction()?;
+        let id: Option<String> = snapshot
+            .query_row(
+                "SELECT mission_id FROM mission_runs WHERE idempotency_key = ?1",
+                params![source_reference],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let Some(id) = id else { return Ok(None) };
+        let mission = load_mission(&snapshot, &id)?;
+        Ok(mission.filter(|mission| {
+            mission.handoff.as_ref().is_some_and(|handoff| {
+                handoff.source_client == source_client && handoff.source_reference == source_reference
+            })
+        }))
+    }
+
     pub(crate) fn create_handoff_with_fingerprint(
         &self,
         input: &MissionHandoffInput,

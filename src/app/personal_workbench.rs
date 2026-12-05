@@ -23,13 +23,14 @@ struct Handoff {
     message_refs: Vec<String>,
 }
 
+fn valid_work_item_id(id: &str) -> bool {
+    (8..=90).contains(&id.len())
+        && id.starts_with("wi-")
+        && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+}
+
 fn validate(handoff: &Handoff) -> Result<(), String> {
-    if !(8..=90).contains(&handoff.work_item_id.len())
-        || !handoff.work_item_id.starts_with("wi-")
-        || !handoff
-            .work_item_id
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+    if !valid_work_item_id(&handoff.work_item_id)
         || handoff.title.trim().is_empty()
         || handoff.title.chars().count() > 240
         || handoff.draft.trim().is_empty()
@@ -44,6 +45,62 @@ fn validate(handoff: &Handoff) -> Result<(), String> {
         return Err("反馈工作项或交接草稿无效".into());
     }
     Ok(())
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MissionLookup {
+    operation: MissionLookupOperation,
+    work_item_id: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum MissionLookupOperation {
+    ReadMission,
+    OpenMission,
+}
+
+fn project_mission(mission: &crate::mission::MissionView) -> Value {
+    let verified: Vec<_> = mission
+        .tasks
+        .iter()
+        .filter(|task| {
+            task.status == crate::mission::TaskStatus::Completed
+                && task.verification_passed == Some(true)
+        })
+        .map(|task| json!({"title":task.spec.title,"evidence_count":task.evidence_refs.len()}))
+        .collect();
+    json!({
+        "mission_id": mission.mission_id,
+        "status": mission.status,
+        "verified_deliveries": verified,
+    })
+}
+
+fn lookup_mission(app: &AppHandle, input: Value) -> Result<Value, String> {
+    let request: MissionLookup =
+        serde_json::from_value(input).map_err(|error| error.to_string())?;
+    if !valid_work_item_id(&request.work_item_id) {
+        return Err("工作项 ID 无效".into());
+    }
+    let mission = crate::mission::MissionStore::handoff_source_snapshot_default(
+        "personal-workbench",
+        &format!("work-item:{}", request.work_item_id),
+    )
+    .map_err(|error| error.to_string())?;
+    let Some(mission) = mission else {
+        return Ok(json!({ "mission_id": null }));
+    };
+    if matches!(request.operation, MissionLookupOperation::OpenMission) {
+        app.get_webview_window("main").ok_or("Agent 主窗口不可用")?;
+        app.emit_to("main", "himind:mission-navigate", json!({
+            "mission_id": mission.mission_id,
+            "mission_view": if mission.status == crate::mission::MissionStatus::Completed { "delivery" } else { "collaboration" },
+        })).map_err(|error| error.to_string())?;
+        super::ui::show_main_window(app);
+    }
+    Ok(project_mission(&mission))
 }
 
 fn registered_workspace(
@@ -140,6 +197,9 @@ pub(super) fn invoke(
     context: &InvocationContext,
     input: Value,
 ) -> Result<Value, String> {
+    if input.get("operation").is_some() {
+        return lookup_mission(app, input);
+    }
     let handoff: Handoff = serde_json::from_value(input).map_err(|error| error.to_string())?;
     validate(&handoff)?;
     let registry = Registry::load().map_err(|error| error.to_string())?;
@@ -179,6 +239,149 @@ mod tests {
     use super::*;
     use crate::session_service::runtime::control::SessionRuntimeReference;
     use crate::workspace_registry::{RegistryProject, RegistryWorkspace};
+
+    #[test]
+    #[ignore = "requires a draft created in the isolated workbench desktop acceptance profile"]
+    fn workbench_desktop_checklist_delivery() {
+        use crate::mission::{
+            MissionAssignmentInput, MissionPlanProposal, MissionStatus, MissionStore,
+        };
+        use std::{fs, path::PathBuf, time::Duration};
+
+        let root = PathBuf::from(std::env::var_os("HIMIND_AGENT_HOME").unwrap());
+        assert!(root.ends_with(".tmp/mission-closure/agent-profile"));
+        let receipts = PathBuf::from(std::env::var_os("HIMIND_WORKBENCH_DRAFT_RECEIPTS").unwrap());
+        let receipts: Value = serde_json::from_slice(&fs::read(receipts).unwrap()).unwrap();
+        let store = MissionStore::open_default().unwrap();
+        let workflows = crate::workflow::WorkflowStore::open_default().unwrap();
+        let work_items = receipts["workItems"].as_array().unwrap();
+        assert_eq!(work_items.len(), 2);
+        for (index, item) in work_items.iter().enumerate() {
+            let scope = format!("work-item:{}", item["itemId"].as_str().unwrap());
+            let mission = store
+                .handoff_source_snapshot("personal-workbench", &scope)
+                .unwrap()
+                .unwrap();
+            assert_eq!(item["missionId"], mission.mission_id);
+            assert!(store
+                .handoff_source_snapshot("different-client", &scope)
+                .unwrap()
+                .is_none());
+            assert_eq!(mission.status, MissionStatus::AwaitingAssignment);
+            assert_eq!(project_mission(&mission)["verified_deliveries"], json!([]));
+            let workspace = PathBuf::from(&mission.workspace.root);
+            assert!(workspace.ends_with(".tmp/mission-closure/test-project"));
+
+            let pin = mission.workflow.as_ref().unwrap();
+            let (package, _) = workflows
+                .load_pinned_version(
+                    &pin.workflow_id,
+                    &pin.workflow_version,
+                    &pin.workflow_sha256,
+                )
+                .unwrap();
+            let mut roles: Vec<_> = package.roles.keys().collect();
+            roles.sort();
+            let role = roles[0];
+            let assignment: MissionAssignmentInput = serde_json::from_value(json!({
+                "applied_by": "local-checklist-test",
+                "roles": roles.into_iter().map(|role_id| json!({
+                    "role_id": role_id, "executor": "personal.codex", "expert_selection": "generic"
+                })).collect::<Vec<_>>(),
+            }))
+            .unwrap();
+            let id = &mission.mission_id;
+            store
+                .assign_roles_with_store(id, &assignment, &workflows)
+                .unwrap();
+            let output = format!("checklist-result-{index}.json");
+            let check = format!("node --test verify-checklist-{index}.cjs");
+            let plan: MissionPlanProposal = serde_json::from_value(json!({
+                "summary":"核对清单里的非空行，并生成一份本地结果",
+                "tasks":[{
+                    "id":"checklist", "title":"核对清单并生成结果", "objective":"核对非空行",
+                    "read_paths":["checklist.txt"], "write_paths":[output],
+                    "acceptance_criteria":["清单有 3 行"], "required_checks":[check],
+                    "execution":{"executor":"personal.codex","role_id":role}
+                }],
+                "required_acceptance":["验收脚本通过"],
+                "budget":{"max_rounds":4,"max_minutes":15,"max_repair_attempts":1}
+            }))
+            .unwrap();
+            let planned = store.propose_plan(id, &plan).unwrap();
+            store
+                .confirm_plan(
+                    id,
+                    &planned.plan_sha256,
+                    &["checklist".into()],
+                    &[output.clone()],
+                    &[],
+                    &[],
+                    "local-checklist-test",
+                )
+                .unwrap();
+            let implementation = format!("local-checklist-implementation-{index}");
+            let verification = format!("local-checklist-verification-{index}");
+            store
+                .begin_task_attempt(id, "checklist", &implementation)
+                .unwrap();
+            let run = std::process::Command::new("node")
+                .args(["count-checklist.cjs", &output])
+                .current_dir(&workspace)
+                .output()
+                .unwrap();
+            assert!(run.status.success(), "{:?}", run);
+            store
+                .await_task_verification(id, "checklist", &implementation, "已生成本地清单结果")
+                .unwrap();
+            store
+                .begin_verification_attempt(id, "checklist", &verification)
+                .unwrap();
+            let checks = crate::mission::run_required_checks(
+                &workspace,
+                &[check],
+                Duration::from_secs(30),
+                &|| Ok(false),
+            );
+            assert_eq!(checks.len(), 1);
+            assert_eq!(checks[0].exit_code, 0, "{:?}", checks);
+            store
+                .append_event(
+                    id,
+                    "host_verification_checked",
+                    "checklist",
+                    "本地清单验收通过",
+                    json!({
+                        "plan_sha256": planned.plan_sha256, "implementation_run_id": implementation,
+                        "verification_run_id": verification, "passed":true, "checks": checks
+                    }),
+                )
+                .unwrap();
+            let completed = store
+                .record_verification_result(
+                    id,
+                    "checklist",
+                    &implementation,
+                    &verification,
+                    true,
+                    &[output],
+                    "独立 Node 检查读回 3 行",
+                )
+                .unwrap();
+            assert_eq!(completed.status, MissionStatus::Completed);
+            let snapshot = store
+                .handoff_source_snapshot("personal-workbench", &scope)
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                project_mission(&snapshot)["verified_deliveries"],
+                json!([{
+                    "title":"核对清单并生成结果", "evidence_count":1
+                }])
+            );
+            println!("{} {}", scope, project_mission(&snapshot));
+        }
+    }
 
     fn feedback_handoff() -> Handoff {
         serde_json::from_value(json!({
