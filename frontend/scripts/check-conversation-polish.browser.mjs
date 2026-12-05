@@ -12,6 +12,7 @@ const root=resolve(dirname(fileURLToPath(import.meta.url)),'..'),runtime=createR
 const paths=['src/components/Shell.tsx','src/components/ConversationShell.css','src/components/SecondaryWorkspace.css','src/components/ProductWorkspace.css','src/themes/index.css','src/pages/ConversationProjectList.tsx','src/pages/ConversationDetailsPopover.tsx','src/pages/WorkspaceConversationPanel.tsx','src/pages/WorkspaceConversationPanel.css','src/pages/ManagedConversationSettings.tsx','src/pages/ManagedConversationSettings.css','src/pages/useConversationDirectory.ts','src/pages/ConversationGitWorkspaces.tsx','src/pages/ConversationGitWorkspaces.css','src/pages/BuiltinAiProjectConversations.tsx','src/pages/managedConversationUiState.ts','scripts/fixtures/workspace-conversation.tsx','scripts/check-conversation-polish.browser.mjs','styles.css','package-lock.json'];
 const hashes=()=>Object.fromEntries(paths.map(path=>[path,createHash('sha256').update(readFileSync(resolve(root,path))).digest('hex')]));
 paths.push('src/pages/ConversationHistoryDirectory.tsx', 'src/pages/useConversationIntentPrefetch.ts');
+paths.push('src/pages/conversationTiming.ts', 'src/pages/ConversationActivity.tsx', 'src/pages/ManagedConversationTimeline.tsx', 'src/pages/ManagedConversationTimeline.css');
 const before=hashes(),checks=[],geometry=[],errors=[],started=Date.now();
 const server=await createServer({root,configFile:false,cacheDir:runtime.cache,plugins:[react()],server:{host:'127.0.0.1',port:0,hmr:false}});await server.listen();
 const browser=await chromium.launch({headless:true,channel:'msedge'}),context=await browser.newContext({viewport:{width:1440,height:1030},reducedMotion:'reduce'}),page=await context.newPage();
@@ -177,6 +178,36 @@ try{
  await crossProject.locator('article[data-find-match]').getByText('剪辑流程可用。',{exact:true}).waitFor();
  await crossProject.close();
  checks.push('Ctrl+K switches between project, conversation title and scoped Unicode message search and locates the exact hit');
+ for (const [theme,width] of [['light',1440],['dark',360]]) {
+  const timeContext=await browser.newContext({colorScheme:theme,viewport:{width,height:900},reducedMotion:'reduce',hasTouch:width<400,isMobile:width<400});
+  try {
+   const timePage=await timeContext.newPage();
+   timePage.on('pageerror',error=>errors.push(error.message));
+   await timePage.goto(url+'&conversation-timing',{waitUntil:'domcontentloaded'});
+   const log=timePage.getByRole('log',{name:'对话消息',exact:true});
+   const summary=log.locator('.managed-turn-process summary').filter({hasText:'用时 48 秒'});
+   await summary.waitFor();
+   assert.equal(await log.getByText('用时 48 秒',{exact:true}).count(),1);
+   await summary.click();
+   await log.getByText('搜索线索',{exact:true}).waitFor();
+   const oldPrompt=log.locator('article.user').filter({hasText:'昨日带工具的提问'});
+   const oldTime=oldPrompt.getByRole('button',{name:/消息时间/});
+   if(width<400) assert.ok((await rect(oldPrompt.locator('.managed-user-bubble'))).width>100,'touch actions leave the message bubble its own width');
+   assert.match(await oldTime.locator('time').innerText(),/\d{1,2}[/月]\d{1,2}.*14:32/);
+   if(width<400) await oldTime.tap();else { await oldTime.focus(); await oldTime.press('Enter'); }
+   await oldPrompt.getByRole('status').filter({hasText:/消息时间/}).waitFor();
+   await timePage.screenshot({path:resolve(runtime.directory,'message-time-'+theme+'.png'),animations:'disabled'});
+   const short=log.locator('article.assistant').filter({hasText:'简短的回复'});
+   assert.equal(await short.getByRole('button',{name:/用时 2 秒/}).count(),1);
+   const unanchored=log.locator('article.assistant').filter({hasText:'起点不属于这个执行段'});
+   assert.equal(await unanchored.getByRole('button',{name:/用时/}).count(),0);
+   await timePage.getByText(/运行中 · (4[8-9]|5\d) 秒/).waitFor();
+   await timePage.evaluate(()=>window.dispatchEvent(new Event('fixture-stop-timing')));
+   await timePage.getByText(/运行中 ·/).waitFor({state:'hidden'});
+   assert.equal(await timePage.evaluate(()=>document.documentElement.scrollWidth<=innerWidth+1),true);
+  } finally { await timeContext.close(); }
+ }
+ checks.push('message time is keyboard and touch accessible, native elapsed appears once, active timing stops, and foreign native segments cannot supply the start');
  assert.deepEqual(errors,[]);assert.deepEqual(hashes(),before);
  writeFileSync(resolve(runtime.directory,'result.json'),JSON.stringify({checks,geometry,errors,inputs:before,elapsedMs:Date.now()-started},null,2));console.log(JSON.stringify({passed:true,groups:checks.length,evidence:runtime.directory}));
 }catch(error){await shot('failure').catch(()=>{});writeFileSync(resolve(runtime.directory,'failure.json'),JSON.stringify({error:String(error),checks,geometry,errors},null,2));throw error;}

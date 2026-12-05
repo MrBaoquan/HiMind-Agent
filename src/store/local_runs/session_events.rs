@@ -497,7 +497,7 @@ impl LocalRunLedger {
                         } else if no_origin(&right) {
                             drop_origin(&mut left);
                         }
-                        left == right
+                        left.matches_replay(&right)
                     };
                 match (diagnostic(&stored), diagnostic(event)) {
                     (None, Some(failure))

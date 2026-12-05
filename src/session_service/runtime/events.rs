@@ -26,6 +26,59 @@ impl SessionRuntimeEvent {
         if self == incoming {
             return true;
         }
+        let codex_timing = self.runtime_provider == crate::runtime::PROVIDER_CODEX
+            && incoming.runtime_provider == self.runtime_provider
+            && incoming.event_type == self.event_type
+            && matches!(
+                self.event_type.as_str(),
+                "turn.started"
+                    | "turn.completed"
+                    | "turn.failed"
+                    | "turn.canceled"
+                    | "message.user"
+                    | "message.assistant"
+            );
+        if codex_timing {
+            use super::codex_events::MAX_UNIX_MILLIS;
+            let mut left = self.clone();
+            let mut right = incoming.clone();
+            if left.occurred_at_ms.is_none()
+                && right
+                    .occurred_at_ms
+                    .is_some_and(|value| (1..=MAX_UNIX_MILLIS).contains(&value))
+            {
+                right.occurred_at_ms = None;
+            } else if right.occurred_at_ms.is_none()
+                && left
+                    .occurred_at_ms
+                    .is_some_and(|value| (1..=MAX_UNIX_MILLIS).contains(&value))
+            {
+                left.occurred_at_ms = None;
+            }
+            if matches!(
+                self.event_type.as_str(),
+                "turn.completed" | "turn.failed" | "turn.canceled"
+            ) {
+                let without_duration = |known: &mut Self, unknown: &Self| {
+                    if unknown.payload.get("turn_duration_ms").is_none()
+                        && known.payload["turn_duration_ms"]
+                            .as_i64()
+                            .is_some_and(|value| (1..=MAX_UNIX_MILLIS).contains(&value))
+                    {
+                        known
+                            .payload
+                            .as_object_mut()
+                            .unwrap()
+                            .remove("turn_duration_ms");
+                    }
+                };
+                without_duration(&mut left, &right);
+                without_duration(&mut right, &left);
+            }
+            if &left != self || &right != incoming {
+                return left.matches_replay(&right);
+            }
+        }
         if self.runtime_provider == crate::runtime::PROVIDER_CODEX
             && self.event_type == "turn.started"
         {

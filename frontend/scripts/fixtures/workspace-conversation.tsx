@@ -329,6 +329,39 @@ if (new URLSearchParams(location.search).has('reading-polish')) {
     append(session, 'turn.completed', turn);
     window.dispatchEvent(new CustomEvent('fixture-conversation-changed', { detail: session }));
   });
+  if (new URLSearchParams(location.search).has('conversation-timing')) {
+    const native = backend.sessions.find(row => row.session_id === session)!;
+    const nativeEvent = (kind: string, turn: string, content: string, time?: number, payload: ManagedEvent['event']['payload'] = {}, segment = native.provider_session_id) => {
+      append(session, kind, turn, content, payload);
+      Object.assign(backend.events.at(-1)!.event, { runtime_provider: 'personal.codex', provider_session_id: segment, occurred_at_ms: time });
+      save();
+    };
+    const current = Date.now();
+    const yesterday = new Date(current);
+    yesterday.setDate(yesterday.getDate() - 1);
+    yesterday.setHours(14, 32, 12, 0);
+    const past = yesterday.getTime();
+    nativeEvent('turn.started', 'time-tools', '', past - 50_000);
+    nativeEvent('message.user', 'time-tools', '昨日带工具的提问', past);
+    for (const step of ['搜索线索', '读取结果']) {
+      nativeEvent('tool.started', 'time-tools', '', undefined, { activity_id: step, label: step });
+      nativeEvent('tool.completed', 'time-tools', '', undefined, { activity_id: step, label: step, outcome: 'succeeded' });
+    }
+    nativeEvent('message.assistant', 'time-tools', '昨日带工具的回复', past - 2000);
+    nativeEvent('turn.completed', 'time-tools', '', past - 2000, { outcome:'succeeded', turn_duration_ms:48_000 });
+    nativeEvent('turn.started', 'time-short', '', current - 3000);
+    nativeEvent('message.user', 'time-short', '今日的短问答', current - 2800);
+    nativeEvent('message.assistant', 'time-short', '简短的回复', current - 1000);
+    nativeEvent('turn.completed', 'time-short', '', current - 500, { outcome:'succeeded', turn_duration_ms:2500 });
+    nativeEvent('turn.started', 'time-invalid', '', past, {}, 'foreign-native-segment');
+    nativeEvent('message.assistant', 'time-invalid', '起点不属于这个执行段');
+    nativeEvent('turn.completed', 'time-invalid', '', past + 90_000);
+    nativeEvent('turn.started', 'time-active', '', current - 48_000);
+    nativeEvent('message.user', 'time-active', '当前轮仍在运行', current - 47_000);
+    window.addEventListener('fixture-stop-timing', () => {
+      nativeEvent('turn.canceled', 'time-active', '', current + 1000, { outcome:'canceled', turn_duration_ms:49_000 });
+    }, { once:true });
+  }
 }
 if (nativeForkPreview && !sessionStorage.getItem('fixture-applied-revert') && !backend.events.some(row => row.event.turn_id === 'fixture-later-native-turn')) {
   const session = 'managed:workspace-preview';

@@ -1,5 +1,5 @@
 import { createContext, isValidElement, memo, useContext, useEffect, useId, useMemo, useRef, useState, type ReactNode } from 'react';
-import { Bookmark, Check, ChevronRight, CircleAlert, Copy, CornerUpLeft, FolderOpen, GitFork, History, Link2, PanelRight, Pencil, Quote, RotateCcw, Wrench } from 'lucide-react';
+import { Bookmark, Check, ChevronRight, CircleAlert, Clock, Copy, CornerUpLeft, FolderOpen, GitFork, History, Link2, PanelRight, Pencil, Quote, RotateCcw, Wrench } from 'lucide-react';
 import Markdown, { type Components } from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import { BusyIndicator } from '../components/BusyIndicator';
@@ -14,6 +14,7 @@ import { UnifiedDiff } from './ConversationDiff';
 import type { DiffCommentControls } from './conversationReviewComments';
 import { messageReferences, type MessageReference } from './conversationMessageReferences';
 import { splitMarkdownBlocks } from './streamingMarkdownBlocks';
+import { formatTurnDuration, nativeTimestamp, recordedTimestamp, turnTimingKey } from './conversationTiming';
 import './ManagedConversationTimeline.css';
 
 const markdownPlugins = [remarkGfm];
@@ -128,7 +129,34 @@ export const AssistantMarkdown = memo(function AssistantMarkdown({ content }: { 
   </div>;
 });
 
-function MessageActions({ content, user, onStage, onInsertMessageReference, onRegenerate, onLinkArtifact, onReturnSideReply, onFork, onHandoff, onEditRevert, onRevert, onBookmark, bookmarked }: {
+function MessageTime({row, duration}: {row: ManagedEvent; duration?: string}) {
+  const [expanded, setExpanded] = useState(false);
+  const source = nativeTimestamp(row.event.occurred_at_ms);
+  const ms = source ?? recordedTimestamp(row.observed_at);
+  if (ms === undefined && !duration) return null;
+  const stamp = ms === undefined ? undefined : new Date(ms);
+  const date = stamp?.toLocaleString('zh-CN', { year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', second: '2-digit' });
+  const sameDay = stamp?.toDateString() === new Date().toDateString();
+  const short = stamp?.toLocaleString('zh-CN', { ...(sameDay ? {} : {month: '2-digit', day: '2-digit'}), hour: '2-digit', minute: '2-digit' });
+  const full = [date ? (source !== undefined ? '消息时间 ' : '记录时间 ') + date : '', duration].filter(Boolean).join(' · ');
+  return <span className="managed-message-time">
+    <button className="btn btn-icon" type="button" title={full} aria-label={full} aria-expanded={expanded}
+      onClick={() => setExpanded(value => !value)} onBlur={() => setExpanded(false)} onKeyDown={event => {
+        if (event.key === 'Escape' && expanded) {
+          event.stopPropagation();
+          setExpanded(false);
+        }
+      }}>
+      <Clock size={13} aria-hidden="true" />
+      {stamp ? <time dateTime={stamp.toISOString()}>{short}</time> : null}
+      {duration ? <span>{duration}</span> : null}
+    </button>
+    {expanded ? <span className="managed-message-time-detail" role="status">{full}</span> : null}
+  </span>;
+}
+
+function MessageActions({ row, duration, content, user, onStage, onInsertMessageReference, onRegenerate, onLinkArtifact, onReturnSideReply, onFork, onHandoff, onEditRevert, onRevert, onBookmark, bookmarked }: {
+  row: ManagedEvent; duration?: string;
   content: string; user: boolean; onStage?: (mode: 'edit' | 'quote') => void; onRegenerate?: () => void;
   onLinkArtifact?: (button: HTMLButtonElement) => void;
   onReturnSideReply?: () => void;
@@ -150,9 +178,9 @@ function MessageActions({ content, user, onStage, onInsertMessageReference, onRe
   }
   const copyLabel = user ? '复制消息' : '复制回复';
   return <div className="managed-message-actions" role="group" aria-label={user ? '消息操作' : '回复操作'}>
-    <button type="button" className="btn btn-icon" aria-label={copyLabel} title={copyLabel} onClick={() => void copy()}>
+    {content ? <button type="button" className="btn btn-icon" aria-label={copyLabel} title={copyLabel} onClick={() => void copy()}>
       {result === 'copied' ? <Check size={15} aria-hidden="true" /> : <Copy size={15} aria-hidden="true" />}
-    </button>
+    </button> : null}
     {onStage ? <button type="button" className="btn btn-icon" aria-label="引用到草稿" title="引用到草稿" onClick={() => onStage('quote')}><Quote size={15} aria-hidden="true" /></button> : null}
     {onInsertMessageReference ? <button type="button" className="btn btn-icon" aria-label="插入消息引用" title="插入可跳转的消息引用" onClick={onInsertMessageReference}><Link2 size={15} aria-hidden="true" /></button> : null}
     {onBookmark ? <button type="button" className="btn btn-icon" aria-label={bookmarked ? '移除书签' : '添加书签'} title={bookmarked ? '移除书签' : '添加书签'}
@@ -165,6 +193,7 @@ function MessageActions({ content, user, onStage, onInsertMessageReference, onRe
     {onHandoff ? <button type="button" className="btn btn-icon" aria-label="从此轮交接" title="从此轮交接" onClick={onHandoff}><CornerUpLeft size={15} aria-hidden="true" /></button> : null}
     {onEditRevert ? <button type="button" className="btn btn-icon" aria-label="编辑并回滚到此轮" title="编辑并回滚到此轮" onClick={onEditRevert}><History size={15} aria-hidden="true" /></button> : null}
     {onRevert ? <button type="button" className="btn btn-icon" aria-label="回滚到此轮之前" title="回滚到此轮之前" onClick={onRevert}><History size={15} aria-hidden="true" /></button> : null}
+    <MessageTime row={row} duration={duration} />
     <span role="status">{result === 'copied' ? (user ? '消息已复制' : '回复已复制') : result === 'failed' ? '复制失败，请选中内容后手动复制。' : ''}</span>
   </div>;
 }
@@ -328,8 +357,9 @@ export function ManagedConversationPreview({ content, continuation, provider }: 
   </article>;
 }
 
-export const ManagedConversationTimeline = memo(function ManagedConversationTimeline({ entries, provider, activeTurn, resources, onStageMessage, onInsertMessageReference, onLocateMessageReference, regenerate, onLinkArtifact, onOpenWorkflowRun, onOpenResult, onReturnSideReply, onFork, onHandoff, onEditRevert, onRevert, completedTurns, onBookmark, bookmarks }: {
+export const ManagedConversationTimeline = memo(function ManagedConversationTimeline({ entries, elapsed, provider, activeTurn, resources, onStageMessage, onInsertMessageReference, onLocateMessageReference, regenerate, onLinkArtifact, onOpenWorkflowRun, onOpenResult, onReturnSideReply, onFork, onHandoff, onEditRevert, onRevert, completedTurns, onBookmark, bookmarks }: {
   entries: ManagedEvent[];
+  elapsed?: ReadonlyMap<string, number>;
   provider: string;
   activeTurn: string;
   resources?: ConversationResourceAccess;
@@ -351,6 +381,22 @@ export const ManagedConversationTimeline = memo(function ManagedConversationTime
 }) {
   const { pairs, consumed } = pairManagedActivities(entries);
   const visibleRows = entries.filter(row => !consumed.has(row.sequence));
+  const firstTool = new Map<string, number>();
+  const lastAssistant = new Map<string, number>();
+  const shownDuration = new Set<string>();
+  for (const row of visibleRows) {
+    const key = turnTimingKey(row);
+    if (!key || !elapsed?.has(key)) continue;
+    if (row.event.event_type === 'message.assistant') lastAssistant.set(key, row.sequence);
+    if (row.event.event_type.startsWith('tool.') && !firstTool.has(key)) firstTool.set(key, row.sequence);
+  }
+  function durationLabel(row: ManagedEvent, display: boolean) {
+    const key = turnTimingKey(row);
+    const duration = key && elapsed?.get(key);
+    if (!display || !key || !duration || shownDuration.has(key)) return undefined;
+    shownDuration.add(key);
+    return '用时 ' + formatTurnDuration(duration);
+  }
   function linkedMessage(content: string) {
     if (!onLocateMessageReference) return content;
     const parts: ReactNode[] = [];
@@ -366,7 +412,6 @@ export const ManagedConversationTimeline = memo(function ManagedConversationTime
       const { session_id, sequence, event } = row;
       const { event_type: kind, payload, turn_id: turn } = event;
       const stage = onStageMessage ? (mode: 'edit' | 'quote') => onStageMessage(row, mode) : undefined;
-      const stamp = new Date(/^\d+$/.test(row.observed_at) ? Number(row.observed_at) * 1000 : row.observed_at);
       if (kind === 'host.executor.switched' && payload.from && payload.to) {
         return <div key={sequence} data-sequence={sequence} className="workspace-conversations-feedback">
           {managedProviderNames[payload.from] || payload.from} → {managedProviderNames[payload.to] || payload.to}
@@ -377,21 +422,20 @@ export const ManagedConversationTimeline = memo(function ManagedConversationTime
       </div>;
       if (kind === 'message.user') return <article key={sequence} data-sequence={sequence} className="user">
         <strong className="managed-message-author">你</strong>
-        {Number.isNaN(stamp.getTime()) ? null : <time className="managed-prompt-time" dateTime={stamp.toISOString()}>{stamp.toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit' })}</time>}
         <div className="managed-user-bubble">
           <p className="managed-message-text">{linkedMessage(payload.content ?? '')}</p>
           {payload.image_count ? <small className="managed-message-attachment">包含 {payload.image_count} 张图片</small> : null}
         </div>
-        {payload.content ? <MessageActions content={payload.content} user onStage={stage}
+        <MessageActions row={row} content={payload.content ?? ''} user onStage={payload.content ? stage : undefined}
           bookmarked={bookmarks?.includes(sequence)} onBookmark={onBookmark && (() => onBookmark(sequence))}
           onInsertMessageReference={onInsertMessageReference ? () => onInsertMessageReference(row) : undefined}
           onEditRevert={onEditRevert && turn && completedTurns?.has(turn) && !payload.image_count ? () => onEditRevert(row) : undefined}
-          onRevert={onRevert && turn && completedTurns?.has(turn) ? () => onRevert(turn) : undefined} /> : null}
+          onRevert={onRevert && turn && completedTurns?.has(turn) ? () => onRevert(turn) : undefined} />
       </article>;
       if (kind === 'message.assistant') return <article key={sequence} data-sequence={sequence} className="assistant">
         <strong className="managed-message-author sr-only">{event.runtime_provider ? managedProviderNames[event.runtime_provider] || event.runtime_provider : provider}</strong>
         <AssistantMarkdown content={payload.content ?? ''} />
-        {payload.content ? <MessageActions content={payload.content} user={false} onStage={stage}
+        {payload.content ? <MessageActions row={row} duration={durationLabel(row, lastAssistant.get(turnTimingKey(row) ?? '') === sequence)} content={payload.content} user={false} onStage={stage}
           bookmarked={bookmarks?.includes(sequence)} onBookmark={onBookmark && (() => onBookmark(sequence))}
           onInsertMessageReference={onInsertMessageReference ? () => onInsertMessageReference(row) : undefined}
           onRegenerate={regenerate?.answerSequence === sequence ? regenerate.run : undefined}
@@ -478,12 +522,17 @@ export const ManagedConversationTimeline = memo(function ManagedConversationTime
   function flushCompleted() {
     const ordinary = completed.filter(step => !step.hasResult);
     if (ordinary.length > 1) {
+      const row = ordinary[0].row;
+      const duration = durationLabel(row, true);
       timeline.push(<details className="managed-turn-process" key={ordinary[0].row.sequence}>
-        <summary data-sequence={ordinary[0].row.sequence}><ChevronRight size={13} aria-hidden="true" />执行过程 · {completed.length} 步</summary>
+        <summary data-sequence={row.sequence}><ChevronRight size={13} aria-hidden="true" />{duration ?? `执行过程 · ${completed.length} 步`}</summary>
         {ordinary.map(({ row }) => renderRow(row))}
       </details>);
       deliveries.push(...completed.filter(step => step.hasResult));
     } else {
+      const first = completed[0]?.row;
+      const duration = first && durationLabel(first, true);
+      if (duration) timeline.push(<p className="managed-turn-process managed-turn-duration" key={`duration:${first.sequence}`}>{duration}</p>);
       timeline.push(...completed.map(({ row }) => renderRow(row)));
     }
     completed = [];
@@ -496,7 +545,12 @@ export const ManagedConversationTimeline = memo(function ManagedConversationTime
     if (!quietStep || completed[0]?.row.event.turn_id !== event.turn_id) flushCompleted();
     if (deliveries.length && (event.turn_id !== deliveries[0].row.event.turn_id || event.event_type === 'message.user')) flushDeliveries();
     if (quietStep) completed.push({ row, hasResult: Boolean(review) });
-    else timeline.push(renderRow(row));
+    else {
+      const key = turnTimingKey(row);
+      const duration = durationLabel(row, Boolean(key && firstTool.get(key) === row.sequence));
+      if (duration) timeline.push(<p className="managed-turn-process managed-turn-duration" key={`duration:${row.sequence}`}>{duration}</p>);
+      timeline.push(renderRow(row));
+    }
     if (event.event_type === 'message.assistant') flushDeliveries();
   }
   flushCompleted();

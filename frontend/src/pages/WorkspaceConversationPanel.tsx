@@ -26,6 +26,7 @@ import { ConversationDelivery } from './ConversationDelivery';
 import { isConversationDocument, readConversationDocument } from './conversationDocumentImport';
 import { ConversationQuestions } from './ConversationQuestions';
 import { ConversationActivity } from './ConversationActivity';
+import { conversationTurnTiming, turnTimingKey } from './conversationTiming';
 import { ConversationFind } from './ConversationFind';
 import { ConversationTurnNavigator } from './ConversationTurnNavigator';
 import { ConversationHistoryDirectory } from './ConversationHistoryDirectory';
@@ -615,6 +616,11 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
   const control = turnState && turnState.session === selectedId ? turnState.value : null;
   const turnFailure = control?.outcome === 'turn.failed' ? control.failure : null;
   const view = { ...projection, activeTurn: control?.active_turn ?? projection.activeTurn, outcome: control?.outcome ?? projection.outcome };
+  const timing = useMemo(() => conversationTurnTiming(selectedEvents), [selectedEvents]);
+  const activeStart = view.activeTurn ? selectedEvents.find(row => row.event.event_type === 'turn.started'
+    && row.event.turn_id === view.activeTurn && row.event.runtime_provider === selected?.runtime_provider
+    && (!selected?.provider_session_id || row.event.provider_session_id === selected.provider_session_id)) : undefined;
+  const activeStartedAt = activeStart ? timing.starts.get(turnTimingKey(activeStart) ?? '') : undefined;
   const activity = useMemo(() => {
     const { pairs } = pairManagedActivities(projection.entries);
     return projection.entries.filter(row => row.event.event_type === 'tool.started'
@@ -4367,7 +4373,7 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
           <div key={selectedId} className="workspace-conversation-messages" role="log" aria-label="对话消息" ref={log} tabIndex={0} onScroll={() => recordReadingPosition(true)}>
             <div className="workspace-conversation-transcript">
             {(selectedEvents[0]?.sequence ?? 0) > 1 ? <button type="button" className="btn" disabled={historyBusy || !historyReady} onClick={() => void earlierMessages()}>{historyBusy ? '正在读取历史…' : '加载更早的消息'}</button> : null}
-            <ManagedConversationTimeline key={selectedId} entries={view.entries} provider={providerName(selected.runtime_provider)} activeTurn={retired ? "" : view.activeTurn}
+            <ManagedConversationTimeline key={selectedId} entries={view.entries} elapsed={timing.elapsed} provider={providerName(selected.runtime_provider)} activeTurn={retired ? "" : view.activeTurn}
               resources={resources} onStageMessage={!retired && !selectedDeleted && historyReady && !busy && !pendingDelivery ? stageMessage : undefined} regenerate={regenerate}
               onInsertMessageReference={!retired && !selectedDeleted && historyReady && !busy && !pendingDelivery ? insertMessageReference : undefined}
               onLocateMessageReference={reference => void openProjectMatch(reference)}
@@ -4434,7 +4440,7 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
             observeBackground={active && historyReady && !historyView && !sidePane && !selectedDeleted
               && (Boolean(executorOptions?.segments.length)
                 || (selected?.runtime_provider === 'personal.codex' && Boolean(control?.turn_id)))}
-            activeTurn={view.activeTurn} pendingTools={activity} locate={sequence => void locateMessage(sequence, 'tool.started')} /> : null}
+            activeTurn={view.activeTurn} startedAt={activeStartedAt} pendingTools={activity} locate={sequence => void locateMessage(sequence, 'tool.started')} /> : null}
           {activeQuestion && selectedId ? <ConversationQuestions key={activeQuestion.id} sessionId={selectedId}
             provider={providerName(selected.runtime_provider)} request={activeQuestion} disabled={Boolean(busy) || stoppingCodexTurn}
             onSettled={() => conversationWake.current?.()} /> : null}
