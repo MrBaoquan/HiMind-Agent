@@ -2229,8 +2229,13 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
       }
       storeImageGrants(session, grants);
       saveDraft(session, nextDraft);
-      setNotice('图文已放回草稿。请选择识图模型，再发送。');
+      const needsImageModel = (item.execution_error || item.delivery_error) === 'CODEX_IMAGE_INPUT_UNSUPPORTED';
+      setNotice(needsImageModel ? '图文已放回草稿。请选择识图模型，再发送。' : '图文已放回草稿。');
       requestAnimationFrame(() => {
+        if (!needsImageModel) {
+          draftInput.current?.focus({ preventScroll: true });
+          return;
+        }
         const menu = draftInput.current?.form?.querySelector<HTMLDetailsElement>('.conversation-composer-model-menu');
         if (menu) menu.open = true;
         menu?.querySelector('summary')?.focus({ preventScroll: true });
@@ -4527,7 +4532,9 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
                     onClick={() => void retryUndeliveredItem(item)}>用当前模型重试</button> : null}
                 {item.state === 'failed' && item.image_recoverable ? <button type="button" className="btn"
                   disabled={Boolean(busy || imageBusy || imageDraftBlocksSend || pendingDelivery || selectedImage || selectedGrant || queueNeedsReconciliation)}
-                  onClick={() => applyMessageDraft({ session: item.session_id, content: item.content, mode: 'edit', imageItem: item })}>换识图模型</button> : null}
+                  onClick={() => applyMessageDraft({ session: item.session_id, content: item.content, mode: 'edit', imageItem: item })}>
+                  {(item.execution_error || item.delivery_error) === 'CODEX_IMAGE_INPUT_UNSUPPORTED' ? '换识图模型' : '带回图文草稿'}
+                </button> : null}
                 {item.state === 'failed' && !item.image_recoverable && (item.editable || item.had_attachments || item.native_command === 'acp') ? <button type="button" className="btn"
                   title={item.had_attachments ? '带回草稿，附件需重新添加' : '带回草稿'} aria-label="带回草稿" disabled={Boolean(busy)}
                   onClick={() => applyMessageDraft({session:item.session_id, content:item.content, mode:'edit', hadAttachments:item.had_attachments, hadReferences:Boolean(item.file_references?.length || item.skill_references?.length)})}>带回草稿</button> : null}
