@@ -6235,6 +6235,13 @@ impl CapabilityGateway {
             }
             CapabilityHandler::WorkspaceSession(operation) => {
                 if operation == "managed_send"
+                    && input.get("expected_execution_access").is_some()
+                    && (context.source != crate::capability::types::InvocationSource::Tauri
+                        || context.plugin_conversation)
+                {
+                    return Err("SESSION_EXECUTION_ACCESS_UNSUPPORTED".into());
+                }
+                if operation == "managed_send"
                     && input.get("reasoning_effort").is_some()
                     && (context.source != crate::capability::types::InvocationSource::Tauri
                         || context.plugin_conversation)

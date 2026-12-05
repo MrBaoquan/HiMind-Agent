@@ -234,7 +234,7 @@ try {
   const failingDraft = acpModelFailure.getByRole('textbox', { name: '消息', exact: true });
   await failingDraft.fill('模型切换失败后保留草稿');
   await acpModelFailure.getByRole('button', { name: '发送', exact: true }).click();
-  await acpModelFailure.getByText('未能确认所选模型已应用。草稿已保留，请重新打开模型菜单核对。', { exact: true }).waitFor();
+  await acpModelFailure.getByText('未能确认所选模型，原消息已保留。', { exact: true }).waitFor();
   assert.equal(await failingDraft.inputValue(), '模型切换失败后保留草稿');
   assert.deepEqual(await acpModelFailure.evaluate(() => JSON.parse(sessionStorage.getItem('fixture-model-lifecycle'))), ['create', 'model.set']);
   await acpModelFailure.reload();
@@ -530,10 +530,13 @@ try {
   assert.equal(await historyPage.getByRole('textbox', { name: '消息', exact: true }).inputValue(), '长历史独立草稿');
   const restoredAnchorOffset = await historyPage.locator(`[data-sequence="${historicAnchor.anchor}"]`).evaluate(element => element.getBoundingClientRect().top - element.closest('[role="log"]').getBoundingClientRect().top);
   assert.ok(Math.abs(restoredAnchorOffset - historicAnchor.offset) <= 2, 'distant anchor was not restored');
+  await historyPage.waitForFunction(() => JSON.parse(sessionStorage.getItem('fixture-history-reads') || '[]')
+    .some(read => read.direction === 'latest'));
   const reads = await historyPage.evaluate(() => JSON.parse(sessionStorage.getItem('fixture-history-reads')));
-  assert.equal(reads[0].direction, 'latest');
+  assert.equal(reads[0].direction, 'after');
+  assert.ok(reads[0].cursor?.endsWith(':' + (historicAnchor.anchor - 24)), 'distant restore seeks around the saved anchor before reading the tail');
+  assert.equal(reads[1].direction, 'latest');
   assert.equal(reads.filter(read => read.direction === 'latest').length, 1);
-  assert.ok(reads[1]?.cursor?.endsWith(':' + (historicAnchor.anchor - 1)), 'distant restore seeks the saved anchor');
   assert.ok(reads.slice(2).every(read => Number(read.cursor?.split(':').at(-1)) >= 1102),
     'after the anchor seek only the live cursor should advance');
   assert.ok(reads.every(read => read.count <= 100));

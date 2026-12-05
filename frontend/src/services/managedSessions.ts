@@ -225,6 +225,21 @@ export type ManagedSettings = {
   observed_at: string;
 };
 export type ManagedReceipt = { session: ManagedSession; request_id: string; provider_request_id?: string; turn_id?: string | null; operation?: 'steer' | 'compact' | 'acp_command'; delivery_state?: 'queued' | 'accepted'; inbox_item?: ManagedInboxItem };
+export type ManagedFirstSubmission = {
+  request_id: string;
+  state: 'waiting' | 'unknown' | 'accepted' | 'rejected';
+  creation: ManagedReceipt | null;
+  submission: ManagedReceipt | null;
+  reason: string | null;
+};
+type ManagedCreateInput = {
+  project_id?: string; workspace_root: string; runtime_provider: ManagedProvider; runtime_instance_id?: string;
+  request_id: string; execution_access?: CodexExecutionAccess | ClaudeExecutionAccess;
+};
+type ManagedFirstSubmissionInput = ManagedCreateInput & {
+  project_id: string; content: string; model_id?: string; reasoning_effort?: string;
+  file_references?: ManagedFileReference[]; skill_references?: ManagedSkillReference[];
+};
 export type ManagedConversationTools = {
   state: 'loaded' | 'unknown' | 'unavailable';
   workspace: string;
@@ -314,7 +329,10 @@ export const managedSessions = {
     call<{ active: boolean }>('background.stop', { session_id, process_id, owner, segment }),
   list: (input: { project_id?: string; include_children?: boolean; workspace_root?: string; cursor?: string; limit?: number; query?: string; archived?: boolean; deleted?: boolean; completed?: boolean }) => call<ManagedCatalog>('list', input),
   update: (session_id: string, patch: { title?: string; pinned?: boolean; archived?: boolean; deleted?: boolean }) => call<{ session_id: string }>('update', { session_id, ...patch }),
-  create: (input: { project_id?: string; workspace_root: string; runtime_provider: ManagedProvider; runtime_instance_id?: string; request_id: string; execution_access?: CodexExecutionAccess | ClaudeExecutionAccess }) => call<ManagedReceipt>('create', input),
+  create: (input: ManagedCreateInput) => call<ManagedReceipt>('create', input),
+  sendFirst: (input: ManagedFirstSubmissionInput) => call<ManagedFirstSubmission>('first-send', input),
+  firstSubmission: (request_id: string, check = false) =>
+    call<ManagedFirstSubmission>(check ? 'first-send.check' : 'first-send.get', { request_id }),
   get: (session_id: string) => call<ManagedStatus>('get', { session_id }),
   conversationTools: (session_id: string) => call<ManagedConversationTools>('tools.inspect', { session_id }),
   probeConversationTool: (session_id: string, server_id: string) =>
