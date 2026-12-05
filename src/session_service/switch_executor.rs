@@ -113,6 +113,10 @@ pub(crate) fn desktop_handoff(
         .ok_or("SESSION_NOT_FOUND")?;
     if reference.project_id.is_none()
         || ledger
+            .session_segment_root(root)
+            .map_err(|error| error.to_string())?
+            .is_some()
+        || ledger
             .session_is_deleted(root)
             .map_err(|error| error.to_string())?
         || ledger
@@ -161,9 +165,8 @@ fn handoff_context(
         .first()
         .and_then(|row| row["sequence"].as_u64())
         .unwrap_or(0);
-    let mut early = ledger
-        .handoff_opening_messages(root, head, revision)?
-        .into_iter();
+    let sources = ledger.handoff_sources(root, head, revision)?;
+    let mut early = sources.opening.into_iter();
     let opening = early.next();
     let opening_sequence = opening.as_ref().map(|(sequence, _)| *sequence);
     let mut messages = Vec::new();
@@ -212,13 +215,36 @@ fn handoff_context(
         .take(5)
         .collect::<Vec<_>>();
     messages.extend(recent_messages.into_iter().rev());
+    let references = sources
+        .evidence
+        .iter()
+        .rev()
+        .filter_map(|(sequence, event)| {
+            let payload = &event["payload"];
+            let (label, item) = if event["event_type"] == super::workflow_artifacts::EVENT_TYPE {
+                if !event["provider_event_id"]
+                    .as_str()
+                    .is_some_and(|id| id.starts_with(super::workflow_artifacts::EVENT_ID_PREFIX))
+                {
+                    return None;
+                }
+                ("已关联产物", payload["artifact"]["name"].as_str()?)
+            } else {
+                ("文件回读", payload["review"]["path"].as_str()?)
+            };
+            Some(handoff_excerpt(&format!("#{sequence} · {label}"), item, 80))
+        })
+        .collect::<Vec<_>>();
+    if !references.is_empty() {
+        messages.push(format!("宿主记录的结果引用\n{}", references.join("\n")));
+    }
     let text = if messages.is_empty() {
         String::new()
     } else {
         messages.insert(
             0,
             format!(
-                "来源会话 {root} · 截至事件 #{head}\n以下为历史摘录。未收录的内容请查阅源会话。"
+                "来源会话 {root} · 截至事件 #{head}\n以下为历史摘录。执行器原话与文件回读分别保留出处。"
             ),
         );
         messages.join("\n\n")
@@ -232,8 +258,18 @@ fn handoff_context(
 }
 
 fn handoff_excerpt(reference: &str, content: &str, limit: usize) -> String {
+    let mut private_key = false;
     let excerpts = content.lines().filter(|line| {
         let folded = line.to_lowercase();
+        if folded.contains("-----begin") && folded.contains("private key-----") {
+            private_key = true;
+        }
+        if private_key {
+            if folded.contains("-----end") && folded.contains("private key-----") {
+                private_key = false;
+            }
+            return false;
+        }
         ![
             "api_key",
             "api key",
@@ -242,6 +278,10 @@ fn handoff_excerpt(reference: &str, content: &str, limit: usize) -> String {
             "密码",
             "密钥",
             "private key",
+            "x-api-key",
+            "access_token",
+            "refresh_token",
+            "client_secret",
         ]
         .iter()
         .any(|marker| folded.contains(marker))
@@ -873,7 +913,7 @@ mod tests {
             turn_id: Some("opening".into()),
             event_type: "message.user".into(),
             occurred_at_ms: None,
-            payload: json!({"content": format!("开头目标。\n{}\n只在批准的目录改动\napi_key=fixture-excluded-value", "背景。".repeat(900))}),
+            payload: json!({"content": format!("开头目标。\n{}\n只在批准的目录改动\napi_key=fixture-excluded-value\n-----BEGIN PRIVATE KEY-----\nfixture-key-body\n-----END PRIVATE KEY-----", "背景。".repeat(900))}),
         };
         ledger.append_session_event(&row).unwrap();
         row.event_type = "tool.started".into();
@@ -898,6 +938,23 @@ mod tests {
         row.provider_event_id = "opening-completed".into();
         row.payload = json!({});
         ledger.append_session_event(&row).unwrap();
+        row.event_type = super::super::workflow_artifacts::EVENT_TYPE.into();
+        row.provider_event_id = format!("host:workflow-artifact:{}", "a".repeat(64));
+        row.payload =
+            json!({"message_sequence":1,"artifact":{"name":"交付记录.md","run_id":"internal-run"}});
+        ledger
+            .append_session_artifact_link(&session.session_id, 1, &row)
+            .unwrap();
+        row.provider_event_id = format!("host:workflow-artifact:{}", "b".repeat(64));
+        row.payload = json!({"message_sequence":2,"artifact":{"name":"无效来源.md"}});
+        assert!(ledger
+            .append_session_artifact_link(&session.session_id, 2, &row)
+            .is_err());
+        row.event_type = "tool.completed".into();
+        row.provider_event_id = "verified-file".into();
+        row.payload = json!({"review":{"origin":"host_file_tool","path":"src/identified.rs",
+            "check":{"kind":"file_readback","outcome":"succeeded"},"unified_diff":"PRIVATE_TOOL_CONTENT"}});
+        ledger.append_session_event(&row).unwrap();
         let context = handoff(&ledger, &session.session_id).unwrap();
         assert!(context.contains("#1 · 用户最初的请求"));
         assert!(context.contains("开头目标"));
@@ -905,10 +962,17 @@ mod tests {
         assert!(context.contains("#54 · 用户早期补充\n另请保留只读审批约束"));
         assert!(context.contains("结果 59"));
         assert!(!context.contains("fixture-excluded-value"));
+        assert!(!context.contains("fixture-key-body"));
+        assert!(context.contains("#116 · 已关联产物\n交付记录.md"));
+        assert!(context.contains("#117 · 文件回读\nsrc/identified.rs"));
+        assert!(!context.contains("无效来源.md"));
+        assert!(!context.contains("internal-run"));
+        assert!(!context.contains("PRIVATE_TOOL_CONTENT"));
         assert!(context.chars().count() < 6_000);
         let boundary =
             handoff_context(&ledger, &session.session_id, Some((115, "opening".into()))).unwrap();
         assert_eq!(boundary["through"], 115);
+        assert!(!boundary["text"].as_str().unwrap().contains("交付记录.md"));
         assert!(
             handoff_context(&ledger, &session.session_id, Some((114, "opening".into()))).is_err()
         );
@@ -920,9 +984,7 @@ mod tests {
                 [&session.session_id],
             )
             .unwrap();
-        assert!(ledger
-            .handoff_opening_messages(&session.session_id, 115, 0)
-            .is_err());
+        assert!(ledger.handoff_sources(&session.session_id, 115, 0).is_err());
         let reverted = handoff_context(&ledger, &session.session_id, None).unwrap();
         assert_eq!(reverted["history_revision"], 1);
         assert!(!reverted["text"]

@@ -6,6 +6,11 @@ use serde_json::json;
 const VISIBLE_TURN: &str = "NOT EXISTS(SELECT 1 FROM managed_session_reverted_turns r
     WHERE r.session_id=e.session_id AND r.turn_id=json_extract(e.payload_json,'$.turn_id'))";
 
+pub(crate) struct HandoffSources {
+    pub(crate) opening: Vec<(u64, String)>,
+    pub(crate) evidence: Vec<(u64, Value)>,
+}
+
 pub(super) fn head(connection: &Connection, id: &str) -> Result<u64, Box<dyn Error>> {
     if !connection.query_row(
         "SELECT EXISTS(SELECT 1 FROM managed_sessions WHERE session_id=?1)",
@@ -55,12 +60,12 @@ pub(super) fn turn_state(
 }
 
 impl LocalRunLedger {
-    pub(crate) fn handoff_opening_messages(
+    pub(crate) fn handoff_sources(
         &self,
         id: &str,
         through: u64,
         expected_revision: u64,
-    ) -> Result<Vec<(u64, String)>, Box<dyn Error>> {
+    ) -> Result<HandoffSources, Box<dyn Error>> {
         let mut connection = self.connection()?;
         let transaction = connection.transaction()?;
         if super::session_history_revert::history_revision(&transaction, id)? != expected_revision {
@@ -77,7 +82,34 @@ impl LocalRunLedger {
         let messages = statement
             .query_map(params![id, through], |row| Ok((row.get(0)?, row.get(1)?)))?
             .collect::<rusqlite::Result<_>>()?;
-        Ok(messages)
+        let mut evidence = transaction.prepare(&format!(
+            "SELECT e.sequence, e.payload_json FROM managed_session_events e
+             WHERE e.session_id=?1 AND e.sequence<=?2 AND {VISIBLE_TURN}
+               AND (json_extract(e.payload_json,'$.event_type')='host.workflow_artifact' AND
+                    EXISTS(SELECT 1 FROM managed_session_events m WHERE m.session_id=e.session_id
+                        AND m.sequence=json_extract(e.payload_json,'$.payload.message_sequence')
+                        AND m.sequence<e.sequence
+                        AND json_extract(m.payload_json,'$.turn_id')=json_extract(e.payload_json,'$.turn_id')
+                        AND json_extract(m.payload_json,'$.event_type') IN ('message.user','message.assistant'))
+                 OR (json_extract(e.payload_json,'$.event_type')='tool.completed'
+                    AND json_extract(e.payload_json,'$.payload.review.origin')='host_file_tool'
+                    AND json_extract(e.payload_json,'$.payload.review.check.kind')='file_readback'
+                    AND json_extract(e.payload_json,'$.payload.review.check.outcome')='succeeded'))
+             ORDER BY e.sequence DESC LIMIT 5"
+        ))?;
+        let evidence = evidence
+            .query_map(params![id, through], |row| {
+                Ok((row.get::<_, u64>(0)?, row.get::<_, String>(1)?))
+            })?
+            .map(|row| {
+                let (sequence, raw) = row?;
+                Ok((sequence, serde_json::from_str(&raw)?))
+            })
+            .collect::<Result<_, Box<dyn Error>>>()?;
+        Ok(HandoffSources {
+            opening: messages,
+            evidence,
+        })
     }
 
     pub(crate) fn session_turn_state(&self, id: &str) -> Result<Value, Box<dyn Error>> {
