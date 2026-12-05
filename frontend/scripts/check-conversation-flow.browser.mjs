@@ -11,7 +11,8 @@ import { createRuntime } from './remediation/service-ui-runtime.mjs';
 const root = fileURLToPath(new URL('../', import.meta.url));
 const runtime = createRuntime('conversation-flow', { shortTemporary: true });
 const inputs = ['src/pages/WorkspaceConversationPanel.tsx', 'src/pages/WorkspaceConversationPanel.css',
-  'src/pages/managedConversationUiState.ts',
+  'src/pages/managedConversationUiState.ts', 'src/pages/managedConversationModel.ts',
+  'src/pages/ManagedConversationTimeline.tsx', 'src/pages/ManagedConversationTimeline.css', 'src/pages/streamingMarkdownBlocks.ts',
   'src/pages/ConversationModelMenu.tsx', 'src/pages/ConversationProjectList.tsx', 'src/services/managedSessions.ts',
   'scripts/fixtures/workspace-conversation.tsx', 'scripts/check-conversation-flow.browser.mjs'];
 const hashes = () => Object.fromEntries(inputs.map(path => [path, createHash('sha256').update(readFileSync(resolve(root, path))).digest('hex')]));
@@ -20,7 +21,7 @@ const server = await createServer({ root, configFile: false, cacheDir: runtime.c
   server: { host: '127.0.0.1', port: 0, hmr: false } });
 await server.listen();
 const browser = await chromium.launch({ channel: 'msedge' });
-const context = await browser.newContext({ viewport: { width: 1280, height: 820 }, reducedMotion: 'reduce' });
+const context = await browser.newContext({ viewport: { width: 1280, height: 820 }, reducedMotion: 'reduce', permissions: ['clipboard-read', 'clipboard-write'] });
 const page = await context.newPage();
 page.setDefaultTimeout(15000);
 const errors = [];
@@ -56,7 +57,7 @@ const noTransportCopy = async () => {
 
 try {
   const fixture = 'http://127.0.0.1:' + server.httpServer.address().port
-    + '/scripts/fixtures/conversation-entry.html?shell-entry&workspace-preview&reading-polish&live-preview&conversation-flow';
+    + '/scripts/fixtures/conversation-entry.html?shell-entry&workspace-preview&reading-polish&live-preview&conversation-flow&v03';
   await page.goto(fixture, { timeout: 120000, waitUntil: 'domcontentloaded' });
   await log.locator('[data-sequence]').first().waitFor();
   await assertAtEnd();
@@ -94,10 +95,45 @@ try {
   await sidebar.locator('[data-session-row="managed:workspace-preview"]').first().click();
   await latest.waitFor();
   assert.ok(Math.abs((await scrollFacts()).top - reading.top) < 6, 'reading position restored for original conversation');
+  await message.press('Control+f');
+  const search = page.getByRole('searchbox', { name: '查找消息', exact: true });
+  await search.fill('阅读回归 001');
+  await button('下一个匹配消息').click();
+  await log.locator('[data-find-match=true]').getByText('阅读回归 001', { exact: true }).waitFor();
+  await search.press('Escape');
+  const anchor = await log.evaluate(node => {
+    const top = node.getBoundingClientRect().top;
+    const row = [...node.querySelectorAll('[data-sequence]')].find(item => item.getBoundingClientRect().bottom > top);
+    return { sequence: Number(row.dataset.sequence), offset: row.getBoundingClientRect().top - top };
+  });
+  await other.click();
+  await log.getByText('检查项目列表里的筛选条件。', { exact: true }).waitFor();
+  await page.evaluate(() => {
+    sessionStorage.removeItem('fixture-history-reads');
+    sessionStorage.setItem('fixture-flow-hold-latest', 'managed:workspace-preview');
+  });
+  const restoreStarted = await page.evaluate(() => performance.now());
+  await sidebar.locator('[data-session-row="managed:workspace-preview"]').first().click();
+  await page.waitForFunction(anchor => {
+    const log = document.querySelector('[role="log"]');
+    const row = log?.querySelector('[data-sequence="' + anchor.sequence + '"]');
+    return row && Math.abs(row.getBoundingClientRect().top - log.getBoundingClientRect().top - anchor.offset) < 6;
+  }, anchor);
+  timings.anchorBeforeLatestMs = (await page.evaluate(() => performance.now())) - restoreStarted;
+  await waitForCount('held-latest', 1);
+  const firstRestoreRead = await page.evaluate(() => JSON.parse(sessionStorage.getItem('fixture-history-reads') || '[]')
+    .find(row => row.id === 'managed:workspace-preview'));
+  assert.equal(firstRestoreRead.direction, 'after');
+  assert.match(firstRestoreRead.cursor, /^managed:workspace-preview:\d+$/);
+  await page.evaluate(() => sessionStorage.removeItem('fixture-flow-hold-latest'));
+  await emit('release-latest');
+  await latest.click();
+  await assertAtEnd();
+  checks.push('a distant history anchor is visibly restored while latest is held, using a bounded host seek first');
   await message.fill('回执先到的流畅性检查');
   await send.click();
   await log.getByText('回执先到的流畅性检查', { exact: true }).waitFor();
-  await log.getByText('生成中', { exact: true }).waitFor();
+  await log.getByText('等待执行', { exact: true }).waitFor();
   await noTransportCopy();
   await assertAtEnd();
   await emit('start-1');
@@ -223,6 +259,93 @@ try {
   assert.equal(await readCount('send'), 3);
   checks.push('short outage keeps the last transcript, reads the original request without invoking reconciliation or sending again, and preserves the later draft after reload');
 
+  await page.evaluate(() => {
+    sessionStorage.removeItem('fixture-flow-send-disconnect');
+    sessionStorage.setItem('fixture-flow-reversed', '1');
+  });
+  const sameText = '连续发送完全相同的正文';
+  await message.fill(sameText);
+  const png = readFileSync(resolve(root, '../docs/ui-reviews/conversation-v03/sample-build.png')).toString('base64');
+  await message.evaluate((input, png) => {
+    const bytes = Uint8Array.from(atob(png), character => character.charCodeAt(0));
+    const data = new DataTransfer();
+    for (const name of ['一.png', '二.png']) data.items.add(new File([bytes], name, { type: 'image/png' }));
+    input.dispatchEvent(new ClipboardEvent('paste', { bubbles: true, cancelable: true, clipboardData: data }));
+  }, png);
+  await page.locator('.workspace-conversation-thumbnail').nth(1).waitFor();
+  await send.click();
+  const pendingBubble = log.locator('.conversation-submitted-message').filter({ hasText: sameText });
+  await pendingBubble.getByText('包含 2 张图片', { exact: true }).waitFor();
+  await waitForCount('send', 4);
+  await emit('unrelated-4');
+  await log.locator('article[data-sequence]').getByText(sameText, { exact: true }).waitFor();
+  assert.equal(await pendingBubble.count(), 1, 'a different request with identical text cannot remove the pending message');
+  await message.fill('附件回执到来前写的新草稿');
+  await other.click();
+  await log.getByText('检查项目列表里的筛选条件。', { exact: true }).waitFor();
+  assert.equal(await pendingBubble.count(), 0);
+  await emit('start-4');
+  await emit('complete-4');
+  await emit('receipt-4');
+  await sidebar.locator('[data-session-row="managed:workspace-preview"]').first().click();
+  await log.getByText('短回复 4。', { exact: true }).waitFor();
+  await pendingBubble.waitFor({ state: 'detached' });
+  assert.equal(await message.inputValue(), '附件回执到来前写的新草稿');
+
+  await message.fill(sameText);
+  await send.click();
+  await waitForCount('send', 5);
+  await pendingBubble.waitFor();
+  await emit('receipt-5');
+  await emit('unrelated-5');
+  await page.waitForFunction(text => [...document.querySelectorAll('[role="log"] article[data-sequence] p')]
+    .filter(node => node.textContent === text).length >= 3, sameText);
+  assert.equal(await pendingBubble.count(), 1, 'the receipt never matches an older event by its text');
+  await emit('start-5');
+  await emit('complete-5');
+  await log.getByText('短回复 5。', { exact: true }).waitFor();
+  await pendingBubble.waitFor({ state: 'detached' });
+  await message.fill('短断线期间写的下一条');
+  checks.push('two pictures remain two before receipt; repeated text with opposite receipt order reconciles by session and provider identity');
+  await page.evaluate(() => {
+    sessionStorage.removeItem('fixture-flow-reversed');
+    sessionStorage.setItem('fixture-flow-stream-tools', '1');
+  });
+  await message.fill('来回切换后看流式回复和对应工具');
+  await send.click();
+  await waitForCount('send', 6);
+  await emit('start-6');
+  await emit('preview-6');
+  const preview = log.locator('.managed-conversation-preview');
+  await preview.getByText('片段 A', { exact: true }).waitFor();
+  await message.fill('流式回复期间写的下一条');
+  await other.click();
+  await log.getByText('检查项目列表里的筛选条件。', { exact: true }).waitFor();
+  await sidebar.locator('[data-session-row="managed:workspace-preview"]').first().click();
+  await preview.getByText('片段 A', { exact: true }).waitFor();
+  const stable = preview.locator('.managed-markdown p').first();
+  await stable.evaluate(node => node.dataset.probeStable = 'yes');
+  await emit('extend-6');
+  await preview.getByText('片段 A 和后续字词', { exact: true }).waitFor();
+  assert.equal(await stable.getAttribute('data-probe-stable'), 'yes');
+  assert.equal(await message.inputValue(), '流式回复期间写的下一条');
+  await emit('complete-6');
+  await log.getByText('短回复 6。', { exact: true }).waitFor();
+  const code = log.locator('.managed-markdown-code').filter({ hasText: 'line-1' });
+  await code.getByRole('button', { name: '展开代码 · 24 行' }).waitFor();
+  assert.equal(await code.locator('pre').innerText(), Array.from({ length: 8 }, (_, i) => 'line-' + (i + 1)).join('\n'));
+  await code.getByRole('button', { name: '复制代码' }).click();
+  assert.equal((await page.evaluate(() => navigator.clipboard.readText())).replace(/\r\n/g, '\n'),
+    Array.from({ length: 24 }, (_, i) => 'line-' + (i + 1)).join('\n'));
+  await code.getByRole('button', { name: '展开代码 · 24 行' }).click();
+  await code.getByRole('button', { name: '收起代码' }).waitFor();
+  const process = log.locator('.managed-turn-process').filter({ hasText: '核对隔离样本' });
+  await process.locator('summary').click();
+  await process.getByText('核对隔离样本', { exact: true }).waitFor();
+  await process.getByText('读取样本输出', { exact: true }).waitFor();
+  await message.fill('短断线期间写的下一条');
+  await shot('settled-code-and-tool');
+  checks.push('switches during streaming preserve draft, stable Markdown blocks and tool turn; folded code copies full source');
   const secondWindow = await context.newPage();
   await secondWindow.goto(fixture, { waitUntil: 'domcontentloaded' });
   await secondWindow.locator('#shell-sidebar [data-session-row="managed:workspace-preview-followup"]').first().click();
@@ -261,9 +384,33 @@ try {
   await page.reload({ waitUntil: 'domcontentloaded' });
   await sidebar.locator('[data-session-row="managed:workspace-preview-followup"]').first().click();
   await page.waitForFunction(text => document.querySelector('textarea[aria-label="消息"]')?.value === text, longDraft);
-  assert.equal(await readCount('send'), 3);
+  assert.equal(await readCount('send'), 6);
   checks.push('continuous typing checkpoints draft text and a long paste survives reload without being sent');
 
+  const cold = await browser.newPage({ viewport: { width: 1280, height: 820 } });
+  try {
+    await cold.goto(fixture + '&hold-catalog', { waitUntil: 'domcontentloaded' });
+    const input = cold.getByRole('textbox', { name: '消息', exact: true });
+    const coldLog = cold.getByRole('log', { name: '对话消息', exact: true });
+    await input.fill('目录还在后台读取时的首条消息');
+    await cold.getByRole('button', { name: '发送', exact: true }).click({ timeout: 5000 });
+    await coldLog.getByText('目录还在后台读取时的首条消息', { exact: true }).waitFor();
+    await coldLog.getByText('等待执行', { exact: true }).waitFor();
+    await input.fill('目录仍未返回时继续写下一条');
+    assert.equal(await cold.evaluate(() => Number(sessionStorage.getItem('fixture-flow-create'))), 1);
+    assert.equal(await cold.evaluate(() => sessionStorage.getItem('fixture-catalog-released')), null);
+    await cold.evaluate(() => window.dispatchEvent(new Event('fixture-flow-release-create')));
+    await coldLog.locator('article[data-sequence]').getByText('目录还在后台读取时的首条消息', { exact: true }).waitFor();
+    await cold.evaluate(() => window.dispatchEvent(new Event('fixture-release-catalog')));
+    await cold.evaluate(() => window.dispatchEvent(new Event('fixture-flow-release-send')));
+    await cold.evaluate(() => window.dispatchEvent(new Event('fixture-flow-release-status')));
+    await cold.evaluate(() => window.dispatchEvent(new Event('fixture-flow-complete-1')));
+    await coldLog.getByText('短回复 1。', { exact: true }).waitFor();
+    assert.equal(await input.inputValue(), '目录仍未返回时继续写下一条');
+  } finally {
+    await cold.close();
+  }
+  checks.push('registered project first submit and subsequent editing do not wait for a slow catalog');
   assert.deepEqual(errors, []);
   assert.deepEqual(hashes(), source);
   writeFileSync(resolve(runtime.directory, 'result.json'), JSON.stringify({ checks, geometry, timings, source }, null, 2));

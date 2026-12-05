@@ -297,6 +297,10 @@ if (new URLSearchParams(location.search).has('reading-polish')) {
           artifact: { name: '历史验收记录.md', sha256: 'a'.repeat(64), workflow_id: 'fixture-workflow',
             run_id: 'fixture-run', artifact_id: 'fixture-artifact', updated_at: '1794981081' } });
         backend.events.at(-1)!.event.provider_event_id = 'host:workflow-artifact:' + 'b'.repeat(64);
+        append(session, 'host.workflow_artifact', turn + '-mismatch', '', { message_sequence,
+          artifact: { name: '来源轮次不符.md', sha256: 'c'.repeat(64), workflow_id: 'fixture-workflow',
+            run_id: 'fixture-run', artifact_id: 'invalid-artifact', updated_at: '1794981081' } });
+        backend.events.at(-1)!.event.provider_event_id = 'host:workflow-artifact:' + 'd'.repeat(64);
         save();
       }
       append(session, 'turn.completed', turn);
@@ -919,9 +923,17 @@ managedSessions.setModel = async (id, model) => {
   sessionStorage.setItem('fixture-opencode-model',model);
   return managedSessions.settings(id);
 };
+function visibleFixtureArtifact(row: ManagedEvent) {
+  if (!new URLSearchParams(location.search).has('result-nav') || row.event.event_type !== 'host.workflow_artifact') return true;
+  const message = backend.events.find(other => other.session_id === row.session_id
+    && other.sequence === row.event.payload.message_sequence && other.sequence < row.sequence);
+  return Boolean(message && message.event.turn_id === row.event.turn_id
+    && ['message.user', 'message.assistant'].includes(message.event.event_type)
+    && row.event.provider_event_id.startsWith('host:workflow-artifact:'));
+}
 managedSessions.events = async (id, cursor, direction = 'after') => {
   const hidden = sessionStorage.getItem('fixture-hidden-message');
-  const events=backend.events.filter(event=>event.session_id===id && `${id}:${event.sequence}` !== hidden);
+  const events=backend.events.filter(event=>event.session_id===id && `${id}:${event.sequence}` !== hidden && visibleFixtureArtifact(event));
   const position=Number(cursor?.split(':').at(-1) || 0);
   const page=direction==='latest' ? events.slice(-100) : direction==='before' ? events.filter(row=>row.sequence<position).slice(-100) : events.filter(row=>row.sequence>position).slice(0,100);
   const first=page[0]?.sequence ?? position;
@@ -966,7 +978,7 @@ const fixtureSearchSession = async (id: string, query: string | undefined, revis
   if (revision !== Number(appliedRevert?.session_id === id)) throw new Error('SESSION_MESSAGE_HISTORY_CHANGED');
   const hidden = sessionStorage.getItem('fixture-hidden-message');
   const matches = backend.events.filter(row => row.session_id === id && (before === undefined || row.sequence < before)
-    && `${id}:${row.sequence}` !== hidden && !backend.organization?.[id]?.deleted
+    && `${id}:${row.sequence}` !== hidden && !backend.organization?.[id]?.deleted && visibleFixtureArtifact(row)
     && (query === undefined ? ['message.user', 'host.workflow_artifact'].includes(row.event.event_type) : ['message.assistant', 'message.user'].includes(row.event.event_type))
     && (query === undefined ? (row.event.payload.artifact?.name || row.event.payload.content)?.trim()
       : row.event.payload.content?.toLowerCase().includes(query.trim().toLowerCase())))
@@ -1631,6 +1643,10 @@ if (new URLSearchParams(location.search).has('conversation-flow')) {
   });
   managedSessions.events = async (...args) => {
     if (offline) throw new Error('fixture transport unavailable');
+    if (args[2] === 'latest' && sessionStorage.getItem('fixture-flow-hold-latest') === args[0]) {
+      increment('fixture-flow-held-latest');
+      await waitFor('fixture-flow-release-latest');
+    }
     return readEvents(...args);
   };
   managedSessions.request = async (id, reconcile) => {
@@ -1674,11 +1690,12 @@ if (new URLSearchParams(location.search).has('conversation-flow')) {
     if (count === 2) throw new Error('Model catalog temporarily unavailable');
     return readModels(path);
   };
-  managedSessions.send = async (id, content, request) => {
+  managedSessions.send = async (id, content, request, _file, imageGrants) => {
     const count = increment('fixture-flow-send');
     const session = backend.sessions.find(item => item.session_id === id)!;
     const turn = 'fixture-flow-turn-' + count;
-    const providerRequest = 'fixture-flow-request-' + request;
+    const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(id + ':' + request));
+    const providerRequest = 'himind-' + Array.from(new Uint8Array(digest), byte => byte.toString(16).padStart(2, '0')).join('');
     const receipt: ManagedReceipt = { session, request_id: request, turn_id: turn, provider_request_id: providerRequest, delivery_state: 'accepted' };
     phase('received-' + count);
     const begin = () => {
@@ -1686,12 +1703,48 @@ if (new URLSearchParams(location.search).has('conversation-flow')) {
       append(id, 'turn.started', turn);
       append(id, 'message.user', turn, content, { request_id: providerRequest });
     };
+    const streamedCode = Array.from({ length: 24 }, (_, index) => 'line-' + (index + 1)).join('\n');
+    const streamedIntro = '已完成的 Markdown 段落。' + '读取原会话的工具结果后继续编辑。'.repeat(20);
     const complete = () => {
       phase('reply-' + count);
+      if (sessionStorage.getItem('fixture-flow-stream-tools') === '1') {
+        previews.delete(id);
+        append(id, 'tool.completed', turn, '', { label: '核对隔离样本', activity_id: turn + '-tool', outcome: 'succeeded' });
+        append(id, 'tool.started', turn, '', { label: '读取样本输出', activity_id: turn + '-read' });
+        append(id, 'tool.completed', turn, '', { label: '读取样本输出', activity_id: turn + '-read', outcome: 'succeeded' });
+        append(id, 'message.assistant', turn, streamedIntro + '\n\n' + '短回复 ' + count + '。\n\n~~~text\n' + streamedCode + '\n~~~');
+        append(id, 'turn.completed', turn);
+        return;
+      }
       append(id, 'message.assistant', turn, `短回复 ${count}。`);
       append(id, 'turn.completed', turn);
     };
     window.addEventListener('fixture-flow-complete-' + count, complete, { once: true });
+    if (sessionStorage.getItem('fixture-flow-stream-tools') === '1') {
+      const publish = (content: string) => {
+        previews.set(id, { turn_id: turn, after_provider_sequence: null, settled_event_id: null, content });
+        timingStreams.set(id, { id: turn, size: new TextEncoder().encode(content).length });
+        window.dispatchEvent(new CustomEvent('fixture-preview-changed', { detail: id }));
+      };
+      window.addEventListener('fixture-flow-preview-' + count, () => {
+        append(id, 'tool.started', turn, '', { label: '核对隔离样本', activity_id: turn + '-tool' });
+        publish(streamedIntro + '\n\n片段 A');
+      }, { once: true });
+      window.addEventListener('fixture-flow-extend-' + count, () => {
+        publish(streamedIntro + '\n\n片段 A 和后续字词');
+      }, { once: true });
+    }
+    if (sessionStorage.getItem('fixture-flow-reversed') === '1') {
+      const differentRequest = () => append(id, 'message.user', turn + '-older', content, { request_id: 'a-different-submission' });
+      window.addEventListener('fixture-flow-unrelated-' + count, differentRequest, { once: true });
+      window.addEventListener('fixture-flow-start-' + count, () => {
+        phase('started-' + count);
+        append(id, 'turn.started', turn);
+        append(id, 'message.user', turn, content, { request_id: providerRequest, image_count: imageGrants?.length });
+      }, { once: true });
+      await waitFor('fixture-flow-receipt-' + count);
+      return receipt;
+    }
     if (sessionStorage.getItem('fixture-flow-send-disconnect') === '1') {
       begin();
       delayedReceipt = receipt;

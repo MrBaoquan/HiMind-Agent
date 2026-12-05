@@ -2,7 +2,7 @@ import { managedProviderNames, type ManagedProvider } from '../services/managedP
 import type { ManagedFileReference, ManagedSkillReference } from '../services/managedSessions.ts';
 import { parseDiffComments, parseWebComments, type DiffComment, type WebComment } from './conversationReviewComments.ts';
 
-export type ConversationReadingPosition = { top: number; follow: boolean; anchor?: number; offset?: number };
+export type ConversationReadingPosition = { top: number; follow: boolean; anchor?: number; offset?: number; revision?: number };
 export type ManagedSubmission = { requestId: string; turnId?: string; providerRequestId?: string; modelId?: string; hadAttachments?: boolean; hadReferences?: boolean };
 export type ManagedConversationUiState = {
   selectedSessionId: string | null;
@@ -196,6 +196,7 @@ export function readManagedConversationUiState(projectId: string, storage: Stora
       return {
         top: Math.max(0, Math.min(item.top, 100_000_000)), follow: item.follow,
         ...(typeof item.anchor === 'number' && Number.isSafeInteger(item.anchor) && item.anchor > 0 ? { anchor: item.anchor } : {}),
+        ...(typeof item.revision === 'number' && Number.isSafeInteger(item.revision) && item.revision >= 0 ? { revision: item.revision } : {}),
         ...(typeof item.offset === 'number' && Number.isFinite(item.offset) ? { offset: Math.max(-100_000, Math.min(item.offset, 100_000)) } : {}),
       };
     });
