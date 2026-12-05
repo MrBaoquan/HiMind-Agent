@@ -931,15 +931,15 @@ function visibleFixtureArtifact(row: ManagedEvent) {
     && ['message.user', 'message.assistant'].includes(message.event.event_type)
     && row.event.provider_event_id.startsWith('host:workflow-artifact:'));
 }
-managedSessions.events = async (id, cursor, direction = 'after') => {
+managedSessions.events = async (id, cursor, direction = 'after', limit = 100) => {
   const hidden = sessionStorage.getItem('fixture-hidden-message');
   const events=backend.events.filter(event=>event.session_id===id && `${id}:${event.sequence}` !== hidden && visibleFixtureArtifact(event));
   const position=Number(cursor?.split(':').at(-1) || 0);
-  const page=direction==='latest' ? events.slice(-100) : direction==='before' ? events.filter(row=>row.sequence<position).slice(-100) : events.filter(row=>row.sequence>position).slice(0,100);
+  const page=direction==='latest' ? events.slice(-limit) : direction==='before' ? events.filter(row=>row.sequence<position).slice(-limit) : events.filter(row=>row.sequence>position).slice(0,limit);
   const first=page[0]?.sequence ?? position;
   const last=page.at(-1)?.sequence ?? position;
   const calls=JSON.parse(sessionStorage.getItem('fixture-history-reads') || '[]');
-  calls.push({ id,cursor,direction,count:page.length });
+  calls.push({ id,cursor,direction,count:page.length,limit });
   sessionStorage.setItem('fixture-history-reads',JSON.stringify(calls.slice(-100)));
   const result = { events: page, cursor: `${id}:${last}`, previous_cursor: `${id}:${first}`, head_sequence:events.at(-1)?.sequence||0, history_revision: Number(JSON.parse(sessionStorage.getItem('fixture-applied-revert') || 'null')?.session_id === id), turn_state:fixtureTurn(id), has_more:events.some(row=>row.sequence>last),has_previous:events.some(row=>row.sequence<first),preview: direction==='before' ? null : previews.get(id) };
   if (streamTiming) window.dispatchEvent(new CustomEvent('fixture-stream-timing', { detail: { session: id, stage: 'events', bytes: new TextEncoder().encode(JSON.stringify(result)).length } }));
@@ -1640,6 +1640,12 @@ if (new URLSearchParams(location.search).has('conversation-flow')) {
   window.addEventListener('fixture-flow-reconnect', () => {
     offline = false;
     window.dispatchEvent(new Event('online'));
+  });
+  window.addEventListener('fixture-flow-invalidate-prefetch', () => {
+    const session_id = 'managed:workspace-preview-followup';
+    const removed = backend.events.find(row => row.session_id === session_id && row.event.event_type === 'message.assistant');
+    if (removed) sessionStorage.setItem('fixture-hidden-message', session_id + ':' + removed.sequence);
+    sessionStorage.setItem('fixture-applied-revert', JSON.stringify({ session_id }));
   });
   managedSessions.events = async (...args) => {
     if (offline) throw new Error('fixture transport unavailable');

@@ -11,6 +11,7 @@ import { createRuntime } from './remediation/service-ui-runtime.mjs';
 const root = fileURLToPath(new URL('../', import.meta.url));
 const runtime = createRuntime('conversation-flow', { shortTemporary: true });
 const inputs = ['src/pages/WorkspaceConversationPanel.tsx', 'src/pages/WorkspaceConversationPanel.css',
+  'src/pages/useConversationIntentPrefetch.ts',
   'src/pages/managedConversationUiState.ts', 'src/pages/managedConversationModel.ts',
   'src/pages/ManagedConversationTimeline.tsx', 'src/pages/ManagedConversationTimeline.css', 'src/pages/streamingMarkdownBlocks.ts',
   'src/pages/ConversationModelMenu.tsx', 'src/pages/ConversationProjectList.tsx', 'src/services/managedSessions.ts',
@@ -89,8 +90,18 @@ try {
   await latest.waitFor();
   const reading = await scrollFacts();
   const other = sidebar.locator('[data-session-row="managed:workspace-preview-followup"]').first();
+  await page.evaluate(() => sessionStorage.removeItem('fixture-history-reads'));
+  await other.hover();
+  await page.waitForFunction(() => JSON.parse(sessionStorage.getItem('fixture-history-reads') || '[]')
+    .some(read => read.id === 'managed:workspace-preview-followup' && read.direction === 'latest' && read.limit === 100));
+  assert.equal(await other.getAttribute('aria-pressed'), 'false', 'intent reads before selection');
   await other.click();
   await log.locator('[data-sequence]').first().waitFor();
+  const preselectedReads = await page.evaluate(() => JSON.parse(sessionStorage.getItem('fixture-history-reads') || '[]')
+    .filter(read => read.id === 'managed:workspace-preview-followup'));
+  assert.deepEqual(preselectedReads.filter(read => read.direction === 'latest').map(read => read.limit), [100]);
+  assert.ok(preselectedReads.some(read => read.direction === 'after'), 'selection validates the speculative revision against the host');
+  checks.push('hover prefetches a bounded visible session window and selection reuses it after validating revision');
   await latest.waitFor({ state: 'hidden' });
   await sidebar.locator('[data-session-row="managed:workspace-preview"]').first().click();
   await latest.waitFor();
@@ -443,6 +454,34 @@ try {
     await restarted.close();
   }
   checks.push('reload after losing the first-response receipt reads the original admission and retains the later draft');
+
+  const rewound = await browser.newPage({ viewport: { width: 1280, height: 820 } });
+  try {
+    await rewound.goto(fixture, { waitUntil: 'domcontentloaded' });
+    const transcript = rewound.getByRole('log', { name: '对话消息', exact: true });
+    await transcript.locator('[data-sequence]').first().waitFor();
+    const next = rewound.locator('#shell-sidebar [data-session-row="managed:workspace-preview-followup"]').first();
+    await next.hover();
+    await rewound.waitForFunction(() => JSON.parse(sessionStorage.getItem('fixture-history-reads') || '[]')
+      .some(read => read.id === 'managed:workspace-preview-followup' && read.direction === 'latest' && read.limit === 100));
+    await rewound.evaluate(() => {
+      const forbidden = '先确认当前筛选规则，再核对切换项目后是否保留用户选择。';
+      window.fixtureRenderedRecalledMessage = false;
+      new MutationObserver(() => {
+        if (document.querySelector('[role="log"]')?.textContent.includes(forbidden)) window.fixtureRenderedRecalledMessage = true;
+      }).observe(document.getElementById('root'), { subtree: true, childList: true, characterData: true });
+      window.dispatchEvent(new Event('fixture-flow-invalidate-prefetch'));
+    });
+    await next.click();
+    await transcript.getByText('检查项目列表里的筛选条件。', { exact: true }).waitFor();
+    assert.equal(await rewound.evaluate(() => window.fixtureRenderedRecalledMessage), false);
+    const reads = await rewound.evaluate(() => JSON.parse(sessionStorage.getItem('fixture-history-reads') || '[]')
+      .filter(read => read.id === 'managed:workspace-preview-followup' && read.direction === 'latest'));
+    assert.deepEqual(reads.map(read => read.limit), [100, 100], 'a history revision change fetches a fresh window');
+  } finally {
+    await rewound.close();
+  }
+  checks.push('a rewind between prefetch and selection never displays the recalled message');
   assert.deepEqual(errors, []);
   assert.deepEqual(hashes(), source);
   writeFileSync(resolve(runtime.directory, 'result.json'), JSON.stringify({ checks, geometry, timings, source }, null, 2));
