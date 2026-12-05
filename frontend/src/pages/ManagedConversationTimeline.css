@@ -127,6 +127,7 @@
 .user .managed-message-time-detail { inset-inline-start: auto; inset-inline-end: 0; }
 @media (hover: hover) and (pointer: fine) {
   .workspace-conversation-messages article > .managed-message-actions { position: absolute; inset-block-start: 100%; inset-inline-end: 0; z-index: 1; padding: 0; border-radius: var(--radius); pointer-events: none; }
+  .managed-message-time-detail { inset-inline-start: auto; inset-inline-end: 0; }
   .workspace-conversation-messages article:is(:hover, :focus-within) > .managed-message-actions { pointer-events: auto; }
   .workspace-conversation-messages article:is(:hover, :focus-within) > .managed-message-actions { background: var(--surface); box-shadow: var(--shadow-1); }
   .workspace-conversation-messages .managed-message-actions:not(:has([role="status"]:not(:empty))) { opacity: 0; transition: opacity 120ms ease-out; }
