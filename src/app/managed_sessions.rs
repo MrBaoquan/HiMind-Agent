@@ -128,6 +128,7 @@ pub(crate) async fn invoke_managed_session(
             | "skills.refresh"
             | "skills.select"
             | "commands.context"
+            | "usage.read"
             | "commands.compact"
             | "commands.acp.list"
             | "commands.acp.run"
@@ -552,7 +553,7 @@ pub(crate) async fn invoke_managed_session(
                 invocation,
             );
         }
-        if operation == "commands.context" {
+        if matches!(operation.as_str(), "commands.context" | "usage.read") {
             if !main_window {
                 return Err("SESSION_COMMAND_UNSUPPORTED".into());
             }
@@ -563,7 +564,12 @@ pub(crate) async fn invoke_managed_session(
             }
             let request: ContextRequest =
                 serde_json::from_value(input).map_err(|_| "SESSION_COMMAND_INVALID")?;
-            return crate::session_service::conversation_context_usage(&request.session_id)
+            let read = if operation == "usage.read" {
+                crate::session_service::desktop_conversation_usage
+            } else {
+                crate::session_service::conversation_context_usage
+            };
+            return read(&request.session_id)
                 .map_err(|error| error.to_string());
         }
         if matches!(

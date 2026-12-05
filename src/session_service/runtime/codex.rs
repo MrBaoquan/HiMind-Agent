@@ -826,6 +826,32 @@ impl LiveNotifications {
         let native = params["threadId"]
             .as_str()
             .and_then(super::events::native_item_id);
+        if method == "rawResponse/completed" {
+            if personal.is_none()
+                && self.launch.as_ref().is_some_and(|launch| {
+                    super::codex_usage::supported_version(
+                        launch.binding.version.reported_version.as_deref(),
+                    )
+                })
+            {
+                if let Some((native, (session, turn, Some(_)))) =
+                    native.and_then(|id| self.turns.get(id).map(|entry| (id, entry)))
+                {
+                    if params["turnId"].as_str() == Some(turn.as_str()) {
+                        if let Some((key, usage)) = super::codex_usage::response(params) {
+                            // Metering failures never stop the transport.
+                            if ledger
+                                .record_conversation_response(session, native, turn, &key, &usage)
+                                .is_err()
+                            {
+                                eprintln!("Codex conversation usage could not be persisted");
+                            }
+                        }
+                    }
+                }
+            }
+            return Ok(());
+        }
         if let Some((managed, active_turn, _)) = native.and_then(|id| self.turns.get(id)) {
             let turn = params["turnId"]
                 .as_str()
@@ -1480,6 +1506,15 @@ fn handler_with_runtime(
                 "config":thread_config(access,&config,plugin_proposal),"developerInstructions":thread_instructions(access,plugin_proposal)});
             if !plugin_proposal && personal.is_none() && cfg!(windows) {
                 params["dynamicTools"] = super::workbench_control::codex_tools();
+            }
+            if !plugin_proposal
+                && launch.as_ref().is_some_and(|launch| {
+                    super::codex_usage::supported_version(
+                        launch.binding.version.reported_version.as_deref(),
+                    )
+                })
+            {
+                params["experimentalRawEvents"] = json!(true);
             }
             if let Some(route) = request.service_route.as_ref() {
                 crate::session_service::service_routes::configure_codex(&mut params, route)?;

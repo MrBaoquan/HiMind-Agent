@@ -274,6 +274,7 @@ impl CodexProcess {
         question_scope: Option<QuestionScope>,
         dynamic_tool: Option<DynamicTool>,
     ) -> Result<Self, String> {
+        let question_scope_enabled = question_scope.is_some();
         command
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -480,7 +481,17 @@ impl CodexProcess {
             initialized_user_agent: String::new(),
             readers: vec![writer_thread, reader_thread, stderr_thread],
         };
-        let response=process.rpc.call_with_timeout("initialize",json!({"clientInfo":{"name":"himind-agent","title":"HiMind Agent","version":env!("CARGO_PKG_VERSION")},"capabilities":{"experimentalApi":experimental_api,"explicitGatewayOauth":true}}), initialize_timeout)?;
+        let mut capabilities =
+            json!({"experimentalApi":experimental_api,"explicitGatewayOauth":true});
+        if question_scope_enabled {
+            // Request usage without receiving raw message, tool or image bodies.
+            capabilities["optOutNotificationMethods"] = json!(["rawResponseItem/completed"]);
+        }
+        let response = process.rpc.call_with_timeout(
+            "initialize",
+            json!({"clientInfo":{"name":"himind-agent","title":"HiMind Agent","version":env!("CARGO_PKG_VERSION")},"capabilities":capabilities}),
+            initialize_timeout,
+        )?;
         if response
             .get("userAgent")
             .and_then(Value::as_str)

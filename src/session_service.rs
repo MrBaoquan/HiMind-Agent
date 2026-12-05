@@ -471,6 +471,30 @@ pub(crate) fn conversation_context_usage(
     Ok(json!({"usage":ledger.latest_session_context_usage(&reference)?}))
 }
 
+pub(crate) fn desktop_conversation_usage(root: &str) -> Result<Value, Box<dyn std::error::Error>> {
+    let reference = managed_reference(root)?;
+    let ledger = managed_ledger().map_err(std::io::Error::other)?;
+    if ledger.session_segment_root(root)?.is_some()
+        || ledger.is_plugin_proposal_session(root)?
+        || ledger.session_is_deleted(root)?
+    {
+        return Err("SESSION_NOT_FOUND".into());
+    }
+    let active = match ledger.current_session_segment(root)? {
+        Some(segment) => managed_reference(&segment)?,
+        None => reference,
+    };
+    let context = if active.runtime_provider == crate::runtime::PROVIDER_CODEX {
+        ledger.latest_session_context_usage(&active)?
+    } else {
+        None
+    };
+    Ok(json!({
+        "context":context,"tokens":ledger.conversation_token_usage(root)?,
+        "performance":ledger.conversation_output_timing(root)?,
+    }))
+}
+
 pub(crate) fn reorder_conversation_inbox(
     session_id: &str,
     first: (&str, u64),

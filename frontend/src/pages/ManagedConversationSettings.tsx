@@ -2,6 +2,7 @@ import { useEffect, useId, useLayoutEffect, useRef, useState } from 'react';
 import { AlertCircle, Check, ChevronRight, RefreshCw, X } from 'lucide-react';
 import { managedProviderNames, managedSessions, type ManagedExecutorRecord, type ManagedModel, type ManagedSession, type ManagedSettings, type ManagedStatus } from '../services/managedSessions';
 import { BusyIndicator } from '../components/BusyIndicator';
+import { recordedTimestamp } from './conversationTiming';
 import './ManagedConversationSettings.css';
 
 function modelLabel(model: ManagedModel | null | undefined) {
@@ -70,8 +71,9 @@ export function opencodeAccessScope(access: string | undefined) {
     : '尚未确认工具权限。';
 }
 
-export function ManagedConversationSettings({ id, headingId, session, capabilities, executor, onModelApplied, onClose }: {
+export function ManagedConversationSettings({ id, headingId, session, dates, capabilities, executor, onModelApplied, onClose }: {
   id: string; headingId: string; session: ManagedSession; capabilities?: ManagedStatus['runtime_capabilities']; executor?: ManagedExecutorRecord;
+  dates?: ManagedStatus['dates'];
   onModelApplied?: (settings: ManagedSettings) => void; onClose: () => void;
 }) {
   const [settings, setSettings] = useState<ManagedSettings | null>(null);
@@ -90,6 +92,8 @@ export function ManagedConversationSettings({ id, headingId, session, capabiliti
   const requestVersion = useRef(0);
   const selectionSession = useRef('');
   const retired = session.runtime_provider === 'himind.builtin';
+  const created = recordedTimestamp(dates?.created_at);
+  const activity = recordedTimestamp(dates?.last_activity_at);
   useLayoutEffect(() => {
     heading.current?.focus({ preventScroll: true });
   }, []);
@@ -194,6 +198,9 @@ export function ManagedConversationSettings({ id, headingId, session, capabiliti
       <dl className="workspace-conversation-settings-facts">
         <div><dt>执行器</dt><dd>{managedProviderNames[session.runtime_provider]}</dd></div>
         <div><dt>权限模式</dt><dd>{accessLabel}</dd></div>
+        {created !== undefined ? <div><dt>创建时间</dt><dd><ConversationDate value={created} /></dd></div> : null}
+        {activity !== undefined && (created === undefined || activity >= created)
+          ? <div><dt>最后活动</dt><dd><ConversationDate value={activity} /></dd></div> : null}
         {settings && (codex || nativeAcp) ? <>
           <div><dt>当前模型配置</dt><dd>{modelLabel(settings.current_model)}
             {settings.current_source === 'executor_default' ? <small>沿用默认</small> : null}</dd></div>
@@ -291,4 +298,11 @@ export function ManagedConversationSettings({ id, headingId, session, capabiliti
         : <p className="session-settings-feedback is-success" role="status"><Check size={14} aria-hidden="true" />{modelNotice}</p>}
     </div> : null}
   </section>;
+}
+
+function ConversationDate({ value }: { value: number }) {
+  const date = new Date(value);
+  return <time dateTime={date.toISOString()} title={date.toLocaleString()}>{date.toLocaleString([], {
+    year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit',
+  })}</time>;
 }

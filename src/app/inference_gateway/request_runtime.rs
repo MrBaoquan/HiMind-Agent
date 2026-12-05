@@ -149,6 +149,9 @@ impl Drop for RequestScope {
             }
             snapshot.delivery(context.delivery.snapshot(), upstream_status);
             snapshot.finish(stopped, std::thread::panicking());
+            if let Some(sample) = snapshot.conversation_sample() {
+                super::persistence::conversation_timing(context.destination.clone(), sample);
+            }
             super::persistence::trace(context.destination, Some(snapshot));
         }
     }
@@ -254,6 +257,12 @@ pub(super) fn trace_route(identity: &str, cooling: bool) {
 pub(super) fn trace_content(protocol: &str, event_kind: &str, value: &serde_json::Value) {
     if let Ok(context) = context() {
         context.trace(|trace| trace.content(protocol, event_kind, value));
+    }
+}
+
+pub(super) fn observe_conversation(observation: super::conversation_timing::Observation) {
+    if let Ok(context) = context() {
+        context.trace(|trace| trace.observe_conversation(observation));
     }
 }
 
