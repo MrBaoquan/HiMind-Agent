@@ -12,9 +12,11 @@ pub(crate) struct Tokens {
 }
 
 pub(super) fn supported_version(version: Option<&str>) -> bool {
-    // This opt-in is internal to Codex. Enable it on the release whose
-    // raw usage and server-side raw item filtering have both been verified.
-    version == Some("codex-cli 0.150.1")
+    // The raw-event opt-in and filtering are verified on these two binaries.
+    matches!(
+        version,
+        Some("codex-cli 0.150.1" | "codex-cli 0.171.0-alpha.13.2")
+    )
 }
 
 pub(super) fn response(params: &Value) -> Option<(String, Tokens)> {

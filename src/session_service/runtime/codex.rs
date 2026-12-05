@@ -1536,6 +1536,26 @@ fn handler_with_runtime(
                 .filter(|id| !id.is_empty() && id.len() <= 512)
                 .ok_or("CODEX_THREAD_INVALID")?;
             let thread = thread_from(&created, native, &workspace)?;
+            if !plugin_proposal
+                && launch.as_ref().is_some_and(|launch| {
+                    super::codex_usage::supported_version(
+                        launch.binding.version.reported_version.as_deref(),
+                    )
+                })
+            {
+                // New Codex threads defer their rollout. The default section
+                // materializes that same empty thread without a model turn.
+                let persisted = rpc
+                    .submit_guarded(
+                        "thread/section/move",
+                        json!({"threadId":native,"sectionId":null}),
+                        || Ok(()),
+                    )
+                    .and_then(|call| call.wait_preserving_connection(Duration::from_secs(3)));
+                if persisted.is_err() {
+                    eprintln!("Codex empty conversation persistence was not confirmed");
+                }
+            }
             if request.service_route.is_none() && personal.is_none() && !plugin_proposal {
                 remember_queue_model(
                     &observed_models,
