@@ -256,6 +256,8 @@ pub(crate) struct InvocationContext {
     /// Typed audit provenance from a host-owned durable admission. Never an
     /// authorization proof and never accepted directly from a caller payload.
     pub channel_origin: Option<crate::agent_core_contracts::ChannelOriginReference>,
+    /// Exact Workflow write chosen by the host, consumed at plugin dispatch.
+    pub channel_workflow_write: Option<crate::channels::workflow_trigger::host::WriteFence>,
     /// Frozen target/runtime authority used only by the host channel dispatcher.
     pub managed_session_id: String,
     pub managed_workspace_ref: Option<String>,
@@ -310,6 +312,7 @@ impl InvocationContext {
             approved_broker_write: None,
             plugin_control: None,
             channel_origin: None,
+            channel_workflow_write: None,
             managed_session_id: String::new(),
             managed_workspace_ref: None,
         }

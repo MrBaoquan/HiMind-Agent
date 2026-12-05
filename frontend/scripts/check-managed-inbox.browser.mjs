@@ -191,7 +191,8 @@ try {
   await sideRegion.getByText('侧会话独立回复', {exact:true}).waitFor();
   await sideRegion.getByText('侧会话独立回复', {exact:true}).hover();
   await snapshot(sidePage, 'side-chat-docked-1440');
-  await sideRegion.getByText('侧会话独立回复', {exact:true}).locator('xpath=ancestor::article').getByRole('button', {name:/带回/}).click();
+  await sideRegion.getByText('侧会话独立回复', {exact:true}).locator('xpath=ancestor::article').getByRole('button', {name:'更多回复操作'}).press('Enter');
+  await sidePage.getByRole('menuitem', {name:'带回来源草稿'}).click();
   await sidePage.waitForFunction(() => document.querySelector('textarea[aria-label="消息"]').value.includes('> 侧会话独立回复'));
   assert.ok((await mainDraft.inputValue()).startsWith('主会话草稿'));
   assert.equal(await sideDraft.inputValue(), '右栏独立草稿');
@@ -241,7 +242,8 @@ try {
   cases.push('Ctrl+F finds current-session messages across unloaded pages, preserves the draft and restores focus');
   const oldMessage = findPage.getByText('分页查找目标 17', {exact:true});
   await oldMessage.hover();
-  await oldMessage.locator('xpath=ancestor::article').getByRole('button', {name:'插入消息引用'}).click();
+  await oldMessage.locator('xpath=ancestor::article').getByRole('button', {name:/^更多(?:消息|回复)操作$/}).press('Enter');
+  await findPage.getByRole('menuitem', {name:'插入消息引用'}).click();
   assert.match(await findDraft.inputValue(), /消息引用 #18/);
   await findPage.getByRole('button', {name:'返回最新消息'}).click();
   await findPage.getByText('分页查找目标 256', {exact:true}).waitFor();
@@ -275,7 +277,8 @@ try {
   await handoffPage.goto(origin + '/__inbox?queue=1&workspace-preview=1&native-fork=1&native-revert=1&handoff-from-work-item=1');
   const answer = handoffPage.locator('article.assistant').first();
   await answer.hover();
-  await answer.getByRole('button', {name:'从此轮交接'}).click();
+  await answer.getByRole('button', {name:'更多回复操作'}).press('Enter');
+  await handoffPage.getByRole('menuitem', {name:'从此轮交接'}).click();
   const handoff = handoffPage.getByRole('dialog', {name:'从此轮交接'});
   await handoff.getByLabel('目标对话').selectOption('new');
   await handoff.getByRole('textbox', {name:'新请求'}).fill('继续检查发布步骤。');
@@ -396,7 +399,8 @@ try {
   await revertPage.goto(origin + '/__inbox?queue=1&workspace-preview=1&native-fork=1&native-revert=1&revert-reply-lost=1');
   const original = revertPage.locator('article.user').first();
   await original.hover();
-  await original.getByRole('button', {name:'编辑并回滚到此轮'}).click();
+  await original.getByRole('button', {name:'更多消息操作'}).press('Enter');
+  await revertPage.getByRole('menuitem', {name:'编辑并回滚到此轮'}).click();
   const revert = revertPage.getByRole('dialog', {name:'编辑并回滚到此轮'});
   const edited = '请重新核对这份发布检查。';
   await revert.getByRole('textbox', {name:'编辑后的消息'}).fill(edited);

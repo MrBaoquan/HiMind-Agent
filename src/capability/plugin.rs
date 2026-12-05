@@ -2072,6 +2072,7 @@ pub(crate) fn invoke_plugin_capability_for_item(
         trusted_dashboard_url,
         extra_env,
         false,
+        None,
     )
 }
 
@@ -2082,6 +2083,7 @@ pub(super) fn invoke_plugin_capability_checked(
     trusted_dashboard_url: Option<&str>,
     extra_env: &[(String, String)],
     approved_external_write: bool,
+    before_dispatch: Option<&dyn Fn() -> Result<(), Box<dyn Error>>>,
 ) -> Result<Value, Box<dyn Error>> {
     let mut trace = performance::Trace::new("plugin.invocation", &plugin.id, capability_id);
     let _scope = scheduler::ensure_scope();
@@ -2121,6 +2123,9 @@ pub(super) fn invoke_plugin_capability_checked(
     }
     trace.mark("revalidate");
     let timeout = scheduler::remaining(timeout)?;
+    if let Some(check) = before_dispatch {
+        check()?;
+    }
 
     let result = invoke_plugin_process(
         &plugin,
@@ -2715,7 +2720,9 @@ fn validate_json_type(name: &str, schema: &Value, value: &Value) -> Result<(), B
     Ok(())
 }
 
-fn plugin_manifest_entry(plugin: &PluginRegistryItem) -> Result<PathBuf, Box<dyn Error>> {
+pub(crate) fn plugin_manifest_entry(
+    plugin: &PluginRegistryItem,
+) -> Result<PathBuf, Box<dyn Error>> {
     let root = plugin_execution_dir(plugin);
     let manifest_path = root.join("plugin.json");
     let manifest_content = fs::read_to_string(manifest_path)?;
@@ -4867,7 +4874,10 @@ fn valid_capability_segment(segment: &str) -> bool {
 pub(crate) fn validate_external_capability_pattern(pattern: &str) -> Result<(), Box<dyn Error>> {
     validate_capability_pattern_shape(pattern)?;
     let value = pattern.trim();
-    if value == crate::app::personal_workbench::ENTRY {
+    if matches!(
+        value,
+        crate::app::personal_workbench::ENTRY | crate::channels::stream::supervisor::ENTRY
+    ) {
         return Ok(());
     }
     if value.starts_with("asset.pack.") {

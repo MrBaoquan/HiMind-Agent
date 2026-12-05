@@ -396,7 +396,8 @@ try {
     await chooseSide.click();
     await sideMessage.waitFor();
     await sideMessage.hover();
-    await sidePage.getByRole('button', { name: '带回来源草稿', exact: true }).click();
+    await sideMessage.locator('xpath=ancestor::article').getByRole('button', { name: '更多回复操作', exact: true }).press('Enter');
+    await sidePage.getByRole('menuitem', { name: '带回来源草稿', exact: true }).click();
     await sourceMessage.waitFor();
     await sidePage.waitForFunction(() => document.querySelector('textarea[aria-label="消息"]')?.value.includes('侧会话独立回复'));
     assert.equal(await composer.inputValue(), '来源草稿\n\n侧会话结果\n> 侧会话独立回复');
@@ -416,7 +417,8 @@ try {
   await branchLog.getByText('只留在来源会话的后续回复', { exact: true }).waitFor();
   await branchReply.scrollIntoViewIfNeeded();
   await branchReply.hover();
-  await branchReply.getByRole('button', { name: '从此轮创建分支', exact: true }).click();
+  await branchReply.getByRole('button', { name: '更多回复操作', exact: true }).press('Enter');
+  await branchPage.getByRole('menuitem', { name: '从此轮创建分支', exact: true }).click();
   await branchPage.getByRole('heading', { name: '对话分支', exact: true }).waitFor();
   await branchReply.waitFor();
   assert.equal(await branchLog.getByText('只留在来源会话的后续回复', { exact: true }).count(), 0);
@@ -435,7 +437,8 @@ try {
     await later.waitFor();
     await revertPage.getByRole('textbox', { name: '消息' }).fill('回滚前保留的草稿');
     await user.hover();
-    await user.getByRole('button', { name: '回滚到此轮之前', exact: true }).click();
+    await user.getByRole('button', { name: '更多消息操作', exact: true }).press('Enter');
+    await revertPage.getByRole('menuitem', { name: '回滚到此轮之前', exact: true }).click();
     const dialog = revertPage.getByRole('dialog', { name: '回滚对话历史', exact: true });
     await dialog.getByText('工作区文件需单独处理。', { exact: false }).waitFor();
     await revertPage.screenshot({ path: resolve(evidence, 'native-revert-confirm-1440.png') });

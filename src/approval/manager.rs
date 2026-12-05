@@ -1468,7 +1468,10 @@ fn load_persisted_facts(path: &std::path::Path) -> Vec<ApprovalFact> {
 fn validate_approval_subject(subject: &ApprovalSubject) -> Result<(), String> {
     if !matches!(
         subject.kind.as_str(),
-        "schedule.mission.authorization" | "schedule.mission.continuation"
+        "schedule.mission.authorization"
+            | "schedule.mission.continuation"
+            | "channel.receiver.scope"
+            | "channel.workflow.rule"
     ) || subject.id.is_empty()
         || subject.id.len() > 160
         || !subject

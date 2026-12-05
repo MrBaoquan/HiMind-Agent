@@ -11,13 +11,13 @@ export function ContextMenuSurface({ label, anchor, onClose, children }: {
   useLayoutEffect(() => {
     const node = panel.current; if (!node) return;
     const place = () => { const bounds = node.getBoundingClientRect(); node.style.left = Math.max(8, Math.min(anchor.x, innerWidth - bounds.width - 8)) + 'px'; node.style.top = Math.max(8, Math.min(anchor.y, innerHeight - bounds.height - 8)) + 'px'; };
-    place(); node.querySelector<HTMLElement>('button:not(:disabled),summary')?.focus({ preventScroll: true });
+    place(); (node.querySelector<HTMLElement>('button:not(:disabled),summary') ?? node).focus({ preventScroll: true });
     const pointer = (event: PointerEvent) => { if (!node.contains(event.target as Node)) latestClose.current(); };
     const resize = () => latestClose.current(); const observer = new ResizeObserver(place); observer.observe(node);
     document.addEventListener('pointerdown', pointer, true); window.addEventListener('resize', resize);
     return () => { observer.disconnect(); document.removeEventListener('pointerdown', pointer, true); window.removeEventListener('resize', resize); };
   }, [anchor]);
-  return createPortal(<div className="row-context-menu app-menu-dropdown" role="menu" aria-label={label} ref={panel} style={{ position: 'fixed', left: anchor.x, top: anchor.y }} onKeyDown={event => {
+  return createPortal(<div className="row-context-menu app-menu-dropdown" role="menu" aria-label={label} tabIndex={-1} ref={panel} style={{ position: 'fixed', left: anchor.x, top: anchor.y }} onKeyDown={event => {
     if (event.key === 'Escape' || event.key === 'Tab') { if (event.key === 'Escape') { event.preventDefault(); event.stopPropagation(); } close(); return; }
     if (!['ArrowDown', 'ArrowUp', 'Home', 'End'].includes(event.key)) return;
     const nodes = [...event.currentTarget.querySelectorAll<HTMLElement>('button:not(:disabled),summary')].filter(node => node.getClientRects().length);

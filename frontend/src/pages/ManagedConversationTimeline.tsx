@@ -1,8 +1,9 @@
 import { createContext, isValidElement, memo, useContext, useEffect, useId, useMemo, useRef, useState, type ReactNode } from 'react';
-import { Bookmark, Check, ChevronRight, CircleAlert, Clock, Copy, CornerUpLeft, FolderOpen, GitFork, History, Link2, PanelRight, Pencil, Quote, RotateCcw, Wrench } from 'lucide-react';
+import { Bookmark, Check, ChevronRight, CircleAlert, Clock, Copy, CornerUpLeft, FolderOpen, GitFork, History, Link2, MoreHorizontal, PanelRight, Pencil, Quote, RotateCcw, Wrench } from 'lucide-react';
 import Markdown, { type Components } from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import { BusyIndicator } from '../components/BusyIndicator';
+import { ContextMenuSurface } from '../components/ContextMenuSurface';
 import { copyText } from '../lib/clipboard';
 import { agentApi } from '../services/agentApi';
 import { managedProviderNames, managedSessions, type ManagedCommandReview, type ManagedEvent, type ManagedFileReview, type ManagedNativeEditReview, type ManagedNativePatchReview, type ManagedWorkflowArtifact } from '../services/managedSessions';
@@ -95,8 +96,8 @@ function CopyableCode({ code, language, copyLabel = '复制代码', heading, chi
   return <div className={`managed-markdown-code${heading ? ' managed-review-diff' : ''}`}>
     <div className="managed-markdown-code-bar">
       {heading || <span>{language || '代码'}</span>}
-      <button type="button" className="btn" aria-label={copyLabel} title={heading ? copyLabel : undefined} onClick={() => void copy()}>
-        {result === 'copied' ? <Check size={14} aria-hidden="true" /> : <Copy size={14} aria-hidden="true" />}{heading ? null : copyLabel}
+      <button type="button" className="btn btn-icon managed-code-copy" aria-label={copyLabel} title={copyLabel} onClick={() => void copy()}>
+        {result === 'copied' ? <Check size={14} aria-hidden="true" /> : <Copy size={14} aria-hidden="true" />}
       </button>
     </div>
     <pre id={codeId}>{folded ? <code className={codeClass}>{lines.slice(0, 8).join('\n')}</code> : children}</pre>
@@ -104,7 +105,7 @@ function CopyableCode({ code, language, copyLabel = '复制代码', heading, chi
       <button type="button" className="btn btn-quiet" aria-controls={codeId} aria-expanded={expanded}
         onClick={() => setExpanded(value => !value)}>{expanded ? '收起代码' : '展开代码 · ' + lines.length + ' 行'}</button>
     </div> : null}
-    <span role="status" className="managed-markdown-copy-status">{result === 'copied' ? '已复制' : result === 'failed' ? '复制失败，请选中内容后手动复制。' : ''}</span>
+    <span role="status" className={result === 'failed' ? 'managed-markdown-copy-status' : 'sr-only'}>{result === 'copied' ? '已复制' : result === 'failed' ? '复制失败，请选中内容后手动复制。' : ''}</span>
   </div>;
 }
 
@@ -129,25 +130,10 @@ export const AssistantMarkdown = memo(function AssistantMarkdown({ content }: { 
   </div>;
 });
 
-function MessageTime({row}: {row: ManagedEvent}) {
-  const [expanded, setExpanded] = useState(false);
-  const { value, recorded } = conversationTimestamp(row);
-  if (value === undefined) return null;
-  const stamp = new Date(value);
-  const date = stamp.toLocaleString('zh-CN', { year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', second: '2-digit' });
-  const full = (recorded ? '记录时间 ' : '消息时间 ') + date;
-  return <span className="managed-message-time">
-    <button className="btn btn-icon" type="button" title={full} aria-label={full} aria-expanded={expanded}
-      onClick={() => setExpanded(value => !value)} onBlur={() => setExpanded(false)} onKeyDown={event => {
-        if (event.key === 'Escape' && expanded) {
-          event.stopPropagation();
-          setExpanded(false);
-        }
-      }}>
-      <Clock size={13} aria-hidden="true" />
-    </button>
-    {expanded ? <span className="managed-message-time-detail" role="status">{full}</span> : null}
-  </span>;
+function fullMessageTime(time: Date, recorded: boolean) {
+  return (recorded ? '记录时间 ' : '消息时间 ') + time.toLocaleString('zh-CN', {
+    year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false,
+  });
 }
 
 function MessageActions({ row, content, user, onStage, onInsertMessageReference, onRegenerate, onLinkArtifact, onReturnSideReply, onFork, onHandoff, onEditRevert, onRevert, onBookmark, bookmarked }: {
@@ -171,25 +157,57 @@ function MessageActions({ row, content, user, onStage, onInsertMessageReference,
     clearTimeout(timer.current);
     timer.current = setTimeout(() => setResult(null), 2500);
   }
+  const [menu, setMenu] = useState<{ x: number; y: number; trigger: HTMLButtonElement; showQuick: boolean }>();
+  const trigger = useRef<HTMLButtonElement>(null);
+  function showMenu(button: HTMLButtonElement) {
+    const box = button.getBoundingClientRect();
+    const quick = button.parentElement?.querySelector('.managed-message-quick');
+    setMenu({ trigger: button, x: box.right - 224, y: box.bottom + 4, showQuick: !quick?.getClientRects().length || !actions.some(action => action && !action.quick) });
+  }
   const copyLabel = user ? '复制消息' : '复制回复';
+  const actions = [
+    content ? { label: copyLabel, icon: <Copy size={15} />, run: () => void copy(), quick: true } : null,
+    onStage ? { label: '引用到草稿', icon: <Quote size={15} />, run: () => onStage('quote'), quick: true } : null,
+    onInsertMessageReference ? { label: '插入消息引用', icon: <Link2 size={15} />, run: onInsertMessageReference } : null,
+    onBookmark ? { label: bookmarked ? '移除书签' : '添加书签', icon: <Bookmark size={15} />, run: onBookmark } : null,
+    user && onStage ? { label: '编辑后重发', icon: <Pencil size={15} />, run: () => onStage('edit') } : null,
+    onRegenerate ? { label: '重新生成回复', icon: <RotateCcw size={15} />, run: onRegenerate } : null,
+    onLinkArtifact ? { label: '关联工作流产物', icon: <Link2 size={15} />, run: () => { if (trigger.current) onLinkArtifact(trigger.current); } } : null,
+    onReturnSideReply ? { label: '带回来源草稿', icon: <CornerUpLeft size={15} />, run: onReturnSideReply } : null,
+    onFork ? { label: '从此轮创建分支', icon: <GitFork size={15} />, run: onFork } : null,
+    onHandoff ? { label: '从此轮交接', icon: <CornerUpLeft size={15} />, run: onHandoff } : null,
+    onEditRevert ? { label: '编辑并回滚到此轮', icon: <History size={15} />, run: onEditRevert } : null,
+    onRevert ? { label: '回滚到此轮之前', icon: <History size={15} />, run: onRevert } : null,
+  ];
+  const { value, recorded } = conversationTimestamp(row);
+  const time = value === undefined ? undefined : new Date(value);
+  const menuLabel = user ? '更多消息操作' : '更多回复操作';
+  if (!time && !actions.some(Boolean)) return null;
+
   return <div className="managed-message-actions" role="group" aria-label={user ? '消息操作' : '回复操作'}>
-    {content ? <button type="button" className="btn btn-icon" aria-label={copyLabel} title={copyLabel} onClick={() => void copy()}>
-      {result === 'copied' ? <Check size={15} aria-hidden="true" /> : <Copy size={15} aria-hidden="true" />}
-    </button> : null}
-    {onStage ? <button type="button" className="btn btn-icon" aria-label="引用到草稿" title="引用到草稿" onClick={() => onStage('quote')}><Quote size={15} aria-hidden="true" /></button> : null}
-    {onInsertMessageReference ? <button type="button" className="btn btn-icon" aria-label="插入消息引用" title="插入可跳转的消息引用" onClick={onInsertMessageReference}><Link2 size={15} aria-hidden="true" /></button> : null}
-    {onBookmark ? <button type="button" className="btn btn-icon" aria-label={bookmarked ? '移除书签' : '添加书签'} title={bookmarked ? '移除书签' : '添加书签'}
-      aria-pressed={Boolean(bookmarked)} onClick={onBookmark}><Bookmark size={15} fill={bookmarked ? 'currentColor' : 'none'} aria-hidden="true" /></button> : null}
-    {user && onStage ? <button type="button" className="btn btn-icon" aria-label="编辑后重发" title="编辑后重发" onClick={() => onStage('edit')}><Pencil size={15} aria-hidden="true" /></button> : null}
-    {onRegenerate ? <button type="button" className="btn btn-icon" aria-label="重新生成回复" title="重新生成回复（添加一轮对话）" onClick={onRegenerate}><RotateCcw size={15} aria-hidden="true" /></button> : null}
-    {onLinkArtifact ? <button type="button" className="btn btn-icon" aria-label="关联工作流产物" title="关联工作流产物" onClick={event => onLinkArtifact(event.currentTarget)}><Link2 size={15} aria-hidden="true" /></button> : null}
-    {onReturnSideReply ? <button type="button" className="btn btn-icon" aria-label="带回来源草稿" title="带回来源草稿" onClick={onReturnSideReply}><CornerUpLeft size={15} aria-hidden="true" /></button> : null}
-    {onFork ? <button type="button" className="btn btn-icon" aria-label="从此轮创建分支" title="从此轮创建分支" onClick={onFork}><GitFork size={15} aria-hidden="true" /></button> : null}
-    {onHandoff ? <button type="button" className="btn btn-icon" aria-label="从此轮交接" title="从此轮交接" onClick={onHandoff}><CornerUpLeft size={15} aria-hidden="true" /></button> : null}
-    {onEditRevert ? <button type="button" className="btn btn-icon" aria-label="编辑并回滚到此轮" title="编辑并回滚到此轮" onClick={onEditRevert}><History size={15} aria-hidden="true" /></button> : null}
-    {onRevert ? <button type="button" className="btn btn-icon" aria-label="回滚到此轮之前" title="回滚到此轮之前" onClick={onRevert}><History size={15} aria-hidden="true" /></button> : null}
-    <MessageTime row={row} />
-    <span role="status">{result === 'copied' ? (user ? '消息已复制' : '回复已复制') : result === 'failed' ? '复制失败，请选中内容后手动复制。' : ''}</span>
+    {actions.map(action => action?.quick ? <button key={action.label} type="button" className="btn btn-icon managed-message-quick"
+      aria-label={action.label} title={action.label} onClick={action.run}>
+      {action.label === copyLabel && result === 'copied' ? <Check size={15} aria-hidden="true" /> : action.icon}
+    </button> : null)}
+    <button ref={trigger} type="button" className="btn btn-icon managed-message-more" aria-label={menuLabel} title={menuLabel}
+      aria-haspopup="menu" aria-expanded={Boolean(menu)} onClick={event => showMenu(event.currentTarget)}
+      onKeyDown={event => {
+        if ((event.shiftKey && event.key === 'F10') || event.key === 'ContextMenu') {
+          event.preventDefault();
+          event.stopPropagation();
+          showMenu(event.currentTarget);
+        }
+      }}><MoreHorizontal size={16} aria-hidden="true" /></button>
+    {menu ? <ContextMenuSurface label={menuLabel} anchor={menu} onClose={() => setMenu(undefined)}>{close => <>
+      {actions.map(action => action && (!action.quick || menu.showQuick) ? <button key={action.label} type="button" role="menuitem"
+        onClick={() => { close(); action.run(); }}>{action.icon}<span>{action.label}</span></button> : null)}
+      {time ? <div className="managed-message-menu-time" role="presentation">
+        <Clock size={13} aria-hidden="true" /><time dateTime={time.toISOString()}>{fullMessageTime(time, recorded)}</time>
+      </div> : null}
+    </>}</ContextMenuSurface> : null}
+    <span className={result === 'failed' ? 'managed-message-copy-error' : 'sr-only'} role="status">
+      {result === 'copied' ? (user ? '消息已复制' : '回复已复制') : result === 'failed' ? '复制失败，请选中内容后手动复制。' : ''}
+    </span>
   </div>;
 }
 
@@ -251,6 +269,14 @@ function ToolResult({ sequence, status, summary, children, openInSidebar }: {
     <button type="button" className="btn btn-icon managed-tool-sidebar" aria-label="在右侧查看结果"
       title="在右侧查看结果" onClick={event => openInSidebar(event.currentTarget)}><PanelRight size={16} aria-hidden="true" /></button>
   </div> : disclosure;
+}
+
+function needsSidebar(review: ManagedFileReview | ManagedNativeEditReview | ManagedNativePatchReview) {
+  if (review.truncated) return true;
+  if (review.kind === 'file_change') return review.unified_diff.split('\n', 21).length > 20;
+  if (review.kind === 'file_edit') return review.fragments.some(fragment =>
+    fragment.old_text.split('\n', 21).length > 20 || fragment.new_text.split('\n', 21).length > 20);
+  return review.changes.some(change => change.diff.split('\n', 21).length > 20);
 }
 
 function ResultHeading({ title, meta, path }: { title: string; meta: string; path?: string }) {
@@ -352,9 +378,10 @@ export function ManagedConversationPreview({ content, continuation, provider }: 
   </article>;
 }
 
-export const ManagedConversationTimeline = memo(function ManagedConversationTimeline({ entries, elapsed, provider, activeTurn, resources, onStageMessage, onInsertMessageReference, onLocateMessageReference, regenerate, onLinkArtifact, onOpenWorkflowRun, onOpenResult, onReturnSideReply, onFork, onHandoff, onEditRevert, onRevert, completedTurns, onBookmark, bookmarks }: {
+export const ManagedConversationTimeline = memo(function ManagedConversationTimeline({ entries, elapsed, terminalTurns, provider, activeTurn, resources, onStageMessage, onInsertMessageReference, onLocateMessageReference, regenerate, onLinkArtifact, onOpenWorkflowRun, onOpenResult, onReturnSideReply, onFork, onHandoff, onEditRevert, onRevert, completedTurns, onBookmark, bookmarks }: {
   entries: ManagedEvent[];
   elapsed?: ReadonlyMap<string, number>;
+  terminalTurns: ReadonlySet<string>;
   provider: string;
   activeTurn: string;
   resources?: ConversationResourceAccess;
@@ -376,14 +403,45 @@ export const ManagedConversationTimeline = memo(function ManagedConversationTime
 }) {
   const { pairs, consumed } = pairManagedActivities(entries);
   const visibleRows = entries.filter(row => !consumed.has(row.sequence));
-  const firstTool = new Map<string, number>();
   const shownTime = new Set<string>();
   const shownDuration = new Set<string>();
+  const processes = new Map<string, { steps: ManagedEvent[]; toolCount: number }>();
+  const grouped = new Set<number>();
+  const pendingService = new Map<string, ManagedEvent>();
   for (const row of visibleRows) {
+    const event = row.event;
+    const scope = event.runtime_provider && event.provider_session_id
+      ? JSON.stringify([event.runtime_provider, event.provider_session_id]) : undefined;
+    if (event.event_type === 'host.service.switched') {
+      if (scope) pendingService.set(scope, row);
+      continue;
+    }
     const key = turnTimingKey(row);
-    if (!key || !elapsed?.has(key)) continue;
-
-    if (row.event.event_type.startsWith('tool.') && !firstTool.has(key)) firstTool.set(key, row.sequence);
+    if (!key) continue;
+    const service = scope ? pendingService.get(scope) : undefined;
+    if (scope && service) pendingService.delete(scope);
+    const completion = pairs.get(row.sequence)?.event.payload
+      ?? (event.event_type === 'tool.completed' ? event.payload : undefined);
+    const review = completion && completedToolReview(completion, event.payload);
+    // Keep file deliveries and any unconfirmed or failed operation visible.
+    const groupTool = terminalTurns.has(key) && completion?.outcome === 'succeeded'
+      && (!review || (review.kind === 'command_result' && review.exit_code === 0));
+    if (!service && !groupTool) continue;
+    const process = processes.get(key) ?? { steps: [], toolCount: 0 };
+    if (service) process.steps.push(service);
+    if (groupTool) {
+      process.steps.push(row);
+      process.toolCount += 1;
+      grouped.add(row.sequence);
+    }
+    processes.set(key, process);
+  }
+  const processAt = new Map<string, number>();
+  for (const row of visibleRows) {
+    const kind = row.event.event_type;
+    const key = turnTimingKey(row);
+    if (key && !processAt.has(key) && (grouped.has(row.sequence) || kind === 'message.assistant'
+      || kind.startsWith('tool.') || kind === 'host.workflow_artifact')) processAt.set(key, row.sequence);
   }
   function durationLabel(row: ManagedEvent, display: boolean) {
     const key = turnTimingKey(row);
@@ -403,7 +461,7 @@ export const ManagedConversationTimeline = memo(function ManagedConversationTime
     }
     return [...parts, content.slice(offset)];
   }
-  function renderRow(row: ManagedEvent) {
+  function renderRow(row: ManagedEvent, inlineTime?: ReactNode) {
       const { session_id, sequence, event } = row;
       const { event_type: kind, payload, turn_id: turn } = event;
       const stage = onStageMessage ? (mode: 'edit' | 'quote') => onStageMessage(row, mode) : undefined;
@@ -412,15 +470,14 @@ export const ManagedConversationTimeline = memo(function ManagedConversationTime
           {managedProviderNames[payload.from] || payload.from} → {managedProviderNames[payload.to] || payload.to}
         </div>;
       }
-      if (kind === 'host.service.switched') return <div key={sequence} data-sequence={sequence} className="workspace-conversations-feedback">
-        已更新本轮的 AI 服务连接
-      </div>;
+      if (kind === 'host.service.switched') return <p key={sequence} className="managed-turn-service">已更新本轮的 AI 服务连接</p>;
       if (kind === 'message.user') return <article key={sequence} data-sequence={sequence} className="user">
         <strong className="managed-message-author">你</strong>
         <div className="managed-user-bubble">
           <p className="managed-message-text">{linkedMessage(payload.content ?? '')}</p>
           {payload.image_count ? <small className="managed-message-attachment">包含 {payload.image_count} 张图片</small> : null}
         </div>
+        {inlineTime}
         <MessageActions row={row} content={payload.content ?? ''} user onStage={payload.content ? stage : undefined}
           bookmarked={bookmarks?.includes(sequence)} onBookmark={onBookmark && (() => onBookmark(sequence))}
           onInsertMessageReference={onInsertMessageReference ? () => onInsertMessageReference(row) : undefined}
@@ -497,6 +554,13 @@ export const ManagedConversationTimeline = memo(function ManagedConversationTime
           break;
       }
       const activity = <ToolActivity status={status} label={label} state={state} scope={scope} />;
+      if (review && review.kind !== 'command_result' && onOpenResult && needsSidebar(review)) {
+        return <button type="button" key={sequence} data-sequence={sequence} data-outcome={status}
+          className="managed-tool-activity managed-tool-open" title="在右侧查看结果"
+          onClick={event => onOpenResult(paired?.sequence ?? sequence, event.currentTarget)}>
+          {activity}<PanelRight size={14} aria-hidden="true" />
+        </button>;
+      }
       if (review) return <ToolResult key={`${session_id}:${sequence}`} sequence={sequence} status={status} summary={activity}
         openInSidebar={onOpenResult && review.kind !== 'command_result' ? button => onOpenResult(paired?.sequence ?? sequence, button) : undefined}>
         {() => review.kind === 'file_change' ? <FileReview review={review} />
@@ -508,59 +572,47 @@ export const ManagedConversationTimeline = memo(function ManagedConversationTime
       </div>;
   }
   const timeline: ReactNode[] = [];
-  let completed: Array<{ row: ManagedEvent; hasResult: boolean }> = [];
-  let deliveries: typeof completed = [];
-  function flushDeliveries() {
-    timeline.push(...deliveries.map(({ row }) => renderRow(row)));
-    deliveries = [];
-  }
-  function flushCompleted() {
-    const ordinary = completed.filter(step => !step.hasResult);
-    if (ordinary.length > 1) {
-      const row = ordinary[0].row;
-      const duration = durationLabel(row, true);
-      timeline.push(<details className="managed-turn-process" key={ordinary[0].row.sequence}>
-        <summary data-sequence={row.sequence}><ChevronRight size={13} aria-hidden="true" />{duration ?? `执行过程 · ${completed.length} 步`}</summary>
-        {ordinary.map(({ row }) => renderRow(row))}
-      </details>);
-      deliveries.push(...completed.filter(step => step.hasResult));
-    } else {
-      const first = completed[0]?.row;
-      const duration = first && durationLabel(first, true);
-      if (duration) timeline.push(<p className="managed-turn-process managed-turn-duration" key={`duration:${first.sequence}`}>{duration}</p>);
-      timeline.push(...completed.map(({ row }) => renderRow(row)));
-    }
-    completed = [];
-  }
+  let previousPrompt: number | undefined;
   for (const row of visibleRows) {
-    const { event } = row;
-    const completion = pairs.get(row.sequence)?.event.payload ?? (event.event_type === 'tool.completed' ? event.payload : undefined);
-    const review = completion && completedToolReview(completion, event.payload);
-    const quietStep = Boolean(event.turn_id && event.turn_id !== activeTurn && completion?.outcome === 'succeeded' && review?.kind !== 'command_result');
-    if (!quietStep || completed[0]?.row.event.turn_id !== event.turn_id) flushCompleted();
-    if (deliveries.length && (event.turn_id !== deliveries[0].row.event.turn_id || event.event_type === 'message.user')) flushDeliveries();
-    if (quietStep) completed.push({ row, hasResult: Boolean(review) });
-    else {
-      const key = turnTimingKey(row);
-      if (event.event_type === 'message.user' && (!key || !shownTime.has(key))) {
-        const { value, recorded } = conversationTimestamp(row);
-        if (value !== undefined) {
-          if (key) shownTime.add(key);
-          const date = new Date(value);
-          const label = (recorded ? '记录时间 ' : '消息时间 ') + date.toLocaleString('zh-CN');
-          timeline.push(<div className="managed-turn-time" key={`time:${row.sequence}`}>
-            <time dateTime={date.toISOString()} title={label} aria-label={label}>{formatConversationTimestamp(value)}</time>
-          </div>);
-        }
+    const kind = row.event.event_type;
+    if (kind === 'host.service.switched') continue;
+
+    let inlineTime: ReactNode;
+    const key = turnTimingKey(row);
+    if (kind === 'message.user' && (!key || !shownTime.has(key))) {
+      const { value, recorded } = conversationTimestamp(row);
+      if (value !== undefined) {
+        if (key) shownTime.add(key);
+        const date = new Date(value);
+        const nearby = previousPrompt !== undefined && value >= previousPrompt && value - previousPrompt < 10 * 60_000
+          && new Date(previousPrompt).toDateString() === date.toDateString();
+        const label = fullMessageTime(date, recorded);
+        const time = <time dateTime={date.toISOString()} title={label} aria-label={label}>
+          {nearby ? date.toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit' }) : formatConversationTimestamp(value)}
+        </time>;
+        if (nearby) inlineTime = <span className="managed-turn-inline-time">{time}</span>;
+        else timeline.push(<div className="managed-turn-time" key={`time:${row.sequence}`}>{time}</div>);
       }
-      const duration = durationLabel(row, event.event_type === 'message.assistant' || Boolean(key && firstTool.get(key) === row.sequence));
-      if (duration) timeline.push(<p className="managed-turn-process managed-turn-duration" key={`duration:${row.sequence}`}>{duration}</p>);
-      timeline.push(renderRow(row));
+      previousPrompt = value;
     }
-    if (event.event_type === 'message.assistant') flushDeliveries();
+
+    if (key && processAt.get(key) === row.sequence) {
+      const duration = durationLabel(row, true);
+      const process = processes.get(key);
+      if (process) {
+        const tools = process.toolCount;
+        timeline.push(<details className="managed-turn-process" key={`process:${key}`}>
+          <summary>{tools ? <ChevronRight size={13} aria-hidden="true" /> : null}
+            {duration ?? (tools ? `执行过程 · ${tools} 步` : '轮次详情')}{duration && !tools ? <span className="sr-only"> · 轮次详情</span> : null}
+          </summary>
+          {process.steps.map(step => renderRow(step))}
+        </details>);
+      } else if (duration) {
+        timeline.push(<p className="managed-turn-process managed-turn-duration" key={`duration:${key}`}>{duration}</p>);
+      }
+    }
+    if (!grouped.has(row.sequence)) timeline.push(renderRow(row, inlineTime));
   }
-  flushCompleted();
-  flushDeliveries();
   return <ResourceContext.Provider value={resources}>
     {timeline}
   </ResourceContext.Provider>;

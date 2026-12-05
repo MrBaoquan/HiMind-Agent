@@ -67,6 +67,14 @@ impl WorkflowGatewayExecutor {
 }
 
 impl WorkflowStepExecutor for WorkflowGatewayExecutor {
+    fn bound_step_approval(&self, step: &WorkflowStep) -> Result<Option<String>, Box<dyn Error>> {
+        crate::channels::workflow_trigger::host::bound_step_approval(
+            &self.ledger,
+            &self.run_id,
+            step,
+        )
+    }
+
     fn approval_target(
         &self,
         package: &WorkflowPackage,
@@ -128,6 +136,9 @@ impl WorkflowGatewayExecutor {
         let resolved_input = resolve_completed_step_inputs(input);
         let input = &resolved_input;
         if step.runtime.is_some() {
+            if self.ledger.channel_workflow_run(&self.run_id)?.is_some() {
+                return Err("CHANNEL_WORKFLOW_RUNTIME_NOT_ALLOWED".into());
+            }
             let is_canceled = || {
                 Ok(self
                     .ledger
@@ -174,7 +185,9 @@ impl WorkflowGatewayExecutor {
                 input,
             )?;
         let mut input = capability_input(&capability.input_schema, &resolved.input);
-        if step.approval_required
+        let channel_run = self.ledger.channel_workflow_run(&self.run_id)?.is_some();
+        if !channel_run
+            && step.approval_required
             && crate::app::extension_binding::prepare(&context, &resolved_id, &mut input)?.is_some()
         {
             let events = self.ledger.list_events(&self.run_id)?;
@@ -195,8 +208,21 @@ impl WorkflowGatewayExecutor {
                 return Err("extension target changed since Workflow approval; retry the step for a new approval".into());
             }
         }
+        let fence = crate::channels::workflow_trigger::host::authorize_step(
+            &self.gateway,
+            &self.ledger,
+            &self.run_id,
+            package,
+            step,
+            &resolved_id,
+            &input,
+        )?;
+        context.channel_workflow_write = fence.clone();
         let output = self.gateway.invoke(&context, &resolved_id, input)?;
         let output = redact_connector_secret_values(output, &resolved.redactions);
+        if let Some(fence) = fence {
+            fence.record(&self.ledger, &output)?;
+        }
         let (artifacts, usage) = workflow_result_metadata(&output)?;
         Ok(WorkflowStepExecution {
             output,

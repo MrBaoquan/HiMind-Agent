@@ -104,7 +104,7 @@
 
 .user .managed-message-author { position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
 .user .managed-message-text { margin: 0; }
-.workspace-conversation-messages article.user { position: relative; display: flex; align-items: center; gap: 10px; }
+.workspace-conversation-messages article.user { position: relative; display: block; }
 .managed-user-bubble { min-width: 0; }
 .workspace-conversation-messages article.assistant:not(.managed-conversation-preview) { position: relative; }
 .managed-turn-time {
@@ -115,40 +115,65 @@
   font-variant-numeric: tabular-nums;
 }
 .managed-turn-time:first-child { margin-block-start: 0; }
+.managed-turn-inline-time {
+  display: block;
+  margin-block-start: 2px;
+  text-align: end;
+  color: var(--text-muted);
+  font-size: var(--fs-meta);
+  line-height: 1.4;
+  font-variant-numeric: tabular-nums;
+}
 .managed-turn-process { margin-block: 12px 4px; color: var(--text-muted); font-size: var(--fs-meta); font-variant-numeric: tabular-nums; }
 .managed-turn-duration { line-height: 1.5; }
-.managed-turn-process > summary { display: flex; min-height: 30px; align-items: center; gap: 5px; padding-inline: 4px; list-style: none; cursor: pointer; }
+.managed-turn-process > summary { display: flex; min-height: 30px; align-items: center; gap: 6px; padding-inline: 4px; list-style: none; cursor: pointer; }
 .managed-turn-process > summary::-webkit-details-marker { display: none; }
 .managed-turn-process[open] > summary > svg { rotate: 90deg; }
-.managed-turn-process > .managed-tool-activity { margin-inline-start: 12px; border-inline-start: 1px solid var(--border); }
+.managed-turn-process > :is(.managed-tool-activity, .managed-tool-result, .managed-turn-service) { margin-inline-start: 12px; border-inline-start: 1px solid var(--border); }
+.managed-tool-open {
+  width: 100%; border: 1px solid var(--border); border-radius: var(--radius); background: transparent;
+  color: inherit; font: inherit; text-align: start; cursor: pointer;
+}
+.managed-tool-open:is(:hover, :focus-visible) { background: var(--surface-muted); }
+.managed-turn-service { margin-block: 0 6px; padding: 4px 8px; }
+.managed-turn-process > summary:focus-visible { outline: 2px solid var(--primary); outline-offset: 2px; }
 .managed-markdown > * { margin-top: var(--space-3); }
 .managed-markdown :is(h1,h2,h3,h4) { margin-block-start: var(--space-4); }
 .managed-markdown > :first-child { margin-block-start: var(--space-1); }
 .managed-markdown-code { border-radius: var(--radius-lg); }
-.managed-message-actions { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-1); padding-top: var(--space-1); color: var(--text-muted); font-size: var(--fs-meta); }
+.managed-message-actions { display: flex; align-items: center; gap: 4px; color: var(--text-muted); font-size: var(--fs-meta); }
 .user .managed-message-actions { justify-content: flex-end; }
 .managed-message-actions .btn { width: 32px; min-height: 32px; padding: 0; border-color: transparent; background: transparent; color: var(--text-muted); }
 .managed-message-actions .btn:hover { background: var(--surface-muted); color: var(--text); }
 .managed-message-actions .btn:focus-visible { outline: 2px solid var(--primary); outline-offset: 2px; }
-.managed-message-time { position: relative; display: inline-flex; white-space: nowrap; font-variant-numeric: tabular-nums; }
-.managed-message-time-detail { position: absolute; inset-block-end: 100%; inset-inline-start: 0; z-index: 2; width: max-content; max-width: min(250px, 65vw); padding: 5px 8px; border: 1px solid var(--border); border-radius: var(--radius); background: var(--surface); color: var(--text); box-shadow: var(--shadow-1); white-space: normal; }
-.user .managed-message-time-detail { inset-inline-start: auto; inset-inline-end: 0; }
+.managed-message-menu-time { display: flex; align-items: center; gap: 8px; padding: 8px; margin-block-start: 4px; border-block-start: 1px solid var(--border); color: var(--text-muted); font-size: var(--fs-meta); font-variant-numeric: tabular-nums; }
+.managed-message-menu-time svg { flex: none; }
+.managed-message-copy-error { padding: 4px 8px; border-radius: var(--radius); background: var(--surface); color: var(--danger-strong); }
+.managed-markdown-code-bar .managed-code-copy { min-width: 32px; min-height: 28px; padding: 0; border-color: transparent; background: transparent; color: var(--text-muted); }
+.managed-markdown-code-bar .managed-code-copy:hover { background: var(--neutral-soft); color: var(--text); }
 @media (hover: hover) and (pointer: fine) {
-  .workspace-conversation-messages article > .managed-message-actions { position: absolute; inset-block-start: 100%; inset-inline-end: 0; z-index: 1; padding: 0; border-radius: var(--radius); pointer-events: none; }
-  .managed-message-time { position: static; }
-  .managed-message-time-detail { inset-inline-start: auto; inset-inline-end: 0; }
-  .workspace-conversation-messages article:is(:hover, :focus-within) > .managed-message-actions { pointer-events: auto; }
-  .workspace-conversation-messages article:is(:hover, :focus-within) > .managed-message-actions { background: var(--surface); box-shadow: var(--shadow-1); }
-  .workspace-conversation-messages .managed-message-actions:not(:has([role="status"]:not(:empty))) { opacity: 0; transition: opacity 120ms ease-out; }
-  .workspace-conversation-messages article:is(:hover, :focus-within) .managed-message-actions { opacity: 1; }
+  .workspace-conversation-messages article > .managed-message-actions { position: absolute; inset-block-start: 100%; inset-inline-end: 0; z-index: 1; border-radius: var(--radius); }
+  .workspace-conversation-messages article:not(:is(:hover, :focus-within)) > .managed-message-actions:not(:has([aria-expanded="true"], .managed-message-copy-error)) { opacity: 0; pointer-events: none; }
+  .workspace-conversation-messages article:is(:hover, :focus-within) > .managed-message-actions,
+  .workspace-conversation-messages .managed-message-actions:has([aria-expanded="true"]) { background: var(--surface); box-shadow: var(--shadow-1); }
+  .managed-message-actions { transition: opacity 120ms ease-out; }
 }
-@media (pointer: coarse) {
-  .managed-message-actions .btn { width: 44px; min-height: 44px; }
+@container conversation-content (width < 460px) {
+  .workspace-conversation-messages article > .managed-message-actions { position: relative; inset: auto; }
+  .workspace-conversation-messages article.user { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: end; column-gap: 2px; }
+  .managed-user-bubble { grid-column: 1; grid-row: 1; }
+  .managed-turn-inline-time { grid-column: 1; grid-row: 2; }
+  .workspace-conversation-messages article.user > .managed-message-actions { grid-column: 2; grid-row: 1 / span 2; align-self: start; }
+  .workspace-conversation-messages article > .managed-message-actions:not(:has([aria-expanded="true"])) { opacity: 1; pointer-events: auto; background: transparent; box-shadow: none; }
+  .managed-message-actions > .managed-message-quick { display: none; }
+}
+@media (max-width: 620px), (hover: none), (pointer: coarse) {
+  .managed-message-actions > .managed-message-quick { display: none; }
 }
 @media (hover: none), (pointer: coarse) {
-  .workspace-conversation-messages article.user { display: grid; justify-items: end; gap: 4px; }
+  .managed-message-actions .managed-message-more { width: 40px; min-height: 36px; }
 }
-@media (prefers-reduced-motion: reduce) { .managed-message-actions { transition: none !important; } }
+@media (prefers-reduced-motion: reduce) { .managed-message-actions { transition: none; } }
 .conversation-resource { position: relative; }
 .conversation-resource-link {
   display: inline; max-width: 100%; padding: 0 .22em; border: 0; border-radius: var(--radius-xs);

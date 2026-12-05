@@ -381,9 +381,16 @@ try {
   await code.getByRole('button', { name: '展开代码 · 24 行' }).click();
   await code.getByRole('button', { name: '收起代码' }).waitFor();
   const process = log.locator('.managed-turn-process').filter({ hasText: '核对隔离样本' });
-  await process.locator('summary').click();
+  assert.equal(await process.count(), 1);
+  await process.locator(':scope > summary').click();
   await process.getByText('核对隔离样本', { exact: true }).waitFor();
   await process.getByText('读取样本输出', { exact: true }).waitFor();
+  const table = log.locator('.managed-markdown-table').filter({ hasText: 'long-cell' });
+  await table.getByRole('button', { name: '证据' }).waitFor();
+  const tableGeometry = await table.evaluate(node => ({ local: node.scrollWidth > node.clientWidth,
+    logFits: node.closest('[role=log]').scrollWidth === node.closest('[role=log]').clientWidth }));
+  assert.deepEqual(tableGeometry, { local: true, logFits: true });
+  assert.equal(await code.getByRole('button', { name: '复制代码' }).textContent(), '');
   await message.fill('短断线期间写的下一条');
   await shot('settled-code-and-tool');
   checks.push('switches during streaming preserve draft, stable Markdown blocks and tool turn; folded code copies full source');

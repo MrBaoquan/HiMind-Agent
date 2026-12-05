@@ -36,6 +36,7 @@ export function turnTimingKey({event}: ManagedEvent) {
 
 export function conversationTurnTiming(events: readonly ManagedEvent[]) {
   const starts = new Map<string, number>();
+  const terminal = new Set<string>();
   const elapsed = new Map<string, number>();
   for (const row of events) {
     const {event} = row;
@@ -46,6 +47,7 @@ export function conversationTurnTiming(events: readonly ManagedEvent[]) {
       starts.set(key, time);
     } else if (['turn.completed', 'turn.canceled', 'turn.failed'].includes(event.event_type)) {
       if (event.payload.outcome === 'unknown') continue;
+      terminal.add(key);
       const start = starts.get(key);
       if (start !== undefined && time !== undefined && time < start) continue;
       const native = nativeTimestamp(event.payload.turn_duration_ms);
@@ -55,7 +57,7 @@ export function conversationTurnTiming(events: readonly ManagedEvent[]) {
       if (duration !== undefined) elapsed.set(key, duration);
     }
   }
-  return {starts, elapsed};
+  return {starts, elapsed, terminal};
 }
 
 export function formatTurnDuration(ms: number) {

@@ -25,6 +25,10 @@ mod review_invocation;
 pub(crate) use review_invocation::ReviewInvocation;
 
 pub(crate) trait WorkflowStepExecutor {
+    fn bound_step_approval(&self, _step: &WorkflowStep) -> Result<Option<String>, Box<dyn Error>> {
+        Ok(None)
+    }
+
     /// Freeze the concrete execution target before requesting human approval.
     fn approval_target(
         &self,
@@ -920,7 +924,7 @@ impl WorkflowRunner {
         // 运行计划、上下文和步骤输入看到的是同一份输入。
         let merged_input = super::with_launch_defaults(package, input);
         let input = &merged_input;
-        let now = timestamp();
+        let mut now = timestamp();
         let execution_plan = Self::build_execution_plan(package, input)?;
         let completion_mode = execution_plan.completion_mode();
         let active_step_ids = execution_plan
@@ -949,9 +953,19 @@ impl WorkflowRunner {
                 object.insert("signature_algorithm".to_string(), Value::String(algorithm));
             }
         }
+        let interaction_id = format!("workflow_int_{request_id}");
+        if self
+            .ledger
+            .channel_workflow_run(&format!("workflow_run_{request_id}"))?
+            .is_some()
+        {
+            if let Some(previous) = self.ledger.get_interaction(&interaction_id)? {
+                now = previous.created_at;
+            }
+        }
         let interaction = InteractionEnvelope {
             schema_version: INTERACTION_ENVELOPE_SCHEMA_VERSION.to_string(),
-            interaction_id: format!("workflow_int_{request_id}"),
+            interaction_id,
             correlation_id: request_id.to_string(),
             idempotency_key: format!("workflow:{}:{request_id}", package.id),
             source: InteractionSource::Workflow,
@@ -1402,6 +1416,25 @@ impl WorkflowRunner {
             if step.approval_required
                 && approval_status(&run, &step.id) != Some(LocalApprovalStatus::Approved)
             {
+                if let Some(approval_id) = executor.bound_step_approval(step)? {
+                    let approval = run
+                        .approvals
+                        .iter_mut()
+                        .find(|approval| {
+                            approval.capability_id == step.capability_id
+                                && approval.approval_id.ends_with(&format!("_{}", step.id))
+                        })
+                        .ok_or("workflow approval state is missing")?;
+                    approval.status = LocalApprovalStatus::Approved;
+                    self.persist_run(&mut run)?;
+                    self.append_event(
+                        &run,
+                        step,
+                        RuntimeEventType::ApprovalResolved,
+                        serde_json::json!({"decision":"approved", "bound_approval_id":approval_id}),
+                    )?;
+                    continue;
+                }
                 let approval_input = execution_input_from_context(
                     package,
                     &run,

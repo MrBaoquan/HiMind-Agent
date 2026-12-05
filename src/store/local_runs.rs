@@ -56,6 +56,7 @@ pub(crate) use session_requests::SessionRequestRecord;
 pub(crate) mod channel_bindings;
 #[cfg(test)]
 mod channel_migration_tests;
+mod channel_workflow;
 pub(crate) mod channel_records;
 pub(crate) mod channel_session_profiles;
 pub(crate) mod channel_work_queue;
@@ -102,7 +103,7 @@ mod workflow_executor;
 mod workflow_executor_tests;
 
 pub(crate) const LOCAL_RUN_DB_FILE: &str = "local-runs.sqlite3";
-const SCHEMA_VERSION: i64 = 21;
+const SCHEMA_VERSION: i64 = 22;
 const DEFAULT_BUSY_TIMEOUT: Duration = Duration::from_secs(30);
 /// Workflow steps may block in a long model call without touching SQLite for
 /// several minutes. Keep a generous lease TTL; the renewal thread refreshes it
@@ -2077,6 +2078,28 @@ fn initialize_schema(connection: &Connection) -> Result<(), Box<dyn Error>> {
         "PRAGMA foreign_keys = ON;
          CREATE TABLE IF NOT EXISTS local_schema_migrations(
             version INTEGER PRIMARY KEY
+         );
+         CREATE TABLE IF NOT EXISTS channel_workflow_deliveries(
+            id TEXT PRIMARY KEY,
+            run_id TEXT NOT NULL UNIQUE,
+            rule_id TEXT NOT NULL,
+            rule_revision INTEGER NOT NULL,
+            status TEXT NOT NULL CHECK(status IN ('queued','upload_unknown','accepted')),
+            target_json TEXT NOT NULL,
+            receipt_json TEXT
+         );
+         CREATE TABLE IF NOT EXISTS channel_workflow_events(
+            request_id TEXT NOT NULL,
+            rule_id TEXT NOT NULL,
+            delivery_id TEXT NOT NULL REFERENCES channel_workflow_deliveries(id),
+            PRIMARY KEY(request_id,rule_id)
+         );
+         CREATE TABLE IF NOT EXISTS channel_workflow_intents(
+            request_id TEXT NOT NULL,
+            rule_id TEXT NOT NULL,
+            revision INTEGER NOT NULL,
+            intent_json TEXT NOT NULL,
+            PRIMARY KEY(request_id,rule_id,revision)
          );
          CREATE TABLE IF NOT EXISTS local_interactions(
             interaction_id TEXT PRIMARY KEY,
