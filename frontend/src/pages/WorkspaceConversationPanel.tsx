@@ -4063,7 +4063,15 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
       </section>
     </ModalSurface> : null}
     {active && historyDirectory ? <ConversationHistoryDirectory onClose={() => setHistoryDirectory(false)} onSelect={selection => openHistorySession(selection)}
-      onSearchMessages={projectId && !sidePane ? () => setProjectSearch(true) : undefined} /> : null}
+      search={projectNavigation && !sidePane ? {
+        project: projectId,
+        session: !retired && !selectedDeleted && historyReady ? selectedId || undefined : undefined,
+        revision: displayedRevision.current?.session === selectedId ? displayedRevision.current?.revision ?? 0 : 0,
+        projects: projectNavigation.projects.map(project => ({ id: project.id, label: projectLabels?.get(project.id) || project.name,
+          parent: project.parent_id ? projectLabels?.get(project.parent_id) : undefined })),
+        onProject: id => projectNavigation.onOpenProject?.(id),
+        onMessage: match => { void openProjectMatch(match, Boolean(match.project_id)); },
+      } : undefined} /> : null}
     {settingsPanel ? <ConversationDetailsPopover anchor={actionOrigin.current} titleId={settingsHeadingId} onClose={closeSessionSettings}
       onDismiss={() => setSettingsSession('')}>{settingsPanel}</ConversationDetailsPopover> : null}
     {!reviewDocked && reviewPanel ? <ModalSurface className={`conversation-settings-drawer conversation-result-drawer conversation-workspace-overlay${reviewExpanded ? ' is-expanded' : ''}`} titleId={reviewTitleId} onClose={closeReview}
