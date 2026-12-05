@@ -3,10 +3,10 @@ import { createPortal } from 'react-dom';
 import { useConversationSidebar } from '../components/ConversationSidebarContext';
 import { useNavigationPreference } from '../components/useNavigationPreference';
 import { useConversationIntentPrefetch } from './useConversationIntentPrefetch';
-import { Archive, ArrowDown, ArrowLeft, ArrowRight, ArrowUp, ChartPie, CornerDownRight, Check, ChevronDown, CircleAlert, Clock, FileCode2, Folder, ImagePlus, Info, LoaderCircle, MessageSquarePlus, MoreHorizontal, PanelLeft, PanelRight, Pencil, Pin, Plus, RotateCcw, Search, Shield, SlidersHorizontal, Square, Trash2, X } from 'lucide-react';
+import { Archive, ArrowDown, ArrowLeft, ArrowRight, ArrowUp, ChartPie, CornerDownRight, Check, ChevronDown, ChevronUp, CircleAlert, Clock, FileCode2, Folder, ImagePlus, Info, LoaderCircle, MessageSquarePlus, MoreHorizontal, PanelLeft, PanelRight, Pencil, Pin, Plus, RotateCcw, Search, Shield, SlidersHorizontal, Square, Trash2, X } from 'lucide-react';
 import { agentApi, type AcpRuntimeProfile, type WorkspaceRegistryBinding } from '../services/agentApi';
 import { managedCreatableProviders, managedProviderNames, managedSessions, type ClaudeExecutionAccess, type CodexExecutionAccess, type NativeExecutionAccess, type ManagedCatalog, type ManagedEvent, type ManagedFileGrant, type ManagedFileReference, type ManagedFirstSubmission, type ManagedImageGrant, type ManagedPreview, type ManagedProvider, type ManagedReceipt, type ManagedSettings, type ManagedSession, type ManagedStatus, type ManagedTurnState, type ManagedInboxItem, type ManagedServiceCatalog } from '../services/managedSessions';
-import { applyLivePreview, boundedManagedEvents, hasSubmittedMessageEvent, managedConversation, submittedProviderRequest, managedError, pairManagedActivities, visibleManagedPreview, type LivePreviewState } from './managedConversationModel';
+import { applyLivePreview, boundedManagedEvents, hasSubmittedMessageEvent, managedConversation, managedSubmittedMessageEvent, submittedProviderRequest, managedError, pairManagedActivities, visibleManagedPreview, type LivePreviewState } from './managedConversationModel';
 import { conversationDraftStorageKey, conversationDraftStorageTarget, keepConversationDraftCopy, readConversationDraftCopy,
   readConversationReadThrough, readManagedConversationUiState, writeConversationDraft, writeConversationReadThrough,
   writeManagedConversationUiState, type ConversationDraftCopy, type ConversationDraftScope,
@@ -203,8 +203,8 @@ type CachedConversation = {
 type SubmittedMessage = { session: string; request: string; after: number; text: string;
   providerRequest?: string; turn?: string | null; imageCount: number };
 
-function SubmittedMessageBubble({ text, imageCount = 0 }: { text: string; imageCount?: number }) {
-  return <article className="user conversation-submitted-message">
+function SubmittedMessageBubble({ text, imageCount = 0, request }: { text: string; imageCount?: number; request?: string }) {
+  return <article className="user conversation-submitted-message" data-submitted-request={request}>
     <strong className="managed-message-author">你</strong>
     <div className="managed-user-bubble">
       {text ? <p className="managed-message-text">{text}</p> : null}
@@ -225,7 +225,7 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
   const displayedRevision = useRef<{ session: string; revision: number } | undefined>(undefined);
   const [preview, setPreview] = useState<{ session: string; current: ManagedPreview } | null>(null);
   const [findSession, setFindSession] = useState('');
-  const [findTarget, setFindTarget] = useState<{ session: string; sequence: number }>();
+  const [findTarget, setFindTarget] = useState<{ session: string; sequence: number; focus?: boolean }>();
   const findOrigin = useRef<HTMLElement | null>(null);
   const findRequest = useRef(0);
   const [projectSearch, setProjectSearch] = useState(false);
@@ -407,6 +407,9 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
   const catalogVersion = useRef(0);
   const log = useRef<HTMLDivElement>(null);
   const follow = useRef(true);
+  const newTurnAnchor = useRef<SubmittedMessage | undefined>(undefined);
+  const [anchoredAboveLatest, setAnchoredAboveLatest] = useState(false);
+  const [readingSequence, setReadingSequence] = useState<number>();
   const lastScrollTop = useRef(0);
   const uiState = useRef<ManagedConversationUiState>(initialUiState);
   const draftWrites = useRef(new Map<string, { scope: ConversationDraftScope; id: string; content: string; base: string }>());
@@ -583,6 +586,12 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
   }, [createSettings, compact]);
   const draft = selectedId ? drafts[selectedId] ?? '' : '';
   const selectedEvents = events[0]?.session_id === selectedId ? events : emptyEvents;
+  const turnPrompts = useMemo(() => selectedEvents.filter(row => row.event.event_type === 'message.user'
+    && (row.event.payload.content?.trim() || row.event.payload.image_count)), [selectedEvents]);
+  const navigationSequence = findTarget && findTarget.session === selectedId ? findTarget.sequence : readingSequence;
+  const nextPrompt = navigationSequence === undefined ? -1 : turnPrompts.findIndex(row => row.sequence >= navigationSequence);
+  const earlierTurn = navigationSequence === undefined ? undefined : turnPrompts[nextPrompt < 0 ? turnPrompts.length - 1 : nextPrompt - 1];
+  const laterTurn = nextPrompt < 0 ? undefined : turnPrompts[turnPrompts[nextPrompt].sequence === navigationSequence ? nextPrompt + 1 : nextPrompt];
   const projection = useMemo(() => managedConversation(selectedEvents), [selectedEvents]);
   const results = useMemo(() => conversationResults(projection.entries), [projection.entries]);
   const changes = results.filter(result => result.kind === 'change');
@@ -697,6 +706,12 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
   // A create still belongs to its draft while the reader visits another conversation.
   const sendingFirst = !selectedId && creatingForSend
     && fileDraftKey === 'file-draft:' + conversationDraftKey(transportRequest.workspace_root, transportRequest.request_id);
+  useLayoutEffect(() => {
+    const anchor = newTurnAnchor.current;
+    if (!anchor || anchor.session !== selectedId) return;
+    const known = submittedMessages.find(message => message.session === anchor.session && message.request === anchor.request);
+    if (known) newTurnAnchor.current = known;
+  }, [selectedId, submittedMessages]);
   useEffect(() => {
     if (settledSubmissions.length) setSubmittedMessages(current => current.filter(message => !settledSubmissions.includes(message)));
   }, [settledSubmissions]);
@@ -1293,6 +1308,9 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
     let retained = cached?.events ?? [];
     historyVersion.current += 1;
     historyMode.current = { session: selectedId, past: false };
+    if (newTurnAnchor.current?.session !== selectedId) newTurnAnchor.current = undefined;
+    setAnchoredAboveLatest(false);
+    setReadingSequence(undefined);
     displayedRevision.current = undefined;
     readingRestore.current = null;
     setEvents([]); setPreview(null); setStatus(null); setTurnState(null); setBrowsingHistory(false); setHistoryBusy(false); setLoadedSession(''); hydratedSession.current = ''; follow.current = true;
@@ -1605,20 +1623,16 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
         element.scrollTop += anchor.getBoundingClientRect().top - element.getBoundingClientRect().top - reading.offset;
       } else element.scrollTop = reading?.follow ? element.scrollHeight : reading?.top ?? element.scrollHeight;
       hydratedSession.current = selectedId;
-    } else if (follow.current) {
-      element.scrollTop = element.scrollHeight;
     }
+    if (follow.current) positionFollowingTurn(element);
     lastScrollTop.current = element.scrollTop;
     recordReadingPosition();
-  }, [selectedId, loadedSession, events, previewText, visibleLocalMessage, draft, compact, showList, reviewDocked, visibleHistoryWidth, visibleReviewWidth]);
+  }, [selectedId, loadedSession, events, previewText, submittedMessages, draft, compact, showList, reviewDocked, visibleHistoryWidth, visibleReviewWidth]);
   useLayoutEffect(() => {
     const element = log.current, transcript = element?.firstElementChild;
     if (!element || !transcript || loadedSession !== selectedId) return;
     const observer = new ResizeObserver(() => {
-      if (follow.current) {
-        element.scrollTop = element.scrollHeight;
-        lastScrollTop.current = element.scrollTop;
-      }
+      if (follow.current) positionFollowingTurn(element);
       recordReadingPosition();
     });
     observer.observe(element); observer.observe(transcript);
@@ -1702,6 +1716,7 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
         const message = { session: sent.session.session_id, request: sent.request_id, after: 0,
           text: snapshot.text.trim() || formatReviewMessage('', snapshot.comments, snapshot.pages),
           providerRequest: sent.provider_request_id, turn: sent.turn_id, imageCount: snapshot.imageGrantIds?.length ?? 0 };
+        if (shouldOpenCreated) newTurnAnchor.current = message;
         setSubmittedMessages(current => [...current.filter(held => held.request !== sent.request_id), message].slice(-16));
       } else {
         setSubmittedMessages(current => current.map(message => message.request === sent.request_id
@@ -2031,11 +2046,13 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
       consumeComposerText(request, 'drafts', sessionId);
       if (!replaceRecovery) clearSubmissionReferences(sessionId, snapshot);
       setTransportRequest(request);
+      let anchor: SubmittedMessage | undefined;
       if ((sessionId !== selectedId || !inProgress) && (submittedText.trim() || hasImages)) {
         const message = { session: sessionId, request: request.request_id,
           after: sessionId === selectedId ? selectedEvents[selectedEvents.length - 1]?.sequence ?? 0 : 0,
           text: content.trim() || submittedText, imageCount: imageGrantIds?.length ?? 0 };
         setSubmittedMessages(current => [...current, message].slice(-16));
+        anchor = message;
         if (!pendingExecutor && !(status?.executor_switch?.segments?.length)) {
           // The unswitched ledger derives its transport ID from this session and request.
           // A routed segment supplies its authoritative ID in the receipt instead.
@@ -2046,7 +2063,7 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
           }).catch(() => {});
         }
       }
-      if (currentConversation.current === sessionId && sessionId === selectedId) latestMessages();
+      if (currentConversation.current === sessionId && sessionId === selectedId) latestMessages(anchor);
       if (grantId) setFileGrant(null);
       if (!accepted(await managedSessions.send(sessionId, submittedText, request.request_id, grantId, imageGrantIds, modelId,
         files, skills, expectedProvider, effort), request)) setSubmittedMessages(current => current.filter(message => message.request !== request.request_id));
@@ -2738,6 +2755,8 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
   }
   function resetReadingAfterRevert(id: string) {
     pendingReading.current = null;
+    if (newTurnAnchor.current?.session === id) newTurnAnchor.current = undefined;
+    setAnchoredAboveLatest(false);
     updateUiState(state => ({ ...state, reading: { ...state.reading, [id]: { top: 0, follow: true } } }));
   }
   async function applyRevert(checkId?: string) {
@@ -2956,6 +2975,8 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
     const first = selectedEvents[0];
     if (!selectedId || !first || first.sequence <= 1 || historyBusy) return;
     const version = historyVersion.current;
+    newTurnAnchor.current = undefined;
+    setAnchoredAboveLatest(false);
     historyMode.current.past = true; follow.current = false;
     setBrowsingHistory(true); setPreview(null); setHistoryBusy(true); setIssue(null);
     try {
@@ -2974,7 +2995,7 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
     findRequest.current += 1;
     if (findOrigin.current?.isConnected) findOrigin.current.focus({ preventScroll: true });
   }
-  async function locateMessage(sequence: number, eventType?: 'tool.started' | 'host.workflow_artifact') {
+  async function locateMessage(sequence: number, eventType?: 'tool.started' | 'host.workflow_artifact', focus = false) {
     if (!selectedId) return;
     const operation = ++findRequest.current;
     const version = historyVersion.current;
@@ -2997,8 +3018,11 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
         observeTurn(session, result.turn_state);
       }
       follow.current = false;
+      newTurnAnchor.current = undefined;
+      setAnchoredAboveLatest(false);
       setBrowsingHistory(true);
-      setFindTarget({ session, sequence });
+      setFindTarget({ session, sequence, focus });
+      setReadingSequence(sequence);
     } catch (reason) {
       if (alive.current && version === historyVersion.current && operation === findRequest.current) setIssue(managedError(reason));
     }
@@ -3109,13 +3133,35 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
     if (!target) return;
     target.dataset.findMatch = 'true';
     target.scrollIntoView({ block: 'center', inline: 'nearest' });
+    lastScrollTop.current = container.scrollTop;
+    if (findTarget.focus) container.focus({ preventScroll: true });
     return () => { delete target.dataset.findMatch; };
   }, [findTarget, selectedId]);
-  function latestMessages() {
+  function positionFollowingTurn(element: HTMLDivElement) {
+    const anchor = newTurnAnchor.current;
+    const bottom = Math.max(0, element.scrollHeight - element.clientHeight);
+    let target = bottom;
+    if (!historyMode.current.past && anchor && anchor.session === selectedId) {
+      const confirmed = managedSubmittedMessageEvent(anchor, selectedEvents);
+      const pending = !confirmed && visibleLocalMessages.some(message => message.request === anchor.request);
+      const row = confirmed ? element.querySelector<HTMLElement>(`[data-sequence="${confirmed.sequence}"]`)
+        : pending ? element.querySelector<HTMLElement>(`[data-submitted-request="${CSS.escape(anchor.request)}"]`) : null;
+      if (row) {
+        target = Math.max(0, Math.min(bottom, element.scrollTop + row.getBoundingClientRect().top - element.getBoundingClientRect().top - 20));
+      }
+    }
+    element.scrollTop = target;
+    lastScrollTop.current = element.scrollTop;
+    setAnchoredAboveLatest(bottom - element.scrollTop >= 64);
+  }
+  function latestMessages(anchor?: SubmittedMessage) {
     if (!selectedId) return;
     if (readingTimer.current !== null) window.clearTimeout(readingTimer.current);
     pendingReading.current = null;
     follow.current = true;
+    newTurnAnchor.current = anchor;
+    setAnchoredAboveLatest(false);
+    setReadingSequence(undefined);
     readingRestore.current = null;
     setFindTarget(undefined);
     setBrowsingHistory(false);
@@ -3132,11 +3178,16 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
     if (!element || !selectedId || hydratedSession.current !== selectedId || !element.clientHeight) return;
     const atBottom = element.scrollHeight - element.scrollTop - element.clientHeight < 64;
     if (fromScroll && element.scrollTop !== lastScrollTop.current) {
-      if (atBottom && !follow.current && !historyMode.current.past) {
+      setFindTarget(undefined);
+      if (atBottom && (!follow.current || newTurnAnchor.current) && !historyMode.current.past) {
+        newTurnAnchor.current = undefined;
+        setAnchoredAboveLatest(false);
         follow.current = true;
         setBrowsingHistory(false);
         conversationWake.current?.();
-      } else if (!atBottom && element.scrollTop < lastScrollTop.current && follow.current) {
+      } else if (!atBottom && follow.current && (element.scrollTop < lastScrollTop.current || newTurnAnchor.current)) {
+        newTurnAnchor.current = undefined;
+        setAnchoredAboveLatest(false);
         follow.current = false;
         setBrowsingHistory(true);
       }
@@ -3147,6 +3198,7 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
     if (atLatest && previous?.follow && !pendingReading.current) return;
     const position = atLatest ? { top: 0, follow: true } : captureReading();
     if (!position) return;
+    setReadingSequence(atLatest ? undefined : position.anchor);
     if (previous?.follow === atLatest && (atLatest || previous.top === position.top
       && previous.anchor === position.anchor && previous.offset === position.offset && previous.revision === position.revision)
       && !pendingReading.current) return;
@@ -4341,7 +4393,7 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
               onOpenWorkflowRun={selectedDeleted ? undefined : onOpenWorkflowRun} onLinkArtifact={canLinkArtifact ? openArtifactPicker : undefined}
               onOpenResult={openConversationResult} />
             {!browsingHistory ? visibleLocalMessages.map(message =>
-              <SubmittedMessageBubble key={message.request} text={message.text} imageCount={message.imageCount} />) : null}
+              <SubmittedMessageBubble key={message.request} request={message.request} text={message.text} imageCount={message.imageCount} />) : null}
             {previewText?.trim() ? <ManagedConversationPreview provider={providerName(selected.runtime_provider)} content={previewText} continuation={previewContinuation} />
               : !retired && !browsingHistory && !waitingForInput &&
                 (visibleLocalMessage || awaitingStart?.session === selectedId || replyTurn && !view.messages.some(({ event }) =>
@@ -4355,7 +4407,15 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
             {!inProgress && view.outcome === 'turn.canceled' ? <p>{commandsPossible ? '本轮生成已停止；已启动的命令可能继续运行。' : '本轮已停止'}</p> : null}
             </div>
           </div>
-          {browsingHistory ? <div className="workspace-conversation-history"><button type="button" className="btn btn-icon" aria-label="返回最新消息" title="返回最新消息" disabled={historyBusy} onClick={latestMessages}><ArrowDown size={17} aria-hidden="true" /></button></div> : null}
+          {browsingHistory || anchoredAboveLatest ? <div className="workspace-conversation-history">
+            {browsingHistory && earlierTurn ? <button type="button" className="btn btn-icon" aria-label="上一轮"
+              title={'上一轮 · ' + (earlierTurn.event.payload.content?.trim().slice(0, 80) || '图片')}
+              disabled={historyBusy} onClick={() => void locateMessage(earlierTurn.sequence, undefined, true)}><ChevronUp size={15} aria-hidden="true" /></button> : null}
+            {browsingHistory && laterTurn ? <button type="button" className="btn btn-icon" aria-label="下一轮"
+              title={'下一轮 · ' + (laterTurn.event.payload.content?.trim().slice(0, 80) || '图片')}
+              disabled={historyBusy} onClick={() => void locateMessage(laterTurn.sequence, undefined, true)}><ChevronDown size={15} aria-hidden="true" /></button> : null}
+            <button type="button" className="btn btn-icon" aria-label="返回最新消息" title="返回最新消息" disabled={historyBusy} onClick={() => latestMessages()}><ArrowDown size={17} aria-hidden="true" /></button>
+          </div> : null}
         </div>
         {selectedDeleted ? <>
           {connectionStatus ? <div className="workspace-conversation-scope conversation-session-status" role="status">{connectionStatus}</div> : null}

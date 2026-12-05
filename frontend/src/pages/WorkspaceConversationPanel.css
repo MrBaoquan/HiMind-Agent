@@ -715,7 +715,7 @@
 .workspace-conversation-retry { display: flex; align-items: center; flex-wrap: wrap; gap: var(--space-2); padding-block: var(--space-2); font-size: var(--fs-meta); color: var(--text-muted); }
 .workspace-conversation-retry p { flex: 1 1 100%; margin: 0; }
 .workspace-conversation-pending-input { margin: 0; padding: var(--space-2) var(--conversation-gutter); border-top: 1px solid var(--border); background: var(--warning-soft); color: var(--warning-strong); font-size: var(--fs-meta); }
-.workspace-conversation-history { position: absolute; inset: auto 0 12px; z-index: 2; display: flex; justify-content: center; pointer-events: none; }
+.workspace-conversation-history { position: absolute; inset: auto 0 12px; z-index: 2; display: flex; justify-content: center; gap: 5px; pointer-events: none; }
 .workspace-conversations .workspace-conversation-history .btn { pointer-events: auto; display: grid; place-items: center; width: 32px; min-width: 32px; height: 32px; min-height: 32px; padding: 0; border-radius: 50%; color: var(--text); background: var(--conversation-surface); border: 1px solid var(--border); box-shadow: var(--shadow-1); }
 .workspace-conversation-compose {
   position: sticky;

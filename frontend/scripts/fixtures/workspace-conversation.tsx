@@ -1726,6 +1726,7 @@ if (new URLSearchParams(location.search).has('conversation-flow')) {
     };
     const streamedCode = Array.from({ length: 24 }, (_, index) => 'line-' + (index + 1)).join('\n');
     const streamedIntro = '已完成的 Markdown 段落。' + '读取原会话的工具结果后继续编辑。'.repeat(20);
+    const longStreamTail = '\n\n' + '锚点之后的流式正文。'.repeat(420);
     const complete = () => {
       phase('reply-' + count);
       if (sessionStorage.getItem('fixture-flow-stream-tools') === '1') {
@@ -1753,6 +1754,12 @@ if (new URLSearchParams(location.search).has('conversation-flow')) {
       }, { once: true });
       window.addEventListener('fixture-flow-extend-' + count, () => {
         publish(streamedIntro + '\n\n片段 A 和后续字词');
+      }, { once: true });
+      window.addEventListener('fixture-flow-long-preview-' + count, () => {
+        publish(streamedIntro + '\n\n片段 A' + longStreamTail);
+      }, { once: true });
+      window.addEventListener('fixture-flow-long-extend-' + count, () => {
+        publish(streamedIntro + '\n\n片段 A' + longStreamTail + '\n\n继续输出');
       }, { once: true });
     }
     if (sessionStorage.getItem('fixture-flow-reversed') === '1') {

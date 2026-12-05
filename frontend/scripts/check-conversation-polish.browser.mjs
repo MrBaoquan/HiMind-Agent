@@ -70,6 +70,12 @@ try{
  await turns.getByRole('button',{name:'更早的轮次',exact:true}).click();
  await turns.getByRole('button',{name:'阅读回归 001',exact:true}).click();
  await log.locator('[data-find-match=true]').getByText('阅读回归 001',{exact:true}).waitFor();
+ const nextTurn=page.getByRole('button',{name:'下一轮',exact:true});
+ await nextTurn.focus();await nextTurn.press('Enter');
+ await log.locator('[data-find-match=true]').getByText('阅读回归 002',{exact:true}).waitFor();
+ await page.getByRole('button',{name:'上一轮',exact:true}).click();
+ await log.locator('[data-find-match=true]').getByText('阅读回归 001',{exact:true}).waitFor();
+ assert.equal(await log.evaluate(node=>node===document.activeElement),true);
  await jump.click();await jump.waitFor({state:'hidden'});
  checks.push('turn navigator pages from the host and jumps directly to an older user prompt');
  await page.getByRole('button',{name:'轮次导航',exact:true}).click();

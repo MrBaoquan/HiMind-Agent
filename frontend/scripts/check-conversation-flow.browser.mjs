@@ -331,11 +331,27 @@ try {
   await emit('preview-6');
   const preview = log.locator('.managed-conversation-preview');
   await preview.getByText('片段 A', { exact: true }).waitFor();
+  await emit('long-preview-6');
+  await preview.getByText(/锚点之后的流式正文/).waitFor();
+  await latest.waitFor();
+  const currentQuestion = log.locator('article.user[data-sequence]').filter({ hasText: '来回切换后看流式回复和对应工具' });
+  await page.waitForFunction(() => {
+    const log = document.querySelector('[role="log"]');
+    const row = [...log.querySelectorAll('article.user')].find(article => article.textContent.includes('来回切换后看流式回复和对应工具'));
+    return row && Math.abs(row.getBoundingClientRect().top - log.getBoundingClientRect().top - 20) < 4;
+  });
+  const anchorY = (await currentQuestion.boundingBox()).y;
+  await shot('new-turn-held-above-stream-tail');
+  await emit('long-extend-6');
+  await preview.getByText('继续输出', { exact: true }).waitFor();
+  assert.ok(Math.abs((await currentQuestion.boundingBox()).y - anchorY) < 4, 'a growing stream keeps the new user row anchored');
+  await latest.click();
+  await assertAtEnd();
   await message.fill('流式回复期间写的下一条');
   await other.click();
   await log.getByText('检查项目列表里的筛选条件。', { exact: true }).waitFor();
   await sidebar.locator('[data-session-row="managed:workspace-preview"]').first().click();
-  await preview.getByText('片段 A', { exact: true }).waitFor();
+  await preview.getByText('继续输出', { exact: true }).waitFor();
   const stable = preview.locator('.managed-markdown p').first();
   await stable.evaluate(node => node.dataset.probeStable = 'yes');
   await emit('extend-6');

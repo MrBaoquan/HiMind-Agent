@@ -37,15 +37,21 @@ export async function submittedProviderRequest(session: string, request: string)
   return 'himind-' + Array.from(new Uint8Array(digest), byte => byte.toString(16).padStart(2, '0')).join('');
 }
 
-export function hasSubmittedMessageEvent(
+export function managedSubmittedMessageEvent(
   submission: { session: string; after: number; providerRequest?: string; turn?: string | null },
   events: readonly ManagedEvent[],
 ) {
-  return events.some(({ session_id, sequence, event }) => {
+  return events.find(({ session_id, sequence, event }) => {
     if (session_id !== submission.session || sequence <= submission.after || event.event_type !== 'message.user') return false;
     if (submission.providerRequest && event.payload.request_id) return event.payload.request_id === submission.providerRequest;
     return Boolean(submission.turn && event.turn_id === submission.turn);
   });
+}
+
+export function hasSubmittedMessageEvent(
+  submission: Parameters<typeof managedSubmittedMessageEvent>[0], events: readonly ManagedEvent[],
+) {
+  return Boolean(managedSubmittedMessageEvent(submission, events));
 }
 export function managedConversation(events: ManagedEvent[]) {
   let activeTurn = '';
