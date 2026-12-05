@@ -63,6 +63,15 @@ pub(super) fn migrate(connection: &Connection) -> StoreResult<()> {
             FOREIGN KEY(instance_id,external_event_id)
                 REFERENCES channel_inbox(instance_id,external_event_id) ON DELETE CASCADE
          );
+         CREATE TABLE IF NOT EXISTS channel_stream_origins(
+            instance_id TEXT NOT NULL,
+            external_event_id TEXT NOT NULL,
+            message_id TEXT NOT NULL,
+            occurred_at_ms INTEGER,
+            PRIMARY KEY(instance_id,external_event_id),
+            FOREIGN KEY(instance_id,external_event_id)
+                REFERENCES channel_inbox(instance_id,external_event_id) ON DELETE CASCADE
+         );
          CREATE TABLE IF NOT EXISTS channel_cursors(
             instance_id TEXT PRIMARY KEY REFERENCES channel_instances(instance_id),
             generation INTEGER NOT NULL CHECK(generation>0),
@@ -195,6 +204,17 @@ pub(crate) struct ChannelInboxRecord {
     pub request_id: String,
     pub received_at: i64,
     pub reply_context_handle: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub(crate) struct StreamInboxEntry {
+    pub request_id: String,
+    pub conversation_id: String,
+    pub sender_id: String,
+    pub message_id: String,
+    pub occurred_at_ms: Option<i64>,
+    pub received_at: i64,
+    pub text: String,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -527,6 +547,67 @@ impl LocalRunLedger {
         )
     }
 
+    /// A supervised push stream has no resume token. Keep the same durable
+    /// inbox and receiver fence without inventing a transport cursor.
+    pub(crate) fn commit_channel_stream_event(
+        &self,
+        lease: &ChannelReceiverLease,
+        observed: crate::channels::stream::ObservedMessage,
+        now: i64,
+    ) -> StoreResult<ChannelInboxRecord> {
+        let (event, message_id, occurred_at_ms) = observed.into_parts();
+        validate_event(&event, lease)?;
+        let serialized = serde_json::to_string(&event)?;
+        if serialized.len() > MAX_EVENT_BYTES {
+            return Err(invalid("CHANNEL_BATCH_TOO_LARGE"));
+        }
+        let event_id = &event.external_event_id;
+        let mut connection = self.connection()?;
+        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        require_live_lease(&transaction, lease, now)?;
+        let existing: Option<String> = transaction.query_row(
+            "SELECT fingerprint FROM channel_inbox WHERE instance_id=?1 AND external_event_id=?2",
+            params![lease.instance_id, event_id],
+            |row| row.get(0),
+        ).optional()?;
+        let fingerprint = event_fingerprint(&event)?;
+        if let Some(previous) = existing {
+            let same_origin: bool = transaction.query_row(
+                "SELECT EXISTS(SELECT 1 FROM channel_stream_origins WHERE instance_id=?1 AND external_event_id=?2 AND message_id=?3)",
+                params![lease.instance_id, event_id, message_id],
+                |row| row.get(0),
+            )?;
+            if previous != fingerprint || !same_origin {
+                return Err(invalid("CHANNEL_EVENT_ID_CONFLICT"));
+            }
+        } else {
+            let skipped: bool = transaction.query_row(
+                "SELECT EXISTS(SELECT 1 FROM channel_skipped_events WHERE instance_id=?1 AND external_event_id=?2)",
+                params![lease.instance_id, event_id],
+                |row| row.get(0),
+            )?;
+            if skipped {
+                return Err(invalid("CHANNEL_EVENT_ID_CONFLICT"));
+            }
+            let request_id =
+                inbound_request_id(&event.instance_id, event_id).map_err(std::io::Error::other)?;
+            transaction.execute(
+                "INSERT INTO channel_inbox(instance_id,external_event_id,request_id,fingerprint,event_json,received_at)
+                 VALUES(?1,?2,?3,?4,?5,?6)",
+                params![lease.instance_id, event_id, request_id, fingerprint, serialized, now],
+            )?;
+            transaction.execute(
+                "INSERT INTO channel_stream_origins(instance_id,external_event_id,message_id,occurred_at_ms)
+                 VALUES(?1,?2,?3,?4)",
+                params![lease.instance_id, event_id, message_id, occurred_at_ms],
+            )?;
+        }
+        let row = read_inbox_record(&transaction, &lease.instance_id, event_id)?
+            .ok_or_else(|| invalid("CHANNEL_STREAM_WRITE_MISSING"))?;
+        transaction.commit()?;
+        Ok(row)
+    }
+
     fn write_channel_ingress(
         &self,
         lease: &ChannelReceiverLease,
@@ -616,24 +697,56 @@ impl LocalRunLedger {
     ) -> StoreResult<Option<ChannelInboxRecord>> {
         identifier("INSTANCE_ID", instance_id)?;
         identifier("EVENT_ID", external_event_id)?;
-        let row: Option<(String,String,i64,Option<String>)> = self.connection()?.query_row(
-            "SELECT i.event_json,i.request_id,i.received_at,c.context_handle
-             FROM channel_inbox i LEFT JOIN channel_inbox_reply_contexts c USING(instance_id,external_event_id)
-             WHERE i.instance_id=?1 AND i.external_event_id=?2",
-            params![instance_id,external_event_id], |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?)),
-        ).optional()?;
-        row.map(|(json, request_id, received_at, reply_context_handle)| {
-            if let Some(handle) = reply_context_handle.as_deref() {
-                opaque_handle(handle)?;
+        read_inbox_record(&self.connection()?, instance_id, external_event_id)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn channel_stream_origin(
+        &self,
+        instance_id: &str,
+        event_id: &str,
+    ) -> StoreResult<Option<(String, Option<i64>)>> {
+        Ok(self.connection()?.query_row(
+            "SELECT message_id, occurred_at_ms FROM channel_stream_origins WHERE instance_id=?1 AND external_event_id=?2",
+            params![instance_id, event_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        ).optional()?)
+    }
+
+    pub(crate) fn list_channel_stream_entries(
+        &self,
+        instance_id: &str,
+        scope: &crate::channels::stream::Scope,
+        limit: usize,
+    ) -> StoreResult<Vec<StreamInboxEntry>> {
+        let connection = self.connection()?;
+        let mut statement = connection.prepare(
+            "SELECT i.event_json,i.request_id,i.received_at,o.message_id,o.occurred_at_ms
+             FROM channel_inbox i JOIN channel_stream_origins o USING(instance_id,external_event_id)
+             WHERE i.instance_id=?1 ORDER BY i.received_at DESC,i.rowid DESC",
+        )?;
+        let mut rows = statement.query(params![instance_id])?;
+        let mut entries = Vec::new();
+        while entries.len() < limit {
+            let Some(row) = rows.next()? else { break };
+            let raw: String = row.get(0)?;
+            let event: InboundEvent = serde_json::from_str(&raw)?;
+            if event.conversation_kind != scope.kind
+                || !scope.allows(&event.external_conversation_id, &event.external_sender_id)
+            {
+                continue;
             }
-            Ok(ChannelInboxRecord {
-                event: serde_json::from_str(&json)?,
-                request_id,
-                received_at,
-                reply_context_handle,
-            })
-        })
-        .transpose()
+            entries.push(StreamInboxEntry {
+                request_id: row.get(1)?,
+                conversation_id: event.external_conversation_id,
+                sender_id: event.external_sender_id,
+                received_at: row.get(2)?,
+                message_id: row.get(3)?,
+                occurred_at_ms: row.get(4)?,
+                text: event.text,
+            });
+        }
+        Ok(entries)
     }
 
     /// Reserve once. Outbound failures never create another model or Mission request.
@@ -1429,6 +1542,32 @@ fn validate_skipped_event(
         return Err(invalid("CHANNEL_SKIPPED_EVENT_INVALID"));
     }
     Ok(())
+}
+
+fn read_inbox_record(
+    connection: &Connection,
+    instance_id: &str,
+    external_event_id: &str,
+) -> StoreResult<Option<ChannelInboxRecord>> {
+    let row: Option<(String, String, i64, Option<String>)> = connection.query_row(
+        "SELECT i.event_json,i.request_id,i.received_at,c.context_handle
+         FROM channel_inbox i LEFT JOIN channel_inbox_reply_contexts c USING(instance_id,external_event_id)
+         WHERE i.instance_id=?1 AND i.external_event_id=?2",
+        params![instance_id, external_event_id],
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+    ).optional()?;
+    row.map(|(json, request_id, received_at, reply_context_handle)| {
+        if let Some(handle) = reply_context_handle.as_deref() {
+            opaque_handle(handle)?;
+        }
+        Ok(ChannelInboxRecord {
+            event: serde_json::from_str(&json)?,
+            request_id,
+            received_at,
+            reply_context_handle,
+        })
+    })
+    .transpose()
 }
 
 fn event_fingerprint(event: &InboundEvent) -> StoreResult<String> {

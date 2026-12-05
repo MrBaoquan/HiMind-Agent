@@ -231,6 +231,7 @@ pub(crate) fn start_background_services(
         state.local_service_error.clear();
     }
     crate::app::media_stream::set_local_port(options.local_port);
+    crate::channels::stream::supervisor::start();
 
     // Refresh local extension sources independently of Dashboard availability.
     let source_reconcile_options = options.clone();

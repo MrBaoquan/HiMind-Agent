@@ -13,6 +13,7 @@ pub(crate) mod presentation;
 pub(crate) mod provider_settings;
 pub(crate) mod providers;
 pub(crate) mod registry;
+pub(crate) mod stream;
 pub(crate) mod weixin_delivery;
 pub(crate) mod weixin_intake;
 pub(crate) mod weixin_pairing;

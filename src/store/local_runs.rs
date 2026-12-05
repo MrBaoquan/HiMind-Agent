@@ -102,7 +102,7 @@ mod workflow_executor;
 mod workflow_executor_tests;
 
 pub(crate) const LOCAL_RUN_DB_FILE: &str = "local-runs.sqlite3";
-const SCHEMA_VERSION: i64 = 21;
+const SCHEMA_VERSION: i64 = 22;
 const DEFAULT_BUSY_TIMEOUT: Duration = Duration::from_secs(30);
 /// Workflow steps may block in a long model call without touching SQLite for
 /// several minutes. Keep a generous lease TTL; the renewal thread refreshes it

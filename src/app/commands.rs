@@ -7029,6 +7029,13 @@ pub(crate) async fn invoke_plugin_view_capability(
             format!("plugin-view:{}", plugin.id),
         );
         context.plugin_control = control;
+        if capability_id == crate::channels::stream::supervisor::ENTRY {
+            if !view.external_capabilities.iter().any(|id| id == &capability_id) {
+                return Err("插件视图未声明实时消息管理入口".into());
+            }
+            return crate::channels::stream::supervisor::invoke(&plugin.id, &view.id, input)
+                .map_err(|error| error.to_string());
+        }
         if capability_id == super::personal_workbench::ENTRY {
             if !view
                 .external_capabilities

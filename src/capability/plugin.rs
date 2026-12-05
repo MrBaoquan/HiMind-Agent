@@ -2715,7 +2715,7 @@ fn validate_json_type(name: &str, schema: &Value, value: &Value) -> Result<(), B
     Ok(())
 }
 
-fn plugin_manifest_entry(plugin: &PluginRegistryItem) -> Result<PathBuf, Box<dyn Error>> {
+pub(crate) fn plugin_manifest_entry(plugin: &PluginRegistryItem) -> Result<PathBuf, Box<dyn Error>> {
     let root = plugin_execution_dir(plugin);
     let manifest_path = root.join("plugin.json");
     let manifest_content = fs::read_to_string(manifest_path)?;
@@ -4867,7 +4867,10 @@ fn valid_capability_segment(segment: &str) -> bool {
 pub(crate) fn validate_external_capability_pattern(pattern: &str) -> Result<(), Box<dyn Error>> {
     validate_capability_pattern_shape(pattern)?;
     let value = pattern.trim();
-    if value == crate::app::personal_workbench::ENTRY {
+    if matches!(
+        value,
+        crate::app::personal_workbench::ENTRY | crate::channels::stream::supervisor::ENTRY
+    ) {
         return Ok(());
     }
     if value.starts_with("asset.pack.") {
