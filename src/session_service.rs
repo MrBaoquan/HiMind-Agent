@@ -242,6 +242,51 @@ pub(crate) fn restore_desktop_inbox_image(
     }
 }
 
+pub(crate) fn persist_desktop_images(session: &str, grants: &[Value]) -> Result<(), String> {
+    use runtime::codex_images;
+    let prepare = || -> Result<(), Box<dyn std::error::Error>> {
+        let images = grants
+            .iter()
+            .map(|grant| {
+                let id = grant["id"].as_str().ok_or("CODEX_IMAGE_INVALID")?;
+                let data = codex_images::snapshot_for_queue(session, id)?;
+                Ok((id, codex_images::save_draft(grant, data)?))
+            })
+            .collect::<Result<Vec<_>, Box<dyn std::error::Error>>>()?;
+        managed_ledger()?.save_session_image_drafts(session, &images)?;
+        Ok(())
+    };
+    let result = prepare();
+    for grant in grants {
+        if let Some(id) = grant["id"].as_str() {
+            let _ = codex_images::revoke(session, id);
+        }
+    }
+    result.map_err(|error| match error.to_string().as_str() {
+        "CODEX_IMAGE_SELECTION_LIMIT" => "CODEX_IMAGE_SELECTION_LIMIT".into(),
+        "SESSION_NOT_FOUND" => "SESSION_NOT_FOUND".into(),
+        _ => "CODEX_IMAGE_DRAFT_UNAVAILABLE".into(),
+    })
+}
+
+pub(crate) fn desktop_image_drafts(
+    ledger: &crate::store::local_runs::LocalRunLedger,
+    session: &str,
+) -> Result<Value, String> {
+    let drafts = ledger
+        .session_image_drafts(session)
+        .map_err(|_| "CODEX_IMAGE_DRAFT_UNAVAILABLE")?;
+    let images = drafts
+        .into_iter()
+        .map(|(id, encrypted)| {
+            runtime::codex_images::read_draft(&encrypted)
+                .and_then(|draft| runtime::codex_images::draft_receipt(&id, draft))
+                .unwrap_or_else(|_| json!({"id":id,"name":"图片无法读取","unavailable":true}))
+        })
+        .collect::<Vec<_>>();
+    Ok(json!({"images": images}))
+}
+
 #[cfg(test)]
 mod inbox_item_view_tests {
     use super::*;

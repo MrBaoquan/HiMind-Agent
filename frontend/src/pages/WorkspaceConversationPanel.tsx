@@ -313,6 +313,9 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
   const imageGrantsRef = useRef(imageGrants);
   const imageRequest = useRef(false);
   const [imageBusy, setImageBusy] = useState(false);
+  const [imageDraftRead, setImageDraftRead] = useState<{ session: string; state: 'loading' | 'ready' | 'error' }>();
+  const [imageDraftRetry, setImageDraftRetry] = useState(0);
+  const imageDraftVersion = useRef(0);
   const [attachmentIssue, setAttachmentIssue] = useState('');
   const [loading, setLoading] = useState(true);
   const [catalogIssue, setCatalogIssue] = useState(false);
@@ -520,6 +523,12 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
   const selectedGrant = fileGrant?.session === selectedId ? fileGrant?.value : undefined;
   const selectedImages = selectedId ? imageGrants[selectedId] ?? [] : [];
   const selectedImage = selectedImages[0];
+  const imageDraftState = imageDraftRead?.session === selectedId ? imageDraftRead?.state : undefined;
+  const imageDraftFailed = imageDraftState === 'error';
+  const imageDraftUnavailable = selectedImages.some(image => image.unavailable);
+  const readImageDraft = selected?.runtime_provider === 'personal.codex' || selected?.runtime_provider === 'acp.opencode';
+  const imageDraftPending = readImageDraft && (!imageDraftState || imageDraftState === 'loading');
+  const imageDraftBlocksSend = imageDraftPending || imageDraftFailed || imageDraftUnavailable;
   const pendingCreate = pending.find(request => request.operation === 'create' && !request.recovery);
   const pendingPath = pendingCreate && paths.find(item => conversationPathKey(item.path) === conversationPathKey(pendingCreate.workspace_root))?.path;
   const currentPath = pendingPath || (paths.some(item => item.path === path) ? path : paths[0]?.path || '');
@@ -756,19 +765,28 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
 
   useEffect(() => { alive.current = true; return () => { alive.current = false; }; }, []);
   useEffect(() => {
+    if (!selectedId || !readImageDraft || selectedDeleted || !active) return;
+    let canceled = false;
+    const started = imageDraftVersion.current;
+    setImageDraftRead({ session: selectedId, state: 'loading' });
+    void managedSessions.listDraftImages(selectedId).then(result => {
+      if (canceled) return;
+      if (imageDraftVersion.current !== started) {
+        setImageDraftRetry(value => value + 1);
+        return;
+      }
+      storeImageGrants(selectedId, result.images);
+      setImageDraftRead({ session: selectedId, state: 'ready' });
+    }).catch(() => {
+      if (!canceled) setImageDraftRead({ session: selectedId, state: 'error' });
+    });
+    return () => { canceled = true; };
+  }, [selectedId, selectedDeleted, readImageDraft, active, imageDraftRetry]);
+  useEffect(() => {
     const refresh = () => setReload(value => value + 1);
     window.addEventListener('conversation:archived', refresh);
     return () => window.removeEventListener('conversation:archived', refresh);
   }, []);
-  useEffect(() => () => {
-    const pendingImageIds = new Set(readPending(projectId).filter(request => !request.recovery)
-      .flatMap(request => request.snapshot?.imageGrantIds ?? []));
-    for (const [session, images] of Object.entries(imageGrantsRef.current)) {
-      for (const image of images) {
-        if (!pendingImageIds.has(image.id)) void managedSessions.releaseImage(session, image.id).catch(() => {});
-      }
-    }
-  }, [projectId]);
   useEffect(() => {
     if (path !== currentPath) setPath(currentPath);
   }, [path, currentPath]);
@@ -1910,7 +1928,7 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
     finally { if (alive.current) { setTransportRequest(undefined); setBusy(''); } }
   }
   async function send(content = draft) {
-    if (selectedId && executorMutation.current === selectedId) return;
+    if (imageDraftBlocksSend || selectedId && executorMutation.current === selectedId) return;
     if (selectedId && !pendingExecutor && !hasReviewComments && content.trim() === '/compact' && status?.session.session_id === selectedId
       && status.native_commands?.includes('compact')) {
       await startCompaction(selectedId);
@@ -2034,7 +2052,7 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
         files, skills, expectedProvider, effort), request)) setSubmittedMessages(current => current.filter(message => message.request !== request.request_id));
     } catch (reason) {
       const problem = managedError(reason);
-      if (hasImages && /\bCODEX_IMAGE_(SELECTION_EXPIRED|INVALID|MESSAGE_TOO_LONG|DESKTOP_REQUIRED)\b/.test(problem.detail)) {
+      if (hasImages && /\bCODEX_IMAGE_(SELECTION_EXPIRED|INVALID|MESSAGE_TOO_LONG|DESKTOP_REQUIRED|DRAFT_UNAVAILABLE)\b/.test(problem.detail)) {
         setSubmittedMessages(current => current.filter(message => message.request !== request.request_id));
         keepForRecovery(request);
         if (alive.current) setAttachmentIssue(problem.message);
@@ -2172,7 +2190,7 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
     requestAnimationFrame(() => draftInput.current?.focus());
   }
   async function restoreFailedImage(item: ManagedInboxItem, expectedDraft: string, nextDraft: string) {
-    if (selectedImage || selectedGrant || imageRequest.current || queueNeedsReconciliation) return;
+    if (selectedImage || selectedGrant || imageDraftBlocksSend || imageRequest.current || queueNeedsReconciliation) return;
     imageRequest.current = true;
     setImageBusy(true);
     setAttachmentIssue('');
@@ -2200,7 +2218,7 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
     }
   }
   async function steer() {
-    if (!selected || selected.runtime_provider !== 'personal.codex' || selectedDeleted || !historyReady || busy || imageRequest.current || pendingDelivery
+    if (!selected || selected.runtime_provider !== 'personal.codex' || selectedDeleted || !historyReady || busy || imageDraftBlocksSend || imageRequest.current || pendingDelivery
       || !draft.trim() || !view.activeTurn || waitingForInput || !canSteer || stoppingCodexTurn || selectedGrant || selectedImage || hasDraftReferences) return;
     const request: Pending = { operation: 'steer', request_id: crypto.randomUUID(), session_id: selected.session_id,
       expected_turn_id: view.activeTurn, content: draft, consumedDraft: true };
@@ -2279,6 +2297,7 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
     }
   }
   function storeImageGrants(session: string, grants: ManagedImageGrant[]) {
+    imageDraftVersion.current += 1;
     const next = { ...imageGrantsRef.current };
     if (grants.length) next[session] = grants;
     else delete next[session];
@@ -2306,8 +2325,10 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
         const grant = await managedSessions.selectImage(sessionId);
         if (grant) grants.push(grant);
       }
-      if (grants.length && alive.current && (sidePane?.session.session_id ?? uiState.current?.selectedSessionId) === sessionId) {
-        storeImageGrants(sessionId, [...existing, ...grants]);
+      if (grants.length) {
+        const current = imageGrantsRef.current[sessionId] ?? [];
+        storeImageGrants(sessionId, [...current, ...grants.filter(grant => !current.some(image => image.id === grant.id))]);
+        if (!alive.current || (sidePane?.session.session_id ?? uiState.current?.selectedSessionId) !== sessionId) return true;
         const disclosure = draftInput.current?.form?.querySelector<HTMLDetailsElement>('.workspace-conversation-attachments');
         if (disclosure?.open) {
           disclosure.open = false;
@@ -2336,7 +2357,7 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
       setAttachmentIssue(source === 'paste' ? '此会话不能粘贴图片。' : '此会话不能添加图片。');
       return;
     }
-    if (busy || imageRequest.current || pendingDelivery || waitingForInput || (selected && !historyReady)) {
+    if (busy || imageRequest.current || pendingDelivery || waitingForInput || (selected && (!historyReady || imageDraftBlocksSend))) {
       setAttachmentIssue('当前无法添加图片，请稍后再试。');
       return;
     }
@@ -2400,12 +2421,22 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
       else acceptImages(files, 'drop');
     },
   };
-  function clearImage(image: ManagedImageGrant) {
-    if (!selectedId) return;
-    storeImageGrants(selectedId, selectedImages.filter(other => other.id !== image.id));
+  async function clearImage(image: ManagedImageGrant) {
+    if (!selectedId || imageRequest.current) return;
+    const session = selectedId;
+    imageRequest.current = true;
+    setImageBusy(true);
     setAttachmentIssue('');
     draftInput.current?.focus({ preventScroll: true });
-    releaseImageGrants(selectedId, [image]);
+    try {
+      await managedSessions.releaseImage(session, image.id);
+      storeImageGrants(session, (imageGrantsRef.current[session] ?? []).filter(other => other.id !== image.id));
+    } catch (error) {
+      if (alive.current && currentConversation.current === session) setAttachmentIssue(managedError(error).message);
+    } finally {
+      imageRequest.current = false;
+      if (alive.current) setImageBusy(false);
+    }
   }
   async function reconcilePending(request: Pending, restoreSteer = false) {
     if (busy || reconcilingRequests.current.has(request.request_id)
@@ -4427,7 +4458,7 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
                     disabled={Boolean(busy || draft || pendingDelivery || inProgress || waitingForInput || queueNeedsReconciliation || selectedGrant || selectedImage || hasDraftReferences)}
                     onClick={() => void retryUndeliveredItem(item)}>用当前模型重试</button> : null}
                 {item.state === 'failed' && item.image_recoverable ? <button type="button" className="btn"
-                  disabled={Boolean(busy || imageBusy || pendingDelivery || selectedImage || selectedGrant || queueNeedsReconciliation)}
+                  disabled={Boolean(busy || imageBusy || imageDraftBlocksSend || pendingDelivery || selectedImage || selectedGrant || queueNeedsReconciliation)}
                   onClick={() => applyMessageDraft({ session: item.session_id, content: item.content, mode: 'edit', imageItem: item })}>换识图模型</button> : null}
                 {item.state === 'failed' && !item.image_recoverable && (item.editable || item.had_attachments || item.native_command === 'acp') ? <button type="button" className="btn"
                   title={item.had_attachments ? '带回草稿，附件需重新添加' : '带回草稿'} aria-label="带回草稿" disabled={Boolean(busy)}
@@ -4485,7 +4516,7 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
           </details> : null}
           {selected && !pendingExecutor && supportsNativeImageInput(selected.runtime_provider, capabilities?.supports_image_context) ? <details className="workspace-conversation-attachments" key={`images:${selectedId}`}>
             <summary aria-label="添加附件" title="选择图片或直接粘贴截图"><Plus size={20} aria-hidden="true" /></summary>
-            <fieldset className="workspace-conversation-files workspace-conversation-images" disabled={Boolean(busy) || imageBusy || Boolean(pendingDelivery) || waitingForInput}>
+            <fieldset className="workspace-conversation-files workspace-conversation-images" disabled={Boolean(busy) || imageBusy || imageDraftBlocksSend || Boolean(pendingDelivery) || waitingForInput}>
             <legend>本轮图片上下文</legend>
             <div>
               <button type="button" className="btn" disabled={selectedImages.length >= maxComposerImages}
@@ -4504,7 +4535,7 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
                 : <span className="workspace-conversation-thumbnail-fallback">{image.name}</span>}
               <button type="button" aria-label={selectedImages.length === 1 ? '移除图片' : `移除第 ${index + 1} 张图片`}
                 title={`移除 ${image.name}`} disabled={imageBusy || Boolean(busy) || Boolean(pendingDelivery)}
-                onClick={() => clearImage(image)}><span><X size={13} aria-hidden="true" /></span></button>
+                onClick={() => void clearImage(image)}><span><X size={13} aria-hidden="true" /></span></button>
             </div>)}
           </div> : null}
           {fileReferenceChips}
@@ -4582,11 +4613,15 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
                   kind="executor" icon={<ExecutorLogo provider={composerProvider} />}>{executorChoices}</ConversationToolbarMenu>
               : null}
             </div>
-            {!retired && view.activeTurn && historyReady && capabilities?.supports_message_queue === true ? <button type="button" className="btn btn-icon conversation-queue-action" aria-label="加入队列" title="加入队列，当前轮次完成后发送" disabled={Boolean(busy) || Boolean(pendingDelivery) || (!draft.trim() && !hasSendableContext) || waitingForInput || imageBusy || Boolean(selectedGrant)} onClick={() => void send()}><ArrowUp size={16} aria-hidden="true" /></button> : null}
-            {!retired && view.activeTurn && historyReady && canSteer && !stoppingCodexTurn ? <button type="button" className="btn conversation-composer-steer" disabled={Boolean(busy) || Boolean(pendingDelivery) || (!draft.trim() && !hasSendableContext) || waitingForInput || imageBusy || Boolean(selectedGrant) || Boolean(selectedImage) || hasDraftReferences} aria-label="追加到当前轮次" title={hasDraftReferences ? '含引用的消息可加入队列' : '追加到当前轮次'} onClick={() => void steer()}><CornerDownRight size={16} aria-hidden="true" /></button> : null}
+            {!retired && view.activeTurn && historyReady && capabilities?.supports_message_queue === true ? <button type="button" className="btn btn-icon conversation-queue-action" aria-label="加入队列" title="加入队列，当前轮次完成后发送" disabled={Boolean(busy) || Boolean(pendingDelivery) || (!draft.trim() && !hasSendableContext) || waitingForInput || imageBusy || imageDraftBlocksSend || Boolean(selectedGrant)} onClick={() => void send()}><ArrowUp size={16} aria-hidden="true" /></button> : null}
+            {!retired && view.activeTurn && historyReady && canSteer && !stoppingCodexTurn ? <button type="button" className="btn conversation-composer-steer" disabled={Boolean(busy) || Boolean(pendingDelivery) || (!draft.trim() && !hasSendableContext) || waitingForInput || imageBusy || imageDraftBlocksSend || Boolean(selectedGrant) || Boolean(selectedImage) || hasDraftReferences} aria-label="追加到当前轮次" title={hasDraftReferences ? '含引用的消息可加入队列' : '追加到当前轮次'} onClick={() => void steer()}><CornerDownRight size={16} aria-hidden="true" /></button> : null}
           </div>
-          {!retired && view.activeTurn && historyReady ? <button type="button" className="workspace-conversation-send-action" aria-label={stoppingCodexTurn ? '正在停止' : nativeInterrupt ? '停止本轮' : '停止会话'} disabled={Boolean(busy) || stoppingCodexTurn} onClick={() => void stop()} title={commandsPossible ? '停止本轮生成；已启动命令可能继续运行' : nativeInterrupt ? '停止当前轮次' : '停止会话'}><Square size={16} fill="currentColor" aria-hidden="true" /></button> : <button type="submit" className="workspace-conversation-send-action" aria-label="发送" title="发送" disabled={retired || !historyReady || Boolean(busy) || executorChoosing || imageBusy || Boolean(pendingDelivery) || (!draft.trim() && !hasSendableContext) || waitingForInput || awaitingStart?.session === selectedId}><ArrowUp size={20} aria-hidden="true" /></button>}
+          {!retired && view.activeTurn && historyReady ? <button type="button" className="workspace-conversation-send-action" aria-label={stoppingCodexTurn ? '正在停止' : nativeInterrupt ? '停止本轮' : '停止会话'} disabled={Boolean(busy) || stoppingCodexTurn} onClick={() => void stop()} title={commandsPossible ? '停止本轮生成；已启动命令可能继续运行' : nativeInterrupt ? '停止当前轮次' : '停止会话'}><Square size={16} fill="currentColor" aria-hidden="true" /></button> : <button type="submit" className="workspace-conversation-send-action" aria-label="发送" title="发送" disabled={retired || !historyReady || Boolean(busy) || executorChoosing || imageBusy || imageDraftBlocksSend || Boolean(pendingDelivery) || (!draft.trim() && !hasSendableContext) || waitingForInput || awaitingStart?.session === selectedId}><ArrowUp size={20} aria-hidden="true" /></button>}
           </ConversationComposerCard>
+          {imageDraftFailed || imageDraftUnavailable ? <div className="workspace-conversation-compose-meta">
+            <span role="alert" className="workspace-conversation-attachment-error">{imageDraftFailed ? '暂时无法读取图片草稿。' : '有图片草稿无法读取。请重试或移除该图片。'}</span>
+            <button type="button" className="btn btn-quiet" onClick={() => setImageDraftRetry(value => value + 1)}>重试</button>
+          </div> : null}
           {attachmentIssue || imageBusy ? <div className="workspace-conversation-compose-meta">
             {attachmentIssue ? <span role="alert" className="workspace-conversation-attachment-error">{attachmentIssue}</span> : <span role="status">正在准备图片…</span>}
           </div> : null}

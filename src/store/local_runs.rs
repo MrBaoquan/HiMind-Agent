@@ -86,6 +86,7 @@ mod session_execution_access_tests;
 pub(crate) mod session_executor;
 #[cfg(test)]
 mod session_executor_tests;
+pub(crate) mod session_image_drafts;
 mod session_request_results;
 mod session_result_catalog;
 pub(crate) mod session_segments;
@@ -2320,6 +2321,7 @@ fn initialize_schema(connection: &Connection) -> Result<(), Box<dyn Error>> {
     weixin_provisioning::migrate(&transaction)?;
     channel_work_queue::migrate(&transaction)?;
     managed_session_inbox::migrate(&transaction)?;
+    session_image_drafts::migrate(&transaction)?;
     channel_workspace_grants::migrate(&transaction)?;
     personal_mission_request_store::migrate(&transaction)?;
     personal_mission_query::migrate(&transaction)?;

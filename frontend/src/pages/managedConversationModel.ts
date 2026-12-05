@@ -194,6 +194,7 @@ export function managedError(reason: unknown): { message: string; detail: string
     ['CODEX_IMAGE_OUTSIDE_WORKSPACE', '图片必须位于当前项目工作区内。'],
     ['CODEX_IMAGE_PLATFORM_UNAVAILABLE', '当前平台暂不支持安全的图片文件选择。'],
     ['CODEX_IMAGE_SELECTION_EXPIRED', '图片选择已过期，请重新选择。'],
+    ['CODEX_IMAGE_DRAFT_UNAVAILABLE', '暂时无法读取或保存图片草稿。'],
     ['CODEX_THREAD_UNAVAILABLE', 'Codex 无法继续此会话，消息未发送。请在原客户端检查会话及模型服务。'],
     ['GATEWAY', 'Codex 连接需要确认，请在原客户端完成连接后重试。'],
     ['SESSION_RUNTIME_NOT_RUNNING', '会话执行器未运行，可重新连接后继续。'],

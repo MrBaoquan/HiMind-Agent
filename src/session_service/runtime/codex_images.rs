@@ -2,6 +2,7 @@
 //! receives small previews and grant IDs. The model inputs stay here until use.
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use image::{codecs::jpeg::JpegEncoder, DynamicImage, ImageFormat, ImageReader};
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
     collections::HashMap,
@@ -29,6 +30,47 @@ struct Grant {
     session: String,
     expires: Instant,
     data: String,
+}
+
+#[derive(Serialize, Deserialize)]
+pub(crate) struct DraftImage {
+    name: String,
+    pub(crate) data: String,
+}
+
+pub(crate) fn read_draft(encrypted: &str) -> Result<DraftImage, &'static str> {
+    let plaintext = crate::store::credentials::unprotect_secret_for_current_user(encrypted)
+        .map_err(|_| "CODEX_IMAGE_DRAFT_UNAVAILABLE")?;
+    serde_json::from_str(&plaintext).map_err(|_| "CODEX_IMAGE_DRAFT_UNAVAILABLE")
+}
+
+pub(crate) fn save_draft(grant: &Value, data: String) -> Result<String, &'static str> {
+    let image = DraftImage {
+        name: grant["name"].as_str().ok_or(INVALID)?.into(),
+        data,
+    };
+    let plaintext = serde_json::to_string(&image).map_err(|_| INVALID)?;
+    crate::store::credentials::protect_secret_for_current_user(&plaintext)
+        .map_err(|_| "CODEX_IMAGE_DRAFT_UNAVAILABLE")
+}
+
+pub(crate) fn draft_receipt(id: &str, draft: DraftImage) -> Result<Value, &'static str> {
+    let encoded = draft
+        .data
+        .strip_prefix(PNG_URI)
+        .or_else(|| draft.data.strip_prefix(JPEG_URI))
+        .ok_or(INVALID)?;
+    if draft.data.len() > MAX_WIRE_IMAGE_BYTES {
+        return Err(INVALID);
+    }
+    let (decoded, _) = decode(&STANDARD.decode(encoded).map_err(|_| INVALID)?)?;
+    preview_receipt(id, &draft.name, &decoded)
+}
+
+fn preview_receipt(id: &str, name: &str, decoded: &DynamicImage) -> Result<Value, &'static str> {
+    let preview = DynamicImage::ImageRgba8(thumbnail(decoded, COMPOSER_PREVIEW_BOUND).to_rgba8());
+    let preview_url = format!("{PNG_URI}{}", STANDARD.encode(encode_png(&preview)?));
+    Ok(json!({"id":id,"name":name,"preview_url":preview_url}))
 }
 
 static GRANTS: OnceLock<Mutex<HashMap<String, Grant>>> = OnceLock::new();
@@ -103,9 +145,8 @@ fn issue_grant(
     format: ImageFormat,
 ) -> Result<Value, &'static str> {
     let data = normalize(decoded, format)?;
-    let preview = DynamicImage::ImageRgba8(thumbnail(decoded, COMPOSER_PREVIEW_BOUND).to_rgba8());
-    let preview_url = format!("{PNG_URI}{}", STANDARD.encode(encode_png(&preview)?));
     let id = super::claude_wire::session_uuid().map_err(|_| INVALID)?;
+    let receipt = preview_receipt(&id, name, decoded)?;
     let mut all = GRANTS
         .get_or_init(Default::default)
         .lock()
@@ -123,7 +164,7 @@ fn issue_grant(
             data,
         },
     );
-    Ok(json!({"id":id,"name":name,"preview_url":preview_url}))
+    Ok(receipt)
 }
 
 pub(crate) fn take(session: &str, id: &str) -> Result<String, &'static str> {
@@ -380,6 +421,29 @@ mod tests {
             .unwrap();
         let decoded = image::load_from_memory(&full).unwrap();
         assert_eq!((decoded.width(), decoded.height()), (400, 200));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn encrypted_draft_restores_original_identity_and_wire_image_after_revoke() {
+        let session = "codex-image-durable";
+        let grant = paste(session, &STANDARD.encode(png(200, 100))).unwrap();
+        let id = grant["id"].as_str().unwrap();
+        let data = snapshot_for_queue(session, id).unwrap();
+        let encrypted = save_draft(&grant, data.clone()).unwrap();
+        assert!(!encrypted.contains(&data));
+        revoke(session, id).unwrap();
+        assert_eq!(snapshot_for_queue(session, id), Err(EXPIRED));
+        let draft = read_draft(&encrypted).unwrap();
+        assert_eq!(draft.data, data);
+        let receipt = draft_receipt(id, draft).unwrap();
+        assert_eq!(receipt["id"], grant["id"]);
+        assert_eq!(receipt["name"], grant["name"]);
+        assert!(receipt["preview_url"]
+            .as_str()
+            .unwrap()
+            .starts_with(PNG_URI));
+        assert!(receipt.get("data").is_none());
     }
 
     #[test]

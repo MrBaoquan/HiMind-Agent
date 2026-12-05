@@ -66,6 +66,7 @@ pub(crate) async fn invoke_managed_session(
             | "select_image"
             | "paste_image"
             | "restore_image"
+            | "list_draft_images"
             | "release_image"
             | "snapshot"
             | "interrupt"
@@ -810,21 +811,31 @@ pub(crate) async fn invoke_managed_session(
         }
         if matches!(
             operation.as_str(),
-            "select_image" | "paste_image" | "restore_image" | "release_image"
+            "select_image" | "paste_image" | "restore_image" | "list_draft_images" | "release_image"
         ) {
             if !main_window {
                 return Err("CODEX_IMAGE_DESKTOP_REQUIRED".into());
             }
             use crate::session_service::runtime::codex_images;
             let id = input["session_id"].as_str().ok_or("SESSION_NOT_FOUND")?;
-            if operation == "restore_image" {
-                let item = input["item_id"]
-                    .as_str()
-                    .ok_or("SESSION_INBOX_ITEM_MISSING")?;
-                let revision = input["revision"]
-                    .as_u64()
-                    .ok_or("SESSION_INBOX_REVISION_INVALID")?;
-                return crate::session_service::restore_desktop_inbox_image(id, item, revision);
+            if operation == "list_draft_images" || operation == "release_image" {
+                let ledger = crate::store::local_runs::LocalRunLedger::open_default()
+                    .map_err(|_| "CODEX_IMAGE_DRAFT_UNAVAILABLE")?;
+                if ledger.get_public_session_binding(id).map_err(|_| "CODEX_IMAGE_DRAFT_UNAVAILABLE")?.is_none()
+                    || ledger.session_is_deleted(id).map_err(|_| "CODEX_IMAGE_DRAFT_UNAVAILABLE")?
+                    || ledger.session_segment_root(id).map_err(|_| "CODEX_IMAGE_DRAFT_UNAVAILABLE")?.is_some()
+                    || ledger.is_plugin_proposal_session(id).map_err(|_| "CODEX_IMAGE_DRAFT_UNAVAILABLE")?
+                {
+                    return Err("SESSION_NOT_FOUND".into());
+                }
+                if operation == "list_draft_images" {
+                    return crate::session_service::desktop_image_drafts(&ledger, id);
+                }
+                let grant = input["image_grant_id"].as_str().filter(|grant| grant.len() == 36)
+                    .ok_or("CODEX_IMAGE_SELECTION_EXPIRED")?;
+                ledger.remove_session_image_draft(id, grant).map_err(|_| "CODEX_IMAGE_DRAFT_UNAVAILABLE")?;
+                codex_images::revoke(id, grant).map_err(str::to_owned)?;
+                return Ok(json!({"released":true}));
             }
             let status = gateway
                 .invoke(
@@ -834,19 +845,24 @@ pub(crate) async fn invoke_managed_session(
                 )
                 .map_err(|error| error.to_string())?;
             let session = &status["session"];
+            if status["deleted"] == true || session["session_id"].as_str() != Some(id) {
+                return Err("SESSION_NOT_FOUND".into());
+            }
             if session["runtime_provider"] != crate::runtime::PROVIDER_CODEX {
                 return Err("SESSION_RUNTIME_PROVIDER_UNSUPPORTED".into());
             }
-            if operation == "release_image" {
-                let grant = input["image_grant_id"]
+            if operation == "restore_image" {
+                let item = input["item_id"]
                     .as_str()
-                    .filter(|grant| grant.len() == 36)
-                    .ok_or("CODEX_IMAGE_SELECTION_EXPIRED")?;
-                codex_images::revoke(id, grant).map_err(str::to_owned)?;
-                return Ok(json!({"released":true}));
-            }
-            if status["deleted"] == true {
-                return Err("SESSION_DELETED".into());
+                    .ok_or("SESSION_INBOX_ITEM_MISSING")?;
+                let revision = input["revision"]
+                    .as_u64()
+                    .ok_or("SESSION_INBOX_REVISION_INVALID")?;
+                let restored = crate::session_service::restore_desktop_inbox_image(id, item, revision)?;
+                let grants = restored["images"].as_array().map(Vec::as_slice)
+                    .unwrap_or_else(|| std::slice::from_ref(&restored));
+                crate::session_service::persist_desktop_images(id, grants)?;
+                return Ok(restored);
             }
             if status.pointer("/runtime_capabilities/supports_image_context")
                 != Some(&Value::Bool(true))
@@ -860,7 +876,9 @@ pub(crate) async fn invoke_managed_session(
                 let encoded = input["image_base64"]
                     .as_str()
                     .ok_or("CODEX_IMAGE_INVALID")?;
-                return codex_images::paste(id, encoded).map_err(str::to_owned);
+                let grant = codex_images::paste(id, encoded)?;
+                crate::session_service::persist_desktop_images(id, std::slice::from_ref(&grant))?;
+                return Ok(grant);
             }
             let Some(path) = rfd::FileDialog::new()
                 .set_title("选择本轮发送给 Codex 的图片")
@@ -870,8 +888,9 @@ pub(crate) async fn invoke_managed_session(
             else {
                 return Ok(Value::Null);
             };
-            return codex_images::select_file(id, std::path::Path::new(workspace), &path)
-                .map_err(str::to_owned);
+            let grant = codex_images::select_file(id, std::path::Path::new(workspace), &path)?;
+            crate::session_service::persist_desktop_images(id, std::slice::from_ref(&grant))?;
+            return Ok(grant);
         }
         let context = InvocationContext::tauri();
         if operation == "send"
