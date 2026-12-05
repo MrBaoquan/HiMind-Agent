@@ -1762,6 +1762,60 @@ if (new URLSearchParams(location.search).has('conversation-flow')) {
     return receipt;
   };
 }
+type FirstSubmissionFixture = Awaited<ReturnType<typeof managedSessions.sendFirst>>;
+const firstSubmissionKey = (id: string) => 'fixture-first-submission:' + id;
+managedSessions.firstSubmission = async (request_id, check) => {
+  if (check) sessionStorage.setItem('fixture-first-checked', request_id);
+  const receipt = sessionStorage.getItem(firstSubmissionKey(request_id));
+  if (!receipt) throw new Error('SESSION_REQUEST_NOT_FOUND');
+  return JSON.parse(receipt) as FirstSubmissionFixture;
+};
+managedSessions.sendFirst = async input => {
+  const count = Number(sessionStorage.getItem('fixture-first-submissions') || 0) + 1;
+  sessionStorage.setItem('fixture-first-submissions', String(count));
+  const { content, model_id, reasoning_effort, file_references, skill_references, ...create } = input;
+  const finish = (state: FirstSubmissionFixture['state'], creation: ManagedReceipt | null,
+    submission: ManagedReceipt | null, reason: string | null = null) => {
+    const result = { request_id: input.request_id, state, creation, submission, reason };
+    sessionStorage.setItem(firstSubmissionKey(input.request_id), JSON.stringify(result));
+    return result;
+  };
+  let creation: ManagedReceipt;
+  try {
+    creation = await managedSessions.create(create);
+  } catch (error) {
+    if (String(error).includes('SESSION_CREATE_OUTCOME_UNCERTAIN')) return finish('unknown', null, null);
+    return finish('rejected', null, null, String(error));
+  }
+  const session = creation.session;
+  const id = session.session_id;
+  if ((session.runtime_provider === 'acp.deepseek-harness' || session.runtime_provider === 'acp.opencode') && model_id) {
+    try {
+      const confirmed = await managedSessions.setModel(id, model_id);
+      if (confirmed.current_model_id !== model_id || confirmed.state === 'unavailable') throw new Error();
+    } catch {
+      return finish('rejected', creation, null, 'SESSION_FIRST_MODEL_UNCONFIRMED');
+    }
+  }
+  try {
+    const messageId = crypto.randomUUID();
+    const receipt = await managedSessions.send(id, content, messageId, undefined, [], model_id,
+      file_references, skill_references, session.runtime_provider, reasoning_effort);
+    const submission: ManagedReceipt = { ...receipt, delivery_state: 'queued',
+      inbox_item: receipt.inbox_item ?? {
+        inbox_id: 1, item_id: 'fixture-inbox-' + messageId, request_id: messageId, session_id: id,
+        content, state: 'queued', revision: 1, editable: true, created_at: 1, updated_at: 1,
+      } };
+    const result = finish('accepted', creation, submission);
+    if (sessionStorage.getItem('fixture-first-drop-receipt') === '1') {
+      await new Promise<void>(() => { /* Reload simulates the caller losing the response after admission. */ });
+    }
+    return result;
+  } catch (error) {
+    return finish('rejected', creation, null, String(error));
+  }
+};
+
 function AutoArchiveFixture() {
   useConversationAutoArchive(true, count => sessionStorage.setItem('fixture-auto-archived', String(count)));
   return null;

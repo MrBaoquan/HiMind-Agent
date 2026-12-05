@@ -4,7 +4,7 @@ import { useConversationSidebar } from '../components/ConversationSidebarContext
 import { useNavigationPreference } from '../components/useNavigationPreference';
 import { Archive, ArrowDown, ArrowLeft, ArrowRight, ArrowUp, ChartPie, CornerDownRight, Check, ChevronDown, CircleAlert, Clock, FileCode2, Folder, ImagePlus, Info, LoaderCircle, MessageSquarePlus, MoreHorizontal, PanelLeft, PanelRight, Pencil, Pin, Plus, RotateCcw, Search, Shield, SlidersHorizontal, Square, Trash2, X } from 'lucide-react';
 import { agentApi, type AcpRuntimeProfile, type WorkspaceRegistryBinding } from '../services/agentApi';
-import { managedCreatableProviders, managedProviderNames, managedSessions, type ClaudeExecutionAccess, type CodexExecutionAccess, type NativeExecutionAccess, type ManagedCatalog, type ManagedEvent, type ManagedFileGrant, type ManagedFileReference, type ManagedImageGrant, type ManagedPreview, type ManagedProvider, type ManagedReceipt, type ManagedSettings, type ManagedSession, type ManagedStatus, type ManagedTurnState, type ManagedInboxItem, type ManagedServiceCatalog } from '../services/managedSessions';
+import { managedCreatableProviders, managedProviderNames, managedSessions, type ClaudeExecutionAccess, type CodexExecutionAccess, type NativeExecutionAccess, type ManagedCatalog, type ManagedEvent, type ManagedFileGrant, type ManagedFileReference, type ManagedFirstSubmission, type ManagedImageGrant, type ManagedPreview, type ManagedProvider, type ManagedReceipt, type ManagedSettings, type ManagedSession, type ManagedStatus, type ManagedTurnState, type ManagedInboxItem, type ManagedServiceCatalog } from '../services/managedSessions';
 import { applyLivePreview, boundedManagedEvents, hasSubmittedMessageEvent, managedConversation, submittedProviderRequest, managedError, pairManagedActivities, visibleManagedPreview, type LivePreviewState } from './managedConversationModel';
 import { conversationDraftStorageKey, conversationDraftStorageTarget, keepConversationDraftCopy, readConversationDraftCopy,
   readConversationReadThrough, readManagedConversationUiState, writeConversationDraft, writeConversationReadThrough,
@@ -108,6 +108,7 @@ type ComposerSubmission = {
 };
 type Pending = { request_id: string; operation: 'create' | 'send' | 'steer' | 'acp-command' | 'side-chat' | 'native-fork' | 'native-revert'; session_id?: string; expected_turn_id?: string; content?: string; catalog_revision?: string; workspace_root?: string; runtime_provider?: ManagedProvider; runtime_instance_id?: string; project_id?: string; execution_access?: CodexExecutionAccess | ClaudeExecutionAccess; model_id?: string; had_attachments?: boolean; had_references?: boolean; had_diff_comments?: boolean;
   snapshot?: ComposerSubmission;
+  hostFirstSend?: boolean;
   reasoning_effort?: ReasoningEffort;
   consumedDraft?: boolean;
   recovery?: boolean;
@@ -1586,7 +1587,7 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
     };
   }, [projectId]);
 
-  function accepted(receipt: ManagedReceipt, request: Pending) {
+  function accepted(receipt: ManagedReceipt, request: Pending, firstSendReceipt?: ManagedReceipt) {
     const { operation } = request;
     if (receipt.request_id !== request.request_id
       || (operation !== 'create' && receipt.session.session_id !== request.session_id)
@@ -1596,7 +1597,8 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
         (request.runtime_provider && receipt.session.runtime_provider !== request.runtime_provider)
         || (request.project_id && receipt.session.project_id !== request.project_id)
         || (request.workspace_root && conversationPathKey(receipt.session.workspace_ref) !== conversationPathKey(request.workspace_root))))) return false;
-    const firstSubmission = operation === 'create' && request.snapshot && receipt.session.runtime_provider !== 'himind.builtin';
+    const firstSubmission = operation === 'create' && request.snapshot && !firstSendReceipt
+      && receipt.session.runtime_provider !== 'himind.builtin';
     const current = readPending(projectId);
     if (!current.some(item => item.request_id === request.request_id && !item.recovery)) return false;
     if (firstSubmission) {
@@ -1630,7 +1632,8 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
       }
       return true;
     }
-    if (operation === 'send') {
+    const sent = operation === 'send' ? receipt : firstSendReceipt;
+    if (sent) {
       if (request.snapshot?.imageGrantIds?.length) {
         const session = receipt.session.session_id;
         storeImageGrants(session, (imageGrantsRef.current[session] ?? [])
@@ -1638,18 +1641,26 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
       }
       updateUiState(state => ({ ...state,
         lastSubmission: { ...state.lastSubmission, [receipt.session.session_id]: {
-          requestId: receipt.request_id,
-          ...(receipt.turn_id ? { turnId: receipt.turn_id } : {}),
-          ...(receipt.provider_request_id ? { providerRequestId: receipt.provider_request_id } : {}),
+          requestId: sent.request_id,
+          ...(sent.turn_id ? { turnId: sent.turn_id } : {}),
+          ...(sent.provider_request_id ? { providerRequestId: sent.provider_request_id } : {}),
           ...(request.model_id ? { modelId: request.model_id } : {}),
           ...(request.had_attachments ? { hadAttachments: true } : {}),
           ...(request.had_references ? { hadReferences: true } : {}),
         } },
       }));
       if (isCurrentSession) setRetryChoice('');
-      setSubmittedMessages(current => current.map(message => message.request === request.request_id
-        && message.session === receipt.session.session_id
-        ? { ...message, providerRequest: receipt.provider_request_id ?? message.providerRequest, turn: receipt.turn_id } : message));
+      if (firstSendReceipt && request.snapshot && alive.current) {
+        const snapshot = request.snapshot;
+        const message = { session: sent.session.session_id, request: sent.request_id, after: 0,
+          text: snapshot.text.trim() || formatReviewMessage('', snapshot.comments, snapshot.pages),
+          providerRequest: sent.provider_request_id, turn: sent.turn_id, imageCount: snapshot.imageGrantIds?.length ?? 0 };
+        setSubmittedMessages(current => [...current.filter(held => held.request !== sent.request_id), message].slice(-16));
+      } else {
+        setSubmittedMessages(current => current.map(message => message.request === sent.request_id
+          && message.session === receipt.session.session_id
+          ? { ...message, providerRequest: sent.provider_request_id ?? message.providerRequest, turn: sent.turn_id } : message));
+      }
     }
     if (operation === 'create') {
       const latestDraft = request.workspace_root ? uiState.current?.firstDrafts?.[draftKey] : undefined;
@@ -1713,6 +1724,39 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
       if (isCurrentSession) conversationWake.current?.();
     } else {
       setRefresh(value => value + 1);
+    }
+    return true;
+  }
+
+  function applyFirstSubmission(result: ManagedFirstSubmission, request: Pending) {
+    if (result.request_id !== request.request_id
+      || !readPending(projectId).some(item => item.request_id === request.request_id && !item.recovery)) return false;
+    if (result.state === 'accepted' && result.creation && result.submission) {
+      const { creation, submission } = result;
+      if (submission.session.session_id !== creation.session.session_id
+        || submission.inbox_item?.request_id !== submission.request_id
+        || submission.request_id === request.request_id || submission.delivery_state !== 'queued') return false;
+      return accepted(creation, request, submission);
+    }
+    if (result.state !== 'rejected') return false;
+    const scoped = !currentConversation.current && currentFileDraft.current
+      === `file-draft:${conversationDraftKey(request.workspace_root, request.request_id)}`;
+    if (result.creation) {
+      if (!accepted(result.creation, request)) return false;
+      const held = readPending(projectId).find(item => item.request_id === request.request_id && item.recovery);
+      if (held) restoreRejectedText(held);
+    } else {
+      keepForRecovery(request);
+    }
+    if (scoped && alive.current) {
+      const reason = result.reason;
+      if (reason === 'SESSION_FIRST_MODEL_UNCONFIRMED') {
+        setIssue({ message: '未能确认所选模型，原消息已保留。', detail: reason });
+      } else if (reason && !['SESSION_FIRST_CREATE_FAILED', 'SESSION_FIRST_SEND_INTERRUPTED'].includes(reason)) {
+        setIssue(managedError(reason));
+      } else {
+        setIssue({ message: '首条消息未提交，原消息已保留。', detail: reason ?? undefined });
+      }
     }
     return true;
   }
@@ -1783,6 +1827,7 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
       ...(provider === 'acp.opencode' ? { runtime_instance_id: opencodeInstance } : {}),
       ...(firstDraft ? { content: firstDraft } : {}),
       ...(intent === 'send' ? { snapshot: captureSubmission(fileDraftKey, firstDraft), consumedDraft: true } : {}),
+      ...(intent === 'send' && !sidePane ? { hostFirstSend: true } : {}),
     };
     try {
       if (!flushDrafts()) return;
@@ -1794,7 +1839,18 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
         clearSubmissionReferences(fileDraftKey, request.snapshot);
       }
       setTransportRequest(request);
-      const receipt = await managedSessions.create({ workspace_root: path, runtime_provider: provider, project_id: owner, request_id: request.request_id, ...(access ? { execution_access: access } : {}), ...(request.runtime_instance_id ? { runtime_instance_id: request.runtime_instance_id } : {}) });
+      const creation = { workspace_root: path, runtime_provider: provider, project_id: owner, request_id: request.request_id,
+        execution_access: access, runtime_instance_id: request.runtime_instance_id };
+      if (request.hostFirstSend && request.snapshot) {
+        const snapshot = request.snapshot;
+        const result = await managedSessions.sendFirst({ ...creation,
+          content: formatReviewMessage(snapshot.text, snapshot.comments, snapshot.pages),
+          model_id: request.model_id, reasoning_effort: request.reasoning_effort,
+          file_references: snapshot.files, skill_references: snapshot.skills });
+        applyFirstSubmission(result, request);
+        return;
+      }
+      const receipt = await managedSessions.create(creation);
       if (receipt.request_id !== request.request_id || receipt.session.runtime_provider !== provider || receipt.session.project_id !== owner
         || conversationPathKey(receipt.session.workspace_ref) !== conversationPathKey(path)) {
         setNotice('新对话身份待核对，草稿已保留。');
@@ -1814,7 +1870,14 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
           request.model_id, provider === 'personal.codex' || provider === 'acp.opencode' ? provider : undefined, request.request_id, request.reasoning_effort);
         if (intent === 'paste' && images?.length) await prepareImages(receipt.session.session_id, images);
       }
-    } catch (reason) { await showRequestFailure(request, reason); }
+    } catch (reason) {
+      if (!request.hostFirstSend) await showRequestFailure(request, reason);
+      else if (readPending(projectId).some(item => item.request_id === request.request_id && !item.recovery)) {
+        try { applyFirstSubmission(await managedSessions.firstSubmission(request.request_id), request); }
+        catch { /* The original request stays protected until its receipt can be checked. */ }
+        if (alive.current && !currentConversation.current && currentFileDraft.current === fileDraftKey) setIssue(managedError(reason));
+      }
+    }
     finally { if (alive.current) { setTransportRequest(undefined); setBusy(''); } }
   }
   async function send(content = draft) {
@@ -2322,6 +2385,12 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
     setBusy(restoreSteer ? '恢复追加' : '核对投递'); setIssue(null);
     setMissingSteerRequest('');
     try {
+      if (request.hostFirstSend) {
+        const result = await managedSessions.firstSubmission(request.request_id, true);
+        if (!applyFirstSubmission(result, request) && result.request_id === request.request_id
+          && result.state === 'unknown' && alive.current) setUnresolvedCreate(request.request_id);
+        return;
+      }
       const result = await managedSessions.request(request.request_id, true);
       if ('session' in result) accepted(result, request);
       else if (result.admission && isInboxSubmission(request) && !['rejected', 'canceled'].includes(result.request.state)) accepted(result.admission, request);
@@ -2338,6 +2407,10 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
       }
     } catch (reason) {
       const problem = managedError(reason);
+      if (request.hostFirstSend && problem.detail === 'SESSION_REQUEST_NOT_FOUND') {
+        if (alive.current) setUnresolvedCreate(request.request_id);
+        return;
+      }
       if (request.operation !== 'steer' || !request.session_id || !request.content?.trim()
         || !request.expected_turn_id || problem.detail !== 'SESSION_REQUEST_NOT_FOUND') {
         if (alive.current) setIssue(problem);
@@ -2374,6 +2447,12 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
       if (document.hidden || reconcilingRequests.current.has(request.request_id)) { schedule(); return; }
       reconcilingRequests.current.add(request.request_id);
       try {
+        if (request.hostFirstSend) {
+          const result = await managedSessions.firstSubmission(request.request_id);
+          if (!disposed && applyFirstSubmission(result, request)) return;
+          schedule();
+          return;
+        }
         const result = await managedSessions.request(request.request_id);
         if (disposed) return;
         if ('session' in result) { if (accepted(result, request)) return; }
@@ -3985,8 +4064,9 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
         retryLabel="查看占用" /> : null}
     <div className="workspace-conversations-feedback" role="status">{busy && !['发送消息', '建立会话', '切换模型', '更新对话执行器'].includes(busy) ? <><BusyIndicator />{busy}…</> : stateWarning || (reasoning.error && '推理强度暂未保存到本机。') || noticeText || (!selectedId && provider === 'acp.opencode' ? opencodeSelectionIssue : '')}</div>
     {pendingCreate && !selected && pendingCreate.request_id !== transportRequest?.request_id ? <div className="workspace-conversations-pending">
-      <span>{unresolvedCreate === pendingCreate.request_id ? '原会话可能已创建。结束等待后可以使用当前草稿新建会话。' : '新对话创建结果待核对，草稿可继续编辑。'}</span>
-      <button className="btn" type="button" disabled={Boolean(busy)} onClick={() => void reconcilePending(pendingCreate)}>核对创建</button>
+      <span>{pendingCreate.hostFirstSend ? '首条消息待核对，草稿可继续编辑。'
+        : unresolvedCreate === pendingCreate.request_id ? '原会话可能已创建。结束等待后可以使用当前草稿新建会话。' : '新对话创建结果待核对，草稿可继续编辑。'}</span>
+      <button className="btn" type="button" disabled={Boolean(busy)} onClick={() => void reconcilePending(pendingCreate)}>{pendingCreate.hostFirstSend ? '核对首发' : '核对创建'}</button>
       {unresolvedCreate === pendingCreate.request_id ? <button className="btn" type="button" disabled={Boolean(busy)}
         onClick={() => stopWaitingForCreate(pendingCreate)}>结束等待</button> : null}
     </div> : null}

@@ -8,6 +8,7 @@ use std::path::Path;
 pub(crate) mod changes;
 mod conversation_tools;
 pub(crate) use conversation_tools::desktop_operation as desktop_conversation_tools;
+pub(crate) mod first_submission;
 pub(crate) mod host;
 pub(crate) mod local_results;
 mod managed_history;

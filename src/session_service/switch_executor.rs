@@ -657,12 +657,19 @@ fn first_send(
 }
 
 fn routed(operation: &str, root: &str, active: &str, value: &Value) -> ServiceResult<Value> {
-    if root == active && value.get("expected_provider").is_none() {
+    if root == active
+        && value.get("expected_provider").is_none()
+        && value.get("expected_execution_access").is_none()
+    {
         return invoke_managed(operation, value);
     }
     let mut input = value.clone();
     if operation == "managed_send" {
         input.as_object_mut().unwrap().remove("expected_provider");
+        input
+            .as_object_mut()
+            .unwrap()
+            .remove("expected_execution_access");
     }
     input["session_id"] = json!(active);
     let mut result = invoke_managed(operation, &input)?;
@@ -814,6 +821,14 @@ pub(super) fn invoke(operation: &str, value: &Value) -> ServiceResult<Value> {
                         .map(|binding| binding.runtime_provider.as_str())
                 });
             if chosen != Some(expected) {
+                return Err("SESSION_SWITCH_SELECTION_CHANGED".into());
+            }
+        }
+        if let Some(expected) = value["expected_execution_access"].as_str() {
+            let reference = reference.as_ref().ok_or("SESSION_NOT_FOUND")?;
+            if pending.is_some()
+                || effective_access(&ledger, &active, &reference.runtime_provider)? != expected
+            {
                 return Err("SESSION_SWITCH_SELECTION_CHANGED".into());
             }
         }

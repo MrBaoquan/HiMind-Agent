@@ -152,11 +152,14 @@ try {
   await message.fill('创建尚未回执时写的下一条');
   await message.evaluate(node => node.form.requestSubmit());
   assert.equal(await readCount('create'), 1);
+  assert.equal(await page.evaluate(() => Number(sessionStorage.getItem('fixture-first-submissions'))), 1);
   await emit('release-create');
   await waitForCount('send', 2);
-  await waitForCount('status', 1);
-  await page.waitForFunction(() => document.querySelector('textarea[aria-label="消息"]')?.value === '创建尚未回执时写的下一条');
   await message.fill('发送尚未回执时写的下一条');
+  await assertAtEnd();
+  await emit('release-send');
+  await waitForCount('status', 1);
+  assert.equal(await message.inputValue(), '发送尚未回执时写的下一条');
   await executorTrigger.click();
   await executorOptions.getByText(/正在读取执行器状态|当前轮次结束后可切换执行器/).waitFor();
   await shot('executor-status-pending');
@@ -165,7 +168,6 @@ try {
   await noTransportCopy();
   if (!await executorOptions.isVisible()) await executorTrigger.click();
   await executorOptions.getByText('当前轮次结束后可切换执行器。', { exact: true }).waitFor();
-  await emit('release-send');
   await emit('release-status');
   await emit('complete-2');
   await log.getByText('短回复 2。', { exact: true }).waitFor();
@@ -185,15 +187,15 @@ try {
   await send.click();
   await waitForCount('create', 2);
   await emit('release-create');
-  await button('核对创建').waitFor();
+  await button('核对首发').waitFor();
   assert.equal(await message.inputValue(), '');
   assert.equal(await send.isDisabled(), true);
-  await button('核对创建').click();
+  await button('核对首发').click();
   await button('结束等待').waitFor();
   await message.fill('核对后更新的草稿');
   await shot('uncertain-create');
   await button('结束等待').click();
-  await button('核对创建').waitFor({ state: 'detached' });
+  await button('核对首发').waitFor({ state: 'detached' });
   assert.equal(await message.inputValue(), '核对后更新的草稿');
   await button('取回原消息').click();
   assert.equal(await message.inputValue(), '核对后更新的草稿\n\n必须保留的首条草稿');
@@ -400,9 +402,10 @@ try {
     assert.equal(await cold.evaluate(() => Number(sessionStorage.getItem('fixture-flow-create'))), 1);
     assert.equal(await cold.evaluate(() => sessionStorage.getItem('fixture-catalog-released')), null);
     await cold.evaluate(() => window.dispatchEvent(new Event('fixture-flow-release-create')));
-    await coldLog.locator('article[data-sequence]').getByText('目录还在后台读取时的首条消息', { exact: true }).waitFor();
+    await cold.waitForFunction(() => Number(sessionStorage.getItem('fixture-flow-send')) === 1);
     await cold.evaluate(() => window.dispatchEvent(new Event('fixture-release-catalog')));
     await cold.evaluate(() => window.dispatchEvent(new Event('fixture-flow-release-send')));
+    await coldLog.locator('article[data-sequence]').getByText('目录还在后台读取时的首条消息', { exact: true }).waitFor();
     await cold.evaluate(() => window.dispatchEvent(new Event('fixture-flow-release-status')));
     await cold.evaluate(() => window.dispatchEvent(new Event('fixture-flow-complete-1')));
     await coldLog.getByText('短回复 1。', { exact: true }).waitFor();
@@ -411,6 +414,35 @@ try {
     await cold.close();
   }
   checks.push('registered project first submit and subsequent editing do not wait for a slow catalog');
+  const restarted = await browser.newPage({ viewport: { width: 1280, height: 820 } });
+  try {
+    await restarted.goto(fixture + '&hold-catalog', { waitUntil: 'domcontentloaded' });
+    const input = restarted.getByRole('textbox', { name: '消息', exact: true });
+    const transcript = restarted.getByRole('log', { name: '对话消息', exact: true });
+    const prompt = '回执丢失时只查询原首条消息';
+    await restarted.evaluate(() => sessionStorage.setItem('fixture-first-drop-receipt', '1'));
+    await input.fill(prompt);
+    await restarted.getByRole('button', { name: '发送', exact: true }).click();
+    await transcript.getByText(prompt, { exact: true }).waitFor();
+    await input.fill('重开时恢复这条后续草稿');
+    await restarted.evaluate(() => window.dispatchEvent(new Event('fixture-flow-release-create')));
+    await restarted.waitForFunction(() => Number(sessionStorage.getItem('fixture-flow-send')) === 1);
+    await restarted.evaluate(() => window.dispatchEvent(new Event('fixture-flow-release-send')));
+    await restarted.waitForFunction(() => Object.keys(sessionStorage)
+      .some(key => key.startsWith('fixture-first-submission:') && JSON.parse(sessionStorage.getItem(key)).state === 'accepted'));
+    await input.blur();
+    await restarted.reload({ waitUntil: 'domcontentloaded' });
+    await restarted.evaluate(() => window.dispatchEvent(new Event('fixture-release-catalog')));
+    await transcript.locator('article[data-sequence]').getByText(prompt, { exact: true }).waitFor();
+    assert.equal(await transcript.getByText(prompt, { exact: true }).count(), 1);
+    assert.equal(await input.inputValue(), '重开时恢复这条后续草稿');
+    assert.deepEqual(await restarted.evaluate(() => [
+      'fixture-first-submissions', 'fixture-flow-create', 'fixture-flow-send',
+    ].map(key => Number(sessionStorage.getItem(key)))), [1, 1, 1]);
+  } finally {
+    await restarted.close();
+  }
+  checks.push('reload after losing the first-response receipt reads the original admission and retains the later draft');
   assert.deepEqual(errors, []);
   assert.deepEqual(hashes(), source);
   writeFileSync(resolve(runtime.directory, 'result.json'), JSON.stringify({ checks, geometry, timings, source }, null, 2));

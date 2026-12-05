@@ -274,7 +274,7 @@ pub(super) fn enqueue(
     Ok(admission_receipt(reference, &id, &item, created))
 }
 
-fn admission_receipt(
+pub(super) fn admission_receipt(
     reference: &SessionRuntimeReference,
     id: &str,
     item: &crate::store::local_runs::managed_session_inbox::ManagedSessionInboxItem,

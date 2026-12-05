@@ -32,6 +32,9 @@ pub(crate) async fn invoke_managed_session(
     if !matches!(
         operation.as_str(),
         "create"
+            | "first-send"
+            | "first-send.get"
+            | "first-send.check"
             | "get"
             | "settings"
             | "codex.models"
@@ -134,6 +137,17 @@ pub(crate) async fn invoke_managed_session(
     let state_path = state.state_path.clone();
     let main_window = window.label() == "main";
     tauri::async_runtime::spawn_blocking(move || {
+        if matches!(operation.as_str(), "first-send" | "first-send.get" | "first-send.check") {
+            if !main_window {
+                return Err("SESSION_OPERATION_UNSUPPORTED".into());
+            }
+            let context = InvocationContext::tauri();
+            return crate::session_service::first_submission::invoke(&operation, input, |name, args| {
+                gateway
+                    .invoke(&context, &format!("workspace.session.managed.{name}"), args)
+                    .map_err(|error| error.to_string())
+            });
+        }
         if matches!(
             operation.as_str(),
             "organize.complete"
