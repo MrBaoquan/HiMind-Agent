@@ -2466,7 +2466,7 @@ fn handler_with_runtime(
                         .bind(native, id);
                 }
                 if let Some(mut event) = codex_events::project(
-                    &json!({"method":"turn/started","params":{"threadId":native,"turn":{"id":id}}}),
+                    &json!({"method":"turn/started","params":{"threadId":native,"turn":response["turn"]}}),
                 )? {
                     if let Some(launch) = &launch {
                         launch.annotate(&mut event);
