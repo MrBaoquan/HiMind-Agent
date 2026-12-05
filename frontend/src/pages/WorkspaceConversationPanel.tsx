@@ -2088,7 +2088,7 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
   }
   async function saveQueuedItem(item: ManagedInboxItem) {
     const content = inboxEdits[`${item.item_id}:${item.revision}`] ?? item.content;
-    if (content === item.content || busy) return;
+    if (content === item.content || !content.trim() || busy) return;
     setBusy('保存待处理消息');
     try {
       await managedSessions.updateInbox(item.session_id, item.item_id, item.revision, content, item.model_id ?? undefined);
@@ -4531,7 +4531,7 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
                   onClick={() => applyMessageDraft({session:item.session_id, content:item.content, mode:'edit', hadAttachments:item.had_attachments, hadReferences:Boolean(item.file_references?.length || item.skill_references?.length)})}>带回草稿</button> : null}
                 {item.state === 'failed' ? <button type="button" className="btn" aria-label="移除失败消息" disabled={Boolean(busy)}
                   onClick={() => void cancelQueuedItem(item)}>移除</button> : null}
-                {editable ? <button type="button" className="btn btn-icon" aria-label={`编辑待处理消息 ${index + 1}`} title="编辑消息" disabled={Boolean(busy)} onClick={() => setEditingInboxItem(editKey)}><Pencil size={15} aria-hidden="true" /></button> : null}
+                {editable ? <button type="button" className="btn btn-icon" aria-label={`编辑待处理消息 ${index + 1}`} title="编辑消息" data-edit-queued-message disabled={Boolean(busy)} onClick={() => setEditingInboxItem(editKey)}><Pencil size={15} aria-hidden="true" /></button> : null}
                 {item.state === 'queued' ? <button type="button" className="btn btn-icon" aria-label="取消待处理消息" title="取消待处理消息" disabled={Boolean(busy)} onClick={() => void cancelQueuedItem(item)}><X size={15} aria-hidden="true" /></button> : null}
                 </div>
                 {(expandedQueue || item.state !== 'queued') && (item.execution || item.service_route || item.model_id) ?
@@ -4555,7 +4555,21 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
                   <span>{item.skill_references.map(skill => `$${skill}`).join('、')}</span>
                 </div> : null}
                 {editable && editingInboxItem === editKey ? <div className="workspace-conversation-inbox-editor">
-                  <textarea autoFocus aria-label={`待处理消息 ${index + 1}`} value={inboxEdits[editKey] ?? item.content} maxLength={32000} rows={2} disabled={Boolean(busy)} onChange={event => setInboxEdits(current => ({...current,[editKey]:event.target.value}))} />
+                  <textarea autoFocus aria-label={`待处理消息 ${index + 1}`} value={inboxEdits[editKey] ?? item.content} maxLength={32000} rows={2} disabled={Boolean(busy)}
+                    onChange={event => setInboxEdits(current => ({...current,[editKey]:event.target.value}))}
+                    onKeyDown={event => {
+                      if (event.nativeEvent.isComposing || event.keyCode === 229) return;
+                      if (event.key === 'Escape' && !event.defaultPrevented) {
+                        event.preventDefault();
+                        event.stopPropagation();
+                        event.currentTarget.closest('.workspace-conversation-inbox-item')?.querySelector<HTMLButtonElement>('[data-edit-queued-message]')?.focus({preventScroll: true});
+                        setEditingInboxItem(null);
+                      } else if (event.key === 'Enter' && (event.ctrlKey || event.metaKey) && !event.repeat && !event.altKey && !event.shiftKey) {
+                        event.preventDefault();
+                        event.stopPropagation();
+                        void saveQueuedItem(item);
+                      }
+                    }} />
                   <button type="button" className="btn btn-icon" aria-label="保存待处理消息" title="保存" disabled={Boolean(busy) || !changed || !inboxEdits[editKey]?.trim()} onClick={() => void saveQueuedItem(item)}><Check size={15} aria-hidden="true" /></button>
                   <button type="button" className="btn btn-icon" aria-label="取消编辑" title="取消编辑" onClick={() => setEditingInboxItem(null)}><X size={15} aria-hidden="true" /></button>
                 </div> : null}
@@ -4667,6 +4681,7 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
               ? <ConversationModelMenu session={selected}
                 settings={composerModelSettings?.identity === composerModelIdentity ? composerModelSettings.value : null}
                 instanceRevision={modelInstanceRevision}
+                favoriteInstanceId={executorBinding?.instance.instance_id}
                 optimisticModelId={optimisticModel?.session === selectedId ? optimisticModel?.id : undefined}
                 pendingModelId={sessionModel(selected, composerProvider)}
                 onSettings={storeComposerModelSettings} onSelect={applyComposerModel}

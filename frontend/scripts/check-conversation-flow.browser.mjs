@@ -70,6 +70,17 @@ try {
   assert.match(await modelTrigger.innerText(), /GPT-5.6 Terra/);
   await modelTrigger.click();
   await button('GPT-5.6 Terra').waitFor();
+  const modelSearch = page.getByRole('searchbox', { name: '搜索模型', exact: true });
+  await modelSearch.fill('terra');
+  await button('收藏 GPT-5.6 Terra').click();
+  await button('取消收藏 GPT-5.6 Terra').waitFor();
+  await modelSearch.press('Enter');
+  assert.equal(await readCount('send'),0,'model search Enter cannot submit a conversation');
+  await modelSearch.press('ArrowDown');
+  assert.equal(await button('GPT-5.6 Terra').evaluate(node => node === document.activeElement),true);
+  await modelSearch.fill('没有此模型');
+  await page.getByText('没有匹配的模型',{exact:true}).waitFor();
+  await modelSearch.fill('');
   assert.equal(await page.getByText('读取模型…', { exact: true }).count(), 0);
   assert.equal(await readCount('models'), 1);
   await emit('directory');
@@ -79,11 +90,12 @@ try {
   await modelTrigger.press('Escape');
   await modelTrigger.click();
   await waitForCount('models', 3);
+  await button('取消收藏 GPT-5.6 Terra').waitFor();
   assert.equal(await page.getByText('读取模型…', { exact: true }).count(), 0);
   await shot('cached-catalog');
   await emit('release-models');
   await modelTrigger.press('Escape');
-  checks.push('model selection immediately updates label; reopen reuses one RPC; invalidation and refresh failure retain current options');
+  checks.push('model selection updates immediately; search, favorites and keyboard stay in the selector; reopen reuses one RPC and keeps options after a failed refresh');
 
   await log.hover();
   await page.mouse.wheel(0, -440);
