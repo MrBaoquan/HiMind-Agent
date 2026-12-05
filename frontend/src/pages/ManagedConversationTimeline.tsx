@@ -1,4 +1,4 @@
-import { createContext, isValidElement, memo, useContext, useEffect, useRef, useState, type ReactNode } from 'react';
+import { createContext, isValidElement, memo, useContext, useEffect, useId, useMemo, useRef, useState, type ReactNode } from 'react';
 import { Bookmark, Check, ChevronRight, CircleAlert, Copy, CornerUpLeft, FolderOpen, GitFork, History, Link2, PanelRight, Pencil, Quote, RotateCcw, Wrench } from 'lucide-react';
 import Markdown, { type Components } from 'react-markdown';
 import remarkGfm from 'remark-gfm';
@@ -13,6 +13,7 @@ import { ConversationResourceLink, resourceCopyAction, resourceRevealAction } fr
 import { UnifiedDiff } from './ConversationDiff';
 import type { DiffCommentControls } from './conversationReviewComments';
 import { messageReferences, type MessageReference } from './conversationMessageReferences';
+import { splitMarkdownBlocks } from './streamingMarkdownBlocks';
 import './ManagedConversationTimeline.css';
 
 const markdownPlugins = [remarkGfm];
@@ -24,6 +25,7 @@ export type ConversationResourceAccess = {
 };
 
 const ResourceContext = createContext<ConversationResourceAccess | undefined>(undefined);
+const StreamingMarkdown = createContext(false);
 
 function LocalResource({ target, children }: { target: ConversationResourceTarget; children: ReactNode }) {
   const access = useContext(ResourceContext);
@@ -65,13 +67,21 @@ function MarkdownLink({ href, children }: { href?: string; children?: ReactNode 
 function CodeBlock({ children }: { children?: ReactNode }) {
   const raw = isValidElement<{ children?: ReactNode; className?: string }>(children) ? children.props : null;
   const code = typeof raw?.children === 'string' ? raw.children : '';
+  const streaming = useContext(StreamingMarkdown);
   if (!raw) return <pre>{children}</pre>;
-  return <CopyableCode code={code.replace(/\n$/, '')} language={raw.className?.match(/^language-([\w+#.-]+)$/)?.[1]}>{children}</CopyableCode>;
+  return <CopyableCode code={code.replace(/\n$/, '')} language={raw.className?.match(/^language-([\w+#.-]+)$/)?.[1]}
+    foldable={!streaming} codeClass={raw.className}>{children}</CopyableCode>;
 }
 
-function CopyableCode({ code, language, copyLabel = '复制代码', heading, children }: {
+function CopyableCode({ code, language, copyLabel = '复制代码', heading, children, foldable, codeClass }: {
   code: string; language?: string; copyLabel?: string; heading?: ReactNode; children?: ReactNode;
+  foldable?: boolean; codeClass?: string;
 }) {
+  const [expanded, setExpanded] = useState(false);
+  const codeId = useId();
+  const lines = useMemo(() => foldable ? code.split('\n') : [], [code, foldable]);
+  const canFold = lines.length > 20;
+  const folded = canFold && !expanded;
   const [result, setResult] = useState<'copied' | 'failed' | null>(null);
   const timer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
   useEffect(() => () => clearTimeout(timer.current), []);
@@ -88,7 +98,11 @@ function CopyableCode({ code, language, copyLabel = '复制代码', heading, chi
         {result === 'copied' ? <Check size={14} aria-hidden="true" /> : <Copy size={14} aria-hidden="true" />}{heading ? null : copyLabel}
       </button>
     </div>
-    <pre>{children}</pre>
+    <pre id={codeId}>{folded ? <code className={codeClass}>{lines.slice(0, 8).join('\n')}</code> : children}</pre>
+    {canFold ? <div className="managed-markdown-code-footer">
+      <button type="button" className="btn btn-quiet" aria-controls={codeId} aria-expanded={expanded}
+        onClick={() => setExpanded(value => !value)}>{expanded ? '收起代码' : '展开代码 · ' + lines.length + ' 行'}</button>
+    </div> : null}
     <span role="status" className="managed-markdown-copy-status">{result === 'copied' ? '已复制' : result === 'failed' ? '复制失败，请选中内容后手动复制。' : ''}</span>
   </div>;
 }
@@ -100,9 +114,17 @@ const markdownComponents: Components = {
   table: ({ children }) => <div className="managed-markdown-table"><table>{children}</table></div>,
 };
 
+const MarkdownSource = memo(function MarkdownSource({ content }: { content: string }) {
+  return <Markdown remarkPlugins={markdownPlugins} components={markdownComponents} skipHtml
+    urlTransform={value => webLink(value) || (managedLocalResultPath(value) ? value : '')}>{content}</Markdown>;
+});
+
 export const AssistantMarkdown = memo(function AssistantMarkdown({ content }: { content: string }) {
+  const streaming = useContext(StreamingMarkdown);
+  const blocks = streaming && content.length > 256 ? splitMarkdownBlocks(content) : null;
   return <div className="managed-markdown">
-    <Markdown remarkPlugins={markdownPlugins} components={markdownComponents} skipHtml urlTransform={value => webLink(value) || (managedLocalResultPath(value) ? value : '')}>{content}</Markdown>
+    {blocks?.map((block, index) => <MarkdownSource key={index} content={block} />)
+      ?? <MarkdownSource content={content} />}
   </div>;
 });
 
@@ -296,11 +318,13 @@ export function ManagedResultContent({ result, fileIndex, resources, onOpenWorkf
 export function ManagedConversationPreview({ content, continuation, provider }: { content: string; continuation?: string | null; provider: string }) {
   return <article className="assistant managed-conversation-preview" aria-live="off">
     <strong className="managed-message-author">{provider} · 生成中</strong>
-    <AssistantMarkdown content={content} />
-    {continuation ? <>
-      <p className="managed-markdown-notice">中段将在回复完成后显示。</p>
-      <AssistantMarkdown content={continuation} />
-    </> : null}
+    <StreamingMarkdown.Provider value={true}>
+      <AssistantMarkdown content={content} />
+      {continuation ? <>
+        <p className="managed-markdown-notice">中段将在回复完成后显示。</p>
+        <AssistantMarkdown content={continuation} />
+      </> : null}
+    </StreamingMarkdown.Provider>
   </article>;
 }
 

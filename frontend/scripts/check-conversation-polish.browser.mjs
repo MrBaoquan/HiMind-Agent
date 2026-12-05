@@ -75,6 +75,7 @@ try{
  await turns.getByRole('button',{name:'更早的轮次',exact:true}).click();
  await turns.getByRole('button',{name:'产物 · 历史验收记录.md',exact:true}).click();
  await log.locator('.managed-artifact-reference[data-find-match=true]').getByText('历史验收记录.md',{exact:true}).waitFor();
+ assert.equal(await log.getByText('来源轮次不符.md',{exact:true}).count(),0);
  await shot('history-result-navigation');
  await jump.click();await jump.waitFor({state:'hidden'});
  checks.push('turn navigator opens the linked result directly in an earlier transcript page');

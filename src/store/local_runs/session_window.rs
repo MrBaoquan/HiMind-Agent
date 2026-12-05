@@ -6,6 +6,21 @@ use serde_json::json;
 const VISIBLE_TURN: &str = "NOT EXISTS(SELECT 1 FROM managed_session_reverted_turns r
     WHERE r.session_id=e.session_id AND r.turn_id=json_extract(e.payload_json,'$.turn_id'))";
 
+const ARTIFACT_EVENT: &str = "json_extract(e.payload_json,'$.event_type')='host.workflow_artifact'";
+const LINKED_ARTIFACT: &str = "e.provider_event_id GLOB 'host:workflow-artifact:*'
+    AND json_extract(e.payload_json,'$.provider_event_id')=e.provider_event_id
+    AND typeof(json_extract(e.payload_json,'$.payload.artifact.name'))='text'
+    AND length(trim(json_extract(e.payload_json,'$.payload.artifact.name')))>0
+    AND length(json_extract(e.payload_json,'$.payload.artifact.sha256'))=64
+    AND json_extract(e.payload_json,'$.payload.artifact.sha256') NOT GLOB '*[^a-f0-9]*'
+    AND EXISTS(SELECT 1 FROM managed_session_events m
+        WHERE m.session_id=e.session_id
+          AND m.sequence=json_extract(e.payload_json,'$.payload.message_sequence')
+          AND m.sequence<e.sequence
+          AND json_extract(m.payload_json,'$.turn_id')=json_extract(e.payload_json,'$.turn_id')
+          AND json_extract(m.payload_json,'$.runtime_provider')=json_extract(e.payload_json,'$.runtime_provider')
+          AND json_extract(m.payload_json,'$.provider_session_id')=json_extract(e.payload_json,'$.provider_session_id')
+          AND json_extract(m.payload_json,'$.event_type') IN ('message.user','message.assistant'))";
 pub(crate) struct HandoffSources {
     pub(crate) opening: Vec<(u64, String)>,
     pub(crate) evidence: Vec<(u64, Value)>,
@@ -147,7 +162,10 @@ impl LocalRunLedger {
         } else {
             position
         };
-        let visible = format!("e.session_id=?1 AND {VISIBLE_TURN}");
+        let visible = format!(
+            "e.session_id=?1 AND {VISIBLE_TURN}
+             AND (NOT coalesce({ARTIFACT_EVENT}, false) OR ({LINKED_ARTIFACT}))"
+        );
         let mut statement=transaction.prepare(&format!(
             "SELECT sequence,observed_at,payload_json FROM managed_session_events e
              WHERE {visible} AND sequence {comparison} ?2 AND sequence<=?3 ORDER BY sequence {order} LIMIT ?4"
@@ -267,22 +285,15 @@ impl LocalRunLedger {
         }
         let (event_predicate, content) = if query.is_some() {
             (
-                "json_extract(e.payload_json,'$.event_type') IN ('message.user','message.assistant')",
+                "json_extract(e.payload_json,'$.event_type') IN ('message.user','message.assistant')".to_owned(),
                 "json_extract(e.payload_json,'$.payload.content')",
             )
         } else {
             (
-                "(json_extract(e.payload_json,'$.event_type')='message.user'
-                  OR (json_extract(e.payload_json,'$.event_type')='host.workflow_artifact'
-                      AND e.provider_event_id GLOB 'host:workflow-artifact:*'
-                      AND length(json_extract(e.payload_json,'$.payload.artifact.sha256'))=64
-                      AND json_extract(e.payload_json,'$.payload.artifact.sha256') NOT GLOB '*[^a-f0-9]*'
-                      AND EXISTS(SELECT 1 FROM managed_session_events m
-                          WHERE m.session_id=e.session_id
-                            AND m.sequence=json_extract(e.payload_json,'$.payload.message_sequence')
-                            AND m.sequence<e.sequence
-                            AND json_extract(m.payload_json,'$.turn_id')=json_extract(e.payload_json,'$.turn_id')
-                            AND json_extract(m.payload_json,'$.event_type') IN ('message.user','message.assistant'))))",
+                format!(
+                    "(json_extract(e.payload_json,'$.event_type')='message.user'
+                     OR ({ARTIFACT_EVENT} AND {LINKED_ARTIFACT}))"
+                ),
                 "CASE WHEN json_extract(e.payload_json,'$.event_type')='message.user'
                       THEN json_extract(e.payload_json,'$.payload.content')
                       ELSE json_extract(e.payload_json,'$.payload.artifact.name') END",
@@ -428,15 +439,22 @@ mod tests {
         connection.execute(
             "INSERT INTO managed_session_events(session_id,sequence,provider_event_id,observed_at,payload_json)
              VALUES('managed:source',54,'question-54','1',?1)",
-            [json!({"event_type":"message.user","turn_id":"turn-54","payload":{"content":"核对交付"}}).to_string()],
+            [json!({"event_type":"message.user","turn_id":"turn-54","runtime_provider":"personal.codex","provider_session_id":"managed:source","provider_event_id":"question-54","payload":{"content":"核对交付"}}).to_string()],
         ).unwrap();
-        for (sequence, source, event_id) in [
-            (55, 54, "host:workflow-artifact:valid"),
-            (56, 53, "host:workflow-artifact:unrelated"),
-            (57, 54, "provider-claimed-artifact"),
+        for (sequence, source, event_id, provider_session) in [
+            (55, 54, "host:workflow-artifact:valid", "managed:source"),
+            (56, 53, "host:workflow-artifact:unrelated", "managed:source"),
+            (57, 54, "provider-claimed-artifact", "managed:source"),
+            (
+                58,
+                54,
+                "host:workflow-artifact:foreign",
+                "different-native-session",
+            ),
         ] {
             let event = json!({
-                "event_type":"host.workflow_artifact","turn_id":"turn-54",
+                "event_type":"host.workflow_artifact","turn_id":"turn-54","runtime_provider":"personal.codex",
+                "provider_session_id":provider_session,"provider_event_id":event_id,
                 "payload":{"message_sequence":source,"artifact":{"name":"验收结果.md","sha256":"a".repeat(64)}}
             });
             connection.execute(
@@ -454,6 +472,18 @@ mod tests {
         assert_eq!(turns["matches"][0]["snippet"], "验收结果.md");
         assert_eq!(turns["matches"][1]["sequence"], 54);
         assert_eq!(turns["matches"][1]["snippet"], "核对交付");
+        let window = ledger
+            .session_event_window("managed:source", 53, "after", 10)
+            .unwrap();
+        let sequences: Vec<_> = window["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|row| row["sequence"].as_u64().unwrap())
+            .collect();
+        assert_eq!(sequences, vec![54, 55]);
+        assert_eq!(window["has_more"], false);
+        assert_eq!(window["head_sequence"], 58);
         let text_search = ledger
             .search_session_messages("managed:source", Some("验收结果"), None, revision)
             .unwrap();

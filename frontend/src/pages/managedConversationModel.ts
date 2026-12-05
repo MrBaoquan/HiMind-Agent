@@ -31,6 +31,22 @@ export function boundedManagedEvents(current: ManagedEvent[], incoming: ManagedE
   return edge === 'older' ? merged.slice(0, MAX_MANAGED_EVENT_WINDOW) : merged.slice(-MAX_MANAGED_EVENT_WINDOW);
 }
 
+export async function submittedProviderRequest(session: string, request: string): Promise<string> {
+  // See session_service/requests.rs: receipt. Routed executor segments may use a different session ID.
+  const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(session + ':' + request));
+  return 'himind-' + Array.from(new Uint8Array(digest), byte => byte.toString(16).padStart(2, '0')).join('');
+}
+
+export function hasSubmittedMessageEvent(
+  submission: { session: string; after: number; providerRequest?: string; turn?: string | null },
+  events: readonly ManagedEvent[],
+) {
+  return events.some(({ session_id, sequence, event }) => {
+    if (session_id !== submission.session || sequence <= submission.after || event.event_type !== 'message.user') return false;
+    if (submission.providerRequest && event.payload.request_id) return event.payload.request_id === submission.providerRequest;
+    return Boolean(submission.turn && event.turn_id === submission.turn);
+  });
+}
 export function managedConversation(events: ManagedEvent[]) {
   let activeTurn = '';
   let outcome = '';
