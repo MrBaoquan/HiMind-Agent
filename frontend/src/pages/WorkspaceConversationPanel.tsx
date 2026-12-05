@@ -2,6 +2,7 @@ import { Fragment, useCallback, useEffect, useId, useLayoutEffect, useMemo, useR
 import { createPortal } from 'react-dom';
 import { useConversationSidebar } from '../components/ConversationSidebarContext';
 import { useNavigationPreference } from '../components/useNavigationPreference';
+import { useConversationIntentPrefetch } from './useConversationIntentPrefetch';
 import { Archive, ArrowDown, ArrowLeft, ArrowRight, ArrowUp, ChartPie, CornerDownRight, Check, ChevronDown, CircleAlert, Clock, FileCode2, Folder, ImagePlus, Info, LoaderCircle, MessageSquarePlus, MoreHorizontal, PanelLeft, PanelRight, Pencil, Pin, Plus, RotateCcw, Search, Shield, SlidersHorizontal, Square, Trash2, X } from 'lucide-react';
 import { agentApi, type AcpRuntimeProfile, type WorkspaceRegistryBinding } from '../services/agentApi';
 import { managedCreatableProviders, managedProviderNames, managedSessions, type ClaudeExecutionAccess, type CodexExecutionAccess, type NativeExecutionAccess, type ManagedCatalog, type ManagedEvent, type ManagedFileGrant, type ManagedFileReference, type ManagedFirstSubmission, type ManagedImageGrant, type ManagedPreview, type ManagedProvider, type ManagedReceipt, type ManagedSettings, type ManagedSession, type ManagedStatus, type ManagedTurnState, type ManagedInboxItem, type ManagedServiceCatalog } from '../services/managedSessions';
@@ -220,6 +221,7 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
   const [events, setEvents] = useState<ManagedEvent[]>([]);
   const recentWindows = useRef(new Map<string, CachedConversation>());
   const readingWindows = useRef(new Map<string, { revision: number; events: ManagedEvent[] }>());
+  const historyInvalidated = useRef<string | undefined>(undefined);
   const displayedRevision = useRef<{ session: string; revision: number } | undefined>(undefined);
   const [preview, setPreview] = useState<{ session: string; current: ManagedPreview } | null>(null);
   const [findSession, setFindSession] = useState('');
@@ -246,6 +248,7 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
   const targetSelectionHandled = useRef(Boolean(sidePane || initialDraft || initialSelection));
   const activeRef = useRef(active);
   activeRef.current = active;
+  const intentPrefetch = useConversationIntentPrefetch(projectId, active && !sidePane);
   useEffect(() => {
     if (!active || initialSessionId && !selected && !targetSelectionHandled.current) return;
     const owner = selected?.project_id || projectId;
@@ -1266,6 +1269,9 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
     const reading = uiState.current?.reading[selectedId];
     const anchor = reading?.follow === false ? reading.anchor : undefined;
     const cached = reading?.follow === false ? undefined : cache.get(selectedId);
+    const prefetched = intentPrefetch.take(selectedId, anchor);
+    const requireFreshTail = historyInvalidated.current === selectedId;
+    historyInvalidated.current = undefined;
     let retained = cached?.events ?? [];
     historyVersion.current += 1;
     historyMode.current = { session: selectedId, past: false };
@@ -1355,6 +1361,7 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
         if (displayed?.session === selectedId && revision > displayed.revision) {
           cache.delete(selectedId!);
           readingWindows.current.delete(selectedId!);
+          historyInvalidated.current = selectedId!;
           setEvents([]);
           setLoadedSession('');
           resetReadingAfterRevert(selectedId!);
@@ -1403,7 +1410,7 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
           if (anchor && !restorationAttempted) {
             // Seek before reading the tail. Reuse the saved window only once the
             // host confirms its history revision and the anchor is still visible.
-            const historical = await managedSessions.events(selectedId!, selectedId + ':' + Math.max(0, anchor - 24));
+            const historical = await readInitialWindow(anchor);
             if (cancelled) return;
             const revision = historical.history_revision ?? 0;
             if (revision < observedHistoryRevision) { delay = 60; return; }
@@ -1428,7 +1435,7 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
             readingWindows.current.delete(selectedId!);
             resetReadingAfterRevert(selectedId!);
           }
-          const result = await managedSessions.events(selectedId!, undefined, 'latest');
+          const result = await readInitialWindow(undefined, requireFreshTail || Boolean(anchor));
           if (cancelled) return;
           cursor = result.cursor;
           historyRevision = result.history_revision ?? 0;
@@ -1468,6 +1475,7 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
           if ((result.history_revision ?? 0) !== historyRevision) {
             cache.delete(selectedId!);
             readingWindows.current.delete(selectedId!);
+            historyInvalidated.current = selectedId!;
             setEvents([]);
             setLoadedSession('');
             resetReadingAfterRevert(selectedId!);
@@ -1518,6 +1526,27 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
           schedule(250);
         } else schedule(delay);
       }
+    }
+    let usedPrefetch = false;
+    async function readInitialWindow(anchorSequence?: number, force = false) {
+      if (!force && !usedPrefetch && prefetched && anchor === anchorSequence) {
+        usedPrefetch = true;
+        const page = await prefetched;
+        if (page && !cancelled && page.cursor.startsWith(selectedId! + ':')
+          && page.events.every(row => row.session_id === selectedId)) {
+          // Check the live ledger before displaying speculative content. An
+          // intervening rewind requires a fresh window, even for a recent row.
+          const confirmed = await managedSessions.events(selectedId!, page.cursor, 'after', anchorSequence ? 1 : 100);
+          if (!cancelled && confirmed.history_revision === page.history_revision
+            && confirmed.events.every(row => row.session_id === selectedId)) {
+            if (anchorSequence) return { ...page, has_more: confirmed.has_more || confirmed.events.length > 0, turn_state: confirmed.turn_state };
+            if (!confirmed.has_more) return { ...confirmed, events: boundedManagedEvents(page.events, confirmed.events, 'newer') };
+          }
+        }
+      }
+      return anchorSequence
+        ? managedSessions.events(selectedId!, selectedId + ':' + Math.max(0, anchorSequence - 24))
+        : managedSessions.events(selectedId!, undefined, 'latest');
     }
     // Reading can start immediately. A successful listener registration
     // triggers catch-up, closing the gap between the initial read and listen.
@@ -3813,6 +3842,12 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
       const title = rowTitle(summary);
       const project = placement === 'global' && session.project_id ? projectLabels?.get(session.project_id) : undefined;
       const isSelected = selectedId === session.session_id;
+      const reading = uiState.current?.reading[session.session_id];
+      const prefetchAnchor = reading?.follow === false ? reading.anchor : undefined;
+      const canPrefetch = active && !sidePane && !isSelected && !summary?.deleted && !deleted
+        && session.runtime_provider !== 'himind.builtin' && session.project_id === projectId
+        && paths.some(binding => binding.project_id === projectId
+          && conversationPathKey(binding.path) === conversationPathKey(session.workspace_ref));
       const row = workBySession.get(session.session_id);
       const work = row && !summary?.deleted ? conversationWorkStatus(row) : undefined;
       const endedWithUnread = work && row?.turn_state.outcome === 'turn.completed'
@@ -3824,6 +3859,13 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
       data-selected={Boolean(isSelected)} data-menu-open={menuSession?.session_id === session.session_id}>
       <button type="button" className="conversation-session-link" data-session-row={session.session_id} aria-pressed={Boolean(isSelected)}
         disabled={Boolean(busy && busy !== '发送消息')} onClick={() => { setRowMenu(null); if (openHistorySession(selection) && !historyCanDock) closeHistory(); }}
+        onPointerEnter={canPrefetch ? event => {
+          if (event.pointerType === 'mouse') intentPrefetch.hover(session.session_id, prefetchAnchor);
+        } : undefined}
+        onPointerLeave={intentPrefetch.cancelHover}
+        onPointerDown={canPrefetch ? event => {
+          if (event.button === 0) intentPrefetch.press(session.session_id, prefetchAnchor);
+        } : undefined}
         onContextMenu={event => { event.preventDefault(); openRowMenu(selection, event.currentTarget, { x: event.clientX, y: event.clientY }); }}
         onKeyDown={event => {
           if (event.nativeEvent.isComposing) return;

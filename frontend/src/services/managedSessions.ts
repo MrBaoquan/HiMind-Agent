@@ -466,7 +466,8 @@ export const managedSessions = {
     call<{ source_session_id: string; content: string }>('side-chat.result', { session_id, sequence }),
   resumeInbox: (session_id: string) => call<{ items: ManagedInboxItem[]; paused_reason?: string | null }>('inbox.resume', { session_id }),
   steer: (session_id: string, content: string, request_id: string, expected_turn_id: string) => call<ManagedReceipt>('steer', { session_id, content, request_id, expected_turn_id }),
-  events: (session_id: string, cursor?: string, direction: 'after' | 'before' | 'latest' = 'after') => call<ManagedEventPage>('events', { session_id, cursor, direction, limit: 100 }),
+  events: (session_id: string, cursor?: string, direction: 'after' | 'before' | 'latest' = 'after', limit = 100) =>
+    call<ManagedEventPage>('events', { session_id, cursor, direction, limit }),
   searchMessages: (project_id: string, query: string, before?: number) => call<ManagedMessageMatches>('messages.search', { project_id, query, before }),
   searchAllMessages: (query: string, before?: number) => call<ManagedMessageMatches>('messages.search', { all_projects: true, query, before }),
   searchSessionMessages: (session_id: string, query: string, history_revision: number, before?: number) =>
