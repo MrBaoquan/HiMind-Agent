@@ -91,6 +91,7 @@ mod session_request_results;
 mod session_result_catalog;
 pub(crate) mod session_segments;
 mod session_service_routes;
+mod session_usage;
 mod session_window;
 mod session_work_catalog;
 pub(crate) mod weixin_interrupt_grants;
@@ -2302,6 +2303,7 @@ fn initialize_schema(connection: &Connection) -> Result<(), Box<dyn Error>> {
     connection.execute_batch(mission_proposals::SCHEMA)?;
     connection.execute_batch(workflow_executor::SCHEMA)?;
     connection.execute_batch(personal_chat_selection::SCHEMA)?;
+    connection.execute_batch(session_usage::SCHEMA)?;
 
     let migration_applied: bool = connection.query_row(
         "SELECT EXISTS(

@@ -288,6 +288,11 @@ struct Record {
 enum Job {
     Record(Record),
     Observation(ObservationJob),
+    ConversationTiming {
+        destination: Arc<Destination>,
+        sample: super::conversation_timing::Sample,
+        created: Instant,
+    },
     #[cfg(test)]
     Barrier(mpsc::Sender<()>),
 }
@@ -376,6 +381,7 @@ fn process(job: Job, counters: &Counters) {
     let created = match &job {
         Job::Record(record) => record.created,
         Job::Observation(job) => job.created,
+        Job::ConversationTiming { created, .. } => *created,
         #[cfg(test)]
         Job::Barrier(done) => {
             let _ = done.send(());
@@ -404,6 +410,20 @@ fn process(job: Job, counters: &Counters) {
                 .map(|()| true)
             }
             Job::Observation(job) => process_observation(job, counters),
+            Job::ConversationTiming {
+                destination,
+                sample,
+                ..
+            } => {
+                let ledger = crate::store::local_runs::LocalRunLedger::new_best_effort(
+                    destination
+                        .home
+                        .join(crate::store::local_runs::LOCAL_RUN_DB_FILE),
+                );
+                ledger
+                    .record_conversation_timing(&sample)
+                    .map_err(|_| io::Error::other("conversation_timing_persistence_failed"))
+            }
             #[cfg(test)]
             Job::Barrier(_) => unreachable!(),
         }
@@ -477,6 +497,23 @@ pub(super) fn trace(destination: Option<Arc<Destination>>, trace: Option<Trace>)
         Kind::Trace,
         &serde_json::json!({"trace":trace,"persistence":diagnostics()}),
     );
+}
+
+pub(super) fn conversation_timing(
+    destination: Option<Arc<Destination>>,
+    sample: super::conversation_timing::Sample,
+) {
+    if let (Some(destination), Some(writer)) = (destination, WRITER.get().and_then(Option::as_ref))
+    {
+        writer.submit_job(
+            Job::ConversationTiming {
+                destination,
+                sample,
+                created: Instant::now(),
+            },
+            &COUNTERS,
+        );
+    }
 }
 
 /// Native usage aggregates retain their exact numeric fields. Oversize names

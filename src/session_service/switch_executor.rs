@@ -843,6 +843,9 @@ pub(super) fn invoke(operation: &str, value: &Value) -> ServiceResult<Value> {
     }
     if operation == "managed_get" {
         let mut result = routed(operation, root, &active, value)?;
+        if let Some((created, activity)) = ledger.conversation_dates(root)? {
+            result["dates"] = json!({"created_at":created,"last_activity_at":activity});
+        }
         let pending = ledger.session_switch(root)?;
         result["service_accepted_request"] = json!(ledger.session_service_accepted_request(root)?);
         let provider = result["session"]["runtime_provider"]

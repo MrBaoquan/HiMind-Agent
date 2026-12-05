@@ -8,6 +8,7 @@
 
 pub(crate) mod access_policy;
 mod connection_control;
+pub(crate) mod conversation_timing;
 mod downstream;
 mod persistence;
 mod request_guard;
@@ -1171,12 +1172,19 @@ fn capability_observation_key(binding: &GatewayBinding) -> (String, String) {
 fn conversation_request_has_image(binding: &GatewayBinding, request: &Value) -> bool {
     binding.client == crate::session_service::service_routes::CLIENT_ID
         && ["input", "messages"].into_iter().any(|field| {
-            request[field].as_array().into_iter().flatten()
+            request[field]
+                .as_array()
+                .into_iter()
+                .flatten()
                 .rfind(|message| message["role"] == "user")
                 .is_some_and(|message| {
-                    message["content"].as_array().into_iter().flatten().any(|part| {
-                        matches!(part["type"].as_str(), Some("input_image" | "image_url"))
-                    })
+                    message["content"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .any(|part| {
+                            matches!(part["type"].as_str(), Some("input_image" | "image_url"))
+                        })
                 })
         })
 }
@@ -1186,7 +1194,11 @@ fn observe_accepted_conversation_image(binding: &GatewayBinding, body: &[u8]) {
         && serde_json::from_slice::<Value>(body)
             .is_ok_and(|request| conversation_request_has_image(binding, &request))
     {
-        persistence::observation_success(&binding.exposed_model, &binding.protocol, "user_image_accepted");
+        persistence::observation_success(
+            &binding.exposed_model,
+            &binding.protocol,
+            "user_image_accepted",
+        );
     }
 }
 
@@ -2176,7 +2188,8 @@ fn forward(
             crate::app::responses_media::normalize_conversation_request(request)
         } else {
             crate::app::responses_media::normalize_request(request)
-        }.map_err(|error| media_normalize_error(stream, &error))?;
+        }
+        .map_err(|error| media_normalize_error(stream, &error))?;
         if normalized.stats.images_total > 0 {
             persistence::event(GatewayEvent::MediaNormalized);
         }
@@ -2439,6 +2452,17 @@ fn forward(
 
     // 流式：长度不可知，用 `Connection: close` 结束，客户端按 EOF 收尾。
     if streaming {
+        if kind == "openai-responses"
+            && response_binding.protocol == "openai-responses"
+            && response_binding.client == crate::session_service::service_routes::CLIENT_ID
+        {
+            if let Some(observation) = conversation_timing::Observation::from_headers(
+                &head.headers,
+                &response_binding.upstream_model,
+            ) {
+                request_runtime::observe_conversation(observation);
+            }
+        }
         let mut content_sanitizer = ReasoningTagSanitizer::default();
         let mut scanner = StreamScanner::new(response_binding.protocol.clone());
         let complete = relay_stream(
@@ -2466,7 +2490,8 @@ fn forward(
         if complete {
             record_successful_responses_fallbacks(response_binding, learned_features);
             observe_accepted_conversation_image(
-                response_binding, final_request_body.as_deref().unwrap_or(&outgoing_body),
+                response_binding,
+                final_request_body.as_deref().unwrap_or(&outgoing_body),
             );
         }
         let usage = scanner.usage;
@@ -2537,9 +2562,13 @@ fn forward(
         {
             record_successful_responses_fallbacks(response_binding, learned_features);
         }
-        if parsed.as_ref().is_ok_and(|value| value["status"] == "completed") {
+        if parsed
+            .as_ref()
+            .is_ok_and(|value| value["status"] == "completed")
+        {
             observe_accepted_conversation_image(
-                response_binding, final_request_body.as_deref().unwrap_or(&outgoing_body),
+                response_binding,
+                final_request_body.as_deref().unwrap_or(&outgoing_body),
             );
         }
         let usage = parsed
@@ -3096,7 +3125,12 @@ fn forward_responses_translated(
     }
     if prepared_candidates.is_empty() {
         if preparation_error == crate::session_service::service_routes::IMAGE_NOT_SUPPORTED {
-            let _ = write_json_error(stream, 400, "himind_image_input_unsupported", &preparation_error);
+            let _ = write_json_error(
+                stream,
+                400,
+                "himind_image_input_unsupported",
+                &preparation_error,
+            );
             return Err(GatewayError::Answered);
         }
         return Err(translate_error(stream, &preparation_error));
@@ -3173,7 +3207,8 @@ fn forward_responses_translated(
             return Ok(());
         }
         if matches!(status.as_u16(), 400 | 422)
-            || (status.as_u16() == 415 && binding.client == crate::session_service::service_routes::CLIENT_ID)
+            || (status.as_u16() == 415
+                && binding.client == crate::session_service::service_routes::CLIENT_ID)
         {
             let request = if binding.client == crate::session_service::service_routes::CLIENT_ID {
                 serde_json::from_str::<Value>(sent_body).unwrap_or_default()
@@ -3283,7 +3318,10 @@ fn forward_responses_translated(
         }
     };
     let chat: Value = serde_json::from_slice(&raw).unwrap_or_else(|_| json!({}));
-    if chat["choices"].as_array().is_some_and(|choices| !choices.is_empty()) {
+    if chat["choices"]
+        .as_array()
+        .is_some_and(|choices| !choices.is_empty())
+    {
         observe_accepted_conversation_image(binding, sent_body.as_bytes());
     }
     let mut translated = crate::app::responses_chat::response_to_responses(&chat, &display_model);
@@ -3591,7 +3629,12 @@ fn normalize_compatibility_candidate(
         &protocol, request, client, &provider, model_rule,
     )
     .map_err(|error| {
-        if conversation_image && matches!(error.feature, crate::app::ai_compatibility::CompatibilityFeature::UserInputImage) {
+        if conversation_image
+            && matches!(
+                error.feature,
+                crate::app::ai_compatibility::CompatibilityFeature::UserInputImage
+            )
+        {
             crate::session_service::service_routes::IMAGE_NOT_SUPPORTED.into()
         } else {
             error.message
@@ -3614,10 +3657,17 @@ fn compatibility_normalize_error(
     error: &crate::app::ai_compatibility::CompatibilityNormalizationError,
 ) -> GatewayError {
     if binding.client == crate::session_service::service_routes::CLIENT_ID
-        && matches!(error.feature, crate::app::ai_compatibility::CompatibilityFeature::UserInputImage)
+        && matches!(
+            error.feature,
+            crate::app::ai_compatibility::CompatibilityFeature::UserInputImage
+        )
     {
-        let _ = write_json_error(stream, 400, "himind_image_input_unsupported",
-            crate::session_service::service_routes::IMAGE_NOT_SUPPORTED);
+        let _ = write_json_error(
+            stream,
+            400,
+            "himind_image_input_unsupported",
+            crate::session_service::service_routes::IMAGE_NOT_SUPPORTED,
+        );
         return GatewayError::Answered;
     }
     persistence::event(GatewayEvent::CompatibilityRejected);
@@ -3759,16 +3809,24 @@ fn write_upstream_compatibility_diagnostic(
     } = input;
     if conversation_request_has_image(binding, request)
         && serde_json::from_slice::<Value>(upstream_body).is_ok_and(|error| {
-            crate::session_service::runtime::codex_images::definite_rejection(Some(status.as_u16()), &error)
+            crate::session_service::runtime::codex_images::definite_rejection(
+                Some(status.as_u16()),
+                &error,
+            )
         })
     {
-        persistence::observation_success(&binding.exposed_model, &binding.protocol, "user_image_unsupported");
+        persistence::observation_success(
+            &binding.exposed_model,
+            &binding.protocol,
+            "user_image_unsupported",
+        );
         return write_json_error(
             stream,
             status.as_u16(),
             "himind_image_input_unsupported",
             crate::session_service::service_routes::IMAGE_NOT_SUPPORTED,
-        ).map_err(|_| GatewayError::Answered);
+        )
+        .map_err(|_| GatewayError::Answered);
     }
     let upstream_text = String::from_utf8_lossy(upstream_body);
     let gateway_request_id = current_request_id();
@@ -4644,7 +4702,8 @@ fn write_upstream_not_found_diagnostic(
     upstream_status: u16,
     raw: &[u8],
 ) -> Result<(), GatewayError> {
-    if binding.client == crate::session_service::service_routes::CLIENT_ID && upstream_status == 404 {
+    if binding.client == crate::session_service::service_routes::CLIENT_ID && upstream_status == 404
+    {
         return write_json_error(
             stream,
             404,

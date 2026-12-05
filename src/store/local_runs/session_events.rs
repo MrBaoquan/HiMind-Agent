@@ -9,6 +9,22 @@ pub(crate) struct ManagedHistoryEntry {
 }
 
 impl LocalRunLedger {
+    pub(crate) fn conversation_dates(
+        &self,
+        id: &str,
+    ) -> Result<Option<(String, String)>, Box<dyn Error>> {
+        Ok(self
+            .connection()?
+            .query_row(
+                "SELECT created_at, updated_at FROM managed_sessions WHERE session_id=?1
+             AND NOT EXISTS(SELECT 1 FROM managed_personal_chat_profiles WHERE session_id=?1)
+             AND NOT EXISTS(SELECT 1 FROM managed_session_segments WHERE internal_id=?1)",
+                [id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?)
+    }
+
     pub(crate) fn latest_session_context_usage(
         &self,
         reference: &crate::session_service::runtime::control::SessionRuntimeReference,
@@ -17,10 +33,15 @@ impl LocalRunLedger {
         let payload: Option<String> = self
             .connection()?
             .query_row(
-                "SELECT payload_json FROM managed_session_events WHERE session_id=?1
-             AND json_extract(payload_json,'$.event_type')=?2
-             ORDER BY sequence DESC LIMIT 1",
-                params![reference.session_id, CONTEXT_USAGE_EVENT],
+                "SELECT payload_json FROM managed_session_events e WHERE session_id=?1
+                 AND json_extract(payload_json,'$.event_type')=?2
+                 AND json_extract(payload_json,'$.runtime_provider')=?3
+                 AND json_extract(payload_json,'$.provider_session_id')=?4
+                 AND NOT EXISTS(SELECT 1 FROM managed_session_reverted_turns r
+                   WHERE r.session_id=e.session_id AND r.turn_id=json_extract(e.payload_json,'$.turn_id'))
+                 ORDER BY sequence DESC LIMIT 1",
+                params![reference.session_id, CONTEXT_USAGE_EVENT,
+                    reference.runtime_provider, reference.provider_session_id],
                 |row| row.get(0),
             )
             .optional()?;

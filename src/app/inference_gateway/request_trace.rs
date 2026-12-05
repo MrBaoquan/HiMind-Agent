@@ -118,6 +118,8 @@ pub(super) struct Trace {
     first_upstream_body_byte_ms: Option<u64>,
     ttft_ms: Option<u64>,
     buffered_response_complete_ms: Option<u64>,
+    #[serde(skip)]
+    conversation: Option<super::conversation_timing::Observation>,
 }
 
 pub(super) fn millis(duration: Duration) -> u64 {
@@ -148,6 +150,7 @@ impl Trace {
             first_upstream_body_byte_ms: None,
             ttft_ms: None,
             buffered_response_complete_ms: None,
+            conversation: None,
         }
     }
 
@@ -157,6 +160,32 @@ impl Trace {
 
     pub(super) fn request_id(&self) -> String {
         self.request_id.clone()
+    }
+
+    pub(super) fn observe_conversation(
+        &mut self,
+        observation: super::conversation_timing::Observation,
+    ) {
+        self.conversation = Some(observation);
+    }
+
+    pub(super) fn conversation_sample(&self) -> Option<super::conversation_timing::Sample> {
+        if self.outcome != Outcome::Completed
+            || self.status != Some(200)
+            || self.collection_losses > 0
+            || self.omitted_attempts > 0
+        {
+            return None;
+        }
+        let [attempt] = self.attempts.as_slice() else {
+            return None;
+        };
+        if attempt.status != Some(200) || attempt.error.is_some() {
+            return None;
+        }
+        self.conversation
+            .as_ref()?
+            .finish(&self.request_id, attempt.admitted_ms)
     }
 
     pub(super) fn route(&mut self, identity: &str, cooling: bool) {
@@ -409,8 +438,12 @@ impl Trace {
     }
 
     pub(super) fn content(&mut self, protocol: &str, event_kind: &str, value: &serde_json::Value) {
+        let now = millis(self.started.elapsed());
         if self.ttft_ms.is_none() && has_content_delta(protocol, event_kind, value) {
-            self.ttft_ms = Some(millis(self.started.elapsed()));
+            self.ttft_ms = Some(now);
+        }
+        if let Some(observation) = &mut self.conversation {
+            observation.event(event_kind, value, now);
         }
     }
 

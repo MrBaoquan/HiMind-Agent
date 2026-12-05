@@ -163,6 +163,7 @@ export type ManagedQuestionRequest = {
 export type ManagedStatus = {
   service_accepted_request?: string | null;
   session: ManagedSession;
+  dates?: { created_at: string; last_activity_at: string };
   executor?: ManagedExecutorRecord;
   executor_switch?: { available: boolean; pending: ExecutorSwitchSelection | null; segments: {
     number: number; provider: ManagedProvider; native_session_id: string; executor: ManagedExecutorBinding | null;
@@ -196,6 +197,19 @@ export type ExecutorSwitchPreview = {
 };
 export type ManagedAcpCommand = { name: string; description: string; argument_hint?: string | null; revision: string };
 export type ManagedContextUsage = { used_tokens: number; window_tokens: number | null };
+export type ManagedTokenUsage = {
+  requests: number; input: number; output: number;
+  cache_read: number | null; cache_write: number | null; reasoning: number | null;
+};
+export type ManagedConversationUsage = {
+  context: ManagedContextUsage | null;
+  tokens: { source: 'personal.codex'; turn: ManagedTokenUsage | null; session: ManagedTokenUsage | null };
+  performance?: {
+    latest_first_output: { ms: number; model: string } | null;
+    latest_speed: { tps: number; model: string } | null;
+    average_speed: { tps: number; samples: number } | null;
+  };
+};
 export type ManagedDelivery = { completed: boolean; completed_at?: string; summary?: string | null };
 export type ManagedFileReference = { path: string; identity: string };
 export type WorkspaceDirectoryEntry = { name: string; path: string; directory: boolean };
@@ -346,6 +360,7 @@ export const managedSessions = {
     call('service.apply', { session_id, item_id, revision }),
   onServiceDirectoryChange: (refresh: () => void) => listen('himind:ai-service-directory-changed', refresh),
   contextUsage: (session_id: string) => call<{ usage: ManagedContextUsage | null }>('commands.context', { session_id }),
+  conversationUsage: (session_id: string) => call<ManagedConversationUsage>('usage.read', { session_id }),
   compact: (session_id: string, request_id: string, history_revision?: number) =>
     call<ManagedReceipt>('commands.compact', { session_id, request_id, history_revision }),
   acpCommands: (session_id: string) => call<ManagedAcpCommand[]>('commands.acp.list', { session_id }),

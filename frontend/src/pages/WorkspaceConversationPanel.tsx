@@ -49,6 +49,7 @@ import { ConversationDiffDraft } from './ConversationDiffDraft';
 import { formatReviewMessage, maxDiffComments, parseDiffComments, parseWebComments,
   type DiffComment, type DiffCommentAnchor, type WebComment } from './conversationReviewComments';
 import { ManagedConversationSettings } from './ManagedConversationSettings';
+import { ConversationUsage } from './ConversationUsage';
 import { ManagedConversationHandoff } from './ManagedConversationHandoff';
 import { ManagedWorkflowArtifactPicker } from './ManagedWorkflowArtifactPicker';
 import { conversationPathKey } from './conversationWorkspaceTarget';
@@ -326,6 +327,7 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
   const reconcilingRequests = useRef(new Set<string>());
   const [contextReadback, setContextReadback] = useState<{ session: string; text: string } | null>(null);
   const [contextFiles, setContextFiles] = useState<{ session: string; workspace: string; files: string[] }>();
+  const [contextOpenFor, setContextOpenFor] = useState<string>();
   const contextFilesRevision = useRef(0);
   const contextReadSequence = useRef(0);
   const [retryChoice, setRetryChoice] = useState('');
@@ -3739,7 +3741,7 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
     </span>)}
   </div> : null;
   const settingsPanel = selected && toolSettingsOpen ? <ManagedConversationSettings id={settingsId} headingId={settingsHeadingId} key={selectedId} session={selected}
-    capabilities={capabilities} executor={status?.session.session_id === selectedId ? status.executor : undefined}
+    capabilities={capabilities} executor={scopedStatus?.executor} dates={scopedStatus?.dates}
     onModelApplied={value => { rememberSessionModel(value.session_id, value.runtime_provider, value.current_model_id ?? ''); storeComposerModelSettings(value); }}
     onClose={closeSessionSettings} /> : null;
   const retryCatalog = () => { setIssue(null); setReload(value => value + 1); };
@@ -4643,9 +4645,13 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
               /> : null}
             {selectedGrant ? <small>{selectedGrant.writable ? '可修改' : '只读'} · {selectedGrant.files.length} 个文件</small> : null}
             <div className="conversation-composer-models">
-            {historyReady && !retired ? <ConversationToolbarMenu label="上下文" icon={<ChartPie size={14} aria-hidden="true" />}
-              kind="context" value="" onOpen={() => void readContextFiles()}>
+            {historyReady && !retired ? <ConversationToolbarMenu key={selectedId} label="上下文" icon={<ChartPie size={14} aria-hidden="true" />}
+              kind="context" value="" onOpen={() => { setContextOpenFor(selectedId); void readContextFiles(); }}
+              onClose={() => setContextOpenFor(undefined)}>
               {close => <>
+                {contextOpenFor === selectedId && selectedId ? <ConversationUsage session={selectedId}
+                  refresh={JSON.stringify([selected.runtime_provider, scopedStatus?.history_revision,
+                    scopedStatus?.turn_state?.turn_id, scopedStatus?.turn_state?.outcome])} /> : null}
                 <p className="conversation-toolbar-note" title={selected.workspace_ref || undefined}>{directoryName(selected.workspace_ref) || '会话工作区'}</p>
                 {selectedFileReferences.map(file => <p className="conversation-toolbar-note" key={file.identity} title={file.path}>{file.path}</p>)}
                 {selectedImages.length ? <p className="conversation-toolbar-note">{selectedImages.length} 张图片</p> : null}
@@ -4659,9 +4665,6 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
                 </> : null}
                 {executorOptions?.pending || readCompactionContext() ? <button type="button" className="conversation-toolbar-option"
                   onClick={() => { close(); setHandoffCompaction(false); setHandoffBoundary(undefined); setHandoffSource(selected.session_id); }}>查看交接</button> : null}
-                {scopedStatus?.native_commands?.includes('context') && selectedId
-                  ? <button type="button" className="conversation-toolbar-option" onClick={() => { close(); void readContextUsage(selectedId); }}>读取执行器用量</button>
-                  : <p className="conversation-toolbar-note">上下文用量未知</p>}
               </>}
             </ConversationToolbarMenu> : null}
             {composerProvider === 'personal.codex' && selected.workspace_ref

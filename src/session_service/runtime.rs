@@ -21,6 +21,7 @@ pub(crate) mod codex_models;
 mod codex_questions;
 pub(crate) mod codex_rpc;
 pub(crate) mod codex_skills;
+pub(crate) mod codex_usage;
 pub(crate) mod control;
 pub(crate) mod controller;
 pub(crate) mod deepseek_harness;

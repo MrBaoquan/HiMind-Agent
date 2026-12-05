@@ -817,6 +817,15 @@ if (new URLSearchParams(location.search).has('context-preview')) {
     sessionStorage.setItem('fixture-context-reads', JSON.stringify([...reads, id]));
     return { usage: { used_tokens: 8240, window_tokens: 128000 } };
   };
+  managedSessions.conversationUsage = async id => {
+    const { usage } = await managedSessions.contextUsage(id);
+    const turn = { requests: 2, input: 13, output: 7, cache_read: 3, cache_write: null, reasoning: 1 };
+    return { context: usage, tokens: { source: 'personal.codex', turn,
+      session: { ...turn, requests: 4, input: 112, output: 29, cache_read: 3 } },
+      performance: { latest_first_output: { ms: 245, model: 'fixture-codex-model' },
+        latest_speed: { tps: 24.5, model: 'fixture-codex-model' },
+        average_speed: { tps: 23, samples: 3 } } };
+  };
 }
 if (sideChatPreview) {
   managedSessions.createSideChat = async (id, request) => {
@@ -882,6 +891,9 @@ managedSessions.stopBackgroundActivity = async (id, processId, snapshot) => {
 };
 managedSessions.get = async id => ({
   session: backend.sessions.find(session => session.session_id === id)!,
+  ...(new URLSearchParams(location.search).has('context-preview') ? {
+    dates: { created_at: '1794982000', last_activity_at: '1794982081' },
+  } : {}),
   executor: fixtureExecutor(id),
   deleted: Boolean(backend.organization?.[id]?.deleted),
   history_revision: Number(JSON.parse(sessionStorage.getItem('fixture-applied-revert') || 'null')?.session_id === id),

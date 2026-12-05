@@ -1219,6 +1219,14 @@ button.conversation-toolbar-option:is(:hover, :focus-visible, [aria-pressed="tru
 .conversation-toolbar-option-copy small, .conversation-toolbar-note { color: var(--text-muted); line-height: 1.4; font-size: 11px; }
 .conversation-toolbar-option[data-permission="full_access"] strong { color: var(--danger); }
 .conversation-toolbar-note { margin: 3px 2px 0; padding: 6px; border-top: 1px solid var(--border); overflow-wrap: anywhere; }
+.conversation-usage { display: grid; gap: 8px; padding: 5px 8px; font-size: 12px; }
+.conversation-usage section { display: grid; gap: 3px; }
+.conversation-usage h4 { margin: 0; font: inherit; font-weight: 600; }
+.conversation-usage small { color: var(--text-muted); font-size: 11px; }
+.conversation-usage-facts { display: grid; gap: 3px; margin: 0; }
+.conversation-usage-facts > div { display: flex; justify-content: space-between; gap: 8px; }
+.conversation-usage-facts dt { color: var(--text-muted); }
+.conversation-usage-facts dd { margin: 0; text-align: end; font-variant-numeric: tabular-nums; }
 .conversation-toolbar-secondary { margin-top: 3px; border-top: 1px solid var(--border); color: var(--text-muted); }
 @container conversation-content (max-width: 345px) {
   .conversation-toolbar-menu.is-permission > summary > span { display: none; }
