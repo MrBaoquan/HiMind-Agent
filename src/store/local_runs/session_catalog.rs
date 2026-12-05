@@ -662,7 +662,9 @@ impl LocalRunLedger {
 }
 
 fn organization_idle(tx: &rusqlite::Transaction<'_>, id: &str) -> Result<bool, Box<dyn Error>> {
-    if crate::session_service::runtime::codex_images::has_active_draft(id)? {
+    if super::session_image_drafts::exists(tx, id)?
+        || crate::session_service::runtime::codex_images::has_active_draft(id)?
+    {
         return Ok(false);
     }
     let state = session_window::turn_state(tx, id, session_window::head(tx, id)?)?;

@@ -69,7 +69,24 @@ if (conversationServicePreview) {
     sessionStorage.setItem('fixture-service-settings', JSON.stringify({ aiTab, field }));
   };
 }
-const pastedImages = new Map<string, string>();
+const imageStorage = 'fixture-unsent-image-drafts';
+type ImageDraft = Awaited<ReturnType<typeof managedSessions.pasteImage>> & { session: string };
+const imageDrafts: Record<string, ImageDraft> = JSON.parse(sessionStorage.getItem(imageStorage) || '{}');
+const pastedImages = new Map(Object.values(imageDrafts).map(image => [image.id, image.session]));
+function rememberFixtureImage(session: string, grant: Omit<ImageDraft, 'session'>) {
+  pastedImages.set(grant.id, session);
+  imageDrafts[grant.id] = { ...grant, session };
+  sessionStorage.setItem(imageStorage, JSON.stringify(imageDrafts));
+  return grant;
+}
+function forgetFixtureImage(id: string) {
+  pastedImages.delete(id);
+  delete imageDrafts[id];
+  sessionStorage.setItem(imageStorage, JSON.stringify(imageDrafts));
+}
+managedSessions.listDraftImages = async session => ({
+  images: Object.values(imageDrafts).filter(image => image.session === session),
+});
 function recordImageAction(action: 'issued' | 'consumed' | 'released' | 'replaced', session: string, grant: string) {
   const actions = JSON.parse(sessionStorage.getItem('fixture-v03-image-actions') || '[]');
   sessionStorage.setItem('fixture-v03-image-actions', JSON.stringify([...actions, { action, session, grant }]));
@@ -1016,7 +1033,7 @@ managedSessions.selectImage = async id => {
   if (new URLSearchParams(location.search).has('image-error')) throw new Error('CODEX_IMAGE_OUTSIDE_WORKSPACE');
   if (new URLSearchParams(location.search).has('image-cancel')) return null;
   const grant = { id: crypto.randomUUID(), name: 'diagram.png' };
-  pastedImages.set(grant.id, id);
+  rememberFixtureImage(id, grant);
   sessionStorage.setItem('fixture-last-selected-image-grant', grant.id);
   return grant;
 };
@@ -1025,7 +1042,7 @@ managedSessions.releaseImage = async (_id, grant) => {
   released.push(grant);
   sessionStorage.setItem('fixture-released-image-grants', JSON.stringify(released));
   if (pastedImages.get(grant) === _id) {
-    pastedImages.delete(grant);
+    forgetFixtureImage(grant);
     recordImageAction('released', _id, grant);
   }
   return { released: true };
@@ -1035,9 +1052,8 @@ managedSessions.restoreImage = async ({ session_id, item_id, revision }) => {
   if (item?.state !== 'failed' || !item.image_recoverable) throw new Error('CODEX_IMAGE_SELECTION_EXPIRED');
   return Array.from({ length: item.image_count ?? 1 }, () => {
     const id = crypto.randomUUID();
-    pastedImages.set(id, session_id);
     recordImageAction('issued', session_id, id);
-    return { id, name: '截图.png', preview_url: imageRecoveryPreview };
+    return rememberFixtureImage(session_id, { id, name: '截图.png', preview_url: imageRecoveryPreview });
   });
 };
 managedSessions.pasteImage = async (session, file) => {
@@ -1051,9 +1067,8 @@ managedSessions.pasteImage = async (session, file) => {
     reader.readAsDataURL(file);
   });
   const id = crypto.randomUUID();
-  pastedImages.set(id, session);
   recordImageAction('issued', session, id);
-  return { id, name: file.type === 'image/png' ? '截图.png' : '截图.jpg', preview_url };
+  return rememberFixtureImage(session, { id, name: file.type === 'image/png' ? '截图.png' : '截图.jpg', preview_url });
 };
 managedSessions.send = async (id, content, request, grant, imageGrantIds = [], model, files, skills, _provider, effort) => {
   const lifecycle: string[] = JSON.parse(sessionStorage.getItem('fixture-model-lifecycle') || '[]');
@@ -1068,7 +1083,7 @@ managedSessions.send = async (id, content, request, grant, imageGrantIds = [], m
     if (!existing && imageGrantIds.length) {
       if (imageGrantIds.some(grantId => pastedImages.get(grantId) !== id)) throw new Error('CODEX_IMAGE_SELECTION_EXPIRED');
       for (const grantId of imageGrantIds) {
-        pastedImages.delete(grantId);
+        forgetFixtureImage(grantId);
         recordImageAction('consumed', id, grantId);
       }
     }
@@ -1109,7 +1124,7 @@ managedSessions.send = async (id, content, request, grant, imageGrantIds = [], m
   if (isV03 && imageGrantIds.length) {
     if (imageGrantIds.some(grantId => pastedImages.get(grantId) !== id)) throw new Error('CODEX_IMAGE_GRANT_INVALID');
     for (const grantId of imageGrantIds) {
-      pastedImages.delete(grantId);
+      forgetFixtureImage(grantId);
       recordImageAction('consumed', id, grantId);
     }
   }

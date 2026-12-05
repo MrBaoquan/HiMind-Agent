@@ -1119,7 +1119,7 @@ impl LocalRunLedger {
             content,
             model_id,
             context,
-            || Ok(None),
+            |_| Ok(None),
         )
     }
 
@@ -1131,7 +1131,7 @@ impl LocalRunLedger {
         content: &str,
         model_id: Option<&str>,
         context: &Value,
-        new_image: impl FnOnce() -> StoreResult<Option<String>>,
+        new_image: impl FnOnce(&rusqlite::Connection) -> StoreResult<Option<String>>,
     ) -> StoreResult<(bool, ManagedSessionInboxItem)> {
         validate_input(
             session_id,
@@ -1288,7 +1288,7 @@ impl LocalRunLedger {
             )?;
         }
         if !image_grants.is_empty() {
-            let image = new_image()?.ok_or("CODEX_IMAGE_SELECTION_EXPIRED")?;
+            let image = new_image(&transaction)?.ok_or("CODEX_IMAGE_SELECTION_EXPIRED")?;
             if image.is_empty() || image.len() > image_grants.len() * 384 * 1024 {
                 return Err("CODEX_IMAGE_INVALID".into());
             }
@@ -1296,8 +1296,14 @@ impl LocalRunLedger {
                 "INSERT INTO managed_session_inbox_images(item_id,encrypted_image) VALUES(?1,?2)",
                 params![item_id, image],
             )?;
-            if image_grants.len() > 1 {
-                for grant in image_grants {
+            let draft_session = super::session_segments::segment_root(&transaction, session_id)?;
+            for grant in &image_grants {
+                super::session_image_drafts::remove(
+                    &transaction,
+                    draft_session.as_deref().unwrap_or(session_id),
+                    grant,
+                )?;
+                if image_grants.len() > 1 {
                     transaction.execute(
                         "INSERT INTO managed_session_inbox_image_grants(grant_id,item_id) VALUES(?1,?2)",
                         params![grant, item_id],
@@ -1798,6 +1804,84 @@ mod tests {
         (ledger, root)
     }
 
+    #[test]
+    fn encrypted_image_drafts_reopen_and_transfer_only_on_committed_admission() {
+        let (ledger, root) = fixture();
+        let session = "managed:fixture";
+        let grant = "ed401a2a-c746-4cea-ba06-a4fe6dbce511";
+        let other = "ed401a2a-c746-4cea-ba06-a4fe6dbce522";
+        let encrypted = "protected-draft";
+        ledger
+            .save_session_image_drafts(
+                session,
+                &[(grant, encrypted.into()), (other, "later".into())],
+            )
+            .unwrap();
+        drop(ledger);
+        let ledger = LocalRunLedger::new(root.join("local-runs.sqlite3"));
+        assert_eq!(
+            ledger.session_image_drafts(session).unwrap(),
+            [
+                (grant.into(), encrypted.into()),
+                (other.into(), "later".into())
+            ]
+        );
+        assert!(ledger
+            .session_image_drafts("managed:foreign")
+            .unwrap()
+            .is_empty());
+        ledger
+            .remove_session_image_draft("managed:foreign", grant)
+            .unwrap();
+        assert!(!ledger.session_workspace_idle(session).unwrap());
+
+        let context = json!({"image_grant_id":grant,"durable_image":true});
+        let failed = ledger.enqueue_managed_session_with_image(
+            session,
+            "image-draft-request",
+            &"a".repeat(64),
+            "next",
+            None,
+            &context,
+            |_| Err("fixture admission failed".into()),
+        );
+        assert!(failed.is_err());
+        assert_eq!(ledger.session_image_drafts(session).unwrap().len(), 2);
+        let send = |image: fn(&rusqlite::Connection) -> StoreResult<Option<String>>| {
+            ledger.enqueue_managed_session_with_image(
+                session,
+                "image-draft-request",
+                &"a".repeat(64),
+                "next",
+                None,
+                &context,
+                image,
+            )
+        };
+        let (created, item) = send(|transaction| {
+            assert_eq!(
+                super::super::session_image_drafts::lookup(
+                    transaction,
+                    "managed:fixture",
+                    "ed401a2a-c746-4cea-ba06-a4fe6dbce511"
+                )?
+                .as_deref(),
+                Some("protected-draft")
+            );
+            Ok(Some("protected-inbox".into()))
+        })
+        .unwrap();
+        assert!(created);
+        assert_eq!(
+            ledger.session_image_drafts(session).unwrap(),
+            [(other.into(), "later".into())]
+        );
+        let (created, replay) =
+            send(|_| panic!("replay must not read or consume a draft")).unwrap();
+        assert!(!created);
+        assert_eq!(replay.item_id, item.item_id);
+    }
+
     fn enqueue(
         ledger: &LocalRunLedger,
         request: &str,
@@ -2234,7 +2318,7 @@ mod tests {
                 "describe two images",
                 None,
                 &context,
-                || Ok(Some("protected-image-bundle".into())),
+                |_| Ok(Some("protected-image-bundle".into())),
             )
             .unwrap();
         drop(ledger);
@@ -2247,7 +2331,7 @@ mod tests {
                 "describe two images",
                 None,
                 &context,
-                || panic!("replay must not read attachment grants"),
+                |_| panic!("replay must not read attachment grants"),
             )
             .unwrap();
         assert!(!created);
@@ -2263,7 +2347,7 @@ mod tests {
             "describe one image",
             None,
             &json!({"image_grant_id":second,"durable_image":true}),
-            || panic!("spent grants cannot be resolved"),
+            |_| panic!("spent grants cannot be resolved"),
         );
         assert_eq!(
             reused.unwrap_err().to_string(),
@@ -2290,7 +2374,7 @@ mod tests {
                 "do not duplicate",
                 None,
                 &context,
-                || Ok(Some("protected-image".into())),
+                |_| Ok(Some("protected-image".into())),
             )
             .unwrap();
         drop(ledger);
@@ -2303,7 +2387,7 @@ mod tests {
                 "do not duplicate",
                 None,
                 &context,
-                || panic!("admitted retries do not resolve image grants"),
+                |_| panic!("admitted retries do not resolve image grants"),
             )
             .unwrap();
         assert!(!created);
@@ -2315,7 +2399,7 @@ mod tests {
             "do not duplicate",
             None,
             &context,
-            || panic!("admitted grants cannot be reused"),
+            |_| panic!("admitted grants cannot be reused"),
         );
         assert_eq!(
             reused.unwrap_err().to_string(),
@@ -2397,7 +2481,7 @@ mod tests {
                     "查看截图",
                     None,
                     &json!({"durable_image":true,"image_grant_id":format!("grant-{sequence}")}),
-                    || Ok(Some("protected-image".into())),
+                    |_| Ok(Some("protected-image".into())),
                 )
                 .unwrap();
             assert!(created);
@@ -2541,7 +2625,7 @@ mod tests {
                 "with image",
                 None,
                 &context,
-                || Ok(Some("protected-image".into())),
+                |_| Ok(Some("protected-image".into())),
             )
             .unwrap();
         assert!(ledger
@@ -2565,7 +2649,7 @@ mod tests {
                 "with image",
                 None,
                 &context,
-                || panic!("canceled receipts remain idempotent"),
+                |_| panic!("canceled receipts remain idempotent"),
             )
             .unwrap();
         assert!(!created);

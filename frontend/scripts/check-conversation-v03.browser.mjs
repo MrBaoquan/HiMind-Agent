@@ -304,6 +304,10 @@ async function verifyPastingAndIsolation(page) {
   const secondImage = (await imageActions(page)).at(-1);
   assert.equal(secondImage.action, 'issued');
   assert.notEqual(secondImage.grant, firstImage.grant);
+  await page.reload();
+  await waitForInputValue(page, '中文输入法候选词');
+  await page.getByRole('button', { name: '移除第 2 张图片', exact: true }).waitFor();
+  assert.deepEqual((await imageActions(page)).slice(-2), [firstImage, secondImage]);
   await openThread(page, releaseTitle);
   await waitForInputValue(page, '');
   await thumb(page).waitFor({ state: 'hidden' });

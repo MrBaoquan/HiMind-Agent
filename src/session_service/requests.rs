@@ -239,11 +239,21 @@ pub(super) fn enqueue(
             content,
             model_id,
             context,
-            || {
+            |transaction| {
                 let images = grants
                     .iter()
-                    .map(|grant| {
-                        super::runtime::codex_images::snapshot_for_queue(&attachment_session, grant)
+                    .map(|grant| -> Result<String, Box<dyn std::error::Error>> {
+                        use super::runtime::codex_images;
+                        use crate::store::local_runs::session_image_drafts;
+                        if let Some(encrypted) =
+                            session_image_drafts::lookup(transaction, &attachment_session, grant)?
+                        {
+                            return Ok(codex_images::read_draft(&encrypted)?.data);
+                        }
+                        Ok(codex_images::snapshot_for_queue(
+                            &attachment_session,
+                            grant,
+                        )?)
                     })
                     .collect::<Result<Vec<_>, _>>()?;
                 super::runtime::codex_images::turn_input(content, &images)?;

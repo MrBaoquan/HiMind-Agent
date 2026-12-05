@@ -288,7 +288,7 @@ export type ManagedInboxItem = {
   revision: number; turn_id?: string | null; steer_request_id?: string; created_at: number; updated_at: number;
 };
 export type ManagedFileGrant = { id: string; files: string[]; writable: boolean };
-export type ManagedImageGrant = { id: string; name: string; preview_url?: string };
+export type ManagedImageGrant = { id: string; name: string; preview_url?: string; unavailable?: boolean };
 export type ManagedSkill = { id: string; name: string; display_name: string; description: string; scope: 'user' | 'repo' | 'system' | 'admin' };
 export type ManagedRequestState = ManagedReceipt | { request: { request_id: string; operation?: string; state: string; payload: unknown }; admission?: ManagedReceipt | null; delivery?: string; recovery_message?: ManagedEvent | null };
 
@@ -432,6 +432,8 @@ export const managedSessions = {
   selectImage: (session_id: string) => call<ManagedImageGrant | null>('select_image', { session_id }),
   pasteImage: async (session_id: string, file: File) =>
     call<ManagedImageGrant>('paste_image', { session_id, image_base64: await readClipboardImage(file) }),
+  listDraftImages: (session_id: string) =>
+    call<{ images: ManagedImageGrant[] }>('list_draft_images', { session_id }),
   restoreImage: ({ session_id, item_id, revision }: ManagedInboxItem) =>
     call<ManagedImageGrant | { images: ManagedImageGrant[] }>('restore_image', { session_id, item_id, revision })
       .then(result => 'images' in result ? result.images : [result]),
