@@ -545,7 +545,7 @@
 .conversation-find input { flex: 1; min-width: 40px; padding: 4px; background: transparent; color: var(--text); border: 0; }
 .conversation-find [role="status"] { white-space: nowrap; font-size: var(--fs-meta); }
 .conversation-find .btn { flex: 0 0 26px; width: 26px; min-height: 26px; padding: 0; }
-.workspace-conversation-messages article[data-find-match] { outline: 1px solid var(--primary); outline-offset: 4px; border-radius: 6px; }
+.workspace-conversation-messages [data-find-match] { outline: 1px solid var(--primary); outline-offset: 4px; border-radius: 6px; }
 .conversation-message-reference.btn { display: inline-flex; min-height: 22px; padding: 1px 5px; font-size: var(--fs-meta); vertical-align: baseline; }
 .conversation-project-search { width: min(590px, calc(100vw - 32px)); padding: 0; }
 .conversation-project-search > :is(header, footer) { display: flex; padding: 8px 14px; align-items: center; justify-content: space-between; }

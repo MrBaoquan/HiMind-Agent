@@ -42,7 +42,7 @@ import { ConversationToolbarMenu, ExecutorLogo, navigateMenu } from './Conversat
 import { ManagedConversationPreview, ManagedConversationTimeline, type ConversationResourceAccess } from './ManagedConversationTimeline';
 import { activateWorkspaceTab, ConversationWorkspace, emptyConversationWorkspace, type ConversationWorkspaceState } from './ConversationWorkspace';
 import type { WorkspaceBrowserJump } from './WorkspaceBrowser';
-import { conversationResults } from './managedToolReview';
+import { conversationResults, workflowArtifactFor } from './managedToolReview';
 import { ConversationDiffDraft } from './ConversationDiffDraft';
 import { formatReviewMessage, maxDiffComments, parseDiffComments, parseWebComments,
   type DiffComment, type DiffCommentAnchor, type WebComment } from './conversationReviewComments';
@@ -2756,7 +2756,7 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
     findRequest.current += 1;
     if (findOrigin.current?.isConnected) findOrigin.current.focus({ preventScroll: true });
   }
-  async function locateMessage(sequence: number, eventType?: 'tool.started') {
+  async function locateMessage(sequence: number, eventType?: 'tool.started' | 'host.workflow_artifact') {
     if (!selectedId) return;
     const operation = ++findRequest.current;
     const version = historyVersion.current;
@@ -2764,9 +2764,10 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
     try {
       const result = await managedSessions.events(session, `${session}:${sequence - 1}`);
       if (!alive.current || version !== historyVersion.current || operation !== findRequest.current) return;
-      if (!result.events.some(row => row.sequence === sequence && (eventType
-        ? row.event.event_type === eventType
-        : ['message.user', 'message.assistant'].includes(row.event.event_type)))) {
+      if (!result.events.some(row => row.sequence === sequence && (eventType === 'host.workflow_artifact'
+        ? workflowArtifactFor(row)
+        : eventType === 'tool.started' ? row.event.event_type === eventType
+          : ['message.user', 'message.assistant'].includes(row.event.event_type)))) {
         setNotice('该消息已不在可见历史中。');
         return;
       }
@@ -2886,7 +2887,7 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
   useLayoutEffect(() => {
     const container = log.current;
     if (!container || !findTarget || findTarget.session !== selectedId) return;
-    const target = container.querySelector<HTMLElement>(`article[data-sequence="${findTarget.sequence}"]`);
+    const target = container.querySelector<HTMLElement>(`[data-sequence="${findTarget.sequence}"]`);
     if (!target) return;
     target.dataset.findMatch = 'true';
     target.scrollIntoView({ block: 'center', inline: 'nearest' });
@@ -3998,7 +3999,7 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
               <div className="workspace-conversation-actions">
                 {!sidePane && !retired && !selectedDeleted && selectedId && historyReady ? <ConversationTurnNavigator key={`turn-navigation:${selectedId}`}
                   session={selectedId} revision={scopedStatus?.history_revision ?? 0} bookmarks={selectedBookmarks}
-                  onLocate={sequence => void locateMessage(sequence)} /> : null}
+                  onLocate={(sequence, kind) => void locateMessage(sequence, kind)} /> : null}
                 {!sidePane && selected ? <button type="button" className="btn btn-icon conversation-title-menu" aria-label="会话操作" title="会话操作"
                   onClick={event => openRowMenu({ session: selected, summary }, event.currentTarget)}><MoreHorizontal size={16} aria-hidden="true" /></button> : null}
                 {!sidePane && !selectedDeleted && scopedStatus?.runtime_capabilities.supports_side_chat && selected.project_id === projectId

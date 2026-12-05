@@ -134,7 +134,8 @@ export type ManagedTurnState = {
   outcome_detail?: 'unknown' | 'authentication_required' | null; failure?: ManagedTurnFailure | null;
 };
 export type ManagedEventPage = { events: ManagedEvent[]; cursor: string; previous_cursor: string; has_more: boolean; has_previous: boolean; head_sequence: number; history_revision?: number; turn_state: ManagedTurnState; preview?: ManagedPreview | null };
-export type ManagedMessageMatch = { session_id: string; sequence: number; title: string; snippet: string; project_id?: string | null };
+export type ManagedMessageMatch = { session_id: string; sequence: number; title: string; snippet: string; project_id?: string | null;
+  event_type?: 'message.user' | 'message.assistant' | 'host.workflow_artifact' };
 export type ManagedMessageMatches = { matches: ManagedMessageMatch[]; next_before: number | null };
 export type ConversationHandoffContext = { session_id: string; history_revision: number; through: number; text: string };
 export type ManagedExecutorBinding = {

@@ -13,7 +13,7 @@ import { WorkspaceConversationPanel } from '../../src/pages/WorkspaceConversatio
 import { WorkspaceRegistryPage } from '../../src/pages/WorkspaceRegistryPage';
 import { WorkPage } from '../../src/pages/WorkPage';
 import { agentApi, type BuiltinAiWorkspaceTarget } from '../../src/services/agentApi';
-import { managedSessions, type ManagedCatalog, type ManagedEvent, type ManagedExecutorRecord, type ManagedInboxItem, type ManagedServiceRoute, type ManagedPreview, type ManagedReceipt, type ManagedSession, type ManagedStatus } from '../../src/services/managedSessions';
+import { managedSessions, type ManagedCatalog, type ManagedEvent, type ManagedExecutorRecord, type ManagedInboxItem, type ManagedMessageMatch, type ManagedServiceRoute, type ManagedPreview, type ManagedReceipt, type ManagedSession, type ManagedStatus } from '../../src/services/managedSessions';
 import { managedConversation } from '../../src/pages/managedConversationModel';
 import { seedWorkItemDraft } from '../../src/pages/workItemConversation';
 import { conversationHandoff } from '../../src/pages/composeConversationHandoff';
@@ -291,6 +291,14 @@ if (new URLSearchParams(location.search).has('reading-polish')) {
       const turn = 'reading-polish-' + i;
       append(session, 'message.user', turn, `阅读回归 ${String(i).padStart(3, '0')}`);
       append(session, 'message.assistant', turn, '这一条用于验证滚动位置、历史定位和最新消息跟随。\n\n' + '保留工作区和草稿，向上阅读时不跳回底部。'.repeat(5));
+      if (i === 1 && new URLSearchParams(location.search).has('result-nav')) {
+        const message_sequence = backend.events.at(-1)!.sequence;
+        append(session, 'host.workflow_artifact', turn, '', { message_sequence,
+          artifact: { name: '历史验收记录.md', sha256: 'a'.repeat(64), workflow_id: 'fixture-workflow',
+            run_id: 'fixture-run', artifact_id: 'fixture-artifact', updated_at: '1794981081' } });
+        backend.events.at(-1)!.event.provider_event_id = 'host:workflow-artifact:' + 'b'.repeat(64);
+        save();
+      }
       append(session, 'turn.completed', turn);
     }
   }
@@ -959,14 +967,17 @@ const fixtureSearchSession = async (id: string, query: string | undefined, revis
   const hidden = sessionStorage.getItem('fixture-hidden-message');
   const matches = backend.events.filter(row => row.session_id === id && (before === undefined || row.sequence < before)
     && `${id}:${row.sequence}` !== hidden && !backend.organization?.[id]?.deleted
-    && (query === undefined ? row.event.event_type === 'message.user' : ['message.assistant', 'message.user'].includes(row.event.event_type))
-    && (query === undefined ? row.event.payload.content?.trim() : row.event.payload.content?.toLowerCase().includes(query.trim().toLowerCase())))
+    && (query === undefined ? ['message.user', 'host.workflow_artifact'].includes(row.event.event_type) : ['message.assistant', 'message.user'].includes(row.event.event_type))
+    && (query === undefined ? (row.event.payload.artifact?.name || row.event.payload.content)?.trim()
+      : row.event.payload.content?.toLowerCase().includes(query.trim().toLowerCase())))
     .sort((left, right) => right.sequence - left.sequence);
   const calls = JSON.parse(sessionStorage.getItem('fixture-session-search-reads') || '[]');
   sessionStorage.setItem('fixture-session-search-reads', JSON.stringify([...calls, { id, query, revision, before }]));
   return {
     matches: matches.slice(0, 50).map(row => ({ session_id: id, sequence: row.sequence,
-      title: backend.organization?.[id]?.title || '新对话', snippet: row.event.payload.content!.slice(0, 160) })),
+      title: backend.organization?.[id]?.title || '新对话',
+      event_type: row.event.event_type as ManagedMessageMatch['event_type'],
+      snippet: (row.event.payload.artifact?.name || row.event.payload.content || '').slice(0, 160) })),
     next_before: matches.length > 50 ? matches[49].sequence : null,
   };
 };
