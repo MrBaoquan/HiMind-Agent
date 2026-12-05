@@ -28,7 +28,7 @@ import { ConversationQuestions } from './ConversationQuestions';
 import { ConversationActivity } from './ConversationActivity';
 import { conversationTurnTiming, turnTimingKey } from './conversationTiming';
 import { ConversationFind } from './ConversationFind';
-import { ConversationTurnNavigator } from './ConversationTurnNavigator';
+import { ConversationTurnNavigator, ConversationTurnRail } from './ConversationTurnNavigator';
 import { ConversationHistoryDirectory } from './ConversationHistoryDirectory';
 import { ProjectMessageSearch } from './ProjectMessageSearch';
 import { messageReferenceToken, messageReferences, type MessageReference } from './conversationMessageReferences';
@@ -4377,7 +4377,11 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
           {active && canLinkArtifact && artifactPicker && artifactPicker.source.session_id === selectedId ? <ManagedWorkflowArtifactPicker
             key={`${selectedId}:${artifactPicker.source.sequence}`} source={artifactPicker.source}
             onClose={closeArtifactPicker} onLinked={recordArtifactLink} /> : null}
-          <div key={selectedId} className="workspace-conversation-messages" role="log" aria-label="对话消息" ref={log} tabIndex={0} onScroll={() => recordReadingPosition(true)}>
+          <div key={selectedId} className="workspace-conversation-reading">
+            {!sidePane && !retired && !selectedDeleted && historyReady ? <ConversationTurnRail
+              prompts={turnPrompts} events={selectedEvents} reading={navigationSequence} bookmarks={selectedBookmarks}
+              onLocate={sequence => void locateMessage(sequence, undefined, true)} /> : null}
+          <div className="workspace-conversation-messages" role="log" aria-label="对话消息" ref={log} tabIndex={0} onScroll={() => recordReadingPosition(true)}>
             <div className="workspace-conversation-transcript">
             {(selectedEvents[0]?.sequence ?? 0) > 1 ? <button type="button" className="btn" disabled={historyBusy || !historyReady} onClick={() => void earlierMessages()}>{historyBusy ? '正在读取历史…' : '加载更早的消息'}</button> : null}
             <ManagedConversationTimeline key={selectedId} entries={view.entries} elapsed={timing.elapsed} provider={providerName(selected.runtime_provider)} activeTurn={retired ? "" : view.activeTurn}
@@ -4419,6 +4423,7 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
             </div> : null}
             {!inProgress && view.outcome === 'turn.canceled' ? <p>{commandsPossible ? '本轮生成已停止；已启动的命令可能继续运行。' : '本轮已停止'}</p> : null}
             </div>
+          </div>
           </div>
           {browsingHistory || anchoredAboveLatest ? <div className="workspace-conversation-history">
             {browsingHistory && earlierTurn ? <button type="button" className="btn btn-icon" aria-label="上一轮"

@@ -9,6 +9,26 @@ export function recordedTimestamp(value?: string) {
   return nativeTimestamp(/^\d+$/.test(value) ? Number(value) * 1000 : Date.parse(value));
 }
 
+export function conversationTimestamp(row: ManagedEvent) {
+  const native = nativeTimestamp(row.event.occurred_at_ms);
+  return { value: native ?? recordedTimestamp(row.observed_at), recorded: native === undefined };
+}
+
+export function formatConversationTimestamp(ms: number) {
+  const date = new Date(ms);
+  const today = new Date();
+  const yesterday = new Date(today);
+  yesterday.setDate(today.getDate() - 1);
+  const time = date.toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit' });
+  if (date.toDateString() === today.toDateString()) return '今天 ' + time;
+  if (date.toDateString() === yesterday.toDateString()) return '昨天 ' + time;
+  const day = date.toLocaleDateString('zh-CN', {
+    ...(date.getFullYear() !== today.getFullYear() ? { year: 'numeric' } : {}),
+    month: '2-digit', day: '2-digit',
+  });
+  return day + ' ' + time;
+}
+
 export function turnTimingKey({event}: ManagedEvent) {
   if (!event.runtime_provider || !event.provider_session_id || !event.turn_id) return undefined;
   return JSON.stringify([event.runtime_provider, event.provider_session_id, event.turn_id]);

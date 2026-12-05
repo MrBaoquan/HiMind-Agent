@@ -1,0 +1,98 @@
+.conversation-turn-rail {
+  position: absolute;
+  z-index: 3;
+  inset-inline-start: 3px;
+  inset-block-start: 50%;
+  transform: translateY(-50%);
+  inline-size: 26px;
+  max-block-size: 46%;
+}
+
+.conversation-turn-track {
+  display: flex;
+  flex-direction: column;
+  justify-content: space-around;
+  align-items: flex-start;
+  inline-size: 100%;
+  block-size: 100%;
+  padding: 0 3px;
+  border: 0;
+  border-radius: var(--radius);
+  background: transparent;
+  cursor: pointer;
+  touch-action: pan-y;
+}
+
+.conversation-turn-track:focus-visible {
+  outline: 2px solid var(--primary);
+  outline-offset: 2px;
+}
+
+.conversation-turn-track > span {
+  flex: none;
+  inline-size: 7px;
+  block-size: 2px;
+  border-radius: 2px;
+  background: color-mix(in srgb, var(--text-muted) 42%, transparent);
+  transition: inline-size 120ms ease, background-color 120ms ease;
+}
+.conversation-turn-track > span[data-current] { inline-size: 14px; background: var(--text-muted); }
+.conversation-turn-track > span[data-preview] { inline-size: 20px; background: var(--text); }
+
+.conversation-turn-preview {
+  position: absolute;
+  inset-inline-start: calc(100% + 8px);
+  transform: translateY(-50%);
+  pointer-events: none;
+  box-sizing: border-box;
+  inline-size: min(320px, 64cqi);
+  padding: 8px 12px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-lg);
+  background: var(--surface);
+  box-shadow: var(--shadow-2);
+  font-size: var(--fs-meta);
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+.conversation-turn-preview-title { display: flex; align-items: center; gap: 8px; }
+.conversation-turn-preview-title strong { flex: 1; min-inline-size: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 600; }
+.conversation-turn-preview p { display: -webkit-box; overflow: hidden; -webkit-box-orient: vertical; -webkit-line-clamp: 3; margin: 4px 0; color: var(--text-muted); }
+.conversation-turn-preview time { color: var(--text-muted); font-variant-numeric: tabular-nums; }
+
+@container conversation-content (width < 580px) { .conversation-turn-rail { display: none; } }
+@media (pointer: coarse) { .conversation-turn-rail { display: none; } }
+@media (prefers-reduced-motion: reduce) { .conversation-turn-track > span { transition: none; } }
+
+.conversation-turn-history { color: var(--text); font-size: var(--fs-meta); }
+.conversation-turn-history > :is(header, footer) { display: flex; align-items: center; padding: 8px 12px; }
+.conversation-turn-history > header { justify-content: space-between; gap: 12px; border-block-end: 1px solid var(--border); }
+.conversation-turn-history > footer { justify-content: flex-end; border-block-start: 1px solid var(--border); }
+.conversation-turn-history h2 { margin: 0; font-size: var(--fs-body); font-weight: 600; }
+.conversation-turn-history h2:focus { outline: none; }
+.conversation-turn-history header .btn { inline-size: 28px; min-block-size: 28px; padding: 0; border-color: transparent; background: transparent; }
+.conversation-turn-history-items { max-block-size: min(48vh, 400px); overflow: auto; overscroll-behavior: contain; padding: 4px 8px; }
+.conversation-turn-history-items button,
+.conversation-turn-history footer button {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-block-size: 36px;
+  padding: 4px 8px;
+  border: 0;
+  border-radius: var(--radius);
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  text-align: start;
+  cursor: pointer;
+}
+.conversation-turn-history-items button { inline-size: 100%; }
+.conversation-turn-history-items button > span:last-child { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.conversation-turn-history-items button :is(svg, .conversation-turn-list-mark) { flex: none; color: var(--text-muted); }
+.conversation-turn-list-mark { inline-size: 12px; block-size: 2px; border-radius: 2px; background: var(--text-muted); }
+.conversation-turn-history :is(button:hover, button:focus-visible) { background: var(--surface-muted); }
+.conversation-turn-history button:focus-visible { outline: 2px solid var(--primary); outline-offset: -2px; }
+.conversation-turn-history button:disabled { cursor: default; opacity: .55; }
+.conversation-turn-history-items p { margin: 0; padding: 8px; color: var(--text-muted); }
+.conversation-turn-bookmarks { padding-block-end: 4px; margin-block-end: 4px; border-block-end: 1px solid var(--border); }

@@ -14,7 +14,7 @@ import { UnifiedDiff } from './ConversationDiff';
 import type { DiffCommentControls } from './conversationReviewComments';
 import { messageReferences, type MessageReference } from './conversationMessageReferences';
 import { splitMarkdownBlocks } from './streamingMarkdownBlocks';
-import { formatTurnDuration, nativeTimestamp, recordedTimestamp, turnTimingKey } from './conversationTiming';
+import { conversationTimestamp, formatConversationTimestamp, formatTurnDuration, turnTimingKey } from './conversationTiming';
 import './ManagedConversationTimeline.css';
 
 const markdownPlugins = [remarkGfm];
@@ -129,16 +129,13 @@ export const AssistantMarkdown = memo(function AssistantMarkdown({ content }: { 
   </div>;
 });
 
-function MessageTime({row, duration}: {row: ManagedEvent; duration?: string}) {
+function MessageTime({row}: {row: ManagedEvent}) {
   const [expanded, setExpanded] = useState(false);
-  const source = nativeTimestamp(row.event.occurred_at_ms);
-  const ms = source ?? recordedTimestamp(row.observed_at);
-  if (ms === undefined && !duration) return null;
-  const stamp = ms === undefined ? undefined : new Date(ms);
-  const date = stamp?.toLocaleString('zh-CN', { year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', second: '2-digit' });
-  const sameDay = stamp?.toDateString() === new Date().toDateString();
-  const short = stamp?.toLocaleString('zh-CN', { ...(sameDay ? {} : {month: '2-digit', day: '2-digit'}), hour: '2-digit', minute: '2-digit' });
-  const full = [date ? (source !== undefined ? '消息时间 ' : '记录时间 ') + date : '', duration].filter(Boolean).join(' · ');
+  const { value, recorded } = conversationTimestamp(row);
+  if (value === undefined) return null;
+  const stamp = new Date(value);
+  const date = stamp.toLocaleString('zh-CN', { year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', second: '2-digit' });
+  const full = (recorded ? '记录时间 ' : '消息时间 ') + date;
   return <span className="managed-message-time">
     <button className="btn btn-icon" type="button" title={full} aria-label={full} aria-expanded={expanded}
       onClick={() => setExpanded(value => !value)} onBlur={() => setExpanded(false)} onKeyDown={event => {
@@ -148,15 +145,13 @@ function MessageTime({row, duration}: {row: ManagedEvent; duration?: string}) {
         }
       }}>
       <Clock size={13} aria-hidden="true" />
-      {stamp ? <time dateTime={stamp.toISOString()}>{short}</time> : null}
-      {duration ? <span>{duration}</span> : null}
     </button>
     {expanded ? <span className="managed-message-time-detail" role="status">{full}</span> : null}
   </span>;
 }
 
-function MessageActions({ row, duration, content, user, onStage, onInsertMessageReference, onRegenerate, onLinkArtifact, onReturnSideReply, onFork, onHandoff, onEditRevert, onRevert, onBookmark, bookmarked }: {
-  row: ManagedEvent; duration?: string;
+function MessageActions({ row, content, user, onStage, onInsertMessageReference, onRegenerate, onLinkArtifact, onReturnSideReply, onFork, onHandoff, onEditRevert, onRevert, onBookmark, bookmarked }: {
+  row: ManagedEvent;
   content: string; user: boolean; onStage?: (mode: 'edit' | 'quote') => void; onRegenerate?: () => void;
   onLinkArtifact?: (button: HTMLButtonElement) => void;
   onReturnSideReply?: () => void;
@@ -193,7 +188,7 @@ function MessageActions({ row, duration, content, user, onStage, onInsertMessage
     {onHandoff ? <button type="button" className="btn btn-icon" aria-label="从此轮交接" title="从此轮交接" onClick={onHandoff}><CornerUpLeft size={15} aria-hidden="true" /></button> : null}
     {onEditRevert ? <button type="button" className="btn btn-icon" aria-label="编辑并回滚到此轮" title="编辑并回滚到此轮" onClick={onEditRevert}><History size={15} aria-hidden="true" /></button> : null}
     {onRevert ? <button type="button" className="btn btn-icon" aria-label="回滚到此轮之前" title="回滚到此轮之前" onClick={onRevert}><History size={15} aria-hidden="true" /></button> : null}
-    <MessageTime row={row} duration={duration} />
+    <MessageTime row={row} />
     <span role="status">{result === 'copied' ? (user ? '消息已复制' : '回复已复制') : result === 'failed' ? '复制失败，请选中内容后手动复制。' : ''}</span>
   </div>;
 }
@@ -382,12 +377,12 @@ export const ManagedConversationTimeline = memo(function ManagedConversationTime
   const { pairs, consumed } = pairManagedActivities(entries);
   const visibleRows = entries.filter(row => !consumed.has(row.sequence));
   const firstTool = new Map<string, number>();
-  const lastAssistant = new Map<string, number>();
+  const shownTime = new Set<string>();
   const shownDuration = new Set<string>();
   for (const row of visibleRows) {
     const key = turnTimingKey(row);
     if (!key || !elapsed?.has(key)) continue;
-    if (row.event.event_type === 'message.assistant') lastAssistant.set(key, row.sequence);
+
     if (row.event.event_type.startsWith('tool.') && !firstTool.has(key)) firstTool.set(key, row.sequence);
   }
   function durationLabel(row: ManagedEvent, display: boolean) {
@@ -435,7 +430,7 @@ export const ManagedConversationTimeline = memo(function ManagedConversationTime
       if (kind === 'message.assistant') return <article key={sequence} data-sequence={sequence} className="assistant">
         <strong className="managed-message-author sr-only">{event.runtime_provider ? managedProviderNames[event.runtime_provider] || event.runtime_provider : provider}</strong>
         <AssistantMarkdown content={payload.content ?? ''} />
-        {payload.content ? <MessageActions row={row} duration={durationLabel(row, lastAssistant.get(turnTimingKey(row) ?? '') === sequence)} content={payload.content} user={false} onStage={stage}
+        {payload.content ? <MessageActions row={row} content={payload.content} user={false} onStage={stage}
           bookmarked={bookmarks?.includes(sequence)} onBookmark={onBookmark && (() => onBookmark(sequence))}
           onInsertMessageReference={onInsertMessageReference ? () => onInsertMessageReference(row) : undefined}
           onRegenerate={regenerate?.answerSequence === sequence ? regenerate.run : undefined}
@@ -547,7 +542,18 @@ export const ManagedConversationTimeline = memo(function ManagedConversationTime
     if (quietStep) completed.push({ row, hasResult: Boolean(review) });
     else {
       const key = turnTimingKey(row);
-      const duration = durationLabel(row, Boolean(key && firstTool.get(key) === row.sequence));
+      if (event.event_type === 'message.user' && (!key || !shownTime.has(key))) {
+        const { value, recorded } = conversationTimestamp(row);
+        if (value !== undefined) {
+          if (key) shownTime.add(key);
+          const date = new Date(value);
+          const label = (recorded ? '记录时间 ' : '消息时间 ') + date.toLocaleString('zh-CN');
+          timeline.push(<div className="managed-turn-time" key={`time:${row.sequence}`}>
+            <time dateTime={date.toISOString()} title={label} aria-label={label}>{formatConversationTimestamp(value)}</time>
+          </div>);
+        }
+      }
+      const duration = durationLabel(row, event.event_type === 'message.assistant' || Boolean(key && firstTool.get(key) === row.sequence));
       if (duration) timeline.push(<p className="managed-turn-process managed-turn-duration" key={`duration:${row.sequence}`}>{duration}</p>);
       timeline.push(renderRow(row));
     }
