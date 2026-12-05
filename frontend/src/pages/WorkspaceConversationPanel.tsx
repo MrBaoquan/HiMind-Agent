@@ -4003,7 +4003,7 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
                 {!sidePane && selected ? <button type="button" className="btn btn-icon conversation-title-menu" aria-label="会话操作" title="会话操作"
                   onClick={event => openRowMenu({ session: selected, summary }, event.currentTarget)}><MoreHorizontal size={16} aria-hidden="true" /></button> : null}
                 {!sidePane && !selectedDeleted && scopedStatus?.runtime_capabilities.supports_side_chat && selected.project_id === projectId
-                  ? sideChat?.children.length ? <details className="conversation-side-chats" key={selectedId} onKeyDown={event => {
+                  ? sideChat?.children.length ? <details className="conversation-side-chats" key={"side-chats:" + selectedId} onKeyDown={event => {
                     if (event.key === 'Escape' && event.currentTarget.open) {
                       event.preventDefault();
                       event.stopPropagation();
