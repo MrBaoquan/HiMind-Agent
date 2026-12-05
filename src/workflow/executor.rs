@@ -67,6 +67,12 @@ impl WorkflowGatewayExecutor {
 }
 
 impl WorkflowStepExecutor for WorkflowGatewayExecutor {
+    fn has_bound_step_approval(&self, _step: &WorkflowStep) -> bool {
+        // The executor rechecks the durable exact grant at dispatch. Caller
+        // input cannot choose the reserved channel run identity.
+        crate::channels::workflow_trigger::host::is_channel_run(&self.run_id)
+    }
+
     fn approval_target(
         &self,
         package: &WorkflowPackage,
@@ -128,6 +134,9 @@ impl WorkflowGatewayExecutor {
         let resolved_input = resolve_completed_step_inputs(input);
         let input = &resolved_input;
         if step.runtime.is_some() {
+            if crate::channels::workflow_trigger::host::is_channel_run(&self.run_id) {
+                return Err("CHANNEL_WORKFLOW_RUNTIME_NOT_ALLOWED".into());
+            }
             let is_canceled = || {
                 Ok(self
                     .ledger
@@ -174,7 +183,9 @@ impl WorkflowGatewayExecutor {
                 input,
             )?;
         let mut input = capability_input(&capability.input_schema, &resolved.input);
-        if step.approval_required
+        let channel_run = crate::channels::workflow_trigger::host::is_channel_run(&self.run_id);
+        if !channel_run
+            && step.approval_required
             && crate::app::extension_binding::prepare(&context, &resolved_id, &mut input)?.is_some()
         {
             let events = self.ledger.list_events(&self.run_id)?;
@@ -195,8 +206,21 @@ impl WorkflowGatewayExecutor {
                 return Err("extension target changed since Workflow approval; retry the step for a new approval".into());
             }
         }
+        let fence = crate::channels::workflow_trigger::host::authorize_step(
+            &self.gateway,
+            &self.ledger,
+            &self.run_id,
+            package,
+            step,
+            &resolved_id,
+            &input,
+        )?;
+        context.channel_workflow_write = fence.clone();
         let output = self.gateway.invoke(&context, &resolved_id, input)?;
         let output = redact_connector_secret_values(output, &resolved.redactions);
+        if let Some(fence) = fence {
+            fence.record(&self.ledger, &output)?;
+        }
         let (artifacts, usage) = workflow_result_metadata(&output)?;
         Ok(WorkflowStepExecution {
             output,

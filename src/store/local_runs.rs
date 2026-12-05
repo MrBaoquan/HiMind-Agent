@@ -56,6 +56,7 @@ pub(crate) use session_requests::SessionRequestRecord;
 pub(crate) mod channel_bindings;
 #[cfg(test)]
 mod channel_migration_tests;
+mod channel_workflow;
 pub(crate) mod channel_records;
 pub(crate) mod channel_session_profiles;
 pub(crate) mod channel_work_queue;
@@ -2077,6 +2078,20 @@ fn initialize_schema(connection: &Connection) -> Result<(), Box<dyn Error>> {
         "PRAGMA foreign_keys = ON;
          CREATE TABLE IF NOT EXISTS local_schema_migrations(
             version INTEGER PRIMARY KEY
+         );
+         CREATE TABLE IF NOT EXISTS channel_workflow_deliveries(
+            id TEXT PRIMARY KEY,
+            rule_id TEXT NOT NULL,
+            rule_revision INTEGER NOT NULL,
+            status TEXT NOT NULL CHECK(status IN ('queued','upload_unknown','accepted')),
+            target_json TEXT NOT NULL,
+            receipt_json TEXT
+         );
+         CREATE TABLE IF NOT EXISTS channel_workflow_events(
+            request_id TEXT NOT NULL,
+            rule_id TEXT NOT NULL,
+            delivery_id TEXT NOT NULL REFERENCES channel_workflow_deliveries(id),
+            PRIMARY KEY(request_id,rule_id)
          );
          CREATE TABLE IF NOT EXISTS local_interactions(
             interaction_id TEXT PRIMARY KEY,

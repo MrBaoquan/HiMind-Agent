@@ -1,7 +1,11 @@
 use super::{Receiver, Scope, CONNECTOR_PERMISSION, MAX_RECORD_BYTES};
 use crate::approval::{manager::ApprovalManager, types::ApprovalSubject};
-use crate::capability::plugin::{self, PluginRegistryItem};
+use crate::capability::{
+    plugin::{self, PluginRegistryItem},
+    service::CapabilityGateway,
+};
 use crate::channels::contracts::{ChannelInstance, ChannelRealm};
+use crate::channels::workflow_trigger::{self, host as workflows};
 use crate::store::{atomic_file, local_runs::LocalRunLedger};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -79,9 +83,31 @@ enum Request {
     Inbox {
         id: String,
     },
+    Material {
+        id: String,
+        request_id: String,
+        #[serde(default)]
+        excerpt: Option<String>,
+    },
+    ReadMessage {
+        id: String,
+        request_id: String,
+    },
+    WorkflowConfigure {
+        id: String,
+        rule: workflows::Configure,
+    },
+    WorkflowChange {
+        id: String,
+        rule_id: String,
+        enable: bool,
+    },
+    WorkflowList {
+        id: String,
+    },
 }
 
-fn subscriptions_path() -> PathBuf {
+pub(in crate::channels) fn subscriptions_path() -> PathBuf {
     crate::store::paths::agent_home().join("data/channel-streams.json")
 }
 
@@ -187,7 +213,12 @@ fn view(record: &Subscription) -> Result<Value> {
     }))
 }
 
-pub(crate) fn invoke(plugin_id: &str, view_id: &str, input: Value) -> Result<Value> {
+pub(crate) fn invoke(
+    gateway: &CapabilityGateway,
+    plugin_id: &str,
+    view_id: &str,
+    input: Value,
+) -> Result<Value> {
     let owner = format!("{plugin_id}/{view_id}");
     let request: Request = serde_json::from_value(input)?;
     let path = subscriptions_path();
@@ -282,7 +313,156 @@ pub(crate) fn invoke(plugin_id: &str, view_id: &str, input: Value) -> Result<Val
             }
             Ok(json!({"id":id,"inbox":groups}))
         }
+        Request::Material {
+            id,
+            request_id,
+            excerpt,
+        } => {
+            let record = owned(&records, &id, &owner)?;
+            let ledger = LocalRunLedger::open_default()?;
+            let (kind, mut message) = ledger
+                .channel_stream_entry(&id, &request_id)?
+                .ok_or("CHANNEL_STREAM_MESSAGE_NOT_FOUND")?;
+            let scope = record
+                .contract
+                .scopes
+                .iter()
+                .find(|scope| {
+                    scope.kind == kind && scope.allows(&message.conversation_id, &message.sender_id)
+                })
+                .ok_or("CHANNEL_STREAM_SCOPE_CHANGED")?;
+            match kind {
+                crate::channels::contracts::ConversationKind::Direct => {
+                    message.text = selected_excerpt(&message.text, excerpt.as_deref())?.to_owned();
+                    message.sender_id.clear();
+                }
+                crate::channels::contracts::ConversationKind::Group => {
+                    if excerpt.is_some() {
+                        return Err("CHANNEL_STREAM_GROUP_EXCERPT_UNEXPECTED".into());
+                    }
+                }
+            }
+            Ok(json!({"kind":kind, "organization_id":scope.organization_id,
+                "account_id":scope.account_id, "message":message}))
+        }
+        Request::ReadMessage { id, request_id } => {
+            let record = owned(&records, &id, &owner)?;
+            let ledger = LocalRunLedger::open_default()?;
+            let (kind, mut message) = ledger
+                .channel_stream_entry(&id, &request_id)?
+                .ok_or("CHANNEL_STREAM_MESSAGE_NOT_FOUND")?;
+            if !record.contract.scopes.iter().any(|scope| {
+                scope.kind == kind && scope.allows(&message.conversation_id, &message.sender_id)
+            }) {
+                return Err("CHANNEL_STREAM_SCOPE_CHANGED".into());
+            }
+            message
+                .text
+                .truncate(message.text.floor_char_boundary(24_000));
+            let workflow_runs = workflows::message_status(&ledger, &owner, &id, kind, &message)?;
+            Ok(json!({"kind":kind,"message":message,"workflow_runs":workflow_runs}))
+        }
+        Request::WorkflowConfigure { id, rule } => {
+            let record = owned(&records, &id, &owner)?;
+            record.approved()?;
+            verified_connector(record)?;
+            group_scope(record, &rule.conversation_id, &rule.sender_id)?;
+            workflows::configure(gateway, &owner, id, record.revision, rule)
+        }
+        Request::WorkflowChange {
+            id,
+            rule_id,
+            enable,
+        } => {
+            let record = owned(&records, &id, &owner)?;
+            if enable {
+                record.approved()?;
+                verified_connector(record)?;
+            }
+            workflows::change(gateway, &owner, &id, &rule_id, enable)
+        }
+        Request::WorkflowList { id } => {
+            owned(&records, &id, &owner)?;
+            Ok(json!({"rules": workflows::list(&owner, &id)?}))
+        }
     }
+}
+
+fn group_scope(record: &Subscription, conversation_id: &str, sender_id: &str) -> Result<Scope> {
+    let mut scope = record
+        .contract
+        .scopes
+        .iter()
+        .find(|scope| {
+            scope.kind == crate::channels::contracts::ConversationKind::Group
+                && scope.allows(conversation_id, sender_id)
+        })
+        .cloned()
+        .ok_or("CHANNEL_WORKFLOW_GROUP_SENDER_NOT_ALLOWED")?;
+    scope.routes = vec![super::Route {
+        conversation_id: conversation_id.to_owned(),
+        sender_ids: vec![sender_id.to_owned()],
+    }];
+    Ok(scope)
+}
+
+pub(in crate::channels) fn workflow_scope(rule: &workflow_trigger::Contract) -> Result<Scope> {
+    let records = subscriptions(&subscriptions_path())?;
+    let record = owned(&records, &rule.subscription_id, &rule.owner)?;
+    if record.revision != rule.subscription_revision {
+        return Err("CHANNEL_WORKFLOW_RECEIVE_SCOPE_CHANGED".into());
+    }
+    record.approved()?;
+    group_scope(record, &rule.conversation_id, &rule.sender_id)
+}
+
+pub(in crate::channels) fn check_workflow_subscription(
+    rule: &workflow_trigger::Contract,
+) -> Result<()> {
+    workflow_scope(rule)?;
+    let records = subscriptions(&subscriptions_path())?;
+    let record = owned(&records, &rule.subscription_id, &rule.owner)?;
+    verified_connector(record)?;
+    Ok(())
+}
+
+fn selected_excerpt<'a>(original: &str, selected: Option<&'a str>) -> Result<&'a str> {
+    let excerpt = selected
+        .map(str::trim)
+        .filter(|text| !text.is_empty() && text.chars().count() <= 600 && original.contains(text))
+        .ok_or("CHANNEL_STREAM_EXACT_PRIVATE_SELECTION_REQUIRED")?;
+    let lower = excerpt.to_ascii_lowercase();
+    if [
+        "-----begin ",
+        "password=",
+        "password:",
+        "token=",
+        "token:",
+        "api_key",
+        "private_key",
+        "密码",
+        "私钥",
+        "访问令牌",
+    ]
+    .iter()
+    .any(|marker| lower.contains(marker))
+    {
+        return Err("CHANNEL_STREAM_PRIVATE_CREDENTIAL_MATERIAL".into());
+    }
+    Ok(excerpt)
+}
+
+#[cfg(test)]
+#[test]
+fn private_material_requires_exact_bounded_selection() {
+    let source = "项目交接：验收素材 v2\npassword: fixture-secret";
+    assert_eq!(
+        selected_excerpt(source, Some("验收素材 v2")).unwrap(),
+        "验收素材 v2"
+    );
+    assert!(selected_excerpt(source, None).is_err());
+    assert!(selected_excerpt(source, Some("并不存在的原文")).is_err());
+    assert!(selected_excerpt(source, Some("password: fixture-secret")).is_err());
 }
 
 static STATUS: std::sync::LazyLock<std::sync::Mutex<BTreeMap<String, String>>> =

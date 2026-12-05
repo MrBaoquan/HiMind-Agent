@@ -232,6 +232,7 @@ pub(crate) fn start_background_services(
     }
     crate::app::media_stream::set_local_port(options.local_port);
     crate::channels::stream::supervisor::start();
+    crate::channels::workflow_trigger::host::start(capability_gateway.clone());
 
     // Refresh local extension sources independently of Dashboard availability.
     let source_reconcile_options = options.clone();

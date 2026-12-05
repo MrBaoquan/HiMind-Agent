@@ -5,7 +5,8 @@ use super::{
 };
 use crate::channels::contracts::{
     inbound_request_id, require_identifier, validate_realm, ChannelAction, ChannelInstance,
-    ChannelRealm, EndpointBinding, InboundEvent, ReplyTarget, CHANNEL_PROTOCOL_VERSION,
+    ChannelRealm, ConversationKind, EndpointBinding, InboundEvent, ReplyTarget,
+    CHANNEL_PROTOCOL_VERSION,
 };
 use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBehavior};
 use serde::{Deserialize, Serialize};
@@ -747,6 +748,46 @@ impl LocalRunLedger {
             });
         }
         Ok(entries)
+    }
+
+    pub(crate) fn channel_stream_entry(
+        &self,
+        instance_id: &str,
+        request_id: &str,
+    ) -> StoreResult<Option<(ConversationKind, StreamInboxEntry)>> {
+        let record = self
+            .connection()?
+            .query_row(
+                "SELECT i.event_json,i.received_at,o.message_id,o.occurred_at_ms
+             FROM channel_inbox i JOIN channel_stream_origins o USING(instance_id,external_event_id)
+             WHERE i.instance_id=?1 AND i.request_id=?2",
+                params![instance_id, request_id],
+                |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                    ))
+                },
+            )
+            .optional()?;
+        let Some((raw, received_at, message_id, occurred_at_ms)) = record else {
+            return Ok(None);
+        };
+        let event: InboundEvent = serde_json::from_str(&raw)?;
+        Ok(Some((
+            event.conversation_kind,
+            StreamInboxEntry {
+                request_id: request_id.to_owned(),
+                conversation_id: event.external_conversation_id,
+                sender_id: event.external_sender_id,
+                received_at,
+                message_id,
+                occurred_at_ms,
+                text: event.text,
+            },
+        )))
     }
 
     /// Reserve once. Outbound failures never create another model or Mission request.

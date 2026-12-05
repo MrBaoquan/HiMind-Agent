@@ -7401,6 +7401,12 @@ impl CapabilityGateway {
                     .as_ref()
                     .map(|b| b.execution_lock())
                     .transpose()?;
+                let before_dispatch = || {
+                    if let Some(fence) = &context.channel_workflow_write {
+                        fence.begin_dispatch(self, context, &id, &input)?;
+                    }
+                    Ok(())
+                };
                 let invoke = || {
                     crate::capability::plugin::invoke_plugin_capability_checked(
                         plugin,
@@ -7409,6 +7415,7 @@ impl CapabilityGateway {
                         self.trusted_dashboard_url().as_deref(),
                         &capability_env,
                         externally_reviewed,
+                        Some(&before_dispatch),
                     )
                 };
                 let mut output = if let Some(execution) = execution.as_deref_mut() {
