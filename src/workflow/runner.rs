@@ -25,8 +25,8 @@ mod review_invocation;
 pub(crate) use review_invocation::ReviewInvocation;
 
 pub(crate) trait WorkflowStepExecutor {
-    fn has_bound_step_approval(&self, _step: &WorkflowStep) -> bool {
-        false
+    fn bound_step_approval(&self, _step: &WorkflowStep) -> Result<Option<String>, Box<dyn Error>> {
+        Ok(None)
     }
 
     /// Freeze the concrete execution target before requesting human approval.
@@ -954,9 +954,11 @@ impl WorkflowRunner {
             }
         }
         let interaction_id = format!("workflow_int_{request_id}");
-        if crate::channels::workflow_trigger::host::is_channel_run(&format!(
-            "workflow_run_{request_id}"
-        )) {
+        if self
+            .ledger
+            .channel_workflow_run(&format!("workflow_run_{request_id}"))?
+            .is_some()
+        {
             if let Some(previous) = self.ledger.get_interaction(&interaction_id)? {
                 now = previous.created_at;
             }
@@ -1413,8 +1415,26 @@ impl WorkflowRunner {
 
             if step.approval_required
                 && approval_status(&run, &step.id) != Some(LocalApprovalStatus::Approved)
-                && !executor.has_bound_step_approval(&step)
             {
+                if let Some(approval_id) = executor.bound_step_approval(step)? {
+                    let approval = run
+                        .approvals
+                        .iter_mut()
+                        .find(|approval| {
+                            approval.capability_id == step.capability_id
+                                && approval.approval_id.ends_with(&format!("_{}", step.id))
+                        })
+                        .ok_or("workflow approval state is missing")?;
+                    approval.status = LocalApprovalStatus::Approved;
+                    self.persist_run(&mut run)?;
+                    self.append_event(
+                        &run,
+                        step,
+                        RuntimeEventType::ApprovalResolved,
+                        serde_json::json!({"decision":"approved", "bound_approval_id":approval_id}),
+                    )?;
+                    continue;
+                }
                 let approval_input = execution_input_from_context(
                     package,
                     &run,

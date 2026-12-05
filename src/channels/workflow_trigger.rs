@@ -36,7 +36,7 @@ pub(crate) struct Contract {
     pub subscription_id: String,
     pub subscription_revision: u64,
     pub conversation_id: String,
-    pub sender_id: String,
+    pub sender_ids: Vec<String>,
     pub execute_command: String,
     pub status_command: String,
     pub valid_until_ms: i64,
@@ -53,7 +53,8 @@ pub(crate) struct Rule {
     pub contract: Contract,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
 pub(crate) enum Intent {
     Review,
     Status,
@@ -91,7 +92,6 @@ impl Contract {
         for (field, value) in [
             ("SUBSCRIPTION", &self.subscription_id),
             ("CONVERSATION", &self.conversation_id),
-            ("SENDER", &self.sender_id),
             ("PROJECT", &self.target.project_id),
             ("WORKSPACE", &self.target.workspace_id),
             ("WORKFLOW", &self.target.workflow_id),
@@ -101,14 +101,22 @@ impl Contract {
         ] {
             require_identifier(field, value)?;
         }
+        if !(1..=32).contains(&self.sender_ids.len()) {
+            return Err("CHANNEL_WORKFLOW_SENDERS_REQUIRED".into());
+        }
+        for sender in &self.sender_ids {
+            require_identifier("SENDER", sender)?;
+        }
         for command in [&self.execute_command, &self.status_command] {
-            require_identifier("RULE_COMMAND", command)?;
+            if !command.is_empty() {
+                require_identifier("RULE_COMMAND", command)?;
+            }
             if command.chars().count() > 120 {
                 return Err("CHANNEL_WORKFLOW_COMMAND_TOO_LONG".into());
             }
         }
         let target = &self.target;
-        if self.execute_command == self.status_command
+        if (!self.execute_command.is_empty() && self.execute_command == self.status_command)
             || self.subscription_revision == 0
             || !target.git_ref.starts_with("refs/")
             || !matches!(target.commit.len(), 40 | 64)
@@ -142,26 +150,43 @@ impl Rule {
         message: &StreamInboxEntry,
         now: i64,
     ) -> Intent {
-        if kind != ConversationKind::Group
-            || message.conversation_id != self.contract.conversation_id
-            || message.sender_id != self.contract.sender_id
-        {
-            return Intent::Review;
-        }
-        let Some(first) = message.text.lines().find(|line| !line.trim().is_empty()) else {
-            return Intent::Review;
-        };
-        if first.trim() == self.contract.status_command {
-            return Intent::Status;
-        }
-        if first.trim() == self.contract.execute_command
+        self.resolve_intent(kind, message, now, Intent::Review)
+    }
+
+    pub(crate) fn eligible(
+        &self,
+        kind: ConversationKind,
+        message: &StreamInboxEntry,
+        now: i64,
+    ) -> bool {
+        kind == ConversationKind::Group
+            && message.conversation_id == self.contract.conversation_id
+            && self.contract.sender_ids.contains(&message.sender_id)
             && self.is_current(now)
             && message.occurred_at_ms.is_some_and(|stamp| {
                 stamp >= self.activated_ms.unwrap_or(i64::MAX)
                     && (now.saturating_sub(LIVE_WINDOW_MS)..=now.saturating_add(CLOCK_SKEW_MS))
                         .contains(&stamp)
             })
-        {
+    }
+
+    pub(crate) fn resolve_intent(
+        &self,
+        kind: ConversationKind,
+        message: &StreamInboxEntry,
+        now: i64,
+        model: Intent,
+    ) -> Intent {
+        if !self.eligible(kind, message, now) {
+            return Intent::Review;
+        }
+        let Some(first) = message.text.lines().find(|line| !line.trim().is_empty()) else {
+            return Intent::Review;
+        };
+        if first.trim() == self.contract.status_command || model == Intent::Status {
+            return Intent::Status;
+        }
+        if first.trim() == self.contract.execute_command || model == Intent::Execute {
             return Intent::Execute;
         }
         Intent::Review
@@ -217,7 +242,7 @@ pub(crate) mod tests {
                 subscription_id: "subscription".into(),
                 subscription_revision: 1,
                 conversation_id: "allowed-group".into(),
-                sender_id: "allowed-peer".into(),
+                sender_ids: vec!["allowed-peer".into()],
                 execute_command: "构建测试包".into(),
                 status_command: "查看测试包状态".into(),
                 valid_until_ms: 20_000,
@@ -282,7 +307,7 @@ pub(crate) mod tests {
             rule.intent(ConversationKind::Group, &message, 3000),
             Intent::Review
         );
-        message.sender_id = rule.contract.sender_id.clone();
+        message.sender_id = rule.contract.sender_ids[0].clone();
         message.occurred_at_ms = Some(999);
         assert_eq!(
             rule.intent(ConversationKind::Group, &message, 3000),

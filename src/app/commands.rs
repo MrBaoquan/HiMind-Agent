@@ -8505,6 +8505,23 @@ fn prepare_workflow_run(
 > {
     let installed =
         crate::workflow::WorkflowStore::open_default()?.load_enabled_for_run(package_id)?;
+    let request_id = format!("{}:{}", context.request_id, crate::workflow_request_id());
+    prepare_installed_workflow_run(&gateway, installed, &input, context, &request_id)
+}
+
+pub(crate) fn prepare_installed_workflow_run(
+    gateway: &CapabilityGateway,
+    installed: crate::workflow::InstalledWorkflow,
+    input: &Value,
+    context: &InvocationContext,
+    request_id: &str,
+) -> Result<
+    (
+        crate::workflow::WorkflowPackage,
+        crate::agent_core_contracts::LocalRun,
+    ),
+    Box<dyn std::error::Error>,
+> {
     let package = installed.package.clone();
     let capabilities = gateway.list_capabilities(context)?;
     let probe_context = context.clone().without_agent_core_run();
@@ -8512,7 +8529,7 @@ fn prepare_workflow_run(
         &package,
         VERSION,
         &capabilities,
-        &input,
+        input,
         |capability_id, input| {
             let mut context = probe_context.clone();
             context.request_id = format!("{}:health:{capability_id}", context.request_id);
@@ -8536,12 +8553,11 @@ fn prepare_workflow_run(
         return Err(format!("workflow preflight failed: {}", report.blockers.join("; ")).into());
     }
     let runner = crate::workflow::WorkflowRunner::open_default()?;
-    let request_id = format!("{}:{}", context.request_id, crate::workflow_request_id());
     let run = runner.start_in_workspace(
         "local-agent",
         &package,
-        &request_id,
-        &input,
+        request_id,
+        input,
         &context.trusted_workspace_ref,
     )?;
     Ok((package, run))

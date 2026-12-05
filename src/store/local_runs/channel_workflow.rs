@@ -1,5 +1,5 @@
 use super::LocalRunLedger;
-use crate::channels::workflow_trigger::{Delivery, DeliveryStatus, Rule};
+use crate::channels::workflow_trigger::{Delivery, DeliveryStatus, Intent, Rule, Target};
 use rusqlite::{params, OptionalExtension, TransactionBehavior};
 use serde_json::Value;
 use std::error::Error;
@@ -10,12 +10,14 @@ impl LocalRunLedger {
     pub(crate) fn reserve_channel_workflow(
         &self,
         rule: &Rule,
+        target: &Target,
         request_id: &str,
     ) -> Result<Delivery> {
         let mut connection = self.connection()?;
         let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let revision = i64::try_from(rule.revision)?;
-        let id = rule.contract.target.delivery_id()?;
+        let id = target.delivery_id()?;
+        let run_id = format!("workflow_run_{id}");
         let prior = tx.query_row(
             "SELECT delivery_id FROM channel_workflow_events WHERE request_id=?1 AND rule_id=?2",
             params![request_id, rule.id],
@@ -26,13 +28,14 @@ impl LocalRunLedger {
             return load(&tx, &prior)?.ok_or_else(|| "CHANNEL_WORKFLOW_RECEIPT_MISSING".into());
         }
         tx.execute(
-            "INSERT INTO channel_workflow_deliveries(id,rule_id,rule_revision,status,target_json)
-             VALUES(?1,?2,?3,'queued',?4) ON CONFLICT(id) DO NOTHING",
+            "INSERT INTO channel_workflow_deliveries(id,run_id,rule_id,rule_revision,status,target_json)
+             VALUES(?1,?2,?3,?4,'queued',?5) ON CONFLICT(id) DO NOTHING",
             params![
                 id,
+                run_id,
                 rule.id,
                 revision,
-                serde_json::to_string(&rule.contract.target)?
+                serde_json::to_string(target)?
             ],
         )?;
         tx.execute(
@@ -46,6 +49,66 @@ impl LocalRunLedger {
 
     pub(crate) fn channel_workflow_delivery(&self, id: &str) -> Result<Option<Delivery>> {
         load(&self.connection()?, id)
+    }
+
+    pub(crate) fn channel_workflow_run(&self, run_id: &str) -> Result<Option<Delivery>> {
+        let connection = self.connection()?;
+        let id: Option<String> = connection
+            .query_row(
+                "SELECT id FROM channel_workflow_deliveries WHERE run_id=?1",
+                [run_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        match id {
+            Some(id) => load(&connection, &id),
+            None => Ok(None),
+        }
+    }
+
+    pub(crate) fn channel_workflow_deliveries(
+        &self,
+        rule_id: &str,
+        queued_only: bool,
+    ) -> Result<Vec<Delivery>> {
+        let connection = self.connection()?;
+        let mut query = connection.prepare(
+            "SELECT id FROM channel_workflow_deliveries WHERE rule_id=?1 AND (?2=0 OR status='queued')
+             ORDER BY rowid DESC LIMIT 100",
+        )?;
+        let ids = query.query_map(params![rule_id, queued_only], |row| row.get::<_, String>(0))?;
+        let mut result = Vec::new();
+        for id in ids {
+            if let Some(row) = load(&connection, &id?)? {
+                result.push(row);
+            }
+        }
+        Ok(result)
+    }
+
+    pub(crate) fn channel_workflow_intent(
+        &self,
+        rule: &Rule,
+        request: &str,
+    ) -> Result<Option<Intent>> {
+        let raw: Option<String> = self.connection()?.query_row(
+            "SELECT intent_json FROM channel_workflow_intents WHERE request_id=?1 AND rule_id=?2 AND revision=?3",
+            params![request, rule.id, i64::try_from(rule.revision)?], |row| row.get(0),
+        ).optional()?;
+        Ok(raw.map(|raw| serde_json::from_str(&raw)).transpose()?)
+    }
+
+    pub(crate) fn record_channel_workflow_intent(
+        &self,
+        rule: &Rule,
+        request: &str,
+        intent: Intent,
+    ) -> Result<()> {
+        self.connection()?.execute(
+            "INSERT OR IGNORE INTO channel_workflow_intents(request_id,rule_id,revision,intent_json) VALUES(?1,?2,?3,?4)",
+            params![request, rule.id, i64::try_from(rule.revision)?, serde_json::to_string(&intent)?],
+        )?;
+        Ok(())
     }
 
     pub(crate) fn channel_workflow_event(
@@ -68,9 +131,6 @@ impl LocalRunLedger {
     /// A crash after this compare-and-set leaves an unknown platform outcome.
     /// Neither a Workflow retry nor another event can acquire the write again.
     pub(crate) fn begin_channel_workflow_write(&self, rule: &Rule, id: &str) -> Result<bool> {
-        if rule.contract.target.delivery_id()? != id {
-            return Ok(false);
-        }
         let changed = self.connection()?.execute(
             "UPDATE channel_workflow_deliveries SET status='upload_unknown'
              WHERE id=?1 AND rule_id=?2 AND rule_revision=?3 AND status='queued'",
@@ -134,11 +194,11 @@ mod tests {
         let ledger = LocalRunLedger::new(path.clone());
         let mut rule = fixture_rule();
         let queued = ledger
-            .reserve_channel_workflow(&rule, "first-event")
+            .reserve_channel_workflow(&rule, &rule.contract.target, "first-event")
             .unwrap();
         assert_eq!(
             ledger
-                .reserve_channel_workflow(&rule, "first-event")
+                .reserve_channel_workflow(&rule, &rule.contract.target, "first-event")
                 .unwrap(),
             queued
         );
@@ -158,7 +218,7 @@ mod tests {
         rule.revision += 1;
         assert_eq!(
             restarted
-                .reserve_channel_workflow(&rule, "different-event")
+                .reserve_channel_workflow(&rule, &rule.contract.target, "different-event")
                 .unwrap()
                 .id,
             *id
@@ -185,12 +245,80 @@ mod tests {
             .insert("environment".into(), json!("other-test"));
         assert_eq!(
             restarted
-                .reserve_channel_workflow(&rule, "first-event")
+                .reserve_channel_workflow(&rule, &rule.contract.target, "first-event")
                 .unwrap()
                 .id,
             *id
         );
         drop(restarted);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn one_channel_workflow_approval_can_deliver_two_commits() {
+        let root = std::env::temp_dir().join(format!(
+            "channel-workflow-branch-{:032x}",
+            rand::random::<u128>()
+        ));
+        let ledger = LocalRunLedger::new(root.join("replay.sqlite3"));
+        let rule = fixture_rule();
+        let first = ledger
+            .reserve_channel_workflow(&rule, &rule.contract.target, "first")
+            .unwrap();
+        let mut next = rule.contract.target.clone();
+        next.commit = "d".repeat(40);
+        let second = ledger
+            .reserve_channel_workflow(&rule, &next, "second")
+            .unwrap();
+        assert_ne!(first.run_id(), second.run_id());
+        assert_eq!(
+            ledger
+                .channel_workflow_run(&second.run_id())
+                .unwrap()
+                .unwrap()
+                .target
+                .commit,
+            next.commit
+        );
+        assert!(ledger
+            .channel_workflow_run("workflow_run_channel-workflow-forged")
+            .unwrap()
+            .is_none());
+        assert_eq!(
+            ledger
+                .reserve_channel_workflow(&rule, &next, "first")
+                .unwrap(),
+            first
+        );
+        assert_eq!(
+            ledger
+                .reserve_channel_workflow(&rule, &next, "second-again")
+                .unwrap(),
+            second
+        );
+        assert!(ledger
+            .begin_channel_workflow_write(&rule, &first.id)
+            .unwrap());
+        assert!(ledger
+            .begin_channel_workflow_write(&rule, &second.id)
+            .unwrap());
+        assert!(!ledger
+            .begin_channel_workflow_write(&rule, &second.id)
+            .unwrap());
+        ledger
+            .record_channel_workflow_intent(&rule, "status-only", Intent::Status)
+            .unwrap();
+        assert_eq!(
+            ledger
+                .channel_workflow_intent(&rule, "status-only")
+                .unwrap(),
+            Some(Intent::Status)
+        );
+        assert!(ledger
+            .channel_workflow_event("status-only", &rule.id)
+            .unwrap()
+            .is_none());
+        drop(ledger);
         std::fs::remove_dir_all(root).unwrap();
     }
 }

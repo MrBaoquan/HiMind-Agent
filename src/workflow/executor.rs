@@ -67,10 +67,12 @@ impl WorkflowGatewayExecutor {
 }
 
 impl WorkflowStepExecutor for WorkflowGatewayExecutor {
-    fn has_bound_step_approval(&self, _step: &WorkflowStep) -> bool {
-        // The executor rechecks the durable exact grant at dispatch. Caller
-        // input cannot choose the reserved channel run identity.
-        crate::channels::workflow_trigger::host::is_channel_run(&self.run_id)
+    fn bound_step_approval(&self, step: &WorkflowStep) -> Result<Option<String>, Box<dyn Error>> {
+        crate::channels::workflow_trigger::host::bound_step_approval(
+            &self.ledger,
+            &self.run_id,
+            step,
+        )
     }
 
     fn approval_target(
@@ -134,7 +136,7 @@ impl WorkflowGatewayExecutor {
         let resolved_input = resolve_completed_step_inputs(input);
         let input = &resolved_input;
         if step.runtime.is_some() {
-            if crate::channels::workflow_trigger::host::is_channel_run(&self.run_id) {
+            if self.ledger.channel_workflow_run(&self.run_id)?.is_some() {
                 return Err("CHANNEL_WORKFLOW_RUNTIME_NOT_ALLOWED".into());
             }
             let is_canceled = || {
@@ -183,7 +185,7 @@ impl WorkflowGatewayExecutor {
                 input,
             )?;
         let mut input = capability_input(&capability.input_schema, &resolved.input);
-        let channel_run = crate::channels::workflow_trigger::host::is_channel_run(&self.run_id);
+        let channel_run = self.ledger.channel_workflow_run(&self.run_id)?.is_some();
         if !channel_run
             && step.approval_required
             && crate::app::extension_binding::prepare(&context, &resolved_id, &mut input)?.is_some()

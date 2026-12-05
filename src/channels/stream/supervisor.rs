@@ -366,7 +366,7 @@ pub(crate) fn invoke(
             let record = owned(&records, &id, &owner)?;
             record.approved()?;
             verified_connector(record)?;
-            group_scope(record, &rule.conversation_id, &rule.sender_id)?;
+            group_scope(record, &rule.conversation_id, &rule.sender_ids)?;
             workflows::configure(gateway, &owner, id, record.revision, rule)
         }
         Request::WorkflowChange {
@@ -388,20 +388,27 @@ pub(crate) fn invoke(
     }
 }
 
-fn group_scope(record: &Subscription, conversation_id: &str, sender_id: &str) -> Result<Scope> {
+fn group_scope(
+    record: &Subscription,
+    conversation_id: &str,
+    sender_ids: &[String],
+) -> Result<Scope> {
     let mut scope = record
         .contract
         .scopes
         .iter()
         .find(|scope| {
             scope.kind == crate::channels::contracts::ConversationKind::Group
-                && scope.allows(conversation_id, sender_id)
+                && !sender_ids.is_empty()
+                && sender_ids
+                    .iter()
+                    .all(|sender| scope.allows(conversation_id, sender))
         })
         .cloned()
         .ok_or("CHANNEL_WORKFLOW_GROUP_SENDER_NOT_ALLOWED")?;
     scope.routes = vec![super::Route {
         conversation_id: conversation_id.to_owned(),
-        sender_ids: vec![sender_id.to_owned()],
+        sender_ids: sender_ids.to_vec(),
     }];
     Ok(scope)
 }
@@ -413,7 +420,7 @@ pub(in crate::channels) fn workflow_scope(rule: &workflow_trigger::Contract) -> 
         return Err("CHANNEL_WORKFLOW_RECEIVE_SCOPE_CHANGED".into());
     }
     record.approved()?;
-    group_scope(record, &rule.conversation_id, &rule.sender_id)
+    group_scope(record, &rule.conversation_id, &rule.sender_ids)
 }
 
 pub(in crate::channels) fn check_workflow_subscription(
