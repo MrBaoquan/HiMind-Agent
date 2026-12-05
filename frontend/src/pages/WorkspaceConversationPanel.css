@@ -557,7 +557,7 @@
 .conversation-project-search-results .btn span { min-width: 0; display: grid; gap: 3px; }
 .conversation-project-search-results small { overflow: hidden; white-space: pre; text-overflow: ellipsis; color: var(--text-muted); }
 .conversation-project-search-results p:empty { display: none; }
-.workspace-conversation-content > :not(.workspace-conversation-messages), .workspace-conversation-compose { flex-shrink: 0; }
+.workspace-conversation-content > :not(.workspace-conversation-messages, .workspace-conversation-reading), .workspace-conversation-compose { flex-shrink: 0; }
 .workspace-conversation-head {
   min-width: 0;
   flex: 1 1 auto;
@@ -669,6 +669,7 @@
   border-color: var(--control-border);
   background: var(--neutral-soft);
 }
+.workspace-conversation-reading { position: relative; display: flex; flex-direction: column; flex: 1; min-height: 0; min-width: 0; }
 .workspace-conversation-messages { min-height: 0; flex: 1 1 0; overflow-y: auto; overflow-anchor: none; overscroll-behavior: contain; padding-block: 20px 24px; scrollbar-width: thin; scrollbar-gutter: stable both-edges; }
 .workspace-conversation-transcript, .workspace-conversation-compose {
   box-sizing: border-box;
