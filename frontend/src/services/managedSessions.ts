@@ -109,7 +109,9 @@ export type ManagedEvent = {
     turn_id?: string | null;
     event_type: string;
     runtime_provider?: ManagedProvider;
-    payload: { content?: string; label?: string; outcome?: string; request_id?: string; activity_id?: string; image_count?: number; review?: ManagedToolReview; artifact?: ManagedWorkflowArtifact; message_sequence?: number; from?: ManagedProvider; to?: ManagedProvider; failure?: ManagedTurnFailure };
+    provider_session_id?: string;
+    occurred_at_ms?: number | null;
+    payload: { content?: string; label?: string; outcome?: string; request_id?: string; activity_id?: string; image_count?: number; review?: ManagedToolReview; artifact?: ManagedWorkflowArtifact; message_sequence?: number; from?: ManagedProvider; to?: ManagedProvider; failure?: ManagedTurnFailure; turn_duration_ms?: number };
   };
 };
 export type ManagedPreview = {

@@ -1,13 +1,19 @@
 import { useEffect, useRef, useState, type ReactNode } from 'react';
-import { Check, ChevronDown, CircleAlert, Clock, Cpu, Plus, RotateCw, Settings2 } from 'lucide-react';
+import { Check, ChevronDown, CircleAlert, Clock, Cpu, Plus, RotateCw, Search, Settings2, Star } from 'lucide-react';
 import { managedProviderNames, managedSessions, type ManagedModelOption, type ManagedSession, type ManagedSettings } from '../services/managedSessions';
 import { BusyIndicator } from '../components/BusyIndicator';
+import { useNavigationPreference } from '../components/useNavigationPreference';
 import { ExecutorLogo, navigateMenu } from './ConversationToolbarMenu';
 import { conversationPathKey } from './conversationWorkspaceTarget';
 import { managedError } from './managedConversationModel';
 
 const catalogTtl = 5 * 60_000;
 const opencodeCatalogTtl = 15_000;
+const modelFavoritesKey = 'workspace-conversation-model-favorites.v1';
+function normalizeFavorites(input: unknown): string[] {
+  if (!Array.isArray(input)) return [];
+  return [...new Set(input.filter((value): value is string => typeof value === 'string' && value.length <= 2048))].slice(0, 80);
+}
 const effortLabels = { none: '无', minimal: '最低', low: '低', medium: '中', high: '高', xhigh: '极高', max: '最大', ultra: 'Ultra' };
 export type ReasoningEffort = keyof typeof effortLabels;
 export function isReasoningEffort(value: unknown): value is ReasoningEffort {
@@ -73,6 +79,7 @@ type SessionProps = {
 };
 type Props = (DraftProps | SessionProps) & {
   instanceRevision?: string;
+  favoriteInstanceId?: string;
   runtimeRevision?: number;
   onRepair?: () => Promise<void>;
   services?: import('../services/managedSessions').ManagedServiceCatalog;
@@ -97,6 +104,8 @@ export function ConversationModelMenu(props: Props) {
   const [catalog, setCatalog] = useState<{ key: string; value: ModelCatalog }>();
   const [failure, setFailure] = useState<{ key: string; message: string; action: string; repair?: boolean }>();
   const [choosingService, setChoosingService] = useState<{ model?: string }>();
+  const [search, setSearch] = useState('');
+  const favorites = useNavigationPreference(modelFavoritesKey, normalizeFavorites);
   const serviceWrite = useRef(false);
   const inFlight = useRef(false);
   const entry = catalog?.key === key ? catalog.value : cached;
@@ -109,6 +118,17 @@ export function ConversationModelMenu(props: Props) {
   const model = settings?.current_model;
   const displayId = draft ? currentId : props.optimisticModelId || props.pendingModelId || currentId;
   const service = props.services;
+  const nativeFavoriteScope = props.favoriteInstanceId ?? (draft ? props.runtimeInstanceId : undefined);
+  const favoriteId = (id: string, serviceId?: string) => JSON.stringify(serviceId ? ['service', serviceId, id] : [executor, nativeFavoriteScope ?? '', id]);
+  const query = search.trim().toLowerCase();
+  const matches = (values: Array<string | undefined>) => !query || values.some(value => value?.toLowerCase().includes(query));
+  const ordered = <T,>(values: T[], id: (value: T) => string) => [...values].sort((left, right) =>
+    Number(favorites.value.includes(id(right))) - Number(favorites.value.includes(id(left))));
+  const matchingOptions = ordered(options.filter(option => matches([option.label, option.model, option.id, option.provider])), option => favoriteId(option.id));
+  const matchingServices = service?.groups.flatMap(group => {
+    const models = ordered(group.models.filter(model => matches([group.name, model])), model => favoriteId(model, group.id));
+    return models.length || !query ? [{ ...group, models }] : [];
+  }) ?? [];
   const selectedRoute = service?.selected;
   const advertisedEfforts = draft && executor === 'personal.codex' && !selectedRoute && props.reasoning
     ? options.find(option => option.id === currentId)?.reasoning_efforts ?? [] : [];
@@ -236,11 +256,22 @@ export function ConversationModelMenu(props: Props) {
     if (await selectService(serviceId, modelId)) close();
   }
 
+  function favorite(key: string, title: string) {
+    const selected = favorites.value.includes(key);
+    const label = `${selected ? '取消收藏' : '收藏'} ${title}`;
+    return <button type="button" className="conversation-model-favorite" aria-label={label} title={label} aria-pressed={selected}
+      onClick={() => favorites.update(values => selected ? values.filter(value => value !== key) : [key, ...values])}>
+      <Star size={14} fill={selected ? 'currentColor' : 'none'} aria-hidden="true" />
+    </button>;
+  }
+
   return <details ref={disclosure} className="conversation-composer-model-menu" onToggle={event => {
     if (event.currentTarget.open) void readOptions();
+    else setSearch('');
   }} onKeyDown={event => {
     if (event.nativeEvent.isComposing || !event.currentTarget.open) return;
     if (event.key !== 'Escape') {
+      if (event.target instanceof HTMLInputElement && event.key !== 'ArrowDown') return;
       navigateMenu(event);
       return;
     }
@@ -264,6 +295,19 @@ export function ConversationModelMenu(props: Props) {
         : <ChevronDown size={12} aria-hidden="true" />}
     </summary>
     <div className="conversation-composer-model-options" role="group" aria-label="对话模型">
+      {options.length > 0 || Boolean(service?.groups.some(group => group.models.length)) ? <label className="conversation-model-search">
+        <Search size={14} aria-hidden="true" />
+        <input type="search" aria-label="搜索模型" placeholder="搜索模型" value={search} maxLength={200}
+          onChange={event => setSearch(event.target.value)} onKeyDown={event => {
+            if (event.key === 'Enter' || event.nativeEvent.isComposing) {
+              event.stopPropagation();
+              if (!event.nativeEvent.isComposing) event.preventDefault();
+            } else if (event.key === 'ArrowDown') {
+              const first = disclosure.current?.querySelector<HTMLButtonElement>('.conversation-model-row > button:not(:disabled)');
+              if (first) { event.preventDefault(); event.stopPropagation(); first.focus(); }
+            }
+          }} />
+      </label> : null}
       {props.executorChoices ? <div className="conversation-executor-options" role="group" aria-label="执行器">
         {props.executorChoices(close)}
       </div> : null}
@@ -276,11 +320,11 @@ export function ConversationModelMenu(props: Props) {
           <p role="status"><CircleAlert size={14} aria-hidden="true" />{modelIssue.message}</p>
           <button type="button" disabled={props.disabled} onClick={() => void recoverCatalog()}><RotateCw size={14} aria-hidden="true" /><span>{modelIssue.action}</span></button>
         </> : null}
-      {options.length ? options.map(option => <button key={option.id} type="button"
+      {options.length ? matchingOptions.map(option => <div className="conversation-model-row" key={option.id}><button type="button"
           aria-pressed={option.id === currentId} disabled={props.disabled || locked} title={option.label} onClick={() => choose(option.id)}>
           {option.id === currentId ? <Check size={14} aria-hidden="true" /> : <span aria-hidden="true" />}
           <span>{option.label}</span>
-        </button>)
+        </button>{favorite(favoriteId(option.id), option.label)}</div>)
         : !loading && !modelIssue ? <p>{model ? `当前模型 · ${model.model}` : '执行器未提供可选模型'}</p> : null}
       {!loading && !modelIssue && locked ? <p>当前轮次结束后可切换模型</p> : null}
       {efforts.length > 0 && props.reasoning ? <label className="conversation-model-effort"
@@ -298,18 +342,18 @@ export function ConversationModelMenu(props: Props) {
         {selectedRoute ? <button type="button" onClick={() => void chooseService()} disabled={props.disabled}>
           <Cpu size={14} aria-hidden="true" /><span>使用执行器模型</span>
         </button> : null}
-        {service.groups.map(group => <div key={group.id} className="conversation-service-model-group" role="group" aria-label={group.name}>
+        {matchingServices.map(group => <div key={group.id} className="conversation-service-model-group" role="group" aria-label={group.name}>
           <div title={group.name}>{group.name}</div>
           {!group.codex_compatible ? <p>此服务仅提供 Anthropic 接口，当前会话绑定需要 OpenAI 兼容端点。</p>
             : !service.supported ? <p>切换到 Codex 后可使用此服务。</p> : null}
           {group.models.map(model => {
             const chosen = selectedRoute?.service_id === group.id && selectedRoute.model_id === model;
-            return <button key={model} type="button" aria-pressed={chosen} title={model}
+            return <div className="conversation-model-row" key={model}><button type="button" aria-pressed={chosen} title={model}
               disabled={props.disabled || !service.supported || !group.codex_compatible}
               onClick={() => void chooseService(group.id, model)}>
               {chosen ? <Check size={14} aria-hidden="true" /> : <span aria-hidden="true" />}
               <span>{model}</span>
-            </button>;
+            </button>{favorite(favoriteId(model, group.id), `${group.name} · ${model}`)}</div>;
           })}
         </div>)}
         <button type="button" onClick={() => { close(); props.onOpenServices?.(true); }}>
@@ -319,6 +363,8 @@ export function ConversationModelMenu(props: Props) {
           <Settings2 size={14} aria-hidden="true" /><span>管理服务</span>
         </button>
       </> : null}
+      {query && !matchingOptions.length && !matchingServices.some(group => group.models.length) && !loading ? <p role="status">没有匹配的模型</p> : null}
+      {favorites.error ? <p role="status">{favorites.error}</p> : null}
     </div>
   </details>;
 }

@@ -264,7 +264,15 @@ try {
     if ($SkipFrontend) {
         if (-not (Test-Path -LiteralPath (Join-Path $distDirectory 'index.html'))) { throw 'frontend/dist is missing and -SkipFrontend was requested' }
     } else {
-        Invoke-BuildCommand 'npm.cmd' @('run','build') (Join-Path $Repository 'frontend') (Join-Path $evidence 'frontend-build.log')
+        # The fixture runner redirects Vite output away from the directory Tauri embeds.
+        $serviceUiRuntimeRoot = [Environment]::GetEnvironmentVariable('SERVICE_UI_RUNTIME_ROOT', 'Process')
+        try {
+            [Environment]::SetEnvironmentVariable('SERVICE_UI_RUNTIME_ROOT', $null, 'Process')
+            Invoke-BuildCommand 'npm.cmd' @('run','build') (Join-Path $Repository 'frontend') (Join-Path $evidence 'frontend-build.log')
+        }
+        finally {
+            [Environment]::SetEnvironmentVariable('SERVICE_UI_RUNTIME_ROOT', $serviceUiRuntimeRoot, 'Process')
+        }
         if ($plan.plan.frontend) {
             Invoke-BuildCommand 'npm.cmd' @('run','check:ui') (Join-Path $Repository 'frontend') (Join-Path $evidence 'frontend-checks.log')
         }

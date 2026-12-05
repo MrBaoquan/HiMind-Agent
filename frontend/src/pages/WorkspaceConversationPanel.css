@@ -715,7 +715,7 @@
 .workspace-conversation-retry { display: flex; align-items: center; flex-wrap: wrap; gap: var(--space-2); padding-block: var(--space-2); font-size: var(--fs-meta); color: var(--text-muted); }
 .workspace-conversation-retry p { flex: 1 1 100%; margin: 0; }
 .workspace-conversation-pending-input { margin: 0; padding: var(--space-2) var(--conversation-gutter); border-top: 1px solid var(--border); background: var(--warning-soft); color: var(--warning-strong); font-size: var(--fs-meta); }
-.workspace-conversation-history { position: absolute; inset: auto 0 12px; z-index: 2; display: flex; justify-content: center; pointer-events: none; }
+.workspace-conversation-history { position: absolute; inset: auto 0 12px; z-index: 2; display: flex; justify-content: center; gap: 5px; pointer-events: none; }
 .workspace-conversations .workspace-conversation-history .btn { pointer-events: auto; display: grid; place-items: center; width: 32px; min-width: 32px; height: 32px; min-height: 32px; padding: 0; border-radius: 50%; color: var(--text); background: var(--conversation-surface); border: 1px solid var(--border); box-shadow: var(--shadow-1); }
 .workspace-conversation-compose {
   position: sticky;
@@ -913,6 +913,11 @@
   box-shadow: var(--shadow-2);
 }
 .conversation-composer-model-menu:not([open]) > .conversation-composer-model-options { display: none; }
+.conversation-model-search { display: flex; align-items: center; gap: 6px; padding: 4px 8px; color: var(--text-muted); border-block-end: 1px solid var(--border); }
+.conversation-model-search input { flex: 1; min-width: 0; min-height: 28px; color: var(--text); border: 0; border-radius: 3px; background: transparent; font: inherit; }
+.conversation-model-row { min-width: 0; display: grid; grid-template-columns: minmax(0, 1fr) 28px; }
+.conversation-model-row button.conversation-model-favorite { display: grid; grid-template-columns: 1fr; place-items: center; padding: 0; color: var(--text-muted); }
+.conversation-model-row button.conversation-model-favorite[aria-pressed="true"] { color: var(--primary); background: transparent; }
 .conversation-service-model-group { display: grid; gap: 2px; padding-block: 4px; border-top: 1px solid var(--border); }
 .conversation-service-model-group > div { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .conversation-service-model-group > div,
@@ -920,7 +925,7 @@
 .conversation-executor-options > button,
 .conversation-executor-edit > button,
 .conversation-composer-model-options > button,
-.conversation-service-model-group > button {
+.conversation-model-row > button {
   min-width: 0;
   min-height: 32px;
   display: grid;
@@ -952,11 +957,11 @@
 .conversation-executor-edit textarea { width: 100%; resize: vertical; font: inherit; }
 .conversation-executor-options > button:hover:not(:disabled), .conversation-executor-options > button[aria-pressed="true"],
 .conversation-executor-edit > button:hover:not(:disabled),
-.conversation-composer-model-options > button:hover:not(:disabled), .conversation-service-model-group > button:hover:not(:disabled),
-.conversation-composer-model-options > button[aria-pressed="true"], .conversation-service-model-group > button[aria-pressed="true"] { background: var(--neutral-soft); }
-.conversation-composer-model-options > button > :first-child, .conversation-service-model-group > button > :first-child { display: grid; place-items: center; width: 18px; height: 18px; color: var(--primary); }
-.conversation-composer-model-options > button > span:last-child, .conversation-service-model-group > button > span:last-child { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.conversation-composer-model-options > button:disabled, .conversation-service-model-group > button:disabled { opacity: .55; cursor: default; }
+.conversation-composer-model-options > button:hover:not(:disabled), .conversation-model-row > button:hover:not(:disabled),
+.conversation-composer-model-options > button[aria-pressed="true"], .conversation-model-row > button[aria-pressed="true"] { background: var(--neutral-soft); }
+.conversation-composer-model-options > button > :first-child, .conversation-model-row > button:not(.conversation-model-favorite) > :first-child { display: grid; place-items: center; width: 18px; height: 18px; color: var(--primary); }
+.conversation-composer-model-options > button > span:last-child, .conversation-model-row > button > span:last-child { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.conversation-composer-model-options > button:disabled, .conversation-model-row > button:disabled { opacity: .55; cursor: default; }
 .conversation-composer-model-options > p { margin: 0; padding: 7px 8px; color: var(--text-muted); font-size: 11px; }
 .conversation-composer-model-options > p[role="status"] { display: flex; align-items: center; gap: 6px; }
 .conversation-model-effort { display: flex; justify-content: space-between; align-items: center; gap: 8px; padding: 6px 8px; color: var(--text-muted); font-size: var(--fs-meta); }
@@ -986,6 +991,8 @@
 .conversation-composer-feedback { margin-block-end: var(--space-2); }
 .conversation-composer-activity { width: min(720px, calc(100% - 32px)); margin: 0 auto var(--space-1); color: var(--text-muted); font-size: var(--fs-meta); }
 .conversation-composer-activity summary { display: flex; align-items: center; gap: var(--space-2); min-height: 26px; cursor: pointer; }
+.conversation-running-time { display: flex; align-items: center; gap: var(--space-2); min-height: 26px; }
+.conversation-composer-activity small { font-variant-numeric: tabular-nums; }
 .conversation-composer-activity summary span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .conversation-composer-activity :is(summary, li) small { margin-inline-start: auto; white-space: nowrap; }
 .conversation-composer-activity ul { margin: 0; padding: 0; max-height: 100px; overflow: auto; list-style: none; }

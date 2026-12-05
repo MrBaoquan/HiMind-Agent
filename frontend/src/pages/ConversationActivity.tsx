@@ -1,12 +1,25 @@
 import { useEffect, useRef, useState } from 'react';
 import { Clock, Square } from 'lucide-react';
 import { managedSessions, type ManagedBackgroundActivity, type ManagedEvent } from '../services/managedSessions';
+import { formatTurnDuration } from './conversationTiming';
 
-export function ConversationActivity({ sessionId, nativeSessionId, observeBackground, activeTurn, pendingTools, locate }: {
+function RunningTime({ startedAt }: { startedAt: number }) {
+  const [now, setNow] = useState(Date.now);
+  useEffect(() => {
+    const tick = () => setNow(Date.now());
+    tick();
+    const timer = window.setInterval(tick, 1000);
+    return () => window.clearInterval(timer);
+  }, [startedAt]);
+  return now - startedAt >= 10_000 ? <>运行中 · {formatTurnDuration(now - startedAt)}</> : <>运行中</>;
+}
+
+export function ConversationActivity({ sessionId, nativeSessionId, observeBackground, activeTurn, startedAt, pendingTools, locate }: {
   sessionId: string;
   nativeSessionId?: string;
   observeBackground: boolean;
   activeTurn: string;
+  startedAt?: number;
   pendingTools: ManagedEvent[];
   locate: (sequence: number) => void;
 }) {
@@ -87,13 +100,16 @@ export function ConversationActivity({ sessionId, nativeSessionId, observeBackgr
 
   const terminals = observeBackground ? groups.flatMap(group => group.process_ids.map(processId => ({ group, processId }))) : [];
   const latest = pendingTools[pendingTools.length - 1];
-  if (!terminals.length && !latest && !stopIssue) return null;
+  const running = activeTurn && startedAt !== undefined ? <RunningTime startedAt={startedAt} /> : null;
+  if (!terminals.length && !latest && !stopIssue) return running ? <div className="conversation-composer-activity conversation-running-time">
+    <Clock size={13} aria-hidden="true" /><small>{running}</small>
+  </div> : null;
   return <details className="conversation-composer-activity">
     <summary>
       <Clock size={13} aria-hidden="true" />
       <span>{terminals.length ? `后台终端 · ${terminals.length}` : latest?.event.payload.label || '工具活动'}</span>
-      <small>{terminals.length ? stale ? '状态待核对' : '进行中'
-        : latest?.event.turn_id === activeTurn ? '进行中' : '结果待核对'}</small>
+      <small>{running ?? (terminals.length ? stale ? '状态待核对' : '进行中'
+        : latest?.event.turn_id === activeTurn ? '进行中' : '结果待核对')}</small>
     </summary>
     <ul>
       {terminals.map(({ group, processId }) => <li key={group.segment + ':' + processId}>

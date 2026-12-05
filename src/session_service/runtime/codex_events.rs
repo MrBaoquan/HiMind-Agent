@@ -8,6 +8,7 @@ use sha2::{Digest, Sha256};
 pub(crate) const CONTEXT_USAGE_EVENT: &str = "context.usage";
 pub(crate) const COMPACTION_STARTED: &str = "context.compaction.started";
 pub(crate) const COMPACTION_COMPLETED: &str = "context.compaction.completed";
+pub(super) const MAX_UNIX_MILLIS: i64 = 253_402_300_799_999;
 
 fn text(value: &str, max: usize) -> String {
     value.chars().take(max).collect()
@@ -41,9 +42,10 @@ pub(crate) fn valid_failure(value: &Value) -> bool {
                 }
         }
         Some("route_not_found") => fields.len() == 2 && status == Some(404),
-        Some("image_input_unsupported") => (fields.len() == 1
-            && !fields.contains_key("http_status"))
-            || (fields.len() == 2 && status.is_some_and(|code| matches!(code, 400 | 415 | 422))),
+        Some("image_input_unsupported") => {
+            (fields.len() == 1 && !fields.contains_key("http_status"))
+                || (fields.len() == 2 && status.is_some_and(|code| matches!(code, 400 | 415 | 422)))
+        }
         Some("http_error") => {
             fields.len() == 2 && status.is_some_and(|code| (400..=599).contains(&code))
         }
@@ -68,7 +70,9 @@ fn turn_failure(error: &Value) -> Option<Value> {
         .filter(|code| (400..=599).contains(code));
     let native_error = message.find('{').and_then(|start| {
         serde_json::Deserializer::from_str(&message[start..])
-            .into_iter::<Value>().next()?.ok()
+            .into_iter::<Value>()
+            .next()?
+            .ok()
     });
     if native_error.as_ref().is_some_and(|error| {
         super::codex_images::definite_rejection(http_status.map(|status| status as u16), error)
@@ -81,7 +85,9 @@ fn turn_failure(error: &Value) -> Option<Value> {
         });
     }
     let http_status = http_status?;
-    if http_status == 404 && message.contains(crate::session_service::service_routes::UPSTREAM_NOT_FOUND) {
+    if http_status == 404
+        && message.contains(crate::session_service::service_routes::UPSTREAM_NOT_FOUND)
+    {
         return Some(json!({"kind":"route_not_found","http_status":404}));
     }
     let model = (http_status == 404)
@@ -342,7 +348,37 @@ pub(super) fn project(message: &Value) -> Result<Option<SessionRuntimeEvent>, St
     if let Some(evidence) = delivery_evidence {
         payload["delivery_evidence"] = json!(evidence);
     }
-    observation(native, turn, kind, identity, payload).map(Some)
+    let mut event = observation(native, turn, kind, identity, payload)?;
+    let native_turn = &params["turn"];
+    let seconds = |value: &Value| {
+        value
+            .as_i64()
+            .filter(|time| (1..=MAX_UNIX_MILLIS / 1000).contains(time))
+            .map(|time| time * 1000)
+    };
+    event.occurred_at_ms = match method {
+        "turn/started" => seconds(&native_turn["startedAt"]),
+        "turn/completed" => seconds(&native_turn["completedAt"]),
+        "item/completed" if matches!(kind, "message.user" | "message.assistant") => params["item"]
+            ["completedAtMs"]
+            .as_i64()
+            .filter(|time| (1..=MAX_UNIX_MILLIS).contains(time)),
+        _ => None,
+    };
+    if method == "turn/completed" {
+        if let Some(duration) = native_turn["durationMs"]
+            .as_i64()
+            .filter(|value| (1..=MAX_UNIX_MILLIS).contains(value))
+        {
+            let boundaries = seconds(&native_turn["startedAt"]).zip(event.occurred_at_ms);
+            if boundaries
+                .is_none_or(|(start, end)| end >= start && (end - start).abs_diff(duration) < 1000)
+            {
+                event.payload["turn_duration_ms"] = json!(duration);
+            }
+        }
+    }
+    Ok(Some(event))
 }
 
 pub(super) fn history(thread: &Value) -> Result<Vec<SessionRuntimeEvent>, String> {
@@ -373,7 +409,7 @@ pub(super) fn history(thread: &Value) -> Result<Vec<SessionRuntimeEvent>, String
             .and_then(Value::as_str)
             .filter(|id| !id.is_empty() && id.len() <= 512 && !id.chars().any(char::is_control));
         if let Some(event) = project(
-            &json!({"method":"turn/started","params":{"threadId":native,"turn":{"id":id}}}),
+            &json!({"method":"turn/started","params":{"threadId":native,"turn":{"id":id,"startedAt":turn["startedAt"]}}}),
         )? {
             events.push(event);
         }
@@ -480,7 +516,10 @@ mod tests {
                 crate::session_service::service_routes::UPSTREAM_NOT_FOUND),
             "additionalDetails":"private fixture"
         })).unwrap();
-        assert_eq!(diagnostic, json!({"kind":"route_not_found","http_status":404}));
+        assert_eq!(
+            diagnostic,
+            json!({"kind":"route_not_found","http_status":404})
+        );
         assert!(valid_failure(&diagnostic));
     }
 
@@ -549,6 +588,37 @@ mod tests {
     }
 
     #[test]
+    fn native_message_and_turn_times_match_live_history_and_preserve_legacy_replay() {
+        let item = json!({"type":"agentMessage","id":"answer","text":"answer","completedAtMs":1_796_000_048_040_i64});
+        let turn = json!({"id":"turn","status":"completed","startedAt":1_796_000_000_i64,
+            "completedAt":1_796_000_048_i64,"durationMs":48_120, "items":[item]});
+        let live =
+            project(&json!({"method":"turn/completed","params":{"threadId":"native","turn":turn}}))
+                .unwrap()
+                .unwrap();
+        let projected = history(&json!({"id":"native","turns":[turn]})).unwrap();
+        assert_eq!(projected[0].occurred_at_ms, Some(1_796_000_000_000));
+        assert_eq!(projected[1].occurred_at_ms, Some(1_796_000_048_040));
+        assert_eq!(live.occurred_at_ms, Some(1_796_000_048_000));
+        assert_eq!(live.payload["turn_duration_ms"], 48_120);
+        assert_eq!(projected[2], live);
+        let legacy = project(&json!({"method":"turn/completed","params":{"threadId":"native","turn":{"id":"turn","status":"completed"}}})).unwrap().unwrap();
+        assert!(legacy.matches_replay(&live));
+        assert!(live.matches_replay(&legacy));
+        let mut inconsistent = turn;
+        inconsistent["durationMs"] = json!(360_000);
+        let invalid = project(
+            &json!({"method":"turn/completed","params":{"threadId":"native","turn":inconsistent}}),
+        )
+        .unwrap()
+        .unwrap();
+        assert!(invalid.payload["turn_duration_ms"].is_null());
+        let mut conflict = live.clone();
+        conflict.payload["turn_duration_ms"] = json!(48_110);
+        assert!(!live.matches_replay(&conflict));
+    }
+
+    #[test]
     fn active_snapshot_does_not_commit_partial_assistant_text_or_unfinished_tool_results() {
         let thread = json!({"id":"native-1","turns":[{"id":"turn-1","status":"inProgress","items":[
             {"type":"agentMessage","id":"message-1","text":"partial"},
@@ -566,10 +636,30 @@ mod tests {
     #[test]
     fn only_explicit_image_modality_rejection_gets_recovery_code() {
         for (status, code, message, expected) in [
-            (400, "unsupported_modality", "This model does not support image input.", "image_input_unsupported"),
-            (422, "image_input_not_supported", "credential-like payload omitted", "image_input_unsupported"),
-            (400, "invalid_image_format", "Invalid image format.", "http_error"),
-            (429, "image_input_not_supported", "Rate limit reached.", "http_error"),
+            (
+                400,
+                "unsupported_modality",
+                "This model does not support image input.",
+                "image_input_unsupported",
+            ),
+            (
+                422,
+                "image_input_not_supported",
+                "credential-like payload omitted",
+                "image_input_unsupported",
+            ),
+            (
+                400,
+                "invalid_image_format",
+                "Invalid image format.",
+                "http_error",
+            ),
+            (
+                429,
+                "image_input_not_supported",
+                "Rate limit reached.",
+                "http_error",
+            ),
             (504, "timeout", "Timed out submitting image.", "http_error"),
         ] {
             let error = json!({"error":{"code":code,"message":message}});
@@ -581,11 +671,15 @@ mod tests {
         }
         let body = json!({"type":"error","error":{"code":"himind_image_input_unsupported",
             "message":crate::session_service::service_routes::IMAGE_NOT_SUPPORTED}});
-        let diagnostic = turn_failure(&json!({"message":body.to_string(),"codexErrorInfo":"other"})).unwrap();
+        let diagnostic =
+            turn_failure(&json!({"message":body.to_string(),"codexErrorInfo":"other"})).unwrap();
         assert_eq!(diagnostic, json!({"kind":"image_input_unsupported"}));
         assert!(valid_failure(&diagnostic));
         let direct = json!({"error":{"code":"unsupported_modality","message":"This model does not support image input."}});
-        assert_eq!(turn_failure(&json!({"message":direct.to_string(),"codexErrorInfo":"other"})), Some(diagnostic));
+        assert_eq!(
+            turn_failure(&json!({"message":direct.to_string(),"codexErrorInfo":"other"})),
+            Some(diagnostic)
+        );
     }
 
     #[test]

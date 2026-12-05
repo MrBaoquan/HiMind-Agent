@@ -668,9 +668,19 @@ try {
   await input.fill('这条稍后取消');
   await desktop.getByRole('button', {name: '加入队列', exact: true}).click();
   await inbox.getByText('这条稍后取消', {exact:true}).waitFor();
-  await inbox.getByRole('button', {name: '编辑待处理消息 1', exact:true}).click();
+  const editFirst = inbox.getByRole('button', {name: '编辑待处理消息 1', exact:true});
+  const originalContent = (await backend(desktop)).inbox.find(row => row.state === 'queued')?.content;
+  await editFirst.click();
   await first.fill('编辑后的下一条');
-  await inbox.getByRole('button', {name: '保存待处理消息'}).click();
+  await first.evaluate(element => element.dispatchEvent(new KeyboardEvent('keydown', {
+    key:'Enter',ctrlKey:true,isComposing:true,bubbles:true,cancelable:true,
+  })));
+  assert.equal((await backend(desktop)).inbox.find(row => row.state === 'queued')?.content, originalContent);
+  await first.press('Escape');
+  await first.waitFor({state:'hidden'});
+  assert.equal(await editFirst.evaluate(element => element === document.activeElement), true);
+  await editFirst.click();
+  await first.press('Control+Enter');
   await eventually(async () => (await backend(desktop)).inbox.find(row => row.state === 'queued')?.content === '编辑后的下一条', 'queue edit was not saved');
   assert.deepEqual((await backend(desktop)).inbox.find(row => row.state === 'queued').file_references, ['config/release.json']);
   assert.deepEqual((await backend(desktop)).inbox.find(row => row.state === 'queued').skill_references, ['review']);
