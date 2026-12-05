@@ -24,7 +24,6 @@ use std::time::Duration;
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 type Rules = BTreeMap<String, Rule>;
-const MAX_VALIDITY_MS: i64 = 30 * 24 * 60 * 60 * 1000;
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -35,7 +34,7 @@ pub(in crate::channels) struct Configure {
     execute_command: String,
     #[serde(default)]
     status_command: String,
-    valid_until_ms: i64,
+    valid_until_ms: Option<i64>,
     project_id: String,
     workspace_id: String,
     git_ref: String,
@@ -312,7 +311,7 @@ pub(in crate::channels) fn configure(
 ) -> Result<Value> {
     let expires = request.valid_until_ms;
     let now = now_ms();
-    if expires <= now || expires > now + MAX_VALIDITY_MS {
+    if expires.is_some_and(|until| until <= now) {
         return Err("CHANNEL_WORKFLOW_VALIDITY_INVALID".into());
     }
     let root = workspace(&request.project_id, &request.workspace_id)?;
@@ -363,7 +362,7 @@ pub(in crate::channels) fn configure(
     if rows.values().any(|rule| {
         rule.id != id
             && !rule.approval_id.is_empty()
-            && rule.contract.valid_until_ms > now
+            && rule.contract.valid_until_ms.is_none_or(|until| until > now)
             && rule.contract.subscription_id == contract.subscription_id
             && rule.contract.conversation_id == contract.conversation_id
             && rule
@@ -440,7 +439,11 @@ pub(in crate::channels) fn change(
         super::super::stream::supervisor::check_workflow_subscription(&rule.contract)?;
         ApprovalManager::global().verify_subject_approval(&rule.approval_id, &rule.subject()?)?;
         verify_target(gateway, &rule.contract.target)?;
-        if rule.contract.valid_until_ms <= now_ms() {
+        if rule
+            .contract
+            .valid_until_ms
+            .is_some_and(|until| until <= now_ms())
+        {
             return Err("CHANNEL_WORKFLOW_RULE_EXPIRED".into());
         }
         rule.activated_ms.get_or_insert_with(now_ms);

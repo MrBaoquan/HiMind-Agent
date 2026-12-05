@@ -39,7 +39,7 @@ pub(crate) struct Contract {
     pub sender_ids: Vec<String>,
     pub execute_command: String,
     pub status_command: String,
-    pub valid_until_ms: i64,
+    pub valid_until_ms: Option<i64>,
     pub target: Target,
 }
 
@@ -141,7 +141,8 @@ impl Rule {
     }
 
     pub(crate) fn is_current(&self, now: i64) -> bool {
-        self.activated_ms.is_some_and(|since| since <= now) && now < self.contract.valid_until_ms
+        self.activated_ms.is_some_and(|since| since <= now)
+            && self.contract.valid_until_ms.is_none_or(|until| now < until)
     }
 
     pub(crate) fn intent(
@@ -245,7 +246,7 @@ pub(crate) mod tests {
                 sender_ids: vec!["allowed-peer".into()],
                 execute_command: "构建测试包".into(),
                 status_command: "查看测试包状态".into(),
-                valid_until_ms: 20_000,
+                valid_until_ms: Some(20_000),
                 target: Target {
                     project_id: "test-project".into(),
                     workspace_id: "test-workspace".into(),
