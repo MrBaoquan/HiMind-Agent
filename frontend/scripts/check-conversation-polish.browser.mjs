@@ -178,8 +178,8 @@ try{
  await crossProject.locator('article[data-find-match]').getByText('剪辑流程可用。',{exact:true}).waitFor();
  await crossProject.close();
  checks.push('Ctrl+K switches between project, conversation title and scoped Unicode message search and locates the exact hit');
- for (const [theme,width] of [['light',1440],['dark',360]]) {
-  const timeContext=await browser.newContext({colorScheme:theme,viewport:{width,height:900},reducedMotion:'reduce',hasTouch:width<400,isMobile:width<400});
+ for (const [theme,width,touch] of [['light',1440,false],['dark',360,true],['dark',360,false]]) {
+  const timeContext=await browser.newContext({colorScheme:theme,viewport:{width,height:900},reducedMotion:'reduce',hasTouch:touch,isMobile:touch});
   try {
    const timePage=await timeContext.newPage();
    timePage.on('pageerror',error=>errors.push(error.message));
@@ -194,7 +194,7 @@ try{
    const oldTime=oldPrompt.getByRole('button',{name:/消息时间/});
    if(width<400) assert.ok((await rect(oldPrompt.locator('.managed-user-bubble'))).width>100,'touch actions leave the message bubble its own width');
    assert.match(await oldTime.locator('time').innerText(),/\d{1,2}[/月]\d{1,2}.*14:32/);
-   if(width<400) await oldTime.tap();else { await oldTime.focus(); await oldTime.press('Enter'); }
+   if(touch) await oldTime.tap();else { await oldTime.focus(); await oldTime.press('Enter'); }
    await oldPrompt.getByRole('status').filter({hasText:/消息时间/}).waitFor();
    await timePage.screenshot({path:resolve(runtime.directory,'message-time-'+theme+'.png'),animations:'disabled'});
    const short=log.locator('article.assistant').filter({hasText:'简短的回复'});
@@ -210,8 +210,8 @@ try{
    assert.ok(detailBox.x>=logBox.x-1&&detailBox.right<=logBox.right+1,'expanded assistant time stays within the transcript');
    assert.equal(expanded.scrollWidth,closed.scrollWidth,'expanded assistant time does not grow the scrollable width');
    assert.equal(expanded.scrollLeft,0,'expanded assistant time does not scroll the transcript horizontally');
-   geometry.push({theme,width,assistantTime:detailBox,transcript:logBox,before:closed,after:expanded});
-   await timePage.screenshot({path:resolve(runtime.directory,'assistant-time-'+theme+'.png'),animations:'disabled'});
+   geometry.push({theme,width,touch,assistantTime:detailBox,transcript:logBox,before:closed,after:expanded});
+   await timePage.screenshot({path:resolve(runtime.directory,'assistant-time-'+theme+'-'+(touch?'touch':'mouse')+'.png'),animations:'disabled'});
    await answerTime.press('Escape');
    await detail.waitFor({state:'hidden'});
    const unanchored=log.locator('article.assistant').filter({hasText:'起点不属于这个执行段'});
