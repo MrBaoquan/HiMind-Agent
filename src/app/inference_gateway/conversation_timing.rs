@@ -1,5 +1,6 @@
 //! Timing for authenticated managed Codex requests forwarded as native Responses SSE.
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 
 #[derive(Clone, Debug)]
@@ -60,6 +61,7 @@ mod tests {
             json!({"type":"response.output_text.done","item_id":"msg","content_index":0}),
         );
         let mut tools = observed.clone();
+        let mut missing_text = observed.clone();
         event(
             &mut tools,
             240,
@@ -69,11 +71,19 @@ mod tests {
             "usage":{"input_tokens":9,"output_tokens":7,"total_tokens":16,"output_tokens_details":{"reasoning_tokens":0}},
             "output":[{"id":"msg","type":"message","role":"assistant","content":[{"type":"output_text","text":"First. Second."}]}]}});
         event(&mut tools, 260, done.clone());
+        let mut incomplete = done.clone();
+        incomplete["response"]["output"][0]["content"][0]["text"] =
+            json!("First. Missing. Second.");
+        event(&mut missing_text, 260, incomplete);
         event(&mut observed, 260, done);
         let sample = observed.finish("request", 5).unwrap();
         assert_eq!(sample.first_text_ms, 55);
         assert_eq!(sample.generation_ms, Some(120));
         assert_eq!(tools.finish("request", 5).unwrap().generation_ms, None);
+        assert_eq!(
+            missing_text.finish("request", 5).unwrap().generation_ms,
+            None
+        );
     }
 }
 
@@ -86,6 +96,7 @@ pub(super) struct Observation {
     item: Option<String>,
     text_start: Option<u64>,
     text_end: Option<u64>,
+    text_digest: Sha256,
     text_done: bool,
     text_only: bool,
     completed: Option<(u64, u64, Option<u64>)>,
@@ -119,6 +130,7 @@ impl Observation {
             item: None,
             text_start: None,
             text_end: None,
+            text_digest: Sha256::new(),
             text_done: false,
             text_only: true,
             completed: None,
@@ -151,6 +163,9 @@ impl Observation {
                 }
                 self.text_start.get_or_insert(now);
                 self.text_end = Some(now);
+                if let Some(delta) = data["delta"].as_str() {
+                    self.text_digest.update(delta.as_bytes());
+                }
                 let item = data["item_id"]
                     .as_str()
                     .filter(|id| !id.is_empty() && id.len() <= 512);
@@ -208,7 +223,12 @@ impl Observation {
                         && items[0]["type"] == "message"
                         && items[0]["role"] == "assistant"
                         && items[0]["content"].as_array().is_some_and(|parts| {
-                            parts.len() == 1 && parts[0]["type"] == "output_text"
+                            parts.len() == 1
+                                && parts[0]["type"] == "output_text"
+                                && parts[0]["text"].as_str().is_some_and(|text| {
+                                    Sha256::digest(text.as_bytes())
+                                        == self.text_digest.clone().finalize()
+                                })
                         })
                 });
                 self.completed = balanced.map(|(input, output)| {

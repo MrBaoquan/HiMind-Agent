@@ -4649,7 +4649,8 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
               kind="context" value="" onOpen={() => { setContextOpenFor(selectedId); void readContextFiles(); }}
               onClose={() => setContextOpenFor(undefined)}>
               {close => <>
-                {contextOpenFor === selectedId && selectedId ? <ConversationUsage session={selectedId}
+                {contextOpenFor === selectedId && selectedId ? <ConversationUsage
+                  key={`${selected.runtime_provider}:${selected.provider_session_id}`} session={selectedId}
                   refresh={JSON.stringify([selected.runtime_provider, scopedStatus?.history_revision,
                     scopedStatus?.turn_state?.turn_id, scopedStatus?.turn_state?.outcome])} /> : null}
                 <p className="conversation-toolbar-note" title={selected.workspace_ref || undefined}>{directoryName(selected.workspace_ref) || '会话工作区'}</p>
