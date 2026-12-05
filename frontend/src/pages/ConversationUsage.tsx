@@ -52,12 +52,12 @@ export function ConversationUsage({ session, refresh }: { session: string; refre
     {first || latest || average ? <section aria-label="输出性能">
       <h4>输出性能</h4>
       <dl className="conversation-usage-facts">
-        {first ? <div title={first.model}><dt>最近首段正文</dt><dd>{first.ms.toLocaleString()} ms</dd></div> : null}
-        {latest ? <div title={latest.model}><dt>最近输出速度</dt><dd>{speed(latest.tps)}</dd></div> : null}
+        {first ? <div><dt title="上游请求至首段正文">最近首段正文</dt><dd title={first.model}>{first.ms.toLocaleString()} ms</dd></div> : null}
+        {latest ? <div><dt title="首末正文增量间的输出速度">最近输出速度</dt><dd title={latest.model}>{speed(latest.tps)}</dd></div> : null}
         {average ? <div><dt>会话加权平均</dt><dd>{speed(average.tps)}</dd></div> : null}
       </dl>
       <small>Codex · 网关流式观测{average ? ` · ${average.samples} 个速度样本` : ''}</small>
-      {first || latest ? <small title="首段从网关发起上游请求计时。速度基于首段到最后一段正文的流式区间。">
+      {first || latest ? <small>
         {[first?.model, latest?.model].filter((model, index, models) => model && models.indexOf(model) === index).join(' · ')}
       </small> : null}
     </section> : null}
