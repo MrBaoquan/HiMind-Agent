@@ -265,20 +265,38 @@ impl LocalRunLedger {
                 return Err("SESSION_MESSAGE_HISTORY_CHANGED".into());
             }
         }
-        let event_types = if query.is_some() {
-            "'message.user','message.assistant'"
+        let (event_predicate, content) = if query.is_some() {
+            (
+                "json_extract(e.payload_json,'$.event_type') IN ('message.user','message.assistant')",
+                "json_extract(e.payload_json,'$.payload.content')",
+            )
         } else {
-            "'message.user'"
+            (
+                "(json_extract(e.payload_json,'$.event_type')='message.user'
+                  OR (json_extract(e.payload_json,'$.event_type')='host.workflow_artifact'
+                      AND e.provider_event_id GLOB 'host:workflow-artifact:*'
+                      AND length(json_extract(e.payload_json,'$.payload.artifact.sha256'))=64
+                      AND json_extract(e.payload_json,'$.payload.artifact.sha256') NOT GLOB '*[^a-f0-9]*'
+                      AND EXISTS(SELECT 1 FROM managed_session_events m
+                          WHERE m.session_id=e.session_id
+                            AND m.sequence=json_extract(e.payload_json,'$.payload.message_sequence')
+                            AND m.sequence<e.sequence
+                            AND json_extract(m.payload_json,'$.turn_id')=json_extract(e.payload_json,'$.turn_id')
+                            AND json_extract(m.payload_json,'$.event_type') IN ('message.user','message.assistant'))))",
+                "CASE WHEN json_extract(e.payload_json,'$.event_type')='message.user'
+                      THEN json_extract(e.payload_json,'$.payload.content')
+                      ELSE json_extract(e.payload_json,'$.payload.artifact.name') END",
+            )
         };
         let mut statement = transaction.prepare(&format!(
             "SELECT {cursor_column},e.session_id,e.sequence,coalesce(o.title,'新对话'),
-                json_extract(e.payload_json,'$.payload.content') AS text,s.project_id
+                {content} AS text,s.project_id,json_extract(e.payload_json,'$.event_type')
              FROM managed_session_events e
              JOIN managed_sessions s ON s.session_id=e.session_id
              LEFT JOIN managed_session_organization o ON o.session_id=e.session_id
              WHERE {scope_predicate} AND s.runtime_provider<>'himind.builtin'
                AND (?2 IS NULL OR {cursor_column}<?2)
-               AND json_extract(e.payload_json,'$.event_type') IN ({event_types})
+               AND {event_predicate}
                AND typeof(text)='text' AND {VISIBLE_TURN}
                AND NOT EXISTS(SELECT 1 FROM managed_session_deletions d WHERE d.session_id=e.session_id)
                AND NOT EXISTS(SELECT 1 FROM managed_personal_chat_profiles p WHERE p.session_id=e.session_id)
@@ -314,7 +332,8 @@ impl LocalRunLedger {
             last = Some(row.get::<_, i64>(0)?);
             matches.push(
                 json!({"session_id":row.get::<_, String>(1)?, "sequence":row.get::<_, u64>(2)?,
-                "title":row.get::<_, String>(3)?, "snippet":snippet, "project_id":row.get::<_, Option<String>>(5)?}),
+                "title":row.get::<_, String>(3)?, "snippet":snippet, "project_id":row.get::<_, Option<String>>(5)?,
+                "event_type":row.get::<_, String>(6)?}),
             );
         }
         Ok(json!({"matches":matches,"next_before":last.filter(|_| more)}))
@@ -411,12 +430,34 @@ mod tests {
              VALUES('managed:source',54,'question-54','1',?1)",
             [json!({"event_type":"message.user","turn_id":"turn-54","payload":{"content":"核对交付"}}).to_string()],
         ).unwrap();
+        for (sequence, source, event_id) in [
+            (55, 54, "host:workflow-artifact:valid"),
+            (56, 53, "host:workflow-artifact:unrelated"),
+            (57, 54, "provider-claimed-artifact"),
+        ] {
+            let event = json!({
+                "event_type":"host.workflow_artifact","turn_id":"turn-54",
+                "payload":{"message_sequence":source,"artifact":{"name":"验收结果.md","sha256":"a".repeat(64)}}
+            });
+            connection.execute(
+                "INSERT INTO managed_session_events(session_id,sequence,provider_event_id,observed_at,payload_json)
+                 VALUES('managed:source',?1,?2,'1',?3)",
+                params![sequence, event_id, event.to_string()],
+            ).unwrap();
+        }
         let turns = ledger
             .search_session_messages("managed:source", None, None, revision)
             .unwrap();
-        assert_eq!(turns["matches"].as_array().unwrap().len(), 1);
-        assert_eq!(turns["matches"][0]["sequence"], 54);
-        assert_eq!(turns["matches"][0]["snippet"], "核对交付");
+        assert_eq!(turns["matches"].as_array().unwrap().len(), 2);
+        assert_eq!(turns["matches"][0]["sequence"], 55);
+        assert_eq!(turns["matches"][0]["event_type"], "host.workflow_artifact");
+        assert_eq!(turns["matches"][0]["snippet"], "验收结果.md");
+        assert_eq!(turns["matches"][1]["sequence"], 54);
+        assert_eq!(turns["matches"][1]["snippet"], "核对交付");
+        let text_search = ledger
+            .search_session_messages("managed:source", Some("验收结果"), None, revision)
+            .unwrap();
+        assert!(text_search["matches"].as_array().unwrap().is_empty());
         drop(connection);
         std::fs::remove_dir_all(root).unwrap();
     }

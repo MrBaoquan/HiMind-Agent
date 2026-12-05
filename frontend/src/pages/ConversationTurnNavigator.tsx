@@ -7,7 +7,7 @@ export function ConversationTurnNavigator({ session, revision, bookmarks, onLoca
   session: string;
   revision: number;
   bookmarks?: readonly number[];
-  onLocate: (sequence: number) => void;
+  onLocate: (sequence: number, eventType?: 'host.workflow_artifact') => void;
 }) {
   const [open, setOpen] = useState(false);
   const [items, setItems] = useState<ManagedMessageMatch[]>([]);
@@ -62,11 +62,11 @@ export function ConversationTurnNavigator({ session, revision, bookmarks, onLoca
       <div className="conversation-project-search-results" aria-busy={status === 'loading'}>
         {items.map(item => <button key={item.sequence} type="button" className="btn" onClick={() => {
           close();
-          onLocate(item.sequence);
-        }}><span><small>{item.snippet}</small></span></button>)}
+          onLocate(item.sequence, item.event_type === 'host.workflow_artifact' ? item.event_type : undefined);
+        }}><span><small>{item.event_type === 'host.workflow_artifact' ? '产物 · ' : ''}{item.snippet}</small></span></button>)}
         {status === 'loading' ? <p role="status">读取轮次…</p>
           : status === 'error' ? <button type="button" className="btn btn-quiet" onClick={() => void read(generation.current, next ?? undefined)}>重试</button>
-          : !items.length ? <p role="status">暂无提问</p> : null}
+          : !items.length ? <p role="status">暂无提问或产物</p> : null}
       </div>
       {next !== null && status !== 'error' ? <footer><button type="button" className="btn" disabled={status === 'loading'}
         onClick={() => void read(generation.current, next)}>更早的轮次</button></footer> : null}
