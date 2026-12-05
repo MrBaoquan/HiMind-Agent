@@ -473,7 +473,22 @@ impl LocalRunLedger {
             .optional()?;
         if let Some((sequence, observed_at, payload)) = existing {
             let mut stored: SessionRuntimeEvent = serde_json::from_str(&payload)?;
-            if !stored.matches_replay(event) {
+            if stored.matches_replay(event) {
+                if stored.runtime_provider == crate::runtime::PROVIDER_CODEX
+                    && stored.event_type == "turn.started"
+                    && stored.occurred_at_ms.is_none()
+                {
+                    if let Some(time) = event.occurred_at_ms {
+                        // The dispatch receipt may precede the native start
+                        // notification. Keep its sequence and observed time.
+                        stored.occurred_at_ms = Some(time);
+                        transaction.execute(
+                            "UPDATE managed_session_events SET payload_json=?3 WHERE session_id=?1 AND sequence=?2",
+                            params![session_id, sequence, serde_json::to_string(&stored)?],
+                        )?;
+                    }
+                }
+            } else {
                 let diagnostic = |value: &SessionRuntimeEvent| {
                     (value.runtime_provider == crate::runtime::PROVIDER_CODEX
                         && value.event_type == "turn.failed")
@@ -648,6 +663,40 @@ mod tests {
             payload: json!({"content":"hello"}),
         };
         (ledger, reference, event)
+    }
+
+    #[test]
+    fn codex_native_start_enriches_a_prior_receipt_without_changing_sequence() {
+        let ledger = ledger();
+        let reference = SessionRuntimeReference::new_managed(
+            crate::runtime::PROVIDER_CODEX,
+            "native-time",
+            None,
+            None,
+        )
+        .unwrap();
+        ledger.register_session_binding(&reference).unwrap();
+        let mut event = SessionRuntimeEvent {
+            runtime_provider: reference.runtime_provider,
+            provider_session_id: reference.provider_session_id,
+            provider_event_id: "start".into(),
+            provider_sequence: None,
+            turn_id: Some("turn".into()),
+            event_type: "turn.started".into(),
+            occurred_at_ms: None,
+            payload: json!({}),
+        };
+        let original = ledger.append_session_event(&event).unwrap().unwrap();
+        let fallback = event.clone();
+        event.occurred_at_ms = Some(1_796_000_000_000);
+        let native = ledger.append_session_event(&event).unwrap().unwrap();
+        assert_eq!(native.sequence, original.sequence);
+        assert_eq!(native.observed_at, original.observed_at);
+        assert_eq!(native.event.occurred_at_ms, event.occurred_at_ms);
+        assert_eq!(
+            ledger.append_session_event(&fallback).unwrap(),
+            Some(native)
+        );
     }
 
     #[test]
