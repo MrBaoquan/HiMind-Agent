@@ -457,6 +457,9 @@ fn reserve_and_send(
 }
 
 fn known_send_rejection(error: &str) -> bool {
+    if super::runtime::deepseek_harness::prompt_dispatch_diagnostic(error) == Some(true) {
+        return true;
+    }
     matches!(
         error,
         "SESSION_RUNTIME_NOT_RUNNING_FOR_WORKSPACE"
@@ -802,7 +805,8 @@ pub(super) fn dispatch_next(
             } else {
                 "delivery_unknown"
             };
-            let failure = known.then(|| {
+            let diagnostic = super::runtime::deepseek_harness::prompt_dispatch_diagnostic(&error);
+            let failure = (known || diagnostic == Some(false)).then(|| {
                 if item.context["native_command"] == "acp" {
                     json!({"command_error":error})
                 } else {
@@ -1544,6 +1548,9 @@ pub(super) fn reconcile(ledger: &LocalRunLedger, id: &str) -> Result<Value, Stri
             ledger
                 .reconcile_managed_session_inbox_receipt(session_id, id, &response)
                 .map_err(|e| e.to_string())?;
+            if let Some(turn) = response["turn_id"].as_str() {
+                super::settle_observed_inbox_turn(ledger, &reference, turn)?;
+            }
         } else {
             update_steer_request(ledger, id, &record.state, "accepted", &response)?;
         }
@@ -1782,6 +1789,35 @@ mod recovery_tests {
             .unwrap()
             .unwrap();
         assert_eq!(record.event.turn_id.as_deref(), Some("turn-a"));
+    }
+
+    #[test]
+    fn workbuddy_recovery_requires_the_matching_native_receipt_after_reopen() {
+        let ledger = test_steer_ledger("workbuddy-delivery");
+        let reference =
+            SessionRuntimeReference::new_managed("acp.workbuddy", "workbuddy-native", None, None)
+                .unwrap();
+        ledger.register_session_binding(&reference).unwrap();
+        let request = "himind-workbuddy-request";
+        let native = "0194aabbccdd71118888ffeeddccbbaa";
+        let wrong_native = "0194aabbccdd71118888ffeeddccbbbb";
+        let turn = "workbuddy-turn";
+        ledger.append_session_event(&observation(&reference, 1, "message.user", turn,
+            json!({"request_id":request, "native_request_id":native, "delivery_evidence":"local_dispatch", "content":"hello"}))).unwrap();
+        ledger.append_session_event(&observation(&reference, 2, "turn.completed", turn,
+            json!({"request_id":request, "native_request_id":wrong_native, "origin":"native_prompt_response", "outcome":"succeeded"}))).unwrap();
+        let reopened = LocalRunLedger::new(ledger.path());
+        assert!(
+            find_observation(&reopened, &reference.session_id, request, None)
+                .unwrap()
+                .is_none()
+        );
+        reopened.append_session_event(&observation(&reference, 3, "turn.completed", turn,
+            json!({"request_id":request, "native_request_id":native, "origin":"native_prompt_response", "outcome":"succeeded"}))).unwrap();
+        let receipt = find_observation(&reopened, &reference.session_id, request, None)
+            .unwrap()
+            .unwrap();
+        assert_eq!(receipt.event.turn_id.as_deref(), Some(turn));
     }
 
     #[test]

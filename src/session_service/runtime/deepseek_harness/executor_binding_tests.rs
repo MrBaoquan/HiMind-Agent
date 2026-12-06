@@ -393,6 +393,7 @@ fn managed_opencode_242_rejects_unverified_old_session_before_dispatch() {
             &delivered,
             ExecutionAccess::ReadOnly,
             None,
+            &PromptDispatch(Mutex::new(PromptPhase::Connect)),
         ),
         Err("OPENCODE_SESSION_BINDING_UNCONFIRMED".into())
     );

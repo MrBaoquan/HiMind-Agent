@@ -49,7 +49,22 @@ impl LocalRunLedger {
         if event.payload["delivery_evidence"] == "local_dispatch" {
             match event.runtime_provider.as_str() {
                 crate::runtime::PROVIDER_CODEX => {}
-                crate::session_service::runtime::deepseek_harness::PROVIDER => {
+                crate::session_service::runtime::deepseek_harness::PROVIDER | "acp.workbuddy" => {
+                    let native_request = if reference.runtime_provider == "acp.workbuddy" {
+                        let Some(id) = event.payload["native_request_id"].as_str() else {
+                            return Ok(None);
+                        };
+                        if id.len() != 32
+                            || !id
+                                .bytes()
+                                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+                        {
+                            return Ok(None);
+                        }
+                        Some(id)
+                    } else {
+                        None
+                    };
                     let proved: bool = connection.query_row(
                         "SELECT EXISTS(SELECT 1 FROM managed_session_events WHERE session_id=?1 AND sequence>?2
                          AND json_extract(payload_json,'$.turn_id')=?3
@@ -57,9 +72,10 @@ impl LocalRunLedger {
                          AND json_extract(payload_json,'$.provider_session_id')=?5
                          AND json_extract(payload_json,'$.event_type')='turn.completed'
                          AND json_extract(payload_json,'$.payload.request_id')=?6
+                         AND (?7 IS NULL OR json_extract(payload_json,'$.payload.native_request_id')=?7)
                          AND json_extract(payload_json,'$.payload.origin')='native_prompt_response'
                          AND json_extract(payload_json,'$.payload.outcome')='succeeded')",
-                        params![reference.session_id,sequence,event.turn_id,event.runtime_provider,event.provider_session_id,request_id],
+                        params![reference.session_id,sequence,event.turn_id,event.runtime_provider,event.provider_session_id,request_id,native_request],
                         |row| row.get(0),
                     )?;
                     if !proved {
@@ -136,9 +152,13 @@ impl LocalRunLedger {
                 _ => "failed",
             };
             if state == "failed" && event.runtime_provider == crate::runtime::PROVIDER_CODEX {
-                failure = event.payload.get("failure").filter(|value| {
-                    crate::session_service::runtime::codex_events::valid_failure(value)
-                }).cloned();
+                failure = event
+                    .payload
+                    .get("failure")
+                    .filter(|value| {
+                        crate::session_service::runtime::codex_events::valid_failure(value)
+                    })
+                    .cloned();
             }
         }
         let text = answer
