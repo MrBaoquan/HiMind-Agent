@@ -167,7 +167,7 @@ fn handoff_context(
         .first()
         .and_then(|row| row["sequence"].as_u64())
         .unwrap_or(0);
-    let sources = ledger.handoff_sources(root, head, revision)?;
+    let sources = ledger.handoff_sources(root, head, revision, recent_start)?;
     let mut early = sources.opening.into_iter();
     let opening = early.next();
     let opening_sequence = opening.as_ref().map(|(sequence, _)| *sequence);
@@ -176,14 +176,21 @@ fn handoff_context(
         messages.push(handoff_excerpt(
             &format!("#{sequence} · 用户最初的请求"),
             content.trim(),
-            1_800,
+            1_500,
         ));
     }
     for (sequence, content) in early.filter(|(sequence, _)| *sequence < recent_start) {
         messages.push(handoff_excerpt(
             &format!("#{sequence} · 用户早期补充"),
             content.trim(),
-            450,
+            280,
+        ));
+    }
+    for (sequence, content) in sources.decisions.into_iter().rev() {
+        messages.push(handoff_excerpt(
+            &format!("#{sequence} · 用户中段补充"),
+            content.trim(),
+            230,
         ));
     }
     let recent_messages = recent
@@ -204,11 +211,13 @@ fn handoff_context(
             let completed = recent.iter().any(|end| {
                 end["event"]["event_type"] == "turn.completed"
                     && end["event"]["turn_id"] == event["turn_id"]
+                    && end["event"]["runtime_provider"] == event["runtime_provider"]
+                    && end["event"]["provider_session_id"] == event["provider_session_id"]
             });
             (!content.is_empty()).then(|| {
                 let reference = format!("#{sequence} · {label}");
                 if label == "用户" || completed {
-                    handoff_excerpt(&reference, content, 480)
+                    handoff_excerpt(&reference, content, 360)
                 } else {
                     format!("{reference}（原文见源会话）")
                 }
@@ -1323,8 +1332,8 @@ mod tests {
         ledger.append_session_event(&row).unwrap();
         row.event_type = super::super::workflow_artifacts::EVENT_TYPE.into();
         row.provider_event_id = format!("host:workflow-artifact:{}", "a".repeat(64));
-        row.payload =
-            json!({"message_sequence":1,"artifact":{"name":"交付记录.md","run_id":"internal-run"}});
+        row.payload = json!({"message_sequence":1,
+            "artifact":{"name":"交付记录.md","run_id":"internal-run","sha256":"a".repeat(64)}});
         ledger
             .append_session_artifact_link(&session.session_id, 1, &row)
             .unwrap();
@@ -1367,13 +1376,41 @@ mod tests {
                 [&session.session_id],
             )
             .unwrap();
-        assert!(ledger.handoff_sources(&session.session_id, 115, 0).is_err());
+        assert!(ledger
+            .handoff_sources(&session.session_id, 115, 0, 65)
+            .is_err());
         let reverted = handoff_context(&ledger, &session.session_id, None).unwrap();
         assert_eq!(reverted["history_revision"], 1);
         assert!(!reverted["text"]
             .as_str()
             .unwrap()
             .contains("另请保留只读审批约束"));
+
+        row.event_type = "message.user".into();
+        for index in 0..5 {
+            row.provider_event_id = format!("mid-task-{index}");
+            row.turn_id = Some(row.provider_event_id.clone());
+            row.payload = json!({"content": if index == 4 {
+                "中段决定：审批必须绑定原请求。剩余未完成事项是检查重启恢复。"
+            } else {
+                "继续当前工作"
+            }});
+            ledger.append_session_event(&row).unwrap();
+        }
+        row.event_type = "tool.started".into();
+        row.payload = json!({});
+        for index in 0..65 {
+            row.provider_event_id = format!("newer-activity-{index}");
+            ledger.append_session_event(&row).unwrap();
+        }
+        let continued = handoff_context(&ledger, &session.session_id, None).unwrap();
+        let continued_text = continued["text"].as_str().unwrap();
+        assert!(continued_text.contains("#122 · 用户中段补充"));
+        assert!(continued_text.contains("审批必须绑定原请求"));
+        assert!(continued_text.contains("剩余未完成事项是检查重启恢复"));
+        assert!(continued_text.contains("开头目标"));
+        assert!(!continued_text.contains("另请保留只读审批约束"));
+        assert!(continued_text.chars().count() <= 6_000);
         std::fs::remove_dir_all(directory).unwrap();
     }
 
