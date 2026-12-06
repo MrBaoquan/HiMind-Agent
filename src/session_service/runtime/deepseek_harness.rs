@@ -496,6 +496,7 @@ impl Owner {
                 return self.create_bound(
                     request.execution_access.as_deref(),
                     request.expected_executor.as_ref(),
+                    request.request_id.as_deref(),
                 );
             }
             _ => {}
@@ -860,13 +861,14 @@ impl Owner {
     }
 
     fn create(&self, requested: Option<&str>) -> Result<Value, String> {
-        self.create_bound(requested, None)
+        self.create_bound(requested, None, None)
     }
 
     fn create_bound(
         &self,
         requested: Option<&str>,
         expected: Option<&SessionExecutorBinding>,
+        switch_create_request: Option<&str>,
     ) -> Result<Value, String> {
         let backend = self.installation.backend();
         let access = backend.access(requested)?;
@@ -907,6 +909,15 @@ impl Owner {
         ensure_native_mode(&mut process, &native_id, config)?;
         if session_policy || backend.close_after_create() {
             process.close_session(&native_id)?;
+        }
+        if let Some(id) = switch_create_request {
+            crate::session_service::requests::record_switch_create(
+                &self.ledger,
+                id,
+                &self.workspace,
+                &native_id,
+                &launch.binding,
+            )?;
         }
         Ok(json!({"provider_session_id":native_id,"executor_binding":launch.binding}))
     }

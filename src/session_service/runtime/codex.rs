@@ -1519,10 +1519,14 @@ fn handler_with_runtime(
             if let Some(route) = request.service_route.as_ref() {
                 crate::session_service::service_routes::configure_codex(&mut params, route)?;
             }
-            let created = rpc
+            let creation = rpc
                 .submit_guarded("thread/start", params, || Ok(()))
-                .map_err(create_preflight_error)?
-                .wait(Duration::from_secs(30))?;
+                .map_err(create_preflight_error)?;
+            let created = creation.wait(Duration::from_secs(if request.request_id.is_some() {
+                60
+            } else {
+                30
+            }))?;
             if request.service_route.is_some()
                 && created["modelProvider"]
                     != crate::session_service::service_routes::CODEX_PROVIDER
@@ -1536,6 +1540,16 @@ fn handler_with_runtime(
                 .filter(|id| !id.is_empty() && id.len() <= 512)
                 .ok_or("CODEX_THREAD_INVALID")?;
             let thread = thread_from(&created, native, &workspace)?;
+            if let Some(id) = request.request_id.as_deref() {
+                let binding = launch.as_ref().ok_or("SESSION_EXECUTOR_UNBOUND")?;
+                crate::session_service::requests::record_switch_create(
+                    &ledger,
+                    id,
+                    &workspace,
+                    native,
+                    &binding.binding,
+                )?;
+            }
             if !plugin_proposal
                 && launch.as_ref().is_some_and(|launch| {
                     super::codex_usage::supported_version(

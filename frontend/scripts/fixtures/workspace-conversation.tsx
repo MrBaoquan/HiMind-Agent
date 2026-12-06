@@ -1603,9 +1603,9 @@ if (new URLSearchParams(location.search).has('archive-completed')) {
 }
 if (new URLSearchParams(location.search).has('executor-switch')) {
   const read = managedSessions.get;
-  type Switch = { provider: ManagedSession['runtime_provider']; handoff: string; access: string };
+  type Switch = { provider: ManagedSession['runtime_provider']; handoff: string; access: string; selection_id: string };
   type Segment = NonNullable<ManagedStatus['executor_switch']>['segments'][number];
-  const state: { pending: Switch | null; segments: Segment[] } =
+  const state: { pending: Switch | null; segments: Segment[]; first_request?: string; failure?: 'create_unknown' | 'delivery_unknown' | 'not_delivered'; } =
     JSON.parse(sessionStorage.getItem('fixture-executor-switch') || 'null') || { pending: null, segments: [] };
   const persist = () => sessionStorage.setItem('fixture-executor-switch', JSON.stringify(state));
   const accessFor = (id: string) => state.segments.length || backend.executionAccess?.[id] ? fixtureAccess(id) : 'workspace_write';
@@ -1626,7 +1626,7 @@ if (new URLSearchParams(location.search).has('executor-switch')) {
         execution_access: accessFor(id),
         editable_execution_access: accessOptions(result.session.runtime_provider),
       },
-      executor_switch: { available: true, pending: snapshot.pending, segments: snapshot.segments },
+      executor_switch: { available: true, pending: snapshot.pending, segments: snapshot.segments, first_request: snapshot.first_request },
     };
   };
   managedSessions.changeExecutionAccess = async (id, execution_access) => {
@@ -1648,7 +1648,7 @@ if (new URLSearchParams(location.search).has('executor-switch')) {
       throw new Error('SESSION_SWITCH_PREVIEW_EXPIRED');
     }
     preview = undefined;
-    state.pending = { provider, handoff, access };
+    state.pending = { provider, handoff, access, selection_id: crypto.randomUUID() };
     persist();
     return { pending: state.pending };
   };
@@ -1657,18 +1657,68 @@ if (new URLSearchParams(location.search).has('executor-switch')) {
     persist();
     return { pending: null };
   };
-  managedSessions.send = async (id, content, request, _file, _image, model, _references, _skills, expectedProvider) => {
+  managedSessions.executorHandoff = async (_id, change) => {
+    if (!state.pending) throw new Error('SESSION_SWITCH_SELECTION_CHANGED');
+    if (change) {
+      if (change.selection_id !== state.pending.selection_id) throw new Error('SESSION_SWITCH_SELECTION_CHANGED');
+      state.pending.handoff = change.handoff;
+      state.pending.selection_id = crypto.randomUUID();
+      persist();
+    }
+    return { handoff: state.pending.handoff, history_revision: 0, through: 20, editable: !state.first_request,
+      provider: state.pending.provider, selection_id: state.pending.selection_id };
+  };
+  managedSessions.executorSwitchReceipt = async (_id, request, reconcile) => {
+    if (state.first_request !== request || !state.failure) {
+      const receipt = backend.receipts[request];
+      return { request_id: request, state: receipt ? 'admitted' : 'not_tracked', admission: receipt };
+    }
+    const stateBefore = state.failure;
+    const reads = JSON.parse(sessionStorage.getItem('fixture-switch-checks') || '[]');
+    sessionStorage.setItem('fixture-switch-checks', JSON.stringify([...reads, { request, reconcile: Boolean(reconcile) }]));
+    if (reconcile && (stateBefore === 'not_delivered' || sessionStorage.getItem('fixture-switch-late-creation') === '1')) {
+      state.first_request = undefined;
+      state.failure = undefined;
+      if (stateBefore === 'create_unknown') {
+        const session = backend.sessions.find(row => row.session_id === _id)!;
+        const pending = state.pending!;
+        state.segments.push({ number: state.segments.length + 1, provider: pending.provider, native_session_id: crypto.randomUUID(), executor: null });
+        session.runtime_provider = pending.provider;
+        session.provider_session_id = state.segments.at(-1)!.native_session_id;
+        state.pending = null;
+        save();
+      }
+      persist();
+      return { request_id: request, state: 'not_delivered' };
+    }
+    return { request_id: request, state: stateBefore === 'create_unknown' && sessionStorage.getItem('fixture-switch-late-creation') === '1'
+      ? 'check_creation' : stateBefore };
+  };
+  managedSessions.send = async (id, content, request, _file, _image, model, _references, _skills, expectedProvider, _effort, selection) => {
     const session = backend.sessions.find(row => row.session_id === id)!;
     const previous = backend.receipts[request];
     if (previous) return previous;
     const provider = state.pending?.provider ?? session.runtime_provider;
-    if (expectedProvider && expectedProvider !== provider) throw new Error('SESSION_SWITCH_SELECTION_CHANGED');
+    if (expectedProvider && expectedProvider !== provider || selection && selection !== state.pending?.selection_id) throw new Error('SESSION_SWITCH_SELECTION_CHANGED');
+    const failure = sessionStorage.getItem('fixture-switch-failure') as typeof state.failure;
+    if (failure && state.pending) {
+      state.first_request = request;
+      state.failure = failure;
+      sessionStorage.removeItem('fixture-switch-failure');
+      const attempts = JSON.parse(sessionStorage.getItem('fixture-switch-attempts') || '[]');
+      sessionStorage.setItem('fixture-switch-attempts', JSON.stringify([...attempts, request]));
+      persist();
+      await new Promise<void>(resolve => window.addEventListener('fixture-switch-finish-send', () => resolve(), { once: true }));
+      throw new Error(failure === 'create_unknown' ? 'SESSION_SWITCH_CREATE_PENDING:fixture' : 'SESSION_SWITCH_DELIVERY_PENDING');
+    }
     const choices = JSON.parse(sessionStorage.getItem('fixture-executor-send-choices') || '[]');
     choices.push({ provider, model, expectedProvider });
     sessionStorage.setItem('fixture-executor-send-choices', JSON.stringify(choices));
     if (state.pending) {
       const from = session.runtime_provider;
-      const { provider: to, access } = state.pending;
+      const { provider: to, access, handoff } = state.pending;
+      const carried = JSON.parse(sessionStorage.getItem('fixture-switch-handoffs') || '[]');
+      sessionStorage.setItem('fixture-switch-handoffs', JSON.stringify([...carried, handoff]));
       state.segments.push({ number: state.segments.length + 1, provider: to, native_session_id: crypto.randomUUID(), executor: null });
       state.pending = null;
       session.runtime_provider = to;

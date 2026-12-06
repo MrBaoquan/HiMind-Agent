@@ -165,7 +165,7 @@ export type ManagedStatus = {
   session: ManagedSession;
   dates?: { created_at: string; last_activity_at: string };
   executor?: ManagedExecutorRecord;
-  executor_switch?: { available: boolean; pending: ExecutorSwitchSelection | null; segments: {
+  executor_switch?: { available: boolean; pending: ExecutorSwitchSelection | null; first_request?: string | null; segments: {
     number: number; provider: ManagedProvider; native_session_id: string; executor: ManagedExecutorBinding | null;
   }[] };
   deleted?: boolean;
@@ -186,7 +186,13 @@ export type ExecutorSwitchSelection = {
   access?: string;
   runtime_instance_id?: string | null;
   reconcile_request?: string | null;
+  selection_id?: string;
 };
+export type ExecutorSwitchHandoff = { handoff: string; history_revision: number; through?: number | null;
+  selection_id: string; provider: ManagedProvider; editable: boolean };
+export type ExecutorSwitchRecovery = { request_id: string;
+  state: 'not_tracked' | 'check_creation' | 'create_unknown' | 'creation_found' | 'create_rejected' | 'not_delivered' | 'queued' | 'checking' | 'delivery_unknown' | 'outcome_unknown' | 'admitted';
+  detail?: string; target_active?: boolean; admission?: ManagedReceipt | null };
 export type ExecutorSwitchPreview = {
   provider: ManagedProvider;
   handoff: string;
@@ -379,6 +385,10 @@ export const managedSessions = {
     call<{ pending: ExecutorSwitchSelection }>('executor.select', { session_id, provider, handoff, execution_access, preview_token }),
   cancelExecutorSwitch: (session_id: string) =>
     call<{ pending: null }>('executor.cancel', { session_id }),
+  executorHandoff: (session_id: string, change?: { handoff: string; selection_id: string }) =>
+    call<ExecutorSwitchHandoff>('executor.handoff', { session_id, ...change }),
+  executorSwitchReceipt: (session_id: string, request_id: string, reconcile = false) =>
+    call<ExecutorSwitchRecovery>(reconcile ? 'executor.reconcile' : 'executor.receipt', { session_id, request_id }),
   repairExecutor: (session_id: string) =>
     call<{ migrated: boolean; native_session_verified: boolean }>('executor.repair', { session_id }),
   changeExecutionAccess: (session_id: string, execution_access: string) =>
@@ -455,12 +465,13 @@ export const managedSessions = {
     call<ManagedImageGrant | { images: ManagedImageGrant[] }>('restore_image', { session_id, item_id, revision })
       .then(result => 'images' in result ? result.images : [result]),
   releaseImage: (session_id: string, image_grant_id: string) => call<{ released: boolean }>('release_image', { session_id, image_grant_id }),
-  send: (session_id: string, content: string, request_id: string, file_grant_id?: string, imageGrantIds?: readonly string[], model_id?: string, fileReferences?: ManagedFileReference[], skillReferences?: ManagedSkillReference[], expectedProvider?: ManagedProvider, reasoningEffort?: string) => call<ManagedReceipt>('send', {
+  send: (session_id: string, content: string, request_id: string, file_grant_id?: string, imageGrantIds?: readonly string[], model_id?: string, fileReferences?: ManagedFileReference[], skillReferences?: ManagedSkillReference[], expectedProvider?: ManagedProvider, reasoningEffort?: string, switchSelection?: string) => call<ManagedReceipt>('send', {
     session_id, content, request_id, ...(file_grant_id ? { file_grant_id } : {}),
     ...(imageGrantIds?.length === 1 ? { image_grant_id: imageGrantIds[0] }
       : imageGrantIds?.length ? { image_grant_ids: imageGrantIds } : {}),
     ...(model_id ? { model_id } : {}), ...(expectedProvider ? { expected_provider: expectedProvider } : {}), ...(fileReferences?.length ? { file_references: fileReferences } : {}),
     ...(reasoningEffort ? { reasoning_effort: reasoningEffort } : {}),
+    ...(switchSelection ? { expected_switch_selection: switchSelection } : {}),
     ...(skillReferences?.length ? { skill_references: skillReferences } : {}),
   }),
   updateInbox: (session_id: string, item_id: string, revision: number, content: string, model_id?: string) => call<{ items: ManagedInboxItem[] }>('inbox.update', { session_id, item_id, revision, content, ...(model_id ? { model_id } : {}) }),

@@ -25,6 +25,8 @@ pub(crate) struct SwitchApproval {
     pub target: super::session_executor::SessionExecutorBinding,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub history_revision: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub history_through: Option<u64>,
 }
 
 #[cfg(test)]
@@ -152,6 +154,72 @@ pub(super) fn segment_root(db: &Connection, id: &str) -> Result<Option<String>, 
 }
 
 impl LocalRunLedger {
+    pub(crate) fn owns_switch_prompt(
+        &self,
+        root: &str,
+        request: &str,
+    ) -> Result<bool, Box<dyn Error>> {
+        Ok(self.connection()?.query_row(
+            "SELECT EXISTS(SELECT 1 FROM managed_session_switch_prompts WHERE root_id=?1 AND request_id=?2)",
+            params![root, request], |row| row.get(0),
+        )?)
+    }
+
+    // The switch lock must be held. A missing send receipt under that lock proves
+    // inbox admission did not commit. Freeze that decision before releasing it.
+    pub(crate) fn reject_unadmitted_switch_prompt(
+        &self,
+        root: &str,
+        request: &str,
+        reason: &str,
+    ) -> Result<(), Box<dyn Error>> {
+        self.connection()?.execute(
+            "INSERT INTO managed_session_requests(request_id,operation,fingerprint,state,payload_json,updated_at)
+             SELECT request_id,'send',input_sha256,'rejected',?3,?4
+             FROM managed_session_switch_prompts WHERE root_id=?1 AND request_id=?2
+             ON CONFLICT(request_id) DO NOTHING",
+            params![root, request, json!({"session_id":root,"delivery_error":reason}).to_string(), super::unix_now_i64()],
+        )?;
+        Ok(())
+    }
+
+    pub(crate) fn start_switch_prompt(
+        &self,
+        root: &str,
+        intent: &SwitchIntent,
+        request: &str,
+        fingerprint: &str,
+    ) -> Result<(), Box<dyn Error>> {
+        // Write the prompt ownership and the pending selection together. After a crash,
+        // readback must never see a first request whose ownership was only half written.
+        self.switch_prompt_matches(root, request, fingerprint)?;
+        let mut connection = self.connection()?;
+        let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let inserted = tx.execute(
+            "INSERT INTO managed_session_switch_prompts(request_id,root_id,input_sha256) VALUES(?1,?2,?3)
+             ON CONFLICT(request_id) DO NOTHING",
+            params![request, root, fingerprint],
+        )?;
+        if inserted == 0 {
+            let original: (String, String) = tx.query_row(
+                "SELECT root_id,input_sha256 FROM managed_session_switch_prompts WHERE request_id=?1",
+                [request], |row| Ok((row.get(0)?, row.get(1)?)),
+            )?;
+            if original.0 != root || original.1 != fingerprint {
+                return Err("SESSION_REQUEST_ID_CONFLICT".into());
+            }
+        }
+        if tx.execute(
+            "UPDATE managed_session_switches SET intent_json=?2 WHERE root_id=?1",
+            params![root, serde_json::to_string(intent)?],
+        )? != 1
+        {
+            return Err("SESSION_SWITCH_SELECTION_CHANGED".into());
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
     pub(crate) fn switch_prompt_matches(
         &self,
         root: &str,
@@ -169,23 +237,20 @@ impl LocalRunLedger {
         }
     }
 
-    pub(crate) fn reserve_switch_prompt(
-        &self,
-        root: &str,
-        request: &str,
-        fingerprint: &str,
-    ) -> Result<(), Box<dyn Error>> {
-        if !self.switch_prompt_matches(root, request, fingerprint)? {
-            self.connection()?.execute(
-                "INSERT INTO managed_session_switch_prompts(request_id,root_id,input_sha256) VALUES(?1,?2,?3)",
-                params![request, root, fingerprint],
-            )?;
-        }
-        Ok(())
-    }
-
     pub(crate) fn session_segment_root(&self, id: &str) -> Result<Option<String>, Box<dyn Error>> {
         Ok(segment_root(&self.connection()?, id)?)
+    }
+
+    pub(crate) fn session_segment_created_by(
+        &self,
+        root: &str,
+        segment: &str,
+        request: &str,
+    ) -> Result<bool, Box<dyn Error>> {
+        Ok(self.connection()?.query_row(
+            "SELECT EXISTS(SELECT 1 FROM managed_session_segments WHERE root_id=?1 AND internal_id=?2 AND activation_request=?3)",
+            params![root, segment, request], |row| row.get(0),
+        )?)
     }
 
     pub(crate) fn current_session_segment(

@@ -15,6 +15,10 @@ fn fingerprint(value: &Value) -> Result<String, String> {
     ))
 }
 
+pub(super) fn validate_request_id(id: &str) -> Result<(), String> {
+    request_id(Some(id)).map(|_| ())
+}
+
 pub(super) fn request_id(supplied: Option<&str>) -> Result<String, String> {
     if let Some(id) = supplied {
         if !(8..=128).contains(&id.len())
@@ -498,6 +502,8 @@ fn known_send_rejection(error: &str) -> bool {
             | "SESSION_COMMAND_CATALOG_UNAVAILABLE"
             | "SESSION_COMMAND_UNSUPPORTED"
             | "SESSION_MESSAGE_INVALID"
+            | "SESSION_SWITCH_HANDOFF_TOO_LONG"
+            | "SESSION_SWITCH_HANDOFF_HISTORY_CHANGED"
             | "CODEX_MODEL_INVALID"
             | "SESSION_WORKSPACE_MISMATCH"
             | "SESSION_RUNTIME_PROVIDER_UNSUPPORTED"
@@ -672,6 +678,24 @@ pub(super) fn dispatch_next(
         } else {
             item.content.clone()
         };
+        let content = if let Some(saved) = item.context["switch_handoff"]["text"].as_str() {
+            if item.context["switch_handoff"]["history_revision"].as_u64()
+                != Some(
+                    ledger
+                        .history_revision(&root)
+                        .map_err(|_| "SESSION_SWITCH_HANDOFF_HISTORY_CHANGED")?,
+                )
+            {
+                return Err("SESSION_SWITCH_HANDOFF_HISTORY_CHANGED".into());
+            }
+            let message = super::switch_executor::with_handoff(&content, saved);
+            if message.chars().count() > 32_000 {
+                return Err("SESSION_SWITCH_HANDOFF_TOO_LONG".into());
+            }
+            message
+        } else {
+            content
+        };
         let stored_image = if item.context["durable_image"] == true {
             let protected = ledger
                 .claimed_inbox_image(&reference.session_id, &item.item_id, &owner)
@@ -766,6 +790,8 @@ pub(super) fn dispatch_next(
             {
                 return Err("SESSION_INBOX_STATE_CHANGED".into());
             }
+            super::switch_executor::settle_admitted_switch(ledger, &root, &item.request_id)
+                .map_err(|error| error.to_string())?;
             Ok(Some(response))
         }
         Err(error) => {
@@ -1052,6 +1078,51 @@ pub(super) fn revert_codex_conversation(
     result
 }
 
+// The native controller can outlive a timed-out desktop request. Keep only
+// a validated response from the original create, scoped to its pinned inputs.
+pub(super) fn record_switch_create(
+    ledger: &LocalRunLedger,
+    id: &str,
+    workspace: &str,
+    native: &str,
+    binding: &crate::store::local_runs::session_executor::SessionExecutorBinding,
+) -> Result<(), String> {
+    if !id.starts_with("switch-") {
+        return Err("SESSION_REQUEST_INVALID".into());
+    }
+    let record = ledger
+        .session_request(id)
+        .map_err(|error| error.to_string())?
+        .filter(|record| record.operation == "create")
+        .ok_or("SESSION_REQUEST_NOT_FOUND")?;
+    let mut payload = record.payload;
+    let expected = serde_json::from_value::<
+        crate::store::local_runs::session_executor::SessionExecutorBinding,
+    >(payload["expected_executor"].clone())
+    .map_err(|_| "SESSION_EXECUTOR_BINDING_INVALID")?;
+    expected.ensure_matches(binding)?;
+    if payload["runtime_provider"] != binding.instance.provider_id
+        || !payload["workspace_ref"]
+            .as_str()
+            .is_some_and(|path| crate::workspace_registry::paths_equal(path, workspace))
+        || super::runtime::events::native_item_id(native).is_none()
+    {
+        return Err("SESSION_SWITCH_BINDING_CHANGED".into());
+    }
+    payload["provider_session_id"] = json!(native);
+    payload["executor_binding"] = json!(binding);
+    // The caller may record indeterminate between our read and this write.
+    for state in ["prepared", "indeterminate"] {
+        if ledger
+            .update_session_request(id, state, "external_created", &payload)
+            .is_ok()
+        {
+            return Ok(());
+        }
+    }
+    Err("SESSION_REQUEST_STATE_CHANGED".into())
+}
+
 fn finish_create(ledger: &LocalRunLedger, id: &str, payload: &Value) -> Result<Value, String> {
     let workspace = payload
         .get("workspace_ref")
@@ -1260,8 +1331,21 @@ pub(super) fn create_with_pinned_executor(
         plugin_proposal,
         route,
         expected,
+        expected
+            .filter(|_| id.starts_with("switch-"))
+            .map(|_| id.as_str()),
     ) {
         Ok(created) => {
+            if let Some(saved) = ledger
+                .session_request(&id)
+                .map_err(|error| error.to_string())?
+                .filter(|row| row.state == "external_created")
+            {
+                if saved.payload["provider_session_id"] != created.native_id {
+                    return Err("SESSION_SWITCH_BINDING_CHANGED".into());
+                }
+                return finish_create(ledger, &id, &saved.payload);
+            }
             let mut payload = intent;
             payload["provider_session_id"] = json!(created.native_id);
             if let Some(executor) = created.executor {
@@ -1281,18 +1365,26 @@ pub(super) fn create_with_pinned_executor(
                     | "CODEX_AUTH_STATE_INVALID"
                     | "SESSION_EXECUTOR_BINDING_CONFLICT"
             ) || super::service_routes::known_rejection(&error);
-            ledger
-                .update_session_request(
-                    &id,
-                    "prepared",
-                    if rejected {
-                        "rejected"
-                    } else {
-                        "indeterminate"
-                    },
-                    &intent,
-                )
-                .map_err(|e| e.to_string())?;
+            if let Err(write) = ledger.update_session_request(
+                &id,
+                "prepared",
+                if rejected {
+                    "rejected"
+                } else {
+                    "indeterminate"
+                },
+                &intent,
+            ) {
+                if let Some(receipt) = ledger.session_request(&id).map_err(|e| e.to_string())? {
+                    if receipt.state == "external_created" {
+                        return finish_create(ledger, &id, &receipt.payload);
+                    }
+                    if receipt.state == "accepted" {
+                        return Ok(receipt.payload);
+                    }
+                }
+                return Err(write.to_string());
+            }
             if rejected {
                 Err(error)
             } else {
