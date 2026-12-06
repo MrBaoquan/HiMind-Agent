@@ -842,6 +842,17 @@ impl LocalRunLedger {
         } else {
             "delivery_unknown"
         };
+        let diagnostic = receipt.and_then(|value| {
+            value["delivery_error"]
+                .as_str()
+                .or_else(|| value["command_error"].as_str())
+        });
+        let unknown_diagnostic = diagnostic.filter(|code| {
+            outcome == "delivery_unknown"
+                && crate::session_service::runtime::deepseek_harness::prompt_dispatch_diagnostic(
+                    code,
+                ) == Some(false)
+        });
         let changed = transaction.execute(
             "UPDATE managed_session_inbox SET state=?4,turn_id=?5,claim_owner=NULL,
              claim_expires_at=NULL,updated_at=?6,
@@ -860,6 +871,8 @@ impl LocalRunLedger {
                         "command_error":receipt.and_then(|receipt| receipt["command_error"].as_str()),
                         "delivery_error":receipt.and_then(|receipt| receipt["delivery_error"].as_str())
                     })
+                } else if let Some(code) = unknown_diagnostic {
+                    json!({"delivery_error":code})
                 } else {
                     json!({})
                 })?
@@ -895,7 +908,7 @@ impl LocalRunLedger {
                  payload_json=json_patch(json_set(payload_json,'$.delivery',?3),?5),updated_at=?4 WHERE request_id=?1 AND state='dispatching'",
                 params![request_id,if outcome == "rejected" {"rejected"} else {"indeterminate"},state,now,
                     serde_json::to_string(&json!({"delivery_error":receipt
-                        .filter(|_| outcome == "rejected").and_then(|receipt| receipt["delivery_error"].as_str())}))?],
+                        .filter(|_| outcome == "rejected").and_then(|receipt| receipt["delivery_error"].as_str()).or(unknown_diagnostic)}))?],
             )?;
             transaction.execute(
                 "UPDATE managed_session_inbox_control SET paused_reason=?3,active_owner=NULL,

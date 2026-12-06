@@ -29,7 +29,8 @@ async function open(scenario, width = 1280) {
   page.on('pageerror', error => errors.push(error.message));
   await page.goto(url + '?shell-entry&workspace-preview&queue&send-recovery=' + scenario,
     { timeout: 120000, waitUntil: 'domcontentloaded' });
-  await inbox(page).waitFor();
+  if (scenario === 'unknown') await button(page, '查看并处理').waitFor();
+  else await inbox(page).waitFor();
 }
 
 async function chooseModel(name) {
@@ -83,11 +84,16 @@ try {
   await page.close();
 
   await open('unknown', 390);
-  await inbox(page).getByText('投递未知', { exact: true }).waitFor();
+  await page.getByText('消息投递待核对', { exact: true }).waitFor();
+  assert.equal(await button(page, '查看并处理').count(), 1);
+  assert.equal(await inbox(page).count(), 0);
+  assert.equal(await button(page, '核对原请求').count(), 0);
+  await page.screenshot({ path: resolve(runtime.directory, 'unknown-collapsed-narrow.png') });
   assert.equal(await button(page, '继续队列').count(), 0);
   assert.equal(await button(page, '用当前模型重试').count(), 0);
   assert.equal(await button(page, '移除失败消息').count(), 0);
   await button(page, '查看并处理').click();
+  assert.equal(await inbox(page).count(), 0);
   await button(page, '核对原请求').click();
   assert.deepEqual(await page.evaluate(() => JSON.parse(sessionStorage.getItem('fixture-request-reads')).filter(call => call.reconcile)),
     [{ id: 'previous-request', reconcile: true }]);

@@ -386,6 +386,126 @@ fn read_settings_for_operation(
 }
 
 type Reply = mpsc::Sender<Result<(), String>>;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PromptPhase {
+    Connect,
+    Resume,
+    Service,
+    Permissions,
+    Model,
+    Ledger,
+    Write,
+    Reply,
+    Canceled,
+}
+
+impl PromptPhase {
+    fn preparing(self) -> bool {
+        matches!(
+            self,
+            Self::Connect | Self::Resume | Self::Service | Self::Permissions | Self::Model
+        )
+    }
+
+    fn code(self) -> &'static str {
+        match self {
+            Self::Connect => "CONNECT",
+            Self::Resume => "RESUME",
+            Self::Service => "SERVICE",
+            Self::Permissions => "PERMISSIONS",
+            Self::Model => "MODEL",
+            Self::Ledger => "LEDGER",
+            Self::Write => "WRITE",
+            Self::Reply => "REPLY",
+            Self::Canceled => "CANCELED",
+        }
+    }
+}
+
+struct PromptDispatch(Mutex<PromptPhase>);
+
+impl PromptDispatch {
+    fn phase(&self) -> PromptPhase {
+        *self
+            .0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn enter(&self, next: PromptPhase) -> Result<(), String> {
+        let mut phase = self
+            .0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if *phase == PromptPhase::Canceled {
+            return Err("ACP_PROMPT_PREPARATION_CANCELED".into());
+        }
+        *phase = next;
+        Ok(())
+    }
+
+    fn receipt_timeout(&self) -> String {
+        let mut phase = self
+            .0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let error = prompt_dispatch_error(*phase, "DEEPSEEK_HARNESS_RPC_TIMEOUT");
+        // Shares the lock with entry into Ledger. A timed-out preparation
+        // cannot publish turn events or send the prompt after rejection.
+        if phase.preparing() {
+            *phase = PromptPhase::Canceled;
+        }
+        error
+    }
+}
+
+fn prompt_dispatch_error(phase: PromptPhase, error: &str) -> String {
+    let cause = match error {
+        "DEEPSEEK_HARNESS_RPC_TIMEOUT" => "TIMEOUT",
+        "DEEPSEEK_HARNESS_ACP_REJECTED" => "REJECTED",
+        "DEEPSEEK_HARNESS_PIPE_UNAVAILABLE"
+        | "DEEPSEEK_HARNESS_CONNECTION_LOST"
+        | "DEEPSEEK_HARNESS_DELIVERY_UNCONFIRMED" => "CONNECTION",
+        "WORKBUDDY_AUTH_REQUIRED" => "AUTH_REQUIRED",
+        "WORKBUDDY_REQUEST_RECEIPT_UNCONFIRMED" => "REQUEST_MISMATCH",
+        "SESSION_AI_SERVICE_BINDING_CHANGED" => "BINDING_CHANGED",
+        _ => "FAILED",
+    };
+    if phase.preparing() {
+        format!("ACP_PROMPT_NOT_SENT_{}__{cause}", phase.code())
+    } else {
+        format!("ACP_PROMPT_UNCONFIRMED_{}__{cause}", phase.code())
+    }
+}
+
+pub(crate) fn prompt_dispatch_diagnostic(error: &str) -> Option<bool> {
+    let (not_sent, detail) = match error.strip_prefix("ACP_PROMPT_NOT_SENT_") {
+        Some(detail) => (true, detail),
+        None => (false, error.strip_prefix("ACP_PROMPT_UNCONFIRMED_")?),
+    };
+    let (phase, cause) = detail.split_once("__")?;
+    let phase_valid = if not_sent {
+        matches!(
+            phase,
+            "CONNECT" | "RESUME" | "SERVICE" | "PERMISSIONS" | "MODEL"
+        )
+    } else {
+        matches!(phase, "LEDGER" | "WRITE" | "REPLY" | "CANCELED")
+    };
+    (phase_valid
+        && matches!(
+            cause,
+            "TIMEOUT"
+                | "REJECTED"
+                | "CONNECTION"
+                | "AUTH_REQUIRED"
+                | "REQUEST_MISMATCH"
+                | "BINDING_CHANGED"
+                | "FAILED"
+        ))
+    .then_some(not_sent)
+}
 type Control = mpsc::SyncSender<Reply>;
 
 enum ActiveSession {
@@ -544,7 +664,7 @@ impl Owner {
                 }
                 let result = (|| {
                     let access = self.access(&session)?;
-                    let (mut process, _) = self.open_session(&session, access, None, true)?;
+                    let (mut process, _) = self.open_session(&session, access, None, true, None)?;
                     Ok(json!(process.collect_commands()?))
                 })();
                 if let Ok(mut active) = self.active.lock() {
@@ -1033,6 +1153,8 @@ impl Owner {
             );
             (access, native_lease)
         };
+        let dispatch = Arc::new(PromptDispatch(Mutex::new(PromptPhase::Connect)));
+        let worker_dispatch = dispatch.clone();
         let owner = self.clone();
         let queued = turn.clone();
         thread::spawn(move || {
@@ -1048,21 +1170,44 @@ impl Owner {
                 &delivered,
                 access,
                 native_lease.as_ref(),
+                &worker_dispatch,
             );
             // run's owned native tree drains before its workspace fence.
             drop(native_lease);
-            if let Err(err) = outcome {
-                let _ = owner.close_unknown(&session, &queued);
-                let _ = delivered.send(Err(err));
-            }
+            let failure = outcome.err().map(|error| {
+                let phase = worker_dispatch.phase();
+                let diagnostic = prompt_dispatch_error(phase, &error);
+                if !phase.preparing() && phase != PromptPhase::Canceled {
+                    let _ =
+                        owner.close_unknown_with_diagnostic(&session, &queued, Some(&diagnostic));
+                }
+                if phase.preparing()
+                    && matches!(
+                        error.as_str(),
+                        "SESSION_COMMAND_CATALOG_UNAVAILABLE"
+                            | "SESSION_COMMAND_STALE"
+                            | "SESSION_COMMAND_INVALID"
+                            | "SESSION_MODEL_INVALID"
+                            | "SESSION_MODEL_UNAVAILABLE"
+                            | "SESSION_TURN_MODEL_UNCONFIRMED"
+                    )
+                {
+                    error
+                } else {
+                    diagnostic
+                }
+            });
             preview::clear(&session.session_id, Some(&queued), None);
             if let Ok(mut active) = owner.active.lock() {
                 active.remove(&session.session_id);
             }
+            if let Some(diagnostic) = failure {
+                let _ = delivered.send(Err(diagnostic));
+            }
         });
         receipt
             .recv_timeout(2 * CONNECT_TIMEOUT + Duration::from_secs(1))
-            .map_err(|_| "DEEPSEEK_HARNESS_DELIVERY_UNCONFIRMED")??;
+            .map_err(|_| dispatch.receipt_timeout())??;
         Ok(accepted(&turn))
     }
 
@@ -1105,14 +1250,27 @@ impl Owner {
     }
 
     fn close_unknown(&self, session: &SessionRuntimeReference, turn: &str) -> Result<bool, String> {
+        self.close_unknown_with_diagnostic(session, turn, None)
+    }
+
+    fn close_unknown_with_diagnostic(
+        &self,
+        session: &SessionRuntimeReference,
+        turn: &str,
+        diagnostic: Option<&str>,
+    ) -> Result<bool, String> {
         if turn.is_empty()
             || self.turn_state(&session.session_id)?["active_turn"].as_str() != Some(turn)
         {
             return Ok(false);
         }
-        self.record(session, turn, "turn.failed", turn, json!({
+        let mut outcome = json!({
             "outcome":"unknown","origin":"host_observation","reason":"native_connection_lost","native_outcome":"unknown"
-        }))?;
+        });
+        if let Some(diagnostic) = diagnostic {
+            outcome["delivery_error"] = json!(diagnostic);
+        }
+        self.record(session, turn, "turn.failed", turn, outcome)?;
         self.ledger
             .set_session_stream_state(&session.session_id, "stopped")
             .map_err(|_| "DEEPSEEK_HARNESS_LEDGER_UNAVAILABLE")?;
@@ -1137,13 +1295,20 @@ impl Owner {
         access: ExecutionAccess,
         native_lease: Option<&crate::workspace_lease::RuntimeLeaseGuard>,
         track_commands: bool,
+        dispatch: Option<&PromptDispatch>,
     ) -> Result<(Process, Value), String> {
         let native = &session.provider_session_id;
         let expected = self.expected_executor(session)?;
         let workspace = Path::new(&self.workspace);
         let deadline = (self.installation.backend() == Backend::OpenCode)
             .then(|| Instant::now() + OPENCODE_ADMISSION_TIMEOUT);
+        if let Some(dispatch) = dispatch {
+            dispatch.enter(PromptPhase::Service)?;
+        }
         let route = self.service_route(session)?;
+        if let Some(dispatch) = dispatch {
+            dispatch.enter(PromptPhase::Connect)?;
+        }
         let (mut process, launch) = Process::connect_with_route(
             &self.installation,
             workspace,
@@ -1153,6 +1318,9 @@ impl Owner {
             Some(&expected),
             route.as_ref(),
         )?;
+        if let Some(dispatch) = dispatch {
+            dispatch.enter(PromptPhase::Resume)?;
+        }
         if process.uses_opencode_session_policy() {
             launch.bind_opencode_session(
                 workspace,
@@ -1166,7 +1334,13 @@ impl Owner {
             process.commands_session = Some((session.session_id.clone(), native.clone()));
         }
         let resumed = process.resume(&self.workspace, native)?;
+        if let Some(dispatch) = dispatch {
+            dispatch.enter(PromptPhase::Service)?;
+        }
         process.verify_service_model(&resumed)?;
+        if let Some(dispatch) = dispatch {
+            dispatch.enter(PromptPhase::Permissions)?;
+        }
         let config = ensure_native_mode(&mut process, native, resumed)?;
         Ok((process, config))
     }
@@ -1184,10 +1358,17 @@ impl Owner {
         delivered: &Reply,
         access: ExecutionAccess,
         native_lease: Option<&crate::workspace_lease::RuntimeLeaseGuard>,
+        dispatch: &PromptDispatch,
     ) -> Result<(), String> {
         let native = &session.provider_session_id;
         let (mut process, config) = self
-            .open_session(session, access, native_lease, catalog_revision.is_some())
+            .open_session(
+                session,
+                access,
+                native_lease,
+                catalog_revision.is_some(),
+                Some(dispatch),
+            )
             .map_err(|error| {
                 if catalog_revision.is_some() {
                     "SESSION_COMMAND_CATALOG_UNAVAILABLE".into()
@@ -1195,6 +1376,7 @@ impl Owner {
                     error
                 }
             })?;
+        dispatch.enter(PromptPhase::Model)?;
         if let Some(model_id) = model_id.filter(|_| process.service_route.is_none()) {
             select_turn_model(&mut process, native, &config, model_id)?;
         }
@@ -1217,9 +1399,10 @@ impl Owner {
             return Err("DEEPSEEK_HARNESS_RPC_TIMEOUT".into());
         }
         process.deadline = None;
+        dispatch.enter(PromptPhase::Ledger)?;
         self.ledger
             .record_managed_turn_access(&session.session_id, request_id, access.as_str())
-            .map_err(|error| error.to_string())?;
+            .map_err(|_| "DEEPSEEK_HARNESS_LEDGER_UNAVAILABLE")?;
         let workbuddy_request = if process.backend == Backend::WorkBuddy {
             Some(workbuddy_request_id(request_id, native))
         } else {
@@ -1255,7 +1438,9 @@ impl Owner {
         if let Some(native_request) = &workbuddy_request {
             params["_meta"] = json!({"codebuddy.ai/conversationRequestId":native_request});
         }
+        dispatch.enter(PromptPhase::Write)?;
         let prompt = process.request("session/prompt", params)?;
+        dispatch.enter(PromptPhase::Reply)?;
         let _ = delivered.send(Ok(()));
         let deadline = Instant::now() + PROMPT_TIMEOUT;
         let mut cancel = None;
@@ -1354,6 +1539,12 @@ impl Owner {
             .set_session_stream_state(&session.session_id, "stopped")
             .map_err(|_| "DEEPSEEK_HARNESS_LEDGER_UNAVAILABLE")?;
         let mut outcome = json!({"outcome":status.1});
+        // A successful WorkBuddy result echoed this request's native ID.
+        if let Some(native_request) = workbuddy_request.filter(|_| status.0 == "turn.completed") {
+            outcome["origin"] = json!("native_prompt_response");
+            outcome["request_id"] = json!(request_id);
+            outcome["native_request_id"] = json!(native_request);
+        }
         if let Some(code) = native_error_code {
             outcome["native_error_code"] = json!(code);
         }
@@ -2226,6 +2417,27 @@ fn serve(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn prompt_dispatch_timeout_fences_late_preparation_but_preserves_uncertain_writes() {
+        let dispatch = PromptDispatch(Mutex::new(PromptPhase::Resume));
+        let code = dispatch.receipt_timeout();
+        assert_eq!(code, "ACP_PROMPT_NOT_SENT_RESUME__TIMEOUT");
+        assert_eq!(prompt_dispatch_diagnostic(&code), Some(true));
+        assert!(dispatch.enter(PromptPhase::Ledger).is_err());
+        assert!(dispatch.enter(PromptPhase::Write).is_err());
+
+        let dispatch = PromptDispatch(Mutex::new(PromptPhase::Ledger));
+        let code = dispatch.receipt_timeout();
+        assert_eq!(prompt_dispatch_diagnostic(&code), Some(false));
+        assert!(dispatch.enter(PromptPhase::Write).is_ok());
+        let code = prompt_dispatch_error(dispatch.phase(), "private native diagnostic");
+        assert_eq!(code, "ACP_PROMPT_UNCONFIRMED_WRITE__FAILED");
+        assert_eq!(
+            prompt_dispatch_diagnostic("ACP_PROMPT_NOT_SENT_WRITE__TIMEOUT"),
+            None
+        );
+    }
 
     #[test]
     fn native_access_is_creation_only_and_per_turn_overrides_fail_before_discovery() {

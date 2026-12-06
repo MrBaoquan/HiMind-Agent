@@ -4154,7 +4154,9 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
   const ordinaryRecovery = selectedId && !retired && !selectedDeleted && !stoppingCodexTurn && !waitingForInput && !nativeAuthRequired
     && (uncheckedDelivery && !switchPendingDraft || queueNeedsReconciliation || nativeOutcomeUnknown || disconnected);
   const unresolvedSession = Boolean(uncheckedDelivery && !switchPendingDraft || queueNeedsReconciliation || nativeOutcomeUnknown);
-  const ordinaryRecoveryRequest = queueState?.items.find(item => item.item_id === queueState.active_item_id)?.request_id;
+  const ordinaryRecoveryItem = queueState?.items.find(item => item.item_id === queueState.active_item_id);
+  const ordinaryRecoveryRequest = ordinaryRecoveryItem?.request_id;
+  const ordinaryDiagnostic = ordinaryRecoveryItem?.delivery_error || ordinaryRecoveryItem?.execution_error;
   const ordinaryRecoveryOpen = ordinaryRecovery && openSessionRecovery === selectedId;
   const recoveryBlock = recoveryDeleteError?.session === selectedId ? recoveryDeleteError?.code : undefined;
   const recoveryTitle = uncheckedDelivery?.stoppedWaiting ? '原请求仍待核对，暂不发送'
@@ -4216,7 +4218,12 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
     && ['queued','dispatching','delivery_unknown','failed'].includes(item.state)
     || item.native_command === 'compact' && item.state === 'accepted');
   const expandedQueue = Boolean(selectedId && expandedQueueSession === selectedId);
-  const queuedRows = queuedItems.map((item, index) => ({ item, index }));
+  const recoveryOwnsQueue = Boolean(queueNeedsReconciliation && connectionStatus);
+  const showRecoveryQueue = Boolean(switchRecoveryAction
+    ? openSwitchRecovery === switchRequestForView : ordinaryRecoveryOpen);
+  const visibleQueueItems = queuedItems.filter(item => item.state !== 'dispatching'
+    && (!recoveryOwnsQueue || item.state !== 'delivery_unknown'));
+  const queuedRows = visibleQueueItems.map(item => ({ item, index: queuedItems.indexOf(item) }));
   let normalQueueRows = 0;
   const previewQueue = queuedRows.filter(({ item }) => {
     if (item.state !== 'queued' || item.steer_request_id || editingInboxItem === `${item.item_id}:${item.revision}`) return true;
@@ -4822,6 +4829,9 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
             </section> : null}
           {!switchRecoveryAction && !activeQuestion && ordinaryRecoveryOpen && selectedId
             ? <section className="conversation-switch-recovery" id={sessionRecoveryId} aria-label="会话恢复">
+              {ordinaryDiagnostic ? <details>
+                <summary>技术详情</summary><code>{ordinaryDiagnostic}</code>
+              </details> : null}
               {confirmRecoveryDelete === selectedId ? <p>原请求、未核实的结果和草稿会一起保留。仍可在「已删除」中恢复。</p> : null}
               {recoveryBlock ? <p role="status">{
                 recoveryBlock.includes('SESSION_RECOVERY_BACKGROUND') ? '仍有后台终端运行，请在执行活动里停止后再试。'
@@ -4845,6 +4855,10 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
                 }}>{unresolvedSession ? '核对原请求' : '重新连接'}</button>
                 {uncheckedDelivery && !uncheckedDelivery.stoppedWaiting ? <button type="button" className="btn btn-quiet"
                   disabled={Boolean(busy)} onClick={() => restoreSubmission(uncheckedDelivery, true)}>结束等待并取回原稿</button> : null}
+                {!uncheckedDelivery && queueNeedsReconciliation && ordinaryRecoveryItem?.content.trim() ? <button type="button" className="btn btn-quiet"
+                  disabled={Boolean(busy)} onClick={() => applyMessageDraft({ session: selectedId, content: ordinaryRecoveryItem.content,
+                    mode: 'edit', hadAttachments: ordinaryRecoveryItem.had_attachments,
+                    hadReferences: Boolean(ordinaryRecoveryItem.file_references?.length || ordinaryRecoveryItem.skill_references?.length) })}>取回原稿</button> : null}
                 {uncheckedDelivery?.request_id === missingSteerRequest && !uncheckedDelivery?.stoppedWaiting
                   ? <button type="button" className="btn btn-quiet" disabled={Boolean(busy)}
                     onClick={() => uncheckedDelivery && void reconcilePending(uncheckedDelivery, true)}>恢复追加</button> : null}
@@ -4880,8 +4894,9 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
             <button type="button" className="btn" autoFocus onClick={() => applyMessageDraft(messageDraft, true)}>追加到草稿</button>
             <button type="button" className="btn" onClick={() => { setMessageDraft(null); draftInput.current?.focus(); }}>取消</button>
           </div> : null}
-          {!historyView && (queuedItems.length > 0 || showQueuePause) ? <section className="workspace-conversation-inbox" aria-label="待处理消息">
-            <header><span>待处理 · {queuedItems.length}</span>{showQueuePause && queueState?.paused_reason && !connectionStatus && !activeQuestion && (!showTurnFailure || queueNeedsReconciliation) && !restoreSubmissionButton ? <>
+          {!historyView && (!recoveryOwnsQueue || showRecoveryQueue)
+            && (queuedRows.length > 0 || (showQueuePause && !recoveryOwnsQueue)) ? <section className="workspace-conversation-inbox" aria-label="待处理消息">
+            <header><span>待处理 · {queuedRows.length}</span>{showQueuePause && queueState?.paused_reason && !connectionStatus && !activeQuestion && (!showTurnFailure || queueNeedsReconciliation) && !restoreSubmissionButton ? <>
               <span role="status">{queueState.paused_reason === 'interrupted' ? '已暂停' : queueState.paused_reason === 'failed' ? canResumeQueue ? '发送失败后，待派发消息已暂停' : '可编辑或重试失败消息' : queueState.paused_reason === 'context_stale' ? '对象已更新' : queueState.paused_reason === 'permission_revoked' ? '插件授权已撤销' : queueState.paused_reason === 'outcome_unknown' ? '执行结果待核对' : '投递待核对'}</span>
               {!queueNeedsReconciliation ? canResumeQueue ? <button type="button" className="btn" disabled={Boolean(busy) || inProgress} onClick={() => void resumeQueuedItems()}>继续队列</button> : null : <button type="button" className="btn" disabled={Boolean(busy)} onClick={async () => {
                 const request = queueState.items.find(item => item.item_id === queueState.active_item_id)?.request_id;
