@@ -807,7 +807,7 @@ try {
   await row('直接追加').waitFor({state: 'detached'});
   assert.equal(await promotionComposer.inputValue(), '继续保留的草稿');
   await promote('拒绝后保留').click();
-  await promotion.getByText('未能追加待处理消息。', {exact: true}).waitFor();
+  await promotion.getByText('追加消息失败。', {exact: true}).waitFor();
   await expectQueuedPromotion();
   await promote('待确认的追加').click();
   await row('待确认的追加').getByText('追加待核对', {exact: true}).waitFor();
