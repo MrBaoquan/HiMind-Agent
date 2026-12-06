@@ -35,6 +35,8 @@ try {
   }
 
   await waitProvider('personal.codex');
+  const codexLogo = trigger.locator('img[src="/brand/executors/codex.svg"]');
+  await codexLogo.evaluate(img => img.decode());
   await page.evaluate(() => sessionStorage.setItem('fixture-executor-unavailable', '1'));
   await pick('OpenCode');
   await options.getByRole('alert').getByText(/OpenCode/).waitFor();
@@ -252,14 +254,20 @@ try {
   assert.equal(await page.evaluate(() => sessionStorage.getItem('fixture-acp-profile-reads')), null);
   assert.equal(await button('发送').isDisabled(), false);
   await textbox.focus();
+  await textbox.press('Escape');
   await page.getByLabel('对话执行器', { exact: true }).first().click();
-  await page.locator('button[data-executor="acp.workbuddy"]').click();
+  const workBuddyOption = page.locator('button[data-executor="acp.workbuddy"]');
+  const workBuddyLogo = workBuddyOption.locator('img[src="/brand/executors/workbuddy.svg"]');
+  await workBuddyLogo.evaluate(img => img.decode());
+  await page.screenshot({ path: resolve(runtime.directory, 'executor-switch-brand-icons.png') });
+  await workBuddyOption.click();
+  await page.locator('summary[aria-label="对话执行器"] img[src="/brand/executors/workbuddy.svg"]').waitFor();
   const setup = page.locator('.conversation-executor-setup');
   await setup.getByRole('button', { name: '安装', exact: true }).waitFor();
   assert.equal(await button('发送').isDisabled(), true);
   assert.equal(await page.evaluate(() => sessionStorage.getItem('fixture-executor-setup')), null);
   await setup.getByRole('button', { name: '安装', exact: true }).click();
-  await setup.getByRole('button', { name: '登录', exact: true }).click();
+  await setup.getByRole('button', { name: '登录 CLI', exact: true }).click();
   await setup.getByRole('button', { name: '检查账号', exact: true }).click();
   await setup.waitFor({ state: 'hidden' });
   assert.equal(await button('发送').isDisabled(), false);

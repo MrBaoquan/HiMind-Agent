@@ -7,6 +7,7 @@ const executorLogos: Partial<Record<ManagedProvider, string>> = {
   'personal.claude': 'claude',
   'acp.deepseek-harness': 'deepseek',
   'acp.opencode': 'opencode',
+  'acp.workbuddy': 'workbuddy',
 };
 
 export function ExecutorLogo({ provider }: { provider: ManagedProvider }) {

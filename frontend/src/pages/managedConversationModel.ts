@@ -155,7 +155,7 @@ export function managedError(reason: unknown): { message: string; detail: string
     ['SESSION_EXPORT_TOO_LARGE', '对话超过单次导出上限。'],
     ['SESSION_MESSAGE_HISTORY_CHANGED', '对话历史已更新，请刷新后重试。'],
     ['SESSION_DELETE_BUSY', '会话正在运行或等待处理。请在本轮结束后删除。'],
-    ['WORKBUDDY_AUTH_REQUIRED', '请在「AI 与执行器 → 执行器」登录 WorkBuddy。'],
+    ['WORKBUDDY_AUTH_REQUIRED', '使用原生模型需登录 WorkBuddy Code CLI，也可从模型菜单选用已注册的 AI 服务。'],
     ['WORKBUDDY_PROFILE_UNAVAILABLE', '请先配置 WorkBuddy Code CLI。'],
     ['WORKBUDDY_NATIVE_MODE_UNCONFIRMED', '暂时无法确认 WorkBuddy Code 的访问模式。'],
     ['SESSION_DELETED', '此对话已删除。恢复后可继续发送消息。'],
