@@ -4,6 +4,7 @@ export const managedProviderNames = {
   'personal.claude': 'Claude Code',
   'acp.deepseek-harness': 'DeepSeek Harness',
   'acp.opencode': 'OpenCode',
+  'acp.workbuddy': 'WorkBuddy Code CLI',
 } as const;
 
 export type ManagedProvider = keyof typeof managedProviderNames;

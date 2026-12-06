@@ -113,6 +113,7 @@ type Pending = { request_id: string; operation: 'create' | 'send' | 'steer' | 'a
   snapshot?: ComposerSubmission;
   hostFirstSend?: boolean;
   switchSubmission?: boolean;
+  switchSelection?: string;
   stoppedWaiting?: boolean;
   switchFailure?: 'create_rejected' | 'not_delivered';
   switchTargetActive?: boolean;
@@ -1817,7 +1818,18 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
     }
     if (shouldOpenCreated || isCurrentSession) setNotice('');
     if (operation === 'send') {
-      if (isCurrentSession) conversationWake.current?.();
+      if (isCurrentSession) {
+        if (request.switchSelection && executorOptions?.pending?.selection_id === request.switchSelection
+          && executorOptions.pending.provider === receipt.session.runtime_provider && receipt.delivery_state !== 'queued') {
+          executorReadRevision.current += 1;
+          setSelected(receipt.session);
+          setStatus(current => current?.session.session_id === receipt.session.session_id
+            && current.executor_switch && current.executor_switch.pending?.selection_id === request.switchSelection
+            ? { ...current, session: receipt.session,
+              executor_switch: { ...current.executor_switch, pending: null, first_request: null } } : current);
+        }
+        conversationWake.current?.();
+      }
     } else {
       setRefresh(value => value + 1);
     }
@@ -2060,11 +2072,11 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
   async function sendWithSelectedModel(session: ManagedSession, content: string, grantId?: string, imageGrantIds?: readonly string[]) {
     const target = session.session_id === selectedId ? pendingExecutor ?? session.runtime_provider : session.runtime_provider;
     const modelId = target === 'personal.claude' ? undefined : sessionModel(session, target);
-    const expected = target === 'personal.codex' || target === 'acp.opencode' ? target : undefined;
+    const switching = session.session_id === selectedId ? executorOptions?.pending : undefined;
+    const expected = switching || target === 'personal.codex' || target === 'acp.opencode' ? target : undefined;
     const choice = target === 'personal.codex' && session.project_id === projectId && !serviceCatalog?.selected
       ? reasoningChoice(modelId, session.session_id) : undefined;
     const effort = choice?.value || choice?.inherit;
-    const switching = session.session_id === selectedId ? executorOptions?.pending : undefined;
     await submitToSession(session.session_id, captureSubmission(session.session_id, content, grantId, imageGrantIds), modelId, expected,
       undefined, isReasoningEffort(effort) ? effort : undefined, switching);
   }
@@ -2088,7 +2100,7 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
     const request: Pending = {
       operation: 'send', request_id: crypto.randomUUID(), session_id: sessionId, content,
       snapshot, consumedDraft: !replaceRecovery && (uiState.current?.drafts[sessionId] ?? '') === content,
-      ...(switching ? { switchSubmission: true } : {}),
+      ...(switching ? { switchSubmission: true, switchSelection: switching.selection_id } : {}),
       ...(modelId ? { model_id: modelId } : {}),
       ...(effort ? { reasoning_effort: effort } : {}),
       ...(grantId || hasImages ? { had_attachments: true } : {}),
@@ -3407,7 +3419,7 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
   const capabilities = status?.session.session_id === selectedId ? status?.runtime_capabilities : undefined;
   function switchHasAttachments(target: ManagedProvider) {
     return Boolean(selectedGrant || selectedImage || selectedFileReferences.length
-      || target === 'acp.opencode' && selectedSkillReferences.length);
+      || target !== 'personal.codex' && selectedSkillReferences.length);
   }
 
   async function loadSwitchHandoff(change?: { handoff: string; selection_id: string }) {
@@ -3472,7 +3484,7 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
           const imageIds = new Set(selectedImages.map(image => image.id));
           if (selectedGrant) setFileGrant(current => current?.session === session && current.value.id === selectedGrant.id ? null : current);
           if (fileIds.size) saveDraftFiles(session, (uiState.current.draftFiles?.[session] ?? []).filter(file => !fileIds.has(file.identity)));
-          if (target === 'acp.opencode' && skillIds.size) {
+          if (target !== 'personal.codex' && skillIds.size) {
             saveDraftSkills(session, (uiState.current.draftSkills?.[session] ?? []).filter(skill => !skillIds.has(skill.id)));
           }
           if (imageIds.size) {
@@ -3553,7 +3565,7 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
   // ACP controllers close after each turn; a stopped idle stream is expected.
   const verifiedHarnessConnection = selected?.runtime_provider === 'acp.deepseek-harness'
     && status?.subscription?.state === 'ready';
-  const readyAcp = ['acp.deepseek-harness', 'acp.opencode'].includes(selected?.runtime_provider ?? '')
+  const readyAcp = ['acp.deepseek-harness', 'acp.opencode', 'acp.workbuddy'].includes(selected?.runtime_provider ?? '')
     && !view.activeTurn && (!nativeOutcomeUnknown || verifiedHarnessConnection)
     && ['stopped', 'not_started', 'ready'].includes(streamState ?? '');
   const disconnected = streamState && ['stale', 'retrying', 'stopped', 'not_started'].includes(streamState)
@@ -3661,20 +3673,19 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
     } catch (reason) { if (alive.current && currentConversation.current === session) setIssue(managedError(reason)); }
   }
   const inProgress = !retired && (Boolean(view.activeTurn) || awaitingStart?.session === selectedId && Boolean(selectedId));
-  const executorTarget: ManagedProvider = selected?.runtime_provider === 'personal.codex' ? 'acp.opencode' : 'personal.codex';
+  const executorTargets: ManagedProvider[] = executorOptions?.targets
+    ?? (selected?.runtime_provider === 'personal.codex' ? ['acp.opencode']
+      : selected?.runtime_provider === 'acp.opencode' ? ['personal.codex'] : []);
   const executorReason = sidePane ? '请在主对话中切换执行器。'
     : inProgress || waitingForInput ? '当前轮次结束后可切换执行器。'
     : uncheckedDelivery ? '核对投递后可切换执行器。'
     : firstSwitchRequest || executorReceipt ? '请先核对切换请求。'
-    : selected?.runtime_provider !== 'personal.codex' && selected?.runtime_provider !== 'acp.opencode' ? '此会话的执行器暂不支持切换。'
     : !scopedStatus ? '正在读取执行器状态…'
-    : !executorOptions ? '此会话暂不支持切换执行器。'
-    : !executorOptions.available ? '此会话暂不支持切换执行器。' : '';
+    : !executorOptions?.available || !executorTargets.length ? '此会话暂不支持切换执行器。' : '';
   function executorChoices(close: () => void) {
     if (!selected || !composerProvider) return null;
     const picking = executorSwitch?.session === selectedId ? executorSwitch : undefined;
-    const choices = ['personal.codex', 'acp.opencode'].includes(selected.runtime_provider)
-      ? [selected.runtime_provider, executorTarget] : [selected.runtime_provider];
+    const choices = [...new Set([selected.runtime_provider, ...executorTargets])];
     const blockedAttachments = switchAttachments?.session === selectedId ? switchAttachments : undefined;
     const disabled = Boolean(busy || imageBusy || pendingDelivery || executorChoosing || executorReason);
     return <>
@@ -3689,7 +3700,7 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
       {executorReason ? <p role="status">{executorReason}</p> : null}
       {executorIssue && executorIssue.session === selectedId ? <p role="alert">{executorIssue.message}</p> : null}
       {blockedAttachments && !executorReason ? <div className="conversation-executor-edit" role="group" aria-label="处理不兼容的附件">
-        <p>{selectedSkillReferences.length && blockedAttachments.target === 'acp.opencode'
+        <p>{selectedSkillReferences.length && blockedAttachments.target !== 'personal.codex'
           ? '目标执行器无法使用草稿中的 Codex 技能或原有附件授权。' : '原有附件和文件授权无法用于这次切换。'}</p>
         <button type="button" disabled={disabled}
           onClick={() => void changeExecutor(blockedAttachments.target, close, { removeAttachments: true })}>
@@ -5026,7 +5037,7 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
               </>}
             </ConversationToolbarMenu> : null}
             {composerProvider === 'personal.codex' && selected.workspace_ref
-              || composerProvider === 'acp.opencode' && pendingExecutor && selected.workspace_ref
+              || (composerProvider === 'acp.opencode' || composerProvider === 'acp.deepseek-harness' || composerProvider === 'acp.workbuddy') && pendingExecutor && selected.workspace_ref
               ? <ConversationModelMenu workspace={selected.workspace_ref!} provider={composerProvider}
                 runtimeInstanceId={executorOptions?.pending?.runtime_instance_id ?? undefined}
                 instanceRevision={draftInstanceRevision} runtimeRevision={executorRevision}
@@ -5038,7 +5049,7 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
                 onSelectService={chooseConversationService} onOpenServices={openServiceSettings}
                 executorChoices={!retired ? executorChoices : undefined} executorBusy={executorChoosing}
                 disabled={Boolean(pendingDelivery || busy || executorChoosing)} />
-              : composerProvider === 'acp.deepseek-harness' || composerProvider === 'acp.opencode'
+              : composerProvider === 'acp.deepseek-harness' || composerProvider === 'acp.opencode' || composerProvider === 'acp.workbuddy'
               ? <ConversationModelMenu session={selected}
                 settings={composerModelSettings?.identity === composerModelIdentity ? composerModelSettings.value : null}
                 instanceRevision={modelInstanceRevision}
@@ -5048,11 +5059,11 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
                 onSettings={storeComposerModelSettings} onSelect={applyComposerModel}
                 runtimeRevision={executorRevision}
                 onRepair={composerProvider === 'acp.opencode' && !sidePane && !inProgress ? repairExecutor : undefined}
-                executorChoices={!retired && composerProvider === 'acp.opencode' ? executorChoices : undefined} executorBusy={executorChoosing}
+                executorChoices={!retired ? executorChoices : undefined} executorBusy={executorChoosing}
                 disabled={Boolean(busy || pendingDelivery || executorChoosing)} locked={inProgress || waitingForInput} />
               : !retired && composerProvider
               ? <ConversationToolbarMenu label="切换对话执行器" value={providerName(composerProvider)}
-                  kind="executor" icon={<ExecutorLogo provider={composerProvider} />}>{executorChoices}</ConversationToolbarMenu>
+                  kind="executor" executor={composerProvider} icon={<ExecutorLogo provider={composerProvider} />}>{executorChoices}</ConversationToolbarMenu>
               : null}
             </div>
             {!retired && view.activeTurn && historyReady && capabilities?.supports_message_queue === true ? <button type="button" className="btn btn-icon conversation-queue-action" aria-label="加入队列" title="加入队列，当前轮次完成后发送" disabled={Boolean(busy) || Boolean(pendingDelivery) || (!draft.trim() && !hasSendableContext) || waitingForInput || imageBusy || imageDraftBlocksSend || Boolean(selectedGrant)} onClick={() => void send()}><ArrowUp size={16} aria-hidden="true" /></button> : null}

@@ -1609,14 +1609,18 @@ if (new URLSearchParams(location.search).has('archive-completed')) {
 }
 if (new URLSearchParams(location.search).has('executor-switch')) {
   const read = managedSessions.get;
+  const matrix = new URLSearchParams(location.search).has('executor-matrix');
+  const targets: ManagedSession['runtime_provider'][] = ['personal.codex', 'acp.opencode', 'acp.deepseek-harness', 'personal.claude', 'acp.workbuddy'];
   type Switch = { provider: ManagedSession['runtime_provider']; handoff: string; access: string; selection_id: string };
   type Segment = NonNullable<ManagedStatus['executor_switch']>['segments'][number];
   const state: { pending: Switch | null; segments: Segment[]; first_request?: string; failure?: 'create_unknown' | 'delivery_unknown' | 'not_delivered'; } =
     JSON.parse(sessionStorage.getItem('fixture-executor-switch') || 'null') || { pending: null, segments: [] };
   const persist = () => sessionStorage.setItem('fixture-executor-switch', JSON.stringify(state));
-  const accessFor = (id: string) => state.segments.length || backend.executionAccess?.[id] ? fixtureAccess(id) : 'workspace_write';
-  const accessOptions = (provider: ManagedSession['runtime_provider']) => provider === 'acp.opencode'
-    ? ['read_only', 'full_access'] : ['read_only', 'workspace_write', 'full_access'];
+  const accessFor = (id: string) => state.segments.length || backend.executionAccess?.[id]
+    ? fixtureAccess(id) : matrix ? 'read_only' : 'workspace_write';
+  const accessOptions = (provider: ManagedSession['runtime_provider']) => provider === 'personal.codex'
+    ? ['read_only', 'workspace_write', 'full_access'] : provider === 'personal.claude'
+      ? ['read_only', 'approval_required', 'full_access'] : ['read_only', 'full_access'];
   let preview: { id: string; provider: ManagedSession['runtime_provider']; access: string; token: string } | undefined;
   managedSessions.get = async id => {
     const result = await read(id);
@@ -1632,7 +1636,8 @@ if (new URLSearchParams(location.search).has('executor-switch')) {
         execution_access: accessFor(id),
         editable_execution_access: accessOptions(result.session.runtime_provider),
       },
-      executor_switch: { available: true, pending: snapshot.pending, segments: snapshot.segments, first_request: snapshot.first_request },
+      executor_switch: { available: true, pending: snapshot.pending, segments: snapshot.segments, first_request: snapshot.first_request,
+        ...(matrix ? { targets: targets.filter(target => target !== result.session.runtime_provider) } : {}) },
     };
   };
   managedSessions.changeExecutionAccess = async (id, execution_access) => {

@@ -58,7 +58,7 @@ function readCatalog(key: string, load: () => Promise<ModelCatalog>) {
   return next;
 }
 
-type DraftProvider = 'personal.codex' | 'acp.deepseek-harness' | 'acp.opencode';
+type DraftProvider = 'personal.codex' | 'acp.deepseek-harness' | 'acp.opencode' | 'acp.workbuddy';
 type DraftProps = {
   disabled: boolean;
   provider: DraftProvider;

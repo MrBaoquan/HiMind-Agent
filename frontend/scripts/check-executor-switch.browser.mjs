@@ -183,6 +183,54 @@ try {
     }
   }
 
+  const matrix = await browser.newContext({ viewport: { width: 1280, height: 820 }, reducedMotion: 'reduce' });
+  const directedRoutes = [];
+  try {
+    const conversation = await matrix.newPage();
+    await conversation.goto(url + '?shell-entry&workspace-preview&executor-switch&executor-matrix', { waitUntil: 'domcontentloaded' });
+    const trigger = conversation.locator('summary[data-executor]');
+    const send = conversation.getByRole('button', { name: '发送', exact: true });
+    const message = conversation.getByRole('textbox', { name: '消息', exact: true });
+    const log = conversation.getByRole('log', { name: '对话消息' });
+    const codex = ['personal.codex', 'Codex'];
+    const openCode = ['acp.opencode', 'OpenCode'];
+    const harness = ['acp.deepseek-harness', 'DeepSeek Harness'];
+    const claude = ['personal.claude', 'Claude Code'];
+    const workbuddy = ['acp.workbuddy', 'WorkBuddy Code CLI'];
+    const base = [codex, openCode, codex, harness, codex, claude, openCode, harness, openCode, claude, harness, claude, codex];
+    const route = base.flatMap((instance, index) => base.indexOf(instance) === index
+      ? [instance, workbuddy, instance] : [instance]);
+    for (const [index, [provider, label]] of route.slice(1).entries()) {
+      await trigger.click();
+      await conversation.getByRole('button', { name: label, exact: true }).click();
+      await conversation.waitForFunction(provider => document.querySelector('summary[data-executor]')?.dataset.executor === provider, provider);
+      for (const step of ['首条', '续聊']) {
+        const text = '切换矩阵 ' + index + ' ' + step;
+        const replies = await log.getByText('已由 ' + provider + ' 续答。', { exact: true }).count();
+        await message.fill(text);
+        await send.click();
+        await log.getByText(text, { exact: true }).waitFor().catch(async error => {
+          const state = await conversation.evaluate(() => ({
+            trace: JSON.parse(sessionStorage.getItem('fixture-executor-send-choices') || '[]'),
+            pending: JSON.parse(sessionStorage.getItem('fixture-executor-switch') || 'null'),
+            status: [...document.querySelectorAll('form [role="status"], form [role="alert"]')].map(node => node.textContent),
+            input: document.querySelector('textarea[aria-label="消息"]')?.value,
+          }));
+          writeFileSync(resolve(runtime.directory, 'matrix-failure.json'), JSON.stringify({ index, provider, step, state }, null, 2));
+          await conversation.screenshot({ path: resolve(runtime.directory, 'matrix-failure.png') });
+          throw error;
+        });
+        await log.getByText('已由 ' + provider + ' 续答。', { exact: true }).nth(replies).waitFor();
+      }
+      directedRoutes.push(route[index][0] + ' → ' + provider);
+    }
+    assert.equal(new Set(directedRoutes).size, 20);
+    const receipts = await conversation.evaluate(() => Object.values(JSON.parse(localStorage.getItem('managed-conversation-browser-backend')).receipts));
+    assert.equal(receipts.length, 40);
+    assert.deepEqual([...new Set(receipts.map(row => row.session.session_id))], ['managed:workspace-preview']);
+    assert.deepEqual([...new Set(receipts.map(row => row.session.workspace_ref))], ['C:/fixture/dashboard-web']);
+  } finally { await matrix.close(); }
+
   await page.goto(url + '?unified-entry&workspace-preview&target=work-item', { waitUntil: 'domcontentloaded' });
   await textbox.waitFor();
   await button('打开反馈草稿').click();
@@ -195,9 +243,11 @@ try {
   writeFileSync(resolve(runtime.directory, 'result.json'), JSON.stringify({
     checks: ['failed preview preserves selection', 'stale status cannot undo cancellation', 'target model and provider are sent together', 'compatible selection completes with one pick', 'incompatible source requires explicit access', 'pending intent and draft survive reload', 'both directions keep app identity and workspace', 'segment boundaries and distinct receipts', 'handoff refreshes a newly registered workspace and opens the unsent draft', 'previous Codex terminal stays accessible after the OpenCode segment starts',
       'saved and excluded handoff is exactly what dispatch uses', 'uncertain creation and delivery survive reload with send protection',
-      'confirmed rejection restores without overwriting the next draft', 'double click and readback keep the original request identity', 'late proof safely unlocks the recovered draft without resubmitting'],
+      'confirmed rejection restores without overwriting the next draft', 'double click and readback keep the original request identity', 'late proof safely unlocks the recovered draft without resubmitting',
+      'five executor menus reach each directed pair; first send and follow-up retain the same application conversation'],
+    directedRoutes,
   }, null, 2));
-  console.log(JSON.stringify({ passed: true, groups: 15, evidence: runtime.directory }));
+  console.log(JSON.stringify({ passed: true, groups: 16, directedRoutes: directedRoutes.length, evidence: runtime.directory }));
 } catch (error) {
   await page.screenshot({ path: resolve(runtime.directory, 'failure.png') }).catch(() => {});
   throw error;

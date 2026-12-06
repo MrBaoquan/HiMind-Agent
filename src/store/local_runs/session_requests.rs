@@ -198,4 +198,34 @@ impl LocalRunLedger {
         }
         Ok(())
     }
+
+    pub(crate) fn record_switch_create_receipt(
+        &self,
+        request_id: &str,
+        payload: &Value,
+    ) -> Result<(), Box<dyn Error>> {
+        let payload_json = serde_json::to_string(payload)?;
+        if !request_id.starts_with("switch-") || payload_json.len() > 65_536 {
+            return Err(std::io::Error::other("SESSION_REQUEST_INVALID").into());
+        }
+        // A caller can mark the receipt unknown while the native create runs.
+        // Publish from either state in one compare-and-set without replacing a
+        // different native result or a definitive rejection.
+        let changed = self.connection()?.execute(
+            "UPDATE managed_session_requests
+             SET state='external_created',payload_json=?2,updated_at=?3
+             WHERE request_id=?1 AND operation='create' AND state IN ('prepared','indeterminate')",
+            params![request_id, payload_json, unix_now_string().parse::<i64>()?],
+        )?;
+        if changed != 1
+            && !self.session_request(request_id)?.is_some_and(|record| {
+                record.operation == "create"
+                    && record.state == "external_created"
+                    && record.payload == *payload
+            })
+        {
+            return Err(std::io::Error::other("SESSION_REQUEST_STATE_CHANGED").into());
+        }
+        Ok(())
+    }
 }

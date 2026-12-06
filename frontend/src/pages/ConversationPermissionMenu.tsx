@@ -9,6 +9,9 @@ const scopes = {
   'personal.claude': claudeAccessScope,
   'acp.deepseek-harness': harnessAccessScope,
   'acp.opencode': opencodeAccessScope,
+  'acp.workbuddy': (access?: string) => access === 'full_access'
+    ? 'WorkBuddy Code 可使用原生工具读写文件并执行命令。'
+    : 'WorkBuddy Code 可分析内容。宿主拒绝执行器发来的操作授权请求。',
 };
 
 const labels: Record<string, string> = {
@@ -29,6 +32,7 @@ const options: Record<ManagedProvider, readonly string[]> = {
   'personal.claude': ['selected_workspace_files', 'read_only', 'approval_required', 'full_access'],
   'acp.deepseek-harness': ['read_only', 'workspace_write', 'full_access'],
   'acp.opencode': ['read_only', 'full_access'],
+  'acp.workbuddy': ['read_only', 'full_access'],
 };
 
 export const executionAccessLabel = (value: string) => labels[value] ?? value;

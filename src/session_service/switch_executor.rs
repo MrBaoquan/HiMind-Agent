@@ -37,30 +37,37 @@ struct Preview {
 
 static PREVIEWS: LazyLock<Mutex<HashMap<String, Preview>>> = LazyLock::new(Mutex::default);
 const PREVIEW_TTL: Duration = Duration::from_secs(5 * 60);
+const EXECUTORS: &[&str] = &[
+    crate::runtime::PROVIDER_CODEX,
+    crate::runtime::acp::managed::OPENCODE_PROVIDER,
+    super::runtime::deepseek_harness::PROVIDER,
+    super::runtime::claude::PROVIDER,
+    crate::runtime::acp::managed::WORKBUDDY_PROVIDER,
+];
 
 fn target_accesses(provider: &str) -> &'static [&'static str] {
     match provider {
         crate::runtime::PROVIDER_CODEX => &["read_only", "workspace_write", "full_access"],
         crate::runtime::acp::managed::OPENCODE_PROVIDER => &["read_only", "full_access"],
+        super::runtime::deepseek_harness::PROVIDER => &["read_only", "full_access"],
+        super::runtime::claude::PROVIDER => &["read_only", "approval_required", "full_access"],
+        crate::runtime::acp::managed::WORKBUDDY_PROVIDER => &["read_only", "full_access"],
         _ => &[],
     }
 }
 
 fn effective_access(ledger: &LocalRunLedger, id: &str, provider: &str) -> ServiceResult<String> {
-    Ok(ledger.session_execution_access(id)?.unwrap_or_else(|| {
-        if provider == crate::runtime::PROVIDER_CODEX {
-            "text_suggestions".into()
-        } else {
-            "read_only".into()
-        }
-    }))
+    Ok(ledger
+        .session_execution_access(id)?
+        .unwrap_or_else(|| match provider {
+            crate::runtime::PROVIDER_CODEX => "text_suggestions".into(),
+            super::runtime::claude::PROVIDER => super::runtime::claude::EXECUTION_ACCESS.into(),
+            _ => "read_only".into(),
+        }))
 }
 
 fn eligible_provider(provider: &str) -> bool {
-    matches!(
-        provider,
-        crate::runtime::PROVIDER_CODEX | crate::runtime::acp::managed::OPENCODE_PROVIDER
-    )
+    EXECUTORS.contains(&provider)
 }
 
 pub(super) fn lock(id: &str) -> ServiceResult<crate::store::atomic_file::AtomicFileLock> {
@@ -167,7 +174,7 @@ fn handoff_context(
         .first()
         .and_then(|row| row["sequence"].as_u64())
         .unwrap_or(0);
-    let sources = ledger.handoff_sources(root, head, revision)?;
+    let sources = ledger.handoff_sources(root, head, revision, recent_start)?;
     let mut early = sources.opening.into_iter();
     let opening = early.next();
     let opening_sequence = opening.as_ref().map(|(sequence, _)| *sequence);
@@ -176,14 +183,21 @@ fn handoff_context(
         messages.push(handoff_excerpt(
             &format!("#{sequence} · 用户最初的请求"),
             content.trim(),
-            1_800,
+            1_500,
         ));
     }
     for (sequence, content) in early.filter(|(sequence, _)| *sequence < recent_start) {
         messages.push(handoff_excerpt(
             &format!("#{sequence} · 用户早期补充"),
             content.trim(),
-            450,
+            280,
+        ));
+    }
+    for (sequence, content) in sources.decisions.into_iter().rev() {
+        messages.push(handoff_excerpt(
+            &format!("#{sequence} · 用户中段补充"),
+            content.trim(),
+            230,
         ));
     }
     let recent_messages = recent
@@ -204,11 +218,13 @@ fn handoff_context(
             let completed = recent.iter().any(|end| {
                 end["event"]["event_type"] == "turn.completed"
                     && end["event"]["turn_id"] == event["turn_id"]
+                    && end["event"]["runtime_provider"] == event["runtime_provider"]
+                    && end["event"]["provider_session_id"] == event["provider_session_id"]
             });
             (!content.is_empty()).then(|| {
                 let reference = format!("#{sequence} · {label}");
                 if label == "用户" || completed {
-                    handoff_excerpt(&reference, content, 480)
+                    handoff_excerpt(&reference, content, 360)
                 } else {
                     format!("{reference}（原文见源会话）")
                 }
@@ -332,11 +348,13 @@ fn select(operation: &str, value: Value) -> ServiceResult<Value> {
         }
         if reference.runtime_provider == crate::runtime::PROVIDER_CODEX {
             ledger.update_codex_native_access(&active, access)?;
-        } else {
+        } else if reference.runtime_provider == crate::runtime::acp::managed::OPENCODE_PROVIDER {
             if super::provider::runtime_repair_required(&ledger, &reference) {
                 super::provider::repair_executor(&reference)?;
             }
             super::provider::change_opencode_access(&reference, access)?;
+        } else {
+            return Err("SESSION_EXECUTION_ACCESS_UNSUPPORTED".into());
         }
         super::changes::notify(&id);
         return Ok(json!({"execution_access":access}));
@@ -450,7 +468,12 @@ fn select(operation: &str, value: Value) -> ServiceResult<Value> {
         let chosen = request
             .execution_access
             .as_deref()
-            .or_else(|| pending.as_ref().map(|intent| intent.access.as_str()))
+            .or_else(|| {
+                pending
+                    .as_ref()
+                    .filter(|intent| intent.provider == provider)
+                    .map(|intent| intent.access.as_str())
+            })
             .or_else(|| {
                 options
                     .contains(&source_access.as_str())
@@ -1211,9 +1234,11 @@ pub(super) fn invoke(operation: &str, value: &Value) -> ServiceResult<Value> {
         }
         let pending = ledger.session_switch(root)?;
         result["service_accepted_request"] = json!(ledger.session_service_accepted_request(root)?);
-        let provider = result["session"]["runtime_provider"]
+        let provider_id = result["session"]["runtime_provider"]
             .as_str()
-            .unwrap_or_default();
+            .unwrap_or_default()
+            .to_owned();
+        let provider = provider_id.as_str();
         let editable = match provider {
             crate::runtime::PROVIDER_CODEX => {
                 access(&ledger, &active).is_ok()
@@ -1232,14 +1257,23 @@ pub(super) fn invoke(operation: &str, value: &Value) -> ServiceResult<Value> {
             result["runtime_capabilities"]["editable_execution_access"] =
                 json!(target_accesses(provider));
         }
-        if eligible_provider(
-            result["session"]["runtime_provider"]
-                .as_str()
-                .unwrap_or_default(),
-        ) {
+        if eligible_provider(provider) {
+            let targets = EXECUTORS
+                .iter()
+                .copied()
+                .filter(|candidate| {
+                    *candidate != provider
+                        && (*candidate != crate::runtime::acp::managed::WORKBUDDY_PROVIDER
+                            || crate::runtime::acp::managed::Installation::discover(
+                                crate::runtime::acp::managed::Backend::WorkBuddy,
+                            )
+                            .is_ok())
+                })
+                .collect::<Vec<_>>();
             let unknown_request = unknown_switched_inbox_request(&ledger, root, &result["inbox"])?;
             result["executor_switch"] = json!({
                 "available": !ledger.is_plugin_proposal_session(root)? && !ledger.session_is_deleted(root)?,
+                "targets": targets,
                 "first_request":pending.as_ref().and_then(|intent| intent.first_request.as_deref()).or(unknown_request),
                 "pending":pending.as_ref().map(|intent| {
                     let reconcile = ledger.session_request(&intent.create_request)?
@@ -1323,8 +1357,8 @@ mod tests {
         ledger.append_session_event(&row).unwrap();
         row.event_type = super::super::workflow_artifacts::EVENT_TYPE.into();
         row.provider_event_id = format!("host:workflow-artifact:{}", "a".repeat(64));
-        row.payload =
-            json!({"message_sequence":1,"artifact":{"name":"交付记录.md","run_id":"internal-run"}});
+        row.payload = json!({"message_sequence":1,
+            "artifact":{"name":"交付记录.md","run_id":"internal-run","sha256":"a".repeat(64)}});
         ledger
             .append_session_artifact_link(&session.session_id, 1, &row)
             .unwrap();
@@ -1367,13 +1401,41 @@ mod tests {
                 [&session.session_id],
             )
             .unwrap();
-        assert!(ledger.handoff_sources(&session.session_id, 115, 0).is_err());
+        assert!(ledger
+            .handoff_sources(&session.session_id, 115, 0, 65)
+            .is_err());
         let reverted = handoff_context(&ledger, &session.session_id, None).unwrap();
         assert_eq!(reverted["history_revision"], 1);
         assert!(!reverted["text"]
             .as_str()
             .unwrap()
             .contains("另请保留只读审批约束"));
+
+        row.event_type = "message.user".into();
+        for index in 0..5 {
+            row.provider_event_id = format!("mid-task-{index}");
+            row.turn_id = Some(row.provider_event_id.clone());
+            row.payload = json!({"content": if index == 4 {
+                "中段决定：审批必须绑定原请求。剩余未完成事项是检查重启恢复。"
+            } else {
+                "继续当前工作"
+            }});
+            ledger.append_session_event(&row).unwrap();
+        }
+        row.event_type = "tool.started".into();
+        row.payload = json!({});
+        for index in 0..65 {
+            row.provider_event_id = format!("newer-activity-{index}");
+            ledger.append_session_event(&row).unwrap();
+        }
+        let continued = handoff_context(&ledger, &session.session_id, None).unwrap();
+        let continued_text = continued["text"].as_str().unwrap();
+        assert!(continued_text.contains("#122 · 用户中段补充"));
+        assert!(continued_text.contains("审批必须绑定原请求"));
+        assert!(continued_text.contains("剩余未完成事项是检查重启恢复"));
+        assert!(continued_text.contains("开头目标"));
+        assert!(!continued_text.contains("另请保留只读审批约束"));
+        assert!(continued_text.chars().count() <= 6_000);
         std::fs::remove_dir_all(directory).unwrap();
     }
 

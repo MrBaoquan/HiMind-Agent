@@ -23,6 +23,7 @@ const LINKED_ARTIFACT: &str = "e.provider_event_id GLOB 'host:workflow-artifact:
           AND json_extract(m.payload_json,'$.event_type') IN ('message.user','message.assistant'))";
 pub(crate) struct HandoffSources {
     pub(crate) opening: Vec<(u64, String)>,
+    pub(crate) decisions: Vec<(u64, String)>,
     pub(crate) evidence: Vec<(u64, Value)>,
 }
 
@@ -80,6 +81,7 @@ impl LocalRunLedger {
         id: &str,
         through: u64,
         expected_revision: u64,
+        recent_start: u64,
     ) -> Result<HandoffSources, Box<dyn Error>> {
         let mut connection = self.connection()?;
         let transaction = connection.transaction()?;
@@ -94,18 +96,38 @@ impl LocalRunLedger {
                AND typeof(content)='text' AND length(trim(content))>0
              ORDER BY sequence LIMIT 4"
         ))?;
-        let messages = statement
+        let messages: Vec<(u64, String)> = statement
             .query_map(params![id, through], |row| Ok((row.get(0)?, row.get(1)?)))?
+            .collect::<rusqlite::Result<_>>()?;
+        let mut decisions = transaction.prepare(&format!(
+            "WITH excerpts AS (
+               SELECT sequence, json_extract(payload_json,'$.payload.content') AS content
+                 FROM managed_session_events e
+                WHERE e.session_id=?1 AND e.sequence>?2 AND e.sequence<?3 AND {VISIBLE_TURN}
+                  AND json_extract(e.payload_json,'$.event_type')='message.user'
+                  AND typeof(content)='text'
+             ) SELECT sequence, content FROM excerpts
+                WHERE content LIKE '%决定%' OR content LIKE '%约束%' OR content LIKE '%要求%'
+                   OR content LIKE '%必须%' OR content LIKE '%不要%' OR content LIKE '%只允许%'
+                   OR content LIKE '%未完成%' OR content LIKE '%接下来%' OR content LIKE '%待处理%'
+                   OR content LIKE '%must %' OR content LIKE '%do not %' OR content LIKE '%decision%'
+                   OR content LIKE '%remaining%' OR content LIKE '%next step%'
+                ORDER BY sequence DESC LIMIT 4"
+        ))?;
+        let decisions = decisions
+            .query_map(
+                params![
+                    id,
+                    messages.last().map_or(0, |(sequence, _)| *sequence),
+                    recent_start
+                ],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )?
             .collect::<rusqlite::Result<_>>()?;
         let mut evidence = transaction.prepare(&format!(
             "SELECT e.sequence, e.payload_json FROM managed_session_events e
              WHERE e.session_id=?1 AND e.sequence<=?2 AND {VISIBLE_TURN}
-               AND (json_extract(e.payload_json,'$.event_type')='host.workflow_artifact' AND
-                    EXISTS(SELECT 1 FROM managed_session_events m WHERE m.session_id=e.session_id
-                        AND m.sequence=json_extract(e.payload_json,'$.payload.message_sequence')
-                        AND m.sequence<e.sequence
-                        AND json_extract(m.payload_json,'$.turn_id')=json_extract(e.payload_json,'$.turn_id')
-                        AND json_extract(m.payload_json,'$.event_type') IN ('message.user','message.assistant'))
+               AND (({ARTIFACT_EVENT}) AND ({LINKED_ARTIFACT})
                  OR (json_extract(e.payload_json,'$.event_type')='tool.completed'
                     AND json_extract(e.payload_json,'$.payload.review.origin')='host_file_tool'
                     AND json_extract(e.payload_json,'$.payload.review.check.kind')='file_readback'
@@ -123,6 +145,7 @@ impl LocalRunLedger {
             .collect::<Result<_, Box<dyn Error>>>()?;
         Ok(HandoffSources {
             opening: messages,
+            decisions,
             evidence,
         })
     }

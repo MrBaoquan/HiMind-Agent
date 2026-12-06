@@ -28,11 +28,12 @@ export function navigateMenu(event: KeyboardEvent<HTMLElement>) {
   items[index]?.focus();
 }
 
-export function ConversationToolbarMenu({ label, value, icon, kind, disabled, onOpen, onClose, children }: {
+export function ConversationToolbarMenu({ label, value, icon, kind, executor, disabled, onOpen, onClose, children }: {
   label: string;
   value: string;
   icon: ReactNode;
   kind: 'executor' | 'permission' | 'context';
+  executor?: ManagedProvider;
   disabled?: boolean;
   onOpen?: () => void;
   onClose?: () => void;
@@ -74,7 +75,7 @@ export function ConversationToolbarMenu({ label, value, icon, kind, disabled, on
         navigateMenu(event);
       }
     }}>
-    <summary ref={summary} className="conversation-composer-model-trigger" aria-label={label} aria-disabled={disabled}
+    <summary ref={summary} className="conversation-composer-model-trigger" data-executor={executor} aria-label={label} aria-disabled={disabled}
       aria-description={value || undefined} title={value ? `${label} · ${value}` : label} onClick={event => { if (disabled) event.preventDefault(); }}>
       {icon}{kind === 'permission' ? <><span>{value}</span><ChevronDown size={12} aria-hidden="true" /></> : null}
     </summary>

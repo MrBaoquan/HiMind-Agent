@@ -1,6 +1,6 @@
 //! Provider routing shared by workspace, MCP and extension session consumers.
 use super::runtime;
-use crate::runtime::acp::managed::{Backend, OPENCODE_PROVIDER};
+use crate::runtime::acp::managed::{Backend, OPENCODE_PROVIDER, WORKBUDDY_PROVIDER};
 use crate::store::local_runs::session_executor::SessionExecutorBinding;
 use serde_json::{json, Value};
 
@@ -12,6 +12,7 @@ pub(super) fn supported(provider: &str) -> bool {
             | runtime::claude::PROVIDER
             | runtime::deepseek_harness::PROVIDER
             | OPENCODE_PROVIDER
+            | WORKBUDDY_PROVIDER
     )
 }
 
@@ -197,7 +198,7 @@ pub(super) fn prepare_instance(
             runtime::claude::call(workspace, claude_request("probe", None, &Value::Null))?;
             Ok(Prepared::Claude(workspace.into()))
         }
-        runtime::deepseek_harness::PROVIDER | OPENCODE_PROVIDER => {
+        runtime::deepseek_harness::PROVIDER | OPENCODE_PROVIDER | WORKBUDDY_PROVIDER => {
             let backend =
                 Backend::for_provider(provider).ok_or("SESSION_RUNTIME_PROVIDER_UNSUPPORTED")?;
             let instance = crate::runtime::acp::managed::selected_instance(backend, instance)?;
@@ -224,6 +225,9 @@ pub(super) fn creation_access(
         OPENCODE_PROVIDER => {
             runtime::deepseek_harness::creation_access_for(Backend::OpenCode, value)
         }
+        WORKBUDDY_PROVIDER => {
+            runtime::deepseek_harness::creation_access_for(Backend::WorkBuddy, value)
+        }
         _ if value.is_none() => Ok(None),
         _ => Err("SESSION_RUNTIME_PROVIDER_UNSUPPORTED".into()),
     }
@@ -238,11 +242,14 @@ pub(super) fn switch_target(
         crate::runtime::PROVIDER_CODEX => {
             runtime::codex::call(workspace, codex_request("probe", None, &Value::Null))?
         }
-        OPENCODE_PROVIDER => runtime::deepseek_harness::call_for(
-            Backend::OpenCode,
-            workspace,
-            deepseek_request("probe", None, &json!({"execution_access":access})),
-        )?,
+        runtime::claude::PROVIDER => runtime::claude::switch_binding(workspace, access)?,
+        OPENCODE_PROVIDER | WORKBUDDY_PROVIDER | runtime::deepseek_harness::PROVIDER => {
+            runtime::deepseek_harness::call_for(
+                Backend::for_provider(provider).ok_or("SESSION_SWITCH_UNAVAILABLE")?,
+                workspace,
+                deepseek_request("probe", None, &json!({"execution_access":access})),
+            )?
+        }
         _ => return Err("SESSION_SWITCH_UNAVAILABLE".into()),
     };
     let binding: SessionExecutorBinding = serde_json::from_value(value["executor_binding"].clone())
@@ -308,7 +315,11 @@ pub(super) fn create_bound(
         // Claude's first native input uses the reserved UUID. Creation itself
         // sends no model request and does not import an existing transcript.
         Prepared::Claude(workspace) => {
-            let value = runtime::claude::create(&workspace, execution_access)?;
+            let value = if let Some(expected) = expected {
+                runtime::claude::create_with_binding(&workspace, execution_access, Some(expected))?
+            } else {
+                runtime::claude::create(&workspace, execution_access)?
+            };
             let native_id = value["provider_session_id"]
                 .as_str()
                 .ok_or("CLAUDE_REQUEST_INVALID")?
@@ -441,7 +452,7 @@ pub(super) fn command(
                 claude_request(operation, Some(reference.session_id.clone()), payload),
             )
         }
-        runtime::deepseek_harness::PROVIDER | OPENCODE_PROVIDER => {
+        runtime::deepseek_harness::PROVIDER | OPENCODE_PROVIDER | WORKBUDDY_PROVIDER => {
             let operation = match command_type {
                 "message.inject" => "send",
                 "session.interrupt" => "interrupt",
@@ -572,7 +583,7 @@ pub(super) fn reconcile(
                 &Value::Null,
             ),
         ),
-        runtime::deepseek_harness::PROVIDER | OPENCODE_PROVIDER => {
+        runtime::deepseek_harness::PROVIDER | OPENCODE_PROVIDER | WORKBUDDY_PROVIDER => {
             runtime::deepseek_harness::call_for(
                 Backend::for_provider(&reference.runtime_provider)
                     .ok_or("SESSION_RUNTIME_PROVIDER_UNSUPPORTED")?,
@@ -603,6 +614,9 @@ pub(super) fn preview(reference: &runtime::control::SessionRuntimeReference) -> 
         }
         OPENCODE_PROVIDER => {
             runtime::deepseek_harness::read_preview_for(Backend::OpenCode, workspace, id)
+        }
+        WORKBUDDY_PROVIDER => {
+            runtime::deepseek_harness::read_preview_for(Backend::WorkBuddy, workspace, id)
         }
         _ => None,
     };
