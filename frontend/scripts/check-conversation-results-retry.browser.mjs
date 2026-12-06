@@ -38,8 +38,8 @@ async function failedFixture(query = '', viewport = { width: 1200, height: 850 }
   }
   await input.fill(original);
   await page.getByRole('button', { name: '发送', exact: true }).click();
-  await page.getByRole('button', { name: '编辑为新消息', exact: true })
-    .or(page.getByRole('button', { name: '用当前模型重试', exact: true })).waitFor();
+  await page.getByRole('button', { name: '编辑消息', exact: true })
+    .or(page.getByRole('button', { name: '重试回复', exact: true })).waitFor();
   return { page, input };
 }
 async function messages(page) { return page.locator('article.user .managed-message-text').allTextContents(); }
@@ -58,26 +58,26 @@ async function measure(page, name) {
 try {
   const replay = await failedFixture('text-failure');
   const recovery = replay.page.getByRole('region', {name:'本轮失败', exact:true});
-  await recovery.getByRole('button', {name:'用当前模型重试', exact:true}).waitFor();
-  assert.equal(await recovery.getByRole('button', {name:'编辑为新消息', exact:true}).count(), 0);
+  await recovery.getByRole('button', {name:'重试回复', exact:true}).waitFor();
+  assert.equal(await recovery.getByRole('button', {name:'编辑消息', exact:true}).count(), 0);
   await recovery.getByLabel('恢复选项', {exact:true}).click();
-  await recovery.getByRole('button', {name:'编辑为新消息', exact:true}).waitFor();
+  await recovery.getByRole('button', {name:'编辑消息', exact:true}).waitFor();
   await recovery.getByLabel('恢复选项', {exact:true}).press('Escape');
-  await recovery.getByRole('button', {name:'编辑为新消息', exact:true}).waitFor({state:'hidden'});
+  await recovery.getByRole('button', {name:'编辑消息', exact:true}).waitFor({state:'hidden'});
   await replay.page.screenshot({path:resolve(evidence,'single-primary-recovery.png')});
   const beforeRetry = Object.keys((await backend(replay.page)).receipts);
-  await replay.page.getByRole('button', { name: '用当前模型重试', exact: true }).click();
+  await replay.page.getByRole('button', { name: '重试回复', exact: true }).click();
   await replay.page.waitForFunction(() => document.querySelectorAll('article.user').length === 2);
   assert.deepEqual(await messages(replay.page), [original, original]);
   const afterRetry = Object.keys((await backend(replay.page)).receipts);
   assert.equal(afterRetry.filter(id => !beforeRetry.includes(id)).length, 1);
   cases.push('confirmed-text-retry-uses-one-fresh-request');
   const { page, input } = await failedFixture('result-actions=1');
-  assert.equal(await page.getByRole('button', { name: '用当前模型重试', exact: true }).count(), 0, 'a failed turn with a tool result requires manual review before resending');
+  assert.equal(await page.getByRole('button', { name: '重试回复', exact: true }).count(), 0, 'a failed turn with a tool result requires manual review before resending');
   assert.equal(await input.inputValue(), '');
   const originalBackend = await backend(page);
   await page.reload();
-  await page.getByRole('button', { name: '编辑为新消息', exact: true }).click();
+  await page.getByRole('button', { name: '编辑消息', exact: true }).click();
   await page.getByText('已放入草稿，可修改后作为新消息发送。', { exact: true }).waitFor();
   assert.equal(await input.inputValue(), original);
   assert.deepEqual(await messages(page), [original]);
@@ -87,13 +87,13 @@ try {
   cases.push('reload-recovers-latest-submission-identity-and-only-stages-a-draft', 'read-only-request-check-never-replays-accepted-request');
 
   await input.fill('保留用户已写的新草稿');
-  await page.getByRole('button', { name: '编辑为新消息', exact: true }).click();
+  await page.getByRole('button', { name: '编辑消息', exact: true }).click();
   await page.getByRole('button', { name: '追加到草稿', exact: true }).waitFor();
   assert.equal(await input.inputValue(), '保留用户已写的新草稿');
   await page.screenshot({ path: resolve(evidence, 'failed-message-preserves-new-draft.png') });
   await page.getByRole('button', { name: '取消', exact: true }).click();
   assert.equal(await input.inputValue(), '保留用户已写的新草稿');
-  await page.getByRole('button', { name: '编辑为新消息', exact: true }).click();
+  await page.getByRole('button', { name: '编辑消息', exact: true }).click();
   await page.getByRole('button', { name: '追加到草稿', exact: true }).click();
   await page.waitForFunction(expected => document.querySelector('textarea[aria-label="消息"]').value === expected, `保留用户已写的新草稿\n\n${original}`);
   assert.deepEqual(await messages(page), [original]);
@@ -101,7 +101,7 @@ try {
 
   await input.fill('修改后的新需求');
   await page.getByRole('button', { name: '发送', exact: true }).click();
-  await page.getByRole('button', { name: '编辑为新消息', exact: true }).waitFor();
+  await page.getByRole('button', { name: '编辑消息', exact: true }).waitFor();
   assert.deepEqual(await messages(page), [original, '修改后的新需求']);
   const afterSend = await backend(page);
   const sendReceipts = Object.values(afterSend.receipts).filter(receipt => receipt.turn_id);
@@ -198,17 +198,17 @@ try {
   cases.push('twenty-links-keep-inline-density-in-both-themes', 'directory-locates-the-tree-and-image-opens-in-the-panel');
 
   const attachment = await failedFixture('retry-attachment=1');
-  await attachment.page.getByRole('button', { name: '编辑为新消息', exact: true }).click();
+  await attachment.page.getByRole('button', { name: '编辑消息', exact: true }).click();
   await attachment.page.getByText('已放入草稿。原消息的图片和文件权限需重新选择，确认后再发送。', { exact: true }).waitFor();
   await attachment.page.getByRole('button', { name: '发送', exact: true }).click();
-  await attachment.page.getByRole('button', { name: '编辑为新消息', exact: true }).waitFor();
+  await attachment.page.getByRole('button', { name: '编辑消息', exact: true }).waitFor();
   assert.equal(await attachment.page.evaluate(() => sessionStorage.getItem('fixture-last-image-grant')), '');
   assert.equal((await backend(attachment.page)).events.filter(row => row.event.event_type === 'message.user').at(-1).event.payload.image_count, undefined);
   cases.push('recovery-does-not-reuse-original-attachment-grant');
 
   for (const query of ['request-unconfirmed=1', 'request-mismatch=1']) {
     const blocked = await failedFixture(query);
-    await blocked.page.getByRole('button', { name: '编辑为新消息', exact: true }).click();
+    await blocked.page.getByRole('button', { name: '编辑消息', exact: true }).click();
     await blocked.page.getByText('原请求状态未确认。请先核对会话，再编辑消息。', { exact: true }).waitFor();
     assert.equal(await blocked.input.inputValue(), '');
     assert.deepEqual(await messages(blocked.page), [original]);
@@ -225,24 +225,24 @@ try {
     sessionStorage.setItem('fixture-native-interrupt', 'false');
   });
   await unknown.page.reload();
-  await unknown.page.getByText('执行结果待核对', { exact: true }).waitFor();
-  assert.equal(await unknown.page.getByRole('button', { name: '查看并处理', exact: true }).count(), 1);
+  await unknown.page.getByText('连接中断，回复暂不可用', { exact: true }).waitFor();
+  assert.equal(await unknown.page.getByRole('button', { name: '更多发送操作', exact: true }).count(), 1);
   assert.equal(await unknown.page.getByText('连接待恢复，已保存的消息仍可查看。', {exact:true}).count(), 0);
   assert.equal(await unknown.page.getByRole('region', {name:'本轮失败', exact:true}).count(), 0);
-  assert.equal(await unknown.page.getByRole('button', { name: '编辑为新消息', exact: true }).count(), 0);
-  await unknown.page.getByRole('button', { name: '查看并处理', exact: true }).click();
-  await unknown.page.getByRole('region', { name: '会话恢复', exact: true }).getByRole('button', { name: '核对原请求', exact: true }).waitFor();
+  assert.equal(await unknown.page.getByRole('button', { name: '编辑消息', exact: true }).count(), 0);
+  await unknown.page.getByRole('button', { name: '更多发送操作', exact: true }).click();
+  await unknown.page.getByRole('region', { name: '会话恢复', exact: true }).getByRole('button', { name: '刷新状态', exact: true }).waitFor();
   cases.push('unknown-native-outcome-has-no-retry-shortcut');
 
   const delayed = await failedFixture('retry-delayed=1');
-  await delayed.page.getByRole('button', { name: '编辑为新消息', exact: true }).click();
+  await delayed.page.getByRole('button', { name: '编辑消息', exact: true }).click();
   await delayed.page.waitForFunction(() => JSON.parse(sessionStorage.getItem('fixture-request-reads') || '[]').length === 1);
   await delayed.page.evaluate(() => window.dispatchEvent(new Event('fixture-start-next-turn')));
   await delayed.page.getByRole('button', { name: '停止本轮', exact: true }).waitFor();
   await delayed.page.evaluate(() => window.dispatchEvent(new Event('fixture-settle-retry')));
   await delayed.page.waitForFunction(() => !document.querySelector('textarea[aria-label="消息"]').disabled);
   assert.equal(await delayed.input.inputValue(), '');
-  assert.equal(await delayed.page.getByRole('button', { name: '编辑为新消息', exact: true }).count(), 0);
+  assert.equal(await delayed.page.getByRole('button', { name: '编辑消息', exact: true }).count(), 0);
   cases.push('late-request-check-cannot-restore-old-message-into-new-active-turn');
 
   const lateReveal = await failedFixture('result-actions=1&reveal-delayed=1');
@@ -278,11 +278,11 @@ try {
   await actions.locator('article.assistant').last().getByRole('button', { name: '引用到草稿' }).press('Enter');
   assert.equal(await draft.inputValue(), '> 这是可以重新生成的文字回复。\n\n');
   await actions.waitForFunction(() => document.activeElement === document.querySelector('textarea[aria-label="消息"]'));
-  await openMessageAction(actions.locator('article.user').first(), true, '编辑后重发');
+  await openMessageAction(actions.locator('article.user').first(), true, '编辑消息');
   await actions.getByRole('group', { name: '保留当前草稿' }).getByRole('button', { name: '取消' }).click();
   assert.ok((await draft.inputValue()).startsWith('> '));
   await draft.fill('');
-  await openMessageAction(actions.locator('article.user').first(), true, '编辑后重发');
+  await openMessageAction(actions.locator('article.user').first(), true, '编辑消息');
   assert.equal(await draft.inputValue(), '请解释这个构建步骤。');
   await draft.fill('请用两句话解释这个构建步骤。');
   await post.click();

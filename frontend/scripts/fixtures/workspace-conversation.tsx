@@ -35,7 +35,7 @@ const nativeRevertPreview = new URLSearchParams(location.search).has('native-rev
 const acpCommandsPreview = new URLSearchParams(location.search).has('acp-commands');
 const contextStress = new URLSearchParams(location.search).has('context-stress');
 const fixtureProjectName = contextStress ? '项目看板 · 跨团队交付与版本管理 · 需要完整保留的长项目名称' : workspacePreview || new URLSearchParams(location.search).has('alignment-project') ? '项目看板' : isV03 ? 'HiMind-Agent' : '项目会话夹具';
-type Backend = { sessions: ManagedSession[]; events: ManagedEvent[]; receipts: Record<string, ManagedReceipt>; interrupted: string[]; inbox?: ManagedInboxItem[]; pauses?: Record<string, string>; executionAccess?: Record<string, string>; runtimeInstances?: Record<string, string>; organization?: Record<string, { title?: string; pinned?: boolean; archived?: boolean; deleted?: boolean; completed?: boolean; updated_at?: string }>; sideChats?: Record<string, string> };
+type Backend = { sessions: ManagedSession[]; events: ManagedEvent[]; receipts: Record<string, ManagedReceipt>; interrupted: string[]; inbox?: ManagedInboxItem[]; pauses?: Record<string, string>; executionAccess?: Record<string, string>; runtimeInstances?: Record<string, string>; organization?: Record<string, { title?: string; pinned?: boolean; archived?: boolean; deleted?: boolean; completed?: boolean; updated_at?: string }>; sideChats?: Record<string, string>; branches?: Record<string, string> };
 const backend: Backend = JSON.parse(localStorage.getItem(storage) || 'null') || { sessions: [], events: [], receipts: {}, interrupted: [] };
 const previews = new Map<string, ManagedPreview>();
 const timingStreams = new Map<string, { id: string; size: number }>();
@@ -914,6 +914,7 @@ if (nativeForkPreview) {
     if (!source || boundary < 0) throw new Error('SESSION_FORK_TURN_UNAVAILABLE');
     const child = { ...source, session_id: 'managed:' + crypto.randomUUID(), provider_session_id: crypto.randomUUID() };
     backend.sessions.push(child);
+    (backend.branches ||= {})[child.session_id] = id;
     (backend.organization ||= {})[child.session_id] = { title: '对话分支', updated_at: '1794982081' };
     backend.events.push(...retained.slice(0, boundary + 1).map(row => ({ ...row, session_id: child.session_id })));
     const receipt = { session: child, request_id: request };
@@ -943,8 +944,9 @@ managedSessions.get = async id => ({
   executor: fixtureExecutor(id),
   deleted: Boolean(backend.organization?.[id]?.deleted),
   history_revision: Number(JSON.parse(sessionStorage.getItem('fixture-applied-revert') || 'null')?.session_id === id),
-  ...(sideChatPreview ? { side_chat: {
+  ...(sideChatPreview || nativeForkPreview ? { side_chat: {
     source_session_id: backend.sideChats?.[id] || null,
+    source_branch_id: backend.branches?.[id] || null,
     inherited_turn_count: backend.sideChats?.[id] ? 1 : null,
     children: Object.entries(backend.sideChats ?? {}).flatMap(([child, source]) => source === id
       ? [{ session_id: child, title: backend.organization?.[child]?.title ?? '侧会话' }] : []),
@@ -967,7 +969,7 @@ managedSessions.get = async id => ({
     }],
   }] : [],
   subscription: { state: sessionStorage.getItem('fixture-stream-state') || new URLSearchParams(location.search).get('fixture-stream') || 'live', stale: sessionStorage.getItem('fixture-stream-state') === 'stale' },
-  runtime_capabilities: { supports_side_chat: sideChatPreview && backend.sessions.find(session => session.session_id === id)?.runtime_provider === 'personal.codex', supports_native_fork: nativeForkPreview && backend.sessions.find(session => session.session_id === id)?.runtime_provider === 'personal.codex', supports_turn_steer: backend.sessions.find(session => session.session_id === id)?.runtime_provider === 'personal.codex' && new URLSearchParams(location.search).has('steer'), supports_message_queue: new URLSearchParams(location.search).has('queue'), supports_turn_interrupt: sessionStorage.getItem('fixture-native-interrupt') !== 'false', supports_image_context: (backend.sessions.find(session => session.session_id === id)?.runtime_provider === 'personal.codex' || (new URLSearchParams(location.search).has('image-capability-mismatch') && backend.sessions.find(session => session.session_id === id)?.runtime_provider === 'acp.deepseek-harness')) && !new URLSearchParams(location.search).has('image-unsupported'), execution_access: fixtureAccess(id) },
+  runtime_capabilities: { supports_side_chat: sideChatPreview && backend.sessions.find(session => session.session_id === id)?.runtime_provider === 'personal.codex', supports_native_fork: nativeForkPreview && !location.search.includes('summary-branch') && backend.sessions.find(session => session.session_id === id)?.runtime_provider === 'personal.codex', supports_turn_steer: backend.sessions.find(session => session.session_id === id)?.runtime_provider === 'personal.codex' && new URLSearchParams(location.search).has('steer'), supports_message_queue: new URLSearchParams(location.search).has('queue'), supports_turn_interrupt: sessionStorage.getItem('fixture-native-interrupt') !== 'false', supports_image_context: (backend.sessions.find(session => session.session_id === id)?.runtime_provider === 'personal.codex' || (new URLSearchParams(location.search).has('image-capability-mismatch') && backend.sessions.find(session => session.session_id === id)?.runtime_provider === 'acp.deepseek-harness')) && !new URLSearchParams(location.search).has('image-unsupported'), execution_access: fixtureAccess(id) },
 });
 managedSessions.codexModels = async () => sendRecovery ? [
   { id: 'gpt-6-luna', label: 'GPT-6 Luna' },

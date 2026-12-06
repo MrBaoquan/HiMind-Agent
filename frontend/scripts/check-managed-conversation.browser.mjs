@@ -352,10 +352,10 @@ try {
     workspace_root: 'C:/fixture/workspace',
   })), pendingKey);
   await page.reload();
-  await page.getByText(/新对话创建结果待核对/).waitFor();
+  await page.getByText(/连接中断，新对话尚未打开|连接中断，首条消息可能已发送/).waitFor();
   assert.equal(await executorTrigger(page).getAttribute('aria-disabled'), 'true');
   assert.equal(await input.isEnabled(), true);
-  await page.getByRole('button', { name: '核对创建' }).click();
+  await page.getByRole('button', { name: '刷新状态' }).click();
   await page.getByText('暂未查到原会话，草稿已保留。', {exact:true}).waitFor();
   await page.getByRole('button', {name:'结束等待', exact:true}).waitFor();
   assert.equal(await page.evaluate(key => JSON.parse(localStorage.getItem(key)).request_id, pendingKey), 'fixture-unverified-create');
@@ -2124,8 +2124,8 @@ try {
     await page.getByText(`新对话创建结果待核对，请先核对再发送。草稿可继续编辑。 · ${pendingId}`, { exact: true }).waitFor();
     assert.equal(await page.evaluate(() => JSON.parse(localStorage.getItem('workspace-conversation-pending.v1:fixture-project')).runtime_instance_id), pendingId);
     await page.evaluate(() => sessionStorage.setItem('fixture-instance-receipt-visible', 'true'));
-    await page.getByRole('button', { name: '核对创建', exact: true }).click();
-    await page.getByRole('button', { name: '核对创建', exact: true }).waitFor({ state: 'detached' });
+    await page.getByRole('button', { name: '刷新状态', exact: true }).click();
+    await page.getByRole('button', { name: '刷新状态', exact: true }).waitFor({ state: 'detached' });
     assert.equal(await page.evaluate(() => sessionStorage.getItem('fixture-create-count')), '1');
     instanceSelectionCases.push({ case: 'pending-create-retains-instance-and-reconciles-without-resend', creates: 1, models: 0 });
   } finally { await pendingInstance.context.close(); }

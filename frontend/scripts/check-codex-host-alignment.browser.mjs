@@ -47,7 +47,102 @@ const measure = page => page.evaluate(() => {
     overflow: document.documentElement.scrollWidth > innerWidth,
   };
 });
+async function checkHistoryActions() {
+  const branchPage = await browser.newPage({ viewport: { width: 1440, height: 900 } });
+  branchPage.on('pageerror', error => errors.push(error.message));
+  await branchPage.goto(`http://127.0.0.1:${server.httpServer.address().port}/__conversation?shell-entry&workspace-preview&native-fork`);
+  const branchLog = branchPage.getByRole('log', { name: '对话消息' });
+  const branchReply = branchLog.locator('article.assistant').filter({ hasText: '构建检查已更新。' });
+  await branchLog.getByText('只留在来源会话的后续回复', { exact: true }).waitFor();
+  await branchReply.scrollIntoViewIfNeeded();
+  await branchReply.hover();
+  await branchReply.getByRole('button', { name: '更多回复操作', exact: true }).press('Enter');
+  await branchPage.getByRole('menuitem', { name: '从这里新建对话', exact: true }).click();
+  await branchPage.getByRole('heading', { name: '对话分支', exact: true }).waitFor();
+  await branchReply.waitFor();
+  assert.equal(await branchLog.getByText('只留在来源会话的后续回复', { exact: true }).count(), 0);
+  await branchPage.screenshot({ path: resolve(evidence, 'native-fork-retained-history-1440.png') });
+  await branchPage.getByRole('button', { name: '返回来源会话', exact: true }).click();
+  await branchLog.getByText('只留在来源会话的后续回复', { exact: true }).waitFor();
+  await branchPage.close();
+  cases.push('native-fork-preserves-visible-history-through-the-selected-turn');
+
+  for (const lostReply of [false, true]) {
+    const revertPage = await browser.newPage({ viewport: { width: 1440, height: 900 } });
+    revertPage.on('pageerror', error => errors.push(error.message));
+    await revertPage.goto(`http://127.0.0.1:${server.httpServer.address().port}/__conversation?shell-entry&workspace-preview&native-fork&native-revert${lostReply ? '&revert-reply-lost' : ''}`);
+    const revertLog = revertPage.getByRole('log', { name: '对话消息' });
+    const user = revertLog.locator('article.user').filter({ hasText: '验证撤回边界' });
+    const later = revertLog.getByText('只留在来源会话的后续回复', { exact: true });
+    await later.waitFor();
+    await revertPage.getByRole('textbox', { name: '消息' }).fill('回滚前保留的草稿');
+    await user.hover();
+    await user.getByRole('button', { name: '更多消息操作', exact: true }).press('Enter');
+    await revertPage.getByRole('menuitem', { name: '回到这一轮前', exact: true }).click();
+    const dialog = revertPage.getByRole('dialog', { name: '回到这一轮前', exact: true });
+    await dialog.getByText('文件改动请在工作区变更中处理。', { exact: false }).waitFor();
+    await revertPage.screenshot({ path: resolve(evidence, 'native-revert-confirm-1440.png') });
+    await dialog.getByRole('button', { name: '撤回消息', exact: true }).click();
+    if (lostReply) {
+      const check = revertPage.getByRole('button', { name: '刷新对话', exact: true });
+      await check.waitFor();
+      await revertPage.reload();
+      await check.click();
+      await check.waitFor({ state: 'hidden' });
+    }
+    await later.waitFor({ state: 'hidden' });
+    await revertLog.getByText('构建检查已更新。', { exact: false }).waitFor();
+    assert.equal(await revertPage.getByRole('textbox', { name: '消息' }).inputValue(), '回滚前保留的草稿');
+    await revertPage.close();
+    cases.push(lostReply ? 'native-revert-checks-the-original-request-after-reload' : 'native-revert-confirms-boundary-and-preserves-draft');
+  }
+
+  const editPage = await browser.newPage({ viewport: { width: 390, height: 820 } });
+  editPage.on('pageerror', error => errors.push(error.message));
+  await editPage.goto(`http://127.0.0.1:${server.httpServer.address().port}/__conversation?shell-entry&workspace-preview&native-fork&native-revert`);
+  const editLog = editPage.getByRole('log', { name: '对话消息' });
+  const editUser = editLog.locator('article.user').filter({ hasText: '验证撤回边界' });
+  const input = editPage.getByRole('textbox', { name: '消息', exact: true });
+  await editUser.getByRole('button', { name: '更多消息操作', exact: true }).press('Enter');
+  await editPage.getByRole('menuitem', { name: '从这里编辑', exact: true }).click();
+  const editDialog = editPage.getByRole('dialog', { name: '从这里编辑' });
+  await editDialog.getByText('验证撤回边界', { exact: false }).waitFor();
+  await editPage.screenshot({ path: resolve(evidence, 'edit-from-here-narrow.png') });
+  await editDialog.getByRole('button', { name: '撤回并编辑' }).click();
+  await editPage.waitForFunction(() => document.querySelector('textarea[aria-label="消息"]')?.value.includes('验证撤回边界'));
+  await input.fill('编辑后的问题');
+  assert.equal(await input.inputValue(), '编辑后的问题');
+  await editLog.getByText('只留在来源会话的后续回复', { exact: true }).waitFor({ state: 'hidden' });
+  await editPage.close();
+  cases.push('edit-from-here-loads-the-prompt-without-dispatching-it');
+
+  const summaryPage = await browser.newPage({ viewport: { width: 390, height: 820 } });
+  summaryPage.on('pageerror', error => errors.push(error.message));
+  await summaryPage.goto(`http://127.0.0.1:${server.httpServer.address().port}/__conversation?shell-entry&workspace-preview&native-fork&summary-branch`);
+  const summaryLog = summaryPage.getByRole('log', { name: '对话消息' });
+  await summaryLog.getByText('只留在来源会话的后续回复', { exact: true }).waitFor();
+  await summaryLog.locator('article.assistant').filter({ hasText: '构建检查已更新。' })
+    .getByRole('button', { name: '更多回复操作', exact: true }).press('Enter');
+  await summaryPage.getByRole('menuitem', { name: '从这里新建对话（带摘要）', exact: true }).click();
+  const summaryDialog = summaryPage.getByRole('dialog', { name: '从这里新建对话' });
+  await summaryDialog.getByText('构建检查已更新。', { exact: false }).waitFor();
+  assert.equal(await summaryDialog.getByText('只留在来源会话的后续回复', { exact: false }).count(), 0);
+  await summaryPage.screenshot({ path: resolve(evidence, 'branch-with-summary-narrow.png') });
+  await summaryDialog.getByRole('button', { name: '打开草稿', exact: true }).click();
+  await summaryPage.waitForFunction(() => [...document.querySelectorAll('textarea')].some(input =>
+    input.value.includes('前序对话摘要') && input.value.includes('构建检查已更新。')));
+  await summaryPage.close();
+  cases.push('summary-branch-respects-the-selected-reply-and-opens-an-unsent-draft');
+
+}
+
 try {
+  if (process.argv.includes('--history-actions')) {
+    await checkHistoryActions();
+    assert.deepEqual(errors, []);
+    writeFileSync(resolve(evidence, 'result.json'), JSON.stringify({ kind: 'browser-fixture-only', cases, errors }, null, 2));
+    console.log(JSON.stringify({ passed: true, groups: cases.length, evidence }));
+  } else {
   const page = await browser.newPage({ viewport: { width: 1440, height: 900 } });
   page.on('pageerror', error => errors.push(error.message));
   await page.goto(`http://127.0.0.1:${server.httpServer.address().port}/__conversation?shell-entry&workspace-preview`);
@@ -409,53 +504,7 @@ try {
     cases.push(lostReply ? 'side-chat-lost-receipt-reconciles-after-reload-without-creating-another-thread' : 'side-chat-narrow-parent-navigation-and-explicit-draft-return');
   }
 
-  const branchPage = await browser.newPage({ viewport: { width: 1440, height: 900 } });
-  branchPage.on('pageerror', error => errors.push(error.message));
-  await branchPage.goto(`http://127.0.0.1:${server.httpServer.address().port}/__conversation?shell-entry&workspace-preview&native-fork`);
-  const branchLog = branchPage.getByRole('log', { name: '对话消息' });
-  const branchReply = branchLog.locator('article.assistant').filter({ hasText: '构建检查已更新。' });
-  await branchLog.getByText('只留在来源会话的后续回复', { exact: true }).waitFor();
-  await branchReply.scrollIntoViewIfNeeded();
-  await branchReply.hover();
-  await branchReply.getByRole('button', { name: '更多回复操作', exact: true }).press('Enter');
-  await branchPage.getByRole('menuitem', { name: '从此轮创建分支', exact: true }).click();
-  await branchPage.getByRole('heading', { name: '对话分支', exact: true }).waitFor();
-  await branchReply.waitFor();
-  assert.equal(await branchLog.getByText('只留在来源会话的后续回复', { exact: true }).count(), 0);
-  assert.equal(await branchPage.getByRole('button', { name: '返回来源会话', exact: true }).count(), 0);
-  await branchPage.screenshot({ path: resolve(evidence, 'native-fork-retained-history-1440.png') });
-  await branchPage.close();
-  cases.push('native-fork-preserves-visible-history-through-the-selected-turn');
-
-  for (const lostReply of [false, true]) {
-    const revertPage = await browser.newPage({ viewport: { width: 1440, height: 900 } });
-    revertPage.on('pageerror', error => errors.push(error.message));
-    await revertPage.goto(`http://127.0.0.1:${server.httpServer.address().port}/__conversation?shell-entry&workspace-preview&native-fork&native-revert${lostReply ? '&revert-reply-lost' : ''}`);
-    const revertLog = revertPage.getByRole('log', { name: '对话消息' });
-    const user = revertLog.locator('article.user').filter({ hasText: '验证撤回边界' });
-    const later = revertLog.getByText('只留在来源会话的后续回复', { exact: true });
-    await later.waitFor();
-    await revertPage.getByRole('textbox', { name: '消息' }).fill('回滚前保留的草稿');
-    await user.hover();
-    await user.getByRole('button', { name: '更多消息操作', exact: true }).press('Enter');
-    await revertPage.getByRole('menuitem', { name: '回滚到此轮之前', exact: true }).click();
-    const dialog = revertPage.getByRole('dialog', { name: '回滚对话历史', exact: true });
-    await dialog.getByText('工作区文件需单独处理。', { exact: false }).waitFor();
-    await revertPage.screenshot({ path: resolve(evidence, 'native-revert-confirm-1440.png') });
-    await dialog.getByRole('button', { name: '确认回滚', exact: true }).click();
-    if (lostReply) {
-      const check = revertPage.getByRole('button', { name: '核对回滚', exact: true });
-      await check.waitFor();
-      await revertPage.reload();
-      await check.click();
-      await check.waitFor({ state: 'hidden' });
-    }
-    await later.waitFor({ state: 'hidden' });
-    await revertLog.getByText('构建检查已更新。', { exact: false }).waitFor();
-    assert.equal(await revertPage.getByRole('textbox', { name: '消息' }).inputValue(), '回滚前保留的草稿');
-    await revertPage.close();
-    cases.push(lostReply ? 'native-revert-checks-the-original-request-after-reload' : 'native-revert-confirms-boundary-and-preserves-draft');
-  }
+  await checkHistoryActions();
 
   const sidebarPage = await browser.newPage({ viewport: { width: 1440, height: 900 } });
   sidebarPage.on('pageerror', error => errors.push(error.message));
@@ -476,6 +525,7 @@ try {
   assert.deepEqual(errors, []);
   writeFileSync(resolve(evidence, 'result.json'), JSON.stringify({ kind: 'browser-fixture-only', referenceCommit: '3359eb3851debd36d336c344392ef92aa284c246', cases, initial, compact, logos: logoResults, errors }, null, 2));
   console.log(`Codex Host alignment browser fixture: ${cases.length} scenarios passed`);
+  }
 } catch (error) {
   for (const context of browser.contexts()) for (const page of context.pages()) {
     await page.screenshot({ path: resolve(evidence, 'failure.png'), fullPage: true, timeout: 2000 }).catch(() => {});

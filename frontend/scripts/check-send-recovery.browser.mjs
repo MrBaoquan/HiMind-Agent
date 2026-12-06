@@ -20,6 +20,8 @@ const errors = [];
 const checks = [];
 const button = (page, name) => page.getByRole('button', { name, exact: true });
 const textbox = page => page.getByRole('textbox', { name: '消息', exact: true });
+const transcript = page => page.getByRole('log', { name: '对话消息' });
+const failedMessage = page => transcript(page).locator('article.user').filter({ hasText: '等待恢复的消息' });
 const inbox = page => page.getByRole('region', { name: '待处理消息' });
 const ledger = page => page.evaluate(() => JSON.parse(localStorage.getItem('managed-conversation-browser-backend')));
 let page;
@@ -29,8 +31,7 @@ async function open(scenario, width = 1280) {
   page.on('pageerror', error => errors.push(error.message));
   await page.goto(url + '?shell-entry&workspace-preview&queue&send-recovery=' + scenario,
     { timeout: 120000, waitUntil: 'domcontentloaded' });
-  if (scenario === 'unknown') await button(page, '查看并处理').waitFor();
-  else await inbox(page).waitFor();
+  await failedMessage(page).waitFor();
 }
 
 async function chooseModel(name) {
@@ -45,31 +46,34 @@ async function send(content) {
 
 try {
   await open('failed');
-  await inbox(page).getByText(/^未送达 · Codex/).waitFor();
+  await failedMessage(page).getByText(/Codex 无法继续此会话/).waitFor();
+  assert.equal(await inbox(page).count(), 0);
   assert.equal(await button(page, '继续队列').count(), 0);
   await textbox(page).fill('已有草稿');
-  assert.equal(await button(page, '用当前模型重试').isDisabled(), true);
-  await button(page, '带回草稿').click();
+  assert.equal(await failedMessage(page).getByRole('button', { name: '重试', exact: true }).isEnabled(), true);
+  await failedMessage(page).locator('summary[aria-label="更多失败消息操作"]').click();
+  await failedMessage(page).getByRole('button', { name: '编辑消息', exact: true }).click();
   await button(page, '追加到草稿').click();
   assert.equal(await textbox(page).inputValue(), '已有草稿\n\n等待恢复的消息');
   await textbox(page).fill('');
   await chooseModel('GPT-6 Luna');
   await send('本轮模型会失败');
   await page.getByText(/gpt-6-luna.*HTTP 404/).waitFor();
-  await inbox(page).getByText('已送达 · 执行失败', { exact: true }).waitFor();
+  await transcript(page).locator('article.user').filter({ hasText: '本轮模型会失败' }).getByText(/触发|HTTP 404/).waitFor();
   await page.screenshot({ path: resolve(runtime.directory, 'model-404.png') });
   await page.reload({ waitUntil: 'domcontentloaded' });
   await page.getByText(/gpt-6-luna.*HTTP 404/).waitFor();
   await chooseModel('GPT-6.2 Sol');
-  await inbox(page).getByRole('button', { name: '用当前模型重试', exact: true }).click();
+  await textbox(page).fill('重试前写下的新草稿');
+  await failedMessage(page).getByRole('button', { name: '重试', exact: true }).click();
   await page.getByText('原对话已继续。', { exact: true }).waitFor();
   const result = await ledger(page);
   const attempts = result.inbox.filter(item => item.request_id !== 'previous-request');
   assert.deepEqual(attempts.map(item => item.model_id), ['gpt-6-luna', 'gpt-6.2-sol']);
   assert.equal(new Set(attempts.map(item => item.request_id)).size, 2);
   assert.equal(new Set(attempts.map(item => item.session_id)).size, 1);
-  await inbox(page).getByRole('button', { name: '移除失败消息', exact: true }).first().click();
-  await inbox(page).getByText(/^未送达 · Codex/).waitFor({ state: 'hidden' });
+  assert.equal(await textbox(page).inputValue(), '重试前写下的新草稿');
+  assert.equal(await transcript(page).getByText(/Codex 无法继续此会话/).count(), 0);
   checks.push('model 404, reload, same conversation with current model, draft append and dismiss');
   await page.close();
 
@@ -84,17 +88,18 @@ try {
   await page.close();
 
   await open('unknown', 390);
-  await page.getByText('消息投递待核对', { exact: true }).waitFor();
-  assert.equal(await button(page, '查看并处理').count(), 1);
+  await page.getByText('消息可能已发送', { exact: true }).waitFor();
+  assert.equal(await button(page, '更多发送操作').count(), 1);
+  await failedMessage(page).getByRole('button', { name: '复制消息', exact: true }).waitFor();
   assert.equal(await inbox(page).count(), 0);
-  assert.equal(await button(page, '核对原请求').count(), 0);
+  assert.equal(await button(page, '刷新状态').count(), 0);
   await page.screenshot({ path: resolve(runtime.directory, 'unknown-collapsed-narrow.png') });
   assert.equal(await button(page, '继续队列').count(), 0);
-  assert.equal(await button(page, '用当前模型重试').count(), 0);
+  assert.equal(await button(page, '重试').count(), 0);
   assert.equal(await button(page, '移除失败消息').count(), 0);
-  await button(page, '查看并处理').click();
+  await button(page, '更多发送操作').click();
   assert.equal(await inbox(page).count(), 0);
-  await button(page, '核对原请求').click();
+  await button(page, '刷新状态').click();
   assert.deepEqual(await page.evaluate(() => JSON.parse(sessionStorage.getItem('fixture-request-reads')).filter(call => call.reconcile)),
     [{ id: 'previous-request', reconcile: true }]);
   assert.equal((await ledger(page)).inbox[0].state, 'delivery_unknown');
