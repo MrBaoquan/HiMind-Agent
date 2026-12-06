@@ -232,9 +232,8 @@ impl Installation {
         match backend {
             Backend::Harness => deepseek_harness::Installation::discover()
                 .map(|installation| Self(Installed::Harness(installation))),
-            Backend::WorkBuddy => {
-                workbuddy::resolve().map(|installation| Self(Installed::WorkBuddy(installation)))
-            }
+            Backend::WorkBuddy => workbuddy::resolve_candidate()
+                .map(|installation| Self(Installed::WorkBuddy(installation))),
             Backend::OpenCode => {
                 let profile = super::opencode_native_profile(&instance_id)?;
                 Self::resolve_opencode(instance_id, profile)
@@ -497,6 +496,14 @@ impl Installation {
                 Ok(command)
             }
         }
+    }
+
+    pub(crate) fn require_native_account_config(&self) -> Result<(), String> {
+        if matches!(&self.0, Installed::WorkBuddy(installation) if !installation.config().is_dir())
+        {
+            return Err("WORKBUDDY_CONFIG_DIRECTORY_UNAVAILABLE".into());
+        }
+        Ok(())
     }
 
     pub(super) fn prompts_for_permissions(&self) -> bool {

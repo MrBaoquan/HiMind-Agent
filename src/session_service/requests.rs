@@ -1182,7 +1182,13 @@ fn finish_create(ledger: &LocalRunLedger, id: &str, payload: &Value) -> Result<V
         let route =
             serde_json::from_value(route.clone()).map_err(|_| "SESSION_AI_SERVICE_INVALID")?;
         ledger
-            .register_native_session_service_route(&reference.session_id, &route)
+            .register_native_session_service_route_with_selection(
+                &reference.session_id,
+                &route,
+                provider == crate::runtime::acp::managed::WORKBUDDY_PROVIDER
+                    && !id.starts_with("service-segment-")
+                    && !id.starts_with("switch-"),
+            )
             .map_err(|error| error.to_string())?;
     }
     let response = json!({"session":reference,"request_id":id});
@@ -1307,6 +1313,18 @@ pub(super) fn create_with_pinned_executor(
         Ok(super::provider::Prepared::Codex(workspace.into()))
     } else if expected.is_some() && provider == super::runtime::claude::PROVIDER {
         Ok(super::provider::Prepared::Claude(workspace.into()))
+    } else if provider == crate::runtime::acp::managed::WORKBUDDY_PROVIDER && route.is_some() {
+        crate::runtime::acp::managed::selected_instance(
+            crate::runtime::acp::managed::Backend::WorkBuddy,
+            instance,
+        )
+        .map(|instance| {
+            super::provider::Prepared::Acp(
+                crate::runtime::acp::managed::Backend::WorkBuddy,
+                workspace.into(),
+                instance,
+            )
+        })
     } else if let Some(binding) = expected {
         crate::runtime::acp::managed::Backend::for_provider(provider)
             .map(|backend| {

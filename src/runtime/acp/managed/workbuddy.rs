@@ -107,15 +107,7 @@ fn user_config() -> Option<PathBuf> {
     super::super::home_directory().map(|home| home.join(".codebuddy"))
 }
 
-pub(super) fn resolve() -> Result<Installation, String> {
-    let installation = resolve_candidate()?;
-    if !installation.config().is_dir() {
-        return Err("WORKBUDDY_CONFIG_DIRECTORY_UNAVAILABLE".into());
-    }
-    Ok(installation)
-}
-
-fn resolve_candidate() -> Result<Installation, String> {
+pub(super) fn resolve_candidate() -> Result<Installation, String> {
     if let Some(profile) = explicit_profile()? {
         return Installation::discover_candidate(profile);
     }
@@ -164,6 +156,7 @@ pub(crate) fn status() -> Value {
             };
             json!({
                 "provider_id": WORKBUDDY_PROVIDER, "state":state, "version":VERIFIED_VERSION,
+                "registered_service_available": true,
                 "source":match runtime.profile.source.as_str() { "managed" => "managed", "local" => "local", _ => "custom" }
             })
         }
@@ -493,7 +486,7 @@ impl Installation {
         })
     }
 
-    fn config(&self) -> &Path {
+    pub(super) fn config(&self) -> &Path {
         Path::new(&self.profile.env[CONFIG_DIR])
     }
 

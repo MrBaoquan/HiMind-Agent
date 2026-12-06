@@ -61,14 +61,37 @@ impl LocalRunLedger {
         id: &str,
         route: &ServiceRoute,
     ) -> StoreResult<()> {
-        let db = self.connection()?;
-        db.execute(
+        self.register_native_session_service_route_with_selection(id, route, false)
+    }
+
+    pub(crate) fn register_native_session_service_route_with_selection(
+        &self,
+        id: &str,
+        route: &ServiceRoute,
+        select: bool,
+    ) -> StoreResult<()> {
+        let mut db = self.connection()?;
+        let tx = db.transaction()?;
+        let encoded = serde_json::to_string(route)?;
+        let inserted = tx.execute(
             "INSERT OR IGNORE INTO managed_session_service_route(session_id,route_json) VALUES(?1,?2)",
-            params![id, serde_json::to_string(route)?],
+            params![id, encoded],
         )?;
-        if self.native_session_service_route(id)?.as_ref() != Some(route) {
+        let existing: String = tx.query_row(
+            "SELECT route_json FROM managed_session_service_route WHERE session_id=?1",
+            [id],
+            |row| row.get(0),
+        )?;
+        if decode(Some(existing))?.as_ref() != Some(route) {
             return Err("SESSION_AI_SERVICE_BINDING_CHANGED".into());
         }
+        if select && inserted == 1 {
+            tx.execute(
+                "INSERT OR IGNORE INTO managed_session_service_selection(root_id,route_json) VALUES(?1,?2)",
+                params![id, encoded],
+            )?;
+        }
+        tx.commit()?;
         Ok(())
     }
 

@@ -153,6 +153,8 @@ pub(crate) struct Request {
     pub catalog_revision: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expected_executor: Option<SessionExecutorBinding>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub service_route: Option<super::super::service_routes::ServiceRoute>,
 }
 
 impl Request {
@@ -161,6 +163,11 @@ impl Request {
     }
 
     fn validate_access_for(&self, backend: Backend) -> Result<(), String> {
+        if self.service_route.is_some()
+            && (backend != Backend::WorkBuddy || self.operation != "create")
+        {
+            return Err("SESSION_AI_SERVICE_EXECUTOR_UNSUPPORTED".into());
+        }
         if self.operation != "command" && self.catalog_revision.is_some() {
             return Err("SESSION_COMMAND_INVALID".into());
         }
@@ -373,6 +380,7 @@ fn read_settings_for_operation(
             execution_access: None,
             catalog_revision: None,
             expected_executor: None,
+            service_route: None,
         },
     )
 }
@@ -517,6 +525,7 @@ impl Owner {
                     request.execution_access.as_deref(),
                     request.expected_executor.as_ref(),
                     request.request_id.as_deref(),
+                    request.service_route.as_ref(),
                 );
             }
             _ => {}
@@ -564,6 +573,17 @@ impl Owner {
                 // response. All native RPCs consume one shared deadline.
                 let deadline = Instant::now() + MODEL_OPERATION_TIMEOUT;
                 let access = self.access(&session)?;
+                if let Some(route) = self.service_route(&session)? {
+                    if requested.is_some() {
+                        return Err("SESSION_AI_SERVICE_MODEL_UNAVAILABLE".into());
+                    }
+                    return Ok(json!({
+                        "state":"ready","current_model":{"model":route.model_id},
+                        "current_model_id":route.model_id,"available_models":[],
+                        "current_source":"native_configuration","can_change_model":false,
+                        "execution_access":access.as_str()
+                    }));
+                }
                 let workspace = Path::new(&self.workspace);
                 let (mut process, launch) = Process::connect_with_launch(
                     &self.installation,
@@ -881,7 +901,7 @@ impl Owner {
     }
 
     fn create(&self, requested: Option<&str>) -> Result<Value, String> {
-        self.create_bound(requested, None, None)
+        self.create_bound(requested, None, None, None)
     }
 
     fn create_bound(
@@ -889,19 +909,21 @@ impl Owner {
         requested: Option<&str>,
         expected: Option<&SessionExecutorBinding>,
         switch_create_request: Option<&str>,
+        route: Option<&super::super::service_routes::ServiceRoute>,
     ) -> Result<Value, String> {
         let backend = self.installation.backend();
         let access = backend.access(requested)?;
         let workspace = Path::new(&self.workspace);
         let deadline =
             (backend == Backend::OpenCode).then(|| Instant::now() + OPENCODE_ADMISSION_TIMEOUT);
-        let (mut process, launch) = Process::connect_with_launch(
+        let (mut process, launch) = Process::connect_with_route(
             &self.installation,
             workspace,
             deadline,
             access,
             None,
             expected,
+            route,
         )?;
         let session_policy = process.uses_opencode_session_policy();
         let (native_id, config) = if session_policy {
@@ -926,6 +948,7 @@ impl Owner {
                 .ok_or("DEEPSEEK_HARNESS_SESSION_INVALID")?;
             (id.to_owned(), made)
         };
+        process.verify_service_model(&config)?;
         ensure_native_mode(&mut process, &native_id, config)?;
         if session_policy || backend.close_after_create() {
             process.close_session(&native_id)?;
@@ -1096,6 +1119,18 @@ impl Owner {
         Ok(true)
     }
 
+    fn service_route(
+        &self,
+        session: &SessionRuntimeReference,
+    ) -> Result<Option<super::super::service_routes::ServiceRoute>, String> {
+        if self.installation.backend() != Backend::WorkBuddy {
+            return Ok(None);
+        }
+        self.ledger
+            .native_session_service_route(&session.session_id)
+            .map_err(|_| "SESSION_AI_SERVICE_BINDING_CHANGED".into())
+    }
+
     fn open_session(
         &self,
         session: &SessionRuntimeReference,
@@ -1108,13 +1143,15 @@ impl Owner {
         let workspace = Path::new(&self.workspace);
         let deadline = (self.installation.backend() == Backend::OpenCode)
             .then(|| Instant::now() + OPENCODE_ADMISSION_TIMEOUT);
-        let (mut process, launch) = Process::connect_with_launch(
+        let route = self.service_route(session)?;
+        let (mut process, launch) = Process::connect_with_route(
             &self.installation,
             workspace,
             deadline,
             access,
             native_lease,
             Some(&expected),
+            route.as_ref(),
         )?;
         if process.uses_opencode_session_policy() {
             launch.bind_opencode_session(
@@ -1129,6 +1166,7 @@ impl Owner {
             process.commands_session = Some((session.session_id.clone(), native.clone()));
         }
         let resumed = process.resume(&self.workspace, native)?;
+        process.verify_service_model(&resumed)?;
         let config = ensure_native_mode(&mut process, native, resumed)?;
         Ok((process, config))
     }
@@ -1157,7 +1195,7 @@ impl Owner {
                     error
                 }
             })?;
-        if let Some(model_id) = model_id {
+        if let Some(model_id) = model_id.filter(|_| process.service_route.is_none()) {
             select_turn_model(&mut process, native, &config, model_id)?;
         }
         let prompt_text = if let Some(revision) = catalog_revision {
@@ -1716,6 +1754,7 @@ struct Process {
     next_id: u64,
     deadline: Option<Instant>,
     requires_drain: bool,
+    service_route: Option<super::super::service_routes::WorkBuddyRoute>,
 }
 
 impl Process {
@@ -1755,6 +1794,26 @@ impl Process {
         native_lease: Option<&crate::workspace_lease::RuntimeLeaseGuard>,
         expected: Option<&SessionExecutorBinding>,
     ) -> Result<(Self, Launch), String> {
+        Self::connect_with_route(
+            installation,
+            workspace,
+            deadline,
+            access,
+            native_lease,
+            expected,
+            None,
+        )
+    }
+
+    fn connect_with_route(
+        installation: &Installation,
+        workspace: &Path,
+        deadline: Option<Instant>,
+        access: ExecutionAccess,
+        native_lease: Option<&crate::workspace_lease::RuntimeLeaseGuard>,
+        expected: Option<&SessionExecutorBinding>,
+        route: Option<&super::super::service_routes::ServiceRoute>,
+    ) -> Result<(Self, Launch), String> {
         let current = installation.current()?;
         let candidates = current
             .launch_candidates(expected.map(|binding| binding.instance.executable.as_path()));
@@ -1767,13 +1826,14 @@ impl Process {
             } else {
                 deadline
             };
-            match Self::connect_candidate(
+            match Self::connect_candidate_with_route(
                 &candidate,
                 workspace,
                 attempt_deadline,
                 access,
                 native_lease,
                 expected,
+                route,
             ) {
                 Ok((mut process, launch)) => {
                     process.deadline = deadline;
@@ -1798,10 +1858,40 @@ impl Process {
         native_lease: Option<&crate::workspace_lease::RuntimeLeaseGuard>,
         expected: Option<&SessionExecutorBinding>,
     ) -> Result<(Self, Launch), String> {
+        Self::connect_candidate_with_route(
+            installation,
+            workspace,
+            deadline,
+            access,
+            native_lease,
+            expected,
+            None,
+        )
+    }
+
+    fn connect_candidate_with_route(
+        installation: &Installation,
+        workspace: &Path,
+        deadline: Option<Instant>,
+        access: ExecutionAccess,
+        native_lease: Option<&crate::workspace_lease::RuntimeLeaseGuard>,
+        expected: Option<&SessionExecutorBinding>,
+        route: Option<&super::super::service_routes::ServiceRoute>,
+    ) -> Result<(Self, Launch), String> {
         if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
             return Err("DEEPSEEK_HARNESS_RPC_TIMEOUT".into());
         }
         let mut launch = Launch::prepare(installation, workspace, access)?;
+        let service_route = match route {
+            Some(route) => Some(super::super::service_routes::configure_workbuddy(
+                &mut launch.command,
+                route,
+            )?),
+            None => {
+                installation.require_native_account_config()?;
+                None
+            }
+        };
         let command = &mut launch.command;
         if let Some(lease) = native_lease {
             lease.configure_child(command);
@@ -1862,6 +1952,7 @@ impl Process {
             next_id: 0,
             deadline,
             requires_drain: native_lease.is_some(),
+            service_route,
         };
         let reply = process.rpc(
             "initialize",
@@ -1878,6 +1969,19 @@ impl Process {
         process.executor = Some(launch.binding.clone());
         process.require_opencode_session_policy(installation)?;
         Ok((process, launch))
+    }
+
+    fn verify_service_model(&self, config: &Value) -> Result<(), String> {
+        let Some(service) = &self.service_route else {
+            return Ok(());
+        };
+        let model = model_option(config)
+            .and_then(|option| option["currentValue"].as_str())
+            .or_else(|| config["models"]["currentModelId"].as_str());
+        if model != Some(&service.model) {
+            return Err("SESSION_AI_SERVICE_MODEL_UNAVAILABLE".into());
+        }
+        Ok(())
     }
 
     fn uses_opencode_session_policy(&self) -> bool {
@@ -2303,6 +2407,7 @@ mod tests {
             next_id: 0,
             deadline: None,
             requires_drain: true,
+            service_route: None,
         };
         drop(process);
         assert!(inspected.get());
@@ -2458,6 +2563,7 @@ mod tests {
             next_id: 0,
             deadline: Some(Instant::now()),
             requires_drain: false,
+            service_route: None,
         };
         assert_eq!(
             process

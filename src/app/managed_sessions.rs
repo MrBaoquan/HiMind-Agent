@@ -93,6 +93,7 @@ pub(crate) async fn invoke_managed_session(
             | "tools.inspect"
             | "tools.probe"
             | "service.catalog"
+            | "service.workbuddy-draft"
             | "service.select"
             | "service.apply"
             | "executor.preview"
@@ -143,6 +144,9 @@ pub(crate) async fn invoke_managed_session(
     let state_path = state.state_path.clone();
     let main_window = window.label() == "main";
     tauri::async_runtime::spawn_blocking(move || {
+        if operation == "create" && input.get("service_route").is_some() && !main_window {
+            return Err("SESSION_AI_SERVICE_DESKTOP_REQUIRED".into());
+        }
         if matches!(operation.as_str(), "first-send" | "first-send.get" | "first-send.check") {
             if !main_window {
                 return Err("SESSION_OPERATION_UNSUPPORTED".into());
@@ -178,7 +182,7 @@ pub(crate) async fn invoke_managed_session(
         }
         if matches!(
             operation.as_str(),
-            "service.catalog" | "service.select" | "service.apply"
+            "service.catalog" | "service.workbuddy-draft" | "service.select" | "service.apply"
         ) {
             if !main_window {
                 return Err("SESSION_OPERATION_UNSUPPORTED".into());
