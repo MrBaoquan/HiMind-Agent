@@ -36,7 +36,7 @@ import { locateConversationRequest, type ConversationActionTarget } from '../wor
 import { conversationWorkStatus, type ConversationWorkSnapshot } from '../work/conversationActions';
 import type { NavigationTarget } from '../types';
 import { ConversationPermissionMenu, executionAccessLabel, isConversationAccess } from './ConversationPermissionMenu';
-import type { ExecutorSwitchPreview } from '../services/managedSessions';
+import type { ExecutorSwitchHandoff, ExecutorSwitchPreview, ExecutorSwitchRecovery, ExecutorSwitchSelection } from '../services/managedSessions';
 import { ConversationProjectList, type ConversationProjectNavigation, type ConversationSelection } from './ConversationProjectList';
 import { ConversationGitWorkspaceButton } from './ConversationGitWorkspaces';
 import { useConversationDirectory } from './useConversationDirectory';
@@ -112,6 +112,10 @@ type ComposerSubmission = {
 type Pending = { request_id: string; operation: 'create' | 'send' | 'steer' | 'acp-command' | 'side-chat' | 'native-fork' | 'native-revert'; session_id?: string; expected_turn_id?: string; content?: string; catalog_revision?: string; workspace_root?: string; runtime_provider?: ManagedProvider; runtime_instance_id?: string; project_id?: string; execution_access?: CodexExecutionAccess | ClaudeExecutionAccess; model_id?: string; had_attachments?: boolean; had_references?: boolean; had_diff_comments?: boolean;
   snapshot?: ComposerSubmission;
   hostFirstSend?: boolean;
+  switchSubmission?: boolean;
+  stoppedWaiting?: boolean;
+  switchFailure?: 'create_rejected' | 'not_delivered';
+  switchTargetActive?: boolean;
   reasoning_effort?: ReasoningEffort;
   consumedDraft?: boolean;
   recovery?: boolean;
@@ -235,7 +239,8 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
     ? { session_id: initialSelection.session.session_id, sequence: initialSelection.messageSequence }
     : initialSessionId && initialMessageSequence ? { session_id: initialSessionId, sequence: initialMessageSequence } : undefined);
   const [status, setStatus] = useState<ManagedStatus | null>(null);
-  const [executorSwitch, setExecutorSwitch] = useState<ExecutorSwitchPreview & { session: string; advanced: boolean }>();
+  const [executorSwitch, setExecutorSwitch] = useState<ExecutorSwitchPreview & { session: string; removeAttachments: boolean }>();
+  const [switchAttachments, setSwitchAttachments] = useState<{ session: string; target: ManagedProvider }>();
   const executorMutation = useRef<string | null>(null);
   const executorReadRevision = useRef(0);
   const [executorChoosing, setExecutorChoosing] = useState(false);
@@ -328,6 +333,7 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
   const [contextReadback, setContextReadback] = useState<{ session: string; text: string } | null>(null);
   const [contextFiles, setContextFiles] = useState<{ session: string; workspace: string; files: string[] }>();
   const [contextOpenFor, setContextOpenFor] = useState<string>();
+  const [switchHandoff, setSwitchHandoff] = useState<{ session: string; saved?: ExecutorSwitchHandoff; draft?: string; issue?: string; busy?: boolean }>();
   const contextFilesRevision = useRef(0);
   const contextReadSequence = useRef(0);
   const [retryChoice, setRetryChoice] = useState('');
@@ -435,6 +441,14 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
   const executorOptions = status?.session.session_id === selectedId ? status?.executor_switch : undefined;
   const pendingExecutor = executorOptions?.pending?.provider;
   const executorReceipt = executorOptions?.pending?.reconcile_request;
+  const firstSwitchRequest = executorOptions?.first_request;
+  const switchRequestForView = firstSwitchRequest ?? pending.find(request =>
+    request.switchSubmission && !request.recovery && request.session_id === selectedId)?.request_id ?? executorReceipt;
+  const [switchRecovery, setSwitchRecovery] = useState<{ session: string; receipt: ExecutorSwitchRecovery }>();
+  const [openSwitchRecovery, setOpenSwitchRecovery] = useState<string>();
+  const [switchChecking, setSwitchChecking] = useState<string>();
+  const switchReceipt = switchRecovery?.session === selectedId && switchRecovery?.receipt.request_id === switchRequestForView
+    ? switchRecovery?.receipt : undefined;
   const composerProvider = pendingExecutor ?? selected?.runtime_provider;
   const [conversationServices, setConversationServices] = useState<{ id: string; value: ManagedServiceCatalog }>();
   const serviceCatalog = conversationServices?.id === selectedId ? conversationServices?.value : undefined;
@@ -1046,8 +1060,10 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
     if (snapshot.pages.length) saveWebComments(key, []);
   }
 
-  function restoreSubmission(request: Pending) {
-    if (!request.recovery || !readPending(projectId).some(item => item.request_id === request.request_id && item.recovery)) return;
+  function restoreSubmission(request: Pending, keepWaiting = false) {
+    const pending = readPending(projectId);
+    const saved = pending.find(item => item.request_id === request.request_id && item.session_id === request.session_id);
+    if (!saved || (keepWaiting ? !saved.switchSubmission || saved.stoppedWaiting : !saved.recovery)) return;
     const scope = request.session_id ? 'drafts' : 'firstDrafts';
     const id = request.session_id ?? conversationDraftKey(request.workspace_root, request.request_id);
     const current = uiState.current?.[scope]?.[id] ?? '';
@@ -1063,7 +1079,11 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
       }
     }
     if (!flushDrafts()) return;
-    clearPending(request);
+    if (keepWaiting) {
+      savePending(pending.map(item => item.request_id === request.request_id ? { ...item, stoppedWaiting: true } : item));
+    } else {
+      clearPending(request);
+    }
     if (request.had_attachments || request.had_references || request.snapshot?.files.length || request.snapshot?.skills.length) {
       setNotice('已取回原消息。发送前请核对引用和附件。');
     }
@@ -1835,6 +1855,15 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
     const issue = managedError(reason);
     const visibleScope = () => request.session_id ? currentConversation.current === request.session_id
       : !currentConversation.current && currentFileDraft.current === `file-draft:${conversationDraftKey(request.workspace_root, request.request_id)}`;
+    if (request.switchSubmission) {
+      setSubmittedMessages(current => current.filter(message => message.request !== request.request_id));
+      if (/^SESSION_SWITCH_(ATTACHMENTS_REQUIRE_RESELECT|SKILL_REVIEW_REQUIRED|HANDOFF_TOO_LONG|HANDOFF_HISTORY_CHANGED|SELECTION_CHANGED)$/.test(issue.detail)) {
+        keepForRecovery(request);
+        if (alive.current && visibleScope()) setIssue(issue);
+      }
+      conversationWake.current?.();
+      return;
+    }
     if (request.operation === 'send' && /CODEX_REASONING_ROUTE_CHANGED|SESSION_SWITCH_(DRAIN_QUEUE|ATTACHMENTS_REQUIRE_RESELECT|CREATE_PENDING|HANDOFF_TOO_LONG|HANDOFF_HISTORY_CHANGED|BINDING_CHANGED|SELECTION_CHANGED)/.test(issue.detail)) {
       setSubmittedMessages(current => current.filter(message => message.request !== request.request_id));
       keepForRecovery(request);
@@ -1988,7 +2017,16 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
       return;
     }
     if (!selected || selected.runtime_provider === 'himind.builtin' || selectedDeleted || !historyReady || busy || imageRequest.current || pendingDelivery || (!content.trim() && !hasSendableContext)
-      || content.length > 32000 || (view.activeTurn && capabilities?.supports_message_queue !== true) || waitingForInput || awaitingStart?.session === selectedId) return;
+      || firstSwitchRequest || executorReceipt || content.length > 32000 || (view.activeTurn && capabilities?.supports_message_queue !== true) || waitingForInput || awaitingStart?.session === selectedId) return;
+    if (pendingExecutor && switchHasAttachments(pendingExecutor)) {
+      const picker = draftInput.current?.form?.querySelector<HTMLDetailsElement>('.conversation-composer-model-menu');
+      if (picker) {
+        setSwitchAttachments({ session: selected.session_id, target: pendingExecutor });
+        picker.open = true;
+        picker.querySelector('summary')?.focus({ preventScroll: true });
+      }
+      return;
+    }
     if (inProgress && selectedGrant) {
       setNotice('文件授权需等当前轮次结束后提交，草稿和附件已保留。');
       return;
@@ -2021,8 +2059,9 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
     const choice = target === 'personal.codex' && session.project_id === projectId && !serviceCatalog?.selected
       ? reasoningChoice(modelId, session.session_id) : undefined;
     const effort = choice?.value || choice?.inherit;
+    const switching = session.session_id === selectedId ? executorOptions?.pending : undefined;
     await submitToSession(session.session_id, captureSubmission(session.session_id, content, grantId, imageGrantIds), modelId, expected,
-      undefined, isReasoningEffort(effort) ? effort : undefined);
+      undefined, isReasoningEffort(effort) ? effort : undefined, switching);
   }
   function validSubmissionText(text: string) {
     if (text.length <= 32_000 && new TextEncoder().encode(text).length <= 128 * 1024) return true;
@@ -2030,7 +2069,7 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
     return false;
   }
   async function submitToSession(sessionId: string, snapshot: ComposerSubmission, modelId?: string,
-    expectedProvider?: ManagedProvider, replaceRecovery?: string, effort?: ReasoningEffort) {
+    expectedProvider?: ManagedProvider, replaceRecovery?: string, effort?: ReasoningEffort, switching?: ExecutorSwitchSelection | null) {
     if (executorMutation.current === sessionId) return;
     const { text: content, files, skills, comments, pages, grantId, imageGrantIds } = snapshot;
     const hasImages = Boolean(imageGrantIds?.length);
@@ -2044,6 +2083,7 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
     const request: Pending = {
       operation: 'send', request_id: crypto.randomUUID(), session_id: sessionId, content,
       snapshot, consumedDraft: !replaceRecovery && (uiState.current?.drafts[sessionId] ?? '') === content,
+      ...(switching ? { switchSubmission: true } : {}),
       ...(modelId ? { model_id: modelId } : {}),
       ...(effort ? { reasoning_effort: effort } : {}),
       ...(grantId || hasImages ? { had_attachments: true } : {}),
@@ -2074,8 +2114,15 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
       }
       if (currentConversation.current === sessionId && sessionId === selectedId) latestMessages(anchor);
       if (grantId) setFileGrant(null);
-      if (!accepted(await managedSessions.send(sessionId, submittedText, request.request_id, grantId, imageGrantIds, modelId,
-        files, skills, expectedProvider, effort), request)) setSubmittedMessages(current => current.filter(message => message.request !== request.request_id));
+      const receipt = await managedSessions.send(sessionId, submittedText, request.request_id, grantId, imageGrantIds, modelId,
+        files, skills, expectedProvider, effort, switching?.selection_id);
+      if (switching && receipt.delivery_state === 'queued') {
+        setSubmittedMessages(current => current.map(message => message.request === receipt.request_id && message.session === sessionId
+          ? { ...message, providerRequest: receipt.provider_request_id, turn: receipt.turn_id } : message));
+        conversationWake.current?.();
+      } else if (!accepted(receipt, request)) {
+        setSubmittedMessages(current => current.filter(message => message.request !== request.request_id));
+      }
     } catch (reason) {
       const problem = managedError(reason);
       if (hasImages && /\bCODEX_IMAGE_(SELECTION_EXPIRED|INVALID|MESSAGE_TOO_LONG|DESKTOP_REQUIRED|DRAFT_UNAVAILABLE)\b/.test(problem.detail)) {
@@ -2522,7 +2569,87 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
       if (alive.current) setBusy('');
     }
   }
-  const automaticReceipt = selectedId ? uncheckedDelivery : pendingCreate?.request_id !== transportRequest?.request_id ? pendingCreate : undefined;
+  function applySwitchReceipt(session: string, receipt: ExecutorSwitchRecovery) {
+    const saved = readPending(projectId).find(item => item.request_id === receipt.request_id && item.session_id === session && !item.recovery);
+    if (saved && (receipt.state === 'queued' || receipt.state === 'checking') && receipt.admission) {
+      const admission = receipt.admission;
+      setSubmittedMessages(current => current.map(message => message.session === session && message.request === receipt.request_id
+        ? { ...message, providerRequest: admission.provider_request_id, turn: admission.turn_id } : message));
+    }
+    if (saved && receipt.state === 'admitted' && receipt.admission) accepted(receipt.admission, saved);
+    if (saved && (receipt.state === 'not_delivered' || receipt.state === 'create_rejected')) {
+      setSubmittedMessages(current => current.filter(message => message.request !== saved.request_id));
+      if (saved.stoppedWaiting) clearPending(saved);
+      else keepForRecovery({ ...saved, switchFailure: receipt.state, switchTargetActive: receipt.target_active }, false);
+    }
+    if (alive.current && currentConversation.current === session) {
+      setSwitchRecovery({ session, receipt });
+      if (receipt.state === 'admitted' || receipt.state === 'not_delivered' || receipt.state === 'create_rejected' || receipt.state === 'creation_found') {
+        setOpenSwitchRecovery(undefined);
+        conversationWake.current?.();
+      }
+    }
+  }
+
+  async function checkSwitchReceipt(session: string, request: string, reconcile: boolean) {
+    if (reconcilingRequests.current.has(request)) return;
+    reconcilingRequests.current.add(request);
+    try {
+      const result = await managedSessions.executorSwitchReceipt(session, request, reconcile);
+      if (result.request_id === request && alive.current) applySwitchReceipt(session, result);
+      return result;
+    } finally {
+      reconcilingRequests.current.delete(request);
+    }
+  }
+
+  useEffect(() => {
+    if (!selectedId || !switchRequestForView || transportRequest?.request_id === switchRequestForView || !active || busy) return;
+    const session = selectedId;
+    const request = switchRequestForView;
+    let disposed = false;
+    let timer: number;
+    let attempts = 0;
+    let triedRecovery = false;
+    const retry = () => {
+      if (!disposed && attempts < 6) timer = window.setTimeout(() => void check(), [350, 800, 1500, 2500, 4000, 7000][attempts++]);
+    };
+    async function check() {
+      if (disposed || document.hidden) { retry(); return; }
+      try {
+        let result = await checkSwitchReceipt(session, request, false);
+        if (disposed) return;
+        const state = result?.state;
+        if (state === 'not_tracked' && !firstSwitchRequest) {
+          // A missing receipt after a transport timeout does not settle delivery.
+          const durable = await managedSessions.request(request);
+          const saved = readPending(projectId).find(item => item.request_id === request && item.session_id === session && !item.recovery);
+          if (!disposed && saved && 'request' in durable && durable.request.request_id === request) {
+            if (['rejected', 'canceled'].includes(durable.request.state)) {
+              keepForRecovery(saved);
+              return;
+            }
+            if (durable.request.state === 'accepted' && durable.admission && accepted(durable.admission, saved)) return;
+          }
+        }
+        if (state === 'check_creation' || state === 'create_rejected' || state === 'not_delivered'
+          || (!triedRecovery && (state === 'delivery_unknown' || state === 'outcome_unknown'))) {
+          triedRecovery = true;
+          result = await checkSwitchReceipt(session, request, true);
+        }
+        if (['admitted', 'not_delivered', 'create_rejected', 'creation_found'].includes(result?.state ?? '')) return;
+      } catch { /* Keep the original request available if reconciliation cannot read its receipt. */ }
+      retry();
+    }
+    retry();
+    const online = () => { window.clearTimeout(timer); attempts = 0; triedRecovery = false; void check(); };
+    window.addEventListener('online', online);
+    return () => { disposed = true; window.clearTimeout(timer); window.removeEventListener('online', online); };
+  }, [selectedId, firstSwitchRequest, switchRequestForView, transportRequest?.request_id, active, busy, projectId]);
+
+  const automaticReceipt = selectedId
+    ? uncheckedDelivery && !uncheckedDelivery.switchSubmission && firstSwitchRequest !== uncheckedDelivery.request_id ? uncheckedDelivery : undefined
+    : pendingCreate?.request_id !== transportRequest?.request_id ? pendingCreate : undefined;
   useEffect(() => {
     if (!automaticReceipt || !active || busy) return;
     const request = automaticReceipt;
@@ -3234,11 +3361,50 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
   }
   const streamState = status?.subscription?.state;
   const capabilities = status?.session.session_id === selectedId ? status?.runtime_capabilities : undefined;
-  async function changeExecutor(target: ManagedProvider, close: () => void, options?: { access?: string; advanced?: boolean; save?: boolean }) {
-    if (!selectedId || !selected || busy || executorMutation.current || executorReason
+  function switchHasAttachments(target: ManagedProvider) {
+    return Boolean(selectedGrant || selectedImage || selectedFileReferences.length
+      || target === 'acp.opencode' && selectedSkillReferences.length);
+  }
+
+  async function loadSwitchHandoff(change?: { handoff: string; selection_id: string }) {
+    if (!selectedId || !pendingExecutor || switchHandoff?.busy || executorMutation.current) return;
+    if (change && (firstSwitchRequest || pendingDelivery || busy)) return;
+    const session = selectedId;
+    if (change) {
+      executorMutation.current = session;
+      setExecutorChoosing(true);
+    }
+    setSwitchHandoff(current => ({ ...(current?.session === session ? current : { session }), busy: true, issue: undefined }));
+    try {
+      const saved = await managedSessions.executorHandoff(session, change);
+      if (change) executorReadRevision.current += 1;
+      if (!alive.current || currentConversation.current !== session) return;
+      if (change) setStatus(current => current?.session.session_id === session && current.executor_switch?.pending
+        ? { ...current, executor_switch: { ...current.executor_switch, pending: { ...current.executor_switch.pending, selection_id: saved.selection_id } } }
+        : current);
+      setSwitchHandoff(current => current?.session === session ? { session, saved } : current);
+    } catch (reason) {
+      if (alive.current && currentConversation.current === session) {
+        setSwitchHandoff(current => current?.session === session ? { ...current, busy: false, issue: managedError(reason).message } : current);
+      }
+    } finally {
+      if (change) {
+        executorMutation.current = null;
+        if (alive.current) { setExecutorChoosing(false); conversationWake.current?.(); }
+      }
+    }
+  }
+
+  async function changeExecutor(target: ManagedProvider, close: () => void, options?: { access?: string; removeAttachments?: boolean }) {
+    if (!selectedId || !selected || busy || imageRequest.current || executorMutation.current || executorReason
       || readPending(projectId).some(request => request.session_id === selectedId && ['send', 'steer'].includes(request.operation))) return;
     const session = selectedId;
-    const previous = executorSwitch?.session === session && executorSwitch.provider === target ? executorSwitch : undefined;
+    const removeAttachments = Boolean(options?.removeAttachments);
+    if (target !== selected.runtime_provider && switchHasAttachments(target) && !removeAttachments) {
+      setExecutorSwitch(undefined);
+      setSwitchAttachments({ session, target });
+      return;
+    }
     executorMutation.current = session;
     setExecutorChoosing(true);
     setExecutorIssue(undefined);
@@ -3248,21 +3414,36 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
         if (!pendingExecutor) { close(); return; }
         ({ pending } = await managedSessions.cancelExecutorSwitch(session));
       } else {
-        const access = options?.access ?? (options?.save ? previous?.access ?? undefined : undefined);
-        const preview = await managedSessions.previewExecutorSwitch(session, target, access);
+        const preview = await managedSessions.previewExecutorSwitch(session, target, options?.access);
         if (!alive.current || currentConversation.current !== session) return;
-        const handoff = previous?.advanced ? previous.handoff : preview.handoff;
-        if (!preview.access || !preview.preview_token || options?.advanced) {
-          setExecutorSwitch({ ...preview, handoff, session, advanced: Boolean(options?.advanced || previous?.advanced) });
+        if (!preview.access || !preview.preview_token) {
+          setSwitchAttachments(undefined);
+          setExecutorSwitch({ ...preview, session, removeAttachments });
           return;
         }
-        ({ pending } = await managedSessions.selectExecutorSwitch(session, target, handoff, preview.access, preview.preview_token));
+        ({ pending } = await managedSessions.selectExecutorSwitch(session, target, preview.handoff, preview.access, preview.preview_token));
+        if (removeAttachments && alive.current) {
+          const fileIds = new Set(selectedFileReferences.map(file => file.identity));
+          const skillIds = new Set(selectedSkillReferences.map(skill => skill.id));
+          const imageIds = new Set(selectedImages.map(image => image.id));
+          if (selectedGrant) setFileGrant(current => current?.session === session && current.value.id === selectedGrant.id ? null : current);
+          if (fileIds.size) saveDraftFiles(session, (uiState.current.draftFiles?.[session] ?? []).filter(file => !fileIds.has(file.identity)));
+          if (target === 'acp.opencode' && skillIds.size) {
+            saveDraftSkills(session, (uiState.current.draftSkills?.[session] ?? []).filter(skill => !skillIds.has(skill.id)));
+          }
+          if (imageIds.size) {
+            const images = imageGrantsRef.current[session] ?? [];
+            storeImageGrants(session, images.filter(image => !imageIds.has(image.id)));
+            releaseImageGrants(session, selectedImages);
+          }
+        }
       }
       executorReadRevision.current += 1;
       if (!alive.current || currentConversation.current !== session) return;
       setStatus(current => current?.session.session_id === session && current.executor_switch
         ? { ...current, executor_switch: { ...current.executor_switch, pending } } : current);
       setExecutorSwitch(undefined);
+      setSwitchAttachments(undefined);
       close();
     } catch (reason) {
       if (!alive.current || currentConversation.current !== session) return;
@@ -3440,9 +3621,7 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
   const executorReason = sidePane ? '请在主对话中切换执行器。'
     : inProgress || waitingForInput ? '当前轮次结束后可切换执行器。'
     : uncheckedDelivery ? '核对投递后可切换执行器。'
-    : executorReceipt ? '请先核对执行器连接。'
-    : selectedGrant || selectedImage || selectedFileReferences.length ? '请先移除草稿的附件和文件引用。'
-    : selectedSkillReferences.length && executorTarget === 'acp.opencode' && !pendingExecutor ? '请先移除草稿中的 Codex 技能引用。'
+    : firstSwitchRequest || executorReceipt ? '请先核对切换请求。'
     : selected?.runtime_provider !== 'personal.codex' && selected?.runtime_provider !== 'acp.opencode' ? '此会话的执行器暂不支持切换。'
     : !scopedStatus ? '正在读取执行器状态…'
     : !executorOptions ? '此会话暂不支持切换执行器。'
@@ -3452,11 +3631,12 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
     const picking = executorSwitch?.session === selectedId ? executorSwitch : undefined;
     const choices = ['personal.codex', 'acp.opencode'].includes(selected.runtime_provider)
       ? [selected.runtime_provider, executorTarget] : [selected.runtime_provider];
-    const disabled = Boolean(busy || pendingDelivery || executorChoosing || executorReason);
+    const blockedAttachments = switchAttachments?.session === selectedId ? switchAttachments : undefined;
+    const disabled = Boolean(busy || imageBusy || pendingDelivery || executorChoosing || executorReason);
     return <>
       {choices.map(target => <button type="button" key={target} aria-pressed={target === composerProvider}
         disabled={disabled} onClick={() => {
-          if (target === composerProvider) { setExecutorSwitch(undefined); close(); }
+          if (target === composerProvider) { setExecutorSwitch(undefined); setSwitchAttachments(undefined); close(); }
           else void changeExecutor(target, close);
         }}>
         <ExecutorLogo provider={target} /><span>{providerName(target)}</span>
@@ -3464,25 +3644,29 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
       </button>)}
       {executorReason ? <p role="status">{executorReason}</p> : null}
       {executorIssue && executorIssue.session === selectedId ? <p role="alert">{executorIssue.message}</p> : null}
-      {picking && !executorReason ? <div className="conversation-executor-edit" role="group" aria-label={picking.advanced ? '编辑交接' : '选择访问权限'}>
-        {!picking.access || picking.advanced ? <p>{providerName(picking.provider)} · 访问权限</p> : null}
-        {!picking.access ? picking.access_options.map(access => <button key={access} type="button" disabled={disabled}
-          onClick={() => void changeExecutor(picking.provider, close, { access, advanced: picking.advanced })}>
+      {blockedAttachments && !executorReason ? <div className="conversation-executor-edit" role="group" aria-label="处理不兼容的附件">
+        <p>{selectedSkillReferences.length && blockedAttachments.target === 'acp.opencode'
+          ? '目标执行器无法使用草稿中的 Codex 技能或原有附件授权。' : '原有附件和文件授权无法用于这次切换。'}</p>
+        <button type="button" disabled={disabled}
+          onClick={() => void changeExecutor(blockedAttachments.target, close, { removeAttachments: true })}>
+          <span>移除不兼容项并切换</span>
+        </button>
+        <button type="button" disabled={disabled} onClick={() => {
+          setSwitchAttachments(undefined);
+          if (pendingExecutor) void changeExecutor(selected.runtime_provider, close);
+          else close();
+        }}>
+          <span>保留当前执行器</span>
+        </button>
+      </div> : null}
+      {picking && !executorReason ? <div className="conversation-executor-edit" role="group" aria-label="选择访问权限">
+        <p>{providerName(picking.provider)} · 访问权限</p>
+        {picking.access_options.map(access => <button key={access} type="button" disabled={disabled}
+          onClick={() => void changeExecutor(picking.provider, close, { access, removeAttachments: picking.removeAttachments })}>
           <span>{executionAccessLabel(access)}</span>
-        </button>) : null}
-        {picking.advanced ? <>
-          <label>交接记录<textarea value={picking.handoff} maxLength={6000} rows={3} disabled={disabled}
-            onChange={event => setExecutorSwitch({ ...picking, handoff: event.target.value })} /></label>
-          {picking.access ? <p>{executionAccessLabel(picking.access)}</p> : null}
-          {picking.access ? <button type="button" disabled={disabled} onClick={() => void changeExecutor(picking.provider, close, { save: true })}>
-            <span>保存交接</span>
-          </button> : null}
-        </> : null}
+        </button>)}
         <button type="button" disabled={disabled} onClick={() => setExecutorSwitch(undefined)}><span>取消</span></button>
-      </div> : !executorReason && choices.length > 1 ? <button type="button" disabled={disabled}
-        onClick={() => void changeExecutor(executorTarget, close, { advanced: true })}>
-        <span>编辑交接…</span>
-      </button> : null}
+      </div> : null}
     </>;
   }
   const commands = useConversationCommandMenu(
@@ -3815,24 +3999,31 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
     : turnFailure?.kind === 'model_unavailable' ? `已送达，执行失败。当前服务不支持${turnFailure.model ? `模型 ${turnFailure.model}` : '所选模型'}（HTTP ${turnFailure.http_status}）。请选择可用模型再发送。`
     : turnFailure?.kind === 'http_error' ? `已送达，执行服务返回 HTTP ${turnFailure.http_status}。`
     : '已送达，执行失败。可编辑原消息或发送新消息。';
-  const connectionStatus = uncheckedDelivery ? <><span>{missingSteerRequest === uncheckedDelivery.request_id ? '未找到这次追加的投递记录' : '有一项投递待核对'}</span>
+  const switchPendingDraft = uncheckedDelivery?.request_id === switchRequestForView ? uncheckedDelivery : undefined;
+  const switchFailureDetail = switchRecovery?.session === selectedId && switchRecovery?.receipt.request_id === recoverableDraft?.request_id
+    ? switchRecovery?.receipt.detail : undefined;
+  const switchUnknown = switchRequestForView && (switchReceipt
+    ? ['create_unknown', 'check_creation', 'delivery_unknown', 'outcome_unknown', 'not_tracked'].includes(switchReceipt.state)
+    : Boolean(executorReceipt || switchPendingDraft?.stoppedWaiting || queueNeedsReconciliation));
+  const switchDetailId = useId();
+  const switchRecoveryAction = switchUnknown ? <><span>{switchPendingDraft?.stoppedWaiting ? '原请求仍待核对，暂不发送'
+    : switchReceipt?.state === 'create_unknown' || executorReceipt ? '目标会话创建待核对'
+    : switchReceipt?.state === 'outcome_unknown' ? '首条消息的执行结果待核对' : '首条消息投递待核对'}</span>
+    <button type="button" className="btn btn-quiet" aria-expanded={openSwitchRecovery === switchRequestForView}
+      aria-controls={switchDetailId} onClick={() => setOpenSwitchRecovery(openSwitchRecovery === switchRequestForView ? undefined : switchRequestForView)}>
+      查看并处理
+    </button></> : null;
+  const connectionStatus = activeQuestion ? null : switchRecoveryAction || (uncheckedDelivery && !switchPendingDraft ? <><span>{missingSteerRequest === uncheckedDelivery.request_id ? '未找到这次追加的投递记录' : '有一项投递待核对'}</span>
     {missingSteerRequest === uncheckedDelivery.request_id
       ? <button className="btn" type="button" disabled={Boolean(busy)} onClick={() => void reconcilePending(uncheckedDelivery, true)}>恢复追加</button>
       : <button className="btn" type="button" disabled={Boolean(busy)} onClick={() => void reconcilePending(uncheckedDelivery)}>核对投递</button>}</>
     : stoppingCodexTurn ? <span><BusyIndicator />正在等待执行器确认停止</span>
     : activeQuestion ? null : waitingForInput ? <span><Shield size={14} aria-hidden="true" />此会话等待你处理{inputLabels.join('、')}，请在原客户端继续。</span>
-    : executorReceipt ? <><span>执行器连接待核对</span>
-      <button type="button" className="btn btn-quiet" disabled={Boolean(busy)} onClick={async () => {
-        setBusy('核对执行器连接');
-        try { await managedSessions.request(executorReceipt, true); }
-        catch (reason) { setIssue(managedError(reason)); }
-        finally { setRefresh(value => value + 1); setBusy(''); }
-      }}>核对执行器连接</button></>
     : nativeAuthRequired ? null
     : disconnected ? <><span>{nativeOutcomeUnknown ? turnFailureMessage : '连接待恢复，已保存的消息仍可查看。'}</span><button className="btn" type="button" disabled={Boolean(busy)} onClick={() => void reconnect()}>重新连接</button></>
     : readbackHealth?.session === selectedId && (readbackHealth?.statusFailed || readbackHealth?.eventsFailed)
       ? <span>暂时无法更新对话，正在恢复连接。</span>
-    : null;
+    : null);
   const urgentTurnFailure = nativeAuthRequired || nativeOutcomeUnknown;
   const showTurnFailure = Boolean(turnFailureMessage && !connectionStatus && !activeQuestion
     && (urgentTurnFailure || (!queueNeedsReconciliation && !recoverableDraft
@@ -3840,7 +4031,9 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
   const restoreSubmissionButton = recoverableDraft && !busy && !uncheckedDelivery && !activeQuestion && !connectionStatus
     && !queueNeedsReconciliation && !urgentTurnFailure
     ? <div className="conversation-composer-status needs-attention" role="status">
-      <span>原消息可以取回</span>
+      <span>{recoverableDraft.switchFailure === 'create_rejected' ? '目标会话未创建，原消息未送达'
+        : recoverableDraft.switchFailure === 'not_delivered' ? recoverableDraft.switchTargetActive
+          ? '执行器已切换，首条消息未送达' : '首条消息未送达' : '原消息可以取回'}</span>
       <button className="btn btn-quiet" type="button" onClick={() => restoreSubmission(recoverableDraft)}>取回原消息</button>
     </div> : draftCopy?.key.startsWith(`${activeTextDraftKey}:copy:`) && !busy && !uncheckedDelivery && !activeQuestion && !connectionStatus && !showTurnFailure && !queueNeedsReconciliation
     ? <div className="conversation-composer-status needs-attention" role="status">
@@ -3870,7 +4063,8 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
         </details> : null}
     </> : null}
   </section> : null;
-  const queuedItems = (queueState?.items ?? []).filter(item => ['queued','dispatching','delivery_unknown','failed'].includes(item.state)
+  const queuedItems = (queueState?.items ?? []).filter(item => item.request_id !== switchRequestForView
+    && ['queued','dispatching','delivery_unknown','failed'].includes(item.state)
     || item.native_command === 'compact' && item.state === 'accepted');
   const expandedQueue = Boolean(selectedId && expandedQueueSession === selectedId);
   const queuedRows = queuedItems.map((item, index) => ({ item, index }));
@@ -4450,9 +4644,34 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
           {turnFailureStatus}
           <p className="workspace-conversation-retired">此对话已删除。恢复后可继续。</p>
         </> : <form className="workspace-conversation-compose" onSubmit={event => { event.preventDefault(); void send(); }}>
-          {connectionStatus ? <div className={`conversation-composer-status${pendingDelivery || waitingForInput || disconnected ? ' needs-attention' : ''}`} role="status">{connectionStatus}</div> : null}
+          {connectionStatus ? <div className={`conversation-composer-status${pendingDelivery || firstSwitchRequest || waitingForInput || disconnected ? ' needs-attention' : ''}`} role="status">{connectionStatus}</div> : null}
+          {switchRecoveryAction && !activeQuestion && openSwitchRecovery === switchRequestForView && selectedId && switchRequestForView
+            ? <section className="conversation-switch-recovery" id={switchDetailId} aria-label="切换请求详情">
+              <p>会保留原请求。核对完成前，此会话暂停发送。</p>
+              {switchReceipt?.detail ? <details><summary>技术详情</summary><code>{switchReceipt.detail}</code></details> : null}
+              <div>
+                <button type="button" className="btn btn-quiet" disabled={Boolean(busy || switchChecking === switchRequestForView)} onClick={async () => {
+                  setSwitchChecking(switchRequestForView);
+                  try { await checkSwitchReceipt(selectedId, switchRequestForView, true); }
+                  catch (reason) {
+                    if (alive.current && currentConversation.current === selectedId) {
+                      setSwitchRecovery({ session: selectedId, receipt: { request_id: switchRequestForView,
+                        state: switchReceipt?.state ?? 'delivery_unknown', detail: managedError(reason).message } });
+                    }
+                  } finally { if (alive.current) setSwitchChecking(current => current === switchRequestForView ? undefined : current); }
+                }}>核对原请求</button>
+                {switchPendingDraft?.switchSubmission && !switchPendingDraft.stoppedWaiting ? <button type="button" className="btn btn-quiet"
+                  disabled={Boolean(busy)} onClick={() => {
+                    restoreSubmission(switchPendingDraft, true);
+                    setOpenSwitchRecovery(undefined);
+                  }}>结束等待并取回原稿</button> : null}
+              </div>
+            </section> : null}
           {turnFailureStatus}
           {restoreSubmissionButton}
+          {restoreSubmissionButton && switchFailureDetail ? <details className="conversation-switch-recovery">
+            <summary>技术详情</summary><code>{switchFailureDetail}</code>
+          </details> : null}
           {contextReadback && contextReadback.session === selectedId ? <div className="conversation-composer-status" role="status">
             <span>{contextReadback.text}</span>
             <button type="button" className="btn btn-icon" title="关闭上下文用量" aria-label="关闭上下文用量"
@@ -4669,7 +4888,7 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
             <div className="conversation-composer-models">
             {historyReady && !retired ? <ConversationToolbarMenu key={selectedId} label="上下文" icon={<ChartPie size={14} aria-hidden="true" />}
               kind="context" value="" onOpen={() => { setContextOpenFor(selectedId); void readContextFiles(); }}
-              onClose={() => setContextOpenFor(undefined)}>
+              onClose={() => { setContextOpenFor(undefined); setSwitchHandoff(undefined); }}>
               {close => <>
                 {contextOpenFor === selectedId && selectedId ? <ConversationUsage
                   key={`${selected.runtime_provider}:${selected.provider_session_id}`} session={selectedId}
@@ -4686,8 +4905,31 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
                       void resources.open({ path }, trigger).then(close, reason => setIssue(managedError(reason)));
                     }}><FileCode2 size={14} aria-hidden="true" /><span>{path}</span></button>)}
                 </> : null}
-                {executorOptions?.pending || readCompactionContext() ? <button type="button" className="conversation-toolbar-option"
-                  onClick={() => { close(); setHandoffCompaction(false); setHandoffBoundary(undefined); setHandoffSource(selected.session_id); }}>查看交接</button> : null}
+                {pendingExecutor ? switchHandoff && switchHandoff.session === selectedId ? <div className="conversation-executor-edit" role="group" aria-label="切换交接">
+                  {switchHandoff.busy ? <p role="status">正在读取交接…</p> : null}
+                  {switchHandoff.issue ? <p role="alert">{switchHandoff.issue}</p> : null}
+                  {switchHandoff.saved ? <>
+                    {switchHandoff.saved.through ? <p>本对话 · 截至事件 #{switchHandoff.saved.through}</p> : null}
+                    <textarea aria-label="交接内容" rows={5} maxLength={6000} value={switchHandoff.draft ?? switchHandoff.saved.handoff}
+                      readOnly={!switchHandoff.saved.editable || Boolean(firstSwitchRequest || pendingDelivery || switchHandoff.busy)}
+                      onChange={event => {
+                        const draft = event.target.value;
+                        setSwitchHandoff(current => current && { ...current, draft });
+                      }} />
+                    {switchHandoff.saved.editable && !firstSwitchRequest && !pendingDelivery ? <>
+                      <button type="button" className="conversation-toolbar-option" disabled={switchHandoff.busy || switchHandoff.draft === undefined
+                        || switchHandoff.draft === switchHandoff.saved.handoff}
+                        onClick={() => switchHandoff.saved && switchHandoff.draft !== undefined && void loadSwitchHandoff({
+                          handoff: switchHandoff.draft, selection_id: switchHandoff.saved.selection_id,
+                        })}>保存交接</button>
+                      {switchHandoff.saved.handoff ? <button type="button" className="conversation-toolbar-option" disabled={switchHandoff.busy}
+                        onClick={() => switchHandoff.saved && void loadSwitchHandoff({ handoff: '', selection_id: switchHandoff.saved.selection_id })}>不携带交接</button> : null}
+                    </> : null}
+                  </> : <button type="button" className="conversation-toolbar-option" disabled={switchHandoff.busy}
+                    onClick={() => void loadSwitchHandoff()}>重新读取</button>}
+                </div> : <button type="button" className="conversation-toolbar-option" onClick={() => void loadSwitchHandoff()}>查看交接</button>
+                  : readCompactionContext() ? <button type="button" className="conversation-toolbar-option"
+                    onClick={() => { close(); setHandoffCompaction(false); setHandoffBoundary(undefined); setHandoffSource(selected.session_id); }}>查看交接</button> : null}
               </>}
             </ConversationToolbarMenu> : null}
             {composerProvider === 'personal.codex' && selected.workspace_ref
@@ -4723,7 +4965,7 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
             {!retired && view.activeTurn && historyReady && capabilities?.supports_message_queue === true ? <button type="button" className="btn btn-icon conversation-queue-action" aria-label="加入队列" title="加入队列，当前轮次完成后发送" disabled={Boolean(busy) || Boolean(pendingDelivery) || (!draft.trim() && !hasSendableContext) || waitingForInput || imageBusy || imageDraftBlocksSend || Boolean(selectedGrant)} onClick={() => void send()}><ArrowUp size={16} aria-hidden="true" /></button> : null}
             {!retired && view.activeTurn && historyReady && canSteer && !stoppingCodexTurn ? <button type="button" className="btn conversation-composer-steer" disabled={Boolean(busy) || Boolean(pendingDelivery) || (!draft.trim() && !hasSendableContext) || waitingForInput || imageBusy || imageDraftBlocksSend || Boolean(selectedGrant) || Boolean(selectedImage) || hasDraftReferences} aria-label="追加到当前轮次" title={hasDraftReferences ? '含引用的消息可加入队列' : '追加到当前轮次'} onClick={() => void steer()}><CornerDownRight size={16} aria-hidden="true" /></button> : null}
           </div>
-          {!retired && view.activeTurn && historyReady ? <button type="button" className="workspace-conversation-send-action" aria-label={stoppingCodexTurn ? '正在停止' : nativeInterrupt ? '停止本轮' : '停止会话'} disabled={Boolean(busy) || stoppingCodexTurn} onClick={() => void stop()} title={commandsPossible ? '停止本轮生成；已启动命令可能继续运行' : nativeInterrupt ? '停止当前轮次' : '停止会话'}><Square size={16} fill="currentColor" aria-hidden="true" /></button> : <button type="submit" className="workspace-conversation-send-action" aria-label="发送" title="发送" disabled={retired || !historyReady || Boolean(busy) || executorChoosing || imageBusy || imageDraftBlocksSend || Boolean(pendingDelivery) || (!draft.trim() && !hasSendableContext) || waitingForInput || awaitingStart?.session === selectedId}><ArrowUp size={20} aria-hidden="true" /></button>}
+          {!retired && view.activeTurn && historyReady ? <button type="button" className="workspace-conversation-send-action" aria-label={stoppingCodexTurn ? '正在停止' : nativeInterrupt ? '停止本轮' : '停止会话'} disabled={Boolean(busy) || stoppingCodexTurn} onClick={() => void stop()} title={commandsPossible ? '停止本轮生成；已启动命令可能继续运行' : nativeInterrupt ? '停止当前轮次' : '停止会话'}><Square size={16} fill="currentColor" aria-hidden="true" /></button> : <button type="submit" className="workspace-conversation-send-action" aria-label="发送" title="发送" disabled={retired || !historyReady || Boolean(busy) || executorChoosing || imageBusy || imageDraftBlocksSend || Boolean(pendingDelivery || firstSwitchRequest || executorReceipt) || (!draft.trim() && !hasSendableContext) || waitingForInput || awaitingStart?.session === selectedId}><ArrowUp size={20} aria-hidden="true" /></button>}
           </ConversationComposerCard>
           {imageDraftFailed || imageDraftUnavailable ? <div className="workspace-conversation-compose-meta">
             <span role="alert" className="workspace-conversation-attachment-error">{imageDraftFailed ? '暂时无法读取图片草稿。' : '有图片草稿无法读取。请重试或移除该图片。'}</span>

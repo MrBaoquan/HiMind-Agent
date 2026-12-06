@@ -867,6 +867,11 @@
   justify-content: center;
   color: var(--text-muted);
 }
+.conversation-switch-recovery { padding: 8px 12px; color: var(--text-muted); font-size: var(--fs-meta); }
+.conversation-switch-recovery p { margin: 0 0 4px; }
+.conversation-switch-recovery > div { display: flex; flex-wrap: wrap; gap: 4px; }
+.conversation-switch-recovery code { overflow-wrap: anywhere; }
+
 .conversation-composer-models { display: flex; align-items: center; min-width: 0; gap: 2px; margin-inline-start: auto; }
 .conversation-composer-model-trigger > .conversation-model-compact-icon { display: none; }
 .conversation-composer-model-menu { min-width: 0; }

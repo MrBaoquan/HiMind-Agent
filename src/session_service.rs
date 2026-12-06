@@ -686,6 +686,14 @@ pub(crate) fn conversation_acp_command(
 }
 
 fn invoke_managed(operation: &str, input: &Value) -> Result<Value, Box<dyn std::error::Error>> {
+    invoke_managed_with_switch_handoff(operation, input, None)
+}
+
+fn invoke_managed_with_switch_handoff(
+    operation: &str,
+    input: &Value,
+    switch_handoff: Option<&str>,
+) -> Result<Value, Box<dyn std::error::Error>> {
     if matches!(
         operation,
         "managed_create"
@@ -996,6 +1004,7 @@ fn invoke_managed(operation: &str, input: &Value) -> Result<Value, Box<dyn std::
                 "image_grant_ids",
                 "file_grant_id",
                 "service_route",
+                "switch_handoff",
                 QUEUED_EXECUTION,
             ]
             .iter()
@@ -1077,6 +1086,20 @@ fn invoke_managed(operation: &str, input: &Value) -> Result<Value, Box<dyn std::
                 }
                 context[QUEUED_EXECUTION] =
                     json!({"native_model":{"model":model,"reasoning_effort":effort}});
+            }
+            if let Some(handoff) = switch_handoff.filter(|text| !text.is_empty()) {
+                if switch_executor::with_handoff(content, handoff)
+                    .chars()
+                    .count()
+                    > 32_000
+                {
+                    return Err("SESSION_SWITCH_HANDOFF_TOO_LONG".into());
+                }
+                let root = ledger
+                    .session_segment_root(&reference.session_id)?
+                    .ok_or("SESSION_SWITCH_BINDING_CHANGED")?;
+                context["switch_handoff"] =
+                    json!({"text":handoff,"history_revision":ledger.history_revision(&root)?});
             }
             requests::enqueue(
                 &ledger,

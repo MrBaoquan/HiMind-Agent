@@ -68,6 +68,16 @@ try {
   await button('Model B · route-b').click();
   assert.match(await trigger.innerText(), /Model B/);
   assert.equal(await page.getByRole('button', { name: '添加服务', exact: true }).count(), 0);
+  const context = page.locator('summary[aria-label="上下文"]');
+  await context.click();
+  await button('查看交接').click();
+  const handoff = page.getByRole('textbox', { name: '交接内容', exact: true });
+  await handoff.waitFor();
+  assert.equal(await handoff.inputValue(), '沿用项目筛选与构建约束。');
+  await handoff.fill('已核对交接：保持原只读约束。');
+  await button('保存交接').click();
+  await page.waitForFunction(() => JSON.parse(sessionStorage.getItem('fixture-executor-switch')).pending?.handoff === '已核对交接：保持原只读约束。');
+  await handoff.press('Escape');
   await textbox.fill('继续原对话');
   await page.reload({ waitUntil: 'domcontentloaded' });
   await waitProvider('acp.opencode');
@@ -89,6 +99,11 @@ try {
   await pick('Codex');
   await waitProvider('personal.codex');
   assert.equal(await access.count(), 0);
+  await context.click();
+  await button('查看交接').click();
+  await button('不携带交接').click();
+  await page.waitForFunction(() => JSON.parse(sessionStorage.getItem('fixture-executor-switch')).pending?.handoff === '');
+  await handoff.press('Escape');
   await textbox.fill('切回 Codex');
   await button('发送').click();
   await log.getByText('OpenCode → Codex', { exact: true }).waitFor();
@@ -103,12 +118,70 @@ try {
     backend: JSON.parse(localStorage.getItem('managed-conversation-browser-backend')),
   }));
   assert.equal(evidence.state.segments.length, 2);
+  assert.deepEqual(await page.evaluate(() => JSON.parse(sessionStorage.getItem('fixture-switch-handoffs'))), ['已核对交接：保持原只读约束。', '']);
   assert.equal(new Set(evidence.state.segments.map(row => row.native_session_id)).size, 2);
   const receipts = Object.values(evidence.backend.receipts);
   assert.equal(receipts.length, 2);
   assert.deepEqual([...new Set(receipts.map(row => row.session.session_id))], ['managed:workspace-preview']);
   assert.deepEqual([...new Set(receipts.map(row => row.session.workspace_ref))], ['C:/fixture/dashboard-web']);
   await page.screenshot({ path: resolve(runtime.directory, 'executor-boundaries.png') });
+
+  for (const scenario of ['create_unknown', 'delivery_unknown', 'not_delivered']) {
+    const isolated = await browser.newContext({ viewport: { width: 1280, height: 820 }, reducedMotion: 'reduce' });
+    const conversation = await isolated.newPage();
+    try {
+      await conversation.goto(url + '?shell-entry&workspace-preview&executor-switch', { waitUntil: 'domcontentloaded' });
+      const option = conversation.locator('summary[data-executor]');
+      const message = conversation.getByRole('textbox', { name: '消息', exact: true });
+      const send = conversation.getByRole('button', { name: '发送', exact: true });
+      await option.click();
+      await conversation.getByRole('group', { name: '执行器', exact: true }).getByRole('button', { name: 'OpenCode', exact: true }).click();
+      await conversation.getByRole('button', { name: '只读', exact: true }).click();
+      await conversation.waitForFunction(() => document.querySelector('summary[data-executor]')?.dataset.executor === 'acp.opencode');
+      await conversation.evaluate(scenario => sessionStorage.setItem('fixture-switch-failure', scenario), scenario);
+      await message.fill('原始首条消息');
+      await send.dblclick();
+      await conversation.waitForFunction(() => JSON.parse(sessionStorage.getItem('fixture-switch-attempts') || '[]').length === 1);
+      await message.fill('发送之后写的新草稿');
+      await conversation.evaluate(() => window.dispatchEvent(new Event('fixture-switch-finish-send')));
+      if (scenario === 'not_delivered') {
+        await conversation.getByText('首条消息未送达', { exact: true }).waitFor();
+        await conversation.getByRole('button', { name: '取回原消息', exact: true }).click();
+        assert.equal(await message.inputValue(), '发送之后写的新草稿\n\n原始首条消息');
+      } else {
+        const banner = conversation.getByText(scenario === 'create_unknown' ? '目标会话创建待核对' : '首条消息投递待核对', { exact: true });
+        await banner.waitFor();
+        assert.ok(await send.isDisabled());
+        await conversation.getByRole('button', { name: '查看并处理', exact: true }).click();
+        await conversation.getByRole('button', { name: '结束等待并取回原稿', exact: true }).click();
+        assert.equal(await message.inputValue(), '发送之后写的新草稿\n\n原始首条消息');
+        await conversation.reload({ waitUntil: 'domcontentloaded' });
+        await conversation.getByText('原请求仍待核对，暂不发送', { exact: true }).waitFor();
+        assert.equal(await message.inputValue(), '发送之后写的新草稿\n\n原始首条消息');
+        assert.ok(await send.isDisabled());
+        await conversation.getByRole('button', { name: '查看并处理', exact: true }).click();
+        await conversation.getByRole('button', { name: '核对原请求', exact: true }).click();
+        await conversation.waitForFunction(() => JSON.parse(sessionStorage.getItem('fixture-switch-checks') || '[]').some(row => row.reconcile));
+        assert.equal(await conversation.getByRole('button', { name: '结束等待并取回原稿', exact: true }).count(), 0);
+        await conversation.screenshot({ path: resolve(runtime.directory, scenario + '.png') });
+        if (scenario === 'create_unknown') {
+          await conversation.evaluate(() => sessionStorage.setItem('fixture-switch-late-creation', '1'));
+          await conversation.getByRole('button', { name: '核对原请求', exact: true }).click();
+          await conversation.getByText('原请求仍待核对，暂不发送', { exact: true }).waitFor({ state: 'hidden' });
+          await conversation.waitForFunction(() => !document.querySelector('button[aria-label="发送"]')?.disabled);
+          assert.equal(await message.inputValue(), '发送之后写的新草稿\n\n原始首条消息');
+        }
+      }
+      const proof = await conversation.evaluate(() => ({
+        attempts: JSON.parse(sessionStorage.getItem('fixture-switch-attempts') || '[]'),
+        checks: JSON.parse(sessionStorage.getItem('fixture-switch-checks') || '[]'),
+      }));
+      assert.equal(proof.attempts.length, 1);
+      assert.deepEqual([...new Set(proof.checks.map(row => row.request))], proof.attempts);
+    } finally {
+      await isolated.close();
+    }
+  }
 
   await page.goto(url + '?unified-entry&workspace-preview&target=work-item', { waitUntil: 'domcontentloaded' });
   await textbox.waitFor();
@@ -120,9 +193,11 @@ try {
 
   assert.deepEqual(failures, []);
   writeFileSync(resolve(runtime.directory, 'result.json'), JSON.stringify({
-    checks: ['failed preview preserves selection', 'stale status cannot undo cancellation', 'target model and provider are sent together', 'compatible selection completes with one pick', 'incompatible source requires explicit access', 'pending intent and draft survive reload', 'both directions keep app identity and workspace', 'segment boundaries and distinct receipts', 'handoff refreshes a newly registered workspace and opens the unsent draft', 'previous Codex terminal stays accessible after the OpenCode segment starts'],
+    checks: ['failed preview preserves selection', 'stale status cannot undo cancellation', 'target model and provider are sent together', 'compatible selection completes with one pick', 'incompatible source requires explicit access', 'pending intent and draft survive reload', 'both directions keep app identity and workspace', 'segment boundaries and distinct receipts', 'handoff refreshes a newly registered workspace and opens the unsent draft', 'previous Codex terminal stays accessible after the OpenCode segment starts',
+      'saved and excluded handoff is exactly what dispatch uses', 'uncertain creation and delivery survive reload with send protection',
+      'confirmed rejection restores without overwriting the next draft', 'double click and readback keep the original request identity', 'late proof safely unlocks the recovered draft without resubmitting'],
   }, null, 2));
-  console.log(JSON.stringify({ passed: true, groups: 10, evidence: runtime.directory }));
+  console.log(JSON.stringify({ passed: true, groups: 15, evidence: runtime.directory }));
 } catch (error) {
   await page.screenshot({ path: resolve(runtime.directory, 'failure.png') }).catch(() => {});
   throw error;

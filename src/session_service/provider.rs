@@ -257,7 +257,14 @@ pub(super) fn create(
     plugin_proposal: bool,
     route: Option<&super::service_routes::ServiceRoute>,
 ) -> Result<Created, String> {
-    create_bound(prepared, execution_access, plugin_proposal, route, None)
+    create_bound(
+        prepared,
+        execution_access,
+        plugin_proposal,
+        route,
+        None,
+        None,
+    )
 }
 
 pub(super) fn create_bound(
@@ -266,6 +273,7 @@ pub(super) fn create_bound(
     plugin_proposal: bool,
     route: Option<&super::service_routes::ServiceRoute>,
     expected: Option<&SessionExecutorBinding>,
+    switch_create_request: Option<&str>,
 ) -> Result<Created, String> {
     if route.is_some() && (plugin_proposal || !matches!(&prepared, Prepared::Codex(_))) {
         return Err("SESSION_AI_SERVICE_EXECUTOR_UNSUPPORTED".into());
@@ -279,7 +287,7 @@ pub(super) fn create_bound(
                     "create"
                 },
                 None,
-                &json!({"execution_access":execution_access}),
+                &json!({"execution_access":execution_access,"request_id":switch_create_request}),
             );
             request.service_route = route.cloned();
             request.expected_executor = expected.cloned();
@@ -318,7 +326,7 @@ pub(super) fn create_bound(
             let mut request = deepseek_request(
                 "create",
                 None,
-                &json!({"execution_access":execution_access}),
+                &json!({"execution_access":execution_access,"request_id":switch_create_request}),
             );
             request.expected_executor = expected.cloned();
             let value = runtime::deepseek_harness::call_for_instance(

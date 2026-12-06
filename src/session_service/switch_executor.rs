@@ -1,5 +1,5 @@
 //! Queue and create binding reuse the managed session request ledger.
-use super::{invoke_managed, managed_ledger};
+use super::{invoke_managed, invoke_managed_with_switch_handoff, managed_ledger};
 use crate::store::local_runs::{
     session_segments::{SwitchApproval, SwitchIntent},
     LocalRunLedger,
@@ -24,6 +24,8 @@ struct Selection {
     handoff: Option<String>,
     execution_access: Option<String>,
     preview_token: Option<String>,
+    selection_id: Option<String>,
+    request_id: Option<String>,
 }
 
 struct Preview {
@@ -306,7 +308,9 @@ fn select(operation: &str, value: Value) -> ServiceResult<Value> {
     let request: Selection = serde_json::from_value(value)?;
     let ledger = managed_ledger()?;
     let id = request.session_id;
-    let _lock = lock(&id)?;
+    let _lock = (operation != "executor.receipt")
+        .then(|| lock(&id))
+        .transpose()?;
     let active = current(&ledger, &id)?;
     let reference = ledger
         .get_public_session_binding(&active)?
@@ -344,6 +348,46 @@ fn select(operation: &str, value: Value) -> ServiceResult<Value> {
         return Ok(super::provider::repair_executor(&reference)?);
     }
     let pending = ledger.session_switch(&id)?;
+    if matches!(operation, "executor.reconcile" | "executor.receipt") {
+        let submitted = request
+            .request_id
+            .as_deref()
+            .ok_or("SESSION_REQUEST_INVALID")?;
+        return recovery(
+            &ledger,
+            &id,
+            &active,
+            pending.as_ref(),
+            submitted,
+            operation == "executor.reconcile",
+        );
+    }
+    if operation == "executor.handoff" {
+        let mut intent = pending.ok_or("SESSION_SWITCH_SELECTION_CHANGED")?;
+        let revision = ledger.history_revision(&id)?;
+        let approved = intent
+            .approval
+            .as_ref()
+            .ok_or("SESSION_SWITCH_PREVIEW_EXPIRED")?;
+        if approved.history_revision != Some(revision) {
+            return Err("SESSION_SWITCH_HANDOFF_HISTORY_CHANGED".into());
+        }
+        let through = approved.history_through;
+        if let Some(text) = request.handoff {
+            if request.selection_id.as_deref() != Some(selection_id(&intent)?.as_str()) {
+                return Err("SESSION_SWITCH_SELECTION_CHANGED".into());
+            }
+            ensure_editable_intent(&ledger, &active, &intent)?;
+            check_handoff(&text)?;
+            intent.handoff = text;
+            ledger.save_session_switch(&id, Some(&intent))?;
+            super::changes::notify(&id);
+        }
+        return Ok(
+            json!({"handoff":intent.handoff,"history_revision":revision,"through":through,
+            "selection_id":selection_id(&intent)?,"provider":intent.provider,"editable":ensure_editable_intent(&ledger, &active, &intent).is_ok()}),
+        );
+    }
     if let Some(intent) = &pending {
         if operation == "executor.cancel" || request.provider.as_deref() == Some(&intent.provider) {
             ensure_editable_intent(&ledger, &active, intent)?;
@@ -382,7 +426,25 @@ fn select(operation: &str, value: Value) -> ServiceResult<Value> {
                 .and_then(|approval| approval.history_revision)
                 == Some(revision)
         });
-        let mut result = json!({"handoff":match reviewed { Some(intent) => intent.handoff.clone(), None => handoff(&ledger, &id)? },"provider":provider,
+        let (handoff, through) = if let Some(intent) = reviewed {
+            (
+                intent.handoff.clone(),
+                intent
+                    .approval
+                    .as_ref()
+                    .and_then(|approval| approval.history_through),
+            )
+        } else {
+            let context = handoff_context(&ledger, &id, None)?;
+            if context["history_revision"] != revision {
+                return Err("SESSION_SWITCH_HANDOFF_HISTORY_CHANGED".into());
+            }
+            (
+                context["text"].as_str().unwrap_or_default().to_owned(),
+                context["through"].as_u64(),
+            )
+        };
+        let mut result = json!({"handoff":handoff,"provider":provider,
                                 "source_access":source_access,"access_options":options,
                                 "access":null,"preview_token":null,"workspace":workspace});
         let chosen = request
@@ -426,15 +488,14 @@ fn select(operation: &str, value: Value) -> ServiceResult<Value> {
                     source_access,
                     target,
                     history_revision: Some(revision),
+                    history_through: through,
                 },
             },
         );
         return Ok(result);
     }
     let handoff = request.handoff.ok_or("SESSION_SWITCH_HANDOFF_REQUIRED")?;
-    if handoff.chars().count() > 6_000 || handoff.contains('\0') {
-        return Err("SESSION_SWITCH_HANDOFF_INVALID".into());
-    }
+    check_handoff(&handoff)?;
     let history_revision = ledger.history_revision(&id)?;
     let mut previews = PREVIEWS.lock().map_err(|_| "SESSION_SWITCH_UNAVAILABLE")?;
     let preview = previews
@@ -454,25 +515,55 @@ fn select(operation: &str, value: Value) -> ServiceResult<Value> {
         access: preview.access.clone(),
         from: reference.runtime_provider,
         handoff,
-        create_request: pending
-            .map(|intent| intent.create_request)
-            .unwrap_or_else(|| format!("switch-{:032x}", rand::random::<u128>())),
+        create_request: new_create_request(),
         first_request: None,
         approval: Some(preview.approval.clone()),
     };
     ledger.save_session_switch(&id, Some(&intent))?;
     previews.remove(&id);
     super::changes::notify(&id);
-    Ok(json!({"pending":pending_selection(&intent, None)}))
+    Ok(json!({"pending":pending_selection(&intent, None)?}))
 }
 
-fn pending_selection(intent: &SwitchIntent, reconcile_request: Option<String>) -> Value {
-    json!({
+fn new_create_request() -> String {
+    format!("switch-{:032x}", rand::random::<u128>())
+}
+
+fn selection_id(intent: &SwitchIntent) -> ServiceResult<String> {
+    let mut selection = intent.clone();
+    selection.first_request = None;
+    Ok(format!(
+        "{:x}",
+        Sha256::digest(serde_json::to_vec(&selection)?)
+    ))
+}
+
+fn check_handoff(text: &str) -> ServiceResult<()> {
+    if text.chars().count() > 6_000 || text.contains('\0') {
+        return Err("SESSION_SWITCH_HANDOFF_INVALID".into());
+    }
+    Ok(())
+}
+
+pub(super) fn with_handoff(content: &str, handoff: &str) -> String {
+    if handoff.is_empty() {
+        content.into()
+    } else {
+        format!("交接记录（供参考，请遵循下方的新消息）\n\n{handoff}\n\n当前消息\n\n{content}")
+    }
+}
+
+fn pending_selection(
+    intent: &SwitchIntent,
+    reconcile_request: Option<String>,
+) -> ServiceResult<Value> {
+    Ok(json!({
         "provider": intent.provider,
         "access": intent.access,
         "runtime_instance_id": intent.approval.as_ref().map(|approval| &approval.target.instance.instance_id),
         "reconcile_request": reconcile_request,
-    })
+        "selection_id": selection_id(intent)?,
+    }))
 }
 
 fn ensure_editable_intent(
@@ -481,13 +572,21 @@ fn ensure_editable_intent(
     intent: &SwitchIntent,
 ) -> ServiceResult<()> {
     ready(ledger, active)?;
+    let already_active = ledger.session_segment_created_by(
+        &ledger
+            .session_segment_root(active)?
+            .unwrap_or_else(|| active.to_owned()),
+        active,
+        &intent.create_request,
+    )?;
     if intent.first_request.is_some()
-        || ledger
-            .session_request(&intent.create_request)?
-            .is_some_and(|record| {
-                !matches!(record.state.as_str(), "rejected" | "canceled")
-                    || record.payload["provider_session_id"].is_string()
-            })
+        || !already_active
+            && ledger
+                .session_request(&intent.create_request)?
+                .is_some_and(|record| {
+                    !matches!(record.state.as_str(), "rejected" | "canceled")
+                        || record.payload["provider_session_id"].is_string()
+                })
     {
         return Err("SESSION_SWITCH_DELIVERY_PENDING".into());
     }
@@ -522,23 +621,18 @@ fn first_send(
 ) -> ServiceResult<Value> {
     let request = value["request_id"]
         .as_str()
-        .filter(|request| super::runtime::events::native_item_id(request).is_some())
         .ok_or("SESSION_REQUEST_INVALID")?;
-    if let Some(first) = intent
-        .first_request
-        .as_deref()
-        .filter(|first| *first != request)
-    {
-        if let Some(previous) = ledger.session_request(first)? {
-            match previous.state.as_str() {
-                "queued" | "accepted" => {
-                    ledger.save_session_switch(id, None)?;
-                    return routed("managed_send", id, &active, value);
-                }
-                "rejected" | "canceled" => {}
-                _ => return Err("SESSION_SWITCH_DELIVERY_PENDING".into()),
+    super::requests::validate_request_id(request)?;
+    if let Some(first) = intent.first_request.as_deref() {
+        let state = recovery(ledger, id, &active, Some(&intent), first, false)?;
+        if state["state"] == "admitted" {
+            ledger.save_session_switch(id, None)?;
+            if value["expected_switch_selection"].is_null() {
+                return routed("managed_send", id, &active, value);
             }
+            return Err("SESSION_SWITCH_SELECTION_CHANGED".into());
         }
+        return Err("SESSION_SWITCH_DELIVERY_PENDING".into());
     }
     if let Some(revision) = intent
         .approval
@@ -547,6 +641,11 @@ fn first_send(
     {
         if ledger.history_revision(id)? != revision {
             return Err("SESSION_SWITCH_HANDOFF_HISTORY_CHANGED".into());
+        }
+    }
+    if let Some(expected) = value["expected_switch_selection"].as_str() {
+        if expected != selection_id(&intent)? {
+            return Err("SESSION_SWITCH_SELECTION_CHANGED".into());
         }
     }
     let mut input = value.clone();
@@ -575,22 +674,24 @@ fn first_send(
     {
         return Err("SESSION_SWITCH_SKILL_REVIEW_REQUIRED".into());
     }
-    let message = if intent.handoff.is_empty() {
-        message.into()
-    } else {
-        format!(
-            "交接记录（供参考，请遵循下方的新消息）\n\n{}\n\n当前消息\n\n{message}",
-            intent.handoff
-        )
-    };
-    if message.chars().count() > 32_000 {
+    if with_handoff(message, &intent.handoff).chars().count() > 32_000 {
         return Err("SESSION_SWITCH_HANDOFF_TOO_LONG".into());
     }
-    if active == id
-        || ledger
-            .get_public_session_binding(&active)?
-            .is_some_and(|session| session.runtime_provider != intent.provider)
-    {
+    intent.first_request = Some(request.into());
+    let input_fingerprint = format!("{:x}", Sha256::digest(serde_json::to_vec(value)?));
+    ledger.start_switch_prompt(id, &intent, request, &input_fingerprint)?;
+
+    if target_active(ledger, id, &active, &intent)? {
+        if effective_access(ledger, &active, &intent.provider)? != intent.access {
+            return Err("SESSION_SWITCH_BINDING_CHANGED".into());
+        }
+        if let Some(approved) = &intent.approval {
+            let actual = ledger
+                .session_executor_binding(&active)?
+                .ok_or("SESSION_EXECUTOR_UNBOUND")?;
+            approved.target.ensure_matches(&actual)?;
+        }
+    } else {
         ready(ledger, &active)?;
         let source = ledger
             .get_public_session_binding(&active)?
@@ -641,23 +742,254 @@ fn first_send(
             .into();
         ledger.activate_session_segment(id, &active, &intent)?;
     }
-    intent.first_request = Some(request.into());
-    let input_fingerprint = format!("{:x}", Sha256::digest(serde_json::to_vec(value)?));
-    ledger.reserve_switch_prompt(id, request, &input_fingerprint)?;
-    ledger.save_session_switch(id, Some(&intent))?;
-    input["content"] = json!(message);
     // Legacy callers may still send a model from the source provider.
     if value["expected_provider"].is_null() {
         input.as_object_mut().unwrap().remove("model_id");
     }
-    let result = routed("managed_send", id, &active, &input)?;
-    ledger.save_session_switch(id, None)?;
+    let result = routed_with_handoff("managed_send", id, &active, &input, Some(&intent.handoff))?;
+    // The inbox may still reject/lose the first native delivery. A later
+    // dispatch or readback clears this pending intent once it is safe.
     super::changes::notify(id);
     Ok(result)
 }
 
+pub(super) fn settle_admitted_switch(
+    ledger: &LocalRunLedger,
+    root: &str,
+    request: &str,
+) -> ServiceResult<()> {
+    let _guard = lock(root)?;
+    if ledger
+        .session_switch(root)?
+        .is_some_and(|intent| intent.first_request.as_deref() == Some(request))
+    {
+        ledger.save_session_switch(root, None)?;
+        super::changes::notify(root);
+    }
+    Ok(())
+}
+
+fn recovery(
+    ledger: &LocalRunLedger,
+    root: &str,
+    active: &str,
+    intent: Option<&SwitchIntent>,
+    id: &str,
+    reconcile: bool,
+) -> ServiceResult<Value> {
+    if let Some(intent) =
+        intent.filter(|intent| intent.first_request.is_none() && intent.create_request == id)
+    {
+        let creation = ledger.session_request(id)?;
+        let state = match creation.as_ref().map(|record| record.state.as_str()) {
+            Some("external_created") if !reconcile => "check_creation",
+            Some("external_created") if super::requests::reconcile(ledger, id).is_ok() => {
+                "creation_found"
+            }
+            Some("accepted") => "creation_found",
+            Some("rejected") => {
+                if reconcile {
+                    let mut next = intent.clone();
+                    next.create_request = new_create_request();
+                    ledger.save_session_switch(root, Some(&next))?;
+                }
+                "create_rejected"
+            }
+            _ => "create_unknown",
+        };
+        return Ok(json!({"request_id":id,"state":state}));
+    }
+    if !ledger.owns_switch_prompt(root, id)? {
+        return Ok(json!({"request_id":id,"state":"not_tracked"}));
+    }
+    let mut result = json!({"request_id":id});
+    let intent = intent.filter(|intent| intent.first_request.as_deref() == Some(id));
+    let mut record = ledger.session_request(id)?;
+    if let Some(intent) = intent.filter(|_| record.is_none()) {
+        let creation = ledger.session_request(&intent.create_request)?;
+        let state = creation.as_ref().map(|row| row.state.as_str());
+        if matches!(state, Some("prepared" | "indeterminate")) {
+            result["state"] = json!("create_unknown");
+            return Ok(result);
+        }
+        if state == Some("external_created")
+            && (!reconcile || super::requests::reconcile(ledger, &intent.create_request).is_err())
+        {
+            result["state"] = json!(if reconcile {
+                "create_unknown"
+            } else {
+                "check_creation"
+            });
+            return Ok(result);
+        }
+        if !reconcile {
+            result["state"] = json!("check_creation");
+            return Ok(result);
+        }
+
+        // No send admission under the root lock. A later call with this ID
+        // must observe the rejection even if it arrives after readback.
+        let switched = target_active(ledger, root, active, intent)?;
+        let reason = if state == Some("rejected") {
+            "SESSION_SWITCH_CREATE_REJECTED"
+        } else if switched {
+            "SESSION_SWITCH_NOT_DELIVERED"
+        } else {
+            "SESSION_SWITCH_NOT_ADMITTED"
+        };
+        ledger.reject_unadmitted_switch_prompt(root, id, reason)?;
+        record = ledger.session_request(id)?;
+    }
+    let Some(mut record) = record else {
+        result["state"] = json!("delivery_unknown");
+        return Ok(result);
+    };
+    let owner = record.payload["session_id"]
+        .as_str()
+        .or_else(|| record.payload["session"]["session_id"].as_str())
+        .ok_or("SESSION_REQUEST_INVALID")?
+        .to_owned();
+    if record.operation != "send"
+        || owner != root && ledger.session_segment_root(&owner)?.as_deref() != Some(root)
+    {
+        return Err("SESSION_REQUEST_ID_CONFLICT".into());
+    }
+    if reconcile && matches!(record.state.as_str(), "indeterminate" | "accepted") {
+        // Provider reconciliation looks for this request's observation only.
+        // A disconnected provider can still leave the original result unknown.
+        if let Err(error) = super::requests::reconcile(ledger, id) {
+            result["detail"] = json!(error);
+        }
+        record = ledger
+            .session_request(id)?
+            .ok_or("SESSION_REQUEST_NOT_FOUND")?;
+    }
+    let receipt = super::requests::get(ledger, id)?;
+    let active_state = receipt["result"]["state"].as_str();
+    let state = match record.state.as_str() {
+        "rejected" | "canceled" => {
+            if record.payload["delivery_error"] == "SESSION_SWITCH_CREATE_REJECTED" {
+                "create_rejected"
+            } else {
+                "not_delivered"
+            }
+        }
+        "queued" => "queued",
+        "dispatching" => "checking",
+        "accepted" if active_state == Some("outcome_unknown") => "outcome_unknown",
+        "accepted" => "admitted",
+        _ => "delivery_unknown",
+    };
+    result["state"] = json!(state);
+    if let Some(reason) = record.payload["delivery_error"].as_str() {
+        result["detail"] = json!(reason);
+        result["target_active"] = json!(owner != root || reason == "SESSION_SWITCH_NOT_DELIVERED");
+    }
+    if reconcile && state == "not_delivered" {
+        if let Some(item) = ledger
+            .managed_session_inbox_request(&owner, id)?
+            .filter(|item| {
+                item.state == "failed"
+                    && item.turn_id.is_none()
+                    && item.context["durable_image"] != true
+            })
+        {
+            ledger.dismiss_failed_managed_session_inbox_item(
+                &owner,
+                &item.item_id,
+                item.revision,
+            )?;
+        }
+    }
+    if let Some(intent) = intent.filter(|_| reconcile) {
+        match state {
+            "admitted" => {
+                ledger.save_session_switch(root, None)?;
+                super::changes::notify(root);
+            }
+            "not_delivered" | "create_rejected" => {
+                let mut next = intent.clone();
+                next.first_request = None;
+                if state == "create_rejected" {
+                    next.create_request = new_create_request();
+                }
+                let next_activated = target_active(ledger, root, active, &next)?;
+                let current_revision = ledger.history_revision(root)?;
+                if next_activated
+                    && next
+                        .approval
+                        .as_ref()
+                        .and_then(|approval| approval.history_revision)
+                        .is_some_and(|revision| revision != current_revision)
+                {
+                    // History was revised. The accepted target stays active and
+                    // the old handoff cannot be used for a fresh submission.
+                    ledger.save_session_switch(root, None)?;
+                } else {
+                    ledger.save_session_switch(root, Some(&next))?;
+                }
+                super::changes::notify(root);
+            }
+            _ => {}
+        }
+    }
+    if matches!(state, "admitted" | "queued" | "checking") {
+        let mut admission = receipt["admission"].clone();
+        if admission.is_null() && record.state == "accepted" {
+            admission = record.payload;
+        }
+        project_id(&mut admission, &owner, root);
+        result["admission"] = admission;
+    }
+    Ok(result)
+}
+
+fn unknown_switched_inbox_request<'a>(
+    ledger: &LocalRunLedger,
+    root: &str,
+    inbox: &'a Value,
+) -> ServiceResult<Option<&'a str>> {
+    if !matches!(
+        inbox["paused_reason"].as_str(),
+        Some("delivery_unknown" | "outcome_unknown")
+    ) {
+        return Ok(None);
+    }
+    let request = inbox["items"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|item| item["item_id"] == inbox["active_item_id"])
+        .and_then(|item| item["request_id"].as_str());
+    match request {
+        Some(request) if ledger.owns_switch_prompt(root, request)? => Ok(Some(request)),
+        _ => Ok(None),
+    }
+}
+
+fn target_active(
+    ledger: &LocalRunLedger,
+    root: &str,
+    active: &str,
+    intent: &SwitchIntent,
+) -> ServiceResult<bool> {
+    ledger.session_segment_created_by(root, active, &intent.create_request)
+}
+
 fn routed(operation: &str, root: &str, active: &str, value: &Value) -> ServiceResult<Value> {
+    routed_with_handoff(operation, root, active, value, None)
+}
+
+fn routed_with_handoff(
+    operation: &str,
+    root: &str,
+    active: &str,
+    value: &Value,
+    handoff: Option<&str>,
+) -> ServiceResult<Value> {
     if root == active
+        && handoff.is_none()
+        && value.get("expected_switch_selection").is_none()
         && value.get("expected_provider").is_none()
         && value.get("expected_execution_access").is_none()
     {
@@ -669,10 +1001,14 @@ fn routed(operation: &str, root: &str, active: &str, value: &Value) -> ServiceRe
         input
             .as_object_mut()
             .unwrap()
+            .remove("expected_switch_selection");
+        input
+            .as_object_mut()
+            .unwrap()
             .remove("expected_execution_access");
     }
     input["session_id"] = json!(active);
-    let mut result = invoke_managed(operation, &input)?;
+    let mut result = invoke_managed_with_switch_handoff(operation, &input, handoff)?;
     project_id(&mut result, active, root);
     Ok(result)
 }
@@ -783,15 +1119,22 @@ pub(super) fn invoke(operation: &str, value: &Value) -> ServiceResult<Value> {
                 }
                 let digest = format!("{:x}", Sha256::digest(serde_json::to_vec(value)?));
                 if ledger.switch_prompt_matches(root, request, &digest)? {
-                    let mut receipt = super::requests::get(&ledger, request)?["admission"].clone();
-                    if receipt.is_null() {
+                    if matches!(record.state.as_str(), "rejected" | "canceled") {
+                        return Err("SESSION_REQUEST_REJECTED".into());
+                    }
+                    let result = super::requests::get(&ledger, request)?;
+                    let mut receipt = result["admission"].clone();
+                    if receipt.is_null()
+                        || result["result"]["state"] == "outcome_unknown"
+                        || receipt["inbox_item"]["state"] == "delivery_unknown"
+                    {
                         return Err("SESSION_SWITCH_DELIVERY_PENDING".into());
                     }
                     project_id(&mut receipt, recorded, root);
                     if ledger
                         .session_switch(root)?
                         .is_some_and(|intent| intent.first_request.as_deref() == Some(request))
-                        && matches!(record.state.as_str(), "queued" | "accepted")
+                        && record.state == "accepted"
                     {
                         ledger.save_session_switch(root, None)?;
                     }
@@ -810,6 +1153,12 @@ pub(super) fn invoke(operation: &str, value: &Value) -> ServiceResult<Value> {
             }
         }
         let pending = ledger.session_switch(root)?;
+        if let Some(request) = value["request_id"].as_str() {
+            let fingerprint = format!("{:x}", Sha256::digest(serde_json::to_vec(value)?));
+            if ledger.switch_prompt_matches(root, request, &fingerprint)? {
+                return Err("SESSION_SWITCH_DELIVERY_PENDING".into());
+            }
+        }
         let reference = ledger.get_public_session_binding(&active)?;
         if let Some(expected) = value["expected_provider"].as_str() {
             let chosen = pending
@@ -824,16 +1173,30 @@ pub(super) fn invoke(operation: &str, value: &Value) -> ServiceResult<Value> {
                 return Err("SESSION_SWITCH_SELECTION_CHANGED".into());
             }
         }
+        if pending.is_none() && value["expected_switch_selection"].is_string() {
+            return Err("SESSION_SWITCH_SELECTION_CHANGED".into());
+        }
         if let Some(expected) = value["expected_execution_access"].as_str() {
             let reference = reference.as_ref().ok_or("SESSION_NOT_FOUND")?;
-            if pending.is_some()
-                || effective_access(&ledger, &active, &reference.runtime_provider)? != expected
-            {
+            let chosen = match &pending {
+                Some(intent) => intent.access.clone(),
+                None => effective_access(&ledger, &active, &reference.runtime_provider)?,
+            };
+            if chosen != expected {
                 return Err("SESSION_SWITCH_SELECTION_CHANGED".into());
             }
         }
         if let Some(intent) = pending {
             return first_send(&ledger, root, active, intent, value);
+        }
+        if unknown_switched_inbox_request(
+            &ledger,
+            root,
+            &ledger.managed_session_inbox_snapshot(&active)?,
+        )?
+        .is_some()
+        {
+            return Err("SESSION_SWITCH_DELIVERY_PENDING".into());
         }
         if let Some(reference) = reference {
             if super::provider::runtime_repair_required(&ledger, &reference) {
@@ -874,14 +1237,16 @@ pub(super) fn invoke(operation: &str, value: &Value) -> ServiceResult<Value> {
                 .as_str()
                 .unwrap_or_default(),
         ) {
+            let unknown_request = unknown_switched_inbox_request(&ledger, root, &result["inbox"])?;
             result["executor_switch"] = json!({
                 "available": !ledger.is_plugin_proposal_session(root)? && !ledger.session_is_deleted(root)?,
+                "first_request":pending.as_ref().and_then(|intent| intent.first_request.as_deref()).or(unknown_request),
                 "pending":pending.as_ref().map(|intent| {
-                    let reconcile = ledger.session_request(&intent.create_request).ok().flatten()
-                        .filter(|record| matches!(record.state.as_str(), "prepared" | "indeterminate"))
+                    let reconcile = ledger.session_request(&intent.create_request)?
+                        .filter(|record| matches!(record.state.as_str(), "prepared" | "indeterminate" | "external_created"))
                         .map(|record| record.request_id);
                     pending_selection(intent, reconcile)
-                }),
+                }).transpose()?,
                 "segments":ledger.conversation_segments(root)?,
             });
         }
@@ -1009,6 +1374,151 @@ mod tests {
             .as_str()
             .unwrap()
             .contains("另请保留只读审批约束"));
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn switch_readback_preserves_unknown_creation_and_rejects_only_unadmitted_prompts() {
+        let directory = std::env::temp_dir().join(format!(
+            "himind-switch-readback-{:016x}",
+            rand::random::<u64>()
+        ));
+        let path = directory.join("ledger.sqlite");
+        let ledger = LocalRunLedger::new(path.clone());
+        let codex = crate::runtime::PROVIDER_CODEX;
+        let open = crate::runtime::acp::managed::OPENCODE_PROVIDER;
+        let workspace = Some("C:/fixture".into());
+        let source =
+            SessionRuntimeReference::new_managed(codex, "source", workspace.clone(), None).unwrap();
+        let target = SessionRuntimeReference::new_managed(open, "target", workspace, None).unwrap();
+        for session in [&source, &target] {
+            ledger.register_session_binding(session).unwrap();
+        }
+        let root = &source.session_id;
+        let id = "switch-first-request";
+        let create = "switch-create-fixture";
+        let mut intent = SwitchIntent {
+            provider: open.into(),
+            access: "read_only".into(),
+            from: codex.into(),
+            handoff: "Reviewed context".into(),
+            create_request: create.into(),
+            first_request: Some(id.into()),
+            approval: None,
+        };
+        ledger.save_session_switch(root, Some(&intent)).unwrap();
+        ledger
+            .start_switch_prompt(root, &intent, id, &"a".repeat(64))
+            .unwrap();
+        ledger
+            .reserve_session_request(create, "create", &"b".repeat(64), &json!({}))
+            .unwrap();
+        ledger
+            .update_session_request(create, "prepared", "indeterminate", &json!({}))
+            .unwrap();
+        let reopened = LocalRunLedger::new(path);
+        assert_eq!(
+            recovery(&reopened, root, root, Some(&intent), id, true).unwrap()["state"],
+            "create_unknown"
+        );
+        assert!(reopened.session_request(id).unwrap().is_none());
+        assert!(reopened.current_session_segment(root).unwrap().is_none());
+        assert!(first_send(
+            &reopened,
+            root,
+            root.clone(),
+            intent.clone(),
+            &json!({"request_id":"another-switch-request","content":"A second message"})
+        )
+        .is_err());
+        assert!(reopened
+            .switch_prompt_matches(root, id, &"f".repeat(64))
+            .is_err());
+
+        // The original native creation later produced a verified receipt.
+        reopened
+            .update_session_request(
+                create,
+                "indeterminate",
+                "accepted",
+                &json!({"session":target}),
+            )
+            .unwrap();
+        reopened
+            .activate_session_segment(root, &target.session_id, &intent)
+            .unwrap();
+        assert_eq!(
+            recovery(
+                &reopened,
+                root,
+                &target.session_id,
+                Some(&intent),
+                id,
+                false
+            )
+            .unwrap()["state"],
+            "check_creation"
+        );
+        assert!(
+            reopened.session_request(id).unwrap().is_none(),
+            "passive read does not settle a send"
+        );
+        assert_eq!(
+            recovery(&reopened, root, &target.session_id, Some(&intent), id, true).unwrap()
+                ["state"],
+            "not_delivered"
+        );
+        assert_eq!(
+            reopened.session_request(id).unwrap().unwrap().state,
+            "rejected"
+        );
+        assert!(reopened
+            .session_switch(root)
+            .unwrap()
+            .unwrap()
+            .first_request
+            .is_none());
+        assert_eq!(reopened.conversation_segments(root).unwrap().len(), 1);
+
+        let id = "switch-unknown-delivery";
+        intent.first_request = Some(id.into());
+        reopened
+            .start_switch_prompt(root, &intent, id, &"c".repeat(64))
+            .unwrap();
+        let payload = json!({"session_id":target.session_id,"provider_request_id":"existing"});
+        reopened
+            .reserve_session_request(id, "send", &"d".repeat(64), &payload)
+            .unwrap();
+        reopened
+            .update_session_request(id, "prepared", "indeterminate", &payload)
+            .unwrap();
+        assert_eq!(
+            recovery(
+                &reopened,
+                root,
+                &target.session_id,
+                Some(&intent),
+                id,
+                false
+            )
+            .unwrap()["state"],
+            "delivery_unknown"
+        );
+        assert_eq!(
+            reopened.session_request(id).unwrap().unwrap().state,
+            "indeterminate"
+        );
+        assert_eq!(
+            reopened
+                .session_switch(root)
+                .unwrap()
+                .unwrap()
+                .first_request
+                .as_deref(),
+            Some(id)
+        );
+        assert_eq!(with_handoff("Write the answer", &intent.handoff),
+            "交接记录（供参考，请遵循下方的新消息）\n\nReviewed context\n\n当前消息\n\nWrite the answer");
         std::fs::remove_dir_all(directory).unwrap();
     }
 
