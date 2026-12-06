@@ -225,11 +225,13 @@ try {
     sessionStorage.setItem('fixture-native-interrupt', 'false');
   });
   await unknown.page.reload();
-  await unknown.page.getByText('连接中断，结果未知。核对文件和工具结果后再续聊。', { exact: true }).waitFor();
-  assert.equal(await unknown.page.getByRole('button', { name: '重新连接', exact: true }).count(), 1);
+  await unknown.page.getByText('执行结果待核对', { exact: true }).waitFor();
+  assert.equal(await unknown.page.getByRole('button', { name: '查看并处理', exact: true }).count(), 1);
   assert.equal(await unknown.page.getByText('连接待恢复，已保存的消息仍可查看。', {exact:true}).count(), 0);
   assert.equal(await unknown.page.getByRole('region', {name:'本轮失败', exact:true}).count(), 0);
   assert.equal(await unknown.page.getByRole('button', { name: '编辑为新消息', exact: true }).count(), 0);
+  await unknown.page.getByRole('button', { name: '查看并处理', exact: true }).click();
+  await unknown.page.getByRole('region', { name: '会话恢复', exact: true }).getByRole('button', { name: '核对原请求', exact: true }).waitFor();
   cases.push('unknown-native-outcome-has-no-retry-shortcut');
 
   const delayed = await failedFixture('retry-delayed=1');

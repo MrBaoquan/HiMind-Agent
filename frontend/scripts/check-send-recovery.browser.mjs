@@ -87,11 +87,20 @@ try {
   assert.equal(await button(page, '继续队列').count(), 0);
   assert.equal(await button(page, '用当前模型重试').count(), 0);
   assert.equal(await button(page, '移除失败消息').count(), 0);
+  await button(page, '查看并处理').click();
   await button(page, '核对原请求').click();
-  assert.deepEqual(await page.evaluate(() => JSON.parse(sessionStorage.getItem('fixture-request-reads'))),
+  assert.deepEqual(await page.evaluate(() => JSON.parse(sessionStorage.getItem('fixture-request-reads')).filter(call => call.reconcile)),
     [{ id: 'previous-request', reconcile: true }]);
   assert.equal((await ledger(page)).inbox[0].state, 'delivery_unknown');
-  checks.push('unknown delivery offers reconciliation only and leaves the original attempt intact');
+  await textbox(page).fill('隔离的后续草稿');
+  assert.equal(await button(page, '发送').isDisabled(), true);
+  await button(page, '移到已删除').click();
+  await button(page, '确认移到已删除').click();
+  await page.getByText('已移到「已删除」。原请求和草稿仍可恢复。', { exact: true }).waitFor();
+  const deleted = await ledger(page);
+  assert.equal(deleted.inbox[0].state, 'delivery_unknown');
+  assert.equal(deleted.organization[deleted.inbox[0].session_id].deleted, true);
+  checks.push('unknown delivery can be checked and moved to deleted without resending or settling the attempt');
   await page.close();
 
   await open('image', 390);

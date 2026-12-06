@@ -1291,6 +1291,71 @@ pub(crate) fn desktop_preview(
     Ok(runtime::preview::live(&reference.session_id, known))
 }
 
+pub(crate) fn desktop_delete_unresolved_session(input: Value) -> Result<Value, String> {
+    fn delete(input: Value) -> Result<Value, Box<dyn std::error::Error>> {
+        let request: ManagedGetRequest = serde_json::from_value(input)?;
+        let id = request.session_id;
+        let ledger = managed_ledger()?;
+        let _lock = switch_executor::lock(&id)?;
+        let root = managed_reference(&id)?;
+        if ledger.session_segment_root(&id)?.is_some() || ledger.is_plugin_proposal_session(&id)? {
+            return Err("SESSION_NOT_FOUND".into());
+        }
+        if ledger.session_is_deleted(&id)? {
+            return Ok(json!({"session_id":id,"deleted":true}));
+        }
+        let workspace = root
+            .workspace_ref
+            .as_deref()
+            .ok_or("SESSION_WORKSPACE_REQUIRED")?;
+        let scope = ledger.conversation_session_ids(&id)?;
+        let leases = crate::workspace_lease::list(&json!({}))?;
+        for lease in leases["leases"]
+            .as_array()
+            .ok_or("SESSION_RECOVERY_ACTIVITY_UNCONFIRMED")?
+        {
+            let owner = lease["owner_session"].as_str().unwrap_or_default();
+            if scope.iter().any(|session| owner == session) {
+                return Err("SESSION_RECOVERY_LEASE".into());
+            }
+        }
+        for session in scope {
+            let reference = managed_reference(&session)?;
+            let state = ledger.session_turn_state(&session)?;
+            if state["active_turn"] != "" {
+                return Err("SESSION_RECOVERY_ACTIVE".into());
+            }
+            if pending_input::read(&reference).is_some_and(|input| !input.is_empty()) {
+                return Err("SESSION_RECOVERY_ACTIVE".into());
+            }
+            if provider::owner_available(&reference) {
+                let observed = provider::reconcile(&ledger, &reference)
+                    .map_err(|_| "SESSION_RECOVERY_ACTIVITY_UNCONFIRMED")?;
+                if observed["live"] != false {
+                    return Err("SESSION_RECOVERY_ACTIVE".into());
+                }
+            }
+        }
+        if runtime::controller::is_available(crate::runtime::PROVIDER_CODEX, workspace)
+            && !ledger.codex_conversation_segments(&id)?.is_empty()
+        {
+            let background = runtime::codex::conversation_background_terminals(workspace, &id)
+                .map_err(|_| "SESSION_RECOVERY_ACTIVITY_UNCONFIRMED")?;
+            if !background["groups"]
+                .as_array()
+                .ok_or("SESSION_RECOVERY_ACTIVITY_UNCONFIRMED")?
+                .is_empty()
+            {
+                return Err("SESSION_RECOVERY_BACKGROUND".into());
+            }
+        }
+        ledger.delete_unresolved_session(&id)?;
+        changes::notify(&id);
+        Ok(json!({"session_id":id,"deleted":true}))
+    }
+    delete(input).map_err(|error| error.to_string())
+}
+
 pub(crate) fn desktop_background_activity(input: Value, stop: bool) -> Result<Value, String> {
     #[derive(serde::Deserialize)]
     #[serde(deny_unknown_fields)]

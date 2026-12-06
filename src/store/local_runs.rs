@@ -56,10 +56,10 @@ pub(crate) use session_requests::SessionRequestRecord;
 pub(crate) mod channel_bindings;
 #[cfg(test)]
 mod channel_migration_tests;
-mod channel_workflow;
 pub(crate) mod channel_records;
 pub(crate) mod channel_session_profiles;
 pub(crate) mod channel_work_queue;
+mod channel_workflow;
 pub(crate) mod channel_workspace_grants;
 pub(crate) mod managed_session_inbox;
 mod personal_chat_selection;
@@ -2215,6 +2215,12 @@ fn initialize_schema(connection: &Connection) -> Result<(), Box<dyn Error>> {
             ON managed_session_organization(session_id) WHERE archived=1;
          CREATE TABLE IF NOT EXISTS managed_session_deletions(
             session_id TEXT PRIMARY KEY REFERENCES managed_sessions(session_id) ON DELETE CASCADE
+         );
+         CREATE TABLE IF NOT EXISTS managed_session_recovery_deletion_log(
+            session_id TEXT NOT NULL REFERENCES managed_sessions(session_id) ON DELETE CASCADE,
+            deleted_at_ms INTEGER NOT NULL,
+            reason TEXT NOT NULL,
+            PRIMARY KEY(session_id,deleted_at_ms)
          );
          CREATE TABLE IF NOT EXISTS managed_session_side_chats(
             session_id TEXT PRIMARY KEY REFERENCES managed_sessions(session_id) ON DELETE CASCADE,

@@ -510,6 +510,8 @@ export const managedSessions = {
     { state: 'free' | 'occupied' } | { state: 'conversation'; session: ManagedSession } | { state: 'mission'; mission_id: string; title: string }
   >('workspace.writer', { session_id }),
   reconcile: (session_id: string) => call<{ reconciliation?: { native_session_verified?: boolean } }>('reconcile', { session_id }),
+  deleteUnresolved: (session_id: string) =>
+    call<{ session_id: string; deleted: boolean }>('recovery.delete', { session_id }),
   interrupt: (session_id: string, expected_turn_id?: string) => call<unknown>('interrupt', { session_id, expected_turn_id }),
   request: (request_id: string, reconcile = false) => call<ManagedRequestState>(reconcile ? 'request.reconcile' : 'request.get', { request_id }),
 };

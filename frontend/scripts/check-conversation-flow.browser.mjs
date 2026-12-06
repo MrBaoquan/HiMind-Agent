@@ -252,13 +252,13 @@ try {
   });
   await message.fill('短断线时已受理的消息');
   await send.click();
-  await button('核对投递').waitFor();
+  await button('查看并处理').waitFor();
   assert.equal(await log.getByText('短回复 1。', { exact: true }).isVisible(), true);
   await message.fill('短断线期间写的下一条');
   assert.equal(await send.isDisabled(), true);
   await emit('reconnect');
   await waitForCount('readback', 1);
-  await button('核对投递').waitFor({ state: 'hidden' });
+  await button('查看并处理').waitFor({ state: 'hidden' });
   await emit('complete-3');
   await log.getByText('短回复 3。', { exact: true }).waitFor();
   assert.equal(await readCount('send'), 3);

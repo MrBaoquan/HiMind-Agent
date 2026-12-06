@@ -330,6 +330,7 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
   const [notice, setNotice] = useState('');
   const [unresolvedCreate, setUnresolvedCreate] = useState<string>();
   const reconcilingRequests = useRef(new Set<string>());
+  const lastAutomaticRecovery = useRef<string | undefined>(undefined);
   const [contextReadback, setContextReadback] = useState<{ session: string; text: string } | null>(null);
   const [contextFiles, setContextFiles] = useState<{ session: string; workspace: string; files: string[] }>();
   const [contextOpenFor, setContextOpenFor] = useState<string>();
@@ -446,6 +447,10 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
     request.switchSubmission && !request.recovery && request.session_id === selectedId)?.request_id ?? executorReceipt;
   const [switchRecovery, setSwitchRecovery] = useState<{ session: string; receipt: ExecutorSwitchRecovery }>();
   const [openSwitchRecovery, setOpenSwitchRecovery] = useState<string>();
+  const [openSessionRecovery, setOpenSessionRecovery] = useState<string>();
+  const [recoveryDeleteError, setRecoveryDeleteError] = useState<{ session: string; code: string }>();
+  const [confirmRecoveryDelete, setConfirmRecoveryDelete] = useState<string>();
+  const sessionRecoveryId = useId();
   const [switchChecking, setSwitchChecking] = useState<string>();
   const switchReceipt = switchRecovery?.session === selectedId && switchRecovery?.receipt.request_id === switchRequestForView
     ? switchRecovery?.receipt : undefined;
@@ -1063,7 +1068,7 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
   function restoreSubmission(request: Pending, keepWaiting = false) {
     const pending = readPending(projectId);
     const saved = pending.find(item => item.request_id === request.request_id && item.session_id === request.session_id);
-    if (!saved || (keepWaiting ? !saved.switchSubmission || saved.stoppedWaiting : !saved.recovery)) return;
+    if (!saved || (keepWaiting ? saved.recovery || saved.stoppedWaiting : !saved.recovery)) return;
     const scope = request.session_id ? 'drafts' : 'firstDrafts';
     const id = request.session_id ?? conversationDraftKey(request.workspace_root, request.request_id);
     const current = uiState.current?.[scope]?.[id] ?? '';
@@ -1981,7 +1986,7 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
     finally { if (alive.current) { setTransportRequest(undefined); setBusy(''); } }
   }
   async function send(content = draft) {
-    if (imageDraftBlocksSend || selectedId && executorMutation.current === selectedId) return;
+    if (imageDraftBlocksSend || ordinarySendBlocked || selectedId && executorMutation.current === selectedId) return;
     if (selectedId && !pendingExecutor && !hasReviewComments && content.trim() === '/compact' && status?.session.session_id === selectedId
       && status.native_commands?.includes('compact')) {
       await startCompaction(selectedId);
@@ -2666,13 +2671,30 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
       reconcilingRequests.current.add(request.request_id);
       try {
         if (request.hostFirstSend) {
-          const result = await managedSessions.firstSubmission(request.request_id);
+          let result = await managedSessions.firstSubmission(request.request_id);
+          if (!disposed && result.state === 'unknown' && attempt >= 3
+            && lastAutomaticRecovery.current !== request.request_id) {
+            lastAutomaticRecovery.current = request.request_id;
+            result = await managedSessions.firstSubmission(request.request_id, true);
+          }
+          if (!disposed && result.state === 'unknown'
+            && lastAutomaticRecovery.current === request.request_id) setUnresolvedCreate(request.request_id);
           if (!disposed && applyFirstSubmission(result, request)) return;
           schedule();
           return;
         }
-        const result = await managedSessions.request(request.request_id);
+        let result = await managedSessions.request(request.request_id);
         if (disposed) return;
+        if (!('session' in result) && result.request.request_id === request.request_id
+          && (request.operation === 'create' || request.operation === 'send')
+          && ['external_created', 'indeterminate'].includes(result.request.state) && attempt >= 3
+          && lastAutomaticRecovery.current !== request.request_id) {
+          lastAutomaticRecovery.current = request.request_id;
+          result = await managedSessions.request(request.request_id, true);
+        }
+        if (disposed) return;
+        if (request.operation === 'create' && !('session' in result) && result.request.state === 'indeterminate'
+          && lastAutomaticRecovery.current === request.request_id) setUnresolvedCreate(request.request_id);
         if ('session' in result) { if (accepted(result, request)) return; }
         else if (result.request.request_id === request.request_id) {
           if (result.admission && isInboxSubmission(request) && !['rejected', 'canceled'].includes(result.request.state)) {
@@ -2720,6 +2742,28 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
       }
     } catch (reason) { if (alive.current) setIssue(managedError(reason)); }
     finally { if (alive.current) setBusy(''); }
+  }
+  async function deleteUnresolvedConversation(session: string) {
+    if (busy || currentConversation.current !== session || !flushDrafts()) return;
+    setBusy('移到已删除');
+    setRecoveryDeleteError(undefined);
+    try {
+      await managedSessions.deleteUnresolved(session);
+      if (!alive.current) return;
+      setReload(value => value + 1);
+      setConfirmRecoveryDelete(undefined);
+      if (currentConversation.current !== session) return;
+      flushReading();
+      setSelected(null);
+      updateUiState(state => ({ ...state, selectedSessionId: null }));
+      setNotice('已移到「已删除」。原请求和草稿仍可恢复。');
+    } catch (reason) {
+      if (alive.current && currentConversation.current === session) {
+        setConfirmRecoveryDelete(undefined);
+        setRecoveryDeleteError({ session, code: managedError(reason).detail ?? String(reason) });
+        setRefresh(value => value + 1);
+      }
+    } finally { if (alive.current) setBusy(''); }
   }
   async function locateWorkspaceWriter(session: string) {
     try {
@@ -3989,6 +4033,7 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
   </ConversationHeaderContext> : <div className="conversation-heading-context"><span className="workspace-conversation-directory-label" title={selected?.workspace_ref || currentPath}><Folder size={12} aria-hidden="true" />{projectName || directoryName(selected?.workspace_ref || currentPath)}</span></div>;
   const queueState = status && status.session.session_id === selectedId ? status.inbox : undefined;
   const queueNeedsReconciliation = ['delivery_unknown','outcome_unknown'].includes(queueState?.paused_reason || '');
+  const ordinarySendBlocked = queueNeedsReconciliation || nativeOutcomeUnknown && !verifiedHarnessConnection;
   const turnFailureMessage = view.outcome !== 'turn.failed' ? '' : claudeAuthRequired
     ? 'Claude Code 未通过认证，请在原客户端检查登录后重试。'
     : nativeAuthRequired && selected?.runtime_provider === 'acp.deepseek-harness' ? 'Harness 未通过认证，请在官方客户端检查登录后再试。'
@@ -4013,14 +4058,25 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
       aria-controls={switchDetailId} onClick={() => setOpenSwitchRecovery(openSwitchRecovery === switchRequestForView ? undefined : switchRequestForView)}>
       查看并处理
     </button></> : null;
-  const connectionStatus = activeQuestion ? null : switchRecoveryAction || (uncheckedDelivery && !switchPendingDraft ? <><span>{missingSteerRequest === uncheckedDelivery.request_id ? '未找到这次追加的投递记录' : '有一项投递待核对'}</span>
-    {missingSteerRequest === uncheckedDelivery.request_id
-      ? <button className="btn" type="button" disabled={Boolean(busy)} onClick={() => void reconcilePending(uncheckedDelivery, true)}>恢复追加</button>
-      : <button className="btn" type="button" disabled={Boolean(busy)} onClick={() => void reconcilePending(uncheckedDelivery)}>核对投递</button>}</>
+  const ordinaryRecovery = selectedId && !retired && !selectedDeleted && !stoppingCodexTurn && !waitingForInput && !nativeAuthRequired
+    && (uncheckedDelivery && !switchPendingDraft || queueNeedsReconciliation || nativeOutcomeUnknown || disconnected);
+  const unresolvedSession = Boolean(uncheckedDelivery && !switchPendingDraft || queueNeedsReconciliation || nativeOutcomeUnknown);
+  const ordinaryRecoveryRequest = queueState?.items.find(item => item.item_id === queueState.active_item_id)?.request_id;
+  const ordinaryRecoveryOpen = ordinaryRecovery && openSessionRecovery === selectedId;
+  const recoveryBlock = recoveryDeleteError?.session === selectedId ? recoveryDeleteError?.code : undefined;
+  const recoveryTitle = uncheckedDelivery?.stoppedWaiting ? '原请求仍待核对，暂不发送'
+    : nativeOutcomeUnknown || queueState?.paused_reason === 'outcome_unknown' ? '执行结果待核对'
+    : uncheckedDelivery || queueNeedsReconciliation ? '消息投递待核对' : '连接待恢复';
+  const connectionStatus = activeQuestion ? null : switchRecoveryAction || (ordinaryRecovery ? <>
+    <span>{recoveryTitle}</span>
+    <button type="button" className="btn btn-quiet" aria-expanded={Boolean(ordinaryRecoveryOpen)}
+      aria-controls={sessionRecoveryId} onClick={() => {
+        setOpenSessionRecovery(ordinaryRecoveryOpen ? undefined : selectedId);
+        setConfirmRecoveryDelete(undefined);
+      }}>查看并处理</button></>
     : stoppingCodexTurn ? <span><BusyIndicator />正在等待执行器确认停止</span>
     : activeQuestion ? null : waitingForInput ? <span><Shield size={14} aria-hidden="true" />此会话等待你处理{inputLabels.join('、')}，请在原客户端继续。</span>
     : nativeAuthRequired ? null
-    : disconnected ? <><span>{nativeOutcomeUnknown ? turnFailureMessage : '连接待恢复，已保存的消息仍可查看。'}</span><button className="btn" type="button" disabled={Boolean(busy)} onClick={() => void reconnect()}>重新连接</button></>
     : readbackHealth?.session === selectedId && (readbackHealth?.statusFailed || readbackHealth?.eventsFailed)
       ? <span>暂时无法更新对话，正在恢复连接。</span>
     : null);
@@ -4667,6 +4723,43 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
                   }}>结束等待并取回原稿</button> : null}
               </div>
             </section> : null}
+          {!switchRecoveryAction && !activeQuestion && ordinaryRecoveryOpen && selectedId
+            ? <section className="conversation-switch-recovery" id={sessionRecoveryId} aria-label="会话恢复">
+              {confirmRecoveryDelete === selectedId ? <p>原请求、未核实的结果和草稿会一起保留。仍可在「已删除」中恢复。</p> : null}
+              {recoveryBlock ? <p role="status">{
+                recoveryBlock.includes('SESSION_RECOVERY_BACKGROUND') ? '仍有后台终端运行，请在执行活动里停止后再试。'
+                : recoveryBlock.includes('SESSION_RECOVERY_LEASE') ? '此会话仍持有工作区写入权。请先处理占用。'
+                : recoveryBlock.includes('SESSION_RECOVERY_QUEUE') ? '请先取消待发送的队列消息，再移到已删除。'
+                : recoveryBlock.includes('SESSION_RECOVERY_ACTIVE') ? '请先处理仍在运行或等待审批的轮次。'
+                : recoveryBlock.includes('SESSION_RECOVERY_ALREADY_RESOLVED') ? '宿主已更新结果。请查看最新会话状态。'
+                : '暂时无法确认后台活动。请先核对连接。'
+              }</p> : null}
+              <div>
+                <button type="button" className="btn btn-quiet" disabled={Boolean(busy)} onClick={async () => {
+                  if (uncheckedDelivery) { await reconcilePending(uncheckedDelivery); return; }
+                  if (ordinaryRecoveryRequest && queueState?.paused_reason === 'delivery_unknown') {
+                    setBusy('核对投递');
+                    try { await managedSessions.request(ordinaryRecoveryRequest, true); }
+                    catch (reason) { setRecoveryDeleteError({ session: selectedId, code: String(reason) }); }
+                    finally { if (alive.current) { setRefresh(value => value + 1); setBusy(''); } }
+                    return;
+                  }
+                  await reconnect();
+                }}>{unresolvedSession ? '核对原请求' : '重新连接'}</button>
+                {uncheckedDelivery && !uncheckedDelivery.stoppedWaiting ? <button type="button" className="btn btn-quiet"
+                  disabled={Boolean(busy)} onClick={() => restoreSubmission(uncheckedDelivery, true)}>结束等待并取回原稿</button> : null}
+                {uncheckedDelivery?.request_id === missingSteerRequest && !uncheckedDelivery?.stoppedWaiting
+                  ? <button type="button" className="btn btn-quiet" disabled={Boolean(busy)}
+                    onClick={() => uncheckedDelivery && void reconcilePending(uncheckedDelivery, true)}>恢复追加</button> : null}
+                {unresolvedSession && !view.activeTurn ? <button type="button" className="btn btn-quiet"
+                  disabled={Boolean(busy)} onClick={() => confirmRecoveryDelete === selectedId
+                    ? void deleteUnresolvedConversation(selectedId) : setConfirmRecoveryDelete(selectedId)}>
+                  {confirmRecoveryDelete === selectedId ? '确认移到已删除' : '移到已删除'}
+                </button> : null}
+                {recoveryBlock?.includes('SESSION_RECOVERY_LEASE') ? <button type="button" className="btn btn-quiet"
+                  disabled={Boolean(busy)} onClick={() => void locateWorkspaceWriter(selectedId)}>查看占用</button> : null}
+              </div>
+            </section> : null}
           {turnFailureStatus}
           {restoreSubmissionButton}
           {restoreSubmissionButton && switchFailureDetail ? <details className="conversation-switch-recovery">
@@ -4965,7 +5058,7 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
             {!retired && view.activeTurn && historyReady && capabilities?.supports_message_queue === true ? <button type="button" className="btn btn-icon conversation-queue-action" aria-label="加入队列" title="加入队列，当前轮次完成后发送" disabled={Boolean(busy) || Boolean(pendingDelivery) || (!draft.trim() && !hasSendableContext) || waitingForInput || imageBusy || imageDraftBlocksSend || Boolean(selectedGrant)} onClick={() => void send()}><ArrowUp size={16} aria-hidden="true" /></button> : null}
             {!retired && view.activeTurn && historyReady && canSteer && !stoppingCodexTurn ? <button type="button" className="btn conversation-composer-steer" disabled={Boolean(busy) || Boolean(pendingDelivery) || (!draft.trim() && !hasSendableContext) || waitingForInput || imageBusy || imageDraftBlocksSend || Boolean(selectedGrant) || Boolean(selectedImage) || hasDraftReferences} aria-label="追加到当前轮次" title={hasDraftReferences ? '含引用的消息可加入队列' : '追加到当前轮次'} onClick={() => void steer()}><CornerDownRight size={16} aria-hidden="true" /></button> : null}
           </div>
-          {!retired && view.activeTurn && historyReady ? <button type="button" className="workspace-conversation-send-action" aria-label={stoppingCodexTurn ? '正在停止' : nativeInterrupt ? '停止本轮' : '停止会话'} disabled={Boolean(busy) || stoppingCodexTurn} onClick={() => void stop()} title={commandsPossible ? '停止本轮生成；已启动命令可能继续运行' : nativeInterrupt ? '停止当前轮次' : '停止会话'}><Square size={16} fill="currentColor" aria-hidden="true" /></button> : <button type="submit" className="workspace-conversation-send-action" aria-label="发送" title="发送" disabled={retired || !historyReady || Boolean(busy) || executorChoosing || imageBusy || imageDraftBlocksSend || Boolean(pendingDelivery || firstSwitchRequest || executorReceipt) || (!draft.trim() && !hasSendableContext) || waitingForInput || awaitingStart?.session === selectedId}><ArrowUp size={20} aria-hidden="true" /></button>}
+          {!retired && view.activeTurn && historyReady ? <button type="button" className="workspace-conversation-send-action" aria-label={stoppingCodexTurn ? '正在停止' : nativeInterrupt ? '停止本轮' : '停止会话'} disabled={Boolean(busy) || stoppingCodexTurn} onClick={() => void stop()} title={commandsPossible ? '停止本轮生成；已启动命令可能继续运行' : nativeInterrupt ? '停止当前轮次' : '停止会话'}><Square size={16} fill="currentColor" aria-hidden="true" /></button> : <button type="submit" className="workspace-conversation-send-action" aria-label="发送" title="发送" disabled={retired || !historyReady || Boolean(busy) || executorChoosing || imageBusy || imageDraftBlocksSend || ordinarySendBlocked || Boolean(pendingDelivery || firstSwitchRequest || executorReceipt) || (!draft.trim() && !hasSendableContext) || waitingForInput || awaitingStart?.session === selectedId}><ArrowUp size={20} aria-hidden="true" /></button>}
           </ConversationComposerCard>
           {imageDraftFailed || imageDraftUnavailable ? <div className="workspace-conversation-compose-meta">
             <span role="alert" className="workspace-conversation-attachment-error">{imageDraftFailed ? '暂时无法读取图片草稿。' : '有图片草稿无法读取。请重试或移除该图片。'}</span>

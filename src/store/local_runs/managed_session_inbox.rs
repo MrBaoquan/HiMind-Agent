@@ -627,7 +627,8 @@ impl LocalRunLedger {
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let available: bool = transaction.query_row(
             "SELECT EXISTS(SELECT 1 FROM managed_sessions s WHERE s.session_id=?1
-             AND NOT EXISTS(SELECT 1 FROM managed_session_deletions d WHERE d.session_id=s.session_id)
+             AND NOT EXISTS(SELECT 1 FROM managed_session_deletions d WHERE d.session_id=COALESCE(
+                 (SELECT root_id FROM managed_session_segments WHERE internal_id=s.session_id),s.session_id))
              AND NOT EXISTS(SELECT 1 FROM managed_personal_chat_profiles p WHERE p.session_id=s.session_id))",
             params![session_id], |row| row.get(0),
         )?;
@@ -1184,7 +1185,8 @@ impl LocalRunLedger {
         let exists: bool = transaction.query_row(
             "SELECT EXISTS(SELECT 1 FROM managed_sessions s
              WHERE s.session_id=?1
-               AND NOT EXISTS(SELECT 1 FROM managed_session_deletions d WHERE d.session_id=s.session_id)
+               AND NOT EXISTS(SELECT 1 FROM managed_session_deletions d WHERE d.session_id=COALESCE(
+                   (SELECT root_id FROM managed_session_segments WHERE internal_id=s.session_id),s.session_id))
                AND NOT EXISTS(SELECT 1 FROM managed_personal_chat_profiles p WHERE p.session_id=s.session_id))",
             params![session_id],
             |row| row.get(0),
