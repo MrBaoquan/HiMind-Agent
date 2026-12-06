@@ -3167,7 +3167,7 @@ tr:last-child td { border-bottom: 0; }
   place-items: center;
   color: var(--text-muted);
 }
-.executor-directory-mark .conversation-executor-logo { width: 22px; height: 22px; }
+.executor-directory-mark .conversation-executor-logo { width: 22px; height: 22px; outline: none; }
 .executor-directory-copy { display: grid; align-self: center; gap: 3px; min-width: 0; }
 .executor-directory-copy small, .executor-setup-actions small, .executor-directory-row > small {
   color: var(--muted);

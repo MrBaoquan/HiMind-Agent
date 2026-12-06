@@ -44,11 +44,11 @@ try {
     const openCode = directory.locator('article').filter({ hasText: 'OpenCode' });
     for (const brand of ['codex', 'workbuddy']) {
       const logo = directory.locator(`img[src="/brand/executors/${brand}.svg"]`);
-      const size = await logo.evaluate(async img => {
+      const visual = await logo.evaluate(async img => {
         await img.decode();
-        return img.getBoundingClientRect().width;
+        return { size: img.getBoundingClientRect().width, outline: getComputedStyle(img).outlineStyle };
       });
-      assert.equal(size, 22);
+      assert.deepEqual(visual, { size: 22, outline: 'none' });
     }
     await workBuddy.getByText('命令行说明', { exact: true }).click();
     assert.equal(await workBuddy.locator('code').innerText(), 'codebuddy');

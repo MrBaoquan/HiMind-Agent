@@ -254,6 +254,7 @@ try {
   assert.equal(await page.evaluate(() => sessionStorage.getItem('fixture-acp-profile-reads')), null);
   assert.equal(await button('发送').isDisabled(), false);
   await textbox.focus();
+  await textbox.press('Escape');
   await page.getByLabel('对话执行器', { exact: true }).first().click();
   const workBuddyOption = page.locator('button[data-executor="acp.workbuddy"]');
   const workBuddyLogo = workBuddyOption.locator('img[src="/brand/executors/workbuddy.svg"]');
