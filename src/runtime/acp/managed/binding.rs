@@ -13,6 +13,7 @@ pub(crate) struct Launch {
     pub command: Command,
     prompt_for_permissions: bool,
     executable: Executable,
+    content_files: Vec<Executable>,
     pub binding: SessionExecutorBinding,
 }
 
@@ -49,6 +50,10 @@ impl Launch {
             }
         }
         crate::runtime::process::configure_hidden_process(&mut command);
+        let content_files = match &installation.0 {
+            Installed::WorkBuddy(package) => package.identity_files()?,
+            _ => Vec::new(),
+        };
         let (source, configured) = match &installation.0 {
             Installed::Harness(_) => ("official_deepseek_harness_installation".to_owned(), None),
             Installed::OpenCode { profile, .. } => (
@@ -58,6 +63,10 @@ impl Launch {
                     profile.source.clone()
                 },
                 (!profile.version.is_empty()).then(|| profile.version.clone()),
+            ),
+            Installed::WorkBuddy(_) => (
+                "official_workbuddy_code_npm".to_owned(),
+                Some(super::workbuddy::VERIFIED_VERSION.to_owned()),
             ),
             #[cfg(test)]
             Installed::ProtocolFixture { .. } => ("synthetic_protocol_fixture".to_owned(), None),
@@ -91,19 +100,29 @@ impl Launch {
                 ))
             })
             .collect::<Result<_, &str>>()?;
+        let configuration = serde_json::to_vec(&(
+            installation.backend().provider(),
+            &source,
+            &configured,
+            args,
+            env,
+            workspace,
+        ))
+        .map_err(|_| "SESSION_EXECUTOR_BINDING_INVALID")?;
+        let content_identity: Vec<_> = content_files
+            .iter()
+            .map(|file| (file.path(), file.sha256()))
+            .collect();
         let configuration_sha256 = format!(
             "{:x}",
-            Sha256::digest(
-                serde_json::to_vec(&(
-                    installation.backend().provider(),
-                    &source,
-                    &configured,
-                    args,
-                    env,
-                    workspace
-                ))
-                .map_err(|_| "SESSION_EXECUTOR_BINDING_INVALID")?
-            )
+            if content_identity.is_empty() {
+                Sha256::digest(&configuration)
+            } else {
+                Sha256::digest(
+                    serde_json::to_vec(&(configuration, content_identity))
+                        .map_err(|_| "SESSION_EXECUTOR_BINDING_INVALID")?,
+                )
+            }
         );
         let binding = SessionExecutorBinding {
             schema_version: BindingSchema::V1,
@@ -130,6 +149,7 @@ impl Launch {
             command,
             prompt_for_permissions: installation.prompts_for_permissions(),
             executable,
+            content_files,
             binding,
         })
     }
@@ -137,7 +157,12 @@ impl Launch {
     pub(crate) fn validate_file(&self) -> Result<(), String> {
         self.executable
             .validate()
-            .map_err(|_| "SESSION_EXECUTOR_EXECUTABLE_CHANGED".into())
+            .map_err(|_| "SESSION_EXECUTOR_EXECUTABLE_CHANGED")?;
+        for file in &self.content_files {
+            file.validate()
+                .map_err(|_| "SESSION_EXECUTOR_EXECUTABLE_CHANGED")?;
+        }
+        Ok(())
     }
 
     pub(crate) fn bind_opencode_session(

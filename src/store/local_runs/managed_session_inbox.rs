@@ -30,7 +30,9 @@ fn execution_snapshot(connection: &rusqlite::Connection, session: &str) -> Store
     let access = access.as_deref().or(match provider.as_str() {
         "personal.codex" => Some("text_suggestions"),
         "personal.claude" => Some(crate::session_service::runtime::claude::EXECUTION_ACCESS),
-        "acp.opencode" | "acp.deepseek-harness" => {
+        "acp.opencode"
+        | "acp.deepseek-harness"
+        | crate::runtime::acp::managed::WORKBUDDY_PROVIDER => {
             Some(crate::session_service::runtime::deepseek_harness::EXECUTION_ACCESS)
         }
         _ => None,

@@ -1162,6 +1162,11 @@ impl Owner {
         self.ledger
             .record_managed_turn_access(&session.session_id, request_id, access.as_str())
             .map_err(|error| error.to_string())?;
+        let workbuddy_request = if process.backend == Backend::WorkBuddy {
+            Some(workbuddy_request_id(request_id, native))
+        } else {
+            None
+        };
         // Record the locally admitted request before offering it to the child.
         // Wire failure leaves an unknown outcome, never a retry of the prompt.
         self.record(
@@ -1177,16 +1182,22 @@ impl Owner {
             turn,
             "message.user",
             turn,
-            json!({"content":content,"request_id":request_id,"delivery_evidence":"local_dispatch"}),
+            if let Some(native_request) = &workbuddy_request {
+                json!({"content":content,"request_id":request_id,"delivery_evidence":"local_dispatch",
+                    "native_request_id":native_request})
+            } else {
+                json!({"content":content,"request_id":request_id,"delivery_evidence":"local_dispatch"})
+            },
         )?;
         self.ledger
             .set_session_stream_state(&session.session_id, "live")
             .map_err(|_| "DEEPSEEK_HARNESS_LEDGER_UNAVAILABLE")?;
         process.permission_session = Some(native.clone());
-        let prompt = process.request(
-            "session/prompt",
-            json!({"sessionId":native,"prompt":[{"type":"text","text":prompt_text}]}),
-        )?;
+        let mut params = json!({"sessionId":native,"prompt":[{"type":"text","text":prompt_text}]});
+        if let Some(native_request) = &workbuddy_request {
+            params["_meta"] = json!({"codebuddy.ai/conversationRequestId":native_request});
+        }
+        let prompt = process.request("session/prompt", params)?;
         let _ = delivered.send(Ok(()));
         let deadline = Instant::now() + PROMPT_TIMEOUT;
         let mut cancel = None;
@@ -1222,10 +1233,24 @@ impl Owner {
                 continue;
             };
             if row["id"].as_u64() == Some(prompt) && row.get("method").is_none() {
+                if let Some(request) = &workbuddy_request {
+                    if row.get("result").is_some()
+                        && row["result"]["_meta"]["codebuddy.ai/conversationRequestId"] != *request
+                    {
+                        return Err("WORKBUDDY_REQUEST_RECEIPT_UNCONFIRMED".into());
+                    }
+                }
                 break Ok((turn_result(&row), row["error"]["code"].as_i64()));
             }
             if row["method"] == "session/update" && row["params"]["sessionId"] == *native {
                 let update = &row["params"]["update"];
+                if workbuddy_request.as_deref().is_some_and(|request| {
+                    update["_meta"]["codebuddy.ai/conversationRequestId"]
+                        .as_str()
+                        .is_some_and(|observed| observed != request)
+                }) {
+                    continue;
+                }
                 if update["sessionUpdate"] == "agent_message_chunk" {
                     if let Some((id, text)) = assistant_chunk(update) {
                         if message.id.as_deref() != Some(id) {
@@ -1307,6 +1332,17 @@ impl Owner {
         }
         Ok(())
     }
+}
+
+fn workbuddy_request_id(request: &str, session: &str) -> String {
+    let timestamp = chrono::Utc::now().timestamp_millis().to_be_bytes();
+    let digest = Sha256::digest(format!("{session}:{request}"));
+    let mut uuid = [0_u8; 16];
+    uuid[..6].copy_from_slice(&timestamp[2..]);
+    uuid[6..].copy_from_slice(&digest[..10]);
+    uuid[6] = (uuid[6] & 0x0f) | 0x70;
+    uuid[8] = (uuid[8] & 0x3f) | 0x80;
+    uuid.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
 #[derive(Default)]
@@ -1399,6 +1435,9 @@ trait ModelConnection {
         Backend::Harness
     }
     fn model_rpc(&mut self, method: &str, params: Value) -> Result<Value, String>;
+    fn execution_access(&self) -> ExecutionAccess {
+        ExecutionAccess::ReadOnly
+    }
 }
 
 fn ensure_native_mode(
@@ -1406,6 +1445,26 @@ fn ensure_native_mode(
     session_id: &str,
     config: Value,
 ) -> Result<Value, String> {
+    if process.backend() == Backend::WorkBuddy {
+        let desired = match process.execution_access() {
+            ExecutionAccess::ReadOnly => "plan",
+            ExecutionAccess::FullAccess => "fullAccess",
+            ExecutionAccess::WorkspaceWrite => {
+                return Err("WORKBUDDY_WORKSPACE_SANDBOX_UNAVAILABLE".into())
+            }
+        };
+        if workbuddy_mode_matches(&config, desired) {
+            return Ok(config);
+        }
+        let changed = process.model_rpc(
+            "session/set_config_option",
+            json!({"sessionId":session_id,"configId":"mode","value":desired}),
+        )?;
+        if !workbuddy_mode_matches(&changed, desired) {
+            return Err("WORKBUDDY_NATIVE_MODE_UNCONFIRMED".into());
+        }
+        return Ok(changed);
+    }
     if process.backend() != Backend::OpenCode {
         return Ok(config);
     }
@@ -1420,6 +1479,16 @@ fn ensure_native_mode(
         return Err("OPENCODE_NATIVE_MODE_UNCONFIRMED".into());
     }
     Ok(changed)
+}
+
+fn workbuddy_mode_matches(config: &Value, desired: &str) -> bool {
+    config["configOptions"].as_array().is_some_and(|options| {
+        let mut modes = options.iter().filter(|row| row["id"] == "mode");
+        modes
+            .next()
+            .is_some_and(|mode| mode["currentValue"] == desired)
+            && modes.next().is_none()
+    })
 }
 
 fn select_turn_model(
@@ -1502,7 +1571,9 @@ fn read_default_model_config(
         .as_str()
         .and_then(native_item_id)
         .ok_or("DEEPSEEK_HARNESS_SESSION_INVALID")?;
-    process.model_rpc("session/close", json!({"sessionId":id}))?;
+    if process.backend() != Backend::WorkBuddy {
+        process.model_rpc("session/close", json!({"sessionId":id}))?;
+    }
     Ok(config)
 }
 
@@ -1557,6 +1628,12 @@ fn model_settings_for(current_config: &Value, default_config: &Value, backend: B
         let entries = config["configOptions"].as_array()?;
         let model =
             entries.iter().find(|entry| entry["category"] == "model")?["currentValue"].as_str()?;
+        if backend == Backend::WorkBuddy {
+            let model = model_options(config, backend)
+                .into_iter()
+                .find(|row| row["id"] == model)?;
+            return Some(json!({"model":model["label"]}));
+        }
         let route = backend.model_parts(model)?;
         let identifier = |text: &str| {
             !text.is_empty()
@@ -1802,7 +1879,11 @@ impl Process {
 
     fn resume(&mut self, workspace: &str, session_id: &str) -> Result<Value, String> {
         self.rpc(
-            "session/resume",
+            if self.backend == Backend::WorkBuddy {
+                "session/load"
+            } else {
+                "session/resume"
+            },
             json!({"cwd":workspace,"sessionId":session_id,"mcpServers":[]}),
             CONNECT_TIMEOUT,
         )
@@ -1857,6 +1938,14 @@ impl Process {
                 break;
             };
             if row["id"].as_u64() == Some(id) && row.get("method").is_none() {
+                if self.backend == Backend::WorkBuddy
+                    && row["error"]["code"] == -32000
+                    && row["error"]["message"]
+                        .as_str()
+                        .is_some_and(|message| message.starts_with("Authentication required"))
+                {
+                    return Err("WORKBUDDY_AUTH_REQUIRED".into());
+                }
                 return row
                     .get("result")
                     .filter(|value| value.is_object())
@@ -1911,6 +2000,9 @@ impl Process {
     }
 
     fn close_session(&mut self, id: &str) -> Result<(), String> {
+        if self.backend == Backend::WorkBuddy {
+            return Ok(());
+        }
         self.rpc("session/close", json!({"sessionId":id}), CONNECT_TIMEOUT)?;
         Ok(())
     }
@@ -1922,6 +2014,9 @@ impl ModelConnection for Process {
     }
     fn model_rpc(&mut self, method: &str, params: Value) -> Result<Value, String> {
         self.rpc(method, params, CONNECT_TIMEOUT)
+    }
+    fn execution_access(&self) -> ExecutionAccess {
+        self.access
     }
 }
 
@@ -2017,14 +2112,11 @@ mod tests {
                 serde_json::from_value(json!({"operation":"create","execution_access":mode}))
                     .unwrap();
             assert!(create.validate_access().is_ok());
-            for operation in [
-                "send",
-                "probe",
-                "interrupt",
-                "settings",
-                "set_model",
-                "reconcile",
-            ] {
+            let preview: Request =
+                serde_json::from_value(json!({"operation":"probe","execution_access":mode}))
+                    .unwrap();
+            assert!(preview.validate_access().is_ok());
+            for operation in ["send", "interrupt", "settings", "set_model", "reconcile"] {
                 let request: Request =
                     serde_json::from_value(json!({"operation":operation,"execution_access":mode}))
                         .unwrap();
@@ -2045,6 +2137,42 @@ mod tests {
                 "DEEPSEEK_HARNESS_EXECUTION_ACCESS_UNAVAILABLE"
             );
         }
+    }
+
+    #[test]
+    fn workbuddy_resumed_session_requires_reapplying_the_granted_mode() {
+        struct WorkBuddy {
+            selected: bool,
+        }
+        impl ModelConnection for WorkBuddy {
+            fn backend(&self) -> Backend {
+                Backend::WorkBuddy
+            }
+            fn execution_access(&self) -> ExecutionAccess {
+                ExecutionAccess::FullAccess
+            }
+            fn model_rpc(&mut self, method: &str, params: Value) -> Result<Value, String> {
+                assert_eq!(method, "session/set_config_option");
+                assert_eq!(
+                    params,
+                    json!({"sessionId":"original","configId":"mode","value":"fullAccess"})
+                );
+                self.selected = true;
+                Ok(json!({"configOptions":[{"id":"mode","currentValue":"fullAccess"}]}))
+            }
+        }
+        let mut native = WorkBuddy { selected: false };
+        let loaded = json!({"configOptions":[{"id":"mode","currentValue":"plan"}]});
+        assert!(workbuddy_mode_matches(
+            &ensure_native_mode(&mut native, "original", loaded).unwrap(),
+            "fullAccess"
+        ));
+        assert!(native.selected);
+
+        let request = workbuddy_request_id("first-host-request", "original");
+        assert_eq!(request.len(), 32);
+        assert_eq!(request.as_bytes()[12], b'7');
+        assert!(matches!(request.as_bytes()[16], b'8' | b'9' | b'a' | b'b'));
     }
 
     #[test]

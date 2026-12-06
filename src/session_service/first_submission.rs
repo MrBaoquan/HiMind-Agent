@@ -311,7 +311,7 @@ fn submit(
     let session = &creation["session"]["session_id"];
     if matches!(
         input.runtime_provider.as_str(),
-        "acp.deepseek-harness" | "acp.opencode"
+        "acp.deepseek-harness" | "acp.opencode" | crate::runtime::acp::managed::WORKBUDDY_PROVIDER
     ) {
         if let Some(model) = &input.model_id {
             let settings = invoke("model.set", json!({"session_id":session,"model_id":model}));
@@ -338,14 +338,18 @@ fn submit(
     send["request_id"] = json!(message_id);
     if matches!(
         input.runtime_provider.as_str(),
-        "personal.codex" | "acp.opencode"
+        "personal.codex"
+            | "acp.opencode"
+            | "acp.deepseek-harness"
+            | "personal.claude"
+            | crate::runtime::acp::managed::WORKBUDDY_PROVIDER
     ) {
         send["expected_provider"] = json!(input.runtime_provider);
         send["expected_execution_access"] = json!(input.execution_access.as_deref().unwrap_or(
-            if input.runtime_provider == "personal.codex" {
-                "text_suggestions"
-            } else {
-                "read_only"
+            match input.runtime_provider.as_str() {
+                "personal.codex" => "text_suggestions",
+                "personal.claude" => super::runtime::claude::EXECUTION_ACCESS,
+                _ => "read_only",
             }
         ));
     }

@@ -74,9 +74,24 @@ pub(crate) fn call(workspace: &str, request: Request) -> Result<Value, String> {
 }
 
 pub(crate) fn create(workspace: &str, execution_access: Option<&str>) -> Result<Value, String> {
+    create_with_binding(workspace, execution_access, None)
+}
+
+pub(crate) fn create_with_binding(
+    workspace: &str,
+    execution_access: Option<&str>,
+    expected: Option<&crate::store::local_runs::session_executor::SessionExecutorBinding>,
+) -> Result<Value, String> {
     call_value(
         workspace,
-        json!({"operation":"create","execution_access":execution_access}),
+        json!({"operation":"create","execution_access":execution_access,"expected_executor":expected}),
+    )
+}
+
+pub(crate) fn switch_binding(workspace: &str, access: &str) -> Result<Value, String> {
+    call_value(
+        workspace,
+        json!({"operation":"probe-switch","execution_access":access}),
     )
 }
 
@@ -465,19 +480,30 @@ impl Owner {
                 .control(&control);
             return result;
         }
-        if payload["operation"] == "create" {
+        if matches!(
+            payload["operation"].as_str(),
+            Some("create" | "probe-switch")
+        ) {
             #[derive(Deserialize)]
             #[serde(deny_unknown_fields)]
             struct Create {
-                #[serde(rename = "operation")]
-                _operation: String,
+                operation: String,
                 execution_access: Option<String>,
+                expected_executor:
+                    Option<crate::store::local_runs::session_executor::SessionExecutorBinding>,
             }
             let request: Create =
                 serde_json::from_value(payload).map_err(|_| "CLAUDE_REQUEST_INVALID")?;
             let access = Access::parse(request.execution_access.as_deref())?;
-            let launch =
-                Launch::capture(&self.executable, Path::new(&self.workspace), access, None)?;
+            let launch = Launch::capture(
+                &self.executable,
+                Path::new(&self.workspace),
+                access,
+                request.expected_executor.as_ref(),
+            )?;
+            if request.operation == "probe-switch" {
+                return Ok(json!({"executor_binding":launch.binding}));
+            }
             return Ok(
                 json!({"provider_session_id":new_native_id()?,"executor_binding":launch.binding}),
             );

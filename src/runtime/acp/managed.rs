@@ -6,9 +6,11 @@ use serde_json::{json, Value};
 use std::{path::Path, path::PathBuf, process::Command};
 
 pub(crate) mod binding;
+mod workbuddy;
 
 pub(crate) use deepseek_harness::ExecutionAccess;
 pub(crate) const OPENCODE_PROVIDER: &str = "acp.opencode";
+pub(crate) const WORKBUDDY_PROVIDER: &str = "acp.workbuddy";
 
 pub(crate) fn supports_opencode_access_change(version: &str) -> bool {
     super::opencode_session::supports_access_change(version)
@@ -45,6 +47,7 @@ pub(crate) fn selected_instance(
 pub(crate) enum Backend {
     Harness,
     OpenCode,
+    WorkBuddy,
 }
 
 impl Backend {
@@ -52,6 +55,7 @@ impl Backend {
         match provider {
             deepseek_harness::PROVIDER => Some(Self::Harness),
             OPENCODE_PROVIDER => Some(Self::OpenCode),
+            WORKBUDDY_PROVIDER => Some(Self::WorkBuddy),
             _ => None,
         }
     }
@@ -60,6 +64,7 @@ impl Backend {
         match self {
             Self::Harness => deepseek_harness::PROVIDER,
             Self::OpenCode => OPENCODE_PROVIDER,
+            Self::WorkBuddy => WORKBUDDY_PROVIDER,
         }
     }
 
@@ -67,6 +72,7 @@ impl Backend {
         match self {
             Self::Harness => "deepseek",
             Self::OpenCode => "opencode",
+            Self::WorkBuddy => "workbuddy",
         }
     }
 
@@ -74,6 +80,11 @@ impl Backend {
         if self == Self::OpenCode {
             if let Some(suffix) = error.strip_prefix("DEEPSEEK_HARNESS_") {
                 return format!("OPENCODE_{suffix}");
+            }
+        }
+        if self == Self::WorkBuddy {
+            if let Some(suffix) = error.strip_prefix("DEEPSEEK_HARNESS_") {
+                return format!("WORKBUDDY_{suffix}");
             }
         }
         error
@@ -85,6 +96,9 @@ impl Backend {
             // File globs and cwd cannot confine arbitrary native shell commands.
             return Err("OPENCODE_WORKSPACE_SANDBOX_UNAVAILABLE".into());
         }
+        if self == Self::WorkBuddy && access == ExecutionAccess::WorkspaceWrite {
+            return Err("WORKBUDDY_WORKSPACE_SANDBOX_UNAVAILABLE".into());
+        }
         Ok(access)
     }
 
@@ -92,6 +106,10 @@ impl Backend {
         let name = match self {
             Self::Harness => "deepseek-harness-acp",
             Self::OpenCode => "OpenCode",
+            Self::WorkBuddy => {
+                return reply["protocolVersion"] == 1
+                    && reply["agentCapabilities"]["loadSession"] == true
+            }
         };
         reply["protocolVersion"] == 1
             && reply["agentInfo"]["name"] == name
@@ -115,6 +133,7 @@ impl Backend {
                 let (provider, model) = value.split_once('/')?;
                 [provider.to_owned(), model.to_owned()]
             }
+            Self::WorkBuddy => return None,
         };
         route
             .iter()
@@ -170,6 +189,7 @@ pub(crate) struct Installation(Installed);
 #[derive(Clone)]
 enum Installed {
     Harness(deepseek_harness::Installation),
+    WorkBuddy(workbuddy::Installation),
     OpenCode {
         instance_id: String,
         executable: PathBuf,
@@ -212,6 +232,10 @@ impl Installation {
         match backend {
             Backend::Harness => deepseek_harness::Installation::discover()
                 .map(|installation| Self(Installed::Harness(installation))),
+            Backend::WorkBuddy => workbuddy::Installation::discover(
+                profile_for(&instance_id).map_err(|_| "WORKBUDDY_PROFILE_UNAVAILABLE")?,
+            )
+            .map(|installation| Self(Installed::WorkBuddy(installation))),
             Backend::OpenCode => {
                 let profile =
                     profile_for(&instance_id).map_err(|_| "OPENCODE_PROFILE_UNAVAILABLE")?;
@@ -276,6 +300,7 @@ impl Installation {
         match &self.0 {
             Installed::Harness(_) => Backend::Harness,
             Installed::OpenCode { .. } => Backend::OpenCode,
+            Installed::WorkBuddy(_) => Backend::WorkBuddy,
             #[cfg(test)]
             Installed::ProtocolFixture { backend, .. } => *backend,
         }
@@ -316,6 +341,7 @@ impl Installation {
     pub(crate) fn instance_id(&self) -> &str {
         match &self.0 {
             Installed::Harness(_) => deepseek_harness::PROVIDER,
+            Installed::WorkBuddy(_) => WORKBUDDY_PROVIDER,
             Installed::OpenCode { instance_id, .. } => instance_id,
             #[cfg(test)]
             Installed::ProtocolFixture { instance_id, .. } => instance_id,
@@ -329,6 +355,7 @@ impl Installation {
             Installed::OpenCode { instance_id, .. } => {
                 Self::discover_instance(Backend::OpenCode, Some(instance_id))
             }
+            Installed::WorkBuddy(_) => Self::discover(Backend::WorkBuddy),
             _ => Ok(self.clone()),
         }
     }
@@ -425,6 +452,10 @@ impl Installation {
         match &self.0 {
             Installed::Harness(installation) => {
                 installation.acp_command_with_access(workspace, access)
+            }
+            Installed::WorkBuddy(installation) => {
+                Backend::WorkBuddy.access(Some(access.as_str()))?;
+                Ok(installation.command(workspace))
             }
             Installed::OpenCode {
                 executable,

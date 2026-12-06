@@ -419,7 +419,11 @@ fn register_managed_session_with_executor(
         crate::runtime::PROVIDER_CODEX => Some(SessionSource::Codex),
         runtime::claude::PROVIDER => Some(SessionSource::ClaudeCode),
         crate::runtime::acp::managed::OPENCODE_PROVIDER => Some(SessionSource::OpenCode),
-        runtime::deepseek_harness::PROVIDER => None,
+        // Managed ACP history is recorded by this host. The separate WorkBuddy
+        // desktop history source does not identify a WorkBuddy Code CLI session.
+        runtime::deepseek_harness::PROVIDER | crate::runtime::acp::managed::WORKBUDDY_PROVIDER => {
+            None
+        }
         _ => return Err("SESSION_RUNTIME_PROVIDER_UNSUPPORTED".into()),
     };
     let mut reference = runtime::control::SessionRuntimeReference::new_managed(
@@ -813,6 +817,7 @@ fn invoke_managed_with_switch_handoff(
                     | runtime::claude::PROVIDER
                     | runtime::deepseek_harness::PROVIDER
                     | crate::runtime::acp::managed::OPENCODE_PROVIDER
+                    | crate::runtime::acp::managed::WORKBUDDY_PROVIDER
             ) && reference.workspace_ref.as_deref().is_some_and(|workspace| {
                 if let Some(backend) =
                     crate::runtime::acp::managed::Backend::for_provider(&reference.runtime_provider)
@@ -834,7 +839,8 @@ fn invoke_managed_with_switch_handoff(
                     .session_execution_access(&reference.session_id)?
                     .unwrap_or_else(|| runtime::claude::EXECUTION_ACCESS.into()),
                 runtime::deepseek_harness::PROVIDER
-                | crate::runtime::acp::managed::OPENCODE_PROVIDER => ledger
+                | crate::runtime::acp::managed::OPENCODE_PROVIDER
+                | crate::runtime::acp::managed::WORKBUDDY_PROVIDER => ledger
                     .session_execution_access(&reference.session_id)?
                     .unwrap_or_else(|| runtime::deepseek_harness::EXECUTION_ACCESS.into()),
                 crate::runtime::PROVIDER_BUILTIN => "read_only_history".into(),

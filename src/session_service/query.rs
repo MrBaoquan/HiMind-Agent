@@ -64,14 +64,14 @@ pub(crate) fn capability_schema(operation: &str) -> Value {
         "managed_create" => {
             return json!({"type":"object","properties":{
                 "workspace_root":{"type":"string","minLength":1,"maxLength":4096},
-                "runtime_provider":{"type":"string","enum":["personal.codex","personal.claude",super::runtime::deepseek_harness::PROVIDER,crate::runtime::acp::managed::OPENCODE_PROVIDER]},
+                "runtime_provider":{"type":"string","enum":["personal.codex","personal.claude",super::runtime::deepseek_harness::PROVIDER,crate::runtime::acp::managed::OPENCODE_PROVIDER,crate::runtime::acp::managed::WORKBUDDY_PROVIDER]},
                 "runtime_instance_id":{"type":"string","minLength":1,"maxLength":68,"description":"Immutable creation selection. OpenCode accepts an exact enabled ACP launch profile ID and verifies its native executable and protocol; no fallback. Other providers currently accept only their existing provider ID. Omitted keeps the existing default and request identity. Later operations use the stored executor binding."},
                 "execution_access":{"type":"string","enum":["text_suggestions","workspace_tools","workspace_tools_unelevated","read_only","workspace_write","approval_required","full_access"],"description":"Immutable creation choice. Claude Code supports read_only, approval_required and full_access. OpenCode supports read_only and full_access. Operator interaction is available in the main desktop conversation when the executor issues a supported native request."},
                 "project_id":{"type":"string","minLength":1,"maxLength":256}
                 ,"request_id":{"type":"string","minLength":8,"maxLength":128,"pattern":"^[A-Za-z0-9_.:-]+$"}
             },"required":["workspace_root"],"additionalProperties":false,
             "allOf":[{"if":{"properties":{"runtime_provider":{"const":"personal.claude"}},"required":["runtime_provider"]},"then":{"properties":{"execution_access":{"enum":["read_only","approval_required","full_access"]}}},"else":{"properties":{"execution_access":{"enum":["text_suggestions","workspace_tools","workspace_tools_unelevated","read_only","workspace_write","full_access"]}}}},
-                {"if":{"properties":{"runtime_provider":{"const":crate::runtime::acp::managed::OPENCODE_PROVIDER}},"required":["runtime_provider"]},"then":{"properties":{"execution_access":{"enum":["read_only","full_access"]}}}}]});
+                {"if":{"properties":{"runtime_provider":{"enum":[crate::runtime::acp::managed::OPENCODE_PROVIDER,crate::runtime::acp::managed::WORKBUDDY_PROVIDER]}},"required":["runtime_provider"]},"then":{"properties":{"execution_access":{"enum":["read_only","full_access"]}}}}]});
         }
         "managed_get" | "managed_settings" | "managed_snapshot" | "managed_reconcile" => {
             return json!({"type":"object","properties":{
@@ -139,9 +139,9 @@ pub(crate) fn capability_schema(operation: &str) -> Value {
                 }}
                 ,"model_id":{"type":"string","minLength":1,"maxLength":2048,"description":"Optional native model ID selected for this turn."}
                 ,"reasoning_effort":{"type":"string","enum":["none","minimal","low","medium","high","xhigh","max","ultra"],"description":"Optional Codex reasoning effort for an explicit native model in the desktop conversation."}
-                ,"expected_provider":{"type":"string","enum":["personal.codex","acp.opencode"],"description":"Expected composer provider for a new send. Existing request replay takes precedence."}
+                ,"expected_provider":{"type":"string","enum":["personal.codex","acp.opencode","acp.deepseek-harness","personal.claude","acp.workbuddy"],"description":"Expected composer provider for a new send. Existing request replay takes precedence."}
                 ,"expected_switch_selection":{"type":"string","minLength":64,"maxLength":64}
-                ,"expected_execution_access":{"type":"string","enum":["text_suggestions","read_only","workspace_write","full_access","workspace_tools","workspace_tools_unelevated"],"description":"Expected desktop access mode when the first prompt is admitted."}
+                ,"expected_execution_access":{"type":"string","enum":["text_suggestions","read_only","workspace_write","approval_required","full_access","workspace_tools","workspace_tools_unelevated"],"description":"Expected desktop access mode when the first prompt is admitted."}
                 ,"skill_references":{"type":"array","minItems":1,"maxItems":8,"items":{
                     "type":"object","properties":{"name":{"type":"string","minLength":1,"maxLength":160},"id":{"type":"string","pattern":"^[a-f0-9]{64}$"},"revision":{"type":"string","pattern":"^[a-f0-9]{64}$"}},
                     "required":["name","id","revision"],"additionalProperties":false

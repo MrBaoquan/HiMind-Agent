@@ -1308,6 +1308,8 @@ pub(super) fn create_with_pinned_executor(
         && provider == crate::runtime::PROVIDER_CODEX
     {
         Ok(super::provider::Prepared::Codex(workspace.into()))
+    } else if expected.is_some() && provider == super::runtime::claude::PROVIDER {
+        Ok(super::provider::Prepared::Claude(workspace.into()))
     } else if let Some(binding) = expected {
         crate::runtime::acp::managed::Backend::for_provider(provider)
             .map(|backend| {
@@ -1368,6 +1370,7 @@ pub(super) fn create_with_pinned_executor(
                     | "CODEX_CREATE_PREFLIGHT_FAILED"
                     | "CODEX_AUTH_REQUIRED"
                     | "CODEX_AUTH_STATE_INVALID"
+                    | "WORKBUDDY_AUTH_REQUIRED"
                     | "SESSION_EXECUTOR_BINDING_CONFLICT"
             ) || super::service_routes::known_rejection(&error);
             if let Err(write) = ledger.update_session_request(
@@ -2520,6 +2523,7 @@ mod native_access_tests {
             crate::runtime::PROVIDER_CODEX,
             super::super::runtime::deepseek_harness::PROVIDER,
             crate::runtime::acp::managed::OPENCODE_PROVIDER,
+            crate::runtime::acp::managed::WORKBUDDY_PROVIDER,
         ] {
             let modes = if provider == super::super::runtime::deepseek_harness::PROVIDER {
                 vec![
@@ -2528,7 +2532,11 @@ mod native_access_tests {
                     Some("workspace_write"),
                     Some("full_access"),
                 ]
-            } else if provider == crate::runtime::acp::managed::OPENCODE_PROVIDER {
+            } else if matches!(
+                provider,
+                crate::runtime::acp::managed::OPENCODE_PROVIDER
+                    | crate::runtime::acp::managed::WORKBUDDY_PROVIDER
+            ) {
                 vec![None, Some("read_only"), Some("full_access")]
             } else {
                 vec![
@@ -2560,6 +2568,9 @@ mod native_access_tests {
                 let reopened = LocalRunLedger::new(ledger.path().to_path_buf());
                 let recovered = reconcile(&reopened, &id).unwrap();
                 let managed = recovered["session"]["session_id"].as_str().unwrap();
+                if provider == crate::runtime::acp::managed::WORKBUDDY_PROVIDER {
+                    assert!(recovered["session"]["history_session_id"].is_null());
+                }
                 assert_eq!(
                     reopened
                         .session_execution_access(managed)
@@ -2604,6 +2615,6 @@ mod native_access_tests {
                 );
             }
         }
-        assert_eq!(ledger.list_session_bindings(10, 0).unwrap().1, 10);
+        assert_eq!(ledger.list_session_bindings(20, 0).unwrap().1, 13);
     }
 }

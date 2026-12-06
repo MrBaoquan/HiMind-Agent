@@ -37,30 +37,37 @@ struct Preview {
 
 static PREVIEWS: LazyLock<Mutex<HashMap<String, Preview>>> = LazyLock::new(Mutex::default);
 const PREVIEW_TTL: Duration = Duration::from_secs(5 * 60);
+const EXECUTORS: &[&str] = &[
+    crate::runtime::PROVIDER_CODEX,
+    crate::runtime::acp::managed::OPENCODE_PROVIDER,
+    super::runtime::deepseek_harness::PROVIDER,
+    super::runtime::claude::PROVIDER,
+    crate::runtime::acp::managed::WORKBUDDY_PROVIDER,
+];
 
 fn target_accesses(provider: &str) -> &'static [&'static str] {
     match provider {
         crate::runtime::PROVIDER_CODEX => &["read_only", "workspace_write", "full_access"],
         crate::runtime::acp::managed::OPENCODE_PROVIDER => &["read_only", "full_access"],
+        super::runtime::deepseek_harness::PROVIDER => &["read_only", "full_access"],
+        super::runtime::claude::PROVIDER => &["read_only", "approval_required", "full_access"],
+        crate::runtime::acp::managed::WORKBUDDY_PROVIDER => &["read_only", "full_access"],
         _ => &[],
     }
 }
 
 fn effective_access(ledger: &LocalRunLedger, id: &str, provider: &str) -> ServiceResult<String> {
-    Ok(ledger.session_execution_access(id)?.unwrap_or_else(|| {
-        if provider == crate::runtime::PROVIDER_CODEX {
-            "text_suggestions".into()
-        } else {
-            "read_only".into()
-        }
-    }))
+    Ok(ledger
+        .session_execution_access(id)?
+        .unwrap_or_else(|| match provider {
+            crate::runtime::PROVIDER_CODEX => "text_suggestions".into(),
+            super::runtime::claude::PROVIDER => super::runtime::claude::EXECUTION_ACCESS.into(),
+            _ => "read_only".into(),
+        }))
 }
 
 fn eligible_provider(provider: &str) -> bool {
-    matches!(
-        provider,
-        crate::runtime::PROVIDER_CODEX | crate::runtime::acp::managed::OPENCODE_PROVIDER
-    )
+    EXECUTORS.contains(&provider)
 }
 
 pub(super) fn lock(id: &str) -> ServiceResult<crate::store::atomic_file::AtomicFileLock> {
@@ -341,11 +348,13 @@ fn select(operation: &str, value: Value) -> ServiceResult<Value> {
         }
         if reference.runtime_provider == crate::runtime::PROVIDER_CODEX {
             ledger.update_codex_native_access(&active, access)?;
-        } else {
+        } else if reference.runtime_provider == crate::runtime::acp::managed::OPENCODE_PROVIDER {
             if super::provider::runtime_repair_required(&ledger, &reference) {
                 super::provider::repair_executor(&reference)?;
             }
             super::provider::change_opencode_access(&reference, access)?;
+        } else {
+            return Err("SESSION_EXECUTION_ACCESS_UNSUPPORTED".into());
         }
         super::changes::notify(&id);
         return Ok(json!({"execution_access":access}));
@@ -459,7 +468,12 @@ fn select(operation: &str, value: Value) -> ServiceResult<Value> {
         let chosen = request
             .execution_access
             .as_deref()
-            .or_else(|| pending.as_ref().map(|intent| intent.access.as_str()))
+            .or_else(|| {
+                pending
+                    .as_ref()
+                    .filter(|intent| intent.provider == provider)
+                    .map(|intent| intent.access.as_str())
+            })
             .or_else(|| {
                 options
                     .contains(&source_access.as_str())
@@ -1220,9 +1234,11 @@ pub(super) fn invoke(operation: &str, value: &Value) -> ServiceResult<Value> {
         }
         let pending = ledger.session_switch(root)?;
         result["service_accepted_request"] = json!(ledger.session_service_accepted_request(root)?);
-        let provider = result["session"]["runtime_provider"]
+        let provider_id = result["session"]["runtime_provider"]
             .as_str()
-            .unwrap_or_default();
+            .unwrap_or_default()
+            .to_owned();
+        let provider = provider_id.as_str();
         let editable = match provider {
             crate::runtime::PROVIDER_CODEX => {
                 access(&ledger, &active).is_ok()
@@ -1241,14 +1257,23 @@ pub(super) fn invoke(operation: &str, value: &Value) -> ServiceResult<Value> {
             result["runtime_capabilities"]["editable_execution_access"] =
                 json!(target_accesses(provider));
         }
-        if eligible_provider(
-            result["session"]["runtime_provider"]
-                .as_str()
-                .unwrap_or_default(),
-        ) {
+        if eligible_provider(provider) {
+            let targets = EXECUTORS
+                .iter()
+                .copied()
+                .filter(|candidate| {
+                    *candidate != provider
+                        && (*candidate != crate::runtime::acp::managed::WORKBUDDY_PROVIDER
+                            || crate::runtime::acp::managed::Installation::discover(
+                                crate::runtime::acp::managed::Backend::WorkBuddy,
+                            )
+                            .is_ok())
+                })
+                .collect::<Vec<_>>();
             let unknown_request = unknown_switched_inbox_request(&ledger, root, &result["inbox"])?;
             result["executor_switch"] = json!({
                 "available": !ledger.is_plugin_proposal_session(root)? && !ledger.session_is_deleted(root)?,
+                "targets": targets,
                 "first_request":pending.as_ref().and_then(|intent| intent.first_request.as_deref()).or(unknown_request),
                 "pending":pending.as_ref().map(|intent| {
                     let reconcile = ledger.session_request(&intent.create_request)?
