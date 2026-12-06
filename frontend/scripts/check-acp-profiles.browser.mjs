@@ -18,12 +18,12 @@ await server.listen();
 const browser = await chromium.launch({ headless: true, ...(process.env.CHROMIUM_EXECUTABLE ? { executablePath: process.env.CHROMIUM_EXECUTABLE } : {}) });
 const cases = [], errors = [];
 const url = `http://127.0.0.1:${server.httpServer.address().port}/__acp`;
-async function enter(page, kind) {
+async function enter(page, kind, query = '') {
   page.on('pageerror', error => errors.push(error.message));
-  await page.goto(`${url}?case=${kind}`);
-  const tab = page.getByRole('tab', { name: '运行环境', exact: true });
+  await page.goto(`${url}?case=${kind}${query}`);
+  const tab = page.getByRole('tab', { name: '执行器', exact: true });
   await tab.click();
-  await page.getByRole('tabpanel', { name: '运行环境', exact: true }).waitFor();
+  await page.getByRole('tabpanel', { name: '执行器', exact: true }).waitFor();
   assert.equal(await tab.getAttribute('aria-selected'), 'true');
 }
 function geometry(page) { return page.evaluate(() => {
@@ -35,6 +35,28 @@ function geometry(page) { return page.evaluate(() => {
       || (detail && detail.scrollWidth > detail.clientWidth + 1) || values.some(el => el.scrollWidth > el.clientWidth + 1) };
 }); }
 try {
+  for (const width of [360, 1024]) {
+    const theme = width === 360 ? 'dark' : 'light';
+    const page = await browser.newPage({ viewport: { width, height: 850 }, colorScheme: theme, hasTouch: width === 360 });
+    await enter(page, 'passive', '&onboarding');
+    const directory = page.getByRole('region', { name: '对话执行器' });
+    const workBuddy = directory.locator('article').filter({ hasText: 'WorkBuddy Code CLI' });
+    const openCode = directory.locator('article').filter({ hasText: 'OpenCode' });
+    await openCode.getByText('已发现 · 跟随桌面更新 · 2.4.4', { exact: true }).waitFor();
+    assert.equal(await page.locator('.acp-advanced-profiles').getAttribute('open'), null);
+    assert.deepEqual(await page.evaluate(() => window.fixtureActions), []);
+    await workBuddy.getByRole('button', { name: '安装', exact: true }).click();
+    await workBuddy.getByRole('button', { name: '安装中…', exact: true }).waitFor();
+    assert.equal(await workBuddy.getByRole('button', { name: '安装中…', exact: true }).isDisabled(), true);
+    await workBuddy.getByRole('button', { name: '登录', exact: true }).click();
+    await workBuddy.getByRole('button', { name: '检查账号', exact: true }).click();
+    await workBuddy.getByText('可用', { exact: true }).waitFor();
+    assert.deepEqual(await page.evaluate(() => window.fixtureActions), ['install', 'login', 'check']);
+    assert.equal((await geometry(page)).overflow, false);
+    await page.screenshot({ path: resolve(evidence, `directory-${width}-${theme}.png`) });
+    cases.push({ kind: 'onboarding', width, theme, actions: ['install', 'login', 'check'] });
+    await page.close();
+  }
   for (const width of [320, 360, 420, 768, 1024, 1440]) for (const theme of ['light', 'dark']) {
     const page = await browser.newPage({ viewport: { width, height: 900 }, colorScheme: theme });
     await enter(page, 'passive');

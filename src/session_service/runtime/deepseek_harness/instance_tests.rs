@@ -164,8 +164,18 @@ fn two_selected_profiles_use_separate_owners_and_durable_requests_without_defaul
     let _environment = Environment::new(&fixture);
     install_synthetic_peers(&fixture);
     assert!(
-        Installation::discover(Backend::OpenCode).is_err(),
-        "No default profile is configured"
+        acp_profiles::list()
+            .unwrap()
+            .iter()
+            .all(|profile| profile.provider_id != Backend::OpenCode.provider()),
+        "The fixture must not register a default profile"
+    );
+    assert_eq!(
+        Installation::discover_instance(Backend::OpenCode, Some("acp.unregistered"))
+            .err()
+            .as_deref(),
+        Some("OPENCODE_PROFILE_UNAVAILABLE"),
+        "An unregistered named instance cannot use the discovered default"
     );
     let mut controllers = Controllers::default();
     controllers.start(&fixture.workspace, "acp.selected-a");

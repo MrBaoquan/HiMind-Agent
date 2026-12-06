@@ -1298,6 +1298,46 @@ pub(crate) fn resolve_executable(program: &str) -> Option<PathBuf> {
     None
 }
 
+/// Fresh executable discovery for supported local executors. Preserve the
+/// process PATH first and pick up Windows installer changes without mutating it.
+pub(crate) fn local_executable_directories() -> Vec<PathBuf> {
+    let mut directories: Vec<_> = executable_search_directories()
+        .into_iter()
+        .filter(|path| path.is_absolute())
+        .collect();
+    #[cfg(windows)]
+    for (hive, location) in [
+        (winreg::enums::HKEY_CURRENT_USER, r"Environment"),
+        (
+            winreg::enums::HKEY_LOCAL_MACHINE,
+            r"SYSTEM\CurrentControlSet\Control\Session Manager\Environment",
+        ),
+    ] {
+        let path = winreg::RegKey::predef(hive)
+            .open_subkey(location)
+            .and_then(|key| key.get_value::<String, _>("Path"));
+        if let Ok(path) = path {
+            for directory in env::split_paths(&path).filter(|path| path.is_absolute()) {
+                if !directories.contains(&directory) {
+                    directories.push(directory);
+                }
+            }
+        }
+    }
+    directories
+}
+
+pub(crate) fn resolve_local_executable(program: &str) -> Option<PathBuf> {
+    if Path::new(program).is_absolute() {
+        return resolve_executable(program);
+    }
+    let names = executable_candidate_names(program);
+    local_executable_directories()
+        .into_iter()
+        .flat_map(|directory| names.iter().map(move |name| directory.join(name)))
+        .find(|path| path.is_file())
+}
+
 /// 待查文件名。Windows 下 PATHEXT 后缀优先，原名最后兜底。
 ///
 /// 顺序很关键：`C:\Program Files\nodejs` 里同时存在无扩展名的 `npx`（Git for Windows

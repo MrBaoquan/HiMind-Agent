@@ -239,15 +239,44 @@ try {
   assert.equal(await page.getByRole('log', { name: '对话消息' }).getByText('先核对这条反馈，再由我发送。').count(), 0);
   await page.screenshot({ path: resolve(runtime.directory, 'work-item-newly-registered.png') });
 
+  await page.goto(url + '?shell-entry&executor-onboarding', { waitUntil: 'domcontentloaded' });
+  await textbox.fill('保留尚未发送的草稿');
+  await page.getByLabel('对话执行器', { exact: true }).first().click();
+  await page.locator('button[data-executor="acp.opencode"]').click();
+  await page.getByLabel('对话执行器', { exact: true }).first().click();
+  await button('OpenCode 运行配置').click();
+  const profileSelector = page.getByRole('combobox', { name: 'OpenCode 配置实例' });
+  assert.equal(await profileSelector.inputValue(), 'acp.opencode');
+  assert.equal(await profileSelector.locator('option[value="acp.fixed"]').isDisabled(), true);
+  await page.getByText('C:/OpenCode/2.4.4-x64/opencode-cli.exe', { exact: true }).waitFor();
+  assert.equal(await page.evaluate(() => sessionStorage.getItem('fixture-acp-profile-reads')), null);
+  assert.equal(await button('发送').isDisabled(), false);
+  await textbox.focus();
+  await page.getByLabel('对话执行器', { exact: true }).first().click();
+  await page.locator('button[data-executor="acp.workbuddy"]').click();
+  const setup = page.locator('.conversation-executor-setup');
+  await setup.getByRole('button', { name: '安装', exact: true }).waitFor();
+  assert.equal(await button('发送').isDisabled(), true);
+  assert.equal(await page.evaluate(() => sessionStorage.getItem('fixture-executor-setup')), null);
+  await setup.getByRole('button', { name: '安装', exact: true }).click();
+  await setup.getByRole('button', { name: '登录', exact: true }).click();
+  await setup.getByRole('button', { name: '检查账号', exact: true }).click();
+  await setup.waitFor({ state: 'hidden' });
+  assert.equal(await button('发送').isDisabled(), false);
+  assert.equal(await textbox.inputValue(), '保留尚未发送的草稿');
+  assert.deepEqual(await page.evaluate(() => JSON.parse(sessionStorage.getItem('fixture-executor-setup'))), ['install', 'login', 'check']);
+  await page.screenshot({ path: resolve(runtime.directory, 'workbuddy-composer-ready.png') });
+
   assert.deepEqual(failures, []);
   writeFileSync(resolve(runtime.directory, 'result.json'), JSON.stringify({
     checks: ['failed preview preserves selection', 'stale status cannot undo cancellation', 'target model and provider are sent together', 'compatible selection completes with one pick', 'incompatible source requires explicit access', 'pending intent and draft survive reload', 'both directions keep app identity and workspace', 'segment boundaries and distinct receipts', 'handoff refreshes a newly registered workspace and opens the unsent draft', 'previous Codex terminal stays accessible after the OpenCode segment starts',
       'saved and excluded handoff is exactly what dispatch uses', 'uncertain creation and delivery survive reload with send protection',
       'confirmed rejection restores without overwriting the next draft', 'double click and readback keep the original request identity', 'late proof safely unlocks the recovered draft without resubmitting',
-      'five executor menus reach each directed pair; first send and follow-up retain the same application conversation'],
+      'five executor menus reach each directed pair; first send and follow-up retain the same application conversation',
+      'OpenCode uses the resolved directory without reading the legacy profile endpoint and WorkBuddy setup preserves the unsent composer draft'],
     directedRoutes,
   }, null, 2));
-  console.log(JSON.stringify({ passed: true, groups: 16, directedRoutes: directedRoutes.length, evidence: runtime.directory }));
+  console.log(JSON.stringify({ passed: true, groups: 17, directedRoutes: directedRoutes.length, evidence: runtime.directory }));
 } catch (error) {
   await page.screenshot({ path: resolve(runtime.directory, 'failure.png') }).catch(() => {});
   throw error;

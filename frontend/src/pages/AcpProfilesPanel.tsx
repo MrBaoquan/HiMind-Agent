@@ -1,7 +1,9 @@
 import { useEffect, useRef, useState } from 'react';
-import { Bot, CircleAlert, CircleCheck, Code2, Cpu, Github, Pencil, Plus, Power, Save, Terminal, Trash2, X } from 'lucide-react';
+import { Bot, CircleAlert, CircleCheck, Code2, Cpu, Github, Pencil, Plus, Power, RotateCw, Save, Terminal, Trash2, X } from 'lucide-react';
 import { Pill } from '../components/Common';
 import { useConfirm } from '../components/ConfirmDialog';
+import { useExecutorDirectory } from '../services/executorDirectory';
+import { ExecutorDirectoryRow } from './ExecutorSetup';
 import {
   acpPolicyOptions,
   acpPresets,
@@ -52,6 +54,13 @@ function LocalRuntimeIcon({ icon }: { icon: LocalRuntimeIconName }) {
 
 export function AcpProfilesPanel({ snapshot, busyAction, onSave, onSetEnabled, onRemove }: AcpProfilesPanelProps) {
   const confirm = useConfirm();
+  const directory = useExecutorDirectory();
+  const advancedProfiles = useRef<HTMLDetailsElement>(null);
+  function openAdvancedProfiles() {
+    if (!advancedProfiles.current) return;
+    advancedProfiles.current.open = true;
+    advancedProfiles.current.querySelector('summary')?.focus();
+  }
   const [draft, setDraft] = useState<ProfileDraft | null>(null);
   const [error, setError] = useState('');
   const [pending, setPending] = useState('');
@@ -227,6 +236,18 @@ export function AcpProfilesPanel({ snapshot, busyAction, onSave, onSetEnabled, o
 
   return (
     <div className="acp-profiles-content">
+      <section className="ai-client-section" aria-label="对话执行器">
+        <div className="ai-section-heading">
+          <h3>对话执行器</h3>
+          <button className="btn btn-icon" type="button" title="重新发现执行器" aria-label="重新发现执行器"
+            onClick={() => void directory.refresh(true)}><RotateCw size={15} /></button>
+        </div>
+        {directory.rows ? <div className="ai-client-list executor-directory-list">
+          {directory.rows.map(entry => <ExecutorDirectoryRow key={entry.provider_id} entry={entry} onManage={openAdvancedProfiles} onChanged={() => void directory.refresh(true)} />)}
+        </div> : directory.error ? <small role="status">暂时无法读取执行器</small> : <small role="status">正在发现本机执行器…</small>}
+      </section>
+      <details ref={advancedProfiles} className="acp-advanced-profiles" open={directory.error && !directory.rows ? true : undefined}>
+      <summary>高级运行配置</summary>
       <section className="ai-overview">
         <div className="ai-overview-main">
           <div className="ai-overview-icon"><Bot size={20} /></div>
@@ -426,6 +447,7 @@ export function AcpProfilesPanel({ snapshot, busyAction, onSave, onSetEnabled, o
           {!profiles.length ? <div className="ai-empty-row"><span className="ai-empty-icon"><CircleCheck size={14} /></span><span>接入运行环境后，工作流的 AI 步骤就能选它执行</span></div> : null}
         </div>
       </section>
+      </details>
     </div>
   );
 }

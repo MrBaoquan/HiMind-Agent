@@ -2,14 +2,37 @@ import React, { useLayoutEffect, useState } from 'react';
 import { createRoot } from 'react-dom/client';
 import { AiConnectionsPage } from '../../src/pages/AiConnectionsPage';
 import { ConfirmProvider } from '../../src/components/ConfirmDialog';
-import type { AcpRuntimeProfileSnapshot } from '../../src/services/agentApi';
+import type { AcpRuntimeProfileSnapshot, ExecutorDirectoryEntry } from '../../src/services/agentApi';
 import { agentApi } from '../../src/services/agentApi';
 import '../../styles.css';
 
 const actions: string[] = [];
 const snapshotLabels: string[][] = [];
 const fail = async (action: string): Promise<never> => { actions.push(action); throw new Error(`Unexpected fixture operation: ${action}`); };
-Object.assign(window, { fixtureActions: actions, fixtureSnapshotLabels: snapshotLabels, __TAURI_INTERNALS__: { invoke: (command: string) => fail(command) } });
+Object.assign(window, { fixtureActions: actions, fixtureSnapshotLabels: snapshotLabels, __TAURI_INTERNALS__: { invoke: (command: string) => command.startsWith('plugin:event|') ? Promise.resolve(1) : fail(command), transformCallback: () => 1 } });
+const executorDirectoryPresentation = new URLSearchParams(location.search).has('onboarding');
+let workBuddyState: ExecutorDirectoryEntry['state'] = 'missing';
+agentApi.conversationExecutors = async () => {
+  if (!executorDirectoryPresentation) throw new Error('Directory unavailable in legacy fixture');
+  const openCode = {
+    instance_id: 'acp.opencode', label: 'OpenCode', state: 'installed', source: 'desktop_update', version: '2.4.4',
+    configured_version: '2.2.7', configured_executable: 'C:/Old/OpenCode/2.2.7-x64/opencode-cli.exe',
+    resolved_executable: 'C:/OpenCode/2.4.4-x64/opencode-cli.exe',
+  } as const;
+  return [
+    { provider_id: 'personal.codex', state: 'installed' },
+    { provider_id: 'personal.claude', state: 'missing' },
+    { provider_id: 'acp.deepseek-harness', state: 'installed' },
+    { provider_id: 'acp.opencode', ...openCode, instances: [openCode] },
+    { provider_id: 'acp.workbuddy', state: workBuddyState },
+  ];
+};
+agentApi.setupWorkBuddy = async action => {
+  actions.push(action);
+  await new Promise(resolve => setTimeout(resolve, 200));
+  workBuddyState = action === 'install' ? 'sign_in' : action === 'login' ? 'check_account' : 'ready';
+  return { provider_id: 'acp.workbuddy', state: workBuddyState };
+};
 const profile = { provider_id: 'acp.diagnostic', display_name: '诊断示例', executable: 'npx', args: ['-y', '@example/adapter@configured-1.0'], version: 'configured-1.0', permission_policy: 'prompt', enabled: true };
 const longPath = 'C:\\Program Files\\工具安装目录\\' + 'long-installation-path\\'.repeat(9) + 'npx.cmd';
 const installation = {

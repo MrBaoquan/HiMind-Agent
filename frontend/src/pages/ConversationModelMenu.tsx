@@ -82,6 +82,7 @@ type Props = (DraftProps | SessionProps) & {
   favoriteInstanceId?: string;
   runtimeRevision?: number;
   onRepair?: () => Promise<void>;
+  onSetUpExecutor?: () => void;
   services?: import('../services/managedSessions').ManagedServiceCatalog;
   onSelectService?: (serviceId?: string, modelId?: string) => Promise<boolean>;
   onOpenServices?: (add: boolean) => void;
@@ -102,7 +103,7 @@ export function ConversationModelMenu(props: Props) {
     : [props.session.runtime_provider, conversationPathKey(props.session.workspace_ref), props.session.session_id, props.session.provider_session_id, props.instanceRevision, props.runtimeRevision]);
   const cached = catalogs.get(key);
   const [catalog, setCatalog] = useState<{ key: string; value: ModelCatalog }>();
-  const [failure, setFailure] = useState<{ key: string; message: string; action: string; repair?: boolean }>();
+  const [failure, setFailure] = useState<{ key: string; message: string; action: string; repair?: boolean; setup?: boolean }>();
   const [choosingService, setChoosingService] = useState<{ model?: string }>();
   const [search, setSearch] = useState('');
   const favorites = useNavigationPreference(modelFavoritesKey, normalizeFavorites);
@@ -195,6 +196,10 @@ export function ConversationModelMenu(props: Props) {
       if (request.current !== version) return;
       const { detail } = managedError(error);
       const issue = [
+        ['WORKBUDDY_AUTH_REQUIRED', 'WorkBuddy 需要登录', '管理执行器'],
+        ['WORKBUDDY_CONFIG_DIRECTORY_UNAVAILABLE', 'WorkBuddy 需要登录', '管理执行器'],
+        ['WORKBUDDY_PROFILE_UNAVAILABLE', '找不到 WorkBuddy Code CLI', '管理执行器'],
+        ['WORKBUDDY_RELEASE_UNSUPPORTED', '此 WorkBuddy 版本暂不支持', '管理执行器'],
         ['OPENCODE_PROFILE_UNAVAILABLE', 'OpenCode 运行配置不可用', '重新读取'],
         ['OPENCODE_RUNTIME_UNAVAILABLE', '找不到 OpenCode 程序', '重新检测'],
         ['OPENCODE_NATIVE_EXECUTABLE_REQUIRED', 'OpenCode 启动项不是原生程序', '重新检测'],
@@ -206,13 +211,21 @@ export function ConversationModelMenu(props: Props) {
         ['SESSION_SETTINGS_OFFLINE', '执行器连接暂不可用', '重新读取'],
       ].find(([code]) => detail.includes(code));
       const repair = issue?.[0] === 'OPENCODE_EXECUTOR_REPAIR_REQUIRED' && Boolean(props.onRepair);
-      setFailure({ key, message: issue?.[1] ?? '暂时无法读取模型', action: repair ? '修复连接' : issue?.[0] === 'OPENCODE_EXECUTOR_REPAIR_REQUIRED' ? '重新检测' : issue?.[2] ?? '重试', repair });
+      const setup = issue?.[0].startsWith('WORKBUDDY_') && Boolean(props.onSetUpExecutor);
+      setFailure({ key, message: issue?.[1] ?? '暂时无法读取模型', action: setup ? '管理执行器'
+        : repair ? '修复连接' : issue?.[0] === 'OPENCODE_EXECUTOR_REPAIR_REQUIRED' ? '重新检测'
+        : issue?.[2] === '管理执行器' ? '重试' : issue?.[2] ?? '重试', repair, setup });
     } finally {
       if (request.current === version) inFlight.current = false;
     }
   }
 
   async function recoverCatalog() {
+    if (modelIssue?.setup && props.onSetUpExecutor) {
+      close();
+      props.onSetUpExecutor();
+      return;
+    }
     if (!modelIssue?.repair || !props.onRepair) return readOptions(true);
     try {
       await props.onRepair();

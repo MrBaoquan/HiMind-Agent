@@ -1968,7 +1968,7 @@ try {
     const draft = missing.getByRole('textbox',{name:'消息',exact:true});
     await draft.fill('OpenCode 配置不可用时保留草稿');
     await missing.getByRole('button',{name:'发送',exact:true}).click();
-    await missing.getByText('所选 OpenCode 配置不可用，请到「AI 连接 → 运行环境」核对。',{exact:true}).waitFor();
+    await missing.getByText('所选 OpenCode 配置不可用，请到「AI 与执行器 → 执行器」核对。',{exact:true}).waitFor();
     assert.equal(await draft.inputValue(),'OpenCode 配置不可用时保留草稿');
     assert.equal(await missing.evaluate(() => JSON.parse(localStorage.getItem('managed-conversation-browser-backend'))?.sessions.length ?? 0),0);
     await missing.screenshot({path:resolve(evidence,'opencode-profile-missing-1024.png')});
@@ -2066,7 +2066,7 @@ try {
     assert.equal(await page.evaluate(() => sessionStorage.getItem('fixture-unexpected-probe')), null);
     instanceSelectionCases.push({ case: 'exact-native-profile-create-preference-reload-and-existing-binding', models: 0, probes: 0 });
   } finally { await selectedInstance.context.close(); }
-  for (const scenario of [{ name: 'empty', query: '&instance-profiles-empty', text: '没有 OpenCode 原生配置，请到「AI 连接 → 运行环境」添加。' }, { name: 'missing', preferred: 'acp.removed', text: '所选配置不存在或不再是 OpenCode 原生配置，请核对后主动选择。' }, { name: 'disabled', preferred: 'acp.disabled', text: '所选配置已停用，请启用或主动选择其他配置。' }, { name: 'failed', fail: true, text: 'OpenCode 配置读取失败，请在运行配置中重试。' }]) {
+  for (const scenario of [{ name: 'empty', query: '&instance-profiles-empty', text: '没有找到 OpenCode，请到「AI 与执行器 → 执行器」检查。' }, { name: 'missing', preferred: 'acp.removed', text: '所选配置不存在或不再是 OpenCode 原生配置，请核对后主动选择。' }, { name: 'disabled', preferred: 'acp.disabled', text: '所选配置已停用，请启用或主动选择其他配置。' }, { name: 'failed', fail: true, text: 'OpenCode 配置读取失败，请在运行配置中重试。' }]) {
     const fixture = await instancePage(scenario);
     try {
       const { page, select } = fixture;

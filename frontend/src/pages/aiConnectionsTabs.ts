@@ -14,8 +14,8 @@ export const AI_CONNECTIONS_TAB_LABELS: Record<AiConnectionsTab, string> = {
   services: 'AI 服务',
   gateway: '模型网关',
   routes: '能力路由',
-  acp: '运行环境',
+  acp: '执行器',
 };
 
 /** 左栏条目说明与页头说明共用同一句话。 */
-export const AI_CONNECTIONS_DESCRIPTION = '接入本机 AI 工具，管理 AI 服务、模型网关、能力路由与运行环境。';
+export const AI_CONNECTIONS_DESCRIPTION = '接入本机 AI 工具，管理 AI 服务、模型网关、能力路由与执行器。';

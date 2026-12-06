@@ -21,6 +21,7 @@ pub(crate) mod codex_usage;
 pub(crate) mod codex_usage_delivery;
 pub(crate) mod copilot;
 pub(crate) mod deepseek_harness;
+pub(crate) mod executor_directory;
 #[cfg(all(test, windows))]
 mod executor_live;
 #[cfg(all(test, windows))]

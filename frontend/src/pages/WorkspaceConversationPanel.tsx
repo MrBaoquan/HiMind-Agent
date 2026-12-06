@@ -36,6 +36,8 @@ import { locateConversationRequest, type ConversationActionTarget } from '../wor
 import { conversationWorkStatus, type ConversationWorkSnapshot } from '../work/conversationActions';
 import type { NavigationTarget } from '../types';
 import { ConversationPermissionMenu, executionAccessLabel, isConversationAccess } from './ConversationPermissionMenu';
+import { executorInstallGuide, executorStateLabel, WorkBuddySetup } from './ExecutorSetup';
+import { useExecutorDirectory } from '../services/executorDirectory';
 import type { ExecutorSwitchHandoff, ExecutorSwitchPreview, ExecutorSwitchRecovery, ExecutorSwitchSelection } from '../services/managedSessions';
 import { ConversationProjectList, type ConversationProjectNavigation, type ConversationSelection } from './ConversationProjectList';
 import { ConversationGitWorkspaceButton } from './ConversationGitWorkspaces';
@@ -143,6 +145,7 @@ type DraftAccessDefaults = {
   'personal.claude'?: ClaudeExecutionAccess | 'selected_workspace_files';
   'acp.deepseek-harness'?: NativeExecutionAccess;
   'acp.opencode'?: Exclude<NativeExecutionAccess, 'workspace_write'>;
+  'acp.workbuddy'?: Exclude<NativeExecutionAccess, 'workspace_write'>;
 };
 
 function normalizeDraftAccessDefaults(value: unknown): DraftAccessDefaults {
@@ -271,14 +274,19 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
   const [accessOverrides, setAccessOverrides] = useState<{ path: string; choices: DraftAccessDefaults }>();
   const [opencodeInstance, setOpencodeInstance] = useState(initialUiState.defaultOpenCodeInstance || 'acp.opencode');
   const [profileReload, setProfileReload] = useState(0);
+  const executorDirectory = useExecutorDirectory(active);
+  const opencodeDirectory = executorDirectory.rows?.find(row => row.provider_id === 'acp.opencode');
+  const opencodeInstanceStatus = opencodeDirectory?.instances?.find(row => row.instance_id === opencodeInstance);
+  const workBuddy = executorDirectory.rows?.find(row => row.provider_id === 'acp.workbuddy');
   const [opencodeProfiles, setOpencodeProfiles] = useState<{ project: string; state: 'loading' | 'ready' | 'error'; items: AcpRuntimeProfile[] }>({ project: projectId, state: 'loading', items: [] });
   useEffect(() => {
-    if (!active || provider !== 'acp.opencode') return;
+    // The profile editor endpoint is a fallback for older hosts. Current
+    // hosts already return the resolved instance inventory in the directory.
+    if (!active || provider !== 'acp.opencode' || opencodeDirectory || !executorDirectory.error) return;
     let disposed = false;
     setOpencodeProfiles({ project: projectId, state: 'loading', items: [] });
     void agentApi.acpRuntimeProfiles().then(snapshot => {
       if (disposed) return;
-      // This is configured launch metadata, never an authentication or runtime probe.
       const items = snapshot.profiles.filter(profile => /^acp\.[A-Za-z0-9._-]{1,64}$/.test(profile.provider_id)
         && profile.provider_id.trim() === profile.provider_id
         && ['opencode', 'opencode.exe', 'opencode-cli', 'opencode-cli.exe'].includes(profile.executable.split(/[\\/]/).pop()?.toLowerCase() || '')
@@ -288,13 +296,26 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
       if (!disposed) setOpencodeProfiles({ project: projectId, state: 'error', items: [] });
     });
     return () => { disposed = true; };
-  }, [active, provider, projectId, profileReload]);
+  }, [active, provider, projectId, profileReload, opencodeDirectory, executorDirectory.error]);
   const opencodeProfilesReady = opencodeProfiles.project === projectId && opencodeProfiles.state === 'ready';
   const opencodeProfile = opencodeProfilesReady ? opencodeProfiles.items.find(item => item.provider_id === opencodeInstance) : undefined;
-  const opencodeSelectionReady = Boolean(opencodeProfile?.enabled);
-  const opencodeSelectionIssue = opencodeProfiles.project !== projectId || opencodeProfiles.state === 'loading' ? '正在读取 OpenCode 配置…'
+  const opencodeSelectionReady = opencodeDirectory
+    ? opencodeInstanceStatus?.state === 'installed'
+    : Boolean(opencodeProfile?.enabled);
+  // Account observations expire. The native submit path remains authoritative
+  // when the last account check is absent or stale.
+  const workBuddySelectionReady = workBuddy?.state === 'ready' || workBuddy?.state === 'check_account';
+  const providerInstallation = executorDirectory.rows?.find(row => row.provider_id === provider);
+  const draftExecutor = providerInstallation?.provider_id === 'acp.opencode' && opencodeInstanceStatus
+    ? { ...providerInstallation, ...opencodeInstanceStatus } : providerInstallation;
+  const draftExecutorReady = provider === 'acp.opencode' ? opencodeSelectionReady
+    : provider === 'acp.workbuddy' ? workBuddySelectionReady : draftExecutor?.state !== 'missing';
+  const opencodeSelectionIssue = opencodeDirectory
+    ? !opencodeInstanceStatus ? '所选配置不存在，请选择一个配置。'
+      : opencodeSelectionReady ? '' : executorStateLabel[opencodeInstanceStatus.state]
+    : opencodeProfiles.project !== projectId || opencodeProfiles.state === 'loading' ? '正在读取 OpenCode 配置…'
     : opencodeProfiles.state === 'error' ? 'OpenCode 配置读取失败，请在运行配置中重试。'
-    : !opencodeProfiles.items.length ? '没有 OpenCode 原生配置，请到「AI 连接 → 运行环境」添加。'
+    : !opencodeProfiles.items.length ? '没有找到 OpenCode，请到「AI 与执行器 → 执行器」检查。'
     : !opencodeProfile ? '所选配置不存在或不再是 OpenCode 原生配置，请核对后主动选择。'
     : !opencodeProfile.enabled ? '所选配置已停用，请启用或主动选择其他配置。' : '';
   const [drafts, setDrafts] = useState(initialUiState.drafts);
@@ -565,6 +586,7 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
   const claudeAccess = accessChoices['personal.claude'] ?? projectAccess['personal.claude'] ?? 'selected_workspace_files';
   const harnessAccess = accessChoices['acp.deepseek-harness'] ?? projectAccess['acp.deepseek-harness'] ?? 'read_only';
   const opencodeAccess = accessChoices['acp.opencode'] ?? projectAccess['acp.opencode'] ?? 'read_only';
+  const workBuddyAccess = accessChoices['acp.workbuddy'] ?? projectAccess['acp.workbuddy'] ?? 'read_only';
   const draftModelKey = provider === 'personal.codex' ? `draft:${conversationPathKey(currentPath)}`
     : `draft:${provider}:${provider === 'acp.opencode' ? opencodeInstance : ''}:${conversationPathKey(currentPath)}`;
   const workspaceKey = selectedId || `draft:${currentPath}`;
@@ -1922,7 +1944,7 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
     if (selectedId || busy || pendingCreate || !path || path !== currentPath || !hasProjectScope
       || !managedCreatableProviders.some(id => id === provider)) return;
     if (catalogIssue || (intent !== 'send' && !catalog)) return;
-    if (provider === 'acp.opencode' && !opencodeSelectionReady) return;
+    if (!draftExecutorReady) return;
     if (intent === 'send' && !firstDraft.trim() && !hasSendableContext) return;
     const owner = paths.find(item => item.path === path)?.project_id;
     if (!owner) return;
@@ -1932,7 +1954,7 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
     const access = provider === 'personal.codex' && codexAccess !== 'text_suggestions' ? codexAccess
       : provider === 'personal.claude' && claudeAccess !== 'selected_workspace_files' ? claudeAccess
       : provider === 'acp.deepseek-harness' ? harnessAccess
-      : provider === 'acp.opencode' ? opencodeAccess : undefined;
+      : provider === 'acp.opencode' ? opencodeAccess : provider === 'acp.workbuddy' ? workBuddyAccess : undefined;
     targetSelectionHandled.current = true;
     const modelId = provider !== 'personal.claude' ? modelSelections[draftModelKey] : undefined;
     const effort = provider === 'personal.codex' && ownsCurrentPath ? reasoningChoice(modelId)?.value : undefined;
@@ -1975,7 +1997,7 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
       }
       openAttachmentsAfterCreate.current = intent === 'attach' && !currentConversation.current && currentFileDraft.current === fileDraftKey;
       if (accepted(receipt, request) && alive.current) {
-        if (request.model_id && (provider === 'acp.deepseek-harness' || provider === 'acp.opencode')) {
+        if (request.model_id && (provider === 'acp.deepseek-harness' || provider === 'acp.opencode' || provider === 'acp.workbuddy')) {
           if (!await applyNativeSessionModel(receipt.session, request.model_id)) {
             const held = readPending(projectId).find(item => item.request_id === request.request_id
               && item.recovery && item.session_id === receipt.session.session_id);
@@ -3682,6 +3704,10 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
     : firstSwitchRequest || executorReceipt ? '请先核对切换请求。'
     : !scopedStatus ? '正在读取执行器状态…'
     : !executorOptions?.available || !executorTargets.length ? '此会话暂不支持切换执行器。' : '';
+  function openExecutorSettings() {
+    void agentApi.openSettingsWindow('ai', undefined, undefined, 'acp', 'model-runtime')
+      .catch(reason => setIssue(managedError(reason)));
+  }
   function executorChoices(close: () => void) {
     if (!selected || !composerProvider) return null;
     const picking = executorSwitch?.session === selectedId ? executorSwitch : undefined;
@@ -3697,6 +3723,11 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
         <ExecutorLogo provider={target} /><span>{providerName(target)}</span>
         {target === composerProvider ? <Check size={14} aria-hidden="true" /> : null}
       </button>)}
+      {!choices.includes('acp.workbuddy') && workBuddy && workBuddy.state !== 'ready' && !sidePane
+        ? <button type="button" onClick={() => {
+          close();
+          openExecutorSettings();
+        }}><ExecutorLogo provider="acp.workbuddy" /><span>设置 WorkBuddy</span></button> : null}
       {executorReason ? <p role="status">{executorReason}</p> : null}
       {executorIssue && executorIssue.session === selectedId ? <p role="alert">{executorIssue.message}</p> : null}
       {blockedAttachments && !executorReason ? <div className="conversation-executor-edit" role="group" aria-label="处理不兼容的附件">
@@ -3750,7 +3781,7 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
   );
   const closeCommands = commands.close;
   useEffect(() => { closeCommands(); setShowPromptSnippets(false); }, [closeCommands, selectedId, currentPath, active]);
-  const canSubmitFirst = canDraftNew && hasProjectScope && !busy && !pendingCreate && !catalogIssue && (provider !== 'acp.opencode' || opencodeSelectionReady);
+  const canSubmitFirst = canDraftNew && hasProjectScope && !busy && !pendingCreate && !catalogIssue && draftExecutorReady;
   const canCreate = canSubmitFirst && Boolean(catalog);
   const toolSettingsOpen = active && Boolean(selectedId) && settingsSession === selectedId && !historyView;
   const [composerModelSettings, setComposerModelSettings] = useState<{ identity: string; value: ManagedSettings }>();
@@ -3758,7 +3789,8 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
   const executorBinding = scopedStatus?.executor?.state === 'bound' ? scopedStatus.executor.binding : undefined;
   const modelInstanceRevision = executorBinding
     ? JSON.stringify([executorBinding.instance.instance_id, executorBinding.instance.configuration_sha256]) : undefined;
-  const draftInstanceRevision = opencodeProfile ? JSON.stringify(opencodeProfile) : undefined;
+  const draftInstanceRevision = opencodeInstanceStatus ? JSON.stringify(opencodeInstanceStatus)
+    : opencodeProfile ? JSON.stringify(opencodeProfile) : undefined;
   const composerModelIdentity = JSON.stringify([selectedId, selected?.runtime_provider, selected?.provider_session_id, modelInstanceRevision]);
   const storeComposerModelSettings = (value: ManagedSettings) => setComposerModelSettings({ identity: composerModelIdentity, value });
   async function applyComposerModel(modelId: string) {
@@ -4148,20 +4180,24 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
   const queueSteerTurn = canSteer && historyReady && !waitingForInput && !selectedDeleted && !stoppingCodexTurn
     && !pendingDelivery && !queueState?.paused_reason && !queuedItems.some(item => item.steer_request_id) ? view.activeTurn : '';
   const draftAccess = provider === 'personal.codex' ? codexAccess : provider === 'personal.claude' ? claudeAccess
-    : provider === 'acp.deepseek-harness' ? harnessAccess : opencodeAccess;
+    : provider === 'acp.deepseek-harness' ? harnessAccess : provider === 'acp.workbuddy' ? workBuddyAccess : opencodeAccess;
   function selectDraftAccess(value: string) {
     if (!isConversationAccess(provider, value)) return;
     setAccessOverrides({ path: currentPath, choices: { ...accessChoices, [provider]: value } });
   }
   const creationFields = createSettings ? <>
       {provider === 'acp.opencode' ? <>
-        <label>配置实例<select aria-label="OpenCode 配置实例" value={opencodeInstance} onChange={event => { const instance = event.target.value; setOpencodeInstance(instance); updateUiState(state => ({ ...state, defaultOpenCodeInstance: instance })); }} disabled={Boolean(busy) || Boolean(pendingCreate) || !opencodeProfilesReady}>
-          {!opencodeProfile ? <option value={opencodeInstance}>{opencodeInstance}（不可用）</option> : null}
-          {opencodeProfiles.items.map(item => <option key={item.provider_id} value={item.provider_id} disabled={!item.enabled}>{item.display_name} · {item.provider_id}{item.enabled ? '' : '（已停用）'}</option>)}
+        <label>配置实例<select aria-label="OpenCode 配置实例" value={opencodeInstance} onChange={event => { const instance = event.target.value; setOpencodeInstance(instance); updateUiState(state => ({ ...state, defaultOpenCodeInstance: instance })); }} disabled={Boolean(busy) || Boolean(pendingCreate) || (!opencodeDirectory && !opencodeProfilesReady)}>
+          {!opencodeProfile && !opencodeInstanceStatus ? <option value={opencodeInstance}>{opencodeInstance}（不可用）</option> : null}
+          {opencodeDirectory?.instances
+            ? opencodeDirectory.instances.map(item => <option key={item.instance_id} value={item.instance_id} disabled={item.state !== 'installed'}>{item.label}{item.state === 'installed' ? '' : ` · ${executorStateLabel[item.state]}`}</option>)
+            : opencodeProfiles.items.map(item => <option key={item.provider_id} value={item.provider_id} disabled={!item.enabled}>{item.display_name} · {item.provider_id}{item.enabled ? '' : '（已停用）'}</option>)}
         </select></label>
         {opencodeSelectionIssue ? <p className="workspace-conversations-access-note" role={opencodeProfiles.state === 'error' ? 'alert' : 'status'}>{opencodeSelectionIssue}</p> : null}
-        {opencodeProfile ? <p className="workspace-conversations-access-note">配置中的程序：{opencodeProfile.executable}<br />配置版本：{opencodeProfile.version || '未填写'}。启动时核对程序与协议，实际使用记录见会话详情。</p> : null}
-        <button type="button" className="btn conversation-profile-refresh" disabled={Boolean(busy) || Boolean(pendingCreate) || opencodeProfiles.state === 'loading'} onClick={() => { setOpencodeProfiles({ project: projectId, state: 'loading', items: [] }); setProfileReload(value => value + 1); }}>刷新 OpenCode 配置</button>
+        {opencodeInstanceStatus?.resolved_executable || opencodeProfile ? <p className="workspace-conversations-access-note">
+          {opencodeInstanceStatus?.resolved_executable || opencodeProfile?.executable}
+        </p> : null}
+        <button type="button" className="btn conversation-profile-refresh" disabled={Boolean(busy) || Boolean(pendingCreate) || (!opencodeDirectory && opencodeProfiles.state === 'loading')} onClick={() => { setOpencodeProfiles({ project: projectId, state: 'loading', items: [] }); setProfileReload(value => value + 1); void executorDirectory.refresh(true); }}>刷新 OpenCode 配置</button>
       </> : null}
       <button type="button" className="btn conversation-prepare-session" disabled={!canCreate} onClick={() => void createFromComposer('prepare')}>建立会话</button>
   </> : null;
@@ -5047,6 +5083,7 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
                   ? reasoningChoice(sessionModel(selected, composerProvider), selected.session_id) : undefined}
                 services={composerProvider === 'personal.codex' ? serviceCatalog : undefined}
                 onSelectService={chooseConversationService} onOpenServices={openServiceSettings}
+                onSetUpExecutor={composerProvider === 'acp.workbuddy' ? openExecutorSettings : undefined}
                 executorChoices={!retired ? executorChoices : undefined} executorBusy={executorChoosing}
                 disabled={Boolean(pendingDelivery || busy || executorChoosing)} />
               : composerProvider === 'acp.deepseek-harness' || composerProvider === 'acp.opencode' || composerProvider === 'acp.workbuddy'
@@ -5059,6 +5096,7 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
                 onSettings={storeComposerModelSettings} onSelect={applyComposerModel}
                 runtimeRevision={executorRevision}
                 onRepair={composerProvider === 'acp.opencode' && !sidePane && !inProgress ? repairExecutor : undefined}
+                onSetUpExecutor={composerProvider === 'acp.workbuddy' ? openExecutorSettings : undefined}
                 executorChoices={!retired ? executorChoices : undefined} executorBusy={executorChoosing}
                 disabled={Boolean(busy || pendingDelivery || executorChoosing)} locked={inProgress || waitingForInput} />
               : !retired && composerProvider
@@ -5148,26 +5186,28 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
                   defaultAccess.update(current => ({ ...current, [provider]: value }));
                 } : undefined} />
               <div className="conversation-composer-models">
-              {provider === 'personal.codex' || provider === 'acp.deepseek-harness' || provider === 'acp.opencode'
+              {provider === 'personal.codex' || provider === 'acp.deepseek-harness' || provider === 'acp.opencode' || provider === 'acp.workbuddy'
                 ? <ConversationModelMenu key={draftModelKey} workspace={currentPath} provider={provider}
                   runtimeInstanceId={provider === 'acp.opencode' ? opencodeInstance : undefined}
-                  instanceRevision={provider === 'acp.opencode' ? draftInstanceRevision : undefined}
+                  instanceRevision={provider === 'acp.opencode' ? draftInstanceRevision : undefined} runtimeRevision={executorRevision}
                   selectedModelId={modelSelections[draftModelKey]} onSelect={id => rememberModel(draftModelKey, id)}
+                  onSetUpExecutor={provider === 'acp.workbuddy' ? openExecutorSettings : undefined}
                   reasoning={provider === 'personal.codex' && ownsCurrentPath ? reasoningChoice(modelSelections[draftModelKey]) : undefined}
                   disabled={!canCreate} />
                 : null}
               <ConversationToolbarMenu label="对话执行器" value={providerName(provider)} icon={<ExecutorLogo provider={provider} />}
-                kind="executor" disabled={Boolean(busy) || Boolean(pendingCreate)}>
+                kind="executor" disabled={Boolean(busy) || Boolean(pendingCreate)} onOpen={() => void executorDirectory.refresh()}>
                 {close => <>
                   {managedCreatableProviders.map(id => <button key={id} type="button" className="conversation-toolbar-option"
                     data-executor={id} aria-pressed={id === provider} onClick={() => {
                       if (id !== provider) {
-                        setOpencodeProfiles({ project: projectId, state: 'loading', items: [] });
                         setProvider(id);
                         updateUiState(state => ({ ...state, defaultProvider: id }));
                       }
                       close();
-                    }}><ExecutorLogo provider={id} /><span>{providerName(id)}</span>{id === provider ? <Check size={14} aria-hidden="true" /> : null}</button>)}
+                    }}><ExecutorLogo provider={id} /><span>{providerName(id)}</span>
+                    {executorDirectory.rows?.find(row => row.provider_id === id)?.state === 'missing' ? <small>未安装</small> : null}
+                    {id === provider ? <Check size={14} aria-hidden="true" /> : null}</button>)}
                   {provider === 'acp.opencode' ? <button type="button" className="conversation-toolbar-option conversation-toolbar-secondary"
                     onClick={() => {
                       close();
@@ -5181,6 +5221,18 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
               </ConversationToolbarMenu>
               </div>
             </div>
+            {draftExecutor?.provider_id === 'acp.workbuddy' && draftExecutor.state !== 'ready' ? <div className="conversation-executor-setup">
+              <WorkBuddySetup installation={draftExecutor} onChanged={() => {
+                void executorDirectory.refresh(true);
+                setExecutorRevision(value => value + 1);
+              }} onManage={openExecutorSettings} />
+            </div> : draftExecutor && !draftExecutorReady && !createSettings && (draftExecutor.state === 'missing' || draftExecutor.state === 'repair' || draftExecutor.state === 'disabled') ? <div className="conversation-executor-setup">
+              <button type="button" className="btn" onClick={() => {
+                const guide = draftExecutor.state === 'missing' ? executorInstallGuide[draftExecutor.provider_id] : undefined;
+                const open = guide ? agentApi.openExternalUrl(guide) : agentApi.openSettingsWindow('ai', undefined, undefined, 'acp', 'model-runtime');
+                void open.catch(reason => setIssue(managedError(reason)));
+              }}>{draftExecutor.state === 'missing' && executorInstallGuide[draftExecutor.provider_id] ? '安装指南' : '管理执行器'}</button>
+            </div> : null}
             {createSettings && !compact ? <div ref={createSettingsPanel} className="workspace-conversations-create" id={createSettingsId} role="region" aria-label="OpenCode 运行配置" onBlur={event => {
               if (!event.currentTarget.parentElement?.contains(event.relatedTarget as Node | null)) setCreateSettings(false);
             }}>{creationFields}</div> : null}

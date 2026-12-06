@@ -113,6 +113,26 @@ pub(crate) fn discover_models(
     result.map_err(|error| backend.error(error))
 }
 
+pub(crate) fn probe_workbuddy_installation(
+    installation: &Installation,
+    workspace: &Path,
+) -> Result<(), String> {
+    let backend = Backend::WorkBuddy;
+    if installation.backend() != backend {
+        return Err("WORKBUDDY_PROFILE_INVALID".into());
+    }
+    Process::connect_candidate(
+        installation,
+        workspace,
+        Some(Instant::now() + OPENCODE_ADMISSION_TIMEOUT),
+        ExecutionAccess::ReadOnly,
+        None,
+        None,
+    )
+    .map(drop)
+    .map_err(|error| backend.error(error))
+}
+
 fn controller_timeout(operation: &str) -> Duration {
     match operation {
         "settings" | "model_settings" | "set_model" => MODEL_CONTROLLER_TIMEOUT,

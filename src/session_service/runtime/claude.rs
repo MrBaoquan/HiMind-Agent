@@ -155,6 +155,10 @@ pub(in crate::session_service) fn create_personal_chat_native(
     wire::session_uuid()
 }
 
+pub(crate) fn has_installation_candidate() -> bool {
+    super::claude_wire::executable().is_ok()
+}
+
 pub(crate) fn personal_chat_executable_identity() -> Result<(PathBuf, String), String> {
     let executable = wire::executable()?;
     let version = crate::runtime::process::verify_command(executable.as_os_str(), &["--version"])

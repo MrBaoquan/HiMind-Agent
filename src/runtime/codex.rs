@@ -352,6 +352,35 @@ pub(crate) fn resolve_codex_installation_with_cancel(
         remember_codex_selection(&executable, &installation.version);
         return Ok(installation);
     }
+    let mut failures = Vec::new();
+    for candidate in codex_candidates() {
+        match verify_codex_available(&candidate, is_canceled) {
+            Ok(installation) => {
+                remember_codex_selection(&candidate, &installation.version);
+                return Ok(installation);
+            }
+            Err(error) => failures.push(error.to_string()),
+        }
+    }
+    Err(format!(
+        "Codex CLI is not installed or executable. Install/login to Codex, or set HIMIND_CODEX_EXECUTABLE. {}",
+        process::summarize_output(&failures.join("; "), 1_000)
+    )
+    .into())
+}
+
+pub(crate) fn has_installation_candidate() -> bool {
+    if let Some(pin) = env::var_os("HIMIND_CODEX_EXECUTABLE").filter(|value| !value.is_empty()) {
+        return pin
+            .to_str()
+            .is_some_and(|program| process::resolve_executable(program).is_some());
+    }
+    codex_candidates()
+        .into_iter()
+        .any(|candidate| PathBuf::from(candidate).is_file())
+}
+
+fn codex_candidates() -> Vec<OsString> {
     let mut candidates = Vec::new();
     // Persist a validated Desktop selection in the Agent cache (never personal
     // Codex config). An explicit host pin always wins; every reuse rechecks it.
@@ -396,24 +425,10 @@ pub(crate) fn resolve_codex_installation_with_cancel(
                 .into_os_string(),
         );
     }
-    if let Some(path) = process::resolve_executable("codex") {
+    if let Some(path) = process::resolve_local_executable("codex") {
         candidates.push(path.into_os_string());
     }
-    let mut failures = Vec::new();
-    for candidate in candidates {
-        match verify_codex_available(&candidate, is_canceled) {
-            Ok(installation) => {
-                remember_codex_selection(&candidate, &installation.version);
-                return Ok(installation);
-            }
-            Err(error) => failures.push(error.to_string()),
-        }
-    }
-    Err(format!(
-        "Codex CLI is not installed or executable. Install/login to Codex, or set HIMIND_CODEX_EXECUTABLE. {}",
-        process::summarize_output(&failures.join("; "), 1_000)
-    )
-    .into())
+    candidates
 }
 
 fn verify_codex_available(

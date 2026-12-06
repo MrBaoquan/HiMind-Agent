@@ -227,6 +227,26 @@ agentApi.listWorkspaceSessionHistory = async () => {
   sessionStorage.setItem('fixture-external-history-read', 'true');
   return { sessions: [], total: 0, sources: [] };
 };
+if (new URLSearchParams(location.search).has('executor-onboarding')) {
+  let state: 'missing' | 'sign_in' | 'check_account' | 'ready' = 'missing';
+  agentApi.conversationExecutors = async () => [
+    { provider_id: 'personal.codex', state: 'installed' },
+    { provider_id: 'acp.opencode', state: 'installed', source: 'desktop_update', version: '2.4.4',
+      instances: [
+        { instance_id: 'acp.opencode', label: 'OpenCode', state: 'installed', source: 'desktop_update',
+          resolved_executable: 'C:/OpenCode/2.4.4-x64/opencode-cli.exe', configured_executable: 'C:/Old/OpenCode/2.2.7-x64/opencode-cli.exe' },
+        { instance_id: 'acp.fixed', label: '固定版本', state: 'disabled' },
+      ],
+    },
+    { provider_id: 'acp.workbuddy', state },
+  ];
+  agentApi.setupWorkBuddy = async action => {
+    const previous = JSON.parse(sessionStorage.getItem('fixture-executor-setup') || '[]');
+    sessionStorage.setItem('fixture-executor-setup', JSON.stringify([...previous, action]));
+    state = action === 'install' ? 'sign_in' : action === 'login' ? 'check_account' : 'ready';
+    return { provider_id: 'acp.workbuddy', state };
+  };
+}
 agentApi.acpRuntimeProfiles = async () => {
   const count = Number(sessionStorage.getItem('fixture-acp-profile-reads') || '0') + 1;
   sessionStorage.setItem('fixture-acp-profile-reads', String(count));
