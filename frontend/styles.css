@@ -3160,6 +3160,14 @@ tr:last-child td { border-bottom: 0; }
   border-bottom: 1px solid var(--border);
 }
 .executor-directory-row:last-child { border-bottom: 0; }
+.executor-directory-mark {
+  width: 34px;
+  height: 32px;
+  display: grid;
+  place-items: center;
+  color: var(--text-muted);
+}
+.executor-directory-mark .conversation-executor-logo { width: 22px; height: 22px; }
 .executor-directory-copy { display: grid; align-self: center; gap: 3px; min-width: 0; }
 .executor-directory-copy small, .executor-setup-actions small, .executor-directory-row > small {
   color: var(--muted);
@@ -3169,6 +3177,7 @@ tr:last-child td { border-bottom: 0; }
 .executor-instance-details { font-size: 12px; }
 .executor-instance-details summary, .acp-advanced-profiles > summary { cursor: pointer; }
 .executor-instance-details > div { display: grid; gap: 3px; margin-block-start: var(--space-2); }
+.executor-instance-details .btn { justify-self: start; }
 .acp-advanced-profiles > summary { padding-block: var(--space-2); }
 .acp-advanced-profiles > :not(summary) { margin-block-end: var(--space-4); }
 .executor-setup-actions { display: grid; justify-items: start; gap: var(--space-1); max-width: 240px; }

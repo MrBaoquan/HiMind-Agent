@@ -3777,7 +3777,7 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
         ? <button type="button" onClick={() => {
           close();
           openExecutorSettings();
-        }}><ExecutorLogo provider="acp.workbuddy" /><span>设置 WorkBuddy</span></button> : null}
+        }}><ExecutorLogo provider="acp.workbuddy" /><span>设置 WorkBuddy Code CLI</span></button> : null}
       {executorReason ? <p role="status">{executorReason}</p> : null}
       {executorIssue && executorIssue.session === selectedId ? <p role="alert">{executorIssue.message}</p> : null}
       {blockedAttachments && !executorReason ? <div className="conversation-executor-edit" role="group" aria-label="处理不兼容的附件">

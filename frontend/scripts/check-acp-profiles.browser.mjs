@@ -42,13 +42,25 @@ try {
     const directory = page.getByRole('region', { name: '对话执行器' });
     const workBuddy = directory.locator('article').filter({ hasText: 'WorkBuddy Code CLI' });
     const openCode = directory.locator('article').filter({ hasText: 'OpenCode' });
+    for (const brand of ['codex', 'workbuddy']) {
+      const logo = directory.locator(`img[src="/brand/executors/${brand}.svg"]`);
+      const size = await logo.evaluate(async img => {
+        await img.decode();
+        return img.getBoundingClientRect().width;
+      });
+      assert.equal(size, 22);
+    }
+    await workBuddy.getByText('命令行说明', { exact: true }).click();
+    assert.equal(await workBuddy.locator('code').innerText(), 'codebuddy');
+    assert.equal((await geometry(page)).overflow, false);
+    await workBuddy.getByText('命令行说明', { exact: true }).click();
     await openCode.getByText('已发现 · 跟随桌面更新 · 2.4.4', { exact: true }).waitFor();
     assert.equal(await page.locator('.acp-advanced-profiles').getAttribute('open'), null);
     assert.deepEqual(await page.evaluate(() => window.fixtureActions), []);
     await workBuddy.getByRole('button', { name: '安装', exact: true }).click();
     await workBuddy.getByRole('button', { name: '安装中…', exact: true }).waitFor();
     assert.equal(await workBuddy.getByRole('button', { name: '安装中…', exact: true }).isDisabled(), true);
-    await workBuddy.getByRole('button', { name: '登录', exact: true }).click();
+    await workBuddy.getByRole('button', { name: '登录 CLI', exact: true }).click();
     await workBuddy.getByRole('button', { name: '检查账号', exact: true }).click();
     await workBuddy.getByText('可用', { exact: true }).waitFor();
     assert.deepEqual(await page.evaluate(() => window.fixtureActions), ['install', 'login', 'check']);

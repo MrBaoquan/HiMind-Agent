@@ -18,6 +18,7 @@ export const executorInstallGuide: Partial<Record<ExecutorDirectoryEntry['provid
 };
 
 const sourceLabel = { local: '本机安装', custom: '已保存配置', managed: 'HiMind 管理', desktop_update: '跟随桌面更新' };
+const workBuddyGuide = 'https://www.codebuddy.cn/docs/cli/installation';
 
 const setupFailures: Record<string, string> = {
   WORKBUDDY_SETUP_IN_PROGRESS: 'WorkBuddy 正在处理另一项设置操作。',
@@ -70,14 +71,14 @@ export function WorkBuddySetup({ installation, onChanged, onManage }: {
     {action ? <button type="button" className="btn" disabled={Boolean(pending)} onClick={() => void run(action)}>
       <Icon size={14} aria-hidden="true" />
       {pending === 'install' ? '安装中…' : pending ? '检查中…'
-        : action === 'install' ? '安装' : action === 'login' ? '登录' : '检查账号'}
+        : action === 'install' ? '安装' : action === 'login' ? '登录 CLI' : '检查账号'}
     </button> : state === 'needs_node' ? <button type="button" className="btn" onClick={() => {
       void agentApi.openExternalUrl('https://nodejs.org/download').catch(() => setError('无法打开 Node.js 下载页。'));
     }}><ExternalLink size={14} aria-hidden="true" />获取 Node.js</button>
       : onManage && ['disabled', 'repair', 'incompatible'].includes(state) ? <button type="button" className="btn" onClick={onManage}>
         <Settings2 size={14} aria-hidden="true" />管理配置
       </button> : null}
-    {loginOpened && state === 'check_account' && !pending ? <small role="status">在 WorkBuddy 窗口登录后，回到这里检查账号。</small> : null}
+    {loginOpened && state === 'check_account' && !pending ? <small role="status">在 CLI 打开的登录页面完成后，回来检查账号。</small> : null}
     {error ? <small role="alert">{error}</small> : null}
   </div>;
 }
@@ -90,11 +91,23 @@ export function ExecutorDirectoryRow({ entry, onChanged, onManage }: {
   const [failed, setFailed] = useState(false);
   const guide = executorInstallGuide[entry.provider_id];
   const details = entry.instances?.length ? entry.instances : [];
+  const workBuddy = entry.provider_id === 'acp.workbuddy';
+  const status = workBuddy && entry.state === 'sign_in' ? 'CLI 待登录' : executorStateLabel[entry.state];
   return <article className="executor-directory-row">
-    <div className="ai-client-icon"><ExecutorLogo provider={entry.provider_id} /></div>
+    <div className="executor-directory-mark"><ExecutorLogo provider={entry.provider_id} /></div>
     <div className="executor-directory-copy">
       <strong>{managedProviderNames[entry.provider_id]}</strong>
-      <small>{[executorStateLabel[entry.state], entry.source && sourceLabel[entry.source], entry.version].filter(Boolean).join(' · ')}</small>
+      <small>{[status, entry.source && sourceLabel[entry.source], entry.version].filter(Boolean).join(' · ')}</small>
+      {workBuddy ? <details className="executor-instance-details">
+        <summary>命令行说明</summary>
+        <div>
+          <small>终端命令 <code>codebuddy</code></small>
+          <small>CLI 单独登录，或选用已注册的兼容 AI 服务。</small>
+          <button type="button" className="btn" onClick={() => {
+            void agentApi.openExternalUrl(workBuddyGuide).catch(() => setFailed(true));
+          }}><ExternalLink size={14} aria-hidden="true" />官方文档</button>
+        </div>
+      </details> : null}
       {details.some(item => item.configured_executable || item.reason || details.length > 1) ? <details className="executor-instance-details">
         <summary>配置详情</summary>
         {details.map(item => <div key={item.instance_id}>
@@ -107,7 +120,7 @@ export function ExecutorDirectoryRow({ entry, onChanged, onManage }: {
         </div>)}
       </details> : null}
     </div>
-    {entry.provider_id === 'acp.workbuddy'
+    {workBuddy
       ? <WorkBuddySetup installation={entry} onChanged={onChanged} onManage={onManage} />
       : entry.state === 'missing' && guide ? <button type="button" className="btn" onClick={() => {
         void agentApi.openExternalUrl(guide).catch(() => setFailed(true));

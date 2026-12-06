@@ -1173,7 +1173,7 @@
 @media (pointer: coarse) {
   .conversation-toolbar-menu.is-executor > summary { width: var(--composer-action-size); }
 }
-.conversation-executor-logo { flex: 0 0 auto; object-fit: contain; }
+.conversation-executor-logo { flex: 0 0 auto; object-fit: contain; outline: none; }
 .conversation-toolbar-options {
   position: absolute;
   z-index: 11;
