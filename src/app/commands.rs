@@ -2856,6 +2856,44 @@ pub(crate) async fn list_ai_service_templates(
 }
 
 #[tauri::command]
+pub(crate) async fn list_conversation_executors(
+    window: WebviewWindow,
+) -> Result<Vec<serde_json::Value>, String> {
+    require_executor_desktop(&window)?;
+    tauri::async_runtime::spawn_blocking(crate::runtime::executor_directory::list)
+        .await
+        .map_err(|_| "EXECUTOR_DIRECTORY_UNAVAILABLE".into())
+}
+
+#[tauri::command]
+pub(crate) async fn setup_conversation_executor(
+    window: WebviewWindow,
+    app: AppHandle,
+    action: String,
+) -> Result<serde_json::Value, String> {
+    require_executor_desktop(&window)?;
+    let result = tauri::async_runtime::spawn_blocking(move || {
+        crate::runtime::acp::managed::workbuddy::setup(&action)
+    })
+    .await
+    .map_err(|_| "EXECUTOR_SETUP_UNAVAILABLE".to_string())?;
+    let _ = app.emit("himind:executor-directory-changed", ());
+    result
+}
+
+fn require_executor_desktop(window: &WebviewWindow) -> Result<(), String> {
+    if matches!(window.label(), "main" | "settings")
+        && window
+            .url()
+            .is_ok_and(|url| super::personal_im::is_settings_document(&url))
+    {
+        Ok(())
+    } else {
+        Err("EXECUTOR_DESKTOP_REQUIRED".into())
+    }
+}
+
+#[tauri::command]
 pub(crate) async fn list_acp_runtime_profiles() -> Result<serde_json::Value, String> {
     tauri::async_runtime::spawn_blocking(move || {
         Ok(json!({
@@ -2918,6 +2956,7 @@ pub(crate) async fn requeue_projection_dead_letters(
 
 #[tauri::command]
 pub(crate) fn save_acp_runtime_profile(
+    app: AppHandle,
     state: State<'_, AgentState>,
     provider_id: String,
     display_name: String,
@@ -2957,11 +2996,13 @@ pub(crate) fn save_acp_runtime_profile(
         "info",
         &format!("已保存 ACP Runtime Profile: {}", profile.provider_id),
     );
+    let _ = app.emit("himind:executor-directory-changed", ());
     serde_json::to_value(profile).map_err(|error| error.to_string())
 }
 
 #[tauri::command]
 pub(crate) fn set_acp_runtime_profile_enabled(
+    app: AppHandle,
     state: State<'_, AgentState>,
     provider_id: String,
     enabled: bool,
@@ -2976,17 +3017,20 @@ pub(crate) fn set_acp_runtime_profile_enabled(
             profile.provider_id
         ),
     );
+    let _ = app.emit("himind:executor-directory-changed", ());
     serde_json::to_value(profile).map_err(|error| error.to_string())
 }
 
 #[tauri::command]
 pub(crate) fn remove_acp_runtime_profile(
+    app: AppHandle,
     state: State<'_, AgentState>,
     provider_id: String,
 ) -> Result<serde_json::Value, String> {
     let removed =
         crate::store::acp_profiles::remove(&provider_id).map_err(|error| error.to_string())?;
     if removed {
+        let _ = app.emit("himind:executor-directory-changed", ());
         state.approval_manager.add_log(
             "info",
             &format!(

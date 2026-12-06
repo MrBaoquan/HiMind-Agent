@@ -580,6 +580,8 @@ pub(crate) fn run_tauri_app(options: Options) -> Result<(), Box<dyn std::error::
             super::commands::set_capability_routes,
             super::commands::list_ai_service_templates,
             super::commands::list_acp_runtime_profiles,
+            super::commands::list_conversation_executors,
+            super::commands::setup_conversation_executor,
             super::commands::probe_acp_runtime_profile,
             super::commands::save_acp_runtime_profile,
             super::commands::set_acp_runtime_profile_enabled,

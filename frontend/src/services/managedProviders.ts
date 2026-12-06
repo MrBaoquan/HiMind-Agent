@@ -14,4 +14,5 @@ export const managedCreatableProviders = [
   'personal.claude',
   'acp.deepseek-harness',
   'acp.opencode',
+  'acp.workbuddy',
 ] as const satisfies readonly ManagedProvider[];

@@ -1,12 +1,12 @@
 //! Small launch/contract differences for the existing managed ACP owner.
 //! OpenCode v2.4.0 (MIT) references and actual lifecycle receipts are recorded
 //! in the native-executor long task R193/R198. No transport or ledger lives here.
-use super::{deepseek_harness, profile_for, resolve_executable, AcpProfile};
+use super::{deepseek_harness, resolve_executable, AcpProfile};
 use serde_json::{json, Value};
 use std::{path::Path, path::PathBuf, process::Command};
 
 pub(crate) mod binding;
-mod workbuddy;
+pub(crate) mod workbuddy;
 
 pub(crate) use deepseek_harness::ExecutionAccess;
 pub(crate) const OPENCODE_PROVIDER: &str = "acp.opencode";
@@ -232,46 +232,59 @@ impl Installation {
         match backend {
             Backend::Harness => deepseek_harness::Installation::discover()
                 .map(|installation| Self(Installed::Harness(installation))),
-            Backend::WorkBuddy => workbuddy::Installation::discover(
-                profile_for(&instance_id).map_err(|_| "WORKBUDDY_PROFILE_UNAVAILABLE")?,
-            )
-            .map(|installation| Self(Installed::WorkBuddy(installation))),
+            Backend::WorkBuddy => {
+                workbuddy::resolve().map(|installation| Self(Installed::WorkBuddy(installation)))
+            }
             Backend::OpenCode => {
-                let profile =
-                    profile_for(&instance_id).map_err(|_| "OPENCODE_PROFILE_UNAVAILABLE")?;
-                let configured = resolve_executable(&profile.executable);
-                #[cfg(windows)]
-                let discovered = if configured.is_err()
-                    && instance_id == OPENCODE_PROVIDER
-                    && profile.source == "agent"
-                    && opencode_profile_candidate(Path::new(&profile.executable), &profile.args)
-                    && follows_desktop_updates(&profile)
-                {
-                    super::resolve_opencode_desktop_cli(Path::new(&profile.executable))
-                } else {
-                    None
-                };
-                #[cfg(not(windows))]
-                let discovered = None;
-                let desktop_fallback = discovered.is_some();
-                let executable = configured
-                    .ok()
-                    .or(discovered)
-                    .ok_or("OPENCODE_RUNTIME_UNAVAILABLE")?;
-                if !opencode_profile_candidate(&executable, &profile.args)
-                    || (cfg!(windows)
-                        && executable.extension().and_then(|ext| ext.to_str()) != Some("exe"))
-                {
-                    return Err("OPENCODE_NATIVE_EXECUTABLE_REQUIRED".into());
-                }
-                Ok(Self(Installed::OpenCode {
-                    instance_id,
-                    executable,
-                    profile,
-                    desktop_fallback,
-                }))
+                let profile = super::opencode_native_profile(&instance_id)?;
+                Self::resolve_opencode(instance_id, profile)
             }
         }
+    }
+
+    pub(super) fn resolve_opencode(
+        instance_id: String,
+        profile: AcpProfile,
+    ) -> Result<Self, String> {
+        let configured = if Path::new(&profile.executable).is_absolute() {
+            resolve_executable(&profile.executable).ok()
+        } else if Path::new(&profile.executable).components().count() == 1 {
+            crate::runtime::process::resolve_local_executable(&profile.executable)
+        } else {
+            None
+        };
+        #[cfg(windows)]
+        let discovered = if configured.is_none()
+            && instance_id == OPENCODE_PROVIDER
+            && profile.source == "agent"
+            && opencode_profile_candidate(Path::new(&profile.executable), &profile.args)
+            && follows_desktop_updates(&profile)
+        {
+            super::resolve_opencode_desktop_cli(Path::new(&profile.executable))
+        } else {
+            None
+        };
+        #[cfg(not(windows))]
+        let discovered = None;
+        let desktop_fallback = discovered.is_some();
+        let executable = configured
+            .or(discovered)
+            .ok_or("OPENCODE_RUNTIME_UNAVAILABLE")?;
+        if !opencode_profile_candidate(&executable, &profile.args)
+            || (cfg!(windows) && executable.extension().and_then(|ext| ext.to_str()) != Some("exe"))
+        {
+            return Err("OPENCODE_NATIVE_EXECUTABLE_REQUIRED".into());
+        }
+        Ok(Self(Installed::OpenCode {
+            instance_id,
+            executable,
+            profile,
+            desktop_fallback,
+        }))
+    }
+
+    pub(super) fn staging_workbuddy(installation: workbuddy::Installation) -> Self {
+        Self(Installed::WorkBuddy(installation))
     }
 
     #[cfg(test)]

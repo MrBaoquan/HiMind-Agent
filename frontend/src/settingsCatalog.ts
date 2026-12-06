@@ -21,7 +21,7 @@ export const SETTINGS_CATALOG: readonly SettingsSearchResult[] = [
   { id: 'workbench-account', label: '工作台账号', key: 'accounts', terms: ['连接工作台', '授权工作台', 'HiMind账号'] },
   { id: 'github-account', label: 'GitHub 发布账号', key: 'accounts', terms: ['GitHub', '发布账号', '个人令牌', 'GitHub App'] },
   { id: 'model-services', label: '模型服务', key: 'ai', aiTab: 'services', terms: ['模型', 'AI 服务', '供应商', 'API Key', '服务地址'] },
-  { id: 'model-runtime', label: '本机执行器', key: 'ai', aiTab: 'acp', terms: ['运行环境', '执行器', 'ACP', 'OpenCode', 'DeepSeek Harness'] },
+  { id: 'model-runtime', label: '本机执行器', key: 'ai', aiTab: 'acp', terms: ['运行环境', '执行器', 'ACP', 'OpenCode', 'DeepSeek Harness', 'WorkBuddy', 'Codex', 'Claude Code'] },
   { id: 'model-tools', label: '工具接入', key: 'ai', aiTab: 'mcp', terms: ['MCP', '连接Codex', '客户端接入'] },
   { id: 'model-gateway', label: '模型网关', key: 'ai', aiTab: 'gateway', terms: ['网关', '聚合', '端口'] },
   { id: 'model-routes', label: '能力路由', key: 'ai', aiTab: 'routes', terms: ['路由', '模型回退', '能力选择'] },

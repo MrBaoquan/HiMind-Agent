@@ -1281,6 +1281,26 @@ export type BuiltinAIRuntimeStatus = {
     };
 };
 
+export type ExecutorState = 'installed' | 'missing' | 'needs_node' | 'disabled' | 'repair'
+    | 'incompatible' | 'check_account' | 'sign_in' | 'no_models' | 'ready';
+
+export type ExecutorInstallation = {
+    state: ExecutorState;
+    source?: 'local' | 'custom' | 'managed' | 'desktop_update';
+    version?: string;
+    reason?: string;
+    configured_executable?: string;
+    configured_version?: string;
+    resolved_executable?: string;
+};
+
+export type ExecutorDirectoryEntry = ExecutorInstallation & {
+    provider_id: Exclude<import('./managedProviders').ManagedProvider, 'himind.builtin'>;
+    instances?: Array<ExecutorInstallation & { instance_id: string; label: string }>;
+};
+
+export type ExecutorSetupAction = 'install' | 'check' | 'login';
+
 export type AcpRuntimeProfile = {
     provider_id: string;
     display_name: string;
@@ -4624,6 +4644,8 @@ export const agentApi = {
     setCapabilityRoutes: (capability: string, routes: CapabilityRouteEntry[]) => invoke<{ capability_routes: Record<string, CapabilityRouteEntry[]> }>('set_capability_routes', { capability, routes }),
     listAIServiceTemplates: () => invoke<AIServiceTemplateListResult>('list_ai_service_templates'),
     acpRuntimeProfiles: () => invoke<AcpRuntimeProfileSnapshot>('list_acp_runtime_profiles'),
+    conversationExecutors: () => invoke<ExecutorDirectoryEntry[]>('list_conversation_executors'),
+    setupWorkBuddy: (action: ExecutorSetupAction) => invoke<ExecutorDirectoryEntry>('setup_conversation_executor', { action }),
     probeAcpRuntimeProfile: (providerId: string) => invoke<Record<string, unknown>>('probe_acp_runtime_profile', { providerId }),
     saveAcpRuntimeProfile: (input: AcpRuntimeProfileInput) => invoke<AcpRuntimeProfile>('save_acp_runtime_profile', input),
     setAcpRuntimeProfileEnabled: (providerId: string, enabled: boolean) => invoke<AcpRuntimeProfile>('set_acp_runtime_profile_enabled', { providerId, enabled }),

@@ -28,10 +28,8 @@ pub(super) fn executable() -> Result<PathBuf, String> {
     } else {
         "claude"
     };
-    std::env::var_os("PATH")
+    crate::runtime::process::local_executable_directories()
         .into_iter()
-        .flat_map(|path| std::env::split_paths(&path).collect::<Vec<_>>())
-        .filter(|dir| dir.is_absolute())
         .find_map(|dir| {
             let direct = dir.join(name);
             if direct.is_file() {

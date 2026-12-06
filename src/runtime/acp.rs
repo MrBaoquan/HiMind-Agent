@@ -988,9 +988,33 @@ pub(crate) fn workflow_instance_report(
 
 fn installation_report(provider: &str, profile: &AcpProfile) -> RuntimeInstallationReport {
     let policy = profile_permission_policy(profile);
-    let executable = resolve_executable(&profile.executable);
+    let native_opencode =
+        managed::opencode_profile_candidate(Path::new(&profile.executable), &profile.args);
+    let resolved = native_opencode
+        .then(|| managed::Installation::resolve_opencode(provider.into(), profile.clone()))
+        .transpose();
+    let followed = resolved
+        .as_ref()
+        .ok()
+        .and_then(Option::as_ref)
+        .is_some_and(managed::Installation::uses_desktop_fallback);
+    let executable = match resolved {
+        Ok(Some(installation)) => installation
+            .resolved_opencode_executable()
+            .map(Path::to_path_buf)
+            .ok_or_else(|| "OPENCODE_RUNTIME_UNAVAILABLE".into()),
+        Ok(None) => resolve_executable(&profile.executable),
+        Err(error) => Err(error.into()),
+    };
     let ready = executable.is_ok() && policy.is_ok();
     let permission_policy = policy.map(PermissionPolicy::as_str).unwrap_or("invalid");
+    let mut observation = installation::report(
+        provider,
+        profile,
+        executable.as_ref().ok().map(PathBuf::as_path),
+        permission_policy != "invalid",
+    );
+    observation["followed_desktop_installation"] = json!(followed);
     RuntimeInstallationReport {
         provider: provider.to_string(),
         version: profile.version.trim().to_string(),
@@ -1016,12 +1040,7 @@ fn installation_report(provider: &str, profile: &AcpProfile) -> RuntimeInstallat
             // Preserve the legacy routing fields, but expose the precise
             // evidence level separately. Finding node/npx is not an ACP
             // handshake, authentication receipt or measured adapter version.
-            "installation": installation::report(
-                provider,
-                profile,
-                executable.as_ref().ok().map(PathBuf::as_path),
-                permission_policy != "invalid",
-            ),
+            "installation": observation,
             "permission_ownership": "runtime_step_or_agent_run",
             "source": profile.source,
             "client_file_system": false,
@@ -2397,6 +2416,145 @@ fn configured_profiles() -> Result<BTreeMap<String, AcpProfile>, Box<dyn Error>>
     Ok(profiles)
 }
 
+pub(crate) fn conversation_opencode_directory() -> Value {
+    let records = crate::store::acp_profiles::list().unwrap_or_default();
+    let mut instances = configured_profiles()
+        .ok()
+        .into_iter()
+        .flat_map(|profiles| profiles.into_iter())
+        .filter(|(_, profile)| {
+            managed::opencode_profile_candidate(Path::new(&profile.executable), &profile.args)
+        })
+        .map(|(instance, profile)| {
+            let label = records
+                .iter()
+                .find(|record| record.provider_id == instance)
+                .map(|record| record.display_name.as_str())
+                .unwrap_or(&instance);
+            opencode_directory_entry(&instance, label, Some(profile))
+        })
+        .collect::<Vec<_>>();
+    instances.extend(records.iter().filter(|record| !record.enabled
+        && managed::opencode_profile_candidate(Path::new(&record.executable), &record.args))
+        .filter(|record| !instances.iter().any(|entry| entry["instance_id"] == record.provider_id))
+        .map(|record| json!({
+            "instance_id":record.provider_id, "label":record.display_name, "state":"disabled",
+        })).collect::<Vec<_>>());
+    if !instances
+        .iter()
+        .any(|entry| entry["instance_id"] == managed::OPENCODE_PROVIDER)
+    {
+        instances.insert(
+            0,
+            opencode_directory_entry(managed::OPENCODE_PROVIDER, "OpenCode", None),
+        );
+    }
+    let mut entry = instances
+        .iter()
+        .find(|entry| entry["instance_id"] == managed::OPENCODE_PROVIDER)
+        .cloned()
+        .unwrap_or_default();
+    entry["provider_id"] = json!(managed::OPENCODE_PROVIDER);
+    entry["instances"] = json!(instances);
+    entry
+}
+
+fn opencode_directory_entry(instance: &str, label: &str, profile: Option<AcpProfile>) -> Value {
+    let profile = profile
+        .map(Ok)
+        .unwrap_or_else(|| opencode_native_profile(instance));
+    let mut entry = json!({"instance_id":instance, "label":label});
+    match profile {
+        Ok(profile) => {
+            entry["source"] = json!(if profile.source == "local" {
+                "local"
+            } else {
+                "custom"
+            });
+            entry["configured_version"] = json!(&profile.version);
+            entry["configured_executable"] = json!(&profile.executable);
+            match managed::Installation::resolve_opencode(instance.into(), profile) {
+                Ok(runtime) => {
+                    let fallback = runtime.uses_desktop_fallback();
+                    let path = runtime.resolved_opencode_executable();
+                    entry["state"] = json!("installed");
+                    entry["resolved_executable"] = json!(path);
+                    if fallback {
+                        entry["source"] = json!("desktop_update");
+                        entry["version"] = json!(path
+                            .and_then(Path::parent)
+                            .and_then(Path::file_name)
+                            .and_then(|name| name.to_str())
+                            .and_then(opencode_cli_release)
+                            .map(|release| release.to_string()));
+                    }
+                }
+                Err(error) => {
+                    entry["state"] = json!("repair");
+                    entry["reason"] = json!(error);
+                }
+            }
+        }
+        Err(error) => {
+            entry["state"] = json!(if error == "OPENCODE_RUNTIME_UNAVAILABLE" {
+                "missing"
+            } else {
+                "repair"
+            });
+            entry["reason"] = json!(error);
+        }
+    }
+    entry
+}
+
+fn opencode_native_profile(instance: &str) -> Result<AcpProfile, String> {
+    if let Some(profile) = configured_profiles()
+        .map_err(|_| "OPENCODE_PROFILE_INVALID")?
+        .remove(instance)
+    {
+        return Ok(profile);
+    }
+    if instance != managed::OPENCODE_PROVIDER
+        || crate::store::acp_profiles::list()
+            .map_err(|_| "OPENCODE_PROFILE_INVALID")?
+            .iter()
+            .any(|record| record.provider_id == instance)
+    {
+        return Err("OPENCODE_PROFILE_UNAVAILABLE".into());
+    }
+    let program = if cfg!(windows) {
+        "opencode.exe"
+    } else {
+        "opencode"
+    };
+    let executable = crate::runtime::process::resolve_local_executable(program)
+        .or_else(|| {
+            install_location_candidates("opencode")
+                .into_iter()
+                .map(|candidate| candidate.path)
+                .find(|path| {
+                    path.is_absolute()
+                        && path.is_file()
+                        && (!cfg!(windows)
+                            || path
+                                .extension()
+                                .is_some_and(|ext| ext.eq_ignore_ascii_case("exe")))
+                })
+        })
+        .ok_or("OPENCODE_RUNTIME_UNAVAILABLE")?;
+    Ok(AcpProfile {
+        executable: executable
+            .to_str()
+            .ok_or("OPENCODE_PROFILE_INVALID")?
+            .into(),
+        args: vec!["acp".into()],
+        env: BTreeMap::new(),
+        version: String::new(),
+        permission_policy: "deny".into(),
+        source: "local".into(),
+    })
+}
+
 fn profile_for(provider: &str) -> Result<AcpProfile, Box<dyn Error>> {
     configured_profiles()?
         .remove(provider)
@@ -3269,6 +3427,88 @@ mod tests {
         assert!(release(&format!("2.4.4-{foreign}")).is_none());
         assert!(release(&format!("2.4.4-{}-{suffix}", std::env::consts::OS)).is_some());
         assert!(release("2.4.4.tmp").is_none());
+    }
+
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    #[test]
+    fn opencode_directory_shares_same_source_fallback_and_preserves_fixed_instances() {
+        use crate::runtime::acp::managed::{Backend, Installation, OPENCODE_PROVIDER};
+        use crate::store::acp_profiles::{self, AcpRuntimeProfileRecord};
+
+        let _lock = crate::store::paths::test_env_lock();
+        let home = trace_test_home("desktop-directory");
+        let saved_home = env::var_os("HIMIND_AGENT_HOME");
+        let saved_roaming = env::var_os("APPDATA");
+        let saved_profiles = env::var_os(super::ACP_PROFILE_ENVIRONMENT);
+        let roaming = home.join("Roaming");
+        let cli = roaming.join("ai.opencode.desktop/cli");
+        let outdated = cli.join("2.2.7-x64/opencode-cli.exe");
+        let newer = cli.join("2.4.4-x64/opencode-cli.exe");
+        fs::create_dir_all(newer.parent().unwrap()).unwrap();
+        fs::write(&newer, "discovery fixture").unwrap();
+        env::set_var("HIMIND_AGENT_HOME", home.join("agent"));
+        env::set_var("APPDATA", &roaming);
+        env::remove_var(super::ACP_PROFILE_ENVIRONMENT);
+        let mut record = AcpRuntimeProfileRecord {
+            provider_id: OPENCODE_PROVIDER.into(),
+            display_name: "OpenCode".into(),
+            executable: outdated.to_string_lossy().into_owned(),
+            args: vec!["acp".into()],
+            env: Default::default(),
+            version: "2.2.7".into(),
+            permission_policy: "deny".into(),
+            follow_desktop_updates: None,
+            enabled: true,
+        };
+        let mut other = record.clone();
+        other.provider_id = "acp.fixed-opencode".into();
+        acp_profiles::upsert(other).unwrap();
+        acp_profiles::upsert(record.clone()).unwrap();
+        let runtime = Installation::discover(Backend::OpenCode).unwrap();
+        assert!(runtime.uses_desktop_fallback());
+        let expected = newer.canonicalize().unwrap();
+        assert_eq!(
+            runtime.resolved_opencode_executable(),
+            Some(expected.as_path())
+        );
+        let report = super::conversation_opencode_directory();
+        assert_eq!(report["state"], "installed");
+        assert_eq!(report["version"], "2.4.4");
+        assert_eq!(report["source"], "desktop_update");
+        assert_eq!(report["configured_version"], "2.2.7");
+        assert_eq!(report["resolved_executable"], json!(expected));
+        let legacy = super::probe_installations()
+            .into_iter()
+            .find(|report| report.provider == OPENCODE_PROVIDER)
+            .unwrap();
+        assert_eq!(
+            legacy.capabilities["installation"]["resolved_executable"],
+            json!(expected)
+        );
+        assert_eq!(
+            legacy.capabilities["installation"]["followed_desktop_installation"],
+            true
+        );
+        let fixed = report["instances"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|item| item["instance_id"] == "acp.fixed-opencode")
+            .unwrap();
+        assert_eq!(fixed["state"], "repair");
+        record.follow_desktop_updates = Some(false);
+        acp_profiles::upsert(record.clone()).unwrap();
+        assert_eq!(super::conversation_opencode_directory()["state"], "repair");
+        record.enabled = false;
+        acp_profiles::upsert(record).unwrap();
+        assert_eq!(
+            super::conversation_opencode_directory()["state"],
+            "disabled"
+        );
+        restore_env(super::ACP_PROFILE_ENVIRONMENT, saved_profiles);
+        restore_env("APPDATA", saved_roaming);
+        restore_env("HIMIND_AGENT_HOME", saved_home);
+        fs::remove_dir_all(home).unwrap();
     }
 
     #[test]

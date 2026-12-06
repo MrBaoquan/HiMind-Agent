@@ -3151,6 +3151,34 @@ tr:last-child td { border-bottom: 0; }
 .ai-client-list { overflow: hidden; border: 1px solid var(--border); border-radius: var(--radius-lg); background: var(--surface); }
 .ai-client-row { min-width: 0; min-height: 76px; display: grid; grid-template-columns: 36px minmax(0, 1fr) auto minmax(166px, auto); align-items: center; gap: var(--space-3); padding: var(--space-3); border-bottom: 1px solid var(--border); }
 .ai-client-row:last-child { border-bottom: 0; }
+.executor-directory-row {
+  display: grid;
+  grid-template-columns: 34px minmax(0, 1fr) auto;
+  align-items: start;
+  gap: var(--space-3);
+  padding: var(--space-2) var(--space-3);
+  border-bottom: 1px solid var(--border);
+}
+.executor-directory-row:last-child { border-bottom: 0; }
+.executor-directory-copy { display: grid; align-self: center; gap: 3px; min-width: 0; }
+.executor-directory-copy small, .executor-setup-actions small, .executor-directory-row > small {
+  color: var(--muted);
+  overflow-wrap: anywhere;
+}
+.executor-directory-row > small { grid-column: 2 / -1; }
+.executor-instance-details { font-size: 12px; }
+.executor-instance-details summary, .acp-advanced-profiles > summary { cursor: pointer; }
+.executor-instance-details > div { display: grid; gap: 3px; margin-block-start: var(--space-2); }
+.acp-advanced-profiles > summary { padding-block: var(--space-2); }
+.acp-advanced-profiles > :not(summary) { margin-block-end: var(--space-4); }
+.executor-setup-actions { display: grid; justify-items: start; gap: var(--space-1); max-width: 240px; }
+.executor-setup-actions small[role="alert"] { color: var(--danger); }
+.executor-setup-actions .btn { white-space: nowrap; }
+.conversation-executor-setup { grid-column: 1 / -1; padding: 0 var(--space-2) var(--space-2); }
+@media (max-width: 520px) {
+  .executor-directory-row:has(.executor-setup-actions small) .executor-setup-actions { grid-column: 2 / -1; }
+}
+
 .ai-client-copy { min-width: 0; display: grid; gap: 3px; }
 .ai-client-copy strong, .ai-client-copy span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .ai-client-copy strong { font-size: 12px; font-weight: 600; }
