@@ -1374,6 +1374,12 @@ managedSessions.steer = async (id, content, request, expected) => {
   return receipt;
 };
 managedSessions.reconcile = async () => ({});
+managedSessions.deleteUnresolved = async session_id => {
+  if ((backend.pauses || {})[session_id] !== 'delivery_unknown') throw new Error('SESSION_RECOVERY_ALREADY_RESOLVED');
+  (backend.organization ||= {})[session_id] = { ...backend.organization[session_id], archived: false, deleted: true };
+  save();
+  return { session_id, deleted: true };
+};
 managedSessions.steerInbox = async (item, expected) => {
   const row = fixtureInbox(item.session_id).items.find(entry => entry.item_id === item.item_id && entry.revision === item.revision && entry.state === 'queued');
   if (!row || row.file_references?.length || row.skill_references?.length || row.had_attachments) throw new Error('SESSION_INBOX_STATE_CHANGED');

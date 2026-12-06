@@ -284,6 +284,20 @@ impl LocalRunLedger {
         Ok(rows)
     }
 
+    pub(crate) fn conversation_session_ids(
+        &self,
+        root: &str,
+    ) -> Result<Vec<String>, Box<dyn Error>> {
+        let connection = self.connection()?;
+        let mut statement = connection.prepare(
+            "SELECT ?1 UNION ALL SELECT internal_id FROM managed_session_segments WHERE root_id=?1",
+        )?;
+        let rows = statement
+            .query_map([root], |row| row.get(0))?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
     pub(crate) fn session_switch(
         &self,
         root: &str,

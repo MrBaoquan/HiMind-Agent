@@ -111,6 +111,7 @@ pub(crate) async fn invoke_managed_session(
             | "background.list"
             | "background.stop"
             | "reconcile"
+            | "recovery.delete"
             | "request.get"
             | "request.reconcile"
             | "question.answer"
@@ -205,6 +206,12 @@ pub(crate) async fn invoke_managed_session(
                 return Err("SESSION_OPERATION_UNSUPPORTED".into());
             }
             return crate::session_service::dismiss_failed_inbox_item(input);
+        }
+        if operation == "recovery.delete" {
+            if !main_window {
+                return Err("SESSION_OPERATION_UNSUPPORTED".into());
+            }
+            return crate::session_service::desktop_delete_unresolved_session(input);
         }
         if matches!(
             operation.as_str(),

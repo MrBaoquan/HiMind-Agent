@@ -24,7 +24,8 @@ pub(super) fn session_is_deleted_in(
     session_id: &str,
 ) -> rusqlite::Result<bool> {
     connection.query_row(
-        "SELECT EXISTS(SELECT 1 FROM managed_session_deletions WHERE session_id=?1)",
+        "SELECT EXISTS(SELECT 1 FROM managed_session_deletions
+         WHERE session_id=COALESCE((SELECT root_id FROM managed_session_segments WHERE internal_id=?1),?1))",
         params![session_id],
         |row| row.get(0),
     )
@@ -511,6 +512,89 @@ impl LocalRunLedger {
         Ok(json!({"session_id":session_id,"organization":organization}))
     }
 
+    pub(crate) fn delete_unresolved_session(&self, id: &str) -> Result<(), Box<dyn Error>> {
+        if self.is_plugin_proposal_session(id)? {
+            return Err("SESSION_NOT_FOUND".into());
+        }
+        let mut connection = self.connection()?;
+        let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        session_window::head(&tx, id)?;
+        if super::session_segments::segment_root(&tx, id)?.is_some() {
+            return Err("SESSION_NOT_FOUND".into());
+        }
+        if session_is_deleted_in(&tx, id)? {
+            return Ok(());
+        }
+        let (unknown_request, has_work, queued): (bool, bool, bool) = tx.query_row(
+            "WITH scope(id) AS (
+                SELECT ?1 UNION ALL SELECT internal_id FROM managed_session_segments WHERE root_id=?1
+             ) SELECT
+                EXISTS(SELECT 1 FROM managed_session_requests WHERE state='indeterminate'
+                    AND json_extract(payload_json,'$.session_id') IN (SELECT id FROM scope))
+                OR EXISTS(SELECT 1 FROM managed_session_inbox WHERE session_id IN (SELECT id FROM scope)
+                    AND state='delivery_unknown')
+                OR EXISTS(SELECT 1 FROM managed_session_inbox_control WHERE session_id IN (SELECT id FROM scope)
+                    AND paused_reason IN ('delivery_unknown','outcome_unknown')),
+                EXISTS(SELECT 1 FROM managed_session_requests WHERE state IN ('prepared','dispatching')
+                    AND json_extract(payload_json,'$.session_id') IN (SELECT id FROM scope))
+                OR EXISTS(SELECT 1 FROM managed_session_inbox WHERE session_id IN (SELECT id FROM scope)
+                    AND state IN ('dispatching','accepted','running'))
+                OR EXISTS(SELECT 1 FROM managed_session_inbox_control WHERE session_id IN (SELECT id FROM scope)
+                    AND active_owner IS NOT NULL)
+                OR EXISTS(SELECT 1 FROM managed_session_history_revert WHERE session_id IN (SELECT id FROM scope))
+                OR EXISTS(SELECT 1 FROM managed_session_switches WHERE root_id=?1)
+                OR EXISTS(SELECT 1 FROM managed_personal_chat_profiles WHERE session_id=?1),
+                EXISTS(SELECT 1 FROM managed_session_inbox WHERE session_id IN (SELECT id FROM scope) AND state='queued')",
+            [id],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )?;
+        if has_work {
+            return Err("SESSION_RECOVERY_ACTIVE".into());
+        }
+        if queued {
+            return Err("SESSION_RECOVERY_QUEUE".into());
+        }
+        let mut unknown_turn = false;
+        {
+            let mut segments = tx.prepare(
+                "SELECT ?1 UNION ALL SELECT internal_id FROM managed_session_segments WHERE root_id=?1",
+            )?;
+            for segment in segments.query_map([id], |row| row.get::<_, String>(0))? {
+                let segment = segment?;
+                let state = session_window::turn_state(
+                    &tx,
+                    &segment,
+                    session_window::head(&tx, &segment)?,
+                )?;
+                if state["active_turn"] != "" {
+                    return Err("SESSION_RECOVERY_ACTIVE".into());
+                }
+                unknown_turn |= state["outcome_detail"] == "unknown";
+            }
+        }
+        let reason = match (unknown_request, unknown_turn) {
+            (_, true) => "outcome_unknown",
+            (true, false) => "delivery_unknown",
+            _ => return Err("SESSION_RECOVERY_ALREADY_RESOLVED".into()),
+        };
+        tx.execute(
+            "INSERT INTO managed_session_deletions(session_id) VALUES(?1)",
+            [id],
+        )?;
+        tx.execute(
+            "UPDATE managed_session_organization SET archived=0,updated_at=?2 WHERE session_id=?1",
+            params![id, unix_now_string()],
+        )?;
+        tx.execute(
+            "INSERT INTO managed_session_recovery_deletion_log(session_id,deleted_at_ms,reason)
+             VALUES(?1, MAX(?2, COALESCE((SELECT MAX(deleted_at_ms)+1
+                 FROM managed_session_recovery_deletion_log WHERE session_id=?1),0)), ?3)",
+            params![id, super::unix_now_i64().saturating_mul(1000), reason],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
     #[cfg(test)]
     pub(crate) fn mark_session_complete(
         &self,
@@ -706,6 +790,112 @@ fn organization_idle(tx: &rusqlite::Transaction<'_>, id: &str) -> Result<bool, B
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn recovery_deletion_preserves_unknown_request_and_turn_across_restore() {
+        let directory = std::env::temp_dir().join(format!(
+            "himind-delete-unresolved-{:016x}",
+            rand::random::<u64>()
+        ));
+        let ledger = LocalRunLedger::new(directory.join("ledger.sqlite"));
+        let reference = SessionRuntimeReference::new_managed(
+            "acp.deepseek-harness",
+            "recovery-deletion-native",
+            Some("C:/fixture".into()),
+            None,
+        )
+        .unwrap();
+        let id = &reference.session_id;
+        ledger.register_session_binding(&reference).unwrap();
+        let append = |kind: &str, payload: Value| {
+            ledger
+                .append_session_event(&SessionRuntimeEvent {
+                    runtime_provider: reference.runtime_provider.clone(),
+                    provider_session_id: reference.provider_session_id.clone(),
+                    provider_event_id: kind.into(),
+                    provider_sequence: None,
+                    turn_id: Some("lost-turn".into()),
+                    event_type: kind.into(),
+                    occurred_at_ms: None,
+                    payload,
+                })
+                .unwrap();
+        };
+        assert_eq!(
+            ledger
+                .delete_unresolved_session(id)
+                .unwrap_err()
+                .to_string(),
+            "SESSION_RECOVERY_ALREADY_RESOLVED"
+        );
+        append("turn.started", json!({}));
+        assert_eq!(
+            ledger
+                .delete_unresolved_session(id)
+                .unwrap_err()
+                .to_string(),
+            "SESSION_RECOVERY_ACTIVE"
+        );
+        let payload = json!({"session_id":id});
+        ledger
+            .reserve_session_request("original-message", "send", &"a".repeat(64), &payload)
+            .unwrap();
+        ledger
+            .update_session_request("original-message", "prepared", "indeterminate", &payload)
+            .unwrap();
+        let queued = ledger
+            .enqueue_managed_session_message(
+                id,
+                "later-message",
+                &"b".repeat(64),
+                "still queued",
+                None,
+                &json!({}),
+            )
+            .unwrap()
+            .1;
+        append("turn.failed", json!({"outcome":"unknown"}));
+        assert_eq!(
+            ledger
+                .delete_unresolved_session(id)
+                .unwrap_err()
+                .to_string(),
+            "SESSION_RECOVERY_QUEUE"
+        );
+        ledger
+            .cancel_managed_session_inbox_item(id, &queued.item_id, queued.revision)
+            .unwrap();
+        ledger.delete_unresolved_session(id).unwrap();
+        assert!(ledger.session_is_deleted(id).unwrap());
+        let reopened = LocalRunLedger::new(ledger.path());
+        reopened
+            .update_session_organization(id, None, None, None, Some(false))
+            .unwrap();
+        assert!(!reopened.session_is_deleted(id).unwrap());
+        assert_eq!(
+            reopened.session_turn_state(id).unwrap()["outcome_detail"],
+            "unknown"
+        );
+        assert_eq!(
+            reopened
+                .session_request("original-message")
+                .unwrap()
+                .unwrap()
+                .state,
+            "indeterminate"
+        );
+        let reason: String = reopened
+            .connection()
+            .unwrap()
+            .query_row(
+                "SELECT reason FROM managed_session_recovery_deletion_log WHERE session_id=?1",
+                [id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(reason, "outcome_unknown");
+        std::fs::remove_dir_all(directory).unwrap();
+    }
 
     #[test]
     fn deletion_waits_for_the_current_execution_segment_queue() {
