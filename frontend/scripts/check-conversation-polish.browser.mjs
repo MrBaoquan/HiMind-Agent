@@ -238,7 +238,7 @@ try{
    assert.equal(await markers.getByText(/今天/).count()>0,true);
    if(touch) await oldTime.tap();else { await oldTime.focus(); await oldTime.press('Enter'); }
    await oldMenu.getByText(/消息时间 .*14:32:12/).waitFor();
-   await oldMenu.getByRole('menuitem',{name:'编辑后重发',exact:true}).waitFor();
+   await oldMenu.getByRole('menuitem',{name:'编辑消息',exact:true}).waitFor();
    await oldMenu.getByRole('menuitem',{name:'添加书签',exact:true}).waitFor();
    if(width<400) {
     assert.ok((await rect(actionRow)).height<=40);

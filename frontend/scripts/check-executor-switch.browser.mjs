@@ -148,28 +148,28 @@ try {
       await conversation.evaluate(() => window.dispatchEvent(new Event('fixture-switch-finish-send')));
       if (scenario === 'not_delivered') {
         await conversation.getByText('首条消息未送达', { exact: true }).waitFor();
-        await conversation.getByRole('button', { name: '取回原消息', exact: true }).click();
+        await conversation.getByRole('button', { name: '编辑消息', exact: true }).click();
         assert.equal(await message.inputValue(), '发送之后写的新草稿\n\n原始首条消息');
       } else {
-        const banner = conversation.getByText(scenario === 'create_unknown' ? '目标会话创建待核对' : '首条消息投递待核对', { exact: true });
+        const banner = conversation.getByText(scenario === 'create_unknown' ? '新执行器连接中断，暂时无法发送' : '消息可能已发送', { exact: true });
         await banner.waitFor();
         assert.ok(await send.isDisabled());
-        await conversation.getByRole('button', { name: '查看并处理', exact: true }).click();
-        await conversation.getByRole('button', { name: '结束等待并取回原稿', exact: true }).click();
+        await conversation.getByRole('button', { name: '更多发送操作', exact: true }).click();
+        await conversation.getByRole('button', { name: '放入草稿', exact: true }).click();
         assert.equal(await message.inputValue(), '发送之后写的新草稿\n\n原始首条消息');
         await conversation.reload({ waitUntil: 'domcontentloaded' });
-        await conversation.getByText('原请求仍待核对，暂不发送', { exact: true }).waitFor();
+        await banner.waitFor();
         assert.equal(await message.inputValue(), '发送之后写的新草稿\n\n原始首条消息');
         assert.ok(await send.isDisabled());
-        await conversation.getByRole('button', { name: '查看并处理', exact: true }).click();
-        await conversation.getByRole('button', { name: '核对原请求', exact: true }).click();
+        await conversation.getByRole('button', { name: '更多发送操作', exact: true }).click();
+        await conversation.getByRole('button', { name: '刷新发送状态', exact: true }).click();
         await conversation.waitForFunction(() => JSON.parse(sessionStorage.getItem('fixture-switch-checks') || '[]').some(row => row.reconcile));
-        assert.equal(await conversation.getByRole('button', { name: '结束等待并取回原稿', exact: true }).count(), 0);
+        assert.equal(await conversation.getByRole('button', { name: '放入草稿', exact: true }).count(), 0);
         await conversation.screenshot({ path: resolve(runtime.directory, scenario + '.png') });
         if (scenario === 'create_unknown') {
           await conversation.evaluate(() => sessionStorage.setItem('fixture-switch-late-creation', '1'));
-          await conversation.getByRole('button', { name: '核对原请求', exact: true }).click();
-          await conversation.getByText('原请求仍待核对，暂不发送', { exact: true }).waitFor({ state: 'hidden' });
+          await conversation.getByRole('button', { name: '刷新发送状态', exact: true }).click();
+          await banner.waitFor({ state: 'hidden' });
           await conversation.waitForFunction(() => !document.querySelector('button[aria-label="发送"]')?.disabled);
           assert.equal(await message.inputValue(), '发送之后写的新草稿\n\n原始首条消息');
         }

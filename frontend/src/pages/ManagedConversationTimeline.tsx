@@ -170,14 +170,14 @@ function MessageActions({ row, content, user, onStage, onInsertMessageReference,
     onStage ? { label: '引用到草稿', icon: <Quote size={15} />, run: () => onStage('quote'), quick: true } : null,
     onInsertMessageReference ? { label: '插入消息引用', icon: <Link2 size={15} />, run: onInsertMessageReference } : null,
     onBookmark ? { label: bookmarked ? '移除书签' : '添加书签', icon: <Bookmark size={15} />, run: onBookmark } : null,
-    user && onStage ? { label: '编辑后重发', icon: <Pencil size={15} />, run: () => onStage('edit') } : null,
+    user && onStage && !onEditRevert ? { label: '编辑消息', icon: <Pencil size={15} />, run: () => onStage('edit') } : null,
     onRegenerate ? { label: '重新生成回复', icon: <RotateCcw size={15} />, run: onRegenerate } : null,
     onLinkArtifact ? { label: '关联工作流产物', icon: <Link2 size={15} />, run: () => { if (trigger.current) onLinkArtifact(trigger.current); } } : null,
     onReturnSideReply ? { label: '带回来源草稿', icon: <CornerUpLeft size={15} />, run: onReturnSideReply } : null,
-    onFork ? { label: '从此轮创建分支', icon: <GitFork size={15} />, run: onFork } : null,
-    onHandoff ? { label: '从此轮交接', icon: <CornerUpLeft size={15} />, run: onHandoff } : null,
-    onEditRevert ? { label: '编辑并回滚到此轮', icon: <History size={15} />, run: onEditRevert } : null,
-    onRevert ? { label: '回滚到此轮之前', icon: <History size={15} />, run: onRevert } : null,
+    onFork ? { label: '从这里新建对话', icon: <GitFork size={15} />, run: onFork } : null,
+    onHandoff ? { label: '从这里新建对话（带摘要）', icon: <CornerUpLeft size={15} />, run: onHandoff } : null,
+    onEditRevert ? { label: '从这里编辑', icon: <History size={15} />, run: onEditRevert } : null,
+    onRevert ? { label: '回到这一轮前', icon: <History size={15} />, run: onRevert } : null,
   ];
   const { value, recorded } = conversationTimestamp(row);
   const time = value === undefined ? undefined : new Date(value);
@@ -378,7 +378,7 @@ export function ManagedConversationPreview({ content, continuation, provider }: 
   </article>;
 }
 
-export const ManagedConversationTimeline = memo(function ManagedConversationTimeline({ entries, elapsed, terminalTurns, provider, activeTurn, resources, onStageMessage, onInsertMessageReference, onLocateMessageReference, regenerate, onLinkArtifact, onOpenWorkflowRun, onOpenResult, onReturnSideReply, onFork, onHandoff, onEditRevert, onRevert, completedTurns, onBookmark, bookmarks }: {
+export const ManagedConversationTimeline = memo(function ManagedConversationTimeline({ entries, elapsed, terminalTurns, provider, activeTurn, resources, onStageMessage, onInsertMessageReference, onLocateMessageReference, regenerate, onLinkArtifact, onOpenWorkflowRun, onOpenResult, onReturnSideReply, onFork, onHandoff, onEditRevert, onRevert, completedTurns, onBookmark, bookmarks, messageFeedback }: {
   entries: ManagedEvent[];
   elapsed?: ReadonlyMap<string, number>;
   terminalTurns: ReadonlySet<string>;
@@ -400,6 +400,7 @@ export const ManagedConversationTimeline = memo(function ManagedConversationTime
   completedTurns?: ReadonlySet<string>;
   onBookmark?: (sequence: number) => void;
   bookmarks?: readonly number[];
+  messageFeedback?: ReadonlyMap<number, ReactNode>;
 }) {
   const { pairs, consumed } = pairManagedActivities(entries);
   const visibleRows = entries.filter(row => !consumed.has(row.sequence));
@@ -483,6 +484,7 @@ export const ManagedConversationTimeline = memo(function ManagedConversationTime
           onInsertMessageReference={onInsertMessageReference ? () => onInsertMessageReference(row) : undefined}
           onEditRevert={onEditRevert && turn && completedTurns?.has(turn) && !payload.image_count ? () => onEditRevert(row) : undefined}
           onRevert={onRevert && turn && completedTurns?.has(turn) ? () => onRevert(turn) : undefined} />
+        {messageFeedback?.get(sequence)}
       </article>;
       if (kind === 'message.assistant') return <article key={sequence} data-sequence={sequence} className="assistant">
         <strong className="managed-message-author sr-only">{event.runtime_provider ? managedProviderNames[event.runtime_provider] || event.runtime_provider : provider}</strong>
@@ -493,7 +495,7 @@ export const ManagedConversationTimeline = memo(function ManagedConversationTime
           onRegenerate={regenerate?.answerSequence === sequence ? regenerate.run : undefined}
           onReturnSideReply={onReturnSideReply && turn && completedTurns?.has(turn) ? () => onReturnSideReply(row) : undefined}
           onFork={onFork && turn && completedTurns?.has(turn) ? () => onFork(turn) : undefined}
-          onHandoff={onHandoff && turn && completedTurns?.has(turn) ? () => onHandoff(turn) : undefined}
+          onHandoff={!onFork && onHandoff && turn && completedTurns?.has(turn) ? () => onHandoff(turn) : undefined}
           onLinkArtifact={turn && onLinkArtifact ? button => onLinkArtifact(row, button) : undefined} /> : null}
       </article>;
       if (kind === 'host.workflow_artifact') {
