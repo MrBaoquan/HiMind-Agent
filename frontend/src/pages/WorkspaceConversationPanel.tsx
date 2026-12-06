@@ -2309,14 +2309,12 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
   }
   async function reconcileQueuedSteer(requestId: string) {
     if (busy) return;
-    setBusy('核对追加');
+    setBusy('刷新追加状态');
     setIssue(null);
     try {
       const receipt = await managedSessions.request(requestId, true);
       if ('request' in receipt && !['accepted', 'rejected'].includes(receipt.request.state)) {
-        setNotice('仍在等待执行器确认追加结果');
-      } else {
-        setNotice('追加记录已核对');
+        setNotice('执行器尚未更新追加状态');
       }
     } catch (reason) { setIssue(managedError(reason)); }
     finally {
@@ -4243,7 +4241,10 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
   const recoveryOwnsQueue = Boolean(queueNeedsReconciliation && connectionStatus);
   const showRecoveryQueue = Boolean(switchRecoveryAction
     ? openSwitchRecovery === switchRequestForView : ordinaryRecoveryOpen);
-  const visibleQueueItems = queuedItems.filter(item => item.state === 'queued' || item.state === 'accepted');
+  const visibleQueueItems = queuedItems.filter(item =>
+    item.state === 'queued' || item.state === 'accepted' || Boolean(item.steer_request_id));
+  const queueShowsPendingSteer = !historyView && (!recoveryOwnsQueue || showRecoveryQueue)
+    && visibleQueueItems.some(item => item.steer_request_id);
   const queuedRows = visibleQueueItems.map((item, index) => ({ item, index }));
   let normalQueueRows = 0;
   const previewQueue = queuedRows.filter(({ item }) => {
@@ -4755,6 +4756,7 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
       </form>
     </ModalSurface> : null}
     {catalogIssue ? !catalogFeedbackInComposer && catalogFeedback : issue && !rowDialog
+      && !(queueShowsPendingSteer && issue.message === '追加结果待核对。已暂停派发，避免重复发送。')
       && !uncheckedDelivery && !activeQuestion && !recoveryFeedback && !restoredFeedbackInTranscript && !(pendingCreate && !selectedId) ? <WorkspaceFeedback issue={issue}
         onRetry={selectedId && !sidePane && issue.detail?.includes('_WORKSPACE_WRITE_BUSY') ? () => void locateWorkspaceWriter(selectedId) : undefined}
         retryLabel="查看占用" /> : null}
@@ -5044,7 +5046,8 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
                 data-quiet={item.state === 'queued' && !item.steer_request_id}>
                 <span className="workspace-conversation-inbox-index">{index + 1}</span>
                 <span className="workspace-conversation-inbox-content" title={text}>{item.native_command === 'compact' ? '压缩上下文' : text}</span>
-                <small>{item.steer_request_id ? '追加状态未确认' : item.state === 'accepted' ? '正在压缩' : '排队中'}</small>
+                <small>{item.steer_request_id ? item.state === 'dispatching' ? '正在追加' : '追加状态未确认'
+                  : item.state === 'accepted' ? '正在压缩' : '排队中'}</small>
                 <div className="workspace-conversation-inbox-actions">
                 {item.state === 'queued' && !item.native_command && !item.steer_request_id && serviceCatalog?.supported
                   && serviceCatalog.selection_available && !serviceCatalog.pending_executor
@@ -5063,7 +5066,7 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
                   <CornerDownRight size={14} aria-hidden="true" />
                 </button> : null}
                 {item.steer_request_id ? <button type="button" className="btn" disabled={Boolean(busy)}
-                  onClick={() => void reconcileQueuedSteer(item.steer_request_id!)}>核对追加</button> : null}
+                  onClick={() => void reconcileQueuedSteer(item.steer_request_id!)}>刷新状态</button> : null}
                 {reorderable && previous?.state === 'queued' && !previous.native_command ? <button type="button" className="btn btn-icon"
                   aria-label={'上移待处理消息 ' + (index + 1)} title="上移" disabled={Boolean(busy)}
                   onClick={() => void moveQueuedItem(item, previous)}><ArrowUp size={14} aria-hidden="true" /></button> : null}

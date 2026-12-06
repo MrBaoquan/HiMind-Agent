@@ -810,16 +810,22 @@ try {
   await promotion.getByText('追加消息失败。', {exact: true}).waitFor();
   await expectQueuedPromotion();
   await promote('待确认的追加').click();
-  await row('待确认的追加').getByText('追加待核对', {exact: true}).waitFor();
+  await row('待确认的追加').getByText('追加状态未确认', {exact: true}).waitFor();
   await promotion.reload();
-  await row('待确认的追加').getByRole('button', {name: '核对追加', exact: true}).click();
+  const pendingPromotion = row('待确认的追加');
+  await pendingPromotion.getByText('追加状态未确认', {exact: true}).waitFor();
+  assert.equal(await pendingPromotion.getByRole('button', {name: /编辑待处理消息|取消待处理消息/}).count(), 0);
+  await pendingPromotion.getByRole('button', {name: '刷新状态', exact: true}).click();
   await row('待确认的追加').waitFor({state: 'detached'});
   assert.equal(await promotionComposer.inputValue(), '继续保留的草稿');
   await expectQueuedPromotion();
   const promotionState = await backend(promotion);
   const steerCalls = await promotion.evaluate(() => JSON.parse(sessionStorage.getItem('fixture-steer-calls') || '[]'));
+  const requestReads = await promotion.evaluate(() => JSON.parse(sessionStorage.getItem('fixture-request-reads') || '[]'));
   assert.equal(steerCalls.length, 2);
   assert.equal(new Set(steerCalls.map(call => call.expected)).size, 1);
+  assert.equal(requestReads.filter(read => read.reconcile
+    && read.id === steerCalls.find(call => call.content === '待确认的追加')?.request).length, 1);
   assert.equal(promotionState.events.filter(event => event.event.payload.content === '待确认的追加').length, 1);
   await snapshot(promotion, 'desktop-queue-steer-reconciled');
   await promotion.close();
