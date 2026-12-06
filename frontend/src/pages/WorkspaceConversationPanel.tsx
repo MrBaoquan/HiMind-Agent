@@ -2454,15 +2454,15 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
     try {
       const receipt = await managedSessions.request(candidate.submission.requestId);
       if (!alive.current || retryContext.current.selectedId !== sessionId
-        || retryContext.current.candidate?.key !== candidate.key || uiState.current?.drafts[sessionId]) return;
+        || retryContext.current.candidate?.key !== candidate.key) return;
       const message = recoveredManagedMessage(receipt, sessionId, candidate);
       const original = message?.event.payload.content;
       if (!original?.trim() || message?.event.payload.image_count) {
         setNotice('原请求状态待确认。请先核对会话。');
         return;
       }
-      saveDraft(sessionId, original);
-      await sendWithSelectedModel(selected, original);
+      setBusy('发送消息');
+      await sendWithSelectedModel(selected, original, undefined, undefined, true);
     } catch (reason) {
       if (alive.current && retryContext.current.selectedId === sessionId) setIssue(managedError(reason));
     } finally {
@@ -4027,8 +4027,8 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
     });
   }, []);
   const failedTurnId = retryCandidate?.turnId;
-  const canRetryTextTurn = Boolean(failedTurnId && !claudeAuthRequired && !draft && !hasDraftReferences && !browsingHistory && !disconnected
-    && capabilities?.execution_access === 'text_suggestions' && !selectedGrant && !selectedImage
+  const canRetryTextTurn = Boolean(failedTurnId && !claudeAuthRequired && !browsingHistory && !disconnected
+    && capabilities?.execution_access === 'text_suggestions'
     && !retryCandidate?.submission.hadAttachments && !retryCandidate?.submission.hadReferences && !retryCandidate?.message?.event.payload.image_count
     && !view.entries.some(row => row.event.turn_id === failedTurnId && row.event.event_type.startsWith('tool.')));
   const regenerate = (() => {

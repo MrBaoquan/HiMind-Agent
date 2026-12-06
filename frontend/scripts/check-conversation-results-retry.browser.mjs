@@ -66,12 +66,14 @@ try {
   await recovery.getByRole('button', {name:'编辑消息', exact:true}).waitFor({state:'hidden'});
   await replay.page.screenshot({path:resolve(evidence,'single-primary-recovery.png')});
   const beforeRetry = Object.keys((await backend(replay.page)).receipts);
+  await replay.input.fill('重试时保留的下一条草稿');
   await replay.page.getByRole('button', { name: '重试回复', exact: true }).click();
   await replay.page.waitForFunction(() => document.querySelectorAll('article.user').length === 2);
   assert.deepEqual(await messages(replay.page), [original, original]);
   const afterRetry = Object.keys((await backend(replay.page)).receipts);
   assert.equal(afterRetry.filter(id => !beforeRetry.includes(id)).length, 1);
-  cases.push('confirmed-text-retry-uses-one-fresh-request');
+  assert.equal(await replay.input.inputValue(), '重试时保留的下一条草稿');
+  cases.push('confirmed-text-retry-uses-one-fresh-request-and-preserves-the-next-draft');
   const { page, input } = await failedFixture('result-actions=1');
   assert.equal(await page.getByRole('button', { name: '重试回复', exact: true }).count(), 0, 'a failed turn with a tool result requires manual review before resending');
   assert.equal(await input.inputValue(), '');
