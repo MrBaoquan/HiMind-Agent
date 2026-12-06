@@ -5,7 +5,7 @@ import { useNavigationPreference } from '../components/useNavigationPreference';
 import { useConversationIntentPrefetch } from './useConversationIntentPrefetch';
 import { Archive, ArrowDown, ArrowLeft, ArrowRight, ArrowUp, ChartPie, CornerDownRight, Check, ChevronDown, ChevronUp, CircleAlert, Clock, FileCode2, Folder, ImagePlus, Info, LoaderCircle, MessageSquarePlus, MoreHorizontal, PanelLeft, PanelRight, Pencil, Pin, Plus, RotateCcw, Search, Shield, SlidersHorizontal, Square, Trash2, X } from 'lucide-react';
 import { agentApi, type AcpRuntimeProfile, type WorkspaceRegistryBinding } from '../services/agentApi';
-import { managedCreatableProviders, managedProviderNames, managedSessions, type ClaudeExecutionAccess, type CodexExecutionAccess, type NativeExecutionAccess, type ManagedCatalog, type ManagedEvent, type ManagedFileGrant, type ManagedFileReference, type ManagedFirstSubmission, type ManagedImageGrant, type ManagedPreview, type ManagedProvider, type ManagedReceipt, type ManagedSettings, type ManagedSession, type ManagedStatus, type ManagedTurnState, type ManagedInboxItem, type ManagedServiceCatalog } from '../services/managedSessions';
+import { managedCreatableProviders, managedProviderNames, managedSessions, type ClaudeExecutionAccess, type CodexExecutionAccess, type NativeExecutionAccess, type ManagedCatalog, type ManagedEvent, type ManagedFileGrant, type ManagedFileReference, type ManagedFirstSubmission, type ManagedImageGrant, type ManagedPreview, type ManagedProvider, type ManagedReceipt, type ManagedSettings, type ManagedSession, type ManagedStatus, type ManagedTurnState, type ManagedInboxItem, type ManagedServiceCatalog, type ManagedServiceRoute } from '../services/managedSessions';
 import { applyLivePreview, boundedManagedEvents, hasSubmittedMessageEvent, managedConversation, managedSubmittedMessageEvent, submittedProviderRequest, managedError, pairManagedActivities, visibleManagedPreview, type LivePreviewState } from './managedConversationModel';
 import { conversationDraftStorageKey, conversationDraftStorageTarget, keepConversationDraftCopy, readConversationDraftCopy,
   readConversationReadThrough, readManagedConversationUiState, writeConversationDraft, writeConversationReadThrough,
@@ -111,7 +111,7 @@ type ComposerSubmission = {
   grantId?: string;
   imageGrantIds?: readonly string[];
 };
-type Pending = { request_id: string; operation: 'create' | 'send' | 'steer' | 'acp-command' | 'side-chat' | 'native-fork' | 'native-revert'; session_id?: string; expected_turn_id?: string; content?: string; catalog_revision?: string; workspace_root?: string; runtime_provider?: ManagedProvider; runtime_instance_id?: string; project_id?: string; execution_access?: CodexExecutionAccess | ClaudeExecutionAccess; model_id?: string; had_attachments?: boolean; had_references?: boolean; had_diff_comments?: boolean;
+type Pending = { request_id: string; operation: 'create' | 'send' | 'steer' | 'acp-command' | 'side-chat' | 'native-fork' | 'native-revert'; session_id?: string; expected_turn_id?: string; content?: string; catalog_revision?: string; workspace_root?: string; runtime_provider?: ManagedProvider; runtime_instance_id?: string; project_id?: string; execution_access?: CodexExecutionAccess | ClaudeExecutionAccess; model_id?: string; service_route?: ManagedServiceRoute; had_attachments?: boolean; had_references?: boolean; had_diff_comments?: boolean;
   snapshot?: ComposerSubmission;
   hostFirstSend?: boolean;
   switchSubmission?: boolean;
@@ -308,8 +308,6 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
   const providerInstallation = executorDirectory.rows?.find(row => row.provider_id === provider);
   const draftExecutor = providerInstallation?.provider_id === 'acp.opencode' && opencodeInstanceStatus
     ? { ...providerInstallation, ...opencodeInstanceStatus } : providerInstallation;
-  const draftExecutorReady = provider === 'acp.opencode' ? opencodeSelectionReady
-    : provider === 'acp.workbuddy' ? workBuddySelectionReady : draftExecutor?.state !== 'missing';
   const opencodeSelectionIssue = opencodeDirectory
     ? !opencodeInstanceStatus ? '所选配置不存在，请选择一个配置。'
       : opencodeSelectionReady ? '' : executorStateLabel[opencodeInstanceStatus.state]
@@ -579,6 +577,57 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
   const pendingCreate = pending.find(request => request.operation === 'create' && !request.recovery);
   const pendingPath = pendingCreate && paths.find(item => conversationPathKey(item.path) === conversationPathKey(pendingCreate.workspace_root))?.path;
   const currentPath = pendingPath || (paths.some(item => item.path === path) ? path : paths[0]?.path || '');
+  const [workBuddyDraft, setWorkBuddyDraft] = useState<{ key: string; value: ManagedServiceCatalog }>();
+  const workBuddyDraftKey = JSON.stringify([projectId, conversationPathKey(currentPath)]);
+  const workBuddyDraftScope = active && !selectedId && provider === 'acp.workbuddy' && currentPath ? workBuddyDraftKey : '';
+  const liveWorkBuddyDraftScope = useRef(workBuddyDraftScope);
+  liveWorkBuddyDraftScope.current = workBuddyDraftScope;
+  const workBuddyDraftCatalog = workBuddyDraft?.key === workBuddyDraftScope ? workBuddyDraft.value : undefined;
+  const draftServiceRoute = workBuddyDraftCatalog?.selected ?? undefined;
+  const workBuddyServiceReady = Boolean(draftServiceRoute && workBuddyDraftCatalog?.selection_available
+    && workBuddy?.registered_service_available);
+  const draftExecutorReady = provider === 'acp.opencode' ? opencodeSelectionReady
+    : provider === 'acp.workbuddy' ? draftServiceRoute ? workBuddyServiceReady : workBuddySelectionReady
+    : draftExecutor?.state !== 'missing';
+
+  useEffect(() => {
+    if (!workBuddyDraftScope) return;
+    let disposed = false;
+    let stop: (() => void) | undefined;
+    let version = 0;
+    function refresh() {
+      if (disposed) return;
+      const read = ++version;
+      void managedSessions.workBuddyDraftServices().then(value => {
+        if (disposed || version !== read) return;
+        setWorkBuddyDraft(current => {
+          const route = current?.key === workBuddyDraftScope ? current.value.selected : null;
+          const available = !route || value.groups.some(group => group.id === route.service_id
+            && group.compatible && group.revision === route.revision && group.models.includes(route.model_id));
+          return { key: workBuddyDraftScope, value: { ...value, selected: route, selection_available: available } };
+        });
+      }).catch(() => {});
+    }
+    refresh();
+    void managedSessions.onServiceDirectoryChange(refresh)
+      .then(unlisten => { if (disposed) unlisten(); else stop = unlisten; }).catch(() => {});
+    window.addEventListener('focus', refresh);
+    return () => { disposed = true; stop?.(); window.removeEventListener('focus', refresh); };
+  }, [workBuddyDraftScope]);
+
+  async function chooseWorkBuddyDraftService(serviceId?: string, modelId?: string) {
+    const scope = workBuddyDraftScope;
+    if (!scope) return false;
+    try {
+      const value = await managedSessions.workBuddyDraftServices(serviceId, modelId);
+      if (liveWorkBuddyDraftScope.current !== scope) return false;
+      setWorkBuddyDraft({ key: scope, value });
+      return true;
+    } catch (reason) {
+      if (liveWorkBuddyDraftScope.current === scope) setIssue(managedError(reason));
+      return false;
+    }
+  }
   const ownsCurrentPath = Boolean(projectId && paths.find(row => row.path === currentPath)?.project_id === projectId);
   const projectAccess = ownsCurrentPath ? defaultAccess.value : {};
   const accessChoices = accessOverrides?.path === currentPath ? accessOverrides.choices : {};
@@ -1956,12 +2005,13 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
       : provider === 'acp.deepseek-harness' ? harnessAccess
       : provider === 'acp.opencode' ? opencodeAccess : provider === 'acp.workbuddy' ? workBuddyAccess : undefined;
     targetSelectionHandled.current = true;
-    const modelId = provider !== 'personal.claude' ? modelSelections[draftModelKey] : undefined;
+    const modelId = provider !== 'personal.claude' && !draftServiceRoute ? modelSelections[draftModelKey] : undefined;
     const effort = provider === 'personal.codex' && ownsCurrentPath ? reasoningChoice(modelId)?.value : undefined;
     const request: Pending = {
       operation: 'create', request_id: draftRequestFor(path) || crypto.randomUUID(), workspace_root: path,
       runtime_provider: provider, project_id: owner, ...(access ? { execution_access: access } : {}),
       ...(modelId ? { model_id: modelId } : {}),
+      ...(draftServiceRoute ? { service_route: draftServiceRoute } : {}),
       ...(isReasoningEffort(effort) ? { reasoning_effort: effort } : {}),
       ...(provider === 'acp.opencode' ? { runtime_instance_id: opencodeInstance } : {}),
       ...(firstDraft ? { content: firstDraft } : {}),
@@ -1979,7 +2029,7 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
       }
       setTransportRequest(request);
       const creation = { workspace_root: path, runtime_provider: provider, project_id: owner, request_id: request.request_id,
-        execution_access: access, runtime_instance_id: request.runtime_instance_id };
+        execution_access: access, runtime_instance_id: request.runtime_instance_id, service_route: request.service_route };
       if (request.hostFirstSend && request.snapshot) {
         const snapshot = request.snapshot;
         const result = await managedSessions.sendFirst({ ...creation,
@@ -5097,6 +5147,8 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
                 runtimeRevision={executorRevision}
                 onRepair={composerProvider === 'acp.opencode' && !sidePane && !inProgress ? repairExecutor : undefined}
                 onSetUpExecutor={composerProvider === 'acp.workbuddy' ? openExecutorSettings : undefined}
+                services={composerProvider === 'acp.workbuddy' && !pendingExecutor ? serviceCatalog : undefined}
+                onSelectService={chooseConversationService} onOpenServices={openServiceSettings}
                 executorChoices={!retired ? executorChoices : undefined} executorBusy={executorChoosing}
                 disabled={Boolean(busy || pendingDelivery || executorChoosing)} locked={inProgress || waitingForInput} />
               : !retired && composerProvider
@@ -5192,8 +5244,12 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
                   instanceRevision={provider === 'acp.opencode' ? draftInstanceRevision : undefined} runtimeRevision={executorRevision}
                   selectedModelId={modelSelections[draftModelKey]} onSelect={id => rememberModel(draftModelKey, id)}
                   onSetUpExecutor={provider === 'acp.workbuddy' ? openExecutorSettings : undefined}
+                  services={provider === 'acp.workbuddy' ? workBuddyDraftCatalog : undefined}
+                  onSelectService={provider === 'acp.workbuddy' ? chooseWorkBuddyDraftService : undefined}
+                  onOpenServices={provider === 'acp.workbuddy' ? openServiceSettings : undefined}
+                  nativeCatalog={provider !== 'acp.workbuddy' || workBuddySelectionReady}
                   reasoning={provider === 'personal.codex' && ownsCurrentPath ? reasoningChoice(modelSelections[draftModelKey]) : undefined}
-                  disabled={!canCreate} />
+                  disabled={provider === 'acp.workbuddy' ? !currentPath || Boolean(busy || pendingCreate) : !canCreate} />
                 : null}
               <ConversationToolbarMenu label="对话执行器" value={providerName(provider)} icon={<ExecutorLogo provider={provider} />}
                 kind="executor" disabled={Boolean(busy) || Boolean(pendingCreate)} onOpen={() => void executorDirectory.refresh()}>
@@ -5221,7 +5277,7 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
               </ConversationToolbarMenu>
               </div>
             </div>
-            {draftExecutor?.provider_id === 'acp.workbuddy' && draftExecutor.state !== 'ready' ? <div className="conversation-executor-setup">
+            {draftExecutor?.provider_id === 'acp.workbuddy' && draftExecutor.state !== 'ready' && !workBuddyServiceReady ? <div className="conversation-executor-setup">
               <WorkBuddySetup installation={draftExecutor} onChanged={() => {
                 void executorDirectory.refresh(true);
                 setExecutorRevision(value => value + 1);

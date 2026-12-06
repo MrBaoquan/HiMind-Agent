@@ -257,6 +257,7 @@ export type ManagedFirstSubmission = {
 type ManagedCreateInput = {
   project_id?: string; workspace_root: string; runtime_provider: ManagedProvider; runtime_instance_id?: string;
   request_id: string; execution_access?: CodexExecutionAccess | ClaudeExecutionAccess;
+  service_route?: ManagedServiceRoute;
 };
 type ManagedFirstSubmissionInput = ManagedCreateInput & {
   project_id: string; content: string; model_id?: string; reasoning_effort?: string;
@@ -295,7 +296,8 @@ export type ManagedServiceCatalog = {
   supported: boolean;
   pending_executor?: ManagedProvider | null;
   selection_available: boolean;
-  groups: Array<{ id: string; name: string; models: string[]; protocol: string; codex_compatible: boolean }>;
+  groups: Array<{ id: string; name: string; models: string[]; protocol: string; codex_compatible: boolean;
+    compatible?: boolean; revision?: string | null }>;
 };
 
 export type ManagedInboxItem = {
@@ -360,6 +362,8 @@ export const managedSessions = {
   probeConversationTool: (session_id: string, server_id: string) =>
     call<ManagedMcpProbe>('tools.probe', { session_id, server_id }),
   serviceCatalog: (session_id: string) => call<ManagedServiceCatalog>('service.catalog', { session_id }),
+  workBuddyDraftServices: (service_id?: string, model_id?: string) =>
+    call<ManagedServiceCatalog>('service.workbuddy-draft', { service_id, model_id }),
   selectService: (session_id: string, service_id?: string, model_id?: string) =>
     call<Pick<ManagedServiceCatalog, 'selected' | 'accepted' | 'pending'>>('service.select', { session_id, service_id, model_id }),
   applyServiceToQueuedItem: (session_id: string, item_id: string, revision: number) =>

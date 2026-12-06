@@ -26,6 +26,7 @@ const isV03 = new URLSearchParams(location.search).has('v03');
 const workspacePreview = new URLSearchParams(location.search).has('workspace-preview');
 const livePreview = new URLSearchParams(location.search).has('live-preview');
 const conversationServicePreview = new URLSearchParams(location.search).has('conversation-service');
+const workBuddyServicePreview = new URLSearchParams(location.search).has('workbuddy-service');
 const streamTiming = new URLSearchParams(location.search).get('stream-timing');
 const approvalPreview = new URLSearchParams(location.search).has('approval-preview');
 const sideChatPreview = new URLSearchParams(location.search).has('side-chat');
@@ -68,6 +69,23 @@ if (conversationServicePreview) {
   agentApi.openSettingsWindow = async (_, _section, _tab, aiTab, field) => {
     sessionStorage.setItem('fixture-service-settings', JSON.stringify({ aiTab, field }));
   };
+}
+if (workBuddyServicePreview) {
+  agentApi.conversationExecutors = async () => [
+    { provider_id: 'personal.codex', state: 'installed' },
+    { provider_id: 'acp.workbuddy', state: 'sign_in', registered_service_available: true },
+  ];
+  const groups = ['primary', 'backup', 'responses'].map(id => ({
+    id, name: id, models: ['shared-model'], protocol: id === 'responses' ? 'openai-responses' : 'openai-chat',
+    codex_compatible: true, compatible: id !== 'responses', revision: 'test',
+  }));
+  const catalog = (selected: ManagedServiceRoute | null) => ({
+    groups, selected, accepted: null, pending: Boolean(selected), supported: true, selection_available: true,
+  });
+  managedSessions.workBuddyDraftServices = async (service_id, model_id) =>
+    catalog(service_id && model_id ? { service_id, model_id, protocol: 'openai-chat', revision: 'test' } : null);
+  managedSessions.serviceCatalog = async id => catalog(JSON.parse(sessionStorage.getItem('fixture-workbuddy-route:' + id) || 'null'));
+  managedSessions.onServiceDirectoryChange = async () => () => {};
 }
 const imageStorage = 'fixture-unsent-image-drafts';
 type ImageDraft = Awaited<ReturnType<typeof managedSessions.pasteImage>> & { session: string };
@@ -1940,6 +1958,7 @@ managedSessions.firstSubmission = async (request_id, check) => {
   return JSON.parse(receipt) as FirstSubmissionFixture;
 };
 managedSessions.sendFirst = async input => {
+  if (workBuddyServicePreview) sessionStorage.setItem('fixture-workbuddy-first', JSON.stringify(input));
   const count = Number(sessionStorage.getItem('fixture-first-submissions') || 0) + 1;
   sessionStorage.setItem('fixture-first-submissions', String(count));
   const { content, model_id, reasoning_effort, file_references, skill_references, ...create } = input;
@@ -1958,6 +1977,7 @@ managedSessions.sendFirst = async input => {
   }
   const session = creation.session;
   const id = session.session_id;
+  if (workBuddyServicePreview) sessionStorage.setItem('fixture-workbuddy-route:' + id, JSON.stringify(input.service_route));
   if ((session.runtime_provider === 'acp.deepseek-harness' || session.runtime_provider === 'acp.opencode') && model_id) {
     try {
       const confirmed = await managedSessions.setModel(id, model_id);

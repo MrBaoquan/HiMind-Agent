@@ -24,7 +24,7 @@ try {
     const errors = [];
     page.on('pageerror', error => errors.push(error.message));
     const choice = page.getByLabel('选择执行器和模型', { exact: true });
-    const service = name => page.getByRole('group', { name, exact: true }).getByRole('button', { name: 'shared-model' });
+    const service = name => page.getByRole('group', { name, exact: true }).getByRole('button', { name: 'shared-model', exact: true });
     await page.goto(url, { waitUntil: 'domcontentloaded', timeout: 120000 });
     await choice.click();
     await service('backup').click();
@@ -47,6 +47,30 @@ try {
       { aiTab:'services', field:'conversation-add-service' });
     assert.deepEqual(errors, []);
     checks.push({ width, colorScheme, groupedModels:true, pending:true, retained:true, add:true, bounds });
+    await page.close();
+  }
+  for (const [width, colorScheme] of [[1440, 'light'], [360, 'dark']]) {
+    const page = await browser.newPage({ viewport: { width, height: 820 }, colorScheme, reducedMotion: 'reduce' });
+    await page.goto(url.replace('workspace-preview&conversation-service', 'workbuddy-service'), { waitUntil: 'domcontentloaded' });
+    await page.locator('summary[aria-label="对话执行器"]').click();
+    await page.locator('button[data-executor="acp.workbuddy"]').click();
+    const message = page.getByRole('textbox', { name: '消息' });
+    const send = page.getByRole('button', { name: '发送', exact: true });
+    await message.fill('WorkBuddy first message');
+    assert.equal(await send.isDisabled(), true);
+    await page.getByLabel('选择对话模型', { exact: true }).click();
+    const model = id => page.getByRole('group', { name: id, exact: true }).getByRole('button', { name: 'shared-model', exact: true });
+    assert.equal(await model('responses').isDisabled(), true);
+    await model('backup').click();
+    assert.equal(await send.isEnabled(), true);
+    await page.screenshot({ path: resolve(runtime.directory, `workbuddy-${width}-${colorScheme}.png`) });
+    await send.click();
+    await page.waitForFunction(() => sessionStorage.getItem('fixture-workbuddy-first'));
+    const first = await page.evaluate(() => JSON.parse(sessionStorage.getItem('fixture-workbuddy-first')));
+    assert.equal(first.runtime_provider, 'acp.workbuddy');
+    assert.deepEqual(first.service_route, { service_id:'backup', model_id:'shared-model', protocol:'openai-chat', revision:'test' });
+    assert.equal(first.model_id, undefined);
+    checks.push({width, colorScheme, workBuddyWithoutLogin:true});
     await page.close();
   }
   writeFileSync(resolve(runtime.directory, 'result.json'), JSON.stringify(checks, null, 2));

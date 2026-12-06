@@ -83,6 +83,7 @@ type Props = (DraftProps | SessionProps) & {
   runtimeRevision?: number;
   onRepair?: () => Promise<void>;
   onSetUpExecutor?: () => void;
+  nativeCatalog?: boolean;
   services?: import('../services/managedSessions').ManagedServiceCatalog;
   onSelectService?: (serviceId?: string, modelId?: string) => Promise<boolean>;
   onOpenServices?: (add: boolean) => void;
@@ -113,12 +114,13 @@ export function ConversationModelMenu(props: Props) {
   const locked = !draft && props.locked;
   const settings = draft ? null : props.settings ?? entry?.settings;
   const options = draft ? entry?.options ?? [] : settings?.can_change_model ? settings.available_models ?? [] : [];
-  const modelIssue = failure?.key === key ? failure : undefined;
-  const loading = !entry && !settings && !modelIssue;
+  const service = props.services;
+  const showNative = props.nativeCatalog !== false && !(executor === 'acp.workbuddy' && service?.selected);
+  const modelIssue = showNative && failure?.key === key ? failure : undefined;
+  const loading = showNative && !entry && !settings && !modelIssue;
   const currentId = draft ? props.selectedModelId : settings?.current_model_id;
   const model = settings?.current_model;
   const displayId = draft ? currentId : props.optimisticModelId || props.pendingModelId || currentId;
-  const service = props.services;
   const nativeFavoriteScope = props.favoriteInstanceId ?? (draft ? props.runtimeInstanceId : undefined);
   const favoriteId = (id: string, serviceId?: string) => JSON.stringify(serviceId ? ['service', serviceId, id] : [executor, nativeFavoriteScope ?? '', id]);
   const query = search.trim().toLowerCase();
@@ -135,9 +137,9 @@ export function ConversationModelMenu(props: Props) {
     ? options.find(option => option.id === currentId)?.reasoning_efforts ?? [] : [];
   const efforts = (Object.keys(effortLabels) as ReasoningEffort[]).filter(effort => advertisedEfforts.includes(effort));
   const selectedService = service?.groups.find(group => group.id === selectedRoute?.service_id);
-  const serviceStatus = selectedRoute && !service?.supported ? '已保留选择，切回 Codex 生效'
+  const serviceStatus = selectedRoute && !service?.supported ? '当前执行器不支持此服务'
     : !service?.selection_available && selectedRoute ? '服务配置已变更，重新选用'
-    : service?.pending ? '下一轮生效' : selectedRoute ? '执行器已接纳' : '';
+    : executor === 'acp.workbuddy' ? '' : service?.pending ? '下一轮生效' : selectedRoute ? '执行器已接纳' : '';
   const routeLabel = choosingService ? choosingService.model : service?.supported ? selectedRoute?.model_id : undefined;
   const label = routeLabel || options.find(option => option.id === displayId)?.label
     || displayId || model?.model || '模型';
@@ -169,6 +171,7 @@ export function ConversationModelMenu(props: Props) {
   }, []);
 
   async function readOptions(force = false) {
+    if (!showNative) return;
     if ((!force && inFlight.current) || (!force && cached && Date.now() - cached.readAt < catalogLifetime)) return;
     const version = ++request.current;
     inFlight.current = true;
@@ -324,7 +327,7 @@ export function ConversationModelMenu(props: Props) {
       {props.executorChoices ? <div className="conversation-executor-options" role="group" aria-label="执行器">
         {props.executorChoices(close)}
       </div> : null}
-      {draft ? <button type="button" aria-pressed={!currentId} disabled={props.disabled} onClick={() => choose('')}>
+      {draft && showNative ? <button type="button" aria-pressed={!currentId} disabled={props.disabled} onClick={() => choose('')}>
         {!currentId ? <Check size={14} aria-hidden="true" /> : <span aria-hidden="true" />}
         <span>执行器默认</span>
       </button> : null}
@@ -333,12 +336,12 @@ export function ConversationModelMenu(props: Props) {
           <p role="status"><CircleAlert size={14} aria-hidden="true" />{modelIssue.message}</p>
           <button type="button" disabled={props.disabled} onClick={() => void recoverCatalog()}><RotateCw size={14} aria-hidden="true" /><span>{modelIssue.action}</span></button>
         </> : null}
-      {options.length ? matchingOptions.map(option => <div className="conversation-model-row" key={option.id}><button type="button"
+      {showNative && (options.length ? matchingOptions.map(option => <div className="conversation-model-row" key={option.id}><button type="button"
           aria-pressed={option.id === currentId} disabled={props.disabled || locked} title={option.label} onClick={() => choose(option.id)}>
           {option.id === currentId ? <Check size={14} aria-hidden="true" /> : <span aria-hidden="true" />}
           <span>{option.label}</span>
         </button>{favorite(favoriteId(option.id), option.label)}</div>)
-        : !loading && !modelIssue ? <p>{model ? `当前模型 · ${model.model}` : '执行器未提供可选模型'}</p> : null}
+        : !loading && !modelIssue ? <p>{model ? `当前模型 · ${model.model}` : '执行器未提供可选模型'}</p> : null)}
       {!loading && !modelIssue && locked ? <p>当前轮次结束后可切换模型</p> : null}
       {efforts.length > 0 && props.reasoning ? <label className="conversation-model-effort"
         title={props.reasoning.projectDefault ? '记为这个项目的默认值' : undefined}>
@@ -352,17 +355,17 @@ export function ConversationModelMenu(props: Props) {
       </label> : null}
       {service && props.onOpenServices ? <>
         {serviceStatus ? <p role="status">{selectedService?.name || selectedRoute?.service_id} {serviceStatus}</p> : null}
-        {selectedRoute ? <button type="button" onClick={() => void chooseService()} disabled={props.disabled}>
+        {selectedRoute && (props.nativeCatalog !== false || draft) ? <button type="button" onClick={() => void chooseService()} disabled={props.disabled}>
           <Cpu size={14} aria-hidden="true" /><span>使用执行器模型</span>
         </button> : null}
         {matchingServices.map(group => <div key={group.id} className="conversation-service-model-group" role="group" aria-label={group.name}>
           <div title={group.name}>{group.name}</div>
-          {!group.codex_compatible ? <p>此服务仅提供 Anthropic 接口，当前会话绑定需要 OpenAI 兼容端点。</p>
-            : !service.supported ? <p>切换到 Codex 后可使用此服务。</p> : null}
+          {!(group.compatible ?? group.codex_compatible) ? <p>{executor === 'acp.workbuddy'
+            ? '需要 OpenAI Chat Completions 接口' : '需要 OpenAI 兼容接口'}</p> : null}
           {group.models.map(model => {
             const chosen = selectedRoute?.service_id === group.id && selectedRoute.model_id === model;
             return <div className="conversation-model-row" key={model}><button type="button" aria-pressed={chosen} title={model}
-              disabled={props.disabled || !service.supported || !group.codex_compatible}
+              disabled={props.disabled || !service.supported || !(group.compatible ?? group.codex_compatible)}
               onClick={() => void chooseService(group.id, model)}>
               {chosen ? <Check size={14} aria-hidden="true" /> : <span aria-hidden="true" />}
               <span>{model}</span>

@@ -116,7 +116,7 @@ export function managedError(reason: unknown): { message: string; detail: string
     ['SESSION_AI_SERVICE_CHANGED', '服务配置已更新。请重新选用服务，再重试未送达的消息。'],
     ['SESSION_AI_SERVICE_MODEL_UNAVAILABLE', '该模型已从服务目录移除。请选择另一个模型。'],
     ['SESSION_AI_SERVICE_UNAVAILABLE', '服务或凭据不可用。请在 AI 服务中检查后重试。'],
-    ['SESSION_AI_SERVICE_PROTOCOL_UNSUPPORTED', 'Codex 需要 OpenAI 兼容的服务端点。'],
+    ['SESSION_AI_SERVICE_PROTOCOL_UNSUPPORTED', '所选执行器不支持这个服务接口。请选择模型菜单中可用的服务。'],
     ['SESSION_AI_SERVICE_EXECUTOR_UNSUPPORTED', '当前执行器不支持会话级服务绑定。'],
     ['SESSION_AI_SERVICE_HANDOFF_FAILED', '服务交接未完成，原消息未送达。可以重新选用服务后重试。'],
     ['SESSION_AI_SERVICE_BINDING_CHANGED', '执行器服务绑定核对失败。请重新选用服务。'],

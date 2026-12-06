@@ -52,6 +52,7 @@ struct ManagedCreateRequest {
     runtime_provider: Option<String>,
     runtime_instance_id: Option<String>,
     execution_access: Option<String>,
+    service_route: Option<service_routes::ServiceRoute>,
 }
 
 #[derive(Deserialize)]
@@ -102,6 +103,7 @@ struct ManagedSendRequest {
     skill_references: Vec<runtime::codex_skills::SkillReference>,
     model_id: Option<String>,
     reasoning_effort: Option<String>,
+    expected_service_route: Option<String>,
     context: Option<Value>,
 }
 
@@ -756,7 +758,12 @@ fn invoke_managed_with_switch_handoff(
                     return Err("SESSION_PROJECT_WORKSPACE_MISMATCH".into());
                 }
             }
-            let response = requests::create_for_instance(
+            if request.service_route.is_some()
+                && runtime_provider != crate::runtime::acp::managed::WORKBUDDY_PROVIDER
+            {
+                return Err("SESSION_AI_SERVICE_EXECUTOR_UNSUPPORTED".into());
+            }
+            let response = requests::create_with_service(
                 &managed_ledger().map_err(std::io::Error::other)?,
                 &workspace_ref,
                 project_id,
@@ -764,6 +771,7 @@ fn invoke_managed_with_switch_handoff(
                 runtime_provider,
                 execution_access.as_deref(),
                 request.runtime_instance_id.as_deref(),
+                request.service_route.as_ref(),
             )
             .map_err(std::io::Error::other)?;
             Ok(response)
@@ -1074,13 +1082,27 @@ fn invoke_managed_with_switch_handoff(
                 context["image_grant_ids"] = json!(request.image_grant_ids);
                 context["durable_image"] = json!(true);
             }
-            if reference.runtime_provider == crate::runtime::PROVIDER_CODEX && !plugin_proposal {
+            if service_routes::supported(&reference.runtime_provider) && !plugin_proposal {
                 let root = ledger
                     .session_segment_root(&reference.session_id)?
                     .unwrap_or_else(|| reference.session_id.clone());
-                if let Some(route) = ledger.session_service_selection(&root)? {
+                let route = ledger.session_service_selection(&root)?;
+                if request
+                    .expected_service_route
+                    .as_ref()
+                    .is_some_and(|expected| {
+                        route
+                            .as_ref()
+                            .is_none_or(|route| &route.alias() != expected)
+                    })
+                {
+                    return Err("SESSION_AI_SERVICE_CHANGED".into());
+                }
+                if let Some(route) = route {
                     context["service_route"] = serde_json::to_value(route)?;
                 }
+            } else if request.expected_service_route.is_some() {
+                return Err("SESSION_AI_SERVICE_EXECUTOR_UNSUPPORTED".into());
             }
             if let Some(effort) = request.reasoning_effort.as_deref() {
                 let model = request.model_id.as_deref().ok_or("CODEX_MODEL_INVALID")?;
@@ -1112,7 +1134,13 @@ fn invoke_managed_with_switch_handoff(
                 &reference,
                 content,
                 request.request_id.as_deref(),
-                request.model_id.as_deref(),
+                if reference.runtime_provider == crate::runtime::acp::managed::WORKBUDDY_PROVIDER
+                    && context["service_route"].is_object()
+                {
+                    None
+                } else {
+                    request.model_id.as_deref()
+                },
                 &context,
             )
             .map_err(|error| std::io::Error::other(error).into())

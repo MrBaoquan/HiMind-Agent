@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
+use std::process::Command;
 use std::sync::{Arc, Mutex, OnceLock};
 
 pub(super) const CODEX_PROVIDER: &str = "himind_conversation";
@@ -27,6 +28,12 @@ pub(crate) struct ServiceRoute {
     pub revision: String,
 }
 
+const WORKBUDDY: &str = crate::runtime::acp::managed::WORKBUDDY_PROVIDER;
+
+pub(super) fn supported(provider: &str) -> bool {
+    matches!(provider, crate::runtime::PROVIDER_CODEX | WORKBUDDY)
+}
+
 fn endpoint(service: &CustomAIService) -> Result<&AIServiceEndpoint, String> {
     service
         .endpoint_for(AIServiceProtocolFamily::OpenAi)
@@ -34,6 +41,19 @@ fn endpoint(service: &CustomAIService) -> Result<&AIServiceEndpoint, String> {
 }
 
 impl ServiceRoute {
+    pub(super) fn validate_for(&self, provider: &str) -> Result<(), String> {
+        if !supported(provider) {
+            return Err("SESSION_AI_SERVICE_EXECUTOR_UNSUPPORTED".into());
+        }
+        if provider == WORKBUDDY && self.protocol != "openai-chat" {
+            return Err("SESSION_AI_SERVICE_PROTOCOL_UNSUPPORTED".into());
+        }
+        if &Self::select(&self.service_id, &self.model_id)? != self {
+            return Err("SESSION_AI_SERVICE_CHANGED".into());
+        }
+        Ok(())
+    }
+
     fn from_service(service: &CustomAIService, model: &str) -> Result<Self, String> {
         let endpoint = endpoint(service)?;
         if !ai_services::capability_models(service, ai_services::CAP_CHAT)
@@ -158,6 +178,70 @@ fn with_registered_route<T>(
     Ok(apply(router, alias))
 }
 
+/// One child process can authenticate only to its selected model and service.
+pub(super) struct WorkBuddyRoute {
+    id: String,
+    routes: Arc<Mutex<HashMap<String, GatewayBinding>>>,
+    pub(super) model: String,
+}
+
+impl Drop for WorkBuddyRoute {
+    fn drop(&mut self) {
+        if let Ok(mut routes) = self.routes.lock() {
+            routes.remove(&self.id);
+        }
+    }
+}
+
+pub(super) fn configure_workbuddy(
+    command: &mut Command,
+    route: &ServiceRoute,
+) -> Result<WorkBuddyRoute, String> {
+    route.validate_for(WORKBUDDY)?;
+    let mut slot = ROUTER
+        .get_or_init(|| Mutex::new(None))
+        .lock()
+        .map_err(|_| "SESSION_AI_SERVICE_GATEWAY_UNAVAILABLE")?;
+    if slot.is_none() {
+        *slot = Some(Router::start()?);
+    }
+    let router = slot
+        .as_ref()
+        .ok_or("SESSION_AI_SERVICE_GATEWAY_UNAVAILABLE")?;
+    let mut bytes = [0_u8; 32];
+    rand::rngs::OsRng.fill_bytes(&mut bytes);
+    let token = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes);
+    let mut binding = route.binding(&token)?;
+    binding.client = "himind-conversation-workbuddy".into();
+    binding.profile_id.clone_from(&binding.client);
+    binding.entry_protocol = "openai-chat".into();
+    let id = format!("workbuddy:{:032x}", rand::random::<u128>());
+    binding.id = format!("{}:{id}", binding.client);
+    let model = binding.exposed_model.clone();
+    let config = crate::store::paths::agent_home()
+        .join("executors/workbuddy/service-config")
+        .join(&model);
+    std::fs::create_dir_all(&config).map_err(|_| "WORKBUDDY_CONFIG_DIRECTORY_UNAVAILABLE")?;
+    let mut routes = router
+        .routes
+        .lock()
+        .map_err(|_| "SESSION_AI_SERVICE_GATEWAY_UNAVAILABLE")?;
+    if routes.len() >= 1024 {
+        return Err("SESSION_AI_SERVICE_GATEWAY_CAPACITY".into());
+    }
+    routes.insert(id.clone(), binding);
+    command
+        .env("CODEBUDDY_CONFIG_DIR", config)
+        .env("CODEBUDDY_BASE_URL", format!("{}/v1", router.gateway.url()))
+        .env("CODEBUDDY_API_KEY", token)
+        .env("CODEBUDDY_MODEL", &model);
+    Ok(WorkBuddyRoute {
+        id,
+        routes: Arc::clone(&router.routes),
+        model,
+    })
+}
+
 pub(super) fn register_route(route: &ServiceRoute) -> Result<(), String> {
     with_registered_route(route, |_, _| ())
 }
@@ -225,18 +309,24 @@ pub(super) fn ensure_segment(
     owner: &str,
     route: Option<&ServiceRoute>,
 ) -> Result<Option<(super::runtime::control::SessionRuntimeReference, String)>, String> {
-    if item.context["native_command"].is_string()
-        || current.runtime_provider != crate::runtime::PROVIDER_CODEX
-    {
+    if item.context["native_command"].is_string() || !supported(&current.runtime_provider) {
         return Ok(None);
     }
     let saved = ledger
         .native_session_service_route(&current.session_id)
         .map_err(|_| "SESSION_AI_SERVICE_BINDING_CHANGED")?;
     if let Some(route) = route {
-        register_route(route)?;
+        if current.runtime_provider == WORKBUDDY {
+            route.validate_for(WORKBUDDY)?;
+        } else {
+            register_route(route)?;
+        }
     }
-    if saved.is_some() == route.is_some() {
+    if if current.runtime_provider == WORKBUDDY {
+        saved.as_ref() == route
+    } else {
+        saved.is_some() == route.is_some()
+    } {
         return Ok(None);
     }
     let workspace = current
@@ -330,7 +420,45 @@ struct ServiceInput {
     revision: Option<u64>,
 }
 
+fn groups(provider: &str) -> Result<Vec<Value>, String> {
+    let services = ai_services::list().map_err(|_| "SESSION_AI_SERVICE_DIRECTORY_UNAVAILABLE")?;
+    Ok(services.iter().filter_map(|service| {
+        let models = ai_services::capability_models(service, ai_services::CAP_CHAT);
+        let protocol = endpoint(service).map(|endpoint| endpoint.protocol.as_str()).unwrap_or("anthropic");
+        (!models.is_empty()).then(|| json!({
+            "id": service.id, "name": service.display_name, "models": models, "protocol": protocol,
+            "codex_compatible": endpoint(service).is_ok(),
+            "compatible": endpoint(service).is_ok() && (provider != WORKBUDDY || protocol == "openai-chat"),
+            "revision": endpoint(service).ok().map(|endpoint| service.routing_revision(endpoint)),
+        }))
+    }).collect())
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DraftInput {
+    service_id: Option<String>,
+    model_id: Option<String>,
+}
+
 pub(crate) fn desktop_operation(operation: &str, input: Value) -> Result<Value, String> {
+    if operation == "service.workbuddy-draft" {
+        let input: DraftInput =
+            serde_json::from_value(input).map_err(|_| "SESSION_AI_SERVICE_INVALID")?;
+        let selected = match (input.service_id, input.model_id) {
+            (None, None) => None,
+            (Some(id), Some(model)) => {
+                let route = ServiceRoute::select(&id, &model)?;
+                route.validate_for(WORKBUDDY)?;
+                Some(route)
+            }
+            _ => return Err("SESSION_AI_SERVICE_INVALID".into()),
+        };
+        return Ok(
+            json!({"groups":groups(WORKBUDDY)?,"supported":true,"selected":selected,
+            "accepted":null,"pending":false,"selection_available":true}),
+        );
+    }
     desktop_operation_inner(operation, input).map_err(|error| error.to_string())
 }
 
@@ -357,34 +485,22 @@ fn desktop_operation_inner(
     let session = ledger
         .get_public_session_binding(&active)?
         .ok_or("SESSION_NOT_FOUND")?;
-    let compatible = session.runtime_provider == crate::runtime::PROVIDER_CODEX;
+    let compatible = supported(&session.runtime_provider);
     let switch = ledger.session_switch(root)?;
     let pending_executor = switch.as_ref().map(|intent| intent.provider.as_str());
     let next_compatible = pending_executor.map_or(compatible, |provider| {
         provider == crate::runtime::PROVIDER_CODEX
     });
     if operation == "service.catalog" {
-        let services =
-            ai_services::list().map_err(|_| "SESSION_AI_SERVICE_DIRECTORY_UNAVAILABLE")?;
-        let groups: Vec<Value> = services.iter().filter_map(|service| {
-            let models = ai_services::capability_models(service, ai_services::CAP_CHAT);
-            (!models.is_empty()).then(|| json!({
-                "id": service.id, "name": service.display_name, "models":models,
-                "protocol": endpoint(service).map(|endpoint| endpoint.protocol.as_str()).unwrap_or("anthropic"),
-                "codex_compatible": endpoint(service).is_ok(),
-            }))
-        }).collect();
+        let provider = pending_executor.unwrap_or(&session.runtime_provider);
         let mut result = ledger.session_service_state(root)?;
-        result["groups"] = json!(groups);
+        result["groups"] = json!(groups(provider)?);
         result["supported"] = json!(next_compatible);
         result["pending_executor"] = json!(pending_executor);
         result["selection_available"] = json!(ledger
             .session_service_selection(root)?
             .as_ref()
-            .is_none_or(
-                |route| ServiceRoute::select(&route.service_id, &route.model_id).as_ref()
-                    == Ok(route)
-            ));
+            .is_none_or(|route| route.validate_for(provider).is_ok()));
         return Ok(result);
     }
     if operation == "service.select" {
@@ -395,7 +511,11 @@ fn desktop_operation_inner(
         }
         let route = match (input.service_id.as_deref(), input.model_id.as_deref()) {
             (None, None) => None,
-            (Some(id), Some(model)) if next_compatible => Some(ServiceRoute::select(id, model)?),
+            (Some(id), Some(model)) if next_compatible => {
+                let route = ServiceRoute::select(id, model)?;
+                route.validate_for(pending_executor.unwrap_or(&session.runtime_provider))?;
+                Some(route)
+            }
             (Some(_), Some(_)) => return Err("SESSION_AI_SERVICE_EXECUTOR_UNSUPPORTED".into()),
             _ => return Err("SESSION_AI_SERVICE_INVALID".into()),
         };
@@ -406,9 +526,7 @@ fn desktop_operation_inner(
         }
         let route = ledger.session_service_selection(root)?;
         if let Some(route) = route.as_ref() {
-            if &ServiceRoute::select(&route.service_id, &route.model_id)? != route {
-                return Err("SESSION_AI_SERVICE_CHANGED".into());
-            }
+            route.validate_for(&session.runtime_provider)?;
         }
         if !ledger.apply_session_service_to_queue(
             &active,
@@ -463,6 +581,54 @@ mod tests {
             protocol: "openai-responses".into(),
             revision: "fixture-revision".into(),
         }
+    }
+
+    #[test]
+    fn workbuddy_draft_binding_selects_once_and_rejects_rebinding_native_session() {
+        let directory = FixtureDirectory::new();
+        let ledger = LocalRunLedger::new(directory.path().join("ledger.sqlite3"));
+        let session = SessionRuntimeReference::new_managed(
+            WORKBUDDY,
+            "fixture-native-id",
+            Some(directory.path().to_string_lossy().into_owned()),
+            None,
+        )
+        .unwrap();
+        ledger.register_session_binding(&session).unwrap();
+        let id = &session.session_id;
+        let mut first = fixture_route("primary");
+        first.protocol = "openai-chat".into();
+        let mut second = first.clone();
+        second.service_id = "backup".into();
+        ledger
+            .register_native_session_service_route_with_selection(id, &first, true)
+            .unwrap();
+        assert_eq!(
+            ledger.session_service_selection(id).unwrap(),
+            Some(first.clone())
+        );
+        ledger
+            .set_session_service_selection(id, Some(&second))
+            .unwrap();
+        ledger
+            .register_native_session_service_route_with_selection(id, &first, true)
+            .unwrap();
+        assert_eq!(
+            ledger.session_service_selection(id).unwrap(),
+            Some(second.clone())
+        );
+        assert!(ledger
+            .register_native_session_service_route_with_selection(id, &second, true)
+            .is_err());
+        ledger.set_session_service_selection(id, None).unwrap();
+        ledger
+            .register_native_session_service_route_with_selection(id, &first, true)
+            .unwrap();
+        assert_eq!(ledger.session_service_selection(id).unwrap(), None);
+        assert_eq!(
+            ledger.native_session_service_route(id).unwrap(),
+            Some(first)
+        );
     }
 
     #[test]

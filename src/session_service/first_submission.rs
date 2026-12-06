@@ -20,6 +20,7 @@ struct Input {
     content: String,
     model_id: Option<String>,
     reasoning_effort: Option<String>,
+    service_route: Option<super::service_routes::ServiceRoute>,
     #[serde(default)]
     file_references: Vec<super::local_results::WorkspaceFileReference>,
     #[serde(default)]
@@ -71,6 +72,16 @@ impl Input {
             create["execution_access"] = json!(access);
         }
         let mut send = json!({"content":self.content});
+        if let Some(route) = &self.service_route {
+            if self.runtime_provider != crate::runtime::acp::managed::WORKBUDDY_PROVIDER
+                || self.model_id.is_some()
+                || self.reasoning_effort.is_some()
+            {
+                return Err("SESSION_AI_SERVICE_INVALID".into());
+            }
+            create["service_route"] = json!(route);
+            send["expected_service_route"] = json!(route.alias());
+        }
         if let Some(model) = &self.model_id {
             send["model_id"] = json!(model);
         }

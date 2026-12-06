@@ -116,6 +116,7 @@ fn deepseek_request(
         execution_access: string("execution_access"),
         catalog_revision: string("catalog_revision"),
         expected_executor: None,
+        service_route: None,
     }
 }
 
@@ -282,7 +283,13 @@ pub(super) fn create_bound(
     expected: Option<&SessionExecutorBinding>,
     switch_create_request: Option<&str>,
 ) -> Result<Created, String> {
-    if route.is_some() && (plugin_proposal || !matches!(&prepared, Prepared::Codex(_))) {
+    if route.is_some()
+        && (plugin_proposal
+            || !matches!(
+                &prepared,
+                Prepared::Codex(_) | Prepared::Acp(Backend::WorkBuddy, ..)
+            ))
+    {
         return Err("SESSION_AI_SERVICE_EXECUTOR_UNSUPPORTED".into());
     }
     match prepared {
@@ -340,6 +347,7 @@ pub(super) fn create_bound(
                 &json!({"execution_access":execution_access,"request_id":switch_create_request}),
             );
             request.expected_executor = expected.cloned();
+            request.service_route = route.cloned();
             let value = runtime::deepseek_harness::call_for_instance(
                 backend,
                 &workspace,

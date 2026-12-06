@@ -1285,6 +1285,7 @@ export type ExecutorState = 'installed' | 'missing' | 'needs_node' | 'disabled' 
     | 'incompatible' | 'check_account' | 'sign_in' | 'no_models' | 'ready';
 
 export type ExecutorInstallation = {
+  registered_service_available?: boolean;
     state: ExecutorState;
     source?: 'local' | 'custom' | 'managed' | 'desktop_update';
     version?: string;

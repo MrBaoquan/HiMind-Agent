@@ -6234,8 +6234,16 @@ impl CapabilityGateway {
                 crate::extension_build_workspace::build_workspace(&input, &facts)
             }
             CapabilityHandler::WorkspaceSession(operation) => {
+                if operation == "managed_create"
+                    && input.get("service_route").is_some()
+                    && (context.source != crate::capability::types::InvocationSource::Tauri
+                        || context.plugin_conversation)
+                {
+                    return Err("SESSION_AI_SERVICE_DESKTOP_REQUIRED".into());
+                }
                 if operation == "managed_send"
-                    && input.get("expected_execution_access").is_some()
+                    && (input.get("expected_execution_access").is_some()
+                        || input.get("expected_service_route").is_some())
                     && (context.source != crate::capability::types::InvocationSource::Tauri
                         || context.plugin_conversation)
                 {
