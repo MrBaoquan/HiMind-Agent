@@ -1090,6 +1090,10 @@ pub(super) fn record_switch_create(
     if !id.starts_with("switch-") {
         return Err("SESSION_REQUEST_INVALID".into());
     }
+    // The original native session may already exist. Persist its sole receipt
+    // with the durable ledger's lock timeout, even when the caller uses a
+    // best-effort connection for the runtime's other observations.
+    let ledger = LocalRunLedger::new(ledger.path());
     let record = ledger
         .session_request(id)
         .map_err(|error| error.to_string())?
@@ -1116,16 +1120,9 @@ pub(super) fn record_switch_create(
     }
     payload["provider_session_id"] = json!(native);
     payload["executor_binding"] = json!(binding);
-    // The caller may record indeterminate between our read and this write.
-    for state in ["prepared", "indeterminate"] {
-        if ledger
-            .update_session_request(id, state, "external_created", &payload)
-            .is_ok()
-        {
-            return Ok(());
-        }
-    }
-    Err("SESSION_REQUEST_STATE_CHANGED".into())
+    ledger
+        .record_switch_create_receipt(id, &payload)
+        .map_err(|error| error.to_string())
 }
 
 fn finish_create(ledger: &LocalRunLedger, id: &str, payload: &Value) -> Result<Value, String> {
@@ -2468,15 +2465,22 @@ mod native_access_tests {
             "indeterminate"
         );
 
-        let reopened = LocalRunLedger::new(ledger.path());
-        record_switch_create(
+        let blocker = rusqlite::Connection::open(ledger.path()).unwrap();
+        blocker.execute_batch("BEGIN IMMEDIATE").unwrap();
+        let release = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_secs(4));
+            blocker.execute_batch("COMMIT").unwrap();
+        });
+        let reopened = LocalRunLedger::new_best_effort(ledger.path());
+        let published = record_switch_create(
             &reopened,
             id,
             "F:/workspaces/任务",
             "native-correct",
             &observed,
-        )
-        .unwrap();
+        );
+        release.join().unwrap();
+        published.unwrap();
         let result = reopened.session_request(id).unwrap().unwrap();
         assert_eq!(result.state, "external_created");
         assert_eq!(result.payload["workspace_ref"], payload["workspace_ref"]);
