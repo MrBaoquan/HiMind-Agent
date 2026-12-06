@@ -1101,10 +1101,15 @@ pub(super) fn record_switch_create(
     >(payload["expected_executor"].clone())
     .map_err(|_| "SESSION_EXECUTOR_BINDING_INVALID")?;
     expected.ensure_matches(binding)?;
+    let stored_workspace = payload["workspace_ref"]
+        .as_str()
+        .ok_or("SESSION_SWITCH_BINDING_CHANGED")?;
+    let stored_workspace = crate::workspace_registry::normalize_path(stored_workspace)
+        .map_err(|_| "SESSION_SWITCH_BINDING_CHANGED")?;
+    let runtime_workspace = crate::workspace_registry::normalize_path(workspace)
+        .map_err(|_| "SESSION_SWITCH_BINDING_CHANGED")?;
     if payload["runtime_provider"] != binding.instance.provider_id
-        || !payload["workspace_ref"]
-            .as_str()
-            .is_some_and(|path| crate::workspace_registry::paths_equal(path, workspace))
+        || !crate::workspace_registry::paths_equal(&stored_workspace, &runtime_workspace)
         || super::runtime::events::native_item_id(native).is_none()
     {
         return Err("SESSION_SWITCH_BINDING_CHANGED".into());
@@ -2431,6 +2436,58 @@ mod native_access_tests {
         );
         assert_eq!(ledger.list_session_bindings(10, 0).unwrap().1, 1);
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn switch_native_create_receipt_accepts_both_windows_path_spellings() {
+        let directory = std::env::temp_dir().join(format!(
+            "himind-switch-create-{:016x}",
+            rand::random::<u64>()
+        ));
+        let ledger = LocalRunLedger::new(directory.join("ledger.sqlite3"));
+        let id = "switch-late-opencode-create";
+        let binding = json!({"schema_version":"session_executor.v1","instance":{"provider_id":"acp.opencode","instance_id":"acp.opencode","execution_type":"acp","configuration_source":"synthetic-host-observation","configuration_sha256":"a".repeat(64),"executable":directory.join("opencode.exe"),"executable_sha256":"b".repeat(64),"executable_hash_scope":"launcher_file_only"},"version":{"configured":"2.4.4","reported_name":"OpenCode","reported_version":"2.4.4","source":"acp_initialize"},"observed_at":"2026-12-06T00:00:00Z"});
+        let observed = serde_json::from_value(binding.clone()).unwrap();
+        let payload = json!({"workspace_ref":r"F:\workspaces\任务","runtime_provider":"acp.opencode",
+            "execution_access":"read_only","expected_executor":binding});
+        ledger
+            .reserve_session_request(id, "create", &"c".repeat(64), &payload)
+            .unwrap();
+        ledger
+            .update_session_request(id, "prepared", "indeterminate", &payload)
+            .unwrap();
+        assert!(
+            record_switch_create(&ledger, id, "F:/workspaces/其他", "native-wrong", &observed)
+                .is_err()
+        );
+        assert_eq!(
+            ledger.session_request(id).unwrap().unwrap().state,
+            "indeterminate"
+        );
+
+        let reopened = LocalRunLedger::new(ledger.path());
+        record_switch_create(
+            &reopened,
+            id,
+            "F:/workspaces/任务",
+            "native-correct",
+            &observed,
+        )
+        .unwrap();
+        let result = reopened.session_request(id).unwrap().unwrap();
+        assert_eq!(result.state, "external_created");
+        assert_eq!(result.payload["workspace_ref"], payload["workspace_ref"]);
+        assert_eq!(result.payload["provider_session_id"], "native-correct");
+        assert_eq!(result.payload["execution_access"], "read_only");
+        assert!(record_switch_create(
+            &reopened,
+            id,
+            "F:/workspaces/任务",
+            "native-other",
+            &observed
+        )
+        .is_err());
+        std::fs::remove_dir_all(directory).unwrap();
     }
 
     #[test]
