@@ -1,5 +1,5 @@
 Executor brand graphics are used to identify the corresponding products.
-Codex, Claude Code, DeepSeek, OpenCode and WorkBuddy marks belong to their respective owners.
+ChatGPT, Claude Code, DeepSeek, OpenCode and WorkBuddy marks belong to their respective owners.
 
 Claude Code, DeepSeek Harness and OpenCode: Codex Host, commit 3359eb3851debd36d336c344392ef92aa284c246.
 https://github.com/BytePioneer-AI/codex-host/tree/3359eb3851debd36d336c344392ef92aa284c246
@@ -10,9 +10,9 @@ OpenCode: packages/adapters/opencode/assets/icon.svg
 These files are unchanged. The source repository distributes them under its
 GNU Lesser General Public License version 3. See LICENSE-LGPL-3.0.txt.
 
-Codex: LobeHub color mark, commit 9a9e08440e63dceb699a86fd0334f2fc4f0e998b.
-https://github.com/lobehub/lobe-icons/blob/9a9e08440e63dceb699a86fd0334f2fc4f0e998b/packages/static-svg/icons/codex-color.svg
-The SVG is unchanged. See LICENSE-MIT-LobeHub.txt for the source license.
+The Codex executor uses the official ChatGPT brand mark.
+https://chatgpt.com/cdn/assets/startup-v2/optimized/assets/favicon.6a33781f61.svg
+The SVG is unchanged, including its light and dark modes.
 
 WorkBuddy: Tencent's WorkBuddy product icon, also used by the WorkBuddy Code CLI documentation.
 https://www.codebuddy.cn/docs/cli/installation
