@@ -1,7 +1,7 @@
 import { createContext, useContext, useLayoutEffect, useRef, type ReactNode } from 'react';
 import { createPortal } from 'react-dom';
 
-export type SidebarRegion = 'workflows' | 'schedules' | 'plugin-apps';
+export type SidebarRegion = 'workflows' | 'schedules' | 'plugin-apps' | 'personal-chat';
 export const SecondarySidebarContext = createContext<{
   host: HTMLElement | null;
   region: SidebarRegion | null;

@@ -13,15 +13,16 @@ await server.listen(); const browser = await chromium.launch({ headless: true, c
 const checks = [], matrix = [], errors = []; page.on('pageerror', error => errors.push(error.message));
 const visibleHost = () => page.locator('[data-private-session-id="private-a"]');
 const field = () => visibleHost().getByRole('textbox', { name: '消息', exact: true });
+const session = id => page.locator(`[data-private-session-entry="${id}"]`);
 const base = `http://127.0.0.1:${server.httpServer.address().port}/scripts/fixtures/personal-chat-work.html`;
 try {
   await page.goto(base, { timeout: 120000, waitUntil: 'domcontentloaded' });
   await field().waitFor(); await field().fill('微信与桌面共享原会话的未发送草稿。');
   const transcript = visibleHost().getByRole('list', { name: '会话消息', exact: true });
   await transcript.evaluate(node => { node.scrollTop = 120; }); const top = await transcript.evaluate(node => node.scrollTop);
-  await page.getByLabel('选择微信会话', { exact: true }).selectOption('private-b');
+  await session('private-b').click();
   await page.locator('[data-private-session-id="private-b"]').getByRole('textbox', { name: '消息', exact: true }).fill('另一个私有会话的草稿');
-  await page.getByLabel('选择微信会话', { exact: true }).selectOption('private-a');
+  await session('private-a').click();
   assert.equal(await field().inputValue(), '微信与桌面共享原会话的未发送草稿。'); assert.equal(await transcript.evaluate(node => node.scrollTop), top);
   await page.evaluate(() => window.personalWorkFixture.navigate('help'));
   await page.getByRole('heading', { name: '其他工作页面', exact: true }).waitFor();
@@ -42,7 +43,7 @@ try {
       const rgb = value => { const n = value.match(/[\d.]+/g)?.map(Number) || [0, 0, 0]; return [...n.slice(0, 3), n[3] ?? 1]; };
       const bg = element => { const c = rgb(getComputedStyle(element).backgroundColor), p = element.parentElement ? bg(element.parentElement) : [255, 255, 255]; return c.slice(0, 3).map((v, i) => v * c[3] + p[i] * (1 - c[3])); };
       const lum = c => c.slice(0, 3).map(v => { const x = v / 255; return x <= .04045 ? x / 12.92 : ((x + .055) / 1.055) ** 2.4; }).reduce((sum, v, i) => sum + v * [.2126, .7152, .0722][i], 0);
-      return ['.personal-chat-scope', '.personal-chat-picker', '[data-private-session-id="private-a"] .personal-im-transcript li[data-speaker="user"] p', '[data-private-session-id="private-a"] .personal-im-transcript li[data-speaker="assistant"] p', '[data-private-session-id="private-a"] .personal-im-transcript strong', '[data-private-session-id="private-a"] textarea'].map(selector => { const element = document.querySelector(selector), a = lum(rgb(getComputedStyle(element).color)), b = lum(bg(element)); return { selector, ratio: (Math.max(a, b) + .05) / (Math.min(a, b) + .05) }; });
+      return ['.personal-chat-scope', '.personal-chat-session-row small', '[data-private-session-id="private-a"] .personal-im-transcript li[data-speaker="user"] p', '[data-private-session-id="private-a"] .personal-im-transcript li[data-speaker="assistant"] p', '[data-private-session-id="private-a"] .personal-im-transcript strong', '[data-private-session-id="private-a"] textarea'].map(selector => { const element = document.querySelector(selector), a = lum(rgb(getComputedStyle(element).color)), b = lum(bg(element)); return { selector, ratio: (Math.max(a, b) + .05) / (Math.min(a, b) + .05) }; });
     });
     assert.ok(contrasts.every(item => item.ratio >= 4.5), JSON.stringify({ styleId, colorMode, density, contrasts }));
     await page.screenshot({ path: resolve(runtime.directory, `${styleId}-${colorMode}-${density}.png`) }); matrix.push({ styleId, colorMode, density, box, font, contrasts });
@@ -54,6 +55,12 @@ try {
   const headerControls = await page.locator('.personal-chat-work-page > .page-header button').evaluateAll(nodes => nodes.map(node => { const r = node.getBoundingClientRect(); return { left: r.left, right: r.right, width: r.width, height: r.height }; }));
   assert.ok(headerControls.every(item => item.left >= 0 && item.right <= 360 && item.width >= 32 && item.height >= 32), JSON.stringify(headerControls));
   assert.ok(await page.locator('.app-window-controls').evaluate(node => node.getBoundingClientRect().right <= innerWidth));
+  await page.getByRole('button', { name: '主导航', exact: true }).click();
+  await session('private-b').waitFor();
+  await page.screenshot({ path: resolve(runtime.directory, 'wechat-sidebar-360.png') });
+  await session('private-a').click();
+  assert.equal(await page.locator('#shell-sidebar').isVisible(), false);
+  assert.equal(await field().inputValue(), '微信与桌面共享原会话的未发送草稿。');
   await page.setViewportSize({ width: 1013, height: 680 });
   checks.push('twelve-appearance-combinations-reading-font-and-360-keep-private-draft-and-window-controls');
   await page.evaluate(() => { window.personalWorkFixture.controls.unknownSend = true; });
@@ -76,7 +83,11 @@ try {
   await page.evaluate(() => { window.personalWorkFixture.controls.mismatch = false; }); await visibleHost().getByRole('button', { name: '刷新会话', exact: true }).click();
   await page.evaluate(() => { window.personalWorkFixture.controls.listFailure = true; window.personalWorkFixture.navigate({ page: 'personal-chat', personalChat: { instanceId: 'wrong-instance', generation: 9 } }); });
   await page.getByText('微信来源暂不可用。当前会话已保留，请重试或检查连接。', { exact: true }).waitFor();
-  assert.equal(await page.getByLabel('选择微信会话', { exact: true }).inputValue(), 'private-a');
+  assert.equal(await session('private-a').getAttribute('aria-current'), 'true');
+  assert.equal(await session('private-b').count(), 0);
+  await page.evaluate(() => { window.personalWorkFixture.controls.listFailure = false; window.personalWorkFixture.navigate({ page: 'personal-chat', personalChat: { instanceId: 'instance-a', generation: 2 } }); });
+  await page.waitForFunction(() => !document.querySelector('[data-private-session-entry="private-a"]')?.disabled);
+  assert.equal(await session('private-b').count(), 0);
   await page.evaluate(() => { window.personalWorkFixture.controls.listFailure = false; window.personalWorkFixture.navigate({ page: 'personal-chat', personalChat: { sessionId: 'foreign-private' } }); });
   await page.locator('[data-private-session-id="foreign-private"]').getByRole('alert').waitFor();
   assert.equal(await page.locator('[data-private-session-id="foreign-private"]').getByRole('button', { name: '发送消息', exact: true }).isEnabled(), false);

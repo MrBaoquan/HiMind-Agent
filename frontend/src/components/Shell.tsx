@@ -197,8 +197,9 @@ function AppMenuBar({ currentPage, inboxCount, inboxComplete = true, agentVersio
 export function Shell({ currentPage, approvalCount, workflowApprovalCount, inboxComplete = true, identity, dashboardEnabled, agentVersion, updateBusy, currentTask, activeRunCount, activeExecution, quickPluginViews, onNavigate, onBack, backLabel, onOpenSearch, onOpenPluginView, onPluginViewError, onOpenSettings, onOpenAccountSettings = onOpenSettings, onOpenDashboard, onOpenBuiltinAi, onCheckUpdate, onOpenAgentDirectory, onQuit, children }: ShellProps) {
   useAppTheme();
   const conversationMode = currentPage === 'builtin-ai';
-  const region = (['workflows','schedules','plugin-apps'].includes(currentPage) ? currentPage : null) as SidebarRegion | null;
-  const sidebarLabel = conversationMode ? '会话工作区' : region === 'workflows' ? '工作流导航' : region === 'schedules' ? '定时任务导航' : '插件应用导航';
+  const region = (['workflows', 'schedules', 'plugin-apps', 'personal-chat'].includes(currentPage) ? currentPage : null) as SidebarRegion | null;
+  const sidebarLabel = conversationMode ? '会话工作区' : region === 'workflows' ? '工作流导航' : region === 'schedules' ? '定时任务导航'
+    : region === 'personal-chat' ? '微信会话列表' : '插件应用导航';
   const hasSidebar = conversationMode || Boolean(region);
   const section = navigationSectionForPage(currentPage);
   const [navigationOpen, setNavigationOpen] = useState(false);
