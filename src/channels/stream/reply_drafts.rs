@@ -40,6 +40,12 @@ pub(super) struct Draft {
     content: String,
 }
 
+impl Draft {
+    pub(super) fn ready_for_review(&self) -> bool {
+        self.state == "draft"
+    }
+}
+
 fn hash(value: &impl Serialize) -> Result<String> {
     Ok(format!("{:x}", Sha256::digest(serde_json::to_vec(value)?)))
 }

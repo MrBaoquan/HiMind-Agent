@@ -1,6 +1,7 @@
 //! Supervised plugin message stream. The host owns the account lease, scope,
 //! lifecycle and storage, and verifies a record again before using it.
 mod reply_drafts;
+mod reply_replay;
 pub(crate) mod supervisor;
 use super::contracts::{ConversationKind, InboundEvent, CHANNEL_PROTOCOL_VERSION};
 use crate::store::local_runs::channel_records::{ChannelInboxRecord, ChannelReceiverLease};

@@ -1,4 +1,4 @@
-use super::{reply_drafts, Receiver, Scope, CONNECTOR_PERMISSION, MAX_RECORD_BYTES};
+use super::{reply_drafts, reply_replay, Receiver, Scope, CONNECTOR_PERMISSION, MAX_RECORD_BYTES};
 use crate::approval::{manager::ApprovalManager, types::ApprovalSubject};
 use crate::capability::{
     plugin::{self, PluginRegistryItem},
@@ -94,6 +94,10 @@ enum Request {
         id: String,
     },
     List,
+    DraftReplay {
+        replay_id: String,
+        step: reply_replay::Step,
+    },
     Inbox {
         id: String,
     },
@@ -244,6 +248,25 @@ pub(crate) fn invoke(
 ) -> Result<Value> {
     let owner = format!("{plugin_id}/{view_id}");
     let request: Request = serde_json::from_value(input)?;
+    if let Request::DraftReplay { replay_id, step } = request {
+        let view = plugin::plugin_view_entry(plugin_id, view_id)?
+            .filter(|(plugin, _, _)| {
+                plugin
+                    .permissions
+                    .iter()
+                    .any(|permission| permission == ORGANIZE_PERMISSION)
+            })
+            .ok_or("CHANNEL_DRAFT_REPLAY_DENIED")?;
+        if !view
+            .1
+            .external_capabilities
+            .iter()
+            .any(|capability| capability == ENTRY)
+        {
+            return Err("CHANNEL_DRAFT_REPLAY_DENIED".into());
+        }
+        return reply_replay::run(&owner, &replay_id, step);
+    }
     let path = subscriptions_path();
     let _lock = atomic_file::lock(&path)?;
     let mut records = subscriptions(&path)?;
@@ -345,9 +368,10 @@ pub(crate) fn invoke(
             view(&record)
         }
         Request::List => Ok(
-            json!({"account_mentions_supported":true,"account_direct_supported":true,"reply_drafts_supported":true,"subscriptions": records.values()
+            json!({"account_mentions_supported":true,"account_direct_supported":true,"reply_drafts_supported":true,"draft_replay_supported":true,"subscriptions": records.values()
             .filter(|record| record.owner == owner).map(view).collect::<Result<Vec<_>>>()?}),
         ),
+        Request::DraftReplay { .. } => unreachable!("replay is separate from subscription state"),
         Request::Inbox { id } => {
             let record = owned(&records, &id, &owner)?;
             // Pausing receipt does not make already admitted messages disappear.
