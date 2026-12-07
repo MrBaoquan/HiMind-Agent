@@ -32,6 +32,29 @@ fn calls(fixture: &Path) -> Vec<String> {
         .collect()
 }
 
+// The deadline includes host setup before the child starts. Keep a failed
+// controller from leaving the synthetic process held until the runtime budget.
+const NATIVE_FIXTURE_START: std::time::Duration = std::time::Duration::from_secs(90);
+
+struct ReleaseFixtureHold(std::path::PathBuf);
+
+impl Drop for ReleaseFixtureHold {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+fn wait_for_native_fixture(signal: &Path, boundary: &str) {
+    let started = std::time::Instant::now();
+    while !signal.exists() {
+        if started.elapsed() >= NATIVE_FIXTURE_START {
+            let _ = std::fs::remove_file(signal.with_file_name("native-wait-before-write"));
+            panic!("synthetic native CLI never reached the {boundary} boundary");
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+}
+
 #[test]
 fn native_dispatch_rechecks_lease_after_cli_final_before_accepting_success() {
     crate::mission::draft_workspace::with_native_codex_dispatch_fixture(
@@ -201,14 +224,8 @@ fn native_dispatch_drains_during_manual_pause_and_reviews_after_resume() {
             let signal = fixture.join("native-ready");
             let mission_id = mission.mission_id.clone();
             let controller = std::thread::spawn(move || {
-                let started = std::time::Instant::now();
-                while !signal.exists() {
-                    assert!(
-                        started.elapsed() < std::time::Duration::from_secs(15),
-                        "synthetic native CLI never reached the pause boundary"
-                    );
-                    std::thread::sleep(std::time::Duration::from_millis(10));
-                }
+                let _hold = ReleaseFixtureHold(hold);
+                wait_for_native_fixture(&signal, "pause");
                 let paused = crate::mission::MissionStore::open_default()
                     .unwrap()
                     .control(&mission_id, "pause")
@@ -217,7 +234,6 @@ fn native_dispatch_drains_during_manual_pause_and_reviews_after_resume() {
                     paused.effective_wait.as_ref().unwrap().reason,
                     "manual_pause"
                 );
-                std::fs::remove_file(hold).unwrap();
             });
             let options = options();
             let result =
@@ -553,14 +569,7 @@ fn native_dispatch_losing_the_original_runtime_lease_terminates_before_writes() 
             let workspace = mission.workspace.root.clone();
             let owner = format!("occurrence-workspace:{}:fix", mission.mission_id);
             let controller = std::thread::spawn(move || {
-                let started = std::time::Instant::now();
-                while !signal.exists() {
-                    assert!(
-                        started.elapsed() < std::time::Duration::from_secs(15),
-                        "synthetic native CLI never reached the lease-loss boundary"
-                    );
-                    std::thread::sleep(std::time::Duration::from_millis(10));
-                }
+                wait_for_native_fixture(&signal, "lease-loss");
                 let leases =
                     crate::workspace_lease::list(&json!({"workspace_root":workspace})).unwrap();
                 let lease = leases["leases"]
@@ -623,14 +632,7 @@ fn native_dispatch_stop_terminates_the_bound_cli_before_candidate_writes() {
             let signal = fixture.join("native-ready");
             let id = mission.mission_id.clone();
             let controller = std::thread::spawn(move || {
-                let started = std::time::Instant::now();
-                while !signal.exists() {
-                    assert!(
-                        started.elapsed() < std::time::Duration::from_secs(15),
-                        "synthetic native CLI never reached the stop boundary"
-                    );
-                    std::thread::sleep(std::time::Duration::from_millis(10));
-                }
+                wait_for_native_fixture(&signal, "stop");
                 crate::mission::MissionStore::open_default()
                     .unwrap()
                     .control(&id, "pause")
@@ -694,21 +696,8 @@ fn assert_native_inflight_attempt_fence(mutation: &'static str) {
             let completed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
             let observed = completed.clone();
             let controller = std::thread::spawn(move || {
-                struct ReleaseHold(std::path::PathBuf);
-                impl Drop for ReleaseHold {
-                    fn drop(&mut self) {
-                        let _ = std::fs::remove_file(&self.0);
-                    }
-                }
-                let _hold = ReleaseHold(hold);
-                let started = std::time::Instant::now();
-                while !signal.exists() {
-                    assert!(
-                        started.elapsed() < std::time::Duration::from_secs(15),
-                        "synthetic native CLI never reached the attempt-loss boundary"
-                    );
-                    std::thread::sleep(std::time::Duration::from_millis(10));
-                }
+                let _hold = ReleaseFixtureHold(hold);
+                wait_for_native_fixture(&signal, "attempt-loss");
                 let ledger = LocalRunLedger::open_default().unwrap();
                 let current = ledger.get_run(&run_id).unwrap().unwrap();
                 assert_eq!(current.status, LocalRunStatus::Running);
