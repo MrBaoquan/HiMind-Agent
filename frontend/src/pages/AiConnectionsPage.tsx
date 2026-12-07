@@ -28,6 +28,7 @@ import type { AIServiceCapability } from './aiServiceCapabilities';
 
 type AiConnectionsPageProps = {
   addServiceRequest?: number;
+  separateSections?: boolean;
   initialTab?: AiConnectionsTab;
   onTabChange?: (tab: AiConnectionsTab) => void;
   identity: DashboardIdentityStatus | null;
@@ -110,6 +111,7 @@ const TAB_LABELS = AI_CONNECTIONS_TAB_LABELS;
 export function AiConnectionsPage({
   addServiceRequest,
   initialTab = 'mcp',
+  separateSections = false,
   onTabChange,
   identity,
   dashboardEnabled,
@@ -171,12 +173,27 @@ export function AiConnectionsPage({
     else if (event.key === 'End') { event.preventDefault(); selectTab(TAB_ORDER.length - 1); }
   };
 
+  const modelSection = activeTab === 'services' || activeTab === 'gateway' || activeTab === 'routes';
+  const sectionTitle = modelSection ? TAB_LABELS.services : TAB_LABELS[activeTab];
+  const panelProps = (tab: AiConnectionsTab) => separateSections
+    ? { role: 'region', 'aria-label': TAB_LABELS[tab] }
+    : { role: 'tabpanel', 'aria-labelledby': 'ai-tab-' + tab };
+
   return (
     <div className="ai-page">
       <div className="settings-page-heading">
-      <PageHeader title="AI 与执行器" description={AI_CONNECTIONS_DESCRIPTION} />
-
-      <div className="ai-tabs" role="tablist" aria-label="AI 连接分类">
+      <PageHeader title={separateSections ? sectionTitle : 'AI 与执行器'}
+        description={separateSections ? undefined : AI_CONNECTIONS_DESCRIPTION} />
+      {separateSections && modelSection ? <details className="model-service-advanced" open={activeTab !== 'services' || undefined}>
+        <summary>高级配置</summary>
+        <div className="ai-tabs" role="group" aria-label="模型服务高级配置">
+          {(['services', 'gateway', 'routes'] as const).map(tab => <button type="button" key={tab}
+            className="ai-tab" aria-pressed={activeTab === tab} onClick={() => setActiveTab(tab)}>
+            {tab === 'services' ? '服务列表' : TAB_LABELS[tab]}
+          </button>)}
+        </div>
+      </details> : null}
+      {!separateSections ? <div className="ai-tabs" role="tablist" aria-label="AI 连接分类">
         {TAB_ORDER.map((tab, index) => (
           <button
             key={tab}
@@ -191,12 +208,12 @@ export function AiConnectionsPage({
             onKeyDown={(event) => onTabKeyDown(event, index)}
           >{TAB_LABELS[tab]}</button>
         ))}
-      </div>
+      </div> : null}
       </div>
 
-      {TAB_ORDER.filter(tab => tab !== activeTab).map(tab => <div key={tab} id={`ai-panel-${tab}`} role="tabpanel" aria-labelledby={`ai-tab-${tab}`} hidden />)}
+      {!separateSections && TAB_ORDER.filter(tab => tab !== activeTab).map(tab => <div key={tab} id={`ai-panel-${tab}`} role="tabpanel" aria-labelledby={`ai-tab-${tab}`} hidden />)}
       {activeTab === 'acp' ? (
-        <div id="ai-panel-acp" role="tabpanel" aria-labelledby="ai-tab-acp" data-setting="model-runtime">
+        <div id="ai-panel-acp" {...panelProps('acp')} data-setting="model-runtime">
           <AcpProfilesPanel
             snapshot={acpProfiles}
             busyAction={busyAction}
@@ -206,7 +223,7 @@ export function AiConnectionsPage({
           />
         </div>
       ) : activeTab === 'services' ? (
-        <div id="ai-panel-services" role="tabpanel" aria-labelledby="ai-tab-services" data-setting="model-services">
+        <div id="ai-panel-services" {...panelProps('services')} data-setting="model-services">
           <AiProvidersPanel
             addServiceRequest={addServiceRequest}
             aiServices={aiServices}
@@ -224,7 +241,7 @@ export function AiConnectionsPage({
           />
         </div>
       ) : activeTab === 'gateway' ? (
-        <div id="ai-panel-gateway" role="tabpanel" aria-labelledby="ai-tab-gateway" data-setting="model-gateway">
+        <div id="ai-panel-gateway" {...panelProps('gateway')} data-setting="model-gateway">
           <GatewayProfilesPanel
             profiles={gatewayProfiles}
             aiServices={aiServices}
@@ -239,7 +256,7 @@ export function AiConnectionsPage({
             : null}
         </div>
       ) : activeTab === 'routes' ? (
-        <div id="ai-panel-routes" role="tabpanel" aria-labelledby="ai-tab-routes" data-setting="model-routes">
+        <div id="ai-panel-routes" {...panelProps('routes')} data-setting="model-routes">
           <AiServiceRoutesPanel
             aiServices={aiServices}
             onOpenServices={() => setActiveTab('services')}
@@ -247,7 +264,7 @@ export function AiConnectionsPage({
           />
         </div>
       ) : (
-        <div id="ai-panel-mcp" role="tabpanel" aria-labelledby="ai-tab-mcp" data-setting="model-tools">
+        <div id="ai-panel-mcp" {...panelProps('mcp')} data-setting="model-tools">
           <AiToolsPanel
             targets={targets}
             aiServices={aiServices}

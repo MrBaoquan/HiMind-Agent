@@ -63,7 +63,7 @@ type ShellProps = {
 
 
 
-function AppMenuBar({ currentPage, inboxCount, inboxComplete = true, agentVersion, updateBusy, dashboardEnabled, currentTask, activeRunCount, activeExecution, drawerOpen, sidebarLabel, sidebarTrigger, onToggleSidebar, onNavigate, onBack, backLabel, onOpenSearch, onOpenDashboard, onOpenBuiltinAi, onCheckUpdate, onOpenAgentDirectory, onQuit }: Pick<ShellProps, 'currentPage' | 'inboxComplete' | 'agentVersion' | 'updateBusy' | 'dashboardEnabled' | 'currentTask' | 'activeRunCount' | 'activeExecution' | 'onNavigate' | 'onBack' | 'backLabel' | 'onOpenSearch' | 'onOpenDashboard' | 'onOpenBuiltinAi' | 'onCheckUpdate' | 'onOpenAgentDirectory' | 'onQuit'> & { inboxCount: number; drawerOpen: boolean; sidebarLabel?: string; sidebarTrigger: RefObject<HTMLButtonElement | null>; onToggleSidebar: () => void }) {
+function AppMenuBar({ currentPage, inboxCount, inboxComplete = true, agentVersion, updateBusy, dashboardEnabled, currentTask, activeRunCount, activeExecution, drawerOpen, sidebarVisible, sidebarLabel, sidebarTrigger, onToggleSidebar, onNavigate, onBack, backLabel, onOpenSearch, onOpenDashboard, onOpenBuiltinAi, onCheckUpdate, onOpenAgentDirectory, onQuit }: Pick<ShellProps, 'currentPage' | 'inboxComplete' | 'agentVersion' | 'updateBusy' | 'dashboardEnabled' | 'currentTask' | 'activeRunCount' | 'activeExecution' | 'onNavigate' | 'onBack' | 'backLabel' | 'onOpenSearch' | 'onOpenDashboard' | 'onOpenBuiltinAi' | 'onCheckUpdate' | 'onOpenAgentDirectory' | 'onQuit'> & { inboxCount: number; drawerOpen: boolean; sidebarVisible: boolean; sidebarLabel?: string; sidebarTrigger: RefObject<HTMLButtonElement | null>; onToggleSidebar: () => void }) {
   const [aboutOpen, setAboutOpen] = useState(false);
   const menuBarRef = useRef<HTMLDivElement>(null);
 
@@ -120,10 +120,10 @@ function AppMenuBar({ currentPage, inboxCount, inboxComplete = true, agentVersio
           type="button"
           ref={sidebarTrigger}
           className="app-sidebar-toggle"
-          title={sidebarLabel ? `${drawerOpen ? '隐藏' : '显示'}${sidebarLabel}` : '此页面没有侧栏'}
-          aria-label="主导航"
+          title={sidebarLabel ? `${sidebarVisible ? '隐藏' : '显示'}${sidebarLabel}` : '此页面没有侧栏'}
+          aria-label={currentPage === 'tasks' ? (sidebarVisible ? '隐藏任务列表' : '显示任务列表') : '主导航'}
           aria-controls={sidebarLabel ? 'shell-sidebar' : undefined}
-          aria-expanded={sidebarLabel ? drawerOpen : undefined}
+          aria-expanded={sidebarLabel ? sidebarVisible : undefined}
           disabled={!sidebarLabel}
           onClick={onToggleSidebar}
         >
@@ -197,9 +197,9 @@ function AppMenuBar({ currentPage, inboxCount, inboxComplete = true, agentVersio
 export function Shell({ currentPage, approvalCount, workflowApprovalCount, inboxComplete = true, identity, dashboardEnabled, agentVersion, updateBusy, currentTask, activeRunCount, activeExecution, quickPluginViews, onNavigate, onBack, backLabel, onOpenSearch, onOpenPluginView, onPluginViewError, onOpenSettings, onOpenAccountSettings = onOpenSettings, onOpenDashboard, onOpenBuiltinAi, onCheckUpdate, onOpenAgentDirectory, onQuit, children }: ShellProps) {
   useAppTheme();
   const conversationMode = currentPage === 'builtin-ai';
-  const region = (['workflows', 'schedules', 'plugin-apps', 'personal-chat'].includes(currentPage) ? currentPage : null) as SidebarRegion | null;
+  const region = (['workflows', 'schedules', 'plugin-apps', 'personal-chat', 'tasks'].includes(currentPage) ? currentPage : null) as SidebarRegion | null;
   const sidebarLabel = conversationMode ? '会话工作区' : region === 'workflows' ? '工作流导航' : region === 'schedules' ? '定时任务导航'
-    : region === 'personal-chat' ? '微信会话列表' : '插件应用导航';
+    : region === 'personal-chat' ? '微信会话列表' : region === 'tasks' ? '任务列表' : '插件应用导航';
   const hasSidebar = conversationMode || Boolean(region);
   const section = navigationSectionForPage(currentPage);
   const [navigationOpen, setNavigationOpen] = useState(false);
@@ -388,7 +388,7 @@ export function Shell({ currentPage, approvalCount, workflowApprovalCount, inbox
   }, [onNavigate]);
 
   useEffect(() => {
-    if (!conversationMode) return;
+    if (!conversationMode || onOpenSearch) return;
     const search = (event: KeyboardEvent) => {
       if (event.defaultPrevented || event.isComposing || event.repeat || event.altKey || event.shiftKey || !(event.ctrlKey || event.metaKey) || event.key.toLowerCase() !== 'k') return;
       if (event.target instanceof Element && event.target.closest('input,textarea,select,[contenteditable="true"],[role="textbox"]')) return;
@@ -396,7 +396,7 @@ export function Shell({ currentPage, approvalCount, workflowApprovalCount, inbox
       event.preventDefault(); window.dispatchEvent(new Event('himind:conversation-search')); closeNavigation();
     };
     window.addEventListener('keydown', search, true); return () => window.removeEventListener('keydown', search, true);
-  }, [conversationMode]);
+  }, [conversationMode, onOpenSearch]);
 
   const runAccountAction = (action: () => void) => {
     setAccountMenuOpen(false);
@@ -412,12 +412,12 @@ export function Shell({ currentPage, approvalCount, workflowApprovalCount, inbox
 
   return (
     <PluginApplicationContext.Provider value={{ applications, open: openPluginById }}>
-    <SecondarySidebarContext.Provider value={{ host: secondaryHost, region, visible: sidebarVisible, close: closeNavigation }}>
+    <SecondarySidebarContext.Provider value={{ host: secondaryHost, region, visible: sidebarVisible, open: () => setNavigationOpen(true), close: closeNavigation }}>
     <ConversationSidebarContext.Provider value={{ host: conversationSidebarHost, visible: conversationMode && sidebarVisible, onToolsOpen: setToolsOpen,
       activate: keepSidebar => { onNavigate('builtin-ai'); if (!keepSidebar) closeNavigation(); } }}>
     <div ref={sidebar.host} className={`shell product-workspace codex-workspace${conversationMode ? ' conversation-shell' : ''}${region ? ' has-region-workspace' : ''}${collapsed ? ' is-sidebar-collapsed' : ''}`}
       style={{ '--main-sidebar-width': `${sidebar.width}px` } as CSSProperties}>
-      <AppMenuBar currentPage={currentPage} inboxCount={approvalCount + workflowApprovalCount} inboxComplete={inboxComplete} agentVersion={agentVersion} updateBusy={updateBusy} dashboardEnabled={dashboardEnabled} currentTask={currentTask} activeRunCount={activeRunCount} activeExecution={activeExecution} drawerOpen={sidebarVisible} sidebarLabel={hasSidebar ? sidebarLabel : undefined} sidebarTrigger={sidebarTrigger} onToggleSidebar={() => {
+      <AppMenuBar currentPage={currentPage} inboxCount={approvalCount + workflowApprovalCount} inboxComplete={inboxComplete} agentVersion={agentVersion} updateBusy={updateBusy} dashboardEnabled={dashboardEnabled} currentTask={currentTask} activeRunCount={activeRunCount} activeExecution={activeExecution} drawerOpen={drawerOpen} sidebarVisible={sidebarVisible} sidebarLabel={hasSidebar ? sidebarLabel : undefined} sidebarTrigger={sidebarTrigger} onToggleSidebar={() => {
         if (conversationMode && toolsNeedSpace) {
           if (drawerOpen) closeNavigation(); else setNavigationOpen(true);
         } else if (wideNavigation) {
@@ -481,11 +481,11 @@ export function Shell({ currentPage, approvalCount, workflowApprovalCount, inbox
         </div>
         </GlobalNavigationRail>
         {drawerOpen ? <div className="product-nav-scrim" aria-hidden="true" onClick={closeNavigation} /> : null}
-        <aside ref={sidebarDrawer} id="shell-sidebar" className={`sidebar conversation-main-sidebar${!conversationMode ? ' region-sidebar' : ''} ${drawerOpen ? 'product-nav-drawer' : ''}`} hidden={!sidebarVisible} role={drawerOpen ? 'dialog' : undefined} aria-modal={drawerOpen || undefined} aria-label={drawerOpen ? '主导航' : sidebarLabel}>
-        {drawerOpen ? <header className="product-nav-head"><strong>HiMind Agent</strong><button ref={sidebarDrawerClose} type="button" className="btn btn-icon" aria-label="关闭主导航" onClick={closeNavigation}><X size={17} aria-hidden="true" /></button></header> : null}
+        <aside ref={sidebarDrawer} id="shell-sidebar" className={`sidebar conversation-main-sidebar${!conversationMode ? ' region-sidebar' : ''} ${drawerOpen ? 'product-nav-drawer' : ''}`} hidden={!sidebarVisible} role={drawerOpen ? 'dialog' : undefined} aria-modal={drawerOpen || undefined} aria-label={drawerOpen && region !== 'tasks' ? '主导航' : sidebarLabel}>
+        {drawerOpen ? <header className="product-nav-head"><strong>{region === 'tasks' ? '任务列表' : 'HiMind Agent'}</strong><button ref={sidebarDrawerClose} type="button" className="btn btn-icon" aria-label={region === "tasks" ? "关闭任务列表" : "关闭主导航"} onClick={closeNavigation}><X size={17} aria-hidden="true" /></button></header> : null}
         <nav hidden={!conversationMode} ref={sidebarNavRef} className="conversation-main-actions" aria-label="会话导航">
           <button type="button" className="main-new-conversation" aria-keyshortcuts="Control+n Meta+n" onClick={() => { onNavigate({ page: 'builtin-ai', newConversation: true }); closeNavigation(); }}><SquarePen size={17} aria-hidden="true" /><span>新对话</span><kbd aria-hidden="true">Ctrl N</kbd></button>
-          <button type="button" aria-keyshortcuts="Control+k Meta+k" onClick={() => { window.dispatchEvent(new Event('himind:conversation-search')); closeNavigation(); }}><Search size={17} aria-hidden="true" /><span>搜索</span><kbd aria-hidden="true">Ctrl K</kbd></button>
+          <button type="button" aria-keyshortcuts={onOpenSearch ? undefined : "Control+k Meta+k"} onClick={() => { window.dispatchEvent(new Event('himind:conversation-search')); closeNavigation(); }}><Search size={17} aria-hidden="true" /><span>搜索对话</span>{!onOpenSearch ? <kbd aria-hidden="true">Ctrl K</kbd> : null}</button>
 
         </nav>
         <div hidden={!conversationMode} ref={setConversationSidebarHost} className="conversation-main-history" />

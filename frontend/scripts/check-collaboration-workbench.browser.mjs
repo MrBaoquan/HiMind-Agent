@@ -20,7 +20,8 @@ try {
   page = await browser.newPage({ viewport: { width: 1440, height: 900 }, reducedMotion: 'reduce' });
   await page.clock.install();
   page.on('pageerror', error => report.pageErrors.push(error.message));
-  await page.goto('http://127.0.0.1:' + server.httpServer.address().port + '/scripts/fixtures/collaboration-workbench.html');
+  const fixtureUrl = 'http://127.0.0.1:' + server.httpServer.address().port + '/scripts/fixtures/collaboration-workbench.html';
+  await page.goto(fixtureUrl);
   const view = name => page.getByRole('tab', { name, exact: true });
   const input = page.getByRole('textbox', { name: '发给协调助手的消息' });
   const section = page.locator('.mission-visual-workbench');
@@ -312,6 +313,82 @@ try {
   assert.equal(await input.inputValue(), '');
   assert.deepEqual(report.pageErrors, []);
   passed('incomplete, expired and disconnected snapshots disable actions, late Mission response cannot replace current view');
+
+  await page.setViewportSize({ width: 1280, height: 820 });
+  await page.goto(fixtureUrl);
+  await page.evaluate(async () => {
+    sessionStorage.removeItem('himind:mission-graph:fixture-workbench');
+    (await import('/src/appearance/store.ts')).updateAppearance({ styleId: 'himind', colorMode: 'light' });
+  });
+  await input.waitFor();
+  const sidebar = page.locator('#shell-sidebar');
+  const search = sidebar.getByRole('textbox', { name: '搜索任务' });
+  const status = sidebar.getByRole('combobox', { name: '任务状态筛选' });
+  const title = sidebar.getByRole('button', { name: '展项体验升级 · 桌面协作工作台', exact: true });
+  await search.fill('展项');
+  await status.selectOption('running');
+  await title.waitFor();
+  assert.equal(await title.getAttribute('aria-current'), 'true');
+  const filters = sidebar.locator('summary[aria-label="更多筛选"]');
+  await filters.click();
+  await sidebar.getByRole('combobox', { name: '工作区筛选' }).selectOption('f:/fixture/exhibit');
+  await sidebar.getByRole('combobox', { name: '任务类型' }).selectOption('mission');
+  await capture('shell-task-filters-1280');
+  await filters.click();
+  await input.fill('从列表返回后保留这条中文草稿');
+  await view('任务图').click();
+  await page.locator('.mission-graph-viewport').waitFor();
+  assert.equal(await page.locator('polyline[data-edge-to=qa]').count(), 2);
+  await capture('shell-task-graph-1280');
+  await view('执行时间线').click();
+  await page.getByRole('tabpanel', { name: '执行时间线' }).waitFor();
+  await capture('shell-task-timeline-1280');
+  await view('交付').click();
+  await page.getByRole('tabpanel', { name: '交付' }).waitFor();
+  await capture('shell-task-delivery-1280');
+  const drawer = page.getByRole('dialog', { name: '任务列表', exact: true });
+  for (const [width, height, styleId, colorMode] of [
+    [1440, 900, 'himind', 'light'], [1024, 680, 'graphite', 'dark'],
+    [760, 680, 'paper', 'light'], [360, 680, 'himind', 'dark'], [1024, 360, 'paper', 'dark'],
+  ]) {
+    await page.setViewportSize({ width, height });
+    await page.evaluate(async prefs => (await import('/src/appearance/store.ts')).updateAppearance(prefs), { styleId, colorMode });
+    if (width < 900) {
+      await page.getByRole('button', { name: '显示任务列表', exact: true }).press('Enter');
+      await drawer.waitFor();
+      assert.equal(await title.getAttribute('aria-current'), 'true');
+    }
+    const geometry = await sidebar.evaluate(element => ({
+      width: element.clientWidth, scrollWidth: element.scrollWidth,
+      listWidth: element.querySelector('.task-list-scroll').clientWidth,
+      listScrollWidth: element.querySelector('.task-list-scroll').scrollWidth,
+      docWidth: document.documentElement.scrollWidth,
+    }));
+    assert.ok(geometry.scrollWidth <= geometry.width + 1 && geometry.listScrollWidth <= geometry.listWidth + 1 && geometry.docWidth <= width + 1, JSON.stringify(geometry));
+    assert.equal(await search.inputValue(), '展项');
+    assert.equal(await status.inputValue(), 'running');
+    await capture('shell-' + styleId + '-' + colorMode + '-' + width + 'x' + height);
+    if (width < 900) {
+      await page.keyboard.press('Escape');
+      await drawer.waitFor({ state: 'hidden' });
+      await page.waitForFunction(() => document.activeElement?.classList.contains('app-sidebar-toggle'));
+    }
+  }
+  await page.setViewportSize({ width: 360, height: 680 });
+  await action('返回任务列表').press('Enter');
+  await drawer.waitFor();
+  await title.press('Enter');
+  await drawer.waitFor({ state: 'hidden' });
+  await input.waitFor();
+  assert.equal(await input.inputValue(), '从列表返回后保留这条中文草稿');
+  await view('任务图').click();
+  await page.locator('.mission-graph-list').waitFor();
+  await node('qa').press('Enter');
+  await page.getByRole('dialog', { name: '整合与独立验收' }).waitFor();
+  await page.keyboard.press('Escape');
+  assert.equal(await node('qa').evaluate(element => element === document.activeElement), true);
+  passed('Shell task list, scoped filters, same Mission draft, responsive themes and narrow keyboard return');
+
 } catch (error) {
   report.failure = String(error);
   if (page) {

@@ -7823,7 +7823,43 @@ pub(crate) fn list_installed_workflow_packages(
 
 #[tauri::command]
 pub(crate) fn verify_workflow_run(run_id: String) -> Result<serde_json::Value, String> {
-    workflow_run_verification(&run_id).map_err(|error| error.to_string())
+    workflow_run_verification(&run_id)
+        .and_then(|verification| Ok(serde_json::to_value(verification)?))
+        .map_err(|error| error.to_string())
+}
+
+#[tauri::command]
+pub(crate) async fn preview_workflow_artifact(
+    window: WebviewWindow,
+    run_id: String,
+    artifact_id: String,
+    sha256: String,
+) -> Result<serde_json::Value, String> {
+    if window.label() != "main"
+        || !window
+            .url()
+            .is_ok_and(|url| super::personal_im::is_settings_document(&url))
+    {
+        return Err("WORKFLOW_ARTIFACT_DESKTOP_REQUIRED".to_string());
+    }
+    if sha256.len() != 64 || !sha256.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return Err("SESSION_ARTIFACT_SOURCE_CHANGED".to_string());
+    }
+    tauri::async_runtime::spawn_blocking(move || {
+        let verification = workflow_run_verification(&run_id)
+            .map_err(|_| "SESSION_ARTIFACT_VERIFICATION_FAILED".to_string())?;
+        let artifact = verification
+            .artifacts
+            .iter()
+            .find(|artifact| {
+                artifact.artifact_id == artifact_id && artifact.sha256.eq_ignore_ascii_case(&sha256)
+            })
+            .ok_or_else(|| "SESSION_ARTIFACT_SOURCE_CHANGED".to_string())?;
+        crate::session_service::workflow_artifacts::preview_verified_artifact(artifact)
+            .map_err(|error| error.to_string())
+    })
+    .await
+    .map_err(|_| "SESSION_ARTIFACT_PREVIEW_UNAVAILABLE".to_string())?
 }
 
 #[tauri::command]
@@ -9110,7 +9146,7 @@ pub(crate) fn workflow_run_snapshot(
 
 fn workflow_run_verification(
     run_id: &str,
-) -> Result<serde_json::Value, Box<dyn std::error::Error>> {
+) -> Result<crate::workflow::WorkflowRunVerification, Box<dyn std::error::Error>> {
     let ledger = crate::store::local_runs::LocalRunLedger::open_default()?;
     let run = ledger
         .get_run(run_id)?
@@ -9125,9 +9161,7 @@ fn workflow_run_verification(
     let interaction = ledger
         .get_interaction(&run.interaction_id)?
         .ok_or("workflow run interaction is missing")?;
-    Ok(serde_json::to_value(
-        crate::app::workflow_manager::verify_historical_run(&interaction, &run)?,
-    )?)
+    crate::app::workflow_manager::verify_historical_run(&interaction, &run)
 }
 
 // ---------------------------------------------------------------------------

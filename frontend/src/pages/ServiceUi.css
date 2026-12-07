@@ -82,3 +82,20 @@
 .ai-providers-view .ai-overview { min-height: 86px; }
 .ai-providers-view .ai-overview.loading { border-color: var(--border); background: var(--surface); }
 .ai-service-refresh-error { display: flex; align-items: center; gap: var(--space-2); color: var(--text-muted); font-size: var(--fs-meta); }
+
+.model-service-advanced {
+  margin-block: 0 12px;
+}
+
+.model-service-advanced > summary {
+  cursor: pointer;
+  width: fit-content;
+  min-height: 32px;
+  line-height: 32px;
+  color: var(--text-muted);
+}
+
+.model-service-advanced .ai-tab[aria-pressed="true"] {
+  color: var(--text);
+  background: var(--surface);
+}

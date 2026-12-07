@@ -32,7 +32,10 @@ async function select(id) {
   else await page.locator('.workspace-registry-node-select').filter({ has: page.locator('strong', { hasText: id === 'root' ? /^IO 设备平台$/ : id === 'cinema' ? /^动感影院播控$/ : /^TechnicalTool$/ }) }).click();
 }
 try {
-  await page.goto(url); await children.waitFor();
+  await page.goto(url);
+  await page.getByText('选择项目以查看目录和活动。', { exact: true }).waitFor();
+  await select('root');
+  await children.waitFor();
   await page.screenshot({ path: resolve(evidence, 'hierarchy-children-1280.png') });
   await check('中文别名导航、单行层级与详情目录计数', async () => {
     assert.equal(await title.textContent(), 'IO 设备平台');

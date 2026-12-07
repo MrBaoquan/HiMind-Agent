@@ -1,13 +1,14 @@
-import { useCallback, useEffect, useMemo, useState, useRef, useLayoutEffect, useId, type CSSProperties } from 'react';
-import { Activity, AlertCircle, Bell, BellOff, MessageCircle, Search } from 'lucide-react';
+import { useCallback, useEffect, useMemo, useState, useRef, useLayoutEffect } from 'react';
+import { Activity, AlertCircle, Bell, BellOff, Ellipsis, LayoutDashboard, List, MessageCircle, Plus, Search, SlidersHorizontal, Workflow } from 'lucide-react';
 import { tailPath } from './pathDisplay';
 // 状态图标链吃的是图标数据：同一个图标位在等待/运行/完成之间形变。
 import { CircleAlert, CircleCheck, CircleDashed, Clock, LoaderCircle as loaderIconData } from 'lucide';
 import { BusyIndicator } from '../components/BusyIndicator';
-import { EmptyState, PageHeader } from '../components/Common';
+import { EmptyState } from '../components/Common';
 import { MorphIcon } from '../components/MorphIcon';
-import { PanelSplitter } from '../components/PanelSplitter';
-import { usePanelWidth } from '../components/usePanelWidth';
+import { ActionMenu, ActionMenuItem } from '../components/ActionMenu';
+import { SecondarySidebarPortal, useSecondarySidebar } from '../components/SecondarySidebarContext';
+import './TaskCenterPage.css';
 import { managedSessions } from '../services/managedSessions';
 import type { NavigationTarget } from '../types';
 import { CONVERSATION_ALERTS_KEY, normalizeConversationAlerts, conversationWorkStatus, projectConversationActions, type ConversationWorkSnapshot, type ConversationWorkState } from '../work/conversationActions';
@@ -55,6 +56,7 @@ type TaskCenterPageProps = {
   onOpenConversation?: (target: NavigationTarget) => void;
   missionCatalog?: MissionCatalog;
   initialContext?: TaskListContext;
+  missionDrafts?: Map<string, string>;
   onContextChange?: (context: TaskListContext) => void;
   onMissionSelectionChange?: (missionId: string) => void;
   onActivitySelectionChange?: (id: string, source?: 'dashboard' | 'local') => void;
@@ -218,7 +220,7 @@ function activityTime(entry: ActivityEntry) {
 }
 
 export function TaskCenterPage({ currentTask, conversationStates, onOpenConversation, dashboardEnabled, initialMissionId, missionResultTarget, initialActivityId, initialActivitySource, dashboardHistory, missionNavigationRevision, requestedView, onViewRequestConsumed, onReturnToProjectActivity, onOpenRuntimeStatus,
-  missionCatalog, initialContext = EMPTY_TASK_CONTEXT, onContextChange, onMissionSelectionChange, onActivitySelectionChange, onBackToSource, sourceBackLabel, onOpenWorkflowLibrary,
+  missionCatalog, initialContext = EMPTY_TASK_CONTEXT, missionDrafts, onContextChange, onMissionSelectionChange, onActivitySelectionChange, onBackToSource, sourceBackLabel, onOpenWorkflowLibrary,
   onLoadTaskHistory, onLoadLocalActivity, onOpenDashboard, onOpenWorkflowRun, ...actions }: TaskCenterPageProps) {
   const fallbackCatalog = useMissionCatalog(!missionCatalog);
   const catalog = missionCatalog || fallbackCatalog;
@@ -235,26 +237,28 @@ export function TaskCenterPage({ currentTask, conversationStates, onOpenConversa
   const [missionId, setMissionId] = useState(initialMissionId || '');
   const initialActivityKey = initialActivityId ? `${initialActivitySource === 'dashboard' ? 'dashboard-task' : 'activity'}:${initialActivityId}` : '';
   const [activityId, setActivityId] = useState(initialActivityKey);
-  const taskListId = useId();
-  const taskListPane = usePanelWidth('himind.tasks.list.width', { initial: 344, min: 280, max: 460, contentMin: 800 });
-  const selectionFromList = useRef<{ key: string; index: number } | null>(null);
-  const detailRef = useRef(false); detailRef.current = Boolean(missionId || activityId);
+  const sidebar = useSecondarySidebar();
+  const inShell = sidebar?.region === 'tasks';
+  const sidebarVisible = !inShell || sidebar.visible;
+  const hasListActions = onOpenWorkflowLibrary || onOpenRuntimeStatus || dashboardEnabled || onOpenConversation;
+  const listScroll = useRef<HTMLDivElement>(null);
+  const fallbackDrafts = useRef(new Map<string, string>());
+  const drafts = missionDrafts ?? fallbackDrafts.current;
+  const selectionFromList = useRef('');
+  const focusTask = useRef('');
+  const focusDetail = useRef(false);
   const [createOpen, setCreateOpen] = useState(false);
-  const [newMenu, setNewMenu] = useState(false);
   const restoreTarget = useRef<number | null>(initialContext.scrollTop);
   const loadingRef = useRef(true); loadingRef.current = loading || catalog.loading;
   const pageRef = useRef<HTMLDivElement>(null);
-  const setPageElement = useCallback((element: HTMLDivElement | null) => {
-    pageRef.current = element;
-    taskListPane.host(element);
-  }, [taskListPane.host]);
   const scrollActive = useRef(false);
-  const main = () => document.querySelector<HTMLElement>('.main-content');
   const ownedScrollHost = useCallback(() => {
+    if (!scrollActive.current) return null;
+    const list = listScroll.current;
+    if (inShell) return list?.getClientRects().length ? list : null;
     const page = pageRef.current;
-    const host = document.querySelector<HTMLElement>('.main-content');
-    return scrollActive.current && page?.isConnected && host?.contains(page) && page.getClientRects().length ? host : null;
-  }, []);
+    return list?.getClientRects().length ? page?.closest<HTMLElement>('.main-content') ?? null : null;
+  }, [inShell]);
   useLayoutEffect(() => {
     scrollActive.current = true;
     restoreTarget.current ??= contextRef.current.scrollTop;
@@ -266,12 +270,15 @@ export function TaskCenterPage({ currentTask, conversationStates, onOpenConversa
       onContextChange?.(contextRef.current);
       return;
     }
-    const next = { ...contextRef.current, scrollTop: detailRef.current ? contextRef.current.scrollTop : host.scrollTop };
+    const next = { ...contextRef.current, scrollTop: host.scrollTop };
     contextRef.current = next; setContext(next); onContextChange?.(next);
   };
   const depart = () => { rememberScroll(); scrollActive.current = false; };
   const openMission = (id: string) => {
-    if (id) rememberScroll(); else restoreTarget.current = contextRef.current.scrollTop;
+    if (id) {
+      rememberScroll();
+      setActivityId('');
+    }
     setMissionId(id); onMissionSelectionChange?.(id);
   };
   useEffect(() => { setMissionId(initialMissionId || ''); }, [initialMissionId, missionNavigationRevision]);
@@ -289,12 +296,20 @@ export function TaskCenterPage({ currentTask, conversationStates, onOpenConversa
     onViewRequestConsumed?.();
   }, [requestedView, missionNavigationRevision, initialActivityKey, onViewRequestConsumed]);
   useEffect(() => { onContextChange?.(contextRef.current); }, [context, onContextChange]);
-  useEffect(() => {
-    const host = main() || window;
-    const save = () => { if (ownedScrollHost() !== host || detailRef.current || loadingRef.current || restoreTarget.current !== null) return; contextRef.current = { ...contextRef.current, scrollTop: host instanceof HTMLElement ? host.scrollTop : window.scrollY }; };
-    host.addEventListener('scroll', save, {passive:true});
-    return () => { host.removeEventListener('scroll', save); onContextChange?.(contextRef.current); };
-  }, [onContextChange, ownedScrollHost]);
+  useLayoutEffect(() => {
+    if (!sidebarVisible) return;
+    const host = ownedScrollHost();
+    if (!host) return;
+    const save = () => {
+      if (ownedScrollHost() !== host || loadingRef.current || restoreTarget.current !== null) return;
+      contextRef.current = { ...contextRef.current, scrollTop: host.scrollTop };
+    };
+    host.addEventListener('scroll', save, { passive: true });
+    return () => {
+      host.removeEventListener('scroll', save);
+      onContextChange?.(contextRef.current);
+    };
+  });
   const load = useCallback(async (silent = false, includeRemote = true) => {
     if (!silent) { restoreTarget.current ??= contextRef.current.scrollTop; loadingRef.current = true; setLoading(true); }
     const [local, remote] = await Promise.allSettled([
@@ -358,7 +373,9 @@ export function TaskCenterPage({ currentTask, conversationStates, onOpenConversa
     const { session } = row;
     const target = { page: 'builtin-ai' as const, sessionId: session.session_id,
       projectId: session.project_id || '', workspace: session.workspace_ref || '' };
+    rememberScroll();
     if (unreadAfter === undefined) {
+      sidebar?.close();
       conversationNavigation.current += 1;
       setLocatingConversation('');
       onOpenConversation?.(attentionTargets.get(session.session_id) ?? target);
@@ -375,12 +392,14 @@ export function TaskCenterPage({ currentTask, conversationStates, onOpenConversa
         const result = page.events.find(({ session_id, sequence, event }) => session_id === session.session_id
           && sequence > unreadAfter && event.event_type === 'message.assistant');
         if (result) {
+          sidebar?.close();
           onOpenConversation?.({ ...target, conversationSequence: result.sequence });
           return;
         }
         if (!page.has_more || cursor === page.cursor) break;
         cursor = page.cursor;
       }
+      sidebar?.close();
       onOpenConversation?.(target);
     } catch {
       if (token === conversationNavigation.current) setConversationIssue('暂时无法定位未读消息，请重试。');
@@ -398,63 +417,62 @@ export function TaskCenterPage({ currentTask, conversationStates, onOpenConversa
     const timer=window.setInterval(()=>setNow(Date.now()),1000); return ()=>window.clearInterval(timer);
   }, [rows.some(row => !row.ended)]);
   useLayoutEffect(() => {
+    if (!sidebarVisible || loading || catalog.loading) return;
+    const host = ownedScrollHost();
+    if (!host) return;
     const target = restoreTarget.current;
-    const page = pageRef.current;
-    if (missionId || activityId || loading || catalog.loading || target === null || !page) return;
-    let frame = 0;
-    const schedule = () => {
-      cancelAnimationFrame(frame);
-      frame = requestAnimationFrame(() => {
-        const host = ownedScrollHost();
-        if (!host || !host.contains(page) || loadingRef.current || restoreTarget.current !== target || !page.querySelector('.task-center-history') || host.scrollHeight - host.clientHeight < target) return;
-        host.scrollTop = target;
-        frame = requestAnimationFrame(() => {
-          if (!loadingRef.current && restoreTarget.current === target && ownedScrollHost() === host && Math.abs(host.scrollTop - target) < 1) {
-            restoreTarget.current = null;
-            observer.disconnect(); window.removeEventListener('resize', schedule);
-          }
-        });
-      });
-    };
-    const observer = new ResizeObserver(schedule);
-    observer.observe(page);
-    const host = main();
-    if (host) observer.observe(host);
-    window.addEventListener('resize', schedule);
-    schedule();
-    return () => { cancelAnimationFrame(frame); observer.disconnect(); window.removeEventListener('resize', schedule); };
-  }, [missionId, activityId, loading, catalog.loading, filtered.length, context, ownedScrollHost]);
-  const openRun = onOpenWorkflowRun ? (id:string) => { depart(); onOpenWorkflowRun(id); } : undefined;
+    if (target !== null) {
+      host.scrollTop = target;
+      contextRef.current = { ...contextRef.current, scrollTop: host.scrollTop };
+      restoreTarget.current = null;
+    }
+    if (!focusTask.current) return;
+    const key = focusTask.current;
+    const frame = requestAnimationFrame(() => {
+      focusTask.current = '';
+      const row = host.querySelector<HTMLButtonElement>('[data-task-id="' + CSS.escape(key) + '"] .task-title-link');
+      (row ?? host.parentElement?.querySelector<HTMLInputElement>('.task-center-search input'))?.focus({ preventScroll: true });
+    });
+    return () => cancelAnimationFrame(frame);
+  }, [sidebarVisible, missionId, activityId, loading, catalog.loading, filtered.length, context, ownedScrollHost]);
+  const openRun = onOpenWorkflowRun ? (id:string) => { depart(); sidebar?.close(); onOpenWorkflowRun(id); } : undefined;
   const selectedActivity = allItems.find(item => activitySelectionKey(item) === activityId);
   useEffect(() => {
     if (selectedActivity) onActivitySelectionChange?.(selectedActivity.id, selectedActivity.source === 'dashboard' ? 'dashboard' : 'local');
     else if (!activityId) onActivitySelectionChange?.('');
   }, [activityId, selectedActivity?.id, selectedActivity?.source, onActivitySelectionChange]);
   const showingDetail = Boolean(missionId || selectedActivity);
-  const detailKey = missionId ? 'mission:' + missionId : activityId;
-  const docked = showingDetail && selectionFromList.current?.key === detailKey && taskListPane.available >= 1160;
   useLayoutEffect(() => {
-    if (!docked) return;
-    const rows = pageRef.current?.querySelectorAll('[data-task-id]');
-    const row = rows && Array.from(rows).find(element => element.getAttribute('data-task-id') === detailKey);
-    row?.scrollIntoView({ block: 'nearest' });
-  }, [docked, detailKey]);
-  function rememberTaskTrigger(key: string, trigger: HTMLButtonElement) {
-    const actions = trigger.closest('[data-task-id]')?.querySelectorAll('button');
-    selectionFromList.current = { key, index: actions ? Array.from(actions).indexOf(trigger) : 0 };
-  }
-  function returnToTaskList() {
-    const selection = selectionFromList.current;
-    selectionFromList.current = null;
-    if (missionId) openMission('');
-    else { restoreTarget.current = contextRef.current.scrollTop; setActivityId(''); }
-    if (selection) requestAnimationFrame(() => {
-      const row = pageRef.current?.querySelector(`[data-task-id="${CSS.escape(selection.key)}"]`);
-      row?.querySelectorAll<HTMLButtonElement>('button')[Math.max(0, selection.index)]?.focus({ preventScroll: true });
+    if (!showingDetail || !focusDetail.current) return;
+    const frame = requestAnimationFrame(() => {
+      pageRef.current?.focus({ preventScroll: true });
+      focusDetail.current = false;
     });
+    return () => cancelAnimationFrame(frame);
+  }, [showingDetail, missionId, activityId]);
+
+  function selectTask(key: string, select: () => void) {
+    selectionFromList.current = key;
+    focusDetail.current = !inShell || Boolean(sidebar.host?.closest('[aria-modal="true"]'));
+    select();
+    sidebar?.close();
+  }
+
+  function returnToTaskList() {
+    focusTask.current = selectionFromList.current;
+    selectionFromList.current = '';
+    restoreTarget.current = contextRef.current.scrollTop;
+    if (missionId) openMission('');
+    else setActivityId('');
+    if (inShell && !sidebarVisible) sidebar.open();
   }
   const detail = missionId ? <CollaborationTaskDetail key={missionId} missionId={missionId} openAssignmentRevision={missionNavigationRevision}
     resultTarget={missionId === initialMissionId ? missionResultTarget : undefined}
+    initialMessageDraft={drafts.get(missionId)}
+    onMessageDraftChange={message => {
+      if (message) drafts.set(missionId, message);
+      else drafts.delete(missionId);
+    }}
     onBack={onBackToSource ?? onReturnToProjectActivity ?? returnToTaskList} backLabel={onBackToSource ? sourceBackLabel : onReturnToProjectActivity ? '返回项目工作记录' : undefined} onRefresh={catalog.refresh} onMissionChanged={catalog.upsert}
     relatedActivities={missionActivities(missionId)} onOpenWorkflowRun={openRun} />
     : selectedActivity ? <section className="mission-detail">
@@ -463,41 +481,63 @@ export function TaskCenterPage({ currentTask, conversationStates, onOpenConversa
       <dl className="task-facts"><div><dt>工作区</dt><dd>{selectedActivity.workspace_root || '未记录'}</dd></div><div><dt>来源</dt><dd>{selectedActivity.source_client || (selectedActivity.source==='dashboard'?'工作台':'未记录')}</dd></div><div><dt>更新时间</dt><dd>{formatAbsoluteTime(selectedActivity.updated_at)}</dd></div></dl>
       <section className="mission-detail-panel"><h3>概览</h3><p>{selectedActivity.error || selectedActivity.detail || '尚无进一步执行说明'}</p>{selectedActivity.output_path ? <><h3>交付物</h3><code className="task-evidence-path">{selectedActivity.output_path}</code></> : <p className="muted">未记录可展示的交付文件。</p>}</section>
     </section> : null;
-  return <div className={`task-center-page${missionId || docked ? ' is-mission-workspace' : ''}${docked ? ' has-task-inspector' : ''}`} ref={setPageElement}
-    style={{ '--task-list-width': `${taskListPane.width}px` } as CSSProperties}>
-    {!showingDetail || docked ? <>
-      <section className="task-center-history" id={taskListId} aria-label="任务列表">
-        <div className="task-center-list-controls">
-        {!showingDetail ? <PageHeader title="任务列表" actions={<div className="task-header-actions">
-          {onOpenRuntimeStatus ? <button type="button" className="btn btn-quiet" onClick={onOpenRuntimeStatus}>运行状态</button> : null}
-          <div className="task-create-menu">
-          <button type="button" className="btn btn-primary" aria-expanded={newMenu} onClick={()=>setNewMenu(v=>!v)}>新建任务</button>
-          {newMenu ? <div className="task-create-options"><button className="btn" onClick={()=>{setNewMenu(false);setCreateOpen(true);}}>新建协作任务</button>{onOpenWorkflowLibrary ? <button className="btn" onClick={()=>{setNewMenu(false);depart();onOpenWorkflowLibrary();}}>运行工作流</button> : null}{dashboardEnabled ? <button className="btn" onClick={()=>{rememberScroll();onOpenDashboard();}}>打开工作台</button> : null}</div> : null}
-        </div></div>} /> : null}
-        <div className="task-center-toolbar">
-          <label className="task-center-search"><Search size={15}/><span className="sr-only">搜索任务</span><input value={context.query} onChange={e=>update({query:e.target.value})} placeholder="搜索任务、目标、工作区或编号"/></label>
-          <label className="task-select-filter"><span>工作区</span><select aria-label="工作区筛选" value={context.workspace} onChange={e=>update({workspace:e.target.value})}><option value="">全部工作区</option>{[...workspaces].map(([key,value])=><option key={key} value={key}>{value}</option>)}<option value="__unknown">未记录工作区</option></select></label>
-          <label className="task-select-filter"><span>类型</span><select aria-label="任务类型" value={context.kind || ''} onChange={event => update({kind: event.target.value ? event.target.value as 'mission' | 'activity' : undefined})}><option value="">全部类型</option><option value="mission">协作任务</option><option value="activity">运行记录</option></select></label>
-          <details className="task-more-filters"><summary>更多筛选</summary><label>执行方式<select aria-label="执行方式筛选" value={context.method} onChange={e=>update({method:e.target.value})}><option value="">全部执行方式</option>{[...new Set(rows.map(r=>r.method))].map(v=><option key={v}>{v}</option>)}</select></label></details>
+  const activityMissing = activityId && !selectedActivity && !loading && !dashboardHistory?.loading;
+  const extraFilters = Boolean(context.workspace || context.kind || context.method);
+  const list = <section className="task-center-history" aria-label="任务列表">
+    <div className="task-center-list-controls">
+      <header className="region-sidebar-heading task-list-heading">
+        <h1>任务列表</h1>
+        <div className="task-list-actions">
+          {hasListActions ? <ActionMenu icon={<Ellipsis size={17} aria-hidden="true" />} title="任务列表操作" variant="icon">
+            {close => <>
+              {onOpenWorkflowLibrary ? <ActionMenuItem icon={<Workflow size={16} aria-hidden="true" />} label="运行工作流" onClick={() => { close(); depart(); onOpenWorkflowLibrary(); }} /> : null}
+              {onOpenRuntimeStatus ? <ActionMenuItem icon={<Activity size={16} aria-hidden="true" />} label="运行状态" onClick={() => { close(); onOpenRuntimeStatus(); }} /> : null}
+              {dashboardEnabled ? <ActionMenuItem icon={<LayoutDashboard size={16} aria-hidden="true" />} label="打开工作台" onClick={() => { close(); rememberScroll(); onOpenDashboard(); }} /> : null}
+              {onOpenConversation ? <ActionMenuItem icon={conversationAlerts.value ? <BellOff size={16} /> : <Bell size={16} />}
+                label={conversationAlerts.value ? '关闭对话完成与审批提醒' : '开启对话完成与审批提醒'} onClick={() => { close(); conversationAlerts.update(value => !value); }} /> : null}
+            </>}
+          </ActionMenu> : null}
+          <button type="button" className="btn btn-icon task-list-create" title="新建协作任务" aria-label="新建协作任务"
+            onClick={() => { sidebar?.close(); setCreateOpen(true); }}><Plus size={17} aria-hidden="true" /></button>
         </div>
-        <div className="task-center-filters" role="tablist" aria-label="任务视图">{([{id:'all',label:'全部'},{id:'attention',label:'待我处理'},{id:'running',label:'执行中'},{id:'waiting',label:'等待中'},{id:'ended',label:'已结束'},{id:'unread',label:'未读结果'}] as const)
-          .filter(view => view.id !== 'unread' || onOpenConversation).map(v=><button key={v.id} role="tab" aria-selected={context.view===v.id} className={context.view===v.id?'active':''} onClick={()=>update({view:v.id})}>{v.label}<small>{counts[v.id]}</small></button>)}</div>
-        </div>
-        {onOpenConversation ? <div className="task-center-toolbar">
-          <button type="button" className="btn btn-icon" aria-label="对话完成与审批提醒" title="对话完成与审批提醒"
-            aria-pressed={conversationAlerts.value} onClick={() => conversationAlerts.update(value => !value)}>
-            {conversationAlerts.value ? <Bell size={16} aria-hidden="true" /> : <BellOff size={16} aria-hidden="true" />}
-          </button>
-          {conversationAlerts.error ? <span role="status">{conversationAlerts.error}</span> : null}
-        </div> : null}
-        {activityId && !selectedActivity && !loading && !dashboardHistory?.loading ? <div className="task-center-alert" role="status"><AlertCircle size={16}/><span>这项任务记录暂不可用，可返回来源位置或重新读取。</span>{onBackToSource ? <button className="btn" onClick={onBackToSource}>{sourceBackLabel || '返回来源'}</button> : null}<button className="btn" onClick={() => { void load(); void dashboardHistory?.refresh(); }}>重新读取</button></div> : null}
+      </header>
+      <div className="task-list-search">
+        <label className="task-center-search region-sidebar-search"><Search size={15} aria-hidden="true" /><span className="sr-only">搜索任务</span>
+          <input value={context.query} onChange={event => update({ query: event.target.value })} placeholder="搜索任务" /></label>
+        <select aria-label="任务状态筛选" value={context.view} onChange={event => update({ view: event.target.value as TaskListContext['view'] })}>
+          {([{ id: 'all', label: '全部' }, { id: 'attention', label: '待我处理' }, { id: 'running', label: '执行中' },
+            { id: 'waiting', label: '等待中' }, { id: 'ended', label: '已结束' }, { id: 'unread', label: '未读结果' }] as const)
+            .filter(view => view.id !== 'unread' || onOpenConversation)
+            .map(view => <option key={view.id} value={view.id}>{view.label} · {counts[view.id]}</option>)}
+        </select>
+        <details className="task-list-filters">
+          <summary className="btn btn-icon" title="更多筛选" aria-label="更多筛选"><SlidersHorizontal size={16} aria-hidden="true" />{extraFilters ? <span className="status-dot" /> : null}</summary>
+          <div className="task-list-filter-fields">
+            <label>工作区<select aria-label="工作区筛选" value={context.workspace} onChange={event => update({ workspace: event.target.value })}>
+              <option value="">全部工作区</option>{[...workspaces].map(([key, value]) => <option key={key} value={key}>{value}</option>)}
+              <option value="__unknown">未记录工作区</option>
+            </select></label>
+            <label>类型<select aria-label="任务类型" value={context.kind || ''} onChange={event => update({ kind: (event.target.value || undefined) as TaskListContext['kind'] })}>
+              <option value="">全部类型</option><option value="mission">协作任务</option><option value="activity">运行记录</option>
+            </select></label>
+            <label>执行方式<select aria-label="执行方式筛选" value={context.method} onChange={event => update({ method: event.target.value })}>
+              <option value="">全部执行方式</option>{[...new Set(rows.map(row => row.method))].map(value => <option key={value}>{value}</option>)}
+            </select></label>
+            {extraFilters ? <button type="button" className="btn" onClick={() => update({ workspace: '', kind: undefined, method: '' })}>清除更多筛选</button> : null}
+          </div>
+        </details>
+      </div>
+    </div>
+    <div className="task-list-scroll" ref={listScroll}>
+        {conversationAlerts.error ? <p className="task-center-alert" role="status">{conversationAlerts.error}</p> : null}
+
         {sourceError || catalog.error ? <div className="task-center-alert" role="alert"><AlertCircle size={16}/><span>{sourceError || catalog.error}</span><button className="btn" onClick={()=>{void load();void catalog.refresh();void dashboardHistory?.refresh();}}>重新读取</button></div> : null}
         {conversationIssue ? <p className="task-center-alert" role="alert">{conversationIssue}</p> : null}
         {visibleConversations.length ? <div className="task-center-list" aria-label="对话执行">
           {visibleConversations.map(({ row, state, unread, seen }) => <article className="task-center-row" key={row.session.session_id}>
             <MessageCircle size={16} aria-hidden="true" />
             <div className="task-center-row-main">
-              <div className="task-center-row-title"><button className="task-title-link" type="button"
+              <div className="task-center-row-title"><button className="task-title-link" type="button" title={row.title}
                 disabled={locatingConversation === row.session.session_id}
                 onClick={() => void showConversation(row, unread ? seen : undefined)}>{row.title || '对话'}</button>
                 <span>{unread ? '未读结果' : state.statusLabel}</span>
@@ -512,32 +552,45 @@ export function TaskCenterPage({ currentTask, conversationStates, onOpenConversa
           : filtered.length ? <div className="task-center-list">{filtered.map(row=>{
             if (row.mission) {
               const mission=row.mission; const progress=missionProgress(mission); const activities=missionActivities(mission.mission_id); const todo=missionTodo(mission, activities); const wait=missionWait(mission);
-              return <article className="task-center-row mission-task-entry" key={row.id} data-task-id={row.id} data-todo-id={todo?.id} data-snapshot-cursor={wait?.cursor} data-wait-reason={wait?.reason} data-wait-actor={missionActionActor(mission, activities)}>
-                <div className="task-center-row-main"><div className="task-center-row-title"><button type="button" className="task-title-link" aria-current={missionId === mission.mission_id ? 'true' : undefined} onClick={event=>{rememberTaskTrigger(row.id, event.currentTarget);openMission(mission.mission_id);}}>{row.title}</button><span className={'collaboration-task-status status-'+mission.status}>{missionStatusLabel(mission, [], activities)}</span></div>
+              return <article className="task-center-row mission-task-entry" aria-label={row.title} key={row.id} data-task-id={row.id} data-todo-id={todo?.id} data-snapshot-cursor={wait?.cursor} data-wait-reason={wait?.reason} data-wait-actor={missionActionActor(mission, activities)}>
+                <div className="task-center-row-main"><div className="task-center-row-title"><button type="button" className="task-title-link" aria-current={missionId === mission.mission_id ? 'true' : undefined} title={row.title} onClick={() => selectTask(row.id, () => openMission(mission.mission_id))}>{row.title}</button><span className={'collaboration-task-status status-'+mission.status}>{missionStatusLabel(mission, [], activities)}</span></div>
                 <div className="task-center-row-meta"><span className="task-workspace-label" title={row.workspace}>{row.workspace ? tailPath(row.workspace, 1) : '未记录工作区'}</span><span>{row.client}</span><time title={formatAbsoluteTime(row.updatedAt)}>{formatRelativeTime(row.updatedAt,now)}</time></div>
                 <p className="task-row-next" title={missionNextAction(mission, [], activities)}>{progress.total ? `${progress.done}/${progress.total} 项交付已验收${progress.awaitingVerification ? ` · ${progress.awaitingVerification} 项待验收` : ''}` : MISSION_STAGE_LABELS[missionStage(mission)]}{mission.status === 'failed' ? ` · ${missionNextAction(mission, [], activities)}` : ''}</p></div>
-                <button type="button" className="btn task-center-row-action" onClick={event=>{rememberTaskTrigger(row.id, event.currentTarget);openMission(mission.mission_id);}}>{todo ? todo.action : '查看任务'}</button>
               </article>;
             }
             const item=row.activity!; const entry=item.source==='dashboard'?fromTask(item as unknown as AgentTaskHistoryItem):fromActivity(item);
             const children=related.get(row.id)||[];
             if (children.length) entry.childrenRuns = entry.childrenRuns.filter(child=>!children.some(item=>item.workflow_run_id===child.runId));
-            return <div key={row.id} data-task-id={row.id} data-todo-id={activityNeedsUser(item) ? executionTodoId(item.workflow_run_id || item.id, item.current_step_id || '', item.pause_kind || '') : undefined} className="task-unified-entry"><ActivityRow entry={entry} now={now} featured={item.id===currentTask?.task_id} onOpenWorkflowRun={openRun} {...actions}/>
-              <div className="task-entry-context"><span title={row.workspace}>{row.workspace || '未记录工作区'}</span><span>来源：{row.client}</span><span>{row.method}{row.trigger?' · '+row.trigger:''}</span>{!item.workflow_run_id?<button className="task-center-row-action" aria-current={activityId === activitySelectionKey(item) ? 'true' : undefined} onClick={event=>{rememberTaskTrigger(row.id, event.currentTarget);rememberScroll();setActivityId(activitySelectionKey(item));}}>查看任务</button>:null}</div>
+            return <div key={row.id} data-task-id={row.id} data-todo-id={activityNeedsUser(item) ? executionTodoId(item.workflow_run_id || item.id, item.current_step_id || '', item.pause_kind || '') : undefined} className="task-unified-entry"><ActivityRow entry={entry} now={now} featured={item.id===currentTask?.task_id}
+              selected={activityId === activitySelectionKey(item)}
+              onOpenTask={item.workflow_run_id ? openRun && (() => openRun(item.workflow_run_id!)) : () => selectTask(row.id, () => {
+                rememberScroll();
+                openMission('');
+                setActivityId(activitySelectionKey(item));
+              })} {...actions}/>
+              <div className="task-entry-context"><span title={row.workspace}>{row.workspace || '未记录工作区'}</span><span>来源：{row.client}</span><span>{row.method}{row.trigger?' · '+row.trigger:''}</span></div>
               {children.length ? <details className="task-related-runs"><summary>{children.length} 次关联执行（委派 / 重试）</summary>{children.map(child=><div key={child.id}><span>{child.title} · {activityStatusLabel(child)||taskStatusLabel(child.status)}</span>{openRun&&child.workflow_run_id?<button className="task-center-row-action" onClick={()=>openRun(child.workflow_run_id!)}>查看执行</button>:null}</div>)}</details>:null}
             </div>;
           })}</div> : !visibleConversations.length ? <EmptyState icon={Activity} title={rows.length?'没有匹配的任务':'还没有任务'} text={rows.length?'调整搜索或筛选条件。':'新建协作任务或运行工作流后，在这里跟踪进展。'}/> : null}
-      </section>
-    </> : null}
-    {docked ? <PanelSplitter label="调整任务列表宽度" controls={taskListId} width={taskListPane.width} min={280} max={taskListPane.max}
-      defaultWidth={344} side="left" onResize={taskListPane.resize} onSave={taskListPane.save} /> : null}
+    </div>
+  </section>;
+  return <div className={missionId ? 'task-center-page is-mission-workspace' : 'task-center-page'} ref={pageRef} tabIndex={-1}>
+    {inShell ? <SecondarySidebarPortal region="tasks">{list}</SecondarySidebarPortal> : !showingDetail ? list : null}
     {detail}
+    {activityMissing ? <div className="task-center-alert" role="status"><AlertCircle size={16} aria-hidden="true" />
+      <span>这项任务记录暂不可用，可返回来源位置或重新读取。</span>
+      {onBackToSource ? <button type="button" className="btn" onClick={onBackToSource}>{sourceBackLabel || '返回来源'}</button> : null}
+      <button type="button" className="btn" onClick={() => { void load(); void dashboardHistory?.refresh(); }}>重新读取</button>
+    </div> : null}
+    {inShell && !showingDetail ? <div className="task-center-empty">
+      <EmptyState icon={List} title="选择任务" />
+      {!sidebarVisible ? <button type="button" className="btn" onClick={sidebar.open}>打开任务列表</button> : null}
+    </div> : null}
     {createOpen ? <CreateMissionDialog onClose={()=>setCreateOpen(false)} onCreated={mission=>{catalog.upsert(mission);setCreateOpen(false);openMission(mission.mission_id);void catalog.refresh();}}/>:null}
   </div>;
 }
 
 type RowActions = {
-  onOpenWorkflowRun?: (runId: string) => void;
   onCancelRun?: (runId: string) => Promise<void>;
   onApproveRun?: (runId: string, stepId: string) => Promise<void>;
   onRejectRun?: (runId: string, stepId: string) => Promise<void>;
@@ -546,7 +599,7 @@ type RowActions = {
   onRetryStep?: (runId: string, stepId: string) => Promise<void>;
 };
 
-function ActivityRow({ entry, featured = false, now, onOpenWorkflowRun, onCancelRun, onApproveRun, onRejectRun, onPauseRun, onResumePausedRun, onRetryStep }: { entry: ActivityEntry; featured?: boolean; now: number } & RowActions) {
+function ActivityRow({ entry, featured = false, now, onOpenTask, selected, onCancelRun, onApproveRun, onRejectRun, onPauseRun, onResumePausedRun, onRetryStep }: { entry: ActivityEntry; featured?: boolean; now: number; onOpenTask?: () => void; selected?: boolean } & RowActions) {
   const active = ACTIVE_STATUSES.has(entry.status);
   const tone = taskStatusTone(entry.status);
   const progress = taskProgressValue(entry.progress);
@@ -602,7 +655,7 @@ function ActivityRow({ entry, featured = false, now, onOpenWorkflowRun, onCancel
       </span>
       <div className="task-center-row-main">
         <div className="task-center-row-title">
-          <strong>{entry.title}</strong>
+          <strong>{onOpenTask ? <button type="button" className="task-title-link" onClick={onOpenTask} aria-current={selected ? 'true' : undefined}>{entry.title}</button> : entry.title}</strong>
           {/* 角色徽标只在工作流声明了角色时出现：没有角色的运行不该凭空多一个「未分配」。 */}
           {shouldShowRoleBadge(entry.roleId) ? <span className="task-center-role" title={entry.roleId}>{roleLabel(entry.roleId)}</span> : null}
           {parentKind ? <span className={`task-center-parent ${entry.parentKind}`} title={entry.parentKind}>{parentKind}</span> : null}
@@ -624,7 +677,7 @@ function ActivityRow({ entry, featured = false, now, onOpenWorkflowRun, onCancel
             </span>
           ) : null}
           {entry.subtitle ? <span>{entry.subtitle}</span> : null}
-          {entry.workflowRunId && onOpenWorkflowRun ? <button type="button" className="task-center-row-action" onClick={() => onOpenWorkflowRun(entry.workflowRunId)}>查看运行</button> : null}
+
           {/* 行内操作：看见任务的地方就该能处理它，不必跳页。
               只在动作真的可用时出现，不做灰按钮。 */}
           {canDecide ? (

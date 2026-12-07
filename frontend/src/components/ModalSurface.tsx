@@ -43,7 +43,14 @@ export function ModalSurface({ children, className, titleId, onClose, fallbackFo
         if (event.clientX < left || event.clientX >= right || event.clientY < top || event.clientY >= bottom) closeRef.current();
       }}
       onKeyDown={event => {
-        if (event.key === 'Escape') { event.stopPropagation(); return; }
+        if (event.key === 'Escape') {
+          event.stopPropagation();
+          if (!event.defaultPrevented && !event.nativeEvent.isComposing) {
+            event.preventDefault();
+            closeRef.current();
+          }
+          return;
+        }
         if (event.key !== 'Tab') return;
         event.stopPropagation();
         const items = [...event.currentTarget.querySelectorAll<HTMLElement>('button:not(:disabled),input:not(:disabled),select:not(:disabled),textarea:not(:disabled),a[href],summary,[tabindex]:not([tabindex="-1"])')]

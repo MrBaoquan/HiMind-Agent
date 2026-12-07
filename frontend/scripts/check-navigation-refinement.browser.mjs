@@ -34,11 +34,11 @@ try{
  for(const label of ['定时任务','工作流','能力库']){await rail.getByRole('button',{name:label,exact:true}).click();assert.equal(await sidebar.isVisible(),label!=='能力库');assert.equal(await sidebar.locator('.conversation-main-history').isVisible(),false);assert.equal(await message.isVisible(),false);assert.equal(await rail.isVisible(),true);if(label!=='能力库')assert.equal(await page.locator('.section-navigation').count(),0);await rail.getByRole('button',{name:'对话',exact:true}).click();await message.waitFor();assert.equal(await message.inputValue(),'区域切换保留草稿');await page.getByRole('tab',{name:'变更',exact:true}).waitFor();}
  await page.getByRole('button',{name:'收起右侧栏',exact:true}).click();checks.push('regions-replace-conversation-navigation-without-losing-draft-or-inspector');
  assert.equal(await sidebar.locator('.conversation-filter-heading').count(),0);assert.equal(await sidebar.getByRole('searchbox',{name:'搜索对话',exact:true}).isVisible(),false);
- await sidebar.getByRole('button',{name:'搜索',exact:true}).click();let directory=page.getByRole('dialog',{name:'全部会话',exact:true});await directory.waitFor();
+ await sidebar.getByRole('button',{name:'搜索对话',exact:true}).click();let directory=page.getByRole('dialog',{name:'全部会话',exact:true});await directory.waitFor();
  await directory.getByRole('button',{name:'已归档',exact:true}).click();await page.waitForFunction(()=>document.querySelector('.navigation-directory-list')?.getAttribute('aria-busy')==='false');
  assert.equal(await directory.getByRole('button',{name:'已归档',exact:true}).getAttribute('aria-pressed'),'true');await directory.getByRole('button',{name:/已归档回归样本/}).waitFor();assert.equal(await directory.locator('.navigation-directory-item').count(),1);await directory.getByRole('button',{name:'已删除',exact:true}).click();await directory.getByRole('button',{name:/已删除回归样本/}).waitFor();assert.equal(await directory.locator('.navigation-directory-item').count(),1);await directory.getByRole('button',{name:'最近',exact:true}).click();await directory.locator('.navigation-directory-item').first().waitFor();
  await directory.getByRole('searchbox',{name:'搜索完整会话历史',exact:true}).fill('发布前检查');await page.waitForTimeout(250);await directory.locator('.navigation-directory-item').first().waitFor();await shot('conversation-search');await page.keyboard.press('Escape');
- await rail.getByRole('button',{name:'对话',exact:true}).focus();await page.keyboard.press('Control+k');await directory.waitFor();await page.keyboard.press('Escape');checks.push('one-conversation-search-with-query-archive-delete-and-keyboard-entry');
+ await directory.waitFor({state:'detached'});await sidebar.getByRole('button',{name:'搜索对话',exact:true}).focus();await page.keyboard.press('Control+k');await page.waitForFunction(()=>sessionStorage.getItem('fixture-global-search-opened')==='true');assert.equal(await directory.count(),0);checks.push('one-conversation-search-with-query-archive-delete-and-keyboard-entry');
  const project=sidebar.getByRole('button',{name:'视频流程',exact:true});await project.click({button:'right'});let menu=page.getByRole('menu',{name:'项目操作 · 视频流程',exact:true});await menu.waitFor();
  await shot('project-menu-primary');
  await menu.getByRole('menuitem',{name:'分区',exact:true}).click();
@@ -58,6 +58,16 @@ try{
  checks.push('header-context-clamps-within-narrow-windows');
  await page.setViewportSize({width:1280,height:820});await page.evaluate(async()=>{const api=await import('/src/appearance/store.ts');api.updateAppearance({styleId:'graphite',colorMode:'dark',density:'compact'})});await page.evaluate(()=>new Promise(requestAnimationFrame));await shot('conversation-dark');await rail.getByRole('button',{name:'工作流',exact:true}).click();await rail.getByRole('button',{name:'对话',exact:true}).click();await message.waitFor();assert.equal(await message.inputValue(),'区域切换保留草稿');await noOverflow();checks.push('dark-theme-and-auxiliary-canvas-remain-clear');
  await page.goto('http://127.0.0.1:'+server.httpServer.address().port+'/scripts/fixtures/desktop-ui.html?product-preview&page=workflows',{timeout:120000});await page.getByRole('heading',{name:'工作流',exact:true}).waitFor();assert.equal(await page.locator('#shell-sidebar').isVisible(),true);assert.equal(await page.locator('#shell-sidebar .workflow-list-item').count(),2);await shot('workflow-with-regional-sidebar');
+ await page.getByText('还没有运行记录。', { exact: true }).waitFor();
+ assert.equal(await page.getByText('完成率', { exact: true }).count(), 0);
+ await page.locator('#shell-sidebar').getByRole('button', { name: /发布前检查/ }).first().click();
+ const recentRun = page.locator('.workflow-recent-runs > button');
+ await recentRun.waitFor();
+ await shot('workflow-recent-run');
+ await recentRun.click();
+ await page.locator('.workflow-run-live-stats').getByText('release-001', { exact: true }).waitFor();
+ checks.push('workflow-shows-real-empty-history-and-opens-its-exact-recent-run');
+
  const touch=await browser.newContext({viewport:{width:360,height:760},hasTouch:true,isMobile:true}),touchPage=await touch.newPage();await touchPage.goto(url,{timeout:120000});await touchPage.getByRole('textbox',{name:'消息',exact:true}).waitFor();await touchPage.getByRole('button',{name:'主导航',exact:true}).click();await touchPage.getByRole('button',{name:'项目操作 · 视频流程',exact:true}).click();await touchPage.getByRole('menuitem',{name:'管理项目',exact:true}).waitFor();await touchPage.screenshot({path:resolve(runtime.directory,'touch-project-menu.png')});await touch.close();checks.push('touch-fallback-retains-visible-row-action-entry');
  assert.deepEqual(errors,[]);assert.deepEqual(hashes(),before);writeFileSync(resolve(runtime.directory,'result.json'),JSON.stringify({kind:'real-components-fixture-backend',checks,geometry,errors,inputs:before},null,2));console.log(JSON.stringify({passed:true,groups:checks.length,evidence:runtime.directory}));
 }catch(error){await shot('failure').catch(()=>{});writeFileSync(resolve(runtime.directory,'failure.json'),JSON.stringify({error:String(error),checks,errors},null,2));throw error;}

@@ -1,4 +1,4 @@
-import { Fragment, useEffect, useMemo, useRef, useState } from 'react';
+import { Fragment, useMemo, useState } from 'react';
 import { ArrowUpRight, Check, Info, MoreHorizontal, PanelTop, Pin, PinOff, Search } from 'lucide-react';
 import type { PluginQuickAccessView } from '../services/agentApi';
 import type { PluginApplicationDefaults, PluginApplicationUsage } from '../pluginApplicationPreferences';
@@ -22,7 +22,6 @@ export function PluginApplicationsPage({
 }) {
   const [query, setQuery] = useState('');
   const sidebar = useSecondarySidebar();
-  const search = useRef<HTMLInputElement>(null);
   const visible = useMemo(() => {
     const needle = query.trim().toLocaleLowerCase('zh-CN');
     return applications.filter(app => [app.name, app.id, ...app.views.map(view => `${view.title} ${view.short_title}`)]
@@ -41,16 +40,6 @@ export function PluginApplicationsPage({
     sidebar?.close();
     void onOpen(view).catch(() => {});
   };
-  useEffect(() => {
-    if (!active) return;
-    const focus = (event: KeyboardEvent) => {
-      if (event.defaultPrevented || event.isComposing || event.shiftKey || event.altKey || !(event.ctrlKey || event.metaKey) || event.key.toLowerCase() !== 'f') return;
-      if (!search.current?.getClientRects().length || event.target instanceof Element && event.target.closest('input,textarea,[contenteditable="true"]')) return;
-      event.preventDefault(); search.current.focus();
-    };
-    window.addEventListener('keydown', focus);
-    return () => window.removeEventListener('keydown', focus);
-  }, [active]);
   const mark = (app: PluginApplication, size?: number) => <PluginApplicationMark mark={marks.get(app.id)!} size={size} />;
   const heading = <>
     <h2 title={activeViewTitle ? `${selected?.name} · ${activeViewTitle}` : undefined}>
@@ -66,7 +55,7 @@ export function PluginApplicationsPage({
     <SecondarySidebarPortal region="plugin-apps">
       <header className="region-sidebar-heading"><h1>插件应用</h1></header>
       <label className="region-sidebar-search"><Search size={15} aria-hidden="true" />
-        <input ref={search} type="search" aria-label="搜索插件应用" placeholder="搜索应用" value={query} onChange={event => setQuery(event.target.value)} />
+        <input type="search" aria-label="搜索插件应用" placeholder="搜索应用" value={query} onChange={event => setQuery(event.target.value)} />
       </label>
       <div className="plugin-application-groups" data-sidebar-scroll>
         {visible.map(app => <Fragment key={app.id}><div className="plugin-application-row" data-plugin-application={app.id}

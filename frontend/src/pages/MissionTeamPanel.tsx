@@ -358,7 +358,7 @@ function TaskExecutionEditor({ mission, task, onSaved }: {
 }
 
 type CollaborationTaskDetailProps = {
-  missionId: string; openAssignmentRevision?: number; onBack: () => void; onRefresh: () => Promise<void>;
+  missionId: string; initialMessageDraft?: string; onMessageDraftChange?: (message: string) => void; openAssignmentRevision?: number; onBack: () => void; onRefresh: () => Promise<void>;
   onMissionChanged?: (mission: MissionView) => void; relatedActivities?: AgentActivityItem[];
   onOpenWorkflowRun?: (runId: string) => void;
   resultTarget?: { missionView?: 'collaboration' | 'delivery'; missionTaskId?: string; resultSha256?: string };
@@ -369,7 +369,7 @@ export function CollaborationTaskDetail(props: CollaborationTaskDetailProps) {
   return <MissionWorkbenchDetail key={props.missionId} {...props} />;
 }
 
-function MissionWorkbenchDetail({ missionId, resultTarget, openAssignmentRevision = 0, onBack, backLabel = '返回任务列表',
+function MissionWorkbenchDetail({ missionId, initialMessageDraft = '', onMessageDraftChange, resultTarget, openAssignmentRevision = 0, onBack, backLabel = '返回任务列表',
   onRefresh, onMissionChanged, relatedActivities = [], onOpenWorkflowRun }: CollaborationTaskDetailProps) {
   const [tab, setDetailTab] = useState<'overview' | 'plan' | 'experts' | 'activity'>('overview');
   const [viewTab, setViewTab] = useState<MissionWorkbenchTab>(resultTarget?.missionView || (resultTarget?.missionTaskId || resultTarget?.resultSha256 ? 'delivery' : 'collaboration'));
@@ -435,7 +435,11 @@ function MissionWorkbenchDetail({ missionId, resultTarget, openAssignmentRevisio
   const tabsId = useId();
   const detailId = useId();
   const [graphVisited, setGraphVisited] = useState(false);
-  const [messageDraft, setMessageDraft] = useState('');
+  const [messageDraft, setDraft] = useState(initialMessageDraft);
+  const setMessageDraft = (message: string) => {
+    setDraft(message);
+    onMessageDraftChange?.(message);
+  };
   const conversationScroll = useRef(0);
   const [selection, setSelection] = useState<MissionTaskSelection | null>(null);
   const [focusChange, setFocusChange] = useState<{ id: string; revision: number } | null>(null);
@@ -842,7 +846,7 @@ function MissionWorkbenchDetail({ missionId, resultTarget, openAssignmentRevisio
       </header>      {error ? <p className="error" role="alert">{error}</p> : null}
       {!fresh ? <p className="mission-connection-status" role="status">{connectionFailed ? '连接中断' : '快照已过期'} · 保留上次记录，当前运行情况待核实。</p> : null}
       {notice ? <p role="status">{notice}</p> : null}
-      {headerFresh && (missionDeliveryUncertain(mission) || abandonedUnknown || nativeTakeover || pendingPlanChange || todo || mission.status === 'waiting' || mission.status === 'failed' || missionStalled(mission)) ? <div className="mission-current-action" role="status" aria-live="polite" aria-atomic="true">
+      {headerFresh && (progress.awaitingVerification > 0 || missionDeliveryUncertain(mission) || abandonedUnknown || nativeTakeover || pendingPlanChange || todo || mission.status === 'waiting' || mission.status === 'failed' || missionStalled(mission)) ? <div className="mission-current-action" role="status" aria-live="polite" aria-atomic="true">
         <div><strong>{abandonedUnknown ? '已放弃后续编排' : nativeTakeover ? '已登记人工接管' : pendingPlanChange ? pendingPlanChange.title : missionNextAction(mission, events, relatedActivities)}</strong>
           {pendingPlanChange ? <p>{pendingPlanChange.summary}{pendingPlanChange.description}</p> : null}{nativeTakeover ? <><p>后续编排已暂停，等待人工核对。</p><p>回执仍未知；原生停止与业务完成未证实，工作区占用保留。</p></> : abandonedUnknown ? <p>执行回执仍未知；原生停止与业务完成未证实，工作区占用保留。</p> : verificationExplanation ? <p>{verificationExplanation}</p> : ['waiting','failed'].includes(mission.status) || missionStalled(mission) ? <p>{wait?.budget_reason || (runtimeBlocked ? '命令环境需要处理；授权范围由你选择。' : '以当前快照为准，活动记录仅供追溯。')}</p> : null}</div>
         {nativeUnknown || abandonedUnknown || nativeTakeover ? <button type="button" className="btn btn-primary" onClick={()=>setNativeAttemptOpen(true)}>{abandonedUnknown ? '查看放弃收据' : nativeTakeover ? '查看接管收据' : '审阅未知执行'}</button>

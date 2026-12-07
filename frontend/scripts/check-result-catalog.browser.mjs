@@ -23,6 +23,11 @@ try {
   await lastArtifact.getByRole('button').first().click();
   await page.waitForFunction(() => document.activeElement?.getAttribute('data-artifact-id') === 'file-55');
   assert.equal(await page.locator('[data-artifact-id="file-55"]').getAttribute('data-artifact-sha256'), 'a'.repeat(64));
+  await page.getByText('已核对的交付文件 #55', { exact: true }).waitFor();
+  assert.deepEqual(await page.evaluate(() => window.resultFixture.stats.previews), [
+    { runId: 'result-run', artifactId: 'file-55', sha256: 'a'.repeat(64) },
+  ]);
+  await page.screenshot({ path: resolve(runtime.directory, 'verified-workflow-artifact-preview.png') });
   await page.locator('.app-history-back').click();
   await page.getByText('第 2 / 2 页', { exact: true }).waitFor();
   await page.waitForFunction(() => document.activeElement?.getAttribute('data-work-id')?.includes('file-55'));
@@ -40,6 +45,7 @@ try {
   assert.notEqual(await page.evaluate(() => document.activeElement?.getAttribute('data-artifact-id')), 'file-55');
   await page.evaluate(() => { window.resultFixture.control.artifactMode = 'missing'; window.resultFixture.navigate({ page: 'workflows', runId: 'result-run', artifactId: 'missing', artifactSha256: 'a'.repeat(64) }); });
   await page.getByText('此输出文件已不在当前运行记录中，保留来源信息供核对。', { exact: false }).waitFor();
+  assert.equal(await page.evaluate(() => window.resultFixture.stats.previews.length), 1);
   await page.evaluate(() => { window.resultFixture.control.artifactMode = 'current'; window.resultFixture.navigate({ page: 'workflows', runId: 'result-run', artifactId: 'file-55', artifactSha256: 'a'.repeat(64) }); });
   await page.waitForFunction(() => document.activeElement?.getAttribute('data-artifact-id') === 'file-55');
   checks.push('missing-or-changed-artifact-is-explicit-and-never-auto-reveals-or-substitutes');
@@ -113,7 +119,7 @@ try {
   await page.setViewportSize({ width: 360, height: 680 }); await page.locator('.main-content').evaluate(node => { node.scrollTop = 0; }); assert.equal(await page.evaluate(() => document.documentElement.scrollWidth > innerWidth), false);
   await page.screenshot({ path: resolve(runtime.directory, 'results-360.png') });
   assert.equal(await page.evaluate(() => window.resultFixture.stats.mutations), 0); assert.deepEqual(errors, []);
-  checks.push('six-theme-surfaces-compact-control-targets-360-no-overflow-and-zero-execution-or-file-reads');
+  checks.push('six-theme-surfaces-compact-controls-360-no-overflow-and-no-execution');
   writeFileSync(resolve(runtime.directory, 'result.json'), JSON.stringify({ passed: true, coverage: 'real-result-hook-shell-workflow-task-center-and-publication-components-fixture-no-production-execution', checks, matrix, errors }, null, 2));
   console.log(JSON.stringify({ passed: true, checks, evidence: runtime.directory }));
 } catch (error) { await page.screenshot({ path: resolve(runtime.directory, 'failure.png') }).catch(() => {}); writeFileSync(resolve(runtime.directory, 'failure.txt'), String(error) + '\n' + JSON.stringify({ checks, matrix, errors })); throw error; }

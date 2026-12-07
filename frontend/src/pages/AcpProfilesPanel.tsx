@@ -56,10 +56,20 @@ export function AcpProfilesPanel({ snapshot, busyAction, onSave, onSetEnabled, o
   const confirm = useConfirm();
   const directory = useExecutorDirectory();
   const advancedProfiles = useRef<HTMLDetailsElement>(null);
-  function openAdvancedProfiles() {
+  function openAdvancedProfiles(instance?: string) {
     if (!advancedProfiles.current) return;
     advancedProfiles.current.open = true;
-    advancedProfiles.current.querySelector('summary')?.focus();
+    const profile = instance && advancedProfiles.current.querySelector<HTMLElement>(
+      '[data-executor-profile="' + CSS.escape(instance) + '"]'
+    );
+    if (profile) {
+      const edit = profile.querySelector<HTMLButtonElement>('[data-executor-edit]:not(:disabled)');
+      if (!edit) profile.tabIndex = -1;
+      (edit ?? profile).focus({ preventScroll: true });
+      profile.scrollIntoView({ block: 'nearest' });
+    } else {
+      advancedProfiles.current.querySelector('summary')?.focus();
+    }
   }
   const [draft, setDraft] = useState<ProfileDraft | null>(null);
   const [error, setError] = useState('');
@@ -409,7 +419,7 @@ export function AcpProfilesPanel({ snapshot, busyAction, onSave, onSetEnabled, o
             const installation = acpInstallationView(profile, providerStatus(profile.provider_id));
             const command = formatCommand(profile.executable, profile.args);
             const rowBusy = savingDraft || pending === `row:${profile.provider_id}` || probePending === profile.provider_id;
-            return <article className="ai-client-row acp-profile-row" key={profile.provider_id}>
+            return <article className="ai-client-row acp-profile-row" key={profile.provider_id} data-executor-profile={profile.provider_id}>
               <div className="ai-client-icon code"><Bot size={18} /></div>
               <div className="ai-client-copy">
                 <strong>{profile.display_name}</strong>
@@ -418,7 +428,7 @@ export function AcpProfilesPanel({ snapshot, busyAction, onSave, onSetEnabled, o
               </div>
               <Pill kind={status.tone}>{status.label}</Pill>
               <div className="ai-client-registration-actions">
-                <button className="btn" aria-label={`编辑 ${profile.display_name}`} disabled={rowBusy} onClick={() => editProfile(profile)}><Pencil size={15} />编辑</button>
+                <button className="btn" data-executor-edit aria-label={`编辑 ${profile.display_name}`} disabled={rowBusy} onClick={() => editProfile(profile)}><Pencil size={15} />编辑</button>
                 <button className="btn" aria-label={profile.enabled ? `停用 ${profile.display_name}` : `启用 ${profile.display_name}`} disabled={rowBusy} onClick={() => void runRowAction(profile.provider_id, () => onSetEnabled(profile.provider_id, !profile.enabled))}><Power size={15} />{profile.enabled ? '停用' : '启用'}</button>
               <button className="btn ai-row-remove" aria-label={`删除 ${profile.display_name}`} disabled={rowBusy} onClick={() => { void confirm({ title: `删除客户端「${profile.display_name}」？`, description: '移除后，工作流不能再选它执行。', confirmText: '删除' }).then(accepted => { if (accepted) void runRowAction(profile.provider_id, () => onRemove(profile.provider_id)); }); }}><Trash2 size={15} />删除</button>
               </div>

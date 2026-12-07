@@ -36,6 +36,7 @@ import { locateConversationRequest, type ConversationActionTarget } from '../wor
 import { conversationWorkStatus, type ConversationWorkSnapshot } from '../work/conversationActions';
 import type { NavigationTarget } from '../types';
 import { ConversationPermissionMenu, executionAccessLabel, isConversationAccess } from './ConversationPermissionMenu';
+import { executorSettingsField } from './aiConnectionsTabs';
 import { executorInstallGuide, executorStateLabel, WorkBuddySetup } from './ExecutorSetup';
 import { useExecutorDirectory } from '../services/executorDirectory';
 import type { ExecutorSwitchHandoff, ExecutorSwitchPreview, ExecutorSwitchRecovery, ExecutorSwitchSelection } from '../services/managedSessions';
@@ -315,7 +316,7 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
       : opencodeSelectionReady ? '' : executorStateLabel[opencodeInstanceStatus.state]
     : opencodeProfiles.project !== projectId || opencodeProfiles.state === 'loading' ? '正在读取 OpenCode 配置…'
     : opencodeProfiles.state === 'error' ? 'OpenCode 配置读取失败，请在运行配置中重试。'
-    : !opencodeProfiles.items.length ? '没有找到 OpenCode，请到「AI 与执行器 → 执行器」检查。'
+    : !opencodeProfiles.items.length ? '没有找到 OpenCode，请到「设置 → 执行器」检查。'
     : !opencodeProfile ? '所选配置不存在或不再是 OpenCode 原生配置，请核对后主动选择。'
     : !opencodeProfile.enabled ? '所选配置已停用，请启用或主动选择其他配置。' : '';
   const [drafts, setDrafts] = useState(initialUiState.drafts);
@@ -3761,9 +3762,13 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
     : firstSwitchRequest || executorReceipt ? '请先核对切换请求。'
     : !scopedStatus ? '正在读取执行器状态…'
     : !executorOptions?.available || !executorTargets.length ? '此会话暂不支持切换执行器。' : '';
-  function openExecutorSettings() {
-    void agentApi.openSettingsWindow('ai', undefined, undefined, 'acp', 'model-runtime')
+  function openExecutorSettingsFor(target: ManagedProvider | undefined, instance?: string) {
+    void agentApi.openSettingsWindow('ai', undefined, undefined, 'acp', executorSettingsField(target, instance))
       .catch(reason => setIssue(managedError(reason)));
+  }
+  function openExecutorSettings() {
+    openExecutorSettingsFor(composerProvider || provider,
+      selected ? executorOptions?.pending?.runtime_instance_id ?? executorBinding?.instance.instance_id : opencodeInstance);
   }
   function executorChoices(close: () => void) {
     if (!selected || !composerProvider) return null;
@@ -3783,7 +3788,7 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
       {!choices.includes('acp.workbuddy') && workBuddy && workBuddy.state !== 'ready' && !sidePane
         ? <button type="button" onClick={() => {
           close();
-          openExecutorSettings();
+          openExecutorSettingsFor('acp.workbuddy');
         }}><ExecutorLogo provider="acp.workbuddy" /><span>设置 WorkBuddy Code CLI</span></button> : null}
       {executorReason ? <p role="status">{executorReason}</p> : null}
       {executorIssue && executorIssue.session === selectedId ? <p role="alert">{executorIssue.message}</p> : null}
@@ -4216,7 +4221,8 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
   const turnFailureStatus = showTurnFailure ? <section className="conversation-composer-status needs-attention conversation-turn-recovery" aria-label="本轮失败">
     <span role="status"><CircleAlert size={14} aria-hidden="true" />{retryCandidate && retryChoice === retryCandidate.key
       ? '已有草稿，可以把原消息追加到末尾。' : turnFailureMessage}</span>
-    {retryCandidate && !selectedDeleted ? <>
+    {nativeAuthRequired && !selectedDeleted ? <button type="button" className="btn btn-quiet"
+      onClick={openExecutorSettings}>管理执行器</button> : retryCandidate && !selectedDeleted ? <>
       <button type="button" className="btn btn-quiet" disabled={Boolean(busy)} onClick={() => {
         if (retryChoice === retryCandidate.key) void editFailedMessage(true);
         else if (canRetryTextTurn) void retryTextTurn();
@@ -4384,7 +4390,8 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
     const issueText = code ? managedError(code).message : '';
     const explanation = item.turn_id ? issueText || '回复失败'
       : issueText || (item.had_attachments ? '消息未发送，请重新添加附件' : '消息未发送');
-    const setup = item.execution?.provider === 'acp.workbuddy' || selected?.runtime_provider === 'acp.workbuddy';
+    const recoveryProvider = item.execution?.provider || selected?.runtime_provider;
+    const setup = Boolean(recoveryProvider && recoveryProvider !== 'himind.builtin');
     const needsLogin = Boolean(code?.includes('AUTH_REQUIRED'));
     const chooseModel = Boolean(code && /MODEL_UNAVAILABLE|MODEL_UNCONFIRMED/.test(code));
     const retry = !needsLogin && !chooseModel && canRetryUndeliveredItem(item);
@@ -4397,7 +4404,8 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
       {item.image_recoverable ? <button type="button" className="btn btn-quiet"
         disabled={Boolean(busy || imageBusy || imageDraftBlocksSend || pendingDelivery || selectedImage || selectedGrant || queueNeedsReconciliation)}
         onClick={() => edit(true)}>{code === 'CODEX_IMAGE_INPUT_UNSUPPORTED' ? '换识图模型' : '编辑图文消息'}</button>
-        : needsLogin && setup ? <button type="button" className="btn btn-quiet" onClick={openExecutorSettings}>管理执行器</button>
+        : needsLogin && setup ? <button type="button" className="btn btn-quiet"
+          onClick={() => openExecutorSettingsFor(recoveryProvider, item.execution?.instance ?? undefined)}>管理执行器</button>
         : chooseModel && !busy && !pendingDelivery ? <button type="button" className="btn btn-quiet" onClick={() => {
           const picker = draftInput.current?.form?.querySelector<HTMLDetailsElement>('.conversation-composer-model-menu');
           if (picker) { picker.open = true; picker.querySelector('summary')?.focus({ preventScroll: true }); }
@@ -5403,8 +5411,8 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
             </div> : draftExecutor && !draftExecutorReady && !createSettings && (draftExecutor.state === 'missing' || draftExecutor.state === 'repair' || draftExecutor.state === 'disabled') ? <div className="conversation-executor-setup">
               <button type="button" className="btn" onClick={() => {
                 const guide = draftExecutor.state === 'missing' ? executorInstallGuide[draftExecutor.provider_id] : undefined;
-                const open = guide ? agentApi.openExternalUrl(guide) : agentApi.openSettingsWindow('ai', undefined, undefined, 'acp', 'model-runtime');
-                void open.catch(reason => setIssue(managedError(reason)));
+                if (guide) void agentApi.openExternalUrl(guide).catch(reason => setIssue(managedError(reason)));
+                else openExecutorSettingsFor(draftExecutor.provider_id, opencodeInstance);
               }}>{draftExecutor.state === 'missing' && executorInstallGuide[draftExecutor.provider_id] ? '安装指南' : '管理执行器'}</button>
             </div> : null}
             {createSettings && !compact ? <div ref={createSettingsPanel} className="workspace-conversations-create" id={createSettingsId} role="region" aria-label="OpenCode 运行配置" onBlur={event => {
