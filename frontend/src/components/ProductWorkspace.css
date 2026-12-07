@@ -241,6 +241,7 @@ body:has(.product-workspace .builtin-ai-main > .quick-access-bar) > .conversatio
 .product-workspace .app-history-back:focus-visible { outline: 2px solid var(--color-accent); outline-offset: -2px; }
 @media (max-width: 420px) { .product-workspace .app-menu-bar[data-navigation-history="true"] .app-menu-group { display: none; } }
 .product-workspace .app-inbox-count { min-width: 16px; text-align: center; font-variant-numeric: tabular-nums; }
+.product-workspace .app-inbox-dot { width: 7px; height: 7px; border-radius: 50%; background: var(--conversation-accent); }
 @media (max-width: 760px) { .product-workspace .product-inbox-label { display: none; } }
 .product-workspace .app-status-chip:not(.running) { color: var(--conversation-muted); }
 .product-workspace .app-status-chip:hover { background: var(--conversation-neutral); color: var(--conversation-text); }

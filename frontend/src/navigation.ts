@@ -85,7 +85,7 @@ export function pageLabel(page: PageKey) {
       'builtin-ai': 'AI 对话',
       work: '工作',
       tasks: '协作任务',
-      inbox: '待处理',
+      inbox: '收件箱',
       approvals: '审批',
       dashboard: '运行状态',
       ai: 'AI 连接',

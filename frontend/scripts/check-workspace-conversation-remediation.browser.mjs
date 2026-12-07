@@ -38,7 +38,8 @@ async function dialogGeometry(page, width, theme) {
     assert.ok(Math.abs(measured.head[side] - measured.body[side]) <= 1, 'header and body content edges align');
     assert.ok(Math.abs(measured.footer[side] - measured.body[side]) <= 1, 'footer and body content edges align');
   }
-  assert.equal(measured.body.paddingLeft, 16); assert.equal(measured.body.paddingRight, 16);
+  const padding = width <= 560 ? 16 : 20;
+  assert.equal(measured.body.paddingLeft, padding); assert.equal(measured.body.paddingRight, padding);
   assert.equal(measured.documentWidth, width);
   assert.ok(measured.body.scrollWidth <= measured.body.clientWidth + 1);
   for (const control of measured.controls) assert.ok(control.hit && control.left >= 0 && control.right <= width);
@@ -71,7 +72,7 @@ try {
       await page.getByRole('button', { name: '我的项目', exact: true }).waitFor();
       assert.equal(await page.getByRole('button', { name: '我的项目', exact: true }).getAttribute('aria-current'), 'location');
     } else assert.equal(await page.getByRole('combobox', { name: '项目', exact: true }).inputValue(), 'new-project');
-    if (width <= 560) await page.getByLabel('项目与目录', { exact: true }).click();
+    await page.getByRole('button', { name: '项目与目录', exact: true }).click();
     assert.equal(await page.getByRole('combobox', { name: '对话目录', exact: true }).inputValue(), 'C:/新目录/我的项目');
     assert.equal(await page.evaluate(() => sessionStorage.getItem('fixture-last-create-input')), null, 'opening a folder never starts an executor');
     checks.push(`direct-folder-create-and-cancel-${width}`);
@@ -85,6 +86,7 @@ try {
   await page.locator('.conversation-project-menu').getByRole('button', { name: '打开文件夹', exact: true }).click();
   await page.getByRole('textbox', { name: '消息', exact: true }).waitFor();
   assert.equal(await page.getByRole('dialog').count(), 0);
+  await page.getByRole('button', { name: '项目与目录', exact: true }).click();
   assert.match(await page.getByRole('combobox', { name: '对话目录' }).inputValue(), /已有子目录$/);
   assert.equal(await page.evaluate(() => sessionStorage.getItem('fixture-register-input')), null);
   checks.push('registered-folder-reuses-project-without-duplicate');
@@ -241,37 +243,22 @@ try {
     const context = await browser.newContext({ viewport: { width, height: 900 } });
     const page = await context.newPage();
     await page.goto(base + '?shell-entry');
-    const main = page.getByRole('navigation', { name: '主导航', exact: true });
-    const navigationDrawer = page.getByRole('dialog', { name: '主导航', exact: true });
-    const openNavigation = async () => {
-      await page.getByRole('button', { name: '主导航', exact: true }).click();
-      await navigationDrawer.waitFor();
-    };
-    await openNavigation();
-    assert.equal(await main.getByRole('button').count(), 4);
-    await navigationDrawer.getByRole('button', { name: '工作', exact: true }).click();
-    for (const [primary, group, labels] of [
-      ['工作', '工作导航', ['最近工作', '对话', '协作任务', '交付物', '微信']],
-      ['自动化', '自动化导航', ['工作流', '定时计划']],
-      ['扩展', '扩展导航', ['能力库', '市场', '开发工作区']],
-    ]) {
-      if (width === 320) await openNavigation();
-      await main.getByRole('button', { name: primary, exact: true }).click();
-      const tabs = page.getByRole('navigation', { name: group, exact: true });
-      assert.deepEqual(await tabs.getByRole('button').allTextContents(), labels);
-      for (const label of labels) {
-        await tabs.getByRole('button', { name: label, exact: true }).click();
-        assert.equal(await tabs.getByRole('button', { name: label, exact: true }).getAttribute('aria-current'), 'page');
-        if (width === 320) await openNavigation();
-        assert.equal(await main.getByRole('button', { name: primary, exact: true }).getAttribute('aria-current'), 'page');
-        if (width === 320) await page.keyboard.press('Escape');
-      }
-      assert.equal(await page.evaluate(() => document.documentElement.scrollWidth), width);
+    const rail = page.getByRole('navigation', { name: '全局区域', exact: true });
+    assert.deepEqual(await rail.locator('.global-rail-core button').evaluateAll(buttons => buttons.map(button => button.getAttribute('aria-label'))), ['对话', '定时任务', '工作流']);
+    const sidebar = page.getByRole('navigation', { name: '会话导航', exact: true });
+    if (!await sidebar.isVisible()) await page.getByRole('button', { name: '主导航', exact: true }).click();
+    assert.deepEqual(await sidebar.getByRole('button').evaluateAll(buttons => buttons.map(button => button.querySelector('span')?.textContent)), ['新对话', '搜索对话']);
+    if (width === 320) await page.keyboard.press('Escape');
+    await rail.getByRole('button', { name: '更多入口', exact: true }).click();
+    for (const label of ['最近工作', '协作任务', '交付物', '微信', '能力库', '市场', '开发工作区']) {
+      assert.equal(await page.getByRole('menuitem', { name: label, exact: true }).count(), 1);
     }
+    await page.keyboard.press('Escape');
+    assert.equal(await page.evaluate(() => document.documentElement.scrollWidth), width);
     await page.screenshot({ path: resolve(evidence, `navigation-groups-${width}.png`) });
-    await page.getByRole('button', { name: /^待处理，/ }).click();
-    assert.equal(await page.getByRole('button', { name: /^待处理，/ }).getAttribute('aria-current'), 'page');
-    checks.push(`four-primary-items-all-context-destinations-and-global-inbox-${width}`);
+    await page.getByRole('button', { name: /^收件箱，待处理 / }).click();
+    assert.equal(await page.getByRole('button', { name: /^收件箱，待处理 / }).getAttribute('aria-current'), 'page');
+    checks.push(`persistent-rail-conversation-controls-and-global-inbox-${width}`);
     await context.close();
   }
   assert.deepEqual(errors, []);

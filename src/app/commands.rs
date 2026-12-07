@@ -7081,10 +7081,18 @@ pub(crate) async fn invoke_plugin_view_capability(
             {
                 return Err("插件视图未声明实时消息管理入口".into());
             }
-            return crate::channels::stream::supervisor::invoke(
-                &gateway, &plugin.id, &view.id, input,
-            )
-            .map_err(|error| error.to_string());
+            let mark_read = input["operation"] == "read_message" && input["mark_read"] == true;
+            let result =
+                crate::channels::stream::supervisor::invoke(&gateway, &plugin.id, &view.id, input)
+                    .map_err(|error| error.to_string());
+            if mark_read && result.is_ok() {
+                let _ = app.emit_to(
+                    tauri::EventTarget::webview("main"),
+                    crate::channels::stream::supervisor::desktop_inbox::UI_REFRESH_EVENT,
+                    (),
+                );
+            }
+            return result;
         }
         if capability_id == super::personal_workbench::ENTRY {
             if !view

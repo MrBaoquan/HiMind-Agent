@@ -1,5 +1,7 @@
 //! Single document, two containers. All native mutations run off the event loop.
 use crate::capability::plugin::{PluginRegistryItem, PluginViewContribution, PluginViewMode};
+use crate::channels::stream::supervisor::desktop_inbox::{self, Destination, Location};
+use crate::store::local_runs::desktop_im_inbox::UnreadSummary;
 use serde::{Deserialize, Serialize};
 use std::{
     collections::HashMap,
@@ -25,6 +27,10 @@ struct Instance {
 }
 static INSTANCES: OnceLock<Mutex<HashMap<String, Instance>>> = OnceLock::new();
 static OPERATION: Mutex<()> = Mutex::new(());
+static INBOX_LOCATIONS: OnceLock<Mutex<HashMap<String, Location>>> = OnceLock::new();
+fn inbox_locations() -> &'static Mutex<HashMap<String, Location>> {
+    INBOX_LOCATIONS.get_or_init(Mutex::default)
+}
 fn instances() -> &'static Mutex<HashMap<String, Instance>> {
     INSTANCES.get_or_init(Mutex::default)
 }
@@ -663,6 +669,102 @@ pub(crate) async fn plugin_view_host(
         .await
         .map_err(|e| e.to_string())?
 }
+
+#[derive(Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
+pub(crate) enum InboxRequest {
+    Unread,
+    Messages {
+        before: Option<i64>,
+    },
+    Outcomes,
+    Open {
+        request_id: String,
+        destination: Destination,
+    },
+}
+
+#[tauri::command]
+pub(crate) async fn desktop_im_inbox(
+    view: Webview,
+    app: AppHandle,
+    request: InboxRequest,
+) -> Result<serde_json::Value, String> {
+    if !trusted_main(&view) {
+        return Err("PLUGIN_VIEW_IDENTITY".into());
+    }
+    tauri::async_runtime::spawn_blocking(move || {
+        let encode = |error: Box<dyn std::error::Error>| error.to_string();
+        match request {
+            InboxRequest::Unread => {
+                let summary: UnreadSummary = desktop_inbox::unread().map_err(encode)?;
+                serde_json::to_value(summary).map_err(|error| error.to_string())
+            }
+            InboxRequest::Messages { before } => {
+                let page = desktop_inbox::page(before).map_err(encode)?;
+                serde_json::to_value(page).map_err(|error| error.to_string())
+            }
+            InboxRequest::Outcomes => {
+                let outcomes = desktop_inbox::outcomes().map_err(encode)?;
+                serde_json::to_value(outcomes).map_err(|error| error.to_string())
+            }
+            InboxRequest::Open {
+                request_id,
+                destination,
+            } => {
+                let (owner, view_id, location) =
+                    desktop_inbox::locate(&request_id, destination).map_err(encode)?;
+                let _operation = OPERATION.try_lock().map_err(|_| "PLUGIN_VIEW_BUSY")?;
+                let state = open(&app, &owner, &view_id, None, None)?;
+                let label = super::ui::plugin_view_window_label(&owner, &view_id);
+                let document = webview(&app, &get(&state.instance_id)?)?;
+                // The view explicitly claims the location, including on a cold open.
+                // The eval is a wake-up and carries no account, message or draft data.
+                if !document.url().is_ok_and(|url| {
+                    super::plugin_view_shell::matches_view(&label, &url, &owner, &view_id)
+                }) {
+                    return Err("PLUGIN_VIEW_IDENTITY".into());
+                }
+                inbox_locations().lock().unwrap().insert(label, location);
+                document
+                    .eval("window.dispatchEvent(new Event('himind:inbox-location'))")
+                    .map_err(|error| error.to_string())?;
+                if state.presentation == PluginViewMode::Embedded {
+                    let _ = app.emit_to(
+                        tauri::EventTarget::webview("main"),
+                        "plugin-view-host-activate",
+                        &state,
+                    );
+                }
+                Ok(serde_json::Value::Null)
+            }
+        }
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
+#[tauri::command]
+pub(crate) async fn take_desktop_im_location(view: Webview) -> Result<Option<Location>, String> {
+    let label = view.label().to_owned();
+    let url = view.url().map_err(|_| "PLUGIN_VIEW_IDENTITY")?;
+    tauri::async_runtime::spawn_blocking(move || {
+        let (owner, contribution) = identity_from_document(&label, &url)?;
+        let Some(location) = inbox_locations().lock().unwrap().remove(&label) else {
+            return Ok(None);
+        };
+        let (expected_owner, expected_view, location) =
+            desktop_inbox::locate(&location.request_id, location.destination)
+                .map_err(|error| error.to_string())?;
+        if owner.id != expected_owner || contribution.id != expected_view {
+            return Err("PLUGIN_VIEW_IDENTITY".into());
+        }
+        Ok(Some(location))
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
 #[tauri::command]
 pub(crate) async fn plugin_view_self(
     view: Webview,

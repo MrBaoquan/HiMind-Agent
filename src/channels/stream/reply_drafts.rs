@@ -44,6 +44,13 @@ impl Draft {
     pub(super) fn ready_for_review(&self) -> bool {
         self.state == "draft"
     }
+
+    pub(super) fn needs_review(&self) -> bool {
+        matches!(
+            self.state.as_str(),
+            "draft" | "product_reply" | "manual_review"
+        )
+    }
 }
 
 fn hash(value: &impl Serialize) -> Result<String> {

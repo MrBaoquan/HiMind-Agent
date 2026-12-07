@@ -11,6 +11,7 @@ use crate::store::{
     atomic_file,
     local_runs::{channel_records::ChannelReceiverLease, LocalRunLedger},
 };
+use fs4::fs_std::FileExt;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -23,6 +24,9 @@ use std::process::{Child, Stdio};
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
+
+#[path = "desktop_inbox.rs"]
+pub(crate) mod desktop_inbox;
 
 pub(crate) const ENTRY: &str = "host.channel.stream.v1";
 const SUBJECT: &str = "channel.receiver.scope";
@@ -110,6 +114,8 @@ enum Request {
     ReadMessage {
         id: String,
         request_id: String,
+        #[serde(default)]
+        mark_read: bool,
     },
     WorkflowConfigure {
         id: String,
@@ -135,6 +141,19 @@ fn subscriptions(path: &Path) -> Result<BTreeMap<String, Subscription>> {
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(BTreeMap::new()),
         Err(error) => Err(error.into()),
     }
+}
+
+// Receive and organize under the same revision fence, concurrently. The
+// exclusive configure/enable/disable path still waits for authorized writes.
+fn read_policy(path: &Path) -> Result<fs::File> {
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(atomic_file::lock_path(path))?;
+    FileExt::lock_shared(&file)?;
+    Ok(file)
 }
 
 fn save(path: &Path, records: &BTreeMap<String, Subscription>) -> Result<()> {
@@ -268,7 +287,14 @@ pub(crate) fn invoke(
         return reply_replay::run(&owner, &replay_id, step);
     }
     let path = subscriptions_path();
-    let _lock = atomic_file::lock(&path)?;
+    // The file is replaced atomically. Only subscription writers serialize;
+    // reading a message must not queue behind receiver or approval writes.
+    let _lock = match &request {
+        Request::Configure { .. } | Request::Enable { .. } | Request::Disable { .. } => {
+            Some(atomic_file::lock(&path)?)
+        }
+        _ => None,
+    };
     let mut records = subscriptions(&path)?;
     match request {
         Request::Configure {
@@ -447,22 +473,45 @@ pub(crate) fn invoke(
             Ok(json!({"kind":kind, "organization_id":scope.organization_id,
                 "account_id":scope.account_id, "message":message}))
         }
-        Request::ReadMessage { id, request_id } => {
+        Request::ReadMessage {
+            id,
+            request_id,
+            mark_read,
+        } => {
             let record = owned(&records, &id, &owner)?;
             let ledger = LocalRunLedger::open_default()?;
             let (kind, mut message) = ledger
                 .channel_stream_entry(&id, &request_id)?
                 .ok_or("CHANNEL_STREAM_MESSAGE_NOT_FOUND")?;
-            if !record.contract.scopes.iter().any(|scope| {
-                scope.kind == kind && scope.allows(&message.conversation_id, &message.sender_id)
-            }) {
-                return Err("CHANNEL_STREAM_SCOPE_CHANGED".into());
-            }
+            let scope = record
+                .contract
+                .scopes
+                .iter()
+                .find(|scope| {
+                    scope.kind == kind && scope.allows(&message.conversation_id, &message.sender_id)
+                })
+                .ok_or("CHANNEL_STREAM_SCOPE_CHANGED")?;
+            let draft = reply_drafts::projection(
+                &ledger,
+                &owner,
+                &record.contract.connector_id,
+                scope,
+                &message,
+            )?;
             message
                 .text
                 .truncate(message.text.floor_char_boundary(24_000));
             message.quote = None;
             let workflow_runs = workflows::message_status(&ledger, &owner, &id, kind, &message)?;
+            if mark_read && record.enabled {
+                let _policy = read_policy(&path)?;
+                ensure_current(&path, record)?;
+                ledger.mark_desktop_im_read(&desktop_inbox::scope(record, scope)?, &request_id)?;
+            }
+            let mut message = serde_json::to_value(message)?;
+            if let Some(draft) = draft {
+                message["response_draft"] = serde_json::to_value(draft)?;
+            }
             Ok(json!({"kind":kind,"message":message,"workflow_runs":workflow_runs}))
         }
         Request::WorkflowConfigure { id, rule } => {
@@ -808,7 +857,7 @@ fn organize_pending(
         }
         return Ok(());
     }
-    let _policy = atomic_file::lock(path)?;
+    let _policy = read_policy(path)?;
     ensure_current(path, record)?;
     if event.conversation_kind != scope.kind || !scope.account_wide() {
         return finish(ChannelInboxOutcome::Ignored);
@@ -834,6 +883,7 @@ fn organize_pending(
         false,
         Some(&check),
     )?;
+    ensure_current(path, record)?;
     finish(ChannelInboxOutcome::Completed)
 }
 
@@ -986,7 +1036,7 @@ fn run(path: &Path, record: &Subscription) -> Result<()> {
             }
             match receive.recv_timeout(TICK) {
                 Ok((index, Some(line))) => {
-                    let _policy = atomic_file::lock(path)?;
+                    let _policy = read_policy(path)?;
                     ensure_current(path, record)?;
                     let lease = lease
                         .lock()
