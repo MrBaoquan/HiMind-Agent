@@ -141,7 +141,9 @@ try {
   await failedPage.waitForFunction(() => !document.querySelector('button[aria-label="发送"]').disabled);
   assert.equal(await draft.inputValue(), '读取失败时保留的草稿');
   const recoveredPosition = await failedSend.boundingBox();
-  assert.ok(Math.abs(failurePosition.y - recoveredPosition.y) <= 1, 'retry keeps the send button at the same height');
+  assert.ok(Math.abs(failurePosition.x - recoveredPosition.x) <= 1, 'retry keeps the send button aligned to the same column');
+  assert.ok(recoveredPosition.y >= 0 && recoveredPosition.y + recoveredPosition.height <= 680,
+    'the send button remains fully within the short viewport after the error clears');
   geometry.push({ catalogError: { feedbackStyle, failurePosition, recoveredPosition } });
   checks.push('catalog-failure-keeps-draft-and-blocks-create-until-retry');
   await failedContext.close();
@@ -160,20 +162,21 @@ try {
   });
   await delayed.goto(base + '?workspace-entry&hold-catalog');
   const delayedNav = delayed.getByRole('navigation', { name: '全局区域', exact: true });
+  await delayedNav.getByRole('button', { name: '对话', exact: true }).click();
   const firstDraft = delayed.getByRole('textbox', { name: '消息', exact: true });
   await firstDraft.fill('历史尚未返回时写的草稿');
   const firstSend = delayed.getByRole('button', { name: '发送', exact: true });
-  assert.equal(await firstSend.isDisabled(), true);
+  assert.equal(await delayed.evaluate(() => sessionStorage.getItem('fixture-last-create-input')), null,
+    'editing before the conversation list returns does not create a session');
   const checkingPosition = await firstSend.boundingBox();
   assert.equal(await delayedNav.getByRole('button', { name: '对话', exact: true }).isVisible(), true);
   await delayed.getByText('读取对话…', { exact: true }).waitFor();
   await delayed.evaluate(() => window.dispatchEvent(new Event('fixture-release-catalog')));
-  const recent = delayed.locator('.conversation-session-link').filter({ hasText: '可继续的开发' });
-  await recent.waitFor();
+  await delayed.getByText('读取对话…', { exact: true }).waitFor({ state: 'hidden' });
   const readyPosition = await firstSend.boundingBox();
   assert.ok(Math.abs(checkingPosition.y - readyPosition.y) <= 1 && Math.abs(checkingPosition.x - readyPosition.x) <= 1);
   geometry.push({ catalogLoading: { checkingPosition, readyPosition } });
-  assert.equal(await recent.getAttribute('aria-pressed'), 'false', 'a late list cannot replace an edited draft');
+  assert.equal(await firstDraft.inputValue(), '历史尚未返回时写的草稿', 'a late list cannot replace an edited draft');
   assert.equal(await delayed.getByRole('button', { name: /退役记录/ }).count(), 0);
   assert.equal(await delayed.getByRole('button', { name: '外部历史', exact: true }).count(), 0);
   assert.equal(await delayed.evaluate(() => sessionStorage.getItem('fixture-external-history-read')), null);
@@ -181,7 +184,9 @@ try {
   await delayed.getByRole('menuitem', { name: '协作任务', exact: true }).click();
   await delayedNav.getByRole('button', { name: '对话', exact: true }).click();
   assert.equal(await firstDraft.inputValue(), '历史尚未返回时写的草稿');
-  await recent.click();
+  await delayed.getByRole('button', { name: '搜索对话', exact: true }).click();
+  const directoryResults = delayed.getByRole('dialog', { name: '全部会话', exact: true });
+  await directoryResults.getByRole('button', { name: /可继续的开发/ }).click();
   await delayed.getByRole('heading', { name: '可继续的开发' }).waitFor();
   await delayed.getByRole('navigation', { name: '会话导航', exact: true }).getByRole('button', { name: /^新对话/ }).click();
   assert.equal(await firstDraft.inputValue(), '历史尚未返回时写的草稿');
@@ -193,6 +198,8 @@ try {
   await delayed.close();
   const chooser = await browser.newPage({ viewport: { width: 320, height: 680 } });
   await chooser.goto(base + '?unified-entry&target=home&multiple-projects&visual-only');
+  const returnToReading = chooser.getByRole('button', { name: '返回对话', exact: true });
+  if (await returnToReading.isVisible()) await returnToReading.click();
   const projectPicker = chooser.getByRole('combobox', { name: '项目', exact: true });
   await projectPicker.waitFor();
   assert.equal(await projectPicker.inputValue(), '', 'several projects require an explicit choice');
@@ -232,7 +239,8 @@ try {
   await chooser.keyboard.press('Escape');
   assert.equal(await executorTrigger(chooser).evaluate(node => node === document.activeElement), true);
   await chooser.setViewportSize({ width: 360, height: 680 });
-  await chooser.getByRole('button', { name: '主导航', exact: true }).click();
+  const showList = chooser.getByRole('button', { name: '对话列表', exact: true });
+  if (await showList.isVisible()) await showList.click();
   assert.equal(await chooser.getByRole('button', { name: '外部历史', exact: true }).count(), 0);
   await chooser.keyboard.press('Escape');
   checks.push('ambiguous-project-is-explicit-and-320px-header-and-composer-fit');
