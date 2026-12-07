@@ -2070,7 +2070,7 @@ fn require_direct_risk_acknowledgement(
 /// 回退到当前 profile 的持久化端口，并确认该端口确实由 HiMind 网关监听。
 ///
 /// **调用方不得持有 `ai_registry` 租约**：网关解析请求路由时会反向申请同一把跨进程
-/// 锁，持锁探测会把自己锁到 2 秒超时，最终误报“本机推理网关未启动”。
+/// 锁，持锁探测会等待到超时，最终误报“本机推理网关未启动”。
 fn local_gateway_url(options: &Options) -> Option<String> {
     if let Some(url) = crate::app::inference_gateway::url() {
         return Some(url);
@@ -2078,7 +2078,9 @@ fn local_gateway_url(options: &Options) -> Option<String> {
     let port = crate::app::inference_gateway::configured_port(&options.state_path);
     let url = format!("http://127.0.0.1:{port}");
     let client = reqwest::blocking::Client::builder()
-        .timeout(Duration::from_secs(2))
+        // This is always a direct local check. System proxies must not handle it.
+        .no_proxy()
+        .timeout(Duration::from_secs(5))
         .build()
         .ok()?;
     let response = client
@@ -11526,7 +11528,7 @@ mod tests {
     }
 
     /// 模拟生产网关：每个请求先申请 `ai_registry` 租约来解析绑定，再回答。
-    /// 这样只要调用方持锁探测，就会稳定复现 2 秒超时。
+    /// 这样只要调用方持锁探测，就会稳定复现探测超时。
     struct LockingGateway {
         port: u16,
         stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
@@ -11565,6 +11567,7 @@ mod tests {
 
         fn serve(stream: &mut std::net::TcpStream) {
             use std::io::{Read, Write};
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
             let mut request = Vec::new();
             let mut chunk = [0u8; 1024];
             while !request.windows(4).any(|window| window == b"\r\n\r\n") {
