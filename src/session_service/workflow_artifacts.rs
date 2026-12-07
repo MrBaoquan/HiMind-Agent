@@ -101,6 +101,21 @@ pub(super) fn preview_format(path: &Path, bytes: Vec<u8>) -> Result<Value> {
     Ok(json!({ "kind": kind, "text": text }))
 }
 
+pub(crate) fn preview_verified_artifact(
+    artifact: &crate::workflow::WorkflowArtifactVerification,
+) -> Result<Value> {
+    let path = crate::workflow::artifact_path(&artifact.uri)
+        .ok_or("SESSION_ARTIFACT_SOURCE_UNAVAILABLE")?;
+    let size =
+        usize::try_from(artifact.size_bytes).map_err(|_| "SESSION_ARTIFACT_PREVIEW_TOO_LARGE")?;
+    if size > MAX_DOCUMENT_BYTES {
+        return Err("SESSION_ARTIFACT_PREVIEW_TOO_LARGE".into());
+    }
+    let bytes = crate::scheduler::candidate::read_frozen_artifact(&path, &artifact.sha256, size)
+        .map_err(|_| "SESSION_ARTIFACT_SOURCE_CHANGED")?;
+    preview_format(&path, bytes)
+}
+
 fn scoped_workspace(reference: &SessionRuntimeReference) -> Result<PathBuf> {
     let workspace = reference
         .workspace_ref
@@ -310,20 +325,7 @@ pub(crate) fn invoke(
                 })
                 .ok_or("SESSION_ARTIFACT_VERIFICATION_FAILED")?;
             if operation == "artifact.preview" {
-                let path = crate::workflow::artifact_path(&verified_artifact.uri)
-                    .ok_or("SESSION_ARTIFACT_SOURCE_UNAVAILABLE")?;
-                let size = usize::try_from(verified_artifact.size_bytes)
-                    .map_err(|_| "SESSION_ARTIFACT_PREVIEW_TOO_LARGE")?;
-                if size > MAX_DOCUMENT_BYTES {
-                    return Err("SESSION_ARTIFACT_PREVIEW_TOO_LARGE".into());
-                }
-                let bytes = crate::scheduler::candidate::read_frozen_artifact(
-                    &path,
-                    &artifact.sha256,
-                    size,
-                )
-                .map_err(|_| "SESSION_ARTIFACT_SOURCE_CHANGED")?;
-                return preview_format(&path, bytes);
+                return preview_verified_artifact(verified_artifact);
             }
             Ok(json!({"run_id":artifact.run_id, "artifact_id":artifact.artifact_id}))
         }

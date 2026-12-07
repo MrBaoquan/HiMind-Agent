@@ -10,7 +10,7 @@ for (const [code, message] of [
   ['DEEPSEEK_HARNESS_EXECUTION_ACCESS_UNAVAILABLE', 'Harness 不支持所选权限，请核对权限模式后新建对话。'],
   ['DEEPSEEK_HARNESS_WORKSPACE_WRITE_BUSY', '有其他任务正在修改此工作区，消息未发送。请稍后再试。'],
   ['CODEX_WORKSPACE_WRITE_BUSY', '有其他任务正在修改此工作区，消息未发送。请稍后再试。'],
-  ['OPENCODE_PROFILE_UNAVAILABLE', '所选 OpenCode 配置不可用，请到「AI 连接 → 运行环境」核对。'],
+  ['OPENCODE_PROFILE_UNAVAILABLE', '所选 OpenCode 配置不可用，请到「设置 → 执行器」核对。'],
   ['SESSION_EXECUTOR_INSTANCE_INVALID', '执行器配置标识无效，请刷新配置后重新选择。'],
   ['SESSION_EXECUTOR_INSTANCE_UNSUPPORTED', '此执行器暂不支持所选配置实例，请重新选择。'],
   ['SESSION_EXECUTOR_INSTANCE_IMMUTABLE', '已有对话的执行器实例不能切换，请按所需配置新建对话。'],

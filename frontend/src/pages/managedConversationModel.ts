@@ -172,7 +172,7 @@ export function managedError(reason: unknown): { message: string; detail: string
     ['SESSION_COMMAND_CATALOG_UNAVAILABLE', '暂时无法读取执行器指令。'],
     ['SESSION_COMMAND_INVALID', '请核对指令名称和参数。'],
     ['SESSION_COMPACTION_NO_HISTORY', '发送一条消息并等它完成后，即可压缩上下文。'],
-    ['OPENCODE_PROFILE_UNAVAILABLE', '所选 OpenCode 配置不可用，请到「AI 与执行器 → 执行器」核对。'],
+    ['OPENCODE_PROFILE_UNAVAILABLE', '所选 OpenCode 配置不可用，请到「设置 → 执行器」核对。'],
     ['SESSION_EXECUTOR_INSTANCE_INVALID', '执行器配置标识无效，请刷新配置后重新选择。'],
     ['SESSION_EXECUTOR_INSTANCE_UNSUPPORTED', '此执行器暂不支持所选配置实例，请重新选择。'],
     ['SESSION_EXECUTOR_INSTANCE_IMMUTABLE', '已有对话的执行器实例不能切换，请按所需配置新建对话。'],

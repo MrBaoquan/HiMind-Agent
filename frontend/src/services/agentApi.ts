@@ -4430,6 +4430,8 @@ export const agentApi = {
     removeWorkflowDevelopment: (packageId: string) => invoke<Record<string, unknown> | null>('remove_workflow_development', { packageId }),
     workflowRun: (runId: string) => invoke<WorkflowRunSnapshot>('get_workflow_run', { runId }),
     verifyWorkflowRun: (runId: string) => invoke<WorkflowRunVerification>('verify_workflow_run', { runId }),
+    previewWorkflowArtifact: (runId: string, artifactId: string, sha256: string) =>
+        invoke<import('./managedSessions').ManagedArtifactPreview>('preview_workflow_artifact', { runId, artifactId, sha256 }),
     revealWorkflowArtifact: (runId: string, artifactId: string) => invoke<void>('reveal_workflow_artifact', { runId, artifactId }),
     approveWorkflowStep: (runId: string, stepId: string) => invoke<WorkflowLocalRun>('approve_workflow_step', { runId, stepId }),
     rejectWorkflowStep: (runId: string, stepId: string) => invoke<WorkflowLocalRun>('reject_workflow_step', { runId, stepId }),

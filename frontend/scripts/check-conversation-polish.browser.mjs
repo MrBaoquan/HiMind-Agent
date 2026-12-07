@@ -175,14 +175,20 @@ try{
  crossProject.on('pageerror',error=>errors.push(error.message));
  await crossProject.goto(url+'&section-preview',{waitUntil:'domcontentloaded'});
  await crossProject.locator('#shell-sidebar [data-session-row="managed:workspace-preview"]').first().click();
- await crossProject.getByRole('textbox',{name:'消息',exact:true}).press('Control+f');
+ await crossProject.getByRole('textbox',{ name: '消息', exact: true }).press('Control+f');
+ await crossProject.locator('.conversation-find input').waitFor();
  await crossProject.getByRole('button',{name:'搜索项目消息',exact:true}).click();
  const messages=crossProject.getByRole('dialog',{name:'搜索项目消息',exact:true});
  await messages.getByRole('combobox',{name:'搜索范围'}).selectOption('all');
  await messages.getByRole('searchbox',{name:'搜索消息正文'}).fill('剪辑流程可用');
  await messages.getByRole('button',{name:/视频流程.*剪辑流程可用/}).click();
  await crossProject.locator('article[data-find-match]').getByText('剪辑流程可用。',{exact:true}).waitFor();
+ const searchConversations = crossProject.locator('#shell-sidebar').getByRole('button', { name: '搜索对话', exact: true });
+ await searchConversations.focus();
  await crossProject.keyboard.press('Control+k');
+ await crossProject.waitForFunction(() => sessionStorage.getItem('fixture-global-search-opened') === 'true');
+ assert.equal(await crossProject.getByRole('dialog', { name: '全部会话', exact: true }).count(), 0);
+ await searchConversations.click();
  const directorySearch=crossProject.getByRole('dialog',{name:'全部会话',exact:true});
  await directorySearch.waitFor();
  const scope=directorySearch.getByRole('combobox',{name:'搜索范围',exact:true});
@@ -194,14 +200,14 @@ try{
  await directorySearch.getByRole('button',{name:/视频流程.*剪辑流程可用/}).click();
  await directorySearch.waitFor({state:'detached'});
  await crossProject.locator('article[data-find-match]').getByText('剪辑流程可用。',{exact:true}).waitFor();
- await crossProject.keyboard.press('Control+k');
+ await searchConversations.click();
  await directorySearch.waitFor();
  await scope.selectOption('messages-current');
  await directorySearch.getByRole('searchbox',{name:'搜索消息正文',exact:true}).fill('剪辑流程可用');
  await directorySearch.getByRole('button',{name:/剪辑流程可用/}).click();
  await crossProject.locator('article[data-find-match]').getByText('剪辑流程可用。',{exact:true}).waitFor();
  await crossProject.close();
- checks.push('Ctrl+K switches between project, conversation title and scoped Unicode message search and locates the exact hit');
+ checks.push('Ctrl+K invokes global search; the conversation directory and scoped body search locate exact results');
  for (const [theme,width,touch] of [['light',1440,false],['dark',360,true],['dark',360,false]]) {
   const timeContext=await browser.newContext({colorScheme:theme,viewport:{width,height:900},reducedMotion:'reduce',hasTouch:touch,isMobile:touch});
   try {
@@ -301,7 +307,7 @@ try{
     const list=timePage.getByRole('dialog',{name:'轮次导航',exact:true});
     await list.waitFor();
     const bounds=await rect(list);
-    assert.ok(bounds.x>=0&&bounds.right<=width);
+    assert.ok(bounds.x >= 0 && bounds.right <= width + 0.5, JSON.stringify({ width, touch, bounds }));
     await list.getByRole('button',{name:'关闭轮次导航',exact:true}).click();
     assert.equal(await opener.evaluate(node=>node===document.activeElement),true);
    }

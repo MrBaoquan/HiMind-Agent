@@ -339,6 +339,7 @@ function AgentApp() {
   const conversationAlerts = useNavigationPreference(CONVERSATION_ALERTS_KEY, normalizeConversationAlerts);
   const seenConversationAlerts = useRef<Set<string> | null>(null);
   const taskListContext = useRef<TaskListContext>(EMPTY_TASK_CONTEXT);
+  const missionDrafts = useRef(new Map<string, string>());
   const [returnToTasks, setReturnToTasks] = useState(false);
   const [approvalHistoryOnly, setApprovalHistoryOnly] = useState(false);
   const [returnToProjectActivity, setReturnToProjectActivity] = useState(false);
@@ -2505,6 +2506,7 @@ function AgentApp() {
     // 按钮不必为此多转一圈。
     if (page === 'ai') return <AiConnectionsPage
       initialTab={aiConnectionsTab}
+      separateSections={isSettingsWindow}
       addServiceRequest={settingsFieldRequest?.id === 'conversation-add-service' ? settingsFieldRequest.revision : undefined}
       onTabChange={setAiConnectionsTab}
       identity={dashboardIdentity}
@@ -2648,6 +2650,7 @@ function AgentApp() {
       onReturnToProjectActivity={returnToProjectActivity ? () => { setReturnToProjectActivity(false); navigate('workspaces'); } : undefined}
       missionCatalog={missionCatalog}
       initialContext={taskListContext.current}
+      missionDrafts={missionDrafts.current}
       onContextChange={saveTaskListContext}
       onMissionSelectionChange={saveTaskMission}
       onOpenRuntimeStatus={() => openSettingsWindow('settings', 'diagnostics', 'status')}
@@ -3203,7 +3206,7 @@ function AgentApp() {
 
   if (isSettingsWindow) {
     const settingsPanel: SettingsWindowPanel = page === 'ai' ? 'ai' : 'settings';
-    const activeRailKey = settingsRailKey(settingsPanel, settingsSection);
+    const activeRailKey = settingsRailKey(settingsPanel, settingsSection, aiConnectionsTab);
     return (
       <SettingsWindow
         activeKey={activeRailKey}
@@ -3213,7 +3216,8 @@ function AgentApp() {
           const next = settingsRailNavigation(key);
           if (next.section) setSettingsSection(next.section);
           setSettingsTab(field?.tab ?? next.tab);
-          if (field?.aiTab) setAiConnectionsTab(field.aiTab);
+          const aiTab = field?.aiTab ?? next.aiTab;
+          if (aiTab) setAiConnectionsTab(aiTab);
           setPage(next.panel);
         }}
       >

@@ -1,3 +1,4 @@
+import { useGlobalSearchShortcut } from '/src/search/useGlobalSearchShortcut';
 // Browser-only UI fixture. Never used as production or native-runtime evidence.
 import { createRoot } from 'react-dom/client';
 import { useConversationAutoArchive } from '../../src/pages/useConversationAutoArchive';
@@ -1536,6 +1537,8 @@ function ConversationShellFixture() {
     return () => window.removeEventListener('fixture-advance-sidebar-state', advance);
   }, [sidebarState]);
   const [page, setPage] = useState<PageKey>(new URLSearchParams(location.search).has('work-entry') ? 'work' : new URLSearchParams(location.search).has('workspace-entry') ? 'workspaces' : 'builtin-ai');
+  const openGlobalSearch = () => sessionStorage.setItem('fixture-global-search-opened', 'true');
+  useGlobalSearchShortcut(true, openGlobalSearch);
   const [target, setTarget] = useState<Extract<BuiltinAiWorkspaceTarget, { kind: 'project' }> | null>(
     new URLSearchParams(location.search).get('target') === 'home' ? null
       : { kind: 'project', projectId: 'fixture-project', name: fixtureProjectName, path: fixturePaths[0].path },
@@ -1559,7 +1562,7 @@ function ConversationShellFixture() {
     <Shell currentPage={page} approvalCount={0} workflowApprovalCount={0} identity={null} dashboardEnabled={false} agentVersion="fixture"
       updateBusy={false} currentTask={null} activeRunCount={0}
       quickPluginViews={[{ plugin_id: 'fixture', view_id: 'tools', plugin_name: '示例工具', title: '打开示例', icon: 'wrench' } as never]}
-      onNavigate={navigate} onOpenSearch={() => { sessionStorage.setItem('fixture-global-search-opened', 'true'); }} onOpenBuiltinAi={() => navigate('builtin-ai')} onOpenDashboard={() => navigate('dashboard')}
+      onNavigate={navigate} onOpenSearch={openGlobalSearch} onOpenBuiltinAi={() => navigate('builtin-ai')} onOpenDashboard={() => navigate('dashboard')}
       onOpenSettings={() => navigate('settings')} onOpenPluginView={() => {}} onCheckUpdate={() => {}} onOpenAgentDirectory={() => {}} onQuit={() => {}}>
       <div className={`builtin-ai-page-host ${page === 'builtin-ai' ? 'active' : 'inactive'}`}>
         <BuiltinAiPage active={page === 'builtin-ai'} conversationStates={sidebarSnapshot} workspaceRequestRevision={revision} newConversationRequest={newConversationRequest} workspaceTarget={target} onManageProject={() => navigate('workspaces')} onLocationChange={recordConversationLocation} />

@@ -2,6 +2,7 @@ import { useRef, useState } from 'react';
 import { Download, ExternalLink, LogIn, RotateCw, Settings2 } from 'lucide-react';
 import { agentApi, type ExecutorInstallation, type ExecutorDirectoryEntry, type ExecutorSetupAction, type ExecutorState } from '../services/agentApi';
 import { managedProviderNames } from '../services/managedProviders';
+import { executorSettingsField } from './aiConnectionsTabs';
 import { ExecutorLogo } from './ConversationToolbarMenu';
 
 export const executorStateLabel: Record<ExecutorState, string> = {
@@ -33,6 +34,22 @@ const setupFailures: Record<string, string> = {
   WORKBUDDY_INSTALLATION_CHANGED: '程序或账号配置刚发生变化，请重新检查。',
   WORKBUDDY_CONFIG_DIRECTORY_UNAVAILABLE: '登录目录不可用，请检查运行配置。',
 };
+
+const discoveryReasons: Record<string, string> = {
+  ...setupFailures,
+  WORKBUDDY_PROFILE_UNAVAILABLE: '本机未发现 WorkBuddy Code CLI。',
+  WORKBUDDY_DISABLED: '此执行器已在本机配置中停用。',
+  WORKBUDDY_PROFILE_INVALID: '已保存的 WorkBuddy 配置无法读取。',
+  WORKBUDDY_RUNTIME_UNAVAILABLE: '找不到配置中的 WorkBuddy 程序。',
+  WORKBUDDY_RELEASE_UNSUPPORTED: '本机 WorkBuddy 版本与当前 ACP 接入不兼容。',
+  OPENCODE_RUNTIME_UNAVAILABLE: '找不到此实例的 OpenCode 程序。',
+  OPENCODE_PROFILE_INVALID: '此实例的配置无法读取。',
+  OPENCODE_PROFILE_UNAVAILABLE: '此实例的配置已移除或当前不可用。',
+};
+
+function ExecutorReason({ reason }: { reason?: string }) {
+  return reason ? <small title={reason}>{discoveryReasons[reason] ?? reason}</small> : null;
+}
 
 export function WorkBuddySetup({ installation, onChanged, onManage }: {
   installation: ExecutorInstallation;
@@ -86,18 +103,22 @@ export function WorkBuddySetup({ installation, onChanged, onManage }: {
 export function ExecutorDirectoryRow({ entry, onChanged, onManage }: {
   entry: ExecutorDirectoryEntry;
   onChanged: () => void;
-  onManage: () => void;
+  onManage: (instance?: string) => void;
 }) {
   const [failed, setFailed] = useState(false);
   const guide = executorInstallGuide[entry.provider_id];
   const details = entry.instances?.length ? entry.instances : [];
   const workBuddy = entry.provider_id === 'acp.workbuddy';
-  const status = workBuddy && entry.state === 'sign_in' ? 'CLI 待登录' : executorStateLabel[entry.state];
-  return <article className="executor-directory-row">
+  const status = entry.state === 'ready' ? '可对话'
+    : entry.state === 'installed' ? '已发现 · 对话状态待确认'
+    : workBuddy && entry.state === 'sign_in' ? 'CLI 待登录' : executorStateLabel[entry.state];
+  const stateReason = entry.reason && entry.state !== 'installed' && entry.state !== 'ready' ? entry.reason : '';
+  return <article className="executor-directory-row" data-setting={executorSettingsField(entry.provider_id)}>
     <div className="executor-directory-mark"><ExecutorLogo provider={entry.provider_id} /></div>
     <div className="executor-directory-copy">
       <strong>{managedProviderNames[entry.provider_id]}</strong>
       <small>{[status, entry.source && sourceLabel[entry.source], entry.version].filter(Boolean).join(' · ')}</small>
+      <ExecutorReason reason={stateReason} />
       {workBuddy ? <details className="executor-instance-details">
         <summary>命令行说明</summary>
         <div>
@@ -108,15 +129,18 @@ export function ExecutorDirectoryRow({ entry, onChanged, onManage }: {
           }}><ExternalLink size={14} aria-hidden="true" />官方文档</button>
         </div>
       </details> : null}
-      {details.some(item => item.configured_executable || item.reason || details.length > 1) ? <details className="executor-instance-details">
+      {details.length ? <details className="executor-instance-details">
         <summary>配置详情</summary>
-        {details.map(item => <div key={item.instance_id}>
+        {details.map(item => <div key={item.instance_id} data-setting={executorSettingsField(entry.provider_id, item.instance_id)}>
           <strong>{item.label} · {executorStateLabel[item.state]}</strong>
           {item.resolved_executable ? <small title={item.resolved_executable}>{item.resolved_executable}</small> : null}
           {item.configured_executable && item.configured_executable !== item.resolved_executable
             ? <small title={item.configured_executable}>配置路径　{item.configured_executable}</small> : null}
           {item.configured_version ? <small>配置版本　{item.configured_version}</small> : null}
-          {item.state === 'repair' && item.reason ? <small>{item.reason}</small> : null}
+          <ExecutorReason reason={item.reason} />
+          {['repair', 'disabled', 'missing'].includes(item.state) ? <button type="button" className="btn" onClick={() => onManage(item.instance_id)}>
+            <Settings2 size={14} aria-hidden="true" />运行配置
+          </button> : null}
         </div>)}
       </details> : null}
     </div>
@@ -125,7 +149,7 @@ export function ExecutorDirectoryRow({ entry, onChanged, onManage }: {
       : entry.state === 'missing' && guide ? <button type="button" className="btn" onClick={() => {
         void agentApi.openExternalUrl(guide).catch(() => setFailed(true));
       }}><ExternalLink size={14} aria-hidden="true" />安装指南</button>
-        : ['repair', 'disabled'].includes(entry.state) ? <button type="button" className="btn" onClick={onManage}>
+        : ['repair', 'disabled', 'incompatible'].includes(entry.state) ? <button type="button" className="btn" onClick={() => onManage()}>
           <Settings2 size={14} aria-hidden="true" />管理配置
         </button> : null}
     {failed ? <small role="alert">无法打开安装指南。</small> : null}

@@ -24,8 +24,8 @@ const groups = [...railModel.matchAll(/label: '([^']+)',\s*items: \[([\s\S]*?)\]
   .map(match => ({ label: match[1], items: (match[2].match(/key: '/g) || []).length }));
 const railKeys = [...railModel.matchAll(/key: '([^']+)'/g)].map(m => m[1]);
 const totalItems = groups.reduce((sum, group) => sum + group.items, 0);
-assert.equal(groups.length, 4, '设置目录必须保持四组职责');
-assert.equal(totalItems, 12, '十二个直接入口应全部可发现');
+assert.equal(groups.length, 5, '模型与工具具有单独分组');
+assert.equal(totalItems, 14, '一级设置入口保持可发现');
 for (const group of groups) assert.ok(group.items >= 2 && group.items <= 4, group.label);
 assert.equal(new Set(railKeys).size, railKeys.length, '设置左栏key不能重复');
 
@@ -167,9 +167,10 @@ const aiTabs = readFrontend(join('src', 'pages', 'aiConnectionsTabs.ts'));
 const aiProviders = readFrontend(join('src', 'pages', 'AiProvidersPanel.tsx'));
 const aiTools = readFrontend(join('src', 'pages', 'AiToolsPanel.tsx'));
 const builtinAi = readFrontend(join('src', 'pages', 'BuiltinAiPage.tsx'));
-assert.ok(aiTabs.includes("services: 'AI 服务'"), 'aiConnectionsTabs 必须声明「AI 服务」这个页签标签');
+assert.ok(aiTabs.includes("services: '模型服务'"), '模型服务名称应在路由、页面和搜索中一致');
 assert.ok(aiTabs.includes("routes: '能力路由'"), 'aiConnectionsTabs 必须声明「能力路由」这个页签标签');
-assert.ok(/<PageHeader title="AI 与执行器" description=\{AI_CONNECTIONS_DESCRIPTION\}/.test(aiPage), 'AI 连接页头要带说明，与其他设置面板一致');
+for (const key of ['executors', 'model-services', 'tool-integrations']) assert.ok(railKeys.includes(key));
+assert.ok(/title=\{separateSections \? sectionTitle/.test(aiPage), '设置窗显示当前一级分类名称');
 assert.ok(!/<iframe|startBuiltinAiSession|builtinAiRuntimeInstallationStatus/.test(builtinAi) && /BuiltinAiProjectConversations/.test(builtinAi), '对话页只挂载统一会话，不恢复旧内置工作台');
 assert.ok(!/media\.[a-z]/.test(aiProviders), '用户可见文案里不能出现 media.* 这类内部能力 ID');
 assert.ok(/hasUsableSource/.test(aiTools) && aiTools.includes('由 Agent 提供模型（可选）'), '「模型」接线没有 Agent 来源时说明可选接入');

@@ -12,7 +12,7 @@ import { restoreNavigationFocus } from '/src/components/navigationReturnFocus';
 import { artifactHash, registry, workflows, run, workflow, links, mission, delivery } from './result-catalog-data';
 import '/src/appearance/bootstrap';
 import '/styles.css';
-const noop = () => {}, stats = { links: 0, workflowRefresh: 0, publication: [], concurrent: 0, maximum: 0, mutations: 0 };
+const noop = () => {}, stats = { links: 0, workflowRefresh: 0, publication: [], concurrent: 0, maximum: 0, mutations: 0, previews: [] };
 const control = { linkFailure: false, publicationFailure: false, deliveryMismatch: false, artifactMode: 'current' };
 const forbidden = async () => { stats.mutations++; throw new Error('Read-only result fixture cannot execute or preview'); };
 agentApi.workResultLinks = async () => { stats.links++; if (control.linkFailure) throw new Error('offline-links'); return structuredClone(links); };
@@ -25,6 +25,11 @@ agentApi.missionScheduledDelivery = async id => {
 };
 agentApi.missionSnapshot = async id => ({ mission: mission(id), events: [], cursor: 0 });
 agentApi.readMissionScheduledDeliveryArtifact = forbidden;
+agentApi.previewWorkflowArtifact = async (runId, artifactId, sha256) => {
+  stats.previews.push({ runId, artifactId, sha256 });
+  if (runId !== 'result-run' || artifactId !== 'file-55' || sha256 !== artifactHash) throw Error('SESSION_ARTIFACT_SOURCE_CHANGED');
+  return { kind: 'markdown', text: '已核对的交付文件 #55' };
+};
 const loadRun = async id => ({ run: { ...run, run_id: id, artifacts: control.artifactMode === 'missing' ? [] : run.artifacts.map(item => ({ ...item, sha256: control.artifactMode === 'changed' ? 'b'.repeat(64) : artifactHash })) }, workflow, events: [], projections: [], interaction: null });
 const workflowProps = { snapshot: workflows, mode: 'runs', loading: false, error: '', onRefresh: noop, onLoadRun: loadRun, onLoadPresets: async () => ({ presets: [] }), ...Object.fromEntries(['onVerify', 'onRevealArtifact', 'onApprove', 'onReject', 'onResume', 'onCancel', 'onStart', 'onPreflight', 'onSaveCredentialFile', 'onSaveCredentialSecret', 'onInstallLocal', 'onSetEnabled', 'onRemove', 'onRemoveDevelopment', 'onPickDirectory', 'onSavePreset', 'onDeletePreset'].map(name => [name, forbidden])), onOpenExtensions: noop, onScheduleWorkflow: noop };
 function App() {

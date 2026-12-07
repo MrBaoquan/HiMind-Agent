@@ -1,6 +1,6 @@
-import { Bell, Cable, Database, KeyRound, MessagesSquare, Monitor, PlugZap, Power, ShieldAlert, Stethoscope, Wrench, type LucideIcon } from 'lucide-react';
-import { AI_CONNECTIONS_DESCRIPTION } from './pages/aiConnectionsTabs';
-import { settingsSectionTabs } from './settingsRoutes';
+import { Bell, Cable, Database, Layers3, Terminal, KeyRound, MessagesSquare, Monitor, PlugZap, Power, ShieldAlert, Stethoscope, Wrench, type LucideIcon } from 'lucide-react';
+import { AI_CONNECTIONS_TAB_LABELS } from './pages/aiConnectionsTabs';
+import { isSettingsSection, settingsSectionTabs } from './settingsRoutes';
 import type { SettingsRailKey, SettingsSection, SettingsWindowPanel } from './settingsRoutes';
 import type { SettingsSearchResult } from './settingsCatalog';
 export * from './settingsRoutes';
@@ -20,9 +20,13 @@ export const SETTINGS_RAIL_GROUPS: Array<{ label: string; items: SettingsRailIte
   ] },
   { label: '账号与接入', items: [
     { key: 'accounts', label: '账号与凭据', description: '管理本机需要的账号和凭据。', keywords: ['himind', '工作台', '内网', 'svn', 'git', 'github', '凭据', '登录', '授权'], icon: KeyRound, panel: 'settings' },
-    { key: 'ai', label: 'AI 与执行器', description: AI_CONNECTIONS_DESCRIPTION, keywords: ['ai', 'AI 连接', 'mcp', '模型', '服务', '运行环境', '执行环境', '客户端', 'acp'], icon: Cable, panel: 'ai' },
     { key: 'channels', label: '消息通道', description: '管理接收消息和发送通知的连接。', keywords: ['微信', '个人消息', 'Webhook', '钉钉', '飞书', '通知地址'], icon: MessagesSquare, panel: 'settings' },
     { key: 'connectors', label: '工作流连接器', description: '', keywords: ['连接器', '连接器凭据', '本机连接器'], icon: PlugZap, panel: 'settings' },
+  ] },
+  { label: '模型与工具', items: [
+    { key: 'executors', label: AI_CONNECTIONS_TAB_LABELS.acp, description: '', keywords: ['Codex', 'Claude Code', 'OpenCode', 'DeepSeek Harness', 'WorkBuddy', 'ACP', '登录', '安装'], icon: Terminal, panel: 'ai' },
+    { key: 'model-services', label: AI_CONNECTIONS_TAB_LABELS.services, description: '', keywords: ['AI 服务', '模型供应商', '网关', '能力路由'], icon: Layers3, panel: 'ai' },
+    { key: 'tool-integrations', label: AI_CONNECTIONS_TAB_LABELS.mcp, description: '', keywords: ['MCP', '客户端接入', 'Codex 工具'], icon: Cable, panel: 'ai' },
   ] },
   { label: '执行与权限', items: [
     { key: 'automation', label: '远程任务', description: '作用于当前账号发给这台电脑的工作台任务。', keywords: ['接受远程任务', '远程接收', '工作台任务', '访问范围', '执行工具'], icon: Monitor, panel: 'settings' },
@@ -49,8 +53,8 @@ export function settingsRailItemMatch(item: SettingsRailItem, query: string): { 
 }
 export function settingsSearchPath(field: SettingsSearchResult) {
   const item = RAIL_ITEMS.find(item => item.key === field.key);
-  const tab = field.key === 'ai' ? ({ mcp: '工具接入', services: '模型服务', gateway: '模型网关', routes: '能力路由', acp: '执行器' }[field.aiTab || 'mcp'])
-    : field.tab ? settingsSectionTabs(field.key).find(tab => tab.key === field.tab)?.label : '';
+  const tab = field.aiTab ? AI_CONNECTIONS_TAB_LABELS[field.aiTab]
+    : field.tab && isSettingsSection(field.key) ? settingsSectionTabs(field.key).find(tab => tab.key === field.tab)?.label : '';
   return [item?.label, tab].filter(Boolean).filter((value, index, all) => all.indexOf(value) === index).join(' / ');
 }
 export function splitSettingsRailLabel(label: string, query: string): Array<{ text: string; hit: boolean }> {

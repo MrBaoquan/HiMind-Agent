@@ -1,3 +1,4 @@
+import { WorkflowArtifactPreview } from './WorkflowArtifactPreview';
 import { useSecondarySidebar } from '../components/SecondarySidebarContext';
 import { ExtensionSearch, useExtensionSearch } from '../components/ExtensionSearch';
 import { useEffect, useMemo, useRef, useState } from 'react';
@@ -687,6 +688,12 @@ export function WorkflowsPage({ active = true, snapshot, runtimeProfiles = [], m
     [selectedWorkflowId, requestedWorkflowId, filteredWorkflows],
   );
   const selectedWorkflowGraph = useMemo(() => (selectedWorkflow ? buildWorkflowGraph(selectedWorkflow.package) : null), [selectedWorkflow]);
+  const recentWorkflowRuns = useMemo(() => {
+    if (!selectedWorkflow) return [];
+    return runs.filter(item => item.workflow_id === selectedWorkflow.package.id)
+      .sort((left, right) => toEpochSeconds(right.run.updated_at) - toEpochSeconds(left.run.updated_at))
+      .slice(0, 4);
+  }, [runs, selectedWorkflow]);
 
   useEffect(() => {
     if (!selectedWorkflowId && filteredWorkflows[0]) setSelectedWorkflowId(filteredWorkflows[0].package.id);
@@ -2013,6 +2020,9 @@ export function WorkflowsPage({ active = true, snapshot, runtimeProfiles = [], m
                         <FileText size={14} />
                         <span><strong>{artifact.name}</strong><small>{formatBytes(artifact.size_bytes)} · SHA-256 <code title={artifact.sha256}>{artifact.sha256.slice(0, 12)}</code></small></span>
                         <button type="button" className="btn btn-icon" title="在文件夹中显示" aria-label={`在文件夹中显示 ${artifact.name}`} disabled={Boolean(actionBusy)} onClick={() => void onRevealArtifact(runDetail.run.run_id, artifact.artifact_id)}><FolderOpen size={14} /></button>
+                        <WorkflowArtifactPreview key={[runDetail.run.run_id, artifact.artifact_id, artifact.sha256, contextRevision].join(':')}
+                          runId={runDetail.run.run_id} artifact={artifact}
+                          defaultOpen={artifactAnchor.found && artifact.artifact_id === initialArtifactId} />
                       </div>
                     ))}
                     {!runDetail.run.artifacts.length ? <div className="workflow-start-empty">当前还没有输出文件。</div> : null}
@@ -2125,18 +2135,6 @@ export function WorkflowsPage({ active = true, snapshot, runtimeProfiles = [], m
               {!managementOnly ? <>
               <div className="workflow-section">
                 <div className="workflow-section-title">
-                  <strong>运行指标</strong>
-                  <span>共 {selectedWorkflow.metrics.terminal_runs} 次已结束运行</span>
-                </div>
-                <div className="workflow-meta-grid">
-                  <div><span>完成率</span><strong>{Math.round(selectedWorkflow.metrics.completion_rate * 100)}%</strong></div>
-                  <div><span>平均耗时</span><strong>{formatDuration(selectedWorkflow.metrics.average_duration_seconds)}</strong></div>
-                  <div><span>返工次数</span><strong>{selectedWorkflow.metrics.rework_runs}</strong></div>
-                  <div><span>人工介入</span><strong>{selectedWorkflow.metrics.approval_count + selectedWorkflow.metrics.feedback_wait_count}</strong></div>
-                </div>
-              </div>
-              <div className="workflow-section">
-                <div className="workflow-section-title">
                   <strong>启动方案</strong>
                   <div className="workflow-section-tools">
                     {presets.length ? <span>{presets.length} 套</span> : null}
@@ -2208,6 +2206,39 @@ export function WorkflowsPage({ active = true, snapshot, runtimeProfiles = [], m
                   </div>
                 ) : null}
               </div>
+              <section className="workflow-section">
+                <div className="workflow-section-title"><strong>最近运行</strong></div>
+                {recentWorkflowRuns.length ? <div className="workflow-run-list workflow-recent-runs">
+                  {recentWorkflowRuns.map(({ run, current_step_title }) => <button type="button" key={run.run_id}
+                    disabled={mode !== 'runs' && !onOpenRun} onClick={() => {
+                      if (mode !== 'runs') {
+                        onOpenRun?.(run.run_id);
+                        return;
+                      }
+                      setPageTab('runs');
+                      setRunWorkflowFilter(selectedWorkflow.package.id);
+                      setRunStatusFilter('all');
+                      setDetailRequested(true);
+                      void openRun(run.run_id);
+                    }}>
+                    <span><strong>{statusLabel(run.status)}{current_step_title ? ' · ' + current_step_title : ''}</strong>
+                      <small>{formatStamp(run.updated_at)}</small></span>
+                    <span>{shortRunId(run.run_id)}</span>
+                  </button>)}
+                </div> : <p className="muted" role={loading || error ? 'status' : undefined}>
+                  {loading ? '正在读取运行记录…' : error ? '运行记录暂不可用。'
+                    : selectedWorkflow.metrics.terminal_runs ? '近期记录中没有此工作流。' : '还没有运行记录。'}
+                </p>}
+              </section>
+              {selectedWorkflow.metrics.terminal_runs ? <details className="workflow-section">
+                <summary>运行指标 · {selectedWorkflow.metrics.terminal_runs} 次已结束</summary>
+                <div className="workflow-meta-grid">
+                  <div><span>完成率</span><strong>{Math.round(selectedWorkflow.metrics.completion_rate * 100)}%</strong></div>
+                  <div><span>平均耗时</span><strong>{formatDuration(selectedWorkflow.metrics.average_duration_seconds)}</strong></div>
+                  <div><span>返工次数</span><strong>{selectedWorkflow.metrics.rework_runs}</strong></div>
+                  <div><span>人工介入</span><strong>{selectedWorkflow.metrics.approval_count + selectedWorkflow.metrics.feedback_wait_count}</strong></div>
+                </div>
+              </details> : null}
               <div className="workflow-section">
                 <div className="workflow-section-title"><strong>输出文件</strong><span>{selectedWorkflow.package.artifacts.length} 类</span></div>
                   <div className="workflow-artifact-list">

@@ -2,6 +2,7 @@ import type { CSSProperties, ReactNode } from 'react';
 import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { Search, X } from 'lucide-react';
 import { SETTINGS_CATALOG, SETTINGS_RAIL_GROUPS, settingsFieldMatches, settingsSearchPath, settingsRailItemMatch, settingsRailItemMatches, splitSettingsRailLabel, type SettingsRailKey, type SettingsSearchResult } from '../settingsModel';
+import { isExecutorSettingsField } from '../pages/aiConnectionsTabs';
 import { PanelSplitter } from './PanelSplitter';
 import { useAppTheme } from './useAppTheme';
 import { usePanelWidth } from './usePanelWidth';
@@ -26,12 +27,14 @@ export function SettingsWindow({ activeKey, onSelect, children, fieldRequest }: 
   const railId = useId();
   const rail = usePanelWidth('himind.settings-rail.width', { initial: 208, min: 168, max: 300, contentMin: 520 });
   const content = useRef<HTMLElement>(null);
-  const [target, setTarget] = useState<{ field: SettingsSearchResult } | null>(null);
+  const [target, setTarget] = useState<{ id: string; label: string } | null>(null);
   const [lookupNotice, setLookupNotice] = useState('');
   useEffect(() => {
-    const field = SETTINGS_CATALOG.find(item => item.id === fieldRequest?.id);
-    setTarget(field ? { field } : null);
-    setLookupNotice(fieldRequest?.id && !field ? '此设置项暂不可用，已保留所在页面。' : '');
+    const id = fieldRequest?.id;
+    const field = SETTINGS_CATALOG.find(item => item.id === id);
+    const destination = field ?? (id && isExecutorSettingsField(id) ? { id, label: '执行器实例' } : null);
+    setTarget(destination ? { id: destination.id, label: destination.label } : null);
+    setLookupNotice(id && !destination ? '此设置项暂不可用，已保留所在页面。' : '');
   }, [fieldRequest?.id, fieldRequest?.revision]);
   useLayoutEffect(() => {
     if (content.current) content.current.scrollTop = 0;
@@ -40,7 +43,7 @@ export function SettingsWindow({ activeKey, onSelect, children, fieldRequest }: 
     const pane = content.current;
     if (!pane || !target) return;
     const focusField = () => {
-      const field = pane.querySelector<HTMLElement>(`[data-setting="${target.field.id}"]`);
+      const field = pane.querySelector<HTMLElement>(`[data-setting="${CSS.escape(target.id)}"]`);
       if (!field) return false;
       if (field instanceof HTMLDetailsElement) field.open = true;
       for (let owner = field.parentElement; owner && owner !== pane; owner = owner.parentElement) {
@@ -53,7 +56,7 @@ export function SettingsWindow({ activeKey, onSelect, children, fieldRequest }: 
     };
     if (focusField()) return;
     const observer = new MutationObserver(() => { if (focusField()) { observer.disconnect(); window.clearTimeout(timeout); } });
-    const timeout = window.setTimeout(() => { observer.disconnect(); setLookupNotice(`已打开「${target.field.label}」所在页面，当前设置项暂不可用。`); }, 5000);
+    const timeout = window.setTimeout(() => { observer.disconnect(); setLookupNotice(`已打开「${target.label}」所在页面，当前设置项暂不可用。`); }, 5000);
     observer.observe(pane, { childList: true, subtree: true });
     return () => { observer.disconnect(); window.clearTimeout(timeout); };
   }, [target]);
@@ -62,7 +65,7 @@ export function SettingsWindow({ activeKey, onSelect, children, fieldRequest }: 
       <SettingsRail id={railId} activeKey={activeKey} onSelect={(key, field) => {
         onSelect(key, field);
         setLookupNotice('');
-        setTarget(field ? { field } : null);
+        setTarget(field ? { id: field.id, label: field.label } : null);
       }} />
       <PanelSplitter label="调整设置分类宽度" controls={railId} width={rail.width} min={168} max={rail.max} defaultWidth={208}
         side="left" onResize={rail.resize} onSave={rail.save} />

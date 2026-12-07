@@ -6724,3 +6724,14 @@ img { outline: 1px solid rgba(0, 0, 0, .1); outline-offset: -1px; }
   .development-release-callout strong { color: var(--success-strong); }
 }
 .capability-source-request { margin-block: 0 12px; padding: 12px; color: var(--color-muted); border: 1px solid var(--color-divider); border-radius: var(--radius-control); overflow-wrap: anywhere; line-height: 1.6; font-size: var(--fs-meta); }
+
+.workflow-run-artifacts .workflow-artifact-preview {
+  grid-column: 1 / -1;
+  min-width: 0;
+  max-width: 100%;
+}
+.workflow-artifact-preview > summary { cursor: pointer; padding-block: 4px; color: var(--primary); }
+.workflow-artifact-preview > :is(div, pre) { margin-block-start: 6px; }
+.workflow-artifact-preview-status { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
+.workflow-artifact-preview .conversation-workspace-document { max-height: min(50vh, 380px); overflow: auto; }
+.workflow-artifact-preview .conversation-workspace-artifact-image { max-width: 100%; }

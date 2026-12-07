@@ -169,7 +169,7 @@ export function WorkspaceRegistryPage({ onOpenConversation, onOpenActivityConver
       if (showNotice) setNotice('工作区已更新');
       setSelectedProjectId(current => current && next.projects.some(project => project.id === current)
         ? current
-        : next.tree[0]?.project.id ?? next.projects[0]?.id ?? '');
+        : next.projects.length === 1 ? next.projects[0].id : '');
       const knownIds = new Set(next.projects.map(project => project.id));
       setExpandedProjectIds(current => {
         const expanded = new Set([...current].filter(id => knownIds.has(id)));
@@ -551,6 +551,7 @@ export function WorkspaceRegistryPage({ onOpenConversation, onOpenActivityConver
               <label className="workspace-registry-project-picker">
                 <span>当前项目</span>
                 <select value={selectedProjectId} onChange={event => selectProject(event.target.value)} aria-label="切换项目">
+                  <option value="" disabled>选择项目…</option>
                   {projects.map(project => <option key={project.id} value={project.id}>{projectQualifiedName(projects, project)}</option>)}
                 </select>
               </label>
@@ -701,7 +702,7 @@ export function WorkspaceRegistryPage({ onOpenConversation, onOpenActivityConver
                     </section>
                   </>
                 ) : (
-                  <div className="workspace-registry-detail-empty">从左侧选择一个项目。</div>
+                  <div className="workspace-registry-detail-empty" id="workspace-selected-project-title">选择项目以查看目录和活动。</div>
                 )}
               </section>
             </>
@@ -785,7 +786,8 @@ export function WorkspaceRegistryPage({ onOpenConversation, onOpenActivityConver
                       }}
                     >
                       <option value="">选择所属项目…</option>
-                      {projects.map(project => <option key={project.id} value={project.id}>{projectQualifiedName(projects, project)}</option>)}
+                      <option value="" disabled>选择项目…</option>
+                  {projects.map(project => <option key={project.id} value={project.id}>{projectQualifiedName(projects, project)}</option>)}
                     </select>
                     <button type="button" className="btn" disabled={loading || Boolean(busy) || !candidateProjects[candidate.path]} onClick={() => void acceptCandidate(candidate, 'bind', candidateProjects[candidate.path])}>添加目录</button>
                     <button type="button" className="btn" disabled={loading || Boolean(busy)} onClick={() => void dismissCandidate(candidate)}>忽略</button>

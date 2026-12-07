@@ -1,0 +1,158 @@
+.task-center-history {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+}
+
+.secondary-sidebar-content > .task-center-history {
+  flex: 1;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  box-shadow: none;
+}
+
+.task-center-history .task-center-list-controls {
+  flex: none;
+  z-index: 1;
+  padding-bottom: 8px;
+  border-bottom: 1px solid var(--border);
+}
+
+.task-list-heading {
+  justify-content: space-between;
+  padding: 6px 12px;
+}
+
+.product-nav-drawer .task-list-heading h1 {
+  position: absolute;
+  inline-size: 1px;
+  block-size: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+}
+
+.task-list-actions {
+  display: flex;
+  gap: 4px;
+  margin-inline-start: auto;
+  align-items: center;
+}
+
+.task-list-actions .btn,
+.task-list-search summary.btn {
+  width: 36px;
+  min-height: 36px;
+  padding: 0;
+  display: grid;
+  place-items: center;
+}
+
+.task-list-actions .task-list-create {
+  color: var(--primary);
+  background: var(--primary-soft);
+}
+
+.task-list-actions .task-list-create:hover {
+  border-color: var(--primary);
+}
+
+.task-list-search {
+  display: grid;
+  grid-template-columns: minmax(56px, 1fr) minmax(74px, auto) 36px;
+  gap: 4px;
+  align-items: center;
+  margin-inline: 12px;
+  position: relative;
+}
+
+.task-list-search .task-center-search {
+  height: 36px;
+  width: auto;
+  min-width: 0;
+  min-height: 0;
+  margin: 0;
+}
+
+.task-list-search select {
+  min-width: 0;
+  max-width: 100%;
+  padding: 4px;
+  min-height: 36px;
+  border: 1px solid var(--control-border);
+  border-radius: var(--radius-control);
+  background: var(--surface);
+  color: var(--text);
+  font: inherit;
+}
+
+.task-list-search > select { max-width: 104px; }
+.task-list-search summary { position: relative; }
+.task-list-search summary::-webkit-details-marker { display: none; }
+
+.task-list-search summary .status-dot {
+  position: absolute;
+  inset: 5px 5px auto auto;
+  background: var(--primary);
+}
+
+.task-list-filter-fields {
+  display: grid;
+  gap: 8px;
+  padding: 8px;
+  position: absolute;
+  inset: calc(100% + 4px) 0 auto;
+  max-height: min(60vh, 260px);
+  overflow-y: auto;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--surface);
+  box-shadow: var(--shadow-2);
+}
+
+.task-list-filter-fields label {
+  display: grid;
+  gap: 4px;
+  min-width: 0;
+  color: var(--text-muted);
+}
+
+.secondary-sidebar-content .task-list-scroll {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+  overscroll-behavior: contain;
+}
+
+.task-center-history .mission-task-entry {
+  grid-template-columns: minmax(0, 1fr);
+}
+
+.task-center-history .task-center-row:has([aria-current="true"]) {
+  background: var(--neutral-soft);
+}
+
+.task-center-history .task-title-link:focus-visible,
+.task-list-search :is(select, summary):focus-visible {
+  outline: 2px solid var(--primary);
+  outline-offset: 1px;
+}
+
+.task-center-history .task-center-row-title {
+  flex-wrap: wrap;
+}
+
+.task-center-history .mission-task-entry .task-title-link {
+  flex-basis: 100%;
+}
+
+.task-center-empty {
+  align-self: start;
+  display: grid;
+  justify-items: center;
+  margin-block-start: clamp(12px, 12vh, 100px);
+}
+
+@media (max-height: 440px) {
+  .task-list-filter-fields { max-height: max(90px, calc(100vh - 210px)); }
+}

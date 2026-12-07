@@ -484,6 +484,7 @@ pub(crate) fn run_tauri_app(options: Options) -> Result<(), Box<dyn std::error::
             super::commands::get_workflow_run,
             super::commands::list_installed_workflow_packages,
             super::commands::verify_workflow_run,
+            super::commands::preview_workflow_artifact,
             super::commands::reveal_workflow_artifact,
             super::commands::approve_workflow_step,
             super::commands::reject_workflow_step,
@@ -1529,6 +1530,18 @@ fn settings_field_id(value: Option<&str>) -> Result<Option<&str>, String> {
         {
             Ok(Some(value))
         }
+        Some(value)
+            if value
+                .strip_prefix("executor-opencode-instance-")
+                .is_some_and(|id| {
+                    (1..=64).contains(&id.len())
+                        && id.bytes().all(|byte| {
+                            byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-')
+                        })
+                }) =>
+        {
+            Ok(Some(value))
+        }
         _ => Err("SETTINGS_FIELD_INVALID".into()),
     }
 }
@@ -1542,10 +1555,15 @@ mod settings_field_tests {
             settings_field_id(Some("visual-style")).unwrap(),
             Some("visual-style")
         );
+        assert_eq!(
+            settings_field_id(Some("executor-opencode-instance-acp.ABC_custom")).unwrap(),
+            Some("executor-opencode-instance-acp.ABC_custom")
+        );
         assert_eq!(settings_field_id(None).unwrap(), None);
         assert_eq!(settings_field_id(Some("")).unwrap(), None);
         for invalid in [
             "../secret",
+            "executor-opencode-instance-../secret",
             "a\nfield",
             "<script>",
             "UpperCase",

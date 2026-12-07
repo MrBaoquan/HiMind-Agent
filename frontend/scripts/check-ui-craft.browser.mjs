@@ -101,7 +101,7 @@ try {
     assert.equal(roles.radius,roles.expected);assert.equal(roles.session,roles.body);
     const expected=d==='compact'?32:40;
     for(const role of ['newChat','project','session']) assert.equal(geometry[role].height,expected,role+' '+d);
-    assert.equal(await page.locator('.quick-access-bar').count(),0);assert.equal(await page.getByRole('button',{name:'全局查找',exact:true}).count(),0);
+    assert.equal(await page.locator('.quick-access-bar').count(),0);assert.equal(await page.getByRole('button',{name:'全局查找',exact:true}).count(),1);
     const hits=await rail.locator('nav > button, .global-rail-pins > button, .main-more-menu > button, .main-settings-entry, .sidebar-account').evaluateAll(nodes=>nodes.map(node=>{const r=node.getBoundingClientRect();return {width:r.width,height:r.height}}));
     assert.ok(hits.every(hit=>hit.width===40&&hit.height===40));
     assert.equal(header.bottom,96);assert.equal(await message.inputValue(),'切换风格和密度后继续写');await noOverflow();
@@ -110,7 +110,7 @@ try {
   checks.push('contained-48px-header-and-real-32-40-density-in-twelve-themes');
   await page.getByRole('button',{name:'主导航',exact:true}).click();await page.getByRole('button',{name:'全局查找',exact:true}).waitFor();
   await page.getByRole('button',{name:'主导航',exact:true}).click();
-  await page.locator('#shell-sidebar').getByRole('button',{name:'搜索',exact:true}).click();
+  await page.locator('#shell-sidebar').getByRole('button',{name:'搜索对话',exact:true}).click();
   const directory=page.getByRole('dialog',{name:'全部会话',exact:true});await directory.waitFor();
   assert.equal(await directory.getByRole('button',{name:'已归档',exact:true}).isVisible(),true);
   await page.keyboard.press('Escape');assert.equal(await directory.count(),0);
@@ -127,7 +127,12 @@ try {
   for(const width of [1024,900]) {
     await apply({styleId:'paper',colorMode:'light',density:'compact'});await page.setViewportSize({width,height:760});
     await page.getByRole('button',{name:'查看变更',exact:true}).click();await page.getByRole('tab',{name:'变更',exact:true}).waitFor();
-    await page.waitForFunction(()=>{const n=document.querySelector('.conversation-result-panel');return n&&n.getBoundingClientRect().width>300});
+    await page.waitForFunction(width => {
+      const n = document.querySelector('.conversation-result-panel');
+      const modal = document.querySelector('dialog.conversation-workspace-overlay[open]');
+      return n && (width === 900 ? Boolean(modal)
+        : !modal && document.querySelector('#shell-sidebar')?.hidden && n.getBoundingClientRect().width >= 330);
+    }, width);
     const panel=await box('.conversation-result-panel');const dialog=page.locator('dialog.conversation-workspace-overlay');
     if(width===900) {const modal=await box('dialog.conversation-workspace-overlay');assert.equal(modal.x,0);assert.equal(modal.width,900);assert.equal(await dialog.getAttribute('aria-modal'),'true');}
     else {const chat=await box('.builtin-ai-page-host.active .workspace-conversation');assert.ok(chat.width>=400);assert.ok(panel.width>=330);assert.equal(await dialog.count(),0);
@@ -170,11 +175,20 @@ try {
       await apply({styleId,colorMode:'light',density:'compact'});
       const fields={};for(const role of ['theme','density']){const g=await box('[data-setting="'+role+'"]');assert.ok(g.y>=0 && g.bottom<size.height);assert.equal(g.height,64);fields[role]=g;}
       const heading=await box('.settings-page-heading');assert.ok(heading.height<=64);
-      if(size.width===980){const rail=await box('.settings-rail-nav');const last=await page.locator('.settings-rail-nav button').last().boundingBox();assert.ok(last.y+last.height<=rail.bottom);}
+      if (size.width === 980) {
+        const last = page.locator('.settings-rail-nav button').last();
+        await last.scrollIntoViewIfNeeded();
+        assert.ok(await last.evaluate(button => {
+          const box = button.getBoundingClientRect();
+          const rail = button.closest('.settings-rail').getBoundingClientRect();
+          return box.top >= rail.top && box.bottom <= rail.bottom + 1;
+        }));
+        await page.locator('.settings-rail').evaluate(rail => { rail.scrollTop = 0; });
+      }
       await noOverflow();await screenshot('settings-'+size.width+'-'+styleId);matrix.push({size,styleId,heading,fields});
     }
   }
-  checks.push('settings-minimum-window-mode-density-and-default-twelve-categories');
+  checks.push('settings-minimum-window-mode-density-and-first-level-categories');
   await page.setViewportSize({width:980,height:720});await page.getByRole('button',{name:'操作审批',exact:true}).click();
   const options=page.locator('.approval-profile-grid button');assert.equal(await options.count(),6);
   const widths=await options.evaluateAll(nodes=>nodes.map(node=>node.getBoundingClientRect().width));assert.ok(Math.max(...widths)-Math.min(...widths)<1);
@@ -185,8 +199,7 @@ try {
   assert.equal(await page.getByRole('radio',{name:/完全放行/}).getAttribute('aria-checked'),'false');
   await screenshot('settings-approval');checks.push('six-equal-approval-policies-keep-full-access-confirmation-and-cancel');
   await page.getByRole('button',{name:'本机工具',exact:true}).click();assert.equal(await page.locator('.unity-editor-footer').isVisible(),false);await screenshot('settings-tooling');checks.push('empty-tooling-feedback-footer-collapses');
-  await page.getByRole('button',{name:'AI 与执行器',exact:true}).click();
-  await page.getByRole('tab',{name:'工具接入',exact:true}).click();await page.locator('.ai-overview').waitFor();
+  await page.getByRole('button',{name:'工具接入',exact:true}).click();await page.locator('.ai-overview').waitFor();
   assert.ok((await box('.settings-page-heading')).height<=104);
   assert.equal(await page.locator('.ai-overview.empty').count(),1);assert.equal(await page.locator('.ai-overview-stats').count(),0);
   await page.getByRole('button',{name:'重新发现工具',exact:true}).waitFor();assert.equal(await page.locator('.ai-optional-source').count(),1);assert.equal(await page.getByRole('button',{name:'已接入',exact:true}).count(),0);
@@ -194,7 +207,7 @@ try {
 
   for(const state of ['ready','error']) {
     await page.goto(origin+'/scripts/fixtures/desktop-ui.html?product-preview&page=settings&craft-tools='+state,{timeout:120000,waitUntil:'domcontentloaded'});
-    await page.getByRole('button',{name:'AI 与执行器',exact:true}).click();await page.getByRole('tab',{name:'工具接入',exact:true}).click();
+    await page.getByRole('button',{name:'工具接入',exact:true}).click();
     await page.locator('.ai-overview.'+(state==='ready'?'ready':'attention')).waitFor();
     assert.equal(await page.locator('.ai-optional-source').count(),1);
     assert.match(await page.locator('.ai-overview-copy').innerText(),state==='ready'?/1 个工具可运行/:/1 个需行动/);

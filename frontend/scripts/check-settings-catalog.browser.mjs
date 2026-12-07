@@ -21,8 +21,8 @@ page.on('pageerror', error => errors.push(error.message));
 const find = page.getByRole('searchbox', { name: '搜索设置', exact: true });
 try {
   await page.goto(`http://127.0.0.1:${server.httpServer.address().port}/scripts/fixtures/desktop-ui.html?product-preview&page=settings`, { timeout: 120000 });
-  assert.equal(await page.locator('.settings-rail-group').count(), 4);
-  assert.equal(await page.locator('.settings-rail-nav button').count(), 12);
+  assert.equal(await page.locator('.settings-rail-group').count(), 5);
+  assert.equal(await page.locator('.settings-rail-nav button').count(), 14);
   if (!craftOnly) {
   for (const [query, id] of [
     ['开机自启', 'auto-start'], ['构建后自动安装', 'development-install'], ['Unreal', 'unreal-editor'],
@@ -32,6 +32,7 @@ try {
     ['模型', 'model-services'], ['白名单', 'approval-exception'], ['纸感', 'visual-style'],
     ['密度', 'density'], ['Webhook', 'outbound-channels'], ['运行环境', 'runtime-environment'],
   ]) {
+    console.log('Settings search: ' + query);
     await find.fill(query); await find.press('Enter');
     await page.waitForFunction(setting => document.activeElement?.getAttribute('data-setting') === setting, id);
     const target = page.locator(`[data-setting="${id}"]`);
@@ -49,10 +50,13 @@ try {
   }
   await find.fill('模型'); await find.press('Enter');
   await page.waitForFunction(() => document.activeElement?.getAttribute('data-setting') === 'model-services');
-  await page.getByRole('tab', { name: '能力路由', exact: true }).click();
+  await page.locator('.model-service-advanced summary').click();
+  await page.getByRole('button', { name: '能力路由', exact: true }).click();
+  await page.locator('[data-setting="model-routes"]').waitFor();
   await find.fill('模型'); await find.press('Enter');
   await page.waitForFunction(() => document.activeElement?.getAttribute('data-setting') === 'model-services');
-  assert.equal(await page.getByRole('tab', { name: 'AI 服务', exact: true }).getAttribute('aria-selected'), 'true');
+  await page.getByRole('heading', { name: '模型服务', exact: true }).first().waitFor();
+  assert.equal(await page.locator('[data-setting="model-routes"]').count(), 0);
   checks.push('repeat-search-restores-controlled-ai-tab');
   await find.fill(''); await find.press('Escape');
   await page.getByRole('button', { name: '操作审批', exact: true }).click();
@@ -76,7 +80,7 @@ try {
   checks.push('minimum-window-advanced-field-reachable');
   }
   await find.fill(''); await find.press('Escape');
-  await page.waitForFunction(() => document.querySelectorAll('.settings-rail-nav button').length === 12);
+  await page.waitForFunction(() => document.querySelectorAll('.settings-rail-nav button').length === 14);
   await page.emulateMedia({ reducedMotion: 'reduce' });
   const button = page.getByRole('button', { name: '运行诊断', exact: true });
   await button.focus();
@@ -90,7 +94,7 @@ try {
   await page.setViewportSize({ width: 980, height: 720 });
   await find.fill(''); await find.press('Escape');
   await page.getByRole('button', { name: '外观', exact: true }).click();
-  await page.screenshot({ path: resolve(runtime.directory, 'twelve-categories.png') });
+  await page.screenshot({ path: resolve(runtime.directory, 'settings-categories.png') });
   const coverage = craftOnly ? 'keyboard-and-reduced-motion' : 'full-settings-catalog';
   writeFileSync(resolve(runtime.directory, 'result.json'), JSON.stringify({ passed: true, coverage, checks, errors }, null, 2));
   console.log(JSON.stringify({ passed: true, coverage, checks, evidence: runtime.directory }));

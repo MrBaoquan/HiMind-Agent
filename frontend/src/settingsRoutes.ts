@@ -1,8 +1,19 @@
+import type { AiConnectionsTab } from './pages/aiConnectionsTabs';
+
 export type SettingsWindowPanel = 'settings' | 'ai';
 export type SettingsSection = 'appearance' | 'general' | 'notifications' | 'accounts' | 'channels' | 'connectors'
   | 'automation' | 'approval' | 'tooling' | 'data' | 'diagnostics' | 'services';
 export type SettingsTab = 'connectors' | 'remote-clients' | 'personal-im' | 'outbound' | 'tools' | 'skills' | 'backup' | 'storage' | 'logs' | 'status' | 'environment';
-export type SettingsRailKey = Exclude<SettingsSection, 'services'> | 'ai';
+export type AiSettingsRailKey = 'executors' | 'model-services' | 'tool-integrations';
+export type SettingsRailKey = Exclude<SettingsSection, 'services'> | AiSettingsRailKey;
+
+const AI_SETTINGS_DEFAULT_TABS = {
+  executors: 'acp', 'model-services': 'services', 'tool-integrations': 'mcp',
+} as const satisfies Record<AiSettingsRailKey, AiConnectionsTab>;
+
+function isAiRailKey(key: string): key is AiSettingsRailKey {
+  return Object.prototype.hasOwnProperty.call(AI_SETTINGS_DEFAULT_TABS, key);
+}
 
 export const SETTINGS_SECTIONS: SettingsSection[] = ['appearance', 'general', 'notifications', 'accounts', 'channels', 'connectors', 'automation', 'approval', 'tooling', 'data', 'diagnostics', 'services'];
 export const SETTINGS_TABS: SettingsTab[] = ['connectors', 'remote-clients', 'personal-im', 'outbound', 'tools', 'skills', 'backup', 'storage', 'logs', 'status', 'environment'];
@@ -27,18 +38,23 @@ export function settingsSectionTabFor(section: SettingsSection, requested?: Sett
   const tabs = settingsSectionTabs(section);
   return tabs.length ? tabs.find(tab => tab.key === requested)?.key ?? tabs[0].key : null;
 }
-export function settingsRailNavigation(key: SettingsRailKey): { panel: SettingsWindowPanel; section: SettingsSection | null; tab: SettingsTab | null } {
-  return key === 'ai' ? { panel: 'ai', section: null, tab: null } : { panel: 'settings', section: key, tab: settingsSectionTabFor(key) };
+export function settingsRailNavigation(key: SettingsRailKey): { panel: SettingsWindowPanel; section: SettingsSection | null; tab: SettingsTab | null; aiTab?: AiConnectionsTab } {
+  if (isAiRailKey(key)) return { panel: 'ai', section: null, tab: null, aiTab: AI_SETTINGS_DEFAULT_TABS[key] };
+  return { panel: 'settings', section: key, tab: settingsSectionTabFor(key) };
 }
-export function settingsRailKey(panel: SettingsWindowPanel, section: SettingsSection): SettingsRailKey {
-  return panel === 'ai' ? 'ai' : section === 'services' ? 'connectors' : section;
+export function settingsRailKey(panel: SettingsWindowPanel, section: SettingsSection, aiTab: AiConnectionsTab = 'mcp'): SettingsRailKey {
+  if (panel === 'ai') return aiTab === 'acp' ? 'executors' : aiTab === 'mcp' ? 'tool-integrations' : 'model-services';
+  return section === 'services' ? 'connectors' : section;
 }
-export function settingsRoute(raw: { panel?: string | null; section?: string | null; tab?: string | null }): {
-  panel: SettingsWindowPanel; section: SettingsSection; tab: SettingsTab | null; railKey: SettingsRailKey;
+export function settingsRoute(raw: { panel?: string | null; section?: string | null; tab?: string | null; aiTab?: string | null }): {
+  panel: SettingsWindowPanel; section: SettingsSection; tab: SettingsTab | null; aiTab: AiConnectionsTab; railKey: SettingsRailKey;
 } {
   const sectionRaw = (raw.section || '').trim(), tabRaw = (raw.tab || '').trim();
   const legacy = LEGACY_SECTIONS[sectionRaw];
-  const panel: SettingsWindowPanel = raw.panel === 'ai' || sectionRaw === 'ai' ? 'ai' : 'settings';
+  const aiSection = isAiRailKey(sectionRaw) ? AI_SETTINGS_DEFAULT_TABS[sectionRaw] : undefined;
+  const panel: SettingsWindowPanel = raw.panel === 'ai' || sectionRaw === 'ai' || aiSection ? 'ai' : 'settings';
+  const requestedAiTab = raw.aiTab || aiSection;
+  const aiTab: AiConnectionsTab = requestedAiTab === 'services' || requestedAiTab === 'gateway' || requestedAiTab === 'routes' || requestedAiTab === 'acp' ? requestedAiTab : 'mcp';
   let section: SettingsSection = isSettingsSection(sectionRaw) ? sectionRaw : legacy?.section || 'general';
   let requested: SettingsTab | string | undefined = tabRaw || legacy?.tab;
   if (sectionRaw === 'services') {
@@ -46,5 +62,5 @@ export function settingsRoute(raw: { panel?: string | null; section?: string | n
   } else if (sectionRaw === 'diagnostics' && (tabRaw === 'backup' || tabRaw === 'storage')) section = 'data';
   if (raw.panel === 'logs') { section = 'diagnostics'; requested = 'logs'; }
   const tab = settingsSectionTabFor(section, requested);
-  return { panel, section, tab, railKey: settingsRailKey(panel, section) };
+  return { panel, section, tab, aiTab, railKey: settingsRailKey(panel, section, aiTab) };
 }
