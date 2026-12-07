@@ -49,7 +49,7 @@ try {
   await page.getByRole('tab', { name: /^等待中/ }).click();
   assert.equal(await page.locator('[data-task-id]').count(), 1);
   checks.push('collaborations-directly-reachable-and-same-lifecycle-filter');
-  const inbox = page.getByRole('button', { name: /^待处理，\d+ 项$/ });
+  const inbox = page.getByRole('button', { name: /^收件箱，待处理 \d+ 项$/ });
   const expected = Number((await inbox.getAttribute('aria-label')).match(/\d+/)[0]);
   await inbox.click();
   assert.equal(Number(await page.locator('.inbox-summary > div').first().locator('strong').innerText()), expected);
@@ -71,7 +71,7 @@ try {
   checks.push('theme-preserves-work-filters-and-source-failure-preserves-records');
   await page.evaluate(() => { window.desktopWorkFailure = 'missions'; });
   await page.locator('.work-page').getByRole('button', { name: '刷新', exact: true }).click();
-  const partialInbox = page.getByRole('button', { name: /^待处理，已读取 \d+ 项$/ });
+  const partialInbox = page.getByRole('button', { name: /^收件箱，待处理已读取 \d+ 项$/ });
   await partialInbox.waitFor();
   await partialInbox.click();
   await page.getByText(/当前数量仅包含已读取的事项/).waitFor();
@@ -79,11 +79,11 @@ try {
   await page.locator('#shell-sidebar nav').getByRole('button', { name: '工作', exact: true }).click();
   await page.evaluate(() => { window.desktopWorkFailure = null; });
   await page.locator('.work-page').getByRole('button', { name: '刷新', exact: true }).click();
-  await page.getByRole('button', { name: /^待处理，\d+ 项$/ }).waitFor();
+  await page.getByRole('button', { name: /^收件箱，待处理 \d+ 项$/ }).waitFor();
   checks.push('shared-action-catalog-retains-last-actions-and-marks-partial-source');
   await page.evaluate(() => { window.desktopConversationRequests = true; });
   await page.locator('.work-page').getByRole('button', { name: '刷新', exact: true }).click();
-  await page.getByRole('button', { name: `待处理，${expected + 1} 项`, exact: true }).click();
+  await page.getByRole('button', { name: `收件箱，待处理 ${expected + 1} 项`, exact: true }).click();
   const nativeRequest = page.getByRole('region', { name: '对话待处理', exact: true }).locator('[data-source-request-id="native-question-1"]');
   await nativeRequest.waitFor();
   assert.equal(await nativeRequest.getAttribute('data-source-owner-id'), 'managed:workspace-preview');
@@ -91,12 +91,12 @@ try {
   assert.equal(await page.getByRole('region', { name: '对话待处理', exact: true }).getByRole('button').count(), 1);
   await page.evaluate(() => { window.desktopWorkFailure = 'conversation-actions'; });
   await page.locator('.inbox-page').getByRole('button', { name: '刷新', exact: true }).click();
-  await page.getByRole('button', { name: `待处理，已读取 ${expected + 1} 项`, exact: true }).waitFor();
+  await page.getByRole('button', { name: `收件箱，待处理已读取 ${expected + 1} 项`, exact: true }).waitFor();
   assert.equal(await nativeRequest.count(), 1);
   await page.evaluate(() => { window.desktopWorkFailure = null; window.desktopConversationRequests = false; });
   await page.locator('.inbox-page').getByRole('button', { name: '刷新', exact: true }).click();
   await page.getByRole('region', { name: '对话待处理', exact: true }).waitFor({ state: 'detached' });
-  await page.getByRole('button', { name: `待处理，${expected} 项`, exact: true }).waitFor();
+  await page.getByRole('button', { name: `收件箱，待处理 ${expected} 项`, exact: true }).waitFor();
   await page.locator('#shell-sidebar nav').getByRole('button', { name: '工作', exact: true }).click();
   checks.push('conversation-request-source-version-global-sync-failure-retention-and-resolution');
   await page.getByRole('button', { name: '新建', exact: true }).click();

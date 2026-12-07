@@ -66,6 +66,7 @@ import { restoreNavigationFocus } from './components/navigationReturnFocus';
 import { captureWorkflowViewContext, workflowLibraryContext, type WorkflowViewContext } from './work/viewContext';
 import { pageLabel } from './navigation';
 import { buildActionCatalog } from './work/actionCatalog';
+import { useDesktopImInbox, type ImDestination } from './work/useDesktopImInbox';
 const WorkPage = lazyNamed(() => import('./pages/WorkPage'), 'WorkPage');
 import { EMPTY_TASK_CONTEXT, missionTodo, workflowNeedsUser, workflowWaitingNotification, type TaskListContext } from './pages/taskCenterModel';
 import { MISSION_OPEN_EVENT, missionIdFromBootstrap, type MissionOpenBootstrap } from './pages/missionDeepLink';
@@ -212,6 +213,8 @@ function AgentApp() {
   // 破坏性操作统一走站内确认弹窗，不再用 WebView 自带的 window.confirm。
   const confirm = useConfirm();
   const [page, setPage] = useState<PageKey>(initialPage);
+  const [inboxView, setInboxView] = useState<'messages' | 'actions'>('actions');
+  const imInbox = useDesktopImInbox(page === 'inbox');
   const [searchOpen, setSearchOpen] = useState(false);
   const [personalChatRequest, setPersonalChatRequest] = useState<{ target: PersonalChatTarget; revision: number }>({ target: {}, revision: 0 });
   const [personalChatVisited, setPersonalChatVisited] = useState(false);
@@ -2304,7 +2307,9 @@ function AgentApp() {
   const missionTodos = missionCatalog.missions.flatMap(mission => { const todo = missionTodo(mission, missionCatalog.activities); return todo ? [todo] : []; });
   const actionCatalog = buildActionCatalog({ approvals, workflowRuns: workflowUserTodos, missionTodos,
     conversationActions: workCatalog.conversationActions,
-    issues: [approvalLoadError, missionCatalog.error, missionCatalog.activityError || '', workflowError, workCatalog.conversationActionsIssue], partial: !workCatalog.conversationActionsComplete || missionCatalog.loading || missionCatalog.missions.length >= 500 || !workflowCenter });
+    imOutcomes: imInbox.outcomes,
+    issues: [approvalLoadError, missionCatalog.error, missionCatalog.activityError || '', workflowError, workCatalog.conversationActionsIssue,
+      imInbox.partial ? '部分消息处理状态暂未读取' : ''], partial: !workCatalog.conversationActionsComplete || missionCatalog.loading || missionCatalog.missions.length >= 500 || !workflowCenter });
   const workflowApprovalCount = actionCatalog.total - actionCatalog.approvals.length;
   const runningWork = workCatalog.items.filter(item => item.lifecycle === 'running');
   const indexedRunIds = new Set(runningWork.flatMap(item => typeof item.target !== 'string' && item.target.runId ? [item.target.runId] : []));
@@ -2617,12 +2622,18 @@ function AgentApp() {
     if (page === 'inbox') return <InboxPage
       approvals={approvals}
       catalog={actionCatalog}
+      view={inboxView}
+      onViewChange={setInboxView}
+      imInbox={imInbox}
+      onOpenIm={(requestId: string, destination: ImDestination) => {
+        void imInbox.open(requestId, destination).catch(error => notify('error', formatError(error, '打开消息来源失败')));
+      }}
       onOpenConversation={navigate}
       workflowRuns={workflowUserTodos}
       missionTodos={missionTodos}
       missionError={missionCatalog.error}
       onOpenMission={(missionId) => navigate({page:'tasks', missionId})}
-      onRefresh={() => { void run(async () => { await Promise.all([refreshApprovals(), refreshWorkflowCenter(), workCatalog.refresh()]); }); }}
+      onRefresh={() => { imInbox.refresh(); if (inboxView === 'actions') void run(async () => { await Promise.all([refreshApprovals(), refreshWorkflowCenter(), workCatalog.refresh()]); }); }}
       onRespond={(id, approved) => run(async () => { await agentApi.respondApproval(id, approved); await Promise.all([refreshApprovals(), refreshWorkflowCenter(false, true), refreshStatus()]); }, undefined, '审批处理失败')}
       onOpenWorkflowRun={(runId) => navigate({ page: 'workflows', runId })}
       onOpenApprovalHistory={() => navigate({ page: 'approvals', approvalHistory: true })}
@@ -3230,6 +3241,11 @@ function AgentApp() {
       approvalCount={actionCatalog.approvals.length}
       workflowApprovalCount={workflowApprovalCount}
       inboxComplete={actionCatalog.complete}
+      imUnread={imInbox.unread}
+      onOpenInbox={() => {
+        if (page !== 'inbox') setInboxView(imInbox.unread.direct || imInbox.unread.group ? 'messages' : 'actions');
+        navigate({ page: 'inbox', navigation: 'push' });
+      }}
       identity={dashboardIdentity}
       dashboardEnabled={dashboardEnabled()}
       agentVersion={status?.version || '--'}

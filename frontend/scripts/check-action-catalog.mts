@@ -32,4 +32,15 @@ assert.equal(buildActionCatalog({ approvals: [], missionTodos: [], workflowRuns:
 const unavailable = buildActionCatalog({ approvals: [approval], missionTodos: [], workflowRuns: [], issues: ['来源不可用', '来源不可用'] });
 assert.equal(unavailable.complete, false); assert.equal(unavailable.total, 1); assert.deepEqual(unavailable.issues, ['来源不可用']);
 assert.equal(buildActionCatalog({ approvals: [], missionTodos: [], workflowRuns: [], partial: true }).complete, false);
+const im = { identity: 'stable-im', request_id: 'message-source', provider: 'com.himind.dingtalk-inbox',
+  kind: 'direct' as const, received_at: 100, unread: true, conversation_key: 'conversation',
+  preview: null, pending: true, reply: true, work_item: false };
+const imCatalog = (messages = [im]) => buildActionCatalog({
+  approvals: [approval], missionTodos: [mission], workflowRuns: [active], imOutcomes: messages,
+});
+assert.equal(imCatalog([im, { ...im, unread: false }]).total, 5);
+assert.deepEqual(imCatalog().imActions.map(item => item.im?.destination), ['pending', 'reply']);
+assert.ok(imCatalog().imActions.every(item => item.reason === ''), 'private message remains redacted');
+assert.equal(imCatalog([{ ...im, unread: false }]).total, 5, 'read receipt does not settle business actions');
+assert.equal(imCatalog([{ ...im, pending: false, reply: false, work_item: true }]).total, 3);
 console.log('Action catalog: scoped request identity, deduplication, original version, seven invalid/stale requests, legacy source compatibility and partial coverage passed.');

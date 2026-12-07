@@ -269,8 +269,8 @@ try {
       assert.equal(await page.evaluate(() => document.documentElement.scrollWidth), width);
     }
     await page.screenshot({ path: resolve(evidence, `navigation-groups-${width}.png`) });
-    await page.getByRole('button', { name: /^待处理，/ }).click();
-    assert.equal(await page.getByRole('button', { name: /^待处理，/ }).getAttribute('aria-current'), 'page');
+    await page.getByRole('button', { name: /^收件箱，待处理 / }).click();
+    assert.equal(await page.getByRole('button', { name: /^收件箱，待处理 / }).getAttribute('aria-current'), 'page');
     checks.push(`four-primary-items-all-context-destinations-and-global-inbox-${width}`);
     await context.close();
   }

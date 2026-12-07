@@ -61,6 +61,7 @@ pub(crate) mod channel_session_profiles;
 pub(crate) mod channel_work_queue;
 mod channel_workflow;
 pub(crate) mod channel_workspace_grants;
+pub(crate) mod desktop_im_inbox;
 pub(crate) mod managed_session_inbox;
 mod personal_chat_selection;
 #[cfg(windows)]
@@ -2340,6 +2341,7 @@ fn initialize_schema(connection: &Connection) -> Result<(), Box<dyn Error>> {
     connection.execute_batch(workflow_executor::SCHEMA)?;
     connection.execute_batch(personal_chat_selection::SCHEMA)?;
     connection.execute_batch(session_usage::SCHEMA)?;
+    connection.execute_batch(desktop_im_inbox::SCHEMA)?;
 
     let migration_applied: bool = connection.query_row(
         "SELECT EXISTS(

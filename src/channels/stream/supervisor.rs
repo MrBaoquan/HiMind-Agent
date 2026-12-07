@@ -8,6 +8,7 @@ use crate::channels::contracts::{ChannelInstance, ChannelRealm, LOCAL_PLUGIN_STR
 use crate::channels::workflow_trigger::{self, host as workflows};
 use crate::store::local_runs::channel_work_queue::ChannelInboxOutcome;
 use crate::store::{atomic_file, local_runs::LocalRunLedger};
+use fs4::fs_std::FileExt;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -20,6 +21,9 @@ use std::process::{Child, Stdio};
 use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
+
+#[path = "desktop_inbox.rs"]
+pub(crate) mod desktop_inbox;
 
 pub(crate) const ENTRY: &str = "host.channel.stream.v1";
 const SUBJECT: &str = "channel.receiver.scope";
@@ -99,6 +103,8 @@ enum Request {
     ReadMessage {
         id: String,
         request_id: String,
+        #[serde(default)]
+        mark_read: bool,
     },
     WorkflowConfigure {
         id: String,
@@ -124,6 +130,19 @@ fn subscriptions(path: &Path) -> Result<BTreeMap<String, Subscription>> {
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(BTreeMap::new()),
         Err(error) => Err(error.into()),
     }
+}
+
+// Receive and organize under the same revision fence, concurrently. The
+// exclusive configure/enable/disable path still waits for authorized writes.
+fn read_policy(path: &Path) -> Result<fs::File> {
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(atomic_file::lock_path(path))?;
+    FileExt::lock_shared(&file)?;
+    Ok(file)
 }
 
 fn save(path: &Path, records: &BTreeMap<String, Subscription>) -> Result<()> {
@@ -237,7 +256,14 @@ pub(crate) fn invoke(
     let owner = format!("{plugin_id}/{view_id}");
     let request: Request = serde_json::from_value(input)?;
     let path = subscriptions_path();
-    let _lock = atomic_file::lock(&path)?;
+    // The file is replaced atomically. Only subscription writers serialize;
+    // reading a message must not queue behind receiver or approval writes.
+    let _lock = match &request {
+        Request::Configure { .. } | Request::Enable { .. } | Request::Disable { .. } => {
+            Some(atomic_file::lock(&path)?)
+        }
+        _ => None,
+    };
     let mut records = subscriptions(&path)?;
     match request {
         Request::Configure {
@@ -383,7 +409,11 @@ pub(crate) fn invoke(
             Ok(json!({"kind":kind, "organization_id":scope.organization_id,
                 "account_id":scope.account_id, "message":message}))
         }
-        Request::ReadMessage { id, request_id } => {
+        Request::ReadMessage {
+            id,
+            request_id,
+            mark_read,
+        } => {
             let record = owned(&records, &id, &owner)?;
             let ledger = LocalRunLedger::open_default()?;
             let (kind, mut message) = ledger
@@ -398,6 +428,17 @@ pub(crate) fn invoke(
                 .text
                 .truncate(message.text.floor_char_boundary(24_000));
             let workflow_runs = workflows::message_status(&ledger, &owner, &id, kind, &message)?;
+            if mark_read {
+                if let Some(scope) = desktop_inbox::scope(record)? {
+                    // History remains readable when receipt is paused. A missed local
+                    // receipt may retry without blocking that history view.
+                    if record.enabled {
+                        let _policy = read_policy(&path)?;
+                        ensure_current(&path, record)?;
+                        ledger.mark_desktop_im_read(&scope, &request_id)?;
+                    }
+                }
+            }
             Ok(json!({"kind":kind,"message":message,"workflow_runs":workflow_runs}))
         }
         Request::WorkflowConfigure { id, rule } => {
@@ -660,7 +701,7 @@ fn organize_pending(
     };
     *after = Some(pending.rowid);
     let event = &pending.record.event;
-    let _policy = atomic_file::lock(path)?;
+    let _policy = read_policy(path)?;
     ensure_current(path, record)?;
     if event.conversation_kind != scope.kind || !scope.account_wide() {
         ledger.finish_channel_inbox(
@@ -696,6 +737,7 @@ fn organize_pending(
         false,
         Some(&check),
     )?;
+    ensure_current(path, record)?;
     ledger.finish_channel_inbox(
         lease,
         now(),
@@ -794,6 +836,39 @@ fn run(path: &Path, record: &Subscription) -> Result<()> {
         now(),
         LEASE_TTL,
     )?;
+    let organizer_slot = record
+        .contract
+        .organizer
+        .as_ref()
+        .map(|_| {
+            let worker_record = record.clone();
+            let worker_path = path.to_path_buf();
+            let worker_ledger = ledger.clone();
+            let (queue, wake) = mpsc::sync_channel(1);
+            thread::Builder::new()
+                .name("himind-channel-organizer".into())
+                .spawn(move || {
+                    let mut after = None;
+                    while let Ok(lease) = wake.recv() {
+                        if organize_pending(
+                            &worker_path,
+                            &worker_record,
+                            &worker_ledger,
+                            &lease,
+                            &mut after,
+                        )
+                        .is_err()
+                        {
+                            eprintln!(
+                                "channel inbox organization deferred for {}",
+                                worker_record.id
+                            );
+                        }
+                    }
+                })
+                .map(|_| queue)
+        })
+        .transpose()?;
     let result = (|| -> Result<()> {
         let (send, receive) = mpsc::sync_channel(32);
         let mut children = Vec::new();
@@ -810,7 +885,6 @@ fn run(path: &Path, record: &Subscription) -> Result<()> {
         let mut receivers: Vec<_> = children.iter().map(|_| Receiver::default()).collect();
         let mut next_check = Instant::now();
         let mut next_organize = Instant::now();
-        let mut after = None;
         loop {
             if Instant::now() >= next_check {
                 ensure_current(path, record)?;
@@ -826,7 +900,7 @@ fn run(path: &Path, record: &Subscription) -> Result<()> {
             }
             match receive.recv_timeout(TICK) {
                 Ok((index, Some(line))) => {
-                    let _policy = atomic_file::lock(path)?;
+                    let _policy = read_policy(path)?;
                     ensure_current(path, record)?;
                     receivers[index].record(
                         &line,
@@ -844,11 +918,11 @@ fn run(path: &Path, record: &Subscription) -> Result<()> {
                 }
                 Err(mpsc::RecvTimeoutError::Timeout) => {}
             }
-            if record.contract.organizer.is_some() && Instant::now() >= next_organize {
-                if organize_pending(path, record, &ledger, &lease, &mut after).is_err() {
-                    eprintln!("channel inbox organization deferred for {}", record.id);
+            if let Some(queue) = &organizer_slot {
+                if Instant::now() >= next_organize {
+                    let _ = queue.try_send(lease.clone());
+                    next_organize = Instant::now() + TICK;
                 }
-                next_organize = Instant::now() + TICK;
             }
         }
     })();

@@ -722,6 +722,8 @@ pub(crate) fn run_tauri_app(options: Options) -> Result<(), Box<dyn std::error::
             super::plugin_view_shell::plugin_view_window_action,
             super::plugin_view_host::plugin_view_host,
             super::plugin_view_host::plugin_view_self,
+            super::plugin_view_host::desktop_im_inbox,
+            super::plugin_view_host::take_desktop_im_location,
             super::commands::get_plugin_view_context,
             super::commands::get_plugin_view_schedule_reference_counts,
             super::commands::pick_workspace_directory,

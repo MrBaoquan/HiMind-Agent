@@ -1,18 +1,22 @@
 import type { ApprovalItem, WorkflowCenterSnapshot } from '../services/agentApi';
 import type { NavigationTarget } from '../types';
 import { executionTodoId, workflowNeedsUser, type MissionTodo } from '../pages/taskCenterModel.ts';
+import type { ImDestination, ImOutcome } from './useDesktopImInbox';
 
 type WaitingRun = WorkflowCenterSnapshot['runs'][number];
+type ActionKind = 'approval' | 'mission' | 'workflow' | 'conversation' | 'im';
 export type ActionItem = {
-  id: string; legacyId: string; kind: 'approval' | 'mission' | 'workflow' | 'conversation';
-  source: { kind: 'approval' | 'mission' | 'workflow' | 'conversation'; id: string; ownerId?: string; version: string };
+  id: string; legacyId: string; kind: ActionKind;
+  source: { kind: ActionKind; id: string; ownerId?: string; version: string };
   title: string; reason: string; target: NavigationTarget; supportedActions: Array<'open' | 'approve' | 'reject'>;
   approval?: ApprovalItem; mission?: MissionTodo; workflow?: WaitingRun;
+  im?: { message: ImOutcome; destination: ImDestination };
 };
 export type ActionCatalog = {
   items: ActionItem[]; total: number; complete: boolean; issues: string[];
   approvals: ApprovalItem[]; missionTodos: MissionTodo[]; workflowRuns: WaitingRun[];
   conversationActions: ActionItem[];
+  imActions: ActionItem[];
 };
 export function workflowActionId(workflow: WaitingRun) {
   return workflow.interaction_request
@@ -24,6 +28,7 @@ export function workflowActionId(workflow: WaitingRun) {
 export function buildActionCatalog(input: {
   approvals: ApprovalItem[]; missionTodos: MissionTodo[]; workflowRuns: WaitingRun[];
   conversationActions?: ActionItem[];
+  imOutcomes?: ImOutcome[];
   issues?: string[]; partial?: boolean;
 }): ActionCatalog {
   const items = new Map<string, ActionItem>();
@@ -47,6 +52,20 @@ export function buildActionCatalog(input: {
       target: { page: 'workflows', runId: workflow.run.run_id }, supportedActions: ['open'], workflow });
   }
   for (const action of input.conversationActions || []) if (action.kind === 'conversation') items.set(action.id, action);
+  for (const message of input.imOutcomes || []) {
+    const destinations = [
+      ['pending', message.pending, '待确认'],
+      ['reply', message.reply, '审阅回复'],
+    ] as const;
+    for (const [destination, waiting, title] of destinations) {
+      if (!waiting) continue;
+      const id = `im:${message.identity}:${destination}`;
+      items.set(id, { id, legacyId: id, kind: 'im',
+        source: { kind: 'im', id: message.request_id, version: destination },
+        title, reason: message.preview || '', target: 'inbox',
+        supportedActions: ['open'], im: { message, destination } });
+    }
+  }
   const values = [...items.values()];
   const issues = [...new Set((input.issues || []).filter(Boolean))];
   return { items: values, total: values.length, complete: !input.partial && !issues.length, issues,
@@ -54,5 +73,6 @@ export function buildActionCatalog(input: {
     missionTodos: values.flatMap(item => item.mission ? [item.mission] : []),
     workflowRuns: values.flatMap(item => item.workflow ? [item.workflow] : []),
     conversationActions: values.filter(item => item.kind === 'conversation'),
+    imActions: values.filter(item => item.kind === 'im'),
   };
 }

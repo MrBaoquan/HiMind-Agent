@@ -3,3 +3,12 @@
 .inbox-coverage > svg { flex-shrink: 0; margin-top: 2px; }
 .inbox-coverage > span { min-width: 0; overflow-wrap: anywhere; }
 .inbox-page .inbox-summary strong { font-variant-numeric: tabular-nums; }
+.inbox-views { display: flex; gap: 8px; margin-block: 8px 16px; }
+.inbox-views .btn[aria-pressed="true"] { border-color: var(--accent); color: var(--text-strong, var(--text)); }
+.inbox-message-group { margin-block-end: 12px; }
+.inbox-message-group .inbox-item { grid-template-columns: minmax(0, 1fr) auto; }
+.inbox-message-group .inbox-message-actions { flex-wrap: wrap; justify-content: flex-end; }
+@container agent-main (max-width: 520px) {
+  .inbox-message-group .inbox-item { grid-template-columns: minmax(0, 1fr); }
+  .inbox-message-group .inbox-message-actions { grid-column: 1; justify-content: flex-start; }
+}

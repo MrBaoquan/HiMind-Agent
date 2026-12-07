@@ -5,6 +5,7 @@ import { executionTodoId, type MissionTodo } from './taskCenterModel';
 import { buildActionCatalog, workflowActionId, type ActionCatalog } from '../work/actionCatalog';
 import { formatStamp } from '../timeFormat';
 import type { NavigationTarget } from '../types';
+import { imSourceLabel, type ImDestination, type ImMessage, type useDesktopImInbox } from '../work/useDesktopImInbox';
 import './InboxPage.css';
 
 type WaitingRun = WorkflowCenterSnapshot['runs'][number];
@@ -36,11 +37,57 @@ function waitingIcon(item: WaitingRun) {
   return <CircleAlert size={18} />;
 }
 
-export function InboxPage({ approvals: allApprovals, workflowRuns: allWorkflowRuns, missionTodos: allMissionTodos = [], catalog: sharedCatalog, missionError, onOpenConversation, onOpenMission, onRefresh, onRespond, onOpenWorkflowRun, onOpenApprovalHistory }: {
+type InboxView = 'messages' | 'actions';
+type ImInbox = ReturnType<typeof useDesktopImInbox>;
+type OpenIm = (requestId: string, destination: ImDestination) => void;
+
+function InboxMessages({ inbox, onOpen }: { inbox: ImInbox; onOpen: OpenIm }) {
+  const groups: ImMessage[][] = [];
+  for (const message of inbox.messages) {
+    const previous = groups[groups.length - 1];
+    if (previous?.[0].conversation_key === message.conversation_key) previous.push(message);
+    else groups.push([message]);
+  }
+  const outcomes = new Map(inbox.outcomes.map(outcome => [outcome.identity, outcome]));
+  return <>
+    {inbox.messageError ? <p role="status" className="inbox-coverage">消息暂未读取完整，请刷新重试。</p> : null}
+    {groups.length === 0 && !inbox.messageError ? <div className="card inbox-empty-card">
+      <EmptyState icon={MessageCircle} title="暂无消息" text="已授权的实时消息会显示在这里。" />
+    </div> : null}
+    {groups.map(messages => <section className="card inbox-section inbox-message-group" key={messages[0].request_id}>
+      <div className="inbox-section-header">
+        <strong>{imSourceLabel(messages[0])}</strong>
+        {messages.length > 1 ? <Pill kind="neutral">{messages.length} 条</Pill> : null}
+      </div>
+      <div className="inbox-item-list">{messages.map(message => {
+        const outcome = outcomes.get(message.identity);
+        return <article className="inbox-item" key={message.request_id}>
+          <div className="inbox-item-main">
+            <strong>{message.kind === 'group' && message.preview ? message.preview : imSourceLabel(message)}</strong>
+            <small>{formatStamp(new Date(message.received_at * 1000).toISOString())}{message.unread ? ' · 未读' : ''}</small>
+          </div>
+          <div className="inbox-item-actions inbox-message-actions">
+            <button type="button" className="btn" onClick={() => onOpen(message.request_id, 'message')}>查看原消息</button>
+            {outcome?.work_item ? <button type="button" className="btn" onClick={() => onOpen(outcome.request_id, 'work_item')}>已加入待办 <ArrowRight size={14} /></button> : null}
+            {outcome?.pending ? <button type="button" className="btn" onClick={() => onOpen(outcome.request_id, 'pending')}>待确认</button> : null}
+            {outcome?.reply ? <button type="button" className="btn" onClick={() => onOpen(outcome.request_id, 'reply')}>审阅回复</button> : null}
+          </div>
+        </article>;
+      })}</div>
+    </section>)}
+    {inbox.hasMore ? <button type="button" className="btn" disabled={inbox.loading} onClick={() => void inbox.loadMore()}>加载更早消息</button> : null}
+  </>;
+}
+
+export function InboxPage({ approvals: allApprovals, workflowRuns: allWorkflowRuns, missionTodos: allMissionTodos = [], catalog: sharedCatalog, missionError, view = 'actions', onViewChange, imInbox, onOpenIm, onOpenConversation, onOpenMission, onRefresh, onRespond, onOpenWorkflowRun, onOpenApprovalHistory }: {
   approvals: ApprovalItem[];
   missionTodos?: MissionTodo[];
   missionError?: string;
   catalog?: ActionCatalog;
+  view?: InboxView;
+  onViewChange?: (view: InboxView) => void;
+  imInbox?: ImInbox;
+  onOpenIm?: OpenIm;
   onOpenConversation?: (target: NavigationTarget) => void;
   onOpenMission?: (missionId: string) => void;
   workflowRuns: WaitingRun[];
@@ -50,14 +97,19 @@ export function InboxPage({ approvals: allApprovals, workflowRuns: allWorkflowRu
   onOpenApprovalHistory: () => void;
 }) {
   const catalog = sharedCatalog || buildActionCatalog({ approvals: allApprovals, workflowRuns: allWorkflowRuns, missionTodos: allMissionTodos, issues: missionError ? [missionError] : [] });
-  const { approvals, workflowRuns, missionTodos, conversationActions, total } = catalog;
+  const { approvals, workflowRuns, missionTodos, conversationActions, imActions, total } = catalog;
 
   return (
     <div className="inbox-page">
       <PageHeader
-        title="待处理"
-        actions={<div className="page-header-actions"><button type="button" className="btn" onClick={onOpenApprovalHistory}><ClipboardCheck size={14} />审批记录</button><button className="btn" onClick={onRefresh}>刷新</button></div>}
+        title="收件箱"
+        actions={<div className="page-header-actions">{view === 'actions' ? <button type="button" className="btn" onClick={onOpenApprovalHistory}><ClipboardCheck size={14} />审批记录</button> : null}<button className="btn" onClick={onRefresh}>刷新</button></div>}
       />
+      {imInbox ? <div className="inbox-views" role="group" aria-label="收件箱视图">
+        <button type="button" className="btn" aria-pressed={view === 'messages'} onClick={() => onViewChange?.('messages')}>消息</button>
+        <button type="button" className="btn" aria-pressed={view === 'actions'} onClick={() => onViewChange?.('actions')}>待处理</button>
+      </div> : null}
+      {view === 'messages' && imInbox && onOpenIm ? <InboxMessages inbox={imInbox} onOpen={onOpenIm} /> : <>
       {/* 全为 0 时这排统计只是三个零：空态文案已经说清这里会出现什么，
           数字没有信息量还占掉首屏。有内容时才给出分项计数。 */}
       {total > 0 ? <div className="inbox-summary" aria-label="需要我处理摘要">
@@ -66,6 +118,7 @@ export function InboxPage({ approvals: allApprovals, workflowRuns: allWorkflowRu
         <div><strong>{workflowRuns.length}</strong><span>工作流交互</span></div>
         <div><strong>{missionTodos.length}</strong><span>协作任务待办</span></div>
         {conversationActions.length ? <div><strong>{conversationActions.length}</strong><span>对话待处理</span></div> : null}
+        {imActions.length ? <div><strong>{imActions.length}</strong><span>消息待处理</span></div> : null}
       </div> : null}
       {!catalog.complete ? <p className="inbox-coverage" role="status"><CircleAlert size={15} aria-hidden="true" /><span>{catalog.issues.join('；') || '部分来源尚未读取完整。'} 当前数量仅包含已读取的事项。</span></p> : null}
       {total === 0 ? (
@@ -73,7 +126,16 @@ export function InboxPage({ approvals: allApprovals, workflowRuns: allWorkflowRu
           <EmptyState icon={catalog.complete ? CheckCircle2 : CircleAlert} title={catalog.complete ? '当前没有待处理事项' : '暂未读取到待处理事项'} text={catalog.complete ? '新的审批、反馈和人工交互会集中显示在这里。' : '刷新后重试，或打开来源工作查看。'} />
         </div>
       ) : (
-        <div className={`inbox-grid${[missionTodos.length, approvals.length, workflowRuns.length, conversationActions.length].filter(Boolean).length === 1 ? ' is-single' : ''}`}>
+        <div className={`inbox-grid${[missionTodos.length, approvals.length, workflowRuns.length, conversationActions.length, imActions.length].filter(Boolean).length === 1 ? ' is-single' : ''}`}>
+          {imActions.length && onOpenIm ? <section className="card inbox-section" aria-label="消息待处理">
+            <div className="inbox-section-header"><strong>消息待处理</strong><Pill kind="warn">{imActions.length}</Pill></div>
+            <div className="inbox-item-list">{imActions.map(({ id, im, title, reason }) => im ? <button type="button" className="inbox-item inbox-item-button" key={id}
+              onClick={() => onOpenIm(im.message.request_id, im.destination)}>
+              <div className="inbox-item-icon workflow"><MessageCircle size={18} aria-hidden="true" /></div>
+              <div className="inbox-item-main"><strong>{title} · {imSourceLabel(im.message)}</strong>{reason ? <span>{reason}</span> : null}</div>
+              <ArrowRight size={17} aria-hidden="true" />
+            </button> : null)}</div>
+          </section> : null}
           {conversationActions.length ? <section className="card inbox-section" aria-label="对话待处理">
             <div className="inbox-section-header"><div><strong>对话待处理</strong><span>提问、审批和待接续消息</span></div><Pill kind="warn">{conversationActions.length}</Pill></div>
             <div className="inbox-item-list">{conversationActions.map(action => <button type="button" className="inbox-item inbox-item-button" key={action.id}
@@ -138,6 +200,7 @@ export function InboxPage({ approvals: allApprovals, workflowRuns: allWorkflowRu
           </section> : null}
         </div>
       )}
+      </>}
     </div>
   );
 }

@@ -36,6 +36,8 @@ type ShellProps = {
   approvalCount: number;
   workflowApprovalCount: number;
   inboxComplete?: boolean;
+  imUnread?: { group: boolean; direct: boolean };
+  onOpenInbox?: () => void;
   identity: DashboardIdentityStatus | null;
   dashboardEnabled: boolean;
   agentVersion: string;
@@ -63,8 +65,10 @@ type ShellProps = {
 
 
 
-function AppMenuBar({ currentPage, inboxCount, inboxComplete = true, agentVersion, updateBusy, dashboardEnabled, currentTask, activeRunCount, activeExecution, drawerOpen, sidebarLabel, sidebarTrigger, onToggleSidebar, onNavigate, onBack, backLabel, onOpenSearch, onOpenDashboard, onOpenBuiltinAi, onCheckUpdate, onOpenAgentDirectory, onQuit }: Pick<ShellProps, 'currentPage' | 'inboxComplete' | 'agentVersion' | 'updateBusy' | 'dashboardEnabled' | 'currentTask' | 'activeRunCount' | 'activeExecution' | 'onNavigate' | 'onBack' | 'backLabel' | 'onOpenSearch' | 'onOpenDashboard' | 'onOpenBuiltinAi' | 'onCheckUpdate' | 'onOpenAgentDirectory' | 'onQuit'> & { inboxCount: number; drawerOpen: boolean; sidebarLabel?: string; sidebarTrigger: RefObject<HTMLButtonElement | null>; onToggleSidebar: () => void }) {
+function AppMenuBar({ currentPage, inboxCount, inboxComplete = true, imUnread, onOpenInbox, agentVersion, updateBusy, dashboardEnabled, currentTask, activeRunCount, activeExecution, drawerOpen, sidebarLabel, sidebarTrigger, onToggleSidebar, onNavigate, onBack, backLabel, onOpenSearch, onOpenDashboard, onOpenBuiltinAi, onCheckUpdate, onOpenAgentDirectory, onQuit }: Pick<ShellProps, 'currentPage' | 'inboxComplete' | 'imUnread' | 'onOpenInbox' | 'agentVersion' | 'updateBusy' | 'dashboardEnabled' | 'currentTask' | 'activeRunCount' | 'activeExecution' | 'onNavigate' | 'onBack' | 'backLabel' | 'onOpenSearch' | 'onOpenDashboard' | 'onOpenBuiltinAi' | 'onCheckUpdate' | 'onOpenAgentDirectory' | 'onQuit'> & { inboxCount: number; drawerOpen: boolean; sidebarLabel?: string; sidebarTrigger: RefObject<HTMLButtonElement | null>; onToggleSidebar: () => void }) {
   const [aboutOpen, setAboutOpen] = useState(false);
+  const unreadLabel = [imUnread?.direct && '有新私聊', imUnread?.group && '有新群 @我'].filter(Boolean).join('，');
+  const inboxLabel = `收件箱，待处理${inboxComplete ? '' : '已读取'} ${inboxCount} 项${unreadLabel ? `，${unreadLabel}` : ''}`;
   const menuBarRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
@@ -145,8 +149,10 @@ function AppMenuBar({ currentPage, inboxCount, inboxComplete = true, agentVersio
         <div className="app-menu-drag-space" aria-hidden="true" data-tauri-drag-region />
         <div className="app-title-actions" aria-label="任务与帮助">
           {onOpenSearch && !drawerOpen ? <button type="button" className="app-inbox-button app-search-button" aria-label="全局查找" title="全局查找（Ctrl+K）" aria-keyshortcuts="Control+K Meta+K" onClick={() => runAction(onOpenSearch)}><Search size={15} /><span className="product-inbox-label">查找</span></button> : null}
-          <button type="button" className={`app-inbox-button${currentPage === 'inbox' ? ' active' : ''}`} onClick={() => runAction(() => onNavigate({ page: 'inbox', navigation: 'push' }))} title={inboxComplete ? `待处理 · ${inboxCount} 项` : `待处理 · 已读取 ${inboxCount} 项，部分来源暂未完整读取`} aria-label={inboxComplete ? `待处理，${inboxCount} 项` : `待处理，已读取 ${inboxCount} 项`} aria-current={currentPage === 'inbox' ? 'page' : undefined}>
-            <Inbox size={16} aria-hidden="true" /><span className="product-inbox-label">待处理</span><span className="app-inbox-count">{inboxComplete ? inboxCount : inboxCount ? `${inboxCount}+` : '…'}</span>
+          <button type="button" className={`app-inbox-button${currentPage === 'inbox' ? ' active' : ''}`} onClick={() => runAction(onOpenInbox ?? (() => onNavigate({ page: 'inbox', navigation: 'push' })))} title={inboxLabel} aria-label={inboxLabel} aria-current={currentPage === 'inbox' ? 'page' : undefined}>
+            <Inbox size={16} aria-hidden="true" /><span className="product-inbox-label">收件箱</span>
+            {unreadLabel ? <span className="app-inbox-dot" aria-hidden="true" /> : null}
+            <span className="app-inbox-count" aria-hidden="true">{inboxComplete ? inboxCount : inboxCount ? `${inboxCount}+` : '…'}</span>
           </button>
           <button
             type="button"
@@ -194,7 +200,7 @@ function AppMenuBar({ currentPage, inboxCount, inboxComplete = true, agentVersio
   );
 }
 
-export function Shell({ currentPage, approvalCount, workflowApprovalCount, inboxComplete = true, identity, dashboardEnabled, agentVersion, updateBusy, currentTask, activeRunCount, activeExecution, quickPluginViews, onNavigate, onBack, backLabel, onOpenSearch, onOpenPluginView, onPluginViewError, onOpenSettings, onOpenAccountSettings = onOpenSettings, onOpenDashboard, onOpenBuiltinAi, onCheckUpdate, onOpenAgentDirectory, onQuit, children }: ShellProps) {
+export function Shell({ currentPage, approvalCount, workflowApprovalCount, inboxComplete = true, imUnread, onOpenInbox, identity, dashboardEnabled, agentVersion, updateBusy, currentTask, activeRunCount, activeExecution, quickPluginViews, onNavigate, onBack, backLabel, onOpenSearch, onOpenPluginView, onPluginViewError, onOpenSettings, onOpenAccountSettings = onOpenSettings, onOpenDashboard, onOpenBuiltinAi, onCheckUpdate, onOpenAgentDirectory, onQuit, children }: ShellProps) {
   useAppTheme();
   const conversationMode = currentPage === 'builtin-ai';
   const region = (['workflows', 'schedules', 'plugin-apps', 'personal-chat'].includes(currentPage) ? currentPage : null) as SidebarRegion | null;
@@ -417,7 +423,7 @@ export function Shell({ currentPage, approvalCount, workflowApprovalCount, inbox
       activate: keepSidebar => { onNavigate('builtin-ai'); if (!keepSidebar) closeNavigation(); } }}>
     <div ref={sidebar.host} className={`shell product-workspace codex-workspace${conversationMode ? ' conversation-shell' : ''}${region ? ' has-region-workspace' : ''}${collapsed ? ' is-sidebar-collapsed' : ''}`}
       style={{ '--main-sidebar-width': `${sidebar.width}px` } as CSSProperties}>
-      <AppMenuBar currentPage={currentPage} inboxCount={approvalCount + workflowApprovalCount} inboxComplete={inboxComplete} agentVersion={agentVersion} updateBusy={updateBusy} dashboardEnabled={dashboardEnabled} currentTask={currentTask} activeRunCount={activeRunCount} activeExecution={activeExecution} drawerOpen={sidebarVisible} sidebarLabel={hasSidebar ? sidebarLabel : undefined} sidebarTrigger={sidebarTrigger} onToggleSidebar={() => {
+      <AppMenuBar currentPage={currentPage} inboxCount={approvalCount + workflowApprovalCount} inboxComplete={inboxComplete} imUnread={imUnread} onOpenInbox={onOpenInbox} agentVersion={agentVersion} updateBusy={updateBusy} dashboardEnabled={dashboardEnabled} currentTask={currentTask} activeRunCount={activeRunCount} activeExecution={activeExecution} drawerOpen={sidebarVisible} sidebarLabel={hasSidebar ? sidebarLabel : undefined} sidebarTrigger={sidebarTrigger} onToggleSidebar={() => {
         if (conversationMode && toolsNeedSpace) {
           if (drawerOpen) closeNavigation(); else setNavigationOpen(true);
         } else if (wideNavigation) {
