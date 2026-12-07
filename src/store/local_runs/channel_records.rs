@@ -6,7 +6,7 @@ use super::{
 use crate::channels::contracts::{
     inbound_request_id, require_identifier, validate_realm, ChannelAction, ChannelInstance,
     ChannelRealm, ConversationKind, EndpointBinding, InboundEvent, ReplyTarget,
-    CHANNEL_PROTOCOL_VERSION,
+    CHANNEL_PROTOCOL_VERSION, LOCAL_PLUGIN_STREAM_INSTALLATION,
 };
 use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBehavior};
 use serde::{Deserialize, Serialize};
@@ -382,11 +382,8 @@ impl LocalRunLedger {
         let mut connection = self.connection()?;
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let instance = live_instance(&transaction, instance_id, generation)?;
-        let existing = read_lease(
-            &transaction,
-            &instance.provider_id,
-            &instance.external_account_id,
-        )?;
+        let slot = receiver_account_slot(&instance);
+        let existing = read_lease(&transaction, &instance, &slot)?;
         if existing
             .as_ref()
             .is_some_and(|lease| lease.expires_at > now)
@@ -411,7 +408,7 @@ impl LocalRunLedger {
              VALUES(?1,?2,?3,?4,?5,?6,?7)
              ON CONFLICT(provider_id,external_account_id) DO UPDATE SET instance_id=excluded.instance_id,
              generation=excluded.generation,owner=excluded.owner,fence=excluded.fence,expires_at=excluded.expires_at",
-            params![lease.provider_id,lease.external_account_id,lease.instance_id,lease.generation,
+            params![lease.provider_id,slot,lease.instance_id,lease.generation,
                 lease.owner,lease.fence,lease.expires_at],
         )?;
         transaction.commit()?;
@@ -427,13 +424,13 @@ impl LocalRunLedger {
         let expires_at = lease_expiry(now, ttl_seconds)?;
         let mut connection = self.connection()?;
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        require_live_lease(&transaction, lease, now)?;
+        let slot = require_live_lease(&transaction, lease, now)?;
         if expires_at <= lease.expires_at {
             return Err(invalid("CHANNEL_LEASE_RENEWAL_NOT_LATER"));
         }
         transaction.execute(
             "UPDATE channel_receiver_leases SET expires_at=?3 WHERE provider_id=?1 AND external_account_id=?2",
-            params![lease.provider_id,lease.external_account_id,expires_at],
+            params![lease.provider_id,slot,expires_at],
         )?;
         transaction.commit()?;
         let mut renewed = lease.clone();
@@ -463,11 +460,20 @@ impl LocalRunLedger {
         if now < 0 {
             return Err(invalid("CHANNEL_CLOCK_INVALID"));
         }
-        let changed = self.connection()?.execute(
+        let connection = self.connection()?;
+        let Some(instance) = read_instance(&connection, &lease.instance_id)? else {
+            return Ok(false);
+        };
+        if instance.provider_id != lease.provider_id
+            || instance.external_account_id != lease.external_account_id
+        {
+            return Ok(false);
+        }
+        let changed = connection.execute(
             "UPDATE channel_receiver_leases SET expires_at=?7 WHERE provider_id=?1 AND external_account_id=?2
              AND instance_id=?3 AND generation=?4 AND owner=?5 AND fence=?6 AND expires_at>?7
              AND expires_at=?8",
-            params![lease.provider_id,lease.external_account_id,lease.instance_id,lease.generation,
+            params![lease.provider_id,receiver_account_slot(&instance),lease.instance_id,lease.generation,
                 lease.owner,lease.fence,now,lease.expires_at],
         )?;
         Ok(changed == 1)
@@ -1292,15 +1298,24 @@ fn live_instance(
     Ok(instance)
 }
 
+fn receiver_account_slot(instance: &ChannelInstance) -> String {
+    if instance.installation_id == LOCAL_PLUGIN_STREAM_INSTALLATION {
+        // External account IDs reject control characters, reserving this key for subscriptions.
+        format!("\u{1f}stream:{}", instance.instance_id)
+    } else {
+        instance.external_account_id.clone()
+    }
+}
+
 fn read_lease(
     connection: &Connection,
-    provider: &str,
-    account: &str,
+    instance: &ChannelInstance,
+    slot: &str,
 ) -> StoreResult<Option<ChannelReceiverLease>> {
     Ok(connection.query_row(
         "SELECT instance_id,generation,owner,fence,expires_at FROM channel_receiver_leases WHERE provider_id=?1 AND external_account_id=?2",
-        params![provider,account],|row|Ok(ChannelReceiverLease {
-            provider_id:provider.into(),external_account_id:account.into(),instance_id:row.get(0)?,
+        params![instance.provider_id,slot],|row|Ok(ChannelReceiverLease {
+            provider_id:instance.provider_id.clone(),external_account_id:instance.external_account_id.clone(),instance_id:row.get(0)?,
             generation:row.get(1)?,owner:row.get(2)?,fence:row.get(3)?,expires_at:row.get(4)?,
         }),
     ).optional()?)
@@ -1310,19 +1325,19 @@ pub(super) fn require_live_lease(
     connection: &Connection,
     lease: &ChannelReceiverLease,
     now: i64,
-) -> StoreResult<()> {
+) -> StoreResult<String> {
     if now < 0 || lease.expires_at <= now {
         return Err(invalid("CHANNEL_RECEIVER_LEASE_EXPIRED"));
     }
     let instance = live_instance(connection, &lease.instance_id, lease.generation)?;
+    let slot = receiver_account_slot(&instance);
     if instance.provider_id != lease.provider_id
         || instance.external_account_id != lease.external_account_id
-        || read_lease(connection, &lease.provider_id, &lease.external_account_id)?.as_ref()
-            != Some(lease)
+        || read_lease(connection, &instance, &slot)?.as_ref() != Some(lease)
     {
         return Err(invalid("CHANNEL_RECEIVER_LEASE_STALE"));
     }
-    Ok(())
+    Ok(slot)
 }
 
 fn read_cursor(connection: &Connection, id: &str) -> StoreResult<Option<ChannelCursor>> {
@@ -2212,6 +2227,44 @@ mod tests {
             .acquire_channel_receiver("personal-a", 1, "host-c", 112, 10)
             .unwrap();
         assert!(third.fence > renewed.fence);
+    }
+
+    #[test]
+    fn plugin_stream_subscriptions_share_an_account_with_independent_receiver_leases() {
+        let (_root, ledger) = ledger();
+        for id in [
+            "account-mentions",
+            "account-direct",
+            "selected-conversations",
+        ] {
+            let mut subscription = instance(id, "account-a");
+            subscription.installation_id = LOCAL_PLUGIN_STREAM_INSTALLATION.into();
+            ledger.register_channel_instance(&subscription).unwrap();
+        }
+        let group = ledger
+            .acquire_channel_receiver("account-mentions", 1, "group-owner", 100, 10)
+            .unwrap();
+        let direct = ledger
+            .acquire_channel_receiver("account-direct", 1, "direct-owner", 100, 10)
+            .unwrap();
+        let selected = ledger
+            .acquire_channel_receiver("selected-conversations", 1, "routes-owner", 100, 10)
+            .unwrap();
+        assert_eq!(group.external_account_id, direct.external_account_id);
+        assert!(ledger
+            .acquire_channel_receiver("account-direct", 1, "second-direct-owner", 101, 10)
+            .is_err());
+
+        let direct = ledger.renew_channel_receiver(&direct, 102, 10).unwrap();
+        assert!(ledger.release_channel_receiver(&group, 103).unwrap());
+        assert!(ledger.validate_channel_receiver(&group, 103).is_err());
+        ledger.validate_channel_receiver(&direct, 103).unwrap();
+        ledger.validate_channel_receiver(&selected, 103).unwrap();
+        let next = ledger
+            .acquire_channel_receiver("account-mentions", 1, "next-group-owner", 103, 10)
+            .unwrap();
+        assert!(next.fence > group.fence);
+        assert!(!ledger.release_channel_receiver(&group, 104).unwrap());
     }
 
     #[test]
