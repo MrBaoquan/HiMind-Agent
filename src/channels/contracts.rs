@@ -2,6 +2,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 pub(crate) const CHANNEL_PROTOCOL_VERSION: u16 = 1;
+pub(crate) const LOCAL_PLUGIN_STREAM_INSTALLATION: &str = "local-plugin-stream";
 pub(crate) const CHANNEL_REQUEST_ID_PREFIX: &str = "im:";
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]

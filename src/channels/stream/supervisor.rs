@@ -4,7 +4,7 @@ use crate::capability::{
     plugin::{self, PluginRegistryItem},
     service::CapabilityGateway,
 };
-use crate::channels::contracts::{ChannelInstance, ChannelRealm};
+use crate::channels::contracts::{ChannelInstance, ChannelRealm, LOCAL_PLUGIN_STREAM_INSTALLATION};
 use crate::channels::workflow_trigger::{self, host as workflows};
 use crate::store::local_runs::channel_work_queue::ChannelInboxOutcome;
 use crate::store::{atomic_file, local_runs::LocalRunLedger};
@@ -778,7 +778,7 @@ fn run(path: &Path, record: &Subscription) -> Result<()> {
     let account = record.contract.scopes[0].account_key()?;
     let instance = ChannelInstance {
         instance_id: record.id.clone(),
-        installation_id: "local-plugin-stream".into(),
+        installation_id: LOCAL_PLUGIN_STREAM_INSTALLATION.into(),
         provider_id: connector.id.clone(),
         external_account_id: account,
         realm: ChannelRealm::Personal,
