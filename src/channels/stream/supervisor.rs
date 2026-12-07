@@ -512,7 +512,10 @@ pub(crate) fn invoke(
             if let Some(draft) = draft {
                 message["response_draft"] = serde_json::to_value(draft)?;
             }
-            Ok(json!({"kind":kind,"message":message,"workflow_runs":workflow_runs}))
+            Ok(
+                json!({"kind":kind,"organization_id":scope.organization_id,"account_id":scope.account_id,
+                "message":message,"workflow_runs":workflow_runs}),
+            )
         }
         Request::WorkflowConfigure { id, rule } => {
             let record = owned(&records, &id, &owner)?;

@@ -71,8 +71,9 @@ try {
     if (width >= 1024) {
       await page.getByRole('button', { name: '我的项目', exact: true }).waitFor();
       assert.equal(await page.getByRole('button', { name: '我的项目', exact: true }).getAttribute('aria-current'), 'location');
-    } else assert.equal(await page.getByRole('combobox', { name: '项目', exact: true }).inputValue(), 'new-project');
+    }
     await page.getByRole('button', { name: '项目与目录', exact: true }).click();
+    if (width < 1024) assert.equal(await page.getByRole('combobox', { name: '项目', exact: true }).inputValue(), 'new-project');
     assert.equal(await page.getByRole('combobox', { name: '对话目录', exact: true }).inputValue(), 'C:/新目录/我的项目');
     assert.equal(await page.evaluate(() => sessionStorage.getItem('fixture-last-create-input')), null, 'opening a folder never starts an executor');
     checks.push(`direct-folder-create-and-cancel-${width}`);
@@ -82,11 +83,12 @@ try {
   const page = await context.newPage();
   page.on('pageerror', error => errors.push(error.message));
   await page.goto(base + '?unified-entry&target=home&registered-folder');
-  await page.getByLabel('项目操作', { exact: true }).click();
-  await page.locator('.conversation-project-menu').getByRole('button', { name: '打开文件夹', exact: true }).click();
+  const registeredContext = page.getByRole('button', { name: '项目与目录', exact: true });
+  await registeredContext.click();
+  await page.getByRole('region', { name: '项目与目录', exact: true }).getByRole('button', { name: '打开文件夹', exact: true }).click();
   await page.getByRole('textbox', { name: '消息', exact: true }).waitFor();
   assert.equal(await page.getByRole('dialog').count(), 0);
-  await page.getByRole('button', { name: '项目与目录', exact: true }).click();
+  if (await registeredContext.getAttribute('aria-expanded') !== 'true') await registeredContext.click();
   assert.match(await page.getByRole('combobox', { name: '对话目录' }).inputValue(), /已有子目录$/);
   assert.equal(await page.evaluate(() => sessionStorage.getItem('fixture-register-input')), null);
   checks.push('registered-folder-reuses-project-without-duplicate');
