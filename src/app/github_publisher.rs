@@ -1216,6 +1216,15 @@ mod tests {
     fn missing_repository_without_a_git_origin_is_explained() {
         let root = std::env::temp_dir().join(format!("himind-gh-nogit-{}", std::process::id()));
         std::fs::create_dir_all(&root).unwrap();
+        // The managed test temp directory can be inside the Agent Git checkout.
+        // Give the fixture its own origin-free Git boundary.
+        let git = crate::runtime::process::resolve_executable("git").unwrap();
+        assert!(crate::runtime::process::hidden_command(git)
+            .args(["init", "--quiet"])
+            .current_dir(&root)
+            .status()
+            .unwrap()
+            .success());
         let input = json!({
             "workspace_root": root.to_string_lossy(),
             "artifact_path": root.join("app.zip").to_string_lossy(),

@@ -1220,6 +1220,15 @@ fn scheduled_runtime_lease(
     task_id: &str,
     recovering_succeeded_review: bool,
 ) -> Result<Option<crate::workspace_lease::RuntimeLeaseGuard>, Box<dyn Error>> {
+    scoped_scheduled_runtime_lease(mission, task_id, recovering_succeeded_review, None)
+}
+
+fn scoped_scheduled_runtime_lease(
+    mission: &crate::mission::MissionView,
+    task_id: &str,
+    recovering_succeeded_review: bool,
+    publication_scope: Option<(&str, &str)>,
+) -> Result<Option<crate::workspace_lease::RuntimeLeaseGuard>, Box<dyn Error>> {
     let Some(handoff) = mission.handoff.as_ref().filter(|handoff| {
         crate::mission::completion::is_scheduled(mission)
             || handoff.source_client
@@ -1235,11 +1244,14 @@ fn scheduled_runtime_lease(
         "{}:{}:{}",
         handoff.source_reference, mission.mission_id, task_id
     );
+    let execution_target = format!("mission:{}", mission.mission_id);
+    let (project, target) = publication_scope.unwrap_or(("", &execution_target));
     Ok(Some(
-        crate::workspace_lease::RuntimeLeaseGuard::acquire_for_target(
+        crate::workspace_lease::RuntimeLeaseGuard::acquire_for_scope(
             Path::new(&mission.workspace.root),
             &session,
-            &format!("mission:{}", mission.mission_id),
+            project,
+            target,
             remaining.as_secs().max(60),
         )?,
     ))
@@ -1937,19 +1949,49 @@ fn run_verification_inner(
         && ledger
             .get_run(&pending.verification_run_id)?
             .is_some_and(|run| is_succeeded_bound_review(&pending.verification_run_id, &run));
-    let runtime_lease =
-        match scheduled_runtime_lease(mission, &task.id, recovering_succeeded_review) {
-            Ok(lease) => lease,
-            Err(error) => {
-                return defer_dispatch(
-                    store,
-                    &mission.mission_id,
-                    &task.id,
-                    "等待该工作区的运行租约释放后再验证",
-                    json!({"lease_error": error.to_string()}),
-                );
-            }
-        };
+    // An isolated result publishes against its frozen project and registered
+    // workspace. The generic Mission navigation target is a different value.
+    let publishes = crate::mission::completion::requires_publication(mission)
+        && !crate::mission::completion::is_read_only_scheduled(mission);
+    let publication_proof = if publishes {
+        store.require_confirmed_draft_workspace(mission)?
+    } else {
+        None
+    };
+    let publication_origin = if publishes && publication_proof.is_none() {
+        crate::mission::completion::native_candidate_origin(mission)?
+    } else {
+        None
+    };
+    let publication_scope = publishes.then(|| {
+        if let Some(proof) = &publication_proof {
+            (
+                proof.target.project_id.as_str(),
+                proof.target.workspace_id.as_str(),
+            )
+        } else if let Some(origin) = &publication_origin {
+            (origin.project_id.as_str(), origin.target_id.as_str())
+        } else {
+            ("", "")
+        }
+    });
+    let runtime_lease = match scoped_scheduled_runtime_lease(
+        mission,
+        &task.id,
+        recovering_succeeded_review,
+        publication_scope,
+    ) {
+        Ok(lease) => lease,
+        Err(error) => {
+            return defer_dispatch(
+                store,
+                &mission.mission_id,
+                &task.id,
+                "等待该工作区的运行租约释放后再验证",
+                json!({"lease_error": error.to_string()}),
+            );
+        }
+    };
     let host_executor = options
         .map(|options| verification_executor(options, mission, &task.id, runtime_lease.as_ref()))
         .transpose()?;
@@ -2460,6 +2502,11 @@ fn run_verification_inner(
             .as_ref()
             .ok_or("scheduled verification has no runtime lease")?;
         let proof = store.require_confirmed_draft_workspace(&current)?;
+        if proof != publication_proof {
+            return Err(
+                "scheduled verification workspace changed under the publication lease".into(),
+            );
+        }
         let project_id = if let Some(proof) = &proof {
             proof.target.project_id.clone()
         } else {

@@ -201,10 +201,20 @@ impl RuntimeLeaseGuard {
         target: &str,
         ttl: u64,
     ) -> Result<Self, Box<dyn Error>> {
+        Self::acquire_for_scope(workspace, session, "", target, ttl)
+    }
+
+    pub(crate) fn acquire_for_scope(
+        workspace: &Path,
+        session: &str,
+        project: &str,
+        target: &str,
+        ttl: u64,
+    ) -> Result<Self, Box<dyn Error>> {
         let (value, lock) = acquire_inner(
             &json!({"workspace_root": workspace,
             "owner_client": "himind-runtime", "owner_session": session,
-            "target_id":target,
+            "project_id":project, "target_id":target,
             "mode": "write", "ttl_seconds": ttl.saturating_add(60)}),
             true,
         )?;
