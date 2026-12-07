@@ -11896,8 +11896,12 @@ mod tests {
         install(producer, &producer_manifest);
         let mut options = Options::from_env();
         options.set_mode(crate::app::runtime_mode::AgentMode::Independent);
-        let gateway =
-            CapabilityGateway::new(options, Arc::new(Mutex::new(LocalWorkerStatus::default())));
+        // The process-wide manager may belong to an earlier test's temporary home.
+        let gateway = CapabilityGateway::new_with_approval_manager(
+            options,
+            Arc::new(Mutex::new(LocalWorkerStatus::default())),
+            Arc::new(ApprovalManager::new()),
+        );
         let catalog = gateway.registry().unwrap();
         let root_context = InvocationContext::tauri();
         let mut child_context =
@@ -12017,6 +12021,7 @@ mod tests {
             &json!({"publish":request})
         )
         .is_err());
+        drop(gateway);
         std::fs::remove_dir_all(&root).unwrap();
     }
 
