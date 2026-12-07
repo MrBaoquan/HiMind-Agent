@@ -2079,7 +2079,7 @@ pub(crate) fn invoke_plugin_capability_for_item(
     )
 }
 
-pub(super) fn invoke_plugin_capability_checked(
+pub(crate) fn invoke_plugin_capability_checked(
     plugin: &PluginRegistryItem,
     capability_id: &str,
     input: Value,
@@ -2289,6 +2289,7 @@ fn invoke_plugin_process(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .env_remove("HIMIND_VERIFIED_BINDING")
+        .env_remove("HIMIND_CHANNEL_ORGANIZER")
         .env_remove("HIMIND_CONTROL_PLANE_URL")
         .env_remove("HIMIND_DASHBOARD_URL")
         .env_remove("HIMIND_API_BASE")

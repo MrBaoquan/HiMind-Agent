@@ -6,6 +6,7 @@ use crate::capability::{
 };
 use crate::channels::contracts::{ChannelInstance, ChannelRealm};
 use crate::channels::workflow_trigger::{self, host as workflows};
+use crate::store::local_runs::channel_work_queue::ChannelInboxOutcome;
 use crate::store::{atomic_file, local_runs::LocalRunLedger};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -22,6 +23,9 @@ use std::time::{Duration, Instant};
 
 pub(crate) const ENTRY: &str = "host.channel.stream.v1";
 const SUBJECT: &str = "channel.receiver.scope";
+const ORGANIZE_PERMISSION: &str = "channel.message.organize";
+const ACCOUNT_MENTIONS_PERMISSION: &str = "channel.message.stream.account-mentions";
+const ACCOUNT_DIRECT_PERMISSION: &str = "channel.message.stream.account-direct";
 const TICK: Duration = Duration::from_secs(1);
 const LEASE_TTL: i64 = 60;
 const RETRY: Duration = Duration::from_secs(15);
@@ -34,6 +38,8 @@ struct Contract {
     connector_version: String,
     connector_sha256: String,
     scopes: Vec<Scope>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    organizer: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -72,6 +78,7 @@ enum Request {
     Configure {
         connector_id: String,
         scopes: Vec<Scope>,
+        organizer: Option<String>,
     },
     Enable {
         id: String,
@@ -157,6 +164,9 @@ fn validate_scopes(scopes: &[Scope]) -> Result<()> {
     if scopes.len() > 16 {
         return Err("CHANNEL_STREAM_SCOPE_LIMIT".into());
     }
+    if scopes.iter().any(Scope::account_wide) && scopes.len() != 1 {
+        return Err("CHANNEL_STREAM_ACCOUNT_SCOPE_MUST_BE_INDEPENDENT".into());
+    }
     let mut groups = 0;
     let mut peers = BTreeSet::new();
     let mut conversations = BTreeSet::new();
@@ -185,7 +195,12 @@ fn validate_scopes(scopes: &[Scope]) -> Result<()> {
 }
 
 fn subscription_id(owner: &str, connector_id: &str, scope: &Scope) -> Result<String> {
-    let identity = serde_json::to_vec(&(owner, connector_id, scope.account_key()?))?;
+    let account = scope.account_key()?;
+    let identity = match (scope.account_mentions, scope.account_direct) {
+        (true, false) => serde_json::to_vec(&(owner, connector_id, account, "account-mentions"))?,
+        (false, true) => serde_json::to_vec(&(owner, connector_id, account, "account-direct"))?,
+        _ => serde_json::to_vec(&(owner, connector_id, account))?,
+    };
     Ok(format!("stream-{}", digest(&identity)))
 }
 
@@ -228,9 +243,14 @@ pub(crate) fn invoke(
         Request::Configure {
             connector_id,
             scopes,
+            organizer,
         } => {
             validate_scopes(&scopes)?;
+            if scopes[0].account_wide() != organizer.is_some() {
+                return Err("CHANNEL_STREAM_ORGANIZER_SCOPE_INVALID".into());
+            }
             let (connector, _, sha256) = self::connector(&connector_id)?;
+            check_account_connector(&connector, &scopes[0])?;
             let id = subscription_id(&owner, &connector_id, &scopes[0])?;
             let revision = records
                 .get(&id)
@@ -247,14 +267,30 @@ pub(crate) fn invoke(
                     connector_version: connector.version,
                     connector_sha256: sha256,
                     scopes,
+                    organizer,
                 },
             };
+            if record.contract.organizer.is_some() {
+                stream_organizer(&record)?;
+            }
             let subject = record.subject()?;
-            let description = format!(
-                "允许 {} 接收以下明确选择的会话和发送者。\n此授权只允许接收。\n{}",
-                connector.name,
-                serde_json::to_string_pretty(&record.contract.scopes)?
-            );
+            let description = if let Some(handler) = &record.contract.organizer {
+                let scope = if record.contract.scopes[0].account_direct {
+                    "全部单聊消息。原文留在个人收件箱，本地待办只保存行动摘要和出处。"
+                } else {
+                    "全部群内个人 @"
+                };
+                format!(
+                    "允许 {} 接收所选账号的{}\n由 {} 整理成本地待办或待确认。此授权不包含回复或 Workflow 执行。\n{}",
+                    connector.name, scope, handler, serde_json::to_string_pretty(&record.contract.scopes)?
+                )
+            } else {
+                format!(
+                    "允许 {} 接收以下明确选择的会话和发送者。\n此授权只允许接收。\n{}",
+                    connector.name,
+                    serde_json::to_string_pretty(&record.contract.scopes)?
+                )
+            };
             let fact = ApprovalManager::global().begin_subject_approval(
                 subject,
                 "接收实时会话消息".into(),
@@ -291,8 +327,10 @@ pub(crate) fn invoke(
             }
             view(&record)
         }
-        Request::List => Ok(json!({"subscriptions": records.values()
-            .filter(|record| record.owner == owner).map(view).collect::<Result<Vec<_>>>()?})),
+        Request::List => Ok(
+            json!({"account_mentions_supported":true,"account_direct_supported":true,"subscriptions": records.values()
+            .filter(|record| record.owner == owner).map(view).collect::<Result<Vec<_>>>()?}),
+        ),
         Request::Inbox { id } => {
             let record = owned(&records, &id, &owner)?;
             // Pausing receipt does not make already admitted messages disappear.
@@ -402,7 +440,7 @@ fn group_scope(
                 && !sender_ids.is_empty()
                 && sender_ids
                     .iter()
-                    .all(|sender| scope.allows(conversation_id, sender))
+                    .all(|sender| scope.allows_explicit_route(conversation_id, sender))
         })
         .cloned()
         .ok_or("CHANNEL_WORKFLOW_GROUP_SENDER_NOT_ALLOWED")?;
@@ -411,6 +449,54 @@ fn group_scope(
         sender_ids: sender_ids.to_vec(),
     }];
     Ok(scope)
+}
+
+#[cfg(test)]
+#[test]
+fn account_mentions_has_its_own_subscription_and_cannot_grant_workflow_scope() {
+    use crate::channels::contracts::ConversationKind;
+    let account = Scope {
+        version: super::VERSION,
+        kind: ConversationKind::Group,
+        organization_id: "org".into(),
+        account_id: "reader".into(),
+        peer_id: None,
+        account_mentions: true,
+        account_direct: false,
+        routes: vec![],
+    };
+    let mut explicit = account.clone();
+    explicit.account_mentions = false;
+    explicit.routes.push(super::Route {
+        conversation_id: "group".into(),
+        sender_ids: vec!["sender".into()],
+    });
+    assert!(validate_scopes(&[account.clone(), explicit.clone()]).is_err());
+    assert!(account.allows("group", "sender"));
+    assert!(!account.allows_explicit_route("group", "sender"));
+    assert_ne!(
+        subscription_id("fixture/view", "fixture.connector", &account).unwrap(),
+        subscription_id("fixture/view", "fixture.connector", &explicit).unwrap()
+    );
+    let record = Subscription {
+        id: "fixture".into(),
+        owner: "fixture/view".into(),
+        enabled: true,
+        approval_id: "fixture-approval".into(),
+        revision: 1,
+        contract: Contract {
+            connector_id: "fixture.connector".into(),
+            connector_version: "1.0.0".into(),
+            connector_sha256: "fixture".into(),
+            scopes: vec![account],
+            organizer: Some("fixture.message.organize".into()),
+        },
+    };
+    assert!(group_scope(&record, "group", &["sender".into()]).is_err());
+    let before = record.subject().unwrap();
+    let mut changed = record;
+    changed.contract.organizer = Some("fixture.other.organize".into());
+    assert_ne!(before, changed.subject().unwrap());
 }
 
 pub(in crate::channels) fn workflow_scope(rule: &workflow_trigger::Contract) -> Result<Scope> {
@@ -496,6 +582,7 @@ fn verified_connector(record: &Subscription) -> Result<(PluginRegistryItem, Path
     {
         return Err("CHANNEL_STREAM_CONNECTOR_CHANGED".into());
     }
+    check_account_connector(&connector, &record.contract.scopes[0])?;
     let (id, view) = record
         .owner
         .split_once('/')
@@ -511,6 +598,111 @@ fn verified_connector(record: &Subscription) -> Result<(PluginRegistryItem, Path
         return Err("CHANNEL_STREAM_OWNER_UNAVAILABLE".into());
     }
     Ok((connector, binary))
+}
+
+fn check_account_connector(connector: &PluginRegistryItem, scope: &Scope) -> Result<()> {
+    for (enabled, permission) in [
+        (scope.account_mentions, ACCOUNT_MENTIONS_PERMISSION),
+        (scope.account_direct, ACCOUNT_DIRECT_PERMISSION),
+    ] {
+        if enabled && !connector.permissions.iter().any(|id| id == permission) {
+            return Err("CHANNEL_STREAM_CONNECTOR_ACCOUNT_SCOPE_UNSUPPORTED".into());
+        }
+    }
+    Ok(())
+}
+
+fn stream_organizer(record: &Subscription) -> Result<(PluginRegistryItem, &str)> {
+    let capability = record
+        .contract
+        .organizer
+        .as_deref()
+        .ok_or("CHANNEL_STREAM_ORGANIZER_REQUIRED")?;
+    let (owner, view) = record
+        .owner
+        .split_once('/')
+        .ok_or("CHANNEL_STREAM_OWNER_INVALID")?;
+    let (plugin, contribution, _) =
+        plugin::plugin_view_entry(owner, view)?.ok_or("CHANNEL_STREAM_OWNER_UNAVAILABLE")?;
+    if !contribution
+        .external_capabilities
+        .iter()
+        .any(|id| id == ENTRY)
+        || !plugin
+            .permissions
+            .iter()
+            .any(|id| id == ORGANIZE_PERMISSION)
+        || !plugin.capabilities.iter().any(|entry| {
+            entry.id == capability
+                && entry.risk_level == "local_write"
+                && entry.availability == "local"
+                && !entry.broker_export
+                && entry.broker_write_scope.is_none()
+                && entry.timeout_seconds <= 10
+        })
+    {
+        return Err("CHANNEL_STREAM_ORGANIZER_UNAVAILABLE".into());
+    }
+    Ok((plugin, capability))
+}
+
+fn organize_pending(
+    path: &Path,
+    record: &Subscription,
+    ledger: &LocalRunLedger,
+    lease: &crate::store::local_runs::channel_records::ChannelReceiverLease,
+    after: &mut Option<i64>,
+) -> Result<()> {
+    let scope = &record.contract.scopes[0];
+    let Some(pending) = ledger.pending_channel_inbox(lease, now(), *after, 1)?.pop() else {
+        *after = None;
+        return Ok(());
+    };
+    *after = Some(pending.rowid);
+    let event = &pending.record.event;
+    let _policy = atomic_file::lock(path)?;
+    ensure_current(path, record)?;
+    if event.conversation_kind != scope.kind || !scope.account_wide() {
+        ledger.finish_channel_inbox(
+            lease,
+            now(),
+            &event.external_event_id,
+            ChannelInboxOutcome::Ignored,
+        )?;
+        return Ok(());
+    }
+    let (plugin, capability) = stream_organizer(record)?;
+    let (_, mut message) = ledger
+        .channel_stream_entry(&record.id, &pending.record.request_id)?
+        .ok_or("CHANNEL_STREAM_MESSAGE_NOT_FOUND")?;
+    if scope.account_direct && message.text.chars().count() > 160 {
+        message.text.clear();
+    }
+    let check = || {
+        ensure_current(path, record)?;
+        ledger.validate_channel_receiver(lease, now())?;
+        Ok(())
+    };
+    plugin::invoke_plugin_capability_checked(
+        &plugin,
+        capability,
+        json!({"material": {
+            "subscription_id": record.id, "kind": scope.kind,
+            "organization_id": scope.organization_id, "account_id": scope.account_id,
+            "message": message
+        }}),
+        None,
+        &[("HIMIND_CHANNEL_ORGANIZER".into(), capability.into())],
+        false,
+        Some(&check),
+    )?;
+    ledger.finish_channel_inbox(
+        lease,
+        now(),
+        &event.external_event_id,
+        ChannelInboxOutcome::Completed,
+    )?;
+    Ok(())
 }
 
 pub(crate) fn start() {
@@ -617,6 +809,8 @@ fn run(path: &Path, record: &Subscription) -> Result<()> {
         drop(send);
         let mut receivers: Vec<_> = children.iter().map(|_| Receiver::default()).collect();
         let mut next_check = Instant::now();
+        let mut next_organize = Instant::now();
+        let mut after = None;
         loop {
             if Instant::now() >= next_check {
                 ensure_current(path, record)?;
@@ -649,6 +843,12 @@ fn run(path: &Path, record: &Subscription) -> Result<()> {
                     return Err("CHANNEL_STREAM_DISCONNECTED".into())
                 }
                 Err(mpsc::RecvTimeoutError::Timeout) => {}
+            }
+            if record.contract.organizer.is_some() && Instant::now() >= next_organize {
+                if organize_pending(path, record, &ledger, &lease, &mut after).is_err() {
+                    eprintln!("channel inbox organization deferred for {}", record.id);
+                }
+                next_organize = Instant::now() + TICK;
             }
         }
     })();

@@ -22,6 +22,10 @@ pub(crate) struct Scope {
     pub account_id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub peer_id: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub account_mentions: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub account_direct: bool,
     pub routes: Vec<Route>,
 }
 
@@ -45,8 +49,21 @@ impl Scope {
         if self.version != VERSION
             || !identifier(&self.organization_id)
             || !identifier(&self.account_id)
-            || !(1..=64).contains(&self.routes.len())
         {
+            return Err("CHANNEL_STREAM_SCOPE_INVALID");
+        }
+        if self.account_wide() {
+            let matches_kind = match self.kind {
+                ConversationKind::Group => self.account_mentions && !self.account_direct,
+                ConversationKind::Direct => self.account_direct && !self.account_mentions,
+            };
+            return if matches_kind && self.peer_id.is_none() && self.routes.is_empty() {
+                Ok(())
+            } else {
+                Err("CHANNEL_STREAM_ACCOUNT_MENTIONS_INVALID")
+            };
+        }
+        if !(1..=64).contains(&self.routes.len()) {
             return Err("CHANNEL_STREAM_SCOPE_INVALID");
         }
         let valid_kind = match self.kind {
@@ -79,6 +96,14 @@ impl Scope {
     }
 
     pub(crate) fn allows(&self, conversation: &str, sender: &str) -> bool {
+        self.account_wide() || self.allows_explicit_route(conversation, sender)
+    }
+
+    pub(crate) fn account_wide(&self) -> bool {
+        self.account_mentions || self.account_direct
+    }
+
+    pub(crate) fn allows_explicit_route(&self, conversation: &str, sender: &str) -> bool {
         self.routes.iter().any(|route| {
             route.conversation_id == conversation && route.sender_ids.iter().any(|id| id == sender)
         })
@@ -234,6 +259,8 @@ mod tests {
                 organization_id: "fixture-org".into(),
                 account_id: "fixture-reader".into(),
                 peer_id: None,
+                account_mentions: false,
+                account_direct: false,
                 routes: vec![Route {
                     conversation_id: "allowed-room".into(),
                     sender_ids: vec!["authorized-sender".into()],
