@@ -473,12 +473,20 @@ fn app_server_file_path_and_command_drift_never_fall_back_to_discovery() {
     let mut changed = bytes.clone();
     let last = changed.len() - 1;
     changed[last] ^= 1;
-    std::fs::write(&fixture.executable, changed).unwrap();
+    retry_fixture_sharing(
+        || std::fs::write(&fixture.executable, &changed),
+        || std::thread::sleep(Duration::from_millis(20)),
+    )
+    .unwrap();
     assert_eq!(
         fixture.start(Some(&executor)).err().unwrap(),
         "SESSION_EXECUTOR_BINDING_CONFLICT"
     );
-    std::fs::write(&fixture.executable, bytes).unwrap();
+    retry_fixture_sharing(
+        || std::fs::write(&fixture.executable, &bytes),
+        || std::thread::sleep(Duration::from_millis(20)),
+    )
+    .unwrap();
     let mut command = fixture.command();
     command.env("SYNTHETIC_CONFIG_CHANGE", "changed");
     assert_eq!(
