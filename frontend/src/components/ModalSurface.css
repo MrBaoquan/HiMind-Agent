@@ -1,10 +1,50 @@
 .modal-surface { padding: 0; color: var(--text); background: var(--surface); }
 .modal-surface::backdrop { background: var(--modal-scrim); }
 .modal-surface.confirm-modal { max-width: calc(100vw - var(--space-6)); max-height: calc(100dvh - var(--space-6)); overflow: auto; }
+.modal-surface.confirm-modal {
+  border-color: var(--border); border-radius: max(12px, var(--radius-lg));
+}
+.modal-surface.confirm-modal .modal-header { padding: 20px 20px 8px; gap: 8px; border: 0; }
+.modal-surface.confirm-modal .modal-header h3 { font-size: 16px; font-weight: 600; line-height: 1.35; }
+.modal-surface.confirm-modal .modal-header p { margin-block-start: 8px; font-size: var(--fs-body); line-height: 1.6; }
+.modal-surface.confirm-modal .modal-header .btn-icon { border-color: transparent; background: transparent; color: var(--text-muted); }
+.modal-surface.confirm-modal .modal-body { padding: 8px 20px 20px; }
+.modal-surface.confirm-modal .modal-actions { gap: 8px; justify-content: flex-end; }
+:is(.confirm-modal, .conversation-folder-dialog, .workspace-removal-dialog, .navigation-section-form)::backdrop {
+  background: light-dark(rgb(17 24 39 / 28%), rgb(0 0 0 / 48%));
+}
 .confirm-modal-details { margin-bottom: var(--space-4); overflow-wrap: anywhere; }
 .confirm-modal-details ul { margin: var(--space-1) 0 var(--space-3); padding-inline-start: var(--space-5); }
-/* Project lifecycle dialogs share the same content inset across all sections. */
-:is(.workspace-removal-dialog, .conversation-folder-dialog, .conversation-external-history) { border: 1px solid var(--border-strong); border-radius: var(--radius-lg); box-shadow: var(--shadow-3); }
-:is(.workspace-removal-dialog, .conversation-folder-dialog, .conversation-external-history) > .modal-head { flex-shrink: 0; display: flex; align-items: center; justify-content: space-between; gap: var(--space-3); padding: var(--space-4); border-bottom: 1px solid var(--border); }
-:is(.workspace-removal-dialog, .conversation-folder-dialog, .conversation-external-history) .modal-head strong { min-width: 0; overflow-wrap: anywhere; }
-:is(.workspace-removal-dialog, .conversation-folder-dialog) .modal-actions { flex-shrink: 0; justify-content: flex-end; flex-wrap: wrap; margin: 0; padding: var(--space-4); }
+/* These dialogs use either a direct header or a header inside the submitting form. */
+:is(.workspace-removal-dialog, .conversation-folder-dialog, .conversation-external-history) {
+  --dialog-inset: 20px;
+  border: 1px solid var(--border); border-radius: max(12px, var(--radius-lg));
+  box-shadow: var(--shadow-3); font-size: var(--fs-body); line-height: 1.5;
+}
+:is(.workspace-removal-dialog, .conversation-folder-dialog, .conversation-external-history) > .modal-head,
+:is(.workspace-removal-dialog, .conversation-folder-dialog, .conversation-external-history) > form > .modal-head {
+  flex-shrink: 0; display: flex; align-items: center; justify-content: space-between;
+  gap: var(--space-3); padding: var(--dialog-inset) var(--dialog-inset) 0;
+}
+:is(.workspace-removal-dialog, .conversation-folder-dialog, .conversation-external-history) .modal-head strong {
+  min-width: 0; overflow-wrap: anywhere; font-size: 16px; font-weight: 600; line-height: 1.35;
+}
+:is(.workspace-removal-dialog, .conversation-folder-dialog) .modal-actions {
+  flex-shrink: 0; justify-content: flex-end; flex-wrap: wrap;
+  gap: 8px; margin: 0; padding: 8px var(--dialog-inset) var(--dialog-inset); border: 0;
+}
+.conversation-folder-dialog .conversation-folder-body {
+  padding: 12px var(--dialog-inset); gap: 12px; line-height: 1.6;
+}
+.workspace-removal-dialog .workspace-removal-body { padding-inline: var(--dialog-inset); }
+:is(.workspace-removal-dialog, .conversation-folder-dialog) .modal-head > .btn-icon {
+  border-color: transparent; background: transparent; color: var(--text-muted);
+}
+.conversation-folder-dialog.conversation-delete-dialog { width: min(420px, calc(100vw - 28px)); }
+.conversation-delete-dialog .conversation-folder-body p { color: var(--text-muted); }
+.conversation-delete-dialog .conversation-revert-preview {
+  padding: 8px 12px; border-radius: var(--radius); background: var(--surface-muted);
+}
+@media (max-width: 480px) {
+  :is(.workspace-removal-dialog, .conversation-folder-dialog, .conversation-external-history) { --dialog-inset: 16px; }
+}

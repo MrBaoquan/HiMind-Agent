@@ -224,7 +224,7 @@ try{
    const markers=log.locator('.managed-turn-time time');
    await markers.getByText(/昨天.*14:32/).waitFor();
    const nearby=log.locator('article.user').filter({hasText:'同一分钟的后续提问'});
-   assert.match(await nearby.locator('.managed-turn-inline-time time').textContent(), /^\d{2}:\d{2}$/);
+   assert.match(await nearby.locator('.managed-message-action-time').textContent(), /^\d{2}:\d{2}$/);
    assert.equal(await nearby.evaluate(node=>node.previousElementSibling?.classList.contains('managed-turn-time')),false);
    const oneTool=log.locator('details.managed-turn-process').filter({hasText:'执行过程 · 1 步'});
    const failedTool=log.locator('.managed-tool-result > summary[data-outcome="failed"]');
@@ -240,17 +240,22 @@ try{
    await oldMenu.getByText(/消息时间 .*14:32:12/).waitFor();
    await oldMenu.getByRole('menuitem',{name:'编辑消息',exact:true}).waitFor();
    await oldMenu.getByRole('menuitem',{name:'添加书签',exact:true}).waitFor();
+   assert.equal(await actionRow.getByRole('button').count(), 2);
+   assert.match(await actionRow.locator('time').textContent(), /^\d{2}:\d{2}$/);
+   await oldMenu.getByRole('menuitem',{name:'引用到草稿',exact:true}).waitFor();
    if(width<400) {
     assert.ok((await rect(actionRow)).height<=40);
-    assert.equal(await actionRow.getByRole('button').count(),1);
-    await oldMenu.getByRole('menuitem',{name:'复制消息',exact:true}).waitFor();
-    await oldMenu.getByRole('menuitem',{name:'引用到草稿',exact:true}).waitFor();
     await timePage.screenshot({path:resolve(runtime.directory,'message-actions-360-'+(touch?'touch':'mouse')+'.png'),animations:'disabled'});
    }
    await timePage.keyboard.press('Escape');
    await oldMenu.waitFor({state:'hidden'});
    assert.equal(await oldTime.evaluate(node=>node===document.activeElement),true);
    const short=log.locator('article.assistant').filter({hasText:'简短的回复'});
+   const answerActions=short.locator('.managed-message-actions');
+   assert.equal(await answerActions.getByRole('button').count(),2);
+   const responseBox=await rect(short.locator('.managed-markdown')), actionBox=await rect(answerActions);
+   assert.ok(actionBox.y>=responseBox.bottom && Math.abs(actionBox.x-responseBox.x)<=1);
+   assert.match(await answerActions.locator('time').textContent(), /^\d{2}:\d{2}$/);
    const shortDuration=log.getByText('用时 2 秒',{exact:true});
    await shortDuration.waitFor();
    assert.equal(await shortDuration.count(),1);

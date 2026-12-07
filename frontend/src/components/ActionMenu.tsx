@@ -42,15 +42,16 @@ export function ActionMenu({ label, icon, title, variant = 'default', disabled =
     const rect = triggerRef.current?.getBoundingClientRect();
     if (!rect) return;
     const width = panelRef.current?.offsetWidth || panelWidth || 208;
-    const height = panelRef.current?.scrollHeight || 0;
+    const panel = panelRef.current;
+    const height = panel ? panel.scrollHeight + panel.offsetHeight - panel.clientHeight : 0;
     const preferred = align === 'end' ? rect.right - width : rect.left;
     const left = Math.max(PANEL_MARGIN, Math.min(preferred, window.innerWidth - width - PANEL_MARGIN));
     const below = rect.bottom + PANEL_GAP;
     const floor = topBoundary ? document.querySelector(topBoundary)?.getBoundingClientRect().bottom ?? PANEL_MARGIN : PANEL_MARGIN;
     const available = window.innerHeight - PANEL_MARGIN - floor;
-    const top = height && below + height > window.innerHeight - PANEL_MARGIN
-      ? Math.max(floor, rect.top - PANEL_GAP - height)
-      : below;
+    const bottom = window.innerHeight - PANEL_MARGIN;
+    const preferredTop = height && below + height > bottom ? rect.top - PANEL_GAP - height : below;
+    const top = Math.max(floor, topBoundary ? Math.min(preferredTop, bottom - Math.min(height, available)) : preferredTop);
     setPosition({ top, left, ...(topBoundary ? { maxHeight: Math.max(0, Math.min(available, window.innerHeight - PANEL_MARGIN - top)) } : {}) });
   }, [align, panelWidth, topBoundary]);
 

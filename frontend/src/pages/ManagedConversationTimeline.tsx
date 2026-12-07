@@ -157,17 +157,15 @@ function MessageActions({ row, content, user, onStage, onInsertMessageReference,
     clearTimeout(timer.current);
     timer.current = setTimeout(() => setResult(null), 2500);
   }
-  const [menu, setMenu] = useState<{ x: number; y: number; trigger: HTMLButtonElement; showQuick: boolean }>();
+  const [menu, setMenu] = useState<{ x: number; y: number; trigger: HTMLButtonElement }>();
   const trigger = useRef<HTMLButtonElement>(null);
   function showMenu(button: HTMLButtonElement) {
     const box = button.getBoundingClientRect();
-    const quick = button.parentElement?.querySelector('.managed-message-quick');
-    setMenu({ trigger: button, x: box.right - 224, y: box.bottom + 4, showQuick: !quick?.getClientRects().length || !actions.some(action => action && !action.quick) });
+    setMenu({ trigger: button, x: user ? box.right - 224 : box.left, y: box.bottom + 4 });
   }
   const copyLabel = user ? '复制消息' : '复制回复';
   const actions = [
-    content ? { label: copyLabel, icon: <Copy size={15} />, run: () => void copy(), quick: true } : null,
-    onStage ? { label: '引用到草稿', icon: <Quote size={15} />, run: () => onStage('quote'), quick: true } : null,
+    onStage ? { label: '引用到草稿', icon: <Quote size={15} />, run: () => onStage('quote') } : null,
     onInsertMessageReference ? { label: '插入消息引用', icon: <Link2 size={15} />, run: onInsertMessageReference } : null,
     onBookmark ? { label: bookmarked ? '移除书签' : '添加书签', icon: <Bookmark size={15} />, run: onBookmark } : null,
     user && onStage && !onEditRevert ? { label: '编辑消息', icon: <Pencil size={15} />, run: () => onStage('edit') } : null,
@@ -182,13 +180,13 @@ function MessageActions({ row, content, user, onStage, onInsertMessageReference,
   const { value, recorded } = conversationTimestamp(row);
   const time = value === undefined ? undefined : new Date(value);
   const menuLabel = user ? '更多消息操作' : '更多回复操作';
-  if (!time && !actions.some(Boolean)) return null;
+  if (!content && !time && !actions.some(Boolean)) return null;
 
   return <div className="managed-message-actions" role="group" aria-label={user ? '消息操作' : '回复操作'}>
-    {actions.map(action => action?.quick ? <button key={action.label} type="button" className="btn btn-icon managed-message-quick"
-      aria-label={action.label} title={action.label} onClick={action.run}>
-      {action.label === copyLabel && result === 'copied' ? <Check size={15} aria-hidden="true" /> : action.icon}
-    </button> : null)}
+    {content ? <button type="button" className="btn btn-icon managed-message-quick"
+      aria-label={copyLabel} title={copyLabel} onClick={() => void copy()}>
+      {result === 'copied' ? <Check size={14} aria-hidden="true" /> : <Copy size={14} aria-hidden="true" />}
+    </button> : null}
     <button ref={trigger} type="button" className="btn btn-icon managed-message-more" aria-label={menuLabel} title={menuLabel}
       aria-haspopup="menu" aria-expanded={Boolean(menu)} onClick={event => showMenu(event.currentTarget)}
       onKeyDown={event => {
@@ -197,9 +195,11 @@ function MessageActions({ row, content, user, onStage, onInsertMessageReference,
           event.stopPropagation();
           showMenu(event.currentTarget);
         }
-      }}><MoreHorizontal size={16} aria-hidden="true" /></button>
+      }}><MoreHorizontal size={15} aria-hidden="true" /></button>
+    {time ? <time className="managed-message-action-time" dateTime={time.toISOString()} title={fullMessageTime(time, recorded)}
+      aria-label={fullMessageTime(time, recorded)}>{time.toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit' })}</time> : null}
     {menu ? <ContextMenuSurface label={menuLabel} anchor={menu} onClose={() => setMenu(undefined)}>{close => <>
-      {actions.map(action => action && (!action.quick || menu.showQuick) ? <button key={action.label} type="button" role="menuitem"
+      {actions.map(action => action ? <button key={action.label} type="button" role="menuitem"
         onClick={() => { close(); action.run(); }}>{action.icon}<span>{action.label}</span></button> : null)}
       {time ? <div className="managed-message-menu-time" role="presentation">
         <Clock size={13} aria-hidden="true" /><time dateTime={time.toISOString()}>{fullMessageTime(time, recorded)}</time>
@@ -250,15 +250,16 @@ function ToolActivity({ status, label, state, scope }: { status: ActivityStatus;
   </>;
 }
 
-function ToolResult({ sequence, status, summary, children, openInSidebar }: {
+function ToolResult({ sequence, status, summary, children, openInSidebar, compact }: {
   sequence: number;
   status: ActivityStatus;
   summary: ReactNode;
   children: () => ReactNode;
   openInSidebar?: (button: HTMLButtonElement) => void;
+  compact?: boolean;
 }) {
   const [open, setOpen] = useState(false);
-  const disclosure = <details className="managed-tool-result" data-sequence={sequence} onToggle={event => setOpen(event.currentTarget.open)}>
+  const disclosure = <details className={compact ? 'managed-tool-result managed-command-result' : 'managed-tool-result'} data-sequence={sequence} onToggle={event => setOpen(event.currentTarget.open)}>
     <summary className="managed-tool-activity" data-outcome={status}>
       {summary}<ChevronRight size={14} aria-hidden="true" className="managed-tool-disclosure" />
     </summary>
@@ -462,7 +463,7 @@ export const ManagedConversationTimeline = memo(function ManagedConversationTime
     }
     return [...parts, content.slice(offset)];
   }
-  function renderRow(row: ManagedEvent, inlineTime?: ReactNode) {
+  function renderRow(row: ManagedEvent) {
       const { session_id, sequence, event } = row;
       const { event_type: kind, payload, turn_id: turn } = event;
       const stage = onStageMessage ? (mode: 'edit' | 'quote') => onStageMessage(row, mode) : undefined;
@@ -478,7 +479,6 @@ export const ManagedConversationTimeline = memo(function ManagedConversationTime
           <p className="managed-message-text">{linkedMessage(payload.content ?? '')}</p>
           {payload.image_count ? <small className="managed-message-attachment">包含 {payload.image_count} 张图片</small> : null}
         </div>
-        {inlineTime}
         <MessageActions row={row} content={payload.content ?? ''} user onStage={payload.content ? stage : undefined}
           bookmarked={bookmarks?.includes(sequence)} onBookmark={onBookmark && (() => onBookmark(sequence))}
           onInsertMessageReference={onInsertMessageReference ? () => onInsertMessageReference(row) : undefined}
@@ -564,6 +564,7 @@ export const ManagedConversationTimeline = memo(function ManagedConversationTime
         </button>;
       }
       if (review) return <ToolResult key={`${session_id}:${sequence}`} sequence={sequence} status={status} summary={activity}
+        compact={review.kind === 'command_result'}
         openInSidebar={onOpenResult && review.kind !== 'command_result' ? button => onOpenResult(paired?.sequence ?? sequence, button) : undefined}>
         {() => review.kind === 'file_change' ? <FileReview review={review} />
           : review.kind === 'file_edit' ? <NativeEditReview review={review} />
@@ -579,7 +580,6 @@ export const ManagedConversationTimeline = memo(function ManagedConversationTime
     const kind = row.event.event_type;
     if (kind === 'host.service.switched') continue;
 
-    let inlineTime: ReactNode;
     const key = turnTimingKey(row);
     if (kind === 'message.user' && (!key || !shownTime.has(key))) {
       const { value, recorded } = conversationTimestamp(row);
@@ -589,11 +589,9 @@ export const ManagedConversationTimeline = memo(function ManagedConversationTime
         const nearby = previousPrompt !== undefined && value >= previousPrompt && value - previousPrompt < 10 * 60_000
           && new Date(previousPrompt).toDateString() === date.toDateString();
         const label = fullMessageTime(date, recorded);
-        const time = <time dateTime={date.toISOString()} title={label} aria-label={label}>
-          {nearby ? date.toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit' }) : formatConversationTimestamp(value)}
-        </time>;
-        if (nearby) inlineTime = <span className="managed-turn-inline-time">{time}</span>;
-        else timeline.push(<div className="managed-turn-time" key={`time:${row.sequence}`}>{time}</div>);
+        if (!nearby) timeline.push(<div className="managed-turn-time" key={`time:${row.sequence}`}>
+          <time dateTime={date.toISOString()} title={label} aria-label={label}>{formatConversationTimestamp(value)}</time>
+        </div>);
       }
       previousPrompt = value;
     }
@@ -613,7 +611,7 @@ export const ManagedConversationTimeline = memo(function ManagedConversationTime
         timeline.push(<p className="managed-turn-process managed-turn-duration" key={`duration:${key}`}>{duration}</p>);
       }
     }
-    if (!grouped.has(row.sequence)) timeline.push(renderRow(row, inlineTime));
+    if (!grouped.has(row.sequence)) timeline.push(renderRow(row));
   }
   return <ResourceContext.Provider value={resources}>
     {timeline}

@@ -220,7 +220,7 @@ try {
   await rowPage.screenshot({ path: resolve(evidence, 'conversation-row-context-menu-1200.png') });
   await rowMenu.getByRole('menuitem', { name: '重命名', exact: true }).click();
   await rowPage.getByRole('textbox', { name: '会话标题', exact: true }).fill('项目筛选改进');
-  await rowPage.getByRole('button', { name: '保存标题', exact: true }).click();
+  await rowPage.getByRole('dialog', { name: '重命名对话' }).getByRole('button', { name: '保存', exact: true }).click();
   await rowPage.getByText('项目筛选改进', { exact: true }).waitFor();
   assert.equal(await rowPage.locator('.conversation-session-item[data-selected="true"] .conversation-session-link').innerText(), initialSelection);
   const firstRow = rowPage.locator('.conversation-session-item[data-selected="true"] .conversation-session-link');

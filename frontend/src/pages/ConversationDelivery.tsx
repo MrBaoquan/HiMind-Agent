@@ -57,7 +57,7 @@ export function ConversationDelivery({ session, title, onClose, onSaved }: {
       </div>
       <footer className="modal-actions">
         <button type="button" className="btn btn-quiet" disabled={busy} onClick={onClose}>取消</button>
-        <button type="submit" className="btn" disabled={busy || completed === undefined}>
+        <button type="submit" className="btn btn-primary" disabled={busy || completed === undefined}>
           {completed ? '保存' : '标记完成'}
         </button>
       </footer>

@@ -465,7 +465,7 @@ try {
         await (await sessionAction(page, '重命名')).click();
         const longTitle = 'Native permission acceptance R166. Use only this disposable acceptance sample and the exact new marker files';
         await page.getByRole('textbox', { name: '会话标题', exact: true }).fill(longTitle);
-        await page.getByRole('button', { name: '保存标题', exact: true }).click();
+        await page.getByRole('dialog', { name: '重命名对话' }).getByRole('button', { name: '保存', exact: true }).click();
         await page.getByRole('textbox', { name: '会话标题', exact: true }).waitFor({ state: 'hidden' });
         for (const width of [1024, 900, 800, 768, 720, 640, 560, 420]) {
           await page.setViewportSize({ width, height: 900 });

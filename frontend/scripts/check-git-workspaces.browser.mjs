@@ -38,10 +38,21 @@ try {
   await drawer.getByText('trunk · 主工作区', { exact: true }).waitFor();
   await drawer.getByText('外部工作区', { exact: true }).waitFor();
   await drawer.getByText('有未提交改动', { exact: true }).waitFor();
+  assert.equal(await drawer.evaluate(node => node.tagName), 'DIV');
+  assert.notEqual(await drawer.getAttribute('aria-modal'), 'true');
+  const detailGeometry = await drawer.boundingBox();
+  assert.ok(detailGeometry && detailGeometry.width <= 400 && detailGeometry.height < 820);
+  assert.equal(await page.locator('dialog:modal').count(), 0);
   assert.deepEqual(await page.evaluate(() => JSON.parse(sessionStorage.getItem('fixture-git-status-reads'))), ['C:/fixture/linked-workspace']);
   await shot('workspace-details-1280');
   await page.keyboard.press('Escape');
   await page.waitForFunction(() => document.activeElement?.getAttribute('aria-label') === '工作区 · 项目看板（2）');
+  await project.click();
+  await drawer.getByRole('button', {name:/主工作区/}).click();
+  await drawer.getByRole('heading', {name:/主工作区/}).waitFor();
+  await shot('main-workspace-details-1280');
+  await page.locator('.workspace-conversation-compose textarea').click();
+  await drawer.waitFor({state:'hidden'});
   checks.push('details are lazy and Escape returns focus');
 
   await sidebar.locator('[data-session-row="managed:workspace-preview"]').first().click();

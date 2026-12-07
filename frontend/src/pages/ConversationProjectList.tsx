@@ -1,7 +1,7 @@
 import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type ReactNode, type SyntheticEvent, type KeyboardEvent, type MouseEvent } from 'react';
-import { ChevronDown, ChevronRight, Folder, FolderOpen, MoreHorizontal, Plus, SquarePen, Settings, Search, X, Pencil, Trash2, Check } from 'lucide-react';
+import { ArrowLeft, ChevronDown, ChevronRight, Folder, FolderOpen, FolderTree, MoreHorizontal, Plus, SquarePen, Settings, Search, X, Pencil, Trash2, Check } from 'lucide-react';
 import { ContextMenuSurface } from '../components/ContextMenuSurface';
-import { ActionMenu, ActionMenuItem } from '../components/ActionMenu';
+import { ActionMenuItem } from '../components/ActionMenu';
 import type { WorkspaceRegistryProject } from '../services/agentApi';
 import type { ManagedCatalog, ManagedSession } from '../services/managedSessions';
 import { projectDisplayName } from './workspaceProjectModel';
@@ -70,11 +70,15 @@ export function ConversationProjectList({ navigation, currentProject, revision, 
   const [form, setForm] = useState<{ id?: string; project?: string; name: string } | null>(null);
   const [formError, setFormError] = useState('');
   const [rowMenu, setRowMenu] = useState<{ kind: 'project' | 'section' | 'default'; id: string; name: string; x: number; y: number; trigger: HTMLElement } | null>(null);
+  const [sectionMenu, setSectionMenu] = useState(false);
+  useEffect(() => { if (!enabled) setRowMenu(null); }, [enabled]);
   function openMenu(event: MouseEvent<HTMLElement> | KeyboardEvent<HTMLElement>, kind: 'project' | 'section' | 'default', key: string, name: string) {
     if ('key' in event && event.key !== 'ContextMenu' && !(event.shiftKey && event.key === 'F10')) return;
     event.preventDefault(); event.stopPropagation(); const bounds = event.currentTarget.getBoundingClientRect();
     const trigger = event.target instanceof Element ? event.target.closest<HTMLElement>('button,summary') || event.currentTarget : event.currentTarget;
-    setRowMenu({ kind, id: key, name, trigger, x: 'clientX' in event ? event.clientX : bounds.left, y: 'clientY' in event ? event.clientY : bounds.bottom });
+    const pointer = event.type === 'contextmenu' && 'clientX' in event;
+    setSectionMenu(false);
+    setRowMenu({ kind, id: key, name, trigger, x: pointer ? event.clientX : bounds.left, y: pointer ? event.clientY : bounds.bottom });
   }
   const id = useId();
   const confirm = useConfirm();
@@ -152,15 +156,21 @@ export function ConversationProjectList({ navigation, currentProject, revision, 
   }
   function projectActions(project: WorkspaceRegistryProject, close: () => void) {
     const name = projectDisplayName(project);
-    return <><ActionMenuItem icon={<SquarePen size={14} />} label="新建对话" disabled={disabled} onClick={() => { close(); onNewChat(project.id); }} />
-            <details className="project-section-submenu"><summary role="menuitem">分区<ChevronRight size={13} /></summary><div role="group" aria-label={'分区 · ' + name}>
-              <button type="button" role="menuitemradio" aria-checked={!assignments[project.id]} onClick={() => { assign(project.id, ''); close(); }}><span>项目（未分区）</span>{!assignments[project.id] ? <Check size={13} /> : null}</button>
-              {sections.map(group => <button type="button" role="menuitemradio" key={group.id} aria-checked={assignments[project.id] === group.id} onClick={() => { assign(project.id, group.id); close(); }}><span>{group.name}</span>{assignments[project.id] === group.id ? <Check size={13} /> : null}</button>)}
-              {assignments[project.id] ? <ActionMenuItem icon={<X size={14} />} label="从分区移除" onClick={() => { assign(project.id, ''); close(); }} /> : null}
-              <ActionMenuItem icon={<Plus size={14} />} label="新建分区" disabled={sections.length >= 32} onClick={() => { close(); openForm({ name: '', project: project.id }); }} />
-            </div></details>
-            {onManage ? <ActionMenuItem icon={<Settings size={15} />} label="管理项目" onClick={() => { close(); onManage(project.id); }} /> : null}
-</>;
+    if (sectionMenu) return <>
+      <button type="button" role="menuitem" className="context-menu-back" aria-label="返回项目操作" onClick={() => setSectionMenu(false)}><ArrowLeft size={14} /><span>分区</span></button>
+      <hr role="separator" />
+      <div className="context-menu-caption" title={name}>{name}</div>
+      <button type="button" role="menuitemradio" aria-checked={!assignments[project.id]} onClick={() => { assign(project.id, ''); close(); }}><Folder size={14} /><span>项目（未分区）</span>{!assignments[project.id] ? <Check size={14} /> : null}</button>
+      {sections.map(group => <button type="button" role="menuitemradio" key={group.id} aria-checked={assignments[project.id] === group.id} onClick={() => { assign(project.id, group.id); close(); }}><Folder size={14} /><span title={group.name}>{group.name}</span>{assignments[project.id] === group.id ? <Check size={14} /> : null}</button>)}
+      <hr role="separator" />
+      {assignments[project.id] ? <ActionMenuItem icon={<X size={14} />} label="从分区移除" onClick={() => { assign(project.id, ''); close(); }} /> : null}
+      <ActionMenuItem icon={<Plus size={14} />} label="新建分区" disabled={sections.length >= 32} onClick={() => { close(); openForm({ name: '', project: project.id }); }} />
+    </>;
+    return <>
+      <ActionMenuItem icon={<SquarePen size={14} />} label="新建对话" disabled={disabled} onClick={() => { close(); onNewChat(project.id); }} />
+      <ActionMenuItem icon={<FolderTree size={14} />} label="分区" badge={<ChevronRight size={14} />} onClick={() => setSectionMenu(true)} />
+      {onManage ? <><hr role="separator" /><ActionMenuItem icon={<Settings size={15} />} label="管理项目" onClick={() => { close(); onManage(project.id); }} /></> : null}
+    </>;
   }
   function sectionActions(group: { id: string; name: string }, close: () => void) {
     return <><ActionMenuItem icon={<Search size={14} />} label="搜索分区项目" onClick={() => { close(); openDirectory(group.id); }} />
@@ -185,9 +195,9 @@ export function ConversationProjectList({ navigation, currentProject, revision, 
           <Icon size={15} aria-hidden="true" /><span>{name}{parent ? <small className="conversation-project-parent">{projectDisplayName(parent)}</small> : null}</span><Chevron size={12} aria-hidden="true" /></button>
         <ConversationGitWorkspaceButton project={project.id} revision={navigation.registryRevision} label={name}
           active={enabled && groupOpen} snapshot={navigation.conversationStates} onSelect={selection => navigation.onSelect(project.id, selection)} />
-        <ActionMenu className="conversation-project-actions" icon={<MoreHorizontal size={14} />} title={'项目操作 · ' + name}>
-          {close => projectActions(project, close)}
-        </ActionMenu>
+        <div className="conversation-project-actions"><button type="button" className="btn btn-icon" aria-label={'项目操作 · ' + name}
+          aria-haspopup="menu" aria-expanded={rowMenu?.kind === 'project' && rowMenu.id === project.id}
+          onClick={event => openMenu(event, 'project', project.id, name)}><MoreHorizontal size={14} /></button></div>
       </div>
       <div className="conversation-project-children" hidden={!open}>
         <ProjectChats id={project.id} revision={revision} enabled={enabled && open && groupOpen} render={render} />
@@ -195,14 +205,18 @@ export function ConversationProjectList({ navigation, currentProject, revision, 
     </div>;
   }
   return <div className="conversation-projects" ref={root} data-project-capacity={capacity}>
-    {rowMenu ? <ContextMenuSurface label={(rowMenu.kind === 'project' ? '项目操作 · ' : '分区操作 · ') + rowMenu.name} anchor={rowMenu} onClose={() => setRowMenu(null)}>
+    {rowMenu ? <ContextMenuSurface label={(rowMenu.kind === 'project' ? '项目操作 · ' : '分区操作 · ') + rowMenu.name} anchor={rowMenu}
+      pageKey={sectionMenu ? 'sections' : 'actions'} onClose={() => setRowMenu(null)}>
       {close => rowMenu.kind === 'project' ? projectById.has(rowMenu.id) ? projectActions(projectById.get(rowMenu.id)!, close) : null
         : rowMenu.kind === 'section' ? sectionActions(rowMenu, close)
         : defaultActions(close)}
     </ContextMenuSurface> : null}
     <details className="workspace-conversations-list-section" {...section}>
-      <summary title="右键搜索或管理项目" onContextMenu={event => openMenu(event, 'default', '', '项目')} onKeyDown={event => openMenu(event, 'default', '', '项目')}><span>项目</span><ChevronDown size={13} aria-hidden="true" /></summary>
-      <ActionMenu className="project-section-actions" icon={<MoreHorizontal size={13} />} title="项目列表操作">{defaultActions}</ActionMenu>
+      <summary title="右键搜索或管理项目" onContextMenu={event => openMenu(event, 'default', '', '项目')} onKeyDown={event => openMenu(event, 'default', '', '项目')}>
+        <span>项目</span><ChevronDown size={13} aria-hidden="true" />
+        <button type="button" className="btn btn-icon project-section-actions" aria-label="项目列表操作" aria-haspopup="menu"
+          aria-expanded={rowMenu?.kind === 'default'} onClick={event => openMenu(event, 'default', '', '项目')}><MoreHorizontal size={13} /></button>
+      </summary>
       <div aria-label="项目列表" role="group">
         {daily.filter(project => !assignments[project.id]).map(project => projectRow(project, section.open))}
       </div>
@@ -210,9 +224,9 @@ export function ConversationProjectList({ navigation, currentProject, revision, 
     {sections.map(group => <details className="conversation-project-section" data-section-id={group.id} key={group.id} open={!group.collapsed}
           onToggle={event => { const closed = !event.currentTarget.open; if (closed !== group.collapsed) preferences.update(current => ({ ...current, sections: current.sections.map(item => item.id === group.id ? { ...item, collapsed: closed } : item) })); }}>
           <summary title="右键管理分区" onContextMenu={event => openMenu(event, 'section', group.id, group.name)} onKeyDown={event => openMenu(event, 'section', group.id, group.name)}><span>{group.name}</span><ChevronDown size={12} />
-            <ActionMenu className="project-section-actions" icon={<MoreHorizontal size={13} />} title={'分区操作 · ' + group.name}>
-              {close => sectionActions(group, close)}
-            </ActionMenu>
+            <button type="button" className="btn btn-icon project-section-actions" aria-label={'分区操作 · ' + group.name} aria-haspopup="menu"
+              aria-expanded={rowMenu?.kind === 'section' && rowMenu.id === group.id}
+              onClick={event => openMenu(event, 'section', group.id, group.name)}><MoreHorizontal size={13} /></button>
           </summary>
           {daily.filter(project => assignments[project.id] === group.id).map(project => projectRow(project, !group.collapsed))}
           {!projects.some(project => assignments[project.id] === group.id) ? <p className="project-section-empty">暂无项目</p> : null}

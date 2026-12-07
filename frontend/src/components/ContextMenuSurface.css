@@ -1,0 +1,26 @@
+.row-context-menu {
+  z-index: 1400; display: flex; flex-direction: column; gap: 2px;
+  box-sizing: border-box; width: min(224px, calc(100vw - 16px));
+  max-height: calc(100dvh - 16px); padding: 4px; overflow: auto;
+  border: 1px solid var(--color-divider, var(--border));
+  border-radius: max(8px, var(--radius-popover, var(--radius)));
+  background: var(--color-panel, var(--surface)); color: var(--color-text, var(--text));
+  box-shadow: var(--shadow-2); font-size: 13px; scrollbar-width: thin;
+}
+.row-context-menu > button {
+  display: flex; align-items: center; gap: 8px; min-height: 32px; width: 100%;
+  min-width: 0; padding: 4px 8px; border: 0; border-radius: var(--radius-control, var(--radius));
+  background: transparent; color: inherit; text-align: start; font: inherit; cursor: pointer;
+}
+.row-context-menu > button > svg { flex: none; color: var(--color-muted, var(--text-muted)); }
+.row-context-menu > button > span { min-width: 0; flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.row-context-menu > button:is(:hover, :focus-visible):not(:disabled) { background: var(--color-selected, var(--neutral-soft)); }
+.row-context-menu > button:focus-visible { outline: 2px solid var(--color-accent, var(--primary)); outline-offset: -2px; }
+.row-context-menu > button:disabled { opacity: .5; cursor: default; }
+.row-context-menu > button.danger, .row-context-menu > button.danger > svg { color: var(--danger-strong); }
+.row-context-menu > button.danger:hover:not(:disabled) { background: var(--danger-soft); }
+.row-context-menu > hr { width: auto; align-self: stretch; border: 0; border-top: 1px solid var(--color-divider, var(--border)); margin: 3px 4px; }
+.row-context-menu > .context-menu-back { color: var(--color-muted, var(--text-muted)); }
+.row-context-menu > .context-menu-caption { padding: 4px 8px; color: var(--color-muted, var(--text-muted)); font-size: 12px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.row-context-menu > button[aria-checked="true"] > svg:last-child { color: var(--color-text, var(--text)); }
+@media (pointer: coarse) { .row-context-menu > button { min-height: 40px; } }

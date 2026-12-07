@@ -1,6 +1,8 @@
-import { useEffect, useId, useState } from 'react';
-import { ArrowLeft, ChevronRight, GitBranch, GitFork, X } from 'lucide-react';
-import { ModalSurface } from '../components/ModalSurface';
+import { useEffect, useId, useRef, useState } from 'react';
+import { ArrowLeft, ChevronRight, Folder, GitBranch, GitFork, X } from 'lucide-react';
+import { ConversationDetailsPopover } from './ConversationDetailsPopover';
+import { ExecutorLogo } from './ConversationToolbarMenu';
+import { BusyIndicator } from '../components/BusyIndicator';
 import { managedSessions, type ManagedSubmoduleStep, type ManagedWorkspaceInventory, type ManagedWorkspaceObservation, type ManagedWorkspaceReview, type ManagedWorkspaceStatus } from '../services/managedSessions';
 import { conversationWorkStatus, type ConversationWorkSnapshot } from '../work/conversationActions';
 import type { ConversationSelection } from './ConversationProjectList';
@@ -44,6 +46,9 @@ export function ConversationGitWorkspaceButton({ project, revision = '', label, 
 }) {
   const [inventory, setInventory] = useState<{ project: string; revision: string; value: ManagedWorkspaceInventory }>();
   const [opened, setOpened] = useState(false);
+  const trigger = useRef<HTMLButtonElement>(null);
+  useEffect(() => { setOpened(false); }, [active, project, workspace]);
+  const close = () => { setOpened(false); trigger.current?.focus({ preventScroll: true }); };
   useEffect(() => {
     if (!active || !project) return;
     let canceled = false;
@@ -64,21 +69,23 @@ export function ConversationGitWorkspaceButton({ project, revision = '', label, 
   const title = workspace === undefined ? '工作区 · ' + label
     : ['当前工作区', current?.branch, current?.target_branch && '目标 ' + current.target_branch, activeStatus?.statusLabel].filter(Boolean).join(' · ');
   return <>
-    <button className={workspace === undefined ? 'conversation-project-icon conversation-git-trigger' : 'btn btn-icon conversation-git-trigger'}
+    <button ref={trigger} className={workspace === undefined ? 'conversation-project-icon conversation-git-trigger' : 'btn btn-icon conversation-git-trigger'}
       type="button" aria-label={workspace === undefined ? title + '（' + rows.length + '）' : title} title={title}
-      aria-haspopup="dialog" aria-expanded={opened} onClick={() => setOpened(true)}>
+      aria-haspopup="dialog" aria-expanded={opened} onClick={() => setOpened(value => !value)}>
       <GitFork size={15} aria-hidden="true" />
       {workspace === undefined ? <span>{rows.length}{data?.incomplete ? '+' : ''}</span> : null}
       {activeStatus ? <span className="conversation-git-activity" aria-hidden="true" /> : null}
     </button>
     {opened ? <WorkspaceInventory key={project} project={project} title={label} revision={revision} initial={data!} current={current}
-      snapshot={snapshot} onClose={() => setOpened(false)} onSelect={selection => { setOpened(false); onSelect(selection); }} /> : null}
+      anchor={trigger.current} sidebar={workspace === undefined} snapshot={snapshot} onClose={close} onDismiss={() => setOpened(false)}
+      onSelect={selection => { setOpened(false); onSelect(selection); }} /> : null}
   </>;
 }
 
-function WorkspaceInventory({ project, title, revision, initial, current, snapshot, onClose, onSelect }: {
+function WorkspaceInventory({ project, title, revision, initial, current, anchor, sidebar, snapshot, onClose, onDismiss, onSelect }: {
   project: string; title: string; revision: string; initial: ManagedWorkspaceInventory; current?: ManagedWorkspaceObservation;
-  snapshot?: ConversationWorkSnapshot | null; onClose: () => void; onSelect: (selection: ConversationSelection) => void;
+  anchor: HTMLElement | null; sidebar: boolean; snapshot?: ConversationWorkSnapshot | null;
+  onClose: () => void; onDismiss: () => void; onSelect: (selection: ConversationSelection) => void;
 }) {
   const id = useId();
   const [selected, setSelected] = useState(current?.path);
@@ -90,6 +97,8 @@ function WorkspaceInventory({ project, title, revision, initial, current, snapsh
   const [working, setWorking] = useState(false);
   const [workspaceName, setWorkspaceName] = useState('');
   const [confirmReclaim, setConfirmReclaim] = useState(false);
+  const headingRef = useRef<HTMLButtonElement>(null);
+  useEffect(() => { headingRef.current?.focus({ preventScroll: true }); }, [selected]);
   const source = inventory.workspaces.find(item => item.main && !item.external);
   async function manage(action: 'create' | 'reclaim' | 'restore' | 'finish-create', workspaceId?: string) {
     setWorking(true);
@@ -128,13 +137,14 @@ function WorkspaceInventory({ project, title, revision, initial, current, snapsh
     return () => { canceled = true; };
   }, [project, revision, refresh]);
   const heading = row ? row.main ? '主工作区' : '独立工作区' : '工作区';
-  return <ModalSurface className="conversation-git-drawer" titleId={id} onClose={onClose} dismissOnBackdrop>
+  return <ConversationDetailsPopover className="conversation-git-popover" anchor={anchor} align={sidebar ? 'anchor' : 'header'}
+    titleId={id} onClose={onClose} onDismiss={onDismiss}>
     <header>
-      {row ? <button className="btn btn-icon" type="button" aria-label="返回工作区列表" title="返回工作区列表" onClick={() => { setSelected(undefined); setConfirmReclaim(false); }}><ArrowLeft size={16} aria-hidden="true" /></button> : null}
+      {row ? <button ref={headingRef} className="btn btn-icon" type="button" aria-label="返回工作区列表" title="返回工作区列表" onClick={() => { setSelected(undefined); setConfirmReclaim(false); }}><ArrowLeft size={16} aria-hidden="true" /></button> : null}
       <h2 id={id}>{heading}<small>{title}</small></h2>
-      <button className="btn btn-icon" type="button" data-initial-focus aria-label="关闭工作区" title="关闭工作区" onClick={onClose}><X size={16} aria-hidden="true" /></button>
+      <button ref={!row ? headingRef : undefined} className="btn btn-icon" type="button" aria-label="关闭工作区" title="关闭工作区" onClick={onClose}><X size={16} aria-hidden="true" /></button>
     </header>
-    <div className="conversation-git-content">
+    <div className="conversation-git-content" aria-busy={working}>
       {error || inventory.incomplete ? <p role="status">部分工作区暂未读取。 <button className="btn btn-quiet" onClick={() => setRefresh(value => value + 1)}>重新读取</button></p> : null}
       {lifecycleIssue ? <p role="alert">{lifecycleIssue}</p> : null}
       {row ? <WorkspaceDetails key={row.path + refresh} project={project} row={row} snapshot={snapshot} onSelect={onSelect} />
@@ -168,7 +178,7 @@ function WorkspaceInventory({ project, title, revision, initial, current, snapsh
         </li>)}</ul>
       </section> : null}
     </div>
-  </ModalSurface>;
+  </ConversationDetailsPopover>;
 }
 
 function WorkspaceDetails({ project, row, snapshot, onSelect }: {
@@ -186,13 +196,13 @@ function WorkspaceDetails({ project, row, snapshot, onSelect }: {
   const { catalog, loading, failed, retry, more } = useConversationDirectory({ enabled: true, revision: 0, projectId: project, workspace: row.path, archived: null, limit: 12 });
   const activeStatus = activity(row, snapshot, project);
   return <>
+    <div className="conversation-git-path" title={row.path}><Folder size={15} aria-hidden="true" /><span>{row.path}</span></div>
     <dl className="conversation-git-details">
-      <dt>路径</dt><dd>{row.path}</dd>
       <dt>分支</dt><dd>{row.branch || '游离 HEAD'}</dd>
       {!row.main ? <><dt>合入目标</dt><dd title={row.target_path ?? undefined}>{row.target_branch ? row.target_branch + ' · 主工作区' : '待确定'}</dd></> : null}
       {row.external || row.locked || row.independent_clone ? <><dt>目录</dt><dd>{[row.independent_clone && '独立克隆', row.external && '外部工作区', row.locked && 'Git 已锁定'].filter(Boolean).join(' · ')}</dd></> : null}
       {activeStatus ? <><dt>对话状态</dt><dd>{activeStatus.statusLabel}</dd></> : null}
-      <dt>Git 状态</dt><dd>{observation === undefined ? '正在读取…' : observation === null ? <>暂未读取 <button type="button" className="btn btn-quiet" onClick={() => { setObservation(undefined); setRetryStatus(value => value + 1); }}>重试</button></>
+      <dt>Git 状态</dt><dd>{observation === undefined ? <span role="status" className="conversation-git-loading"><BusyIndicator size={12} />正在读取…</span> : observation === null ? <>暂未读取 <button type="button" className="btn btn-quiet" onClick={() => { setObservation(undefined); setRetryStatus(value => value + 1); }}>重试</button></>
         : [observation.ahead ? '领先 ' + observation.ahead : '', observation.behind ? '落后 ' + observation.behind : '',
           observation.has_local_changes ? '有未提交改动' : '无普通文件改动', observation.has_submodules ? '含子模块' : '',
           observation.has_submodules === null ? '子模块待核对' : ''].filter(Boolean).join(' · ')}</dd>
@@ -207,7 +217,7 @@ function WorkspaceDetails({ project, row, snapshot, onSelect }: {
       <ul className="conversation-git-rows">{catalog?.sessions.map(session => {
         const summary = catalog.summaries[session.session_id];
         return <li key={session.session_id}><button type="button" onClick={() => onSelect({ session, summary, fromProject: true })}>
-          <span>{summary?.title || '新对话'}</span>{summary?.archived ? <small>已归档</small> : null}<ChevronRight size={14} aria-hidden="true" />
+          <ExecutorLogo provider={session.runtime_provider} /><span title={summary?.title || '新对话'}>{summary?.title || '新对话'}</span>{summary?.archived ? <small>已归档</small> : null}<ChevronRight size={14} aria-hidden="true" />
         </button></li>;
       })}</ul>
       {catalog?.next_cursor ? <button type="button" className="btn" onClick={more} disabled={loading}>加载更多</button> : null}

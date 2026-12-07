@@ -468,8 +468,8 @@
   cursor: pointer;
 }
 .workspace-conversations-list-section > summary::-webkit-details-marker { display: none; }
-.workspace-conversations-list-section > summary > :last-child { flex: none; margin-inline-start: auto; transition: transform 120ms ease-out; }
-.workspace-conversations-list-section:not([open]) > summary > :last-child { transform: rotate(-90deg); }
+.workspace-conversations-list-section > summary > svg { flex: none; margin-inline-start: auto; transition: transform 120ms ease-out; }
+.workspace-conversations-list-section:not([open]) > summary > svg { transform: rotate(-90deg); }
 .workspace-conversations-list-section > summary:hover { background: var(--neutral-soft); color: var(--text); }
 .workspace-conversations-list-section > summary:focus-visible { outline: 2px solid var(--primary); outline-offset: 2px; }
 .conversation-projects { position: relative; min-width: 0; flex: none; margin-block-start: 5px; }
@@ -649,9 +649,9 @@
 .conversation-row-menu > .conversation-row-menu-danger, .conversation-row-menu > .conversation-row-menu-danger > svg { color: var(--danger); }
 .conversation-row-menu > hr { width: 100%; border: 0; border-top: 1px solid var(--border); margin: 3px 0; }
 .conversation-rename-field { display: grid; gap: var(--space-1); }
-.workspace-handoff { box-sizing: border-box; width: min(640px, calc(100% - 2 * var(--space-3))); max-height: calc(100% - 2 * var(--space-3)); padding: var(--space-4); border: 1px solid var(--border); border-radius: var(--radius-lg); background: var(--surface); color: var(--text); box-shadow: var(--shadow-2); font-size: var(--fs-body); }
+.workspace-handoff { box-sizing: border-box; width: min(600px, calc(100% - 2 * var(--space-3))); max-height: calc(100% - 2 * var(--space-3)); padding: 20px; border: 1px solid var(--border); border-radius: max(12px, var(--radius-lg)); background: var(--surface); color: var(--text); box-shadow: var(--shadow-2); font-size: var(--fs-body); line-height: 1.5; }
 .workspace-handoff::backdrop { background: var(--modal-scrim); }
-.workspace-handoff h2 { margin: 0 0 var(--space-2); }
+.workspace-handoff h2 { margin: 0 0 var(--space-2); font-size: 16px; font-weight: 600; line-height: 1.35; }
 .workspace-handoff p, .workspace-handoff label { margin-block: var(--space-2); color: var(--text-muted); }
 .workspace-handoff p[role="alert"] { color: var(--danger); }
 .workspace-handoff label { display: grid; gap: var(--space-1); }
@@ -677,7 +677,7 @@
   max-width: 100%;
   margin-inline: auto;
 }
-.workspace-conversation-messages article { min-width: 0; margin-bottom: 22px; color: var(--text); font-size: var(--conversation-font-size, 16px); line-height: 1.7; overflow-wrap: anywhere; }
+.workspace-conversation-messages article { min-width: 0; margin-bottom: 16px; color: var(--text); font-size: var(--conversation-font-size, 16px); line-height: 1.7; overflow-wrap: anywhere; }
 .workspace-conversation-messages article.user { width: fit-content; max-width: min(88%, 410px); margin-inline-start: auto; margin-block-end: var(--space-3); }
 .conversation-generating { display: flex; align-items: center; gap: 7px; min-height: 26px; color: var(--text-muted); font-size: var(--fs-meta); }
 .managed-user-bubble { padding: 8px 12px; border-radius: 12px; background: var(--conversation-user-bubble); font-size: 14px; }
@@ -1078,6 +1078,7 @@
 .conversation-inline-feedback {
   grid-column: 1 / -1;
   min-width: 0;
+  width: 100%;
   margin-block-start: 4px;
 }
 .conversation-inline-feedback .conversation-composer-status {
@@ -1088,7 +1089,7 @@
   padding: 0;
   background: transparent;
 }
-.conversation-inline-feedback .conversation-composer-status > span { flex: 1 1 10rem; }
+.conversation-inline-feedback .conversation-composer-status > span { flex: 1 1 auto; min-width: 0; }
 .conversation-inline-feedback .conversation-composer-status > :is(button, details) { margin-block: 1px; }
 .conversation-inline-feedback .conversation-composer-status .btn-icon {
   width: 28px;
@@ -1195,7 +1196,7 @@
   .conversation-project-icon { width: 44px; }
 }
 @media (prefers-reduced-motion: reduce) {
-  .workspace-conversations-list-section > summary > :last-child { transition: none; }
+  .workspace-conversations-list-section > summary > svg { transition: none; }
   .workspace-conversation-composer-card > .workspace-conversation-send-action { transition: none; }
   .workspace-conversation-composer-card > .workspace-conversation-send-action:active:not(:disabled) { transform: none; }
 }

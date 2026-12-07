@@ -39,7 +39,15 @@ try{
  assert.equal(await directory.getByRole('button',{name:'已归档',exact:true}).getAttribute('aria-pressed'),'true');await directory.getByRole('button',{name:/已归档回归样本/}).waitFor();assert.equal(await directory.locator('.navigation-directory-item').count(),1);await directory.getByRole('button',{name:'已删除',exact:true}).click();await directory.getByRole('button',{name:/已删除回归样本/}).waitFor();assert.equal(await directory.locator('.navigation-directory-item').count(),1);await directory.getByRole('button',{name:'最近',exact:true}).click();await directory.locator('.navigation-directory-item').first().waitFor();
  await directory.getByRole('searchbox',{name:'搜索完整会话历史',exact:true}).fill('发布前检查');await page.waitForTimeout(250);await directory.locator('.navigation-directory-item').first().waitFor();await shot('conversation-search');await page.keyboard.press('Escape');
  await rail.getByRole('button',{name:'对话',exact:true}).focus();await page.keyboard.press('Control+k');await directory.waitFor();await page.keyboard.press('Escape');checks.push('one-conversation-search-with-query-archive-delete-and-keyboard-entry');
- const project=sidebar.getByRole('button',{name:'视频流程',exact:true});await project.click({button:'right'});let menu=page.getByRole('menu',{name:'项目操作 · 视频流程',exact:true});await menu.waitFor();await menu.getByRole('menuitem',{name:'分区',exact:true}).click();await shot('project-context');await page.keyboard.press('Escape');assert.equal(await project.evaluate(n=>n===document.activeElement),true);
+ const project=sidebar.getByRole('button',{name:'视频流程',exact:true});await project.click({button:'right'});let menu=page.getByRole('menu',{name:'项目操作 · 视频流程',exact:true});await menu.waitFor();
+ await shot('project-menu-primary');
+ await menu.getByRole('menuitem',{name:'分区',exact:true}).click();
+ await menu.getByRole('menuitemradio',{name:'项目（未分区）',exact:true}).waitFor();
+ assert.equal(await menu.getByRole('menuitem',{name:'管理项目',exact:true}).count(),0);
+ await shot('project-context');
+ await menu.getByRole('menuitem',{name:'返回项目操作',exact:true}).click();
+ await menu.getByRole('menuitem',{name:'管理项目',exact:true}).waitFor();
+ await page.keyboard.press('Escape');assert.equal(await project.evaluate(n=>n===document.activeElement),true);
  await project.press('Shift+F10');await menu.waitFor();await page.keyboard.press('Escape');
  const normal=sidebar.locator('.conversation-projects > details > summary').first();await normal.click({button:'right'});await page.getByRole('menuitem',{name:'新建分区',exact:true}).click();let form=page.getByRole('dialog',{name:'新建分区',exact:true});await form.getByLabel('分区名称',{exact:true}).fill('审核分区');await form.getByRole('button',{name:'保存分区',exact:true}).click();const section=sidebar.locator('.conversation-project-section > summary').filter({hasText:'审核分区'});await section.press('Shift+F10');await page.getByRole('menu',{name:'分区操作 · 审核分区',exact:true}).waitFor();await shot('section-context');await page.keyboard.press('Escape');checks.push('project-and-section-pointer-keyboard-context-menus-with-focus-return');
  await sidebar.locator('[data-session-row="managed:workspace-preview"]').first().click();

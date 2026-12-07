@@ -278,7 +278,7 @@ try {
   assert.deepEqual(await messages(actions), ['请解释这个构建步骤。', '请解释这个构建步骤。']);
   cases.push('regenerate-adds-a-new-text-turn-and-keeps-original');
 
-  await actions.locator('article.assistant').last().getByRole('button', { name: '引用到草稿' }).press('Enter');
+  await openMessageAction(actions.locator('article.assistant').last(), false, '引用到草稿');
   assert.equal(await draft.inputValue(), '> 这是可以重新生成的文字回复。\n\n');
   await actions.waitForFunction(() => document.activeElement === document.querySelector('textarea[aria-label="消息"]'));
   await openMessageAction(actions.locator('article.user').first(), true, '编辑消息');
@@ -294,10 +294,26 @@ try {
   cases.push('quote-focuses-composer-and-preserves-draft', 'sent-message-edit-adds-new-turn-without-rewriting-history');
 
   await (await sessionAction(actions, '删除对话')).click();
-  await actions.getByRole('dialog', { name: '删除对话确认' }).getByRole('button', { name: '取消' }).click();
+  const deleteDialog = actions.getByRole('dialog', { name: '删除对话？' });
+  await deleteDialog.waitFor();
+  const dialogInsets = await deleteDialog.evaluate(node => {
+    const box = node.getBoundingClientRect();
+    const title = node.querySelector('.modal-head strong').getBoundingClientRect();
+    const body = node.querySelector('.conversation-folder-body p').getBoundingClientRect();
+    return { title: title.left - box.left, body: body.left - box.left, top: title.top - box.top };
+  });
+  assert.ok(dialogInsets.title >= 16 && dialogInsets.top >= 16 && Math.abs(dialogInsets.title - dialogInsets.body) <= 1);
+  await actions.screenshot({path:resolve(evidence,'delete-dialog-desktop.png')});
+  await actions.setViewportSize({width:360,height:680});
+  const compactDialog = await deleteDialog.boundingBox();
+  assert.ok(compactDialog && compactDialog.x>=12 && compactDialog.x+compactDialog.width<=348);
+  await actions.screenshot({path:resolve(evidence,'delete-dialog-360.png')});
+  await actions.keyboard.press('Escape');
+  await deleteDialog.waitFor({state:'hidden'});
+  await actions.setViewportSize({width:1024,height:768});
   await waitForSessionFocus(actions);
   await (await sessionAction(actions, '删除对话')).click();
-  await actions.getByRole('button', { name: '确认删除', exact: true }).click();
+  await deleteDialog.getByRole('button', { name: '删除', exact: true }).click();
   await actions.getByRole('heading', { name: '想在这个工作区做什么？' }).waitFor();
   await showHistory(actions);
   await actions.getByRole('combobox', { name: '对话状态' }).selectOption('deleted');

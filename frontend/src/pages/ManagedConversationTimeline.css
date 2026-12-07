@@ -78,6 +78,10 @@
 .managed-tool-result[open] > summary { border-end-start-radius: 0; border-end-end-radius: 0; }
 .managed-tool-result > summary::-webkit-details-marker { display: none; }
 .managed-tool-result > summary:focus-visible { outline: 2px solid var(--primary); outline-offset: 2px; }
+.managed-command-result { border-color: transparent; margin-block-end: 2px; }
+.managed-command-result[open] { border-color: var(--border); }
+.managed-command-result > summary { min-height: 30px; padding-block: 3px; }
+.managed-command-result > summary .managed-tool-status { background: transparent; padding-inline: 0; }
 .managed-tool-disclosure { flex-shrink: 0; transition: transform 120ms ease-out; }
 .managed-tool-result[open] .managed-tool-disclosure { transform: rotate(90deg); }
 .managed-file-review { padding: var(--space-3); border-block-start: 1px solid var(--border); color: var(--text); font-size: var(--fs-meta); min-width: 0; }
@@ -104,8 +108,8 @@
 
 .user .managed-message-author { position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
 .user .managed-message-text { margin: 0; }
-.workspace-conversation-messages article.user { position: relative; display: block; }
-.managed-user-bubble { min-width: 0; }
+.workspace-conversation-messages article.user { position: relative; display: flex; flex-direction: column; align-items: flex-end; }
+.managed-user-bubble { min-width: 0; max-width: 100%; }
 .workspace-conversation-messages article.assistant:not(.managed-conversation-preview) { position: relative; }
 .managed-turn-time {
   margin-block: 16px 8px;
@@ -115,15 +119,6 @@
   font-variant-numeric: tabular-nums;
 }
 .managed-turn-time:first-child { margin-block-start: 0; }
-.managed-turn-inline-time {
-  display: block;
-  margin-block-start: 2px;
-  text-align: end;
-  color: var(--text-muted);
-  font-size: var(--fs-meta);
-  line-height: 1.4;
-  font-variant-numeric: tabular-nums;
-}
 .managed-turn-process { margin-block: 12px 4px; color: var(--text-muted); font-size: var(--fs-meta); font-variant-numeric: tabular-nums; }
 .managed-turn-duration { line-height: 1.5; }
 .managed-turn-process > summary { display: flex; min-height: 30px; align-items: center; gap: 6px; padding-inline: 4px; list-style: none; cursor: pointer; }
@@ -141,39 +136,25 @@
 .managed-markdown :is(h1,h2,h3,h4) { margin-block-start: var(--space-4); }
 .managed-markdown > :first-child { margin-block-start: var(--space-1); }
 .managed-markdown-code { border-radius: var(--radius-lg); }
-.managed-message-actions { display: flex; align-items: center; gap: 4px; color: var(--text-muted); font-size: var(--fs-meta); }
-.user .managed-message-actions { justify-content: flex-end; }
-.managed-message-actions .btn { width: 32px; min-height: 32px; padding: 0; border-color: transparent; background: transparent; color: var(--text-muted); }
-.managed-message-actions .btn:hover { background: var(--surface-muted); color: var(--text); }
+.managed-message-actions {
+  display: flex; align-items: center; gap: 2px; min-height: 28px;
+  margin-block-start: 4px; color: var(--text-muted); font-size: 12px; line-height: 1.4;
+}
+.managed-message-actions .btn {
+  width: 28px; min-width: 28px; min-height: 28px; padding: 0;
+  border: 0; border-radius: var(--radius-control, var(--radius)); background: transparent; color: var(--text-muted);
+}
+.managed-message-actions .btn:is(:hover, [aria-expanded="true"]) { background: var(--neutral-soft); color: var(--text); }
 .managed-message-actions .btn:focus-visible { outline: 2px solid var(--primary); outline-offset: 2px; }
+.managed-message-action-time { margin-inline-start: 4px; white-space: nowrap; font-variant-numeric: tabular-nums; }
 .managed-message-menu-time { display: flex; align-items: center; gap: 8px; padding: 8px; margin-block-start: 4px; border-block-start: 1px solid var(--border); color: var(--text-muted); font-size: var(--fs-meta); font-variant-numeric: tabular-nums; }
 .managed-message-menu-time svg { flex: none; }
 .managed-message-copy-error { padding: 4px 8px; border-radius: var(--radius); background: var(--surface); color: var(--danger-strong); }
 .managed-markdown-code-bar .managed-code-copy { min-width: 32px; min-height: 28px; padding: 0; border-color: transparent; background: transparent; color: var(--text-muted); }
 .managed-markdown-code-bar .managed-code-copy:hover { background: var(--neutral-soft); color: var(--text); }
-@media (hover: hover) and (pointer: fine) {
-  .workspace-conversation-messages article > .managed-message-actions { position: absolute; inset-block-start: 100%; inset-inline-end: 0; z-index: 1; border-radius: var(--radius); }
-  .workspace-conversation-messages article:not(:is(:hover, :focus-within)) > .managed-message-actions:not(:has([aria-expanded="true"], .managed-message-copy-error)) { opacity: 0; pointer-events: none; }
-  .workspace-conversation-messages article:is(:hover, :focus-within) > .managed-message-actions,
-  .workspace-conversation-messages .managed-message-actions:has([aria-expanded="true"]) { background: var(--surface); box-shadow: var(--shadow-1); }
-  .managed-message-actions { transition: opacity 120ms ease-out; }
-}
-@container conversation-content (width < 460px) {
-  .workspace-conversation-messages article > .managed-message-actions { position: relative; inset: auto; }
-  .workspace-conversation-messages article.user { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: end; column-gap: 2px; }
-  .managed-user-bubble { grid-column: 1; grid-row: 1; }
-  .managed-turn-inline-time { grid-column: 1; grid-row: 2; }
-  .workspace-conversation-messages article.user > .managed-message-actions { grid-column: 2; grid-row: 1 / span 2; align-self: start; }
-  .workspace-conversation-messages article > .managed-message-actions:not(:has([aria-expanded="true"])) { opacity: 1; pointer-events: auto; background: transparent; box-shadow: none; }
-  .managed-message-actions > .managed-message-quick { display: none; }
-}
-@media (max-width: 620px), (hover: none), (pointer: coarse) {
-  .managed-message-actions > .managed-message-quick { display: none; }
-}
 @media (hover: none), (pointer: coarse) {
-  .managed-message-actions .managed-message-more { width: 40px; min-height: 36px; }
+  .managed-message-actions .btn { width: 36px; min-width: 36px; min-height: 36px; }
 }
-@media (prefers-reduced-motion: reduce) { .managed-message-actions { transition: none; } }
 .conversation-resource { position: relative; }
 .conversation-resource-link {
   display: inline; max-width: 100%; padding: 0 .22em; border: 0; border-radius: var(--radius-xs);

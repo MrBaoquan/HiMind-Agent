@@ -433,7 +433,7 @@ try {
   async function renameConversation(title) {
     await (await sessionAction(organize, '重命名')).click();
     await organize.getByRole('textbox', { name: '会话标题', exact: true }).fill(title);
-    await organize.getByRole('button', { name: '保存标题' }).click();
+    await organize.getByRole('button', { name: '保存', exact: true }).click();
     await organize.getByRole('textbox', { name: '会话标题', exact: true }).waitFor({ state: 'detached' });
   }
   await renameConversation('ÉTÉ 中文复核');

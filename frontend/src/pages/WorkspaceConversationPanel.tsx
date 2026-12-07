@@ -4734,7 +4734,7 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
             <p className="conversation-revert-preview">{revertEdit}</p></> : null}</div>
         <footer className="modal-actions">
           <button className="btn" type="button" data-initial-focus onClick={() => { setRevertTurn(''); setRevertEdit(undefined); }}>取消</button>
-          <button className="btn" type="submit" disabled={revertEdit !== undefined && retryDraft(draft, revertEdit, true).state !== 'ready'}>{revertEdit === undefined ? '撤回消息' : '撤回并编辑'}</button>
+          <button className="btn btn-primary" type="submit" disabled={revertEdit !== undefined && retryDraft(draft, revertEdit, true).state !== 'ready'}>{revertEdit === undefined ? '撤回消息' : '撤回并编辑'}</button>
         </footer>
       </form>
     </ModalSurface> : null}
@@ -4744,16 +4744,16 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
         event.preventDefault();
         void organize(rowDialog.session, rowDialog.kind === 'rename' ? { title: rename.trim() } : { deleted: true });
       }}>
-        <header className="modal-head"><strong id={rowDialogHeadingId}>{rowDialog.kind === 'rename' ? '重命名对话' : '删除对话确认'}</strong></header>
+        <header className="modal-head"><strong id={rowDialogHeadingId}>{rowDialog.kind === 'rename' ? '重命名对话' : '删除对话？'}</strong></header>
         <div className="conversation-folder-body">
           {rowDialog.kind === 'rename' ? <label className="conversation-rename-field">会话标题
             <input data-initial-focus value={rename} maxLength={120} disabled={Boolean(busy)} placeholder="留空恢复默认标题" onChange={event => setRename(event.target.value)} />
-          </label> : <p>删除「{rowTitle(rowDialog.summary)}」后可从「已删除」恢复。执行器中的原生记录仍保留。</p>}
+          </label> : <p>「{rowTitle(rowDialog.summary)}」将移至「已删除」。可从那里恢复，原生记录保留。</p>}
           {issue ? <WorkspaceFeedback issue={issue} /> : null}
         </div>
         <footer className="modal-actions">
           <button type="button" className="btn" data-initial-focus={rowDialog.kind === 'delete' ? true : undefined} disabled={Boolean(busy)} onClick={() => setRowDialog(null)}>取消</button>
-          <button type="submit" className={rowDialog.kind === 'delete' ? 'btn btn-danger' : 'btn'} disabled={Boolean(busy)}>{rowDialog.kind === 'rename' ? '保存标题' : '确认删除'}</button>
+          <button type="submit" className={rowDialog.kind === 'delete' ? 'btn btn-danger' : 'btn btn-primary'} disabled={Boolean(busy)}>{rowDialog.kind === 'rename' ? '保存' : '删除'}</button>
         </footer>
       </form>
     </ModalSurface> : null}

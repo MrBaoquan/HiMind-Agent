@@ -8,41 +8,56 @@
   width: 7px; height: 7px; border-radius: 50%; background: var(--accent);
   border: 1px solid var(--surface);
 }
-.conversation-git-drawer {
-  position: fixed; inset: 0 0 0 auto; margin: 0; width: min(440px, 100vw);
-  max-width: 100vw; height: 100dvh; max-height: 100dvh;
-  overflow: hidden; border: 0; border-inline-start: 1px solid var(--border-strong); box-shadow: var(--shadow-3);
+.conversation-details-popover.conversation-git-popover {
+  width: min(400px, calc(100vw - 16px)); max-height: min(680px, calc(100dvh - 16px));
+  font-size: var(--fs-body); line-height: 1.5; border-radius: max(12px, var(--radius-popover));
 }
-.conversation-git-drawer[open] { display: flex; flex-direction: column; }
-.conversation-git-drawer > header {
-  display: flex; align-items: center; gap: var(--space-2); padding: var(--space-3) var(--space-4);
+.conversation-git-popover > header {
+  display: flex; flex: none; align-items: center; gap: 8px; padding: 12px 16px;
   border-block-end: 1px solid var(--border);
 }
-.conversation-git-drawer h2 { flex: 1; min-width: 0; margin: 0; font-size: 15px; }
-.conversation-git-drawer h2 small { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 12px; font-weight: normal; color: var(--text-muted); }
-.conversation-git-content { overflow: auto; padding: var(--space-3) var(--space-4); }
+.conversation-git-popover h2 { flex: 1; min-width: 0; margin: 0; font-size: 15px; line-height: 1.35; font-weight: 600; }
+.conversation-git-popover h2 small { display: block; margin-top: 2px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 12px; font-weight: normal; color: var(--text-muted); }
+.conversation-git-popover > header .btn-icon {
+  width: 28px; min-width: 28px; min-height: 28px; padding: 4px; border-color: transparent;
+  background: transparent; color: var(--text-muted);
+}
+.conversation-git-popover > header .btn-icon:hover { color: var(--text); background: var(--neutral-soft); }
+.conversation-git-content { min-height: 0; overflow: auto; padding: 12px 16px 16px; scrollbar-width: thin; scrollbar-color: var(--border-strong) transparent; }
+.conversation-git-popover :is(button, input, select):focus-visible { outline: 2px solid var(--primary); outline-offset: -2px; }
+.conversation-git-content > p { margin: 4px 0 12px; color: var(--text-muted); }
 .conversation-git-rows { padding: 0; margin: 0; list-style: none; }
 .conversation-git-rows button {
-  width: 100%; min-width: 0; display: flex; align-items: center; padding: var(--space-2);
-  gap: var(--space-2); border: 1px solid transparent; border-radius: var(--radius-md);
-  text-align: start; color: inherit; background: transparent;
+  width: 100%; min-width: 0; min-height: 36px; display: flex; align-items: center; padding: 4px 8px;
+  gap: 8px; border: 0; border-radius: var(--radius-control, var(--radius));
+  text-align: start; color: inherit; background: transparent; font: inherit; cursor: pointer;
 }
-.conversation-git-rows button:hover, .conversation-git-rows button[aria-current] { background: var(--surface-hover); }
-.conversation-git-rows button > span { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+.conversation-git-rows button:is(:hover, :focus-visible, [aria-current]) { background: var(--neutral-soft); }
+.conversation-git-rows button > span { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .conversation-git-rows button > svg { flex: none; }
+.conversation-git-rows button > svg:last-child { color: var(--text-muted); }
+.conversation-git-rows button strong { font-weight: 500; }
 .conversation-git-rows small { display: block; color: var(--text-muted); overflow-wrap: anywhere; }
+.conversation-git-path { display: flex; align-items: start; gap: 8px; padding: 8px 12px; background: var(--surface-muted); border-radius: var(--radius-control, var(--radius)); }
+.conversation-git-path svg { flex: none; margin-top: 2px; color: var(--text-muted); }
+.conversation-git-path span { min-width: 0; overflow-wrap: anywhere; user-select: text; font-size: 12px; }
 .conversation-git-details {
   display: grid; grid-template-columns: max-content minmax(0, 1fr);
-  gap: var(--space-2) var(--space-4); margin: var(--space-2) 0 var(--space-4);
+  gap: 8px 16px; margin: 12px 0 16px;
 }
 .conversation-git-details dt { color: var(--text-muted); }
 .conversation-git-details dd { margin: 0; overflow-wrap: anywhere; }
-.conversation-git-sessions { border-block-start: 1px solid var(--border); padding-block-start: var(--space-3); }
-.conversation-git-sessions h3 { margin: 0 0 var(--space-2); font-size: 13px; }
-.conversation-git-integration { margin-block: var(--space-3); }
+.conversation-git-loading { display: inline-flex; align-items: center; gap: 6px; color: var(--text-muted); }
+.conversation-git-sessions { border-block-start: 1px solid var(--border); padding-block-start: 12px; }
+.conversation-git-sessions h3 { margin: 0 0 4px; font-size: 12px; font-weight: 600; color: var(--text-muted); }
+.conversation-git-sessions > p { color: var(--text-muted); margin: 8px 0; }
+.conversation-git-integration { margin-block: 12px; }
 .conversation-git-integration pre {
   max-height: 240px; overflow: auto; padding: var(--space-2);
   background: var(--surface-hover); border: 1px solid var(--border);
 }
 .conversation-git-integration code { overflow-wrap: anywhere; }
-.conversation-git-merge-actions { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2); }
+.conversation-git-merge-actions { display: flex; flex-wrap: wrap; align-items: end; gap: 8px; margin-block: 12px; }
+.conversation-git-merge-actions label { display: grid; gap: 4px; flex: 1 1 132px; min-width: 0; color: var(--text-muted); font-size: 12px; }
+.conversation-git-popover label :is(input, select) { width: 100%; min-width: 0; max-width: 100%; }
+@media (pointer: coarse) { .conversation-git-popover > header .btn-icon { width: 40px; min-height: 40px; } .conversation-git-rows button { min-height: 44px; } }
