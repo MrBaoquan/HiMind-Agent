@@ -127,7 +127,7 @@ export type ManagedLivePreview = {
 };
 export type ManagedBackgroundActivity = { process_ids: string[]; segment: string; owner: string };
 export type ManagedTurnFailure =
-  | { kind: 'model_unavailable'; http_status: number; model?: string }
+  | { kind: 'model_unavailable'; http_status?: number; model?: string }
   | { kind: 'image_input_unsupported'; http_status?: number }
   | { kind: 'route_not_found'; http_status: number }
   | { kind: 'http_error'; http_status: number };

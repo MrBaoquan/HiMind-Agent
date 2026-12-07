@@ -33,13 +33,14 @@ pub(crate) fn valid_failure(value: &Value) -> bool {
     let status = value["http_status"].as_u64();
     match value["kind"].as_str() {
         Some("model_unavailable") => {
-            status == Some(404)
-                && match fields.get("model") {
-                    Some(model) => {
-                        fields.len() == 3 && model.as_str().is_some_and(safe_model_label)
+            fields.len() == 1
+                || status == Some(404)
+                    && match fields.get("model") {
+                        Some(model) => {
+                            fields.len() == 3 && model.as_str().is_some_and(safe_model_label)
+                        }
+                        None => fields.len() == 2,
                     }
-                    None => fields.len() == 2,
-                }
         }
         Some("route_not_found") => fields.len() == 2 && status == Some(404),
         Some("image_input_unsupported") => {
@@ -84,7 +85,10 @@ fn turn_failure(error: &Value) -> Option<Value> {
             None => json!({"kind":"image_input_unsupported"}),
         });
     }
-    let http_status = http_status?;
+    let model_not_found = error["codexErrorInfo"].as_str() == Some("modelNotFound");
+    let Some(http_status) = http_status else {
+        return model_not_found.then(|| json!({"kind":"model_unavailable"}));
+    };
     if http_status == 404
         && message.contains(crate::session_service::service_routes::UPSTREAM_NOT_FOUND)
     {
@@ -102,6 +106,9 @@ fn turn_failure(error: &Value) -> Option<Value> {
             json!({"kind":"model_unavailable","http_status":http_status,"model":model})
         }
         Some(_) => json!({"kind":"model_unavailable","http_status":http_status}),
+        None if model_not_found && http_status == 404 => {
+            json!({"kind":"model_unavailable","http_status":http_status})
+        }
         None => json!({"kind":"http_error","http_status":http_status}),
     })
 }
@@ -507,6 +514,25 @@ mod tests {
             }
             assert!(!diagnostic.to_string().contains("private"));
         }
+    }
+
+    #[test]
+    fn native_model_not_found_preserves_reason_without_inventing_http_status() {
+        let event = project(&json!({"method":"turn/completed","params":{
+            "threadId":"thread-1","turn":{"id":"turn-1","status":"failed","error":{
+                "message":"Model unavailable at https://private.invalid",
+                "additionalDetails":"private fixture",
+                "codexErrorInfo":"modelNotFound"
+            }}
+        }}))
+        .unwrap()
+        .unwrap();
+        let diagnostic = &event.payload["failure"];
+        assert_eq!(*diagnostic, json!({"kind":"model_unavailable"}));
+        assert!(valid_failure(diagnostic));
+        assert!(!valid_failure(
+            &json!({"kind":"model_unavailable","http_status":null})
+        ));
     }
 
     #[test]

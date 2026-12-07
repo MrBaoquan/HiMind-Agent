@@ -1282,7 +1282,8 @@ managedSessions.send = async (id, content, request, grant, imageGrantIds = [], m
         version: 1, kind: 'file_edit', origin: 'native_tool_result', path: 'src/edited.md', fragments: [{ old_text: 'before', new_text: 'after' }], truncated: false,
       } });
     }
-    append(id, 'turn.failed', turn, '', { outcome: 'failed' });
+    append(id, 'turn.failed', turn, '', { outcome: 'failed',
+      ...(scenario.has('native-model-not-found') ? { failure: { kind: 'model_unavailable' } } : {}) });
     return receipt;
   }
   if ((receipt.session.runtime_provider === 'personal.claude' && new URLSearchParams(location.search).has('claude-auth-error'))

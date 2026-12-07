@@ -56,8 +56,9 @@ async function measure(page, name) {
   geometry.push({ name, ...result });
 }
 try {
-  const replay = await failedFixture('text-failure');
+  const replay = await failedFixture('text-failure&native-model-not-found');
   const recovery = replay.page.getByRole('region', {name:'本轮失败', exact:true});
+  await recovery.getByText('当前服务找不到所选模型。', { exact: true }).waitFor();
   await recovery.getByRole('button', {name:'重试回复', exact:true}).waitFor();
   assert.equal(await recovery.getByRole('button', {name:'编辑消息', exact:true}).count(), 0);
   await recovery.getByLabel('恢复选项', {exact:true}).click();

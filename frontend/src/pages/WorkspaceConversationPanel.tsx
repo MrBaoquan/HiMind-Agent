@@ -4141,7 +4141,9 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
     : nativeOutcomeUnknown ? '连接中断，结果未知。核对文件和工具结果后再续聊。'
     : turnFailure?.kind === 'image_input_unsupported' ? '当前模型无法读取图片。'
     : turnFailure?.kind === 'route_not_found' ? '找不到所选模型或接口（HTTP 404）。'
-    : turnFailure?.kind === 'model_unavailable' ? `已送达，执行失败。当前服务不支持${turnFailure.model ? `模型 ${turnFailure.model}` : '所选模型'}（HTTP ${turnFailure.http_status}）。请选择可用模型再发送。`
+    : turnFailure?.kind === 'model_unavailable' ? turnFailure.http_status
+      ? `已送达，执行失败。当前服务不支持${turnFailure.model ? `模型 ${turnFailure.model}` : '所选模型'}（HTTP ${turnFailure.http_status}）。请选择可用模型再发送。`
+      : '当前服务找不到所选模型。'
     : turnFailure?.kind === 'http_error' ? `已送达，执行服务返回 HTTP ${turnFailure.http_status}。`
     : '回复失败';
   const switchPendingDraft = uncheckedDelivery?.request_id === switchRequestForView ? uncheckedDelivery : undefined;
