@@ -11,6 +11,9 @@ use std::path::{Path, PathBuf};
 
 const INPUT: &str = "Synthetic isolated proposal input.\n";
 const ANSWER: &str = r#"{"ack":"R56"}"#;
+// The live fixture deadline includes durable SQLite setup after Node starts.
+// Slow Windows test volumes can otherwise consume the entire sending window.
+const LIVE_FIXTURE_TIMEOUT: Duration = Duration::from_secs(60);
 
 #[test]
 fn inbox_slow_consumer_keeps_a_burst_and_terminal_without_blocking_the_reader() {
@@ -981,7 +984,7 @@ impl Fixture {
             },
             policy,
             None,
-            Duration::from_secs(5),
+            LIVE_FIXTURE_TIMEOUT,
             &|| Ok(()),
         )
     }
@@ -1054,7 +1057,7 @@ fn with_launch_input(
             native_provider,
             model: "gpt-6.1-sol",
         },
-        Duration::from_secs(20),
+        LIVE_FIXTURE_TIMEOUT,
     )
     .unwrap();
     let (mut binding, owner) = start_codex_sender_fixture(
@@ -1161,8 +1164,8 @@ fn synthetic_legacy_origin_drift_on_second_read_never_consumes_the_send_boundary
             .send(permit, INPUT, &json!({"type":"object"}), &|| false)
             .err();
         assert!(
-            matches!(&failure, Some(SendFailure::NotSent(_))),
-            "legacy origin drift crossed the send boundary: {change}: {failure:?}"
+            matches!(&failure, Some(SendFailure::NotSent(code)) if *code != DEADLINE),
+            "legacy origin drift did not reach the recheck: {change}: {failure:?}"
         );
         let after = ledger
             .mission_proposal_readback(&binding.run_id, &binding.step_id, 1)
@@ -1545,7 +1548,7 @@ fn sparse_wire_only_freezes_the_exact_scope_after_qualified_native_completion() 
                 native_provider: "fixture",
                 model: "gpt-6.1-sol",
             },
-            Duration::from_secs(20),
+            LIVE_FIXTURE_TIMEOUT,
         )
         .unwrap();
         let base = WorkspaceBytes::from([
