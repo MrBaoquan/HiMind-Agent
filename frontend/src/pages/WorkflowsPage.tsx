@@ -95,8 +95,8 @@ type WorkflowsPageProps = {
   onReject: (runId: string, stepId: string) => Promise<void>;
   onResume: (runId: string, feedback: string) => Promise<void>;
   onCancel: (runId: string) => Promise<void>;
-  onStart: (packageId: string, input: Record<string, unknown>) => Promise<WorkflowLocalRun>;
-  onPreflight: (packageId: string, input: Record<string, unknown>) => Promise<WorkflowPreflight>;
+  onStart: (packageId: string, input: Record<string, unknown>, expectedDigest?: string) => Promise<WorkflowLocalRun>;
+  onPreflight: (packageId: string, input: Record<string, unknown>, expectedDigest?: string) => Promise<WorkflowPreflight>;
   onSaveCredentialFile: (connectorId: string, handle: string) => Promise<boolean>;
   onSaveCredentialSecret: (connectorId: string, handle: string, secret: string) => Promise<void>;
   onInstallLocal: () => Promise<void>;
@@ -1041,10 +1041,13 @@ export function WorkflowsPage({ active = true, snapshot, runtimeProfiles = [], m
   function loadStartInput(prefill?: Record<string, unknown>) {
     if (!selectedWorkflow) return;
     const fields = normalizedStartFields(selectedWorkflow);
-    const values = initialFormValues(fields, prefill);
+    const origin = initialContext?.conversationWorkflow;
+    const base = prefill ?? (origin?.id === selectedWorkflow.package.id && origin.workspace
+      ? { workspace_root: origin.workspace } : {});
+    const values = initialFormValues(fields, base);
     setStartForm(values);
-    setStartBaseInput(prefill || {});
-    setStartInput(JSON.stringify({ ...(prefill || {}), ...fieldsToInput(fields, values) }, null, 2));
+    setStartBaseInput(base);
+    setStartInput(JSON.stringify({ ...base, ...fieldsToInput(fields, values) }, null, 2));
     setStartMode('form');
   }
 
@@ -1192,12 +1195,17 @@ export function WorkflowsPage({ active = true, snapshot, runtimeProfiles = [], m
     return execution ? { ...input, execution } : input;
   }
 
+  function expectedDigest(workflowId: string) {
+    const origin = initialContext?.conversationWorkflow;
+    return origin?.id === workflowId ? origin.digest : undefined;
+  }
+
   async function runPreflight() {
     if (!selectedWorkflow) return false;
     setPreflightBusy(true);
     setStartError('');
     try {
-      const report = await onPreflight(selectedWorkflow.package.id, effectiveStartInput());
+      const report = await onPreflight(selectedWorkflow.package.id, effectiveStartInput(), expectedDigest(selectedWorkflow.package.id));
       setPreflight(report);
       return report.ready;
     } catch (error) {
@@ -1230,7 +1238,7 @@ export function WorkflowsPage({ active = true, snapshot, runtimeProfiles = [], m
     setStartError('');
     try {
       const input = effectiveStartInput();
-      const report = preflight || await onPreflight(selectedWorkflow.package.id, input);
+      const report = preflight || await onPreflight(selectedWorkflow.package.id, input, expectedDigest(selectedWorkflow.package.id));
       setPreflight(report);
       if (!report.ready) {
         setStartError(preflightNote(report, '启动前检查未通过'));
@@ -1238,7 +1246,7 @@ export function WorkflowsPage({ active = true, snapshot, runtimeProfiles = [], m
       }
       // 启动后直接落到这次运行上：用户马上能在详情里看到当前步骤在跑，
       // 而不是回到列表里自己找刚才那一条。
-      const started = await onStart(selectedWorkflow.package.id, input);
+      const started = await onStart(selectedWorkflow.package.id, input, expectedDigest(selectedWorkflow.package.id));
       setSelectedWorkflowId(selectedWorkflow.package.id);
       if (started?.run_id) {
         setStartedRunId(started.run_id);
@@ -1582,12 +1590,12 @@ export function WorkflowsPage({ active = true, snapshot, runtimeProfiles = [], m
     setPresetBusy(`run:${preset.id}`);
     setPresetError('');
     try {
-      const report = await onPreflight(selectedWorkflow.package.id, payload);
+      const report = await onPreflight(selectedWorkflow.package.id, payload, expectedDigest(selectedWorkflow.package.id));
       if (!report.ready) {
         setPresetError(preflightNote(report, '启动前检查未通过，请先处理依赖再运行。'));
         return;
       }
-      const started = await onStart(selectedWorkflow.package.id, payload);
+      const started = await onStart(selectedWorkflow.package.id, payload, expectedDigest(selectedWorkflow.package.id));
       if (!started?.run_id) return;
       setStartedRunId(started.run_id);
       setStartOpen(false);

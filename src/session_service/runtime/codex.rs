@@ -1460,6 +1460,10 @@ fn handler_with_runtime(
                 launch.validate_file()?;
             }
             gateway_ready(&rpc)?;
+            if let Some(expected) = &request.expected_executor {
+                let actual = launch.as_ref().ok_or("SESSION_EXECUTOR_UNBOUND")?;
+                expected.ensure_matches(&actual.binding)?;
+            }
             if request.operation == "skills.select" {
                 let id = request
                     .content
@@ -2259,9 +2263,9 @@ fn handler_with_runtime(
                     .skill_references
                     .as_ref()
                     .map(|value| {
-                        serde_json::from_value::<Vec<super::codex_skills::SkillReference>>(
-                            value.clone(),
-                        )
+                        serde_json::from_value::<
+                            Vec<crate::session_service::conversation_skills::SkillReference>,
+                        >(value.clone())
                     })
                     .transpose()
                     .map_err(|_| "CODEX_SKILL_REFERENCE_INVALID")?
@@ -2362,17 +2366,37 @@ fn handler_with_runtime(
                         return Err(super::codex_images::UNSUPPORTED.into());
                     }
                 }
-                let input = if !references.is_empty() {
+                use crate::session_service::conversation_skills;
+                conversation_skills::validate_references(&references, PROVIDER)?;
+                let guidance =
+                    conversation_skills::guidance(Some(Path::new(&workspace)), &references, "")?;
+                let native_references = references
+                    .iter()
+                    .filter(|item| item.is_native())
+                    .cloned()
+                    .collect::<Vec<_>>();
+                let mut input = if !native_references.is_empty() {
                     super::codex_skills::turn_input(
                         &rpc,
                         &workspace,
                         content,
                         &images,
-                        &references,
+                        &native_references,
                     )?
+                } else if content.trim().is_empty() && images.is_empty() {
+                    json!([])
                 } else {
                     super::codex_images::turn_input(content, &images).map_err(str::to_owned)?
                 };
+                if let Some(guidance) = guidance {
+                    if content.chars().count() + guidance.chars().count() > 32_000 {
+                        return Err("SESSION_SKILL_GUIDANCE_TOO_LONG".into());
+                    }
+                    input
+                        .as_array_mut()
+                        .ok_or(conversation_skills::INVALID)?
+                        .push(json!({"type":"text","text":guidance,"text_elements":[]}));
+                }
                 let mut params = json!({"threadId":native,"input":input,"clientUserMessageId":request_id,
                     "approvalPolicy":access.approval_policy(),"sandboxPolicy":access.turn_policy(&workspace)});
                 if let Some(model_id) = effective_model {
@@ -2497,7 +2521,21 @@ fn handler_with_runtime(
                         request_id.into(),
                     );
                 }
-                Ok(json!({"result":{"ok":true,"value":{"accepted":true,"turn_id":id}}}))
+                let mut acknowledgement =
+                    json!({"result":{"ok":true,"value":{"accepted":true,"turn_id":id}}});
+                if !references.is_empty() {
+                    let skills = conversation_skills::receipt(&references, "codex_turn_start");
+                    let evidence = codex_events::observation(
+                        native,
+                        id,
+                        "skill.received",
+                        request_id,
+                        json!({"skills":skills,"request_id":request_id}),
+                    )?;
+                    persist(&ledger, &workspace, &evidence, personal.as_ref())?;
+                    acknowledgement["result"]["value"]["skills"] = skills;
+                }
+                Ok(acknowledgement)
             }
             "snapshot" | "reconcile" => {
                 let thread = match rpc.call(
@@ -3640,9 +3678,12 @@ readline.on('line', line => {
         let created = execute(json!({"operation":"create","execution_access":access})).unwrap();
         assert_eq!(created["provider_session_id"], "fixture-native");
         let skills = execute(json!({"operation":"skills.list"})).unwrap();
-        assert_eq!(skills.as_array().unwrap().len(), 1);
+        assert_eq!(skills.as_array().unwrap().len(), 2);
         assert_eq!(skills[0]["name"], "review");
         assert_eq!(skills[0]["scope"], "repo");
+        assert_eq!(skills[1]["name"], "review");
+        assert_eq!(skills[1]["scope"], "user");
+        assert_ne!(skills[0]["id"], skills[1]["id"]);
         assert!(skills[0].get("path").is_none());
         assert_eq!(
             execute(json!({"operation":"skills.refresh"})).unwrap()[0]["display_name"],
@@ -3806,7 +3847,11 @@ readline.on('line', line => {
             .list_session_events(&reference.session_id, 0, 200)
             .unwrap()
             .0;
-        assert_eq!(events.len(), 8);
+        assert_eq!(events.len(), 9);
+        assert!(events
+            .iter()
+            .any(|row| row.event.event_type == "skill.received"
+                && row.event.payload["skills"][0]["evidence"] == "codex_turn_start"));
         assert!(
             execute(json!({"operation":"preview","session_id":reference.session_id}))
                 .unwrap()

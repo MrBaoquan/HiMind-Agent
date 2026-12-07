@@ -6,6 +6,8 @@ use serde_json::{json, Value};
 use std::path::Path;
 
 pub(crate) mod changes;
+pub(crate) mod conversation_capabilities;
+pub(crate) mod conversation_skills;
 mod conversation_tools;
 pub(crate) use conversation_tools::desktop_operation as desktop_conversation_tools;
 pub(crate) mod first_submission;
@@ -31,14 +33,7 @@ pub(crate) mod workflow_artifacts;
 pub(crate) mod workspace_browser;
 pub(crate) use query::capability_schema;
 
-pub(crate) fn skill_catalog(
-    provider_id: &str,
-    workspace: &str,
-    force_reload: bool,
-    select_id: Option<&str>,
-) -> Result<Value, String> {
-    provider::skill_catalog(provider_id, workspace, force_reload, select_id)
-}
+pub(crate) use conversation_skills::desktop_catalog as skill_catalog;
 
 #[cfg(test)]
 mod managed_integration_tests;
@@ -100,7 +95,7 @@ struct ManagedSendRequest {
     #[serde(default)]
     file_references: Vec<local_results::WorkspaceFileReference>,
     #[serde(default)]
-    skill_references: Vec<runtime::codex_skills::SkillReference>,
+    skill_references: Vec<conversation_skills::SkillReference>,
     model_id: Option<String>,
     reasoning_effort: Option<String>,
     expected_service_route: Option<String>,
@@ -189,6 +184,7 @@ pub(crate) fn inbox_item_view(
         "service_route":item.context["service_route"],
         "file_references":file_references,
         "skill_references":skill_references,
+        "skill_reference_details":item.context["skill_references"],
         "native_command":item.context["native_command"].as_str(),
         "command_error":item.context["command_error"].as_str(),
         "delivery_error":item.context["delivery_error"].as_str(),
@@ -1017,6 +1013,8 @@ fn invoke_managed_with_switch_handoff(
                 "image_grant_id",
                 "image_grant_ids",
                 "file_grant_id",
+                "file_references",
+                "skill_references",
                 "service_route",
                 "switch_handoff",
                 QUEUED_EXECUTION,
@@ -1065,10 +1063,10 @@ fn invoke_managed_with_switch_handoff(
                 context["file_references"] = json!(request.file_references);
             }
             if !request.skill_references.is_empty() {
-                if reference.runtime_provider != crate::runtime::PROVIDER_CODEX {
-                    return Err("SESSION_RUNTIME_PROVIDER_UNSUPPORTED".into());
-                }
-                runtime::codex_skills::validate_references(&request.skill_references)?;
+                conversation_skills::validate_references(
+                    &request.skill_references,
+                    &reference.runtime_provider,
+                )?;
                 context["skill_references"] = json!(request.skill_references);
             }
             if let Some(grant) = request.file_grant_id {

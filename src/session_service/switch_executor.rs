@@ -690,11 +690,7 @@ fn first_send(
     }) {
         return Err("SESSION_SWITCH_ATTACHMENTS_REQUIRE_RESELECT".into());
     }
-    if intent.provider != crate::runtime::PROVIDER_CODEX
-        && input["skill_references"]
-            .as_array()
-            .is_some_and(|refs| !refs.is_empty())
-    {
+    if super::conversation_skills::needs_reselection(&input["skill_references"], &intent.provider) {
         return Err("SESSION_SWITCH_SKILL_REVIEW_REQUIRED".into());
     }
     if with_handoff(message, &intent.handoff).chars().count() > 32_000 {

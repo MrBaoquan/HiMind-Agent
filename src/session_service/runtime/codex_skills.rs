@@ -1,6 +1,7 @@
 //! Active Codex CLI skills come from the owning app-server, never a local guess.
 use super::codex_rpc::Rpc;
-use serde::{Deserialize, Serialize};
+use crate::session_service::conversation_skills::SkillReference;
+use serde::Serialize;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::collections::HashSet;
@@ -24,6 +25,14 @@ pub(crate) struct SkillSummary {
     pub description: String,
     pub display_name: String,
     pub scope: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub package: Option<crate::session_service::conversation_skills::PackageReference>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub blocked_reason: Option<String>,
 }
 
 impl From<&Skill> for SkillSummary {
@@ -34,16 +43,12 @@ impl From<&Skill> for SkillSummary {
             description: skill.description.clone(),
             display_name: skill.display_name.clone(),
             scope: skill.scope.clone(),
+            package: None,
+            version: None,
+            source: None,
+            blocked_reason: None,
         }
     }
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct SkillReference {
-    pub id: String,
-    pub name: String,
-    pub revision: String,
 }
 
 impl Skill {
@@ -54,7 +59,7 @@ impl Skill {
         )
     }
 
-    fn revision(&self) -> Result<String, String> {
+    pub(in crate::session_service) fn revision(&self) -> Result<String, String> {
         const MAX_SKILL_BYTES: u64 = 512 * 1024;
         let error = "CODEX_SKILL_REFERENCE_STALE";
         let path = Path::new(&self.path).canonicalize().map_err(|_| error)?;
@@ -92,7 +97,8 @@ pub(crate) fn validate_references(references: &[SkillReference]) -> Result<(), S
     let mut ids = HashSet::new();
     if references.len() > 8
         || references.iter().any(|reference| {
-            !valid_id(&reference.id)
+            !reference.is_native()
+                || !valid_id(&reference.id)
                 || !valid_id(&reference.revision)
                 || !valid_skill_name(&reference.name)
                 || !ids.insert(&reference.id)
@@ -111,11 +117,14 @@ pub(super) fn select(rpc: &Rpc, workspace: &str, id: &str) -> Result<SkillRefere
         .into_iter()
         .find(|skill| skill.id() == id)
         .ok_or("CODEX_SKILL_REFERENCE_STALE")?;
-    let revision = skill.revision()?;
+    let (revision, native_package) =
+        super::super::conversation_skills::native_identity(workspace, &skill)?;
     Ok(SkillReference {
         id: id.into(),
         name: skill.name,
         revision,
+        package: None,
+        native_package,
     })
 }
 
@@ -123,7 +132,7 @@ fn safe_text(value: &str, max: usize) -> bool {
     !value.trim().is_empty() && value.len() <= max && !value.chars().any(char::is_control)
 }
 
-pub(super) fn valid_skill_name(name: &str) -> bool {
+pub(crate) fn valid_skill_name(name: &str) -> bool {
     safe_text(name, 160)
         && name.as_bytes().first().is_some_and(u8::is_ascii_alphabetic)
         && name
@@ -144,7 +153,7 @@ pub(crate) fn available(
         .as_array()
         .filter(|items| items.len() <= 16)
         .ok_or("CODEX_SKILL_CATALOG_INVALID")?;
-    let mut names = HashSet::new();
+    let mut identities = HashSet::new();
     let mut available = Vec::new();
     for entry in entries {
         if crate::workspace_registry::normalize_path(entry["cwd"].as_str().unwrap_or_default())
@@ -179,12 +188,6 @@ pub(crate) fn available(
                 .split_whitespace()
                 .collect::<Vec<_>>()
                 .join(" ");
-            let normalized_name = name.trim().to_lowercase();
-            if !names.insert(normalized_name) {
-                // Codex returns its own precedence order. Keep the first match,
-                // as the provider's native picker does for duplicate names.
-                continue;
-            }
             let display_name = skill
                 .pointer("/interface/displayName")
                 .and_then(Value::as_str)
@@ -195,6 +198,9 @@ pub(crate) fn available(
                 .filter(|scope| matches!(*scope, "user" | "repo" | "system" | "admin"))
                 .ok_or("CODEX_SKILL_CATALOG_INVALID")?
                 .to_owned();
+            if !identities.insert((scope.clone(), name.to_owned(), path.to_owned())) {
+                continue;
+            }
             available.push(Skill {
                 name: name.to_owned(),
                 path: path.to_owned(),
@@ -230,8 +236,10 @@ pub(crate) fn catalog(
     workspace: &str,
     force_reload: bool,
 ) -> Result<Vec<SkillSummary>, String> {
-    available(rpc, workspace, force_reload)
-        .map(|skills| skills.iter().map(SkillSummary::from).collect())
+    let skills = available(rpc, workspace, force_reload)?;
+    let mut summaries = skills.iter().map(SkillSummary::from).collect::<Vec<_>>();
+    super::super::conversation_skills::annotate_native(workspace, &skills, &mut summaries);
+    Ok(summaries)
 }
 
 pub(crate) fn turn_input(
@@ -257,7 +265,9 @@ pub(crate) fn turn_input(
             .iter()
             .find(|skill| skill.name == reference.name && skill.id() == reference.id)
             .ok_or("CODEX_SKILL_REFERENCE_STALE")?;
-        if skill.revision()? != reference.revision {
+        let (revision, package) =
+            super::super::conversation_skills::native_identity(workspace, skill)?;
+        if revision != reference.revision || package != reference.native_package {
             return Err("CODEX_SKILL_REFERENCE_STALE".into());
         }
         parts.push(json!({"type":"skill","name":skill.name,"path":skill.path}));

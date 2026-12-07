@@ -43,6 +43,15 @@ pub(super) enum ChatAction {
         session_id: String,
         request_id: String,
         content: String,
+        #[serde(default)]
+        skill_references: Vec<crate::session_service::conversation_skills::SkillReference>,
+    },
+    SkillsList {
+        session_id: String,
+    },
+    SkillSelect {
+        session_id: String,
+        skill_id: String,
     },
     Interrupt {
         session_id: String,
@@ -167,6 +176,8 @@ fn dispatch_owned_with_reconcile(
         }
         ChatAction::State { session_id, .. }
         | ChatAction::TextSend { session_id, .. }
+        | ChatAction::SkillsList { session_id }
+        | ChatAction::SkillSelect { session_id, .. }
         | ChatAction::Interrupt { session_id, .. } => session_id.as_str(),
     };
     let profile = ledger
@@ -194,8 +205,21 @@ fn dispatch_owned_with_reconcile(
         ChatAction::TextSend {
             request_id,
             content,
+            skill_references,
             ..
-        } => text_send(ledger, &profile, &request_id, &content),
+        } => text_send(ledger, &profile, &request_id, &content, &skill_references),
+        ChatAction::SkillsList { .. } => {
+            if !personal_chat::text_skills_allowed(&profile) {
+                return Ok(json!([]));
+            }
+            crate::session_service::conversation_skills::catalog(None, &[], None)
+        }
+        ChatAction::SkillSelect { skill_id, .. } => {
+            if !personal_chat::text_skills_allowed(&profile) {
+                return Err(SESSION_UNAVAILABLE.into());
+            }
+            crate::session_service::conversation_skills::catalog(None, &[], Some(&skill_id))
+        }
         ChatAction::Interrupt {
             expected_turn_id, ..
         } => interrupt(ledger, &profile, &expected_turn_id),
@@ -235,6 +259,7 @@ fn session_view(
         "execution_mode":"chat_only",
         "execution_provider_id":provider_id,
         "execution_provider_label":provider_label,
+        "supports_text_skills":personal_chat::text_skills_allowed(&profile),
         "workspace_label":workspace_label,
         "workspace_access":workspace_access,
     }))
@@ -325,7 +350,7 @@ fn message_view(row: &Value) -> Option<Value> {
         "event":{
             "event_type":kind,
             "turn_id":event["turn_id"].as_str(),
-            "payload":{"content":content},
+            "payload":{"content":content,"skills":event["payload"]["skills"]},
         },
     }))
 }
@@ -353,6 +378,7 @@ fn text_send(
     profile: &PersonalChatExecutionProfile,
     request_id: &str,
     content: &str,
+    skills: &[crate::session_service::conversation_skills::SkillReference],
 ) -> Result<Value, String> {
     let session_id = &profile.binding.session_id;
     let desktop_id = desktop_request_id(session_id, request_id)?;
@@ -360,7 +386,7 @@ fn text_send(
     {
         return Err("PERSONAL_CHAT_CONTENT_INVALID".into());
     }
-    let result = personal_chat::send(ledger, profile, &desktop_id, content)
+    let result = personal_chat::send_with_skills(ledger, profile, &desktop_id, content, skills)
         .map_err(|error| send_error(&error))?;
     if result["session"]["session_id"] != *session_id
         || result["request_id"] != desktop_id
@@ -380,6 +406,11 @@ fn send_error(error: &str) -> &'static str {
         | "DEEPSEEK_HARNESS_OWNER_BUSY" => "PERSONAL_CHAT_RETRY_BUSY",
         "SESSION_REQUEST_ID_CONFLICT" => "PERSONAL_CHAT_REQUEST_CONFLICT",
         "SESSION_REQUEST_REJECTED" => "PERSONAL_CHAT_SEND_REJECTED",
+        "SESSION_SKILL_REFERENCE_INVALID"
+        | "SESSION_SKILL_REFERENCE_STALE"
+        | "SESSION_SKILL_DELIVERY_UNSUPPORTED"
+        | "SESSION_SKILL_DEPENDENCY_BLOCKED"
+        | "SESSION_SKILL_GUIDANCE_TOO_LONG" => "PERSONAL_CHAT_SKILL_UNAVAILABLE",
         _ => SEND_UNCONFIRMED,
     }
 }

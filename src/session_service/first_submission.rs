@@ -24,7 +24,7 @@ struct Input {
     #[serde(default)]
     file_references: Vec<super::local_results::WorkspaceFileReference>,
     #[serde(default)]
-    skill_references: Vec<super::runtime::codex_skills::SkillReference>,
+    skill_references: Vec<super::conversation_skills::SkillReference>,
 }
 
 #[derive(Deserialize)]
@@ -60,6 +60,10 @@ impl Input {
         super::provider::validate_instance(
             &self.runtime_provider,
             self.runtime_instance_id.as_deref(),
+        )?;
+        super::conversation_skills::validate_references(
+            &self.skill_references,
+            &self.runtime_provider,
         )?;
         let mut create = json!({
             "workspace_root":self.workspace_root, "project_id":self.project_id,

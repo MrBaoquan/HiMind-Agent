@@ -244,6 +244,8 @@ pub(crate) struct InvocationContext {
     pub business_context: Value,
     pub session_id_hash: String,
     pub request_id: String,
+    /// Set by a trusted review surface to bind the reviewed capability contract.
+    pub expected_capability_revision: Option<String>,
     pub plugin_conversation: bool,
     pub record_agent_core_run: bool,
     /// Registered capabilities already traversed in this invocation chain.
@@ -306,6 +308,7 @@ impl InvocationContext {
             business_context: Value::Object(serde_json::Map::new()),
             session_id_hash: String::new(),
             request_id: next_request_id(),
+            expected_capability_revision: None,
             plugin_conversation: false,
             record_agent_core_run: true,
             capability_chain: Vec::new(),

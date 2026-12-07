@@ -132,6 +132,8 @@ pub(crate) async fn invoke_managed_session(
             | "skills.list"
             | "skills.refresh"
             | "skills.select"
+            | "capabilities.list"
+            | "capabilities.invoke"
             | "commands.context"
             | "usage.read"
             | "commands.compact"
@@ -660,6 +662,13 @@ pub(crate) async fn invoke_managed_session(
             .map(|files| json!(files))
             .map_err(|error| error.to_string());
         }
+        if matches!(operation.as_str(), "capabilities.list" | "capabilities.invoke") {
+            if !main_window {
+                return Err("SESSION_OPERATION_UNSUPPORTED".into());
+            }
+            let workspace = registered_workspace(input["workspace_root"].as_str().ok_or("SESSION_WORKSPACE_REQUIRED")?)?;
+            return crate::session_service::conversation_capabilities::desktop_operation(&gateway, &operation, &workspace, input);
+        }
         if matches!(
             operation.as_str(),
             "skills.list" | "skills.refresh" | "skills.select"
@@ -667,35 +676,8 @@ pub(crate) async fn invoke_managed_session(
             if !main_window {
                 return Err("SESSION_WORKSPACE_REQUIRED".into());
             }
-            #[derive(serde::Deserialize)]
-            #[serde(deny_unknown_fields)]
-            struct SkillCatalogRequest {
-                workspace_root: String,
-                runtime_provider: String,
-                skill_id: Option<String>,
-            }
-            let request: SkillCatalogRequest =
-                serde_json::from_value(input).map_err(|_| "SESSION_SKILL_CATALOG_INVALID")?;
-            if request.runtime_provider != crate::runtime::PROVIDER_CODEX {
-                return Err("SESSION_RUNTIME_PROVIDER_UNSUPPORTED".into());
-            }
-            if (operation == "skills.select") != request.skill_id.is_some() {
-                return Err("CODEX_SKILL_REFERENCE_INVALID".into());
-            }
-            let workspace = crate::workspace_registry::normalize_path(&request.workspace_root)?;
-            let registry =
-                crate::workspace_registry::Registry::load().map_err(|error| error.to_string())?;
-            let binding = crate::workspace_registry::resolve_path(&registry, &workspace)?
-                .ok_or("SESSION_WORKSPACE_REQUIRED")?;
-            if !crate::workspace_registry::paths_equal(&binding.workspace.path, &workspace) {
-                return Err("SESSION_WORKSPACE_REQUIRED".into());
-            }
-            return crate::session_service::skill_catalog(
-                &request.runtime_provider,
-                &workspace,
-                operation == "skills.refresh",
-                request.skill_id.as_deref(),
-            );
+            let workspace = registered_workspace(input["workspace_root"].as_str().ok_or("SESSION_WORKSPACE_REQUIRED")?)?;
+            return crate::session_service::skill_catalog(&gateway, &operation, &workspace, input);
         }
         if matches!(operation.as_str(), "codex.models" | "acp.models") {
             #[derive(serde::Deserialize)]

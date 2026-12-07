@@ -51,6 +51,7 @@ pub(crate) struct Request {
     pub request_id: Option<String>,
     pub expected_turn_id: Option<String>,
     pub file_grant_id: Option<String>,
+    pub skill_references: Option<Value>,
 }
 
 pub(crate) fn select_files(
@@ -269,6 +270,16 @@ impl PersonalChatRuntime {
         content: &str,
         provider_request_id: &str,
     ) -> Result<Value, String> {
+        self.send_with_skills(session_id, content, provider_request_id, &[])
+    }
+
+    pub(in crate::session_service) fn send_with_skills(
+        &self,
+        session_id: &str,
+        content: &str,
+        provider_request_id: &str,
+        skills: &[crate::session_service::conversation_skills::SkillReference],
+    ) -> Result<Value, String> {
         let session = self.0.personal_profile(session_id)?.binding;
         self.0.start(
             session,
@@ -279,6 +290,7 @@ impl PersonalChatRuntime {
                 request_id: Some(provider_request_id.into()),
                 expected_turn_id: None,
                 file_grant_id: None,
+                skill_references: (!skills.is_empty()).then(|| json!(skills)),
             },
         )
     }
@@ -545,9 +557,19 @@ impl Owner {
         session: SessionRuntimeReference,
         request: Request,
     ) -> Result<Value, String> {
+        use crate::session_service::conversation_skills;
+        let references = request
+            .skill_references
+            .map(serde_json::from_value::<Vec<conversation_skills::SkillReference>>)
+            .transpose()
+            .map_err(|_| conversation_skills::INVALID)?
+            .unwrap_or_default();
+        conversation_skills::validate_references(&references, PROVIDER)?;
         let content = request
             .content
-            .filter(|c| !c.trim().is_empty() && c.chars().count() <= 32_000)
+            .filter(|c| {
+                (!c.trim().is_empty() || !references.is_empty()) && c.chars().count() <= 32_000
+            })
             .ok_or("CLAUDE_REQUEST_INVALID")?;
         let personal_profile = if self.personal.is_some() {
             if request.file_grant_id.is_some() {
@@ -557,6 +579,10 @@ impl Owner {
         } else {
             None
         };
+        let workspace = personal_profile
+            .is_none()
+            .then(|| Path::new(&self.workspace));
+        let guided = conversation_skills::guidance(workspace, &references, &content)?;
         let provider_id = request.request_id.ok_or("CLAUDE_REQUEST_INVALID")?;
         let turn = wire::request_uuid(&provider_id);
         let session_id = session.session_id.clone();
@@ -658,6 +684,8 @@ impl Owner {
                     &work_turn,
                     &provider_id,
                     &content,
+                    guided.as_deref(),
+                    &references,
                     cwd,
                     resume,
                     &interactions,
@@ -684,10 +712,14 @@ impl Owner {
                 }
             });
         }
-        receipt
+        let details = receipt
             .recv_timeout(READY_TIMEOUT)
             .map_err(|_| "CLAUDE_DELIVERY_UNCONFIRMED")??;
-        Ok(json!({"result":{"ok":true,"value":{"accepted":true,"turn_id":turn}}}))
+        let mut result = json!({"result":{"ok":true,"value":{"accepted":true,"turn_id":turn}}});
+        if !details.is_null() {
+            result["result"]["value"]["skills"] = details;
+        }
+        Ok(result)
     }
 
     fn record(
@@ -754,11 +786,13 @@ impl Owner {
         turn: &str,
         provider_id: &str,
         content: &str,
+        guided: Option<&str>,
+        references: &[crate::session_service::conversation_skills::SkillReference],
         cwd: PathBuf,
         resume: bool,
         interactions: &Mutex<super::claude_interactions::Interactions>,
         control: mpsc::Receiver<mpsc::Sender<Result<(), String>>>,
-        delivered: &mpsc::Sender<Result<(), String>>,
+        delivered: &mpsc::Sender<Result<Value, String>>,
         scope: Option<claude_files::Scope>,
         access: Access,
         native_lease: Option<&crate::workspace_lease::RuntimeLeaseGuard>,
@@ -801,7 +835,7 @@ impl Owner {
         }
         let launch_pid = process.child.id();
         let launch_observed_at = chrono::Utc::now().to_rfc3339();
-        process.write(wire::message(native, turn, content))?;
+        process.write(wire::message(native, turn, guided.unwrap_or(content)))?;
         let started = Instant::now();
         let deadline = started + TURN_TIMEOUT;
         let mut init = false;
@@ -906,13 +940,17 @@ impl Owner {
                             "executor_launch":{"pid":launch_pid,"observed_at":launch_observed_at}
                         })),
                     )?;
-                    self.record(
-                        s,
-                        turn,
-                        "message.user",
-                        turn,
-                        json!({"content":content,"request_id":provider_id,"delivery_evidence":evidence}),
-                    )?;
+                    let mut user = json!({"content":content,"request_id":provider_id,"delivery_evidence":evidence});
+                    let skills = if references.is_empty() {
+                        Value::Null
+                    } else {
+                        let skills = crate::session_service::conversation_skills::receipt(
+                            references, evidence,
+                        );
+                        user["skills"] = skills.clone();
+                        skills
+                    };
+                    self.record(s, turn, "message.user", turn, user)?;
                     self.ledger
                         .set_session_stream_state(&s.session_id, "live")
                         .map_err(|_| "CLAUDE_LEDGER_UNAVAILABLE")?;
@@ -921,7 +959,7 @@ impl Owner {
                         bridge.activate();
                     }
                     preview::begin(&s.session_id, turn, turn, None, None);
-                    let _ = delivered.send(Ok(()));
+                    let _ = delivered.send(Ok(skills));
                 }
                 wire::Frame::Delta(text) if accepted => {
                     preview::append(&s.session_id, turn, turn, text)
@@ -1578,6 +1616,7 @@ foreach ($frame in $frames) { [Console]::Out.WriteLine(($frame | ConvertTo-Json 
                 &profile.binding,
                 text,
                 request,
+                &[],
                 |provider_id| runtime.send(&session.session_id, text, provider_id),
             )
             .unwrap();
@@ -1712,6 +1751,83 @@ foreach ($frame in $frames) { [Console]::Out.WriteLine(($frame | ConvertTo-Json 
         let _ = std::fs::remove_file(script);
         let _ = std::fs::remove_dir_all(fixture_root);
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    #[ignore = "requires real Claude Code authentication and a synthetic model call"]
+    fn native_personal_chat_receives_a_project_free_text_skill() {
+        let (root, owner, session) = personal_fixture(wire::executable().unwrap(), matching_pin);
+        let package = root.join("conversation-text-acceptance");
+        std::fs::create_dir_all(&package).unwrap();
+        let marker = "HIMIND_TEXT_SKILL_READY";
+        std::fs::write(
+            package.join("SKILL.md"),
+            format!("---\nname: conversation-text-acceptance\ndescription: Return a fixture marker\n---\nIf asked for the personal acceptance marker, reply exactly {marker}."),
+        )
+        .unwrap();
+        let manifest = crate::skill::manifest::normalize_standard_package(&package).unwrap();
+        crate::skill::store::SkillStore::new()
+            .install_user_package(&package, &manifest.id, &manifest.version)
+            .unwrap();
+        let rows = crate::session_service::conversation_skills::catalog(None, &[], None).unwrap();
+        let choice = rows
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["package"]["id"] == manifest.id)
+            .unwrap();
+        let reference =
+            crate::session_service::conversation_skills::catalog(None, &[], choice["id"].as_str())
+                .unwrap();
+        let profile = owner.personal_profile(&session.session_id).unwrap();
+        assert!(crate::session_service::personal_chat::text_skills_allowed(
+            &profile
+        ));
+        assert!(profile.binding.workspace_ref.is_none());
+        let receipt = owner
+            .dispatch(json!({
+                "operation":"send","session_id":session.session_id,
+                "request_id":"personal-text-skill-acceptance",
+                "content":"What is the personal acceptance marker?",
+                "skill_references":[reference]
+            }))
+            .unwrap();
+        let delivered = &receipt["result"]["value"]["skills"][0];
+        assert_eq!(delivered["delivery"], "guidance");
+        assert_eq!(delivered["package"]["version"], manifest.version);
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while owner
+            .active
+            .lock()
+            .unwrap()
+            .contains_key(&session.session_id)
+        {
+            assert!(
+                Instant::now() < deadline,
+                "personal Claude text turn did not finish"
+            );
+            thread::sleep(Duration::from_millis(100));
+        }
+        let events = owner
+            .ledger
+            .session_event_window(&session.session_id, 0, "after", 30)
+            .unwrap();
+        let events = events["events"].as_array().unwrap();
+        assert!(events
+            .iter()
+            .any(|row| row["event"]["event_type"] == "message.assistant"
+                && row["event"]["payload"]["content"]
+                    .as_str()
+                    .is_some_and(|text| text.trim() == marker)));
+        assert!(events.iter().all(|row| !row["event"]["event_type"]
+            .as_str()
+            .unwrap()
+            .starts_with("tool.")));
+        println!(
+            "{}",
+            json!({"build_scope":"isolated personal owner fixture","session":session,
+            "executor":owner.executable,"skills":delivered,"assistant_reply":marker,"tool_events":0})
+        );
     }
 
     #[test]

@@ -113,7 +113,7 @@ fn turn_failure(error: &Value) -> Option<Value> {
     })
 }
 
-fn observation(
+pub(super) fn observation(
     native: &str,
     turn: &str,
     kind: &str,
@@ -237,7 +237,10 @@ pub(super) fn project(message: &Value) -> Result<Option<SessionRuntimeEvent>, St
                     for part in parts.into_iter().flatten() {
                         match part.get("type").and_then(Value::as_str) {
                             Some("text") => {
-                                if let Some(text) = part.get("text").and_then(Value::as_str) {
+                                if let Some(text) = part.get("text").and_then(Value::as_str)
+                                    .map(crate::session_service::conversation_skills::visible_codex_text)
+                                    .filter(|text| !text.is_empty())
+                                {
                                     if !visible_content.is_empty() {
                                         visible_content.push('\n');
                                     }
@@ -306,6 +309,17 @@ pub(super) fn project(message: &Value) -> Result<Option<SessionRuntimeEvent>, St
                         _ => "工具调用",
                     }
                     .into();
+                    if item_type == "mcpToolCall" {
+                        let server = item["server"]
+                            .as_str()
+                            .filter(|value| super::codex_skills::valid_skill_name(value));
+                        let tool = item["tool"]
+                            .as_str()
+                            .filter(|value| super::codex_skills::valid_skill_name(value));
+                        if let (Some(server), Some(tool)) = (server, tool) {
+                            label = format!("{server} / {tool}");
+                        }
+                    }
                     if completed {
                         outcome = match item.get("status").and_then(Value::as_str) {
                             Some("failed" | "declined") => "failed",

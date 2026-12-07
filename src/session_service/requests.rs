@@ -310,6 +310,7 @@ pub(super) fn send_without_workspace(
     reference: &SessionRuntimeReference,
     content: &str,
     request_id: &str,
+    skills: &[super::conversation_skills::SkillReference],
     send: impl FnOnce(&str) -> Result<Value, String>,
 ) -> Result<Value, String> {
     reserve_and_send(
@@ -320,6 +321,7 @@ pub(super) fn send_without_workspace(
         None,
         None,
         None,
+        skills,
         send,
     )
 }
@@ -424,6 +426,7 @@ fn reserve_and_send(
     file_grant_id: Option<&str>,
     image_grant_id: Option<&str>,
     model_id: Option<&str>,
+    skills: &[super::conversation_skills::SkillReference],
     send: impl FnOnce(&str) -> Result<Value, String>,
 ) -> Result<Value, String> {
     let id = request_id(supplied)?;
@@ -441,6 +444,9 @@ fn reserve_and_send(
     if let Some(model_id) = model_id {
         identity["model_id"] = json!(model_id);
     }
+    if !skills.is_empty() {
+        identity["skill_references"] = json!(skills);
+    }
     let hash = fingerprint(&identity)?;
     let intent = json!({"session_id":reference.session_id,"provider_request_id":provider_id});
     let (new, record) = ledger
@@ -455,6 +461,9 @@ fn reserve_and_send(
             if let Some(turn) = acknowledgement["result"]["value"]["turn_id"].as_str() {
                 response["turn_id"] = json!(turn);
                 response["acknowledgement"]["result"]["value"]["turn_id"] = json!(turn);
+            }
+            if let Some(details) = acknowledgement.pointer("/result/value/skills") {
+                response["acknowledgement"]["result"]["value"]["skills"] = details.clone();
             }
             ledger
                 .update_session_request(&id, "prepared", "accepted", &response)
@@ -524,6 +533,11 @@ fn known_send_rejection(error: &str) -> bool {
             | "CODEX_SKILL_CATALOG_UNAVAILABLE"
             | "CODEX_SKILL_REFERENCE_INVALID"
             | "CODEX_SKILL_REFERENCE_STALE"
+            | super::conversation_skills::STALE
+            | super::conversation_skills::INVALID
+            | super::conversation_skills::BLOCKED
+            | super::conversation_skills::UNSUPPORTED
+            | "SESSION_SKILL_GUIDANCE_TOO_LONG"
             | "SESSION_SKILL_REFERENCE_DESKTOP_REQUIRED"
             | "SESSION_FILE_REFERENCE_STALE"
             | "SESSION_FILE_REFERENCE_INVALID"
@@ -804,6 +818,12 @@ pub(super) fn dispatch_next(
             }
             response["delivery_state"] = json!("accepted");
             response["acknowledgement"] = acknowledgement.clone();
+            if let Some(skills) = acknowledgement
+                .pointer("/result/value/skills")
+                .filter(|value| value.is_array())
+            {
+                response["skills"] = skills.clone();
+            }
             let turn = acknowledgement["result"]["value"]["turn_id"].as_str();
             if let Some(turn) = turn {
                 response["turn_id"] = json!(turn);
@@ -1882,6 +1902,7 @@ mod recovery_tests {
                     None,
                     None,
                     None,
+                    &[],
                     |_| { Err(error.into()) }
                 )
                 .unwrap_err(),
@@ -1897,6 +1918,7 @@ mod recovery_tests {
                     None,
                     None,
                     None,
+                    &[],
                     |_| { panic!("rejected request was offered again") }
                 )
                 .unwrap_err(),

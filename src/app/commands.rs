@@ -8097,13 +8097,15 @@ pub(crate) async fn start_workflow_run(
     state: State<'_, AgentState>,
     package_id: String,
     input: serde_json::Value,
+    expected_digest: Option<String>,
 ) -> Result<serde_json::Value, String> {
     if window.label() != "main" {
         return Err("Workflow launch requires the native user surface".into());
     }
     let gateway = state.capability_gateway.clone();
     tauri::async_runtime::spawn_blocking(move || {
-        start_workflow_with_gateway(gateway, &package_id, input).map_err(|error| error.to_string())
+        start_workflow_with_gateway(gateway, &package_id, input, expected_digest.as_deref())
+            .map_err(|error| error.to_string())
     })
     .await
     .map_err(|error| error.to_string())?
@@ -8114,10 +8116,11 @@ pub(crate) async fn preflight_workflow_run(
     state: State<'_, AgentState>,
     package_id: String,
     input: serde_json::Value,
+    expected_digest: Option<String>,
 ) -> Result<serde_json::Value, String> {
     let gateway = state.capability_gateway.clone();
     tauri::async_runtime::spawn_blocking(move || {
-        preflight_workflow_with_gateway(gateway, &package_id, input)
+        preflight_workflow_with_gateway(gateway, &package_id, input, expected_digest.as_deref())
             .map_err(|error| error.to_string())
     })
     .await
@@ -8501,6 +8504,7 @@ fn start_workflow_with_gateway(
     gateway: CapabilityGateway,
     package_id: &str,
     input: serde_json::Value,
+    expected_digest: Option<&str>,
 ) -> Result<serde_json::Value, Box<dyn std::error::Error>> {
     let context = InvocationContext::new(
         crate::capability::types::InvocationSource::Workflow,
@@ -8515,8 +8519,10 @@ fn start_workflow_with_gateway(
     );
     // This function is only reached from the native main-window launch form.
     // Model/API scheduling receives its session context in a separate function.
+    let installed = load_reviewed_workflow(package_id, expected_digest)?;
+    let request_id = format!("{}:{}", context.request_id, crate::workflow_request_id());
     let (package, run) =
-        prepare_workflow_run(gateway.clone(), package_id, input.clone(), &context)?;
+        prepare_installed_workflow_run(&gateway, installed, &input, &context, &request_id)?;
     dispatch_run_in_background(gateway, context, package, run.run_id.clone(), input)?;
     Ok(json!({
         "accepted": true,
@@ -8651,13 +8657,25 @@ pub(crate) fn prepare_installed_workflow_run(
     Ok((package, run))
 }
 
+fn load_reviewed_workflow(
+    package_id: &str,
+    expected_digest: Option<&str>,
+) -> Result<crate::workflow::InstalledWorkflow, Box<dyn std::error::Error>> {
+    let installed =
+        crate::workflow::WorkflowStore::open_default()?.load_enabled_for_run(package_id)?;
+    if expected_digest.is_some_and(|digest| digest != installed.package_digest) {
+        return Err("工作流版本已变化，请返回对话重新选择。".into());
+    }
+    Ok(installed)
+}
+
 fn preflight_workflow_with_gateway(
     gateway: CapabilityGateway,
     package_id: &str,
     input: serde_json::Value,
+    expected_digest: Option<&str>,
 ) -> Result<serde_json::Value, Box<dyn std::error::Error>> {
-    let installed =
-        crate::workflow::WorkflowStore::open_default()?.load_enabled_for_run(package_id)?;
+    let installed = load_reviewed_workflow(package_id, expected_digest)?;
     let package = installed.package.clone();
     let context = InvocationContext::new(
         crate::capability::types::InvocationSource::Workflow,

@@ -11,7 +11,7 @@ import { conversationDraftStorageKey, conversationDraftStorageTarget, keepConver
   readConversationReadThrough, readManagedConversationUiState, writeConversationDraft, writeConversationReadThrough,
   writeManagedConversationUiState, type ConversationDraftCopy, type ConversationDraftScope,
   type ConversationReadingPosition, type ManagedConversationUiState } from './managedConversationUiState';
-import type { ManagedSkill, ManagedSkillReference } from '../services/managedSessions';
+import type { ManagedSkill, ManagedSkillReference, SkillCatalogScope } from '../services/managedSessions';
 import { WorkspaceFeedback, type WorkspaceIssue } from './WorkspaceFeedback';
 import { BusyIndicator } from '../components/BusyIndicator';
 import { ModalSurface } from '../components/ModalSurface';
@@ -20,6 +20,7 @@ import { ConversationHeaderContext } from './ConversationHeaderContext';
 import { ConversationDetailsPopover } from './ConversationDetailsPopover';
 import { ConversationModelMenu, isReasoningEffort, type ReasoningEffort } from './ConversationModelMenu';
 import { ConversationTools } from './ConversationTools';
+import { ConversationCapabilities, type ConversationWorkflowSelection } from './ConversationCapabilities';
 import { useConversationCommandMenu } from './ConversationCommandMenu';
 import { ConversationPromptSnippets } from './ConversationPromptSnippets';
 import { ConversationDelivery } from './ConversationDelivery';
@@ -63,7 +64,7 @@ import './WorkspaceConversationPanel.css';
 import '../components/ProductWorkspace.css';
 
 type SidePane = { session: ManagedSession; bringReply: (sessionId: string, sequence: number) => Promise<void> };
-type Props = { active?: boolean; conversationStates?: ConversationWorkSnapshot | null; onAddDirectory?: () => void; projectId: string; includeChildren: boolean; paths: WorkspaceRegistryBinding[]; projectLabels?: ReadonlyMap<string, string>; initialPath?: string; initialSessionId?: string; initialActionTarget?: ConversationActionTarget; initialMessageSequence?: number; initialSelection?: ConversationSelection; initialDraft?: boolean; initialReadingView?: boolean; workItemRequest?: string; projectNavigation?: ConversationProjectNavigation; welcome?: ReactNode; context?: (directory?: ReactNode, showProject?: boolean) => ReactNode; onRevealResult?: (path: string, sessionId: string) => Promise<void>; onOpenWorkflowRun?: (runId: string) => void; onOpenMission?: (id: string) => void; onManageSkills?: () => void; onLocationChange?: (target: NavigationTarget) => void; sidePane?: SidePane };
+type Props = { active?: boolean; conversationStates?: ConversationWorkSnapshot | null; onAddDirectory?: () => void; projectId: string; includeChildren: boolean; paths: WorkspaceRegistryBinding[]; projectLabels?: ReadonlyMap<string, string>; initialPath?: string; initialSessionId?: string; initialActionTarget?: ConversationActionTarget; initialMessageSequence?: number; initialSelection?: ConversationSelection; initialDraft?: boolean; initialReadingView?: boolean; workItemRequest?: string; projectNavigation?: ConversationProjectNavigation; welcome?: ReactNode; context?: (directory?: ReactNode, showProject?: boolean) => ReactNode; onRevealResult?: (path: string, sessionId: string) => Promise<void>; onOpenWorkflowRun?: (runId: string) => void; onOpenWorkflow?: (workflow: ConversationWorkflowSelection) => void; onOpenMission?: (id: string) => void; onManageSkills?: () => void; onLocationChange?: (target: NavigationTarget) => void; sidePane?: SidePane };
 type SessionMenu = ConversationSelection & { trigger: HTMLElement; x: number; y: number };
 type SessionDialog = ConversationSelection & { kind: 'rename' | 'delete'; trigger: HTMLElement };
 
@@ -226,7 +227,7 @@ function SubmittedMessageBubble({ text, imageCount = 0, request, feedback }: { t
   </article>;
 }
 
-export function WorkspaceConversationPanel({ active = true, conversationStates, projectId, includeChildren, paths, projectLabels, initialPath, initialSessionId, initialActionTarget, initialMessageSequence, initialSelection, initialDraft, initialReadingView, workItemRequest, projectNavigation, welcome, context, onRevealResult, onOpenWorkflowRun, onOpenMission, onManageSkills, onAddDirectory, onLocationChange, sidePane }: Props) {
+export function WorkspaceConversationPanel({ active = true, conversationStates, projectId, includeChildren, paths, projectLabels, initialPath, initialSessionId, initialActionTarget, initialMessageSequence, initialSelection, initialDraft, initialReadingView, workItemRequest, projectNavigation, welcome, context, onRevealResult, onOpenWorkflowRun, onOpenWorkflow, onOpenMission, onManageSkills, onAddDirectory, onLocationChange, sidePane }: Props) {
   const [catalog, setCatalog] = useState<ManagedCatalog | null>(null);
   const [selected, setSelected] = useState<ManagedSession | null>(sidePane?.session ?? initialSelection?.session ?? null);
   const [sideSessions, setSideSessions] = useState<Record<string, ManagedSession>>({});
@@ -361,7 +362,7 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
   const contextFilesRevision = useRef(0);
   const contextReadSequence = useRef(0);
   const [retryChoice, setRetryChoice] = useState('');
-  const [messageDraft, setMessageDraft] = useState<{ session: string; content: string; mode: 'edit' | 'quote'; hadAttachments?: boolean; hadReferences?: boolean; imageItem?: ManagedInboxItem } | null>(null);
+  const [messageDraft, setMessageDraft] = useState<{ session: string; content: string; mode: 'edit' | 'quote'; hadAttachments?: boolean; hadReferences?: boolean; skillReferences?: ManagedSkillReference[]; imageItem?: ManagedInboxItem } | null>(null);
   const [stateWarning, setStateWarning] = useState('');
   const [readbackHealth, setReadbackHealth] = useState<{ session: string; statusFailed: boolean; eventsFailed: boolean }>();
   const [reload, setReload] = useState(0);
@@ -1155,7 +1156,7 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
     const key = request.session_id ?? `file-draft:${id}`;
     if (request.snapshot && !current && !uiState.current.draftFiles?.[key]?.length && !uiState.current.draftSkills?.[key]?.length) {
       if (request.snapshot.files.length) saveDraftFiles(key, request.snapshot.files);
-      if (request.snapshot.skills.length && (request.session_id ? composerProvider : provider) === 'personal.codex') {
+      if (request.snapshot.skills.length) {
         saveDraftSkills(key, request.snapshot.skills);
       }
     }
@@ -1242,13 +1243,13 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
     return true;
   }
 
-  async function addDraftSkill(workspace: string, skill: ManagedSkill, stillCurrent: () => boolean) {
+  async function addDraftSkill(scope: SkillCatalogScope, skill: ManagedSkill, stillCurrent: () => boolean) {
     const key = fileDraftKey;
     try {
-      const reference = await managedSessions.referenceSkill(workspace, skill.id);
+      const reference = await managedSessions.referenceSkill(scope, skill.id);
       if (!alive.current || currentFileDraft.current !== key || !stillCurrent()) return false;
       const skills = uiState.current?.draftSkills?.[key] ?? [];
-      const next = skills.filter(item => item.name !== reference.name);
+      const next = skills.filter(item => item.id !== reference.id);
       if (next.length >= 8) {
         setNotice('每条消息最多引用 8 个技能。');
         return false;
@@ -1852,7 +1853,7 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
           saveDraftFiles(key, []);
         }
         const skills = uiState.current?.draftSkills?.[key];
-        if (receipt.session.runtime_provider === 'personal.codex' && skills?.length) {
+        if (skills?.length) {
           saveDraftSkills(receipt.session.session_id, skills);
           saveDraftSkills(key, []);
         }
@@ -2169,8 +2170,8 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
     const { text: content, files, skills, comments, pages, grantId, imageGrantIds } = snapshot;
     const hasImages = Boolean(imageGrantIds?.length);
     const target = expectedProvider ?? (status?.session.session_id === sessionId ? status.session.runtime_provider : undefined);
-    if (skills?.length && target && target !== 'personal.codex') {
-      setNotice('目标执行器无法接收 Codex 技能引用。请核对草稿中的技能后再发送。');
+    if (skills.some(skill => incompatibleSkill(skill, target))) {
+      setNotice('请为目标执行器重选不兼容的技能，或从草稿中移除这些引用。');
       return;
     }
     const submittedText = formatReviewMessage(content, comments, pages);
@@ -2351,6 +2352,11 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
       return;
     }
     saveDraft(item.session, next.content);
+    if (item.skillReferences?.length) {
+      const existing = uiState.current?.draftSkills?.[item.session] ?? [];
+      const saved = new Map([...item.skillReferences, ...existing].map(skill => [skill.id, skill]));
+      saveDraftSkills(item.session, Array.from(saved.values()).slice(0, 8));
+    }
     setNotice(item.hadReferences
       ? '发送前请重新选择本条消息的引用。'
       : item.hadAttachments
@@ -3497,9 +3503,12 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
   }
   const streamState = status?.subscription?.state;
   const capabilities = status?.session.session_id === selectedId ? status?.runtime_capabilities : undefined;
+  function incompatibleSkill(skill: ManagedSkillReference, target: ManagedProvider | undefined) {
+    return Boolean(target && target !== 'personal.codex' && !(skill.package && target === 'personal.claude'));
+  }
   function switchHasAttachments(target: ManagedProvider) {
     return Boolean(selectedGrant || selectedImage || selectedFileReferences.length
-      || target !== 'personal.codex' && selectedSkillReferences.length);
+      || selectedSkillReferences.some(skill => incompatibleSkill(skill, target)));
   }
 
   async function loadSwitchHandoff(change?: { handoff: string; selection_id: string }) {
@@ -3560,11 +3569,11 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
         ({ pending } = await managedSessions.selectExecutorSwitch(session, target, preview.handoff, preview.access, preview.preview_token));
         if (removeAttachments && alive.current) {
           const fileIds = new Set(selectedFileReferences.map(file => file.identity));
-          const skillIds = new Set(selectedSkillReferences.map(skill => skill.id));
+          const skillIds = new Set(selectedSkillReferences.filter(skill => incompatibleSkill(skill, target)).map(skill => skill.id));
           const imageIds = new Set(selectedImages.map(image => image.id));
           if (selectedGrant) setFileGrant(current => current?.session === session && current.value.id === selectedGrant.id ? null : current);
           if (fileIds.size) saveDraftFiles(session, (uiState.current.draftFiles?.[session] ?? []).filter(file => !fileIds.has(file.identity)));
-          if (target !== 'personal.codex' && skillIds.size) {
+          if (skillIds.size) {
             saveDraftSkills(session, (uiState.current.draftSkills?.[session] ?? []).filter(skill => !skillIds.has(skill.id)));
           }
           if (imageIds.size) {
@@ -3793,7 +3802,7 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
       {executorReason ? <p role="status">{executorReason}</p> : null}
       {executorIssue && executorIssue.session === selectedId ? <p role="alert">{executorIssue.message}</p> : null}
       {blockedAttachments && !executorReason ? <div className="conversation-executor-edit" role="group" aria-label="处理不兼容的附件">
-        <p>{selectedSkillReferences.length && blockedAttachments.target !== 'personal.codex'
+        <p>{selectedSkillReferences.some(skill => incompatibleSkill(skill, blockedAttachments.target))
           ? '目标执行器无法使用草稿中的 Codex 技能或原有附件授权。' : '原有附件和文件授权无法用于这次切换。'}</p>
         <button type="button" disabled={disabled}
           onClick={() => void changeExecutor(blockedAttachments.target, close, { removeAttachments: true })}>
@@ -3817,11 +3826,26 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
       </div> : null}
     </>;
   }
+  const draftAccess = provider === 'personal.codex' ? codexAccess : provider === 'personal.claude' ? claudeAccess
+    : provider === 'acp.deepseek-harness' ? harnessAccess : provider === 'acp.workbuddy' ? workBuddyAccess : opencodeAccess;
+  const skillWorkspace = selected ? selected.workspace_ref : currentPath;
+  const composerSkillScope: SkillCatalogScope | undefined = skillWorkspace && !retired && !selectedDeleted ? {
+    workspace_root: skillWorkspace,
+    runtime_provider: composerProvider ?? provider,
+    session_id: selectedId || undefined,
+    runtime_instance_id: pendingExecutor ? status?.executor_switch?.pending?.runtime_instance_id ?? undefined
+      : selectedId && status?.session.session_id === selectedId
+      ? (status.executor?.state === 'bound' ? status.executor.binding.instance.instance_id : undefined) : !selectedId && provider === 'acp.opencode' ? opencodeInstance : undefined,
+    execution_access: selectedId
+      ? pendingExecutor ? executorOptions?.pending?.access : capabilities?.execution_access : draftAccess,
+  } : undefined;
+  const capabilityEntry = composerSkillScope ? <ConversationCapabilities key={JSON.stringify(composerSkillScope)}
+    scope={composerSkillScope} onSkill={addDraftSkill} onWorkflow={onOpenWorkflow} /> : null;
   const commands = useConversationCommandMenu(
     selected ? retired || busy || pendingDelivery ? [] : selected.runtime_provider === 'personal.claude' ? ['permissions'] : ['model', 'permissions']
       : !canDraftNew || pendingCreate ? [] : provider === 'personal.claude' ? ['permissions', 'executor'] : ['model', 'permissions', 'executor'],
     busy || pendingDelivery || retired ? undefined : (selected ? selected.workspace_ref ?? undefined : currentPath),
-    composerProvider ?? provider,
+    composerSkillScope,
     value => selectedId ? saveDraft(selectedId, value) : saveFirstDraft(currentPath, value),
     addDraftFile,
     addDraftSkill,
@@ -4080,9 +4104,10 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
   const workspacePicker = context ? <div className="workspace-conversations-context">
     {context(!historyDocked && !historyView && layout === 'narrow' ? selected ? sessionDirectory : draftDirectory : undefined, !projectNavigation || !historyCanDock)}
   </div> : null;
-  const skillReferenceChips = selectedSkillReferences.length > 0 ? <div className="conversation-file-references" role="group" aria-label="引用的 Codex 技能">
+  const skillReferenceChips = selectedSkillReferences.length > 0 ? <div className="conversation-file-references" role="group" aria-label="引用的技能">
     {selectedSkillReferences.map(skill => <span className="conversation-file-reference" key={skill.id} title={skill.name}>
-      <span>{`$${skill.name}`}{(selected?.runtime_provider ?? provider) !== 'personal.codex' ? ' · 待核对' : ''}</span>
+      <span>{`$${skill.name}`}{skill.package ? ` · v${skill.package.version} · 本轮指导` : `${skill.native_package ? ` · v${skill.native_package.version}` : ''} · Codex 原生`}
+        {incompatibleSkill(skill, composerProvider ?? provider) ? ' · 请重选' : ''}</span>
       <button type="button" className="btn btn-icon" aria-label={`移除技能引用 ${skill.name}`} title="移除技能引用"
         disabled={Boolean(busy || pendingDelivery || pendingCreate)}
         onClick={() => saveDraftSkills(fileDraftKey, selectedSkillReferences.filter(item => item.id !== skill.id))}><X size={13} aria-hidden="true" /></button>
@@ -4324,6 +4349,7 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
       {!uncheckedDelivery && queueNeedsReconciliation && ordinaryRecoveryItem?.content.trim() ? <button type="button" className="btn btn-quiet"
         disabled={Boolean(busy)} onClick={() => applyMessageDraft({ session: selectedId, content: ordinaryRecoveryItem.content,
           mode: 'edit', hadAttachments: ordinaryRecoveryItem.had_attachments,
+          skillReferences: ordinaryRecoveryItem.skill_reference_details ?? undefined,
           hadReferences: Boolean(ordinaryRecoveryItem.file_references?.length || ordinaryRecoveryItem.skill_references?.length) })}>放入草稿</button> : null}
       {uncheckedDelivery?.request_id === missingSteerRequest && !uncheckedDelivery?.stoppedWaiting
         ? <button type="button" className="btn btn-quiet" disabled={Boolean(busy)}
@@ -4398,6 +4424,7 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
     const editable = item.editable || item.had_attachments || item.native_command === 'acp';
     const edit = (image = false) => applyMessageDraft({ session: item.session_id, content: item.content, mode: 'edit',
       ...(image ? { imageItem: item } : { hadAttachments: item.had_attachments,
+        skillReferences: item.skill_reference_details ?? undefined,
         hadReferences: Boolean(item.file_references?.length || item.skill_references?.length) }) });
     const details = <div className="conversation-composer-status needs-attention">
       <span role="status"><CircleAlert size={14} aria-hidden="true" />{explanation}</span>
@@ -4433,8 +4460,6 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
     </div>;
     addMessageFeedback(item.content, item.image_count ?? 0, item.request_id, item.turn_id, details);
   }
-  const draftAccess = provider === 'personal.codex' ? codexAccess : provider === 'personal.claude' ? claudeAccess
-    : provider === 'acp.deepseek-harness' ? harnessAccess : provider === 'acp.workbuddy' ? workBuddyAccess : opencodeAccess;
   function selectDraftAccess(value: string) {
     if (!isConversationAccess(provider, value)) return;
     setAccessOverrides({ path: currentPath, choices: { ...accessChoices, [provider]: value } });
@@ -5110,7 +5135,7 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
                 {item.file_references?.length ? <div className="conversation-inbox-file-references" aria-label="引用的工作区文件">
                   <FileCode2 size={13} aria-hidden="true" /><span title={item.file_references.join('\n')}>{item.file_references.join('、')}</span>
                 </div> : null}
-                {item.skill_references?.length ? <div className="conversation-inbox-file-references" aria-label="引用的 Codex 技能">
+                {item.skill_references?.length ? <div className="conversation-inbox-file-references" aria-label="引用的技能">
                   <span>{item.skill_references.map(skill => `$${skill}`).join('、')}</span>
                 </div> : null}
                 {editable && editingInboxItem === editKey ? <div className="workspace-conversation-inbox-editor">
@@ -5193,6 +5218,7 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
             },
           }}>
           <div className="conversation-composer-controls">
+            {capabilityEntry}
             {selected.runtime_provider !== 'himind.builtin' ? <ConversationPermissionMenu key={selectedId}
               provider={composerProvider ?? selected.runtime_provider} value={pendingExecutor ? executorOptions?.pending?.access : capabilities?.execution_access}
               nextTurnOptions={capabilities?.editable_execution_access}
@@ -5358,6 +5384,7 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
               <Plus size={20} aria-hidden="true" />
             </button> : null}
             <div className="conversation-composer-controls">
+              {capabilityEntry}
               <ConversationPermissionMenu key={provider} provider={provider} value={draftAccess}
                 disabled={Boolean(busy) || Boolean(pendingCreate)} onSelect={selectDraftAccess}
                 onRemember={ownsCurrentPath ? value => {

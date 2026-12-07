@@ -152,7 +152,7 @@ pub(crate) fn capability_schema(operation: &str) -> Value {
                 ,"expected_execution_access":{"type":"string","enum":["text_suggestions","read_only","workspace_write","approval_required","full_access","workspace_tools","workspace_tools_unelevated"],"description":"Expected desktop access mode when the first prompt is admitted."}
                 ,"expected_service_route":{"type":"string","pattern":"^himind-[a-f0-9]{64}$","description":"Expected desktop AI service snapshot when the first prompt is admitted."}
                 ,"skill_references":{"type":"array","minItems":1,"maxItems":8,"items":{
-                    "type":"object","properties":{"name":{"type":"string","minLength":1,"maxLength":160},"id":{"type":"string","pattern":"^[a-f0-9]{64}$"},"revision":{"type":"string","pattern":"^[a-f0-9]{64}$"}},
+                    "type":"object","properties":{"name":{"type":"string","minLength":1,"maxLength":160},"id":{"type":"string","pattern":"^[a-f0-9]{64}$"},"revision":{"type":"string","pattern":"^[a-f0-9]{64}$"},"package":{"type":"object","properties":{"id":{"type":"string","maxLength":128},"version":{"type":"string","maxLength":128}},"required":["id","version"],"additionalProperties":false}},
                     "required":["name","id","revision"],"additionalProperties":false
                 }}
                 ,"context":{"type":"object","maxProperties":32}
