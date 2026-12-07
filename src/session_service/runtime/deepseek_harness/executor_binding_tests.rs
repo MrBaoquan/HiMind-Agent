@@ -476,6 +476,7 @@ fn changed_initialize_identity_is_rejected_and_reaped_before_native_resume_or_pr
 
 #[test]
 fn same_path_content_change_and_missing_launcher_never_fall_back_to_path_discovery() {
+    use crate::session_service::runtime::retry_fixture_sharing;
     use std::io::{Seek, SeekFrom};
     let fixture = Fixture::new(Backend::OpenCode, true);
     let process = fixture.connect(None).unwrap();
@@ -488,11 +489,17 @@ fn same_path_content_change_and_missing_launcher_never_fall_back_to_path_discove
     )
     .unwrap();
     let file = expected.instance.executable.clone();
-    let mut opened = std::fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open(&file)
-        .unwrap();
+    let wait_for_image = || std::thread::sleep(Duration::from_millis(20));
+    let mut opened = retry_fixture_sharing(
+        || {
+            std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&file)
+        },
+        wait_for_image,
+    )
+    .unwrap();
     opened.seek(SeekFrom::End(-1)).unwrap();
     let mut byte = [0];
     opened.read_exact(&mut byte).unwrap();
@@ -507,7 +514,7 @@ fn same_path_content_change_and_missing_launcher_never_fall_back_to_path_discove
         matches!(fixture.connect(Some(&expected)),Err(error) if error=="SESSION_EXECUTOR_BINDING_CONFLICT")
     );
     drop(launch);
-    std::fs::remove_file(&file).unwrap();
+    retry_fixture_sharing(|| std::fs::remove_file(&file), wait_for_image).unwrap();
     assert!(
         matches!(fixture.connect(Some(&expected)),Err(error) if error=="SESSION_EXECUTOR_EXECUTABLE_UNAVAILABLE")
     );
