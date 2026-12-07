@@ -24,6 +24,14 @@ const MAX_BATCH_EVENTS: usize = 256;
 const MAX_BATCH_BYTES: usize = 4 * 1024 * 1024;
 const MAX_EVENT_BYTES: usize = 256 * 1024;
 const MAX_LEASE_SECONDS: i64 = 3600;
+pub(super) const STREAM_METADATA_SCHEMA: &str =
+    "CREATE TABLE IF NOT EXISTS channel_stream_metadata(
+        instance_id TEXT NOT NULL, external_event_id TEXT NOT NULL,
+        sender TEXT NOT NULL, quote_json TEXT,
+        PRIMARY KEY(instance_id,external_event_id),
+        FOREIGN KEY(instance_id,external_event_id)
+            REFERENCES channel_inbox(instance_id,external_event_id) ON DELETE CASCADE
+    );";
 // octop-gateway (MIT), f7b419dc: channels/weixin/channel.py and
 // constraints.py. The local account window survives receiver handoff.
 const WEIXIN_SEND_LIMIT: u32 = 5;
@@ -212,6 +220,10 @@ pub(crate) struct StreamInboxEntry {
     pub request_id: String,
     pub conversation_id: String,
     pub sender_id: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub sender: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub quote: Option<crate::channels::stream::StreamQuote>,
     pub message_id: String,
     pub occurred_at_ms: Option<i64>,
     pub received_at: i64,
@@ -562,7 +574,7 @@ impl LocalRunLedger {
         observed: crate::channels::stream::ObservedMessage,
         now: i64,
     ) -> StoreResult<ChannelInboxRecord> {
-        let (event, message_id, occurred_at_ms) = observed.into_parts();
+        let (event, message_id, occurred_at_ms, sender, quote) = observed.into_parts();
         validate_event(&event, lease)?;
         let serialized = serde_json::to_string(&event)?;
         if serialized.len() > MAX_EVENT_BYTES {
@@ -608,6 +620,13 @@ impl LocalRunLedger {
                  VALUES(?1,?2,?3,?4)",
                 params![lease.instance_id, event_id, message_id, occurred_at_ms],
             )?;
+            if !sender.is_empty() || quote.is_some() {
+                transaction.execute(
+                    "INSERT INTO channel_stream_metadata(instance_id,external_event_id,sender,quote_json)
+                     VALUES(?1,?2,?3,?4)",
+                    params![lease.instance_id, event_id, sender, quote.as_ref().map(serde_json::to_string).transpose()?],
+                )?;
+            }
         }
         let row = read_inbox_record(&transaction, &lease.instance_id, event_id)?
             .ok_or_else(|| invalid("CHANNEL_STREAM_WRITE_MISSING"))?;
@@ -726,13 +745,51 @@ impl LocalRunLedger {
         scope: &crate::channels::stream::Scope,
         limit: usize,
     ) -> StoreResult<Vec<StreamInboxEntry>> {
+        self.read_stream_entries(instance_id, scope, limit, None)
+    }
+
+    pub(crate) fn channel_stream_context(
+        &self,
+        instance_id: &str,
+        scope: &crate::channels::stream::Scope,
+        message: &StreamInboxEntry,
+        approved_at: i64,
+        limit: usize,
+    ) -> StoreResult<Vec<StreamInboxEntry>> {
+        let mut history =
+            self.read_stream_entries(instance_id, scope, limit, Some((message, approved_at)))?;
+        history.reverse();
+        Ok(history)
+    }
+
+    fn read_stream_entries(
+        &self,
+        instance_id: &str,
+        scope: &crate::channels::stream::Scope,
+        limit: usize,
+        before: Option<(&StreamInboxEntry, i64)>,
+    ) -> StoreResult<Vec<StreamInboxEntry>> {
         let connection = self.connection()?;
         let mut statement = connection.prepare(
-            "SELECT i.event_json,i.request_id,i.received_at,o.message_id,o.occurred_at_ms
+            "SELECT i.event_json,i.request_id,i.received_at,o.message_id,o.occurred_at_ms,coalesce(m.sender,''),m.quote_json
              FROM channel_inbox i JOIN channel_stream_origins o USING(instance_id,external_event_id)
-             WHERE i.instance_id=?1 ORDER BY i.received_at DESC,i.rowid DESC",
+             LEFT JOIN channel_stream_metadata m USING(instance_id,external_event_id)
+             WHERE i.instance_id=?1 AND (?2 IS NULL OR (
+                json_extract(i.event_json,'$.external_conversation_id')=?2
+                AND i.rowid < (SELECT rowid FROM channel_inbox WHERE request_id=?3)
+                AND o.occurred_at_ms BETWEEN ?4 - 86400000 AND ?4
+                AND i.received_at >= ?5
+                AND o.occurred_at_ms >= ?5 * 1000
+             ))
+             ORDER BY i.received_at DESC,i.rowid DESC",
         )?;
-        let mut rows = statement.query(params![instance_id])?;
+        let mut rows = statement.query(params![
+            instance_id,
+            before.map(|(m, _)| m.conversation_id.as_str()),
+            before.map(|(m, _)| m.request_id.as_str()),
+            before.and_then(|(m, _)| m.occurred_at_ms),
+            before.map(|(_, approved_at)| approved_at)
+        ])?;
         let mut entries = Vec::new();
         while entries.len() < limit {
             let Some(row) = rows.next()? else { break };
@@ -747,6 +804,11 @@ impl LocalRunLedger {
                 request_id: row.get(1)?,
                 conversation_id: event.external_conversation_id,
                 sender_id: event.external_sender_id,
+                sender: row.get(5)?,
+                quote: row
+                    .get::<_, Option<String>>(6)?
+                    .map(|raw| serde_json::from_str(&raw))
+                    .transpose()?,
                 received_at: row.get(2)?,
                 message_id: row.get(3)?,
                 occurred_at_ms: row.get(4)?,
@@ -764,8 +826,9 @@ impl LocalRunLedger {
         let record = self
             .connection()?
             .query_row(
-                "SELECT i.event_json,i.received_at,o.message_id,o.occurred_at_ms
+                "SELECT i.event_json,i.received_at,o.message_id,o.occurred_at_ms,coalesce(m.sender,''),m.quote_json
              FROM channel_inbox i JOIN channel_stream_origins o USING(instance_id,external_event_id)
+             LEFT JOIN channel_stream_metadata m USING(instance_id,external_event_id)
              WHERE i.instance_id=?1 AND i.request_id=?2",
                 params![instance_id, request_id],
                 |row| {
@@ -774,11 +837,13 @@ impl LocalRunLedger {
                         row.get(1)?,
                         row.get(2)?,
                         row.get(3)?,
+                        row.get(4)?,
+                        row.get::<_, Option<String>>(5)?,
                     ))
                 },
             )
             .optional()?;
-        let Some((raw, received_at, message_id, occurred_at_ms)) = record else {
+        let Some((raw, received_at, message_id, occurred_at_ms, sender, quote)) = record else {
             return Ok(None);
         };
         let event: InboundEvent = serde_json::from_str(&raw)?;
@@ -788,6 +853,8 @@ impl LocalRunLedger {
                 request_id: request_id.to_owned(),
                 conversation_id: event.external_conversation_id,
                 sender_id: event.external_sender_id,
+                sender,
+                quote: quote.map(|raw| serde_json::from_str(&raw)).transpose()?,
                 received_at,
                 message_id,
                 occurred_at_ms,

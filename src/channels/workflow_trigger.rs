@@ -273,6 +273,8 @@ pub(crate) mod tests {
         let mut rule = fixture_rule();
         rule.contract.validate().unwrap();
         let mut message = StreamInboxEntry {
+            sender: String::new(),
+            quote: None,
             request_id: "request".into(),
             conversation_id: "allowed-group".into(),
             sender_id: "allowed-peer".into(),

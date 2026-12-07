@@ -1,5 +1,6 @@
 //! Supervised plugin message stream. The host owns the account lease, scope,
 //! lifecycle and storage, and verifies a record again before using it.
+mod reply_drafts;
 pub(crate) mod supervisor;
 use super::contracts::{ConversationKind, InboundEvent, CHANNEL_PROTOCOL_VERSION};
 use crate::store::local_runs::channel_records::{ChannelInboxRecord, ChannelReceiverLease};
@@ -132,23 +133,49 @@ struct Message {
     kind: ConversationKind,
     conversation_id: String,
     sender_id: String,
-    #[serde(default, rename = "sender")]
-    _sender_display: String,
+    #[serde(default)]
+    sender: String,
     event_id: String,
     message_id: String,
     text: String,
     occurred_at: Option<String>,
+    #[serde(default)]
+    quote: Option<StreamQuote>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct StreamQuote {
+    pub message_id: String,
+    pub sender_id: String,
+    pub text: String,
 }
 
 pub(crate) struct ObservedMessage {
     pub(super) event: InboundEvent,
     pub(super) message_id: String,
     pub(super) occurred_at_ms: Option<i64>,
+    pub(super) sender: String,
+    pub(super) quote: Option<StreamQuote>,
 }
 
 impl ObservedMessage {
-    pub(crate) fn into_parts(self) -> (InboundEvent, String, Option<i64>) {
-        (self.event, self.message_id, self.occurred_at_ms)
+    pub(crate) fn into_parts(
+        self,
+    ) -> (
+        InboundEvent,
+        String,
+        Option<i64>,
+        String,
+        Option<StreamQuote>,
+    ) {
+        (
+            self.event,
+            self.message_id,
+            self.occurred_at_ms,
+            self.sender,
+            self.quote,
+        )
     }
 }
 
@@ -216,6 +243,19 @@ fn normalize(
     let identity = serde_json::to_vec(&(&message.conversation_id, &message.message_id))?;
     let external_event_id = format!("message-{:x}", Sha256::digest(identity));
     Ok(ObservedMessage {
+        sender: message
+            .sender
+            .chars()
+            .filter(|c| !c.is_control())
+            .take(128)
+            .collect(),
+        quote: message.quote.filter(|quote| {
+            identifier(&quote.message_id)
+                && quote.message_id != message.message_id
+                && identifier(&quote.sender_id)
+                && !quote.text.trim().is_empty()
+                && quote.text.chars().count() <= 1200
+        }),
         event: InboundEvent {
             protocol_version: CHANNEL_PROTOCOL_VERSION,
             instance_id: lease.instance_id.clone(),

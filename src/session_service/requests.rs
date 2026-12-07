@@ -324,6 +324,34 @@ pub(super) fn send_without_workspace(
     )
 }
 
+pub(super) fn reconcile_workspace_free_send(
+    ledger: &LocalRunLedger,
+    reference: &SessionRuntimeReference,
+    record: &SessionRequestRecord,
+) -> Result<Value, String> {
+    let mut result = receipt(reference, &record.request_id);
+    let provider = result["provider_request_id"]
+        .as_str()
+        .ok_or("SESSION_REQUEST_INVALID")?;
+    if reference.workspace_ref.is_some()
+        || record.payload["provider_request_id"].as_str() != Some(provider)
+    {
+        return Err("SESSION_REQUEST_ID_CONFLICT".into());
+    }
+    let observation = ledger
+        .session_request_observation(reference, provider, None)
+        .map_err(|error| error.to_string())?;
+    let Some(turn) = observation.and_then(|row| row.event.turn_id) else {
+        return Err("SESSION_REQUEST_INDETERMINATE".into());
+    };
+    result["turn_id"] = json!(turn);
+    result["acknowledgement"]["result"]["value"]["turn_id"] = json!(turn);
+    ledger
+        .update_session_request(&record.request_id, &record.state, "accepted", &result)
+        .map_err(|error| error.to_string())?;
+    Ok(result)
+}
+
 fn validate_model(reference: &SessionRuntimeReference, model: Option<&str>) -> Result<(), String> {
     let Some(model) = model else { return Ok(()) };
     if reference.runtime_provider == crate::runtime::PROVIDER_CODEX {

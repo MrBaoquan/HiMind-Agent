@@ -2340,6 +2340,7 @@ fn initialize_schema(connection: &Connection) -> Result<(), Box<dyn Error>> {
     connection.execute_batch(workflow_executor::SCHEMA)?;
     connection.execute_batch(personal_chat_selection::SCHEMA)?;
     connection.execute_batch(session_usage::SCHEMA)?;
+    connection.execute_batch(channel_records::STREAM_METADATA_SCHEMA)?;
 
     let migration_applied: bool = connection.query_row(
         "SELECT EXISTS(

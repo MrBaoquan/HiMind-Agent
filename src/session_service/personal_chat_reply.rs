@@ -445,6 +445,47 @@ mod tests {
         }
     }
 
+    #[test]
+    fn workspace_free_unknown_send_recovers_only_the_exact_observed_reply() {
+        let mut fixture = Fixture::new();
+        let reopened = LocalRunLedger::new(fixture.ledger.path().to_path_buf());
+        let request = reopened.session_request(REQUEST).unwrap().unwrap();
+        reopened
+            .update_session_request(REQUEST, "prepared", "indeterminate", &request.payload)
+            .unwrap();
+        let request = reopened.session_request(REQUEST).unwrap().unwrap();
+        let reconcile = |profile: &PersonalChatExecutionProfile| {
+            super::super::requests::reconcile_workspace_free_send(
+                &reopened,
+                &profile.binding,
+                &request,
+            )
+        };
+        assert_eq!(
+            reconcile(&fixture.profile).unwrap_err(),
+            "SESSION_REQUEST_INDETERMINATE"
+        );
+        fixture.append_turn(
+            false,
+            "message.user",
+            json!({
+                "content":"different request","request_id":"different-provider-request"
+            }),
+        );
+        fixture.start();
+        assert_eq!(
+            reconcile(&fixture.profile).unwrap_err(),
+            "SESSION_REQUEST_INDETERMINATE"
+        );
+        fixture.append_turn(true, "message.assistant", json!({"content":"准确回执"}));
+        fixture.success();
+        let receipt = reconcile(&fixture.profile).unwrap();
+        assert_eq!(receipt["turn_id"], fixture.turn);
+        assert!(
+            matches!(fixture.read(), Ok(PersonalChatReply::Completed(text)) if text == "准确回执")
+        );
+    }
+
     impl Drop for Fixture {
         fn drop(&mut self) {
             for file in ["ledger.sqlite", "ledger.sqlite-wal", "ledger.sqlite-shm"] {

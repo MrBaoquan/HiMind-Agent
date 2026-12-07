@@ -185,6 +185,25 @@ pub(crate) fn reconcile(
     runtime_for_profile(ledger, profile)?.reconcile(&profile.binding.session_id)
 }
 
+pub(crate) fn reconcile_request(
+    ledger: &LocalRunLedger,
+    profile: &PersonalChatExecutionProfile,
+    request_id: &str,
+) -> Result<Value, String> {
+    let record = ledger
+        .session_request(request_id)
+        .map_err(safe_store_error)?
+        .ok_or("SESSION_REQUEST_NOT_FOUND")?;
+    if record.operation != "send"
+        || record.payload["session_id"].as_str() != Some(&profile.binding.session_id)
+        || !matches!(record.state.as_str(), "prepared" | "indeterminate")
+    {
+        return Err("SESSION_REQUEST_ID_CONFLICT".into());
+    }
+    reconcile(ledger, profile)?;
+    super::requests::reconcile_workspace_free_send(ledger, &profile.binding, &record)
+}
+
 pub(crate) fn interrupt(
     ledger: &LocalRunLedger,
     profile: &PersonalChatExecutionProfile,

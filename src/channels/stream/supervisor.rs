@@ -1,4 +1,4 @@
-use super::{Receiver, Scope, CONNECTOR_PERMISSION, MAX_RECORD_BYTES};
+use super::{reply_drafts, Receiver, Scope, CONNECTOR_PERMISSION, MAX_RECORD_BYTES};
 use crate::approval::{manager::ApprovalManager, types::ApprovalSubject};
 use crate::capability::{
     plugin::{self, PluginRegistryItem},
@@ -7,7 +7,10 @@ use crate::capability::{
 use crate::channels::contracts::{ChannelInstance, ChannelRealm, LOCAL_PLUGIN_STREAM_INSTALLATION};
 use crate::channels::workflow_trigger::{self, host as workflows};
 use crate::store::local_runs::channel_work_queue::ChannelInboxOutcome;
-use crate::store::{atomic_file, local_runs::LocalRunLedger};
+use crate::store::{
+    atomic_file,
+    local_runs::{channel_records::ChannelReceiverLease, LocalRunLedger},
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -17,7 +20,7 @@ use std::fs;
 use std::io::{self, BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Stdio};
-use std::sync::mpsc;
+use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -40,6 +43,8 @@ struct Contract {
     scopes: Vec<Scope>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     organizer: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    reply_drafts: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -79,6 +84,8 @@ enum Request {
         connector_id: String,
         scopes: Vec<Scope>,
         organizer: Option<String>,
+        #[serde(default)]
+        reply_drafts: bool,
     },
     Enable {
         id: String,
@@ -223,6 +230,7 @@ fn view(record: &Subscription) -> Result<Value> {
     Ok(json!({
         "id": record.id, "revision": record.revision, "connector_id": record.contract.connector_id,
         "scopes": record.contract.scopes, "enabled": record.enabled,
+        "reply_drafts": record.contract.reply_drafts,
         "approval": approval.map(|fact| fact.status),
         "status": stream_status(&record.id),
     }))
@@ -244,9 +252,12 @@ pub(crate) fn invoke(
             connector_id,
             scopes,
             organizer,
+            reply_drafts,
         } => {
             validate_scopes(&scopes)?;
-            if scopes[0].account_wide() != organizer.is_some() {
+            if (scopes[0].account_wide() && reply_drafts)
+                || ((scopes[0].account_wide() || reply_drafts) != organizer.is_some())
+            {
                 return Err("CHANNEL_STREAM_ORGANIZER_SCOPE_INVALID".into());
             }
             let (connector, _, sha256) = self::connector(&connector_id)?;
@@ -268,13 +279,19 @@ pub(crate) fn invoke(
                     connector_sha256: sha256,
                     scopes,
                     organizer,
+                    reply_drafts,
                 },
             };
             if record.contract.organizer.is_some() {
                 stream_organizer(&record)?;
             }
             let subject = record.subject()?;
-            let description = if let Some(handler) = &record.contract.organizer {
+            let description = if record.contract.reply_drafts {
+                format!(
+                    "允许 {} 接收以下指定会话和发送者的消息。启用会话闲聊时，HiMind 受管 AI 对话可使用当前消息、引用及有限同会话前文生成本地审阅草稿。\n{}",
+                    connector.name, serde_json::to_string_pretty(&record.contract.scopes)?
+                )
+            } else if let Some(handler) = &record.contract.organizer {
                 let scope = if record.contract.scopes[0].account_direct {
                     "全部单聊消息。原文留在个人收件箱，本地待办只保存行动摘要和出处。"
                 } else {
@@ -328,7 +345,7 @@ pub(crate) fn invoke(
             view(&record)
         }
         Request::List => Ok(
-            json!({"account_mentions_supported":true,"account_direct_supported":true,"subscriptions": records.values()
+            json!({"account_mentions_supported":true,"account_direct_supported":true,"reply_drafts_supported":true,"subscriptions": records.values()
             .filter(|record| record.owner == owner).map(view).collect::<Result<Vec<_>>>()?}),
         ),
         Request::Inbox { id } => {
@@ -347,6 +364,28 @@ pub(crate) fn invoke(
                             .truncate(message.text.floor_char_boundary(24_000));
                     }
                 }
+                let messages = messages
+                    .into_iter()
+                    .map(|message| -> Result<Value> {
+                        let mut value = serde_json::to_value(&message)?;
+                        if let Some(draft) = reply_drafts::projection(
+                            &ledger,
+                            &owner,
+                            &record.contract.connector_id,
+                            scope,
+                            &message,
+                        )? {
+                            value["response_draft"] = serde_json::to_value(draft)?;
+                        }
+                        // The quoted text is used locally for drafting. The review surface shows
+                        // the original inbox message and which context actually made it into scope.
+                        value
+                            .as_object_mut()
+                            .ok_or("CHANNEL_STREAM_MESSAGE_INVALID")?
+                            .remove("quote");
+                        Ok(value)
+                    })
+                    .collect::<Result<Vec<_>>>()?;
                 groups.push(json!({"kind":scope.kind,"messages":messages}));
             }
             Ok(json!({"id":id,"inbox":groups}))
@@ -380,6 +419,7 @@ pub(crate) fn invoke(
                     }
                 }
             }
+            message.quote = None;
             Ok(json!({"kind":kind, "organization_id":scope.organization_id,
                 "account_id":scope.account_id, "message":message}))
         }
@@ -397,6 +437,7 @@ pub(crate) fn invoke(
             message
                 .text
                 .truncate(message.text.floor_char_boundary(24_000));
+            message.quote = None;
             let workflow_runs = workflows::message_status(&ledger, &owner, &id, kind, &message)?;
             Ok(json!({"kind":kind,"message":message,"workflow_runs":workflow_runs}))
         }
@@ -490,6 +531,7 @@ fn account_mentions_has_its_own_subscription_and_cannot_grant_workflow_scope() {
             connector_sha256: "fixture".into(),
             scopes: vec![account],
             organizer: Some("fixture.message.organize".into()),
+            reply_drafts: false,
         },
     };
     assert!(group_scope(&record, "group", &["sender".into()]).is_err());
@@ -650,26 +692,102 @@ fn organize_pending(
     path: &Path,
     record: &Subscription,
     ledger: &LocalRunLedger,
-    lease: &crate::store::local_runs::channel_records::ChannelReceiverLease,
+    lease: &Mutex<ChannelReceiverLease>,
     after: &mut Option<i64>,
 ) -> Result<()> {
     let scope = &record.contract.scopes[0];
-    let Some(pending) = ledger.pending_channel_inbox(lease, now(), *after, 1)?.pop() else {
+    let pending = {
+        let lease = lease
+            .lock()
+            .map_err(|_| "CHANNEL_STREAM_LEASE_UNAVAILABLE")?;
+        ledger
+            .pending_channel_inbox(&lease, now(), *after, 1)?
+            .pop()
+    };
+    let Some(pending) = pending else {
         *after = None;
         return Ok(());
     };
     *after = Some(pending.rowid);
     let event = &pending.record.event;
+    let finish = |outcome| -> Result<()> {
+        let lease = lease
+            .lock()
+            .map_err(|_| "CHANNEL_STREAM_LEASE_UNAVAILABLE")?;
+        ledger.finish_channel_inbox(&lease, now(), &event.external_event_id, outcome)?;
+        Ok(())
+    };
+    let check = || -> Result<()> {
+        ensure_current(path, record)?;
+        let lease = lease
+            .lock()
+            .map_err(|_| "CHANNEL_STREAM_LEASE_UNAVAILABLE")?;
+        ledger.validate_channel_receiver(&lease, now())?;
+        Ok(())
+    };
+    if record.contract.reply_drafts {
+        let Some(scope) = record.contract.scopes.iter().find(|scope| {
+            scope.kind == event.conversation_kind
+                && scope.allows_explicit_route(
+                    &event.external_conversation_id,
+                    &event.external_sender_id,
+                )
+        }) else {
+            return finish(ChannelInboxOutcome::Ignored);
+        };
+        check()?;
+        let (plugin, capability) = stream_organizer(record)?;
+        let (_, message) = ledger
+            .channel_stream_entry(&record.id, &pending.record.request_id)?
+            .ok_or("CHANNEL_STREAM_MESSAGE_NOT_FOUND")?;
+        let fact = ApprovalManager::global()
+            .subject_approval_fact(&record.approval_id)?
+            .ok_or("CHANNEL_STREAM_APPROVAL_UNAVAILABLE")?;
+        let approved_at = i64::try_from(fact.resolved_at_unix.max(fact.created_at_unix))?;
+        if message.received_at < approved_at
+            || message
+                .occurred_at_ms
+                .is_none_or(|at| at.div_euclid(1000) < approved_at)
+        {
+            return finish(ChannelInboxOutcome::Ignored);
+        }
+        let decide = || {
+            plugin::invoke_plugin_capability_checked(
+                &plugin,
+                capability,
+                json!({"operation":"response", "material":{
+                    "subscription_id":record.id, "kind":scope.kind, "organization_id":scope.organization_id,
+                    "account_id":scope.account_id, "message": {
+                        "conversation_id":message.conversation_id, "text":message.text.chars().take(1501).collect::<String>()
+                    }
+                }}),
+                None,
+                &[("HIMIND_CHANNEL_ORGANIZER".into(), capability.into())],
+                false,
+                Some(&check),
+            )
+        };
+        if reply_drafts::process(
+            ledger,
+            &record.owner,
+            &record.contract.connector_id,
+            &record.id,
+            &record.approval_id,
+            approved_at,
+            scope,
+            &message,
+            now(),
+            decide,
+            check,
+        )? {
+            return finish(ChannelInboxOutcome::Completed);
+        }
+        return Ok(());
+    }
     let _policy = atomic_file::lock(path)?;
     ensure_current(path, record)?;
     if event.conversation_kind != scope.kind || !scope.account_wide() {
-        ledger.finish_channel_inbox(
-            lease,
-            now(),
-            &event.external_event_id,
-            ChannelInboxOutcome::Ignored,
-        )?;
-        return Ok(());
+        return finish(ChannelInboxOutcome::Ignored);
     }
     let (plugin, capability) = stream_organizer(record)?;
     let (_, mut message) = ledger
@@ -678,11 +796,7 @@ fn organize_pending(
     if scope.account_direct && message.text.chars().count() > 160 {
         message.text.clear();
     }
-    let check = || {
-        ensure_current(path, record)?;
-        ledger.validate_channel_receiver(lease, now())?;
-        Ok(())
-    };
+    message.quote = None;
     plugin::invoke_plugin_capability_checked(
         &plugin,
         capability,
@@ -696,13 +810,7 @@ fn organize_pending(
         false,
         Some(&check),
     )?;
-    ledger.finish_channel_inbox(
-        lease,
-        now(),
-        &event.external_event_id,
-        ChannelInboxOutcome::Completed,
-    )?;
-    Ok(())
+    finish(ChannelInboxOutcome::Completed)
 }
 
 pub(crate) fn start() {
@@ -787,13 +895,40 @@ fn run(path: &Path, record: &Subscription) -> Result<()> {
         credential_handle: None,
     };
     ledger.register_channel_instance(&instance)?;
-    let mut lease = ledger.acquire_channel_receiver(
+    let lease = Arc::new(Mutex::new(ledger.acquire_channel_receiver(
         &instance.instance_id,
         instance.generation,
         &format!("stream-{:032x}", rand::random::<u128>()),
         now(),
         LEASE_TTL,
-    )?;
+    )?));
+    let (stop_organizer, organizer_stop) = mpsc::channel::<()>();
+    let organizer = if record.contract.organizer.is_some() {
+        let path = path.to_owned();
+        let record = record.clone();
+        let ledger = ledger.clone();
+        let lease = Arc::clone(&lease);
+        Some(
+            thread::Builder::new()
+                .name("himind-channel-inbox-organizer".into())
+                .spawn(move || {
+                    let mut after = None;
+                    while matches!(
+                        organizer_stop.recv_timeout(TICK),
+                        Err(mpsc::RecvTimeoutError::Timeout)
+                    ) {
+                        if ensure_current(&path, &record).is_err() {
+                            break;
+                        }
+                        if organize_pending(&path, &record, &ledger, &lease, &mut after).is_err() {
+                            eprintln!("channel inbox organization deferred for {}", record.id);
+                        }
+                    }
+                }),
+        )
+    } else {
+        None
+    };
     let result = (|| -> Result<()> {
         let (send, receive) = mpsc::sync_channel(32);
         let mut children = Vec::new();
@@ -809,8 +944,6 @@ fn run(path: &Path, record: &Subscription) -> Result<()> {
         drop(send);
         let mut receivers: Vec<_> = children.iter().map(|_| Receiver::default()).collect();
         let mut next_check = Instant::now();
-        let mut next_organize = Instant::now();
-        let mut after = None;
         loop {
             if Instant::now() >= next_check {
                 ensure_current(path, record)?;
@@ -819,8 +952,11 @@ fn run(path: &Path, record: &Subscription) -> Result<()> {
                     return Err("CHANNEL_STREAM_CONNECTOR_CHANGED".into());
                 }
                 let stamp = now();
+                let mut lease = lease
+                    .lock()
+                    .map_err(|_| "CHANNEL_STREAM_LEASE_UNAVAILABLE")?;
                 if lease.expires_at - stamp < LEASE_TTL / 2 {
-                    lease = ledger.renew_channel_receiver(&lease, stamp, LEASE_TTL)?;
+                    *lease = ledger.renew_channel_receiver(&lease, stamp, LEASE_TTL)?;
                 }
                 next_check = Instant::now() + TICK;
             }
@@ -828,6 +964,9 @@ fn run(path: &Path, record: &Subscription) -> Result<()> {
                 Ok((index, Some(line))) => {
                     let _policy = atomic_file::lock(path)?;
                     ensure_current(path, record)?;
+                    let lease = lease
+                        .lock()
+                        .map_err(|_| "CHANNEL_STREAM_LEASE_UNAVAILABLE")?;
                     receivers[index].record(
                         &line,
                         &record.contract.scopes[index],
@@ -844,15 +983,18 @@ fn run(path: &Path, record: &Subscription) -> Result<()> {
                 }
                 Err(mpsc::RecvTimeoutError::Timeout) => {}
             }
-            if record.contract.organizer.is_some() && Instant::now() >= next_organize {
-                if organize_pending(path, record, &ledger, &lease, &mut after).is_err() {
-                    eprintln!("channel inbox organization deferred for {}", record.id);
-                }
-                next_organize = Instant::now() + TICK;
+            if organizer
+                .as_ref()
+                .is_some_and(|worker| worker.as_ref().map_or(true, |thread| thread.is_finished()))
+            {
+                return Err("CHANNEL_STREAM_ORGANIZER_STOPPED".into());
             }
         }
     })();
-    let _ = ledger.release_channel_receiver(&lease, now());
+    drop(stop_organizer);
+    if let Ok(lease) = lease.lock() {
+        let _ = ledger.release_channel_receiver(&lease, now());
+    }
     result
 }
 
