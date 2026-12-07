@@ -1,0 +1,47 @@
+{
+  "session": {
+    "session_id": "managed:8c7a45b8-6fc6-40a1-a6de-494c546eecdd",
+    "runtime_provider": "personal.codex",
+    "provider_session_id": "01a25175-2a9b-7332-a793-2d8b4699ecb6",
+    "history_session_id": "codex:01a25175-2a9b-7332-a793-2d8b4699ecb6",
+    "workspace_ref": "G:/HiMindAgentBuilds/conversation-native-extensions/desktop/workspace",
+    "project_id": "conversation-native-acceptance"
+  },
+  "executor": {
+    "state": "bound",
+    "binding": {
+      "schema_version": "session_executor.v1",
+      "instance": {
+        "provider_id": "personal.codex",
+        "instance_id": "personal.codex",
+        "execution_type": "app_server",
+        "configuration_source": "managed_codex_app_server",
+        "configuration_sha256": "4780de43914aa067a7476038bf4ed2c9c4ce63a6eedd50fea59ba319ef3b024d",
+        "executable": "\\\\?\\C:\\Users\\Administrator\\AppData\\Local\\OpenAI\\Codex\\bin\\05cc0fd428644ef6\\codex.exe",
+        "executable_sha256": "2a1ec3f1dd463fd30224be4c0c67d3fe83d3d863a3d7539ccad366952436d2aa",
+        "executable_hash_scope": "launcher_file_only"
+      },
+      "version": {
+        "configured": null,
+        "reported_name": "Codex Desktop/0.171.0-alpha.13.2 (Windows 10.0.22631; x86_64) dumb (himind-agent; 0.3.94)",
+        "reported_version": "codex-cli 0.171.0-alpha.13.2",
+        "source": "cli_version"
+      },
+      "observed_at": "2026-12-07T16:58:08.193284100+00:00"
+    }
+  },
+  "state": {
+    "as_of_sequence": 0,
+    "turn_id": null,
+    "active_turn": "",
+    "outcome": "",
+    "outcome_detail": null,
+    "failure": null
+  },
+  "inbox": {
+    "items": [],
+    "paused_reason": null,
+    "active_item_id": null,
+    "active_turn_id": null
+  }
+}

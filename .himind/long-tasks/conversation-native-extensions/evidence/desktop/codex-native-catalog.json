@@ -1,0 +1,33 @@
+{
+  "workLog": [
+    {
+      "id": "78d87479cd63d35e2f035474cf631d5af0387a81940dea950d60170d6cdde145",
+      "name": "work-log",
+      "description": "整理工作日志，维护当前工作台与每日计划",
+      "display_name": "工作日志助手",
+      "scope": "repo",
+      "package": {
+        "id": "com.himind.skill.work-log",
+        "version": "0.9.2"
+      },
+      "version": "0.9.2",
+      "source": "HiMind Skill Store · Codex"
+    },
+    {
+      "id": "aa6c0a2673027505f6f7c04588641a8bc34835752be976c79ce17c108ca60909",
+      "name": "work-log",
+      "description": "整理工作日志，维护当前工作台与每日计划",
+      "display_name": "工作日志助手",
+      "scope": "user"
+    }
+  ],
+  "reference": {
+    "id": "78d87479cd63d35e2f035474cf631d5af0387a81940dea950d60170d6cdde145",
+    "name": "work-log",
+    "revision": "8f4dac61b0874df60985be13cdd5cb29b61b247df31229ecbe66db7dd073def2",
+    "native_package": {
+      "id": "com.himind.skill.work-log",
+      "version": "0.9.2"
+    }
+  }
+}

@@ -1,0 +1,75 @@
+{
+  "workflow_id": "com.himind.workflow.daily-work-log-report-acceptance",
+  "workflow_name": "",
+  "workflow_version": "0.10.7",
+  "business_stage": "",
+  "current_step_title": "",
+  "waiting_kind": "",
+  "waiting_reason": "",
+  "required_action": "",
+  "interaction_request": null,
+  "project_root": "",
+  "workspace_root": "G:/HiMindAgentBuilds/conversation-native-extensions/desktop/workspace",
+  "app_id": "",
+  "run": {
+    "schema_version": "local_run.v1",
+    "run_id": "workflow_run_inv_1796662614481_83:1796662614484_274572",
+    "interaction_id": "workflow_int_inv_1796662614481_83:1796662614484_274572",
+    "parent_run_id": "",
+    "parent_kind": "unspecified",
+    "source": "workflow",
+    "transport": "local",
+    "status": "succeeded",
+    "runtime_provider": "himind.builtin",
+    "workspace_ref": "G:/HiMindAgentBuilds/conversation-native-extensions/desktop/workspace",
+    "current_step_id": "",
+    "pause_kind": "none",
+    "completion_mode": "partial",
+    "execution_plan": {
+      "workflow_id": "com.himind.workflow.daily-work-log-report-acceptance",
+      "execution_policy": "segmented",
+      "entrypoint": "report",
+      "exitpoint": "reported",
+      "entry_step_id": "WL-REPORT",
+      "exit_step_id": "WL-REPORT",
+      "active_step_ids": [
+        "WL-REPORT"
+      ],
+      "seed_artifacts": [],
+      "assumptions": [],
+      "plan_digest": "sha256:944c806ef2e0b9186837328b2be6874b72f5232e6423540c20ba7d9a05ac63a3"
+    },
+    "steps": [
+      {
+        "step_id": "WL-REPORT",
+        "title": "生成日报",
+        "status": "succeeded",
+        "capability_id": "work-log.report.render",
+        "runtime_provider": "himind.builtin",
+        "model": "",
+        "role_id": "",
+        "attempt": 1,
+        "started_at": "1796662614",
+        "finished_at": "1796662614",
+        "error": ""
+      }
+    ],
+    "approvals": [],
+    "artifacts": [
+      {
+        "artifact_id": "work-log-report",
+        "artifact_type": "work_log_report",
+        "name": "日报 · 2026-12-08",
+        "uri": "file:///G:/HiMindAgentBuilds/conversation-native-extensions/desktop/logs/reports/daily/2026-12-08.json",
+        "sha256": "f89703b1c4dea40408e57b040d92869c77966fc3cde6506ac2ce590d8f280b4e",
+        "size_bytes": 0
+      }
+    ],
+    "usage": null,
+    "error": "",
+    "created_at": "1796662614",
+    "updated_at": "1796662614"
+  },
+  "projection_count": 0,
+  "projection_status": "none"
+}

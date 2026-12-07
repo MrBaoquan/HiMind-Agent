@@ -1,0 +1,3 @@
+SERVICE_UI_RUNTIME_DIRECTORY=G:\HiMindAgentBuilds\conversation-native-extensions\browser\c-QnXcj4
+{"evidence":"G:\\HiMindAgentBuilds\\conversation-native-extensions\\browser\\c-QnXcj4","cases":10}
+Exit code 0

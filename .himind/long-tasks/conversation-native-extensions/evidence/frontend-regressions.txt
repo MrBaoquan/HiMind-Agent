@@ -1,0 +1,47 @@
+npm run check:start-form
+
+> check:start-form
+> node --experimental-strip-types scripts/check-start-form.mts
+
+start form conversion checks passed
+(node:275984) [MODULE_TYPELESS_PACKAGE_JSON] Warning: Module type of file:///G:/.codex/worktrees/conversation-native-extensions/himind-agent/frontend/src/pages/workflowStartForm.ts is not specified and it doesn't parse as CommonJS.
+Reparsing as ES module because module syntax was detected. This incurs a performance overhead.
+To eliminate this warning, add "type": "module" to G:\.codex\worktrees\conversation-native-extensions\himind-agent\frontend\package.json.
+(Use `node --trace-warnings ...` to show where the warning was created)
+Exit code 0
+npm run check:workflow-approval
+
+> check:workflow-approval
+> node --experimental-strip-types scripts/check-workflow-approval.mts
+
+approval evidence checks passed
+(node:151652) [MODULE_TYPELESS_PACKAGE_JSON] Warning: Module type of file:///G:/.codex/worktrees/conversation-native-extensions/himind-agent/frontend/src/pages/approvalEvidence.ts is not specified and it doesn't parse as CommonJS.
+Reparsing as ES module because module syntax was detected. This incurs a performance overhead.
+To eliminate this warning, add "type": "module" to G:\.codex\worktrees\conversation-native-extensions\himind-agent\frontend\package.json.
+(Use `node --trace-warnings ...` to show where the warning was created)
+Exit code 0
+npm run check:managed-conversation
+
+> check:managed-conversation
+> node --experimental-strip-types scripts/check-managed-conversation.mts
+
+managed conversation: Harness access refusals preserve precise reasons
+managed conversation: event projection plus project-scoped selection, drafts and reading state passed
+managed conversation: bounded history windows, anchor and creation-default roundtrip passed
+managed conversation: bounded host evidence validation and session/turn-specific tool result pairing passed
+managed conversation: bounded native edit fragments reject invalid scope and unsupported check claims
+managed conversation: Claude command evidence keeps unknown exit/cwd and precise permission errors
+managed conversation: local result filtering and confirmed-failure draft recovery preserve scope, request identity and existing drafts
+(node:138632) [MODULE_TYPELESS_PACKAGE_JSON] Warning: Module type of file:///G:/.codex/worktrees/conversation-native-extensions/himind-agent/frontend/src/pages/managedConversationModel.ts is not specified and it doesn't parse as CommonJS.
+Reparsing as ES module because module syntax was detected. This incurs a performance overhead.
+To eliminate this warning, add "type": "module" to G:\.codex\worktrees\conversation-native-extensions\himind-agent\frontend\package.json.
+(Use `node --trace-warnings ...` to show where the warning was created)
+Exit code 0
+npm run check:workflow-submission-browser
+
+> check:workflow-submission-browser
+> node scripts/check-workflow-submission.browser.mjs
+
+Port 5173 is in use, trying another one...
+PASS 4 workflow submission browser scenarios; no uncaught errors
+Exit code 0

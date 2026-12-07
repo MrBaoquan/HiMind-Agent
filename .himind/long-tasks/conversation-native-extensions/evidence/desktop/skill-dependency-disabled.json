@@ -1,0 +1,47 @@
+{
+  "ready": {
+    "id": "4088f5e154bb1d3e761b238a3c828f15f8ccc81251ef7c82b79800732ed4fc16",
+    "name": "work-log",
+    "display_name": "工作日志助手",
+    "description": "把当前 AI 会话整理成结构化工作日志并写入全局日志库，以按日日志为核心、可按日历回看，并可选择生成日报等汇总。当用户说“记今天的工作日志/整理这次会话/写日报”时使用。",
+    "scope": "admin",
+    "source": "himind-store",
+    "version": "0.9.2",
+    "package": {
+      "id": "com.himind.skill.work-log",
+      "version": "0.9.2"
+    },
+    "delivery": "guidance",
+    "blocked_reason": null
+  },
+  "blocked": {
+    "id": "4088f5e154bb1d3e761b238a3c828f15f8ccc81251ef7c82b79800732ed4fc16",
+    "name": "work-log",
+    "display_name": "工作日志助手",
+    "description": "把当前 AI 会话整理成结构化工作日志并写入全局日志库，以按日日志为核心、可按日历回看，并可选择生成日报等汇总。当用户说“记今天的工作日志/整理这次会话/写日报”时使用。",
+    "scope": "admin",
+    "source": "himind-store",
+    "version": "0.9.2",
+    "package": {
+      "id": "com.himind.skill.work-log",
+      "version": "0.9.2"
+    },
+    "delivery": "guidance",
+    "blocked_reason": "missing required capability: work-log.entry.upsert · missing required plugin: com.himind.work-log"
+  },
+  "restored": {
+    "id": "4088f5e154bb1d3e761b238a3c828f15f8ccc81251ef7c82b79800732ed4fc16",
+    "name": "work-log",
+    "display_name": "工作日志助手",
+    "description": "把当前 AI 会话整理成结构化工作日志并写入全局日志库，以按日日志为核心、可按日历回看，并可选择生成日报等汇总。当用户说“记今天的工作日志/整理这次会话/写日报”时使用。",
+    "scope": "admin",
+    "source": "himind-store",
+    "version": "0.9.2",
+    "package": {
+      "id": "com.himind.skill.work-log",
+      "version": "0.9.2"
+    },
+    "delivery": "guidance",
+    "blocked_reason": null
+  }
+}

@@ -1,0 +1,25 @@
+{
+  "session_id": "managed:27e4ee2a-b335-4298-a12e-18a9f2ce911c",
+  "sequence": 5,
+  "observed_at": "1796662655",
+  "event": {
+    "runtime_provider": "personal.claude",
+    "provider_session_id": "3ec5f511-8bd6-4ae1-a643-bdd42fb91d7c",
+    "provider_event_id": "host:workflow-artifact:c7c8febb5a2130564502de09868d8397ccbe9c03c9bd31dffaffdb4a67f0d477",
+    "provider_sequence": null,
+    "turn_id": "8ec4ea9c-3f13-85d8-a41e-8d7553e3cfbc",
+    "event_type": "host.workflow_artifact",
+    "occurred_at_ms": null,
+    "payload": {
+      "artifact": {
+        "run_id": "workflow_run_inv_1796662614481_83:1796662614484_274572",
+        "workflow_id": "com.himind.workflow.daily-work-log-report-acceptance",
+        "artifact_id": "work-log-report",
+        "name": "日报 · 2026-12-08",
+        "sha256": "f89703b1c4dea40408e57b040d92869c77966fc3cde6506ac2ce590d8f280b4e",
+        "updated_at": "1796662614"
+      },
+      "message_sequence": 3
+    }
+  }
+}

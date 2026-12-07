@@ -1,0 +1,523 @@
+Repository G:\.codex\worktrees\conversation-native-extensions\himind-agent profile conversation-native-extensions API 18482 CDP 9493
+
+Algorithm       Hash                                                                   Path
+---------       ----                                                                   ----
+SHA256          F6BA0DDDF14E66052710D2F57F2A66A0DDD2EEE63B840E65FB8E921B802ABA77       G:\HiMindAgentBuilds\conversatio…
+SHA256          8383DB2D4C4986BD7E9CA19F5672B069C4907E04F7DF381F7F550D60C9ED039A       G:\HiMindAgentBuilds\conversatio…
+
+
+G:\HiMindAgentBuilds\conversation-native-extensions\slots\dev\target\debug\himind-agent.exe plugin import-local G:\HiMindAgentBuilds\conversation-native-extensions\desktop\package\plugins\work-log
+{"items":[{"id":"com.himind.asset-packs","name":"素材包基础服务","author_name":"马宝全","description":"统一发现、校验和管理版本化资源；由消费工具解释模板和执行渲染。","release_notes":"统一发现、校验和管理版本化资源；由消费工具解释模板和执行渲染。","version":"1.0.0","runtime":"builtin","min_agent_version":"0.3.94","governance":"required","package_role":"application","availability":"local","source":"builtin","status":"installed","enabled":true,"kind":"plugin","path":"","development":false,"entry":"","entry_modified_at":null,"entry_size":null,"previous_version":null,"rollback_available":false,"capabilities":[{"id":"asset.pack.list","description":"统一发现、校验和管理版本化资源；由消费工具解释模板和执行渲染。","input_schema":null,"risk_level":"builtin_policy","availability":"local","timeout_seconds":30},{"id":"asset.pack.search","description":"统一发现、校验和管理版本化资源；由消费工具解释模板和执行渲染。","input_schema":null,"risk_level":"builtin_policy","availability":"local","timeout_seconds":30},{"id":"asset.pack.describe","description":"统一发现、校验和管理版本化资源；由消费工具解释模板和执行渲染。","input_schema":null,"risk_level":"builtin_policy","availability":"local","timeout_seconds":30},{"id":"asset.pack.versions","description":"统一发现、校验和管理版本化资源；由消费工具解释模板和执行渲染。","input_schema":null,"risk_level":"builtin_policy","availability":"local","timeout_seconds":30},{"id":"asset.pack.read","description":"统一发现、校验和管理版本化资源；由消费工具解释模板和执行渲染。","input_schema":null,"risk_level":"builtin_policy","availability":"local","timeout_seconds":30},{"id":"asset.pack.resolve","description":"统一发现、校验和管理版本化资源；由消费工具解释模板和执行渲染。","input_schema":null,"risk_level":"builtin_policy","availability":"local","timeout_seconds":30},{"id":"asset.pack.validate","description":"统一发现、校验和管理版本化资源；由消费工具解释模板和执行渲染。","input_schema":null,"risk_level":"builtin_policy","availability":"local","timeout_seconds":30},{"id":"asset.pack.candidate.test","description":"统一发现、校验和管理版本化资源；由消费工具解释模板和执行渲染。","input_schema":null,"risk_level":"builtin_policy","availability":"local","timeout_seconds":30},{"id":"asset.pack.package","description":"统一发现、校验和管理版本化资源；由消费工具解释模板和执行渲染。","input_schema":null,"risk_level":"builtin_policy","availability":"local","timeout_seconds":30},{"id":"asset.pack.install","description":"统一发现、校验和管理版本化资源；由消费工具解释模板和执行渲染。","input_schema":null,"risk_level":"builtin_policy","availability":"local","timeout_seconds":30},{"id":"asset.pack.uninstall","description":"统一发现、校验和管理版本化资源；由消费工具解释模板和执行渲染。","input_schema":null,"risk_level":"builtin_policy","availability":"local","timeout_seconds":30},{"id":"asset.pack.catalog.list","description":"统一发现、校验和管理版本化资源；由消费工具解释模板和执行渲染。","input_schema":null,"risk_level":"builtin_policy","availability":"local","timeout_seconds":30},{"id":"asset.pack.catalog.install","description":"统一发现、校验和管理版本化资源；由消费工具解释模板和执行渲染。","input_schema":null,"risk_level":"builtin_policy","availability":"local","timeout_seconds":30}],"credentials":[],"permissions":[],"plugin_dependencies":[],"capability_dependencies":[],"environment":[],"views":[],"commands":[],"error":null,"failure_count":0,"circuit_open":false},{"id":"com.himind.builtin.inner-admin","name":"内网交付与上传","author_name":"马宝全","description":"内网工程同步、代码预处理、分片上传和占位说明交付模块。","release_notes":"内网工程同步、代码预处理、分片上传和占位说明交付模块。","version":"0.3.94","runtime":"builtin","min_agent_version":"0.3.94","governance":"required","package_role":"application","availability":"local","source":"builtin","status":"installed","enabled":true,"kind":"connector","path":"","development":false,"entry":"","entry_modified_at":null,"entry_size":null,"previous_version":null,"rollback_available":false,"capabilities":[{"id":"network.inner-admin.login.status","description":"内网工程同步、代码预处理、分片上传和占位说明交付模块。","input_schema":null,"risk_level":"builtin_policy","availability":"local","timeout_seconds":30}],"credentials":[{"id":"inner-admin.account","label":"内网平台账号","kind":"userpass","fields":[{"key":"username","label":"账号","type":"text","secret":false,"required":true,"placeholder":"","help":""},{"key":"password","label":"密码","type":"password","secret":true,"required":true,"placeholder":"","help":""}],"required":true,"description":"用于内网工程同步、代码上传和展项信息读取。","docs_url":"","verify_capability":"network.inner-admin.login.status"}],"permissions":["secret.inner_admin.broker","network.internal","artifact.read"],"plugin_dependencies":[],"capability_dependencies":[],"environment":[],"views":[],"commands":[],"error":null,"failure_count":0,"circuit_open":false},{"id":"com.himind.builtin.svn","name":"SVN 个人账号与工作区","author_name":"马宝全","description":"管理当前用户自己的 SVN 凭据和本机展项工作区。","release_notes":"管理当前用户自己的 SVN 凭据和本机展项工作区。","version":"0.3.94","runtime":"builtin","min_agent_version":"0.3.94","governance":"required","package_role":"application","availability":"local","source":"builtin","status":"installed","enabled":true,"kind":"connector","path":"","development":false,"entry":"","entry_modified_at":null,"entry_size":null,"previous_version":null,"rollback_available":false,"capabilities":[{"id":"svn.connection.list","description":"管理当前用户自己的 SVN 凭据和本机展项工作区。","input_schema":null,"risk_level":"builtin_policy","availability":"local","timeout_seconds":30},{"id":"svn.connection.test","description":"管理当前用户自己的 SVN 凭据和本机展项工作区。","input_schema":null,"risk_level":"builtin_policy","availability":"local","timeout_seconds":30},{"id":"svn.exhibit.workspace.checkout","description":"管理当前用户自己的 SVN 凭据和本机展项工作区。","input_schema":null,"risk_level":"builtin_policy","availability":"local","timeout_seconds":30},{"id":"svn.exhibit.workspace.status","description":"管理当前用户自己的 SVN 凭据和本机展项工作区。","input_schema":null,"risk_level":"builtin_policy","availability":"local","timeout_seconds":30},{"id":"workspace.exhibit.migration.scan","description":"管理当前用户自己的 SVN 凭据和本机展项工作区。","input_schema":null,"risk_level":"builtin_policy","availability":"local","timeout_seconds":30},{"id":"svn.exhibit.workspace.update","description":"管理当前用户自己的 SVN 凭据和本机展项工作区。","input_schema":null,"risk_level":"builtin_policy","availability":"local","timeout_seconds":30},{"id":"workspace.exhibit.open","description":"管理当前用户自己的 SVN 凭据和本机展项工作区。","input_schema":null,"risk_level":"builtin_policy","availability":"local","timeout_seconds":30},{"id":"workspace.exhibit.repository.import","description":"管理当前用户自己的 SVN 凭据和本机展项工作区。","input_schema":null,"risk_level":"builtin_policy","availability":"local","timeout_seconds":30}],"credentials":[{"id":"svn.account","label":"SVN 账号","kind":"userpass","fields":[{"key":"base_url","label":"仓库地址","type":"url","secret":false,"required":true,"placeholder":"https://svn.example.com/repo","help":""},{"key":"username","label":"账号","type":"text","secret":false,"required":true,"placeholder":"","help":""},{"key":"password","label":"密码","type":"password","secret":true,"required":true,"placeholder":"","help":""}],"required":true,"description":"用于访问当前账号有权限的 SVN 项目仓库。","docs_url":"","verify_capability":"svn.connection.test"}],"permissions":["secret.svn.broker","network.svn","process.tortoisesvn"],"plugin_dependencies":[],"capability_dependencies":[],"environment":[],"views":[],"commands":[],"error":null,"failure_count":0,"circuit_open":false},{"id":"com.himind.extension-development-tools","name":"扩展开发工具","author_name":"马宝全","description":"随 Agent 发布的内置开发工具：新建骨架、校验、构建与打包，不连接工作台也可用。","release_notes":"随 Agent 发布的内置开发工具：新建骨架、校验、构建与打包，不连接工作台也可用。","version":"1.5.0","runtime":"builtin","min_agent_version":"0.3.94","governance":"required","package_role":"application","availability":"local","source":"builtin","status":"installed","enabled":true,"kind":"plugin","path":"","development":false,"entry":"","entry_modified_at":null,"entry_size":null,"previous_version":null,"rollback_available":false,"capabilities":[{"id":"extension.environment.preflight","description":"随 Agent 发布的内置开发工具：新建骨架、校验、构建与打包，不连接工作台也可用。","input_schema":null,"risk_level":"builtin_policy","availability":"local","timeout_seconds":30},{"id":"extension.plugin.scaffold","description":"随 Agent 发布的内置开发工具：新建骨架、校验、构建与打包，不连接工作台也可用。","input_schema":null,"risk_level":"builtin_policy","availability":"local","timeout_seconds":30},{"id":"extension.plugin.validate","description":"随 Agent 发布的内置开发工具：新建骨架、校验、构建与打包，不连接工作台也可用。","input_schema":null,"risk_level":"builtin_policy","availability":"local","timeout_seconds":30},{"id":"extension.plugin.build","description":"随 Agent 发布的内置开发工具：新建骨架、校验、构建与打包，不连接工作台也可用。","input_schema":null,"risk_level":"builtin_policy","availability":"local","timeout_seconds":30},{"id":"extension.plugin.package","description":"随 Agent 发布的内置开发工具：新建骨架、校验、构建与打包，不连接工作台也可用。","input_schema":null,"risk_level":"builtin_policy","availability":"local","timeout_seconds":30},{"id":"extension.skill.scaffold","description":"随 Agent 发布的内置开发工具：新建骨架、校验、构建与打包，不连接工作台也可用。","input_schema":null,"risk_level":"builtin_policy","availability":"local","timeout_seconds":30},{"id":"extension.skill.validate","description":"随 Agent 发布的内置开发工具：新建骨架、校验、构建与打包，不连接工作台也可用。","input_schema":null,"risk_level":"builtin_policy","availability":"local","timeout_seconds":30},{"id":"extension.skill.package","description":"随 Agent 发布的内置开发工具：新建骨架、校验、构建与打包，不连接工作台也可用。","input_schema":null,"risk_level":"builtin_policy","availability":"local","timeout_seconds":30},{"id":"extension.workflow.scaffold","description":"随 Agent 发布的内置开发工具：新建骨架、校验、构建与打包，不连接工作台也可用。","input_schema":null,"risk_level":"builtin_policy","availability":"local","timeout_seconds":30},{"id":"extension.workflow.validate","description":"随 Agent 发布的内置开发工具：新建骨架、校验、构建与打包，不连接工作台也可用。","input_schema":null,"risk_level":"builtin_policy","availability":"local","timeout_seconds":30},{"id":"extension.workflow.build","description":"随 Agent 发布的内置开发工具：新建骨架、校验、构建与打包，不连接工作台也可用。","input_schema":null,"risk_level":"builtin_policy","availability":"local","timeout_seconds":30},{"id":"extension.workflow.package","description":"随 Agent 发布的内置开发工具：新建骨架、校验、构建与打包，不连接工作台也可用。","input_schema":null,"risk_level":"builtin_policy","availability":"local","timeout_seconds":30},{"id":"extension.plugin.candidate.activate","description":"随 Agent 发布的内置开发工具：新建骨架、校验、构建与打包，不连接工作台也可用。","input_schema":null,"risk_level":"builtin_policy","availability":"local","timeout_seconds":30},{"id":"extension.workflow.candidate.activate","description":"随 Agent 发布的内置开发工具：新建骨架、校验、构建与打包，不连接工作台也可用。","input_schema":null,"risk_level":"builtin_policy","availability":"local","timeout_seconds":30},{"id":"extension.activation.list","description":"随 Agent 发布的内置开发工具：新建骨架、校验、构建与打包，不连接工作台也可用。","input_schema":null,"risk_level":"builtin_policy","availability":"local","timeout_seconds":30},{"id":"extension.activation.rollback","description":"随 Agent 发布的内置开发工具：新建骨架、校验、构建与打包，不连接工作台也可用。","input_schema":null,"risk_level":"builtin_policy","availability":"local","timeout_seconds":30}],"credentials":[],"permissions":[],"plugin_dependencies":[],"capability_dependencies":[],"environment":[],"views":[],"commands":[],"error":null,"failure_count":0,"circuit_open":false},{"id":"com.himind.session-history","name":"会话历史服务","author_name":"马宝全","description":"向工作区、工作日志和工作流提供跨客户端会话与活动的只读投影。","release_notes":"向工作区、工作日志和工作流提供跨客户端会话与活动的只读投影。","version":"1.1.0","runtime":"builtin","min_agent_version":"0.3.94","governance":"required","package_role":"application","availability":"local","source":"builtin","status":"installed","enabled":true,"kind":"plugin","path":"","development":false,"entry":"","entry_modified_at":null,"entry_size":null,"previous_version":null,"rollback_available":false,"capabilities":[{"id":"workspace.session.sources","description":"向工作区、工作日志和工作流提供跨客户端会话与活动的只读投影。","input_schema":null,"risk_level":"builtin_policy","availability":"local","timeout_seconds":30},{"id":"workspace.session.list","description":"向工作区、工作日志和工作流提供跨客户端会话与活动的只读投影。","input_schema":null,"risk_level":"builtin_policy","availability":"local","timeout_seconds":30},{"id":"workspace.session.messages","description":"向工作区、工作日志和工作流提供跨客户端会话与活动的只读投影。","input_schema":null,"risk_level":"builtin_policy","availability":"local","timeout_seconds":30},{"id":"workspace.session.activity","description":"向工作区、工作日志和工作流提供跨客户端会话与活动的只读投影。","input_schema":null,"risk_level":"builtin_policy","availability":"local","timeout_seconds":30},{"id":"workspace.session.source.get","description":"向工作区、工作日志和工作流提供跨客户端会话与活动的只读投影。","input_schema":null,"risk_level":"builtin_policy","availability":"local","timeout_seconds":30},{"id":"workspace.session.source.configure","description":"向工作区、工作日志和工作流提供跨客户端会话与活动的只读投影。","input_schema":null,"risk_level":"builtin_policy","availability":"local","timeout_seconds":30}],"credentials":[],"permissions":[],"plugin_dependencies":[],"capability_dependencies":[],"environment":[],"views":[],"commands":[],"error":null,"failure_count":0,"circuit_open":false},{"id":"com.himind.software-distribution","name":"软件分发工具","author_name":"马宝全","description":"随 Agent 发布的软件分发内核：项目/制品检查与渠道版本解析；发布由 Agent 的 distribution.release.publish 提供。","release_notes":"随 Agent 发布的软件分发内核：项目/制品检查与渠道版本解析；发布由 Agent 的 distribution.release.publish 提供。","version":"1.3.0","runtime":"builtin","min_agent_version":"0.3.94","governance":"required","package_role":"application","availability":"local","source":"builtin","status":"installed","enabled":true,"kind":"plugin","path":"","development":false,"entry":"","entry_modified_at":null,"entry_size":null,"previous_version":null,"rollback_available":false,"capabilities":[{"id":"distribution.project.inspect","description":"随 Agent 发布的软件分发内核：项目/制品检查与渠道版本解析；发布由 Agent 的 distribution.release.publish 提供。","input_schema":null,"risk_level":"builtin_policy","availability":"local","timeout_seconds":30},{"id":"distribution.artifact.inspect","description":"随 Agent 发布的软件分发内核：项目/制品检查与渠道版本解析；发布由 Agent 的 distribution.release.publish 提供。","input_schema":null,"risk_level":"builtin_policy","availability":"local","timeout_seconds":30},{"id":"distribution.channel.resolve","description":"随 Agent 发布的软件分发内核：项目/制品检查与渠道版本解析；发布由 Agent 的 distribution.release.publish 提供。","input_schema":null,"risk_level":"builtin_policy","availability":"local","timeout_seconds":30},{"id":"distribution.release.resolve","description":"随 Agent 发布的软件分发内核：项目/制品检查与渠道版本解析；发布由 Agent 的 distribution.release.publish 提供。","input_schema":null,"risk_level":"builtin_policy","availability":"local","timeout_seconds":30}],"credentials":[],"permissions":[],"plugin_dependencies":[],"capability_dependencies":[],"environment":[],"views":[],"commands":[],"error":null,"failure_count":0,"circuit_open":false},{"id":"com.himind.work-log","name":"个人工作台","author_name":"马宝全","description":"使用 Agent 项目树和会话活动整理工作日志，查看活动投入、成果、工作状态与每日计划。","release_notes":"从 Agent 收件箱打开钉钉原消息、回复草稿和工作项，支持脱敏多轮拟稿试跑。","version":"0.33.2","runtime":"process-jsonrpc-stdio","min_agent_version":"0.3.92","governance":"optional","package_role":"extension","availability":"local","source":"local","status":"installed","enabled":true,"kind":"plugin","path":"G:\\HiMindAgentBuilds\\conversation-native-extensions\\desktop\\agent-home\\plugins\\com.himind.work-log","development":false,"entry":"bin/work-log.exe","entry_modified_at":1796661731923,"entry_size":11889152,"previous_version":null,"rollback_available":false,"capabilities":[{"id":"work-log.feedback.stream.organize","description":"根据 Agent 接收的会话消息整理本地待办","input_schema":{"type":"object","properties":{"material":{"type":"object"},"operation":{"type":"string","enum":["response"]}},"required":["material"],"additionalProperties":false},"risk_level":"local_write","availability":"local","timeout_seconds":10},{"id":"work-log.feedback.stream.organize.status","description":"向 Agent 提供已存的消息处理状态及关联引用","input_schema":{"type":"object","properties":{"subscription_ids":{"type":"array","items":{"type":"string"}}},"required":["subscription_ids"],"additionalProperties":false},"risk_level":"read_only","availability":"local","timeout_seconds":5},{"id":"work-log.feedback.response.policy.get","description":"读取指定钉钉会话的应答设置","input_schema":{"type":"object","properties":{"response_scope":{"type":"object","properties":{"kind":{"type":"string","enum":["group","direct"]},"organization_id":{"type":"string","maxLength":512},"account_id":{"type":"string","maxLength":512},"conversation_id":{"type":"string","maxLength":512}},"required":["kind","organization_id","account_id","conversation_id"],"additionalProperties":false}},"required":["response_scope"],"additionalProperties":false},"risk_level":"read_only","availability":"local","timeout_seconds":30},{"id":"work-log.feedback.response.policy.save","description":"保存指定钉钉会话的应答设置和已核准规则","input_schema":{"type":"object","properties":{"response_scope":{"type":"object","properties":{"kind":{"type":"string","enum":["group","direct"]},"organization_id":{"type":"string","maxLength":512},"account_id":{"type":"string","maxLength":512},"conversation_id":{"type":"string","maxLength":512}},"required":["kind","organization_id","account_id","conversation_id"],"additionalProperties":false},"response_policy":{"type":"object","properties":{"revision":{"type":"integer","minimum":0},"product":{"type":"string","maxLength":120},"version":{"type":"string","maxLength":48},"product_answer":{"type":"boolean"},"small_talk":{"type":"boolean"},"rules":{"type":"array","items":{"type":"object","properties":{"title":{"type":"string","maxLength":120},"version":{"type":"string","maxLength":48},"questions":{"type":"array","items":{"type":"string","maxLength":180},"minItems":1,"maxItems":12},"answer":{"type":"string","maxLength":900},"reference_url":{"type":"string","maxLength":400}},"required":["title","questions","answer","reference_url"],"additionalProperties":false},"maxItems":30}},"required":["product_answer","small_talk"],"additionalProperties":false}},"required":["response_scope","response_policy"],"additionalProperties":false},"risk_level":"local_action","availability":"local","timeout_seconds":30},{"id":"work-log.feedback.response.preview","description":"试跑会话应答规则并返回来源和应答决策","input_schema":{"type":"object","properties":{"response_policy":{"type":"object","properties":{"revision":{"type":"integer","minimum":0},"product":{"type":"string","maxLength":120},"version":{"type":"string","maxLength":48},"product_answer":{"type":"boolean"},"small_talk":{"type":"boolean"},"rules":{"type":"array","items":{"type":"object","properties":{"title":{"type":"string","maxLength":120},"version":{"type":"string","maxLength":48},"questions":{"type":"array","items":{"type":"string","maxLength":180},"minItems":1,"maxItems":12},"answer":{"type":"string","maxLength":900},"reference_url":{"type":"string","maxLength":400}},"required":["title","questions","answer","reference_url"],"additionalProperties":false},"maxItems":30}},"required":["product_answer","small_talk"],"additionalProperties":false},"text":{"type":"string","maxLength":1500}},"required":["response_policy","text"],"additionalProperties":false},"risk_level":"read_only","availability":"local","timeout_seconds":30},{"id":"work-log.feedback.svn.preview","description":"基于 SVN 帮助与本次提供的项目流程拟答，返回审阅草稿","input_schema":{"type":"object","properties":{"text":{"type":"string","maxLength":1500},"project_facts":{"type":"string","maxLength":3000}},"required":["text"],"additionalProperties":false},"risk_level":"read_only","availability":"local","timeout_seconds":120},{"id":"work-log.feedback.svn.inspect","description":"核对 SVN 工作副本与提供的通知、群绑定证据","input_schema":{"type":"object","properties":{"log_root":{"type":"string"},"diagnostic":{"type":"object","properties":{"project_id":{"type":"string","maxLength":256},"workspace_id":{"type":"string","maxLength":256},"revision":{"type":"string","maxLength":120},"exhibit":{"type":"string","maxLength":120},"notification":{"type":"string","maxLength":120},"binding":{"type":"string","maxLength":120},"target_group":{"type":"string","maxLength":120},"feedback_id":{"type":"string","maxLength":256}},"additionalProperties":false}},"required":["diagnostic"],"additionalProperties":false},"risk_level":"read_only","availability":"local","timeout_seconds":50},{"id":"work-log.feedback.svn.follow-up","description":"把 SVN 通知诊断保存或关联到工作项","input_schema":{"type":"object","properties":{"log_root":{"type":"string"},"diagnostic":{"type":"object","properties":{"project_id":{"type":"string","maxLength":256},"workspace_id":{"type":"string","maxLength":256},"revision":{"type":"string","maxLength":120},"exhibit":{"type":"string","maxLength":120},"notification":{"type":"string","maxLength":120},"binding":{"type":"string","maxLength":120},"target_group":{"type":"string","maxLength":120},"feedback_id":{"type":"string","maxLength":256}},"additionalProperties":false}},"required":["diagnostic"],"additionalProperties":false},"risk_level":"local_write","availability":"local","timeout_seconds":50},{"id":"work-log.feedback.directory","description":"读取当前钉钉账号并按名称查找群聊、联系人或指定私聊会话","input_schema":{"type":"object","properties":{"kind":{"type":"string","enum":["account","group","person","direct"]},"query":{"type":"string","maxLength":80},"cursor":{"type":"string","maxLength":512},"peer_id":{"type":"string","maxLength":512}},"required":["kind"],"additionalProperties":false},"risk_level":"read_only","availability":"local","timeout_seconds":55},{"id":"work-log.feedback.knowledge.save","description":"登记产品群可引用的公开答疑资料","input_schema":{"type":"object","properties":{"log_root":{"type":"string"},"conversation_id":{"type":"string"},"article":{"type":"object","properties":{"title":{"type":"string"},"version":{"type":"string"},"url":{"type":"string"},"text":{"type":"string"}},"required":["title","url","text"],"additionalProperties":false}},"required":["conversation_id","article"],"additionalProperties":false},"risk_level":"local_write","availability":"local","timeout_seconds":30},{"id":"work-log.feedback.reply.generate","description":"从已登记的产品资料生成待审阅草稿","input_schema":{"type":"object","properties":{"log_root":{"type":"string"},"feedback_id":{"type":"string"}},"required":["feedback_id"],"additionalProperties":false},"risk_level":"local_action","availability":"local","timeout_seconds":115},{"id":"work-log.feedback.reply.save","description":"保存产品群答疑的人工改稿","input_schema":{"type":"object","properties":{"log_root":{"type":"string"},"feedback_id":{"type":"string"},"text":{"type":"string"}},"required":["feedback_id","text"],"additionalProperties":false},"risk_level":"local_write","availability":"local","timeout_seconds":30},{"id":"work-log.feedback.reply.send","description":"确认后以当前账号对原群消息发出引用回复","input_schema":{"type":"object","properties":{"log_root":{"type":"string"},"feedback_id":{"type":"string"},"text":{"type":"string"},"confirmed":{"type":"boolean"},"reply":{"type":"object","properties":{"organization_id":{"type":"string","minLength":1,"maxLength":512},"account_id":{"type":"string","minLength":1,"maxLength":512},"conversation_id":{"type":"string","minLength":1,"maxLength":512},"message_id":{"type":"string","minLength":1,"maxLength":512},"sender_id":{"type":"string","minLength":1,"maxLength":512},"text":{"type":"string","minLength":1,"maxLength":1500}},"required":["organization_id","account_id","conversation_id","message_id","sender_id","text"],"additionalProperties":false}},"required":["feedback_id","text","confirmed","reply"],"additionalProperties":false},"risk_level":"network_write","availability":"local","timeout_seconds":115,"broker_write_scope":{"capability":"dingtalk.feedback.reply","input_field":"reply"}},{"id":"work-log.feedback.reply.promote","description":"将产品群消息加入待确认事项","input_schema":{"type":"object","properties":{"log_root":{"type":"string"},"feedback_id":{"type":"string"}},"required":["feedback_id"],"additionalProperties":false},"risk_level":"local_write","availability":"local","timeout_seconds":30},{"id":"work-log.feedback.list","description":"查看个人工作台的反馈候选、绑定和关联工作项","input_schema":{"type":"object","properties":{"log_root":{"type":"string"}},"required":[],"additionalProperties":false},"risk_level":"read_only","availability":"local","timeout_seconds":30},{"id":"work-log.feedback.stream.stage","description":"将桌面实时收件箱选择的材料加入本机待审阅列表","input_schema":{"type":"object","properties":{"log_root":{"type":"string"},"material":{"type":"object","properties":{"subscription_id":{"type":"string"},"kind":{"type":"string","enum":["group","direct"]},"organization_id":{"type":"string"},"account_id":{"type":"string"},"message":{"type":"object"}},"required":["subscription_id","kind","organization_id","account_id","message"],"additionalProperties":false}},"required":["material"],"additionalProperties":false},"risk_level":"local_write","availability":"local","timeout_seconds":30},{"id":"work-log.feedback.source.save","description":"保存群处理方式、产品资料范围和可选 Agent 工作区","input_schema":{"type":"object","properties":{"log_root":{"type":"string"},"source":{"type":"object","properties":{"conversation_id":{"type":"string"},"organization_id":{"type":"string"},"account_id":{"type":"string"},"mode":{"type":"string","enum":["project","support"]},"project_id":{"type":"string"},"workspace_id":{"type":"string"},"product":{"type":"string","maxLength":120},"product_version":{"type":"string","maxLength":48},"label":{"type":"string"},"actions":{"type":"object","properties":{"product_answer":{"type":"boolean"},"small_talk":{"type":"boolean"},"follow_up":{"type":"boolean"},"feedback":{"type":"boolean"}},"additionalProperties":false}},"required":["conversation_id"],"additionalProperties":false}},"required":["source"],"additionalProperties":false},"risk_level":"local_write","availability":"local","timeout_seconds":30},{"id":"work-log.feedback.collect","description":"从已保存的反馈群采集待确认候选","input_schema":{"type":"object","properties":{"log_root":{"type":"string"},"conversation_id":{"type":"string"},"days":{"type":"integer","minimum":1,"maximum":30}},"required":["conversation_id"],"additionalProperties":false},"risk_level":"local_write","availability":"local","timeout_seconds":570},{"id":"work-log.feedback.requirement.propose","description":"拟定同一产品群相似反馈的归并建议和优先级依据","input_schema":{"type":"object","properties":{"log_root":{"type":"string"},"feedback_ids":{"type":"array","minItems":2,"maxItems":12,"items":{"type":"string"}}},"required":["feedback_ids"],"additionalProperties":false},"risk_level":"local_action","availability":"local","timeout_seconds":115},{"id":"work-log.feedback.confirm","description":"人工确认所选反馈，创建或关联已有工作项","input_schema":{"type":"object","properties":{"log_root":{"type":"string"},"feedback_ids":{"type":"array","items":{"type":"string"}},"work_item_id":{"type":"string"},"project_id":{"type":"string"},"unassigned":{"type":"boolean"},"title":{"type":"string"},"notes":{"type":"string"},"priority":{"type":"string","enum":["P0","P1","P2","P3"]},"priority_reason":{"type":"string","maxLength":600},"kind":{"type":"string"},"missing":{"type":"array","items":{"type":"string"}}},"required":["feedback_ids"],"additionalProperties":false},"risk_level":"local_write","availability":"local","timeout_seconds":30},{"id":"work-log.feedback.handoff","description":"读取登记目录并准备可重试的反馈交接草稿","input_schema":{"type":"object","properties":{"log_root":{"type":"string"},"work_item_id":{"type":"string"},"project_id":{"type":"string"},"workspace_id":{"type":"string"},"route":{"type":"string"},"permission":{"type":"string"}},"required":["work_item_id","route"],"additionalProperties":false},"risk_level":"local_write","availability":"local","timeout_seconds":30},{"id":"work-log.feedback.log","description":"把实际进度证据记录到工作日志并回链工作项","input_schema":{"type":"object","properties":{"log_root":{"type":"string"},"work_item_id":{"type":"string"},"date":{"type":"string"},"stage":{"type":"string"},"evidence":{"type":"string"},"complete":{"type":"boolean"}},"required":["work_item_id","date","stage","evidence"],"additionalProperties":false},"risk_level":"local_write","availability":"local","timeout_seconds":30},{"id":"work-log.material.collect","description":"从 Agent 读取会话活动，生成带工作区归属与证据的日志素材","input_schema":{"type":"object","properties":{"log_root":{"type":"string"},"material_root":{"type":"string","description":"工作日志私有素材目录；旧素材可显式指定导入目录"},"from":{"type":"string"},"to":{"type":"string"},"date":{"type":"string"},"lookback_days":{"type":"integer","minimum":1,"maximum":31},"timezone":{"type":"string","description":"IANA 时区，例如 Asia/Shanghai"},"source":{"type":"string"},"sources":{"type":"array","maxItems":37,"items":{"type":"string"}},"scope":{"type":"string","enum":["all","project","unassigned"]},"project_id":{"type":"string"},"include_children":{"type":"boolean"},"strict":{"type":"boolean","description":"来源或消息不完整时停止，不生成素材"},"limit":{"type":"integer","minimum":1,"maximum":500},"max_prompts":{"type":"integer","minimum":1,"maximum":50},"max_chars":{"type":"integer","minimum":200,"maximum":20000},"exclude_paths":{"type":"array","items":{"type":"string"}},"exclude_keywords":{"type":"array","items":{"type":"string"}}},"additionalProperties":false},"risk_level":"read_only","availability":"local","timeout_seconds":600},{"id":"work-log.material.sources","description":"查看 Agent 统一会话来源与可用性","input_schema":{"type":"object","properties":{"log_root":{"type":"string"},"material_root":{"type":"string","description":"工作日志私有素材目录；旧素材可显式指定导入目录"},"from":{"type":"string"},"to":{"type":"string"},"date":{"type":"string"},"lookback_days":{"type":"integer","minimum":1,"maximum":31},"timezone":{"type":"string","description":"IANA 时区，例如 Asia/Shanghai"},"source":{"type":"string"},"sources":{"type":"array","maxItems":37,"items":{"type":"string"}},"scope":{"type":"string","enum":["all","project","unassigned"]},"project_id":{"type":"string"},"include_children":{"type":"boolean"},"strict":{"type":"boolean","description":"来源或消息不完整时停止，不生成素材"},"limit":{"type":"integer","minimum":1,"maximum":500},"max_prompts":{"type":"integer","minimum":1,"maximum":50},"max_chars":{"type":"integer","minimum":200,"maximum":20000},"exclude_paths":{"type":"array","items":{"type":"string"}},"exclude_keywords":{"type":"array","items":{"type":"string"}}},"additionalProperties":false},"risk_level":"read_only","availability":"local","timeout_seconds":600},{"id":"work-log.entry.upsert","description":"写入或合并某天的日志条目，按稳定 ID 幂等去重","input_schema":{"type":"object","properties":{"log_root":{"type":"string"},"date":{"type":"string"},"overwrite":{"type":"boolean","description":"命中同一 entry_id 时整条替换而非字段级合并，用于视图编辑"},"entries_step":{"type":"string"},"base_step":{"type":"string","description":"上游确定性素材步骤；与 entries_step（AI 总结）配合时，工时/起止时间等以素材为准"},"workflow_context":{"type":"object","additionalProperties":true},"entry":{"type":"object","properties":{"entry_id":{"type":"string"},"date":{"type":"string"},"source":{"type":"string"},"session_id":{"type":"string"},"project_id":{"type":"string","description":"Agent 项目树的稳定 ID"},"provider":{"type":"string"},"minutes_method":{"type":"string"},"evidence":{"type":"array","maxItems":32,"items":{"type":"object"}},"evidence_truncated":{"type":"boolean"},"activity_intervals":{"type":"array","items":{"type":"object","properties":{"from":{"type":"string"},"to":{"type":"string"}},"required":["from","to"],"additionalProperties":false}},"execution_intervals":{"type":"array","items":{"type":"object","properties":{"from":{"type":"string"},"to":{"type":"string"}},"required":["from","to"],"additionalProperties":false}},"overlap_adjusted":{"type":"boolean"},"project":{"type":"string"},"feature":{"type":"string","description":"功能/模块名，用于按项目下的功能归类与小计"},"exhibit":{"type":"string","description":"展项名（项目下的具体展项），可留空"},"repo_path":{"type":"string","description":"会话仓库根路径，由 Agent 解析归属，未命中时保持未归属"},"project_hint":{"type":"string","description":"未归类时保留的原始项目名建议，仅作参考"},"category":{"type":"string","enum":["开发","修复","设计","调研","文档","评审","会议","运维","其他"],"description":"受控工作类型（中文枚举），未知值会被视为「其他」"},"minutes":{"type":"integer","minimum":0,"maximum":1440,"description":"工时（分钟）"},"minutes_source":{"type":"string","enum":["measured","span","estimated","manual"]},"started_at":{"type":"string"},"ended_at":{"type":"string"},"title":{"type":"string"},"summary":{"type":"string"},"outcomes":{"type":"array","items":{"type":"string"}},"decisions":{"type":"array","items":{"type":"string"}},"learnings":{"type":"array","items":{"type":"string"}},"blockers":{"type":"array","items":{"type":"string"}},"next":{"type":"array","items":{"type":"string"}},"tags":{"type":"array","items":{"type":"string"}},"refs":{"type":"array","items":{"type":"object","properties":{"type":{"type":"string"},"value":{"type":"string"}},"additionalProperties":false}}},"additionalProperties":false},"entries":{"type":"array","items":{"type":"object","properties":{"entry_id":{"type":"string"},"date":{"type":"string"},"source":{"type":"string"},"session_id":{"type":"string"},"project_id":{"type":"string","description":"Agent 项目树的稳定 ID"},"provider":{"type":"string"},"minutes_method":{"type":"string"},"evidence":{"type":"array","maxItems":32,"items":{"type":"object"}},"evidence_truncated":{"type":"boolean"},"activity_intervals":{"type":"array","items":{"type":"object","properties":{"from":{"type":"string"},"to":{"type":"string"}},"required":["from","to"],"additionalProperties":false}},"execution_intervals":{"type":"array","items":{"type":"object","properties":{"from":{"type":"string"},"to":{"type":"string"}},"required":["from","to"],"additionalProperties":false}},"overlap_adjusted":{"type":"boolean"},"project":{"type":"string"},"feature":{"type":"string","description":"功能/模块名，用于按项目下的功能归类与小计"},"exhibit":{"type":"string","description":"展项名（项目下的具体展项），可留空"},"repo_path":{"type":"string","description":"会话仓库根路径，由 Agent 解析归属，未命中时保持未归属"},"project_hint":{"type":"string","description":"未归类时保留的原始项目名建议，仅作参考"},"category":{"type":"string","enum":["开发","修复","设计","调研","文档","评审","会议","运维","其他"],"description":"受控工作类型（中文枚举），未知值会被视为「其他」"},"minutes":{"type":"integer","minimum":0,"maximum":1440,"description":"工时（分钟）"},"minutes_source":{"type":"string","enum":["measured","span","estimated","manual"]},"started_at":{"type":"string"},"ended_at":{"type":"string"},"title":{"type":"string"},"summary":{"type":"string"},"outcomes":{"type":"array","items":{"type":"string"}},"decisions":{"type":"array","items":{"type":"string"}},"learnings":{"type":"array","items":{"type":"string"}},"blockers":{"type":"array","items":{"type":"string"}},"next":{"type":"array","items":{"type":"string"}},"tags":{"type":"array","items":{"type":"string"}},"refs":{"type":"array","items":{"type":"object","properties":{"type":{"type":"string"},"value":{"type":"string"}},"additionalProperties":false}}},"additionalProperties":false}}},"required":[],"additionalProperties":false},"risk_level":"local_write","availability":"local","timeout_seconds":30},{"id":"work-log.entry.list","description":"按日期区间、项目、分类、来源或标签查询日志","input_schema":{"type":"object","properties":{"work_item_id":{"type":"string","description":"只返回引用该工作项的日志"},"log_root":{"type":"string"},"date":{"type":"string"},"from":{"type":"string"},"to":{"type":"string"},"project":{"type":"string"},"project_id":{"type":"string","description":"Agent 项目 ID"},"include_children":{"type":"boolean","description":"包含该项目的所有子项目"},"category":{"type":"string"},"source":{"type":"string"},"tag":{"type":"string"},"query":{"type":"string","description":"自由文本检索：匹配标题/摘要/功能/项目/标签"},"limit":{"type":"integer","minimum":1,"maximum":5000}},"required":[],"additionalProperties":false},"risk_level":"read_only","availability":"local","timeout_seconds":30},{"id":"work-log.entry.read","description":"读取某一天的日志条目","input_schema":{"type":"object","properties":{"log_root":{"type":"string"},"date":{"type":"string"}},"required":[],"additionalProperties":false},"risk_level":"read_only","availability":"local","timeout_seconds":30},{"id":"work-log.entry.delete","description":"删除某天日志中的指定条目；删空后移除当天文件，日历不再残留空白日期","input_schema":{"type":"object","properties":{"log_root":{"type":"string"},"date":{"type":"string"},"entry_id":{"type":"string"},"entry_ids":{"type":"array","items":{"type":"string"}}},"required":["date"],"additionalProperties":false},"risk_level":"local_write","availability":"local","timeout_seconds":30},{"id":"work-log.archive.list","description":"列出有日志的日期与已生成的报告，供视图浏览","input_schema":{"type":"object","properties":{"log_root":{"type":"string"},"date":{"type":"string"},"from":{"type":"string"},"to":{"type":"string"},"limit":{"type":"integer","minimum":1,"maximum":2000}},"required":[],"additionalProperties":false},"risk_level":"read_only","availability":"local","timeout_seconds":30},{"id":"work-log.archive.calendar","description":"按月生成日历统计，标注每天日志数量与项目","input_schema":{"type":"object","properties":{"log_root":{"type":"string"},"date":{"type":"string"},"year":{"type":"integer"},"month":{"type":"integer"},"week_start":{"type":"string","enum":["monday","sunday"]},"project":{"type":"string","description":"只统计命中该项目的条目"},"project_id":{"type":"string","description":"Agent 项目 ID"},"include_children":{"type":"boolean","description":"包含该项目的所有子项目"}},"required":[],"additionalProperties":false},"risk_level":"read_only","availability":"local","timeout_seconds":30},{"id":"work-log.project.list","description":"读取 Agent 项目树，附加日志统计和工作状态","input_schema":{"type":"object","properties":{"log_root":{"type":"string"},"status":{"type":"string","enum":["active","archived"]},"include_stats":{"type":"boolean"},"recent_days":{"type":"integer","minimum":1,"maximum":365,"description":"当前工作的最近活动窗口，默认 14 天"}},"required":[],"additionalProperties":false},"risk_level":"read_only","availability":"local","timeout_seconds":30},{"id":"work-log.project.register","description":"在 Agent 中新建项目，或为现有项目添加本机目录","input_schema":{"type":"object","properties":{"project_name":{"type":"string","maxLength":120},"project_id":{"type":"string","maxLength":256},"path":{"type":"string","maxLength":4096}},"oneOf":[{"required":["project_name"]},{"required":["project_id","path"]}],"additionalProperties":false},"risk_level":"local_write","availability":"local","timeout_seconds":30},{"id":"work-log.item.references","description":"把用户选定的成果文件关联到原工作项","input_schema":{"type":"object","properties":{"work_item_id":{"type":"string"},"result_path":{"type":"string","maxLength":4096},"remove_path":{"type":"string","maxLength":4096}},"required":["work_item_id"],"oneOf":[{"required":["result_path"]},{"required":["remove_path"]}],"additionalProperties":false},"risk_level":"local_write","availability":"local","timeout_seconds":30},{"id":"work-log.item.result.open","description":"打开工作项已关联的成果文件","input_schema":{"type":"object","properties":{"work_item_id":{"type":"string"},"result_path":{"type":"string","maxLength":4096}},"required":["work_item_id","result_path"],"additionalProperties":false},"risk_level":"local_action","availability":"local","timeout_seconds":30},{"id":"work-log.project.board","description":"当前工作台：项目状态、优先级、下一步、阻塞、最近活动与本周投入","input_schema":{"type":"object","properties":{"log_root":{"type":"string"},"recent_days":{"type":"integer","minimum":1,"maximum":365,"description":"当前工作的最近活动窗口，默认 14 天"}},"required":[],"additionalProperties":false},"risk_level":"read_only","availability":"local","timeout_seconds":30},{"id":"work-log.project.work.update","description":"更新项目工作状态：状态、优先级、目标、目标日期、下一步、阻塞、完成摘要","input_schema":{"type":"object","properties":{"log_root":{"type":"string"},"project_id":{"type":"string"},"project_name":{"type":"string"},"project":{"type":"string"},"patch":{"type":"object","additionalProperties":true}},"required":[],"additionalProperties":false},"risk_level":"local_write","availability":"local","timeout_seconds":30},{"id":"work-log.item.list","description":"列出工作项，可按项目、状态、优先级和关键词筛选","input_schema":{"type":"object","properties":{"log_root":{"type":"string"},"project":{"type":"string"},"status":{"type":"string"},"priority":{"type":"string"},"query":{"type":"string"},"include_done":{"type":"boolean"},"from":{"type":"string"},"to":{"type":"string"}},"required":[],"additionalProperties":false},"risk_level":"read_only","availability":"local","timeout_seconds":30},{"id":"work-log.item.upsert","description":"新增或更新一个工作项（预计耗时、剩余耗时、截止日期、优先级）","input_schema":{"type":"object","properties":{"log_root":{"type":"string"},"work_item":{"type":"object","additionalProperties":true}},"required":["work_item"],"additionalProperties":false},"risk_level":"local_write","availability":"local","timeout_seconds":30},{"id":"work-log.item.update","description":"字段级更新工作项：状态、预计/剩余耗时、优先级、截止日期等","input_schema":{"type":"object","properties":{"log_root":{"type":"string"},"work_item_id":{"type":"string"},"patch":{"type":"object","additionalProperties":true}},"required":["work_item_id","patch"],"additionalProperties":false},"risk_level":"local_write","availability":"local","timeout_seconds":30},{"id":"work-log.item.delete","description":"删除一个或多个工作项","input_schema":{"type":"object","properties":{"log_root":{"type":"string"},"work_item_id":{"type":"string"},"work_item_ids":{"type":"array","items":{"type":"string"}}},"required":[],"additionalProperties":false},"risk_level":"local_write","availability":"local","timeout_seconds":30},{"id":"work-log.plan.get","description":"读取某天的计划、时间块与容量","input_schema":{"type":"object","properties":{"log_root":{"type":"string"},"date":{"type":"string"}},"required":["date"],"additionalProperties":false},"risk_level":"read_only","availability":"local","timeout_seconds":30},{"id":"work-log.plan.save","description":"保存某天的计划与时间块，校验重叠和容量","input_schema":{"type":"object","properties":{"log_root":{"type":"string"},"date":{"type":"string"},"plan":{"type":"object","additionalProperties":true}},"required":["plan"],"additionalProperties":false},"risk_level":"local_write","availability":"local","timeout_seconds":30},{"id":"work-log.plan.auto","description":"一键智能排期（仅当天）：根据当前/待开始项目、工作项优先级、截止日期与剩余耗时生成当日计划","input_schema":{"type":"object","properties":{"log_root":{"type":"string"},"date":{"type":"string"}},"required":[],"additionalProperties":false},"risk_level":"local_write","availability":"local","timeout_seconds":30},{"id":"work-log.plan.validate","description":"校验计划的时间块重叠、起止时间与容量，不写盘","input_schema":{"type":"object","properties":{"log_root":{"type":"string"},"plan":{"type":"object","additionalProperties":true}},"required":["plan"],"additionalProperties":false},"risk_level":"read_only","availability":"local","timeout_seconds":30},{"id":"work-log.plan.review","description":"按当日结束后的日志结算计划实际完成情况；当天返回 pending","input_schema":{"type":"object","properties":{"log_root":{"type":"string"},"date":{"type":"string"}},"required":["date"],"additionalProperties":false},"risk_level":"read_only","availability":"local","timeout_seconds":30},{"id":"work-log.plan.list","description":"按日期区间读取计划摘要","input_schema":{"type":"object","properties":{"log_root":{"type":"string"},"from":{"type":"string"},"to":{"type":"string"}},"required":["from","to"],"additionalProperties":false},"risk_level":"read_only","availability":"local","timeout_seconds":30},{"id":"work-log.entry.patch","description":"对单条日志做字段级局部更新（只改传入的键）","input_schema":{"type":"object","properties":{"log_root":{"type":"string"},"date":{"type":"string","description":"条目所属日期 YYYY-MM-DD"},"entry_id":{"type":"string"},"patch":{"type":"object","description":"要修改的字段（project/feature/exhibit/category/title/summary/minutes/minutes_source/repo_path/tags）","additionalProperties":true}},"required":["date","entry_id","patch"],"additionalProperties":false},"risk_level":"local_write","availability":"local","timeout_seconds":30},{"id":"work-log.archive.migrate","description":"补齐日志日文件格式，可预览改动","input_schema":{"type":"object","properties":{"log_root":{"type":"string"},"dry_run":{"type":"boolean"}},"required":[],"additionalProperties":false},"risk_level":"local_write","availability":"local","timeout_seconds":30},{"id":"work-log.entry.dedupe","description":"合并同一天同一会话的重复条目（默认 dry_run 预览）","input_schema":{"type":"object","properties":{"log_root":{"type":"string"},"dry_run":{"type":"boolean","description":"默认 true 只预览；传 false 才改写（改写前自动备份受影响日文件）"},"cross_day":{"type":"boolean","description":"默认 false：只合并「同一天+同一会话」的真正重复条目；显式 true 才把同一会话的跨天记录合并到最早日期（会抹掉按活跃日归集的记录，慎用）"},"from":{"type":"string"},"to":{"type":"string"}},"required":[],"additionalProperties":false},"risk_level":"local_write","availability":"local","timeout_seconds":30},{"id":"work-log.entry.export","description":"导出日志条目为可迁移的 JSON 文本（默认全量，可按 from/to/date 限定）","input_schema":{"type":"object","properties":{"log_root":{"type":"string"},"from":{"type":"string"},"to":{"type":"string"},"date":{"type":"string"}},"required":[],"additionalProperties":false},"risk_level":"read_only","availability":"local","timeout_seconds":30},{"id":"work-log.entry.import","description":"从导出 JSON 导入日志条目；按 entry_id 幂等合并","input_schema":{"type":"object","properties":{"log_root":{"type":"string"},"entries_json":{"type":"string","description":"导出的条目 JSON 文本"},"mode":{"type":"string","enum":["merge","replace"]}},"required":["entries_json"],"additionalProperties":false},"risk_level":"local_write","availability":"local","timeout_seconds":30},{"id":"work-log.entry.lock","description":"锁定/解锁某天的指定条目：锁定的条目不会被自动重扫或合并覆盖（防覆盖）","input_schema":{"type":"object","properties":{"log_root":{"type":"string"},"date":{"type":"string"},"entry_id":{"type":"string"},"entry_ids":{"type":"array","items":{"type":"string"}},"locked":{"type":"boolean","description":"true 锁定，false 解锁；默认 true"}},"required":["date"],"additionalProperties":false},"risk_level":"local_write","availability":"local","timeout_seconds":30},{"id":"work-log.entry.reconcile","description":"重扫对账预览（只读）：比对采集语料与日志，列出未入账会话","input_schema":{"type":"object","properties":{"log_root":{"type":"string"},"material_root":{"type":"string","description":"工作日志私有素材目录；旧素材可显式指定导入目录"},"date":{"type":"string"},"from":{"type":"string"},"to":{"type":"string"}},"required":[],"additionalProperties":false},"risk_level":"read_only","availability":"local","timeout_seconds":30},{"id":"work-log.archive.backup","description":"把整个日志库打包为带清单的 zip 备份","input_schema":{"type":"object","properties":{"log_root":{"type":"string"}},"required":[],"additionalProperties":false},"risk_level":"local_write","availability":"local","timeout_seconds":30},{"id":"work-log.archive.restore","description":"从备份包一键恢复日志库；恢复前自动留一份安全备份","input_schema":{"type":"object","properties":{"log_root":{"type":"string"},"backup_path":{"type":"string","description":"要恢复的备份 zip；留空则用最新一份"}},"required":[],"additionalProperties":false},"risk_level":"local_write","availability":"local","timeout_seconds":30},{"id":"work-log.source.list","description":"读取 Agent 统一管理的会话来源配置","input_schema":{"type":"object","properties":{"log_root":{"type":"string"}},"required":[],"additionalProperties":false},"risk_level":"read_only","availability":"local","timeout_seconds":30},{"id":"work-log.source.save","description":"把客户端来源配置保存到 Agent，不再创建日志私有采集配置","input_schema":{"type":"object","properties":{"log_root":{"type":"string"},"mode":{"type":"string","enum":["merge","replace"]},"sources":{"type":"array","items":{"type":"object","additionalProperties":true}}},"required":[],"additionalProperties":false},"risk_level":"local_write","availability":"local","timeout_seconds":30},{"id":"work-log.preferences.get","description":"读取季度与年度起算月（财年口径），缺省 1 月","input_schema":{"type":"object","properties":{"log_root":{"type":"string"}},"required":[],"additionalProperties":false},"risk_level":"read_only","availability":"local","timeout_seconds":30},{"id":"work-log.preferences.save","description":"设置季度与年度的起算月，如公司从 2 月起算财年","input_schema":{"type":"object","properties":{"log_root":{"type":"string"},"fiscal_year_start_month":{"type":"integer","minimum":1,"maximum":12,"description":"起算月 1-12：1 为自然季度，2 则 Q1 是 2/3/4 月"}},"required":["fiscal_year_start_month"],"additionalProperties":false},"risk_level":"local_write","availability":"local","timeout_seconds":30},{"id":"work-log.report.render","description":"把区间日志聚合渲染为日、周、月、季度或年度报告并归档","input_schema":{"type":"object","properties":{"log_root":{"type":"string"},"period":{"type":"string","enum":["daily","weekly","monthly","quarterly","yearly"]},"date":{"type":"string"},"project_id":{"type":"string","description":"可选的 Agent 项目 ID"},"include_children":{"type":"boolean","description":"包含该项目的所有子项目"},"narrative":{"type":"string"},"narratives":{"type":"object","additionalProperties":{"type":"string"},"description":"按项目或「项目/功能」的模型小结，键为项目名或 项目/功能"},"title":{"type":"string"},"narrative_step":{"type":"string"},"workflow_context":{"type":"object","additionalProperties":true}},"required":[],"additionalProperties":false},"risk_level":"local_write","availability":"local","timeout_seconds":30},{"id":"work-log.report.read","description":"读取已生成的某周期报告 Markdown 与网页","input_schema":{"type":"object","properties":{"log_root":{"type":"string"},"period":{"type":"string","enum":["daily","weekly","monthly","quarterly","yearly"]},"date":{"type":"string"},"project_id":{"type":"string","description":"可选的 Agent 项目 ID"},"include_children":{"type":"boolean","description":"包含该项目的所有子项目"}},"required":[],"additionalProperties":false},"risk_level":"read_only","availability":"local","timeout_seconds":30},{"id":"work-log.report.aggregate","description":"按自然周期汇总并归档日志；已有记录默认跳过，保证自然周/月各一条。","input_schema":{"type":"object","properties":{"log_root":{"type":"string"},"date":{"type":"string","description":"锚点日期，默认今天"},"periods":{"type":"array","items":{"type":"string","enum":["daily","weekly","monthly","quarterly","yearly"]},"description":"要汇总的周期集合，默认 周报+月报"},"completed_only":{"type":"boolean","description":"只汇总已结束的自然周期（跨期补算），默认 true"},"force":{"type":"boolean","description":"覆盖已存在的归档记录，默认 false"},"lookback":{"type":"integer","minimum":1,"maximum":200,"description":"自动模式最多回溯的周期数，默认 24"},"narrative":{"type":"string"},"narratives":{"type":"object","additionalProperties":{"type":"string"},"description":"按项目或「项目/功能」的模型小结"}},"required":[],"additionalProperties":false},"risk_level":"local_write","availability":"local","timeout_seconds":30},{"id":"work-log.link.open","description":"用系统默认程序打开引用链接","input_schema":{"type":"object","properties":{"url":{"type":"string"}},"required":["url"],"additionalProperties":false},"risk_level":"local_action","availability":"local","timeout_seconds":30},{"id":"work-log.link.reveal","description":"在系统文件管理器中打开日志目录（或指定目录/文件）","input_schema":{"type":"object","properties":{"log_root":{"type":"string"},"path":{"type":"string","description":"要定位的目录或文件；留空则打开日志根目录"}},"required":[],"additionalProperties":false},"risk_level":"local_action","availability":"local","timeout_seconds":30}],"credentials":[],"permissions":["network.external.write","channel.message.organize","filesystem.workspace.read","filesystem.workspace.write"],"plugin_dependencies":[],"capability_dependencies":["dingtalk.directory.lookup","media.text.generate","dingtalk.feedback.reply","dingtalk.feedback.collect","workspace.session.sources","workspace.session.activity","workspace.session.list","workspace.session.source.get","workspace.session.source.configure","workspace.registry.project.list","workspace.registry.project.upsert","workspace.registry.context.get"],"environment":[],"views":[{"id":"work-log.timeline","title":"个人工作台","short_title":"个人工作台","icon":"calendar","quick_access":true,"primary":false,"order":45,"location":"plugin_navigation","entry":"ui/index.html","external_capabilities":["host.work-item.handoff.v1","host.channel.stream.v1"],"presentation":{"default":"embedded"}}],"commands":[{"id":"work-log.material.collect","title":"读取 Agent 会话素材"},{"id":"work-log.material.sources","title":"查看 Agent 会话来源"},{"id":"work-log.entry.upsert","title":"记录今日工作日志"},{"id":"work-log.entry.delete","title":"删除工作日志条目"},{"id":"work-log.entry.dedupe","title":"整理重复条目"},{"id":"work-log.entry.lock","title":"锁定/解锁日志条目"},{"id":"work-log.entry.export","title":"导出日志条目"},{"id":"work-log.entry.import","title":"导入日志条目"},{"id":"work-log.entry.reconcile","title":"重扫对账预览"},{"id":"work-log.archive.backup","title":"备份整个日志库"},{"id":"work-log.archive.restore","title":"从备份恢复日志库"},{"id":"work-log.archive.calendar","title":"按日历回看工作日志"},{"id":"work-log.report.render","title":"生成当日工作简报"},{"id":"work-log.report.aggregate","title":"汇总周报/月报"},{"id":"work-log.preferences.save","title":"设置季度起算月"},{"id":"work-log.archive.list","title":"浏览工作日志归档"},{"id":"work-log.project.list","title":"查看项目归类"},{"id":"work-log.project.board","title":"查看当前工作台"},{"id":"work-log.project.work.update","title":"更新项目工作状态"},{"id":"work-log.item.upsert","title":"新增工作项"},{"id":"work-log.item.update","title":"更新工作项"},{"id":"work-log.plan.save","title":"保存每日计划"},{"id":"work-log.plan.auto","title":"一键智能排期"},{"id":"work-log.link.reveal","title":"打开日志目录"}],"error":null,"failure_count":0,"circuit_open":false},{"id":"com.himind.workspace-registry","name":"工作区登记工具","author_name":"马宝全","description":"登记本机路径属于哪个项目，维护父子与聚合关系、别名和工程上下文，供 AI 在对话中解析工作区。","release_notes":"登记本机路径属于哪个项目，维护父子与聚合关系、别名和工程上下文，供 AI 在对话中解析工作区。","version":"0.1.0","runtime":"builtin","min_agent_version":"0.3.94","governance":"required","package_role":"application","availability":"local","source":"builtin","status":"installed","enabled":true,"kind":"plugin","path":"","development":false,"entry":"","entry_modified_at":null,"entry_size":null,"previous_version":null,"rollback_available":false,"capabilities":[{"id":"workspace.registry.resolve","description":"登记本机路径属于哪个项目，维护父子与聚合关系、别名和工程上下文，供 AI 在对话中解析工作区。","input_schema":null,"risk_level":"builtin_policy","availability":"local","timeout_seconds":30},{"id":"workspace.registry.context.get","description":"登记本机路径属于哪个项目，维护父子与聚合关系、别名和工程上下文，供 AI 在对话中解析工作区。","input_schema":null,"risk_level":"builtin_policy","availability":"local","timeout_seconds":30},{"id":"workspace.registry.project.list","description":"登记本机路径属于哪个项目，维护父子与聚合关系、别名和工程上下文，供 AI 在对话中解析工作区。","input_schema":null,"risk_level":"builtin_policy","availability":"local","timeout_seconds":30},{"id":"workspace.registry.project.upsert","description":"登记本机路径属于哪个项目，维护父子与聚合关系、别名和工程上下文，供 AI 在对话中解析工作区。","input_schema":null,"risk_level":"builtin_policy","availability":"local","timeout_seconds":30},{"id":"workspace.registry.project.delete","description":"登记本机路径属于哪个项目，维护父子与聚合关系、别名和工程上下文，供 AI 在对话中解析工作区。","input_schema":null,"risk_level":"builtin_policy","availability":"local","timeout_seconds":30},{"id":"workspace.registry.path.bind","description":"登记本机路径属于哪个项目，维护父子与聚合关系、别名和工程上下文，供 AI 在对话中解析工作区。","input_schema":null,"risk_level":"builtin_policy","availability":"local","timeout_seconds":30},{"id":"workspace.registry.candidate.list","description":"登记本机路径属于哪个项目，维护父子与聚合关系、别名和工程上下文，供 AI 在对话中解析工作区。","input_schema":null,"risk_level":"builtin_policy","availability":"local","timeout_seconds":30},{"id":"workspace.registry.candidate.accept","description":"登记本机路径属于哪个项目，维护父子与聚合关系、别名和工程上下文，供 AI 在对话中解析工作区。","input_schema":null,"risk_level":"builtin_policy","availability":"local","timeout_seconds":30},{"id":"workspace.registry.candidate.dismiss","description":"登记本机路径属于哪个项目，维护父子与聚合关系、别名和工程上下文，供 AI 在对话中解析工作区。","input_schema":null,"risk_level":"builtin_policy","availability":"local","timeout_seconds":30},{"id":"workspace.registry.validate","description":"登记本机路径属于哪个项目，维护父子与聚合关系、别名和工程上下文，供 AI 在对话中解析工作区。","input_schema":null,"risk_level":"builtin_policy","availability":"local","timeout_seconds":30}],"credentials":[],"permissions":[],"plugin_dependencies":[],"capability_dependencies":[],"environment":[],"views":[],"commands":[],"error":null,"failure_count":0,"circuit_open":false}],"total":8,"registry_ready":true,"registry_dir":"G:\\HiMindAgentBuilds\\conversation-native-extensions\\desktop\\agent-home\\plugins","external_runtime":"process-jsonrpc-stdio"}
+
+
+Exit code 0
+G:\HiMindAgentBuilds\conversation-native-extensions\slots\dev\target\debug\himind-agent.exe skill --workspace G:\HiMindAgentBuilds\conversation-native-extensions\desktop\workspace import-local G:\HiMindAgentBuilds\conversation-native-extensions\desktop\package\skills\work-log
+{
+  "record": {
+    "manifest": {
+      "id": "com.himind.skill.work-log",
+      "name": "工作日志助手",
+      "author": "马宝全",
+      "categories": [
+        "collaboration-delivery",
+        "docs-knowledge"
+      ],
+      "version": "0.9.2",
+      "scope": "organization",
+      "description": "把 AI 会话整理成结构化工作日志，并维护当前工作台、工作项与每日计划：项目状态、优先级、下一步、预计耗时与时间块。",
+      "icon": "assets/icon.png",
+      "release_notes": "仅消费 Agent 项目树和会话活动，统一项目引用及并行投入统计。",
+      "min_agent_version": "0.3.92",
+      "supported_clients": [
+        "himind-ai",
+        "codex",
+        "github-copilot",
+        "workbuddy"
+      ],
+      "capabilities": [
+        {
+          "id": "work-log.material.collect",
+          "required": false,
+          "min_version": "0.20.0",
+          "max_version": null,
+          "provider": "com.himind.work-log"
+        },
+        {
+          "id": "work-log.material.sources",
+          "required": false,
+          "min_version": "0.20.0",
+          "max_version": null,
+          "provider": "com.himind.work-log"
+        },
+        {
+          "id": "work-log.entry.upsert",
+          "required": true,
+          "min_version": "0.1.0",
+          "max_version": null,
+          "provider": "com.himind.work-log"
+        },
+        {
+          "id": "work-log.entry.delete",
+          "required": false,
+          "min_version": "0.4.0",
+          "max_version": null,
+          "provider": "com.himind.work-log"
+        },
+        {
+          "id": "work-log.entry.list",
+          "required": false,
+          "min_version": "0.1.0",
+          "max_version": null,
+          "provider": "com.himind.work-log"
+        },
+        {
+          "id": "work-log.archive.calendar",
+          "required": false,
+          "min_version": "0.1.0",
+          "max_version": null,
+          "provider": "com.himind.work-log"
+        },
+        {
+          "id": "work-log.report.render",
+          "required": false,
+          "min_version": "0.1.0",
+          "max_version": null,
+          "provider": "com.himind.work-log"
+        },
+        {
+          "id": "work-log.project.list",
+          "required": false,
+          "min_version": "0.2.0",
+          "max_version": null,
+          "provider": "com.himind.work-log"
+        },
+        {
+          "id": "work-log.source.list",
+          "required": false,
+          "min_version": "0.2.0",
+          "max_version": null,
+          "provider": "com.himind.work-log"
+        },
+        {
+          "id": "work-log.entry.read",
+          "required": false,
+          "min_version": "0.1.0",
+          "max_version": null,
+          "provider": "com.himind.work-log"
+        },
+        {
+          "id": "work-log.source.save",
+          "required": false,
+          "min_version": "0.1.0",
+          "max_version": null,
+          "provider": "com.himind.work-log"
+        },
+        {
+          "id": "work-log.project.board",
+          "required": false,
+          "min_version": "0.15.0",
+          "max_version": null,
+          "provider": "com.himind.work-log"
+        },
+        {
+          "id": "work-log.project.work.update",
+          "required": false,
+          "min_version": "0.15.0",
+          "max_version": null,
+          "provider": "com.himind.work-log"
+        },
+        {
+          "id": "work-log.item.list",
+          "required": false,
+          "min_version": "0.15.0",
+          "max_version": null,
+          "provider": "com.himind.work-log"
+        },
+        {
+          "id": "work-log.item.upsert",
+          "required": false,
+          "min_version": "0.15.0",
+          "max_version": null,
+          "provider": "com.himind.work-log"
+        },
+        {
+          "id": "work-log.item.update",
+          "required": false,
+          "min_version": "0.15.0",
+          "max_version": null,
+          "provider": "com.himind.work-log"
+        },
+        {
+          "id": "work-log.plan.get",
+          "required": false,
+          "min_version": "0.15.0",
+          "max_version": null,
+          "provider": "com.himind.work-log"
+        },
+        {
+          "id": "work-log.plan.save",
+          "required": false,
+          "min_version": "0.15.0",
+          "max_version": null,
+          "provider": "com.himind.work-log"
+        },
+        {
+          "id": "work-log.plan.validate",
+          "required": false,
+          "min_version": "0.15.0",
+          "max_version": null,
+          "provider": "com.himind.work-log"
+        },
+        {
+          "id": "work-log.plan.auto",
+          "required": false,
+          "min_version": "0.15.0",
+          "max_version": null,
+          "provider": "com.himind.work-log"
+        },
+        {
+          "id": "work-log.plan.review",
+          "required": false,
+          "min_version": "0.15.0",
+          "max_version": null,
+          "provider": "com.himind.work-log"
+        },
+        {
+          "id": "work-log.preferences.get",
+          "required": false,
+          "min_version": "0.16.0",
+          "max_version": null,
+          "provider": "com.himind.work-log"
+        },
+        {
+          "id": "work-log.preferences.save",
+          "required": false,
+          "min_version": "0.16.0",
+          "max_version": null,
+          "provider": "com.himind.work-log"
+        },
+        {
+          "id": "work-log.entry.patch",
+          "required": false,
+          "min_version": "0.21.1",
+          "max_version": null,
+          "provider": "com.himind.work-log"
+        }
+      ],
+      "plugin_dependencies": [
+        {
+          "plugin_id": "com.himind.work-log",
+          "required": true,
+          "min_version": "0.21.2"
+        }
+      ],
+      "risk_summary": "read_only_by_default; writing_logs_requires_user_confirmation",
+      "contents": [
+        "skill.json",
+        "SKILL.md",
+        "agents/openai.yaml",
+        "assets/icon.png"
+      ]
+    },
+    "root": "G:\\HiMindAgentBuilds\\conversation-native-extensions\\desktop\\agent-home\\skills\\managed\\com.himind.skill.work-log",
+    "version_root": "G:\\HiMindAgentBuilds\\conversation-native-extensions\\desktop\\agent-home\\skills\\managed\\com.himind.skill.work-log\\versions/0.9.2",
+    "icon": {
+      "url": "http://extension-icon.localhost/8230f928b1d4b1b5e536983a3379738e39110e047d96b21e72da7fb39159f104.png",
+      "sha256": "8230f928b1d4b1b5e536983a3379738e39110e047d96b21e72da7fb39159f104",
+      "source": "author"
+    },
+    "current": true,
+    "previous_version": null,
+    "development": false
+  },
+  "clients": {
+    "claude": {
+      "client_id": "claude",
+      "target_root": "G:\\HiMindAgentBuilds\\conversation-native-extensions\\desktop\\workspace\\.claude\\skills",
+      "target_source": "workspace",
+      "target_configured": true,
+      "target_kind": "workspace",
+      "workspace_root": "G:\\HiMindAgentBuilds\\conversation-native-extensions\\desktop\\workspace",
+      "workspace_id": "sha256:3274be3e18083307ae2e12c9e3ddcaa142f0f12f4658e6447a1b84140475cf73",
+      "rendered": {
+        "skill_id": "com.himind.skill.work-log",
+        "version": "0.9.2",
+        "state": "rendered",
+        "reason": null,
+        "rendered_root": "\\\\?\\G:\\HiMindAgentBuilds\\conversation-native-extensions\\desktop\\workspace\\.claude\\skills\\work-log",
+        "files": [
+          "SKILL.md",
+          "agents/openai.yaml",
+          "assets/icon.png",
+          "skill.json"
+        ]
+      }
+    },
+    "cline": {
+      "client_id": "cline",
+      "target_root": "G:\\HiMindAgentBuilds\\conversation-native-extensions\\desktop\\workspace\\.cline\\skills",
+      "target_source": "workspace",
+      "target_configured": true,
+      "target_kind": "workspace",
+      "workspace_root": "G:\\HiMindAgentBuilds\\conversation-native-extensions\\desktop\\workspace",
+      "workspace_id": "sha256:3274be3e18083307ae2e12c9e3ddcaa142f0f12f4658e6447a1b84140475cf73",
+      "rendered": {
+        "skill_id": "com.himind.skill.work-log",
+        "version": "0.9.2",
+        "state": "rendered",
+        "reason": null,
+        "rendered_root": "\\\\?\\G:\\HiMindAgentBuilds\\conversation-native-extensions\\desktop\\workspace\\.cline\\skills\\work-log",
+        "files": [
+          "SKILL.md",
+          "agents/openai.yaml",
+          "assets/icon.png",
+          "skill.json"
+        ]
+      }
+    },
+    "codebuddy": {
+      "client_id": "codebuddy",
+      "target_root": "G:\\HiMindAgentBuilds\\conversation-native-extensions\\desktop\\workspace\\.codebuddy\\skills",
+      "target_source": "workspace",
+      "target_configured": true,
+      "target_kind": "workspace",
+      "workspace_root": "G:\\HiMindAgentBuilds\\conversation-native-extensions\\desktop\\workspace",
+      "workspace_id": "sha256:3274be3e18083307ae2e12c9e3ddcaa142f0f12f4658e6447a1b84140475cf73",
+      "rendered": {
+        "skill_id": "com.himind.skill.work-log",
+        "version": "0.9.2",
+        "state": "rendered",
+        "reason": null,
+        "rendered_root": "\\\\?\\G:\\HiMindAgentBuilds\\conversation-native-extensions\\desktop\\workspace\\.codebuddy\\skills\\work-log",
+        "files": [
+          "SKILL.md",
+          "agents/openai.yaml",
+          "assets/icon.png",
+          "skill.json"
+        ]
+      }
+    },
+    "codex": {
+      "client_id": "codex",
+      "target_root": "G:\\HiMindAgentBuilds\\conversation-native-extensions\\desktop\\workspace\\.agents\\skills",
+      "target_source": "workspace",
+      "target_configured": true,
+      "target_kind": "workspace",
+      "workspace_root": "G:\\HiMindAgentBuilds\\conversation-native-extensions\\desktop\\workspace",
+      "workspace_id": "sha256:3274be3e18083307ae2e12c9e3ddcaa142f0f12f4658e6447a1b84140475cf73",
+      "rendered": {
+        "skill_id": "com.himind.skill.work-log",
+        "version": "0.9.2",
+        "state": "rendered",
+        "reason": null,
+        "rendered_root": "\\\\?\\G:\\HiMindAgentBuilds\\conversation-native-extensions\\desktop\\workspace\\.agents\\skills\\work-log",
+        "files": [
+          "SKILL.md",
+          "agents/openai.yaml",
+          "assets/icon.png",
+          "skill.json"
+        ]
+      }
+    },
+    "cursor": {
+      "client_id": "cursor",
+      "target_root": "G:\\HiMindAgentBuilds\\conversation-native-extensions\\desktop\\workspace\\.cursor\\skills",
+      "target_source": "workspace",
+      "target_configured": true,
+      "target_kind": "workspace",
+      "workspace_root": "G:\\HiMindAgentBuilds\\conversation-native-extensions\\desktop\\workspace",
+      "workspace_id": "sha256:3274be3e18083307ae2e12c9e3ddcaa142f0f12f4658e6447a1b84140475cf73",
+      "rendered": {
+        "skill_id": "com.himind.skill.work-log",
+        "version": "0.9.2",
+        "state": "rendered",
+        "reason": null,
+        "rendered_root": "\\\\?\\G:\\HiMindAgentBuilds\\conversation-native-extensions\\desktop\\workspace\\.cursor\\skills\\work-log",
+        "files": [
+          "SKILL.md",
+          "agents/openai.yaml",
+          "assets/icon.png",
+          "skill.json"
+        ]
+      }
+    },
+    "gemini-cli": {
+      "client_id": "gemini-cli",
+      "target_root": "G:\\HiMindAgentBuilds\\conversation-native-extensions\\desktop\\workspace\\.gemini\\skills",
+      "target_source": "workspace",
+      "target_configured": true,
+      "target_kind": "workspace",
+      "workspace_root": "G:\\HiMindAgentBuilds\\conversation-native-extensions\\desktop\\workspace",
+      "workspace_id": "sha256:3274be3e18083307ae2e12c9e3ddcaa142f0f12f4658e6447a1b84140475cf73",
+      "rendered": {
+        "skill_id": "com.himind.skill.work-log",
+        "version": "0.9.2",
+        "state": "rendered",
+        "reason": null,
+        "rendered_root": "\\\\?\\G:\\HiMindAgentBuilds\\conversation-native-extensions\\desktop\\workspace\\.gemini\\skills\\work-log",
+        "files": [
+          "SKILL.md",
+          "agents/openai.yaml",
+          "assets/icon.png",
+          "skill.json"
+        ]
+      }
+    },
+    "github-copilot": {
+      "client_id": "github-copilot",
+      "target_root": "G:\\HiMindAgentBuilds\\conversation-native-extensions\\desktop\\workspace\\.github\\skills",
+      "target_source": "workspace",
+      "target_configured": true,
+      "target_kind": "workspace",
+      "workspace_root": "G:\\HiMindAgentBuilds\\conversation-native-extensions\\desktop\\workspace",
+      "workspace_id": "sha256:3274be3e18083307ae2e12c9e3ddcaa142f0f12f4658e6447a1b84140475cf73",
+      "rendered": {
+        "skill_id": "com.himind.skill.work-log",
+        "version": "0.9.2",
+        "state": "rendered",
+        "reason": null,
+        "rendered_root": "\\\\?\\G:\\HiMindAgentBuilds\\conversation-native-extensions\\desktop\\workspace\\.github\\skills\\work-log",
+        "files": [
+          "SKILL.md",
+          "agents/openai.yaml",
+          "assets/icon.png",
+          "skill.json"
+        ]
+      }
+    },
+    "himind-ai": {
+      "client_id": "himind-ai",
+      "target_root": "G:\\HiMindAgentBuilds\\conversation-native-extensions\\desktop\\agent-home\\skills",
+      "target_source": "agent-skill-store",
+      "target_configured": true,
+      "target_kind": "workspace",
+      "workspace_root": "\\\\?\\G:\\HiMindAgentBuilds\\conversation-native-extensions\\desktop\\workspace",
+      "workspace_id": "sha256:3274be3e18083307ae2e12c9e3ddcaa142f0f12f4658e6447a1b84140475cf73",
+      "rendered": {
+        "skill_id": "com.himind.skill.work-log",
+        "version": "0.9.2",
+        "state": "available",
+        "reason": null,
+        "rendered_root": "G:\\HiMindAgentBuilds\\conversation-native-extensions\\desktop\\agent-home\\skills\\managed\\com.himind.skill.work-log\\versions/0.9.2",
+        "files": [
+          "skill.json",
+          "SKILL.md",
+          "agents/openai.yaml",
+          "assets/icon.png"
+        ]
+      },
+      "activation": "next_session"
+    },
+    "kiro": {
+      "client_id": "kiro",
+      "target_root": "G:\\HiMindAgentBuilds\\conversation-native-extensions\\desktop\\workspace\\.kiro\\skills",
+      "target_source": "workspace",
+      "target_configured": true,
+      "target_kind": "workspace",
+      "workspace_root": "G:\\HiMindAgentBuilds\\conversation-native-extensions\\desktop\\workspace",
+      "workspace_id": "sha256:3274be3e18083307ae2e12c9e3ddcaa142f0f12f4658e6447a1b84140475cf73",
+      "rendered": {
+        "skill_id": "com.himind.skill.work-log",
+        "version": "0.9.2",
+        "state": "rendered",
+        "reason": null,
+        "rendered_root": "\\\\?\\G:\\HiMindAgentBuilds\\conversation-native-extensions\\desktop\\workspace\\.kiro\\skills\\work-log",
+        "files": [
+          "SKILL.md",
+          "agents/openai.yaml",
+          "assets/icon.png",
+          "skill.json"
+        ]
+      }
+    },
+    "opencode": {
+      "client_id": "opencode",
+      "target_root": "G:\\HiMindAgentBuilds\\conversation-native-extensions\\desktop\\workspace\\.opencode\\skills",
+      "target_source": "workspace",
+      "target_configured": true,
+      "target_kind": "workspace",
+      "workspace_root": "G:\\HiMindAgentBuilds\\conversation-native-extensions\\desktop\\workspace",
+      "workspace_id": "sha256:3274be3e18083307ae2e12c9e3ddcaa142f0f12f4658e6447a1b84140475cf73",
+      "rendered": {
+        "skill_id": "com.himind.skill.work-log",
+        "version": "0.9.2",
+        "state": "rendered",
+        "reason": null,
+        "rendered_root": "\\\\?\\G:\\HiMindAgentBuilds\\conversation-native-extensions\\desktop\\workspace\\.opencode\\skills\\work-log",
+        "files": [
+          "SKILL.md",
+          "agents/openai.yaml",
+          "assets/icon.png",
+          "skill.json"
+        ]
+      }
+    },
+    "workbuddy": {
+      "client_id": "workbuddy",
+      "target_root": "G:\\HiMindAgentBuilds\\conversation-native-extensions\\desktop\\workspace\\.workbuddy\\skills",
+      "target_source": "workspace",
+      "target_configured": true,
+      "target_kind": "workspace",
+      "workspace_root": "G:\\HiMindAgentBuilds\\conversation-native-extensions\\desktop\\workspace",
+      "workspace_id": "sha256:3274be3e18083307ae2e12c9e3ddcaa142f0f12f4658e6447a1b84140475cf73",
+      "rendered": {
+        "skill_id": "com.himind.skill.work-log",
+        "version": "0.9.2",
+        "state": "rendered",
+        "reason": null,
+        "rendered_root": "\\\\?\\G:\\HiMindAgentBuilds\\conversation-native-extensions\\desktop\\workspace\\.workbuddy\\skills\\work-log",
+        "files": [
+          "SKILL.md",
+          "agents/openai.yaml",
+          "assets/icon.png",
+          "skill.json"
+        ]
+      }
+    },
+    "zcode": {
+      "client_id": "zcode",
+      "target_root": "G:\\HiMindAgentBuilds\\conversation-native-extensions\\desktop\\workspace\\.zcode\\skills",
+      "target_source": "workspace",
+      "target_configured": true,
+      "target_kind": "workspace",
+      "workspace_root": "G:\\HiMindAgentBuilds\\conversation-native-extensions\\desktop\\workspace",
+      "workspace_id": "sha256:3274be3e18083307ae2e12c9e3ddcaa142f0f12f4658e6447a1b84140475cf73",
+      "rendered": {
+        "skill_id": "com.himind.skill.work-log",
+        "version": "0.9.2",
+        "state": "rendered",
+        "reason": null,
+        "rendered_root": "\\\\?\\G:\\HiMindAgentBuilds\\conversation-native-extensions\\desktop\\workspace\\.zcode\\skills\\work-log",
+        "files": [
+          "SKILL.md",
+          "agents/openai.yaml",
+          "assets/icon.png",
+          "skill.json"
+        ]
+      }
+    }
+  },
+  "deployment": "current-target"
+}
+
+
+Exit code 0
+G:\HiMindAgentBuilds\conversation-native-extensions\slots\dev\target\debug\himind-agent.exe workflow install G:\HiMindAgentBuilds\conversation-native-extensions\desktop\package\workflows\daily-work-log
+{
+  "id": "com.himind.workflow.daily-work-log",
+  "name": "每日工作日志",
+  "version": "0.10.7",
+  "previous_version": "",
+  "enabled": true,
+  "package_digest": "a19c53795db495c3ed0dddb0763f664bcb72323a673693b3ec36928af5beeae7",
+  "source": "\\\\?\\G:\\HiMindAgentBuilds\\conversation-native-extensions\\desktop\\package\\workflows\\daily-work-log",
+  "installed_at": "1796661734",
+  "updated_at": "1796661734",
+  "steps": 5,
+  "artifacts": 4
+}
+
+
+Exit code 0
+G:\HiMindAgentBuilds\conversation-native-extensions\slots\dev\target\debug\himind-agent.exe --profile conversation-native-extensions --local-app --local-port 18482
+PID 124228

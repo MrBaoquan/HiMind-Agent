@@ -1,0 +1,15 @@
+node G:/HiMindAgentBuilds/conversation-native-extensions/desktop/acceptance.mjs G:\.codex\worktrees\conversation-native-extensions\himind-agent seed
+node:internal/modules/run_main:123
+    triggerUncaughtException(
+    ^
+
+page.evaluate: PATH_CONFLICT: G:/HiMindAgentBuilds/conversation-native-extensions/desktop/workspace 已绑定到 conversation-native-acceptance
+    at invoke (G:\HiMindAgentBuilds\conversation-native-extensions\desktop\acceptance.mjs:24:42)
+    at setupProject (G:\HiMindAgentBuilds\conversation-native-extensions\desktop\acceptance.mjs:40:25)
+    at G:\HiMindAgentBuilds\conversation-native-extensions\desktop\acceptance.mjs:88:32 {
+  log: [],
+  name: 'Error'
+}
+
+Node.js v22.18.0
+Exit code 1

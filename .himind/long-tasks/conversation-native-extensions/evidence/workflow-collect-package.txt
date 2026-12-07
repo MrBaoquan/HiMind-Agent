@@ -1,0 +1,27 @@
+Read-only derivative of dd0685727a6ffb8a1138b18f46062decd2331e28, daily-work-log v0.10.7. Copied WL-COLLECT and its schema unmodified.
+pwsh -NoProfile -File G:\HiMindAgentBuilds\conversation-native-extensions\desktop\install-collect-acceptance.ps1
+
+Algorithm : SHA256
+Hash      : FE9225E81A1C75088F1022844E5D02AD1663EB3DB5649C21325E367BF0061519
+Path      : G:\HiMindAgentBuilds\conversation-native-extensions\desktop\package\workflows\daily-work-log-collect-acceptance\workflow.json
+
+Algorithm : SHA256
+Hash      : 0CA311025ABD8FB482C3FB4A6EF68F1F905D0D9E094F65E42263D1A8BDAB1B31
+Path      : G:\HiMindAgentBuilds\conversation-native-extensions\desktop\package\workflows\daily-work-log-collect-acceptance\artifacts\session-digest.schema.json
+
+
+G:\HiMindAgentBuilds\conversation-native-extensions\desktop\app\himind-agent.exe workflow install G:\HiMindAgentBuilds\conversation-native-extensions\desktop\package\workflows\daily-work-log-collect-acceptance
+{
+  "id": "com.himind.workflow.daily-work-log-collect-acceptance",
+  "name": "每日工作日志（采集验收）",
+  "version": "0.10.7",
+  "previous_version": "",
+  "enabled": true,
+  "package_digest": "c607455784b3aeca40f58279d73177c67faa41c7e5488706e69bd58562332b6b",
+  "source": "\\\\?\\G:\\HiMindAgentBuilds\\conversation-native-extensions\\desktop\\package\\workflows\\daily-work-log-collect-acceptance",
+  "installed_at": "1796662444",
+  "updated_at": "1796662444",
+  "steps": 1,
+  "artifacts": 1
+}
+Exit code 0

@@ -1,0 +1,39 @@
+ M frontend/scripts/fixtures/workspace-conversation.tsx
+ M frontend/src/components/PersonalImChat.tsx
+ M frontend/src/main.tsx
+ M frontend/src/pages/BuiltinAiPage.tsx
+ M frontend/src/pages/BuiltinAiProjectConversations.tsx
+ M frontend/src/pages/ConversationCommandMenu.tsx
+ M frontend/src/pages/ManagedConversationTimeline.tsx
+ M frontend/src/pages/WorkflowsPage.tsx
+ M frontend/src/pages/WorkspaceConversationPanel.tsx
+ M frontend/src/pages/managedConversationModel.ts
+ M frontend/src/pages/managedConversationUiState.ts
+ M frontend/src/services/agentApi.ts
+ M frontend/src/services/managedSessions.ts
+ M frontend/src/work/viewContext.ts
+ M src/app/commands.rs
+ M src/app/managed_sessions.rs
+ M src/app/personal_im_chat.rs
+ M src/capability/service.rs
+ M src/capability/types.rs
+ M src/session_service.rs
+ M src/session_service/conversation_tools.rs
+ M src/session_service/first_submission.rs
+ M src/session_service/personal_chat.rs
+ M src/session_service/provider.rs
+ M src/session_service/query.rs
+ M src/session_service/requests.rs
+ M src/session_service/runtime/claude.rs
+ M src/session_service/runtime/codex.rs
+ M src/session_service/runtime/codex_events.rs
+ M src/session_service/runtime/codex_skills.rs
+ M src/session_service/switch_executor.rs
+ M src/skill/codex.rs
+ M src/skill/manifest.rs
+ M src/skill/target.rs
+?? frontend/scripts/check-conversation-native-extensions.browser.mjs
+?? frontend/src/pages/ConversationCapabilities.css
+?? frontend/src/pages/ConversationCapabilities.tsx
+?? src/session_service/conversation_capabilities.rs
+?? src/session_service/conversation_skills.rs

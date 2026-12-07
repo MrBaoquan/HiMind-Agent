@@ -1,0 +1,6 @@
+
+> build
+> node scripts/remediation/service-ui-build.mjs
+
+src/pages/WorkspaceConversationPanel.tsx(3831,16): error TS2339: Property 'runtime_instance_id' does not exist on type 'ManagedStatus'.
+Exit code 1

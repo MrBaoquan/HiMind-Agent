@@ -1,0 +1,17 @@
+codex-cli 0.150.1
+2.1.251 (Claude Code)
+Not logged in
+Codex status exit 1
+Auth token: ANTHROPIC_AUTH_TOKEN
+Anthropic base URL: http://localhost:18150
+Claude status exit 0
+
+    Id MainWindowTitle Path
+    -- --------------- ----
+125992                 C:\Users\Administrator\AppData\Local\HiMindAgent\versions\0.3.94\himind-agent.exe
+272640 HiMind Agent    C:\Users\Administrator\AppData\Local\HiMindAgent\versions\0.3.94\himind-agent.exe
+ 80156                 
+ 85612                 
+144840                 C:\Users\Administrator\AppData\Local\HiMindAgent\himind-agent-launcher.exe
+251520                 C:\Users\Administrator\AppData\Local\HiMindAgent\versions\0.3.94\himind-agent-mcp.exe
+

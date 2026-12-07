@@ -1,0 +1,4 @@
+node scripts/check-conversation-native-extensions.browser.mjs
+SERVICE_UI_RUNTIME_DIRECTORY=G:\HiMindAgentBuilds\conversation-native-extensions\browser\c-WPfcY6
+{"evidence":"G:\\HiMindAgentBuilds\\conversation-native-extensions\\browser\\c-WPfcY6","cases":10}
+Exit code 0

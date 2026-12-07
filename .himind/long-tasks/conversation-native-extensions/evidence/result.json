@@ -1,0 +1,37 @@
+{
+  "kind": "browser-fixture",
+  "results": [
+    {
+      "width": 1440,
+      "geometry": {
+        "x": 420,
+        "y": 210.828125,
+        "width": 600,
+        "height": 398.34375
+      },
+      "cases": [
+        "same name",
+        "portable version persisted",
+        "denied plugin action",
+        "execute and read back",
+        "keyboard return"
+      ]
+    },
+    {
+      "width": 360,
+      "geometry": {
+        "x": 16,
+        "y": 201.078125,
+        "width": 328,
+        "height": 417.84375
+      },
+      "cases": [
+        "same name",
+        "portable version persisted",
+        "denied plugin action",
+        "execute and read back",
+        "keyboard return"
+      ]
+    }
+  ]
+}

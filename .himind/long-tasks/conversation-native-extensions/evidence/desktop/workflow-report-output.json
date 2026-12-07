@@ -1,0 +1,31 @@
+{
+  "report": {
+    "activity_metrics": {
+      "coverage_minutes": 0,
+      "session_minutes": 0,
+      "unknown_sessions": 1,
+      "manual_minutes": 0,
+      "execution_minutes": 0,
+      "execution_coverage_minutes": 0,
+      "execution_sessions": 0
+    },
+    "date_from": "2026-12-08",
+    "date_to": "2026-12-08",
+    "entry_count": 1,
+    "estimated_minutes": 0,
+    "html_path": "G:\\HiMindAgentBuilds\\conversation-native-extensions\\desktop\\logs\\reports\\daily\\2026-12-08.html",
+    "include_children": false,
+    "key": "2026-12-08",
+    "manual_minutes": 0,
+    "markdown": "# 日报 · 2026-12-08\n\n周期：2026-12-08 · 覆盖 2026-12-08 ~ 2026-12-08 · 共 1 条记录\n\n## 概览\n\n- 记录条目：1 条\n- 涉及项目：未归类（1）\n- 工作类型：开发（1）\n- 素材来源：Claude Code（1）\n- 无可估算活动区间：1 项\n\n## 时间线\n\n- [开发] · 来源:Claude Code 修复灯塔便签并完成人工复核，通过 HiMind 隔离验收\n  针对 HiMind 隔离验收中发现的灯塔便签问题完成修复，并已通过人工复核确认结果符合验收要求。\n\n## 按项目 · 按功能\n\n### 未归类（1 条 · 约 0.0 小时）\n\n#### 功能：未分类功能（1 条 · 约 0.0 小时）\n\n- 修复灯塔便签并完成人工复核，通过 HiMind 隔离验收：针对 HiMind 隔离验收中发现的灯塔便签问题完成修复，并已通过人工复核确认结果符合验收要求。（Claude Code）\n\n\n",
+    "md_path": "G:\\HiMindAgentBuilds\\conversation-native-extensions\\desktop\\logs\\reports\\daily\\2026-12-08.md",
+    "measured_minutes": 0,
+    "narrative_used": false,
+    "period": "daily",
+    "period_key": "2026-12-08",
+    "project_id": "",
+    "rendered": true,
+    "title": "日报 · 2026-12-08",
+    "total_minutes": 0
+  }
+}

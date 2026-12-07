@@ -1,0 +1,707 @@
+{
+  "command": [
+    "G:/HiMindAgentBuilds/conversation-native-extensions/desktop/app/himind-agent.exe",
+    "--mcp"
+  ],
+  "requests": [
+    {
+      "jsonrpc": "2.0",
+      "id": 1,
+      "method": "initialize",
+      "params": {
+        "protocolVersion": "2025-06-18",
+        "capabilities": {},
+        "clientInfo": {
+          "name": "himind-conversation-extension-acceptance",
+          "version": "1.0.0"
+        }
+      }
+    },
+    {
+      "jsonrpc": "2.0",
+      "id": 2,
+      "method": "tools/list",
+      "params": {}
+    },
+    {
+      "jsonrpc": "2.0",
+      "id": 3,
+      "method": "tools/call",
+      "params": {
+        "name": "work-log.entry.upsert",
+        "arguments": {}
+      }
+    },
+    {
+      "jsonrpc": "2.0",
+      "id": 4,
+      "method": "tools/call",
+      "params": {
+        "name": "work-log.entry.read",
+        "arguments": {
+          "log_root": "G:/HiMindAgentBuilds/conversation-native-extensions/desktop/logs",
+          "date": "2026-12-08"
+        }
+      }
+    }
+  ],
+  "responses": [
+    {
+      "jsonrpc": "2.0",
+      "id": 1,
+      "result": {
+        "protocolVersion": "2025-06-18",
+        "instructions": "HiMind Agent MCP companion 使用 stdio 传输，仅启动本地能力网关，不启动本地 HTTP 服务或 Dashboard Worker。因而 system.health 中 local_service_expected=false、local_service_online=false、dashboard_worker_state=not_applicable、dashboard_worker_expected=false、dashboard_worker_online=false、dashboard_worker_reason_code=stdio_companion_gateway_only 在 stdio 下是正常状态，不代表 MCP 或业务接口故障。只有 Connected 模式的本地 Agent 应用服务才托管 Dashboard Worker；判断 Worker 是否异常时先看 dashboard_worker_expected，再看 dashboard_worker_state 和 dashboard_worker_reason_code，不要只看旧版 dashboard_worker_online。Connected 模式下，只有 Dashboard 控制面能力需要 Dashboard 授权；本地插件、Skill、MCP 管理和扩展开发能力仍由 Agent 直接提供。短视频能力 short.video.* 是本地插件能力，创建项目、预览、反馈、Remotion/HyperFrames 渲染和产物导出在 Independent 模式完整可用，不依赖 Dashboard；其中写入和渲染仍遵循 Agent 本机审批策略。原生 Mission 由 HiMind Agent 核心持有计划、权限、写租约和持久状态。执行器按分派的工作区和原生权限开发与测试。客户端使用 mission.get、mission.events.list 和 mission.result.resolve 核对同一 Mission 的状态、原生事件和正式发布结果。使用工程 Workflow 开发和交付时，先用 engineering.project.resolve 解析工程、目标和环境，再按所选 Workflow 的能力契约处理写租约和检查点。实际审批请求由用户在全局审批中心处理。Workflow 生命周期统一使用 workflow.catalog.list、workflow.catalog.describe、workflow.run.start、workflow.run.get、workflow.run.feedback 和 workflow.run.cancel。默认 tools/list 只暴露通用 Bootstrap 能力；可通过环境变量 HIMIND_MCP_DEFAULT_ACTIVATE 预激活业务能力（逗号分隔 capability ID，MCP 启动即投影，且不受目录 generation 变化影响）；其余能力先使用 system.capability.search 搜索目录，再用 system.capability.describe 获取具体 Schema，最后调用 system.capability.activate 激活当前工作流需要的工具。客户端不支持动态工具刷新时，可继续使用 system.capability.invoke 调用已激活能力。调用项目/展项业务能力时，先调用 workbench.business.project.list、workbench.business.exhibit.list 或 workbench.context.resolve，再使用返回的稳定 pid；EX-xxxx 是展示编号，不是路由 ID。组织业务能力是可选 Provider，不是 Agent Core 的运行依赖。缺能力时不要直接说做不到：先看 market.installed 盘点本机已有什么，再用 market.search 在市场里按关键字找技能、插件或工作流，然后用 market.install.plan 看清版本、来源、依赖和安装落点，最后才用 market.install 安装。market.install 会写入本机，属于需要用户确认的操作，模型不得代替用户批准；安装完成后能力才会出现在后续 tools/list 里。技能可装到全局或指定项目目录，并可指定投放到哪些 AI 客户端。",
+        "capabilities": {
+          "tools": {
+            "listChanged": true
+          },
+          "prompts": {
+            "listChanged": true
+          },
+          "resources": {
+            "listChanged": true
+          }
+        },
+        "serverInfo": {
+          "name": "himind-agent",
+          "version": "0.3.94"
+        },
+        "_meta": {
+          "himind": {
+            "registryGeneration": "sha256:bdb12fbc8fac8435a410128b58935ef9df7adbb5347d7994c51e281c3fdc3cf7",
+            "runtime": {
+              "schemaVersion": 1,
+              "transport": "stdio",
+              "mode": "independent",
+              "dashboardEnabled": false,
+              "provider": {
+                "provider_id": "himind.dashboard",
+                "plugin_id": "com.himind.workbench.dashboard",
+                "name": "AI 工作台",
+                "state": "disabled",
+                "enabled_by_user": false,
+                "configured": true,
+                "registered": false,
+                "authorized": false,
+                "available": false,
+                "worker_enabled": false,
+                "reason": "provider_disabled",
+                "message": "工作台未启用",
+                "connection_id": "conn-18ef0652ea82a280",
+                "display_name": "本机工作台",
+                "api_base": "http://localhost:8080",
+                "agent_id": "",
+                "user_id": "",
+                "user_name": "",
+                "refresh_expires_at": 0
+              },
+              "dashboardWorkerState": "not_applicable",
+              "dashboardWorkerExpected": false,
+              "dashboardWorkerReasonCode": "stdio_companion_gateway_only",
+              "localServiceExpected": false,
+              "controlPlane": {
+                "kind": "none",
+                "enabled": false,
+                "available": false
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "jsonrpc": "2.0",
+      "id": 2,
+      "result": {
+        "tools": [
+          {
+            "name": "market.install",
+            "title": "从市场安装能力",
+            "description": "把市场里的技能、插件或工作流装到本机。执行前会重新算一遍计划，计划未就绪时拒绝执行；技能可装到全局或指定项目目录，并可指定投放的 AI 客户端。这是写入本机的操作，须由用户确认后执行，模型不得替用户批准。",
+            "inputSchema": {
+              "type": "object",
+              "properties": {
+                "kind": {
+                  "type": "string",
+                  "enum": [
+                    "skill",
+                    "plugin",
+                    "workflow",
+                    "asset_pack"
+                  ]
+                },
+                "id": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 200
+                },
+                "version": {
+                  "type": "string"
+                },
+                "source": {
+                  "type": "string"
+                },
+                "artifact_id": {
+                  "type": "string"
+                },
+                "sha256": {
+                  "type": "string"
+                },
+                "workspace_root": {
+                  "type": "string"
+                },
+                "target_clients": {
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  }
+                },
+                "dry_run": {
+                  "type": "boolean"
+                }
+              },
+              "required": [
+                "kind",
+                "id"
+              ],
+              "additionalProperties": false
+            },
+            "annotations": {
+              "title": "从市场安装能力",
+              "readOnlyHint": false,
+              "destructiveHint": false,
+              "idempotentHint": false,
+              "openWorldHint": false,
+              "version": "1.0.0",
+              "availability": "local",
+              "riskLevel": "local_write",
+              "source": "builtin",
+              "contractSource": "builtin",
+              "contractGeneration": null,
+              "executionMode": "sync",
+              "supportsProgress": false,
+              "supportsCancel": false,
+              "idempotency": "not_guaranteed",
+              "retryPolicy": "never",
+              "concurrency": "keyed",
+              "approvalRequired": true,
+              "requiredScope": null,
+              "dashboardRoute": null
+            }
+          },
+          {
+            "name": "system.capability.activate",
+            "title": "激活能力",
+            "description": "按能力 ID、分组、surface 或关键字将能力加入当前 MCP 会话的工具列表。",
+            "inputSchema": {
+              "type": "object",
+              "properties": {
+                "ids": {
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  },
+                  "maxItems": 128
+                },
+                "group": {
+                  "type": "string"
+                },
+                "surface": {
+                  "type": "string"
+                },
+                "query": {
+                  "type": "string"
+                },
+                "replace": {
+                  "type": "boolean",
+                  "default": false
+                }
+              },
+              "additionalProperties": false
+            },
+            "annotations": {
+              "title": "激活能力",
+              "readOnlyHint": false,
+              "destructiveHint": false,
+              "idempotentHint": true,
+              "openWorldHint": false,
+              "availability": "local",
+              "riskLevel": "read_only",
+              "source": "mcp-session",
+              "executionMode": "sync",
+              "approvalRequired": false,
+              "discoveryGroup": "core",
+              "discoverySurface": "primary",
+              "discoveryRank": 1
+            }
+          },
+          {
+            "name": "market.install.plan",
+            "title": "市场安装计划",
+            "description": "在真正安装之前先给出计划：版本、来源、制品摘要、依赖、安装落点与阻塞原因。dry_run 只算是计划的一部分，本能力本身不写入任何文件。",
+            "inputSchema": {
+              "type": "object",
+              "properties": {
+                "kind": {
+                  "type": "string",
+                  "enum": [
+                    "skill",
+                    "plugin",
+                    "workflow",
+                    "asset_pack"
+                  ]
+                },
+                "id": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 200
+                },
+                "version": {
+                  "type": "string"
+                },
+                "source": {
+                  "type": "string"
+                },
+                "artifact_id": {
+                  "type": "string"
+                },
+                "sha256": {
+                  "type": "string"
+                },
+                "workspace_root": {
+                  "type": "string"
+                },
+                "target_clients": {
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  }
+                }
+              },
+              "required": [
+                "kind",
+                "id"
+              ],
+              "additionalProperties": false
+            },
+            "annotations": {
+              "title": "市场安装计划",
+              "readOnlyHint": true,
+              "destructiveHint": false,
+              "idempotentHint": true,
+              "openWorldHint": false,
+              "version": "1.0.0",
+              "availability": "local",
+              "riskLevel": "read_only",
+              "source": "builtin",
+              "contractSource": "builtin",
+              "contractGeneration": null,
+              "executionMode": "sync",
+              "supportsProgress": false,
+              "supportsCancel": false,
+              "idempotency": "safe",
+              "retryPolicy": "safe",
+              "concurrency": "parallel",
+              "approvalRequired": false,
+              "requiredScope": null,
+              "dashboardRoute": null
+            }
+          },
+          {
+            "name": "system.capability.invoke",
+            "title": "调用已激活能力",
+            "description": "调用当前 MCP 会话已经激活的能力；适用于不支持动态工具列表刷新的客户端。",
+            "inputSchema": {
+              "type": "object",
+              "properties": {
+                "id": {
+                  "type": "string",
+                  "minLength": 1
+                },
+                "arguments": {
+                  "type": "object",
+                  "description": "能力的 JSON 参数对象；无参数时省略或传入空对象。"
+                }
+              },
+              "required": [
+                "id"
+              ],
+              "additionalProperties": false
+            },
+            "annotations": {
+              "title": "调用已激活能力",
+              "readOnlyHint": false,
+              "destructiveHint": false,
+              "idempotentHint": false,
+              "openWorldHint": true,
+              "availability": "local",
+              "riskLevel": "provider_defined",
+              "source": "mcp-session",
+              "executionMode": "provider_defined",
+              "approvalRequired": true,
+              "discoveryGroup": "core",
+              "discoverySurface": "primary",
+              "discoveryRank": 2
+            }
+          },
+          {
+            "name": "market.installed",
+            "title": "已安装能力盘点",
+            "description": "盘点本机技能、插件、工作流与素材包：包含安装落点、版本与来源。素材包不注册执行能力。只读。",
+            "inputSchema": {
+              "type": "object",
+              "properties": {
+                "kind": {
+                  "type": "string",
+                  "enum": [
+                    "skill",
+                    "plugin",
+                    "workflow",
+                    "asset_pack"
+                  ]
+                },
+                "workspace_root": {
+                  "type": "string"
+                }
+              },
+              "additionalProperties": false
+            },
+            "annotations": {
+              "title": "已安装能力盘点",
+              "readOnlyHint": true,
+              "destructiveHint": false,
+              "idempotentHint": true,
+              "openWorldHint": false,
+              "version": "1.0.0",
+              "availability": "local",
+              "riskLevel": "read_only",
+              "source": "builtin",
+              "contractSource": "builtin",
+              "contractGeneration": null,
+              "executionMode": "sync",
+              "supportsProgress": false,
+              "supportsCancel": false,
+              "idempotency": "safe",
+              "retryPolicy": "safe",
+              "concurrency": "parallel",
+              "approvalRequired": false,
+              "requiredScope": null,
+              "dashboardRoute": null
+            }
+          },
+          {
+            "name": "market.search",
+            "title": "市场能力搜索",
+            "description": "在扩展市场搜索技能、插件、工作流与素材包，返回准确发布和安装状态。只读，不改动本机。",
+            "inputSchema": {
+              "type": "object",
+              "properties": {
+                "kind": {
+                  "type": "string",
+                  "enum": [
+                    "skill",
+                    "plugin",
+                    "workflow",
+                    "asset_pack"
+                  ]
+                },
+                "query": {
+                  "type": "string",
+                  "maxLength": 200
+                },
+                "category": {
+                  "type": "string",
+                  "maxLength": 120
+                },
+                "limit": {
+                  "type": "integer",
+                  "minimum": 1,
+                  "maximum": 100,
+                  "default": 20
+                },
+                "cursor": {
+                  "type": "integer",
+                  "minimum": 0,
+                  "default": 0
+                },
+                "source": {
+                  "type": "string"
+                },
+                "workspace_root": {
+                  "type": "string"
+                }
+              },
+              "additionalProperties": false
+            },
+            "annotations": {
+              "title": "市场能力搜索",
+              "readOnlyHint": true,
+              "destructiveHint": false,
+              "idempotentHint": true,
+              "openWorldHint": false,
+              "version": "1.0.0",
+              "availability": "local",
+              "riskLevel": "read_only",
+              "source": "builtin",
+              "contractSource": "builtin",
+              "contractGeneration": null,
+              "executionMode": "sync",
+              "supportsProgress": false,
+              "supportsCancel": false,
+              "idempotency": "safe",
+              "retryPolicy": "safe",
+              "concurrency": "parallel",
+              "approvalRequired": false,
+              "requiredScope": null,
+              "dashboardRoute": null
+            }
+          },
+          {
+            "name": "system.capability.describe",
+            "title": "能力详情",
+            "description": "按稳定能力 ID 返回能力契约和完整输入 Schema。",
+            "inputSchema": {
+              "type": "object",
+              "properties": {
+                "id": {
+                  "type": "string",
+                  "minLength": 1
+                }
+              },
+              "required": [
+                "id"
+              ],
+              "additionalProperties": false
+            },
+            "annotations": {
+              "title": "能力详情",
+              "readOnlyHint": true,
+              "destructiveHint": false,
+              "idempotentHint": true,
+              "openWorldHint": false,
+              "version": "1.0.0",
+              "availability": "local",
+              "riskLevel": "read_only",
+              "source": "builtin",
+              "contractSource": "builtin",
+              "contractGeneration": null,
+              "executionMode": "sync",
+              "supportsProgress": false,
+              "supportsCancel": false,
+              "idempotency": "safe",
+              "retryPolicy": "safe",
+              "concurrency": "parallel",
+              "approvalRequired": false,
+              "requiredScope": null,
+              "dashboardRoute": null
+            }
+          },
+          {
+            "name": "system.capability.search",
+            "title": "能力目录搜索",
+            "description": "按关键字、分组、surface、可用性和来源搜索当前可见能力，仅返回轻量摘要。",
+            "inputSchema": {
+              "type": "object",
+              "properties": {
+                "query": {
+                  "type": "string",
+                  "maxLength": 2000
+                },
+                "group": {
+                  "type": "string"
+                },
+                "surface": {
+                  "type": "string"
+                },
+                "availability": {
+                  "type": "string",
+                  "enum": [
+                    "local",
+                    "network_service",
+                    "control_plane"
+                  ]
+                },
+                "source": {
+                  "type": "string"
+                },
+                "limit": {
+                  "type": "integer",
+                  "minimum": 1,
+                  "maximum": 100,
+                  "default": 20
+                },
+                "cursor": {
+                  "type": "string"
+                }
+              },
+              "additionalProperties": false
+            },
+            "annotations": {
+              "title": "能力目录搜索",
+              "readOnlyHint": true,
+              "destructiveHint": false,
+              "idempotentHint": true,
+              "openWorldHint": false,
+              "version": "1.0.0",
+              "availability": "local",
+              "riskLevel": "read_only",
+              "source": "builtin",
+              "contractSource": "builtin",
+              "contractGeneration": null,
+              "executionMode": "sync",
+              "supportsProgress": false,
+              "supportsCancel": false,
+              "idempotency": "safe",
+              "retryPolicy": "safe",
+              "concurrency": "parallel",
+              "approvalRequired": false,
+              "requiredScope": null,
+              "dashboardRoute": null
+            }
+          },
+          {
+            "name": "system.health",
+            "title": "Agent 健康状态",
+            "description": "读取本机 Agent 版本、能力网关、控制面和登录状态。stdio companion 下 dashboard_worker_state=not_applicable 属于正常状态；判断 Worker 是否异常请看 dashboard_worker_expected 和 dashboard_worker_state。",
+            "inputSchema": {
+              "type": "object",
+              "additionalProperties": false
+            },
+            "annotations": {
+              "title": "Agent 健康状态",
+              "readOnlyHint": true,
+              "destructiveHint": false,
+              "idempotentHint": true,
+              "openWorldHint": false,
+              "version": "1.0.0",
+              "availability": "local",
+              "riskLevel": "read_only",
+              "source": "builtin",
+              "contractSource": "builtin",
+              "contractGeneration": null,
+              "executionMode": "sync",
+              "supportsProgress": false,
+              "supportsCancel": false,
+              "idempotency": "safe",
+              "retryPolicy": "safe",
+              "concurrency": "parallel",
+              "approvalRequired": false,
+              "requiredScope": null,
+              "dashboardRoute": null
+            }
+          },
+          {
+            "name": "work-log.entry.read",
+            "title": "读取某一天的日志条目",
+            "description": "读取某一天的日志条目",
+            "inputSchema": {
+              "type": "object",
+              "properties": {
+                "log_root": {
+                  "type": "string"
+                },
+                "date": {
+                  "type": "string"
+                }
+              },
+              "required": [],
+              "additionalProperties": false
+            },
+            "annotations": {
+              "title": "读取某一天的日志条目",
+              "readOnlyHint": true,
+              "destructiveHint": false,
+              "idempotentHint": true,
+              "openWorldHint": false,
+              "version": "0.33.2",
+              "availability": "local",
+              "riskLevel": "read_only",
+              "source": "plugin:com.himind.work-log",
+              "contractSource": "plugin:com.himind.work-log:manifest",
+              "contractGeneration": null,
+              "executionMode": "sync",
+              "supportsProgress": false,
+              "supportsCancel": false,
+              "idempotency": "safe",
+              "retryPolicy": "safe",
+              "concurrency": "parallel",
+              "approvalRequired": false,
+              "requiredScope": null,
+              "dashboardRoute": null
+            }
+          }
+        ],
+        "_meta": {
+          "himind": {
+            "registryGeneration": "sha256:bdb12fbc8fac8435a410128b58935ef9df7adbb5347d7994c51e281c3fdc3cf7"
+          }
+        }
+      }
+    },
+    {
+      "jsonrpc": "2.0",
+      "id": 3,
+      "result": {
+        "content": [
+          {
+            "type": "text",
+            "text": "capability is not active in this MCP session: work-log.entry.upsert"
+          }
+        ],
+        "isError": true
+      }
+    },
+    {
+      "jsonrpc": "2.0",
+      "id": 4,
+      "result": {
+        "content": [
+          {
+            "type": "text",
+            "text": "{\n  \"activity_metrics\": {\n    \"coverage_minutes\": 0,\n    \"session_minutes\": 0,\n    \"unknown_sessions\": 1,\n    \"manual_minutes\": 0,\n    \"execution_minutes\": 0,\n    \"execution_coverage_minutes\": 0,\n    \"execution_sessions\": 0\n  },\n  \"date\": \"2026-12-08\",\n  \"entries\": [\n    {\n      \"provider\": \"claude-code\",\n      \"entry_id\": \"wl-68cb402b2bf5\",\n      \"date\": \"2026-12-08\",\n      \"source\": \"claude-code\",\n      \"session_id\": \"managed:27e4ee2a-b335-4298-a12e-18a9f2ce911c\",\n      \"project\": \"\",\n      \"category\": \"开发\",\n      \"started_at\": \"\",\n      \"ended_at\": \"\",\n      \"title\": \"修复灯塔便签并完成人工复核，通过 HiMind 隔离验收\",\n      \"summary\": \"针对 HiMind 隔离验收中发现的灯塔便签问题完成修复，并已通过人工复核确认结果符合验收要求。\",\n      \"outcomes\": [],\n      \"decisions\": [],\n      \"learnings\": [],\n      \"blockers\": [],\n      \"next\": [],\n      \"tags\": [],\n      \"refs\": [],\n      \"created_at\": \"2026-12-08T00:47:59+08:00\",\n      \"updated_at\": \"2026-12-08T00:47:59+08:00\"\n    }\n  ],\n  \"log_root\": \"G:\\\\HiMindAgentBuilds\\\\conversation-native-extensions\\\\desktop\\\\logs\"\n}"
+          }
+        ],
+        "structuredContent": {
+          "activity_metrics": {
+            "coverage_minutes": 0,
+            "session_minutes": 0,
+            "unknown_sessions": 1,
+            "manual_minutes": 0,
+            "execution_minutes": 0,
+            "execution_coverage_minutes": 0,
+            "execution_sessions": 0
+          },
+          "date": "2026-12-08",
+          "entries": [
+            {
+              "provider": "claude-code",
+              "entry_id": "wl-68cb402b2bf5",
+              "date": "2026-12-08",
+              "source": "claude-code",
+              "session_id": "managed:27e4ee2a-b335-4298-a12e-18a9f2ce911c",
+              "project": "",
+              "category": "开发",
+              "started_at": "",
+              "ended_at": "",
+              "title": "修复灯塔便签并完成人工复核，通过 HiMind 隔离验收",
+              "summary": "针对 HiMind 隔离验收中发现的灯塔便签问题完成修复，并已通过人工复核确认结果符合验收要求。",
+              "outcomes": [],
+              "decisions": [],
+              "learnings": [],
+              "blockers": [],
+              "next": [],
+              "tags": [],
+              "refs": [],
+              "created_at": "2026-12-08T00:47:59+08:00",
+              "updated_at": "2026-12-08T00:47:59+08:00"
+            }
+          ],
+          "log_root": "G:\\HiMindAgentBuilds\\conversation-native-extensions\\desktop\\logs"
+        },
+        "isError": false
+      }
+    }
+  ],
+  "stderr": []
+}

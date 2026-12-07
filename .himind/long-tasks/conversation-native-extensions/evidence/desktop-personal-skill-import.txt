@@ -1,0 +1,2 @@
+G:/HiMindAgentBuilds/conversation-native-extensions/slots/dev/target/debug/himind-agent.exe skill import-local (standard skill isolated package)
+Exit code 0

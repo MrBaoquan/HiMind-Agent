@@ -1,0 +1,20 @@
+powershell.exe -NoProfile -File G:/HiMindAgentBuilds/conversation-native-extensions/desktop/desktop-uia.ps1 -ProcessId 274572
+[
+    {
+        "name":  "HiMind Agent",
+        "control":  "ControlType.Pane",
+        "accessible_id":  "",
+        "rect":  "320,102,1280,820",
+        "enabled":  true,
+        "offscreen":  false
+    },
+    {
+        "name":  "HiMind Agent - Web 内容",
+        "control":  "ControlType.Pane",
+        "accessible_id":  "",
+        "rect":  "320,102,1280,820",
+        "enabled":  true,
+        "offscreen":  false
+    }
+]
+Exit code 0

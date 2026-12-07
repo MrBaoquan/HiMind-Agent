@@ -1,0 +1,3 @@
+node G:/HiMindAgentBuilds/conversation-native-extensions/desktop/mcp-stdio-acceptance.mjs G:\.codex\worktrees\conversation-native-extensions\himind-agent 2026-12-08 wl-68cb402b2bf5
+{"mcp":"stdio","active":"work-log.entry.read","denied":"work-log.entry.upsert","entryId":"wl-68cb402b2bf5"}
+Exit code 0

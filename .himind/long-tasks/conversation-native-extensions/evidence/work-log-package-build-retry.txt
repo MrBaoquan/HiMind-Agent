@@ -1,0 +1,17 @@
+GO111MODULE=off go build -o bin/work-log.exe .
+feedback.go:14:2: cannot find package "github.com/MrBaoquan/himind-extensions/internal/channelstream" in any of:
+	C:\Program Files\Go\src\github.com\MrBaoquan\himind-extensions\internal\channelstream (from $GOROOT)
+	C:\Users\Administrator\go\src\github.com\MrBaoquan\himind-extensions\internal\channelstream (from $GOPATH)
+feedback.go:15:2: cannot find package "github.com/MrBaoquan/himind-extensions/internal/productfeedback" in any of:
+	C:\Program Files\Go\src\github.com\MrBaoquan\himind-extensions\internal\productfeedback (from $GOROOT)
+	C:\Users\Administrator\go\src\github.com\MrBaoquan\himind-extensions\internal\productfeedback (from $GOPATH)
+agent_workspace.go:12:2: cannot find package "github.com/MrBaoquan/himind-extensions/sdk/capability" in any of:
+	C:\Program Files\Go\src\github.com\MrBaoquan\himind-extensions\sdk\capability (from $GOROOT)
+	C:\Users\Administrator\go\src\github.com\MrBaoquan\himind-extensions\sdk\capability (from $GOPATH)
+feedback.go:17:2: cannot find package "github.com/MrBaoquan/himind-extensions/sdk/jsonrpc" in any of:
+	C:\Program Files\Go\src\github.com\MrBaoquan\himind-extensions\sdk\jsonrpc (from $GOROOT)
+	C:\Users\Administrator\go\src\github.com\MrBaoquan\himind-extensions\sdk\jsonrpc (from $GOPATH)
+item_result_windows.go:6:2: cannot find package "golang.org/x/sys/windows" in any of:
+	C:\Program Files\Go\src\golang.org\x\sys\windows (from $GOROOT)
+	C:\Users\Administrator\go\src\golang.org\x\sys\windows (from $GOPATH)
+Exit code 1

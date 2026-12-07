@@ -1,0 +1,20 @@
+{
+  "saved": true,
+  "preset": {
+    "id": "com.himind.workflow.daily-work-log-report-acceptance",
+    "workflow_id": "com.himind.workflow.daily-work-log-report-acceptance",
+    "label": "隔离验收 · 只生成日报",
+    "input": {
+      "workspace_root": "G:/HiMindAgentBuilds/conversation-native-extensions/desktop/workspace",
+      "log_root": "G:/HiMindAgentBuilds/conversation-native-extensions/desktop/logs",
+      "date": "2026-12-08",
+      "period": "daily"
+    },
+    "entrypoint": "report",
+    "exitpoint": "reported",
+    "pinned": false,
+    "created_at": "1796662613",
+    "updated_at": "1796662613"
+  },
+  "store_path": "G:\\HiMindAgentBuilds\\conversation-native-extensions\\desktop\\agent-home\\workflow-run-presets.json"
+}

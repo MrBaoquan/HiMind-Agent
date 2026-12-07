@@ -1,0 +1,24 @@
+
+> check:conversation-v03-browser
+> node scripts/check-conversation-v03.browser.mjs
+
+00:03:00 [vite] (client) [optimizer] scanning dependencies...
+00:03:01 [vite] (client) [optimizer] bundling dependencies...
+node:internal/modules/run_main:123
+    triggerUncaughtException(
+    ^
+
+page.goto: net::ERR_ABORTED at http://127.0.0.1:5173/__conversation-v03?shell-entry&v03
+Call log:
+  - navigating to "http://127.0.0.1:5173/__conversation-v03?shell-entry&v03", waiting until "domcontentloaded"
+
+    at openFixture (G:\.codex\worktrees\conversation-native-extensions\himind-agent\frontend\scripts\check-conversation-v03.browser.mjs:66:14)
+    at G:\.codex\worktrees\conversation-native-extensions\himind-agent\frontend\scripts\check-conversation-v03.browser.mjs:422:15 {
+  log: [
+    '  - navigating to "http://127.0.0.1:5173/__conversation-v03?shell-entry&v03", waiting until "domcontentloaded"'
+  ],
+  name: 'Error'
+}
+
+Node.js v22.18.0
+Exit code 1

@@ -1,0 +1,3 @@
+Extensions baseline dd0685727a6ffb8a1138b18f46062decd2331e28. go build -o bin/work-log.exe .
+go: go.mod file not found in current directory or any parent directory; see 'go help modules'
+Exit code 1

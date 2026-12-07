@@ -1,0 +1,21 @@
+Directory G:\.codex\worktrees\conversation-native-extensions\himind-agent
+RUST_MIN_STACK=16777216
+Test binary SHA256 9D802E4CE87D32EFB085FCB09BA3845217C3F70E8DF42EF86E9769338F45EA21
+G:/HiMindAgentBuilds/conversation-native-extensions/slots/dev/target/debug/deps/himind_agent-cc89b5d0788e4607.exe session_service::requests::recovery_tests:: --test-threads=1 (11 matched)
+
+running 11 tests
+test session_service::requests::recovery_tests::deepseek_recovery_requires_exact_native_success_after_local_dispatch ... ok
+test session_service::requests::recovery_tests::exact_request_result_survives_later_hundreds_of_events_and_reopen ... ok
+test session_service::requests::recovery_tests::explicit_reasoning_effort_survives_route_change_and_rejects_request_reuse ... ok
+test session_service::requests::recovery_tests::inbox_steer_preserves_fifo_after_rejection_and_reconciles_exactly_once ... ok
+test session_service::requests::recovery_tests::long_failed_request_recovers_existing_message_after_reopen_without_mutation ... ok
+test session_service::requests::recovery_tests::opencode_policy_admission_errors_record_known_rejection ... ok
+test session_service::requests::recovery_tests::recovery_rejects_unaccepted_operations_and_every_receipt_binding_mismatch ... ok
+test session_service::requests::recovery_tests::recovery_rejects_unknown_outcome_new_turn_and_ambiguous_user_events ... ok
+test session_service::requests::recovery_tests::steer_records_stale_turn_rejection_and_protects_request_identity ... ok
+test session_service::requests::recovery_tests::steer_uncertainty_reopens_without_resend_and_requires_same_turn_observation ... ok
+test session_service::requests::recovery_tests::workbuddy_recovery_requires_the_matching_native_receipt_after_reopen ... ok
+
+test result: ok. 11 passed; 0 failed; 0 ignored; 0 measured; 4029 filtered out; finished in 24.04s
+
+Exit code 0 | elapsed 00:00:24.3727558
