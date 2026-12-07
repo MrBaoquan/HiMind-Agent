@@ -1,0 +1,209 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="light">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Mission 可视化工作台 · 交互原型</title>
+<style>
+:root{color-scheme:light dark;--bg:light-dark(#fefeff,#17171b);--panel:light-dark(#f7f7f8,#202024);--surface:light-dark(#fff,#222128);--text:light-dark(#191921,#f2f1f7);--dim:light-dark(#5e5d70,#b7b5c5);--line:light-dark(#e7e6ed,#34333c);--hover:light-dark(#eeeef1,#303037);--accent:light-dark(#5339e8,#b8a9ff);--bubble:light-dark(#efebff,#312a44);--ok:light-dark(#227551,#79cea5);--wait:light-dark(#8b560f,#edbb72);--danger:light-dark(#a23239,#f38b96);font:14px/1.55 Inter,"Microsoft YaHei UI",sans-serif;background:var(--bg);color:var(--text)}
+html[data-theme=light]{color-scheme:light}html[data-theme=dark]{color-scheme:dark}*{box-sizing:border-box}body{margin:0}button,select,textarea{font:inherit;color:inherit}button,select{cursor:pointer;border:1px solid var(--line);border-radius:7px;background:var(--surface);padding:7px 11px}button:hover,select:hover{background:var(--hover)}button:focus-visible,select:focus-visible,textarea:focus-visible,summary:focus-visible{outline:2px solid var(--accent);outline-offset:2px}button:disabled{cursor:default;opacity:.55}small{color:var(--dim);font-size:12px}h1,h2,h3,p{margin:0}h1{font-size:20px}h2{font-size:17px}h3{font-size:14px}a{color:var(--accent)}
+.review{display:flex;flex-wrap:wrap;align-items:center;gap:8px;padding:9px clamp(12px,4vw,52px);border-bottom:1px solid var(--line);background:var(--panel)}
+.review strong{margin-inline-end:7px}.review select{min-width:0;max-width:100%}.review button:nth-last-child(2){margin-inline-start:auto}
+.shell{max-width:1360px;margin:auto;padding:0 clamp(14px,3vw,40px)}header.mission{padding:20px 0 14px;display:flex;justify-content:space-between;align-items:start;gap:10px}.heading{display:grid;gap:4px}.status{display:inline-flex;align-items:center;gap:6px;border:1px solid var(--line);border-radius:999px;padding:4px 10px;white-space:nowrap}.status:before{content:"";width:7px;height:7px;background:currentColor;border-radius:50%}.stats{display:flex;flex-wrap:wrap;gap:10px 21px;color:var(--dim);padding:4px 0 13px}.stats strong{color:var(--text);font-variant-numeric:tabular-nums;font-size:14px}
+.attention{display:flex;align-items:center;justify-content:space-between;gap:12px;margin:0 0 12px;padding:8px 12px;background:var(--panel);border:1px solid var(--line);border-radius:8px;color:var(--wait)}.attention[hidden]{display:none}.attention button{color:var(--text)}
+.views{display:flex;gap:5px;border-bottom:1px solid var(--line);overflow:auto}.views button{white-space:nowrap;border:0;border-radius:0;background:transparent;color:var(--dim);border-bottom:2px solid transparent;padding:10px 13px}.views button[aria-selected=true]{color:var(--text);font-weight:650;border-bottom-color:var(--accent)}.workspace{display:grid;grid-template-columns:minmax(0,1fr);min-height:525px}.workspace.with-detail{grid-template-columns:minmax(0,1fr) minmax(270px,31%)}#view{min-width:0;padding:16px 0 20px}.workspace.with-detail #view{padding-inline-end:16px}
+.conversation{margin:auto;max-width:720px;min-height:508px;display:flex;flex-direction:column;gap:16px;padding:6px 0}.conversation p{font-size:15px;line-height:1.7}.message{max-width:88%;padding:11px 14px;display:grid;gap:7px}.message.user{align-self:end;background:var(--bubble);border-radius:14px}.message.agent{padding-inline:0}.jump{display:flex;flex-wrap:wrap;gap:7px}.compose{margin-top:auto;padding:10px 12px;background:var(--surface);border:1px solid var(--line);border-radius:14px;display:grid;gap:8px}.compose textarea{border:0;background:transparent;resize:vertical;min-height:65px;padding:5px}.compose footer{display:flex;align-items:center;justify-content:space-between}.compose footer button{border-radius:50%;width:34px;height:34px;padding:0;background:var(--accent);color:var(--bg)}
+.tools{display:flex;align-items:center;flex-wrap:wrap;gap:8px;margin-bottom:10px}.tools label{display:flex;align-items:center;gap:5px}.tools .spacer{flex:1}.canvas{overflow:auto;min-height:260px;border:1px solid var(--line);border-radius:10px;background:var(--panel)}.canvas-inner{position:relative;margin:auto}.canvas svg{position:absolute;inset:0;pointer-events:none}.canvas path{fill:none;stroke:var(--dim);stroke-width:1.4}.canvas path.highlight{stroke:var(--accent);stroke-width:2.2}.node{display:grid;text-align:left;grid-template-columns:17px minmax(0,1fr);column-gap:5px;align-content:center;min-height:68px;width:100%;background:var(--surface)}.canvas .node{position:absolute;width:170px;height:68px}.node small{grid-column:2}.node strong{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}.node[aria-pressed=true]{border-color:var(--accent);box-shadow:0 0 0 1px var(--accent)}.waiting,.blocked,.unknown{color:var(--wait)}.running,.reviewing{color:var(--accent)}.done{color:var(--ok)}.failed{color:var(--danger)}.list{display:grid;gap:8px}.list .node{min-height:52px}.detail{border-inline-start:1px solid var(--line);padding:16px;min-width:0}.detail-head{display:flex;justify-content:space-between;gap:8px;align-items:center}.detail h2{overflow-wrap:anywhere}.facts{margin:13px 0;display:grid;gap:8px}.facts div{display:grid;grid-template-columns:66px minmax(0,1fr);gap:8px}.facts dt{color:var(--dim)}.facts dd{margin:0;overflow-wrap:anywhere}.detail p{margin-bottom:10px}.detail details{margin:12px 0}.detail summary,.timeline summary{cursor:pointer}.detail code{overflow-wrap:anywhere}.sheet{display:none}.timeline{display:grid;gap:8px}.timeline details{border:1px solid var(--line);border-radius:8px;padding:10px 12px}.timeline aside{display:grid;gap:6px;margin-top:8px}.timeline button{text-align:start}.timeline time{display:inline-block;min-width:74px;color:var(--dim);font-variant-numeric:tabular-nums}.delivery{overflow:auto;border:1px solid var(--line);border-radius:8px;margin-top:12px}.delivery table{width:100%;border-collapse:collapse;white-space:nowrap}.delivery th,.delivery td{text-align:start;border-bottom:1px solid var(--line);padding:8px 10px}.delivery thead{background:var(--panel)}.delivery tr:last-child td{border-bottom:0}.delivery button{text-align:start;border-color:transparent;background:none}.delivery button:hover{background:var(--hover)}dialog{border:1px solid var(--line);border-radius:12px;background:var(--surface);color:var(--text);padding:16px;max-width:calc(100% - 22px)}dialog::backdrop{background:#0006}dialog textarea{width:100%;height:115px;margin:12px 0;background:var(--bg);border:1px solid var(--line);border-radius:8px;padding:8px}dialog form{min-width:min(400px,78vw)}dialog footer{display:flex;justify-content:end;gap:8px}
+@media(max-width:790px){.workspace.with-detail{grid-template-columns:minmax(0,1fr)}.workspace.with-detail #view{padding-inline-end:0}.workspace>.detail{display:none}.sheet[open]{display:block;position:fixed;inset:auto 0 0;margin:0;width:100%;max-width:100%;max-height:75vh;border-radius:12px 12px 0 0;overflow:auto}.detail{border-inline-start:0}}
+@media(max-width:440px){h1{font-size:17px}.review button:nth-last-child(2){margin:0}.views button{padding-inline:9px}.conversation{min-height:430px}.stats{gap:5px 12px}.status{font-size:11px}.attention{align-items:start}}
+</style>
+<div class="review">
+  <strong>交互原型</strong>
+  <label for="scenario">场景</label>
+  <select id="scenario">
+    <option value="parallel">并行执行与汇合</option><option value="blocked">前置失败阻塞</option><option value="verification">实现完成，独立验收</option>
+    <option value="unknown">回执待核对</option><option value="approval">权限待决</option><option value="empty">暂无执行记录</option>
+  </select>
+  <button type="button" id="theme">切换深色</button><button type="button" id="feedback">记录评审意见</button>
+</div>
+<main class="shell">
+  <header class="mission"><div class="heading"><small>协作任务 / HiMind Agent</small><h1>交付扩展构建反馈改进</h1></div><span id="status" class="status"></span></header>
+  <div id="stats" class="stats"></div>
+  <div id="attention" class="attention" hidden></div>
+  <nav class="views" aria-label="工作台视图" role="tablist">
+    <button role="tab" id="tab-chat" data-tab="chat" aria-controls="view">协调对话</button>
+    <button role="tab" id="tab-graph" data-tab="graph" aria-controls="view">任务图</button>
+    <button role="tab" id="tab-timeline" data-tab="timeline" aria-controls="view">执行时间线</button>
+    <button role="tab" id="tab-delivery" data-tab="delivery" aria-controls="view">交付验收</button>
+  </nav>
+  <div class="workspace"><section id="view" role="tabpanel" tabindex="0"></section><aside id="detail" class="detail" aria-label="任务详情" hidden></aside></div>
+</main>
+<dialog id="sheet" class="sheet" aria-label="任务详情"></dialog>
+<dialog id="feedback-dialog" aria-labelledby="feedback-title"><form method="dialog">
+  <h2 id="feedback-title">记录评审意见</h2>
+  <small>可将意见复制回当前 Codex 会话。</small>
+  <textarea aria-label="评审意见" id="review-note"></textarea>
+  <footer><button value="close">关闭</button><button type="button" id="copy-note">复制</button></footer>
+</form></dialog>
+<script>
+const tasks = [
+  {id:"schema",name:"确认构建事件协议",role:"方案 · Codex",x:20,y:112,deps:[]},
+  {id:"ui",name:"实现构建进度界面",role:"前端 · Codex",x:241,y:52,deps:["schema"]},
+  {id:"host",name:"接入宿主事件与错误处理",role:"宿主 · OpenCode",x:241,y:172,deps:["schema"]},
+  {id:"bundle",name:"端到端回归与交付",role:"集成 · Codex",x:462,y:112,deps:["ui","host"]},
+];
+const labels={done:"已验收",running:"实际运行",reviewing:"独立验收中",waiting:"待独立验收",blocked:"等待前置",failed:"失败",unknown:"回执待核对",ready:"待派发",proposed:"待确认"};
+const icons={done:"✓",running:"▶",reviewing:"◇",waiting:"◷",blocked:"↳",failed:"×",unknown:"?",ready:"○",proposed:"○"};
+const demos={
+  parallel:{status:"执行中",tone:"running",states:["done","running","running","blocked"],message:"构建事件协议已验收。进度界面和宿主事件接入正在并行执行，回归任务会等待这两项。",focus:"bundle"},
+  blocked:{status:"等待依赖",tone:"waiting",states:["failed","blocked","blocked","blocked"],message:"构建事件协议的验收失败。界面、宿主和回归任务需要等待协议通过。",focus:"schema"},
+  verification:{status:"独立验收",tone:"reviewing",states:["done","reviewing","waiting","blocked"],message:"两项实现已完成。界面正在由另一位专家验收，宿主接入仍在等待独立验收。",focus:"ui"},
+  unknown:{status:"回执待核对",tone:"unknown",states:["done","unknown","ready","blocked"],message:"进度界面任务已占用派发位置。宿主尚未确认原尝试是否被执行器接收。",focus:"ui",action:"查看待核对回执"},
+  approval:{status:"待确认",tone:"waiting",states:["proposed","proposed","proposed","proposed"],message:"已拟定计划。请确认写入目录和执行权限。",focus:"schema",action:"查看授权范围"},
+  empty:{status:"待规划",tone:"",states:[],message:"等待生成工作计划。"},
+};
+const $=(selector)=>document.querySelector(selector);
+const narrow=matchMedia("(max-width:790px)");
+const tabNames=["chat","graph","timeline","delivery"];
+let tab="chat", selected="", section="", onlyOpen=false, listMode=narrow.matches, scale=1, from=null;
+function model(){return demos[$("#scenario").value]}
+function visibleTasks(){return tasks.slice(0,model().states.length)}
+function cellStates(state){
+  if(state==="done")return ["已完成","已通过","已通过","待发布"];
+  if(state==="reviewing")return ["已完成","已通过","运行中","待发布"];
+  if(state==="waiting")return ["已完成","已通过","等待开始","待发布"];
+  if(state==="failed")return ["已完成","已通过","未通过","无可用产物"];
+  if(state==="unknown")return ["回执待核对","未记录","未开始","未发布"];
+  return [state==="running"?"运行中":"未开始","未记录","未开始","未发布"];
+}
+const stages=["实现","必需检查","独立验收","产物"];
+function stateOf(id){return model().states[tasks.findIndex(task=>task.id===id)]}
+function selectTask(id, part="", origin=document.activeElement){
+  selected=id; section=part;
+  if(!from || !from.isConnected || (!$("#detail").contains(origin) && !$("#sheet").contains(origin))) {
+    from=origin;
+    from?.setAttribute("data-return-focus","true");
+  }
+  $("#view").querySelectorAll("[data-task]").forEach(button=>{
+    if(button.classList.contains("node"))button.setAttribute("aria-pressed",String(button.dataset.task===id));
+  });
+  $("#view").querySelectorAll("path[data-edge-to]").forEach(path=>{
+    path.classList.toggle("highlight",ancestors(id).has(path.dataset.edgeTo));
+  });
+  paintDetail(true);
+}
+function closeDetail(){
+  selected=""; section="";
+  paintDetail(false);
+  $("#view").querySelectorAll(".node[aria-pressed=true]").forEach(item=>item.setAttribute("aria-pressed","false"));
+  $("#view").querySelectorAll(".highlight").forEach(item=>item.classList.remove("highlight"));
+  const origin=from?.isConnected?from:$("#view").querySelector("[data-return-focus]");
+  (origin || $("#tab-"+tab)).focus(); from=null;
+}
+function ancestors(id){const out=new Set();while(id && !out.has(id)){out.add(id);const more=tasks.find(t=>t.id===id)?.deps||[];more.forEach(parent=>ancestors(parent).forEach(value=>out.add(value)));break}return out}
+function paintDetail(focus){
+  const task=tasks.find(entry=>entry.id===selected);
+  const desktop=$("#detail"), sheet=$("#sheet");
+  $(".workspace").classList.toggle("with-detail",!!task && !narrow.matches);
+  desktop.hidden=!task || narrow.matches;
+  if((!task || !narrow.matches) && sheet.open)sheet.close();
+  if(!task)return;
+  const state=stateOf(task.id);
+  const waiting=state==="blocked" ? task.deps.filter(id=>stateOf(id)!=="done").map(id=>tasks.find(entry=>entry.id===id).name).join("、") : "";
+  const detail=narrow.matches?sheet:desktop;
+  detail.innerHTML='<div class="detail-head"><small>任务详情</small><button data-close aria-label="关闭任务详情" type="button">×</button></div><h2>'+task.name+'</h2><dl class="facts"><div><dt>状态</dt><dd class="'+state+'">'+labels[state]+'</dd></div><div><dt>执行角色</dt><dd>'+task.role+'</dd></div>'+(waiting?'<div><dt>等待前置</dt><dd>'+waiting+'</dd></div>':'')+'</dl>'+
+    (model().action?'<p>'+model().message+'</p>':'')+
+    (section?'<p><strong>'+section+'</strong>　'+(cellStates(state)[stages.indexOf(section)]||"按事件记录展示")+'</p>':'')+
+    '<div class="jump"><button type="button" data-jump="graph">在任务图查看</button><button type="button" data-jump="timeline">查看时间线</button><button type="button" data-jump="delivery">查看验收</button></div><details><summary>任务与运行身份</summary><code>demo-'+task.id+'</code><p>评审夹具。原生工具步骤未上报。</p></details>';
+  if(narrow.matches && !sheet.open)sheet.showModal();
+  if(focus)detail.querySelector("[data-close]").focus();
+}
+function node(task){
+  const state=stateOf(task.id);
+  return '<button class="node" style="left:'+task.x+'px;top:'+task.y+'px" data-task="'+task.id+'" aria-pressed="'+(selected===task.id)+'" title="'+task.name+'"><span class="'+state+'">'+icons[state]+'</span><strong>'+task.name+'</strong><small>'+labels[state]+' · '+task.role+'</small></button>';
+}
+function graph(){
+  const nodes=visibleTasks().filter(task=>!onlyOpen||stateOf(task.id)!=="done");
+  const shown=new Set(nodes.map(task=>task.id)), upstream=ancestors(selected);
+  const edges=nodes.flatMap(task=>task.deps.filter(id=>shown.has(id)).map(id=>{
+    const parent=tasks.find(t=>t.id===id), x=parent.x+170,y=parent.y+34, end=task.x,endY=task.y+34,mid=(x+end)/2;
+    return '<path data-edge-to="'+task.id+'" class="'+(upstream.has(task.id)?"highlight":"")+'" d="M'+x+' '+y+' C'+mid+' '+y+' '+mid+' '+endY+' '+end+' '+endY+'"/>';
+  })).join("");
+  return '<div class="tools"><button data-mode>'+(listMode?"显示任务图":"显示任务列表")+'</button><label><input type="checkbox" data-open '+(onlyOpen?"checked":"")+'>只看未完成</label><span class="spacer"></span><button data-live '+(nodes.some(task=>["running","reviewing"].includes(stateOf(task.id)))?"":"disabled") +'>定位运行</button>'+(!listMode?'<button data-scale="0.15" aria-label="放大">+</button><button data-scale="-0.15" aria-label="缩小">−</button>':'')+'</div>'+
+    (!nodes.length?'<p>暂无可显示的任务。</p>':listMode?'<div class="list">'+nodes.map(node).join("")+'</div>':'<div class="canvas" aria-label="任务依赖图"><div class="canvas-inner" style="width:'+Math.round(654*scale)+'px;height:'+Math.round(268*scale)+'px"><div style="position:relative;transform-origin:top left;transform:scale('+scale+');width:654px;height:268px"><svg viewBox="0 0 654 268" aria-hidden="true">'+edges+'</svg>'+nodes.map(node).join("")+'</div></div></div>');
+}
+function history(){
+  if(!visibleTasks().length||!model().states.some(state=>["done","running","failed","unknown","reviewing","waiting"].includes(state)))return '<p>暂无执行事件。</p>';
+  return '<div class="timeline">'+visibleTasks().map(task=>{
+    const state=stateOf(task.id), entries=state==="done"?[["14:02:08","实现完成"],["14:03:13","宿主检查通过"],["14:05:24","独立验收通过"]]
+      : state==="running"?[["14:06:12","派发"],["14:06:17","执行器开始运行"]]
+      : state==="reviewing"?[["14:11:39","实现完成"],["14:12:11","宿主检查通过"],["14:12:48","独立验收开始"]]
+      : state==="waiting"?[["14:11:53","实现完成"],["14:12:20","宿主检查通过"]]
+      : state==="failed"?[["14:04:22","独立验收未通过"]]:state==="unknown"?[["14:06:12","派发"],["14:06:18","收到待核对回执"]]:[];
+    return '<details '+(task.id===(selected||model().focus)?"open":"")+'><summary>'+task.name+'　<small>'+labels[state]+'</small></summary><aside>'+
+      (entries.length?entries.map(([time,label])=>'<button data-task="'+task.id+'" data-section="'+label+'"><time>'+time+'</time>'+label+'</button>').join(""):'<small>暂无该任务的执行事件。</small>')+
+      '</aside></details>';
+  }).join("")+'</div>';
+}
+function delivery(){
+  if(!visibleTasks().length)return '<p>暂无可验收的交付。</p>';
+  return '<small>正式结果 · 待发布</small><div class="delivery"><table><thead><tr><th scope="col">交付任务</th>'+stages.map(stage=>'<th scope="col">'+stage+'</th>').join("")+
+    '</tr></thead><tbody>'+visibleTasks().map(task=>'<tr><th scope="row">'+task.name+'</th>'+cellStates(stateOf(task.id)).map((value,i)=>'<td><button data-task="'+task.id+'" data-section="'+stages[i]+'">'+value+'</button></td>').join("")+'</tr>').join("")+'</tbody></table></div>';
+}
+function chat(){
+  const focus=model().focus;
+  return '<div class="conversation"><div class="message user"><p>请改进扩展构建进度显示，确认失败时能看到原因。</p></div><div class="message agent"><small>协调助手</small><p>'+
+    model().message+'</p>'+(focus?'<div class="jump"><button data-jump="graph" data-select="'+focus+'">查看任务关系 ↗</button><button data-jump="timeline" data-select="'+focus+'">查看执行记录 ↗</button></div>':'')+
+    '</div><form class="compose"><textarea aria-label="发给协调助手的消息" placeholder="询问进展，或提出计划调整"></textarea><footer><small>原型演示</small><button type="submit" aria-label="发送">↑</button></footer></form></div>';
+}
+function paint(){
+  const data=model();
+  $("#status").textContent=data.status; $("#status").className="status "+data.tone;
+  const done=data.states.filter(value=>value==="done").length, live=data.states.filter(value=>["running","reviewing"].includes(value)).length;
+  $("#stats").innerHTML='<span>已验收 <strong>'+done+' / '+data.states.length+'</strong></span><span>实际运行 <strong>'+live+'</strong></span><span>待你处理 <strong>'+Number(!!data.action)+'</strong></span>';
+  const banner=$("#attention"); banner.hidden=!data.action;
+  banner.innerHTML=data.action?'<span>'+data.status+'</span><button data-task="'+data.focus+'">'+data.action+'</button>':"";
+  document.querySelectorAll("[data-tab]").forEach(button=>{
+    button.setAttribute("aria-selected",String(button.dataset.tab===tab)); button.tabIndex=button.dataset.tab===tab?0:-1;
+  });
+  const view=$("#view"); view.setAttribute("aria-labelledby","tab-"+tab);
+  view.innerHTML=({chat,graph,timeline:history,delivery})[tab]();
+  const form=view.querySelector(".compose");if(form)form.addEventListener("submit",event=>{
+    event.preventDefault();
+    form.querySelector("small").textContent="输入预览已保留";
+  });
+  paintDetail(false);
+}
+document.addEventListener("click",event=>{
+  const button=event.target.closest("button");if(!button)return;
+  const bits=button.dataset;
+  if(bits.tab){tab=bits.tab;paint();return}
+  if(bits.task){selectTask(bits.task,bits.section||"",button);return}
+  if(bits.jump){
+    tab=bits.jump;if(bits.select)selected=bits.select;
+    if($("#sheet").open)$("#sheet").close();
+    paint();
+    if(narrow.matches && $("#sheet").open) {selected=""; paintDetail(false)}
+    $("#tab-"+tab).focus();return
+  }
+  if("close" in bits){closeDetail();return}
+  if("mode" in bits){listMode=!listMode;paint();$("[data-mode]").focus();return}
+  if("scale" in bits){scale=Math.min(1.6,Math.max(.55,scale+Number(bits.scale)));paint();$('[data-scale="'+bits.scale+'"]').focus();return}
+  if("live" in bits){const task=visibleTasks().find(item=>["running","reviewing"].includes(stateOf(item.id)));if(task){selectTask(task.id,"",button);$("#view").querySelector('[data-task="'+task.id+'"]')?.scrollIntoView({block:"nearest",inline:"nearest"});}}
+});
+$(".views").addEventListener("keydown",event=>{
+  if(!["ArrowLeft","ArrowRight","Home","End"].includes(event.key))return;
+  event.preventDefault();
+  const index=tabNames.indexOf(tab), n=tabNames.length;
+  tab=tabNames[event.key==="Home"?0:event.key==="End"?n-1:(index+(event.key==="ArrowLeft"?n-1:1))%n];
+  paint(); $("#tab-"+tab).focus();
+});
+document.addEventListener("keydown",event=>{if(event.key==="Escape" && selected && !$("#feedback-dialog").open){event.preventDefault();closeDetail()}});
+$("#scenario").addEventListener("change",()=>{selected="";section="";tab="chat";onlyOpen=false;scale=1;paint()});
+document.addEventListener("change",event=>{if(event.target.matches("[data-open]")){onlyOpen=event.target.checked;paint();$("[data-open]").focus()}});
+narrow.addEventListener("change",()=>{listMode=narrow.matches;paint()});
+$("#theme").onclick=()=>{const root=document.documentElement;root.dataset.theme=root.dataset.theme==="light"?"dark":"light";$("#theme").textContent=root.dataset.theme==="light"?"切换深色":"切换浅色"};
+$("#feedback").onclick=()=>$("#feedback-dialog").showModal();
+$("#copy-note").onclick=async()=>{const note=$("#review-note");try{await navigator.clipboard.writeText(note.value);$("#copy-note").textContent="已复制"}catch{note.select()}};
+paint();
+</script>
+</html>

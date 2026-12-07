@@ -160,7 +160,6 @@ try {
   const open = async (scenario = '') => {
     await page.goto(url + '?scenario=' + scenario);
     if (scenario === 'running-pending') {
-      await page.getByRole('button', { name: '关闭协调助手', exact: true }).click();
       await page.getByRole('tab', { name: '交付', exact: true }).click();
     }
     await page.getByRole('tabpanel', { name: '交付' }).waitFor();
@@ -199,7 +198,7 @@ try {
   });
   assert.equal(firstScreen.length, 3);
   assert.ok(firstScreen.every(control => control.bottom <= control.cutoff + 1), JSON.stringify(firstScreen));
-  await page.getByRole('tab', { name: '协作', exact: true }).click();
+  await page.getByRole('tab', { name: '协调对话', exact: true }).click();
   await runStrip.waitFor({ state: 'visible' });
   await page.getByRole('tab', { name: '交付', exact: true }).click();
   await runStrip.waitFor({ state: 'hidden' });

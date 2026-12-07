@@ -104,10 +104,6 @@ try{
   assert.deepEqual(actions[0].args[4],[]);assert.deepEqual(actions[0].args[5],[]);
   if(scenario==='confirm-error')await page.getByText('确认范围校验失败（夹具）',{exact:false}).waitFor();
   else {
-   // Confirmation enters the active state and opens the coordination panel.
-   // Reopen the actual plan entry before asserting its persisted receipt.
-   await page.getByRole('button',{name:'任务详情',exact:true}).click();
-   await page.getByRole('tab',{name:'计划与授权',exact:true}).click();
    await panel.getByText('已确认',{exact:true}).waitFor();
   }
   records.push({scenario,passed:true,submitted_paths:actions[0].args[3],permission:'full_access',transport:'in-memory fixture only'});

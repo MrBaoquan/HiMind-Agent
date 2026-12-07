@@ -1,0 +1,152 @@
+.mission-visual-workbench { gap: 8px; }
+.mission-visual-workbench [hidden] { display: none !important; }
+.mission-visual-workbench .mission-detail-hero { gap: 14px; min-width: 0; margin: 0; padding-bottom: 4px; }
+.mission-visual-workbench .mission-detail-hero h2 { font-size: clamp(16px, 2vw, 21px); overflow-wrap: anywhere; }
+.mission-detail-hero .mission-header-metrics { display: flex; width: auto; min-width: 0; align-items: center; flex-wrap: wrap; gap: 6px 16px; margin: 0; flex: none; }
+.mission-header-metrics > div { display: flex; gap: 6px; align-items: baseline; }
+.mission-header-metrics dt { color: var(--text-muted); font-size: 12px; }
+.mission-header-metrics dd { margin: 0; font-weight: 650; font-variant-numeric: tabular-nums; }
+.mission-visual-workbench .mission-workbench-nav { min-width: 0; }
+.mission-visual-workbench .mission-workbench-tabs { gap: clamp(10px, 2.3vw, 25px); min-width: 0; overflow-x: auto; }
+.mission-visual-workbench .mission-workbench-tabs button { flex: none; white-space: nowrap; }
+.mission-visual-workbench .mission-desktop-workspace.has-context-panel {
+  grid-template-columns: minmax(0,1fr) minmax(290px,380px);
+}
+.mission-visual-workbench .mission-desktop-workspace > .mission-workspace-aside {
+  position: static; width: auto; box-shadow: none;
+}
+.mission-visual-workbench .mission-workspace-main { padding: 0; }
+.mission-visual-workbench .mission-connection-status { margin: 0; padding: 5px 9px; }
+.mission-visual-workbench .mission-current-action { padding: 6px 10px; }
+.mission-visual-workbench .mission-current-action p { margin: 3px 0 0; }
+.mission-visual-workbench .mission-detail-panel > summary { cursor: pointer; }
+
+.mission-coordination-view { min-height: 100%; display: grid; }
+.mission-coordination-view .mission-coordination {
+  width: min(720px, 100%);
+  min-height: min(300px, 55vh);
+  margin: 0 auto;
+  grid-template-rows: minmax(140px, 1fr) auto;
+  border: 0;
+  background: transparent;
+}
+.mission-coordination-view .mission-coordination > header { display: none; }
+.mission-coordination-view .mission-conversation { max-height: min(62vh, 570px); padding: 12px 3px; }
+.mission-coordination-view .mission-message-entry { border: 0; padding-inline: 0; background: transparent; overflow-wrap: anywhere; }
+.mission-coordination-view .mission-message-entry > p {
+  border-radius: 14px;
+  padding: 10px 14px;
+  background: var(--conversation-user-message, var(--primary-soft));
+  justify-self: end;
+  max-width: min(90%, 610px);
+}
+.mission-coordination-view .mission-message-entry > div { line-height: 1.65; }
+.mission-coordination-view .mission-coordination form {
+  margin: 2px 3px 8px;
+  padding: 8px 10px;
+  border: 1px solid var(--border);
+  border-radius: 16px;
+  background: var(--surface);
+}
+.mission-coordination-view .mission-coordination textarea { min-height: 58px; resize: vertical; border: 0; box-shadow: none; }
+.mission-coordination-view .mission-coordination form footer { align-items: center; }
+.mission-plan-changes, .mission-selected-facts { display: grid; gap: 6px; margin: 8px 0; }
+.mission-plan-changes > div, .mission-selected-facts > div { display: grid; grid-template-columns: minmax(68px, auto) minmax(0, 1fr); gap: 8px; }
+.mission-plan-changes dt, .mission-selected-facts dt { color: var(--text-muted); }
+.mission-plan-changes dd, .mission-selected-facts dd { margin: 0; overflow-wrap: anywhere; }
+
+.mission-graph-panel, .mission-workbench-timeline { display: grid; gap: 10px; padding: 4px 2px 12px; }
+.mission-graph-tools, .mission-task-view-links { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.mission-graph-tools > label, .mission-graph-zoom { display: flex; align-items: center; gap: 6px; }
+.mission-graph-tools select { max-width: min(100%, 270px); }
+.mission-graph-zoom { margin-inline-start: auto; font-size: 12px; font-variant-numeric: tabular-nums; }
+.mission-graph-warning { color: var(--warning, var(--text)); }
+.mission-graph-warning summary { cursor: pointer; }
+.mission-graph-viewport {
+  overflow: auto;
+  min-height: min(270px, 42vh);
+  max-height: min(65vh, 670px);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--surface-muted);
+}
+.mission-graph-bounds { position: relative; margin: auto; overflow: clip; }
+.mission-graph-positions { position: absolute; inset: 0 auto auto 0; transform-origin: 0 0; }
+.mission-graph-positions svg { display: block; }
+.mission-graph-positions > svg { position: absolute; inset: 0; pointer-events: none; }
+.mission-graph-positions polyline { fill: none; stroke: var(--text-muted); stroke-width: 1.3px; }
+.mission-graph-positions polyline.is-upstream { stroke: var(--primary); stroke-width: 2.3px; }
+.mission-graph-node {
+  display: grid; grid-template-columns: auto minmax(0,1fr); align-content: center;
+  gap: 3px 8px; min-width: 0; text-align: start; padding: 8px 10px;
+  background: var(--surface); color: var(--text); border: 1px solid var(--border); border-radius: 8px; cursor: pointer;
+}
+.mission-graph-node small, .mission-graph-node strong { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.mission-graph-node small { grid-column: 2; color: var(--text-muted); }
+.mission-graph-node:hover { background: var(--surface-hover, var(--surface-muted)); }
+.mission-graph-node svg { place-self: center; color: var(--text-muted); }
+.mission-graph-node[data-state="live"] svg { color: var(--primary); }
+.mission-graph-node[data-state="completed"] svg { color: var(--success, var(--text)); }
+.mission-graph-node[data-state="failed"] svg { color: var(--danger, var(--text)); }
+.mission-graph-node[data-state="blocked"] svg { color: var(--warning, var(--text)); }
+.mission-graph-node[data-upstream=true], .mission-graph-node[aria-pressed=true] { border-color: var(--primary); }
+.mission-graph-node[aria-pressed=true] { box-shadow: inset 0 0 0 1px var(--primary); }
+.mission-graph-node:focus-visible { outline: 2px solid var(--primary); outline-offset: 2px; }
+.mission-graph-viewport .mission-graph-node { position: absolute; }
+.mission-graph-list { display: grid; gap: 6px; }
+.mission-graph-list .mission-graph-node { min-height: 56px; }
+.mission-graph-list .mission-graph-node strong { white-space: normal; overflow-wrap: anywhere; }
+
+.mission-workbench-timeline > details, .mission-timeline-run {
+  border: 1px solid var(--border); border-radius: 8px; padding: 8px 10px; background: var(--surface);
+}
+.mission-workbench-timeline summary { cursor: pointer; }
+.mission-workbench-timeline > details > summary { display: flex; flex-wrap: wrap; align-items: baseline; gap: 6px 9px; }
+.mission-workbench-timeline > details > summary > svg { align-self: center; color: var(--text-muted); }
+.mission-workbench-timeline > details > summary > small:last-child { margin-inline-start: auto; }
+.mission-workbench-timeline > details > summary strong { overflow-wrap: anywhere; }
+.mission-timeline-lane { display: grid; gap: 8px; padding-top: 8px; min-width: 0; }
+.mission-timeline-lane > .btn { justify-self: start; }
+.mission-timeline-run header, .mission-timeline-run dl { display: flex; align-items: center; justify-content: space-between; gap: 6px 10px; flex-wrap: wrap; }
+.mission-timeline-run dl { justify-content: start; margin-block: 8px; }
+.mission-timeline-run dl > div { display: flex; align-items: baseline; gap: 5px; }
+.mission-timeline-run dt, .mission-timeline-run time { color: var(--text-muted); font-size: 12px; }
+.mission-timeline-run dd { margin: 0; overflow-wrap: anywhere; }
+.mission-native-run-events { border-block-start: 1px solid var(--border); padding-block: 8px; }
+.mission-native-run-events > p { margin: 0 0 5px; }
+.mission-timeline-run ol { padding: 0; margin: 8px 0; list-style: none; }
+.mission-timeline-run li { display: flex; align-items: baseline; flex-wrap: wrap; gap: 2px 7px; padding: 5px 0; border-top: 1px solid var(--border); }
+.mission-timeline-run pre, .mission-selected-task pre { max-width: 100%; max-height: 240px; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; }
+.mission-matrix-scroll { overflow: auto; border: 1px solid var(--border); border-radius: 8px; }
+.mission-matrix { width: 100%; border-collapse: collapse; font-size: 13px; text-align: start; }
+.mission-matrix th, .mission-matrix td { padding: 6px 9px; border-block-end: 1px solid var(--border); vertical-align: middle; text-align: start; }
+.mission-matrix thead th { color: var(--text-muted); background: var(--surface-muted); white-space: nowrap; font-weight: 550; }
+.mission-matrix tbody th { min-width: 135px; overflow-wrap: anywhere; }
+.mission-matrix th small { display: block; }
+.mission-matrix td .btn { white-space: nowrap; }
+.mission-selected-task { overflow-wrap: anywhere; }
+.mission-task-view-links { margin-block: 8px; }
+.mission-plan-controls { padding: 0; margin: 0; min-inline-size: 0; border: 0; }
+.collaboration-modal.mission-detail-drawer {
+  position: fixed; inset: auto 0 0; margin: 0 auto; width: min(520px, 100vw);
+  max-width: 100%; max-height: min(76dvh, 680px);
+  border-radius: 12px 12px 0 0; background: var(--surface);
+}
+.mission-detail-drawer .mission-context-head {
+  position: sticky; inset-block-start: 0; z-index: 1;
+  background: var(--surface);
+}
+.mission-detail-drawer .mission-context-head strong { overflow-wrap: anywhere; }
+.mission-narrow-detail { display: grid; gap: 8px; background: var(--surface); }
+.mission-narrow-detail .mission-secondary-panel { margin: 0; border: 0; min-width: 0; }
+.mission-narrow-detail .mission-detail-grid, .mission-narrow-detail .mission-task-row { grid-template-columns: minmax(0, 1fr); }
+.mission-narrow-detail .mission-task-row > div { min-width: 0; }
+.mission-visual-workbench .mission-context-head strong { overflow-wrap: anywhere; }
+@media (max-width: 600px) {
+  .mission-visual-workbench .mission-detail-hero { align-items: start; gap: 4px; flex-direction: column; }
+  .mission-detail-hero .mission-header-metrics { flex: auto; }
+  .mission-visual-workbench .mission-workbench-tabs button { min-height: 40px; }
+  .mission-visual-workbench .mission-workbench-tabs button svg { display: none; }
+  .mission-narrow-detail .mission-context-close { min-width: 44px; min-height: 44px; }
+  .mission-graph-list .mission-graph-node { min-height: 58px; }
+}

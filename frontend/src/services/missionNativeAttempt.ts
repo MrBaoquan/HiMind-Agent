@@ -13,6 +13,15 @@ export type NativeExecutorEvents = {
   schema_version: string; mission_id: string; run_id: string; executor_identity: string; observation_only: boolean;
   page: { events: NativeExecutorEvent[]; evidence: NativeEvidence | null; after_sequence: number; next_sequence: number; last_sequence: number; has_more: boolean };
 };
+const eventLabels: Record<string, string> = { 'thread.started': '原生会话已建立', 'session.started': '原生会话已建立', 'turn.started': '原生轮次已开始', 'prompt.dispatch_started': '原生请求开始派发', 'prompt.failed': '观察到请求失败', 'prompt.completed': '观察到请求结束', 'item.started': '操作已开始', 'item.updated': '操作记录更新', 'item.completed': '操作已结束', 'turn.completed': '观察到轮次结束', 'turn.failed': '观察到轮次失败', error: '执行器错误', other: '其他原生事件' };
+const itemLabels: Record<string, string> = { command_execution: '命令', file_change: '文件变更', agent_message: '回答', reasoning: '分析', mcp_tool_call: '工具调用', web_search: '网络搜索', todo_list: '任务清单', error: '错误', other: '其他操作' };
+
+export function nativeObservationLabel(observation: NativeExecutorEvent['observation']) {
+  const event = eventLabels[observation.event_kind] || '其他原生事件';
+  const item = observation.item_kind ? itemLabels[observation.item_kind] || '其他操作' : '';
+  return item ? event + ' · ' + item : event;
+}
+
 export type NativeAbandonRequest = {
   schema_version: 'mission.attempt.abandon.v1'; mission_id: string; request_id: string;
   expected_plan_revision: number; expected_plan_sha256: string; task_id: string; run_id: string; step_id: string; attempt: number;

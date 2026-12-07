@@ -1,10 +1,10 @@
-import { useCallback, useEffect, useRef, useState, useLayoutEffect } from 'react';
-import { Copy, Activity, CheckCircle2, ClipboardList, Clock3, Download, MessageCircle, PackageCheck, Plus, ShieldCheck, Users, X } from 'lucide-react';
+import { useCallback, useEffect, useRef, useState, useLayoutEffect, useId, useMemo, lazy, Suspense } from 'react';
+import { Copy, Activity, CheckCircle2, ClipboardList, Clock3, Download, GitBranch, MessageCircle, PackageCheck, Plus, ShieldCheck, X } from 'lucide-react';
 import { BusyIndicator } from '../components/BusyIndicator';
 import { EmptyState } from '../components/Common';
 import { agentApi, type AgentActivityItem, type MissionAssignmentInput, type MissionAssignmentOptions, type WorkflowCenterItem, type MissionBudgetIncrease, type MissionEvent, type MissionExecutionOption, type MissionMessageInput, type MissionPlanChangeProposal, type MissionRoleAssignment, type MissionSnapshot, type MissionTaskSpec, type MissionView } from '../services/agentApi';
 import { formatError } from '../types';
-import { formatRelativeStamp, useNowTick } from '../timeFormat';
+import { useNowTick } from '../timeFormat';
 import { ENDED_STATUSES, executionTodoId, missionTodo, clientLabel, activityStatusLabel } from './taskCenterModel';
 import { taskStatusLabel } from './taskView';
 import { MissionEvidence, MissionTaskEvidence } from './MissionEvidence';
@@ -28,7 +28,7 @@ import {
   missionDeliveryUncertain,
   missionManualTakeoverRequired,
   missionRunningTasks,
-  missionTaskActivity,
+
   missionRunningVerifications,
   missionTaskExecutionLabel,
   missionWait,
@@ -44,40 +44,30 @@ import {
   missionStalled,
   taskFailureReason,
   MISSION_STAGE_LABELS,
-  progressDisclosure,
+
   taskTitle,
 } from './missionView';
 
+import { MissionExecutionTimeline } from './MissionExecutionTimeline';
+import { MissionDeliveryMatrix } from './MissionDeliveryMatrix';
+import { missionWorkbench, type MissionTaskSelection, type MissionWorkbenchTab } from './missionWorkbench';
+import './MissionVisualWorkbench.css';
+
+const TaskGraph = lazy(() => import('./MissionTaskGraph').then(mod => ({ default: mod.MissionTaskGraph })));
+const WORKBENCH_VIEWS = [
+  { id: 'collaboration', label: '协调对话', icon: MessageCircle },
+  { id: 'graph', label: '任务图', icon: GitBranch },
+  { id: 'timeline', label: '执行时间线', icon: Clock3 },
+  { id: 'delivery', label: '交付', icon: PackageCheck },
+] as const;
+
 const COLLAB_ACTIVE_STATUSES = new Set(['draft', 'awaiting_assignment', 'planned', 'awaiting_confirmation', 'active', 'waiting']);
 
-function MissionWorkCard({ mission, task, activities, fresh, event, onSelect }: { mission: MissionView; task: MissionView['tasks'][number]; activities: AgentActivityItem[]; fresh: boolean; event?: MissionEvent; onSelect: () => void }) {
-  const role = mission.assignment?.roles.find(value => value.role_id === task.spec.execution.role_id);
-  const label = role?.label || task.spec.execution.role_id || '协作专家';
-  const initials = Array.from(label.replace(/专家|工程师|设计师/g, '').trim()).slice(0, 2).join('') || 'AI';
-  const activity = fresh ? missionTaskActivity(mission, task, activities) : undefined;
-  const verificationLive = fresh && missionRunningVerifications(mission, activities).some(item => item.spec.id === task.spec.id);
-  const live = activity?.status === 'running' || verificationLive;
-  const status = !fresh && ['running','awaiting_verification'].includes(task.status) ? '运行状态待核实' : verificationLive ? '独立核验进行中' : missionTaskExecutionLabel(mission, task, fresh ? activities : []);
-  const dependencies = task.spec.depends_on.map(id => mission.tasks.find(item => item.spec.id === id));
-  const waiting = dependencies.filter(item => item?.status !== 'completed').map(item => item?.spec.title || '前置任务');
-  const [motion, setMotion] = useState(false);
-  useEffect(() => {
-    if (!fresh || !event || Date.now()-Date.parse(event.occurred_at)>10000) return;
-    setMotion(true); const timer = window.setTimeout(() => setMotion(false), 650);
-    return () => window.clearTimeout(timer);
-  }, [event?.event_id]);
-  return <button type="button" className={`mission-work-card${live ? ' is-running' : ''}${motion ? ' has-new-event' : ''}`} data-task-id={task.spec.id} data-runtime-live={live} onClick={onSelect}>
-    <div className="mission-work-card-head"><span className="mission-expert-avatar" aria-hidden="true">{initials}</span><span className="mission-work-expert">{label}<small>{task.spec.execution.executor === 'personal.codex' ? 'Codex' : task.spec.execution.executor === 'himind.builtin' ? 'HiMind AI' : task.spec.execution.executor}</small></span><span className={`mission-work-status is-${task.status}`}>{status}</span></div>
-    <strong>{task.spec.title}</strong><p>{task.spec.objective || task.spec.acceptance_criteria[0] || '执行已确认的任务要求'}</p>
-    {dependencies.length ? <span className="mission-dependency-chips">{dependencies.map((dependency,index) => <small key={task.spec.depends_on[index]}>{dependency?.status === 'completed' ? '✓ 已交接' : '← 等待'} · {dependency?.spec.title || task.spec.depends_on[index]}</small>)}</span> : null}
-    <small className="mission-work-activity">{!fresh ? '连接状态待核实，显示上次快照' : live ? <><span className="mission-live-dot"/>{verificationLive ? '独立核验已确认正在处理' : '执行器已确认正在处理'}</> : task.status === 'running' ? status : task.status === 'blocked' ? `等待 ${waiting.join('、') || '资源、计划变更或调度容量'}` : task.status === 'awaiting_verification' ? '实现已交付 · 由另一执行实例检查实际成果' : task.status === 'completed' ? '宿主检查及独立验收已通过' : task.status === 'failed' ? '执行失败 · 查看证据与下一步' : task.status === 'ready' ? '可派发 · 等待调度' : '按确认后的任务计划执行'}</small>
-  </button>;
-}
-
-function MissionCoordination({ mission, events, busy, message, onMessageChange, scrollPosition, focusChange, onSend, onApply, onWithdraw }: {
+function MissionCoordination({ mission, events, busy, message, onMessageChange, scrollPosition, focusChange, fresh, onTask, onSend, onApply, onWithdraw }: {
   mission: MissionView; events: MissionEvent[]; busy: boolean;
   message: string; onMessageChange: (value: string) => void; scrollPosition: { current: number };
   focusChange: { id: string; revision: number } | null;
+  fresh: boolean; onTask: (id: string) => void;
   onSend: (input: MissionMessageInput) => Promise<void>;
   onWithdraw: (requestId: string) => Promise<void>;
   onApply: (proposal: MissionPlanChangeProposal, readPaths: string[], writePaths: string[]) => Promise<void>;
@@ -109,27 +99,50 @@ function MissionCoordination({ mission, events, busy, message, onMessageChange, 
     <header><div><span className="mission-coordination-icon"><MessageCircle size={17}/></span><div><h3>与协调助手沟通</h3><p>随时询问进展或补充要求，执行与沟通分别跟踪。</p></div></div></header>
     <div className="mission-conversation" ref={conversationRef} onScroll={event => { scrollPosition.current = event.currentTarget.scrollTop; }} aria-live="polite">{messages.length ? messages.map(event => { const payload = event.payload as { request_id?: string; input?: { kind?: string; message?: string }; status?: string; answer?: string }; const progress = progressByRequest.get(payload.request_id || ''); return <article key={event.event_id} className="mission-message-entry">
       <small>{payload.input?.kind === 'question' ? '你 · 询问' : payload.input?.kind === 'instruction' ? '你 · 要求' : '你'} · {statusLabel(progress?.status || payload.status)}</small>
-      <p>{payload.input?.message || event.summary}</p><div>{progress?.answer || payload.answer || '等待协调助手处理'}</div>{(progress?.status || payload.status)==='needs_clarification' && payload.input?.message ? <div className="mission-clarification-actions">{(['question','instruction'] as const).map(kind=><button className="btn" disabled={busy} key={kind} onClick={()=>void onSend({request_id:`agent-ui:clarification:${crypto.randomUUID()}`,expected_plan_revision:mission.plan_revision,expected_plan_sha256:mission.plan_sha256,kind,message:payload.input!.message!}).catch(()=>{})}>{kind==='question'?'只是询问':'这是明确执行要求'}</button>)}</div> : null}
-      {payload.request_id && ['received','analyzing','awaiting_checkpoint','awaiting_authorization','awaiting_confirmation','ready_to_apply'].includes(progress?.status || payload.status || '') ? <button className="btn" disabled={busy} onClick={()=>void onWithdraw(payload.request_id!)}>撤回未生效要求</button> : null}
-    </article>;}) : <p className="mission-conversation-empty">暂无沟通记录</p>}
+      <p>{payload.input?.message || event.summary}</p><div>{progress?.answer || payload.answer || '等待协调助手处理'}</div>{(progress?.status || payload.status)==='needs_clarification' && payload.input?.message ? <div className="mission-clarification-actions">{(['question','instruction'] as const).map(kind=><button className="btn" disabled={!fresh || busy} key={kind} onClick={()=>void onSend({request_id:`agent-ui:clarification:${crypto.randomUUID()}`,expected_plan_revision:mission.plan_revision,expected_plan_sha256:mission.plan_sha256,kind,message:payload.input!.message!}).catch(()=>{})}>{kind==='question'?'只是询问':'这是明确执行要求'}</button>)}</div> : null}
+      {payload.request_id && ['received','analyzing','awaiting_checkpoint','awaiting_authorization','awaiting_confirmation','ready_to_apply'].includes(progress?.status || payload.status || '') ? <button className="btn" disabled={!fresh || busy} onClick={()=>void onWithdraw(payload.request_id!)}>撤回未生效要求</button> : null}
+    </article>;}) : mission.objective ? <article className="mission-message-entry"><small>任务目标</small><p>{mission.objective}</p></article> : <p className="mission-conversation-empty">暂无沟通记录</p>}
     {proposals.map(({ proposal, status: storedStatus, reads, writes }) => {
       const status = progressByRequest.get(proposal.instruction_request_id)?.status || storedStatus;
-      const canApply = ['awaiting_authorization', 'awaiting_confirmation'].includes(status)
+      const canApply = fresh && proposal.mission_id === mission.mission_id && ['awaiting_authorization', 'awaiting_confirmation'].includes(status)
         && proposal.expected_plan_revision === mission.plan_revision && proposal.expected_plan_sha256 === mission.plan_sha256;
       return <article className="mission-change-review" key={proposal.request_id} data-change-id={proposal.request_id}>
         <header><div><strong>{proposal.summary}</strong><small>计划 r{proposal.expected_plan_revision} · {statusLabel(status)}</small></div></header>
+        <p className="mission-plan-comparison">{proposal.expected_plan_sha256 === mission.plan_sha256 && proposal.expected_plan_revision === mission.plan_revision
+          ? <>当前 r{mission.plan_revision} → 提案 r{mission.plan_revision + 1}</>
+          : <>基于 r{proposal.expected_plan_revision} · 当前 r{mission.plan_revision}</>}</p>
+        {proposal.expected_plan_sha256 === mission.plan_sha256 && proposal.expected_plan_revision === mission.plan_revision ? (() => {
+          const changed = new Set([...proposal.updates.map(update => update.task_id), ...proposal.cancel_task_ids]);
+          const targets = new Map<string, string[]>();
+          for (const {spec} of mission.tasks) {
+            for (const parent of [...spec.depends_on, spec.repair_of].filter(Boolean)) {
+              const downstream = targets.get(parent) ?? [];
+              downstream.push(spec.id);
+              targets.set(parent, downstream);
+            }
+          }
+          for (const id of changed) for (const downstream of targets.get(id) ?? []) changed.add(downstream);
+          const retained = mission.tasks.filter(task => task.status === 'completed' && !changed.has(task.spec.id));
+          const affected = mission.tasks.filter(task => changed.has(task.spec.id) && ['running', 'awaiting_verification'].includes(task.status));
+          return <dl className="mission-plan-changes">
+            <div><dt>新增 / 修改 / 取消</dt><dd>{proposal.added_tasks.length} / {proposal.updates.length} / {proposal.cancel_task_ids.length}</dd></div>
+            <div><dt>保留已完成成果</dt><dd>{retained.length ? retained.map(task => task.spec.title).join('、') : '无'}</dd></div>
+            <div><dt>受影响的执行</dt><dd>{affected.length ? affected.map(task => task.spec.title).join('、') : '无'}</dd></div>
+            <div><dt>预算</dt><dd>当前提案无增额 · 预算由宿主另行审批</dd></div>
+          </dl>;
+        })() : null}
         {proposal.rationale ? <p>{proposal.rationale}</p> : null}
         {proposal.added_roles.length ? <p>新增专家：{proposal.added_roles.map(role => role.label).join('、')}</p> : null}
-        {proposal.added_tasks.length ? <ul>{proposal.added_tasks.map(task => <li key={task.id}>{task.title}{task.depends_on.length ? ` · 等待 ${task.depends_on.join('、')}` : ' · 可并行'}</li>)}</ul> : null}
+        {proposal.added_tasks.length ? <ul>{proposal.added_tasks.map(task => <li key={task.id}>{task.title}{task.depends_on.length ? ` · 等待 ${task.depends_on.map(id => taskTitle(mission, id)).join('、')}` : ' · 可并行'}</li>)}</ul> : null}
         {proposal.updates?.length ? <div className="mission-change-updates"><strong>调整已有工作</strong>{proposal.updates.map(update => {
           const task = mission.tasks.find(item => item.spec.id === update.task_id);
           const role = [...(mission.assignment?.roles || []), ...proposal.added_roles].find(item => item.role_id === update.role_id);
           const dependencyTitle = (id: string) => [...mission.tasks.map(item => item.spec), ...proposal.added_tasks].find(item => item.id === id)?.title || id;
           return <article key={update.task_id}>
-            <strong>{task?.spec.title || update.task_id}</strong>
-            {update.title != null ? <p>标题改为：{update.title}</p> : null}
+            <strong>{task?.spec.title || update.task_id}</strong>{task ? <button type="button" className="btn btn-quiet" onClick={() => onTask(task.spec.id)}>定位任务</button> : null}
+            {update.title != null ? <p>标题 · {task?.spec.title || update.task_id} → {update.title}</p> : null}
             {update.objective != null ? <p>目标：{update.objective}</p> : null}
-            {update.depends_on != null ? <p>依赖改为：{update.depends_on.length ? update.depends_on.map(dependencyTitle).join('、') : '无前置依赖'}</p> : null}
+            {update.depends_on != null ? <p>依赖 · {task?.spec.depends_on.map(dependencyTitle).join('、') || '无'} → {update.depends_on.map(dependencyTitle).join('、') || '无'}</p> : null}
             {update.role_id != null ? <p>改派：{role?.label || update.role_id}</p> : null}
             {update.priority != null ? <p>优先级：{update.priority}</p> : null}
             {update.acceptance_criteria != null ? <p>验收改为：{update.acceptance_criteria.join('；') || '无单项验收声明'}</p> : null}
@@ -145,9 +158,9 @@ function MissionCoordination({ mission, events, busy, message, onMessageChange, 
       </article>;
     })}
     </div>
-    <form onSubmit={event => { event.preventDefault(); if (!message.trim() || busy) return; void onSend({request_id:`agent-ui:communication:${crypto.randomUUID()}`, expected_plan_revision:mission.plan_revision, expected_plan_sha256:mission.plan_sha256, kind:'message', message:message.trim()}).then(()=>onMessageChange('')).catch(()=>{}); }}>
+    <form onSubmit={event => { event.preventDefault(); if (!fresh || !message.trim() || busy) return; void onSend({request_id:`agent-ui:communication:${crypto.randomUUID()}`, expected_plan_revision:mission.plan_revision, expected_plan_sha256:mission.plan_sha256, kind:'message', message:message.trim()}).then(()=>onMessageChange('')).catch(()=>{}); }}>
       <textarea aria-label="发给协调助手的消息" value={message} onChange={event=>onMessageChange(event.target.value)} placeholder="询问进展，或提出要求，例如：新增离线运行支持，界面工作继续" maxLength={8000}/>
-      <footer><small>询问不会改动计划；要求经宿主校验并提交后才生效。</small><button className="btn btn-primary" disabled={busy || !message.trim()}>{busy?'提交中':'发送'}</button></footer>
+      <footer><small>询问不会改动计划；要求经宿主校验并提交后才生效。</small><button className="btn btn-primary" disabled={!fresh || busy || !message.trim()}>{busy?'提交中':'发送'}</button></footer>
     </form>
   </section>;
 }
@@ -344,15 +357,22 @@ function TaskExecutionEditor({ mission, task, onSaved }: {
   </div>;
 }
 
-export function CollaborationTaskDetail({ missionId, resultTarget, openAssignmentRevision = 0, onBack, backLabel = '返回任务列表', onRefresh, onMissionChanged, relatedActivities = [], onOpenWorkflowRun }: {
+type CollaborationTaskDetailProps = {
   missionId: string; openAssignmentRevision?: number; onBack: () => void; onRefresh: () => Promise<void>;
   onMissionChanged?: (mission: MissionView) => void; relatedActivities?: AgentActivityItem[];
   onOpenWorkflowRun?: (runId: string) => void;
   resultTarget?: { missionView?: 'collaboration' | 'delivery'; missionTaskId?: string; resultSha256?: string };
   backLabel?: string;
-}) {
+};
+
+export function CollaborationTaskDetail(props: CollaborationTaskDetailProps) {
+  return <MissionWorkbenchDetail key={props.missionId} {...props} />;
+}
+
+function MissionWorkbenchDetail({ missionId, resultTarget, openAssignmentRevision = 0, onBack, backLabel = '返回任务列表',
+  onRefresh, onMissionChanged, relatedActivities = [], onOpenWorkflowRun }: CollaborationTaskDetailProps) {
   const [tab, setDetailTab] = useState<'overview' | 'plan' | 'experts' | 'activity'>('overview');
-  const [viewTab, setViewTab] = useState<'collaboration' | 'delivery'>('collaboration');
+  const [viewTab, setViewTab] = useState<MissionWorkbenchTab>(resultTarget?.missionView || (resultTarget?.missionTaskId || resultTarget?.resultSha256 ? 'delivery' : 'collaboration'));
   useEffect(() => { if (resultTarget?.missionView || resultTarget?.missionTaskId || resultTarget?.resultSha256) setViewTab(resultTarget.missionView || 'delivery'); }, [resultTarget?.missionView, resultTarget?.missionTaskId, resultTarget?.resultSha256, openAssignmentRevision]);
   const [detail, setDetail] = useState<{
     mission: MissionView | null;
@@ -362,7 +382,8 @@ export function CollaborationTaskDetail({ missionId, resultTarget, openAssignmen
   }>({ mission: null, events: [], receivedAt: 0, complete: false });
   const { mission, events, receivedAt: lastReceivedAt } = detail;
   const setMission = (next: MissionView) => setDetail(current => ({ ...current, mission: next, complete: false }));
-  const [historyComplete, setHistoryComplete] = useState(false);
+  const historyComplete = detail.complete;
+  const replayRequired = useRef(false);
   const cursorRef = useRef(0);
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
@@ -406,29 +427,73 @@ export function CollaborationTaskDetail({ missionId, resultTarget, openAssignmen
   useEffect(() => { setNativeAttemptOpen(false); }, [missionId]);
   const [budgetExtensionOpen, setBudgetExtensionOpen] = useState(false);
   const [assignmentOpen, setAssignmentOpen] = useState(false);
-  const [contextPanel, setContextPanel] = useState<'none' | 'coordination' | 'detail'>('none');
-  const coordinationOpen = contextPanel === 'coordination';
-  const detailsOpen = contextPanel === 'detail';
-  const assistantOpenedForMission = useRef('');
+  const [detailsOpen, setDetailsOpen] = useState(false);
+  const [narrow, setNarrow] = useState(() => window.innerWidth < 900);
+  const workbenchRef = useRef<HTMLElement>(null);
+  const detailOrigin = useRef<HTMLElement | null>(null);
+  const detailClose = useRef<HTMLButtonElement>(null);
+  const tabsId = useId();
+  const detailId = useId();
+  const [graphVisited, setGraphVisited] = useState(false);
   const [messageDraft, setMessageDraft] = useState('');
   const conversationScroll = useRef(0);
-  const [selectedWorkId, setSelectedWorkId] = useState('');
+  const [selection, setSelection] = useState<MissionTaskSelection | null>(null);
   const [focusChange, setFocusChange] = useState<{ id: string; revision: number } | null>(null);
-  const setTab = (next: typeof tab) => { setDetailTab(next); setContextPanel('detail'); };
-  const openTask = (id: string) => { setSelectedWorkId(id); setTab('plan'); };
   const [connectionFailed, setConnectionFailed] = useState(false);
-  const completedView = useRef('');
-  useEffect(() => { if (mission?.status === 'completed' && completedView.current !== mission.mission_id && !resultTarget?.missionView) {
-    completedView.current=mission.mission_id; setViewTab('delivery');
-  } }, [mission?.mission_id, mission?.status, resultTarget?.missionView]);
-  useEffect(() => {
-    if (!mission || !['active', 'waiting'].includes(mission.status)
-        || assistantOpenedForMission.current === mission.mission_id) return;
-    assistantOpenedForMission.current = mission.mission_id;
-    setContextPanel('coordination');
-  }, [mission?.mission_id, mission?.status]);
+  const initialView = useRef(false);
+  const now = useNowTick(true);
+  const fresh = !connectionFailed && lastReceivedAt > 0 && now - lastReceivedAt < 20000;
+  const headerFresh = fresh && detail.complete && mission?.mission_id === missionId;
+  const model = useMemo(() => mission ? missionWorkbench(mission, relatedActivities, headerFresh) : null, [mission, relatedActivities, headerFresh]);
 
+  function changeView(view: MissionWorkbenchTab) {
+    initialView.current = true;
+    if (view === 'graph') setGraphVisited(true);
+    setViewTab(view);
+  }
+  function setTab(next: typeof tab) {
+    if (!detailsOpen) detailOrigin.current = document.activeElement as HTMLElement;
+    setSelection(null);
+    setDetailTab(next);
+    setDetailsOpen(true);
+  }
+  function openTask(next: MissionTaskSelection) {
+    if (!detailsOpen) detailOrigin.current = document.activeElement as HTMLElement;
+    setSelection(next);
+    setDetailsOpen(true);
+  }
+  function closeDetails() {
+    setDetailsOpen(false);
+    setSelection(null);
+    requestAnimationFrame(() => {
+      const origin = detailOrigin.current;
+      if (origin?.isConnected && origin.getClientRects().length) origin.focus({ preventScroll: true });
+      else document.getElementById(tabsId + '-' + viewTab)?.focus({ preventScroll: true });
+    });
+  }
+  function jumpToTaskView(view: 'graph' | 'timeline' | 'delivery') {
+    changeView(view);
+    setDetailsOpen(false);
+    requestAnimationFrame(() => document.getElementById(tabsId + '-' + view)?.focus({ preventScroll: true }));
+  }
+  useLayoutEffect(() => {
+    const host = workbenchRef.current;
+    if (!host) return;
+    setNarrow(host.clientWidth < 850 && host.clientWidth > 0);
+    const resize = new ResizeObserver(([entry]) => setNarrow(entry.contentRect.width < 850));
+    resize.observe(host);
+    return () => resize.disconnect();
+  }, [Boolean(mission)]);
+  useLayoutEffect(() => {
+    if (detailsOpen && !narrow) detailClose.current?.focus({ preventScroll: true });
+  }, [detailsOpen, narrow]);
+  useEffect(() => {
+    if (!mission || initialView.current) return;
+    initialView.current = true;
+    if (mission.status === 'completed' && !resultTarget?.missionView) setViewTab('delivery');
+  }, [mission, resultTarget?.missionView]);
   const [messageBusy, setMessageBusy] = useState(false);
+  const applyingProposal = useRef(false);
   const openedAssignment = useRef('');
   useEffect(() => {
     const request = `${missionId}:${openAssignmentRevision}`;
@@ -442,16 +507,21 @@ export function CollaborationTaskDetail({ missionId, resultTarget, openAssignmen
   const reviewPlanRef = useRef('');
 
   const pollRevision = useRef(0);
+  const loadingPoll = useRef(false);
   const poll = useCallback(async (reset = false) => {
+    if (loadingPoll.current && !reset) return;
     const revision = ++pollRevision.current;
+    loadingPoll.current = true;
     try {
       const head = cursorRef.current;
+      reset ||= replayRequired.current;
       const loaded = await readMissionSnapshot(after => agentApi.missionSnapshot(missionId, after), reset ? 0 : head);
       let snapshot: MissionSnapshot = loaded.snapshot;
       reset = loaded.replace;
       if (revision !== pollRevision.current || snapshot.mission.mission_id !== missionId
           || !Number.isSafeInteger(snapshot.cursor) || snapshot.cursor < head) return;
       const mismatched = Boolean(snapshot.mission.effective_wait && snapshot.mission.effective_wait.cursor !== snapshot.cursor);
+      const eventHistoryComplete = !snapshot.requires_snapshot && !mismatched;
       if (mismatched) snapshot = {...snapshot, mission: {...snapshot.mission, effective_wait: null}};
       if (snapshot.mission.status === 'awaiting_confirmation' && snapshot.mission.plan_sha256 && reviewPlanRef.current !== snapshot.mission.plan_sha256) {
         reviewPlanRef.current = snapshot.mission.plan_sha256;
@@ -464,11 +534,11 @@ export function CollaborationTaskDetail({ missionId, resultTarget, openAssignmen
         mission: snapshot.mission,
         events: reset ? snapshot.events : mergeEvents(current.events, snapshot.events),
         receivedAt,
-        complete: !snapshot.requires_snapshot && !mismatched,
+        complete: eventHistoryComplete,
       }));
       setConnectionFailed(false);
       onMissionChanged?.(snapshot.mission);
-      setHistoryComplete(current => (reset || current) && !snapshot.requires_snapshot && !mismatched && snapshot.mission.effective_wait?.cursor === snapshot.cursor);
+      replayRequired.current = !eventHistoryComplete;
       cursorRef.current = snapshot.cursor;
       setError(mismatched ? '状态快照关联不一致，增额与恢复资格暂未确认；请刷新。' : '');
     } catch (cause) {
@@ -478,8 +548,11 @@ export function CollaborationTaskDetail({ missionId, resultTarget, openAssignmen
         mission: current.mission ? { ...current.mission, effective_wait: null } : null,
         complete: false,
       }));
-      setHistoryComplete(false); setConnectionFailed(true);
+      replayRequired.current = true;
+      setConnectionFailed(true);
       setError(formatError(cause, '协作任务详情读取失败'));
+    } finally {
+      if (revision === pollRevision.current) loadingPoll.current = false;
     }
   }, [missionId, onMissionChanged]);
 
@@ -488,7 +561,7 @@ export function CollaborationTaskDetail({ missionId, resultTarget, openAssignmen
   useEffect(() => {
     cursorRef.current = 0;
     setDetail({ mission: null, events: [], receivedAt: 0, complete: false });
-    setHistoryComplete(false);
+    replayRequired.current = false;
     void poll(true);
     const timer = window.setInterval(() => {
       if (document.visibilityState !== 'hidden') void poll();
@@ -498,20 +571,19 @@ export function CollaborationTaskDetail({ missionId, resultTarget, openAssignmen
 
   // Store budget time is wall time since confirmation, including every wait.
   // There is no contractual terminal timestamp: never freeze at updated_at.
-  const now = useNowTick(true);
-  if (!mission) return <section className="mission-detail"><button type="button" className="btn" onClick={onBack}>{backLabel}</button>{error ? <p className="error" role="alert">{error}</p> : <div className="collaboration-task-loading"><BusyIndicator size={18} />正在读取任务详情</div>}</section>;
+  if (!mission || !model || mission.mission_id !== missionId) return <section className="mission-detail"><button type="button" className="btn" onClick={onBack}>{backLabel}</button>{error ? <p className="error" role="alert">{error}</p> : <div className="collaboration-task-loading"><BusyIndicator size={18} />正在读取任务详情</div>}</section>;
   const stage = missionStage(mission);
   const progress = missionProgress(mission);
   const scheduledDelivery = mission.mission_id === missionId &&
     ['scheduler', 'scheduler-candidate', 'personal-im-native'].includes(mission.handoff?.source_client || '');
   const needsPersonalCandidate = mission.handoff?.source_client === 'personal-im-native'
     && mission.status === 'planned' && !missionWorkspaceReview(mission, events);
-  const runningTasks = missionRunningTasks(mission, relatedActivities);
+  const runningTasks = headerFresh ? missionRunningTasks(mission, relatedActivities) : [];
   const flow = missionFlow(mission);
   const verificationExplanation = missionVerificationExplanation(mission, events, relatedActivities);
   const currentFlowIndex = flow.findIndex(step => step.state === 'current');
   const currentStageIsVerification = currentFlowIndex === 3;
-  const runningVerifications = missionRunningVerifications(mission, relatedActivities);
+  const runningVerifications = headerFresh ? missionRunningVerifications(mission, relatedActivities) : [];
   const verificationRunLive = runningVerifications.length > 0;
   const verificationStarted = progress.awaitingVerification > 0 && progress.startedVerification > 0;
   const verificationQueued = mission.status === 'active' && progress.awaitingVerification > 0 && !verificationStarted;
@@ -531,7 +603,7 @@ export function CollaborationTaskDetail({ missionId, resultTarget, openAssignmen
     : MISSION_STAGE_LABELS[stage];
 
   async function confirmPlan() {
-    if (!mission || confirming) return;
+    if (!mission || !canAct || confirming) return;
     setConfirming(true);
     setError('');
     try {
@@ -568,7 +640,7 @@ export function CollaborationTaskDetail({ missionId, resultTarget, openAssignmen
   }
 
   async function controlMission(action: 'pause' | 'resume' | 'cancel') {
-    if (controlling) return;
+    if (!canAct || controlling) return;
     setControlling(true);
     try {
       setMission(await agentApi.controlMission(missionId, action));
@@ -579,7 +651,7 @@ export function CollaborationTaskDetail({ missionId, resultTarget, openAssignmen
   }
 
   async function reviewCandidateContinuation() {
-    if (!mission || controlling) return;
+    if (!mission || !canAct || controlling) return;
     setControlling(true); setError('');
     try {
       if (!continuationRequest.current || continuationRequest.current.mission_id !== missionId
@@ -604,7 +676,7 @@ export function CollaborationTaskDetail({ missionId, resultTarget, openAssignmen
   }
 
   async function enableCandidateContinuation() {
-    if (!continuationId || controlling) return;
+    if (!canAct || !continuationId || controlling) return;
     setControlling(true); setError('');
     try {
       await agentApi.enableScheduledMissionContinuation(continuationId);
@@ -615,6 +687,7 @@ export function CollaborationTaskDetail({ missionId, resultTarget, openAssignmen
   }
 
   async function sendCoordinationMessage(input: MissionMessageInput) {
+    if (!canAct || messageBusy) throw new Error('状态待核实');
     setMessageBusy(true);
     try {
       await agentApi.submitMissionMessage(missionId, input);
@@ -627,6 +700,9 @@ export function CollaborationTaskDetail({ missionId, resultTarget, openAssignmen
   }
 
   async function applyCoordinationChange(proposal: MissionPlanChangeProposal, readPaths: string[], writePaths: string[]) {
+    if (applyingProposal.current || !canAct || messageBusy || proposal.mission_id !== missionId || proposal.expected_plan_revision !== mission.plan_revision
+        || proposal.expected_plan_sha256 !== mission.plan_sha256) return;
+    applyingProposal.current = true;
     setMessageBusy(true);
     setError('');
     try {
@@ -639,11 +715,11 @@ export function CollaborationTaskDetail({ missionId, resultTarget, openAssignmen
       await poll(true);
       await onRefresh();
     } catch (cause) { setError(formatError(cause, '计划变更未应用')); }
-    finally { setMessageBusy(false); }
+    finally { applyingProposal.current = false; setMessageBusy(false); }
   }
 
   async function dispatchNext() {
-    if (dispatching) return;
+    if (!canAct || dispatching) return;
     setDispatching(true);
     setError('');
     try {
@@ -661,7 +737,7 @@ export function CollaborationTaskDetail({ missionId, resultTarget, openAssignmen
   }
 
   async function generatePlan() {
-    if (planning || !mission) return;
+    if (!canAct || planning || !mission) return;
     const expectedRevision = mission.plan_revision;
     const requestId = `plan-ui-${expectedRevision}`;
     setPlanning(true);
@@ -678,7 +754,7 @@ export function CollaborationTaskDetail({ missionId, resultTarget, openAssignmen
   }
 
   async function generateFollowUp() {
-    if (followingUp) return;
+    if (!canAct || followingUp) return;
     setFollowingUp(true);
     setError('');
     try {
@@ -693,7 +769,7 @@ export function CollaborationTaskDetail({ missionId, resultTarget, openAssignmen
   }
 
   async function recheckTask(taskId: string, runId: string, legacyOverride?: { expected_pause_event_id: string; expected_runtime_failure_event_id: string } | null) {
-    if (!mission || rechecking) return;
+    if (!mission || !canAct || rechecking) return;
     setRechecking(taskId);
     setError('');
     try {
@@ -709,96 +785,129 @@ export function CollaborationTaskDetail({ missionId, resultTarget, openAssignmen
   }
 
   const todo = missionTodo(mission, relatedActivities);
-  const userRuns = relatedActivities.filter(item=>!ENDED_STATUSES.has(mission.status) && item.status==='waiting' && ['approval','feedback','form','evidence'].includes(item.pause_kind||''));
+  const userRuns = relatedActivities.filter(item=>item.mission_id===missionId && !ENDED_STATUSES.has(mission.status) && item.status==='waiting' && ['approval','feedback','form','evidence'].includes(item.pause_kind||''));
   const budgetExhausted = mission.status === 'waiting' && wait?.reason === 'budget_exhausted';
   const legacyCandidates = mission.tasks.map(task => ({ task, override: legacyVerificationOverrideForTask(mission, events, task) }))
     .filter(item => item.override !== null);
   const legacyRetry = legacyCandidates.find(item => canRetryWaitingVerification(mission, events, item.task));
-  const cardTasks = mission.status === 'awaiting_confirmation'
-    ? mission.proposed_tasks.map(spec => ({ spec, status: 'proposed' as const, attempt_run_id: '', verification_run_id: '', verification_passed: null, evidence_refs: [] }))
-    : mission.tasks;
-  const completedCards = cardTasks.filter(task => task.status === 'completed');
-  const currentCards = cardTasks.filter(task => task.status !== 'completed' && task.status !== 'canceled');
-  const activeCards = currentCards.filter(task => ['running','awaiting_verification','failed'].includes(task.status));
-  const upcomingCards = currentCards.filter(task => !['running','awaiting_verification','failed'].includes(task.status));
-  const fresh = !connectionFailed && lastReceivedAt > 0 && now-lastReceivedAt < 20000;
-  const actualConcurrency = fresh ? runningTasks.length + runningVerifications.length : null;
-  const cardEvent = (id: string) => [...events].reverse().find(event => event.task_id===id && ['task_dispatched','task_completed','verification_started','verification_failed','task_candidate_integrated','mission_task_evidence_invalidated'].includes(event.event_type));
-  const lastEvent = events.length ? events[events.length - 1] : null;
-  const headerFresh = fresh && detail.complete && mission.mission_id === missionId;
+  const cardTasks = model.tasks;
+  const actualConcurrency = model.live;
+  const canAct = headerFresh && !missionDeliveryUncertain(mission) && !abandonedUnknown && !nativeTakeover && !missionManualTakeoverRequired(mission);
+  const needsAction = headerFresh && (todo || missionDeliveryUncertain(mission) || runtimeBlocked || (wait?.actor === 'user' && !resumeAction?.optional)) ? 1 : 0;
+  const selectedTask = selection ? model.facts.get(selection.id) : undefined;
+  const selectedEvent = selection?.event?.task_id === selectedTask?.task.spec.id && selection?.event?.mission_id === missionId ? selection?.event : undefined;
+  const selectedRun = selectedTask?.task.attempt_run_id;
+  const eventMatchesCurrentAttempt = !selectedEvent || [selectedRun, selectedTask?.task.verification_run_id]
+    .some(id => id && id === selection?.runId);
+  const selectedOverride = selectedTask && legacyVerificationOverrideForTask(mission, events, selectedTask.task);
+  const selectedCanRecheck = !!selectedTask && !selectedEvent && canAct && selectedTask.task.verification_passed === false
+    && (canRevisit || canRetryWaitingVerification(mission, events, selectedTask.task))
+    && !mission.tasks.some(child => child.spec.repair_of === selectedTask.task.spec.id && child.status !== 'canceled')
+    && events.some(event => event.task_id === selectedTask.task.spec.id && ['task_baseline_captured', 'verification_retry_requested'].includes(event.event_type));
   const pendingPlanChange = headerFresh && !ENDED_STATUSES.has(mission.status)
     && !nativeUnknown && !abandonedUnknown && !nativeTakeover && !missionManualTakeoverRequired(mission)
     ? missionPendingPlanChange(mission, events) : undefined;
-  const headerResponsibility = !headerFresh ? '正在核实当前任务状态，请稍候或刷新。'
-    : pendingPlanChange ? `${detailStatusLabel} · ${pendingPlanChange.title}`
-    : missionResponsibility(mission, relatedActivities);
+  const headerResponsibility = !headerFresh ? ''
+    : nativeUnknown || missionManualTakeoverRequired(mission) ? missionResponsibility(mission, relatedActivities)
+    : '';
+  const actionsBlocked = !canAct || messageBusy;
+  const approvalRuns = [...new Map(userRuns.filter(item => item.workflow_run_id).map(item =>
+    [executionTodoId(item.workflow_run_id!, item.current_step_id || '', item.pause_kind || ''), item] as const)).values()];
+  const selectedApproval = !selectedEvent && selectedTask && approvalRuns.find(item =>
+    item.mission_task_id === selectedTask.task.spec.id &&
+    [selectedTask.task.attempt_run_id, selectedTask.task.verification_run_id].includes(item.workflow_run_id!));
+  const selectedCanResume = !selectedEvent && canAct && selectedTask && resumeAction
+    && selectedTask.task.status === (resumeAction.kind === 'verification' ? 'awaiting_verification' : 'ready');
+  const attentionCount = Math.max(needsAction, Number(Boolean(pendingPlanChange))) + approvalRuns.length;
   return (
-    <section className="mission-detail mission-workbench" data-mission-id={mission.mission_id} data-todo-id={todo?.id} data-snapshot-cursor={wait?.cursor} data-wait-reason={wait?.reason} data-wait-actor={missionActionActor(mission, relatedActivities)}>
+    <section ref={workbenchRef} className="mission-detail mission-workbench mission-visual-workbench" data-mission-id={mission.mission_id} data-todo-id={todo?.id} data-snapshot-cursor={wait?.cursor} data-wait-reason={wait?.reason} data-wait-actor={headerFresh ? missionActionActor(mission, relatedActivities) : undefined}>
       <div className="mission-detail-head"><button type="button" className="btn" onClick={onBack}>{backLabel}</button><span className={'collaboration-task-status status-'+mission.status}>{headerFresh ? detailStatusLabel : '状态待核实'}</span>        <details className="mission-more-actions" ref={actionsRef} onClick={event => { if (event.target instanceof Element && event.target.closest('button')) { event.currentTarget.open = false; event.currentTarget.querySelector('summary')?.focus({ preventScroll: true }); } }}><summary>任务操作</summary><div className="mission-actions-menu">
-          {pendingBudget || wait?.can_increase_budget ? <button className="btn" onClick={()=>setBudgetExtensionOpen(true)}>{pendingBudget ? '重试原增额申请' : '主动增加预算并续跑'}</button> : null}
-          {mission.status==='waiting' && mission.handoff?.source_client==='scheduler-candidate' && mission.workspace.execution_mode==='native_tools' ? <>
+          {canAct && (pendingBudget || wait?.can_increase_budget) ? <button className="btn" onClick={()=>setBudgetExtensionOpen(true)}>{pendingBudget ? '重试原增额申请' : '主动增加预算并续跑'}</button> : null}
+          {canAct && mission.status==='waiting' && mission.handoff?.source_client==='scheduler-candidate' && mission.workspace.execution_mode==='native_tools' ? <>
             <button className="btn" disabled={controlling} onClick={()=>void reviewCandidateContinuation()}>审阅候选续跑授权</button>
             {continuationId ? <button className="btn" disabled={controlling} onClick={()=>void enableCandidateContinuation()}>应用已批准的候选授权</button> : null}
           </> : null}
           <p>续跑继续未完成任务；重核只检查同一实现。<br />重做按方案修改交付，保留历史。</p>
-          {mission.status==='active'?<button className="btn" disabled={controlling} onClick={()=>void controlMission('pause')}>暂停后续执行</button>:null}
-          {COLLAB_ACTIVE_STATUSES.has(mission.status) && !nativeUnknown && !nativeTakeover?<button className="btn" disabled={controlling} onClick={()=>void controlMission('cancel')}>取消任务</button>:null}
+          {canAct && mission.status==='active'?<button className="btn" disabled={controlling} onClick={()=>void controlMission('pause')}>暂停后续执行</button>:null}
+          {canAct && COLLAB_ACTIVE_STATUSES.has(mission.status)?<button className="btn" disabled={controlling} onClick={()=>void controlMission('cancel')}>取消任务</button>:null}
           <button className="btn" onClick={()=>{setBusy(true);void poll(true).finally(()=>setBusy(false));}}>{busy?'刷新中':'刷新任务'}</button>
         </div></details></div>
-      <header className="mission-detail-hero"><div className="mission-detail-hero-copy"><h2>{mission.title}</h2><p className="mission-detail-responsibility">{headerResponsibility}</p></div>
-        <div className="mission-detail-progress"><strong>{progress.total || cardTasks.length ? `${progress.done}/${progress.total || cardTasks.length}` : '待规划'}</strong><span>{progress.total || cardTasks.length ? '已完成' : '待规划'} · {!headerFresh || actualConcurrency === null ? '当前执行待核实' : `当前执行 ${actualConcurrency} 项`} · {lastEvent ? `最近：${eventLabel(lastEvent)} ${formatRelativeStamp(lastEvent.occurred_at, now)}` : '尚无活动记录'}</span></div>
-      </header>
-      {error ? <p className="error" role="alert">{error}</p> : null}
+      <header className="mission-detail-hero">
+        <div className="mission-detail-hero-copy"><h2>{mission.title}</h2>{headerResponsibility && headerFresh ? <p className="mission-detail-responsibility">{headerResponsibility}</p> : null}</div>
+        <dl className="mission-header-metrics mission-detail-progress">
+          <div><dt>已验收</dt><dd>{progress.total || cardTasks.length ? progress.done + '/' + (progress.total || cardTasks.length) : '—'}</dd></div>
+          <div><dt>实际运行</dt><dd>{actualConcurrency ?? '—'}</dd></div>
+          <div><dt>待你处理</dt><dd>{headerFresh ? attentionCount : '—'}</dd></div>
+        </dl>
+      </header>      {error ? <p className="error" role="alert">{error}</p> : null}
       {!fresh ? <p className="mission-connection-status" role="status">{connectionFailed ? '连接中断' : '快照已过期'} · 保留上次记录，当前运行情况待核实。</p> : null}
       {notice ? <p role="status">{notice}</p> : null}
-      {(nativeUnknown || abandonedUnknown || nativeTakeover || pendingPlanChange || todo || mission.status === 'waiting' || mission.status === 'failed' || missionStalled(mission) || verificationExplanation) ? <div className="mission-current-action" role="status" aria-live="polite" aria-atomic="true">
+      {headerFresh && (missionDeliveryUncertain(mission) || abandonedUnknown || nativeTakeover || pendingPlanChange || todo || mission.status === 'waiting' || mission.status === 'failed' || missionStalled(mission)) ? <div className="mission-current-action" role="status" aria-live="polite" aria-atomic="true">
         <div><strong>{abandonedUnknown ? '已放弃后续编排' : nativeTakeover ? '已登记人工接管' : pendingPlanChange ? pendingPlanChange.title : missionNextAction(mission, events, relatedActivities)}</strong>
           {pendingPlanChange ? <p>{pendingPlanChange.summary}{pendingPlanChange.description}</p> : null}{nativeTakeover ? <><p>后续编排已暂停，等待人工核对。</p><p>回执仍未知；原生停止与业务完成未证实，工作区占用保留。</p></> : abandonedUnknown ? <p>执行回执仍未知；原生停止与业务完成未证实，工作区占用保留。</p> : verificationExplanation ? <p>{verificationExplanation}</p> : ['waiting','failed'].includes(mission.status) || missionStalled(mission) ? <p>{wait?.budget_reason || (runtimeBlocked ? '命令环境需要处理；授权范围由你选择。' : '以当前快照为准，活动记录仅供追溯。')}</p> : null}</div>
         {nativeUnknown || abandonedUnknown || nativeTakeover ? <button type="button" className="btn btn-primary" onClick={()=>setNativeAttemptOpen(true)}>{abandonedUnknown ? '查看放弃收据' : nativeTakeover ? '查看接管收据' : '审阅未知执行'}</button>
         : pendingPlanChange ? <button type="button" className="btn btn-primary" onClick={() => {
           setFocusChange({ id: pendingPlanChange.id, revision: Date.now() });
-          setContextPanel('coordination');
+          setDetailsOpen(false);
+          changeView('collaboration');
         }}>{pendingPlanChange.action}</button>
         : mission.status==='awaiting_assignment' ? <button className="btn btn-primary" onClick={()=>setAssignmentOpen(true)}>选择协作专家</button>
         : needsPersonalCandidate ? <button className="btn btn-primary" onClick={() => setTab('plan')}>查看工作区授权</button>
         : ['draft','planned'].includes(mission.status) ? <button className="btn btn-primary" disabled={planning} onClick={()=>void generatePlan()}>{planning?'生成中':'生成执行计划'}</button>
         : mission.status==='awaiting_confirmation' ? <button className="btn btn-primary" onClick={()=>setTab('plan')}>审查计划与访问范围</button>
-        : (verificationRunLive || mission.status==='active') && progress.awaitingVerification > 0 ? <button className="btn btn-primary" onClick={()=>setTab('plan')}>查看验收详情</button>
-        : mission.status==='active' && progress.running > 0 ? <button className="btn" onClick={()=>setTab('overview')}>查看执行现场</button>
+        : canAct && (verificationRunLive || mission.status==='active') && progress.awaitingVerification > 0 ? <button className="btn btn-primary" onClick={()=>changeView('delivery')}>查看验收详情</button>
+        : canAct && mission.status==='active' && progress.running > 0 ? <button className="btn" onClick={()=>changeView('timeline')}>查看执行现场</button>
         : missionStalled(mission) ? <button className="btn btn-primary" onClick={()=>setTab('plan')}>查看失败原因</button>
         : runtimeBlocked ? <button className="btn btn-primary" onClick={()=>setRuntimeWorkspaceOpen(true)}>处理命令环境</button>
-        : legacyRetry ? <button className="btn btn-primary" disabled={Boolean(rechecking)} onClick={()=>void recheckTask(legacyRetry.task.spec.id, legacyRetry.task.verification_run_id, legacyRetry.override)}>{rechecking === legacyRetry.task.spec.id ? '提交中' : '确认覆盖并重试核验'}</button>
+        : canAct && legacyRetry ? <button className="btn btn-primary" disabled={Boolean(rechecking)} onClick={()=>void recheckTask(legacyRetry.task.spec.id, legacyRetry.task.verification_run_id, legacyRetry.override)}>{rechecking === legacyRetry.task.spec.id ? '提交中' : '确认覆盖并重试核验'}</button>
         : mission.status==='waiting' && budgetExhausted && wait?.can_increase_budget ? <button className="btn btn-primary" onClick={()=>setBudgetExtensionOpen(true)}><Plus size={14}/>{legacyCandidates.length ? '补充核验时限' : '增加预算并继续'}</button>
-        : resumeAction ? <button className={resumeAction.kind === 'verification' ? 'btn btn-primary' : 'btn'} disabled={controlling} onClick={()=>void controlMission('resume')}>{resumeAction.label}</button>
+        : canAct && resumeAction ? <button className={resumeAction.kind === 'verification' ? 'btn btn-primary' : 'btn'} disabled={controlling} onClick={()=>void controlMission('resume')}>{resumeAction.label}</button>
         : mission.status==='completed' ? <button className="btn" onClick={()=>{setViewTab('delivery');}}>查看交付结果</button>
-        : mission.status==='failed' ? <button className="btn" onClick={()=>setTab('activity')}>查看失败原因</button> : null}
+        : mission.status==='failed' ? <button className="btn" onClick={()=>changeView('timeline')}>查看失败原因</button> : null}
 
       </div> : null}
-      {userRuns.length ? <section className="mission-detail-panel"><h3>需要你处理的执行事项</h3>{userRuns.map(item=><div className="task-related-execution" key={item.id} data-todo-id={executionTodoId(item.workflow_run_id || item.id, item.current_step_id || '', item.pause_kind || '')}><span>{taskTitle(mission,item.mission_task_id||'') || item.title} · {activityStatusLabel(item)}</span>{onOpenWorkflowRun&&item.workflow_run_id?<button className="btn btn-primary" onClick={()=>onOpenWorkflowRun(item.workflow_run_id!)}>处理执行事项</button>:null}</div>)}</section>:null}
+      {headerFresh && approvalRuns.length ? <details className="mission-detail-panel"><summary>待处理的执行事项 · {approvalRuns.length} 项</summary>{approvalRuns.map(item=><div className="task-related-execution" key={item.id} data-todo-id={executionTodoId(item.workflow_run_id || item.id, item.current_step_id || '', item.pause_kind || '')}><span>{taskTitle(mission,item.mission_task_id||'') || item.title} · {activityStatusLabel(item)}</span>{onOpenWorkflowRun&&item.workflow_run_id?<button className="btn btn-primary" onClick={()=>onOpenWorkflowRun(item.workflow_run_id!)}>处理执行事项</button>:null}</div>)}</details>:null}
       <div className="mission-workbench-nav">
-        <div className="mission-workbench-tabs" role="tablist" aria-label="协作任务内容">
-          <button role="tab" aria-selected={viewTab==='collaboration'} className={viewTab==='collaboration'?'active':''} onClick={()=>{setViewTab('collaboration');}}><Users size={15}/>协作</button>
-          <button role="tab" aria-selected={viewTab==='delivery'} className={viewTab==='delivery'?'active':''} onClick={()=>setViewTab('delivery')}><PackageCheck size={15}/>交付</button>
+        <div className="mission-workbench-tabs" role="tablist" aria-label="协作任务内容" onKeyDown={event => {
+          const index = WORKBENCH_VIEWS.findIndex(item => item.id === viewTab);
+          const count = WORKBENCH_VIEWS.length;
+          const target = event.key === 'Home' ? 0 : event.key === 'End' ? count - 1
+            : event.key === 'ArrowRight' ? (index + 1) % count : event.key === 'ArrowLeft' ? (index + count - 1) % count : -1;
+          if (target < 0) return;
+          event.preventDefault();
+          const next = WORKBENCH_VIEWS[target].id;
+          changeView(next);
+          document.getElementById(tabsId + '-' + next)?.focus();
+        }}>
+          {WORKBENCH_VIEWS.map(({ id, label, icon: Icon }) => <button key={id} type="button" role="tab" id={tabsId + '-' + id}
+            aria-controls={tabsId + '-panel-' + id} tabIndex={viewTab === id ? 0 : -1}
+            aria-selected={viewTab === id} onClick={() => changeView(id)}><Icon size={15} aria-hidden="true" />{label}</button>)}
         </div>
-        <div className="mission-workbench-tools" role="toolbar" aria-label="任务工作区">
-          <button type="button" className={`mission-context-tool${coordinationOpen?' is-active':''}`} aria-pressed={coordinationOpen} onClick={()=>{setFocusChange(null);setContextPanel(coordinationOpen?'none':'coordination');}}><MessageCircle size={15}/>协调助手</button>
-          <button type="button" className={`mission-context-tool${detailsOpen?' is-active':''}`} aria-pressed={detailsOpen} onClick={()=>{setSelectedWorkId('');setContextPanel(detailsOpen?'none':'detail');}}><ClipboardList size={15}/>任务详情</button>
-        </div>
+        <button type="button" className="mission-context-tool" aria-label="任务详情" title="计划与任务设置"
+          aria-expanded={detailsOpen && !selection} onClick={() => detailsOpen && !selection ? closeDetails() : setTab('overview')}><ClipboardList size={16}/></button>
       </div>
-
-      <div className={`mission-desktop-workspace${coordinationOpen || detailsOpen ? ' has-context-panel' : ''}`} data-panel={coordinationOpen?'coordination':detailsOpen?'detail':'none'}>
+      <div className={'mission-desktop-workspace' + (detailsOpen && !narrow ? ' has-context-panel' : '')}>
       <div className="mission-workspace-main">
-      {viewTab==='collaboration'?<div className="mission-collaboration-view" role="tabpanel" aria-label="协作">
-        <section className="mission-work-section"><div className="mission-work-section-head"><h3>当前工作</h3><span>{actualConcurrency===null ? '并发状态待核实' : `${actualConcurrency} 项正在执行`}</span></div>
-          {activeCards.length ? <div className="mission-work-grid">{activeCards.map(task=><MissionWorkCard key={task.spec.id} activities={relatedActivities} fresh={fresh} event={cardEvent(task.spec.id)} mission={mission} task={task as MissionView['tasks'][number]} onSelect={()=>openTask(task.spec.id)}/>)}</div> : !upcomingCards.length ? <div className="mission-work-empty">{abandonedUnknown ? '后续编排已停止；原生停止未证实，工作区占用保留。' : completedCards.length ? '工作已交付，可在交付页查看成果和验收。' : '计划尚未生成，将按需求推荐专家团队。'}</div> : null}
-        </section>
-        {upcomingCards.length ? upcomingCards.length > 4 ? <details className="mission-upcoming-work"><summary>待派发与等待依赖 · {upcomingCards.length} 项</summary><div className="mission-work-grid">{upcomingCards.map(task=><MissionWorkCard key={task.spec.id} activities={relatedActivities} fresh={fresh} event={cardEvent(task.spec.id)} mission={mission} task={task as MissionView['tasks'][number]} onSelect={()=>openTask(task.spec.id)}/>)}</div></details>
-          : <section className="mission-work-section"><div className="mission-work-section-head"><h3>下一步与交接</h3><span>等待中的工作不计入并发</span></div><div className="mission-work-grid">{upcomingCards.map(task=><MissionWorkCard key={task.spec.id} activities={relatedActivities} fresh={fresh} event={cardEvent(task.spec.id)} mission={mission} task={task as MissionView['tasks'][number]} onSelect={()=>openTask(task.spec.id)}/>)}</div></section> : null}
-        {completedCards.length ? <details className="mission-completed-work"><summary>已完成的工作 · {completedCards.length} 项</summary><div className="mission-work-grid">{completedCards.map(task=><MissionWorkCard key={task.spec.id} activities={relatedActivities} fresh={fresh} event={cardEvent(task.spec.id)} mission={mission} task={task as MissionView['tasks'][number]} onSelect={()=>openTask(task.spec.id)}/>)}</div></details> : null}
-      </div>:null}
-      {viewTab==='delivery'?<div className="mission-delivery-view" role="tabpanel" aria-label="交付">
-        {scheduledDelivery && mission.handoff ? (
-          <MissionScheduledDeliveryEvidence
+        <div className="mission-coordination-view" role="tabpanel" hidden={viewTab !== 'collaboration'} id={tabsId + '-panel-collaboration'} aria-labelledby={tabsId + '-collaboration'}>
+          <MissionCoordination message={messageDraft} onMessageChange={setMessageDraft} scrollPosition={conversationScroll}
+            focusChange={focusChange} mission={mission} events={events} busy={messageBusy} fresh={!actionsBlocked && !ENDED_STATUSES.has(mission.status)}
+            onTask={id => { openTask({ id }); }} onSend={sendCoordinationMessage} onApply={applyCoordinationChange}
+            onWithdraw={async requestId => { if (actionsBlocked) return; setMessageBusy(true);
+              try { await agentApi.withdrawMissionInstruction(mission.mission_id,requestId); await poll(true); }
+              catch (cause) { setError(formatError(cause,'要求未撤回')); } finally { setMessageBusy(false); }
+            }} />
+        </div>
+        <div role="tabpanel" hidden={viewTab !== 'graph'} id={tabsId + '-panel-graph'} aria-labelledby={tabsId + '-graph'}>
+          {graphVisited ? <Suspense fallback={<BusyIndicator size={16} />}><TaskGraph model={model} missionId={missionId}
+            selectedId={selection?.id || ''} onSelect={openTask} narrow={narrow} visible={viewTab === 'graph'} /></Suspense> : null}
+        </div>
+        <div role="tabpanel" hidden={viewTab !== 'timeline'} id={tabsId + '-panel-timeline'} aria-labelledby={tabsId + '-timeline'}>
+          {viewTab === 'timeline' ? <MissionExecutionTimeline model={model} missionId={missionId} events={events} activities={relatedActivities}
+            historyComplete={historyComplete} nativeTools={mission.workspace.execution_mode === 'native_tools'} selectedId={selection?.id || ''} visible onSelect={openTask} onOpenRun={onOpenWorkflowRun} /> : null}
+        </div>
+      {viewTab==='delivery'?<div className="mission-delivery-view" role="tabpanel" id={tabsId + '-panel-delivery'} aria-labelledby={tabsId + '-delivery'}>
+        <MissionDeliveryMatrix mission={mission} model={model} events={events} hasPublicationSource={scheduledDelivery} onSelect={openTask}/>        {scheduledDelivery && mission.handoff ? (
+          <div id={tabsId + '-publication'}><MissionScheduledDeliveryEvidence
             key={JSON.stringify([missionId, mission.handoff.source_reference])}
             missionId={missionId}
             occurrenceId={mission.handoff.source_reference}
@@ -806,27 +915,64 @@ export function CollaborationTaskDetail({ missionId, resultTarget, openAssignmen
             expectedResultSha256={resultTarget?.resultSha256}
             expectedPlanSha256={mission.plan_sha256}
             progress={progress}
-          />
+          /></div>
         ) : null}
         {resultTarget?.resultSha256 && !scheduledDelivery ? <p role="status">此任务未提供可核验的正式发布来源，无法定位请求版本。</p> : null}
         <MissionEvidence mission={mission} events={events} onOpenRun={onOpenWorkflowRun} targetTaskId={resultTarget?.missionTaskId} targetRevision={openAssignmentRevision}/>
-        {!scheduledDelivery ? <section className="mission-detail-panel"><h3>验收状态</h3><p>{verificationExplanation || (mission.status==='completed'?'任务已通过验收。':'任务尚未通过全部验收，可先查看已有证据。')}</p><p>{progress.done}/{progress.total || cardTasks.length} 项已通过 · {progress.awaitingVerification} 项待验收</p></section> : null}
+        {!scheduledDelivery ? <section className="mission-detail-panel"><h3>验收状态</h3><p>{verificationExplanation || (progress.total > 0 && progress.done === progress.total ? '交付任务已全部验收。' : '可查看已有验收证据。')}</p><p>{progress.done}/{progress.total || cardTasks.length} 项已通过 · {progress.awaitingVerification} 项待验收</p></section> : null}
         {mission.status==='completed'?<details className="mission-workflow-save mission-optional-export"><summary>保存为可复用工作流</summary><p>保存后进入“我的能力”，移除本次路径、授权与私有记录。</p><CollaborationWorkflowExportPanel mission={mission}/></details>:null}
       </div>:null}
       </div>
-      {coordinationOpen || detailsOpen ? <aside id="mission-context-panel" className="mission-workspace-aside" aria-label={coordinationOpen?'任务协调面板':'任务详情面板'}>
-        <div className="mission-context-head"><strong>{coordinationOpen?'协调助手':'任务详情'}</strong><button type="button" className="btn btn-icon mission-context-close" title={coordinationOpen?'关闭协调助手':'关闭任务详情'} aria-label={coordinationOpen?'关闭协调助手':'关闭任务详情'} onClick={()=>{setContextPanel('none');}}><X size={16}/></button></div>
-      {coordinationOpen ? <MissionCoordination message={messageDraft} onMessageChange={setMessageDraft} scrollPosition={conversationScroll} focusChange={focusChange} mission={mission} events={events} busy={messageBusy} onSend={sendCoordinationMessage} onApply={applyCoordinationChange} onWithdraw={async requestId=>{setMessageBusy(true);try{await agentApi.withdrawMissionInstruction(mission.mission_id,requestId);await poll(true);}catch(cause){setError(formatError(cause,'要求未撤回'));}finally{setMessageBusy(false);}}}/> : null}
-      {!coordinationOpen && detailsOpen ? <section className="mission-secondary-panel">
-        <div className="mission-detail-tabs segmented-control" role="tablist" aria-label="任务详细信息">{([{id:'overview',label:'运行概况'},{id:'plan',label:'计划与授权'},{id:'experts',label:'协作专家'},{id:'activity',label:'活动记录'}] as const).map(item=><button key={item.id} role="tab" aria-selected={tab===item.id} onClick={()=>setTab(item.id)}>{item.label}</button>)}</div>
+      {detailsOpen ? (() => {
+        const content = <>
+        <div className="mission-context-head"><strong id={detailId}>{selectedTask ? selectedTask.task.spec.title : '任务详情'}</strong>
+          <button ref={detailClose} type="button" className="btn btn-icon mission-context-close" aria-label="关闭任务详情" title="关闭任务详情" onClick={closeDetails}><X size={16}/></button>
+        </div>
+        {selectedTask ? <section className="mission-secondary-panel mission-selected-task" aria-label="选中任务">
+          <dl className="mission-selected-facts">
+            <div><dt>状态</dt><dd>{selectedTask.label}</dd></div>
+            {selectedTask.role ? <div><dt>执行角色</dt><dd>{selectedTask.role}</dd></div> : null}
+            {selectedTask.upstream.length ? <div><dt>未完成前置</dt><dd>{selectedTask.upstream.map(id => model.byId.has(id)
+              ? <button key={id} type="button" className="btn btn-quiet" onClick={() => openTask({ id })}>{taskTitle(mission, id)}</button>
+              : <code key={id}>{id}</code>)}</dd></div> : null}
+          </dl>
+          {selectedTask.task.spec.objective ? <p>{selectedTask.task.spec.objective}</p> : null}
+          {selectedEvent ? <details open key={selectedEvent.event_id}><summary>{eventLabel(selectedEvent)}</summary>
+            <p>{selectedEvent.summary}</p>
+            {selection?.runId && onOpenWorkflowRun ? <button type="button" className="btn btn-quiet" onClick={() => onOpenWorkflowRun(selection.runId!)}>查看来源运行</button> : null}
+            <code>{selectedEvent.event_id} · {selectedEvent.occurred_at}</code><pre>{JSON.stringify(selectedEvent.payload, null, 2)}</pre>
+          </details> : null}
+          <div className="mission-task-view-links">
+            {viewTab !== 'graph' ? <button type="button" className="btn" onClick={() => jumpToTaskView('graph')}>在任务图查看</button> : null}
+            {viewTab !== 'timeline' ? <button type="button" className="btn" onClick={() => jumpToTaskView('timeline')}>查看时间线</button> : null}
+            {viewTab !== 'delivery' ? <button type="button" className="btn" onClick={() => jumpToTaskView('delivery')}>查看交付</button> : null}
+            {selectedTask.task.status === 'proposed' ? <button type="button" className="btn" onClick={() => setTab('plan')}>查看计划和权限</button> : null}
+            {!selectedEvent && headerFresh && nativeUnknown && selectedTask.task.status === 'running' ? <button type="button" className="btn btn-primary" onClick={() => setNativeAttemptOpen(true)}>审阅未知执行</button> : null}
+            {headerFresh && selectedApproval && onOpenWorkflowRun ? <button type="button" className="btn btn-primary"
+              onClick={() => onOpenWorkflowRun(selectedApproval.workflow_run_id!)}>处理执行审批</button> : null}
+            {!selectedEvent && canAct && selectedTask.live && mission.status === 'active' ? <button type="button" className="btn"
+              disabled={controlling} onClick={() => void controlMission('pause')}>暂停后续派发</button> : null}
+            {selectedCanResume ? <button type="button" className="btn" disabled={controlling} onClick={() => void controlMission('resume')}>{resumeAction.label}</button> : null}
+            {selectedCanRecheck && selectedRun ? <button type="button" className="btn" disabled={Boolean(rechecking)}
+              onClick={() => void recheckTask(selectedTask.task.spec.id, selectedTask.task.verification_run_id, selectedOverride)}>
+              {selectedOverride ? '确认覆盖并重试核验' : '重新核验同一实现'}
+            </button> : null}
+          </div>
+          {selection?.part === 'artifacts' && scheduledDelivery ? <button type="button" className="btn" onClick={() => {
+            jumpToTaskView('delivery');
+            requestAnimationFrame(() => document.getElementById(tabsId + '-publication')?.scrollIntoView({ block: 'nearest' }));
+          }}>查看正式发布与产物</button> : null}
+          {selectedTask.task.status !== 'proposed' && eventMatchesCurrentAttempt && (selection?.part || selectedEvent || selectedTask.task.attempt_run_id || selectedTask.task.evidence_refs.length) ? <MissionTaskEvidence key={JSON.stringify([selection?.id, selection?.part])}
+            mission={mission} task={selectedTask.task} events={events} part={selection?.part} onOpenRun={onOpenWorkflowRun} /> : null}
+        </section> : <section className="mission-secondary-panel">        <div className="mission-detail-tabs segmented-control" role="tablist" aria-label="任务详细信息">{([{id:'overview',label:'运行概况'},{id:'plan',label:'计划与授权'},{id:'experts',label:'协作专家'},{id:'activity',label:'活动记录'}] as const).map(item=><button key={item.id} role="tab" aria-selected={tab===item.id} onClick={()=>setTab(item.id)}>{item.label}</button>)}</div>
         {tab==='overview'?<>      {!['failed', 'canceled'].includes(mission.status) ? <nav className={`mission-stage-rail${liveWork ? ' is-live' : ''}`} aria-label="协作任务进度">
         {flow.map((step, index) => <div key={step.label} className={`is-${step.state}${step.state === 'current' && currentStageIsVerification && !verificationStarted ? ' is-attention' : ''}${step.state === 'current' && liveWork ? ' is-running' : ''}`} aria-current={step.state === 'current' ? 'step' : undefined}>
           <span>{index < currentFlowIndex || mission.status === 'completed' ? <CheckCircle2 size={13} /> : index + 1}</span><strong>{step.label}</strong>
           {step.state === 'current' ? <small>{currentStageIsVerification ? (verificationRunLive ? '另一位专家核验中' : verificationStarted ? '核验任务已派发' : verificationQueued ? '等待系统安排核验' : '等待任务恢复') : liveWork ? '正在处理' : '当前阶段'}</small> : null}
         </div>)}
       </nav> : null}
-      <div className="mission-detail-foot"><span>计划 {mission.plan_sha256 || '尚未生成'}</span><span>快照 {wait ? `${wait.contract_version} · ${wait.cursor}` : '关联未确认'}</span></div><MissionExecutionOverview mission={mission} events={events} activities={relatedActivities}/><MissionBudgetSummary mission={mission} events={events} historyComplete={historyComplete} now={now}/><dl className="task-facts"><div><dt>工作区</dt><dd>{mission.workspace.root || '未记录'}</dd></div><div><dt>来源</dt><dd>{clientLabel(mission.handoff?.source_client || '')}</dd></div><div><dt>当前阶段</dt><dd>{detailStageLabel}</dd></div><div><dt>更新时间</dt><dd>{new Date(mission.updated_at).toLocaleString()}</dd></div></dl></>:null}
-      {tab==='plan'?<div role="tabpanel" aria-label="执行计划">
+      <div className="mission-detail-foot"><span>计划 {mission.plan_sha256 || '尚未生成'}</span><span>快照 {wait ? `${wait.contract_version} · ${wait.cursor}` : '关联未确认'}</span></div><MissionExecutionOverview mission={mission} events={events} activities={headerFresh ? relatedActivities : []}/><MissionBudgetSummary mission={mission} events={events} historyComplete={historyComplete} now={now}/><dl className="task-facts"><div><dt>工作区</dt><dd>{mission.workspace.root || '未记录'}</dd></div><div><dt>来源</dt><dd>{clientLabel(mission.handoff?.source_client || '')}</dd></div><div><dt>当前阶段</dt><dd>{detailStageLabel}</dd></div><div><dt>更新时间</dt><dd>{new Date(mission.updated_at).toLocaleString()}</dd></div></dl></>:null}
+      {tab==='plan'?<fieldset disabled={!canAct} className="mission-plan-controls" role="tabpanel" aria-label="执行计划">
       <MissionWorkspaceIdentity mission={mission} events={events} onPrepared={next => { setMission(next); void poll(true); void onRefresh(); }} />
       <MissionPermissionPanel mission={mission} events={events} onSaved={next => { setMission(next); void poll(true); void onRefresh(); }} />
       {mission.status === 'awaiting_confirmation' ? <CollaborationAuthorizationPanel
@@ -841,7 +987,7 @@ export function CollaborationTaskDetail({ missionId, resultTarget, openAssignmen
         <section className="mission-detail-panel mission-plan-approval"><div className="mission-detail-panel-head"><h3>计划与确认</h3><span>r{mission.plan_revision || 0}</span></div>{mission.plan_summary ? <p>{mission.plan_summary}</p> : <p className="muted">还没有执行计划，确认前不会派发写任务。</p>}{!needsPersonalCandidate && (mission.status === 'draft' || mission.status === 'planned') ? <button type="button" className="btn" disabled={planning} onClick={() => void generatePlan()}>{planning ? <BusyIndicator size={14} /> : <ShieldCheck size={14} />}{planning ? '协调中' : '生成执行计划'}</button> : null}{mission.confirmation ? <div className="mission-confirmation"><strong>已确认</strong><small>{mission.confirmation.confirmed_by} · 相对写入：{mission.confirmation.approved_paths.join('、') || '无'} · 绝对读取：{mission.confirmation.approved_absolute_read_paths.join('、') || '无'} · 绝对写入：{mission.confirmation.approved_absolute_write_paths.join('、') || '无'}</small><MissionPlanFingerprint key={mission.confirmation.plan_sha256} value={mission.confirmation.plan_sha256} /></div> : mission.plan_sha256 ? <div className="mission-confirmation is-pending"><strong>等待确认</strong><MissionPlanFingerprint key={mission.plan_sha256} value={mission.plan_sha256} /></div> : null}{mission.status === 'awaiting_confirmation' && mission.plan_sha256 ? <button type="button" className="btn btn-primary" disabled={confirming || eligibleMissionTasks(mission.proposed_tasks, approvedAbsoluteReadPaths, approvedAbsoluteWritePaths, selectedTaskIds).length === 0} onClick={() => void confirmPlan()}>{confirming ? <BusyIndicator size={14} /> : <CheckCircle2 size={14} />}{confirming ? '确认中' : '确认计划并允许派发'}</button> : null}</section>
         <section className="mission-detail-panel">
           <div className="mission-detail-panel-head">
-            <h3>{mission.status === 'awaiting_confirmation' ? '待确认任务' : selectedWorkId ? '当前任务详情' : '执行子任务'}</h3>{selectedWorkId ? <button className="btn" onClick={()=>setSelectedWorkId('')}>查看全部任务</button> : null}
+            <h3>{mission.status === 'awaiting_confirmation' ? '待确认任务' : '执行子任务'}</h3>
             <span>{(mission.status === 'awaiting_confirmation' ? mission.proposed_tasks : mission.tasks.map(task => task.spec)).length} 项</span>
           </div>
           {mission.status === 'awaiting_confirmation' && mission.proposed_tasks.length ? (
@@ -856,7 +1002,7 @@ export function CollaborationTaskDetail({ missionId, resultTarget, openAssignmen
                     <strong>{task.title}</strong>
                     <small>{task.execution.role_id || '未指派专家'} · {task.execution.executor}{task.execution.model ? ` · ${task.execution.model}` : ''}</small>
                     <TaskExecutionEditor mission={mission} task={task} onSaved={next => { setMission(next); void poll(true); void onRefresh(); }} />
-                    {task.depends_on.length ? <em>依赖：{task.depends_on.join('、')}</em> : null}
+                    {task.depends_on.length ? <em>依赖：{task.depends_on.map(id => taskTitle(mission, id)).join('、')}</em> : null}
                     <div className="mission-task-scope" aria-label="任务路径范围"><span>读取：{task.read_paths.length ? task.read_paths.join('、') : '未声明读取路径'}</span><span>写入：{task.write_paths.length ? task.write_paths.join('、') : '无（只读任务）'}</span></div>
                     {task.acceptance_criteria.length ? <em>验收：{task.acceptance_criteria.join('；')}</em> : null}
                     {task.required_checks.length ? <em>宿主检查：{task.required_checks.map(check => <code key={check}>{check}</code>)}</em> : null}
@@ -866,7 +1012,7 @@ export function CollaborationTaskDetail({ missionId, resultTarget, openAssignmen
             </div>
           ) : mission.tasks.length ? (
             <div className="mission-task-list">
-              {mission.tasks.filter(task => !selectedWorkId || task.spec.id === selectedWorkId).map(task => {
+              {mission.tasks.map(task => {
                 const taskVerificationLive = runningVerifications.some(current => current.spec.id === task.spec.id);
                 const verificationStatus = task.status !== 'awaiting_verification' ? ''
                   : taskVerificationLive ? '独立核验进行中'
@@ -904,7 +1050,7 @@ export function CollaborationTaskDetail({ missionId, resultTarget, openAssignmen
           {canRevisit && mission.budget && mission.tasks.filter(task => task.spec.repair_of).length < mission.budget.max_repair_attempts ? <button type="button" className="btn" title="生成失败交付的重做方案，保留原实现和核验历史" disabled={followingUp} onClick={() => void generateFollowUp()}>{followingUp ? <BusyIndicator size={14} /> : <Activity size={14} />}{followingUp ? '协调中' : '生成跟进任务'}</button> : null}
         </section>
       </div>
-      {mission.status === 'active' && !verificationRunLive && mission.tasks.some(task => task.status === 'running' || task.status === 'awaiting_verification') ? (
+      {canAct && mission.status === 'active' && !verificationRunLive && mission.tasks.some(task => task.status === 'running' || task.status === 'awaiting_verification') ? (
         <div className="mission-recovery-control">
           <p>{mission.tasks.some(task => task.status === 'awaiting_verification')
             ? mission.workflow?.workflow_id === 'com.himind.workflow.personal-markdown-index'
@@ -918,13 +1064,13 @@ export function CollaborationTaskDetail({ missionId, resultTarget, openAssignmen
         </div>
       ) : null}
 
-        {mission.status === 'active' && !verificationRunLive && mission.tasks.some(task => task.status === 'ready') ? <button type="button" className="btn btn-primary" disabled={dispatching} onClick={() => void dispatchNext()}>{dispatching && liveWork ? <BusyIndicator size={14} /> : <Plus size={14} />}{dispatching ? '提交派发中' : mission.scheduling ? '检查可派发任务' : '继续执行下一项'}</button> : null}
+        {canAct && mission.status === 'active' && !verificationRunLive && mission.tasks.some(task => task.status === 'ready') ? <button type="button" className="btn btn-primary" disabled={dispatching} onClick={() => void dispatchNext()}>{dispatching && liveWork ? <BusyIndicator size={14} /> : <Plus size={14} />}{dispatching ? '提交派发中' : mission.scheduling ? '检查可派发任务' : '继续执行下一项'}</button> : null}
         {relatedActivities.length ? <section className="mission-detail-panel"><h3>执行尝试与重试</h3><p className="muted">子任务及其验收执行归属于本任务，不另计顶层任务。</p>{relatedActivities.map(item=><div className="task-related-execution" key={item.id}><div><strong>{taskTitle(mission,item.mission_task_id||'') || item.title}</strong><small>{item.parent_kind==='retry'?'重试':item.parent_kind==='delegate'?'委派':'执行尝试'} · {activityStatusLabel(item)||taskStatusLabel(item.status)}</small><code>{item.workflow_run_id||item.id}</code></div>{onOpenWorkflowRun&&item.workflow_run_id?<button className="btn" onClick={()=>onOpenWorkflowRun(item.workflow_run_id!)}>查看执行</button>:null}</div>)}</section>:null}
-      </div>:null}
+      </fieldset>:null}
       {tab==='experts'?<div role="tabpanel" aria-label="协作专家">
       {mission.workflow ? <section className="mission-detail-panel mission-assignment-summary">
         <div className="mission-detail-panel-head"><div><h3>协作专家</h3><p>{mission.assignment ? `已指派 ${mission.assignment.roles.length} 项职责` : '请选择专家及执行配置'}</p></div>
-          {['awaiting_assignment', 'planned', 'awaiting_confirmation'].includes(mission.status) ? <button type="button" className="btn btn-primary" onClick={() => setAssignmentOpen(true)}>{mission.assignment ? '调整专家指派' : '选择协作专家'}</button> : null}
+          {canAct && ['awaiting_assignment', 'planned', 'awaiting_confirmation'].includes(mission.status) ? <button type="button" className="btn btn-primary" onClick={() => setAssignmentOpen(true)}>{mission.assignment ? '调整专家指派' : '选择协作专家'}</button> : null}
         </div>
         {mission.assignment ? <ul className="mission-assignment-summary-list">{mission.assignment.roles.map(role => <li key={role.role_id}>
           <strong>{role.label || role.role_id}</strong><span>{role.expert ? `${role.expert.expert_id} · ${role.expert.expert_version}` : role.expert_selection === 'generic' ? '通用协作专家 · 未固定专门专家' : '历史指派 · 未固定专家版本'}</span>
@@ -933,15 +1079,20 @@ export function CollaborationTaskDetail({ missionId, resultTarget, openAssignmen
       </section> : null}
       {!mission.workflow?<p className="muted">此历史任务未绑定协作工作流。</p>:null}</div>:null}
       {tab==='activity'?<div role="tabpanel" aria-label="活动记录">
-      <section className="mission-detail-panel mission-timeline-panel"><div className="mission-detail-panel-head"><div><h3>执行过程</h3><small>{progressDisclosure(mission, events)}</small></div><span className="mission-timeline-actions"><button type="button" className="btn" onClick={() => { setBusy(true); void poll(true).finally(() => setBusy(false)); }}>{busy ? <BusyIndicator size={14} /> : <Clock3 size={14} />}刷新</button></span></div>{events.length ? <ol className="mission-timeline">{events.map(event => <li key={event.event_id}><span className={`mission-timeline-dot type-${event.event_type}`} aria-hidden="true" /><div><strong>{eventLabel(event)}{event.task_id ? ` · ${taskTitle(mission, event.task_id)}` : ''}</strong><p>{event.summary}</p><time dateTime={event.occurred_at}>{new Date(event.occurred_at).toLocaleString()}</time></div></li>)}</ol> : <p className="muted">暂无细粒度执行事件，只显示任务状态。</p>}</section>
+        <button type="button" className="btn" onClick={() => { changeView('timeline'); closeDetails(); }}>打开执行时间线</button>
       </div>:null}
-      </section> : null}
-      </aside> : null}
-      </div>
-      {nativeAttemptOpen ? <MissionNativeAttemptDialog key={missionId} mission={mission} onClose={() => setNativeAttemptOpen(false)} onUpdated={() => { void poll(true); void onRefresh(); }} /> : null}
-      {assignmentOpen ? <CollaborationAssignmentDialog mission={mission} onClose={() => setAssignmentOpen(false)} onAssigned={next => { setMission(next); onMissionChanged?.(next); setAssignmentOpen(false); setTab('experts'); void poll(true); void onRefresh(); }} /> : null}
-      {runtimeWorkspaceOpen ? <RuntimeWorkspaceDialog mission={mission} onClose={() => setRuntimeWorkspaceOpen(false)} onResolved={next => { setMission(next); onMissionChanged?.(next); setRuntimeWorkspaceOpen(false); void poll(true); void onRefresh(); }} /> : null}
-      {budgetExtensionOpen ? <MissionBudgetExtensionDialog mission={mission} events={events} historyComplete={historyComplete} now={now} reason={wait?.budget_reason || ''} onClose={() => setBudgetExtensionOpen(false)} onUpdated={next => { setMission(next); onMissionChanged?.(next); setBudgetExtensionOpen(false); setNotice(next.status === 'waiting' ? '预算已更新；任务仍在等待，请按当前原因处理。' : '预算已更新；继续尚未完成的任务，交付结果仍需检查与独立验收。'); void poll(true); void onRefresh(); }} /> : null}
+      </section>}
+      </>;
+      return narrow ? <CollaborationDialog className="mission-detail-drawer" titleId={detailId} onClose={closeDetails}>
+        <div className="mission-narrow-detail">{content}</div>
+      </CollaborationDialog> : <aside className="mission-workspace-aside" aria-labelledby={detailId} onKeyDown={event => {
+        if (event.key === 'Escape' && !event.defaultPrevented) { event.stopPropagation(); closeDetails(); }
+      }}>{content}</aside>;
+      })() : null}
+      </div>      {headerFresh && nativeAttemptOpen ? <MissionNativeAttemptDialog key={missionId} mission={mission} onClose={() => setNativeAttemptOpen(false)} onUpdated={() => { void poll(true); void onRefresh(); }} /> : null}
+      {canAct && assignmentOpen ? <CollaborationAssignmentDialog mission={mission} onClose={() => setAssignmentOpen(false)} onAssigned={next => { setMission(next); onMissionChanged?.(next); setAssignmentOpen(false); setTab('experts'); void poll(true); void onRefresh(); }} /> : null}
+      {canAct && runtimeWorkspaceOpen ? <RuntimeWorkspaceDialog mission={mission} onClose={() => setRuntimeWorkspaceOpen(false)} onResolved={next => { setMission(next); onMissionChanged?.(next); setRuntimeWorkspaceOpen(false); void poll(true); void onRefresh(); }} /> : null}
+      {canAct && budgetExtensionOpen ? <MissionBudgetExtensionDialog mission={mission} events={events} historyComplete={historyComplete} now={now} reason={wait?.budget_reason || ''} onClose={() => setBudgetExtensionOpen(false)} onUpdated={next => { setMission(next); onMissionChanged?.(next); setBudgetExtensionOpen(false); setNotice(next.status === 'waiting' ? '预算已更新；任务仍在等待，请按当前原因处理。' : '预算已更新；继续尚未完成的任务，交付结果仍需检查与独立验收。'); void poll(true); void onRefresh(); }} /> : null}
 
     </section>
   );

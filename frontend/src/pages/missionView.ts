@@ -159,6 +159,13 @@ export function missionResponsibility(mission: MissionView, activities: AgentAct
     ? '系统检查与另一位专家核验 · 无需你操作' : '执行者未确认 · 等待系统更新';
 }
 
+/** Keep the leaf rule shared with mission progress and evidence. */
+export function missionDeliveryLeaves(attempts: MissionTaskView[]) {
+  const selected = attempts.filter(task => task.status !== 'canceled');
+  const parents = new Set(selected.flatMap(task => task.spec?.repair_of ? [task.spec.repair_of] : []));
+  return selected.filter(task => !parents.has(task.spec?.id));
+}
+
 /** Repairs remain attempts of an original delivery, including failed history. */
 export function missionDeliveries(mission: MissionView) {
   const byId = new Map(mission.tasks.map((task, index) => [task.spec?.id || `legacy-${index}`, task]));
@@ -179,8 +186,7 @@ export function missionDeliveries(mission: MissionView) {
     group.attempts.push(task); groups.set(rootId, group);
   }
   for (const group of groups.values()) {
-    const selected = group.attempts.filter(task => task.status !== 'canceled');
-    const leaves = selected.filter(task => !selected.some(child => child.spec?.repair_of && child.spec.repair_of === task.spec?.id));
+    const leaves = missionDeliveryLeaves(group.attempts);
     group.done = leaves.length > 0 && leaves.every(task => task.status === 'completed');
   }
   return { groups: [...groups.values()].filter(group => group.attempts.some(task => task.status !== 'canceled')), unassociated };

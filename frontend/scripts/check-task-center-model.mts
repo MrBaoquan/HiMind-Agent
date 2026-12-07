@@ -351,3 +351,24 @@ assert.equal(workflowActivity([workflowItem('q','queued')]).summary?.stage,'等�
 assert.equal(workflowActivity([workflowItem('done','completed')]).summary,null);
 assert.equal(workflowActivity([]).summary,null);
 console.log('R122 current delivery uncertainty and queued/running/waiting summary checks passed');
+
+const pageMission = { ...waitingBudget, mission_id: 'pinned', effective_wait: { ...waitDto, cursor: 9 } };
+const event = (id: string, sequence: number, mission_id = 'pinned') => ({ event_id: id, sequence, mission_id });
+const repeated = await readMissionSnapshot(async after => (after === 0
+  ? { mission: pageMission, cursor: 4, requires_snapshot: true, events: [event('four', 4), event('one', 1)] }
+  : { mission: pageMission, cursor: 9, events: [event('nine', 9), event('four', 4)] }) as never, 0);
+assert.deepEqual(repeated.snapshot.events.map(value => value.event_id), ['one', 'four', 'nine']);
+const broken = await readMissionSnapshot(async after => ({
+  mission: pageMission, cursor: 9, requires_snapshot: true, events: [event('nine', 9)],
+}) as never, 0);
+assert.equal(broken.snapshot.requires_snapshot, true);
+await assert.rejects(readMissionSnapshot(async () => ({
+  mission: pageMission, cursor: 9, events: [event('crossed', 9, 'other')],
+}) as never, 0), /归属/);
+await assert.rejects(readMissionSnapshot(async () => ({
+  mission: pageMission, cursor: 9, events: [event('first', 9), event('duplicate-clock', 9)],
+}) as never, 0), /冲突/);
+await assert.rejects(readMissionSnapshot(async after => ({
+  mission: after ? {...pageMission, mission_id: 'different'} : pageMission, cursor: after ? 9 : 4, events: [],
+}) as never, 0), /归属不一致/);
+console.log('Mission snapshot pagination verifies unordered pages, duplicate events, incomplete history and distinct Mission ownership');
