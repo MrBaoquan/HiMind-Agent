@@ -245,10 +245,20 @@ mod native_access_schema_tests {
                 crate::runtime::acp::managed::OPENCODE_PROVIDER,
                 json!(["read_only", "full_access"]),
             ),
+            (
+                crate::runtime::acp::managed::WORKBUDDY_PROVIDER,
+                json!(["read_only", "full_access"]),
+            ),
         ] {
             let rule = provider_rules
                 .iter()
-                .find(|rule| rule["if"]["properties"]["runtime_provider"]["const"] == provider)
+                .find(|rule| {
+                    let condition = &rule["if"]["properties"]["runtime_provider"];
+                    condition["const"] == provider
+                        || condition["enum"]
+                            .as_array()
+                            .is_some_and(|providers| providers.contains(&json!(provider)))
+                })
                 .unwrap();
             assert_eq!(
                 rule["then"]["properties"]["execution_access"]["enum"],

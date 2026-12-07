@@ -3121,7 +3121,8 @@ const expectedType=access==='full_access'?'dangerFullAccess':(access==='read_onl
 if(p.approvalPolicy!==approvalPolicy||p.sandboxPolicy.type!==expectedType)throw Error('turn policy mismatch');
 const skillInputs=p.input.filter(item=>item.type==='skill');
 if(skillInputs.length){const path=require('node:path');if(skillInputs.length!==1||skillInputs[0].name!=='review'||skillInputs[0].path!==path.join(cwd,'.agents','skills','review','SKILL.md'))throw Error('unverified skill reference');}
-const frozenSelection=p.clientUserMessageId==='second-provider-request';
+const frozenSelection=p.clientUserMessageId==='second-provider-request'||(
+process.env.HIMIND_CODEX_FIXTURE_QUEUED_MODEL==='1'&&p.clientUserMessageId?.startsWith('himind-'));
 const expectedModel=p.input[0]?.text==='first with chosen model'?'fixture-selected-model':frozenSelection?'existing-model':undefined;
 if(p.model!==expectedModel)throw Error('turn model mismatch');
 if(p.effort!==(frozenSelection?'low':undefined))throw Error('turn reasoning mismatch');

@@ -1,5 +1,6 @@
 //! Real native executable/Node children speaking synthetic CLI frames only.
 use super::*;
+use crate::session_service::runtime::retry_fixture_sharing;
 use crate::store::local_runs::session_executor::SessionExecutorBinding;
 use std::{ffi::OsString, sync::LazyLock};
 
@@ -262,7 +263,12 @@ fn changed_file_path_and_configuration_are_rejected_before_even_version_executio
     let original = std::fs::read(&fixture.executable).unwrap();
     let mut changed = original.clone();
     *changed.last_mut().unwrap() = b'B';
-    std::fs::write(&fixture.executable, &changed).unwrap();
+    let wait_for_image = || std::thread::sleep(Duration::from_millis(20));
+    retry_fixture_sharing(
+        || std::fs::write(&fixture.executable, &changed),
+        wait_for_image,
+    )
+    .unwrap();
     assert_eq!(
         fixture
             .send(&owner, &session, "binding-file-change")
@@ -270,9 +276,17 @@ fn changed_file_path_and_configuration_are_rejected_before_even_version_executio
         "SESSION_EXECUTOR_BINDING_CONFLICT"
     );
     assert_eq!(fixture.versions(), versions);
-    std::fs::write(&fixture.executable, &original).unwrap();
+    retry_fixture_sharing(
+        || std::fs::write(&fixture.executable, &original),
+        wait_for_image,
+    )
+    .unwrap();
     let moved = fixture.root.join("alternative.exe");
-    std::fs::rename(&fixture.executable, &moved).unwrap();
+    retry_fixture_sharing(
+        || std::fs::rename(&fixture.executable, &moved),
+        wait_for_image,
+    )
+    .unwrap();
     assert_eq!(
         fixture
             .send(&owner, &session, "binding-file-missing")
@@ -292,7 +306,11 @@ fn changed_file_path_and_configuration_are_rejected_before_even_version_executio
             .unwrap_err(),
         "SESSION_EXECUTOR_BINDING_CONFLICT"
     );
-    std::fs::rename(moved, &fixture.executable).unwrap();
+    retry_fixture_sharing(
+        || std::fs::rename(&moved, &fixture.executable),
+        wait_for_image,
+    )
+    .unwrap();
     let expected = owner
         .ledger
         .session_executor_binding(&session.session_id)

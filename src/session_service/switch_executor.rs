@@ -1241,8 +1241,7 @@ pub(super) fn invoke(operation: &str, value: &Value) -> ServiceResult<Value> {
         let provider = provider_id.as_str();
         let editable = match provider {
             crate::runtime::PROVIDER_CODEX => {
-                access(&ledger, &active).is_ok()
-                    && ledger.session_executor_binding(&active)?.is_some()
+                access(&ledger, &active).is_ok() && result["executor"]["state"] == "bound"
             }
             crate::runtime::acp::managed::OPENCODE_PROVIDER => result["executor"]["binding"]
                 ["version"]["reported_version"]

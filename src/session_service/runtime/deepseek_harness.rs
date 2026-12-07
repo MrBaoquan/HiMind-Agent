@@ -1190,6 +1190,8 @@ impl Owner {
                             | "SESSION_MODEL_INVALID"
                             | "SESSION_MODEL_UNAVAILABLE"
                             | "SESSION_TURN_MODEL_UNCONFIRMED"
+                            | "OPENCODE_RUNTIME_UNAVAILABLE"
+                            | "OPENCODE_PROFILE_UNAVAILABLE"
                     )
                 {
                     error

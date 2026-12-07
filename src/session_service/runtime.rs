@@ -37,6 +37,27 @@ pub(crate) mod replay;
 pub(crate) mod subscription;
 pub(crate) mod workbench_control;
 
+// A recently closed fixture image can still have a transient Windows share lock.
+#[cfg(test)]
+fn retry_fixture_sharing<T>(
+    mut operation: impl FnMut() -> std::io::Result<T>,
+    mut wait: impl FnMut(),
+) -> std::io::Result<T> {
+    for attempt in 0..=250 {
+        match operation() {
+            Err(error)
+                if cfg!(windows)
+                    && matches!(error.raw_os_error(), Some(32) | Some(33))
+                    && attempt < 250 =>
+            {
+                wait();
+            }
+            result => return result,
+        }
+    }
+    unreachable!()
+}
+
 pub(crate) fn read_selected_workspace_bytes(
     workspace: &std::path::Path,
     selected: &std::path::Path,
