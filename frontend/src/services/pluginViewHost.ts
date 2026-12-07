@@ -1,14 +1,15 @@
 import { invoke } from './agentApi';
 
+export type PluginViewMode = 'embedded' | 'detached';
 export type PluginViewState = {
   plugin_id: string; view_id: string; instance_id: string;
-  presentation: 'embedded' | 'detached'; visible: boolean; dirty: boolean;
+  presentation: PluginViewMode; visible: boolean; dirty: boolean;
   closed: boolean;
-  supported: ('embedded' | 'detached')[];
+  supported: PluginViewMode[];
 };
 export type PluginViewBounds = { x: number; y: number; width: number; height: number };
 export type PluginViewRequest =
-  | { action: 'open'; plugin_id: string; view_id: string }
+  | { action: 'open'; plugin_id: string; view_id: string; initial_presentation?: PluginViewMode }
   | { action: 'state' | 'attach' | 'detach' | 'focus' | 'reload' | 'close'; instance_id: string }
   | { action: 'place'; instance_id: string; bounds: PluginViewBounds | null };
 export const pluginViewHost = (request: PluginViewRequest) => invoke<PluginViewState>('plugin_view_host', {request});

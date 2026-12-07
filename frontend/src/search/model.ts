@@ -9,7 +9,8 @@ import { workTimestamp } from '../work/timestamp.ts';
 export const searchCategories = { work: '工作', projects: '项目', results: '交付物', capabilities: '能力', settings: '设置', commands: '快捷入口' } as const;
 export type SearchCategory = keyof typeof searchCategories;
 export type SearchCapability = { id: string; sourceIdentity?: string; kind: InstalledKind; kindLabel?: string; target?: NavigationTarget; name: string; description?: string; source?: string; status?: string; version?: string };
-export type SearchAction = { kind: 'navigate'; target: NavigationTarget } | { kind: 'setting'; fieldId: string };
+export type SearchAction = { kind: 'navigate'; target: NavigationTarget } | { kind: 'setting'; fieldId: string } | { kind: 'plugin'; pluginId: string };
+export type SearchApplication = { id: string; name: string; views: { title: string; short_title: string }[] };
 export type SearchEntry = { id: string; category: SearchCategory; title: string; detail: string; search: string; action: SearchAction; updatedAt?: string };
 const sectionLabels: Record<string, string> = { appearance: '外观', general: '启动与更新', notifications: '通知', accounts: '账号与凭据', ai: 'AI 与执行器', channels: '消息通道', connectors: '工作流连接器', automation: '远程任务', approval: '操作审批', tooling: '本机工具', data: '数据与备份', diagnostics: '运行诊断' };
 const capabilityLabels: Record<InstalledKind, string> = { plugin: '插件', skill: '技能', workflow: '工作流', expert: '专家', instruction: '项目规则', asset_pack: '素材', mcp: 'MCP 工具', policy: '组织管理' };
@@ -24,7 +25,7 @@ const commands: SearchEntry[] = [
   { id: 'command:capabilities', title: '打开能力库', detail: '查看已拥有的能力', target: { page: 'installed' } },
 ].map(item => ({ id: item.id, category: 'commands', title: item.title, detail: item.detail, search: `${item.title} ${item.detail}`, action: { kind: 'navigate', target: { ...item.target, navigation: 'push' } as NavigationTarget } }));
 
-export function searchCatalog(query: string, input: { work: WorkItem[]; conversationMatches?: WorkItem[]; results: ResultItem[]; registry: WorkspaceRegistrySnapshot | null; capabilities: SearchCapability[] }): SearchEntry[] {
+export function searchCatalog(query: string, input: { work: WorkItem[]; conversationMatches?: WorkItem[]; results: ResultItem[]; registry: WorkspaceRegistrySnapshot | null; capabilities: SearchCapability[]; applications?: SearchApplication[] }): SearchEntry[] {
   const needle = query.trim().toLocaleLowerCase(), tokens = needle.split(/\s+/).filter(Boolean);
   const nativeIds = new Set(input.conversationMatches?.map(item => item.id));
   const work = new Map<string, WorkItem>();
@@ -37,6 +38,8 @@ export function searchCatalog(query: string, input: { work: WorkItem[]; conversa
   }
   for (const item of input.results) rows.push({ id: `result:${item.id}`, category: 'results', title: item.title, detail: `${item.stale ? '上次记录 · ' : ''}${item.stateLabel} · ${item.workspace || '未确认目录'}`, search: item.search, updatedAt: item.updatedAt, action: { kind: 'navigate', target: item.target } });
   for (const item of input.capabilities) rows.push({ id: `capability:${item.kind}:${item.sourceIdentity || item.id}`, category: 'capabilities', title: item.name, detail: [item.kindLabel || capabilityLabels[item.kind], item.source, item.status, item.version].filter(Boolean).join(' · '), search: [item.id, item.name, item.description, item.source, item.status, item.kindLabel || capabilityLabels[item.kind]].join(' '), action: { kind: 'navigate', target: item.target || { page: 'installed', kind: item.kind, assetId: item.id } } });
+  for (const app of input.applications ?? []) rows.push({ id: `application:${app.id}`, category: 'commands', title: app.name, detail: '打开插件应用',
+    search: [app.id, ...app.views.flatMap(view => [view.title, view.short_title])].join(' '), action: { kind: 'plugin', pluginId: app.id } });
   for (const field of settingsFieldMatches(needle)) rows.push({ id: `setting:${field.id}`, category: 'settings', title: field.label, detail: sectionLabels[field.key] || '设置', search: [field.label, ...field.terms].join(' '), action: { kind: 'setting', fieldId: field.id } });
   const score = (item: SearchEntry) => item.title.toLocaleLowerCase() === needle ? 0 : item.title.toLocaleLowerCase().startsWith(needle) ? 1 : 2;
   const categories = Object.keys(searchCategories);

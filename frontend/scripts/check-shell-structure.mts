@@ -128,8 +128,9 @@ assert.ok(!shell.includes('quick-access-bar') && !shell.includes('QuickAccessDia
 assert.ok(shell.includes('himind.quick-access.favorites') && shell.includes('migratePluginPins'), '旧收藏必须迁移');
 assert.ok(pluginPreferences.includes('himind.quick-access.usage'), '沿用既有使用记录');
 assert.ok(pluginPage.includes('搜索插件应用') && pluginPage.includes('SecondarySidebarPortal'), '应用目录可搜索并使用区域侧栏');
-assert.ok(pluginPage.includes('固定到导航栏') && pluginPage.includes('从导航栏移除'), '只有一套固定操作');
-assert.ok(pluginPage.includes('ContextMenuSurface'), '应用行保留右键及键盘路径');
+const pluginMenu = readFileSync(join(here, '..', 'src', 'components', 'PluginApplicationMenu.tsx'), 'utf8');
+assert.ok(pluginPage.includes('固定到导航栏') && pluginMenu.includes('从导航栏移除'), '应用目录共用插件级固定偏好');
+assert.ok(pluginPage.includes('event.shiftKey') && pluginPage.includes('F10') && pluginMenu.includes('ContextMenuSurface'), '应用行保留右键及键盘路径');
 // 桌面导航栏保持可操作。只有抽屉展开时，主导航才作为模态对话框接管焦点。
 assert.match(shell, /const \[navigationOpen, setNavigationOpen\]/, '产品页面共享主导航抽屉状态');
 assert.match(shell, /useModalFocus\(sidebarDrawer, drawerOpen/, '主导航抽屉必须接管并恢复键盘焦点');

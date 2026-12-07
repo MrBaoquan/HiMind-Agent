@@ -1,4 +1,4 @@
-import { useEffect, useId, useMemo, useState } from 'react';
+import { useContext, useEffect, useId, useMemo, useState } from 'react';
 import { ArrowUpRight, ChevronDown, Search, X } from 'lucide-react';
 import { ModalSurface } from './ModalSurface';
 import { BusyIndicator } from './BusyIndicator';
@@ -8,18 +8,25 @@ import { projectWork, type WorkItem } from '../work/model';
 import type { useResultCatalog } from '../work/useResultCatalog';
 import type { WorkspaceRegistrySnapshot } from '../services/agentApi';
 import './GlobalSearch.css';
+import { PluginApplicationContext } from './PluginApplicationContext';
 
-export function GlobalSearch({ work, registry, results, capabilities, issues = [], onAction, onClose }: { work: WorkItem[]; registry: WorkspaceRegistrySnapshot | null; results: ReturnType<typeof useResultCatalog>; capabilities: SearchCapability[]; issues?: string[]; onAction: (action: SearchAction) => void; onClose: () => void }) {
+export function GlobalSearch({ work, registry, results, capabilities, issues = [], onAction, onClose }: { work: WorkItem[]; registry: WorkspaceRegistrySnapshot | null; results: ReturnType<typeof useResultCatalog>; capabilities: SearchCapability[]; issues?: string[]; onAction: (action: Exclude<SearchAction, { kind: 'plugin' }>) => void; onClose: () => void }) {
+  const pluginApps = useContext(PluginApplicationContext);
   const [query, setQuery] = useState(''), [category, setCategory] = useState<SearchCategory | ''>('');
   const [limit, setLimit] = useState(50), [activeId, setActiveId] = useState('');
   const titleId = useId(), listId = useId();
   const conversations = useSearchConversations(query);
   const conversationMatches = useMemo(() => projectWork({ conversations: conversations.page, missions: [], activities: [], registry }), [conversations.page, registry]);
-  const entries = useMemo(() => searchCatalog(query, { work, registry, results: results.items, capabilities, conversationMatches }), [query, work, registry, results.items, capabilities, conversationMatches]);
+  const entries = useMemo(() => searchCatalog(query, { work, registry, results: results.items, capabilities, conversationMatches, applications: pluginApps?.applications }),
+    [query, work, registry, results.items, capabilities, conversationMatches, pluginApps?.applications]);
   const matching = entries.filter(item => !category || item.category === category), visible = matching.slice(0, limit);
   const activeIndex = Math.max(0, visible.findIndex(item => item.id === activeId));
   const active = visible[activeIndex];
-  const select = (action: SearchAction) => { onClose(); onAction(action); };
+  const select = (action: SearchAction) => {
+    onClose();
+    if (action.kind === 'plugin') pluginApps?.open(action.pluginId);
+    else onAction(action);
+  };
   useEffect(() => { setLimit(50); setActiveId(''); }, [query, category]);
   useEffect(() => { if (active) document.getElementById(`${listId}-${active.id}`)?.scrollIntoView({ block: 'nearest' }); }, [active?.id, listId]);
   const notices = [...issues, ...results.issues, conversations.page?.next_cursor ? `会话匹配已读取 ${conversations.page.sessions.length} / ${conversations.page.total} 项，可继续读取。` : '', conversations.page?.omitted ? `${conversations.page.omitted} 项会话已删除或不可用。` : ''].filter(Boolean);

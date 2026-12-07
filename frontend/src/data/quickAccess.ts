@@ -1,4 +1,5 @@
 import type { PluginQuickAccessView } from '../services/agentApi';
+import type { PluginApplicationDefaults } from '../pluginApplicationPreferences';
 
 /** Stable destination identity for favorites and usage counters. */
 export function quickAccessKey(view: PluginQuickAccessView) {
@@ -20,6 +21,24 @@ export function compareQuickViews(left: PluginQuickAccessView, right: PluginQuic
     || left.short_title.localeCompare(right.short_title, 'zh-CN')
     || left.plugin_name.localeCompare(right.plugin_name, 'zh-CN')
     || left.view_id.localeCompare(right.view_id);
+}
+
+export type PluginApplication = { id: string; name: string; views: PluginQuickAccessView[]; defaultView: PluginQuickAccessView };
+
+export function pluginApplications(views: readonly PluginQuickAccessView[], defaults: PluginApplicationDefaults): PluginApplication[] {
+  const groups = new Map<string, PluginQuickAccessView[]>();
+  for (const view of [...views].sort(compareQuickViews)) {
+    const group = groups.get(view.plugin_id) ?? [];
+    if (!group.some(item => item.view_id === view.view_id)) group.push(view);
+    groups.set(view.plugin_id, group);
+  }
+  return Array.from(groups, ([id, entries]) => ({
+    id, name: entries[0].plugin_name, views: entries,
+    defaultView: entries.find(view => view.view_id === defaults[id]?.view)
+      ?? entries.find(view => view.primary)
+      ?? entries.find(view => view.quick_access !== false)
+      ?? entries[0],
+  })).filter(app => app.views.some(view => view.quick_access !== false));
 }
 
 /**

@@ -29,7 +29,7 @@ const sections=()=>page.evaluate(()=>JSON.parse(localStorage.getItem('himind.nav
 const saveSection=async name=>{const dialog=page.getByRole('dialog',{name:/新建分区|重命名分区/});await dialog.getByLabel('分区名称',{exact:true}).fill(name);await dialog.getByRole('button',{name:'保存分区',exact:true}).click();};
 try{
  await page.goto(url,{timeout:120000,waitUntil:'domcontentloaded'});await message.waitFor();await row('section-child').waitFor();
- assert.equal(await rail.getByRole('button',{name:'工作流',exact:true}).count(),1);assert.equal(await rail.getByRole('button',{name:'能力与工具',exact:true}).count(),1);
+ assert.equal(await rail.getByRole('button',{name:'工作流',exact:true}).count(),1);assert.equal(await rail.getByRole('button',{name:'能力库',exact:true}).count(),1);
  await page.getByRole('button',{name:'更多入口',exact:true}).click();
  await page.getByRole('menuitemcheckbox',{name:'固定协作任务到导航栏',exact:true}).click();await page.keyboard.press('Escape');
  assert.equal(await rail.getByRole('button',{name:'协作任务',exact:true}).count(),1);assert.equal(await rail.getByRole('button',{name:'自动化',exact:true}).count(),0);
@@ -38,8 +38,8 @@ try{
  await rail.getByRole('button',{name:'协作任务',exact:true}).click({button:'right'});await page.getByRole('menuitem',{name:'从导航栏移除',exact:true}).click();assert.equal(await rail.getByRole('button',{name:'协作任务',exact:true}).count(),0);
  await page.getByRole('button',{name:'更多入口',exact:true}).click();await page.getByRole('menuitem',{name:'协作任务',exact:true}).waitFor();assert.equal(await page.getByRole('menuitem',{name:'工作流',exact:true}).count(),0);await shot('pins-more');await page.keyboard.press('Escape');
  await page.reload({timeout:120000});await message.waitFor();assert.equal(await rail.getByRole('button',{name:'自动化',exact:true}).count(),0);assert.equal(await message.inputValue(),'导航个性化不丢草稿');
- await page.getByRole('button',{name:'更多入口',exact:true}).click();await page.getByRole('menuitemcheckbox',{name:'从导航栏移除能力与工具',exact:true}).click();await page.getByRole('menuitemcheckbox',{name:'从导航栏移除插件应用',exact:true}).click();await page.keyboard.press('Escape');
- await page.reload({timeout:120000});await message.waitFor();assert.equal(await rail.locator('.global-rail-pins > button').count(),0);await rail.getByRole('button',{name:'更多入口',exact:true}).click();await page.getByRole('menuitemcheckbox',{name:'固定能力与工具到导航栏',exact:true}).click();await page.keyboard.press('Escape');
+ await page.getByRole('button',{name:'更多入口',exact:true}).click();await page.getByRole('menuitemcheckbox',{name:'从导航栏移除能力库',exact:true}).click();await page.getByRole('menuitemcheckbox',{name:'从导航栏移除插件应用',exact:true}).click();await page.keyboard.press('Escape');
+ await page.reload({timeout:120000});await message.waitFor();assert.equal(await rail.locator('.global-rail-pins > button').count(),0);await rail.getByRole('button',{name:'更多入口',exact:true}).click();await page.getByRole('menuitemcheckbox',{name:'固定能力库到导航栏',exact:true}).click();await page.keyboard.press('Escape');
 
  checks.push('default-pins-custom-pin-unpin-right-click-route-draft-and-reload');
  // Two browser windows share only local presentation preferences.
@@ -139,7 +139,7 @@ try{
  checks.push('all-business-pins-scroll-without-hiding-more-settings-or-account');
 
  const failure=await browser.newContext({viewport:{width:1280,height:820}}),failed=await failure.newPage();await failed.goto(url,{timeout:120000});await failed.getByRole('textbox',{name:'消息',exact:true}).waitFor();
- await failed.evaluate(()=>{Storage.prototype.setItem=()=>{throw Error('fixture storage unavailable')}});await failed.getByRole('button',{name:'更多入口',exact:true}).click();await failed.getByRole('menuitemcheckbox',{name:'从导航栏移除能力与工具',exact:true}).click();await failed.getByRole('status').filter({hasText:'暂时无法保存'}).waitFor();assert.equal(await failed.getByRole('complementary',{name:'全局导航',exact:true}).getByRole('button',{name:'能力与工具',exact:true}).count(),0);await failure.close();checks.push('storage-failure-keeps-current-pins-and-displays-retryable-feedback');
+ await failed.evaluate(()=>{Storage.prototype.setItem=()=>{throw Error('fixture storage unavailable')}});await failed.getByRole('button',{name:'更多入口',exact:true}).click();await failed.getByRole('menuitemcheckbox',{name:'从导航栏移除能力库',exact:true}).click();await failed.getByRole('status').filter({hasText:'暂时无法保存'}).waitFor();assert.equal(await failed.getByRole('complementary',{name:'全局导航',exact:true}).getByRole('button',{name:'能力库',exact:true}).count(),0);await failure.close();checks.push('storage-failure-keeps-current-pins-and-displays-retryable-feedback');
  assert.deepEqual(errors,[]);assert.deepEqual(hashes(),before);writeFileSync(resolve(runtime.directory,'result.json'),JSON.stringify({kind:'real-components-fixture-backend',checks,matrix,inputs:before,errors},null,2));console.log(JSON.stringify({passed:true,groups:checks.length,evidence:runtime.directory}));
 }catch(error){await shot('failure').catch(()=>{});writeFileSync(resolve(runtime.directory,'failure.json'),JSON.stringify({message:String(error),checks,errors},null,2));throw error;}
 finally{await browser.close();await server.close();}

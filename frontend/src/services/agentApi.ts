@@ -2637,6 +2637,7 @@ export type PluginViewContribution = {
     icon?: string;
     /** Whether this view should be exposed as a quick launch entry. */
     quick_access?: boolean;
+    primary?: boolean;
     /** Stable ordering hint within the quick-tools surface. */
     order?: number;
     location?: string;
@@ -2652,6 +2653,9 @@ export type PluginQuickAccessView = {
     title: string;
     short_title: string;
     icon: string;
+    plugin_icon?: ExtensionIconInfo | null;
+    primary?: boolean;
+    quick_access?: boolean;
     order: number;
 };
 
@@ -4771,6 +4775,6 @@ export const agentApi = {
     registerDevelopmentPlugin: () => invoke<string>('register_development_plugin'),
     unregisterDevelopmentPlugin: (pluginId: string) => invoke('unregister_development_plugin', { pluginId }),
     invokeDevelopmentPlugin: (pluginId: string, capabilityId: string, input: unknown) => invoke<DevelopmentInvocationResult>('invoke_development_plugin', { pluginId, capabilityId, input }),
-    openPluginView: (pluginId: string, viewId: string) => invoke('open_plugin_view', { pluginId, viewId }),
+    openPluginView: (pluginId: string, viewId: string) => invoke<void>('open_plugin_view', { pluginId, viewId }),
     createPluginViewShortcut: (pluginId: string, viewId: string, title: string) => invoke('create_plugin_view_shortcut', { pluginId, viewId, title }),
 };

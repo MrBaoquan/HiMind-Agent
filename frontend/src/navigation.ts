@@ -1,4 +1,4 @@
-import { BriefcaseBusiness, CalendarClock, FolderTree, Hammer, Library, ListTodo, MessageCircle, MessagesSquare, PanelsTopLeft, Store, Workflow, type LucideIcon } from 'lucide-react';
+import { BriefcaseBusiness, CalendarClock, Files, FolderTree, Hammer, Library, ListTodo, MessageCircle, MessagesSquare, PanelsTopLeft, Store, Workflow, type LucideIcon } from 'lucide-react';
 import type { NavigationTarget, PageKey } from './types';
 
 /**
@@ -37,7 +37,7 @@ export const navigationSections: NavigationSection[] = [
       { key: 'work', icon: BriefcaseBusiness, label: '最近工作', target: { page: 'work', workView: 'recent' } },
       { key: 'builtin-ai', icon: MessageCircle, label: '对话' },
       { key: 'tasks', icon: ListTodo, label: '协作任务', target: { page: 'tasks', taskView: 'missions' } },
-      { key: 'results', icon: Library, label: '交付物' },
+      { key: 'results', icon: Files, label: '交付物' },
       { key: 'personal-chat', icon: MessagesSquare, label: '微信' },
     ],
   },

@@ -1954,7 +1954,7 @@ function AgentApp() {
       for (const view of plugin.views || []) {
         // Missing location is treated as the historical/default navigation
         // location so older registry payloads remain discoverable.
-        if ((view.location || 'plugin_navigation') !== 'plugin_navigation' || view.quick_access === false) continue;
+        if ((view.location || 'plugin_navigation') !== 'plugin_navigation') continue;
         const title = view.title.trim();
         if (!title) continue;
         // A view title is usually the clearest compact label. The plugin name
@@ -1966,9 +1966,12 @@ function AgentApp() {
           plugin_name: plugin.name?.trim() || plugin.id,
           view_id: view.id,
           presentation: view.presentation,
+          primary: view.primary,
+          quick_access: view.quick_access,
           title,
           short_title: shortTitle,
           icon: view.icon?.trim() || 'app-window',
+          plugin_icon: plugin.icon,
           order: view.order ?? 0,
         });
       }
@@ -3234,10 +3237,7 @@ function AgentApp() {
       backLabel={sourceBackLabel}
       onOpenSettings={() => openSettingsWindow('settings')}
       onPluginViewError={error => notify('error',formatError(error,'打开插件应用失败'))}
-      onOpenPluginView={async (pluginId, viewId) => {
-        try { await agentApi.openPluginView(pluginId,viewId); notify('success','插件窗口已打开'); }
-        catch (error) { notify('error',formatError(error,'打开插件窗口失败')); throw error; }
-      }}
+      onOpenPluginView={agentApi.openPluginView}
       onOpenDashboard={() => run(agentApi.openDashboard)}
       onOpenBuiltinAi={() => { void openBuiltinAi(); }}
       onCheckUpdate={() => runUpdateOperation(agentApi.checkUpdate, result => result.available_version ? `发现新版本 v${result.available_version}` : '当前已是最新版本')}

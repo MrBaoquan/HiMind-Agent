@@ -7,7 +7,7 @@ import { useModalFocus } from './useModalFocus';
 import type { NavigationTarget, PageKey } from '../types';
 import { pageLabel, navigationSectionForPage } from '../navigation';
 import type { CurrentTaskStatus, DashboardIdentityStatus, PluginQuickAccessView } from '../services/agentApi';
-import { dedupeQuickAccessViews, quickAccessKey } from '../data/quickAccess';
+import { pluginApplications, quickAccessKey } from '../data/quickAccess';
 import { shortRunId, taskElapsedSeconds, taskTypeLabel } from '../pages/taskView';
 import { formatElapsedCn } from '../pages/workflowRunView';
 import { invoke } from '@tauri-apps/api/core';
@@ -22,8 +22,10 @@ import { Plus } from 'lucide-react';
 import './ConversationShell.css';
 import { SecondarySidebarContext, type SidebarRegion } from './SecondarySidebarContext';
 import { useNavigationPreference } from './useNavigationPreference';
-import { migratePluginPins, normalizePluginPins, normalizePluginUsage, PLUGIN_APP_PINS_KEY, PLUGIN_APP_USAGE_KEY } from '../pluginApplicationPreferences';
-import { pluginApplicationIcon } from './PluginApplicationIcon';
+import { migratePluginPins, normalizePluginDefaults, normalizePluginPins, normalizePluginUsage, PLUGIN_APP_DEFAULTS_KEY, PLUGIN_APP_PINS_KEY, PLUGIN_APP_USAGE_KEY } from '../pluginApplicationPreferences';
+import { PluginApplicationMark, pluginApplicationMarks } from './PluginApplicationMark';
+import { PluginApplicationMenu, pluginApplicationAnchor, type PluginApplicationAnchor, type PluginApplicationPreference } from './PluginApplicationMenu';
+import { PluginApplicationContext } from './PluginApplicationContext';
 import { PluginApplicationsPage } from '../pages/PluginApplicationsPage';
 import { pluginViewHost, type PluginViewState } from '../services/pluginViewHost';
 import './SecondaryWorkspace.css';
@@ -90,7 +92,7 @@ type ShellProps = {
 
 
 
-function AppMenuBar({ currentPage, inboxCount, inboxComplete = true, agentVersion, updateBusy, dashboardEnabled, currentTask, activeRunCount, drawerOpen, sidebarTrigger, onToggleSidebar, onNavigate, onBack, backLabel, onOpenSearch, onOpenDashboard, onOpenBuiltinAi, onCheckUpdate, onOpenAgentDirectory, onQuit }: Pick<ShellProps, 'currentPage' | 'inboxComplete' | 'agentVersion' | 'updateBusy' | 'dashboardEnabled' | 'currentTask' | 'activeRunCount' | 'onNavigate' | 'onBack' | 'backLabel' | 'onOpenSearch' | 'onOpenDashboard' | 'onOpenBuiltinAi' | 'onCheckUpdate' | 'onOpenAgentDirectory' | 'onQuit'> & { inboxCount: number; drawerOpen: boolean; sidebarTrigger: RefObject<HTMLButtonElement | null>; onToggleSidebar: () => void }) {
+function AppMenuBar({ currentPage, inboxCount, inboxComplete = true, agentVersion, updateBusy, dashboardEnabled, currentTask, activeRunCount, drawerOpen, sidebarLabel, sidebarTrigger, onToggleSidebar, onNavigate, onBack, backLabel, onOpenSearch, onOpenDashboard, onOpenBuiltinAi, onCheckUpdate, onOpenAgentDirectory, onQuit }: Pick<ShellProps, 'currentPage' | 'inboxComplete' | 'agentVersion' | 'updateBusy' | 'dashboardEnabled' | 'currentTask' | 'activeRunCount' | 'onNavigate' | 'onBack' | 'backLabel' | 'onOpenSearch' | 'onOpenDashboard' | 'onOpenBuiltinAi' | 'onCheckUpdate' | 'onOpenAgentDirectory' | 'onQuit'> & { inboxCount: number; drawerOpen: boolean; sidebarLabel?: string; sidebarTrigger: RefObject<HTMLButtonElement | null>; onToggleSidebar: () => void }) {
   const [aboutOpen, setAboutOpen] = useState(false);
   const menuBarRef = useRef<HTMLDivElement>(null);
 
@@ -147,10 +149,11 @@ function AppMenuBar({ currentPage, inboxCount, inboxComplete = true, agentVersio
           type="button"
           ref={sidebarTrigger}
           className="app-sidebar-toggle"
-          title="主导航"
+          title={sidebarLabel ? `${drawerOpen ? '隐藏' : '显示'}${sidebarLabel}` : '此页面没有侧栏'}
           aria-label="主导航"
-          aria-controls="shell-sidebar"
-          aria-expanded={drawerOpen}
+          aria-controls={sidebarLabel ? 'shell-sidebar' : undefined}
+          aria-expanded={sidebarLabel ? drawerOpen : undefined}
+          disabled={!sidebarLabel}
           onClick={onToggleSidebar}
         >
           <PanelLeft size={18} aria-hidden="true" />
@@ -239,30 +242,96 @@ export function Shell({ currentPage, approvalCount, workflowApprovalCount, inbox
   const [secondaryHost,setSecondaryHost] = useState<HTMLDivElement | null>(null);
   const { value: pluginPins, update: updatePluginPins, error: pluginPinError } = useNavigationPreference(PLUGIN_APP_PINS_KEY,normalizePluginPins);
   const { value: pluginUsage, update: updatePluginUsage } = useNavigationPreference(PLUGIN_APP_USAGE_KEY,normalizePluginUsage);
-  const pluginViews = useMemo(() => dedupeQuickAccessViews(quickPluginViews),[quickPluginViews]);
-  const [pluginViewState,setPluginViewState] = useState<PluginViewState | null>(null);
+  const { value: pluginDefaults, update: updatePluginDefaults, error: pluginDefaultError } = useNavigationPreference(PLUGIN_APP_DEFAULTS_KEY, normalizePluginDefaults);
+  const applications = useMemo(() => pluginApplications(quickPluginViews, pluginDefaults), [quickPluginViews, pluginDefaults]);
+  const marks = useMemo(() => pluginApplicationMarks(applications), [applications]);
+  const [pluginViewState, setPluginViewState] = useState<PluginViewState | null>(null);
+  const [selectedPlugin, setSelectedPlugin] = useState('');
+  const [pluginDetails, setPluginDetails] = useState(false);
+  const [pluginOpenError, setPluginOpenError] = useState('');
+  const [pluginMenu, setPluginMenu] = useState<PluginApplicationAnchor | null>(null);
+  const pluginMenuApp = applications.find(app => app.id === pluginMenu?.id);
+  const pluginNavigation = useRef({ onNavigate, currentPage });
+  pluginNavigation.current = { onNavigate, currentPage };
+  const openingPlugin = useRef<{ key: string; promise: Promise<void> } | null>(null);
+  const enterPluginRegion = () => {
+    const current = pluginNavigation.current;
+    if (current.currentPage !== 'plugin-apps') current.onNavigate({ page: 'plugin-apps', navigation: 'push' });
+  };
+  const updatePluginView = (id: string, next: PluginViewState | null) => {
+    setPluginViewState(current => current?.instance_id === id ? next : current);
+  };
   useEffect(() => {
     let disposed = false;
-    const stop = listen<PluginViewState>('plugin-view-host-activate',event => {
-      setPluginViewState(event.payload); onNavigate({page:'plugin-apps'});
-    }).catch(() => () => {});
-    void stop.then(unlisten => { if (disposed) unlisten(); });
-    return () => { disposed = true; void stop.then(unlisten => unlisten()); };
-  },[onNavigate]);
-  useEffect(() => {
-    try { if (localStorage.getItem(PLUGIN_APP_PINS_KEY) === null) updatePluginPins(migratePluginPins(JSON.parse(localStorage.getItem('himind.quick-access.favorites') || '[]'),JSON.parse(localStorage.getItem('himind.quick-access.hidden') || '[]'))); } catch { /* existing preferences remain available */ }
+    const stop = Promise.all([
+      listen<PluginViewState>('plugin-view-host-activate', ({ payload }) => {
+        if (disposed) return;
+        setPluginViewState(payload); setSelectedPlugin(payload.plugin_id); setPluginDetails(false); enterPluginRegion();
+      }).catch(() => () => {}),
+      listen<PluginViewState>('plugin-view-host-changed', ({ payload }) => {
+        if (!disposed) updatePluginView(payload.instance_id, payload.closed ? null : payload);
+      }).catch(() => () => {}),
+    ]);
+    return () => { disposed = true; void stop.then(listeners => listeners.forEach(unlisten => unlisten())); };
   }, []);
-  const togglePluginPin = (view: PluginQuickAccessView) => { const key = quickAccessKey(view); updatePluginPins(current => current.includes(key) ? current.filter(item => item !== key) : [...current,key]); };
-  const openPluginApplication = async (view: PluginQuickAccessView) => {
-    if (view.presentation) {
-      try {
-        const state = await pluginViewHost({action:'open',plugin_id:view.plugin_id,view_id:view.view_id});
-        setPluginViewState(state);
-        if (state.presentation === 'embedded') onNavigate({page:'plugin-apps'});
-      } catch (error) { onPluginViewError?.(error); throw error; }
-    } else await onOpenPluginView(view.plugin_id,view.view_id);
+  useEffect(() => { setPluginMenu(null); }, [currentPage]);
+  useEffect(() => {
+    try {
+      const stored = localStorage.getItem(PLUGIN_APP_PINS_KEY);
+      if (stored === null) {
+        updatePluginPins(migratePluginPins(JSON.parse(localStorage.getItem('himind.quick-access.favorites') || '[]'),
+          JSON.parse(localStorage.getItem('himind.quick-access.hidden') || '[]')));
+      } else {
+        const keys = JSON.parse(stored), normalized = normalizePluginPins(keys);
+        if (JSON.stringify(keys) !== JSON.stringify(normalized)) updatePluginPins(normalized);
+      }
+    } catch { /* existing preferences remain available */ }
+  }, []);
+  const togglePluginPin = (id: string) => updatePluginPins(current => current.includes(id) ? current.filter(item => item !== id) : [...current, id]);
+  const setPluginPreference = (id: string, updates: PluginApplicationPreference) =>
+    updatePluginDefaults(current => ({ ...current, [id]: { ...current[id], ...updates } }));
+  const showPluginDetails = (id: string) => {
+    closeNavigation(); setSelectedPlugin(id); setPluginDetails(true); setPluginOpenError(''); enterPluginRegion();
+  };
+  const openPluginApplication = (view: PluginQuickAccessView) => {
     const key = quickAccessKey(view);
-    updatePluginUsage(current => ({...current,[key]:{count:Math.min((current[key]?.count || 0) + 1,9999),lastUsed:Date.now()}}));
+    if (openingPlugin.current?.key === key) return openingPlugin.current.promise;
+    const source = currentPage;
+    setPluginOpenError('');
+    if (source === 'plugin-apps') { setSelectedPlugin(view.plugin_id); setPluginDetails(false); }
+    const promise = (async () => {
+      await Promise.resolve();
+      try {
+        if (view.presentation) {
+          const state = await pluginViewHost({ action: 'open', plugin_id: view.plugin_id, view_id: view.view_id,
+            initial_presentation: pluginDefaults[view.plugin_id]?.mode ?? 'embedded' });
+          if (openingPlugin.current?.key === key && pluginNavigation.current.currentPage === source) {
+            if (state.presentation === 'embedded' || source === 'plugin-apps') {
+              setSelectedPlugin(view.plugin_id); setPluginViewState(state); setPluginDetails(false);
+            }
+            if (state.presentation === 'embedded') enterPluginRegion();
+          }
+        } else {
+          await onOpenPluginView(view.plugin_id, view.view_id);
+          if (source === 'plugin-apps' && openingPlugin.current?.key === key) setPluginDetails(true);
+        }
+        const id = view.plugin_id;
+        updatePluginUsage(current => ({ ...current, [id]: { count: Math.min((current[id]?.count ?? 0) + 1, 9999), lastUsed: Date.now() } }));
+      } catch (error) {
+        if (openingPlugin.current?.key !== key) throw error;
+        if (source === 'plugin-apps') setPluginOpenError('应用未打开，请重试。');
+        else onPluginViewError?.(error);
+        throw error;
+      } finally {
+        if (openingPlugin.current?.key === key) openingPlugin.current = null;
+      }
+    })();
+    openingPlugin.current = { key, promise };
+    return promise;
+  };
+  const openPluginById = (id: string) => {
+    const app = applications.find(app => app.id === id);
+    if (app) void openPluginApplication(app.defaultView).catch(() => {});
   };
   const [wideNavigation, setWideNavigation] = useState(() => window.matchMedia('(min-width: 900px)').matches);
   useEffect(() => {
@@ -379,13 +448,13 @@ export function Shell({ currentPage, approvalCount, workflowApprovalCount, inbox
   const accountInitial = dashboardEnabled && identity?.authorized ? (identity.user_name || '').trim().slice(0, 1) : '';
 
   return (
+    <PluginApplicationContext.Provider value={{ applications, open: openPluginById }}>
     <SecondarySidebarContext.Provider value={{ host: secondaryHost, region, visible: sidebarVisible, close: closeNavigation }}>
     <ConversationSidebarContext.Provider value={{ host: conversationSidebarHost, visible: conversationMode && sidebarVisible, onToolsOpen: setToolsOpen,
       activate: keepSidebar => { onNavigate('builtin-ai'); if (!keepSidebar) closeNavigation(); } }}>
     <div ref={sidebar.host} className={`shell product-workspace codex-workspace${conversationMode ? ' conversation-shell' : ''}${region ? ' has-region-workspace' : ''}${collapsed ? ' is-sidebar-collapsed' : ''}`}
       style={{ '--main-sidebar-width': `${sidebar.width}px` } as CSSProperties}>
-      <AppMenuBar currentPage={currentPage} inboxCount={approvalCount + workflowApprovalCount} inboxComplete={inboxComplete} agentVersion={agentVersion} updateBusy={updateBusy} dashboardEnabled={dashboardEnabled} currentTask={currentTask} activeRunCount={activeRunCount} drawerOpen={sidebarVisible} sidebarTrigger={sidebarTrigger} onToggleSidebar={() => {
-        if (!hasSidebar) { onNavigate('builtin-ai'); closeNavigation(); return; }
+      <AppMenuBar currentPage={currentPage} inboxCount={approvalCount + workflowApprovalCount} inboxComplete={inboxComplete} agentVersion={agentVersion} updateBusy={updateBusy} dashboardEnabled={dashboardEnabled} currentTask={currentTask} activeRunCount={activeRunCount} drawerOpen={sidebarVisible} sidebarLabel={hasSidebar ? sidebarLabel : undefined} sidebarTrigger={sidebarTrigger} onToggleSidebar={() => {
         if (conversationMode && toolsNeedSpace) {
           if (drawerOpen) closeNavigation(); else setNavigationOpen(true);
         } else if (wideNavigation) {
@@ -403,7 +472,13 @@ export function Shell({ currentPage, approvalCount, workflowApprovalCount, inbox
       }} onNavigate={onNavigate} onBack={onBack} backLabel={backLabel} onOpenSearch={onOpenSearch} onOpenDashboard={onOpenDashboard} onOpenBuiltinAi={onOpenBuiltinAi} onCheckUpdate={onCheckUpdate} onOpenAgentDirectory={onOpenAgentDirectory} onQuit={onQuit} />
       <div className={`shell-body${drawerOpen && wideNavigation ? ' product-drawer-over-rail' : ''}`}>
         <GlobalNavigationRail currentPage={currentPage} dashboardEnabled={dashboardEnabled} inert={drawerOpen}
-          pluginPins={pluginPins.flatMap(key => { const view = pluginViews.find(view => quickAccessKey(view) === key); return view ? [{key,label:`${view.plugin_name} · ${view.title}`,icon:pluginApplicationIcon(view.icon),onOpen:() => { void openPluginApplication(view).catch(() => {}); },onRemove:() => togglePluginPin(view)}] : []; })}
+          pluginPins={pluginPins.flatMap(id => {
+            const app = applications.find(app => app.id === id);
+            if (!app) return [];
+            return [{ key: id, label: app.name, icon: <PluginApplicationMark mark={marks.get(id)!} />,
+              active: currentPage === 'plugin-apps' && selectedPlugin === id,
+              open: () => openPluginById(id), menu: (trigger: HTMLElement) => setPluginMenu(pluginApplicationAnchor(id, trigger)) }];
+          })}
           onNavigate={target => { onNavigate(target); closeNavigation(); }}>
         <div className="sidebar-footer global-rail-footer" ref={accountMenuRef}>
           <div className="global-rail-divider" role="separator" />
@@ -459,7 +534,11 @@ export function Shell({ currentPage, approvalCount, workflowApprovalCount, inbox
               {section.items.filter(item => !item.visibleIf || item.visibleIf({ dashboardEnabled })).map(item => <button type="button" key={item.key} className={currentPage === item.key ? 'active' : ''} aria-current={currentPage === item.key ? 'page' : undefined} onClick={() => onNavigate(item.target || item.key)}>{item.label}{item.badgeKey === 'inbox' && approvalCount + workflowApprovalCount > 0 ? ` (${approvalCount + workflowApprovalCount})` : ''}</button>)}
             </nav> : null}
           <div className="main-content" ref={contentRef}>
-            <PluginApplicationsPage active={currentPage === 'plugin-apps'} views={pluginViews} pins={pluginPins} usage={pluginUsage} error={pluginPinError} onTogglePin={togglePluginPin} onOpen={openPluginApplication} live={pluginViewState} onState={setPluginViewState} />
+            <PluginApplicationsPage active={currentPage === 'plugin-apps'} suspendView={drawerOpen || Boolean(pluginMenu)}
+              applications={applications} marks={marks} pins={pluginPins} usage={pluginUsage} defaults={pluginDefaults}
+              error={pluginPinError || pluginDefaultError} selectedId={selectedPlugin} details={pluginDetails} openError={pluginOpenError}
+              onMenu={setPluginMenu} onDetails={showPluginDetails} onTogglePin={togglePluginPin} onPreference={setPluginPreference}
+              onOpen={openPluginApplication} live={pluginViewState} onState={updatePluginView} />
             {currentPage === 'builtin-ai' ? null : dashboardEnabled && currentTask ? (
               <button type="button" className="current-task-strip" onClick={() => onNavigate('tasks')} title="查看我的任务">
                 <BusyIndicator size={15} />
@@ -483,8 +562,20 @@ export function Shell({ currentPage, approvalCount, workflowApprovalCount, inbox
           </div>
         </main>
       </div>
+      {pluginMenu && pluginMenuApp ? <PluginApplicationMenu key={pluginMenuApp.id} app={pluginMenuApp} anchor={pluginMenu}
+        pinned={pluginPins.includes(pluginMenuApp.id)} preference={pluginDefaults[pluginMenuApp.id]}
+        onOpen={view => { closeNavigation(); void openPluginApplication(view).catch(() => {}); }}
+        onDetails={() => showPluginDetails(pluginMenuApp.id)}
+        onTogglePin={() => {
+          togglePluginPin(pluginMenuApp.id);
+          if (pluginMenu.trigger.closest('.global-rail-plugin-pins')) {
+            pluginMenu.trigger.closest('.global-navigation-rail')?.querySelector<HTMLButtonElement>('.main-more-menu > button')?.focus();
+          }
+        }}
+        onPreference={value => setPluginPreference(pluginMenuApp.id, value)} onClose={() => setPluginMenu(null)} /> : null}
     </div>
     </ConversationSidebarContext.Provider>
     </SecondarySidebarContext.Provider>
+    </PluginApplicationContext.Provider>
   );
 }

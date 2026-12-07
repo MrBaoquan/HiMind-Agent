@@ -1,16 +1,18 @@
 import React, {useState} from 'react';
 import {createRoot} from 'react-dom/client';
-import {PluginApplicationsPage} from '../../src/pages/PluginApplicationsPage';
+import {PluginViewSurface} from '../../src/pages/PluginViewSurface';
 import {Shell} from '../../src/components/Shell';
 import type {PluginViewState} from '../../src/services/pluginViewHost';
 import '../../styles.css';
 import '../../src/components/SecondaryWorkspace.css';
 
 const callbacks = new Map(), events = new Map(); let sequence = 0;
-let state: PluginViewState = {plugin_id:'com.himind.work-log',view_id:'work-log.timeline',instance_id:'native-fixture',presentation:location.search.includes('detached')?'detached':'embedded',visible:true,dirty:false,closed:false,supported:['embedded','detached']};
-const view={plugin_id:state.plugin_id,plugin_name:'工作日志',view_id:state.view_id,title:'工作日志',short_title:'工作日志',icon:'notebook',order:0,presentation:{default:'embedded' as const}};
+const requestedDetached = location.search.includes('detached');
+let state: PluginViewState = {plugin_id:'com.himind.work-log',view_id:'work-log.timeline',instance_id:'native-fixture',presentation:requestedDetached?'detached':'embedded',visible:true,dirty:false,closed:false,supported:['embedded','detached']};
+let opened = requestedDetached;
+const view={plugin_id:state.plugin_id,plugin_name:'工作日志',view_id:state.view_id,title:'工作日志',short_title:'工作日志',icon:'notebook',order:0,presentation:{default:'detached' as const}};
 const fullShell=location.search.includes('full-shell');
-if(fullShell)localStorage.setItem('himind.plugin-applications.pins.v1',JSON.stringify([view.plugin_id+':'+view.view_id]));
+if(fullShell && !localStorage.getItem('himind.plugin-applications.pins.v1'))localStorage.setItem('himind.plugin-applications.pins.v1',JSON.stringify([view.plugin_id+':'+view.view_id]));
 Object.assign(window, {__requests:[],__state:state,__TAURI_EVENT_PLUGIN_INTERNALS__:{unregisterListener(){}},__TAURI_INTERNALS__:{
   transformCallback:fn => {const id=++sequence;callbacks.set(id,fn);return id;},
   invoke:async(command,args) => {
@@ -19,10 +21,14 @@ Object.assign(window, {__requests:[],__state:state,__TAURI_EVENT_PLUGIN_INTERNAL
     if(command!=='plugin_view_host')throw Error('Unexpected fixture command '+command);
     const request=args.request;window.__requests.push(request);
     if(window.__reject)throw Error('PLUGIN_VIEW_BUSY');
+    if(request.action==='open' && !opened){
+      opened=true;
+      state={...state,instance_id:'native-fixture-'+sequence++,presentation:request.initial_presentation ?? 'detached',visible:false,closed:false};
+    }
     if(request.action==='detach')state={...state,presentation:'detached',visible:true};
     if(request.action==='attach')state={...state,presentation:'embedded',visible:false};
     if(request.action==='place')state={...state,visible:!!request.bounds};
-    if(request.action==='close')state={...state,closed:true,visible:false};
+    if(request.action==='close'){state={...state,closed:true,visible:false};opened=false;}
     window.__state=state;return {...state};
   },
 }});
@@ -37,7 +43,7 @@ function Fixture(){
   }
   return <main style={{position:'fixed',inset:0,display:'flex',flexDirection:'column',background:'var(--bg)'}}>
     <nav style={{height:48,display:'flex',gap:8,flexShrink:0}}><button onClick={()=>setActive(value=>!value)}>切换区域</button><button onClick={()=>setOverlay(true)}>测试弹层</button></nav>
-    <PluginApplicationsPage active={active} views={[{plugin_id:state.plugin_id,plugin_name:'工作日志',view_id:state.view_id,title:'工作日志',short_title:'工作日志',icon:'notebook',order:0,presentation:{default:'embedded'}}]} pins={[]} usage={{}} error="" onTogglePin={()=>{}} onOpen={async()=>setLive(state)} live={live} onState={setLive}/>
+    {live ? <PluginViewSurface state={live} active={active} onState={setLive} onClosed={()=>setLive(null)} /> : null}
     {overlay?<section role="dialog" aria-label="测试弹层" style={{position:'fixed',inset:'25%',background:'var(--surface)',zIndex:10}}><button onClick={()=>setOverlay(false)}>完成</button></section>:null}
   </main>;
 }

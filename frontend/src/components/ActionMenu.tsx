@@ -128,7 +128,7 @@ export function ActionMenu({ label, icon, title, variant = 'default', disabled =
           ref={panelRef}
           className={['action-menu-panel', panelClassName].filter(Boolean).join(' ')}
           role="menu"
-          style={position ? { top: position.top, left: position.left } : { top: -9999, left: -9999, visibility: 'hidden' }}
+          style={position ? { top: position.top, left: position.left, maxHeight: position.maxHeight } : { top: -9999, left: -9999, visibility: 'hidden' }}
         >
           {children(close)}
         </div>

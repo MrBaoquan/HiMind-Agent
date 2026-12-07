@@ -10,7 +10,7 @@ import {createRuntime} from './remediation/service-ui-runtime.mjs';
 const root=resolve(dirname(fileURLToPath(import.meta.url)),'..'),runtime=createRuntime('unified-workspace',{shortTemporary:true});
 const inputs=['src/components/Shell.tsx','src/components/GlobalNavigationRail.tsx','src/components/SecondarySidebarContext.tsx','src/components/SecondaryWorkspace.css','src/components/WorkflowSplitView.tsx','src/components/RetainedRegionPages.tsx','src/components/PluginApplicationIcon.ts','src/components/useNavigationPreference.ts','src/pages/PluginApplicationsPage.tsx','src/pluginApplicationPreferences.ts','src/pages/WorkflowsPage.tsx','src/pages/SchedulesPage.tsx','src/navigation.ts','src/navigationPreferences.ts','src/main.tsx','scripts/fixtures/desktop-ui.fixture.tsx','scripts/check-unified-workspace.browser.mjs'];
 inputs.push(...["src/components/SecondarySidebarContext.tsx","src/components/SecondaryWorkspace.css","src/components/RetainedRegionPages.tsx","src/components/PluginApplicationIcon.ts","src/components/WorkflowSplitView.tsx","src/pages/PluginApplicationsPage.tsx","src/pluginApplicationPreferences.ts","src/navigation.ts","src/pages/WorkflowsPage.tsx","src/pages/SchedulesPage.tsx","src/pages/ScheduleAuthorizationPanel.tsx","src/work/viewContext.ts"].filter(path => !inputs.includes(path)));
-inputs.push('src/components/useModalFocus.ts');
+inputs.push('src/components/useModalFocus.ts','src/components/PluginApplicationMark.tsx','src/components/PluginApplicationMenu.tsx','src/data/quickAccess.ts');
 const hashes=()=>Object.fromEntries(inputs.map(path=>[path,createHash('sha256').update(readFileSync(resolve(root,path))).digest('hex')]));
 const before=hashes(),checks=[],geometry=[],errors=[];
 const server=await createServer({root,configFile:false,cacheDir:runtime.cache,plugins:[react()],server:{host:'127.0.0.1',port:0,hmr:false}});await server.listen();
@@ -28,11 +28,11 @@ const measure=async label=>{
  geometry.push({label,...box,divider});
 };
 try{
- await context.addInitScript(()=>{localStorage.setItem('himind.quick-access.favorites',JSON.stringify(['fixture.plugin.0:main','fixture.plugin.1:main']));localStorage.setItem('himind.quick-access.hidden',JSON.stringify(['fixture.plugin.1:main']));});
+ await context.addInitScript(()=>{localStorage.setItem('himind.quick-access.favorites',JSON.stringify(['fixture.plugin.0:main','fixture.plugin.0:reports','fixture.plugin.1:main']));localStorage.setItem('himind.quick-access.hidden',JSON.stringify(['fixture.plugin.1:main']));});
  await page.goto(url,{timeout:120000,waitUntil:'domcontentloaded'});await sidebar().locator('.workflow-list-item').first().waitFor();
- await page.waitForFunction(()=>localStorage.getItem('himind.plugin-applications.pins.v1')==='["fixture.plugin.0:main"]');
+ await page.waitForFunction(()=>localStorage.getItem('himind.plugin-applications.pins.v1')==='["fixture.plugin.0"]');
  assert.equal(await page.locator('.quick-access-bar,.quick-access-dialog').count(),0);assert.equal(await page.getByRole('button',{name:'打开全部工具并搜索',exact:true}).count(),0);
- await rail().getByRole('button',{name:'插件 0 · 发布工具',exact:true}).click();assert.deepEqual(await page.evaluate(()=>JSON.parse(sessionStorage.getItem('fixture-opened-plugin'))),{plugin:'fixture.plugin.0',view:'main'});
+ await rail().getByRole('button',{name:'插件 0',exact:true}).click();assert.deepEqual(await page.evaluate(()=>JSON.parse(sessionStorage.getItem('fixture-opened-plugin'))),{plugin:'fixture.plugin.0',view:'reports'});
  checks.push('legacy-favorites-migrate-once-excluding-hidden-and-direct-pin-opens-existing-plugin-destination');
  await measure('workflow-desktop');await shot('workflow-desktop');
  assert.equal(await page.locator('.main .workflow-list-panel').count(),0);
@@ -50,11 +50,18 @@ try{
  await page.getByRole('button',{name:'主导航',exact:true}).click();assert.equal(await sidebar().isVisible(),false);await goto('工作流');assert.equal(await sidebar().isVisible(),true);await goto('定时任务');assert.equal(await sidebar().isVisible(),false);await page.getByRole('button',{name:'主导航',exact:true}).click();
  checks.push('sidebar-collapse-is-independent-per-region');
  await goto('插件应用');await sidebar().getByRole('searchbox',{name:'搜索插件应用',exact:true}).waitFor();
- await sidebar().getByRole('searchbox',{name:'搜索插件应用',exact:true}).fill('交付检查');await sidebar().locator('[data-plugin-application="fixture.plugin.1:main"] > button').first().click();
- await page.getByRole('button',{name:'固定到导航栏',exact:true}).click();await rail().getByRole('button',{name:'插件 1 · 交付检查',exact:true}).waitFor();
- await rail().getByRole('button',{name:'插件 1 · 交付检查',exact:true}).press('Shift+F10');await page.getByRole('menuitem',{name:'从导航栏移除',exact:true}).click();
- assert.equal(await rail().getByRole('button',{name:'插件 1 · 交付检查',exact:true}).count(),0);assert.equal(await sidebar().locator('[data-plugin-application="fixture.plugin.1:main"]').count(),1);
- await page.getByRole('button',{name:'打开应用',exact:true}).click();assert.deepEqual(await page.evaluate(()=>JSON.parse(sessionStorage.getItem('fixture-opened-plugin'))),{plugin:'fixture.plugin.1',view:'main'});
+ assert.equal(await sidebar().locator('[data-plugin-application="fixture.plugin.0"]').count(),1);
+ await sidebar().locator('[data-plugin-application="fixture.plugin.0"] > button').first().press('Shift+F10');
+ await page.getByRole('menuitem',{name:'默认视图',exact:true}).click();
+ await page.getByRole('menuitem',{name:'只读明细',exact:true}).click();
+ await rail().getByRole('button',{name:'插件 0',exact:true}).click();
+ await page.waitForFunction(()=>JSON.parse(sessionStorage.getItem('fixture-opened-plugin'))?.view==='details');
+ checks.push('application-single-row-explicit-default-overrides-declared-primary-including-secondary-view');
+ await sidebar().getByRole('searchbox',{name:'搜索插件应用',exact:true}).fill('交付检查');await sidebar().locator('[data-plugin-application="fixture.plugin.1"] > button').first().click();
+ await page.getByRole('button',{name:'固定到导航栏',exact:true}).click();await rail().getByRole('button',{name:'插件 1',exact:true}).waitFor();
+ await rail().getByRole('button',{name:'插件 1',exact:true}).press('Shift+F10');await page.getByRole('menuitem',{name:'从导航栏移除',exact:true}).click();
+ assert.equal(await rail().getByRole('button',{name:'插件 1',exact:true}).count(),0);assert.equal(await sidebar().locator('[data-plugin-application="fixture.plugin.1"]').count(),1);
+ await page.getByRole('button',{name:'打开应用',exact:true}).click();await page.waitForFunction(()=>JSON.parse(sessionStorage.getItem('fixture-opened-plugin'))?.plugin==='fixture.plugin.1');assert.deepEqual(await page.evaluate(()=>JSON.parse(sessionStorage.getItem('fixture-opened-plugin'))),{plugin:'fixture.plugin.1',view:'main'});
  const previousUsage=await page.evaluate(()=>localStorage.getItem('himind.quick-access.usage'));await page.evaluate(()=>sessionStorage.setItem('fixture-plugin-open-fails','true'));
  await page.getByRole('button',{name:'打开应用',exact:true}).click();await page.getByRole('status').filter({hasText:'应用未打开，请重试。'}).waitFor();assert.equal(await page.evaluate(()=>localStorage.getItem('himind.quick-access.usage')),previousUsage);await page.evaluate(()=>sessionStorage.removeItem('fixture-plugin-open-fails'));
  checks.push('failed-plugin-open-keeps-retry-and-does-not-record-successful-usage');
@@ -62,7 +69,7 @@ try{
  checks.push('plugin-search-selection-open-and-pin-removal-keep-application-accessible');
  await sidebar().getByRole('searchbox',{name:'搜索插件应用',exact:true}).fill('no-match');await sidebar().getByText('没有匹配的应用',{exact:true}).waitFor();await sidebar().getByRole('searchbox',{name:'搜索插件应用',exact:true}).fill('');
  await page.reload({timeout:120000});await sidebar().locator('.workflow-list-item').first().waitFor();
- assert.equal(await rail().getByRole('button',{name:'插件 1 · 交付检查',exact:true}).count(),0);assert.equal(await rail().getByRole('button',{name:'插件 0 · 发布工具',exact:true}).count(),1);
+ assert.equal(await rail().getByRole('button',{name:'插件 1',exact:true}).count(),0);assert.equal(await rail().getByRole('button',{name:'插件 0',exact:true}).count(),1);
  checks.push('explicit-pin-removal-survives-reload-without-remigrating-legacy-favorites');
  for(const width of [1024,900,760,420,360,320]){
   await page.setViewportSize({width,height:760});
@@ -70,7 +77,7 @@ try{
    await goto(label);if(width<900){assert.equal(await sidebar().isVisible(),false);await page.getByRole('button',{name:'主导航',exact:true}).click();await sidebar().waitFor({state:'visible'});}
    await measure(label+'-'+width);if(width===360)await shot(label+'-360');
    if(width===360&&label==='插件应用'){
-    const row=sidebar().locator('[data-plugin-application="fixture.plugin.0:main"] > button').first();await row.press('Shift+F10');await page.getByRole('menuitem',{name:'打开应用',exact:true}).waitFor();await page.keyboard.press('Escape');assert.equal(await sidebar().isVisible(),true);assert.equal(await row.evaluate(n=>n===document.activeElement),true);
+    const row=sidebar().locator('[data-plugin-application="fixture.plugin.0"] > button').first();await row.press('Shift+F10');await page.getByRole('menuitem',{name:'打开应用',exact:true}).waitFor();await page.keyboard.press('Escape');assert.equal(await sidebar().isVisible(),true);assert.equal(await row.evaluate(n=>n===document.activeElement),true);
    }
    if(width<900){await page.keyboard.press('Escape');assert.equal(await sidebar().isVisible(),false);assert.equal(await page.getByRole('button',{name:'主导航',exact:true}).evaluate(n=>n===document.activeElement),true);if(width===360)await shot(label+'-content-360');}
   }
@@ -83,13 +90,14 @@ try{
  }
  checks.push('three-visual-styles-in-both-color-modes-share-layout');
  const other=await context.newPage();await other.goto(url,{timeout:120000});await other.locator('#shell-sidebar .workflow-list-item').first().waitFor();
- await goto('插件应用');await sidebar().locator('[data-plugin-application="fixture.plugin.1:main"] > button').first().click();await page.getByRole('button',{name:'固定到导航栏',exact:true}).click();await other.getByRole('complementary',{name:'全局导航',exact:true}).getByRole('button',{name:'插件 1 · 交付检查',exact:true}).waitFor();await other.close();
+ await goto('插件应用');await sidebar().locator('[data-plugin-application="fixture.plugin.1"] > button').first().click();await page.getByRole('button',{name:'固定到导航栏',exact:true}).click();await other.getByRole('complementary',{name:'全局导航',exact:true}).getByRole('button',{name:'插件 1',exact:true}).waitFor();await other.close();
  checks.push('plugin-pins-synchronize-across-windows');
  await page.setViewportSize({width:360,height:520});
  await page.evaluate(async()=>{const {PLUGIN_APP_PINS_KEY}=await import('/src/pluginApplicationPreferences.ts');localStorage.setItem(PLUGIN_APP_PINS_KEY,JSON.stringify(Array.from({length:12},(_,i)=>'fixture.plugin.'+i+':main')));window.dispatchEvent(new CustomEvent('himind:navigation-preference',{detail:PLUGIN_APP_PINS_KEY}));});
- await rail().getByRole('button',{name:'插件 11 · 工具 11',exact:true}).waitFor();
+ await rail().getByRole('button',{name:'插件 11',exact:true}).waitFor();
+ const glyphs=await rail().locator('.global-rail-plugin-pins > button').evaluateAll(nodes=>nodes.map(node=>node.firstElementChild.outerHTML));assert.equal(new Set(glyphs).size,12);
  const reserved=await rail().locator('.main-more-menu > button,.main-settings-entry,.sidebar-account').evaluateAll(nodes=>nodes.map(n=>{const r=n.getBoundingClientRect();return{top:r.top,bottom:r.bottom}}));assert.ok(reserved.every(r=>r.top>=0&&r.bottom<=520));
- await rail().getByRole('button',{name:'插件 11 · 工具 11',exact:true}).focus();await page.keyboard.press('Enter');assert.equal(await page.evaluate(()=>JSON.parse(sessionStorage.getItem('fixture-opened-plugin')).plugin),'fixture.plugin.11');await shot('many-plugin-pins-360');
+ await rail().getByRole('button',{name:'更多入口',exact:true}).click();await rail().getByRole('group',{name:'固定应用',exact:true}).getByRole('menuitem',{name:'插件 11',exact:true}).click();await page.waitForFunction(()=>JSON.parse(sessionStorage.getItem('fixture-opened-plugin'))?.plugin==='fixture.plugin.11');assert.equal(await page.evaluate(()=>JSON.parse(sessionStorage.getItem('fixture-opened-plugin')).plugin),'fixture.plugin.11');await shot('many-plugin-pins-360');
  checks.push('many-plugin-pins-scroll-and-keep-more-settings-account-visible');
  const empty=await browser.newPage({viewport:{width:1024,height:760}});await empty.goto(url.replace('page=workflows','page=plugin-apps')+'&plugin-app-count=0',{timeout:120000});await empty.getByText('暂无插件应用',{exact:true}).waitFor();assert.equal(await empty.getByRole('button',{name:'打开应用',exact:true}).count(),0);await empty.close();
  checks.push('empty-plugin-catalog-has-no-fake-open-action');

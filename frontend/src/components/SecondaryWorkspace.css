@@ -5,10 +5,28 @@
 .codex-workspace .global-navigation-rail .global-rail-core { flex: none; }
 .codex-workspace .global-navigation-rail .global-rail-actions { flex: 0 1 auto; min-height: 0; width: 100%; }
 .codex-workspace .global-navigation-rail .global-rail-pins { flex: 0 1 auto; min-height: 0; max-height: none; overflow-y: auto; }
+.codex-workspace .global-navigation-rail .global-rail-pins:empty { display: none; }
 .codex-workspace .global-navigation-rail .global-rail-footer { flex: none; margin-block-start: auto; }
+.codex-workspace .global-navigation-menu-group + .global-navigation-menu-group { border-block-start: 1px solid var(--conversation-divider); margin-block-start: 4px; padding-block-start: 4px; }
+.codex-workspace .global-navigation-menu-heading { padding: 4px 8px; color: var(--conversation-muted); font-size: 11px; }
+.codex-workspace .global-navigation-menu-group > button { width: 100%; }
+.codex-workspace .main-more-menu .app-menu-dropdown { box-sizing: border-box; }
+@media (prefers-reduced-motion: reduce) {
+  .codex-workspace .main-more-menu .app-menu-dropdown { animation: none; }
+}
+@media (max-height: 460px) {
+  .codex-workspace .global-navigation-rail,
+  .codex-workspace .global-navigation-rail > nav,
+  .codex-workspace .global-navigation-rail .global-rail-core,
+  .codex-workspace .global-navigation-rail .global-rail-actions,
+  .codex-workspace .global-navigation-rail .global-rail-footer { gap: 4px; }
+  .codex-workspace .global-navigation-rail { padding-block: 4px; }
+  .codex-workspace .global-navigation-rail .global-rail-footer { padding-block-start: 4px; }
+}
 /* Keep the titlebar toggle on the rail's center line at both 52px and 48px. */
 .product-workspace.shell.codex-workspace .app-menu-bar { padding-inline-start: calc((var(--global-rail-width) - 40px) / 2); }
 .product-workspace.shell .app-menu-bar > .app-sidebar-toggle { display: grid; place-items: center; flex: 0 0 40px; width: 40px; height: 40px; margin: 0; padding: 0; }
+.product-workspace.shell .app-menu-bar > .app-sidebar-toggle:disabled { opacity: .4; background: transparent; cursor: default; }
 /* The brand now owns commands, so old narrow-window rules must never hide it. */
 .product-workspace.shell .app-menu-bar .app-menu-brand { display: flex; min-width: 0; margin: 0; gap: 0; }
 .product-workspace .app-brand-menu > button { min-height: 32px; padding: 4px 8px; gap: 8px; border: 0; color: var(--text); background: transparent; font-size: 12px; font-weight: 500; }
@@ -70,31 +88,44 @@
 .region-sidebar-search input:focus { outline: 0; box-shadow: none; }
 .region-sidebar-search > svg { flex: none; }
 .plugin-application-groups { flex: 1; min-height: 0; overflow: auto; padding: 0 8px 12px; scrollbar-width: thin; }
-.plugin-application-group { margin: 0 0 12px; }
-.plugin-application-group h3 { margin: 8px 8px 4px; font-size: 11px; color: var(--text-muted); font-weight: 500; line-height: 20px; }
 .plugin-application-row { display: flex; min-width: 0; border-radius: var(--radius-navigation); }
 .plugin-application-row:is(:hover,[data-selected="true"]) { background: var(--neutral-soft); }
 .plugin-application-row > button { display: flex; align-items: center; gap: 8px; min-width: 0; min-height: 44px; padding: 6px 8px; color: var(--text); background: transparent; border: 0; border-radius: inherit; font: inherit; text-align: start; cursor: pointer; }
 .plugin-application-row > button:first-child { flex: 1; }
 .plugin-application-row > button > svg { flex: none; color: var(--text-muted); }
-.plugin-application-row > button > span { display: grid; min-width: 0; gap: 2px; }
-.plugin-application-row strong { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; font-size: 13px; font-weight: 500; }
-.plugin-application-row small { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; color: var(--text-muted); font-size: 11px; }
+.plugin-application-row strong { flex: 1; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; font-size: 13px; font-weight: 500; }
+.plugin-application-pinned { opacity: .72; }
 .plugin-application-row-menu { opacity: 0; flex: none; }
 .plugin-application-row:is(:hover,:focus-within) .plugin-application-row-menu { opacity: 1; }
 .plugin-application-row button:focus-visible, .plugin-applications-page button:focus-visible { outline: 2px solid var(--primary); outline-offset: -2px; }
+.plugin-application-sidebar-views { display: grid; margin: 0 0 4px 16px; padding: 0 0 0 8px; border-inline-start: 1px solid var(--conversation-divider); }
+.plugin-application-sidebar-views > button { justify-content: start; min-height: 32px; min-width: 0; }
+.plugin-application-sidebar-views > button > span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.plugin-application-sidebar-views > button[aria-current="true"] { background: var(--neutral-soft); }
+.plugin-application-sidebar-views > button:focus-visible { outline: 2px solid var(--primary); outline-offset: -2px; }
 .region-sidebar-empty { color: var(--text-muted); margin: 12px 8px; font-size: 12px; }
 .plugin-applications-page { min-width: 0; min-height: 0; flex: 1; display: flex; flex-direction: column; }
 .region-content-heading { box-sizing: border-box; display: flex; flex: none; align-items: center; gap: 12px; min-height: 48px; padding: 8px 16px; border-block-end: 1px solid var(--border); }
 .region-content-heading h2 { flex: 1; min-width: 0; margin: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 14px; }
+.region-content-heading h2 > small { margin-inline-start: 8px; color: var(--text-muted); font-size: 11px; font-weight: 400; }
 .region-content-heading .btn { font-size: 12px; min-height: 30px; }
-.plugin-application-detail { min-width: 0; padding: clamp(24px,6vw,72px); overflow: auto; }
-.plugin-application-detail-icon { display: inline-grid; place-items: center; width: 52px; height: 52px; border: 1px solid var(--border); border-radius: var(--radius-panel); color: var(--text-muted); background: var(--surface); }
-.plugin-application-detail h3 { font-size: 22px; font-weight: 600; margin: 18px 0 8px; overflow-wrap: anywhere; }
-.plugin-application-detail p { color: var(--text-muted); font-size: 13px; line-height: 1.6; margin: 0 0 24px; overflow-wrap: anywhere; }
+.plugin-application-detail { min-width: 0; width: min(100%, 640px); box-sizing: border-box; padding: clamp(16px,4vw,48px); overflow: auto; }
+.plugin-application-detail-head { display: flex; justify-content: space-between; align-items: center; gap: 12px; margin-block-end: 16px; }
+.plugin-application-detail-icon { display: inline-grid; place-items: center; width: 48px; height: 48px; border-radius: var(--radius-panel); color: var(--text-muted); background: var(--neutral-soft); }
+.plugin-application-detail p { color: var(--text-muted); font-size: 13px; }
+.plugin-application-settings, .plugin-application-views { margin: 0; font-size: 13px; }
+.plugin-application-settings > div { padding: 8px 0; border-block-start: 1px solid var(--conversation-divider); display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 8px; min-height: 40px; }
+.plugin-application-settings dd { margin: 0; min-width: 0; color: var(--text-muted); }
+.plugin-application-settings select { max-width: min(200px, 100%); min-height: 32px; }
+.plugin-application-views { border-block-start: 1px solid var(--conversation-divider); padding-block-start: 12px; }
+.plugin-application-views h3 { font-size: 12px; font-weight: 500; color: var(--text-muted); margin: 0 0 4px; }
+.plugin-application-views > button { width: 100%; justify-content: start; gap: 8px; }
+.plugin-application-views > button > span { flex: 1; min-width: 0; text-overflow: ellipsis; overflow: hidden; white-space: nowrap; text-align: start; }
+.plugin-application-mark { flex: none; object-fit: contain; border-radius: 4px; }
+.plugin-application-initials { display: inline-grid; flex: none; place-items: center; width: 20px; height: 20px; border-radius: 4px; background: var(--neutral-soft); color: var(--text); font-size: 9px; font-weight: 600; line-height: 1; font-variant-numeric: tabular-nums; }
 .codex-workspace .global-rail-plugin-pins { display: flex; flex: none; flex-direction: column; align-items: center; gap: 8px; }
 .codex-workspace .global-rail-plugin-pins > button { flex: none; display: grid; place-items: center; box-sizing: border-box; width: 40px; height: 40px; padding: 0; border: 0; border-radius: var(--radius-navigation); color: var(--conversation-muted); background: transparent; cursor: pointer; }
-.codex-workspace .global-rail-plugin-pins > button:hover { color: var(--conversation-text); background: var(--conversation-neutral); }
+.codex-workspace .global-rail-plugin-pins > button:is(:hover, .active) { color: var(--conversation-text); background: var(--conversation-neutral); }
 @media (max-width: 899px) {
   .codex-workspace .region-sidebar.product-nav-drawer { inset-inline-start: var(--global-rail-width); width: min(300px, calc(100vw - var(--global-rail-width) - 16px)); }
   .region-object-content .workflow-detail-head { padding: 12px 16px; flex-wrap: wrap; }
@@ -104,8 +135,7 @@
 }
 @media (pointer: coarse) { .plugin-application-row-menu { opacity: 1; } .region-sidebar-search { min-height: 44px; } }
 .plugin-view-surface { display: flex; flex: 1; flex-direction: column; position: relative; min-width: 0; min-height: 0; }
-.plugin-view-toolbar { position: absolute; inset-block-start: -44px; inset-inline-end: 8px; display: flex; align-items: center; gap: 8px; }
-.plugin-applications-page:has(.plugin-view-surface) > .region-content-heading { padding-inline-end: 160px; }
+.plugin-view-toolbar { display: flex; align-items: center; gap: 8px; margin-inline-start: auto; }
 .plugin-view-controls { display: flex; align-items: center; gap: 4px; }
 .plugin-view-controls > button { display: grid; place-items: center; width: 32px; height: 32px; padding: 0; border: 0; border-radius: var(--radius-control); background: transparent; color: var(--text-muted); cursor: pointer; transition: color 120ms, background-color 120ms; }
 .plugin-view-controls > button:hover { background: var(--neutral-soft); color: var(--text); }

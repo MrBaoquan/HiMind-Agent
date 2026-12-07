@@ -117,6 +117,8 @@ pub(crate) enum HostRequest {
     Open {
         plugin_id: String,
         view_id: String,
+        #[serde(default)]
+        initial_presentation: Option<PluginViewMode>,
     },
     State {
         instance_id: String,
@@ -216,15 +218,6 @@ fn notify(app: &AppHandle, item: &Instance) {
         "plugin-view-host-changed",
         &item.state,
     );
-}
-fn remember(item: &Instance) {
-    let key = super::ui::plugin_view_window_label(&item.state.plugin_id, &item.state.view_id);
-    let path = crate::store::paths::agent_home()
-        .join("plugin-view-host")
-        .join(format!("{key}.json"));
-    if let Ok(bytes) = serde_json::to_vec(&item.state.presentation) {
-        let _ = crate::store::atomic_file::atomic_write(&path, &bytes);
-    }
 }
 fn put(app: &AppHandle, item: Instance) -> ViewState {
     let state = item.state.clone();
@@ -386,7 +379,6 @@ fn migrate(
             let _ = view.set_focus();
         }
     }
-    remember(item);
     Ok(())
 }
 
@@ -485,6 +477,7 @@ fn open(
     plugin_id: &str,
     view_id: &str,
     intent: Option<PluginViewMode>,
+    initial_presentation: Option<PluginViewMode>,
 ) -> Result<ViewState, String> {
     let (plugin, definition, _) = crate::capability::plugin::plugin_view_entry(plugin_id, view_id)
         .map_err(|e| e.to_string())?
@@ -537,15 +530,7 @@ fn open(
         bounds: None,
     };
     if let Some(options) = definition.presentation {
-        let path = crate::store::paths::agent_home()
-            .join("plugin-view-host")
-            .join(format!("{label}.json"));
-        let mode = intent.unwrap_or_else(|| {
-            std::fs::read(path)
-                .ok()
-                .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-                .unwrap_or(options.default)
-        });
+        let mode = intent.or(initial_presentation).unwrap_or(options.default);
         let mode = if item.state.supported.contains(&mode) {
             mode
         } else {
@@ -562,13 +547,24 @@ pub(crate) fn open_standalone(
     view_id: &str,
 ) -> Result<(), String> {
     let _operation = OPERATION.try_lock().map_err(|_| "PLUGIN_VIEW_BUSY")?;
-    open(app, plugin_id, view_id, Some(PluginViewMode::Detached)).map(|_| ())
+    open(
+        app,
+        plugin_id,
+        view_id,
+        Some(PluginViewMode::Detached),
+        None,
+    )
+    .map(|_| ())
 }
 
 fn run(app: &AppHandle, request: HostRequest) -> Result<ViewState, String> {
     let _operation = OPERATION.try_lock().map_err(|_| "PLUGIN_VIEW_BUSY")?;
     let id = match &request {
-        HostRequest::Open { plugin_id, view_id } => return open(app, plugin_id, view_id, None),
+        HostRequest::Open {
+            plugin_id,
+            view_id,
+            initial_presentation,
+        } => return open(app, plugin_id, view_id, None, *initial_presentation),
         HostRequest::State { instance_id }
         | HostRequest::Place { instance_id, .. }
         | HostRequest::Detach { instance_id }
@@ -788,6 +784,27 @@ mod tests {
             serde_json::json!({"action":"dirty","dirty":true})
         )
         .is_ok());
+    }
+    #[test]
+    fn open_accepts_only_supported_initial_presentation_values() {
+        let mut request = serde_json::json!({"action":"open","plugin_id":"p","view_id":"v"});
+        assert!(matches!(
+            serde_json::from_value::<HostRequest>(request.clone()).unwrap(),
+            HostRequest::Open {
+                initial_presentation: None,
+                ..
+            }
+        ));
+        request["initial_presentation"] = serde_json::json!("embedded");
+        assert!(matches!(
+            serde_json::from_value::<HostRequest>(request.clone()).unwrap(),
+            HostRequest::Open {
+                initial_presentation: Some(PluginViewMode::Embedded),
+                ..
+            }
+        ));
+        request["initial_presentation"] = serde_json::json!("floating");
+        assert!(serde_json::from_value::<HostRequest>(request).is_err());
     }
     #[test]
     fn main_container_does_not_grant_plugin_the_main_identity() {

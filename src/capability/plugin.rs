@@ -411,6 +411,9 @@ pub(crate) struct PluginViewContribution {
     /// Whether this view is shown in the Agent quick-tools surface.
     #[serde(default = "default_true")]
     pub quick_access: bool,
+    /// Preferred entry when opening this plugin from an application shortcut.
+    #[serde(default)]
+    pub primary: bool,
     #[serde(default)]
     pub order: i32,
     #[serde(default = "default_view_location")]
@@ -4272,6 +4275,7 @@ mod tests {
                     short_title: String::new(),
                     icon: default_view_icon(),
                     quick_access: true,
+                    primary: false,
                     order: 0,
                     location: "plugin_navigation".to_string(),
                     entry: "ui/index.html".to_string(),
@@ -4461,6 +4465,7 @@ mod tests {
                     short_title: String::new(),
                     icon: default_view_icon(),
                     quick_access: true,
+                    primary: false,
                     order: 0,
                     location: "plugin_navigation".to_string(),
                     entry: "ui/index.js".to_string(),
@@ -4514,6 +4519,7 @@ mod tests {
                     short_title: String::new(),
                     icon: default_view_icon(),
                     quick_access: true,
+                    primary: false,
                     order: 0,
                     location: "plugin_navigation".to_string(),
                     entry: format!("../{}", outside.file_name().unwrap().to_string_lossy()),
@@ -5000,6 +5006,7 @@ mod view_external_capability_tests {
             short_title: String::new(),
             icon: default_view_icon(),
             quick_access: true,
+            primary: false,
             order: 0,
             location: "plugin_navigation".to_string(),
             entry: "ui/index.html".to_string(),

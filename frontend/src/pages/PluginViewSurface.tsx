@@ -1,9 +1,9 @@
 import { ExternalLink, Focus, PanelLeftClose, RotateCw, X } from 'lucide-react';
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useRef, useState, type ReactNode } from 'react';
 import { pluginViewBounds, pluginViewHost, type PluginViewState } from '../services/pluginViewHost';
 
-export function PluginViewSurface({ state, active, onState, onClosed }: {
-  state: PluginViewState; active: boolean; onState: (state: PluginViewState) => void; onClosed: () => void;
+export function PluginViewSurface({ state, active, onState, onClosed, header }: {
+  state: PluginViewState; active: boolean; onState: (state: PluginViewState) => void; onClosed: () => void; header?: ReactNode;
 }) {
   const viewport = useRef<HTMLDivElement>(null);
   const current = useRef({state, active, onState}); current.current = {state, active, onState};
@@ -21,8 +21,8 @@ export function PluginViewSurface({ state, active, onState, onClosed }: {
       try {
         const next = await pluginViewHost({action:'place', instance_id:saved.instance_id, bounds});
         last = key;
-        if (!disposed) current.current.onState(next);
-        else await pluginViewHost({action:'place',instance_id:saved.instance_id,bounds:null});
+        if (disposed) await pluginViewHost({action:'place',instance_id:saved.instance_id,bounds:null});
+        else if (current.current.state.presentation === next.presentation) current.current.onState(next);
       } catch { /* Transitions can be busy; retry the latest geometry. */ }
       finally { running = false; }
     };
@@ -48,15 +48,14 @@ export function PluginViewSurface({ state, active, onState, onClosed }: {
   const detached = state.presentation === 'detached';
   const buttons = <div className="plugin-view-controls" role="group" aria-label="应用视图操作">
     {state.supported.includes('embedded') ? <button type="button" title={detached ? '收回主窗口' : '在独立窗口打开'} aria-label={detached ? '收回主窗口' : '在独立窗口打开'} disabled={pending} onClick={() => { void run(detached ? 'attach' : 'detach'); }}>{detached ? <PanelLeftClose size={18} /> : <ExternalLink size={18} />}</button> : null}
-    {detached ? <button type="button" title="聚焦应用" aria-label="聚焦应用" disabled={pending} onClick={() => { void run('focus'); }}><Focus size={18} /></button> : null}
     <button type="button" title="刷新应用" aria-label="刷新应用" disabled={pending || state.dirty} onClick={() => { void run('reload'); }}><RotateCw size={18} /></button>
     <button type="button" title="关闭应用" aria-label="关闭应用" disabled={pending} onClick={() => { void run('close'); }}><X size={18} /></button>
   </div>;
   return <section className="plugin-view-surface" data-presentation={state.presentation} aria-busy={pending}>
-    <div className="plugin-view-toolbar">{state.dirty ? <span className="plugin-view-dirty" title="未保存" aria-label="未保存" /> : null}{buttons}</div>
+    <header className="region-content-heading">{header}<div className="plugin-view-toolbar">{state.dirty ? <span className="plugin-view-dirty" title="未保存" aria-label="未保存" /> : null}{buttons}</div></header>
     {error ? <p className="plugin-view-error" role="status">{error}</p> : null}
     <div className="plugin-view-viewport" ref={viewport} data-plugin-viewport>
-      {detached ? <div className="plugin-view-detached"><button type="button" title="聚焦应用" aria-label="聚焦应用" onClick={() => { void run('focus'); }}><Focus size={28} /></button></div> : null}
+      {detached ? <div className="plugin-view-detached"><button type="button" title="聚焦应用" aria-label="聚焦应用" disabled={pending} onClick={() => { void run('focus'); }}><Focus size={28} /></button></div> : null}
     </div>
   </section>;
 }

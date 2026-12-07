@@ -120,7 +120,7 @@ try {
   await page.getByRole('button',{name:'固定到导航栏',exact:true}).click();
   assert.equal(await rail.locator('.global-rail-plugin-pins > button').count(),1);
   assert.equal(await page.locator('.quick-access-bar,.quick-access-dialog').count(),0);
-  await page.getByRole('button',{name:'取消固定',exact:true}).click();
+  await page.getByRole('button',{name:'固定到导航栏',exact:true,pressed:true}).click();
   assert.equal(await rail.locator('.global-rail-plugin-pins > button').count(),0);
   await rail.getByRole('button',{name:'对话',exact:true}).click();await message.waitFor();
   checks.push('plugin-applications-pin-in-global-navigation-without-a-top-strip');
