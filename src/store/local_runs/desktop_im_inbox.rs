@@ -346,9 +346,13 @@ mod tests {
             .is_none());
         let group = reopened.desktop_im_page(&sources[0..1], None, 50)?;
         assert_eq!(group[0].request_id, request_id);
-        let mut routes = vec![crate::channels::stream::Route {
+        let wrong_routes = [crate::channels::stream::Route {
             conversation_id: "group-room".into(),
             sender_ids: vec!["different-sender".into()],
+        }];
+        let allowed_routes = [crate::channels::stream::Route {
+            conversation_id: "group-room".into(),
+            sender_ids: vec!["fixture-sender".into()],
         }];
         let scoped_group = |routes| InboxScope {
             instance_id: sources[0].instance_id,
@@ -358,11 +362,10 @@ mod tests {
             routes,
         };
         assert!(reopened
-            .desktop_im_source(&[scoped_group(&routes)], &request_id)?
+            .desktop_im_source(&[scoped_group(&wrong_routes)], &request_id)?
             .is_none());
-        routes[0].sender_ids = vec!["fixture-sender".into()];
         assert!(reopened
-            .desktop_im_source(&[scoped_group(&routes)], &request_id)?
+            .desktop_im_source(&[scoped_group(&allowed_routes)], &request_id)?
             .is_some());
         Ok(())
     }

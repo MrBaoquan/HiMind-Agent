@@ -105,7 +105,7 @@ try {
   const failedContext = await browser.newContext({ viewport: { width: 320, height: 680 }, colorScheme: 'dark', reducedMotion: 'reduce' });
   const failedPage = await failedContext.newPage();
   await failedPage.goto(base + '?shell-entry&v03-fresh&catalog-error');
-  await failedPage.getByRole('button', { name: '返回对话', exact: true }).click();
+  await failedPage.getByRole('textbox', { name: '消息', exact: true }).waitFor();
   await failedPage.getByRole('alert').filter({ hasText: '会话存储升级失败' }).waitFor();
   assert.equal(await failedPage.getByText(/还没有对话/).count(), 0);
   const draft = failedPage.getByRole('textbox', { name: '消息', exact: true });
@@ -159,15 +159,13 @@ try {
     }
   });
   await delayed.goto(base + '?workspace-entry&hold-catalog');
-  const delayedNav = delayed.getByRole('navigation', { name: '主导航', exact: true });
-  await delayedNav.getByRole('button', { name: '工作', exact: true }).click();
-  await delayed.getByRole('navigation', { name: '工作导航', exact: true }).getByRole('button', { name: '对话', exact: true }).click();
+  const delayedNav = delayed.getByRole('navigation', { name: '全局区域', exact: true });
   const firstDraft = delayed.getByRole('textbox', { name: '消息', exact: true });
   await firstDraft.fill('历史尚未返回时写的草稿');
   const firstSend = delayed.getByRole('button', { name: '发送', exact: true });
   assert.equal(await firstSend.isDisabled(), true);
   const checkingPosition = await firstSend.boundingBox();
-  assert.equal(await delayedNav.getByRole('button', { name: '项目', exact: true }).isVisible(), true);
+  assert.equal(await delayedNav.getByRole('button', { name: '对话', exact: true }).isVisible(), true);
   await delayed.getByText('读取对话…', { exact: true }).waitFor();
   await delayed.evaluate(() => window.dispatchEvent(new Event('fixture-release-catalog')));
   const recent = delayed.locator('.conversation-session-link').filter({ hasText: '可继续的开发' });
@@ -179,13 +177,13 @@ try {
   assert.equal(await delayed.getByRole('button', { name: /退役记录/ }).count(), 0);
   assert.equal(await delayed.getByRole('button', { name: '外部历史', exact: true }).count(), 0);
   assert.equal(await delayed.evaluate(() => sessionStorage.getItem('fixture-external-history-read')), null);
-  await delayedNav.getByRole('button', { name: '工作', exact: true }).click();
-  await delayed.getByRole('navigation', { name: '工作导航', exact: true }).getByRole('button', { name: '协作任务', exact: true }).click();
-  await delayed.getByRole('navigation', { name: '工作导航', exact: true }).getByRole('button', { name: '对话', exact: true }).click();
+  await delayedNav.getByRole('button', { name: '更多入口', exact: true }).click();
+  await delayed.getByRole('menuitem', { name: '协作任务', exact: true }).click();
+  await delayedNav.getByRole('button', { name: '对话', exact: true }).click();
   assert.equal(await firstDraft.inputValue(), '历史尚未返回时写的草稿');
   await recent.click();
   await delayed.getByRole('heading', { name: '可继续的开发' }).waitFor();
-  await delayed.getByRole('button', { name: '新建对话', exact: true }).click();
+  await delayed.getByRole('navigation', { name: '会话导航', exact: true }).getByRole('button', { name: /^新对话/ }).click();
   assert.equal(await firstDraft.inputValue(), '历史尚未返回时写的草稿');
   await delayed.waitForFunction(() => document.activeElement?.getAttribute('aria-label') === '消息');
   assert.equal(await delayed.evaluate(() => sessionStorage.getItem('fixture-last-create-input')), null, 'new conversation opens a draft without starting an executor');
@@ -195,8 +193,6 @@ try {
   await delayed.close();
   const chooser = await browser.newPage({ viewport: { width: 320, height: 680 } });
   await chooser.goto(base + '?unified-entry&target=home&multiple-projects&visual-only');
-  await chooser.getByRole('searchbox', { name: '搜索对话', exact: true }).waitFor();
-  await chooser.getByRole('button', { name: '返回对话', exact: true }).click();
   const projectPicker = chooser.getByRole('combobox', { name: '项目', exact: true });
   await projectPicker.waitFor();
   assert.equal(await projectPicker.inputValue(), '', 'several projects require an explicit choice');
@@ -236,9 +232,9 @@ try {
   await chooser.keyboard.press('Escape');
   assert.equal(await executorTrigger(chooser).evaluate(node => node === document.activeElement), true);
   await chooser.setViewportSize({ width: 360, height: 680 });
-  await chooser.getByRole('button', { name: '对话列表', exact: true }).click();
+  await chooser.getByRole('button', { name: '主导航', exact: true }).click();
   assert.equal(await chooser.getByRole('button', { name: '外部历史', exact: true }).count(), 0);
-  await chooser.getByRole('button', { name: '返回对话', exact: true }).click();
+  await chooser.keyboard.press('Escape');
   checks.push('ambiguous-project-is-explicit-and-320px-header-and-composer-fit');
   await chooser.close();
   for (const width of [1440, 320]) {
