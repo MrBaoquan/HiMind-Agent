@@ -15,9 +15,13 @@ function Fixture() {
   return <Shell currentPage={page} approvalCount={0} workflowApprovalCount={0} identity={null}
     dashboardEnabled={params.has('dashboard')} agentVersion="fixture" updateBusy={updateBusy}
     currentTask={dashboardTask ? { task_id: 'fixture', task_type: 'command', execution_id: 'fixture', status: 'running' } : null}
-    activeRunCount={count} activeRun={null} quickPluginViews={[]}
-    onNavigate={target => setPage(typeof target === 'string' ? target : target.page)}
-    onOpenPluginView={() => {}} onOpenSettings={() => {}} onOpenDashboard={() => setAction('dashboard')} onOpenBuiltinAi={() => {}}
+    activeRunCount={count} quickPluginViews={[]}
+    activeExecution={count === 1 && !dashboardTask ? { target: { page: 'workflows', runId: 'fixture-run' }, title: '样例运行', statusLabel: '执行检查' } : undefined}
+    onNavigate={target => {
+      setPage(typeof target === 'string' ? target : target.page);
+      if (typeof target !== 'string' && target.runId) setAction(target.runId);
+    }}
+    onOpenPluginView={() => {}} onOpenSettings={() => {}} onOpenAccountSettings={() => setAction('account-settings')} onOpenDashboard={() => setAction('dashboard')} onOpenBuiltinAi={() => {}}
     onCheckUpdate={() => { setAction('update'); setUpdateBusy(true); }} onOpenAgentDirectory={() => setAction('directory')} onQuit={() => setAction('quit')}
     onBack={params.has('back') ? () => setAction('back') : undefined} backLabel="返回来源">
     <h1>{page}</h1>

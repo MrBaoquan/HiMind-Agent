@@ -1557,7 +1557,7 @@ function ConversationShellFixture() {
   (window as Window & { navigateConversationFixture?: (target: NavigationTarget) => void }).navigateConversationFixture = navigate;
   return <ConfirmProvider>
     <Shell currentPage={page} approvalCount={0} workflowApprovalCount={0} identity={null} dashboardEnabled={false} agentVersion="fixture"
-      updateBusy={false} currentTask={null} activeRunCount={0} activeRun={null}
+      updateBusy={false} currentTask={null} activeRunCount={0}
       quickPluginViews={[{ plugin_id: 'fixture', view_id: 'tools', plugin_name: '示例工具', title: '打开示例', icon: 'wrench' } as never]}
       onNavigate={navigate} onOpenSearch={() => { sessionStorage.setItem('fixture-global-search-opened', 'true'); }} onOpenBuiltinAi={() => navigate('builtin-ai')} onOpenDashboard={() => navigate('dashboard')}
       onOpenSettings={() => navigate('settings')} onOpenPluginView={() => {}} onCheckUpdate={() => {}} onOpenAgentDirectory={() => {}} onQuit={() => {}}>

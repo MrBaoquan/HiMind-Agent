@@ -7,9 +7,8 @@ import './appearance/bootstrap';
 import { BusyIndicator } from './components/BusyIndicator';
 import { ConfirmProvider, useConfirm } from './components/ConfirmDialog';
 import { NotificationCenter, PageHeader } from './components/Common';
-import { Shell, type ActiveRunSummary } from './components/Shell';
+import { Shell } from './components/Shell';
 import { RetainedRegionPages } from './components/RetainedRegionPages';
-import { workflowActivity } from './pages/workflowActivity';
 import { SettingsWindow } from './components/SettingsWindow';
 import { settingsWindowTarget } from './settingsWindowTarget';
 import { isSettingsRailKey, settingsRailKey, settingsRailNavigation, settingsRoute, type SettingsSection, type SettingsTab, type SettingsWindowPanel } from './settingsModel';
@@ -2307,9 +2306,16 @@ function AgentApp() {
     conversationActions: workCatalog.conversationActions,
     issues: [approvalLoadError, missionCatalog.error, missionCatalog.activityError || '', workflowError, workCatalog.conversationActionsIssue], partial: !workCatalog.conversationActionsComplete || missionCatalog.loading || missionCatalog.missions.length >= 500 || !workflowCenter });
   const workflowApprovalCount = actionCatalog.total - actionCatalog.approvals.length;
-  const workflowStatus = workflowActivity(workflowCenter?.runs || []);
-  const activeRunCount = workCatalog.items.filter(item => item.lifecycle === 'running').length;
-  const activeRunSummary: ActiveRunSummary | null = workflowStatus.summary ? { ...workflowStatus.summary, count: activeRunCount || workflowStatus.summary.count } : null;
+  const runningWork = workCatalog.items.filter(item => item.lifecycle === 'running');
+  const indexedRunIds = new Set(runningWork.flatMap(item => typeof item.target !== 'string' && item.target.runId ? [item.target.runId] : []));
+  const extraWorkflowRuns = (workflowCenter?.runs || []).filter(item => item.run.status === 'running' && !indexedRunIds.has(item.run.run_id));
+  const activeRunCount = runningWork.length + extraWorkflowRuns.length;
+  const onlyWorkflowRun = extraWorkflowRuns[0];
+  const activeExecution = activeRunCount === 1 && !status?.current_task ? runningWork[0] || {
+    target: { page: 'workflows' as const, runId: onlyWorkflowRun.run.run_id },
+    title: onlyWorkflowRun.workflow_name || onlyWorkflowRun.workflow_id,
+    statusLabel: onlyWorkflowRun.current_step_title || '运行中',
+  } : undefined;
 
   /// 「我的能力」的类型页签：切换时记住选择，跨页跳转（市场"管理"、快捷工具"更多"）也落到指定页签。
   function openInstalled(kind?: InstalledKind, id = '') {
@@ -3230,12 +3236,13 @@ function AgentApp() {
       updateBusy={updateBusy}
       currentTask={status?.current_task || null}
       activeRunCount={activeRunCount}
-      activeRun={activeRunSummary}
+      activeExecution={activeExecution}
       quickPluginViews={quickPluginViews}
       onNavigate={navigate}
       onBack={navigationFrames.length ? navigateBack : undefined}
       backLabel={sourceBackLabel}
       onOpenSettings={() => openSettingsWindow('settings')}
+      onOpenAccountSettings={() => openSettingsWindow('settings', 'accounts', undefined, undefined, dashboardEnabled() ? 'workbench-account' : 'credentials')}
       onPluginViewError={error => notify('error',formatError(error,'打开插件应用失败'))}
       onOpenPluginView={agentApi.openPluginView}
       onOpenDashboard={() => run(agentApi.openDashboard)}

@@ -141,7 +141,7 @@ function App(){
      loginState={{status:'not_configured'}} remoteClients={{items:[]}} updateStatus={null}
      onOpenAiServices={()=>setSettingsSection('ai')} onCheckUpdate={noop} onAutoStartChange={noop} onUpdatePreferences={noop}/>}
  </SettingsWindow>;
- return <Shell currentPage={page} approvalCount={0} workflowApprovalCount={actions.total} inboxComplete={actions.complete} identity={null} dashboardEnabled agentVersion="test" updateBusy={false} currentTask={null} activeRunCount={0} activeRun={null} quickPluginViews={Array.from({length:Number(new URLSearchParams(location.search).get('plugin-app-count') ?? 12)},(_,i)=>{
+ return <Shell currentPage={page} approvalCount={0} workflowApprovalCount={actions.total} inboxComplete={actions.complete} identity={null} dashboardEnabled agentVersion="test" updateBusy={false} currentTask={null} activeRunCount={0} quickPluginViews={Array.from({length:Number(new URLSearchParams(location.search).get('plugin-app-count') ?? 12)},(_,i)=>{
    const main={plugin_id:'fixture.plugin.'+i,plugin_name:'插件 '+i,view_id:'main',title:['发布工具','交付检查','运行日志'][i]||'工具 '+i,icon:'app-window',order:i,short_title:['发布工具','交付检查','运行日志'][i]||'工具 '+i};
    return i===0 ? [main,{...main,view_id:'reports',title:'归档报告',short_title:'归档报告',primary:true,order:100},{...main,view_id:'details',title:'只读明细',short_title:'只读明细',quick_access:false}] : [main];
  }).flat()} onNavigate={target=>{

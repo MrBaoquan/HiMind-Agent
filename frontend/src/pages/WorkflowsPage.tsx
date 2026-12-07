@@ -1643,7 +1643,7 @@ export function WorkflowsPage({ active = true, snapshot, runtimeProfiles = [], m
       </>} />
       {error ? <div className="blocker"><FileText size={18} /><div><strong>工作流数据读取失败</strong><span>{error}</span></div></div> : null}
       {/* 只在真的有运行在进行/等待时出现：常态下这一条不该占位置。 */}
-      {pendingCount + runningCount + queuedCount > 0 ? (
+      {!shellLayout && pendingCount + runningCount + queuedCount > 0 ? (
         <button type="button" className="workflow-live-bar" onClick={() => { setPageTab('runs'); setDetailRequested(false); }}>
           <Clock3 size={14} />
           <strong>{[pendingCount ? `${pendingCount} 个等待处理` : '', runningCount ? `${runningCount} 个运行中` : '', queuedCount ? `${queuedCount} 个排队中` : ''].filter(Boolean).join(' · ')}</strong>

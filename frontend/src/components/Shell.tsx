@@ -1,5 +1,5 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type MouseEvent as ReactMouseEvent, type ReactNode, type RefObject } from 'react';
-import { Activity, CheckCircle2, ChevronDown, CircleHelp, CircleUserRound, Clock3, ExternalLink, FolderOpen, Inbox, Info, LogOut, Minus, RefreshCw, Search, Settings, Square, X } from 'lucide-react';
+import { Activity, CheckCircle2, ChevronDown, CircleHelp, CircleUserRound, ExternalLink, FolderOpen, Inbox, Info, LogOut, Minus, RefreshCw, Search, Settings, Square, X } from 'lucide-react';
 import { BusyIndicator } from './BusyIndicator';
 import { GlobalNavigationRail } from './GlobalNavigationRail';
 import { ArrowLeft, PanelLeft, SquarePen } from 'lucide-react';
@@ -8,8 +8,8 @@ import type { NavigationTarget, PageKey } from '../types';
 import { pageLabel, navigationSectionForPage } from '../navigation';
 import type { CurrentTaskStatus, DashboardIdentityStatus, PluginQuickAccessView } from '../services/agentApi';
 import { pluginApplications, quickAccessKey } from '../data/quickAccess';
-import { shortRunId, taskElapsedSeconds, taskTypeLabel } from '../pages/taskView';
-import { formatElapsedCn } from '../pages/workflowRunView';
+import { taskTypeLabel } from '../pages/taskView';
+import type { WorkItem } from '../work/model';
 import { invoke } from '@tauri-apps/api/core';
 import { getCurrentWindow } from '@tauri-apps/api/window';
 import { listen } from '@tauri-apps/api/event';
@@ -31,35 +31,6 @@ import { pluginViewHost, type PluginViewState } from '../services/pluginViewHost
 import './SecondaryWorkspace.css';
 import { ActionMenu, ActionMenuItem } from './ActionMenu';
 
-/**
- * 常驻运行条的数据：只取「第一条在跑的运行」做代表，数量用来提示后面还有。
- * 工作台任务和本机运行共用同一条 UI，只是数据来源不同。
- */
-export type ActiveRunSummary = {
-  /** 形如「工作流 · 科技雷达日报」。 */
-  title: string;
-  runId: string;
-  status?: 'queued' | 'running' | 'waiting';
-  /** 当前步骤，或「等待你的处理」。 */
-  stage: string;
-  startedAt: string;
-  /** 同时在跑的数量；大于 1 时条上会提示还有其他运行。 */
-  count: number;
-};
-
-/** 运行条上的「已运行」必须自己走秒：只有确实有运行中的运行才挂定时器。 */
-function useRunElapsed(startedAt: string | null | undefined): number | null {
-  const [elapsed, setElapsed] = useState<number | null>(null);
-  useEffect(() => {
-    if (!startedAt) { setElapsed(null); return; }
-    const tick = () => setElapsed(taskElapsedSeconds(startedAt, Date.now()));
-    tick();
-    const timer = window.setInterval(tick, 1000);
-    return () => window.clearInterval(timer);
-  }, [startedAt]);
-  return elapsed;
-}
-
 type ShellProps = {
   currentPage: PageKey;
   approvalCount: number;
@@ -72,8 +43,7 @@ type ShellProps = {
   currentTask: CurrentTaskStatus | null;
   /** 本机正在跑的工作流/技能运行数：为空表示没有活动运行。 */
   activeRunCount: number;
-  /** 本机第一条活动运行的摘要：没有工作台任务时用它撑起常驻运行条。 */
-  activeRun: ActiveRunSummary | null;
+  activeExecution?: Pick<WorkItem, 'target' | 'title' | 'statusLabel'>;
   quickPluginViews: PluginQuickAccessView[];
   onNavigate: (target: NavigationTarget) => void;
   onBack?: () => void;
@@ -82,6 +52,7 @@ type ShellProps = {
   onOpenPluginView: (pluginId: string, viewId: string) => void | Promise<void>;
   onPluginViewError?: (error: unknown) => void;
   onOpenSettings: () => void;
+  onOpenAccountSettings?: () => void;
   onOpenDashboard: () => void;
   onOpenBuiltinAi: () => void;
   onCheckUpdate: () => void;
@@ -92,7 +63,7 @@ type ShellProps = {
 
 
 
-function AppMenuBar({ currentPage, inboxCount, inboxComplete = true, agentVersion, updateBusy, dashboardEnabled, currentTask, activeRunCount, drawerOpen, sidebarLabel, sidebarTrigger, onToggleSidebar, onNavigate, onBack, backLabel, onOpenSearch, onOpenDashboard, onOpenBuiltinAi, onCheckUpdate, onOpenAgentDirectory, onQuit }: Pick<ShellProps, 'currentPage' | 'inboxComplete' | 'agentVersion' | 'updateBusy' | 'dashboardEnabled' | 'currentTask' | 'activeRunCount' | 'onNavigate' | 'onBack' | 'backLabel' | 'onOpenSearch' | 'onOpenDashboard' | 'onOpenBuiltinAi' | 'onCheckUpdate' | 'onOpenAgentDirectory' | 'onQuit'> & { inboxCount: number; drawerOpen: boolean; sidebarLabel?: string; sidebarTrigger: RefObject<HTMLButtonElement | null>; onToggleSidebar: () => void }) {
+function AppMenuBar({ currentPage, inboxCount, inboxComplete = true, agentVersion, updateBusy, dashboardEnabled, currentTask, activeRunCount, activeExecution, drawerOpen, sidebarLabel, sidebarTrigger, onToggleSidebar, onNavigate, onBack, backLabel, onOpenSearch, onOpenDashboard, onOpenBuiltinAi, onCheckUpdate, onOpenAgentDirectory, onQuit }: Pick<ShellProps, 'currentPage' | 'inboxComplete' | 'agentVersion' | 'updateBusy' | 'dashboardEnabled' | 'currentTask' | 'activeRunCount' | 'activeExecution' | 'onNavigate' | 'onBack' | 'backLabel' | 'onOpenSearch' | 'onOpenDashboard' | 'onOpenBuiltinAi' | 'onCheckUpdate' | 'onOpenAgentDirectory' | 'onQuit'> & { inboxCount: number; drawerOpen: boolean; sidebarLabel?: string; sidebarTrigger: RefObject<HTMLButtonElement | null>; onToggleSidebar: () => void }) {
   const [aboutOpen, setAboutOpen] = useState(false);
   const menuBarRef = useRef<HTMLDivElement>(null);
 
@@ -136,7 +107,7 @@ function AppMenuBar({ currentPage, inboxCount, inboxComplete = true, agentVersio
   // 状态入口同时覆盖两条执行线：工作台任务（currentTask）和本机工作流/技能运行。
   // 后者以前只有停在「工作流」页才看得见，切到别的页面就不知道还有东西在跑。
   const busyLabel = currentTask ? '执行中' : activeRunCount > 0 ? `${activeRunCount} 个运行中` : '';
-  const statusTitle = currentTask
+  const statusTitle = activeExecution ? `${taskCenterLabel} · ${activeExecution.title} · ${activeExecution.statusLabel}` : currentTask
     ? `${taskCenterLabel} · 正在执行 ${taskTypeLabel(currentTask.task_type)}`
     : activeRunCount > 0
       ? `${taskCenterLabel} · ${activeRunCount} 个任务运行中`
@@ -180,9 +151,9 @@ function AppMenuBar({ currentPage, inboxCount, inboxComplete = true, agentVersio
           <button
             type="button"
             className={`app-status-chip${busyLabel ? ' running' : ''}`}
-            onClick={() => runAction(() => onNavigate({ page: 'work', workView: 'running' }))}
+            onClick={() => runAction(() => onNavigate(activeExecution?.target ?? { page: 'work', workView: 'running', navigation: 'push' }))}
             title={statusTitle}
-            aria-label={busyLabel ? `${taskCenterLabel}，${busyLabel}` : taskCenterLabel}
+            aria-label={activeExecution ? `${taskCenterLabel}，${activeExecution.title}` : busyLabel ? `${taskCenterLabel}，${busyLabel}` : taskCenterLabel}
           >
             <Activity size={16} strokeWidth={1.9} aria-hidden="true" />
             <span className="product-task-label">执行动态</span>
@@ -223,7 +194,7 @@ function AppMenuBar({ currentPage, inboxCount, inboxComplete = true, agentVersio
   );
 }
 
-export function Shell({ currentPage, approvalCount, workflowApprovalCount, inboxComplete = true, identity, dashboardEnabled, agentVersion, updateBusy, currentTask, activeRunCount, activeRun, quickPluginViews, onNavigate, onBack, backLabel, onOpenSearch, onOpenPluginView, onPluginViewError, onOpenSettings, onOpenDashboard, onOpenBuiltinAi, onCheckUpdate, onOpenAgentDirectory, onQuit, children }: ShellProps) {
+export function Shell({ currentPage, approvalCount, workflowApprovalCount, inboxComplete = true, identity, dashboardEnabled, agentVersion, updateBusy, currentTask, activeRunCount, activeExecution, quickPluginViews, onNavigate, onBack, backLabel, onOpenSearch, onOpenPluginView, onPluginViewError, onOpenSettings, onOpenAccountSettings = onOpenSettings, onOpenDashboard, onOpenBuiltinAi, onCheckUpdate, onOpenAgentDirectory, onQuit, children }: ShellProps) {
   useAppTheme();
   const conversationMode = currentPage === 'builtin-ai';
   const region = (['workflows','schedules','plugin-apps'].includes(currentPage) ? currentPage : null) as SidebarRegion | null;
@@ -351,11 +322,6 @@ export function Shell({ currentPage, approvalCount, workflowApprovalCount, inbox
   const focusConversationEntry = useRef(false);
   const accountMenuRef = useRef<HTMLDivElement>(null);
   const accountTrigger = useRef<HTMLButtonElement>(null);
-  // 常驻运行条优先跟随工作台任务；没有工作台任务时跟随本机在跑的第一个运行，
-  // 这样未连接工作台（独立模式）时也能看到「有东西正在执行」和已运行时长。
-  const localRun = dashboardEnabled && currentTask ? null : activeRun;
-  const localRunRunning = localRun && (!localRun.status || localRun.status === 'running');
-  const localRunElapsed = useRunElapsed(localRunRunning ? localRun.startedAt : null);
   useLayoutEffect(() => {
     // Reset navigation scroll while keeping the AI conversation host mounted.
     if (contentRef.current) contentRef.current.scrollTop = 0;
@@ -435,10 +401,6 @@ export function Shell({ currentPage, approvalCount, workflowApprovalCount, inbox
     setAccountMenuOpen(false);
     action();
   };
-  const openDashboardAccount = () => {
-    onNavigate('dashboard');
-    window.setTimeout(() => document.getElementById('account-authorization')?.scrollIntoView({ behavior: 'smooth', block: 'start' }), 0);
-  };
   // The rail is narrow, so the account row keeps a short name and a one-word
   // state while the wider account popover carries the fuller wording.
   const accountName = dashboardEnabled ? (identity?.authorized ? identity.user_name || 'HiMind 账号' : '登录') : '本机运行';
@@ -454,7 +416,7 @@ export function Shell({ currentPage, approvalCount, workflowApprovalCount, inbox
       activate: keepSidebar => { onNavigate('builtin-ai'); if (!keepSidebar) closeNavigation(); } }}>
     <div ref={sidebar.host} className={`shell product-workspace codex-workspace${conversationMode ? ' conversation-shell' : ''}${region ? ' has-region-workspace' : ''}${collapsed ? ' is-sidebar-collapsed' : ''}`}
       style={{ '--main-sidebar-width': `${sidebar.width}px` } as CSSProperties}>
-      <AppMenuBar currentPage={currentPage} inboxCount={approvalCount + workflowApprovalCount} inboxComplete={inboxComplete} agentVersion={agentVersion} updateBusy={updateBusy} dashboardEnabled={dashboardEnabled} currentTask={currentTask} activeRunCount={activeRunCount} drawerOpen={sidebarVisible} sidebarLabel={hasSidebar ? sidebarLabel : undefined} sidebarTrigger={sidebarTrigger} onToggleSidebar={() => {
+      <AppMenuBar currentPage={currentPage} inboxCount={approvalCount + workflowApprovalCount} inboxComplete={inboxComplete} agentVersion={agentVersion} updateBusy={updateBusy} dashboardEnabled={dashboardEnabled} currentTask={currentTask} activeRunCount={activeRunCount} activeExecution={activeExecution} drawerOpen={sidebarVisible} sidebarLabel={hasSidebar ? sidebarLabel : undefined} sidebarTrigger={sidebarTrigger} onToggleSidebar={() => {
         if (conversationMode && toolsNeedSpace) {
           if (drawerOpen) closeNavigation(); else setNavigationOpen(true);
         } else if (wideNavigation) {
@@ -508,10 +470,10 @@ export function Shell({ currentPage, approvalCount, workflowApprovalCount, inbox
                 <span><strong>{accountName}</strong><small>{accountDetail}</small></span>
               </div>
               <div className="sidebar-account-menu-separator" role="separator" />
-              {dashboardEnabled ? <button type="button" role="menuitem" onClick={() => runAccountAction(openDashboardAccount)}>
+              <button type="button" role="menuitem" onClick={() => runAccountAction(onOpenAccountSettings)}>
                 <CircleUserRound size={17} aria-hidden="true" />
-                <span><strong>账号与凭据</strong><small>管理工作台、插件和服务凭据</small></span>
-              </button> : null}
+                <span><strong>账号与凭据</strong></span>
+              </button>
 
             </div>
           ) : null}
@@ -539,25 +501,6 @@ export function Shell({ currentPage, approvalCount, workflowApprovalCount, inbox
               error={pluginPinError || pluginDefaultError} selectedId={selectedPlugin} details={pluginDetails} openError={pluginOpenError}
               onMenu={setPluginMenu} onDetails={showPluginDetails} onTogglePin={togglePluginPin} onPreference={setPluginPreference}
               onOpen={openPluginApplication} live={pluginViewState} onState={updatePluginView} />
-            {currentPage === 'builtin-ai' ? null : dashboardEnabled && currentTask ? (
-              <button type="button" className="current-task-strip" onClick={() => onNavigate('tasks')} title="查看我的任务">
-                <BusyIndicator size={15} />
-                <span><strong>正在执行 {taskTypeLabel(currentTask.task_type)}</strong><small>{currentTask.task_id}</small></span>
-                <code>{currentTask.execution_id || '本机执行'}</code>
-                <span className="current-task-open-label">查看我的任务</span>
-              </button>
-            ) : localRun ? (
-              // 未连接工作台时同样要有运行态常驻反馈：本机工作流/技能运行也是一种「正在执行」。
-              <button type="button" className="current-task-strip" onClick={() => onNavigate('tasks')} title="查看我的任务">
-                {localRunRunning ? <BusyIndicator size={15} /> : <Clock3 size={15} aria-hidden="true" />}
-                <span>
-                  <strong>{localRunRunning ? '正在执行' : localRun.status === 'queued' ? '等待执行' : '执行等待中'} {localRun.title}</strong>
-                  <small>{localRun.stage}{localRun.count > 1 ? ` · 共 ${localRun.count} 个未结束` : ''}{localRunRunning && localRunElapsed !== null ? ` · 已运行 ${formatElapsedCn(localRunElapsed)}` : ''}</small>
-                </span>
-                <code title={localRun.runId}>{shortRunId(localRun.runId)}</code>
-                <span className="current-task-open-label">查看我的任务</span>
-              </button>
-            ) : null}
             {children}
           </div>
         </main>

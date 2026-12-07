@@ -72,7 +72,7 @@ function App(){
   });
  },
  get revision(){return mission.plan_revision}};
- return <Shell currentPage={page} approvalCount={0} workflowApprovalCount={0} identity={null} dashboardEnabled={false} agentVersion="fixture" updateBusy={false} currentTask={null} activeRunCount={0} activeRun={null} quickPluginViews={[]} onNavigate={target=>setPage(typeof target==='string'?target:target.page)} onOpenPluginView={noop} onOpenSettings={noop} onOpenDashboard={noop} onOpenBuiltinAi={noop} onCheckUpdate={noop} onOpenAgentDirectory={noop} onQuit={noop}>
+ return <Shell currentPage={page} approvalCount={0} workflowApprovalCount={0} identity={null} dashboardEnabled={false} agentVersion="fixture" updateBusy={false} currentTask={null} activeRunCount={0} quickPluginViews={[]} onNavigate={target=>setPage(typeof target==='string'?target:target.page)} onOpenPluginView={noop} onOpenSettings={noop} onOpenDashboard={noop} onOpenBuiltinAi={noop} onCheckUpdate={noop} onOpenAgentDirectory={noop} onQuit={noop}>
  <TaskCenterPage currentTask={null} dashboardEnabled={false} missionCatalog={catalog} initialMissionId={mission.mission_id} onLoadTaskHistory={async()=>[]} onLoadLocalActivity={async()=>activities()} onOpenDashboard={noop}/>
  </Shell>;
 }

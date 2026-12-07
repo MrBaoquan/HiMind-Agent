@@ -51,7 +51,7 @@ export const navigationSections: NavigationSection[] = [
     label: '自动化',
     items: [
       { key: 'workflows', icon: Workflow, label: '工作流' },
-      { key: 'schedules', icon: CalendarClock, label: '定时计划' },
+      { key: 'schedules', icon: CalendarClock, label: '定时任务' },
     ],
   },
   {
@@ -91,7 +91,7 @@ export function pageLabel(page: PageKey) {
       ai: 'AI 连接',
       settings: '设置',
       logs: '日志与诊断',
-      schedules: '定时计划',
+      schedules: '定时任务',
       workflows: '工作流',
       extensions: '市场',
       development: '开发工作区',

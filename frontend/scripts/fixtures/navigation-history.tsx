@@ -58,7 +58,7 @@ function App() {
   window.navigationFixture = { navigate, stack: () => history.current, route: () => route, workflowContext: () => workflowContext.current };
   const backLabel = frames.length ? `返回${frames[frames.length - 1].label}` : undefined;
   return <Shell currentPage={route.page} onNavigate={navigate} onBack={frames.length ? back : undefined} backLabel={backLabel}
-    approvalCount={0} workflowApprovalCount={0} inboxComplete identity={null} dashboardEnabled={false} agentVersion="fixture" updateBusy={false} currentTask={null} activeRunCount={0} activeRun={null} quickPluginViews={[]}
+    approvalCount={0} workflowApprovalCount={0} inboxComplete identity={null} dashboardEnabled={false} agentVersion="fixture" updateBusy={false} currentTask={null} activeRunCount={0} quickPluginViews={[]}
     onOpenPluginView={noop} onOpenSettings={noop} onOpenDashboard={noop} onOpenBuiltinAi={noop} onCheckUpdate={noop} onOpenAgentDirectory={noop} onQuit={noop}>
     <style>{'.nav-project-host { height: calc(100vh - 152px); min-height: 0; } .nav-project-host > .project-overview { height: 100%; }'}</style>
     {route.page === 'workspaces' ? <div className="nav-project-host"><WorkspaceProjectOverview projectId="p" includeChildren={false} scope={new Set(['p'])} registry={registry} missions={catalog.missions} activities={catalog.activities} catalogLoading={catalog.loading} workflowCenter={workflowSnapshot} initialContext={contexts.current.get('p')} onContextChange={value => contexts.current.set('p', value)} onOpenWork={navigate} /></div>

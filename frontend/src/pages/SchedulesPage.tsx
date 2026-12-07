@@ -1860,6 +1860,36 @@ export function SchedulesPage({ active = true, snapshot, skills, onRefreshWorkfl
             ) : null}
             {!editMode && selected ? (
               <section className="workflow-section">
+                <div className="workflow-run-context is-schedule">
+                  {/* 停用的计划不会再跑，next_run_at 也不再推进：这一格说状态，不说一个不会发生的时刻。 */}
+                  <div>
+                    <span>{selected.kind === 'mission' ? '下次触发' : '下次执行'}</span>
+                    <strong>{requiresUpgrade ? (selected.enabled ? '待升级' : '已停用') : selected.enabled ? formatCompactStamp(selected.next_run_at, nowMs) : '已停用'}</strong>
+                    {/* 出路跟着状态写在这里，而不是再占一行说明：启停控件只在左侧列表行尾，
+                        详情不再挂第二枚按钮，也没有第二处说「已停用」。 */}
+                    <small>{requiresUpgrade ? '旧计划需升级执行权限后才能启用或立即创建任务。' : selected.enabled ? formatCountdown(selected.next_run_at, nowMs) : '打开左侧的开关后恢复自动运行'}</small>
+                  </div>
+                  <div><span>上次结果</span><strong>{lastResultLabel(selected)}</strong>{selected.last_run_at ? <small>{formatStamp(selected.last_run_at)}</small> : null}</div>
+                </div>
+                {selected.kind === 'workflow' && (onOpenWorkflow || (onOpenWorkflowRun && selected.last_run_id)) ? <div className="schedule-actions">
+                  {onOpenWorkflow ? <button type="button" className="btn" onClick={() => onOpenWorkflow(selected.target_id)}>打开工作流</button> : null}
+                  {onOpenWorkflowRun && selected.last_run_id ? <button type="button" className="btn" onClick={() => onOpenWorkflowRun(selected.last_run_id)}>查看上次运行</button> : null}
+                </div> : null}
+                {selected.kind === 'skill' && selected.last_run_id ? (
+                  <div className="schedule-actions">
+                    <button type="button" className="btn" onClick={() => void onRevealSkillRun(selected.last_run_id)}>
+                      <FolderOpen size={14} />打开上次结果
+                    </button>
+                  </div>
+                ) : null}
+                {selected.last_error ? <div className="workflow-inline-error">{selected.last_error}</div> : null}
+                {selected.kind === 'mission' && manualReceipt?.scheduleId === selected.id ? (
+                  <p role="status">{OCCURRENCE_STATUS[manualReceipt.receipt.status]}</p>
+                ) : null}
+              </section>
+            ) : null}
+            {!editMode && selected ? (
+              <section className="workflow-section">
                 <div className="workflow-section-title"><strong>这条计划</strong></div>
                 <div className="schedule-facts">
                   <div>
@@ -1929,38 +1959,6 @@ export function SchedulesPage({ active = true, snapshot, skills, onRefreshWorkfl
                 {missionCriteria(selected.input).length ? <ul aria-label="验收标准">
                   {missionCriteria(selected.input).map((criterion, index) => <li key={index}>{criterion}</li>)}
                 </ul> : null}
-              </section>
-            ) : null}
-            {!editMode && selected ? (
-              <section className="workflow-section">
-                <div className="workflow-section-title"><strong>执行情况</strong></div>
-                <div className="workflow-run-context is-schedule">
-                  {/* 停用的计划不会再跑，next_run_at 也不再推进：这一格说状态，不说一个不会发生的时刻。 */}
-                  <div>
-                    <span>{selected.kind === 'mission' ? '下次触发' : '下次执行'}</span>
-                    <strong>{requiresUpgrade ? (selected.enabled ? '待升级' : '已停用') : selected.enabled ? formatCompactStamp(selected.next_run_at, nowMs) : '已停用'}</strong>
-                    {/* 出路跟着状态写在这里，而不是再占一行说明：启停控件只在左侧列表行尾，
-                        详情不再挂第二枚按钮，也没有第二处说「已停用」。 */}
-                    <small>{requiresUpgrade ? '旧计划需升级执行权限后才能启用或立即创建任务。' : selected.enabled ? formatCountdown(selected.next_run_at, nowMs) : '打开左侧的开关后恢复自动运行'}</small>
-                  </div>
-                  <div><span>{selected.kind === 'mission' ? '上次触发' : '上次执行'}</span><strong>{formatStamp(selected.last_run_at)}</strong></div>
-                  <div><span>上次结果</span><strong>{lastResultLabel(selected)}</strong></div>
-                </div>
-                {selected.kind === 'workflow' && (onOpenWorkflow || (onOpenWorkflowRun && selected.last_run_id)) ? <div className="schedule-actions">
-                  {onOpenWorkflow ? <button type="button" className="btn" onClick={() => onOpenWorkflow(selected.target_id)}>打开工作流</button> : null}
-                  {onOpenWorkflowRun && selected.last_run_id ? <button type="button" className="btn" onClick={() => onOpenWorkflowRun(selected.last_run_id)}>查看上次运行</button> : null}
-                </div> : null}
-                {selected.kind === 'skill' && selected.last_run_id ? (
-                  <div className="schedule-actions">
-                    <button type="button" className="btn" onClick={() => void onRevealSkillRun(selected.last_run_id)}>
-                      <FolderOpen size={14} />打开上次结果
-                    </button>
-                  </div>
-                ) : null}
-                {selected.last_error ? <div className="workflow-inline-error">{selected.last_error}</div> : null}
-                {selected.kind === 'mission' && manualReceipt?.scheduleId === selected.id ? (
-                  <p role="status">{OCCURRENCE_STATUS[manualReceipt.receipt.status]}</p>
-                ) : null}
               </section>
             ) : null}
             {!editMode && selected?.kind === 'mission' ? (

@@ -39,7 +39,7 @@ function Fixture(){
   if(fullShell){
     Object.assign(window,{__page:page,__fromPlugin:()=>{state={...state,presentation:'embedded',visible:false};callbacks.get(events.get('plugin-view-host-activate'))?.({payload:state});}});
     const noop=()=>{};
-    return <Shell currentPage={page as any} approvalCount={0} workflowApprovalCount={0} identity={null} dashboardEnabled={false} agentVersion="fixture" updateBusy={false} currentTask={null} activeRunCount={0} activeRun={null} quickPluginViews={[view]} onNavigate={target=>setPage(typeof target==='string'?target:target.page)} onPluginViewError={error=>{window.__pluginError=String(error)}} onOpenPluginView={async()=>{throw Error('legacy route used')}} onOpenSettings={()=>setPage('settings')} onOpenDashboard={noop} onOpenBuiltinAi={noop} onCheckUpdate={noop} onOpenAgentDirectory={noop} onQuit={noop}><div /></Shell>;
+    return <Shell currentPage={page as any} approvalCount={0} workflowApprovalCount={0} identity={null} dashboardEnabled={false} agentVersion="fixture" updateBusy={false} currentTask={null} activeRunCount={0} quickPluginViews={[view]} onNavigate={target=>setPage(typeof target==='string'?target:target.page)} onPluginViewError={error=>{window.__pluginError=String(error)}} onOpenPluginView={async()=>{throw Error('legacy route used')}} onOpenSettings={()=>setPage('settings')} onOpenDashboard={noop} onOpenBuiltinAi={noop} onCheckUpdate={noop} onOpenAgentDirectory={noop} onQuit={noop}><div /></Shell>;
   }
   return <main style={{position:'fixed',inset:0,display:'flex',flexDirection:'column',background:'var(--bg)'}}>
     <nav style={{height:48,display:'flex',gap:8,flexShrink:0}}><button onClick={()=>setActive(value=>!value)}>切换区域</button><button onClick={()=>setOverlay(true)}>测试弹层</button></nav>

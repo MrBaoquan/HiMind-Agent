@@ -48,13 +48,19 @@ try {
     const idle = await help.boundingBox();
     assert.equal(await tasks.locator('.busy-indicator').count(), 0);
     assert.match(await tasks.getAttribute('title'), /当前没有执行中的任务/);
-    for (const [button, label] of [['启动一项', '1 个运行中'], ['启动多项', '12 个运行中'], ['工作台任务', '执行中']]) {
+    for (const [button, label] of [['启动一项', '样例运行'], ['启动多项', '12 个运行中'], ['工作台任务', '执行中']]) {
       await page.getByRole('button', { name: button, exact: true }).click();
       await page.waitForFunction(label => document.querySelector('.app-status-chip')?.getAttribute('aria-label')?.includes(label), label);
       assert.equal(await tasks.locator('svg.lucide-activity').count(), 1, 'task identity remains visible');
       assert.equal(await tasks.locator('.busy-indicator').count(), 1);
       const box = await help.boundingBox();
       assert.ok(Math.abs(box.x - idle.x) <= 1, 'help must not move when task state changes');
+      assert.equal(await page.locator('.current-task-strip').count(), 0);
+      if (button === '启动一项') {
+        await tasks.click();
+        await page.getByRole('heading', { name: 'workflows', exact: true }).waitFor();
+        assert.equal(await page.getByLabel('调用结果').textContent(), 'fixture-run');
+      }
     }
     const metrics = await page.evaluate(() => {
       const selectors = ['.app-menu-bar', '.app-menu-drag-space', '.app-title-actions', '.app-status-chip', '.app-help-button', '.app-window-controls'];
@@ -101,6 +107,9 @@ try {
     const account = page.getByRole('button', { name: '打开账号菜单', exact: true });
     await account.click();
     await page.getByRole('menu', { name: '账号菜单' }).waitFor();
+    await page.getByRole('menuitem', { name: '账号与凭据', exact: true }).click();
+    assert.equal(await page.getByLabel('调用结果').textContent(), 'account-settings');
+    await account.click();
     await page.getByRole('heading', { name: 'help', exact: true }).click();
     assert.equal(await page.getByRole('menu', { name: '账号菜单' }).count(), 0, 'account popup still closes outside');
     await page.emulateMedia({ reducedMotion: 'reduce' });
