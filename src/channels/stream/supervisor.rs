@@ -1454,7 +1454,8 @@ fn organize_pending(
                 json!({"operation":"response", "material":{
                     "subscription_id":record.id, "kind":scope.kind, "organization_id":scope.organization_id,
                     "account_id":scope.account_id, "message": {
-                        "conversation_id":message.conversation_id, "text":message.text.chars().take(1501).collect::<String>()
+                        "conversation_id":message.conversation_id, "sender_id":message.sender_id,
+                        "text":message.text.chars().take(1501).collect::<String>()
                     }
                 }}),
                 None,
@@ -1529,7 +1530,7 @@ fn organize_pending(
                 json!({"operation":"response", "material":{
                     "subscription_id":record.id, "kind":"group", "organization_id":scope.organization_id,
                     "account_id":scope.account_id, "message": {
-                        "conversation_id":message.conversation_id,
+                        "conversation_id":message.conversation_id, "sender_id":message.sender_id,
                         "text":message.text.chars().take(1501).collect::<String>()
                     }
                 }}),
