@@ -96,9 +96,9 @@ foreach ($name in @('MIT-LICENSE.txt', 'README.md')) {
 $keyPath=Join-Path $fixture 'fixture-public-key.pem'
 [IO.File]::WriteAllText($keyPath,'fixture-public-key')
 $env:HIMIND_SIGNING_PUBLIC_KEY_PATH=$keyPath
-$env:HIMIND_EXTENSION_SIGNING_PUBLIC_KEY_PATH=$keyPath
+Remove-Item Env:HIMIND_EXTENSION_SIGNING_PUBLIC_KEY_PATH -ErrorAction SilentlyContinue
 $env:HIMIND_SIGNING_KEY_ID='fixture-update'
-$env:HIMIND_EXTENSION_SIGNING_KEY_ID='fixture-extension'
+Remove-Item Env:HIMIND_EXTENSION_SIGNING_KEY_ID -ErrorAction SilentlyContinue
 foreach ($file in @('mcp','launcher','updater')) { Write-Fixture "src\$file.rs" "fn main() {`n    println!(`"fixture` temporary` binary`");`n}`n" }
 Write-Fixture 'frontend\package.json' '{"name":"build-fixture-ui","version":"1.0.0","scripts":{"build":"node build.cjs","check:ui":"node check.cjs"}}'
 Write-Fixture 'frontend\package-lock.json' '{"name":"build-fixture-ui","version":"1.0.0","lockfileVersion":3,"requires":true,"packages":{"":{"name":"build-fixture-ui","version":"1.0.0"}}}'
@@ -123,6 +123,9 @@ Assert-Pipeline ($cold.result -eq 'PASS' -and $cold.full_tests) 'Cold fixture fa
 Assert-Pipeline ($cold.machine.ready -and $cold.machine.tool_versions.node -and $cold.machine.tool_versions.rustc) 'Candidate omitted its successful machine/toolchain compatibility report'
 [void](Read-BuildManifest $cold.manifest -RequireVerification)
 $coldManifest = Read-BuildManifest $cold.manifest -RequireVerification
+Assert-Pipeline ($coldManifest.extension_signature_policy -eq 'open' -and
+    $coldManifest.tools.environment.HIMIND_EXTENSION_SIGNING_PUBLIC_KEY_PATH -eq 'UNSET') 'Open candidate required an embedded extension key'
+$checks.Add('open-candidate-without-extension-key')
 Assert-Pipeline ((Get-BuildHash $coldManifest.runtime) -eq (Get-BuildHash (Get-AgentRuntimePolicy))) 'Candidate omitted external-clients runtime policy'
 $legacyPath = Join-Path (Split-Path -Parent $cold.manifest) 'legacy-bundled-manifest.json'
 $legacyManifest = Get-Content -LiteralPath $cold.manifest -Raw | ConvertFrom-Json -AsHashtable

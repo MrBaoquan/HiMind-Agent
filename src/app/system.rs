@@ -141,17 +141,222 @@ pub(crate) fn signed_agent_updates_required() -> bool {
         .unwrap_or_else(|_| !EMBEDDED_UPDATE_PUBLIC_KEY_PEM.trim().is_empty())
 }
 
-/// 扩展分发是否必须签名。判据与 Agent 更新一致：内嵌了生产公钥就默认要求签名，
-/// 否则（开发期、未内置密钥的构建）只做「有签名就校验」。
-/// 私有仓库自建分发可以显式设 `HIMIND_REQUIRE_SIGNED_EXTENSIONS=false` 关闭要求。
+/// 扩展分发是否必须签名。默认开放，组织环境可显式设置
+/// `HIMIND_REQUIRE_SIGNED_EXTENSIONS=true` 切换为仅可信签名制品。
 pub(crate) fn signed_extension_releases_required() -> bool {
     match env::var("HIMIND_REQUIRE_SIGNED_EXTENSIONS") {
         Ok(value) => {
             let value = value.trim();
             !(value.eq_ignore_ascii_case("false") || value == "0" || value.is_empty())
         }
-        Err(_) => !EMBEDDED_UPDATE_PUBLIC_KEY_PEM.trim().is_empty(),
+        // Extension provenance is user-controlled by default. A signed-only
+        // organisation can opt in through the same policy boundary without
+        // affecting the independent Agent update trust root.
+        Err(_) => false,
     }
+}
+
+#[derive(Deserialize, Serialize)]
+struct ExtensionSourceReview {
+    label: String,
+    version: String,
+    source: String,
+    artifact_sha256: String,
+    content_sha256: String,
+    signature_verified: bool,
+    #[serde(default)]
+    user_confirmed: bool,
+}
+
+thread_local! {
+    static EXTENSION_REVIEW_BACKGROUND: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Background reconciliation can reuse a review or a verified signature. It
+/// must leave interactive decisions to the user-initiated installation flow.
+pub(crate) fn without_extension_review<T>(run: impl FnOnce() -> T) -> T {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            EXTENSION_REVIEW_BACKGROUND.set(self.0);
+        }
+    }
+    let _restore = Restore(EXTENSION_REVIEW_BACKGROUND.replace(true));
+    run()
+}
+
+fn extension_review_path(
+    label: &str,
+    version: &str,
+    content_sha256: &str,
+) -> Result<PathBuf, Box<dyn Error>> {
+    crate::extension_contracts::validate_sha256("extension content sha256", content_sha256)?;
+    let key = serde_json::to_vec(&(label, version, content_sha256))?;
+    Ok(crate::store::paths::agent_home()
+        .join("extension-source-reviews")
+        .join(format!("{:x}.json", Sha256::digest(key))))
+}
+
+/// Store the artifact actually reviewed, indexed by its installed payload
+/// identity so reopening an unchanged installation can reuse that decision.
+pub(crate) fn review_extension_source(
+    label: &str,
+    version: &str,
+    source: &str,
+    artifact_sha256: &str,
+    content_sha256: &str,
+    declarations: &[String],
+    signature_verified: bool,
+) -> Result<(), Box<dyn Error>> {
+    let path = extension_review_path(label, version, content_sha256)?;
+    crate::extension_contracts::validate_sha256("extension artifact sha256", artifact_sha256)?;
+    if !signature_verified && signed_extension_releases_required() {
+        return Err(unsigned_extension_release_error(label).into());
+    }
+    let background = EXTENSION_REVIEW_BACKGROUND.get();
+    let existing = read_extension_review(&path)?;
+    if existing.as_ref().is_some_and(|review| {
+        review.signature_verified == signature_verified
+            && review.source == source
+            && review.artifact_sha256 == artifact_sha256
+            && (review.user_confirmed || (background && signature_verified))
+    }) {
+        return Ok(());
+    }
+    if !background || !signature_verified {
+        request_extension_source_review(
+            label,
+            version,
+            source,
+            artifact_sha256,
+            declarations,
+            if signature_verified {
+                "已验签"
+            } else {
+                "未签名，用户自担风险"
+            },
+            false,
+        )?;
+    }
+    let review = ExtensionSourceReview {
+        label: label.into(),
+        version: version.into(),
+        source: source.into(),
+        artifact_sha256: artifact_sha256.into(),
+        content_sha256: content_sha256.into(),
+        signature_verified,
+        user_confirmed: !background,
+    };
+    crate::store::atomic_file::atomic_write(&path, &serde_json::to_vec_pretty(&review)?)?;
+    Ok(())
+}
+
+fn read_extension_review(path: &Path) -> Result<Option<ExtensionSourceReview>, Box<dyn Error>> {
+    match fs::read(path) {
+        Ok(bytes) => Ok(Some(serde_json::from_slice(&bytes)?)),
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error.into()),
+    }
+}
+
+pub(crate) fn review_extension_activation(
+    label: &str,
+    version: &str,
+    source: &str,
+    content_sha256: &str,
+    declarations: &[String],
+    package_signature_verified: bool,
+) -> Result<(), Box<dyn Error>> {
+    let path = extension_review_path(label, version, content_sha256)?;
+    let existing = read_extension_review(&path)?;
+    let signed = package_signature_verified
+        || existing
+            .as_ref()
+            .is_some_and(|review| review.signature_verified);
+    if !signed && signed_extension_releases_required() {
+        return Err(unsigned_extension_release_error(label).into());
+    }
+    if existing
+        .as_ref()
+        .is_some_and(|review| review.user_confirmed)
+        || (signed && EXTENSION_REVIEW_BACKGROUND.get())
+    {
+        return Ok(());
+    }
+    let mut review = existing.unwrap_or_else(|| ExtensionSourceReview {
+        label: label.into(),
+        version: version.into(),
+        source: source.into(),
+        artifact_sha256: content_sha256.into(),
+        content_sha256: content_sha256.into(),
+        signature_verified: signed,
+        user_confirmed: false,
+    });
+    request_extension_source_review(
+        label,
+        version,
+        &review.source,
+        &review.artifact_sha256,
+        declarations,
+        if signed {
+            "已验签"
+        } else {
+            "缺少可核验的签名记录，用户自担风险"
+        },
+        true,
+    )?;
+    review.user_confirmed = true;
+    review.signature_verified = signed;
+    crate::store::atomic_file::atomic_write(&path, &serde_json::to_vec_pretty(&review)?)?;
+    Ok(())
+}
+
+fn request_extension_source_review(
+    label: &str,
+    version: &str,
+    source: &str,
+    sha256: &str,
+    declarations: &[String],
+    status: &str,
+    activation: bool,
+) -> Result<(), Box<dyn Error>> {
+    if EXTENSION_REVIEW_BACKGROUND.get() {
+        return Err("此扩展来源需要用户确认，请在扩展管理中手动安装或启用".into());
+    }
+    let single_line = |value: &str| {
+        value
+            .chars()
+            .map(|ch| if ch.is_control() { ' ' } else { ch })
+            .collect::<String>()
+    };
+    let label = single_line(label);
+    let version = single_line(version);
+    let source = single_line(source);
+    let permissions = if declarations.is_empty() {
+        "无声明".to_string()
+    } else {
+        declarations
+            .iter()
+            .map(|value| single_line(value))
+            .collect::<Vec<_>>()
+            .join("、")
+    };
+    let action = if activation { "启用" } else { "安装" };
+    let description = format!(
+        "{label} v{version}\n来源：{source}\nSHA-256：{sha256}\n签名：{status}\n声明的权限或功能：{permissions}"
+    );
+    if !crate::approval::manager::ApprovalManager::global().request_explicit_capability_approval(
+        if activation {
+            "extension.source.enable"
+        } else {
+            "extension.source.install"
+        },
+        format!("确认{action}扩展"),
+        description,
+    )? {
+        return Err(format!("用户未确认{action}扩展").into());
+    }
+    Ok(())
 }
 
 /// 签名要求被拒绝时的统一提示：告诉调用方怎么补救，而不是只报「失败」。
@@ -159,7 +364,7 @@ pub(crate) fn unsigned_extension_release_error(id: &str) -> String {
     format!(
         "{id} 的发布清单没有签名，当前分发策略要求签名制品。\
          请在发布侧配置 HIMIND_EXTENSION_SIGNING_PRIVATE_KEY_PATH 与 HIMIND_EXTENSION_SIGNING_KEY_ID 后重新发布；\
-         自建分发可用 HIMIND_REQUIRE_SIGNED_EXTENSIONS=false 关闭签名要求。"
+         组织可在扩展签名策略中管理可信来源。"
     )
 }
 
@@ -3141,6 +3346,71 @@ mod tests {
             }
             let _ = std::fs::remove_dir_all(&self.root);
         }
+    }
+
+    #[test]
+    fn extension_reviews_bind_source_artifact_and_installed_content() {
+        let _home = PinnedHome::new("extension-source-review", "extension-review-test");
+        let artifact = "a".repeat(64);
+        let content = "b".repeat(64);
+        let changed = "c".repeat(64);
+        let label = "Plugin fixture (com.example.source-review)";
+        let version = "1.2.3";
+        let source = "https://example.invalid/releases/local.hmpkg";
+        without_extension_review(|| {
+            assert!(review_extension_source(
+                label,
+                version,
+                source,
+                &artifact,
+                &content,
+                &[],
+                false
+            )
+            .is_err());
+            review_extension_source(label, version, source, &artifact, &content, &[], true)
+                .unwrap();
+            let path = extension_review_path(label, version, &content).unwrap();
+            let mut review = read_extension_review(&path).unwrap().unwrap();
+            assert!(review.signature_verified);
+            assert_eq!(review.source, source);
+            assert_eq!(review.artifact_sha256, artifact);
+            review_extension_activation(label, version, source, &content, &[], false).unwrap();
+            assert!(
+                review_extension_activation(label, version, source, &changed, &[], false).is_err()
+            );
+
+            // An unsigned receipt represents an already accepted installation.
+            review.signature_verified = false;
+            review.user_confirmed = true;
+            crate::store::atomic_file::atomic_write(&path, &serde_json::to_vec(&review).unwrap())
+                .unwrap();
+            if !signed_extension_releases_required() {
+                review_extension_source(label, version, source, &artifact, &content, &[], false)
+                    .unwrap();
+                assert!(review_extension_source(
+                    label,
+                    version,
+                    source,
+                    &changed,
+                    &content,
+                    &[],
+                    false
+                )
+                .is_err());
+                assert!(review_extension_source(
+                    label,
+                    version,
+                    "another source",
+                    &artifact,
+                    &content,
+                    &[],
+                    false
+                )
+                .is_err());
+                review_extension_activation(label, version, source, &content, &[], false).unwrap();
+            }
+        });
     }
 
     #[test]

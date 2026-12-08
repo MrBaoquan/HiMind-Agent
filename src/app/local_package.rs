@@ -7,6 +7,47 @@ use std::path::{Path, PathBuf};
 pub(crate) const CHECKSUMS_FILE: &str = "checksums.sha256";
 pub(crate) const SIGNATURE_FILE: &str = "manifest.sig";
 
+pub(crate) fn sha256_file(path: &Path) -> Result<String, Box<dyn Error>> {
+    let mut hash = Sha256::new();
+    std::io::copy(&mut File::open(path)?, &mut hash)?;
+    Ok(format!("{:x}", hash.finalize()))
+}
+
+/// Verifies the optional signature over the checksum manifest. Callers still
+/// validate the individual payload files with their package-specific checks.
+pub(crate) fn verify_package_signature(
+    root: &Path,
+    required: bool,
+) -> Result<bool, Box<dyn Error>> {
+    #[derive(serde::Deserialize)]
+    struct Signature {
+        signature: String,
+        key_id: String,
+        algorithm: String,
+    }
+
+    let path = root.join(SIGNATURE_FILE);
+    let bytes = match fs::read(&path) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound && !required => {
+            return Ok(false)
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Err("制品缺少 manifest.sig：该安装要求已签名制品。".into());
+        }
+        Err(error) => return Err(error.into()),
+    };
+    let metadata: Signature = serde_json::from_slice(&bytes)?;
+    crate::app::system::verify_extension_artifact_signature(
+        &root.join(CHECKSUMS_FILE),
+        &metadata.signature,
+        &metadata.key_id,
+        &metadata.algorithm,
+        true,
+    )?;
+    Ok(true)
+}
+
 /// 这个文件是打包账本本身，不是扩展内容：它不能出现在自己的账本行里，
 /// 也不参与包内容比较，否则同一份内容换个打单顺序就变成了「内容不一致」。
 pub(crate) fn is_checksums_file(name: &str) -> bool {
@@ -131,7 +172,7 @@ pub(crate) fn stage_local_package(
             .strip_prefix(source)?
             .to_string_lossy()
             .replace('\\', "/");
-        if is_checksums_file(&relative) || is_pruned(&relative) || !select(&relative) {
+        if is_packaging_metadata(&relative) || is_pruned(&relative) || !select(&relative) {
             continue;
         }
         entries.push((
@@ -165,10 +206,15 @@ pub(crate) fn stage_local_package(
         fs::copy(path, &target)?;
         manifest.push_str(&format!(
             "{:x}  {relative}\n",
-            Sha256::digest(fs::read(path)?)
+            Sha256::digest(fs::read(target)?)
         ));
     }
-    fs::write(staging.join(CHECKSUMS_FILE), manifest)?;
+    if source.join(SIGNATURE_FILE).exists() {
+        fs::copy(source.join(CHECKSUMS_FILE), staging.join(CHECKSUMS_FILE))?;
+        fs::copy(source.join(SIGNATURE_FILE), staging.join(SIGNATURE_FILE))?;
+    } else {
+        fs::write(staging.join(CHECKSUMS_FILE), manifest)?;
+    }
     Ok(entries.into_iter().map(|entry| entry.0).collect())
 }
 

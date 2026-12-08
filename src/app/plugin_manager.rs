@@ -346,6 +346,16 @@ pub(crate) fn install_local_package_from_source(
     path: &Path,
     source_kind: &str,
 ) -> Result<(), Box<dyn Error>> {
+    install_local_package_with_trust(path, source_kind, None, false, false)
+}
+
+pub(crate) fn install_local_package_with_trust(
+    path: &Path,
+    source_kind: &str,
+    provenance: Option<&str>,
+    verified_release: bool,
+    require_package_signature: bool,
+) -> Result<(), Box<dyn Error>> {
     let source = path.canonicalize()?;
     if !source.is_file() && !source.is_dir() {
         return Err("本地插件路径不存在".into());
@@ -366,7 +376,11 @@ pub(crate) fn install_local_package_from_source(
         {
             return Err("本地插件文件必须是 .hmpkg".into());
         }
-        source.as_path()
+        if fs::metadata(&source)?.len() > MAX_PLUGIN_ARCHIVE_BYTES {
+            return Err("本地插件包超过 512 MiB 限制".into());
+        }
+        fs::copy(&source, &temporary_archive)?;
+        temporary_archive.as_path()
     };
     if fs::metadata(archive_path)?.len() > MAX_PLUGIN_ARCHIVE_BYTES {
         if temporary_archive.exists() {
@@ -409,11 +423,11 @@ pub(crate) fn install_local_package_from_source(
                 .unwrap_or("local.hmpkg")
                 .to_string(),
             file_size: fs::metadata(archive_path)?.len(),
-            sha256: String::new(),
+            sha256: crate::app::local_package::sha256_file(archive_path)?,
             signature: String::new(),
             signature_key_id: String::new(),
             signature_algorithm: String::new(),
-            download_url: String::new(),
+            download_url: provenance.map_or_else(|| source.display().to_string(), str::to_owned),
             source: source_kind.trim().to_string(),
             assignment: "optional".to_string(),
             management: "user_managed".to_string(),
@@ -440,7 +454,12 @@ pub(crate) fn install_local_package_from_source(
                 })
                 .collect(),
         };
-        install_archive(archive_path, &item)
+        install_archive_with_trust(
+            archive_path,
+            &item,
+            verified_release,
+            require_package_signature,
+        )
     })();
     if temporary_archive.exists() {
         let _ = fs::remove_file(&temporary_archive);
@@ -702,7 +721,7 @@ fn install_catalog_item(
     }
     ensure_agent_version_supported(&item.min_agent_version)?;
     let archive = download(client, options, agent_id, item)?;
-    let result = install_archive(&archive, item);
+    let result = install_archive_with_trust(&archive, item, !item.signature.is_empty(), false);
     let _ = fs::remove_file(archive);
     result
 }
@@ -726,7 +745,7 @@ pub(crate) fn install_public_catalog_item(
         .user_agent("HiMind-Agent")
         .build()?;
     let archive = download_public(&client, item, require_signature)?;
-    let result = install_archive(&archive, item);
+    let result = install_archive_with_trust(&archive, item, !item.signature.is_empty(), false);
     let _ = fs::remove_file(archive);
     result
 }
@@ -1191,10 +1210,45 @@ pub(crate) fn set_enabled(plugin_id: &str, enabled: bool) -> Result<(), Box<dyn 
     }
     let marker = root.join("disabled");
     if enabled {
-        crate::capability::plugin::reset_plugin_health(plugin_id)?;
         if marker.exists() {
+            let current = root.join("current");
+            let manifest: PluginManifest = serde_json::from_str(
+                fs::read_to_string(current.join("plugin.json"))?.trim_start_matches('\u{feff}'),
+            )?;
+            crate::capability::plugin::validate_plugin_version(&manifest.version)?;
+            let version_root = root.join("versions").join(&manifest.version);
+            let payload = if version_root.is_dir() {
+                &version_root
+            } else {
+                &current
+            };
+            verify_plugin_checksums_at(payload, payload == &current)?;
+            let sha256 = crate::app::local_package::sha256_file(&payload.join("checksums.sha256"))?;
+            verify_plugin_checksums_at(&current, true)?;
+            let activation_matches_review = || -> Result<bool, Box<dyn Error>> {
+                Ok(sha256
+                    == crate::app::local_package::sha256_file(&current.join("checksums.sha256"))?)
+            };
+            if !activation_matches_review()? {
+                return Err("插件实际内容与已安装版本不一致".into());
+            }
+            let signed = crate::app::local_package::verify_package_signature(&current, false)?
+                || crate::app::local_package::verify_package_signature(payload, false)?;
+            crate::app::system::review_extension_activation(
+                &format!("插件 {}（{}）", manifest.name, manifest.id),
+                &manifest.version,
+                &current.display().to_string(),
+                &sha256,
+                &manifest.permissions,
+                signed,
+            )?;
+            verify_plugin_checksums_at(&current, true)?;
+            if !activation_matches_review()? {
+                return Err("插件内容在审批期间发生变化".into());
+            }
             fs::remove_file(marker)?;
         }
+        crate::capability::plugin::reset_plugin_health(plugin_id)?;
     } else {
         fs::write(marker, b"disabled")?;
     }
@@ -1313,7 +1367,7 @@ fn download(
         &item.signature,
         &item.signature_key_id,
         &item.signature_algorithm,
-        true,
+        crate::app::system::signed_extension_releases_required(),
     )?;
     Ok(path)
 }
@@ -1376,7 +1430,19 @@ fn download_public(
     Ok(path)
 }
 
+#[cfg(test)]
 fn install_archive(archive_path: &Path, item: &PluginCatalogItem) -> Result<(), Box<dyn Error>> {
+    crate::app::system::without_extension_review(|| {
+        install_archive_with_trust(archive_path, item, true, false)
+    })
+}
+
+fn install_archive_with_trust(
+    archive_path: &Path,
+    item: &PluginCatalogItem,
+    verified_release: bool,
+    require_package_signature: bool,
+) -> Result<(), Box<dyn Error>> {
     if fs::metadata(archive_path)?.len() > MAX_PLUGIN_ARCHIVE_BYTES {
         return Err("插件制品超过 512 MiB 限制".into());
     }
@@ -1442,6 +1508,11 @@ fn install_archive(archive_path: &Path, item: &PluginCatalogItem) -> Result<(), 
             std::io::copy(&mut entry, &mut File::create(output)?)?;
         }
         verify_plugin_checksums(&staging)?;
+        let signed = crate::app::local_package::verify_package_signature(
+            &staging,
+            require_package_signature
+                || (!verified_release && crate::app::system::signed_extension_releases_required()),
+        )? || verified_release;
         let manifest_path = staging.join("plugin.json");
         let manifest: PluginManifest = serde_json::from_str(
             fs::read_to_string(manifest_path)?.trim_start_matches('\u{feff}'),
@@ -1450,6 +1521,15 @@ fn install_archive(archive_path: &Path, item: &PluginCatalogItem) -> Result<(), 
             return Err("插件 Manifest ID 或版本与发布记录不一致".into());
         }
         validate_manifest_contributions(&staging, &manifest)?;
+        crate::app::system::review_extension_source(
+            &format!("插件 {}（{}）", manifest.name, manifest.id),
+            &manifest.version,
+            &item.download_url,
+            &crate::app::local_package::sha256_file(archive_path)?,
+            &crate::app::local_package::sha256_file(&staging.join("checksums.sha256"))?,
+            &manifest.permissions,
+            signed,
+        )?;
         // 台账里的 item 来自发布记录或本地包，拼接之前必须确认落点还在插件目录内：
         // 版本号过了字符集校验也挡不住"插件目录被换成指向别处的联接"。
         let version_dir = root_guard.ensure_within(
@@ -1648,6 +1728,13 @@ fn parse_plugin_checksums(content: &str) -> Result<HashMap<String, String>, Box<
 }
 
 pub(crate) fn verify_plugin_checksums(root: &Path) -> Result<(), Box<dyn Error>> {
+    verify_plugin_checksums_at(root, false)
+}
+
+fn verify_plugin_checksums_at(
+    root: &Path,
+    installed_projection: bool,
+) -> Result<(), Box<dyn Error>> {
     let checksum_path = root.join("checksums.sha256");
     let content = fs::read_to_string(&checksum_path).map_err(|_| "插件包缺少 checksums.sha256")?;
     let expected = parse_plugin_checksums(&content)?;
@@ -1655,7 +1742,7 @@ pub(crate) fn verify_plugin_checksums(root: &Path) -> Result<(), Box<dyn Error>>
     let mut actual_files = HashSet::new();
     for entry in walkdir::WalkDir::new(root) {
         let entry = entry?;
-        if !entry.file_type().is_file() || entry.path() == checksum_path {
+        if !entry.file_type().is_file() {
             continue;
         }
         let relative = entry
@@ -1663,6 +1750,13 @@ pub(crate) fn verify_plugin_checksums(root: &Path) -> Result<(), Box<dyn Error>>
             .strip_prefix(root)?
             .to_string_lossy()
             .replace('\\', "/");
+        if crate::app::local_package::is_packaging_metadata(&relative)
+            || (installed_projection
+                && relative == "policy.json"
+                && !expected.contains_key(&relative))
+        {
+            continue;
+        }
         actual_files.insert(relative.clone());
         let expected_checksum = expected
             .get(&relative)

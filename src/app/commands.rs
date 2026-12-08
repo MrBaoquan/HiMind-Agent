@@ -2245,44 +2245,60 @@ pub(crate) fn get_extension_lock() -> Result<crate::app::extension_lock::Extensi
 }
 
 #[tauri::command]
-pub(crate) fn import_local_plugin(
+pub(crate) async fn import_local_plugin(
     state: State<'_, AgentState>,
 ) -> Result<serde_json::Value, String> {
-    let Some(path) = rfd::FileDialog::new()
-        .set_title("导入本地 HiMind 插件")
-        .add_filter("HiMind 插件", &["hmpkg"])
-        .pick_file()
-        .or_else(|| {
-            rfd::FileDialog::new()
-                .set_title("选择 HiMind 插件目录")
-                .pick_folder()
-        })
-    else {
-        return Err("已取消导入插件".to_string());
-    };
-    crate::app::plugin_manager::install_local_package_from_source(&path, ADHOC_SOURCE)
-        .map_err(|error| error.to_string())?;
-    registry_json_for_control_plane(control_plane_provider::available(&state.options))
-        .map_err(|error| error.to_string())
+    let state = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let Some(path) = rfd::FileDialog::new()
+            .set_title("导入本地 HiMind 插件")
+            .add_filter("HiMind 插件", &["hmpkg"])
+            .pick_file()
+            .or_else(|| {
+                rfd::FileDialog::new()
+                    .set_title("选择 HiMind 插件目录")
+                    .pick_folder()
+            })
+        else {
+            return Err("已取消导入插件".to_string());
+        };
+        crate::app::plugin_manager::install_local_package_from_source(&path, ADHOC_SOURCE)
+            .map_err(|error| error.to_string())?;
+        registry_json_for_control_plane(control_plane_provider::available(&state.options))
+            .map_err(|error| error.to_string())
+    })
+    .await
+    .map_err(|error| error.to_string())?
 }
 
 #[tauri::command]
-pub(crate) fn import_github_plugin(
+pub(crate) async fn import_github_plugin(
     repository: String,
     reference: String,
     subpath: Option<String>,
 ) -> Result<serde_json::Value, String> {
-    crate::app::github_source::import_plugin(
-        &repository,
-        &reference,
-        subpath.as_deref().unwrap_or(""),
-    )
-    .map_err(|error| error.to_string())
+    tauri::async_runtime::spawn_blocking(move || {
+        crate::app::github_source::import_plugin(
+            &repository,
+            &reference,
+            subpath.as_deref().unwrap_or(""),
+        )
+        .map_err(|error| error.to_string())
+    })
+    .await
+    .map_err(|error| error.to_string())?
 }
 
 #[tauri::command]
-pub(crate) fn import_github_plugin_url(source_url: String) -> Result<serde_json::Value, String> {
-    crate::app::github_source::import_plugin(&source_url, "", "").map_err(|error| error.to_string())
+pub(crate) async fn import_github_plugin_url(
+    source_url: String,
+) -> Result<serde_json::Value, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        crate::app::github_source::import_plugin(&source_url, "", "")
+            .map_err(|error| error.to_string())
+    })
+    .await
+    .map_err(|error| error.to_string())?
 }
 
 #[tauri::command]
@@ -3589,24 +3605,30 @@ pub(crate) fn read_skill_document(skill_id: String) -> Result<serde_json::Value,
 }
 
 #[tauri::command]
-pub(crate) fn import_local_skill(
+pub(crate) async fn import_local_skill(
     state: State<'_, AgentState>,
 ) -> Result<serde_json::Value, String> {
-    let Some(path) = rfd::FileDialog::new()
-        .set_title("导入本地 HiMind Skill")
-        .add_filter("HiMind Skill", &["hmskill", "zip"])
-        .pick_file()
-        .or_else(|| {
-            rfd::FileDialog::new()
-                .set_title("选择 HiMind Skill 目录")
-                .pick_folder()
-        })
-    else {
-        return Err("已取消导入 Skill".to_string());
-    };
-    let record = crate::app::skill_manager::install_local_package_from_source(&path, ADHOC_SOURCE)
-        .map_err(|error| error.to_string())?;
-    imported_skill_result(&state, record)
+    let state = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let Some(path) = rfd::FileDialog::new()
+            .set_title("导入本地 HiMind Skill")
+            .add_filter("HiMind Skill", &["hmskill", "zip"])
+            .pick_file()
+            .or_else(|| {
+                rfd::FileDialog::new()
+                    .set_title("选择 HiMind Skill 目录")
+                    .pick_folder()
+            })
+        else {
+            return Err("已取消导入 Skill".to_string());
+        };
+        let record =
+            crate::app::skill_manager::install_local_package_from_source(&path, ADHOC_SOURCE)
+                .map_err(|error| error.to_string())?;
+        imported_skill_result(&state, record)
+    })
+    .await
+    .map_err(|error| error.to_string())?
 }
 
 #[tauri::command]
@@ -3622,23 +3644,28 @@ pub(crate) fn set_skill_workspace(
 }
 
 #[tauri::command]
-pub(crate) fn set_skill_workspace_enabled(
+pub(crate) async fn set_skill_workspace_enabled(
     skill_id: String,
     enabled: bool,
     state: State<'_, AgentState>,
 ) -> Result<bool, String> {
-    let capability_facts = skill_capability_facts(&state)?;
-    let value = crate::skill::set_workspace_skill_enabled_json(
-        &skill_id,
-        enabled,
-        VERSION,
-        &capability_facts,
-    )
-    .map_err(|error| error.to_string())?;
-    Ok(value
-        .get("updated")
-        .and_then(serde_json::Value::as_bool)
-        .unwrap_or(false))
+    let state = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let capability_facts = skill_capability_facts(&state)?;
+        let value = crate::skill::set_workspace_skill_enabled_json(
+            &skill_id,
+            enabled,
+            VERSION,
+            &capability_facts,
+        )
+        .map_err(|error| error.to_string())?;
+        Ok(value
+            .get("updated")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false))
+    })
+    .await
+    .map_err(|error| error.to_string())?
 }
 
 #[tauri::command]
@@ -3654,31 +3681,41 @@ pub(crate) fn pick_skill_workspace() -> Result<crate::skill::target::SkillWorksp
 }
 
 #[tauri::command]
-pub(crate) fn import_github_skill(
+pub(crate) async fn import_github_skill(
     repository: String,
     reference: String,
     subpath: Option<String>,
     state: State<'_, AgentState>,
 ) -> Result<serde_json::Value, String> {
-    let value = crate::app::github_source::import_skill(
-        &repository,
-        &reference,
-        subpath.as_deref().unwrap_or(""),
-    )
-    .map_err(|error| error.to_string())?;
-    let record = serde_json::from_value(value).map_err(|error| error.to_string())?;
-    imported_skill_result(&state, record)
+    let state = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let value = crate::app::github_source::import_skill(
+            &repository,
+            &reference,
+            subpath.as_deref().unwrap_or(""),
+        )
+        .map_err(|error| error.to_string())?;
+        let record = serde_json::from_value(value).map_err(|error| error.to_string())?;
+        imported_skill_result(&state, record)
+    })
+    .await
+    .map_err(|error| error.to_string())?
 }
 
 #[tauri::command]
-pub(crate) fn import_github_skill_url(
+pub(crate) async fn import_github_skill_url(
     source_url: String,
     state: State<'_, AgentState>,
 ) -> Result<serde_json::Value, String> {
-    let value = crate::app::github_source::import_skill(&source_url, "", "")
-        .map_err(|error| error.to_string())?;
-    let record = serde_json::from_value(value).map_err(|error| error.to_string())?;
-    imported_skill_result(&state, record)
+    let state = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let value = crate::app::github_source::import_skill(&source_url, "", "")
+            .map_err(|error| error.to_string())?;
+        let record = serde_json::from_value(value).map_err(|error| error.to_string())?;
+        imported_skill_result(&state, record)
+    })
+    .await
+    .map_err(|error| error.to_string())?
 }
 
 fn imported_skill_result(
@@ -4449,64 +4486,68 @@ pub(crate) async fn plan_extension_build(
 /// 不装进运行时的话，还得去 `%LOCALAPPDATA%` 里翻候选文件再「从本地导入」，
 /// 所以这里把最后一步接上：安装成功后扩展立即可用。
 #[tauri::command]
-pub(crate) fn install_extension_candidate(
+pub(crate) async fn install_extension_candidate(
     kind: String,
     id: String,
     version: String,
 ) -> Result<String, String> {
-    use crate::extension_projects::ExtensionProjectKind;
+    tauri::async_runtime::spawn_blocking(move || {
+        use crate::extension_projects::ExtensionProjectKind;
 
-    let kind = ExtensionProjectKind::parse(&kind).map_err(|error| error.to_string())?;
-    let id = id.trim().to_string();
-    let version = version.trim().to_string();
-    match kind {
-        ExtensionProjectKind::Plugin => {
-            let draft =
-                crate::plugin_authoring::read(&id, &version).map_err(|error| error.to_string())?;
-            crate::app::plugin_manager::install_local_package_from_source(
-                &draft.candidate_path,
-                ADHOC_SOURCE,
-            )
-            .map_err(|error| error.to_string())?;
-            // 安装后默认是启用态；显式再确认一次，避免历史上被停用过的同名插件装完仍然不生效。
-            crate::app::plugin_manager::set_enabled(&id, true)
+        let kind = ExtensionProjectKind::parse(&kind).map_err(|error| error.to_string())?;
+        let id = id.trim().to_string();
+        let version = version.trim().to_string();
+        match kind {
+            ExtensionProjectKind::Plugin => {
+                let draft = crate::plugin_authoring::read(&id, &version)
+                    .map_err(|error| error.to_string())?;
+                crate::app::plugin_manager::install_local_package_from_source(
+                    &draft.candidate_path,
+                    ADHOC_SOURCE,
+                )
                 .map_err(|error| error.to_string())?;
-            Ok("已安装并启用".to_string())
-        }
-        ExtensionProjectKind::Skill => {
-            let draft =
-                crate::skill::authoring::read(&id, &version).map_err(|error| error.to_string())?;
-            crate::app::skill_manager::install_local_package_from_source(
-                &draft.candidate_path,
-                ADHOC_SOURCE,
-            )
-            .map_err(|error| error.to_string())?;
-            Ok("已安装".to_string())
-        }
-        ExtensionProjectKind::Workflow => {
-            let draft = crate::workflow::read_authoring_draft(&id, &version)
+                // 安装后默认是启用态；显式再确认一次，避免历史上被停用过的同名插件装完仍然不生效。
+                crate::app::plugin_manager::set_enabled(&id, true)
+                    .map_err(|error| error.to_string())?;
+                Ok("已安装并启用".to_string())
+            }
+            ExtensionProjectKind::Skill => {
+                let draft = crate::skill::authoring::read(&id, &version)
+                    .map_err(|error| error.to_string())?;
+                crate::app::skill_manager::install_local_package_from_source(
+                    &draft.candidate_path,
+                    ADHOC_SOURCE,
+                )
                 .map_err(|error| error.to_string())?;
-            // 工作流候选属于本地开发内容，必须进独立开发槽位。把它当正式包
-            // 安装会在同版本内容变化时撞上不可变保护，和开发循环的语义冲突。
-            crate::app::workflow_manager::install_development_archive(
-                &draft.candidate_path,
-                &draft.source_root,
-                draft.lock.clone(),
-            )
-            .map_err(|error| error.to_string())?;
-            Ok("已更新本地开发版".to_string())
-        }
-        ExtensionProjectKind::Expert => {
-            let draft = crate::expert::read_authoring_draft(&id, &version)
+                Ok("已安装".to_string())
+            }
+            ExtensionProjectKind::Workflow => {
+                let draft = crate::workflow::read_authoring_draft(&id, &version)
+                    .map_err(|error| error.to_string())?;
+                // 工作流候选属于本地开发内容，必须进独立开发槽位。把它当正式包
+                // 安装会在同版本内容变化时撞上不可变保护，和开发循环的语义冲突。
+                crate::app::workflow_manager::install_development_archive(
+                    &draft.candidate_path,
+                    &draft.source_root,
+                    draft.lock.clone(),
+                )
                 .map_err(|error| error.to_string())?;
-            crate::expert::import_package(&draft.candidate_path)
-                .map_err(|error| error.to_string())?;
-            Ok("已安装".to_string())
+                Ok("已更新本地开发版".to_string())
+            }
+            ExtensionProjectKind::Expert => {
+                let draft = crate::expert::read_authoring_draft(&id, &version)
+                    .map_err(|error| error.to_string())?;
+                crate::expert::import_package(&draft.candidate_path)
+                    .map_err(|error| error.to_string())?;
+                Ok("已安装".to_string())
+            }
+            ExtensionProjectKind::Instruction => {
+                Err("项目规则通过「应用」生效，不需要安装到本机".to_string())
+            }
         }
-        ExtensionProjectKind::Instruction => {
-            Err("项目规则通过「应用」生效，不需要安装到本机".to_string())
-        }
-    }
+    })
+    .await
+    .map_err(|error| error.to_string())?
 }
 
 /// 设置扩展项目的分发目标覆盖；`targets = None` 表示回到分发单元默认。
@@ -4733,8 +4774,12 @@ pub(crate) fn get_extension_distribution_state(
 }
 
 #[tauri::command]
-pub(crate) fn prepare_extension_authoring() -> Result<(), String> {
-    crate::app::extension_source::ensure_authoring_feature().map_err(|error| error.to_string())
+pub(crate) async fn prepare_extension_authoring() -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(|| {
+        crate::app::extension_source::ensure_authoring_feature().map_err(|error| error.to_string())
+    })
+    .await
+    .map_err(|error| error.to_string())?
 }
 
 #[tauri::command]
@@ -5488,7 +5533,7 @@ pub(crate) fn with_skill_location<T>(
 }
 
 #[tauri::command]
-pub(crate) fn install_organization_skill(
+pub(crate) async fn install_organization_skill(
     skill_id: String,
     version: Option<String>,
     optional_plugin_ids: Option<Vec<String>>,
@@ -5499,20 +5544,25 @@ pub(crate) fn install_organization_skill(
     location: Option<String>,
     state: State<'_, AgentState>,
 ) -> Result<serde_json::Value, String> {
-    // 安装位置只对本次调用生效：不改动任何持久设置，也不受"上次选过的项目"影响。
-    // 不指定位置时就是全局安装，这一点与 CLI 的行为一致。
-    with_skill_location(location.as_deref(), || {
-        install_organization_skill_at(
-            skill_id,
-            version,
-            optional_plugin_ids,
-            source,
-            artifact_id,
-            sha256,
-            clients,
-            state,
-        )
+    let state = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        // 安装位置只对本次调用生效：不改动任何持久设置，也不受"上次选过的项目"影响。
+        // 不指定位置时就是全局安装，这一点与 CLI 的行为一致。
+        with_skill_location(location.as_deref(), || {
+            install_organization_skill_at(
+                skill_id,
+                version,
+                optional_plugin_ids,
+                source,
+                artifact_id,
+                sha256,
+                clients,
+                &state,
+            )
+        })
     })
+    .await
+    .map_err(|error| error.to_string())?
 }
 
 fn install_organization_skill_at(
@@ -5523,7 +5573,7 @@ fn install_organization_skill_at(
     artifact_id: Option<String>,
     sha256: Option<String>,
     clients: Option<Vec<String>>,
-    state: State<'_, AgentState>,
+    state: &AgentState,
 ) -> Result<serde_json::Value, String> {
     let public_source_id = public_extension_source_id(source.as_deref());
     let use_public_source = public_source_id.is_some()
@@ -6620,7 +6670,7 @@ pub(crate) fn plan_plugin_install(
 }
 
 #[tauri::command]
-pub(crate) fn install_plugin(
+pub(crate) async fn install_plugin(
     state: State<'_, AgentState>,
     plugin_id: String,
     version: Option<String>,
@@ -6628,56 +6678,61 @@ pub(crate) fn install_plugin(
     artifact_id: Option<String>,
     sha256: Option<String>,
 ) -> Result<(), String> {
-    let public_source_id = public_extension_source_id(source.as_deref());
-    if public_source_id.is_some()
-        || (source.is_none()
-            && merged_plugin_catalog(&state)?.iter().any(|item| {
-                item.plugin_id == plugin_id
-                    && (item.source.starts_with("local:") || item.source.starts_with("github:"))
-            }))
-    {
-        return crate::app::extension_source::install_plugin_bound(
+    let state = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let public_source_id = public_extension_source_id(source.as_deref());
+        if public_source_id.is_some()
+            || (source.is_none()
+                && merged_plugin_catalog(&state)?.iter().any(|item| {
+                    item.plugin_id == plugin_id
+                        && (item.source.starts_with("local:") || item.source.starts_with("github:"))
+                }))
+        {
+            return crate::app::extension_source::install_plugin_bound(
+                &plugin_id,
+                version.as_deref(),
+                public_source_id,
+                sha256.as_deref(),
+            )
+            .map(|_| ())
+            .map_err(|error| error.to_string());
+        }
+        require_dashboard(&state)?;
+        let agent_id = local_worker_snapshot(&state.worker_status)
+            .get("dashboard_agent_id")
+            .and_then(|value| value.as_str())
+            .unwrap_or_default()
+            .to_string();
+        let previous = crate::app::plugin_manager::local_status(&plugin_id).current_version;
+        let result = crate::app::plugin_manager::install_bound(
+            &state.options,
+            &agent_id,
             &plugin_id,
             version.as_deref(),
-            public_source_id,
+            artifact_id.as_deref(),
             sha256.as_deref(),
-        )
-        .map(|_| ())
-        .map_err(|error| error.to_string());
-    }
-    require_dashboard(&state)?;
-    let agent_id = local_worker_snapshot(&state.worker_status)
-        .get("dashboard_agent_id")
-        .and_then(|value| value.as_str())
-        .unwrap_or_default()
-        .to_string();
-    let previous = crate::app::plugin_manager::local_status(&plugin_id).current_version;
-    let result = crate::app::plugin_manager::install_bound(
-        &state.options,
-        &agent_id,
-        &plugin_id,
-        version.as_deref(),
-        artifact_id.as_deref(),
-        sha256.as_deref(),
-    );
-    let report_error = result
-        .as_ref()
-        .err()
-        .map(|error| error.to_string())
-        .unwrap_or_default();
-    let _ = crate::app::plugin_manager::report_status(
-        &state.options,
-        &agent_id,
-        &plugin_id,
-        if previous.is_empty() {
-            "install"
-        } else {
-            "upgrade"
-        },
-        &previous,
-        &report_error,
-    );
-    result.map_err(|error| error.to_string())
+        );
+        let report_error = result
+            .as_ref()
+            .err()
+            .map(|error| error.to_string())
+            .unwrap_or_default();
+        let _ = crate::app::plugin_manager::report_status(
+            &state.options,
+            &agent_id,
+            &plugin_id,
+            if previous.is_empty() {
+                "install"
+            } else {
+                "upgrade"
+            },
+            &previous,
+            &report_error,
+        );
+        result.map_err(|error| error.to_string())
+    })
+    .await
+    .map_err(|error| error.to_string())?
 }
 
 #[tauri::command]
@@ -6747,38 +6802,45 @@ pub(crate) fn rollback_plugin(
 }
 
 #[tauri::command]
-pub(crate) fn set_plugin_enabled(
+pub(crate) async fn set_plugin_enabled(
     app: AppHandle,
     state: State<'_, AgentState>,
     plugin_id: String,
     enabled: bool,
 ) -> Result<(), String> {
-    if !enabled {
-        super::plugin_view_host::guard_plugin_change(&plugin_id)?;
-    }
-    let agent_id = local_worker_snapshot(&state.worker_status)
-        .get("dashboard_agent_id")
-        .and_then(|value| value.as_str())
-        .unwrap_or_default()
-        .to_string();
-    let result = crate::app::plugin_manager::set_enabled(&plugin_id, enabled);
+    let state = state.inner().clone();
+    let retired_id = plugin_id.clone();
+    let result = tauri::async_runtime::spawn_blocking(move || {
+        if !enabled {
+            super::plugin_view_host::guard_plugin_change(&plugin_id)?;
+        }
+        let agent_id = local_worker_snapshot(&state.worker_status)
+            .get("dashboard_agent_id")
+            .and_then(|value| value.as_str())
+            .unwrap_or_default()
+            .to_string();
+        let result = crate::app::plugin_manager::set_enabled(&plugin_id, enabled);
+        let report_error = result
+            .as_ref()
+            .err()
+            .map(|error| error.to_string())
+            .unwrap_or_default();
+        let _ = crate::app::plugin_manager::report_status(
+            &state.options,
+            &agent_id,
+            &plugin_id,
+            if enabled { "enable" } else { "disable" },
+            "",
+            &report_error,
+        );
+        result.map_err(|error| error.to_string())
+    })
+    .await
+    .map_err(|error| error.to_string())?;
     if result.is_ok() && !enabled {
-        super::plugin_view_host::retire_plugin(app, plugin_id.clone());
+        super::plugin_view_host::retire_plugin(app, retired_id);
     }
-    let report_error = result
-        .as_ref()
-        .err()
-        .map(|error| error.to_string())
-        .unwrap_or_default();
-    let _ = crate::app::plugin_manager::report_status(
-        &state.options,
-        &agent_id,
-        &plugin_id,
-        if enabled { "enable" } else { "disable" },
-        "",
-        &report_error,
-    );
-    result.map_err(|error| error.to_string())
+    result
 }
 
 /// 清除插件失败/熔断记录，让它立刻重新参与能力发现。
@@ -8197,10 +8259,7 @@ pub(crate) async fn set_workflow_enabled(
     enabled: bool,
 ) -> Result<serde_json::Value, String> {
     tauri::async_runtime::spawn_blocking(move || {
-        let store =
-            crate::workflow::WorkflowStore::open_default().map_err(|error| error.to_string())?;
-        let installed = store
-            .set_enabled(&package_id, enabled)
+        let installed = crate::app::workflow_manager::set_enabled(&package_id, enabled)
             .map_err(|error| error.to_string())?;
         serde_json::to_value(installed).map_err(|error| error.to_string())
     })

@@ -325,7 +325,7 @@ function buildEntries({ plugins, skills, workflows, installedPlugins, installedS
       managed: Boolean(item.managed),
       installedVersion: installed?.package.version || '',
       updateVersion: installed ? newerVersion(item.version, installed.package.version) : '',
-      risk: source.group === 'local' ? '实时目录' : item.signature ? '签名已验证' : '未提供签名',
+      risk: item.capability_ids?.length ? item.capability_ids.join('、') : '未声明额外权限',
       support: source.group === 'local'
         ? ['本机调试']
         : source.group === 'remote'
@@ -1021,7 +1021,14 @@ function MarketDetail({ entry, loadVersions, installing, onInstall, onManage }: 
         <div className="plugin-product-dependencies">
           {/* 标签列只留一句「这一行讲什么」，类型已经在详情头部（插件 · 来源 · 作者）写过，
               这里再放一次「插件」会被读成权限的一部分。 */}
-          <div><span className="status-dot" /><span>{entry.kind === 'workflow' ? '分发校验' : '权限范围'}</span><strong>{entry.risk}</strong></div>
+          <div><span className="status-dot" /><span>权限范围</span><strong>{entry.risk}</strong></div>
+          {['plugin', 'skill', 'workflow'].includes(entry.kind) && entry.sourceGroup !== 'system' ? (
+            <div><span className="status-dot" /><span>签名</span><strong>{entry.sourceGroup === 'local'
+              ? '安装时检查'
+              : entry.plugin?.signature || entry.skill?.signature || entry.workflow?.signature
+                ? '已提供签名 · 安装时验证'
+                : '用户自担风险 · 未签名'}</strong></div>
+          ) : null}
           {entry.support.length ? <div><span className="status-dot" /><span>可用范围</span><span>{entry.support.join(' · ')}</span><strong>{entry.minAgentVersion ? `桌面端 v${entry.minAgentVersion}+` : '未限制'}</strong></div> : null}
         </div>
       </section>
@@ -1034,7 +1041,7 @@ function MarketDetail({ entry, loadVersions, installing, onInstall, onManage }: 
           <div><span>当前版本</span><strong>v{entry.version}</strong></div>
           <div><span>来源</span><strong>{entry.sourceName}</strong></div>
           <div><span>来源类型</span><strong>{entry.sourceLabel}</strong></div>
-          <div><span>制品摘要</span><code>{entry.sha256 ? entry.sha256.slice(0, 12) : '实时目录'}</code></div>
+          <div className="wide"><span>SHA-256</span><code>{entry.sha256 || '安装时计算'}</code></div>
           {entry.artifactId ? <div className="wide"><span>制品 ID</span><code>{entry.artifactId}</code></div> : null}
           <div><span>发布者</span><strong>{entry.author}</strong></div>
           <div><span>最低桌面端版本</span><strong>{entry.minAgentVersion ? `v${entry.minAgentVersion}` : '--'}</strong></div>

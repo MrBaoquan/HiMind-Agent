@@ -31,7 +31,47 @@ pub(crate) fn install_local_catalog_item(
     require_signature: bool,
 ) -> Result<crate::workflow::InstalledWorkflow, Box<dyn Error>> {
     let root = local_item_dir(&item.download_url)?;
-    install_from_directory(item, &root, require_signature)
+    with_staged_workflow_directory(&root, |staging| {
+        review_local_workflow_directory(staging, &item.download_url, require_signature)?;
+        install_from_directory(item, staging, require_signature)
+    })
+}
+
+pub(crate) fn install_local_directory(
+    source: &Path,
+    require_signature: bool,
+) -> Result<crate::workflow::InstalledWorkflow, Box<dyn Error>> {
+    let require_signature =
+        require_signature || crate::app::system::signed_extension_releases_required();
+    let source = source.canonicalize()?;
+    with_staged_workflow_directory(&source, |staging| {
+        review_local_workflow_directory(staging, &source.display().to_string(), require_signature)?;
+        crate::workflow::WorkflowStore::open_default()?
+            .install_from_directory_with_policy(staging, require_signature)
+    })
+}
+
+fn with_staged_workflow_directory<T>(
+    source: &Path,
+    install: impl FnOnce(&Path) -> Result<T, Box<dyn Error>>,
+) -> Result<T, Box<dyn Error>> {
+    let staging = crate::store::paths::agent_temp_dir()
+        .join(format!("himind-workflow-directory-{}", unique_suffix()));
+    fs::create_dir(&staging)?;
+    let result = crate::workflow::copy_package(source, &staging).and_then(|()| install(&staging));
+    let _ = fs::remove_dir_all(staging);
+    result
+}
+
+fn review_local_workflow_directory(
+    root: &Path,
+    source: &str,
+    require_signature: bool,
+) -> Result<(), Box<dyn Error>> {
+    crate::workflow::validate_package_integrity(root, require_signature)?;
+    let package = crate::workflow::load_from_directory(root)?;
+    let digest = crate::workflow::package_digest(root)?;
+    review_workflow_source(&package, source, &digest, has_package_signature(root))
 }
 
 pub(crate) fn install_public_catalog_item(
@@ -54,6 +94,7 @@ pub(crate) fn install_public_catalog_item(
     let result = (|| {
         extract_archive(&archive, &staging)?;
         let root = package_root(&staging)?;
+        review_workflow_release(item, &root)?;
         install_from_directory(item, &root, REMOTE_REQUIRE_PACKAGE_SIGNATURE)
     })();
     let _ = fs::remove_file(archive);
@@ -81,7 +122,7 @@ pub(crate) fn install_dashboard_catalog_item(
         extract_archive(&archive, &staging)?;
         let root = package_root(&staging)?;
         let lock = catalog_lock(item)?.ok_or("组织 Workflow 缺少依赖锁 extension_lock")?;
-        // 工作台分发同样在 download_dashboard 里按发布清单签名认证过整份制品。
+        review_workflow_release(item, &root)?;
         install_from_directory_with_lock(item, &root, REMOTE_REQUIRE_PACKAGE_SIGNATURE, Some(lock))
     })();
     let _ = fs::remove_file(archive);
@@ -216,6 +257,38 @@ pub(crate) fn install_local_archive(
     archive_path: &Path,
     require_signature: bool,
 ) -> Result<crate::workflow::InstalledWorkflow, Box<dyn Error>> {
+    install_archive_with_trust(archive_path, require_signature, false, None)
+}
+
+pub(crate) fn install_generated_mission_archive(
+    archive_path: &Path,
+    candidate_sha256: &str,
+) -> Result<crate::workflow::InstalledWorkflow, Box<dyn Error>> {
+    install_archive(archive_path, false, false, None, Some(candidate_sha256))
+}
+
+pub(crate) fn install_archive_with_trust(
+    archive_path: &Path,
+    require_signature: bool,
+    verified_release: bool,
+    release_url: Option<&str>,
+) -> Result<crate::workflow::InstalledWorkflow, Box<dyn Error>> {
+    install_archive(
+        archive_path,
+        require_signature,
+        verified_release,
+        release_url,
+        None,
+    )
+}
+
+fn install_archive(
+    archive_path: &Path,
+    require_signature: bool,
+    verified_release: bool,
+    release_url: Option<&str>,
+    generated_mission_sha256: Option<&str>,
+) -> Result<crate::workflow::InstalledWorkflow, Box<dyn Error>> {
     let archive_path = archive_path.canonicalize()?;
     let extension = archive_path
         .extension()
@@ -229,17 +302,40 @@ pub(crate) fn install_local_archive(
     if metadata.len() == 0 || metadata.len() > MAX_WORKFLOW_ARCHIVE_BYTES {
         return Err("Workflow 制品为空或超过 256 MiB 限制".into());
     }
-    let artifact_sha256 = sha256_file(&archive_path)?;
     let staging = crate::store::paths::agent_temp_dir()
         .join(format!("himind-local-workflow-archive-{}", unique_suffix()));
-    if staging.exists() {
-        fs::remove_dir_all(&staging)?;
-    }
+    fs::create_dir(&staging)?;
     let result = (|| {
-        extract_archive(&archive_path, &staging)?;
-        let root = package_root(&staging)?;
+        let frozen = staging.join("artifact.hmwf");
+        fs::copy(&archive_path, &frozen)?;
+        if fs::metadata(&frozen)?.len() > MAX_WORKFLOW_ARCHIVE_BYTES {
+            return Err("Workflow 制品超过 256 MiB 限制".into());
+        }
+        let artifact_sha256 = sha256_file(&frozen)?;
+        if generated_mission_sha256
+            .is_some_and(|expected| !expected.eq_ignore_ascii_case(&artifact_sha256))
+        {
+            return Err("Mission 工作流候选已变化".into());
+        }
+        let unpacked = staging.join("package");
+        extract_archive(&frozen, &unpacked)?;
+        let root = package_root(&unpacked)?;
         let package = crate::workflow::load_from_directory(&root)?;
         ensure_agent_version_supported(&package.min_agent_version)?;
+        let require_signature = require_signature
+            || (!verified_release
+                && generated_mission_sha256.is_none()
+                && crate::app::system::signed_extension_releases_required());
+        crate::workflow::validate_package_integrity(&root, require_signature)?;
+        if generated_mission_sha256.is_none() {
+            let source = archive_path.display().to_string();
+            review_workflow_source(
+                &package,
+                release_url.unwrap_or(&source),
+                &artifact_sha256,
+                verified_release || has_package_signature(&root),
+            )?;
+        }
         let store = crate::workflow::WorkflowStore::open_default()?;
         let previous = store
             .list()?
@@ -277,6 +373,75 @@ pub(crate) fn install_local_archive(
     })();
     let _ = fs::remove_dir_all(&staging);
     result
+}
+
+fn review_workflow_release(item: &WorkflowCatalogItem, root: &Path) -> Result<(), Box<dyn Error>> {
+    crate::workflow::validate_package_integrity(root, false)?;
+    let package = crate::workflow::load_from_directory(root)?;
+    if package.id != item.workflow_id || package.version != item.version {
+        return Err("Workflow Manifest ID 或版本与扩展源记录不一致".into());
+    }
+    review_workflow_source(
+        &package,
+        &item.download_url,
+        &item.sha256,
+        !item.signature.is_empty() || has_package_signature(root),
+    )
+}
+
+fn has_package_signature(root: &Path) -> bool {
+    root.join(crate::app::local_package::SIGNATURE_FILE)
+        .is_file()
+}
+
+fn review_workflow_source(
+    package: &crate::workflow::WorkflowPackage,
+    source: &str,
+    sha256: &str,
+    signature_verified: bool,
+) -> Result<(), Box<dyn Error>> {
+    crate::app::system::review_extension_source(
+        &format!("Workflow {}（{}）", package.name, package.id),
+        &package.version,
+        source,
+        sha256,
+        &crate::workflow::package_digest(&package.source_root)?,
+        &package.capabilities,
+        signature_verified,
+    )
+}
+
+pub(crate) fn set_enabled(
+    package_id: &str,
+    enabled: bool,
+) -> Result<crate::workflow::InstalledWorkflow, Box<dyn Error>> {
+    let store = crate::workflow::WorkflowStore::open_default()?;
+    if !enabled {
+        return store.set_enabled(package_id, false);
+    }
+    let installed = store
+        .list()?
+        .into_iter()
+        .find(|item| item.package.id == package_id)
+        .ok_or("workflow package is not installed")?;
+    if installed.enabled {
+        return store.set_enabled(package_id, true);
+    }
+    if installed.development {
+        return store.enable_reviewed(package_id, &installed.package_digest);
+    }
+    let package = &installed.package;
+    crate::workflow::validate_package_integrity(&package.source_root, false)?;
+    let digest = crate::workflow::package_digest(&package.source_root)?;
+    crate::app::system::review_extension_activation(
+        &format!("Workflow {}（{}）", package.name, package.id),
+        &package.version,
+        &installed.source,
+        &digest,
+        &package.capabilities,
+        has_package_signature(&package.source_root),
+    )?;
+    store.enable_reviewed(package_id, &digest)
 }
 
 /// 把已确认的开发候选安装到独立开发槽位，不创建发布记录或提审记录。
@@ -662,7 +827,7 @@ fn download_dashboard(
         &item.signature,
         &item.signature_key_id,
         &item.signature_algorithm,
-        true,
+        crate::app::system::signed_extension_releases_required(),
     ) {
         let _ = fs::remove_file(&path);
         return Err(error);

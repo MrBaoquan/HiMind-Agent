@@ -505,7 +505,7 @@ pub(crate) fn install(plan: &InstallPlan, dry_run: bool) -> Result<InstallReport
             }
             continue;
         }
-        match install_staged(&node.kind, &staged) {
+        match install_staged(node, &staged) {
             Ok(()) => {
                 // 安装成功后把 Release 来源写回台账，下游才能据此生成精确 pin。
                 if let Err(error) = crate::app::extension_lock::record_release_install(
@@ -570,10 +570,11 @@ fn stage_artifact(token: Option<&str>, node: &InstallNode) -> Result<PathBuf, Bo
         &node.sha256,
     )?;
     let extension = github_publisher::asset_extension(&node.kind)?;
-    let path = std::env::temp_dir().join(format!(
-        "himind-release-{}-{}.{}",
+    let path = crate::store::paths::agent_temp_dir().join(format!(
+        "himind-release-{}-{}-{:016x}.{}",
         sanitize(&node.id),
         sanitize(&node.version),
+        rand::random::<u64>(),
         extension
     ));
     std::fs::write(&path, bytes)?;
@@ -603,13 +604,35 @@ fn verify_staged_signature(node: &InstallNode, path: &Path) -> Result<(), Box<dy
     }
 }
 
-fn install_staged(kind: &str, path: &Path) -> Result<(), Box<dyn Error>> {
-    match kind {
-        "plugin" => crate::app::plugin_manager::install_local_package_from_source(path, "github"),
-        "skill" => {
-            crate::app::skill_manager::install_local_package_from_source(path, "github").map(|_| ())
-        }
-        "workflow" => crate::app::workflow_manager::install_local_archive(path, false).map(|_| ()),
+fn install_staged(node: &InstallNode, path: &Path) -> Result<(), Box<dyn Error>> {
+    let source = format!(
+        "https://github.com/{}/releases/tag/{}",
+        node.repository, node.tag
+    );
+    let verified_release = node.signature.is_some();
+    match node.kind.as_str() {
+        "plugin" => crate::app::plugin_manager::install_local_package_with_trust(
+            path,
+            "github",
+            Some(&source),
+            verified_release,
+            false,
+        ),
+        "skill" => crate::app::skill_manager::install_local_package_with_trust(
+            path,
+            "github",
+            Some(&source),
+            verified_release,
+            false,
+        )
+        .map(|_| ()),
+        "workflow" => crate::app::workflow_manager::install_archive_with_trust(
+            path,
+            false,
+            verified_release,
+            Some(&source),
+        )
+        .map(|_| ()),
         other => Err(format!("不支持从 Release 安装的类型: {other}").into()),
     }
 }

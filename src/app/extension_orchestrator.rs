@@ -18,5 +18,7 @@ pub(crate) fn reconcile(
 
 /// Reconcile user-managed extension updates independently of Dashboard.
 pub(crate) fn reconcile_local_sources() -> Result<Vec<String>, Box<dyn Error>> {
-    crate::app::extension_source::reconcile_auto_updates()
+    crate::app::system::without_extension_review(
+        crate::app::extension_source::reconcile_auto_updates,
+    )
 }

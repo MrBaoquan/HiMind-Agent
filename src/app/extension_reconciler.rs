@@ -67,7 +67,9 @@ pub(crate) fn reconcile(
                 continue;
             }
         }
-        let result = reconcile_item(options, agent_id, item);
+        let result = crate::app::system::without_extension_review(|| {
+            reconcile_item(options, agent_id, item)
+        });
         if result.status != "not_applicable" {
             items.push(result);
         }
@@ -804,7 +806,7 @@ fn reconcile_workflow(
         existing.expect("workflow installation must exist when no install is needed")
     };
     let enabled = item.desired_enabled;
-    if let Err(error) = store.set_enabled(&item.asset_key, enabled) {
+    if let Err(error) = crate::app::workflow_manager::set_enabled(&item.asset_key, enabled) {
         return result(
             item,
             "failed",

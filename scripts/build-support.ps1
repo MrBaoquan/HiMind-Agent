@@ -383,6 +383,11 @@ function Exit-BuildEnvironment {
     }
 }
 
+function Test-SignedExtensionsRequired {
+    $value = ([string]$env:HIMIND_REQUIRE_SIGNED_EXTENSIONS).Trim()
+    return $value -and $value -ne 'false' -and $value -ne '0'
+}
+
 function Get-BuildTools {
     param([System.Collections.IDictionary]$Python)
     $rust = @(& rustc -vV) -join "`n"

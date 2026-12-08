@@ -1570,9 +1570,11 @@ fn run_workflow_cli(options: &Options, arguments: &[String]) -> Result<(), Box<d
         [action, reference] | [action, reference, _] if action == "run" => {
             let store = workflow::WorkflowStore::open_default()?;
             let package = if PathBuf::from(reference).join("workflow.json").is_file() {
-                store
-                    .install_from_directory(PathBuf::from(reference).as_path())?
-                    .package
+                app::workflow_manager::install_local_directory(
+                    PathBuf::from(reference).as_path(),
+                    false,
+                )?
+                .package
             } else {
                 workflow_package_from_reference(&store, reference)?
             };
@@ -1878,17 +1880,20 @@ fn run_workflow_cli(options: &Options, arguments: &[String]) -> Result<(), Box<d
             );
         }
         [action, path] if action == "install" => {
-            let store = workflow::WorkflowStore::open_default()?;
-            let item = store.install_from_directory(PathBuf::from(path).as_path())?;
+            let item = app::workflow_manager::install_local_directory(
+                PathBuf::from(path).as_path(),
+                false,
+            )?;
             println!(
                 "{}",
                 serde_json::to_string_pretty(&workflow_installation_json(&item))?
             );
         }
         [action, path, policy] if action == "install" && policy == "--require-signature" => {
-            let store = workflow::WorkflowStore::open_default()?;
-            let item =
-                store.install_from_directory_with_policy(PathBuf::from(path).as_path(), true)?;
+            let item = app::workflow_manager::install_local_directory(
+                PathBuf::from(path).as_path(),
+                true,
+            )?;
             println!(
                 "{}",
                 serde_json::to_string_pretty(&workflow_installation_json(&item))?
@@ -1904,8 +1909,7 @@ fn run_workflow_cli(options: &Options, arguments: &[String]) -> Result<(), Box<d
             println!("{}", serde_json::to_string_pretty(&items)?);
         }
         [action, package_id] if action == "enable" || action == "disable" => {
-            let store = workflow::WorkflowStore::open_default()?;
-            let item = store.set_enabled(package_id, action == "enable")?;
+            let item = app::workflow_manager::set_enabled(package_id, action == "enable")?;
             println!(
                 "{}",
                 serde_json::to_string_pretty(&workflow_installation_json(&item))?

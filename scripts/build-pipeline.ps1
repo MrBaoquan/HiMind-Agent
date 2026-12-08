@@ -237,6 +237,7 @@ function Invoke-AgentBuildPipeline {
                 $version = [regex]::Match([IO.File]::ReadAllText((Join-Path $Repository 'Cargo.toml')), '(?m)^version\s*=\s*"([^"]+)"').Groups[1].Value
                 $manifest = [ordered]@{schema='himind.build-manifest.v1'; build_input_hash=$result.build_input_hash; source_hash=$source.hash;
                     commit=$source.commit; channel=$BuildChannel; version=$version; configuration=$Configuration; tools=$tools; runtime=$runtime;
+                    extension_signature_policy='open';
                     artifacts=$inventory; verification=$null; created_utc=[DateTime]::UtcNow.ToString('o')}
                 Write-BuildJson (Join-Path $staging 'build-manifest.json') $manifest
                 if (Test-Path -LiteralPath $artifactDirectory) {

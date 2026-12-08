@@ -5,7 +5,7 @@ param(
     [int]$LocalPort = 18181,
     [string]$ApiBase = "https://himind.andcrane.com",
     [string]$StatePath = "",
-    # 官方信任根：不设置时更新校验与扩展签名在本地构建里都会失效。
+    # 更新公钥必需。开放扩展策略下可选配扩展公钥。
     [string]$UpdatePublicKeyPath = "",
     [string]$ExtensionPublicKeyPath = "",
     [string]$ArtifactManifest,
@@ -70,13 +70,27 @@ function Resolve-DeploymentStatePath([string]$RequestedPath, [string]$AgentDirec
     if (Test-Path -LiteralPath $parent -PathType Leaf) { throw "状态目录不是目录：$parent" }
     return $path
 }
+function Assert-DeploymentTrustRoots($Manifest, [string]$UpdatePublicKeyPath, [string]$ExtensionPublicKeyPath, [bool]$SignedExtensionsRequired) {
+    if ($Manifest.tools.environment.HIMIND_SIGNING_PUBLIC_KEY_PATH -ne (Get-BuildFileHash $UpdatePublicKeyPath)) {
+        throw 'Artifact trust root mismatch: HIMIND_SIGNING_PUBLIC_KEY_PATH'
+    }
+    $policyProperty = $Manifest.PSObject.Properties['extension_signature_policy']
+    if ($SignedExtensionsRequired -or -not $policyProperty -or $policyProperty.Value -ne 'open') {
+        $extensionHash = $Manifest.tools.environment.PSObject.Properties['HIMIND_EXTENSION_SIGNING_PUBLIC_KEY_PATH']
+        if (-not (Test-Path -LiteralPath $ExtensionPublicKeyPath -PathType Leaf) -or
+            -not $extensionHash -or $extensionHash.Value -ne (Get-BuildFileHash $ExtensionPublicKeyPath)) {
+            throw 'Artifact trust root mismatch: HIMIND_EXTENSION_SIGNING_PUBLIC_KEY_PATH'
+        }
+    }
+}
 $StatePath = Resolve-DeploymentStatePath $StatePath $AgentHome
 if (-not $UpdatePublicKeyPath) { $UpdatePublicKeyPath = Join-Path $AgentHome "trusted-keys\himind-production-2026.pem" }
 if (-not $ExtensionPublicKeyPath) { $ExtensionPublicKeyPath = Join-Path $AgentHome "trusted-keys\himind-extension-production-2026.pem" }
 if (-not (Test-Path $UpdatePublicKeyPath)) { $UpdatePublicKeyPath = Join-Path $RepoRoot "artifacts-codesigned\0.3.84\himind-production-2026.pem" }
-if (-not (Test-Path $ExtensionPublicKeyPath)) { $ExtensionPublicKeyPath = Join-Path $RepoRoot "artifacts-codesigned\0.3.84\himind-extension-production-2026.pem" }
-foreach ($key in @($UpdatePublicKeyPath, $ExtensionPublicKeyPath)) {
-    if (-not (Test-Path $key)) { throw "找不到官方公钥：$key（没有它本地构建会丢掉更新与扩展签名信任根）" }
+if (-not (Test-Path $UpdatePublicKeyPath)) { throw "找不到 Agent 更新公钥：$UpdatePublicKeyPath" }
+$signedExtensionsRequired = Test-SignedExtensionsRequired
+if ($signedExtensionsRequired -and -not (Test-Path -LiteralPath $ExtensionPublicKeyPath -PathType Leaf)) {
+    throw "找不到仅可信签名策略所需的扩展公钥：$ExtensionPublicKeyPath"
 }
 
 # Manifest deployments never invoke Cargo, rustc or npm. The build-root lock
@@ -89,9 +103,7 @@ if ($ArtifactManifest) {
     $buildLock = Enter-BuildLock $managedRoot
     $deploymentManifest = Read-BuildManifest $ArtifactManifest -RequireVerification -AllowLocalVerification
     if ($deploymentManifest.channel -ne 'local' -or $deploymentManifest.configuration -ne 'release' -or $deploymentManifest.version -ne $ActiveVersion) { throw 'Artifact channel/configuration/version does not match local installation' }
-    foreach ($pair in @(@('HIMIND_SIGNING_PUBLIC_KEY_PATH',$UpdatePublicKeyPath),@('HIMIND_EXTENSION_SIGNING_PUBLIC_KEY_PATH',$ExtensionPublicKeyPath))) {
-        if ($deploymentManifest.tools.environment.($pair[0]) -ne (Get-BuildFileHash $pair[1])) { throw "Artifact trust root mismatch: $($pair[0])" }
-    }
+    Assert-DeploymentTrustRoots $deploymentManifest $UpdatePublicKeyPath $ExtensionPublicKeyPath $signedExtensionsRequired
 }
 
 function Get-ListenerPid([int]$port) {
@@ -201,8 +213,13 @@ if (-not $ArtifactManifest) {
     try {
         $env:HIMIND_SIGNING_PUBLIC_KEY_PATH = $UpdatePublicKeyPath
         $env:HIMIND_SIGNING_KEY_ID = 'himind-production-2026'
-        $env:HIMIND_EXTENSION_SIGNING_PUBLIC_KEY_PATH = $ExtensionPublicKeyPath
-        $env:HIMIND_EXTENSION_SIGNING_KEY_ID = 'himind-extension-production-2026'
+        if ($ExtensionPublicKeyPath -and (Test-Path $ExtensionPublicKeyPath)) {
+            $env:HIMIND_EXTENSION_SIGNING_PUBLIC_KEY_PATH = $ExtensionPublicKeyPath
+            $env:HIMIND_EXTENSION_SIGNING_KEY_ID = 'himind-extension-production-2026'
+        } else {
+            Remove-Item Env:HIMIND_EXTENSION_SIGNING_PUBLIC_KEY_PATH -ErrorAction SilentlyContinue
+            Remove-Item Env:HIMIND_EXTENSION_SIGNING_KEY_ID -ErrorAction SilentlyContinue
+        }
         $built = Invoke-AgentBuildPipeline -Repository $RepoRoot -BuildRoot $BuildRoot -Mode candidate -Build
         $ArtifactManifest = $built.manifest
     }
@@ -210,6 +227,7 @@ if (-not $ArtifactManifest) {
     $managedRoot = Get-BuildRoot $BuildRoot -ReadOnly
     $buildLock = Enter-BuildLock $managedRoot
     $deploymentManifest = Read-BuildManifest $ArtifactManifest -RequireVerification -AllowLocalVerification
+    Assert-DeploymentTrustRoots $deploymentManifest $UpdatePublicKeyPath $ExtensionPublicKeyPath $signedExtensionsRequired
 }
 $artifactDirectory = Split-Path -Parent $ArtifactManifest
 $BuiltExe = Join-Path $artifactDirectory 'himind-agent.exe'

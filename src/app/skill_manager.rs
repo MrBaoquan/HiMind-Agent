@@ -93,36 +93,64 @@ pub(crate) fn install_local_package_from_source(
     path: &Path,
     source_kind: &str,
 ) -> Result<SkillRecord, Box<dyn Error>> {
+    install_local_package_with_trust(path, source_kind, None, false, false)
+}
+
+pub(crate) fn install_local_package_with_trust(
+    path: &Path,
+    source_kind: &str,
+    provenance: Option<&str>,
+    verified_release: bool,
+    require_package_signature: bool,
+) -> Result<SkillRecord, Box<dyn Error>> {
     let source = path.canonicalize()?;
     if !source.is_file() && !source.is_dir() {
         return Err("本地 Skill 路径不存在".into());
     }
     let staging = env::temp_dir().join(format!("himind-local-skill-{}", unique_suffix()));
-    let package_root = if source.is_dir() {
-        stage_local_skill_directory(&source, &staging)?;
-        staging.clone()
-    } else {
-        if !source
-            .extension()
-            .and_then(|value| value.to_str())
-            .is_some_and(|value| {
-                value.eq_ignore_ascii_case("hmskill") || value.eq_ignore_ascii_case("zip")
-            })
-        {
-            return Err("本地 Skill 文件必须是 .hmskill 或 .zip".into());
-        }
-        if fs::metadata(&source)?.len() > MAX_SKILL_ARCHIVE_BYTES {
-            return Err("本地 Skill 包超过 16 MiB 限制".into());
-        }
-        extract_archive(&source, &staging)?;
-        normalize_standard_package(&staging)?;
-        staging.clone()
-    };
+    let frozen = staging.join("artifact.zip");
+    let package_root = staging.join("payload");
+    fs::create_dir(&staging)?;
     let result: Result<SkillRecord, Box<dyn Error>> = (|| {
+        let digest_path = if source.is_dir() {
+            stage_local_skill_directory(&source, &package_root)?;
+            package_root.join(crate::app::local_package::CHECKSUMS_FILE)
+        } else {
+            if !source
+                .extension()
+                .and_then(|value| value.to_str())
+                .is_some_and(|value| {
+                    value.eq_ignore_ascii_case("hmskill") || value.eq_ignore_ascii_case("zip")
+                })
+            {
+                return Err("本地 Skill 文件必须是 .hmskill 或 .zip".into());
+            }
+            if fs::metadata(&source)?.len() > MAX_SKILL_ARCHIVE_BYTES {
+                return Err("本地 Skill 包超过 16 MiB 限制".into());
+            }
+            fs::copy(&source, &frozen)?;
+            if fs::metadata(&frozen)?.len() > MAX_SKILL_ARCHIVE_BYTES {
+                return Err("本地 Skill 包超过 16 MiB 限制".into());
+            }
+            extract_archive(&frozen, &package_root)?;
+            normalize_standard_package(&package_root)?;
+            frozen
+        };
         validate_package_size(&package_root)?;
         verify_checksums(&package_root)?;
         verify_declared_contents(&package_root)?;
         let manifest = validate_skill_package_root(&package_root)?;
+        if require_package_signature {
+            crate::app::local_package::verify_package_signature(&package_root, true)?;
+        }
+        let local_source = source.display().to_string();
+        review_skill_package(
+            &package_root,
+            &manifest,
+            provenance.unwrap_or(&local_source),
+            &crate::app::local_package::sha256_file(&digest_path)?,
+            verified_release,
+        )?;
         let store = SkillStore::new();
         match manifest.scope {
             crate::skill::types::SkillScope::User => {
@@ -188,6 +216,13 @@ pub(crate) fn install_public_catalog_item(
         if manifest.id != item.skill_id || manifest.version != item.version {
             return Err("Skill Manifest ID 或版本与扩展源记录不一致".into());
         }
+        review_skill_package(
+            &staging,
+            &manifest,
+            &item.download_url,
+            &item.sha256,
+            !item.signature.is_empty(),
+        )?;
         let store = SkillStore::new();
         let record = match manifest.scope {
             crate::skill::types::SkillScope::User => {
@@ -336,7 +371,13 @@ pub(crate) fn install_with_dependencies_bound(
         .build()?;
     let item = plan.skill;
     ensure_supported(&item)?;
-    let archive = download(&client, options, agent_id, &item)?;
+    let archive = match download(&client, options, agent_id, &item) {
+        Ok(archive) => archive,
+        Err(error) => {
+            compensate_plugin_changes(&plugin_changes);
+            return Err(error);
+        }
+    };
     let staging = env::temp_dir().join(format!("himind-skill-unpack-{}", unique_suffix()));
     let owner = format!("skill:{skill_id}");
     let previous_references = plugin_manager::owner_dependency_ids(&owner);
@@ -350,6 +391,17 @@ pub(crate) fn install_with_dependencies_bound(
         crate::skill::manifest::normalize_standard_package(&staging)?;
         verify_checksums(&staging)?;
         verify_declared_contents(&staging)?;
+        let manifest = validate_skill_package_root(&staging)?;
+        if manifest.id != item.skill_id || manifest.version != item.version {
+            return Err("Skill Manifest ID 或版本与发布记录不一致".into());
+        }
+        review_skill_package(
+            &staging,
+            &manifest,
+            &item.download_url,
+            &item.sha256,
+            !item.signature.is_empty(),
+        )?;
         let store = SkillStore::new();
         let record = store.install_organization_package(&staging, &item.skill_id, &item.version)?;
         store.apply_management_policy(
@@ -510,7 +562,7 @@ fn download(
         &item.signature,
         &item.signature_key_id,
         &item.signature_algorithm,
-        true,
+        crate::app::system::signed_extension_releases_required(),
     )?;
     Ok(path)
 }
@@ -640,6 +692,9 @@ pub(crate) fn verify_checksums(root: &Path) -> Result<(), Box<dyn Error>> {
             .strip_prefix(root)?
             .to_string_lossy()
             .replace('\\', "/");
+        if crate::app::local_package::is_packaging_metadata(&relative) {
+            continue;
+        }
         actual_files.insert(relative.clone());
         let expected_checksum = expected
             .get(&relative)
@@ -656,6 +711,67 @@ pub(crate) fn verify_checksums(root: &Path) -> Result<(), Box<dyn Error>> {
         if !actual_files.contains(required) {
             return Err(format!("Skill 包缺少必需文件: {required}").into());
         }
+    }
+    Ok(())
+}
+
+fn review_skill_package(
+    root: &Path,
+    manifest: &crate::skill::types::SkillManifest,
+    source: &str,
+    sha256: &str,
+    verified_release: bool,
+) -> Result<(), Box<dyn Error>> {
+    let signed = crate::app::local_package::verify_package_signature(
+        root,
+        !verified_release && crate::app::system::signed_extension_releases_required(),
+    )? || verified_release;
+    crate::app::system::review_extension_source(
+        &format!("Skill {}（{}）", manifest.name, manifest.id),
+        &manifest.version,
+        source,
+        sha256,
+        &crate::app::local_package::sha256_file(&root.join("checksums.sha256"))?,
+        &declared_skill_access(manifest),
+        signed,
+    )
+}
+
+fn declared_skill_access(manifest: &crate::skill::types::SkillManifest) -> Vec<String> {
+    manifest
+        .capabilities
+        .iter()
+        .map(|capability| capability.id.clone())
+        .chain(
+            manifest
+                .plugin_dependencies
+                .iter()
+                .map(|dependency| dependency.plugin_id.clone()),
+        )
+        .collect()
+}
+
+pub(crate) fn review_workspace_skill_activation(
+    record: &SkillRecord,
+) -> Result<(), Box<dyn Error>> {
+    if record.development || record.manifest.scope == crate::skill::types::SkillScope::Builtin {
+        return Ok(());
+    }
+    let root = &record.version_root;
+    verify_checksums(root)?;
+    let digest_path = root.join("checksums.sha256");
+    let digest = crate::app::local_package::sha256_file(&digest_path)?;
+    crate::app::system::review_extension_activation(
+        &format!("Skill {}（{}）", record.manifest.name, record.manifest.id),
+        &record.manifest.version,
+        &root.display().to_string(),
+        &digest,
+        &declared_skill_access(&record.manifest),
+        crate::app::local_package::verify_package_signature(root, false)?,
+    )?;
+    verify_checksums(root)?;
+    if crate::app::local_package::sha256_file(&digest_path)? != digest {
+        return Err("Skill 内容在审批期间发生变化".into());
     }
     Ok(())
 }

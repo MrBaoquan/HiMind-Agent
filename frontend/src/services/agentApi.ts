@@ -2329,6 +2329,7 @@ export type PluginCatalogItem = {
     artifact_id: string;
     file_size: number;
     sha256: string;
+    signature?: string;
     source?: 'marketplace' | 'organization' | 'system' | string;
     assignment?: 'optional' | 'recommended' | 'required' | 'blocked' | string;
     management?: 'user_managed' | 'organization_managed' | 'builtin' | string;

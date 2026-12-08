@@ -704,10 +704,35 @@ impl WorkflowStore {
         package_id: &str,
         enabled: bool,
     ) -> Result<InstalledWorkflow, Box<dyn Error>> {
+        self.set_enabled_with_digest(package_id, enabled, None)
+    }
+
+    pub(crate) fn enable_reviewed(
+        &self,
+        package_id: &str,
+        reviewed_digest: &str,
+    ) -> Result<InstalledWorkflow, Box<dyn Error>> {
+        self.set_enabled_with_digest(package_id, true, Some(reviewed_digest))
+    }
+
+    fn set_enabled_with_digest(
+        &self,
+        package_id: &str,
+        enabled: bool,
+        reviewed_digest: Option<&str>,
+    ) -> Result<InstalledWorkflow, Box<dyn Error>> {
         let _lock = atomic_file::lock(&self.product_root(package_id)?.join(INSTALLATION_FILE))?;
         let mut installation = self
             .load_installation(package_id)?
             .ok_or("workflow package is not installed")?;
+        if let Some(digest) = reviewed_digest {
+            let installed = self.installed_from(&installation)?;
+            if installed.package_digest != digest
+                || package_digest(&installed.package.source_root)? != digest
+            {
+                return Err("Workflow 内容在审批期间发生变化".into());
+            }
+        }
         if installation.enabled == enabled {
             return self.installed_from(&installation);
         }
@@ -1205,7 +1230,7 @@ fn sha256_file(path: &Path) -> Result<String, Box<dyn Error>> {
     Ok(format!("{:x}", Sha256::digest(fs::read(path)?)))
 }
 
-fn copy_package(source: &Path, target: &Path) -> Result<(), Box<dyn Error>> {
+pub(crate) fn copy_package(source: &Path, target: &Path) -> Result<(), Box<dyn Error>> {
     fs::create_dir_all(target)?;
     for entry in fs::read_dir(source)? {
         let entry = entry?;

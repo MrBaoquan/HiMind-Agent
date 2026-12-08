@@ -1352,7 +1352,10 @@ fn install_saved_mission_workflow(
         &draft.candidate_path.with_extension("extension-lock.json"),
         &serde_json::to_vec_pretty(lock)?,
     )?;
-    crate::app::workflow_manager::install_local_archive(&draft.candidate_path, false)
+    crate::app::workflow_manager::install_generated_mission_archive(
+        &draft.candidate_path,
+        &draft.candidate_sha256,
+    )
 }
 
 #[tauri::command]

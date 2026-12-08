@@ -291,11 +291,21 @@ try {
         HIMIND_BUILD_CHANNEL = 'local'
         HIMIND_SIGNING_PUBLIC_KEY_PATH = Join-Path $AgentHome 'trusted-keys\himind-production-2026.pem'
         HIMIND_SIGNING_KEY_ID = 'himind-production-2026'
-        HIMIND_EXTENSION_SIGNING_PUBLIC_KEY_PATH = Join-Path $AgentHome 'trusted-keys\himind-extension-production-2026.pem'
-        HIMIND_EXTENSION_SIGNING_KEY_ID = 'himind-extension-production-2026'
+    }
+    $extensionKey = $env:HIMIND_EXTENSION_SIGNING_PUBLIC_KEY_PATH
+    if (-not $extensionKey) {
+        $extensionKey = Join-Path $AgentHome 'trusted-keys\himind-extension-production-2026.pem'
+    }
+    if (Test-Path -LiteralPath $extensionKey -PathType Leaf) {
+        $keys.HIMIND_EXTENSION_SIGNING_PUBLIC_KEY_PATH = $extensionKey
+        if (-not $env:HIMIND_EXTENSION_SIGNING_KEY_ID) {
+            $keys.HIMIND_EXTENSION_SIGNING_KEY_ID = 'himind-extension-production-2026'
+        }
+    } elseif ((Test-SignedExtensionsRequired) -or $env:HIMIND_EXTENSION_SIGNING_PUBLIC_KEY_PATH) {
+        throw "找不到扩展公钥：$extensionKey"
     }
     foreach ($pair in $keys.GetEnumerator()) {
-        if ($pair.Key -like '*_PATH' -and -not (Test-Path -LiteralPath $pair.Value)) { throw "Missing official public key: $($pair.Value)" }
+        if ($pair.Key -like '*_PATH' -and -not (Test-Path -LiteralPath $pair.Value)) { throw "Missing configured public key: $($pair.Value)" }
         [Environment]::SetEnvironmentVariable($pair.Key, $pair.Value, 'Process')
     }
     $buildEnvironment = Enter-BuildEnvironment -Root $storageRoot -Slot verify

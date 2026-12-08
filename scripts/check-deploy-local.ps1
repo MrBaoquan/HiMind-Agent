@@ -9,7 +9,7 @@ $errors = $null
 $ast = [Management.Automation.Language.Parser]::ParseFile($sourcePath, [ref]$null, [ref]$errors)
 if ($errors.Count) { throw ($errors -join "`n") }
 # Load actual functions without executing the build or touching the real installation.
-$names = @("Start-Agent", "Stop-Agent", "Invoke-LocalDeployment", "Resolve-DeploymentStatePath")
+$names = @("Start-Agent", "Stop-Agent", "Invoke-LocalDeployment", "Resolve-DeploymentStatePath", "Assert-DeploymentTrustRoots")
 foreach ($name in $names) {
     $definition = $ast.Find({ param($node)
         $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq $name
@@ -35,6 +35,29 @@ finally {
 if (-not $FixtureRoot) { $FixtureRoot = Join-Path $repoRoot 'target' }
 $fixtureRoot = Assert-BuildPath (Join-Path $FixtureRoot ("deploy-local-tests-" + [Guid]::NewGuid().ToString("N"))) -Within $FixtureRoot
 New-Item -ItemType Directory -Path $fixtureRoot -Force | Out-Null
+$testUpdateKey = Join-Path $fixtureRoot 'update.pem'
+[IO.File]::WriteAllText($testUpdateKey, 'fixture-update-key')
+$absentExtensionKey = Join-Path $fixtureRoot 'absent-extension.pem'
+$trust = [pscustomobject]@{ extension_signature_policy='open'; tools=[pscustomobject]@{ environment=[pscustomobject]@{
+    HIMIND_SIGNING_PUBLIC_KEY_PATH=(Get-BuildFileHash $testUpdateKey)
+} } }
+Assert-DeploymentTrustRoots $trust $testUpdateKey $absentExtensionKey $false
+$strictRejected = $false
+try { Assert-DeploymentTrustRoots $trust $testUpdateKey $absentExtensionKey $true } catch { $strictRejected = $_.Exception.Message -like '*HIMIND_EXTENSION_SIGNING_PUBLIC_KEY_PATH*' }
+Assert-True $strictRejected 'Signed-only deploy must reject an absent extension key'
+$legacy = [pscustomobject]@{ tools=$trust.tools }
+$legacyRejected = $false
+try { Assert-DeploymentTrustRoots $legacy $testUpdateKey $absentExtensionKey $false } catch { $legacyRejected = $_.Exception.Message -like '*HIMIND_EXTENSION_SIGNING_PUBLIC_KEY_PATH*' }
+Assert-True $legacyRejected 'Legacy manifest must preserve the original extension key gate'
+[IO.File]::WriteAllText($absentExtensionKey, 'fixture-extension-key')
+$trust.tools.environment | Add-Member -NotePropertyName HIMIND_EXTENSION_SIGNING_PUBLIC_KEY_PATH -NotePropertyValue (Get-BuildFileHash $absentExtensionKey)
+Assert-DeploymentTrustRoots $trust $testUpdateKey $absentExtensionKey $true
+$trust.tools.environment.HIMIND_SIGNING_PUBLIC_KEY_PATH = ('0' * 64)
+$updateRejected = $false
+try { Assert-DeploymentTrustRoots $trust $testUpdateKey $absentExtensionKey $false } catch { $updateRejected = $_.Exception.Message -like '*HIMIND_SIGNING_PUBLIC_KEY_PATH*' }
+Assert-True $updateRejected 'Open extension policy must preserve the Agent update key check'
+Write-Host 'Extension trust roots: five assertions passed (open, strict reject, legacy reject, strict trust, update mismatch)'
+
 $stateHome = Join-Path $fixtureRoot 'unenrolled home'
 $missingState = Join-Path $stateHome 'data/agent-state.json'
 Assert-True ((Resolve-DeploymentStatePath '' $stateHome) -eq $missingState) 'Default missing state must be accepted'

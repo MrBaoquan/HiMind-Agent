@@ -82,7 +82,7 @@ pub(crate) use runtime::execute_runtime_step;
 pub(crate) use runtime::execute_runtime_step_with_mission_lease;
 #[cfg(windows)]
 pub(crate) use runtime::ConfirmedCodexImplementation;
-pub(crate) use store::validate_package_integrity;
+pub(crate) use store::{copy_package, validate_package_integrity};
 pub(crate) use store::{package_digest, InstalledWorkflow, WorkflowStore};
 
 /// Remove a method from the reusable library only after preserving all exact

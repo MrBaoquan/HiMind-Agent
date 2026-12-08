@@ -21,7 +21,13 @@ pub(crate) fn import_plugin(
         let identity = package_identity(&package, "plugin.json")?;
         let binding = bind_extension_source(&root, &source, "plugin", &identity.0, &identity.1)?;
         crate::app::plugin_manager::validate_local_plugin_package_dependencies(&package)?;
-        crate::app::plugin_manager::install_local_package_from_source(&package, "github")?;
+        crate::app::plugin_manager::install_local_package_with_trust(
+            &package,
+            "github",
+            Some(&source.review_label()),
+            false,
+            false,
+        )?;
         if let Some((config, catalog)) = binding {
             crate::app::extension_source::upsert_source(config.clone())?;
             save_import_provenance(&config, &catalog, "plugin", &identity.0, &identity.1)?;
@@ -43,8 +49,13 @@ pub(crate) fn import_skill(
         let package = skill_package_root(&root, &source.subpath)?;
         let identity = skill_package_identity(&package)?;
         let binding = bind_extension_source(&root, &source, "skill", &identity.0, &identity.1)?;
-        let record =
-            crate::app::skill_manager::install_local_package_from_source(&package, "github")?;
+        let record = crate::app::skill_manager::install_local_package_with_trust(
+            &package,
+            "github",
+            Some(&source.review_label()),
+            false,
+            false,
+        )?;
         if let Some((config, catalog)) = binding {
             crate::app::extension_source::upsert_source(config.clone())?;
             save_import_provenance(
@@ -66,6 +77,15 @@ pub(crate) struct GithubSourceSpec {
     pub repository: String,
     pub reference: String,
     pub subpath: String,
+}
+
+impl GithubSourceSpec {
+    fn review_label(&self) -> String {
+        format!(
+            "https://github.com/{} · {} · /{}",
+            self.repository, self.reference, self.subpath
+        )
+    }
 }
 
 /// Resolve both the legacy three-field form and a UPM-style GitHub URL.

@@ -16,7 +16,6 @@ const SETTINGS_SCHEMA_VERSION: u32 = 1;
 const CATALOG_SCHEMA_VERSION: u32 = 1;
 const DEFAULT_CATALOG_PATH: &str = ".himind/catalog.json";
 const LOCAL_CATALOG_PATH: &str = "extensions.json";
-const OFFICIAL_EXTENSION_REPOSITORY: &str = "MrBaoquan/himind-extensions";
 const SNAPSHOT_CACHE_TTL: Duration = Duration::from_secs(60);
 const DEFAULT_DISTRIBUTION_CHANNEL: &str = "stable";
 const DEFAULT_CATALOG_ID: &str = "public";
@@ -44,13 +43,13 @@ pub(crate) enum ExtensionSourceVerification {
 
 impl Default for ExtensionSourceVerification {
     fn default() -> Self {
-        Self::Required
+        Self::Optional
     }
 }
 
 impl ExtensionSourceVerification {
     pub(crate) fn requires_signature(&self) -> bool {
-        matches!(self, Self::Required)
+        matches!(self, Self::Required) || crate::app::system::signed_extension_releases_required()
     }
 }
 
@@ -426,7 +425,7 @@ pub(crate) fn github_source_config(
         } else {
             validate_catalog_path(requested_catalog_path)?
         };
-    let verification = source_verification(&repository, verification)?;
+    let verification = parse_verification(verification)?;
     let id = source_id(&repository, &reference, &catalog_path);
     let distribution_id = normalize_repository_key(&repository);
     Ok(ExtensionSourceConfig {
@@ -573,7 +572,7 @@ pub(crate) fn update_source(
             // 本地目录源固定使用用户自定义制品校验，忽略传入的校验策略。
             source.verification = ExtensionSourceVerification::Optional;
         } else {
-            source.verification = source_verification(&source.repository, Some(value))?;
+            source.verification = parse_verification(Some(value))?;
         }
     }
     save_settings(&current)?;
@@ -1642,9 +1641,12 @@ pub(crate) fn install_plugin_bound(
         lock_changes.push(("plugin".to_string(), item.plugin_id.clone(), previous_lock));
         let install_result = if source.kind == ExtensionSourceKind::Local {
             let dir = local_item_dir(&item.download_url)?;
-            crate::app::plugin_manager::install_local_package_from_source(
+            crate::app::plugin_manager::install_local_package_with_trust(
                 &dir,
                 &source_identity(source),
+                None,
+                false,
+                source.verification.requires_signature(),
             )
         } else {
             crate::app::plugin_manager::install_public_catalog_item(
@@ -2765,10 +2767,16 @@ pub(crate) fn reconcile_auto_updates() -> Result<Vec<String>, Box<dyn Error>> {
             if local.current_version.trim().is_empty() {
                 continue;
             }
-            if crate::skill::resolver::compare_versions(&item.version, &local.current_version)
-                == std::cmp::Ordering::Greater
+            if !item.signature.is_empty()
+                && crate::skill::resolver::compare_versions(&item.version, &local.current_version)
+                    == std::cmp::Ordering::Greater
             {
-                install_plugin(&provenance.asset_key, Some(&item.version))?;
+                install_plugin_bound(
+                    &provenance.asset_key,
+                    Some(&item.version),
+                    Some(&provenance.source_id),
+                    Some(&item.sha256),
+                )?;
                 updated.push(format!("plugin:{}@{}", item.plugin_id, item.version));
             }
         } else if provenance.asset_kind == "skill" {
@@ -2785,10 +2793,16 @@ pub(crate) fn reconcile_auto_updates() -> Result<Vec<String>, Box<dyn Error>> {
             if current.trim().is_empty() {
                 continue;
             }
-            if crate::skill::resolver::compare_versions(&item.version, &current)
-                == std::cmp::Ordering::Greater
+            if !item.signature.is_empty()
+                && crate::skill::resolver::compare_versions(&item.version, &current)
+                    == std::cmp::Ordering::Greater
             {
-                let (_, record) = install_skill(&provenance.asset_key, Some(&item.version))?;
+                let (_, record) = install_skill_bound(
+                    &provenance.asset_key,
+                    Some(&item.version),
+                    Some(&provenance.source_id),
+                    Some(&item.sha256),
+                )?;
                 crate::skill::sync_record_to_supported_clients(&record, crate::VERSION, &[])?;
                 updated.push(format!("skill:{}@{}", item.skill_id, item.version));
             }
@@ -2809,10 +2823,16 @@ pub(crate) fn reconcile_auto_updates() -> Result<Vec<String>, Box<dyn Error>> {
             if current.trim().is_empty() {
                 continue;
             }
-            if crate::skill::resolver::compare_versions(&item.version, &current)
-                == std::cmp::Ordering::Greater
+            if !item.signature.is_empty()
+                && crate::skill::resolver::compare_versions(&item.version, &current)
+                    == std::cmp::Ordering::Greater
             {
-                install_workflow(&provenance.asset_key, Some(&item.version))?;
+                install_workflow_bound(
+                    &provenance.asset_key,
+                    Some(&item.version),
+                    Some(&provenance.source_id),
+                    Some(&item.sha256),
+                )?;
                 updated.push(format!("workflow:{}@{}", item.workflow_id, item.version));
             }
         }
@@ -3042,14 +3062,14 @@ pub(crate) fn validate_catalog(
         }
         if source.kind == ExtensionSourceKind::Local {
             validate_local_item_identity("plugin", &item.plugin_id)?;
-        } else {
-            validate_artifact(
-                &source.repository,
-                &item.download_url,
-                item.file_size,
-                &item.sha256,
-            )?;
+            continue;
         }
+        validate_artifact(
+            &source.repository,
+            &item.download_url,
+            item.file_size,
+            &item.sha256,
+        )?;
         validate_catalog_signature(
             "plugin",
             &item.plugin_id,
@@ -3070,14 +3090,14 @@ pub(crate) fn validate_catalog(
         }
         if source.kind == ExtensionSourceKind::Local {
             validate_local_item_identity("skill", &item.skill_id)?;
-        } else {
-            validate_artifact(
-                &source.repository,
-                &item.download_url,
-                item.file_size,
-                &item.sha256,
-            )?;
+            continue;
         }
+        validate_artifact(
+            &source.repository,
+            &item.download_url,
+            item.file_size,
+            &item.sha256,
+        )?;
         validate_catalog_signature(
             "skill",
             &item.skill_id,
@@ -3098,14 +3118,14 @@ pub(crate) fn validate_catalog(
         }
         if source.kind == ExtensionSourceKind::Local {
             validate_local_item_identity("workflow", &item.workflow_id)?;
-        } else {
-            validate_artifact(
-                &source.repository,
-                &item.download_url,
-                item.file_size,
-                &item.sha256,
-            )?;
+            continue;
         }
+        validate_artifact(
+            &source.repository,
+            &item.download_url,
+            item.file_size,
+            &item.sha256,
+        )?;
         validate_catalog_signature(
             "workflow",
             &item.workflow_id,
@@ -3738,9 +3758,12 @@ fn install_skill_catalog_item(
 ) -> Result<crate::skill::types::SkillRecord, Box<dyn Error>> {
     if source.kind == ExtensionSourceKind::Local {
         let dir = local_item_dir(&item.download_url)?;
-        return crate::app::skill_manager::install_local_package_from_source(
+        return crate::app::skill_manager::install_local_package_with_trust(
             &dir,
             &source_identity(source),
+            None,
+            false,
+            source.verification.requires_signature(),
         );
     }
     crate::app::skill_manager::install_public_catalog_item(
@@ -3987,24 +4010,11 @@ fn resolve_local_upstream(root: &str, catalog_path: &str) -> String {
 
 fn parse_verification(value: Option<&str>) -> Result<ExtensionSourceVerification, Box<dyn Error>> {
     match value.map(str::trim).filter(|value| !value.is_empty()) {
-        None => Ok(ExtensionSourceVerification::Required),
+        None => Ok(ExtensionSourceVerification::Optional),
         Some("required") => Ok(ExtensionSourceVerification::Required),
         Some("optional") => Ok(ExtensionSourceVerification::Optional),
         Some(value) => Err(format!("扩展源来源校验策略不受支持: {value}").into()),
     }
-}
-
-fn source_verification(
-    repository: &str,
-    value: Option<&str>,
-) -> Result<ExtensionSourceVerification, Box<dyn Error>> {
-    let verification = parse_verification(value)?;
-    if repository.eq_ignore_ascii_case(OFFICIAL_EXTENSION_REPOSITORY)
-        && !verification.requires_signature()
-    {
-        return Err("HiMind 官方扩展源必须使用可信签名校验".into());
-    }
-    Ok(verification)
 }
 
 fn persisted_settings(settings: &ExtensionSourceSettings) -> ExtensionSourceSettings {
@@ -5962,8 +5972,8 @@ mod tests {
     }
 
     #[test]
-    fn source_verification_defaults_to_required_and_accepts_optional() {
-        let required: ExtensionSourceConfig = serde_json::from_value(serde_json::json!({
+    fn source_verification_defaults_to_open_and_accepts_signed_only_opt_in() {
+        let source: ExtensionSourceConfig = serde_json::from_value(serde_json::json!({
             "id": "github-test",
             "name": "测试",
             "repository": "Owner/repo",
@@ -5973,17 +5983,15 @@ mod tests {
             "auto_update": false
         }))
         .unwrap();
-        assert_eq!(required.verification, ExtensionSourceVerification::Required);
-        assert!(required.verification.requires_signature());
+        assert_eq!(source.verification, ExtensionSourceVerification::Optional);
         assert_eq!(
             parse_verification(Some("optional")).unwrap(),
             ExtensionSourceVerification::Optional
         );
         assert!(parse_verification(Some("disabled")).is_err());
-        assert!(source_verification(OFFICIAL_EXTENSION_REPOSITORY, Some("optional")).is_err());
         assert_eq!(
-            source_verification("Owner/custom", Some("optional")).unwrap(),
-            ExtensionSourceVerification::Optional
+            parse_verification(Some("required")).unwrap(),
+            ExtensionSourceVerification::Required
         );
     }
 

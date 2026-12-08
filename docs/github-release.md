@@ -104,7 +104,7 @@ $env:HIMIND_EXTENSION_SIGNING_KEY_ID = "himind-production-2026"
 
 两者都配置时，发布的制品带 RSA-PSS/SHA-256 签名，签名写进发布清单的 `signature` 字段（`signature_key_id`、`signature_algorithm` 同处一行记录）；未配置时按未签名发布，`preview` 会显示 `未配置私钥，按未签名发布`。私钥只在本机读取，不写入状态、不上传、不记日志。
 
-安装侧的口径一致：发布清单里出现 `signature` 就必须验签通过，否则整个安装失败并回滚；没有 `signature` 时是否放行由 `HIMIND_REQUIRE_SIGNED_EXTENSIONS` 决定，默认与 Agent 更新一致——内嵌了生产公钥就要求签名，未内嵌（开发构建）只做「有签名就校验」。自建分发可显式设 `HIMIND_REQUIRE_SIGNED_EXTENSIONS=false` 关闭要求。受信公钥优先取 `HIMIND_TRUSTED_SIGNING_KEYS_DIR/<key-id>.pem`，其次取内嵌公钥。
+安装侧的口径一致：发布清单里出现 `signature` 就必须验签通过，否则整个安装失败并回滚；没有 `signature` 时是否放行由 `HIMIND_REQUIRE_SIGNED_EXTENSIONS` 决定，插件、Skill 和 Workflow 默认采用开放策略。未签名制品需要用户审阅来源、版本、SHA-256 和权限并确认。组织可以设置 `HIMIND_REQUIRE_SIGNED_EXTENSIONS=true` 仅接收可信签名制品。扩展来源也可以选择仅可信签名。Agent 自身更新使用独立的签名策略。受信公钥优先取 `HIMIND_TRUSTED_SIGNING_KEYS_DIR/<key-id>.pem`，其次取内嵌公钥。
 
 ```powershell
 himind-agent extension distribution plan   <repository> <tag> <id> <version>            # 只读依赖与来源

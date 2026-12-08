@@ -570,6 +570,9 @@ pub(crate) fn set_workspace_skill_enabled_json(
         .ok_or_else(|| format!("Skill not found: {skill_id}"))?;
     let target =
         crate::skill::target::SkillTarget::workspace(&workspace, ".agents/skills", "workspace")?;
+    if enabled {
+        crate::app::skill_manager::review_workspace_skill_activation(&record)?;
+    }
     let created =
         crate::skill::target::ensure_workspace_skill_entry(&target, &record, "himind-store")?;
     let updated = crate::skill::target::set_workspace_skill_enabled(&workspace, skill_id, enabled)?;

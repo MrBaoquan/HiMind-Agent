@@ -21,7 +21,7 @@ pwsh -File scripts/verify.ps1 -BaseRef '<任务起始提交>' -Explain
 pwsh -File scripts/verify.ps1 -BaseRef '<任务起始提交>'
 # 兼容综合检查；包含前端和 Rust，以及无改动时的依赖/dist 完整性。
 pwsh -File scripts/verify.ps1 -Mode quick
-# 完整功能验证并冻结四个可安装 EXE。先配置公钥环境变量，见下文。
+# 完整功能验证并冻结四个可安装 EXE。Agent 更新公钥按原流程配置。
 pwsh -File scripts/build.ps1 -BaseRef '<任务起始提交>'
 # 只有 UI/VS Code 适配器/说明变化时，可用新完整基线组合验证。
 pwsh -File scripts/build.ps1 -Mode local -BaselineManifest '<完整 candidate verified manifest>'
@@ -58,7 +58,7 @@ affected/quick 使用开发增量，candidate/local 关闭增量并固定较小�
 安装保留 `deploy-local.ps1` 的安全动作：部署锁；停机前证明监听端口属于已安装 Agent；四个二进制先备份；任一步失败自动恢复备份并重启旧版本。装后核验安装哈希、进程与端口身份、版本/渠道/commit、Dashboard Worker、更新签名信任根、Runtime 状态、能力目录和 MCP stdio 边界。
 已有实例运行时，开发安装沿用其运行模式。连接模式要求 Dashboard Worker 在线，独立模式要求本地服务在线且 Worker 显示 `not_applicable`。停机前还会核对制品对应的工作树哈希。`-DryRun` 中的 `test_filters` 和 `full_tests` 显示开发安装实际选择的验证范围。
 
-产物与证据写入 `<build-root>/dev-install/<时间戳>-<源码哈希前12位>/`，包含 `build-record.json`、构建与测试日志、`artifacts/` 和 `result.json`；不写入 verified `artifacts/` 区域，不生成可部署 manifest。脚本强制 `HIMIND_BUILD_CHANNEL=local` 并嵌入官方更新/扩展公钥，安装版仍保留生产更新信任根。
+产物与证据写入 `<build-root>/dev-install/<时间戳>-<源码哈希前12位>/`，包含 `build-record.json`、构建与测试日志、`artifacts/` 和 `result.json`；不写入 verified `artifacts/` 区域，不生成可部署 manifest。脚本强制 `HIMIND_BUILD_CHANNEL=local` 并嵌入官方 Agent 更新公钥。开放扩展策略允许省略扩展公钥。配置了扩展公钥时可以继续内嵌，运行时也可以从信任根目录加载。
 
 ## Python 环境
 

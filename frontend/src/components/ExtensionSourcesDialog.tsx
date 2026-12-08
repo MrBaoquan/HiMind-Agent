@@ -66,7 +66,7 @@ export function ExtensionSourcesDialog({ open, workspace, settings, snapshot, un
   const [name, setName] = useState('');
   const [reference, setReference] = useState('main');
   const [catalogPath, setCatalogPath] = useState('.himind/catalog.json');
-  const [verification, setVerification] = useState<ExtensionSourceConfig['verification']>('required');
+  const [verification, setVerification] = useState<ExtensionSourceConfig['verification']>('optional');
   const [formOpen, setFormOpen] = useState(false);
   const [localError, setLocalError] = useState('');
   /// 待确认的降级安装：确认后按原样再走一次安装，取消则什么都不做。
@@ -119,7 +119,7 @@ export function ExtensionSourcesDialog({ open, workspace, settings, snapshot, un
       setRepository('');
       setReference('main');
       setCatalogPath('.himind/catalog.json');
-      setVerification('required');
+      setVerification('optional');
       setFormOpen(false);
     } catch (reason) {
       setLocalError(messageOf(reason));
@@ -151,7 +151,7 @@ export function ExtensionSourcesDialog({ open, workspace, settings, snapshot, un
   async function addOfficialSource() {
     setLocalError('');
     try {
-      await onAdd('HiMind 扩展', 'MrBaoquan/himind-extensions', 'main', '.himind/catalog.json', 'required');
+      await onAdd('HiMind 扩展', 'MrBaoquan/himind-extensions', 'main', '.himind/catalog.json', 'optional');
     } catch (reason) {
       setLocalError(messageOf(reason));
     }
@@ -325,7 +325,6 @@ function UnitRow({ group, handlers, published }: { group: UnitGroup; handlers: U
 
 function MemberRow({ source, kind, handlers, active, upstreamAdded }: { source: ExtensionSourceConfig; kind: 'local' | 'remote'; handlers: UnitHandlers; active: boolean; upstreamAdded?: boolean }) {
   const status = handlers.statuses.get(source.id);
-  const official = kind === 'remote' && normalizePath(source.repository) === 'mrbaoquan/himind-extensions';
   const upstream = (source.upstream_repository || '').trim();
   const label = displayName(source);
   const version = versionSummary(status);
@@ -336,7 +335,7 @@ function MemberRow({ source, kind, handlers, active, upstreamAdded }: { source: 
       <code title={source.repository}>{source.repository}</code>
       {kind === 'remote' ? <span className="extension-source-ref" title={`分支或版本 ${source.reference}`}>{source.reference}</span> : null}
       {version ? <span className="extension-source-chip" title="来源中的最新版本">{version}</span> : null}
-      {kind === 'remote' && source.verification === 'optional' ? <span className="extension-source-chip is-warn" title="允许安装未签名版本">允许未签名</span> : null}
+      {kind === 'remote' && source.verification === 'optional' ? <span className="extension-source-chip is-warn" title="允许安装未签名版本，用户自担风险">用户自担风险 · 未签名可用</span> : null}
       {kind === 'local' && status?.source_dirty ? <span className="extension-source-chip is-warn" title={revision ? `源码 HEAD ${revision}，有未提交修改` : '本地有未提交修改'}>有未提交修改</span> : null}
       <span className="extension-source-member-actions">
         <SourceSwitch title={kind === 'local' ? '启用该工作区及插件能力' : '启用该来源'} label={kind === 'local' ? `启用 ${label} 的工作区能力` : `启用 ${label}`} checked={source.enabled} disabled={handlers.loading} onChange={value => void handlers.onUpdate(source, value, source.auto_update, source.verification)} />
@@ -348,7 +347,7 @@ function MemberRow({ source, kind, handlers, active, upstreamAdded }: { source: 
             <ActionMenuItem danger icon={<Trash2 size={15} />} label="移除来源" title={`移除 ${label}`} disabled={handlers.loading} onClick={() => { close(); void handlers.onRemove(source.id); }} />
           </> : <>
             <ActionMenuItem icon={<RefreshCw size={15} />} label="自动更新" state={source.auto_update ? '已开启' : '已关闭'} disabled={handlers.loading || !source.enabled} onClick={() => { close(); void handlers.onUpdate(source, source.enabled, !source.auto_update, source.verification); }} />
-            <ActionMenuItem icon={source.verification === 'required' ? <ShieldCheck size={15} /> : <ShieldAlert size={15} />} label="签名校验" state={source.verification === 'required' ? '仅已签名' : '允许未签名'} title={official ? '官方来源固定仅已签名' : '切换校验策略'} disabled={handlers.loading || official} onClick={() => { close(); void handlers.onUpdate(source, source.enabled, source.auto_update, source.verification === 'required' ? 'optional' : 'required'); }} />
+            <ActionMenuItem icon={source.verification === 'required' ? <ShieldCheck size={15} /> : <ShieldAlert size={15} />} label="签名校验" state={source.verification === 'required' ? '仅可信签名' : '允许未签名'} title="切换此来源的校验策略" disabled={handlers.loading} onClick={() => { close(); void handlers.onUpdate(source, source.enabled, source.auto_update, source.verification === 'required' ? 'optional' : 'required'); }} />
             <div className="app-menu-separator" />
             <ActionMenuItem danger icon={<Trash2 size={15} />} label="移除来源" title={`移除 ${label}`} disabled={handlers.loading} onClick={() => { close(); void handlers.onRemove(source.id); }} />
           </>}
