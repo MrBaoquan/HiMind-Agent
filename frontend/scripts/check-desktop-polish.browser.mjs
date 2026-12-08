@@ -70,7 +70,7 @@ async function singleFocus(search) {
     await Promise.all(wrapper.getAnimations().map(animation => animation.finished.catch(() => {})));
     const inner = getComputedStyle(input);
     const outer = getComputedStyle(wrapper);
-    return { outline: inner.outlineStyle, shadow: inner.boxShadow, outer: outer.boxShadow };
+    return { outline: inner.outlineStyle, shadow: inner.boxShadow, outer: outer.outlineStyle, outerWidth: outer.outlineWidth };
   });
 }
 
@@ -90,8 +90,59 @@ function contained(area, label) {
 function focusedOnce(value) {
   assert.equal(value.outline, 'none');
   assert.equal(value.shadow, 'none');
-  assert.match(value.outer, /\) 0px 0px 0px 2px$/);
-  assert.ok(!value.outer.includes('rgba(0, 0, 0, 0)'), 'Outer focus ring is visible');
+  assert.equal(value.outer, 'solid');
+  assert.equal(value.outerWidth, '2px');
+}
+
+async function desktopAutomation(width, height, theme, shot) {
+  await open('/scripts/fixtures/desktop-ui.html?product-preview&page=schedules', theme);
+  const plan = page.getByRole('button', { name: /每日发布检查/ }).first();
+  if (!await plan.isVisible()) await page.getByRole('button', { name: '主导航', exact: true }).click();
+  await plan.click();
+  const detail = page.locator('.region-object-content .schedule-detail-panel');
+  const inset = await detail.evaluate(panel => {
+    const { left, right } = panel.getBoundingClientRect();
+    const header = panel.querySelector('.workflow-title-line').getBoundingClientRect();
+    const body = panel.querySelector('.workflow-run-context.is-schedule').getBoundingClientRect();
+    const scroll = panel.querySelector('.schedule-detail-scroll');
+    return { header: header.left - left, body: body.left - left, right: right - body.right,
+      clientWidth: scroll.clientWidth, scrollWidth: scroll.scrollWidth };
+  });
+  const expected = width < 900 ? 16 : 24;
+  assert.ok(Math.abs(inset.header - expected) <= 1, JSON.stringify(inset));
+  assert.ok(Math.abs(inset.body - inset.header) <= 1 && inset.right >= expected - 1, JSON.stringify(inset));
+  assert.ok(inset.scrollWidth <= inset.clientWidth + 1, JSON.stringify(inset));
+  await shot('schedule-in-desktop');
+  await detail.getByRole('button', { name: '编辑', exact: true }).click();
+  const editor = await detail.evaluate(panel => {
+    const left = panel.getBoundingClientRect().left;
+    const form = panel.querySelector('.schedule-detail-scroll .workflow-start-form');
+    const save = panel.querySelector('.schedule-actions-sticky .btn-primary');
+    return { form: form.getBoundingClientRect().left - left, save: save.getBoundingClientRect().left - left };
+  });
+  assert.ok(Math.abs(editor.form - expected) <= 1 && Math.abs(editor.save - expected) <= 1, JSON.stringify(editor));
+  await shot('schedule-edit-in-desktop');
+  await detail.getByRole('button', { name: '取消', exact: true }).click();
+  const library = page.getByRole('button', { name: '工作流', exact: true }).first();
+  await library.click();
+  const search = page.getByRole('searchbox', { name: '搜索工作流' });
+  if (!await search.isVisible() && width < 900) await page.getByRole('button', { name: '主导航', exact: true }).click();
+  await page.getByRole('tab', { name: /^工作流/ }).first().click();
+  assert.equal(await search.evaluate(input => Boolean(input.closest('.product-workspace') && document.documentElement.dataset.visualStyle)), true);
+  await search.click();
+  const focus = await singleFocus(search);
+  focusedOnce(focus);
+  await shot('workflow-search-in-desktop');
+  await page.getByRole('tab', { name: /^运行记录/ }).click();
+  const run = page.locator('.workflow-run-list > button').first();
+  await run.click();
+  const hero = page.locator('.region-object-content .workflow-run-hero');
+  const runInset = await hero.evaluate(element => {
+    const panel = element.closest('.workflow-detail-panel');
+    return element.getBoundingClientRect().left - panel.getBoundingClientRect().left;
+  });
+  assert.ok(Math.abs(runInset - expected) <= 1, `Run title inset: ${runInset}`);
+  checks.push({ scene: 'desktop-automation', width, height, theme, inset, editor, focus, runInset });
 }
 
 try {
@@ -152,6 +203,7 @@ try {
 
       await open('/scripts/fixtures/extension-search.html?ui-polish=workflow', theme);
       const workflowFocus = await singleFocus(page.getByRole('searchbox', { name: '搜索工作流' }));
+      await shot('workflow-search');
       if (!baseline) {
         focusedOnce(workflowFocus);
         await page.getByRole('button', { name: /用名称显示角色的工作流/ }).first().click();
@@ -227,6 +279,7 @@ try {
         assert.ok(await tools.evaluate(element => element === document.activeElement));
       }
       checks.push({ scene: 'session-tools', width, height, theme, area: toolsArea, cornersReachable: toolsHit });
+      if (!baseline) await desktopAutomation(width, height, theme, shot);
     }
   }
   assert.deepEqual(errors, []);

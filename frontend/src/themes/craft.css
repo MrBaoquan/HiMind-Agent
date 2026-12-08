@@ -20,7 +20,26 @@
   outline: 2px solid var(--color-accent);
   outline-offset: 3px;
 }
-:root[data-visual-style] :is(.product-workspace, .settings-window-root) .capability-library-filters input:is(:focus, :focus-visible) { outline: none; box-shadow: none; }
+/* These containers already draw the focus indicator for their input. */
+:root[data-visual-style] :is(.product-workspace, .settings-window-root) :is(
+  .extension-search-control,
+  .region-sidebar-search,
+  .work-search,
+  .results-search,
+  .workspace-registry-search,
+  .workspace-session-history-search,
+  .workflow-start-search,
+  .schedule-search,
+  .settings-rail-search,
+  .ai-service-search,
+  .credential-center-search,
+  .development-collaborator-search label,
+  .capability-library-filters > label,
+  .gateway-profile-enabled > span:last-child
+) > input:focus {
+  outline: none;
+  box-shadow: none;
+}
 :root[data-visual-style] :is(.product-workspace, .settings-window-root) .btn:not(:disabled):active { transform: translateY(1px); }
 :root[data-visual-style] :is(.product-workspace, .settings-window-root) .btn > .lucide-play { translate: 1px 0; }
 .settings-window-root .settings-field-hit { align-items: start; min-height: 44px; }

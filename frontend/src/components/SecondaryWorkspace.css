@@ -74,10 +74,18 @@
 .region-workspace-page { height: 100%; }
 .retained-region-host { display: flex; flex: 1; min-height: 0; min-width: 0; }
 .retained-region-host[hidden] { display: none; }
-.region-object-content { display: flex; flex: 1; min-height: 0; min-width: 0; }
+.region-object-content { --region-detail-inset: 24px; display: flex; flex: 1; min-height: 0; min-width: 0; }
 .product-workspace .region-object-content > .workflow-detail-panel { flex: 1; padding: 0; border: 0; border-radius: 0; box-shadow: none; background: var(--bg); }
-.region-object-content .workflow-detail-head { padding: 16px 24px; border-block-end: 1px solid var(--border); }
-.region-object-content .workflow-detail-body { padding: 20px 24px; }
+.region-object-content .workflow-detail-panel > :is(.workflow-detail-head,.workflow-run-head) {
+  padding: 16px var(--region-detail-inset);
+  border-block-end: 1px solid var(--border);
+}
+.region-object-content .workflow-detail-body { padding: 20px var(--region-detail-inset); }
+.region-object-content .schedule-detail-scroll {
+  padding-inline: var(--region-detail-inset) max(0px, calc(var(--region-detail-inset) - var(--detail-scrollbar)));
+}
+.region-object-content .schedule-detail-panel > .workflow-inline-error { margin: 12px var(--region-detail-inset); }
+.region-object-content .schedule-actions-sticky { padding: 8px var(--region-detail-inset); }
 .region-object-content .workflow-detail-title > .extension-icon { width: 32px; height: 32px; }
 .region-object-content .workflow-detail-title h2 { font-size: 18px; }
 .region-object-content .workflow-detail-title > div > span { display: none; }
@@ -128,8 +136,9 @@
 .codex-workspace .global-rail-plugin-pins > button:is(:hover, .active) { color: var(--conversation-text); background: var(--conversation-neutral); }
 @media (max-width: 899px) {
   .codex-workspace .region-sidebar.product-nav-drawer { inset-inline-start: var(--global-rail-width); width: min(300px, calc(100vw - var(--global-rail-width) - 16px)); }
-  .region-object-content .workflow-detail-head { padding: 12px 16px; flex-wrap: wrap; }
-  .region-object-content .workflow-detail-body { padding: 16px; }
+  .region-object-content { --region-detail-inset: 16px; }
+  .region-object-content .workflow-detail-panel > :is(.workflow-detail-head,.workflow-run-head) { padding-block: 12px; flex-wrap: wrap; }
+  .region-object-content .workflow-detail-body { padding-block: 16px; }
   .region-content-heading { padding-inline: 12px; gap: 6px; }
   .region-content-heading .btn { padding-inline: 5px; }
 }
