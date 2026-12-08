@@ -127,7 +127,14 @@ try {
   assert.ok(payload.includes('await verifyBuild();\\nawait verifyArtifacts();'));
   assert.ok(payload.includes('"stage": "staged"') && payload.includes('确认两项构建检查按顺序执行。'));
   await snapshot(diffPage, 'diff-draft-preview-1440');
-  await diffPage.getByRole('button', {name:'发送', exact:true}).click();
+  const send = diffPage.getByRole('button', {name:'发送', exact:true});
+  const composerGeometry = await send.evaluate(button => {
+    const box = button.getBoundingClientRect();
+    const tools = button.parentElement.querySelector('.conversation-composer-controls').getBoundingClientRect();
+    return { sendLeft: box.left, controlsRight: tools.right, receivesPointer: button.contains(document.elementFromPoint(box.x + box.width / 2, box.y + box.height / 2)) };
+  });
+  assert.ok(composerGeometry.receivesPointer && composerGeometry.controlsRight <= composerGeometry.sendLeft + 1, JSON.stringify(composerGeometry));
+  await send.click();
   await eventually(async () => (await backend(diffPage)).inbox?.filter(item => item.content === payload).length === 1,
     'The queue must receive the exact previewed payload once');
   await commentCards.waitFor({state:'detached'});

@@ -100,7 +100,7 @@ function ConversationComposerCard({ cardProps, beforeInput, input, children }: {
   children: ReactNode;
 }) {
   return <div className="workspace-conversation-composer-card" {...cardProps}>
-    {beforeInput}
+    <div className="conversation-composer-context">{beforeInput}</div>
     <textarea maxLength={32000} rows={1} {...input} />
     {children}
   </div>;

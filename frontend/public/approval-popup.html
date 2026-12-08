@@ -19,6 +19,7 @@
       --surface-muted: #f4f5f7;
     }
     * { box-sizing: border-box; }
+    [hidden] { display: none !important; }
     html, body, #app { width: 100%; height: 100%; margin: 0; }
     body { color: var(--text); background: transparent; overflow: hidden; }
     button { font: inherit; }
@@ -47,7 +48,7 @@
     .type-label { color: var(--warning); font-size: 10px; font-weight: 600; }
     .request-id { min-width: 0; overflow: hidden; color: var(--subtle); font-family: Consolas, monospace; font-size: 9px; text-overflow: ellipsis; white-space: nowrap; }
     h1 { margin: 0; overflow: hidden; font-size: 15px; font-weight: 600; line-height: 1.35; text-overflow: ellipsis; white-space: nowrap; }
-    .description { height: 36px; margin: 5px 0 0; overflow: hidden; color: var(--muted); font-size: 11px; line-height: 18px; }
+    .description { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; margin: 5px 0 0; overflow: hidden; overflow-wrap: anywhere; color: var(--muted); font-size: 11px; line-height: 18px; }
     .countdown { padding: 0 14px 12px; }
     .countdown-meta { display: flex; align-items: center; justify-content: space-between; margin-bottom: 5px; color: var(--muted); font-size: 10px; }
     .countdown-meta strong { color: var(--warning); font-weight: 600; }
@@ -55,7 +56,7 @@
     .progress { height: 3px; overflow: hidden; border-radius: 2px; background: #e5e7eb; }
     .progress span { height: 100%; display: block; width: 100%; border-radius: inherit; background: var(--warning); transition: width 0.9s linear; }
     .countdown.urgent .progress span { background: var(--danger); }
-    .error { margin: 0 14px 10px; padding: 7px 9px; border: 1px solid #fecaca; border-radius: 6px; color: #b91c1c; background: #fef2f2; font-size: 10px; }
+    .error { max-height: 54px; margin: 0 14px 10px; padding: 7px 9px; overflow: auto; overflow-wrap: anywhere; border: 1px solid #fecaca; border-radius: 6px; color: #b91c1c; background: #fef2f2; font-size: 10px; }
     .actions { display: flex; align-items: center; gap: 8px; margin-top: auto; padding: 11px 14px 13px; border-top: 1px solid #e5e7eb; }
     button { min-height: 30px; display: inline-flex; align-items: center; justify-content: center; gap: 6px; padding: 5px 11px; border: 1px solid var(--border); border-radius: 6px; color: #374151; background: #fff; font-size: 11px; font-weight: 500; cursor: pointer; }
     button:hover { border-color: #9ca3af; color: var(--text); background: #f9fafb; }
@@ -63,7 +64,9 @@
     button.primary:hover { border-color: var(--primary-hover); background: var(--primary-hover); }
     button.text { padding: 5px 4px; border-color: transparent; color: var(--muted); background: transparent; }
     button:disabled { opacity: 0.5; cursor: wait; }
-    .empty { height: calc(100% - 16px); display: grid; place-items: center; margin: 8px; border: 1px solid var(--border); border-radius: 10px; color: var(--muted); background: #fff; font-size: 11px; }
+    .empty { height: calc(100% - 16px); display: grid; align-content: center; justify-items: center; gap: 12px; margin: 8px; padding: 14px; border: 1px solid var(--border); border-radius: 10px; color: var(--muted); background: #fff; font-size: 12px; }
+    .empty p { margin: 0; text-align: center; overflow-wrap: anywhere; }
+    @media (prefers-reduced-motion: reduce) { .progress span { transition: none; } }
   </style>
 </head>
 <body>
@@ -72,6 +75,10 @@
     const invoke = window.__TAURI__?.core?.invoke || window.__TAURI_INTERNALS__?.invoke;
     let approvals = [];
     let busy = false;
+    let refreshing = false;
+    let responseRevision = 0;
+    let hasSnapshot = false;
+    let refreshError = '';
     let errorMessage = '';
     let displayedKey = '';
     let reviewState = { loading: false, text: '', error: '' };
@@ -108,16 +115,22 @@
     function render() {
       const root = document.getElementById('app');
       if (!approvals.length) {
-        displayedKey = '';
-        root.innerHTML = '<div class="empty" role="status">请求已处理，窗口即将关闭</div>';
+        const key = refreshError ? 'read-error' : hasSnapshot ? 'empty' : 'loading';
+        if (displayedKey !== key) {
+          displayedKey = key;
+          root.innerHTML = '<div class="empty"><p role="status"></p><div data-empty-actions hidden><button type="button" data-action="retry">重试</button> <button type="button" data-action="open-main">打开主窗口</button></div></div>';
+        }
+        root.querySelector('.empty p').textContent = refreshError || (hasSnapshot ? '没有待处理的审批' : '正在读取待处理审批…');
+        root.querySelector('[data-empty-actions]').hidden = !refreshError;
         return;
       }
 
       const current = approvals[0];
-      const remaining = Math.max(0, Number(current.remaining_seconds ?? current.timeout_seconds ?? 30));
-      const total = Math.max(1, Number(current.timeout_seconds || 30));
-      const percent = Math.max(0, Math.min(100, (remaining / total) * 100));
-      const persistent = Number(current.timeout_seconds) === 0;
+      const total = current.timeout_seconds;
+      const remaining = current.remaining_seconds;
+      const persistent = total === 0;
+      const hasCountdown = total > 0 && Number.isFinite(total) && Number.isFinite(remaining) && remaining >= 0;
+      const percent = hasCountdown ? Math.min(100, (remaining / total) * 100) : 0;
       const isRemote = current.request_type === 'remote_connect';
       const description = String(current.description || '');
       const digest = missionFollowUpReviewDigest(description);
@@ -150,9 +163,9 @@
               </details>
             </div>
           </div>
-          <div class="countdown ${!persistent && remaining <= 8 ? 'urgent' : ''}">
-            <div class="countdown-meta"><span>${persistent ? '审批会持续等待' : '超时后自动拒绝'}</span><strong>${persistent ? '等待人工决定' : `剩余 ${remaining} 秒`}</strong></div>
-            <div class="progress" aria-hidden="true"><span style="width:${persistent ? 100 : percent}%"></span></div>
+          <div class="countdown">
+            <div class="countdown-meta"><span></span><strong></strong></div>
+            <div class="progress" aria-hidden="true"><span></span></div>
           </div>
           <div class="error" data-error role="alert" hidden></div>
           <footer class="actions">
@@ -166,13 +179,15 @@
       queue.hidden = approvals.length <= 1;
       queue.textContent = `1 / ${approvals.length}`;
       const countdown = root.querySelector('.countdown');
-      countdown.classList.toggle('urgent', !persistent && remaining <= 8);
-      countdown.querySelector('.countdown-meta span').textContent = persistent ? '审批会持续等待' : '超时后自动拒绝';
-      countdown.querySelector('strong').textContent = persistent ? '等待人工决定' : `剩余 ${remaining} 秒`;
+      countdown.classList.toggle('urgent', hasCountdown && remaining <= 8);
+      countdown.querySelector('.countdown-meta span').textContent = persistent ? '审批会持续等待' : hasCountdown ? '超时后自动拒绝' : '审批时限待核对';
+      countdown.querySelector('strong').textContent = persistent ? '等待人工决定' : hasCountdown ? `剩余 ${remaining} 秒` : '';
+      countdown.querySelector('.progress').hidden = !persistent && !hasCountdown;
       countdown.querySelector('.progress span').style.width = `${persistent ? 100 : percent}%`;
       const error = root.querySelector('[data-error]');
-      error.hidden = !errorMessage;
-      if (error.textContent !== errorMessage) error.textContent = errorMessage;
+      const message = errorMessage || refreshError;
+      error.hidden = !message;
+      if (error.textContent !== message) error.textContent = message;
       root.querySelectorAll('[data-action]').forEach(button => {
         button.disabled = busy || (button.dataset.action === 'read-review' && (reviewState.loading || !invoke));
       });
@@ -211,7 +226,7 @@
       if (type === 'remote_connect') return '远程连接请求';
       if (type === 'upload_code') return '代码上传请求';
       if (type === 'upload_placeholder') return '占位上传请求';
-      if (type.includes('wechat') || type.includes('miniprogram')) return '微信小程序操作';
+      if (typeof type === 'string' && (type.includes('wechat') || type.includes('miniprogram'))) return '微信小程序操作';
       return '操作审批';
     }
 
@@ -220,20 +235,32 @@
     }
 
     async function refresh() {
-      if (!invoke || busy) return;
+      if (!invoke || busy || refreshing) return;
+      refreshing = true;
+      const revision = responseRevision;
       try {
         const next = await invoke('get_pending_approvals');
-        approvals = Array.isArray(next) ? next : [];
-        errorMessage = '';
-      } catch (error) {
-        errorMessage = typeof error === 'string' ? error : '无法刷新审批状态';
+        if (revision !== responseRevision) return;
+        if (!Array.isArray(next) || next.some(item => typeof item?.id !== 'string' || !item.id.trim())) {
+          refreshError = '审批状态返回异常，请重试或打开主窗口查看。';
+          return;
+        }
+        if (approvals[0]?.id !== next[0]?.id) errorMessage = '';
+        approvals = next;
+        hasSnapshot = true;
+        refreshError = '';
+      } catch {
+        if (revision === responseRevision) refreshError = '暂时无法读取审批状态，可重试或打开主窗口查看。';
+      } finally {
+        refreshing = false;
+        if (!busy) render();
       }
-      render();
     }
 
     async function respond(approved) {
       const current = approvals[0];
       if (!current || !invoke || busy) return;
+      responseRevision += 1;
       busy = true;
       errorMessage = '';
       render();
@@ -256,6 +283,7 @@
       if (action === 'approve') void respond(true);
       if (action === 'deny') void respond(false);
       if (action === 'read-review') void readReview();
+      if (action === 'retry') void refresh();
       if (action === 'open-main' && invoke && !busy) void invoke('show_main_window');
     });
 

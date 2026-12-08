@@ -741,6 +741,8 @@
   box-shadow: 0 3px 14px color-mix(in srgb, var(--conversation-text) 5%, transparent);
 }
 .workspace-conversation-composer-card:has(textarea:focus-visible) { outline: 2px solid var(--conversation-accent); outline-offset: 2px; }
+.conversation-composer-context { grid-column: 1 / -1; grid-row: 1; min-width: 0; }
+.conversation-composer-context:empty { display: none; }
 .workspace-conversation-compose:has(.conversation-command-popup) { z-index: 4; }
 .conversation-command-popup {
   position: absolute;
@@ -859,6 +861,7 @@
   min-width: 0;
   color: var(--text-muted);
 }
+.conversation-composer-controls .btn-icon::after { pointer-events: none; }
 .conversation-composer-executor {
   flex: none;
   width: 30px;
