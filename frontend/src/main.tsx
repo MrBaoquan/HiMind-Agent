@@ -401,8 +401,6 @@ function AgentApp() {
   const skillCatalogSnapshot = useRef<SkillCatalogResponse | null>(null);
   const skillStatusSnapshot = useRef<CodexSkillStatusResponse | null>(null);
   const skillLoadFailures = useRef(0);
-  useEffect(() => { skillCatalogSnapshot.current = skillCatalog; }, [skillCatalog]);
-  useEffect(() => { skillStatusSnapshot.current = skillStatus; }, [skillStatus]);
   const [skillOperation, setSkillOperation] = useState<string | null>(null);
   const [extensionProjects, setExtensionProjects] = useState<ExtensionProject[]>([]);
   const [extensionActivations, setExtensionActivations] = useState<ExtensionActivationReceipt[]>([]);
@@ -1058,106 +1056,90 @@ function AgentApp() {
     });
   }
 
+  function refreshLocalSkills() {
+    return singleFlight('local-skills', async () => {
+      const neverLoaded = skillCatalogSnapshot.current === null && skillStatusSnapshot.current === null;
+      const errors = (await Promise.all([
+        withTimeout(agentApi.skillCatalog(), '本地技能目录', 20000).then(snapshot => {
+          skillCatalogSnapshot.current = snapshot;
+          setSkillCatalog(snapshot);
+          return '';
+        }, error => formatError(error, '本机技能读取失败')),
+        withTimeout(agentApi.codexSkillStatus(), 'AI 工具技能状态', 20000).then(snapshot => {
+          skillStatusSnapshot.current = snapshot;
+          setSkillStatus(snapshot);
+          return '';
+        }, error => formatError(error, 'AI 工具技能状态读取失败')),
+      ])).filter(Boolean);
+      if (errors.length && neverLoaded && skillLoadFailures.current === 0) {
+        // 首读失败时先补一次，已经返回的目录保持可用。
+        skillLoadFailures.current += 1;
+        window.setTimeout(() => { void refreshLocalSkills(); }, 1500);
+        return;
+      }
+      skillLoadFailures.current = errors.length ? skillLoadFailures.current + 1 : 0;
+      setSkillError(errors.length ? errors.join('；') : null);
+    });
+  }
+
   async function refreshSkills() {
     return singleFlight('skills', async () => {
-      const [catalogResult, statusResult, marketResult, workspaceResult, matrixResult] = await Promise.allSettled([
-      withTimeout(agentApi.skillCatalog(), '本地技能目录', 20000),
-      withTimeout(agentApi.codexSkillStatus(), 'AI 工具技能状态', 20000),
-      withTimeout(agentApi.organizationSkillCatalog(), '技能市场', 30000),
-      withTimeout(agentApi.skillWorkspace(), '项目技能目录'),
-      withTimeout(agentApi.clientCapabilityMatrix(), 'AI 工具能力矩阵'),
-    ]);
-    const errors: string[] = [];
-    // 读失败保留上一次结果：一次抖动不该把已经看到的技能列表清空。
-    if (catalogResult.status === 'fulfilled') setSkillCatalog(catalogResult.value);
-    if (statusResult.status === 'fulfilled') setSkillStatus(statusResult.value);
-    const readFailed = catalogResult.status === 'rejected' || statusResult.status === 'rejected';
-    const neverLoaded = skillCatalogSnapshot.current === null && skillStatusSnapshot.current === null;
-    if (readFailed && neverLoaded && skillLoadFailures.current === 0) {
-      // 首读落空先自己补一次：成功的话用户根本看不到错误。
-      skillLoadFailures.current += 1;
-      window.setTimeout(() => { void refreshSkills(); }, 1500);
-    } else {
-      if (readFailed) skillLoadFailures.current += 1;
-      else skillLoadFailures.current = 0;
-      if (catalogResult.status === 'rejected') errors.push(formatError(catalogResult.reason, '本机技能读取失败'));
-      if (statusResult.status === 'rejected') errors.push(formatError(statusResult.reason, 'AI 工具技能状态读取失败'));
-    }
-	if (marketResult.status === 'fulfilled') {
-	  setOrganizationSkills(Array.isArray(marketResult.value) ? marketResult.value : []);
-	  setSkillMarketError(null);
-    } else {
-      // Keep the last usable market snapshot while exposing the read error.
-	  setSkillMarketError(formatError(marketResult.reason, '技能市场暂不可用'));
-	}
-	if (workspaceResult.status === 'fulfilled') setSkillWorkspace(workspaceResult.value);
-	else setSkillWorkspace(current => ({ ...current, error: formatError(workspaceResult.reason, '项目技能目录读取失败') }));
-	// 能力矩阵只是补充来源，读不到就退回技能状态里的推断，不打扰用户。
-	setClientMatrix(matrixResult.status === 'fulfilled' ? matrixResult.value : null);
-      setSkillError(errors.length ? errors.join('；') : null);
+      await Promise.all([
+        refreshLocalSkills(),
+        withTimeout(agentApi.organizationSkillCatalog(), '技能市场', 30000).then(snapshot => {
+          setOrganizationSkills(Array.isArray(snapshot) ? snapshot : []);
+          setSkillMarketError(null);
+        }, error => setSkillMarketError(formatError(error, '技能市场暂不可用'))),
+        withTimeout(agentApi.skillWorkspace(), '项目技能目录').then(setSkillWorkspace, error => {
+          setSkillWorkspace(current => ({ ...current, error: formatError(error, '项目技能目录读取失败') }));
+        }),
+        // 能力矩阵不可用时，继续使用技能状态中的客户端信息。
+        withTimeout(agentApi.clientCapabilityMatrix(), 'AI 工具能力矩阵').then(setClientMatrix, () => setClientMatrix(null)),
+      ]);
     });
   }
 
   async function refreshDevelopment(force = false) {
     return singleFlight('development', async () => {
-      try {
-      const [projects, activations, pluginDraftResult, skillDraftResult, workflowDraftResult, expertDraftResult, instructionDraftResult] = await Promise.allSettled([
-      withTimeout(agentApi.extensionProjects(), '扩展项目', 30000),
-      withTimeout(agentApi.extensionActivations(), '扩展激活状态'),
-      withTimeout(agentApi.pluginDrafts(), '插件草稿'),
-      withTimeout(agentApi.skillDrafts(), '技能草稿'),
-      withTimeout(agentApi.workflowDrafts(), '工作流草稿'),
-      withTimeout(agentApi.expertDrafts(), '专家草稿'),
-      withTimeout(agentApi.instructionPackDrafts(), '项目规则草稿'),
-    ]);
-    try { setExtensionWorkspace(await agentApi.extensionWorkspace()); }
-    catch (error) { console.error('Extension workspace unavailable', error); }
-    // 工作区清单是扩展开发页左栏的直接数据源；读失败时保留上一次结果，
-    // 免得一次抖动就把左栏清空（页面上另有项目列表错误提示）。
-    try { setExtensionWorkspaces(await agentApi.extensionWorkspaces()); }
-    catch (error) { console.error('Extension workspaces unavailable', error); }
-    if (projects.status === 'fulfilled') {
-      setExtensionProjects(projects.value || []);
-      setExtensionProjectsError('');
-    } else {
-      // Keep the failure visible on the page: the project list is the entry
-      // point of the development workspace, so a silent empty list looks like
-      // "no projects" instead of a broken Agent call.
-      setExtensionProjectsError(
-        formatError(projects.reason, '扩展项目读取失败'),
-      );
-    }
-    if (activations.status === 'fulfilled') setExtensionActivations(activations.value || []);
-    if (pluginDraftResult.status === 'fulfilled') setPluginDrafts(pluginDraftResult.value || []);
-    if (skillDraftResult.status === 'fulfilled') setSkillDrafts(skillDraftResult.value || []);
-    if (workflowDraftResult.status === 'fulfilled') setWorkflowDrafts(workflowDraftResult.value || []);
-    if (expertDraftResult.status === 'fulfilled') setExpertDrafts(expertDraftResult.value || []);
-    if (instructionDraftResult.status === 'fulfilled') setInstructionDrafts(instructionDraftResult.value || []);
-    if (!dashboardEnabled()) {
-      setExtensionRemoteProjects([]);
-      setPluginSubmissions([]);
-      setSkillSubmissions([]);
-      setWorkflowSubmissions([]);
-      setExtensionInvitations([]);
-        return;
-    }
-    const [remoteProjects, pluginSubmissionResult, skillSubmissionResult, workflowSubmissionResult, invitationResult] = await Promise.allSettled([
-      withTimeout(agentApi.extensionCollaborationProjects(), '协作项目'),
-      withTimeout(agentApi.pluginSubmissions(), '插件审核状态'),
-      withTimeout(agentApi.skillSubmissions(), '技能审核状态'),
-      withTimeout(agentApi.workflowSubmissions(), '工作流审核状态'),
-      withTimeout(agentApi.extensionCollaborationInvitations(), '协作邀请'),
-    ]);
-    if (remoteProjects.status === 'fulfilled') setExtensionRemoteProjects(remoteProjects.value || []);
-    if (pluginSubmissionResult.status === 'fulfilled') setPluginSubmissions(pluginSubmissionResult.value || []);
-    if (skillSubmissionResult.status === 'fulfilled') setSkillSubmissions(skillSubmissionResult.value || []);
-    if (workflowSubmissionResult.status === 'fulfilled') setWorkflowSubmissions(workflowSubmissionResult.value.items || []);
-      if (invitationResult.status === 'fulfilled') setExtensionInvitations(invitationResult.value || []);
-      } finally {
-        // 无论成功、失败还是未连接工作台的提前返回，都要退出加载态，
-        // 否则页面会一直停在"正在读取工作区和扩展"。
+      const projects = withTimeout(agentApi.extensionProjects(), '扩展项目', 30000).then(items => {
+        setExtensionProjects(items || []);
+        setExtensionProjectsError('');
+      }, error => setExtensionProjectsError(formatError(error, '扩展项目读取失败')));
+      const workspace = Promise.allSettled([
+        withTimeout(agentApi.extensionWorkspace(), '当前开发工作区').then(setExtensionWorkspace),
+        withTimeout(agentApi.extensionWorkspaces(), '开发工作区目录').then(setExtensionWorkspaces),
+        projects,
+      ]).then(results => {
+        for (const result of results) {
+          if (result.status === 'rejected') console.error('Extension workspace unavailable', result.reason);
+        }
         setDevelopmentLoaded(true);
+      });
+      const drafts = Promise.allSettled([
+        withTimeout(agentApi.extensionActivations(), '扩展激活状态').then(items => setExtensionActivations(items || [])),
+        withTimeout(agentApi.pluginDrafts(), '插件草稿').then(items => setPluginDrafts(items || [])),
+        withTimeout(agentApi.skillDrafts(), '技能草稿').then(items => setSkillDrafts(items || [])),
+        withTimeout(agentApi.workflowDrafts(), '工作流草稿').then(items => setWorkflowDrafts(items || [])),
+        withTimeout(agentApi.expertDrafts(), '专家草稿').then(items => setExpertDrafts(items || [])),
+        withTimeout(agentApi.instructionPackDrafts(), '项目规则草稿').then(items => setInstructionDrafts(items || [])),
+      ]);
+      if (!dashboardEnabled()) {
+        setExtensionRemoteProjects([]);
+        setPluginSubmissions([]);
+        setSkillSubmissions([]);
+        setWorkflowSubmissions([]);
+        setExtensionInvitations([]);
+        await Promise.all([workspace, drafts]);
+        return;
       }
+      const collaboration = Promise.allSettled([
+        withTimeout(agentApi.extensionCollaborationProjects(), '协作项目').then(items => setExtensionRemoteProjects(items || [])),
+        withTimeout(agentApi.pluginSubmissions(), '插件审核状态').then(items => setPluginSubmissions(items || [])),
+        withTimeout(agentApi.skillSubmissions(), '技能审核状态').then(items => setSkillSubmissions(items || [])),
+        withTimeout(agentApi.workflowSubmissions(), '工作流审核状态').then(result => setWorkflowSubmissions(result.items || [])),
+        withTimeout(agentApi.extensionCollaborationInvitations(), '协作邀请').then(items => setExtensionInvitations(items || [])),
+      ]);
+      await Promise.all([workspace, drafts, collaboration]);
     }, { force });
   }
   async function refreshExtensionSourceSettings(force = false) {

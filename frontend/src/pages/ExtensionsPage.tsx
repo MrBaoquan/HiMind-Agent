@@ -1,5 +1,5 @@
 import { ExtensionSearch, ExtensionSearchProvider, extensionSearchLabel } from '../components/ExtensionSearch';
-import { useCallback, useEffect, useId, useMemo, useRef, useState, type CSSProperties, type KeyboardEvent as ReactKeyboardEvent } from 'react';
+import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type KeyboardEvent as ReactKeyboardEvent } from 'react';
 import {
   CircleAlert,
   Download,
@@ -375,6 +375,8 @@ function buildEntries({ plugins, skills, workflows, installedPlugins, installedS
   return mergeMarketEntries([...pluginEntries, ...skillEntries, ...workflowEntries, ...expertEntries, ...instructionEntries]);
 }
 
+const MARKET_PAGE_SIZE = 48;
+
 function entrySearchText(entry: MarketEntry) {
   return [
     entry.name,
@@ -512,11 +514,14 @@ export function ExtensionsPage({
   const [stateFilter, setStateFilter] = useState<MarketStateFilter>('all');
   const [categoryFilter, setCategoryFilter] = useState('all');
   const [query, setQuery] = useState('');
+  const [listing, setListing] = useState<{ filter: string; limit: number }>();
   const [selectedKey, setSelectedKey] = useState('');
   const [detailOpen, setDetailOpen] = useState(false);
   const detailId = useId();
   const detailTitleId = useId();
   const detailTrigger = useRef<HTMLButtonElement>(null);
+  const resultList = useRef<HTMLDivElement>(null);
+  const focusNewResult = useRef<number | null>(null);
   const detailPane = usePanelWidth<HTMLElement>('himind.extensions.detail.width', { initial: 440, min: 370, max: 650, contentMin: 390 });
   function closeDetail() {
     setDetailOpen(false);
@@ -636,10 +641,13 @@ export function ExtensionsPage({
   }, [entries]);
 
   const uncategorizedCount = useMemo(() => entries.filter(isUncategorized).length, [entries]);
+  const searchIndex = useMemo(() => entries.map(entrySearchText), [entries]);
+  const filterKey = JSON.stringify([kindFilter, sourceFilter, stateFilter, categoryFilter, query.trim().toLowerCase()]);
+  const displayLimit = listing?.filter === filterKey ? listing.limit : MARKET_PAGE_SIZE;
 
   const visibleEntries = useMemo(() => {
     const normalized = query.trim().toLowerCase();
-    return entries.filter(entry => {
+    return entries.filter((entry, index) => {
       if (kindFilter !== 'all' && entry.kind !== kindFilter) return false;
       if (sourceFilter !== 'all' && !(entry.sourceKeys || []).includes(sourceFilter)) return false;
       if (categoryFilter === 'uncategorized') { if (!isUncategorized(entry)) return false; }
@@ -647,19 +655,33 @@ export function ExtensionsPage({
       if (stateFilter === 'available' && entry.installedVersion) return false;
       if (stateFilter === 'installed' && !entry.installedVersion) return false;
       if (stateFilter === 'update' && !updatableVersion(entry)) return false;
-      if (normalized && !entrySearchText(entry).includes(normalized)) return false;
+      if (normalized && !searchIndex[index].includes(normalized)) return false;
       return true;
     });
-  }, [categoryFilter, entries, kindFilter, query, sourceFilter, stateFilter]);
+  }, [categoryFilter, entries, kindFilter, query, searchIndex, sourceFilter, stateFilter]);
   const kindCounts = useMemo(() => Object.fromEntries((['plugin', 'skill', 'workflow', 'expert', 'instruction'] as const).map(kind => [kind, entries.filter(entry => entry.kind === kind).length])) as Record<'plugin' | 'skill' | 'workflow' | 'expert' | 'instruction', number>, [entries]);
 
   const selectedEntry = detailOpen ? visibleEntries.find(entry => entry.key === selectedKey) : undefined;
   const visibleErrors = errors.filter(item => kindFilter === 'all' || kindFilter === item.kind ||
     (item.kind === 'sources' && kindFilter !== 'mcp' && kindFilter !== 'asset_pack'));
   const docked = Boolean(selectedEntry && detailPane.available >= 820);
-  const availableCount = entries.filter(entry => !entry.installedVersion).length;
-  const updateCount = entries.filter(entry => updatableVersion(entry)).length;
+  const { availableCount, updateCount } = useMemo(() => ({
+    availableCount: entries.filter(entry => !entry.installedVersion).length,
+    updateCount: entries.filter(entry => updatableVersion(entry)).length,
+  }), [entries]);
   const selectedBusyKey = selectedEntry?.key || '';
+
+  useLayoutEffect(() => {
+    setListing(undefined);
+    if (resultList.current) resultList.current.scrollTop = 0;
+  }, [filterKey]);
+
+  useLayoutEffect(() => {
+    const index = focusNewResult.current;
+    if (index === null) return;
+    focusNewResult.current = null;
+    resultList.current?.querySelectorAll<HTMLButtonElement>('.market-item')[index]?.focus();
+  }, [displayLimit]);
 
   const loadVersions = useCallback(async (entry: MarketEntry): Promise<MarketVersion[]> => {
     const sources = [...new Set((entry.sourceCandidates || [marketVersionFromEntry(entry)]).map(candidate => candidate.source))];
@@ -808,8 +830,8 @@ export function ExtensionsPage({
                 {updateCount ? <button type="button" className="market-update-action" onClick={() => setBatchOpen(true)} title="核对来源后批量更新扩展"><Download size={12} />全部更新</button> : null}
               </span>
             </div>
-            <div className="market-list">
-              {visibleEntries.map(entry => {
+            <div className="market-list" ref={resultList}>
+              {visibleEntries.slice(0, displayLimit).map(entry => {
                 const key = entry.key;
                 const selected = selectedEntry?.key === key;
                 const badge = marketStateBadge(entry);
@@ -828,6 +850,12 @@ export function ExtensionsPage({
                   </button>
                 );
               })}
+              {visibleEntries.length > displayLimit ? <div className="mcp-catalog-more">
+                <button type="button" className="btn btn-quiet" onClick={() => {
+                  focusNewResult.current = displayLimit;
+                  setListing({ filter: filterKey, limit: displayLimit + MARKET_PAGE_SIZE });
+                }}>显示更多（还有 {visibleEntries.length - displayLimit} 项）</button>
+              </div> : null}
               {!loading && !visibleEntries.length ? <EmptyState icon={Search}
                 title={visibleErrors.length ? '暂时没有可显示的扩展' : '没有匹配的扩展'}
                 text={visibleErrors.length ? '重试目录，或切换到其他分类。' : entries.length ? '调整关键词或筛选条件后重试。' : '添加来源后，可安装的扩展会显示在这里。'} /> : null}

@@ -1,4 +1,4 @@
-import { Fragment, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type ClipboardEvent, type ComponentPropsWithRef, type CSSProperties, type HTMLAttributes, type KeyboardEvent as ReactKeyboardEvent, type ReactNode, type SyntheticEvent } from 'react';
+import { Fragment, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type ClipboardEvent, type ComponentPropsWithRef, type CSSProperties, type HTMLAttributes, type KeyboardEvent as ReactKeyboardEvent, type ReactNode, type SyntheticEvent } from 'react';
 import { createPortal } from 'react-dom';
 import { useConversationSidebar } from '../components/ConversationSidebarContext';
 import { useNavigationPreference } from '../components/useNavigationPreference';
@@ -74,6 +74,42 @@ const historyDockMin = 640;
 const reviewSize = { min: 270, initial: 600, max: 760 };
 const conversationMin = 400;
 const draftCheckpointMs = 125;
+
+function createConversationPreviewStore() {
+  let snapshot: { session: string; current: ManagedPreview } | null = null;
+  const listeners = new Set<() => void>();
+  return {
+    getSnapshot: () => snapshot,
+    subscribe(listener: () => void) {
+      listeners.add(listener);
+      return () => { listeners.delete(listener); };
+    },
+    publish(next: typeof snapshot) {
+      if (snapshot?.session === next?.session && snapshot?.current === next?.current) return;
+      snapshot = next;
+      for (const listener of listeners) listener();
+    },
+  };
+}
+
+function ConversationLiveTail({ store, session, turn, entries, provider, waiting, onContentChange }: {
+  store: ReturnType<typeof createConversationPreviewStore>;
+  session: string;
+  turn: string;
+  entries: ManagedEvent[];
+  provider: string;
+  waiting: boolean;
+  onContentChange: () => void;
+}) {
+  const snapshot = useSyncExternalStore(store.subscribe, store.getSnapshot);
+  const preview = snapshot?.session === session ? snapshot.current : null;
+  const content = visibleManagedPreview(preview, turn, entries);
+  const layout = useRef(onContentChange);
+  useLayoutEffect(() => { layout.current = onContentChange; }, [onContentChange]);
+  useLayoutEffect(() => { if (content?.trim()) layout.current(); }, [content, preview?.continuation]);
+  if (content?.trim()) return <ManagedConversationPreview provider={provider} content={content} continuation={preview?.continuation} />;
+  return waiting ? <div className="conversation-generating" role="status"><BusyIndicator size={14} />{turn ? '生成中' : '等待执行'}</div> : null;
+}
 
 function savedPaneWidth(pane: string, size: typeof historySize) {
   try {
@@ -239,7 +275,7 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
   const readingWindows = useRef(new Map<string, { revision: number; events: ManagedEvent[] }>());
   const historyInvalidated = useRef<string | undefined>(undefined);
   const displayedRevision = useRef<{ session: string; revision: number } | undefined>(undefined);
-  const [preview, setPreview] = useState<{ session: string; current: ManagedPreview } | null>(null);
+  const [previewStore] = useState(createConversationPreviewStore);
   const [findSession, setFindSession] = useState('');
   const [findTarget, setFindTarget] = useState<{ session: string; sequence: number; focus?: boolean }>();
   const findOrigin = useRef<HTMLElement | null>(null);
@@ -453,6 +489,7 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
   const [draftCopy, setDraftCopy] = useState<ConversationDraftCopy>();
   const hydratedSession = useRef('');
   const readingTimer = useRef<number | null>(null);
+  const readingFrame = useRef<number | null>(null);
   const pendingReading = useRef<(ConversationReadingPosition & { sessionId: string }) | null>(null);
   const readingRestore = useRef<ConversationReadingPosition | null>(null);
   const historyVersion = useRef(0);
@@ -733,10 +770,6 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
   const claudeAuthRequired = selected?.runtime_provider === 'personal.claude' && nativeAuthRequired;
   const nativeOutcomeUnknown = view.outcome === 'turn.failed' && (control?.outcome_detail === 'unknown' || selectedEvents.some(({ event }) =>
     event.turn_id === control?.turn_id && event.event_type === 'turn.failed' && event.payload.outcome === 'unknown'));
-  const previewText = preview && preview.session === selectedId
-    ? visibleManagedPreview(preview.current, replyTurn, view.entries) : null;
-  const previewContinuation = previewText !== null && preview?.session === selectedId
-    ? preview?.current.continuation : undefined;
   const historyReady = Boolean(selectedId && loadedSession === selectedId);
   const [readThrough, setReadThrough] = useState(() => readConversationReadThrough());
   const workBySession = useMemo(() => new Map(
@@ -1041,6 +1074,11 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
   }
 
   function flushReading() {
+    if (readingFrame.current !== null) {
+      cancelAnimationFrame(readingFrame.current);
+      readingFrame.current = null;
+      recordReadingPosition(false, true);
+    }
     const reading = pendingReading.current;
     if (!reading) return;
     pendingReading.current = null;
@@ -1425,7 +1463,7 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
     setReadingSequence(undefined);
     displayedRevision.current = undefined;
     readingRestore.current = null;
-    setEvents([]); setPreview(null); setStatus(null); setTurnState(null); setBrowsingHistory(false); setHistoryBusy(false); setLoadedSession(''); hydratedSession.current = ''; follow.current = true;
+    setEvents([]); previewStore.publish(null); setStatus(null); setTurnState(null); setBrowsingHistory(false); setHistoryBusy(false); setLoadedSession(''); hydratedSession.current = ''; follow.current = true;
     if (cached) {
       cursor = cached.cursor;
       historyRevision = cached.historyRevision;
@@ -1485,7 +1523,7 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
         if (!cancelled && !historyMode.current.past) {
           if (current?.delta === '' && livePreview?.id === current.id && livePreview.size === current.size) return;
           livePreview = applyLivePreview(livePreview, current);
-          setPreview(livePreview ? { session: selectedId!, current: livePreview.value } : null);
+          previewStore.publish(livePreview ? { session: selectedId!, current: livePreview.value } : null);
         }
       } catch { /* Periodic persisted-window catch-up also refreshes preview. */ }
       finally {
@@ -1613,7 +1651,7 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
           observeTurn(selectedId!, result.turn_state);
           activeTurn = result.turn_state.active_turn;
           if (observedPreviewRevision === previewRevision && !previewReading) {
-            setPreview(!historyMode.current.past && result.preview ? { session: selectedId!, current: result.preview } : null);
+            previewStore.publish(!historyMode.current.past && result.preview ? { session: selectedId!, current: result.preview } : null);
           }
           setLoadedSession(selectedId!);
           initialized = true;
@@ -1649,7 +1687,7 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
           if (!more) {
             remember(result.turn_state);
             if (!historyMode.current.past && observedPreviewRevision === previewRevision && !previewReading) {
-              setPreview(result.preview ? { session: selectedId!, current: result.preview } : null);
+              previewStore.publish(result.preview ? { session: selectedId!, current: result.preview } : null);
             }
             break;
           }
@@ -1722,7 +1760,7 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
       document.removeEventListener('visibilitychange', wake);
       window.removeEventListener('online', wakeAfterConnection);
     };
-  }, [selectedId, refresh]);
+  }, [selectedId, refresh, previewStore]);
   useLayoutEffect(() => {
     const element = log.current;
     if (!selectedId || loadedSession !== selectedId || !element) return;
@@ -1740,7 +1778,7 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
     if (follow.current) positionFollowingTurn(element);
     lastScrollTop.current = element.scrollTop;
     recordReadingPosition();
-  }, [selectedId, loadedSession, events, previewText, submittedMessages, draft, compact, showList, reviewDocked, visibleHistoryWidth, visibleReviewWidth]);
+  }, [selectedId, loadedSession, events, submittedMessages, draft, compact, showList, reviewDocked, visibleHistoryWidth, visibleReviewWidth]);
   useLayoutEffect(() => {
     const element = log.current, transcript = element?.firstElementChild;
     if (!element || !transcript || loadedSession !== selectedId) return;
@@ -3257,12 +3295,14 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
     if (!element) return null;
     const revision = displayedRevision.current?.session === selectedId ? displayedRevision.current?.revision : undefined;
     const rect = element.getBoundingClientRect();
-    const anchor = [...element.querySelectorAll<HTMLElement>('[data-sequence]')].find(row => {
+    for (const row of element.querySelectorAll<HTMLElement>('[data-sequence]')) {
       const bounds = row.getBoundingClientRect();
-      return bounds.height > 0 && bounds.bottom > rect.top && bounds.top < rect.bottom;
-    });
-    return { top: element.scrollTop, follow: follow.current, revision,
-      ...(anchor ? { anchor: Number(anchor.dataset.sequence), offset: anchor.getBoundingClientRect().top - rect.top } : {}) };
+      if (bounds.height > 0 && bounds.bottom > rect.top && bounds.top < rect.bottom) {
+        return { top: element.scrollTop, follow: follow.current, revision,
+          anchor: Number(row.dataset.sequence), offset: bounds.top - rect.top };
+      }
+    }
+    return { top: element.scrollTop, follow: follow.current, revision };
   }
   async function earlierMessages() {
     const first = selectedEvents[0];
@@ -3271,7 +3311,7 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
     newTurnAnchor.current = undefined;
     setAnchoredAboveLatest(false);
     historyMode.current.past = true; follow.current = false;
-    setBrowsingHistory(true); setPreview(null); setHistoryBusy(true); setIssue(null);
+    setBrowsingHistory(true); previewStore.publish(null); setHistoryBusy(true); setIssue(null);
     try {
       const result = await managedSessions.events(selectedId, `${selectedId}:${first.sequence}`, 'before');
       if (!alive.current || version !== historyVersion.current) return;
@@ -3306,7 +3346,7 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
       if ((result.history_revision ?? 0) !== (scopedStatus?.history_revision ?? 0) || !selectedEvents.some(row => row.sequence === sequence)) {
         historyMode.current.past = true;
         setBrowsingHistory(true);
-        setPreview(null);
+        previewStore.publish(null);
         setEvents(result.events);
         observeTurn(session, result.turn_state);
       }
@@ -3451,6 +3491,10 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
   function latestMessages(anchor?: SubmittedMessage) {
     if (!selectedId) return;
     if (readingTimer.current !== null) window.clearTimeout(readingTimer.current);
+    if (readingFrame.current !== null) {
+      cancelAnimationFrame(readingFrame.current);
+      readingFrame.current = null;
+    }
     pendingReading.current = null;
     follow.current = true;
     newTurnAnchor.current = anchor;
@@ -3467,7 +3511,7 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
       lastScrollTop.current = log.current.scrollTop;
     }
   }
-  function recordReadingPosition(fromScroll = false) {
+  function recordReadingPosition(fromScroll = false, flushing = false) {
     const element = log.current;
     if (!element || !selectedId || hydratedSession.current !== selectedId || !element.clientHeight) return;
     const atBottom = element.scrollHeight - element.scrollTop - element.clientHeight < 64;
@@ -3487,17 +3531,31 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
       }
     }
     lastScrollTop.current = element.scrollTop;
+    if (fromScroll && !follow.current) {
+      if (readingFrame.current === null) {
+        readingFrame.current = requestAnimationFrame(() => {
+          readingFrame.current = null;
+          recordReadingPosition();
+        });
+      }
+      return;
+    }
+    if (readingFrame.current !== null) {
+      cancelAnimationFrame(readingFrame.current);
+      readingFrame.current = null;
+    }
     const atLatest = follow.current;
     const previous = uiState.current?.reading[selectedId];
     if (atLatest && previous?.follow && !pendingReading.current) return;
     const position = atLatest ? { top: 0, follow: true } : captureReading();
     if (!position) return;
-    setReadingSequence(atLatest ? undefined : position.anchor);
+    if (!flushing) setReadingSequence(atLatest ? undefined : position.anchor);
     if (previous?.follow === atLatest && (atLatest || previous.top === position.top
       && previous.anchor === position.anchor && previous.offset === position.offset && previous.revision === position.revision)
       && !pendingReading.current) return;
     pendingReading.current = { sessionId: selectedId, ...position };
     if (readingTimer.current !== null) window.clearTimeout(readingTimer.current);
+    if (flushing) return;
     readingTimer.current = window.setTimeout(() => {
       readingTimer.current = null;
       flushReading();
@@ -5002,11 +5060,17 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
             {!browsingHistory ? undeliveredMessages : null}
             {!browsingHistory ? visibleLocalMessages.filter(message => !feedbackRequests.has(message.request)).map(message =>
               <SubmittedMessageBubble key={message.request} request={message.request} text={message.text} imageCount={message.imageCount} />) : null}
-            {previewText?.trim() ? <ManagedConversationPreview provider={providerName(selected.runtime_provider)} content={previewText} continuation={previewContinuation} />
-              : !retired && !browsingHistory && !waitingForInput &&
+            <ConversationLiveTail store={previewStore} session={selected.session_id} turn={replyTurn}
+              entries={view.entries} provider={providerName(selected.runtime_provider)}
+              onContentChange={() => {
+                const element = log.current;
+                if (!element || loadedSession !== selectedId || hydratedSession.current !== selectedId) return;
+                if (follow.current) positionFollowingTurn(element);
+                recordReadingPosition();
+              }}
+              waiting={Boolean(!retired && !browsingHistory && !waitingForInput &&
                 (visibleLocalMessage || awaitingStart?.session === selectedId || replyTurn && !view.messages.some(({ event }) =>
-                  event.turn_id === replyTurn && event.event_type === 'message.assistant' && event.payload.content?.trim()))
-                ? <div className="conversation-generating" role="status"><BusyIndicator size={14} />{replyTurn ? '生成中' : '等待执行'}</div> : null}
+                  event.turn_id === replyTurn && event.event_type === 'message.assistant' && event.payload.content?.trim())))} />
             {!view.entries.length && !visibleLocalMessage && !inProgress && !view.outcome && !retired ? <div className="workspace-conversation-welcome">
               {historyReady ? <>
                 <h3>想在这个工作区做什么？</h3>

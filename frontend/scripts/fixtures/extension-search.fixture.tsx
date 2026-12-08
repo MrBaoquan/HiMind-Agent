@@ -24,10 +24,14 @@ const workspace = { root: 'C:/fixture', enabled: true };
 const alignment = new URLSearchParams(location.search).has('alignment');
 const alignmentWorkflows = [{ workflow_id: 'fixture.release', name: '发布前检查', version: '1.0.0', description: '构建验证与交付检查', source: 'local', managed: false }];
 const polishScenario = new URLSearchParams(location.search).get('ui-polish');
+const largeMarket = new URLSearchParams(location.search).has('large-market');
 const longName = '软件分发助手 · '.repeat(12) + '长中文名称';
 const brand = { url: 'data:image/svg+xml,%3Csvg xmlns=%22http://www.w3.org/2000/svg%22 viewBox=%220 0 32 32%22%3E%3Crect width=%2232%22 height=%2232%22 rx=%227%22 fill=%22%23266b72%22/%3E%3Ccircle cx=%2216%22 cy=%2216%22 r=%226%22 fill=%22white%22/%3E%3C/svg%3E', source: 'author' };
 const polishSkill = { skill_id: 'fixture.release-skill', version: '1.4.1', name: longName, description: '用于桌面项目分发和版本检查。', source: 'local', icon: brand,
   risk_summary: 'read_only_by_default; publish_requires_user_confirmation_and_agent_oauth_scope', signature: 'fixture-signature' };
+const largeMarketSkills = largeMarket ? Array.from({ length: 6038 }, (_, index) => ({
+  ...polishSkill, skill_id: `fixture.large.${index}`, name: `边界技能 ${String(index).padStart(4, '0')}`,
+})) : [];
 const polishWorkflow = { package: { id: 'fixture.named-workflow', name: '用名称显示角色的工作流', version: '1.0.0', description: '验收角色展示',
   roles: { 'internal-reviewer': { label: '发布复核员' } }, steps: [{ id:'review', title:'复核发布结果', kind:'manual', role_id:'internal-reviewer', depends_on: [] }],
   execution_policy: 'strict', supported_runtimes: [], artifacts: [] }, source:'local', enabled: true, metrics: { terminal_runs: 0 } };
@@ -55,12 +59,13 @@ const installedPanels = {
   policy: () => <ManagedCapabilitiesPanel assetKind="all" desired={null} loading={false} error="" registry={null} skillStatus={null} />,
 };
 function App() {
-  const [page, setPage] = useState(alignment || polishScenario === 'market' ? 'market' : polishScenario === 'workflow' ? 'standalone' : 'installed');
+  const [page, setPage] = useState(largeMarket || alignment || polishScenario === 'market' ? 'market' : polishScenario === 'workflow' ? 'standalone' : 'installed');
   const [kind, setKind] = useState(polishScenario === 'workflow' ? 'workflow' : 'asset_pack');
   const [query, setQuery] = useState('');
   const [failed, setFailed] = useState(true);
+  const [lateMarketSource, setLateMarketSource] = useState(false);
   window.extensionFixture = { setPage, setKind, setAssetError: value => { assetError = value; }, setAssetPackCount: value => { assetPackCount = value; },
-    allowMarketRecovery: () => { allowMarketRecovery = true; } };
+    allowMarketRecovery: () => { allowMarketRecovery = true; }, addMarketSource: () => setLateMarketSource(true) };
   const Panel = installedPanels[kind];
   return <ConfirmProvider><main style={{width:'calc(100% - 32px)', maxWidth:1050, height:'calc(100vh - 32px)', margin:16, display:'flex', flexDirection:'column', minWidth:0}}>
     {page === 'installed' ? <InstalledPage kind={kind} counts={{plugin:1,skill:0,workflow:1,expert:1,instruction:7,mcp:1,asset_pack:1,policy:0}} dashboardEnabled onSelectKind={setKind}><Panel /></InstalledPage>
@@ -72,7 +77,9 @@ function App() {
       : <Panel />
     : page === 'market' ? <ExtensionsPage {...props({
       errors: polishScenario === 'market' && failed ? [{ kind: 'skill', module: '技能市场', message: '一个远端技能来源暂不可用' }] : [],
-      plugins: [], installedPlugins: [], skills: polishScenario === 'market' ? [polishSkill] : [], installedSkills: [],
+      plugins: [], installedPlugins: [], skills: largeMarket
+        ? lateMarketSource ? [...largeMarketSkills, { ...polishSkill, name: '迟到来源的技能' }] : largeMarketSkills
+        : polishScenario === 'market' ? [polishSkill] : [], installedSkills: [],
       workflows: alignment ? alignmentWorkflows : [], installedWorkflows: [], units: [], instructionPacks: [], experts: [], expertCatalog: [], installTargets: [], workspace,
       extensionSources: { sources: [] }, extensionSourceSnapshot: null, extensionSourcesLoading: false, extensionSourcesError: '', openSourcesRequest: 0, openMcpRequest: 0,
       onLoadWorkflowVersions: async () => [], onLoadSkillVersions: async () => [], onRefresh: () => { if (allowMarketRecovery) setFailed(false); }, mcp,

@@ -15,7 +15,7 @@ import { UnifiedDiff } from './ConversationDiff';
 import type { DiffCommentControls } from './conversationReviewComments';
 import { messageReferences, type MessageReference } from './conversationMessageReferences';
 import { splitMarkdownBlocks } from './streamingMarkdownBlocks';
-import { conversationTimestamp, formatConversationTimestamp, formatTurnDuration, turnTimingKey } from './conversationTiming';
+import { conversationTimestamp, formatConversationTimestamp, formatMessageClock, formatTurnDuration, turnTimingKey } from './conversationTiming';
 import './ManagedConversationTimeline.css';
 
 const markdownPlugins = [remarkGfm];
@@ -130,10 +130,12 @@ export const AssistantMarkdown = memo(function AssistantMarkdown({ content }: { 
   </div>;
 });
 
+const messageTimeDetails = new Intl.DateTimeFormat('zh-CN', {
+  year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false,
+});
+
 function fullMessageTime(time: Date, recorded: boolean) {
-  return (recorded ? '记录时间 ' : '消息时间 ') + time.toLocaleString('zh-CN', {
-    year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false,
-  });
+  return (recorded ? '记录时间 ' : '消息时间 ') + messageTimeDetails.format(time);
 }
 
 function MessageActions({ row, content, user, onStage, onInsertMessageReference, onRegenerate, onLinkArtifact, onReturnSideReply, onFork, onHandoff, onEditRevert, onRevert, onBookmark, bookmarked }: {
@@ -179,6 +181,7 @@ function MessageActions({ row, content, user, onStage, onInsertMessageReference,
   ];
   const { value, recorded } = conversationTimestamp(row);
   const time = value === undefined ? undefined : new Date(value);
+  const timeLabel = time ? fullMessageTime(time, recorded) : undefined;
   const menuLabel = user ? '更多消息操作' : '更多回复操作';
   if (!content && !time && !actions.some(Boolean)) return null;
 
@@ -196,13 +199,13 @@ function MessageActions({ row, content, user, onStage, onInsertMessageReference,
           showMenu(event.currentTarget);
         }
       }}><MoreHorizontal size={15} aria-hidden="true" /></button>
-    {time ? <time className="managed-message-action-time" dateTime={time.toISOString()} title={fullMessageTime(time, recorded)}
-      aria-label={fullMessageTime(time, recorded)}>{time.toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit' })}</time> : null}
+    {time ? <time className="managed-message-action-time" dateTime={time.toISOString()} title={timeLabel}
+      aria-label={timeLabel}>{formatMessageClock(time)}</time> : null}
     {menu ? <ContextMenuSurface label={menuLabel} anchor={menu} onClose={() => setMenu(undefined)}>{close => <>
       {actions.map(action => action ? <button key={action.label} type="button" role="menuitem"
         onClick={() => { close(); action.run(); }}>{action.icon}<span>{action.label}</span></button> : null)}
       {time ? <div className="managed-message-menu-time" role="presentation">
-        <Clock size={13} aria-hidden="true" /><time dateTime={time.toISOString()}>{fullMessageTime(time, recorded)}</time>
+        <Clock size={13} aria-hidden="true" /><time dateTime={time.toISOString()}>{timeLabel}</time>
       </div> : null}
     </>}</ContextMenuSurface> : null}
     <span className={result === 'failed' ? 'managed-message-copy-error' : 'sr-only'} role="status">
@@ -596,10 +599,12 @@ export const ManagedConversationTimeline = memo(function ManagedConversationTime
         const date = new Date(value);
         const nearby = previousPrompt !== undefined && value >= previousPrompt && value - previousPrompt < 10 * 60_000
           && new Date(previousPrompt).toDateString() === date.toDateString();
-        const label = fullMessageTime(date, recorded);
-        if (!nearby) timeline.push(<div className="managed-turn-time" key={`time:${row.sequence}`}>
-          <time dateTime={date.toISOString()} title={label} aria-label={label}>{formatConversationTimestamp(value)}</time>
-        </div>);
+        if (!nearby) {
+          const label = fullMessageTime(date, recorded);
+          timeline.push(<div className="managed-turn-time" key={`time:${row.sequence}`}>
+            <time dateTime={date.toISOString()} title={label} aria-label={label}>{formatConversationTimestamp(value)}</time>
+          </div>);
+        }
       }
       previousPrompt = value;
     }

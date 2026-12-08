@@ -1,5 +1,13 @@
 import type { ManagedEvent } from '../services/managedSessions';
 
+const messageClock = new Intl.DateTimeFormat('zh-CN', { hour: '2-digit', minute: '2-digit' });
+const messageDay = new Intl.DateTimeFormat('zh-CN', { month: '2-digit', day: '2-digit' });
+const messageDayWithYear = new Intl.DateTimeFormat('zh-CN', { year: 'numeric', month: '2-digit', day: '2-digit' });
+
+export function formatMessageClock(time: Date) {
+  return messageClock.format(time);
+}
+
 export function nativeTimestamp(value?: number | null) {
   return value != null && Number.isSafeInteger(value) && value > 0 && value <= 253_402_300_799_999 ? value : undefined;
 }
@@ -19,13 +27,10 @@ export function formatConversationTimestamp(ms: number) {
   const today = new Date();
   const yesterday = new Date(today);
   yesterday.setDate(today.getDate() - 1);
-  const time = date.toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit' });
+  const time = formatMessageClock(date);
   if (date.toDateString() === today.toDateString()) return '今天 ' + time;
   if (date.toDateString() === yesterday.toDateString()) return '昨天 ' + time;
-  const day = date.toLocaleDateString('zh-CN', {
-    ...(date.getFullYear() !== today.getFullYear() ? { year: 'numeric' } : {}),
-    month: '2-digit', day: '2-digit',
-  });
+  const day = (date.getFullYear() === today.getFullYear() ? messageDay : messageDayWithYear).format(date);
   return day + ' ' + time;
 }
 
