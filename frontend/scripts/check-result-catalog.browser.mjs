@@ -118,6 +118,21 @@ try {
   }
   await page.setViewportSize({ width: 360, height: 680 }); await page.locator('.main-content').evaluate(node => { node.scrollTop = 0; }); assert.equal(await page.evaluate(() => document.documentElement.scrollWidth > innerWidth), false);
   await page.screenshot({ path: resolve(runtime.directory, 'results-360.png') });
+  await page.setViewportSize({ width: 1280, height: 820 });
+  await goResults({ runId: 'no-deliverables' });
+  await page.getByText('还没有交付物', { exact: true }).waitFor();
+  assert.equal(await page.getByText('没有匹配的交付物', { exact: true }).count(), 0);
+  const toolbarTops = await page.locator('.results-filters > *').evaluateAll(nodes => nodes.map(node => node.getBoundingClientRect().top));
+  assert.ok(Math.max(...toolbarTops) - Math.min(...toolbarTops) <= 2, JSON.stringify(toolbarTops));
+  await page.screenshot({ path: resolve(runtime.directory, 'empty-results-1280.png') });
+  await goResults();
+  const search = page.getByRole('searchbox', { name: '搜索交付物' });
+  await search.fill('没有这条交付记录');
+  await page.getByText('没有匹配的交付物', { exact: true }).waitFor();
+  await page.getByRole('button', { name: '清除筛选', exact: true }).click();
+  assert.equal(await search.inputValue(), '');
+  assert.ok(await page.locator('.result-primary').count());
+  checks.push('empty scope and filtered results are distinct; all filters stay on the desktop toolbar');
   assert.equal(await page.evaluate(() => window.resultFixture.stats.mutations), 0); assert.deepEqual(errors, []);
   checks.push('six-theme-surfaces-compact-controls-360-no-overflow-and-no-execution');
   writeFileSync(resolve(runtime.directory, 'result.json'), JSON.stringify({ passed: true, coverage: 'real-result-hook-shell-workflow-task-center-and-publication-components-fixture-no-production-execution', checks, matrix, errors }, null, 2));

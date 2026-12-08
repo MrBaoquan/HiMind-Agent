@@ -42,10 +42,11 @@ import {
 } from './taskView';
 import { formatElapsedCn } from './workflowRunView';
 import { formatError, type TaskViewRequest } from '../types';
+import { formatCompactStamp } from '../timeFormat';
 import { CollaborationTaskDetail, CreateMissionDialog } from './MissionTeamPanel';
 import { useMissionCatalog, type MissionCatalog } from './useMissionCatalog';
 import { executionTodoId, activityNeedsUser, activityStatusLabel, projectTasks, taskLifecycle, missionTodo, workspaceKey, EMPTY_TASK_CONTEXT, type TaskListContext } from './taskCenterModel';
-import { missionActionActor, missionWait, missionNextAction, missionProgress, missionStage, missionStatusLabel, MISSION_STAGE_LABELS } from './missionView';
+import { missionActionActor, missionWait, missionNextAction, missionStatusLabel } from './missionView';
 import { activitySelectionKey, dashboardTaskActivities, type DashboardTaskHistory } from '../work/dashboardHistory';
 
 type ActivitySource = 'dashboard' | 'workflow' | 'skill' | 'schedule';
@@ -551,11 +552,19 @@ export function TaskCenterPage({ currentTask, conversationStates, onOpenConversa
         {(loading || catalog.loading) && !rows.length && !visibleConversations.length ? <div className="task-center-loading"><BusyIndicator/>正在读取任务</div>
           : filtered.length ? <div className="task-center-list">{filtered.map(row=>{
             if (row.mission) {
-              const mission=row.mission; const progress=missionProgress(mission); const activities=missionActivities(mission.mission_id); const todo=missionTodo(mission, activities); const wait=missionWait(mission);
+              const mission=row.mission; const activities=missionActivities(mission.mission_id); const todo=missionTodo(mission, activities); const wait=missionWait(mission);
+              const stateLabel = missionStatusLabel(mission, [], activities);
+              const nextAction = todo ? missionNextAction(mission, [], activities) : undefined;
               return <article className="task-center-row mission-task-entry" aria-label={row.title} key={row.id} data-task-id={row.id} data-todo-id={todo?.id} data-snapshot-cursor={wait?.cursor} data-wait-reason={wait?.reason} data-wait-actor={missionActionActor(mission, activities)}>
-                <div className="task-center-row-main"><div className="task-center-row-title"><button type="button" className="task-title-link" aria-current={missionId === mission.mission_id ? 'true' : undefined} title={row.title} onClick={() => selectTask(row.id, () => openMission(mission.mission_id))}>{row.title}</button><span className={'collaboration-task-status status-'+mission.status}>{missionStatusLabel(mission, [], activities)}</span></div>
-                <div className="task-center-row-meta"><span className="task-workspace-label" title={row.workspace}>{row.workspace ? tailPath(row.workspace, 1) : '未记录工作区'}</span><span>{row.client}</span><time title={formatAbsoluteTime(row.updatedAt)}>{formatRelativeTime(row.updatedAt,now)}</time></div>
-                <p className="task-row-next" title={missionNextAction(mission, [], activities)}>{progress.total ? `${progress.done}/${progress.total} 项交付已验收${progress.awaitingVerification ? ` · ${progress.awaitingVerification} 项待验收` : ''}` : MISSION_STAGE_LABELS[missionStage(mission)]}{mission.status === 'failed' ? ` · ${missionNextAction(mission, [], activities)}` : ''}</p></div>
+                <button type="button" className="task-title-link mission-list-link" aria-label={row.title} aria-describedby={`mission-list-meta-${mission.mission_id}`}
+                  aria-current={missionId === mission.mission_id ? 'true' : undefined} title={row.title}
+                  onClick={() => selectTask(row.id, () => openMission(mission.mission_id))}>
+                  <strong>{row.title}</strong>
+                  <span className="mission-list-meta" id={`mission-list-meta-${mission.mission_id}`}>
+                    <span className={'collaboration-task-status status-' + mission.status} title={nextAction || stateLabel}>{stateLabel}</span>
+                    <time dateTime={row.updatedAt} title={formatAbsoluteTime(row.updatedAt)}>{formatCompactStamp(row.updatedAt, now)}</time>
+                  </span>
+                </button>
               </article>;
             }
             const item=row.activity!; const entry=item.source==='dashboard'?fromTask(item as unknown as AgentTaskHistoryItem):fromActivity(item);
