@@ -364,7 +364,7 @@ pub(crate) fn unsigned_extension_release_error(id: &str) -> String {
     format!(
         "{id} 的发布清单没有签名，当前分发策略要求签名制品。\
          请在发布侧配置 HIMIND_EXTENSION_SIGNING_PRIVATE_KEY_PATH 与 HIMIND_EXTENSION_SIGNING_KEY_ID 后重新发布；\
-         组织可在扩展签名策略中管理可信来源。"
+         组织可在扩展签名策略中管理可信来源，或明确设置 HIMIND_REQUIRE_SIGNED_EXTENSIONS=false 使用开放策略。"
     )
 }
 
