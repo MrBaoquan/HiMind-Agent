@@ -11573,7 +11573,12 @@ mod tests {
 
         fn serve(stream: &mut std::net::TcpStream) {
             use std::io::{Read, Write};
-            let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(5)));
+            // Windows can inherit the nonblocking flag from the listener.
+            // Wait for the HTTP headers on each accepted socket.
+            stream.set_nonblocking(false).unwrap();
+            stream
+                .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+                .unwrap();
             let mut request = Vec::new();
             let mut chunk = [0u8; 1024];
             while !request.windows(4).any(|window| window == b"\r\n\r\n") {
