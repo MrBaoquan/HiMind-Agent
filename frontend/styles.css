@@ -2745,7 +2745,7 @@ button:focus-visible, input:focus-visible, select:focus-visible { outline: 2px s
    视觉沿用应用既有的 .app-menu-dropdown 皮肤；本块只负责定位与层级。 */
 .action-menu { display: flex; min-width: 0; }
 .action-menu .btn-icon.is-open, .action-menu .btn[aria-expanded="true"] { border-color: var(--border-strong); background: #f1f3f5; }
-.action-menu-panel { position: fixed; z-index: 1200; }
+.action-menu-panel { position: fixed; z-index: 1200; max-width: calc(100vw - 16px); }
 /* 菜单项文本必须能在面板宽度内收住：模型名这类长标识一旦溢出，面板会被横向撑开，
    右侧图标也被挤出可见区。完整值仍走 title。 */
 .action-menu-panel button > span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }

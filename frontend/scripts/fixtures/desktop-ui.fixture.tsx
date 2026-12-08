@@ -32,6 +32,7 @@ const forbidden=async()=>{throw new Error('Read-only desktop UI fixture');};
 const stamp='2026-11-17T02:00:00Z';
 const productPreview = new URLSearchParams(location.search).has('product-preview');
 const workPreview = new URLSearchParams(location.search).has('work-preview');
+const emptyWork = new URLSearchParams(location.search).has('empty-work');
 const scrollStress = new URLSearchParams(location.search).has('scroll-stress');
 const conversationPreview = '/conversation?shell-entry&workspace-preview&product-preview';
 const craftToolState = new URLSearchParams(location.search).get('craft-tools');
@@ -46,12 +47,13 @@ const projects = [
   {id:'delivery',name:'交付工具',aliases:[],description:'安装包、回滚与发布记录'},
 ];
 const paths = projects.map(project=>({id:'path:'+project.id,project_id:project.id,path:'C:/fixture/'+project.id,role:'root',source:'fixture',confidence:'verified',created_at:'1'}));
-agentApi.workspaceRegistry=async()=>({projects,workspaces:paths,tree:projects.map(project=>({project,paths:paths.filter(path=>path.project_id===project.id),children:[]})),revision:'1',updated_at:'1'});
+agentApi.workspaceRegistry=async()=>emptyWork ? {projects:[],workspaces:[],tree:[],revision:'1',updated_at:'1'}
+  : {projects,workspaces:paths,tree:projects.map(project=>({project,paths:paths.filter(path=>path.project_id===project.id),children:[]})),revision:'1',updated_at:'1'};
 agentApi.listWorkspaceCandidates=async()=>({candidates:[]});
 helpApi.search=async()=>({items:[],issues:[]});
 managedSessions.list=async ({project_id})=>{
   if (workPreview && window.desktopWorkFailure==='conversations') throw new Error('Fixture conversations unavailable');
-  const sessions=!project_id || project_id==='desktop'?Array.from({length:scrollStress?24:1},(_,index)=>({
+  const sessions=!emptyWork && (!project_id || project_id==='desktop')?Array.from({length:scrollStress?24:1},(_,index)=>({
     session_id:index?`managed:fixture-${index}`:'managed:workspace-preview',project_id:'desktop',
     runtime_provider:'personal.codex',workspace_ref:paths[0].path,provider_session_id:index?`fixture-${index}`:'workspace-preview',
   })):[];
@@ -84,11 +86,11 @@ const missions=Array.from({length:12},(_,i)=>({...base,mission_id:'desktop-'+i,t
 missions[0].title+=' · '+ '很长的桌面任务标题'.repeat(12);
 if (productPreview) missions[0].workspace.root='C:/fixture/desktop';
 if (workPreview) { missions[1].status='active'; missions[1].tasks=[{spec:{id:'task-1'},status:'running',attempt_run_id:'desktop-attempt'}]; missions[2].status='waiting'; missions[3].status='queued'; missions[4].status='completed'; }
-agentApi.listMissions=async()=>{if(workPreview&&window.desktopWorkFailure==='missions')throw new Error('Fixture missions unavailable');return missions};
+agentApi.listMissions=async()=>{if(workPreview&&window.desktopWorkFailure==='missions')throw new Error('Fixture missions unavailable');return emptyWork ? [] : missions};
 agentApi.missionSnapshot=async(id)=>({mission:missions.find(m=>m.mission_id===id),events:[],cursor:0});
 agentApi.getMediaProviderCatalog=async()=>({providers:[]});
 const emptyActivity=async()=>{window.desktopFixtureLocalLoads=(window.desktopFixtureLocalLoads||0)+1;return []};
-agentApi.localActivity=async()=>{if(workPreview&&window.desktopWorkFailure==='runs')throw new Error('Fixture runs unavailable');return workPreview?[{id:'desktop-attempt',workflow_run_id:'desktop-attempt',source:'workflow',title:'实际执行记录',status:'running',progress:null,mission_id:'desktop-1',mission_task_id:'task-1',created_at:stamp,updated_at:stamp}]:[]};
+agentApi.localActivity=async()=>{if(workPreview&&window.desktopWorkFailure==='runs')throw new Error('Fixture runs unavailable');return workPreview&&!emptyWork?[{id:'desktop-attempt',workflow_run_id:'desktop-attempt',source:'workflow',title:'实际执行记录',status:'running',progress:null,mission_id:'desktop-1',mission_task_id:'task-1',created_at:stamp,updated_at:stamp}]:[]};
 agentApi.workActionsSnapshot=async()=>{
  if(window.desktopWorkFailure==='conversation-actions')throw new Error('Fixture native actions unavailable');
  const state=window.desktopConversationRequests?[{session:{session_id:'managed:workspace-preview',project_id:'desktop',workspace_ref:'C:/fixture/desktop',provider_session_id:'workspace-preview',runtime_provider:'personal.codex'},title:'发布前检查',updated_at:'1796004000',turn_state:{as_of_sequence:42,active_turn:'native-turn',turn_id:'native-turn',outcome:''},paused_reason:null,active_item_id:null,queued_count:0,queue_revision:'0:0',owner_available:true,input_state:'available',requests:[{id:'native-question-1',turn_id:'native-turn',kind:'question'}]}]:[];

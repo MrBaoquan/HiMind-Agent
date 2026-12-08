@@ -136,6 +136,24 @@ try {
     await page.screenshot({ path: resolve(runtime.directory, `work-${width}.png`) });
   }
   checks.push('compact-and-minimum-width-long-content-and-window-controls');
+  await page.goto(`http://127.0.0.1:${server.httpServer.address().port}/scripts/fixtures/desktop-ui.html?product-preview&work-preview&empty-work&page=work`);
+  const firstRun = page.locator('.work-entry-draft');
+  await firstRun.waitFor();
+  await page.locator('.app-status-chip').click();
+  await page.getByText('当前没有运行中的工作', {exact:true}).waitFor();
+  assert.equal(await firstRun.count(), 0);
+  await page.screenshot({path: resolve(runtime.directory, 'execution-confirmed-empty-360.png')});
+  await page.evaluate(() => { window.desktopWorkFailure = 'runs'; });
+  await page.locator('.work-page').getByRole('button', {name:'刷新', exact:true}).click();
+  await page.getByText('部分工作来源暂不可用', {exact:true}).waitFor();
+  assert.equal(await page.getByText('当前没有运行中的工作', {exact:true}).count(), 0);
+  await page.screenshot({path: resolve(runtime.directory, 'execution-unavailable-360.png')});
+  await page.evaluate(() => { window.desktopWorkFailure = null; });
+  await page.locator('.work-page').getByRole('button', {name:'刷新', exact:true}).click();
+  await page.getByText('当前没有运行中的工作', {exact:true}).waitFor();
+  await recent();
+  await firstRun.waitFor();
+  checks.push('first-run-draft-confirmed-empty-execution-unavailable-source-and-recovery');
   assert.deepEqual(errors, []);
   writeFileSync(resolve(runtime.directory, 'result.json'), JSON.stringify({ passed: true, coverage: 'real-components-with-fixture-sources', checks, matrix, errors }, null, 2));
   console.log(JSON.stringify({ passed: true, checks, combinations: matrix.length, evidence: runtime.directory }));

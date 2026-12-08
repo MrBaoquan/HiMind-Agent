@@ -7,6 +7,7 @@
 .work-search { display: flex; align-items: center; gap: 8px; flex: 1 1 240px; min-width: 0; padding: 0 12px; min-height: var(--control-h); border: 1px solid var(--color-control-border); border-radius: var(--radius-control); background: var(--color-panel); color: var(--color-muted); }
 .work-search input { border: 0; background: transparent; padding: 4px 0; width: 100%; min-width: 0; color: var(--color-text); outline: none; }
 .work-search:focus-within { outline: 2px solid var(--color-accent); outline-offset: 2px; }
+.work-search input:focus { outline: none; box-shadow: none; }
 .work-toolbar > label:not(.work-search) { display: flex; align-items: center; gap: 8px; color: var(--color-muted); min-width: 0; white-space: nowrap; }
 .work-toolbar select { max-width: 240px; min-height: var(--control-h); min-width: 0; color: var(--color-text); background: var(--color-panel); border: 1px solid var(--color-control-border); border-radius: var(--radius-control); padding: 4px 8px; }
 .work-views, .work-views > div { display: flex; align-items: center; flex-wrap: wrap; gap: 4px; }

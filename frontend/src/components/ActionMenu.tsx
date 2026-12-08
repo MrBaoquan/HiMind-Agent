@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from 'react';
+import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState, type ReactNode } from 'react';
 import { ChevronDown } from 'lucide-react';
 
 // 全应用唯一的聚合入口。设计规则：
@@ -10,6 +10,7 @@ const PANEL_GAP = 6;
 const PANEL_MARGIN = 8;
 
 let activeMenuCloser: (() => void) | null = null;
+const MENU_ITEMS = '[role="menuitem"], [role="menuitemcheckbox"], [role="menuitemradio"]';
 
 export function ActionMenu({ label, icon, title, variant = 'default', disabled = false, className, panelClassName = 'app-menu-dropdown', panelWidth, topBoundary, align = 'end', onOpen, children }: {
   /** 可见文字。给了就是"页面级/详情级"入口；不给则渲染成纯图标按钮 */
@@ -28,36 +29,46 @@ export function ActionMenu({ label, icon, title, variant = 'default', disabled =
   children: (close: () => void) => ReactNode;
 }) {
   const [open, setOpen] = useState(false);
-  const [position, setPosition] = useState<{ top: number; left: number; maxHeight?: number } | null>(null);
+  const menuId = useId();
+  const entryFocus = useRef<'first' | 'last' | null>(null);
   const triggerRef = useRef<HTMLButtonElement | null>(null);
   const panelRef = useRef<HTMLDivElement | null>(null);
+  const menuItems = () => Array.from(panelRef.current?.querySelectorAll<HTMLElement>(MENU_ITEMS) ?? [])
+    .filter(item => item.getClientRects().length && !item.matches(':disabled, [aria-disabled="true"]'));
 
   const close = useCallback(() => {
     setOpen(false);
-    setPosition(null);
+    entryFocus.current = null;
     if (activeMenuCloser === close) activeMenuCloser = null;
   }, []);
 
   const place = useCallback(() => {
     const rect = triggerRef.current?.getBoundingClientRect();
-    if (!rect) return;
-    const width = panelRef.current?.offsetWidth || panelWidth || 208;
     const panel = panelRef.current;
-    const height = panel ? panel.scrollHeight + panel.offsetHeight - panel.clientHeight : 0;
+    if (!rect || !panel) return;
+    const width = panel.offsetWidth || panelWidth || 208;
+    const height = panel.scrollHeight + panel.offsetHeight - panel.clientHeight;
     const preferred = align === 'end' ? rect.right - width : rect.left;
     const left = Math.max(PANEL_MARGIN, Math.min(preferred, window.innerWidth - width - PANEL_MARGIN));
     const below = rect.bottom + PANEL_GAP;
     const floor = topBoundary ? document.querySelector(topBoundary)?.getBoundingClientRect().bottom ?? PANEL_MARGIN : PANEL_MARGIN;
-    const available = window.innerHeight - PANEL_MARGIN - floor;
     const bottom = window.innerHeight - PANEL_MARGIN;
-    const preferredTop = height && below + height > bottom ? rect.top - PANEL_GAP - height : below;
-    const top = Math.max(floor, topBoundary ? Math.min(preferredTop, bottom - Math.min(height, available)) : preferredTop);
-    setPosition({ top, left, ...(topBoundary ? { maxHeight: Math.max(0, Math.min(available, window.innerHeight - PANEL_MARGIN - top)) } : {}) });
+    const top = Math.max(floor, below + height > bottom ? Math.min(rect.top - PANEL_GAP, bottom) - height : below);
+    panel.style.top = `${top}px`;
+    panel.style.left = `${left}px`;
+    panel.style.maxHeight = `${Math.max(0, bottom - top)}px`;
+    panel.style.visibility = 'visible';
   }, [align, panelWidth, topBoundary]);
 
   // 先渲染再测量，测量发生在绘制前，所以不会闪一下错位。
   useLayoutEffect(() => {
-    if (open) place();
+    if (!open) return;
+    place();
+    if (!entryFocus.current) return;
+    const items = menuItems();
+    const target = entryFocus.current === 'last' ? items[items.length - 1] : items[0];
+    entryFocus.current = null;
+    (target ?? panelRef.current)?.focus();
   }, [open, place]);
 
   useEffect(() => {
@@ -66,7 +77,8 @@ export function ActionMenu({ label, icon, title, variant = 'default', disabled =
       if (!triggerRef.current?.contains(event.target as Node) && !panelRef.current?.contains(event.target as Node)) close();
     };
     const handleKeyDown = (event: KeyboardEvent) => {
-      if (event.key !== 'Escape') return;
+      if (event.key !== 'Escape' || event.defaultPrevented || event.isComposing) return;
+      event.preventDefault();
       event.stopPropagation();
       close();
       triggerRef.current?.focus();
@@ -88,7 +100,7 @@ export function ActionMenu({ label, icon, title, variant = 'default', disabled =
     if (activeMenuCloser === close) activeMenuCloser = null;
   }, [close]);
 
-  const toggle = () => {
+  const toggle = (focus?: 'first' | 'last') => {
     if (disabled) return;
     if (open) {
       close();
@@ -96,6 +108,7 @@ export function ActionMenu({ label, icon, title, variant = 'default', disabled =
     }
     if (activeMenuCloser && activeMenuCloser !== close) activeMenuCloser();
     activeMenuCloser = close;
+    entryFocus.current = focus ?? null;
     onOpen?.();
     setOpen(true);
   };
@@ -116,8 +129,18 @@ export function ActionMenu({ label, icon, title, variant = 'default', disabled =
         aria-label={title || label}
         aria-haspopup="menu"
         aria-expanded={open}
+        aria-controls={open ? menuId : undefined}
         disabled={disabled}
-        onClick={toggle}
+        onClick={event => toggle(event.detail === 0 ? 'first' : undefined)}
+        onKeyDown={event => {
+          if (event.key !== 'ArrowDown' && event.key !== 'ArrowUp') return;
+          event.preventDefault();
+          const last = event.key === 'ArrowUp';
+          if (open) {
+            const items = menuItems();
+            (last ? items[items.length - 1] : items[0])?.focus();
+          } else toggle(last ? 'last' : 'first');
+        }}
       >
         {icon}
         {label ? <span>{label}</span> : null}
@@ -126,9 +149,26 @@ export function ActionMenu({ label, icon, title, variant = 'default', disabled =
       {open ? (
         <div
           ref={panelRef}
+          id={menuId}
           className={['action-menu-panel', panelClassName].filter(Boolean).join(' ')}
           role="menu"
-          style={position ? { top: position.top, left: position.left, maxHeight: position.maxHeight } : { top: -9999, left: -9999, visibility: 'hidden' }}
+          aria-label={title || label}
+          tabIndex={-1}
+          onKeyDown={event => {
+            if (event.key === 'Tab') {
+              close();
+              triggerRef.current?.focus({ preventScroll: true });
+              return;
+            }
+            if (!['ArrowDown', 'ArrowUp', 'Home', 'End'].includes(event.key)) return;
+            const items = menuItems();
+            if (!items.length) return;
+            event.preventDefault();
+            const index = items.indexOf(document.activeElement as HTMLElement);
+            const next = event.key === 'Home' ? 0 : event.key === 'End' ? items.length - 1
+              : event.key === 'ArrowDown' ? (index + 1) % items.length : (Math.max(0, index) + items.length - 1) % items.length;
+            items[next].focus();
+          }}
         >
           {children(close)}
         </div>

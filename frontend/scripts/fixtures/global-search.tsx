@@ -48,7 +48,10 @@ function App() {
   </SettingsWindow>;
   return <Shell currentPage={route.page} onNavigate={setRoute} onOpenSearch={() => setOpen(true)} approvalCount={0} workflowApprovalCount={0} identity={null} dashboardEnabled={false} agentVersion="fixture" updateBusy={false} currentTask={null} activeRunCount={0} quickPluginViews={[]} onOpenPluginView={noop} onOpenSettings={noop} onOpenDashboard={noop} onOpenBuiltinAi={noop} onCheckUpdate={noop} onOpenAgentDirectory={noop} onQuit={noop}>
     <h1>全局查找验证</h1><p data-testid="source-location">{JSON.stringify(route)}</p><textarea aria-label="保留的草稿" value={draft} onChange={event => setDraft(event.target.value)} /><button className="btn" onClick={() => setOtherModal(true)}>打开原有弹窗</button>
-    {open ? <GlobalSearch work={work} registry={registry} results={results} capabilities={[{ kind: 'skill', id: 'skill:delivery', name: '交付检查技能', source: '个人', status: '已分发', version: '1.0.0' }]} onClose={() => setOpen(false)} onAction={action => { stats.actions.push(action); if (action.kind === 'setting') locate(action.fieldId); else setRoute(action.target); }} /> : null}
+    {open ? <GlobalSearch work={work} registry={registry} results={results} capabilities={[
+      { kind: 'skill', id: 'skill:delivery', name: '交付检查技能', source: '个人', status: '已分发', version: '1.0.0' },
+      { kind: 'skill', id: 'skill:long', name: '长路径用例 ' + '项目发布版本与归档检查'.repeat(18), source: 'C:/fixture/' + 'long_unbroken_directory'.repeat(32) },
+    ]} onClose={() => setOpen(false)} onAction={action => { stats.actions.push(action); if (action.kind === 'setting') locate(action.fieldId); else setRoute(action.target); }} /> : null}
     {otherModal ? <ModalSurface className="confirm-modal" titleId="other-title" onClose={() => setOtherModal(false)}><h2 id="other-title">原有弹窗</h2><button data-initial-focus onClick={() => setOtherModal(false)}>关闭原有弹窗</button></ModalSurface> : null}
   </Shell>;
 }

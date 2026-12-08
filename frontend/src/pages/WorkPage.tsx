@@ -36,7 +36,20 @@ export function WorkPage({ catalog, requestedView, onNavigate }: { catalog: Retu
     && (view !== 'pinned' || item.pinned) && (!kind || item.kind === kind) && (!status || item.lifecycle === status)
     && (!project || (project === '__personal' ? !item.projectId : item.projectId === project))), [catalog.items, query, view, kind, project, status]);
   const incomplete = catalog.coverage.filter(source => source.state !== 'complete');
-  const entryOnly = Boolean(catalog.registry && !catalog.registry.workspaces.length && !catalog.items.length && !catalog.loading);
+  const filtered = Boolean(query.trim() || kind || project || status || view === 'pinned');
+  const liveView = requestedView?.view === 'running' || requestedView?.view === 'waiting';
+  const entryOnly = Boolean(!liveView && !filtered && catalog.registry && !catalog.registry.workspaces.length
+    && !catalog.items.length && !catalog.loading && !incomplete.length);
+  const unavailable = incomplete.some(source => source.state === 'unavailable');
+  const emptyTitle = unavailable ? '部分工作来源暂不可用'
+    : incomplete.length ? '已读取的来源暂无匹配'
+    : status === 'running' ? '当前没有运行中的工作'
+    : status === 'waiting' ? '当前没有待处理的工作'
+    : view === 'pinned' ? '还没有匹配的置顶对话'
+    : filtered ? '没有匹配的工作' : '还没有工作记录';
+  const emptyDescription = unavailable ? '可刷新工作列表并重试读取。'
+    : incomplete.length ? undefined
+    : filtered ? '可调整类型、状态或项目范围。' : '对话、协作任务与运行记录会汇总在这里。';
   const clearFilters = () => { setQuery(''); setKind(''); setProject(''); setStatus(''); setView('recent'); };
   return <section className="work-page" aria-label="工作">
     <PageHeader title="工作" actions={<div className="work-new" ref={newRoot} onKeyDown={event => { if (event.key === 'Escape' && newMenu) { event.stopPropagation(); setNewMenu(false); newTrigger.current?.focus(); } }}><button ref={newTrigger} className="btn btn-primary" type="button" aria-expanded={newMenu} onClick={() => setNewMenu(value => !value)}><Plus size={15} />新建</button>
@@ -45,8 +58,7 @@ export function WorkPage({ catalog, requestedView, onNavigate }: { catalog: Retu
         <button className="btn" onClick={() => create({ page: 'tasks', taskView: 'create' })}><ListTodo size={15} />协作任务</button>
         <button className="btn" onClick={() => create('workflows')}><Workflow size={15} />运行工作流</button>
       </div> : null}</div>} />
-    {catalog.registry && !catalog.registry.workspaces.length ? <div className="work-entry-draft"><h2>开始一份新对话</h2><ConversationEntryDraft label="继续对话" onContinue={() => create({ page: 'builtin-ai', newConversation: true })} /></div> : null}
-    {entryOnly ? incomplete.length ? <p className="work-coverage" role="status">{incomplete.map(source => source.error || `${source.label}尚未完整读取`).join('；')}</p> : null : <>
+    {entryOnly ? <div className="work-entry-draft"><h2>开始一份新对话</h2><ConversationEntryDraft label="继续对话" onContinue={() => create({ page: 'builtin-ai', newConversation: true })} /></div> : <>
     <div className="work-toolbar">
       <label className="work-search"><Search size={16} aria-hidden="true" /><input type="search" aria-label="搜索工作" placeholder="搜索标题、目录或编号" value={query} onChange={event => setQuery(event.target.value)} /></label>
       <label>项目<select aria-label="工作项目范围" value={project} onChange={event => setProject(event.target.value)}><option value="">全部范围</option><option value="__personal">个人 / 未关联项目</option>{catalog.registry?.projects.map(item => <option key={item.id} value={item.id}>{item.name}</option>)}</select></label>
@@ -66,7 +78,11 @@ export function WorkPage({ catalog, requestedView, onNavigate }: { catalog: Retu
           <Icon size={18} aria-hidden="true" /><span className="work-row-main"><strong title={item.title}>{item.title}</strong><span><span>{({ conversation: '对话', mission: '协作任务', run: '运行记录', 'dashboard-task': '工作台任务' })[item.kind]}</span><span><FolderOpen size={12} aria-hidden="true" />{catalog.registry?.projects.find(project => project.id === item.projectId)?.name || (item.projectId ? item.projectId : item.kind === 'dashboard-task' ? '工作台来源' : '个人 / 未关联项目')}</span><span title={item.workspace}>{item.workspace || '未记录目录'}</span></span></span>
           <span className="work-row-state" title={item.rawStatus || undefined}>{item.needsUser ? <strong>待我处理</strong> : null}<span>{item.statusLabel}</span></span><time dateTime={item.updatedAt}>{formatCompactStamp(item.updatedAt)}</time><ArrowRight size={15} aria-hidden="true" />
         </button>;
-      })}</div> : <div className="work-empty"><EmptyState icon={MessageCircle} title={catalog.items.length ? '没有匹配的工作' : '从一段对话开始'} text={catalog.items.length ? '调整类型、状态或项目范围。' : '对话、协作任务与运行记录会汇总在这里。'} />{catalog.items.length ? <button type="button" className="btn" onClick={clearFilters}>清除筛选</button> : <button type="button" className="btn btn-primary" onClick={() => onNavigate('builtin-ai')}>开始对话</button>}</div>}
+      })}</div> : <div className="work-empty">
+        <EmptyState icon={status === 'running' ? Workflow : status === 'waiting' ? ListTodo : MessageCircle} title={emptyTitle} text={emptyDescription} />
+        {filtered ? <button type="button" className="btn" onClick={clearFilters}>清除筛选</button>
+          : !incomplete.length ? <button type="button" className="btn btn-primary" onClick={() => onNavigate('builtin-ai')}>开始对话</button> : null}
+      </div>}
     {catalog.hasMore ? <div className="work-load-more"><button type="button" className="btn" disabled={catalog.loading} onClick={() => { void catalog.loadMore(); }}>{catalog.loading ? '正在读取…' : '读取更早对话'}</button></div> : null}
     </>}
   </section>;

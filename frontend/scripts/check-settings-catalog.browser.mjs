@@ -81,6 +81,19 @@ try {
   }
   await find.fill(''); await find.press('Escape');
   await page.waitForFunction(() => document.querySelectorAll('.settings-rail-nav button').length === 14);
+  if (!craftOnly) {
+    await page.setViewportSize({ width: 680, height: 520 });
+    const categories = page.locator('.settings-rail-nav button');
+    const compactSearch = await find.boundingBox();
+    assert.ok(compactSearch.width >= 480, JSON.stringify(compactSearch));
+    for (let index = 0; index < await categories.count(); index++) {
+      const category = categories.nth(index);
+      await category.click();
+      assert.equal(await category.getAttribute('aria-current'), 'page');
+    }
+    await page.screenshot({ path: resolve(runtime.directory, 'settings-compact-all-categories.png') });
+    checks.push('compact-search-full-width-and-all-fourteen-categories-pointer-reachable');
+  }
   await page.emulateMedia({ reducedMotion: 'reduce' });
   const button = page.getByRole('button', { name: '运行诊断', exact: true });
   await button.focus();

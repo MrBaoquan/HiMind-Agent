@@ -93,6 +93,23 @@ try {
   await page.setViewportSize({ width: 360, height: 680 }); const narrow = await page.locator('.global-search').boundingBox(); assert.ok(narrow.x >= 0 && narrow.x + narrow.width <= 360 && narrow.y + narrow.height <= 680);
   assert.equal(await page.evaluate(() => document.documentElement.scrollWidth > innerWidth), false); await page.screenshot({ path: resolve(runtime.directory, 'search-360.png') });
   await page.getByRole('button', { name: '关闭全局查找', exact: true }).click(); assert.ok(await page.locator('.app-window-controls').evaluate(node => node.getBoundingClientRect().right <= innerWidth));
+  await open();
+  await input().fill('长路径用例');
+  const longOption = page.locator('[data-search-id="capability:skill:skill:long"]');
+  await longOption.waitFor();
+  const longResult = await longOption.evaluate(node => {
+    const list = node.parentElement;
+    const row = node.getBoundingClientRect();
+    const arrow = node.querySelector('svg').getBoundingClientRect();
+    const copy = node.querySelector('.global-search-option-copy').getBoundingClientRect();
+    return { client: list.clientWidth, scroll: list.scrollWidth, rowRight: row.right, arrowRight: arrow.right, arrowLeft: arrow.left, copyRight: copy.right };
+  });
+  assert.ok(longResult.scroll <= longResult.client + 1 && longResult.arrowRight <= longResult.rowRight && longResult.copyRight <= longResult.arrowLeft, JSON.stringify(longResult));
+  await page.screenshot({path: resolve(runtime.directory, 'search-long-path-360.png')});
+  await input().fill('不存在的范围'.repeat(17));
+  await page.getByText('暂无匹配项，可缩短关键词或切换范围。', {exact:true}).waitFor();
+  await page.keyboard.press('Escape');
+  checks.push('minimum-width-wraps-long-title-and-unbroken-path-within-results-and-preserves-action');
   assert.equal(await page.getByLabel('保留的草稿', { exact: true }).inputValue(), '草稿、光标与输入内容要保留。');
   assert.equal(await page.evaluate(() => window.globalSearchFixture.stats.writes), 0); assert.deepEqual(errors, []);
   checks.push('six-theme-surfaces-32px-controls-360-modal-fit-and-underlying-draft-preserved');

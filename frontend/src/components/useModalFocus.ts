@@ -42,6 +42,7 @@ export function useModalFocus(
       if (nativeModal && nativeModal !== dialog && !dialog.contains(nativeModal)) return;
       const contextMenu = document.activeElement?.closest('.row-context-menu[role="menu"]');
       if (contextMenu && !dialog.contains(contextMenu)) return;
+      if (event.key === 'Escape' && dialog.querySelector('.action-menu-panel[role="menu"]')) return;
       if (event.key === 'Escape') {
         event.preventDefault();
         event.stopPropagation();

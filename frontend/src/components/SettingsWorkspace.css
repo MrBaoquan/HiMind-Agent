@@ -15,6 +15,13 @@
 .settings-window-root .settings-rail { padding-block: 16px; gap: 12px; }
 .settings-window-root .settings-rail-search { flex: 0 0 32px; }
 .settings-window-root .settings-rail-nav { gap: 12px; }
+@media (max-width: 700px) {
+  .settings-window-root .settings-rail { flex-direction: column; flex-wrap: nowrap; gap: var(--space-2); padding: var(--space-2) var(--space-3); overflow: hidden; }
+  .settings-window-root .settings-rail-search { flex: 0 0 32px; width: 100%; min-width: 0; }
+  .settings-window-root .settings-rail-nav { flex: none; align-items: start; padding: 2px 2px 4px; overflow-x: auto; overflow-y: hidden; }
+  .settings-window-root .settings-rail-group { flex: none; }
+  .settings-window-root .settings-rail-nav button { flex: none; }
+}
 .settings-window-root .settings-window-pane { padding: 20px 24px 32px; }
 .settings-window-root .settings-page-heading { min-height: 32px; }
 .settings-window-root .settings-page-heading > .page-header { min-height: 32px; margin: 0; }

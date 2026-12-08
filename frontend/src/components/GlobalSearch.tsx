@@ -42,7 +42,11 @@ export function GlobalSearch({ work, registry, results, capabilities, issues = [
     {conversations.error ? <p className="global-search-error" role="status">{conversations.error}</p> : null}
     {notices.length ? <details className="global-search-coverage"><summary>来源覆盖说明 · {notices.length} 项<ChevronDown size={14} aria-hidden="true" /></summary><ul>{notices.map((notice, index) => <li key={index}>{notice}</li>)}</ul></details> : null}
     <div className="global-search-options" role="listbox" id={listId} aria-label="查找结果" aria-busy={conversations.loading || results.loading}>
-      {visible.map((item, index) => <button role="option" id={`${listId}-${item.id}`} key={item.id} tabIndex={-1} aria-selected={index === activeIndex} data-search-id={item.id} onMouseMove={() => setActiveId(item.id)} onClick={() => select(item.action)}><span className="global-search-kind">{searchCategories[item.category]}</span><span><strong>{item.title}</strong><small>{item.detail}</small></span><ArrowUpRight size={15} /></button>)}
+      {visible.map((item, index) => <button role="option" id={`${listId}-${item.id}`} key={item.id} tabIndex={-1} aria-selected={index === activeIndex} data-search-id={item.id} onMouseMove={() => setActiveId(item.id)} onClick={() => select(item.action)}>
+        <span className="global-search-kind">{searchCategories[item.category]}</span>
+        <span className="global-search-option-copy"><strong title={item.title}>{item.title}</strong>{item.detail ? <small title={item.detail}>{item.detail}</small> : null}</span>
+        <ArrowUpRight size={15} aria-hidden="true" />
+      </button>)}
       {!visible.length ? <p className="global-search-empty">{conversations.loading ? '正在查找会话元数据…' : conversations.error ? '会话来源暂不可用，可重试或查找其他范围。' : '暂无匹配项，可缩短关键词或切换范围。'}</p> : null}
     </div>
     <footer><span>{conversations.loading || results.loading ? <><BusyIndicator size={13} /> 正在读取来源</> : `${matching.length} 个已读取的匹配项`}</span>{visible.length < matching.length ? <button className="btn btn-quiet" onClick={() => setLimit(value => value + 50)}>显示更多匹配项</button> : null}{conversations.page?.next_cursor && !conversations.expired ? <button className="btn btn-quiet" disabled={conversations.loading} onClick={() => void conversations.loadMore()}>继续读取会话匹配</button> : conversations.error && query ? <button className="btn btn-quiet" disabled={conversations.loading} onClick={conversations.retry}>{conversations.expired ? '重新查找会话' : '重试会话查找'}</button> : null}<span>↑ ↓ 选择 · Enter 打开 · Esc 关闭</span></footer>
