@@ -793,7 +793,8 @@ pub(crate) fn verify_declared_contents(root: &Path) -> Result<(), Box<dyn Error>
             .strip_prefix(root)?
             .to_string_lossy()
             .replace('\\', "/");
-        if !crate::app::local_package::is_checksums_file(&relative) && !declared.contains(&relative)
+        if !crate::app::local_package::is_packaging_metadata(&relative)
+            && !declared.contains(&relative)
         {
             return Err(format!("Skill 包含 Manifest 未声明的文件: {relative}").into());
         }
@@ -950,6 +951,10 @@ mod tests {
         fs::write(root.join("SKILL.md"), b"# Demo").unwrap();
         fs::write(root.join("extra.md"), b"extra").unwrap();
         assert!(verify_declared_contents(&root).is_err());
+        fs::remove_file(root.join("extra.md")).unwrap();
+        fs::write(root.join("manifest.sig"), b"invalid signature metadata").unwrap();
+        assert!(verify_declared_contents(&root).is_ok());
+        assert!(crate::app::local_package::verify_package_signature(&root, false).is_err());
         let _ = fs::remove_dir_all(root);
     }
 
