@@ -466,7 +466,8 @@ function scheduleSignature(item: Schedule) {
 }
 
 export function SchedulesPage({ active = true, snapshot, skills, onRefreshWorkflows, onLoadSchedules, onLoadWorkspaceRegistry, onLoadMissionHistory, onTriggerMission, onOpenMission, onOpenWorkflow, onOpenWorkflowRun, onOpenWorkspaces, onSaveSchedule, onDeleteSchedule, onRunTarget, onRunSkill, onLoadSkillRuns, onRevealSkillRun, onPickDirectory, onLoadWorkflowPresets, onPreflightWorkflow, presetTargetId, onOpenExtensions, onLoadScheduleAuthorization = scheduleAuthorizationApi.load, onRequestScheduleAuthorization = scheduleAuthorizationApi.request, onEnableScheduleAuthorization = scheduleAuthorizationApi.enable, onRevokeScheduleAuthorization = scheduleAuthorizationApi.revoke, onOpenApprovals }: SchedulesPageProps) {
-  const shellLayout = Boolean(useSecondarySidebar());
+  const sidebar = useSecondarySidebar();
+  const shellLayout = Boolean(sidebar);
   const workflows = snapshot?.workflows || [];
   const [list, setList] = useState<ScheduleList | null>(null);
   const [readError, setReadError] = useState('');
@@ -1429,10 +1430,9 @@ export function SchedulesPage({ active = true, snapshot, skills, onRefreshWorkfl
                 <button type="button" className="btn" onClick={() => { setScheduleSearch(''); setScheduleStatusFilter('all'); }}>清除筛选</button>
               </div>
             ) : null}
-            {!loading && !readError && (list?.schedules || []).length === 0 ? (
-              <div className="workflow-library-empty">
-                {/* 新建入口就在上面那一行，空状态再放一个同名主按钮只会让人以为有两个动作。 */}
-                <EmptyState icon={CalendarClock} title="还没有定时计划" text="点上方「新建定时计划」，之后会按计划自动运行。" />
+            {!loading && !readError && totalSchedules === 0 && !shellLayout ? (
+              <div className="workflow-library-empty schedule-first-plan-list">
+                <EmptyState icon={CalendarClock} title="还没有定时计划" />
               </div>
             ) : null}
           </div>
@@ -1440,7 +1440,7 @@ export function SchedulesPage({ active = true, snapshot, skills, onRefreshWorkfl
         <section className={`card workflow-detail-panel schedule-detail-panel${editMode ? ' is-editing' : ''}`}>
           {readError ? <div className="workflow-inline-error" role="alert">{readError}</div> : null}
           {error ? <div className="workflow-inline-error">{error}</div> : null}
-          <div className="workflow-detail-head">
+          {editMode || selected ? <div className="workflow-detail-head">
             <div>
               <span>{editMode ? '编辑定时计划' : '计划详情'}</span>
               {/* 标题就是这条计划在跑的目标；计划句柄放进 title，排查时悬停可见。 */}
@@ -1449,7 +1449,7 @@ export function SchedulesPage({ active = true, snapshot, skills, onRefreshWorkfl
               <div className="workflow-title-line">
                 <h2 title={!editMode && selected ? selected.id : undefined}>{editMode
                   ? (draft.targetId ? targetName(draft.kind, draft.targetId) : '新建定时计划')
-                  : selected ? planDisplayName(selected, targetName) : '未选择计划'}</h2>
+                  : selected ? planDisplayName(selected, targetName) : null}</h2>
                 {/* 与列表同一套取舍：默认启用是常态，只把需要留意的状态挂成胶囊。 */}
                 {editMode
                   ? <Pill kind="neutral">编辑中</Pill>
@@ -1506,7 +1506,7 @@ export function SchedulesPage({ active = true, snapshot, skills, onRefreshWorkfl
                 </>
               ) : null}
             </div>
-          </div>
+          </div> : null}
           <div className="schedule-detail-scroll">
             {!editMode && selected ? (
               <section className="workflow-section">
@@ -1540,12 +1540,15 @@ export function SchedulesPage({ active = true, snapshot, skills, onRefreshWorkfl
             ) : null}
           {!editMode && !selected && !readError ? (
             <div className="workflow-library-empty">
-              <EmptyState
-                icon={CalendarClock}
-                /* 面板抬头已经写过「计划详情」，这里再写一次就是同一句话上下两遍。 */
-                title={!loading && totalSchedules === 0 ? '还没有定时计划' : '还没有选中计划'}
-                text={!loading && totalSchedules === 0 ? '创建计划后，这里显示下次运行时间和最近一次结果。' : '从左侧列表选一条查看状态。'}
-              />
+              {loading ? <div role="status"><BusyIndicator size={15} /> 正在读取定时计划…</div> : <>
+                <EmptyState icon={CalendarClock}
+                  title={totalSchedules === 0 ? '还没有定时计划' : '选择一个定时计划'}
+                  text={totalSchedules === 0 ? '创建计划后，这里显示下次执行时间和上次结果。' : undefined}
+                />
+                {sidebar && !sidebar.visible ? totalSchedules === 0
+                  ? <button type="button" className="btn btn-primary" onClick={beginNew}><CalendarClock size={14} />新建定时计划</button>
+                  : <button type="button" className="btn" onClick={sidebar.open}>打开计划列表</button> : null}
+              </>}
             </div>
           ) : null}
           {!editMode && selectedLiveRun ? (

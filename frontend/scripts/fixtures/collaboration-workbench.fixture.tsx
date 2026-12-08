@@ -18,6 +18,14 @@ const proposal={mission_id:mission.mission_id,request_id:'change-offline',instru
 let currentScene = 'initial';
 const wait=()=>({contract_version:'mission.wait.v1',plan_sha256:mission.plan_sha256,cursor:events.length,reason:confirmationContext==='unknown'?'executor_reconciliation_required':currentScene==='budget'?'budget_exhausted':currentScene==='environment'?'environment_blocked':mission.status==='waiting'?'manual_pause':'not_waiting',actor:mission.status==='waiting'?'user':'none',can_increase_budget:currentScene==='budget',can_resume:mission.status==='waiting'&&!['budget','environment'].includes(currentScene),environment_blocked:currentScene==='environment',budget_reason:currentScene==='budget'?'预算已用尽':null});
 const snapshot=()=>({...mission,effective_wait:wait()});
+const historyRows = new URLSearchParams(location.search).has('history') ? Array.from({length: 40}, (_, index) => ({
+ ...snapshot(), mission_id: 'history-' + index,
+ title: `历史协作任务 ${index + 1} · 混合执行器与结构化记录定位验收`,
+ status: index % 2 ? 'completed' : 'canceled',
+ workspace: {...mission.workspace, root: 'F:/fixture/long-workspace-directory-for-history-' + index},
+ handoff: {source_client: 'codex-supervisor', context_summary: ''},
+ updated_at: '2026-10-08T06:20:43Z',
+})) : [];
 const activities=()=>mission.tasks.filter(t=>t.status==='running'||(t.status==='awaiting_verification'&&t.verification_run_id)).map(t=>({id:t.status==='running'?t.attempt_run_id:t.verification_run_id,workflow_run_id:t.status==='running'?t.attempt_run_id:t.verification_run_id,mission_id:mission.mission_id,mission_task_id:t.spec.id,source:'workflow',title:t.spec.title,status:'running',created_at:mission.created_at,updated_at:new Date().toISOString(),workspace_root:mission.workspace.root}));
 agentApi.missionSnapshot=async(id,after=0)=>{
  if(offline)throw new Error('Fixture connection disconnected');
@@ -55,7 +63,7 @@ function App(){
  const [version,setVersion]=useState(0);
  const [page,setPage]=useState('tasks');
  const [missionId,setMissionId]=useState(mission.mission_id);
- const catalog={missions:[snapshot(),{...snapshot(),mission_id:'other-mission',title:'另一项协作任务'}],activities:activities(),loading:false,error:'',refresh,upsert:noop};
+ const catalog={missions:[snapshot(),{...snapshot(),mission_id:'other-mission',title:'另一项协作任务'},...historyRows],activities:activities(),loading:false,error:'',refresh,upsert:noop};
  window.workbenchFixture={...(window.workbenchFixture||{submissions:[]}),setScene(scene){
   currentScene=scene;
   offline=scene==='disconnected';

@@ -125,7 +125,9 @@
 }
 
 .task-center-history .mission-task-entry {
-  grid-template-columns: minmax(0, 1fr);
+  display: block;
+  padding: 0;
+  border-block-end-color: var(--border);
 }
 
 .task-center-history .task-center-row:has([aria-current="true"]) {
@@ -138,12 +140,48 @@
   outline-offset: 1px;
 }
 
-.task-center-history .task-center-row-title {
-  flex-wrap: wrap;
+.task-center-history .mission-task-entry .mission-list-link {
+  display: grid;
+  gap: var(--space-1);
+  width: 100%;
+  min-height: 44px;
+  padding: var(--space-2) var(--space-3);
+  border-radius: var(--radius-control);
+  font-weight: inherit;
+  text-decoration: none;
 }
 
-.task-center-history .mission-task-entry .task-title-link {
-  flex-basis: 100%;
+.mission-list-link > strong {
+  display: block;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  font-weight: 600;
+}
+
+.task-center-history .mission-list-link:focus-visible {
+  outline-offset: -2px;
+}
+
+.mission-list-meta {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: var(--space-2);
+  min-width: 0;
+  color: var(--text-muted);
+  font-size: var(--fs-meta);
+}
+
+.mission-list-meta > span,
+.mission-list-meta > time {
+  min-width: 0;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+.mission-list-meta > time {
+  font-variant-numeric: tabular-nums;
 }
 
 .task-center-empty {

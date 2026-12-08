@@ -1,7 +1,18 @@
 .mission-visual-workbench { gap: 8px; }
 .mission-visual-workbench [hidden] { display: none !important; }
-.mission-visual-workbench .mission-detail-hero { gap: 14px; min-width: 0; margin: 0; padding-bottom: 4px; }
-.mission-visual-workbench .mission-detail-hero h2 { font-size: clamp(16px, 2vw, 21px); overflow-wrap: anywhere; }
+.mission-visual-workbench > .mission-detail-head { display: grid; grid-template-columns: auto minmax(0, 1fr) auto auto; min-height: 40px; }
+.mission-detail-head h2 { margin: 0; font-size: clamp(16px, 2vw, 20px); line-height: 1.3; overflow-wrap: anywhere; }
+.mission-detail-head .mission-back,
+.mission-detail-head .mission-more-actions > summary {
+  display: grid; place-items: center; width: 36px; height: 36px; padding: 0;
+  border-radius: var(--radius-control);
+}
+.mission-detail-head .mission-more-actions > summary::-webkit-details-marker { display: none; }
+.mission-detail-head .mission-more-actions > summary:hover { background: var(--neutral-soft); }
+.mission-visual-workbench .mission-detail-hero {
+  display: flex; flex-wrap: wrap; align-items: baseline; gap: var(--space-2) var(--space-3);
+  min-width: 0; margin: 0; padding-inline-start: 46px;
+}
 .mission-detail-hero .mission-header-metrics { display: flex; width: auto; min-width: 0; align-items: center; flex-wrap: wrap; gap: 6px 16px; margin: 0; flex: none; }
 .mission-header-metrics > div { display: flex; gap: 6px; align-items: baseline; }
 .mission-header-metrics dt { color: var(--text-muted); font-size: 12px; }
@@ -31,6 +42,18 @@
   background: transparent;
 }
 .mission-coordination-view .mission-coordination > header { display: none; }
+.mission-coordination-view .mission-coordination.is-history {
+  grid-template-rows: auto; align-self: start; min-height: 0;
+}
+.mission-coordination-objective { color: var(--text); padding-block: var(--space-2); }
+.mission-coordination-objective h3 { margin: 0 0 var(--space-1); font-size: var(--fs-meta); color: var(--text-muted); }
+.mission-coordination-objective p { margin: 0; white-space: pre-wrap; overflow-wrap: anywhere; line-height: 1.6; }
+.mission-coordination-draft { margin-block: var(--space-2); color: var(--text-muted); }
+.mission-coordination-draft summary { min-height: var(--control-h); cursor: pointer; }
+.mission-coordination-draft p { margin: 0; white-space: pre-wrap; overflow-wrap: anywhere; }
+.mission-coordination-view .is-history .mission-conversation-empty {
+  margin: 0; padding: var(--space-3) 0; text-align: start; color: var(--text-muted);
+}
 .mission-coordination-view .mission-conversation { max-height: min(62vh, 570px); padding: 12px 3px; }
 .mission-coordination-view .mission-message-entry { border: 0; padding-inline: 0; background: transparent; overflow-wrap: anywhere; }
 .mission-coordination-view .mission-message-entry > p {

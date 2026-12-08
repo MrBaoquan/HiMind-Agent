@@ -6,7 +6,8 @@ import { personalChatApi } from '/src/services/personalChat';
 import { personalChatTarget } from '/src/work/personalChatNavigation';
 import '/src/appearance/bootstrap';
 import '/styles.css';
-const stats = { calls: [], configure: 0 }, controls = { empty: new URLSearchParams(location.search).has('empty'), listFailure: false, unknownSend: false, mismatch: false };
+const query = new URLSearchParams(location.search);
+const stats = { calls: [], configure: 0 }, controls = { empty: query.has('empty'), listFailure: query.has('list-failure'), unknownSend: false, mismatch: false };
 const running = new Set();
 const rows = ['private-a', 'private-b'].map((id, index) => ({ session_id: id, session_suffix: `通道会话 ${index + 1}`, execution_mode: 'chat_only', execution_provider_label: index ? 'Claude Code' : 'Codex', workspace_label: index ? '未绑定目录' : '已授权的长中文项目目录 / 工作区 / 交付路径', workspace_access: index ? '仅聊天' : '沿用原工作区授权' }));
 personalChatApi.request = async action => {

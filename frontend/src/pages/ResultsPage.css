@@ -1,10 +1,11 @@
-.results-page { max-width: 1280px; margin-inline: auto; min-width: 0; display: flex; flex-direction: column; gap: 14px; }
+.results-page { width: 100%; max-width: 1080px; margin-inline: auto; min-width: 0; display: flex; flex-direction: column; gap: 14px; }
 .results-filters, .results-scope, .results-pagination { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; min-width: 0; }
 .results-search { display: flex; align-items: center; gap: 8px; padding-inline: 10px; flex: 1 1 240px; min-width: 0; }
 .results-search, .results-filters select { min-height: var(--control-h); border: 1px solid var(--color-control-border); border-radius: var(--radius-control); background: var(--color-panel); color: var(--color-text); }
 .results-search input { min-width: 0; width: 100%; border: 0; background: transparent; color: inherit; padding-block: 6px; outline: none; }
 .results-search:focus-within { outline: 2px solid var(--color-accent); outline-offset: 2px; }
-.results-filters select { padding: 4px 8px; max-width: 240px; }
+.results-filters select { padding: 4px 8px; min-width: 0; max-width: 200px; }
+.results-empty { display: grid; justify-items: center; }
 .results-scope, .results-count, .results-coverage, .result-meta { font-size: var(--fs-meta); color: var(--color-muted); }
 .results-scope code { overflow-wrap: anywhere; }
 .results-count { margin: 0; line-height: 1.6; }

@@ -105,6 +105,11 @@ try {
   await page.screenshot({ path: resolve(evidence, 'history.png'), fullPage: true });
   checks.push('same request retried after disconnect; live task status and deep link; measured controls');
   await page.goto(`${url}?empty`);
+  await page.getByText('还没有定时计划', { exact: true }).filter({ visible: true }).waitFor();
+  assert.equal(await page.getByText('还没有定时计划', { exact: true }).filter({ visible: true }).count(), 1);
+  assert.equal(await page.getByRole('heading', { name: '未选择计划' }).count(), 0);
+  await page.screenshot({ path: resolve(evidence, 'no-schedules.png') });
+  checks.push('an empty schedule directory shows one empty state without an unselected detail header');
   await create(page);
   await page.getByText(/还没有登记项目。/).waitFor();
   await page.getByRole('button', { name: '管理项目和工作区', exact: true }).click();

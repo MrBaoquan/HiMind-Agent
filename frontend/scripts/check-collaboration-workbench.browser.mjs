@@ -389,6 +389,38 @@ try {
   assert.equal(await node('qa').evaluate(element => element === document.activeElement), true);
   passed('Shell task list, scoped filters, same Mission draft, responsive themes and narrow keyboard return');
 
+  await page.setViewportSize({ width: 1920, height: 1032 });
+  await page.goto(fixtureUrl + '?history');
+  await input.waitFor();
+  await input.fill('任务结束前的草稿');
+  await scene('empty');
+  await page.evaluate(() => window.workbenchFixture.setConfirmationContext('canceled'));
+  await refresh();
+  await section.locator('.mission-detail-head').getByText('已取消', { exact: true }).waitFor();
+  assert.equal(await input.count(), 0);
+  await page.getByRole('heading', { name: '任务目标', exact: true }).waitFor();
+  await page.getByText('这项任务没有协调消息。', { exact: true }).waitFor();
+  const draft = page.getByText('未发送草稿', { exact: true });
+  await draft.click();
+  await page.getByText('任务结束前的草稿', { exact: true }).waitFor();
+  await draft.click();
+  const rows = sidebar.locator('.mission-task-entry');
+  assert.equal(await rows.count(), 42);
+  const historyBoxes = await rows.evaluateAll(entries => entries.map(row => ({
+    height: row.getBoundingClientRect().height,
+    meta: row.querySelector('.mission-list-meta').childElementCount,
+    time: row.querySelector('time').textContent,
+  })));
+  assert.ok(historyBoxes.every(row => row.height <= 68 && row.meta === 2 && !/:\d\d:\d\d/.test(row.time)), JSON.stringify(historyBoxes));
+  await capture('canceled-history-1920');
+  await page.setViewportSize({ width: 360, height: 620 });
+  await page.getByRole('heading', { name: '任务目标', exact: true }).waitFor();
+  assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
+  await capture('canceled-history-360');
+  await view('执行时间线').click();
+  await page.getByRole('tabpanel', { name: '执行时间线' }).waitFor();
+  passed('terminal history shows the objective and keeps an unsent draft readable without a composer; dated rows stay compact');
+
 } catch (error) {
   report.failure = String(error);
   if (page) {

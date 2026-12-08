@@ -21,7 +21,8 @@ export function ResultsPage({ catalog, runId = '', projectId = '', initialContex
   const hasUpdates = Boolean(snapshot && JSON.stringify(snapshot) !== JSON.stringify(catalog.items));
   const context = useRef<ResultListContext>({ query, kind, project, state, page, scrollTop: initialContext?.scrollTop || 0 });
   context.current = { ...context.current, query, kind, project, state, page, items: snapshot || undefined };
-  const rows = useMemo(() => items.filter(item => (!runId || item.runId === runId) && (!projectId || item.projectIds.includes(projectId)) && (!project || (project === '__unknown' ? !item.projectIds.length : item.projectIds.includes(project))) && (!kind || item.kind === kind) && (!state || item.state === state) && (!query.trim() || query.toLocaleLowerCase().trim().split(/\s+/).every(term => item.search.includes(term)))), [items, runId, projectId, project, kind, state, query]);
+  const scopedItems = useMemo(() => items.filter(item => (!runId || item.runId === runId) && (!projectId || item.projectIds.includes(projectId))), [items, runId, projectId]);
+  const rows = useMemo(() => scopedItems.filter(item => (!project || (project === '__unknown' ? !item.projectIds.length : item.projectIds.includes(project))) && (!kind || item.kind === kind) && (!state || item.state === state) && (!query.trim() || query.toLocaleLowerCase().trim().split(/\s+/).every(term => item.search.includes(term)))), [scopedItems, project, kind, state, query]);
   const pages = Math.max(1, Math.ceil(rows.length / 50)); const currentPage = Math.min(page, pages - 1);
   useEffect(() => { if (page !== currentPage) setPage(currentPage); onContextChange?.({ ...context.current, page: currentPage }); }, [query, kind, project, state, page, currentPage, snapshot, onContextChange]);
   useLayoutEffect(() => {
@@ -43,6 +44,7 @@ export function ResultsPage({ catalog, runId = '', projectId = '', initialContex
     return () => { main?.removeEventListener('scroll', rememberScroll); onContextChange?.({ ...context.current }); };
   }, [onContextChange]);
   const resetPage = () => { setPage(0); restore.current = 0; };
+  const clearFilters = () => { setQuery(''); setKind(''); setProject(projectId); setState(''); resetPage(); };
   const remember = () => { context.current.scrollTop = host.current?.closest<HTMLElement>('.main-content')?.scrollTop || 0; onContextChange?.(context.current); };
   return <section ref={host} className="results-page" aria-label="交付物">
     <PageHeader title="交付物" actions={<button className="btn btn-quiet" disabled={catalog.loading || refreshing} onClick={() => { setRefreshing(true); void catalog.refresh().finally(() => { setSnapshot(null); setRefreshing(false); }); }}>{catalog.loading || refreshing ? '正在读取…' : '更新记录'}</button>} />
@@ -54,11 +56,17 @@ export function ResultsPage({ catalog, runId = '', projectId = '', initialContex
       <select aria-label="交付物项目范围" value={project} disabled={Boolean(projectId)} onChange={event => { setProject(event.target.value); resetPage(); }}><option value="">全部项目</option>{catalog.registry?.projects.map(project => <option key={project.id} value={project.id}>{project.name}</option>)}{projectId && !catalog.registry?.projects.some(project => project.id === projectId) ? <option value={projectId}>{projectId}</option> : null}<option value="__unknown">未确认项目</option></select>
       <select aria-label="交付物状态" value={state} onChange={event => { setState(event.target.value as ResultState | ''); resetPage(); }}><option value="">全部状态</option>{Object.entries(states).map(([key, label]) => <option key={key} value={key}>{label}</option>)}</select></div>
     {catalog.issues.length ? <div className="results-coverage" role="status"><CircleAlert size={15} /><span>{catalog.issues.join('；')}</span></div> : null}
-    <p className="results-count">{catalog.issues.length ? '已读取' : '共'} {rows.length} 项记录 · 文件记录与验收证据分列，发布状态以来源为准。</p>
+    {rows.length || catalog.issues.length ? <p className="results-count">{catalog.issues.length ? '已读取' : '共'} {rows.length} 项记录</p> : null}
     {catalog.loading && !rows.length ? <p role="status"><BusyIndicator size={15} />正在读取交付记录…</p> : rows.length ? <div className="results-list">{rows.slice(currentPage * 50, (currentPage + 1) * 50).map(item => <article key={item.id} data-result-id={item.id}>
       <button className="result-primary" data-work-id={item.id} onClick={() => { remember(); onNavigate(item.target); }}><FileText size={18} /><span><strong>{item.title}</strong><small>{kinds[item.kind]} · {catalog.registry?.projects.find(project => project.id === item.projectId)?.name || (item.projectId ? item.projectId : '未确认项目')}</small><small>{item.description}</small></span><span className="result-state" data-state={item.state}>{item.stale ? '上次记录 · ' : ''}{item.stateLabel}</span><ArrowRight size={15} /></button>
       <div className="result-meta"><time>{formatCompactStamp(item.updatedAt)}</time>{item.sha256 ? <code title={item.sha256}>SHA-256 {item.sha256.slice(0, 12)}</code> : null}<details><summary>{item.sources.length} 个来源引用</summary>{item.sources.map(source => <div key={`${source.kind}:${source.id}:${source.version}`}><span>{source.label}</span><code title={source.id}>{source.id}</code><code title="原始来源版本">{source.version}</code><button className="btn btn-quiet" onClick={() => { remember(); onNavigate(source.target); }}>打开来源</button></div>)}</details></div>
-    </article>)}</div> : <EmptyState icon={FileText} title={catalog.issues.length ? '当前范围尚无已确认的交付记录' : '暂无匹配的交付记录'} text="调整类型、状态或项目范围，也可打开原工作查看已有证据。" />}
+    </article>)}</div> : <div className="results-empty">
+      {catalog.issues.length ? <EmptyState icon={FileText} title="当前范围尚无已确认的交付记录" text="可更新记录重试，或打开原工作核对已有证据。" />
+        : scopedItems.length ? <>
+          <EmptyState icon={Search} title="没有匹配的交付物" />
+          <button className="btn" type="button" onClick={clearFilters}>清除筛选</button>
+        </> : <EmptyState icon={FileText} title="还没有交付物" text={runId ? '这次运行的输出文件或验收证据会显示在这里。' : '运行产生的输出文件和验收证据会显示在这里。'} />}
+    </div>}
     {pages > 1 ? <nav className="results-pagination" aria-label="交付物分页"><span>第 {currentPage + 1} / {pages} 页</span><button className="btn" disabled={!currentPage} onClick={() => { setPage(currentPage - 1); restore.current = 0; }}>上一页</button><button className="btn" disabled={currentPage + 1 >= pages} onClick={() => { setPage(currentPage + 1); restore.current = 0; }}>下一页</button></nav> : null}
     {catalog.hasMorePublications ? <button className="btn" disabled={catalog.loading} onClick={() => { setSnapshot(null); catalog.loadMorePublications(); }}>继续读取正式结果状态</button> : null}
   </section>;

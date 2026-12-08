@@ -6647,6 +6647,7 @@ img { outline: 1px solid rgba(0, 0, 0, .1); outline-offset: -1px; }
 .automation-split-view:not(.is-compact) { display: grid; grid-template-columns: var(--automation-list-width, 300px) 0 minmax(0, 1fr); gap: 0; }
 .automation-split-view:not(.is-compact) .workflow-list-panel { border-start-end-radius: 0; border-end-end-radius: 0; }
 .automation-split-view:not(.is-compact) .workflow-detail-panel { border-inline-start: 0; border-start-start-radius: 0; border-end-start-radius: 0; }
+.automation-split-view:not(.is-compact) .schedule-first-plan-list { display: none; }
 .automation-split-view.is-compact { display: flex; flex-direction: column; gap: 0; overflow: auto; }
 .automation-split-view.is-compact > div[hidden] { display: none; }
 .automation-split-view.is-compact > div:not([hidden]) { flex: 1; }
