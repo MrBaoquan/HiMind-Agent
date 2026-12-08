@@ -27,7 +27,7 @@ use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::error::Error;
 use std::fs;
-use std::io::{self, BufRead, BufReader, Write};
+use std::io::{self, BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Stdio};
 use std::sync::{mpsc, Arc, Mutex};
@@ -46,6 +46,7 @@ const ACCOUNT_DIRECT_PERMISSION: &str = "channel.message.stream.account-direct";
 const TICK: Duration = Duration::from_secs(1);
 const LEASE_TTL: i64 = 60;
 const RETRY: Duration = Duration::from_secs(15);
+const MAX_DIAGNOSTIC_LINE_BYTES: u64 = 96;
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -1848,17 +1849,26 @@ pub(crate) fn start(gateway: CapabilityGateway) {
                                 status(&id, "connecting");
                                 let result = run(&worker_path, &worker_record, worker_gateway);
                                 let current = subscriptions(&worker_path).ok();
-                                status(
-                                    &id,
-                                    if result.is_ok()
-                                        || current.as_ref().and_then(|rows| rows.get(&id))
-                                            != Some(&worker_record)
+                                if let Err(error) = result {
+                                    if current.as_ref().and_then(|rows| rows.get(&id))
+                                        == Some(&worker_record)
                                     {
-                                        "stopped"
-                                    } else {
-                                        "unavailable"
-                                    },
-                                );
+                                        let message = error.to_string();
+                                        let code = stream_diagnostic_code(&message)
+                                            .unwrap_or("CHANNEL_STREAM_RECEIVER_FAILED");
+                                        let scope_kind = worker_record
+                                            .contract
+                                            .scopes
+                                            .first()
+                                            .map(|scope| scope.kind);
+                                        eprintln!(
+                                            "channel receiver stopped ({scope_kind:?}): {code}"
+                                        );
+                                        status(&id, "unavailable");
+                                        return;
+                                    }
+                                }
+                                status(&id, "stopped");
                             })
                         {
                             active.insert(id, worker);
@@ -2000,7 +2010,16 @@ fn run(path: &Path, record: &Subscription, gateway: CapabilityGateway) -> Result
                         status(&record.id, "listening");
                     }
                 }
-                Ok((_, None)) | Err(mpsc::RecvTimeoutError::Disconnected) => {
+                Ok((index, None)) => {
+                    let code = children[index]
+                        .stderr_code
+                        .recv_timeout(Duration::from_millis(250))
+                        .ok()
+                        .flatten()
+                        .unwrap_or_else(|| "CHANNEL_STREAM_DISCONNECTED".into());
+                    return Err(code.into());
+                }
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
                     return Err("CHANNEL_STREAM_DISCONNECTED".into())
                 }
                 Err(mpsc::RecvTimeoutError::Timeout) => {}
@@ -2020,20 +2039,43 @@ fn run(path: &Path, record: &Subscription, gateway: CapabilityGateway) -> Result
     result
 }
 
-struct Consumer(Child);
+// Only a standalone machine-readable code can be published from plugin stderr.
+// Stderr can otherwise contain command arguments, credentials or message text.
+fn stream_diagnostic_code(line: &str) -> Option<&str> {
+    let code = line
+        .strip_suffix("\r\n")
+        .or_else(|| line.strip_suffix('\n'))
+        .unwrap_or(line);
+    let mut words = code.split('_');
+    let valid = (12..MAX_DIAGNOSTIC_LINE_BYTES as usize).contains(&code.len())
+        && words.clone().count() >= 3
+        && code.as_bytes().first().is_some_and(u8::is_ascii_uppercase)
+        && words.all(|word| {
+            !word.is_empty()
+                && word
+                    .bytes()
+                    .all(|byte| byte.is_ascii_uppercase() || byte.is_ascii_digit())
+        });
+    valid.then_some(code)
+}
+
+struct Consumer {
+    child: Child,
+    stderr_code: mpsc::Receiver<Option<String>>,
+}
 
 impl Drop for Consumer {
     fn drop(&mut self) {
-        self.0.stdin.take();
+        self.child.stdin.take();
         let deadline = Instant::now() + Duration::from_secs(10);
         while Instant::now() < deadline {
-            if self.0.try_wait().ok().flatten().is_some() {
+            if self.child.try_wait().ok().flatten().is_some() {
                 return;
             }
             thread::sleep(Duration::from_millis(50));
         }
-        let _ = self.0.kill();
-        let _ = self.0.wait();
+        let _ = self.child.kill();
+        let _ = self.child.wait();
     }
 }
 
@@ -2050,7 +2092,7 @@ fn start_child(
         .current_dir(plugin::plugin_execution_dir(connector))
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null());
+        .stderr(Stdio::piped());
     command.envs(crate::environment::plugin_environment(
         &connector.environment,
     ));
@@ -2069,9 +2111,33 @@ fn start_child(
     command
         .env_remove(crate::capability::credential_broker::BROKER_URL_ENV)
         .env_remove(crate::capability::credential_broker::BROKER_TOKEN_ENV);
-    let mut child = Consumer(command.spawn()?);
+    let (send_code, stderr_code) = mpsc::sync_channel(1);
+    let mut child = Consumer {
+        child: command.spawn()?,
+        stderr_code,
+    };
+    let stderr = child
+        .child
+        .stderr
+        .take()
+        .ok_or("CHANNEL_STREAM_STDERR_MISSING")?;
+    thread::Builder::new()
+        .name("himind-channel-stream-stderr".into())
+        .spawn(move || {
+            let mut stderr = BufReader::new(stderr);
+            let mut line = String::new();
+            let code = (&mut stderr)
+                .take(MAX_DIAGNOSTIC_LINE_BYTES)
+                .read_line(&mut line)
+                .ok()
+                .filter(|size| (*size as u64) < MAX_DIAGNOSTIC_LINE_BYTES)
+                .and_then(|_| stream_diagnostic_code(&line))
+                .map(str::to_owned);
+            let _ = send_code.send(code);
+            let _ = io::copy(&mut stderr, &mut io::sink());
+        })?;
     let stdin = child
-        .0
+        .child
         .stdin
         .as_mut()
         .ok_or("CHANNEL_STREAM_STDIN_MISSING")?;
@@ -2079,7 +2145,7 @@ fn start_child(
     stdin.write_all(b"\n")?;
     stdin.flush()?;
     let stdout = child
-        .0
+        .child
         .stdout
         .take()
         .ok_or("CHANNEL_STREAM_STDOUT_MISSING")?;
@@ -2113,4 +2179,29 @@ fn start_child(
             let _ = sender.send((index, None));
         })?;
     Ok(child)
+}
+
+#[cfg(test)]
+#[test]
+fn stream_diagnostics_strip_line_endings_and_drop_unstructured_stderr() {
+    assert_eq!(
+        stream_diagnostic_code("DINGTALK_STREAM_IDENTITY_MISMATCH\r\n"),
+        Some("DINGTALK_STREAM_IDENTITY_MISMATCH")
+    );
+    assert_eq!(
+        stream_diagnostic_code("DINGTALK_ACCOUNT_DIRECT_REQUIRES_DWS_1_0_71"),
+        Some("DINGTALK_ACCOUNT_DIRECT_REQUIRES_DWS_1_0_71")
+    );
+    assert_eq!(
+        stream_diagnostic_code("DINGTALK_STREAM_IDENTITY_MISMATCH: account data\n"),
+        None
+    );
+    assert_eq!(
+        stream_diagnostic_code("DINGTALK_STREAM_IDENTITY_MISMATCH\nsecret"),
+        None
+    );
+    assert_eq!(
+        stream_diagnostic_code(&format!("CHANNEL_STREAM_{}", "A".repeat(100))),
+        None
+    );
 }
