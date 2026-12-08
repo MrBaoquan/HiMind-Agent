@@ -11473,8 +11473,14 @@ mod tests {
         // 确保走“进程外网关”的兜底探测，而不是进程内单例。
         crate::app::inference_gateway::stop();
 
-        let options = crate::Options::from_env();
+        let mut options = crate::Options::from_env();
+        options.state_path = root.join("data").join("agent-state.json");
         let gateway = LockingGateway::start(&options);
+        assert_eq!(
+            crate::app::inference_gateway::configured_port(&options.state_path),
+            gateway.port,
+            "the lock-order probe must read the isolated fixture port",
+        );
         crate::store::ai_services::upsert(CustomAIServiceInput {
             id: "lock-order".to_string(),
             display_name: "锁顺序夹具".to_string(),
