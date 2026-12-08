@@ -1,0 +1,27 @@
+Derivative of dd0685727a6ffb8a1138b18f46062decd2331e28, daily-work-log v0.10.7. Reuses WL-REPORT capability and package artifact. Removes graph dependencies and AI narrative input.
+pwsh -NoProfile -File G:\HiMindAgentBuilds\conversation-native-extensions\desktop\install-report-acceptance.ps1
+
+Algorithm : SHA256
+Hash      : 476067DAF0AEBDB27093D596A43D64C667BA8977C77A8CA2A86781C66396D00D
+Path      : G:\HiMindAgentBuilds\conversation-native-extensions\desktop\package\workflows\daily-work-log-report-acceptance\workflow.json
+
+Algorithm : SHA256
+Hash      : 8F4D4568E9D70294460C5460795C28C5F15A8130E70FD5AB18D97610CF1E7076
+Path      : G:\HiMindAgentBuilds\conversation-native-extensions\desktop\package\workflows\daily-work-log-report-acceptance\artifacts\work-log-report.schema.json
+
+
+G:\HiMindAgentBuilds\conversation-native-extensions\desktop\app\himind-agent.exe workflow install G:\HiMindAgentBuilds\conversation-native-extensions\desktop\package\workflows\daily-work-log-report-acceptance
+{
+  "id": "com.himind.workflow.daily-work-log-report-acceptance",
+  "name": "每日工作日志（日报验收）",
+  "version": "0.10.7",
+  "previous_version": "",
+  "enabled": true,
+  "package_digest": "acec2d1e572441bbd6bbb8886bb2cb9362355026de94c9e7ea635c18e4262f48",
+  "source": "\\\\?\\G:\\HiMindAgentBuilds\\conversation-native-extensions\\desktop\\package\\workflows\\daily-work-log-report-acceptance",
+  "installed_at": "1796662594",
+  "updated_at": "1796662594",
+  "steps": 1,
+  "artifacts": 1
+}
+Exit code 0

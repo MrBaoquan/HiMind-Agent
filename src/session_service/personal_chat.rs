@@ -159,6 +159,21 @@ pub(crate) fn send(
     request_id: &str,
     content: &str,
 ) -> Result<Value, String> {
+    send_with_skills(ledger, profile, request_id, content, &[])
+}
+
+pub(crate) fn send_with_skills(
+    ledger: &LocalRunLedger,
+    profile: &PersonalChatExecutionProfile,
+    request_id: &str,
+    content: &str,
+    skills: &[super::conversation_skills::SkillReference],
+) -> Result<Value, String> {
+    if !skills.is_empty()
+        && (!text_skills_allowed(profile) || skills.iter().any(|skill| skill.is_native()))
+    {
+        return Err(super::conversation_skills::UNSUPPORTED.into());
+    }
     let session_id = &profile.binding.session_id;
     let runtime = runtime_for_profile(ledger, profile)?;
     if ledger
@@ -176,8 +191,22 @@ pub(crate) fn send(
         &profile.binding,
         content,
         request_id,
-        |provider_request_id| runtime.send(session_id, content, provider_request_id),
+        skills,
+        |provider_request_id| match &runtime {
+            PersonalChatRuntime::Claude(runtime) if !skills.is_empty() => {
+                runtime.send_with_skills(session_id, content, provider_request_id, skills)
+            }
+            _ => runtime.send(session_id, content, provider_request_id),
+        },
     )
+}
+
+pub(crate) fn text_skills_allowed(profile: &PersonalChatExecutionProfile) -> bool {
+    profile.binding.runtime_provider == super::runtime::claude::PROVIDER
+        && matches!(
+            profile.create_binding.scope,
+            PersonalChatExecutionScope::ChatOnlyNoWorkspace
+        )
 }
 
 pub(crate) fn reconcile(

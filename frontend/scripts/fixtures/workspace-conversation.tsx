@@ -39,6 +39,24 @@ const fixtureProjectName = contextStress ? '项目看板 · 跨团队交付与�
 type Backend = { sessions: ManagedSession[]; events: ManagedEvent[]; receipts: Record<string, ManagedReceipt>; interrupted: string[]; inbox?: ManagedInboxItem[]; pauses?: Record<string, string>; executionAccess?: Record<string, string>; runtimeInstances?: Record<string, string>; organization?: Record<string, { title?: string; pinned?: boolean; archived?: boolean; deleted?: boolean; completed?: boolean; updated_at?: string }>; sideChats?: Record<string, string>; branches?: Record<string, string> };
 const backend: Backend = JSON.parse(localStorage.getItem(storage) || 'null') || { sessions: [], events: [], receipts: {}, interrupted: [] };
 const previews = new Map<string, ManagedPreview>();
+if (new URLSearchParams(location.search).has('native-extensions')) {
+  const portable = { id: '1'.repeat(64), name: 'work-log', display_name: '工作日志助手', description: '将对话整理为工作日志',
+    scope: 'admin', source: 'HiMind Skill Store', version: '0.9.2', delivery: 'guidance' } as const;
+  const native = { ...portable, id: '2'.repeat(64), display_name: '原生同名技能', scope: 'repo', source: '项目原生目录', delivery: 'native' } as const;
+  managedSessions.skills = async scope => scope.runtime_provider === 'personal.codex' ? [native, portable] : [portable];
+  managedSessions.referenceSkill = async (_, id) => ({ id, name: 'work-log', revision: '3'.repeat(64),
+    ...(id === portable.id ? { package: { id: 'com.himind.skill.work-log', version: '0.9.2' } } : {}) });
+  const source = 'plugin:com.himind.work-log';
+  managedSessions.capabilities = async () => ['work-log.entry.upsert', 'work-log.entry.read', 'work-log.entry.delete'].map((id, index) => ({
+    id, source, name: ['保存工作日志', '读回工作日志', '删除工作日志'][index], description: '', version: '0.33.2',
+    revision: '4'.repeat(64), risk: index === 1 ? 'read_only' : 'local_write', approval_required: index === 0, allowed: index !== 2, schema: {},
+  }));
+  managedSessions.invokeCapability = async (_, capability, request_id, args) => {
+    const entry = { entry_id: 'isolated-fixture-log', date: args.date, title: '隔离测试日志' };
+    return { capability_id: capability.id, source, version: capability.version, request_id, state: 'executed',
+      result: { entries: [entry] } };
+  };
+}
 const timingStreams = new Map<string, { id: string; size: number }>();
 const rejected = new Set<string>();
 if (new URLSearchParams(location.search).has('conversation-tools')) {

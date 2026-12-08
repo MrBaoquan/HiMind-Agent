@@ -1,0 +1,220 @@
+node G:/HiMindAgentBuilds/conversation-native-extensions/desktop/acceptance.mjs G:\.codex\worktrees\conversation-native-extensions\himind-agent workflow
+node:internal/modules/run_main:123
+    triggerUncaughtException(
+    ^
+
+locator.click: Timeout 10000ms exceeded.
+Call log:
+  - waiting for getByRole('dialog', { name: '使用能力', exact: true }).getByRole('button', { name: /每日工作日志/ })
+
+    at workflow (G:\HiMindAgentBuilds\conversation-native-extensions\desktop\acceptance.mjs:124:36)
+    at async file:///G:/HiMindAgentBuilds/conversation-native-extensions/desktop/acceptance.mjs:157:30 {
+  log: [
+    "  - waiting for getByRole('dialog', { name: '使用能力', exact: true }).getByRole('button', { name: /每日工作日志/ })"
+  ],
+  name: 'TimeoutError'
+}
+
+Node.js v22.18.0
+Exit code 1
+node G:/HiMindAgentBuilds/conversation-native-extensions/desktop/acceptance.mjs G:\.codex\worktrees\conversation-native-extensions\himind-agent workflow (rebuilt desktop)
+node:internal/deps/undici/undici:13510
+      Error.captureStackTrace(err);
+            ^
+
+TypeError: fetch failed
+    at node:internal/deps/undici/undici:13510:13
+    at process.processTicksAndRejections (node:internal/process/task_queues:105:5)
+    at async file:///G:/HiMindAgentBuilds/conversation-native-extensions/desktop/acceptance.mjs:13:16 {
+  [cause]: Error: connect ECONNREFUSED 127.0.0.1:18482
+      at TCPConnectWrap.afterConnect [as oncomplete] (node:net:1637:16) {
+    errno: -4078,
+    code: 'ECONNREFUSED',
+    syscall: 'connect',
+    address: '127.0.0.1',
+    port: 18482
+  }
+}
+
+Node.js v22.18.0
+Exit code 1
+node G:/HiMindAgentBuilds/conversation-native-extensions/desktop/acceptance.mjs G:\.codex\worktrees\conversation-native-extensions\himind-agent workflow (isolated copy ready)
+node:internal/modules/run_main:123
+    triggerUncaughtException(
+    ^
+
+locator.waitFor: Timeout 30000ms exceeded.
+Call log:
+  - waiting for getByText('选择启动方案', { exact: true }) to be visible
+
+    at workflow (G:\HiMindAgentBuilds\conversation-native-extensions\desktop\acceptance.mjs:125:51)
+    at async file:///G:/HiMindAgentBuilds/conversation-native-extensions/desktop/acceptance.mjs:157:30 {
+  log: [
+    "  - waiting for getByText('选择启动方案', { exact: true }) to be visible"
+  ],
+  name: 'TimeoutError'
+}
+
+Node.js v22.18.0
+Exit code 1
+node G:/HiMindAgentBuilds/conversation-native-extensions/desktop/acceptance.mjs G:\.codex\worktrees\conversation-native-extensions\himind-agent workflow (open workflow run form)
+node:internal/modules/run_main:123
+    triggerUncaughtException(
+    ^
+
+locator.click: Error: strict mode violation: getByText('隔离验收 · 只采集会话素材', { exact: true }) resolved to 2 elements:
+    1) <span class="workflow-preset-name-text">隔离验收 · 只采集会话素材</span> aka getByRole('button', { name: '隔离验收 · 只采集会话素材 …/desktop/' })
+    2) <strong>隔离验收 · 只采集会话素材</strong> aka getByRole('list', { name: '启动方案' }).getByText('隔离验收 · 只采集会话素材')
+
+Call log:
+  - waiting for getByText('隔离验收 · 只采集会话素材', { exact: true })
+
+    at workflow (G:\HiMindAgentBuilds\conversation-native-extensions\desktop\acceptance.mjs:131:59)
+    at async file:///G:/HiMindAgentBuilds/conversation-native-extensions/desktop/acceptance.mjs:162:30 {
+  log: [ "  - waiting for getByText('隔离验收 · 只采集会话素材', { exact: true })" ]
+}
+
+Node.js v22.18.0
+Exit code 1
+node G:/HiMindAgentBuilds/conversation-native-extensions/desktop/acceptance.mjs G:\.codex\worktrees\conversation-native-extensions\himind-agent workflow (review and preflight)
+node:internal/modules/run_main:123
+    triggerUncaughtException(
+    ^
+
+locator.click: Timeout 10000ms exceeded.
+Call log:
+  - waiting for getByRole('button', { name: '启动运行', exact: true })
+    - locator resolved to <button disabled type="button" class="btn btn-primary">…</button>
+  - attempting click action
+    2 × waiting for element to be visible, enabled and stable
+      - element is not enabled
+    - retrying click action
+    - waiting 20ms
+    2 × waiting for element to be visible, enabled and stable
+      - element is not enabled
+    - retrying click action
+      - waiting 100ms
+    19 × waiting for element to be visible, enabled and stable
+       - element is not enabled
+     - retrying click action
+       - waiting 500ms
+
+    at workflow (G:\HiMindAgentBuilds\conversation-native-extensions\desktop\acceptance.mjs:139:24)
+    at async file:///G:/HiMindAgentBuilds/conversation-native-extensions/desktop/acceptance.mjs:164:30 {
+  log: [
+    "  - waiting for getByRole('button', { name: '启动运行', exact: true })",
+    '    - locator resolved to <button disabled type="button" class="btn btn-primary">…</button>',
+    '  - attempting click action',
+    '    2 × waiting for element to be visible, enabled and stable',
+    '      - element is not enabled',
+    '    - retrying click action',
+    '    - waiting 20ms',
+    '    2 × waiting for element to be visible, enabled and stable',
+    '      - element is not enabled',
+    '    - retrying click action',
+    '      - waiting 100ms',
+    '    19 × waiting for element to be visible, enabled and stable',
+    '       - element is not enabled',
+    '     - retrying click action',
+    '       - waiting 500ms'
+  ],
+  name: 'TimeoutError'
+}
+
+Node.js v22.18.0
+Exit code 1
+node G:/HiMindAgentBuilds/conversation-native-extensions/desktop/acceptance.mjs G:\.codex\worktrees\conversation-native-extensions\himind-agent workflow (read-only derivative)
+node:internal/modules/run_main:123
+    triggerUncaughtException(
+    ^
+
+locator.isVisible: Error: strict mode violation: getByRole('button', { name: '返回对话', exact: true }) resolved to 2 elements:
+    1) <button type="button" aria-label="返回对话" title="返回对话 · Alt+←" class="app-history-back">…</button> aka getByRole('button', { name: '返回对话', description: '返回对话 · Alt+←' })
+    2) <button class="btn" type="button">…</button> aka getByText('返回对话')
+
+Call log:
+    - checking visibility of getByRole('button', { name: '返回对话', exact: true })
+
+    at workflow (G:\HiMindAgentBuilds\conversation-native-extensions\desktop\acceptance.mjs:118:28)
+    at async file:///G:/HiMindAgentBuilds/conversation-native-extensions/desktop/acceptance.mjs:186:30 {
+  log: [
+    "    - checking visibility of getByRole('button', { name: '返回对话', exact: true })"
+  ]
+}
+
+Node.js v22.18.0
+Exit code 1
+node G:/HiMindAgentBuilds/conversation-native-extensions/desktop/acceptance.mjs G:\.codex\worktrees\conversation-native-extensions\himind-agent workflow (collect and backlink)
+node:internal/modules/run_main:123
+    triggerUncaughtException(
+    ^
+
+locator.click: Timeout 10000ms exceeded.
+Call log:
+  - waiting for getByRole('dialog', { name: '使用能力', exact: true }).getByRole('button', { name: '工作流', exact: true })
+    - locator resolved to <button type="button" aria-pressed="false">工作流</button>
+  - attempting click action
+    - waiting for element to be visible, enabled and stable
+    - element is not stable
+  - retrying click action
+    - waiting for element to be visible, enabled and stable
+  - element was detached from the DOM, retrying
+
+    at workflow (G:\HiMindAgentBuilds\conversation-native-extensions\desktop\acceptance.mjs:127:35)
+    at async file:///G:/HiMindAgentBuilds/conversation-native-extensions/desktop/acceptance.mjs:186:30 {
+  log: [
+    "  - waiting for getByRole('dialog', { name: '使用能力', exact: true }).getByRole('button', { name: '工作流', exact: true })",
+    '    - locator resolved to <button type="button" aria-pressed="false">工作流</button>',
+    '  - attempting click action',
+    '    - waiting for element to be visible, enabled and stable',
+    '    - element is not stable',
+    '  - retrying click action',
+    '    - waiting for element to be visible, enabled and stable',
+    '  - element was detached from the DOM, retrying'
+  ],
+  name: 'TimeoutError'
+}
+
+Node.js v22.18.0
+Exit code 1
+node G:/HiMindAgentBuilds/conversation-native-extensions/desktop/acceptance.mjs G:\.codex\worktrees\conversation-native-extensions\himind-agent workflow (wait for stable conversation)
+node:internal/modules/run_main:123
+    triggerUncaughtException(
+    ^
+
+locator.waitFor: Timeout 10000ms exceeded.
+Call log:
+  - waiting for getByRole('button', { name: '运行', exact: true }) to be visible
+
+    at workflow (G:\HiMindAgentBuilds\conversation-native-extensions\desktop\acceptance.mjs:133:24)
+    at async file:///G:/HiMindAgentBuilds/conversation-native-extensions/desktop/acceptance.mjs:188:30 {
+  log: [
+    "  - waiting for getByRole('button', { name: '运行', exact: true }) to be visible"
+  ],
+  name: 'TimeoutError'
+}
+
+Node.js v22.18.0
+Exit code 1
+node G:/HiMindAgentBuilds/conversation-native-extensions/desktop/acceptance.mjs G:\.codex\worktrees\conversation-native-extensions\himind-agent workflow (new catalog snapshot)
+node:internal/modules/run_main:123
+    triggerUncaughtException(
+    ^
+
+AssertionError [ERR_ASSERTION]: {"workflow_id":"com.himind.workflow.daily-work-log-collect-acceptance","workflow_name":"","workflow_version":"0.10.7","business_stage":"","current_step_title":"","waiting_kind":"","waiting_reason":"","required_action":"","interaction_request":null,"project_root":"","workspace_root":"G:/HiMindAgentBuilds/conversation-native-extensions/desktop/workspace","app_id":"","run":{"schema_version":"local_run.v1","run_id":"workflow_run_inv_1796662554149_69:1796662554152_274572","interaction_id":"workflow_int_inv_1796662554149_69:1796662554152_274572","parent_run_id":"","parent_kind":"unspecified","source":"workflow","transport":"local","status":"failed","runtime_provider":"himind.builtin","workspace_ref":"G:/HiMindAgentBuilds/conversation-native-extensions/desktop/workspace","current_step_id":"","pause_kind":"none","completion_mode":"partial","execution_plan":{"workflow_id":"com.himind.workflow.daily-work-log-collect-acceptance","execution_policy":"segmented","entrypoint":"collect","exitpoint":"collected","entry_step_id":"WL-COLLECT","exit_step_id":"WL-COLLECT","active_step_ids":["WL-COLLECT"],"seed_artifacts":[],"assumptions":[],"plan_digest":"sha256:366cf52c0e12aaabe361bd0dacb266adbec4fcbd4efc13b9fe41c8d102337a3a"},"steps":[{"step_id":"WL-COLLECT","title":"采集会话素材","status":"failed","capability_id":"work-log.material.collect","runtime_provider":"himind.builtin","model":"","role_id":"","attempt":1,"started_at":"1796662554","finished_at":"1796662554","error":"plugin capability work-log.material.collect failed: {\"code\":-32000,\"message\":\"读取 Agent 来源失败：Agent capability workspace.sess
++ actual - expected
+
++ 'failed'
+- 'succeeded'
+
+    at workflow (file:///G:/HiMindAgentBuilds/conversation-native-extensions/desktop/acceptance.mjs:157:10)
+    at async file:///G:/HiMindAgentBuilds/conversation-native-extensions/desktop/acceptance.mjs:189:30 {
+  generatedMessage: false,
+  code: 'ERR_ASSERTION',
+  actual: 'failed',
+  expected: 'succeeded',
+  operator: 'strictEqual'
+}
+
+Node.js v22.18.0
+Exit code 1

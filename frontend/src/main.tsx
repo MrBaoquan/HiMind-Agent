@@ -962,8 +962,8 @@ function AgentApp() {
     await refreshWorkflowCenter(false, true);
   }
 
-  async function startWorkflowRun(packageId: string, input: Record<string, unknown>) {
-    const outcome = await agentApi.startWorkflowRun(packageId, input);
+  async function startWorkflowRun(packageId: string, input: Record<string, unknown>, expectedDigest?: string) {
+    const outcome = await agentApi.startWorkflowRun(packageId, input, expectedDigest);
     await refreshWorkflowCenter(false, true);
     // 启动失败要当场说清楚：等一次必然失败的执行、再去运行详情里翻错误，
     // 是上一版最难受的地方。
@@ -2298,6 +2298,9 @@ function AgentApp() {
       newConversationRequest={builtinAiWorkspaceRequest.newDraft ? builtinAiWorkspaceRequest.revision : 0}
       workItemRequest={builtinAiWorkspaceRequest.workItemRequest}
       onLocationChange={saveConversationLocation}
+      onOpenWorkflow={workflow => navigate({ page: 'workflows', workflowId: workflow.id, navigation: 'push',
+        workflowContext: { ...workflowLibraryContext(), workflowId: workflow.id, detailRequested: true, conversationWorkflow: workflow },
+      }, undefined, '对话')}
       onOpenWorkflowRun={runId => navigate({ page: 'workflows', runId })}
       onOpenMission={missionId => navigate({ page: 'tasks', missionId }, undefined, '对话')}
       onManageProject={id => navigate({ page: 'workspaces', projectId: id })}

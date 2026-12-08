@@ -1,0 +1,336 @@
+cargo build --locked --bin himind-agent
+   Compiling himind-agent v0.3.94 (G:\.codex\worktrees\conversation-native-extensions\himind-agent)
+warning: unused import: `AtomicUsize`
+  --> src\app\inference_gateway.rs:32:48
+   |
+32 | use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+   |                                                ^^^^^^^^^^^
+   |
+   = note: `#[warn(unused_imports)]` (part of `#[warn(unused)]`) on by default
+
+warning: unused import: `crate::store::ai_services::AIServiceProtocol`
+  --> src\app\local_image.rs:25:5
+   |
+25 | use crate::store::ai_services::AIServiceProtocol;
+   |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+warning: unused import: `run_required_checks`
+  --> src\mission\mod.rs:28:28
+   |
+28 |     read_projection_usage, run_required_checks, run_required_checks_with_resources, HostCheck,
+   |                            ^^^^^^^^^^^^^^^^^^^
+
+warning: unused import: `MissionPlanChangeAuthorization`
+  --> src\mission\store.rs:39:51
+   |
+39 |     MissionMessageResult, MissionPlanChangeApply, MissionPlanChangeAuthorization,
+   |                                                   ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+warning: unused imports: `MissionFeedbackInput`, `MissionHandoff`, `MissionLegacyVerificationOverride`, and `MissionSourceBaseline`
+  --> src\mission\mod.rs:45:47
+   |
+45 |     MissionExpertPin, MissionExpertSelection, MissionFeedbackInput, MissionFeedbackSubmit,
+   |                                               ^^^^^^^^^^^^^^^^^^^^
+46 |     MissionHandoff, MissionHandoffInput, MissionLegacyVerificationOverride, MissionMessageInput,
+   |     ^^^^^^^^^^^^^^                       ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+...
+50 |     MissionRoleOption, MissionSourceBaseline, MissionStatus, MissionTaskRoleMapping,
+   |                        ^^^^^^^^^^^^^^^^^^^^^
+
+warning: unused import: `MissionAttemptTakeover`
+  --> src\mission\mod.rs:59:28
+   |
+59 |     MissionAttemptAbandon, MissionAttemptTakeover, MissionAttemptTakeoverInput,
+   |                            ^^^^^^^^^^^^^^^^^^^^^^
+
+warning: unused import: `crate::session_service::runtime::codex_rpc::CodexProcess`
+ --> src\runtime\codex_candidate\proposal_readback.rs:3:5
+  |
+3 | use crate::session_service::runtime::codex_rpc::CodexProcess;
+  |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+warning: unused import: `std::process::Command`
+  --> src\runtime\codex_candidate\proposal_readback.rs:10:5
+   |
+10 | use std::process::Command;
+   |     ^^^^^^^^^^^^^^^^^^^^^
+
+warning: unused import: `std::sync::Arc`
+  --> src\runtime\codex_candidate\proposal_readback.rs:11:5
+   |
+11 | use std::sync::Arc;
+   |     ^^^^^^^^^^^^^^
+
+warning: unused imports: `Duration` and `Instant`
+  --> src\runtime\codex_candidate\proposal_readback.rs:12:17
+   |
+12 | use std::time::{Duration, Instant};
+   |                 ^^^^^^^^  ^^^^^^^
+
+warning: unused import: `proposal_readback::recovered_usage::RecoveredReadback`
+  --> src\runtime\codex_candidate.rs:28:16
+   |
+28 | pub(crate) use proposal_readback::recovered_usage::RecoveredReadback;
+   |                ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+warning: unused import: `NativeHistoryObservation`
+  --> src\runtime\codex_candidate.rs:32:72
+   |
+32 | pub(crate) use history_observation::{observe_retained_mission_history, NativeHistoryObservation};
+   |                                                                        ^^^^^^^^^^^^^^^^^^^^^^^^
+
+warning: unused import: `std::path::Path`
+  --> src\runtime\codex_candidate\readonly_review.rs:11:5
+   |
+11 | use std::path::Path;
+   |     ^^^^^^^^^^^^^^^
+
+warning: unused import: `OsStrExt`
+  --> src\runtime\codex_candidate\candidate_pins.rs:12:11
+   |
+12 |     ffi::{OsStrExt, OsStringExt},
+   |           ^^^^^^^^
+
+warning: unused import: `Command`
+  --> src\session_service\runtime\claude.rs:22:22
+   |
+22 |     process::{Child, Command, Stdio},
+   |                      ^^^^^^^
+
+warning: unused import: `readonly_review::ReadonlyReviewReadback`
+  --> src\store\local_runs\mission_proposals.rs:21:16
+   |
+21 | pub(crate) use readonly_review::ReadonlyReviewReadback;
+   |                ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+warning: unused import: `deepseek_harness`
+ --> src\store\local_runs\channel_session_profiles.rs:7:73
+  |
+7 | use crate::session_service::runtime::{control::SessionRuntimeReference, deepseek_harness};
+  |                                                                         ^^^^^^^^^^^^^^^^
+
+warning: unused import: `runtime::ConfirmedCodexImplementation`
+  --> src\workflow\mod.rs:84:16
+   |
+84 | pub(crate) use runtime::ConfirmedCodexImplementation;
+   |                ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+error[E0308]: mismatched types
+   --> src\session_service\conversation_tools.rs:145:65
+    |
+145 |                 let receipt = crate::skill::codex::read_receipt(folder).ok()?;
+    |                               --------------------------------- ^^^^^^ expected `&Path`, found `&OsStr`
+    |                               |
+    |                               arguments to this function are incorrect
+    |
+    = note: expected reference `&std::path::Path`
+               found reference `&OsStr`
+note: function defined here
+   --> src\skill\codex.rs:889:15
+    |
+889 | pub(crate) fn read_receipt(root: &Path) -> Result<SkillReceipt, Box<dyn Error>> {
+    |               ^^^^^^^^^^^^ -----------
+
+warning: unused import: `fs4::fs_std::FileExt`
+ --> src\store\atomic_file.rs:4:5
+  |
+4 | use fs4::fs_std::FileExt;
+  |     ^^^^^^^^^^^^^^^^^^^^
+
+warning: unused import: `Digest`
+  --> src\svn\auth_cache.rs:14:11
+   |
+14 | use md5::{Digest as _, Md5};
+   |           ^^^^^^
+
+warning: variable does not need to be mutable
+    --> src\app\ai_provider_import.rs:2138:13
+     |
+2138 |         let mut result = {
+     |             ----^^^^^^
+     |             |
+     |             help: remove this `mut`
+     |
+     = note: `#[warn(unused_mut)]` (part of `#[warn(unused)]`) on by default
+
+warning: unused variable: `options`
+  --> src\app\builtin_ai_model_sync.rs:45:35
+   |
+45 |     pub(crate) fn sync_now(&self, options: &Options) -> Result<BuiltinAiModelSyncResult, String> {
+   |                                   ^^^^^^^ help: if this is intentional, prefix it with an underscore: `_options`
+   |
+   = note: `#[warn(unused_variables)]` (part of `#[warn(unused)]`) on by default
+
+warning: unused variable: `options`
+  --> src\app\builtin_ai_model_sync.rs:50:33
+   |
+50 | fn require_dashboard_model_sync(options: &Options) -> Result<(), String> {
+   |                                 ^^^^^^^ help: if this is intentional, prefix it with an underscore: `_options`
+
+warning: variable does not need to be mutable
+   --> src\app\control_plane_provider.rs:112:9
+    |
+112 |     let mut result = ControlPlaneProviderStatus {
+    |         ----^^^^^^
+    |         |
+    |         help: remove this `mut`
+
+warning: function cannot return without recursing
+   --> src\app\crash.rs:129:9
+    |
+129 |         fn recurse(depth: u64) -> u64 {
+    |         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ cannot return without recursing
+...
+135 |             recurse(depth + 1)
+    |             ------------------ recursive call site
+    |
+    = help: a `loop` may express intention better if this is on purpose
+    = note: `#[warn(unconditional_recursion)]` on by default
+
+warning: variable does not need to be mutable
+   --> src\app\github_app.rs:445:13
+    |
+445 |         let mut updated = GithubAppRecord {
+    |             ----^^^^^^^
+    |             |
+    |             help: remove this `mut`
+
+warning: unused variable: `binding`
+    --> src\app\inference_gateway.rs:2097:5
+     |
+2097 |     binding: &GatewayBinding,
+     |     ^^^^^^^ help: if this is intentional, prefix it with an underscore: `_binding`
+
+warning: variable does not need to be mutable
+    --> src\app\inference_gateway.rs:2626:9
+     |
+2626 |     let mut send = |candidate: &GatewayBinding| {
+     |         ----^^^^
+     |         |
+     |         help: remove this `mut`
+
+warning: variable does not need to be mutable
+    --> src\app\inference_gateway.rs:2856:9
+     |
+2856 |     let mut send = |candidate: &GatewayBinding, payload: &[u8]| {
+     |         ----^^^^
+     |         |
+     |         help: remove this `mut`
+
+warning: variable does not need to be mutable
+    --> src\app\inference_gateway.rs:3393:9
+     |
+3393 |     let mut send = |candidate: &GatewayBinding, payload: &[u8]| {
+     |         ----^^^^
+     |         |
+     |         help: remove this `mut`
+
+warning: unused variable: `model`
+   --> src\app\local_image.rs:109:25
+    |
+109 |         (Some((adapter, model)), Some(override_model)) => Ok((adapter, override_model.to_string())),
+    |                         ^^^^^ help: if this is intentional, prefix it with an underscore: `_model`
+
+warning: unused variable: `model`
+  --> src\app\local_video.rs:37:25
+   |
+37 |         (Some((adapter, model)), Some(override_model)) => (adapter, override_model),
+   |                         ^^^^^ help: if this is intentional, prefix it with an underscore: `_model`
+
+warning: variable does not need to be mutable
+   --> src\app\media_stream.rs:282:9
+    |
+282 |     let mut push = |orig_start: u64, len: u64, segments: &mut Vec<Segment>, syn: &mut u64| -> u64 {
+    |         ----^^^^
+    |         |
+    |         help: remove this `mut`
+
+warning: value assigned to `moov_syn_start` is never read
+   --> src\app\media_stream.rs:281:30
+    |
+281 |     let mut moov_syn_start = 0u64;
+    |                              ^^^^ this value is reassigned later and never used
+...
+300 |     moov_syn_start = push(moov.offset, moov.size, &mut segments, &mut syn);
+    |     ---------------------------------------------------------------------- `moov_syn_start` is overwritten here before the previous value is read
+    |
+    = note: `#[warn(unused_assignments)]` (part of `#[warn(unused)]`) on by default
+
+warning: variable does not need to be mutable
+    --> src\app\mission_dispatch.rs:1521:14
+     |
+1521 |     let Some(mut run) = ledger.get_run(run_id)? else {
+     |              ----^^^
+     |              |
+     |              help: remove this `mut`
+
+warning: unused variable: `label`
+   --> src\app\plugin_view_host.rs:520:9
+    |
+520 |     let label = super::ui::plugin_view_window_label(plugin_id, view_id);
+    |         ^^^^^ help: if this is intentional, prefix it with an underscore: `_label`
+
+warning: variable does not need to be mutable
+   --> src\capability\credential_broker.rs:184:25
+    |
+184 |                     Ok((mut stream, _)) => {
+    |                         ----^^^^^^
+    |                         |
+    |                         help: remove this `mut`
+
+warning: variable does not need to be mutable
+    --> src\capability\plugin.rs:2214:5
+     |
+2214 |     mut input: Value,
+     |     ----^^^^^
+     |     |
+     |     help: remove this `mut`
+
+warning: variable does not need to be mutable
+   --> src\channels\weixin_delivery.rs:419:13
+    |
+419 |         let mut send = || -> Result<ChannelDeliveryOutcome, WeixinDeliveryError> {
+    |             ----^^^^
+    |             |
+    |             help: remove this `mut`
+
+warning: variable does not need to be mutable
+    --> src\expert.rs:1514:13
+     |
+1514 |         let mut entry = archive.by_index(index)?;
+     |             ----^^^^^
+     |             |
+     |             help: remove this `mut`
+
+warning: unused variable: `mission`
+    --> src\mission\store.rs:4599:13
+     |
+4599 |         let mission = load_mission(&transaction, mission_id)?.ok_or("mission not found")?;
+     |             ^^^^^^^ help: if this is intentional, prefix it with an underscore: `_mission`
+
+warning: variable does not need to be mutable
+  --> src\session_history_sources\external.rs:54:9
+   |
+54 |     let mut specs: Vec<SourceSpec> = serde_json::from_str(include_str!("presets.json"))
+   |         ----^^^^^
+   |         |
+   |         help: remove this `mut`
+
+warning: variable does not need to be mutable
+   --> src\session_service\runtime\claude_files.rs:166:13
+    |
+166 |         let mut entry = open_entry_with_limit(
+    |             ----^^^^^
+    |             |
+    |             help: remove this `mut`
+
+warning: unused variable: `namespace`
+    --> src\workflow\runtime.rs:1358:9
+     |
+1358 |     let namespace = super::model_alias_namespace(alias).ok_or_else(|| {
+     |         ^^^^^^^^^ help: if this is intentional, prefix it with an underscore: `_namespace`
+
+For more information about this error, try `rustc --explain E0308`.
+warning: `himind-agent` (bin "himind-agent") generated 44 warnings
+error: could not compile `himind-agent` (bin "himind-agent") due to 1 previous error; 44 warnings emitted
+Exit code 101

@@ -18,7 +18,7 @@ import { ConversationEntryDraft } from './ConversationEntryDraft';
 import { inspectEntryDraft, readEntryDraft, transferEntryDraft, type EntryDraftTransfer } from './conversationEntryDraftModel';
 import './BuiltinAiProjectConversations.css';
 
-export function BuiltinAiProjectConversations({ active = true, conversationStates, requestKey = '', draftRequestKey = '', requestDraft = false, workItemRequest, chooseUniqueProject = false, projectId, workspacePath: requestedPath, sessionId, actionTarget, messageSequence, onProjectChange, onOpenWorkflowRun, onOpenMission, onManageSkills, onManageProject, onBackToProjectActivity, onLocationChange }: {
+export function BuiltinAiProjectConversations({ active = true, conversationStates, requestKey = '', draftRequestKey = '', requestDraft = false, workItemRequest, chooseUniqueProject = false, projectId, workspacePath: requestedPath, sessionId, actionTarget, messageSequence, onProjectChange, onOpenWorkflowRun, onOpenWorkflow, onOpenMission, onManageSkills, onManageProject, onBackToProjectActivity, onLocationChange }: {
   active?: boolean;
   conversationStates?: ConversationWorkSnapshot | null;
   requestKey?: string;
@@ -34,6 +34,7 @@ export function BuiltinAiProjectConversations({ active = true, conversationState
   actionTarget?: ConversationActionTarget;
   onProjectChange: (id: string) => void;
   onOpenWorkflowRun?: (id: string) => void;
+  onOpenWorkflow?: (workflow: import('./ConversationCapabilities').ConversationWorkflowSelection) => void;
   onManageSkills?: () => void;
   onManageProject?: (id: string) => void;
   onBackToProjectActivity?: () => void;
@@ -292,6 +293,7 @@ export function BuiltinAiProjectConversations({ active = true, conversationState
         }}
         onRevealResult={(path, sessionId) => managedSessions.revealResult(sessionId, path).then(() => undefined)}
         onOpenWorkflowRun={onOpenWorkflowRun}
+        onOpenWorkflow={onOpenWorkflow}
         onOpenMission={onOpenMission}
         onManageSkills={onManageSkills}
         onLocationChange={onLocationChange}

@@ -478,7 +478,7 @@ fn validate_client_id(value: &str) -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
-fn validate_skill_version(value: &str) -> Result<(), Box<dyn Error>> {
+pub(crate) fn validate_skill_version(value: &str) -> Result<(), Box<dyn Error>> {
     let trimmed = value.trim();
     if trimmed.is_empty() {
         return Err("skill version is required".into());

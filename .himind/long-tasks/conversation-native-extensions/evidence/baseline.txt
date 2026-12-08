@@ -1,0 +1,83 @@
+G:/.codex/worktrees/conversation-native-extensions/himind-agent
+## codex/conversation-native-extensions
+9dcb0d2 Align the desktop conversation replay with current navigation
+d774119 Merge commit '2afa039d140a6728fbb638b969c4ba5088583e51' into codex/agent-ui-inbox-draft-integration
+2afa039 Qualify the gateway fixture read timeout
+6200d49 Merge commit 'f17b0b98e318d5b79bf12bc6d73e1c328e888ab4' into codex/agent-ui-inbox-draft-integration
+7d2a482 Verify scoped receipts and current conversation controls
+worktree F:/WebProjects/项目看板/.git/modules/himind-agent
+HEAD 9dcb0d28f7664dfac7b24c60066c624d4b842f52
+branch refs/heads/main
+
+worktree C:/HiMindWb
+HEAD aeb20857d143b037de27df78fdce46dd85daff03
+detached
+
+worktree F:/HiMindAgentBuilds/plugin-view-host-v1/probes/conversation-history-worktree
+HEAD 184d9a85543d13ca872a615655b4f950880ffaef
+branch refs/heads/codex/conversation-workspaces-20261204
+
+worktree F:/HiMindAgentBuilds/plugin-view-host-v1/probes/opencode-runtime-continuity
+HEAD 14e14607c7614abac8d5c8c90f97aa4e90543ecd
+branch refs/heads/codex/conversation-experience-20261204
+
+worktree F:/HiMindWorkspaces/agent-codex-ia-20261203
+HEAD aeb20857d143b037de27df78fdce46dd85daff03
+detached
+
+worktree F:/HiMindWorkspaces/agent-continuity-handoff
+HEAD db8c152192e57518fa5c2fbd318c94c1f5ee84ab
+branch refs/heads/codex/conversation-continuity-handoff
+
+worktree F:/HiMindWorkspaces/agent-conversation-finish
+HEAD 171662d8b1d4ecf065ca7d6b963a3f5670da1bcc
+branch refs/heads/codex/conversation-executor-continuity
+
+worktree F:/HiMindWorkspaces/agent-conversation-workbench-candidate-20261203
+HEAD aeb20857d143b037de27df78fdce46dd85daff03
+detached
+
+worktree F:/HiMindWorkspaces/agent-executor-discovery
+HEAD df59352401c6257d4d2dfe60988e4596d1ea8adf
+branch refs/heads/codex/executor-discovery-setup
+
+worktree F:/HiMindWorkspaces/agent-main-sync-20261205
+HEAD 97e94c330743b1d021ab7ce02b9e498e33d8ab70
+branch refs/heads/codex/agent-main-sync-20261205
+
+worktree F:/HiMindWorkspaces/agent-mission-visual-integration
+HEAD 9dcb0d28f7664dfac7b24c60066c624d4b842f52
+branch refs/heads/codex/agent-ui-polish-20261207
+
+worktree F:/HiMindWorkspaces/agent-personal-workbench-dingtalk
+HEAD 2afa039d140a6728fbb638b969c4ba5088583e51
+branch refs/heads/codex/personal-workbench-dingtalk
+
+worktree F:/HiMindWorkspaces/agent-production-deploy-20261202
+HEAD aeb20857d143b037de27df78fdce46dd85daff03
+detached
+
+worktree F:/HiMindWorkspaces/agent-ui-inbox-draft-integration
+HEAD 9dcb0d28f7664dfac7b24c60066c624d4b842f52
+branch refs/heads/codex/agent-ui-inbox-draft-integration
+
+worktree F:/HiMindWorkspaces/agent-unified-im-inbox
+HEAD 9dcb0d28f7664dfac7b24c60066c624d4b842f52
+branch refs/heads/codex/unified-im-inbox
+
+worktree F:/HiMindWorkspaces/agent-workbuddy-service
+HEAD bc91358c95f78e4e75f0fc8d3b093a190bbe5540
+branch refs/heads/codex/plugin-application-navigation
+
+worktree G:/.codex/worktrees/conversation-native-extensions/himind-agent
+HEAD 9dcb0d28f7664dfac7b24c60066c624d4b842f52
+branch refs/heads/codex/conversation-native-extensions
+
+worktree G:/.codex/worktrees/himind-conversation-workspaces/himind-agent
+HEAD 358744434418a5a7f9a150891553f2f579a2a249
+detached
+
+worktree G:/.codex/worktrees/mission-visual-workbench/himind-agent
+HEAD 898237ecfc93ade96981e69c33cdef2cbf745a1d
+branch refs/heads/codex/mission-visual-workbench
+

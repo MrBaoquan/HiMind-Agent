@@ -1,0 +1,44 @@
+{
+  "schema": "himind.build-plan.v1",
+  "mode": "affected",
+  "read_only": true,
+  "root": "G:\\HiMindAgentBuilds\\conversation-native-extensions",
+  "slot": "G:\\HiMindAgentBuilds\\conversation-native-extensions\\slots\\dev\\target",
+  "source_hash": "ff461b839ed6766977f2336f13a493a6a349d8973c8cc60c444c09e32d6953aa",
+  "impact": {
+    "rust": false,
+    "frontend": false,
+    "integration": false,
+    "full": false,
+    "selectors": [],
+    "bins": [],
+    "script_checks": [],
+    "reasons": [],
+    "changed": []
+  },
+  "plan": {
+    "baseline": "9dcb0d28f7664dfac7b24c60066c624d4b842f52",
+    "baseline_kind": "git-ref",
+    "impact": {
+      "rust": false,
+      "frontend": false,
+      "integration": false,
+      "full": false,
+      "selectors": [],
+      "bins": [],
+      "script_checks": [],
+      "reasons": [],
+      "changed": []
+    },
+    "coverage": "affected-only",
+    "full_tests_required": false,
+    "frontend": false,
+    "rust": false,
+    "integration": false,
+    "script_checks": [],
+    "artifact_build": false
+  },
+  "steps": [],
+  "fallback": "Unknown changes widen verification; missing or modified receipts/outputs execute again."
+}
+Exit code 0

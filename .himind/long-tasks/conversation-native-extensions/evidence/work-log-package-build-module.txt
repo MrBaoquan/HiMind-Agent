@@ -1,0 +1,11 @@
+go build -o bin/work-log.exe . (using the archived root module)
+go: downloading golang.org/x/sys v0.46.0
+feedback.go:14:2: no required module provides package github.com/MrBaoquan/himind-extensions/internal/channelstream; to add it:
+	go get github.com/MrBaoquan/himind-extensions/internal/channelstream
+feedback.go:15:2: no required module provides package github.com/MrBaoquan/himind-extensions/internal/productfeedback; to add it:
+	go get github.com/MrBaoquan/himind-extensions/internal/productfeedback
+agent_workspace.go:12:2: no required module provides package github.com/MrBaoquan/himind-extensions/sdk/capability; to add it:
+	go get github.com/MrBaoquan/himind-extensions/sdk/capability
+feedback.go:17:2: no required module provides package github.com/MrBaoquan/himind-extensions/sdk/jsonrpc; to add it:
+	go get github.com/MrBaoquan/himind-extensions/sdk/jsonrpc
+Exit code 1

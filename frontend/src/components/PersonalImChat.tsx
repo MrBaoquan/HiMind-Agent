@@ -1,13 +1,14 @@
 import { useEffect, useId, useLayoutEffect, useRef, useState, type FormEvent } from 'react';
 import { personalChatApi } from '../services/personalChat';
 import { RefreshCw } from 'lucide-react';
+import type { ManagedSkill, ManagedSkillDelivery, ManagedSkillReference } from '../services/managedSessions';
 import { BusyIndicator } from './BusyIndicator';
 
 type Message = {
   sequence: number;
   event: {
     event_type: 'message.user' | 'message.assistant';
-    payload: { content: string };
+    payload: { content: string; skills?: ManagedSkillDelivery[] | null };
   };
 };
 
@@ -28,12 +29,13 @@ type ChatState = {
 type SendReceipt = { session_id: string; request_id: string; accepted: true };
 type StopReceipt = { session_id: string; turn_id: string; accepted: true };
 type Direction = 'latest' | 'after' | 'before';
-type PendingSend = { request_id: string; content: string };
+type PendingSend = { request_id: string; content: string; skill_references?: ManagedSkillReference[] };
 export type CurrentSession = {
   session_id: string;
   session_suffix: string;
   execution_mode: 'chat_only';
   execution_provider_label: string;
+  supports_text_skills?: boolean;
   workspace_label: string;
   workspace_access: string;
 };
@@ -173,6 +175,9 @@ export function PersonalImChatSession({ sessionId, selection, selectionLoading, 
   const [refreshing, setRefreshing] = useState(true);
   const [loadingHistory, setLoadingHistory] = useState(false);
   const [draft, setDraft] = useState('');
+  const [skills, setSkills] = useState<ManagedSkillReference[]>([]);
+  const [skillMenu, setSkillMenu] = useState<ManagedSkill[] | null>();
+  const [skillLoading, setSkillLoading] = useState(false);
   const [pendingSend, setPendingSend] = useState<PendingSend>();
   const [action, setAction] = useState<'send' | 'stop' | null>(null);
 
@@ -264,12 +269,42 @@ export function PersonalImChatSession({ sessionId, selection, selectionLoading, 
     }
   }
 
+  async function listSkills() {
+    if (skillLoading || actionLock.current) return;
+    setSkillLoading(true);
+    setSkillMenu(null);
+    try {
+      const catalog = await call<ManagedSkill[]>({ operation: 'skills_list', session_id: sessionId });
+      if (mounted.current) setSkillMenu(catalog);
+    } catch {
+      if (mounted.current) { setSkillMenu(undefined); setActionError('无法读取个人聊天技能。'); }
+    } finally {
+      if (mounted.current) setSkillLoading(false);
+    }
+  }
+
+  async function selectSkill(id: string) {
+    if (skillLoading || actionLock.current) return;
+    setSkillLoading(true);
+    try {
+      const item = await call<ManagedSkillReference>({ operation: 'skill_select', session_id: sessionId, skill_id: id });
+      if (mounted.current) {
+        setSkills(current => [...current.filter(skill => skill.id !== item.id), item]);
+        setSkillMenu(undefined);
+      }
+    } catch {
+      if (mounted.current) setActionError('技能已变化，请刷新列表后重选。');
+    } finally {
+      if (mounted.current) setSkillLoading(false);
+    }
+  }
+
   async function send(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     const content = pendingSend?.content ?? draft;
-    if (!visible || actionLock.current || selectionLoading || selectionError || refreshing || readError || !turn || turn.active_turn
+    if (!visible || skillLoading || actionLock.current || selectionLoading || selectionError || refreshing || readError || !turn || turn.active_turn
       || !content.trim() || content.length > MAX_TEXT) return;
-    const request = pendingSend ?? { content, request_id: crypto.randomUUID() };
+    const request = pendingSend ?? { content, request_id: crypto.randomUUID(), ...(skills.length ? { skill_references: skills } : {}) };
     actionLock.current = true;
     setAction('send');
     setActionError('');
@@ -281,12 +316,17 @@ export function PersonalImChatSession({ sessionId, selection, selectionLoading, 
       }
       setPendingSend(undefined);
       setDraft('');
+      setSkills([]);
     } catch (failure) {
       if (mounted.current) {
         switch (failure) {
           case 'PERSONAL_CHAT_RETRY_BUSY':
           case 'PERSONAL_CHAT_SESSION_UNAVAILABLE':
             setActionError(operationError(failure, '发送前请刷新会话。'));
+            break;
+          case 'PERSONAL_CHAT_SKILL_UNAVAILABLE':
+            setPendingSend(undefined);
+            setActionError('技能已变化或不可用。请重选技能后发送。');
             break;
           case 'PERSONAL_CHAT_CONTENT_INVALID':
           case 'PERSONAL_CHAT_REQUEST_INVALID':
@@ -379,6 +419,7 @@ export function PersonalImChatSession({ sessionId, selection, selectionLoading, 
                 <p style={{ marginBlock: 'var(--space-1)', whiteSpace: 'pre-wrap', overflowWrap: 'anywhere' }}>
                   {event.payload.content}
                 </p>
+                {event.payload.skills?.map(skill => <small key={skill.id}>已随消息接收 · {`$${skill.name}`} · v{skill.package?.version}</small>)}
               </li>
             ))}
           </ol>
@@ -395,6 +436,12 @@ export function PersonalImChatSession({ sessionId, selection, selectionLoading, 
               rows={3}
               disabled={Boolean(selectionLoading || selectionError || action || pendingSend)}
               onChange={event => setDraft(event.target.value)}
+              onKeyDown={event => {
+                if (event.key === '$' && !event.nativeEvent.isComposing && selection?.supports_text_skills && !pendingSend) {
+                  event.preventDefault(); void listSkills();
+                }
+                if (event.key === 'Escape') setSkillMenu(undefined);
+              }}
               style={{
                 boxSizing: 'border-box', width: '100%', resize: 'vertical', font: 'inherit',
                 border: '1px solid var(--control-border)', borderRadius: 'var(--radius)',
@@ -402,8 +449,18 @@ export function PersonalImChatSession({ sessionId, selection, selectionLoading, 
               }}
             />
           </div>
+          {skills.map(skill => <button key={skill.id} className="btn" type="button" disabled={Boolean(action || pendingSend)}
+            onClick={() => setSkills(current => current.filter(item => item.id !== skill.id))}>移除 {`$${skill.name}`} · v{skill.package?.version}</button>)}
+          {skillMenu !== undefined ? <div role="group" aria-label="个人聊天技能">
+            {skillLoading ? <p role="status">正在读取技能…</p> : skillMenu?.length ? skillMenu.map(item =>
+              <button key={item.id} className="btn" type="button" disabled={Boolean(item.blocked_reason || action || pendingSend || skills.length >= 8)}
+                onClick={() => void selectSkill(item.id)}>{item.display_name} · v{item.version}</button>)
+              : <p role="status">没有可用的纯文字技能</p>}
+          </div> : null}
           <div className="actions-row">
-            <button className="btn btn-primary" type="submit" disabled={sendDisabled}>
+            {selection?.supports_text_skills ? <button className="btn" type="button" disabled={Boolean(action || pendingSend || skillLoading)}
+              onClick={() => { if (skillMenu !== undefined) setSkillMenu(undefined); else void listSkills(); }}>使用技能</button> : null}
+            <button className="btn btn-primary" type="submit" disabled={sendDisabled || skillLoading}>
               {pendingSend ? '检查发送结果' : '发送消息'}
             </button>
             {activeTurn && live ? (

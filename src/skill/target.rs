@@ -441,6 +441,14 @@ impl WorkspacePinSnapshot {
         })
     }
 
+    pub(crate) fn entry(&self, skill_id: &str) -> Option<&SkillWorkspaceLockEntry> {
+        self.lock.skills.get(skill_id)
+    }
+
+    pub(crate) fn workspace_id(&self) -> &str {
+        &self.workspace_id
+    }
+
     /// 与 [`workspace_pinned_version`] 同口径，只是不再重复读盘。
     pub(crate) fn pinned_version(&self, skill_id: &str) -> Option<String> {
         pinned_version_in(&self.lock, &self.deployments, &self.workspace_id, skill_id)
@@ -651,7 +659,7 @@ impl HimindVisibility {
     }
 }
 
-fn package_content_sha256(root: &Path) -> Result<String, Box<dyn Error>> {
+pub(crate) fn package_content_sha256(root: &Path) -> Result<String, Box<dyn Error>> {
     let mut files = Vec::new();
     for entry in walkdir::WalkDir::new(root) {
         let entry = entry?;

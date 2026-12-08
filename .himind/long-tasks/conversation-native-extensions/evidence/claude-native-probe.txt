@@ -1,0 +1,10 @@
+
+FullName                                                                      SHA256
+--------                                                                      ------
+C:\Program Files\nodejs\node_modules\@anthropic-ai\claude-code\bin\claude.exe 8D1229A281281B98FD2DEE72B3253A704BE4FCE4D…
+
+
+[claude-code:unrecognized_model] {"model":"deepseek-v4.1-flash-1017","query_source":"generate_session_title"}
+HIMIND_CLAUDE_READY
+Exit code 0
+8D1229A281281B98FD2DEE72B3253A704BE4FCE4D45207200CD32A9BB5A6C909

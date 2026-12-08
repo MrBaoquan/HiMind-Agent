@@ -1,0 +1,3 @@
+webview user data dir: G:\HiMindAgentBuilds\conversation-native-extensions\desktop\webview
+inference gateway listening on http://localhost:43319
+local agent app service listening on http://127.0.0.1:18482

@@ -1,0 +1,10 @@
+Repository G:\.codex\worktrees\conversation-native-extensions\himind-agent profile conversation-native-extensions API 18482 CDP 9493
+
+Algorithm       Hash                                                                   Path
+---------       ----                                                                   ----
+SHA256          5607CCE7729E956F159D7FE7245F8CB3D8E8FD6EDB167B686DC9EBF05D57ECA2       G:\HiMindAgentBuilds\conversatio…
+SHA256          8383DB2D4C4986BD7E9CA19F5672B069C4907E04F7DF381F7F550D60C9ED039A       G:\HiMindAgentBuilds\conversatio…
+
+
+G:\HiMindAgentBuilds\conversation-native-extensions\desktop\app\himind-agent.exe --profile conversation-native-extensions --local-app --local-port 18482
+PID 274572

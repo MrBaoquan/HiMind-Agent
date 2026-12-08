@@ -886,7 +886,7 @@ fn symlink_file(source: &Path, destination: &Path) -> Result<(), Box<dyn Error>>
     }
 }
 
-fn read_receipt(root: &Path) -> Result<SkillReceipt, Box<dyn Error>> {
+pub(crate) fn read_receipt(root: &Path) -> Result<SkillReceipt, Box<dyn Error>> {
     let content = fs::read_to_string(root.join(RECEIPT_NAME))?;
     Ok(serde_json::from_str(
         content.trim_start_matches('\u{feff}'),
@@ -906,6 +906,19 @@ fn receipt_content_checksums(receipt: &SkillReceipt) -> std::collections::BTreeM
         .filter(|(path, _)| !crate::skill::manifest::is_internal_package_file(path))
         .map(|(path, checksum)| (path.clone(), checksum.clone()))
         .collect()
+}
+
+pub(crate) fn verify_conversation_projection(
+    root: &Path,
+    source: &Path,
+    receipt: &SkillReceipt,
+) -> Result<(), Box<dyn Error>> {
+    if Path::new(&receipt.source_root).canonicalize()? != source.canonicalize()?
+        || compute_checksums(root, RECEIPT_NAME)? != compute_checksums(source, RECEIPT_NAME)?
+    {
+        return Err("Codex Skill 内容与选中的 Skill Store 版本不同".into());
+    }
+    Ok(())
 }
 
 fn validate_rendered_skill(root: &Path, receipt: &SkillReceipt) -> Result<(), Box<dyn Error>> {

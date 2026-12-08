@@ -1,0 +1,264 @@
+{
+  "record": {
+    "manifest": {
+      "id": "acceptance-text",
+      "name": "acceptance-text",
+      "author": "",
+      "categories": [],
+      "version": "0.0.0+sha.d5bbc18adf70",
+      "scope": "user",
+      "description": "Add a test-only marker to a plain text reply",
+      "icon": "",
+      "release_notes": "",
+      "min_agent_version": "",
+      "supported_clients": [
+        "agent-skills"
+      ],
+      "capabilities": [],
+      "plugin_dependencies": [],
+      "risk_summary": "standard_agent_skill",
+      "contents": [
+        ".himind/manifest.json",
+        "SKILL.md"
+      ]
+    },
+    "root": "G:/HiMindAgentBuilds/conversation-native-extensions/desktop/agent-home\\skills\\user\\acceptance-text",
+    "version_root": "G:/HiMindAgentBuilds/conversation-native-extensions/desktop/agent-home\\skills\\user\\acceptance-text\\versions/0.0.0+sha.d5bbc18adf70",
+    "current": true,
+    "previous_version": null,
+    "development": false
+  },
+  "clients": {
+    "claude": {
+      "client_id": "claude",
+      "target_root": "C:\\Users\\Administrator\\.claude/skills",
+      "target_source": "userprofile:.claude/skills",
+      "target_configured": false,
+      "target_kind": "global",
+      "workspace_root": null,
+      "workspace_id": null,
+      "rendered": {
+        "skill_id": "acceptance-text",
+        "version": "0.0.0+sha.d5bbc18adf70",
+        "state": "rendered",
+        "reason": null,
+        "rendered_root": "C:\\Users\\Administrator\\.claude/skills\\acceptance-text",
+        "files": [
+          "SKILL.md"
+        ]
+      }
+    },
+    "cline": {
+      "client_id": "cline",
+      "target_root": "C:\\Users\\Administrator\\.cline/skills",
+      "target_source": "userprofile:.cline/skills",
+      "target_configured": false,
+      "target_kind": "global",
+      "workspace_root": null,
+      "workspace_id": null,
+      "rendered": {
+        "skill_id": "acceptance-text",
+        "version": "0.0.0+sha.d5bbc18adf70",
+        "state": "rendered",
+        "reason": null,
+        "rendered_root": "C:\\Users\\Administrator\\.cline/skills\\acceptance-text",
+        "files": [
+          "SKILL.md"
+        ]
+      }
+    },
+    "codebuddy": {
+      "client_id": "codebuddy",
+      "target_root": "C:\\Users\\Administrator\\.codebuddy/skills",
+      "target_source": "userprofile:.codebuddy/skills",
+      "target_configured": false,
+      "target_kind": "global",
+      "workspace_root": null,
+      "workspace_id": null,
+      "rendered": {
+        "skill_id": "acceptance-text",
+        "version": "0.0.0+sha.d5bbc18adf70",
+        "state": "rendered",
+        "reason": null,
+        "rendered_root": "C:\\Users\\Administrator\\.codebuddy/skills\\acceptance-text",
+        "files": [
+          "SKILL.md"
+        ]
+      }
+    },
+    "codex": {
+      "client_id": "codex",
+      "target_root": "C:\\Users\\Administrator\\.agents\\skills",
+      "target_source": "userprofile:dot-agents",
+      "target_configured": false,
+      "target_kind": "global",
+      "workspace_root": null,
+      "workspace_id": null,
+      "rendered": {
+        "skill_id": "acceptance-text",
+        "version": "0.0.0+sha.d5bbc18adf70",
+        "state": "rendered",
+        "reason": null,
+        "rendered_root": "C:\\Users\\Administrator\\.agents\\skills\\acceptance-text",
+        "files": [
+          "SKILL.md"
+        ]
+      }
+    },
+    "cursor": {
+      "client_id": "cursor",
+      "target_root": "C:\\Users\\Administrator\\.cursor/skills",
+      "target_source": "userprofile:.cursor/skills",
+      "target_configured": false,
+      "target_kind": "global",
+      "workspace_root": null,
+      "workspace_id": null,
+      "rendered": {
+        "skill_id": "acceptance-text",
+        "version": "0.0.0+sha.d5bbc18adf70",
+        "state": "rendered",
+        "reason": null,
+        "rendered_root": "C:\\Users\\Administrator\\.cursor/skills\\acceptance-text",
+        "files": [
+          "SKILL.md"
+        ]
+      }
+    },
+    "gemini-cli": {
+      "client_id": "gemini-cli",
+      "target_root": "C:\\Users\\Administrator\\.gemini/skills",
+      "target_source": "userprofile:.gemini/skills",
+      "target_configured": false,
+      "target_kind": "global",
+      "workspace_root": null,
+      "workspace_id": null,
+      "rendered": {
+        "skill_id": "acceptance-text",
+        "version": "0.0.0+sha.d5bbc18adf70",
+        "state": "rendered",
+        "reason": null,
+        "rendered_root": "C:\\Users\\Administrator\\.gemini/skills\\acceptance-text",
+        "files": [
+          "SKILL.md"
+        ]
+      }
+    },
+    "github-copilot": {
+      "client_id": "github-copilot",
+      "target_root": "C:\\Users\\Administrator\\.copilot/skills",
+      "target_source": "userprofile:.copilot/skills",
+      "target_configured": false,
+      "target_kind": "global",
+      "workspace_root": null,
+      "workspace_id": null,
+      "rendered": {
+        "skill_id": "acceptance-text",
+        "version": "0.0.0+sha.d5bbc18adf70",
+        "state": "rendered",
+        "reason": null,
+        "rendered_root": "C:\\Users\\Administrator\\.copilot/skills\\acceptance-text",
+        "files": [
+          "SKILL.md"
+        ]
+      }
+    },
+    "himind-ai": {
+      "client_id": "himind-ai",
+      "target_root": "G:/HiMindAgentBuilds/conversation-native-extensions/desktop/agent-home\\skills",
+      "target_source": "agent-skill-store",
+      "target_configured": true,
+      "target_kind": "global",
+      "workspace_root": null,
+      "workspace_id": null,
+      "rendered": {
+        "skill_id": "acceptance-text",
+        "version": "0.0.0+sha.d5bbc18adf70",
+        "state": "available",
+        "reason": null,
+        "rendered_root": "G:/HiMindAgentBuilds/conversation-native-extensions/desktop/agent-home\\skills\\user\\acceptance-text\\versions/0.0.0+sha.d5bbc18adf70",
+        "files": [
+          ".himind/manifest.json",
+          "SKILL.md"
+        ]
+      },
+      "activation": "next_session"
+    },
+    "kiro": {
+      "client_id": "kiro",
+      "target_root": "C:\\Users\\Administrator\\.kiro/skills",
+      "target_source": "userprofile:.kiro/skills",
+      "target_configured": false,
+      "target_kind": "global",
+      "workspace_root": null,
+      "workspace_id": null,
+      "rendered": {
+        "skill_id": "acceptance-text",
+        "version": "0.0.0+sha.d5bbc18adf70",
+        "state": "rendered",
+        "reason": null,
+        "rendered_root": "C:\\Users\\Administrator\\.kiro/skills\\acceptance-text",
+        "files": [
+          "SKILL.md"
+        ]
+      }
+    },
+    "opencode": {
+      "client_id": "opencode",
+      "target_root": "C:\\Users\\Administrator\\.config/opencode/skills",
+      "target_source": "userprofile:.config/opencode/skills",
+      "target_configured": false,
+      "target_kind": "global",
+      "workspace_root": null,
+      "workspace_id": null,
+      "rendered": {
+        "skill_id": "acceptance-text",
+        "version": "0.0.0+sha.d5bbc18adf70",
+        "state": "rendered",
+        "reason": null,
+        "rendered_root": "C:\\Users\\Administrator\\.config/opencode/skills\\acceptance-text",
+        "files": [
+          "SKILL.md"
+        ]
+      }
+    },
+    "workbuddy": {
+      "client_id": "workbuddy",
+      "target_root": "C:\\Users\\Administrator\\.workbuddy/skills",
+      "target_source": "userprofile:.workbuddy/skills",
+      "target_configured": false,
+      "target_kind": "global",
+      "workspace_root": null,
+      "workspace_id": null,
+      "rendered": {
+        "skill_id": "acceptance-text",
+        "version": "0.0.0+sha.d5bbc18adf70",
+        "state": "rendered",
+        "reason": null,
+        "rendered_root": "C:\\Users\\Administrator\\.workbuddy/skills\\acceptance-text",
+        "files": [
+          "SKILL.md"
+        ]
+      }
+    },
+    "zcode": {
+      "client_id": "zcode",
+      "target_root": "C:\\Users\\Administrator\\.zcode/skills",
+      "target_source": "userprofile:.zcode/skills",
+      "target_configured": false,
+      "target_kind": "global",
+      "workspace_root": null,
+      "workspace_id": null,
+      "rendered": {
+        "skill_id": "acceptance-text",
+        "version": "0.0.0+sha.d5bbc18adf70",
+        "state": "rendered",
+        "reason": null,
+        "rendered_root": "C:\\Users\\Administrator\\.zcode/skills\\acceptance-text",
+        "files": [
+          "SKILL.md"
+        ]
+      }
+    }
+  },
+  "deployment": "current-target"
+}

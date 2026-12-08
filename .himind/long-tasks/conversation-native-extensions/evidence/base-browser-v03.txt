@@ -1,0 +1,28 @@
+
+> check:conversation-v03-browser
+> node scripts/check-conversation-v03.browser.mjs
+
+node:internal/modules/run_main:123
+    triggerUncaughtException(
+    ^
+
+page.screenshot: Timeout 7000ms exceeded.
+Call log:
+  - taking page screenshot
+    - disabled all CSS animations
+  - waiting for fonts to load...
+  - fonts loaded
+
+    at screenshot (G:\HiMindAgentBuilds\conversation-native-extensions\frontend-baseline\frontend\scripts\check-conversation-v03.browser.mjs:213:14)
+    at G:\HiMindAgentBuilds\conversation-native-extensions\frontend-baseline\frontend\scripts\check-conversation-v03.browser.mjs:503:31 {
+  log: [
+    '  - taking page screenshot',
+    '    - disabled all CSS animations',
+    '  - waiting for fonts to load...',
+    '  - fonts loaded'
+  ],
+  name: 'TimeoutError'
+}
+
+Node.js v22.18.0
+Exit code 1

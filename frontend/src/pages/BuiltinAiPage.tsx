@@ -12,6 +12,7 @@ type BuiltinAiPageProps = {
   newConversationRequest?: number;
   workItemRequest?: string;
   onOpenWorkflowRun?: (id: string) => void;
+  onOpenWorkflow?: (workflow: import('./ConversationCapabilities').ConversationWorkflowSelection) => void;
   onManageSkills?: () => void;
   onManageProject?: (id: string) => void;
   onOpenMission?: (id: string) => void;
@@ -22,7 +23,7 @@ type BuiltinAiPageProps = {
 
 const lastProjectKey = 'himind.conversation.last-project.v1';
 
-export function BuiltinAiPage({ active, conversationStates, workspaceTarget, workspaceRequestRevision, newConversationRequest = 0, workItemRequest, onOpenWorkflowRun, onManageSkills, onManageProject, onOpenMission, onBackToProjectActivity, onProjectChange, onLocationChange }: BuiltinAiPageProps) {
+export function BuiltinAiPage({ active, conversationStates, workspaceTarget, workspaceRequestRevision, newConversationRequest = 0, workItemRequest, onOpenWorkflowRun, onOpenWorkflow, onManageSkills, onManageProject, onOpenMission, onBackToProjectActivity, onProjectChange, onLocationChange }: BuiltinAiPageProps) {
   const requestKey = JSON.stringify([workspaceRequestRevision, newConversationRequest, workspaceTarget?.kind, workspaceTarget?.path, workspaceTarget?.kind === 'project' ? workspaceTarget.projectId : null]);
   const [selection, setSelection] = useState<{ request: string; project: string } | null>(null);
   const [lastProject, setLastProject] = useState(() => {
@@ -56,6 +57,7 @@ export function BuiltinAiPage({ active, conversationStates, workspaceTarget, wor
       messageSequence={!manuallySelected && workspaceTarget?.kind === 'project' ? workspaceTarget.messageSequence : undefined}
       onProjectChange={chooseProject}
       onOpenWorkflowRun={onOpenWorkflowRun}
+      onOpenWorkflow={onOpenWorkflow}
       onManageSkills={onManageSkills}
       onManageProject={onManageProject}
       onOpenMission={onOpenMission}

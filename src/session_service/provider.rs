@@ -97,6 +97,7 @@ fn claude_request(
         request_id: string("request_id"),
         expected_turn_id: string("expected_turn_id"),
         file_grant_id: string("file_grant_id"),
+        skill_references: payload.get("skill_references").cloned(),
     }
 }
 
@@ -145,24 +146,24 @@ pub(super) fn skill_catalog(
     workspace: &str,
     force_reload: bool,
     select_id: Option<&str>,
+    binding: Option<&SessionExecutorBinding>,
 ) -> Result<Value, String> {
     if provider != crate::runtime::PROVIDER_CODEX {
         return Err("SESSION_RUNTIME_PROVIDER_UNSUPPORTED".into());
     }
-    runtime::codex::call(
-        workspace,
-        codex_request(
-            if select_id.is_some() {
-                "skills.select"
-            } else if force_reload {
-                "skills.refresh"
-            } else {
-                "skills.list"
-            },
-            None,
-            &json!({"content":select_id}),
-        ),
-    )
+    let mut request = codex_request(
+        if select_id.is_some() {
+            "skills.select"
+        } else if force_reload {
+            "skills.refresh"
+        } else {
+            "skills.list"
+        },
+        None,
+        &json!({"content":select_id}),
+    );
+    request.expected_executor = binding.cloned();
+    runtime::codex::call(workspace, request)
 }
 
 pub(super) fn prepare(provider: &str, workspace: &str) -> Result<Prepared, String> {

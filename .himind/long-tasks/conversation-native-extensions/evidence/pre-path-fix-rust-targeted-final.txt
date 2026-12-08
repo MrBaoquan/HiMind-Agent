@@ -1,0 +1,123 @@
+Directory G:\.codex\worktrees\conversation-native-extensions\himind-agent
+Input diff hash ee2d6321fe240870d9934b5c1119204f9d7f5a24
+cargo test --locked --bin himind-agent --no-run
+   Compiling himind-agent v0.3.94 (G:\.codex\worktrees\conversation-native-extensions\himind-agent)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 3m 24s
+Exit code 0 | elapsed 00:03:25.3718988
+G:\HiMindAgentBuilds\conversation-native-extensions\slots\dev\target\debug\deps\himind_agent-cc89b5d0788e4607.exe session_service::conversation_skills::tests:: --test-threads=1 (2 matched)
+
+running 2 tests
+test session_service::conversation_skills::tests::package_version_scope_dependencies_and_content_are_rechecked ... ok
+test session_service::conversation_skills::tests::structured_guidance_body_is_omitted_from_the_codex_projection ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 4037 filtered out; finished in 0.08s
+
+Exit code 0 | elapsed 00:00:00.2703996
+G:\HiMindAgentBuilds\conversation-native-extensions\slots\dev\target\debug\deps\himind_agent-cc89b5d0788e4607.exe session_service::runtime::codex::tests::native_adapter_preserves_two_turns --test-threads=1 (1 matched)
+
+running 1 test
+test session_service::runtime::codex::tests::native_adapter_preserves_two_turns_and_never_interrupts_a_newer_turn_with_an_old_id ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 4038 filtered out; finished in 2.97s
+
+Exit code 0 | elapsed 00:00:04.2837068
+G:\HiMindAgentBuilds\conversation-native-extensions\slots\dev\target\debug\deps\himind_agent-cc89b5d0788e4607.exe session_service::runtime::codex_events::tests:: --test-threads=1 (10 matched)
+
+running 10 tests
+test session_service::runtime::codex_events::tests::active_snapshot_does_not_commit_partial_assistant_text_or_unfinished_tool_results ... ok
+test session_service::runtime::codex_events::tests::context_usage_records_latest_window_without_cumulative_or_private_fields ... ok
+test session_service::runtime::codex_events::tests::conversation_service_404_preserves_upstream_status_without_route_credentials ... ok
+test session_service::runtime::codex_events::tests::model_failure_projection_discards_urls_and_credentials ... ok
+test session_service::runtime::codex_events::tests::native_message_and_turn_times_match_live_history_and_preserve_legacy_replay ... ok
+test session_service::runtime::codex_events::tests::native_model_not_found_preserves_reason_without_inventing_http_status ... ok
+test session_service::runtime::codex_events::tests::notification_and_snapshot_events_have_identical_safe_identity_without_private_fields ... ok
+test session_service::runtime::codex_events::tests::only_explicit_image_modality_rejection_gets_recovery_code ... ok
+test session_service::runtime::codex_events::tests::user_image_events_keep_count_without_persisting_pixels ... ok
+test session_service::runtime::codex_events::tests::user_skill_events_keep_the_skill_token_without_persisting_its_path ... ok
+
+test result: ok. 10 passed; 0 failed; 0 ignored; 0 measured; 4029 filtered out; finished in 0.13s
+
+Exit code 0 | elapsed 00:00:01.1976545
+G:\HiMindAgentBuilds\conversation-native-extensions\slots\dev\target\debug\deps\himind_agent-cc89b5d0788e4607.exe session_service::runtime::claude::tests:: --test-threads=1 (7 matched)
+
+running 7 tests
+test session_service::runtime::claude::tests::lost_turn_closes_unknown_once_and_does_not_touch_a_new_turn_or_other_session ... ok
+test session_service::runtime::claude::tests::native_managed_files_read_and_replace ... ignored, requires real Claude Code authentication and model calls
+test session_service::runtime::claude::tests::native_managed_turns_stop_and_resume ... ignored, requires real Claude Code authentication and model calls
+test session_service::runtime::claude::tests::native_sessions_reject_legacy_file_grants_before_spawn_or_lease_acquisition ... ok
+test session_service::runtime::claude::tests::personal_claude_uses_one_pinned_workspace_free_native_session_for_two_turns ... ok
+test session_service::runtime::claude::tests::personal_owner_rejects_foreign_principal_file_grants_and_provider_drift_before_spawn ... ok
+test session_service::runtime::claude::tests::reconciliation_preserves_owned_work_and_closes_only_an_abandoned_turn ... ok
+
+test result: ok. 5 passed; 0 failed; 2 ignored; 0 measured; 4032 filtered out; finished in 3.05s
+
+Exit code 0 | elapsed 00:00:03.1111001
+zero tests for session_service::requests::tests::
+G:\HiMindAgentBuilds\conversation-native-extensions\slots\dev\target\debug\deps\himind_agent-cc89b5d0788e4607.exe session_service::workflow_artifacts::tests:: --test-threads=1 (2 matched)
+
+running 2 tests
+test session_service::workflow_artifacts::tests::document_preview_requires_matching_type_and_preserves_verified_bytes ... ok
+test session_service::workflow_artifacts::tests::previews_markdown_and_code_as_inert_text ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 4037 filtered out; finished in 0.00s
+
+Exit code 0 | elapsed 00:00:00.0499672
+G:\HiMindAgentBuilds\conversation-native-extensions\slots\dev\target\debug\deps\himind_agent-cc89b5d0788e4607.exe app::personal_im_chat::tests:: --test-threads=1 (3 matched)
+
+running 3 tests
+test app::personal_im_chat::tests::chat_surface_allows_only_embedded_main_and_settings_documents ... ok
+test app::personal_im_chat::tests::desktop_reads_only_the_owned_chat_and_projects_out_native_metadata ... ok
+test app::personal_im_chat::tests::pagination_cursors_and_send_receipts_are_scoped_to_one_session ... ok
+
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 4036 filtered out; finished in 0.18s
+
+Exit code 0 | elapsed 00:00:00.2392945
+G:\HiMindAgentBuilds\conversation-native-extensions\slots\dev\target\debug\deps\himind_agent-cc89b5d0788e4607.exe skill::codex::tests:: --test-threads=1 (4 matched)
+
+running 4 tests
+test skill::codex::tests::computes_codex_target_preview_when_no_config_exists ... ok
+test skill::codex::tests::rejects_unsafe_skill_id_on_uninstall ... ok
+test skill::codex::tests::renders_and_uninstalls_skill_tree ... ok
+test skill::codex::tests::workspace_receipt_cannot_be_uninstalled_from_another_workspace ... ok
+
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 4035 filtered out; finished in 0.06s
+
+Exit code 0 | elapsed 00:00:00.1112830
+G:\HiMindAgentBuilds\conversation-native-extensions\slots\dev\target\debug\deps\himind_agent-cc89b5d0788e4607.exe approval::policy::tests:: --test-threads=1 (24 matched)
+
+running 24 tests
+test approval::policy::tests::ai_connection_domain_is_local_owned_configuration ... ok
+test approval::policy::tests::approval_generation_is_stable_and_changes_with_contract ... ok
+test approval::policy::tests::business_and_filesystem_deletes_are_r3 ... ok
+test approval::policy::tests::fixed_extension_build_process_alias_is_local_r2 ... ok
+test approval::policy::tests::legacy_catalog_risk_aliases_map_to_unified_tiers ... ok
+test approval::policy::tests::mission_attempt_history_requires_r2_and_full_exact_target ... ok
+test approval::policy::tests::mission_attempt_history_target_rejects_forged_host_and_execution_authority ... ok
+test approval::policy::tests::mission_attempt_takeover_requires_r3_and_full_exact_target ... ok
+test approval::policy::tests::mission_attempt_takeover_target_rejects_forged_authority_and_invalid_identity ... ok
+test approval::policy::tests::mission_budget_extension_requires_r3_and_shows_the_requested_limits ... ok
+test approval::policy::tests::mission_follow_up_policy_requires_r3_and_displays_the_exact_request ... ok
+test approval::policy::tests::mission_follow_up_read_extension_approval_binds_every_field_inline_and_in_full_review ... ok
+test approval::policy::tests::mission_follow_up_read_extension_large_manifest_fits_with_maximum_batch_and_authorization ... ok
+test approval::policy::tests::mission_follow_up_review_keeps_full_large_objective_paths_checks_and_criteria ... ok
+test approval::policy::tests::mission_follow_up_review_manifest_fits_actual_approval_limit_at_maximum_task_count ... ok
+test approval::policy::tests::mission_follow_up_review_supports_real_ten_kib_payload_inline_without_truncation ... ok
+test approval::policy::tests::ordinary_writes_are_not_promoted_to_destructive ... ok
+test approval::policy::tests::pending_repair_cancellation_requires_r3_and_exact_validated_target ... ok
+test approval::policy::tests::plan_confirmation_target_fails_closed_when_full_scope_cannot_be_displayed ... ok
+test approval::policy::tests::plan_confirmation_target_shows_hash_tasks_and_exact_path_grants ... ok
+test approval::policy::tests::publish_and_admin_decisions_are_r3 ... ok
+test approval::policy::tests::relationship_replacements_and_detach_are_r3 ... ok
+test approval::policy::tests::target_description_prefers_explicit_target_or_id ... ok
+test approval::policy::tests::unknown_risk_vocabulary_fails_closed_at_r3 ... ok
+
+test result: ok. 24 passed; 0 failed; 0 ignored; 0 measured; 4015 filtered out; finished in 0.48s
+
+Exit code 0 | elapsed 00:00:00.7487838
+G:\HiMindAgentBuilds\conversation-native-extensions\slots\dev\target\debug\deps\himind_agent-cc89b5d0788e4607.exe capability::service::tests:: --test-threads=1 (75 matched)
+
+running 75 tests
+
+thread 'capability::service::tests::ai_client_capability_contract_is_frozen' (252264) has overflowed its stack
+test capability::service::tests::ai_client_capability_contract_is_frozen ... 
+Exit code -1073741571 | elapsed 00:00:00.0696468

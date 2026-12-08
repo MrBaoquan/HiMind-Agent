@@ -472,12 +472,20 @@ export const ManagedConversationTimeline = memo(function ManagedConversationTime
           {managedProviderNames[payload.from] || payload.from} → {managedProviderNames[payload.to] || payload.to}
         </div>;
       }
+      if (kind === 'skill.received') return <div key={sequence} className="workspace-conversations-feedback" role="status">
+        {payload.skills?.map(skill => <small key={skill.id}>
+          {skill.delivery === 'guidance' ? '指导已随消息接收' : '已接收原生技能引用'} · {skill.name}{skill.package ? ` · v${skill.package.version}` : ''}
+        </small>)}
+      </div>;
       if (kind === 'host.service.switched') return <p key={sequence} className="managed-turn-service">已更新本轮的 AI 服务连接</p>;
       if (kind === 'message.user') return <article key={sequence} data-sequence={sequence} className="user">
         <strong className="managed-message-author">你</strong>
         <div className="managed-user-bubble">
           <p className="managed-message-text">{linkedMessage(payload.content ?? '')}</p>
           {payload.image_count ? <small className="managed-message-attachment">包含 {payload.image_count} 张图片</small> : null}
+          {payload.skills?.map(skill => <small key={skill.id} className="managed-message-attachment">
+            {skill.delivery === 'guidance' ? '指导已随消息接收' : '已接收原生技能引用'} · {skill.name}{skill.package ? ` · v${skill.package.version}` : ''}
+          </small>)}
         </div>
         <MessageActions row={row} content={payload.content ?? ''} user onStage={payload.content ? stage : undefined}
           bookmarked={bookmarks?.includes(sequence)} onBookmark={onBookmark && (() => onBookmark(sequence))}

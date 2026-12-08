@@ -1,0 +1,12 @@
+{
+  "items": [
+    {
+      "run_id": "workflow_run_inv_1796662614481_83:1796662614484_274572",
+      "workflow_id": "com.himind.workflow.daily-work-log-report-acceptance",
+      "artifact_id": "work-log-report",
+      "name": "日报 · 2026-12-08",
+      "sha256": "f89703b1c4dea40408e57b040d92869c77966fc3cde6506ac2ce590d8f280b4e",
+      "updated_at": "1796662614"
+    }
+  ]
+}

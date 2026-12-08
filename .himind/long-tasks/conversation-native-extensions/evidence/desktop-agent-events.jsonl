@@ -1,0 +1,30 @@
+{"time":"16:42:16","timestamp":1796661736,"level":"info","message":"界面启动：version=0.3.94 profile=conversation-native-extensions port=18482 mode=independent provider=disabled webview_user_data_dir=G:\\HiMindAgentBuilds\\conversation-native-extensions\\desktop\\webview"}
+{"time":"16:42:16","timestamp":1796661736,"level":"info","message":"主窗口创建开始：data_directory=G:\\HiMindAgentBuilds\\conversation-native-extensions\\desktop\\webview"}
+{"time":"16:42:19","timestamp":1796661739,"level":"info","message":"主窗口对象创建成功"}
+{"time":"16:42:19","timestamp":1796661739,"level":"info","message":"Agent 已启动，本地服务: 127.0.0.1:18482"}
+{"time":"16:42:19","timestamp":1796661739,"level":"info","message":"托盘图标创建成功：mode=本机运行 port=18482"}
+{"time":"16:42:19","timestamp":1796661739,"level":"info","message":"界面页面加载：window=main event=Started url=http://tauri.localhost/"}
+{"time":"16:42:19","timestamp":1796661739,"level":"info","message":"界面页面加载：window=main event=Finished url=http://tauri.localhost/"}
+{"time":"16:42:20","timestamp":1796661740,"level":"info","message":"界面页面加载：window=approval-popup event=Started url=http://tauri.localhost/approval-popup.html"}
+{"time":"16:42:20","timestamp":1796661740,"level":"info","message":"界面页面加载：window=approval-popup event=Finished url=http://tauri.localhost/approval-popup.html"}
+{"time":"16:42:35","timestamp":1796661755,"level":"info","message":"主窗口页面在启动看门狗期限内完成加载"}
+{"time":"16:47:58","timestamp":1796662078,"level":"info","message":"等待审批: 受控操作审批：写入或合并某天的日志条目，按稳定 ID 幂等去重 (超时 30s)"}
+{"time":"16:47:58","timestamp":1796662078,"level":"info","message":"审批结果: 受控操作审批：写入或合并某天的日志条目，按稳定 ID 幂等去重 → 批准"}
+{"time":"16:47:59","timestamp":1796662079,"level":"info","message":"plugin capability broker: plugin=com.himind.work-log parent=work-log.entry.upsert child=workspace.registry.project.list result=allowed reason="}
+{"time":"16:47:59","timestamp":1796662079,"level":"info","message":"plugin capability broker: plugin=com.himind.work-log parent=work-log.entry.upsert child=workspace.registry.project.list result=allowed reason="}
+{"time":"16:50:59","timestamp":1796662259,"level":"info","message":"界面启动：version=0.3.94 profile=conversation-native-extensions port=18482 mode=independent provider=disabled webview_user_data_dir=G:\\HiMindAgentBuilds\\conversation-native-extensions\\desktop\\webview"}
+{"time":"16:50:59","timestamp":1796662259,"level":"info","message":"主窗口创建开始：data_directory=G:\\HiMindAgentBuilds\\conversation-native-extensions\\desktop\\webview"}
+{"time":"16:51:10","timestamp":1796662270,"level":"info","message":"主窗口对象创建成功"}
+{"time":"16:51:10","timestamp":1796662270,"level":"info","message":"Agent 已启动，本地服务: 127.0.0.1:18482"}
+{"time":"16:51:10","timestamp":1796662270,"level":"info","message":"托盘图标创建成功：mode=本机运行 port=18482"}
+{"time":"16:51:10","timestamp":1796662270,"level":"info","message":"界面页面加载：window=main event=Started url=http://tauri.localhost/"}
+{"time":"16:51:11","timestamp":1796662271,"level":"info","message":"界面页面加载：window=main event=Finished url=http://tauri.localhost/"}
+{"time":"16:51:19","timestamp":1796662279,"level":"info","message":"界面页面加载：window=approval-popup event=Started url=http://tauri.localhost/approval-popup.html"}
+{"time":"16:51:19","timestamp":1796662279,"level":"info","message":"界面页面加载：window=approval-popup event=Finished url=http://tauri.localhost/approval-popup.html"}
+{"time":"16:51:34","timestamp":1796662294,"level":"info","message":"主窗口页面在启动看门狗期限内完成加载"}
+{"time":"16:55:50","timestamp":1796662550,"level":"info","message":"界面页面加载：window=main event=Started url=http://tauri.localhost/"}
+{"time":"16:55:50","timestamp":1796662550,"level":"info","message":"界面页面加载：window=main event=Finished url=http://tauri.localhost/"}
+{"time":"16:55:54","timestamp":1796662554,"level":"info","message":"plugin capability broker: plugin=com.himind.work-log parent=work-log.material.collect child=workspace.session.sources result=failed reason=dispatch_error"}
+{"time":"16:56:50","timestamp":1796662610,"level":"info","message":"界面页面加载：window=main event=Started url=http://tauri.localhost/"}
+{"time":"16:56:51","timestamp":1796662611,"level":"info","message":"界面页面加载：window=main event=Finished url=http://tauri.localhost/"}
+{"time":"16:56:54","timestamp":1796662614,"level":"info","message":"plugin capability broker: plugin=com.himind.work-log parent=work-log.report.render child=workspace.registry.project.list result=allowed reason="}

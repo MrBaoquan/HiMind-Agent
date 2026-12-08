@@ -111,7 +111,7 @@ export type ManagedEvent = {
     runtime_provider?: ManagedProvider;
     provider_session_id?: string;
     occurred_at_ms?: number | null;
-    payload: { content?: string; label?: string; outcome?: string; request_id?: string; activity_id?: string; image_count?: number; review?: ManagedToolReview; artifact?: ManagedWorkflowArtifact; message_sequence?: number; from?: ManagedProvider; to?: ManagedProvider; failure?: ManagedTurnFailure; turn_duration_ms?: number };
+    payload: { content?: string; label?: string; outcome?: string; request_id?: string; activity_id?: string; image_count?: number; skills?: ManagedSkillDelivery[]; review?: ManagedToolReview; artifact?: ManagedWorkflowArtifact; message_sequence?: number; from?: ManagedProvider; to?: ManagedProvider; failure?: ManagedTurnFailure; turn_duration_ms?: number };
   };
 };
 export type ManagedPreview = {
@@ -226,7 +226,16 @@ export type WorkspaceGitDiff = { staged: string; unstaged: string; truncated: bo
 export type ManagedArtifactPreview = { kind: 'text' | 'markdown'; text: string }
   | { kind: 'image'; url: string } | { kind: 'pdf'; base64: string };
 export type WorkspaceTerminalPage = { cursor: number; reset: boolean; data: string; exit_code: number | null };
-export type ManagedSkillReference = { id: string; name: string; revision: string };
+type SkillPackage = { id: string; version: string };
+export type ManagedSkillReference = { id: string; name: string; revision: string; package?: SkillPackage; native_package?: SkillPackage };
+export type ManagedSkillDelivery = ManagedSkillReference & { delivery: 'native' | 'guidance'; evidence: string };
+export type SkillCatalogScope = {
+  workspace_root: string;
+  runtime_provider: string;
+  runtime_instance_id?: string;
+  session_id?: string;
+  execution_access?: string;
+};
 export type ManagedModel = { model: string; provider?: string | null; reasoning_effort?: string | null };
 export type ManagedModelOption = { id: string; label: string; provider?: string; model?: string; reasoning_efforts?: string[] };
 export type ManagedSettings = {
@@ -306,14 +315,24 @@ export type ManagedInboxItem = {
     native_model?: { model: string; reasoning_effort?: string | null } | null } | null;
   inbox_id: number; item_id: string; session_id: string; request_id: string; content: string; model_id?: string | null;
   editable: boolean; had_attachments?: boolean; image_count?: number; image_recoverable?: boolean;
-  file_references?: string[]; skill_references?: string[]; native_command?: 'compact' | 'acp' | null;
+  file_references?: string[]; skill_references?: string[]; skill_reference_details?: ManagedSkillReference[] | null; native_command?: 'compact' | 'acp' | null;
   command_error?: string | null; delivery_error?: string | null; execution_error?: string | null;
   state: 'queued' | 'dispatching' | 'accepted' | 'running' | 'completed' | 'failed' | 'canceled' | 'delivery_unknown';
   revision: number; turn_id?: string | null; steer_request_id?: string; created_at: number; updated_at: number;
 };
 export type ManagedFileGrant = { id: string; files: string[]; writable: boolean };
 export type ManagedImageGrant = { id: string; name: string; preview_url?: string; unavailable?: boolean };
-export type ManagedSkill = { id: string; name: string; display_name: string; description: string; scope: 'user' | 'repo' | 'system' | 'admin' };
+export type ConversationCapability = {
+  id: string; name: string; description: string; version: string; source: string;
+  revision: string; risk: string; approval_required: boolean; allowed: boolean; schema: unknown;
+};
+export type ConversationCapabilityReceipt = {
+  capability_id: string; version: string; source: string; request_id: string; state: 'executed'; result?: unknown; result_truncated?: boolean;
+};
+export type ManagedSkill = {
+  id: string; name: string; display_name: string; description: string; scope: 'user' | 'repo' | 'system' | 'admin';
+  delivery?: 'native' | 'guidance'; version?: string; source?: string; blocked_reason?: string | null;
+};
 export type ManagedRequestState = ManagedReceipt | { request: { request_id: string; operation?: string; state: string; payload: unknown }; admission?: ManagedReceipt | null; delivery?: string; recovery_message?: ManagedEvent | null };
 
 function call<T>(operation: string, input: Record<string, unknown>): Promise<T> {
@@ -437,8 +456,14 @@ export const managedSessions = {
   terminalResize: (terminal_id: string, rows: number, cols: number) =>
     call<{ accepted: boolean }>('terminal.resize', { terminal_id, rows, cols }),
   terminalClose: (terminal_id: string) => call<{ closed: boolean }>('terminal.close', { terminal_id }),
-  codexSkills: (workspace_root: string, forceReload = false) => call<ManagedSkill[]>(forceReload ? 'skills.refresh' : 'skills.list', { workspace_root, runtime_provider: 'personal.codex' }),
-  referenceSkill: (workspace_root: string, skill_id: string) => call<ManagedSkillReference>('skills.select', { workspace_root, skill_id, runtime_provider: 'personal.codex' }),
+  capabilities: ({ workspace_root, session_id }: SkillCatalogScope) =>
+    call<ConversationCapability[]>('capabilities.list', { workspace_root, session_id }),
+  invokeCapability: ({ workspace_root, session_id }: SkillCatalogScope, capability: ConversationCapability, request_id: string, args: Record<string, unknown>) =>
+    call<ConversationCapabilityReceipt>('capabilities.invoke', {
+      workspace_root, session_id, request_id, capability_id: capability.id, revision: capability.revision, arguments: args,
+    }),
+  skills: (scope: SkillCatalogScope, forceReload = false) => call<ManagedSkill[]>(forceReload ? 'skills.refresh' : 'skills.list', scope),
+  referenceSkill: (scope: SkillCatalogScope, skill_id: string) => call<ManagedSkillReference>('skills.select', { ...scope, skill_id }),
   answerQuestion: (session_id: string, request: ManagedQuestionRequest, answers: Record<string, string>) =>
     call<{ submitted: boolean }>('question.answer', { session_id, turn_id: request.turn_id, interaction_id: request.id, answers }),
   decideApproval: (session_id: string, request: ManagedQuestionRequest, decision: 'accept' | 'decline') =>

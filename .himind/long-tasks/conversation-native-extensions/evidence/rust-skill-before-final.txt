@@ -1,0 +1,9 @@
+G:/HiMindAgentBuilds/conversation-native-extensions/slots/dev/target/debug/deps/himind_agent-cc89b5d0788e4607.exe session_service::conversation_skills::tests:: --test-threads=1
+
+running 2 tests
+test session_service::conversation_skills::tests::package_version_scope_dependencies_and_content_are_rechecked ... ok
+test session_service::conversation_skills::tests::structured_guidance_body_is_omitted_from_the_codex_projection ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 4037 filtered out; finished in 0.05s
+
+Exit code 0

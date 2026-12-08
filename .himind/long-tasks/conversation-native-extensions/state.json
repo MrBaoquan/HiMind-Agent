@@ -1,0 +1,49 @@
+{
+  "task_id": "conversation-native-extensions",
+  "title": "HiMind 对话原生支持扩展体系",
+  "status": "done",
+  "round": 3,
+  "phase": "delivered",
+  "execution_owner": "source_client",
+  "native_goal_id": "01a25124-f97c-7da2-abc9-35e77035aa72",
+  "native_goal_state": "complete",
+  "capabilities": {
+    "native_goal": {
+      "kind": "codex",
+      "create": "create_goal",
+      "get": "get_goal",
+      "update": "update_goal"
+    },
+    "shell": true,
+    "background_job": true
+  },
+  "token_budget": null,
+  "rollback_point": "9dcb0d28f7664dfac7b24c60066c624d4b842f52",
+  "implementation_commit": "98e8c355afddc90f72941a15f387c55ab6d8c8ac",
+  "build_root": "G:/HiMindAgentBuilds/conversation-native-extensions",
+  "next_action": null,
+  "blockers": [],
+  "deferred_environment_checks": [
+    "Codex 真实模型和第二份日志需要可登录的 Codex 实例",
+    "个人桌面回接需要隔离的真实通道配对",
+    "完整日报流程需要主对话 AI 服务，并核对素材采集 HTTP 409",
+    "生产安装、合入和推送另行安排"
+  ],
+  "evidence": [
+    "acceptance.md",
+    "evidence/baseline.txt",
+    "evidence/verify-impact-final.txt",
+    "evidence/frontend-build-scope-final.txt",
+    "evidence/browser-native-extensions-scope-final.txt",
+    "evidence/result.json",
+    "evidence/frontend-regressions.txt",
+    "evidence/codex-native-preflight.txt",
+    "evidence/rust-targeted-final.txt",
+    "evidence/rust-personal-native.txt",
+    "evidence/mcp-stdio-work-log.json",
+    "evidence/desktop-build-scope-final.txt",
+    "evidence/desktop/claude-durable-readback.json",
+    "evidence/desktop/log-readback-claude-code.json",
+    "evidence/desktop/workflow-artifact-backlink.json"
+  ]
+}

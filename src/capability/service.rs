@@ -5194,6 +5194,14 @@ impl CapabilityGateway {
             .get(capability_id)
             .cloned()
             .ok_or_else(|| format!("capability not found: {capability_id}"))?;
+        if let Some(expected) = &context.expected_capability_revision {
+            if crate::session_service::conversation_capabilities::revision(
+                &registration.descriptor,
+            )? != *expected
+            {
+                return Err("SESSION_CAPABILITY_CHANGED".into());
+            }
+        }
         let plugin_snapshot = catalog.plugins.clone();
         trace.mark("registration");
         crate::capability::plugin::scheduler::check_cancelled()?;
@@ -8733,6 +8741,7 @@ impl CapabilityGateway {
                     parent_context.request_id, parent_capability, child_capability
                 );
                 child_context.record_agent_core_run = false;
+                child_context.expected_capability_revision = None;
                 child_context.approved_broker_write = None;
                 if let Some(write) = &approved_write {
                     if write.capability == child_capability && write.input == child_input {

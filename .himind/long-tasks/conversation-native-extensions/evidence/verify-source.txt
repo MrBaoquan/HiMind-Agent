@@ -1,0 +1,604 @@
+{
+  "schema": "himind.build-plan.v1",
+  "mode": "affected",
+  "read_only": true,
+  "root": "G:\\HiMindAgentBuilds\\conversation-native-extensions",
+  "slot": "G:\\HiMindAgentBuilds\\conversation-native-extensions\\slots\\dev\\target",
+  "source_hash": "c761d02c4f85b239cfe3a91ef581e2ae86a58d570b95c9d64ec542eb692b8192",
+  "impact": {
+    "rust": true,
+    "frontend": true,
+    "integration": true,
+    "full": true,
+    "selectors": [
+      "capability::service::",
+      "mcp::",
+      "session_history",
+      "session_service::",
+      "store::acp_sessions::"
+    ],
+    "bins": [],
+    "script_checks": [],
+    "reasons": [
+      {
+        "path": "frontend/src/components/PersonalImChat.tsx",
+        "reason": "Frontend inputs: TypeScript/build and UI checks.",
+        "selectors": []
+      },
+      {
+        "path": "frontend/src/main.tsx",
+        "reason": "Frontend inputs: TypeScript/build and UI checks.",
+        "selectors": []
+      },
+      {
+        "path": "frontend/src/pages/BuiltinAiPage.tsx",
+        "reason": "Frontend inputs: TypeScript/build and UI checks.",
+        "selectors": []
+      },
+      {
+        "path": "frontend/src/pages/BuiltinAiProjectConversations.tsx",
+        "reason": "Frontend inputs: TypeScript/build and UI checks.",
+        "selectors": []
+      },
+      {
+        "path": "frontend/src/pages/ConversationCapabilities.css",
+        "reason": "Frontend inputs: TypeScript/build and UI checks.",
+        "selectors": []
+      },
+      {
+        "path": "frontend/src/pages/ConversationCapabilities.tsx",
+        "reason": "Frontend inputs: TypeScript/build and UI checks.",
+        "selectors": []
+      },
+      {
+        "path": "frontend/src/pages/ConversationCommandMenu.tsx",
+        "reason": "Frontend inputs: TypeScript/build and UI checks.",
+        "selectors": []
+      },
+      {
+        "path": "frontend/src/pages/managedConversationModel.ts",
+        "reason": "Frontend inputs: TypeScript/build and UI checks.",
+        "selectors": []
+      },
+      {
+        "path": "frontend/src/pages/ManagedConversationTimeline.tsx",
+        "reason": "Frontend inputs: TypeScript/build and UI checks.",
+        "selectors": []
+      },
+      {
+        "path": "frontend/src/pages/managedConversationUiState.ts",
+        "reason": "Frontend inputs: TypeScript/build and UI checks.",
+        "selectors": []
+      },
+      {
+        "path": "frontend/src/pages/WorkspaceConversationPanel.tsx",
+        "reason": "Frontend inputs: TypeScript/build and UI checks.",
+        "selectors": []
+      },
+      {
+        "path": "frontend/src/services/managedSessions.ts",
+        "reason": "Frontend inputs: TypeScript/build and UI checks.",
+        "selectors": []
+      },
+      {
+        "path": "src/app/managed_sessions.rs",
+        "reason": "Unknown/shared input: conservatively expand to complete verification.",
+        "selectors": []
+      },
+      {
+        "path": "src/app/personal_im_chat.rs",
+        "reason": "Unknown/shared input: conservatively expand to complete verification.",
+        "selectors": []
+      },
+      {
+        "path": "src/capability/service.rs",
+        "reason": "Unknown/shared input: conservatively expand to complete verification.",
+        "selectors": []
+      },
+      {
+        "path": "src/capability/types.rs",
+        "reason": "Unknown/shared input: conservatively expand to complete verification.",
+        "selectors": []
+      },
+      {
+        "path": "src/session_service.rs",
+        "reason": "Session changes: adapters, service, persistence and public consumers.",
+        "selectors": [
+          "session_history",
+          "session_service::",
+          "store::acp_sessions::",
+          "mcp::",
+          "capability::service::"
+        ]
+      },
+      {
+        "path": "src/session_service/conversation_capabilities.rs",
+        "reason": "Session changes: adapters, service, persistence and public consumers.",
+        "selectors": [
+          "session_history",
+          "session_service::",
+          "store::acp_sessions::",
+          "mcp::",
+          "capability::service::"
+        ]
+      },
+      {
+        "path": "src/session_service/conversation_skills.rs",
+        "reason": "Session changes: adapters, service, persistence and public consumers.",
+        "selectors": [
+          "session_history",
+          "session_service::",
+          "store::acp_sessions::",
+          "mcp::",
+          "capability::service::"
+        ]
+      },
+      {
+        "path": "src/session_service/first_submission.rs",
+        "reason": "Session changes: adapters, service, persistence and public consumers.",
+        "selectors": [
+          "session_history",
+          "session_service::",
+          "store::acp_sessions::",
+          "mcp::",
+          "capability::service::"
+        ]
+      },
+      {
+        "path": "src/session_service/personal_chat.rs",
+        "reason": "Session changes: adapters, service, persistence and public consumers.",
+        "selectors": [
+          "session_history",
+          "session_service::",
+          "store::acp_sessions::",
+          "mcp::",
+          "capability::service::"
+        ]
+      },
+      {
+        "path": "src/session_service/provider.rs",
+        "reason": "Session changes: adapters, service, persistence and public consumers.",
+        "selectors": [
+          "session_history",
+          "session_service::",
+          "store::acp_sessions::",
+          "mcp::",
+          "capability::service::"
+        ]
+      },
+      {
+        "path": "src/session_service/query.rs",
+        "reason": "Session changes: adapters, service, persistence and public consumers.",
+        "selectors": [
+          "session_history",
+          "session_service::",
+          "store::acp_sessions::",
+          "mcp::",
+          "capability::service::"
+        ]
+      },
+      {
+        "path": "src/session_service/requests.rs",
+        "reason": "Session changes: adapters, service, persistence and public consumers.",
+        "selectors": [
+          "session_history",
+          "session_service::",
+          "store::acp_sessions::",
+          "mcp::",
+          "capability::service::"
+        ]
+      },
+      {
+        "path": "src/session_service/runtime/claude.rs",
+        "reason": "Session changes: adapters, service, persistence and public consumers.",
+        "selectors": [
+          "session_history",
+          "session_service::",
+          "store::acp_sessions::",
+          "mcp::",
+          "capability::service::"
+        ]
+      },
+      {
+        "path": "src/session_service/runtime/codex_events.rs",
+        "reason": "Session changes: adapters, service, persistence and public consumers.",
+        "selectors": [
+          "session_history",
+          "session_service::",
+          "store::acp_sessions::",
+          "mcp::",
+          "capability::service::"
+        ]
+      },
+      {
+        "path": "src/session_service/runtime/codex_skills.rs",
+        "reason": "Session changes: adapters, service, persistence and public consumers.",
+        "selectors": [
+          "session_history",
+          "session_service::",
+          "store::acp_sessions::",
+          "mcp::",
+          "capability::service::"
+        ]
+      },
+      {
+        "path": "src/session_service/runtime/codex.rs",
+        "reason": "Session changes: adapters, service, persistence and public consumers.",
+        "selectors": [
+          "session_history",
+          "session_service::",
+          "store::acp_sessions::",
+          "mcp::",
+          "capability::service::"
+        ]
+      },
+      {
+        "path": "src/session_service/switch_executor.rs",
+        "reason": "Session changes: adapters, service, persistence and public consumers.",
+        "selectors": [
+          "session_history",
+          "session_service::",
+          "store::acp_sessions::",
+          "mcp::",
+          "capability::service::"
+        ]
+      },
+      {
+        "path": "src/skill/codex.rs",
+        "reason": "Unknown/shared input: conservatively expand to complete verification.",
+        "selectors": []
+      },
+      {
+        "path": "src/skill/manifest.rs",
+        "reason": "Unknown/shared input: conservatively expand to complete verification.",
+        "selectors": []
+      },
+      {
+        "path": "src/skill/target.rs",
+        "reason": "Unknown/shared input: conservatively expand to complete verification.",
+        "selectors": []
+      }
+    ],
+    "changed": [
+      "frontend/src/components/PersonalImChat.tsx",
+      "frontend/src/main.tsx",
+      "frontend/src/pages/BuiltinAiPage.tsx",
+      "frontend/src/pages/BuiltinAiProjectConversations.tsx",
+      "frontend/src/pages/ConversationCapabilities.css",
+      "frontend/src/pages/ConversationCapabilities.tsx",
+      "frontend/src/pages/ConversationCommandMenu.tsx",
+      "frontend/src/pages/managedConversationModel.ts",
+      "frontend/src/pages/ManagedConversationTimeline.tsx",
+      "frontend/src/pages/managedConversationUiState.ts",
+      "frontend/src/pages/WorkspaceConversationPanel.tsx",
+      "frontend/src/services/managedSessions.ts",
+      "src/app/managed_sessions.rs",
+      "src/app/personal_im_chat.rs",
+      "src/capability/service.rs",
+      "src/capability/types.rs",
+      "src/session_service.rs",
+      "src/session_service/conversation_capabilities.rs",
+      "src/session_service/conversation_skills.rs",
+      "src/session_service/first_submission.rs",
+      "src/session_service/personal_chat.rs",
+      "src/session_service/provider.rs",
+      "src/session_service/query.rs",
+      "src/session_service/requests.rs",
+      "src/session_service/runtime/claude.rs",
+      "src/session_service/runtime/codex_events.rs",
+      "src/session_service/runtime/codex_skills.rs",
+      "src/session_service/runtime/codex.rs",
+      "src/session_service/switch_executor.rs",
+      "src/skill/codex.rs",
+      "src/skill/manifest.rs",
+      "src/skill/target.rs"
+    ]
+  },
+  "plan": {
+    "baseline": "9dcb0d28f7664dfac7b24c60066c624d4b842f52",
+    "baseline_kind": "git-ref",
+    "impact": {
+      "rust": true,
+      "frontend": true,
+      "integration": true,
+      "full": true,
+      "selectors": [
+        "capability::service::",
+        "mcp::",
+        "session_history",
+        "session_service::",
+        "store::acp_sessions::"
+      ],
+      "bins": [],
+      "script_checks": [],
+      "reasons": [
+        {
+          "path": "frontend/src/components/PersonalImChat.tsx",
+          "reason": "Frontend inputs: TypeScript/build and UI checks.",
+          "selectors": []
+        },
+        {
+          "path": "frontend/src/main.tsx",
+          "reason": "Frontend inputs: TypeScript/build and UI checks.",
+          "selectors": []
+        },
+        {
+          "path": "frontend/src/pages/BuiltinAiPage.tsx",
+          "reason": "Frontend inputs: TypeScript/build and UI checks.",
+          "selectors": []
+        },
+        {
+          "path": "frontend/src/pages/BuiltinAiProjectConversations.tsx",
+          "reason": "Frontend inputs: TypeScript/build and UI checks.",
+          "selectors": []
+        },
+        {
+          "path": "frontend/src/pages/ConversationCapabilities.css",
+          "reason": "Frontend inputs: TypeScript/build and UI checks.",
+          "selectors": []
+        },
+        {
+          "path": "frontend/src/pages/ConversationCapabilities.tsx",
+          "reason": "Frontend inputs: TypeScript/build and UI checks.",
+          "selectors": []
+        },
+        {
+          "path": "frontend/src/pages/ConversationCommandMenu.tsx",
+          "reason": "Frontend inputs: TypeScript/build and UI checks.",
+          "selectors": []
+        },
+        {
+          "path": "frontend/src/pages/managedConversationModel.ts",
+          "reason": "Frontend inputs: TypeScript/build and UI checks.",
+          "selectors": []
+        },
+        {
+          "path": "frontend/src/pages/ManagedConversationTimeline.tsx",
+          "reason": "Frontend inputs: TypeScript/build and UI checks.",
+          "selectors": []
+        },
+        {
+          "path": "frontend/src/pages/managedConversationUiState.ts",
+          "reason": "Frontend inputs: TypeScript/build and UI checks.",
+          "selectors": []
+        },
+        {
+          "path": "frontend/src/pages/WorkspaceConversationPanel.tsx",
+          "reason": "Frontend inputs: TypeScript/build and UI checks.",
+          "selectors": []
+        },
+        {
+          "path": "frontend/src/services/managedSessions.ts",
+          "reason": "Frontend inputs: TypeScript/build and UI checks.",
+          "selectors": []
+        },
+        {
+          "path": "src/app/managed_sessions.rs",
+          "reason": "Unknown/shared input: conservatively expand to complete verification.",
+          "selectors": []
+        },
+        {
+          "path": "src/app/personal_im_chat.rs",
+          "reason": "Unknown/shared input: conservatively expand to complete verification.",
+          "selectors": []
+        },
+        {
+          "path": "src/capability/service.rs",
+          "reason": "Unknown/shared input: conservatively expand to complete verification.",
+          "selectors": []
+        },
+        {
+          "path": "src/capability/types.rs",
+          "reason": "Unknown/shared input: conservatively expand to complete verification.",
+          "selectors": []
+        },
+        {
+          "path": "src/session_service.rs",
+          "reason": "Session changes: adapters, service, persistence and public consumers.",
+          "selectors": [
+            "session_history",
+            "session_service::",
+            "store::acp_sessions::",
+            "mcp::",
+            "capability::service::"
+          ]
+        },
+        {
+          "path": "src/session_service/conversation_capabilities.rs",
+          "reason": "Session changes: adapters, service, persistence and public consumers.",
+          "selectors": [
+            "session_history",
+            "session_service::",
+            "store::acp_sessions::",
+            "mcp::",
+            "capability::service::"
+          ]
+        },
+        {
+          "path": "src/session_service/conversation_skills.rs",
+          "reason": "Session changes: adapters, service, persistence and public consumers.",
+          "selectors": [
+            "session_history",
+            "session_service::",
+            "store::acp_sessions::",
+            "mcp::",
+            "capability::service::"
+          ]
+        },
+        {
+          "path": "src/session_service/first_submission.rs",
+          "reason": "Session changes: adapters, service, persistence and public consumers.",
+          "selectors": [
+            "session_history",
+            "session_service::",
+            "store::acp_sessions::",
+            "mcp::",
+            "capability::service::"
+          ]
+        },
+        {
+          "path": "src/session_service/personal_chat.rs",
+          "reason": "Session changes: adapters, service, persistence and public consumers.",
+          "selectors": [
+            "session_history",
+            "session_service::",
+            "store::acp_sessions::",
+            "mcp::",
+            "capability::service::"
+          ]
+        },
+        {
+          "path": "src/session_service/provider.rs",
+          "reason": "Session changes: adapters, service, persistence and public consumers.",
+          "selectors": [
+            "session_history",
+            "session_service::",
+            "store::acp_sessions::",
+            "mcp::",
+            "capability::service::"
+          ]
+        },
+        {
+          "path": "src/session_service/query.rs",
+          "reason": "Session changes: adapters, service, persistence and public consumers.",
+          "selectors": [
+            "session_history",
+            "session_service::",
+            "store::acp_sessions::",
+            "mcp::",
+            "capability::service::"
+          ]
+        },
+        {
+          "path": "src/session_service/requests.rs",
+          "reason": "Session changes: adapters, service, persistence and public consumers.",
+          "selectors": [
+            "session_history",
+            "session_service::",
+            "store::acp_sessions::",
+            "mcp::",
+            "capability::service::"
+          ]
+        },
+        {
+          "path": "src/session_service/runtime/claude.rs",
+          "reason": "Session changes: adapters, service, persistence and public consumers.",
+          "selectors": [
+            "session_history",
+            "session_service::",
+            "store::acp_sessions::",
+            "mcp::",
+            "capability::service::"
+          ]
+        },
+        {
+          "path": "src/session_service/runtime/codex_events.rs",
+          "reason": "Session changes: adapters, service, persistence and public consumers.",
+          "selectors": [
+            "session_history",
+            "session_service::",
+            "store::acp_sessions::",
+            "mcp::",
+            "capability::service::"
+          ]
+        },
+        {
+          "path": "src/session_service/runtime/codex_skills.rs",
+          "reason": "Session changes: adapters, service, persistence and public consumers.",
+          "selectors": [
+            "session_history",
+            "session_service::",
+            "store::acp_sessions::",
+            "mcp::",
+            "capability::service::"
+          ]
+        },
+        {
+          "path": "src/session_service/runtime/codex.rs",
+          "reason": "Session changes: adapters, service, persistence and public consumers.",
+          "selectors": [
+            "session_history",
+            "session_service::",
+            "store::acp_sessions::",
+            "mcp::",
+            "capability::service::"
+          ]
+        },
+        {
+          "path": "src/session_service/switch_executor.rs",
+          "reason": "Session changes: adapters, service, persistence and public consumers.",
+          "selectors": [
+            "session_history",
+            "session_service::",
+            "store::acp_sessions::",
+            "mcp::",
+            "capability::service::"
+          ]
+        },
+        {
+          "path": "src/skill/codex.rs",
+          "reason": "Unknown/shared input: conservatively expand to complete verification.",
+          "selectors": []
+        },
+        {
+          "path": "src/skill/manifest.rs",
+          "reason": "Unknown/shared input: conservatively expand to complete verification.",
+          "selectors": []
+        },
+        {
+          "path": "src/skill/target.rs",
+          "reason": "Unknown/shared input: conservatively expand to complete verification.",
+          "selectors": []
+        }
+      ],
+      "changed": [
+        "frontend/src/components/PersonalImChat.tsx",
+        "frontend/src/main.tsx",
+        "frontend/src/pages/BuiltinAiPage.tsx",
+        "frontend/src/pages/BuiltinAiProjectConversations.tsx",
+        "frontend/src/pages/ConversationCapabilities.css",
+        "frontend/src/pages/ConversationCapabilities.tsx",
+        "frontend/src/pages/ConversationCommandMenu.tsx",
+        "frontend/src/pages/managedConversationModel.ts",
+        "frontend/src/pages/ManagedConversationTimeline.tsx",
+        "frontend/src/pages/managedConversationUiState.ts",
+        "frontend/src/pages/WorkspaceConversationPanel.tsx",
+        "frontend/src/services/managedSessions.ts",
+        "src/app/managed_sessions.rs",
+        "src/app/personal_im_chat.rs",
+        "src/capability/service.rs",
+        "src/capability/types.rs",
+        "src/session_service.rs",
+        "src/session_service/conversation_capabilities.rs",
+        "src/session_service/conversation_skills.rs",
+        "src/session_service/first_submission.rs",
+        "src/session_service/personal_chat.rs",
+        "src/session_service/provider.rs",
+        "src/session_service/query.rs",
+        "src/session_service/requests.rs",
+        "src/session_service/runtime/claude.rs",
+        "src/session_service/runtime/codex_events.rs",
+        "src/session_service/runtime/codex_skills.rs",
+        "src/session_service/runtime/codex.rs",
+        "src/session_service/switch_executor.rs",
+        "src/skill/codex.rs",
+        "src/skill/manifest.rs",
+        "src/skill/target.rs"
+      ]
+    },
+    "coverage": "affected-only",
+    "full_tests_required": true,
+    "frontend": true,
+    "rust": true,
+    "integration": true,
+    "script_checks": [],
+    "artifact_build": false
+  },
+  "steps": [
+    "frontend dependencies/build/checks",
+    "Rust check/selected tests (toolchain change may widen)",
+    "VS Code integration"
+  ],
+  "fallback": "Unknown changes widen verification; missing or modified receipts/outputs execute again."
+}
+Exit code 0

@@ -1,0 +1,19 @@
+
+> check:managed-conversation-browser
+> node scripts/check-managed-conversation.browser.mjs
+
+node:internal/modules/run_main:123
+    triggerUncaughtException(
+    ^
+
+locator.waitFor: Timeout 30000ms exceeded.
+Call log:
+  - waiting for getByText('连接中断，结果未知。') to be visible
+
+    at G:\HiMindAgentBuilds\conversation-native-extensions\frontend-baseline\frontend\scripts\check-managed-conversation.browser.mjs:118:63 {
+  log: [ "  - waiting for getByText('连接中断，结果未知。') to be visible" ],
+  name: 'TimeoutError'
+}
+
+Node.js v22.18.0
+Exit code 1

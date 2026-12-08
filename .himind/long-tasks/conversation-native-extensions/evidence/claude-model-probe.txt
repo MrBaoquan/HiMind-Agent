@@ -1,0 +1,5 @@
+claude --print (isolated scratch, text-only)
+Error: Invalid MCP configuration:
+MCP config file not found: G:\HiMindAgentBuilds\conversation-native-extensions\executor-preflight\{mcpServers:{}}
+MCP config file not found: G:\HiMindAgentBuilds\conversation-native-extensions\executor-preflight\This is an isolated HiMind acceptance test. Reply with exactly HIMIND_CLAUDE_READY.
+Exit code 1

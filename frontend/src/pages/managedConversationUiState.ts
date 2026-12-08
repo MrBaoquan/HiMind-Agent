@@ -175,7 +175,14 @@ function parseDraftSkills(item: unknown): ManagedSkillReference[] | null {
     if (!isRecord(reference) || typeof reference.name !== 'string' || !/^[A-Za-z][A-Za-z0-9_.:-]{0,159}$/.test(reference.name)
       || typeof reference.id !== 'string' || !/^[a-f0-9]{64}$/.test(reference.id)
       || typeof reference.revision !== 'string' || !/^[a-f0-9]{64}$/.test(reference.revision)) return [];
-    return [{ name: reference.name, id: reference.id, revision: reference.revision }];
+    if (reference.package != null && reference.native_package != null) return [];
+    const pkg = reference.package ?? reference.native_package;
+    if (pkg != null && (!isRecord(pkg) || typeof pkg.id !== 'string' || typeof pkg.version !== 'string'
+      || !/^[\w.-]{1,128}$/.test(pkg.id) || !/^[\w.+-]{1,128}$/.test(pkg.version))) return [];
+    const packageRef = isRecord(pkg) && typeof pkg.id === 'string' && typeof pkg.version === 'string'
+      ? { id: pkg.id, version: pkg.version } : undefined;
+    return [{ name: reference.name, id: reference.id, revision: reference.revision,
+      ...(packageRef ? reference.native_package ? { native_package: packageRef } : { package: packageRef } : {}) }];
   });
   return entries.length ? entries : null;
 }

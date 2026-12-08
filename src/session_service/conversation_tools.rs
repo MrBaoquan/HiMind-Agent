@@ -134,15 +134,20 @@ fn project_skills(workspace: &str, native: Option<&[codex_skills::Skill]>) -> Ve
             .parent()
             .filter(|parent| {
                 parent.parent().is_some_and(|path| {
-                    crate::workspace_registry::paths_equal(
+                    super::conversation_skills::same_projection_path(
                         &path.to_string_lossy(),
                         &projection_root.to_string_lossy(),
                     )
                 })
             })
-            .and_then(|parent| parent.file_name())
-            .and_then(|name| name.to_str())
-            .and_then(|id| lock.as_ref()?.skills.get_key_value(id));
+            .and_then(|folder| {
+                let receipt = crate::skill::codex::read_receipt(folder).ok()?;
+                let (id, entry) = lock.as_ref()?.skills.get_key_value(&receipt.skill_id)?;
+                (receipt.client == "codex"
+                    && receipt.agent_profile == crate::store::paths::profile_name()
+                    && entry.version == receipt.version)
+                    .then_some((id, entry))
+            });
         if let Some((id, _)) = projected {
             matched.insert(id.clone());
         }

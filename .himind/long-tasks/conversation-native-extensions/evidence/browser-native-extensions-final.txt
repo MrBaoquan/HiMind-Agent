@@ -1,0 +1,5 @@
+node scripts/check-conversation-native-extensions.browser.mjs
+SERVICE_UI_RUNTIME_DIRECTORY=G:\HiMindAgentBuilds\conversation-native-extensions\browser\c-C6ybQC
+01:00:24 [vite] (client) [optimizer] bundling dependencies...
+{"evidence":"G:\\HiMindAgentBuilds\\conversation-native-extensions\\browser\\c-C6ybQC","cases":10}
+Exit code 0

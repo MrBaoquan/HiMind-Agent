@@ -1,0 +1,63 @@
+.conversation-capabilities {
+  width: min(600px, calc(100vw - 24px));
+  max-height: min(660px, calc(100vh - 24px));
+  padding: 16px;
+  overflow: auto;
+}
+
+.conversation-capabilities > header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.conversation-capabilities > .segmented-control,
+.conversation-capabilities > input {
+  margin-top: 12px;
+}
+
+.conversation-capabilities > input,
+.conversation-capabilities textarea {
+  width: 100%;
+}
+
+.conversation-capabilities textarea {
+  display: block;
+  margin-block: 6px;
+  font: inherit;
+}
+
+.conversation-capability-results {
+  display: grid;
+  gap: 4px;
+  margin-top: 10px;
+}
+
+.conversation-capability-results button {
+  display: grid;
+  gap: 4px;
+  width: 100%;
+  min-height: 44px;
+  padding: 8px 10px;
+  text-align: start;
+  color: inherit;
+  background: transparent;
+  border: 1px solid transparent;
+  border-radius: 8px;
+}
+
+.conversation-capability-results button:not(:disabled):hover {
+  border-color: var(--border);
+}
+
+.conversation-capability-results button:disabled {
+  opacity: .65;
+}
+
+.conversation-capabilities pre {
+  max-height: 240px;
+  overflow: auto;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}

@@ -1,0 +1,13 @@
+{
+  "id": "com.himind.workflow.daily-work-log-collect-acceptance",
+  "name": "每日工作日志（采集验收）",
+  "version": "0.10.7",
+  "previous_version": "",
+  "enabled": true,
+  "package_digest": "c607455784b3aeca40f58279d73177c67faa41c7e5488706e69bd58562332b6b",
+  "source": "\\\\?\\G:\\HiMindAgentBuilds\\conversation-native-extensions\\desktop\\package\\workflows\\daily-work-log-collect-acceptance",
+  "installed_at": "1796662444",
+  "updated_at": "1796662444",
+  "steps": 1,
+  "artifacts": 1
+}

@@ -4,6 +4,7 @@ export type WorkflowViewContext = {
   runWorkflowFilter: string; runStatusFilter: string; libraryQuery: string;
   libraryStatus: 'all' | 'enabled' | 'disabled'; scrollTop: number;
   paneScroll?: Partial<Record<'details' | 'body' | 'list', number>>;
+  conversationWorkflow?: { id: string; digest: string; workspace: string };
 };
 export function workflowLibraryContext(): WorkflowViewContext {
   return { view: 'library', runId: '', workflowId: '', detailRequested: false, runWorkflowFilter: 'all', runStatusFilter: 'all', libraryQuery: '', libraryStatus: 'all', scrollTop: 0 };
