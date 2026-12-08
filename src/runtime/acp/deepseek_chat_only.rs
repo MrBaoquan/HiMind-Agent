@@ -13,7 +13,12 @@ use std::{
 
 pub(crate) const POLICY_VERSION: u16 = 1;
 const POLICY: &[u8] = include_bytes!("../../session_service/runtime/deepseek_chat_only.mjs");
-const VERIFIED_ASAR: &str = "5ec8acd9e72b93b6680c953c1be44a729fd3a5170e472e8025690a1713d20f69";
+const VERIFIED_ASARS: &[&str] = &[
+    "5ec8acd9e72b93b6680c953c1be44a729fd3a5170e472e8025690a1713d20f69",
+    // DeepSeek Harness 0.2.2-rc.5, verified against the signed installer.
+    "83056cd15d2bd3d42c076362dfb07d2c4b920d579f1c374680dd34bbf2a2877d",
+];
+pub(crate) const HARNESS_UNVERIFIED: &str = "DEEPSEEK_CHAT_ONLY_HARNESS_UNVERIFIED";
 const DISABLED: &[&str] = &[
     "tool-executor-native",
     "tool-executor-ptc",
@@ -117,6 +122,14 @@ pub(crate) fn policy_hash() -> String {
     format!("{:x}", Sha256::digest(POLICY))
 }
 
+pub(crate) fn require_verified_harness(installation: &Installation) -> Result<(), String> {
+    let digest = file_hash(installation.asar_path())?;
+    if !VERIFIED_ASARS.contains(&digest.as_str()) {
+        return Err(HARNESS_UNVERIFIED.into());
+    }
+    Ok(())
+}
+
 pub(crate) fn prepare(
     installation: &Installation,
     workspace: &Path,
@@ -127,9 +140,7 @@ pub(crate) fn prepare(
     if version != POLICY_VERSION || expected_policy != hash {
         return Err("DEEPSEEK_CHAT_ONLY_POLICY_MISMATCH".into());
     }
-    if file_hash(installation.asar_path())? != VERIFIED_ASAR {
-        return Err("DEEPSEEK_CHAT_ONLY_HARNESS_UNVERIFIED".into());
-    }
+    require_verified_harness(installation)?;
     let source = crate::app::ai_provider_import::deepseek_harness::launch_source()
         .map_err(|_| "DEEPSEEK_HARNESS_SOURCE_UNAVAILABLE")?
         .ok_or("DEEPSEEK_CHAT_ONLY_MODEL_SOURCE_REQUIRED")?;

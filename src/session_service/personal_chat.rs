@@ -73,6 +73,8 @@ pub(crate) fn execution_provider_choices() -> Vec<Value> {
 
 fn require_create_prerequisites(provider_id: &str) -> Result<(), String> {
     if provider_id == super::runtime::deepseek_harness::PROVIDER {
+        let installation = crate::runtime::acp::deepseek_harness::Installation::discover()?;
+        crate::runtime::acp::deepseek_chat_only::require_verified_harness(&installation)?;
         crate::app::ai_provider_import::deepseek_harness::require_registered_source()?;
     }
     Ok(())

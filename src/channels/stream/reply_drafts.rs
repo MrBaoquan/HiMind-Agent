@@ -345,7 +345,12 @@ pub(super) fn process(
                 "manual_review"
             }
             .into();
-            draft.reason = "暂时无法建立会话，请人工处理。".into();
+            draft.reason = if error == deepseek_chat_only::HARNESS_UNVERIFIED {
+                "当前 DeepSeek Harness 版本尚未通过仅聊天模式验证，请使用受支持版本后重新试跑。"
+            } else {
+                "暂时无法建立会话，请人工处理。"
+            }
+            .into();
             save(&target.path, &draft)?;
             return Ok(draft.state != "needs_reconciliation");
         }
