@@ -63,9 +63,13 @@ async function singleFocus(search) {
   await page.keyboard.press('Shift+Tab');
   await page.keyboard.press('Tab');
   assert.equal(await search.evaluate(input => input === document.activeElement), true);
-  return search.evaluate(input => {
+  return search.evaluate(async input => {
+    // Read after the focus transition so a transparent, zero-spread frame
+    // during animation cannot satisfy the visible-ring assertion.
+    const wrapper = input.closest('.extension-search-control');
+    await Promise.all(wrapper.getAnimations().map(animation => animation.finished.catch(() => {})));
     const inner = getComputedStyle(input);
-    const outer = getComputedStyle(input.closest('.extension-search-control'));
+    const outer = getComputedStyle(wrapper);
     return { outline: inner.outlineStyle, shadow: inner.boxShadow, outer: outer.boxShadow };
   });
 }
@@ -86,7 +90,8 @@ function contained(area, label) {
 function focusedOnce(value) {
   assert.equal(value.outline, 'none');
   assert.equal(value.shadow, 'none');
-  assert.notEqual(value.outer, 'none');
+  assert.match(value.outer, /\) 0px 0px 0px 2px$/);
+  assert.ok(!value.outer.includes('rgba(0, 0, 0, 0)'), 'Outer focus ring is visible');
 }
 
 try {
