@@ -1441,6 +1441,7 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
     let eventFailures = 0;
     let statusFailures = 0;
     let dirty = false;
+    let waitingForPreviewTurn = false;
     let unlisten: (() => void) | undefined;
     let stopPreview: (() => void) | undefined;
     let previewTimer: ReturnType<typeof setTimeout> | undefined;
@@ -1510,7 +1511,16 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
     function wakePreview() {
       if (cancelled || !activeRef.current || document.hidden || historyMode.current.past) return;
       previewDirty = true;
-      if (!previewReading && previewTimer === undefined) previewTimer = setTimeout(readPreview, livePreview ? 30 : 0);
+      // The preview can arrive before the persisted turn. Give the cursor
+      // read priority even if another read is about to finish.
+      if (!activeTurn && !waitingForPreviewTurn && !eventFailures) {
+        waitingForPreviewTurn = true;
+        if (!readingNow) schedule(0);
+      }
+      if (!previewReading && previewTimer === undefined) {
+        const continuing = activeTurn && livePreview?.value.turn_id === activeTurn;
+        previewTimer = setTimeout(readPreview, continuing ? 30 : 0);
+      }
     }
     async function readPreview() {
       previewTimer = undefined;
@@ -1579,6 +1589,7 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
       const refreshStatus = dirty;
       const observedPreviewRevision = previewRevision;
       dirty = false;
+      waitingForPreviewTurn = false;
       let delay = 5000;
       let statusRetry = false;
       try {
@@ -1706,6 +1717,7 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
       } finally {
         readingNow = false;
         if (eventFailures) schedule(delay);
+        else if (waitingForPreviewTurn && !activeTurn) schedule(0);
         else if (dirty) schedule(60);
         else if (statusRetry) {
           dirty = true;
