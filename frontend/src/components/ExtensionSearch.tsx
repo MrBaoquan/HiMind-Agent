@@ -33,16 +33,18 @@ export function matchesExtensionSearch(query: string, ...values: Array<string | 
   return values.filter(Boolean).join(' ').toLocaleLowerCase().includes(query.trim().toLocaleLowerCase());
 }
 
-export function ExtensionSearch({ query, onQueryChange, label }: {
+export function ExtensionSearch({ query, onQueryChange, label, placeholder = '搜索名称、ID 或用途', initialFocus }: {
   query: string;
   onQueryChange: (query: string) => void;
   label: string;
+  placeholder?: string;
+  initialFocus?: boolean;
 }) {
   const inputRef = useRef<HTMLInputElement>(null);
   const clear = () => { onQueryChange(''); inputRef.current?.focus(); };
   return <div className="extension-search-control" role="search" aria-label={label}>
     <Search size={15} aria-hidden="true" />
-    <input ref={inputRef} type="search" aria-label={label} placeholder="搜索名称、ID 或用途" value={query}
+    <input ref={inputRef} type="search" aria-label={label} placeholder={placeholder} value={query} data-initial-focus={initialFocus || undefined}
       onChange={event => onQueryChange(event.target.value)}
       onKeyDown={event => { if (event.key === 'Escape' && !event.nativeEvent.isComposing && query) { event.preventDefault(); event.stopPropagation(); clear(); } }} />
     <button type="button" className="extension-search-clear" aria-label="清空搜索" title="清空搜索" disabled={!query} onClick={clear}><X size={14} aria-hidden="true" /></button>

@@ -16,6 +16,7 @@ export type RunTimelineStep = {
   executionMode: string;
   /** 执行该步骤的角色；空串表示未声明。 */
   roleId: string;
+  roleName?: string;
   /** 这一步实际用的 runtime provider；空串表示未上报。 */
   runtimeProvider: string;
   /** 这一步实际用的模型别名；空串表示没有调用模型。 */
@@ -290,6 +291,7 @@ export function buildRunTimeline(snapshot: WorkflowRunSnapshot, nowMs: number): 
       capabilityId: node.capabilityId || '',
       executionMode: node.executionMode || '',
       roleId: node.roleId || '',
+      roleName: node.roleName,
       runtimeProvider: runtimeStep?.runtime_provider || '',
       model: runtimeStep?.model || '',
       delegate: node.delegate,

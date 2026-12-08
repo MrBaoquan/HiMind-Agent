@@ -30,7 +30,7 @@ export function WorkflowSplitView({ children, detailRequested, onReturnToList, s
     <SecondarySidebarPortal region={sidebarRegion!}>
       {navigationHeader}
       <div className="region-object-list" onClickCapture={event => {
-        if (event.target instanceof Element && event.target.closest('.workflow-list-item > button:first-child,.schedule-list-item > button:first-child,.workflow-run-list > button,.card-header button')) sidebar?.close();
+        if (event.target instanceof Element && event.target.closest('.workflow-list-item > button:first-child,.workflow-list-issue,.schedule-list-item > button:first-child,.workflow-run-list > button,.card-header button')) sidebar?.close();
       }}>{children[0]}</div>
     </SecondarySidebarPortal>
     <div className="region-object-content">{children[1]}</div>

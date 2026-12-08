@@ -39,11 +39,15 @@ const fixtureProjectName = contextStress ? '项目看板 · 跨团队交付与�
 type Backend = { sessions: ManagedSession[]; events: ManagedEvent[]; receipts: Record<string, ManagedReceipt>; interrupted: string[]; inbox?: ManagedInboxItem[]; pauses?: Record<string, string>; executionAccess?: Record<string, string>; runtimeInstances?: Record<string, string>; organization?: Record<string, { title?: string; pinned?: boolean; archived?: boolean; deleted?: boolean; completed?: boolean; updated_at?: string }>; sideChats?: Record<string, string>; branches?: Record<string, string> };
 const backend: Backend = JSON.parse(localStorage.getItem(storage) || 'null') || { sessions: [], events: [], receipts: {}, interrupted: [] };
 const previews = new Map<string, ManagedPreview>();
+const uiPolishSample = new URLSearchParams(location.search).has('ui-polish');
 if (new URLSearchParams(location.search).has('native-extensions')) {
   const portable = { id: '1'.repeat(64), name: 'work-log', display_name: '工作日志助手', description: '将对话整理为工作日志',
     scope: 'admin', source: 'HiMind Skill Store', version: '0.9.2', delivery: 'guidance' } as const;
   const native = { ...portable, id: '2'.repeat(64), display_name: '原生同名技能', scope: 'repo', source: '项目原生目录', delivery: 'native' } as const;
-  managedSessions.skills = async scope => scope.runtime_provider === 'personal.codex' ? [native, portable] : [portable];
+  managedSessions.skills = async scope => uiPolishSample
+    ? Array.from({ length: 24 }, (_, index) => ({ ...portable, id: String(index + 4).padStart(64, '0'),
+      display_name: index ? `项目技能 ${index}` : '长技能名称'.repeat(25), description: 'C:/fixture/' + 'long-project-path-'.repeat(25) }))
+    : scope.runtime_provider === 'personal.codex' ? [native, portable] : [portable];
   managedSessions.referenceSkill = async (_, id) => ({ id, name: 'work-log', revision: '3'.repeat(64),
     ...(id === portable.id ? { package: { id: 'com.himind.skill.work-log', version: '0.9.2' } } : {}) });
   const source = 'plugin:com.himind.work-log';
@@ -62,9 +66,11 @@ const rejected = new Set<string>();
 if (new URLSearchParams(location.search).has('conversation-tools')) {
   let probeCount = 0;
   managedSessions.conversationTools = async () => ({
-    state:'loaded', workspace:'C:/fixture/dashboard-web', executor:{ instance:'personal.codex', version:'0.150.1' },
+    state:'loaded', workspace: uiPolishSample ? 'C:/fixture/' + 'long-project-path-'.repeat(25) : 'C:/fixture/dashboard-web', executor:{ instance:'personal.codex', version:'0.150.1' },
     native_permission:'native', skills_observed:true, mcp_observed:true, registered_observed:true,
-    skills:[{ name:'项目核对', scope:'repo', version:'1.2.0', source:'HiMind', discovery:'discovered', dependencies:['fixture-mcp'] }],
+    skills:[{ name:'项目核对', scope:'repo', version:'1.2.0', source:'HiMind', discovery:'discovered', dependencies:['fixture-mcp'] },
+      ...(uiPolishSample ? Array.from({ length: 24 }, (_, index) => ({ name: index === 12 ? '未发现的诊断技能' : `技能 ${index}`,
+        scope: 'repo', source: 'C:/fixture/' + 'long-source-'.repeat(26), discovery: index === 12 ? 'missing' as const : 'discovered' as const, dependencies: [] })) : [])],
     servers:[{ name:'himind-agent-development', registration:'reported', state:'connected', tools:6 }],
     downstream:[{ id:'fixture-mcp', name:'项目工具', enabled:true, permission:'managed_approval' }],
   });

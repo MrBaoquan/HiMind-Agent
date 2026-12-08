@@ -45,7 +45,7 @@ import {
   formatIdleCn,
   toEpochSeconds,
 } from './workflowRunView';
-import { buildWorkflowGraph } from './workflowGraph';
+import { buildWorkflowGraph, declaredWorkflowRole } from './workflowGraph';
 import { roleLabel, shortRunId } from './taskView';
 import { buildApprovalEvidence } from './approvalEvidence';
 import { buildInteractionForm, formToFeedback, initialFormState } from './interactionForm';
@@ -199,14 +199,14 @@ function currentFeedbackQuestion(snapshot: WorkflowRunSnapshot) {
   return '';
 }
 
-function approvalDescription(step: WorkflowStep | undefined, _run: WorkflowLocalRun, request?: WorkflowRunSnapshot['interaction_request']) {
+function approvalDescription(step: WorkflowStep | undefined, pkg: WorkflowRunSnapshot['workflow'], request?: WorkflowRunSnapshot['interaction_request']) {
   if (request?.description?.trim()) {
     return [request.description.trim(), request.required_action ? interactionActionLabel(request.required_action) : ''].filter(Boolean).join(' · ');
   }
   if (!step) return '请确认当前操作后继续。';
   const risk = typeof step.risk_level === 'string' ? step.risk_level : 'R3';
   // 审批卡片要说清「谁在请求授权」：同一个高风险动作，由不同角色发起时的判断依据不同。
-  const role = roleLabel(step.role_id);
+  const role = declaredWorkflowRole(pkg?.package, step.role_id) || roleLabel(step.role_id);
   return [`“${step.title || '当前步骤'}”需要你的确认`, role, `${riskLevelLabel(risk)}风险`].filter(Boolean).join(' · ');
 }
 
@@ -684,9 +684,14 @@ export function WorkflowsPage({ active = true, snapshot, runtimeProfiles = [], m
   // 工作流上。启停开关就在列表行尾，右侧显示一条列表里没有的条目，用户既看不到它现在
   // 是哪一档，也没有地方改；插件页早就是这个口径（搜索把选中项筛掉时详情跟着列表走）。
   const selectedWorkflow = useMemo(
-    () => filteredWorkflows.find(item => item.package.id === selectedWorkflowId) || (requestedWorkflowId ? null : filteredWorkflows[0]) || null,
-    [selectedWorkflowId, requestedWorkflowId, filteredWorkflows],
+    () => filteredWorkflows.find(item => item.package.id === selectedWorkflowId)
+      || (requestedWorkflowId || visibleLibraryIssues.some(issue => issue.package_id === selectedWorkflowId) ? null : filteredWorkflows[0])
+      || null,
+    [selectedWorkflowId, requestedWorkflowId, filteredWorkflows, visibleLibraryIssues],
   );
+  const selectedIssue = selectedWorkflow ? undefined
+    : visibleLibraryIssues.find(issue => issue.package_id === selectedWorkflowId)
+      ?? (requestedWorkflowId ? undefined : visibleLibraryIssues[0]);
   const selectedWorkflowGraph = useMemo(() => (selectedWorkflow ? buildWorkflowGraph(selectedWorkflow.package) : null), [selectedWorkflow]);
   const recentWorkflowRuns = useMemo(() => {
     if (!selectedWorkflow) return [];
@@ -1731,39 +1736,15 @@ export function WorkflowsPage({ active = true, snapshot, runtimeProfiles = [], m
               </div>
             <div className="workflow-list">
               {visibleLibraryIssues.map(issue => (
-                <div className="workflow-list-issue" key={`issue:${issue.package_id}`}>
-                  <span className="workflow-list-mark is-danger"><CircleAlert size={16} /></span>
+                <button type="button" className={`workflow-list-issue${selectedIssue?.package_id === issue.package_id ? ' active' : ''}`}
+                  aria-current={selectedIssue?.package_id === issue.package_id || undefined} key={`issue:${issue.package_id}`}
+                  onClick={() => { setDetailRequested(true); setRequestedWorkflowId(''); setSelectedWorkflowId(issue.package_id); }}>
+                  <span className="workflow-list-mark is-danger"><CircleAlert size={16} aria-hidden="true" /></span>
                   <span>
                     <strong title={issue.package_id}>{issue.package_id.replace(/^com\.himind\.workflow\./, '')}</strong>
-                    <small>不可运行{issue.version ? ` · v${issue.version}` : ''}</small>
-                    <details className="workflow-issue-diagnostic">
-                      <summary>{workflowIssuePresentation(issue.message).reason}<ChevronRight size={12} /></summary>
-                      <p>{workflowIssuePresentation(issue.message).recovery}</p>
-                      <code>{issue.package_id}</code>
-                      <pre>{issue.message}</pre>
-                      {onInspectPlugins ? <button type="button" className="btn" onClick={onInspectPlugins}>检查已装插件</button> : null}
-                    </details>
+                    <small>读取失败{issue.version ? ` · v${issue.version}` : ''}</small>
                   </span>
-                  {onManageInstallation ? (
-                    <button type="button" className="btn" onClick={() => onManageInstallation(issue.package_id)}>管理安装</button>
-                  ) : <button
-                    type="button"
-                    className="btn btn-icon btn-danger-quiet"
-                    title={`移除 ${issue.package_id}`}
-                    aria-label={`移除 ${issue.package_id}`}
-                    disabled={Boolean(packageBusy)}
-                    onClick={() => {
-                      setPendingConfirm({
-                        title: '确认移除这个制品？',
-                        description: `移除“${issue.package_id}”会清掉这个读取失败的制品，之后列表里不再出现。`,
-                        confirmText: '确认移除',
-                        run: () => void performPackageAction(`remove:${issue.package_id}`, () => onRemove(issue.package_id)),
-                      });
-                    }}
-                  >
-                    <Trash2 size={14} />
-                  </button>}
-                </div>
+                </button>
               ))}
               {filteredWorkflows.map(item => {
                 const live = liveRunsByWorkflow.get(item.package.id);
@@ -1823,7 +1804,7 @@ export function WorkflowsPage({ active = true, snapshot, runtimeProfiles = [], m
                 </div>
                 );
               })}
-              {!loading && workflows.length > 0 && filteredWorkflows.length === 0 && visibleLibraryIssues.length === 0 ? (
+              {!loading && (workflows.length > 0 || libraryIssues.length > 0) && filteredWorkflows.length === 0 && visibleLibraryIssues.length === 0 ? (
                 <div className="workflow-library-empty">
                   <EmptyState icon={Search} title="没有匹配的工作流" text="换一个名称、ID 或状态试试。" />
                   <button type="button" className="btn" onClick={() => { setLibrarySearch(''); setLibraryStatusFilter('all'); }}>清除筛选</button>
@@ -1973,7 +1954,7 @@ export function WorkflowsPage({ active = true, snapshot, runtimeProfiles = [], m
                   </section>
                 ) : waitingForApproval ? (
                   <section className="workflow-action-card approval">
-                    <div><ShieldCheck size={18} /><div><strong>{waitingRequest?.title || currentStepDefinition?.title || '等待审批'}</strong><span>{approvalDescription(currentStepDefinition, runDetail.run, waitingRequest)}</span>{waitingRequest?.risk_level ? <small>{riskLevelLabel(waitingRequest.risk_level)}风险</small> : null}{waitingRequest?.schema ? <details className="workflow-interaction-schema"><summary>查看提交格式</summary><pre>{JSON.stringify(waitingRequest.schema, null, 2)}</pre></details> : null}</div></div>
+                    <div><ShieldCheck size={18} /><div><strong>{waitingRequest?.title || currentStepDefinition?.title || '等待审批'}</strong><span>{approvalDescription(currentStepDefinition, runDetail.workflow, waitingRequest)}</span>{waitingRequest?.risk_level ? <small>{riskLevelLabel(waitingRequest.risk_level)}风险</small> : null}{waitingRequest?.schema ? <details className="workflow-interaction-schema"><summary>查看提交格式</summary><pre>{JSON.stringify(waitingRequest.schema, null, 2)}</pre></details> : null}</div></div>
                     {/* 先给事实再给按钮：没依据的批准等于盲签。
                         条目来自已有数据（产物、步骤状态、委派分支），没有数据就整块不渲染。 */}
                     {approvalEvidence && approvalEvidence.items.length ? (
@@ -2258,6 +2239,29 @@ export function WorkflowsPage({ active = true, snapshot, runtimeProfiles = [], m
               </> : null}
               </div>
             </>
+                ) : selectedIssue ? (
+                  <div className="workflow-detail-body workflow-issue-detail" key={selectedIssue.package_id}>
+                    <h2>{selectedIssue.package_id.replace(/^com\.himind\.workflow\./, '')}</h2>
+                    <Pill kind="danger">读取失败</Pill>
+                    <p><strong>{workflowIssuePresentation(selectedIssue.message).reason}</strong></p>
+                    <p className="muted">{workflowIssuePresentation(selectedIssue.message).recovery}</p>
+                    <div className="actions-row">
+                      {onManageInstallation ? <button type="button" className="btn btn-primary" onClick={() => onManageInstallation(selectedIssue.package_id)}>管理安装</button>
+                        : <button type="button" className="btn btn-primary" disabled={loading} onClick={onRefresh}>重试读取</button>}
+                      {onInspectPlugins ? <button type="button" className="btn" onClick={onInspectPlugins}>检查已装插件</button> : null}
+                      {!onManageInstallation ? <button type="button" className="btn btn-danger-quiet" disabled={Boolean(packageBusy)} onClick={() => setPendingConfirm({
+                        title: '确认移除这个制品？',
+                        description: `移除“${selectedIssue.package_id}”会清掉这个读取失败的制品，之后列表里不再出现。`,
+                        confirmText: '确认移除',
+                        run: () => void performPackageAction(`remove:${selectedIssue.package_id}`, () => onRemove(selectedIssue.package_id)),
+                      })}><Trash2 size={14} />移除制品</button> : null}
+                    </div>
+                    <details className="workflow-issue-diagnostic">
+                      <summary>原始诊断</summary>
+                      <code>{selectedIssue.package_id}{selectedIssue.version ? ` · v${selectedIssue.version}` : ''}</code>
+                      <pre>{selectedIssue.message}</pre>
+                    </details>
+                  </div>
                 ) : requestedWorkflowId ? (
                   <div className="workflow-detail-body workflow-detail-empty"><EmptyState icon={Workflow}
                     title={loading ? "正在读取工作流…" : "找不到该工作流"}

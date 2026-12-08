@@ -122,8 +122,8 @@ export function WorkflowProcessRail({ nodes, mode, activities = [] }: {
                   {node.approvalRequired ? <ShieldCheck size={13} aria-label="需要审批" /> : null}
                   {node.loop ? <Repeat2 size={12} aria-label="循环步骤" /> : null}
                 </span>
-                <small className="workflow-process-node-meta">
-                  {[stepKindLabel(node.kind), roleLabel(node.roleId), runStep && runStep.durationSeconds > 0 ? `耗时 ${formatElapsedCn(runStep.durationSeconds)}` : '', runStep?.attempt && runStep.attempt > 1 ? `第 ${runStep.attempt} 次尝试` : ''].filter(Boolean).join(' · ')}
+                <small className="workflow-process-node-meta" title={node.roleName ? node.roleId : undefined}>
+                  {[stepKindLabel(node.kind), node.roleName || roleLabel(node.roleId), runStep && runStep.durationSeconds > 0 ? `耗时 ${formatElapsedCn(runStep.durationSeconds)}` : '', runStep?.attempt && runStep.attempt > 1 ? `第 ${runStep.attempt} 次尝试` : ''].filter(Boolean).join(' · ')}
                 </small>
                 <span className="workflow-process-node-tags">
                   {modelFacts ? <b title={runStep?.runtimeProvider || ''}>{modelFacts}</b> : null}

@@ -9,7 +9,15 @@ const plans: Schedule[] = [];
 const occurrences: MissionScheduleOccurrence[] = [];
 const requests: string[] = [];
 const query = new URLSearchParams(location.search);
-Object.assign(window, { __TAURI_INTERNALS__: { invoke: async (command: string) => {
+if (query.has('ui-polish')) {
+  plans.push({
+    id: 'fixture-schedule', name: '开源热榜日报 · ' + '长中文标题'.repeat(10), kind: 'workflow', target_id: 'fixture-workflow',
+    input: { workspace_root: 'C:/fixtures/' + 'very-long-workspace-'.repeat(12) }, cron: '0 9 * * *', enabled: true,
+    created_at: '1000', updated_at: '1000', next_run_at: '2000', last_run_at: '1500', last_run_id: 'fixture-failed-run', last_status: 'failed',
+    last_error: 'plugin capability tech-radar.collect failed: ' + JSON.stringify({ code: -32000, message: '本次没有采集到任何仓库，请检查主题或稍后重试。' }),
+  });
+}
+if (!query.has('ui-polish')) Object.assign(window, { __TAURI_INTERNALS__: { invoke: async (command: string) => {
   if (command !== 'plugin:personal-im|pairing') throw new Error(`Unexpected fixture IPC ${command}`);
   return { instances: [
     { instance_id: 'fixture-weixin-device', generation: 2, active: true, sender_verified: true },
@@ -116,6 +124,8 @@ createRoot(document.getElementById('root')!).render(
         return { occurrence };
       }}
       onOpenMission={id => sessionStorage.setItem('fixture-mission', id)}
+      onOpenWorkflow={id => sessionStorage.setItem('fixture-workflow', id)}
+      onOpenWorkflowRun={id => sessionStorage.setItem('fixture-workflow-run', id)}
       onOpenWorkspaces={() => sessionStorage.setItem('fixture-workspaces', 'opened')}
       onRunTarget={async () => undefined}
       onRunSkill={async () => undefined}

@@ -13,6 +13,7 @@ export type WorkflowGraphNode = {
   executionMode: string;
   /** 执行角色；空串表示工作流没有声明角色。 */
   roleId: string;
+  roleName?: string;
   approvalRequired: boolean;
   onFailure: string;
   depth: number;
@@ -49,6 +50,11 @@ function stepArtifacts(step: WorkflowStep) {
   return step.runtime?.input_artifacts || [];
 }
 
+export function declaredWorkflowRole(pkg: WorkflowPackage | undefined, roleId: string | undefined) {
+  const id = roleId?.trim();
+  return id ? pkg?.roles?.[id]?.label?.trim() || '' : '';
+}
+
 export function buildWorkflowGraph(pkg: WorkflowPackage): WorkflowGraph {
   const nodes: WorkflowGraphNode[] = [];
   const producedByStep = new Map<string, string[]>();
@@ -71,6 +77,7 @@ export function buildWorkflowGraph(pkg: WorkflowPackage): WorkflowGraph {
         capabilityId: step.capability_id || '',
         executionMode: step.execution_mode || '',
         roleId: (step.role_id || '').trim(),
+        roleName: declaredWorkflowRole(pkg, step.role_id) || undefined,
         approvalRequired: Boolean(step.approval_required),
         onFailure: step.on_failure || 'fail',
         depth,

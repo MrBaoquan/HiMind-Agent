@@ -1339,18 +1339,25 @@ button.conversation-toolbar-option:is(:hover, :focus-visible, [aria-pressed="tru
 }
 .conversation-tools-panel {
   position: fixed; inset-block-start: 88px; inset-inline-end: 10px;
-  z-index: 24; width: min(360px, calc(100vw - 20px)); max-height: min(65vh, 500px);
-  overflow: auto; padding: 10px; border: 1px solid var(--border); border-radius: 10px;
+  z-index: 45; box-sizing: border-box; width: min(408px, calc(100vw - 20px));
+  max-height: min(500px, calc(100dvh - 104px));
+  display: flex; flex-direction: column; overflow: hidden;
+  padding: var(--space-2) var(--space-3) 0; border: 1px solid var(--border); border-radius: var(--radius-lg);
   color: var(--text); background: var(--surface); box-shadow: var(--shadow-2);
 }
 .conversation-tools-panel header,
 .conversation-tools-tabs { display: flex; align-items: center; gap: 6px; }
 .conversation-tools-panel header strong { flex: 1; }
+.conversation-tools-panel > :not(.conversation-tools-results) { flex: none; }
+.conversation-tools-panel .extension-search-control { width: 100%; margin-block: var(--space-2); }
+.conversation-tools-panel .conversation-tools-tabs { align-self: start; margin-block-end: var(--space-2); }
+.conversation-tools-results { min-height: 0; min-width: 0; overflow: auto; overscroll-behavior: contain; }
 .conversation-tools-scope { display: grid; gap: 3px; padding-block: 6px; }
 .conversation-tools-scope span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .conversation-tools-scope,
 .conversation-tools-panel p,
 .conversation-tools-panel small { color: var(--text-muted); font-size: 12px; }
+.conversation-tools-panel p { overflow-wrap: anywhere; }
 .conversation-tools-tabs button[aria-pressed="true"] { background: var(--neutral-soft); }
 .conversation-tools-panel article {
   display: grid; grid-template-columns: minmax(0, 1fr) auto;
@@ -1358,5 +1365,6 @@ button.conversation-toolbar-option:is(:hover, :focus-visible, [aria-pressed="tru
 }
 .conversation-tools-panel article strong, .conversation-tools-panel article small { overflow-wrap: anywhere; }
 .conversation-tools-panel article small { grid-column: 1 / -1; }
-.conversation-tools-panel article button { justify-self: start; }
-.conversation-tools-panel footer { padding-block-start: 6px; }
+.conversation-tools-panel article small[title] { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; }
+.conversation-tools-panel article button { grid-column: 1 / -1; justify-self: start; max-width: 100%; white-space: normal; overflow-wrap: anywhere; }
+.conversation-tools-panel footer { border-block-start: 1px solid var(--border); padding-block: var(--space-1); }

@@ -77,7 +77,7 @@ type MarketStateFilter = 'all' | 'available' | 'installed' | 'update';
 
 /// 市场页 Banner 按模块分列。五类目录的错误合并成一段文本时，用户只知道"坏了"，
 /// 不知道坏的是插件、技能还是工作流，也就没法判断"别的还能不能用"。
-export type MarketLoadError = { module: string; message: string };
+export type MarketLoadError = { kind: 'plugin' | 'instruction' | 'skill' | 'workflow' | 'sources'; module: string; message: string };
 
 /// One discoverable extension. Plugin, Skill and Workflow catalogs stay
 /// separate on the wire; this is the read model the page renders so the three
@@ -654,6 +654,8 @@ export function ExtensionsPage({
   const kindCounts = useMemo(() => Object.fromEntries((['plugin', 'skill', 'workflow', 'expert', 'instruction'] as const).map(kind => [kind, entries.filter(entry => entry.kind === kind).length])) as Record<'plugin' | 'skill' | 'workflow' | 'expert' | 'instruction', number>, [entries]);
 
   const selectedEntry = detailOpen ? visibleEntries.find(entry => entry.key === selectedKey) : undefined;
+  const visibleErrors = errors.filter(item => kindFilter === 'all' || kindFilter === item.kind ||
+    (item.kind === 'sources' && kindFilter !== 'mcp' && kindFilter !== 'asset_pack'));
   const docked = Boolean(selectedEntry && detailPane.available >= 820);
   const availableCount = entries.filter(entry => !entry.installedVersion).length;
   const updateCount = entries.filter(entry => updatableVersion(entry)).length;
@@ -749,7 +751,6 @@ export function ExtensionsPage({
         title="市场"
         actions={<button ref={sourcesTriggerRef} className="btn" title="管理来源" onClick={() => setSourcesOpen(true)}><GitBranch size={14} />来源管理</button>}
       />
-      {errors.length ? <div className="blocker market-load-errors"><CircleAlert size={18} /><div><strong>{errors.length === 1 ? `${errors[0].module}目录读取失败` : `部分目录数据读取失败（${errors.map(item => item.module).join('、')}）`}</strong>{errors.map(item => <span key={item.module}>{item.module}：{item.message}</span>)}</div></div> : null}
         {/* MCP 工具页签没有列表可铺，主从两栏会空掉半屏，所以整页切成单栏（mcp-mode）。 */}
         <section className={`market-workspace${kindFilter === 'asset_pack' ? ' asset-pack-mode' : kindFilter === 'mcp' ? ' mcp-mode' : ' adaptive-catalog'}${docked ? ' has-detail' : ''}`}
           ref={detailPane.host} style={{ '--market-detail-width': `${detailPane.width}px` } as CSSProperties}>
@@ -766,6 +767,14 @@ export function ExtensionsPage({
               })}
             </div>
             <div className="extension-search-toolbar"><ExtensionSearch query={query} onQueryChange={setQuery} label={extensionSearchLabel(kindFilter)} /></div>
+            {visibleErrors.length ? <div className="market-inline-warning market-load-errors" role="status">
+              <CircleAlert size={16} aria-hidden="true" />
+              <details>
+                <summary>{visibleErrors.map(item => item.module).join('、')}暂不可用</summary>
+                {visibleErrors.map(item => <p key={item.module}>{item.module}：{item.message}</p>)}
+              </details>
+              <button type="button" className="btn" onClick={onRefresh} disabled={loading}>{loading ? '正在刷新…' : '重试目录'}</button>
+            </div> : null}
           </div>
           {kindFilter === 'asset_pack' ? <div id="market-panel" role="tabpanel" aria-labelledby="market-tab-asset_pack"><ExtensionSearchProvider query={query} onQueryChange={setQuery}><AssetPackPanel mode="market" onCount={setAssetPackCount} /></ExtensionSearchProvider></div> : <>
           <aside className="market-browser" id="market-panel" role="tabpanel" aria-labelledby={`market-tab-${kindFilter}`}>
@@ -809,7 +818,7 @@ export function ExtensionsPage({
                     aria-expanded={selected} aria-controls={selected ? detailId : undefined}
                     onClick={event => { detailTrigger.current = event.currentTarget; setSelectedKey(key); setDetailOpen(true); }}>
                     {/* 列表行的类型只靠这一格认：图标 + 颜色，文案交给页签和详情头部。 */}
-                    <ExtensionIcon kind={entry.kind} name={entry.name} icon={entry.icon} label={marketKindLabels[entry.kind]} />
+                    <ExtensionIcon kind={entry.kind} name={entry.name} icon={entry.icon} size={32} label={marketKindLabels[entry.kind]} />
                   <span className="market-item-copy">
                     <strong title={entry.name}>{entry.name}</strong>
                     <small title={entry.description || `${entry.sourceName} · ${entry.author}`}>{entry.description || `${entry.sourceName} · ${entry.author}`}</small>
@@ -819,7 +828,9 @@ export function ExtensionsPage({
                   </button>
                 );
               })}
-              {!loading && !visibleEntries.length ? <EmptyState icon={Search} title="没有匹配的扩展" text={entries.length ? '调整关键词或筛选条件后重试。' : '添加来源后，可安装的扩展会显示在这里。'} /> : null}
+              {!loading && !visibleEntries.length ? <EmptyState icon={Search}
+                title={visibleErrors.length ? '暂时没有可显示的扩展' : '没有匹配的扩展'}
+                text={visibleErrors.length ? '重试目录，或切换到其他分类。' : entries.length ? '调整关键词或筛选条件后重试。' : '添加来源后，可安装的扩展会显示在这里。'} /> : null}
             </div>
             </>}
           </aside>
@@ -956,6 +967,11 @@ function MarketDetail({ entry, loadVersions, installing, onInstall, onManage }: 
 
   const sortedVersions = useMemo(() => [...versions].sort((left, right) => compareSemanticVersions(right.version, left.version)), [versions]);
   const installed = entry.installedVersion;
+  const signature = entry.plugin?.signature || entry.skill?.signature || entry.workflow?.signature;
+  const permission = entry.risk
+    .replace(/read_only_by_default/g, '默认只读取数据')
+    .replace(/publish_requires_user_confirmation_and_agent_oauth_scope/g, '发布需要你确认，并授予 Agent 发布权限')
+    .replace(/;\s*/g, '。');
   // 顶部按钮装的是目录里的推荐版本；历史版本在下面的清单里逐行直接装，
   // 所以按钮必须带上版本号，"安装此版本"这种说法看不出会装成哪一个。
   const lockingLabel = entry.blocked ? '组织已禁止安装' : entry.managed ? '组织管理' : '';
@@ -970,7 +986,7 @@ function MarketDetail({ entry, loadVersions, installing, onInstall, onManage }: 
   // 头部再放一个安装类按钮只会重复版本清单里的动作，所以这里换成一句状态。
   // 组织已禁止/组织管理的产品例外：那个按钮是在解释「为什么装不了」。
   const upToDate = !!installed && !updatableVersion(entry) && compareSemanticVersions(entryCandidate.version, installed) <= 0;
-  const showHeaderInstall = !upToDate || !!lockingLabel;
+  const showHeaderInstall = Boolean(entryCandidate.version) && (!upToDate || !!lockingLabel);
 
   return (
     <>
@@ -994,10 +1010,10 @@ function MarketDetail({ entry, loadVersions, installing, onInstall, onManage }: 
       {entry.description ? <p className="plugin-product-description">{entry.description}</p> : null}
       {iconFeedback ? <div className="inline-feedback visible" role="status">{iconFeedback}</div> : null}
       <section className="plugin-product-section">
-        <div className="plugin-section-heading"><div><h4>版本</h4></div><span className="market-section-note">{versionsLoading ? '读取中' : `${sortedVersions.length} 个版本`}</span></div>
+        <div className="plugin-section-heading"><div><h4>版本</h4></div><span className="market-section-note">{versionsLoading ? '读取中' : `${sortedVersions.filter(candidate => candidate.version).length} 个版本`}</span></div>
         {versionsError ? <div className="market-inline-warning"><CircleAlert size={14} />{versionsError}</div> : null}
         <div className="market-version-list">
-          {sortedVersions.map(candidate => <article className="extension-version-row" key={versionIdentity(candidate)}>
+          {sortedVersions.filter(candidate => candidate.version).map(candidate => <article className="extension-version-row" key={versionIdentity(candidate)}>
             <div className="extension-version-main">
               <div><strong>v{candidate.version}</strong>{candidate.version === installed ? <Pill kind="success">{VERSION_CURRENT_LABEL}</Pill> : null}</div>
               <time>{[formatPublishedAt(candidate.publishedAt), candidate.sourceName || candidate.sourceLabel, candidate.minAgentVersion ? `需桌面端 v${candidate.minAgentVersion}` : ''].filter(Boolean).join(' · ')}</time>
@@ -1006,7 +1022,8 @@ function MarketDetail({ entry, loadVersions, installing, onInstall, onManage }: 
             {/* 已经是这一版时不再给按钮：行首的「当前」已经说明结果，
                 「重新安装 vX」既像补丁，也不是这页推荐的动作；换来源重装走来源管理。
                 其余版本行只有安装和升级用主按钮样式，降级是显式选择。 */}
-            {candidate.version === installed ? null : <button type="button" className={compareSemanticVersions(candidate.version, installed) > 0 ? 'btn btn-primary' : 'btn'} disabled={disabled} onClick={() => onInstall(candidate)}>{entry.kind === 'instruction' ? '导入到规则库' : installActionLabel({ target: candidate.version, installed, locked: lockingLabel })}</button>}
+            {candidate.version === installed || disabled || (showHeaderInstall && versionIdentity(candidate) === versionIdentity(entryCandidate)) ? null
+              : <button type="button" className="btn" onClick={() => onInstall(candidate)}>{entry.kind === 'instruction' ? '导入到规则库' : installActionLabel({ target: candidate.version, installed })}</button>}
           </article>)}
         </div>
       </section>
@@ -1021,13 +1038,11 @@ function MarketDetail({ entry, loadVersions, installing, onInstall, onManage }: 
         <div className="plugin-product-dependencies">
           {/* 标签列只留一句「这一行讲什么」，类型已经在详情头部（插件 · 来源 · 作者）写过，
               这里再放一次「插件」会被读成权限的一部分。 */}
-          <div><span className="status-dot" /><span>权限范围</span><strong>{entry.risk}</strong></div>
+          <div><span className="status-dot" /><span>权限范围</span><strong>{permission}</strong></div>
           {['plugin', 'skill', 'workflow'].includes(entry.kind) && entry.sourceGroup !== 'system' ? (
             <div><span className="status-dot" /><span>签名</span><strong>{entry.sourceGroup === 'local'
-              ? '安装时检查'
-              : entry.plugin?.signature || entry.skill?.signature || entry.workflow?.signature
-                ? '已提供签名 · 安装时验证'
-                : '用户自担风险 · 未签名'}</strong></div>
+              ? '安装时检查本地制品的签名'
+              : signature ? '已提供签名，安装时验证' : '来源未提供签名'}</strong></div>
           ) : null}
           {entry.support.length ? <div><span className="status-dot" /><span>可用范围</span><span>{entry.support.join(' · ')}</span><strong>{entry.minAgentVersion ? `桌面端 v${entry.minAgentVersion}+` : '未限制'}</strong></div> : null}
         </div>
@@ -1044,6 +1059,8 @@ function MarketDetail({ entry, loadVersions, installing, onInstall, onManage }: 
           <div className="wide"><span>SHA-256</span><code>{entry.sha256 || '安装时计算'}</code></div>
           {entry.artifactId ? <div className="wide"><span>制品 ID</span><code>{entry.artifactId}</code></div> : null}
           <div><span>发布者</span><strong>{entry.author}</strong></div>
+          <div className="wide"><span>权限声明</span><code>{entry.plugin?.permissions?.join('、') || entry.risk}</code></div>
+          {signature ? <div className="wide"><span>签名原值</span><code>{typeof signature === 'string' ? signature : JSON.stringify(signature)}</code></div> : null}
           <div><span>最低桌面端版本</span><strong>{entry.minAgentVersion ? `v${entry.minAgentVersion}` : '--'}</strong></div>
           <div className="wide"><span>功能 ID</span><code>{entry.capabilityIds.length ? entry.capabilityIds.join('、') : '--'}</code></div>
         </div>

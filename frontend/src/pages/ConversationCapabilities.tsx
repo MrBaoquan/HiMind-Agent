@@ -1,5 +1,6 @@
-import { useEffect, useId, useRef, useState } from 'react';
-import { Blocks } from 'lucide-react';
+import { useEffect, useId, useLayoutEffect, useRef, useState, type KeyboardEvent } from 'react';
+import { Blocks, X } from 'lucide-react';
+import { ExtensionSearch, matchesExtensionSearch } from '../components/ExtensionSearch';
 import { ModalSurface } from '../components/ModalSurface';
 import { agentApi, type WorkflowCenterItem } from '../services/agentApi';
 import { managedSessions, type ConversationCapability, type ConversationCapabilityReceipt, type ManagedSkill, type SkillCatalogScope } from '../services/managedSessions';
@@ -32,11 +33,17 @@ function CapabilityPicker({ scope, onSkill, onWorkflow, close }: Props & { close
   const [selection, setSelection] = useState<ConversationCapability>();
   const [input, setInput] = useState('{}');
   const [issue, setIssue] = useState('');
+  const [catalogError, setCatalogError] = useState('');
+  const [retry, setRetry] = useState(0);
   const [receipt, setReceipt] = useState<ConversationCapabilityReceipt>();
   const [openedEntry, setOpenedEntry] = useState<unknown>();
   const [pending, setPending] = useState(false);
   const active = useRef(false);
   const lock = useRef(false);
+  const results = useRef<HTMLDivElement>(null);
+  const body = useRef<HTMLDivElement>(null);
+  const picker = useRef<HTMLDivElement>(null);
+  const focusOnReturn = useRef(false);
   const command = useRef<{ request_id: string; input: string } | undefined>(undefined);
   const readCommand = useRef<{ key: string; request_id: string } | undefined>(undefined);
   const loading = !selection && (kind === 'skills' ? !skills : kind === 'plugins' ? !capabilities : !workflows);
@@ -48,31 +55,40 @@ function CapabilityPicker({ scope, onSkill, onWorkflow, close }: Props & { close
 
   useEffect(() => {
     let current = true;
-    setIssue('');
+    setCatalogError('');
     if (kind === 'skills' && !skills) {
       void managedSessions.skills(scope).then(result => { if (current) setSkills(result); }, () => {
-        if (current) { setSkills([]); setIssue('无法读取技能。'); }
+        if (current) setCatalogError('无法读取技能。');
       });
     } else if (kind === 'plugins' && !capabilities) {
       void managedSessions.capabilities(scope).then(result => { if (current) setCapabilities(result); }, () => {
-        if (current) { setCapabilities([]); setIssue('无法读取插件能力。'); }
+        if (current) setCatalogError('无法读取插件能力。');
       });
     } else if (kind === 'workflows' && !workflows) {
       void agentApi.workflowCenter().then(result => {
         if (current) setWorkflows(result.workflows.filter(item => item.enabled));
       }, () => {
-        if (current) { setWorkflows([]); setIssue('无法读取工作流。'); }
+        if (current) setCatalogError('无法读取工作流。');
       });
     }
     return () => { current = false; };
-  }, [kind]);
+  }, [kind, retry]);
 
-  const matches = (...values: string[]) => values.some(value => value.toLowerCase().includes(query.trim().toLowerCase()));
+  useLayoutEffect(() => {
+    if (selection) body.current?.querySelector('textarea')?.focus({ preventScroll: true });
+    else if (focusOnReturn.current) {
+      picker.current?.querySelector('input')?.focus({ preventScroll: true });
+      focusOnReturn.current = false;
+    }
+  }, [selection]);
+
+  const matches = (...values: string[]) => matchesExtensionSearch(query, ...values);
   const visibleSkills = (skills ?? []).filter(item => matches(item.name, item.display_name, item.description));
   const visibleCapabilities = (capabilities ?? []).filter(item => matches(item.id, item.name, item.description));
   const visibleWorkflows = (workflows ?? []).filter(item => matches(item.package.id, item.package.name, item.package.description));
 
   function select(item?: ConversationCapability) {
+    focusOnReturn.current = !item;
     setSelection(item);
     setInput('{}');
     setReceipt(undefined);
@@ -80,6 +96,26 @@ function CapabilityPicker({ scope, onSkill, onWorkflow, close }: Props & { close
     setIssue('');
     command.current = undefined;
     readCommand.current = undefined;
+  }
+
+  function moveResult(event: KeyboardEvent<HTMLElement>) {
+    if (event.nativeEvent.isComposing || event.altKey || event.ctrlKey || event.metaKey) return;
+    const buttons = Array.from(results.current?.querySelectorAll<HTMLButtonElement>('button:not(:disabled)') ?? []);
+    const inSearch = event.target instanceof HTMLInputElement;
+    const index = buttons.findIndex(button => button === event.target);
+    if (!buttons.length || (!inSearch && index < 0)) return;
+    if (event.key === 'Enter' && inSearch) {
+      event.preventDefault();
+      buttons[0].click();
+    } else if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
+      event.preventDefault();
+      if (event.key === 'ArrowUp' && index === 0) {
+        event.currentTarget.querySelector('input')?.focus();
+        return;
+      }
+      const next = event.key === 'ArrowDown' ? Math.min(index + 1, buttons.length - 1) : index < 0 ? buttons.length - 1 : index - 1;
+      buttons[next].focus();
+    }
   }
 
   async function execute() {
@@ -133,8 +169,8 @@ function CapabilityPicker({ scope, onSkill, onWorkflow, close }: Props & { close
   const workLogResult = receipt?.capability_id === 'work-log.entry.upsert' && receipt.source === 'plugin:com.himind.work-log';
   const entries = workLogResult ? objectEntries(receipt.result) : [];
   return <ModalSurface className="conversation-capabilities" titleId={title} onClose={() => { if (!lock.current) close(); }}>
-    <header><h2 id={title}>使用能力</h2><button type="button" className="btn" disabled={pending} onClick={close}>关闭</button></header>
-    {selection ? <>
+    <header><h2 id={title}>使用能力</h2><button type="button" className="btn btn-icon" aria-label="关闭" title="关闭" disabled={pending} onClick={close}><X size={16} aria-hidden="true" /></button></header>
+    {selection ? <div className="conversation-capability-detail" ref={body}>
       <button type="button" className="btn btn-quiet" disabled={pending} onClick={() => select()}>返回插件能力</button>
       <h3>{selection.name || selection.id}</h3>
       <p>{selection.source} · v{selection.version} · {selection.risk === 'read_only' ? '读取' : '更改'}{selection.approval_required ? ' · 需要宿主审批' : ''}</p>
@@ -156,14 +192,15 @@ function CapabilityPicker({ scope, onSkill, onWorkflow, close }: Props & { close
           {pending ? '等候宿主结果…' : command.current ? '核对执行结果' : '提交给宿主执行'}
         </button>
       </>}
-    </> : <>
+      {issue ? <p role="alert">{issue}</p> : null}
+    </div> : <div className="conversation-capability-browser" ref={picker} onKeyDown={moveResult}>
+      <ExtensionSearch query={query} onQueryChange={setQuery} label="搜索能力" placeholder="搜索名称、ID 或用途" initialFocus />
       <div className="segmented-control" role="group" aria-label="能力类型">
         <button type="button" aria-pressed={kind === 'skills'} disabled={pending} onClick={() => setKind('skills')}>技能</button>
         <button type="button" aria-pressed={kind === 'plugins'} disabled={pending} onClick={() => setKind('plugins')}>插件能力</button>
         {onWorkflow ? <button type="button" aria-pressed={kind === 'workflows'} disabled={pending} onClick={() => setKind('workflows')}>工作流</button> : null}
       </div>
-      <input type="search" aria-label="搜索能力" placeholder="搜索能力…" data-initial-focus value={query} onChange={event => setQuery(event.target.value)} />
-      <div className="conversation-capability-results">
+      <div className="conversation-capability-results" ref={results} aria-label="能力结果">
         {kind === 'skills' ? visibleSkills.map(skill => <button type="button" key={skill.id} disabled={pending || Boolean(skill.blocked_reason)} onClick={async () => {
           if (lock.current) return;
           lock.current = true;
@@ -175,18 +212,19 @@ function CapabilityPicker({ scope, onSkill, onWorkflow, close }: Props & { close
             lock.current = false;
             if (active.current) setPending(false);
           }
-        }}><strong>{skill.display_name}</strong><small>{[skill.source ?? skill.scope, skill.version && `v${skill.version}`,
+        }}><strong title={skill.display_name}>{skill.display_name}</strong><small title={skill.blocked_reason ?? skill.description}>{[skill.source ?? skill.scope, skill.version && `v${skill.version}`,
           skill.delivery === 'guidance' ? '本轮指导' : 'Codex 原生', skill.blocked_reason ?? skill.description].filter(Boolean).join(' · ')}</small></button>)
           : kind === 'plugins' ? visibleCapabilities.map(item => <button type="button" key={item.id} disabled={!item.allowed} onClick={() => select(item)}>
-            <strong>{item.name || item.id}</strong><small>{[item.source, `v${item.version}`, item.allowed ? item.description : '当前访问模式不可执行'].join(' · ')}</small>
+            <strong title={item.name || item.id}>{item.name || item.id}</strong><small title={item.allowed ? item.description : undefined}>{[item.source, `v${item.version}`, item.allowed ? item.description : '当前访问模式不可执行'].join(' · ')}</small>
           </button>) : visibleWorkflows.map(item => <button type="button" key={item.package.id} onClick={() => { close(); onWorkflow?.({ id: item.package.id, digest: item.package_digest, workspace: scope.workspace_root }); }}>
-            <strong>{item.package.name}</strong><small>{item.source} · v{item.package.version} · 审阅启动参数</small>
+            <strong title={item.package.name}>{item.package.name}</strong><small>{item.source} · v{item.package.version} · 审阅启动参数</small>
           </button>)}
-        {loading ? <p role="status">正在读取…</p> : (kind === 'skills' ? !visibleSkills.length : kind === 'plugins' ? !visibleCapabilities.length : !visibleWorkflows.length)
+        {catalogError ? <div className="conversation-capability-notice"><p role="alert">{catalogError}</p><button type="button" className="btn" onClick={() => setRetry(value => value + 1)}>重试</button></div>
+          : loading ? <p role="status">正在读取…</p> : (kind === 'skills' ? !visibleSkills.length : kind === 'plugins' ? !visibleCapabilities.length : !visibleWorkflows.length)
           && !issue ? <p role="status">没有匹配的能力</p> : null}
+        {issue ? <p role="alert">{issue}</p> : null}
       </div>
-    </>}
-    {issue ? <p role="alert">{issue}</p> : null}
+    </div>}
   </ModalSurface>;
 }
 

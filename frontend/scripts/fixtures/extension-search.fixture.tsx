@@ -23,9 +23,18 @@ const props = values => ({ onRefresh: noop, onLoadPresets: async () => ({presets
 const workspace = { root: 'C:/fixture', enabled: true };
 const alignment = new URLSearchParams(location.search).has('alignment');
 const alignmentWorkflows = [{ workflow_id: 'fixture.release', name: '发布前检查', version: '1.0.0', description: '构建验证与交付检查', source: 'local', managed: false }];
+const polishScenario = new URLSearchParams(location.search).get('ui-polish');
+const longName = '软件分发助手 · '.repeat(12) + '长中文名称';
+const brand = { url: 'data:image/svg+xml,%3Csvg xmlns=%22http://www.w3.org/2000/svg%22 viewBox=%220 0 32 32%22%3E%3Crect width=%2232%22 height=%2232%22 rx=%227%22 fill=%22%23266b72%22/%3E%3Ccircle cx=%2216%22 cy=%2216%22 r=%226%22 fill=%22white%22/%3E%3C/svg%3E', source: 'author' };
+const polishSkill = { skill_id: 'fixture.release-skill', version: '1.4.1', name: longName, description: '用于桌面项目分发和版本检查。', source: 'local', icon: brand,
+  risk_summary: 'read_only_by_default; publish_requires_user_confirmation_and_agent_oauth_scope', signature: 'fixture-signature' };
+const polishWorkflow = { package: { id: 'fixture.named-workflow', name: '用名称显示角色的工作流', version: '1.0.0', description: '验收角色展示',
+  roles: { 'internal-reviewer': { label: '发布复核员' } }, steps: [{ id:'review', title:'复核发布结果', kind:'manual', role_id:'internal-reviewer', depends_on: [] }],
+  execution_policy: 'strict', supported_runtimes: [], artifacts: [] }, source:'local', enabled: true, metrics: { terminal_runs: 0 } };
 const pack = { id: 'fixture.cover', name: '艺路 cover-key', version: '1.0.0', description: '封面艺术用途', tags: ['品牌'], path: 'C:/fixture/asset-packs/cover', source: 'workspace', license: 'fixture', installed: true, content_sha256: 'a'.repeat(64), resources: [] };
 let assetError = false;
 let assetPackCount = 1;
+let allowMarketRecovery = false;
 assetPacks.request = async operation => {
   if (assetError) throw new Error('素材包读取失败：测试来源暂不可用');
   if (operation === 'list') return { items: Array.from({length: assetPackCount}, (_, index) => index ? {...pack, id: `fixture.cover.${index}`, name: `素材包长列表 ${index}`} : pack), total: assetPackCount, warnings: [] };
@@ -46,16 +55,28 @@ const installedPanels = {
   policy: () => <ManagedCapabilitiesPanel assetKind="all" desired={null} loading={false} error="" registry={null} skillStatus={null} />,
 };
 function App() {
-  const [page, setPage] = useState(alignment ? 'market' : 'installed');
-  const [kind, setKind] = useState('asset_pack');
+  const [page, setPage] = useState(alignment || polishScenario === 'market' ? 'market' : polishScenario === 'workflow' ? 'standalone' : 'installed');
+  const [kind, setKind] = useState(polishScenario === 'workflow' ? 'workflow' : 'asset_pack');
   const [query, setQuery] = useState('');
-  window.extensionFixture = { setPage, setKind, setAssetError: value => { assetError = value; }, setAssetPackCount: value => { assetPackCount = value; } };
+  const [failed, setFailed] = useState(true);
+  window.extensionFixture = { setPage, setKind, setAssetError: value => { assetError = value; }, setAssetPackCount: value => { assetPackCount = value; },
+    allowMarketRecovery: () => { allowMarketRecovery = true; } };
   const Panel = installedPanels[kind];
   return <ConfirmProvider><main style={{width:'calc(100% - 32px)', maxWidth:1050, height:'calc(100vh - 32px)', margin:16, display:'flex', flexDirection:'column', minWidth:0}}>
     {page === 'installed' ? <InstalledPage kind={kind} counts={{plugin:1,skill:0,workflow:1,expert:1,instruction:7,mcp:1,asset_pack:1,policy:0}} dashboardEnabled onSelectKind={setKind}><Panel /></InstalledPage>
     : page === 'control' ? <div className="extension-search-toolbar"><ExtensionSearch query={query} onQueryChange={setQuery} label="搜索扩展" /></div>
-    : page === 'standalone' ? <Panel />
-    : page === 'market' ? <ExtensionsPage {...props({ errors: [], plugins: [], installedPlugins: [], skills: [], installedSkills: [], workflows: alignment ? alignmentWorkflows : [], installedWorkflows: [], units: [], instructionPacks: [], experts: [], expertCatalog: [], installTargets: [], workspace, extensionSources: { sources: [] }, extensionSourceSnapshot: null, extensionSourcesLoading: false, extensionSourcesError: '', openSourcesRequest: 0, openMcpRequest: 0, onLoadWorkflowVersions: async () => [], mcp })} />
+    : page === 'standalone' ? polishScenario === 'workflow'
+      ? <WorkflowsPage {...props({ mode: 'library', loading: false, error: '', snapshot: { workflows: [polishWorkflow], runs: [], library_issues: failed ? [
+        { package_id: 'com.himind.workflow.broken-package', version: '1.0.0', message: 'dependency content changed: C:/' + 'long-path-'.repeat(25) },
+      ] : [] }, onRefresh: () => setFailed(false) })} />
+      : <Panel />
+    : page === 'market' ? <ExtensionsPage {...props({
+      errors: polishScenario === 'market' && failed ? [{ kind: 'skill', module: '技能市场', message: '一个远端技能来源暂不可用' }] : [],
+      plugins: [], installedPlugins: [], skills: polishScenario === 'market' ? [polishSkill] : [], installedSkills: [],
+      workflows: alignment ? alignmentWorkflows : [], installedWorkflows: [], units: [], instructionPacks: [], experts: [], expertCatalog: [], installTargets: [], workspace,
+      extensionSources: { sources: [] }, extensionSourceSnapshot: null, extensionSourcesLoading: false, extensionSourcesError: '', openSourcesRequest: 0, openMcpRequest: 0,
+      onLoadWorkflowVersions: async () => [], onLoadSkillVersions: async () => [], onRefresh: () => { if (allowMarketRecovery) setFailed(false); }, mcp,
+    })} />
     : <ExtensionDevelopmentPage {...props({ dashboardEnabled: false, workspace, sources: [], workspaces: [{root:'C:/fixture',name:'fixture',available:true,valid:true,has_catalog:false,extension_count:0}], projects: [], remoteProjects: [], pluginDrafts: [], skillDrafts: [], workflowDrafts: [], expertDrafts: [], instructionDrafts: [], extensionActivations: [], pluginSubmissions: [], skillSubmissions: [], workflowSubmissions: [], availablePlugins: [], invitations: [], accountAuthorized: false, busyAction: '', loading: false })} />}
   </main></ConfirmProvider>;
 }

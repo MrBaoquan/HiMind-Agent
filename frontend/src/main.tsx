@@ -2688,12 +2688,12 @@ function AgentApp() {
     if (page === 'extensions') return <ExtensionsPage
       loading={pluginsLoading || workflowLoading || extensionSourcesLoading}
       errors={[
-        pluginCatalogError ? { module: '插件', message: pluginCatalogError } : null,
-        instructionPackError ? { module: '项目规则', message: instructionPackError } : null,
-        skillMarketError ? { module: '技能市场', message: skillMarketError } : null,
-        workflowError ? { module: '工作流', message: workflowError } : null,
-        skillError ? { module: '技能', message: skillError } : null,
-        extensionSourcesError ? { module: '来源', message: extensionSourcesError } : null,
+        pluginCatalogError ? { kind: 'plugin', module: '插件目录', message: pluginCatalogError } : null,
+        instructionPackError ? { kind: 'instruction', module: '项目规则目录', message: instructionPackError } : null,
+        skillMarketError ? { kind: 'skill', module: '技能市场', message: skillMarketError } : null,
+        workflowError ? { kind: 'workflow', module: '工作流目录', message: workflowError } : null,
+        skillError ? { kind: 'skill', module: '本机技能状态', message: skillError } : null,
+        extensionSourcesError ? { kind: 'sources', module: '扩展来源', message: extensionSourcesError } : null,
       ].filter((item): item is MarketLoadError => item !== null)}
       plugins={pluginCatalog}
       instructionPacks={instructionPacks}

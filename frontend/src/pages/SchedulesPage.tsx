@@ -246,6 +246,40 @@ function isLegacyMissionSchedule(schedule: Schedule) {
   return schedule.kind === 'mission' && storedMissionPermission(schedule.input) === 'legacy';
 }
 
+function ScheduleRunDiagnostic({ error }: { error: string }) {
+  const [copyStatus, setCopyStatus] = useState('');
+  let message = '请打开运行记录或查看原始诊断，确认失败原因。';
+  const payload = error.indexOf('{');
+  if (payload >= 0) {
+    try {
+      const detail: unknown = JSON.parse(error.slice(payload));
+      if (detail && typeof detail === 'object' && 'message' in detail && typeof detail.message === 'string' && detail.message.trim()) {
+        message = detail.message;
+      }
+    } catch { /* Older runners may only provide free-form diagnostics. */ }
+  } else if (error.length <= 160) {
+    message = error;
+  }
+
+  return <div className="schedule-run-diagnostic">
+    <p>{message}</p>
+    <small>影响范围：本次执行</small>
+    <details>
+      <summary>原始诊断</summary>
+      <pre>{error}</pre>
+      <button type="button" className="btn" onClick={async () => {
+        try {
+          await navigator.clipboard.writeText(error);
+          setCopyStatus('诊断已复制');
+        } catch {
+          setCopyStatus('复制失败，可选中原文手动复制。');
+        }
+      }}>复制诊断</button>
+      {copyStatus ? <small role="status">{copyStatus}</small> : null}
+    </details>
+  </div>;
+}
+
 function MissionScheduleHistoryPanel({ id, refresh, onLoad, onOpen, canTrigger, visible = true }: {
   id: string;
   refresh: number;
@@ -504,6 +538,7 @@ export function SchedulesPage({ active = true, snapshot, skills, onRefreshWorkfl
   const [weixinRoutesError, setWeixinRoutesError] = useState(false);
   const [registryRefresh, setRegistryRefresh] = useState(0);
   const [historyRefresh, setHistoryRefresh] = useState(0);
+  const occurrenceHistory = useRef<HTMLDivElement>(null);
   const [manualReceipt, setManualReceipt] = useState<{ scheduleId: string; receipt: MissionScheduleOccurrence } | null>(null);
   const triggerRequests = useRef<Record<string, string>>({});
   // 记录"表单当前装载的是哪条计划、装载时长什么样"，用于区分未保存改动与存储侧变更。
@@ -1519,20 +1554,26 @@ export function SchedulesPage({ active = true, snapshot, skills, onRefreshWorkfl
                         详情不再挂第二枚按钮，也没有第二处说「已停用」。 */}
                     <small>{requiresUpgrade ? '旧计划需升级执行权限后才能启用或立即创建任务。' : selected.enabled ? formatCountdown(selected.next_run_at, nowMs) : '打开左侧的开关后恢复自动运行'}</small>
                   </div>
-                  <div><span>上次结果</span><strong>{lastResultLabel(selected)}</strong>{selected.last_run_at ? <small>{formatStamp(selected.last_run_at)}</small> : null}</div>
-                </div>
-                {selected.kind === 'workflow' && (onOpenWorkflow || (onOpenWorkflowRun && selected.last_run_id)) ? <div className="schedule-actions">
-                  {onOpenWorkflow ? <button type="button" className="btn" onClick={() => onOpenWorkflow(selected.target_id)}>打开工作流</button> : null}
-                  {onOpenWorkflowRun && selected.last_run_id ? <button type="button" className="btn" onClick={() => onOpenWorkflowRun(selected.last_run_id)}>查看上次运行</button> : null}
-                </div> : null}
-                {selected.kind === 'skill' && selected.last_run_id ? (
-                  <div className="schedule-actions">
-                    <button type="button" className="btn" onClick={() => void onRevealSkillRun(selected.last_run_id)}>
-                      <FolderOpen size={14} />打开上次结果
-                    </button>
+                  <div className="schedule-last-result">
+                    <span>上次结果</span>
+                    <strong>{lastResultLabel(selected)}</strong>
+                    {selected.last_run_at ? <small>{formatStamp(selected.last_run_at)}</small> : null}
+                    {selected.last_error ? <ScheduleRunDiagnostic key={selected.id + ':' + selected.last_error} error={selected.last_error} /> : null}
+                    {selected.kind === 'workflow' && onOpenWorkflowRun && selected.last_run_id
+                      ? <button type="button" className="btn" onClick={() => onOpenWorkflowRun(selected.last_run_id)}>{selected.last_error ? '查看失败运行' : '查看上次运行'}</button>
+                      : null}
+                    {selected.kind === 'skill' && selected.last_run_id ? (
+                      <button type="button" className="btn" onClick={() => void onRevealSkillRun(selected.last_run_id)}>
+                        <FolderOpen size={14} />{selected.last_error ? '打开失败运行记录' : '打开上次结果'}
+                      </button>
+                    ) : null}
+                    {selected.kind === 'mission' && selected.last_error
+                      ? <button type="button" className="btn" onClick={() => occurrenceHistory.current?.focus()}>查看触发历史</button> : null}
                   </div>
-                ) : null}
-                {selected.last_error ? <div className="workflow-inline-error">{selected.last_error}</div> : null}
+                </div>
+                {selected.kind === 'workflow' && onOpenWorkflow ? <div className="schedule-actions">
+                  <button type="button" className="btn btn-quiet" onClick={() => onOpenWorkflow(selected.target_id)}>打开工作流</button>
+                </div> : null}
                 {selected.kind === 'mission' && manualReceipt?.scheduleId === selected.id ? (
                   <p role="status">{OCCURRENCE_STATUS[manualReceipt.receipt.status]}</p>
                 ) : null}
@@ -1970,7 +2011,7 @@ export function SchedulesPage({ active = true, snapshot, skills, onRefreshWorkfl
                   onLoadScheduleAuthorization={onLoadScheduleAuthorization} onRequestScheduleAuthorization={onRequestScheduleAuthorization}
                   onEnableScheduleAuthorization={onEnableScheduleAuthorization} onRevokeScheduleAuthorization={onRevokeScheduleAuthorization}
                   onOpenApprovals={onOpenApprovals} onChanged={() => { void onLoadSchedules().then(setList); setHistoryRefresh(value => value + 1); }} /> : null}
-                <MissionScheduleHistoryPanel visible={active} key={`${selected.id}:${historyRefresh}`} id={selected.id} refresh={historyRefresh} onLoad={onLoadMissionHistory} onOpen={onOpenMission} canTrigger={!requiresUpgrade} />
+                <div ref={occurrenceHistory} tabIndex={-1}><MissionScheduleHistoryPanel visible={active} key={`${selected.id}:${historyRefresh}`} id={selected.id} refresh={historyRefresh} onLoad={onLoadMissionHistory} onOpen={onOpenMission} canTrigger={!requiresUpgrade} /></div>
               </>
             ) : null}
             {!editMode && selected?.kind === 'skill' ? (

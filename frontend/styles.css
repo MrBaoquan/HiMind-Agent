@@ -293,23 +293,16 @@
 .workflow-list > button:hover, .workflow-run-list > button:hover, .workflow-list > button.active, .workflow-run-list > button.active { border-color: var(--primary-border); background: var(--primary-soft); }
 .workflow-list-mark { width: 30px; height: 30px; display: grid; place-items: center; border-radius: var(--radius); color: var(--primary); background: var(--primary-soft); }
 .workflow-list-mark.is-danger { color: var(--danger); background: #fee2e2; }
-/* 读取失败的制品留在列表里，用户能看到「坏了、坏在哪」，并从同一行清理掉。 */
-.workflow-list-issue { min-height: 72px; min-width: 0; display: grid; grid-template-columns: 30px minmax(0, 1fr) auto; align-items: center; gap: var(--space-2); padding: var(--space-2); border: 1px solid var(--danger-border); border-radius: var(--radius); background: #fef2f2; }
-.workflow-list-issue > span:not(.workflow-list-mark) { min-width: 0; display: grid; gap: 2px; }
-.workflow-list-issue strong, .workflow-list-issue small { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.workflow-list-issue strong { font-size: 12px; font-weight: 600; }
-.workflow-list-issue small { color: var(--text-muted); font-size: 11px; }
-/* 原因行给两行：单行省略会把「怎么办」截掉，用户只剩悬停才能读全。 */
-.workflow-list-issue .workflow-list-issue-reason { color: var(--danger); white-space: normal; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; }
+.workflow-list > .workflow-list-issue { min-height: 50px; grid-template-columns: 30px minmax(0, 1fr); }
+.workflow-list-issue small { color: var(--danger); }
+.workflow-issue-detail { overflow-wrap: anywhere; }
+.workflow-issue-detail > h2 { margin-block: 0 var(--space-2); font-size: var(--fs-title); }
+.workflow-issue-detail .actions-row { flex-wrap: wrap; margin-block: var(--space-3); }
 
 /* Readable failure summaries, with complete diagnostics available on demand. */
 .workflow-issue-diagnostic { min-width: 0; font-size: var(--fs-meta); }
-.workflow-issue-diagnostic summary { display: flex; align-items: center; justify-content: space-between; gap: var(--space-1); color: var(--danger); cursor: pointer; }
-.workflow-issue-diagnostic[open] summary svg { transform: rotate(90deg); }
-.workflow-issue-diagnostic p { margin: var(--space-2) 0; color: var(--text-muted); }
+.workflow-issue-diagnostic summary { color: var(--text-secondary); cursor: pointer; }
 .workflow-issue-diagnostic code, .workflow-issue-diagnostic pre { display: block; margin: var(--space-2) 0; white-space: pre-wrap; overflow-wrap: anywhere; font-size: var(--fs-meta); }
-.workflow-list-issue:has(.workflow-issue-diagnostic[open]) { grid-template-columns: minmax(0, 1fr) auto; }
-.workflow-list-issue:has(.workflow-issue-diagnostic[open]) > .workflow-list-mark { display: none; }
 
 .workflow-list button > span:not(.workflow-list-mark):not(.pill), .workflow-run-list button > span:not(.pill) { min-width: 0; display: grid; gap: 2px; }
 .workflow-list strong, .workflow-list small, .workflow-run-list strong, .workflow-run-list small { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
@@ -2263,7 +2256,11 @@ button:focus-visible, input:focus-visible, select:focus-visible { outline: 2px s
 .blocker span { margin-top: 1px; color: #c2410c; font-size: 12px; }
 .blocker.neutral { border-color: #e2e8f0; color: #334155; background: #f8fafc; }
 .blocker.neutral span { color: var(--text-subtle); }
-.market-load-errors span + span { margin-top: 4px; }
+.market-load-errors { align-items: start; margin: 0 0 var(--space-2); color: var(--text); background: var(--surface-muted); }
+.market-load-errors > svg { flex: none; margin-block-start: var(--space-2); color: var(--warning); }
+.market-load-errors > details { flex: 1; min-width: 0; padding-block: var(--space-2); overflow-wrap: anywhere; }
+.market-load-errors > details > p { margin: var(--space-1) 0 0; color: var(--text-muted); }
+.market-load-errors > button { flex: none; }
 .account-blocker { align-items: center; }
 .account-blocker > div { min-width: 0; flex: 1; }
 
@@ -5302,6 +5299,16 @@ img { outline: 1px solid rgba(0, 0, 0, .1); outline-offset: -1px; }
    读态不再有那条，56px 会变成面板底部一段没有内容的空白。
    改法：读态收到 12px，编辑/新建态（`.is-editing`）恢复 56px。 */
 .schedule-detail-scroll { padding-bottom: var(--space-3); }
+.schedule-detail-panel .schedule-detail-scroll > .workflow-section > .workflow-run-context { margin-block-start: 0; }
+.schedule-last-result { min-width: 0; }
+.schedule-last-result > .btn { justify-self: start; margin-block-start: var(--space-2); }
+.schedule-run-diagnostic { overflow-wrap: anywhere; }
+.schedule-run-diagnostic > p { margin: var(--space-2) 0 var(--space-1); }
+.schedule-run-diagnostic details { margin-block-start: var(--space-2); color: var(--text-secondary); }
+.schedule-run-diagnostic pre { max-height: 12rem; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; }
+@media (max-width: 640px) {
+  .workflow-run-context.is-schedule { grid-template-columns: minmax(0, 1fr); }
+}
 .schedule-detail-panel.is-editing .schedule-detail-scroll { padding-bottom: 56px; }
 
 /* 28. 窄窗口下回到整页滚动。
@@ -5448,6 +5455,7 @@ img { outline: 1px solid rgba(0, 0, 0, .1); outline-offset: -1px; }
 .development-collaborator-search input:focus,
 .quick-access-dialog-search input:focus {
   box-shadow: none;
+  outline: none;
 }
 
 /* 37. 外壳有底色时，内层 input 不能再自带白底。
@@ -6624,14 +6632,16 @@ img { outline: 1px solid rgba(0, 0, 0, .1); outline-offset: -1px; }
 .market-workspace.adaptive-catalog .market-list { display: block; padding: 0; }
 .market-workspace.adaptive-catalog .market-item {
   min-height: 54px;
-  grid-template-columns: 32px minmax(0, 1fr) auto;
+  grid-template-columns: 38px minmax(0, 1fr) auto;
   padding-inline: var(--space-3);
   border: 0;
   border-block-end: 1px solid var(--border);
   border-radius: 0;
 }
 .market-workspace.adaptive-catalog .market-item .skill-state-label { grid-area: auto; }
-.market-workspace.adaptive-catalog .market-item .extension-icon { width: 32px; height: 32px; }
+@media (max-width: 760px) {
+  .market-kind-bar:has(> .extension-search-toolbar) > .market-kind-tabs { flex-wrap: wrap; overflow: visible; }
+}
 .market-workspace.adaptive-catalog .market-item:is(:hover, .selected) { background: var(--neutral-soft); }
 .market-workspace.adaptive-catalog .catalog-item-author { display: none; }
 .market-workspace.adaptive-catalog.has-detail > .market-detail { display: flex; flex-direction: column; border-inline-start: 1px solid var(--border); }
