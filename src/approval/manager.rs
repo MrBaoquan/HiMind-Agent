@@ -48,7 +48,20 @@ impl ApprovalManager {
         title: String,
         description: String,
     ) -> Result<ApprovalFact, String> {
-        self.begin_bound_approval(subject, title, description, false)
+        self.begin_bound_approval(SCHEDULE_APPROVAL_KEY, subject, title, description, false)
+    }
+
+    /// Persist a user-reviewed host contract under its own operation key.
+    /// This keeps long-lived, scope-bound approvals distinct from one-shot
+    /// capability prompts while sharing the durable subject ledger.
+    pub(crate) fn begin_action_subject_approval(
+        &self,
+        subject: ApprovalSubject,
+        title: String,
+        description: String,
+    ) -> Result<ApprovalFact, String> {
+        let request_type = subject.kind.clone();
+        self.begin_bound_approval(&request_type, subject, title, description, false)
     }
 
     pub(crate) fn begin_read_only_schedule_approval(
@@ -57,11 +70,12 @@ impl ApprovalManager {
         title: String,
         description: String,
     ) -> Result<ApprovalFact, String> {
-        self.begin_bound_approval(subject, title, description, true)
+        self.begin_bound_approval(SCHEDULE_APPROVAL_KEY, subject, title, description, true)
     }
 
     fn begin_bound_approval(
         &self,
+        request_type: &str,
         subject: ApprovalSubject,
         title: String,
         description: String,
@@ -96,8 +110,7 @@ impl ApprovalManager {
         let existing = facts.iter().rposition(|fact| fact.id == id);
         if let Some(index) = existing {
             let existing = &facts[index];
-            if existing.subject.as_ref() != Some(&subject)
-                || existing.request_type != SCHEDULE_APPROVAL_KEY
+            if existing.subject.as_ref() != Some(&subject) || existing.request_type != request_type
             {
                 return Err("审批合同绑定不匹配，不能复用已有审批".into());
             }
@@ -120,7 +133,7 @@ impl ApprovalManager {
         let fact = ApprovalFact {
             schema_version: 2,
             id,
-            request_type: SCHEDULE_APPROVAL_KEY.into(),
+            request_type: request_type.into(),
             title,
             description,
             resolved_at_unix: if status == ApprovalFactStatus::Pending {
@@ -194,9 +207,11 @@ impl ApprovalManager {
         let fact = self
             .subject_approval_fact(approval_id)?
             .ok_or("定时授权审批不存在")?;
+        let valid_request_type = fact.request_type == SCHEDULE_APPROVAL_KEY
+            || (!read_only_schedule && fact.request_type == subject.kind);
         if fact.schema_version < 2
             || fact.subject.as_ref() != Some(subject)
-            || fact.request_type != SCHEDULE_APPROVAL_KEY
+            || !valid_request_type
             || fact.status != ApprovalFactStatus::Approved
             || fact.resolved_at_unix == 0
             || (fact.expires_at_unix != 0 && fact.expires_at_unix <= unix_now())

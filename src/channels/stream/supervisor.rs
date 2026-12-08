@@ -6,10 +6,16 @@ use crate::capability::{
 };
 use crate::channels::contracts::{ChannelInstance, ChannelRealm, LOCAL_PLUGIN_STREAM_INSTALLATION};
 use crate::channels::workflow_trigger::{self, host as workflows};
-use crate::store::local_runs::channel_work_queue::ChannelInboxOutcome;
+use crate::store::local_runs::channel_records::{
+    ChannelDeliveryAuthorization, ChannelDeliveryIntent, ChannelDeliveryOutcome,
+    ChannelDeliveryState, StreamInboxEntry,
+};
 use crate::store::{
     atomic_file,
-    local_runs::{channel_records::ChannelReceiverLease, LocalRunLedger},
+    local_runs::{
+        channel_records::ChannelReceiverLease, channel_work_queue::ChannelInboxOutcome,
+        LocalRunLedger,
+    },
 };
 use fs4::fs_std::FileExt;
 use serde::{Deserialize, Serialize};
@@ -30,6 +36,8 @@ pub(crate) mod desktop_inbox;
 
 pub(crate) const ENTRY: &str = "host.channel.stream.v1";
 const SUBJECT: &str = "channel.receiver.scope";
+const ACTION_SUBJECT: &str = "channel.action.authorization";
+const SMALL_TALK_ACTION: &str = "small_talk_mention_reply";
 const ORGANIZE_PERMISSION: &str = "channel.message.organize";
 const ACCOUNT_MENTIONS_PERMISSION: &str = "channel.message.stream.account-mentions";
 const ACCOUNT_DIRECT_PERMISSION: &str = "channel.message.stream.account-direct";
@@ -129,10 +137,530 @@ enum Request {
     WorkflowList {
         id: String,
     },
+    ActionStatus {
+        id: String,
+        conversation_id: String,
+        parent_capability: String,
+        reply_capability: String,
+    },
+    ActionConfigure {
+        id: String,
+        conversation_id: String,
+        parent_capability: String,
+        reply_capability: String,
+        enabled: bool,
+    },
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ActionContract {
+    pub(crate) owner: String,
+    pub(crate) subscription_id: String,
+    pub(crate) subscription_revision: u64,
+    pub(crate) organization_id: String,
+    pub(crate) account_id: String,
+    pub(crate) conversation_id: String,
+    pub(crate) category: String,
+    pub(crate) parent_capability: String,
+    pub(crate) reply_capability: String,
+    pub(crate) parent_plugin_version: String,
+    pub(crate) parent_plugin_path: String,
+    pub(crate) parent_contract: Value,
+    pub(crate) reply_plugin_id: String,
+    pub(crate) reply_plugin_version: String,
+    pub(crate) reply_plugin_path: String,
+    pub(crate) reply_contract: Value,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ActionAuthorization {
+    pub(crate) id: String,
+    pub(crate) revision: u64,
+    pub(crate) enabled: bool,
+    pub(crate) approval_id: String,
+    pub(crate) contract: ActionContract,
+}
+
+impl ActionAuthorization {
+    fn subject(&self) -> Result<ApprovalSubject> {
+        Ok(ApprovalSubject {
+            kind: ACTION_SUBJECT.into(),
+            id: self.id.clone(),
+            revision: self.revision,
+            sha256: digest(&serde_json::to_vec(&self.contract)?),
+        })
+    }
+
+    fn approved(&self) -> Result<crate::approval::types::ApprovalFact> {
+        if !self.enabled {
+            return Err("CHANNEL_ACTION_DISABLED".into());
+        }
+        Ok(ApprovalManager::global()
+            .verify_subject_approval(&self.approval_id, &self.subject()?)?)
+    }
+}
+
+fn message_after_action_approval(message: &StreamInboxEntry, approved_at: u64) -> bool {
+    i64::try_from(approved_at).is_ok_and(|approved_at| {
+        message.received_at >= approved_at
+            && message
+                .occurred_at_ms
+                .is_some_and(|at| at.div_euclid(1000) >= approved_at)
+    })
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct ChannelActionGrant {
+    pub(crate) authorization: ActionAuthorization,
+    pub(crate) lease: ChannelReceiverLease,
+    pub(crate) message: crate::store::local_runs::channel_records::StreamInboxEntry,
+    pub(crate) auto_send_eligible: bool,
 }
 
 pub(in crate::channels) fn subscriptions_path() -> PathBuf {
     crate::store::paths::agent_home().join("data/channel-streams.json")
+}
+
+fn action_authorizations_path() -> PathBuf {
+    crate::store::paths::agent_home().join("data/channel-action-authorizations.json")
+}
+
+fn action_authorization_id(
+    owner: &str,
+    subscription_id: &str,
+    conversation_id: &str,
+) -> Result<String> {
+    Ok(format!(
+        "channel-action-{}",
+        digest(&serde_json::to_vec(&(
+            owner,
+            subscription_id,
+            conversation_id,
+            SMALL_TALK_ACTION
+        ))?)
+    ))
+}
+
+fn action_authorizations(path: &Path) -> Result<BTreeMap<String, ActionAuthorization>> {
+    match fs::read(path) {
+        Ok(bytes) => Ok(serde_json::from_slice(&bytes)?),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(BTreeMap::new()),
+        Err(error) => Err(error.into()),
+    }
+}
+
+fn save_action_authorizations(
+    path: &Path,
+    rows: &BTreeMap<String, ActionAuthorization>,
+) -> Result<()> {
+    Ok(atomic_file::atomic_write(
+        path,
+        &serde_json::to_vec_pretty(rows)?,
+    )?)
+}
+
+fn action_contract(
+    record: &Subscription,
+    conversation_id: &str,
+    parent_capability: &str,
+    reply_capability: &str,
+) -> Result<ActionContract> {
+    let scope = record
+        .contract
+        .scopes
+        .first()
+        .ok_or("CHANNEL_STREAM_SCOPE_REQUIRED")?;
+    if !record.enabled
+        || !scope.account_mentions
+        || scope.kind != crate::channels::contracts::ConversationKind::Group
+    {
+        return Err("CHANNEL_ACTION_REQUIRES_ENABLED_ACCOUNT_GROUP_MENTIONS".into());
+    }
+    if !super::identifier(conversation_id) {
+        return Err("CHANNEL_ACTION_CONVERSATION_INVALID".into());
+    }
+    let (owner_plugin, view_id) = record
+        .owner
+        .split_once('/')
+        .ok_or("CHANNEL_STREAM_OWNER_INVALID")?;
+    let (caller, contribution, _) = plugin::plugin_view_entry(owner_plugin, view_id)?
+        .ok_or("CHANNEL_STREAM_OWNER_UNAVAILABLE")?;
+    if caller.id != owner_plugin
+        || !contribution
+            .external_capabilities
+            .iter()
+            .any(|id| id == ENTRY)
+        || !caller
+            .permissions
+            .iter()
+            .any(|permission| permission == ORGANIZE_PERMISSION)
+        || !caller
+            .permissions
+            .iter()
+            .any(|permission| permission == plugin::BROKER_EXTERNAL_WRITE_PERMISSION)
+    {
+        return Err("CHANNEL_ACTION_CALLER_UNAVAILABLE".into());
+    }
+    let parent = caller
+        .capabilities
+        .iter()
+        .find(|capability| capability.id == parent_capability)
+        .ok_or("CHANNEL_ACTION_PARENT_UNAVAILABLE")?;
+    let write_scope = parent
+        .broker_write_scope
+        .as_ref()
+        .ok_or("CHANNEL_ACTION_PARENT_MUST_DECLARE_WRITE_SCOPE")?;
+    if parent.risk_level != "network_write"
+        || parent.availability != "local"
+        || write_scope.capability != reply_capability
+        || write_scope.input_field != "reply"
+        || !caller
+            .capability_dependencies
+            .iter()
+            .any(|dependency| dependency == reply_capability)
+    {
+        return Err("CHANNEL_ACTION_PARENT_CONTRACT_INVALID".into());
+    }
+    let reply_provider = plugin::scan_plugins()?
+        .into_iter()
+        .find(|provider| {
+            provider.enabled
+                && provider.status == "installed"
+                && provider.runtime == "process-jsonrpc-stdio"
+                && provider
+                    .permissions
+                    .iter()
+                    .any(|permission| permission == plugin::BROKER_EXTERNAL_WRITE_PERMISSION)
+                && provider.capabilities.iter().any(|capability| {
+                    capability.id == reply_capability
+                        && capability.broker_export
+                        && capability.risk_level == "network_write"
+                        && capability.availability == "local"
+                })
+        })
+        .ok_or("CHANNEL_ACTION_REPLY_PROVIDER_UNAVAILABLE")?;
+    let reply = reply_provider
+        .capabilities
+        .iter()
+        .find(|capability| capability.id == reply_capability)
+        .ok_or("CHANNEL_ACTION_REPLY_PROVIDER_UNAVAILABLE")?;
+    Ok(ActionContract {
+        owner: record.owner.clone(),
+        subscription_id: record.id.clone(),
+        subscription_revision: record.revision,
+        organization_id: scope.organization_id.clone(),
+        account_id: scope.account_id.clone(),
+        conversation_id: conversation_id.to_owned(),
+        category: SMALL_TALK_ACTION.into(),
+        parent_capability: parent_capability.to_owned(),
+        reply_capability: reply_capability.to_owned(),
+        parent_plugin_version: caller.version.clone(),
+        parent_plugin_path: caller.path.clone(),
+        parent_contract: serde_json::to_value(parent)?,
+        reply_plugin_id: reply_provider.id,
+        reply_plugin_version: reply_provider.version,
+        reply_plugin_path: reply_provider.path,
+        reply_contract: serde_json::to_value(reply)?,
+    })
+}
+
+fn action_status(
+    record: &Subscription,
+    conversation_id: &str,
+    parent_capability: &str,
+    reply_capability: &str,
+    authorization: Option<&ActionAuthorization>,
+) -> Result<Value> {
+    if let Some(authorization) = authorization {
+        let subject = authorization.subject()?;
+        let fact = ApprovalManager::global()
+            .subject_approval_fact(&authorization.approval_id)?
+            .filter(|fact| fact.subject.as_ref() == Some(&subject));
+        let current_contract =
+            action_contract(record, conversation_id, parent_capability, reply_capability).ok();
+        let state = if !authorization.enabled {
+            "disabled"
+        } else if current_contract.as_ref() != Some(&authorization.contract) {
+            "stale"
+        } else {
+            match fact.map(|fact| fact.status) {
+                Some(crate::approval::types::ApprovalFactStatus::Approved) => "approved",
+                Some(crate::approval::types::ApprovalFactStatus::Pending) => "pending",
+                Some(crate::approval::types::ApprovalFactStatus::Rejected) => "rejected",
+                Some(crate::approval::types::ApprovalFactStatus::Expired) => "expired",
+                Some(crate::approval::types::ApprovalFactStatus::Interrupted) => "interrupted",
+                None => "missing",
+            }
+        };
+        return Ok(
+            json!({"supported":true,"enabled":authorization.enabled,"state":state,
+            "conversation_id":authorization.contract.conversation_id,
+            "category":authorization.contract.category,"approval_id":authorization.approval_id}),
+        );
+    }
+    match action_contract(record, conversation_id, parent_capability, reply_capability) {
+        Ok(_) => Ok(
+            json!({"supported":true,"enabled":false,"state":"not_configured",
+            "conversation_id":conversation_id,"category":SMALL_TALK_ACTION}),
+        ),
+        Err(_) => Ok(
+            json!({"supported":false,"enabled":false,"state":"unavailable",
+            "conversation_id":conversation_id,"category":SMALL_TALK_ACTION}),
+        ),
+    }
+}
+
+fn configure_action_authorization(
+    record: &Subscription,
+    owner: &str,
+    conversation_id: &str,
+    parent_capability: &str,
+    reply_capability: &str,
+    enabled: bool,
+) -> Result<Value> {
+    if record.owner != owner {
+        return Err("CHANNEL_STREAM_NOT_FOUND".into());
+    }
+    let id = action_authorization_id(owner, &record.id, conversation_id)?;
+    let path = action_authorizations_path();
+    let _lock = atomic_file::lock(&path)?;
+    let mut rows = action_authorizations(&path)?;
+    let current = rows.get(&id).cloned();
+    if !enabled {
+        if let Some(mut authorization) = current {
+            if authorization.enabled || !authorization.approval_id.is_empty() {
+                authorization.revision = authorization
+                    .revision
+                    .checked_add(1)
+                    .ok_or("CHANNEL_ACTION_REVISION_OVERFLOW")?;
+                authorization.enabled = false;
+                authorization.approval_id.clear();
+                rows.insert(id.clone(), authorization);
+                save_action_authorizations(&path, &rows)?;
+            }
+        }
+        return action_status(
+            record,
+            conversation_id,
+            parent_capability,
+            reply_capability,
+            rows.get(&id),
+        );
+    }
+    let contract = action_contract(record, conversation_id, parent_capability, reply_capability)?;
+    if let Some(existing) = current
+        .as_ref()
+        .filter(|item| item.enabled && item.contract == contract)
+    {
+        let subject = existing.subject()?;
+        let pending_or_approved = ApprovalManager::global()
+            .subject_approval_fact(&existing.approval_id)?
+            .filter(|fact| fact.subject.as_ref() == Some(&subject));
+        if pending_or_approved.as_ref().is_some_and(|fact| {
+            matches!(
+                fact.status,
+                crate::approval::types::ApprovalFactStatus::Pending
+                    | crate::approval::types::ApprovalFactStatus::Approved
+            )
+        }) {
+            return action_status(
+                record,
+                conversation_id,
+                parent_capability,
+                reply_capability,
+                Some(existing),
+            );
+        }
+    }
+    let revision = current
+        .as_ref()
+        .map_or(Some(1), |item| item.revision.checked_add(1))
+        .ok_or("CHANNEL_ACTION_REVISION_OVERFLOW")?;
+    let mut authorization = ActionAuthorization {
+        id: id.clone(),
+        revision,
+        enabled: true,
+        approval_id: String::new(),
+        contract,
+    };
+    let fact = ApprovalManager::global().begin_action_subject_approval(
+        authorization.subject()?,
+        "批准群闲聊自动回复".into(),
+        format!("允许个人工作台仅在此已启用账号级群 @ 收件流中，对精确群的闲聊类 @ 消息调用已声明的引用回复能力。产品答疑、无依据问题和工作请求不包含在范围内。\n{}",
+            serde_json::to_string_pretty(&authorization.contract)?),
+    )?;
+    authorization.approval_id = fact.id;
+    rows.insert(id.clone(), authorization.clone());
+    save_action_authorizations(&path, &rows)?;
+    action_status(
+        record,
+        conversation_id,
+        parent_capability,
+        reply_capability,
+        rows.get(&id),
+    )
+}
+
+pub(crate) fn action_grant_for_message(
+    record: &Subscription,
+    lease: &ChannelReceiverLease,
+    message: &crate::store::local_runs::channel_records::StreamInboxEntry,
+    auto_send_eligible: bool,
+) -> Result<Option<ChannelActionGrant>> {
+    if !auto_send_eligible
+        || !record.enabled
+        || !record.contract.scopes.first().is_some_and(|scope| {
+            scope.account_mentions
+                && scope.kind == crate::channels::contracts::ConversationKind::Group
+        })
+    {
+        return Ok(None);
+    }
+    let id = action_authorization_id(&record.owner, &record.id, &message.conversation_id)?;
+    let Some(authorization) = action_authorizations(&action_authorizations_path())?.remove(&id)
+    else {
+        return Ok(None);
+    };
+    let Ok(fact) = authorization.approved() else {
+        return Ok(None);
+    };
+    if !message_after_action_approval(message, fact.resolved_at_unix)
+        || authorization.contract.subscription_revision != record.revision
+        || authorization.contract.owner != record.owner
+        || authorization.contract.conversation_id != message.conversation_id
+    {
+        return Ok(None);
+    }
+    Ok(Some(ChannelActionGrant {
+        authorization,
+        lease: lease.clone(),
+        message: message.clone(),
+        auto_send_eligible,
+    }))
+}
+
+pub(crate) fn verify_channel_action_grant(
+    grant: &ChannelActionGrant,
+    parent_capability: &str,
+    input: &Value,
+) -> Result<()> {
+    let (record, text) = verify_channel_action_contract(grant, parent_capability, input)?;
+    if text.trim().is_empty() {
+        return Err("CHANNEL_ACTION_REPLY_TEXT_REQUIRED".into());
+    }
+    let ledger = LocalRunLedger::open_default()?;
+    let (kind, current_message) = ledger
+        .channel_stream_entry(&record.id, &grant.message.request_id)?
+        .ok_or("CHANNEL_ACTION_SOURCE_MESSAGE_UNAVAILABLE")?;
+    if kind != crate::channels::contracts::ConversationKind::Group
+        || current_message.conversation_id != grant.message.conversation_id
+        || current_message.message_id != grant.message.message_id
+        || current_message.sender_id != grant.message.sender_id
+        || current_message.text != grant.message.text
+    {
+        return Err("CHANNEL_ACTION_SOURCE_MESSAGE_CHANGED".into());
+    }
+    ledger.validate_channel_receiver(&grant.lease, now())?;
+    Ok(())
+}
+
+fn verify_channel_action_contract(
+    grant: &ChannelActionGrant,
+    parent_capability: &str,
+    input: &Value,
+) -> Result<(Subscription, String)> {
+    if !grant.auto_send_eligible
+        || grant.authorization.contract.parent_capability != parent_capability
+        || grant.authorization.contract.category != SMALL_TALK_ACTION
+    {
+        return Err("CHANNEL_ACTION_SCOPE_MISMATCH".into());
+    }
+    let persisted = action_authorizations(&action_authorizations_path())?
+        .remove(&grant.authorization.id)
+        .ok_or("CHANNEL_ACTION_AUTHORIZATION_REVOKED")?;
+    if persisted != grant.authorization || !persisted.enabled {
+        return Err("CHANNEL_ACTION_AUTHORIZATION_REVOKED".into());
+    }
+    let fact = grant.authorization.approved()?;
+    if !message_after_action_approval(&grant.message, fact.resolved_at_unix) {
+        return Err("CHANNEL_ACTION_MESSAGE_PREDATES_APPROVAL".into());
+    }
+    let path = subscriptions_path();
+    let record = subscriptions(&path)?
+        .remove(&grant.authorization.contract.subscription_id)
+        .ok_or("CHANNEL_ACTION_SUBSCRIPTION_UNAVAILABLE")?;
+    ensure_current(&path, &record)?;
+    verified_connector(&record)?;
+    if record.revision != grant.authorization.contract.subscription_revision
+        || record.owner != grant.authorization.contract.owner
+        || !record.contract.scopes.first().is_some_and(|scope| {
+            scope.account_mentions
+                && scope.kind == crate::channels::contracts::ConversationKind::Group
+                && scope.organization_id == grant.authorization.contract.organization_id
+                && scope.account_id == grant.authorization.contract.account_id
+        })
+        || grant.message.conversation_id != grant.authorization.contract.conversation_id
+        || grant.message.message_id.is_empty()
+        || grant.message.sender_id.is_empty()
+    {
+        return Err("CHANNEL_ACTION_SUBSCRIPTION_SCOPE_CHANGED".into());
+    }
+    let parent = grant.authorization.contract.parent_capability.as_str();
+    let reply = grant.authorization.contract.reply_capability.as_str();
+    let current = action_contract(
+        &record,
+        &grant.authorization.contract.conversation_id,
+        parent,
+        reply,
+    )?;
+    if current != grant.authorization.contract {
+        return Err("CHANNEL_ACTION_CAPABILITY_CHANGED".into());
+    }
+    let reply_input = input.get("reply").ok_or("CHANNEL_ACTION_REPLY_REQUIRED")?;
+    for (field, expected) in [
+        (
+            "organization_id",
+            grant.authorization.contract.organization_id.as_str(),
+        ),
+        (
+            "account_id",
+            grant.authorization.contract.account_id.as_str(),
+        ),
+        ("conversation_id", grant.message.conversation_id.as_str()),
+        ("message_id", grant.message.message_id.as_str()),
+        ("sender_id", grant.message.sender_id.as_str()),
+    ] {
+        if reply_input[field].as_str() != Some(expected) {
+            return Err("CHANNEL_ACTION_REPLY_TARGET_CHANGED".into());
+        }
+    }
+    let text = reply_input["text"]
+        .as_str()
+        .ok_or("CHANNEL_ACTION_REPLY_TEXT_REQUIRED")?;
+    if !small_talk_reply_allowed(&grant.message.text, text) {
+        return Err("CHANNEL_ACTION_SMALL_TALK_ONLY".into());
+    }
+    Ok((record, text.to_owned()))
+}
+
+fn small_talk_reply_allowed(message: &str, reply: &str) -> bool {
+    let message = message.to_lowercase();
+    let reply = reply.trim();
+    let blocked = [
+        "svn", "himind", "unity", "ue4", "ue5", "产品", "版本", "仓库", "提交", "通知", "权限",
+        "安装", "配置", "检出", "上传", "修复", "需求", "项目", "工作", "调试", "发布", "验收",
+        "故障", "报错",
+    ];
+    !reply.is_empty()
+        && reply.chars().count() <= 1500
+        && !reply.contains("[待人工]")
+        && !reply.contains("http://")
+        && !reply.contains("https://")
+        && !blocked
+            .iter()
+            .any(|term| message.contains(term) || reply.to_lowercase().contains(term))
 }
 
 fn subscriptions(path: &Path) -> Result<BTreeMap<String, Subscription>> {
@@ -290,9 +818,10 @@ pub(crate) fn invoke(
     // The file is replaced atomically. Only subscription writers serialize;
     // reading a message must not queue behind receiver or approval writes.
     let _lock = match &request {
-        Request::Configure { .. } | Request::Enable { .. } | Request::Disable { .. } => {
-            Some(atomic_file::lock(&path)?)
-        }
+        Request::Configure { .. }
+        | Request::Enable { .. }
+        | Request::Disable { .. }
+        | Request::ActionConfigure { .. } => Some(atomic_file::lock(&path)?),
         _ => None,
     };
     let mut records = subscriptions(&path)?;
@@ -540,6 +1069,44 @@ pub(crate) fn invoke(
             owned(&records, &id, &owner)?;
             Ok(json!({"rules": workflows::list(&owner, &id)?}))
         }
+        Request::ActionStatus {
+            id,
+            conversation_id,
+            parent_capability,
+            reply_capability,
+        } => {
+            let record = owned(&records, &id, &owner)?;
+            record.approved()?;
+            let auth_path = action_authorizations_path();
+            let rows = action_authorizations(&auth_path)?;
+            let action_id = action_authorization_id(&owner, &record.id, &conversation_id)?;
+            action_status(
+                record,
+                &conversation_id,
+                &parent_capability,
+                &reply_capability,
+                rows.get(&action_id),
+            )
+        }
+        Request::ActionConfigure {
+            id,
+            conversation_id,
+            parent_capability,
+            reply_capability,
+            enabled,
+        } => {
+            let record = owned(&records, &id, &owner)?;
+            record.approved()?;
+            verified_connector(record)?;
+            configure_action_authorization(
+                record,
+                &owner,
+                &conversation_id,
+                &parent_capability,
+                &reply_capability,
+                enabled,
+            )
+        }
     }
 }
 
@@ -665,6 +1232,56 @@ fn selected_excerpt<'a>(original: &str, selected: Option<&'a str>) -> Result<&'a
 
 #[cfg(test)]
 #[test]
+fn account_group_action_identity_and_small_talk_classification_are_narrow() {
+    let first =
+        action_authorization_id("work-log.timeline", "stream-account", "approved-group").unwrap();
+    assert_eq!(
+        first,
+        action_authorization_id("work-log.timeline", "stream-account", "approved-group").unwrap()
+    );
+    assert_ne!(
+        first,
+        action_authorization_id("work-log.timeline", "other-stream", "approved-group").unwrap()
+    );
+    assert_ne!(
+        first,
+        action_authorization_id("work-log.timeline", "stream-account", "other-group").unwrap()
+    );
+    assert!(small_talk_reply_allowed(
+        "@我 周末过得怎么样？",
+        "周末挺好的，谢谢你！"
+    ));
+    assert!(!small_talk_reply_allowed(
+        "@我 周末过得怎么样？",
+        "我已经修好工作台了。"
+    ));
+    assert!(!small_talk_reply_allowed(
+        "@我 SVN 通知没收到",
+        "周末挺好的，谢谢你！"
+    ));
+    assert!(!small_talk_reply_allowed(
+        "@我 周末过得怎么样？",
+        "请看 https://example.invalid"
+    ));
+    let mut message = StreamInboxEntry {
+        request_id: "request".into(),
+        conversation_id: "approved-group".into(),
+        sender_id: "sender".into(),
+        sender: String::new(),
+        quote: None,
+        message_id: "message".into(),
+        occurred_at_ms: Some(101_000),
+        received_at: 102,
+        text: "早上好".into(),
+    };
+    assert!(message_after_action_approval(&message, 100));
+    assert!(!message_after_action_approval(&message, 102));
+    message.occurred_at_ms = None;
+    assert!(!message_after_action_approval(&message, 100));
+}
+
+#[cfg(test)]
+#[test]
 fn private_material_requires_exact_bounded_selection() {
     let source = "项目交接：验收素材 v2\npassword: fixture-secret";
     assert_eq!(
@@ -770,6 +1387,7 @@ fn organize_pending(
     ledger: &LocalRunLedger,
     lease: &Mutex<ChannelReceiverLease>,
     after: &mut Option<i64>,
+    gateway: &CapabilityGateway,
 ) -> Result<()> {
     let scope = &record.contract.scopes[0];
     let pending = {
@@ -886,14 +1504,318 @@ fn organize_pending(
         false,
         Some(&check),
     )?;
+    drop(_policy);
+    if scope.account_mentions
+        && event.conversation_kind == crate::channels::contracts::ConversationKind::Group
+    {
+        let Some((_, message)) =
+            ledger.channel_stream_entry(&record.id, &pending.record.request_id)?
+        else {
+            return Err("CHANNEL_STREAM_MESSAGE_NOT_FOUND".into());
+        };
+        let Some(reply_scope) = message_route_scope(scope, &message)? else {
+            return finish(ChannelInboxOutcome::Ignored);
+        };
+        let fact = ApprovalManager::global()
+            .subject_approval_fact(&record.approval_id)?
+            .ok_or("CHANNEL_STREAM_APPROVAL_UNAVAILABLE")?;
+        let approved_at = i64::try_from(fact.resolved_at_unix.max(fact.created_at_unix))?;
+        let decide = || {
+            plugin::invoke_plugin_capability_checked(
+                &plugin,
+                capability,
+                json!({"operation":"response", "material":{
+                    "subscription_id":record.id, "kind":"group", "organization_id":scope.organization_id,
+                    "account_id":scope.account_id, "message": {
+                        "conversation_id":message.conversation_id,
+                        "text":message.text.chars().take(1501).collect::<String>()
+                    }
+                }}),
+                None,
+                &[("HIMIND_CHANNEL_ORGANIZER".into(), capability.into())],
+                false,
+                Some(&check),
+            )
+            .map_err(Into::into)
+        };
+        if reply_drafts::process(
+            ledger,
+            &record.owner,
+            &record.contract.connector_id,
+            &record.id,
+            &record.approval_id,
+            approved_at,
+            &reply_scope,
+            &message,
+            now(),
+            decide,
+            check,
+        )? {
+            if let Some(draft) = reply_drafts::projection(
+                ledger,
+                &record.owner,
+                &record.contract.connector_id,
+                &reply_scope,
+                &message,
+            )? {
+                if draft.auto_send_eligible && draft.state == "draft" {
+                    let receiver = lease
+                        .lock()
+                        .map_err(|_| "CHANNEL_STREAM_LEASE_UNAVAILABLE")?
+                        .clone();
+                    if let Some(grant) =
+                        action_grant_for_message(record, &receiver, &message, true)?
+                    {
+                        deliver_small_talk_reply(
+                            record,
+                            ledger,
+                            &receiver,
+                            &reply_scope,
+                            &message,
+                            grant,
+                            gateway,
+                            &check,
+                        )?;
+                    }
+                }
+            }
+            return finish(ChannelInboxOutcome::Completed);
+        }
+        return Ok(());
+    }
     ensure_current(path, record)?;
     finish(ChannelInboxOutcome::Completed)
 }
 
-pub(crate) fn start() {
+fn message_route_scope(
+    account_scope: &Scope,
+    message: &crate::store::local_runs::channel_records::StreamInboxEntry,
+) -> Result<Option<Scope>> {
+    if !account_scope.account_mentions
+        || account_scope.kind != crate::channels::contracts::ConversationKind::Group
+        || message.conversation_id.is_empty()
+        || message.sender_id.is_empty()
+    {
+        return Ok(None);
+    }
+    let scope = Scope {
+        version: super::VERSION,
+        kind: account_scope.kind,
+        organization_id: account_scope.organization_id.clone(),
+        account_id: account_scope.account_id.clone(),
+        peer_id: None,
+        account_mentions: false,
+        account_direct: false,
+        routes: vec![super::Route {
+            conversation_id: message.conversation_id.clone(),
+            sender_ids: vec![message.sender_id.clone()],
+        }],
+    };
+    scope.validate()?;
+    Ok(Some(scope))
+}
+
+fn deliver_small_talk_reply(
+    record: &Subscription,
+    ledger: &LocalRunLedger,
+    lease: &ChannelReceiverLease,
+    scope: &Scope,
+    message: &StreamInboxEntry,
+    grant: ChannelActionGrant,
+    gateway: &CapabilityGateway,
+    check: &dyn Fn() -> Result<()>,
+) -> Result<()> {
+    if !small_talk_reply_allowed(&message.text, "闲聊回复") {
+        reply_drafts::mark_auto_send(
+            ledger,
+            &record.owner,
+            &record.contract.connector_id,
+            scope,
+            message,
+            "rejected",
+            None,
+        )?;
+        return Ok(());
+    }
+    let draft = reply_drafts::projection(
+        ledger,
+        &record.owner,
+        &record.contract.connector_id,
+        scope,
+        message,
+    )?
+    .ok_or("CHANNEL_DRAFT_NOT_FOUND")?;
+    if !draft.auto_send_eligible
+        || draft.state != "draft"
+        || !small_talk_reply_allowed(&message.text, &draft.text)
+    {
+        return Ok(());
+    }
+    let identity = serde_json::to_vec(&(
+        &record.id,
+        &message.conversation_id,
+        &message.message_id,
+        SMALL_TALK_ACTION,
+    ))?;
+    let digest = digest(&identity);
+    let intent = ChannelDeliveryIntent {
+        delivery_id: format!("channel-auto-reply-{digest}"),
+        client_message_id: format!("auto-{digest}"),
+        source_event_id: message.request_id.clone(),
+        part_index: 0,
+        instance_generation: lease.generation,
+        target: crate::channels::contracts::ReplyTarget {
+            instance_id: record.id.clone(),
+            external_conversation_id: message.conversation_id.clone(),
+            external_thread_id: None,
+            external_recipient_id: message.sender_id.clone(),
+        },
+        text: draft.text.clone(),
+        attachment_handles: Vec::new(),
+        sealed_context_handle: None,
+    };
+    let (_, existing) = ledger.reserve_channel_delivery(&intent)?;
+    match existing.state {
+        ChannelDeliveryState::Accepted => {
+            reply_drafts::mark_auto_send(
+                ledger,
+                &record.owner,
+                &record.contract.connector_id,
+                scope,
+                message,
+                "sent",
+                existing.platform_receipt_id.as_deref(),
+            )?;
+            return Ok(());
+        }
+        ChannelDeliveryState::Unknown | ChannelDeliveryState::Sending => {
+            reply_drafts::mark_auto_send(
+                ledger,
+                &record.owner,
+                &record.contract.connector_id,
+                scope,
+                message,
+                "unknown",
+                None,
+            )?;
+            return Ok(());
+        }
+        ChannelDeliveryState::Rejected => {
+            reply_drafts::mark_auto_send(
+                ledger,
+                &record.owner,
+                &record.contract.connector_id,
+                scope,
+                message,
+                "rejected",
+                None,
+            )?;
+            return Ok(());
+        }
+        ChannelDeliveryState::Pending => {}
+    }
+    check()?;
+    reply_drafts::mark_auto_send(
+        ledger,
+        &record.owner,
+        &record.contract.connector_id,
+        scope,
+        message,
+        "sending",
+        None,
+    )?;
+    let claimed = ledger.begin_channel_delivery_checked(
+        lease,
+        now(),
+        &intent.delivery_id,
+        existing.attempts,
+        |_, current| {
+            if current.intent != intent
+                || verify_channel_action_contract(
+                    &grant,
+                    &grant.authorization.contract.parent_capability,
+                    &json!({"reply": {
+                        "organization_id":grant.authorization.contract.organization_id,
+                        "account_id":grant.authorization.contract.account_id,
+                        "conversation_id":message.conversation_id,
+                        "message_id":message.message_id,
+                        "sender_id":message.sender_id,
+                        "text":draft.text,
+                    }}),
+                )
+                .is_err()
+            {
+                return Ok(ChannelDeliveryAuthorization::NoLongerAuthorized);
+            }
+            Ok(ChannelDeliveryAuthorization::Submit)
+        },
+    )?;
+    if claimed.state != ChannelDeliveryState::Sending || claimed.attempts == existing.attempts {
+        let status = if claimed.state == ChannelDeliveryState::Rejected {
+            "rejected"
+        } else {
+            "unknown"
+        };
+        reply_drafts::mark_auto_send(
+            ledger,
+            &record.owner,
+            &record.contract.connector_id,
+            scope,
+            message,
+            status,
+            None,
+        )?;
+        return Ok(());
+    }
+    check()?;
+    let reply = json!({
+        "organization_id":grant.authorization.contract.organization_id,
+        "account_id":grant.authorization.contract.account_id,
+        "conversation_id":message.conversation_id,
+        "message_id":message.message_id,
+        "sender_id":message.sender_id,
+        "text":draft.text,
+    });
+    let response =
+        gateway.invoke_channel_action(grant, &intent.delivery_id, json!({"reply":reply}));
+    let outcome = match response {
+        Ok(receipt) if receipt["sent"] == true => ChannelDeliveryOutcome::Accepted {
+            receipt_id: receipt["message_id"].as_str().map(str::to_owned),
+        },
+        _ => ChannelDeliveryOutcome::Unknown {
+            code: "CHANNEL_AUTO_REPLY_OUTCOME_UNKNOWN".into(),
+        },
+    };
+    let settled =
+        ledger.finish_channel_delivery(&intent.delivery_id, claimed.attempts, &outcome, now())?;
+    match settled.state {
+        ChannelDeliveryState::Accepted => reply_drafts::mark_auto_send(
+            ledger,
+            &record.owner,
+            &record.contract.connector_id,
+            scope,
+            message,
+            "sent",
+            settled.platform_receipt_id.as_deref(),
+        )?,
+        ChannelDeliveryState::Unknown => reply_drafts::mark_auto_send(
+            ledger,
+            &record.owner,
+            &record.contract.connector_id,
+            scope,
+            message,
+            "unknown",
+            None,
+        )?,
+        _ => {}
+    }
+    Ok(())
+}
+
+pub(crate) fn start(gateway: CapabilityGateway) {
     let _ = thread::Builder::new()
         .name("himind-channel-streams".into())
-        .spawn(|| {
+        .spawn(move || {
             let path = subscriptions_path();
             let mut active: BTreeMap<String, thread::JoinHandle<()>> = BTreeMap::new();
             let mut retry_at = BTreeMap::new();
@@ -915,12 +1837,13 @@ pub(crate) fn start() {
                         }
                         let worker_path = path.clone();
                         let worker_record = record.clone();
+                        let worker_gateway = gateway.clone();
                         if let Ok(worker) = thread::Builder::new()
                             .name("himind-channel-receiver".into())
                             .spawn(move || {
                                 let id = worker_record.id.clone();
                                 status(&id, "connecting");
-                                let result = run(&worker_path, &worker_record);
+                                let result = run(&worker_path, &worker_record, worker_gateway);
                                 let current = subscriptions(&worker_path).ok();
                                 status(
                                     &id,
@@ -956,7 +1879,7 @@ fn now() -> i64 {
     crate::scheduler::now_epoch()
 }
 
-fn run(path: &Path, record: &Subscription) -> Result<()> {
+fn run(path: &Path, record: &Subscription, gateway: CapabilityGateway) -> Result<()> {
     ensure_current(path, record)?;
     let (connector, binary) = verified_connector(record)?;
     let ledger = LocalRunLedger::open_default()?;
@@ -979,12 +1902,22 @@ fn run(path: &Path, record: &Subscription) -> Result<()> {
         now(),
         LEASE_TTL,
     )?));
+    let recovered = {
+        let lease = lease
+            .lock()
+            .map_err(|_| "CHANNEL_STREAM_LEASE_UNAVAILABLE")?;
+        ledger.recover_channel_sending(&lease, now())?
+    };
+    if recovered > 0 {
+        eprintln!("channel send recovery marked {recovered} uncertain delivery(ies) as unknown");
+    }
     let (stop_organizer, organizer_stop) = mpsc::channel::<()>();
     let organizer = if record.contract.organizer.is_some() {
         let path = path.to_owned();
         let record = record.clone();
         let ledger = ledger.clone();
         let lease = Arc::clone(&lease);
+        let organizer_gateway = gateway.clone();
         Some(
             thread::Builder::new()
                 .name("himind-channel-inbox-organizer".into())
@@ -997,7 +1930,16 @@ fn run(path: &Path, record: &Subscription) -> Result<()> {
                         if ensure_current(&path, &record).is_err() {
                             break;
                         }
-                        if organize_pending(&path, &record, &ledger, &lease, &mut after).is_err() {
+                        if organize_pending(
+                            &path,
+                            &record,
+                            &ledger,
+                            &lease,
+                            &mut after,
+                            &organizer_gateway,
+                        )
+                        .is_err()
+                        {
                             eprintln!("channel inbox organization deferred for {}", record.id);
                         }
                     }

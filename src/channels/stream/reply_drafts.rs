@@ -21,9 +21,9 @@ const FRESH_SECONDS: i64 = 15 * 60;
 
 #[derive(Clone, Serialize, Deserialize)]
 pub(super) struct Draft {
-    state: String,
+    pub(super) state: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
-    text: String,
+    pub(super) text: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     reason: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
@@ -34,6 +34,12 @@ pub(super) struct Draft {
     quote_used: bool,
     #[serde(default)]
     context_unavailable: bool,
+    #[serde(default)]
+    pub(super) auto_send_eligible: bool,
+    #[serde(default)]
+    auto_send_state: String,
+    #[serde(default)]
+    auto_send_receipt_id: String,
     #[serde(default, skip_serializing)]
     approval_id: String,
     #[serde(default, skip_serializing)]
@@ -128,6 +134,29 @@ pub(super) fn projection(
     read(&target(ledger, owner, connector, "", scope, message)?.path)
 }
 
+pub(super) fn mark_auto_send(
+    ledger: &LocalRunLedger,
+    owner: &str,
+    connector: &str,
+    scope: &Scope,
+    message: &StreamInboxEntry,
+    state: &str,
+    receipt_id: Option<&str>,
+) -> Result<()> {
+    if !matches!(state, "sending" | "sent" | "unknown" | "rejected") {
+        return Err("CHANNEL_AUTO_REPLY_STATE_INVALID".into());
+    }
+    let path = target(ledger, owner, connector, "", scope, message)?.path;
+    let _lock = atomic_file::lock(&path)?;
+    let mut draft = read(&path)?.ok_or("CHANNEL_DRAFT_NOT_FOUND")?;
+    if !draft.auto_send_eligible || draft.state != "draft" {
+        return Err("CHANNEL_AUTO_REPLY_NOT_ELIGIBLE".into());
+    }
+    draft.auto_send_state = state.into();
+    draft.auto_send_receipt_id = receipt_id.unwrap_or_default().to_owned();
+    save(&path, &draft)
+}
+
 fn fresh(message: &StreamInboxEntry, now: i64) -> bool {
     message.occurred_at_ms.is_some_and(|time| {
         let time = time.div_euclid(1000);
@@ -191,6 +220,9 @@ fn planned(
         context_count: 0,
         quote_used: false,
         context_unavailable: false,
+        auto_send_eligible: state == "chat_draft" && decision["small_talk_auto_send"] == true,
+        auto_send_state: String::new(),
+        auto_send_receipt_id: String::new(),
         approval_id: String::new(),
         content: String::new(),
     };

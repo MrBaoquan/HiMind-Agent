@@ -273,7 +273,7 @@ pub(crate) enum ChannelDeliveryOutcome {
 }
 
 /// An authenticated host may terminally deny a frozen part without a platform attempt.
-pub(super) enum ChannelDeliveryAuthorization {
+pub(crate) enum ChannelDeliveryAuthorization {
     Submit,
     NoLongerAuthorized,
     WeixinPreflightDenied(WeixinPreflightDenial),
@@ -969,7 +969,7 @@ impl LocalRunLedger {
     }
 
     /// Authorize a host-owned payload at the same ledger boundary that claims it.
-    pub(super) fn begin_channel_delivery_checked(
+    pub(crate) fn begin_channel_delivery_checked(
         &self,
         lease: &ChannelReceiverLease,
         now: i64,

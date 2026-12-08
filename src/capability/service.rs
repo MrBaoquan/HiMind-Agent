@@ -149,13 +149,15 @@ fn prepare_broker_write(
         return Ok(None);
     };
     use crate::capability::types::InvocationSource;
+    let channel_action = context.source == InvocationSource::ChannelAction;
     if !matches!(
         context.source,
         InvocationSource::Tauri
             | InvocationSource::Cli
             | InvocationSource::Mcp
             | InvocationSource::LocalHttp
-    ) || !context.capability_chain.is_empty()
+            | InvocationSource::ChannelAction
+    ) || (!channel_action && !context.capability_chain.is_empty())
         || !caller.permissions.iter().any(|permission| {
             permission == crate::capability::plugin::BROKER_EXTERNAL_WRITE_PERMISSION
         })
@@ -179,6 +181,22 @@ fn prepare_broker_write(
         return Err("外部写入范围超过审批展示上限".into());
     }
     validate_capability_input_schema(&child.input_schema, child_input)?;
+    if channel_action {
+        let grant = context
+            .channel_action_grant
+            .as_ref()
+            .ok_or("CHANNEL_ACTION_GRANT_REQUIRED")?;
+        if scope.capability != grant.authorization.contract.reply_capability
+            || parent.descriptor.id != grant.authorization.contract.parent_capability
+        {
+            return Err("CHANNEL_ACTION_BROKER_SCOPE_MISMATCH".into());
+        }
+        crate::channels::stream::supervisor::verify_channel_action_grant(
+            grant,
+            &parent.descriptor.id,
+            input,
+        )?;
+    }
     Ok(Some(crate::capability::capability_broker::ApprovedWrite {
         capability: child.id.clone(),
         provider: provider.id.clone(),
@@ -214,6 +232,28 @@ fn authorize_broker_invocation(
         })
     {
         return Err("调用方未声明该 Broker 依赖".into());
+    }
+    if let Some(grant) = context.channel_action_grant.as_ref() {
+        let Some((provider, child)) = provider else {
+            return Err("CHANNEL_ACTION_REPLY_PROVIDER_UNAVAILABLE".into());
+        };
+        if parent_id.as_str() != grant.authorization.contract.parent_capability.as_str()
+            || requested != grant.authorization.contract.reply_capability
+            || resolved != grant.authorization.contract.reply_capability
+            || provider.id != grant.authorization.contract.reply_plugin_id
+            || !context
+                .approved_broker_write
+                .as_ref()
+                .is_some_and(|proof| proof.matches(resolved, provider, child, input))
+        {
+            return Err("CHANNEL_ACTION_BROKER_SCOPE_MISMATCH".into());
+        }
+        crate::channels::stream::supervisor::verify_channel_action_grant(
+            grant,
+            parent_id,
+            &json!({"reply":input}),
+        )?;
+        return Ok(true);
     }
     let Some((provider, child)) = provider else {
         let is_plugin = catalog
@@ -4989,6 +5029,24 @@ impl CapabilityGateway {
         self.invoke_internal(context, capability_id, input, None)
     }
 
+    pub(crate) fn invoke_channel_action(
+        &self,
+        grant: crate::channels::stream::supervisor::ChannelActionGrant,
+        request_id: &str,
+        input: Value,
+    ) -> Result<Value, Box<dyn Error>> {
+        let parent = grant.authorization.contract.parent_capability.clone();
+        crate::channels::stream::supervisor::verify_channel_action_grant(&grant, &parent, &input)?;
+        let mut context = InvocationContext::new(
+            crate::capability::types::InvocationSource::ChannelAction,
+            format!("channel:{}", grant.authorization.contract.subscription_id),
+        );
+        context.request_id = request_id.to_owned();
+        context.channel_action_grant = Some(grant);
+        context.record_agent_core_run = false;
+        self.invoke(&context, &parent, input)
+    }
+
     pub(crate) fn invoke_with_execution_context(
         &self,
         context: &InvocationContext,
@@ -5106,7 +5164,17 @@ impl CapabilityGateway {
         // Channel-origin calls are host-created, single-purpose chat dispatches.
         // Do this before registry/policy lookup so they cannot reach plugin,
         // workflow, arbitrary capabilities or another managed session.
-        if context.source == crate::capability::types::InvocationSource::Channel {
+        if context.source == crate::capability::types::InvocationSource::ChannelAction {
+            let grant = context
+                .channel_action_grant
+                .as_ref()
+                .ok_or("CHANNEL_ACTION_GRANT_REQUIRED")?;
+            crate::channels::stream::supervisor::verify_channel_action_grant(
+                grant,
+                capability_id.trim(),
+                &input,
+            )?;
+        } else if context.source == crate::capability::types::InvocationSource::Channel {
             let origin = context
                 .channel_origin
                 .as_ref()
@@ -7418,6 +7486,19 @@ impl CapabilityGateway {
                     .map(|b| b.execution_lock())
                     .transpose()?;
                 let before_dispatch = || {
+                    if let Some(grant) = &context.channel_action_grant {
+                        let contract = &grant.authorization.contract;
+                        let reply = if id == contract.reply_capability {
+                            json!({"reply": input})
+                        } else {
+                            input.clone()
+                        };
+                        crate::channels::stream::supervisor::verify_channel_action_grant(
+                            grant,
+                            &contract.parent_capability,
+                            &reply,
+                        )?;
+                    }
                     if let Some(fence) = &context.channel_workflow_write {
                         fence.begin_dispatch(self, context, &id, &input)?;
                     }
@@ -8679,6 +8760,9 @@ impl CapabilityGateway {
         let Some(write) = prepare_broker_write(context, catalog, parent, input)? else {
             return Ok(None);
         };
+        if context.source == crate::capability::types::InvocationSource::ChannelAction {
+            return Ok(Some(write));
+        }
         let reviewed_input = serde_json::to_string_pretty(&write.input)?;
         let approved = self.approval_manager.request_explicit_capability_approval(
             &parent.descriptor.id,
@@ -8753,6 +8837,20 @@ impl CapabilityGateway {
                 }
                 if parent_context.source == crate::capability::types::InvocationSource::Channel {
                     return Err("CHANNEL_PLUGIN_DELEGATION_NOT_ALLOWED".to_string());
+                }
+                if parent_context.source
+                    == crate::capability::types::InvocationSource::ChannelAction
+                {
+                    let grant = parent_context
+                        .channel_action_grant
+                        .as_ref()
+                        .ok_or_else(|| "CHANNEL_ACTION_GRANT_REQUIRED".to_string())?;
+                    crate::channels::stream::supervisor::verify_channel_action_grant(
+                        grant,
+                        &parent_capability,
+                        &json!({"reply":child_input.clone()}),
+                    )
+                    .map_err(|error| error.to_string())?;
                 }
                 child_context.capability_chain = parent_context.capability_chain.clone();
                 child_context
