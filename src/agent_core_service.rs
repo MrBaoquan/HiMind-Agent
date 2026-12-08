@@ -301,7 +301,9 @@ impl AgentCoreRunRecorder {
             InvocationSource::Workflow => InteractionSource::Workflow,
             InvocationSource::Plugin => InteractionSource::Workflow,
             InvocationSource::Scheduler => InteractionSource::Cron,
-            InvocationSource::Channel => InteractionSource::Channel,
+            InvocationSource::Channel | InvocationSource::ChannelAction => {
+                InteractionSource::Channel
+            }
         };
         let transport = match context.transport {
             InvocationTransport::LocalHttp => InteractionTransport::Http,

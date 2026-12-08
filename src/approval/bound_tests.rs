@@ -88,6 +88,42 @@ fn subject_review_stays_manual_under_full_access_and_exact_auto_rule() {
 }
 
 #[test]
+fn action_subject_uses_its_own_request_type_and_requires_an_exact_review() {
+    let root = home("action-subject");
+    let manager = ApprovalManager::new_in(root.clone());
+    let contract = ApprovalSubject {
+        kind: "channel.action.authorization".into(),
+        id: "stream:test:group:small-talk".into(),
+        revision: 1,
+        sha256: "c".repeat(64),
+    };
+    let pending = manager
+        .begin_action_subject_approval(
+            contract.clone(),
+            "批准群闲聊回复".into(),
+            "精确群和动作".into(),
+        )
+        .unwrap();
+    assert_eq!(pending.request_type, "channel.action.authorization");
+    assert_eq!(pending.status, ApprovalFactStatus::Pending);
+    manager.respond(&pending.id, true).unwrap();
+    assert_eq!(
+        manager
+            .verify_subject_approval(&pending.id, &contract)
+            .unwrap()
+            .resolution_reason,
+        "user_approved"
+    );
+    let mut changed = contract;
+    changed.revision += 1;
+    assert!(manager
+        .verify_subject_approval(&pending.id, &changed)
+        .is_err());
+    drop(manager);
+    let _ = fs::remove_dir_all(root);
+}
+
+#[test]
 fn read_only_schedule_uses_effective_full_access_without_queuing_a_review() {
     let root = home("read-only-full-access");
     let manager = ApprovalManager::new_in(root.clone());

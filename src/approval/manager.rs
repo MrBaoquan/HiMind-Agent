@@ -10,6 +10,7 @@ use super::types::*;
 
 const MAX_PENDING_APPROVALS: usize = 256;
 const SCHEDULE_APPROVAL_KEY: &str = "schedule.mission.authorize";
+pub(crate) const CHANNEL_ACTION_SUBJECT: &str = "channel.action.authorization";
 const READ_ONLY_SCHEDULE_AUTO_APPROVED: &str = "read_only_schedule_full_access_auto_approved";
 const APPROVAL_FACT_POLL_INTERVAL: Duration = Duration::from_secs(1);
 pub(super) const MAX_APPROVAL_TEXT_BYTES: usize = 16 * 1024;
@@ -48,7 +49,22 @@ impl ApprovalManager {
         title: String,
         description: String,
     ) -> Result<ApprovalFact, String> {
-        self.begin_bound_approval(subject, title, description, false)
+        self.begin_bound_approval(SCHEDULE_APPROVAL_KEY, subject, title, description, false)
+    }
+
+    /// Persist a user-reviewed host contract under its own operation key.
+    /// This keeps long-lived, scope-bound approvals distinct from one-shot
+    /// capability prompts while sharing the durable subject ledger.
+    pub(crate) fn begin_action_subject_approval(
+        &self,
+        subject: ApprovalSubject,
+        title: String,
+        description: String,
+    ) -> Result<ApprovalFact, String> {
+        if subject.kind != CHANNEL_ACTION_SUBJECT {
+            return Err("群聊外发需要匹配的操作授权类型".into());
+        }
+        self.begin_bound_approval(CHANNEL_ACTION_SUBJECT, subject, title, description, false)
     }
 
     pub(crate) fn begin_read_only_schedule_approval(
@@ -57,11 +73,12 @@ impl ApprovalManager {
         title: String,
         description: String,
     ) -> Result<ApprovalFact, String> {
-        self.begin_bound_approval(subject, title, description, true)
+        self.begin_bound_approval(SCHEDULE_APPROVAL_KEY, subject, title, description, true)
     }
 
     fn begin_bound_approval(
         &self,
+        request_type: &str,
         subject: ApprovalSubject,
         title: String,
         description: String,
@@ -96,8 +113,7 @@ impl ApprovalManager {
         let existing = facts.iter().rposition(|fact| fact.id == id);
         if let Some(index) = existing {
             let existing = &facts[index];
-            if existing.subject.as_ref() != Some(&subject)
-                || existing.request_type != SCHEDULE_APPROVAL_KEY
+            if existing.subject.as_ref() != Some(&subject) || existing.request_type != request_type
             {
                 return Err("审批合同绑定不匹配，不能复用已有审批".into());
             }
@@ -120,7 +136,7 @@ impl ApprovalManager {
         let fact = ApprovalFact {
             schema_version: 2,
             id,
-            request_type: SCHEDULE_APPROVAL_KEY.into(),
+            request_type: request_type.into(),
             title,
             description,
             resolved_at_unix: if status == ApprovalFactStatus::Pending {
@@ -194,9 +210,14 @@ impl ApprovalManager {
         let fact = self
             .subject_approval_fact(approval_id)?
             .ok_or("定时授权审批不存在")?;
+        let request_type = if subject.kind == CHANNEL_ACTION_SUBJECT {
+            CHANNEL_ACTION_SUBJECT
+        } else {
+            SCHEDULE_APPROVAL_KEY
+        };
         if fact.schema_version < 2
             || fact.subject.as_ref() != Some(subject)
-            || fact.request_type != SCHEDULE_APPROVAL_KEY
+            || fact.request_type != request_type
             || fact.status != ApprovalFactStatus::Approved
             || fact.resolved_at_unix == 0
             || (fact.expires_at_unix != 0 && fact.expires_at_unix <= unix_now())
@@ -1472,6 +1493,7 @@ fn validate_approval_subject(subject: &ApprovalSubject) -> Result<(), String> {
             | "schedule.mission.continuation"
             | "channel.receiver.scope"
             | "channel.workflow.rule"
+            | CHANNEL_ACTION_SUBJECT
     ) || subject.id.is_empty()
         || subject.id.len() > 160
         || !subject

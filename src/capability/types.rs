@@ -187,6 +187,8 @@ pub(crate) enum InvocationSource {
     Scheduler,
     /// Trusted host admission from an IM connector; never caller-controlled input.
     Channel,
+    /// Trusted host dispatch of one externally reviewed channel action.
+    ChannelAction,
 }
 
 /// The protocol/client that reached the Gateway is independent from the
@@ -226,6 +228,7 @@ impl InvocationSource {
             Self::Plugin => "plugin",
             Self::Scheduler => "scheduler",
             Self::Channel => "channel",
+            Self::ChannelAction => "channel_action",
         }
     }
 }
@@ -260,6 +263,8 @@ pub(crate) struct InvocationContext {
     pub channel_origin: Option<crate::agent_core_contracts::ChannelOriginReference>,
     /// Exact Workflow write chosen by the host, consumed at plugin dispatch.
     pub channel_workflow_write: Option<crate::channels::workflow_trigger::host::WriteFence>,
+    /// Exact external channel action authorized by a durable host contract.
+    pub channel_action_grant: Option<crate::channels::stream::supervisor::ChannelActionGrant>,
     /// Frozen target/runtime authority used only by the host channel dispatcher.
     pub managed_session_id: String,
     pub managed_workspace_ref: Option<String>,
@@ -277,7 +282,9 @@ impl InvocationContext {
             InvocationSource::Workflow => InvocationTransport::Internal,
             InvocationSource::Plugin => InvocationTransport::Internal,
             InvocationSource::Scheduler => InvocationTransport::Internal,
-            InvocationSource::Channel => InvocationTransport::Internal,
+            InvocationSource::Channel | InvocationSource::ChannelAction => {
+                InvocationTransport::Internal
+            }
         };
         Self::with_transport(source, transport, principal)
     }
@@ -316,6 +323,7 @@ impl InvocationContext {
             plugin_control: None,
             channel_origin: None,
             channel_workflow_write: None,
+            channel_action_grant: None,
             managed_session_id: String::new(),
             managed_workspace_ref: None,
         }
