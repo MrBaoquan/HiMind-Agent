@@ -1,5 +1,8 @@
 use super::{reply_drafts, reply_replay, Receiver, Scope, CONNECTOR_PERMISSION, MAX_RECORD_BYTES};
-use crate::approval::{manager::ApprovalManager, types::ApprovalSubject};
+use crate::approval::{
+    manager::{ApprovalManager, CHANNEL_ACTION_SUBJECT},
+    types::ApprovalSubject,
+};
 use crate::capability::{
     plugin::{self, PluginRegistryItem},
     service::CapabilityGateway,
@@ -36,7 +39,6 @@ pub(crate) mod desktop_inbox;
 
 pub(crate) const ENTRY: &str = "host.channel.stream.v1";
 const SUBJECT: &str = "channel.receiver.scope";
-const ACTION_SUBJECT: &str = "channel.action.authorization";
 const SMALL_TALK_ACTION: &str = "small_talk_mention_reply";
 const ORGANIZE_PERMISSION: &str = "channel.message.organize";
 const ACCOUNT_MENTIONS_PERMISSION: &str = "channel.message.stream.account-mentions";
@@ -186,7 +188,7 @@ pub(crate) struct ActionAuthorization {
 impl ActionAuthorization {
     fn subject(&self) -> Result<ApprovalSubject> {
         Ok(ApprovalSubject {
-            kind: ACTION_SUBJECT.into(),
+            kind: CHANNEL_ACTION_SUBJECT.into(),
             id: self.id.clone(),
             revision: self.revision,
             sha256: digest(&serde_json::to_vec(&self.contract)?),
@@ -503,7 +505,7 @@ fn configure_action_authorization(
     )
 }
 
-pub(crate) fn action_grant_for_message(
+fn action_grant_for_message(
     record: &Subscription,
     lease: &ChannelReceiverLease,
     message: &crate::store::local_runs::channel_records::StreamInboxEntry,
