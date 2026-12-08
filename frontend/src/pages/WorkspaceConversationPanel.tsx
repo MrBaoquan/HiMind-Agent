@@ -93,15 +93,17 @@ function isSendKey(event: ReactKeyboardEvent<HTMLTextAreaElement>) {
     && !event.repeat && !event.nativeEvent.isComposing && event.keyCode !== 229;
 }
 
-function ConversationComposerCard({ cardProps, beforeInput, input, children }: {
+function ConversationComposerCard({ cardProps, beforeInput, input, attachments, children }: {
   cardProps: HTMLAttributes<HTMLDivElement>;
   beforeInput: ReactNode;
   input: ComponentPropsWithRef<'textarea'>;
+  attachments?: ReactNode;
   children: ReactNode;
 }) {
   return <div className="workspace-conversation-composer-card" {...cardProps}>
     <div className="conversation-composer-context">{beforeInput}</div>
     <textarea maxLength={32000} rows={1} {...input} />
+    {attachments}
     {children}
   </div>;
 }
@@ -5164,7 +5166,7 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
             if (event.key !== 'Escape') return;
             const disclosure = event.currentTarget.querySelector<HTMLDetailsElement>('details[open]');
             if (disclosure) { event.stopPropagation(); disclosure.open = false; disclosure.querySelector('summary')?.focus(); }
-          } }} beforeInput={<>
+          } }} attachments={<>
           {claudeFilesAvailable && !view.activeTurn && awaitingStart?.session !== selectedId ? <details className="workspace-conversation-attachments" key={`files:${selectedId}`}>
             <summary aria-label="添加附件" title="选择本轮文件"><Plus size={20} aria-hidden="true" /></summary>
             <fieldset className="workspace-conversation-files" disabled={Boolean(busy) || Boolean(pendingDelivery)}>
@@ -5192,6 +5194,7 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
             <p>PNG / JPEG · {selectedImages.length}/{maxComposerImages}</p>
             </fieldset>
           </details> : null}
+          </>} beforeInput={<>
           {selectedImages.length ? <div className="workspace-conversation-thumbnails" role="group" aria-label="本轮图片">
             {selectedImages.map((image, index) => <div key={image.id} className="workspace-conversation-thumbnail" title={image.name}>
               {image.preview_url?.startsWith('data:image/png;base64,')

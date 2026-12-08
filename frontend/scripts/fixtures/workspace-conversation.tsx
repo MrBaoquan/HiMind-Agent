@@ -809,19 +809,23 @@ if (livePreview) {
     if (workspace !== fixturePaths[0].path) return [];
     return ['config/release.json', 'scripts/verify-release.mjs'].filter(path => path.includes(query));
   };
-  managedSessions.codexSkills = async (workspace, forceReload = false) => {
+  const fixtureSkills: typeof managedSessions.skills = async (scope, forceReload = false) => {
+    const workspace = scope.workspace_root;
     const reads = JSON.parse(sessionStorage.getItem('fixture-skill-catalog-reads') || '[]');
     sessionStorage.setItem('fixture-skill-catalog-reads', JSON.stringify([...reads, { workspace, forceReload }]));
     if (workspace !== fixturePaths[0].path) return [];
     return [
-      { id: 'b'.repeat(64), name: 'review', display_name: '代码审查', description: '检查变更中的缺陷', scope: 'repo' },
-      { id: 'c'.repeat(64), name: 'release-check', display_name: '发布检查', description: '核对发布准备情况', scope: 'user' },
+      { id: 'b'.repeat(64), name: 'review', display_name: '代码审查', description: '检查变更中的缺陷', scope: 'repo', delivery: 'native' },
+      { id: 'c'.repeat(64), name: 'release-check', display_name: '发布检查', description: '核对发布准备情况', scope: 'user', delivery: 'native' },
     ];
   };
-  managedSessions.referenceSkill = async (workspace, id) => {
-    if (workspace !== fixturePaths[0].path || id !== 'b'.repeat(64)) throw new Error('CODEX_SKILL_REFERENCE_STALE');
-    return { id, name: 'review', revision: 'd'.repeat(64) };
-  };
+  if (!new URLSearchParams(location.search).has('native-extensions')) {
+    managedSessions.skills = fixtureSkills;
+    managedSessions.referenceSkill = async (scope, id) => {
+      if (scope.workspace_root !== fixturePaths[0].path || id !== 'b'.repeat(64)) throw new Error('CODEX_SKILL_REFERENCE_STALE');
+      return { id, name: 'review', revision: 'd'.repeat(64) };
+    };
+  }
   managedSessions.onChange = async (id, refresh) => {
     const changed = (event: Event) => {
       if ((event as CustomEvent).detail === id) refresh();

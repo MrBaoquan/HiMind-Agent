@@ -131,9 +131,11 @@ try {
   const composerGeometry = await send.evaluate(button => {
     const box = button.getBoundingClientRect();
     const tools = button.parentElement.querySelector('.conversation-composer-controls').getBoundingClientRect();
-    return { sendLeft: box.left, controlsRight: tools.right, receivesPointer: button.contains(document.elementFromPoint(box.x + box.width / 2, box.y + box.height / 2)) };
+    const attachments = button.parentElement.querySelector('.workspace-conversation-attachments summary')?.getBoundingClientRect();
+    return { sendLeft: box.left, controlsRight: tools.right, receivesPointer: button.contains(document.elementFromPoint(box.x + box.width / 2, box.y + box.height / 2)),
+      attachmentsShareRow: !attachments || Math.abs(attachments.top + attachments.height / 2 - box.top - box.height / 2) <= 2 };
   });
-  assert.ok(composerGeometry.receivesPointer && composerGeometry.controlsRight <= composerGeometry.sendLeft + 1, JSON.stringify(composerGeometry));
+  assert.ok(composerGeometry.receivesPointer && composerGeometry.controlsRight <= composerGeometry.sendLeft + 1 && composerGeometry.attachmentsShareRow, JSON.stringify(composerGeometry));
   await send.click();
   await eventually(async () => (await backend(diffPage)).inbox?.filter(item => item.content === payload).length === 1,
     'The queue must receive the exact previewed payload once');
@@ -572,10 +574,10 @@ try {
   await composer.focus();
   cases.push('workspace file reference uses a removable chip and restores its identity with the draft');
   await composer.pressSequentially('/skills');
-  await commandList.getByRole('option', {name:/Codex 技能/}).waitFor();
+  await commandList.getByRole('option', {name:/浏览当前对话可用的技能/}).waitFor();
   await composer.press('Enter');
   await composer.pressSequentially('review');
-  const skillList = conversation.getByRole('listbox', {name:'Codex 技能'});
+  const skillList = conversation.getByRole('listbox', {name:'技能', exact:true});
   await skillList.getByRole('option', {name:/代码审查.*项目技能.*检查变更中的缺陷/}).waitFor();
   await snapshot(conversation, 'desktop-codex-skills');
   await conversation.getByRole('button', {name:'刷新技能列表'}).click();
@@ -692,7 +694,7 @@ try {
   await desktop.getByRole('button',{name:'移除文件引用 config/release.json'}).waitFor();
   await input.press('End');
   await input.pressSequentially('$review');
-  await desktop.getByRole('listbox',{name:'Codex 技能'}).getByRole('option',{name:/代码审查/}).waitFor();
+  await desktop.getByRole('listbox',{name:'技能',exact:true}).getByRole('option',{name:/代码审查/}).waitFor();
   await input.press('Enter');
   await desktop.getByRole('button',{name:'移除技能引用 review'}).waitFor();
   assert.equal(await desktop.getByRole('button',{name:'追加到当前轮次',exact:true}).isDisabled(), true);
