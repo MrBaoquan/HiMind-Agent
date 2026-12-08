@@ -2082,9 +2082,12 @@ impl LocalRunLedger {
 }
 
 fn initialize_schema(connection: &Connection) -> Result<(), Box<dyn Error>> {
-    connection.execute_batch(
-        "PRAGMA foreign_keys = ON;
-         CREATE TABLE IF NOT EXISTS local_schema_migrations(
+    connection.pragma_update(None, "foreign_keys", "ON")?;
+    // Group schema DDL so the first connection performs one durable commit
+    // while other readers are waiting for initialization.
+    let schema = Transaction::new_unchecked(connection, TransactionBehavior::Immediate)?;
+    schema.execute_batch(
+        "CREATE TABLE IF NOT EXISTS local_schema_migrations(
             version INTEGER PRIMARY KEY
          );
          CREATE TABLE IF NOT EXISTS channel_workflow_deliveries(
@@ -2333,16 +2336,17 @@ fn initialize_schema(connection: &Connection) -> Result<(), Box<dyn Error>> {
             ON projection_outbox(status, next_attempt_at, id);",
     )?;
 
-    migrate_managed_session_execution_access(connection)?;
-
     // Additive private table, like the other ledger tables above. Existing
     // schema-8 ledgers must get it even after the sequence backfill ran.
-    connection.execute_batch(mission_proposals::SCHEMA)?;
-    connection.execute_batch(workflow_executor::SCHEMA)?;
-    connection.execute_batch(personal_chat_selection::SCHEMA)?;
-    connection.execute_batch(session_usage::SCHEMA)?;
-    connection.execute_batch(channel_records::STREAM_METADATA_SCHEMA)?;
-    connection.execute_batch(desktop_im_inbox::SCHEMA)?;
+    schema.execute_batch(mission_proposals::SCHEMA)?;
+    schema.execute_batch(workflow_executor::SCHEMA)?;
+    schema.execute_batch(personal_chat_selection::SCHEMA)?;
+    schema.execute_batch(session_usage::SCHEMA)?;
+    schema.execute_batch(channel_records::STREAM_METADATA_SCHEMA)?;
+    schema.execute_batch(desktop_im_inbox::SCHEMA)?;
+    schema.commit()?;
+
+    migrate_managed_session_execution_access(connection)?;
 
     let migration_applied: bool = connection.query_row(
         "SELECT EXISTS(
