@@ -36,7 +36,7 @@ function service(
 }
 
 assert.deepEqual(AI_CONNECTIONS_TAB_ORDER, ['mcp', 'services', 'gateway', 'routes', 'acp']);
-assert.equal(AI_CONNECTIONS_TAB_LABELS.services, 'AI 服务');
+assert.equal(AI_CONNECTIONS_TAB_LABELS.services, '模型服务');
 assert.equal(AI_CONNECTIONS_TAB_LABELS.gateway, '模型网关');
 assert.equal(AI_CONNECTIONS_TAB_LABELS.routes, '能力路由');
 
