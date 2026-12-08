@@ -214,7 +214,7 @@ function AgentApp() {
   const confirm = useConfirm();
   const [page, setPage] = useState<PageKey>(initialPage);
   const [inboxView, setInboxView] = useState<'messages' | 'actions'>('actions');
-  const imInbox = useDesktopImInbox(page === 'inbox');
+  const imInbox = useDesktopImInbox(page === 'inbox', !isSettingsWindow);
   const [searchOpen, setSearchOpen] = useState(false);
   const [personalChatRequest, setPersonalChatRequest] = useState<{ target: PersonalChatTarget; revision: number }>({ target: {}, revision: 0 });
   const [personalChatVisited, setPersonalChatVisited] = useState(false);
@@ -302,6 +302,7 @@ function AgentApp() {
   const [extensionDesiredLoading, setExtensionDesiredLoading] = useState(false);
   const [pluginsLoading, setPluginsLoading] = useState(true);
   const [workflowCenter, setWorkflowCenter] = useState<WorkflowCenterSnapshot | null>(null);
+  const hasActiveWorkflowRuns = workflowCenter?.runs.some(item => ['queued', 'running', 'waiting'].includes(item.run.status)) ?? false;
   // 从工作流页“加定时计划”跳过来时预选的定时目标。
   const [schedulePresetTarget, setSchedulePresetTarget] = useState('');
   // 跨页面打开 Workflow Run 时保留目标，避免只能回到列表里手动查找。
@@ -1425,14 +1426,13 @@ function AgentApp() {
 
   useEffect(() => {
     if (isSettingsWindow) return;
-    const hasActiveRuns = workflowCenter?.runs.some(item => ['queued', 'running', 'waiting'].includes(item.run.status));
-    if (!hasActiveRuns) return;
+    if (!hasActiveWorkflowRuns) return;
     // 有在跑的任务时收紧到 2.5 秒：本地调用开销很小，换来的是「能看见它在动」。
     const timer = window.setInterval(() => {
       if (document.visibilityState !== 'hidden') refreshWorkflowCenter(true).catch(console.error);
     }, 2500);
     return () => window.clearInterval(timer);
-  }, [workflowCenter]);
+  }, [isSettingsWindow, hasActiveWorkflowRuns]);
 
   // 每个页面第一次显示时读一次自己的数据。
   //

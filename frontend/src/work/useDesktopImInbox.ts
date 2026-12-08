@@ -25,7 +25,17 @@ export function imSourceLabel(message: ImMessage) {
   return platform + (message.kind === 'direct' ? '私聊' : '群 @我');
 }
 
-export function useDesktopImInbox(active: boolean) {
+function equalOutcomes(previous: ImOutcome[], next: ImOutcome[]) {
+  return previous.length === next.length && next.every((item, index) => {
+    const old = previous[index];
+    return item.identity === old.identity && item.request_id === old.request_id && item.provider === old.provider
+      && item.kind === old.kind && item.received_at === old.received_at && item.unread === old.unread
+      && item.conversation_key === old.conversation_key && item.preview === old.preview
+      && item.pending === old.pending && item.reply === old.reply && item.work_item === old.work_item;
+  });
+}
+
+export function useDesktopImInbox(active: boolean, enabled = true) {
   const [unread, setUnread] = useState<ImUnread>({ group: false, direct: false });
   const [outcomes, setOutcomes] = useState<ImOutcome[]>([]);
   const [partial, setPartial] = useState(false);
@@ -37,11 +47,12 @@ export function useDesktopImInbox(active: boolean) {
   const refresh = useCallback(() => setRefreshKey(key => key + 1), []);
 
   useEffect(() => {
+    if (!enabled) return;
     let disposed = false;
     let running = false;
     let queued = false;
     async function read() {
-      if (disposed) return;
+      if (disposed || document.hidden) return;
       if (running) { queued = true; return; }
       running = true;
       do {
@@ -53,38 +64,60 @@ export function useDesktopImInbox(active: boolean) {
         } catch {
           // Retain the last readable summary through short ledger contention.
         }
-      } while (queued && !disposed);
+      } while (queued && !disposed && !document.hidden);
       running = false;
     }
     const event = listen('desktop-im-inbox-changed', () => { void read(); }).catch(() => undefined);
-    const timer = window.setInterval(() => { void read(); }, 750);
+    const onVisibility = () => { if (!document.hidden) void read(); };
+    const timer = window.setInterval(() => { void read(); }, active ? 750 : 2500);
+    document.addEventListener('visibilitychange', onVisibility);
     void read();
-    return () => { disposed = true; clearInterval(timer); void event.then(stop => stop?.()); };
-  }, []);
+    return () => {
+      disposed = true;
+      clearInterval(timer);
+      document.removeEventListener('visibilitychange', onVisibility);
+      void event.then(stop => stop?.());
+    };
+  }, [active, enabled]);
 
   useEffect(() => {
+    if (!enabled) return;
     let disposed = false;
+    let running = false;
     let timer: number | undefined;
     async function read() {
+      if (disposed || running || document.hidden) return;
+      clearTimeout(timer);
+      running = true;
       try {
         const snapshot = await invoke<ImOutcomes>('desktop_im_inbox', { request: { action: 'outcomes' } });
-        if (!disposed) { setOutcomes(snapshot.outcomes); setPartial(snapshot.partial); }
+        if (!disposed) {
+          setOutcomes(previous => equalOutcomes(previous, snapshot.outcomes) ? previous : snapshot.outcomes);
+          setPartial(snapshot.partial);
+        }
       } catch {
-        if (!disposed) { setOutcomes([]); setPartial(true); }
+        if (!disposed) { setOutcomes(previous => previous.length ? [] : previous); setPartial(true); }
       } finally {
-        if (!disposed) timer = window.setTimeout(read, active ? 3000 : 12000);
+        running = false;
+        if (!disposed && !document.hidden) timer = window.setTimeout(read, active ? 3000 : 12000);
       }
     }
+    const onVisibility = () => { if (!document.hidden) void read(); };
+    document.addEventListener('visibilitychange', onVisibility);
     void read();
-    return () => { disposed = true; clearTimeout(timer); };
-  }, [active, refreshKey]);
+    return () => {
+      disposed = true;
+      clearTimeout(timer);
+      document.removeEventListener('visibilitychange', onVisibility);
+    };
+  }, [active, enabled, refreshKey]);
 
   useEffect(() => {
-    if (!active) return;
+    if (!active || !enabled) return;
     let disposed = false;
     let running = false;
     async function read() {
-      if (running) return;
+      if (disposed || running || document.hidden) return;
       running = true;
       try {
         const page = await invoke<ImPage>('desktop_im_inbox', { request: { action: 'messages', before: null } });
@@ -103,10 +136,16 @@ export function useDesktopImInbox(active: boolean) {
         if (!disposed) setMessageError(true);
       } finally { running = false; }
     }
+    const onVisibility = () => { if (!document.hidden) void read(); };
+    document.addEventListener('visibilitychange', onVisibility);
     void read();
     const timer = window.setInterval(read, 1500);
-    return () => { disposed = true; clearInterval(timer); };
-  }, [active, refreshKey, unread]);
+    return () => {
+      disposed = true;
+      clearInterval(timer);
+      document.removeEventListener('visibilitychange', onVisibility);
+    };
+  }, [active, enabled, refreshKey, unread]);
 
   async function loadMore() {
     if (nextBefore === null || loading) return;
