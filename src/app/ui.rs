@@ -732,6 +732,20 @@ pub(crate) fn run_tauri_app(options: Options) -> Result<(), Box<dyn std::error::
             super::commands::cancel_plugin_view_capability,
         ])
         .setup(move |app| {
+            let setup_started = std::time::Instant::now();
+            let mut last_stage = setup_started;
+            let mut record_stage = |stage: &str| {
+                let now = std::time::Instant::now();
+                crate::app::crash::record_event(
+                    "info",
+                    &format!(
+                        "桌面启动阶段 {stage}：本阶段 {}ms，累计 {}ms",
+                        (now - last_stage).as_millis(),
+                        (now - setup_started).as_millis()
+                    ),
+                );
+                last_stage = now;
+            };
             crate::app::crash::record_event(
                 "info",
                 &format!(
@@ -787,12 +801,14 @@ pub(crate) fn run_tauri_app(options: Options) -> Result<(), Box<dyn std::error::
                     }
                 }
             };
+            record_stage("主窗口创建");
             super::service::start_background_services(
                 &service_options,
                 service_worker_status,
                 Some(Arc::clone(&service_approval_manager)),
                 app.state::<AgentState>().capability_gateway.clone(),
             )?;
+            record_stage("宿主服务启动");
             let migration_approval_manager = Arc::clone(&service_approval_manager);
             let _ = thread::Builder::new()
                 .name("himind-ai-client-migration".to_string())
@@ -812,20 +828,20 @@ pub(crate) fn run_tauri_app(options: Options) -> Result<(), Box<dyn std::error::
                 .add_log("info", &format!("Agent 已启动，本地服务: 127.0.0.1:{port}"));
             println!("local agent app service listening on http://127.0.0.1:{port}");
             setup_tray(app, port)?;
+            record_stage("托盘创建");
             setup_approval_popup(app)?;
+            record_stage("审批窗口创建");
             start_internal_window_filter();
             start_approval_popup_watcher(app.handle().clone(), Arc::clone(&popup_approval_manager));
             // 平台级定时任务由桌面 Agent 自己的调度线程驱动；到点后按目标类型
             // 派发（Workflow 目标走的仍是与手动启动完全相同的 Run 路径）。
             crate::scheduler::start_scheduler(app.state::<AgentState>().capability_gateway.clone());
-            // 启动时先收尾上一次进程留下的僵尸运行，再开始调度。
-            if let Err(error) = crate::scheduler::abandon_stale_runs() {
-                eprintln!("stale workflow run sweep failed: {error}");
-            }
+            record_stage("调度器启动");
             start_client_skill_hygiene();
             start_extension_storage_hygiene();
             start_mcp_catalog_refresh(app.state::<AgentState>().state_path.clone());
             fit_main_window_to_monitor(app);
+            record_stage("窗口与后台启动设置");
             start_main_window_watchdog(
                 app.handle().clone(),
                 main_window,
@@ -835,6 +851,7 @@ pub(crate) fn run_tauri_app(options: Options) -> Result<(), Box<dyn std::error::
             if service_options.show_window() {
                 show_main_window(app.handle());
             }
+            record_stage("主窗口显示请求");
             if let Some(launch) = initial_plugin_view.as_ref() {
                 let handle=app.handle().clone();
                 let plugin=launch.plugin_id.clone(); let view=launch.view_id.clone();

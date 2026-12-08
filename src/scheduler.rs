@@ -1137,29 +1137,37 @@ pub(crate) fn start_scheduler(gateway: CapabilityGateway) {
     let _ = std::thread::Builder::new()
         .name("himind-scheduler".to_string())
         .spawn(move || {
-            let mut last_stale_error = String::new();
+            // Complete startup recovery on the scheduler thread before
+            // admitting new work. Subsequent ticks also reconcile stale runs.
+            let started = std::time::Instant::now();
+            let mut last_stale_error = sweep_stale_runs("");
+            crate::app::crash::record_event(
+                "info",
+                &format!(
+                    "桌面初次运行恢复检查结束：{}ms",
+                    started.elapsed().as_millis()
+                ),
+            );
             loop {
-                let now = now_epoch();
-                if let Err(error) = run_due(gateway.clone(), now) {
+                if let Err(error) = run_due(gateway.clone(), now_epoch()) {
                     eprintln!("scheduler tick failed: {error}");
                 }
-                // 顺手收尾被中断的运行：进程死了就没人续租，界面不该永远显示“执行中”。
-                if let Err(error) = abandon_stale_runs() {
-                    let message = error.to_string();
-                    if message != last_stale_error {
-                        eprintln!("scheduler stale-run sweep failed: {message}");
-                        crate::app::crash::record_event(
-                            "error",
-                            &format!("调度器僵尸运行清理失败：{message}"),
-                        );
-                        last_stale_error = message;
-                    }
-                } else {
-                    last_stale_error.clear();
-                }
                 std::thread::sleep(std::time::Duration::from_secs(30));
+                last_stale_error = sweep_stale_runs(&last_stale_error);
             }
         });
+}
+
+fn sweep_stale_runs(previous_error: &str) -> String {
+    let Err(error) = abandon_stale_runs() else {
+        return String::new();
+    };
+    let message = error.to_string();
+    if message != previous_error {
+        eprintln!("scheduler stale-run sweep failed: {message}");
+        crate::app::crash::record_event("error", &format!("调度器僵尸运行清理失败：{message}"));
+    }
+    message
 }
 
 /// 把租约已过期的运行标成失败。返回收尾数量，便于日志与验证。
