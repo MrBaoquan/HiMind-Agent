@@ -1,6 +1,7 @@
 //! Owned Node children with synthetic public RPC, never real model/accounts.
 use super::*;
 use crate::session_service::runtime::control::SessionRuntimeReference;
+use crate::session_service::runtime::retry_fixture_sharing;
 use std::{ffi::OsString, path::PathBuf};
 
 struct Fixture {
@@ -293,28 +294,6 @@ fn system_error_does_not_start_a_new_text_turn_while_the_ledger_is_active() {
     );
 }
 
-// Windows may retain a short-lived sharing handle after the owned child exits
-// or its copied image is rewritten. Never retry a binding decision or another
-// I/O error, and keep a permanent lock an explicit fixture failure.
-fn retry_fixture_sharing<T>(
-    mut operation: impl FnMut() -> std::io::Result<T>,
-    mut wait: impl FnMut(),
-) -> std::io::Result<T> {
-    for attempt in 0..=250 {
-        match operation() {
-            Err(error)
-                if cfg!(windows)
-                    && matches!(error.raw_os_error(), Some(32) | Some(33))
-                    && attempt < 250 =>
-            {
-                wait();
-            }
-            result => return result,
-        }
-    }
-    unreachable!()
-}
-
 #[cfg(windows)]
 #[test]
 fn fixture_sharing_retry_observes_release_rejects_permanent_lock_and_other_errors() {
@@ -494,12 +473,20 @@ fn app_server_file_path_and_command_drift_never_fall_back_to_discovery() {
     let mut changed = bytes.clone();
     let last = changed.len() - 1;
     changed[last] ^= 1;
-    std::fs::write(&fixture.executable, changed).unwrap();
+    retry_fixture_sharing(
+        || std::fs::write(&fixture.executable, &changed),
+        || std::thread::sleep(Duration::from_millis(20)),
+    )
+    .unwrap();
     assert_eq!(
         fixture.start(Some(&executor)).err().unwrap(),
         "SESSION_EXECUTOR_BINDING_CONFLICT"
     );
-    std::fs::write(&fixture.executable, bytes).unwrap();
+    retry_fixture_sharing(
+        || std::fs::write(&fixture.executable, &bytes),
+        || std::thread::sleep(Duration::from_millis(20)),
+    )
+    .unwrap();
     let mut command = fixture.command();
     command.env("SYNTHETIC_CONFIG_CHANGE", "changed");
     assert_eq!(
