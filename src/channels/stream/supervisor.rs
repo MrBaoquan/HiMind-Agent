@@ -369,6 +369,191 @@ fn action_contract(
     })
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ActionContractChange {
+    TargetOrSenderScope,
+    CapabilitySemantics,
+}
+
+impl ActionContractChange {
+    fn reason_code(self) -> &'static str {
+        match self {
+            Self::TargetOrSenderScope => "target_or_sender_scope_changed",
+            Self::CapabilitySemantics => "capability_contract_changed",
+        }
+    }
+
+    fn reason(self) -> &'static str {
+        match self {
+            Self::TargetOrSenderScope => {
+                "群、账号、接收范围、发送人范围或回复类别已变化，需要重新审批。"
+            }
+            Self::CapabilitySemantics => "回复能力、输入规则或风险范围已变化，需要重新审批。",
+        }
+    }
+}
+
+fn capability_semantics(contract: &Value) -> Value {
+    let mut semantics = contract.clone();
+    if let Some(fields) = semantics.as_object_mut() {
+        // Human-readable copy can change between compatible plugin releases.
+        // Keep every executable declaration field, including IDs, schemas,
+        // risk, availability, timeout and Broker write/export scope.
+        fields.remove("description");
+    }
+    semantics
+}
+
+fn action_contract_change(
+    approved: &ActionContract,
+    current: &ActionContract,
+) -> Option<ActionContractChange> {
+    // Plugin versions and installation paths are retained on the approved
+    // contract for audit, but do not revoke an authorization when the scoped
+    // action and capability declarations remain identical.
+    if approved.owner != current.owner
+        || approved.subscription_id != current.subscription_id
+        || approved.subscription_revision != current.subscription_revision
+        || approved.organization_id != current.organization_id
+        || approved.account_id != current.account_id
+        || approved.conversation_id != current.conversation_id
+        || approved.category != current.category
+    {
+        return Some(ActionContractChange::TargetOrSenderScope);
+    }
+    if approved.parent_capability != current.parent_capability
+        || approved.reply_capability != current.reply_capability
+        || approved.reply_plugin_id != current.reply_plugin_id
+        || capability_semantics(&approved.parent_contract)
+            != capability_semantics(&current.parent_contract)
+        || capability_semantics(&approved.reply_contract)
+            != capability_semantics(&current.reply_contract)
+    {
+        return Some(ActionContractChange::CapabilitySemantics);
+    }
+    None
+}
+
+#[cfg(test)]
+fn fixture_action_contract() -> ActionContract {
+    ActionContract {
+        owner: "work-log.timeline".into(),
+        subscription_id: "account-at-subscription".into(),
+        subscription_revision: 4,
+        organization_id: "org".into(),
+        account_id: "reader".into(),
+        conversation_id: "approved-group".into(),
+        category: SMALL_TALK_ACTION.into(),
+        parent_capability: "work-log.feedback.response.send".into(),
+        reply_capability: "dingtalk.feedback.reply".into(),
+        parent_plugin_version: "0.33.6".into(),
+        parent_plugin_path: "plugins/work-log/0.33.6".into(),
+        parent_contract: json!({
+            "id":"work-log.feedback.response.send",
+            "description":"Generate an approved group chat reply",
+            "input_schema":{"type":"object","required":["reply"]},
+            "risk_level":"network_write",
+            "availability":"local",
+            "timeout_seconds":10,
+            "broker_export":false,
+            "broker_write_scope":{"capability":"dingtalk.feedback.reply","input_field":"reply"}
+        }),
+        reply_plugin_id: "com.himind.dingtalk-inbox".into(),
+        reply_plugin_version: "0.5.4".into(),
+        reply_plugin_path: "plugins/dingtalk-inbox/0.5.4".into(),
+        reply_contract: json!({
+            "id":"dingtalk.feedback.reply",
+            "description":"Send a quoted DingTalk reply",
+            "input_schema":{"type":"object","required":["conversation_id","message_id","sender_id","text"]},
+            "risk_level":"network_write",
+            "availability":"local",
+            "timeout_seconds":10,
+            "broker_export":true,
+            "broker_write_scope":null
+        }),
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn action_authorization_survives_patch_upgrades_with_unchanged_semantics() {
+    let approved = fixture_action_contract();
+    let mut current = approved.clone();
+    current.parent_plugin_version = "0.33.7".into();
+    current.parent_plugin_path = "plugin-development-versions/work-log/new-path".into();
+    current.reply_plugin_version = "0.5.5".into();
+    current.reply_plugin_path = "plugin-development-versions/dingtalk/new-path".into();
+    current.parent_contract["description"] = json!("Updated reply drafting description");
+    current.reply_contract["description"] = json!("Updated connector description");
+
+    assert_eq!(approved.parent_plugin_version, "0.33.6");
+    assert_eq!(current.parent_plugin_version, "0.33.7");
+    assert_eq!(
+        action_contract_change(&approved, &current),
+        None,
+        "plugin version/path and descriptive copy are audit/display metadata"
+    );
+}
+
+#[cfg(test)]
+#[test]
+fn action_authorization_requires_review_when_sender_or_capability_scope_changes() {
+    let approved = fixture_action_contract();
+
+    let mut changed_sender_scope = approved.clone();
+    changed_sender_scope.subscription_revision += 1;
+    assert_eq!(
+        action_contract_change(&approved, &changed_sender_scope),
+        Some(ActionContractChange::TargetOrSenderScope)
+    );
+
+    let mut changed_group = approved.clone();
+    changed_group.conversation_id = "another-group".into();
+    assert_eq!(
+        action_contract_change(&approved, &changed_group),
+        Some(ActionContractChange::TargetOrSenderScope)
+    );
+
+    let mut changed_account = approved.clone();
+    changed_account.account_id = "another-reader".into();
+    assert_eq!(
+        action_contract_change(&approved, &changed_account),
+        Some(ActionContractChange::TargetOrSenderScope)
+    );
+
+    let mut changed_category = approved.clone();
+    changed_category.category = "product_answer".into();
+    assert_eq!(
+        action_contract_change(&approved, &changed_category),
+        Some(ActionContractChange::TargetOrSenderScope)
+    );
+
+    let mut widened_schema = approved.clone();
+    widened_schema.parent_contract["input_schema"]["properties"] = json!({
+        "reply":{"type":"object"},
+        "all_groups":{"type":"boolean"}
+    });
+    assert_eq!(
+        action_contract_change(&approved, &widened_schema),
+        Some(ActionContractChange::CapabilitySemantics)
+    );
+
+    let mut changed_risk = approved.clone();
+    changed_risk.reply_contract["risk_level"] = json!("process");
+    assert_eq!(
+        action_contract_change(&approved, &changed_risk),
+        Some(ActionContractChange::CapabilitySemantics)
+    );
+
+    let mut widened_write_scope = approved.clone();
+    widened_write_scope.parent_contract["broker_write_scope"]["capability"] =
+        json!("dingtalk.message.send");
+    assert_eq!(
+        action_contract_change(&approved, &widened_write_scope),
+        Some(ActionContractChange::CapabilitySemantics)
+    );
+}
+
 fn action_status(
     record: &Subscription,
     conversation_id: &str,
@@ -383,9 +568,12 @@ fn action_status(
             .filter(|fact| fact.subject.as_ref() == Some(&subject));
         let current_contract =
             action_contract(record, conversation_id, parent_capability, reply_capability).ok();
+        let contract_change = current_contract
+            .as_ref()
+            .and_then(|current| action_contract_change(&authorization.contract, current));
         let state = if !authorization.enabled {
             "disabled"
-        } else if current_contract.as_ref() != Some(&authorization.contract) {
+        } else if current_contract.is_none() || contract_change.is_some() {
             "stale"
         } else {
             match fact.map(|fact| fact.status) {
@@ -397,10 +585,45 @@ fn action_status(
                 None => "missing",
             }
         };
+        let (reason_code, reason) = if !authorization.enabled {
+            (
+                Some("authorization_disabled"),
+                Some("群闲聊自动回复已关闭。"),
+            )
+        } else if let Some(change) = contract_change {
+            (Some(change.reason_code()), Some(change.reason()))
+        } else if current_contract.is_none() {
+            (
+                Some("reply_capability_unavailable"),
+                Some("当前个人工作台或钉钉回复能力不可用，请检查插件启用状态。"),
+            )
+        } else {
+            match state {
+                "pending" => (Some("approval_pending"), Some("宿主审批尚未完成。")),
+                "rejected" => (
+                    Some("approval_rejected"),
+                    Some("宿主审批未通过，请重新检查授权范围。"),
+                ),
+                "expired" => (
+                    Some("approval_expired"),
+                    Some("宿主审批已过期，需要重新审批。"),
+                ),
+                "interrupted" => (
+                    Some("approval_interrupted"),
+                    Some("宿主审批被中断，需要重新审批。"),
+                ),
+                "missing" => (
+                    Some("approval_missing"),
+                    Some("找不到对应的宿主审批记录，需要重新审批。"),
+                ),
+                _ => (None, None),
+            }
+        };
         return Ok(
             json!({"supported":true,"enabled":authorization.enabled,"state":state,
             "conversation_id":authorization.contract.conversation_id,
-            "category":authorization.contract.category,"approval_id":authorization.approval_id}),
+            "category":authorization.contract.category,"approval_id":authorization.approval_id,
+            "reason_code":reason_code,"reason":reason}),
         );
     }
     match action_contract(record, conversation_id, parent_capability, reply_capability) {
@@ -455,7 +678,7 @@ fn configure_action_authorization(
     let contract = action_contract(record, conversation_id, parent_capability, reply_capability)?;
     if let Some(existing) = current
         .as_ref()
-        .filter(|item| item.enabled && item.contract == contract)
+        .filter(|item| item.enabled && action_contract_change(&item.contract, &contract).is_none())
     {
         let subject = existing.subject()?;
         let pending_or_approved = ApprovalManager::global()
@@ -618,8 +841,12 @@ fn verify_channel_action_contract(
         parent,
         reply,
     )?;
-    if current != grant.authorization.contract {
-        return Err("CHANNEL_ACTION_CAPABILITY_CHANGED".into());
+    if let Some(change) = action_contract_change(&grant.authorization.contract, &current) {
+        return Err(match change {
+            ActionContractChange::TargetOrSenderScope => "CHANNEL_ACTION_SCOPE_CHANGED",
+            ActionContractChange::CapabilitySemantics => "CHANNEL_ACTION_CAPABILITY_CHANGED",
+        }
+        .into());
     }
     let reply_input = input.get("reply").ok_or("CHANNEL_ACTION_REPLY_REQUIRED")?;
     for (field, expected) in [
