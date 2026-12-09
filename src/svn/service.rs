@@ -4287,6 +4287,8 @@ fn is_migration_excluded_name(value: &str) -> bool {
     if matches!(
         name.as_str(),
         ".svn"
+            | ".git"
+            | ".hg"
             | "library"
             | "temp"
             | "obj"
@@ -5402,6 +5404,24 @@ mod tests {
             "http://svn.andcrane.com/repo/prj_123/trunk/exhibits/EXH-000001"
         );
         assert!(exhibit_repository_url("prj_123", "bad/name").is_err());
+    }
+
+    #[test]
+    fn migration_excludes_vcs_metadata_at_any_depth() {
+        for name in [".svn", ".git", ".GIT", ".hg"] {
+            assert!(is_migration_excluded_name(name), "{name} must be excluded");
+        }
+        // 2026-12-04: an exhibit import committed Build/.../.git/objects and
+        // Assets/Scripts/.../.git/hooks into SVN because only .svn was listed.
+        // A nested repository's metadata must never be uploaded.
+        let nested = std::path::Path::new("Build/FZMapUnderSoil/.git/objects/09/bc90188b");
+        assert!(nested.components().any(|component| {
+            is_migration_excluded_name(component.as_os_str().to_string_lossy().as_ref())
+        }));
+        let asset = std::path::Path::new("Assets/ArtAssets/Textures/a.png");
+        assert!(!asset.components().any(|component| {
+            is_migration_excluded_name(component.as_os_str().to_string_lossy().as_ref())
+        }));
     }
 
     #[test]
