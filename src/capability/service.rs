@@ -253,6 +253,7 @@ fn authorize_broker_invocation(
             parent_id,
             &json!({"reply":input}),
         )?;
+        crate::channels::stream::supervisor::verify_channel_action_audience(grant)?;
         return Ok(true);
     }
     let Some((provider, child)) = provider else {

@@ -174,6 +174,32 @@ pub(crate) struct ActionContract {
     pub(crate) reply_plugin_version: String,
     pub(crate) reply_plugin_path: String,
     pub(crate) reply_contract: Value,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    audience: Option<ActionAudience>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    audience_capability: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    audience_contract: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    parent_plugin_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    reply_plugin_sha256: Option<String>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(tag = "mode", rename_all = "snake_case", deny_unknown_fields)]
+enum ActionAudience {
+    All,
+    Selected { sender_ids: Vec<String> },
+}
+
+impl ActionAudience {
+    fn allows(&self, sender: &str) -> bool {
+        match self {
+            Self::All => true,
+            Self::Selected { sender_ids } => sender_ids.iter().any(|candidate| candidate == sender),
+        }
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -269,6 +295,7 @@ fn action_contract(
     conversation_id: &str,
     parent_capability: &str,
     reply_capability: &str,
+    capture_audit_digests: bool,
 ) -> Result<ActionContract> {
     let scope = record
         .contract
@@ -349,6 +376,18 @@ fn action_contract(
         .iter()
         .find(|capability| capability.id == reply_capability)
         .ok_or("CHANNEL_ACTION_REPLY_PROVIDER_UNAVAILABLE")?;
+    let (_, audience_capability, audience_declaration) =
+        current_action_audience_declaration(record)?;
+    let (parent_plugin_sha256, reply_plugin_sha256) = if capture_audit_digests {
+        (
+            Some(digest(&fs::read(plugin::plugin_manifest_entry(&caller)?)?)),
+            Some(digest(&fs::read(plugin::plugin_manifest_entry(
+                &reply_provider,
+            )?)?)),
+        )
+    } else {
+        (None, None)
+    };
     Ok(ActionContract {
         owner: record.owner.clone(),
         subscription_id: record.id.clone(),
@@ -366,7 +405,415 @@ fn action_contract(
         reply_plugin_version: reply_provider.version,
         reply_plugin_path: reply_provider.path,
         reply_contract: serde_json::to_value(reply)?,
+        audience: None,
+        audience_capability: Some(audience_capability),
+        audience_contract: Some(serde_json::to_value(audience_declaration)?),
+        parent_plugin_sha256,
+        reply_plugin_sha256,
     })
+}
+
+fn current_action_audience_declaration(
+    record: &Subscription,
+) -> Result<(PluginRegistryItem, String, plugin::PluginCapabilityManifest)> {
+    let (plugin, organizer) = stream_organizer(record)?;
+    let capability = format!("{organizer}.action-scope");
+    let declaration = plugin
+        .capabilities
+        .iter()
+        .find(|entry| entry.id == capability)
+        .cloned()
+        .ok_or("CHANNEL_ACTION_AUDIENCE_UNAVAILABLE")?;
+    if declaration.risk_level != "read_only"
+        || declaration.availability != "local"
+        || declaration.broker_export
+        || declaration.broker_write_scope.is_some()
+        || declaration.timeout_seconds > 10
+    {
+        return Err("CHANNEL_ACTION_AUDIENCE_UNAVAILABLE".into());
+    }
+    Ok((plugin, capability, declaration))
+}
+
+fn current_action_audience(record: &Subscription, conversation_id: &str) -> Result<ActionAudience> {
+    let (plugin, capability, _) = current_action_audience_declaration(record)?;
+    let scope = record
+        .contract
+        .scopes
+        .first()
+        .ok_or("CHANNEL_STREAM_SCOPE_REQUIRED")?;
+    let current = plugin::invoke_plugin_capability_for_item(
+        &plugin,
+        &capability,
+        json!({"response_scope": {
+            "kind": scope.kind, "organization_id": scope.organization_id,
+            "account_id": scope.account_id, "conversation_id": conversation_id,
+        }}),
+        None,
+        &[("HIMIND_CHANNEL_ORGANIZER".into(), capability.clone())],
+    )?;
+    let mut audience: ActionAudience = serde_json::from_value(current)?;
+    if let ActionAudience::Selected { sender_ids } = &mut audience {
+        if !(1..=64).contains(&sender_ids.len())
+            || !sender_ids.iter().all(|id| super::identifier(id))
+        {
+            return Err("CHANNEL_ACTION_AUDIENCE_INVALID".into());
+        }
+        sender_ids.sort_unstable();
+        sender_ids.dedup();
+    }
+    Ok(audience)
+}
+
+impl ActionContract {
+    fn allows_sender(&self, sender: &str) -> bool {
+        self.audience
+            .as_ref()
+            .is_some_and(|audience| audience.allows(sender))
+    }
+}
+
+fn verify_action_audience(record: &Subscription, contract: &ActionContract) -> Result<()> {
+    let (_, capability, declaration) = current_action_audience_declaration(record)?;
+    let declaration = serde_json::to_value(declaration)?;
+    if contract.audience_capability.as_deref() != Some(capability.as_str())
+        || contract.audience_contract.as_ref().is_none_or(|approved| {
+            capability_semantics(approved) != capability_semantics(&declaration)
+        })
+    {
+        return Err("CHANNEL_ACTION_AUDIENCE_CAPABILITY_CHANGED".into());
+    }
+    let current = current_action_audience(record, &contract.conversation_id)?;
+    if contract.audience.as_ref() != Some(&current) {
+        return Err("CHANNEL_ACTION_AUDIENCE_CHANGED".into());
+    }
+    Ok(())
+}
+
+pub(crate) fn verify_channel_action_audience(grant: &ChannelActionGrant) -> Result<()> {
+    let contract = &grant.authorization.contract;
+    let record = subscriptions(&subscriptions_path())?
+        .remove(&contract.subscription_id)
+        .ok_or("CHANNEL_ACTION_SUBSCRIPTION_UNAVAILABLE")?;
+    verify_action_audience(&record, contract)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ActionContractChange {
+    TargetOrSenderScope,
+    CapabilitySemantics,
+    MissingApprovedAudience,
+    MissingApprovedAudienceCapability,
+}
+
+impl ActionContractChange {
+    fn reason_code(self) -> &'static str {
+        match self {
+            Self::TargetOrSenderScope => "target_or_sender_scope_changed",
+            Self::CapabilitySemantics => "capability_contract_changed",
+            Self::MissingApprovedAudience => "approved_audience_missing",
+            Self::MissingApprovedAudienceCapability => "approved_audience_capability_missing",
+        }
+    }
+
+    fn reason(self) -> &'static str {
+        match self {
+            Self::TargetOrSenderScope => {
+                "群、账号、接收范围、发送人范围或回复类别已变化，需要重新审批。"
+            }
+            Self::CapabilitySemantics => "回复能力、输入规则或风险范围已变化，需要重新审批。",
+            Self::MissingApprovedAudience => {
+                "旧授权未记录批准的群成员范围，请核对当前范围并重新审批。"
+            }
+            Self::MissingApprovedAudienceCapability => {
+                "旧授权未绑定群成员范围读取能力，需要重新审批。"
+            }
+        }
+    }
+}
+
+fn capability_semantics(contract: &Value) -> Value {
+    let mut semantics = contract.clone();
+    if let Some(fields) = semantics.as_object_mut() {
+        // Human-readable copy can change between compatible plugin releases.
+        // Keep every executable declaration field, including IDs, schemas,
+        // risk, availability, timeout and Broker write/export scope.
+        fields.remove("description");
+    }
+    semantics
+}
+
+fn action_contract_change(
+    approved: &ActionContract,
+    current: &ActionContract,
+) -> Option<ActionContractChange> {
+    if approved.audience.is_none() {
+        return Some(ActionContractChange::MissingApprovedAudience);
+    }
+    if approved.audience_capability.is_none() || approved.audience_contract.is_none() {
+        return Some(ActionContractChange::MissingApprovedAudienceCapability);
+    }
+    if approved.audience != current.audience {
+        return Some(ActionContractChange::TargetOrSenderScope);
+    }
+    action_target_or_capability_change(approved, current)
+}
+
+fn action_target_or_capability_change(
+    approved: &ActionContract,
+    current: &ActionContract,
+) -> Option<ActionContractChange> {
+    // Plugin versions and installation paths are retained on the approved
+    // contract for audit, but do not revoke an authorization when the scoped
+    // action and capability declarations remain identical.
+    if approved.owner != current.owner
+        || approved.subscription_id != current.subscription_id
+        || approved.subscription_revision != current.subscription_revision
+        || approved.organization_id != current.organization_id
+        || approved.account_id != current.account_id
+        || approved.conversation_id != current.conversation_id
+        || approved.category != current.category
+    {
+        return Some(ActionContractChange::TargetOrSenderScope);
+    }
+    if approved.parent_capability != current.parent_capability
+        || approved.reply_capability != current.reply_capability
+        || approved.reply_plugin_id != current.reply_plugin_id
+        || approved.audience_capability != current.audience_capability
+        || capability_semantics(&approved.parent_contract)
+            != capability_semantics(&current.parent_contract)
+        || capability_semantics(&approved.reply_contract)
+            != capability_semantics(&current.reply_contract)
+        || approved
+            .audience_contract
+            .as_ref()
+            .zip(current.audience_contract.as_ref())
+            .is_none_or(|(approved, current)| {
+                capability_semantics(approved) != capability_semantics(current)
+            })
+    {
+        return Some(ActionContractChange::CapabilitySemantics);
+    }
+    None
+}
+
+#[cfg(test)]
+fn fixture_action_contract() -> ActionContract {
+    ActionContract {
+        owner: "work-log.timeline".into(),
+        subscription_id: "account-at-subscription".into(),
+        subscription_revision: 4,
+        organization_id: "org".into(),
+        account_id: "reader".into(),
+        conversation_id: "approved-group".into(),
+        category: SMALL_TALK_ACTION.into(),
+        parent_capability: "work-log.feedback.response.send".into(),
+        reply_capability: "dingtalk.feedback.reply".into(),
+        parent_plugin_version: "0.33.6".into(),
+        parent_plugin_path: "plugins/work-log/0.33.6".into(),
+        parent_contract: json!({
+            "id":"work-log.feedback.response.send",
+            "description":"Generate an approved group chat reply",
+            "input_schema":{"type":"object","required":["reply"]},
+            "risk_level":"network_write",
+            "availability":"local",
+            "timeout_seconds":10,
+            "broker_export":false,
+            "broker_write_scope":{"capability":"dingtalk.feedback.reply","input_field":"reply"}
+        }),
+        reply_plugin_id: "com.himind.dingtalk-inbox".into(),
+        reply_plugin_version: "0.5.4".into(),
+        reply_plugin_path: "plugins/dingtalk-inbox/0.5.4".into(),
+        reply_contract: json!({
+            "id":"dingtalk.feedback.reply",
+            "description":"Send a quoted DingTalk reply",
+            "input_schema":{"type":"object","required":["conversation_id","message_id","sender_id","text"]},
+            "risk_level":"network_write",
+            "availability":"local",
+            "timeout_seconds":10,
+            "broker_export":true,
+            "broker_write_scope":null
+        }),
+        audience: Some(ActionAudience::Selected {
+            sender_ids: vec!["approved-sender".into()],
+        }),
+        audience_capability: Some("work-log.feedback.stream.organize.action-scope".into()),
+        audience_contract: Some(json!({
+            "id":"work-log.feedback.stream.organize.action-scope",
+            "description":"Read the current group audience",
+            "input_schema":{"type":"object","required":["response_scope"]},
+            "risk_level":"read_only",
+            "availability":"local",
+            "timeout_seconds":5,
+            "broker_export":false,
+            "broker_write_scope":null
+        })),
+        parent_plugin_sha256: None,
+        reply_plugin_sha256: None,
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn action_authorization_survives_patch_upgrades_with_unchanged_semantics() {
+    let approved = fixture_action_contract();
+    let mut current = approved.clone();
+    current.parent_plugin_version = "0.33.7".into();
+    current.parent_plugin_path = "plugin-development-versions/work-log/new-path".into();
+    current.reply_plugin_version = "0.5.5".into();
+    current.reply_plugin_path = "plugin-development-versions/dingtalk/new-path".into();
+    current.parent_plugin_sha256 = Some("new-parent-digest".into());
+    current.reply_plugin_sha256 = Some("new-reply-digest".into());
+    current.parent_contract["description"] = json!("Updated reply drafting description");
+    current.reply_contract["description"] = json!("Updated connector description");
+    current.audience_contract.as_mut().unwrap()["description"] =
+        json!("Updated audience description");
+
+    assert_eq!(approved.parent_plugin_version, "0.33.6");
+    assert_eq!(current.parent_plugin_version, "0.33.7");
+    assert_eq!(
+        action_contract_change(&approved, &current),
+        None,
+        "plugin version/path and descriptive copy are audit/display metadata"
+    );
+}
+
+#[cfg(test)]
+#[test]
+fn action_authorization_legacy_contract_preserves_approval_digest_and_requires_review() {
+    let mut legacy = fixture_action_contract();
+    legacy.audience = None;
+    legacy.audience_capability = None;
+    legacy.audience_contract = None;
+    let bytes = serde_json::to_vec(&legacy).unwrap();
+    let parsed: ActionContract = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(serde_json::to_vec(&parsed).unwrap(), bytes);
+    assert!(!parsed.allows_sender("approved-sender"));
+    let reason = action_contract_change(&parsed, &fixture_action_contract()).unwrap();
+    assert_eq!(reason.reason_code(), "approved_audience_missing");
+    assert!(reason.reason().contains("重新审批"));
+}
+
+#[cfg(test)]
+#[test]
+fn action_authorization_requires_review_when_sender_or_capability_scope_changes() {
+    let approved = fixture_action_contract();
+
+    let mut changed_sender_scope = approved.clone();
+    changed_sender_scope.audience = Some(ActionAudience::All);
+    assert_eq!(
+        action_contract_change(&approved, &changed_sender_scope),
+        Some(ActionContractChange::TargetOrSenderScope)
+    );
+    assert_eq!(
+        action_contract_change(&changed_sender_scope, &approved),
+        Some(ActionContractChange::TargetOrSenderScope)
+    );
+    assert!(!approved.allows_sender("another-sender"));
+    assert!(approved.allows_sender("approved-sender"));
+    assert!(changed_sender_scope.allows_sender("another-sender"));
+
+    let mut changed_member = approved.clone();
+    changed_member.audience = Some(ActionAudience::Selected {
+        sender_ids: vec!["another-sender".into()],
+    });
+    assert_eq!(
+        action_contract_change(&approved, &changed_member),
+        Some(ActionContractChange::TargetOrSenderScope)
+    );
+
+    let mut legacy = approved.clone();
+    legacy.audience = None;
+    assert_eq!(
+        action_contract_change(&legacy, &changed_sender_scope),
+        Some(ActionContractChange::MissingApprovedAudience)
+    );
+    let mut legacy = approved.clone();
+    legacy.audience_capability = None;
+    legacy.audience_contract = None;
+    assert_eq!(
+        action_contract_change(&legacy, &approved),
+        Some(ActionContractChange::MissingApprovedAudienceCapability)
+    );
+
+    let mut changed_group = approved.clone();
+    changed_group.conversation_id = "another-group".into();
+    assert_eq!(
+        action_contract_change(&approved, &changed_group),
+        Some(ActionContractChange::TargetOrSenderScope)
+    );
+
+    let mut changed_account = approved.clone();
+    changed_account.account_id = "another-reader".into();
+    assert_eq!(
+        action_contract_change(&approved, &changed_account),
+        Some(ActionContractChange::TargetOrSenderScope)
+    );
+
+    let mut changed_category = approved.clone();
+    changed_category.category = "product_answer".into();
+    assert_eq!(
+        action_contract_change(&approved, &changed_category),
+        Some(ActionContractChange::TargetOrSenderScope)
+    );
+
+    let mut changed_organization = approved.clone();
+    changed_organization.organization_id = "another-organization".into();
+    assert_eq!(
+        action_contract_change(&approved, &changed_organization),
+        Some(ActionContractChange::TargetOrSenderScope)
+    );
+
+    for field in [
+        "parent_capability",
+        "reply_capability",
+        "reply_plugin_id",
+        "audience_capability",
+    ] {
+        let mut changed = serde_json::to_value(&approved).unwrap();
+        changed[field] = json!("another-capability-or-provider");
+        let changed = serde_json::from_value(changed).unwrap();
+        assert_eq!(
+            action_contract_change(&approved, &changed),
+            Some(ActionContractChange::CapabilitySemantics),
+            "changed {field} requires confirmation"
+        );
+    }
+
+    let mut widened_schema = approved.clone();
+    widened_schema.parent_contract["input_schema"]["properties"] = json!({
+        "reply":{"type":"object"},
+        "all_groups":{"type":"boolean"}
+    });
+    assert_eq!(
+        action_contract_change(&approved, &widened_schema),
+        Some(ActionContractChange::CapabilitySemantics)
+    );
+
+    let mut widened_audience_schema = approved.clone();
+    widened_audience_schema.audience_contract.as_mut().unwrap()["input_schema"] = json!({
+        "type":"object",
+        "properties":{"all_groups":{"type":"boolean"}}
+    });
+    assert_eq!(
+        action_contract_change(&approved, &widened_audience_schema),
+        Some(ActionContractChange::CapabilitySemantics)
+    );
+
+    let mut changed_risk = approved.clone();
+    changed_risk.reply_contract["risk_level"] = json!("process");
+    assert_eq!(
+        action_contract_change(&approved, &changed_risk),
+        Some(ActionContractChange::CapabilitySemantics)
+    );
+
+    let mut widened_write_scope = approved.clone();
+    widened_write_scope.parent_contract["broker_write_scope"]["capability"] =
+        json!("dingtalk.message.send");
+    assert_eq!(
+        action_contract_change(&approved, &widened_write_scope),
+        Some(ActionContractChange::CapabilitySemantics)
+    );
 }
 
 fn action_status(
@@ -381,11 +828,24 @@ fn action_status(
         let fact = ApprovalManager::global()
             .subject_approval_fact(&authorization.approval_id)?
             .filter(|fact| fact.subject.as_ref() == Some(&subject));
-        let current_contract =
-            action_contract(record, conversation_id, parent_capability, reply_capability).ok();
+        let current_contract = (|| {
+            let mut contract = action_contract(
+                record,
+                conversation_id,
+                parent_capability,
+                reply_capability,
+                false,
+            )?;
+            contract.audience = Some(current_action_audience(record, conversation_id)?);
+            Ok::<_, Box<dyn Error>>(contract)
+        })();
+        let contract_change = current_contract
+            .as_ref()
+            .ok()
+            .and_then(|current| action_contract_change(&authorization.contract, current));
         let state = if !authorization.enabled {
             "disabled"
-        } else if current_contract.as_ref() != Some(&authorization.contract) {
+        } else if current_contract.is_err() || contract_change.is_some() {
             "stale"
         } else {
             match fact.map(|fact| fact.status) {
@@ -397,20 +857,64 @@ fn action_status(
                 None => "missing",
             }
         };
+        let (reason_code, reason) = if !authorization.enabled {
+            (
+                Some("authorization_disabled"),
+                Some("群闲聊自动回复已关闭。"),
+            )
+        } else if let Some(change) = contract_change {
+            (Some(change.reason_code()), Some(change.reason()))
+        } else if current_contract.is_err() {
+            (
+                Some("reply_capability_unavailable"),
+                Some("当前无法核对回复能力或群成员范围，请检查个人工作台和钉钉连接器。"),
+            )
+        } else {
+            match state {
+                "pending" => (Some("approval_pending"), Some("宿主审批尚未完成。")),
+                "rejected" => (
+                    Some("approval_rejected"),
+                    Some("宿主审批未通过，请重新检查授权范围。"),
+                ),
+                "expired" => (
+                    Some("approval_expired"),
+                    Some("宿主审批已过期，需要重新审批。"),
+                ),
+                "interrupted" => (
+                    Some("approval_interrupted"),
+                    Some("宿主审批被中断，需要重新审批。"),
+                ),
+                "missing" => (
+                    Some("approval_missing"),
+                    Some("找不到对应的宿主审批记录，需要重新审批。"),
+                ),
+                _ => (None, None),
+            }
+        };
         return Ok(
             json!({"supported":true,"enabled":authorization.enabled,"state":state,
             "conversation_id":authorization.contract.conversation_id,
-            "category":authorization.contract.category,"approval_id":authorization.approval_id}),
+            "category":authorization.contract.category,"approval_id":authorization.approval_id,
+            "reason_code":reason_code,"reason":reason}),
         );
     }
-    match action_contract(record, conversation_id, parent_capability, reply_capability) {
+    match action_contract(
+        record,
+        conversation_id,
+        parent_capability,
+        reply_capability,
+        false,
+    )
+    .and_then(|_| current_action_audience(record, conversation_id))
+    {
         Ok(_) => Ok(
             json!({"supported":true,"enabled":false,"state":"not_configured",
             "conversation_id":conversation_id,"category":SMALL_TALK_ACTION}),
         ),
         Err(_) => Ok(
             json!({"supported":false,"enabled":false,"state":"unavailable",
-            "conversation_id":conversation_id,"category":SMALL_TALK_ACTION}),
+            "conversation_id":conversation_id,"category":SMALL_TALK_ACTION,
+            "reason":"当前无法核对回复能力或群成员范围，请检查个人工作台和钉钉连接器。"}),
         ),
     }
 }
@@ -452,10 +956,17 @@ fn configure_action_authorization(
             rows.get(&id),
         );
     }
-    let contract = action_contract(record, conversation_id, parent_capability, reply_capability)?;
+    let mut contract = action_contract(
+        record,
+        conversation_id,
+        parent_capability,
+        reply_capability,
+        true,
+    )?;
+    contract.audience = Some(current_action_audience(record, conversation_id)?);
     if let Some(existing) = current
         .as_ref()
-        .filter(|item| item.enabled && item.contract == contract)
+        .filter(|item| item.enabled && action_contract_change(&item.contract, &contract).is_none())
     {
         let subject = existing.subject()?;
         let pending_or_approved = ApprovalManager::global()
@@ -577,6 +1088,10 @@ fn verify_channel_action_contract(
     if !grant.auto_send_eligible
         || grant.authorization.contract.parent_capability != parent_capability
         || grant.authorization.contract.category != SMALL_TALK_ACTION
+        || !grant
+            .authorization
+            .contract
+            .allows_sender(&grant.message.sender_id)
     {
         return Err("CHANNEL_ACTION_SCOPE_MISMATCH".into());
     }
@@ -617,9 +1132,22 @@ fn verify_channel_action_contract(
         &grant.authorization.contract.conversation_id,
         parent,
         reply,
+        false,
     )?;
-    if current != grant.authorization.contract {
-        return Err("CHANNEL_ACTION_CAPABILITY_CHANGED".into());
+    // Live audience checks run before the ledger transaction and again before
+    // Broker delegation, so the transaction never waits on a plugin process.
+    if let Some(change) =
+        action_target_or_capability_change(&grant.authorization.contract, &current)
+    {
+        return Err(match change {
+            ActionContractChange::TargetOrSenderScope => "CHANNEL_ACTION_SCOPE_CHANGED",
+            ActionContractChange::CapabilitySemantics => "CHANNEL_ACTION_CAPABILITY_CHANGED",
+            ActionContractChange::MissingApprovedAudience
+            | ActionContractChange::MissingApprovedAudienceCapability => {
+                "CHANNEL_ACTION_AUDIENCE_UNAVAILABLE"
+            }
+        }
+        .into());
     }
     let reply_input = input.get("reply").ok_or("CHANNEL_ACTION_REPLY_REQUIRED")?;
     for (field, expected) in [
@@ -1728,13 +2256,15 @@ fn deliver_small_talk_reply(
         "sending",
         None,
     )?;
+    let audience_matches = verify_action_audience(record, &grant.authorization.contract).is_ok();
     let claimed = ledger.begin_channel_delivery_checked(
         lease,
         now(),
         &intent.delivery_id,
         existing.attempts,
         |_, current| {
-            if current.intent != intent
+            if !audience_matches
+                || current.intent != intent
                 || verify_channel_action_contract(
                     &grant,
                     &grant.authorization.contract.parent_capability,
