@@ -384,6 +384,10 @@ export function progressDisclosure(mission: MissionView, events: MissionEvent[])
 export function missionNextAction(mission: MissionView, _events: MissionEvent[] = [], activities: AgentActivityItem[] = []) {
   if (missionDeliveryUncertain(mission)) return '查看原执行记录与候选变更；核对前不重试';
   if (missionManualTakeoverRequired(mission)) return '核对原轮次回执并人工接管；不自动重试或重新派发';
+  if (mission.status === 'waiting' && missionDeliveries(mission).groups.some(group =>
+    missionDeliveryLeaves(group.attempts).some(task => task.status === 'failed'))) {
+    return '查看失败原因与交付证据；核实后再决定后续处理';
+  }
   if (mission.status === 'waiting' && missionWait(mission)?.reason === 'manual_pause' && mission.tasks.some(task => task.status === 'running')) {
     return '等待当前工作收尾后，再选择继续；后续派发已暂停';
   }

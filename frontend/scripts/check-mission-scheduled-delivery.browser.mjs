@@ -159,8 +159,9 @@ try {
   const technical = panel.locator('.mission-scheduled-delivery-details');
   const open = async (scenario = '') => {
     await page.goto(url + '?scenario=' + scenario);
-    if (scenario === 'running-pending') {
-      await page.getByRole('tab', { name: '交付', exact: true }).click();
+    const deliveryTab = page.getByRole('tab', { name: '交付', exact: true });
+    if (await deliveryTab.getAttribute('aria-selected') !== 'true') {
+      await deliveryTab.click();
     }
     await page.getByRole('tabpanel', { name: '交付' }).waitFor();
   };
@@ -354,8 +355,12 @@ try {
   await panel.getByText('已交给通知通道 · 本次触发已跳过', { exact: true }).waitFor();
   assert.equal(await artifacts.count(), 0);
   records.push({ scenario: 'skipped occurrence and notification' });
-  await open('retry');
+  await page.goto(url + '?scenario=retry');
+  const overview = page.getByRole('tabpanel', { name: '总览', exact: true });
+  await overview.getByRole('button', { name: '重新读取定时交付' }).waitFor();
   await panel.getByRole('button', { name: '重新读取定时交付' }).click();
+  await panel.getByText('执行完成 · 已发布', { exact: true }).waitFor();
+  await page.getByRole('tab', { name: '交付', exact: true }).click();
   await panel.getByText('执行完成 · 已发布', { exact: true }).waitFor();
   records.push({ scenario: 'delivery read retry' });
   await open('wrong-artifact');

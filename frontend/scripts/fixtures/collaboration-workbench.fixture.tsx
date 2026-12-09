@@ -4,13 +4,16 @@ import {createRoot} from 'react-dom/client';
 import {Shell} from '/src/components/Shell';
 import {TaskCenterPage} from '/src/pages/TaskCenterPage';
 import {agentApi} from '/src/services/agentApi';
+import {managedSessions} from '/src/services/managedSessions';
 import '/styles.css';
 const noop=()=>{}, refresh=async()=>{};
+managedSessions.workspaceRead=async(workspace,path)=>{window.workbenchFixture.lastRead={workspace,path};return {text:'Verified readable output'};};
+managedSessions.workspaceReveal=async(workspace,path)=>{window.workbenchFixture.lastReveal={workspace,path};return {revealed:true};};
 const pin={expert_id:'com.himind.expert.software',expert_version:'1.0.0',expert_digest:'sha256:fixture',skill_pins:[]};
 const binding={role_id:'software',expert:pin,executor:'personal.codex',service_id:'',model:''};
 const makeTask=(id,title,depends_on=[],executor='personal.codex')=>({spec:{id,title,objective:'完成当前已确认的职责，交付可验证结果。',depends_on,read_paths:['src'],write_paths:['src/'+id],acceptance_criteria:['必需检查与独立验收通过'],required_checks:[],execution:{...binding,executor},repair_of:''},status:'running',attempt_run_id:'run-'+id,verification_run_id:'',verification_passed:null,evidence_refs:[]});
 let tasks=[makeTask('ui','界面导航与交互反馈',[],'himind.builtin'),makeTask('data','内容数据适配与存储'),makeTask('qa','整合与独立验收',['ui','data'])];tasks[2].status='blocked';
-let mission={schema_version:'mission.v1',mission_id:'fixture-workbench',title:'展项体验升级 · 桌面协作工作台',objective:'优化界面与内容读取，交付实际验证成果。',status:'active',workspace:{root:'F:/fixture/exhibit',read_scope:['.'],write_scope:['src'],permission_mode:'full_access',adjustment_mode:'automatic'},acceptance_criteria:['界面和内容读取通过验收'],plan_revision:3,plan_sha256:'plan3',plan_summary:'两个独立分支并行，依赖满足后整合验收。',required_acceptance:[],proposed_tasks:tasks.map(t=>t.spec),budget:null,usage:null,handoff:{source_client:'codex',context_summary:''},workflow:null,assignment:{roles:[{...binding,label:'软件工程专家'}],task_roles:[],applied_by:'fixture',applied_at:new Date().toISOString(),recommended:false},confirmation:{plan_sha256:'plan3',selected_task_ids:['ui','data','qa'],approved_paths:['src'],approved_absolute_read_paths:[],approved_absolute_write_paths:[],confirmed_by:'fixture',confirmed_at:new Date().toISOString()},tasks,created_at:new Date().toISOString(),updated_at:new Date().toISOString()};
+let mission={schema_version:'mission.v1',mission_id:'fixture-workbench',title:'展项体验升级 · 桌面协作工作台',objective:'优化界面与内容读取，交付实际验证成果。',status:'active',workspace:{root:'F:/fixture/exhibit',read_scope:['.'],write_scope:['src'],permission_mode:'full_access',adjustment_mode:'automatic'},acceptance_criteria:['界面和内容读取通过验收'],plan_revision:3,plan_sha256:'plan3',plan_summary:'两个独立分支并行，依赖满足后整合验收。',required_acceptance:[],proposed_tasks:tasks.map(t=>t.spec),budget:null,usage:null,handoff:{source_client:'codex',context_summary:''},workflow:null,assignment:{roles:[{...binding,label:'软件工程专家'}],task_roles:[],applied_by:'fixture',applied_at:new Date().toISOString(),recommended:false},confirmation:{plan_sha256:'plan3',selected_task_ids:['ui','data','qa'],approved_paths:['src','src/ui'],approved_absolute_read_paths:[],approved_absolute_write_paths:[],confirmed_by:'fixture',confirmed_at:new Date().toISOString()},tasks,created_at:new Date().toISOString(),updated_at:new Date().toISOString()};
 let events=[],offline=false,continuationError=false;
 let confirmationContext = 'current', holdSnapshot = false, releaseSnapshot;
 const event=(type,payload={},summary='Fixture event',task_id=null)=>{const sequence=events.length+1;const e={event_id:'event-'+sequence,mission_id:mission.mission_id,sequence,event_type:type,payload,summary,task_id,occurred_at:new Date().toISOString()};events.push(e);return e};
@@ -76,7 +79,7 @@ function App(){
   if(scene==='long-content')for(const task of mission.tasks){task.spec.title+=' · 长任务标题'.repeat(6);task.spec.objective='保留既有任务及实际检查证据，仅完成当前已批准的剩余工作。'.repeat(12)+' request_'+ 'a'.repeat(180);}
   if(scene==='empty'){mission.status='draft';mission.tasks=[];}
   if(scene==='continuation'||scene==='continuation-error'){mission.status='waiting';mission.handoff.source_client='scheduler-candidate';mission.workspace.execution_mode='native_tools';mission.tasks=mission.tasks.map(t=>({...t,status:'ready'}));}
-  if(['budget','environment'].includes(scene)){mission.status='waiting';mission.budget={max_rounds:4,max_minutes:40,max_repair_attempts:2,max_total_tokens:100,max_cost:null};}
+  if(['budget','environment','failure-waiting'].includes(scene)){mission.status='waiting';mission.budget={max_rounds:4,max_minutes:40,max_repair_attempts:2,max_total_tokens:100,max_cost:null};}
   if(scene==='same-review'){
    mission.tasks=[{...mission.tasks[0],status:'failed',verification_run_id:'same-reviewer',verification_passed:false}];
    event('task_baseline_captured',{run_id:'run-ui'},'原实现基线','ui');
@@ -85,8 +88,9 @@ function App(){
   if(scene==='empty'){events=[];}
   if(scene==='waiting')mission.tasks[1].status='ready';
   if(scene==='failed')mission.tasks[1].status='failed';
+  if(scene==='failure-waiting'){mission.tasks[1].status='failed';event('task_failed',{run_id:'run-data',reason:'必需检查退出码 1'},'必需检查退出码 1','data');}
   if(scene==='verification'){mission.workspace.execution_mode='native_tools';mission.tasks[0].status='completed';mission.tasks[1].status='completed';mission.tasks[2]={...mission.tasks[2],status:'awaiting_verification',verification_run_id:'verify-qa'};}
-  if(scene==='completed')mission.tasks=mission.tasks.map(t=>({...t,status:'completed',verification_passed:true}));
+  if(scene==='completed')mission.tasks=mission.tasks.map(t=>({...t,status:'completed',attempt_run_id:'implementation-'+t.spec.id,verification_run_id:'review-'+t.spec.id,verification_passed:true}));
   if(scene==='confirmation'){event('mission_message_submitted',{request_id:'request-offline',input:{kind:'instruction',message:'增加离线能力，界面工作继续'},status:'awaiting_confirmation'});event('mission_plan_change_proposed',{proposal,status:'awaiting_authorization',write_scope_delta:['offline/'],read_scope_delta:[]});}
   if(scene==='verification')event('verification_started',{implementation_run_id:'run-qa',verification_run_id:'verify-qa'},'记录已开始独立验收','qa');
   if(scene==='invalid-dependencies'){mission.tasks[0].spec.depends_on=['qa'];mission.tasks[1].spec.depends_on=['missing'];}
