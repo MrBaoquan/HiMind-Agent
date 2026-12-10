@@ -5,6 +5,11 @@ export type MissionWorkbenchTab = 'overview' | 'collaboration' | 'graph' | 'time
 export type MissionEvidencePart = 'implementation' | 'checks' | 'verification' | 'artifacts';
 export type MissionTaskSelection = { id: string; part?: MissionEvidencePart; event?: MissionEvent; runId?: string };
 
+// The workflow run page can unmount the Mission. Keep one return location for that navigation.
+export const missionTimelineReturn: {
+  current?: { missionId: string; scroll: number; lane: string; allEvents: boolean };
+} = {};
+
 export function missionWorkbench(mission: MissionView, activities: AgentActivityItem[], fresh: boolean) {
   const tasks: MissionTaskView[] = mission.status === 'awaiting_confirmation'
     ? mission.proposed_tasks.map(spec => ({ spec, status: 'proposed', attempt_run_id: '', verification_run_id: '', verification_passed: null, evidence_refs: [] }))

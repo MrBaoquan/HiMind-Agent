@@ -63,10 +63,13 @@ agentApi.controlMission=async(id,action)=>{if(action!=='resume')return forbidden
 agentApi.requestScheduledMissionContinuation=async()=>{if(continuationError)throw new Error('Fixture continuation contract rejected');return {id:'fixture-continuation',status:'approved'};};
 agentApi.enableScheduledMissionContinuation=async()=>({status:'active'});
 function App(){
+ window.workbenchFixture=window.workbenchFixture||{submissions:[]};
  const [version,setVersion]=useState(0);
  const [page,setPage]=useState('tasks');
- const [missionId,setMissionId]=useState(mission.mission_id);
- const catalog={missions:[snapshot(),{...snapshot(),mission_id:'other-mission',title:'另一项协作任务'},...historyRows],activities:activities(),loading:false,error:'',refresh,upsert:noop};
+ const primaryMissionId=new URLSearchParams(location.search).has('history')?'fixture-history-workbench':mission.mission_id;
+ const [missionId,setMissionId]=useState(primaryMissionId);
+ const catalog={missions:[{...snapshot(),mission_id:primaryMissionId},{...snapshot(),mission_id:'other-mission',title:'另一项协作任务'},...historyRows],activities:activities(),loading:false,error:'',refresh,upsert:noop};
+ window.workbenchFixture.catalogMissionIds=catalog.missions.map(item=>item.mission_id);
  window.workbenchFixture={...(window.workbenchFixture||{submissions:[]}),setScene(scene){
   currentScene=scene;
   offline=scene==='disconnected';
@@ -91,6 +94,7 @@ function App(){
   if(scene==='failure-waiting'){mission.tasks[1].status='failed';event('task_failed',{run_id:'run-data',reason:'必需检查退出码 1'},'必需检查退出码 1','data');}
   if(scene==='verification'){mission.workspace.execution_mode='native_tools';mission.tasks[0].status='completed';mission.tasks[1].status='completed';mission.tasks[2]={...mission.tasks[2],status:'awaiting_verification',verification_run_id:'verify-qa'};}
   if(scene==='completed')mission.tasks=mission.tasks.map(t=>({...t,status:'completed',attempt_run_id:'implementation-'+t.spec.id,verification_run_id:'review-'+t.spec.id,verification_passed:true}));
+  if(scene==='failure-waiting' && currentScene === 'failure-waiting'){}
   if(scene==='confirmation'){event('mission_message_submitted',{request_id:'request-offline',input:{kind:'instruction',message:'增加离线能力，界面工作继续'},status:'awaiting_confirmation'});event('mission_plan_change_proposed',{proposal,status:'awaiting_authorization',write_scope_delta:['offline/'],read_scope_delta:[]});}
   if(scene==='verification')event('verification_started',{implementation_run_id:'run-qa',verification_run_id:'verify-qa'},'记录已开始独立验收','qa');
   if(scene==='invalid-dependencies'){mission.tasks[0].spec.depends_on=['qa'];mission.tasks[1].spec.depends_on=['missing'];}
@@ -102,8 +106,9 @@ function App(){
   if(scene==='approval')mission.status='awaiting_confirmation';
   if(scene==='single')mission.tasks=[mission.tasks[0]];
   if(scene==='many')mission.tasks=[...mission.tasks,...Array.from({length:65},(_,i)=>({...makeTask('queued-'+i,'待派发工作 '+i,['ui']),status:'blocked'}))];
+  mission.updated_at=new Date(Date.parse(mission.updated_at)+60000).toISOString();
   setVersion(v=>v+1);
- },updateTaskStatus(id,status){mission.tasks=mission.tasks.map(task=>task.spec.id===id?{...task,status}:task);setVersion(v=>v+1);},holdNextSnapshot(){holdSnapshot=true;},get snapshotHeld(){return Boolean(releaseSnapshot);},releaseSnapshot(){const release=releaseSnapshot;releaseSnapshot=undefined;release?.();},switchMission(id){setMissionId(id);},setConfirmationContext(context){
+ },get missionUpdatedAt(){return mission.updated_at;},bumpUpdate(){mission.updated_at=new Date(Date.parse(mission.updated_at)+60000).toISOString();setVersion(v=>v+1);},updateTaskStatus(id,status){mission.tasks=mission.tasks.map(task=>task.spec.id===id?{...task,status}:task);setVersion(v=>v+1);},holdNextSnapshot(){holdSnapshot=true;},get snapshotHeld(){return Boolean(releaseSnapshot);},releaseSnapshot(){const release=releaseSnapshot;releaseSnapshot=undefined;release?.();},switchMission(id){setMissionId(id);},setConfirmationContext(context){
   confirmationContext = context;
   offline = context === 'disconnected';
   const planSha = context === 'conflict' ? 'other-plan3' : 'plan3';

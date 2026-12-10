@@ -29,6 +29,8 @@
 .mission-visual-workbench .mission-workspace-main { padding: 0; }
 .mission-visual-workbench .mission-connection-status { margin: 0; padding: 5px 9px; }
 .mission-visual-workbench .mission-current-action p { margin: 3px 0 0; }
+.mission-action-context { display: flex; flex-wrap: wrap; gap: 4px 14px; color: var(--text-muted); }
+.mission-action-context b { color: var(--text); font-weight: 550; }
 .mission-visual-workbench .mission-detail-panel > summary { cursor: pointer; }
 
 .mission-visual-workbench .mission-current-action {
@@ -139,6 +141,23 @@
 .mission-plan-changes dd, .mission-selected-facts dd { margin: 0; overflow-wrap: anywhere; }
 
 .mission-graph-panel, .mission-workbench-timeline { display: grid; gap: 10px; padding: 4px 2px 12px; }
+.mission-graph-blocker, .mission-timeline-summary, .mission-handoff-verdict { display: grid; gap: 6px; padding: 9px 11px; border: 1px solid var(--border); border-radius: var(--radius); background: var(--surface-muted); }
+.mission-graph-blocker > div { display: flex; align-items: center; flex-wrap: wrap; gap: 4px 8px; }
+.mission-timeline-summary header, .mission-timeline-summary li { display: flex; align-items: baseline; flex-wrap: wrap; gap: 5px 12px; }
+.mission-timeline-summary header { justify-content: space-between; align-items: center; }
+.mission-timeline-summary h3, .mission-timeline-lanes-heading { margin: 0; font-size: 14px; }
+.mission-timeline-summary ol { display: grid; gap: 3px; list-style: none; margin: 0; padding: 0; }
+.mission-timeline-summary time { min-width: 9rem; color: var(--text-muted); font-size: 12px; }
+.mission-timeline-summary li > div { display: flex; flex-wrap: wrap; align-items: baseline; gap: 2px 8px; }
+.mission-timeline-summary li strong { font-size: 13px; font-weight: 550; }
+.mission-timeline-summary label { display: flex; gap: 5px; align-items: center; color: var(--text-muted); font-size: 12px; }
+.mission-timeline-lanes-heading { margin-top: 5px; }
+.mission-timeline-run header small { color: var(--text-muted); font-weight: 450; }
+.mission-evidence-technical { margin-block: 5px; }
+.mission-evidence-technical > summary { color: var(--text-muted); cursor: pointer; font-size: 12px; }
+.mission-evidence-record > .btn { min-height: 34px; }
+.mission-handoff-verdict { margin: 0 0 8px; }
+.mission-handoff-verdict h3, .mission-handoff-verdict p { margin: 0; }
 .mission-graph-tools, .mission-task-view-links { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
 .mission-graph-tools > label, .mission-graph-zoom { display: flex; align-items: center; gap: 6px; }
 .mission-graph-tools select { max-width: min(100%, 270px); }

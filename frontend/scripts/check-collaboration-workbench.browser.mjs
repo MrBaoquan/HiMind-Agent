@@ -97,6 +97,11 @@ try {
   assert.equal(await overview.locator('[data-overview-task]').first().getAttribute('data-overview-task'), 'data');
   await overview.locator('[data-overview-task=data]').getByRole('button', { name: '查看该任务的执行记录', exact: true }).waitFor();
   await view('任务图').click();
+  const blockedBanner = page.getByRole('region', { name: '当前前置阻塞' });
+  await blockedBanner.getByRole('button', { name: '聚焦阻塞分支', exact: true }).click();
+  assert.equal(await page.locator('.mission-graph-positions [data-focus-node=true]').count(), 1);
+  assert.equal(await page.locator('.mission-graph-positions [data-upstream=true]').count(), 2);
+  await blockedBanner.getByRole('button', { name: '界面导航与交互反馈', exact: true }).click();
   await node('qa').click();
   assert.match(await aside.innerText(), /内容数据适配与存储/);
   assert.equal(await metric('实际运行').innerText(), '1');
@@ -157,7 +162,8 @@ try {
   assert.match(await page.getByRole('complementary', { name: '修复交付验收问题' }).innerText(), /返工谱系与历史/);
   await details().click();
   await action('展开尝试').click();
-  assert.equal(await page.locator('.mission-graph-node').count(), 4);
+  await page.waitForFunction(() => document.querySelectorAll('.mission-graph-node').length !== 3);
+  assert.equal(await page.locator('.mission-graph-node').count(), 4, await page.locator('.mission-graph-node').evaluateAll(nodes => nodes.map(node => node.getAttribute('data-graph-task'))));
   await view('交付').click();
   assert.equal(await page.locator('.mission-matrix tbody tr').count(), 3);
   passed('live verification, bound native paging and foreign-page rejection, source links and stable repair denominator');
@@ -395,6 +401,11 @@ try {
   await capture('shell-task-graph-1280');
   await view('执行时间线').click();
   await page.getByRole('tabpanel', { name: '执行时间线' }).waitFor();
+  assert.ok(await page.getByRole('region', { name: '近期关键变化' }).isVisible());
+  await page.getByLabel('显示技术事件').check();
+  const uiTimelineLane = page.locator('[data-timeline-task=ui]');
+  await uiTimelineLane.locator('summary').click();
+  assert.equal(await uiTimelineLane.locator('.mission-timeline-run').first().getByRole('button', { name: /查看来源运行/ }).count(), 1);
   await capture('shell-task-timeline-1280');
   await view('交付').click();
   await page.getByRole('tabpanel', { name: '交付' }).waitFor();
@@ -459,8 +470,33 @@ try {
   await draft.click();
   await page.getByText('任务结束前的草稿', { exact: true }).waitFor();
   await draft.click();
+  await section.locator('.mission-back').click();
+  await page.locator('.mission-task-entry').first().waitFor();
+  const updatedFilter = sidebar.getByRole('combobox', { name: '任务状态筛选' });
+  await updatedFilter.waitFor();
+  assert.match(await updatedFilter.locator('option:checked').innerText(), /全部 ·/);
+  await page.evaluate(() => window.workbenchFixture.bumpUpdate());
+  await page.locator('.mission-task-entry .mission-list-updated').waitFor();
+  assert.equal(await sidebar.getByText('有更新', { exact: true }).count(), 1);
+  await updatedFilter.selectOption('mission-updated');
+  await page.locator('.mission-task-entry').waitFor();
+  assert.equal(await page.locator('.mission-task-entry').count(), 1);
+  await capture('mission-updated-filter-1920');
+  await updatedFilter.selectOption('all');
+  const visibleTaskIds = await sidebar.locator('[data-task-id]').evaluateAll(nodes => nodes.map(node => node.getAttribute('data-task-id')));
+  assert.equal(new Set(visibleTaskIds).size, visibleTaskIds.length, JSON.stringify(visibleTaskIds));
+  const updatedRow = page.locator('.mission-task-entry').first();
+  await updatedRow.getByRole('button', { name: '展项体验升级 · 桌面协作工作台', exact: true }).click();
+  await page.getByRole('heading', { name: '展项体验升级 · 桌面协作工作台', exact: true }).waitFor();
+  await page.waitForFunction(() => {
+    const views = new Map(JSON.parse(localStorage.getItem('himind:mission:last-viewed') || '[]'));
+    return views.get('fixture-history-workbench') >= Date.parse(window.workbenchFixture.missionUpdatedAt);
+  });
+  passed('Mission update filter records the viewed version and clears after opening its newer snapshot');
   const rows = sidebar.locator('.mission-task-entry');
   assert.equal(await rows.count(), 42);
+  const missionIds = await page.evaluate(() => window.workbenchFixture.catalogMissionIds);
+  assert.equal(new Set(missionIds).size, missionIds.length, JSON.stringify(missionIds));
   const historyBoxes = await rows.evaluateAll(entries => entries.map(row => ({
     height: row.getBoundingClientRect().height,
     meta: row.querySelector('.mission-list-meta').childElementCount,

@@ -198,6 +198,16 @@ export function taskFailureReason(events: MissionEvent[], taskId: string) {
   return typeof event?.payload?.reason === 'string' ? event.payload.reason : event?.summary || '';
 }
 
+export function missionFailureSummary(value: string) {
+  const message = value.trim();
+  if (message.includes('scheduled runtime lease does not match a persisted scheduled Mission')) {
+    return '此执行方式需要关联已登记的定时任务。本次执行未启动。';
+  }
+  return /[\u3400-\u9fff]/.test(message)
+    ? message.split(/\r?\n/)[0].slice(0, 150)
+    : '本次执行未能完成。可查看关联运行了解原因。';
+}
+
 export function missionStage(mission: MissionView): keyof typeof MISSION_STAGE_LABELS {
   if (['completed', 'failed', 'canceled'].includes(mission.status)) return mission.status as 'completed' | 'failed' | 'canceled';
   if (missionManualTakeoverRequired(mission)) return 'waiting';

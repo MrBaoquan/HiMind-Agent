@@ -14,7 +14,7 @@ import type { NavigationTarget } from '../types';
 import { CONVERSATION_ALERTS_KEY, normalizeConversationAlerts, conversationWorkStatus, projectConversationActions, type ConversationWorkSnapshot, type ConversationWorkState } from '../work/conversationActions';
 import { useNavigationPreference } from '../components/useNavigationPreference';
 import { readConversationReadThrough } from './managedConversationUiState';
-import type { AgentActivityItem, AgentTaskHistoryItem, CurrentTaskStatus } from '../services/agentApi';
+import type { AgentActivityItem, AgentTaskHistoryItem, CurrentTaskStatus, MissionView } from '../services/agentApi';
 import {
   TASK_ACTIVE_STATUSES,
   TASK_COMPLETED_STATUSES,
@@ -48,6 +48,18 @@ import { useMissionCatalog, type MissionCatalog } from './useMissionCatalog';
 import { executionTodoId, activityNeedsUser, activityStatusLabel, projectTasks, taskLifecycle, missionTodo, workspaceKey, EMPTY_TASK_CONTEXT, type TaskListContext } from './taskCenterModel';
 import { missionActionActor, missionWait, missionNextAction, missionStatusLabel } from './missionView';
 import { activitySelectionKey, dashboardTaskActivities, type DashboardTaskHistory } from '../work/dashboardHistory';
+
+const MISSION_READ_KEY = 'himind:mission:last-viewed';
+
+function readMissionViews(): Map<string, number> {
+  try {
+    const saved = JSON.parse(localStorage.getItem(MISSION_READ_KEY) || '[]');
+    return new Map(Array.isArray(saved) ? saved.filter(entry =>
+      Array.isArray(entry) && typeof entry[0] === 'string' && Number.isFinite(entry[1])) : []);
+  } catch {
+    return new Map();
+  }
+}
 
 type ActivitySource = 'dashboard' | 'workflow' | 'skill' | 'schedule';
 
@@ -236,6 +248,21 @@ export function TaskCenterPage({ currentTask, conversationStates, onOpenConversa
   const conversationNavigation = useRef(0);
   useEffect(() => () => { conversationNavigation.current += 1; }, []);
   const [missionId, setMissionId] = useState(initialMissionId || '');
+  const [missionViews, setMissionViews] = useState(readMissionViews);
+  const missionViewsRef = useRef(missionViews);
+  const markMissionViewed = useCallback((mission: MissionView) => {
+    const stamp = Date.parse(mission.updated_at);
+    if (!Number.isFinite(stamp)) return;
+    const current = missionViewsRef.current;
+    if ((current.get(mission.mission_id) ?? -Infinity) >= stamp) return;
+    const next = readMissionViews();
+    for (const [id, value] of current) next.set(id, Math.max(next.get(id) ?? -Infinity, value));
+    next.delete(mission.mission_id);
+    next.set(mission.mission_id, stamp);
+    missionViewsRef.current = next;
+    setMissionViews(next);
+    try { localStorage.setItem(MISSION_READ_KEY, JSON.stringify([...next].slice(-1000))); } catch { /* Keep the in-window read state. */ }
+  }, []);
   const initialActivityKey = initialActivityId ? `${initialActivitySource === 'dashboard' ? 'dashboard-task' : 'activity'}:${initialActivityId}` : '';
   const [activityId, setActivityId] = useState(initialActivityKey);
   const sidebar = useSecondarySidebar();
@@ -343,6 +370,10 @@ export function TaskCenterPage({ currentTask, conversationStates, onOpenConversa
     && (!context.method || row.method === context.method)
     && (!context.query.trim() || (row.search + ' ' + row.client).toLowerCase().includes(context.query.trim().toLowerCase())));
   const lifecycle = (row: typeof rows[number]) => taskLifecycle(row, catalog.activities || allItems);
+  const updatedMissionIds = new Set(scoped.filter(({ mission, updatedAt }) => {
+    const seen = mission && missionViews.get(mission.mission_id);
+    return seen !== undefined && Date.parse(updatedAt) > seen;
+  }).map(row => row.id));
   const readThrough = readConversationReadThrough();
   const attentionTargets = new Map(projectConversationActions(conversationStates ?? null).map(action => [action.source.ownerId, action.target]));
   const conversations = (onOpenConversation && !context.kind && !context.method ? conversationStates?.states ?? [] : [])
@@ -363,8 +394,10 @@ export function TaskCenterPage({ currentTask, conversationStates, onOpenConversa
     waiting: scoped.filter(row => lifecycle(row) === 'waiting').length + conversations.filter(({ state }) => state.lifecycle === 'waiting').length,
     ended: scoped.filter(row => row.ended).length + conversations.filter(({ state }) => state.lifecycle === 'ended').length,
     unread: conversations.filter(({ unread }) => unread).length,
+    'mission-updated': updatedMissionIds.size,
   };
-  const filtered = scoped.filter(row => context.view === 'all' || (context.view === 'attention' ? row.needsUser : context.view === 'ended' ? row.ended : lifecycle(row) === context.view));
+  const filtered = scoped.filter(row => context.view === 'all' || (context.view === 'attention' ? row.needsUser
+    : context.view === 'mission-updated' ? updatedMissionIds.has(row.id) : context.view === 'ended' ? row.ended : lifecycle(row) === context.view));
   const visibleConversations = conversations.filter(({ state, unread }) => context.view === 'all'
     || (context.view === 'attention' ? state.needsUser : context.view === 'unread' ? unread : state.lifecycle === context.view));
   const conversationWorkspaces = (conversationStates?.states ?? []).flatMap(({ session }) => session.workspace_ref ? [session.workspace_ref] : []);
@@ -468,6 +501,7 @@ export function TaskCenterPage({ currentTask, conversationStates, onOpenConversa
     if (inShell && !sidebarVisible) sidebar.open();
   }
   const detail = missionId ? <CollaborationTaskDetail key={missionId} missionId={missionId} openAssignmentRevision={missionNavigationRevision}
+    onMissionViewed={markMissionViewed}
     resultTarget={missionId === initialMissionId ? missionResultTarget : undefined}
     initialMessageDraft={drafts.get(missionId)}
     onMessageDraftChange={message => {
@@ -507,7 +541,8 @@ export function TaskCenterPage({ currentTask, conversationStates, onOpenConversa
           <input value={context.query} onChange={event => update({ query: event.target.value })} placeholder="搜索任务" /></label>
         <select aria-label="任务状态筛选" value={context.view} onChange={event => update({ view: event.target.value as TaskListContext['view'] })}>
           {([{ id: 'all', label: '全部' }, { id: 'attention', label: '待我处理' }, { id: 'running', label: '执行中' },
-            { id: 'waiting', label: '等待中' }, { id: 'ended', label: '已结束' }, { id: 'unread', label: '未读结果' }] as const)
+            { id: 'waiting', label: '等待中' }, { id: 'ended', label: '已结束' }, { id: 'mission-updated', label: '查看后有更新' },
+            { id: 'unread', label: '未读结果' }] as const)
             .filter(view => view.id !== 'unread' || onOpenConversation)
             .map(view => <option key={view.id} value={view.id}>{view.label} · {counts[view.id]}</option>)}
         </select>
@@ -559,7 +594,7 @@ export function TaskCenterPage({ currentTask, conversationStates, onOpenConversa
                 <button type="button" className="task-title-link mission-list-link" aria-label={row.title} aria-describedby={`mission-list-meta-${mission.mission_id}`}
                   aria-current={missionId === mission.mission_id ? 'true' : undefined} title={row.title}
                   onClick={() => selectTask(row.id, () => openMission(mission.mission_id))}>
-                  <strong>{row.title}</strong>
+                  <span className="mission-list-title"><strong>{row.title}</strong>{updatedMissionIds.has(row.id) ? <small className="mission-list-updated">有更新</small> : null}</span>
                   <span className="mission-list-meta" id={`mission-list-meta-${mission.mission_id}`}>
                     <span className={'collaboration-task-status status-' + mission.status} title={nextAction || stateLabel}>{stateLabel}</span>
                     <time dateTime={row.updatedAt} title={formatAbsoluteTime(row.updatedAt)}>{formatCompactStamp(row.updatedAt, now)}</time>

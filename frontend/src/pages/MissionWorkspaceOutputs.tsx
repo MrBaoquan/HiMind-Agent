@@ -52,7 +52,7 @@ export function MissionWorkspaceOutputs({ mission }: { mission: MissionView }) {
   if (!paths.length) return null;
   return <section className="mission-detail-panel mission-workspace-outputs" aria-label="工作区成果">
     <h3>工作区成果</h3>
-    <p className="muted">预览当前文件。执行时的验收记录见下方。</p>
+    <p className="muted">这里读取工作区当前文件。文件可能在验收后更新，验收记录见下方。</p>
     <ul>{paths.map(path => <WorkspaceOutput key={path} workspace={mission.workspace.root} path={path} />)}</ul>
   </section>;
 }

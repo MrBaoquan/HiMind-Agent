@@ -35,11 +35,16 @@ function candidate(value: unknown, workspace: string) {
     && ['candidate_id','tree_digest','status_digest'].every(key => typeof record[key] === 'string' && /^[a-f0-9]{64}$/.test(record[key] as string)) ? record : null;
 }
 function EvidenceRecord({title, run, event, children, onOpenRun}: {title: string; run: string; event?: MissionEvent; children?: React.ReactNode; onOpenRun?: (runId: string) => void}) {
-  return <section className="mission-evidence-record"><h4>{title}</h4><dl>
-    <div><dt>运行</dt><dd><code>{run || '未提供运行号'}</code></dd></div>
-    <div><dt>记录</dt><dd><code>{event?.event_id || '未提供记录 ID'}</code></dd></div>
-    <div><dt>时间</dt><dd><time dateTime={event?.occurred_at}>{event?.occurred_at || '未提供时间'}</time></dd></div>
-  </dl>{onOpenRun && run?.trim() ? <button type="button" className="btn btn-quiet" data-evidence-run-id={run} aria-label={`查看${title}的来源运行`} onClick={() => onOpenRun(run)}>查看来源运行</button> : null}{children || <p className="muted">未提供正文</p>}</section>;
+  return <section className="mission-evidence-record"><h4>{title}</h4>
+    {onOpenRun && run?.trim() ? <button type="button" className="btn btn-quiet" data-evidence-run-id={run} aria-label={`查看${title}的来源运行`} onClick={() => onOpenRun(run)}>查看来源运行</button> : null}
+    {children || <p className="muted">未提供正文</p>}
+    {!run && !event ? <p className="muted">未提供运行号、记录 ID 或时间。</p>
+      : <details className="mission-evidence-technical"><summary>运行编号与时间</summary><dl>
+        <div><dt>运行</dt><dd><code>{run || '未提供运行号'}</code></dd></div>
+        <div><dt>记录</dt><dd><code>{event?.event_id || '未提供记录 ID'}</code></dd></div>
+        <div><dt>时间</dt><dd><time dateTime={event?.occurred_at}>{event?.occurred_at || '未提供时间'}</time></dd></div>
+      </dl></details>}
+  </section>;
 }
 export function missionAttemptEvidence(task: MissionTaskView, events: MissionEvent[], missionId: string, plan: string, workspace: string) {
   const matching = events.filter(event => event.mission_id === missionId && event.task_id === task.spec.id);
@@ -76,26 +81,32 @@ function AttemptEvidence({task, events, missionId, plan, workspace, entries = fa
   const records = [
     {part:'implementation', title:'实现结果', content:
       <EvidenceRecord title="实现结果" run={task.attempt_run_id} event={implementation} onOpenRun={onOpenRun}>
-        <p>{implementation?.summary || '未提供实现摘要'}</p><pre>{body(implementation?.payload.result ?? implementation?.payload.output)}</pre>
+        <p>{implementation?.summary || '未提供实现摘要'}</p>
+        {implementation?.payload.result != null || implementation?.payload.output != null
+          ? <details className="mission-evidence-technical"><summary>查看实现输出</summary><pre>{body(implementation?.payload.result ?? implementation?.payload.output)}</pre></details> : null}
       </EvidenceRecord>},
     {part:'checks', title:'必需检查', content:
       <EvidenceRecord title="必需检查" run={task.attempt_run_id} event={checkEvent} onOpenRun={onOpenRun}>
-        <p>任务：<code>{task.spec.id}</code> · implementation_run_id：<code>{task.attempt_run_id || '未提供'}</code></p>
-        {latest && boundaryKnown ? <><p>检查时冻结候选：<code>{String(after?.candidate_id)}</code></p>
+        {latest && boundaryKnown ? <><p>{boundary?.matches === true ? '检查前后候选一致' : '检查前后候选发生变化，检查结论待核对'}</p>
+          <details className="mission-evidence-technical"><summary>候选与检查记录</summary><p>检查时冻结候选：<code>{String(after?.candidate_id)}</code></p>
           <p>检查前候选：<code>{String(before?.candidate_id)}</code> · 检查后候选：<code>{String(after?.candidate_id)}</code></p>
-          <p>{boundary?.matches === true ? '宿主记录检查前后候选一致' : '检查前后候选发生变化，不能作为通过依据'}；仅关联本次准备记录，不推断当前文件仍相同。</p></>
+          <p>记录对应检查时的候选版本。</p></details></>
           : <p className="muted">{latest ? <>检查候选边界缺失、失配或无法确认。<br />未串用其他候选，原始记录可在历史中查看。</> : <>未提供检查候选边界。<br />已有独立验收记录仅按任务与运行关联展示。</>}</p>}
         <p>宿主必需检查与独立验收分别记录。<br />检查全绿不等于独立验收通过。</p>
         {checks?.length ? checks.map((check, index) => <div key={index}><code>{String(check.command || '未提供命令')}</code>
           <p>{typeof check.exit_code === 'number' ? `退出码 ${check.exit_code}` : '未提供退出码'}</p>
-          <pre>{body(check.test_summary)}</pre>{check.error ? <p>{String(check.error)}</p> : null}
-          <small>数值 TAP 总数：未提供，不推测通过数量。</small>
-          <small>输出摘要：<code>{String(check.output_sha256 || '未提供')}</code></small>
+          {check.error ? <p>{String(check.error)}</p> : null}
+          <details className="mission-evidence-technical"><summary>检查输出与摘要</summary>
+            <pre>{body(check.test_summary)}</pre>
+            <small>数值 TAP 总数：未提供，不推测通过数量。</small>
+            <small>输出摘要：<code>{String(check.output_sha256 || '未提供')}</code></small>
+          </details>
         </div>) : <p className="muted">未提供检查结果；不推测通过数量</p>}
       </EvidenceRecord>},
     {part:'verification', title:'独立验收', content:
       <EvidenceRecord title="独立验收" run={task.verification_run_id} event={checked || started} onOpenRun={onOpenRun}>
-        <pre>{body(checked?.payload.reviewer_output)}</pre>
+        {checked ? <p>{checked.payload.passed === true ? '独立验收通过' : checked.payload.passed === false ? '独立验收未通过' : '验收结论待核对'}</p> : null}
+        {checked?.payload.reviewer_output != null ? <details className="mission-evidence-technical"><summary>查看验收原文</summary><pre>{body(checked.payload.reviewer_output)}</pre></details> : null}
         {checked?.payload.reason ? <p>{String(checked.payload.reason)}</p> : null}
         {!checked ? <p className="muted">未提供关联到本次实现与核验运行的验收结果</p> : null}
       </EvidenceRecord>},
@@ -105,7 +116,7 @@ function AttemptEvidence({task, events, missionId, plan, workspace, entries = fa
     <div className={entries ? 'mission-task-evidence-entries' : 'mission-evidence-columns'}>
       {records.map(record => entries ? <details key={record.title} className="mission-task-evidence-entry" open={part === record.part || undefined}><summary>{record.title}</summary>{record.content}</details> : <div key={record.title}>{record.content}</div>)}
     </div>
-    {task.evidence_refs.length ? <ul aria-label="证据引用">{task.evidence_refs.map((ref,index) => <li key={index}><code className="task-evidence-path">{ref}</code></li>)}</ul> : <p className="muted">未提供证据引用</p>}
+    {task.evidence_refs.length ? <details className="mission-evidence-technical"><summary>证据引用（{task.evidence_refs.length}）</summary><ul aria-label="证据引用">{task.evidence_refs.map((ref,index) => <li key={index}><code className="task-evidence-path">{ref}</code></li>)}</ul></details> : null}
     <details className="mission-evidence-history"><summary>历史记录与失败证据（{matching.length} 条已读取记录）</summary>
       {matching.map(event => <article key={event.event_id}><strong>{eventLabel(event)}</strong><p>{event.summary}</p><code>{event.event_id} · {event.occurred_at}</code>
         <pre>{JSON.stringify(event.payload, null, 2)}</pre></article>)}

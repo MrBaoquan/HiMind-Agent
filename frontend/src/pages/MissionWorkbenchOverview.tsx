@@ -1,7 +1,7 @@
 import { useMemo, useState } from 'react';
 import { ArrowRight, CircleAlert, CircleCheck, Clock3, GitBranch, Play, ShieldCheck } from 'lucide-react';
 import type { MissionEvent, MissionView } from '../services/agentApi';
-import { missionSchedulingWait, taskFailureReason } from './missionView';
+import { missionFailureSummary, missionSchedulingWait, taskFailureReason } from './missionView';
 import type { MissionTaskSelection, MissionWorkbench, MissionWorkbenchTab } from './missionWorkbench';
 
 const PAGE_SIZE = 12;
@@ -52,7 +52,7 @@ export function MissionWorkbenchOverview({ mission, model, events, fresh, onSele
           const complete = task.status === 'completed';
           const Icon = failed || uncertain ? CircleAlert : live ? (verification ? ShieldCheck : Play) : complete ? CircleCheck : Clock3;
           const tone = failed || uncertain ? 'attention' : live ? 'active' : complete ? 'success' : 'neutral';
-          const reason = failed ? taskFailureReason(events, id) : fresh && !upstream.length && ['ready', 'blocked'].includes(task.status)
+          const reason = failed ? missionFailureSummary(taskFailureReason(events, id)) : fresh && !upstream.length && ['ready', 'blocked'].includes(task.status)
             ? missionSchedulingWait(mission, id, events) : '';
           return <li key={id} data-overview-task={id} data-tone={tone}>
             <div className="mission-overview-task-head">
