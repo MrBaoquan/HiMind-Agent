@@ -2630,6 +2630,8 @@ export type InstructionPackDraftInput = {
 
 export type PluginViewContribution = {
     presentation?: { default: 'embedded' | 'detached' };
+    /** A trusted conversation workspace may project this view as a session-bound live preview. */
+    conversation_preview?: PluginConversationPreviewContribution;
     id: string;
     title: string;
     /** Compact label used by the Agent quick-tools surface. */
@@ -2643,6 +2645,32 @@ export type PluginViewContribution = {
     order?: number;
     location?: string;
     entry: string;
+};
+
+export type PluginConversationPreviewContribution = {
+    title: string;
+    schema: 'himind.conversation-preview/v1';
+    tool_path?: { field: string; label: string };
+    start_capability: string;
+    status_capability: string;
+    stop_capability?: string;
+    build_capability?: string;
+    verify_capability?: string;
+    project_root_field: string;
+};
+
+export type ConversationPreviewReceipt = {
+    schema: 'himind.conversation-preview/v1';
+    operation: 'start' | 'status' | 'stop' | 'build' | 'verify';
+    ok: boolean;
+    source?: string;
+    project_root?: string;
+    exit_code?: number;
+    runtime_id?: string;
+    runtime?: { id: string; state: 'running'; reused?: boolean; preview: { kind: 'web'; url: string } };
+    artifact?: { path: string; sha256?: string };
+    details?: unknown;
+    stderr?: string;
 };
 
 /** A host-owned projection of an installed plugin view for quick launch. */
@@ -4778,6 +4806,15 @@ export const agentApi = {
     registerDevelopmentPlugin: () => invoke<string>('register_development_plugin'),
     unregisterDevelopmentPlugin: (pluginId: string) => invoke('unregister_development_plugin', { pluginId }),
     invokeDevelopmentPlugin: (pluginId: string, capabilityId: string, input: unknown) => invoke<DevelopmentInvocationResult>('invoke_development_plugin', { pluginId, capabilityId, input }),
+    invokeConversationPreviewCapability: (input: {
+        pluginId: string;
+        viewId: string;
+        operation: 'start' | 'status' | 'stop' | 'build' | 'verify';
+        workspaceRoot: string;
+        sessionId?: string;
+        projectRoot: string;
+        toolPath?: string;
+    }) => invoke<ConversationPreviewReceipt>('invoke_conversation_preview_capability', input),
     openPluginView: (pluginId: string, viewId: string) => invoke<void>('open_plugin_view', { pluginId, viewId }),
     createPluginViewShortcut: (pluginId: string, viewId: string, title: string) => invoke('create_plugin_view_shortcut', { pluginId, viewId, title }),
 };

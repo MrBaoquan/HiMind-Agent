@@ -419,6 +419,10 @@ pub(crate) struct PluginViewContribution {
     #[serde(default = "default_view_location")]
     pub location: String,
     pub entry: String,
+    /// Optional host-rendered live preview contribution for the currently
+    /// bound conversation workspace. Operations remain declared capabilities.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub conversation_preview: Option<PluginConversationPreviewContribution>,
     /// Capabilities from other plugins this view may invoke through the host bridge.
     /// Exact IDs or trailing `.*` namespace patterns; management namespaces are rejected.
     #[serde(default)]
@@ -426,6 +430,33 @@ pub(crate) struct PluginViewContribution {
     /// Opt-in to the single-instance native host. Omitted views stay standalone.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub presentation: Option<PluginViewPresentation>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct PluginConversationPreviewContribution {
+    pub title: String,
+    pub schema: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_path: Option<PluginPreviewToolPath>,
+    pub start_capability: String,
+    pub status_capability: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stop_capability: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub build_capability: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verify_capability: Option<String>,
+    pub project_root_field: String,
+}
+
+pub(crate) const CONVERSATION_PREVIEW_SCHEMA: &str = "himind.conversation-preview/v1";
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct PluginPreviewToolPath {
+    pub field: String,
+    pub label: String,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -2912,6 +2943,42 @@ pub(crate) fn validate_manifest_contributions(
         }
     }
     for view in &manifest.contributes.views {
+        let Some(preview) = &view.conversation_preview else {
+            continue;
+        };
+        if preview.title.trim().is_empty()
+            || preview.schema != CONVERSATION_PREVIEW_SCHEMA
+            || !valid_capability_segment(&preview.project_root_field)
+            || preview.tool_path.as_ref().is_some_and(|tool| {
+                !valid_capability_segment(&tool.field) || tool.label.trim().is_empty()
+                    || tool.field == preview.project_root_field
+            })
+        {
+            return Err(format!("invalid conversation preview declaration: {}", view.id).into());
+        }
+        for capability_id in [
+            Some(preview.start_capability.as_str()),
+            Some(preview.status_capability.as_str()),
+            preview.stop_capability.as_deref(),
+            preview.build_capability.as_deref(),
+            preview.verify_capability.as_deref(),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            if !manifest
+                .capabilities
+                .iter()
+                .any(|capability| capability.id == capability_id)
+            {
+                return Err(format!(
+                    "conversation preview capability is not declared: {capability_id}"
+                )
+                .into());
+            }
+        }
+    }
+    for view in &manifest.contributes.views {
         let mut external = std::collections::HashSet::new();
         for pattern in &view.external_capabilities {
             validate_external_capability_pattern(pattern)?;
@@ -4247,7 +4314,7 @@ mod tests {
             std::env::temp_dir().join(format!("agent-plugin-view-test-{}", next_request_id()));
         fs::create_dir_all(root.join("ui")).unwrap();
         fs::write(root.join("ui/index.html"), "<html></html>").unwrap();
-        let manifest = PluginManifest {
+        let mut manifest = PluginManifest {
             icon: String::new(),
             id: "demo.view".to_string(),
             name: "Demo".to_string(),
@@ -4262,7 +4329,16 @@ mod tests {
             governance: "optional".to_string(),
             package_role: default_package_role(),
             capability_namespace: String::new(),
-            capabilities: Vec::new(),
+            capabilities: vec![PluginCapabilityManifest {
+                id: "preview.dev.start".to_string(),
+                description: String::new(),
+                input_schema: serde_json::json!({"type":"object","properties":{"project_root":{"type":"string"}}}),
+                risk_level: "local_write".to_string(),
+                availability: "local".to_string(),
+                timeout_seconds: 30,
+                broker_export: false,
+                broker_write_scope: None,
+            }],
             credentials: Vec::new(),
             permissions: Vec::new(),
             plugin_dependencies: Vec::new(),
@@ -4281,13 +4357,31 @@ mod tests {
                     location: "plugin_navigation".to_string(),
                     entry: "ui/index.html".to_string(),
                     external_capabilities: Vec::new(),
+                    conversation_preview: Some(PluginConversationPreviewContribution {
+                        title: "Preview".to_string(),
+                        schema: CONVERSATION_PREVIEW_SCHEMA.to_string(),
+                        tool_path: None,
+                        start_capability: "preview.dev.start".to_string(),
+                        status_capability: "preview.dev.start".to_string(),
+                        stop_capability: None,
+                        build_capability: None,
+                        verify_capability: None,
+                        project_root_field: "project_root".to_string(),
+                    }),
                     presentation: None,
                 }],
                 commands: Vec::new(),
             },
         };
 
-        assert!(validate_manifest_contributions(&root, &manifest).is_ok());
+        let validation = validate_manifest_contributions(&root, &manifest);
+        assert!(validation.is_ok(), "{validation:?}");
+        manifest.contributes.views[0]
+            .conversation_preview
+            .as_mut()
+            .unwrap()
+            .stop_capability = Some("preview.dev.missing".to_string());
+        assert!(validate_manifest_contributions(&root, &manifest).is_err());
         let _ = fs::remove_dir_all(root);
     }
 
@@ -4471,6 +4565,7 @@ mod tests {
                     location: "plugin_navigation".to_string(),
                     entry: "ui/index.js".to_string(),
                     external_capabilities: Vec::new(),
+                    conversation_preview: None,
                     presentation: None,
                 }],
                 commands: Vec::new(),
@@ -4525,6 +4620,7 @@ mod tests {
                     location: "plugin_navigation".to_string(),
                     entry: format!("../{}", outside.file_name().unwrap().to_string_lossy()),
                     external_capabilities: Vec::new(),
+                    conversation_preview: None,
                     presentation: None,
                 }],
                 commands: Vec::new(),
@@ -5012,6 +5108,7 @@ mod view_external_capability_tests {
             location: "plugin_navigation".to_string(),
             entry: "ui/index.html".to_string(),
             external_capabilities: patterns.iter().map(|item| item.to_string()).collect(),
+            conversation_preview: None,
             presentation: None,
         }
     }

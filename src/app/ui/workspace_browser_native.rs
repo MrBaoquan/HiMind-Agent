@@ -11,6 +11,8 @@ use wry::{
 thread_local! {
     static WORKBENCH: RefCell<HashMap<String, WebView>> = RefCell::default();
     static SHARED: RefCell<HashMap<String, BrowserGrant>> = RefCell::default();
+    static PREVIEW_ORIGINS: RefCell<HashMap<String, url::Origin>> = RefCell::default();
+    static PREVIEW_DIAGNOSTICS: RefCell<HashMap<String, Vec<Value>>> = RefCell::default();
 }
 
 #[derive(Clone)]
@@ -50,24 +52,56 @@ impl Bounds {
 #[derive(Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
 enum BrowserAction {
-    Navigate { url: String, bounds: Bounds },
-    Show { bounds: Bounds },
+    Navigate {
+        url: String,
+        bounds: Bounds,
+        #[serde(default)]
+        managed_preview: bool,
+    },
+    Show {
+        bounds: Bounds,
+    },
     Hide,
     Close,
     State,
     Back,
     Forward,
-    Reload,
+    Reload {
+        #[serde(default)]
+        managed_preview: bool,
+    },
     Focus,
-    Zoom { percent: u16 },
-    Find { text: String, backwards: bool },
+    Zoom {
+        percent: u16,
+    },
+    Find {
+        text: String,
+        backwards: bool,
+    },
     Capture,
-    Selection { url: String },
-    Element { url: String, x: f64, y: f64 },
-    Position { url: String },
-    Scroll { url: String, x: f64, y: f64 },
-    Share { session_id: String },
-    TakeOver { session_id: String },
+    Selection {
+        url: String,
+    },
+    Element {
+        url: String,
+        x: f64,
+        y: f64,
+    },
+    Position {
+        url: String,
+    },
+    Diagnostics,
+    Scroll {
+        url: String,
+        x: f64,
+        y: f64,
+    },
+    Share {
+        session_id: String,
+    },
+    TakeOver {
+        session_id: String,
+    },
 }
 
 type BrowserReply = tokio::sync::oneshot::Sender<Result<Value, String>>;
@@ -92,13 +126,22 @@ fn parse_address(value: &str) -> Result<Url, String> {
     Err("WORKBENCH_BROWSER_ADDRESS".into())
 }
 
-fn create(window: &tauri::WebviewWindow, key: &str, bounds: Rect) -> Result<WebView, String> {
+fn unix_millis() -> u128 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis()
+}
+
+fn create(window: &tauri::WebviewWindow, key: &str, bounds: Rect, managed_preview: bool) -> Result<WebView, String> {
     let directory = crate::store::paths::agent_home().join("workbench-webview");
     std::fs::create_dir_all(&directory).map_err(|_| "WORKBENCH_BROWSER_PROFILE")?;
     let mut context = WebContext::new(Some(directory));
-    // This child has no Tauri manager, initialization scripts, custom schemes or IPC handler.
+    // This child has no Tauri manager, custom schemes, or general host API. Its
+    // sole IPC handler stores bounded console diagnostics for a locked preview.
     let tab = key.to_owned();
-    let view = WebViewBuilder::new_with_web_context(&mut context)
+    let navigation_tab = tab.clone();
+    let builder = WebViewBuilder::new_with_web_context(&mut context)
         .with_bounds(bounds)
         .with_visible(false)
         .with_devtools(false)
@@ -106,13 +149,45 @@ fn create(window: &tauri::WebviewWindow, key: &str, bounds: Rect) -> Result<WebV
             let Ok(url) = parse_address(&address) else {
                 return false;
             };
-            SHARED.with(|shared| {
+            let shared_allowed = SHARED.with(|shared| {
                 shared
                     .borrow()
                     .values()
-                    .all(|grant| grant.tab != tab || grant.origin == url.origin())
-            })
+                    .all(|grant| grant.tab != navigation_tab || grant.origin == url.origin())
+            });
+            let preview_allowed = PREVIEW_ORIGINS.with(|origins| {
+                origins.borrow().get(&navigation_tab).map_or(true, |origin| *origin == url.origin())
+            });
+            shared_allowed && preview_allowed
+        });
+    let builder = if managed_preview {
+        builder.with_initialization_script(r#"(()=>{
+          const send=(kind,message)=>{try{window.ipc?.postMessage(JSON.stringify({channel:'himind-preview-diagnostic',kind,message:String(message??'').slice(0,600)}))}catch{}};
+          const original=console.error.bind(console);
+          console.error=(...args)=>{send('console.error',args.map(value=>typeof value==='string'?value:(value?.message||String(value))).join(' '));original(...args)};
+          addEventListener('error',event=>send('page.error',event.message||'Uncaught page error'));
+          addEventListener('unhandledrejection',event=>send('promise.rejection',event.reason?.message||event.reason||'Unhandled promise rejection'));
+        })();"#)
+        .with_ipc_handler(move |request| {
+            if request.body().len() > 4096 { return; }
+            let Ok(message) = serde_json::from_str::<Value>(request.body()) else { return; };
+            if message.get("channel").and_then(Value::as_str) != Some("himind-preview-diagnostic") { return; }
+            let Some(kind) = message.get("kind").and_then(Value::as_str).filter(|value| matches!(*value, "console.error" | "page.error" | "promise.rejection")) else { return; };
+            let Some(detail) = message.get("message").and_then(Value::as_str) else { return; };
+            PREVIEW_ORIGINS.with(|origins| {
+                if !origins.borrow().contains_key(&tab) { return; }
+                PREVIEW_DIAGNOSTICS.with(|items| {
+                    let mut diagnostics = items.borrow_mut();
+                    let entries = diagnostics.entry(tab.clone()).or_default();
+                    if entries.len() >= 30 { entries.remove(0); }
+                    entries.push(json!({"kind":kind,"message":detail.chars().take(600).collect::<String>()}));
+                });
+            });
         })
+    } else {
+        builder
+    };
+    let view = builder
         .with_new_window_req_handler(|_, _| NewWindowResponse::Deny)
         .with_download_started_handler(|_, _| false)
         .build_as_child(window)
@@ -127,7 +202,7 @@ fn create(window: &tauri::WebviewWindow, key: &str, bounds: Rect) -> Result<WebV
             .SetAreHostObjectsAllowed(false)
             .map_err(|_| "WORKBENCH_BROWSER_ISOLATION")?;
         settings
-            .SetIsWebMessageEnabled(false)
+            .SetIsWebMessageEnabled(managed_preview)
             .map_err(|_| "WORKBENCH_BROWSER_ISOLATION")?;
         settings
             .SetAreDevToolsEnabled(false)
@@ -185,9 +260,32 @@ fn operate(
     key: &str,
     action: BrowserAction,
 ) -> Result<Value, String> {
-    if let BrowserAction::Navigate { url, bounds } = action {
+    if let BrowserAction::Navigate {
+        url,
+        bounds,
+        managed_preview,
+    } = action
+    {
         let target = parse_address(&url)?;
+        if managed_preview && !matches!(target.host_str(), Some("localhost" | "127.0.0.1" | "[::1]"))
+        {
+            return Err("WORKBENCH_BROWSER_PREVIEW_ORIGIN".into());
+        }
+        let current_origin = PREVIEW_ORIGINS.with(|origins| origins.borrow().get(key).cloned());
+        let exists = WORKBENCH.with(|tabs| tabs.borrow().contains_key(key));
+        if exists && (current_origin.is_some() != managed_preview
+            || current_origin.is_some_and(|origin| origin != target.origin())) {
+            return Err("WORKBENCH_BROWSER_PREVIEW_ORIGIN".into());
+        }
         revoke_tab(key);
+        if managed_preview {
+            PREVIEW_ORIGINS.with(|origins| {
+                origins.borrow_mut().insert(key.to_owned(), target.origin());
+            });
+            PREVIEW_DIAGNOSTICS.with(|items| {
+                items.borrow_mut().remove(key);
+            });
+        }
         let bounds = bounds.rect(window)?;
         let needs_view = WORKBENCH.with(|tabs| {
             let tabs = tabs.borrow();
@@ -197,7 +295,7 @@ fn operate(
             Ok(!tabs.contains_key(key))
         })?;
         if needs_view {
-            let view = create(window, key, bounds)?;
+            let view = create(window, key, bounds, managed_preview)?;
             WORKBENCH.with(|tabs| tabs.borrow_mut().insert(key.to_owned(), view));
         }
         return WORKBENCH.with(|tabs| {
@@ -213,6 +311,12 @@ fn operate(
         let mut tabs = tabs.borrow_mut();
         if matches!(action, BrowserAction::Close) {
             revoke_tab(key);
+            PREVIEW_ORIGINS.with(|origins| {
+                origins.borrow_mut().remove(key);
+            });
+            PREVIEW_DIAGNOSTICS.with(|items| {
+                items.borrow_mut().remove(key);
+            });
             tabs.remove(key);
             return Ok(Value::Null);
         }
@@ -231,7 +335,28 @@ fn operate(
             BrowserAction::Forward => {
                 unsafe { view.webview().GoForward() }.map_err(|_| "WORKBENCH_BROWSER_NAVIGATION")?
             }
-            BrowserAction::Reload => view.reload().map_err(|_| "WORKBENCH_BROWSER_NAVIGATION")?,
+            BrowserAction::Reload { managed_preview } => {
+                if managed_preview {
+                    let current = view.url().map_err(|_| "WORKBENCH_BROWSER_NAVIGATION")?;
+                    let mut target = parse_address(&current)?;
+                    if !PREVIEW_ORIGINS.with(|origins| {
+                        origins
+                            .borrow()
+                            .get(key)
+                            .is_some_and(|origin| *origin == target.origin())
+                    }) {
+                        return Err("WORKBENCH_BROWSER_PREVIEW_ORIGIN".into());
+                    }
+                    let pairs: Vec<_> = target.query_pairs().into_owned()
+                        .filter(|(key, _)| key != "__himind_preview_refresh").collect();
+                    target.query_pairs_mut().clear().extend_pairs(pairs)
+                        .append_pair("__himind_preview_refresh", &unix_millis().to_string());
+                    view.load_url(target.as_str())
+                        .map_err(|_| "WORKBENCH_BROWSER_NAVIGATION")?;
+                } else {
+                    view.reload().map_err(|_| "WORKBENCH_BROWSER_NAVIGATION")?;
+                }
+            }
             BrowserAction::Zoom { percent } if (25..=300).contains(&percent) => {
                 unsafe { view.controller().SetZoomFactor(f64::from(percent) / 100.0) }
                     .map_err(|_| "WORKBENCH_BROWSER_ZOOM")?
@@ -248,6 +373,10 @@ fn operate(
                     .map_err(|_| "WORKBENCH_BROWSER_FIND")?;
             }
             BrowserAction::State => {}
+            BrowserAction::Diagnostics => {
+                return Ok(json!(PREVIEW_DIAGNOSTICS
+                    .with(|items| items.borrow_mut().remove(key).unwrap_or_default())));
+            }
             BrowserAction::Close
             | BrowserAction::Navigate { .. }
             | BrowserAction::Capture
@@ -264,9 +393,18 @@ fn operate(
 
 fn revoke_tab(tab: &str) {
     SHARED.with(|shared| shared.borrow_mut().retain(|_, grant| grant.tab != tab));
+    PREVIEW_ORIGINS.with(|origins| {
+        origins.borrow_mut().remove(tab);
+    });
+    PREVIEW_DIAGNOSTICS.with(|items| {
+        items.borrow_mut().remove(tab);
+    });
 }
 
 fn share(tab: &str, session: &str) -> Result<Value, String> {
+    if PREVIEW_ORIGINS.with(|origins| origins.borrow().contains_key(tab)) {
+        return Err("WORKBENCH_BROWSER_MANAGED_PREVIEW".into());
+    }
     let origin = WORKBENCH
         .with(|tabs| {
             tabs.borrow()
@@ -645,6 +783,8 @@ pub(crate) async fn invoke(window: tauri::WebviewWindow, input: Value) -> Result
 
 pub(super) fn close_all() {
     SHARED.with(|shared| shared.borrow_mut().clear());
+    PREVIEW_ORIGINS.with(|origins| origins.borrow_mut().clear());
+    PREVIEW_DIAGNOSTICS.with(|items| items.borrow_mut().clear());
     WORKBENCH.with(|tabs| tabs.borrow_mut().clear());
 }
 

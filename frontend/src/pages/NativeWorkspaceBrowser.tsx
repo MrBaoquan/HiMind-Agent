@@ -1,4 +1,4 @@
-import { ArrowDown, ArrowLeft, ArrowRight, ArrowUp, Camera, ExternalLink, Hand, Monitor, MousePointer2, Quote, RotateCw, Search, Smartphone } from 'lucide-react';
+import { ArrowDown, ArrowLeft, ArrowRight, ArrowUp, Camera, ExternalLink, Hand, Monitor, MousePointer2, Quote, RotateCw, Search, Smartphone, TriangleAlert } from 'lucide-react';
 import { useEffect, useRef, useState } from 'react';
 import { agentApi, invoke } from '../services/agentApi';
 import type { WorkspaceBrowserJump, WorkspaceBrowserState } from './WorkspaceBrowser';
@@ -6,10 +6,11 @@ import { WorkspaceBrowserCapture, type BrowserCapture, type BrowserElement } fro
 
 type Bounds = { x: number; y: number; width: number; height: number };
 type BrowserState = { url: string | null; can_back: boolean; can_forward: boolean; shared?: boolean };
-type Action = { action: 'navigate'; url: string; bounds: Bounds } | { action: 'show'; bounds: Bounds } |
-  { action: 'hide' | 'close' | 'state' | 'back' | 'forward' | 'reload' | 'focus' } |
+export type BrowserConsoleDiagnostic = { kind: string; message: string };
+type Action = { action: 'navigate'; url: string; bounds: Bounds; managed_preview?: boolean } | { action: 'show'; bounds: Bounds } |
+  { action: 'hide' | 'close' | 'state' | 'back' | 'forward' | 'focus' } | { action: 'reload'; managed_preview?: boolean } |
   { action: 'zoom'; percent: number } | { action: 'find'; text: string; backwards: boolean } |
-  { action: 'share' | 'take_over'; session_id: string };
+  { action: 'share' | 'take_over'; session_id: string } | { action: 'diagnostics' };
 
 function command<T = BrowserState | null>(tab: string, action: Action | { action: 'capture' } |
   { action: 'element' | 'scroll'; url: string; x: number; y: number } | { action: 'position' | 'selection'; url: string }) {
@@ -38,14 +39,16 @@ function viewportBounds(element: HTMLElement | null): Bounds | undefined {
     width: Math.round((right - x) * scale), height: Math.round((bottom - y) * scale) };
 }
 
-export function NativeWorkspaceBrowser({ state, jump, controlledSession, onNavigate, parseAddress, onAttach, onComment }: {
+export function NativeWorkspaceBrowser({ state, jump, controlledSession, managedPreview = false, onNavigate, parseAddress, onAttach, onComment, onDiagnostics }: {
   state: WorkspaceBrowserState;
   jump?: WorkspaceBrowserJump;
   controlledSession?: string;
+  managedPreview?: boolean;
   onNavigate: (value: WorkspaceBrowserState) => void;
   parseAddress: (value: string) => URL | undefined;
   onAttach?: (image: File) => Promise<boolean>;
   onComment?: React.ComponentProps<typeof WorkspaceBrowserCapture>['onComment'];
+  onDiagnostics?: (items: BrowserConsoleDiagnostic[]) => boolean;
 }) {
   const [tab] = useState(() => state.nativeId ?? crypto.randomUUID());
   const current = state.history[state.index] ?? '';
@@ -94,7 +97,7 @@ export function NativeWorkspaceBrowser({ state, jump, controlledSession, onNavig
           const saved = snapshot.current.state;
           const target = parseAddress(saved.history[saved.index] ?? '');
           if (!result && target) {
-            result = await command(tab, { action: 'navigate', url: target.href, bounds });
+            result = await command(tab, { action: 'navigate', url: target.href, bounds, managed_preview: managedPreview });
             if (saved.zoom && saved.zoom !== 100) await command(tab, { action: 'zoom', percent: saved.zoom });
           }
         }
@@ -115,7 +118,7 @@ export function NativeWorkspaceBrowser({ state, jump, controlledSession, onNavig
       window.clearInterval(clock);
       void command(tab, { action: 'hide' }).catch(() => {});
     };
-  }, [tab]);
+  }, [tab, managedPreview]);
 
   useEffect(() => {
     const position = jump?.comment.position;
@@ -161,7 +164,7 @@ export function NativeWorkspaceBrowser({ state, jump, controlledSession, onNavig
       return;
     }
     snapshot.current.onNavigate({ ...snapshot.current.state, nativeId: tab });
-    await run({ action: 'navigate', url: target.href, bounds });
+    await run({ action: 'navigate', url: target.href, bounds, managed_preview: managedPreview });
   }
 
   async function openExternal() {
@@ -206,6 +209,16 @@ export function NativeWorkspaceBrowser({ state, jump, controlledSession, onNavig
     finally { setSharing(false); }
   }
 
+  async function reportDiagnostics() {
+    if (!live?.url || !onDiagnostics) return;
+    setNotice('');
+    try {
+      const entries = await command<BrowserConsoleDiagnostic[]>(tab, { action: 'diagnostics' });
+      if (!entries?.length) { setNotice('此会话没有收集到浏览器错误。'); return; }
+      if (onDiagnostics(entries)) setNotice(`已将 ${entries.length} 条浏览器错误加入当前对话草稿。`);
+    } catch { setNotice('无法读取此会话的浏览器错误。'); }
+  }
+
   function toggleViewport() {
     const next = !mobile;
     setMobile(next);
@@ -220,9 +233,10 @@ export function NativeWorkspaceBrowser({ state, jump, controlledSession, onNavig
     <form className="conversation-workspace-address" onSubmit={event => { event.preventDefault(); void navigate(); }}>
       <button type="button" className="btn btn-icon" aria-label="后退" title="后退" disabled={!live?.can_back} onClick={() => void run({ action: 'back' })}><ArrowLeft size={14} /></button>
       <button type="button" className="btn btn-icon" aria-label="前进" title="前进" disabled={!live?.can_forward} onClick={() => void run({ action: 'forward' })}><ArrowRight size={14} /></button>
-      <button type="button" className="btn btn-icon" aria-label="刷新网页" title="刷新网页" disabled={!live?.url} onClick={() => void run({ action: 'reload' })}><RotateCw size={14} /></button>
-      <input aria-label="网页地址" placeholder="输入网址" value={address} spellCheck={false} onChange={event => setAddress(event.target.value)} />
-      <button type="button" className="btn btn-icon" aria-label="在系统浏览器中打开" title="在系统浏览器中打开" disabled={!live?.url} onClick={() => void openExternal()}><ExternalLink size={14} /></button>
+      <button type="button" className="btn btn-icon" aria-label="刷新网页" title="刷新网页" disabled={!live?.url} onClick={() => void run({ action: 'reload', ...(managedPreview ? { managed_preview: true } : {}) })}><RotateCw size={14} /></button>
+      {managedPreview ? <span className="conversation-workspace-address-locked" title={live?.url ?? ''}>{live?.url ? new URL(live.url).host : '受管预览'}</span>
+        : <input aria-label="网页地址" placeholder="输入网址" value={address} spellCheck={false} onChange={event => setAddress(event.target.value)} />}
+      {!managedPreview ? <button type="button" className="btn btn-icon" aria-label="在系统浏览器中打开" title="在系统浏览器中打开" disabled={!live?.url} onClick={() => void openExternal()}><ExternalLink size={14} /></button> : null}
     </form>
     <div className="conversation-native-browser-tools">
       <button type="button" className="btn btn-icon" aria-label="在网页中查找" title="在网页中查找" aria-expanded={finding}
@@ -233,6 +247,8 @@ export function NativeWorkspaceBrowser({ state, jump, controlledSession, onNavig
         disabled={!live?.url} onClick={() => void openCapture()}><Camera size={14} /></button> : null}
       {onComment ? <button type="button" className="btn btn-icon" aria-label="引用网页选区" title="把选中的网页文字加入对话草稿"
         disabled={!live?.url} onClick={() => void addSelection()}><Quote size={14} /></button> : null}
+      {managedPreview && onDiagnostics ? <button type="button" className="btn btn-icon" aria-label="回传浏览器错误" title="把收集到的浏览器错误加入当前对话草稿"
+        disabled={!live?.url} onClick={() => void reportDiagnostics()}><TriangleAlert size={14} /></button> : null}
       {controlledSession ? <button type="button" className="btn btn-icon" aria-label={live?.shared ? '人工接管浏览器' : '允许 Codex 操作此标签页'}
         title={live?.shared ? '人工接管浏览器' : '允许 Codex 操作当前网站'} aria-pressed={live?.shared ?? false}
         disabled={!live?.url || sharing} onClick={() => void toggleSharing()}>{live?.shared ? <Hand size={14} /> : <MousePointer2 size={14} />}</button> : null}

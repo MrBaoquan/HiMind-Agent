@@ -7215,6 +7215,209 @@ pub(crate) async fn invoke_plugin_view_capability(
     Ok(serde_json::json!({"changed":changed}))
 }
 
+/// Invoke one operation from a plugin's declared conversation-preview
+/// contribution. The main conversation UI supplies an already registered
+/// workspace root; the plugin capability remains the only execution boundary.
+#[tauri::command]
+pub(crate) async fn invoke_conversation_preview_capability(
+    window: tauri::Webview,
+    state: State<'_, AgentState>,
+    plugin_id: String,
+    view_id: String,
+    operation: String,
+    workspace_root: String,
+    session_id: Option<String>,
+    project_root: String,
+    tool_path: Option<String>,
+) -> Result<Value, String> {
+    if !super::plugin_view_host::trusted_shell(&window) {
+        return Err("PLUGIN_VIEW_IDENTITY".into());
+    }
+    let workspace = std::path::PathBuf::from(&workspace_root)
+        .canonicalize()
+        .map_err(|_| "CONVERSATION_PREVIEW_WORKSPACE")?;
+    if !workspace.is_dir() {
+        return Err("CONVERSATION_PREVIEW_WORKSPACE".into());
+    }
+    let registry =
+        crate::workspace_registry::Registry::load().map_err(|_| "CONVERSATION_PREVIEW_REGISTRY")?;
+    let normalized_workspace =
+        crate::workspace_registry::normalize_path(&workspace.to_string_lossy())
+            .map_err(|_| "CONVERSATION_PREVIEW_WORKSPACE")?;
+    if !registry
+        .workspaces
+        .iter()
+        .any(|binding| crate::workspace_registry::paths_equal(&binding.path, &normalized_workspace))
+    {
+        return Err("CONVERSATION_PREVIEW_WORKSPACE_UNREGISTERED".into());
+    }
+    let plugin = crate::capability::plugin::find_plugin(&plugin_id)
+        .map_err(|_| "CONVERSATION_PREVIEW_PLUGIN")?
+        .filter(|plugin| plugin.enabled && plugin.kind == "plugin")
+        .ok_or("CONVERSATION_PREVIEW_PLUGIN")?;
+    let view = plugin
+        .views
+        .iter()
+        .find(|view| view.id == view_id)
+        .ok_or("CONVERSATION_PREVIEW_VIEW")?;
+    let declaration = view
+        .conversation_preview
+        .as_ref()
+        .cloned()
+        .ok_or("CONVERSATION_PREVIEW_UNDECLARED")?;
+    let project = std::path::PathBuf::from(&project_root)
+        .canonicalize()
+        .map_err(|_| "CONVERSATION_PREVIEW_PROJECT_ROOT")?;
+    if !project.is_dir() || !project.starts_with(&workspace) {
+        return Err("CONVERSATION_PREVIEW_PROJECT_SCOPE".into());
+    }
+    let project_root = project.to_string_lossy().into_owned();
+    let (capability_id, expected_session_id) = match operation.as_str() {
+        "start" => (&declaration.start_capability, None),
+        "status" => (&declaration.status_capability, session_id.as_deref()),
+        "stop" => (
+            declaration
+                .stop_capability
+                .as_ref()
+                .ok_or("CONVERSATION_PREVIEW_OPERATION")?,
+            session_id.as_deref(),
+        ),
+        "build" => (
+            declaration
+                .build_capability
+                .as_ref()
+                .ok_or("CONVERSATION_PREVIEW_OPERATION")?,
+            session_id.as_deref(),
+        ),
+        "verify" => (
+            declaration
+                .verify_capability
+                .as_ref()
+                .ok_or("CONVERSATION_PREVIEW_OPERATION")?,
+            session_id.as_deref(),
+        ),
+        _ => return Err("CONVERSATION_PREVIEW_OPERATION".into()),
+    };
+    if !plugin
+        .capabilities
+        .iter()
+        .any(|capability| capability.id == *capability_id)
+    {
+        return Err("CONVERSATION_PREVIEW_CAPABILITY".into());
+    }
+    if operation != "start" && expected_session_id.map_or(true, str::is_empty) {
+        return Err("CONVERSATION_PREVIEW_SESSION".into());
+    }
+    let mut shared_input = serde_json::Map::new();
+    shared_input.insert(declaration.project_root_field.clone(), json!(project_root));
+    if let Some(tool) = &declaration.tool_path {
+        let path = tool_path.filter(|value| !value.trim().is_empty())
+            .ok_or("CONVERSATION_PREVIEW_TOOL_PATH")?;
+        shared_input.insert(tool.field.clone(), json!(path));
+    }
+    let gateway = state.capability_gateway.clone();
+    let capability_id = capability_id.clone();
+    let expected_session_id = expected_session_id.map(str::to_owned);
+    let plugin_id = plugin_id.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let invoke = |capability: &str, input: Value| {
+            let mut context = InvocationContext::new(
+                crate::capability::types::InvocationSource::Tauri,
+                format!("conversation-preview:{plugin_id}"),
+            );
+            context.workspace_ref = workspace.to_string_lossy().into_owned();
+            context.trusted_workspace_ref = context.workspace_ref.clone();
+            gateway
+                .invoke(&context, capability, input)
+                .map_err(|error| error.to_string())
+        };
+        if operation == "start" {
+            let receipt = invoke(&capability_id, Value::Object(shared_input))?;
+            conversation_preview_runtime(&receipt, "start")?;
+            return Ok(receipt);
+        }
+        let status = invoke(&declaration.status_capability, Value::Object(shared_input.clone()))?;
+        let live_id = conversation_preview_runtime(&status, "status")?;
+        if operation == "status" && status.get("ok") == Some(&Value::Bool(false)) {
+            return Ok(status);
+        }
+        if expected_session_id.as_deref() != live_id {
+            return Err("CONVERSATION_PREVIEW_SESSION_CHANGED".into());
+        }
+        if operation == "status" {
+            return Ok(status);
+        }
+        let mut input = shared_input;
+        if operation == "stop" {
+            input.insert("runtime_id".to_owned(), json!(live_id));
+        }
+        let mut receipt = invoke(&capability_id, Value::Object(input))?;
+        validate_conversation_preview_receipt(&receipt, &operation)?;
+        receipt["runtime_id"] = json!(live_id);
+        Ok(receipt)
+    })
+    .await
+    .map_err(|_| "CONVERSATION_PREVIEW_UNAVAILABLE".to_string())?
+}
+
+fn validate_conversation_preview_receipt(receipt: &Value, operation: &str) -> Result<(), String> {
+    if receipt["schema"] != crate::capability::plugin::CONVERSATION_PREVIEW_SCHEMA
+        || receipt["operation"] != operation
+        || !receipt["ok"].is_boolean()
+    {
+        return Err("CONVERSATION_PREVIEW_RECEIPT".into());
+    }
+    Ok(())
+}
+
+fn conversation_preview_runtime<'a>(
+    receipt: &'a Value,
+    operation: &str,
+) -> Result<Option<&'a str>, String> {
+    validate_conversation_preview_receipt(receipt, operation)?;
+    if receipt["ok"] == false {
+        return Ok(None);
+    }
+    let runtime = &receipt["runtime"];
+    let session_id = runtime["id"].as_str()
+        .filter(|id| !id.is_empty() && id.len() <= 256)
+        .ok_or("CONVERSATION_PREVIEW_SESSION")?;
+    if runtime["state"] != "running" || runtime["preview"]["kind"] != "web" {
+        return Err("CONVERSATION_PREVIEW_KIND".into());
+    }
+    runtime["preview"]["url"].as_str()
+        .and_then(|value| url::Url::parse(value).ok())
+        .filter(|url| url.scheme() == "http"
+            && matches!(url.host_str(), Some("localhost" | "127.0.0.1" | "[::1]"))
+            && url.username().is_empty() && url.password().is_none()
+            && url.query().is_none() && url.fragment().is_none())
+        .ok_or("CONVERSATION_PREVIEW_ORIGIN")?;
+    Ok(Some(session_id))
+}
+
+#[cfg(test)]
+mod conversation_preview_tests {
+    use super::*;
+
+    #[test]
+    fn accepts_a_document_preview_provider_without_cli_fields() {
+        let mut receipt = json!({
+            "schema": crate::capability::plugin::CONVERSATION_PREVIEW_SCHEMA,
+            "operation": "status",
+            "ok": true,
+            "source": "Documentation server",
+            "project_root": "docs",
+            "runtime": {"id": "docs-run-7", "state": "running",
+                "preview": {"kind": "web", "url": "http://127.0.0.1:12345/site/"}}
+        });
+        assert_eq!(conversation_preview_runtime(&receipt, "status"), Ok(Some("docs-run-7")));
+        receipt["runtime"]["preview"]["url"] = json!("http://127.0.0.1:12345/?token=secret");
+        assert_eq!(conversation_preview_runtime(&receipt, "status"), Err("CONVERSATION_PREVIEW_ORIGIN".into()));
+        receipt["runtime"]["preview"]["kind"] = json!("device");
+        assert_eq!(conversation_preview_runtime(&receipt, "status"), Err("CONVERSATION_PREVIEW_KIND".into()));
+    }
+}
+
 #[tauri::command]
 pub(crate) fn cancel_plugin_view_capability(
     window: tauri::Webview,

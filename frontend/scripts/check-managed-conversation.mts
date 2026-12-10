@@ -5,6 +5,23 @@ import { readManagedConversationUiState, updateManagedConversationUiState } from
 import type { ManagedEvent } from '../src/services/managedSessions.ts';
 import { managedLocalFilePath, managedLocalResult, managedLocalResultPath } from '../src/pages/managedLocalResults.ts';
 import { acceptedManagedSubmission, failedManagedSubmission, recoveredManagedMessage, retryDraft } from '../src/pages/managedConversationRetry.ts';
+import { formatReviewMessage, parseWebComments } from '../src/pages/conversationReviewComments.ts';
+const previewComments = parseWebComments([
+  { id: 'local-one', url: 'http://127.0.0.1:40844/?__himind_preview_refresh=17',
+    text: 'Inspect http://localhost:40844/debug?token=private',
+    preview: 'MyriadBox · HimindPreviewSession · 34554ee358' },
+  { id: 'local-two', url: 'http://127.0.0.1:40167/old-refresh?token=legacy',
+    text: 'Legacy browser draft for http://127.0.0.1:40167/old-refresh?token=legacy' },
+  { id: 'remote-one', url: 'https://docs.example.org/guide', text: 'Review the public docs URL' },
+]);
+assert.ok(previewComments);
+const previewMessage = formatReviewMessage('Please review the rendered exhibit.', [], previewComments);
+for (const privateValue of ['127.0.0.1', 'localhost', ':40844', ':40167', '__himind_preview_refresh', 'token=private']) {
+  assert.equal(previewMessage.includes(privateValue), false, `managed preview data leaked into the model message: ${privateValue}`);
+}
+assert.match(previewMessage, /MyriadBox · HimindPreviewSession · 34554ee358/);
+assert.match(previewMessage, /https:\/\/docs\.example\.org\/guide/);
+console.log('managed conversation: preview source is retained and local preview addresses are removed from model messages');
 for (const [code, message] of [
   ['DEEPSEEK_HARNESS_EXECUTION_ACCESS_INVALID', 'Harness 会话权限记录无效，请刷新核对；已有会话不会自动提权。'],
   ['DEEPSEEK_HARNESS_EXECUTION_ACCESS_UNAVAILABLE', 'Harness 不支持所选权限，请核对权限模式后新建对话。'],
