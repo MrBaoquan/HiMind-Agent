@@ -18,7 +18,7 @@ use crate::capability::plugin::external_capability_matches;
 pub(crate) const BROKER_URL_ENV: &str = "HIMIND_CAPABILITY_BROKER_URL";
 pub(crate) const BROKER_TOKEN_ENV: &str = "HIMIND_CAPABILITY_BROKER_TOKEN";
 const MAX_REQUESTS: usize = 256;
-const MAX_REQUEST_BYTES: usize = 64 * 1024;
+const MAX_REQUEST_BYTES: usize = 1024 * 1024;
 const MAX_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
 const MAX_CHAIN_DEPTH: usize = 8;
 
@@ -515,6 +515,32 @@ mod tests {
         assert_eq!(body["error"], "undeclared_capability");
     }
 
+    #[test]
+    fn broker_accepts_large_model_payloads_within_local_http_limit() {
+        let dispatch: Dispatcher = Arc::new(|_, input| {
+            Ok(
+                json!({"accepted": true, "bytes": input["prompt"].as_str().map(str::len).unwrap_or(0)}),
+            )
+        });
+        let session = CapabilityBrokerSession::start(
+            "com.test.plugin",
+            "creative.ai-draft.plan",
+            &["media.text.generate".to_string()],
+            vec!["creative.ai-draft.plan".to_string()],
+            Duration::from_secs(30),
+            dispatch,
+        )
+        .unwrap()
+        .unwrap();
+        let (status, body) = post(
+            &session.url,
+            &session.token,
+            json!({"capability":"media.text.generate","input":{"prompt":"x".repeat(128 * 1024)}}),
+        );
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(body["result"]["accepted"], true);
+        assert_eq!(body["result"]["bytes"], 128 * 1024);
+    }
     #[test]
     fn broker_rejects_capability_cycles() {
         let dispatch: Dispatcher = Arc::new(|_, _| Ok(json!({"ok":true})));
