@@ -14,6 +14,7 @@ export type DiffComment = DiffCommentAnchor & { id: string; comment: string };
 export type BrowserPosition = { x: number; y: number; mobile: boolean; zoom: number };
 export type WebComment = {
   id: string; url: string; text: string;
+  preview?: string;
   selection?: string;
   position?: BrowserPosition;
   region?: { x: number; y: number; width: number; height: number };
@@ -88,6 +89,7 @@ export function parseWebComments(raw: unknown): WebComment[] | null {
     const element = value.element;
     const position = value.position;
     return [{ id: value.id, url: value.url, text: value.text,
+      ...(typeof value.preview === 'string' && value.preview.trim() ? { preview: value.preview.slice(0, 120) } : {}),
       ...(typeof value.selection === 'string' && value.selection.trim() ? { selection: value.selection.slice(0, 4000) } : {}),
       ...(isRecord(position) && typeof position.x === 'number' && Number.isFinite(position.x) && Math.abs(position.x) <= 1e8
         && typeof position.y === 'number' && Number.isFinite(position.y) && Math.abs(position.y) <= 1e8
@@ -106,7 +108,24 @@ export function parseWebComments(raw: unknown): WebComment[] | null {
 
 export function formatReviewMessage(text: string, comments: readonly DiffComment[], pages: readonly WebComment[] = []) {
   const feedback = comments.map(({ id: _id, ...comment }) => comment);
-  const web = pages.map(({ id: _id, ...comment }) => comment);
+  const web = pages.map(({ id: _id, preview, url, ...comment }) => {
+    const localAddress = (value: string) => {
+      try {
+        const parsed = new URL(value);
+        return ['localhost', '127.0.0.1', '::1', '[::1]'].includes(parsed.hostname.toLowerCase())
+          || parsed.hostname.toLowerCase().endsWith('.localhost');
+      } catch { return false; }
+    };
+    const redact = (value: string) => value.replace(
+      /https?:\/\/(?:localhost|127\.0\.0\.1|\[::1\]|[a-z0-9.-]+\.localhost)(?::\d+)?(?:\/[^\s<>"']*)?/gi,
+      '[本地预览地址]',
+    );
+    const output = { ...comment, url: localAddress(url) ? '[本地预览地址]' : url,
+      text: redact(comment.text), ...(preview ? { preview } : {}),
+      ...(comment.selection ? { selection: redact(comment.selection) } : {}),
+      ...(comment.element ? { element: { ...comment.element, label: redact(comment.element.label) } } : {}) };
+    return output;
+  });
   return [text, feedback.length > 0 && '用户的 Diff 批注。comment 为用户反馈，snippet 为所选原始代码片段。',
     feedback.length > 0 && JSON.stringify(feedback, null, 2), web.length > 0 && '用户的网页批注。text 为用户反馈。',
     web.length > 0 && JSON.stringify(web, null, 2)].filter(Boolean).join('\n\n');

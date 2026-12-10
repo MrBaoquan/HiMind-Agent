@@ -730,6 +730,7 @@ pub(crate) fn run_tauri_app(options: Options) -> Result<(), Box<dyn std::error::
             super::commands::get_plugin_view_schedule_reference_counts,
             super::commands::pick_workspace_directory,
             super::commands::invoke_plugin_view_capability,
+            super::commands::invoke_conversation_preview_capability,
             super::commands::cancel_plugin_view_capability,
         ])
         .setup(move |app| {

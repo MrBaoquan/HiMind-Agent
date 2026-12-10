@@ -864,6 +864,9 @@ impl CapabilityGateway {
                 .registrations
                 .values()
                 .filter(|registration| {
+                    if conversation_preview_owner(&registry.plugins, registration).is_some() {
+                        return false;
+                    }
                     let visible_for_mode = control_plane_available
                         || registration
                             .descriptor
@@ -5263,6 +5266,13 @@ impl CapabilityGateway {
             .get(capability_id)
             .cloned()
             .ok_or_else(|| format!("capability not found: {capability_id}"))?;
+        if let Some(owner) = conversation_preview_owner(&catalog.plugins, &registration) {
+            if context.source != crate::capability::types::InvocationSource::Tauri
+                || context.principal.strip_prefix("conversation-preview:") != Some(owner)
+            {
+                return Err("CONVERSATION_PREVIEW_HOST_REQUIRED".into());
+            }
+        }
         if let Some(expected) = &context.expected_capability_revision {
             if crate::session_service::conversation_capabilities::revision(
                 &registration.descriptor,
@@ -11792,6 +11802,26 @@ fn media_job_schema() -> Value {
         "required":["job_id"],
         "additionalProperties":false
     })
+}
+
+fn conversation_preview_owner<'a>(
+    plugins: &PluginSnapshot,
+    registration: &'a CapabilityRegistration,
+) -> Option<&'a str> {
+    let CapabilityHandler::PluginCapability(id) = &registration.handler else {
+        return None;
+    };
+    let owner = registration.descriptor.source.strip_prefix("plugin:")?;
+    let plugin = plugins.plugin(owner)?;
+    plugin.views.iter().filter_map(|view| view.conversation_preview.as_ref())
+        .any(|preview| [
+            Some(preview.start_capability.as_str()),
+            Some(preview.status_capability.as_str()),
+            preview.stop_capability.as_deref(),
+            preview.build_capability.as_deref(),
+            preview.verify_capability.as_deref(),
+        ].contains(&Some(id.as_str())))
+        .then_some(owner)
 }
 
 /// 把一个插件能力登记进注册表。

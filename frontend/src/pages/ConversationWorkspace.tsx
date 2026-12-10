@@ -1,9 +1,11 @@
 import { FileCode2, Folder, Maximize2, MessageSquare, Minimize2, PanelRight, PanelsTopLeft, Plus, Terminal, X } from 'lucide-react';
-import { lazy, Suspense, useRef, type KeyboardEvent, type ReactNode } from 'react';
+import { lazy, Suspense, useEffect, useRef, useState, type KeyboardEvent, type ReactNode } from 'react';
 import { ActionMenu, ActionMenuItem } from '../components/ActionMenu';
 import { managedSessions } from '../services/managedSessions';
+import { agentApi, type PluginItem } from '../services/agentApi';
 import { WorkspaceDocument, WorkspaceFiles, WorkspaceGitReview } from './ConversationWorkspaceFiles';
 import { ManagedConversationReviewPanel } from './ManagedConversationReviewPanel';
+import { ConversationManagedPreview } from './ConversationManagedPreview';
 import { emptyWorkspaceBrowser, WorkspaceBrowser, type WorkspaceBrowserJump, type WorkspaceBrowserState } from './WorkspaceBrowser';
 import { closeNativeWorkspaceBrowser } from './NativeWorkspaceBrowser';
 import type { ConversationResourceAccess } from './ManagedConversationTimeline';
@@ -16,6 +18,7 @@ const tools = {
   changes: { label: '变更', icon: FileCode2 },
   files: { label: '文件', icon: Folder },
   browser: { label: '浏览器', icon: PanelsTopLeft },
+  preview: { label: '工程预览', icon: PanelsTopLeft },
   terminal: { label: '终端', icon: Terminal },
 };
 type Tool = keyof typeof tools;
@@ -38,6 +41,18 @@ export type ConversationWorkspaceState = {
   gitPath?: string;
   terminalId?: string;
   browserTabs?: Record<string, WorkspaceBrowserState>;
+  managedPreview?: ManagedPreviewBinding;
+};
+export type ManagedPreviewBinding = {
+  pluginId: string;
+  viewId: string;
+  sessionId: string;
+  url: string;
+  workspaceRoot: string;
+  registeredRoot: string;
+  label: string;
+  browser: WorkspaceBrowserState;
+  toolPath?: string;
 };
 export const emptyConversationWorkspace: ConversationWorkspaceState = {
   open: false, tabs: [], active: null, fileIndex: 0,
@@ -133,8 +148,22 @@ export function ConversationWorkspace({ id, titleId, state, onStateChange, resul
     ...activateWorkspaceTab(state, `file:${path}`), documentLocation: undefined,
   });
   const expandedDirectories = state.expandedDirectories ?? [];
-  const shortcuts = Object.entries(tools) as Array<[Tool, (typeof tools)[Tool]]>;
+  const [previewPlugins, setPreviewPlugins] = useState<PluginItem[]>([]);
+  useEffect(() => {
+    let live = true;
+    void agentApi.plugins().then(registry => {
+      if (live) setPreviewPlugins((registry.items ?? []).filter(plugin => plugin.enabled && plugin.kind === 'plugin'));
+    }).catch(() => {});
+    return () => { live = false; };
+  }, []);
+  const previewViews = previewPlugins.flatMap(plugin => (plugin.views ?? []).filter(view => view.conversation_preview));
+  const previewTitle = previewViews.find(view => view.id === state.managedPreview?.viewId)?.title
+    ?? previewViews[0]?.title ?? tools.preview.label;
+  const shortcuts = (Object.entries(tools) as Array<[Tool, (typeof tools)[Tool]]>)
+    .filter(([tab]) => tab !== 'preview' || previewViews.length > 0)
+    .map(([tab, item]) => ({ tab, icon: item.icon, label: tab === 'preview' ? previewTitle : item.label }));
   function tabCaption(tab: ConversationWorkspaceTab) {
+    if (tab === 'preview') return previewTitle;
     if (tab === 'artifact') return '交付';
     if (tab.startsWith('file:')) return tab.slice(5).split('/').pop();
     if (tab.startsWith('side-chat:')) return sideChatTitles.get(tab.slice('side-chat:'.length)) || '侧会话';
@@ -171,7 +200,7 @@ export function ConversationWorkspace({ id, titleId, state, onStateChange, resul
       </div> : null}
       <div className="conversation-workspace-tab-actions">
         <ActionMenu className="conversation-workspace-add" title="新建标签页" icon={<Plus size={16} aria-hidden="true" />}>
-          {close => shortcuts.map(([tab, { icon: Icon, label }]) => <ActionMenuItem key={tab} icon={<Icon size={15} />} label={label} onClick={() => { close(); openTool(tab); }} />)}
+          {close => shortcuts.map(({ tab, icon: Icon, label }) => <ActionMenuItem key={tab} icon={<Icon size={15} />} label={label} onClick={() => { close(); openTool(tab); }} />)}
         </ActionMenu>
         {onExpand ? <button type="button" className="btn btn-icon" aria-label={expanded ? '退出大视图' : '扩大右侧栏'}
           title={expanded ? '退出大视图' : '扩大右侧栏'} onClick={onExpand}>{expanded ? <Minimize2 size={15} /> : <Maximize2 size={15} />}</button> : null}
@@ -181,7 +210,7 @@ export function ConversationWorkspace({ id, titleId, state, onStateChange, resul
     <div className="conversation-workspace-pane" id={paneId} role={active ? 'tabpanel' : undefined} aria-labelledby={active ? tabId(active) : undefined}>
       {!active ? <div className="conversation-workspace-start">
         <h3>打开工具</h3>
-        <div>{shortcuts.map(([tab, { icon: Icon, label }]) => <button key={tab} type="button" className="btn" onClick={() => openTool(tab)}><Icon size={15} />{label}</button>)}</div>
+        <div>{shortcuts.map(({ tab, icon: Icon, label }) => <button key={tab} type="button" className="btn" onClick={() => openTool(tab)}><Icon size={15} />{label}</button>)}</div>
       </div> : null}
       {changeSource === 'workspace' || !selection ? sourceControls : null}
       {active === 'changes' && changeSource === 'workspace' && workspaceRoot ? <WorkspaceGitReview
@@ -204,6 +233,9 @@ export function ConversationWorkspace({ id, titleId, state, onStateChange, resul
         controlledSession={controlledBrowserSession}
         onAttach={onBrowserAttach} onComment={onBrowserComment}
         onNavigate={page => onStateChange({ ...state, browserTabs: { ...state.browserTabs, [active]: page } })} /> : null}
+      {active === 'preview' ? <ConversationManagedPreview workspaceRoot={workspaceRoot} plugins={previewPlugins}
+        binding={state.managedPreview} onBindingChange={managedPreview => onStateChange({ ...state, managedPreview })}
+        onAttach={onBrowserAttach} onComment={onBrowserComment} /> : null}
       {active?.startsWith('side-chat:') ? renderSideChat(active.slice('side-chat:'.length)) : null}
       {active === 'terminal' ? workspaceRoot ? <Suspense fallback={<p className="conversation-workspace-notice">正在载入终端…</p>}>
         <WorkspaceTerminal workspace={workspaceRoot} terminalId={state.terminalId}

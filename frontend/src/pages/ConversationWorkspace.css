@@ -197,6 +197,7 @@
 .conversation-native-browser-stage { display: flex; min-height: 0; flex: 1 1 auto; justify-content: center; }
 .conversation-native-browser-viewport { width: 100%; min-height: 0; align-self: stretch; }
 .conversation-native-browser-viewport[data-mobile="true"] { max-width: 390px; }
+.conversation-workspace-address-locked { flex: 1; min-width: 0; overflow: hidden; color: var(--text-muted); font-size: 11px; text-overflow: ellipsis; white-space: nowrap; }
 .conversation-browser-capture { width: min(900px, calc(100vw - 24px)); }
 .conversation-browser-capture header, .conversation-browser-capture footer, .conversation-browser-capture-options { display: flex; align-items: center; gap: 8px; }
 .conversation-browser-capture header, .conversation-browser-capture footer { justify-content: space-between; }

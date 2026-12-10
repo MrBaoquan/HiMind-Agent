@@ -46,7 +46,7 @@ import { ConversationGitWorkspaceButton } from './ConversationGitWorkspaces';
 import { useConversationDirectory } from './useConversationDirectory';
 import { ConversationToolbarMenu, ExecutorLogo, navigateMenu } from './ConversationToolbarMenu';
 import { ManagedConversationPreview, ManagedConversationTimeline, type ConversationResourceAccess } from './ManagedConversationTimeline';
-import { activateWorkspaceTab, ConversationWorkspace, emptyConversationWorkspace, type ConversationWorkspaceState } from './ConversationWorkspace';
+import { activateWorkspaceTab, ConversationWorkspace, emptyConversationWorkspace, type ConversationWorkspaceState, type ManagedPreviewBinding } from './ConversationWorkspace';
 import type { WorkspaceBrowserJump } from './WorkspaceBrowser';
 import { conversationResults, workflowArtifactFor } from './managedToolReview';
 import { ConversationDiffDraft } from './ConversationDiffDraft';
@@ -123,6 +123,34 @@ function savedPaneWidth(pane: string, size: typeof historySize) {
 
 function savePaneWidth(pane: string, width: number) {
   try { localStorage.setItem(`workspace-conversation-pane:${pane}`, String(width)); } catch { /* use window state */ }
+}
+function managedPreviewStorageKey(projectId: string) {
+  return `workspace-conversation-managed-preview.v1:${encodeURIComponent(projectId)}`;
+}
+function restoreManagedPreviewBindings(projectId: string): Record<string, ConversationWorkspaceState> {
+  try {
+    const raw = JSON.parse(localStorage.getItem(managedPreviewStorageKey(projectId)) || '{}') as Record<string, ManagedPreviewBinding>;
+    return Object.fromEntries(Object.entries(raw).filter(([, item]) => item && typeof item.sessionId === 'string'
+      && typeof item.pluginId === 'string' && typeof item.viewId === 'string'
+      && typeof item.workspaceRoot === 'string' && typeof item.registeredRoot === 'string').map(([key, binding]) => [key, {
+      ...emptyConversationWorkspace, tabs: ['preview'], active: 'preview',
+      managedPreview: { ...binding, url: '', browser: { history: [], index: -1 } },
+    }]));
+  } catch { return {}; }
+}
+function persistManagedPreviewBinding(projectId: string, workspaceKey: string, binding?: ManagedPreviewBinding) {
+  try {
+    const key = managedPreviewStorageKey(projectId);
+    type SavedBinding = Omit<ManagedPreviewBinding, 'url' | 'browser'>;
+    const stored = JSON.parse(localStorage.getItem(key) || '{}') as Record<string, SavedBinding>;
+    if (binding) {
+      const { url: _url, browser: _browser, ...saved } = binding;
+      stored[workspaceKey] = saved;
+    }
+    else delete stored[workspaceKey];
+    if (Object.keys(stored).length) localStorage.setItem(key, JSON.stringify(stored));
+    else localStorage.removeItem(key);
+  } catch { /* the CLI still owns the live session; UI state can be restored from CLI if storage is unavailable */ }
 }
 function isSendKey(event: ReactKeyboardEvent<HTMLTextAreaElement>) {
   return event.key === 'Enter' && !event.shiftKey && !event.ctrlKey && !event.altKey && !event.metaKey
@@ -434,7 +462,7 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
   const layout = panelWidth > 0 && panelWidth <= 560 ? 'narrow' : panelWidth > 0 && panelWidth < 900 ? 'compact' : 'wide';
   const [historyWidth, setHistoryWidth] = useState(() => savedPaneWidth('history', historySize) ?? historySize.initial);
   const [reviewWidth, setReviewWidth] = useState(() => savedPaneWidth('review', reviewSize));
-  const [workspaceStates, setWorkspaceStates] = useState<Record<string, ConversationWorkspaceState>>({});
+  const [workspaceStates, setWorkspaceStates] = useState<Record<string, ConversationWorkspaceState>>(() => restoreManagedPreviewBindings(projectId));
   const [reviewExpanded, setReviewExpanded] = useState(false);
   const reviewOrigin = useRef<HTMLElement | null>(null);
   const reviewToggle = useRef<HTMLButtonElement>(null);
@@ -700,7 +728,10 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
     ? request.session_id === selectedId
     : request.operation === 'create' && `file-draft:${conversationDraftKey(request.workspace_root, request.request_id)}` === fileDraftKey));
   const workspace = workspaceStates[workspaceKey] ?? emptyConversationWorkspace;
-  const setWorkspace = (next: ConversationWorkspaceState) => setWorkspaceStates(current => ({ ...current, [workspaceKey]: next }));
+  const setWorkspace = (next: ConversationWorkspaceState) => {
+    persistManagedPreviewBinding(projectId, workspaceKey, next.managedPreview);
+    setWorkspaceStates(current => ({ ...current, [workspaceKey]: next }));
+  };
   const pendingDelivery = selectedId
     ? pending.find(request => !request.recovery && ['send', 'steer', 'acp-command'].includes(request.operation) && (!request.session_id || request.session_id === selectedId))
     : undefined;
@@ -4078,6 +4109,13 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
     setDiffJump({ scope: workspaceKey, comment: { ...comment } });
   }
   function locateWebComment(comment: WebComment) {
+    if (comment.preview) {
+      const preview = workspace.managedPreview;
+      if (preview && (!preview.url || new URL(preview.url).origin === new URL(comment.url).origin)) {
+        setWorkspace(activateWorkspaceTab({ ...workspace, open: true }, 'preview'));
+      }
+      return;
+    }
     const existing = Object.entries(workspace.browserTabs ?? {}).find(([, page]) => page.history[page.index] === comment.url);
     const tab = (existing?.[0] ?? `browser:${crypto.randomUUID()}`) as `browser:${string}` | 'browser';
     const state = activateWorkspaceTab({ ...workspace, open: true }, tab);
