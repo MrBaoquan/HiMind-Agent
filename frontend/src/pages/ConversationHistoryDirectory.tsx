@@ -1,5 +1,6 @@
 import { useEffect, useId, useState } from 'react';
-import { Search, X } from 'lucide-react';
+import { Search, Trash2, X } from 'lucide-react';
+import { useConfirm } from '../components/ConfirmDialog';
 import { ModalSurface } from '../components/ModalSurface';
 import { managedSessions, type ManagedCatalog, type ManagedMessageMatch, type ManagedMessageMatches } from '../services/managedSessions';
 import type { ConversationSelection } from './ConversationProjectList';
@@ -36,6 +37,10 @@ export function ConversationHistoryDirectory({ projectId, title = '全部会话'
   const [organizing, setOrganizing] = useState(false);
   const [archivePlan, setArchivePlan] = useState<{ eligible: string[]; protected: string[] }>();
   const [archiveNotice, setArchiveNotice] = useState('');
+  const [selecting, setSelecting] = useState(false);
+  const [selectedSessions, setSelectedSessions] = useState<Set<string>>(() => new Set());
+  const [batchBusy, setBatchBusy] = useState(false);
+  const confirm = useConfirm();
   const archivePreference = useConversationArchivePreference();
   const filtering = query.trim() !== filter;
   const completed = page?.sessions.filter(session => page.summaries[session.session_id]?.completed) ?? [];
@@ -45,6 +50,64 @@ export function ConversationHistoryDirectory({ projectId, title = '全部会话'
   const isMessageSearch = scope.startsWith('messages-');
   const messageKey = JSON.stringify([scope, filter, messageBefore, search?.project, search?.session, search?.revision]);
   const messagePage = messageResult?.key === messageKey ? messageResult.page : null;
+  const selectableRows = status === 'deleted' ? [] : rows;
+  const allPageSelected = selectableRows.length > 0 && selectableRows.every(item => selectedSessions.has(item.session_id));
+  function toggleSelected(id: string) {
+    setSelectedSessions(current => {
+      const next = new Set(current);
+      if (next.has(id)) next.delete(id); else next.add(id);
+      return next;
+    });
+  }
+  async function deleteSelected() {
+    if (!selectedSessions.size || batchBusy) return;
+    const candidates = rows.filter(item => selectedSessions.has(item.session_id));
+    const affected = new Set(conversationDraftsProtectedFromArchive(candidates.map(item => item.session_id)));
+    const eligible: typeof candidates = [];
+    setBatchBusy(true);
+    try {
+      for (const session of candidates) {
+        const id = session.session_id;
+        if (affected.has(id)) continue;
+        try {
+          const latest = await managedSessions.get(id);
+          const blocked = Boolean(latest.turn_state?.active_turn || latest.pending_input?.length
+            || latest.turn_state?.outcome_detail === 'unknown' || latest.executor_switch?.pending
+            || latest.inbox?.items.some(item => !['failed', 'canceled', 'completed'].includes(item.state)));
+          if (blocked) affected.add(id); else eligible.push(session);
+        } catch { affected.add(id); }
+      }
+      if (!eligible.length) {
+        setArchiveNotice('选中的会话都需要先处理运行、草稿或待核对状态。');
+        return;
+      }
+      const protectedTitles = candidates.filter(item => affected.has(item.session_id))
+        .map(item => page?.summaries[item.session_id]?.title || item.session_id);
+      const okay = await confirm({
+        title: `删除选中的 ${eligible.length} 个会话？`,
+        description: protectedTitles.length
+          ? `会话会移到「已删除」，之后可以恢复；另有 ${protectedTitles.length} 个会话因仍在运行、含草稿或回执待核对而保留。`
+          : '会话会移到「已删除」，之后可以恢复。',
+        details: protectedTitles.length ? <ul>{protectedTitles.slice(0, 6).map(title => <li key={title}>{title}</li>)}{protectedTitles.length > 6 ? <li>另有 {protectedTitles.length - 6} 个</li> : null}</ul> : undefined,
+        confirmText: '移到已删除',
+        cancelText: '取消',
+      });
+      if (!okay) return;
+      let removed = 0;
+      const failed: string[] = [];
+      for (const session of eligible) {
+        try { await managedSessions.update(session.session_id, { deleted: true, archived: false }); removed += 1; }
+        catch { failed.push(session.session_id); }
+      }
+      setSelectedSessions(new Set());
+      setSelecting(false);
+      if (removed) {
+        setCursor(undefined); setPrevious([]); setRetry(value => value + 1);
+        window.dispatchEvent(new Event('conversation:archived'));
+      }
+      setArchiveNotice(`已删除 ${removed} 个会话${affected.size ? `，保留 ${affected.size} 个` : ''}${failed.length ? `；${failed.length} 个未能删除` : ''}。`);
+    } finally { setBatchBusy(false); }
+  }
   async function archive(apply: boolean) {
     setOrganizing(true);
     setArchiveNotice('');
@@ -76,6 +139,7 @@ export function ConversationHistoryDirectory({ projectId, title = '全部会话'
     } finally { setOrganizing(false); }
   }
   useEffect(() => { setArchivePlan(undefined); }, [projectId, filter, cursor, status]);
+  useEffect(() => { setSelecting(false); setSelectedSessions(new Set()); }, [status, filter, cursor, scope]);
   useEffect(() => {
     const refresh = () => setRetry(value => value + 1);
     window.addEventListener('conversation:archived', refresh);
@@ -136,6 +200,10 @@ export function ConversationHistoryDirectory({ projectId, title = '全部会话'
     {scope === 'conversations' ? <><div className="conversation-directory-filters"><div role="group" aria-label="会话状态">{[
       ['active', '最近'], ['completed', '任务已完成'], ['archived', '已归档'], ['deleted', '已删除'],
     ].map(([key, label]) => <button className="btn btn-quiet" type="button" key={key} aria-pressed={status === key} onClick={() => { setStatus(key); setCursor(undefined); setPrevious([]); }}>{label}</button>)}</div></div>
+    {scope === 'conversations' && status !== 'deleted' && rows.length ? <div className="conversation-directory-filters conversation-directory-batch">
+      <button className="btn btn-quiet" type="button" aria-pressed={selecting} onClick={() => { setSelecting(value => !value); setSelectedSessions(new Set()); }}>{selecting ? '取消选择' : '批量选择'}</button>
+      {selecting ? <><label className="navigation-directory-select-all"><input type="checkbox" checked={allPageSelected} onChange={() => setSelectedSessions(allPageSelected ? new Set() : new Set(selectableRows.map(item => item.session_id)))} />全选本页</label><button className="btn btn-danger" type="button" disabled={batchBusy || !selectedSessions.size} onClick={() => void deleteSelected()}><Trash2 size={14} aria-hidden="true" />删除选中{selectedSessions.size ? ` (${selectedSessions.size})` : ''}</button></> : null}
+    </div> : null}
     {status === 'completed' && completed.length ? <div className="conversation-directory-filters">
       {archivePlan ? <>
         <span role="status">本页可归档 {archivePlan.eligible.length} 个，保留 {archivePlan.protected.length} 个。</span>
@@ -157,9 +225,17 @@ export function ConversationHistoryDirectory({ projectId, title = '全部会话'
     {archiveNotice ? <p role="status">{archiveNotice}</p> : null}
     <div className="navigation-directory-list" aria-busy={loading || filtering}>
       {loading || filtering ? <p role="status">正在读取会话…</p> : error ? <p role="alert">{error}<button className="btn" onClick={() => setRetry(value => value + 1)}>重试</button></p>
-        : rows.length ? rows.map(session => <button type="button" className="navigation-directory-item" key={session.session_id}
-          onClick={() => { onClose(); onSelect({ session, summary: page?.summaries[session.session_id], fromProject: Boolean(projectId) }); }}>
-          <strong>{page?.summaries[session.session_id]?.title || '新对话'}</strong><small>{session.workspace_ref}</small></button>) : <p>本页没有匹配的会话。</p>}
+        : rows.length ? rows.map(session => {
+          const active = selecting && status !== 'deleted';
+          const checked = selectedSessions.has(session.session_id);
+          return <div className="navigation-directory-row" data-selected={checked} key={session.session_id}>
+            {active ? <input type="checkbox" aria-label={`选择 ${page?.summaries[session.session_id]?.title || '新对话'}`} checked={checked} onChange={() => toggleSelected(session.session_id)} /> : null}
+            <button type="button" className="navigation-directory-item" onClick={() => {
+              if (active) { toggleSelected(session.session_id); return; }
+              onClose(); onSelect({ session, summary: page?.summaries[session.session_id], fromProject: Boolean(projectId) });
+            }}><strong>{page?.summaries[session.session_id]?.title || '新对话'}</strong><small>{session.workspace_ref}</small></button>
+          </div>;
+        }) : <p>本页没有匹配的会话。</p>}
     </div>
     <footer><span>第 {previous.length + 1} 页{page ? ` · 共 ${page.total} 个会话` : ''}</span><div>
       <button className="btn" disabled={loading || filtering || !previous.length} onClick={() => { setCursor(previous[previous.length - 1]); setPrevious(value => value.slice(0, -1)); }}>上一页</button>

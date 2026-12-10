@@ -355,6 +355,7 @@ try {
   await page.getByText(/连接中断，新对话尚未打开|连接中断，首条消息可能已发送/).waitFor();
   assert.equal(await executorTrigger(page).getAttribute('aria-disabled'), 'true');
   assert.equal(await input.isEnabled(), true);
+  await page.getByRole('button', {name:'结束等待', exact:true}).waitFor();
   await page.getByRole('button', { name: '刷新状态' }).click();
   await page.getByText('暂未查到原会话，草稿已保留。', {exact:true}).waitFor();
   await page.getByRole('button', {name:'结束等待', exact:true}).waitFor();

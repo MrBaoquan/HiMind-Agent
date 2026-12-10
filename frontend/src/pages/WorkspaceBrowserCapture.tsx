@@ -1,4 +1,4 @@
-import { Camera, MousePointer2, ScanLine } from 'lucide-react';
+import { Camera, MousePointer2, ScanLine, X } from 'lucide-react';
 import { useId, useRef, useState, type PointerEvent } from 'react';
 import { ModalSurface } from '../components/ModalSurface';
 import type { BrowserPosition, WebComment } from './conversationReviewComments';
@@ -74,7 +74,7 @@ export function WorkspaceBrowserCapture({ capture, onClose, onElement, onAttach,
   }
 
   return <ModalSurface className="conversation-browser-capture" titleId={heading} onClose={onClose}>
-    <header><h3 id={heading}>网页批注</h3><button type="button" className="btn" onClick={onClose}>关闭</button></header>
+    <header><h3 id={heading}>网页批注</h3><button type="button" className="btn btn-icon" aria-label="关闭" title="关闭" onClick={onClose}><X size={16} aria-hidden="true" /></button></header>
     <p className="conversation-browser-capture-address" title={capture.url}>{capture.url}</p>
     <div role="group" aria-label="标注方式" className="conversation-browser-capture-options">
       <button type="button" className="btn" aria-pressed={mode === 'viewport'} onClick={() => choose('viewport')}><Camera size={14} />可视区</button>

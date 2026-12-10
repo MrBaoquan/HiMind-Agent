@@ -1,4 +1,4 @@
-import { ArrowRight, CheckCircle2, CircleAlert, ClipboardCheck, Clock3, MessageCircle, ShieldCheck, Workflow, XCircle } from 'lucide-react';
+import { ArrowRight, CheckCircle2, CircleAlert, ClipboardCheck, Clock3, MessageCircle, RefreshCw, ShieldCheck, Workflow, XCircle } from 'lucide-react';
 import { EmptyState, PageHeader, Pill } from '../components/Common';
 import type { ApprovalItem, WorkflowCenterSnapshot } from '../services/agentApi';
 import { executionTodoId, type MissionTodo } from './taskCenterModel';
@@ -110,7 +110,7 @@ export function InboxPage({ approvals: allApprovals, workflowRuns: allWorkflowRu
     <div className="inbox-page">
       <PageHeader
         title="收件箱"
-        actions={<div className="page-header-actions">{view === 'actions' ? <button type="button" className="btn" onClick={onOpenApprovalHistory}><ClipboardCheck size={14} />审批记录</button> : null}<button className="btn" onClick={onRefresh}>刷新</button></div>}
+        actions={<div className="page-header-actions inbox-header-actions">{view === 'actions' ? <button type="button" className="btn" onClick={onOpenApprovalHistory}><ClipboardCheck size={14} />审批记录</button> : null}<button type="button" className="btn btn-icon" title="刷新" aria-label="刷新" onClick={onRefresh}><RefreshCw size={15} aria-hidden="true" /></button></div>}
       />
       {imInbox ? <div className="inbox-views" role="group" aria-label="收件箱视图">
         <button type="button" className="btn" aria-pressed={view === 'messages'} onClick={() => onViewChange?.('messages')}>消息</button>

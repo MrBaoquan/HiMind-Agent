@@ -3,6 +3,7 @@ import { BusyIndicator } from '../components/BusyIndicator';
 import { agentApi, type MissionEvent, type MissionView } from '../services/agentApi';
 import { formatError } from '../types';
 import { CollaborationDialog } from './CollaborationDialog';
+import { X } from 'lucide-react';
 import { clearNativeDisposition, nativeDispositionReceipt, pendingNativeDisposition, retainNativeDisposition, reviewedNativeAttempt, nativeObservationLabel, type NativeDispositionRequest, type NativeExecutorEvent, type NativeExecutorEvents } from '../services/missionNativeAttempt';
 import './MissionNativeAttemptDialog.css';
 
@@ -109,7 +110,7 @@ export function MissionNativeAttemptDialog({ mission, onClose, onUpdated }: {
 
   return <CollaborationDialog titleId="native-attempt-title" onClose={() => { if (!busy) onClose(); }}>
     <section className="collaboration-create-dialog native-attempt-dialog">
-      <header><div><h2 id="native-attempt-title">审阅未知执行</h2><p>原生记录只供核对，不证明命令仍在运行或已经停止。</p></div><button type="button" className="btn" disabled={Boolean(busy)} onClick={onClose}>关闭</button></header>
+      <header><div><h2 id="native-attempt-title">审阅未知执行</h2><p>原生记录只供核对，不证明命令仍在运行或已经停止。</p></div><button type="button" className="btn btn-icon" aria-label="关闭" title="关闭" disabled={Boolean(busy)} onClick={onClose}><X size={16} aria-hidden="true" /></button></header>
       {busy ? <p role="status"><BusyIndicator size={16}/>{busy === 'submit' ? '等待正式审批及处置回执' : '正在读取原生记录'}</p> : null}
       {receipt ? <section className="native-attempt-receipt" role="status"><h3>{receipt.event_type === 'mission_attempt_takeover_recorded' ? '已登记人工接管' : '已放弃后续编排'}</h3>{receipt.event_type === 'mission_attempt_takeover_recorded' ? <p>后续编排已暂停，等待人工核对。</p> : null}<p>执行回执仍未知；原生停止与业务完成未证实，工作区占用保留。</p><p>收据：<code>{receipt.event_id}</code></p><time dateTime={receipt.occurred_at}>{new Date(receipt.occurred_at).toLocaleString()}</time></section> : <>
         {read ? <>

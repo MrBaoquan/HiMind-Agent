@@ -28,6 +28,15 @@ try {
   await page.getByRole('button', { name: /交付插件 002/ }).waitFor(); await filter('能力状态').selectOption('attention'); assert.equal(await page.locator('.capability-library-list article').count(), 1);
   await filter('能力状态').selectOption(''); await filter('能力来源').selectOption('development'); assert.equal(await page.locator('.capability-library-list article').count(), 1);
   await filter('能力来源').selectOption(''); await filter('能力类型').selectOption('');
+  await page.locator('.main-content').evaluate(node => { node.scrollTop = 600; });
+  await page.waitForTimeout(50);
+  const stickyFilters = await page.evaluate(() => {
+    const main = document.querySelector('.main-content').getBoundingClientRect();
+    const filters = document.querySelector('.capability-library-filters');
+    return { position: getComputedStyle(filters).position, top: filters.getBoundingClientRect().top, mainTop: main.top };
+  });
+  assert.equal(stickyFilters.position, 'sticky'); assert.ok(stickyFilters.top >= stickyFilters.mainTop && stickyFilters.top - stickyFilters.mainTop <= 24, JSON.stringify(stickyFilters));
+  await page.locator('.main-content').evaluate(node => { node.scrollTop = 0; });
   checks.push('all-real-types-unknown-policy-source-independent-status-and-source-filters-read-only-acquisition');
 
   await page.getByRole('button', { name: '下一页', exact: true }).click(); await page.getByText('第 2 / 2 页', { exact: true }).waitFor();

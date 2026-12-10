@@ -20,9 +20,12 @@
 }
 
 .task-list-heading {
+  min-width: 0;
+  align-items: center;
   justify-content: space-between;
-  padding: 6px 12px;
+  padding: 8px 12px 4px;
 }
+.task-list-heading h1 { margin: 0; font-size: 13px; font-weight: 650; letter-spacing: -.01em; }
 
 .product-nav-drawer .task-list-heading h1 {
   position: absolute;
@@ -34,40 +37,44 @@
 
 .task-list-actions {
   display: flex;
-  gap: 4px;
+  gap: 6px;
   margin-inline-start: auto;
   align-items: center;
 }
 
 .task-list-actions .btn,
 .task-list-search summary.btn {
-  width: 36px;
-  min-height: 36px;
+  width: 34px;
+  min-height: 34px;
   padding: 0;
   display: grid;
   place-items: center;
 }
 
 .task-list-actions .task-list-create {
-  color: var(--primary);
-  background: var(--primary-soft);
+  border-color: var(--primary);
+  color: var(--on-primary, #fff);
+  background: var(--primary);
+  box-shadow: 0 1px 2px color-mix(in srgb, var(--primary) 22%, transparent);
 }
 
 .task-list-actions .task-list-create:hover {
-  border-color: var(--primary);
+  border-color: var(--primary-hover, var(--primary));
+  color: var(--on-primary, #fff);
+  background: var(--primary-hover, var(--primary));
 }
 
 .task-list-search {
   display: grid;
-  grid-template-columns: minmax(56px, 1fr) minmax(74px, auto) 36px;
-  gap: 4px;
+  grid-template-columns: minmax(0, 1fr) minmax(84px, 104px) 34px;
+  gap: 6px;
   align-items: center;
-  margin-inline: 12px;
+  margin: 4px 12px 10px;
   position: relative;
 }
 
 .task-list-search .task-center-search {
-  height: 36px;
+  height: 34px;
   width: auto;
   min-width: 0;
   min-height: 0;
@@ -75,18 +82,17 @@
 }
 
 .task-list-search select {
+  width: 100%;
   min-width: 0;
   max-width: 100%;
-  padding: 4px;
-  min-height: 36px;
+  padding: 4px 8px;
+  min-height: 34px;
   border: 1px solid var(--control-border);
   border-radius: var(--radius-control);
   background: var(--surface);
   color: var(--text);
   font: inherit;
 }
-
-.task-list-search > select { max-width: 104px; }
 .task-list-search summary { position: relative; }
 .task-list-search summary::-webkit-details-marker { display: none; }
 
@@ -132,6 +138,7 @@
 
 .task-center-history .task-center-row:has([aria-current="true"]) {
   background: var(--neutral-soft);
+  box-shadow: inset 2px 0 0 var(--primary);
 }
 
 .task-center-history .task-title-link:focus-visible,
@@ -142,10 +149,11 @@
 
 .task-center-history .mission-task-entry .mission-list-link {
   display: grid;
-  gap: var(--space-1);
+  align-content: center;
+  gap: 5px;
   width: 100%;
-  min-height: 44px;
-  padding: var(--space-2) var(--space-3);
+  min-height: 72px;
+  padding: 10px 12px;
   border-radius: var(--radius-control);
   font-weight: inherit;
   text-decoration: none;
@@ -155,6 +163,7 @@
   display: block;
   overflow: hidden;
   text-overflow: ellipsis;
+  white-space: nowrap;
   font-weight: 600;
 }
 

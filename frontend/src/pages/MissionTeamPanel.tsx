@@ -314,7 +314,7 @@ export function CreateMissionDialog({ onClose, onCreated }: { onClose: () => voi
   return (
     <CollaborationDialog titleId="mission-create-title" onClose={onClose}>
       <section className="collaboration-create-dialog">
-        <header><div><span>新建协作任务</span><h2 id="mission-create-title">创建协作任务</h2></div><button type="button" className="btn" onClick={onClose}>关闭</button></header>
+        <header><div><span>新建协作任务</span><h2 id="mission-create-title">创建协作任务</h2></div><button type="button" className="btn btn-icon" aria-label="关闭" title="关闭" onClick={onClose}><X size={16} aria-hidden="true" /></button></header>
         <div className="collaboration-create-fields">
           <label><span>需求描述 *</span><textarea required value={objective} onChange={event => setObjective(event.target.value)} placeholder="描述要完成的工作、预期结果和约束" /></label>
           <p className="muted">默认根据需求自动组队，创建后可调整专家、执行器、服务与模型。</p>
@@ -1180,7 +1180,7 @@ function MissionBudgetExtensionDialog({ mission, events, historyComplete, now, r
 
   return <CollaborationDialog titleId="mission-budget-title" onClose={onClose}>
     <section className="collaboration-create-dialog collaboration-budget-dialog">
-      <header><div><span>{missionWait(mission)?.reason === 'budget_exhausted' ? '预算已用尽' : '主动调整本任务预算'}</span><h2 id="mission-budget-title">{legacyOverrideCandidate ? '补充核验时限' : '增加预算并继续'}</h2></div><button type="button" className="btn" onClick={onClose}>关闭</button></header>
+      <header><div><span>{missionWait(mission)?.reason === 'budget_exhausted' ? '预算已用尽' : '主动调整本任务预算'}</span><h2 id="mission-budget-title">{legacyOverrideCandidate ? '补充核验时限' : '增加预算并继续'}</h2></div><button type="button" className="btn btn-icon" aria-label="关闭" title="关闭" onClick={onClose}><X size={16} aria-hidden="true" /></button></header>
       <p className="mission-budget-reason">{reason || '仅追加所填额度；系统复核限制与环境，可能仍需等待。'}</p>
       <MissionBudgetSummary mission={mission} events={events} historyComplete={historyComplete} now={now}/>
       {saved ? <p role="status">有待确认的增额申请，可用原参数重试。<br />改参数会新增额度，请先刷新核对上次结果。</p> : null}
@@ -1332,7 +1332,7 @@ function CollaborationAssignmentDialog({ mission, onClose, onAssigned }: { missi
       <section className="collaboration-create-dialog collaboration-assignment-dialog" aria-labelledby="mission-assignment-title" aria-busy={reloading}>
         <header>
           <div><span>需求对应的协作职责</span><h2 id="mission-assignment-title">选择协作专家</h2><small>{options ? `${options.workflow_id}@${options.workflow_version}` : reloading ? '正在读取职责与推荐' : '职责目录未就绪'}</small></div>
-          <button type="button" className="btn" onClick={onClose}>关闭</button>
+          <button type="button" className="btn btn-icon" aria-label="关闭" title="关闭" onClick={onClose}><X size={16} aria-hidden="true" /></button>
         </header>
         <p>核对执行配置，也可为职责选择专门专家。</p>
         {options?.recommendation_warnings?.length ? <div role="status"><strong>推荐说明与局限</strong><ul>{options.recommendation_warnings.map((warning, index) => <li key={index}>{warning}</li>)}</ul></div> : null}

@@ -37,6 +37,7 @@ try {
     await message.waitFor();await page.locator('#shell-sidebar [data-session-row="managed:workspace-preview"]').first().waitFor();
     const list=page.locator('.conversation-history-rows');
     const sections=await list.locator(':scope > details > summary').allTextContents();assert.match(sections[0],/置顶/);assert.match(sections[1],/最近/);
+    const pinnedRow=list.locator('.conversation-session-item[data-pinned="true"]').first();await page.mouse.move(0,0);assert.ok(Number(await pinnedRow.locator('.conversation-session-pin').evaluate(node=>getComputedStyle(node).opacity))<0.05,'pin action stays hidden until row hover');await pinnedRow.hover();await page.waitForTimeout(160);assert.ok(Number(await pinnedRow.locator('.conversation-session-pin').evaluate(node=>getComputedStyle(node).opacity))>0.8,'pin action appears on row hover');
     const projectCapacity = Number(await page.locator('.conversation-projects').getAttribute('data-project-capacity'));
     assert.ok(projectCapacity >= 6 && projectCapacity <= 24);
     const initialProjects=await page.locator('.conversation-project-toggle').count();

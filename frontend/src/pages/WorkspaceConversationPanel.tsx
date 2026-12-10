@@ -2871,7 +2871,8 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
     return () => { disposed = true; window.clearTimeout(timer); window.removeEventListener('online', online); };
   }, [automaticReceipt?.request_id, active, busy, projectId]);
   function stopWaitingForCreate(request: Pending) {
-    if (busy || unresolvedCreate !== request.request_id) return;
+    const legacyCreate = request.operation === 'create' && !request.hostFirstSend;
+    if (busy || (unresolvedCreate !== request.request_id && !legacyCreate)) return;
     keepForRecovery(request, false);
     setUnresolvedCreate(undefined);
     setIssue(null);
@@ -4610,7 +4611,7 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
         : work?.rawStatus === 'turn.failed' ? 'failed' : endedWithUnread ? 'unread' : '';
       const stateLabel = rowState === 'unread' ? '未读结果' : rowState ? work?.statusLabel : undefined;
       return <div key={session.session_id} className="conversation-session-item"
-      data-selected={Boolean(isSelected)} data-menu-open={menuSession?.session_id === session.session_id}>
+      data-selected={Boolean(isSelected)} data-pinned={Boolean(summary?.pinned)} data-menu-open={menuSession?.session_id === session.session_id}>
       <button type="button" className="conversation-session-link" data-session-row={session.session_id} aria-pressed={Boolean(isSelected)}
         disabled={Boolean(busy && busy !== '发送消息')} onClick={() => { setRowMenu(null); if (openHistorySession(selection) && !historyCanDock) closeHistory(); }}
         onPointerEnter={canPrefetch ? event => {
@@ -4641,6 +4642,12 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
         </strong>
         <span className="sr-only">{project ? `${project} · ` : ''}{timeLabel(summary?.updated_at)} {providerName(session.runtime_provider)}{summary?.pinned ? ' · 已置顶' : ''}{stateLabel ? ` · ${stateLabel}` : ''}</span>
       </button>
+      {!summary?.deleted ? <button type="button" className="conversation-session-pin" disabled={Boolean(busy)}
+        aria-label={`${summary?.pinned ? '取消置顶' : '置顶'} · ${title}`} aria-pressed={Boolean(summary?.pinned)}
+        title={summary?.pinned ? '取消置顶' : '置顶'} onClick={event => {
+          actionOrigin.current = event.currentTarget;
+          void organize(session, { pinned: !summary?.pinned });
+        }}><Pin size={13} fill={summary?.pinned ? 'currentColor' : 'none'} aria-hidden="true" /></button> : null}
       <button type="button" className="conversation-session-more" aria-label={`对话操作 · ${title}`} title="对话操作"
         aria-haspopup="menu" aria-expanded={menuSession?.session_id === session.session_id} disabled={Boolean(busy)}
         onClick={event => rowMenu?.trigger === event.currentTarget ? setRowMenu(null) : openRowMenu(selection, event.currentTarget)}>
@@ -4717,7 +4724,8 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
           {query ? renderSessionRows(globalHistory, directoryCatalog, 'global') : <details className="workspace-conversations-list-section" {...historySectionProps(historyStatus)}>
             <summary><span>{historyStatusLabel}</span><ChevronDown size={13} aria-hidden="true" /></summary>
             {renderSessionRows(shownRecent, directoryCatalog, 'global')}
-            {navigationSections ? <button type="button" className="conversation-project-more" onClick={() => setHistoryDirectory(true)}>查看全部会话</button> : null}
+            {navigationSections && (globalPinned.length || globalHistory.length || directoryCatalog?.next_cursor)
+              ? <button type="button" className="conversation-project-more" onClick={() => setHistoryDirectory(true)}>查看全部会话</button> : null}
             {directory.catalog && !globalHistory.length && !directory.catalog.next_cursor ? <p>{emptyHistory}</p> : null}
             {directory.catalog?.next_cursor && !navigationSections ? <button type="button" className="conversation-project-more" disabled={directory.loading} onClick={directory.more}>更多对话</button> : null}
           </details>}
@@ -4871,7 +4879,7 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
     {pendingCreate && !selected && pendingCreate.request_id !== transportRequest?.request_id ? <div className="workspace-conversations-pending">
       <span>{pendingCreate.hostFirstSend ? '连接中断，首条消息可能已发送。' : '连接中断，新对话尚未打开。'}</span>
       <button className="btn" type="button" disabled={Boolean(busy)} onClick={() => void reconcilePending(pendingCreate)}>刷新状态</button>
-      {unresolvedCreate === pendingCreate.request_id ? <button className="btn" type="button" disabled={Boolean(busy)}
+      {!pendingCreate.hostFirstSend || unresolvedCreate === pendingCreate.request_id ? <button className="btn" type="button" disabled={Boolean(busy)}
         onClick={() => stopWaitingForCreate(pendingCreate)}>结束等待</button> : null}
     </div> : null}
     <div className={`workspace-conversations-body${historyDocked ? '' : ' is-single-pane'}${historyOverlay ? ' has-history-overlay' : ''}`}

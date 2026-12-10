@@ -33,6 +33,11 @@ try {
  await page.goto('http://127.0.0.1:'+address.port+'/scripts/fixtures/task-center.html');
  const rows=page.locator('[data-task-id]');
  await rows.first().waitFor();
+ const taskControlMetrics=await page.locator('.task-list-search').evaluate(node=>{const controls=[node.querySelector('.task-center-search'),node.querySelector('select'),node.querySelector('summary')];const rect=node.getBoundingClientRect();const heights=controls.map(control=>control?.getBoundingClientRect().height||0);return{heights,overflow:controls.some(control=>{const box=control?.getBoundingClientRect();return !box||box.left<rect.left-1||box.right>rect.right+1})}});
+ assert.equal(taskControlMetrics.overflow,false);
+ assert.equal(new Set(taskControlMetrics.heights.map(value=>Math.round(value))).size,1);
+ assert.ok(taskControlMetrics.heights.every(value=>value>=33&&value<=35));
+ assert.notEqual(await page.getByRole('button',{name:'新建协作任务',exact:true}).evaluate(node=>getComputedStyle(node).backgroundColor),'rgba(0, 0, 0, 0)');
  assert.equal(await rows.count(),38);
  assert.equal(await page.locator('[data-task-id="activity:mission-run"]').count(),0);
  assert.equal(await page.locator('[data-task-id="activity:report-child"]').count(),0);

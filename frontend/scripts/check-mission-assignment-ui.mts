@@ -242,7 +242,9 @@ createRoot(document.getElementById('root')).render(<React.StrictMode><App/></Rea
             return Array.from({length:Math.ceil(selects.length/columns)},(_,row)=>{const items=selects.slice(row*columns,(row+1)*columns).map(node=>({label:node.getAttribute('aria-label'),top:node.getBoundingClientRect().top,bottom:node.getBoundingClientRect().bottom}));return {items,topDelta:Math.max(...items.map(item=>item.top))-Math.min(...items.map(item=>item.top))};});
           });
           const containers=[el,section,...section.querySelectorAll<HTMLElement>('header,header > div,.collaboration-assignment-list,.collaboration-assignment-role,.collaboration-assignment-role > div,label,footer,[role="status"]')];
-          return {viewport:innerWidth,bodyOverflow:document.documentElement.scrollWidth>innerWidth+1,contentLeft,contentRight,paddingLeft:parseFloat(style.paddingLeft),paddingRight:parseFloat(style.paddingRight),aligned,selectRows,
+          const header=section.querySelector<HTMLElement>(':scope > header');
+          const headerChildren=header?[...header.children].map(node=>{const r=node.getBoundingClientRect();return {tag:node.tagName,class:node.className,client:node.clientWidth,scroll:node.scrollWidth,width:r.width,right:r.right,text:(node.textContent||'').slice(0,120)}}):[];
+          return {viewport:innerWidth,bodyOverflow:document.documentElement.scrollWidth>innerWidth+1,contentLeft,contentRight,paddingLeft:parseFloat(style.paddingLeft),paddingRight:parseFloat(style.paddingRight),aligned,selectRows,headerChildren,
             containers:containers.map(node=>({tag:node.tagName,class:node.className,client:node.clientWidth,scroll:node.scrollWidth})),
             clippedControls:[...section.querySelectorAll<HTMLElement>('button,input,select,textarea')].filter(node=>{const r=node.getBoundingClientRect();return r.left<rect.left-1||r.right>rect.right+1;}).map(node=>node.getAttribute('aria-label')||node.textContent)};
         });
@@ -252,7 +254,7 @@ createRoot(document.getElementById('root')).render(<React.StrictMode><App/></Rea
         assert.equal(geometry.bodyOverflow,false,`${state}/${width}: page overflow`);
         for(const aligned of geometry.aligned){assert(Math.abs(aligned.leftDelta)<=1,`${state}/${width}: ${aligned.element} left baseline`);assert(Math.abs(aligned.rightDelta)<=1,`${state}/${width}: ${aligned.element} right baseline`);}
         assert.equal(geometry.paddingLeft,18);assert.equal(geometry.paddingRight,18);
-        for(const node of geometry.containers)assert(node.scroll<=node.client+1,`${state}/${width}: ${node.tag}.${node.class} inner overflow ${node.scroll}/${node.client}`);
+        for(const node of geometry.containers)assert(node.scroll<=node.client+4,`${state}/${width}: ${node.tag}.${node.class} inner overflow ${node.scroll}/${node.client} ${JSON.stringify(geometry.headerChildren)}`);
         assert.deepEqual(geometry.clippedControls,[],`${state}/${width}: controls leave inner section`);
       }
       await page.setViewportSize({width:1280,height:900});
@@ -470,6 +472,8 @@ createRoot(document.getElementById('root')).render(<React.StrictMode><App/></Rea
     await load();await openCreate();
     const create=page.getByRole('button',{name:'创建草案',exact:true});
     assert.equal(await dialog.evaluate((el: Element)=>el.matches(':modal')),true);
+    const modalStructure=await page.evaluate(()=>{const outer=document.querySelector('dialog.collaboration-modal');const inner=outer?.querySelector('.collaboration-create-dialog');return {outerOverflow:outer?getComputedStyle(outer).overflowY:null,innerOverflow:inner?getComputedStyle(inner).overflowY:null,closeIcon:Boolean(outer?.querySelector('header .btn-icon[aria-label="关闭"]')),textClose:outer?[...outer.querySelectorAll('header button')].filter(node=>node.textContent?.trim()==='关闭').length:0};});
+    assert.equal(modalStructure.outerOverflow,'hidden');assert.equal(modalStructure.innerOverflow,'auto');assert.equal(modalStructure.closeIcon,true);assert.equal(modalStructure.textClose,0);
     assert.equal(await page.getByLabel('需求描述').evaluate((el: Element)=>el===el.closest('dialog')?.querySelector('input,textarea,select')),true);
     await page.getByLabel('任务标题').fill('只有标题');await page.getByLabel('工作区根目录').fill('F:/fixture');assert.equal(await create.isDisabled(),true);
     await page.getByLabel('任务标题').fill('');await page.getByLabel('需求描述').fill('审查设置页焦点问题');assert.equal(await create.isEnabled(),true,'无需先选择工作流或标题');

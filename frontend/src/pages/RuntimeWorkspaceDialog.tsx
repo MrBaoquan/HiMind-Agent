@@ -3,6 +3,7 @@ import { BusyIndicator } from '../components/BusyIndicator';
 import { agentApi, type MissionView, type RuntimeWorkspaceDiagnosis } from '../services/agentApi';
 import { formatError } from '../types';
 import { CollaborationDialog } from './CollaborationDialog';
+import { X } from 'lucide-react';
 
 export function RuntimeWorkspaceDialog({ mission, onClose, onResolved }: {
   mission: MissionView; onClose: () => void; onResolved: (mission: MissionView) => void;
@@ -43,7 +44,7 @@ export function RuntimeWorkspaceDialog({ mission, onClose, onResolved }: {
 
   if (retired) return <CollaborationDialog titleId="runtime-workspace-title" onClose={onClose}>
     <section className="collaboration-create-dialog runtime-workspace-dialog">
-      <header><h2 id="runtime-workspace-title">执行器已退役</h2><button className="btn" onClick={onClose}>关闭</button></header>
+      <header><h2 id="runtime-workspace-title">执行器已退役</h2><button className="btn btn-icon" aria-label="关闭" title="关闭" onClick={onClose}><X size={16} aria-hidden="true" /></button></header>
       <p role="note">历史记录保留；请改用外部执行器并确认新计划。</p>
       <p className="task-evidence-path">{mission.workspace.root}</p>
     </section>
