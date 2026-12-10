@@ -431,6 +431,7 @@ pub(crate) fn run_tauri_app(options: Options) -> Result<(), Box<dyn std::error::
             super::commands::set_environment_root,
             super::commands::migrate_environment_root,
             super::commands::cleanup_agent_drafts,
+            super::commands::cleanup_agent_development_versions,
             super::commands::cleanup_agent_versions,
             super::commands::cleanup_agent_cache,
             super::commands::pick_storage_location,

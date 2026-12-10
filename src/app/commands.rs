@@ -1884,6 +1884,24 @@ pub(crate) async fn cleanup_agent_versions(
 }
 
 #[tauri::command]
+pub(crate) async fn cleanup_agent_development_versions(
+    state: State<'_, AgentState>,
+    keep: Option<u32>,
+) -> Result<serde_json::Value, String> {
+    let keep =
+        keep.unwrap_or(crate::app::storage::DEVELOPMENT_VERSION_KEEP_DEFAULT as u32) as usize;
+    let report = tauri::async_runtime::spawn_blocking(move || {
+        crate::app::storage::cleanup_development_versions(keep).map_err(|error| error.to_string())
+    })
+    .await
+    .map_err(|error| error.to_string())??;
+    log_storage_cleanup(&state, "拓展开发版本槽", &report);
+    Ok(
+        json!({ "report": report.report, "removed": report.removed, "freed_bytes": report.freed_bytes, "failures": report.failures }),
+    )
+}
+
+#[tauri::command]
 pub(crate) async fn cleanup_agent_cache(
     state: State<'_, AgentState>,
 ) -> Result<serde_json::Value, String> {

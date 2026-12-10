@@ -172,9 +172,11 @@ export function StoragePage() {
     try {
       const result = option.key === 'drafts'
         ? await agentApi.cleanupDrafts(keep)
-        : option.key === 'versions'
-          ? await agentApi.cleanupVersions()
-          : await agentApi.cleanupCache();
+        : option.key === 'development-versions'
+          ? await agentApi.cleanupDevelopmentVersions(keep)
+          : option.key === 'versions'
+            ? await agentApi.cleanupVersions()
+            : await agentApi.cleanupCache();
       if (!alive.current) return;
       cachedReport = result.report;
       setReport(result.report);
@@ -319,7 +321,7 @@ export function StoragePage() {
           <div className="setting-row storage-cleanup-row" key={option.key}>
             <div>
               <div className="label-text">{option.label}</div>
-              <div className="label-desc">{option.key === 'versions' ? '保留当前版本和上一版本。' : '只删 10 分钟内没有改动的内容。'}</div>
+              <div className="label-desc">{option.key === 'versions' ? '保留当前版本和上一版本。' : option.key === 'development-versions' ? '每个插件保留当前激活、上一版与最近几次激活。' : '只删 10 分钟内没有改动的内容。'}</div>
             </div>
             <div className="setting-control storage-cleanup-control">
               <CleanupButton option={option} busy={busy} onCleanup={runCleanup} />

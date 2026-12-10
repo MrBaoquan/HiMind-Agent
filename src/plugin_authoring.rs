@@ -389,7 +389,9 @@ pub(crate) fn test(plugin_id: &str, version: &str) -> Result<PluginDraft, Box<dy
         .into());
     }
     registry_snapshot.restore()?;
-    draft.development_path = Some(root);
+    // 测试副本只是从归档重新解包的一次性校验产物；保留指向 package/ 的开发路径，
+    // 让 `create_revision` 仍能复制工作区，同时不再多占一份完整构建（约 40+ MB）。
+    draft.development_path = Some(draft_version_root(plugin_id, version).join("package"));
     draft.tested_at = Some(now_stamp());
     draft.confirmed_at = None;
     draft.submitted_at = None;
@@ -411,6 +413,10 @@ pub(crate) fn test(plugin_id: &str, version: &str) -> Result<PluginDraft, Box<dy
     }));
     draft.updated_at = now_stamp();
     persist(&draft)?;
+    // `test-package/` 已经从归档重新解包校验过，报告与 `package/` 都还在；不保留它。
+    if root.exists() {
+        let _ = fs::remove_dir_all(&root);
+    }
     Ok(draft)
 }
 
@@ -815,6 +821,12 @@ fn activate_draft_with_paths(
     registry_snapshot.disarm();
     draft.development_path = Some(slot);
     draft.updated_at = now_stamp();
+    // 历史激活槽位没有别的回收路径会一直堆：激活成功后顺手清掉同一插件的旧槽位。
+    // 尽力而为，失败不影响激活结果；台账引用的槽位由 prune 内部保护。
+    let _ = crate::app::storage::prune_development_versions(
+        &draft.manifest.id,
+        crate::app::storage::DEVELOPMENT_VERSION_KEEP_DEFAULT,
+    );
     Ok(PluginActivationResult {
         draft,
         activation: receipt,
@@ -1006,11 +1018,41 @@ fn drafts_root() -> PathBuf {
     crate::store::paths::agent_home().join("plugin-drafts")
 }
 
-fn development_versions_root() -> PathBuf {
+pub(crate) fn development_versions_root() -> PathBuf {
     if let Some(root) = env::var_os("HIMIND_PLUGIN_DEVELOPMENT_VERSIONS_DIR") {
         return PathBuf::from(root);
     }
     crate::store::paths::agent_home().join("plugin-development-versions")
+}
+
+/// 存储清理必须保留的槽位：当前开发注册表指向的目录，加上激活台账里登记的
+/// `candidate_sha256` / `previous_sha256`。其余 SHA 槽位删掉不影响回滚。
+pub(crate) fn protected_development_slots() -> Vec<PathBuf> {
+    let mut slots: Vec<PathBuf> = crate::capability::plugin::development_plugin_entries()
+        .into_iter()
+        .map(|(_, path)| path)
+        .collect();
+    let root = development_versions_root();
+    let Ok(content) = fs::read_to_string(activation_store_path()) else {
+        return slots;
+    };
+    let Ok(value) = serde_json::from_str::<Value>(&content) else {
+        return slots;
+    };
+    let Some(activations) = value.get("activations").and_then(Value::as_object) else {
+        return slots;
+    };
+    for receipt in activations.values() {
+        let Some(plugin_id) = receipt.get("extension_id").and_then(Value::as_str) else {
+            continue;
+        };
+        for key in ["candidate_sha256", "previous_sha256"] {
+            if let Some(sha) = receipt.get(key).and_then(Value::as_str) {
+                slots.push(root.join(plugin_id).join(sha));
+            }
+        }
+    }
+    slots
 }
 
 fn activation_registry_path() -> PathBuf {

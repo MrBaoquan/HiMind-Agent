@@ -669,17 +669,29 @@ fn plugin_skips_directory(name: &str) -> bool {
         ".git"
             | ".github"
             | ".cache"
+            | ".acceptance"
+            | ".extension-state"
+            | ".himind"
+            | ".himind-artifacts"
+            | ".himind-media"
+            | ".himind-temp"
             | "__pycache__"
             | "node_modules"
             | "dist"
+            | "output"
             | "target"
             | "test-output"
+            | "test-results"
+            | "testdata"
     )
 }
 
 fn plugin_skips_file(name: &str) -> bool {
     let lower = name.to_ascii_lowercase();
-    if lower.ends_with(".go") {
+    if lower.ends_with(".go")
+        || lower == ".env"
+        || (lower.starts_with(".env.") && lower != ".env.example")
+    {
         return true;
     }
     if [
@@ -939,6 +951,18 @@ mod tests {
         let root = temp_root("himind-toolchain-plugin");
         let directory = root.join("plugins/demo");
         plugin_fixture(&directory);
+        for relative in [
+            ".himind-media/projects/demo/project.json",
+            ".himind-artifacts/render.mp4",
+            "ui/.extension-state/session.json",
+            "output/draft.mp4",
+            "testdata/fixture.mp4",
+            ".env.local",
+        ] {
+            let path = directory.join(relative);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, b"local only").unwrap();
+        }
         let output = root.join("out/demo.hmpkg");
 
         invoke(

@@ -4756,6 +4756,7 @@ export const agentApi = {
     validateWorkspaceRegistry: () => invoke<WorkspaceRegistryValidation>('validate_workspace_registry'),
 
     cleanupDrafts: (keep: number) => invoke<AgentStorageCleanupResult>('cleanup_agent_drafts', { keep }),
+    cleanupDevelopmentVersions: (keep: number) => invoke<AgentStorageCleanupResult>('cleanup_agent_development_versions', { keep }),
     cleanupVersions: () => invoke<AgentStorageCleanupResult>('cleanup_agent_versions'),
     cleanupCache: () => invoke<AgentStorageCleanupResult>('cleanup_agent_cache'),
     pickStorageLocation: () => invoke<{ canceled: true } | { canceled: false; path: string }>('pick_storage_location'),

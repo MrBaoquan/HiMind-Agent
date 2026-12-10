@@ -25,6 +25,9 @@ use std::time::{Duration, SystemTime};
 pub(crate) const DRAFT_KEEP_DEFAULT: usize = 2;
 /// 保留数上限：再多就不是「清理历史」而是「什么都不删」。
 pub(crate) const DRAFT_KEEP_MAX: usize = 5;
+/// `plugin-development-versions` 里每个插件默认额外保留的历史激活槽位数。
+/// 当前激活槽位与激活台账登记的 `previous_sha256` 不受这个数字影响，始终保留。
+pub(crate) const DEVELOPMENT_VERSION_KEEP_DEFAULT: usize = 1;
 /// 缓存与临时文件只删这么久没动过的：安装、解包可能正在写。
 const MIN_REBUILDABLE_AGE: Duration = Duration::from_secs(600);
 
@@ -120,6 +123,11 @@ pub(crate) fn report(keep: usize) -> Result<StorageReport, Box<dyn Error>> {
         ("plugins", "已安装拓展", "已安装的拓展内容"),
         ("plugin-data", "拓展运行数据", "拓展自己的运行数据"),
         ("plugin-drafts", "拓展开发草稿", "每个版本一份解包产物"),
+        (
+            "plugin-development-versions",
+            "拓展开发版本槽",
+            "每次激活一份完整构建，可清理历史",
+        ),
         ("skill-drafts", "技能开发草稿", "开发中的技能草稿"),
         ("workflow-drafts", "工作流开发草稿", "开发中的工作流草稿"),
         ("cache", "缓存", "可重建的解析与下载缓存"),
@@ -176,6 +184,7 @@ pub(crate) fn report(keep: usize) -> Result<StorageReport, Box<dyn Error>> {
 
     let drafts_path = root.join("plugin-drafts");
     let versions_path = install_root.join("versions");
+    let development_versions_path = crate::plugin_authoring::development_versions_root();
 
     Ok(StorageReport {
         profile,
@@ -192,6 +201,17 @@ pub(crate) fn report(keep: usize) -> Result<StorageReport, Box<dyn Error>> {
                 &drafts_path,
                 &format!("每个插件保留最近 {keep} 个版本"),
                 plan_drafts_in(&drafts_path, keep, &protected_draft_paths()),
+            ),
+            cleanup_option(
+                "development-versions",
+                "拓展开发版本槽",
+                &development_versions_path,
+                &format!("每个插件保留当前激活、上一版与最近 {keep} 个激活"),
+                plan_development_versions_in(
+                    &development_versions_path,
+                    keep,
+                    &crate::plugin_authoring::protected_development_slots(),
+                ),
             ),
             cleanup_option(
                 "versions",
@@ -230,7 +250,41 @@ pub(crate) fn cleanup_cache() -> Result<CleanupOutcome, Box<dyn Error>> {
     run(plan, DRAFT_KEEP_DEFAULT)
 }
 
+/// 清理 `plugin-development-versions` 里的历史激活槽位。
+pub(crate) fn cleanup_development_versions(keep: usize) -> Result<CleanupOutcome, Box<dyn Error>> {
+    let plan = plan_development_versions_in(
+        &crate::plugin_authoring::development_versions_root(),
+        keep,
+        &crate::plugin_authoring::protected_development_slots(),
+    )?;
+    run(plan, DRAFT_KEEP_DEFAULT)
+}
+
+/// 激活成功后顺手清掉同一插件的历史槽位，返回释放的字节数。
+///
+/// 尽力而为：删不掉的（被占用）留着，下次清理还会再试；激活结果不依赖这里是否成功。
+pub(crate) fn prune_development_versions(plugin_id: &str, keep: usize) -> u64 {
+    let plugin_dir = crate::plugin_authoring::development_versions_root().join(plugin_id);
+    let protected = crate::plugin_authoring::protected_development_slots();
+    let Ok(plan) = plan_development_slots_in(&plugin_dir, keep, &protected) else {
+        return 0;
+    };
+    let (_, freed, _) = remove_items(&plan);
+    freed
+}
+
 fn run(plan: CleanupPlan, keep: usize) -> Result<CleanupOutcome, Box<dyn Error>> {
+    let (removed, freed_bytes, failures) = remove_items(&plan);
+    Ok(CleanupOutcome {
+        removed,
+        freed_bytes,
+        failures,
+        report: report(keep)?,
+    })
+}
+
+/// 逐项删除，删除失败只记录原因不中断：一处被占用不该让整次清理失败。
+fn remove_items(plan: &CleanupPlan) -> (usize, u64, Vec<String>) {
     let mut removed = 0;
     let mut freed_bytes = 0_u64;
     let mut failures = Vec::new();
@@ -248,12 +302,7 @@ fn run(plan: CleanupPlan, keep: usize) -> Result<CleanupOutcome, Box<dyn Error>>
             Err(error) => failures.push(format!("{}：{error}", path.display())),
         }
     }
-    Ok(CleanupOutcome {
-        removed,
-        freed_bytes,
-        failures,
-        report: report(keep)?,
-    })
+    (removed, freed_bytes, failures)
 }
 
 fn clamp_keep(keep: usize) -> usize {
@@ -300,8 +349,22 @@ fn plan_drafts_in(
                 .then_with(|| version_key(&right.version).cmp(&version_key(&left.version)))
                 .then_with(|| right.version.cmp(&left.version))
         });
-        for candidate in versions.into_iter().skip(keep) {
+        for (index, candidate) in versions.into_iter().enumerate() {
             if is_protected(&candidate.path, protected) {
+                continue;
+            }
+            if index < keep {
+                // 保留下来的版本里还有一份冗余：`test-package` 只是测试时从归档重新
+                // 解包的一次性校验副本，激活会重新解包，删掉不影响使用。
+                let test_copy = candidate.path.join("test-package");
+                if test_copy.is_dir()
+                    && is_old_enough(&test_copy)
+                    && !draft_uses_test_package(&candidate.path)
+                {
+                    let bytes = path_size(&test_copy);
+                    let resolved = trusted.ensure_within(&test_copy, "清理候选测试副本")?;
+                    plan.items.push((resolved, bytes));
+                }
                 continue;
             }
             let resolved = trusted.ensure_within(&candidate.path, "清理历史草稿")?;
@@ -334,6 +397,22 @@ fn draft_updated_at(draft_json: &Path) -> u128 {
         .unwrap_or(0)
 }
 
+/// 旧草稿的 `development_path` 可能仍指向 `test-package`；删掉它会让
+/// `create_revision` 找不到工作区，所以这类草稿的测试副本必须保留。
+/// 读不到 `draft.json` 或解析失败时按「需要保留」处理（保守）。
+fn draft_uses_test_package(version_dir: &Path) -> bool {
+    let Ok(content) = fs::read_to_string(version_dir.join("draft.json")) else {
+        return true;
+    };
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(&content) else {
+        return true;
+    };
+    value
+        .get("development_path")
+        .and_then(|value| value.as_str())
+        .is_some_and(|path| path.replace('\\', "/").ends_with("test-package"))
+}
+
 /// 已登记为开发插件的目录：草稿被解包到 `<草稿版本>/package` 后登记，删掉就等于
 /// 把正在调试的插件从磁盘上抽走。这里连同它的祖先版本目录一起保护。
 fn protected_draft_paths() -> Vec<PathBuf> {
@@ -353,6 +432,62 @@ fn is_protected(candidate: &Path, protected: &[PathBuf]) -> bool {
 
 fn canonical_or_self(path: PathBuf) -> PathBuf {
     path.canonicalize().unwrap_or(path)
+}
+
+// ---------------------------------------------------------------------------
+// 拓展开发版本槽
+// ---------------------------------------------------------------------------
+
+/// `plugin-development-versions/<插件ID>/<候选SHA256>/`：每次激活把整份构建复制进来。
+/// 只有激活台账里登记的当前激活与 `previous_sha256` 会被回滚用到，其余都是历史。
+fn plan_development_versions_in(
+    root: &Path,
+    keep: usize,
+    protected: &[PathBuf],
+) -> Result<CleanupPlan, Box<dyn Error>> {
+    let mut plan = CleanupPlan::default();
+    if !root.is_dir() {
+        return Ok(plan);
+    }
+    for plugin in child_dirs(root) {
+        plan.items
+            .extend(plan_development_slots_in(&plugin, keep, protected)?.items);
+    }
+    Ok(plan)
+}
+
+fn plan_development_slots_in(
+    plugin_dir: &Path,
+    keep: usize,
+    protected: &[PathBuf],
+) -> Result<CleanupPlan, Box<dyn Error>> {
+    let mut plan = CleanupPlan::default();
+    if !plugin_dir.is_dir() {
+        return Ok(plan);
+    }
+    let trusted = TrustedRoot::new(plugin_dir)?;
+    let keep = keep.clamp(1, DRAFT_KEEP_MAX);
+    let mut slots: Vec<(PathBuf, SystemTime)> = child_dirs(plugin_dir)
+        .into_iter()
+        // `.staging-*` 是激活原子落盘的中间目录，不是历史版本。
+        .filter(|path| !file_name(path).starts_with('.'))
+        .filter_map(|path| {
+            fs::symlink_metadata(&path)
+                .ok()
+                .and_then(|meta| meta.modified().ok())
+                .map(|modified| (path, modified))
+        })
+        .collect();
+    slots.sort_by(|left, right| right.1.cmp(&left.1));
+    for (index, (path, _)) in slots.into_iter().enumerate() {
+        if index < keep || is_protected(&path, protected) {
+            continue;
+        }
+        let bytes = path_size(&path);
+        let resolved = trusted.ensure_within(&path, "清理拓展开发版本槽")?;
+        plan.items.push((resolved, bytes));
+    }
+    Ok(plan)
 }
 
 // ---------------------------------------------------------------------------
@@ -630,7 +765,9 @@ pub(crate) fn free_bytes(path: &Path) -> u64 {
 
 #[cfg(test)]
 mod tests {
-    use super::{clamp_keep, plan_drafts_in, plan_versions_in, DRAFT_KEEP_MAX};
+    use super::{
+        clamp_keep, plan_development_versions_in, plan_drafts_in, plan_versions_in, DRAFT_KEEP_MAX,
+    };
     use std::fs;
     use std::path::{Path, PathBuf};
     use std::time::{SystemTime, UNIX_EPOCH};
@@ -745,6 +882,58 @@ mod tests {
         assert_eq!(clamp_keep(0), 1);
         assert_eq!(clamp_keep(1), 1);
         assert_eq!(clamp_keep(9), DRAFT_KEEP_MAX);
+    }
+
+    fn write_slot(root: &Path, plugin: &str, sha: &str) {
+        let slot = root.join(plugin).join(sha);
+        fs::create_dir_all(&slot).unwrap();
+        fs::write(slot.join("plugin.json"), "{}").unwrap();
+    }
+
+    /// 开发版本槽：按最后激活时间保留最近 N 个；台账引用的当前激活永远保留。
+    #[test]
+    fn development_version_plan_keeps_active_and_recent() {
+        let root = scratch("dev-versions");
+        for sha in ["aaaa", "bbbb", "cccc", "dddd"] {
+            write_slot(&root, "com.example.plugin", sha);
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        let protected = vec![root.join("com.example.plugin/dddd")];
+        let plan = plan_development_versions_in(&root, 2, &protected).unwrap();
+        let mut removed = plan
+            .items
+            .iter()
+            .map(|(path, _)| path.file_name().unwrap().to_string_lossy().to_string())
+            .collect::<Vec<_>>();
+        removed.sort();
+        assert_eq!(removed, vec!["aaaa".to_string(), "bbbb".to_string()]);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// 激活中途的 `.staging-*` 目录正在写，不是历史版本。
+    #[test]
+    fn development_version_plan_ignores_staging_directories() {
+        let root = scratch("dev-versions-staging");
+        write_slot(&root, "com.example.plugin", ".staging-123");
+        let plan = plan_development_versions_in(&root, 1, &[]).unwrap();
+        assert!(plan.items.is_empty());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// 刚生成的 `test-package` 可能正被测试使用，只有超过冷却时间才回收。
+    #[test]
+    fn draft_plan_keeps_fresh_test_package() {
+        let root = scratch("drafts-test-package-fresh");
+        write_draft(&root, "com.example.plugin", "1.0.0", 300);
+        let test_copy = root.join("com.example.plugin/1.0.0/test-package");
+        fs::create_dir_all(&test_copy).unwrap();
+        fs::write(test_copy.join("plugin.json"), "{}").unwrap();
+        let plan = plan_drafts_in(&root, 1, &[]).unwrap();
+        assert!(
+            plan.items.is_empty(),
+            "刚写过的测试副本不能被清理，否则会打断正在跑的候选测试"
+        );
+        let _ = fs::remove_dir_all(&root);
     }
 
     /// 序列化契约：前端按 snake_case 读字段，改名会让面板静默显示 0。
