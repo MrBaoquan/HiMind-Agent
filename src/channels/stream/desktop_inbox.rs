@@ -182,16 +182,17 @@ pub(crate) fn outcomes() -> Result<Outcomes> {
             .push(&record.id);
     }
     let mut draft_sources = Vec::new();
-    for record in records
-        .values()
-        .filter(|record| record.contract.reply_drafts)
-    {
+    for record in records.values() {
         for route in &record.contract.scopes {
+            if !record.contract.reply_drafts && !route.account_mentions {
+                continue;
+            }
             for message in ledger.list_channel_stream_entries(&record.id, route, PAGE_SIZE)? {
                 if reply_drafts::projection(
                     &ledger,
                     &record.owner,
                     &record.contract.connector_id,
+                    &record.id,
                     route,
                     &message,
                 )?
@@ -205,17 +206,21 @@ pub(crate) fn outcomes() -> Result<Outcomes> {
             }
         }
     }
-    result.outcomes.extend(
-        ledger
-            .desktop_im_find(&scoped, &draft_sources)?
-            .into_iter()
-            .map(|message| MessageOutcome {
-                message,
-                pending: false,
-                reply: true,
-                work_item: false,
-            }),
-    );
+    let mut outcomes: HashMap<_, _> = ledger
+        .desktop_im_find(&scoped, &draft_sources)?
+        .into_iter()
+        .map(|message| {
+            (
+                message.row_id,
+                MessageOutcome {
+                    message,
+                    pending: false,
+                    reply: true,
+                    work_item: false,
+                },
+            )
+        })
+        .collect();
     for ids in by_owner.values() {
         let Some(record) = records.get(ids[0]) else {
             continue;
@@ -232,24 +237,31 @@ pub(crate) fn outcomes() -> Result<Outcomes> {
             .filter(|row| ids.contains(&row.source.subscription_id.as_str()))
             .collect();
         let sources: Vec<_> = rows.iter().map(|row| row.source.clone()).collect();
-        let mut messages: HashMap<_, _> = ledger
+        let messages: HashMap<_, _> = ledger
             .desktop_im_find(&scoped, &sources)?
             .into_iter()
             .map(|message| (message.request_id.clone(), message))
             .collect();
         for row in rows {
-            if let Some(message) = messages.remove(&row.source.request_id) {
-                if message.instance_id == row.source.subscription_id {
-                    result.outcomes.push(MessageOutcome {
-                        message,
-                        pending: row.pending && row.feedback_id.is_some(),
-                        reply: row.reply && row.feedback_id.is_some(),
-                        work_item: row.work_item_id.is_some(),
+            if let Some(message) = messages
+                .get(&row.source.request_id)
+                .filter(|message| message.instance_id == row.source.subscription_id)
+            {
+                let outcome = outcomes
+                    .entry(message.row_id)
+                    .or_insert_with(|| MessageOutcome {
+                        message: message.clone(),
+                        pending: false,
+                        reply: false,
+                        work_item: false,
                     });
-                }
+                outcome.pending |= row.pending && row.feedback_id.is_some();
+                outcome.reply |= row.reply && row.feedback_id.is_some();
+                outcome.work_item |= row.work_item_id.is_some();
             }
         }
     }
+    result.outcomes = outcomes.into_values().collect();
     result
         .outcomes
         .sort_by_key(|row| std::cmp::Reverse(row.message.row_id));
@@ -277,31 +289,46 @@ pub(crate) fn locate(
         .ok_or("CHANNEL_STREAM_MESSAGE_NOT_FOUND")?;
     let record = &records[&message.instance_id];
     let (owner, view) = owner_ids(record)?;
-    let reference = if record.contract.reply_drafts && destination == Destination::Reply {
+    let draft_needs_review = if destination == Destination::Reply
+        && (record.contract.reply_drafts
+            || record
+                .contract
+                .scopes
+                .iter()
+                .any(|scope| scope.account_mentions))
+    {
         let (kind, entry) = ledger
             .channel_stream_entry(&record.id, request_id)?
             .ok_or("CHANNEL_STREAM_MESSAGE_NOT_FOUND")?;
-        let route = record
+        let draft = record
             .contract
             .scopes
             .iter()
             .find(|route| {
-                route.kind == kind && route.allows(&entry.conversation_id, &entry.sender_id)
+                (record.contract.reply_drafts || route.account_mentions)
+                    && route.kind == kind
+                    && route.allows(&entry.conversation_id, &entry.sender_id)
             })
-            .ok_or("CHANNEL_STREAM_SCOPE_CHANGED")?;
-        if !reply_drafts::projection(
-            &ledger,
-            &record.owner,
-            &record.contract.connector_id,
-            route,
-            &entry,
-        )?
-        .is_some_and(|draft| draft.needs_review())
-        {
-            return Err("CHANNEL_STREAM_OUTCOME_CHANGED".into());
-        }
-        None
-    } else if destination == Destination::Message {
+            .map(|route| {
+                reply_drafts::projection(
+                    &ledger,
+                    &record.owner,
+                    &record.contract.connector_id,
+                    &record.id,
+                    route,
+                    &entry,
+                )
+            })
+            .transpose()?
+            .flatten();
+        draft.is_some_and(|draft| draft.needs_review())
+    } else {
+        false
+    };
+    if destination == Destination::Reply && record.contract.reply_drafts && !draft_needs_review {
+        return Err("CHANNEL_STREAM_OUTCOME_CHANGED".into());
+    }
+    let reference = if draft_needs_review || destination == Destination::Message {
         None
     } else {
         let matched = status(record, &[&record.id])?

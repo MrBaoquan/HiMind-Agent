@@ -4,7 +4,8 @@ use crate::runtime::acp::deepseek_chat_only;
 use crate::session_service::{personal_chat, personal_chat_reply};
 use crate::store::atomic_file;
 use crate::store::local_runs::{
-    channel_records::StreamInboxEntry, channel_session_profiles::PersonalChatChannelRoutePin,
+    channel_records::{ChannelDeliveryState, StreamInboxEntry},
+    channel_session_profiles::PersonalChatChannelRoutePin,
     LocalRunLedger,
 };
 use serde::{Deserialize, Serialize};
@@ -61,7 +62,7 @@ impl Draft {
         self.auto_send_state != "sent"
             && matches!(
                 self.state.as_str(),
-                "draft" | "product_reply" | "prepared_reply" | "work_suggestion" | "manual_review"
+                "draft" | "product_reply" | "prepared_reply" | "manual_review"
             )
     }
 
@@ -77,6 +78,10 @@ impl Draft {
                         self.reply_kind.as_str(),
                         "clarify_version" | "clarify_reproduction" | "acknowledge_receipt"
                     )))
+    }
+
+    pub(super) fn can_start_delivery(&self) -> bool {
+        self.auto_send_state.is_empty() && self.can_deliver()
     }
 }
 
@@ -153,10 +158,28 @@ pub(super) fn projection(
     ledger: &LocalRunLedger,
     owner: &str,
     connector: &str,
+    subscription: &str,
     scope: &Scope,
     message: &StreamInboxEntry,
 ) -> Result<Option<Draft>> {
-    read(&target(ledger, owner, connector, "", scope, message)?.path)
+    let Some(mut draft) = read(&target(ledger, owner, connector, "", scope, message)?.path)? else {
+        return Ok(None);
+    };
+    if draft.can_deliver() {
+        let digest = super::supervisor::reply_delivery_digest(subscription, message)?;
+        if let Some(delivery) = ledger.channel_delivery(&format!("channel-auto-reply-{digest}"))? {
+            let state = match delivery.state {
+                ChannelDeliveryState::Pending => "",
+                ChannelDeliveryState::Sending => "sending",
+                ChannelDeliveryState::Accepted => "sent",
+                ChannelDeliveryState::Rejected => "rejected",
+                ChannelDeliveryState::Unknown => "unknown",
+            };
+            draft.auto_send_state = state.into();
+            draft.auto_send_receipt_id = delivery.platform_receipt_id.unwrap_or_default();
+        }
+    }
+    Ok(Some(draft))
 }
 
 pub(super) fn mark_auto_send(
@@ -501,9 +524,14 @@ pub(super) fn process(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::channels::contracts::{ChannelInstance, ChannelRealm, ConversationKind};
+    use crate::channels::contracts::{
+        ChannelInstance, ChannelRealm, ConversationKind, ReplyTarget,
+    };
     use crate::channels::stream::{Receiver, Route, VERSION};
     use crate::session_service::runtime::events::SessionRuntimeEvent;
+    use crate::store::local_runs::channel_records::{
+        ChannelDeliveryAuthorization, ChannelDeliveryIntent,
+    };
     use crate::store::local_runs::channel_session_profiles::{
         test_personal_chat_binding, PersonalChatCreateIntent,
     };
@@ -526,6 +554,124 @@ mod tests {
                 },
             }],
         }
+    }
+
+    #[test]
+    fn reply_review_reads_interrupted_delivery_from_the_reopened_ledger() -> Result<()> {
+        let root = std::env::temp_dir().join(format!(
+            "channel-draft-delivery-{:032x}",
+            rand::random::<u128>()
+        ));
+        std::fs::create_dir(&root)?;
+        let result = replay_interrupted_delivery(&root);
+        let _ = std::fs::remove_dir_all(root);
+        result
+    }
+
+    fn replay_interrupted_delivery(root: &Path) -> Result<()> {
+        let ledger = LocalRunLedger::new(root.join("local.sqlite3"));
+        let group = fixture_scope(ConversationKind::Group);
+        let subscription = "fixture-mentions";
+        let time = 1_796_640_100;
+        ledger.register_channel_instance(&ChannelInstance {
+            instance_id: subscription.into(),
+            installation_id: LOCAL_PLUGIN_STREAM_INSTALLATION.into(),
+            provider_id: "fixture-channel".into(),
+            external_account_id: group.account_key()?,
+            realm: ChannelRealm::Personal,
+            generation: 1,
+            enabled: true,
+            credential_handle: None,
+        })?;
+        let lease = ledger.acquire_channel_receiver(subscription, 1, "worker", time, 60)?;
+        let message = StreamInboxEntry {
+            request_id: "fixture-inbound".into(),
+            conversation_id: "room".into(),
+            sender_id: "alice".into(),
+            sender: String::new(),
+            quote: None,
+            message_id: "fixture-message".into(),
+            occurred_at_ms: None,
+            received_at: time,
+            text: "设置页打不开".into(),
+        };
+        let draft = planned(
+            json!({
+                "state":"prepared_reply",
+                "reply_kind":"clarify_reproduction",
+                "answer":"可以补充一下复现步骤吗？",
+                "pilot_send":true,
+                "policy_revision":1,
+            }),
+            &group,
+            &message,
+            &[],
+            false,
+        )?
+        .unwrap();
+        let binding = target(&ledger, "owner", "connector", "grant", &group, &message)?;
+        save(&binding.path, &draft)?;
+        let digest = super::super::supervisor::reply_delivery_digest(subscription, &message)?;
+        let intent = ChannelDeliveryIntent {
+            delivery_id: format!("channel-auto-reply-{digest}"),
+            client_message_id: format!("auto-{digest}"),
+            source_event_id: message.request_id.clone(),
+            part_index: 0,
+            instance_generation: 1,
+            target: ReplyTarget {
+                instance_id: subscription.into(),
+                external_conversation_id: message.conversation_id.clone(),
+                external_thread_id: None,
+                external_recipient_id: message.sender_id.clone(),
+            },
+            text: draft.text.clone(),
+            attachment_handles: Vec::new(),
+            sealed_context_handle: None,
+        };
+        ledger.reserve_channel_delivery(&intent)?;
+        mark_auto_send(
+            &ledger,
+            "owner",
+            "connector",
+            &group,
+            &message,
+            "sending",
+            None,
+        )?;
+        let attempt = ledger.begin_channel_delivery_checked(
+            &lease,
+            time,
+            &intent.delivery_id,
+            0,
+            |_, _| Ok(ChannelDeliveryAuthorization::Submit),
+        )?;
+        assert_eq!(attempt.state, ChannelDeliveryState::Sending);
+
+        let reopened = LocalRunLedger::new(ledger.path().to_path_buf());
+        assert_eq!(reopened.recover_channel_sending(&lease, time + 1)?, 1);
+        let mut mentions = group;
+        mentions.account_mentions = true;
+        mentions.routes.clear();
+        let projected = projection(
+            &reopened,
+            "owner",
+            "connector",
+            subscription,
+            &mentions,
+            &message,
+        )?
+        .unwrap();
+        assert_eq!(projected.text, draft.text);
+        assert_eq!(projected.auto_send_state, "unknown");
+        assert!(projected.needs_review());
+        assert!(!projected.can_start_delivery());
+        assert_eq!(read(&binding.path)?.unwrap().auto_send_state, "sending");
+        assert!(reopened
+            .begin_channel_delivery_checked(&lease, time + 1, &intent.delivery_id, 1, |_, _| {
+                panic!("unknown delivery must never be claimed again")
+            })
+            .is_err());
+        Ok(())
     }
 
     #[test]

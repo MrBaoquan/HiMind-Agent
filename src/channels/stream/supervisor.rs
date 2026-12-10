@@ -1054,7 +1054,7 @@ fn action_grant_for_message(
     message: &crate::store::local_runs::channel_records::StreamInboxEntry,
     draft: &reply_drafts::Draft,
 ) -> Result<Option<ChannelActionGrant>> {
-    if !draft.can_deliver()
+    if !draft.can_start_delivery()
         || !record.enabled
         || !record.contract.scopes.first().is_some_and(|scope| {
             scope.account_mentions
@@ -1570,6 +1570,7 @@ pub(crate) fn invoke(
                             &ledger,
                             &owner,
                             &record.contract.connector_id,
+                            &record.id,
                             scope,
                             &message,
                         )? {
@@ -1643,6 +1644,7 @@ pub(crate) fn invoke(
                 &ledger,
                 &owner,
                 &record.contract.connector_id,
+                &record.id,
                 scope,
                 &message,
             )?;
@@ -2233,10 +2235,11 @@ fn organize_pending(
                 ledger,
                 &record.owner,
                 &record.contract.connector_id,
+                &record.id,
                 &reply_scope,
                 &message,
             )? {
-                if draft.can_deliver() {
+                if draft.can_start_delivery() {
                     let receiver = lease
                         .lock()
                         .map_err(|_| "CHANNEL_STREAM_LEASE_UNAVAILABLE")?
@@ -2293,6 +2296,19 @@ fn message_route_scope(
     Ok(Some(scope))
 }
 
+pub(super) fn reply_delivery_digest(
+    subscription: &str,
+    message: &crate::store::local_runs::channel_records::StreamInboxEntry,
+) -> Result<String> {
+    // Keep the original delivery key across both authorization categories.
+    Ok(digest(&serde_json::to_vec(&(
+        subscription,
+        &message.conversation_id,
+        &message.message_id,
+        SMALL_TALK_ACTION,
+    ))?))
+}
+
 fn deliver_channel_reply(
     record: &Subscription,
     ledger: &LocalRunLedger,
@@ -2307,6 +2323,7 @@ fn deliver_channel_reply(
         ledger,
         &record.owner,
         &record.contract.connector_id,
+        &record.id,
         scope,
         message,
     )?
@@ -2317,7 +2334,7 @@ fn deliver_channel_reply(
     } else {
         small_talk_reply_allowed(&message.text, &draft.text)
     };
-    if !draft.can_deliver() {
+    if !draft.can_start_delivery() {
         return Ok(());
     }
     if !allowed {
@@ -2331,15 +2348,7 @@ fn deliver_channel_reply(
             None,
         );
     }
-    let identity = serde_json::to_vec(&(
-        &record.id,
-        &message.conversation_id,
-        &message.message_id,
-        // Both approval categories share the original delivery key so a
-        // policy change cannot send a second reply to the same message.
-        SMALL_TALK_ACTION,
-    ))?;
-    let digest = digest(&identity);
+    let digest = reply_delivery_digest(&record.id, message)?;
     let intent = ChannelDeliveryIntent {
         delivery_id: format!("channel-auto-reply-{digest}"),
         client_message_id: format!("auto-{digest}"),

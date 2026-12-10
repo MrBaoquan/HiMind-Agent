@@ -110,7 +110,14 @@ fn run_at(root: &Path, owner: &str, step: Step, now: i64) -> Result<Value> {
         let direct = Step::DirectFirst.scope();
         let entry =
             entry(&ledger, &direct, previous)?.ok_or("CHANNEL_DRAFT_REPLAY_PREVIOUS_REQUIRED")?;
-        let Some(draft) = reply_drafts::projection(&ledger, owner, CONNECTOR, &direct, &entry)?
+        let Some(draft) = reply_drafts::projection(
+            &ledger,
+            owner,
+            CONNECTOR,
+            &direct.routes[0].conversation_id,
+            &direct,
+            &entry,
+        )?
         else {
             return Err("CHANNEL_DRAFT_REPLAY_PREVIOUS_REQUIRED".into());
         };
@@ -138,7 +145,8 @@ fn run_at(root: &Path, owner: &str, step: Step, now: i64) -> Result<Value> {
             || Ok(json!({"state":"chat_draft"})),
             || ledger.validate_channel_receiver(&lease, chrono::Utc::now().timestamp()),
         )?;
-        let draft = reply_drafts::projection(&ledger, owner, CONNECTOR, &scope, &message)?;
+        let draft =
+            reply_drafts::projection(&ledger, owner, CONNECTOR, conversation, &scope, &message)?;
         Ok(json!({
             "simulated": true,
             "finished": finished,
