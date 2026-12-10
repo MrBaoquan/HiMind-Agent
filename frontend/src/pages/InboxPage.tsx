@@ -113,7 +113,7 @@ export function InboxPage({ approvals: allApprovals, workflowRuns: allWorkflowRu
         actions={<div className="page-header-actions inbox-header-actions">{view === 'actions' ? <button type="button" className="btn" onClick={onOpenApprovalHistory}><ClipboardCheck size={14} />审批记录</button> : null}<button type="button" className="btn btn-icon" title="刷新" aria-label="刷新" onClick={onRefresh}><RefreshCw size={15} aria-hidden="true" /></button></div>}
       />
       {imInbox ? <div className="inbox-views" role="group" aria-label="收件箱视图">
-        <button type="button" className="btn" aria-pressed={view === 'messages'} onClick={() => onViewChange?.('messages')}>消息</button>
+        <button type="button" className="btn" aria-pressed={view === 'messages'} onClick={() => onViewChange?.('messages')}>渠道消息</button>
         <button type="button" className="btn" aria-pressed={view === 'actions'} onClick={() => onViewChange?.('actions')}>待处理</button>
       </div> : null}
       {view === 'messages' && imInbox && onOpenIm ? <InboxMessages inbox={imInbox} onOpen={onOpenIm} /> : <>

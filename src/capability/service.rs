@@ -5168,6 +5168,11 @@ impl CapabilityGateway {
         // Channel-origin calls are host-created, single-purpose chat dispatches.
         // Do this before registry/policy lookup so they cannot reach plugin,
         // workflow, arbitrary capabilities or another managed session.
+        if capability_id.trim() == crate::channels::stream::supervisor::PILOT_SEND_CAPABILITY
+            && context.source != crate::capability::types::InvocationSource::ChannelAction
+        {
+            return Err("CHANNEL_ACTION_GRANT_REQUIRED".into());
+        }
         if context.source == crate::capability::types::InvocationSource::ChannelAction {
             let grant = context
                 .channel_action_grant

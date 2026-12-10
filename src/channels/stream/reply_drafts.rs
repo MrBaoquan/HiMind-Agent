@@ -36,6 +36,12 @@ pub(super) struct Draft {
     context_unavailable: bool,
     #[serde(default)]
     pub(super) auto_send_eligible: bool,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub(super) reply_kind: String,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub(super) policy_revision: u64,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    suggestion: String,
     #[serde(default)]
     auto_send_state: String,
     #[serde(default)]
@@ -52,11 +58,30 @@ impl Draft {
     }
 
     pub(super) fn needs_review(&self) -> bool {
-        matches!(
-            self.state.as_str(),
-            "draft" | "product_reply" | "manual_review"
-        )
+        self.auto_send_state != "sent"
+            && matches!(
+                self.state.as_str(),
+                "draft" | "product_reply" | "prepared_reply" | "work_suggestion" | "manual_review"
+            )
     }
+
+    pub(super) fn can_deliver(&self) -> bool {
+        self.auto_send_eligible
+            && (self.state == "draft"
+                || (self.policy_revision > 0
+                    && self.state == "product_reply"
+                    && self.reply_kind == "approved_faq")
+                || (self.policy_revision > 0
+                    && self.state == "prepared_reply"
+                    && matches!(
+                        self.reply_kind.as_str(),
+                        "clarify_version" | "clarify_reproduction" | "acknowledge_receipt"
+                    )))
+    }
+}
+
+fn is_zero(value: &u64) -> bool {
+    *value == 0
 }
 
 fn hash(value: &impl Serialize) -> Result<String> {
@@ -149,7 +174,7 @@ pub(super) fn mark_auto_send(
     let path = target(ledger, owner, connector, "", scope, message)?.path;
     let _lock = atomic_file::lock(&path)?;
     let mut draft = read(&path)?.ok_or("CHANNEL_DRAFT_NOT_FOUND")?;
-    if !draft.auto_send_eligible || draft.state != "draft" {
+    if !draft.can_deliver() {
         return Err("CHANNEL_AUTO_REPLY_NOT_ELIGIBLE".into());
     }
     draft.auto_send_state = state.into();
@@ -220,7 +245,12 @@ fn planned(
         context_count: 0,
         quote_used: false,
         context_unavailable: false,
-        auto_send_eligible: state == "chat_draft" && decision["small_talk_auto_send"] == true,
+        auto_send_eligible: (state == "chat_draft" && decision["small_talk_auto_send"] == true)
+            || (matches!(state, "product_reply" | "prepared_reply")
+                && decision["pilot_send"] == true),
+        reply_kind: decision["reply_kind"].as_str().unwrap_or_default().into(),
+        policy_revision: decision["policy_revision"].as_u64().unwrap_or_default(),
+        suggestion: String::new(),
         auto_send_state: String::new(),
         auto_send_receipt_id: String::new(),
         approval_id: String::new(),
@@ -248,6 +278,12 @@ fn planned(
         }
         "manual_review" => {
             draft.reason = clipped(decision["reason"].as_str().unwrap_or("请人工核对"), 180)
+        }
+        "prepared_reply" => {
+            draft.text = clipped(decision["answer"].as_str().unwrap_or_default(), 900);
+        }
+        "work_suggestion" => {
+            draft.suggestion = clipped(decision["suggestion"].as_str().unwrap_or_default(), 100);
         }
         "chat_draft" => {
             draft.state = "generating".into();
