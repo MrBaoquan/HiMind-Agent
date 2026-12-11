@@ -367,7 +367,15 @@ mod tests {
         let _environment = crate::store::paths::test_env_lock();
         let (fixture, row, mut request, operations) = super::super::tests::fixture(false);
         let (target, branch) = identity(&row).unwrap();
-        git(Path::new(target), &["remote", "add", "origin", "https://github.com/fixture/review.git"]);
+        git(
+            Path::new(target),
+            &[
+                "remote",
+                "add",
+                "origin",
+                "https://github.com/fixture/review.git",
+            ],
+        );
         request.title = Some("Review the fixture change".into());
         let reviewed = request.source_head.clone().unwrap();
         let base = request.target_head.clone().unwrap();
@@ -387,7 +395,10 @@ mod tests {
         }
         let mut restore = RestoreEnvironment(Vec::new());
         for (name, value) in [
-            ("HIMIND_AGENT_HOME", fixture.0.join("profile").into_os_string()),
+            (
+                "HIMIND_AGENT_HOME",
+                fixture.0.join("profile").into_os_string(),
+            ),
             ("HIMIND_GITHUB_API_BASE", api.into()),
             ("NO_PROXY", "127.0.0.1".into()),
         ] {
@@ -397,7 +408,10 @@ mod tests {
         let token = "fixture-pull-token";
         github_credentials::set_account("fixture", token, "", &["fixture/review".into()]).unwrap();
         let source = Path::new(&row.path);
-        git(source, &["commit", "--allow-empty", "-m", "Simulated remote merge"]);
+        git(
+            source,
+            &["commit", "--allow-empty", "-m", "Simulated remote merge"],
+        );
         let merged = oid(&row.path, &["rev-parse", "HEAD"]).unwrap();
         git(source, &["reset", "--hard", &reviewed]);
         let expected_merged = merged.clone();
@@ -410,27 +424,41 @@ mod tests {
                 "POST /repos/fixture/review/pulls ",
                 "GET /repos/fixture/review/pulls/12 ",
                 "GET /repos/fixture/review/pulls/12 ",
-            ].into_iter().enumerate() {
+            ]
+            .into_iter()
+            .enumerate()
+            {
                 let mut stream = loop {
                     match listener.accept() {
                         Ok((stream, _)) => break stream,
-                        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock && Instant::now() < deadline =>
-                            std::thread::sleep(Duration::from_millis(10)),
+                        Err(error)
+                            if error.kind() == std::io::ErrorKind::WouldBlock
+                                && Instant::now() < deadline =>
+                        {
+                            std::thread::sleep(Duration::from_millis(10))
+                        }
                         Err(error) => panic!("missing API call {index}: {error}"),
                     }
                 };
-                stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+                stream.set_nonblocking(false).unwrap();
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(5)))
+                    .unwrap();
                 let mut reader = BufReader::new(&mut stream);
                 let mut line = String::new();
                 reader.read_line(&mut line).unwrap();
                 assert!(line.starts_with(prefix), "{line}");
-                if index == 0 { assert!(line.contains("sha=task")); }
+                if index == 0 {
+                    assert!(line.contains("sha=task"));
+                }
                 let mut length = 0;
                 let mut authorized = false;
                 loop {
                     line.clear();
                     assert_ne!(reader.read_line(&mut line).unwrap(), 0);
-                    if line == "\r\n" { break; }
+                    if line == "\r\n" {
+                        break;
+                    }
                     if let Some((name, value)) = line.split_once(':') {
                         if name.eq_ignore_ascii_case("content-length") {
                             length = value.trim().parse().unwrap();
@@ -443,9 +471,12 @@ mod tests {
                 let mut body = vec![0; length];
                 reader.read_exact(&mut body).unwrap();
                 if index == 2 {
-                    assert_eq!(serde_json::from_slice::<Value>(&body).unwrap(), json!({
-                        "title":"Review the fixture change","head":"task","base":"trunk","draft":true
-                    }));
+                    assert_eq!(
+                        serde_json::from_slice::<Value>(&body).unwrap(),
+                        json!({
+                            "title":"Review the fixture change","head":"task","base":"trunk","draft":true
+                        })
+                    );
                 }
                 let response = match index {
                     0 => json!([{"sha":expected_source}]),

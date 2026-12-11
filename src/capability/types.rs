@@ -408,7 +408,7 @@ pub(crate) struct CapabilityInvokeRequest {
     pub input: Value,
 }
 
-fn next_request_id() -> String {
+pub(crate) fn next_request_id() -> String {
     static SEQUENCE: AtomicU64 = AtomicU64::new(1);
     let millis = SystemTime::now()
         .duration_since(UNIX_EPOCH)

@@ -4,6 +4,20 @@ use crate::capability::types::InvocationContext;
 use serde_json::{json, Value};
 use tauri::State;
 
+fn first_submission_capability(
+    operation: &str,
+    input: Value,
+    invoke: impl FnOnce(&InvocationContext, &str, Value) -> Result<Value, String>,
+) -> Result<Value, String> {
+    // The first submission has durable create and send keys, but each
+    // capability dispatch owns a distinct LocalRun.
+    invoke(
+        &InvocationContext::tauri(),
+        &format!("workspace.session.managed.{operation}"),
+        input,
+    )
+}
+
 pub(super) fn registered_workspace(requested: &str) -> Result<String, String> {
     let workspace = crate::workspace_registry::normalize_path(requested)?;
     let registry =
@@ -153,11 +167,12 @@ pub(crate) async fn invoke_managed_session(
             if !main_window {
                 return Err("SESSION_OPERATION_UNSUPPORTED".into());
             }
-            let context = InvocationContext::tauri();
             return crate::session_service::first_submission::invoke(&operation, input, |name, args| {
-                gateway
-                    .invoke(&context, &format!("workspace.session.managed.{name}"), args)
-                    .map_err(|error| error.to_string())
+                first_submission_capability(name, args, |context, capability, input| {
+                    gateway
+                        .invoke(context, capability, input)
+                        .map_err(|error| error.to_string())
+                })
             });
         }
         if matches!(
@@ -1170,4 +1185,65 @@ fn organize(operation: &str, input: Value) -> Result<Value, String> {
         }
     }
     Ok(json!({"eligible":eligible,"protected":protected}))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::agent_core_service::AgentCoreRunRecorder;
+    use crate::store::local_runs::LocalRunLedger;
+
+    #[test]
+    fn first_submission_creates_distinct_auditable_capability_runs() {
+        let root = std::env::temp_dir().join(format!(
+            "himind-first-submission-audit-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let ledger = LocalRunLedger::new(root.join("local-runs.sqlite3"));
+        let recorder = AgentCoreRunRecorder::with_ledger(ledger.clone());
+
+        let invoke = |operation: &str| {
+            first_submission_capability(
+                operation,
+                json!({"request_id":"business-request"}),
+                |context, capability_id, _| {
+                    let run = recorder
+                        .begin("local-agent", context, capability_id)
+                        .map_err(|error| error.to_string())?;
+                    serde_json::to_value(run).map_err(|error| error.to_string())
+                },
+            )
+        };
+
+        let create = invoke("create").unwrap();
+        let send = invoke("send").unwrap();
+
+        assert_ne!(create["run_id"], send["run_id"]);
+        assert_ne!(create["interaction_id"], send["interaction_id"]);
+        assert_eq!(
+            ledger
+                .get_run(create["run_id"].as_str().unwrap())
+                .unwrap()
+                .unwrap()
+                .status,
+            crate::agent_core_contracts::LocalRunStatus::Running
+        );
+        assert_eq!(
+            ledger
+                .get_run(send["run_id"].as_str().unwrap())
+                .unwrap()
+                .unwrap()
+                .status,
+            crate::agent_core_contracts::LocalRunStatus::Running
+        );
+
+        drop(recorder);
+        drop(ledger);
+        std::fs::remove_dir_all(root).unwrap();
+    }
 }

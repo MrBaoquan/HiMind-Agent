@@ -11,7 +11,7 @@ use crate::agent_core_contracts::{
     LOCAL_RUN_SCHEMA_VERSION, RUNTIME_EVENT_SCHEMA_VERSION, RUN_PROJECTION_SCHEMA_VERSION,
 };
 use crate::capability::types::{InvocationContext, InvocationSource, InvocationTransport};
-use crate::store::local_runs::LocalRunLedger;
+use crate::store::local_runs::{CapabilityRunLease, LocalRunLedger};
 
 pub(crate) fn current_agent_attribution(state_path: &Path) -> (String, String) {
     let state = crate::api::client::load_agent_state(state_path).ok();
@@ -67,6 +67,32 @@ impl AgentCoreRunRecorder {
         context: &InvocationContext,
         capability_id: &str,
     ) -> Result<LocalRun, Box<dyn Error>> {
+        let (interaction, run, started) = self.initial_audit(agent_id, context, capability_id)?;
+        self.ledger.record_interaction(&interaction)?;
+        self.ledger.save_capability_run(&run)?;
+        self.ledger.append_event(&started)?;
+        Ok(run)
+    }
+
+    pub(crate) fn begin_leased_capability(
+        &self,
+        agent_id: &str,
+        context: &InvocationContext,
+        capability_id: &str,
+    ) -> Result<(LocalRun, CapabilityRunLease), Box<dyn Error>> {
+        let (interaction, run, started) = self.initial_audit(agent_id, context, capability_id)?;
+        let lease = self
+            .ledger
+            .begin_leased_capability_run(&interaction, &run, &started)?;
+        Ok((run, lease))
+    }
+
+    fn initial_audit(
+        &self,
+        agent_id: &str,
+        context: &InvocationContext,
+        capability_id: &str,
+    ) -> Result<(InteractionEnvelope, LocalRun, RuntimeEvent), Box<dyn Error>> {
         let mut interaction = self.interaction(agent_id, context)?;
         // A channel request can be recovered after the interaction insert but
         // before the run insert. Preserve its original timestamp.
@@ -117,9 +143,7 @@ impl AgentCoreRunRecorder {
             created_at: now.clone(),
             updated_at: now,
         };
-        self.ledger.record_interaction(&interaction)?;
-        self.ledger.save_capability_run(&run)?;
-        self.ledger.append_event(&RuntimeEvent {
+        let started = RuntimeEvent {
             schema_version: RUNTIME_EVENT_SCHEMA_VERSION.to_string(),
             event_id: format!("event_{}_started", context.request_id),
             run_id: run.run_id.clone(),
@@ -130,8 +154,8 @@ impl AgentCoreRunRecorder {
             provider: "himind.agent".to_string(),
             event_type: RuntimeEventType::ToolStarted,
             payload: Value::Object(serde_json::Map::new()),
-        })?;
-        Ok(run)
+        };
+        Ok((interaction, run, started))
     }
 
     pub(crate) fn complete(
@@ -387,6 +411,54 @@ mod tests {
             .unwrap();
         assert_eq!(completed.status, LocalRunStatus::Succeeded);
         assert_eq!(recorder.ledger.pending_projections(10).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn live_capability_run_survives_stale_sweep_and_records_handler_failure() {
+        let ledger = ledger("live-capability-sweep");
+        let recorder = AgentCoreRunRecorder::with_ledger(ledger.clone());
+        let context = InvocationContext::new(InvocationSource::Mcp, "test-client");
+        let (run, lease) = recorder
+            .begin_leased_capability("agent-1", &context, "fixture.long_operation")
+            .unwrap();
+
+        // Inject expiry while the synchronous handler still owns the lease.
+        let connection = Connection::open(ledger.path()).unwrap();
+        assert_eq!(
+            connection
+                .execute(
+                    "UPDATE local_run_leases SET expires_at=0 WHERE run_id=?1",
+                    [&run.run_id]
+                )
+                .unwrap(),
+            1
+        );
+        assert!(ledger
+            .abandon_stale_runs("worker gone", 0, 1)
+            .unwrap()
+            .is_empty());
+        assert_eq!(
+            ledger.get_run(&run.run_id).unwrap().unwrap().status,
+            LocalRunStatus::Running
+        );
+
+        let failed = recorder.fail(run, "actual failure from handler").unwrap();
+        drop(lease);
+        assert_eq!(failed.status, LocalRunStatus::Failed);
+        assert_eq!(failed.error, "actual failure from handler");
+        let events = ledger.list_events(&failed.run_id).unwrap();
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[1].payload["error"], "actual failure from handler");
+        assert_eq!(
+            connection
+                .query_row(
+                    "SELECT COUNT(*) FROM local_run_leases WHERE run_id=?1",
+                    [&failed.run_id],
+                    |row| row.get::<_, usize>(0)
+                )
+                .unwrap(),
+            0
+        );
     }
 
     #[test]

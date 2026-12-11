@@ -37,7 +37,8 @@ pub(crate) mod replay;
 pub(crate) mod subscription;
 pub(crate) mod workbench_control;
 
-// A recently closed fixture image can still have a transient Windows share lock.
+// Windows can retain a share lock or an executable image mapping briefly
+// after an owned test process has exited.
 #[cfg(test)]
 fn retry_fixture_sharing<T>(
     mut operation: impl FnMut() -> std::io::Result<T>,
@@ -47,7 +48,7 @@ fn retry_fixture_sharing<T>(
         match operation() {
             Err(error)
                 if cfg!(windows)
-                    && matches!(error.raw_os_error(), Some(32) | Some(33))
+                    && matches!(error.raw_os_error(), Some(32 | 33 | 1224))
                     && attempt < 250 =>
             {
                 wait();

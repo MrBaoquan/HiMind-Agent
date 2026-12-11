@@ -30,9 +30,10 @@ const PLUGIN_TIMEOUT: Duration = Duration::from_secs(30);
 ///
 /// 这里刻意给得比"业务上想内联多少"更宽：合法能力（例如把产物 base64 内联给插件自己的
 /// 预览界面）本来就可能是几 MB。1 MiB 会把这种正常调用判成插件故障，进而阻塞全部依赖者。
-/// 默认 16 MiB，并可用 `HIMIND_AGENT_MAX_PLUGIN_RESPONSE_BYTES` 覆盖；真正的超大传输应
-/// 由能力改成分页或返回引用，而不是继续抬高上限。
+/// 默认 16 MiB，部署覆盖仅影响插件进程的响应读取。
 const DEFAULT_MAX_PLUGIN_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
+// Covers a 64 MiB legacy inline file after Base64 plus envelope overhead.
+const HARD_MAX_PLUGIN_RESPONSE_BYTES: usize = 96 * 1024 * 1024;
 const MAX_PLUGIN_REQUEST_BYTES: usize = 8 * 1024 * 1024;
 const MAX_PLUGIN_STDERR_BYTES: usize = 64 * 1024;
 const PLUGIN_EXIT_GRACE_PERIOD: Duration = Duration::from_secs(2);
@@ -93,7 +94,7 @@ impl std::fmt::Display for PluginInvocationError {
                 limit,
             } => write!(
                 formatter,
-                "plugin {plugin} 的 {capability} 响应超过单条上限：已读到 {observed_bytes} 字节，上限 {limit} 字节。该能力应改为分页或返回引用（可用 HIMIND_AGENT_MAX_PLUGIN_RESPONSE_BYTES 调整上限）。"
+                "plugin {plugin} 的 {capability} 响应超过单条上限：已读到 {observed_bytes} 字节，上限 {limit} 字节。请分页读取或使用产物引用。"
             ),
         }
     }
@@ -103,11 +104,16 @@ impl std::error::Error for PluginInvocationError {}
 
 /// 单条插件响应的实际上限，允许用环境变量覆盖以便排障。
 fn max_plugin_response_bytes() -> usize {
-    std::env::var("HIMIND_AGENT_MAX_PLUGIN_RESPONSE_BYTES")
-        .ok()
+    let configured = env::var("HIMIND_AGENT_MAX_PLUGIN_RESPONSE_BYTES").ok();
+    parse_plugin_response_limit(configured.as_deref())
+}
+
+fn parse_plugin_response_limit(configured: Option<&str>) -> usize {
+    configured
         .and_then(|value| value.trim().parse::<usize>().ok())
         .filter(|value| *value > 0)
         .unwrap_or(DEFAULT_MAX_PLUGIN_RESPONSE_BYTES)
+        .min(HARD_MAX_PLUGIN_RESPONSE_BYTES)
 }
 const PLUGIN_FAILURE_THRESHOLD: u32 = 3;
 
@@ -3238,6 +3244,26 @@ fn default_view_icon() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn plugin_response_limit_keeps_independent_default_and_hard_cap() {
+        for value in [None, Some("0"), Some("-1"), Some("invalid")] {
+            assert_eq!(
+                parse_plugin_response_limit(value),
+                DEFAULT_MAX_PLUGIN_RESPONSE_BYTES
+            );
+        }
+        assert_eq!(
+            parse_plugin_response_limit(Some(" 12582912 ")),
+            12 * 1024 * 1024
+        );
+        let too_large = usize::MAX.to_string();
+        assert_eq!(
+            parse_plugin_response_limit(Some(&too_large)),
+            HARD_MAX_PLUGIN_RESPONSE_BYTES
+        );
+    }
+
     #[test]
     fn managed_observation_requires_exact_readonly_watch_opt_in() {
         let options = json!({"managed_observations":["test.job.watch","test.write"]});

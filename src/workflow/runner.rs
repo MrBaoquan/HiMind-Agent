@@ -861,6 +861,28 @@ impl WorkflowRunner {
             "",
             LocalRunParentKind::Retry,
             trusted_workspace,
+            None,
+        )
+    }
+
+    pub(crate) fn start_recorded(
+        &self,
+        agent_id: &str,
+        package: &WorkflowPackage,
+        request_id: &str,
+        input: &Value,
+        trusted_workspace: &str,
+        fingerprint: &str,
+    ) -> Result<LocalRun, Box<dyn Error>> {
+        self.start_with_parent_kind(
+            agent_id,
+            package,
+            request_id,
+            input,
+            "",
+            LocalRunParentKind::Retry,
+            trusted_workspace,
+            Some(fingerprint),
         )
     }
 
@@ -882,6 +904,7 @@ impl WorkflowRunner {
             parent_run_id,
             LocalRunParentKind::Retry,
             "",
+            None,
         )
     }
 
@@ -902,6 +925,7 @@ impl WorkflowRunner {
             parent_run_id,
             LocalRunParentKind::Delegate,
             "",
+            None,
         )
     }
 
@@ -914,6 +938,7 @@ impl WorkflowRunner {
         parent_run_id: &str,
         parent_kind: LocalRunParentKind,
         trusted_workspace: &str,
+        launch_fingerprint: Option<&str>,
     ) -> Result<LocalRun, Box<dyn Error>> {
         // 运行期覆盖先落到包上：它只影响本次运行，且只允许收紧风险边界。
         // 必须在 build_execution_plan 之前应用，否则计划会按未覆盖的图算出来。
@@ -984,7 +1009,12 @@ impl WorkflowRunner {
             }),
             reply_target: Value::Object(serde_json::Map::new()),
             attachments: Vec::new(),
-            policy_context: Value::Object(serde_json::Map::new()),
+            policy_context: match launch_fingerprint {
+                Some(fingerprint) => serde_json::json!({
+                    "workflow_launch_fingerprint": fingerprint,
+                }),
+                None => Value::Object(serde_json::Map::new()),
+            },
             runtime_hint: package
                 .supported_runtimes
                 .first()
@@ -1070,6 +1100,16 @@ impl WorkflowRunner {
             updated_at: now,
         };
         run.validate().map_err(std::io::Error::other)?;
+        if let Some(fingerprint) = launch_fingerprint {
+            let (run, created) =
+                self.ledger
+                    .record_workflow_launch(&interaction, &run, fingerprint)?;
+            if created {
+                crate::agent_core_service::AgentCoreRunRecorder::with_ledger(self.ledger.clone())
+                    .project(&run)?;
+            }
+            return Ok(run);
+        }
         self.ledger.record_interaction(&interaction)?;
         self.persist_run(&mut run)?;
         Ok(run)
@@ -1236,7 +1276,17 @@ impl WorkflowRunner {
         workflow_input: &Value,
         executor: &dyn WorkflowStepExecutor,
     ) -> Result<WorkflowRunOutcome, Box<dyn Error>> {
-        self.run_ready_internal(package, run, workflow_input, executor, true, None)
+        self.run_ready_internal(package, run, workflow_input, executor, true, None, false)
+    }
+
+    pub(crate) fn run_initial_launch(
+        &self,
+        package: &WorkflowPackage,
+        run: LocalRun,
+        workflow_input: &Value,
+        executor: &dyn WorkflowStepExecutor,
+    ) -> Result<WorkflowRunOutcome, Box<dyn Error>> {
+        self.run_ready_internal(package, run, workflow_input, executor, true, None, true)
     }
 
     fn run_ready_internal(
@@ -1247,6 +1297,7 @@ impl WorkflowRunner {
         executor: &dyn WorkflowStepExecutor,
         enforce_required_artifacts: bool,
         loop_context: Option<&Value>,
+        initial_launch_only: bool,
     ) -> Result<WorkflowRunOutcome, Box<dyn Error>> {
         // 恢复运行也必须重放同一份覆盖：输入随 interaction 存过，恢复时后端拿不到
         // 原始调用参数，只能以存的 input 为准。否则「我批准过的这次多一层闸门」
@@ -1285,6 +1336,9 @@ impl WorkflowRunner {
                 Err(error) => return Err(error),
             }
         };
+        if initial_launch_only && !run.has_unstarted_workflow_launch() {
+            return Ok(outcome(run, String::new(), Vec::new()));
+        }
         if run.awaits_delivery_reconciliation() {
             return Ok(outcome(run, String::new(), Vec::new()));
         }
@@ -2388,6 +2442,7 @@ impl WorkflowRunner {
                     executor,
                     false,
                     Some(&loop_context),
+                    false,
                 )?
             };
             match outcome.run.status {
@@ -2554,6 +2609,7 @@ impl WorkflowRunner {
                     executor,
                     false,
                     None,
+                    false,
                 )?
             };
             let collected = self.collect_delegate_branch(branch, outcome.run)?;
@@ -2628,6 +2684,7 @@ impl WorkflowRunner {
                                     shared,
                                     false,
                                     None,
+                                    false,
                                 )
                                 .map_err(|error| error.to_string())?
                         };

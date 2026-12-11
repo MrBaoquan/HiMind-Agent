@@ -333,6 +333,21 @@ fn fixture_sharing_retry_observes_release_rejects_permanent_lock_and_other_error
     assert!(moved.exists() && !source.exists());
     drop(held);
 
+    let mut retries = 0;
+    let mut first = true;
+    retry_fixture_sharing(
+        || {
+            if std::mem::take(&mut first) {
+                Err(std::io::Error::from_raw_os_error(1224))
+            } else {
+                Ok(())
+            }
+        },
+        || retries += 1,
+    )
+    .unwrap();
+    assert_eq!(retries, 1);
+
     waits = 0;
     let error =
         retry_fixture_sharing(|| std::fs::rename(&source, &moved), || waits += 1).unwrap_err();

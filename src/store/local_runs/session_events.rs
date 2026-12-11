@@ -474,6 +474,7 @@ impl LocalRunLedger {
         if let Some((sequence, observed_at, payload)) = existing {
             let mut stored: SessionRuntimeEvent = serde_json::from_str(&payload)?;
             if stored.matches_replay(event) {
+                let mut enriched = false;
                 if stored.runtime_provider == crate::runtime::PROVIDER_CODEX
                     && stored.event_type == "turn.started"
                     && stored.occurred_at_ms.is_none()
@@ -482,11 +483,25 @@ impl LocalRunLedger {
                         // The dispatch receipt may precede the native start
                         // notification. Keep its sequence and observed time.
                         stored.occurred_at_ms = Some(time);
-                        transaction.execute(
-                            "UPDATE managed_session_events SET payload_json=?3 WHERE session_id=?1 AND sequence=?2",
-                            params![session_id, sequence, serde_json::to_string(&stored)?],
-                        )?;
+                        enriched = true;
                     }
+                }
+                if stored.runtime_provider == crate::runtime::PROVIDER_CODEX
+                    && stored.event_type == "message.assistant"
+                    && stored.payload.get("assistant_phase").is_none()
+                {
+                    if let Some(phase @ ("commentary" | "final_answer")) =
+                        event.payload["assistant_phase"].as_str()
+                    {
+                        stored.payload["assistant_phase"] = serde_json::json!(phase);
+                        enriched = true;
+                    }
+                }
+                if enriched {
+                    transaction.execute(
+                        "UPDATE managed_session_events SET payload_json=?3 WHERE session_id=?1 AND sequence=?2",
+                        params![session_id, sequence, serde_json::to_string(&stored)?],
+                    )?;
                 }
             } else {
                 let diagnostic = |value: &SessionRuntimeEvent| {

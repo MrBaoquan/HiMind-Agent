@@ -8514,12 +8514,13 @@ pub(crate) fn resume_workflow_with_gateway(
 /// 而不是等执行结束。启动、定时、恢复（含 `workflow.run.start` 能力）共用这一个
 /// 实现，避免某条路径再退回同步执行——UI 启动此前正是这么退化的：
 /// 点一次启动，弹窗要挂到整条工作流跑完，期间界面拿不到任何过程反馈。
-pub(crate) fn dispatch_run_in_background(
+fn dispatch_run_in_background(
     gateway: CapabilityGateway,
     context: InvocationContext,
     package: crate::workflow::WorkflowPackage,
     run_id: String,
     input: serde_json::Value,
+    initial_launch_only: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
     thread::Builder::new()
         .name(format!("workflow-run-{run_id}"))
@@ -8536,8 +8537,12 @@ pub(crate) fn dispatch_run_in_background(
                     let queued = crate::store::local_runs::LocalRunLedger::open_default()?
                         .get_run(&run_id)?
                         .ok_or("workflow run disappeared before execution")?;
-                    crate::workflow::WorkflowRunner::open_default()?
-                        .run_ready(&package, queued, &input, &executor)?;
+                    let runner = crate::workflow::WorkflowRunner::open_default()?;
+                    if initial_launch_only {
+                        runner.run_initial_launch(&package, queued, &input, &executor)?;
+                    } else {
+                        runner.run_ready(&package, queued, &input, &executor)?;
+                    }
                     Ok(())
                 })()
             }));
@@ -8600,7 +8605,7 @@ fn start_workflow_with_gateway(
     let request_id = format!("{}:{}", context.request_id, crate::workflow_request_id());
     let (package, run) =
         prepare_installed_workflow_run(&gateway, installed, &input, &context, &request_id)?;
-    dispatch_run_in_background(gateway, context, package, run.run_id.clone(), input)?;
+    dispatch_run_in_background(gateway, context, package, run.run_id.clone(), input, false)?;
     Ok(json!({
         "accepted": true,
         "run": run,
@@ -8614,7 +8619,46 @@ pub(crate) fn schedule_workflow_with_gateway(
     package_id: &str,
     mut input: serde_json::Value,
     context: InvocationContext,
+    request_id: Option<&str>,
 ) -> Result<serde_json::Value, Box<dyn std::error::Error>> {
+    // Per-invocation audit data can change when a client reconnects.
+    if let Some(object) = input.as_object_mut() {
+        object.remove("_origin");
+    }
+    if let Some(request_id) = request_id {
+        let (identity, fingerprint) =
+            workflow_launch_identity(&context, request_id, package_id, &input)?;
+        let ledger = crate::store::local_runs::LocalRunLedger::open_default()?;
+        let interaction_id = format!("workflow_int_{identity}");
+        let run = match ledger.workflow_launch_receipt(&interaction_id, &fingerprint)? {
+            Some(run) => run,
+            None => {
+                let installed = load_reviewed_workflow(package_id, None)?;
+                prepare_workflow_launch(
+                    &gateway,
+                    installed,
+                    &input,
+                    &context,
+                    &identity,
+                    Some(&fingerprint),
+                )?
+                .1
+            }
+        };
+        let dispatch_error = if run.has_unstarted_workflow_launch() {
+            dispatch_recorded_workflow_launch(gateway, context, &ledger, &run)
+                .err()
+                .map(|error| error.to_string())
+        } else {
+            None
+        };
+        let mut receipt = json!({"accepted": true, "request_id": request_id, "run": run});
+        if let Some(error) = dispatch_error {
+            receipt["dispatch_error"] = json!(error);
+        }
+        return Ok(receipt);
+    }
+
     if let Some(object) = input.as_object_mut() {
         object.insert(
             "_origin".to_string(),
@@ -8626,13 +8670,61 @@ pub(crate) fn schedule_workflow_with_gateway(
             }),
         );
     }
+    let installed = load_reviewed_workflow(package_id, None)?;
+    let request_id = format!("{}:{}", context.request_id, crate::workflow_request_id());
     let (package, run) =
-        prepare_workflow_run(gateway.clone(), package_id, input.clone(), &context)?;
-    dispatch_run_in_background(gateway, context, package, run.run_id.clone(), input)?;
+        prepare_installed_workflow_run(&gateway, installed, &input, &context, &request_id)?;
+    dispatch_run_in_background(gateway, context, package, run.run_id.clone(), input, false)?;
     Ok(json!({
         "accepted": true,
         "run": run,
     }))
+}
+
+fn workflow_launch_identity(
+    context: &InvocationContext,
+    request_id: &str,
+    package_id: &str,
+    input: &Value,
+) -> Result<(String, String), serde_json::Error> {
+    use crate::approval::policy::args_digest;
+
+    let caller = json!([
+        context.source.as_str(),
+        context.principal,
+        context.ai_client_id,
+        context.delegated_user_id,
+        request_id
+    ]);
+    let identity = format!("launch_{}", args_digest(&caller)?);
+    let fingerprint = args_digest(&json!([package_id, context.trusted_workspace_ref, input]))?;
+    Ok((identity, fingerprint))
+}
+
+fn dispatch_recorded_workflow_launch(
+    gateway: CapabilityGateway,
+    context: InvocationContext,
+    ledger: &crate::store::local_runs::LocalRunLedger,
+    run: &crate::agent_core_contracts::LocalRun,
+) -> Result<(), Box<dyn Error>> {
+    let interaction = workflow_resume_interaction(ledger, run)?;
+    let workflow = &interaction.business_context["workflow"];
+    let package_id = workflow["id"]
+        .as_str()
+        .ok_or("workflow package id is missing")?;
+    let digest = workflow["package_digest"]
+        .as_str()
+        .ok_or("workflow package digest is missing")?;
+    let installed = load_reviewed_workflow(package_id, Some(digest))?;
+    let input = interaction.business_context["input"].clone();
+    dispatch_run_in_background(
+        gateway,
+        context,
+        installed.package,
+        run.run_id.clone(),
+        input,
+        true,
+    )
 }
 
 pub(crate) fn schedule_resume_workflow_with_gateway(
@@ -8662,11 +8754,12 @@ pub(crate) fn schedule_resume_workflow_with_gateway(
     }))
 }
 
-fn prepare_workflow_run(
-    gateway: CapabilityGateway,
-    package_id: &str,
-    input: serde_json::Value,
+pub(crate) fn prepare_installed_workflow_run(
+    gateway: &CapabilityGateway,
+    installed: crate::workflow::InstalledWorkflow,
+    input: &Value,
     context: &InvocationContext,
+    request_id: &str,
 ) -> Result<
     (
         crate::workflow::WorkflowPackage,
@@ -8674,18 +8767,16 @@ fn prepare_workflow_run(
     ),
     Box<dyn std::error::Error>,
 > {
-    let installed =
-        crate::workflow::WorkflowStore::open_default()?.load_enabled_for_run(package_id)?;
-    let request_id = format!("{}:{}", context.request_id, crate::workflow_request_id());
-    prepare_installed_workflow_run(&gateway, installed, &input, context, &request_id)
+    prepare_workflow_launch(gateway, installed, input, context, request_id, None)
 }
 
-pub(crate) fn prepare_installed_workflow_run(
+fn prepare_workflow_launch(
     gateway: &CapabilityGateway,
     installed: crate::workflow::InstalledWorkflow,
     input: &Value,
     context: &InvocationContext,
     request_id: &str,
+    launch_fingerprint: Option<&str>,
 ) -> Result<
     (
         crate::workflow::WorkflowPackage,
@@ -8724,13 +8815,18 @@ pub(crate) fn prepare_installed_workflow_run(
         return Err(format!("workflow preflight failed: {}", report.blockers.join("; ")).into());
     }
     let runner = crate::workflow::WorkflowRunner::open_default()?;
-    let run = runner.start_in_workspace(
-        "local-agent",
-        &package,
-        request_id,
-        input,
-        &context.trusted_workspace_ref,
-    )?;
+    let workspace = &context.trusted_workspace_ref;
+    let run = match launch_fingerprint {
+        Some(fingerprint) => runner.start_recorded(
+            "local-agent",
+            &package,
+            request_id,
+            input,
+            workspace,
+            fingerprint,
+        )?,
+        None => runner.start_in_workspace("local-agent", &package, request_id, input, workspace)?,
+    };
     Ok((package, run))
 }
 
@@ -9822,6 +9918,155 @@ mod tests {
             .install_from_directory(&source)
             .unwrap()
             .package
+    }
+
+    #[test]
+    fn workflow_launch_recovers_lost_receipt_through_capability_gateway() {
+        let _lock = crate::store::paths::test_env_lock();
+        let env = WorkflowResumeHome::new();
+        let mut fixture = workflow_resume_package("com.example.workflow-launch-test");
+        fixture.steps[0].capability_id = "schedule.list".into();
+        fixture.capabilities = vec!["schedule.list".into()];
+        let package = install_workflow_resume_package(&env.root, &fixture);
+        let gateway = env.gateway();
+        let launch = json!({
+            "workflow_id": package.id,
+            "request_id": "launch-receipt-fixture",
+            "input": {}
+        });
+        let caller = || {
+            InvocationContext::new(
+                crate::capability::types::InvocationSource::Mcp,
+                "ai-client:fixture",
+            )
+        };
+        // Emulate shutdown after committing the launch and before spawning its
+        // worker. The first gateway request must pick up that existing record.
+        let ledger = crate::store::local_runs::LocalRunLedger::open_default().unwrap();
+        let (identity, fingerprint) = workflow_launch_identity(
+            &caller(),
+            "launch-receipt-fixture",
+            &package.id,
+            &launch["input"],
+        )
+        .unwrap();
+        let admitted = crate::workflow::WorkflowRunner::with_ledger(ledger.clone())
+            .start_recorded(
+                "local-agent",
+                &package,
+                &identity,
+                &launch["input"],
+                "",
+                &fingerprint,
+            )
+            .unwrap();
+        assert!(admitted.has_unstarted_workflow_launch());
+
+        let first = gateway
+            .invoke(&caller(), "workflow.run.start", launch.clone())
+            .unwrap();
+        let run_id = first["run"]["run_id"].as_str().unwrap().to_owned();
+        assert_eq!(run_id, admitted.run_id);
+        assert!(first["dispatch_error"].is_null(), "{first}");
+        drop(first);
+
+        // The client reconnects with a new transport request and retries while
+        // the original worker may still be running.
+        let gateway = env.gateway();
+        let replay = gateway
+            .invoke(&caller(), "workflow.run.start", launch.clone())
+            .unwrap();
+        assert_eq!(replay["request_id"], launch["request_id"]);
+        assert_eq!(replay["run"]["run_id"], run_id);
+        assert!(replay["dispatch_error"].is_null(), "{replay}");
+
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let run = ledger.get_run(&run_id).unwrap().unwrap();
+            if run.status.is_terminal() {
+                assert_eq!(
+                    run.status,
+                    crate::agent_core_contracts::LocalRunStatus::Succeeded,
+                    "{run:?}"
+                );
+                break;
+            }
+            assert!(Instant::now() < deadline, "{run:?}");
+            thread::sleep(Duration::from_millis(10));
+        }
+        let terminal = gateway
+            .invoke(&caller(), "workflow.run.start", launch.clone())
+            .unwrap();
+        assert_eq!(terminal["run"]["status"], "succeeded");
+        let snapshot = gateway
+            .invoke(&caller(), "workflow.run.get", json!({"run_id":run_id}))
+            .unwrap();
+        assert_eq!(snapshot["run"]["run_id"], run_id);
+        let summary = gateway
+            .invoke(
+                &caller(),
+                "workflow.run.get",
+                json!({"run_id":run_id, "summary_only":true}),
+            )
+            .unwrap();
+        assert_eq!(summary, json!({"run":snapshot["run"]}));
+        assert_eq!(
+            snapshot["events"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|event| event["event_type"] == "tool_started")
+                .count(),
+            1
+        );
+        let mut changed = launch;
+        changed["input"] = json!({"workspace_root": "unreviewed"});
+        let failure = gateway
+            .invoke(&caller(), "workflow.run.start", changed)
+            .unwrap_err();
+        assert!(
+            failure
+                .to_string()
+                .contains("WORKFLOW_LAUNCH_REQUEST_CONFLICT"),
+            "{failure}"
+        );
+        assert_eq!(
+            ledger
+                .list_runs(20)
+                .unwrap()
+                .iter()
+                .filter(|run| {
+                    run.source == crate::agent_core_contracts::InteractionSource::Workflow
+                })
+                .count(),
+            1
+        );
+
+        let fresh_launch = json!({
+            "workflow_id": package.id,
+            "request_id": "launch-fresh-fixture",
+            "input": {}
+        });
+        let fresh = gateway
+            .invoke(&caller(), "workflow.run.start", fresh_launch)
+            .unwrap();
+        assert_eq!(fresh["accepted"], true);
+        assert!(fresh["dispatch_error"].is_null(), "{fresh}");
+        let fresh_id = fresh["run"]["run_id"].as_str().unwrap();
+        assert_ne!(fresh_id, run_id);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let run = ledger.get_run(fresh_id).unwrap().unwrap();
+            if run.status.is_terminal() {
+                assert_eq!(
+                    run.status,
+                    crate::agent_core_contracts::LocalRunStatus::Succeeded
+                );
+                break;
+            }
+            assert!(Instant::now() < deadline, "{run:?}");
+            thread::sleep(Duration::from_millis(10));
+        }
     }
 
     fn assert_workflow_resume_rejected(
