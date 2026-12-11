@@ -4,6 +4,7 @@ use crate::approval::{
     types::ApprovalSubject,
 };
 use crate::capability::{
+    capability_broker::{CapabilityBrokerSession, Dispatcher, BROKER_TOKEN_ENV, BROKER_URL_ENV},
     plugin::{self, PluginRegistryItem},
     service::CapabilityGateway,
 };
@@ -49,6 +50,8 @@ const TICK: Duration = Duration::from_secs(1);
 const LEASE_TTL: i64 = 60;
 const RETRY: Duration = Duration::from_secs(15);
 const MAX_DIAGNOSTIC_LINE_BYTES: u64 = 96;
+const WORKBENCH_ORGANIZER: &str = "work-log.feedback.stream.organize";
+const WORKBENCH_TEXT_MODEL: &str = "media.text.generate";
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -2056,6 +2059,81 @@ fn stream_organizer(record: &Subscription) -> Result<(PluginRegistryItem, &str)>
     Ok((plugin, capability))
 }
 
+fn decide_stream_response(
+    plugin: &PluginRegistryItem,
+    capability: &str,
+    path: &Path,
+    record: &Subscription,
+    ledger: &LocalRunLedger,
+    lease: &Mutex<ChannelReceiverLease>,
+    scope: &Scope,
+    message: &StreamInboxEntry,
+    check: &dyn Fn() -> Result<()>,
+) -> Result<Value> {
+    check()?;
+    let mut environment = vec![("HIMIND_CHANNEL_ORGANIZER".into(), capability.into())];
+    let broker = if scope.kind == crate::channels::contracts::ConversationKind::Group
+        && plugin.id == "com.himind.work-log"
+        && capability == WORKBENCH_ORGANIZER
+        && plugin
+            .capability_dependencies
+            .iter()
+            .any(|dependency| dependency == WORKBENCH_TEXT_MODEL)
+    {
+        let path = path.to_owned();
+        let record = record.clone();
+        let ledger = ledger.clone();
+        let receiver = lease
+            .lock()
+            .map_err(|_| "CHANNEL_STREAM_LEASE_UNAVAILABLE")?
+            .clone();
+        let used = std::sync::atomic::AtomicBool::new(false);
+        let dispatch: Dispatcher = Arc::new(move |_, input| {
+            let _policy = read_policy(&path).map_err(|error| error.to_string())?;
+            ensure_current(&path, &record).map_err(|error| error.to_string())?;
+            ledger
+                .validate_channel_receiver(&receiver, now())
+                .map_err(|error| error.to_string())?;
+            if used.swap(true, std::sync::atomic::Ordering::AcqRel) {
+                return Err("CHANNEL_RESPONSE_MODEL_ALREADY_USED".into());
+            }
+            crate::app::ai_capability_bus::execute_channel_text(&input, Duration::from_secs(7))
+                .map_err(|error| error.to_string())
+        });
+        CapabilityBrokerSession::start(
+            &plugin.id,
+            capability,
+            &[WORKBENCH_TEXT_MODEL.into()],
+            vec![capability.into()],
+            Duration::from_secs(10),
+            dispatch,
+        )?
+    } else {
+        None
+    };
+    if let Some(broker) = &broker {
+        environment.push((BROKER_URL_ENV.into(), broker.url.clone()));
+        environment.push((BROKER_TOKEN_ENV.into(), broker.token.clone()));
+    }
+    plugin::invoke_plugin_capability_checked(
+        plugin,
+        capability,
+        json!({"operation":"response", "material":{
+            "subscription_id":record.id, "kind":scope.kind, "organization_id":scope.organization_id,
+            "account_id":scope.account_id, "message": {
+                "conversation_id":message.conversation_id, "sender_id":message.sender_id,
+                "message_id":message.message_id, "request_id":message.request_id,
+                "occurred_at_ms":message.occurred_at_ms, "received_at":message.received_at,
+                "text":message.text.chars().take(1501).collect::<String>()
+            }
+        }}),
+        None,
+        &environment,
+        false,
+        Some(check),
+    )
+}
+
 fn organize_pending(
     path: &Path,
     record: &Subscription,
@@ -2121,22 +2199,8 @@ fn organize_pending(
             return finish(ChannelInboxOutcome::Ignored);
         }
         let decide = || {
-            plugin::invoke_plugin_capability_checked(
-                &plugin,
-                capability,
-                json!({"operation":"response", "material":{
-                    "subscription_id":record.id, "kind":scope.kind, "organization_id":scope.organization_id,
-                    "account_id":scope.account_id, "message": {
-                        "conversation_id":message.conversation_id, "sender_id":message.sender_id,
-                        "message_id":message.message_id, "request_id":message.request_id,
-                        "occurred_at_ms":message.occurred_at_ms, "received_at":message.received_at,
-                        "text":message.text.chars().take(1501).collect::<String>()
-                    }
-                }}),
-                None,
-                &[("HIMIND_CHANNEL_ORGANIZER".into(), capability.into())],
-                false,
-                Some(&check),
+            decide_stream_response(
+                &plugin, capability, path, record, ledger, lease, scope, &message, &check,
             )
         };
         if reply_drafts::process(
@@ -2199,24 +2263,17 @@ fn organize_pending(
             .ok_or("CHANNEL_STREAM_APPROVAL_UNAVAILABLE")?;
         let approved_at = i64::try_from(fact.resolved_at_unix.max(fact.created_at_unix))?;
         let decide = || {
-            plugin::invoke_plugin_capability_checked(
+            decide_stream_response(
                 &plugin,
                 capability,
-                json!({"operation":"response", "material":{
-                    "subscription_id":record.id, "kind":"group", "organization_id":scope.organization_id,
-                    "account_id":scope.account_id, "message": {
-                        "conversation_id":message.conversation_id, "sender_id":message.sender_id,
-                        "message_id":message.message_id, "request_id":message.request_id,
-                        "occurred_at_ms":message.occurred_at_ms, "received_at":message.received_at,
-                        "text":message.text.chars().take(1501).collect::<String>()
-                    }
-                }}),
-                None,
-                &[("HIMIND_CHANNEL_ORGANIZER".into(), capability.into())],
-                false,
-                Some(&check),
+                path,
+                record,
+                ledger,
+                lease,
+                &reply_scope,
+                &message,
+                &check,
             )
-            .map_err(Into::into)
         };
         if reply_drafts::process(
             ledger,

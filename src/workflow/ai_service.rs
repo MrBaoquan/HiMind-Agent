@@ -102,7 +102,10 @@ fn text_request(
 
 /// Called only after the capability bus resolves a permitted service/model.
 /// Uses the same bounded transport and completion checks as Workflow inference.
-pub(crate) fn generate_text_attempt(input: &Value) -> Result<Value, Box<dyn Error>> {
+pub(crate) fn generate_text_attempt(
+    input: &Value,
+    timeout: Duration,
+) -> Result<Value, Box<dyn Error>> {
     let id = input["service"]
         .as_str()
         .and_then(|s| s.strip_prefix("custom:"))
@@ -123,7 +126,7 @@ pub(crate) fn generate_text_attempt(input: &Value) -> Result<Value, Box<dyn Erro
         &service.base_url,
         &key,
         body,
-        Duration::from_secs(240),
+        timeout,
         &|| Ok(false),
     ))?;
     let text = response_text(&service.protocol, &response)?;

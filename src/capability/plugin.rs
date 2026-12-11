@@ -2321,6 +2321,8 @@ fn invoke_plugin_process(
         .stderr(Stdio::piped())
         .env_remove("HIMIND_VERIFIED_BINDING")
         .env_remove("HIMIND_CHANNEL_ORGANIZER")
+        .env_remove(crate::capability::capability_broker::BROKER_URL_ENV)
+        .env_remove(crate::capability::capability_broker::BROKER_TOKEN_ENV)
         .env_remove("HIMIND_CONTROL_PLANE_URL")
         .env_remove("HIMIND_DASHBOARD_URL")
         .env_remove("HIMIND_API_BASE")
@@ -2950,7 +2952,8 @@ pub(crate) fn validate_manifest_contributions(
             || preview.schema != CONVERSATION_PREVIEW_SCHEMA
             || !valid_capability_segment(&preview.project_root_field)
             || preview.tool_path.as_ref().is_some_and(|tool| {
-                !valid_capability_segment(&tool.field) || tool.label.trim().is_empty()
+                !valid_capability_segment(&tool.field)
+                    || tool.label.trim().is_empty()
                     || tool.field == preview.project_root_field
             })
         {

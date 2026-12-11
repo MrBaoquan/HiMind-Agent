@@ -6,6 +6,7 @@
 
 use serde_json::{json, Map, Value};
 use std::error::Error;
+use std::time::Duration;
 
 use crate::store::ai_services::{
     self, CAP_AUDIO_SPEECH, CAP_AUDIO_TRANSCRIBE, CAP_CHAT, CAP_IMAGE_EDIT, CAP_IMAGE_GENERATE,
@@ -343,9 +344,13 @@ fn with_attempt(input: &Value, service_id: &str, model: &str) -> Value {
     Value::Object(object)
 }
 
-fn invoke(capability: &str, payload: &Value) -> Result<Value, Box<dyn Error>> {
+fn invoke(
+    capability: &str,
+    payload: &Value,
+    text_timeout: Duration,
+) -> Result<Value, Box<dyn Error>> {
     match capability {
-        CAP_CHAT => crate::workflow::generate_text_attempt(payload),
+        CAP_CHAT => crate::workflow::generate_text_attempt(payload, text_timeout),
         CAP_IMAGE_GENERATE => crate::app::local_image::generate(payload),
         CAP_IMAGE_EDIT => crate::app::local_image::edit(payload),
         CAP_VIDEO_GENERATE => crate::app::local_video::generate(payload),
@@ -418,10 +423,27 @@ fn decorate(
 /// Execute one media capability with an explicit, same-capability fallback path.
 pub(crate) fn execute_media(capability: &str, input: &Value) -> Result<Value, Box<dyn Error>> {
     let plan = ai_services::capability_selection_plan(capability, input)?;
-    execute_plan(capability, input, &plan)
+    execute_plan(capability, input, &plan, Duration::from_secs(240))
 }
 
-fn execute_plan(capability: &str, input: &Value, plan: &Value) -> Result<Value, Box<dyn Error>> {
+pub(crate) fn execute_channel_text(
+    input: &Value,
+    timeout: Duration,
+) -> Result<Value, Box<dyn Error>> {
+    let schema = crate::store::ai_selection::extend_schema(crate::workflow::text_schema());
+    crate::capability::service::validate_capability_input_schema(&schema, input)?;
+    let mut input = input.clone();
+    input["fallback"] = json!("none");
+    let plan = ai_services::capability_selection_plan(CAP_CHAT, &input)?;
+    execute_plan(CAP_CHAT, &input, &plan, timeout)
+}
+
+fn execute_plan(
+    capability: &str,
+    input: &Value,
+    plan: &Value,
+    text_timeout: Duration,
+) -> Result<Value, Box<dyn Error>> {
     let attempts = plan
         .get("attempts")
         .and_then(Value::as_array)
@@ -466,7 +488,11 @@ fn execute_plan(capability: &str, input: &Value, plan: &Value) -> Result<Value, 
             "model": model,
             "state": "running",
         }));
-        match invoke(capability, &with_attempt(input, service_id, model)) {
+        match invoke(
+            capability,
+            &with_attempt(input, service_id, model),
+            text_timeout,
+        ) {
             Ok(result) => {
                 if let Some(last) = attempt_log.last_mut() {
                     last["state"] = json!("succeeded");
@@ -580,7 +606,7 @@ pub(crate) fn test(input: &Value) -> Result<Value, Box<dyn Error>> {
             json!({"state": "needs_input", "capability": capability, "service_id": service_id, "preflight": preflight_result, "route": plan}),
         );
     }
-    let result = execute_plan(capability, &payload, &plan)?;
+    let result = execute_plan(capability, &payload, &plan, Duration::from_secs(240))?;
     Ok(
         json!({"state": "accepted", "capability": capability, "service_id": service_id, "model": model, "result": result, "route": plan}),
     )
