@@ -471,7 +471,7 @@ export const managedSessions = {
   settings: (session_id: string, refresh_models?: boolean) =>
     call<ManagedSettings>('settings', { session_id, ...(refresh_models ? { refresh_models } : {}) }),
   codexModels: (workspace_root: string) => call<ManagedModelOption[]>('codex.models', { workspace_root }),
-  acpModels: (workspace_root: string, runtime_provider: 'acp.deepseek-harness' | 'acp.opencode' | 'acp.workbuddy', runtime_instance_id?: string) =>
+  acpModels: (workspace_root: string, runtime_provider: 'acp.deepseek-harness' | 'acp.opencode' | 'acp.workbuddy' | 'acp.antigravity', runtime_instance_id?: string) =>
     call<ManagedModelOption[]>('acp.models', { workspace_root, runtime_provider, ...(runtime_instance_id ? { runtime_instance_id } : {}) }),
   setModel: (session_id: string, model_id: string) => call<ManagedSettings>('model.set', { session_id, model_id }),
   locateResult: (session_id: string, path: string) =>

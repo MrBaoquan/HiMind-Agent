@@ -419,9 +419,9 @@ fn register_managed_session_with_executor(
         crate::runtime::acp::managed::OPENCODE_PROVIDER => Some(SessionSource::OpenCode),
         // Managed ACP history is recorded by this host. The separate WorkBuddy
         // desktop history source does not identify a WorkBuddy Code CLI session.
-        runtime::deepseek_harness::PROVIDER | crate::runtime::acp::managed::WORKBUDDY_PROVIDER => {
-            None
-        }
+        runtime::deepseek_harness::PROVIDER
+        | crate::runtime::acp::managed::WORKBUDDY_PROVIDER
+        | crate::runtime::acp::managed::ANTIGRAVITY_PROVIDER => None,
         _ => return Err("SESSION_RUNTIME_PROVIDER_UNSUPPORTED".into()),
     };
     let mut reference = runtime::control::SessionRuntimeReference::new_managed(

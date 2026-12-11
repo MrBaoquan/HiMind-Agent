@@ -52,6 +52,9 @@ pub(crate) fn creation_access_for(
     backend: Backend,
     value: Option<&str>,
 ) -> Result<Option<String>, String> {
+    if backend == Backend::Antigravity && value != Some("full_access") {
+        return Err("ANTIGRAVITY_EXECUTION_ACCESS_UNAVAILABLE".into());
+    }
     // Missing access is the old immutable read-only contract. Preserve its
     // absent durable-intent field so retries of pre-upgrade requests match.
     value
@@ -180,7 +183,13 @@ impl Request {
         } else if self.operation == "create"
             || (self.operation == "probe" && backend == Backend::OpenCode)
         {
-            backend.access(self.execution_access.as_deref())?;
+            let access = backend.access(self.execution_access.as_deref())?;
+            if self.operation == "create"
+                && backend == Backend::Antigravity
+                && access != ExecutionAccess::FullAccess
+            {
+                return Err("ANTIGRAVITY_EXECUTION_ACCESS_UNAVAILABLE".into());
+            }
         } else if self.execution_access.is_some() {
             return Err("SESSION_EXECUTION_ACCESS_IMMUTABLE".into());
         }
@@ -469,7 +478,7 @@ fn prompt_dispatch_error(phase: PromptPhase, error: &str) -> String {
         "DEEPSEEK_HARNESS_PIPE_UNAVAILABLE"
         | "DEEPSEEK_HARNESS_CONNECTION_LOST"
         | "DEEPSEEK_HARNESS_DELIVERY_UNCONFIRMED" => "CONNECTION",
-        "WORKBUDDY_AUTH_REQUIRED" => "AUTH_REQUIRED",
+        "WORKBUDDY_AUTH_REQUIRED" | "ANTIGRAVITY_AUTH_REQUIRED" => "AUTH_REQUIRED",
         "WORKBUDDY_REQUEST_RECEIPT_UNCONFIRMED" => "REQUEST_MISMATCH",
         "SESSION_AI_SERVICE_BINDING_CHANGED" => "BINDING_CHANGED",
         _ => "FAILED",
@@ -1543,6 +1552,10 @@ impl Owner {
             .set_session_stream_state(&session.session_id, "stopped")
             .map_err(|_| "DEEPSEEK_HARNESS_LEDGER_UNAVAILABLE")?;
         let mut outcome = json!({"outcome":status.1});
+        if self.installation.backend() == Backend::Antigravity && status.0 == "turn.completed" {
+            outcome["origin"] = json!("native_prompt_response");
+            outcome["request_id"] = json!(request_id);
+        }
         // A successful WorkBuddy result echoed this request's native ID.
         if let Some(native_request) = workbuddy_request.filter(|_| status.0 == "turn.completed") {
             outcome["origin"] = json!("native_prompt_response");
@@ -1881,7 +1894,7 @@ fn model_settings_for(current_config: &Value, default_config: &Value, backend: B
         let entries = config["configOptions"].as_array()?;
         let model =
             entries.iter().find(|entry| entry["category"] == "model")?["currentValue"].as_str()?;
-        if backend == Backend::WorkBuddy {
+        if matches!(backend, Backend::WorkBuddy | Backend::Antigravity) {
             let model = model_options(config, backend)
                 .into_iter()
                 .find(|row| row["id"] == model)?;
@@ -2257,13 +2270,17 @@ impl Process {
                 break;
             };
             if row["id"].as_u64() == Some(id) && row.get("method").is_none() {
-                if self.backend == Backend::WorkBuddy
+                if matches!(self.backend, Backend::WorkBuddy | Backend::Antigravity)
                     && row["error"]["code"] == -32000
                     && row["error"]["message"]
                         .as_str()
                         .is_some_and(|message| message.starts_with("Authentication required"))
                 {
-                    return Err("WORKBUDDY_AUTH_REQUIRED".into());
+                    return Err(if self.backend == Backend::Antigravity {
+                        "ANTIGRAVITY_AUTH_REQUIRED".into()
+                    } else {
+                        "WORKBUDDY_AUTH_REQUIRED".into()
+                    });
                 }
                 return row
                     .get("result")
@@ -2461,9 +2478,7 @@ mod tests {
             );
             if mode == "workspace_write" {
                 assert_eq!(
-                    preview
-                        .validate_access_for(Backend::OpenCode)
-                        .unwrap_err(),
+                    preview.validate_access_for(Backend::OpenCode).unwrap_err(),
                     "OPENCODE_WORKSPACE_SANDBOX_UNAVAILABLE"
                 );
             } else {
@@ -2903,6 +2918,27 @@ mod tests {
         assert_eq!(settings["can_change_model"], true);
         assert!(!settings.to_string().contains("never-project"));
         assert!(!settings.to_string().contains("private"));
+    }
+
+    #[test]
+    fn antigravity_model_settings_preserve_raw_cli_model_ids_without_provider_guessing() {
+        let model = json!({
+            "id":"model","category":"model","type":"select",
+            "currentValue":"gemini-3-pro",
+            "options":[
+                {"value":"gemini-3-pro","name":"Gemini 3 Pro","apiKey":"never-project"},
+                {"value":"gemini-3-flash","name":"Gemini 3 Flash"}
+            ]
+        });
+        let config = json!({"sessionId":"native","configOptions":[model]});
+        let settings = model_settings_for(&config, &config, Backend::Antigravity);
+        assert_eq!(settings["state"], "ready");
+        assert_eq!(settings["current_model_id"], "gemini-3-pro");
+        assert_eq!(settings["current_model"]["model"], "Gemini 3 Pro");
+        assert_eq!(settings["available_models"][0]["id"], "gemini-3-pro");
+        assert_eq!(settings["available_models"][1]["id"], "gemini-3-flash");
+        assert_eq!(settings["can_change_model"], true);
+        assert!(!settings.to_string().contains("apiKey"));
     }
 
     #[test]

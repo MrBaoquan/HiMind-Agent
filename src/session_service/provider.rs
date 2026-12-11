@@ -1,6 +1,8 @@
 //! Provider routing shared by workspace, MCP and extension session consumers.
 use super::runtime;
-use crate::runtime::acp::managed::{Backend, OPENCODE_PROVIDER, WORKBUDDY_PROVIDER};
+use crate::runtime::acp::managed::{
+    Backend, ANTIGRAVITY_PROVIDER, OPENCODE_PROVIDER, WORKBUDDY_PROVIDER,
+};
 use crate::store::local_runs::session_executor::SessionExecutorBinding;
 use serde_json::{json, Value};
 
@@ -13,6 +15,7 @@ pub(super) fn supported(provider: &str) -> bool {
             | runtime::deepseek_harness::PROVIDER
             | OPENCODE_PROVIDER
             | WORKBUDDY_PROVIDER
+            | ANTIGRAVITY_PROVIDER
     )
 }
 
@@ -200,7 +203,10 @@ pub(super) fn prepare_instance(
             runtime::claude::call(workspace, claude_request("probe", None, &Value::Null))?;
             Ok(Prepared::Claude(workspace.into()))
         }
-        runtime::deepseek_harness::PROVIDER | OPENCODE_PROVIDER | WORKBUDDY_PROVIDER => {
+        runtime::deepseek_harness::PROVIDER
+        | OPENCODE_PROVIDER
+        | WORKBUDDY_PROVIDER
+        | ANTIGRAVITY_PROVIDER => {
             let backend =
                 Backend::for_provider(provider).ok_or("SESSION_RUNTIME_PROVIDER_UNSUPPORTED")?;
             let instance = crate::runtime::acp::managed::selected_instance(backend, instance)?;
@@ -229,6 +235,9 @@ pub(super) fn creation_access(
         }
         WORKBUDDY_PROVIDER => {
             runtime::deepseek_harness::creation_access_for(Backend::WorkBuddy, value)
+        }
+        ANTIGRAVITY_PROVIDER => {
+            runtime::deepseek_harness::creation_access_for(Backend::Antigravity, value)
         }
         _ if value.is_none() => Ok(None),
         _ => Err("SESSION_RUNTIME_PROVIDER_UNSUPPORTED".into()),
@@ -461,7 +470,10 @@ pub(super) fn command(
                 claude_request(operation, Some(reference.session_id.clone()), payload),
             )
         }
-        runtime::deepseek_harness::PROVIDER | OPENCODE_PROVIDER | WORKBUDDY_PROVIDER => {
+        runtime::deepseek_harness::PROVIDER
+        | OPENCODE_PROVIDER
+        | WORKBUDDY_PROVIDER
+        | ANTIGRAVITY_PROVIDER => {
             let operation = match command_type {
                 "message.inject" => "send",
                 "session.interrupt" => "interrupt",
@@ -592,18 +604,19 @@ pub(super) fn reconcile(
                 &Value::Null,
             ),
         ),
-        runtime::deepseek_harness::PROVIDER | OPENCODE_PROVIDER | WORKBUDDY_PROVIDER => {
-            runtime::deepseek_harness::call_for(
-                Backend::for_provider(&reference.runtime_provider)
-                    .ok_or("SESSION_RUNTIME_PROVIDER_UNSUPPORTED")?,
-                workspace,
-                deepseek_request(
-                    "reconcile",
-                    Some(reference.session_id.clone()),
-                    &Value::Null,
-                ),
-            )
-        }
+        runtime::deepseek_harness::PROVIDER
+        | OPENCODE_PROVIDER
+        | WORKBUDDY_PROVIDER
+        | ANTIGRAVITY_PROVIDER => runtime::deepseek_harness::call_for(
+            Backend::for_provider(&reference.runtime_provider)
+                .ok_or("SESSION_RUNTIME_PROVIDER_UNSUPPORTED")?,
+            workspace,
+            deepseek_request(
+                "reconcile",
+                Some(reference.session_id.clone()),
+                &Value::Null,
+            ),
+        ),
         _ => Err("SESSION_RUNTIME_PROVIDER_UNSUPPORTED".into()),
     }
 }
@@ -626,6 +639,9 @@ pub(super) fn preview(reference: &runtime::control::SessionRuntimeReference) -> 
         }
         WORKBUDDY_PROVIDER => {
             runtime::deepseek_harness::read_preview_for(Backend::WorkBuddy, workspace, id)
+        }
+        ANTIGRAVITY_PROVIDER => {
+            runtime::deepseek_harness::read_preview_for(Backend::Antigravity, workspace, id)
         }
         _ => None,
     };

@@ -25,6 +25,11 @@ pub(crate) fn probe(provider: &str) -> Result<Value, String> {
             return Ok(report);
         }
     }
+    if provider == super::managed::ANTIGRAVITY_PROVIDER {
+        let installation =
+            super::managed::Installation::discover(super::managed::Backend::Antigravity)?;
+        return probe_selected_profile(provider, &installation.workflow_profile()?);
+    }
     probe_selected_profile(provider, &profile)
 }
 

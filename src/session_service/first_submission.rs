@@ -326,7 +326,10 @@ fn submit(
     let session = &creation["session"]["session_id"];
     if matches!(
         input.runtime_provider.as_str(),
-        "acp.deepseek-harness" | "acp.opencode" | crate::runtime::acp::managed::WORKBUDDY_PROVIDER
+        "acp.deepseek-harness"
+            | "acp.opencode"
+            | crate::runtime::acp::managed::WORKBUDDY_PROVIDER
+            | crate::runtime::acp::managed::ANTIGRAVITY_PROVIDER
     ) {
         if let Some(model) = &input.model_id {
             let settings = invoke("model.set", json!({"session_id":session,"model_id":model}));
@@ -358,6 +361,7 @@ fn submit(
             | "acp.deepseek-harness"
             | "personal.claude"
             | crate::runtime::acp::managed::WORKBUDDY_PROVIDER
+            | crate::runtime::acp::managed::ANTIGRAVITY_PROVIDER
     ) {
         send["expected_provider"] = json!(input.runtime_provider);
         send["expected_execution_access"] = json!(input.execution_access.as_deref().unwrap_or(
@@ -420,6 +424,68 @@ mod tests {
         ledger
             .update_session_request(id, "prepared", state, receipt)
             .unwrap();
+    }
+
+    #[test]
+    fn antigravity_first_send_requires_confirmed_native_model_before_admission() {
+        for confirmed in [false, true] {
+            let (ledger, mut input, _) = fixture();
+            input.runtime_provider = crate::runtime::acp::managed::ANTIGRAVITY_PROVIDER.into();
+            input.execution_access = Some("full_access".into());
+            input.model_id = Some("gemini-fixture-b".into());
+            let session = SessionRuntimeReference::new_managed(
+                &input.runtime_provider,
+                "agy-native",
+                Some(input.workspace_root.clone()),
+                Some(input.project_id.clone()),
+            )
+            .unwrap();
+            ledger
+                .register_session_binding_with_access(&session, Some("full_access"))
+                .unwrap();
+            let id = input.request_id.clone();
+            let calls = RefCell::new(Vec::new());
+            let gateway = |operation: &str, args: Value| {
+                calls.borrow_mut().push(operation.to_owned());
+                match operation {
+                    "create" => {
+                        let receipt = json!({"request_id":id,"session":session});
+                        record_creation(&ledger, &id, &receipt, "accepted");
+                        Ok(receipt)
+                    }
+                    "model.set" => {
+                        assert_eq!(args["model_id"], "gemini-fixture-b");
+                        Ok(
+                            json!({"session_id":session.session_id,"runtime_provider":session.runtime_provider,
+                            "current_model_id":if confirmed { "gemini-fixture-b" } else { "gemini-fixture-a" },"state":"ready"}),
+                        )
+                    }
+                    "send" => {
+                        assert!(confirmed);
+                        assert_eq!(args["expected_provider"], "acp.antigravity");
+                        assert_eq!(args["expected_execution_access"], "full_access");
+                        let receipt = requests::enqueue(
+                            &ledger,
+                            &session,
+                            "确认原请求",
+                            args["request_id"].as_str(),
+                            Some("gemini-fixture-b"),
+                            &json!({}),
+                        )?;
+                        Ok(receipt)
+                    }
+                    _ => panic!("unexpected {operation}"),
+                }
+            };
+            let result = submit(&ledger, &key(&id).unwrap(), input, &gateway).unwrap();
+            if confirmed {
+                assert_eq!(result["state"], "accepted");
+                assert_eq!(*calls.borrow(), ["create", "model.set", "send"]);
+            } else {
+                assert_eq!(result["state"], "rejected");
+                assert_eq!(*calls.borrow(), ["create", "model.set"]);
+            }
+        }
     }
 
     #[test]

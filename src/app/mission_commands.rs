@@ -781,7 +781,11 @@ fn list_mission_execution_options_with_harness(
         .into_iter()
         .map(|report| (report.provider.clone(), report))
         .collect::<std::collections::BTreeMap<_, _>>();
-    let profiles = crate::store::acp_profiles::list().map_err(|error| error.to_string())?;
+    let profiles = crate::store::acp_profiles::list()
+        .map_err(|error| error.to_string())?
+        .into_iter()
+        .filter(|profile| profile.provider_id != crate::runtime::acp::managed::ANTIGRAVITY_PROVIDER)
+        .collect::<Vec<_>>();
     let mut catalogs = std::collections::BTreeMap::new();
     // Probe independently, with bounded concurrency, so one slow client does
     // not serialize the first load of every other executor's model list.

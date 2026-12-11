@@ -956,7 +956,9 @@ pub(crate) fn probe_installations() -> Vec<RuntimeInstallationReport> {
     };
     let mut reports: Vec<_> = profiles
         .into_iter()
-        .filter(|(provider, _)| provider != deepseek_harness::PROVIDER)
+        .filter(|(provider, _)| {
+            provider != deepseek_harness::PROVIDER && provider != managed::ANTIGRAVITY_PROVIDER
+        })
         .map(|(provider, profile)| installation_report(&provider, &profile))
         .collect();
     reports.push(deepseek_harness::installation_report());
@@ -970,14 +972,17 @@ pub(crate) fn workflow_instance_report(
     instance: &str,
 ) -> Result<RuntimeInstallationReport, String> {
     crate::workflow::validate_runtime_instance(provider, Some(instance))?;
+    if provider == managed::ANTIGRAVITY_PROVIDER {
+        return Err("WORKFLOW_EXECUTOR_UNSUPPORTED".into());
+    }
     if provider == deepseek_harness::PROVIDER {
         // The official managed distribution has no credential-bearing AcpProfile.
         // This report does not prepare a command or probe a running adapter.
         return Ok(deepseek_harness::installation_report());
     }
     let profile = if provider == managed::OPENCODE_PROVIDER {
-        managed::Installation::discover_instance(managed::Backend::OpenCode, Some(instance))?
-            .workflow_profile()?
+        let backend = managed::Backend::for_provider(provider).ok_or("ACP_PROFILE_UNAVAILABLE")?;
+        managed::Installation::discover_instance(backend, Some(instance))?.workflow_profile()?
     } else {
         profile_for(provider).map_err(|_| "ACP_PROFILE_UNAVAILABLE")?
     };
@@ -990,19 +995,38 @@ fn installation_report(provider: &str, profile: &AcpProfile) -> RuntimeInstallat
     let policy = profile_permission_policy(profile);
     let native_opencode =
         managed::opencode_profile_candidate(Path::new(&profile.executable), &profile.args);
-    let resolved = native_opencode
-        .then(|| managed::Installation::resolve_opencode(provider.into(), profile.clone()))
-        .transpose();
+    let native_antigravity = provider == managed::ANTIGRAVITY_PROVIDER
+        && managed::antigravity_profile_candidate(Path::new(&profile.executable), &profile.args);
+    let resolved = if provider == managed::ANTIGRAVITY_PROVIDER {
+        if native_antigravity {
+            managed::Installation::resolve_antigravity(provider.into(), profile.clone()).map(Some)
+        } else {
+            Err("ANTIGRAVITY_PROFILE_INVALID".to_string())
+        }
+    } else if native_opencode {
+        managed::Installation::resolve_opencode(provider.into(), profile.clone()).map(Some)
+    } else {
+        Ok(None)
+    };
     let followed = resolved
         .as_ref()
         .ok()
         .and_then(Option::as_ref)
         .is_some_and(managed::Installation::uses_desktop_fallback);
     let executable = match resolved {
-        Ok(Some(installation)) => installation
-            .resolved_opencode_executable()
-            .map(Path::to_path_buf)
-            .ok_or_else(|| "OPENCODE_RUNTIME_UNAVAILABLE".into()),
+        Ok(Some(installation)) if installation.backend() == managed::Backend::OpenCode => {
+            installation
+                .resolved_opencode_executable()
+                .map(Path::to_path_buf)
+                .ok_or_else(|| "OPENCODE_RUNTIME_UNAVAILABLE".into())
+        }
+        Ok(Some(installation)) if installation.backend() == managed::Backend::Antigravity => {
+            installation
+                .resolved_antigravity_executable()
+                .map(Path::to_path_buf)
+                .ok_or_else(|| "ANTIGRAVITY_RUNTIME_UNAVAILABLE".into())
+        }
+        Ok(Some(_)) => Err("ACP_PROFILE_INVALID".into()),
         Ok(None) => resolve_executable(&profile.executable),
         Err(error) => Err(error.into()),
     };
@@ -1078,6 +1102,9 @@ fn execute_claimed(
     claim: &AgentRunClaim,
     provider: &str,
 ) -> Result<Value, Box<dyn Error>> {
+    if provider == managed::ANTIGRAVITY_PROVIDER {
+        return Err("ANTIGRAVITY_CONVERSATION_ONLY".into());
+    }
     if !claim.ai_model.trim().is_empty() {
         return Err("ACP Runtime runs must not receive a HiMind AI model".into());
     }
@@ -2555,10 +2582,75 @@ fn opencode_native_profile(instance: &str) -> Result<AcpProfile, String> {
     })
 }
 
+fn antigravity_native_profile(instance: &str) -> Result<AcpProfile, String> {
+    if crate::store::acp_profiles::list()
+        .map_err(|_| "ANTIGRAVITY_PROFILE_INVALID")?
+        .iter()
+        .any(|record| record.provider_id == instance && !record.enabled)
+    {
+        return Err("ANTIGRAVITY_DISABLED".into());
+    }
+    if let Some(profile) = configured_profiles()
+        .map_err(|_| "ANTIGRAVITY_PROFILE_INVALID")?
+        .remove(instance)
+    {
+        if !managed::antigravity_profile_candidate(Path::new(&profile.executable), &profile.args) {
+            return Err("ANTIGRAVITY_PROFILE_INVALID".into());
+        }
+        return Ok(profile);
+    }
+
+    let records = crate::store::acp_profiles::list().map_err(|_| "ANTIGRAVITY_PROFILE_INVALID")?;
+    if records.iter().any(|record| record.provider_id == instance) {
+        return Err("ANTIGRAVITY_DISABLED".into());
+    }
+    if instance != managed::ANTIGRAVITY_PROVIDER {
+        return Err("ANTIGRAVITY_PROFILE_UNAVAILABLE".into());
+    }
+
+    let mut candidates = Vec::new();
+    for name in if cfg!(windows) {
+        vec!["agy.exe", "agy"]
+    } else {
+        vec!["agy"]
+    } {
+        if let Some(path) = crate::runtime::process::resolve_local_executable(name) {
+            candidates.push(path);
+        }
+    }
+    if cfg!(windows) {
+        if let Some(root) = std::env::var_os("USERPROFILE") {
+            candidates.push(PathBuf::from(root).join(".gemini/bin/agy.exe"));
+        }
+        if let Some(root) = std::env::var_os("LOCALAPPDATA") {
+            candidates.push(PathBuf::from(root).join("agy/bin/agy.exe"));
+        }
+    }
+    let executable = candidates
+        .into_iter()
+        .find(|path| path.is_absolute() && path.is_file())
+        .ok_or("ANTIGRAVITY_RUNTIME_UNAVAILABLE")?;
+    Ok(AcpProfile {
+        executable: executable
+            .to_str()
+            .ok_or("ANTIGRAVITY_PROFILE_INVALID")?
+            .into(),
+        args: vec!["acp".into()],
+        env: BTreeMap::new(),
+        version: String::new(),
+        permission_policy: "deny".into(),
+        source: "local".into(),
+    })
+}
+
 fn profile_for(provider: &str) -> Result<AcpProfile, Box<dyn Error>> {
-    configured_profiles()?
-        .remove(provider)
-        .ok_or_else(|| format!("ACP runtime profile is not configured: {provider}").into())
+    if provider == managed::ANTIGRAVITY_PROVIDER {
+        return antigravity_native_profile(provider).map_err(Into::into);
+    }
+    if let Some(profile) = configured_profiles()?.remove(provider) {
+        return Ok(profile);
+    }
+    Err(format!("ACP runtime profile is not configured: {provider}").into())
 }
 
 fn profile_permission_policy(profile: &AcpProfile) -> Result<PermissionPolicy, Box<dyn Error>> {

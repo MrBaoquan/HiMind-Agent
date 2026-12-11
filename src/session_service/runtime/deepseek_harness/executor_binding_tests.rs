@@ -38,16 +38,36 @@ impl Fixture {
         std::fs::write(&script,r#"const fs=require('node:fs'),rl=require('node:readline');
 const [backend,log,version]=process.argv.slice(2);
 const config={sessionId:process.env.ACP_TEST_NATIVE_ID||'native-fixture',configOptions:[{id:'mode',currentValue:'build',options:[{value:'build'}]}]};
+if(backend==='antigravity')config.configOptions.push({id:'model',category:'model',type:'select',currentValue:fs.existsSync(log+'.model')?fs.readFileSync(log+'.model','utf8'):'gemini-fixture-a',options:[{value:'gemini-fixture-a',name:'Fixture A'},{value:'gemini-fixture-b',name:'Fixture B'}]});
+let pendingPrompt;
+function reply(id,result){process.stdout.write(JSON.stringify({jsonrpc:'2.0',id,result})+'\n');}
+function chunk(text){process.stdout.write(JSON.stringify({jsonrpc:'2.0',method:'session/update',params:{sessionId:config.sessionId,update:{sessionUpdate:'agent_message_chunk',messageId:'fixture-reply',content:{type:'text',text}}}})+'\n');}
 function catalog(sessionId,availableCommands) {
  process.stdout.write(JSON.stringify({jsonrpc:'2.0',method:'session/update',params:{sessionId,update:{sessionUpdate:'available_commands_update',availableCommands}}})+'\n');
 }
 rl.createInterface({input:process.stdin}).on('line',line=>{
- const request=JSON.parse(line);fs.appendFileSync(log,JSON.stringify({method:request.method,pid:process.pid,prompt:request.params?.prompt})+'\n');
+ const request=JSON.parse(line);fs.appendFileSync(log,JSON.stringify({method:request.method,pid:process.pid,prompt:request.params?.prompt,params:request.params,result:request.result})+'\n');
+ if(backend==='antigravity'&&request.method==='session/cancel'){reply(pendingPrompt,{stopReason:'cancelled'});return;}
+ if(backend==='antigravity'&&request.id==='fixture-permission'){
+  if(request.result?.outcome?.outcome!=='selected')throw Error('Expected bound allow-once');
+  chunk('Native streamed reply');reply(pendingPrompt,{stopReason:'end_turn'});return;
+ }
  if(request.id===undefined)return;
  let result={};
- if(request.method==='initialize')result={protocolVersion:1,agentInfo:{name:backend==='opencode'?'OpenCode':'deepseek-harness-acp',version:fs.readFileSync(version,'utf8')},agentCapabilities:{sessionCapabilities:{resume:{},close:{}}}};
+ if(request.method==='initialize')result={protocolVersion:1,agentInfo:{name:backend==='antigravity'?'Antigravity ACP Server':backend==='opencode'?'OpenCode':'deepseek-harness-acp',version:fs.readFileSync(version,'utf8')},agentCapabilities:{sessionCapabilities:{resume:{},close:{}}}};
  else if(['session/new','session/resume'].includes(request.method))result=config;
+ else if(backend==='antigravity'&&request.method==='session/set_config_option'){
+  if(request.params.value==='gemini-fixture-b'&&fs.existsSync(log+'.model-refusal')){config.configOptions[1].currentValue='gemini-fixture-a';reply(request.id,config);return;}
+  config.configOptions.find(row=>row.id===request.params.configId).currentValue=request.params.value;
+  fs.writeFileSync(log+'.model',request.params.value);result=config;
+ }
  else if(request.method==='session/prompt'){
+  if(backend==='antigravity'){
+   if(config.configOptions[1].currentValue!=='gemini-fixture-b')throw Error('Selected model not applied on dispatch');
+   pendingPrompt=request.id;chunk('Native ');
+   if(fs.existsSync(log+'.hold'))return;
+   process.stdout.write(JSON.stringify({jsonrpc:'2.0',id:'fixture-permission',method:'session/request_permission',params:{sessionId:config.sessionId,options:[{kind:'allow_once',optionId:'one'}]}})+'\n');return;
+  }
   if(fs.existsSync(log+'.disconnect')){
    const chunk={jsonrpc:'2.0',method:'session/update',params:{sessionId:request.params.sessionId,update:{sessionUpdate:'agent_message_chunk',messageId:'partial',content:{type:'text',text:'Partial native reply'}}}};
    process.stdout.write(JSON.stringify(chunk)+'\n',()=>process.exit(2));return;
@@ -112,6 +132,111 @@ impl Drop for Fixture {
     fn drop(&mut self) {
         std::fs::remove_dir_all(&self.root).unwrap();
     }
+}
+
+#[test]
+fn antigravity_managed_lifecycle_confirms_model_stream_receipt_cancel_and_reopen() {
+    let fixture = Fixture::new(Backend::Antigravity, false);
+    let owner = fixture.owner();
+    for access in [None, Some("read_only"), Some("workspace_write")] {
+        assert!(creation_access_for(Backend::Antigravity, access).is_err());
+    }
+    let created = owner
+        .dispatch(json!({"operation":"create","execution_access":"full_access"}))
+        .unwrap();
+    let executor: SessionExecutorBinding =
+        serde_json::from_value(created["executor_binding"].clone()).unwrap();
+    assert_eq!(
+        executor.version.reported_name.as_deref(),
+        Some("Antigravity ACP Server")
+    );
+    let session = crate::session_service::register_managed_session_with_executor(
+        &owner.ledger,
+        Backend::Antigravity.provider(),
+        &fixture.workspace,
+        None,
+        created["provider_session_id"].as_str().unwrap(),
+        Some("full_access"),
+        Some(&executor),
+    )
+    .unwrap();
+    drop(owner);
+    let owner = fixture.owner();
+    assert_eq!(owner.access(&session).unwrap(), ExecutionAccess::FullAccess);
+    let settings=owner.dispatch(json!({"operation":"set_model","session_id":session.session_id,"model_id":"gemini-fixture-b"})).unwrap();
+    assert_eq!(settings["current_model_id"], "gemini-fixture-b");
+    assert_eq!(settings["available_models"].as_array().unwrap().len(), 2);
+    let send = |request: &str| {
+        owner.dispatch(json!({"operation":"send","session_id":session.session_id,"content":"synthetic text only","model_id":"gemini-fixture-b","request_id":request}))
+    };
+    let wait_idle = || {
+        let deadline = Instant::now() + Duration::from_secs(8);
+        while !owner.active.lock().unwrap().is_empty() {
+            assert!(
+                Instant::now() < deadline,
+                "Antigravity fixture did not settle"
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
+    };
+    send("agy-complete").unwrap();
+    wait_idle();
+    let events = owner
+        .ledger
+        .session_event_window(&session.session_id, 0, "after", 100)
+        .unwrap();
+    assert!(events.to_string().contains("Native Native streamed reply"));
+    assert!(owner
+        .ledger
+        .session_request_observation(&session, "agy-complete", None)
+        .unwrap()
+        .is_some());
+    assert!(fixture
+        .calls()
+        .iter()
+        .any(|row| row["result"]["outcome"]["optionId"] == "one"));
+    assert_eq!(
+        owner
+            .ledger
+            .session_executor_binding(&session.session_id)
+            .unwrap(),
+        Some(executor)
+    );
+    // Refused model confirmation must never offer a prompt.
+    std::fs::write(fixture.log.with_extension("jsonl.model-refusal"), "").unwrap();
+    let prompts = || {
+        fixture
+            .calls()
+            .iter()
+            .filter(|row| row["method"] == "session/prompt")
+            .count()
+    };
+    let before = prompts();
+    let refusal = send("agy-refused").unwrap_err();
+    assert!(refusal.contains("MODEL_UNCONFIRMED"), "{refusal}");
+    wait_idle();
+    assert_eq!(prompts(), before);
+    std::fs::remove_file(fixture.log.with_extension("jsonl.model-refusal")).unwrap();
+    std::fs::write(fixture.log.with_extension("jsonl.hold"), "").unwrap();
+    let response = send("agy-cancel").unwrap();
+    let turn = response["result"]["value"]["turn_id"].as_str().unwrap();
+    owner.dispatch(json!({"operation":"interrupt","session_id":session.session_id,"expected_turn_id":turn})).unwrap();
+    wait_idle();
+    assert!(fixture
+        .calls()
+        .iter()
+        .any(|row| row["method"] == "session/cancel"));
+    let events = owner
+        .ledger
+        .session_event_window(&session.session_id, 0, "after", 100)
+        .unwrap();
+    assert!(events.to_string().contains("turn.canceled"));
+    assert!(owner
+        .ledger
+        .session_request_observation(&session, "agy-cancel", None)
+        .unwrap()
+        .is_none());
+    assert_eq!(prompts(), 2);
 }
 
 #[test]
