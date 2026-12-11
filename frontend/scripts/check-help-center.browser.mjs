@@ -72,6 +72,27 @@ try {
     await target.getByText(message).waitFor(); assert.equal(await target.getByRole('button', { name: '放入目标草稿' }).isEnabled(), false);
     checks.push(mode); await target.close();
   }
+  const extensionTask = await open('extension-task'); await ready(extensionTask); await generate(extensionTask);
+  await extensionTask.getByText(/开发来源 · 条件待检查/).waitFor();
+  assert.equal(await extensionTask.locator('option[value="ordinary-project"]').count(), 0,
+    'extension help draft must not offer an unrelated project');
+  await extensionTask.getByLabel('项目', { exact: true }).selectOption('help-project');
+  await extensionTask.getByLabel('目标对话', { exact: true }).selectOption('help-target');
+  await extensionTask.getByRole('button', { name: '放入目标草稿' }).click();
+  await extensionTask.getByText('已打开目标：help-project').waitFor();
+  assert.equal(await extensionTask.evaluate(() => JSON.parse(localStorage.getItem('workspace-conversation-ui.v1:help-project')).drafts['help-target']), '检查 2026-11-24 的 当前项目');
+  await extensionTask.close(); checks.push('extension help stages only into an exact extension-workspace project');
+  const noExtensionWorkspace = await open('extension-workspace-invalid'); await ready(noExtensionWorkspace); await generate(noExtensionWorkspace);
+  await noExtensionWorkspace.getByText(/没有可用的扩展开发工作区/).waitFor();
+  assert.equal(await noExtensionWorkspace.getByRole('button', { name: '放入目标草稿' }).isEnabled(), false);
+  await noExtensionWorkspace.close(); checks.push('extension help blocks staging when extension workspace is unavailable');
+  const extensionWorkspaceDrift = await open('extension-workspace-drift'); await ready(extensionWorkspaceDrift); await generate(extensionWorkspaceDrift);
+  await extensionWorkspaceDrift.getByLabel('项目', { exact: true }).selectOption('help-project');
+  await extensionWorkspaceDrift.getByLabel('目标对话', { exact: true }).selectOption('help-target');
+  await extensionWorkspaceDrift.getByRole('button', { name: '放入目标草稿' }).click();
+  await extensionWorkspaceDrift.getByText(/目标项目已不再绑定当前扩展开发工作区/).waitFor();
+  assert.equal(await extensionWorkspaceDrift.evaluate(() => localStorage.getItem('workspace-conversation-ui.v1:help-project')), null);
+  await extensionWorkspaceDrift.close(); checks.push('extension workspace drift rejects staging without writing a draft');
   const stale = await open(); await ready(stale); await params(stale);
   await stale.evaluate(() => window.helpFixture.delayNextRender()); await stale.getByRole('button', { name: '用此模板' }).click();
   await stale.getByLabel('范围（必填）').selectOption('全部项目'); await stale.evaluate(() => window.helpFixture.releaseRender());

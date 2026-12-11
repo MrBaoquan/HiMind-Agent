@@ -29,7 +29,7 @@ use zip::{CompressionMethod, ZipArchive, ZipWriter};
 pub(crate) const DEVELOPMENT_TOOLS_PLUGIN_ID: &str = "com.himind.extension-development-tools";
 /// 内置插件自身的契约版本。它跟随对外能力契约，而不是 Agent 版本：
 /// Skill/Workflow 依赖声明里的 min_version 比较的是这个值。
-pub(crate) const DEVELOPMENT_TOOLS_PLUGIN_VERSION: &str = "1.5.0";
+pub(crate) const DEVELOPMENT_TOOLS_PLUGIN_VERSION: &str = "1.6.0";
 
 /// 第一方创作能力的完整清单：内核实现覆盖其中一部分，其余仍由扩展开发工具插件
 /// 提供。这份清单是唯一事实来源（审批白名单、调用上限、内核覆盖都从它派生），
@@ -872,6 +872,17 @@ fn verify_checksums(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn published_extension_authoring_skill_package_passes_agent_archive_validation() {
+        let Some(path) = std::env::var_os("HIMIND_EXTENSION_AUTHORING_PACKAGE") else {
+            eprintln!("set HIMIND_EXTENSION_AUTHORING_PACKAGE to a built immutable .hmskill");
+            return;
+        };
+        let path = PathBuf::from(path);
+        assert!(path.is_file(), "missing Skill package: {}", path.display());
+        validate_skill_path(&path).unwrap();
+    }
     use serde_json::json;
     use std::time::{SystemTime, UNIX_EPOCH};
 

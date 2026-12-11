@@ -5,10 +5,13 @@ export type HelpParameter = {
   enum?: string[]; minLength?: number; maxLength?: number; pattern?: string;
 };
 export type HelpSummary = {
-  id: string; local_id: string; kind: 'task' | 'topic'; title: string; summary: string;
+  id: string; local_id: string; subject_kind?: string; kind: 'task' | 'topic'; action?: 'read' | 'draft';
+  question?: string; scenario?: string; title: string; summary: string;
   keywords: string[]; source_id: string; source_name: string; source_version: string;
-  source_kind: string; status: 'blocked' | 'needs_check' | 'readable';
-  blocked_reasons: string[]; content_sha256: string; required_capabilities: string[]; risk_levels: string[];
+  source_kind: string; source_state?: 'builtin' | 'installed' | 'development'; status: 'blocked' | 'needs_check' | 'readable';
+  blocked_reasons: string[]; package_sha256?: string; content_sha256: string;
+  capability_refs?: string[]; limitations?: string[]; expected_result?: string;
+  required_capabilities: string[]; risk_levels: string[];
 };
 export type HelpDetail = HelpSummary & {
   content: string; prompt_template: string; expected_output: string; prerequisites: string[];
@@ -20,7 +23,7 @@ export type HelpSearchResult = {
 };
 export type HelpRendered = {
   id: string; text: string; status: HelpSummary['status']; blocked_reasons: string[];
-  source_id: string; source_version: string; content_sha256: string; executed: false;
+  source_id: string; source_version: string; package_sha256?: string; content_sha256: string; executed: false;
 };
 const call = <T>(operation: string, input: Record<string, unknown>) =>
   invoke<T>('help_request', { operation, input });

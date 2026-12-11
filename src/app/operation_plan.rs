@@ -589,7 +589,11 @@ pub(crate) fn distribution_publish(preview: &serde_json::Value) -> OperationPlan
                 detected: github
                     .get("authorized")
                     .and_then(serde_json::Value::as_bool)
-                    .unwrap_or(false),
+                    .unwrap_or(false)
+                    && github
+                        .get("can_push")
+                        .and_then(serde_json::Value::as_bool)
+                        .unwrap_or(false),
             }),
             "workbench" => plan.targets.push(PlanTarget {
                 kind: TARGET_KIND_WORKBENCH.to_string(),
@@ -623,9 +627,18 @@ pub(crate) fn distribution_publish(preview: &serde_json::Value) -> OperationPlan
             id: "github".to_string(),
             title: "发布 GitHub Release".to_string(),
             detail: format!(
-                "在 {} 打 tag {} 并上传制品与分发清单",
+                "在 {} 创建不可变 tag {} 并上传已签名制品、发布清单和必要的 Workflow lock",
                 text(&github, "repository"),
                 text(&github, "tag")
+            ),
+            mutating: true,
+        });
+        plan.steps.push(PlanStep {
+            id: "github-catalog".to_string(),
+            title: "验证并更新公开 Catalog".to_string(),
+            detail: format!(
+                "仅在 Release 资产 SHA 读回一致后，更新并验证 {}",
+                text(&github, "catalog_path")
             ),
             mutating: true,
         });
@@ -664,8 +677,38 @@ pub(crate) fn distribution_publish(preview: &serde_json::Value) -> OperationPlan
         .iter()
         .any(|target| target.kind == TARGET_KIND_GITHUB && !target.detected)
     {
+        plan.blocked_reasons.push(
+            github
+                .get("permission_error")
+                .and_then(serde_json::Value::as_str)
+                .filter(|value| !value.trim().is_empty())
+                .unwrap_or("GitHub 账号未授权或目标仓库没有 Contents: Read and write 权限")
+                .to_string(),
+        );
+    }
+    if plan
+        .targets
+        .iter()
+        .any(|target| target.kind == TARGET_KIND_GITHUB)
+        && github
+            .get("signature_ready")
+            .and_then(serde_json::Value::as_bool)
+            == Some(false)
+    {
         plan.blocked_reasons
-            .push("GitHub 账号未授权，无法发布 Release".to_string());
+            .push("GitHub 扩展 Release 必须签名；请使用已配置的受控签名环境".to_string());
+    }
+    if plan
+        .targets
+        .iter()
+        .any(|target| target.kind == TARGET_KIND_GITHUB)
+        && github
+            .get("catalog_error")
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(|value| !value.trim().is_empty())
+    {
+        plan.blocked_reasons
+            .push("目标 Catalog 或写权限预检失败；Release 尚未创建".to_string());
     }
     if targets.is_empty() {
         plan.blocked_reasons
@@ -832,7 +875,10 @@ mod tests {
                 "sha256": "sha256:abc",
                 "size_bytes": 2048,
                 "authorized": true,
-                "signature": "enabled",
+                "can_push": true,
+                "signature_ready": true,
+                "catalog_error": null,
+                "catalog_path": ".himind/catalog.json",
                 "dependencies": { "total": 2, "pinned": 1, "unpinned": ["com.himind.plugin.dep"], "blocked": false },
                 "dependency_blocker": null
             },
@@ -850,6 +896,7 @@ mod tests {
         assert_eq!(plan.targets[0].strategy, STRATEGY_RELEASE);
         assert_eq!(plan.targets[1].strategy, STRATEGY_SUBMIT);
         assert!(plan.steps.iter().any(|step| step.mutating));
+        assert!(plan.steps.iter().any(|step| step.id == "github-catalog"));
         assert_eq!(plan.dependencies.len(), 1);
         assert_eq!(plan.dependencies[0].id, "com.himind.plugin.dep");
         assert_eq!(plan.dependencies[0].action, "resolve");

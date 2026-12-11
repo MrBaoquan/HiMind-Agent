@@ -19,6 +19,8 @@ pub(crate) const STATUS_SUBMITTED: &str = "submitted";
 pub(crate) const STATUS_PENDING: &str = "pending";
 pub(crate) const STATUS_PUBLISHED: &str = "published";
 pub(crate) const STATUS_FAILED: &str = "failed";
+pub(crate) const STATUS_RELEASE_PRESENT: &str = "release_present";
+pub(crate) const STATUS_CATALOG_PENDING: &str = "catalog_pending";
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub(crate) struct DistributionStateEntry {
@@ -35,6 +37,20 @@ pub(crate) struct DistributionStateEntry {
     pub release_id: String,
     #[serde(default)]
     pub html_url: String,
+    /// GitHub target phases are tracked separately: Release presence is not
+    /// equivalent to a catalogued, installable publication.
+    #[serde(default)]
+    pub release_status: String,
+    #[serde(default)]
+    pub catalog_status: String,
+    #[serde(default)]
+    pub catalog_path: String,
+    #[serde(default)]
+    pub catalog_blob_sha: String,
+    #[serde(default)]
+    pub catalog_commit_sha: String,
+    #[serde(default)]
+    pub workflow_lock_sha256: String,
     /// 制品资产名与摘要，用于幂等判定与来源核对。
     #[serde(default)]
     pub asset_name: String,
@@ -246,6 +262,12 @@ mod tests {
             tag: format!("plugin/com.himind.example@{version}"),
             release_id: "1".to_string(),
             html_url: "https://example.invalid".to_string(),
+            release_status: String::new(),
+            catalog_status: String::new(),
+            catalog_path: String::new(),
+            catalog_blob_sha: String::new(),
+            catalog_commit_sha: String::new(),
+            workflow_lock_sha256: String::new(),
             asset_name: format!("com.himind.example-{version}.hmpkg"),
             sha256: "a".repeat(64),
             size_bytes: 1024,
@@ -317,6 +339,42 @@ mod tests {
                 DistributionTarget::Workbench
             )
             .is_none());
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn release_present_catalog_pending_is_distinct_and_preserved_on_retry() {
+        let path = std::env::temp_dir().join(format!(
+            "himind-distribution-catalog-phase-{}.json",
+            unix_timestamp_string()
+        ));
+        let mut release = entry("1.0.0", DistributionTarget::Github, STATUS_CATALOG_PENDING);
+        release.release_status = STATUS_RELEASE_PRESENT.to_string();
+        release.catalog_status = STATUS_CATALOG_PENDING.to_string();
+        release.catalog_path = ".himind/catalog.json".to_string();
+        release.workflow_lock_sha256 = "b".repeat(64);
+        record_at(&path, release.clone()).unwrap();
+
+        let mut retry = entry("1.0.0", DistributionTarget::Github, STATUS_CATALOG_PENDING);
+        retry.release_status = release.release_status;
+        retry.catalog_status = release.catalog_status;
+        retry.catalog_path = release.catalog_path;
+        retry.workflow_lock_sha256 = release.workflow_lock_sha256;
+        let retry = record_at(&path, retry).unwrap();
+        assert_eq!(retry.attempts, 2);
+        let loaded = load_at(&path).unwrap();
+        let value = loaded
+            .get(
+                "plugin",
+                "com.himind.example",
+                "1.0.0",
+                DistributionTarget::Github,
+            )
+            .unwrap();
+        assert_eq!(value.release_status, STATUS_RELEASE_PRESENT);
+        assert_eq!(value.catalog_status, STATUS_CATALOG_PENDING);
+        assert_eq!(value.catalog_path, ".himind/catalog.json");
+        assert_eq!(value.workflow_lock_sha256, "b".repeat(64));
         let _ = std::fs::remove_file(&path);
     }
 

@@ -176,6 +176,7 @@ mod tests {
     fn write_skill(root: &Path, id: &str, version: &str) {
         fs::create_dir_all(root).unwrap();
         let manifest = crate::skill::types::SkillManifest {
+            contributes: Default::default(),
             icon: String::new(),
             id: id.to_string(),
             name: "开发直挂测试".to_string(),

@@ -1001,6 +1001,7 @@ pub(crate) fn create_workflow_skeleton(
         "release_notes": "创建初始版本。",
         "min_agent_version": crate::VERSION,
         "local_requirements": {},
+        "distribution_targets": crate::extension_scaffold::scaffold_distribution_targets(&json!({}), parent)?,
         "optional_providers": [],
         "capabilities": [],
         "dependencies": {

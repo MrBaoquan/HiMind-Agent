@@ -4486,6 +4486,7 @@ mod tests {
 
     fn package() -> WorkflowPackage {
         WorkflowPackage {
+            contributes: Default::default(),
             icon: String::new(),
             schema_version: super::super::WORKFLOW_PACKAGE_SCHEMA_VERSION.to_string(),
             id: "com.himind.workflow.runner-test".to_string(),

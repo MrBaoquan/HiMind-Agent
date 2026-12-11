@@ -3431,10 +3431,17 @@ export type DistributionStateEntry = {
     id: string;
     version: string;
     target: DistributionTarget;
-    status: 'pending' | 'published' | 'failed' | string;
+    status: 'pending' | 'published' | 'failed' | 'catalog_pending' | string;
     tag: string;
     release_id: string;
     html_url: string;
+    /** GitHub release and Catalog are independent phases. */
+    release_status: string;
+    catalog_status: string;
+    catalog_path: string;
+    catalog_blob_sha: string;
+    catalog_commit_sha: string;
+    workflow_lock_sha256: string;
     asset_name: string;
     sha256: string;
     size_bytes: number;
@@ -3447,6 +3454,17 @@ export type DistributionStateEntry = {
     updated_at: string;
 };
 
+export type GithubCatalogPreflight = {
+    repository: string;
+    branch: string;
+    path: string;
+    exists: boolean;
+    generation: string;
+    same_version_entry_exists: boolean;
+    same_version_sha256: string;
+    same_version_tag: string;
+};
+
 export type DistributionPreview = {
     kind: string;
     id: string;
@@ -3457,18 +3475,28 @@ export type DistributionPreview = {
         repository: string;
         branch: string;
         commit: string;
+        can_push: boolean | null;
+        repository_default_branch: string | null;
+        permission_error: string | null;
+        catalog_preflight: GithubCatalogPreflight | null;
+        catalog_error: string | null;
+        catalog_path: string;
         tag: string;
         asset_name: string;
         manifest_name: string;
         sha256: string;
         size_bytes: number;
+        workflow_lock: { file_name: string; sha256: string; size_bytes: number } | null;
         authorized: boolean;
         login: string;
+        signature_required: boolean;
+        signature_ready: boolean;
+        blockers: string[];
         /** 依赖锁定情况：总项数、已 pin 数、未 pin 的 id 列表。 */
         dependencies: { total: number; pinned: number; unpinned: string[]; blocked: boolean };
         /** 必需依赖无法 pin 时的阻断原因；非空表示不会发布到 GitHub。 */
         dependency_blocker: string | null;
-        /** 制品签名状态：配置了私钥就带签名发布，否则按未签名发布。 */
+        /** Local signing-key presence; GitHub publication requires it. */
         signature: { configured: boolean; key_id: string; error: string };
     };
     workbench: { distribution_id: string; channel: string; catalog_id: string };
@@ -3481,7 +3509,7 @@ export type DistributionPublishReport = {
     id: string;
     version: string;
     targets: DistributionTarget[];
-    status: 'released' | 'partially_published' | 'failed' | string;
+    status: 'released' | 'partially_published' | 'catalog_pending' | 'failed' | string;
     outcomes: { target: string; status: string; detail?: unknown; error?: string }[];
 };
 

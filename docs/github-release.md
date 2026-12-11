@@ -102,9 +102,11 @@ $env:HIMIND_EXTENSION_SIGNING_PRIVATE_KEY_PATH = "C:\keys\himind-extension-priva
 $env:HIMIND_EXTENSION_SIGNING_KEY_ID = "himind-production-2026"
 ```
 
-两者都配置时，发布的制品带 RSA-PSS/SHA-256 签名，签名写进发布清单的 `signature` 字段（`signature_key_id`、`signature_algorithm` 同处一行记录）；未配置时按未签名发布，`preview` 会显示 `未配置私钥，按未签名发布`。私钥只在本机读取，不写入状态、不上传、不记日志。
+扩展 GitHub Release 现在必须配置两项签名材料：发布的制品以 RSA-PSS/SHA-256 签名，签名写进发布清单的 `signature` 字段（`signature_key_id`、`signature_algorithm` 同处一行记录）；未配置或密钥不可用时，预览阻断并且不会创建 Tag/Release。私钥只在本机读取，不写入状态、不上传、不记日志。Workbench-only 目标不要求 GitHub 签名。
 
-安装侧的口径一致：发布清单里出现 `signature` 就必须验签通过，否则整个安装失败并回滚；没有 `signature` 时是否放行由 `HIMIND_REQUIRE_SIGNED_EXTENSIONS` 决定，插件、Skill 和 Workflow 默认采用开放策略。未签名制品需要用户审阅来源、版本、SHA-256 和权限并确认。组织可以设置 `HIMIND_REQUIRE_SIGNED_EXTENSIONS=true` 仅接收可信签名制品。扩展来源也可以选择仅可信签名。Agent 自身更新使用独立的签名策略。受信公钥优先取 `HIMIND_TRUSTED_SIGNING_KEYS_DIR/<key-id>.pem`，其次取内嵌公钥。
+Agent 发布器与扩展仓脚本使用同一 v1 Release Manifest、tag、制品/清单命名、RSA-PSS/SHA-256 签名、Workflow lock 资产名和 Catalog entry schema。GitHub 发布按 Release → 资产下载/摘要核对 → `.himind/catalog.json` 幂等 upsert/读回执行。只有两个阶段都成功才记为已发布；Catalog 写入失败保留不可变 Release，台账记为 `catalog_pending`，同版本重试复用原 Release 资产与冻结签名清单，只补目录。Workflow lock 的 SHA 同时记录在 Candidate、Release 资产与 Catalog entry。
+
+安装侧仍以发布清单的实际状态为准：出现 `signature` 就必须验签通过，否则整个安装失败并回滚；没有签名的旧制品是否放行由 `HIMIND_REQUIRE_SIGNED_EXTENSIONS` 决定。Agent 自身更新使用独立的签名策略。受信公钥优先取 `HIMIND_TRUSTED_SIGNING_KEYS_DIR/<key-id>.pem`，其次取内嵌公钥。
 
 ```powershell
 himind-agent extension distribution plan   <repository> <tag> <id> <version>            # 只读依赖与来源

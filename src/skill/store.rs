@@ -209,6 +209,44 @@ impl SkillStore {
         Ok(items)
     }
 
+    /// Read-only Help discovery isolates each corrupt installed source. It must
+    /// not bootstrap bundled Skills, retire sources or change client projections.
+    pub(crate) fn help_records(
+        &self,
+    ) -> Result<(Vec<SkillRecord>, Vec<(String, String)>), Box<dyn Error>> {
+        let mut records = crate::skill::development::records();
+        let mut seen: HashSet<_> = records
+            .iter()
+            .map(|record| record.manifest.id.clone())
+            .collect();
+        let mut issues = Vec::new();
+        for scope in ["builtin", "managed", "user"] {
+            let root = self.root.join(scope);
+            if !root.is_dir() {
+                continue;
+            }
+            for entry in fs::read_dir(root)? {
+                let entry = entry?;
+                if !entry.file_type()?.is_dir() {
+                    continue;
+                }
+                match self.read_skill_record(&entry.path()) {
+                    Ok(Some(record)) if seen.insert(record.manifest.id.clone()) => {
+                        records.push(record)
+                    }
+                    Ok(_) => {}
+                    Err(error) => issues.push((
+                        entry.file_name().to_string_lossy().into_owned(),
+                        error.to_string(),
+                    )),
+                }
+            }
+        }
+        records.sort_by(|left, right| left.manifest.id.cmp(&right.manifest.id));
+        issues.sort();
+        Ok((records, issues))
+    }
+
     /// 只列本机已安装记录，不含开发直挂覆盖层。
     fn installed_records(&self) -> Result<Vec<SkillRecord>, Box<dyn Error>> {
         let mut items = Vec::new();
@@ -877,6 +915,7 @@ mod tests {
         let current_version = "2.0.0";
         let previous_version = "1.0.0";
         let current_manifest = SkillManifest {
+            contributes: Default::default(),
             icon: String::new(),
             id: "demo.skill".to_string(),
             name: "Demo".to_string(),
@@ -931,6 +970,7 @@ mod tests {
         let store = SkillStore::with_root(root.clone());
         let package = root.join("package");
         let manifest = SkillManifest {
+            contributes: Default::default(),
             icon: String::new(),
             id: "com.himind.skill.immutable-test".to_string(),
             name: "Immutable Test".to_string(),
@@ -967,6 +1007,7 @@ mod tests {
         let store = SkillStore::with_root(root.clone());
         let package = root.join("package");
         let manifest = SkillManifest {
+            contributes: Default::default(),
             icon: String::new(),
             id: "com.himind.skill.repackaged-test".to_string(),
             name: "Repackaged Test".to_string(),
@@ -1006,6 +1047,7 @@ mod tests {
         let store = SkillStore::with_root(root.clone());
         let package = root.join("package");
         let manifest = SkillManifest {
+            contributes: Default::default(),
             icon: String::new(),
             id: "com.himind.skill.remove-test".to_string(),
             name: "卸载测试".to_string(),

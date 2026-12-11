@@ -34,6 +34,13 @@ pub(crate) fn load_skill_manifest(root: &Path) -> Result<SkillManifest, Box<dyn 
     let legacy = skill_manifest_path(root);
     if legacy.is_file() {
         let content = fs::read_to_string(legacy)?;
+        // A declared HiMind manifest is authoritative. Never silently discard
+        // a malformed Help contract by reinterpreting it as a portable Skill.
+        if serde_json::from_str::<serde_json::Value>(content.trim_start_matches('\u{feff}'))
+            .is_ok_and(|value| value.get("id").is_some() && value.get("contents").is_some())
+        {
+            return parse_skill_manifest(&content);
+        }
         if let Ok(manifest) = parse_skill_manifest(&content) {
             return Ok(manifest);
         }
@@ -114,7 +121,9 @@ pub(crate) fn validate_skill_package_root(root: &Path) -> Result<SkillManifest, 
     if !readme_path.exists() {
         return Err("skill package missing SKILL.md".into());
     }
-    load_skill_manifest(root)
+    let manifest = load_skill_manifest(root)?;
+    crate::help::validate_skill_help(root, &manifest)?;
+    Ok(manifest)
 }
 
 /// The portable Agent Skills contract is a directory containing a SKILL.md
@@ -261,6 +270,7 @@ fn load_standard_skill_manifest(root: &Path) -> Result<SkillManifest, Box<dyn Er
     .map(|path| path.to_string())
     .unwrap_or_default();
     let manifest = SkillManifest {
+        contributes: Default::default(),
         id: name.clone(),
         name,
         author: String::new(),
@@ -509,6 +519,7 @@ mod tests {
         let root = std::env::temp_dir().join("himind-skill-manifest-test");
         let _ = fs::remove_dir_all(&root);
         let manifest = SkillManifest {
+            contributes: Default::default(),
             icon: String::new(),
             id: "com.himind.skill.environment-doctor".to_string(),
             name: "环境诊断".to_string(),
@@ -548,6 +559,7 @@ mod tests {
     #[test]
     fn accepts_standard_script_files_as_resources() {
         let manifest = SkillManifest {
+            contributes: Default::default(),
             icon: String::new(),
             id: "com.himind.skill.environment-doctor".to_string(),
             name: "环境诊断".to_string(),

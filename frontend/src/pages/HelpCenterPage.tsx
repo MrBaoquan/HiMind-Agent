@@ -11,6 +11,9 @@ import './HelpCenterPage.css';
 
 const statusLabel = (item: HelpSummary) => item.status === 'blocked' ? '需要处理'
   : item.kind === 'task' ? '条件待检查' : '使用手册';
+const subjectLabel = (item: HelpSummary) => ({ plugin: '插件', skill: '技能', workflow: '工作流',
+  expert: '专家', instruction: '项目规则', asset_pack: '素材包', core: '内置帮助' }[item.subject_kind || item.source_kind]
+  || (item.source_kind === 'app' ? '应用' : '扩展'));
 
 export function HelpCenterPage({ source = '', onClearSource, onOpenConversation }: {
   source?: string;
@@ -136,18 +139,21 @@ export function HelpCenterPage({ source = '', onClearSource, onOpenConversation 
         }}><ArrowLeft size={14} aria-hidden="true" />返回列表</button>
         {detail ? <div className="help-detail-heading">
           <h2 ref={titleRef} tabIndex={-1}>{detail.title}</h2>
-          <small>{detail.source_name} · v{detail.source_version} · {statusLabel(detail)}</small>
+          <small>{detail.source_name} · {subjectLabel(detail)} · v{detail.source_version} · {detail.source_state === 'development' ? '开发来源 · ' : ''}{statusLabel(detail)}</small>
         </div> : null}
         </div>
         {detailIssue ? <div role="alert" className="help-issue">{detailIssue}<button type="button" className="btn" onClick={() => setDetailRetry(value => value + 1)}>重新读取指南</button></div> : null}
         {!detail && !detailIssue ? <p role="status"><BusyIndicator />正在读取指南…</p> : null}
         {detail ? <>
+          {detail.question ? <p className="help-detail-question">{detail.question}</p> : null}
           <p className="help-detail-summary">{detail.summary}</p>
+          {detail.scenario ? <p className="help-detail-scenario">{detail.scenario}</p> : null}
           {detail.blocked_reasons.length ? <div className="help-issue" role="status"><strong>使用前需要处理</strong><ul>{detail.blocked_reasons.map(reason => <li key={reason}>{reason}</li>)}</ul></div> : null}
           {detail.kind === 'task' ? <section className="help-task" aria-label="任务模板">
             <div className="help-task-context">
-              <div><h3>预期结果</h3><p>{detail.expected_output}</p></div>
+              <div><h3>预期结果</h3><p>{detail.expected_result || detail.expected_output}</p></div>
               {detail.prerequisites.length ? <div><h3>前置条件</h3><ul>{detail.prerequisites.map(text => <li key={text}>{text}</li>)}</ul></div> : null}
+              {detail.limitations?.length ? <div><h3>限制</h3><ul>{detail.limitations.map(text => <li key={text}>{text}</li>)}</ul></div> : null}
             </div>
             {detail.status !== 'blocked' ? <p className="help-note">已发现所需能力，运行条件与会话权限仍需检查。</p> : null}
             <form onSubmit={event => void generate(event)}>
@@ -178,19 +184,25 @@ export function HelpCenterPage({ source = '', onClearSource, onOpenConversation 
               {notice ? <p role="status">{notice}</p> : null}
             </section> : null}
             {rendered && choosing ? <HelpDraftTarget key={rendered.content_sha256} rendered={rendered}
+              requiresExtensionWorkspace={detail.required_capabilities.some(id => id.startsWith('extension.'))}
               validate={() => helpApi.render(detail.id, helpTemplateArguments(args, detail.arguments_schema.required), detail.content_sha256)} onOpenConversation={onOpenConversation} onCancel={() => setChoosing(false)} /> : null}
           </section> : null}
+          {detail.kind === 'topic' ? <div className="help-task-context">
+            {detail.prerequisites.length ? <div><h3>前置条件</h3><ul>{detail.prerequisites.map(text => <li key={text}>{text}</li>)}</ul></div> : null}
+            {detail.limitations?.length ? <div><h3>限制</h3><ul>{detail.limitations.map(text => <li key={text}>{text}</li>)}</ul></div> : null}
+            {detail.expected_result ? <div><h3>预期结果</h3><p>{detail.expected_result}</p></div> : null}
+          </div> : null}
           <section className="help-markdown" aria-label="使用说明"><h3>使用说明</h3>
             <ReactMarkdown remarkPlugins={[remarkGfm]} skipHtml components={{
               img: ({ alt }) => <span>{alt}</span>,
               a: ({ children }) => <span>{children}</span>,
             }}>{detail.content.replace(/^# [^\n]+\n/, '')}</ReactMarkdown>
           </section>
-          {detail.required_capabilities.length ? <details className="help-technical"><summary>能力与来源</summary>
-            <p>{detail.source_id} · {detail.content_sha256.slice(0, 12)}</p>
+          <details className="help-technical"><summary>能力与来源</summary>
+            <p>{detail.source_id} · 包 {detail.package_sha256?.slice(0, 12) || '不可用'} · 指南 {detail.content_sha256.slice(0, 12)}</p>
             <ul>{detail.required_capabilities.map(id => <li key={id}><code>{id}</code></li>)}</ul>
             <p>调用仍受原有权限与审批约束。</p>
-          </details> : null}
+          </details>
         </> : null}
       </article>
     </div> : null}

@@ -3,13 +3,13 @@
 //! 落点定义为「tag + Release + 构建好的制品资产 + 发布清单」：插件 entry 指向
 //! 编译产物，所以不能用源码树分发。tag 不可变，因此冲突时直接失败，不覆盖。
 
+use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64_STANDARD};
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::error::Error;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::store::github_credentials;
 
@@ -58,6 +58,12 @@ pub(crate) fn asset_name(kind: &str, id: &str, version: &str) -> Result<String, 
 
 pub(crate) fn manifest_name(id: &str, version: &str) -> String {
     format!("{id}@{version}.json")
+}
+
+/// Keep the standalone Workflow lock asset name byte-for-byte compatible with
+/// the extension repository's releaseplan.Plan.LockName contract.
+pub(crate) fn workflow_lock_name(id: &str, version: &str) -> String {
+    format!("{id}-{version}.extension-lock.json")
 }
 
 /// 归一化仓库标识：项目里可能存着完整 URL，而 GitHub API 路径只接受 `owner/repo`。
@@ -216,6 +222,8 @@ pub(crate) struct GithubReleaseRef {
     #[serde(default)]
     pub upload_url: String,
     #[serde(default)]
+    pub published_at: String,
+    #[serde(default)]
     pub assets: Vec<GithubAssetRef>,
 }
 
@@ -252,6 +260,8 @@ pub(crate) struct GithubPublishOutcome {
     pub tag: String,
     pub release_id: String,
     pub html_url: String,
+    #[serde(default)]
+    pub published_at: String,
     pub commit: String,
     pub asset_name: String,
     pub sha256: String,
@@ -361,6 +371,20 @@ impl GithubClient {
         let request = self
             .client
             .post(format!("{}{}", self.api_base, path))
+            .header("Accept", "application/vnd.github+json")
+            .header("X-GitHub-Api-Version", API_VERSION)
+            .header("User-Agent", USER_AGENT);
+        if self.token.is_empty() {
+            request
+        } else {
+            request.bearer_auth(&self.token)
+        }
+    }
+
+    pub(crate) fn put(&self, path: &str) -> reqwest::blocking::RequestBuilder {
+        let request = self
+            .client
+            .put(format!("{}{}", self.api_base, path))
             .header("Accept", "application/vnd.github+json")
             .header("X-GitHub-Api-Version", API_VERSION)
             .header("User-Agent", USER_AGENT);
@@ -728,7 +752,7 @@ fn upload_asset(
     Ok(serde_json::from_str(&body)?)
 }
 
-fn urlencode(value: &str) -> String {
+pub(crate) fn urlencode(value: &str) -> String {
     value
         .bytes()
         .map(|byte| match byte {
@@ -749,6 +773,14 @@ mod urlencode_tests {
         assert_eq!(
             urlencode("skill/com.himind.x@1.0.0"),
             "skill%2Fcom.himind.x%401.0.0"
+        );
+    }
+
+    #[test]
+    fn workflow_lock_asset_name_matches_releaseplan_contract() {
+        assert_eq!(
+            super::workflow_lock_name("com.himind.demo", "1.2.3"),
+            "com.himind.demo-1.2.3.extension-lock.json"
         );
     }
 }
@@ -805,12 +837,10 @@ pub(crate) fn publish(
     match decide_tag(tag_commit(&client, repository, &tag)?.as_deref(), &commit) {
         TagDecision::Create => create_tag(&client, repository, &tag, &commit)?,
         TagDecision::Reuse => {}
-        TagDecision::Conflict => {
-            return Err(format!(
+        TagDecision::Conflict => return Err(format!(
             "GitHub tag {tag} 已存在且指向其它提交。同版本号不允许重复发布，请提升版本号后重试。"
         )
-            .into())
-        }
+        .into()),
     }
 
     let release = match release_by_tag(&client, repository, &tag)? {
@@ -873,6 +903,7 @@ pub(crate) fn publish(
         tag,
         release_id: release.id.to_string(),
         html_url: release.html_url,
+        published_at: release.published_at,
         commit,
         asset_name: primary
             .as_ref()
@@ -949,11 +980,7 @@ pub(crate) fn publish_artifact_to_github(input: &Value) -> Result<Value, Box<dyn
         branch: String::new(),
         release_name: {
             let name = text_field(input, "release_name");
-            if name.is_empty() {
-                tag.clone()
-            } else {
-                name
-            }
+            if name.is_empty() { tag.clone() } else { name }
         },
         release_notes: text_field(input, "release_notes"),
         channel: text_field(input, "channel"),
@@ -1074,13 +1101,453 @@ pub(crate) fn publish_with_stored_credential(
     plan: &GithubPublishPlan,
     previous: &PreviousRelease,
 ) -> Result<GithubPublishOutcome, Box<dyn Error>> {
+    let token = stored_token_for_repository(&plan.repository)?;
+    publish(&token, plan, previous)
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub(crate) struct GithubCatalogWriteOutcome {
+    pub repository: String,
+    pub branch: String,
+    pub path: String,
+    pub source_tree: String,
+    pub blob_sha: String,
+    #[serde(default)]
+    pub commit_sha: String,
+    pub unchanged: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub(crate) struct GithubCatalogPreflight {
+    pub repository: String,
+    pub branch: String,
+    pub path: String,
+    pub source_commit: String,
+    pub source_tree: String,
+    pub exists: bool,
+    pub generation: String,
+    pub same_version_entry_exists: bool,
+    pub same_version_sha256: String,
+    pub same_version_tag: String,
+}
+
+/// Read-only repository permission check used by the author-facing preview.
+/// Credentials remain inside the broker and are never included in the result.
+pub(crate) fn inspect_stored_repository(
+    repository: &str,
+) -> Result<GithubRepositoryInfo, Box<dyn Error>> {
+    let token = stored_token_for_repository(repository)?;
+    repository_info(&token, repository)
+}
+
+pub(crate) fn preflight_catalog_with_stored_credential(
+    repository: &str,
+    branch: &str,
+    catalog_path: &str,
+    identity: &crate::app::extension_catalog::CatalogIdentity,
+    kind: &str,
+    extension_id: &str,
+    version: &str,
+    sha256: &str,
+    tag: &str,
+    source_commit: &str,
+    source_subdirectory: &str,
+) -> Result<GithubCatalogPreflight, Box<dyn Error>> {
+    let slug = normalize_repository_slug(repository)?;
+    let path = normalize_contents_path(catalog_path)?;
+    if identity.distribution_id.trim().is_empty() {
+        return Err("公开 Catalog 发布必须声明 extensions.json 的 distribution_id".into());
+    }
+    let token = stored_token_for_repository(&slug)?;
+    let client = GithubClient::new(Some(&token))?;
+    let repo = repository_info_with_capability(
+        &client,
+        &slug,
+        github_credentials::cached_contents_write().unwrap_or(None),
+    )?;
+    if !repo.can_push {
+        return Err(format!(
+            "GitHub 凭据对 {slug} 没有 Contents: Read and write 权限，不能更新公开 Catalog。"
+        )
+        .into());
+    }
+    let branch = if branch.trim().is_empty() {
+        repo.default_branch.clone()
+    } else {
+        branch.trim().to_string()
+    };
+    if branch.is_empty() {
+        return Err("GitHub 仓库未返回默认分支，无法检查 Catalog".into());
+    }
+    preflight_catalog_with_client(
+        &client,
+        &slug,
+        &branch,
+        &path,
+        identity,
+        kind,
+        extension_id,
+        version,
+        sha256,
+        tag,
+        source_commit,
+        source_subdirectory,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn preflight_catalog_with_client(
+    client: &GithubClient,
+    slug: &str,
+    branch: &str,
+    path: &str,
+    identity: &crate::app::extension_catalog::CatalogIdentity,
+    kind: &str,
+    extension_id: &str,
+    version: &str,
+    sha256: &str,
+    tag: &str,
+    source_commit: &str,
+    source_subdirectory: &str,
+) -> Result<GithubCatalogPreflight, Box<dyn Error>> {
+    let source_tree = source_tree_sha(&client, &slug, source_commit, source_subdirectory)?;
+    let endpoint = format!("/repos/{slug}/contents/{}", encode_contents_path(&path));
+    let current = read_contents_file(client, &endpoint, branch)?;
+    let mut result = GithubCatalogPreflight {
+        repository: slug.to_string(),
+        branch: branch.to_string(),
+        path: path.to_string(),
+        source_commit: source_commit.to_string(),
+        source_tree,
+        exists: current.is_some(),
+        generation: String::new(),
+        same_version_entry_exists: false,
+        same_version_sha256: String::new(),
+        same_version_tag: String::new(),
+    };
+    let Some(current) = current else {
+        return Ok(result);
+    };
+    let catalog: Value = serde_json::from_slice(&current.bytes)?;
+    let object = catalog
+        .as_object()
+        .ok_or("public extension catalog must be a JSON object")?;
+    if object.get("schema_version").and_then(Value::as_u64) != Some(1) {
+        return Err("public extension catalog schema_version must be 1".into());
+    }
+    for (field, expected) in [
+        ("distribution_id", identity.distribution_id.trim()),
+        ("channel", identity.channel.trim()),
+        ("catalog_id", identity.catalog_id.trim()),
+    ] {
+        if expected.is_empty() {
+            continue;
+        }
+        if let Some(actual) = object
+            .get(field)
+            .and_then(Value::as_str)
+            .filter(|value| !value.is_empty())
+        {
+            if actual != expected {
+                return Err(format!(
+                    "public extension catalog {field} does not match the selected distribution"
+                )
+                .into());
+            }
+        } else {
+            return Err(format!(
+                "public extension catalog is missing its declared {field}; refusing to rewrite catalog identity implicitly"
+            )
+            .into());
+        }
+    }
+    result.generation = object
+        .get("generation")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string();
+    let (collection, id_field) = match kind {
+        "plugin" => ("plugins", "plugin_id"),
+        "skill" => ("skills", "skill_id"),
+        "workflow" => ("workflows", "workflow_id"),
+        _ => return Err(format!("unsupported public catalog kind: {kind}").into()),
+    };
+    if let Some(items) = object.get(collection).and_then(Value::as_array) {
+        if let Some(entry) = items.iter().find(|entry| {
+            entry.get(id_field).and_then(Value::as_str) == Some(extension_id)
+                && entry.get("version").and_then(Value::as_str) == Some(version)
+        }) {
+            result.same_version_entry_exists = true;
+            result.same_version_sha256 = entry
+                .get("sha256")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string();
+            result.same_version_tag = entry
+                .get("release_tag")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string();
+            if !result.same_version_sha256.eq_ignore_ascii_case(sha256)
+                || result.same_version_tag != tag
+            {
+                return Err(format!("public catalog already maps immutable {kind} {extension_id}@{version} to different Release facts; increase the extension version before publishing").into());
+            }
+        }
+    }
+    Ok(result)
+}
+
+/// Run the immutable Catalog preflight before any Release or Catalog writes.
+/// Keeping the barrier explicit makes it possible to prove the failure path with a fake API.
+pub(crate) fn after_catalog_preflight<T>(
+    preflight: impl FnOnce() -> Result<(), Box<dyn Error>>,
+    publish: impl FnOnce() -> Result<T, Box<dyn Error>>,
+) -> Result<T, Box<dyn Error>> {
+    preflight()?;
+    publish()
+}
+
+/// Read every asset back from a published Release and validate its exact bytes.
+/// This is part of the public-installability contract, before the catalog moves.
+pub(crate) fn verify_release_assets_with_stored_credential(
+    plan: &GithubPublishPlan,
+) -> Result<GithubReleaseRef, Box<dyn Error>> {
+    let token = stored_token_for_repository(&plan.repository)?;
+    let release = release_for_tag(
+        Some(&token),
+        &plan.repository,
+        &tag_name(&plan.kind, &plan.id, &plan.version)?,
+    )?
+    .ok_or("GitHub did not return the expected Release after asset upload")?;
+    if release.published_at.trim().is_empty() {
+        return Err("GitHub Release exists but is not published; catalog update is blocked".into());
+    }
+    for expected in &plan.artifacts {
+        let mut matches = release
+            .assets
+            .iter()
+            .filter(|asset| asset.name == expected.name);
+        let remote = matches
+            .next()
+            .ok_or_else(|| format!("published Release is missing asset {}", expected.name))?;
+        if matches.next().is_some() {
+            return Err(format!(
+                "published Release contains duplicate asset {}",
+                expected.name
+            )
+            .into());
+        }
+        if remote.size != expected.size_bytes || remote.browser_download_url.trim().is_empty() {
+            return Err(format!(
+                "published Release asset {} has unexpected size or is not downloadable",
+                expected.name
+            )
+            .into());
+        }
+        let bytes = download_asset_verified(
+            Some(&token),
+            &remote.browser_download_url,
+            expected.size_bytes,
+            &expected.sha256,
+        )?;
+        let actual = sha256_hex(&bytes);
+        if !actual.eq_ignore_ascii_case(&expected.sha256) {
+            return Err(format!(
+                "published Release asset {} failed SHA-256 read-back",
+                expected.name
+            )
+            .into());
+        }
+    }
+    Ok(release)
+}
+
+/// Update the public catalog only after the immutable Release is present. A lost
+/// response is safe to retry: the next read recognizes an identical entry and
+/// avoids creating a second catalog commit.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn upsert_catalog_with_stored_credential(
+    repository: &str,
+    branch: &str,
+    catalog_path: &str,
+    identity: &crate::app::extension_catalog::CatalogIdentity,
+    kind: &str,
+    extension_id: &str,
+    version: &str,
+    entry: Value,
+    source_commit: &str,
+    source_subdirectory: &str,
+) -> Result<GithubCatalogWriteOutcome, Box<dyn Error>> {
+    let slug = normalize_repository_slug(repository)?;
+    let path = normalize_contents_path(catalog_path)?;
+    let token = stored_token_for_repository(&slug)?;
+    let client = GithubClient::new(Some(&token))?;
+    let repo = repository_info_with_capability(
+        &client,
+        &slug,
+        github_credentials::cached_contents_write().unwrap_or(None),
+    )?;
+    if !repo.can_push {
+        return Err(format!(
+            "GitHub 凭据对 {slug} 没有 Contents: Read and write 权限，不能更新公开 Catalog。"
+        )
+        .into());
+    }
+    let branch = if branch.trim().is_empty() {
+        repo.default_branch.clone()
+    } else {
+        branch.trim().to_string()
+    };
+    if branch.is_empty() {
+        return Err("GitHub 仓库未返回默认分支，无法更新 Catalog".into());
+    }
+    let source_tree = source_tree_sha(&client, &slug, source_commit, source_subdirectory)?;
+    upsert_catalog_contents(
+        &client,
+        &slug,
+        &branch,
+        &path,
+        &source_tree,
+        identity,
+        kind,
+        extension_id,
+        version,
+        entry,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn upsert_catalog_contents(
+    client: &GithubClient,
+    slug: &str,
+    branch: &str,
+    path: &str,
+    source_tree: &str,
+    identity: &crate::app::extension_catalog::CatalogIdentity,
+    kind: &str,
+    extension_id: &str,
+    version: &str,
+    mut entry: Value,
+) -> Result<GithubCatalogWriteOutcome, Box<dyn Error>> {
+    entry["source_tree"] = json!(source_tree);
+    let endpoint = format!("/repos/{slug}/contents/{}", encode_contents_path(&path));
+
+    // GitHub Contents API uses the blob SHA as an optimistic concurrency token.
+    // A concurrent catalog commit causes a fresh read/re-merge, never a blind overwrite.
+    for attempt in 0..3 {
+        let current = read_contents_file(&client, &endpoint, &branch)?;
+        let mutation = crate::app::extension_catalog::upsert(
+            current.as_ref().map(|file| file.bytes.as_slice()),
+            identity,
+            kind,
+            extension_id,
+            version,
+            entry.clone(),
+        )?;
+        if !mutation.changed {
+            let current =
+                current.ok_or("catalog upsert reported unchanged without a current file")?;
+            let commit_sha = latest_file_commit_sha(client, slug, path, branch)?;
+            return Ok(GithubCatalogWriteOutcome {
+                repository: slug.to_string(),
+                branch: branch.to_string(),
+                path: path.to_string(),
+                source_tree: source_tree.to_string(),
+                blob_sha: current.blob_sha,
+                commit_sha,
+                unchanged: true,
+            });
+        }
+        let mut body = json!({
+            "message": format!("catalog: publish {kind} {extension_id}@{version}"),
+            "content": BASE64_STANDARD.encode(&mutation.bytes),
+            "branch": branch,
+        });
+        if let Some(current) = &current {
+            body["sha"] = json!(current.blob_sha);
+        }
+        let response = client.put(&endpoint).json(&body).send()?;
+        let status = response.status();
+        let response_body = response.text()?;
+        if status == reqwest::StatusCode::CONFLICT && attempt < 2 {
+            continue;
+        }
+        if !status.is_success() {
+            return Err(
+                describe_failure(status, &response_body, "更新 GitHub 扩展 Catalog").into(),
+            );
+        }
+        let value: Value = serde_json::from_str(&response_body)?;
+        let blob_sha = value
+            .get("content")
+            .and_then(|content| content.get("sha"))
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string();
+        let commit_sha = value
+            .get("commit")
+            .and_then(|commit| commit.get("sha"))
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string();
+        if blob_sha.is_empty() || commit_sha.is_empty() {
+            return Err("GitHub Catalog 更新响应缺少 blob 或 commit SHA".into());
+        }
+        let readback = read_contents_file(&client, &endpoint, &branch)?
+            .ok_or("GitHub Catalog disappeared immediately after its update")?;
+        if readback.bytes != mutation.bytes || readback.blob_sha != blob_sha {
+            return Err(
+                "GitHub Catalog read-back does not match the exact bytes committed by this publish"
+                    .into(),
+            );
+        }
+        return Ok(GithubCatalogWriteOutcome {
+            repository: slug.to_string(),
+            branch: branch.to_string(),
+            path: path.to_string(),
+            source_tree: source_tree.to_string(),
+            blob_sha,
+            commit_sha,
+            unchanged: false,
+        });
+    }
+    Err("GitHub Catalog 在并发更新后仍持续冲突；Release 保留，可在审阅 Catalog 后重试".into())
+}
+
+fn latest_file_commit_sha(
+    client: &GithubClient,
+    repository: &str,
+    path: &str,
+    branch: &str,
+) -> Result<String, Box<dyn Error>> {
+    let response = client
+        .get(&format!("/repos/{repository}/commits"))
+        .query(&[("path", path), ("sha", branch), ("per_page", "1")])
+        .send()?;
+    let status = response.status();
+    let body = response.text()?;
+    if !status.is_success() {
+        return Err(describe_failure(status, &body, "读取 GitHub Catalog 提交记录").into());
+    }
+    let value: Value = serde_json::from_str(&body)?;
+    value
+        .as_array()
+        .and_then(|items| items.first())
+        .and_then(|item| item.get("sha"))
+        .and_then(Value::as_str)
+        .map(str::to_string)
+        .filter(|sha| !sha.is_empty())
+        .ok_or_else(|| "GitHub did not return the Catalog commit SHA".into())
+}
+
+fn stored_token_for_repository(repository: &str) -> Result<String, Box<dyn Error>> {
     let account = github_credentials::account()?;
     let Some(account) = account else {
         return Err("尚未授权 GitHub 账号。请在设置 → 账号中保存具备 Contents: Read and write 的令牌后重试。".into());
     };
-    // 账号显式绑定了仓库白名单时，只允许发布到列表内的仓库，避免误推到其它组织仓库。
     if !account.repositories.is_empty() {
-        let slug = normalize_repository_slug(&plan.repository)?;
+        let slug = normalize_repository_slug(repository)?;
         if !account
             .repositories
             .iter()
@@ -1093,17 +1560,131 @@ pub(crate) fn publish_with_stored_credential(
             .into());
         }
     }
-    let Some(token) = github_credentials::resolve_token()? else {
-        return Err("GitHub 凭据已失效，请重新授权后再试。".into());
-    };
-    publish(&token, plan, previous)
+    github_credentials::resolve_token()?
+        .ok_or_else(|| "GitHub 凭据已失效，请重新授权后再试。".into())
 }
 
-fn unix_timestamp_string() -> String {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|value| value.as_millis().to_string())
-        .unwrap_or_else(|_| "0".to_string())
+struct GithubContentsFile {
+    bytes: Vec<u8>,
+    blob_sha: String,
+}
+
+fn read_contents_file(
+    client: &GithubClient,
+    endpoint: &str,
+    branch: &str,
+) -> Result<Option<GithubContentsFile>, Box<dyn Error>> {
+    let response = client.get(endpoint).query(&[("ref", branch)]).send()?;
+    let status = response.status();
+    let body = response.text()?;
+    if status == reqwest::StatusCode::NOT_FOUND {
+        return Ok(None);
+    }
+    if !status.is_success() {
+        return Err(describe_failure(status, &body, "读取 GitHub 扩展 Catalog").into());
+    }
+    let value: Value = serde_json::from_str(&body)?;
+    if value.get("encoding").and_then(Value::as_str) != Some("base64") {
+        return Err("GitHub Catalog 内容未按 base64 返回，拒绝不完整读取".into());
+    }
+    let content = value
+        .get("content")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let compact = content.lines().collect::<String>();
+    let bytes = BASE64_STANDARD.decode(compact.as_bytes())?;
+    let blob_sha = value
+        .get("sha")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string();
+    if blob_sha.is_empty() {
+        return Err("GitHub Catalog 响应缺少 blob SHA".into());
+    }
+    Ok(Some(GithubContentsFile { bytes, blob_sha }))
+}
+
+fn source_tree_sha(
+    client: &GithubClient,
+    repository: &str,
+    commit: &str,
+    source_subdirectory: &str,
+) -> Result<String, Box<dyn Error>> {
+    if commit.trim().is_empty() {
+        return Err("缺少源码 commit，不能把目录条目绑定到 Release".into());
+    }
+    let response = client
+        .get(&format!(
+            "/repos/{repository}/git/commits/{}",
+            urlencode(commit.trim())
+        ))
+        .send()?;
+    let status = response.status();
+    let body = response.text()?;
+    if !status.is_success() {
+        return Err(describe_failure(status, &body, "读取扩展源码提交").into());
+    }
+    let value: Value = serde_json::from_str(&body)?;
+    let mut tree_sha = value
+        .get("tree")
+        .and_then(|tree| tree.get("sha"))
+        .and_then(Value::as_str)
+        .ok_or("GitHub commit response missing root tree SHA")?
+        .to_string();
+    let subdirectory = source_subdirectory.trim().trim_matches('/');
+    if subdirectory.is_empty() {
+        return Ok(tree_sha);
+    }
+    for segment in subdirectory.split('/') {
+        if segment.is_empty() || matches!(segment, "." | "..") || segment.contains('\\') {
+            return Err("扩展源码相对路径无效，拒绝解析 Catalog source_tree".into());
+        }
+        let response = client
+            .get(&format!(
+                "/repos/{repository}/git/trees/{}",
+                urlencode(&tree_sha)
+            ))
+            .send()?;
+        let status = response.status();
+        let body = response.text()?;
+        if !status.is_success() {
+            return Err(describe_failure(status, &body, "读取扩展源码树").into());
+        }
+        let value: Value = serde_json::from_str(&body)?;
+        let entry = value
+            .get("tree")
+            .and_then(Value::as_array)
+            .and_then(|entries| {
+                entries.iter().find(|entry| {
+                    entry.get("path").and_then(Value::as_str) == Some(segment)
+                        && entry.get("type").and_then(Value::as_str) == Some("tree")
+                })
+            })
+            .ok_or_else(|| format!("源码 commit 中不存在扩展目录项 {segment}"))?;
+        tree_sha = entry
+            .get("sha")
+            .and_then(Value::as_str)
+            .ok_or("GitHub tree entry missing SHA")?
+            .to_string();
+    }
+    Ok(tree_sha)
+}
+
+fn normalize_contents_path(path: &str) -> Result<String, Box<dyn Error>> {
+    let path = path.trim().trim_matches('/');
+    if path.is_empty()
+        || path.contains('\\')
+        || path
+            .split('/')
+            .any(|part| part.is_empty() || matches!(part, "." | ".."))
+    {
+        return Err("GitHub Catalog 路径必须是仓库内的相对文件路径".into());
+    }
+    Ok(path.to_string())
+}
+
+fn encode_contents_path(path: &str) -> String {
+    path.split('/').map(urlencode).collect::<Vec<_>>().join("/")
 }
 
 /// 读取某个 tag 的 Release（只读）。`token` 为 `None` 时按公开仓库处理。
@@ -1219,12 +1800,14 @@ mod tests {
         // The managed test temp directory can be inside the Agent Git checkout.
         // Give the fixture its own origin-free Git boundary.
         let git = crate::runtime::process::resolve_executable("git").unwrap();
-        assert!(crate::runtime::process::hidden_command(git)
-            .args(["init", "--quiet"])
-            .current_dir(&root)
-            .status()
-            .unwrap()
-            .success());
+        assert!(
+            crate::runtime::process::hidden_command(git)
+                .args(["init", "--quiet"])
+                .current_dir(&root)
+                .status()
+                .unwrap()
+                .success()
+        );
         let input = json!({
             "workspace_root": root.to_string_lossy(),
             "artifact_path": root.join("app.zip").to_string_lossy(),
@@ -1672,5 +2255,373 @@ mod tests {
         assert!(decide_can_push(Some(true), false, true));
         assert!(!decide_can_push(Some(true), false, false));
         assert!(!decide_can_push(Some(false), true, true));
+    }
+}
+
+#[cfg(test)]
+mod github_catalog_write_tests {
+    use super::*;
+    use std::io::{BufRead, Read, Write};
+    use std::net::{TcpListener, TcpStream};
+    use std::sync::{Arc, Mutex};
+    use std::time::{Duration, Instant};
+
+    fn catalog_fixture() -> Vec<u8> {
+        serde_json::to_vec(&json!({
+            "schema_version": 1,
+            "source_id": "source-1",
+            "distribution_id": "owner/extensions",
+            "channel": "stable",
+            "catalog_id": "public",
+            "generation": "old",
+            "plugins": [],
+            "skills": [],
+            "workflows": [],
+            "feature_packs": [{"id":"keep-me"}]
+        }))
+        .unwrap()
+    }
+
+    fn reply(stream: &mut TcpStream, status: &str, body: &[u8]) {
+        write!(
+            stream,
+            "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            body.len()
+        )
+        .unwrap();
+        stream.write_all(body).unwrap();
+        stream.flush().unwrap();
+    }
+
+    fn request(stream: TcpStream) -> (String, Value) {
+        let mut reader = std::io::BufReader::new(stream);
+        let mut first = String::new();
+        reader.read_line(&mut first).unwrap();
+        let mut content_length = 0usize;
+        loop {
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            if line == "\r\n" || line.is_empty() {
+                break;
+            }
+            if line.to_ascii_lowercase().starts_with("content-length:") {
+                content_length = line.split_once(':').unwrap().1.trim().parse().unwrap();
+            }
+        }
+        let mut body = vec![0; content_length];
+        reader.read_exact(&mut body).unwrap();
+        let request_line = first.trim().to_string();
+        let value = if body.is_empty() {
+            Value::Null
+        } else {
+            serde_json::from_slice(&body).unwrap()
+        };
+        (request_line, value)
+    }
+
+    #[test]
+    fn contents_catalog_upsert_preserves_metadata_and_reads_back_exact_bytes() {
+        let _guard = crate::store::paths::test_env_lock();
+        let previous = std::env::var_os("HIMIND_GITHUB_API_BASE");
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        std::env::set_var("HIMIND_GITHUB_API_BASE", format!("http://{address}"));
+        let initial = catalog_fixture();
+        let state = Arc::new(Mutex::new(initial));
+        let server_state = state.clone();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let (line, _) = request(stream.try_clone().unwrap());
+            assert!(
+                line.starts_with("GET /repos/owner/repo/contents/.himind/catalog.json?ref=main"),
+                "{line}"
+            );
+            let bytes = server_state.lock().unwrap().clone();
+            reply(
+                &mut stream,
+                "200 OK",
+                serde_json::to_vec(&json!({
+                    "encoding":"base64",
+                    "content":BASE64_STANDARD.encode(bytes),
+                    "sha":"old-blob"
+                }))
+                .unwrap()
+                .as_slice(),
+            );
+
+            let (mut stream, _) = listener.accept().unwrap();
+            let (line, payload) = request(stream.try_clone().unwrap());
+            assert!(
+                line.starts_with("PUT /repos/owner/repo/contents/.himind/catalog.json "),
+                "{line}"
+            );
+            assert_eq!(payload["sha"], "old-blob");
+            let bytes = BASE64_STANDARD
+                .decode(payload["content"].as_str().unwrap())
+                .unwrap();
+            *server_state.lock().unwrap() = bytes.clone();
+            reply(
+                &mut stream,
+                "200 OK",
+                serde_json::to_vec(&json!({
+                    "content":{"sha":"new-blob"},
+                    "commit":{"sha":"catalog-commit"}
+                }))
+                .unwrap()
+                .as_slice(),
+            );
+
+            let (mut stream, _) = listener.accept().unwrap();
+            let (line, _) = request(stream.try_clone().unwrap());
+            assert!(
+                line.starts_with("GET /repos/owner/repo/contents/.himind/catalog.json?ref=main"),
+                "{line}"
+            );
+            reply(
+                &mut stream,
+                "200 OK",
+                serde_json::to_vec(&json!({
+                    "encoding":"base64",
+                    "content":BASE64_STANDARD.encode(bytes),
+                    "sha":"new-blob"
+                }))
+                .unwrap()
+                .as_slice(),
+            );
+        });
+
+        let entry = json!({
+            "plugin_id":"com.himind.demo",
+            "name":"Demo",
+            "version":"1.0.0",
+            "published_at":"2026-12-12T00:00:00Z",
+            "channel":"stable",
+            "file_name":"com.himind.demo-1.0.0.hmpkg",
+            "file_size":4,
+            "sha256":"a".repeat(64),
+            "download_url":"https://example.invalid/demo.hmpkg",
+            "release_tag":"plugin/com.himind.demo@1.0.0"
+        });
+        let identity = crate::app::extension_catalog::CatalogIdentity {
+            distribution_id: "owner/extensions".into(),
+            channel: "stable".into(),
+            catalog_id: "public".into(),
+        };
+        let result = (|| {
+            let client = GithubClient::new(Some("test-token"))?;
+            upsert_catalog_contents(
+                &client,
+                "owner/repo",
+                "main",
+                ".himind/catalog.json",
+                "source-tree-sha",
+                &identity,
+                "plugin",
+                "com.himind.demo",
+                "1.0.0",
+                entry,
+            )
+        })()
+        .unwrap();
+        server.join().unwrap();
+        match previous {
+            Some(value) => std::env::set_var("HIMIND_GITHUB_API_BASE", value),
+            None => std::env::remove_var("HIMIND_GITHUB_API_BASE"),
+        }
+        assert_eq!(result.blob_sha, "new-blob");
+        assert_eq!(result.commit_sha, "catalog-commit");
+        assert_eq!(result.source_tree, "source-tree-sha");
+        let catalog: Value = serde_json::from_slice(&state.lock().unwrap()).unwrap();
+        assert_eq!(catalog["feature_packs"][0]["id"], "keep-me");
+        assert_eq!(catalog["plugins"][0]["source_tree"], "source-tree-sha");
+        assert!(catalog["generation"].as_str().unwrap().starts_with("sync-"));
+    }
+
+    #[test]
+    fn immutable_catalog_conflict_stops_catalog_release_and_asset_writes() {
+        let _guard = crate::store::paths::test_env_lock();
+        let previous = std::env::var_os("HIMIND_GITHUB_API_BASE");
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        std::env::set_var("HIMIND_GITHUB_API_BASE", format!("http://{address}"));
+
+        let mut catalog: Value = serde_json::from_slice(&catalog_fixture()).unwrap();
+        catalog["plugins"] = json!([{
+            "plugin_id":"com.himind.demo",
+            "version":"1.0.0",
+            "sha256":"b".repeat(64),
+            "release_tag":"plugin/com.himind.demo@1.0.0"
+        }]);
+        let catalog_bytes = serde_json::to_vec(&catalog).unwrap();
+        let received = Arc::new(Mutex::new(Vec::<String>::new()));
+        let server_received = received.clone();
+        let server_catalog = catalog_bytes.clone();
+        let server = std::thread::spawn(move || {
+            let mut handle = |mut stream: TcpStream| {
+                let (line, _) = request(stream.try_clone().unwrap());
+                server_received.lock().unwrap().push(line.clone());
+                if line.starts_with("GET /repos/owner/repo/git/commits/commit-1 ") {
+                    reply(&mut stream, "200 OK", br#"{"tree":{"sha":"root-tree"}}"#);
+                } else if line
+                    .starts_with("GET /repos/owner/repo/contents/.himind/catalog.json?ref=main")
+                {
+                    reply(
+                        &mut stream,
+                        "200 OK",
+                        serde_json::to_vec(&json!({
+                            "encoding":"base64",
+                            "content":BASE64_STANDARD.encode(&server_catalog),
+                            "sha":"catalog-blob"
+                        }))
+                        .unwrap()
+                        .as_slice(),
+                    );
+                } else {
+                    reply(&mut stream, "201 Created", br#"{"id":7}"#);
+                }
+            };
+
+            // The preflight must make exactly these two reads. Keep the local server
+            // briefly available so a regressed publish callback can be observed too.
+            let (stream, _) = listener.accept().unwrap();
+            handle(stream);
+            let (stream, _) = listener.accept().unwrap();
+            handle(stream);
+            listener.set_nonblocking(true).unwrap();
+            let deadline = Instant::now() + Duration::from_millis(150);
+            while Instant::now() < deadline {
+                match listener.accept() {
+                    Ok((stream, _)) => handle(stream),
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(error) => panic!("fake GitHub server accept failed: {error}"),
+                }
+            }
+        });
+
+        let identity = crate::app::extension_catalog::CatalogIdentity {
+            distribution_id: "owner/extensions".into(),
+            channel: "stable".into(),
+            catalog_id: "public".into(),
+        };
+        let client = GithubClient::new(Some("test-token")).unwrap();
+        let publish_client = GithubClient::new(Some("test-token")).unwrap();
+        let result = after_catalog_preflight(
+            || {
+                preflight_catalog_with_client(
+                    &client,
+                    "owner/repo",
+                    "main",
+                    ".himind/catalog.json",
+                    &identity,
+                    "plugin",
+                    "com.himind.demo",
+                    "1.0.0",
+                    &"a".repeat(64),
+                    "plugin/com.himind.demo@1.0.0",
+                    "commit-1",
+                    "",
+                )
+                .map(|_| ())
+            },
+            move || {
+                let release = publish_client
+                    .post("/repos/owner/repo/releases")
+                    .json(&json!({"tag_name":"plugin/com.himind.demo@1.0.0"}))
+                    .send()?;
+                if !release.status().is_success() {
+                    return Err("fake Release create failed".into());
+                }
+                let upload = publish_client
+                    .client
+                    .post(format!("http://{address}/uploads/assets?name=demo.hmpkg"))
+                    .body(b"artifact".to_vec())
+                    .send()?;
+                if !upload.status().is_success() {
+                    return Err("fake Release asset upload failed".into());
+                }
+                Ok(())
+            },
+        );
+        server.join().unwrap();
+        match previous {
+            Some(value) => std::env::set_var("HIMIND_GITHUB_API_BASE", value),
+            None => std::env::remove_var("HIMIND_GITHUB_API_BASE"),
+        }
+
+        let error = result.unwrap_err().to_string();
+        assert!(error.contains("already maps immutable plugin com.himind.demo@1.0.0"));
+        let requests = received.lock().unwrap();
+        assert_eq!(
+            requests.len(),
+            2,
+            "unexpected fake GitHub requests: {requests:?}"
+        );
+        assert!(requests.iter().all(|line| line.starts_with("GET ")));
+        assert!(
+            !requests
+                .iter()
+                .any(|line| line.contains("/contents/.himind/catalog.json "))
+        );
+        assert!(!requests.iter().any(|line| line.contains("/releases")));
+        assert!(!requests.iter().any(|line| line.contains("/uploads/")));
+    }
+
+    #[test]
+    fn source_preflight_resolves_the_selected_extension_subdirectory_tree() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let previous = std::env::var_os("HIMIND_GITHUB_API_BASE");
+        std::env::set_var("HIMIND_GITHUB_API_BASE", format!("http://{address}"));
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let (line, _) = request(stream.try_clone().unwrap());
+            assert!(
+                line.starts_with("GET /repos/owner/repo/git/commits/commit-1 "),
+                "{line}"
+            );
+            reply(&mut stream, "200 OK", br#"{"tree":{"sha":"root-tree"}}"#);
+
+            let (mut stream, _) = listener.accept().unwrap();
+            let (line, _) = request(stream.try_clone().unwrap());
+            assert!(
+                line.starts_with("GET /repos/owner/repo/git/trees/root-tree "),
+                "{line}"
+            );
+            reply(
+                &mut stream,
+                "200 OK",
+                br#"{"tree":[{"path":"skills","type":"tree","sha":"skills-tree"}]}"#,
+            );
+
+            let (mut stream, _) = listener.accept().unwrap();
+            let (line, _) = request(stream.try_clone().unwrap());
+            assert!(
+                line.starts_with("GET /repos/owner/repo/git/trees/skills-tree "),
+                "{line}"
+            );
+            reply(
+                &mut stream,
+                "200 OK",
+                br#"{"tree":[{"path":"extension-authoring","type":"tree","sha":"extension-tree"}]}"#,
+            );
+        });
+
+        let client = GithubClient::new(Some("test-token")).unwrap();
+        let tree = source_tree_sha(
+            &client,
+            "owner/repo",
+            "commit-1",
+            "skills/extension-authoring",
+        )
+        .unwrap();
+        server.join().unwrap();
+        match previous {
+            Some(value) => std::env::set_var("HIMIND_GITHUB_API_BASE", value),
+            None => std::env::remove_var("HIMIND_GITHUB_API_BASE"),
+        }
+        assert_eq!(tree, "extension-tree");
+        assert!(source_tree_sha(&client, "owner/repo", "", "skills/example").is_err());
     }
 }

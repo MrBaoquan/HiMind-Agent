@@ -1003,7 +1003,9 @@ impl ApprovalManager {
             || super::policy::is_destructive_capability(request_type)
             || matches!(
                 request_type,
-                "distribution.release.publish" | "extension.review.decide"
+                "distribution.release.publish"
+                    | "extension.distribution.publish"
+                    | "extension.review.decide"
             );
         if mode == "auto_approve"
             && ((is_r4 && settings.profile != "full_access")

@@ -2238,6 +2238,7 @@ mod tests {
 
     fn package(required_tools: Vec<&str>) -> WorkflowPackage {
         WorkflowPackage {
+            contributes: Default::default(),
             icon: String::new(),
             schema_version: crate::workflow::WORKFLOW_PACKAGE_SCHEMA_VERSION.to_string(),
             id: "com.himind.workflow.test".to_string(),

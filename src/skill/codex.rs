@@ -1005,6 +1005,7 @@ mod tests {
         let skill_root = store.skill_root_for_scope(&SkillScope::Builtin, "demo.skill");
         let version_root = skill_root.join("versions").join("1.0.0");
         let manifest = SkillManifest {
+            contributes: Default::default(),
             icon: String::new(),
             id: "demo.skill".to_string(),
             name: "Demo".to_string(),
@@ -1060,6 +1061,7 @@ mod tests {
         let skill_root = store.skill_root_for_scope(&SkillScope::Builtin, "demo.skill");
         let version_root = skill_root.join("versions").join("1.0.0");
         let manifest = SkillManifest {
+            contributes: Default::default(),
             icon: String::new(),
             id: "demo.skill".to_string(),
             name: "Demo".to_string(),

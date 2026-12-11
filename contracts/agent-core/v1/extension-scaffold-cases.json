@@ -1,0 +1,19 @@
+{
+  "schema_version": 1,
+  "repository": {
+    "schema_version": 1,
+    "repository": "https://github.com/example/creator-extensions.git",
+    "distribution_id": "example/creator-extensions",
+    "channel": "stable",
+    "catalog_id": "public",
+    "default_branch": "main",
+    "default_distribution_targets": ["workbench"]
+  },
+  "cases": [
+    {"kind":"plugin","namespace":"contract.tool","distribution_targets":["workbench"],"input":{"name":"contract-tool","display_name":"只读工具","description":"检查工程状态。","author":"测试作者","release_notes":"创建工具。","categories":["software-engineering"],"template":"readonly-tool"}},
+    {"kind":"plugin","namespace":"contract.worker","distribution_targets":["workbench"],"input":{"name":"contract_worker","display_name":"后台工具","description":"处理后台任务。","author":"测试作者","release_notes":"创建工具。","categories":["software-engineering"],"template":"job-worker"}},
+    {"kind":"plugin","namespace":"contract.panel","distribution_targets":["github"],"input":{"name":"contract-panel","display_name":"界面工具","description":"展示工程内容。","author":"测试作者","release_notes":"创建工具。","categories":["software-engineering"],"template":"ui-tool","distribution_targets":["github"]}},
+    {"kind":"skill","distribution_targets":["workbench"],"input":{"slug":"contract-skill","name":"操作规范","description":"指导工程检查。","author":"测试作者","release_notes":"创建规范。","categories":["software-engineering"]}},
+    {"kind":"workflow","distribution_targets":["workbench"],"input":{"slug":"contract-workflow","name":"工程检查","description":"按阶段检查工程。","author":"测试作者","release_notes":"创建流程。","categories":["software-engineering"],"template":"strict"}}
+  ]
+}

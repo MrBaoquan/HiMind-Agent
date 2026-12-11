@@ -76,6 +76,7 @@ pub(crate) fn effective_risk_level(capability_id: &str, declared: &str) -> &'sta
         || matches!(
             capability_id.as_str(),
             "distribution.release.publish"
+                | "extension.distribution.publish"
                 | "extension.review.decide"
                 | "mission.handoff.create"
                 | "mission.assignment.apply"
@@ -1057,6 +1058,10 @@ mod tests {
     fn publish_and_admin_decisions_are_r3() {
         assert_eq!(
             effective_risk_level("distribution.release.publish", "network_write"),
+            "R3"
+        );
+        assert_eq!(
+            effective_risk_level("extension.distribution.publish", "network_write"),
             "R3"
         );
         assert_eq!(

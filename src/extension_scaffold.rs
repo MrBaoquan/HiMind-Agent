@@ -95,6 +95,41 @@ fn strings(input: &Value, field: &str) -> Vec<String> {
         .collect()
 }
 
+/// Use the repository's declared defaults, or the creator's explicit selection.
+/// An unconfigured project starts with the existing local/workbench default;
+/// scaffolding never implicitly opts a creator into public GitHub distribution.
+pub(crate) fn scaffold_distribution_targets(
+    input: &Value,
+    workspace: &Path,
+) -> Result<Vec<crate::extension_contracts::DistributionTarget>, Box<dyn Error>> {
+    use crate::extension_contracts::{
+        default_distribution_targets, normalize_distribution_targets, DistributionTarget,
+    };
+    let repository = workspace.join("extensions.json");
+    let defaults = if repository.is_file() {
+        let value: Value = serde_json::from_slice(&fs::read(repository)?)?;
+        value.get("default_distribution_targets").cloned()
+    } else {
+        None
+    };
+    let Some(values) = input.get("distribution_targets").cloned().or(defaults) else {
+        return Ok(default_distribution_targets());
+    };
+    let values = values
+        .as_array()
+        .ok_or("distribution_targets must be an array")?;
+    let targets = values
+        .iter()
+        .map(|value| {
+            value
+                .as_str()
+                .and_then(DistributionTarget::parse)
+                .ok_or_else(|| "distribution_targets only accepts workbench or github".to_string())
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(normalize_distribution_targets(&targets)?)
+}
+
 fn validate_slug(label: &str, value: &str) -> Result<(), Box<dyn Error>> {
     if value.is_empty()
         || !value.bytes().all(|byte| {
@@ -178,6 +213,28 @@ fn write(path: &Path, content: &str) -> Result<(), Box<dyn Error>> {
     }
     fs::write(path, format!("{content}\n"))?;
     Ok(())
+}
+
+/// An explicit package-owned topic; never infer executable tasks from README.
+fn write_help_template(
+    root: &Path,
+    kind: &str,
+    name: &str,
+    description: &str,
+) -> Result<Value, Box<dyn Error>> {
+    let index = json!({"schema_version":2,"entries":[{
+        "id":"overview","subject_kind":kind,"kind":"topic","title":"使用场景与条件",
+        "question":format!("什么时候使用{name}？"),"scenario":description,
+        "summary":"了解适用场景、前置条件和限制。","content_path":"help/overview.md",
+        "action":"read","capability_refs":[],"prerequisites":[],
+        "limitations":["此说明不代表客户端、账号或依赖已就绪；执行仍需正常权限检查。"]
+    }]});
+    write(
+        &root.join("help/index.json"),
+        &serde_json::to_string_pretty(&index)?,
+    )?;
+    write(&root.join("help/overview.md"), &format!("# {name}\n\n{description}\n\n## 适用条件\n\n由作者补充所需客户端、输入和依赖。\n\n## 预期结果与限制\n\n由作者补充可验证结果及失败处理。阅读说明不会执行任务或授予权限。"))?;
+    Ok(json!({"schema_version":2,"entry":"help/index.json"}))
 }
 
 fn plugin_main_source(module: &str, template: &str) -> String {
@@ -296,8 +353,18 @@ pub(crate) fn create_plugin(input: &Value) -> Result<Value, Box<dyn Error>> {
         return Err(format!("项目目录已存在: {}", root.display()).into());
     }
     let id = format!("com.himind.{}", name.replace('_', "-"));
-    let capability_id = format!("{}.run", name.replace('-', "."));
-    let view_id = format!("{}.main", name.replace('-', "."));
+    let namespace = name.replace(['-', '_'], ".");
+    let capability_id = format!("{namespace}.run");
+    let violations = crate::capability::service::capability_id_structure_violations(&capability_id);
+    if !violations.is_empty() {
+        return Err(format!(
+            "generated capability ID is invalid: {}",
+            violations.join("; ")
+        )
+        .into());
+    }
+    let view_id = format!("{namespace}.main");
+    let distribution_targets = scaffold_distribution_targets(input, &workspace)?;
     let mut contributes = json!({
         "commands": [{ "id": capability_id, "title": format!("运行{display_name}") }],
         "views": []
@@ -324,6 +391,8 @@ pub(crate) fn create_plugin(input: &Value) -> Result<Value, Box<dyn Error>> {
         "platforms": ["windows-x64"],
         "min_agent_version": "0.3.0",
         "governance": "optional",
+        "capability_namespace": namespace,
+        "distribution_targets": distribution_targets,
         "capabilities": [{
             "id": capability_id,
             "description": if template == "job-worker" {
@@ -343,6 +412,9 @@ pub(crate) fn create_plugin(input: &Value) -> Result<Value, Box<dyn Error>> {
         "contributes": contributes
     });
     fs::create_dir_all(&root)?;
+    let mut manifest = manifest;
+    manifest["contributes"]["help"] =
+        write_help_template(&root, "plugin", &display_name, &description)?;
     write(
         &root.join("plugin.json"),
         &serde_json::to_string_pretty(&manifest)?,
@@ -412,7 +484,20 @@ pub(crate) fn create_workflow(input: &Value) -> Result<Value, Box<dyn Error>> {
     } else {
         output_dir.clone()
     };
+    let targets = scaffold_distribution_targets(input, &workspace)?;
     let mut result = crate::extension_projects::create_workflow_skeleton(&parent, &slug, &project)?;
+    let root = PathBuf::from(result["root"].as_str().ok_or("workflow root is missing")?);
+    let manifest_path = root.join("workflow.json");
+    let mut manifest: Value = serde_json::from_slice(&fs::read(&manifest_path)?)?;
+    manifest["contributes"] = json!({"help":write_help_template(&root, "workflow", &project.name, &project.description)?});
+    manifest["distribution_targets"] = serde_json::to_value(targets)?;
+    for field in ["version", "release_notes", "min_agent_version"] {
+        let value = text(input, field);
+        if !value.is_empty() {
+            manifest[field] = json!(value);
+        }
+    }
+    fs::write(&manifest_path, serde_json::to_vec_pretty(&manifest)?)?;
     if let Some(map) = result.as_object_mut() {
         map.insert("provider".to_string(), json!("kernel"));
     }
@@ -521,12 +606,7 @@ pub(crate) fn create_skill(input: &Value) -> Result<Value, Box<dyn Error>> {
         }
     };
     let clients = if clients.is_empty() {
-        vec![
-            "himind-ai".to_string(),
-            "codex".to_string(),
-            "github-copilot".to_string(),
-            "workbuddy".to_string(),
-        ]
+        vec!["agent-skills".to_string()]
     } else {
         clients
     };
@@ -541,12 +621,16 @@ pub(crate) fn create_skill(input: &Value) -> Result<Value, Box<dyn Error>> {
         "release_notes": release_notes,
         "min_agent_version": min_agent_version,
         "supported_clients": clients,
+        "distribution_targets": scaffold_distribution_targets(input, &workspace)?,
         "capabilities": [],
         "plugin_dependencies": [],
         "risk_summary": "read_only",
-        "contents": ["skill.json", "SKILL.md", "agents/openai.yaml"]
+        "contents": ["skill.json", "SKILL.md", "agents/openai.yaml", "help/index.json", "help/overview.md"]
     });
     fs::create_dir_all(&root)?;
+    let mut manifest = manifest;
+    manifest["contributes"] =
+        json!({"help":write_help_template(&root, "skill", &name, &description)?});
     write(
         &root.join("skill.json"),
         &serde_json::to_string_pretty(&manifest)?,
@@ -572,6 +656,116 @@ pub(crate) fn create_skill(input: &Value) -> Result<Value, Box<dyn Error>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn authoring_golden_projects_pass_kernel_contract_and_export_for_repository_gates() {
+        let contract: Value = serde_json::from_str(include_str!(
+            "../contracts/agent-core/v1/extension-scaffold-cases.json"
+        ))
+        .unwrap();
+        let exported = std::env::var_os("HIMIND_SCAFFOLD_CONTRACT_OUTPUT").map(PathBuf::from);
+        let root = exported.clone().unwrap_or_else(|| workspace("contract"));
+        fs::create_dir_all(&root).unwrap();
+        let mut index = contract["repository"].clone();
+        let mut entries = Vec::new();
+        for case in contract["cases"].as_array().unwrap() {
+            let kind = case["kind"].as_str().unwrap();
+            let mut input = case["input"].clone();
+            input["workspace_root"] = json!(crate::extension_workspace::display_path(&root));
+            input["output_dir"] = json!(crate::extension_workspace::display_path(
+                &root.join(format!("{kind}s"))
+            ));
+            let result = match kind {
+                "plugin" => create_plugin(&input),
+                "skill" => create_skill(&input),
+                "workflow" => create_workflow(&input),
+                _ => panic!("unknown scaffold kind"),
+            }
+            .unwrap();
+            let project = PathBuf::from(result["root"].as_str().unwrap());
+            let manifest: Value =
+                serde_json::from_slice(&fs::read(project.join(format!("{kind}.json"))).unwrap())
+                    .unwrap();
+            assert_eq!(
+                manifest["distribution_targets"],
+                case["distribution_targets"]
+            );
+            if kind == "plugin" {
+                let parsed =
+                    crate::capability::plugin::parse_plugin_manifest(&manifest.to_string())
+                        .unwrap();
+                assert!(
+                    crate::capability::plugin::plugin_capability_naming_issues(&parsed).is_empty()
+                );
+                assert_eq!(manifest["capability_namespace"], case["namespace"]);
+            }
+            let relative = project
+                .strip_prefix(&root)
+                .unwrap()
+                .to_string_lossy()
+                .replace('\\', "/");
+            entries.push(json!({"type": kind, "id": manifest["id"], "path": relative}));
+        }
+        index["extensions"] = json!(entries);
+        fs::write(
+            root.join("extensions.json"),
+            serde_json::to_vec_pretty(&index).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(entries.len(), 5);
+        if exported.is_none() {
+            fs::remove_dir_all(root).unwrap();
+        }
+    }
+
+    #[test]
+    fn authoring_scaffold_distribution_is_explicit_or_uses_repository_defaults() {
+        let root = workspace("distribution");
+        assert_eq!(
+            serde_json::to_value(scaffold_distribution_targets(&json!({}), &root).unwrap())
+                .unwrap(),
+            json!(["workbench"])
+        );
+        fs::write(
+            root.join("extensions.json"),
+            br#"{"default_distribution_targets":["github"]}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            serde_json::to_value(scaffold_distribution_targets(&json!({}), &root).unwrap())
+                .unwrap(),
+            json!(["github"])
+        );
+        assert_eq!(
+            serde_json::to_value(
+                scaffold_distribution_targets(
+                    &json!({"distribution_targets":["workbench"]}),
+                    &root
+                )
+                .unwrap()
+            )
+            .unwrap(),
+            json!(["workbench"])
+        );
+        for invalid in [json!([]), json!(["unknown"]), json!("github")] {
+            assert!(
+                scaffold_distribution_targets(&json!({"distribution_targets":invalid}), &root)
+                    .is_err()
+            );
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn authoring_scaffold_rejects_invalid_generated_capabilities_before_writing() {
+        let root = workspace("invalid-capability");
+        for name in ["3d-tool", "multi-word-plugin-name-test-extra"] {
+            let error = create_plugin(&json!({"workspace_root":root,"output_dir":root,"name":name,"display_name":"测试工具","description":"检查输入。","author":"测试作者","release_notes":"初始版本。","categories":["software-engineering"]})).unwrap_err();
+            assert!(error.to_string().contains("capability ID"));
+            assert!(!root.join(name).exists());
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
 
     fn workspace(label: &str) -> PathBuf {
         let root = std::env::temp_dir().join(format!(

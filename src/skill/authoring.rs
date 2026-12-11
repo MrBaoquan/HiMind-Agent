@@ -152,6 +152,7 @@ pub(crate) fn save(input: SkillDraftInput) -> Result<AuthoringDraft, Box<dyn Err
     }
     contents.sort();
     let manifest = SkillManifest {
+        contributes: Default::default(),
         id: input.id.trim().to_string(),
         name: input.name.trim().to_string(),
         author: if input.author.trim().is_empty() {

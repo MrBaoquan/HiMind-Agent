@@ -83,7 +83,7 @@ pub(crate) use runtime::execute_runtime_step_with_mission_lease;
 #[cfg(windows)]
 pub(crate) use runtime::ConfirmedCodexImplementation;
 pub(crate) use store::{copy_package, validate_package_integrity};
-pub(crate) use store::{package_digest, InstalledWorkflow, WorkflowStore};
+pub(crate) use store::{package_digest, package_payload_digest, InstalledWorkflow, WorkflowStore};
 
 /// Remove a method from the reusable library only after preserving all exact
 /// Mission references. Both MCP and the headless CLI share this operation.
@@ -572,6 +572,11 @@ pub(crate) fn model_alias_namespace(value: &str) -> Option<&'static str> {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct WorkflowPackage {
+    #[serde(
+        default,
+        skip_serializing_if = "crate::help::HelpContributions::is_empty"
+    )]
+    pub contributes: crate::help::HelpContributions,
     pub schema_version: String,
     pub id: String,
     pub version: String,
@@ -1335,6 +1340,7 @@ pub(crate) fn load_from_directory(root: &Path) -> Result<WorkflowPackage, Box<dy
     package.connectors =
         load_connector_manifests(&package.source_root, &package.dependencies.connectors)?;
     validate_package_assets(root, &package)?;
+    crate::help::validate_workflow_help(root, &package)?;
     Ok(package)
 }
 

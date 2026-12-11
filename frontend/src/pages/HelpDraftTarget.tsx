@@ -1,17 +1,24 @@
 import { useEffect, useRef, useState } from 'react';
-import { agentApi, type WorkspaceRegistrySnapshot } from '../services/agentApi';
+import { agentApi, type ExtensionWorkspaceSettings, type WorkspaceRegistrySnapshot } from '../services/agentApi';
 import { managedProviderNames, managedSessions, type ManagedCatalog } from '../services/managedSessions';
 import type { HelpRendered } from '../services/help';
 import { BusyIndicator } from '../components/BusyIndicator';
 import { stageHelpDraft } from './helpDraft';
 
-export function HelpDraftTarget({ rendered, validate, onOpenConversation, onCancel }: {
+function normalizedPath(value: string): string {
+  const path = value.trim().replace(/^\\\\\?\\UNC\\/i, '\\\\').replace(/^\\\\\?\\/, '').replace(/\//g, '\\');
+  return path.replace(/\\+$/, '').toLocaleLowerCase();
+}
+
+export function HelpDraftTarget({ rendered, requiresExtensionWorkspace = false, validate, onOpenConversation, onCancel }: {
   rendered: HelpRendered;
+  requiresExtensionWorkspace?: boolean;
   validate: () => Promise<HelpRendered>;
   onOpenConversation: (projectId: string, name: string, path: string) => void;
   onCancel: () => void;
 }) {
   const [registry, setRegistry] = useState<WorkspaceRegistrySnapshot>();
+  const [extensionWorkspace, setExtensionWorkspace] = useState<ExtensionWorkspaceSettings>();
   const [projectId, setProjectId] = useState('');
   const [catalog, setCatalog] = useState<ManagedCatalog>();
   const [targetId, setTargetId] = useState('');
@@ -22,23 +29,41 @@ export function HelpDraftTarget({ rendered, validate, onOpenConversation, onCanc
   useEffect(() => { alive.current = true; return () => { alive.current = false; }; }, []);
   useEffect(() => {
     let canceled = false;
-    setRegistry(undefined); setIssue('');
-    void agentApi.workspaceRegistry().then(value => { if (!canceled) setRegistry(value); })
+    setRegistry(undefined); setExtensionWorkspace(undefined); setProjectId(''); setIssue('');
+    void Promise.all([
+      agentApi.workspaceRegistry(),
+      requiresExtensionWorkspace ? agentApi.extensionWorkspace() : Promise.resolve(undefined),
+    ]).then(([value, extension]) => {
+      if (canceled) return;
+      setRegistry(value);
+      setExtensionWorkspace(extension);
+    })
       .catch(() => { if (!canceled) setIssue('无法读取项目，请重试。'); });
     return () => { canceled = true; };
-  }, [retry]);
+  }, [retry, requiresExtensionWorkspace]);
+  const extensionRootKey = extensionWorkspace?.valid ? normalizedPath(extensionWorkspace.root) : '';
+  const eligibleProjects = registry?.projects.filter(project => !requiresExtensionWorkspace || Boolean(extensionRootKey
+    && registry.workspaces.some(binding => binding.project_id === project.id
+      && normalizedPath(binding.path) === extensionRootKey))) ?? [];
+  const selectedBindings = registry?.workspaces.filter(binding => binding.project_id === projectId) ?? [];
+  const selectedExtensionBinding = requiresExtensionWorkspace && extensionRootKey
+    ? selectedBindings.find(binding => normalizedPath(binding.path) === extensionRootKey)
+    : undefined;
+  const selectedProjectEligible = Boolean(registry?.projects.some(project => project.id === projectId)
+    && (!requiresExtensionWorkspace || selectedExtensionBinding));
   useEffect(() => {
     let canceled = false;
     setCatalog(undefined); setTargetId('');
-    if (!projectId) return;
+    if (!projectId || !selectedProjectEligible) return;
     setIssue('');
     void managedSessions.list({ project_id: projectId, include_children: false, archived: false, limit: 100 })
       .then(value => { if (!canceled) setCatalog(value); })
       .catch(() => { if (!canceled) setIssue('无法读取目标对话，请重试。'); });
     return () => { canceled = true; };
-  }, [projectId, retry]);
+  }, [projectId, retry, selectedProjectEligible]);
   const sessions = catalog?.sessions.filter(session => session.project_id === projectId
-    && session.runtime_provider !== 'himind.builtin' && !catalog.summaries[session.session_id]?.archived) ?? [];
+    && session.runtime_provider !== 'himind.builtin' && !catalog.summaries[session.session_id]?.archived
+    && (!requiresExtensionWorkspace || Boolean(session.workspace_ref && normalizedPath(session.workspace_ref) === extensionRootKey))) ?? [];
   const target = sessions.find(session => session.session_id === targetId);
 
   async function stage() {
@@ -48,7 +73,25 @@ export function HelpDraftTarget({ rendered, validate, onOpenConversation, onCanc
       const latest = await validate();
       if (!alive.current) return;
       if (latest.status === 'blocked') throw new Error('任务条件已变化，请返回指南检查。');
+      if (requiresExtensionWorkspace) {
+        if (!rendered.package_sha256 || latest.package_sha256 !== rendered.package_sha256) {
+          throw new Error('扩展包版本已变化，请返回帮助条目重新读取后再生成草稿。');
+        }
+        const [currentWorkspace, currentRegistry] = await Promise.all([
+          agentApi.extensionWorkspace(), agentApi.workspaceRegistry(),
+        ]);
+        const currentRoot = currentWorkspace.valid ? normalizedPath(currentWorkspace.root) : '';
+        const currentBinding = currentRegistry.workspaces.find(binding => binding.project_id === projectId
+          && currentRoot && normalizedPath(binding.path) === currentRoot);
+        if (!currentRoot || !currentBinding || currentRoot !== extensionRootKey) {
+          throw new Error('目标项目已不再绑定当前扩展开发工作区，请重新选择；也可复制提示词后手动适配。');
+        }
+      }
       const live = await managedSessions.get(target.session_id);
+      if (requiresExtensionWorkspace && (!live.session.workspace_ref
+        || normalizedPath(live.session.workspace_ref) !== extensionRootKey)) {
+        throw new Error('目标对话的实际工作区与扩展开发工作区不一致，请重新选择。');
+      }
       // get() is authoritative for identity, state and archive-independent existence.
       let confirmation = await managedSessions.list({ project_id: projectId, include_children: false, archived: false, limit: 100 });
       const cursors = new Set<string>();
@@ -59,12 +102,13 @@ export function HelpDraftTarget({ rendered, validate, onOpenConversation, onCanc
       }
       if (!alive.current) return;
       if (!confirmation.sessions.some(session => session.session_id === target.session_id && session.project_id === projectId
-        && session.runtime_provider === target.runtime_provider && !confirmation.summaries[session.session_id]?.archived)) {
+        && session.runtime_provider === target.runtime_provider && !confirmation.summaries[session.session_id]?.archived
+        && (!requiresExtensionWorkspace || Boolean(session.workspace_ref && normalizedPath(session.workspace_ref) === extensionRootKey)))) {
         throw new Error('目标对话已变化，请重新选择。');
       }
       stageHelpDraft(projectId, target, live, latest.text);
       const project = registry.projects.find(project => project.id === projectId);
-      const path = registry.workspaces.find(binding => binding.project_id === projectId)?.path || '';
+      const path = (requiresExtensionWorkspace ? selectedExtensionBinding : selectedBindings[0])?.path || '';
       onOpenConversation(projectId, project?.name || '', path);
     } catch (error) {
       if (alive.current) setIssue(error instanceof Error ? error.message : '无法放入草稿，请检查目标对话后重试。');
@@ -73,15 +117,24 @@ export function HelpDraftTarget({ rendered, validate, onOpenConversation, onCanc
 
   return <section className="help-target" aria-labelledby="help-target-title">
     <header className="help-target-heading"><h3 id="help-target-title">选择目标对话</h3>
-      <p>只放入空草稿，检查后再发送。</p></header>
+      <p>{requiresExtensionWorkspace
+        ? '只显示工作区路径与当前扩展开发工作区完全一致的项目；只放入空草稿，检查后再发送。'
+        : '只放入空草稿，检查后再发送。'}</p></header>
     {issue ? <div role="alert" className="help-issue">{issue} <button type="button" className="btn" disabled={busy} onClick={() => setRetry(value => value + 1)}>重新读取</button></div> : null}
     {!registry && !issue ? <p role="status"><BusyIndicator />正在读取项目…</p> : null}
-    {registry && !registry.projects.length ? <p role="status">还没有项目。请先在工作区登记项目。</p> : null}
-    {registry?.projects.length ? <label>项目<select aria-label="项目" value={projectId} disabled={busy} onChange={event => setProjectId(event.target.value)}>
+    {requiresExtensionWorkspace && registry && !extensionWorkspace && !issue ? <p role="status"><BusyIndicator />正在核实扩展开发工作区…</p> : null}
+    {requiresExtensionWorkspace && extensionWorkspace && !extensionWorkspace.valid
+      ? <p role="status">当前没有可用的扩展开发工作区。{extensionWorkspace.error || '请先在扩展开发设置中选择包含扩展目录的工作区。'}可复制提示词并在绑定正确工作区的客户端中适配。</p> : null}
+    {registry && (!requiresExtensionWorkspace || extensionWorkspace !== undefined)
+      && !eligibleProjects.length && (!requiresExtensionWorkspace || extensionWorkspace?.valid)
+      ? <p role="status">{requiresExtensionWorkspace
+        ? '找不到路径与当前扩展开发工作区一致的对话项目。请先登记该工作区；也可复制提示词并在绑定正确工作区的客户端中适配。'
+        : registry.projects.length ? '没有可选项目。' : '还没有项目。请先在工作区登记项目。'}</p> : null}
+    {eligibleProjects.length ? <label>项目<select aria-label="项目" value={projectId} disabled={busy} onChange={event => setProjectId(event.target.value)}>
       <option value="">请选择项目</option>
-      {registry.projects.map(project => <option key={project.id} value={project.id}>{project.name}</option>)}
+      {eligibleProjects.map(project => <option key={project.id} value={project.id}>{project.name}</option>)}
     </select></label> : null}
-    {projectId && !catalog && !issue ? <p role="status"><BusyIndicator />正在读取对话…</p> : null}
+    {projectId && selectedProjectEligible && !catalog && !issue ? <p role="status"><BusyIndicator />正在读取对话…</p> : null}
     {catalog && !sessions.length ? <p role="status">此项目没有可接收的对话。请先在 AI 对话中新建。</p> : null}
     {sessions.length ? <label>目标对话<select aria-label="目标对话" value={targetId} disabled={busy} onChange={event => setTargetId(event.target.value)}>
       <option value="">请选择对话</option>

@@ -633,6 +633,7 @@ mod tests {
             }],
         };
         let package = super::super::WorkflowPackage {
+            contributes: Default::default(),
             icon: String::new(),
             schema_version: super::super::WORKFLOW_PACKAGE_SCHEMA_VERSION.to_string(),
             id: "com.himind.workflow.test".to_string(),

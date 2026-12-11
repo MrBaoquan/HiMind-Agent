@@ -859,6 +859,7 @@ mod tests {
         SkillRecord {
             icon: None,
             manifest: SkillManifest {
+                contributes: Default::default(),
                 icon: String::new(),
                 id: "com.himind.skill.copilot-test".to_string(),
                 name: "Copilot 测试".to_string(),

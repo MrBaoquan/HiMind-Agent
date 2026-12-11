@@ -1,0 +1,18 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://himind.dev/contracts/help/v2/help-source.schema.json",
+  "title": "HiMind Cross-type Help Source v2",
+  "description": "Manifest contribution pointer to a package-owned Help Index v2.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema_version", "entry"],
+  "properties": {
+    "schema_version": { "const": 2 },
+    "entry": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 240,
+      "pattern": "^(?!/)(?!.*(?:^|/)\\.\\.?/)[A-Za-z0-9._/-]+$"
+    }
+  }
+}

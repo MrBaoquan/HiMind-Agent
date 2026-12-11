@@ -1700,7 +1700,8 @@ impl CapabilityGateway {
                         "author": { "type": "string" },
                         "categories": { "type": "array", "items": { "type": "string" } },
                         "release_notes": { "type": "string" },
-                        "template": { "type": "string", "enum": ["readonly-tool", "job-worker", "ui-tool"] }
+                        "template": { "type": "string", "enum": ["readonly-tool", "job-worker", "ui-tool"] },
+                        "distribution_targets": { "type": "array", "minItems": 1, "uniqueItems": true, "items": { "enum": ["workbench", "github"] } }
                     },
                     "required": ["workspace_root", "output_dir", "name", "display_name", "description", "author", "categories", "release_notes"],
                     "additionalProperties": false
@@ -1779,7 +1780,8 @@ impl CapabilityGateway {
                         "author": { "type": "string" },
                         "categories": { "type": "array", "items": { "type": "string" } },
                         "release_notes": { "type": "string" },
-                        "supported_clients": { "type": "array", "items": { "type": "string" } }
+                        "supported_clients": { "type": "array", "items": { "type": "string" } },
+                        "distribution_targets": { "type": "array", "minItems": 1, "uniqueItems": true, "items": { "enum": ["workbench", "github"] } }
                     },
                     "required": ["workspace_root", "output_dir", "slug", "name", "description", "author", "categories", "release_notes"],
                     "additionalProperties": false
@@ -1841,7 +1843,8 @@ impl CapabilityGateway {
                         "author": { "type": "string" },
                         "categories": { "type": "array", "items": { "type": "string" } },
                         "release_notes": { "type": "string" },
-                        "template": { "type": "string", "enum": ["strict", "segmented", "flexible", "development-loop", "capability-pipeline"] }
+                        "template": { "type": "string", "enum": ["strict", "segmented", "flexible", "development-loop", "capability-pipeline"] },
+                        "distribution_targets": { "type": "array", "minItems": 1, "uniqueItems": true, "items": { "enum": ["workbench", "github"] } }
                     },
                     "required": ["workspace_root", "output_dir", "slug", "name", "description", "author", "release_notes"],
                     "additionalProperties": false
@@ -2074,8 +2077,8 @@ impl CapabilityGateway {
             registration(
                 "extension.distribution.publish",
                 "按目标发布扩展",
-                "按项目生效的分发目标投递已确认候选制品：先 GitHub Release（tag + 制品 + 发布清单），再工作台提审。全部成功为 released，部分成功为 partially_published，失败写入分发台账。",
-                "local_write",
+                "按项目生效的分发目标投递已确认候选制品：GitHub 目标要求签名，发布 Tag/制品/清单与 Workflow lock 后校验远端内容并幂等更新公开 Catalog；全部核验通过才记为 published，Catalog 失败保留 catalog_pending；工作台目标单独提审。",
+                "network_write",
                 json!({
                     "type": "object",
                     "properties": {
@@ -6797,7 +6800,14 @@ impl CapabilityGateway {
             }
             CapabilityHandler::ExtensionDistributionPublish => {
                 let (kind, id, version) = distribution_identity(&input, true)?;
-                let agent_id = self.load_paired_agent()?;
+                let needs_workbench =
+                    crate::extension_projects::effective_distribution_targets(kind, &id)
+                        .contains(&crate::extension_contracts::DistributionTarget::Workbench);
+                let agent_id = if needs_workbench {
+                    self.load_paired_agent()?
+                } else {
+                    String::new()
+                };
                 let report = crate::app::distribution_publish::publish(
                     &self.options,
                     &agent_id,
@@ -9763,7 +9773,9 @@ fn required_platform_scope(capability_id: &str) -> Option<&'static str> {
         "extension.review.queue" | "extension.review.get" | "extension.review.decide" => {
             Some(crate::api::oauth::RELEASE_MANAGE_SCOPE)
         }
-        "distribution.release.publish" => Some(crate::api::oauth::RELEASE_MANAGE_SCOPE),
+        "distribution.release.publish" | "extension.distribution.publish" => {
+            Some(crate::api::oauth::RELEASE_MANAGE_SCOPE)
+        }
         "workbench.context.resolve" | "workbench.work.summary.get" => {
             Some(crate::api::oauth::BUSINESS_CONTEXT_READ_SCOPE)
         }
@@ -15178,6 +15190,22 @@ mod tests {
         let registry = gateway
             .build_registry_from_snapshot(None)
             .expect("builtin capability registry");
+        let distribution_publish = registry
+            .get("extension.distribution.publish")
+            .expect("extension distribution publisher registration")
+            .descriptor
+            .clone();
+        assert_eq!(
+            crate::approval::policy::effective_risk_level(
+                &distribution_publish.id,
+                &distribution_publish.risk_level,
+            ),
+            "R3"
+        );
+        assert_eq!(
+            distribution_publish.required_scope.as_deref(),
+            Some(crate::api::oauth::RELEASE_MANAGE_SCOPE)
+        );
 
         // 只校验内核与内建 Provider 的能力；插件能力由插件仓库按同一规范自证。
         let mut offending: Vec<String> = Vec::new();

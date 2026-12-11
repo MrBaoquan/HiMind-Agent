@@ -3167,6 +3167,13 @@ mod tests {
             })
         )
         .is_err());
+        // `prompts/get` uses the same Help resolver as system.help.render, but
+        // must never turn a blocked guide into an actionable user prompt.
+        let blocked = crate::help::mcp_prompt_get(&[], "help:core:agent-health", &json!({}));
+        assert!(blocked
+            .unwrap_err()
+            .to_string()
+            .contains("帮助任务当前不可用"));
     }
 
     #[test]

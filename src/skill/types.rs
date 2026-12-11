@@ -59,6 +59,11 @@ pub(crate) struct SkillManifest {
     pub plugin_dependencies: Vec<SkillPluginDependency>,
     #[serde(default)]
     pub risk_summary: String,
+    #[serde(
+        default,
+        skip_serializing_if = "crate::help::HelpContributions::is_empty"
+    )]
+    pub contributes: crate::help::HelpContributions,
     #[serde(default, deserialize_with = "deserialize_null_vec")]
     pub contents: Vec<String>,
 }

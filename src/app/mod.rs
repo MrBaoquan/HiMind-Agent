@@ -27,6 +27,7 @@ pub(crate) mod distribution_publish;
 pub(crate) mod distribution_state;
 pub(crate) mod extension_activation;
 pub(crate) mod extension_binding;
+pub(crate) mod extension_catalog;
 pub(crate) mod extension_icons;
 pub(crate) mod extension_lifecycle;
 pub(crate) mod extension_lock;

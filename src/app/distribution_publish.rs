@@ -5,14 +5,15 @@
 //! 工作台提审带入 GitHub 的 tag 与摘要作为溯源；任一步失败进入部分完成状态。
 
 use serde::Serialize;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::error::Error;
 use std::io::Read;
 use std::path::PathBuf;
 
 use crate::app::distribution_state::{
-    self, DistributionStateEntry, STATUS_FAILED, STATUS_PENDING, STATUS_PUBLISHED, STATUS_SUBMITTED,
+    self, DistributionStateEntry, STATUS_CATALOG_PENDING, STATUS_FAILED, STATUS_PENDING,
+    STATUS_PUBLISHED, STATUS_RELEASE_PRESENT, STATUS_SUBMITTED,
 };
 use crate::app::extension_signing;
 use crate::app::github_publisher::{self, GithubArtifact, GithubPublishPlan};
@@ -29,6 +30,9 @@ pub(crate) struct DistributionAsset {
     pub release_notes: String,
     pub min_agent_version: String,
     pub package_path: PathBuf,
+    /// Workflow locks are separate immutable Release assets and catalog facts.
+    pub workflow_lock: Option<DistributionSidecar>,
+    pub catalog_entry: Option<Value>,
     /// Optional package icon copied to the verified icon cache and published as a Release sidecar.
     pub icon: Option<DistributionIcon>,
     pub sha256: String,
@@ -39,6 +43,14 @@ pub(crate) struct DistributionAsset {
     pub dependency_summary: Value,
     /// 必需依赖无法解析时的阻断原因；非空时不允许发布到 GitHub。
     pub dependency_blocker: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct DistributionSidecar {
+    pub name: String,
+    pub path: PathBuf,
+    pub sha256: String,
+    pub size_bytes: u64,
 }
 
 #[derive(Debug, Clone)]
@@ -193,6 +205,7 @@ pub(crate) fn resolve_asset(
                 &draft.candidate_sha256,
                 &draft.manifest.icon,
                 pin_dependencies(&declared),
+                None,
             )
         }
         ExtensionProjectKind::Skill => {
@@ -226,6 +239,7 @@ pub(crate) fn resolve_asset(
                 &draft.candidate_sha256,
                 &draft.manifest.icon,
                 pin_dependencies(&declared),
+                None,
             )
         }
         ExtensionProjectKind::Workflow => {
@@ -265,6 +279,12 @@ pub(crate) fn resolve_asset(
                 &draft.candidate_sha256,
                 &draft.manifest.icon,
                 pin_dependencies(&declared),
+                Some(
+                    draft
+                        .lock_path
+                        .as_deref()
+                        .ok_or("Workflow 候选缺少依赖锁路径")?,
+                ),
             )
         }
         ExtensionProjectKind::Expert => {
@@ -286,6 +306,7 @@ pub(crate) fn resolve_asset(
                 &draft.candidate_sha256,
                 &draft.definition.icon,
                 PinnedDependencies::default(),
+                None,
             )
         }
         // 项目规则的收敛动作是发布到本机规则库，仓库与工作台分发都还没有对应端点。
@@ -308,17 +329,50 @@ fn build_asset(
     expected_sha256: &str,
     icon_path: &str,
     dependencies: PinnedDependencies,
+    workflow_lock_path: Option<&std::path::Path>,
 ) -> Result<DistributionAsset, Box<dyn Error>> {
     if !package_path.is_file() {
         return Err(format!("候选制品不存在: {}", package_path.display()).into());
     }
     let bytes = std::fs::read(package_path)?;
     let sha256 = hex_sha256(&bytes);
+    let manifest = read_packaged_manifest(package_path, kind)?;
+    if manifest.get("id").and_then(Value::as_str) != Some(id.trim())
+        || manifest.get("version").and_then(Value::as_str) != Some(version.trim())
+    {
+        return Err("候选包的清单身份与已确认候选不一致".into());
+    }
+    let workflow_lock = match workflow_lock_path {
+        Some(path) => Some(read_workflow_lock(path, id, version, &sha256)?),
+        None => None,
+    };
+    if kind == "workflow" && workflow_lock.is_none() {
+        return Err("Workflow Candidate 缺少独立 extension-lock 资产".into());
+    }
     let icon = build_distribution_icon(package_path, icon_path, id, version)?;
     // 产物被改动过就说明候选与测试过的内容不是同一份，必须重新构建。
     if !expected_sha256.trim().is_empty() && !sha256.eq_ignore_ascii_case(expected_sha256.trim()) {
         return Err("候选制品摘要与构建记录不一致，请重新构建后再发布".into());
     }
+    let catalog_entry = match kind {
+        "plugin" | "skill" | "workflow" => {
+            let tag = crate::app::github_publisher::tag_name(kind, id, version)?;
+            let asset_name = crate::app::github_publisher::asset_name(kind, id, version)?;
+            Some(catalog_entry(
+                kind,
+                &manifest,
+                id,
+                version,
+                &sha256,
+                bytes.len() as u64,
+                dependencies.items.as_slice(),
+                workflow_lock.as_ref(),
+                &tag,
+                &asset_name,
+            )?)
+        }
+        _ => None,
+    };
     Ok(DistributionAsset {
         kind: kind.to_string(),
         id: id.trim().to_string(),
@@ -327,6 +381,8 @@ fn build_asset(
         release_notes: release_notes.trim().to_string(),
         min_agent_version: min_agent_version.trim().to_string(),
         package_path: package_path.to_path_buf(),
+        workflow_lock,
+        catalog_entry,
         icon,
         sha256,
         size_bytes: bytes.len() as u64,
@@ -338,6 +394,164 @@ fn build_asset(
         }),
         dependency_blocker: dependencies.blocker,
         dependencies: json!(dependencies.items),
+    })
+}
+
+fn catalog_entry(
+    kind: &str,
+    manifest: &Value,
+    id: &str,
+    version: &str,
+    sha256: &str,
+    size_bytes: u64,
+    dependencies: &[Value],
+    workflow_lock: Option<&DistributionSidecar>,
+    tag: &str,
+    asset_name: &str,
+) -> Result<Value, Box<dyn Error>> {
+    let id_field = match kind {
+        "plugin" => "plugin_id",
+        "skill" => "skill_id",
+        "workflow" => "workflow_id",
+        _ => return Err(format!("不支持写入公开 Catalog 的扩展类型: {kind}").into()),
+    };
+    let capabilities = manifest
+        .get("capabilities")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let capability_ids = capabilities
+        .iter()
+        .filter_map(|capability| capability.get("id").and_then(Value::as_str))
+        .collect::<Vec<_>>();
+    let mut entry = json!({
+        "name": manifest.get("name").and_then(Value::as_str).unwrap_or_default(),
+        "description": manifest.get("description").and_then(Value::as_str).unwrap_or_default(),
+        "author_name": manifest.get("author").and_then(Value::as_str).unwrap_or_default(),
+        "categories": manifest.get("categories").and_then(Value::as_array).cloned().unwrap_or_default(),
+        "version": version,
+        "release_notes": manifest.get("release_notes").and_then(Value::as_str).unwrap_or_default(),
+        "published_at": "",
+        "min_agent_version": manifest.get("min_agent_version").and_then(Value::as_str).unwrap_or_default(),
+        "channel": "stable",
+        "artifact_id": format!("github:{tag}:{asset_name}"),
+        "file_name": asset_name,
+        "file_size": size_bytes,
+        "sha256": sha256,
+        "signature": "",
+        "signature_key_id": "",
+        "signature_algorithm": "",
+        "artifact_sha256": sha256,
+        "release_tag": tag,
+        "download_url": "",
+        "source": "github",
+        "assignment": "optional",
+        "management": "user_managed",
+        "install_mode": "prompt",
+        "organization_reason": "",
+        "managed": false,
+        "allow_disable": true,
+        "allow_uninstall": true,
+        "capability_ids": capability_ids,
+        "plugin_dependencies": manifest.get("plugin_dependencies").and_then(Value::as_array).cloned().unwrap_or_default(),
+        "dependencies": dependencies,
+        "source_commit": "",
+        "source_tree": "",
+    });
+    entry[id_field] = json!(id);
+    if kind == "plugin" {
+        entry["review_status"] = json!("published");
+        entry["governance"] = json!(
+            manifest
+                .get("governance")
+                .and_then(Value::as_str)
+                .unwrap_or("optional")
+        );
+        entry["permissions"] = manifest
+            .get("permissions")
+            .cloned()
+            .unwrap_or_else(|| json!([]));
+        entry["view_count"] = json!(
+            manifest
+                .get("views")
+                .and_then(Value::as_array)
+                .map(Vec::len)
+                .unwrap_or(0)
+        );
+    } else if kind == "skill" {
+        entry["supported_clients"] = json!(
+            manifest
+                .get("supported_clients")
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default()
+        );
+        entry["risk_summary"] = json!(
+            manifest
+                .get("risk_summary")
+                .and_then(Value::as_str)
+                .unwrap_or("read_only")
+        );
+    } else {
+        let lock = workflow_lock.ok_or("Workflow catalog entry requires extension-lock")?;
+        entry["extension_lock"] = serde_json::from_slice(&std::fs::read(&lock.path)?)?;
+    }
+    Ok(entry)
+}
+
+fn read_packaged_manifest(
+    package_path: &std::path::Path,
+    kind: &str,
+) -> Result<Value, Box<dyn Error>> {
+    let file_name = match kind {
+        "plugin" => "plugin.json",
+        "skill" => "skill.json",
+        "workflow" => "workflow.json",
+        "expert" => "expert.json",
+        _ => return Err(format!("不支持从包读取清单的扩展类型: {kind}").into()),
+    };
+    let file = std::fs::File::open(package_path)?;
+    let mut archive = zip::ZipArchive::new(file)?;
+    let mut manifest_index = None;
+    for index in 0..archive.len() {
+        let entry = archive.by_index(index)?;
+        let name = entry.name();
+        if name == file_name || name.ends_with(&format!("/{file_name}")) {
+            if manifest_index.replace(index).is_some() {
+                return Err(format!("候选包不能包含多个 {file_name}").into());
+            }
+        }
+    }
+    let Some(manifest_index) = manifest_index else {
+        return Err(format!("候选包必须且只能包含一个 {file_name}").into());
+    };
+    let mut entry = archive.by_index(manifest_index)?;
+    let mut bytes = Vec::with_capacity(entry.size().min(1024 * 1024) as usize);
+    entry.read_to_end(&mut bytes)?;
+    Ok(serde_json::from_slice(&bytes)?)
+}
+
+fn read_workflow_lock(
+    path: &std::path::Path,
+    id: &str,
+    version: &str,
+    candidate_sha256: &str,
+) -> Result<DistributionSidecar, Box<dyn Error>> {
+    let bytes = std::fs::read(path)?;
+    let lock: crate::extension_contracts::ExtensionLock = serde_json::from_slice(&bytes)?;
+    lock.validate()?;
+    if lock.root.kind != crate::extension_contracts::ExtensionAssetKind::Workflow
+        || lock.root.id != id.trim()
+        || lock.root.version != version.trim()
+        || !lock.root.sha256.eq_ignore_ascii_case(candidate_sha256)
+    {
+        return Err("Workflow extension-lock 与候选 ID、版本或 SHA 不一致".into());
+    }
+    Ok(DistributionSidecar {
+        name: github_publisher::workflow_lock_name(id, version),
+        path: path.to_path_buf(),
+        sha256: hex_sha256(&bytes),
+        size_bytes: bytes.len() as u64,
     })
 }
 
@@ -411,6 +625,57 @@ pub(crate) fn preview(
     // 项目里可能存完整 URL，这里统一展示成 GitHub API 需要的 owner/repo。
     let slug = github_publisher::normalize_repository_slug(&source.source_repository)
         .unwrap_or_else(|_| source.source_repository.clone());
+    let github_repository = if targets.contains(&DistributionTarget::Github) && !slug.is_empty() {
+        github_publisher::inspect_stored_repository(&slug).ok()
+    } else {
+        None
+    };
+    let github_permission_error = if targets.contains(&DistributionTarget::Github)
+        && !slug.is_empty()
+        && github_repository.is_none()
+    {
+        Some("无法确认 GitHub 仓库写权限；发布会在权限预检通过前停止。")
+    } else {
+        None
+    };
+    let (catalog_preflight, catalog_error) =
+        if targets.contains(&DistributionTarget::Github) && !slug.is_empty() {
+            match github_publisher::preflight_catalog_with_stored_credential(
+                &source.source_repository,
+                &source.source_default_branch,
+                ".himind/catalog.json",
+                &catalog_identity(&source),
+                &asset.kind,
+                &asset.id,
+                &asset.version,
+                &asset.sha256,
+                &tag,
+                &source.source_commit,
+                &source.source_subdirectory,
+            ) {
+                Ok(preflight) => (Some(preflight), None),
+                Err(error) => (None, Some(safe_error(&error.to_string()))),
+            }
+        } else {
+            (None, None)
+        };
+    let signature_status = extension_signing::status();
+    let signature_configured = signature_status["configured"].as_bool().unwrap_or(false);
+    let signature_required = targets.contains(&DistributionTarget::Github);
+    let blockers = [
+        github_permission_error.map(|_| "github_permission_unverified"),
+        github_repository
+            .as_ref()
+            .is_some_and(|repository| !repository.can_push)
+            .then_some("github_contents_write_denied"),
+        catalog_error
+            .as_ref()
+            .map(|_| "github_catalog_preflight_failed"),
+        (signature_required && !signature_configured).then_some("extension_signing_key_required"),
+    ]
+    .into_iter()
+    .flatten()
+    .collect::<Vec<_>>();
     Ok(json!({
         "kind": asset.kind,
         "id": asset.id,
@@ -427,14 +692,28 @@ pub(crate) fn preview(
             "repository": slug,
             "branch": source.source_default_branch,
             "commit": source.source_commit,
+            "can_push": github_repository.as_ref().map(|repository| repository.can_push),
+            "repository_default_branch": github_repository.as_ref().map(|repository| repository.default_branch.clone()),
+            "permission_error": github_permission_error,
+            "catalog_preflight": catalog_preflight,
+            "catalog_error": catalog_error,
+            "catalog_path": ".himind/catalog.json",
             "tag": tag,
             "asset_name": asset_file,
             "manifest_name": github_publisher::manifest_name(&asset.id, &asset.version),
             "sha256": asset.sha256,
             "size_bytes": asset.size_bytes,
+            "workflow_lock": asset.workflow_lock.as_ref().map(|lock| json!({
+                "file_name": lock.name,
+                "sha256": lock.sha256,
+                "size_bytes": lock.size_bytes,
+            })),
             "authorized": account.authorized,
             "login": account.login,
-            "signature": extension_signing::status(),
+            "signature": signature_status,
+            "signature_required": signature_required,
+            "signature_ready": !signature_required || signature_configured,
+            "blockers": blockers,
             "dependencies": asset.dependency_summary,
             "dependency_blocker": asset.dependency_blocker,
         },
@@ -536,7 +815,13 @@ fn distribution_batch_status(outcomes: &[TargetOutcome]) -> &'static str {
     } else if succeeded == outcomes.len() {
         "released"
     } else if succeeded == 0 {
-        STATUS_FAILED
+        if outcomes.iter().any(|outcome| {
+            outcome.status == STATUS_CATALOG_PENDING || outcome.status == STATUS_RELEASE_PRESENT
+        }) {
+            "catalog_pending"
+        } else {
+            STATUS_FAILED
+        }
     } else {
         "partially_published"
     }
@@ -545,6 +830,9 @@ fn distribution_batch_status(outcomes: &[TargetOutcome]) -> &'static str {
 fn publish_github(asset: &DistributionAsset) -> Result<TargetOutcome, Box<dyn Error>> {
     let target = DistributionTarget::Github;
     let tag = github_publisher::tag_name(&asset.kind, &asset.id, &asset.version)?;
+    if asset.catalog_entry.is_none() {
+        return Err(format!("{} 尚未接入公开 GitHub Catalog 发布合同", asset.kind).into());
+    }
     // 依赖无法 pin 时清单对消费侧没有意义，这里就停下，不产生任何远端副作用。
     if let Some(blocker) = asset.dependency_blocker.as_deref() {
         let previous = distribution_state::load()?
@@ -580,9 +868,9 @@ fn publish_github(asset: &DistributionAsset) -> Result<TargetOutcome, Box<dyn Er
     let previous = distribution_state::load()?
         .get(&asset.kind, &asset.id, &asset.version, target)
         .cloned();
-    // 签名在本地完成：未配置私钥就按未签名发布，配置了却签不出来则停下，
-    // 不允许把「本该签名的制品」当成未签名制品发出去。
-    let signature = match sign_release_artifact(asset) {
+    // GitHub extension releases must be signed locally before any remote write.
+    // Missing signing material or a signing failure blocks this target.
+    let (signature, signing_key) = match sign_release_artifact(asset) {
         Ok(value) => value,
         Err(message) => {
             distribution_state::record(failed_entry(
@@ -616,7 +904,7 @@ fn publish_github(asset: &DistributionAsset) -> Result<TargetOutcome, Box<dyn Er
         },
         prerelease: !source.channel.trim().is_empty() && source.channel.trim() != "stable",
         artifacts: Vec::new(),
-        signature: signature.clone(),
+        signature: Some(signature.clone()),
     };
     if plan.repository.trim().is_empty() {
         let entry = failed_entry(
@@ -635,6 +923,19 @@ fn publish_github(asset: &DistributionAsset) -> Result<TargetOutcome, Box<dyn Er
                 .to_string(),
         });
     }
+    let catalog_preflight = github_publisher::preflight_catalog_with_stored_credential(
+        &plan.repository,
+        &plan.branch,
+        ".himind/catalog.json",
+        &catalog_identity(&source),
+        &asset.kind,
+        &asset.id,
+        &asset.version,
+        &asset.sha256,
+        &tag,
+        &source.source_commit,
+        &source.source_subdirectory,
+    );
     let primary = GithubArtifact {
         name: asset_file.clone(),
         path: asset.package_path.clone(),
@@ -650,7 +951,7 @@ fn publish_github(asset: &DistributionAsset) -> Result<TargetOutcome, Box<dyn Er
         content_type: icon.content_type.clone(),
     });
     // 清单与制品一起上传：消费侧只读清单就能确认摘要与依赖。
-    let manifest_content = {
+    let fresh_manifest_content = {
         let mut resolved_plan = plan.clone();
         resolved_plan.artifacts = vec![primary.clone()];
         if let Some(icon) = icon_artifact.clone() {
@@ -666,6 +967,12 @@ fn publish_github(asset: &DistributionAsset) -> Result<TargetOutcome, Box<dyn Er
         );
         serde_json::to_vec_pretty(&manifest)?
     };
+    let (manifest_content, signature) = freeze_or_reuse_release_manifest(
+        &manifest_path,
+        &fresh_manifest_content,
+        &asset.package_path,
+        &signing_key,
+    )?;
     if let Some(parent) = manifest_path.parent() {
         std::fs::create_dir_all(parent)?;
     }
@@ -682,6 +989,15 @@ fn publish_github(asset: &DistributionAsset) -> Result<TargetOutcome, Box<dyn Er
     if let Some(icon) = icon_artifact {
         plan.artifacts.push(icon);
     }
+    if let Some(lock) = &asset.workflow_lock {
+        plan.artifacts.push(GithubArtifact {
+            name: lock.name.clone(),
+            path: lock.path.clone(),
+            sha256: lock.sha256.clone(),
+            size_bytes: lock.size_bytes,
+            content_type: "application/json".to_string(),
+        });
+    }
     plan.artifacts.push(manifest_artifact);
     let previous_release = github_publisher::PreviousRelease {
         asset_name: previous
@@ -692,25 +1008,148 @@ fn publish_github(asset: &DistributionAsset) -> Result<TargetOutcome, Box<dyn Er
             .as_ref()
             .map(|entry| entry.sha256.clone())
             .unwrap_or_default(),
-        published: previous
-            .as_ref()
-            .map(|entry| entry.status == STATUS_PUBLISHED)
-            .unwrap_or(false),
+        published: previous.as_ref().is_some_and(|entry| {
+            entry.status == STATUS_PUBLISHED
+                || entry.release_status == STATUS_RELEASE_PRESENT
+                || entry.release_status == STATUS_PUBLISHED
+        }),
     };
     let pending = pending_entry(asset, target, &tag, &plan, previous.as_ref());
-    distribution_state::record(pending)?;
+    let preflight_failed = catalog_preflight.is_err();
+    let publish_result = github_publisher::after_catalog_preflight(
+        || {
+            catalog_preflight
+                .as_ref()
+                .map(|_| ())
+                .map_err(|error| -> Box<dyn Error> { error.to_string().into() })
+        },
+        || {
+            distribution_state::record(pending)?;
+            github_publisher::publish_with_stored_credential(&plan, &previous_release)
+        },
+    );
 
-    match github_publisher::publish_with_stored_credential(&plan, &previous_release) {
+    match publish_result {
         Ok(outcome) => {
-            let mut entry = published_entry(asset, target, &outcome, previous.as_ref());
-            entry.sha256 = asset.sha256.clone();
-            distribution_state::record(entry)?;
-            Ok(TargetOutcome {
-                target: target.as_str().to_string(),
-                status: STATUS_PUBLISHED.to_string(),
-                detail: Some(serde_json::to_value(&outcome)?),
-                error: String::new(),
-            })
+            let mut release_present = entry_shell(asset, target, previous.as_ref());
+            release_present.status = STATUS_CATALOG_PENDING.to_string();
+            release_present.release_status = STATUS_RELEASE_PRESENT.to_string();
+            release_present.catalog_status = STATUS_CATALOG_PENDING.to_string();
+            release_present.tag = outcome.tag.clone();
+            release_present.release_id = outcome.release_id.clone();
+            release_present.html_url = outcome.html_url.clone();
+            release_present.sha256 = asset.sha256.clone();
+            release_present.asset_name = outcome.asset_name.clone();
+            release_present.published_at = outcome.published_at.clone();
+            release_present.workflow_lock_sha256 = asset
+                .workflow_lock
+                .as_ref()
+                .map(|lock| lock.sha256.clone())
+                .unwrap_or_default();
+            distribution_state::record(release_present.clone())?;
+
+            let catalog_result = (|| -> Result<_, Box<dyn Error>> {
+                let verified_release =
+                    github_publisher::verify_release_assets_with_stored_credential(&plan)?;
+                let mut entry = asset
+                    .catalog_entry
+                    .clone()
+                    .ok_or("该扩展类型尚无公开 GitHub Catalog 发布合同")?;
+                entry["published_at"] = json!(verified_release.published_at);
+                entry["channel"] = json!(plan.channel);
+                entry["source_commit"] = json!(outcome.commit);
+                let repository = github_publisher::normalize_repository_slug(&plan.repository)?;
+                let encoded_tag = github_publisher::urlencode(&outcome.tag);
+                let encoded_asset = github_publisher::urlencode(&outcome.asset_name);
+                entry["download_url"] = json!(format!(
+                    "https://github.com/{repository}/releases/download/{encoded_tag}/{encoded_asset}"
+                ));
+                if let Some(signature) = signature.clone() {
+                    entry["signature"] = signature.get("signature").cloned().unwrap_or(Value::Null);
+                    entry["signature_key_id"] = signature
+                        .get("signature_key_id")
+                        .cloned()
+                        .unwrap_or(Value::Null);
+                    entry["signature_algorithm"] = signature
+                        .get("signature_algorithm")
+                        .cloned()
+                        .unwrap_or(Value::Null);
+                }
+                if let Some(icon) = &asset.icon {
+                    let encoded_icon = github_publisher::urlencode(&icon.file_name);
+                    entry["icon"] = json!({
+                        "url": format!("https://github.com/{repository}/releases/download/{encoded_tag}/{encoded_icon}"),
+                        "sha256": icon.sha256,
+                        "source": "author",
+                    });
+                }
+                let identity = catalog_identity(&source);
+                let catalog = github_publisher::upsert_catalog_with_stored_credential(
+                    &plan.repository,
+                    &plan.branch,
+                    ".himind/catalog.json",
+                    &identity,
+                    &asset.kind,
+                    &asset.id,
+                    &asset.version,
+                    entry,
+                    &outcome.commit,
+                    &source.source_subdirectory,
+                )?;
+                Ok((verified_release, catalog))
+            })();
+
+            match catalog_result {
+                Ok((verified_release, catalog)) => {
+                    let mut entry = published_entry(asset, target, &outcome, previous.as_ref());
+                    entry.sha256 = asset.sha256.clone();
+                    entry.release_status = STATUS_PUBLISHED.to_string();
+                    entry.catalog_status = STATUS_PUBLISHED.to_string();
+                    entry.catalog_path = catalog.path.clone();
+                    entry.catalog_blob_sha = catalog.blob_sha.clone();
+                    entry.catalog_commit_sha = catalog.commit_sha.clone();
+                    entry.published_at = verified_release.published_at.clone();
+                    entry.workflow_lock_sha256 = asset
+                        .workflow_lock
+                        .as_ref()
+                        .map(|lock| lock.sha256.clone())
+                        .unwrap_or_default();
+                    distribution_state::record(entry)?;
+                    Ok(TargetOutcome {
+                        target: target.as_str().to_string(),
+                        status: STATUS_PUBLISHED.to_string(),
+                        detail: Some(json!({
+                            "release": outcome,
+                            "catalog": catalog,
+                            "workflow_lock_sha256": asset.workflow_lock.as_ref().map(|lock| lock.sha256.clone()),
+                        })),
+                        error: String::new(),
+                    })
+                }
+                Err(error) => {
+                    let message = safe_error(&error.to_string());
+                    let mut entry = release_present;
+                    entry.status = STATUS_CATALOG_PENDING.to_string();
+                    entry.catalog_status = STATUS_CATALOG_PENDING.to_string();
+                    entry.catalog_path = ".himind/catalog.json".to_string();
+                    entry.error = message.clone();
+                    distribution_state::record(entry)?;
+                    Ok(TargetOutcome {
+                        target: target.as_str().to_string(),
+                        status: STATUS_CATALOG_PENDING.to_string(),
+                        detail: Some(json!({
+                            "release_id": outcome.release_id,
+                            "release_url": outcome.html_url,
+                            "tag": outcome.tag,
+                            "release_sha256": asset.sha256,
+                            "catalog_path": ".himind/catalog.json",
+                            "workflow_lock_sha256": asset.workflow_lock.as_ref().map(|lock| lock.sha256.clone()),
+                            "retryable": true,
+                        })),
+                        error: message,
+                    })
+                }
+            }
         }
         Err(error) => {
             let message = safe_error(&error.to_string());
@@ -724,10 +1163,33 @@ fn publish_github(asset: &DistributionAsset) -> Result<TargetOutcome, Box<dyn Er
             Ok(TargetOutcome {
                 target: target.as_str().to_string(),
                 status: STATUS_FAILED.to_string(),
-                detail: None,
+                detail: preflight_failed.then(|| {
+                    json!({
+                        "preflight": "catalog_conflict_or_permission",
+                        "remote_side_effects": false
+                    })
+                }),
                 error: message,
             })
         }
+    }
+}
+
+fn catalog_identity(
+    source: &crate::extension_projects::ExtensionSubmissionSource,
+) -> crate::app::extension_catalog::CatalogIdentity {
+    crate::app::extension_catalog::CatalogIdentity {
+        distribution_id: source.distribution_id.clone(),
+        channel: if source.channel.trim().is_empty() {
+            "stable".to_string()
+        } else {
+            source.channel.clone()
+        },
+        catalog_id: if source.catalog_id.trim().is_empty() {
+            "public".to_string()
+        } else {
+            source.catalog_id.clone()
+        },
     }
 }
 
@@ -742,6 +1204,21 @@ fn publish_workbench(
     let previous = distribution_state::load()?
         .get(&asset.kind, &asset.id, &asset.version, target)
         .cloned();
+    if let Some(existing) = previous
+        .as_ref()
+        .filter(|entry| reusable_workbench_submission(entry, &asset.sha256))
+    {
+        return Ok(TargetOutcome {
+            target: target.as_str().to_string(),
+            status: STATUS_SUBMITTED.to_string(),
+            detail: Some(json!({
+                "submission_id": existing.submission_id,
+                "reused": true,
+                "candidate_sha256": asset.sha256,
+            })),
+            error: String::new(),
+        });
+    }
     let result = match kind {
         ExtensionProjectKind::Plugin => crate::plugin_authoring::submit_with_scope(
             options,
@@ -805,6 +1282,13 @@ fn publish_workbench(
     }
 }
 
+fn reusable_workbench_submission(entry: &DistributionStateEntry, candidate_sha256: &str) -> bool {
+    entry.target == DistributionTarget::Workbench
+        && entry.status == STATUS_SUBMITTED
+        && entry.sha256.eq_ignore_ascii_case(candidate_sha256)
+        && !entry.submission_id.trim().is_empty()
+}
+
 /// 台账条目的公共骨架。`published_at` 只由各落点在成功时写入。
 fn entry_shell(
     asset: &DistributionAsset,
@@ -832,6 +1316,24 @@ fn entry_shell(
         release_id: String::new(),
         html_url: previous
             .map(|entry| entry.html_url.clone())
+            .unwrap_or_default(),
+        release_status: previous
+            .map(|entry| entry.release_status.clone())
+            .unwrap_or_default(),
+        catalog_status: previous
+            .map(|entry| entry.catalog_status.clone())
+            .unwrap_or_default(),
+        catalog_path: previous
+            .map(|entry| entry.catalog_path.clone())
+            .unwrap_or_default(),
+        catalog_blob_sha: previous
+            .map(|entry| entry.catalog_blob_sha.clone())
+            .unwrap_or_default(),
+        catalog_commit_sha: previous
+            .map(|entry| entry.catalog_commit_sha.clone())
+            .unwrap_or_default(),
+        workflow_lock_sha256: previous
+            .map(|entry| entry.workflow_lock_sha256.clone())
             .unwrap_or_default(),
         // 主制品名始终记进台账：即使这次失败，重试时也能据此判断「是不是同一批」。
         asset_name: github_publisher::asset_name(&asset.kind, &asset.id, &asset.version)
@@ -876,13 +1378,15 @@ fn published_entry(
 ) -> DistributionStateEntry {
     DistributionStateEntry {
         status: STATUS_PUBLISHED.to_string(),
+        release_status: STATUS_PUBLISHED.to_string(),
+        catalog_status: STATUS_PUBLISHED.to_string(),
         tag: outcome.tag.clone(),
         release_id: outcome.release_id.clone(),
         html_url: outcome.html_url.clone(),
         asset_name: outcome.asset_name.clone(),
         sha256: outcome.sha256.clone(),
         size_bytes: outcome.size_bytes,
-        published_at: now_stamp(),
+        published_at: outcome.published_at.clone(),
         error: String::new(),
         ..entry_shell(asset, target, previous)
     }
@@ -914,23 +1418,53 @@ fn manifest_scratch_path(id: &str, version: &str) -> PathBuf {
         .join(github_publisher::manifest_name(id, version))
 }
 
-/// 生成本次发布的签名元数据。`Err` 表示「本机想签名但签不出来」，直接阻断发布；
-/// `Ok(None)` 表示本机没有配置签名私钥，按未签名制品发布。
-fn sign_release_artifact(asset: &DistributionAsset) -> Result<Option<Value>, String> {
-    let key = extension_signing::configured_key().map_err(|error| error.to_string())?;
-    let Some(key) = key else {
-        return Ok(None);
-    };
-    extension_signing::sign_artifact(&asset.package_path, &key)
-        .map(Some)
-        .map_err(|error| error.to_string())
+/// Generate required signature metadata. Missing signing material or any signing
+/// failure blocks GitHub publication before creating or updating remote resources.
+fn sign_release_artifact(
+    asset: &DistributionAsset,
+) -> Result<(Value, extension_signing::ExtensionSigningKey), String> {
+    let key = require_extension_signing_key(
+        extension_signing::configured_key().map_err(|error| error.to_string())?,
+    )?;
+    let signature = extension_signing::sign_artifact(&asset.package_path, &key)
+        .map_err(|error| error.to_string())?;
+    Ok((signature, key))
 }
 
-fn now_stamp() -> String {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|value| value.as_millis().to_string())
-        .unwrap_or_else(|_| "0".to_string())
+fn require_extension_signing_key(
+    key: Option<extension_signing::ExtensionSigningKey>,
+) -> Result<extension_signing::ExtensionSigningKey, String> {
+    key.ok_or_else(|| {
+        "GitHub 扩展 Release 必须签名；缺少本机签名私钥或 Key ID，未创建远端资源".to_string()
+    })
+}
+
+fn freeze_or_reuse_release_manifest(
+    path: &std::path::Path,
+    fresh_bytes: &[u8],
+    artifact: &std::path::Path,
+    key: &extension_signing::ExtensionSigningKey,
+) -> Result<(Vec<u8>, Option<Value>), Box<dyn Error>> {
+    let mut fresh: Value = serde_json::from_slice(fresh_bytes)?;
+    let fresh_signature = fresh
+        .as_object_mut()
+        .and_then(|object| object.remove("signature"))
+        .ok_or("GitHub Release manifest must contain a signature")?;
+    if !path.is_file() {
+        return Ok((fresh_bytes.to_vec(), Some(fresh_signature)));
+    }
+
+    let existing_bytes = std::fs::read(path)?;
+    let mut existing: Value = serde_json::from_slice(&existing_bytes)?;
+    let existing_signature = existing
+        .as_object_mut()
+        .and_then(|object| object.remove("signature"))
+        .ok_or("Existing frozen Release manifest is missing its signature")?;
+    if existing != fresh {
+        return Err("Existing frozen Release manifest facts differ from the current candidate; use a new version instead of replacing the tag".into());
+    }
+    extension_signing::verify_frozen_signature(artifact, &existing_signature, key)?;
+    Ok((existing_bytes, Some(existing_signature)))
 }
 
 #[cfg(test)]
@@ -1025,6 +1559,17 @@ mod tests {
             ]),
             "partially_published"
         );
+        assert_eq!(
+            distribution_batch_status(&[outcome("github", STATUS_CATALOG_PENDING)]),
+            "catalog_pending"
+        );
+        assert_eq!(
+            distribution_batch_status(&[
+                outcome("github", STATUS_CATALOG_PENDING),
+                outcome("workbench", STATUS_SUBMITTED)
+            ]),
+            "partially_published"
+        );
     }
 
     #[test]
@@ -1040,5 +1585,118 @@ mod tests {
         assert_eq!(safe_error("  出错了  "), "出错了");
         let long = "x".repeat(800);
         assert_eq!(safe_error(&long).chars().count(), 500);
+    }
+
+    #[test]
+    fn workbench_retry_reuses_the_same_candidate_submission() {
+        let mut existing = DistributionStateEntry {
+            kind: "plugin".to_string(),
+            id: "com.himind.demo".to_string(),
+            version: "1.0.0".to_string(),
+            target: DistributionTarget::Workbench,
+            status: STATUS_SUBMITTED.to_string(),
+            tag: String::new(),
+            release_id: String::new(),
+            html_url: String::new(),
+            release_status: String::new(),
+            catalog_status: String::new(),
+            catalog_path: String::new(),
+            catalog_blob_sha: String::new(),
+            catalog_commit_sha: String::new(),
+            workflow_lock_sha256: String::new(),
+            asset_name: String::new(),
+            sha256: "a".repeat(64),
+            size_bytes: 10,
+            submission_id: "submission-123".to_string(),
+            release_reference: String::new(),
+            channel: "stable".to_string(),
+            published_at: String::new(),
+            error: String::new(),
+            attempts: 1,
+            updated_at: String::new(),
+        };
+        assert!(reusable_workbench_submission(&existing, &"a".repeat(64)));
+        assert!(!reusable_workbench_submission(&existing, &"b".repeat(64)));
+        existing.target = DistributionTarget::Github;
+        assert!(!reusable_workbench_submission(&existing, &"a".repeat(64)));
+    }
+
+    #[test]
+    fn workflow_lock_is_a_separate_asset_bound_to_the_candidate_sha() {
+        let root = std::env::temp_dir().join(format!(
+            "himind-workflow-lock-release-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let candidate_sha = "a".repeat(64);
+        let lock = crate::extension_contracts::ExtensionLock {
+            schema_version: crate::extension_contracts::EXTENSION_LOCK_SCHEMA_VERSION.to_string(),
+            root: crate::extension_contracts::ExtensionAssetIdentity {
+                kind: crate::extension_contracts::ExtensionAssetKind::Workflow,
+                id: "com.himind.demo".to_string(),
+                version: "1.2.3".to_string(),
+                sha256: candidate_sha.clone(),
+            },
+            dependencies: Vec::new(),
+            environment: Default::default(),
+            generated_at: "2026-12-12T00:00:00Z".to_string(),
+        };
+        let path = root.join("extension-lock.json");
+        std::fs::write(&path, serde_json::to_vec_pretty(&lock).unwrap()).unwrap();
+        let sidecar =
+            read_workflow_lock(&path, "com.himind.demo", "1.2.3", &candidate_sha).unwrap();
+        assert_eq!(sidecar.name, "com.himind.demo-1.2.3.extension-lock.json");
+        assert!(read_workflow_lock(&path, "com.himind.other", "1.2.3", &candidate_sha).is_err());
+        assert!(read_workflow_lock(&path, "com.himind.demo", "1.2.3", &"b".repeat(64)).is_err());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn github_release_signing_fails_closed_without_a_key() {
+        let error = match require_extension_signing_key(None) {
+            Ok(_) => panic!("GitHub Release must not proceed without a signature key"),
+            Err(error) => error,
+        };
+        assert!(error.contains("必须签名"));
+    }
+
+    #[test]
+    fn skill_catalog_projection_uses_the_public_market_contract() {
+        let manifest = json!({
+            "id": "com.himind.demo",
+            "name": "操作说明",
+            "description": "说明一个场景。",
+            "author": "测试作者",
+            "categories": ["software-engineering"],
+            "version": "1.0.0",
+            "release_notes": "初始版",
+            "min_agent_version": "0.3.95",
+            "supported_clients": ["agent-skills"],
+            "capabilities": [{"id":"system.health"}],
+            "risk_summary": "read_only",
+            "plugin_dependencies": [],
+        });
+        let entry = catalog_entry(
+            "skill",
+            &manifest,
+            "com.himind.demo",
+            "1.0.0",
+            &"a".repeat(64),
+            128,
+            &[],
+            None,
+            "skill/com.himind.demo@1.0.0",
+            "com.himind.demo-1.0.0.hmskill",
+        )
+        .unwrap();
+        assert_eq!(entry["skill_id"], "com.himind.demo");
+        assert_eq!(entry["capability_ids"], json!(["system.health"]));
+        assert_eq!(entry["supported_clients"], json!(["agent-skills"]));
+        assert_eq!(entry["sha256"], "a".repeat(64));
+        assert!(entry.get("id").is_none());
     }
 }

@@ -408,6 +408,7 @@ mod tests {
 
     fn manifest(capabilities: Vec<SkillCapabilityDependency>) -> SkillManifest {
         SkillManifest {
+            contributes: Default::default(),
             icon: String::new(),
             id: "com.himind.skill.test".to_string(),
             name: "测试技能".to_string(),

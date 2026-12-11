@@ -1,6 +1,7 @@
 //! Versioned, package-owned help. Reading or rendering never invokes a task.
 use crate::capability::plugin::{
-    parse_plugin_manifest, plugin_execution_dir, scan_plugins, PluginManifest,
+    parse_plugin_manifest, plugin_content_dir, plugin_execution_dir, scan_plugins, PluginManifest,
+    PluginRegistryItem,
 };
 use crate::capability::types::CapabilityDescriptor;
 use serde::{Deserialize, Serialize};
@@ -13,13 +14,29 @@ use std::path::{Component, Path};
 
 const MAX_FILE_BYTES: u64 = 262_144;
 const MAX_PROMPT_CHARS: usize = 32_000;
+const MAX_PACKAGE_DIGEST_BYTES: u64 = 512 * 1024 * 1024;
+const MAX_PACKAGE_DIGEST_FILES: usize = 100_000;
 const CORE_INDEX: &str = include_str!("../resources/help/index.json");
 
-#[derive(Debug, Clone, Deserialize, Serialize)]
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct HelpContribution {
     pub schema_version: u32,
     pub entry: String,
+}
+
+/// Package-owned contributions for types that do not contribute plugin UI.
+#[derive(Debug, Clone, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct HelpContributions {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub help: Option<HelpContribution>,
+}
+
+impl HelpContributions {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.help.is_none()
+    }
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -32,9 +49,17 @@ struct HelpIndex {
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct HelpEntry {
+    #[serde(skip)]
+    schema_version: u32,
     #[serde(rename(serialize = "local_id", deserialize = "id"))]
     id: String,
+    #[serde(default)]
+    subject_kind: String,
     kind: String,
+    #[serde(default)]
+    question: String,
+    #[serde(default)]
+    scenario: String,
     title: String,
     summary: String,
     #[serde(default)]
@@ -49,7 +74,50 @@ struct HelpEntry {
     #[serde(default)]
     prerequisites: Vec<String>,
     #[serde(default)]
+    limitations: Vec<String>,
+    #[serde(default)]
+    action: String,
+    #[serde(default)]
+    capability_refs: Vec<String>,
+    #[serde(default)]
     expected_output: String,
+    #[serde(default)]
+    expected_result: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct HelpIndexV2 {
+    schema_version: u32,
+    entries: Vec<HelpEntryV2>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct HelpEntryV2 {
+    id: String,
+    subject_kind: String,
+    kind: String,
+    title: String,
+    question: String,
+    scenario: String,
+    summary: String,
+    #[serde(default)]
+    keywords: Vec<String>,
+    content_path: String,
+    action: String,
+    #[serde(default)]
+    arguments_schema: Option<Value>,
+    #[serde(default)]
+    capability_refs: Vec<String>,
+    #[serde(default)]
+    prerequisites: Vec<String>,
+    #[serde(default)]
+    limitations: Vec<String>,
+    #[serde(default)]
+    expected_result: String,
+    #[serde(default)]
+    prompt_template: String,
 }
 
 fn empty_arguments() -> Value {
@@ -63,6 +131,13 @@ pub(crate) struct HelpItem {
     pub source_name: String,
     pub source_version: String,
     pub source_kind: String,
+    pub source_state: String,
+    /// SHA-256 over the installed Plugin payload using the stable package-tree rule.
+    /// This is distinct from `content_sha256`, which covers one guide entry and its text.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub package_sha256: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub package_sha256_scope: Option<String>,
     pub status: String,
     pub blocked_reasons: Vec<String>,
     pub content_sha256: String,
@@ -111,6 +186,13 @@ pub(crate) fn read_package_text(root: &Path, relative: &str) -> Result<String, B
 }
 
 fn parse_index(text: &str) -> Result<HelpIndex, Box<dyn Error>> {
+    let raw: Value = serde_json::from_str(text.trim_start_matches('\u{feff}'))?;
+    let schema: Value =
+        serde_json::from_str(include_str!("../contracts/help/v1/help-index.schema.json"))?;
+    let validator = jsonschema::validator_for(&schema).map_err(|error| error.to_string())?;
+    if let Some(error) = validator.iter_errors(&raw).next() {
+        return Err(format!("帮助 v1 目录不符合合同：{error}").into());
+    }
     let index: HelpIndex = serde_json::from_str(text.trim_start_matches('\u{feff}'))?;
     if index.schema_version != 1 || index.entries.len() > 128 {
         return Err("不支持的帮助目录版本或条目超过 128 条".into());
@@ -236,6 +318,209 @@ fn parse_index(text: &str) -> Result<HelpIndex, Box<dyn Error>> {
             return Err("手册主题不能声明任务参数或提示词".into());
         }
     }
+    let mut index = index;
+    for entry in &mut index.entries {
+        entry.schema_version = 1;
+        entry.subject_kind = "plugin".to_string();
+        entry.question = entry.title.clone();
+        entry.scenario = entry.summary.clone();
+        entry.action = if entry.kind == "task" {
+            "draft"
+        } else {
+            "read"
+        }
+        .to_string();
+        entry.capability_refs = entry.required_capabilities.clone();
+        entry.expected_result = entry.expected_output.clone();
+    }
+    Ok(index)
+}
+
+fn parse_index_v2(text: &str, expected_subject_kind: &str) -> Result<HelpIndex, Box<dyn Error>> {
+    let value: Value = serde_json::from_str(text.trim_start_matches('\u{feff}'))?;
+    if value["schema_version"] != 2 {
+        return Err("Plugin Help v2 source 必须指向 v2 index".into());
+    }
+    let schema: Value = serde_json::from_str(include_str!(
+        "../contracts/help/v2/help-contribution.schema.json"
+    ))?;
+    let validator = jsonschema::validator_for(&schema).map_err(|error| error.to_string())?;
+    if let Some(error) = validator.iter_errors(&value).next() {
+        return Err(format!("帮助 v2 目录不符合合同：{error}").into());
+    }
+    let raw: HelpIndexV2 = serde_json::from_value(value)?;
+    if raw.schema_version != 2 || raw.entries.len() > 128 {
+        return Err("不支持的帮助 v2 目录版本或条目超过 128 条".into());
+    }
+    let mut ids = BTreeSet::new();
+    let mut entries = Vec::with_capacity(raw.entries.len());
+    for entry in raw.entries {
+        if entry.subject_kind != expected_subject_kind {
+            return Err(format!(
+                "帮助条目 {} subject_kind 与宿主来源 {} 不一致",
+                entry.id, expected_subject_kind
+            )
+            .into());
+        }
+        if entry.id.is_empty()
+            || entry.id.len() > 64
+            || !entry
+                .id
+                .bytes()
+                .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-')
+            || !ids.insert(entry.id.clone())
+        {
+            return Err("帮助 v2 条目标识无效或重复".into());
+        }
+        let (prompt_template, arguments_schema) = match (entry.kind.as_str(), entry.action.as_str())
+        {
+            ("topic", "read") => {
+                if !entry.prompt_template.is_empty() || entry.arguments_schema.is_some() {
+                    return Err("topic 不能声明提示词或任务参数".into());
+                }
+                (String::new(), empty_arguments())
+            }
+            ("task", "draft") => (
+                entry.prompt_template.clone(),
+                entry
+                    .arguments_schema
+                    .clone()
+                    .unwrap_or_else(empty_arguments),
+            ),
+            _ => return Err(format!("帮助 v2 条目 action 与 kind 不匹配：{}", entry.id).into()),
+        };
+        let normalized = HelpEntry {
+            schema_version: 2,
+            id: entry.id,
+            subject_kind: entry.subject_kind,
+            kind: entry.kind,
+            question: entry.question,
+            scenario: entry.scenario,
+            title: entry.title,
+            summary: entry.summary,
+            keywords: entry.keywords,
+            content_path: entry.content_path,
+            prompt_template,
+            arguments_schema,
+            required_capabilities: entry.capability_refs.clone(),
+            prerequisites: entry.prerequisites,
+            limitations: entry.limitations,
+            action: entry.action,
+            capability_refs: entry.capability_refs,
+            expected_output: entry.expected_result.clone(),
+            expected_result: entry.expected_result,
+        };
+        validate_normalized_entry_contract(&normalized)?;
+        entries.push(normalized);
+    }
+    Ok(HelpIndex {
+        schema_version: 2,
+        entries,
+    })
+}
+
+/// V2 uses the same bounded argument and template semantics as legacy Help. The
+/// public v1 projection is deliberately reconstructed so newer author fields
+/// cannot slip through legacy deserialization or bypass its semantic checks.
+fn validate_normalized_entry_contract(entry: &HelpEntry) -> Result<(), Box<dyn Error>> {
+    let legacy = json!({
+        "schema_version":1,
+        "entries":[{
+            "id":entry.id,
+            "kind":entry.kind,
+            "title":entry.title,
+            "summary":entry.summary,
+            "keywords":entry.keywords,
+            "content_path":entry.content_path,
+            "prompt_template":entry.prompt_template,
+            "arguments_schema":entry.arguments_schema,
+            "required_capabilities":entry.required_capabilities,
+            "prerequisites":entry.prerequisites,
+            "expected_output":entry.expected_output,
+        }]
+    });
+    parse_index(&legacy.to_string()).map(|_| ())
+}
+
+fn parse_package_index(
+    root: &Path,
+    contribution: &HelpContribution,
+    subject_kind: &str,
+) -> Result<HelpIndex, Box<dyn Error>> {
+    let text = read_package_text(root, &contribution.entry)?;
+    match contribution.schema_version {
+        1 if subject_kind == "plugin" => {
+            let index = parse_index(&text)?;
+            if index.schema_version != 1 {
+                return Err("Plugin Help v1 source 必须指向 v1 index".into());
+            }
+            Ok(index)
+        }
+        2 => {
+            let index = parse_index_v2(&text, subject_kind)?;
+            if index.schema_version != 2 {
+                return Err("Plugin Help v2 source 必须指向 v2 index".into());
+            }
+            Ok(index)
+        }
+        _ => Err("不支持的插件帮助协议版本".into()),
+    }
+}
+
+pub(crate) fn validate_skill_help(
+    root: &Path,
+    manifest: &crate::skill::types::SkillManifest,
+) -> Result<(), Box<dyn Error>> {
+    let Some(help) = &manifest.contributes.help else {
+        return Ok(());
+    };
+    let declared = manifest
+        .capabilities
+        .iter()
+        .map(|capability| capability.id.as_str())
+        .collect();
+    let index = validate_typed_help(root, help, "skill", &declared)?;
+    for file in std::iter::once(help.entry.as_str()).chain(
+        index
+            .entries
+            .iter()
+            .map(|entry| entry.content_path.as_str()),
+    ) {
+        if !manifest.contents.iter().any(|path| path == file) {
+            return Err(format!("Skill contents 未包含帮助文件：{file}").into());
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_workflow_help(
+    root: &Path,
+    package: &crate::workflow::WorkflowPackage,
+) -> Result<(), Box<dyn Error>> {
+    if let Some(help) = &package.contributes.help {
+        let declared = package.capabilities.iter().map(String::as_str).collect();
+        validate_typed_help(root, help, "workflow", &declared)?;
+    }
+    Ok(())
+}
+
+fn validate_typed_help(
+    root: &Path,
+    contribution: &HelpContribution,
+    subject_kind: &str,
+    declared: &BTreeSet<&str>,
+) -> Result<HelpIndex, Box<dyn Error>> {
+    let index = parse_package_index(root, contribution, subject_kind)?;
+    for entry in &index.entries {
+        if entry
+            .required_capabilities
+            .iter()
+            .any(|id| !declared.contains(id.as_str()))
+        {
+            return Err(format!("指南引用了 {subject_kind} 未声明的能力：{}", entry.id).into());
+        }
+        read_package_text(root, &entry.content_path)?;
+    }
     Ok(index)
 }
 
@@ -265,22 +550,26 @@ pub(crate) fn validate_plugin_help(
     root: &Path,
     manifest: &PluginManifest,
 ) -> Result<(), Box<dyn Error>> {
+    plugin_help_index(root, manifest).map(|_| ())
+}
+
+fn plugin_help_index(
+    root: &Path,
+    manifest: &PluginManifest,
+) -> Result<Option<HelpIndex>, Box<dyn Error>> {
     let Some(contribution) = &manifest.contributes.help else {
-        return Ok(());
+        return Ok(None);
     };
-    if contribution.schema_version != 1 {
-        return Err("不支持的插件帮助协议版本".into());
-    }
-    let index = parse_index(&read_package_text(root, &contribution.entry)?)?;
+    let index = parse_package_index(root, contribution, "plugin")?;
     let declared: BTreeSet<_> = manifest
         .capabilities
         .iter()
         .map(|capability| capability.id.as_str())
         .chain(manifest.capability_dependencies.iter().map(String::as_str))
         .collect();
-    for entry in index.entries {
+    for entry in &index.entries {
         if entry
-            .required_capabilities
+            .capability_refs
             .iter()
             .any(|id| !declared.contains(id.as_str()))
         {
@@ -288,19 +577,110 @@ pub(crate) fn validate_plugin_help(
         }
         read_package_text(root, &entry.content_path)?;
     }
-    Ok(())
+    Ok(Some(index))
+}
+
+/// Hash the installed Plugin payload in a stable order. This is host-derived
+/// package identity, distinct from the per-guide `content_sha256`.
+fn plugin_package_sha256(plugin: &PluginRegistryItem) -> Result<(String, String), Box<dyn Error>> {
+    let package_root = plugin_execution_dir(plugin);
+    let root = package_root.canonicalize()?;
+    if !root.is_dir() {
+        return Err("Plugin package root is not a directory".into());
+    }
+    if root.join("checksums.sha256").is_file() {
+        let immutable = plugin_content_dir(plugin);
+        if immutable != root && immutable.join("plugin.json").is_file() {
+            crate::app::plugin_manager::verify_plugin_checksums(&immutable)?;
+            let immutable_payload = package_payload_sha256(&immutable)?;
+            let actual_payload = package_payload_sha256(&root)?;
+            if actual_payload != immutable_payload {
+                return Err("Plugin 当前投影与已安装不可变版本内容不一致".into());
+            }
+            // The lock's archive SHA is provenance, not proof of these current
+            // unpacked bytes. Keep the host-observed payload identity explicit.
+            return Ok((actual_payload, "installed_payload".into()));
+        }
+        // Development directories and legacy installs may not retain an archive.
+        // In that case expose the current payload-tree SHA without claiming it is
+        // the original Release archive digest.
+        if !root.join("policy.json").is_file() {
+            crate::app::plugin_manager::verify_plugin_checksums(&root)?;
+        }
+    }
+    Ok((package_payload_sha256(&root)?, "installed_payload".into()))
+}
+
+fn package_payload_sha256(root: &Path) -> Result<String, Box<dyn Error>> {
+    let root = root.canonicalize()?;
+    if !root.is_dir() {
+        return Err("Plugin package root is not a directory".into());
+    }
+    let mut files = Vec::new();
+    let mut total = 0_u64;
+    let mut scanned_files = 0_usize;
+    for entry in walkdir::WalkDir::new(&root).follow_links(false) {
+        let entry = entry?;
+        let metadata = fs::symlink_metadata(entry.path())?;
+        if metadata.file_type().is_symlink() {
+            return Err("Plugin package contains a symbolic link".into());
+        }
+        if !metadata.is_file() {
+            continue;
+        }
+        scanned_files += 1;
+        if scanned_files > MAX_PACKAGE_DIGEST_FILES {
+            return Err("Plugin package exceeds the help identity file limit".into());
+        }
+        let relative = entry
+            .path()
+            .strip_prefix(&root)?
+            .to_string_lossy()
+            .replace('\\', "/");
+        if relative == "policy.json"
+            || crate::app::local_package::is_packaging_metadata(&relative)
+            || !crate::app::local_package::is_portable_payload_path(&relative)
+        {
+            continue;
+        }
+        let canonical = entry.path().canonicalize()?;
+        if !canonical.starts_with(&root) {
+            return Err("Plugin package file escapes its package root".into());
+        }
+        total = total
+            .checked_add(metadata.len())
+            .ok_or("Plugin package byte count overflow")?;
+        if total > MAX_PACKAGE_DIGEST_BYTES || files.len() >= MAX_PACKAGE_DIGEST_FILES {
+            return Err("Plugin package exceeds the help identity limits".into());
+        }
+        files.push((relative, canonical, metadata.len()));
+    }
+    if files.is_empty() {
+        return Err("Plugin package has no portable files".into());
+    }
+    let digest = crate::workflow::package_payload_digest(&root)?;
+    for (_, path, size) in files {
+        if fs::metadata(path)?.len() != size {
+            return Err("Plugin package changed during Help identity calculation".into());
+        }
+    }
+    Ok(digest)
 }
 
 fn make_item(
-    entry: HelpEntry,
+    mut entry: HelpEntry,
     content: String,
     source_id: &str,
     source_name: &str,
     source_version: &str,
     source_kind: &str,
+    package_sha256: Option<String>,
     source_blocker: Option<&str>,
     capabilities: &[CapabilityDescriptor],
 ) -> HelpItem {
+    if source_kind == "core" {
+        entry.subject_kind = "core".into();
+    }
     let mut blockers = Vec::new();
     if let Some(reason) = source_blocker {
         blockers.push(reason.to_string());
@@ -313,23 +693,38 @@ fn make_item(
             blockers.push(format!("当前上下文未发现能力：{id}"));
         }
     }
-    let digest = format!(
-        "{:x}",
-        Sha256::digest(
-            format!(
-                "{}\n{}",
-                serde_json::to_string(&entry).unwrap_or_default(),
-                content
-            )
-            .as_bytes()
-        )
+    let item_id = if entry.schema_version == 2 {
+        format!("help:{}:{source_id}:{}", entry.subject_kind, entry.id)
+    } else {
+        format!("help:{source_id}:{}", entry.id)
+    };
+    let digest_input = format!(
+        "{}\n{}",
+        serde_json::to_string(&entry).unwrap_or_default(),
+        content
     );
+    let digest_input = format!(
+        "{}\nsource={source_id}\nversion={source_version}\npackage_sha256={}",
+        digest_input,
+        package_sha256.as_deref().unwrap_or("")
+    );
+    let digest = format!("{:x}", Sha256::digest(digest_input.as_bytes()));
     HelpItem {
-        id: format!("help:{source_id}:{}", entry.id),
+        id: item_id,
         source_id: source_id.to_string(),
         source_name: source_name.to_string(),
         source_version: source_version.to_string(),
         source_kind: source_kind.to_string(),
+        source_state: if source_kind == "core" {
+            "builtin"
+        } else {
+            "installed"
+        }
+        .into(),
+        package_sha256_scope: package_sha256
+            .as_ref()
+            .map(|_| "installed_payload".to_string()),
+        package_sha256,
         // Registration proves discovery, not credentials, runtime readiness or client exposure.
         status: if !blockers.is_empty() {
             "blocked"
@@ -362,6 +757,17 @@ fn core_content(path: &str) -> Result<String, Box<dyn Error>> {
 pub(crate) fn catalog(
     capabilities: &[CapabilityDescriptor],
 ) -> Result<HelpCatalog, Box<dyn Error>> {
+    let mut catalog = catalog_with_plugins(capabilities, scan_plugins()?)?;
+    append_skill_help(&mut catalog, capabilities);
+    append_workflow_help(&mut catalog, capabilities);
+    catalog.generation = catalog_generation(&catalog.items, &catalog.issues)?;
+    Ok(catalog)
+}
+
+fn catalog_with_plugins(
+    capabilities: &[CapabilityDescriptor],
+    plugins: Vec<PluginRegistryItem>,
+) -> Result<HelpCatalog, Box<dyn Error>> {
     let mut items = Vec::new();
     let mut issues = Vec::new();
     for entry in parse_index(CORE_INDEX)?.entries {
@@ -374,41 +780,86 @@ pub(crate) fn catalog(
             crate::VERSION,
             "core",
             None,
+            None,
             capabilities,
         ));
     }
-    for plugin in scan_plugins()? {
+    for plugin in plugins {
         let root = plugin_execution_dir(&plugin);
         let manifest = match read_package_text(&root, "plugin.json")
             .and_then(|text| parse_plugin_manifest(&text).map_err(Into::into))
         {
             Ok(manifest) => manifest,
-            // Virtual providers do not necessarily have a package on disk.
-            Err(_) => continue,
+            // Virtual providers and built-in entries may not have package files.
+            // A discovered installed/development Plugin with a bad package is an
+            // issue, never a silently empty Help source.
+            Err(_) if plugin.kind == "provider" || plugin.source == "builtin" => continue,
+            Err(error) => {
+                issues.push(json!({
+                    "code":"plugin_manifest_invalid",
+                    "subject_kind":"plugin",
+                    "source_id":plugin.id,
+                    "source_name":plugin.name,
+                    "message":error.to_string()
+                }));
+                continue;
+            }
         };
-        let Some(contribution) = &manifest.contributes.help else {
+        if manifest.id != plugin.id || manifest.version != plugin.version {
+            issues.push(json!({
+                "code":"plugin_package_identity_changed",
+                "subject_kind":"plugin",
+                "source_id":plugin.id,
+                "source_name":plugin.name,
+                "message":"Plugin 当前包身份或版本与运行时快照不一致，请重试读取"
+            }));
             continue;
+        }
+        let index = match plugin_help_index(&root, &manifest) {
+            Ok(Some(index)) => index,
+            Ok(None) => continue,
+            Err(error) => {
+                issues.push(json!({
+                    "code":"plugin_help_contribution_invalid",
+                    "subject_kind":"plugin",
+                    "source_id":plugin.id,
+                    "source_name":plugin.name,
+                    "message":error.to_string()
+                }));
+                continue;
+            }
+        };
+        let (package_sha256, package_sha256_scope) = match plugin_package_sha256(&plugin) {
+            Ok(identity) => identity,
+            Err(error) => {
+                issues.push(json!({
+                    "code":"plugin_package_identity_unavailable",
+                    "subject_kind":"plugin",
+                    "source_id":plugin.id,
+                    "source_name":plugin.name,
+                    "message":error.to_string()
+                }));
+                continue;
+            }
+        };
+        let blocker = if !plugin.enabled {
+            Some("插件未启用")
+        } else if plugin.circuit_open {
+            Some("插件调用暂被保护机制暂停")
+        } else if plugin.error.is_some()
+            || matches!(plugin.status.as_str(), "blocked" | "error" | "invalid")
+        {
+            Some("插件当前不可用，请查看插件详情")
+        } else {
+            None
         };
         let loaded = (|| -> Result<Vec<HelpItem>, Box<dyn Error>> {
-            validate_plugin_help(&root, &manifest)?;
-            let index = parse_index(&read_package_text(&root, &contribution.entry)?)?;
-            let blocker = if !plugin.enabled {
-                Some("插件未启用")
-            } else if plugin.circuit_open {
-                Some("插件调用暂被保护机制暂停")
-            } else if plugin.error.is_some()
-                || matches!(plugin.status.as_str(), "blocked" | "error" | "invalid")
-            {
-                Some("插件当前不可用，请查看插件详情")
-            } else {
-                None
-            };
             index
                 .entries
                 .into_iter()
                 .map(|entry| {
                     let content = read_package_text(&root, &entry.content_path)?;
-                    Ok(make_item(
+                    let mut item = make_item(
                         entry,
                         content,
                         &plugin.id,
@@ -419,27 +870,197 @@ pub(crate) fn catalog(
                         } else {
                             "extension"
                         },
+                        Some(package_sha256.clone()),
                         blocker,
                         capabilities,
-                    ))
+                    );
+                    item.package_sha256_scope = Some(package_sha256_scope.clone());
+                    if plugin.development {
+                        item.source_state = "development".into();
+                        item.package_sha256_scope = Some("development_payload".into());
+                    }
+                    Ok(item)
                 })
                 .collect()
         })();
         match loaded {
             Ok(mut entries) => items.append(&mut entries),
-            Err(error) => issues.push(json!({"source_id":plugin.id,"source_name":plugin.name,"message":error.to_string()})),
+            Err(error) => issues.push(json!({
+                "code":"plugin_help_content_invalid",
+                "subject_kind":"plugin",
+                "source_id":plugin.id,
+                "source_name":plugin.name,
+                "message":error.to_string()
+            })),
         }
     }
-    let generation = format!(
-        "sha256:{:x}",
-        Sha256::digest(serde_json::to_vec(&json!({"items":items,"issues":issues}))?)
-    );
+    let generation = catalog_generation(&items, &issues)?;
     Ok(HelpCatalog {
         schema_version: 1,
         generation,
         items,
         issues,
     })
+}
+
+fn catalog_generation(items: &[HelpItem], issues: &[Value]) -> Result<String, Box<dyn Error>> {
+    Ok(format!(
+        "sha256:{:x}",
+        Sha256::digest(serde_json::to_vec(&json!({"items":items,"issues":issues}))?)
+    ))
+}
+
+fn source_issue(catalog: &mut HelpCatalog, kind: &str, id: &str, error: impl std::fmt::Display) {
+    catalog.issues.push(json!({"code":"help_source_invalid","subject_kind":kind,"source_id":id,"message":error.to_string()}));
+}
+
+fn append_package_help(
+    catalog: &mut HelpCatalog,
+    capabilities: &[CapabilityDescriptor],
+    root: &Path,
+    contribution: &HelpContribution,
+    kind: &str,
+    id: &str,
+    name: &str,
+    version: &str,
+    development: bool,
+    blocker: Option<&str>,
+) -> Result<(), Box<dyn Error>> {
+    let index = parse_package_index(root, contribution, kind)?;
+    let package_sha = package_payload_sha256(root)?;
+    let entries = index
+        .entries
+        .into_iter()
+        .map(|entry| {
+            let content = read_package_text(root, &entry.content_path)?;
+            let mut item = make_item(
+                entry,
+                content,
+                id,
+                name,
+                version,
+                "extension",
+                Some(package_sha.clone()),
+                blocker,
+                capabilities,
+            );
+            if development {
+                item.source_state = "development".into();
+                item.package_sha256_scope = Some("development_payload".into());
+            }
+            Ok(item)
+        })
+        .collect::<Result<Vec<_>, Box<dyn Error>>>()?;
+    // Do not retain a partially read package or race an update into an old identity.
+    if package_payload_sha256(root)? != package_sha {
+        return Err("帮助来源在读取时改变，请重试".into());
+    }
+    catalog.items.extend(entries);
+    Ok(())
+}
+
+fn append_skill_help(catalog: &mut HelpCatalog, capabilities: &[CapabilityDescriptor]) {
+    let store = crate::skill::store::SkillStore::new();
+    let (records, issues) = match store.help_records() {
+        Ok(records) => records,
+        Err(error) => {
+            source_issue(catalog, "skill", "", error);
+            return;
+        }
+    };
+    for (id, error) in issues {
+        source_issue(catalog, "skill", &id, error);
+    }
+    for record in records {
+        let manifest = &record.manifest;
+        let Some(help) = &manifest.contributes.help else {
+            continue;
+        };
+        let loaded = (|| -> Result<(), Box<dyn Error>> {
+            let current =
+                crate::skill::manifest::validate_skill_package_root(&record.version_root)?;
+            if current.id != manifest.id || current.version != manifest.version {
+                return Err("Skill 帮助来源与当前安装身份不一致".into());
+            }
+            if !record.development {
+                crate::app::skill_manager::verify_checksums(&record.version_root)?;
+                crate::app::skill_manager::verify_declared_contents(&record.version_root)?;
+            }
+            append_package_help(
+                catalog,
+                capabilities,
+                &record.version_root,
+                help,
+                "skill",
+                &manifest.id,
+                &manifest.name,
+                &manifest.version,
+                record.development,
+                None,
+            )
+        })();
+        if let Err(error) = loaded {
+            source_issue(catalog, "skill", &manifest.id, error);
+        }
+    }
+}
+
+fn append_workflow_help(catalog: &mut HelpCatalog, capabilities: &[CapabilityDescriptor]) {
+    match crate::workflow::WorkflowStore::open_default_read_only() {
+        Ok(store) => append_workflow_store(catalog, capabilities, &store),
+        Err(error) => source_issue(catalog, "workflow", "", error),
+    }
+}
+
+fn append_workflow_store(
+    catalog: &mut HelpCatalog,
+    capabilities: &[CapabilityDescriptor],
+    store: &crate::workflow::WorkflowStore,
+) {
+    let loaded = store.list_with_issues();
+    let (records, issues) = match loaded {
+        Ok(records) => records,
+        Err(error) => {
+            source_issue(catalog, "workflow", "", error);
+            return;
+        }
+    };
+    for issue in issues {
+        source_issue(catalog, "workflow", &issue.package_id, issue.message);
+    }
+    for record in records {
+        let package = &record.package;
+        let Some(help) = &package.contributes.help else {
+            continue;
+        };
+        match crate::workflow::package_digest(&package.source_root) {
+            Ok(digest) if digest == record.package_digest => {}
+            _ => {
+                source_issue(
+                    catalog,
+                    "workflow",
+                    &package.id,
+                    "当前工作流载荷与安装时冻结摘要不一致",
+                );
+                continue;
+            }
+        }
+        let blocker = (!record.enabled).then_some("工作流未启用");
+        if let Err(error) = append_package_help(
+            catalog,
+            capabilities,
+            &package.source_root,
+            help,
+            "workflow",
+            &package.id,
+            &package.name,
+            &package.version,
+            record.development,
+            blocker,
+        ) {
+            source_issue(catalog, "workflow", &package.id, error);
+        }
+    }
 }
 
 pub(crate) fn search(
@@ -452,12 +1073,16 @@ pub(crate) fn search(
     let source = input["source"].as_str().unwrap_or("");
     catalog.items.retain(|item| {
         let haystack = format!(
-            "{} {} {} {} {}",
+            "{} {} {} {} {} {} {} {} {}",
             item.entry.title,
             item.entry.summary,
             item.source_name,
             item.entry.keywords.join(" "),
-            item.entry.required_capabilities.join(" ")
+            item.entry.required_capabilities.join(" "),
+            item.entry.question,
+            item.entry.scenario,
+            item.entry.expected_result,
+            item.entry.limitations.join(" ")
         )
         .to_lowercase();
         (kind.is_empty() || item.entry.kind == kind)
@@ -565,6 +1190,34 @@ fn render_item(item: &HelpItem, arguments: &Value) -> Result<String, Box<dyn Err
     Ok(text)
 }
 
+fn requires_extension_workspace(item: &HelpItem) -> bool {
+    item.entry
+        .capability_refs
+        .iter()
+        .any(|id| id.starts_with("extension."))
+}
+
+fn mcp_prompt_visible(item: &HelpItem) -> bool {
+    item.entry.kind == "task" && item.status != "blocked" && !requires_extension_workspace(item)
+}
+
+pub(crate) fn mcp_prompt_get_item(
+    item: HelpItem,
+    arguments: &Value,
+) -> Result<Value, Box<dyn Error>> {
+    if requires_extension_workspace(&item) {
+        return Err("外部 MCP 客户端无法核实本次扩展工作区绑定；请复制指南到已绑定的 HiMind 扩展对话中，或按客户端能力自行适配。".into());
+    }
+    if item.entry.kind == "task" && item.status == "blocked" {
+        return Err(format!("帮助任务当前不可用：{}", item.blocked_reasons.join("；")).into());
+    }
+    let text = render_item(&item, arguments)?;
+    Ok(json!({"description":item.entry.summary,
+        "messages":[{"role":"user","content":{"type":"text","text":text}}],
+        "_meta":{"himind":{"sourceId":item.source_id,"sourceVersion":item.source_version,
+            "packageSha256":item.package_sha256,"status":item.status,"contentSha256":item.content_sha256}}}))
+}
+
 pub(crate) fn render(
     capabilities: &[CapabilityDescriptor],
     input: &Value,
@@ -582,6 +1235,8 @@ pub(crate) fn render(
     Ok(
         json!({"id":item.id,"text":text,"status":item.status,"blocked_reasons":item.blocked_reasons,
         "source_id":item.source_id,"source_version":item.source_version,"content_sha256":item.content_sha256,
+        "package_sha256":item.package_sha256,
+        "package_sha256_scope":item.package_sha256_scope,
         "required_capabilities":item.entry.required_capabilities,"executed":false}),
     )
 }
@@ -589,7 +1244,7 @@ pub(crate) fn render(
 pub(crate) fn mcp_prompts(
     capabilities: &[CapabilityDescriptor],
 ) -> Result<Vec<Value>, Box<dyn Error>> {
-    Ok(catalog(capabilities)?.items.into_iter().filter(|item| item.entry.kind == "task").map(|item| {
+    Ok(catalog(capabilities)?.items.into_iter().filter(mcp_prompt_visible).map(|item| {
         let required = item.entry.arguments_schema["required"].as_array().cloned().unwrap_or_default();
         let arguments: Vec<_> = item.entry.arguments_schema["properties"].as_object().into_iter()
             .flat_map(|fields| fields.iter()).map(|(name, schema)| json!({
@@ -598,7 +1253,7 @@ pub(crate) fn mcp_prompts(
             })).collect();
         json!({"name":item.id,"title":item.entry.title,"description":item.entry.summary,"arguments":arguments,
             "_meta":{"himind":{"sourceId":item.source_id,"sourceVersion":item.source_version,
-                "status":item.status,"contentSha256":item.content_sha256}}})
+                "packageSha256":item.package_sha256,"status":item.status,"contentSha256":item.content_sha256}}})
     }).collect())
 }
 
@@ -608,11 +1263,7 @@ pub(crate) fn mcp_prompt_get(
     arguments: &Value,
 ) -> Result<Value, Box<dyn Error>> {
     let item = find_item(capabilities, name)?;
-    let text = render_item(&item, arguments)?;
-    Ok(json!({"description":item.entry.summary,
-        "messages":[{"role":"user","content":{"type":"text","text":text}}],
-        "_meta":{"himind":{"sourceId":item.source_id,"sourceVersion":item.source_version,
-            "status":item.status,"contentSha256":item.content_sha256}}}))
+    mcp_prompt_get_item(item, arguments)
 }
 
 #[tauri::command]

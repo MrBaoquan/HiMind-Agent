@@ -971,9 +971,16 @@ function DistributionReleasePanel({ project, draft, busy, onPublish }: { project
       <div><dt>仓库</dt><dd><code>{preview?.github.repository || local.source_repository || '未绑定'}</code></dd></div>
       <div><dt>Tag</dt><dd><code>{preview?.github.tag || '—'}</code></dd></div>
       <div><dt>制品</dt><dd>{preview ? `${preview.github.asset_name} · ${formatBytes(preview.github.size_bytes)}` : '—'}</dd></div>
-      <div><dt>授权</dt><dd>{preview?.github.authorized
-        ? `已授权 · ${preview.github.login}`
+      <div><dt>仓库写入权限</dt><dd>{preview?.github.authorized
+        ? preview.github.can_push === true
+          ? `已授权 · ${preview.github.login} · Contents 写入可用`
+          : preview.github.permission_error || '账号已授权，但还不能确认目标仓库的 Contents 写入权限'
         : <button type="button" className="inline-link" onClick={() => void agentApi.openSettingsWindow('settings', 'accounts')}>未授权 · 去设置里绑定 GitHub</button>}</dd></div>
+      <div><dt>公开 Catalog</dt><dd>{preview?.github.catalog_preflight
+        ? preview.github.catalog_preflight.exists
+          ? `可读 · ${preview.github.catalog_preflight.path}${preview.github.catalog_preflight.same_version_entry_exists ? ' · 同版本条目可幂等核对' : ''}`
+          : `将创建 ${preview.github.catalog_preflight.path}`
+        : preview?.github.catalog_error || '等待预检'}</dd></div>
       <div><dt>制品签名</dt><dd>{signatureLabel(preview)}</dd></div>
       {/* 计划面接管依赖说明后就不再重复一行摘要；计划缺失时退回原来的单行结论。 */}
       {plan ? null : <div><dt>依赖锁定</dt><dd>{dependencyPinLabel(preview)}</dd></div>}
@@ -985,7 +992,7 @@ function DistributionReleasePanel({ project, draft, busy, onPublish }: { project
     {readError ? <small className="development-target-note danger">{readError}</small> : null}
     <div className="development-settings-actions">
       <button className="btn btn-primary" disabled={!canPublish} onClick={() => void onPublish(project.kind, project.extensionId, version)}>
-        {githubEntry?.status === 'published' ? '重新发布' : bothTargets ? '发布到 GitHub 与工作台' : '发布到 GitHub'}
+        {githubEntry?.status === 'catalog_pending' || (githubEntry?.release_status === 'release_present' && githubEntry.catalog_status === 'catalog_pending') ? '补齐公开 Catalog' : githubEntry?.status === 'published' ? '重新发布' : githubEntry?.status === 'failed' ? '重试发布' : bothTargets ? '发布到 GitHub 与工作台' : '发布到 GitHub'}
       </button>
     </div>
   </section>;
@@ -1300,8 +1307,8 @@ function signatureLabel(preview: DistributionPreview | null) {
   if (!preview) return '—';
   const signature = preview.github.signature;
   if (signature?.error) return signature.error;
-  if (signature?.configured) return `已配置私钥 · ${signature.key_id}`;
-  return '未配置私钥，按未签名发布';
+  if (signature?.configured) return `已配置签名密钥 · ${signature.key_id}`;
+  return preview.github.signature_required ? '必需：未配置签名密钥，不能创建 Release' : '当前目标不需要 GitHub 签名';
 }
 
 /** 台账状态文案：把「发到哪、发到哪一步」讲清楚。 */
@@ -1310,9 +1317,11 @@ function distributionStateLabel(entry: DistributionStateEntry) {
   const when = entry.published_at ? ` · ${formatStamp(entry.published_at)}` : '';
   if (entry.status === 'published') {
     return entry.target === 'github'
-      ? `${target}已发布${when}${entry.tag ? ` · ${entry.tag}` : ''}`
+      ? `${target} Release 与 Catalog 已核验${when}${entry.catalog_commit_sha ? ` · Catalog ${entry.catalog_commit_sha.slice(0, 8)}` : ''}`
       : `${target}已提交${when}${entry.submission_id ? ` · ${entry.submission_id}` : ''}`;
   }
+  if (entry.status === 'catalog_pending') return `${target} Release 已保留，公开 Catalog 待补${entry.error ? ` · ${entry.error}` : ''}`;
+  if (entry.target === 'github' && entry.release_status === 'release_present' && entry.catalog_status === 'catalog_pending') return `GitHub Release 已保留，公开 Catalog 待补${entry.error ? ` · ${entry.error}` : ''}`;
   if (entry.status === 'submitted') return `${target}审核中${entry.submission_id ? ` · ${entry.submission_id}` : ''}`;
   if (entry.status === 'failed') return `${target}发布失败${when} · ${entry.error || '未知错误'}`;
   return `${target}发布中${when}`;

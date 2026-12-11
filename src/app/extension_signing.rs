@@ -137,6 +137,43 @@ pub(crate) fn sign_artifact(
     }))
 }
 
+/// Verify a previously frozen Release manifest with the same configured key.
+/// RSA-PSS uses randomized salt, so retries must reuse the original signature
+/// bytes instead of signing the same package again.
+pub(crate) fn verify_frozen_signature(
+    artifact: &Path,
+    metadata: &Value,
+    key: &ExtensionSigningKey,
+) -> Result<(), Box<dyn Error>> {
+    let file_name = artifact
+        .file_name()
+        .map(|value| value.to_string_lossy().to_string())
+        .unwrap_or_default();
+    let bytes = std::fs::read(artifact)?;
+    let expected_digest = Sha256::digest(&bytes)
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect::<String>();
+    if metadata.get("file_name").and_then(Value::as_str) != Some(file_name.as_str())
+        || metadata.get("file_size").and_then(Value::as_u64) != Some(bytes.len() as u64)
+        || metadata.get("sha256").and_then(Value::as_str) != Some(expected_digest.as_str())
+        || metadata.get("signature_key_id").and_then(Value::as_str) != Some(key.key_id())
+        || metadata.get("signature_algorithm").and_then(Value::as_str) != Some(SIGNATURE_ALGORITHM)
+    {
+        return Err("Frozen Release signature metadata does not match the candidate or configured signing key".into());
+    }
+    let encoded = metadata
+        .get("signature")
+        .and_then(Value::as_str)
+        .ok_or("Frozen Release signature is missing")?;
+    let signature = BASE64_STANDARD.decode(encoded)?;
+    let digest = Sha256::digest(&bytes);
+    key.private_key
+        .to_public_key()
+        .verify(Pss::new::<Sha256>(), &digest, &signature)
+        .map_err(|_| "Frozen Release signature verification failed".into())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -191,6 +228,7 @@ mod tests {
         assert_eq!(metadata["signature_key_id"], "himind-test");
         assert_eq!(metadata["signature_algorithm"], SIGNATURE_ALGORITHM);
         assert_eq!(metadata["file_size"], 18);
+        assert!(verify_frozen_signature(&artifact, &metadata, &key).is_ok());
         let expected = Sha256::digest(std::fs::read(&artifact).unwrap())
             .iter()
             .map(|byte| format!("{byte:02x}"))
@@ -217,5 +255,6 @@ mod tests {
             metadata["signature"].as_str().unwrap()
         )
         .is_err());
+        assert!(verify_frozen_signature(&artifact, &metadata, &key).is_err());
     }
 }
