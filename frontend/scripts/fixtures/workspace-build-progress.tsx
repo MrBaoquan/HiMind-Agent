@@ -136,11 +136,20 @@ api.planExtensionBuild = async (projectIds: unknown) => {
 
 window.workspaceBuildProgressFixture = { currentStage: null };
 const alignment = new URLSearchParams(location.search).has('alignment');
+const duplicateSourceCount = new URLSearchParams(location.search).has('duplicate-source-count');
 const workspaces = alignment ? [
   { ...props.workspaces[0], name: '项目扩展' },
   { ...props.workspaces[0], root: 'C:/extensions/archives', name: '发布扩展', extension_count: 0 },
+] : duplicateSourceCount ? [
+  { ...props.workspaces[0], root: 'C:/extensions/archives', name: '归档扩展', extension_count: 0 },
 ] : props.workspaces;
-const development = <ExtensionDevelopmentPage {...props} workspaces={workspaces} />;
+const pageProps = duplicateSourceCount ? {
+  ...props,
+  workspace: { ...props.workspace, extension_count: 58 },
+  sources: [{ kind: 'local', repository: root, name: '主仓本地源' }],
+  projects: [],
+} as ComponentProps<typeof ExtensionDevelopmentPage> : props;
+const development = <ExtensionDevelopmentPage {...pageProps} workspaces={workspaces} />;
 createRoot(document.getElementById('root')!).render(
   <StrictMode>
     <ConfirmProvider>

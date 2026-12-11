@@ -77,14 +77,25 @@ try {
   await page.waitForFunction(() => window.workspaceBuildProgressFixture?.currentStage === null);
   await page.waitForFunction(() => document.querySelector('.development-workspace-copy [role="status"]') === null);
   await assertButton(button, { label: '增量构建（1）', disabled: false });
+
+  const duplicateSourcePage = await browser.newPage({ viewport: { width: 1280, height: 900 } });
+  duplicateSourcePage.on('pageerror', error => errors.push(error.message));
+  await duplicateSourcePage.goto(`http://127.0.0.1:${address.port}/scripts/fixtures/workspace-build-progress.html?duplicate-source-count`);
+  await duplicateSourcePage.waitForTimeout(500);
+  const railText = await duplicateSourcePage.locator('.development-rail').innerText();
+  assert.match(railText, /58 个扩展/, `the duplicate source must retain the active-workspace count; actual rail: ${railText}; errors: ${errors.join(' | ')}`);
+  const declaredCount = duplicateSourcePage.locator('.development-rail-select small').filter({ hasText: '58 个扩展' });
+  assert.equal(await declaredCount.count(), 1, 'a later bound-workspace count must survive path deduplication against a local source');
+  await duplicateSourcePage.close();
   assert.deepEqual(errors, [], 'the real development page must render and complete without browser errors');
 
   const result = {
     status: 'passed',
-    scope: 'real ExtensionDevelopmentPage DOM with held build/activation/final refresh callbacks',
+    scope: 'real ExtensionDevelopmentPage DOM with held build phases and duplicate-source workspace count fallback',
     source_sha256: sourceSha256,
     phases: cases.map(({ stage, label, status, screenshot }) => ({ stage, button: label, status, disabled_while_running: true, screenshot: resolve(runtime.directory, screenshot) })),
     final_state: { button: '增量构建（1）', enabled: true, status_cleared: true },
+    duplicate_source_count_fallback: '58 个扩展',
   };
   const resultPath = resolve(runtime.directory, 'result.json');
   writeFileSync(resultPath, `${JSON.stringify(result, null, 2)}\n`, 'utf8');

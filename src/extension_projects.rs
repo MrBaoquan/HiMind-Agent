@@ -1723,7 +1723,9 @@ fn reconcile_source_declared_projects(
 
     for workspace in workspaces {
         if records.iter().any(|record| {
-            record.kind.as_str() == workspace.kind && record.extension_id == workspace.extension_id
+            record.kind.as_str() == workspace.kind
+                && record.extension_id == workspace.extension_id
+                && workspace_matches(&record.workspace_path, &workspace.path)
         }) {
             continue;
         }
@@ -2734,6 +2736,66 @@ mod tests {
             !reconcile_source_declared_projects(&mut records, &[snapshot], &workspaces),
             "对账后必须收敛，不再重复改写"
         );
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn declared_source_reconciliation_keeps_same_id_in_each_workspace() {
+        let root = env::temp_dir().join(format!("himind-project-source-multi-{}", now_stamp()));
+        let primary_root = root.join("primary");
+        let duplicate_root = root.join("duplicate");
+        let primary_plugin = primary_root.join("plugins/shared");
+        let duplicate_plugin = duplicate_root.join("plugins/shared");
+        for plugin in [&primary_plugin, &duplicate_plugin] {
+            fs::create_dir_all(plugin).unwrap();
+            fs::write(
+                plugin.join("plugin.json"),
+                r#"{"id":"com.test.shared","name":"Shared","description":"Shared across workspaces","version":"1.0.0"}"#,
+            )
+            .unwrap();
+        }
+
+        let workspace = LocalSourceWorkspace {
+            kind: "plugin".to_string(),
+            extension_id: "com.test.shared".to_string(),
+            path: primary_plugin.canonicalize().unwrap(),
+            repository: "Owner/repo".to_string(),
+            subdirectory: "plugins/shared".to_string(),
+            unit_key: "local:primary".to_string(),
+        };
+        let snapshot = crate::app::extension_source::LocalSourceSnapshot::for_test(
+            &primary_root,
+            "Owner/repo",
+            "main",
+            vec![workspace.clone()],
+        );
+        let mut records = vec![record(
+            ExtensionProjectKind::Plugin,
+            "com.test.shared".to_string(),
+            "Shared duplicate".to_string(),
+            String::new(),
+            "1.0.0".to_string(),
+            &duplicate_plugin,
+            "git_workspace",
+        )];
+
+        assert!(reconcile_source_declared_projects(
+            &mut records,
+            &[snapshot.clone()],
+            &[workspace.clone()],
+        ));
+        assert_eq!(records.len(), 2, "同一 ID 在不同源码目录必须分别登记");
+        assert!(records
+            .iter()
+            .any(|item| workspace_matches(&item.workspace_path, &primary_plugin)));
+        assert!(records
+            .iter()
+            .any(|item| workspace_matches(&item.workspace_path, &duplicate_plugin)));
+        assert!(
+            !reconcile_source_declared_projects(&mut records, &[snapshot], &[workspace]),
+            "对账后必须收敛"
+        );
+        assert_eq!(records.len(), 2);
         let _ = fs::remove_dir_all(root);
     }
 

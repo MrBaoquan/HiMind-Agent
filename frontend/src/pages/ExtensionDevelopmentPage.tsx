@@ -224,7 +224,15 @@ export function ExtensionDevelopmentPage(props: DevelopmentPageProps) {
     const seen = new Set<string>();
     const push = (root: string, label: string, available: boolean, problem: string, declared: number) => {
       const key = normalizeFsPath(root);
-      if (!key || seen.has(key)) return;
+      if (!key) return;
+      if (seen.has(key)) {
+        // Sources are added before the active workspace. A source has no
+        // declared count, so preserve the count when the same path is later
+        // supplied by the workspace settings.
+        const existing = list.find(item => item.key === key);
+        if (existing && declared > existing.declared) existing.declared = declared;
+        return;
+      }
       seen.add(key);
       list.push({ key, root, label: label.trim() || workspaceLabelFromRoot(root), available, problem, declared, extensionCount: 0, running: false });
     };
