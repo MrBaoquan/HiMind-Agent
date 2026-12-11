@@ -87,6 +87,9 @@ $buildRootLock = $null
 $deploymentLock = $null
 $buildEnvironment = $null
 $previousMode = $null
+$activeVersion = $null
+$activeAgentExecutable = $null
+$installStarted = $false
 $result = [ordered]@{
     schema = 'himind.dev-install.v1'
     result = 'FAILED'
@@ -95,6 +98,7 @@ $result = [ordered]@{
     repository = $Repository
     agent_home = $AgentHome
     version = $null
+    previous_active_version = $null
     evidence = $null
     backups = @()
     checks = @()
@@ -177,7 +181,7 @@ function Get-McpToolInventory {
     } while ($cursor)
     return [pscustomobject]@{ names = @($tools.ToArray()); pages = ($cursors.Count + 1) }
 }
-function Invoke-Captured([string]$File, [string[]]$Arguments) {
+function Invoke-Captured([string]$File, [string[]]$Arguments, [hashtable]$Environment = @{}) {
     $info = [Diagnostics.ProcessStartInfo]::new()
     $info.FileName = $File
     $info.WorkingDirectory = $Repository
@@ -190,6 +194,7 @@ function Invoke-Captured([string]$File, [string[]]$Arguments) {
     $info.StandardErrorEncoding = $utf8
     $info.Environment['HIMIND_AGENT_HOME'] = $AgentHome
     $info.Environment['HIMIND_AGENT_PROFILE'] = $AgentProfile
+    foreach ($name in $Environment.Keys) { $info.Environment[$name] = [string]$Environment[$name] }
     foreach ($argument in $Arguments) { $info.ArgumentList.Add($argument) }
     return [Diagnostics.Process]::Start($info)
 }
@@ -360,7 +365,19 @@ try {
     $deploymentLock = [IO.File]::Open((Join-Path $deployDirectory 'local.lock'), [IO.FileMode]::OpenOrCreate, [IO.FileAccess]::ReadWrite, [IO.FileShare]::None)
     $versionFile = Join-Path $AgentHome 'active-version'
     $activeVersion = ([IO.File]::ReadAllText($versionFile)).Trim()
-    Assert-Check 'active-version' ($activeVersion -eq $version) @{ active = $activeVersion; built = $version }
+    $activeVersionNumber = $null
+    $builtVersionNumber = $null
+    $activeVersionValid = [Version]::TryParse($activeVersion, [ref]$activeVersionNumber)
+    $builtVersionValid = [Version]::TryParse($version, [ref]$builtVersionNumber)
+    if (-not $activeVersionValid -or -not $builtVersionValid) {
+        throw "Cannot safely compare installed and working-tree versions: active='$activeVersion' built='$version'"
+    }
+    Assert-Check 'active-version' ($builtVersionNumber -ge $activeVersionNumber) @{ active = $activeVersion; built = $version }
+    $activeAgentExecutable = Join-Path (Join-Path $AgentHome "versions/$activeVersion") 'himind-agent.exe'
+    if (-not (Test-Path -LiteralPath $activeAgentExecutable -PathType Leaf)) {
+        throw "The active Agent binary is missing: $activeAgentExecutable"
+    }
+    $result.previous_active_version = $activeVersion
     $versionDirectory = Join-Path $AgentHome "versions/$version"
     $targets = [ordered]@{
         'himind-agent.exe' = Join-Path $versionDirectory 'himind-agent.exe'
@@ -374,8 +391,9 @@ try {
     $runningPid = Get-ListenerPid $LocalPort
     if ($runningPid) {
         $owner = Get-CimInstance Win32_Process -Filter "ProcessId=$runningPid"
-        Assert-Check 'port-owner' ($owner.ExecutablePath -eq $targets['himind-agent.exe']) $owner.ExecutablePath
+        Assert-Check 'port-owner' ($owner.ExecutablePath -eq $activeAgentExecutable) $owner.ExecutablePath
         if ($before) {
+            Assert-Check 'previous-version' ($before.version -eq $activeVersion -and $before.executable_path -eq $activeAgentExecutable) @{ version = $before.version; path = $before.executable_path }
             Assert-Check 'previous-profile' ($before.profile -eq $AgentProfile) $before.profile
             Assert-Check 'previous-mode' ($before.mode -in @('connected', 'independent')) $before.mode
             $previousMode = [string]$before.mode
@@ -397,6 +415,7 @@ try {
     $result.backups = @($backups)
     $env:HIMIND_AGENT_HOME = $AgentHome
     $env:HIMIND_AGENT_PROFILE = $AgentProfile
+    $installStarted = $true
     Stop-InstalledAgentProcesses
     foreach ($name in $targets.Keys) {
         $target = $targets[$name]
@@ -417,6 +436,7 @@ try {
         Assert-Check ("installed-" + $name) ((Get-BuildFileHash $target) -eq $artifacts[$name].sha256) @{ path = $target; sha256 = (Get-BuildFileHash $target) }
     }
     Set-Content -LiteralPath $versionFile -Value $version -Encoding ASCII -NoNewline
+    $result.active_version = $version
     if ($NoStart) {
         $result.result = 'PASS'
         Write-Host 'Installed without starting the Agent (-NoStart).'
@@ -449,8 +469,11 @@ try {
     # The repository helpers enable StrictMode, where reading an absent property
     # throws. Keep permissive access for protocol payloads only.
     Set-StrictMode -Off
-    # MCP stdio gateway boundary on the freshly installed launcher.
-    $mcp = Invoke-Captured $targets['himind-agent-launcher.exe'] ($common + @('--mcp'))
+    # Exercise the freshly installed versioned companion directly. Existing
+    # external MCP clients may have restarted a singleton service from the
+    # previous version while the Agent was being replaced; that service must
+    # not make this build's stdio identity check report the old server version.
+    $mcp = Invoke-Captured $targets['himind-agent-mcp.exe'] ($common + @('--mcp')) @{ HIMIND_MCP_TRANSPORT = 'direct' }
     $mcpErrors = $mcp.StandardError.ReadToEndAsync()
     $script:rpcId = 0
     function Invoke-Rpc([string]$Method, $Parameters) {
@@ -509,7 +532,7 @@ try {
     Write-Host "Installed and verified $version from $($source.commit.Substring(0,7)). Worker=$($health.dashboard_worker_state)"
 } catch {
     $result.error = $_.Exception.Message
-    if (@($result.backups).Count -and $result.result -eq 'FAILED') {
+    if (($installStarted -or @($result.backups).Count -gt 0) -and $result.result -eq 'FAILED') {
         Write-Warning "Install failed; restoring the previous binaries: $($_.Exception.Message)"
         $rollback = [ordered]@{ attempted = $true; restored = @(); restarted = $false; health = $null; error = $null }
         try {
@@ -519,7 +542,11 @@ try {
                 if ((Get-BuildFileHash $backup.target) -ne (Get-BuildFileHash $backup.backup)) { throw "Restored hash mismatch: $($backup.target)" }
                 $rollback.restored += $backup.name
             }
-            $started = Start-AgentProcess $result.backups[0].target $result.evidence
+            if ($activeVersion) {
+                Set-Content -LiteralPath $versionFile -Value $activeVersion -Encoding ASCII -NoNewline
+                if (([IO.File]::ReadAllText($versionFile)).Trim() -ne $activeVersion) { throw 'Restored active-version mismatch' }
+            }
+            $started = Start-AgentProcess $activeAgentExecutable $result.evidence
             $rollbackHealth = Wait-AgentHealthy 60
             $rollback.restarted = [bool]$rollbackHealth
             $rollback.health = $rollbackHealth
