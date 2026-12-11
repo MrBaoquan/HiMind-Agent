@@ -3955,6 +3955,11 @@ tr:last-child td { border-bottom: 0; }
 .storage-row strong { font-size: 12px; font-weight: 600; }
 .storage-row small { overflow: hidden; color: var(--text-muted); font-size: 11px; text-overflow: ellipsis; white-space: nowrap; }
 .storage-row > span { color: var(--text); font-size: 12px; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.extension-storage-row { align-items: start; }
+.extension-storage-row > div:first-child small { overflow: visible; overflow-wrap: anywhere; white-space: normal; }
+.extension-storage-row > div:last-child { display: flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; }
+.extension-storage-location { min-width: 0; display: flex; flex-wrap: wrap; align-items: baseline; gap: var(--space-2); }
+.extension-storage-location .text-button { flex: 0 0 auto; }
 .storage-cleanup-control { display: flex; align-items: center; justify-content: flex-end; gap: var(--space-2); flex-wrap: wrap; }
 .storage-keep { display: inline-flex; align-items: center; gap: 6px; color: var(--text-muted); font-size: 11px; }
 .storage-keep select { height: var(--control-h); }

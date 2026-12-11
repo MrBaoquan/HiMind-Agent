@@ -2641,6 +2641,8 @@ fn start_child(
     command
         .env_remove(crate::capability::credential_broker::BROKER_URL_ENV)
         .env_remove(crate::capability::credential_broker::BROKER_TOKEN_ENV);
+    plugin::storage::configure_process(&mut command, connector)
+        .map_err(|error| format!("CHANNEL_STREAM_STORAGE: {error}"))?;
     let (send_code, stderr_code) = mpsc::sync_channel(1);
     let mut child = Consumer {
         child: command.spawn()?,

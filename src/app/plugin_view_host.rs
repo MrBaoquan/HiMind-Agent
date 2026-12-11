@@ -852,7 +852,7 @@ mod tests {
         let _restore = Restore(previous);
         std::env::set_var("HIMIND_AGENT_HOME", &root);
         let path = directory.join("plugin.json");
-        let mut manifest = serde_json::json!({"id":"com.test.indexed","name":"indexed","version":"1.0.0","entry":"plugin.exe","runtime":"process-jsonrpc-stdio","permissions":[],"capabilities":[],"contributes":{"views":[{"id":"main","title":"view","entry":"ui/index.html"}]}});
+        let mut manifest = serde_json::json!({"id":"com.test.indexed","name":"indexed","version":"1.0.0","entry":"plugin.exe","runtime":"process-jsonrpc-stdio","storage":"managed-v1","permissions":[],"capabilities":[],"contributes":{"views":[{"id":"main","title":"view","entry":"ui/index.html"}]}});
         std::fs::write(&path, serde_json::to_vec(&manifest).unwrap()).unwrap();
         std::fs::write(directory.join("plugin.exe"), b"not executed").unwrap();
         std::fs::write(directory.join("ui/index.html"), b"fixture").unwrap();

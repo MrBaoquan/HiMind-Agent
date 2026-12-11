@@ -358,7 +358,7 @@ pub(crate) fn test(plugin_id: &str, version: &str) -> Result<PluginDraft, Box<dy
     // Candidate tests use an isolated development registration only for the
     // duration of validation.  Do not leave a stale registry entry after the
     // report has been persisted.
-    let runtime = run_runtime_contract_test(&draft.manifest)?;
+    let runtime = run_runtime_contract_test(&draft.manifest, &root)?;
     let registered_before_cleanup = development_registry_contains(&draft.manifest.id);
     let registration_cleanup =
         crate::capability::plugin::unregister_development_plugin(&draft.manifest.id);
@@ -524,11 +524,19 @@ impl Drop for DevelopmentRegistrySnapshot {
     }
 }
 
-fn run_runtime_contract_test(manifest: &PluginManifest) -> Result<Value, Box<dyn Error>> {
+fn run_runtime_contract_test(
+    manifest: &PluginManifest,
+    package: &Path,
+) -> Result<Value, Box<dyn Error>> {
     if manifest.capabilities.is_empty() {
         return Ok(json!({ "state": "skipped", "reason": "插件未声明 Capability" }));
     }
-    match crate::capability::plugin::probe_plugin_transport(&manifest.id) {
+    let scratch = package.with_file_name(format!("probe-{:016x}", rand::random::<u64>()));
+    let result = crate::capability::plugin::probe_plugin_transport(package, &scratch);
+    if scratch.exists() {
+        fs::remove_dir_all(&scratch)?;
+    }
+    match result {
         Ok(report) => Ok(report),
         Err(error) if is_runtime_transport_failure(&error.to_string()) => Ok(json!({
             "state": "failed",
@@ -1109,7 +1117,7 @@ mod tests {
         fs::write(&distribution_state, b"{\"sentinel\":true}").unwrap();
         let package = root.join("package");
         fs::create_dir_all(package.join("bin")).unwrap();
-        let manifest_text = r#"{"id":"com.himind.activation-test","name":"激活测试插件","author":"测试用户","description":"验证开发版激活","release_notes":"验证激活链路。","version":"1.0.0","entry":"bin/plugin.exe","runtime":"process-jsonrpc-stdio","min_agent_version":"0.3.0","governance":"optional","capabilities":[],"permissions":[],"contributes":{"commands":[],"views":[]}}"#;
+        let manifest_text = r#"{"id":"com.himind.activation-test","name":"激活测试插件","author":"测试用户","description":"验证开发版激活","release_notes":"验证激活链路。","version":"1.0.0","entry":"bin/plugin.exe","runtime":"process-jsonrpc-stdio","storage":"managed-v1","min_agent_version":"0.3.0","governance":"optional","capabilities":[],"permissions":[],"contributes":{"commands":[],"views":[]}}"#;
         fs::write(package.join("plugin.json"), manifest_text).unwrap();
         fs::write(package.join("bin/plugin.exe"), "test-binary").unwrap();
         write_checksums(&package).unwrap();
@@ -1188,7 +1196,7 @@ mod tests {
         .unwrap();
         fs::write(&development_registry, &active_registry).unwrap();
         let package = root.join("candidate.hmpkg");
-        let manifest = r#"{"id":"com.himind.authoring-test","name":"候选测试插件","author":"测试用户","description":"测试插件候选链路","release_notes":"新增候选包保存、测试与修订验证。","version":"1.0.0","entry":"plugin.exe","runtime":"process-jsonrpc-stdio","min_agent_version":"0.3.0","governance":"optional","capabilities":[],"permissions":[],"contributes":{"commands":[],"views":[]}}"#
+        let manifest = r#"{"id":"com.himind.authoring-test","name":"候选测试插件","author":"测试用户","description":"测试插件候选链路","release_notes":"新增候选包保存、测试与修订验证。","version":"1.0.0","entry":"plugin.exe","runtime":"process-jsonrpc-stdio","storage":"managed-v1","min_agent_version":"0.3.0","governance":"optional","capabilities":[],"permissions":[],"contributes":{"commands":[],"views":[]}}"#
             .as_bytes();
         let entry = b"test-binary";
         let checksums = format!(
@@ -1259,7 +1267,7 @@ mod tests {
         env::set_var("HIMIND_PLUGIN_DEVELOPMENT_REGISTRY", &registry);
         env::set_var("HIMIND_EXTENSION_ACTIVATION_STORE", &activation_store);
 
-        let manifest_text = r#"{"id":"com.himind.rollback-test","name":"回滚测试插件","author":"测试用户","description":"验证开发版回滚","release_notes":"验证回滚。","version":"1.0.0","entry":"plugin.exe","runtime":"process-jsonrpc-stdio","min_agent_version":"0.3.0","governance":"optional","capabilities":[],"permissions":[],"contributes":{"commands":[],"views":[]}}"#;
+        let manifest_text = r#"{"id":"com.himind.rollback-test","name":"回滚测试插件","author":"测试用户","description":"验证开发版回滚","release_notes":"验证回滚。","version":"1.0.0","entry":"plugin.exe","runtime":"process-jsonrpc-stdio","storage":"managed-v1","min_agent_version":"0.3.0","governance":"optional","capabilities":[],"permissions":[],"contributes":{"commands":[],"views":[]}}"#;
         let manifest = parse_plugin_manifest(manifest_text).unwrap();
         let store = ActivationStore::new(&activation_store);
         let mut shas = Vec::new();

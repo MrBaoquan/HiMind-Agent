@@ -320,6 +320,7 @@ pub(crate) fn create_plugin(input: &Value) -> Result<Value, Box<dyn Error>> {
         "version": "0.1.0",
         "entry": format!("bin/{name}.exe"),
         "runtime": "process-jsonrpc-stdio",
+        "storage": "managed-v1",
         "platforms": ["windows-x64"],
         "min_agent_version": "0.3.0",
         "governance": "optional",
@@ -612,6 +613,10 @@ mod tests {
         // 用 Agent 自己的校验链确认清单可用（不是只看文件在不在）。
         let content = std::fs::read_to_string(created.join("plugin.json")).unwrap();
         let manifest = crate::capability::plugin::parse_plugin_manifest(&content).unwrap();
+        assert_eq!(
+            manifest.storage,
+            crate::capability::plugin::storage::StorageLayout::ManagedV1
+        );
         crate::capability::plugin::validate_manifest_contributions(&created, &manifest).unwrap();
         assert_eq!(manifest.entry, "bin/demo-tool.exe");
         // 骨架必须真的能构建：模板自带 internal/himindjsonrpc，不依赖外部模块。
@@ -627,6 +632,11 @@ mod tests {
                 String::from_utf8_lossy(&output.stderr)
             );
         }
+        let misplaced = created.join("Cache");
+        std::fs::create_dir(&misplaced).unwrap();
+        let error = crate::capability::plugin::validate_manifest_contributions(&created, &manifest)
+            .unwrap_err();
+        assert!(error.to_string().contains("Cache"));
         let _ = std::fs::remove_dir_all(root);
     }
 

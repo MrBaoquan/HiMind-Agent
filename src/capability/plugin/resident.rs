@@ -58,7 +58,7 @@ pub(super) fn invoke(
     request: Value,
     timeout: Duration,
 ) -> Result<Vec<u8>, Box<dyn Error>> {
-    let identity = identity(plugin)?;
+    let identity = identity(plugin, &request)?;
     let (reply, receive) = mpsc::sync_channel(1);
     let call = Call {
         request,
@@ -224,14 +224,14 @@ impl Session {
         Ok(response)
     }
 }
-fn identity(plugin: &PluginRegistryItem) -> Result<String, Box<dyn Error>> {
+fn identity(plugin: &PluginRegistryItem, request: &Value) -> Result<String, Box<dyn Error>> {
     let mut hash = Sha256::new();
     hash.update(
         crate::store::paths::agent_home()
             .to_string_lossy()
             .as_bytes(),
     );
-    hash.update(plugin_data_dir(&plugin.id).to_string_lossy().as_bytes());
+    hash.update(storage::storage_identity_for_request(plugin, request)?);
     hash.update(serde_json::to_vec(plugin)?);
     hash.update(fs::read(plugin_execution_dir(plugin).join("plugin.json"))?);
     let metadata = fs::metadata(plugin_manifest_entry(plugin)?)?;
@@ -265,7 +265,7 @@ fn run(
                 .plugin(&plugin.id)
                 .filter(|item| item.enabled)
                 .ok_or("resident plugin unavailable")?;
-            if identity(current).map_err(|e| e.to_string())? != frozen {
+            if identity(current, &call.request).map_err(|e| e.to_string())? != frozen {
                 return Err("resident plugin changed; retry authorization".into());
             }
             if Instant::now() >= call.deadline {

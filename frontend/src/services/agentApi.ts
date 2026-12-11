@@ -1519,6 +1519,31 @@ export type AgentStorageEntry = {
     note: string;
 };
 
+export type AgentExtensionStoragePath = {
+    workspace_id: string;
+    path: string;
+};
+
+export type AgentExtensionStorageLocation = {
+    plugin_id: string;
+    plugin_name: string;
+    root: string;
+    data: string;
+    settings_file: string;
+    cache: string;
+    workspaces: string;
+    bytes: number;
+    data_bytes: number;
+    cache_bytes: number;
+    workspace_bytes: number;
+    private_overridden: boolean;
+    cache_overridden: boolean;
+    root_exists: boolean;
+    cache_exists: boolean;
+    workspace_overrides: AgentExtensionStoragePath[];
+    output_overrides: AgentExtensionStoragePath[];
+};
+
 /** 可以清理的一项：预计删除多少目录、释放多少空间。 */
 
 /**
@@ -1764,6 +1789,7 @@ export type AgentStorageReport = {
     other_profiles_bytes: number;
     entries: AgentStorageEntry[];
     cleanup: AgentStorageCleanup[];
+    extension_locations: AgentExtensionStorageLocation[];
     draft_keep: number;
     location: AgentDataLocation;
 };

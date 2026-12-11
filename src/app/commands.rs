@@ -6984,7 +6984,6 @@ pub(crate) fn get_plugin_view_context(window: tauri::Webview) -> Result<serde_js
         return Err("only plugin windows can use this command".to_string());
     }
     let (plugin, definition) = super::plugin_view_host::identity(&window)?;
-    let (plugin_id, view_id) = (plugin.id, definition.id);
     let workspace =
         crate::extension_projects::current_workspace(None).map_err(|error| error.to_string())?;
     let workspace_root = workspace
@@ -6995,14 +6994,23 @@ pub(crate) fn get_plugin_view_context(window: tauri::Webview) -> Result<serde_js
             !crate::extension_workspace::is_agent_managed_path(std::path::Path::new(path))
         })
         .map(str::to_string);
+    let directories = crate::capability::plugin::storage::grants::private_directories(
+        &crate::store::paths::agent_home(),
+        &plugin.id,
+        workspace_root.as_deref().map(std::path::Path::new),
+    )
+    .map_err(|error| error.to_string())?;
+    let (plugin_id, view_id) = (plugin.id, definition.id);
     Ok(serde_json::json!({
         "plugin_id": plugin_id,
         "view_id": view_id,
         // The private data directory belongs to this extension only; the Agent
         // derives it from the plugin id so a view cannot ask for another one.
-        "data_root": crate::capability::plugin::plugin_data_dir(&plugin_id)
-            .to_string_lossy()
-            .to_string(),
+        "data_root": directories.root.to_string_lossy(),
+        "data_dir": directories.data.to_string_lossy(),
+        "settings_file": directories.root.join(crate::capability::plugin::storage::SETTINGS_FILE).to_string_lossy(),
+        "cache_root": directories.cache.to_string_lossy(),
+        "workspace_data_dir": directories.workspace.as_deref().map(|path| path.to_string_lossy()),
         "workspace_root": workspace_root,
         "workspace_source": workspace.get("source").cloned().unwrap_or(serde_json::Value::Null),
         "workspace_bound": workspace.get("bound").cloned().unwrap_or(serde_json::Value::Bool(false)),
@@ -7017,6 +7025,54 @@ pub(crate) fn pick_workspace_directory() -> Result<serde_json::Value, String> {
         .pick_folder()
         .map(|value| value.to_string_lossy().to_string());
     Ok(json!({ "path": path }))
+}
+
+#[tauri::command]
+pub(crate) async fn configure_plugin_storage_directory(
+    window: tauri::Webview,
+    area: crate::capability::plugin::storage::grants::Area,
+    workspace_root: Option<String>,
+    reset: bool,
+) -> Result<serde_json::Value, String> {
+    let (plugin, _) = super::plugin_view_host::identity(&window)?;
+    let workspace = workspace_root.map(PathBuf::from);
+    tauri::async_runtime::spawn_blocking(move || {
+        use crate::capability::plugin::storage::grants::Change;
+        let picked = if reset {
+            None
+        } else {
+            let Some(path) = rfd::FileDialog::new()
+                .set_title(format!("为“{}”选择{}目录", plugin.name, area.label()))
+                .pick_folder()
+            else {
+                return Ok(json!({ "canceled": true }));
+            };
+            Some(path)
+        };
+        let change = Change::new(&plugin.id, area, workspace.as_deref(), picked.as_deref())
+            .map_err(|error| error.to_string())?;
+        change.save().map_err(|error| error.to_string())
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
+#[tauri::command]
+pub(crate) fn resolve_plugin_output_directory(
+    window: tauri::Webview,
+    workspace_root: String,
+    selection: Option<String>,
+    default_directory: String,
+) -> Result<serde_json::Value, String> {
+    let (plugin, _) = super::plugin_view_host::identity(&window)?;
+    let path = crate::capability::plugin::storage::grants::output_directory(
+        &plugin.id,
+        Path::new(&workspace_root),
+        selection.as_deref().map(Path::new),
+        Path::new(&default_directory),
+    )
+    .map_err(|error| error.to_string())?;
+    Ok(json!({ "path": crate::skill::target::display_path(&path) }))
 }
 
 /// Plugin views need deletion guards for their own saved references, but must

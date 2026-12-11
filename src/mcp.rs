@@ -2346,7 +2346,10 @@ mod tests {
                 let mut process = Command::new(binary)
                     .env("HIMIND_CAPABILITY_BROKER_URL", &broker.url)
                     .env("HIMIND_CAPABILITY_BROKER_TOKEN", &broker.token)
-                    .env("HIMIND_PLUGIN_DATA_ROOT", root.join("plugin-data"))
+                    .env(
+                        "HIMIND_PLUGIN_DATA_ROOT",
+                        root.join("extension-data").join("com.test.mcp-plugin"),
+                    )
                     .stdin(std::process::Stdio::piped())
                     .stdout(std::process::Stdio::piped())
                     .stderr(std::process::Stdio::piped())

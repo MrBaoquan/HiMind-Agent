@@ -738,7 +738,7 @@ mod tests {
             let resolver = "proposal-inbox.conversation.context";
             let manifest = json!({
                 "id":plugin_id,"name":"Fixture","version":"1.0.0","entry":"plugin.exe",
-                "runtime":"process-jsonrpc-stdio","permissions":[PERMISSION],
+                "runtime":"process-jsonrpc-stdio","storage":"managed-v1","permissions":[PERMISSION],
                 "capabilities":[{"id":resolver,"risk_level":"read_only"}],
                 "contributes":{"views":[{"id":"main","title":"Fixture","entry":"index.html"}]}
             });

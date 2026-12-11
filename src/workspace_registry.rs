@@ -5,8 +5,9 @@
 //!
 //! ## 为什么在内核而不是插件
 //!
-//! 数据落在 `data/workspace-registry.json`，因为 `plugin-data/` 不进备份包
-//! （`app::backup` 的排除表写着「随插件重装重建」），而 `data/` 才进
+//! 数据落在 `data/workspace-registry.json`，因为它属于 Agent 共享配置；
+//! 拓展自己的运行状态位于 `extension-data/<id>/`，而项目身份表由多个内核能力共同读取。
+//! `data/` 随备份包保留
 //! （ADR 0002）。「一个路径属于哪个项目」是用户的认知而非可重建缓存，
 //! 丢了就是丢了。同一份表还要被 `engineering.workspace.lease.*` 的项目身份
 //! 与工作流的 `workspace_root` 解析消费，跨进程读一份插件私有目录并不现实。

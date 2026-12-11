@@ -262,7 +262,7 @@ mod tests {
         let plugin = root.join("plugins/com.test.snapshot/current");
         fs::create_dir_all(&plugin).unwrap();
         let path = plugin.join("plugin.json");
-        let mut manifest = json!({"id":"com.test.snapshot","name":"snapshot","version":"1.0.0","entry":"plugin.exe","runtime":"process-jsonrpc-stdio","permissions":["aaa"],"capabilities":[{"id":"snapshot.read","risk_level":"read_only","input_schema":{"type":"object"}}]});
+        let mut manifest = json!({"id":"com.test.snapshot","name":"snapshot","version":"1.0.0","entry":"plugin.exe","runtime":"process-jsonrpc-stdio","storage":"managed-v1","permissions":["aaa"],"capabilities":[{"id":"snapshot.read","risk_level":"read_only","input_schema":{"type":"object"}}]});
         fs::write(&path, serde_json::to_vec(&manifest).unwrap()).unwrap();
         fs::write(plugin.join("plugin.exe"), b"fixture").unwrap();
         let first = get().unwrap();

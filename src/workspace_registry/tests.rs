@@ -842,7 +842,7 @@ fn capability_context_reports_unmatched_brief() {
     assert!(brief.contains("不要猜测项目名"), "{brief}");
 }
 
-/// 登记表必须落在 `data/` 下——`plugin-data/` 不进备份包，丢了就是丢了。
+/// 登记表必须落在 Agent 的共享 `data/` 下，不能放进某个拓展的私有目录。
 /// 这条断言钉住「数据位置」这个设计决定本身，而不只是路径字符串。
 #[test]
 fn registry_file_lives_under_data_for_backup_coverage() {
@@ -859,8 +859,8 @@ fn registry_file_lives_under_data_for_backup_coverage() {
         path.display()
     );
     assert!(
-        !components.iter().any(|part| part == "plugin-data"),
-        "登记表不能落在 plugin-data/：{}",
+        !components.iter().any(|part| part == "extension-data"),
+        "登记表不能落在拓展私有目录：{}",
         path.display()
     );
     assert!(path.ends_with("workspace-registry.json"));
