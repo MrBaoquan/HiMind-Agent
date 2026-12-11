@@ -2286,7 +2286,7 @@ mod tests {
             fs::create_dir_all(plugin).unwrap();
             fs::write(
                 plugin.join("plugin.json"),
-                r#"{"id":"com.test.shared","name":"Shared","description":"Shared across workspaces","version":"1.0.0"}"#,
+                r#"{"id":"com.test.shared","name":"Shared","description":"Shared across workspaces","version":"1.0.0","storage":"managed-v1"}"#,
             )
             .unwrap();
         }
@@ -2571,7 +2571,7 @@ mod tests {
         fs::create_dir_all(workflow.join("ui")).unwrap();
         fs::write(
             plugin.join("plugin.json"),
-            r#"{"id":"com.himind.project-test","name":"项目测试插件","description":"测试插件项目识别","version":"0.1.0"}"#,
+            r#"{"id":"com.himind.project-test","name":"项目测试插件","description":"测试插件项目识别","version":"0.1.0","storage":"managed-v1"}"#,
         )
         .unwrap();
         fs::write(
@@ -2656,7 +2656,7 @@ mod tests {
         fs::create_dir_all(&live).unwrap();
         fs::write(
             live.join("plugin.json"),
-            r#"{"id":"com.himind.live","name":"在册插件","description":"仍在清单里","version":"1.0.0"}"#,
+            r#"{"id":"com.himind.live","name":"在册插件","description":"仍在清单里","version":"1.0.0","storage":"managed-v1"}"#,
         )
         .unwrap();
         let workspaces = vec![LocalSourceWorkspace {
@@ -2805,7 +2805,7 @@ mod tests {
         fs::create_dir_all(&source).unwrap();
         fs::write(
             source.join("plugin.json"),
-            r#"{"id":"com.himind.rebind-test","name":"回绑插件","description":"测试回绑","version":"0.1.0"}"#,
+            r#"{"id":"com.himind.rebind-test","name":"回绑插件","description":"测试回绑","version":"0.1.0","storage":"managed-v1"}"#,
         )
         .unwrap();
         let draft = draft_directory("rebind-test");
@@ -2855,7 +2855,7 @@ mod tests {
         fs::create_dir_all(&source).unwrap();
         fs::write(
             source.join("plugin.json"),
-            r#"{"id":"com.himind.declared-test","name":"声明插件","description":"测试声明目录","version":"0.1.0"}"#,
+            r#"{"id":"com.himind.declared-test","name":"声明插件","description":"测试声明目录","version":"0.1.0","storage":"managed-v1"}"#,
         )
         .unwrap();
         let draft = draft_directory("declared-test");
@@ -2901,7 +2901,7 @@ mod tests {
         fs::create_dir_all(&path).unwrap();
         fs::write(
             path.join("plugin.json"),
-            r#"{"id":"com.himind.rebind-test","name":"草稿插件","description":"草稿","version":"0.1.0"}"#,
+            r#"{"id":"com.himind.rebind-test","name":"草稿插件","description":"草稿","version":"0.1.0","storage":"managed-v1"}"#,
         )
         .unwrap();
         path
@@ -3378,7 +3378,7 @@ mod tests {
         fs::write(
             path.join("plugin.json"),
             format!(
-                r#"{{"id":"{extension_id}","name":"多工作区插件","description":"测试多工作区登记","version":"0.1.0"}}"#
+                r#"{{"id":"{extension_id}","name":"多工作区插件","description":"测试多工作区登记","version":"0.1.0","storage":"managed-v1"}}"#
             ),
         )
         .unwrap();

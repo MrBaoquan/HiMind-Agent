@@ -177,7 +177,9 @@ impl Request {
                     .as_deref()
                     .ok_or("SESSION_EXECUTION_ACCESS_UNSUPPORTED")?,
             ))?;
-        } else if matches!(self.operation.as_str(), "create" | "probe") {
+        } else if self.operation == "create"
+            || (self.operation == "probe" && backend == Backend::OpenCode)
+        {
             backend.access(self.execution_access.as_deref())?;
         } else if self.execution_access.is_some() {
             return Err("SESSION_EXECUTION_ACCESS_IMMUTABLE".into());
@@ -2453,7 +2455,20 @@ mod tests {
             let preview: Request =
                 serde_json::from_value(json!({"operation":"probe","execution_access":mode}))
                     .unwrap();
-            assert!(preview.validate_access().is_ok());
+            assert_eq!(
+                preview.validate_access().unwrap_err(),
+                "SESSION_EXECUTION_ACCESS_IMMUTABLE"
+            );
+            if mode == "workspace_write" {
+                assert_eq!(
+                    preview
+                        .validate_access_for(Backend::OpenCode)
+                        .unwrap_err(),
+                    "OPENCODE_WORKSPACE_SANDBOX_UNAVAILABLE"
+                );
+            } else {
+                assert!(preview.validate_access_for(Backend::OpenCode).is_ok());
+            }
             for operation in ["send", "interrupt", "settings", "set_model", "reconcile"] {
                 let request: Request =
                     serde_json::from_value(json!({"operation":operation,"execution_access":mode}))

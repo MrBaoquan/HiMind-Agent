@@ -196,6 +196,7 @@ pub(super) fn project(message: &Value) -> Result<Option<SessionRuntimeEvent>, St
     let mut request_id = None;
     let mut delivery_evidence = None;
     let mut payload_activity_id = None;
+    let mut assistant_phase = None;
     let mut image_count = 0_u64;
     let (kind, identity) = match method {
         "turn/started" => ("turn.started", turn),
@@ -285,13 +286,11 @@ pub(super) fn project(message: &Value) -> Result<Option<SessionRuntimeEvent>, St
                     "message.user"
                 }
                 "agentMessage" if completed => {
-                    if item
-                        .get("phase")
-                        .and_then(Value::as_str)
-                        .is_some_and(|phase| !matches!(phase, "commentary" | "final_answer"))
-                    {
-                        return Ok(None);
-                    }
+                    assistant_phase = match item["phase"].as_str() {
+                        phase @ Some("commentary" | "final_answer") => phase,
+                        Some(_) => return Ok(None),
+                        None => None,
+                    };
                     content = item
                         .get("text")
                         .and_then(Value::as_str)
@@ -350,6 +349,9 @@ pub(super) fn project(message: &Value) -> Result<Option<SessionRuntimeEvent>, St
     };
     let mut payload =
         json!({"content":text(&content,64*1024),"label":text(&label,240),"outcome":outcome});
+    if let Some(phase) = assistant_phase {
+        payload["assistant_phase"] = json!(phase);
+    }
     if kind == "turn.failed" {
         if let Some(diagnostic) = turn_failure(&params["turn"]["error"]) {
             payload["failure"] = diagnostic;
@@ -592,6 +594,18 @@ mod tests {
         let item = json!({"type":"agentMessage","id":"item-1","text":"visible answer","phase":"final_answer","private":"DO_NOT_STORE"});
         let notification = json!({"method":"item/completed","params":{"threadId":"native-1","turnId":"turn-1","item":item,"completedAtMs":1234}});
         let live = project(&notification).unwrap().unwrap();
+        assert_eq!(live.payload["assistant_phase"], "final_answer");
+        let mut legacy = live.clone();
+        legacy
+            .payload
+            .as_object_mut()
+            .unwrap()
+            .remove("assistant_phase");
+        assert!(legacy.matches_replay(&live));
+        assert!(live.matches_replay(&legacy));
+        let mut commentary = live.clone();
+        commentary.payload["assistant_phase"] = json!("commentary");
+        assert!(!live.matches_replay(&commentary));
         let thread = json!({"id":"native-1","turns":[{"id":"turn-1","status":"completed","items":[
             {"type":"reasoning","id":"reason-1","text":"PRIVATE_REASONING"},
             {"type":"commandExecution","id":"cmd-1","command":"PRIVATE_COMMAND","aggregatedOutput":"PRIVATE_OUTPUT","status":"completed","exitCode":0},

@@ -182,7 +182,10 @@ mod tests {
         let version = "codex-cli 0.171.0-alpha.13.2";
         let warning = "WARNING: could not create PATH aliases";
         assert_eq!(reported_cli_version(version), version);
-        assert_eq!(reported_cli_version(&format!("{version}\n{warning}")), version);
+        assert_eq!(
+            reported_cli_version(&format!("{version}\n{warning}")),
+            version
+        );
         assert_eq!(reported_cli_version("v22.18.0"), "v22.18.0");
     }
 }

@@ -126,8 +126,14 @@ pub(super) fn validate_pointer_changes(
     let diff = integration::run(
         repository,
         &[
-            "diff-tree", "-r", "--raw", "--no-renames", "--ignore-submodules=none",
-            "-z", base, commit,
+            "diff-tree",
+            "-r",
+            "--raw",
+            "--no-renames",
+            "--ignore-submodules=none",
+            "-z",
+            base,
+            commit,
         ],
         8 * 1024 * 1024,
     )?;
@@ -138,7 +144,9 @@ pub(super) fn validate_pointer_changes(
     let mut remap = false;
     let mut entries = diff.bytes.split(|byte| *byte == 0);
     while let Some(header) = entries.next().filter(|header| !header.is_empty()) {
-        let path = entries.next().ok_or("PROJECT_GIT_SUBMODULE_INDEX_CONFLICT")?;
+        let path = entries
+            .next()
+            .ok_or("PROJECT_GIT_SUBMODULE_INDEX_CONFLICT")?;
         let mut modes = header.split(|byte| *byte == b' ');
         changed_links |= modes.next() == Some(b":160000") || modes.next() == Some(b"160000");
         remap |= path == b".gitmodules";
@@ -515,18 +523,33 @@ mod tests {
         git(&parent, &["update-index", "--add", "--cacheinfo", &pointer]);
         git(&parent, &["commit", "-m", "add dependency"]);
         let reviewed = integration::oid(&path, &["rev-parse", "HEAD"]).unwrap();
-        git(&parent, &["config", "--file", ".gitmodules", "submodule.dependency.url",
-            "https://github.com/fixture/different.git"]);
+        git(
+            &parent,
+            &[
+                "config",
+                "--file",
+                ".gitmodules",
+                "submodule.dependency.url",
+                "https://github.com/fixture/different.git",
+            ],
+        );
         git(&parent, &["add", ".gitmodules"]);
         git(&parent, &["commit", "-m", "remap dependency"]);
         let latest = integration::oid(&path, &["rev-parse", "HEAD"]).unwrap();
         let observation = observation_path("project", &path);
-        save(&observation, &BTreeMap::from([("deps/modules".into(), Observation {
-            head: base.clone(),
-            remote_tip: base.clone(),
-            repository: "fixture/approved".into(),
-            state: "verified".into(),
-        })])).unwrap();
+        save(
+            &observation,
+            &BTreeMap::from([(
+                "deps/modules".into(),
+                Observation {
+                    head: base.clone(),
+                    remote_tip: base.clone(),
+                    repository: "fixture/approved".into(),
+                    state: "verified".into(),
+                },
+            )]),
+        )
+        .unwrap();
         validate_parent_commit("project", &path, &base, &reviewed).unwrap();
         assert_eq!(
             validate_parent_commit("project", &path, &base, &latest).unwrap_err(),

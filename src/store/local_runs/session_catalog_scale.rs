@@ -102,12 +102,18 @@ fn native_catalog_scale() {
                 let elapsed = start.elapsed().as_secs_f64() * 1000.0;
                 assert_eq!(result["total"], 25);
                 assert_eq!(result["states"][0]["session"]["session_id"], active_id);
-                assert_eq!(result["states"][0]["turn_state"]["active_turn"], "status-turn");
+                assert_eq!(
+                    result["states"][0]["turn_state"]["active_turn"],
+                    "status-turn"
+                );
                 if sample > 0 {
                     samples.push(elapsed);
                 }
             }
-            println!("{}", json!({"sessions":size,"case":"work_status","historical_turns":status_history,"ms":samples}));
+            println!(
+                "{}",
+                json!({"sessions":size,"case":"work_status","historical_turns":status_history,"ms":samples})
+            );
             continue;
         }
         for (name, offset, query) in [
@@ -197,7 +203,14 @@ fn native_catalog_scale() {
                 let start = Instant::now();
                 let rows = ledger
                     .visit_session_catalog(
-                        usize::MAX, 0, None, None, None, Some(false), false, None,
+                        usize::MAX,
+                        0,
+                        None,
+                        None,
+                        None,
+                        Some(false),
+                        false,
+                        None,
                         |_, _| Ok(()),
                     )
                     .unwrap();

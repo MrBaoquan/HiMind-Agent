@@ -154,6 +154,23 @@ impl Drop for RunRecoveryLease<'_> {
     }
 }
 
+pub(crate) struct CapabilityRunLease {
+    ledger: LocalRunLedger,
+    run_id: String,
+    owner: String,
+}
+
+impl Drop for CapabilityRunLease {
+    fn drop(&mut self) {
+        if let Err(error) = self.ledger.release_run_lease(&self.run_id, &self.owner) {
+            eprintln!(
+                "capability run lease release failed for {}: {error}",
+                self.run_id
+            );
+        }
+    }
+}
+
 pub(crate) fn new_run_lease_owner() -> String {
     format!(
         "workflow-pid-{}-{:032x}",
@@ -598,13 +615,22 @@ impl LocalRunLedger {
         &self,
         interaction: &InteractionEnvelope,
     ) -> Result<bool, Box<dyn Error>> {
-        interaction.validate().map_err(std::io::Error::other)?;
-        let payload = serde_json::to_string(interaction)?;
         let mut connection = self.connection()?;
         // Parallel runners create distinct interactions in the same ledger.
         // Reserve the writer before reading identity, avoiding an un-retryable
         // deferred read-to-write upgrade when another runner commits first.
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let recorded = Self::record_interaction_in(&transaction, interaction)?;
+        transaction.commit()?;
+        Ok(recorded)
+    }
+
+    fn record_interaction_in(
+        transaction: &Transaction<'_>,
+        interaction: &InteractionEnvelope,
+    ) -> Result<bool, Box<dyn Error>> {
+        interaction.validate().map_err(std::io::Error::other)?;
+        let payload = serde_json::to_string(interaction)?;
 
         let existing: Option<(String, String)> = transaction
             .query_row(
@@ -622,7 +648,6 @@ impl LocalRunLedger {
                 )
                 .into());
             }
-            transaction.commit()?;
             return Ok(false);
         }
 
@@ -665,12 +690,107 @@ impl LocalRunLedger {
                 interaction.created_at,
             ],
         )?;
-        transaction.commit()?;
         Ok(true)
+    }
+
+    pub(crate) fn workflow_launch_receipt(
+        &self,
+        interaction_id: &str,
+        fingerprint: &str,
+    ) -> Result<Option<LocalRun>, Box<dyn Error>> {
+        Self::workflow_launch_receipt_on(&self.connection()?, interaction_id, fingerprint)
+    }
+
+    fn workflow_launch_receipt_on(
+        connection: &Connection,
+        interaction_id: &str,
+        fingerprint: &str,
+    ) -> Result<Option<LocalRun>, Box<dyn Error>> {
+        let saved: Option<(String, Option<String>)> = connection
+            .query_row(
+                "SELECT i.payload_json, r.payload_json FROM local_interactions i
+                 LEFT JOIN local_runs r ON r.run_id = 'workflow_run_' || i.correlation_id
+                    AND r.interaction_id = i.interaction_id
+                 WHERE i.interaction_id = ?1",
+                [interaction_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?;
+        let Some((interaction, run)) = saved else {
+            return Ok(None);
+        };
+        let interaction = InteractionEnvelope::decode_persisted(&interaction)?;
+        if interaction.policy_context["workflow_launch_fingerprint"].as_str() != Some(fingerprint) {
+            return Err("WORKFLOW_LAUNCH_REQUEST_CONFLICT".into());
+        }
+        let run = run.ok_or("WORKFLOW_LAUNCH_RECEIPT_INCOMPLETE")?;
+        Ok(Some(LocalRun::decode_persisted(&run)?))
+    }
+
+    pub(crate) fn record_workflow_launch(
+        &self,
+        interaction: &InteractionEnvelope,
+        run: &LocalRun,
+        fingerprint: &str,
+    ) -> Result<(LocalRun, bool), Box<dyn Error>> {
+        let mut connection = self.connection()?;
+        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let recorded = Self::workflow_launch_receipt_on(
+            &transaction,
+            &interaction.interaction_id,
+            fingerprint,
+        )?;
+        if let Some(existing) = recorded {
+            return Ok((existing, false));
+        }
+        Self::record_interaction_in(&transaction, interaction)?;
+        Self::save_run_in(&transaction, run, false)?;
+        transaction.commit()?;
+        Ok((run.clone(), true))
     }
 
     pub(crate) fn save_run(&self, run: &LocalRun) -> Result<bool, Box<dyn Error>> {
         self.save_run_with_channel_recorder(run, false)
+    }
+
+    /// Publish the initial audit and its process-owned lease atomically. A
+    /// concurrent stale-run sweep must never see an unclaimed live invocation.
+    pub(crate) fn begin_leased_capability_run(
+        &self,
+        interaction: &InteractionEnvelope,
+        run: &LocalRun,
+        started: &RuntimeEvent,
+    ) -> Result<CapabilityRunLease, Box<dyn Error>> {
+        if interaction.source == InteractionSource::Channel
+            || run.source == InteractionSource::Channel
+        {
+            return Err("channel capability audit uses its own admission".into());
+        }
+        let owner = new_run_lease_owner();
+        let mut connection = self.connection()?;
+        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        Self::record_interaction_in(&transaction, interaction)?;
+        if !Self::save_run_in(&transaction, run, false)? {
+            return Err("capability run already exists".into());
+        }
+        Self::append_event_in(&transaction, started)?;
+        let now = unix_now_i64();
+        transaction.execute(
+            "INSERT INTO local_run_leases(run_id, owner, expires_at, heartbeat_at)
+             VALUES (?1, ?2, ?3, ?4)",
+            params![
+                run.run_id,
+                owner,
+                now.saturating_add(RUN_LEASE_TTL_SECONDS as i64),
+                now
+            ],
+        )?;
+        transaction.commit()?;
+        Ok(CapabilityRunLease {
+            ledger: self.clone(),
+            run_id: run.run_id.clone(),
+            owner,
+        })
     }
 
     /// Only the local capability recorder can finish its admitted channel audit.

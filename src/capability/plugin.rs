@@ -17,6 +17,7 @@ pub(crate) mod performance;
 pub(crate) mod registry_snapshot;
 mod resident;
 pub(crate) mod scheduler;
+pub(crate) mod storage;
 pub(crate) use registry_snapshot::get as registry_snapshot;
 
 static REQUEST_SEQUENCE: AtomicU64 = AtomicU64::new(1);
@@ -30,9 +31,10 @@ const PLUGIN_TIMEOUT: Duration = Duration::from_secs(30);
 ///
 /// 这里刻意给得比"业务上想内联多少"更宽：合法能力（例如把产物 base64 内联给插件自己的
 /// 预览界面）本来就可能是几 MB。1 MiB 会把这种正常调用判成插件故障，进而阻塞全部依赖者。
-/// 默认 16 MiB，并可用 `HIMIND_AGENT_MAX_PLUGIN_RESPONSE_BYTES` 覆盖；真正的超大传输应
-/// 由能力改成分页或返回引用，而不是继续抬高上限。
+/// 默认 16 MiB，部署覆盖仅影响插件进程的响应读取。
 const DEFAULT_MAX_PLUGIN_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
+// Covers a 64 MiB legacy inline file after Base64 plus envelope overhead.
+const HARD_MAX_PLUGIN_RESPONSE_BYTES: usize = 96 * 1024 * 1024;
 const MAX_PLUGIN_REQUEST_BYTES: usize = 8 * 1024 * 1024;
 const MAX_PLUGIN_STDERR_BYTES: usize = 64 * 1024;
 const PLUGIN_EXIT_GRACE_PERIOD: Duration = Duration::from_secs(2);
@@ -93,7 +95,7 @@ impl std::fmt::Display for PluginInvocationError {
                 limit,
             } => write!(
                 formatter,
-                "plugin {plugin} 的 {capability} 响应超过单条上限：已读到 {observed_bytes} 字节，上限 {limit} 字节。该能力应改为分页或返回引用（可用 HIMIND_AGENT_MAX_PLUGIN_RESPONSE_BYTES 调整上限）。"
+                "plugin {plugin} 的 {capability} 响应超过单条上限：已读到 {observed_bytes} 字节，上限 {limit} 字节。请分页读取或使用产物引用。"
             ),
         }
     }
@@ -103,11 +105,16 @@ impl std::error::Error for PluginInvocationError {}
 
 /// 单条插件响应的实际上限，允许用环境变量覆盖以便排障。
 fn max_plugin_response_bytes() -> usize {
-    std::env::var("HIMIND_AGENT_MAX_PLUGIN_RESPONSE_BYTES")
-        .ok()
+    let configured = env::var("HIMIND_AGENT_MAX_PLUGIN_RESPONSE_BYTES").ok();
+    parse_plugin_response_limit(configured.as_deref())
+}
+
+fn parse_plugin_response_limit(configured: Option<&str>) -> usize {
+    configured
         .and_then(|value| value.trim().parse::<usize>().ok())
         .filter(|value| *value > 0)
         .unwrap_or(DEFAULT_MAX_PLUGIN_RESPONSE_BYTES)
+        .min(HARD_MAX_PLUGIN_RESPONSE_BYTES)
 }
 const PLUGIN_FAILURE_THRESHOLD: u32 = 3;
 
@@ -339,6 +346,7 @@ pub(crate) struct PluginManifest {
     pub entry: String,
     #[serde(default)]
     pub runtime: String,
+    pub storage: storage::StorageLayout,
     #[serde(default)]
     pub min_agent_version: String,
     #[serde(default)]
@@ -1393,7 +1401,7 @@ fn builtin_plugin_items() -> Vec<PluginRegistryItem> {
             "统一发现、校验和管理版本化资源；由消费工具解释模板和执行渲染。",
             &["asset.pack.list", "asset.pack.search", "asset.pack.describe", "asset.pack.versions", "asset.pack.read", "asset.pack.resolve", "asset.pack.validate", "asset.pack.candidate.test", "asset.pack.package", "asset.pack.install", "asset.pack.uninstall", "asset.pack.catalog.list", "asset.pack.catalog.install"], &[],
         ),
-        // 工作区登记表：数据落 data/ 而不是 plugin-data/，因为后者不进备份包。
+        // 工作区登记表：共享项目身份落在 Agent 的 data/，不是任何单个拓展的私有目录。
         // 能力全部由内核实现，与扩展开发工具同一形态。
         builtin_plugin(
             "com.himind.workspace-registry",
@@ -2018,11 +2026,14 @@ pub(crate) fn invoke_plugin_capability(
 /// 候选包的运行时契约探针：只验证「能启动、能读一行 JSON、能写一行 JSON」，
 /// 不执行任何声明能力。构建流水线不应因为某个能力会访问网络、跑 30 秒任务或
 /// 修改用户数据而被卡住；这些属于能力测试，不是打包前置条件。
-pub(crate) fn probe_plugin_transport(plugin_id: &str) -> Result<Value, Box<dyn Error>> {
-    let plugin = scan_plugins()?
-        .into_iter()
-        .find(|item| item.id == plugin_id && item.enabled)
-        .ok_or_else(|| format!("plugin not found or unavailable: {plugin_id}"))?;
+pub(crate) fn probe_plugin_transport(
+    package: &std::path::Path,
+    probe_home: &std::path::Path,
+) -> Result<Value, Box<dyn Error>> {
+    let plugin = read_plugin_item(package.to_path_buf(), true);
+    if !plugin.enabled {
+        return Err(format!("plugin not found or unavailable: {}", plugin.id).into());
+    }
     let capability = PluginCapabilityManifest {
         id: "__himind.contract.probe".to_string(),
         description: "候选包传输契约探针".to_string(),
@@ -2042,6 +2053,7 @@ pub(crate) fn probe_plugin_transport(plugin_id: &str) -> Result<Value, Box<dyn E
         None,
         &[],
         Duration::from_secs(30),
+        Some(probe_home),
     );
     let latency_ms = started.elapsed().as_millis();
     match outcome {
@@ -2169,6 +2181,7 @@ pub(crate) fn invoke_plugin_capability_checked(
         trusted_dashboard_url,
         extra_env,
         timeout,
+        None,
     );
     trace.mark("process");
     let health_root = plugin_health_root(
@@ -2215,6 +2228,7 @@ pub(crate) fn invoke_credential_import_handler(
         None,
         &[],
         Duration::from_secs(15),
+        None,
     )
 }
 
@@ -2246,6 +2260,7 @@ fn invoke_plugin_process(
     trusted_dashboard_url: Option<&str>,
     extra_env: &[(String, String)],
     timeout: Duration,
+    probe_home: Option<&std::path::Path>,
 ) -> Result<Value, Box<dyn Error>> {
     let mut trace = performance::Trace::new("plugin.process", &plugin.id, capability_id);
     let deadline = Instant::now() + scheduler::remaining(timeout)?;
@@ -2315,7 +2330,6 @@ fn invoke_plugin_process(
 
     let mut command = crate::runtime::process::hidden_command(entry);
     command
-        .current_dir(plugin_execution_dir(&plugin))
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -2349,23 +2363,17 @@ fn invoke_plugin_process(
             .env("HIMIND_CONTROL_PLANE_URL", url)
             .env("HIMIND_DASHBOARD_URL", url);
     }
-    // Extensions own their runtime state. The Agent only guarantees a stable,
-    // writable directory that survives upgrades, so an extension UI can read the
-    // same data the workflow produced without the workflow carrying storage policy.
-    let data_dir = plugin_data_dir(&plugin.id);
-    if let Err(error) = fs::create_dir_all(&data_dir) {
-        return Err(format!(
-            "failed to prepare plugin data directory for {}: {error}",
-            plugin.id
-        )
-        .into());
-    }
-    command.env("HIMIND_PLUGIN_DATA_ROOT", &data_dir);
     // 环境声明由宿主解析后注入绝对路径；插件只消费，不自己收录或持久化路径。
     // 没有声明时这里什么都不做，也不产生探测开销。
     for (key, value) in crate::environment::plugin_environment(&plugin.environment) {
         command.env(key, value);
     }
+    storage::configure_process_at(&mut command, plugin, &input, probe_home).map_err(|error| {
+        format!(
+            "failed to prepare data directory for {}: {error}",
+            plugin.id
+        )
+    })?;
     // 媒体预览由 Agent 统一提供 Range 端点；插件进程是短生命周期，不能自己常驻
     // 回环服务。票据用每台 Agent 独立的密钥签发，插件只拿到 URL。
     if let Some(base) = crate::app::media_stream::base_url() {
@@ -2375,7 +2383,7 @@ fn invoke_plugin_process(
         );
     }
     trace.mark("prepare");
-    let response_bytes = if resident::eligible(plugin, capability)? {
+    let response_bytes = if probe_home.is_none() && resident::eligible(plugin, capability)? {
         if broker_session.is_some()
             || extra_env
                 .iter()
@@ -2812,45 +2820,6 @@ pub(crate) fn plugin_content_dir(plugin: &PluginRegistryItem) -> PathBuf {
     root
 }
 
-/// Returns the private, per-plugin data directory.
-///
-/// Extensions own their runtime state (archives, caches, indexes) and the Agent
-/// only guarantees a stable, writable location that survives plugin upgrades and
-/// rollbacks. The path is derived from the plugin id instead of the manifest, so
-/// a plugin can never declare itself into another extension's directory.
-pub(crate) fn plugin_data_dir(plugin_id: &str) -> PathBuf {
-    let safe_id = if is_safe_resource_segment(plugin_id) {
-        plugin_id.to_string()
-    } else {
-        let sanitized: String = plugin_id
-            .chars()
-            .map(|character| {
-                if character.is_ascii_alphanumeric() || matches!(character, '.' | '-' | '_') {
-                    character
-                } else {
-                    '_'
-                }
-            })
-            .collect();
-        // 清洗解决不了 `..`、以点号结尾这类名字（点号本来就在字符集里），
-        // 它们拼进路径会被文件系统解释成别的目录，所以再加一个固定前缀。
-        if crate::path_guard::is_safe_dir_name(&sanitized) {
-            sanitized
-        } else {
-            format!("plugin-{}", sanitized.trim_end_matches(['.', ' ']))
-        }
-    };
-    if let Some(root) = env::var_os("HIMIND_PLUGIN_DATA_ROOT") {
-        let root = PathBuf::from(root);
-        if !root.as_os_str().is_empty() {
-            return root.join(&safe_id);
-        }
-    }
-    crate::store::paths::agent_home()
-        .join("plugin-data")
-        .join(safe_id)
-}
-
 pub(crate) fn validate_manifest_contributions(
     plugin_path: &std::path::Path,
     manifest: &PluginManifest,
@@ -2864,9 +2833,10 @@ pub(crate) fn validate_manifest_contributions(
         }
     };
     let root = execution_dir.canonicalize()?;
-    if !is_safe_resource_segment(&manifest.id) {
+    if !storage::valid_id(&manifest.id) {
         return Err(format!("invalid plugin id: {}", manifest.id).into());
     }
+    storage::validate_package(&root)?;
     // 版本号会被拼成 `versions/<版本>`。它不参与任何"用户可见的名字"，却直接
     // 决定安装落点，所以必须和 ID 用同一把尺子量。
     validate_plugin_version(&manifest.version)?;
@@ -3308,6 +3278,26 @@ fn default_view_icon() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn plugin_response_limit_keeps_independent_default_and_hard_cap() {
+        for value in [None, Some("0"), Some("-1"), Some("invalid")] {
+            assert_eq!(
+                parse_plugin_response_limit(value),
+                DEFAULT_MAX_PLUGIN_RESPONSE_BYTES
+            );
+        }
+        assert_eq!(
+            parse_plugin_response_limit(Some(" 12582912 ")),
+            12 * 1024 * 1024
+        );
+        let too_large = usize::MAX.to_string();
+        assert_eq!(
+            parse_plugin_response_limit(Some(&too_large)),
+            HARD_MAX_PLUGIN_RESPONSE_BYTES
+        );
+    }
+
     #[test]
     fn managed_observation_requires_exact_readonly_watch_opt_in() {
         let options = json!({"managed_observations":["test.job.watch","test.write"]});
@@ -3489,10 +3479,20 @@ mod tests {
     }
 
     #[test]
+    fn plugin_manifest_requires_managed_storage_layout() {
+        let manifest = r#"{
+            "id":"com.test.storage","name":"Storage","version":"1.0.0",
+            "runtime":"process-jsonrpc-stdio","entry":"plugin.exe"
+        }"#;
+        let error = parse_plugin_manifest(manifest).unwrap_err();
+        assert!(error.to_string().contains("storage"));
+    }
+
+    #[test]
     fn package_role_defaults_to_extension_and_accepts_application() {
         let base = r#"{
             "id":"com.test.role","name":"Role","version":"1.0.0",
-            "runtime":"process-jsonrpc-stdio","entry":"plugin.exe"
+            "runtime":"process-jsonrpc-stdio","storage":"managed-v1","entry":"plugin.exe"
         }"#;
         let manifest = parse_plugin_manifest(base).unwrap();
         assert_eq!(manifest.package_role, "extension");
@@ -3509,7 +3509,7 @@ mod tests {
     fn package_role_rejects_unknown_values() {
         let invalid = r#"{
             "id":"com.test.role","name":"Role","version":"1.0.0",
-            "runtime":"process-jsonrpc-stdio","entry":"plugin.exe",
+            "runtime":"process-jsonrpc-stdio","storage":"managed-v1","entry":"plugin.exe",
             "package_role":"media"
         }"#;
         let error = parse_plugin_manifest(invalid).unwrap_err();
@@ -3613,33 +3613,12 @@ mod tests {
     }
 
     #[test]
-    fn plugin_data_directory_is_derived_from_the_plugin_id() {
-        let root = std::env::temp_dir().join(format!("agent-plugin-data-{}", next_request_id()));
-        let previous = env::var_os("HIMIND_PLUGIN_DATA_ROOT");
-        env::set_var("HIMIND_PLUGIN_DATA_ROOT", &root);
-
-        let path = plugin_data_dir("com.himind.tech-radar");
-        assert_eq!(path, root.join("com.himind.tech-radar"));
-        // A hostile or legacy manifest id must not escape the plugin data root.
-        let escaped = plugin_data_dir("../../production");
-        assert!(escaped.starts_with(&root));
-        assert_eq!(
-            escaped.file_name().and_then(|value| value.to_str()),
-            Some(".._.._production")
-        );
-
-        match previous {
-            Some(value) => env::set_var("HIMIND_PLUGIN_DATA_ROOT", value),
-            None => env::remove_var("HIMIND_PLUGIN_DATA_ROOT"),
-        }
-    }
-
-    #[test]
     fn capability_naming_gate_uses_the_plugin_namespace_and_adr_0119_rules() {
         let manifest: PluginManifest = serde_json::from_value(serde_json::json!({
             "id": "com.himind.work-log",
             "name": "工时日志工具",
             "version": "1.0.0",
+            "storage": "managed-v1",
             "capabilities": [
                 { "id": "work-log.project.path.map" },
                 { "id": "work-log.project.mapPath" },
@@ -3678,6 +3657,7 @@ mod tests {
             "id": "com.himind.image-optimizer",
             "name": "图片优化工具",
             "version": "1.0.0",
+            "storage": "managed-v1",
             "capability_namespace": "image-optimizer",
             "capabilities": [{ "id": "image-optimizer.optimize" }]
         }))
@@ -3689,6 +3669,7 @@ mod tests {
             "id": "com.himind.extension-development-tools",
             "name": "扩展开发工具",
             "version": "1.0.0",
+            "storage": "managed-v1",
             "capabilities": [{ "id": "extension.plugin.validate" }]
         }))
         .unwrap();
@@ -3703,6 +3684,7 @@ mod tests {
             "id": "com.himind.wechat-miniprogram-tools",
             "name": "微信小程序工具",
             "version": "1.0.0",
+            "storage": "managed-v1",
             "capability_namespace": "wechat.miniprogram",
             "capabilities": [
                 { "id": "wechat.miniprogram.code.upload" },
@@ -3729,6 +3711,7 @@ mod tests {
             "id": "com.himind.work-log",
             "name": "工时日志工具",
             "version": "1.0.0",
+            "storage": "managed-v1",
             "capability_namespace": "work-log",
             "capabilities": [{ "id": "media.image.generate" }]
         }))
@@ -3744,6 +3727,7 @@ mod tests {
             "id": "com.himind.work-log",
             "name": "工时日志工具",
             "version": "1.0.0",
+            "storage": "managed-v1",
             "capabilities": [
                 { "id": "work-log.entry.list" },
                 { "id": "work-log.entry.list" },
@@ -3787,6 +3771,7 @@ mod tests {
             "id": "com.himind.work-log",
             "name": "工时日志工具",
             "version": "1.0.0",
+            "storage": "managed-v1",
             "capabilities": [{ "id": "work-log.entry.upsert" }]
         }))
         .unwrap();
@@ -3843,7 +3828,7 @@ mod tests {
         fs::create_dir_all(&root).unwrap();
         fs::write(
             root.join("plugin.json"),
-            r#"{"id":"com.himind.release-notes-test","name":"更新说明测试","version":"1.2.3","release_notes":"新增本机详情更新说明。"}"#,
+            r#"{"id":"com.himind.release-notes-test","name":"更新说明测试","version":"1.2.3","storage":"managed-v1","release_notes":"新增本机详情更新说明。"}"#,
         )
         .unwrap();
 
@@ -3957,6 +3942,7 @@ mod tests {
             "id":"com.himind.mixed-test",
             "name":"混合能力测试",
             "version":"1.0.0",
+            "storage":"managed-v1",
             "permissions":["network.dashboard.public"],
             "capabilities":[
                 {"id":"mixed.inspect","availability":"local"},
@@ -3975,6 +3961,7 @@ mod tests {
             "id":"com.himind.short-video-test",
             "name":"短视频测试",
             "version":"1.0.0",
+            "storage":"managed-v1",
             "capabilities":[{"id":"short.video.project.create","availability":"local"}]
         }"#,
         )
@@ -3986,6 +3973,7 @@ mod tests {
             "id":"com.himind.short-video-dashboard-test",
             "name":"短视频测试",
             "version":"1.0.0",
+            "storage":"managed-v1",
             "capabilities":[{"id":"short.video.project.create","availability":"control_plane"}]
         }"#,
         )
@@ -3997,6 +3985,7 @@ mod tests {
             "id":"com.himind.short-video-permission-test",
             "name":"短视频测试",
             "version":"1.0.0",
+            "storage":"managed-v1",
             "permissions":["network.dashboard.public"],
             "capabilities":[{"id":"short.video.project.create","availability":"local"}]
         }"#,
@@ -4012,6 +4001,7 @@ mod tests {
             "id":"com.himind.dashboard-test",
             "name":"控制面能力测试",
             "version":"1.0.0",
+            "storage":"managed-v1",
             "permissions":["network.dashboard.public"],
             "capabilities":[{"id":"dashboard.read","availability":"control_plane"}]
         }"#,
@@ -4033,7 +4023,7 @@ mod tests {
                 "id":"com.himind.dashboard-environment-test",
                 "name":"控制面环境测试",
                 "version":"1.0.0",
-                "runtime":"process-jsonrpc-stdio",
+                "runtime":"process-jsonrpc-stdio","storage":"managed-v1",
                 "permissions":["network.dashboard.public"],
                 "capabilities":[
                     {"id":"distribution.resolve","availability":"control_plane"},
@@ -4261,6 +4251,7 @@ mod tests {
                 "id":"com.himind.legacy-view",
                 "name":"旧版视图插件",
                 "version":"1.0.0",
+                "storage":"managed-v1",
                 "contributes": {
                     "views": [{
                         "id":"legacy.main",
@@ -4287,6 +4278,7 @@ mod tests {
                 "id":"com.himind.hidden-view",
                 "name":"隐藏快捷入口插件",
                 "version":"1.0.0",
+                "storage":"managed-v1",
                 "contributes": {
                     "views": [{
                         "id":"hidden.main",
@@ -4327,6 +4319,7 @@ mod tests {
             version: "1.0.0".to_string(),
             entry: "plugin.exe".to_string(),
             runtime: "process-jsonrpc-stdio".to_string(),
+            storage: storage::StorageLayout::ManagedV1,
             min_agent_version: String::new(),
             categories: Vec::new(),
             governance: "optional".to_string(),
@@ -4409,6 +4402,7 @@ mod tests {
             version: "1.0.0".to_string(),
             entry: "plugin.exe".to_string(),
             runtime: "process-jsonrpc-stdio".to_string(),
+            storage: storage::StorageLayout::ManagedV1,
             min_agent_version: String::new(),
             categories: Vec::new(),
             governance: "optional".to_string(),
@@ -4494,6 +4488,7 @@ mod tests {
             version: "1.0.0".to_string(),
             entry: "plugin.exe".to_string(),
             runtime: "process-jsonrpc-stdio".to_string(),
+            storage: storage::StorageLayout::ManagedV1,
             min_agent_version: String::new(),
             categories: Vec::new(),
             governance: "optional".to_string(),
@@ -4544,6 +4539,7 @@ mod tests {
             version: "1.0.0".to_string(),
             entry: "plugin.exe".to_string(),
             runtime: "process-jsonrpc-stdio".to_string(),
+            storage: storage::StorageLayout::ManagedV1,
             min_agent_version: String::new(),
             categories: Vec::new(),
             governance: "optional".to_string(),
@@ -4599,6 +4595,7 @@ mod tests {
             version: "1.0.0".to_string(),
             entry: "plugin.exe".to_string(),
             runtime: "process-jsonrpc-stdio".to_string(),
+            storage: storage::StorageLayout::ManagedV1,
             min_agent_version: String::new(),
             categories: Vec::new(),
             governance: "optional".to_string(),
@@ -4702,7 +4699,7 @@ mod tests {
         fs::write(project.join("bin/demo.exe"), "test executable").unwrap();
         fs::write(
             project.join("plugin.json"),
-            r#"{"id":"demo.development","name":"Demo","version":"1.0.0","runtime":"process-jsonrpc-stdio","entry":"bin/demo.exe"}"#,
+            r#"{"id":"demo.development","name":"Demo","version":"1.0.0","runtime":"process-jsonrpc-stdio","storage":"managed-v1","entry":"bin/demo.exe"}"#,
         )
         .unwrap();
 
@@ -4736,7 +4733,7 @@ mod tests {
                 fs::write(
                     project.join("plugin.json"),
                     format!(
-                        r#"{{"id":"demo.concurrent.{index}","name":"Demo {index}","version":"1.0.0","runtime":"process-jsonrpc-stdio","entry":"bin/demo.exe"}}"#
+                        r#"{{"id":"demo.concurrent.{index}","name":"Demo {index}","version":"1.0.0","runtime":"process-jsonrpc-stdio","storage":"managed-v1","entry":"bin/demo.exe"}}"#
                     ),
                 )
                 .unwrap();
@@ -4779,7 +4776,7 @@ mod tests {
         fs::create_dir_all(&project).unwrap();
         fs::write(
             project.join("plugin.json"),
-            r#"{"id":"demo.unbuilt","name":"Demo","version":"1.0.0","runtime":"process-jsonrpc-stdio","entry":"bin/missing.exe"}"#,
+            r#"{"id":"demo.unbuilt","name":"Demo","version":"1.0.0","runtime":"process-jsonrpc-stdio","storage":"managed-v1","entry":"bin/missing.exe"}"#,
         )
         .unwrap();
         assert!(register_development_plugin_at(&project, &registry).is_err());
@@ -4787,7 +4784,7 @@ mod tests {
         fs::write(root.join("outside.exe"), "test executable").unwrap();
         fs::write(
             project.join("plugin.json"),
-            r#"{"id":"demo.escape","name":"Demo","version":"1.0.0","runtime":"process-jsonrpc-stdio","entry":"../outside.exe"}"#,
+            r#"{"id":"demo.escape","name":"Demo","version":"1.0.0","runtime":"process-jsonrpc-stdio","storage":"managed-v1","entry":"../outside.exe"}"#,
         )
         .unwrap();
         assert!(register_development_plugin_at(&project, &registry).is_err());
@@ -4806,7 +4803,7 @@ mod tests {
             fs::write(
                 dir.join("plugin.json"),
                 format!(
-                    r#"{{"id":"demo.merge","name":"Demo","version":"{version}","runtime":"process-jsonrpc-stdio","entry":"bin/demo.exe"}}"#
+                    r#"{{"id":"demo.merge","name":"Demo","version":"{version}","runtime":"process-jsonrpc-stdio","storage":"managed-v1","entry":"bin/demo.exe"}}"#
                 ),
             )
             .unwrap();
@@ -4877,7 +4874,7 @@ mod tests {
             fs::write(
                 dir.join("plugin.json"),
                 format!(
-                    r#"{{"id":"demo.explicit-lower","name":"Demo","version":"{version}","runtime":"process-jsonrpc-stdio","entry":"bin/demo.exe"}}"#
+                    r#"{{"id":"demo.explicit-lower","name":"Demo","version":"{version}","runtime":"process-jsonrpc-stdio","storage":"managed-v1","entry":"bin/demo.exe"}}"#
                 ),
             )
             .unwrap();
@@ -4912,7 +4909,7 @@ mod tests {
             fs::write(dir.join("bin/demo.exe"), "test executable").unwrap();
             fs::write(
                 dir.join("plugin.json"),
-                r#"{"id":"demo.explicit","name":"Demo","version":"1.0.0","runtime":"process-jsonrpc-stdio","entry":"bin/demo.exe"}"#,
+                r#"{"id":"demo.explicit","name":"Demo","version":"1.0.0","runtime":"process-jsonrpc-stdio","storage":"managed-v1","entry":"bin/demo.exe"}"#,
             )
             .unwrap();
         };
@@ -5128,7 +5125,7 @@ mod view_external_capability_tests {
         fs::write(plugin.join("current/ui/index.html"), "<html></html>").unwrap();
         fs::write(plugin.join("current/plugin.exe"), "fixture never executed").unwrap();
         fs::write(plugin.join("current/plugin.json"), serde_json::to_vec(&serde_json::json!({
-            "id":"com.test.ai-assets","name":"服务选择测试","author":"测试","description":"仅测试宿主资源","release_notes":"验证资源","version":"1.0.0","entry":"plugin.exe","runtime":"process-jsonrpc-stdio","capabilities":[],"permissions":[],
+            "id":"com.test.ai-assets","name":"服务选择测试","author":"测试","description":"仅测试宿主资源","release_notes":"验证资源","version":"1.0.0","entry":"plugin.exe","runtime":"process-jsonrpc-stdio","storage":"managed-v1","capabilities":[],"permissions":[],
             "contributes":{"views":[{"id":"main","title":"测试","entry":"ui/index.html","external_capabilities":["media.provider.catalog","media.route.plan"]}]}
         })).unwrap()).unwrap();
         let url = url::Url::parse(
@@ -5327,7 +5324,7 @@ mod view_external_capability_tests {
         ));
         fs::create_dir(&root).unwrap();
         let mut manifest: PluginManifest = serde_json::from_value(json!({
-            "id":"com.test.dependency-limit", "name":"Dependency limit", "version":"1.0.0"
+            "id":"com.test.dependency-limit", "name":"Dependency limit", "version":"1.0.0", "storage":"managed-v1"
         }))
         .unwrap();
         manifest.capability_dependencies = (0..64)
@@ -5359,6 +5356,7 @@ mod view_external_capability_tests {
             "id":"com.test.legacy",
             "name":"Legacy",
             "version":"1.0.0",
+            "storage":"managed-v1",
             "credentials":[{"id":"demo.api","fields":["api_key"]}]
         }))
         .unwrap();
@@ -5369,6 +5367,7 @@ mod view_external_capability_tests {
             "id":"com.test.typed",
             "name":"Typed",
             "version":"1.0.0",
+            "storage":"managed-v1",
             "credentials":[{"id":"demo.account","kind":"userpass","fields":[
                 {"key":"username","label":"账号","type":"text","secret":false,"required":true},
                 {"key":"password","label":"密码","type":"password","secret":true,"required":true}
@@ -5386,13 +5385,13 @@ mod view_external_capability_tests {
     #[test]
     fn plugin_icon_is_optional_and_package_local() {
         let valid = parse_plugin_manifest(
-            r#"{"id":"com.test.icon","name":"Icon plugin","version":"1.0.0","icon":"assets/icon.webp"}"#,
+            r#"{"id":"com.test.icon","name":"Icon plugin","version":"1.0.0","storage":"managed-v1","icon":"assets/icon.webp"}"#,
         )
         .unwrap();
         assert_eq!(valid.icon, "assets/icon.webp");
         for invalid in ["../icon.png", "C:/icon.png", "assets/icon.svg"] {
             let content = format!(
-                r#"{{"id":"com.test.icon","name":"Icon plugin","version":"1.0.0","icon":"{invalid}"}}"#
+                r#"{{"id":"com.test.icon","name":"Icon plugin","version":"1.0.0","storage":"managed-v1","icon":"{invalid}"}}"#
             );
             assert!(parse_plugin_manifest(&content).is_err(), "{invalid}");
         }

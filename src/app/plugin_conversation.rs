@@ -738,7 +738,7 @@ mod tests {
             let resolver = "proposal-inbox.conversation.context";
             let manifest = json!({
                 "id":plugin_id,"name":"Fixture","version":"1.0.0","entry":"plugin.exe",
-                "runtime":"process-jsonrpc-stdio","permissions":[PERMISSION],
+                "runtime":"process-jsonrpc-stdio","storage":"managed-v1","permissions":[PERMISSION],
                 "capabilities":[{"id":resolver,"risk_level":"read_only"}],
                 "contributes":{"views":[{"id":"main","title":"Fixture","entry":"index.html"}]}
             });
@@ -957,6 +957,79 @@ mod tests {
         let result = ledger.session_turn_result(&reference, "target").unwrap();
         assert_eq!(result["state"], "completed");
         assert_eq!(result["text"], "proposal");
+        let append = |sequence, turn: &str, kind: &str, payload| {
+            ledger
+                .append_session_event(&SessionRuntimeEvent {
+                    runtime_provider: reference.runtime_provider.clone(),
+                    provider_session_id: reference.provider_session_id.clone(),
+                    provider_event_id: format!("test-{sequence}"),
+                    provider_sequence: Some(sequence),
+                    turn_id: Some(turn.into()),
+                    event_type: kind.into(),
+                    occurred_at_ms: None,
+                    payload,
+                })
+                .unwrap()
+                .unwrap()
+        };
+        let comment = append(
+            5,
+            "recovered",
+            "message.assistant",
+            json!({"content":"still working"}),
+        );
+        let replay = append(
+            5,
+            "recovered",
+            "message.assistant",
+            json!({"content":"still working","assistant_phase":"commentary"}),
+        );
+        assert_eq!(comment.sequence, replay.sequence);
+        append(
+            6,
+            "recovered",
+            "turn.completed",
+            json!({"outcome":"succeeded"}),
+        );
+        append(
+            7,
+            "other",
+            "message.assistant",
+            json!({"content":"another turn","assistant_phase":"final_answer"}),
+        );
+        let reopened = crate::store::local_runs::LocalRunLedger::new(root.join("ledger.sqlite3"));
+        let awaiting_answer = reopened
+            .session_turn_result(&reference, "recovered")
+            .unwrap();
+        assert_eq!(awaiting_answer["state"], "completed");
+        assert_eq!(awaiting_answer["text"], "");
+        append(
+            8,
+            "recovered",
+            "message.assistant",
+            json!({"content":"recovered proposal","assistant_phase":"final_answer"}),
+        );
+        append(
+            9,
+            "recovered",
+            "message.assistant",
+            json!({"content":"late progress","assistant_phase":"commentary"}),
+        );
+        append(10, "failed", "turn.failed", json!({"outcome":"failed"}));
+        append(
+            11,
+            "failed",
+            "message.assistant",
+            json!({"content":"stale answer","assistant_phase":"final_answer"}),
+        );
+        let recovered = reopened
+            .session_turn_result(&reference, "recovered")
+            .unwrap();
+        assert_eq!(recovered["state"], "completed");
+        assert_eq!(recovered["text"], "recovered proposal");
+        let failed = reopened.session_turn_result(&reference, "failed").unwrap();
+        assert_eq!(failed["state"], "failed");
+        assert_eq!(failed["text"], "");
         std::fs::remove_dir_all(root).unwrap();
     }
 

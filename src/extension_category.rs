@@ -186,7 +186,7 @@ mod tests {
         // plugin.json 的 categories 必须被 manifest 解析保留，否则本地插件
         // 目录项拿不到显式分类，只能退回推断。
         let manifest = crate::capability::plugin::parse_plugin_manifest(
-            r#"{"id":"com.example.demo","name":"示例插件","version":"1.0.0","categories":["visual-design"],"capabilities":[]}"#,
+            r#"{"id":"com.example.demo","name":"示例插件","version":"1.0.0","storage":"managed-v1","categories":["visual-design"],"capabilities":[]}"#,
         )
         .expect("plugin manifest fixture");
         assert_eq!(manifest.categories, vec!["visual-design"]);

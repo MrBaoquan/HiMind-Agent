@@ -5681,7 +5681,7 @@ mod tests {
         std::fs::write(package.join("assets/icon.png"), png_bytes(128, 128)).unwrap();
         std::fs::write(
             package.join("plugin.json"),
-            r#"{"id":"com.himind.icon-catalog","name":"Icon catalog","author":"Tester","version":"1.0.0","icon":"assets/icon.png"}"#,
+            r#"{"id":"com.himind.icon-catalog","name":"Icon catalog","author":"Tester","version":"1.0.0","storage":"managed-v1","icon":"assets/icon.png"}"#,
         )
         .unwrap();
         let source = ExtensionSourceConfig {
@@ -6163,7 +6163,7 @@ mod tests {
         .unwrap();
         fs::write(
             root.join("plugins/demo/plugin.json"),
-            r#"{"id":"com.himind.demo","name":"演示","description":"测试","version":"1.0.0","min_agent_version":"0.3.0","capabilities":[],"permissions":[]}"#,
+            r#"{"id":"com.himind.demo","name":"演示","description":"测试","version":"1.0.0","storage":"managed-v1","min_agent_version":"0.3.0","capabilities":[],"permissions":[]}"#,
         )
         .unwrap();
     }

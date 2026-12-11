@@ -505,6 +505,7 @@ fn plugin_usable() -> bool {
 fn validate_plugin_path(path: &Path) -> Result<(), Box<dyn Error>> {
     if path.is_dir() {
         let manifest = read_plugin_manifest(path)?;
+        crate::capability::plugin::storage::validate_package(path)?;
         crate::capability::plugin::validate_manifest_contributions(path, &manifest)?;
         if manifest.runtime != "process-jsonrpc-stdio" {
             return Err(format!("unsupported plugin runtime: {}", manifest.runtime).into());
@@ -518,6 +519,7 @@ fn validate_plugin_path(path: &Path) -> Result<(), Box<dyn Error>> {
     let content = entry_text(&entries, "plugin.json")?;
     let manifest = crate::capability::plugin::parse_plugin_manifest(content)?;
     for name in entries.keys() {
+        crate::capability::plugin::storage::validate_package_entry(name)?;
         // checksums.sha256 是打包时自己生成的清单，不算「非载荷文件」。
         if name != "plugin.json" && name != "checksums.sha256" && !plugin_payload_path(name) {
             return Err(format!("插件包包含非载荷文件: {name}").into());
@@ -548,6 +550,7 @@ fn plugin_build(input: &Value) -> Result<Value, Box<dyn Error>> {
         return Err(format!("插件构建需要目录: {}", display(&path)).into());
     }
     let manifest = read_plugin_manifest(&path)?;
+    crate::capability::plugin::validate_manifest_contributions(&path, &manifest)?;
     let entry = manifest.entry.trim().to_string();
     if entry.is_empty() {
         return Err("plugin entry is required".into());
@@ -895,7 +898,7 @@ mod tests {
     fn plugin_fixture(root: &Path) {
         write(
             &root.join("plugin.json"),
-            r#"{"id":"com.test.fixture","name":"测试插件","version":"1.0.0","release_notes":"初始版本。","runtime":"process-jsonrpc-stdio","entry":"bin/fixture.exe","capabilities":[]}"#,
+            r#"{"id":"com.test.fixture","name":"测试插件","version":"1.0.0","release_notes":"初始版本。","runtime":"process-jsonrpc-stdio","storage":"managed-v1","entry":"bin/fixture.exe","capabilities":[]}"#,
         );
         fs::create_dir_all(root.join("bin")).unwrap();
         fs::write(root.join("bin").join("fixture.exe"), [0, 159, 146, 150]).unwrap();

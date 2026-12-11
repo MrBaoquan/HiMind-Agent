@@ -148,6 +148,18 @@ export function StoragePage() {
     }
   }
 
+  async function openStoragePath(path: string) {
+    setBusy('open-storage-path');
+    setFeedback('');
+    try {
+      await agentApi.openFolder(path);
+    } catch (error) {
+      setFeedback(`无法打开目录：${failureText(error)}`);
+    } finally {
+      setBusy('');
+    }
+  }
+
   async function dismissResult() {
     setBusy('dismiss');
     try {
@@ -297,6 +309,47 @@ export function StoragePage() {
           </div>
         ))}
       </div>
+    </section>
+
+    <section className="card settings-section">
+      <div className="card-header">拓展数据位置</div>
+      <div className="card-body">
+        <small>拓展数据目录与自选位置。</small>
+      </div>
+      {report.extension_locations.length ? <div className="storage-breakdown">
+        {report.extension_locations.map(extension => {
+          const hasOverrides = extension.private_overridden || extension.cache_overridden
+            || extension.workspace_overrides.length > 0 || extension.output_overrides.length > 0;
+          return <article className="storage-row extension-storage-row" key={extension.plugin_id}>
+            <div>
+              <strong>{extension.plugin_name}</strong>
+              <small>{extension.plugin_id}</small>
+              <small title={extension.root}>数据根{extension.private_overridden ? ' · 已更改' : ''} · {extension.root} · {formatBytes(extension.bytes)}</small>
+              <small title={extension.settings_file}>设置文件 · {extension.settings_file}</small>
+              <small title={extension.data}>持久数据 · {extension.data} · {formatBytes(extension.data_bytes)}</small>
+              <small title={extension.cache}>缓存{extension.cache_overridden ? ' · 已更改' : ''} · {extension.cache} · {formatBytes(extension.cache_bytes)}</small>
+              <small title={extension.workspaces}>工作区数据 · {extension.workspaces} · {formatBytes(extension.workspace_bytes)}</small>
+              {extension.workspace_overrides.map(item => <div className="extension-storage-location" key={`workspace:${item.workspace_id}`}>
+                <small title={item.path}>工作区覆盖 · {item.workspace_id} · {item.path}</small>
+                <button type="button" className="text-button" disabled={Boolean(busy)} onClick={() => void openStoragePath(item.path)}>打开位置</button>
+              </div>)}
+              {extension.output_overrides.map(item => <div className="extension-storage-location" key={`output:${item.workspace_id}`}>
+                <small title={item.path}>输出覆盖 · {item.workspace_id} · {item.path}</small>
+                <button type="button" className="text-button" disabled={Boolean(busy)} onClick={() => void openStoragePath(item.path)}>打开位置</button>
+              </div>)}
+            </div>
+            <div className="actions-row">
+              <Pill kind={hasOverrides ? 'warn' : 'neutral'}>{hasOverrides ? '有自选位置' : '默认位置'}</Pill>
+              <button type="button" className="btn" disabled={Boolean(busy) || !extension.root_exists} onClick={() => void openStoragePath(extension.root)}>
+                <FolderOpen size={15} />打开数据根
+              </button>
+              {extension.cache_overridden ? <button type="button" className="btn" disabled={Boolean(busy) || !extension.cache_exists} onClick={() => void openStoragePath(extension.cache)}>
+                <FolderOpen size={15} />打开缓存
+              </button> : null}
+            </div>
+          </article>;
+        })}
+      </div> : <div className="card-body"><small>还没有已登记的本机插件。</small></div>}
     </section>
 
     <section className="card settings-section">

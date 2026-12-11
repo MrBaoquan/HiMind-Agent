@@ -535,8 +535,12 @@ pub(crate) fn write_frame<T: Serialize, W: Write>(
     value: &T,
 ) -> Result<(), Box<dyn Error>> {
     let mut frame = serde_json::to_vec(value)?;
-    if frame.len() > MAX_IPC_FRAME_BYTES {
-        return Err(format!("IPC frame exceeds {MAX_IPC_FRAME_BYTES} bytes").into());
+    let framed_len = frame.len().saturating_add(1);
+    if framed_len > MAX_IPC_FRAME_BYTES {
+        return Err(format!(
+            "IPC frame size {framed_len} bytes exceeds limit {MAX_IPC_FRAME_BYTES} bytes"
+        )
+        .into());
     }
     frame.push(b'\n');
     writer.write_all(&frame)?;
@@ -688,6 +692,40 @@ fn atomic_write(path: &Path, content: &[u8]) -> std::io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn write_frame_counts_the_line_terminator_in_its_size_limit() {
+        let empty = ServiceFrame::Close {
+            session_id: String::new(),
+        };
+        let fixed_bytes = serde_json::to_vec(&empty).unwrap().len();
+        let exact_session_id_bytes = MAX_IPC_FRAME_BYTES - fixed_bytes - 1;
+        let exact = ServiceFrame::Close {
+            session_id: "x".repeat(exact_session_id_bytes),
+        };
+        assert_eq!(
+            serde_json::to_vec(&exact).unwrap().len() + 1,
+            MAX_IPC_FRAME_BYTES
+        );
+
+        let mut exact_frame = Vec::new();
+        write_frame(&mut exact_frame, &exact).expect("frame at the limit should fit");
+        assert_eq!(exact_frame.len(), MAX_IPC_FRAME_BYTES);
+
+        let over_limit = ServiceFrame::Close {
+            session_id: "x".repeat(exact_session_id_bytes + 1),
+        };
+        let error = write_frame(&mut Vec::new(), &over_limit)
+            .unwrap_err()
+            .to_string();
+        assert_eq!(
+            error,
+            format!(
+                "IPC frame size {} bytes exceeds limit {MAX_IPC_FRAME_BYTES} bytes",
+                MAX_IPC_FRAME_BYTES + 1
+            )
+        );
+    }
 
     fn temp_runtime_dir(label: &str) -> PathBuf {
         let nonce = SystemTime::now()

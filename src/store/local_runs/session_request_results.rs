@@ -111,13 +111,24 @@ impl LocalRunLedger {
             .as_ref()
             .map(|(sequence, _)| *sequence)
             .unwrap_or(i64::MAX as u64);
+        let codex = reference.runtime_provider == crate::runtime::PROVIDER_CODEX;
+        let allow_late_final = codex
+            && terminal.as_ref().is_some_and(|(_, payload)| {
+                serde_json::from_str::<Value>(payload)
+                    .is_ok_and(|event| event["event_type"] == "turn.completed")
+            });
+        // The ledger sequence is arrival order. Codex history can supply the
+        // exact turn's final answer after its completion event is already saved.
         let answer: Option<String> = transaction
             .query_row(
                 "SELECT payload_json FROM managed_session_events WHERE session_id=?1
-             AND json_extract(payload_json,'$.turn_id')=?2 AND sequence<=?3
+             AND json_extract(payload_json,'$.turn_id')=?2
              AND json_extract(payload_json,'$.event_type')='message.assistant'
-             ORDER BY sequence DESC LIMIT 1",
-                params![reference.session_id, turn, through],
+             AND (?4=0 OR COALESCE(json_extract(payload_json,'$.payload.assistant_phase'),'')!='commentary')
+             AND (sequence<=?3 OR (?5 AND json_extract(payload_json,'$.payload.assistant_phase')='final_answer'))
+             ORDER BY CASE WHEN ?4 AND json_extract(payload_json,'$.payload.assistant_phase')='final_answer'
+                      THEN 1 ELSE 0 END DESC, sequence DESC LIMIT 1",
+                params![reference.session_id, turn, through, codex, allow_late_final],
                 |row| row.get(0),
             )
             .optional()?;

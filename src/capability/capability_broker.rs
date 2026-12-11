@@ -14,6 +14,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use crate::capability::plugin::external_capability_matches;
+use crate::capability::types::next_request_id;
 
 pub(crate) const BROKER_URL_ENV: &str = "HIMIND_CAPABILITY_BROKER_URL";
 pub(crate) const BROKER_TOKEN_ENV: &str = "HIMIND_CAPABILITY_BROKER_TOKEN";
@@ -50,11 +51,12 @@ impl ApprovedWrite {
 }
 
 pub(crate) type Dispatcher =
-    Arc<dyn Fn(&str, Value) -> Result<Value, String> + Send + Sync + 'static>;
+    Arc<dyn Fn(&str, Value, &str) -> Result<Value, String> + Send + Sync + 'static>;
 
 struct SessionState {
     plugin_id: String,
     parent_capability: String,
+    parent_request_id: String,
     token: String,
     deadline: Instant,
     dependencies: Vec<String>,
@@ -86,11 +88,22 @@ fn random_token() -> String {
     base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes)
 }
 
-fn record_audit(plugin_id: &str, parent: &str, child: &str, result: &str, reason: &str) {
+fn record_audit(
+    session: &SessionState,
+    call_id: &str,
+    child: &str,
+    result: &str,
+    reason: &str,
+    elapsed_ms: u128,
+) {
     crate::app::crash::record_event(
         "info",
         &format!(
-            "plugin capability broker: plugin={plugin_id} parent={parent} child={child} result={result} reason={reason}"
+            "plugin capability broker: plugin={} parent_request_id={} call_id={} parent={} child={child} result={result} reason={reason} elapsed_ms={elapsed_ms}",
+            session.plugin_id,
+            session.parent_request_id,
+            call_id,
+            session.parent_capability,
         ),
     );
 }
@@ -99,6 +112,7 @@ impl CapabilityBrokerSession {
     pub(crate) fn start(
         plugin_id: &str,
         parent_capability: &str,
+        parent_request_id: &str,
         dependencies: &[String],
         capability_chain: Vec<String>,
         timeout: Duration,
@@ -114,6 +128,7 @@ impl CapabilityBrokerSession {
         let session = Arc::new(SessionState {
             plugin_id: plugin_id.to_string(),
             parent_capability: parent_capability.to_string(),
+            parent_request_id: parent_request_id.to_string(),
             token: token.clone(),
             deadline: Instant::now() + timeout.min(Duration::from_secs(600)),
             dependencies: dependencies.to_vec(),
@@ -162,19 +177,22 @@ impl CapabilityBrokerSession {
 }
 
 fn handle_connection(mut stream: TcpStream, session: &SessionState) -> Result<(), Box<dyn Error>> {
+    let request_started = Instant::now();
+    let call_id = next_request_id();
     let (method, path, authorization, body) = read_http_request(&mut stream)?;
     if Instant::now() > session.deadline {
         record_audit(
-            &session.plugin_id,
-            &session.parent_capability,
+            session,
+            &call_id,
             "",
             "denied",
             "session_expired",
+            request_started.elapsed().as_millis(),
         );
         let _ = write_json(
             stream,
             401,
-            json!({"error":"capability_broker_session_expired"}),
+            json!({"error":"capability_broker_session_expired","request_id":call_id}),
         );
         return Ok(());
     }
@@ -184,16 +202,17 @@ fn handle_connection(mut stream: TcpStream, session: &SessionState) -> Result<()
     }
     if authorization.as_deref() != Some(format!("Bearer {}", session.token).as_str()) {
         record_audit(
-            &session.plugin_id,
-            &session.parent_capability,
+            session,
+            &call_id,
             "",
             "denied",
             "invalid_token",
+            request_started.elapsed().as_millis(),
         );
         let _ = write_json(
             stream,
             401,
-            json!({"error":"invalid_capability_broker_token"}),
+            json!({"error":"invalid_capability_broker_token","request_id":call_id}),
         );
         return Ok(());
     }
@@ -204,7 +223,11 @@ fn handle_connection(mut stream: TcpStream, session: &SessionState) -> Result<()
         .unwrap_or_default()
         .trim();
     if capability.is_empty() {
-        let _ = write_json(stream, 400, json!({"error":"capability_required"}));
+        let _ = write_json(
+            stream,
+            400,
+            json!({"error":"capability_required","request_id":call_id}),
+        );
         return Ok(());
     }
     if !session
@@ -213,13 +236,18 @@ fn handle_connection(mut stream: TcpStream, session: &SessionState) -> Result<()
         .any(|pattern| external_capability_matches(pattern, capability))
     {
         record_audit(
-            &session.plugin_id,
-            &session.parent_capability,
+            session,
+            &call_id,
             capability,
             "denied",
             "undeclared_capability",
+            request_started.elapsed().as_millis(),
         );
-        let _ = write_json(stream, 403, json!({"error":"undeclared_capability"}));
+        let _ = write_json(
+            stream,
+            403,
+            json!({"error":"undeclared_capability","request_id":call_id}),
+        );
         return Ok(());
     }
     if session
@@ -228,60 +256,88 @@ fn handle_connection(mut stream: TcpStream, session: &SessionState) -> Result<()
         .any(|item| item == capability)
     {
         record_audit(
-            &session.plugin_id,
-            &session.parent_capability,
+            session,
+            &call_id,
             capability,
             "denied",
             "capability_cycle",
+            request_started.elapsed().as_millis(),
         );
-        let _ = write_json(stream, 403, json!({"error":"capability_cycle"}));
+        let _ = write_json(
+            stream,
+            403,
+            json!({"error":"capability_cycle","request_id":call_id}),
+        );
         return Ok(());
     }
     if session.capability_chain.len() >= MAX_CHAIN_DEPTH {
         record_audit(
-            &session.plugin_id,
-            &session.parent_capability,
+            session,
+            &call_id,
             capability,
             "denied",
             "capability_depth_exceeded",
+            request_started.elapsed().as_millis(),
         );
-        let _ = write_json(stream, 403, json!({"error":"capability_depth_exceeded"}));
+        let _ = write_json(
+            stream,
+            403,
+            json!({"error":"capability_depth_exceeded","request_id":call_id}),
+        );
         return Ok(());
     }
     let input = parsed.get("input").cloned().unwrap_or_else(|| json!({}));
-    match (session.dispatch)(capability, input) {
+    let dispatch_started = Instant::now();
+    match (session.dispatch)(capability, input, &call_id) {
         Ok(result) => {
-            record_audit(
-                &session.plugin_id,
-                &session.parent_capability,
-                capability,
-                "allowed",
-                "",
-            );
-            let response = json!({"capability": capability, "result": result});
+            let response =
+                json!({"capability": capability, "request_id": call_id, "result": result});
             let bytes = serde_json::to_vec(&response)?;
             if bytes.len() > MAX_RESPONSE_BYTES {
+                record_audit(
+                    session,
+                    &call_id,
+                    capability,
+                    "failed",
+                    "response_too_large",
+                    dispatch_started.elapsed().as_millis(),
+                );
                 let _ = write_json(
                     stream,
                     500,
-                    json!({"error":"capability_response_too_large"}),
+                    json!({"error":"capability_response_too_large","request_id":call_id}),
                 );
             } else {
+                record_audit(
+                    session,
+                    &call_id,
+                    capability,
+                    "allowed",
+                    "",
+                    dispatch_started.elapsed().as_millis(),
+                );
                 let _ = write_json(stream, 200, response);
             }
         }
         Err(message) => {
             record_audit(
-                &session.plugin_id,
-                &session.parent_capability,
+                session,
+                &call_id,
                 capability,
                 "failed",
                 "dispatch_error",
+                dispatch_started.elapsed().as_millis(),
             );
+            let message = message.chars().take(4096).collect::<String>();
             let _ = write_json(
                 stream,
                 409,
-                json!({"error":"capability_failed","message":message.chars().take(4096).collect::<String>()}),
+                json!({
+                    "error":"capability_failed",
+                    "code":"dispatch_error",
+                    "request_id":call_id,
+                    "message":format!("{message} (request_id={call_id})")
+                }),
             );
         }
     }
@@ -419,21 +475,20 @@ mod tests {
             options,
             Arc::new(Mutex::new(crate::store::types::LocalWorkerStatus::default())),
         );
-        let dispatch: Dispatcher = Arc::new(move |capability, input| {
+        let dispatch: Dispatcher = Arc::new(move |capability, input, call_id| {
+            let mut context = crate::capability::types::InvocationContext::new(
+                crate::capability::types::InvocationSource::Plugin,
+                "plugin:ai-test",
+            );
+            context.request_id = format!("parent-test:{call_id}");
             gateway
-                .invoke(
-                    &crate::capability::types::InvocationContext::new(
-                        crate::capability::types::InvocationSource::Plugin,
-                        "plugin:ai-test",
-                    ),
-                    capability,
-                    input,
-                )
+                .invoke(&context, capability, input)
                 .map_err(|error| error.to_string())
         });
         let session = CapabilityBrokerSession::start(
             "com.test.ai-selection",
             "visual.fixture",
+            "parent-test",
             &["media.route.plan".into(), "media.provider.catalog".into()],
             vec!["visual.fixture".into()],
             Duration::from_secs(30),
@@ -447,6 +502,9 @@ mod tests {
             json!({"capability":"media.route.plan","input":{"capability":"media.image.generate","selection":{"mode":"agent_default"}}}),
         );
         assert_eq!(status, 200, "{body}");
+        assert!(body["request_id"]
+            .as_str()
+            .is_some_and(|id| id.starts_with("inv_")));
         assert_eq!(body["result"]["billable"], false);
         let (status, body) = post(
             &session.url,
@@ -477,18 +535,19 @@ mod tests {
 
     #[test]
     fn broker_allows_declared_and_rejects_undeclared_or_cycles() {
-        let seen = Arc::new(Mutex::new(Vec::<String>::new()));
+        let seen = Arc::new(Mutex::new(Vec::<(String, String)>::new()));
         let seen_for_dispatch = Arc::clone(&seen);
-        let dispatch: Dispatcher = Arc::new(move |capability, input| {
+        let dispatch: Dispatcher = Arc::new(move |capability, input, call_id| {
             seen_for_dispatch
                 .lock()
                 .unwrap()
-                .push(capability.to_string());
+                .push((capability.to_string(), call_id.to_string()));
             Ok(json!({"echo": input, "capability": capability}))
         });
         let session = CapabilityBrokerSession::start(
             "com.test.plugin",
             "audio.speech",
+            "parent-audio-test",
             &["media.audio.speech".to_string()],
             vec!["audio.speech".to_string()],
             Duration::from_secs(30),
@@ -504,6 +563,8 @@ mod tests {
         );
         assert_eq!(status, 200, "{body}");
         assert_eq!(body["result"]["echo"]["text"], "hello");
+        let first_call = seen.lock().unwrap()[0].1.clone();
+        assert_eq!(body["request_id"], first_call);
         assert_eq!(seen.lock().unwrap().len(), 1);
 
         let (status, body) = post(
@@ -517,7 +578,7 @@ mod tests {
 
     #[test]
     fn broker_accepts_large_model_payloads_within_local_http_limit() {
-        let dispatch: Dispatcher = Arc::new(|_, input| {
+        let dispatch: Dispatcher = Arc::new(|_, input, _| {
             Ok(
                 json!({"accepted": true, "bytes": input["prompt"].as_str().map(str::len).unwrap_or(0)}),
             )
@@ -525,6 +586,7 @@ mod tests {
         let session = CapabilityBrokerSession::start(
             "com.test.plugin",
             "creative.ai-draft.plan",
+            "parent-creative-test",
             &["media.text.generate".to_string()],
             vec!["creative.ai-draft.plan".to_string()],
             Duration::from_secs(30),
@@ -541,12 +603,60 @@ mod tests {
         assert_eq!(body["result"]["accepted"], true);
         assert_eq!(body["result"]["bytes"], 128 * 1024);
     }
+
+    #[test]
+    fn broker_dispatch_failures_include_unique_correlation_ids() {
+        let seen = Arc::new(Mutex::new(Vec::<String>::new()));
+        let seen_for_dispatch = Arc::clone(&seen);
+        let dispatch: Dispatcher = Arc::new(move |_, _, call_id| {
+            seen_for_dispatch.lock().unwrap().push(call_id.to_string());
+            Err("downstream capability unavailable".into())
+        });
+        let session = CapabilityBrokerSession::start(
+            "com.test.plugin",
+            "artifact.register",
+            "parent-artifact-register",
+            &["media-library.asset.get".into()],
+            vec!["artifact.register".into()],
+            Duration::from_secs(30),
+            dispatch,
+        )
+        .unwrap()
+        .unwrap();
+
+        let request = json!({
+            "capability":"media-library.asset.get",
+            "input":{"asset_id":"asset-test"}
+        });
+        let (status, first) = post(&session.url, &session.token, request.clone());
+        let (repeated_status, repeated) = post(&session.url, &session.token, request);
+
+        assert_eq!(status, 409, "{first}");
+        assert_eq!(repeated_status, 409, "{repeated}");
+        assert_eq!(first["code"], "dispatch_error");
+        assert_eq!(first["error"], "capability_failed");
+        let first_request_id = first["request_id"].as_str().unwrap();
+        assert_eq!(
+            first["message"].as_str().unwrap(),
+            format!("downstream capability unavailable (request_id={first_request_id})")
+        );
+        assert_ne!(first["request_id"], repeated["request_id"]);
+        assert_eq!(
+            *seen.lock().unwrap(),
+            vec![
+                first["request_id"].as_str().unwrap().to_string(),
+                repeated["request_id"].as_str().unwrap().to_string(),
+            ]
+        );
+    }
+
     #[test]
     fn broker_rejects_capability_cycles() {
-        let dispatch: Dispatcher = Arc::new(|_, _| Ok(json!({"ok":true})));
+        let dispatch: Dispatcher = Arc::new(|_, _, _| Ok(json!({"ok":true})));
         let session = CapabilityBrokerSession::start(
             "com.test.plugin",
             "audio.speech",
+            "parent-cycle-test",
             &["audio.*".to_string()],
             vec!["audio.speech".to_string()],
             Duration::from_secs(30),

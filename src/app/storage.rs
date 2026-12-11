@@ -61,9 +61,31 @@ pub(crate) struct StorageReport {
     pub other_profiles_bytes: u64,
     pub entries: Vec<StorageEntry>,
     pub cleanup: Vec<CleanupOption>,
+    pub extension_locations: Vec<ExtensionStorageLocation>,
     pub draft_keep: usize,
     /// 数据位置（当前、默认、是否能改、排队中的迁移、上次结果）。
     pub location: crate::app::data_location::DataLocationStatus,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub(crate) struct ExtensionStorageLocation {
+    pub plugin_id: String,
+    pub plugin_name: String,
+    pub root: String,
+    pub data: String,
+    pub settings_file: String,
+    pub cache: String,
+    pub workspaces: String,
+    pub bytes: u64,
+    pub data_bytes: u64,
+    pub cache_bytes: u64,
+    pub workspace_bytes: u64,
+    pub private_overridden: bool,
+    pub cache_overridden: bool,
+    pub root_exists: bool,
+    pub cache_exists: bool,
+    pub workspace_overrides: Vec<crate::capability::plugin::storage::grants::WorkspaceLocation>,
+    pub output_overrides: Vec<crate::capability::plugin::storage::grants::WorkspaceLocation>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -121,7 +143,11 @@ pub(crate) fn report(keep: usize) -> Result<StorageReport, Box<dyn Error>> {
         ("local-runs.sqlite3", "运行历史", "任务与工作流运行记录"),
         ("media-inbox", "媒体收件箱", "生成并留在本机的图片与视频"),
         ("plugins", "已安装拓展", "已安装的拓展内容"),
-        ("plugin-data", "拓展运行数据", "拓展自己的运行数据"),
+        (
+            "extension-data",
+            "拓展运行数据",
+            "按拓展 ID 分类的数据、设置和缓存",
+        ),
         ("plugin-drafts", "拓展开发草稿", "每个版本一份解包产物"),
         (
             "plugin-development-versions",
@@ -194,6 +220,7 @@ pub(crate) fn report(keep: usize) -> Result<StorageReport, Box<dyn Error>> {
         free_bytes: free_bytes(&root),
         other_profiles_bytes,
         entries,
+        extension_locations: extension_storage_locations(&root)?,
         cleanup: vec![
             cleanup_option(
                 "drafts",
@@ -231,6 +258,49 @@ pub(crate) fn report(keep: usize) -> Result<StorageReport, Box<dyn Error>> {
         draft_keep: keep,
         location: crate::app::data_location::status(),
     })
+}
+
+fn extension_storage_locations(
+    home: &Path,
+) -> Result<Vec<ExtensionStorageLocation>, Box<dyn Error>> {
+    let plugins = crate::capability::plugin::scan_plugins()?;
+    let mut result = Vec::new();
+    for plugin in plugins
+        .into_iter()
+        .filter(|plugin| plugin.kind == "plugin" && plugin.source != "builtin")
+        .filter(|plugin| crate::capability::plugin::storage::valid_id(&plugin.id))
+    {
+        let directories = crate::capability::plugin::storage::grants::private_directories(
+            home, &plugin.id, None,
+        )?;
+        let overrides =
+            crate::capability::plugin::storage::grants::location_overrides(home, &plugin.id)?;
+        result.push(ExtensionStorageLocation {
+            plugin_id: plugin.id,
+            plugin_name: plugin.name,
+            root: directories.root.to_string_lossy().to_string(),
+            data: directories.data.to_string_lossy().to_string(),
+            settings_file: directories
+                .root
+                .join(crate::capability::plugin::storage::SETTINGS_FILE)
+                .to_string_lossy()
+                .to_string(),
+            cache: directories.cache.to_string_lossy().to_string(),
+            workspaces: directories.workspaces.to_string_lossy().to_string(),
+            bytes: path_size(&directories.root),
+            data_bytes: path_size(&directories.data),
+            cache_bytes: path_size(&directories.cache),
+            workspace_bytes: path_size(&directories.workspaces),
+            private_overridden: overrides.private.is_some(),
+            cache_overridden: overrides.cache.is_some(),
+            root_exists: directories.root.exists(),
+            cache_exists: directories.cache.exists(),
+            workspace_overrides: overrides.workspaces,
+            output_overrides: overrides.outputs,
+        });
+    }
+    result.sort_by(|left, right| left.plugin_name.cmp(&right.plugin_name));
+    Ok(result)
 }
 
 pub(crate) fn cleanup_drafts(keep: usize) -> Result<CleanupOutcome, Box<dyn Error>> {

@@ -406,6 +406,7 @@ enum CapabilityHandler {
     ExtensionWorkspaceCurrent,
     ExtensionWorkspaceBind,
     ExtensionWorkspaceClear,
+
     ExtensionRevisionCreate,
     ExtensionLock,
     ExtensionExpertList,
@@ -3101,13 +3102,17 @@ impl CapabilityGateway {
             registration(
                 "workflow.run.start",
                 "启动 Workflow Run",
-                "校验 Preflight 并创建 Workflow Run；执行在后台继续，返回 Run 快照供 DSH 或外部 AI 跟踪。",
+                "校验 Preflight 后在后台启动 Workflow Run。请保存 request_id；启动回执丢失时用原 request_id 和原输入取回同一运行，再用 workflow.run.get 查询。",
                 "local_action",
                 json!({
                     "type": "object",
                     "properties": {
                         "workflow_id": { "type": "string", "minLength": 1 },
                         "input": { "type": "object" },
+                        "request_id": {
+                            "type": "string", "minLength": 8, "maxLength": 128,
+                            "pattern": "^[A-Za-z0-9_.:-]+$"
+                        },
                         "seed_checkpoint": { "type": "object" },
                         "handoff": { "type": "object" },
                         "execution": {
@@ -3387,12 +3392,13 @@ impl CapabilityGateway {
             registration(
                 "workflow.run.get",
                 "读取 Workflow Run",
-                "读取 Workflow Run、步骤、审批、Artifact、Events 和 Projection 状态。",
+                "读取 Workflow Run。跟踪长操作时使用 summary_only 直接查询状态、步骤、审批和 Artifact 引用。",
                 "read_only",
                 json!({
                     "type": "object",
                     "properties": {
-                        "run_id": { "type": "string", "minLength": 1 }
+                        "run_id": { "type": "string", "minLength": 1 },
+                        "summary_only": { "type": "boolean", "default": false }
                     },
                     "required": ["run_id"],
                     "additionalProperties": false
@@ -4617,8 +4623,8 @@ impl CapabilityGateway {
             registration_versioned("workspace.session.managed.request.get", "1.0.0", "读取会话请求状态", "查询本机保存的创建、发送或追加请求状态和接受回执。", "read_only", crate::session_service::capability_schema("managed_request_get"), CapabilityHandler::WorkspaceSession("managed_request_get")),
             registration_versioned("workspace.session.managed.request.reconcile", "1.0.0", "核对会话请求", "核对已记录消息，或完成已确认创建的本地登记；不重新投递不确定的请求。", "local_write", crate::session_service::capability_schema("managed_request_reconcile"), CapabilityHandler::WorkspaceSession("managed_request_reconcile")),
             // 工作区登记表：10 条能力全部由内核实现，并作为内置插件
-            // com.himind.workspace-registry 对外暴露。数据落 data/ 而不是
-            // plugin-data/，因为后者不进备份包（见 app::backup 与 ADR 0002）。
+            // com.himind.workspace-registry 对外暴露。共享项目身份落在 Agent 的 data/，
+            // 使多个内核能力读写同一份登记表。
             registration_versioned(
                 "workspace.registry.resolve",
                 crate::workspace_registry::CAPABILITY_VERSION,
@@ -5480,7 +5486,7 @@ impl CapabilityGateway {
                 .map(|state| state.agent_id)
                 .unwrap_or_else(|_| "local-agent".to_string());
             let run = recorder.begin(&agent_id, context, capability_id)?;
-            Some((recorder, run))
+            Some((recorder, run, None))
         } else if context.record_agent_core_run
             && should_record_agent_core_run(capability_id, audit_risk_level, context.source)
         {
@@ -5489,8 +5495,8 @@ impl CapabilityGateway {
                     let agent_id = crate::api::client::load_agent_state(&self.options.state_path)
                         .map(|state| state.agent_id)
                         .unwrap_or_else(|_| "local-agent".to_string());
-                    match recorder.begin(&agent_id, context, capability_id) {
-                        Ok(run) => Some((recorder, run)),
+                    match recorder.begin_leased_capability(&agent_id, context, capability_id) {
+                        Ok((run, lease)) => Some((recorder, run, Some(lease))),
                         Err(error) => {
                             eprintln!("local run begin failed for {capability_id}: {error}");
                             None
@@ -5506,7 +5512,8 @@ impl CapabilityGateway {
             None
         };
         trace.mark("audit_begin");
-        let result = match registration.handler {
+        // Keep handler errors and early returns inside the recorded invocation.
+        let result = (|| match registration.handler {
             CapabilityHandler::SystemHealth => Ok(self.health(context)),
             CapabilityHandler::EngineeringProjectResolve => {
                 let workspace = input
@@ -6006,6 +6013,7 @@ impl CapabilityGateway {
                     workflow_id,
                     workflow_input,
                     context.clone(),
+                    input.get("request_id").and_then(Value::as_str),
                 )
             }
             CapabilityHandler::ScheduleList => {
@@ -6140,6 +6148,13 @@ impl CapabilityGateway {
                     .map(str::trim)
                     .filter(|value| !value.is_empty())
                     .ok_or("workflow.run.get requires run_id")?;
+                if input["summary_only"] == true {
+                    let ledger = crate::store::local_runs::LocalRunLedger::open_default()?;
+                    let run = ledger
+                        .get_run(run_id)?
+                        .ok_or_else(|| format!("workflow run not found: {run_id}"))?;
+                    return Ok(json!({ "run": run }));
+                }
                 crate::app::commands::workflow_run_snapshot(run_id)
             }
             CapabilityHandler::WorkflowRunList => {
@@ -7685,10 +7700,10 @@ impl CapabilityGateway {
                     approval_proof.as_ref(),
                 )
             }
-        };
+        })();
         trace.mark("handler");
         trace.outcome(if result.is_ok() { "ok" } else { "failed" });
-        if let Some((recorder, run)) = agent_core_recording {
+        if let Some((recorder, run, _lease)) = agent_core_recording {
             let recording_result = match &result {
                 Ok(value) => recorder.complete(run, value),
                 Err(error) => recorder.fail(run, &error.to_string()),
@@ -8823,7 +8838,7 @@ impl CapabilityGateway {
         let gateway = self.clone();
         let write_available = std::sync::atomic::AtomicBool::new(true);
         let dispatch: crate::capability::capability_broker::Dispatcher =
-            Arc::new(move |child_capability, child_input| {
+            Arc::new(move |child_capability, child_input, broker_call_id| {
                 let _parent_slot = crate::capability::plugin::scheduler::suspend(
                     &parent_context.request_id,
                     parent_control.clone(),
@@ -8838,7 +8853,7 @@ impl CapabilityGateway {
                 child_context.session_id_hash.clear();
                 child_context.request_id = format!(
                     "{}:{}:{}",
-                    parent_context.request_id, parent_capability, child_capability
+                    parent_context.request_id, parent_capability, broker_call_id
                 );
                 child_context.record_agent_core_run = false;
                 child_context.expected_capability_revision = None;
@@ -8882,6 +8897,7 @@ impl CapabilityGateway {
         let session = crate::capability::capability_broker::CapabilityBrokerSession::start(
             &plugin.id,
             capability_id,
+            &context.request_id,
             &plugin.capability_dependencies,
             chain,
             Duration::from_secs(600),
@@ -12022,13 +12038,13 @@ mod tests {
             std::fs::write(path.join("plugin.exe"), b"fixture").unwrap();
         };
         let mut consumer_manifest = json!({
-            "id":consumer,"name":"Archivist","version":"1.0.0","entry":"plugin.exe","runtime":"process-jsonrpc-stdio",
+            "id":consumer,"name":"Archivist","version":"1.0.0","entry":"plugin.exe","runtime":"process-jsonrpc-stdio","storage":"managed-v1",
             "permissions":[permission],"capability_dependencies":[read,write,"plugin.invoke","market.install"],
             "capabilities":[{"id":parent,"risk_level":"network_write",
                 "input_schema":{"type":"object"},"broker_write_scope":{"capability":write,"input_field":"publish"}}]
         });
         let mut producer_manifest = json!({
-            "id":producer,"name":"Bulletin","version":"1.0.0","entry":"plugin.exe","runtime":"process-jsonrpc-stdio",
+            "id":producer,"name":"Bulletin","version":"1.0.0","entry":"plugin.exe","runtime":"process-jsonrpc-stdio","storage":"managed-v1",
             "permissions":[permission],"capabilities":[
                 {"id":read,"risk_level":"read_only","broker_export":true,"input_schema":{"type":"object"}},
                 {"id":write,"risk_level":"network_write","broker_export":true,

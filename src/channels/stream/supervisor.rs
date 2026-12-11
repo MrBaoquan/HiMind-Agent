@@ -2088,7 +2088,7 @@ fn decide_stream_response(
             .map_err(|_| "CHANNEL_STREAM_LEASE_UNAVAILABLE")?
             .clone();
         let used = std::sync::atomic::AtomicBool::new(false);
-        let dispatch: Dispatcher = Arc::new(move |_, input| {
+        let dispatch: Dispatcher = Arc::new(move |_, input, _call_id| {
             let _policy = read_policy(&path).map_err(|error| error.to_string())?;
             ensure_current(&path, &record).map_err(|error| error.to_string())?;
             ledger
@@ -2103,6 +2103,7 @@ fn decide_stream_response(
         CapabilityBrokerSession::start(
             &plugin.id,
             capability,
+            &message.request_id,
             &[WORKBENCH_TEXT_MODEL.into()],
             vec![capability.into()],
             Duration::from_secs(10),
@@ -2853,6 +2854,8 @@ fn start_child(
     command
         .env_remove(crate::capability::credential_broker::BROKER_URL_ENV)
         .env_remove(crate::capability::credential_broker::BROKER_TOKEN_ENV);
+    plugin::storage::configure_process(&mut command, connector)
+        .map_err(|error| format!("CHANNEL_STREAM_STORAGE: {error}"))?;
     let (send_code, stderr_code) = mpsc::sync_channel(1);
     let mut child = Consumer {
         child: command.spawn()?,

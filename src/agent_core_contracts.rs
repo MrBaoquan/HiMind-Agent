@@ -445,6 +445,13 @@ impl LocalRun {
 
     pub(crate) const DELIVERY_UNCERTAIN: &'static str = "MISSION_EXECUTOR_DELIVERY_UNCERTAIN";
 
+    pub(crate) fn has_unstarted_workflow_launch(&self) -> bool {
+        self.source == InteractionSource::Workflow
+            && self.status == LocalRunStatus::Queued
+            && self.current_step_id.is_empty()
+            && self.steps.iter().all(|step| step.attempt == 0)
+    }
+
     pub(crate) fn is_mission_workflow(&self) -> bool {
         self.execution_plan
             .as_ref()

@@ -175,6 +175,7 @@ fn legacy_plugins_need_no_help_and_new_guides_require_real_references() {
     let root = Package::new();
     let mut manifest: PluginManifest = serde_json::from_value(json!({
         "id":"com.example","name":"示例","version":"1.0.0",
+        "storage":"managed-v1",
         "capabilities":[{"id":"example.status","description":"查看状态"}]
     }))
     .unwrap();

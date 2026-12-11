@@ -48,7 +48,7 @@ impl Environment {
     fn plugin(&self, version: &str) -> crate::plugin_authoring::PluginDraft {
         let package = self.root.join(format!("plugin-{version}.hmpkg"));
         let manifest=serde_json::to_vec(&json!({"id":"com.example.lifecycle","name":"Lifecycle fixture","author":"test","description":"synthetic activation test",
-            "release_notes":"synthetic","version":version,"entry":"plugin.exe","runtime":"process-jsonrpc-stdio","min_agent_version":"0.3.0","governance":"optional",
+            "release_notes":"synthetic","version":version,"entry":"plugin.exe","runtime":"process-jsonrpc-stdio","storage":"managed-v1","min_agent_version":"0.3.0","governance":"optional",
             "capabilities":[],"permissions":[],"contributes":{"commands":[],"views":[]}})).unwrap();
         let binary = format!("synthetic-binary-{version}");
         let sums = format!(

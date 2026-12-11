@@ -72,7 +72,6 @@ const EXCLUDED_DIRS: &[(&str, &str)] = &[
     ("plugin-drafts", "拓展开发草稿"),
     ("skill-drafts", "技能开发草稿"),
     ("workflow-drafts", "工作流开发草稿"),
-    ("plugin-data", "插件运行数据，随插件重装重建"),
     ("plugin-development-health", "拓展开发体检缓存"),
     (
         "software-distribution-inspections",
@@ -190,6 +189,42 @@ fn classify_name(name: &str) -> Option<Decision> {
         return Some(Decision::Include("配置文件"));
     }
     None
+}
+
+fn classify_extension_data(rel: &Path, is_dir: bool) -> Option<Decision> {
+    use crate::capability::plugin::storage::{
+        CACHE_DIRECTORY, DATA_DIRECTORY, EXTENSION_DATA_DIRECTORY, WORKSPACES_DIRECTORY,
+    };
+
+    let mut parts = rel.iter().filter_map(|part| part.to_str());
+    if parts.next()? != EXTENSION_DATA_DIRECTORY {
+        return None;
+    }
+    let id = parts.next()?;
+    if !crate::path_guard::is_safe_dir_name(id) {
+        return Some(Decision::Skip("无效的拓展数据目录"));
+    }
+    let included = Decision::Include("拓展运行数据");
+    let Some(area) = parts.next() else {
+        return is_dir.then_some(included);
+    };
+    if area.eq_ignore_ascii_case(CACHE_DIRECTORY) {
+        return Some(Decision::Skip("可重建的拓展缓存"));
+    }
+    let name = rel.file_name()?.to_str()?;
+    if matches!(area, DATA_DIRECTORY | WORKSPACES_DIRECTORY) {
+        // An extension can put portable documents and database snapshots here.
+        // Reuse the Agent exclusions for logs, transient files and executables.
+        let lower = name.to_ascii_lowercase();
+        if lower.ends_with("-wal") || lower.ends_with("-shm") {
+            return Some(Decision::Skip("数据库临时文件"));
+        }
+        return match classify_name(name) {
+            Some(Decision::Skip(reason)) => Some(Decision::Skip(reason)),
+            _ => Some(included),
+        };
+    }
+    classify_name(name)
 }
 
 /// 文件名本身是否就该被排除：锁、临时、日志、历史副本、可执行文件。
@@ -562,6 +597,18 @@ fn collect(home: &Path, include_device_identity: bool) -> Result<Collected, Box<
         let name = entry.file_name().to_string_lossy().to_string();
         let rel = PathBuf::from(&name);
         let file_type = entry.file_type()?;
+        if name == crate::capability::plugin::storage::EXTENSION_DATA_DIRECTORY
+            && crate::capability::plugin::storage::is_reparse_point(&fs::symlink_metadata(
+                entry.path(),
+            )?)
+        {
+            collected.skipped.push(SkippedEntry {
+                path: name,
+                reason: "链接条目，不跟随".to_string(),
+                size: 0,
+            });
+            continue;
+        }
         let decision = classify_top_level(&name, file_type.is_dir());
         match decision {
             Some(Decision::Include(category)) => {
@@ -619,7 +666,12 @@ fn walk_dir(
         let name = entry.file_name().to_string_lossy().to_string();
         let child = rel.join(&name);
         let file_type = entry.file_type()?;
-        if file_type.is_symlink() {
+        if file_type.is_symlink()
+            || (child.starts_with(crate::capability::plugin::storage::EXTENSION_DATA_DIRECTORY)
+                && crate::capability::plugin::storage::is_reparse_point(&fs::symlink_metadata(
+                    entry.path(),
+                )?))
+        {
             // 链接指向哪里不在包的保证范围内，跟着它会把包外的内容拖进来。
             collected.skipped.push(SkippedEntry {
                 path: display_path(&child),
@@ -628,7 +680,7 @@ fn walk_dir(
             });
             continue;
         }
-        match classify_name(&name) {
+        match classify_extension_data(&child, file_type.is_dir()).or_else(|| classify_name(&name)) {
             Some(Decision::Include(_)) => {
                 if file_type.is_dir() {
                     walk_dir(&entry.path(), &child, category, collected)?;
@@ -1249,6 +1301,42 @@ mod tests {
     fn write_json(path: &Path, value: Value) {
         fs::create_dir_all(path.parent().unwrap()).unwrap();
         fs::write(path, serde_json::to_vec_pretty(&value).unwrap()).unwrap();
+    }
+
+    #[test]
+    fn extension_storage_backup_includes_settings_and_persistent_files_but_skips_cache() {
+        let (home, _guard) = temp_home("extension-data");
+        let plugin = Path::new("extension-data/com.himind.backup-example");
+        for filename in [
+            "settings.json",
+            "workspaces/project-1/settings.json",
+            "data/index/snapshot.db",
+            "data/index/live.db-wal",
+            "cache/thumbnail.png",
+        ] {
+            let file = home.join(plugin).join(filename);
+            fs::create_dir_all(file.parent().unwrap()).unwrap();
+            fs::write(file, b"test").unwrap();
+        }
+        let legacy = Path::new("extension-data/com.himind.legacy/state.json");
+        write_json(&home.join(legacy), serde_json::json!({}));
+        let result = collect(&home, false).unwrap();
+        for filename in [
+            "settings.json",
+            "workspaces/project-1/settings.json",
+            "data/index/snapshot.db",
+        ] {
+            assert!(result
+                .included
+                .iter()
+                .any(|(path, _)| path == &plugin.join(filename)));
+        }
+        assert!(result.included.iter().any(|(path, _)| path == legacy));
+        for filename in ["cache", "data/index/live.db-wal"] {
+            let expected = display_path(&plugin.join(filename));
+            assert!(result.skipped.iter().any(|entry| entry.path == expected));
+        }
+        fs::remove_dir_all(home).unwrap();
     }
 
     fn sample_home(root: &Path) -> String {

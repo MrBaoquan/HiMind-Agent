@@ -19,7 +19,8 @@ const SUPPORTED_PROTOCOL_VERSIONS: &[&str] =
 const TOOL_PAGE_SIZE: usize = 128;
 const REGISTRY_POLL_INTERVAL: Duration = Duration::from_secs(2);
 const MAX_MCP_REQUEST_BYTES: usize = 4 * 1024 * 1024;
-const MAX_MCP_TOOL_RESULT_BYTES: usize = 8 * 1024 * 1024;
+const MAX_MCP_RESPONSE_BYTES: usize = 12 * 1024 * 1024;
+const MAX_MCP_INLINE_TEXT_BYTES: usize = 4 * 1024 * 1024;
 const MCP_INPUT_QUEUE_CAPACITY: usize = 128;
 const MAX_ACTIVATED_CAPABILITIES: usize = 128;
 const MAX_ACTIVATED_SCHEMA_BYTES: usize = 512 * 1024;
@@ -383,6 +384,7 @@ impl McpServer {
                     })
                 }
             };
+        let response = enforce_mcp_response_budget(response)?;
         let mut notifications = Vec::new();
         if self.session.take_projection_changed() {
             notifications.push(json!({
@@ -1008,24 +1010,15 @@ fn mcp_tool_call_error(error: &dyn Error) -> Value {
 fn mcp_tool_call_result(result: Value) -> Result<Value, Box<dyn Error>> {
     // A projected downstream MCP result may already contain standard
     // `content`, `structuredContent`, and `isError` fields. Preserve those
-    // fields instead of stringifying the entire result a second time. Built-in
-    // Gateway capabilities also get a text representation. MCP requires
-    // structuredContent to be an object; use a result field for other JSON
+    // fields instead of stringifying the entire result a second time. Small
+    // built-in results get a JSON text representation, while large structured
+    // results use a short text summary to avoid duplicating their payload.
+    // MCP requires structuredContent to be an object, so wrap other JSON
     // values without changing the capability's own response contract.
     let is_error = result
         .get("isError")
         .and_then(Value::as_bool)
         .unwrap_or(false);
-    let content = result
-        .get("content")
-        .filter(|value| value.is_array())
-        .cloned()
-        .unwrap_or_else(|| {
-            json!([{
-                "type": "text",
-                "text": serde_json::to_string_pretty(&result).unwrap_or_else(|_| result.to_string())
-            }])
-        });
     let structured = result
         .get("structuredContent")
         .cloned()
@@ -1035,18 +1028,51 @@ fn mcp_tool_call_result(result: Value) -> Result<Value, Box<dyn Error>> {
     } else {
         json!({ "result": structured })
     };
+    let structured_bytes = serde_json::to_vec(&structured)?;
+    if structured_bytes.len() > MAX_MCP_RESPONSE_BYTES {
+        return Err(format!(
+            "MCP structured result size {} bytes exceeds response limit {MAX_MCP_RESPONSE_BYTES} bytes",
+            structured_bytes.len()
+        )
+        .into());
+    }
+    let content = result
+        .get("content")
+        .filter(|value| value.is_array())
+        .cloned()
+        .unwrap_or_else(|| {
+            let text = if structured_bytes.len() > MAX_MCP_INLINE_TEXT_BYTES {
+                "Large structured result is available in structuredContent.".to_string()
+            } else {
+                serde_json::to_string_pretty(&result).unwrap_or_else(|_| result.to_string())
+            };
+            json!([{"type": "text", "text": text}])
+        });
     let projected = json!({
         "content": &content,
         "structuredContent": &structured,
         "isError": is_error
     });
-    if serde_json::to_vec(&projected)
-        .map(|bytes| bytes.len() > MAX_MCP_TOOL_RESULT_BYTES)
-        .unwrap_or(true)
-    {
-        return Err(format!("MCP tool result exceeds {MAX_MCP_TOOL_RESULT_BYTES} bytes").into());
-    }
     Ok(projected)
+}
+
+fn enforce_mcp_response_budget(response: Value) -> Result<Value, Box<dyn Error>> {
+    let response_bytes = serde_json::to_vec(&response)?.len().saturating_add(1);
+    if response_bytes <= MAX_MCP_RESPONSE_BYTES {
+        return Ok(response);
+    }
+
+    let id = response.get("id").cloned().unwrap_or(Value::Null);
+    Ok(json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "error": {
+            "code": -32000,
+            "message": format!(
+                "MCP response size {response_bytes} bytes exceeds limit {MAX_MCP_RESPONSE_BYTES} bytes"
+            )
+        }
+    }))
 }
 
 pub(crate) fn read_bounded_line<R: BufRead>(
@@ -1368,11 +1394,12 @@ fn write_message(writer: &mut impl Write, value: &Value) -> Result<(), Box<dyn E
 #[cfg(test)]
 mod tests {
     use super::{
-        handle_request, handle_request_with_session, mcp_client_id_from_client_info,
-        mcp_error_code, mcp_invocation_context_for_session, mcp_registry_generation,
-        mcp_tool_call_error, mcp_tool_call_result, negotiate_protocol_version,
-        parse_default_activation_ids, parse_tool_cursor, spawn_registry_watcher_with_interval,
-        McpServer, McpServerAction, McpSessionState, MCP_INSTRUCTIONS, MCP_MARKET_INSTRUCTIONS,
+        enforce_mcp_response_budget, handle_request, handle_request_with_session,
+        mcp_client_id_from_client_info, mcp_error_code, mcp_invocation_context_for_session,
+        mcp_registry_generation, mcp_tool_call_error, mcp_tool_call_result,
+        negotiate_protocol_version, parse_default_activation_ids, parse_tool_cursor,
+        spawn_registry_watcher_with_interval, McpServer, McpServerAction, McpSessionState,
+        MAX_MCP_RESPONSE_BYTES, MCP_INSTRUCTIONS, MCP_MARKET_INSTRUCTIONS,
     };
     use crate::api::oauth::AgentAccessToken;
     use crate::business_integration::{BusinessCapabilityContract, BusinessCatalogSnapshot};
@@ -2294,11 +2321,12 @@ mod tests {
             let worklog = std::env::var_os("HIMIND_HISTORY_WORKLOG_FIXTURE")
                 .expect("worklog fixture binary required");
             let dispatch_gateway = Arc::new(test_gateway());
-            let dispatch = Arc::new(move |id: &str, input: Value| {
-                let context = crate::capability::types::InvocationContext::new(
+            let dispatch = Arc::new(move |id: &str, input: Value, call_id: &str| {
+                let mut context = crate::capability::types::InvocationContext::new(
                     crate::capability::types::InvocationSource::Plugin,
                     "synthetic-worklog",
                 );
+                context.request_id = format!("work-log-test:{call_id}");
                 dispatch_gateway
                     .invoke(&context, id, input)
                     .map_err(|e| e.to_string())
@@ -2306,6 +2334,7 @@ mod tests {
             let broker = crate::capability::capability_broker::CapabilityBrokerSession::start(
                 "com.himind.work-log-collector",
                 "work-log.session.scan",
+                "work-log-session-scan-test",
                 &["workspace.session.activity".into()],
                 vec![],
                 Duration::from_secs(60),
@@ -2317,7 +2346,10 @@ mod tests {
                 let mut process = Command::new(binary)
                     .env("HIMIND_CAPABILITY_BROKER_URL", &broker.url)
                     .env("HIMIND_CAPABILITY_BROKER_TOKEN", &broker.token)
-                    .env("HIMIND_PLUGIN_DATA_ROOT", root.join("plugin-data"))
+                    .env(
+                        "HIMIND_PLUGIN_DATA_ROOT",
+                        root.join("extension-data").join("com.test.mcp-plugin"),
+                    )
                     .stdin(std::process::Stdio::piped())
                     .stdout(std::process::Stdio::piped())
                     .stderr(std::process::Stdio::piped())
@@ -3182,6 +3214,107 @@ mod tests {
         .unwrap();
         assert_eq!(response["isError"], true);
         assert_eq!(response["content"][0]["text"], "downstream failed");
+    }
+
+    #[test]
+    fn large_artifact_pages_fit_the_serialized_mcp_result_budget() {
+        let raw_bytes: usize = 8 * 1024 * 1024;
+        let encoded_bytes = 4 * raw_bytes.div_ceil(3);
+        let result = json!({
+            "artifact": {
+                "artifact_id": "artifact-budget-fixture",
+                "kind": "video/mp4",
+                "title": "Budget Fixture",
+                "role": "final_video",
+                "path": "E:/HiMind/fixtures/final.mp4",
+                "size": raw_bytes,
+                "sha256": "a".repeat(64),
+                "project_id": "project-budget-fixture",
+                "created_at": "2026-12-10T00:00:00Z",
+                "renderer": "local",
+                "ready": true,
+                "quality_status": "passed",
+                "quality_report": { "status": "passed", "checks": [] },
+                "lineage": { "project_revision": 1, "timeline_revision": 1 }
+            },
+            "kind":"video/mp4",
+            "size":raw_bytes,
+            "offset":0,
+            "next_offset":raw_bytes,
+            "eof":true,
+            "base64":"A".repeat(encoded_bytes)
+        });
+
+        let projected = mcp_tool_call_result(result).expect("8 MiB artifact page should fit");
+        assert_eq!(
+            projected["content"][0]["text"],
+            "Large structured result is available in structuredContent."
+        );
+        assert_eq!(
+            projected["structuredContent"]["base64"]
+                .as_str()
+                .unwrap()
+                .len(),
+            encoded_bytes
+        );
+        let structured_bytes = serde_json::to_vec(&projected["structuredContent"])
+            .unwrap()
+            .len();
+        let projected_bytes = serde_json::to_vec(&projected).unwrap().len();
+        let response = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "result": projected
+        });
+        let response =
+            enforce_mcp_response_budget(response).expect("complete JSON-RPC response should fit");
+        let response_bytes = serde_json::to_vec(&response).unwrap().len() + 1;
+        let ipc_event = crate::mcp_ipc::ServiceEvent::Mcp {
+            session_id: "budget-fixture-session".to_string(),
+            request_id: 1,
+            payload: response,
+        };
+        let mut ipc_frame = Vec::new();
+        crate::mcp_ipc::write_frame(&mut ipc_frame, &ipc_event)
+            .expect("8 MiB artifact page should fit the IPC response frame");
+        let ipc_frame_bytes = ipc_frame.len();
+        let ipc_frame_limit_bytes = 16 * 1024 * 1024;
+        println!(
+            "artifact_page_raw_bytes={raw_bytes} base64_bytes={encoded_bytes} structured_bytes={structured_bytes} mcp_result_bytes={projected_bytes} json_rpc_response_bytes={response_bytes} ipc_event_frame_bytes={ipc_frame_bytes} mcp_response_limit_bytes={MAX_MCP_RESPONSE_BYTES} ipc_frame_limit_bytes={ipc_frame_limit_bytes}"
+        );
+        assert!(response_bytes <= MAX_MCP_RESPONSE_BYTES);
+        assert!(ipc_frame_bytes <= ipc_frame_limit_bytes);
+    }
+
+    #[test]
+    fn complete_json_rpc_responses_above_the_wire_budget_are_rejected() {
+        let response = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "result": { "payload": "A".repeat(MAX_MCP_RESPONSE_BYTES) }
+        });
+        let serialized_bytes = serde_json::to_vec(&response).unwrap().len() + 1;
+        assert!(serialized_bytes > MAX_MCP_RESPONSE_BYTES);
+
+        let bounded = enforce_mcp_response_budget(response).unwrap();
+        assert_eq!(bounded["id"], 1);
+        assert_eq!(
+            bounded["error"]["message"],
+            format!(
+                "MCP response size {serialized_bytes} bytes exceeds limit {MAX_MCP_RESPONSE_BYTES} bytes"
+            )
+        );
+        assert!(serde_json::to_vec(&bounded).unwrap().len() + 1 <= MAX_MCP_RESPONSE_BYTES);
+    }
+
+    #[test]
+    fn structured_mcp_results_above_the_wire_budget_are_rejected() {
+        let result = json!({
+            "base64":"A".repeat(MAX_MCP_RESPONSE_BYTES + 1)
+        });
+        let error = mcp_tool_call_result(result).unwrap_err().to_string();
+        assert!(error.contains("MCP structured result size"));
+        assert!(error.contains("exceeds response limit 12582912 bytes"));
     }
 
     #[test]

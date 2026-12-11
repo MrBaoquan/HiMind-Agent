@@ -1937,6 +1937,7 @@ mod tests {
                 "version": traversal,
                 "entry": "plugin.exe",
                 "runtime": "process-jsonrpc-stdio",
+                "storage": "managed-v1",
             }),
         );
 
@@ -1989,6 +1990,7 @@ mod tests {
                 "version": "1.0.0",
                 "entry": "plugin.exe",
                 "runtime": "process-jsonrpc-stdio",
+                "storage": "managed-v1",
                 "capabilities": [{"id": "system.health"}],
             }),
         );
@@ -2533,7 +2535,7 @@ mod tests {
         fs::create_dir_all(root.join("previous")).unwrap();
         let manifest = |version: &str| {
             format!(
-                r#"{{"id":"com.himind.rollback","name":"Rollback","version":"{version}","runtime":"process-jsonrpc-stdio","min_agent_version":"0.1.0"}}"#
+                r#"{{"id":"com.himind.rollback","name":"Rollback","version":"{version}","runtime":"process-jsonrpc-stdio","storage":"managed-v1","min_agent_version":"0.1.0"}}"#
             )
         };
         fs::write(root.join("current/plugin.json"), manifest("2.0.0")).unwrap();

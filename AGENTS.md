@@ -2,6 +2,8 @@
 
 开始修改前读取 [验证策略](docs/validation-policy.md)；需要构建、安装或发布时再读取 [构建操作说明](docs/fast-build.md)。本文件是仓库内 AI 的统一入口，Claude/Copilot 入口引用同一策略。
 
+新增或调整拓展的持久数据、缓存、工作区写入或导出时，按 [拓展数据目录规范](docs/extension-storage.md) 实现和验收。
+
 修改对话页、会话设置或输入区时，先读取 [HiMind 对话界面规范 v0.3](docs/conversation-ui-spec.md) 和其中的认可版截图（[v0.3 UI 评审资料](docs/ui-reviews/conversation-v03/README.md)）。涉及视觉或布局的改动按规范核对真实界面，并保留同场景几何与截图证据。
 
 修改 Mission、调度结果、恢复或 IM 桥接时，先读取 [Mission 核心与客户端职责边界](docs/mission-core-client-boundary.md)。通道消费共享已发布结果，不另建执行、恢复或正式终态引擎。

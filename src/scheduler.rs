@@ -811,6 +811,7 @@ fn dispatch(
             &item.target_id,
             run_input,
             context,
+            None,
         ),
         // 技能目标：跑一次技能运行，结果写在 skill-runs/<run_id>/。
         "skill" => {

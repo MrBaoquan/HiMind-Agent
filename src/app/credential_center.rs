@@ -741,6 +741,7 @@ mod tests {
                 "name":"Credential Test",
                 "version":"1.0.0",
                 "runtime":"process-jsonrpc-stdio",
+                "storage":"managed-v1",
                 "permissions":["secret.broker.acquire"],
                 "credentials":[{
                     "id":"demo.api",

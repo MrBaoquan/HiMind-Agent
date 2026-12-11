@@ -75,6 +75,24 @@ impl SessionRuntimeEvent {
                 without_duration(&mut left, &right);
                 without_duration(&mut right, &left);
             }
+            if self.event_type == "message.assistant" {
+                let without_phase = |known: &mut Self, legacy: &Self| {
+                    if legacy.payload.get("assistant_phase").is_none()
+                        && matches!(
+                            known.payload["assistant_phase"].as_str(),
+                            Some("commentary" | "final_answer")
+                        )
+                    {
+                        known
+                            .payload
+                            .as_object_mut()
+                            .unwrap()
+                            .remove("assistant_phase");
+                    }
+                };
+                without_phase(&mut left, &right);
+                without_phase(&mut right, &left);
+            }
             if &left != self || &right != incoming {
                 return left.matches_replay(&right);
             }

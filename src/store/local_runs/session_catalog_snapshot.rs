@@ -159,7 +159,14 @@ fn build_snapshot(
     } else {
         let mut bytes = Vec::new();
         ledger.visit_session_catalog(
-            usize::MAX, 0, projects, None, None, Some(false), false, None,
+            usize::MAX,
+            0,
+            projects,
+            None,
+            None,
+            Some(false),
+            false,
+            None,
             |reference, summary| {
                 if !matches_metadata(&reference, &summary, query) {
                     return Ok(());
@@ -241,9 +248,22 @@ fn page(snapshot: &Snapshot, offset: usize, limit: usize) -> Result<Value, Box<d
                 .unwrap_or(snapshot.file.bytes);
             bytes.resize((row_end - offsets[index]) as usize, 0);
             reader.read_exact(&mut bytes)?;
-            let (session_id, runtime_provider, provider_session_id, history_session_id,
-                workspace_ref, project_id, title, created_at, updated_at, pinned, archived,
-                deleted, custom_title, completed): Record =
+            let (
+                session_id,
+                runtime_provider,
+                provider_session_id,
+                history_session_id,
+                workspace_ref,
+                project_id,
+                title,
+                created_at,
+                updated_at,
+                pinned,
+                archived,
+                deleted,
+                custom_title,
+                completed,
+            ): Record =
                 serde_json::from_slice(&bytes).map_err(|_| "WORK_CATALOG_SNAPSHOT_INVALID")?;
             let reference = SessionRuntimeReference {
                 session_id,
