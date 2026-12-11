@@ -112,5 +112,5 @@ export function projectTasks(missions: MissionView[], activities: AgentActivityI
   rows.sort((a,b) => workTimestamp(b.updatedAt) - workTimestamp(a.updatedAt) || a.id.localeCompare(b.id));
   return { rows, related };
 }
-export type TaskListContext = { query: string; workspace: string; view: 'all' | 'attention' | 'running' | 'waiting' | 'ended' | 'unread'; kind?: 'mission' | 'activity'; method: string; scrollTop: number };
+export type TaskListContext = { query: string; workspace: string; view: 'all' | 'attention' | 'running' | 'waiting' | 'ended' | 'unread' | 'mission-updated'; kind?: 'mission' | 'activity'; method: string; scrollTop: number };
 export const EMPTY_TASK_CONTEXT: TaskListContext = { query:'', workspace:'', view:'all', method:'', scrollTop:0 };

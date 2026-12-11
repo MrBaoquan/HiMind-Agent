@@ -8,9 +8,10 @@ import { useNowTick } from '../timeFormat';
 import { ENDED_STATUSES, executionTodoId, missionTodo, clientLabel, activityStatusLabel } from './taskCenterModel';
 import { taskStatusLabel } from './taskView';
 import { MissionEvidence, MissionTaskEvidence } from './MissionEvidence';
+import { MissionWorkspaceOutputs } from './MissionWorkspaceOutputs';
 import { MissionScheduledDeliveryEvidence } from './MissionScheduledDeliveryEvidence';
 import { MissionBudgetSummary } from './MissionBudgetSummary';
-import { MissionExecutionOverview, executionEventLabel as eventLabel } from './MissionExecutionOverview';
+import { MissionExecutionOverview, missionWaitingReason, executionEventLabel as eventLabel } from './MissionExecutionOverview';
 import { readMissionSnapshot } from './missionSnapshot';
 import { missionWorkspaceReview } from './missionPlanReview';
 import { pendingBudgetRequest, retainBudgetRequest, clearBudgetRequest } from './missionBudgetRequest';
@@ -31,6 +32,7 @@ import {
 
   missionRunningVerifications,
   missionTaskExecutionLabel,
+  missionDeliveryLeaves,
   missionWait,
   missionResponsibility,
   missionResumeAction,
@@ -38,10 +40,10 @@ import {
   missionRuntimeBlocked,
   missionProgress,
   missionFlow,
+  missionFailureSummary,
   missionStatusLabel,
   missionStage,
   missionVerificationExplanation,
-  missionStalled,
   taskFailureReason,
   MISSION_STAGE_LABELS,
 
@@ -50,11 +52,13 @@ import {
 
 import { MissionExecutionTimeline } from './MissionExecutionTimeline';
 import { MissionDeliveryMatrix } from './MissionDeliveryMatrix';
-import { missionWorkbench, type MissionTaskSelection, type MissionWorkbenchTab } from './missionWorkbench';
+import { MissionWorkbenchOverview } from './MissionWorkbenchOverview';
+import { missionTimelineReturn, missionWorkbench, type MissionTaskSelection, type MissionWorkbenchTab } from './missionWorkbench';
 import './MissionVisualWorkbench.css';
 
 const TaskGraph = lazy(() => import('./MissionTaskGraph').then(mod => ({ default: mod.MissionTaskGraph })));
 const WORKBENCH_VIEWS = [
+  { id: 'overview', label: '总览', icon: Activity },
   { id: 'collaboration', label: '协调对话', icon: MessageCircle },
   { id: 'graph', label: '任务图', icon: GitBranch },
   { id: 'timeline', label: '执行时间线', icon: Clock3 },
@@ -364,6 +368,7 @@ function TaskExecutionEditor({ mission, task, onSaved }: {
 type CollaborationTaskDetailProps = {
   missionId: string; initialMessageDraft?: string; onMessageDraftChange?: (message: string) => void; openAssignmentRevision?: number; onBack: () => void; onRefresh: () => Promise<void>;
   onMissionChanged?: (mission: MissionView) => void; relatedActivities?: AgentActivityItem[];
+  onMissionViewed?: (mission: MissionView) => void;
   onOpenWorkflowRun?: (runId: string) => void;
   resultTarget?: { missionView?: 'collaboration' | 'delivery'; missionTaskId?: string; resultSha256?: string };
   backLabel?: string;
@@ -374,9 +379,13 @@ export function CollaborationTaskDetail(props: CollaborationTaskDetailProps) {
 }
 
 function MissionWorkbenchDetail({ missionId, initialMessageDraft = '', onMessageDraftChange, resultTarget, openAssignmentRevision = 0, onBack, backLabel = '返回任务列表',
-  onRefresh, onMissionChanged, relatedActivities = [], onOpenWorkflowRun }: CollaborationTaskDetailProps) {
+  onRefresh, onMissionChanged, onMissionViewed, relatedActivities = [], onOpenWorkflowRun }: CollaborationTaskDetailProps) {
   const [tab, setDetailTab] = useState<'overview' | 'plan' | 'experts' | 'activity'>('overview');
-  const [viewTab, setViewTab] = useState<MissionWorkbenchTab>(resultTarget?.missionView || (resultTarget?.missionTaskId || resultTarget?.resultSha256 ? 'delivery' : 'collaboration'));
+  const [timelineReturn] = useState(() => missionTimelineReturn.current?.missionId === missionId ? missionTimelineReturn.current : undefined);
+  useEffect(() => {
+    if (timelineReturn && missionTimelineReturn.current === timelineReturn) missionTimelineReturn.current = undefined;
+  }, [timelineReturn]);
+  const [viewTab, setViewTab] = useState<MissionWorkbenchTab>(resultTarget?.missionView || (resultTarget?.missionTaskId || resultTarget?.resultSha256 ? 'delivery' : timelineReturn ? 'timeline' : 'overview'));
   useEffect(() => { if (resultTarget?.missionView || resultTarget?.missionTaskId || resultTarget?.resultSha256) setViewTab(resultTarget.missionView || 'delivery'); }, [resultTarget?.missionView, resultTarget?.missionTaskId, resultTarget?.resultSha256, openAssignmentRevision]);
   const [detail, setDetail] = useState<{
     mission: MissionView | null;
@@ -392,6 +401,7 @@ function MissionWorkbenchDetail({ missionId, initialMessageDraft = '', onMessage
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
   const [confirming, setConfirming] = useState(false);
+  const [snapshotError, setSnapshotError] = useState('');
   const [notice, setNotice] = useState('');
   useEffect(() => { setNotice(''); }, [missionId, mission?.status]);
   const actionsRef = useRef<HTMLDetailsElement>(null);
@@ -439,6 +449,10 @@ function MissionWorkbenchDetail({ missionId, initialMessageDraft = '', onMessage
   const tabsId = useId();
   const detailId = useId();
   const [graphVisited, setGraphVisited] = useState(false);
+  const [timelineVisited, setTimelineVisited] = useState(viewTab === 'timeline');
+  const [timelineTarget, setTimelineTarget] = useState<{ id: string; revision: number }>();
+  const mainScroll = useRef<HTMLDivElement>(null);
+  const viewScroll = useRef<Partial<Record<MissionWorkbenchTab, number>>>({ timeline: timelineReturn?.scroll });
   const [messageDraft, setDraft] = useState(initialMessageDraft);
   const setMessageDraft = (message: string) => {
     setDraft(message);
@@ -448,17 +462,27 @@ function MissionWorkbenchDetail({ missionId, initialMessageDraft = '', onMessage
   const [selection, setSelection] = useState<MissionTaskSelection | null>(null);
   const [focusChange, setFocusChange] = useState<{ id: string; revision: number } | null>(null);
   const [connectionFailed, setConnectionFailed] = useState(false);
-  const initialView = useRef(false);
   const now = useNowTick(true);
   const fresh = !connectionFailed && lastReceivedAt > 0 && now - lastReceivedAt < 20000;
   const headerFresh = fresh && detail.complete && mission?.mission_id === missionId;
+  useEffect(() => {
+    if (!headerFresh || !mission || !onMissionViewed) return;
+    const mark = () => { if (document.visibilityState === 'visible') onMissionViewed(mission); };
+    mark();
+    document.addEventListener('visibilitychange', mark);
+    return () => document.removeEventListener('visibilitychange', mark);
+  }, [headerFresh, mission, onMissionViewed]);
   const model = useMemo(() => mission ? missionWorkbench(mission, relatedActivities, headerFresh) : null, [mission, relatedActivities, headerFresh]);
 
   function changeView(view: MissionWorkbenchTab) {
-    initialView.current = true;
     if (view === 'graph') setGraphVisited(true);
+    if (view === 'timeline') setTimelineVisited(true);
+    if (mainScroll.current) viewScroll.current[viewTab] = mainScroll.current.scrollTop;
     setViewTab(view);
   }
+  useLayoutEffect(() => {
+    if (mainScroll.current) mainScroll.current.scrollTop = viewScroll.current[viewTab] ?? 0;
+  }, [viewTab, Boolean(mission)]);
   function setTab(next: typeof tab) {
     if (!detailsOpen) detailOrigin.current = document.activeElement as HTMLElement;
     setSelection(null);
@@ -480,6 +504,7 @@ function MissionWorkbenchDetail({ missionId, initialMessageDraft = '', onMessage
     });
   }
   function jumpToTaskView(view: 'graph' | 'timeline' | 'delivery') {
+    if (view === 'timeline' && selection) setTimelineTarget({ id: selection.id, revision: Date.now() });
     changeView(view);
     setDetailsOpen(false);
     requestAnimationFrame(() => document.getElementById(tabsId + '-' + view)?.focus({ preventScroll: true }));
@@ -495,11 +520,6 @@ function MissionWorkbenchDetail({ missionId, initialMessageDraft = '', onMessage
   useLayoutEffect(() => {
     if (detailsOpen && !narrow) detailClose.current?.focus({ preventScroll: true });
   }, [detailsOpen, narrow]);
-  useEffect(() => {
-    if (!mission || initialView.current) return;
-    initialView.current = true;
-    if (mission.status === 'completed' && !resultTarget?.missionView) setViewTab('delivery');
-  }, [mission, resultTarget?.missionView]);
   const [messageBusy, setMessageBusy] = useState(false);
   const applyingProposal = useRef(false);
   const openedAssignment = useRef('');
@@ -548,7 +568,7 @@ function MissionWorkbenchDetail({ missionId, initialMessageDraft = '', onMessage
       onMissionChanged?.(snapshot.mission);
       replayRequired.current = !eventHistoryComplete;
       cursorRef.current = snapshot.cursor;
-      setError(mismatched ? '状态快照关联不一致，增额与恢复资格暂未确认；请刷新。' : '');
+      setSnapshotError(mismatched ? '状态快照关联不一致，增额与恢复资格暂未确认；请刷新。' : '');
     } catch (cause) {
       if (revision !== pollRevision.current) return;
       setDetail(current => ({
@@ -558,7 +578,7 @@ function MissionWorkbenchDetail({ missionId, initialMessageDraft = '', onMessage
       }));
       replayRequired.current = true;
       setConnectionFailed(true);
-      setError(formatError(cause, '协作任务详情读取失败'));
+      setSnapshotError(formatError(cause, '协作任务详情读取失败'));
     } finally {
       if (revision === pollRevision.current) loadingPoll.current = false;
     }
@@ -579,7 +599,7 @@ function MissionWorkbenchDetail({ missionId, initialMessageDraft = '', onMessage
 
   // Store budget time is wall time since confirmation, including every wait.
   // There is no contractual terminal timestamp: never freeze at updated_at.
-  if (!mission || !model || mission.mission_id !== missionId) return <section className="mission-detail"><button type="button" className="btn" onClick={onBack}>{backLabel}</button>{error ? <p className="error" role="alert">{error}</p> : <div className="collaboration-task-loading"><BusyIndicator size={18} />正在读取任务详情</div>}</section>;
+  if (!mission || !model || mission.mission_id !== missionId) return <section className="mission-detail"><button type="button" className="btn" onClick={onBack}>{backLabel}</button>{snapshotError ? <p className="error" role="alert">{snapshotError}</p> : <div className="collaboration-task-loading"><BusyIndicator size={18} />正在读取任务详情</div>}</section>;
   const stage = missionStage(mission);
   const progress = missionProgress(mission);
   const scheduledDelivery = mission.mission_id === missionId &&
@@ -795,6 +815,8 @@ function MissionWorkbenchDetail({ missionId, initialMessageDraft = '', onMessage
   const todo = missionTodo(mission, relatedActivities);
   const userRuns = relatedActivities.filter(item=>item.mission_id===missionId && !ENDED_STATUSES.has(mission.status) && item.status==='waiting' && ['approval','feedback','form','evidence'].includes(item.pause_kind||''));
   const budgetExhausted = mission.status === 'waiting' && wait?.reason === 'budget_exhausted';
+  const failedTask = model.deliveries.groups.flatMap(group => missionDeliveryLeaves(group.attempts))
+    .find(task => task.status === 'failed');
   const legacyCandidates = mission.tasks.map(task => ({ task, override: legacyVerificationOverrideForTask(mission, events, task) }))
     .filter(item => item.override !== null);
   const legacyRetry = legacyCandidates.find(item => canRetryWaitingVerification(mission, events, item.task));
@@ -815,9 +837,15 @@ function MissionWorkbenchDetail({ missionId, initialMessageDraft = '', onMessage
   const pendingPlanChange = headerFresh && !ENDED_STATUSES.has(mission.status)
     && !nativeUnknown && !abandonedUnknown && !nativeTakeover && !missionManualTakeoverRequired(mission)
     ? missionPendingPlanChange(mission, events) : undefined;
-  const headerResponsibility = !headerFresh ? ''
-    : nativeUnknown || missionManualTakeoverRequired(mission) ? missionResponsibility(mission, relatedActivities)
-    : '';
+  const uncertain = missionDeliveryUncertain(mission) || missionManualTakeoverRequired(mission);
+  const responsibility = uncertain ? '由你核对原执行' : missionResponsibility(mission, relatedActivities);
+  const nextAction = abandonedUnknown ? '已放弃后续编排'
+    : nativeTakeover ? '已登记人工接管'
+    : pendingPlanChange?.title || missionNextAction(mission, events, relatedActivities);
+  const failureDetail = failedTask ? taskFailureReason(events, failedTask.spec.id) : '';
+  const failedWhileWaiting = failedTask && ['failed', 'waiting'].includes(mission.status);
+  const waitingReason = mission.status === 'waiting' && !uncertain ? missionWaitingReason(mission) : '';
+  const failedSummary = missionFailureSummary(failureDetail);
   const actionsBlocked = !canAct || messageBusy;
   const approvalRuns = [...new Map(userRuns.filter(item => item.workflow_run_id).map(item =>
     [executionTodoId(item.workflow_run_id!, item.current_step_id || '', item.pause_kind || ''), item] as const)).values()];
@@ -846,38 +874,45 @@ function MissionWorkbenchDetail({ missionId, initialMessageDraft = '', onMessage
         </div></details>
       </header>
       <div className="mission-detail-hero">
-        {headerResponsibility && headerFresh ? <p className="mission-detail-responsibility">{headerResponsibility}</p> : null}
         <dl className="mission-header-metrics mission-detail-progress">
-          <div><dt>已验收</dt><dd>{progress.total || cardTasks.length ? progress.done + '/' + (progress.total || cardTasks.length) : '—'}</dd></div>
+          <div><dt>已验收</dt><dd>{progress.total ? progress.done + '/' + progress.total : '—'}</dd></div>
           <div><dt>实际运行</dt><dd>{actualConcurrency ?? '—'}</dd></div>
+          {verificationRunLive ? <div><dt>其中独立验收</dt><dd>{runningVerifications.length}</dd></div> : null}
           <div><dt>待你处理</dt><dd>{headerFresh ? attentionCount : '—'}</dd></div>
         </dl>
       </div>
       {error ? <p className="error" role="alert">{error}</p> : null}
+      {snapshotError ? <p className="error" role="alert">{snapshotError}</p> : null}
       {!fresh ? <p className="mission-connection-status" role="status">{connectionFailed ? '连接中断' : '快照已过期'} · 保留上次记录，当前运行情况待核实。</p> : null}
       {notice ? <p role="status">{notice}</p> : null}
-      {headerFresh && (progress.awaitingVerification > 0 || missionDeliveryUncertain(mission) || abandonedUnknown || nativeTakeover || pendingPlanChange || todo || mission.status === 'waiting' || mission.status === 'failed' || missionStalled(mission)) ? <div className="mission-current-action" role="status" aria-live="polite" aria-atomic="true">
-        <div><strong>{abandonedUnknown ? '已放弃后续编排' : nativeTakeover ? '已登记人工接管' : pendingPlanChange ? pendingPlanChange.title : missionNextAction(mission, events, relatedActivities)}</strong>
-          {pendingPlanChange ? <p>{pendingPlanChange.summary}{pendingPlanChange.description}</p> : null}{nativeTakeover ? <><p>后续编排已暂停，等待人工核对。</p><p>回执仍未知；原生停止与业务完成未证实，工作区占用保留。</p></> : abandonedUnknown ? <p>执行回执仍未知；原生停止与业务完成未证实，工作区占用保留。</p> : verificationExplanation ? <p>{verificationExplanation}</p> : ['waiting','failed'].includes(mission.status) || missionStalled(mission) ? <p>{wait?.budget_reason || (runtimeBlocked ? '命令环境需要处理；授权范围由你选择。' : '以当前快照为准，活动记录仅供追溯。')}</p> : null}</div>
+      {headerFresh && (mission.status !== 'completed' || viewTab !== 'delivery') ? <div className="mission-current-action" data-attention={Boolean(attentionCount || mission.status === 'failed')}>
+        <div role="status" aria-live="polite" aria-atomic="true"><span className="mission-current-action-label">下一步</span><strong>{nextAction}</strong>
+          {pendingPlanChange ? <p>{pendingPlanChange.summary}{pendingPlanChange.description}</p>
+            : nativeTakeover || abandonedUnknown ? <p>执行回执仍未知，工作区占用保留。</p>
+            : <>
+              {failedWhileWaiting ? <p><b>{failedTask.spec.title}</b> · {failedSummary}</p> : null}
+              <p className="mission-action-context"><span><b>当前</b> {waitingReason || detailStatusLabel}</span><span><b>处理方</b> {responsibility}</span></p>
+            </>}</div>
         {nativeUnknown || abandonedUnknown || nativeTakeover ? <button type="button" className="btn btn-primary" onClick={()=>setNativeAttemptOpen(true)}>{abandonedUnknown ? '查看放弃收据' : nativeTakeover ? '查看接管收据' : '审阅未知执行'}</button>
         : pendingPlanChange ? <button type="button" className="btn btn-primary" onClick={() => {
           setFocusChange({ id: pendingPlanChange.id, revision: Date.now() });
           setDetailsOpen(false);
           changeView('collaboration');
         }}>{pendingPlanChange.action}</button>
+        : failedWhileWaiting ? <button className="btn btn-primary" onClick={() => { changeView('delivery'); openTask({ id: failedTask.spec.id, part: 'implementation' }); }}>查看失败原因</button>
         : mission.status==='awaiting_assignment' ? <button className="btn btn-primary" onClick={()=>setAssignmentOpen(true)}>选择协作专家</button>
         : needsPersonalCandidate ? <button className="btn btn-primary" onClick={() => setTab('plan')}>查看工作区授权</button>
         : ['draft','planned'].includes(mission.status) ? <button className="btn btn-primary" disabled={planning} onClick={()=>void generatePlan()}>{planning?'生成中':'生成执行计划'}</button>
         : mission.status==='awaiting_confirmation' ? <button className="btn btn-primary" onClick={()=>setTab('plan')}>审查计划与访问范围</button>
-        : canAct && (verificationRunLive || mission.status==='active') && progress.awaitingVerification > 0 ? <button className="btn btn-primary" onClick={()=>changeView('delivery')}>查看验收详情</button>
-        : canAct && mission.status==='active' && progress.running > 0 ? <button className="btn" onClick={()=>changeView('timeline')}>查看执行现场</button>
-        : missionStalled(mission) ? <button className="btn btn-primary" onClick={()=>setTab('plan')}>查看失败原因</button>
         : runtimeBlocked ? <button className="btn btn-primary" onClick={()=>setRuntimeWorkspaceOpen(true)}>处理命令环境</button>
         : canAct && legacyRetry ? <button className="btn btn-primary" disabled={Boolean(rechecking)} onClick={()=>void recheckTask(legacyRetry.task.spec.id, legacyRetry.task.verification_run_id, legacyRetry.override)}>{rechecking === legacyRetry.task.spec.id ? '提交中' : '确认覆盖并重试核验'}</button>
         : mission.status==='waiting' && budgetExhausted && wait?.can_increase_budget ? <button className="btn btn-primary" onClick={()=>setBudgetExtensionOpen(true)}><Plus size={14}/>{legacyCandidates.length ? '补充核验时限' : '增加预算并继续'}</button>
         : canAct && resumeAction ? <button className={resumeAction.kind === 'verification' ? 'btn btn-primary' : 'btn'} disabled={controlling} onClick={()=>void controlMission('resume')}>{resumeAction.label}</button>
-        : mission.status==='completed' ? <button className="btn" onClick={()=>{setViewTab('delivery');}}>查看交付结果</button>
-        : mission.status==='failed' ? <button className="btn" onClick={()=>changeView('timeline')}>查看失败原因</button> : null}
+        : approvalRuns.length === 1 && onOpenWorkflowRun ? <button className="btn btn-primary" onClick={() => onOpenWorkflowRun(approvalRuns[0].workflow_run_id!)}>处理执行事项</button>
+        : mission.status==='completed' && viewTab !== 'delivery' ? <button className="btn" onClick={()=>changeView('delivery')}>查看交付结果</button>
+        : mission.status==='failed' && viewTab !== 'timeline' ? <button className="btn" onClick={()=>changeView('timeline')}>查看失败原因</button>
+        : canAct && (verificationRunLive || mission.status==='active') && progress.awaitingVerification > 0 && viewTab !== 'delivery' ? <button className="btn" onClick={()=>changeView('delivery')}>查看验收详情</button>
+        : (progress.running > 0 || missionDeliveryUncertain(mission)) && viewTab !== 'timeline' ? <button className="btn" onClick={()=>changeView('timeline')}>查看执行现场</button> : null}
 
       </div> : null}
       {headerFresh && approvalRuns.length ? <details className="mission-detail-panel"><summary>待处理的执行事项 · {approvalRuns.length} 项</summary>{approvalRuns.map(item=><div className="task-related-execution" key={item.id} data-todo-id={executionTodoId(item.workflow_run_id || item.id, item.current_step_id || '', item.pause_kind || '')}><span>{taskTitle(mission,item.mission_task_id||'') || item.title} · {activityStatusLabel(item)}</span>{onOpenWorkflowRun&&item.workflow_run_id?<button className="btn btn-primary" onClick={()=>onOpenWorkflowRun(item.workflow_run_id!)}>处理执行事项</button>:null}</div>)}</details>:null}
@@ -901,7 +936,7 @@ function MissionWorkbenchDetail({ missionId, initialMessageDraft = '', onMessage
           aria-expanded={detailsOpen && !selection} onClick={() => detailsOpen && !selection ? closeDetails() : setTab('overview')}><ClipboardList size={16}/></button>
       </div>
       <div className={'mission-desktop-workspace' + (detailsOpen && !narrow ? ' has-context-panel' : '')}>
-      <div className="mission-workspace-main">
+      <div className="mission-workspace-main" ref={mainScroll}>
         <div className="mission-coordination-view" role="tabpanel" hidden={viewTab !== 'collaboration'} id={tabsId + '-panel-collaboration'} aria-labelledby={tabsId + '-collaboration'}>
           <MissionCoordination message={messageDraft} onMessageChange={setMessageDraft} scrollPosition={conversationScroll}
             focusChange={focusChange} mission={mission} events={events} busy={messageBusy} fresh={!actionsBlocked && !ENDED_STATUSES.has(mission.status)}
@@ -911,16 +946,38 @@ function MissionWorkbenchDetail({ missionId, initialMessageDraft = '', onMessage
               catch (cause) { setError(formatError(cause,'要求未撤回')); } finally { setMessageBusy(false); }
             }} />
         </div>
+        <div role="tabpanel" hidden={viewTab !== 'overview'} id={tabsId + '-panel-overview'} aria-labelledby={tabsId + '-overview'}>
+          {viewTab === 'overview' && mission.status === 'completed' && scheduledDelivery ? <MissionScheduledDeliveryEvidence
+            key={JSON.stringify([missionId, mission.handoff?.source_reference, resultTarget?.resultSha256])}
+            missionId={missionId} occurrenceId={mission.handoff?.source_reference || ''} missionStatus={mission.status}
+            expectedResultSha256={resultTarget?.resultSha256} expectedPlanSha256={mission.plan_sha256}
+            progress={progress} /> : null}
+          {viewTab === 'overview' ? <MissionWorkbenchOverview mission={mission} model={model} events={events} fresh={headerFresh}
+            onSelect={openTask} onView={(view, taskId) => {
+              changeView(view);
+              if (taskId) {
+                if (view === 'timeline') setTimelineTarget({ id: taskId, revision: Date.now() });
+                setSelection({ id: taskId });
+                setDetailsOpen(false);
+                requestAnimationFrame(() => document.getElementById(tabsId + '-' + view)?.focus({ preventScroll: true }));
+              }
+            }} /> : null}
+        </div>
         <div role="tabpanel" hidden={viewTab !== 'graph'} id={tabsId + '-panel-graph'} aria-labelledby={tabsId + '-graph'}>
           {graphVisited ? <Suspense fallback={<BusyIndicator size={16} />}><TaskGraph model={model} missionId={missionId}
             selectedId={selection?.id || ''} onSelect={openTask} narrow={narrow} visible={viewTab === 'graph'} /></Suspense> : null}
         </div>
         <div role="tabpanel" hidden={viewTab !== 'timeline'} id={tabsId + '-panel-timeline'} aria-labelledby={tabsId + '-timeline'}>
-          {viewTab === 'timeline' ? <MissionExecutionTimeline model={model} missionId={missionId} events={events} activities={relatedActivities}
-            historyComplete={historyComplete} nativeTools={mission.workspace.execution_mode === 'native_tools'} selectedId={selection?.id || ''} visible onSelect={openTask} onOpenRun={onOpenWorkflowRun} /> : null}
+          {timelineVisited ? <MissionExecutionTimeline model={model} missionId={missionId} events={events} activities={relatedActivities}
+            historyComplete={historyComplete} nativeTools={mission.workspace.execution_mode === 'native_tools'} target={timelineTarget}
+            initialLane={timelineReturn?.lane} initialAllEvents={timelineReturn?.allEvents} visible={viewTab === 'timeline'} onSelect={openTask}
+            onOpenRun={onOpenWorkflowRun ? (runId, lane, allEvents) => {
+              missionTimelineReturn.current = { missionId, lane, allEvents, scroll: mainScroll.current?.scrollTop ?? 0 };
+              onOpenWorkflowRun(runId);
+            } : undefined} /> : null}
         </div>
       {viewTab==='delivery'?<div className="mission-delivery-view" role="tabpanel" id={tabsId + '-panel-delivery'} aria-labelledby={tabsId + '-delivery'}>
-        <MissionDeliveryMatrix mission={mission} model={model} events={events} hasPublicationSource={scheduledDelivery} onSelect={openTask}/>        {scheduledDelivery && mission.handoff ? (
+        {scheduledDelivery && mission.handoff ? (
           <div id={tabsId + '-publication'}><MissionScheduledDeliveryEvidence
             key={JSON.stringify([missionId, mission.handoff.source_reference])}
             missionId={missionId}
@@ -932,8 +989,17 @@ function MissionWorkbenchDetail({ missionId, initialMessageDraft = '', onMessage
           /></div>
         ) : null}
         {resultTarget?.resultSha256 && !scheduledDelivery ? <p role="status">此任务未提供可核验的正式发布来源，无法定位请求版本。</p> : null}
+        {!scheduledDelivery ? <section className="mission-detail-panel mission-handoff-verdict" aria-label="验收结论">
+          <h3>验收结论</h3>
+          <p><strong>{progress.total ? progress.done + '/' + progress.total + ' 组已通过独立验收' : '暂无验收记录'}</strong>
+            {progress.awaitingVerification ? <span> · {progress.awaitingVerification} 项待验收</span> : null}</p>
+          {failedTask ? <button type="button" className="btn btn-quiet" onClick={() => openTask({ id: failedTask.spec.id, part: 'implementation' })}>
+            查看未通过项 · {failedTask.spec.title}
+          </button> : null}
+        </section> : null}
+        {!scheduledDelivery ? <MissionWorkspaceOutputs key={JSON.stringify([missionId, mission.workspace.root, mission.plan_sha256])} mission={mission} /> : null}
+        <MissionDeliveryMatrix mission={mission} model={model} events={events} hasPublicationSource={scheduledDelivery} onSelect={openTask}/>
         <MissionEvidence mission={mission} events={events} onOpenRun={onOpenWorkflowRun} targetTaskId={resultTarget?.missionTaskId} targetRevision={openAssignmentRevision}/>
-        {!scheduledDelivery ? <section className="mission-detail-panel"><h3>验收状态</h3><p>{verificationExplanation || (progress.total > 0 && progress.done === progress.total ? '交付任务已全部验收。' : '可查看已有验收证据。')}</p><p>{progress.done}/{progress.total || cardTasks.length} 项已通过 · {progress.awaitingVerification} 项待验收</p></section> : null}
         {mission.status==='completed'?<details className="mission-workflow-save mission-optional-export"><summary>保存为可复用工作流</summary><p>保存后进入“我的能力”，移除本次路径、授权与私有记录。</p><CollaborationWorkflowExportPanel mission={mission}/></details>:null}
       </div>:null}
       </div>
@@ -946,11 +1012,13 @@ function MissionWorkbenchDetail({ missionId, initialMessageDraft = '', onMessage
           <dl className="mission-selected-facts">
             <div><dt>状态</dt><dd>{selectedTask.label}</dd></div>
             {selectedTask.role ? <div><dt>执行角色</dt><dd>{selectedTask.role}</dd></div> : null}
-            {selectedTask.upstream.length ? <div><dt>未完成前置</dt><dd>{selectedTask.upstream.map(id => model.byId.has(id)
-              ? <button key={id} type="button" className="btn btn-quiet" onClick={() => openTask({ id })}>{taskTitle(mission, id)}</button>
+            {selectedTask.upstream.length ? <div><dt>{selectedTask.task.status === 'proposed' ? '前置任务' : '未完成前置'}</dt><dd>{selectedTask.upstream.map(id => model.byId.has(id)
+              ? <button key={id} type="button" className="btn btn-quiet" onClick={() => openTask({ id })}>{model.byId.get(id)!.spec.title}</button>
               : <code key={id}>{id}</code>)}</dd></div> : null}
           </dl>
           {selectedTask.task.spec.objective ? <p>{selectedTask.task.spec.objective}</p> : null}
+          {selectedTask.task.status === 'failed' && !selectedEvent
+            ? <p className="mission-selected-failure">{taskFailureReason(events, selectedTask.task.spec.id) || '原执行未通过，查看关联运行。'}</p> : null}
           {selectedEvent ? <details open key={selectedEvent.event_id}><summary>{eventLabel(selectedEvent)}</summary>
             <p>{selectedEvent.summary}</p>
             {selection?.runId && onOpenWorkflowRun ? <button type="button" className="btn btn-quiet" onClick={() => onOpenWorkflowRun(selection.runId!)}>查看来源运行</button> : null}

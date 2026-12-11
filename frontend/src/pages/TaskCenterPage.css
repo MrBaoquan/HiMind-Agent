@@ -159,13 +159,17 @@
   text-decoration: none;
 }
 
-.mission-list-link > strong {
+.mission-list-title { display: flex; align-items: baseline; gap: var(--space-1); min-width: 0; }
+.mission-list-title > strong {
+  min-width: 0;
   display: block;
   overflow: hidden;
+  white-space: nowrap;
   text-overflow: ellipsis;
   white-space: nowrap;
   font-weight: 600;
 }
+.mission-list-updated { flex: none; color: var(--primary); font-size: var(--fs-meta); }
 
 .task-center-history .mission-list-link:focus-visible {
   outline-offset: -2px;

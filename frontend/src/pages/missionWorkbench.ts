@@ -1,9 +1,14 @@
 import type { AgentActivityItem, MissionEvent, MissionTaskSpec, MissionTaskView, MissionView } from '../services/agentApi';
-import { missionDeliveries, missionRunningTasks, missionRunningVerifications, missionTaskExecutionLabel } from './missionView';
+import { missionDeliveries, missionRunningTasks, missionRunningVerifications, missionTaskAttemptResolution, missionTaskDeliveryUncertain, missionTaskExecutionLabel } from './missionView';
 
-export type MissionWorkbenchTab = 'collaboration' | 'graph' | 'timeline' | 'delivery';
+export type MissionWorkbenchTab = 'overview' | 'collaboration' | 'graph' | 'timeline' | 'delivery';
 export type MissionEvidencePart = 'implementation' | 'checks' | 'verification' | 'artifacts';
 export type MissionTaskSelection = { id: string; part?: MissionEvidencePart; event?: MissionEvent; runId?: string };
+
+// The workflow run page can unmount the Mission. Keep one return location for that navigation.
+export const missionTimelineReturn: {
+  current?: { missionId: string; scroll: number; lane: string; allEvents: boolean };
+} = {};
 
 export function missionWorkbench(mission: MissionView, activities: AgentActivityItem[], fresh: boolean) {
   const tasks: MissionTaskView[] = mission.status === 'awaiting_confirmation'
@@ -28,7 +33,9 @@ export function missionWorkbench(mission: MissionView, activities: AgentActivity
       return parent?.status !== 'completed' || parent.verification_passed !== true;
     });
     const role = [roles.get(spec.execution?.role_id) || spec.execution?.role_id, spec.execution?.executor].filter(Boolean).join(' · ');
-    return [spec.id, { task, label, live, verification, upstream, role }];
+    const uncertain = fresh && ['active', 'waiting'].includes(mission.status)
+      && (Boolean(missionTaskAttemptResolution(task)) || missionTaskDeliveryUncertain(mission, task, activities));
+    return [spec.id, { task, label, live, verification, upstream, role, uncertain }];
   }));
   return { tasks, byId, facts, deliveries, live: fresh ? implementations.size + verifications.size : null };
 }

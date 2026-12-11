@@ -198,6 +198,16 @@ export function taskFailureReason(events: MissionEvent[], taskId: string) {
   return typeof event?.payload?.reason === 'string' ? event.payload.reason : event?.summary || '';
 }
 
+export function missionFailureSummary(value: string) {
+  const message = value.trim();
+  if (message.includes('scheduled runtime lease does not match a persisted scheduled Mission')) {
+    return '此执行方式需要关联已登记的定时任务。本次执行未启动。';
+  }
+  return /[\u3400-\u9fff]/.test(message)
+    ? message.split(/\r?\n/)[0].slice(0, 150)
+    : '本次执行未能完成。可查看关联运行了解原因。';
+}
+
 export function missionStage(mission: MissionView): keyof typeof MISSION_STAGE_LABELS {
   if (['completed', 'failed', 'canceled'].includes(mission.status)) return mission.status as 'completed' | 'failed' | 'canceled';
   if (missionManualTakeoverRequired(mission)) return 'waiting';
@@ -384,6 +394,10 @@ export function progressDisclosure(mission: MissionView, events: MissionEvent[])
 export function missionNextAction(mission: MissionView, _events: MissionEvent[] = [], activities: AgentActivityItem[] = []) {
   if (missionDeliveryUncertain(mission)) return '查看原执行记录与候选变更；核对前不重试';
   if (missionManualTakeoverRequired(mission)) return '核对原轮次回执并人工接管；不自动重试或重新派发';
+  if (mission.status === 'waiting' && missionDeliveries(mission).groups.some(group =>
+    missionDeliveryLeaves(group.attempts).some(task => task.status === 'failed'))) {
+    return '查看失败原因与交付证据；核实后再决定后续处理';
+  }
   if (mission.status === 'waiting' && missionWait(mission)?.reason === 'manual_pause' && mission.tasks.some(task => task.status === 'running')) {
     return '等待当前工作收尾后，再选择继续；后续派发已暂停';
   }

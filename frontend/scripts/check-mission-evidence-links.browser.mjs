@@ -31,6 +31,7 @@ try {
   assert.match(await missing.innerText(), /未提供运行号/);
   await page.evaluate(() => window.evidenceLinksFixture.setRejected(true));
   await page.getByRole('region', { name: '当前尝试', exact: true }).locator('.mission-task-evidence > .mission-attempt-evidence > p').filter({ hasText: '本次验收未通过，保留失败证据' }).waitFor();
+  await entries.getByText('查看验收原文', { exact: true }).click();
   assert.match(await entries.innerText(), /当前核验失败正文/);
   assert.doesNotMatch(await entries.innerText(), /DECOY/);
   checks.push('missing-reference-has-no-open-action-and-rejected-verdict-retains-current-failure-evidence');

@@ -48,9 +48,24 @@ try {
     await page.screenshot({ path: resolve(evidence, name + '.png') });
   }
   const passed = label => { report.assertions.push(label); console.log('PASS ' + label); };
-  await input.waitFor();
+  await view('总览').waitFor();
+  const overview = page.getByRole('tabpanel', { name: '总览', exact: true });
+  const joiningTask = overview.locator('[data-overview-task=qa]');
+  assert.equal(await view('总览').getAttribute('aria-selected'), 'true');
+  assert.match(await page.locator('.mission-current-action').innerText(), /下一步.*2 项执行中/s);
   assert.equal(await metric('实际运行').innerText(), '2');
+  assert.equal(await metric('已验收').innerText(), '0/3');
+  assert.equal(await page.locator('.mission-overview-task-list [data-overview-task]').count(), 3);
+  await joiningTask.getByRole('button', { name: '界面导航与交互反馈', exact: true }).click();
+  await page.getByRole('complementary', { name: '界面导航与交互反馈' }).waitFor();
+  await details().click();
+  await capture('overview-parallel-light');
+  await joiningTask.getByRole('button', { name: '查看该任务的执行记录', exact: true }).click();
+  assert.equal(await view('执行时间线').getAttribute('aria-selected'), 'true');
+  assert.equal(await page.locator('[data-timeline-task=qa]').getAttribute('open'), '');
+  await page.locator('[data-timeline-task=qa]').getByRole('button', { name: /查看来源运行/ }).waitFor();
   assert.equal(await page.locator('.mission-workspace-aside').count(), 0);
+  await view('协调对话').click();
   await input.fill('待发送的离线需求草稿');
   await view('协调对话').focus();
   const begin = performance.now();
@@ -75,10 +90,18 @@ try {
   await page.waitForFunction(() => !document.querySelector('.mission-coordination textarea').value);
   assert.equal(await page.evaluate(() => window.workbenchFixture.revision), 3);
   assert.match(await page.locator('.mission-conversation').innerText(), /询问未修改计划/);
-  passed('conversation default, original draft, same-plan question, exact join dependencies and keyboard return');
+  passed('overview default, progress/responsibility split, dependency/run trace, original draft, same-plan question and keyboard return');
 
   await scene('failed');
+  await view('总览').click();
+  assert.equal(await overview.locator('[data-overview-task]').first().getAttribute('data-overview-task'), 'data');
+  await overview.locator('[data-overview-task=data]').getByRole('button', { name: '查看该任务的执行记录', exact: true }).waitFor();
   await view('任务图').click();
+  const blockedBanner = page.getByRole('region', { name: '当前前置阻塞' });
+  await blockedBanner.getByRole('button', { name: '聚焦阻塞分支', exact: true }).click();
+  assert.equal(await page.locator('.mission-graph-positions [data-focus-node=true]').count(), 1);
+  assert.equal(await page.locator('.mission-graph-positions [data-upstream=true]').count(), 2);
+  await blockedBanner.getByRole('button', { name: '界面导航与交互反馈', exact: true }).click();
   await node('qa').click();
   assert.match(await aside.innerText(), /内容数据适配与存储/);
   assert.equal(await metric('实际运行').innerText(), '1');
@@ -95,6 +118,11 @@ try {
   passed('failed dependency, missing edge, cycle and single disconnected task');
 
   await scene('verification');
+  assert.equal(await metric('其中独立验收').innerText(), '1');
+  await view('总览').click();
+  await joiningTask.getByRole('button', { name: '查看该任务的执行记录', exact: true }).waitFor();
+  await joiningTask.getByRole('button', { name: '查看独立验收', exact: true }).waitFor();
+  assert.match(await page.locator('.mission-current-action').innerText(), /独立验收|核验/);
   await view('交付').click();
   assert.equal(await metric('实际运行').innerText(), '1');
   assert.equal(await page.locator('.mission-matrix tbody tr').count(), 3);
@@ -134,7 +162,8 @@ try {
   assert.match(await page.getByRole('complementary', { name: '修复交付验收问题' }).innerText(), /返工谱系与历史/);
   await details().click();
   await action('展开尝试').click();
-  assert.equal(await page.locator('.mission-graph-node').count(), 4);
+  await page.waitForFunction(() => document.querySelectorAll('.mission-graph-node').length !== 3);
+  assert.equal(await page.locator('.mission-graph-node').count(), 4, await page.locator('.mission-graph-node').evaluateAll(nodes => nodes.map(node => node.getAttribute('data-graph-task'))));
   await view('交付').click();
   assert.equal(await page.locator('.mission-matrix tbody tr').count(), 3);
   passed('live verification, bound native paging and foreign-page rejection, source links and stable repair denominator');
@@ -172,6 +201,12 @@ try {
   await details().click();
   passed('proposal compares current revision, explicit authorization, stale rejection and one apply');
 
+  await scene('failure-waiting');
+  assert.match(await page.locator('.mission-current-action').innerText(), /查看失败原因与交付证据/);
+  await action('查看失败原因').click();
+  assert.match(await page.locator('.mission-selected-task').innerText(), /必需检查退出码 1/);
+  assert.equal(await metric('待你处理').innerText(), '1');
+  await details().click();
   await scene('budget');
   assert.equal(await metric('待你处理').innerText(), '1');
   await action('增加预算并继续').click();
@@ -193,8 +228,10 @@ try {
   await scene('continuation-error');
   await tools.locator('summary').click();
   await action('审阅候选续跑授权').click();
+  await page.waitForTimeout(150);
+  if (!(await page.locator('.error[role=alert]').count())) console.log('continuation review after click: ' + await section.innerText());
   await page.getByRole('alert').filter({ hasText: 'Fixture continuation contract rejected' }).waitFor();
-  passed('budget dialog, environment gate, existing continuation approval, resume and rejected review');
+  passed('failed execution, budget dialog, environment gate, existing continuation approval, resume and rejected review');
 
   const reflowStart = performance.now();
   await scene('many');
@@ -249,10 +286,22 @@ try {
   passed('status refresh preserves layout and scrolling, long titles and narrow modal keyboard containment');
 
   await page.setViewportSize({ width: 1440, height: 900 });
-  await view('协调对话').click();
+  await view('总览').click();
   await scene('completed');
-  assert.equal(await view('协调对话').getAttribute('aria-selected'), 'true');
+  assert.equal(await view('总览').getAttribute('aria-selected'), 'true');
+  assert.equal(await metric('已验收').innerText(), '3/3');
+  await capture('overview-completed-light');
   await view('交付').click();
+  const outputs = page.getByRole('region', { name: '工作区成果', exact: true });
+  assert.equal(await outputs.getByRole('button', { name: '查看 src/data', exact: true }).count(), 0);
+  await outputs.getByRole('button', { name: '查看 src/ui', exact: true }).click();
+  await outputs.getByText('Verified readable output', { exact: true }).waitFor();
+  assert.equal(await outputs.getByRole('button', { name: '收起 src/ui', exact: true }).count(), 1);
+  assert.match(await outputs.innerText(), /Verified readable output/);
+  assert.deepEqual(await page.evaluate(() => window.workbenchFixture.lastRead), { workspace: 'F:/fixture/exhibit', path: 'src/ui' });
+  await capture('completed-readable-output');
+  passed('completed verified output opens only a plan-approved workspace file');
+  await page.getByRole('table', { name: '' }).first().waitFor();
   await page.locator('.mission-workflow-save summary').click();
   await action('保存到我的能力').click();
   await page.waitForFunction(() => window.workbenchFixture.savedWorkflow?.missionId === 'fixture-workbench');
@@ -293,7 +342,15 @@ try {
   await scene('disconnected');
   assert.match(await section.innerText(), /连接中断/);
   await scene('waiting');
+  await view('总览').click();
+  assert.equal(await view('总览').getAttribute('aria-selected'), 'true');
+  await page.evaluate(() => window.workbenchFixture.setConfirmationContext('unknown'));
+  await refresh();
+  assert.match(await page.locator('.mission-current-action').innerText(), /核对前不重试.*由你核对原执行/s);
+  await overview.getByRole('button', { name: '查看该任务的执行记录', exact: true }).first().waitFor();
+  await scene('waiting');
   assert.equal(await metric('实际运行').innerText(), '1');
+  await page.getByRole('button', { name: /查看依赖/ }).waitFor();
   await page.evaluate(() => window.workbenchFixture.holdNextSnapshot());
   await refresh();
   await page.waitForFunction(() => window.workbenchFixture.snapshotHeld);
@@ -310,6 +367,7 @@ try {
   await page.locator('[data-mission-id=other-mission]').waitFor();
   await page.evaluate(() => window.workbenchFixture.releaseSnapshot());
   assert.equal(await page.locator('[data-mission-id=fixture-workbench]').count(), 0);
+  await view('协调对话').click();
   assert.equal(await input.inputValue(), '');
   assert.deepEqual(report.pageErrors, []);
   passed('incomplete, expired and disconnected snapshots disable actions, late Mission response cannot replace current view');
@@ -320,7 +378,8 @@ try {
     sessionStorage.removeItem('himind:mission-graph:fixture-workbench');
     (await import('/src/appearance/store.ts')).updateAppearance({ styleId: 'himind', colorMode: 'light' });
   });
-  await input.waitFor();
+  await view('总览').waitFor();
+  await view('协调对话').click();
   const sidebar = page.locator('#shell-sidebar');
   const search = sidebar.getByRole('textbox', { name: '搜索任务' });
   const status = sidebar.getByRole('combobox', { name: '任务状态筛选' });
@@ -342,6 +401,11 @@ try {
   await capture('shell-task-graph-1280');
   await view('执行时间线').click();
   await page.getByRole('tabpanel', { name: '执行时间线' }).waitFor();
+  assert.ok(await page.getByRole('region', { name: '近期关键变化' }).isVisible());
+  await page.getByLabel('显示技术事件').check();
+  const uiTimelineLane = page.locator('[data-timeline-task=ui]');
+  await uiTimelineLane.locator('summary').click();
+  assert.equal(await uiTimelineLane.locator('.mission-timeline-run').first().getByRole('button', { name: /查看来源运行/ }).count(), 1);
   await capture('shell-task-timeline-1280');
   await view('交付').click();
   await page.getByRole('tabpanel', { name: '交付' }).waitFor();
@@ -379,6 +443,7 @@ try {
   await drawer.waitFor();
   await title.press('Enter');
   await drawer.waitFor({ state: 'hidden' });
+  await view('协调对话').click();
   await input.waitFor();
   assert.equal(await input.inputValue(), '从列表返回后保留这条中文草稿');
   await view('任务图').click();
@@ -391,6 +456,7 @@ try {
 
   await page.setViewportSize({ width: 1920, height: 1032 });
   await page.goto(fixtureUrl + '?history');
+  await view('协调对话').click();
   await input.waitFor();
   await input.fill('任务结束前的草稿');
   await scene('empty');
@@ -404,8 +470,33 @@ try {
   await draft.click();
   await page.getByText('任务结束前的草稿', { exact: true }).waitFor();
   await draft.click();
+  await section.locator('.mission-back').click();
+  await page.locator('.mission-task-entry').first().waitFor();
+  const updatedFilter = sidebar.getByRole('combobox', { name: '任务状态筛选' });
+  await updatedFilter.waitFor();
+  assert.match(await updatedFilter.locator('option:checked').innerText(), /全部 ·/);
+  await page.evaluate(() => window.workbenchFixture.bumpUpdate());
+  await page.locator('.mission-task-entry .mission-list-updated').waitFor();
+  assert.equal(await sidebar.getByText('有更新', { exact: true }).count(), 1);
+  await updatedFilter.selectOption('mission-updated');
+  await page.locator('.mission-task-entry').waitFor();
+  assert.equal(await page.locator('.mission-task-entry').count(), 1);
+  await capture('mission-updated-filter-1920');
+  await updatedFilter.selectOption('all');
+  const visibleTaskIds = await sidebar.locator('[data-task-id]').evaluateAll(nodes => nodes.map(node => node.getAttribute('data-task-id')));
+  assert.equal(new Set(visibleTaskIds).size, visibleTaskIds.length, JSON.stringify(visibleTaskIds));
+  const updatedRow = page.locator('.mission-task-entry').first();
+  await updatedRow.getByRole('button', { name: '展项体验升级 · 桌面协作工作台', exact: true }).click();
+  await page.getByRole('heading', { name: '展项体验升级 · 桌面协作工作台', exact: true }).waitFor();
+  await page.waitForFunction(() => {
+    const views = new Map(JSON.parse(localStorage.getItem('himind:mission:last-viewed') || '[]'));
+    return views.get('fixture-history-workbench') >= Date.parse(window.workbenchFixture.missionUpdatedAt);
+  });
+  passed('Mission update filter records the viewed version and clears after opening its newer snapshot');
   const rows = sidebar.locator('.mission-task-entry');
   assert.equal(await rows.count(), 42);
+  const missionIds = await page.evaluate(() => window.workbenchFixture.catalogMissionIds);
+  assert.equal(new Set(missionIds).size, missionIds.length, JSON.stringify(missionIds));
   const historyBoxes = await rows.evaluateAll(entries => entries.map(row => ({
     height: row.getBoundingClientRect().height,
     meta: row.querySelector('.mission-list-meta').childElementCount,
