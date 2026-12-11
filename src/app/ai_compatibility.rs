@@ -23,6 +23,7 @@ pub(crate) const DEFAULT_GATEWAY_CLIENT_IDS: &[&str] = &[
     "claude-code",
     "claude-desktop",
     "opencode",
+    "antigravity",
     "continue",
     "aider",
     "crush",
@@ -702,6 +703,18 @@ fn builtin_clients() -> Vec<ClientCapability> {
     let x = CapabilitySupport::Unknown;
     let chat_sampling = sample(s, s);
     vec![
+        client(
+            "antigravity",
+            "Antigravity App",
+            &[OpenaiChat],
+            true,
+            x,
+            x,
+            u,
+            x,
+            x,
+            chat_sampling.clone(),
+        ),
         client(
             "vscode",
             "VS Code",
@@ -1963,6 +1976,7 @@ mod tests {
     }
 
     const EXPECTED_CLIENTS: &[&str] = &[
+        "antigravity",
         "vscode",
         "cc-switch",
         "codex",

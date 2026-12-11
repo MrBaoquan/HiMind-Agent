@@ -25,14 +25,16 @@ const target=isOpen?'opencode':isDesktop?'claude-desktop':'codex';
 const status={target,state:isOpen?'imported':'not_imported',client_detected:true,detail:'fixture',models:isOpen?['service/model','second']:[],service:isOpen?'custom:fixture':'',source:{capabilities:{registration_effect:isOpen?'additive':isDesktop?'configuration_profile':'changes_default',native_account:!isOpen&&!isDesktop,select_default:isOpen,selection_hint:isOpen?'添加来源不改变默认模型；用 /models 选择':'原生账号由客户端登录',load_hint:'重启客户端后核对来源'},registered:isOpen,managed:isOpen,configured_source:isOpen?'other_provider':'native_provider',default_model:isOpen?'openai/previous':'',auth_status:'unknown',effective_status:'not_verified',scope:'config_directory',config_path:'isolated/client-config',can_restore:isOpen,warnings:[]}};
 const unavailable=mode==='unreadable';
 const connected=['direct','gateway','failure','drift'].includes(mode);
+const isAntigravity=mode==='antigravity';
 if(connected)Object.assign(status,{target:'claude-desktop',state:'imported',models:['service/model'],service:'custom:fixture',direct_warning:'Claude Desktop 将直接连接所选 AI 服务，兼容处理由客户端与该服务负责。HiMind 本机网关提供的格式适配和用量记录仅在网关模式下生效。',source:{...status.source,registered:true,managed:true,configured_source:'himind',capabilities:{...status.source.capabilities,native_account:false}}});
 if(mode==='failure')status.warning='当前模型目录读取失败，请检查服务地址';
+if(isAntigravity)Object.assign(status,{target:'antigravity',state:'imported',models:['service/model'],service:'custom:fixture',source:{...status.source,registered:true,managed:true,configured_source:'himind',capabilities:{...status.source.capabilities,native_account:false}}});
 if(mode==='drift')Object.assign(status,{sync_state:'conflict',drift_detail:'客户端配置已被外部修改'});
 if(unavailable)Object.assign(status,{state:'error',sync_state:'blocked',sync_reason_codes:['binding_store_no_valid_backup'],last_error:'绑定记录不可用，请恢复有效备份',source:{...status.source,configured_source:'unknown',effective_status:'unknown'}});
 const bookkeeping={targets:[status],binding_store_state:unavailable?'unreadable':mode==='recovered'?'recovered':mode==='empty'?'ready':'missing',binding_store_error:unavailable?'绑定记录不可用，请恢复有效备份':''};
 const noop=async()=>{};
 const service={id:'fixture',display_name:'Fixture API',base_url:'https://fixture.invalid/v1',protocol:'openai-responses',model:'service/model',models:['service/model'],enabled_capabilities:['chat']};
-createRoot(document.getElementById('root')).render(<ConfirmProvider><main style={{padding:20}}><AiToolsPanel targets={[]} aiServices={{managed:{available:false},custom:{services:isOpen||unavailable||connected?[service]:[],capability_routes:{},balances:{}},clients:bookkeeping}} acpProfiles={{profiles:[],local_providers:[]}} gatewayStatus={mode==='gateway'?{running:true,gateway_clients:[{client:'claude-desktop'}]}:null} gatewayProfiles={[]} dashboardEnabled={false} identity={null} busyAction={null} testResult={null} onRefresh={()=>window.refreshes++} onApplyTarget={noop} onApplyAll={noop} onRemoveAll={noop} onRemoveTarget={noop} onOpenDirectory={noop} onTest={noop} onOpenAccount={noop} onImportAIClient={noop} onRemoveAIClient={noop} onOpenModelSources={noop} onSetBindingMode={async(...args)=>window.modeChanges.push(args)} onRestartGateway={noop} onStopGateway={noop} onSetGatewayPort={noop} onSaveAcpProfile={noop} onSetAcpProfileEnabled={noop} onRemoveAcpProfile={noop}/></main></ConfirmProvider>);
+createRoot(document.getElementById('root')).render(<ConfirmProvider><main style={{padding:20}}><AiToolsPanel targets={[]} aiServices={{managed:{available:false},custom:{services:isOpen||unavailable||connected||isAntigravity?[service]:[],capability_routes:{},balances:{}},clients:bookkeeping}} acpProfiles={{profiles:[],local_providers:[]}} gatewayStatus={isAntigravity?{running:true,gateway_clients:[{client:'antigravity'}]}:mode==='gateway'?{running:true,gateway_clients:[{client:'claude-desktop'}]}:null} gatewayProfiles={[]} dashboardEnabled={false} identity={null} busyAction={null} testResult={null} onRefresh={()=>window.refreshes++} onApplyTarget={noop} onApplyAll={noop} onRemoveAll={noop} onRemoveTarget={noop} onOpenDirectory={noop} onTest={noop} onOpenAccount={noop} onImportAIClient={noop} onRemoveAIClient={noop} onOpenModelSources={noop} onSetBindingMode={async(...args)=>window.modeChanges.push(args)} onRestartGateway={noop} onStopGateway={noop} onSetGatewayPort={noop} onSaveAcpProfile={noop} onSetAcpProfileEnabled={noop} onRemoveAcpProfile={noop}/></main></ConfirmProvider>);
 `;
 const virtual = resolve(root, '__source-fixture.tsx').replaceAll('\\', '/');
 const server = await createServer({ root, configFile: false, cacheDir: resolve(evidence, 'vite-cache'), plugins: [react(), {
@@ -80,6 +82,18 @@ try {
   assert.equal(await page.getByText('客户端配置已被外部修改', { exact: true }).isVisible(), true);
   assert.equal(await page.getByRole('button', { name: '查看差异', exact: true }).isVisible(), true);
   passed.push('real registration failures and configuration drift remain actionable');
+
+  await fresh('antigravity');
+  const agyRow=page.locator('.ai-client-row').filter({hasText:'Antigravity App'});
+  assert.equal(await agyRow.getByText('· 经本机网关',{exact:true}).isVisible(),true);
+  assert.equal(await agyRow.getByRole('button',{name:'切回直连',exact:true}).count(),0);
+  assert.equal(await agyRow.getByRole('button',{name:'使用原生账号',exact:true}).count(),0);
+  assert.equal(await agyRow.getByText(/App 2.30\+：分发会切换 App 与同机 agy/).isVisible(),true);
+  const agyNotice=await agyRow.getByText(/App 2.30\+：分发会切换 App 与同机 agy/).boundingBox();
+  assert.ok(agyNotice.width>600 && agyNotice.height<75,'gateway consequences must use the full row, not the narrow kind column');
+  assert.equal(await agyRow.locator('.ai-tool-source-select').count(),1);
+  await page.screenshot({path:resolve(evidence,'antigravity-gateway-only.png'),fullPage:true});
+  passed.push('Antigravity uses the existing source selector, shows shared gateway consequences, and offers no unsafe direct switch');
 
   await fresh();
   assert.equal(await page.getByRole('button', { name: '使用 ChatGPT 账号', exact: true }).isVisible(), true);

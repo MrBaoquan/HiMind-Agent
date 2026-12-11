@@ -28,6 +28,11 @@ pub(crate) struct ClientSourceStatus {
 
 pub(crate) fn capabilities(target: &str) -> ClientSourceCapabilities {
     let (effect, native, default, selection, load) = match target {
+        "antigravity" => (
+            "configuration_profile", false, false,
+            "分发切换 App 与同机 agy 共用的企业网关；使用网关认证，Google 账号功能暂不可用。",
+            "重启 Antigravity App 后选择模型；自动配置仅支持 2.30+，客户端加载及调用待现场核对。撤销恢复原配置。",
+        ),
         "codex" => (
             "changes_default",
             true,
