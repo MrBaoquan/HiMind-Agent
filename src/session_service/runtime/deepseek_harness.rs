@@ -177,7 +177,9 @@ impl Request {
                     .as_deref()
                     .ok_or("SESSION_EXECUTION_ACCESS_UNSUPPORTED")?,
             ))?;
-        } else if matches!(self.operation.as_str(), "create" | "probe") {
+        } else if self.operation == "create"
+            || (self.operation == "probe" && backend == Backend::OpenCode)
+        {
             backend.access(self.execution_access.as_deref())?;
         } else if self.execution_access.is_some() {
             return Err("SESSION_EXECUTION_ACCESS_IMMUTABLE".into());

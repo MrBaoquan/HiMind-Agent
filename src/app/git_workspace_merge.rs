@@ -854,7 +854,10 @@ mod tests {
         assert!(record.prepared.is_none());
         assert_eq!(load(&receipt).unwrap().unwrap().state, "needs_commit");
 
-        git(&record.checkout, &["update-index", "--force-remove", "dependency"]);
+        git(
+            &record.checkout,
+            &["update-index", "--force-remove", "dependency"],
+        );
         git(&record.checkout, &["rm", ".gitmodules"]);
         git(&record.checkout, &["commit", "--amend", "--no-edit"]);
         prepare_commit(&mut record, &receipt).unwrap();

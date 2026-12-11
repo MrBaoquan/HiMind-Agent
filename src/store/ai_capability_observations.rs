@@ -157,7 +157,9 @@ pub(crate) fn record_success_at(
         _ => None,
     };
     if let Some(opposite) = opposite {
-        store.observations.remove(&observation_key(provider, protocol, opposite.as_str()));
+        store
+            .observations
+            .remove(&observation_key(provider, protocol, opposite.as_str()));
     }
     let now = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
     let item = store
@@ -187,8 +189,13 @@ impl Snapshot {
     pub(crate) fn user_image_support(&self, provider: &str, protocol: &str) -> Option<bool> {
         [Feature::UserImageUnsupported, Feature::UserImageAccepted]
             .into_iter()
-            .find(|feature| self.observations.get(&observation_key(provider, protocol, feature.as_str()))
-                .is_some_and(|observation| observation.successes > 0 && observation_is_recent(&observation.last_seen)))
+            .find(|feature| {
+                self.observations
+                    .get(&observation_key(provider, protocol, feature.as_str()))
+                    .is_some_and(|observation| {
+                        observation.successes > 0 && observation_is_recent(&observation.last_seen)
+                    })
+            })
             .map(|feature| matches!(feature, Feature::UserImageAccepted))
     }
 

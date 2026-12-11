@@ -73,7 +73,9 @@ pub(crate) fn normalize_request(request: Value) -> Result<NormalizedResponsesReq
     normalize(request, false)
 }
 
-pub(crate) fn normalize_conversation_request(request: Value) -> Result<NormalizedResponsesRequest, String> {
+pub(crate) fn normalize_conversation_request(
+    request: Value,
+) -> Result<NormalizedResponsesRequest, String> {
     normalize(request, true)
 }
 
@@ -235,7 +237,9 @@ fn normalize_image_object(
 
     let recent = state.image_index + RECENT_INLINE_IMAGE_PREVIEWS > state.total_images;
     let duplicate = !state.seen_hashes.insert(sha256);
-    if scope == ImageScope::EarlierUserMessage || (scope == ImageScope::Default && (!recent || duplicate)) {
+    if scope == ImageScope::EarlierUserMessage
+        || (scope == ImageScope::Default && (!recent || duplicate))
+    {
         state.stats.images_replaced_with_reference += 1;
         return Ok(vec![media_note(
             &record,

@@ -170,10 +170,12 @@ impl SessionRuntimeReference {
         if !is_managed_id {
             let legacy_matches = match history_session_id {
                 Some(history_id) => session_id.strip_prefix("history:") == Some(history_id),
-                None => session_id
-                    .strip_prefix("runtime:")
-                    .and_then(|id| id.split_once(':'))
-                    == Some((runtime_provider, provider_session_id)),
+                None => {
+                    session_id
+                        .strip_prefix("runtime:")
+                        .and_then(|id| id.split_once(':'))
+                        == Some((runtime_provider, provider_session_id))
+                }
             };
             if !legacy_matches {
                 return Err("SESSION_REFERENCE_IDENTITY_MISMATCH".into());
