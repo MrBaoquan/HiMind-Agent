@@ -274,7 +274,7 @@ console.log('task view checks passed');
 // Environment waiting survives later telemetry and cannot leak across plans.
 import {missionRuntimeBlocked, missionStatusLabel, missionNextAction, missionResponsibility, missionResumeAction} from '../src/pages/missionView.ts';
 import type {MissionView, MissionEvent} from '../src/services/agentApi.ts';
-const environmentMission = {status:'waiting',plan_sha256:'current-plan', confirmation:{plan_sha256:'current-plan'}, effective_wait:{contract_version:'mission.wait.v1',plan_sha256:'current-plan',cursor:2,reason:'environment_blocked',actor:'user',environment_blocked:true,can_resume:false,can_increase_budget:true}} as MissionView;
+const environmentMission = {status:'waiting',tasks:[],plan_sha256:'current-plan', confirmation:{plan_sha256:'current-plan'}, effective_wait:{contract_version:'mission.wait.v1',plan_sha256:'current-plan',cursor:2,reason:'environment_blocked',actor:'user',environment_blocked:true,can_resume:false,can_increase_budget:true}} as MissionView;
 const runtimeEvents = [
   {event_type:'runtime_workspace_blocked',payload:{plan_sha256:'current-plan'}},
   {event_type:'task_progress',payload:{}},

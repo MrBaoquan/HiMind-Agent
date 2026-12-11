@@ -152,8 +152,8 @@
   align-content: center;
   gap: 5px;
   width: 100%;
-  min-height: 72px;
-  padding: 10px 12px;
+  min-height: 64px;
+  padding: 7px 12px;
   border-radius: var(--radius-control);
   font-weight: inherit;
   text-decoration: none;
@@ -166,7 +166,6 @@
   overflow: hidden;
   white-space: nowrap;
   text-overflow: ellipsis;
-  white-space: nowrap;
   font-weight: 600;
 }
 .mission-list-updated { flex: none; color: var(--primary); font-size: var(--fs-meta); }

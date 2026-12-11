@@ -718,7 +718,7 @@ function ToolRow(props: {
                   <button type="button" className="btn btn-primary ai-service-tool-btn" disabled={rowBusy || !sourceDraft || (sourceDraft === 'managed' && !managed.available)} onClick={() => void distributeSource()}>{rowBusy ? <BusyIndicator size={11} /> : null}{isHarness ? (sourceDraft.startsWith('profile:') ? '使用聚合入口' : '预览模型来源') : item.model?.source?.capabilities.registration_effect === 'additive' ? '添加模型来源' : '使用此服务'}</button>
                 )}
               </span>
-              {item.key === 'antigravity' ? <small className="muted" style={{ gridColumn: '1 / -1' }}>App 2.30+：分发会切换 App 与同机 agy 共用的网关认证，Google 账号功能暂不可用；重启后选择模型，撤销可恢复原配置。</small> : null}
+              {item.key === 'antigravity' ? <small className="muted" style={{ gridColumn: '1 / -1' }}>App 2.30+：分发后与同机 agy 共用网关；Google 账号功能停用。重启选模型，撤销恢复配置。</small> : null}
             </div>
           ) : null}
 

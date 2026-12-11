@@ -88,8 +88,8 @@ try {
   assert.equal(await agyRow.getByText('· 经本机网关',{exact:true}).isVisible(),true);
   assert.equal(await agyRow.getByRole('button',{name:'切回直连',exact:true}).count(),0);
   assert.equal(await agyRow.getByRole('button',{name:'使用原生账号',exact:true}).count(),0);
-  assert.equal(await agyRow.getByText(/App 2.30\+：分发会切换 App 与同机 agy/).isVisible(),true);
-  const agyNotice=await agyRow.getByText(/App 2.30\+：分发会切换 App 与同机 agy/).boundingBox();
+  assert.equal(await agyRow.getByText(/App 2.30\+：分发后与同机 agy 共用网关；Google 账号功能停用。重启选模型，撤销恢复配置。/).isVisible(),true);
+  const agyNotice=await agyRow.getByText(/App 2.30\+：分发后与同机 agy/).boundingBox();
   assert.ok(agyNotice.width>600 && agyNotice.height<75,'gateway consequences must use the full row, not the narrow kind column');
   assert.equal(await agyRow.locator('.ai-tool-source-select').count(),1);
   await page.screenshot({path:resolve(evidence,'antigravity-gateway-only.png'),fullPage:true});

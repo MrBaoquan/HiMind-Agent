@@ -235,7 +235,7 @@ function MissionWorkspaceIdentity({ mission, events, onPrepared }: { mission: Mi
       <div><dt>候选基线</dt><dd><code>{prepared.baselineHead || '未记录'}</code></dd></div>
       <div><dt>准备收据 SHA-256</dt><dd><code>{prepared.receiptSha256}</code></dd></div>
     </dl><small>来自当前工作区匹配的宿主准备记录；准备收据不代表执行授权。</small></details>
-      : <small>{scheduled.loading ? '正在读取候选准备记录' : scheduled.error || '未取得匹配当前目录的独立候选准备收据，不能据此确认源目录与候选隔离。'}</small>}
+      : <small>{scheduled.loading ? '正在读取候选准备记录' : scheduled.error || '缺少匹配当前目录的独立候选收据，尚不能确认与源目录隔离。'}</small>}
   </section>;
 }
 
