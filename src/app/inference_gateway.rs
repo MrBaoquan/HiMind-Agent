@@ -1865,7 +1865,46 @@ fn models_payload(bindings: &[&GatewayBinding], claude_desktop: bool) -> String 
             item
         })
         .collect::<Vec<_>>();
-    json!({ "object": "list", "data": data }).to_string()
+    let mut payload = json!({ "object": "list", "data": data });
+    // magpie's App catalog projection (MIT; third-party/magpie). The HTTP parser
+    // intentionally discards queries. Return both shapes for this token's surface,
+    // so discovery and models.listSource?format=antigravity share the same allowlist.
+    if !bindings.is_empty() && bindings.iter().all(|b| b.client == "antigravity") {
+        let mut shown = bindings.to_vec();
+        shown.sort_by(|a, b| {
+            b.is_default
+                .cmp(&a.is_default)
+                .then_with(|| binding_exposed_model(a).cmp(binding_exposed_model(b)))
+        });
+        let mut ids = std::collections::HashSet::new();
+        let list = shown
+            .into_iter()
+            .filter(|b| ids.insert(binding_exposed_model(b).to_string()))
+            .take(32)
+            .map(|b| {
+                let id = binding_exposed_model(b);
+                let metadata = crate::api::ai::known_model_metadata(&b.upstream_model);
+                let mut entry = json!({"modelId":id,"displayName":id});
+                if let Some(n) = metadata.context_window {
+                    entry["maxTokens"] = json!(n);
+                }
+                // CC Switch v4.0.52: an output limit without sufficient context
+                // can prevent agy from sending anything (maxMessageTokens).
+                if let Some(n) = metadata.max_output_tokens.filter(|n| {
+                    metadata
+                        .context_window
+                        .is_some_and(|c| *n > 0 && *n <= c / 2)
+                }) {
+                    entry["maxOutputTokens"] = json!(n);
+                }
+                // OpenAI-mode image transport and effort variants vary by client
+                // version. Do not advertise either before real App verification.
+                entry
+            })
+            .collect::<Vec<_>>();
+        payload["list"] = json!(list);
+    }
+    payload.to_string()
 }
 
 fn write_models_response(
@@ -5064,6 +5103,38 @@ fn write_json_error(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn antigravity_catalog_is_token_scoped_default_first_and_bounded() {
+        let mut rows = (0..35)
+            .map(|i| {
+                let mut b = binding("antigravity", "openai-chat", "fixture");
+                b.exposed_model = format!("service/model-{i:02}");
+                b.is_default = i == 34;
+                b
+            })
+            .collect::<Vec<_>>();
+        let refs = rows.iter().collect::<Vec<_>>();
+        let payload: Value = serde_json::from_str(&models_payload(&refs, false)).unwrap();
+        assert_eq!(payload["list"].as_array().unwrap().len(), 32);
+        assert_eq!(payload["list"][0]["modelId"], "service/model-34");
+        assert!(payload["list"][0].get("supportsImages").is_none());
+        assert!(payload["list"][0].get("supportsThinking").is_none());
+        for entry in payload["list"].as_array().unwrap() {
+            if let Some(output) = entry["maxOutputTokens"].as_u64() {
+                assert!(entry["maxTokens"].as_u64().unwrap() >= output * 2);
+            }
+        }
+        assert_eq!(payload["data"].as_array().unwrap().len(), 35);
+        assert!(payload["list"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|v| v["modelId"].as_str().unwrap().starts_with("service/")));
+        rows[0].client = "opencode".into();
+        let payload: Value = serde_json::from_str(&models_payload(&[&rows[0]], false)).unwrap();
+        assert!(payload.get("list").is_none());
+    }
 
     // OpenAI Responses payloads may carry `"error": null` on success. Treating
     // the presence of the key as a failure rejected DeepSeek and relay replies.

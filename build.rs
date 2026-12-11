@@ -65,6 +65,16 @@ fn octop_notice_resources() -> tauri_build::WindowsAttributes {
             "HIMIND_OCTOP_GATEWAY_ATTRIBUTION",
             "third-party/octop-gateway/README.md",
         ),
+        ("HIMIND_MAGPIE_MIT", "third-party/magpie/MIT-LICENSE.txt"),
+        ("HIMIND_MAGPIE_ATTRIBUTION", "third-party/magpie/README.md"),
+        (
+            "HIMIND_CCS_AGY_MIT",
+            "third-party/cc-switch-agy/MIT-LICENSE.txt",
+        ),
+        (
+            "HIMIND_CCS_AGY_ATTRIBUTION",
+            "third-party/cc-switch-agy/README.md",
+        ),
     ] {
         println!("cargo:rerun-if-changed={file}");
         let path = root.join(file).display().to_string().replace('\\', "\\\\");

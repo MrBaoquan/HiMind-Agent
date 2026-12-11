@@ -22,6 +22,7 @@ use std::os::windows::process::CommandExt;
 
 use crate::api::ai::{fetch_client_credential, fetch_managed_service_revision, AIClientCredential};
 
+mod antigravity;
 mod bindings_store;
 pub(crate) mod client_source;
 mod client_sqlite;
@@ -558,6 +559,7 @@ pub(crate) fn adapter_for(target: &str) -> Option<&'static dyn AIClientAdapter> 
         "claude-code" => Some(&ClaudeCodeAdapter),
         "claude-desktop" => Some(&ClaudeDesktopAdapter),
         "opencode" => Some(&OpenCodeAdapter),
+        "antigravity" => Some(&antigravity::AntigravityAdapter),
         "deepseek-harness" => Some(&deepseek_harness::DeepSeekHarnessAdapter),
         // 声明式适配表：新增同类客户端只加一行数据。
         _ => declarative_provider_adapters()
@@ -577,6 +579,7 @@ pub(crate) fn known_adapters() -> Vec<&'static dyn AIClientAdapter> {
         &ClaudeCodeAdapter,
         &ClaudeDesktopAdapter,
         &OpenCodeAdapter,
+        &antigravity::AntigravityAdapter,
         &deepseek_harness::DeepSeekHarnessAdapter,
     ];
     adapters.extend(declarative_provider_adapters());
@@ -1259,6 +1262,19 @@ pub(crate) fn import(
     expected_user_id: &str,
     request: &AIProviderImportRequest,
 ) -> Result<AIProviderImportResult, Box<dyn Error>> {
+    // Only the local gateway token may be written to Antigravity's shared App/agy config.
+    // Resolve the gateway outside the registry transaction (the probe also reads it).
+    if request.target.trim() == "antigravity"
+        && gateway_override_for(request.service_source()).is_none()
+    {
+        antigravity::check_registration(options, request)?;
+        return enable_gateway_binding(
+            options,
+            expected_user_id,
+            "antigravity",
+            request.service_source(),
+        );
+    }
     let mut result = client_transaction::run(&import_bindings_path(options), || {
         let _registry = crate::store::ai_registry::lock()?;
         // Refuse before any client file or credential resolution is touched.
@@ -1325,6 +1341,9 @@ pub(crate) fn import(
             Some(restore) => restore,
             None => adapter.owned_snapshot(options),
         };
+        if target == "antigravity" && snapshot.is_none() {
+            return Err("Antigravity 原配置快照不可用，未写入".into());
+        }
         let mut result = adapter.import(options, expected_user_id, service_source)?;
         // ADR 0114 §2：写入后按内容判定 `file_written` / `file_unchanged`（重复导入同一
         // 来源时客户端配置逐字节不变，应报「已是最新」而不是又写了一次）。
@@ -1354,6 +1373,9 @@ pub(crate) fn import(
             service_revision: resolve_service_revision(options, expected_user_id, service_source),
             ..Default::default()
         };
+        if target == "antigravity" {
+            record_applied_fields(options, target, &mut binding);
+        }
         let desired = desired_state_for_binding(options, target, &binding);
         mark_binding_applied(&mut binding, &desired);
         let desired = desired_state_for_binding(options, target, &binding);
@@ -1928,9 +1950,8 @@ fn new_binding_token() -> String {
 /// Codex 与 Claude Desktop 各自拿到自己那一族，不必建两条服务。
 fn required_protocol_family(target: &str) -> Option<AIServiceProtocolFamily> {
     match target {
-        "codex" | "workbuddy" | "vscode" | "cc-switch" | "kimi-code" | "qwen-code" => {
-            Some(AIServiceProtocolFamily::OpenAi)
-        }
+        "codex" | "workbuddy" | "vscode" | "cc-switch" | "kimi-code" | "qwen-code"
+        | "antigravity" => Some(AIServiceProtocolFamily::OpenAi),
         "claude-code" | "claude-desktop" => Some(AIServiceProtocolFamily::Anthropic),
         _ => None,
     }
@@ -2104,6 +2125,16 @@ pub(crate) fn enable_gateway_binding(
     target: &str,
     service: &str,
 ) -> Result<AIProviderImportResult, Box<dyn Error>> {
+    if target.trim() == "antigravity" {
+        antigravity::check_registration(
+            options,
+            &AIProviderImportRequest {
+                target: target.into(),
+                service: service.into(),
+                replace: true,
+            },
+        )?;
+    }
     // 网关探测必须在 `ai_registry` 租约之外完成：网关每次请求都会反向申请同一把
     // 锁来解析绑定，持锁探测在 CLI/MCP 等独立进程里必然超时（见 local_gateway_url）。
     let gateway_url = required_gateway_url(options)?;
@@ -2112,7 +2143,16 @@ pub(crate) fn enable_gateway_binding(
         load_import_bindings(options)?;
         let target = target.trim();
         let adapter = adapter_for(target).ok_or_else(|| format!("不支持的 AI 客户端：{target}"))?;
-        let credential = resolve_credential(options, expected_user_id, "gateway-binding", service)?;
+        let credential = resolve_credential(
+            options,
+            expected_user_id,
+            if target == "antigravity" {
+                "antigravity-import"
+            } else {
+                "gateway-binding"
+            },
+            service,
+        )?;
         let models = available_models(&credential)?;
         let preferred = preferred_model(&credential)?;
         let mut model_metadata = credential.model_metadata.clone();
@@ -2233,6 +2273,16 @@ pub(crate) fn enable_gateway_profile_binding(
     profile_id: &str,
     direct_service: Option<&str>,
 ) -> Result<AIProviderImportResult, Box<dyn Error>> {
+    if target.trim() == "antigravity" {
+        antigravity::check_registration(
+            options,
+            &AIProviderImportRequest {
+                target: target.into(),
+                service: direct_service.unwrap_or_default().into(),
+                replace: true,
+            },
+        )?;
+    }
     // 同上：网关探测必须在 `ai_registry` 租约之外完成。
     let gateway_url = required_gateway_url(options)?;
     let mut result = client_transaction::run(&import_bindings_path(options), || {
@@ -2380,6 +2430,12 @@ fn profile_client_entry_protocol(
     } else {
         profile.entry_protocols.clone()
     };
+    if adapter_id == "antigravity" {
+        return protocols
+            .into_iter()
+            .find(|p| matches!(p, AIServiceProtocol::OpenaiChat))
+            .ok_or_else(|| "Antigravity 企业网关入口必须包含 openai-chat 协议".into());
+    }
     if adapter_id == "codex" {
         return protocols
             .into_iter()
@@ -2618,6 +2674,10 @@ fn confirm_gateway_binding(
     token: &str,
     result: &mut AIProviderImportResult,
 ) {
+    // A successful host probe proves routing, not that the App loaded its config.
+    if target == "antigravity" {
+        return;
+    }
     if !gateway_binding_reachable(gateway_url, token) {
         return;
     }
@@ -2659,6 +2719,12 @@ fn gateway_proxy_protocol(
     adapter_id: &str,
     upstream_protocol: &str,
 ) -> Result<&'static str, Box<dyn Error>> {
+    if adapter_id == "antigravity" {
+        return match upstream_protocol {
+            "openai-chat" | "openai-responses" => Ok("openai-chat"),
+            _ => Err("Antigravity 当前仅接入已有 OpenAI Chat/Responses 服务；未实现 Chat → Anthropic 互译".into()),
+        };
+    }
     // Codex 0.150 起只讲 Responses（`wire_api = "chat"` 已被移除）：客户端看到
     // Responses，Chat 类上游由网关互译，否则会写出一个 CLI 直接拒绝加载的配置。
     if adapter_id == "codex" {
@@ -2735,6 +2801,9 @@ pub(crate) fn disable_gateway_binding(
     target: &str,
     allow_direct_risk: bool,
 ) -> Result<AIProviderImportResult, Box<dyn Error>> {
+    if target.trim() == "antigravity" {
+        return Err("Antigravity 仅使用本机企业网关；请撤销注册以恢复原来源".into());
+    }
     let mut result = client_transaction::run(&import_bindings_path(options), || {
         let _registry = crate::store::ai_registry::lock()?;
         let target = target.trim();
@@ -2956,7 +3025,9 @@ fn build_gateway_bindings(
                 client: client.clone(),
                 service: binding.service.clone(),
                 profile_id: String::new(),
-                entry_protocol: if gateway.protocol.trim().is_empty() {
+                entry_protocol: if client == "antigravity" {
+                    "openai-chat".to_string()
+                } else if gateway.protocol.trim().is_empty() {
                     "openai-responses".to_string()
                 } else {
                     gateway.protocol.clone()
@@ -3296,7 +3367,11 @@ fn sync_legacy_gateway_binding(
     let credential = resolve_credential(
         options,
         expected_user_id,
-        "gateway-binding",
+        if target == "antigravity" {
+            "antigravity-import"
+        } else {
+            "gateway-binding"
+        },
         &binding.service,
     )?;
     let models = available_models(&credential)?;
@@ -10906,7 +10981,7 @@ mod tests {
             assert!(ids.insert(id), "duplicate adapter id: {id}");
             assert!(!adapter.display_name().trim().is_empty());
         }
-        assert_eq!(adapters.len(), 16);
+        assert_eq!(adapters.len(), 17);
         for target in [
             "vscode",
             "cc-switch",
@@ -10917,6 +10992,7 @@ mod tests {
             "claude-code",
             "claude-desktop",
             "opencode",
+            "antigravity",
             "deepseek-harness",
             "continue",
             "aider",

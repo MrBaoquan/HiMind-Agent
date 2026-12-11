@@ -706,7 +706,7 @@ function ToolRow(props: {
                   <button type="button" className="btn btn-primary ai-service-tool-btn" onClick={onOpenModelSources}><PlugZap size={14} />新增 AI 服务</button>
                 ) : modelImported ? <>
                   {needsSync ? <button type="button" className="btn btn-primary ai-service-tool-btn" disabled={rowBusy} title={syncReasonText(clientStatus)} onClick={onSyncClient}>{rowBusy ? <BusyIndicator size={11} /> : <RefreshCw size={14} />}{isDrifted(clientStatus) ? '查看差异' : '更新配置'}</button> : null}
-                  <button type="button" className="btn ai-service-tool-btn" disabled={rowBusy} title={gatewayMode ? '切回直连：真实地址与密钥会写回工具' : '切到网关：密钥留在 Agent'} onClick={() => void switchBindingMode(gatewayMode ? 'direct' : 'gateway')}>{rowBusy ? <BusyIndicator size={11} /> : null}{gatewayMode ? '切回直连' : '切到网关'}</button>
+                  {item.key !== 'antigravity' ? <button type="button" className="btn ai-service-tool-btn" disabled={rowBusy} title={gatewayMode ? '切回直连：真实地址与密钥会写回工具' : '切到网关：密钥留在 Agent'} onClick={() => void switchBindingMode(gatewayMode ? 'direct' : 'gateway')}>{rowBusy ? <BusyIndicator size={11} /> : null}{gatewayMode ? '切回直连' : '切到网关'}</button> : null}
                   <button type="button" className="btn ai-service-tool-btn" disabled={rowBusy} onClick={() => {
                     if (isHarness) {
                       void previewHarness('remove');
@@ -718,6 +718,7 @@ function ToolRow(props: {
                   <button type="button" className="btn btn-primary ai-service-tool-btn" disabled={rowBusy || !sourceDraft || (sourceDraft === 'managed' && !managed.available)} onClick={() => void distributeSource()}>{rowBusy ? <BusyIndicator size={11} /> : null}{isHarness ? (sourceDraft.startsWith('profile:') ? '使用聚合入口' : '预览模型来源') : item.model?.source?.capabilities.registration_effect === 'additive' ? '添加模型来源' : '使用此服务'}</button>
                 )}
               </span>
+              {item.key === 'antigravity' ? <small className="muted" style={{ gridColumn: '1 / -1' }}>App 2.30+：分发会切换 App 与同机 agy 共用的网关认证，Google 账号功能暂不可用；重启后选择模型，撤销可恢复原配置。</small> : null}
             </div>
           ) : null}
 
