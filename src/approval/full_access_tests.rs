@@ -185,6 +185,45 @@ fn revoked_full_access_fact_cannot_resume_a_waiting_capability() {
 }
 
 #[test]
+fn reenabled_full_access_rejudges_old_workflow_approval() {
+    let root = home("reenable-before-execution");
+    let requester = ApprovalManager::new_in(root.clone());
+    let settings = ApprovalManager::new_in(root.clone());
+    let approve = || {
+        requester.request_workflow_approval_with_cancel(
+            "workflow-reenable",
+            "test.operation",
+            "R3",
+            "workflow fixture".into(),
+            String::new(),
+            || Ok(false),
+        )
+    };
+    settings.update_profile("full_access", true).unwrap();
+    assert_eq!(approve().unwrap(), Some(true));
+    let original = requester.latest_fact("workflow-reenable").unwrap().unwrap();
+    settings.update_profile("standard", false).unwrap();
+    settings.update_profile("full_access", true).unwrap();
+    assert!(requester
+        .ensure_full_access_decision_current("workflow-reenable")
+        .unwrap_err()
+        .contains("APPROVAL_POLICY_CHANGED"));
+    assert_eq!(approve().unwrap(), Some(true));
+    let current = requester.latest_fact("workflow-reenable").unwrap().unwrap();
+    assert_ne!(original.full_access_grant_id, current.full_access_grant_id);
+    assert_eq!(
+        requester
+            .list_recent_facts()
+            .iter()
+            .filter(|fact| fact.id == "workflow-reenable")
+            .count(),
+        2
+    );
+    drop((requester, settings));
+    let _ = fs::remove_dir_all(root);
+}
+
+#[test]
 fn enabling_full_access_resolves_live_scope_review_across_instances() {
     let root = home("pending-scope");
     let requester = ApprovalManager::new_in(root.clone());
@@ -206,6 +245,9 @@ fn enabling_full_access_resolves_live_scope_review_across_instances() {
         FULL_ACCESS_AUTO_APPROVED
     );
     assert!(requester.list_pending().is_empty());
+    settings.update_profile("standard", false).unwrap();
+    settings.update_profile("full_access", true).unwrap();
+    assert!(requester.verify_subject_approval(&pending.id, &contract).is_err());
     drop((requester, settings));
     let _ = fs::remove_dir_all(root);
 }

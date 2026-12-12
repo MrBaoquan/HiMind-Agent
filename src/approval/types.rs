@@ -117,6 +117,8 @@ pub struct ApprovalFact {
     pub resolved_at_unix: u64,
     #[serde(default)]
     pub resolution_reason: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub full_access_grant_id: Option<String>,
     #[serde(default)]
     pub owner_instance_id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -163,6 +165,8 @@ pub struct ApprovalSettings {
     /// Unix timestamp of the last explicit elevated-approval risk acknowledgement.
     #[serde(default)]
     pub risk_acknowledged_at: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub full_access_grant_id: Option<String>,
     /// Seconds the risk acknowledgement stays valid from risk_acknowledged_at.
     /// Zero keeps the acknowledgement valid until the user revokes it.
     #[serde(default = "default_risk_acknowledged_duration_seconds")]
@@ -229,6 +233,7 @@ impl Default for ApprovalSettings {
             last_bound_agent_id: String::new(),
             binding_updated_at: 0,
             risk_acknowledged_at: 0,
+            full_access_grant_id: None,
             risk_acknowledged_duration_seconds: default_risk_acknowledged_duration_seconds(),
         }
     }

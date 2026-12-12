@@ -115,7 +115,14 @@ impl ApprovalManager {
         }
         let bytes = serde_json::to_vec(&subject).map_err(|error| error.to_string())?;
         let id = format!("subject:{:x}", Sha256::digest(bytes));
-        let (status, reason) = match self.bound_approval_mode(request_type) {
+        let (mode, full_access_grant_id) = self.get_mode_for_key_with_source(
+            request_type,
+            ApprovalMode::Manual,
+            true,
+            Some("R3"),
+            true,
+        );
+        let (status, reason) = match mode {
             ApprovalMode::AutoApprove => (ApprovalFactStatus::Approved, FULL_ACCESS_AUTO_APPROVED),
             ApprovalMode::AutoDeny => (ApprovalFactStatus::Rejected, "standard_policy_auto_denied"),
             _ => (ApprovalFactStatus::Pending, ""),
@@ -161,6 +168,7 @@ impl ApprovalManager {
             created_at_unix: existing.map_or(now, |index| facts[index].created_at_unix),
             expires_at_unix: 0,
             resolution_reason: reason.into(),
+            full_access_grant_id,
             owner_instance_id: self.instance_id.clone(),
             subject: Some(subject),
         };
@@ -241,7 +249,14 @@ impl ApprovalManager {
         match fact.resolution_reason.as_str() {
             "user_approved" => Ok(fact),
             FULL_ACCESS_AUTO_APPROVED => {
-                if !self.is_full_access() {
+                // Each scheduled occurrence still verifies its durable contract
+                // against the current posture before obtaining execution authority.
+                let effective = if subject.kind == "schedule.mission.authorization" {
+                    self.is_full_access()
+                } else {
+                    self.full_access_fact_is_current(&fact)
+                };
+                if !effective {
                     return Err("合同的完全放行授权已失效，自动执行已停止".into());
                 }
                 Ok(fact)
@@ -256,17 +271,6 @@ impl ApprovalManager {
             }
             _ => Err("定时授权需要有效的合同审批来源".into()),
         }
-    }
-
-    fn bound_approval_mode(&self, request_type: &str) -> ApprovalMode {
-        self.get_mode_for_key_with_source(
-            request_type,
-            ApprovalMode::Manual,
-            true,
-            Some("R3"),
-            true,
-        )
-        .0
     }
 
     pub(crate) fn approve_standard_workspace_operation(
@@ -289,6 +293,7 @@ impl ApprovalManager {
             &format!("{description}\ninput_sha256={input_sha256}"),
             ApprovalFactStatus::Approved,
             "trusted_workspace_standard_auto_approved",
+            None,
         )?;
         self.add_log("info", &format!("标准模式可信工作区自动批准: {capability}"));
         Ok(true)
@@ -556,7 +561,7 @@ impl ApprovalManager {
         };
         if fact.status == ApprovalFactStatus::Approved
             && fact.resolution_reason == FULL_ACCESS_AUTO_APPROVED
-            && !self.is_full_access()
+            && !self.full_access_fact_is_current(&fact)
         {
             return Err("APPROVAL_POLICY_CHANGED: 完全放行已撤销或到期，未执行的操作需按标准重新判断".into());
         }
@@ -593,10 +598,13 @@ impl ApprovalManager {
 
         if let Some(fact) = self.latest_fact(approval_id)? {
             match fact.status {
-                ApprovalFactStatus::Approved => {
-                    self.ensure_full_access_decision_current(approval_id)?;
+                ApprovalFactStatus::Approved
+                    if fact.resolution_reason != FULL_ACCESS_AUTO_APPROVED
+                        || self.full_access_fact_is_current(&fact) =>
+                {
                     return Ok(Some(true));
                 }
+                ApprovalFactStatus::Approved => {}
                 ApprovalFactStatus::Rejected => return Ok(Some(false)),
                 ApprovalFactStatus::Pending => {
                     let agent_home = self
@@ -714,15 +722,18 @@ impl ApprovalManager {
         );
         // Standard policy does not let legacy rules skip this review.
         // Effective full access is the only profile-wide automatic decision.
-        let (mode, full_access_profile_auto_approved) =
-            if force_manual && !configured.1 && !matches!(&configured.0, ApprovalMode::AutoDeny) {
-                (ApprovalMode::Manual, false)
-            } else {
-                configured
-            };
+        let (mode, full_access_grant_id) = if force_manual
+            && configured.1.is_none()
+            && !matches!(&configured.0, ApprovalMode::AutoDeny)
+        {
+            (ApprovalMode::Manual, None)
+        } else {
+            configured
+        };
 
         match mode {
             ApprovalMode::AutoApprove => {
+                let full_access_profile_auto_approved = full_access_grant_id.is_some();
                 let resolution_reason = if full_access_profile_auto_approved {
                     "full_access_profile_auto_approved"
                 } else {
@@ -736,6 +747,7 @@ impl ApprovalManager {
                     &description,
                     ApprovalFactStatus::Approved,
                     resolution_reason,
+                    full_access_grant_id,
                 )?;
                 self.ensure_full_access_decision_current(&id)?;
                 let log_message = if full_access_profile_auto_approved {
@@ -755,6 +767,7 @@ impl ApprovalManager {
                     &description,
                     ApprovalFactStatus::Rejected,
                     "standard_policy_auto_denied",
+                    None,
                 )?;
                 self.add_log("warn", &format!("自动拒绝: {title}"));
                 return Ok(Some(false));
@@ -1022,6 +1035,7 @@ impl ApprovalManager {
             {
                 settings.profile = "standard".into();
                 settings.risk_acknowledged_at = 0;
+                settings.full_access_grant_id = None;
                 settings.risk_acknowledged_duration_seconds = 0;
             }
             settings.schema_version = 2;
@@ -1086,6 +1100,7 @@ impl ApprovalManager {
         settings.binding_updated_at = unix_now();
         if identity_changed {
             settings.risk_acknowledged_at = 0;
+            settings.full_access_grant_id = None;
             settings.risk_acknowledged_duration_seconds = 0;
             reset_identity_sensitive_rules(&mut settings);
             settings.profile = "standard".to_string();
@@ -1162,6 +1177,8 @@ impl ApprovalManager {
         }
         let (_file_lock, mut settings) = self.lock_settings()?;
         settings.profile = profile.to_string();
+        settings.full_access_grant_id =
+            (profile == "full_access").then(|| format!("{:032x}", rand::random::<u128>()));
         settings.risk_acknowledged_at = if profile == "full_access" && confirmed {
             unix_now()
         } else {
@@ -1258,9 +1275,7 @@ impl ApprovalManager {
             .0
     }
 
-    /// Returns the resolved mode and whether the automatic approval came from
-    /// the global full-access profile itself. This keeps audit facts accurate
-    /// when an explicit rule is also present while full access is enabled.
+    /// Returns the resolved mode and the effective full-access grant, if any.
     /// Restricted callers still honor manual and deny rules, and require an
     /// effective full-access profile for automatic approval.
     fn get_mode_for_key_with_source(
@@ -1270,7 +1285,7 @@ impl ApprovalManager {
         manual_only: bool,
         risk_level: Option<&str>,
         full_access_only: bool,
-    ) -> (ApprovalMode, bool) {
+    ) -> (ApprovalMode, Option<String>) {
         if let Ok((_file_lock, settings)) = self.lock_settings() {
             // A different workbench account must never inherit the previous
             // account's posture, so the persisted OAuth identity is re-read on
@@ -1280,28 +1295,31 @@ impl ApprovalManager {
             // stay fully usable without the workbench, so the local posture
             // keeps applying there.
             if !self.settings_identity_matches(&settings) {
-                return (ApprovalMode::Manual, false);
+                return (ApprovalMode::Manual, None);
             }
             if settings.profile == "full_access" && settings.risk_acknowledgement_valid(unix_now())
             {
-                return (ApprovalMode::AutoApprove, true);
+                return (
+                    ApprovalMode::AutoApprove,
+                    Some(Self::full_access_grant_id(&settings)),
+                );
             }
             // Creating an exact scope still creates its own durable pending
             // subject review below; the capability envelope is not a second
             // equivalent review. Revocation only removes authority and is
             // always available to a trusted host.
             if matches!(request_key, "approval.scope.request" | "approval.scope.revoke") {
-                return (ApprovalMode::AutoApprove, false);
+                return (ApprovalMode::AutoApprove, None);
             }
             if full_access_only || manual_only {
-                return (ApprovalMode::Manual, false);
+                return (ApprovalMode::Manual, None);
             }
             if risk_level.is_some_and(|risk| super::policy::risk_rank(risk) <= 1) {
-                return (ApprovalMode::AutoApprove, false);
+                return (ApprovalMode::AutoApprove, None);
             }
-            (default_mode, false)
+            (default_mode, None)
         } else {
-            (ApprovalMode::Manual, false)
+            (ApprovalMode::Manual, None)
         }
     }
 
@@ -1317,6 +1335,22 @@ impl ApprovalManager {
     }
 
     pub(crate) fn is_full_access(&self) -> bool {
+        self.effective_full_access_grant_id().is_some()
+    }
+
+    fn full_access_fact_is_current(&self, fact: &ApprovalFact) -> bool {
+        fact.full_access_grant_id.is_some()
+            && fact.full_access_grant_id == self.effective_full_access_grant_id()
+    }
+
+    fn full_access_grant_id(settings: &ApprovalSettings) -> String {
+        settings
+            .full_access_grant_id
+            .clone()
+            .unwrap_or_else(|| format!("legacy:{}", settings.risk_acknowledged_at))
+    }
+
+    fn effective_full_access_grant_id(&self) -> Option<String> {
         self.get_mode_for_key_with_source(
             "approval.full_access",
             ApprovalMode::Manual,
@@ -1348,6 +1382,7 @@ impl ApprovalManager {
             .parent()
             .unwrap_or_else(|| std::path::Path::new("."));
         let mut approved = Vec::new();
+        let grant_id = Self::full_access_grant_id(&settings);
         for fact in &mut facts {
             if fact.status != ApprovalFactStatus::Pending
                 || (fact.expires_at_unix != 0 && fact.expires_at_unix <= now)
@@ -1377,6 +1412,7 @@ impl ApprovalManager {
             fact.status = ApprovalFactStatus::Approved;
             fact.resolved_at_unix = now;
             fact.resolution_reason = FULL_ACCESS_AUTO_APPROVED.into();
+            fact.full_access_grant_id = Some(grant_id.clone());
             approved.push(fact.title.clone());
         }
         if !approved.is_empty() {
@@ -1414,6 +1450,7 @@ impl ApprovalManager {
             },
             resolved_at_unix: 0,
             resolution_reason: String::new(),
+            full_access_grant_id: None,
             owner_instance_id: self.instance_id.clone(),
             subject: None,
         });
@@ -1433,6 +1470,7 @@ impl ApprovalManager {
         description: &str,
         status: ApprovalFactStatus,
         reason: &str,
+        full_access_grant_id: Option<String>,
     ) -> Result<(), String> {
         let _file_lock = crate::store::atomic_file::lock(&self.facts_path)
             .map_err(|error| format!("锁定审批事实失败: {error}"))?;
@@ -1449,6 +1487,7 @@ impl ApprovalManager {
             expires_at_unix: now,
             resolved_at_unix: now,
             resolution_reason: reason.to_string(),
+            full_access_grant_id,
             owner_instance_id: self.instance_id.clone(),
             subject: None,
         });
@@ -1546,6 +1585,7 @@ impl ApprovalManager {
             if let Some(fact) = self.latest_fact(id)? {
                 match fact.status {
                     ApprovalFactStatus::Approved => {
+                        self.ensure_full_access_decision_current(id)?;
                         self.add_log("info", &format!("审批结果: {title} → 批准"));
                         return Ok(Some(true));
                     }

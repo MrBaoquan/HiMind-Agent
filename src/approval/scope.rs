@@ -364,6 +364,7 @@ impl ApprovalManager {
             ),
             ApprovalFactStatus::Approved,
             &format!("scope_authorization:{id}"),
+            None,
         )
     }
     pub(super) fn approve_nested_scope_review(
@@ -399,6 +400,7 @@ impl ApprovalManager {
             description,
             ApprovalFactStatus::Approved,
             &format!("scope_authorization:{id}"),
+            None,
         )?;
         Ok(true)
     }
