@@ -177,4 +177,30 @@ assert.equal(isBindingStoreUnavailable(null), false);
 const unavailableTools = buildToolConnections({ targets: [], clients: [unavailableBinding], acp: null });
 assert.equal(unavailableTools[0].state, 'attention', '不可读绑定必须进入待处理，不能当作未接入');
 assert.equal(unavailableTools[0].ready, false);
+
+// 状态与 ready 必须保持同一口径：单条接线已通且无异常即为 ready，
+// 存在漂移或配置异常时只能归入 attention，不得同时计入 ready。
+const partialConnected = buildToolConnections({
+  targets: [target('codex', 'Codex', 'configured')],
+  clients: [{ target: 'codex', state: 'not_imported', client_detected: true } as AIProviderImportStatus],
+  acp: null,
+});
+assert.equal(partialConnected[0].state, 'ready', '已接入 MCP 且使用原生账号的工具应为已就绪');
+assert.equal(partialConnected[0].ready, true);
+
+const driftedTool = buildToolConnections({
+  targets: [target('codex', 'Codex', 'configured')],
+  clients: [{ target: 'codex', state: 'imported', client_detected: true, sync_state: 'conflict' } as AIProviderImportStatus],
+  acp: null,
+});
+assert.equal(driftedTool[0].state, 'attention', '配置漂移的工具必须归入待处理');
+assert.equal(driftedTool[0].ready, false, '待处理工具不得同时计入已就绪');
+
+const idleTool = buildToolConnections({
+  targets: [target('codex', 'Codex', 'not_configured')],
+  clients: [{ target: 'codex', state: 'not_imported', client_detected: true } as AIProviderImportStatus],
+  acp: null,
+});
+assert.equal(idleTool[0].state, 'idle');
+assert.equal(idleTool[0].ready, false);
 console.log('AI service routing checks passed');

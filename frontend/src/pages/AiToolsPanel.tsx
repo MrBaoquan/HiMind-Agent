@@ -151,12 +151,14 @@ export function AiToolsPanel({
   const hasAnySource = managed.available || customServices.length > 0;
   const detected = connections.filter((item) => item.detected);
   const attention = detected.filter((item) => item.state === 'attention');
-  const ready = detected.filter((item) => item.ready);
-  const idle = detected.filter((item) => !item.ready && !item.needsAction);
+  const ready = detected.filter((item) => item.state === 'ready');
+  const idle = detected.filter((item) => item.state === 'idle');
   const undetected = connections.filter((item) => !item.detected);
   const actionable = connections.filter((item) => item.mcp && item.mcp.detected && item.mcp.state !== 'configured' && item.mcp.supports_auto_configure);
 
-  const visible = filter === 'attention' ? attention : filter === 'ready' ? ready : filter === 'idle' ? idle : detected;
+  const showFilterRow = detected.length >= FILTER_ROW_MIN_TOOLS;
+  const activeFilter = showFilterRow ? filter : 'all';
+  const visible = activeFilter === 'attention' ? attention : activeFilter === 'ready' ? ready : activeFilter === 'idle' ? idle : detected;
 
   const headline = !detected.length ? '尚未发现本机工具' : `${ready.length} 个工具可运行 · ${attention.length} 个需行动`;
   const headlineDescription = !detected.length ? '安装工具后重新检查，或在下方添加自定义执行器。'
@@ -314,7 +316,7 @@ export function AiToolsPanel({
       <section className="ai-client-section">
         <div className="ai-section-heading">
           <div><h3>工具</h3><span>展开任一工具，管理它的接入、模型与执行接线。</span></div>
-          {detected.length > 0 ? (
+          {showFilterRow ? (
             <div className="ai-binding-filter" role="group" aria-label="筛选工具">
               <button type="button" aria-pressed={filter === 'all'} onClick={() => setFilter('all')}>全部 <span>{detected.length}</span></button>
               <button type="button" aria-pressed={filter === 'attention'} onClick={() => setFilter('attention')}>待处理 <span>{attention.length}</span></button>
@@ -378,7 +380,7 @@ export function AiToolsPanel({
             />
           ))}
           {!visible.length ? (
-            <div className="ai-empty-row"><span className="ai-empty-icon"><CircleCheck size={14} /></span><span>{filter === 'attention' ? '没有待处理的工具' : filter === 'idle' ? '没有未接入的工具' : filter === 'ready' ? '还没有已就绪的工具' : '还没有检测到本机工具'}</span></div>
+            <div className="ai-empty-row"><span className="ai-empty-icon"><CircleCheck size={14} /></span><span>{activeFilter === 'attention' ? '没有待处理的工具' : activeFilter === 'idle' ? '没有未接入的工具' : activeFilter === 'ready' ? '还没有已就绪的工具' : '还没有检测到本机工具'}</span></div>
           ) : null}
         </div>
       </section>

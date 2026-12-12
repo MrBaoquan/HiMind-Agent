@@ -652,21 +652,30 @@ export function AiProvidersPanel({
     setFormStep(0);
     setFormNotice('');
   }
+  const hasUnhealthyProvider = Boolean(
+    providerCatalog?.providers.some(provider => provider.health.state === 'degraded' || provider.health.state === 'unavailable'),
+  );
+  const showCatalogBanner = catalogState !== 'ready' || hasUnhealthyProvider;
+  const formattedCatalogTime = catalogTime
+    ? new Date(catalogTime).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
+    : '';
   return (
     <div className="ai-providers-view">
       {savedNotice ? <div className="ai-save-result" role="status"><span>{savedNotice}</span>{onOpenRoutes ? <button type="button" className="btn" onClick={onOpenRoutes}>设置默认与备用</button> : null}<button type="button" className="btn" onClick={() => setSavedNotice('')}>知道了</button></div> : null}
-      <div className="ai-catalog-state" role={catalogState === 'error' || catalogState === 'denied' ? 'alert' : 'status'} aria-busy={catalogState === 'loading'}>
-        {catalogState === 'loading' ? '正在读取健康目录，AI 服务配置仍可操作。' : catalogState === 'denied' ? '无权限读取健康目录；请联系管理员授权，配置列表不受影响。' : catalogState === 'error' ? '健康目录读取失败；健康状态未知，配置列表不受影响。' : providerCatalog?.providers.some(provider => provider.health.state === 'degraded' || provider.health.state === 'unavailable') ? '健康目录已更新，部分 AI 服务不可用；请检查对应连接。' : '健康目录已更新；可逐项检查 AI 服务连接。'}
-        <span>{catalogTime ? `最近成功快照：${catalogTime}` : '尚无成功快照'}</span>
-        {catalogState === 'error' || catalogState === 'denied' ? <button className="btn" onClick={() => setCatalogRevision(value => value + 1)}>重试健康目录</button> : null}
-      </div>
+      {showCatalogBanner ? (
+        <div className="ai-catalog-state" role={catalogState === 'error' || catalogState === 'denied' ? 'alert' : 'status'} aria-busy={catalogState === 'loading'}>
+          {catalogState === 'loading' ? '正在读取健康目录，AI 服务配置仍可操作。' : catalogState === 'denied' ? '无权限读取健康目录；请联系管理员授权，配置列表不受影响。' : catalogState === 'error' ? '健康目录读取失败；健康状态未知，配置列表不受影响。' : '健康目录已更新，部分 AI 服务不可用；请检查对应连接。'}
+          <span>{catalogTime ? <time dateTime={catalogTime} title={new Date(catalogTime).toLocaleString()}>最近成功快照：{formattedCatalogTime}</time> : '尚无成功快照'}</span>
+          {catalogState === 'error' || catalogState === 'denied' ? <button className="btn" onClick={() => setCatalogRevision(value => value + 1)}>重试健康目录</button> : null}
+        </div>
+      ) : null}
       <section className={`ai-overview ${servicesLoading ? 'loading' : serviceCount ? 'ready' : 'attention'}`} aria-busy={servicesLoading}>
         <div className="ai-overview-main">
           <div className="ai-overview-icon"><PlugZap size={20} /></div>
           <div className="ai-overview-copy">
             <span className="ai-overview-eyebrow">AI 服务</span>
             <strong>{servicesLoading ? '正在读取 AI 服务…' : !aiServices && loadError ? 'AI 服务读取失败' : serviceCount ? `${serviceCount} 个本机 AI 服务` : '尚未配置本机 AI 服务'}</strong>
-            <span>对话、图像、视频和音频可共用服务；默认项在「能力路由」。</span>
+            <span>对话、图像、视频和音频可共用服务；默认项在「能力路由」。{!showCatalogBanner && catalogTime ? <> <time dateTime={catalogTime} title={new Date(catalogTime).toLocaleString()}>检查于 {formattedCatalogTime}</time></> : null}</span>
           </div>
         </div>
         <div className="ai-overview-actions">

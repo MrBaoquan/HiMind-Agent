@@ -20,10 +20,10 @@ import { clientLabel } from '../utils/clientLabels.ts';
 export type ToolCapabilities = { mcp: boolean; model: boolean; exec: boolean };
 
 /**
- * 一个工具在一行里只能有一种状态，三选一：
- *   attention = 有东西坏了要修（配置异常 / 需更新）；
- *   ready     = 该接的都接好了，或本来就无需再动（内置）；
- *   idle      = 可选接线还没接（多是用户未必想接的工具）。
+ * 一个工具在一行里只能有一种状态，三选一（列表徽章、概览统计与筛选共用同一口径）：
+ *   attention = 有东西坏了要修（配置异常 / 需更新 / 绑定不可读 / 配置漂移）；
+ *   ready     = 无异常且至少已接通一条接线，或内置无需配置；
+ *   idle      = 尚未接通任何接线（多是用户未必想接的工具）。
  * 把「能接但没接」和「接坏了」分开，是为了让「待处理」只留真需要处理的，
  * 否则一屏十几个琥珀色标签，真正的异常反而被淹没。
  */
@@ -68,10 +68,10 @@ export function toolState(item: ToolConnection): ToolState {
   if (item.builtin) return 'ready';
   const mcp = item.mcp;
   if (mcp && (mcp.state === 'needs_repair' || mcp.state === 'invalid_config')) return 'attention';
-  const mcpSettled = !mcp || mcp.state === 'configured';
-  const modelSettled = !item.model || item.model.state === 'imported';
-  const execSettled = !item.exec || item.exec.enabled;
-  return mcpSettled && modelSettled && execSettled ? 'ready' : 'idle';
+  const hasActiveConnection = mcp?.state === 'configured'
+    || item.model?.state === 'imported'
+    || Boolean(item.exec?.enabled);
+  return hasActiveConnection ? 'ready' : 'idle';
 }
 
 // 排序与状态解耦：内置置顶，其余按展示名（同名再按稳定 key）排。
@@ -124,7 +124,7 @@ export function buildToolConnections(input: {
     };
     item.detected = Boolean(item.mcp?.detected || item.model?.client_detected || item.model?.state === 'imported' || item.exec);
     item.state = toolState(item);
-    item.ready = item.builtin || item.mcp?.state === 'configured' || item.model?.state === 'imported' || Boolean(item.exec?.enabled);
+    item.ready = item.state === 'ready';
     item.needsAction = item.state === 'attention';
     return item;
   });
