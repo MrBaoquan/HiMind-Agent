@@ -12203,14 +12203,20 @@ fn conversation_preview_owner<'a>(
     };
     let owner = registration.descriptor.source.strip_prefix("plugin:")?;
     let plugin = plugins.plugin(owner)?;
-    plugin.views.iter().filter_map(|view| view.conversation_preview.as_ref())
-        .any(|preview| [
-            Some(preview.start_capability.as_str()),
-            Some(preview.status_capability.as_str()),
-            preview.stop_capability.as_deref(),
-            preview.build_capability.as_deref(),
-            preview.verify_capability.as_deref(),
-        ].contains(&Some(id.as_str())))
+    plugin
+        .views
+        .iter()
+        .filter_map(|view| view.conversation_preview.as_ref())
+        .any(|preview| {
+            [
+                Some(preview.start_capability.as_str()),
+                Some(preview.status_capability.as_str()),
+                preview.stop_capability.as_deref(),
+                preview.build_capability.as_deref(),
+                preview.verify_capability.as_deref(),
+            ]
+            .contains(&Some(id.as_str()))
+        })
         .then_some(owner)
 }
 

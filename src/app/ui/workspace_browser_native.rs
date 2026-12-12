@@ -133,7 +133,12 @@ fn unix_millis() -> u128 {
         .as_millis()
 }
 
-fn create(window: &tauri::WebviewWindow, key: &str, bounds: Rect, managed_preview: bool) -> Result<WebView, String> {
+fn create(
+    window: &tauri::WebviewWindow,
+    key: &str,
+    bounds: Rect,
+    managed_preview: bool,
+) -> Result<WebView, String> {
     let directory = crate::store::paths::agent_home().join("workbench-webview");
     std::fs::create_dir_all(&directory).map_err(|_| "WORKBENCH_BROWSER_PROFILE")?;
     let mut context = WebContext::new(Some(directory));
@@ -156,7 +161,10 @@ fn create(window: &tauri::WebviewWindow, key: &str, bounds: Rect, managed_previe
                     .all(|grant| grant.tab != navigation_tab || grant.origin == url.origin())
             });
             let preview_allowed = PREVIEW_ORIGINS.with(|origins| {
-                origins.borrow().get(&navigation_tab).map_or(true, |origin| *origin == url.origin())
+                origins
+                    .borrow()
+                    .get(&navigation_tab)
+                    .map_or(true, |origin| *origin == url.origin())
             });
             shared_allowed && preview_allowed
         });
@@ -267,14 +275,17 @@ fn operate(
     } = action
     {
         let target = parse_address(&url)?;
-        if managed_preview && !matches!(target.host_str(), Some("localhost" | "127.0.0.1" | "[::1]"))
+        if managed_preview
+            && !matches!(target.host_str(), Some("localhost" | "127.0.0.1" | "[::1]"))
         {
             return Err("WORKBENCH_BROWSER_PREVIEW_ORIGIN".into());
         }
         let current_origin = PREVIEW_ORIGINS.with(|origins| origins.borrow().get(key).cloned());
         let exists = WORKBENCH.with(|tabs| tabs.borrow().contains_key(key));
-        if exists && (current_origin.is_some() != managed_preview
-            || current_origin.is_some_and(|origin| origin != target.origin())) {
+        if exists
+            && (current_origin.is_some() != managed_preview
+                || current_origin.is_some_and(|origin| origin != target.origin()))
+        {
             return Err("WORKBENCH_BROWSER_PREVIEW_ORIGIN".into());
         }
         revoke_tab(key);
@@ -347,9 +358,15 @@ fn operate(
                     }) {
                         return Err("WORKBENCH_BROWSER_PREVIEW_ORIGIN".into());
                     }
-                    let pairs: Vec<_> = target.query_pairs().into_owned()
-                        .filter(|(key, _)| key != "__himind_preview_refresh").collect();
-                    target.query_pairs_mut().clear().extend_pairs(pairs)
+                    let pairs: Vec<_> = target
+                        .query_pairs()
+                        .into_owned()
+                        .filter(|(key, _)| key != "__himind_preview_refresh")
+                        .collect();
+                    target
+                        .query_pairs_mut()
+                        .clear()
+                        .extend_pairs(pairs)
                         .append_pair("__himind_preview_refresh", &unix_millis().to_string());
                     view.load_url(target.as_str())
                         .map_err(|_| "WORKBENCH_BROWSER_NAVIGATION")?;

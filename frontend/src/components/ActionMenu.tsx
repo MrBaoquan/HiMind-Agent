@@ -12,7 +12,7 @@ const PANEL_MARGIN = 8;
 let activeMenuCloser: (() => void) | null = null;
 const MENU_ITEMS = '[role="menuitem"], [role="menuitemcheckbox"], [role="menuitemradio"]';
 
-export function ActionMenu({ label, icon, title, variant = 'default', disabled = false, className, panelClassName = 'app-menu-dropdown', panelWidth, topBoundary, align = 'end', onOpen, children }: {
+export function ActionMenu({ label, icon, title, variant = 'default', disabled = false, className, panelClassName = 'app-menu-dropdown', panelWidth, topBoundary, align = 'end', onOpen, restoreFocusOnSelect = false, children }: {
   /** 可见文字。给了就是"页面级/详情级"入口；不给则渲染成纯图标按钮 */
   label?: string;
   icon: ReactNode;
@@ -26,6 +26,7 @@ export function ActionMenu({ label, icon, title, variant = 'default', disabled =
   topBoundary?: string;
   align?: 'start' | 'end';
   onOpen?: () => void;
+  restoreFocusOnSelect?: boolean;
   children: (close: () => void) => ReactNode;
 }) {
   const [open, setOpen] = useState(false);
@@ -170,7 +171,10 @@ export function ActionMenu({ label, icon, title, variant = 'default', disabled =
             items[next].focus();
           }}
         >
-          {children(close)}
+          {children(restoreFocusOnSelect ? () => {
+            close();
+            triggerRef.current?.focus({ preventScroll: true });
+          } : close)}
         </div>
       ) : null}
     </div>

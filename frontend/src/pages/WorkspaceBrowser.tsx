@@ -3,8 +3,10 @@ import { useEffect, useState } from 'react';
 import { agentApi } from '../services/agentApi';
 import { NativeWorkspaceBrowser, type BrowserConsoleDiagnostic } from './NativeWorkspaceBrowser';
 import type { WebComment } from './conversationReviewComments';
+import type { ManagedPreviewBrowserActions } from './ManagedPreviewToolbar';
+import type { BrowserCaptureMode } from './WorkspaceBrowserCapture';
 
-export type WorkspaceBrowserState = { history: string[]; index: number; nativeId?: string; mobile?: boolean; zoom?: number };
+export type WorkspaceBrowserState = { history: string[]; index: number; nativeId?: string; mobile?: boolean; zoom?: number; pickMode?: BrowserCaptureMode };
 export type WorkspaceBrowserJump = { id: string; comment: WebComment };
 export const emptyWorkspaceBrowser: WorkspaceBrowserState = { history: [], index: -1 };
 
@@ -24,25 +26,28 @@ function canEmbed(url: URL) {
   return ['127.0.0.1', 'localhost'].includes(url.hostname) && url.origin !== location.origin;
 }
 
-export function WorkspaceBrowser({ state, jump, controlledSession, managedPreview = false, onNavigate, onAttach, onComment, onDiagnostics }: {
+export function WorkspaceBrowser({ state, jump, controlledSession, managedPreview = false, renderToolbar, onNavigate, onAttach, onComment, onDiagnostics }: {
   state: WorkspaceBrowserState;
   jump?: WorkspaceBrowserJump;
   controlledSession?: string;
   managedPreview?: boolean;
+  renderToolbar?: (actions: ManagedPreviewBrowserActions) => React.ReactNode;
   onNavigate: (state: WorkspaceBrowserState) => void;
   onAttach?: (image: File) => Promise<boolean>;
   onComment?: React.ComponentProps<typeof NativeWorkspaceBrowser>['onComment'];
   onDiagnostics?: (items: BrowserConsoleDiagnostic[]) => boolean;
 }) {
   return '__TAURI_INTERNALS__' in window
-    ? <NativeWorkspaceBrowser state={state} jump={jump} controlledSession={controlledSession} managedPreview={managedPreview} onNavigate={onNavigate} parseAddress={addressOf} onAttach={onAttach} onComment={onComment} onDiagnostics={onDiagnostics} />
-    : <PreviewWorkspaceBrowser state={state} onNavigate={onNavigate} managedPreview={managedPreview} />;
+    ? <NativeWorkspaceBrowser state={state} jump={jump} controlledSession={controlledSession} managedPreview={managedPreview}
+        renderToolbar={renderToolbar} onNavigate={onNavigate} parseAddress={addressOf} onAttach={onAttach} onComment={onComment} onDiagnostics={onDiagnostics} />
+    : <PreviewWorkspaceBrowser state={state} onNavigate={onNavigate} managedPreview={managedPreview} renderToolbar={renderToolbar} />;
 }
 
-function PreviewWorkspaceBrowser({ state, onNavigate, managedPreview }: {
+function PreviewWorkspaceBrowser({ state, onNavigate, managedPreview, renderToolbar }: {
   state: WorkspaceBrowserState;
   onNavigate: (state: WorkspaceBrowserState) => void;
   managedPreview: boolean;
+  renderToolbar?: (actions: ManagedPreviewBrowserActions) => React.ReactNode;
 }) {
   const current = state.history[state.index] ?? '';
   const [draft, setDraft] = useState(current);
@@ -90,15 +95,17 @@ function PreviewWorkspaceBrowser({ state, onNavigate, managedPreview }: {
     }
   }
 
-  return <div className="conversation-workspace-browser">
+  const refresh = () => setReload(value => value + 1);
+  return <div className={`conversation-workspace-browser${renderToolbar ? ' managed-preview-browser' : ''}`}>
+    {renderToolbar ? renderToolbar({ ready: Boolean(embedded), reload: refresh }) :
     <form className="conversation-workspace-address" onSubmit={event => { event.preventDefault(); submit(); }}>
       <button type="button" className="btn btn-icon" aria-label="后退" title="后退" disabled={state.index < 1} onClick={() => move(state.index - 1)}><ArrowLeft size={14} /></button>
       <button type="button" className="btn btn-icon" aria-label="前进" title="前进" disabled={state.index >= state.history.length - 1} onClick={() => move(state.index + 1)}><ArrowRight size={14} /></button>
-      <button type="button" className="btn btn-icon" aria-label="刷新网页" title="刷新网页" disabled={!embedded} onClick={() => setReload(value => value + 1)}><RotateCw size={14} /></button>
+      <button type="button" className="btn btn-icon" aria-label="刷新网页" title="刷新网页" disabled={!embedded} onClick={refresh}><RotateCw size={14} /></button>
       {managedPreview ? <span className="conversation-workspace-address-locked" title={current}>{target?.host ?? '受管预览'}</span>
         : <input aria-label="网页地址" placeholder="http://localhost:3000" value={draft} spellCheck={false} onChange={event => setDraft(event.target.value)} />}
       {!managedPreview ? <button type="button" className="btn btn-icon" aria-label="在系统浏览器中打开" title="在系统浏览器中打开" disabled={!target} onClick={() => void launch()}><ExternalLink size={14} /></button> : null}
-    </form>
+    </form>}
     {notice ? <p className="conversation-workspace-notice" role="status">{notice}</p> : null}
     {embedded ? <iframe key={current + reload} className="conversation-workspace-webpage" title="本地网页预览" src={previewUrl}
       sandbox="allow-scripts allow-forms" referrerPolicy="no-referrer" /> : <div className="conversation-workspace-empty">

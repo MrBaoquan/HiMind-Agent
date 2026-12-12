@@ -7438,7 +7438,8 @@ pub(crate) async fn invoke_conversation_preview_capability(
     let mut shared_input = serde_json::Map::new();
     shared_input.insert(declaration.project_root_field.clone(), json!(project_root));
     if let Some(tool) = &declaration.tool_path {
-        let path = tool_path.filter(|value| !value.trim().is_empty())
+        let path = tool_path
+            .filter(|value| !value.trim().is_empty())
             .ok_or("CONVERSATION_PREVIEW_TOOL_PATH")?;
         shared_input.insert(tool.field.clone(), json!(path));
     }
@@ -7463,7 +7464,10 @@ pub(crate) async fn invoke_conversation_preview_capability(
             conversation_preview_runtime(&receipt, "start")?;
             return Ok(receipt);
         }
-        let status = invoke(&declaration.status_capability, Value::Object(shared_input.clone()))?;
+        let status = invoke(
+            &declaration.status_capability,
+            Value::Object(shared_input.clone()),
+        )?;
         let live_id = conversation_preview_runtime(&status, "status")?;
         if operation == "status" && status.get("ok") == Some(&Value::Bool(false)) {
             return Ok(status);
@@ -7506,18 +7510,24 @@ fn conversation_preview_runtime<'a>(
         return Ok(None);
     }
     let runtime = &receipt["runtime"];
-    let session_id = runtime["id"].as_str()
+    let session_id = runtime["id"]
+        .as_str()
         .filter(|id| !id.is_empty() && id.len() <= 256)
         .ok_or("CONVERSATION_PREVIEW_SESSION")?;
     if runtime["state"] != "running" || runtime["preview"]["kind"] != "web" {
         return Err("CONVERSATION_PREVIEW_KIND".into());
     }
-    runtime["preview"]["url"].as_str()
+    runtime["preview"]["url"]
+        .as_str()
         .and_then(|value| url::Url::parse(value).ok())
-        .filter(|url| url.scheme() == "http"
-            && matches!(url.host_str(), Some("localhost" | "127.0.0.1" | "[::1]"))
-            && url.username().is_empty() && url.password().is_none()
-            && url.query().is_none() && url.fragment().is_none())
+        .filter(|url| {
+            url.scheme() == "http"
+                && matches!(url.host_str(), Some("localhost" | "127.0.0.1" | "[::1]"))
+                && url.username().is_empty()
+                && url.password().is_none()
+                && url.query().is_none()
+                && url.fragment().is_none()
+        })
         .ok_or("CONVERSATION_PREVIEW_ORIGIN")?;
     Ok(Some(session_id))
 }
@@ -7537,11 +7547,20 @@ mod conversation_preview_tests {
             "runtime": {"id": "docs-run-7", "state": "running",
                 "preview": {"kind": "web", "url": "http://127.0.0.1:12345/site/"}}
         });
-        assert_eq!(conversation_preview_runtime(&receipt, "status"), Ok(Some("docs-run-7")));
+        assert_eq!(
+            conversation_preview_runtime(&receipt, "status"),
+            Ok(Some("docs-run-7"))
+        );
         receipt["runtime"]["preview"]["url"] = json!("http://127.0.0.1:12345/?token=secret");
-        assert_eq!(conversation_preview_runtime(&receipt, "status"), Err("CONVERSATION_PREVIEW_ORIGIN".into()));
+        assert_eq!(
+            conversation_preview_runtime(&receipt, "status"),
+            Err("CONVERSATION_PREVIEW_ORIGIN".into())
+        );
         receipt["runtime"]["preview"]["kind"] = json!("device");
-        assert_eq!(conversation_preview_runtime(&receipt, "status"), Err("CONVERSATION_PREVIEW_KIND".into()));
+        assert_eq!(
+            conversation_preview_runtime(&receipt, "status"),
+            Err("CONVERSATION_PREVIEW_KIND".into())
+        );
     }
 }
 

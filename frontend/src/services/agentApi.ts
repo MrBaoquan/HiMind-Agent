@@ -2697,7 +2697,8 @@ export type ConversationPreviewReceipt = {
     exit_code?: number;
     runtime_id?: string;
     runtime?: { id: string; state: 'running'; reused?: boolean; preview: { kind: 'web'; url: string } };
-    artifact?: { path: string; sha256?: string };
+    artifact?: { path: string; sha256?: string; file_count?: number };
+    summary?: { message?: string };
     details?: unknown;
     stderr?: string;
 };

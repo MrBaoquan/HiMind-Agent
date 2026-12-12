@@ -1,11 +1,15 @@
 import { ArrowDown, ArrowLeft, ArrowRight, ArrowUp, Camera, ExternalLink, Hand, Monitor, MousePointer2, Quote, RotateCw, Search, Smartphone, TriangleAlert } from 'lucide-react';
 import { useEffect, useRef, useState } from 'react';
+import { flushSync } from 'react-dom';
 import { agentApi, invoke } from '../services/agentApi';
 import type { WorkspaceBrowserJump, WorkspaceBrowserState } from './WorkspaceBrowser';
-import { WorkspaceBrowserCapture, type BrowserCapture, type BrowserElement } from './WorkspaceBrowserCapture';
+import type { ManagedPreviewBrowserActions } from './ManagedPreviewToolbar';
+import { WorkspaceBrowserCapture, type BrowserCapture, type BrowserCaptureMode, type BrowserElement, type BrowserPick, type Point } from './WorkspaceBrowserCapture';
+import { WorkspaceBrowserPicker } from './WorkspaceBrowserPicker';
 
 type Bounds = { x: number; y: number; width: number; height: number };
 type BrowserState = { url: string | null; can_back: boolean; can_forward: boolean; shared?: boolean };
+const zoomLevels = [50, 75, 100, 125, 150, 200];
 export type BrowserConsoleDiagnostic = { kind: string; message: string };
 type Action = { action: 'navigate'; url: string; bounds: Bounds; managed_preview?: boolean } | { action: 'show'; bounds: Bounds } |
   { action: 'hide' | 'close' | 'state' | 'back' | 'forward' | 'focus' } | { action: 'reload'; managed_preview?: boolean } |
@@ -39,11 +43,12 @@ function viewportBounds(element: HTMLElement | null): Bounds | undefined {
     width: Math.round((right - x) * scale), height: Math.round((bottom - y) * scale) };
 }
 
-export function NativeWorkspaceBrowser({ state, jump, controlledSession, managedPreview = false, onNavigate, parseAddress, onAttach, onComment, onDiagnostics }: {
+export function NativeWorkspaceBrowser({ state, jump, controlledSession, managedPreview = false, renderToolbar, onNavigate, parseAddress, onAttach, onComment, onDiagnostics }: {
   state: WorkspaceBrowserState;
   jump?: WorkspaceBrowserJump;
   controlledSession?: string;
   managedPreview?: boolean;
+  renderToolbar?: (actions: ManagedPreviewBrowserActions) => React.ReactNode;
   onNavigate: (value: WorkspaceBrowserState) => void;
   parseAddress: (value: string) => URL | undefined;
   onAttach?: (image: File) => Promise<boolean>;
@@ -60,9 +65,18 @@ export function NativeWorkspaceBrowser({ state, jump, controlledSession, managed
   const [finding, setFinding] = useState(false);
   const [query, setQuery] = useState('');
   const [capture, setCapture] = useState<BrowserCapture>();
+  const [captureMode, setCaptureMode] = useState<BrowserCaptureMode>();
+  const [menuPreview, setMenuPreview] = useState<BrowserCapture>();
+  const [capturePending, setCapturePending] = useState(false);
+  const [pick, setPick] = useState<BrowserPick>();
   const [sharing, setSharing] = useState(false);
   const findInput = useRef<HTMLInputElement>(null);
   const viewport = useRef<HTMLDivElement>(null);
+  const browserRoot = useRef<HTMLDivElement>(null);
+  const pickTrigger = useRef<HTMLButtonElement>(null);
+  const captureInProgress = useRef(false);
+  const captureSurface = useRef(false);
+  const pickMode = state.pickMode ?? 'region';
   const lastJump = useRef('');
   const snapshot = useRef({ state, onNavigate });
   snapshot.current = { state, onNavigate };
@@ -81,15 +95,35 @@ export function NativeWorkspaceBrowser({ state, jump, controlledSession, managed
     let disposed = false;
     let lastBounds = '';
     let restored = false;
+    let menuPreviewReady = false;
+    const previewMenuOpen = () => Boolean(browserRoot.current?.querySelector('.managed-preview-menu'));
     const update = async () => {
       if (running || disposed) return;
       running = true;
       try {
-        const bounds = viewportBounds(viewport.current);
+        if (previewMenuOpen() && !menuPreviewReady && !captureSurface.current) {
+          menuPreviewReady = true;
+          try {
+            const screenshot = await command<BrowserCapture>(tab, { action: 'capture' });
+            if (!disposed && screenshot && previewMenuOpen() && !captureSurface.current) {
+              flushSync(() => setMenuPreview(screenshot));
+              await viewport.current?.querySelector<HTMLImageElement>('.managed-preview-menu-preview img')?.decode();
+            }
+          } catch {
+            if (!disposed) setMenuPreview(undefined);
+          }
+        }
+        if (disposed) return;
+        const menuOpen = previewMenuOpen();
+        const bounds = captureSurface.current || menuOpen ? undefined : viewportBounds(viewport.current);
         const token = JSON.stringify(bounds) ?? '';
         if (lastBounds !== token) {
           await command(tab, bounds ? { action: 'show', bounds } : { action: 'hide' });
           lastBounds = token;
+        }
+        if (!menuOpen && menuPreviewReady) {
+          menuPreviewReady = false;
+          setMenuPreview(undefined);
         }
         let result = await command(tab, { action: 'state' });
         if (!restored && bounds) {
@@ -102,6 +136,7 @@ export function NativeWorkspaceBrowser({ state, jump, controlledSession, managed
           }
         }
         if (!disposed) sync(result);
+        else if (bounds) await command(tab, { action: 'hide' });
       } catch {
         if (!disposed) setNotice('浏览器暂时无法更新。');
       } finally {
@@ -172,16 +207,47 @@ export function NativeWorkspaceBrowser({ state, jump, controlledSession, managed
     await agentApi.openExternalUrl(live.url).catch(() => setNotice('系统浏览器未能打开此地址。'));
   }
 
-  async function openCapture() {
+  async function openCapture(mode?: BrowserCaptureMode) {
+    if (captureInProgress.current) return;
+    captureInProgress.current = true;
+    setCapturePending(true);
     setNotice('');
     try {
       const screenshot = await command<BrowserCapture>(tab, { action: 'capture' });
       const position = await command<{ x: number; y: number }>(tab, { action: 'position', url: screenshot.url }).catch(() => null);
+      captureSurface.current = true;
       await command(tab, { action: 'hide' });
+      setCaptureMode(mode);
+      setPick(undefined);
       setCapture({ ...screenshot, ...(position ? { position: { ...position, mobile, zoom } } : {}) });
+      if (mode && snapshot.current.state.pickMode !== mode) {
+        snapshot.current.onNavigate({ ...snapshot.current.state, pickMode: mode });
+      }
     } catch {
+      captureSurface.current = false;
       setNotice('无法截取当前网页。');
+    } finally {
+      captureInProgress.current = false;
+      setCapturePending(false);
     }
+  }
+
+  function closeCapture() {
+    captureSurface.current = false;
+    setCapture(undefined);
+    setPick(undefined);
+    if (captureMode) requestAnimationFrame(() => pickTrigger.current?.focus({ preventScroll: true }));
+  }
+
+  function findPage() {
+    setFinding(true);
+    requestAnimationFrame(() => findInput.current?.focus());
+  }
+
+  function changeZoom(percent: number) {
+    setZoom(percent);
+    snapshot.current.onNavigate({ ...snapshot.current.state, zoom: percent });
+    void run({ action: 'zoom', percent });
   }
 
   async function addSelection() {
@@ -225,15 +291,49 @@ export function NativeWorkspaceBrowser({ state, jump, controlledSession, managed
     snapshot.current.onNavigate({ ...snapshot.current.state, mobile: next });
   }
 
-  return <div className="conversation-workspace-browser" onKeyDown={event => {
+  const reload = () => void run({ action: 'reload', ...(managedPreview ? { managed_preview: true } : {}) });
+  const inspect = (point: Point) => command<BrowserElement | null>(tab, { action: 'element', url: capture!.url, ...point });
+  const picking = capture && captureMode && captureMode !== 'viewport' && !pick;
+  const findForm = finding ? <form className="conversation-native-browser-find" onSubmit={event => {
+    event.preventDefault();
+    if (query.trim()) void run({ action: 'find', text: query.trim(), backwards: false });
+  }}>
+    <input ref={findInput} aria-label="查找网页文字" value={query} maxLength={128} onChange={event => setQuery(event.target.value)}
+      onKeyDown={event => {
+        if (event.key !== 'Escape') return;
+        event.stopPropagation();
+        setFinding(false);
+        browserRoot.current?.querySelector<HTMLButtonElement>('[aria-label="更多"]')?.focus();
+      }} />
+    <button type="button" className="btn btn-icon" aria-label="上一个匹配" disabled={!query.trim()}
+      onClick={() => void run({ action: 'find', text: query.trim(), backwards: true })}><ArrowUp size={14} /></button>
+    <button type="submit" className="btn btn-icon" aria-label="下一个匹配" disabled={!query.trim()}><ArrowDown size={14} /></button>
+  </form> : null;
+
+  return <div ref={browserRoot} className={`conversation-workspace-browser${renderToolbar ? ' managed-preview-browser' : ''}`} onKeyDown={event => {
     if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'f') {
-      event.preventDefault(); setFinding(true); requestAnimationFrame(() => findInput.current?.focus());
+      event.preventDefault(); findPage();
     }
   }}>
-    <form className="conversation-workspace-address" onSubmit={event => { event.preventDefault(); void navigate(); }}>
+    {renderToolbar ? <>
+      {renderToolbar({
+        ready: Boolean(live?.url),
+        reload,
+        find: findPage,
+        diagnostics: onDiagnostics ? () => void reportDiagnostics() : undefined,
+        toggleViewport,
+        mobile,
+        zoom: { percent: zoom, change: step => changeZoom(step === 0 ? 100 : zoomLevels[Math.min(zoomLevels.length - 1, Math.max(0, zoomLevels.indexOf(zoom) + step))]) },
+        pick: onAttach || onComment ? {
+          mode: pickMode, trigger: pickTrigger, disabled: capturePending || Boolean(capture),
+          start: mode => void openCapture(mode),
+        } : undefined,
+      })}
+      {findForm}
+    </> : <><form className="conversation-workspace-address" onSubmit={event => { event.preventDefault(); void navigate(); }}>
       <button type="button" className="btn btn-icon" aria-label="后退" title="后退" disabled={!live?.can_back} onClick={() => void run({ action: 'back' })}><ArrowLeft size={14} /></button>
       <button type="button" className="btn btn-icon" aria-label="前进" title="前进" disabled={!live?.can_forward} onClick={() => void run({ action: 'forward' })}><ArrowRight size={14} /></button>
-      <button type="button" className="btn btn-icon" aria-label="刷新网页" title="刷新网页" disabled={!live?.url} onClick={() => void run({ action: 'reload', ...(managedPreview ? { managed_preview: true } : {}) })}><RotateCw size={14} /></button>
+      <button type="button" className="btn btn-icon" aria-label="刷新网页" title="刷新网页" disabled={!live?.url} onClick={reload}><RotateCw size={14} /></button>
       {managedPreview ? <span className="conversation-workspace-address-locked" title={live?.url ?? ''}>{live?.url ? new URL(live.url).host : '受管预览'}</span>
         : <input aria-label="网页地址" placeholder="输入网址" value={address} spellCheck={false} onChange={event => setAddress(event.target.value)} />}
       {!managedPreview ? <button type="button" className="btn btn-icon" aria-label="在系统浏览器中打开" title="在系统浏览器中打开" disabled={!live?.url} onClick={() => void openExternal()}><ExternalLink size={14} /></button> : null}
@@ -252,35 +352,25 @@ export function NativeWorkspaceBrowser({ state, jump, controlledSession, managed
       {controlledSession ? <button type="button" className="btn btn-icon" aria-label={live?.shared ? '人工接管浏览器' : '允许 Codex 操作此标签页'}
         title={live?.shared ? '人工接管浏览器' : '允许 Codex 操作当前网站'} aria-pressed={live?.shared ?? false}
         disabled={!live?.url || sharing} onClick={() => void toggleSharing()}>{live?.shared ? <Hand size={14} /> : <MousePointer2 size={14} />}</button> : null}
-      <select aria-label="网页缩放" value={zoom} disabled={!live?.url} onChange={event => {
-        const percent = Number(event.target.value); setZoom(percent);
-        snapshot.current.onNavigate({ ...snapshot.current.state, zoom: percent });
-        void run({ action: 'zoom', percent });
-      }}>{[50, 75, 100, 125, 150, 200].map(percent => <option key={percent} value={percent}>{percent}%</option>)}</select>
-      {finding ? <form className="conversation-native-browser-find" onSubmit={event => {
-        event.preventDefault(); if (query.trim()) void run({ action: 'find', text: query.trim(), backwards: false });
-      }}>
-        <input ref={findInput} aria-label="查找网页文字" value={query} maxLength={128} onChange={event => setQuery(event.target.value)}
-          onKeyDown={event => { if (event.key === 'Escape') { event.stopPropagation(); setFinding(false); } }} />
-        <button type="button" className="btn btn-icon" aria-label="上一个匹配" disabled={!query.trim()}
-          onClick={() => void run({ action: 'find', text: query.trim(), backwards: true })}><ArrowUp size={14} /></button>
-        <button type="submit" className="btn btn-icon" aria-label="下一个匹配" disabled={!query.trim()}><ArrowDown size={14} /></button>
-      </form> : null}
-    </div>
+      <select aria-label="网页缩放" value={zoom} disabled={!live?.url} onChange={event => changeZoom(Number(event.target.value))}>
+        {zoomLevels.map(percent => <option key={percent} value={percent}>{percent}%</option>)}</select>
+      {findForm}
+    </div></>}
     {notice ? <p className="conversation-workspace-notice" role="status">{notice}</p> : null}
     <div className="conversation-native-browser-stage">
       <div ref={viewport} className="conversation-native-browser-viewport" data-mobile={mobile}
-        tabIndex={live?.url ? 0 : -1} aria-label="网页内容" onFocus={() => { if (live?.url) void run({ action: 'focus' }); }}>
-        {!live?.url ? <p className="conversation-workspace-notice">输入网址打开网页</p> : null}
+        tabIndex={live?.url && !capture ? 0 : -1} aria-label="网页内容" onFocus={event => { if (event.target === event.currentTarget && live?.url && !capture) void run({ action: 'focus' }); }}>
+        {menuPreview ? <div className="managed-preview-menu-preview" aria-hidden="true">
+          <img src={`data:image/png;base64,${menuPreview.png}`} alt="" />
+        </div> : null}
+        {!live?.url ? <p className="conversation-workspace-notice">{managedPreview ? '正在加载预览…' : '输入网址打开网页'}</p> : null}
+        {picking ? <WorkspaceBrowserPicker capture={capture} mode={captureMode} inspect={inspect} onPick={setPick} onCancel={closeCapture} /> : null}
       </div>
+      {capture && captureMode && !picking ? <WorkspaceBrowserCapture capture={capture} onClose={closeCapture} onAttach={onAttach}
+        selection={{ mode: captureMode, pick }} onReselect={pick ? () => setPick(undefined) : undefined}
+        onComment={onComment} onElement={inspect} /> : null}
     </div>
-    {capture ? <WorkspaceBrowserCapture capture={capture} onClose={() => {
-      setCapture(undefined);
-      requestAnimationFrame(() => {
-        const bounds = viewportBounds(viewport.current);
-        if (bounds) void command(tab, { action: 'show', bounds }).catch(() => {});
-      });
-    }} onAttach={onAttach}
-      onComment={onComment} onElement={point => command<BrowserElement | null>(tab, { action: 'element', url: capture.url, ...point })} /> : null}
+    {capture && !captureMode ? <WorkspaceBrowserCapture capture={capture} onClose={closeCapture} onAttach={onAttach}
+      onComment={onComment} onElement={inspect} /> : null}
   </div>;
 }
