@@ -38,8 +38,8 @@ function connectorAvailabilityLabel(availability: string) {
 }
 
 const APPROVAL_PROFILE_OPTIONS = [
-  { value: 'standard', label: '标准（默认）', description: '可信工作区内日常开发自动执行；新影响确认一次后复用范围授权', icon: ShieldCheck },
-  { value: 'full_access', label: '完全放行', description: '所有本机审批自动通过，含安装、激活、工作流及定时任务', icon: UnlockKeyhole },
+  { value: 'standard', label: '标准（默认）', description: '可信区日常开发自动执行；新影响确认后复用授权', icon: ShieldCheck },
+  { value: 'full_access', label: '完全放行', description: '本机审批自动通过，待审自动继续', icon: UnlockKeyhole },
 ] satisfies ChoiceOption[];
 
 const APPROVAL_NOTIFICATION_OPTIONS = [
@@ -702,8 +702,8 @@ export function SettingsPage({
           {section === 'approval' ? <section className="card settings-section approval-settings-card">
             <div className="card-header"><span>当前策略</span><Pill kind={fullyActive ? 'warn' : 'success'}>{fullyActive ? '完全放行 · 生效中' : '标准 · 生效中'}</Pill></div>
             <div className="approval-settings-body">
-              <p className="approval-scope-summary">当前实例：{settings.instance_id || '读取中'}。设置和审批记录保存在本机；其他执行器与业务系统各自验证实际权限。</p>
-              {fullyActive ? <div className="security-note compact approval-independent-note"><LockKeyhole size={16} /><span>所有本机审批自动通过，包括来源审核、安装、激活、工作流及定时任务；有效待审请求自动继续。文件、签名与实际权限仍校验。</span></div> : null}
+              <p className="approval-scope-summary">当前实例：{settings.instance_id || '读取中'}。本机保存设置与记录；其他执行器自行校验权限。</p>
+              {fullyActive ? <div className="security-note compact approval-independent-note"><LockKeyhole size={16} /><span>审批自动通过，待审自动继续；文件、签名和权限仍校验。</span></div> : null}
               <div className="approval-settings-group" data-setting="approval-profile">
                 <div className="approval-group-heading"><strong>本机操作策略</strong><span>范围授权与业务签批独立保存</span></div>
                 <ChoiceGroup className="approval-profile-grid" label="操作审批确认程度" value={approvalProfile} options={APPROVAL_PROFILE_OPTIONS} onChange={changeApprovalProfile} />
@@ -712,8 +712,8 @@ export function SettingsPage({
               </div>
               <div className="approval-settings-group" data-setting="approval-effective">
                 <div className="approval-group-heading"><strong>当前实际行为</strong><span>{fullyActive ? '全部本机审核自动通过' : '新影响在现有授权未覆盖时确认一次'}</span></div>
-                <p>标准模式允许在选定可信工作区内读写、构建、测试、打包和保存候选。安装、激活、外发与发布按目标及候选摘要复用明确的范围授权；改动目标或撤销授权后重新判断。</p>
-                <p>业务系统要求本人办理的签批须在其指定入口完成；完全放行也不代表业务已批准。</p>
+                <p>可信工作区内开发并保存候选；安装和发布按授权范围执行。</p>
+                <p>业务签批仍须本人在指定入口办理。</p>
               </div>
               <div className="settings-scope-links"><span>提醒方式不改变审批策略。</span>{onNavigateSection ? <button type="button" className="btn btn-quiet" onClick={() => onNavigateSection('notifications')}>管理通知</button> : null}</div>
               <SettingRow title="等待确认时间" anchor="approval-timeout" description="到期未处理时停止本次操作"><ChoiceGroup label="审批等待时间" value={String(settings.timeout_seconds)} options={[{value:'30',label:'30 秒'},{value:'60',label:'1 分钟'},{value:'120',label:'2 分钟'}]} onChange={value => onTimeoutChange(Number(value))} /></SettingRow>

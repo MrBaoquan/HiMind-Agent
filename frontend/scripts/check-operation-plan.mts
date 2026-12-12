@@ -141,8 +141,8 @@ assert.match(pluginsPage, /disabled=\{!plan\?\.ready\}/, '插件安装按钮要�
 assert.match(developmentPage, /plan \? <OperationPlanCard plan=\{plan\} heading="发布计划" \/> : null/,
   '拓展发布要显示发布计划');
 assert.match(developmentPage, /const plan = preview\?\.plan;/, '发布计划取自发布预览');
-assert.match(developmentPage, /\(plan\?\.ready \?\? true\)/,
-  '发布按钮要读发布计划的 ready；计划缺失时才退回原来的判定');
+assert.match(developmentPage, /Boolean\(preview\?\.preview_revision\) && plan\?\.ready === true/,
+  '发布按钮必须绑定当前预览版本，且只有后端计划明确 ready 时才能发布');
 
 // 5. 客户端能力矩阵（P0-2）必须在界面里真的被用上，而不是只有后端命令。
 assert.match(agentApi, /clientCapabilityMatrix: \(\) => invoke<ClientCapabilityMatrix>\('get_client_capability_matrix'\)/,

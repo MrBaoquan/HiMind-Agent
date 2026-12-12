@@ -84,7 +84,7 @@ export function HelpDraftTarget({ rendered, requiresExtensionWorkspace = false, 
         const currentBinding = currentRegistry.workspaces.find(binding => binding.project_id === projectId
           && currentRoot && normalizedPath(binding.path) === currentRoot);
         if (!currentRoot || !currentBinding || currentRoot !== extensionRootKey) {
-          throw new Error('目标项目已不再绑定当前扩展开发工作区，请重新选择；也可复制提示词后手动适配。');
+          throw new Error('目标项目已移出当前工作区，请重选或复制提示词。');
         }
       }
       const live = await managedSessions.get(target.session_id);
@@ -118,7 +118,7 @@ export function HelpDraftTarget({ rendered, requiresExtensionWorkspace = false, 
   return <section className="help-target" aria-labelledby="help-target-title">
     <header className="help-target-heading"><h3 id="help-target-title">选择目标对话</h3>
       <p>{requiresExtensionWorkspace
-        ? '只显示工作区路径与当前扩展开发工作区完全一致的项目；只放入空草稿，检查后再发送。'
+        ? '仅列绑定当前工作区的项目；草稿为空，检查后再发送。'
         : '只放入空草稿，检查后再发送。'}</p></header>
     {issue ? <div role="alert" className="help-issue">{issue} <button type="button" className="btn" disabled={busy} onClick={() => setRetry(value => value + 1)}>重新读取</button></div> : null}
     {!registry && !issue ? <p role="status"><BusyIndicator />正在读取项目…</p> : null}
@@ -128,7 +128,7 @@ export function HelpDraftTarget({ rendered, requiresExtensionWorkspace = false, 
     {registry && (!requiresExtensionWorkspace || extensionWorkspace !== undefined)
       && !eligibleProjects.length && (!requiresExtensionWorkspace || extensionWorkspace?.valid)
       ? <p role="status">{requiresExtensionWorkspace
-        ? '找不到路径与当前扩展开发工作区一致的对话项目。请先登记该工作区；也可复制提示词并在绑定正确工作区的客户端中适配。'
+        ? '无匹配对话项目，请登记工作区或选择已绑定项目。'
         : registry.projects.length ? '没有可选项目。' : '还没有项目。请先在工作区登记项目。'}</p> : null}
     {eligibleProjects.length ? <label>项目<select aria-label="项目" value={projectId} disabled={busy} onChange={event => setProjectId(event.target.value)}>
       <option value="">请选择项目</option>

@@ -200,6 +200,6 @@ assert.ok(/\.credential-center-body\s*\{[^}]*padding:\s*12px 14px 14px/.test(sty
 // 才能提示「所有本机审批自动通过」，否则文案会与实际策略矛盾。
 assert.match(styles, /\.approval-independent-note\s*\{[^}]*padding-inline:\s*14px/, '审批说明必须与审批分组共用 14px 横向内边距');
 assert.match(settingsPage, /const fullyActive = approvalProfile === 'full_access' && settings\.effective_full_access === true/, '完全放行应读取宿主实际生效状态');
-assert.match(settingsPage, /\{fullyActive \? <div className="security-note compact approval-independent-note">[^\n]+所有本机审批自动通过/, '所有本机审批自动通过的说明只在完全放行生效时显示');
+assert.match(settingsPage, /\{fullyActive \? <div className="security-note compact approval-independent-note">[^\n]+审批自动通过/, '审批自动通过的说明只在完全放行生效时显示');
 
 console.log(`settings IA: ${groups.length} 组 / ${totalItems} 条，深链白名单、窄窗折叠、AI 连接约定校验通过`);
