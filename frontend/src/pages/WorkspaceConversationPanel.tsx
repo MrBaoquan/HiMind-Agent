@@ -215,6 +215,7 @@ type DraftAccessDefaults = {
   'acp.deepseek-harness'?: NativeExecutionAccess;
   'acp.opencode'?: Exclude<NativeExecutionAccess, 'workspace_write'>;
   'acp.workbuddy'?: Exclude<NativeExecutionAccess, 'workspace_write'>;
+  'acp.antigravity'?: 'full_access';
 };
 
 function normalizeDraftAccessDefaults(value: unknown): DraftAccessDefaults {
@@ -657,8 +658,18 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
   const draftServiceRoute = workBuddyDraftCatalog?.selected ?? undefined;
   const workBuddyServiceReady = Boolean(draftServiceRoute && workBuddyDraftCatalog?.selection_available
     && workBuddy?.registered_service_available);
+  const ownsCurrentPath = Boolean(projectId && paths.find(row => row.path === currentPath)?.project_id === projectId);
+  const projectAccess = ownsCurrentPath ? defaultAccess.value : {};
+  const accessChoices = accessOverrides?.path === currentPath ? accessOverrides.choices : {};
+  const codexAccess = accessChoices['personal.codex'] ?? projectAccess['personal.codex'] ?? 'text_suggestions';
+  const claudeAccess = accessChoices['personal.claude'] ?? projectAccess['personal.claude'] ?? 'selected_workspace_files';
+  const harnessAccess = accessChoices['acp.deepseek-harness'] ?? projectAccess['acp.deepseek-harness'] ?? 'read_only';
+  const opencodeAccess = accessChoices['acp.opencode'] ?? projectAccess['acp.opencode'] ?? 'read_only';
+  const workBuddyAccess = accessChoices['acp.workbuddy'] ?? projectAccess['acp.workbuddy'] ?? 'read_only';
+  const antigravityAccess = accessChoices['acp.antigravity'] ?? projectAccess['acp.antigravity'];
   const draftExecutorReady = provider === 'acp.opencode' ? opencodeSelectionReady
     : provider === 'acp.workbuddy' ? draftServiceRoute ? workBuddyServiceReady : workBuddySelectionReady
+    : provider === 'acp.antigravity' ? draftExecutor?.state === 'installed' && antigravityAccess === 'full_access'
     : draftExecutor?.state !== 'missing';
 
   useEffect(() => {
@@ -699,14 +710,6 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
       return false;
     }
   }
-  const ownsCurrentPath = Boolean(projectId && paths.find(row => row.path === currentPath)?.project_id === projectId);
-  const projectAccess = ownsCurrentPath ? defaultAccess.value : {};
-  const accessChoices = accessOverrides?.path === currentPath ? accessOverrides.choices : {};
-  const codexAccess = accessChoices['personal.codex'] ?? projectAccess['personal.codex'] ?? 'text_suggestions';
-  const claudeAccess = accessChoices['personal.claude'] ?? projectAccess['personal.claude'] ?? 'selected_workspace_files';
-  const harnessAccess = accessChoices['acp.deepseek-harness'] ?? projectAccess['acp.deepseek-harness'] ?? 'read_only';
-  const opencodeAccess = accessChoices['acp.opencode'] ?? projectAccess['acp.opencode'] ?? 'read_only';
-  const workBuddyAccess = accessChoices['acp.workbuddy'] ?? projectAccess['acp.workbuddy'] ?? 'read_only';
   const draftModelKey = provider === 'personal.codex' ? `draft:${conversationPathKey(currentPath)}`
     : `draft:${provider}:${provider === 'acp.opencode' ? opencodeInstance : ''}:${conversationPathKey(currentPath)}`;
   const workspaceKey = selectedId || `draft:${currentPath}`;
@@ -2091,7 +2094,8 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
     const access = provider === 'personal.codex' && codexAccess !== 'text_suggestions' ? codexAccess
       : provider === 'personal.claude' && claudeAccess !== 'selected_workspace_files' ? claudeAccess
       : provider === 'acp.deepseek-harness' ? harnessAccess
-      : provider === 'acp.opencode' ? opencodeAccess : provider === 'acp.workbuddy' ? workBuddyAccess : undefined;
+      : provider === 'acp.opencode' ? opencodeAccess : provider === 'acp.workbuddy' ? workBuddyAccess
+      : provider === 'acp.antigravity' ? antigravityAccess : undefined;
     targetSelectionHandled.current = true;
     const modelId = provider !== 'personal.claude' && !draftServiceRoute ? modelSelections[draftModelKey] : undefined;
     const effort = provider === 'personal.codex' && ownsCurrentPath ? reasoningChoice(modelId)?.value : undefined;
@@ -2135,7 +2139,7 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
       }
       openAttachmentsAfterCreate.current = intent === 'attach' && !currentConversation.current && currentFileDraft.current === fileDraftKey;
       if (accepted(receipt, request) && alive.current) {
-        if (request.model_id && (provider === 'acp.deepseek-harness' || provider === 'acp.opencode' || provider === 'acp.workbuddy')) {
+        if (request.model_id && (provider === 'acp.deepseek-harness' || provider === 'acp.opencode' || provider === 'acp.workbuddy' || provider === 'acp.antigravity')) {
           if (!await applyNativeSessionModel(receipt.session, request.model_id)) {
             const held = readPending(projectId).find(item => item.request_id === request.request_id
               && item.recovery && item.session_id === receipt.session.session_id);
@@ -2233,7 +2237,7 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
     const target = session.session_id === selectedId ? pendingExecutor ?? session.runtime_provider : session.runtime_provider;
     const modelId = target === 'personal.claude' ? undefined : sessionModel(session, target);
     const switching = session.session_id === selectedId ? executorOptions?.pending : undefined;
-    const expected = switching || target === 'personal.codex' || target === 'acp.opencode' ? target : undefined;
+    const expected = switching || target === 'personal.codex' || target === 'acp.opencode' || target === 'acp.antigravity' ? target : undefined;
     const choice = target === 'personal.codex' && session.project_id === projectId && !serviceCatalog?.selected
       ? reasoningChoice(modelId, session.session_id) : undefined;
     const effort = choice?.value || choice?.inherit;
@@ -3758,7 +3762,7 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
   // ACP controllers close after each turn; a stopped idle stream is expected.
   const verifiedHarnessConnection = selected?.runtime_provider === 'acp.deepseek-harness'
     && status?.subscription?.state === 'ready';
-  const readyAcp = ['acp.deepseek-harness', 'acp.opencode', 'acp.workbuddy'].includes(selected?.runtime_provider ?? '')
+  const readyAcp = ['acp.deepseek-harness', 'acp.opencode', 'acp.workbuddy', 'acp.antigravity'].includes(selected?.runtime_provider ?? '')
     && !view.activeTurn && (!nativeOutcomeUnknown || verifiedHarnessConnection)
     && ['stopped', 'not_started', 'ready'].includes(streamState ?? '');
   const disconnected = streamState && ['stale', 'retrying', 'stopped', 'not_started'].includes(streamState)
@@ -3931,7 +3935,8 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
     </>;
   }
   const draftAccess = provider === 'personal.codex' ? codexAccess : provider === 'personal.claude' ? claudeAccess
-    : provider === 'acp.deepseek-harness' ? harnessAccess : provider === 'acp.workbuddy' ? workBuddyAccess : opencodeAccess;
+    : provider === 'acp.deepseek-harness' ? harnessAccess : provider === 'acp.workbuddy' ? workBuddyAccess
+    : provider === 'acp.antigravity' ? antigravityAccess : opencodeAccess;
   const skillWorkspace = selected ? selected.workspace_ref : currentPath;
   const composerSkillScope: SkillCatalogScope | undefined = skillWorkspace && !retired && !selectedDeleted ? {
     workspace_root: skillWorkspace,
@@ -4279,6 +4284,7 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
     ? 'Claude Code 未通过认证，请在原客户端检查登录后重试。'
     : nativeAuthRequired && selected?.runtime_provider === 'acp.deepseek-harness' ? 'Harness 未通过认证，请在官方客户端检查登录后再试。'
     : nativeAuthRequired && selected?.runtime_provider === 'acp.opencode' ? 'OpenCode 未通过认证，请在原客户端检查模型来源后再试。'
+    : nativeAuthRequired && selected?.runtime_provider === 'acp.antigravity' ? 'Antigravity CLI 未通过认证。请在终端运行 agy acp --login，完成后重试。'
     : nativeOutcomeUnknown ? '连接中断，结果未知。核对文件和工具结果后再续聊。'
     : turnFailure?.kind === 'image_input_unsupported' ? '当前模型无法读取图片。'
     : turnFailure?.kind === 'route_not_found' ? '找不到所选模型或接口（HTTP 404）。'
@@ -5400,7 +5406,7 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
               </>}
             </ConversationToolbarMenu> : null}
             {composerProvider === 'personal.codex' && selected.workspace_ref
-              || (composerProvider === 'acp.opencode' || composerProvider === 'acp.deepseek-harness' || composerProvider === 'acp.workbuddy') && pendingExecutor && selected.workspace_ref
+              || (composerProvider === 'acp.opencode' || composerProvider === 'acp.deepseek-harness' || composerProvider === 'acp.workbuddy' || composerProvider === 'acp.antigravity') && pendingExecutor && selected.workspace_ref
               ? <ConversationModelMenu workspace={selected.workspace_ref!} provider={composerProvider}
                 runtimeInstanceId={executorOptions?.pending?.runtime_instance_id ?? undefined}
                 instanceRevision={draftInstanceRevision} runtimeRevision={executorRevision}
@@ -5410,10 +5416,10 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
                   ? reasoningChoice(sessionModel(selected, composerProvider), selected.session_id) : undefined}
                 services={composerProvider === 'personal.codex' ? serviceCatalog : undefined}
                 onSelectService={chooseConversationService} onOpenServices={openServiceSettings}
-                onSetUpExecutor={composerProvider === 'acp.workbuddy' ? openExecutorSettings : undefined}
+                onSetUpExecutor={composerProvider === 'acp.workbuddy' || composerProvider === 'acp.antigravity' ? openExecutorSettings : undefined}
                 executorChoices={!retired ? executorChoices : undefined} executorBusy={executorChoosing}
                 disabled={Boolean(pendingDelivery || busy || executorChoosing)} />
-              : composerProvider === 'acp.deepseek-harness' || composerProvider === 'acp.opencode' || composerProvider === 'acp.workbuddy'
+              : composerProvider === 'acp.deepseek-harness' || composerProvider === 'acp.opencode' || composerProvider === 'acp.workbuddy' || composerProvider === 'acp.antigravity'
               ? <ConversationModelMenu session={selected}
                 settings={composerModelSettings?.identity === composerModelIdentity ? composerModelSettings.value : null}
                 instanceRevision={modelInstanceRevision}
@@ -5423,7 +5429,7 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
                 onSettings={storeComposerModelSettings} onSelect={applyComposerModel}
                 runtimeRevision={executorRevision}
                 onRepair={composerProvider === 'acp.opencode' && !sidePane && !inProgress ? repairExecutor : undefined}
-                onSetUpExecutor={composerProvider === 'acp.workbuddy' ? openExecutorSettings : undefined}
+                onSetUpExecutor={composerProvider === 'acp.workbuddy' || composerProvider === 'acp.antigravity' ? openExecutorSettings : undefined}
                 services={composerProvider === 'acp.workbuddy' && !pendingExecutor ? serviceCatalog : undefined}
                 onSelectService={chooseConversationService} onOpenServices={openServiceSettings}
                 executorChoices={!retired ? executorChoices : undefined} executorBusy={executorChoosing}
@@ -5516,12 +5522,12 @@ export function WorkspaceConversationPanel({ active = true, conversationStates, 
                   defaultAccess.update(current => ({ ...current, [provider]: value }));
                 } : undefined} />
               <div className="conversation-composer-models">
-              {provider === 'personal.codex' || provider === 'acp.deepseek-harness' || provider === 'acp.opencode' || provider === 'acp.workbuddy'
+              {provider === 'personal.codex' || provider === 'acp.deepseek-harness' || provider === 'acp.opencode' || provider === 'acp.workbuddy' || provider === 'acp.antigravity'
                 ? <ConversationModelMenu key={draftModelKey} workspace={currentPath} provider={provider}
                   runtimeInstanceId={provider === 'acp.opencode' ? opencodeInstance : undefined}
                   instanceRevision={provider === 'acp.opencode' ? draftInstanceRevision : undefined} runtimeRevision={executorRevision}
                   selectedModelId={modelSelections[draftModelKey]} onSelect={id => rememberModel(draftModelKey, id)}
-                  onSetUpExecutor={provider === 'acp.workbuddy' ? openExecutorSettings : undefined}
+                  onSetUpExecutor={provider === 'acp.workbuddy' || provider === 'acp.antigravity' ? openExecutorSettings : undefined}
                   services={provider === 'acp.workbuddy' ? workBuddyDraftCatalog : undefined}
                   onSelectService={provider === 'acp.workbuddy' ? chooseWorkBuddyDraftService : undefined}
                   onOpenServices={provider === 'acp.workbuddy' ? openServiceSettings : undefined}

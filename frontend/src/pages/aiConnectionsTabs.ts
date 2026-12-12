@@ -28,6 +28,7 @@ const EXECUTOR_FIELDS = {
   'acp.deepseek-harness': 'executor-deepseek-harness',
   'acp.opencode': 'executor-opencode',
   'acp.workbuddy': 'executor-workbuddy',
+  'acp.antigravity': 'executor-antigravity',
 } as const;
 const OPENCODE_INSTANCE_FIELD = 'executor-opencode-instance-';
 

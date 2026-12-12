@@ -309,6 +309,10 @@ agentApi.acpRuntimeProfiles = async () => {
     sessionStorage.setItem('fixture-acp-profile-completed', JSON.stringify([...completed, count]));
   }
 };
+if (new URLSearchParams(location.search).has('antigravity')) {
+  const params = new URLSearchParams(location.search);
+  agentApi.conversationExecutors = async () => [{ provider_id: 'acp.antigravity', state: params.has('missing') ? 'missing' : 'installed', source: 'local' }];
+}
 agentApi.probeAcpRuntimeProfile = async () => { sessionStorage.setItem('fixture-unexpected-probe', 'true'); throw new Error('Passive selection must never probe'); };
 const fixturePaths = [{ id: 'fixture-path', project_id: 'fixture-project', path: contextStress ? 'C:/工作区/跨团队交付/版本管理/包含很长名称的子目录/dashboard-web' : workspacePreview ? 'C:/fixture/dashboard-web' : 'C:/fixture/项目目录', role: 'root', source: 'fixture', confidence: 'verified', created_at: '1' }];
 if (contextStress) fixturePaths.push({ ...fixturePaths[0], id: 'fixture-second-path', path: 'C:/工作区/跨团队交付/另一个工作目录' });
@@ -1030,6 +1034,12 @@ managedSessions.settings = async id => {
   }
   if (params.has('settings-delayed') && reads.length === 1) await new Promise<void>(resolve => window.addEventListener('fixture-settle-settings', () => resolve(), { once: true }));
   const session = backend.sessions.find(session => session.session_id === id)!;
+  if (session.runtime_provider === 'acp.antigravity') {
+    const model = sessionStorage.getItem('fixture-opencode-model') || 'gemini-fixture-a';
+    return { session_id: id, runtime_provider: session.runtime_provider, state: 'ready', current_model: { model },
+      current_source: 'native_configuration', last_used_model: null, new_conversation_default: { model: 'gemini-fixture-a' },
+      can_change_model: true, current_model_id: model, available_models: [{ id: 'gemini-fixture-a', label: 'Gemini Fixture A' }, { id: 'gemini-fixture-b', label: 'Gemini Fixture B' }], execution_access: fixtureAccess(id), observed_at: '1' };
+  }
   const unknown = params.has('settings-unknown');
   const codex = session.runtime_provider === 'personal.codex';
   const openCodePolicy = sessionStorage.getItem('fixture-opencode-policy');
@@ -2012,7 +2022,7 @@ managedSessions.sendFirst = async input => {
   const session = creation.session;
   const id = session.session_id;
   if (workBuddyServicePreview) sessionStorage.setItem('fixture-workbuddy-route:' + id, JSON.stringify(input.service_route));
-  if ((session.runtime_provider === 'acp.deepseek-harness' || session.runtime_provider === 'acp.opencode') && model_id) {
+  if ((session.runtime_provider === 'acp.deepseek-harness' || session.runtime_provider === 'acp.opencode' || session.runtime_provider === 'acp.antigravity') && model_id) {
     try {
       const confirmed = await managedSessions.setModel(id, model_id);
       if (confirmed.current_model_id !== model_id || confirmed.state === 'unavailable') throw new Error();
@@ -2039,6 +2049,12 @@ managedSessions.sendFirst = async input => {
   }
 };
 
+if (new URLSearchParams(location.search).has('antigravity')) {
+  managedSessions.acpModels = async () => {
+    if (new URLSearchParams(location.search).has('auth')) throw new Error('ANTIGRAVITY_AUTH_REQUIRED');
+    return [{ id: 'gemini-fixture-a', label: 'Gemini Fixture A' }, { id: 'gemini-fixture-b', label: 'Gemini Fixture B' }];
+  };
+}
 function AutoArchiveFixture() {
   useConversationAutoArchive(true, count => sessionStorage.setItem('fixture-auto-archived', String(count)));
   return null;

@@ -123,16 +123,21 @@ fn managed_cache_key(
 
 fn selected_profile(provider: &str, instance: Option<&str>) -> Result<AcpProfile, String> {
     if let Some(instance) = instance {
-        if provider == managed::OPENCODE_PROVIDER {
-            return managed::Installation::discover_instance(
-                managed::Backend::OpenCode,
-                Some(instance),
-            )?
-            .workflow_profile();
+        if matches!(
+            provider,
+            managed::OPENCODE_PROVIDER | managed::ANTIGRAVITY_PROVIDER
+        ) {
+            let backend = managed::Backend::for_provider(provider)
+                .ok_or("WORKFLOW_EXECUTOR_INSTANCE_UNSUPPORTED")?;
+            return managed::Installation::discover_instance(backend, Some(instance))?
+                .workflow_profile();
         }
         if instance != provider {
             return Err("WORKFLOW_EXECUTOR_INSTANCE_UNSUPPORTED".into());
         }
+    }
+    if provider == managed::ANTIGRAVITY_PROVIDER {
+        return managed::Installation::discover(managed::Backend::Antigravity)?.workflow_profile();
     }
     profile_for(provider).map_err(|error| error.to_string())
 }

@@ -44,22 +44,17 @@ impl Drop for Environment {
 struct Controllers(Vec<(Arc<AtomicBool>, std::thread::JoinHandle<()>)>);
 impl Controllers {
     fn start(&mut self, workspace: &str, instance: &str) {
+        self.start_for(Backend::OpenCode, workspace, instance)
+    }
+    fn start_for(&mut self, backend: Backend, workspace: &str, instance: &str) {
         let workspace = workspace.to_owned();
         let instance = instance.to_owned();
-        let route = controller_key(Backend::OpenCode, &instance);
+        let route = controller_key(backend, &instance);
         let scope = workspace.clone();
         controller::resolve(&route, &workspace, |listener, token, stop, ready| {
             let stopping = stop.clone();
             let handle = thread::spawn(move || {
-                serve(
-                    Backend::OpenCode,
-                    instance,
-                    listener,
-                    token,
-                    scope,
-                    stopping,
-                    ready,
-                )
+                serve(backend, instance, listener, token, scope, stopping, ready)
             });
             self.0.push((stop, handle));
         })
@@ -105,6 +100,148 @@ fn install_synthetic_peers(fixture: &Fixture) {
     std::fs::write(fixture.root.join("acp"), script).unwrap();
     acp_profiles::upsert(profile(fixture, "acp.selected-a", "native-a")).unwrap();
     acp_profiles::upsert(profile(fixture, "acp.selected-b", "native-b")).unwrap();
+}
+
+#[test]
+#[cfg(windows)]
+fn antigravity_native_profile_catalog_public_create_and_disabled_override() {
+    let _lock = crate::store::paths::test_env_lock();
+    let fixture = Fixture::new(Backend::Antigravity, false);
+    let _environment = Environment::new(&fixture);
+    let command = fixture
+        .installation
+        .acp_command_with_access(Path::new(&fixture.workspace), ExecutionAccess::ReadOnly)
+        .unwrap();
+    std::fs::copy(command.get_program(), fixture.root.join("agy.exe")).unwrap();
+    std::fs::write(fixture.root.join("acp"),r#"const p=require('node:path');process.argv=[process.execPath,p.join(__dirname,'peer.cjs'),'antigravity',p.join(__dirname,'calls.jsonl'),p.join(__dirname,'version.txt')];require('./peer.cjs');"#).unwrap();
+    let mut profile = profile(&fixture, Backend::Antigravity.provider(), "native-fixture");
+    profile.executable = fixture.root.join("agy.exe").to_string_lossy().into_owned();
+    acp_profiles::upsert(profile.clone()).unwrap();
+    let models = discover_models(Backend::Antigravity, &fixture.workspace, None).unwrap();
+    assert_eq!(models[1]["id"], "gemini-fixture-b");
+    assert!(fixture
+        .calls()
+        .iter()
+        .all(|call| call["method"] != "session/prompt"));
+    assert!(fixture
+        .calls()
+        .iter()
+        .any(|call| call["method"] == "session/close"));
+    assert_eq!(
+        crate::runtime::executor_directory::list()
+            .iter()
+            .find(|row| row["provider_id"] == "acp.antigravity")
+            .unwrap()["state"],
+        "installed"
+    );
+    let mut controllers = Controllers::default();
+    controllers.start_for(
+        Backend::Antigravity,
+        &fixture.workspace,
+        Backend::Antigravity.provider(),
+    );
+    let created=crate::session_service::invoke("managed_create",&json!({"workspace_root":fixture.workspace,
+        "runtime_provider":"acp.antigravity","execution_access":"full_access","request_id":"agy-public-create"})).unwrap();
+    let id = created["session"]["session_id"].as_str().unwrap();
+    let selected = crate::session_service::invoke(
+        "managed_model_update",
+        &json!({"session_id":id,"model_id":"gemini-fixture-b"}),
+    )
+    .unwrap();
+    assert_eq!(selected["current_model_id"], "gemini-fixture-b");
+    let queued=crate::session_service::invoke("managed_send",&json!({"session_id":id,"content":"synthetic public boundary",
+        "model_id":"gemini-fixture-b","request_id":"agy-public-send","expected_provider":"acp.antigravity","expected_execution_access":"full_access"})).unwrap();
+    assert_eq!(queued["delivery_state"], "queued");
+    // Passive enumeration must not offer this conversation-only provider to Missions.
+    assert!(crate::runtime::acp::probe_installations()
+        .iter()
+        .all(|row| row.provider != "acp.antigravity"));
+    profile.enabled = false;
+    acp_profiles::upsert(profile).unwrap();
+    assert_eq!(
+        Installation::discover(Backend::Antigravity)
+            .err()
+            .as_deref(),
+        Some("ANTIGRAVITY_DISABLED")
+    );
+}
+
+#[test]
+#[ignore = "requires an explicitly downloaded official agy executable; uses fresh isolated configuration and no login"]
+fn antigravity_official_cli_isolated_handshake_and_auth_boundary() {
+    let executable =
+        std::env::var("HIMIND_TEST_ANTIGRAVITY_EXECUTABLE").expect("explicit official CLI path");
+    let _lock = crate::store::paths::test_env_lock();
+    let fixture = Fixture::new(Backend::Antigravity, false);
+    let _environment = Environment::new(&fixture);
+    let mut profile = profile(&fixture, Backend::Antigravity.provider(), "unused");
+    profile.executable = executable;
+    profile.args = vec![
+        "acp".into(),
+        "--gemini-dir".into(),
+        fixture
+            .root
+            .join("isolated-gemini")
+            .to_string_lossy()
+            .into_owned(),
+        "--app-data-dir".into(),
+        "antigravity-cli-test".into(),
+        "--disable-telemetry".into(),
+    ];
+    profile.env = BTreeMap::from([
+        (
+            "LOCALAPPDATA".into(),
+            fixture
+                .root
+                .join("isolated-app")
+                .to_string_lossy()
+                .into_owned(),
+        ),
+        (
+            "APPDATA".into(),
+            fixture
+                .root
+                .join("isolated-app")
+                .to_string_lossy()
+                .into_owned(),
+        ),
+    ]);
+    assert!(
+        std::env::vars().all(|(key, _)| !key.starts_with("AGY_")
+            && !key.starts_with("GOOGLE_")
+            && !key.starts_with("GEMINI_")),
+        "live probe must clear credential and endpoint overrides"
+    );
+    acp_profiles::upsert(profile).unwrap();
+    let installation = Installation::discover(Backend::Antigravity).unwrap();
+    let process = Process::connect_with_deadline(
+        &installation,
+        Path::new(&fixture.workspace),
+        None,
+        ExecutionAccess::ReadOnly,
+        None,
+        None,
+    )
+    .unwrap();
+    assert_eq!(
+        process
+            .executor
+            .as_ref()
+            .unwrap()
+            .version
+            .reported_name
+            .as_deref(),
+        Some("Antigravity ACP Server")
+    );
+    println!(
+        "official CLI observed: {:?}",
+        process.executor.as_ref().unwrap().version.reported_version
+    );
+    drop(process);
+    assert_eq!(
+        discover_models(Backend::Antigravity, &fixture.workspace, None).unwrap_err(),
+        "ANTIGRAVITY_AUTH_REQUIRED"
+    );
 }
 
 #[test]

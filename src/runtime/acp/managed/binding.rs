@@ -68,6 +68,14 @@ impl Launch {
                 "official_workbuddy_code_npm".to_owned(),
                 Some(super::workbuddy::VERIFIED_VERSION.to_owned()),
             ),
+            Installed::Antigravity { profile, .. } => (
+                if profile.source.is_empty() {
+                    "local_antigravity_cli".to_owned()
+                } else {
+                    profile.source.clone()
+                },
+                (!profile.version.is_empty()).then(|| profile.version.clone()),
+            ),
             #[cfg(test)]
             Installed::ProtocolFixture { .. } => ("synthetic_protocol_fixture".to_owned(), None),
         };

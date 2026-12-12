@@ -58,7 +58,7 @@ function readCatalog(key: string, load: () => Promise<ModelCatalog>) {
   return next;
 }
 
-type DraftProvider = 'personal.codex' | 'acp.deepseek-harness' | 'acp.opencode' | 'acp.workbuddy';
+type DraftProvider = 'personal.codex' | 'acp.deepseek-harness' | 'acp.opencode' | 'acp.workbuddy' | 'acp.antigravity';
 type DraftProps = {
   disabled: boolean;
   provider: DraftProvider;
@@ -199,6 +199,10 @@ export function ConversationModelMenu(props: Props) {
       if (request.current !== version) return;
       const { detail } = managedError(error);
       const issue = [
+        ['ANTIGRAVITY_AUTH_REQUIRED', '请先登录 Antigravity CLI', '管理执行器'],
+        ['ANTIGRAVITY_RUNTIME_UNAVAILABLE', '找不到 Antigravity CLI', '管理执行器'],
+        ['ANTIGRAVITY_ACP_UNSUPPORTED', '此 Antigravity CLI 的 ACP 协议不兼容', '管理执行器'],
+        ['ANTIGRAVITY_PROFILE_INVALID', 'Antigravity CLI 配置不可用', '管理执行器'],
         ['WORKBUDDY_AUTH_REQUIRED', '使用原生模型需登录 WorkBuddy Code CLI', '管理执行器'],
         ['WORKBUDDY_CONFIG_DIRECTORY_UNAVAILABLE', 'WorkBuddy Code CLI 的账号配置不可用', '管理执行器'],
         ['WORKBUDDY_PROFILE_UNAVAILABLE', '找不到 WorkBuddy Code CLI', '管理执行器'],
@@ -214,7 +218,7 @@ export function ConversationModelMenu(props: Props) {
         ['SESSION_SETTINGS_OFFLINE', '执行器连接暂不可用', '重新读取'],
       ].find(([code]) => detail.includes(code));
       const repair = issue?.[0] === 'OPENCODE_EXECUTOR_REPAIR_REQUIRED' && Boolean(props.onRepair);
-      const setup = issue?.[0].startsWith('WORKBUDDY_') && Boolean(props.onSetUpExecutor);
+      const setup = (issue?.[0].startsWith('WORKBUDDY_') || issue?.[0].startsWith('ANTIGRAVITY_')) && Boolean(props.onSetUpExecutor);
       setFailure({ key, message: issue?.[1] ?? '暂时无法读取模型', action: setup ? '管理执行器'
         : repair ? '修复连接' : issue?.[0] === 'OPENCODE_EXECUTOR_REPAIR_REQUIRED' ? '重新检测'
         : issue?.[2] === '管理执行器' ? '重试' : issue?.[2] ?? '重试', repair, setup });

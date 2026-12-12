@@ -507,6 +507,7 @@ fn known_send_rejection(error: &str) -> bool {
             | "DEEPSEEK_HARNESS_OWNER_BUSY"
             | "DEEPSEEK_HARNESS_TURN_RECOVERY_REQUIRED"
             | "CODEX_AUTH_REQUIRED"
+            | "ANTIGRAVITY_AUTH_REQUIRED"
             | "CODEX_THREAD_UNAVAILABLE"
             | "CODEX_RUNTIME_UNAVAILABLE"
             | "CODEX_EXECUTION_ACCESS_UNAVAILABLE"

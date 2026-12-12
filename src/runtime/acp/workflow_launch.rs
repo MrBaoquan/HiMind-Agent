@@ -24,6 +24,9 @@ impl Launch {
         workspace: &Path,
         access: Option<Access>,
     ) -> Result<Self, String> {
+        if provider == managed::ANTIGRAVITY_PROVIDER {
+            return Err("WORKFLOW_EXECUTOR_UNSUPPORTED".into());
+        }
         if provider == super::deepseek_harness::PROVIDER {
             let Some(Access::Harness(access)) = access else {
                 return Err("DEEPSEEK_HARNESS_EXPLICIT_NATIVE_ACCESS_REQUIRED".into());

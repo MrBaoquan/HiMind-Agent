@@ -157,6 +157,39 @@ fn opencode_native_access_is_immutable_and_legacy_bindings_do_not_upgrade() {
     assert_two_mode_native_access("acp.opencode");
 }
 
+#[test]
+fn antigravity_access_is_explicit_full_access_and_survives_reopen() {
+    let ledger = ledger();
+    let native = |id| {
+        SessionRuntimeReference::new_managed(
+            "acp.antigravity",
+            id,
+            Some("C:/synthetic workspace".into()),
+            None,
+        )
+        .unwrap()
+    };
+    let bound = ledger
+        .register_session_binding_with_access(&native("agy-full"), Some("full_access"))
+        .unwrap();
+    let reopened = LocalRunLedger::new(ledger.path());
+    assert_eq!(
+        reopened
+            .session_execution_access(&bound.session_id)
+            .unwrap()
+            .as_deref(),
+        Some("full_access")
+    );
+    for mode in ["read_only", "workspace_write", "workspace_tools"] {
+        assert!(reopened
+            .register_session_binding_with_access(&native(mode), Some(mode))
+            .is_err());
+        assert!(reopened
+            .register_session_binding_with_access(&bound, Some(mode))
+            .is_err());
+    }
+}
+
 fn assert_two_mode_native_access(provider: &str) {
     let ledger = ledger();
     let reference = |native: &str| {

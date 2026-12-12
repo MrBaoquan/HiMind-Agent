@@ -294,6 +294,7 @@ impl LocalRunLedger {
             | crate::runtime::acp::managed::WORKBUDDY_PROVIDER => {
                 matches!(access, "read_only" | "full_access")
             }
+            crate::runtime::acp::managed::ANTIGRAVITY_PROVIDER => access == "full_access",
             "acp.deepseek-harness" => {
                 matches!(access, "read_only" | "workspace_write" | "full_access")
             }
@@ -471,6 +472,8 @@ impl LocalRunLedger {
                             | crate::runtime::acp::managed::WORKBUDDY_PROVIDER
                     ) && matches!(access.as_str(), "read_only" | "full_access"))
                     || (provider == "personal.claude" && access == "approval_required")
+                    || (provider == crate::runtime::acp::managed::ANTIGRAVITY_PROVIDER
+                        && access == "full_access")
                     || (provider == "acp.deepseek-harness"
                         && matches!(
                             access.as_str(),

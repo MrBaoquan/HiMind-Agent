@@ -12,6 +12,7 @@ const scopes = {
   'acp.workbuddy': (access?: string) => access === 'full_access'
     ? 'WorkBuddy Code 可使用原生工具读写文件并执行命令。'
     : 'WorkBuddy Code 可分析内容。宿主拒绝执行器发来的操作授权请求。',
+  'acp.antigravity': () => '可读写文件和运行命令，单次授权由 HiMind 响应。',
 };
 
 const labels: Record<string, string> = {
@@ -33,6 +34,7 @@ const options: Record<ManagedProvider, readonly string[]> = {
   'acp.deepseek-harness': ['read_only', 'workspace_write', 'full_access'],
   'acp.opencode': ['read_only', 'full_access'],
   'acp.workbuddy': ['read_only', 'full_access'],
+  'acp.antigravity': ['full_access'],
 };
 
 export const executionAccessLabel = (value: string) => labels[value] ?? value;

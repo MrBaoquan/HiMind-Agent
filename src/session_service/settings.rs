@@ -103,8 +103,15 @@ pub(super) fn read_with_model_refresh(reference: &SessionRuntimeReference, refre
         super::runtime::deepseek_harness::PROVIDER => {
             super::runtime::deepseek_harness::read_settings(workspace, &reference.session_id).ok()
         }
-        crate::runtime::acp::managed::WORKBUDDY_PROVIDER => {
-            let backend = crate::runtime::acp::managed::Backend::WorkBuddy;
+        crate::runtime::acp::managed::WORKBUDDY_PROVIDER
+        | crate::runtime::acp::managed::ANTIGRAVITY_PROVIDER => {
+            let backend = if reference.runtime_provider
+                == crate::runtime::acp::managed::ANTIGRAVITY_PROVIDER
+            {
+                crate::runtime::acp::managed::Backend::Antigravity
+            } else {
+                crate::runtime::acp::managed::Backend::WorkBuddy
+            };
             match super::runtime::deepseek_harness::read_settings_for(
                 backend,
                 workspace,
@@ -171,7 +178,8 @@ pub(super) fn read_with_model_refresh(reference: &SessionRuntimeReference, refre
                 .unwrap_or_else(|_| "unavailable".into()),
         super::runtime::deepseek_harness::PROVIDER
         | crate::runtime::acp::managed::OPENCODE_PROVIDER
-        | crate::runtime::acp::managed::WORKBUDDY_PROVIDER =>
+        | crate::runtime::acp::managed::WORKBUDDY_PROVIDER
+        | crate::runtime::acp::managed::ANTIGRAVITY_PROVIDER =>
             crate::store::local_runs::LocalRunLedger::open_default()
                 .and_then(|ledger| ledger.session_execution_access(&reference.session_id))
                 .map(|access| access

@@ -49,7 +49,9 @@ impl LocalRunLedger {
         if event.payload["delivery_evidence"] == "local_dispatch" {
             match event.runtime_provider.as_str() {
                 crate::runtime::PROVIDER_CODEX => {}
-                crate::session_service::runtime::deepseek_harness::PROVIDER | "acp.workbuddy" => {
+                crate::session_service::runtime::deepseek_harness::PROVIDER
+                | "acp.workbuddy"
+                | crate::runtime::acp::managed::ANTIGRAVITY_PROVIDER => {
                     let native_request = if reference.runtime_provider == "acp.workbuddy" {
                         let Some(id) = event.payload["native_request_id"].as_str() else {
                             return Ok(None);

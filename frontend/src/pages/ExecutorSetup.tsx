@@ -16,6 +16,7 @@ export const executorInstallGuide: Partial<Record<ExecutorDirectoryEntry['provid
   'personal.claude': 'https://code.claude.com/docs/en/setup',
   'acp.deepseek-harness': 'https://www.deepseek.com/harness/',
   'acp.opencode': 'https://opencode.ai/docs/',
+  'acp.antigravity': 'https://antigravity.google/docs/ide/extensions/acp/',
 };
 
 const sourceLabel = { local: '本机安装', custom: '已保存配置', managed: 'HiMind 管理', desktop_update: '跟随桌面更新' };
@@ -45,6 +46,9 @@ const discoveryReasons: Record<string, string> = {
   OPENCODE_RUNTIME_UNAVAILABLE: '找不到此实例的 OpenCode 程序。',
   OPENCODE_PROFILE_INVALID: '此实例的配置无法读取。',
   OPENCODE_PROFILE_UNAVAILABLE: '此实例的配置已移除或当前不可用。',
+  ANTIGRAVITY_RUNTIME_UNAVAILABLE: '本机未发现 Antigravity CLI。',
+  ANTIGRAVITY_PROFILE_INVALID: 'Antigravity CLI 配置无法读取。',
+  ANTIGRAVITY_DISABLED: '此执行器已在本机配置中停用。',
 };
 
 function ExecutorReason({ reason }: { reason?: string }) {
@@ -109,6 +113,7 @@ export function ExecutorDirectoryRow({ entry, onChanged, onManage }: {
   const guide = executorInstallGuide[entry.provider_id];
   const details = entry.instances?.length ? entry.instances : [];
   const workBuddy = entry.provider_id === 'acp.workbuddy';
+  const antigravity = entry.provider_id === 'acp.antigravity';
   const status = entry.state === 'ready' ? '可对话'
     : entry.state === 'installed' ? '已发现 · 对话状态待确认'
     : workBuddy && entry.state === 'sign_in' ? 'CLI 待登录' : executorStateLabel[entry.state];
@@ -127,6 +132,16 @@ export function ExecutorDirectoryRow({ entry, onChanged, onManage }: {
           <button type="button" className="btn" onClick={() => {
             void agentApi.openExternalUrl(workBuddyGuide).catch(() => setFailed(true));
           }}><ExternalLink size={14} aria-hidden="true" />官方文档</button>
+        </div>
+      </details> : null}
+      {antigravity ? <details className="executor-instance-details">
+        <summary>CLI 登录与权限说明</summary>
+        <div>
+          <small>需要登录时，在终端运行 <code>agy acp --login</code>。</small>
+          <small>完全访问允许读写文件和运行命令，HiMind 响应当前会话的单次授权。</small>
+          <button type="button" className="btn" onClick={() => {
+            void agentApi.openExternalUrl(executorInstallGuide['acp.antigravity']!).catch(() => setFailed(true));
+          }}><ExternalLink size={14} aria-hidden="true" />官方 ACP 文档</button>
         </div>
       </details> : null}
       {details.length ? <details className="executor-instance-details">

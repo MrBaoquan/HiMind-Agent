@@ -11,6 +11,7 @@ pub(crate) mod workbuddy;
 pub(crate) use deepseek_harness::ExecutionAccess;
 pub(crate) const OPENCODE_PROVIDER: &str = "acp.opencode";
 pub(crate) const WORKBUDDY_PROVIDER: &str = "acp.workbuddy";
+pub(crate) const ANTIGRAVITY_PROVIDER: &str = "acp.antigravity";
 
 pub(crate) fn supports_opencode_access_change(version: &str) -> bool {
     super::opencode_session::supports_access_change(version)
@@ -48,6 +49,7 @@ pub(crate) enum Backend {
     Harness,
     OpenCode,
     WorkBuddy,
+    Antigravity,
 }
 
 impl Backend {
@@ -56,6 +58,7 @@ impl Backend {
             deepseek_harness::PROVIDER => Some(Self::Harness),
             OPENCODE_PROVIDER => Some(Self::OpenCode),
             WORKBUDDY_PROVIDER => Some(Self::WorkBuddy),
+            ANTIGRAVITY_PROVIDER => Some(Self::Antigravity),
             _ => None,
         }
     }
@@ -65,6 +68,7 @@ impl Backend {
             Self::Harness => deepseek_harness::PROVIDER,
             Self::OpenCode => OPENCODE_PROVIDER,
             Self::WorkBuddy => WORKBUDDY_PROVIDER,
+            Self::Antigravity => ANTIGRAVITY_PROVIDER,
         }
     }
 
@@ -73,6 +77,7 @@ impl Backend {
             Self::Harness => "deepseek",
             Self::OpenCode => "opencode",
             Self::WorkBuddy => "workbuddy",
+            Self::Antigravity => "antigravity",
         }
     }
 
@@ -87,6 +92,11 @@ impl Backend {
                 return format!("WORKBUDDY_{suffix}");
             }
         }
+        if self == Self::Antigravity {
+            if let Some(suffix) = error.strip_prefix("DEEPSEEK_HARNESS_") {
+                return format!("ANTIGRAVITY_{suffix}");
+            }
+        }
         error
     }
 
@@ -99,6 +109,9 @@ impl Backend {
         if self == Self::WorkBuddy && access == ExecutionAccess::WorkspaceWrite {
             return Err("WORKBUDDY_WORKSPACE_SANDBOX_UNAVAILABLE".into());
         }
+        if self == Self::Antigravity && access == ExecutionAccess::WorkspaceWrite {
+            return Err("ANTIGRAVITY_WORKSPACE_SANDBOX_UNAVAILABLE".into());
+        }
         Ok(access)
     }
 
@@ -110,6 +123,7 @@ impl Backend {
                 return reply["protocolVersion"] == 1
                     && reply["agentCapabilities"]["loadSession"] == true
             }
+            Self::Antigravity => "Antigravity ACP Server",
         };
         reply["protocolVersion"] == 1
             && reply["agentInfo"]["name"] == name
@@ -133,7 +147,7 @@ impl Backend {
                 let (provider, model) = value.split_once('/')?;
                 [provider.to_owned(), model.to_owned()]
             }
-            Self::WorkBuddy => return None,
+            Self::WorkBuddy | Self::Antigravity => return None,
         };
         route
             .iter()
@@ -149,7 +163,7 @@ impl Backend {
         active_session: Option<&str>,
         params: &Value,
     ) -> Value {
-        if self == Self::OpenCode
+        if matches!(self, Self::OpenCode | Self::Antigravity)
             && access == ExecutionAccess::FullAccess
             && active_session.is_some()
             && params["sessionId"].as_str() == active_session
@@ -183,6 +197,48 @@ pub(crate) fn opencode_profile_candidate(executable: &Path, args: &[String]) -> 
             })
 }
 
+/// Google documents the CLI's ACP entry point as `agy acp` and identifies its
+/// server during ACP initialize. Keep discovery bound to that executable/arg pair.
+pub(crate) fn antigravity_profile_candidate(executable: &Path, args: &[String]) -> bool {
+    if args.first().map(String::as_str) != Some("acp")
+        || !executable
+            .file_stem()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| name.eq_ignore_ascii_case("agy"))
+    {
+        return false;
+    }
+    // These public CLI flags permit a separate configuration without changing
+    // HOME or borrowing another client's identity. No auto-approve flag.
+    let mut remaining = args[1..].iter();
+    while let Some(flag) = remaining.next() {
+        match flag.as_str() {
+            "--disable-telemetry" => {}
+            "--gemini-dir" | "--app-data-dir" => {
+                let Some(path) = remaining.next().filter(|path| {
+                    !path.is_empty()
+                        && !path.starts_with('-')
+                        && !path.chars().any(char::is_control)
+                }) else {
+                    return false;
+                };
+                if flag == "--gemini-dir" && !Path::new(path).is_absolute() {
+                    return false;
+                }
+                if flag == "--app-data-dir"
+                    && !Path::new(path)
+                        .components()
+                        .all(|part| matches!(part, std::path::Component::Normal(_)))
+                {
+                    return false;
+                }
+            }
+            _ => return false,
+        }
+    }
+    true
+}
+
 #[derive(Clone)]
 pub(crate) struct Installation(Installed);
 
@@ -190,6 +246,11 @@ pub(crate) struct Installation(Installed);
 enum Installed {
     Harness(deepseek_harness::Installation),
     WorkBuddy(workbuddy::Installation),
+    Antigravity {
+        instance_id: String,
+        executable: PathBuf,
+        profile: AcpProfile,
+    },
     OpenCode {
         instance_id: String,
         executable: PathBuf,
@@ -234,6 +295,10 @@ impl Installation {
                 .map(|installation| Self(Installed::Harness(installation))),
             Backend::WorkBuddy => workbuddy::resolve_candidate()
                 .map(|installation| Self(Installed::WorkBuddy(installation))),
+            Backend::Antigravity => {
+                let profile = super::antigravity_native_profile(&instance_id)?;
+                Self::resolve_antigravity(instance_id, profile)
+            }
             Backend::OpenCode => {
                 let profile = super::opencode_native_profile(&instance_id)?;
                 Self::resolve_opencode(instance_id, profile)
@@ -282,6 +347,30 @@ impl Installation {
         }))
     }
 
+    pub(super) fn resolve_antigravity(
+        instance_id: String,
+        profile: AcpProfile,
+    ) -> Result<Self, String> {
+        let executable = if Path::new(&profile.executable).is_absolute() {
+            resolve_executable(&profile.executable).ok()
+        } else if Path::new(&profile.executable).components().count() == 1 {
+            crate::runtime::process::resolve_local_executable(&profile.executable)
+        } else {
+            None
+        }
+        .ok_or("ANTIGRAVITY_RUNTIME_UNAVAILABLE")?;
+        if !antigravity_profile_candidate(&executable, &profile.args)
+            || (cfg!(windows) && executable.extension().and_then(|ext| ext.to_str()) != Some("exe"))
+        {
+            return Err("ANTIGRAVITY_PROFILE_INVALID".into());
+        }
+        Ok(Self(Installed::Antigravity {
+            instance_id,
+            executable,
+            profile,
+        }))
+    }
+
     pub(super) fn staging_workbuddy(installation: workbuddy::Installation) -> Self {
         Self(Installed::WorkBuddy(installation))
     }
@@ -313,6 +402,7 @@ impl Installation {
             Installed::Harness(_) => Backend::Harness,
             Installed::OpenCode { .. } => Backend::OpenCode,
             Installed::WorkBuddy(_) => Backend::WorkBuddy,
+            Installed::Antigravity { .. } => Backend::Antigravity,
             #[cfg(test)]
             Installed::ProtocolFixture { backend, .. } => *backend,
         }
@@ -335,9 +425,25 @@ impl Installation {
         }
     }
 
+    pub(crate) fn resolved_antigravity_executable(&self) -> Option<&Path> {
+        match &self.0 {
+            Installed::Antigravity { executable, .. } => Some(executable),
+            _ => None,
+        }
+    }
+
     pub(crate) fn workflow_profile(&self) -> Result<AcpProfile, String> {
         match &self.0 {
             Installed::OpenCode {
+                executable,
+                profile,
+                ..
+            } => {
+                let mut frozen = profile.clone();
+                frozen.executable = executable.to_string_lossy().into_owned();
+                Ok(frozen)
+            }
+            Installed::Antigravity {
                 executable,
                 profile,
                 ..
@@ -355,6 +461,7 @@ impl Installation {
             Installed::Harness(_) => deepseek_harness::PROVIDER,
             Installed::WorkBuddy(_) => WORKBUDDY_PROVIDER,
             Installed::OpenCode { instance_id, .. } => instance_id,
+            Installed::Antigravity { instance_id, .. } => instance_id,
             #[cfg(test)]
             Installed::ProtocolFixture { instance_id, .. } => instance_id,
         }
@@ -368,6 +475,9 @@ impl Installation {
                 Self::discover_instance(Backend::OpenCode, Some(instance_id))
             }
             Installed::WorkBuddy(_) => Self::discover(Backend::WorkBuddy),
+            Installed::Antigravity { instance_id, .. } => {
+                Self::discover_instance(Backend::Antigravity, Some(instance_id))
+            }
             _ => Ok(self.clone()),
         }
     }
@@ -468,6 +578,19 @@ impl Installation {
             Installed::WorkBuddy(installation) => {
                 Backend::WorkBuddy.access(Some(access.as_str()))?;
                 Ok(installation.command(workspace))
+            }
+            Installed::Antigravity {
+                executable,
+                profile,
+                ..
+            } => {
+                Backend::Antigravity.access(Some(access.as_str()))?;
+                let mut command = Command::new(executable);
+                command.args(&profile.args).current_dir(workspace);
+                crate::runtime::process::remove_himind_secret_environment(&mut command);
+                command.envs(&profile.env);
+                crate::runtime::process::configure_hidden_process(&mut command);
+                Ok(command)
             }
             Installed::OpenCode {
                 executable,
@@ -660,6 +783,97 @@ mod tests {
         );
         assert!(!Backend::OpenCode.close_after_create());
         assert!(Backend::Harness.close_after_create());
+        assert!(!Backend::Antigravity.close_after_create());
+        assert!(Backend::Antigravity.access(Some("full_access")).is_ok());
+        assert_eq!(
+            Backend::Antigravity
+                .access(Some("workspace_write"))
+                .unwrap_err(),
+            "ANTIGRAVITY_WORKSPACE_SANDBOX_UNAVAILABLE"
+        );
+    }
+
+    #[test]
+    fn antigravity_is_bound_to_the_official_cli_identity_and_permission_prompt() {
+        let mut reply = json!({
+            "protocolVersion":1,
+            "agentInfo":{"name":"Antigravity ACP Server","version":"1.5.20"},
+            "agentCapabilities":{"sessionCapabilities":{"resume":{},"close":{}}}
+        });
+        assert_eq!(
+            Backend::for_provider(ANTIGRAVITY_PROVIDER),
+            Some(Backend::Antigravity)
+        );
+        assert_eq!(
+            selected_instance(Backend::Antigravity, None).unwrap(),
+            ANTIGRAVITY_PROVIDER
+        );
+        assert!(Backend::Antigravity.handshake_matches(&reply));
+        reply["agentInfo"]["name"] = json!("unrelated ACP server");
+        assert!(!Backend::Antigravity.handshake_matches(&reply));
+
+        let request = json!({
+            "sessionId":"native-session",
+            "options":[{"kind":"allow_once","optionId":"allow-once"}]
+        });
+        assert_eq!(
+            Backend::Antigravity.permission_outcome(
+                ExecutionAccess::FullAccess,
+                Some("native-session"),
+                &request
+            ),
+            json!({"outcome":"selected","optionId":"allow-once"})
+        );
+        assert_eq!(
+            Backend::Antigravity.permission_outcome(
+                ExecutionAccess::FullAccess,
+                Some("different-session"),
+                &request
+            ),
+            json!({"outcome":"cancelled"})
+        );
+        assert_eq!(Backend::Antigravity.model_parts("gemini-3-pro"), None);
+        assert!(antigravity_profile_candidate(
+            Path::new("C:/tools/agy.exe"),
+            &["acp".into()]
+        ));
+        assert!(!antigravity_profile_candidate(
+            Path::new("C:/tools/agy.exe"),
+            &["acp".into(), "--dangerously-skip-permissions".into()]
+        ));
+        assert!(!antigravity_profile_candidate(
+            Path::new("C:/tools/other.exe"),
+            &["acp".into()]
+        ));
+        assert!(antigravity_profile_candidate(
+            Path::new("agy.exe"),
+            &[
+                "acp".into(),
+                "--gemini-dir".into(),
+                std::env::temp_dir().to_string_lossy().into_owned(),
+                "--app-data-dir".into(),
+                "antigravity-test".into(),
+                "--disable-telemetry".into(),
+            ]
+        ));
+        for extra in [
+            vec!["--gemini-dir", "relative"],
+            vec!["--app-data-dir", "../escape"],
+            vec!["--override_user_agent_name", "Zed"],
+        ] {
+            let mut args = vec!["acp".to_owned()];
+            args.extend(extra.into_iter().map(str::to_owned));
+            assert!(!antigravity_profile_candidate(Path::new("agy.exe"), &args));
+        }
+        for (access, session) in [
+            (ExecutionAccess::ReadOnly, Some("native-session")),
+            (ExecutionAccess::FullAccess, None),
+        ] {
+            assert_eq!(
+                Backend::Antigravity.permission_outcome(access, session, &request),
+                json!({"outcome":"cancelled"})
+            );
+        }
     }
 
     #[test]
