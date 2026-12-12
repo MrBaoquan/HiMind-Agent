@@ -1,48 +1,49 @@
 :root {
   color-scheme: light;
+  --app-dark: 0;
   font-family: Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", "Microsoft YaHei", system-ui, sans-serif;
   font-synthesis: none;
-  --primary: #1f4e79;
-  --primary-hover: #173e61;
-  --primary-strong: #12314d;
-  --primary-soft: #eef4fa;
-  --primary-border: #c9d9e8;
-  --success: #0f766e;
-  --success-strong: #115e59;
-  --success-live: #0d9488;
-  --success-soft: #ecfdf5;
-  --success-border: #a7f3d0;
-  --warning: #b45309;
-  --warning-strong: #92400e;
-  --warning-soft: #fff7ed;
-  --warning-border: #fed7aa;
-  --danger: #b42318;
-  --danger-soft: #fef2f2;
-  --danger-border: #fecaca;
-  --bg: #f5f6f4;
-  --surface: #ffffff;
-  --surface-muted: #eef0ed;
-  --border: #d9ddd8;
-  --border-strong: #c3c9c2;
+  --primary: light-dark(#1f4e79, #94bcf0);
+  --primary-hover: light-dark(#173e61, #acd0fc);
+  --primary-strong: light-dark(#12314d, #c1dcff);
+  --primary-soft: light-dark(#eef4fa, #2a3a52);
+  --primary-border: light-dark(#c9d9e8, #4e698a);
+  --success: light-dark(#0f766e, #86dcb6);
+  --success-strong: light-dark(#115e59, #a9e7cb);
+  --success-live: light-dark(#0d9488, #6ccda9);
+  --success-soft: light-dark(#ecfdf5, #22382f);
+  --success-border: light-dark(#a7f3d0, #3c6753);
+  --warning: light-dark(#b45309, #edbd82);
+  --warning-strong: light-dark(#92400e, #f6cf9f);
+  --warning-soft: light-dark(#fff7ed, #392d24);
+  --warning-border: light-dark(#fed7aa, #74573d);
+  --danger: light-dark(#b42318, #f3a5a8);
+  --danger-soft: light-dark(#fef2f2, #42292c);
+  --danger-border: light-dark(#fecaca, #774549);
+  --bg: light-dark(#f5f6f4, #181a1d);
+  --surface: light-dark(#ffffff, #202227);
+  --surface-muted: light-dark(#eef0ed, #25282e);
+  --border: light-dark(#d9ddd8, #383b43);
+  --border-strong: light-dark(#c3c9c2, #525761);
   /* 可交互控件的静止边界需对白底和浅灰底都达到 3:1。 */
-  --control-border: #7f8881;
-  --neutral-soft: #e5e7e2;
-  --neutral-strong: #d4d9d1;
-  --text: #171a1f;
+  --control-border: light-dark(#7f8881, #747985);
+  --neutral-soft: light-dark(#e5e7e2, #2e3138);
+  --neutral-strong: light-dark(#d4d9d1, #3c4049);
+  --text: light-dark(#171a1f, #eeedf2);
   --text-primary: var(--text);
   /* 次级文字必须在白色、暖灰底和浅蓝底上都保持 ≥4.5:1；这里使用统一的中性灰。 */
-  --text-muted: #5b616b;
+  --text-muted: light-dark(#5b616b, #b7b8c3);
   --text-secondary: var(--text-muted);
-  --text-subtle: #5b6573;
+  --text-subtle: light-dark(#5b6573, #a2a6b4);
   --accent: var(--primary);
-  --danger-strong: #912018;
-  --sidebar: #f7f7f4;
-  --sidebar-muted: #5b616b;
-  --sidebar-text: #16181c;
-  --sidebar-icon: #5b616b;
-  --sidebar-hover: rgba(23, 26, 31, .055);
-  --sidebar-active: rgba(23, 26, 31, .09);
-  --sidebar-border: #deddd8;
+  --danger-strong: light-dark(#912018, #ffc0c2);
+  --sidebar: light-dark(#f7f7f4, #1d1f24);
+  --sidebar-muted: light-dark(#5b616b, var(--text-muted));
+  --sidebar-text: light-dark(#16181c, var(--text));
+  --sidebar-icon: light-dark(#5b616b, var(--text-muted));
+  --sidebar-hover: light-dark(rgba(23, 26, 31, .055), #2a2d34);
+  --sidebar-active: light-dark(rgba(23, 26, 31, .09), #33363f);
+  --sidebar-border: light-dark(#deddd8, var(--border));
 }
 
 .skill-page { height: auto; min-height: 0; flex: 1; display: flex; flex-direction: column; overflow: hidden; }
@@ -658,6 +659,9 @@
 .workflow-run-feedback:focus { border-color: var(--primary); box-shadow: 0 0 0 2px var(--primary-soft); }
 .workflow-run-artifacts { display: grid; gap: 6px; margin-top: 10px; }
 .workflow-run-artifacts > div { min-width: 0; display: flex; align-items: center; gap: var(--space-2); padding: var(--space-2); border: 1px solid var(--border); border-radius: var(--radius); }
+.workflow-run-artifacts > div:focus, .mission-attempt-evidence:focus, .mission-evidence-record:focus { outline: 2px solid var(--color-accent); outline-offset: 2px; }
+.workflow-run-artifacts .btn { margin-inline-start: auto; }
+.workflow-inline-error code, .mission-evidence-record .result-request-version { overflow-wrap: anywhere; font-size: var(--fs-meta); }
 .workflow-run-artifacts svg { flex: 0 0 auto; color: var(--success); }
 .workflow-run-artifacts span { min-width: 0; display: grid; gap: 2px; }
 .workflow-run-artifacts strong, .workflow-run-artifacts small { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
@@ -1113,10 +1117,10 @@
 .skill-card-mark.warn { color: #b45309; background: #fffbeb; }
 .skill-card-mark.danger { color: #b91c1c; background: #fef2f2; }
 .catalog-item-author { color: var(--text-subtle) !important; font-size: 12px !important; }
-.segmented-control { display: inline-flex; flex: 0 0 auto; padding: 2px; border: 1px solid var(--border); border-radius: var(--radius); background: #f8fafc; }
-.segmented-control button { min-height: 28px; display: inline-flex; align-items: center; gap: var(--space-1); padding: var(--space-1) var(--space-2); border: 0; border-radius: var(--radius); color: var(--text-muted); background: transparent; font-size: 11px; white-space: nowrap; cursor: pointer; }
+.segmented-control { display: inline-flex; flex: 0 0 auto; padding: 2px; border: 1px solid var(--color-control-border); border-radius: var(--radius); background: var(--color-panel); }
+.segmented-control button { min-height: var(--control-h); display: inline-flex; align-items: center; gap: var(--space-1); padding: var(--space-1) var(--space-2); border: 0; border-radius: var(--radius); color: var(--color-muted); background: transparent; font-size: var(--fs-meta); white-space: nowrap; cursor: pointer; }
 .segmented-control button:hover { color: var(--text); }
-.segmented-control button.active { color: var(--primary-hover); background: #fff; box-shadow: var(--shadow-1); font-weight: 600; }
+.segmented-control button.active { color: var(--color-text); background: var(--color-selected); box-shadow: var(--shadow-1); font-weight: 600; }
 .segmented-control button:disabled { cursor: wait; opacity: .5; }
 .skill-state-label { padding: 3px 6px; border-radius: var(--radius); color: var(--text-muted); background: var(--neutral-soft); font-size: 12px; white-space: nowrap; }
 .skill-state-label.success { color: #047857; background: #d1fae5; }
@@ -3457,7 +3461,7 @@ tr:last-child td { border-bottom: 0; }
 /* 这一页的主结构：左栏是"我有哪些开发目录"，右栏是选中那个目录里的扩展。
    工作区是一等实体，所以它有自己的栏位，而不是塞进一行上下文条或一个下拉。 */
 .development-body { min-width: 0; min-height: 0; flex: 1; display: grid; grid-template-columns: minmax(0, 1fr); overflow: hidden; }
-.development-body-loading { display: flex; align-items: center; justify-content: center; gap: var(--space-2); color: var(--text-muted); font-size: 12px; }
+.development-body-loading, .development-body-loading > [role="status"] { display: flex; align-items: center; justify-content: center; gap: var(--space-2); color: var(--text-muted); font-size: 12px; }
 .development-body.has-rail { grid-template-columns: minmax(190px, 218px) minmax(0, 1fr); gap: 12px; }
 .development-rail { min-width: 0; min-height: 0; display: flex; flex-direction: column; border: 1px solid var(--border); border-radius: var(--radius-lg); background: var(--surface-muted); overflow: hidden; }
 .development-rail-head { flex: 0 0 auto; min-height: 40px; display: flex; align-items: center; justify-content: space-between; gap: var(--space-2); padding: 0 6px 0 12px; border-bottom: 1px solid var(--border); background: var(--surface); }
@@ -3576,7 +3580,7 @@ tr:last-child td { border-bottom: 0; }
   .instruction-pack-authoring-wide { grid-column: auto; }
 }
 
-.development-workspace-empty { min-height: 0; flex: 1; display: grid; align-content: center; justify-items: center; gap: 12px; border: 1px dashed var(--border-strong); border-radius: var(--radius-lg); background: var(--surface); }
+.development-workspace-empty { min-height: 0; flex: 1; display: grid; align-content: safe center; justify-items: center; gap: 12px; overflow-y: auto; border: 1px dashed var(--border-strong); border-radius: var(--radius-lg); background: var(--surface); }
 .development-workspace-empty-actions { display: flex; flex-wrap: wrap; gap: var(--space-2); justify-content: center; }
 .development-invitations { flex: 0 0 auto; display: grid; grid-template-columns: 145px minmax(0, 1fr); margin-bottom: 12px; border: 1px solid var(--primary-border); border-radius: var(--radius); background: var(--primary-soft); overflow: hidden; }
 .development-invitations-head { min-height: 52px; display: flex; align-items: center; gap: var(--space-2); padding: 0 12px; color: var(--primary-hover); border-right: 1px solid var(--primary-soft); font-size: 12px; }
@@ -3809,7 +3813,7 @@ tr:last-child td { border-bottom: 0; }
   .development-invitations { grid-template-columns: 1fr; }
   .development-invitations-head { min-height: 38px; border-right: 0; border-bottom: 1px solid var(--primary-soft); }
   .development-invitation-list article { align-items: flex-start; flex-direction: column; }
-  .development-toolbar { align-items: stretch; flex-direction: column; padding-bottom: var(--space-2); }
+  .development-toolbar { align-items: stretch; flex-flow: column nowrap; padding-bottom: var(--space-2); }
   .development-toolbar-actions { width: 100%; flex: 0 1 auto; margin-left: 0; }
   .extension-source-form-grid { grid-template-columns: 1fr; }
   .extension-source-columns { display: none; }
@@ -4711,7 +4715,7 @@ tr:last-child td { border-bottom: 0; }
   .workspace-back { min-height: 30px; display: inline-flex; align-items: center; gap: 6px; margin-bottom: 12px; padding: 0; border: 0; color: var(--primary); background: transparent; font-size: 12px; cursor: pointer; }
   .development-page { height: auto; min-height: 0; overflow: visible; }
   .development-back { margin: 12px 12px 0; }
-  .development-toolbar { align-items: stretch; flex-direction: column; }
+  .development-toolbar { align-items: stretch; flex-flow: column nowrap; }
 }
 
 /* At the desktop minimum width the three development columns become too
@@ -4924,7 +4928,7 @@ html {
 
 /* 图片与背景糊在一起时，用 1px 内描边把边缘分开；颜色取中性黑，不掺品牌色。 */
 img { outline: 1px solid rgba(0, 0, 0, .1); outline-offset: -1px; }
-@media (prefers-color-scheme: dark) {
+@container style(--app-dark: 1) {
   img { outline-color: rgba(255, 255, 255, .1); }
 }
 
@@ -5040,11 +5044,10 @@ img { outline: 1px solid rgba(0, 0, 0, .1); outline-offset: -1px; }
 .sidebar nav button svg { color: var(--sidebar-icon); }
 .sidebar nav button.active svg { color: var(--sidebar-text); }
 
-@media (max-width: 760px) {
+@media (max-width: 700px) {
   .settings-window-root { min-width: 0; }
   .settings-window-pane { padding: 16px 16px 26px; }
-  /* 窗口收到最小尺寸（760×520，内容区 744px）时，左栏 200px + 内容 544px 会把
-     表单和日志挤到频繁折行；左栏改横排 chip，内容列拿回整宽。
+  /* 超窄窗口下，分类栏改为横排按钮，内容列拿回整宽。
      注意：左栏是 .settings-window-content 的兄弟节点，@container agent-main 覆盖不到，
      必须用媒体查询。选择器只存在于设置窗口，主窗口命中同一断点也不受影响。 */
   .settings-window-root { grid-template-columns: minmax(0, 1fr); }
@@ -6285,7 +6288,7 @@ img { outline: 1px solid rgba(0, 0, 0, .1); outline-offset: -1px; }
 .task-more-filters summary, .mission-more-actions summary, .mission-optional-export summary, .task-related-runs summary { min-height: 28px; cursor: pointer; line-height: 28px; }
 .task-more-filters label { display: grid; gap: 6px; padding: 8px 0; }
 .task-list-scope { margin: 0; padding: 8px 12px; color: var(--text-subtle); font-size: var(--fs-meta); }
-.task-center-history > .task-center-filters { padding: 8px 12px 0; }
+.task-center-list-controls > .task-center-filters { padding: 8px 12px 6px; }
 .task-center-page .task-center-filters button, .task-center-page .task-center-row-action { min-height: 28px; font-size: var(--fs-meta); }
 .task-center-page .task-center-filters button small { font-size: var(--fs-meta); }
 .task-title-link { min-width: 0; border: 0; padding: 4px 0; background: transparent; color: var(--text); font: inherit; font-weight: 600; text-align: left; overflow-wrap: anywhere; cursor: pointer; }
@@ -6541,3 +6544,145 @@ img { outline: 1px solid rgba(0, 0, 0, .1); outline-offset: -1px; }
 .section-navigation > button { min-height: 36px; padding: var(--space-2) var(--space-3); background: transparent; color: var(--text-muted); border: 1px solid transparent; border-radius: var(--radius); cursor: pointer; }
 .section-navigation > button.active { color: var(--text); background: var(--surface); border-color: var(--border); font-weight: 600; }
 .section-navigation > button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+
+/* Workspace chrome shared by projects, tasks, automation and extensions. */
+.main > .quick-access-bar { min-height: 40px; flex-basis: 40px; padding-inline: var(--space-4); box-shadow: none; }
+.main > .quick-access-bar .quick-access-button { min-height: 30px; }
+.section-navigation { flex-wrap: nowrap; gap: var(--space-3); padding-block-end: 0; overflow-x: auto; }
+.section-navigation > button { flex: none; white-space: nowrap; padding: 0 var(--space-1); border: 0; border-block-end: 2px solid transparent; border-radius: 0; }
+.section-navigation > button.active { color: var(--text); background: transparent; border-block-end-color: var(--primary); }
+.section-navigation > button:focus-visible { outline-offset: -2px; }
+
+.settings-window-root > .panel-splitter, .development-body > .panel-splitter { display: none; }
+@media (min-width: 761px) {
+  .settings-window-root { grid-template-columns: var(--settings-rail-width, 208px) 0 minmax(0, 1fr); }
+  .settings-window-root > .panel-splitter { display: block; }
+}
+.settings-rail-nav button.active { color: var(--text); background: var(--neutral-soft); }
+.settings-rail-nav button.active svg { color: var(--text); }
+.settings-rail-nav button { min-height: 34px; }
+.settings-window-pane { padding-block-start: var(--space-5); }
+.settings-window-pane > .page-header { min-height: 36px; margin-block-end: var(--space-3); }
+.settings-window-pane .settings-section { box-shadow: none; }
+@media (max-width: 700px) {
+  .settings-window-root { grid-template-rows: auto minmax(0, 1fr); }
+  .settings-rail { gap: var(--space-1); padding: var(--space-2) var(--space-3) 0; }
+  .settings-rail-nav { display: flex; gap: var(--space-2); overflow: auto; scrollbar-width: thin; }
+  .settings-rail-group { flex-wrap: nowrap; gap: var(--space-1); }
+  .settings-rail-group-label { display: none; }
+  .settings-rail-nav button { min-width: max-content; min-height: 34px; }
+}
+
+@container agent-main (width > 880px) {
+  .development-body.has-rail { grid-template-columns: var(--development-rail-width, 196px) 0 minmax(0, 1fr); gap: 0; }
+  .development-body > .panel-splitter { display: block; }
+  .development-body.has-rail .development-rail { border: 0; border-inline-end: 1px solid var(--border); border-radius: 0; }
+  .development-body.has-rail .development-main { padding-inline-start: var(--space-3); }
+}
+.development-rail-item.active { border-color: transparent; background: var(--neutral-soft); box-shadow: none; }
+.market-workspace.adaptive-catalog { grid-template-columns: minmax(0, 1fr); }
+.market-workspace.adaptive-catalog.has-detail { grid-template-columns: minmax(0, 1fr) 0 var(--market-detail-width, 440px); }
+.market-workspace.adaptive-catalog > .market-browser { border: 0; background: var(--surface); }
+.market-workspace.adaptive-catalog .market-list { display: block; padding: 0; }
+.market-workspace.adaptive-catalog .market-item {
+  min-height: 54px;
+  grid-template-columns: 32px minmax(0, 1fr) auto;
+  padding-inline: var(--space-3);
+  border: 0;
+  border-block-end: 1px solid var(--border);
+  border-radius: 0;
+}
+.market-workspace.adaptive-catalog .market-item .skill-state-label { grid-area: auto; }
+.market-workspace.adaptive-catalog .market-item .extension-icon { width: 32px; height: 32px; }
+.market-workspace.adaptive-catalog .market-item:is(:hover, .selected) { background: var(--neutral-soft); }
+.market-workspace.adaptive-catalog .catalog-item-author { display: none; }
+.market-workspace.adaptive-catalog.has-detail > .market-detail { display: flex; flex-direction: column; border-inline-start: 1px solid var(--border); }
+.market-detail-toolbar { display: flex; flex: none; align-items: center; justify-content: space-between; gap: var(--space-2); min-height: 40px; padding-inline: var(--space-3); border-block-end: 1px solid var(--border); color: var(--text-muted); font-size: var(--fs-meta); }
+.market-detail-toolbar .btn { background: transparent; border-color: transparent; }
+.market-detail-drawer[open] { width: min(100%, 560px); max-width: 100%; height: 100%; max-height: 100%; margin: 0 0 0 auto; border: 0; border-inline-start: 1px solid var(--border); }
+.market-detail-drawer > .market-detail { display: flex; min-height: 100%; flex-direction: column; }
+.market-install-dialog[open] { box-sizing: border-box; width: min(600px, calc(100% - 32px)); max-height: calc(100% - 32px); overflow: auto; }
+.automation-list-column { display: flex; min-width: 0; min-height: 0; }
+.automation-list-column > .workflow-list-panel { flex: 1; min-width: 0; }
+.automation-detail-column { display: flex; flex-direction: column; min-width: 0; min-height: 0; }
+.automation-detail-column > .workflow-detail-panel { flex: 1; min-width: 0; }
+.automation-split-view:not(.is-compact) { display: grid; grid-template-columns: var(--automation-list-width, 300px) 0 minmax(0, 1fr); gap: 0; }
+.automation-split-view:not(.is-compact) .workflow-list-panel { border-start-end-radius: 0; border-end-end-radius: 0; }
+.automation-split-view:not(.is-compact) .workflow-detail-panel { border-inline-start: 0; border-start-start-radius: 0; border-end-start-radius: 0; }
+.automation-split-view.is-compact { display: flex; flex-direction: column; gap: 0; overflow: auto; }
+.automation-split-view.is-compact > div[hidden] { display: none; }
+.automation-split-view.is-compact > div:not([hidden]) { flex: 1; }
+.automation-list-return { flex: none; align-self: flex-start; margin-block-end: var(--space-2); }
+.task-center-page .task-center-history { box-shadow: none; }
+.task-center-page .task-center-toolbar { background: var(--surface); }
+.task-center-page .task-center-row { border-block-end-color: var(--border); }
+.task-center-page .task-center-filters button.active { border-color: transparent; background: var(--neutral-soft); color: var(--text); }
+.task-center-page.has-task-inspector {
+  display: grid;
+  grid-template-columns: var(--task-list-width, 344px) 0 minmax(0, 1fr);
+  grid-template-rows: minmax(0, 1fr);
+  gap: 0;
+}
+.has-task-inspector > .task-center-history { min-height: 0; overflow: auto; border-radius: 0; }
+.has-task-inspector > :is(.mission-workbench, .mission-detail) { border-radius: 0; border-inline-start: 0; }
+.has-task-inspector > .mission-detail { overflow: auto; }
+.has-task-inspector .mission-task-entry { grid-template-columns: minmax(0, 1fr); }
+.has-task-inspector .mission-task-entry > .task-center-row-action { width: fit-content; }
+.has-task-inspector .task-title-link[aria-current="true"] { color: var(--primary); }
+.has-task-inspector .mission-desktop-workspace.has-context-panel { grid-template-columns: minmax(0, 1fr); }
+.has-task-inspector .mission-workspace-aside {
+  position: absolute;
+  inset: 0 0 0 auto;
+  width: min(400px, 100%);
+  z-index: 5;
+  box-shadow: var(--shadow-2);
+}
+@media (prefers-color-scheme: dark) {
+  :root:not([data-app-theme]) { color-scheme: dark; --app-dark: 1; }
+}
+:root[data-app-theme="dark"] { color-scheme: dark; --app-dark: 1; }
+@container style(--app-dark: 1) {
+  .app-menu-bar { background: var(--surface); box-shadow: none; }
+  .app-menu-brand strong { color: var(--text); }
+  .app-menu-brand-mark { background: #3e6a99; }
+  :is(.app-sidebar-toggle, .app-menu-group > button, .app-menu-dropdown button, .app-window-control:not(.close)):hover,
+  .app-menu-group > button.active { color: var(--text); background: var(--neutral-soft); }
+  :is(.app-menu-dropdown, .sidebar-account-menu, .sidebar-account-avatar, .settings-rail-search, .workflow-search,
+    .workflow-category-select select, .workflow-start-fields input, .workflow-start-fields select, .workflow-start-fields textarea,
+    .workflow-start-modal .workflow-start-json, .workflow-run-feedback, .workflow-preset-endpoints select,
+    .workflow-preset-name input, .workflow-preset-play) { background: var(--surface); }
+  .sidebar-account-menu-separator { background: var(--border); }
+  .btn:not(.btn-primary, .btn-danger, .btn-danger-quiet, .btn-quiet) { background: var(--surface); }
+  .btn:not(.btn-primary, .btn-danger, .btn-danger-quiet):not(:disabled):hover { color: var(--text); background: var(--neutral-soft); }
+  .btn.btn-danger-quiet { color: var(--danger-strong); background: var(--surface); border-color: var(--danger-border); }
+  .btn.btn-danger-quiet:hover { background: var(--danger-soft); }
+  .btn.btn-danger { color: #371416; }
+  .btn-primary:not(.conversation-prepare-session) { color: #132339; }
+  .sidebar nav .badge { color: #371416; }
+  .settings-rail-nav button:hover { background: var(--neutral-soft); }
+  .settings-tabs button:is(.active, :hover) { color: var(--text); background: var(--surface); }
+  :is(.schedule-facts > div, .workflow-run-live-panel, .workflow-start-summary > div, .workflow-start-toggle,
+    .workflow-start-search, .workflow-start-empty, .workflow-market-notes, .workflow-run-step-artifacts b,
+    .workflow-theme-budget:not(.is-blocked)) { background: var(--surface-muted); }
+  :is(.workflow-summary > div.attention, .workflow-action-card.approval, .workflow-run-activity > div.question,
+    .workflow-run-activity > div.approval, .workflow-process-node.is-waiting .workflow-process-node-card,
+    .workflow-market-reason, .development-notice, .development-review-note, .development-review-icon) {
+    color: var(--warning-strong); background: var(--warning-soft);
+  }
+  :is(.workflow-list-mark.is-danger, .workflow-list-issue, .workflow-inline-error, .schedule-preset-missing,
+    .workflow-run-activity > div.error, .workflow-process-node.is-failed .workflow-process-node-card, .workflow-preflight.blocked,
+    .workflow-process-event-list > div.error, .development-inline-error, .development-project-error) {
+    color: var(--danger-strong); background: var(--danger-soft);
+  }
+  :is(.workflow-run-step-timeline .workflow-run-step-error, .workflow-process-node-error, .workflow-start-field-error,
+    .workflow-start-fields > label.is-invalid > span, .workflow-preflight-missing, .workflow-run-activity > div.error strong,
+    .workflow-run-activity > div.error small, .workflow-process-event-list > div.error strong, .workflow-process-event-list > div.error small) { color: var(--danger-strong); }
+  .workflow-run-error-hint { color: var(--danger-strong) !important; }
+  .development-review-note :is(strong, p) { color: var(--warning-strong); }
+  .development-workspace-copy small.is-problem, .development-rail-copy small.is-problem { color: var(--warning); }
+  :is(.development-build-summary, .development-build-summary > div > span, .development-build-progress li.complete > span,
+    .development-check-list > div.success, .development-release-callout, .development-review.success .development-review-icon,
+    .mission-work-status.is-completed) { color: var(--success-strong); background: var(--success-soft); border-color: var(--success-border); }
+  .development-release-callout strong { color: var(--success-strong); }
+}
+.capability-source-request { margin-block: 0 12px; padding: 12px; color: var(--color-muted); border: 1px solid var(--color-divider); border-radius: var(--radius-control); overflow-wrap: anywhere; line-height: 1.6; font-size: var(--fs-meta); }

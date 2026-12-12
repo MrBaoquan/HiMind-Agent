@@ -89,6 +89,9 @@ impl LocalRunLedger {
         }
         transaction.execute("INSERT INTO managed_session_checkpoints(session_id,provider_sequence,projection_json,updated_at) VALUES(?1,?2,?3,?4) ON CONFLICT(session_id) DO UPDATE SET provider_sequence=excluded.provider_sequence,projection_json=excluded.projection_json,updated_at=excluded.updated_at",params![reference.session_id,sequence,serde_json::to_string(projection)?,unix_seconds()])?;
         transaction.commit()?;
+        if event.is_some() {
+            crate::session_service::changes::notify(&reference.session_id);
+        }
         Ok(())
     }
 

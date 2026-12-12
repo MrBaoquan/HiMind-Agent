@@ -4,6 +4,7 @@ import '../../styles.css';
 import { ConfirmProvider } from '../../src/components/ConfirmDialog';
 import { SettingsWindow } from '../../src/components/SettingsWindow';
 import { SettingsPage } from '../../src/pages/SettingsPage';
+import { PersonalImChat } from '../../src/components/PersonalImChat';
 import { settingsRoute } from '../../src/settingsModel';
 
 type SettingsProps = ComponentProps<typeof SettingsPage>;
@@ -57,6 +58,7 @@ function Fixture() {
     section: query.get('section'),
     tab: query.get('tab'),
   }));
+  if (query.get('chat') === 'component') return <ConfirmProvider><SettingsWindow activeKey="channels" onSelect={noop}><section aria-label="个人微信"><PersonalImChat instanceId="synthetic-instance-a" generation={2} /></section></SettingsWindow></ConfirmProvider>;
   return (
     <ConfirmProvider>
       <SettingsWindow activeKey={route.railKey} onSelect={section => setRoute(settingsRoute({ section }))}>

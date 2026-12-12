@@ -47,6 +47,11 @@ async function textIs(locator, expected) {
 const overview = () => page.locator('.mission-detail .mission-budget-summary');
 const dialog = () => page.getByRole('dialog');
 const timeText = summary => summary.locator('dl > div').filter({has:page.locator('dt', {hasText:/^时限$/})}).locator('dd');
+async function openDetailTab(name) {
+  const detail = page.getByRole('button', {name:'任务详情',exact:true});
+  if (await detail.getAttribute('aria-pressed') !== 'true') await detail.click();
+  await page.getByRole('tab', {name:name === '执行计划' ? '计划与授权' : name,exact:true}).click();
+}
 async function observe(label, expected, withDialog = false) {
   await textIs(timeText(overview()), expected);
   if (withDialog) await textIs(timeText(dialog().locator('.mission-budget-summary')), expected);
@@ -59,6 +64,7 @@ async function load(next, name) {
   current = next; mode = ''; save(name + '-input.json', current);
   await page.goto(url);
   await page.locator('.mission-detail[data-mission-id="clock-fixture"]').waitFor();
+  await openDetailTab('运行概况');
 }
 async function refresh() {
   const menu = page.locator('.mission-more-actions');
@@ -153,7 +159,7 @@ try {
         await page.keyboard.press(key); assert.equal(await page.evaluate(() => !!document.activeElement.closest('dialog:modal')),true);
       }
       await page.keyboard.press('Escape'); await dialog().waitFor({state:'hidden'});
-      assert.equal(await page.getByRole('button',{name:'主动增加预算并续跑',exact:true}).evaluate(el => el===document.activeElement),true);
+      assert.equal(await page.locator('.mission-more-actions > summary').evaluate(el => el===document.activeElement),true, 'closed command menu restores its visible trigger');
       await openBudget(); checked('native budget modal keyboard/focus return/background isolation');
     }
     await observe(reason + ':waiting-35s', two, true);
@@ -210,13 +216,14 @@ try {
   }
   for (const state of ['partial','rejected','completed']) {
     await page.clock.setSystemTime(start); const data = deliveries(state); await load(data, 'evidence-' + state);
+    await page.getByRole('tab', {name:'交付',exact:true}).click();
     const expectedEvent = data.events.find(e => e.event_id === 'current-repair-checked');
     const group = page.locator('.mission-delivery-group').first(); if (!await group.evaluate(el => el.open)) await group.locator(':scope > summary').click();
     const overviewRecord = group.locator('[data-attempt-id="repair-a"]');
     assert.match(await overviewRecord.innerText(), /fixture-impl-repair/);
     const overviewColumns = await overviewRecord.locator('.mission-evidence-record').allTextContents();
     await capture('evidence-' + state + '-overview');
-    await page.getByRole('tab', {name:'执行计划', exact:true}).click();
+    await openDetailTab('执行计划');
     const row = page.locator('[data-mission-task-id="repair-a"]');
     const attempt = row.locator('.mission-attempt-evidence').first();
     const entries = attempt.locator('.mission-task-evidence-entry'); assert.equal(await entries.count(), 3);
@@ -272,7 +279,7 @@ try {
   await load(paged, 'pagination');
   assert.deepEqual(requests.slice(beforeRequests).map(r => r.input.afterSequence), [0,30000]);
   assert.equal(await page.locator('.mission-detail').getAttribute('data-snapshot-cursor'), '30015');
-  await page.getByRole('tab',{name:'活动记录',exact:true}).click();
+  await openDetailTab('活动记录');
   assert.equal(await page.locator('.mission-timeline > li').count(), 10005);
   assert.equal(await page.locator('.mission-timeline > li p').evaluateAll(nodes => new Set(nodes.map(n => n.textContent)).size), 10005);
   const noNewStart = requests.length; await page.clock.runFor(5000);
@@ -331,7 +338,7 @@ try {
       const row=page.locator('[data-task-id="mission:clock-fixture"]'); await row.waitFor();
       listText=await row.innerText(); todoId=await row.getAttribute('data-todo-id');
       if (test.resume) {
-        assert.match(listText,/待手动续跑核验/); assert.match(listText,/需要你手动续跑/);
+        assert.match(listText,/待手动续跑核验/); assert.match(listText,/(?:需要你手动续跑|待手动续跑)/);
         assert.match(listText,/续跑待核验；不重复执行已完成的实现/);
         assert.equal(await row.getAttribute('data-wait-actor'),'user'); assert.ok(todoId);
         await capture('recovery-' + test.name + '-list');
@@ -359,13 +366,13 @@ try {
     assert.equal(await page.getByRole('button',{name:'续跑未完成任务',exact:true}).count(),test.optional ? 1 : 0);
     if (test.resume) {
       assert.doesNotMatch(actionText,/无需你操作|等待系统检查或核验，不重复/);
-      assert.match(actionText,/(?:系统不会自动推进|需要你手动续跑 · 系统随后检查与独立核验)/); assert.match(actionText,/(?:必需检查与独立核验，不重复执行已完成的实现|请手动续跑检查与独立核验，不重做实现)/);
+      assert.match(actionText,/(?:系统不会自动推进|需要你手动续跑 · 系统随后检查与独立核验|任务已暂停；请手动续跑检查与独立核验)/); assert.match(actionText,/(?:必需检查与独立核验，不重复执行已完成的实现|请手动续跑检查与独立核验，不重做实现)/);
       assert.equal(await detail.getAttribute('data-todo-id'),todoId);
       assert.equal(await detail.getAttribute('data-wait-actor'),'user');
       assert.equal(await action.locator('.busy-indicator').count(),0);
     }
-    if (test.optionalVerification) assert.match(actionText,/由你决定何时继续/);
-    await page.getByRole('tab',{name:'执行计划',exact:true}).click();
+    if (test.optionalVerification) assert.match(await detail.locator('.mission-detail-responsibility').innerText(),/由你决定何时继续/);
+    await openDetailTab('执行计划');
     const rowText=await page.locator('[data-mission-task-id="legacy"]').innerText();
     if (test.resume) { assert.match(rowText,/待手动续跑核验/); assert.match(rowText,/(?:不重复执行已完成的实现|不重做实现)/); }
     if (test.name==='environment') assert.match(actionText,/处理命令环境/);
@@ -390,7 +397,7 @@ try {
     checked('recovery:' + test.name + ' list/inbox/detail/task row/CTA contract');
   }
   save('recovery-dom.json',recoveryObservations);
-  await pausedChecksRegression({page, url, snapshot, task, event, plan, stamp, workspace,
+  await pausedChecksRegression({page, url, snapshot, task, event, plan, stamp, workspace, openDetailTab,
     nativeWorkspaceRoots:{slash:workspace.replaceAll('\\','/'), backslash:workspace.replaceAll('/','\\'), extended:'\\\\?\\' + workspace.replaceAll('/','\\')},
     setCurrent:value => {current=value; mode='';}, getCurrent:() => current,
     requests, save, capture, checked, until});
@@ -403,7 +410,7 @@ try {
   assert.equal(await page.getByRole('button',{name:'主动增加预算并续跑',exact:true}).count(), 0);
   await capture('mismatched-plan');
   const empty = snapshot(); empty.mission.tasks = []; empty.events = []; empty.cursor = 0; empty.mission.effective_wait.cursor = 0;
-  await load(empty, 'empty'); assert.match(await page.locator('.mission-delivery').innerText(), /尚无可展示/); await capture('empty');
+  await load(empty, 'empty'); await page.getByRole('tab',{name:'交付',exact:true}).click(); assert.match(await page.locator('.mission-delivery').innerText(), /尚无可展示/); await capture('empty');
   for (const fault of ['loading','error','denied']) {
     current = snapshot(); mode = fault; await page.goto(url);
     if (fault === 'loading') { await page.getByText('正在读取任务详情',{exact:true}).waitFor(); await capture('loading'); await page.locator('.mission-detail[data-mission-id]').waitFor(); }

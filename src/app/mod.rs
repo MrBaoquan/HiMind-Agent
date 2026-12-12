@@ -18,6 +18,7 @@ pub(crate) mod client_matrix;
 pub(crate) mod commands;
 pub(crate) mod connector_policy;
 pub(crate) mod control_plane_provider;
+pub(crate) mod conversation_worker;
 pub(crate) mod crash;
 pub(crate) mod credential_center;
 pub(crate) mod data_location;

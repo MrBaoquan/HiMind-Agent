@@ -1,0 +1,4 @@
+.workspace-conversation .conversation-questions:focus {
+  outline: 2px solid var(--conversation-accent);
+  outline-offset: 4px;
+}

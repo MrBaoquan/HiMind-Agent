@@ -139,16 +139,18 @@ const quickFavoriteRule = styles.match(/\.quick-access-favorite-button, \.quick-
 assert.ok(quickFavoriteRule && /width: 36px; height: 36px/.test(quickFavoriteRule[0]), '收藏与隐藏按钮命中区必须至少 36×36');
 
 // 桌面导航栏保持可操作。只有抽屉展开时，主导航才作为模态对话框接管焦点。
-assert.match(shell, /conversationSidebarOpen/, '对话模式必须有独立的主导航抽屉状态');
+assert.match(shell, /const \[navigationOpen, setNavigationOpen\]/, '产品页面共享主导航抽屉状态');
 assert.match(shell, /useModalFocus\(sidebarDrawer, drawerOpen/, '主导航抽屉必须接管并恢复键盘焦点');
 assert.match(shell, /id="shell-sidebar"[^>]*role=\{drawerOpen \? 'dialog' : undefined\} aria-modal=\{drawerOpen \|\| undefined\}/, '仅展开的主导航抽屉具有模态对话框语义');
-assert.match(shell, /hidden=\{conversationMode && !drawerOpen && !conversationRail\}/, '宽屏导航栏在抽屉关闭后仍可用');
+assert.match(shell, /hidden=\{!sidebarVisible\}/, '主侧栏统一处理桌面折叠与窄窗抽屉');
+assert.match(shell, /ConversationSidebarContext.Provider/, '项目与会话历史由持久主侧栏承载');
+assert.ok(!/primaryNavigationItems.map/.test(shell), '主壳不能回退到四模块图标轨道');
 assert.match(shell, /<main[^>]*inert=\{drawerOpen\}/, '主导航抽屉打开时对话正文必须 inert');
-assert.match(stylesheetForConversation(), /conversation-nav-drawer/, '对话模式必须有可见的主导航抽屉样式');
-assert.match(stylesheetForConversation(), /conversation-nav-scrim/, '主导航抽屉必须有遮罩关闭入口');
+assert.match(workspaceStylesheet(), /product-nav-drawer/, '各页必须有可见的主导航抽屉样式');
+assert.match(workspaceStylesheet(), /product-nav-scrim/, '主导航抽屉必须有遮罩关闭入口');
 
-function stylesheetForConversation(): string {
-  const cssPath = join(here, '..', 'src', 'pages', 'BuiltinAiProjectConversations.css');
+function workspaceStylesheet(): string {
+  const cssPath = join(here, '..', 'src', 'components', 'ProductWorkspace.css');
   return readFileSync(cssPath, 'utf8');
 }
 console.log('shell structure checks passed');

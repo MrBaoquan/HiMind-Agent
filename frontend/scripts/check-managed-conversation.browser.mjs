@@ -2,43 +2,57 @@ import assert from 'node:assert/strict';
 import { mkdirSync, writeFileSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { createServer as createHttpServer } from 'node:http';
 import { createServer } from 'vite';
 import react from '@vitejs/plugin-react';
 import { chromium } from 'playwright';
+import { executorTrigger, permissionMenu, permissionTrigger, selectExecutor, selectPermission, sessionAction, showOpenCodeConfig, showSessionDetails, waitForSessionFocus } from './fixtures/conversation-controls.mjs';
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const evidence = process.env.MANAGED_CONVERSATION_EVIDENCE || resolve(root, '../target/managed-conversation-browser');
 mkdirSync(evidence, { recursive: true });
-const server = await createServer({ root, cacheDir: resolve(evidence, 'vite-cache'), configFile: false, plugins: [react(), { name: 'managed-conversation-fixture', configureServer(vite) { vite.middlewares.use('/__conversation', async (_request, response) => { response.setHeader('Content-Type', 'text/html'); response.end(await vite.transformIndexHtml('/__conversation', '<!doctype html><html lang="zh"><head><link rel="icon" href="data:," /></head><body><div id="root"></div><script type="module" src="/scripts/fixtures/workspace-conversation.tsx"></script></body></html>')); }); } }], server: { host: '127.0.0.1', port: 0 } });
+const server = await createServer({ root, cacheDir: resolve(evidence, 'vite-cache'), configFile: false, plugins: [react(), { name: 'managed-conversation-fixture', configureServer(vite) { vite.middlewares.use('/__conversation', async (_request, response) => { response.setHeader('Content-Type', 'text/html'); response.end(await vite.transformIndexHtml('/__conversation', '<!doctype html><html lang="zh"><head><link rel="icon" href="data:," /></head><body><div id="root"></div><script type="module" src="/scripts/fixtures/workspace-conversation.tsx"></script></body></html>')); }); } }], server: { host: '127.0.0.1', port: 0, hmr: false } });
 await server.listen();
 const browser = await chromium.launch({ headless: true, ...(process.env.CHROMIUM_EXECUTABLE ? { executablePath: process.env.CHROMIUM_EXECUTABLE } : {}) });
+let previewRequests = 0;
+const previewServer = createHttpServer((request, response) => {
+  const name = request.url === '/project' ? '项目详情' : '项目列表';
+  response.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' });
+  response.end('<!doctype html><h1>' + name + '</h1><p>本地开发服务器</p>');
+  previewRequests++;
+});
+await new Promise((resolve, reject) => previewServer.once('error', reject).listen(0, '127.0.0.1', resolve));
+const previewHost = '127.0.0.1:' + previewServer.address().port;
 const errors = [];
+const composerModelCases = [];
 const nativeAccessCases = [];
 const nativeAccessGeometry = [];
 const existingCreationGeometry = [];
 const executorRecordCases = [];
 const instanceSelectionCases = [];
-async function creationProvider(page) {
-  const settings = page.locator('.conversation-create-toggle');
-  if (await settings.getAttribute('aria-expanded') !== 'true') await settings.click();
-  return page.getByRole('combobox', { name: '对话执行器' });
-}
 async function prepareConversation(page) {
-  const settings = page.locator('.conversation-create-toggle');
-  if (!await settings.isVisible()) await page.getByRole('button', { name: '新建对话', exact: true }).click();
-  if (await settings.getAttribute('aria-expanded') !== 'true') await settings.click();
+  const executor = executorTrigger(page);
+  if (!await executor.isVisible()) await page.getByRole('button', { name: '新建对话', exact: true }).click();
+  if (await executor.getAttribute('aria-description') === 'OpenCode') {
+    await showOpenCodeConfig(page);
+  } else {
+    if (!await page.locator('.is-executor[open]').count()) await executor.click();
+  }
   await page.getByRole('button', { name: '建立会话', exact: true }).click();
 }
 async function waitForSettingsLayout(page) {
   await page.waitForFunction(() => {
     const conversation = document.querySelector('.workspace-conversations');
     const settings = document.querySelector('.workspace-conversation-settings, .workspace-conversations-create');
-    return conversation && settings && Boolean(settings.closest('dialog:modal')) === (conversation.getBoundingClientRect().width < 900);
+    if (!conversation || !settings) return false;
+    const width = conversation.getBoundingClientRect().width;
+    const history = conversation.querySelector('.workspace-conversations-body > .panel-splitter + .workspace-conversation-stage')
+      ? conversation.querySelector('.workspace-conversations-list').getBoundingClientRect().width : 0;
+    const sessionSettings = settings.getAttribute('aria-label') === '会话详情'
+      || settings.querySelector('h3')?.textContent === '会话详情';
+    const drawer = settings.closest('dialog:modal');
+    const expectsDrawer = width < 900 || sessionSettings && width - history < 800;
+    return Boolean(drawer) === expectsDrawer && (!drawer || Math.abs(drawer.getBoundingClientRect().height - innerHeight) <= 1);
   });
-}
-async function menuAction(page, name) {
-  const menu = page.locator('.workspace-conversation-menu');
-  if (await menu.getAttribute('open') === null) await menu.locator('summary').click();
-  return menu.getByRole('button', { name, exact: true });
 }
 async function attachmentButton(page, name) {
   const attachment = page.locator('.workspace-conversation-attachments');
@@ -94,7 +108,7 @@ try {
     harness.on('pageerror', error => errors.push(error.message));
     // The first fixture page also waits for Vite's cold dependency optimizer.
     await harness.goto(`${url}?fixture-stream=stopped&harness-idle=${outcome}`, { timeout: 120_000 });
-    await (await creationProvider(harness)).selectOption('acp.deepseek-harness');
+    await selectExecutor(harness, 'acp.deepseek-harness');
     await harness.getByRole('button', { name: '新建对话', exact: true }).click();
     const draft = harness.getByRole('textbox', { name: '消息', exact: true });
     await draft.fill('验证原生 Harness 连接状态');
@@ -109,14 +123,130 @@ try {
     }
     await harness.close();
   }
+  const modelPage = await browser.newPage({ viewport: { width: 1200, height: 850 } });
+  modelPage.on('pageerror', error => errors.push(error.message));
+  await modelPage.goto(url);
+  await modelPage.getByText('还没有对话，发送消息即可新建。').waitFor();
+  await selectExecutor(modelPage, 'personal.codex');
+  await modelPage.getByRole('button', { name: '新建对话', exact: true }).click();
+  const modelDraft = modelPage.getByRole('textbox', { name: '消息', exact: true });
+  await modelDraft.fill('首条消息使用指定模型');
+  const modelMenu = modelPage.locator('.conversation-composer-model-menu');
+  await modelMenu.locator('summary').click();
+  await modelPage.getByRole('button', { name: 'GPT-5.6 Terra', exact: true }).click();
+  assert.equal(await modelPage.evaluate(() => Number(sessionStorage.getItem('fixture-create-count') || '0')), 0,
+    'choosing a model must not create an empty conversation');
+  await selectExecutor(modelPage, 'acp.deepseek-harness');
+  await selectExecutor(modelPage, 'personal.codex');
+  assert.equal(await modelDraft.inputValue(), '首条消息使用指定模型');
+  assert.match(await modelMenu.locator('summary').innerText(), /terra/i,
+    'changing executor and returning must preserve the workspace model selection');
+  await modelMenu.locator('summary').click();
+  await modelPage.getByRole('button', { name: 'GPT-5.6 Terra', exact: true }).waitFor();
+  await modelPage.screenshot({ path: resolve(evidence, 'codex-model-menu.png') });
+  await modelMenu.locator('summary').click();
+  await modelPage.getByRole('button', { name: '发送', exact: true }).click();
+  await modelPage.waitForFunction(() => sessionStorage.getItem('fixture-last-sent-model') === 'gpt-5.6-terra');
+  assert.equal(await modelPage.evaluate(() => Number(sessionStorage.getItem('fixture-create-count'))), 1);
+  await modelPage.reload();
+  await modelPage.getByRole('log', { name: '对话消息' }).getByText('首条消息使用指定模型', { exact: true }).waitFor();
+  assert.match(await modelMenu.locator('summary').innerText(), /terra/i,
+    'the selected model must survive reload for the new conversation');
+  await modelMenu.locator('summary').press('Enter');
+  const selectedModel = modelPage.getByRole('button', { name: 'GPT-5.6 Terra', exact: true });
+  await selectedModel.waitFor();
+  assert.equal(await selectedModel.getAttribute('aria-pressed'), 'true');
+  await modelMenu.locator('summary').press('Escape');
+  assert.equal(await modelMenu.getAttribute('open'), null);
+  await modelMenu.locator('summary').click();
+  await modelPage.getByRole('button', { name: '执行器默认', exact: true }).click();
+  await modelMenu.locator('summary').click();
+  assert.equal(await modelPage.getByRole('button', { name: '执行器默认', exact: true }).getAttribute('aria-pressed'), 'true');
+  await modelMenu.locator('summary').press('Escape');
+  for (const width of [320, 1440]) {
+    await modelPage.setViewportSize({ width, height: width === 320 ? 560 : 900 });
+    if (width === 1440) await modelPage.getByRole('button', { name: '打开右侧栏', exact: true }).click();
+    await modelMenu.locator('summary').click();
+    const entry = modelPage.getByRole('button', { name: 'GPT-5.6 Terra', exact: true });
+    await entry.click({ trial: true });
+    const bounds = await modelPage.locator('.conversation-composer-model-options').boundingBox();
+    assert.ok(bounds.x >= 0 && bounds.y >= 0 && bounds.x + bounds.width <= width + 1,
+      `model menu fits the ${width}px viewport`);
+    await modelPage.screenshot({ path: resolve(evidence, `codex-model-menu-${width}.png`) });
+    await modelMenu.locator('summary').press('Escape');
+  }
+  composerModelCases.push('workspace-model-selection-creates-no-empty-session', 'first-message-delivers-selected-model',
+    'executor-switch-preserves-model-selection', 'model-selection-restores-after-reload', 'model-default-and-menu-keyboard',
+    'model-menu-fits-compact-and-split-view');
+  await modelPage.close();
+  const acpModelPage = await browser.newPage({ viewport: { width: 1200, height: 850 } });
+  acpModelPage.on('pageerror', error => errors.push(error.message));
+  await acpModelPage.goto(url);
+  await acpModelPage.getByText('还没有对话，发送消息即可新建。').waitFor();
+  await selectExecutor(acpModelPage, 'acp.deepseek-harness');
+  await acpModelPage.getByRole('button', { name: '新建对话', exact: true }).click();
+  const acpMenu = acpModelPage.locator('.conversation-composer-model-menu');
+  await acpMenu.locator('summary').click();
+  await acpModelPage.getByRole('button', { name: 'Harness Model', exact: true }).click();
+  assert.equal(await acpModelPage.evaluate(() => Number(sessionStorage.getItem('fixture-create-count') || '0')), 0,
+    'ACP model discovery must not create a managed session');
+  await acpMenu.locator('summary').click();
+  await acpModelPage.getByRole('button', { name: 'Harness Model', exact: true }).waitFor();
+  assert.equal(await acpMenu.locator('summary').innerText(), 'Harness Model');
+  await acpModelPage.getByRole('textbox', { name: '消息', exact: true }).fill('首轮使用 Harness 模型');
+  await acpModelPage.getByRole('button', { name: '发送', exact: true }).click();
+  await acpModelPage.waitForFunction(() => JSON.parse(sessionStorage.getItem('fixture-model-lifecycle') || '[]').includes('send'));
+  assert.deepEqual(await acpModelPage.evaluate(() => JSON.parse(sessionStorage.getItem('fixture-model-lifecycle'))),
+    ['create', 'model.set', 'send'], 'the chosen ACP model must be confirmed before the first prompt');
+  assert.equal(await acpModelPage.evaluate(() => sessionStorage.getItem('fixture-opencode-requested-model')),
+    JSON.stringify(['himind', 'fixture-model']));
+  assert.equal(await acpModelPage.evaluate(() => sessionStorage.getItem('fixture-last-sent-model')),
+    JSON.stringify(['himind', 'fixture-model']));
+  composerModelCases.push('acp-model-discovery-does-not-create-a-session', 'acp-first-prompt-waits-for-model-confirmation');
+  await acpModelPage.close();
+
+  const openCodeDraft = await browser.newPage({ viewport: { width: 1200, height: 850 } });
+  openCodeDraft.on('pageerror', error => errors.push(error.message));
+  await openCodeDraft.goto(`${url}?opencode-models`);
+  await selectExecutor(openCodeDraft, 'acp.opencode');
+  const openCodeModel = openCodeDraft.locator('.conversation-composer-model-menu summary');
+  await openCodeModel.click();
+  await openCodeDraft.getByRole('button', { name: 'Model B · route-b', exact: true }).click();
+  assert.equal(await openCodeDraft.evaluate(() => sessionStorage.getItem('fixture-create-count')), null);
+  await openCodeDraft.getByRole('textbox', { name: '消息', exact: true }).fill('首轮使用 OpenCode 模型');
+  await openCodeDraft.getByRole('button', { name: '发送', exact: true }).click();
+  await openCodeDraft.waitForFunction(() => JSON.parse(sessionStorage.getItem('fixture-model-lifecycle') || '[]').includes('send'));
+  assert.deepEqual(await openCodeDraft.evaluate(() => JSON.parse(sessionStorage.getItem('fixture-model-lifecycle'))), ['create', 'model.set', 'send']);
+  assert.equal(await openCodeDraft.evaluate(() => sessionStorage.getItem('fixture-opencode-requested-model')), 'himind/route-b/model-b');
+  assert.equal(await openCodeDraft.evaluate(() => sessionStorage.getItem('fixture-last-sent-model')), 'himind/route-b/model-b');
+  composerModelCases.push('opencode-first-prompt-uses-selected-native-model');
+  await openCodeDraft.close();
+
+  const acpModelFailure = await browser.newPage({ viewport: { width: 1200, height: 850 } });
+  acpModelFailure.on('pageerror', error => errors.push(error.message));
+  await acpModelFailure.goto(`${url}?harness-model-error`);
+  await acpModelFailure.getByText('还没有对话，发送消息即可新建。').waitFor();
+  await selectExecutor(acpModelFailure, 'acp.deepseek-harness');
+  await acpModelFailure.getByRole('button', { name: '新建对话', exact: true }).click();
+  const failingMenu = acpModelFailure.locator('.conversation-composer-model-menu');
+  await failingMenu.locator('summary').click();
+  await acpModelFailure.getByRole('button', { name: 'Harness Model', exact: true }).click();
+  const failingDraft = acpModelFailure.getByRole('textbox', { name: '消息', exact: true });
+  await failingDraft.fill('模型切换失败后保留草稿');
+  await acpModelFailure.getByRole('button', { name: '发送', exact: true }).click();
+  await acpModelFailure.getByText('未能确认所选模型已应用。草稿已保留，请重新打开模型菜单核对。', { exact: true }).waitFor();
+  assert.equal(await failingDraft.inputValue(), '模型切换失败后保留草稿');
+  assert.deepEqual(await acpModelFailure.evaluate(() => JSON.parse(sessionStorage.getItem('fixture-model-lifecycle'))), ['create', 'model.set']);
+  composerModelCases.push('acp-model-change-failure-preserves-first-message');
+  await acpModelFailure.close();
   await page.goto(url);
   await page.getByText('还没有对话，发送消息即可新建。').waitFor();
-  await (await creationProvider(page)).selectOption('personal.codex');
+  await selectExecutor(page, 'personal.codex');
   await page.getByRole('button', { name: '新建对话' }).click();
   const input = page.getByRole('textbox', { name: '消息', exact: true });
   await input.fill('第一轮：只返回建议');
   await page.getByRole('button', { name: '发送', exact: true }).click();
-  await page.getByText('运行中可写草稿，完成后发送', { exact: true }).waitFor();
+  await page.getByText('正在运行', { exact: true }).waitFor();
   await input.fill('运行中草稿');
   await input.press('Enter');
   assert.equal(await input.inputValue(), '运行中草稿\n');
@@ -124,10 +254,10 @@ try {
   assert.equal(await page.evaluate(() => JSON.parse(localStorage.getItem('managed-conversation-browser-backend')).events.filter(row => row.event.event_type === 'message.user').length), 1);
   await page.getByRole('button', { name: '停止本轮' }).click();
   await page.getByText('本轮已停止', { exact: true }).waitFor();
-  const conversationList = page.locator('.workspace-conversations-list > button');
+  const conversationList = page.locator('.conversation-session-link');
   await input.fill('保留在第一个会话的草稿');
   await prepareConversation(page);
-  await page.getByRole('button', { name: '会话设置', exact: true }).waitFor();
+  await permissionTrigger(page).waitFor();
   await input.fill('保留在第二个会话的草稿');
   await conversationList.nth(1).click();
   assert.equal(await input.inputValue(), '保留在第一个会话的草稿');
@@ -169,7 +299,7 @@ try {
   await input.fill('投递待核对');
   await page.getByRole('button', { name: '发送', exact: true }).click();
   await page.getByText('有一项投递待核对').waitFor();
-  await page.waitForFunction(() => document.querySelector('.workspace-conversations-list > button[aria-pressed="false"]:not(:disabled)'));
+  await page.waitForFunction(() => document.querySelector('.conversation-session-link[aria-pressed="false"]:not(:disabled)'));
   const pendingKey = 'workspace-conversation-pending.v1:fixture-project';
   const firstPending = await page.evaluate(key => JSON.parse(localStorage.getItem(key)), pendingKey);
   assert.equal(firstPending.additional, undefined, 'one request still uses the legacy persisted shape');
@@ -213,9 +343,7 @@ try {
   })), pendingKey);
   await page.reload();
   await page.getByText(/新对话创建结果待核对/).waitFor();
-  await creationProvider(page);
-  assert.equal(await page.getByRole('button', { name: '建立会话', exact: true }).isDisabled(), true);
-  await page.keyboard.press('Escape');
+  assert.equal(await executorTrigger(page).getAttribute('aria-disabled'), 'true');
   assert.equal(await input.isEnabled(), true);
   await page.getByRole('button', { name: '核对创建' }).click();
   await page.getByText('投递结果仍待确认，消息未重新发送。').waitFor();
@@ -254,7 +382,7 @@ try {
   await richPage.getByRole('cell', { name: 'two', exact: true }).waitFor();
   await richPage.locator('.assistant strong').getByText('强调文本', { exact: true }).waitFor();
   await richPage.locator('.user').getByText('**保持用户原文**', { exact: true }).waitFor();
-  await richPage.getByRole('button', { name: '复制回复', exact: true }).click();
+  await richPage.getByRole('button', { name: '复制回复', exact: true }).press('Enter');
   await richPage.getByText('回复已复制', { exact: true }).waitFor();
   assert.ok((await richPage.evaluate(() => navigator.clipboard.readText())).includes('## 回答标题'));
   await richPage.getByRole('button', { name: '复制代码' }).click();
@@ -267,10 +395,12 @@ try {
   assert.deepEqual(remoteRequests, []);
   await richPage.screenshot({ path: resolve(evidence, 'rich-timeline-fixture.png') });
   await richPage.getByRole('textbox', { name: '消息', exact: true }).fill('两个入口共用这份草稿');
+  const richSession = await richPage.evaluate(() => JSON.parse(localStorage.getItem('managed-conversation-browser-backend')).sessions[0].session_id);
   await richPage.goto(`${url}?ai-entry=1&registry-error=1`);
   await richPage.getByRole('alert').filter({ hasText: '无法读取项目，请重试。' }).waitFor();
   await richPage.getByRole('button', { name: '重试', exact: true }).click();
   await richPage.getByRole('combobox', { name: '项目', exact: true }).selectOption({ label: '项目会话夹具' });
+  await richPage.locator(`[data-session-row="${richSession}"]`).click();
   await richPage.getByRole('heading', { name: '回答标题' }).waitFor();
   assert.equal(await richPage.getByRole('textbox', { name: '消息', exact: true }).inputValue(), '两个入口共用这份草稿');
   await richPage.screenshot({ path: resolve(evidence, 'ai-entry-fixture.png') });
@@ -279,55 +409,55 @@ try {
   const organize = await organizationContext.newPage();
   organize.on('pageerror', error => errors.push(error.message));
   await organize.goto(url);
-  await (await creationProvider(organize)).selectOption('personal.codex');
+  await selectExecutor(organize, 'personal.codex');
   await prepareConversation(organize);
-  await organize.getByRole('button', { name: '会话设置', exact: true }).waitFor();
+  await permissionTrigger(organize).waitFor();
   const organizeDraft = organize.getByRole('textbox', { name: '消息', exact: true });
   await organizeDraft.fill('归档恢复保留中文草稿');
   async function renameConversation(title) {
-    await (await menuAction(organize, '重命名')).click();
+    await (await sessionAction(organize, '重命名')).click();
     await organize.getByRole('textbox', { name: '会话标题', exact: true }).fill(title);
     await organize.getByRole('button', { name: '保存标题' }).click();
     await organize.getByRole('textbox', { name: '会话标题', exact: true }).waitFor({ state: 'detached' });
   }
   await renameConversation('ÉTÉ 中文复核');
   await prepareConversation(organize);
-  await organize.getByRole('button', { name: '会话设置', exact: true }).waitFor();
+  await permissionTrigger(organize).waitFor();
   await renameConversation('普通对话');
-  const organizationList = organize.locator('.workspace-conversations-list > button');
+  const organizationList = organize.locator('.conversation-session-link');
   await organizationList.filter({ hasText: 'ÉTÉ 中文复核' }).click();
   assert.equal(await organizeDraft.inputValue(), '归档恢复保留中文草稿');
-  await (await menuAction(organize, '置顶')).click();
-  await (await menuAction(organize, '取消置顶')).waitFor();
+  await (await sessionAction(organize, '置顶')).click();
+  await (await sessionAction(organize, '取消置顶')).waitFor();
   assert.ok((await organizationList.first().innerText()).includes('ÉTÉ 中文复核'));
   await organize.getByRole('searchbox', { name: '搜索对话' }).fill('été 中文');
-  await organize.waitForFunction(() => document.querySelectorAll('.workspace-conversations-list > button').length === 1);
+  await organize.waitForFunction(() => document.querySelectorAll('.conversation-session-link').length === 1);
   assert.ok((await organizationList.first().innerText()).includes('ÉTÉ 中文复核'));
   await organize.getByRole('searchbox', { name: '搜索对话' }).fill('不存在的标题');
   await organize.getByText('没有匹配的对话。', { exact: true }).waitFor();
   assert.equal(await organize.getByRole('textbox', { name: '消息', exact: true }).isVisible(), true, 'history search must keep the open conversation visible');
   await organize.getByRole('searchbox', { name: '搜索对话' }).fill('');
   await organizationList.filter({ hasText: 'ÉTÉ 中文复核' }).click();
-  await (await menuAction(organize, '归档')).click();
+  await (await sessionAction(organize, '归档')).click();
   await organizationList.filter({ hasText: 'ÉTÉ 中文复核' }).waitFor({ state: 'detached' });
   await organize.getByRole('combobox', { name: '对话状态' }).selectOption('archived');
   await organizationList.filter({ hasText: 'ÉTÉ 中文复核' }).click();
-  await (await menuAction(organize, '恢复会话')).waitFor();
+  await (await sessionAction(organize, '恢复会话')).waitFor();
   assert.equal(await organizeDraft.inputValue(), '归档恢复保留中文草稿');
   await organize.screenshot({ path: resolve(evidence, 'archived-conversation-fixture.png') });
-  await (await menuAction(organize, '恢复会话')).click();
+  await (await sessionAction(organize, '恢复会话')).click();
   await organize.getByText('还没有归档的对话。', { exact: true }).waitFor();
   await organize.getByRole('combobox', { name: '对话状态' }).selectOption('active');
-  await (await menuAction(organize, '取消置顶')).waitFor();
+  await (await sessionAction(organize, '取消置顶')).waitFor();
   await organize.reload();
-  await (await menuAction(organize, '取消置顶')).waitFor();
+  await (await sessionAction(organize, '取消置顶')).waitFor();
   assert.equal(await organizeDraft.inputValue(), '归档恢复保留中文草稿');
   await organize.goto(`${url}?organization-error=1`);
-  await (await menuAction(organize, '取消置顶')).click();
+  await (await sessionAction(organize, '取消置顶')).click();
   await organize.getByRole('alert').filter({ hasText: '操作未完成' }).waitFor();
-  assert.equal(await (await menuAction(organize, '取消置顶')).getAttribute('aria-pressed'), 'true');
-  await (await menuAction(organize, '取消置顶')).click();
-  await (await menuAction(organize, '置顶')).waitFor();
+  assert.ok(await (await sessionAction(organize, '取消置顶')).isVisible());
+  await (await sessionAction(organize, '取消置顶')).click();
+  await (await sessionAction(organize, '置顶')).waitFor();
   await renameConversation('');
   const organizedBackend = await organize.evaluate(() => JSON.parse(localStorage.getItem('managed-conversation-browser-backend')));
   assert.equal(organizedBackend.sessions.length, 2);
@@ -364,11 +494,16 @@ try {
   assert.equal(await historyPage.locator('[data-sequence]').count(), 200);
   await historyPage.getByRole('button', { name: '停止本轮', exact: true }).waitFor();
   await historyPage.getByRole('textbox', { name: '消息', exact: true }).fill('长历史独立草稿');
-  await historyLog.evaluate(element => { element.scrollTop += 200; element.dispatchEvent(new Event('scroll')); });
-  await historyPage.waitForFunction(() => {
-    const state = JSON.parse(localStorage.getItem('workspace-conversation-ui.v1:fixture-project'));
-    return state.reading[state.selectedSessionId]?.anchor < 1102;
+  const historicTop = await historyLog.evaluate(element => {
+    element.scrollTop += 200;
+    element.dispatchEvent(new Event('scroll'));
+    return element.scrollTop;
   });
+  await historyPage.waitForFunction(top => {
+    const state = JSON.parse(localStorage.getItem('workspace-conversation-ui.v1:fixture-project'));
+    const reading = state.reading[state.selectedSessionId];
+    return reading?.follow === false && reading.anchor < 1102 && Math.abs(reading.top - top) <= 1;
+  }, historicTop);
   const historicAnchor = await historyPage.evaluate(() => {
     const state = JSON.parse(localStorage.getItem('workspace-conversation-ui.v1:fixture-project'));
     return state.reading[state.selectedSessionId];
@@ -401,7 +536,7 @@ try {
   await pendingInput.waitFor();
   await historyPage.getByRole('button', { name: '新建对话', exact: true }).click();
   await pendingInput.waitFor({ state: 'detached' });
-  await historyPage.locator('.workspace-conversations-list > button').first().click();
+  await historyPage.locator('.conversation-session-link').first().click();
   await pendingInput.waitFor();
   await historyPage.evaluate(() => sessionStorage.removeItem('fixture-pending-input'));
   await pendingInput.waitFor({ state: 'detached' });
@@ -421,11 +556,10 @@ try {
     try {
       await recordPage.goto(`${url}?executor-record=${scenario.state}${scenario.query}`);
       await prepareConversation(recordPage);
-      await recordPage.getByRole('button', { name: '会话设置', exact: true }).waitFor();
+      await permissionTrigger(recordPage).waitFor();
       const draft = recordPage.getByRole('textbox', { name: '消息', exact: true });
       await draft.fill('查看实例保留草稿');
-      const toggle = recordPage.getByRole('button', { name: '会话设置', exact: true });
-      await toggle.click();
+      await showSessionDetails(recordPage);
       const record = recordPage.locator('details[aria-label="执行器实例记录"]');
       const label = scenario.state === 'bound' ? '已绑定' : scenario.state === 'unbound' ? '未记录' : '待核对';
       await record.locator('summary').filter({ hasText: `执行器实例 · ${label}` }).waitFor();
@@ -466,7 +600,7 @@ try {
         await recordPage.screenshot({ path: resolve(evidence, 'executor-record-bound-360-light-hashes.png') });
       }
       await recordPage.keyboard.press('Escape');
-      assert.equal(await toggle.evaluate(element => document.activeElement === element), true);
+      await waitForSessionFocus(recordPage);
       executorRecordCases.push({ ...scenario, kind: 'browser-fixture-only', ...bounds, model_requests: 0, draft_preserved: true });
     } finally { await context.close(); }
   }
@@ -477,13 +611,13 @@ try {
   settingsPage.on('pageerror', error => errors.push(error.message));
   settingsPage.on('console', message => { if (message.type() === 'error') errors.push(message.text()); });
   await settingsPage.goto(url);
-  await (await creationProvider(settingsPage)).selectOption('personal.codex');
+  await selectExecutor(settingsPage, 'personal.codex');
   await prepareConversation(settingsPage);
-  await settingsPage.getByRole('button', { name: '会话设置', exact: true }).waitFor();
+  await permissionTrigger(settingsPage).waitFor();
   await settingsPage.getByRole('textbox', { name: '消息', exact: true }).fill('设置读取保留草稿');
   assert.equal(await settingsPage.evaluate(() => sessionStorage.getItem('fixture-settings-reads')), null);
-  await settingsPage.getByRole('button', { name: '会话设置', exact: true }).click();
-  const settingsPanel = settingsPage.getByRole('region', { name: '会话设置', exact: true });
+  await showSessionDetails(settingsPage);
+  const settingsPanel = settingsPage.getByRole('region', { name: '会话详情', exact: true });
   await settingsPanel.getByText('existing-route · existing-codex-model · low', { exact: true }).waitFor();
   await settingsPanel.getByText('default-route · new-default-model · high', { exact: true }).waitFor();
   assert.equal(await settingsPanel.getByText('最近实际使用', { exact: true }).count(), 0);
@@ -505,11 +639,13 @@ try {
   harnessSettingsPage.on('pageerror', error => errors.push(error.message));
   harnessSettingsPage.on('console', message => { if (message.type() === 'error') errors.push(message.text()); });
   await harnessSettingsPage.goto(url);
-  await (await creationProvider(harnessSettingsPage)).selectOption('acp.deepseek-harness');
-  assert.equal(await harnessSettingsPage.getByRole('combobox', { name: 'Codex 工具权限', exact: true }).count(), 0);
+  await selectExecutor(harnessSettingsPage, 'acp.deepseek-harness');
+  await permissionTrigger(harnessSettingsPage).click();
+  assert.equal(await permissionMenu(harnessSettingsPage).locator('[data-permission="workspace_tools"]').count(), 0);
+  await harnessSettingsPage.keyboard.press('Escape');
   await prepareConversation(harnessSettingsPage);
-  await harnessSettingsPage.getByRole('button', { name: '会话设置', exact: true }).click();
-  const harnessSettingsPanel = harnessSettingsPage.getByRole('region', { name: '会话设置', exact: true });
+  await showSessionDetails(harnessSettingsPage);
+  const harnessSettingsPanel = harnessSettingsPage.getByRole('region', { name: '会话详情', exact: true });
   await harnessSettingsPanel.getByText('existing-route · existing-dsh-model · low', { exact: true }).waitFor();
   await harnessSettingsPanel.getByText('existing-route · previous-dsh-model', { exact: true }).waitFor();
   assert.equal(await harnessSettingsPanel.getByText('最近实际使用', { exact: true }).count(), 1);
@@ -520,9 +656,8 @@ try {
     const page = await codexBusyContext.newPage();
     page.on('pageerror', error => errors.push(error.message));
     await page.goto(`${url}?codex-write-busy=1`);
-    await (await creationProvider(page)).selectOption('personal.codex');
-    await page.getByRole('combobox', { name: 'Codex 工具权限', exact: true }).selectOption('full_access');
-    await page.getByRole('button', { name: '关闭新对话设置', exact: true }).click();
+    await selectExecutor(page, 'personal.codex');
+    await selectPermission(page, 'full_access');
     const draft = page.getByRole('textbox', { name: '消息', exact: true });
     const send = page.getByRole('button', { name: '发送', exact: true });
     await draft.fill('Codex 工作区占用时保留的草稿');
@@ -546,9 +681,8 @@ try {
   harnessBusyPage.on('pageerror', error => errors.push(error.message));
   try {
     await harnessBusyPage.goto(`${url}?harness-write-busy=1`);
-    await (await creationProvider(harnessBusyPage)).selectOption('acp.deepseek-harness');
-    await harnessBusyPage.getByRole('combobox', { name: 'Harness 工具权限', exact: true }).selectOption('full_access');
-    await harnessBusyPage.getByRole('button', { name: '关闭新对话设置', exact: true }).click();
+    await selectExecutor(harnessBusyPage, 'acp.deepseek-harness');
+    await selectPermission(harnessBusyPage, 'full_access');
     const draft = harnessBusyPage.getByRole('textbox', { name: '消息', exact: true });
     const send = harnessBusyPage.getByRole('button', { name: '发送', exact: true });
     await draft.fill('工作区占用时保留的草稿');
@@ -573,8 +707,8 @@ try {
       localStorage.setItem(key, JSON.stringify(backend));
     });
     await harnessBusyPage.reload();
-    await harnessBusyPage.getByRole('button', { name: '会话设置', exact: true }).click();
-    const pane = harnessBusyPage.getByRole('region', { name: '会话设置', exact: true });
+    await showSessionDetails(harnessBusyPage);
+    const pane = harnessBusyPage.getByRole('region', { name: '会话详情', exact: true });
     await pane.getByText('权限待确认', { exact: true }).waitFor();
     await pane.getByText('尚未确认工具权限。', { exact: true }).waitFor();
     assert.equal(await pane.getByText('使用 Harness 原生只读策略；不可修改文件或执行命令。', { exact: true }).count(), 0);
@@ -588,8 +722,8 @@ try {
     authPage.on('console', message => { if (message.type() === 'error') errors.push(message.text()); });
     try {
       await authPage.goto(`${url}?harness-auth-error=1`);
-      await (await creationProvider(authPage)).selectOption('acp.deepseek-harness');
-      await authPage.getByRole('combobox', { name: 'Harness 工具权限', exact: true }).selectOption(mode);
+      await selectExecutor(authPage, 'acp.deepseek-harness');
+      await selectPermission(authPage, mode);
       await authPage.getByRole('button', { name: '新建对话', exact: true }).click();
       const input = authPage.getByRole('textbox', { name: '消息', exact: true });
       await input.fill('认证失败保留原生会话');
@@ -635,37 +769,37 @@ try {
   await settingsPanel.getByText('existing-route · existing-codex-model · low', { exact: true }).waitFor();
   await settingsPage.keyboard.press('Escape');
   await settingsPanel.waitFor({ state: 'detached' });
-  assert.equal(await settingsPage.getByRole('button', { name: '会话设置', exact: true }).evaluate(el => el === document.activeElement), true);
-  await settingsPage.getByRole('button', { name: '会话设置', exact: true }).press('Enter');
+  await waitForSessionFocus(settingsPage);
+  await showSessionDetails(settingsPage);
   await settingsPanel.getByText('existing-route · existing-codex-model · low', { exact: true }).waitFor();
   await settingsPage.keyboard.press('Escape');
   await settingsPanel.waitFor({ state: 'detached' });
-  assert.equal(await settingsPage.getByRole('button', { name: '会话设置', exact: true }).evaluate(el => el === document.activeElement), true);
+  await waitForSessionFocus(settingsPage);
   assert.equal(await settingsPage.getByRole('textbox', { name: '消息', exact: true }).inputValue(), '设置读取保留草稿');
   assert.equal(await settingsPage.evaluate(() => JSON.parse(sessionStorage.getItem('fixture-settings-reads')).length), 2);
   await settingsPage.goto(`${url}?settings-error=1`);
-  await settingsPage.getByRole('button', { name: '会话设置', exact: true }).click();
+  await showSessionDetails(settingsPage);
   await settingsPanel.getByRole('status').filter({ hasText: '暂时无法取得模型设置' }).waitFor();
   await settingsPanel.getByRole('button', { name: '刷新设置' }).click();
   await settingsPanel.getByText('existing-route · existing-codex-model · low', { exact: true }).waitFor();
   await settingsPage.goto(`${url}?settings-unknown=1`);
-  await settingsPage.getByRole('button', { name: '会话设置', exact: true }).click();
+  await showSessionDetails(settingsPage);
   await settingsPanel.getByRole('status').filter({ hasText: '暂时无法取得模型设置' }).waitFor();
   assert.equal(await settingsPanel.getByText('执行器尚未报告', { exact: true }).count(), 2);
   await settingsPage.screenshot({ path: resolve(evidence, 'native-model-settings-unavailable-fixture.png') });
   await settingsPage.goto(`${url}?settings-mismatch=1`);
-  await settingsPage.getByRole('button', { name: '会话设置', exact: true }).click();
+  await showSessionDetails(settingsPage);
   await settingsPanel.getByRole('status').filter({ hasText: '暂时无法取得模型设置' }).waitFor();
   assert.equal(await settingsPanel.locator('dd').count(), 2, 'a mismatched response may not add model facts');
   await settingsPage.goto(`${url}?settings-delayed=1`);
   await settingsPage.evaluate(() => sessionStorage.removeItem('fixture-settings-reads'));
-  await settingsPage.getByRole('button', { name: '会话设置', exact: true }).click();
+  await showSessionDetails(settingsPage);
   await settingsPanel.getByRole('status').filter({ hasText: '读取执行器设置' }).waitFor();
   await settingsPage.getByRole('button', { name: '新建对话' }).click();
   await settingsPanel.waitFor({ state: 'detached' });
   assert.equal(await settingsPanel.count(), 0);
   await prepareConversation(settingsPage);
-  await settingsPage.getByRole('button', { name: '会话设置', exact: true }).click();
+  await showSessionDetails(settingsPage);
   await settingsPanel.getByText('existing-route · existing-codex-model · low', { exact: true }).waitFor();
   await settingsPage.evaluate(() => window.dispatchEvent(new Event('fixture-settle-settings')));
   assert.equal(await settingsPanel.getByText('最近实际使用', { exact: true }).count(), 0);
@@ -679,34 +813,34 @@ try {
   const claudePage = await claudeContext.newPage();
   claudePage.on('pageerror', error => errors.push(error.message));
   await claudePage.goto(`${url}?settings-unknown=1`);
-  await creationProvider(claudePage);
-  const claudePicker = claudePage.getByRole('combobox', { name: '对话执行器' });
-  await claudePicker.selectOption('personal.claude');
+  await selectExecutor(claudePage, 'personal.claude');
   await prepareConversation(claudePage);
-  await claudePage.getByRole('button', { name: '会话设置', exact: true }).click();
-  const claudeSettings = claudePage.getByRole('region', { name: '会话设置', exact: true });
+  await showSessionDetails(claudePage);
+  const claudeSettings = claudePage.getByRole('region', { name: '会话详情', exact: true });
   await claudeSettings.getByText('仅限本轮选中的工作区文件，可设为只读或可修改。', { exact: true }).waitFor();
   await claudeSettings.getByText('Claude Code', { exact: true }).waitFor();
   assert.equal(await claudeSettings.getByText('当前模型配置', { exact: true }).count(), 0);
   assert.equal(await claudeSettings.getByRole('combobox').count(), 0);
   assert.equal(await claudeSettings.locator('.is-error').count(), 0);
-  await claudePage.getByRole('button', { name: '会话设置', exact: true }).click();
+  await claudePage.keyboard.press('Escape');
   await (await attachmentButton(claudePage, '选择只读文件')).click();
   await claudePage.getByText('只读：tests/合成文件.txt', { exact: true }).waitFor();
   await claudePage.getByRole('button', { name: '清除选择' }).click();
   assert.equal(await claudePage.getByText('只读：tests/合成文件.txt', { exact: true }).count(), 0);
   await (await attachmentButton(claudePage, '选择可修改文件')).click();
   await claudePage.getByText('允许读取及修改：tests/合成文件.txt', { exact: true }).waitFor();
-  await claudePage.getByRole('button', { name: '会话设置', exact: true }).click();
-  await claudePage.getByRole('region', { name: '会话设置' }).getByText('Claude Code', { exact: true }).waitFor();
+  await showSessionDetails(claudePage);
+  await claudePage.getByRole('region', { name: '会话详情' }).getByText('Claude Code', { exact: true }).waitFor();
+  await claudePage.keyboard.press('Escape');
   await claudePage.getByRole('textbox', { name: '消息', exact: true }).fill('Claude Code 轮次');
   await claudePage.getByRole('button', { name: '发送', exact: true }).click();
   await claudePage.getByRole('button', { name: '停止本轮', exact: true }).click();
   assert.match(await claudePage.evaluate(() => sessionStorage.getItem('fixture-last-file-grant')), /^[\da-f-]{36}$/);
   await claudePage.getByText('本轮已停止', { exact: true }).waitFor();
   await claudePage.reload();
-  await claudePage.locator('.workspace-conversation-executor').getByText('Claude Code', { exact: true }).waitFor();
-  assert.equal(await claudePage.getByRole('button', { name: '新建设置', exact: true }).count(), 0, 'draft settings appear only in a new draft');
+  assert.match(await claudePage.locator('.conversation-composer-executor').getAttribute('title'), /Claude Code/,
+    'the icon-only session settings control exposes the executor name');
+  assert.equal(await executorTrigger(claudePage).count(), 0, 'draft settings appear only in a new draft');
   await claudePage.getByText('本轮已停止', { exact: true }).waitFor();
   const claudeBackend = await claudePage.evaluate(() => JSON.parse(localStorage.getItem('managed-conversation-browser-backend')));
   assert.equal(claudeBackend.sessions[0].runtime_provider, 'personal.claude');
@@ -748,9 +882,9 @@ try {
   const imageUnsupportedPage = await imageUnsupportedContext.newPage();
   imageUnsupportedPage.on('pageerror', error => errors.push(error.message));
   await imageUnsupportedPage.goto(`${url}?image-unsupported=1`);
-  await (await creationProvider(imageUnsupportedPage)).selectOption('personal.codex');
+  await selectExecutor(imageUnsupportedPage, 'personal.codex');
   await prepareConversation(imageUnsupportedPage);
-  await imageUnsupportedPage.getByRole('button', { name: '会话设置', exact: true }).waitFor();
+  await permissionTrigger(imageUnsupportedPage).waitFor();
   await imageUnsupportedPage.getByRole('textbox', { name: '消息', exact: true }).waitFor();
   assert.equal(await imageUnsupportedPage.locator('.workspace-conversation-attachments').count(), 0, 'reported image-unavailable sessions hide native image controls');
   assert.equal(await imageUnsupportedPage.getByRole('button', { name: '选择图片' }).count(), 0);
@@ -760,9 +894,9 @@ try {
   const imageCapabilityMismatchPage = await imageCapabilityMismatchContext.newPage();
   imageCapabilityMismatchPage.on('pageerror', error => errors.push(error.message));
   await imageCapabilityMismatchPage.goto(`${url}?image-capability-mismatch=1`);
-  await (await creationProvider(imageCapabilityMismatchPage)).selectOption('acp.deepseek-harness');
+  await selectExecutor(imageCapabilityMismatchPage, 'acp.deepseek-harness');
   await prepareConversation(imageCapabilityMismatchPage);
-  await imageCapabilityMismatchPage.getByRole('button', { name: '会话设置', exact: true }).waitFor();
+  await permissionTrigger(imageCapabilityMismatchPage).waitFor();
   await imageCapabilityMismatchPage.getByRole('textbox', { name: '消息', exact: true }).waitFor();
   assert.equal(await imageCapabilityMismatchPage.getByRole('button', { name: '选择图片', exact: true }).count(), 0, 'non-Codex image capability reports never expose the native image picker');
   assert.equal(await imageCapabilityMismatchPage.locator('.workspace-conversation-attachments').count(), 0, 'unsupported native image controls stay hidden');
@@ -782,7 +916,7 @@ try {
   const imageCancelPage = await imageCancelContext.newPage();
   imageCancelPage.on('pageerror', error => errors.push(error.message));
   await imageCancelPage.goto(`${url}?image-cancel=1`);
-  await (await creationProvider(imageCancelPage)).selectOption('personal.codex');
+  await selectExecutor(imageCancelPage, 'personal.codex');
   await prepareConversation(imageCancelPage);
   await (await attachmentButton(imageCancelPage, '选择图片')).click();
   await imageCancelPage.getByText('仅 PNG/JPEG；选择范围限当前工作区。也可以直接粘贴截图。', { exact: true }).waitFor();
@@ -794,7 +928,7 @@ try {
   const imagePage = await imageContext.newPage();
   imagePage.on('pageerror', error => errors.push(error.message));
   await imagePage.goto(url);
-  await (await creationProvider(imagePage)).selectOption('personal.codex');
+  await selectExecutor(imagePage, 'personal.codex');
   await prepareConversation(imagePage);
   await (await attachmentButton(imagePage, '选择图片')).click();
   await imagePage.getByTitle('diagram.png', { exact: true }).waitFor();
@@ -825,7 +959,7 @@ try {
   const imageErrorPage = await imageErrorContext.newPage();
   imageErrorPage.on('pageerror', error => errors.push(error.message));
   await imageErrorPage.goto(`${url}?image-error=1`);
-  await (await creationProvider(imageErrorPage)).selectOption('personal.codex');
+  await selectExecutor(imageErrorPage, 'personal.codex');
   await prepareConversation(imageErrorPage);
   await (await attachmentButton(imageErrorPage, '选择图片')).click();
   await imageErrorPage.getByText('图片必须位于当前项目工作区内。', { exact: true }).waitFor();
@@ -858,7 +992,7 @@ try {
   });
   await handoff.goto(url);
   await handoff.getByRole('textbox', { name: '消息', exact: true }).waitFor();
-  await (await menuAction(handoff, '交接到另一对话')).click();
+  await (await sessionAction(handoff, '交接到另一对话')).click();
   const handoffDialog = handoff.getByRole('dialog', { name: '交接到另一对话' });
   const target = handoffDialog.getByRole('combobox', { name: '目标对话' });
   const stage = handoffDialog.getByRole('button', { name: '放入目标草稿' });
@@ -867,7 +1001,7 @@ try {
   assert.equal(await stage.isDisabled(), true);
   await target.selectOption('managed:handoff-claude');
   await handoffDialog.getByRole('textbox', { name: '新请求' }).fill(nextRequest);
-  const portableText = await handoffDialog.locator('pre').textContent();
+  let portableText = await handoffDialog.locator('pre').textContent();
   assert.ok(portableText.includes('轮次 proven-turn') && portableText.includes('这是已完成的原始回复。') && portableText.includes('原文见源会话'));
   assert.ok(portableText.endsWith(`新请求：\n${nextRequest}`));
   for (const excluded of ['超长内容', 'PRIVATE_UNSETTLED_TEXT', 'PRIVATE_TOOL_STATE', 'image_count', 'provider_session_id']) assert.equal(portableText.includes(excluded), false);
@@ -884,6 +1018,16 @@ try {
   await stage.click();
   await handoffDialog.getByRole('alert').filter({ hasText: '目标会话有投递待核对' }).waitFor();
   await handoff.evaluate(() => localStorage.removeItem('workspace-conversation-pending.v1:fixture-project'));
+  await handoff.evaluate(() => window.dispatchEvent(new Event('fixture-append-history')));
+  await stage.click();
+  await handoffDialog.getByRole('alert').filter({ hasText: '交接内容有更新' }).waitFor();
+  assert.equal(await handoffDialog.locator('pre').textContent(), portableText);
+  await handoffDialog.getByRole('button', { name: '重新读取', exact: true }).click();
+  await target.waitFor();
+  const updatedPreview = await handoffDialog.locator('pre').textContent();
+  assert.notEqual(updatedPreview, portableText);
+  assert.equal(updatedPreview.includes('读取旧页期间到达的新消息'), false);
+  portableText = updatedPreview;
   await target.selectOption('managed:handoff-claude');
   await target.selectOption('managed:handoff-dsh');
   const previewFit = await handoffDialog.evaluate(element => {
@@ -905,7 +1049,7 @@ try {
   await handoff.reload();
   await targetDraft.waitFor();
   assert.equal(await targetDraft.inputValue(), portableText);
-  await handoff.getByRole('button', { name: '会话设置', exact: true }).click();
+  await showSessionDetails(handoff);
   const capabilityEntryGeometry = await handoff.getByText('详细能力', { exact: true }).evaluate(element => {
     const rect = element.getBoundingClientRect();
     const container = element.closest('.workspace-conversation-settings').getBoundingClientRect();
@@ -950,10 +1094,11 @@ try {
   const disclosure = fileReview.locator('.managed-tool-result > summary');
   await disclosure.waitFor();
   assert.equal(await disclosure.count(), 1, 'only a successful verified tool completion receives review controls');
-  assert.equal(await fileReview.locator('.managed-file-review').count(), 0, 'file evidence is not mounted until requested');
+  assert.equal(await fileReview.locator('.managed-file-review').count(), 0, 'file evidence is mounted on request');
   await disclosure.focus();
   await disclosure.press('Enter');
-  const resultRegion = fileReview.getByRole('region', { name: 'src/合成.py 的文件变更', exact: true });
+  const transcript = fileReview.locator('.workspace-conversation-transcript');
+  const resultRegion = transcript.getByRole('region', { name: 'src/合成.py 的文件变更', exact: true });
   await resultRegion.getByText('文件回读校验通过').waitFor();
   await resultRegion.getByText('已核对写入内容；未运行语法检查或测试。', { exact: true }).waitFor();
   const observedDiff = await resultRegion.locator('pre').textContent();
@@ -975,16 +1120,17 @@ try {
   assert.ok(reviewComposer.inside && reviewComposer.hit, 'an expanded diff never pushes the composer outside the compact window');
   await fileReview.screenshot({ path: resolve(evidence, 'file-review-compact.png') });
   await fileReview.setViewportSize({ width: 1440, height: 850 });
-  const otherSession = fileReview.locator('.workspace-conversations-list > button').filter({ hasText: '其他审阅会话' });
+  const otherSession = fileReview.locator('.conversation-session-link').filter({ hasText: '其他审阅会话' });
+  await fileReview.waitForFunction(() => !document.querySelector('.workspace-conversations-body')?.classList.contains('is-single-pane'));
   if (!(await otherSession.isVisible())) await fileReview.getByRole('button', { name: '对话列表', exact: true }).click();
   await otherSession.click();
   const otherDisclosure = fileReview.locator('.managed-tool-result > summary');
   await otherDisclosure.waitFor();
-  assert.equal(await fileReview.locator('.managed-file-review').count(), 0, 'review expansion state never crosses sessions with equal sequence numbers');
+  assert.equal(await fileReview.locator('.workspace-conversation-transcript .managed-file-review').count(), 0, 'review expansion state never crosses sessions with equal sequence numbers');
   await otherDisclosure.click();
   await fileReview.getByText('文件内容未变化。', { exact: true }).waitFor();
   await fileReview.reload();
-  assert.equal(await fileReview.locator('.managed-file-review').count(), 0, 'reload defaults to a spacious collapsed transcript');
+  assert.equal(await fileReview.locator('.workspace-conversation-transcript .managed-file-review').count(), 0, 'reload defaults to a spacious collapsed transcript');
   await reviewContext.close();
 
   const nativeContext = await browser.newContext({ viewport: { width: 1200, height: 850 } });
@@ -1012,7 +1158,7 @@ try {
   const nativeDisclosure = nativeEdit.locator('.managed-tool-result > summary');
   await nativeDisclosure.waitFor();
   assert.equal(await nativeDisclosure.count(), 1, 'failed or invalid native results never receive successful review');
-  assert.equal(await nativeEdit.locator('.managed-file-review').count(), 0);
+  assert.equal(await nativeEdit.locator('.workspace-conversation-transcript .managed-file-review').count(), 0);
   await nativeDisclosure.focus();
   await nativeDisclosure.press('Enter');
   const nativeRegion = nativeEdit.getByRole('region', { name: 'src/原生编辑.py 的编辑结果', exact: true });
@@ -1034,15 +1180,17 @@ try {
   await nativeEdit.screenshot({ path: resolve(evidence, 'native-edit-compact.png') });
   await nativeDisclosure.click();
   await nativeEdit.locator('.managed-file-review').waitFor({ state: 'detached' });
-  assert.equal(await nativeEdit.locator('.managed-file-review').count(), 0);
+  assert.equal(await nativeEdit.locator('.workspace-conversation-transcript .managed-file-review').count(), 0);
   await nativeContext.close();
 
   const resultsPage = await browser.newPage({ viewport: { width: 1013, height: 675 } });
   resultsPage.on('pageerror', error => errors.push(error.message));
   await resultsPage.addInitScript(() => {
+    if (window.top !== window) return;
     const sid = 'managed:result-fixture';
     const patchReview = { version: 1, kind: 'native_patch', origin: 'codex',
-      changes: [{ path: 'src/合成.cjs', operation: 'update', diff: '@@ -1 +1 @@\n-before\n+after' }], truncated: false };
+      changes: [{ path: 'src/合成.cjs', operation: 'update', diff: '@@ -1 +1 @@\n-before\n+after' },
+        { path: 'config/审阅.json', operation: 'delete', diff: '@@ -1 +0,0 @@\n-old config' }], truncated: false };
     const checkReview = { version: 1, kind: 'command_result', origin: 'codex',
       command: 'node --check fixture.cjs', cwd: '.', output: '<img src=x onerror=alert(1)>', exit_code: 7, truncated: false };
     const dshReview = { ...checkReview, origin: 'dsh', exit_code: null, output: '[exit code: 7]' };
@@ -1058,6 +1206,19 @@ try {
       ['tool.completed', { activity_id: 'claude-fake-cwd', outcome: 'succeeded', review: { ...claudeReview, cwd: '.' } }],
     ].map(([event_type, payload], index) => ({ session_id: sid, sequence: index + 1, observed_at: '1',
       event: { provider_event_id: String(index), turn_id: 'result-turn', event_type, payload } }));
+    if (new URLSearchParams(location.search).has('result-sidebar')) {
+      for (const [index, [name, artifact_id]] of [
+        ['构建报告', 'artifact-fixture'],
+        ['发布记录', 'artifact-markdown'],
+        ['构建配置', 'artifact-code'],
+        ['构建截图', 'artifact-image'],
+      ].entries()) {
+        events.push({ ...events[0], sequence: 9 + index, event: {
+          ...events[0].event, event_type: 'host.workflow_artifact', provider_event_id: 'host:workflow-artifact:' + artifact_id,
+          payload: { artifact: { name, workflow_id: 'build', run_id: 'run-fixture', artifact_id, sha256: 'a'.repeat(64) } },
+        } });
+      }
+    }
     localStorage.setItem('managed-conversation-browser-backend', JSON.stringify({ events, receipts: {}, interrupted: [],
       sessions: [{ session_id: sid, runtime_provider: 'personal.codex', project_id: 'fixture-project', workspace_ref: 'C:/fixture/项目目录', provider_session_id: 'fixture' }] }));
     localStorage.setItem('workspace-conversation-ui.v1:fixture-project', JSON.stringify({ version: 1, selectedSessionId: sid, drafts: {}, reading: {} }));
@@ -1066,7 +1227,7 @@ try {
   const results = resultsPage.locator('.managed-tool-result > summary');
   await results.first().waitFor();
   assert.equal(await results.count(), 4, 'invalid Claude exit/cwd evidence is not rendered as a review');
-  assert.equal(await resultsPage.locator('.managed-file-review').count(), 0);
+  assert.equal(await resultsPage.locator('.workspace-conversation-transcript .managed-file-review').count(), 0);
   await results.filter({ hasText: '文件变更' }).click();
   const patchRegion = resultsPage.getByRole('region', { name: '原生文件变更' });
   await patchRegion.getByText('+after', { exact: true }).waitFor();
@@ -1094,13 +1255,163 @@ try {
   assert.equal(await commandRegion.locator('pre').last().textContent(), '[exit code: 0]\n<img src=x>');
   assert.equal(await commandRegion.locator('img').count(), 0);
   await resultsPage.screenshot({ path: resolve(evidence, 'claude-command-unknown-exit.png') });
+  const sidebarAction = resultsPage.getByRole('button', { name: '在右侧查看结果', exact: true });
+  assert.equal(await sidebarAction.count(), 1, 'only verified change evidence opens in the sidebar');
+  await resultsPage.setViewportSize({ width: 1440, height: 900 });
+  await sidebarAction.click();
+  const reviewPanel = resultsPage.getByRole('region', { name: '文件变更', exact: true });
+  await reviewPanel.getByText('+after', { exact: true }).waitFor();
+  const resultGrip = resultsPage.getByRole('separator', { name: '调整结果审阅宽度' });
+  const historyGrip = resultsPage.getByRole('separator', { name: '调整对话历史宽度' });
+  await resultGrip.waitFor();
+  const initial = await reviewPanel.boundingBox();
+  const box = await resultGrip.boundingBox();
+  await resultsPage.mouse.move(box.x + box.width / 2, box.y + box.height / 2);
+  await resultsPage.mouse.down();
+  await resultsPage.mouse.move(box.x + box.width / 2 + 58, box.y + box.height / 2, { steps: 6 });
+  await resultsPage.mouse.up();
+  assert.ok((await reviewPanel.boundingBox()).width < initial.width - 50);
+  const historyBefore = await historyGrip.getAttribute('aria-valuenow');
+  await historyGrip.press('ArrowRight');
+  assert.equal(Number(await historyGrip.getAttribute('aria-valuenow')), Number(historyBefore) + 12);
+  const fileGrip = reviewPanel.getByRole('separator', { name: '调整变更文件列表宽度' });
+  await fileGrip.waitFor();
+  const listWidth = Number(await fileGrip.getAttribute('aria-valuenow'));
+  await fileGrip.press('ArrowLeft');
+  assert.equal(Number(await fileGrip.getAttribute('aria-valuenow')), listWidth + 12);
+  await reviewPanel.getByRole('navigation', { name: '变更文件', exact: true }).getByRole('button').nth(1).click();
+  await reviewPanel.getByText('-old config', { exact: true }).waitFor();
+  assert.equal(await reviewPanel.getByRole('button', { name: /在文件夹中查看/ }).count(), 0);
+  assert.equal(await resultsInput.inputValue(), '检查结果展开时继续输入');
+  await resultsPage.screenshot({ path: resolve(evidence, 'conversation-result-split-light.png') });
+  const openWorkspace = resultsPage.getByRole('button', { name: '打开右侧栏', exact: true });
+  const browserAddress = resultsPage.getByRole('textbox', { name: '网页地址', exact: true });
+  const openTool = async name => {
+    await resultsPage.getByRole('button', { name: '新建标签页', exact: true }).click();
+    await resultsPage.getByRole('menuitem', { name, exact: true }).click();
+  };
+  await openTool('浏览器');
+  await browserAddress.fill(previewHost + '/projects');
+  await browserAddress.press('Enter');
+  const previewFrame = resultsPage.frameLocator('iframe[title="本地网页预览"]');
+  await previewFrame.getByRole('heading', { name: '项目列表' }).waitFor();
+  await browserAddress.fill(previewHost + '/project');
+  await browserAddress.press('Enter');
+  await previewFrame.getByRole('heading', { name: '项目详情' }).waitFor();
+  await resultsPage.getByRole('button', { name: '后退', exact: true }).click();
+  await previewFrame.getByRole('heading', { name: '项目列表' }).waitFor();
+  await resultsPage.getByRole('button', { name: '前进', exact: true }).click();
+  await previewFrame.getByRole('heading', { name: '项目详情' }).waitFor();
+  const beforeRefresh = previewRequests;
+  await resultsPage.getByRole('button', { name: '刷新网页', exact: true }).click();
+  await previewFrame.getByRole('heading', { name: '项目详情' }).waitFor();
+  assert.ok(previewRequests > beforeRefresh, 'refresh reloads the actual local service');
+  await openTool('浏览器');
+  await browserAddress.fill('file:///C:/private.txt');
+  await browserAddress.press('Enter');
+  await resultsPage.getByText('请输入 HTTP 或 HTTPS 地址。').waitFor();
+  assert.equal(await resultsPage.locator('iframe[title="本地网页预览"]').count(), 0);
+  await resultsPage.getByRole('button', { name: '关闭标签页 浏览器', exact: true }).click();
+  await previewFrame.getByRole('heading', { name: '项目详情' }).waitFor();
+  await resultsPage.screenshot({ path: resolve(evidence, 'conversation-workspace-browser.png') });
+  await openTool('文件');
+  await resultsPage.getByRole('button', { name: 'README.md', exact: true }).click();
+  await resultsPage.getByRole('tab', { name: 'README.md', exact: true }).waitFor();
+  await resultsPage.getByText(/发布前运行构建验证/).waitFor();
+  await resultsPage.getByRole('button', { name: '关闭标签页 README.md' }).click();
+  assert.equal(await resultsPage.getByRole('tab', { name: 'README.md' }).count(), 0);
+  await openTool('终端');
+  await resultsPage.getByRole('button', { name: '启动本地终端', exact: true }).click();
+  const terminalInput = resultsPage.getByRole('textbox', { name: '本地终端输入' });
+  await terminalInput.waitFor();
+  await resultsPage.keyboard.type('echo RUN');
+  await resultsPage.keyboard.press('Enter');
+  await resultsPage.getByText('终端已退出（7）', { exact: true }).waitFor();
+  await resultsPage.screenshot({ path: resolve(evidence, 'conversation-workspace-terminal.png') });
+  await resultsPage.getByRole('button', { name: '扩大右侧栏' }).click();
+  await resultsPage.getByRole('dialog', { name: '对话工作区' }).waitFor();
+  assert.equal(await resultGrip.isVisible(), false);
+  await resultsPage.getByRole('button', { name: '退出大视图' }).click();
+  await resultGrip.waitFor();
+  await resultsPage.getByRole('button', { name: '收起右侧栏' }).click();
+  assert.equal(await openWorkspace.getAttribute('aria-expanded'), 'false');
+  await openWorkspace.click();
+  await resultsPage.getByRole('tab', { name: '终端', exact: true, selected: true }).waitFor();
+  await resultsPage.getByRole('button', { name: '关闭标签页 终端', exact: true }).click();
+  await resultsPage.waitForFunction(() => Boolean(sessionStorage.getItem('fixture-terminal-closed')));
+  await resultsPage.getByRole('tab', { name: previewHost, exact: true }).click();
+  await previewFrame.getByRole('heading', { name: '项目详情' }).waitFor();
+  await resultsPage.getByRole('tab', { name: '变更', exact: true }).click();
+  await reviewPanel.getByText('-old config', { exact: true }).waitFor();
+  assert.equal(await resultsInput.inputValue(), '检查结果展开时继续输入');
+  await resultsPage.emulateMedia({ colorScheme: 'dark' });
+  await resultsPage.screenshot({ path: resolve(evidence, 'conversation-result-split-dark.png') });
+  await resultsPage.setViewportSize({ width: 390, height: 680 });
+  await resultsPage.getByRole('dialog', { name: '文件变更', exact: true }).waitFor();
+  assert.equal(await fileGrip.isVisible(), false);
+  assert.equal(await reviewPanel.getByRole('combobox', { name: '选择变更文件', exact: true }).inputValue(), '1');
+  await reviewPanel.getByText('-old config', { exact: true }).waitFor();
+  await resultsPage.screenshot({ path: resolve(evidence, 'conversation-result-drawer-dark.png') });
+  await resultsPage.keyboard.press('Escape');
+  await reviewPanel.waitFor({ state: 'detached' });
+  await resultsPage.waitForFunction(() => document.activeElement?.getAttribute('aria-label') === '打开右侧栏');
+  assert.equal(await resultsInput.inputValue(), '检查结果展开时继续输入');
+  await resultsPage.goto(url + '?result-sidebar');
+  await resultsPage.locator('.managed-tool-with-sidebar').filter({ hasText: '构建报告' })
+    .getByRole('button', { name: '在右侧查看结果', exact: true }).click();
+  const artifactDialog = resultsPage.getByRole('dialog', { name: '工作流产物', exact: true });
+  await artifactDialog.getByRole('img', { name: 'PDF 第 1 页' }).waitFor();
+  await artifactDialog.getByRole('button', { name: '下一页' }).click();
+  const secondPage = artifactDialog.getByRole('img', { name: 'PDF 第 2 页' });
+  await secondPage.waitFor();
+  const pixel = await secondPage.evaluate(canvas => [...canvas.getContext('2d').getImageData(canvas.width / 2, canvas.height / 2, 1, 1).data]);
+  assert.ok(pixel[1] > pixel[0] && pixel[1] > pixel[2], 'the second PDF page rendered its distinct content');
+  await resultsPage.screenshot({ path: resolve(evidence, 'conversation-artifact-pdf.png') });
+  const artifactPicker = artifactDialog.getByRole('combobox', { name: '会话结果' });
+  await artifactPicker.selectOption('10');
+  await artifactDialog.getByRole('heading', { name: '发布说明' }).waitFor();
+  await artifactPicker.selectOption('11');
+  await artifactDialog.getByLabel('产物内容').getByText('const buildPassed = true;', { exact: true }).waitFor();
+  await artifactPicker.selectOption('12');
+  const artifactImage = artifactDialog.getByRole('img', { name: '构建截图' });
+  await artifactImage.waitFor();
+  assert.equal(await artifactImage.evaluate(image => image.decode().then(() => image.naturalWidth)), 1);
+  await artifactDialog.getByRole('button', { name: '查看来源运行', exact: true }).click();
+  await resultsPage.waitForFunction(() => sessionStorage.getItem('fixture-opened-result-run') === 'run-fixture');
   await resultsPage.close();
+
+  const workbench = await browser.newPage({ viewport: { width: 1024, height: 768 } });
+  workbench.on('pageerror', error => errors.push(error.message));
+  await workbench.goto(url + '?shell-entry&workspace-preview');
+  const release = workbench.getByRole('button', { name: /^发布前检查/ });
+  const followup = workbench.getByRole('button', { name: /^优化项目筛选体验/ });
+  await release.waitFor();
+  await workbench.getByRole('button', { name: '查看变更', exact: true }).click();
+  await workbench.getByRole('separator', { name: '调整对话历史宽度' }).waitFor();
+  await workbench.getByRole('separator', { name: '调整结果审阅宽度' }).waitFor();
+  assert.equal(await workbench.getByRole('dialog', { name: '文件变更', exact: true }).count(), 0);
+  await workbench.getByRole('button', { name: '新建标签页', exact: true }).click();
+  await workbench.getByRole('menuitem', { name: '浏览器', exact: true }).click();
+  const activeBrowserTab = workbench.getByRole('tab', { name: '浏览器', exact: true, selected: true });
+  await followup.click();
+  await activeBrowserTab.waitFor({ state: 'detached' });
+  await release.click();
+  await activeBrowserTab.waitFor();
+  await showSessionDetails(workbench);
+  const settingsDrawer = workbench.getByRole('dialog', { name: '会话详情', exact: true });
+  await settingsDrawer.getByRole('button', { name: '关闭会话详情', exact: true }).click();
+  await activeBrowserTab.waitFor();
+  await workbench.getByRole('button', { name: '打开全部工具并搜索', exact: true }).click();
+  await workbench.getByRole('dialog', { name: '全部工具', exact: true }).waitFor();
+  await workbench.keyboard.press('Escape');
+  await workbench.getByRole('dialog', { name: '全部工具', exact: true }).waitFor({ state: 'hidden' });
+  await workbench.close();
 
   const composer = await browser.newPage({ viewport: { width: 1376, height: 862 } });
   composer.on('pageerror', error => errors.push(error.message));
   await composer.goto(`${url}?workspace-entry=1`);
   await composer.getByRole('button', { name: '打开对话', exact: true }).click();
-  await (await creationProvider(composer)).selectOption('personal.claude');
+  await selectExecutor(composer, 'personal.claude');
   await prepareConversation(composer);
   await composer.getByRole('log', { name: '对话消息' }).waitFor();
   const defaultChat = await readingArea(composer);
@@ -1109,15 +1420,15 @@ try {
   assert.equal(defaultChat.main.paddingLeft, '0px');
   await composer.getByRole('button', { name: '对话列表', exact: true }).click();
   const focusedChat = await readingArea(composer);
-  assert.ok(focusedChat.log.width > defaultChat.log.width + 180 && focusedChat.log.height === defaultChat.log.height, 'collapsing the list returns space to the transcript');
+  assert.ok(focusedChat.log.width > defaultChat.log.width + 180 && focusedChat.log.height === defaultChat.log.height,
+    `collapsing the list returns space to the transcript: ${JSON.stringify({ expanded: defaultChat.log, collapsed: focusedChat.log })}`);
   await composer.screenshot({ path: resolve(evidence, 'full-workspace-conversation.png') });
-  const actions = composer.locator('.workspace-conversation-menu > summary');
-  await actions.focus();
-  await actions.press('Enter');
-  await composer.getByRole('button', { name: '归档', exact: true }).waitFor();
-  await actions.press('Escape');
-  assert.equal(await composer.getByRole('button', { name: '归档', exact: true }).count(), 0);
-  assert.equal(await actions.evaluate(element => document.activeElement === element), true);
+  const archive = await sessionAction(composer, '归档');
+  await archive.waitFor();
+  await composer.keyboard.press('Escape');
+  await archive.waitFor({ state: 'hidden' });
+  await waitForSessionFocus(composer);
+  await composer.getByRole('button', { name: '对话列表', exact: true }).click();
   const defaultInput = composer.getByRole('textbox', { name: '消息', exact: true });
   await defaultInput.fill('往返工作区仍保留的草稿');
   await composer.getByLabel('项目操作', { exact: true }).click();
@@ -1137,7 +1448,12 @@ try {
   assert.ok(minimumChat.log.width > 800 && minimumChat.log.height >= 280 && !minimumChat.overflow, 'the minimum window gives the transcript the full content width');
   await composer.setViewportSize({ width: 768, height: 675 });
   await composer.getByRole('button', { name: '对话列表', exact: true }).click();
-  assert.equal(await defaultInput.isVisible(), false, 'compact mode shows one pane at a time');
+  await composer.getByRole('separator', { name: '调整对话历史宽度' }).waitFor();
+  assert.equal(await defaultInput.isVisible(), true, 'docked history keeps the composer available');
+  await composer.setViewportSize({ width: 680, height: 675 });
+  await composer.locator('.workspace-conversations-body.is-single-pane').waitFor();
+  await composer.getByRole('button', { name: '对话列表', exact: true }).click();
+  assert.ok(await composer.locator('.workspace-conversation textarea').evaluate(input => Boolean(input.closest('[inert]'))), 'history overlay pauses chat editing');
   await composer.locator('.workspace-conversations-list button').filter({ hasText: '新对话' }).last().click();
   assert.equal(await defaultInput.inputValue(), '往返工作区仍保留的草稿');
   await composer.setViewportSize({ width: 1376, height: 862 });
@@ -1152,20 +1468,29 @@ try {
   assert.ok(grownComposer.inside && grownComposer.hit && grownComposer.input.clientHeight > desktopComposer.input.clientHeight, 'a multiline draft grows without hiding the send action');
   assert.ok(grownComposer.input.scrollHeight > grownComposer.input.clientHeight, 'very long drafts scroll within the bounded input');
   await composerInput.fill('短窗口下的合成投递');
-  await composer.getByRole('button', { name: '会话设置', exact: true }).click();
-  await composer.getByRole('region', { name: '会话设置' }).waitFor();
+  await showSessionDetails(composer);
+  await composer.getByRole('region', { name: '会话详情' }).waitFor();
   await composer.setViewportSize({ width: 1013, height: 675 });
   await waitForSettingsLayout(composer);
+  const settingsAtMinimum = composer.getByRole('dialog', { name: '会话详情', exact: true });
+  if (await settingsAtMinimum.isVisible()) {
+    assert.equal(await composerInput.inputValue(), '短窗口下的合成投递');
+    await composer.keyboard.press('Escape');
+    await settingsAtMinimum.waitFor({ state: 'hidden' });
+  }
   const minimumBefore = await composerBounds(composerSend);
   await composerInput.focus();
   await composerInput.press('Tab');
+  const composerConfig = permissionTrigger(composer);
+  assert.ok(await composerConfig.evaluate(element => element === document.activeElement), 'the toolbar remains keyboard accessible in the minimum window');
+  await composerConfig.press('Tab');
   const minimumAfter = await composerBounds(composerSend);
   const sendFocused = await composerSend.evaluate(el => el === document.activeElement);
   await composer.screenshot({ path: resolve(evidence, 'minimum-workspace-composer.png') });
   const narrow = await browser.newPage({ viewport: { width: 320, height: 640 } });
   narrow.on('pageerror', error => errors.push(error.message));
   await narrow.goto(url);
-  await (await creationProvider(narrow)).selectOption('personal.codex');
+  await selectExecutor(narrow, 'personal.codex');
   await prepareConversation(narrow);
   await (await attachmentButton(narrow, '选择图片')).click();
   const narrowInput = narrow.getByRole('textbox', { name: '消息', exact: true });
@@ -1188,32 +1513,39 @@ try {
   const accessPage = await accessContext.newPage();
   accessPage.on('pageerror', error => errors.push(error.message));
   await accessPage.goto(url);
-  await (await creationProvider(accessPage)).selectOption('personal.codex');
-  const accessSelect = accessPage.getByRole('combobox', { name: 'Codex 工具权限', exact: true });
-  assert.equal(await accessSelect.inputValue(), 'text_suggestions');
-  await accessSelect.selectOption('workspace_tools_unelevated');
-  await accessPage.getByText(/Windows 兼容沙箱隔离较少/).waitFor();
+  await selectExecutor(accessPage, 'personal.codex');
+  await permissionTrigger(accessPage).click();
+  assert.equal(await permissionMenu(accessPage).locator('[aria-pressed="true"]').getAttribute('data-permission'), 'text_suggestions');
+  await permissionMenu(accessPage).getByText(/Windows 兼容沙箱隔离较少/).waitFor();
   assert.equal(await accessPage.evaluate(() => document.documentElement.scrollWidth > innerWidth), false);
   await accessPage.screenshot({ path: resolve(evidence, 'codex-access-create-compact.png') });
+  await selectPermission(accessPage, 'workspace_tools_unelevated');
   await prepareConversation(accessPage);
   const accessInput = accessPage.getByRole('textbox', { name: '消息', exact: true });
-  await accessPage.getByTitle(/Codex · 工作区执行 · Windows 兼容沙箱/).waitFor();
+  await permissionTrigger(accessPage).and(accessPage.locator('[aria-description="Windows 兼容沙箱"]')).waitFor();
   assert.equal(await accessPage.getByText(/此会话提供文字建议/).count(), 0);
   await accessInput.fill('权限选择后保留中文草稿');
   assert.equal(await accessPage.evaluate(() => JSON.parse(sessionStorage.getItem('fixture-last-create-input')).execution_access), 'workspace_tools_unelevated');
-  await accessPage.getByRole('button', { name: '会话设置', exact: true }).click();
-  await accessPage.getByRole('region', { name: '会话设置', exact: true }).getByText('工作区执行 · Windows 兼容沙箱', { exact: true }).waitFor();
-  const accessPanel = accessPage.getByRole('region', { name: '会话设置', exact: true });
+  await showSessionDetails(accessPage);
+  await accessPage.getByRole('region', { name: '会话详情', exact: true }).getByText('工作区执行 · Windows 兼容沙箱', { exact: true }).waitFor();
+  const accessPanel = accessPage.getByRole('region', { name: '会话详情', exact: true });
   await accessPanel.getByText('详细能力', { exact: true }).click();
   assert.match(await accessPanel.innerText(), /可读取和修改工作区、执行原生命令/);
   assert.match(await accessPanel.innerText(), /隔离较少/);
+  const accessDrawer = accessPage.getByRole('dialog', { name: '会话详情', exact: true });
+  if (await accessDrawer.isVisible()) {
+    await accessPage.keyboard.press('Escape');
+    await accessDrawer.waitFor({ state: 'hidden' });
+    assert.equal(await accessInput.inputValue(), '权限选择后保留中文草稿');
+  }
   const accessGeometry = await composerBounds(accessPage.getByRole('button', { name: '发送', exact: true }));
   assert.ok(accessGeometry.inside && accessGeometry.hit, 'tool permission details keep the compact composer operable');
   await accessPage.reload();
   assert.equal(await accessInput.inputValue(), '权限选择后保留中文草稿');
-  await accessPage.getByTitle(/Codex · 工作区执行 · Windows 兼容沙箱/).waitFor();
-  await accessPage.getByRole('button', { name: '会话设置', exact: true }).click();
-  await accessPage.getByRole('region', { name: '会话设置', exact: true }).getByText('工作区执行 · Windows 兼容沙箱', { exact: true }).waitFor();
+  await permissionTrigger(accessPage).and(accessPage.locator('[aria-description="Windows 兼容沙箱"]')).waitFor();
+  await showSessionDetails(accessPage);
+  await accessPage.getByRole('region', { name: '会话详情', exact: true }).getByText('工作区执行 · Windows 兼容沙箱', { exact: true }).waitFor();
+  await accessPage.keyboard.press('Escape');
   await prepareConversation(accessPage);
   await accessPage.waitForFunction(() => JSON.parse(localStorage.getItem('managed-conversation-browser-backend')).sessions.length === 2);
   assert.equal(await accessPage.evaluate(() => JSON.parse(sessionStorage.getItem('fixture-last-create-input')).runtime_provider), 'personal.codex');
@@ -1242,29 +1574,24 @@ try {
     nativePage.on('pageerror', error => errors.push(error.message));
     try {
       await nativePage.goto(url);
-      await (await creationProvider(nativePage)).selectOption(permission.provider);
-      const select = nativePage.getByRole('combobox', { name: claude ? 'Claude Code 工具权限' : harness ? 'Harness 工具权限' : opencode ? 'OpenCode 工具权限' : 'Codex 工具权限', exact: true });
-      assert.equal(await select.inputValue(), claude ? 'selected_workspace_files' : harness || opencode ? 'read_only' : 'text_suggestions');
-      assert.deepEqual(await select.locator('option').evaluateAll(options => options.map(option => option.value)),
-        claude ? ['selected_workspace_files', 'read_only', 'workspace_write', 'full_access']
+      await selectExecutor(nativePage, permission.provider);
+      await permissionTrigger(nativePage).press('Enter');
+      const menu = permissionMenu(nativePage);
+      assert.equal(await menu.locator('[aria-pressed="true"]').getAttribute('data-permission'), claude ? 'selected_workspace_files' : harness || opencode ? 'read_only' : 'text_suggestions');
+      assert.deepEqual(await menu.locator('[data-permission]').evaluateAll(options => options.map(option => option.dataset.permission)),
+        claude ? ['selected_workspace_files', 'read_only', 'full_access']
           : harness ? ['read_only', 'workspace_write', 'full_access']
           : opencode ? ['read_only', 'full_access']
           : ['text_suggestions', 'read_only', 'workspace_write', 'full_access', 'workspace_tools', 'workspace_tools_unelevated']);
-      if (claude) {
-        assert.equal(await select.locator('option[value="workspace_write"]').isDisabled(), true);
-        await nativePage.getByText('当前未提供工作区写入沙箱。', { exact: true }).waitFor();
-      }
-      await select.focus();
-      await select.press('Home');
-      await select.press('ArrowDown');
-      assert.equal(await select.inputValue(), harness ? 'workspace_write' : opencode ? 'full_access' : 'read_only', 'native permissions are keyboard selectable');
-      await select.selectOption(permission.value);
-      await nativePage.getByText(permission.scope, { exact: true }).waitFor();
-      await nativePage.getByText('仅影响新对话，已有对话权限保持不变。', { exact: true }).waitFor();
-      assert.equal(await nativePage.getByText('可读取和修改工作区、执行原生命令。禁止联网或提权。', { exact: true }).count(), 0,
-        'native permissions cannot inherit legacy network claims');
+      await menu.getByText(permission.scope, { exact: true }).waitFor();
+      await menu.getByText('新对话创建时生效', { exact: true }).waitFor();
+      assert.doesNotMatch(await menu.locator(`[data-permission="${permission.value}"]`).innerText(), /禁止联网或提权/);
+      await permissionTrigger(nativePage).press('Home');
+      await nativePage.keyboard.press('ArrowDown');
+      assert.equal(await nativePage.evaluate(() => document.activeElement?.dataset.permission), harness ? 'workspace_write' : opencode ? 'full_access' : 'read_only');
+      await selectPermission(nativePage, permission.value);
       await prepareConversation(nativePage);
-      await nativePage.getByRole('button', { name: '会话设置', exact: true }).waitFor();
+      await permissionTrigger(nativePage).waitFor();
       const draft = nativePage.getByRole('textbox', { name: '消息', exact: true });
       await draft.fill(permission.label + '的独立草稿');
       const created = await nativePage.evaluate(() => JSON.parse(sessionStorage.getItem('fixture-last-create-input')));
@@ -1272,9 +1599,8 @@ try {
       assert.equal(created.runtime_provider, permission.provider);
       if (claude) assert.equal(await nativePage.locator('.workspace-conversation-attachments').count(), 0, 'native Claude has no legacy one-turn attachment grant');
       const originalId = await nativePage.evaluate(() => JSON.parse(localStorage.getItem('managed-conversation-browser-backend')).sessions[0].session_id);
-      const toggle = nativePage.getByRole('button', { name: '会话设置', exact: true });
-      await toggle.press('Enter');
-      const pane = nativePage.getByRole('region', { name: '会话设置', exact: true });
+      await showSessionDetails(nativePage);
+      const pane = nativePage.getByRole('region', { name: '会话详情', exact: true });
       await pane.getByText(permission.label, { exact: true }).waitFor();
       await pane.getByText(permission.scope, { exact: true }).waitFor();
       assert.equal(await pane.getByRole('combobox').count(), 0, 'bound sessions expose no live permission mutation');
@@ -1307,7 +1633,7 @@ try {
       await nativePage.reload();
       await draft.waitFor();
       assert.equal(await draft.inputValue(), permission.label + '的独立草稿');
-      await toggle.press('Enter');
+      await showSessionDetails(nativePage);
       await pane.getByText(permission.label, { exact: true }).waitFor();
       await pane.getByText(permission.scope, { exact: true }).waitFor();
       assert.equal(await nativePage.evaluate(id => JSON.parse(localStorage.getItem('managed-conversation-browser-backend')).executionAccess[id], originalId), permission.value);
@@ -1333,7 +1659,7 @@ try {
             const heading = read(element.querySelector('header'));
             const body = read(element.querySelector('.workspace-conversation-settings-body'));
             const facts = read(element.querySelector('dl'));
-            const close = element.querySelector('[aria-label="关闭会话设置"]');
+            const close = element.querySelector('[aria-label="关闭会话详情"]');
             const closeBox = read(close);
             return { viewport: [innerWidth, innerHeight], panel, heading, body, facts, close: closeBox, drawer: Boolean(element.closest('dialog:modal')),
               closeHit: close.contains(document.elementFromPoint((closeBox.left + closeBox.right) / 2, (closeBox.top + closeBox.bottom) / 2)),
@@ -1358,7 +1684,7 @@ try {
       }
       await nativePage.keyboard.press('Escape');
       await pane.waitFor({ state: 'detached' });
-      assert.equal(await toggle.evaluate(element => document.activeElement === element), true);
+      await waitForSessionFocus(nativePage);
       await prepareConversation(nativePage);
       await nativePage.waitForFunction(() => JSON.parse(localStorage.getItem('managed-conversation-browser-backend')).sessions.length === 2);
       assert.equal(await nativePage.evaluate(() => JSON.parse(sessionStorage.getItem('fixture-last-create-input')).execution_access), harness || opencode ? 'read_only' : undefined,
@@ -1371,10 +1697,10 @@ try {
       nativeAccessCases.push({ provider: permission.provider, permission: permission.value, created: created.execution_access, restored: restored.access,
         default: claude ? 'selected_workspace_files' : harness || opencode ? 'read_only' : 'text_suggestions', source: 'isolated browser backend fixture; no native executor invoked' });
       if (claude) {
-        await nativePage.getByRole('button', { name: '会话设置', exact: true }).click();
-        await nativePage.getByRole('region', { name: '会话设置', exact: true }).getByText('本轮可授权指定文件', { exact: true }).waitFor();
+        await showSessionDetails(nativePage);
+        await nativePage.getByRole('region', { name: '会话详情', exact: true }).getByText('本轮可授权指定文件', { exact: true }).waitFor();
         await nativePage.keyboard.press('Escape');
-        await nativePage.locator('.workspace-conversations-list > button').nth(1).click();
+        await nativePage.locator('.conversation-session-link').nth(1).click();
         await nativePage.getByRole('textbox', { name: '消息', exact: true }).fill('合成停止权限边界');
         await nativePage.getByRole('button', { name: '发送', exact: true }).click();
         const stop = nativePage.getByRole('button', { name: '停止本轮', exact: true });
@@ -1393,30 +1719,29 @@ try {
     creationPage.on('pageerror', error => errors.push(error.message));
     try {
       await creationPage.goto(url);
-      await (await creationProvider(creationPage)).selectOption(provider);
-      const access = creationPage.getByRole('combobox', { name: provider === 'personal.claude' ? 'Claude Code 工具权限' : provider === 'acp.deepseek-harness' ? 'Harness 工具权限' : provider === 'acp.opencode' ? 'OpenCode 工具权限' : 'Codex 工具权限', exact: true });
-      await access.selectOption('read_only');
+      await selectExecutor(creationPage, provider);
+      await selectPermission(creationPage, 'read_only');
       await prepareConversation(creationPage);
-      await creationPage.getByRole('button', { name: '会话设置', exact: true }).waitFor();
+      await permissionTrigger(creationPage).waitFor();
       const draft = creationPage.getByRole('textbox', { name: '消息', exact: true });
       await draft.fill('保留原会话的独立草稿');
       const originalId = await creationPage.evaluate(() => JSON.parse(localStorage.getItem('managed-conversation-browser-backend')).sessions[0].session_id);
-      const createToggle = creationPage.getByRole('button', { name: '新建设置', exact: true });
-      const boundToggle = creationPage.getByRole('button', { name: '会话设置', exact: true });
-      const boundPane = creationPage.getByRole('region', { name: '会话设置', exact: true });
-      const createPane = creationPage.getByRole('region', { name: '新对话设置', exact: true });
-      await boundToggle.click();
+      const createToggle = permissionTrigger(creationPage);
+      const boundPane = creationPage.getByRole('region', { name: '会话详情', exact: true });
+      const createPane = permissionMenu(creationPage);
+      await showSessionDetails(creationPage);
       await boundPane.getByText('只读分析 · 原生', { exact: true }).waitFor();
-      assert.equal(await createToggle.count(), 0);
+      assert.equal(await executorTrigger(creationPage).count(), 0);
       await creationPage.keyboard.press('Escape');
-      assert.equal(await boundToggle.evaluate(element => document.activeElement === element), true, 'bound settings Escape restores its own trigger');
+      await waitForSessionFocus(creationPage);
       await creationPage.getByRole('button', { name: '新建对话', exact: true }).click();
       await boundPane.waitFor({ state: 'detached' });
       await draft.fill('第二条会话的草稿');
       await createToggle.click();
-      await createPane.getByText('仅影响新对话，已有对话权限保持不变。', { exact: true }).waitFor();
-      await access.selectOption('full_access');
-      await access.press('Escape');
+      await createPane.getByText('新对话创建时生效', { exact: true }).waitFor();
+      await selectPermission(creationPage, 'full_access');
+      await createToggle.press('Enter');
+      await createToggle.press('Escape');
       await createPane.waitFor({ state: 'hidden' });
       assert.equal(await createToggle.evaluate(element => document.activeElement === element), true, 'creation Escape restores its own trigger');
       await createToggle.click();
@@ -1425,29 +1750,38 @@ try {
         for (const width of [320, 360, 1024]) {
           const height = width < 400 ? 680 : 768;
           await creationPage.setViewportSize({ width, height });
-          await waitForSettingsLayout(creationPage);
+          await createPane.waitFor();
           await creationPage.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
-          await access.waitFor();
-          const bounds = await createPane.evaluate(element => {
+          const bounds = await creationPage.locator('.conversation-toolbar-menu.is-permission[open]').evaluate(root => {
             const rect = el => {
               const { left, right, top, bottom, width, height } = el.getBoundingClientRect();
               return { left, right, top, bottom, width, height };
             };
-            const trigger = document.querySelector('[aria-label="新建设置"]');
+            const element = root.querySelector('.conversation-toolbar-options');
+            const trigger = root.querySelector('summary');
             const box = trigger.getBoundingClientRect();
-            return { panel: rect(element), trigger: rect(trigger), drawer: Boolean(element.closest('dialog:modal')), horizontalOverflow: document.documentElement.scrollWidth > innerWidth,
-              triggerHit: trigger.contains(document.elementFromPoint(box.left + box.width / 2, box.top + box.height / 2)) };
+            const panel = rect(element);
+            return { panel, trigger: rect(trigger), panelHit: element.contains(document.elementFromPoint(panel.left + panel.width / 2, panel.top + 20)), horizontalOverflow: document.documentElement.scrollWidth > innerWidth || element.scrollWidth > element.clientWidth,
+              triggerHit: trigger.contains(document.elementFromPoint(box.left + box.width / 2, box.top + box.height / 2)),
+              menus: [...document.querySelectorAll('.conversation-toolbar-menu.is-permission')].map(menu => ({
+                open: menu.open,
+                rect: rect(menu),
+                summary: rect(menu.querySelector('summary')),
+                options: rect(menu.querySelector('.conversation-toolbar-options')),
+                optionsStyle: (() => { const style = getComputedStyle(menu.querySelector('.conversation-toolbar-options')); return { position: style.position, width: style.width, insetInlineStart: style.insetInlineStart, display: style.display, transform: style.transform }; })(),
+                ancestors: [menu.parentElement, menu.parentElement?.parentElement, menu.parentElement?.parentElement?.parentElement].map(item => item ? { tag: item.tagName, className: String(item.className), rect: rect(item), display: getComputedStyle(item).display, visibility: getComputedStyle(item).visibility } : null),
+              })) };
           });
           const composer = await composerBounds(creationPage.getByRole('button', { name: '发送', exact: true }));
-          const reachesControls = bounds.drawer ? !bounds.triggerHit && !composer.hit : bounds.triggerHit && composer.hit;
+          const reachesControls = bounds.panelHit && bounds.triggerHit && composer.hit;
           if (bounds.horizontalOverflow || !reachesControls || !composer.inside) {
             writeFileSync(resolve(evidence, 'existing-create-failure.json'), JSON.stringify({ provider, theme, width, height, ...bounds, composer }, null, 2));
             await creationPage.screenshot({ path: resolve(evidence, 'existing-create-failure.png') });
           }
-          assert.ok(bounds.panel.left >= 0 && bounds.panel.right <= width + 1 && bounds.panel.top >= 0 && bounds.panel.bottom <= height + 1,
+          assert.ok(bounds.panel.width >= 190 && bounds.panel.left >= 0 && bounds.panel.right <= width + 1 && bounds.panel.top >= 0 && bounds.panel.bottom <= height + 1,
             'creation settings fit in the new draft');
           assert.ok(!bounds.horizontalOverflow && reachesControls && composer.inside,
-            'wide settings leave the composer usable and narrow settings shield it');
+            'the permission menu and composer stay usable at all tested widths');
           assert.equal(await draft.inputValue(), '第二条会话的草稿');
           const screenshot = resolve(evidence, `existing-create-${provider.split('.')[1]}-${theme}-${width}.png`);
           await creationPage.screenshot({ path: screenshot });
@@ -1455,7 +1789,7 @@ try {
         }
       }
       await prepareConversation(creationPage);
-      await boundToggle.waitFor();
+      await permissionTrigger(creationPage).waitFor();
       await creationPage.waitForFunction(() => JSON.parse(localStorage.getItem('managed-conversation-browser-backend')).sessions.length === 2);
       const created = await creationPage.evaluate(() => JSON.parse(sessionStorage.getItem('fixture-last-create-input')));
       assert.equal(created.runtime_provider, provider);
@@ -1463,10 +1797,10 @@ try {
       assert.equal(await draft.inputValue(), '第二条会话的草稿');
       const listToggle = creationPage.getByRole('button', { name: '对话列表', exact: true });
       if (await listToggle.getAttribute('aria-expanded') !== 'true') await listToggle.click();
-      await creationPage.locator('.workspace-conversations-list > button').nth(1).click();
+      await creationPage.locator('.conversation-session-link').nth(1).click();
       await createPane.waitFor({ state: 'hidden' });
       assert.equal(await draft.inputValue(), '保留原会话的独立草稿');
-      await boundToggle.click();
+      await showSessionDetails(creationPage);
       await boundPane.getByText('只读分析 · 原生', { exact: true }).waitFor();
       const original = await creationPage.evaluate(id => {
         const backend = JSON.parse(localStorage.getItem('managed-conversation-browser-backend'));
@@ -1483,9 +1817,9 @@ try {
       const connectionPage = await connectionContext.newPage();
       connectionPage.on('pageerror', error => errors.push(error.message));
       await connectionPage.goto(url);
-      await (await creationProvider(connectionPage)).selectOption(provider);
+      await selectExecutor(connectionPage, provider);
       await prepareConversation(connectionPage);
-      await connectionPage.getByRole('button', { name: '会话设置', exact: true }).waitFor();
+      await permissionTrigger(connectionPage).waitFor();
       await connectionPage.getByRole('textbox', { name: '消息', exact: true }).fill('保留连接状态验收草稿');
       const scenarios = [
         ...['stopped', 'not_started'].flatMap(state => ['new', 'turn.completed', 'turn.canceled'].map(outcome => ({ state, outcome, recovery: false }))),
@@ -1510,7 +1844,12 @@ try {
         const draft = connectionPage.getByRole('textbox', { name: '消息', exact: true });
         await draft.waitFor();
         const recovery = connectionPage.getByRole('button', { name: '重新连接', exact: true });
-        if (scenario.recovery) await recovery.waitFor();
+        if (scenario.recovery) {
+          await recovery.waitFor();
+          const label = connectionPage.getByText('连接待恢复，已保存的消息仍可查看。', { exact: true });
+          await connectionPage.locator('form.workspace-conversation-compose').getByRole('status').filter({ has: label }).waitFor();
+          assert.equal(await label.count(), 1);
+        }
         else {
           await connectionPage.waitForFunction(() => {
             const send = document.querySelector('button[aria-label="发送"]');
@@ -1539,10 +1878,10 @@ try {
     const modelPage = await opencodeContext.newPage();
     modelPage.on('pageerror', error => errors.push(error.message));
     await modelPage.goto(url + '?opencode-models&opencode-model-error');
-    await (await creationProvider(modelPage)).selectOption('acp.opencode');
+    await selectExecutor(modelPage, 'acp.opencode');
     await prepareConversation(modelPage);
-    await modelPage.getByRole('button', { name: '会话设置', exact: true }).click();
-    const pane = modelPage.getByRole('region', { name: '会话设置', exact: true });
+    await showSessionDetails(modelPage);
+    const pane = modelPage.getByRole('region', { name: '会话详情', exact: true });
     const choice = pane.getByRole('combobox', { name: '切换当前对话模型', exact: true });
     const refreshSettings = pane.getByRole('button', { name: '刷新设置', exact: true });
     await pane.getByText('只读分析 · 原生', { exact: true }).waitFor();
@@ -1585,7 +1924,7 @@ try {
     const missing = await opencodeMissingContext.newPage();
     missing.on('pageerror', error => errors.push(error.message));
     await missing.goto(url + '?opencode-profile-missing');
-    await (await creationProvider(missing)).selectOption('acp.opencode');
+    await selectExecutor(missing, 'acp.opencode');
     const draft = missing.getByRole('textbox',{name:'消息',exact:true});
     await draft.fill('OpenCode 配置不可用时保留草稿');
     await missing.getByRole('button',{name:'发送',exact:true}).click();
@@ -1607,7 +1946,7 @@ try {
     const page = await context.newPage();
     page.on('pageerror', error => errors.push(error.message));
     await page.goto(url + '?instance-selection' + query);
-    await creationProvider(page);
+    await showOpenCodeConfig(page);
     return { context, page, select: page.getByRole('combobox', { name: 'OpenCode 配置实例', exact: true }) };
   }
   const configuredProfile = (provider_id, enabled = true) => ({ provider_id, display_name: `配置 ${provider_id}`, executable: 'C:/Program Files/OpenCode/opencode.exe', args: ['acp'], version: 'configured-version', permission_policy: 'deny', enabled });
@@ -1630,7 +1969,7 @@ try {
     await select.locator('option[value="acp.cli"]').waitFor({ state: 'attached' });
     assert.deepEqual(await select.locator('option').evaluateAll(options => options.map(option => option.value)), nativeFilenames.map(profile => profile.provider_id), 'native CLI and desktop names must agree with backend recognition; wrappers and different launch args remain excluded');
     assert.equal(await select.inputValue(), 'acp.desktop-windows');
-    assert((await page.getByRole('region', { name: '新对话设置', exact: true }).innerText()).includes(nativeFilenames[1].executable));
+    assert((await page.getByRole('region', { name: 'OpenCode 运行配置', exact: true }).innerText()).includes(nativeFilenames[1].executable));
     await prepareConversation(page);
     assert.equal(await page.evaluate(() => JSON.parse(sessionStorage.getItem('fixture-last-create-input')).runtime_instance_id), 'acp.desktop-windows');
     assert.equal(await page.evaluate(() => sessionStorage.getItem('fixture-unexpected-probe')), null);
@@ -1639,12 +1978,13 @@ try {
   const repeatedProvider = await instancePage({ preferred: 'acp.office' });
   try {
     const { page, select } = repeatedProvider;
-    const provider = await creationProvider(page);
+    const provider = executorTrigger(page);
     await page.waitForFunction(() => !document.querySelector('select[aria-label="OpenCode 配置实例"]')?.disabled);
-    assert.equal(await provider.inputValue(), 'acp.opencode');
+    assert.equal(await provider.getAttribute('aria-description'), 'OpenCode');
     assert.equal(await select.inputValue(), 'acp.office');
     const reads = await page.evaluate(() => sessionStorage.getItem('fixture-acp-profile-reads'));
-    await provider.selectOption('acp.opencode');
+    await selectExecutor(page, 'acp.opencode');
+    await showOpenCodeConfig(page);
     await assert.doesNotReject(page.waitForFunction(() => {
       const instance = document.querySelector('select[aria-label="OpenCode 配置实例"]');
       return instance && !instance.disabled;
@@ -1662,38 +2002,40 @@ try {
     assert.deepEqual(await select.locator('option').evaluateAll(options => options.map(option => option.value)), ['acp.opencode', 'acp.office', 'acp.disabled']);
     assert.equal(await select.locator('option[value="acp.disabled"]').isDisabled(), true);
     await prepareConversation(page);
-    await page.getByRole('button', { name: '会话设置', exact: true }).waitFor();
+    await permissionTrigger(page).waitFor();
     await page.getByRole('textbox', { name: '消息', exact: true }).fill('旧会话草稿保持');
     const input = await page.evaluate(() => JSON.parse(sessionStorage.getItem('fixture-last-create-input')));
     assert.equal(input.runtime_instance_id, 'acp.office'); assert.equal(input.execution_access, 'read_only');
-    await page.getByRole('button', { name: '会话设置', exact: true }).click();
-    await page.getByRole('region', { name: '会话设置', exact: true }).locator('summary').filter({ hasText: '执行器实例 · 已绑定' }).click();
-    await page.getByRole('region', { name: '会话设置', exact: true }).getByText('acp.office', { exact: true }).waitFor();
+    await showSessionDetails(page);
+    await page.getByRole('region', { name: '会话详情', exact: true }).locator('summary').filter({ hasText: '执行器实例 · 已绑定' }).click();
+    await page.getByRole('region', { name: '会话详情', exact: true }).getByText('acp.office', { exact: true }).waitFor();
     await page.reload();
-    await page.getByRole('button', { name: '会话设置', exact: true }).waitFor();
+    await permissionTrigger(page).waitFor();
     assert.equal(await page.getByRole('textbox', { name: '消息', exact: true }).inputValue(), '旧会话草稿保持');
     await page.getByRole('button', { name: '新建对话', exact: true }).click();
-    await creationProvider(page);
+    await showOpenCodeConfig(page);
     assert.equal(await page.getByRole('combobox', { name: 'OpenCode 配置实例', exact: true }).inputValue(), 'acp.office');
     await page.getByRole('combobox', { name: 'OpenCode 配置实例', exact: true }).selectOption('acp.opencode');
     await page.keyboard.press('Escape');
-    await page.locator('.workspace-conversations-list > button').first().click();
+    const historyToggle = page.getByRole('button', { name: '对话列表', exact: true });
+    if (await historyToggle.getAttribute('aria-expanded') !== 'true') await historyToggle.click();
+    await page.locator('.conversation-session-link').first().click();
     assert.equal(await page.getByRole('textbox', { name: '消息', exact: true }).inputValue(), '旧会话草稿保持');
     const data = await page.evaluate(() => JSON.parse(localStorage.getItem('managed-conversation-browser-backend')));
     assert.equal(data.runtimeInstances[data.sessions[0].session_id], 'acp.office'); assert.equal(data.events.length, 0);
     assert.equal(await page.evaluate(() => sessionStorage.getItem('fixture-unexpected-probe')), null);
     instanceSelectionCases.push({ case: 'exact-native-profile-create-preference-reload-and-existing-binding', models: 0, probes: 0 });
   } finally { await selectedInstance.context.close(); }
-  for (const scenario of [{ name: 'empty', query: '&instance-profiles-empty', text: '没有 OpenCode 原生配置，请到「AI 连接 → 运行环境」添加。' }, { name: 'missing', preferred: 'acp.removed', text: '所选配置不存在或不再是 OpenCode 原生配置，请核对后主动选择。' }, { name: 'disabled', preferred: 'acp.disabled', text: '所选配置已停用，请启用或主动选择其他配置。' }, { name: 'failed', fail: true, text: 'OpenCode 配置读取失败，请在新建设置中重试。' }]) {
+  for (const scenario of [{ name: 'empty', query: '&instance-profiles-empty', text: '没有 OpenCode 原生配置，请到「AI 连接 → 运行环境」添加。' }, { name: 'missing', preferred: 'acp.removed', text: '所选配置不存在或不再是 OpenCode 原生配置，请核对后主动选择。' }, { name: 'disabled', preferred: 'acp.disabled', text: '所选配置已停用，请启用或主动选择其他配置。' }, { name: 'failed', fail: true, text: 'OpenCode 配置读取失败，请在运行配置中重试。' }]) {
     const fixture = await instancePage(scenario);
     try {
       const { page, select } = fixture;
-      await page.getByRole('region', { name: '新对话设置', exact: true }).getByText(scenario.text, { exact: true }).waitFor();
+      await page.getByRole('region', { name: 'OpenCode 运行配置', exact: true }).getByText(scenario.text, { exact: true }).waitFor();
       assert.equal(await page.getByRole('button', { name: '建立会话', exact: true }).isDisabled(), true);
       const draft = page.getByRole('textbox', { name: '消息', exact: true }); await draft.fill('配置不可用时仍可编辑草稿');
       assert.equal(await page.getByRole('button', { name: '发送', exact: true }).isDisabled(), true);
       assert.equal(await select.inputValue(), scenario.preferred || 'acp.opencode');
-      await creationProvider(page);
+      await showOpenCodeConfig(page);
       if (scenario.fail) {
         await page.evaluate(() => sessionStorage.removeItem('fixture-acp-profiles-fail'));
         await page.getByRole('button', { name: '刷新 OpenCode 配置', exact: true }).click();
@@ -1711,15 +2053,16 @@ try {
     await select.selectOption('acp.office');
     await page.evaluate(profile => sessionStorage.setItem('fixture-acp-profiles', JSON.stringify([profile])), configuredProfile('acp.opencode'));
     await page.getByRole('button', { name: '刷新 OpenCode 配置', exact: true }).click();
-    await page.getByRole('region', { name: '新对话设置', exact: true }).getByText('所选配置不存在或不再是 OpenCode 原生配置，请核对后主动选择。', { exact: true }).waitFor();
+    await page.getByRole('region', { name: 'OpenCode 运行配置', exact: true }).getByText('所选配置不存在或不再是 OpenCode 原生配置，请核对后主动选择。', { exact: true }).waitFor();
     assert.equal(await select.inputValue(), 'acp.office'); assert.equal(await page.getByRole('button', { name: '建立会话', exact: true }).isDisabled(), true);
     instanceSelectionCases.push({ case: 'refresh-does-not-replace-missing-selected-instance', creates: 0 });
   } finally { await staleInstance.context.close(); }
   const racingInstance = await instancePage({ responses: [{ hold: true, profiles: [configuredProfile('acp.stale')] }, { profiles: [configuredProfile('acp.opencode')] }] });
   try {
     const { page } = racingInstance;
-    await page.getByRole('combobox', { name: '对话执行器', exact: true }).selectOption('personal.codex');
-    await page.getByRole('combobox', { name: '对话执行器', exact: true }).selectOption('acp.opencode');
+    await selectExecutor(page, 'personal.codex');
+    await selectExecutor(page, 'acp.opencode');
+    await showOpenCodeConfig(page);
     await page.waitForFunction(() => JSON.parse(sessionStorage.getItem('fixture-acp-profile-completed') || '[]').includes(2));
     await page.evaluate(() => window.dispatchEvent(new Event('fixture-release-profiles')));
     await page.waitForFunction(() => JSON.parse(sessionStorage.getItem('fixture-acp-profile-completed') || '[]').length === 2);
@@ -1756,7 +2099,7 @@ try {
         await page.setViewportSize({ width, height: 850 });
         await waitForSettingsLayout(page);
         await select.scrollIntoViewIfNeeded();
-        const geometry = await page.getByRole('region', { name: '新对话设置', exact: true }).evaluate(element => {
+        const geometry = await page.getByRole('region', { name: 'OpenCode 运行配置', exact: true }).evaluate(element => {
           const r = element.getBoundingClientRect(), button = element.querySelector('.conversation-profile-refresh'), style = getComputedStyle(button), hit = button.getBoundingClientRect();
           const luminance = value => value.match(/[\d.]+/g).slice(0, 3).map(Number).map(channel => { const v = channel / 255; return v <= .04045 ? v / 12.92 : ((v + .055) / 1.055) ** 2.4; }).reduce((sum, channel, index) => sum + channel * [.2126, .7152, .0722][index], 0);
           const fg = luminance(style.color), bg = luminance(style.backgroundColor);
@@ -1768,7 +2111,7 @@ try {
         instanceSelectionCases.push({ case: 'selector-layout', theme, width, geometry, kind: 'browser-fixture-only' });
       }
       await select.press('Escape');
-      assert.equal(await page.getByRole('button', { name: '新建设置', exact: true }).evaluate(element => element === document.activeElement), true);
+      assert.equal(await executorTrigger(page).evaluate(element => element === document.activeElement), true);
     } finally { await fixture.context.close(); }
   }
   writeFileSync(resolve(evidence, 'instance-selection-fixture.json'), JSON.stringify({ kind: 'browser-fixture-only', cases: instanceSelectionCases, models: 0 }, null, 2));
@@ -1793,8 +2136,8 @@ try {
   });
   await stopPage.goto(`${url}?stop-confirmation-pending=1`);
   await stopPage.getByText('本轮生成已停止；已启动的命令可能继续运行。', { exact: true }).waitFor();
-  await stopPage.getByRole('button', { name: '会话设置', exact: true }).click();
-  await stopPage.getByRole('region', { name: '会话设置', exact: true }).getByText('详细能力', { exact: true }).click();
+  await showSessionDetails(stopPage);
+  await stopPage.getByRole('region', { name: '会话详情', exact: true }).getByText('详细能力', { exact: true }).click();
   await stopPage.getByText(/已启动的命令可能在本轮停止后继续运行/).waitFor();
   await stopPage.screenshot({ path: resolve(evidence, 'codex-stop-boundary-compact.png') });
   await stopPage.evaluate(() => {
@@ -1824,12 +2167,12 @@ try {
   await stopPage.locator('.managed-tool-result > summary').filter({ hasText: '退出码 0' }).click();
   await stopPage.getByRole('region', { name: '命令结果', exact: true }).getByText('迟到的原生命令结果', { exact: true }).waitFor();
   await newStop.click();
-  await stopPage.getByText('停止请求已接受，正在等待执行器确认。', { exact: true }).waitFor();
+  await stopPage.getByText('正在等待执行器确认停止', { exact: true }).waitFor();
   assert.equal(await stopPage.getByText('本轮生成已停止；已启动的命令可能继续运行。', { exact: true }).count(), 0);
   await stopPage.evaluate(() => window.dispatchEvent(new Event('fixture-confirm-stop')));
   await stopPage.getByText('本轮生成已停止；已启动的命令可能继续运行。', { exact: true }).waitFor();
   await stopPage.getByText('停止请求已接受。', { exact: true }).waitFor();
-  assert.equal(await stopPage.getByText(/停止请求已接受.*正在等待/).count(), 0, 'canceled turn must not retain a waiting-confirmation notice');
+  assert.equal(await stopPage.getByText('正在等待执行器确认停止', { exact: true }).count(), 0, 'canceled turn must not retain a waiting-confirmation notice');
   const finalStop = await stopPage.evaluate(() => JSON.parse(localStorage.getItem('managed-conversation-browser-backend')));
   assert.deepEqual(finalStop.interrupted, ['new-turn'], 'late old command never changes the stopped turn');
   await stopContext.close();
@@ -1845,10 +2188,12 @@ try {
   await unified.getByRole('button', { name: '新建对话', exact: true }).waitFor();
   await unified.goto(url + '?unified-entry=1&target=project');
   await unified.getByRole('button', { name: '新建对话', exact: true }).waitFor();
-  assert.equal(await (await creationProvider(unified)).inputValue(), 'personal.codex');
-  assert.deepEqual(await unified.getByRole('combobox', { name: '对话执行器' }).locator('option').evaluateAll(options => options.map(option => option.value)), ['personal.codex', 'personal.claude', 'acp.deepseek-harness', 'acp.opencode']);
+  assert.equal(await executorTrigger(unified).getAttribute('aria-description'), 'Codex');
+  await executorTrigger(unified).click();
+  assert.deepEqual(await unified.locator('[data-executor]').evaluateAll(options => options.map(option => option.dataset.executor)), ['personal.codex', 'personal.claude', 'acp.deepseek-harness', 'acp.opencode']);
+  await unified.keyboard.press('Escape');
   await prepareConversation(unified);
-  await unified.getByRole('button', { name: '会话设置', exact: true }).waitFor();
+  await permissionTrigger(unified).waitFor();
   const unifiedDraft = unified.getByRole('textbox', { name: '消息', exact: true });
   await unifiedDraft.fill('保留根目录的草稿');
   const rootCreated = await unified.evaluate(() => JSON.parse(sessionStorage.getItem('fixture-last-create-input')));
@@ -1859,7 +2204,7 @@ try {
   assert.equal(await unifiedDraft.inputValue(), '', 'an explicit new directory never opens the draft from a different root');
   assert.equal(await unified.getByRole('log', { name: '对话消息' }).count(), 0, 'the child opens in a new composer');
   await prepareConversation(unified);
-  await unified.getByRole('button', { name: '会话设置', exact: true }).waitFor();
+  await permissionTrigger(unified).waitFor();
   await unifiedDraft.fill('子目录的独立草稿');
   const childCreated = await unified.evaluate(() => JSON.parse(sessionStorage.getItem('fixture-last-create-input')));
   assert.equal(childCreated.project_id, 'fixture-project');
@@ -1870,7 +2215,7 @@ try {
   await unified.goto(url + '?unified-entry=1&target=extension');
   await unifiedDraft.waitFor();
   assert.equal(await unifiedDraft.inputValue(), '子目录的独立草稿');
-  assert.equal(await unified.getByRole('combobox', { name: '项目', exact: true }).inputValue(), 'fixture-project');
+  assert.equal(await unified.locator('.conversation-project-toggle[aria-current="location"]').innerText(), '项目会话夹具');
   await unified.goto(url + '?unified-entry=1&target=missing');
   await unified.getByRole('heading', { name: '关联工作目录' }).waitFor();
   assert.equal(await unified.getByRole('button', { name: '新建对话', exact: true }).count(), 0);
@@ -1889,7 +2234,7 @@ try {
   assert.equal(await unified.getByText('保留下来的内置会话历史。', { exact: true }).count(), 0);
   assert.equal(await unifiedDraft.isEnabled(), true);
   assert.equal(await unified.getByRole('button', { name: '发送', exact: true }).isDisabled(), true);
-  assert.equal(await unified.getByRole('button', { name: '新建设置', exact: true }).count(), 1);
+  assert.equal(await executorTrigger(unified).count(), 1);
   await unified.screenshot({ path: resolve(evidence, 'retired-history-excluded-from-entry.png') });
   await prepareConversation(unified);
   await unified.waitForFunction(() => JSON.parse(sessionStorage.getItem('fixture-last-create-input')).runtime_provider === 'personal.codex');
@@ -1956,6 +2301,8 @@ try {
     'codex-native-permissions-are-keyboard-selectable', 'codex-native-new-session-never-inherits-the-previous-grant', 'codex-native-summary-keeps-external-tool-network-and-approval-boundaries',
     'codex-native-settings-light-dark-geometry-at-320-360-768-1024-1440');
   cases.push('codex-native-diff-and-failed-command-are-reviewable', 'dsh-output-does-not-imply-exit-status', 'native-command-review-preserves-compact-composer');
+  cases.push('result-sidebar-reuses-verified-evidence', 'result-and-history-panes-resize', 'result-file-and-draft-survive-narrow-drawer', 'result-sidebar-restores-focus-and-opens-verified-artifact-run', 'workbench-docks-at-1024-and-restores-the-current-session-sidebar', 'artifact-preview-renders-pdf-pages-markdown-code-and-image');
+  cases.push('workspace-browser-real-local-http-back-forward-refresh-multiple-tabs', 'workspace-document-and-terminal-tabs', 'workspace-full-view-and-per-chat-tab-restoration');
   cases.push('claude-native-read-only-create-restore-and-summary', 'claude-native-full-access-create-restore-and-summary',
     'claude-native-workspace-sandbox-unavailable', 'claude-native-new-session-keeps-legacy-default-without-upgrading-existing',
     'claude-native-settings-light-dark-geometry-at-320-360-768-1024-1440', 'claude-native-no-legacy-file-grants',
@@ -1974,6 +2321,7 @@ try {
   cases.push('conversation-layout-matrix-360-768-1013-1024-1376-1440', 'reply-copy-includes-complete-markdown', 'new-dialog-defaults-to-codex-and-excludes-retired-provider', 'unified-project-and-extension-deep-links-honor-requested-directory', 'explicit-child-directory-does-not-open-remembered-other-root', 'unregistered-directory-does-not-create-a-fake-workspace', 'retired-history-is-excluded-from-entry-and-list', 'unified-entry-never-starts-retired-transport-or-iframe', 'auto-growing-draft-is-bounded', 'transcript-and-composer-share-exact-edges');
   cases.push('harness-idle-after-settled-turn-hides-reconnect', 'harness-interrupted-turn-preserves-recovery');
   cases.push(...instanceSelectionCases.filter(item => item.case !== 'selector-layout').map(item => item.case), 'specific-instance-selector-light-dark-layout-at-five-widths');
+  cases.push(...composerModelCases);
   writeFileSync(resolve(evidence, 'result.json'), JSON.stringify({ kind: 'browser-fixture-only', cases, executorRecordCases, instanceSelectionCases, geometry, settingsGeometry, capabilityEntryGeometry, reviewGeometry, reviewComposer, nativeGeometry, nativeComposer, nativeAccessCases, nativeAccessGeometry, existingCreationGeometry, restoredTop, errors }, null, 2));
   console.log(`managed conversation browser fixture: ${cases.length} scenarios passed`);
-} finally { await browser.close(); await server.close(); }
+} finally { await browser.close(); await server.close(); previewServer.close(); }

@@ -51,7 +51,7 @@ impl Tools {
                         .all(|n| names.iter().any(|v| v == n))
                     && row["mcp_servers"].as_array().is_some_and(Vec::is_empty)
             }
-            Access::Full => ["Read", "Write", "Edit", "Bash"]
+            Access::Full | Access::Approval => ["Read", "Write", "Edit", "Bash"]
                 .iter()
                 .all(|n| names.iter().any(|v| v == n)),
             Access::Legacy => false,

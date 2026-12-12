@@ -3,6 +3,7 @@ import { personalImApi, type PersonalImInstance } from '../services/personalIm';
 import { BookOpen, CalendarClock, CircleAlert, FolderOpen, Pause, Pencil, Play, Power, Search, Store, Trash2, X } from 'lucide-react';
 import { BusyIndicator } from '../components/BusyIndicator';
 import { EmptyState, PageHeader, Pill } from '../components/Common';
+import { WorkflowSplitView } from '../components/WorkflowSplitView';
 import { ThemeBudgetPreview, ThemeMultiSelect, TopicTagsInput } from '../components/WorkflowThemeInputs';
 import { TopicGroupsBudgetPreview, TopicGroupsEditor } from '../components/WorkflowTopicGroups';
 import type { MissionScheduleHistory, MissionScheduleOccurrence, Schedule, ScheduleInput, ScheduleList, SkillRun, WorkflowCenterSnapshot, WorkflowPreflight, WorkflowRunPreset, WorkspaceRegistrySnapshot } from '../services/agentApi';
@@ -37,6 +38,8 @@ type SchedulesPageProps = ScheduleAuthorizationActions & {
   onLoadMissionHistory: (id: string, before?: number | null) => Promise<MissionScheduleHistory>;
   onTriggerMission: (id: string, requestId: string) => Promise<{ occurrence: MissionScheduleOccurrence }>;
   onOpenMission: (id: string) => void;
+  onOpenWorkflow?: (id: string) => void;
+  onOpenWorkflowRun?: (id: string) => void;
   onOpenWorkspaces: () => void;
   /** 返回保存后的计划句柄：名称留空时由后端生成，页面靠它继续选中同一条计划。 */
   onSaveSchedule: (input: ScheduleInput) => Promise<string>;
@@ -458,7 +461,7 @@ function scheduleSignature(item: Schedule) {
   ]);
 }
 
-export function SchedulesPage({ snapshot, skills, onRefreshWorkflows, onLoadSchedules, onLoadWorkspaceRegistry, onLoadMissionHistory, onTriggerMission, onOpenMission, onOpenWorkspaces, onSaveSchedule, onDeleteSchedule, onRunTarget, onRunSkill, onLoadSkillRuns, onRevealSkillRun, onPickDirectory, onLoadWorkflowPresets, onPreflightWorkflow, presetTargetId, onOpenExtensions, onLoadScheduleAuthorization = scheduleAuthorizationApi.load, onRequestScheduleAuthorization = scheduleAuthorizationApi.request, onEnableScheduleAuthorization = scheduleAuthorizationApi.enable, onRevokeScheduleAuthorization = scheduleAuthorizationApi.revoke, onOpenApprovals }: SchedulesPageProps) {
+export function SchedulesPage({ snapshot, skills, onRefreshWorkflows, onLoadSchedules, onLoadWorkspaceRegistry, onLoadMissionHistory, onTriggerMission, onOpenMission, onOpenWorkflow, onOpenWorkflowRun, onOpenWorkspaces, onSaveSchedule, onDeleteSchedule, onRunTarget, onRunSkill, onLoadSkillRuns, onRevealSkillRun, onPickDirectory, onLoadWorkflowPresets, onPreflightWorkflow, presetTargetId, onOpenExtensions, onLoadScheduleAuthorization = scheduleAuthorizationApi.load, onRequestScheduleAuthorization = scheduleAuthorizationApi.request, onEnableScheduleAuthorization = scheduleAuthorizationApi.enable, onRevokeScheduleAuthorization = scheduleAuthorizationApi.revoke, onOpenApprovals }: SchedulesPageProps) {
   const workflows = snapshot?.workflows || [];
   const [list, setList] = useState<ScheduleList | null>(null);
   const [readError, setReadError] = useState('');
@@ -466,6 +469,7 @@ export function SchedulesPage({ snapshot, skills, onRefreshWorkflows, onLoadSche
   const [busy, setBusy] = useState('');
   const [error, setError] = useState('');
   const [selectedId, setSelectedId] = useState('');
+  const [detailRequested, setDetailRequested] = useState(Boolean(presetTargetId));
   const [draft, setDraft] = useState<Draft>(EMPTY_DRAFT);
   // 正在编辑的计划原本存在哪个句柄下：名称留空保存时沿用它，改名时用它清理旧记录。
   const [storedId, setStoredId] = useState('');
@@ -836,6 +840,7 @@ export function SchedulesPage({ snapshot, skills, onRefreshWorkflows, onLoadSche
   // 从工作流页“加定时计划”跳过来时，预选目标并清空选中计划。
   useEffect(() => {
     if (!presetTargetId) return;
+    setDetailRequested(true);
     setSelectedId('');
     setStoredId('');
     setEditMode(true);
@@ -856,6 +861,7 @@ export function SchedulesPage({ snapshot, skills, onRefreshWorkflows, onLoadSche
   }, [presetTargetId]);
 
   function beginNew() {
+    setDetailRequested(true);
     setSelectedId('');
     setStoredId('');
     setError('');
@@ -886,6 +892,7 @@ export function SchedulesPage({ snapshot, skills, onRefreshWorkflows, onLoadSche
   function beginEdit() {
     if (!selected) return;
     applySchedule(selected);
+    setDetailRequested(true);
     setEditMode(true);
     const preset = selected.preset_id ? presets.find(item => item.id === selected.preset_id) || null : null;
     if (!preset) return;
@@ -1310,7 +1317,7 @@ export function SchedulesPage({ snapshot, skills, onRefreshWorkflows, onLoadSche
           <div className={failedCount ? 'attention' : ''}><CircleAlert size={18} /><span><small>上次失败</small><strong>{failedCount}</strong></span></div>
         </section>
       ) : null}
-      <div className="workflow-layout">
+      <WorkflowSplitView detailRequested={detailRequested} onReturnToList={() => setDetailRequested(false)}>
         <section className="card workflow-list-panel">
           <div className="card-header">
             <strong>全部计划</strong>
@@ -1346,7 +1353,7 @@ export function SchedulesPage({ snapshot, skills, onRefreshWorkflows, onLoadSche
                 <button
                   type="button"
                   className={liveState ? 'is-live' : ''}
-                  onClick={() => applySchedule(item)}
+                  onClick={() => { setDetailRequested(true); applySchedule(item); }}
                 >
                   <span className="workflow-list-mark"><CalendarClock size={16} /></span>
                   <span>
@@ -1929,6 +1936,10 @@ export function SchedulesPage({ snapshot, skills, onRefreshWorkflows, onLoadSche
                   <div><span>{selected.kind === 'mission' ? '上次触发' : '上次执行'}</span><strong>{formatStamp(selected.last_run_at)}</strong></div>
                   <div><span>上次结果</span><strong>{lastResultLabel(selected)}</strong></div>
                 </div>
+                {selected.kind === 'workflow' && (onOpenWorkflow || (onOpenWorkflowRun && selected.last_run_id)) ? <div className="schedule-actions">
+                  {onOpenWorkflow ? <button type="button" className="btn" onClick={() => onOpenWorkflow(selected.target_id)}>打开工作流</button> : null}
+                  {onOpenWorkflowRun && selected.last_run_id ? <button type="button" className="btn" onClick={() => onOpenWorkflowRun(selected.last_run_id)}>查看上次运行</button> : null}
+                </div> : null}
                 {selected.kind === 'skill' && selected.last_run_id ? (
                   <div className="schedule-actions">
                     <button type="button" className="btn" onClick={() => void onRevealSkillRun(selected.last_run_id)}>
@@ -2002,7 +2013,7 @@ export function SchedulesPage({ snapshot, skills, onRefreshWorkflows, onLoadSche
             </div>
           ) : null}
         </section>
-      </div>
+      </WorkflowSplitView>
       {/* 站内确认弹窗：和工作流详情「移除工作流」同一套 .modal，标题说清动作，
           说明写清后果。原生 confirm 不在这里出现。 */}
       {pendingConfirm ? (

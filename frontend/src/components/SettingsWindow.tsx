@@ -1,28 +1,76 @@
-import type { ReactNode } from 'react';
-import { useEffect, useMemo, useRef, useState } from 'react';
+import type { CSSProperties, ReactNode } from 'react';
+import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { Search, X } from 'lucide-react';
-import { SETTINGS_RAIL_GROUPS, settingsRailItemMatch, settingsRailItemMatches, splitSettingsRailLabel, type SettingsRailKey } from '../settingsModel';
+import { SETTINGS_CATALOG, SETTINGS_RAIL_GROUPS, settingsFieldMatches, settingsSearchPath, settingsRailItemMatch, settingsRailItemMatches, splitSettingsRailLabel, type SettingsRailKey, type SettingsSearchResult } from '../settingsModel';
+import { PanelSplitter } from './PanelSplitter';
+import { useAppTheme } from './useAppTheme';
+import { usePanelWidth } from './usePanelWidth';
+import './ProductWorkspace.css';
+import './SettingsWorkspace.css';
 
 type SettingsWindowProps = {
   activeKey: SettingsRailKey;
-  onSelect: (key: SettingsRailKey) => void;
+  onSelect: (key: SettingsRailKey, field?: SettingsSearchResult) => void;
   children: ReactNode;
+  fieldRequest?: { id: string; revision: number };
 };
 
 /**
  * Low-frequency management surfaces live in a dedicated desktop window so the
- * main work navigation can stay focused on AI, work, automation and extensions.
+ * main window can keep the current conversation and project sidebar.
  * One vertical rail owns every surface and the right pane renders exactly one
  * of them, matching how ChatGPT and other desktop tools structure settings.
  */
-export function SettingsWindow({ activeKey, onSelect, children }: SettingsWindowProps) {
+export function SettingsWindow({ activeKey, onSelect, children, fieldRequest }: SettingsWindowProps) {
+  useAppTheme();
+  const railId = useId();
+  const rail = usePanelWidth('himind.settings-rail.width', { initial: 208, min: 168, max: 300, contentMin: 520 });
+  const content = useRef<HTMLElement>(null);
+  const [target, setTarget] = useState<{ field: SettingsSearchResult } | null>(null);
+  const [lookupNotice, setLookupNotice] = useState('');
+  useEffect(() => {
+    const field = SETTINGS_CATALOG.find(item => item.id === fieldRequest?.id);
+    setTarget(field ? { field } : null);
+    setLookupNotice(fieldRequest?.id && !field ? '此设置项暂不可用，已保留所在页面。' : '');
+  }, [fieldRequest?.id, fieldRequest?.revision]);
+  useLayoutEffect(() => {
+    if (content.current) content.current.scrollTop = 0;
+  }, [activeKey]);
+  useEffect(() => {
+    const pane = content.current;
+    if (!pane || !target) return;
+    const focusField = () => {
+      const field = pane.querySelector<HTMLElement>(`[data-setting="${target.field.id}"]`);
+      if (!field) return false;
+      if (field instanceof HTMLDetailsElement) field.open = true;
+      for (let owner = field.parentElement; owner && owner !== pane; owner = owner.parentElement) {
+        if (owner instanceof HTMLDetailsElement) owner.open = true;
+      }
+      if (!field.matches('button,input,select,textarea,a[href]')) field.tabIndex = -1;
+      field.scrollIntoView({ block: 'center' });
+      field.focus({ preventScroll: true });
+      return true;
+    };
+    if (focusField()) return;
+    const observer = new MutationObserver(() => { if (focusField()) { observer.disconnect(); window.clearTimeout(timeout); } });
+    const timeout = window.setTimeout(() => { observer.disconnect(); setLookupNotice(`已打开「${target.field.label}」所在页面，当前设置项暂不可用。`); }, 5000);
+    observer.observe(pane, { childList: true, subtree: true });
+    return () => { observer.disconnect(); window.clearTimeout(timeout); };
+  }, [target]);
   return (
-    <div className="settings-window-root">
-      <SettingsRail activeKey={activeKey} onSelect={onSelect} />
+    <div className="settings-window-root" ref={rail.host} style={{ '--settings-rail-width': `${rail.width}px` } as CSSProperties}>
+      <SettingsRail id={railId} activeKey={activeKey} onSelect={(key, field) => {
+        onSelect(key, field);
+        setLookupNotice('');
+        setTarget(field ? { field } : null);
+      }} />
+      <PanelSplitter label="调整设置分类宽度" controls={railId} width={rail.width} min={168} max={rail.max} defaultWidth={208}
+        side="left" onResize={rail.resize} onSave={rail.save} />
       {/* 容器查询要量的是「整列可用宽度」，和主窗口 .main 一样把内边距算进去，
           否则阈值会比主窗口提前约 56px 命中，通用/审批这些页在默认尺寸下就被
           压成竖排。所以内边距挪到里层，外层只负责滚动与容器身份。 */}
-      <main className="settings-window-content" aria-label="设置内容">
+      <main ref={content} className="settings-window-content" aria-label="设置内容">
+        {lookupNotice ? <p className="settings-locate-status" role="status">{lookupNotice}</p> : null}
         <div className="settings-window-pane">{children}</div>
       </main>
     </div>
@@ -30,10 +78,10 @@ export function SettingsWindow({ activeKey, onSelect, children }: SettingsWindow
 }
 
 /**
- * 条目收敛之后左栏只有 8 条，但用户脑子里的词还是旧的（SVN、Unity、日志）。
+ * 四组十二项各有稳定身份，但用户脑子里的词还是旧的（SVN、Unity、日志）。
  * 检索走 keywords 别名，不靠把菜单拆回去找回发现性。
  */
-function SettingsRail({ activeKey, onSelect }: { activeKey: SettingsRailKey; onSelect: (key: SettingsRailKey) => void }) {
+function SettingsRail({ id, activeKey, onSelect }: { id: string; activeKey: SettingsRailKey; onSelect: SettingsWindowProps['onSelect'] }) {
   const [query, setQuery] = useState('');
   const [filter, setFilter] = useState('');
   const searchRef = useRef<HTMLInputElement>(null);
@@ -50,12 +98,12 @@ function SettingsRail({ activeKey, onSelect }: { activeKey: SettingsRailKey; onS
   const groups = useMemo(() => SETTINGS_RAIL_GROUPS
     .map(group => ({ label: group.label, items: group.items.filter(item => settingsRailItemMatches(item, filter)) }))
     .filter(group => group.items.length > 0), [filter]);
-  const matchCount = groups.reduce((total, group) => total + group.items.length, 0);
-  const firstMatch = groups[0]?.items[0]?.key;
+  const fields = settingsFieldMatches(filter);
+  const matchCount = groups.reduce((total, group) => total + group.items.length, fields.length);
   const searching = filter.length > 0;
 
   return (
-    <aside className="settings-rail" aria-label="设置导航">
+    <aside className="settings-rail" id={id} aria-label="设置导航">
       <div className="settings-rail-heading">设置</div>
       <label className="settings-rail-search">
         <Search size={14} aria-hidden="true" />
@@ -63,26 +111,39 @@ function SettingsRail({ activeKey, onSelect }: { activeKey: SettingsRailKey; onS
         <input
           ref={searchRef}
           type="search"
+          aria-label="搜索设置"
           value={query}
           placeholder="搜索设置"
           autoComplete="off"
           onChange={event => setQuery(event.target.value)}
           onKeyDown={event => {
+            if (event.nativeEvent.isComposing || event.keyCode === 229) return;
             if (event.key === 'Escape') {
               event.preventDefault();
               clearSearch();
               return;
             }
             // 回车直接进第一条命中项，省掉「搜索 → 看清 → 再点」这一步。
-            if (event.key === 'Enter' && firstMatch) {
+            if (event.key === 'Enter' && query.trim()) {
+              const field = settingsFieldMatches(query)[0];
+              if (field) { event.preventDefault(); onSelect(field.key, field); return; }
+              const matches = SETTINGS_RAIL_GROUPS.flatMap(group => group.items).filter(item => settingsRailItemMatches(item, query));
+              const firstMatch = matches.find(item => settingsRailItemMatch(item, query).alias === null) ?? matches[0];
+              if (!firstMatch) return;
               event.preventDefault();
-              onSelect(firstMatch);
+              onSelect(firstMatch.key);
             }
           }}
         />
         {query ? <button type="button" className="settings-rail-search-clear" title="清除搜索" aria-label="清除搜索" onClick={clearSearch}><X size={13} /></button> : null}
       </label>
       <nav className="settings-rail-nav" aria-label="设置分类">
+        {fields.length ? <div className="settings-rail-group">
+          <span className="settings-rail-group-label">设置项</span>
+          {fields.map(field => <button key={field.id} className="settings-field-hit" type="button" onClick={() => onSelect(field.key, field)}>
+            <Search size={14} aria-hidden="true" /><span><strong>{field.label}</strong><small>{settingsSearchPath(field)}</small></span>
+          </button>)}
+        </div> : null}
         {groups.map(group => (
           <div className="settings-rail-group" key={group.label}>
             <span className="settings-rail-group-label">{group.label}</span>
@@ -115,7 +176,7 @@ function SettingsRail({ activeKey, onSelect }: { activeKey: SettingsRailKey; onS
         ))}
       </nav>
       {searching && !matchCount ? <p className="settings-rail-empty">没有匹配的设置</p> : null}
-      <span className="sr-only" role="status" aria-live="polite">{searching ? `${matchCount} 项设置` : ''}</span>
+      <span className="sr-only" role="status" aria-live="polite">{searching ? `${fields.length} 个设置项，${matchCount - fields.length} 个分类` : ''}</span>
     </aside>
   );
 }

@@ -1,0 +1,46 @@
+import assert from 'node:assert/strict';
+import { entryDraftKey, inspectEntryDraft, readEntryDraft, reloadEntryDraft, transferEntryDraft, writeEntryDraft } from '../src/pages/conversationEntryDraftModel.ts';
+import { readManagedConversationUiState, writeManagedConversationUiState, type StorageLike } from '../src/pages/managedConversationUiState.ts';
+const data = new Map<string, string>();
+let failure = '';
+const storage: StorageLike = { getItem: key => data.get(key) || null, setItem: (key, value) => { if (failure && key.startsWith(failure)) throw new Error('fixture storage failure'); data.set(key, value); } };
+const scope = 'C:/entry/draft', path = 'C:/project', id = 'entry-project';
+reloadEntryDraft(scope, storage); writeEntryDraft(scope, '还没有目录也可先写', storage);
+assert.equal(readEntryDraft(scope, storage), '还没有目录也可先写');
+assert.equal(entryDraftKey('C:\\ENTRY\\DRAFT\\'), entryDraftKey(scope));
+writeEntryDraft('C:/other', '另一目录的草稿', storage);
+assert.notEqual(readEntryDraft('C:/other', storage), readEntryDraft(scope, storage));
+const existing = { selectedSessionId: 'old', drafts: { old: '旧会话草稿' }, reading: { old: { top: 120, follow: false } }, defaultProvider: 'personal.claude' as const, draftFiles: { 'file-draft:c:/project': [{ path: 'file.md', identity: 'a'.repeat(64) }] } };
+writeManagedConversationUiState(id, existing, storage);
+transferEntryDraft(inspectEntryDraft(scope, id, path, storage), 'replace', storage);
+const state = readManagedConversationUiState(id, storage);
+assert.equal(state.firstDrafts?.['c:/project'], '还没有目录也可先写'); assert.equal(state.selectedSessionId, null);
+assert.deepEqual(state.drafts, existing.drafts); assert.deepEqual(state.reading, existing.reading); assert.deepEqual(state.draftFiles, existing.draftFiles); assert.equal(state.defaultProvider, existing.defaultProvider);
+assert.equal(readEntryDraft(scope, storage), '');
+console.log('PASS unbound-draft-path-scope-and-original-ui-state-handoff-without-session-creation');
+
+writeEntryDraft(scope, '新内容', storage);
+const conflict = inspectEntryDraft(scope, id, path, storage);
+assert.throws(() => transferEntryDraft(conflict, 'replace', storage), /ENTRY_DRAFT_CONFLICT/);
+transferEntryDraft(conflict, 'retain', storage); assert.equal(readEntryDraft(scope, storage), '新内容');
+transferEntryDraft(conflict, 'append', storage); assert.equal(readManagedConversationUiState(id, storage).firstDrafts?.['c:/project'], '还没有目录也可先写\n\n新内容');
+assert.equal(readEntryDraft(scope, storage), '');
+console.log('PASS explicit-conflict-retain-and-append-never-silently-replace');
+
+writeEntryDraft(scope, 'stale source', storage); const stale = inspectEntryDraft(scope, id, path, storage);
+writeEntryDraft(scope, 'changed source', storage); assert.throws(() => transferEntryDraft(stale, 'append', storage), /ENTRY_DRAFT_CHANGED/);
+const staleTarget = inspectEntryDraft(scope, id, path, storage); const next = readManagedConversationUiState(id, storage); writeManagedConversationUiState(id, { ...next, firstDrafts: { 'c:/project': 'changed target' } }, storage);
+assert.throws(() => transferEntryDraft(staleTarget, 'append', storage), /ENTRY_DRAFT_CHANGED/);
+const external = inspectEntryDraft(scope, id, path, storage); storage.setItem(entryDraftKey(scope), 'another window changed source');
+assert.throws(() => transferEntryDraft(external, 'append', storage), /ENTRY_DRAFT_CHANGED/, 'handoff re-reads source even if the entry component missed a storage event');
+assert.equal(readEntryDraft(scope, storage), 'another window changed source');
+writeEntryDraft(scope, 'x'.repeat(32000), storage); assert.throws(() => transferEntryDraft(inspectEntryDraft(scope, id, path, storage), 'append', storage), /ENTRY_DRAFT_TOO_LONG/);
+assert.equal(readEntryDraft(scope, storage).length, 32000); assert.equal(readManagedConversationUiState(id, storage).firstDrafts?.['c:/project'], 'changed target');
+console.log('PASS changed-source-target-and-oversize-merge-preserve-both-drafts');
+
+failure = 'workspace-conversation-ui.v1:'; assert.throws(() => transferEntryDraft(inspectEntryDraft(scope, 'failing', path, storage), 'replace', storage)); assert.equal(readEntryDraft(scope, storage).length, 32000);
+failure = entryDraftKey(scope); assert.throws(() => writeEntryDraft(scope, 'live unsaved content', storage)); assert.equal(readEntryDraft(scope, storage), 'live unsaved content');
+const clearFailure = transferEntryDraft(inspectEntryDraft(scope, 'failing', path, storage), 'replace', storage); assert.equal(clearFailure.sourceCleared, false);
+assert.equal(readManagedConversationUiState('failing', storage).firstDrafts?.['c:/project'], 'live unsaved content');
+failure = ''; reloadEntryDraft(scope, storage); assert.equal(readEntryDraft(scope, storage).length, 32000, 'failed source clear leaves disk backup');
+console.log('PASS-storage-failure-retains-live-input-and-clears-only-after-confirmed-target-write');

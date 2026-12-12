@@ -80,7 +80,7 @@ fn schema_eight_upgrades_through_formal_entry_without_rewriting_v1_interactions(
         .collect::<Result<_, _>>()
         .unwrap();
     assert_eq!(versions, vec![8, SCHEMA_VERSION]);
-    assert_eq!(SCHEMA_VERSION, 19);
+    assert_eq!(SCHEMA_VERSION, 21);
     let count: i64 = connection.query_row(
         "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name IN
          ('channel_instances','channel_inbox','channel_cursors','channel_receiver_leases','channel_deliveries',

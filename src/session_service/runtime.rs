@@ -5,7 +5,11 @@ pub(crate) mod claude;
 mod claude_access;
 mod claude_files;
 #[cfg(windows)]
-pub(crate) use claude_files::{read_selected_pinned_bytes, PinnedWorkspaceRead};
+pub(crate) use claude_files::{
+    read_selected_pinned_bytes, read_workspace_preview, workspace_file_identity,
+    PinnedWorkspaceRead,
+};
+mod claude_interactions;
 mod claude_mcp;
 mod claude_native;
 mod claude_wire;
@@ -14,7 +18,9 @@ mod codex_access;
 pub(crate) mod codex_events;
 pub(crate) mod codex_images;
 pub(crate) mod codex_models;
+mod codex_questions;
 pub(crate) mod codex_rpc;
+pub(crate) mod codex_skills;
 pub(crate) mod control;
 pub(crate) mod controller;
 pub(crate) mod deepseek_harness;
@@ -28,6 +34,7 @@ pub(crate) mod personal_chat_scope;
 pub(crate) mod preview;
 pub(crate) mod replay;
 pub(crate) mod subscription;
+pub(crate) mod workbench_control;
 
 pub(crate) fn read_selected_workspace_bytes(
     workspace: &std::path::Path,

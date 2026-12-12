@@ -1,14 +1,22 @@
 import { managedProviderNames, type ManagedProvider } from '../services/managedProviders.ts';
+import type { ManagedFileReference, ManagedSkillReference } from '../services/managedSessions.ts';
+import { parseDiffComments, parseWebComments, type DiffComment, type WebComment } from './conversationReviewComments.ts';
 
 export type ConversationReadingPosition = { top: number; follow: boolean; anchor?: number; offset?: number };
-export type ManagedSubmission = { requestId: string; turnId?: string; providerRequestId?: string; hadAttachments?: boolean };
+export type ManagedSubmission = { requestId: string; turnId?: string; providerRequestId?: string; modelId?: string; hadAttachments?: boolean; hadReferences?: boolean };
 export type ManagedConversationUiState = {
   selectedSessionId: string | null;
+  selectedSessionLabel?: { id: string; title: string };
   firstDrafts?: Record<string, string>;
   drafts: Record<string, string>;
+  draftFiles?: Record<string, ManagedFileReference[]>;
+  draftSkills?: Record<string, ManagedSkillReference[]>;
+  draftDiffComments?: Record<string, DiffComment[]>;
+  draftWebComments?: Record<string, WebComment[]>;
   reading: Record<string, ConversationReadingPosition>;
   defaultProvider?: ManagedProvider;
   defaultOpenCodeInstance?: string;
+  modelSelections?: Record<string, string>;
   lastSubmission?: Record<string, ManagedSubmission>;
 };
 
@@ -21,6 +29,21 @@ const MAX_SESSIONS = 200;
 const MAX_DRAFT_LENGTH = 32_000;
 const emptyState = (): ManagedConversationUiState => ({ selectedSessionId: null, drafts: {}, reading: {} });
 const storageKey = (projectId: string) => `workspace-conversation-ui.v1:${projectId}`;
+const readThroughKey = 'workspace-conversation-read-through.v1';
+
+export function readConversationReadThrough(): Record<string, number> {
+  try {
+    return boundedEntries(JSON.parse(localStorage.getItem(readThroughKey) || '{}'),
+      item => typeof item === 'number' && Number.isSafeInteger(item) && item >= 0 ? item : null);
+  } catch { return {}; }
+}
+
+export function writeConversationReadThrough(value: Record<string, number>) {
+  try { localStorage.setItem(readThroughKey, JSON.stringify(Object.fromEntries(Object.entries(value).slice(-MAX_SESSIONS)))); }
+  catch { /* Live status remains available without local storage. */ }
+}
+const modelIdentifier = (item: unknown) => typeof item === 'string' && item.length > 0 && item.length <= 2048
+  && item.trim() === item && !/[\u0000-\u001f\u007f]/.test(item) ? item : null;
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
@@ -35,6 +58,27 @@ function boundedEntries<T>(value: unknown, parse: (item: unknown) => T | null): 
   }));
 }
 
+function parseDraftFiles(item: unknown): ManagedFileReference[] | null {
+  if (!Array.isArray(item)) return null;
+  const files = item.slice(0, 8).flatMap(reference => {
+    if (!isRecord(reference) || typeof reference.path !== 'string' || !reference.path || reference.path.length > 1024
+      || typeof reference.identity !== 'string' || !/^[a-f0-9]{64}$/.test(reference.identity)) return [];
+    return [{ path: reference.path, identity: reference.identity }];
+  });
+  return files.length ? files : null;
+}
+
+function parseDraftSkills(item: unknown): ManagedSkillReference[] | null {
+  if (!Array.isArray(item)) return null;
+  const entries = item.slice(0, 8).flatMap(reference => {
+    if (!isRecord(reference) || typeof reference.name !== 'string' || !/^[A-Za-z][A-Za-z0-9_.:-]{0,159}$/.test(reference.name)
+      || typeof reference.id !== 'string' || !/^[a-f0-9]{64}$/.test(reference.id)
+      || typeof reference.revision !== 'string' || !/^[a-f0-9]{64}$/.test(reference.revision)) return [];
+    return [{ name: reference.name, id: reference.id, revision: reference.revision }];
+  });
+  return entries.length ? entries : null;
+}
+
 export function readManagedConversationUiState(projectId: string, storage: StorageLike = localStorage): ManagedConversationUiState {
   try {
     const raw = storage.getItem(storageKey(projectId));
@@ -42,6 +86,10 @@ export function readManagedConversationUiState(projectId: string, storage: Stora
     const value: unknown = JSON.parse(raw);
     if (!isRecord(value) || value.version !== 1) return emptyState();
     const drafts = boundedEntries(value.drafts, item => typeof item === 'string' ? item.slice(0, MAX_DRAFT_LENGTH) : null);
+    const draftFiles = boundedEntries(value.draftFiles, parseDraftFiles);
+    const draftSkills = boundedEntries(value.draftSkills, parseDraftSkills);
+    const draftDiffComments = boundedEntries(value.draftDiffComments, parseDiffComments);
+    const draftWebComments = boundedEntries(value.draftWebComments, parseWebComments);
     const reading = boundedEntries(value.reading, item => {
       if (!isRecord(item) || typeof item.top !== 'number' || !Number.isFinite(item.top)
         || typeof item.follow !== 'boolean') return null;
@@ -54,19 +102,25 @@ export function readManagedConversationUiState(projectId: string, storage: Stora
     const selectedSessionId = typeof value.selectedSessionId === 'string' && value.selectedSessionId.length <= 512
       ? value.selectedSessionId
       : null;
+    const storedLabel = value.selectedSessionLabel;
+    const selectedSessionLabel = selectedSessionId && isRecord(storedLabel) && storedLabel.id === selectedSessionId
+      && typeof storedLabel.title === 'string' && storedLabel.title.length <= 512
+      ? { id: selectedSessionId, title: storedLabel.title } : undefined;
     const defaultProvider = typeof value.defaultProvider === 'string' && Object.prototype.hasOwnProperty.call(managedProviderNames, value.defaultProvider)
       ? value.defaultProvider as ManagedProvider
       : undefined;
     const defaultOpenCodeInstance = typeof value.defaultOpenCodeInstance === 'string'
       && /^acp\.[A-Za-z0-9._-]{1,64}$/.test(value.defaultOpenCodeInstance)
       && value.defaultOpenCodeInstance.trim() === value.defaultOpenCodeInstance ? value.defaultOpenCodeInstance : undefined;
+    const modelSelections = boundedEntries(value.modelSelections, modelIdentifier);
     const lastSubmission = boundedEntries(value.lastSubmission, item => {
       if (!isRecord(item) || typeof item.requestId !== 'string' || !/^[A-Za-z0-9_.:-]{8,128}$/.test(item.requestId)) return null;
       const identity = (value: unknown) => typeof value === 'string' && value.length > 0 && value.length <= 512 && !/[\u0000-\u001f\u007f]/.test(value) ? value : undefined;
-      return { requestId: item.requestId, ...(identity(item.turnId) ? { turnId: identity(item.turnId) } : {}), ...(identity(item.providerRequestId) ? { providerRequestId: identity(item.providerRequestId) } : {}), ...(item.hadAttachments === true ? { hadAttachments: true } : {}) };
+      const modelId = typeof item.modelId === 'string' && /^[A-Za-z0-9][A-Za-z0-9._:+\/-]{0,159}$/.test(item.modelId) ? item.modelId : undefined;
+      return { requestId: item.requestId, ...(identity(item.turnId) ? { turnId: identity(item.turnId) } : {}), ...(identity(item.providerRequestId) ? { providerRequestId: identity(item.providerRequestId) } : {}), ...(modelId ? { modelId } : {}), ...(item.hadAttachments === true ? { hadAttachments: true } : {}), ...(item.hadReferences === true ? { hadReferences: true } : {}) };
     });
     const firstDrafts = boundedEntries(value.firstDrafts, item => typeof item === 'string' && item ? item.slice(0, MAX_DRAFT_LENGTH) : null);
-    return { selectedSessionId, drafts, reading, ...(Object.keys(firstDrafts).length ? { firstDrafts } : {}), ...(defaultProvider ? { defaultProvider } : {}), ...(defaultOpenCodeInstance ? { defaultOpenCodeInstance } : {}), ...(Object.keys(lastSubmission).length ? { lastSubmission } : {}) };
+    return { selectedSessionId, drafts, reading, ...(Object.keys(draftFiles).length ? { draftFiles } : {}), ...(Object.keys(draftSkills).length ? { draftSkills } : {}), ...(Object.keys(draftDiffComments).length ? { draftDiffComments } : {}), ...(Object.keys(draftWebComments).length ? { draftWebComments } : {}), ...(selectedSessionLabel ? { selectedSessionLabel } : {}), ...(Object.keys(firstDrafts).length ? { firstDrafts } : {}), ...(defaultProvider ? { defaultProvider } : {}), ...(defaultOpenCodeInstance ? { defaultOpenCodeInstance } : {}), ...(Object.keys(modelSelections).length ? { modelSelections } : {}), ...(Object.keys(lastSubmission).length ? { lastSubmission } : {}) };
   } catch {
     return emptyState();
   }
@@ -80,10 +134,17 @@ export function writeManagedConversationUiState(
   const bounded = {
     version: 1,
     selectedSessionId: state.selectedSessionId,
+    ...(state.selectedSessionLabel && state.selectedSessionLabel.id === state.selectedSessionId
+      ? { selectedSessionLabel: { id: state.selectedSessionLabel.id, title: state.selectedSessionLabel.title.slice(0, 512) } } : {}),
     ...(state.firstDrafts ? { firstDrafts: boundedEntries(state.firstDrafts, item => typeof item === 'string' && item ? item.slice(0, MAX_DRAFT_LENGTH) : null) } : {}),
     ...(state.defaultProvider ? { defaultProvider: state.defaultProvider } : {}),
     ...(state.defaultOpenCodeInstance ? { defaultOpenCodeInstance: state.defaultOpenCodeInstance } : {}),
+    ...(state.modelSelections ? { modelSelections: boundedEntries(state.modelSelections, modelIdentifier) } : {}),
     drafts: Object.fromEntries(Object.entries(state.drafts).slice(-MAX_SESSIONS)),
+    ...(state.draftFiles ? { draftFiles: boundedEntries(state.draftFiles, parseDraftFiles) } : {}),
+    ...(state.draftSkills ? { draftSkills: boundedEntries(state.draftSkills, parseDraftSkills) } : {}),
+    ...(state.draftDiffComments ? { draftDiffComments: boundedEntries(state.draftDiffComments, parseDiffComments) } : {}),
+    ...(state.draftWebComments ? { draftWebComments: boundedEntries(state.draftWebComments, parseWebComments) } : {}),
     reading: Object.fromEntries(Object.entries(state.reading).slice(-MAX_SESSIONS)),
     ...(state.lastSubmission ? { lastSubmission: Object.fromEntries(Object.entries(state.lastSubmission).slice(-MAX_SESSIONS)) } : {}),
   };

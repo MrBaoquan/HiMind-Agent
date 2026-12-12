@@ -1,4 +1,5 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
+import { focusResultAnchor } from '../work/resultAnchors';
 import {
   agentApi,
   type MissionScheduledDelivery,
@@ -110,16 +111,20 @@ function OccurrenceNotification({ delivery }: { delivery: MissionScheduledDelive
   </div>;
 }
 
-export function MissionScheduledDeliveryEvidence({ missionId, occurrenceId, missionStatus, progress }: {
+export function MissionScheduledDeliveryEvidence({ missionId, occurrenceId, missionStatus, progress, expectedResultSha256, expectedPlanSha256 }: {
   missionId: string; occurrenceId: string; missionStatus: MissionStatus;
   progress: Pick<ReturnType<typeof missionProgress>, 'done' | 'total' | 'awaitingVerification'>;
+  expectedResultSha256?: string; expectedPlanSha256?: string;
 }) {
   const [load, setLoad] = useState<DeliveryLoad>({ state: 'loading' });
   const [refresh, setRefresh] = useState(0);
+  const host = useRef<HTMLElement>(null);
+  const focusedVersion = useRef('');
 
   useEffect(() => {
     let active = true;
     let inFlight = false;
+    setLoad({ state: 'loading' });
 
     async function readDelivery() {
       if (inFlight) return;
@@ -131,6 +136,8 @@ export function MissionScheduledDeliveryEvidence({ missionId, occurrenceId, miss
           setLoad({ state: 'error', message: '未找到与当前任务匹配的定时触发记录。' });
         } else if (delivery.result_state === 'available' && !delivery.result_refs) {
           setLoad({ state: 'error', message: '本次发布缺少结果引用。' });
+        } else if (expectedResultSha256 && (delivery.result_state !== 'available' || delivery.result_sha256 !== expectedResultSha256 || expectedPlanSha256 && delivery.result_refs?.plan_sha256 !== expectedPlanSha256)) {
+          setLoad({ state: 'error', message: '正式结果的当前版本与请求版本不一致，未替换为其他发布结果。' });
         } else {
           setLoad({ state: 'loaded', delivery });
         }
@@ -146,22 +153,24 @@ export function MissionScheduledDeliveryEvidence({ missionId, occurrenceId, miss
       if (document.visibilityState !== 'hidden') void readDelivery();
     }, 5000);
     return () => { active = false; window.clearInterval(timer); };
-  }, [missionId, occurrenceId, refresh]);
+  }, [missionId, occurrenceId, refresh, expectedResultSha256, expectedPlanSha256]);
 
   const delivery = load.state === 'loaded' ? load.delivery : null;
+  useEffect(() => { if (delivery && expectedResultSha256 && focusedVersion.current !== expectedResultSha256) { focusedVersion.current = expectedResultSha256; focusResultAnchor(host.current); } }, [delivery, expectedResultSha256]);
   const refs = delivery?.result_state === 'available' ? delivery.result_refs : null;
   const publicationLabel = delivery?.result_state === 'available' ? '已发布'
     : delivery?.result_state === 'publication_pending' ? '等待发布'
       : delivery?.reason_code === 'publication_needs_attention' ? '发布需要处理' : '无可用发布结果';
   const executionLabel = missionStatus === 'completed' ? '执行完成' : MISSION_STATUS_LABELS[missionStatus];
 
-  return <section className="mission-detail-panel mission-evidence-record" aria-label="定时触发与发布">
+  return <section ref={host} className="mission-detail-panel mission-evidence-record" aria-label="定时触发与发布" data-result-sha256={delivery?.result_sha256 || undefined}>
     <h3>定时触发与发布</h3>
     <p className="mission-delivery-verdict"><strong>验收结论</strong> · {progress.total
       ? <>{progress.done}/{progress.total} 组已通过{progress.awaitingVerification ? ' · ' + progress.awaitingVerification + ' 项待验收' : ''}</>
       : '暂无验收记录'}</p>
     {delivery ? <strong role="status">{executionLabel} · {publicationLabel}</strong> : null}
     {load.state === 'loading' ? <p role="status">正在读取定时交付</p> : null}
+    {expectedResultSha256 ? <p className="result-request-version">请求版本 <code>{expectedResultSha256}</code></p> : null}
     {load.state === 'error' ? <div>
       <p className="error" role="alert">{load.message}</p>
       <button type="button" className="btn" onClick={() => {

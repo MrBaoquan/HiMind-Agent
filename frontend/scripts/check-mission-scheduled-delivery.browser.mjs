@@ -203,7 +203,7 @@ try {
   await runStrip.waitFor({ state: 'visible' });
   await page.getByRole('tab', { name: '交付', exact: true }).click();
   await runStrip.waitFor({ state: 'hidden' });
-  await page.getByRole('button', { name: '返回我的任务', exact: true }).click();
+  await page.getByRole('button', { name: '返回任务列表', exact: true }).click();
   await runStrip.waitFor({ state: 'visible' });
   records.push({ scenario: 'narrow delivery first screen with unrelated run strip', firstScreen });
 

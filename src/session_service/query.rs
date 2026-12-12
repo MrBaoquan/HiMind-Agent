@@ -66,11 +66,12 @@ pub(crate) fn capability_schema(operation: &str) -> Value {
                 "workspace_root":{"type":"string","minLength":1,"maxLength":4096},
                 "runtime_provider":{"type":"string","enum":["personal.codex","personal.claude",super::runtime::deepseek_harness::PROVIDER,crate::runtime::acp::managed::OPENCODE_PROVIDER]},
                 "runtime_instance_id":{"type":"string","minLength":1,"maxLength":68,"description":"Immutable creation selection. OpenCode accepts an exact enabled ACP launch profile ID and verifies its native executable and protocol; no fallback. Other providers currently accept only their existing provider ID. Omitted keeps the existing default and request identity. Later operations use the stored executor binding."},
-                "execution_access":{"type":"string","enum":["text_suggestions","workspace_tools","workspace_tools_unelevated","read_only","workspace_write","full_access"],"description":"Immutable creation choice. Claude Code and OpenCode support read_only or full_access; workspace_write is unavailable because cwd and native edit permissions are not OS sandboxes. OpenCode read_only allows native read and denies other tools; full_access preserves configured integrations. Omitted and old bindings retain legacy access. Full Access is not a cwd sandbox or OS elevation; interactive approval/question handling remains unavailable."},
+                "execution_access":{"type":"string","enum":["text_suggestions","workspace_tools","workspace_tools_unelevated","read_only","workspace_write","approval_required","full_access"],"description":"Immutable creation choice. Claude Code supports read_only, approval_required and full_access. OpenCode supports read_only and full_access. Operator interaction is available in the main desktop conversation when the executor issues a supported native request."},
                 "project_id":{"type":"string","minLength":1,"maxLength":256}
                 ,"request_id":{"type":"string","minLength":8,"maxLength":128,"pattern":"^[A-Za-z0-9_.:-]+$"}
             },"required":["workspace_root"],"additionalProperties":false,
-            "allOf":[{"if":{"properties":{"runtime_provider":{"enum":["personal.claude",crate::runtime::acp::managed::OPENCODE_PROVIDER]}},"required":["runtime_provider"]},"then":{"properties":{"execution_access":{"enum":["read_only","full_access"]}}}}]});
+            "allOf":[{"if":{"properties":{"runtime_provider":{"const":"personal.claude"}},"required":["runtime_provider"]},"then":{"properties":{"execution_access":{"enum":["read_only","approval_required","full_access"]}}},"else":{"properties":{"execution_access":{"enum":["text_suggestions","workspace_tools","workspace_tools_unelevated","read_only","workspace_write","full_access"]}}}},
+                {"if":{"properties":{"runtime_provider":{"const":crate::runtime::acp::managed::OPENCODE_PROVIDER}},"required":["runtime_provider"]},"then":{"properties":{"execution_access":{"enum":["read_only","full_access"]}}}}]});
         }
         "managed_get" | "managed_settings" | "managed_snapshot" | "managed_reconcile" => {
             return json!({"type":"object","properties":{
@@ -126,11 +127,35 @@ pub(crate) fn capability_schema(operation: &str) -> Value {
         "managed_send" => {
             return json!({"type":"object","properties":{
                 "session_id":{"type":"string","minLength":44,"maxLength":44},
-                "content":{"type":"string","minLength":1,"maxLength":32000}
+                "content":{"type":"string","maxLength":32000}
                 ,"request_id":{"type":"string","minLength":8,"maxLength":128,"pattern":"^[A-Za-z0-9_.:-]+$"}
                 ,"file_grant_id":{"type":"string","minLength":36,"maxLength":36,"description":"One-turn Claude Code file selection issued by the local desktop picker."}
                 ,"image_grant_id":{"type":"string","minLength":36,"maxLength":36,"description":"One-turn Codex image selection issued by the local desktop picker."}
+                ,"file_references":{"type":"array","minItems":1,"maxItems":8,"items":{
+                    "type":"object","properties":{"path":{"type":"string","minLength":1,"maxLength":1024},"identity":{"type":"string","pattern":"^[a-f0-9]{64}$"}},
+                    "required":["path","identity"],"additionalProperties":false
+                }}
+                ,"model_id":{"type":"string","minLength":1,"maxLength":160,"description":"Optional Codex model ID selected from the native model catalog for this turn."}
+                ,"skill_references":{"type":"array","minItems":1,"maxItems":8,"items":{
+                    "type":"object","properties":{"name":{"type":"string","minLength":1,"maxLength":160},"id":{"type":"string","pattern":"^[a-f0-9]{64}$"},"revision":{"type":"string","pattern":"^[a-f0-9]{64}$"}},
+                    "required":["name","id","revision"],"additionalProperties":false
+                }}
+                ,"context":{"type":"object","maxProperties":32}
             },"required":["session_id","content"],"additionalProperties":false});
+        }
+        "managed_inbox_list" | "managed_inbox_resume" => {
+            return json!({"type":"object","properties":{
+                "session_id":{"type":"string","minLength":44,"maxLength":44}
+            },"required":["session_id"],"additionalProperties":false});
+        }
+        "managed_inbox_update" | "managed_inbox_cancel" => {
+            return json!({"type":"object","properties":{
+                "session_id":{"type":"string","minLength":44,"maxLength":44},
+                "item_id":{"type":"string","pattern":"^inbox-[a-f0-9]{64}$"},
+                "revision":{"type":"integer","minimum":1},
+                "content":{"type":"string","minLength":1,"maxLength":32000},
+                "model_id":{"type":"string","minLength":1,"maxLength":160}
+            },"required":if operation == "managed_inbox_update" {json!(["session_id","item_id","revision","content"])} else {json!(["session_id","item_id","revision"])},"additionalProperties":false});
         }
         "managed_events" => {
             return json!({"type":"object","properties":{
@@ -185,6 +210,7 @@ mod native_access_schema_tests {
             "workspace_tools_unelevated",
             "read_only",
             "workspace_write",
+            "approval_required",
             "full_access",
         ] {
             assert!(modes.contains(&json!(mode)));
@@ -194,16 +220,26 @@ mod native_access_schema_tests {
             .as_array()
             .unwrap()
             .contains(&json!(crate::runtime::acp::managed::OPENCODE_PROVIDER)));
-        assert_eq!(
-            create["allOf"][0]["then"]["properties"]["execution_access"]["enum"],
-            json!(["read_only", "full_access"])
-        );
-        assert!(
-            create["allOf"][0]["if"]["properties"]["runtime_provider"]["enum"]
-                .as_array()
-                .unwrap()
-                .contains(&json!(crate::runtime::acp::managed::OPENCODE_PROVIDER))
-        );
+        let provider_rules = create["allOf"].as_array().unwrap();
+        for (provider, modes) in [
+            (
+                "personal.claude",
+                json!(["read_only", "approval_required", "full_access"]),
+            ),
+            (
+                crate::runtime::acp::managed::OPENCODE_PROVIDER,
+                json!(["read_only", "full_access"]),
+            ),
+        ] {
+            let rule = provider_rules
+                .iter()
+                .find(|rule| rule["if"]["properties"]["runtime_provider"]["const"] == provider)
+                .unwrap();
+            assert_eq!(
+                rule["then"]["properties"]["execution_access"]["enum"],
+                modes
+            );
+        }
         assert!(send["properties"].get("execution_access").is_none());
         assert_eq!(send["additionalProperties"], false);
     }

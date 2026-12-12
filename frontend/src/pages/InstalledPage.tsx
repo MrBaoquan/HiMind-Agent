@@ -12,20 +12,23 @@ import type { InstalledKind } from '../types';
  * 插件 / 技能 / 工作流 / MCP 工具（+ 连接工作台时的组织管理）是同一个问题的几种口径，所以做成页内页签，
  * 每个类型仍然复用各自的管理界面（列表 + 详情 + 该类型自己的动作区）。
  */
-export function InstalledPage({ kind, counts, dashboardEnabled, onSelectKind, children }: {
+export function InstalledPage({ kind, counts, dashboardEnabled, onSelectKind, children, targetId = '', targetVersion = '', targetSource = '', onBackToLibrary }: {
   kind: InstalledKind;
   counts: Record<InstalledKind, number>;
   dashboardEnabled: boolean;
   onSelectKind: (kind: InstalledKind) => void;
   children: ReactNode;
+  targetId?: string;
+  targetVersion?: string; targetSource?: string; onBackToLibrary?: () => void;
 }) {
-  const [query, setQuery] = useState('');
+  const [query, setQuery] = useState(targetId);
   // 页签是同一份类型口径的另一处落点：图标跟着类型走，四类各一个。
   const kinds: InstalledKind[] = capabilityKindOrder.filter((item): item is InstalledKind => item !== 'policy' || dashboardEnabled);
   return (
     <ExtensionSearchProvider query={query} onQueryChange={setQuery}><div className="installed-page">
-      <PageHeader title="我的能力" description="查看已安装、已连接和组织提供的能力。" />
-      <div className="plugin-tabs installed-tabs" role="tablist" aria-label="我的能力类型">
+      <PageHeader title={kind === 'policy' ? '分配策略管理' : `${capabilityKindLabels[kind]}管理`} actions={onBackToLibrary ? <button className="btn btn-quiet" onClick={onBackToLibrary}>返回能力库</button> : undefined} />
+      {targetId ? <p className="capability-source-request">请求记录：{targetId}{targetVersion ? ` · v${targetVersion}` : ''}{targetSource ? ` · ${targetSource}` : ''}。以下由来源展示当前记录，请核对版本后操作。</p> : null}
+      <div className="plugin-tabs installed-tabs" role="tablist" aria-label="已安装类型">
         {kinds.map(item => {
           const KindIcon = capabilityKindIcons[item];
           return (

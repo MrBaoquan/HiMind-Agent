@@ -1,0 +1,41 @@
+:root[data-visual-style] {
+  --motion-feedback: 100ms;
+  --motion-control: 160ms;
+  --motion-overlay: 220ms;
+  --ease-control: cubic-bezier(.2, .7, .2, 1);
+}
+:root[data-visual-style] :is(.product-workspace, .settings-window-root) :is(.badge, time, .nav-live-badge, .app-status-chip-state, .task-center-status, .workflow-duration) {
+  font-variant-numeric: tabular-nums;
+}
+:root[data-visual-style] :is(.product-workspace, .settings-window-root) :is(.page-header h1, .card-header h2) {
+  text-wrap: balance;
+}
+:root[data-visual-style] :is(.product-workspace, .settings-window-root) .btn {
+  transition: background-color var(--motion-feedback) ease-out, border-color var(--motion-feedback) ease-out, transform var(--motion-control) var(--ease-control);
+}
+:root[data-visual-style] :is(.settings-rail-nav button, .section-navigation > button, .product-nav-rail button, .quick-access-button) {
+  transition: background-color var(--motion-feedback) ease-out, color var(--motion-feedback) ease-out, border-color var(--motion-feedback) ease-out;
+}
+:root[data-visual-style] :is(.product-workspace, .settings-window-root) :is(.btn, select, input, .settings-rail-nav button):focus-visible {
+  outline: 2px solid var(--color-accent);
+  outline-offset: 3px;
+}
+:root[data-visual-style] :is(.product-workspace, .settings-window-root) .capability-library-filters input:is(:focus, :focus-visible) { outline: none; box-shadow: none; }
+:root[data-visual-style] :is(.product-workspace, .settings-window-root) .btn:not(:disabled):active { transform: translateY(1px); }
+:root[data-visual-style] :is(.product-workspace, .settings-window-root) .btn > .lucide-play { translate: 1px 0; }
+.settings-window-root .settings-field-hit { align-items: start; min-height: 44px; }
+.settings-field-hit > span { display: grid; gap: 4px; min-width: 0; text-align: start; }
+.settings-field-hit strong { font-size: 13px; font-weight: 500; }
+.settings-field-hit small { min-width: 0; color: var(--text-muted); font-size: 12px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.settings-scope-links { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; color: var(--text-muted); font-size: 12px; }
+.settings-locate-status { margin: 0; padding: 12px 24px; color: var(--text-muted); border-block-end: 1px solid var(--border); font-size: 12px; }
+.appearance-style-option { transition: border-color var(--motion-feedback) ease-out, box-shadow var(--motion-feedback) ease-out; }
+.appearance-style-option:hover { border-color: var(--primary); }
+.appearance-style-option:focus-visible { outline: 2px solid var(--primary); outline-offset: 4px; }
+@media (prefers-reduced-motion: reduce) {
+  :root[data-visual-style] { --motion-feedback: 0ms; --motion-control: 0ms; --motion-overlay: 0ms; }
+  :root[data-visual-style] :is(.product-workspace, .settings-window-root) .btn:not(:disabled):active { transform: none; }
+}
+:root[data-appearance-changing] *, :root[data-appearance-changing] *::before, :root[data-appearance-changing] *::after {
+  transition: none !important;
+}

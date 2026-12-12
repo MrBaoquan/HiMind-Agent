@@ -823,6 +823,7 @@ pub(crate) async fn open_credential_center(app: tauri::AppHandle) -> Result<(), 
         Some("accounts".to_string()),
         None,
         None,
+        None,
     )
     .await
 }

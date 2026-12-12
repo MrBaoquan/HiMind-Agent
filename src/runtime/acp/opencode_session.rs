@@ -36,14 +36,14 @@ pub(super) fn wire_workspace(workspace: &Path) -> Result<PathBuf, Box<dyn Error>
     }
 }
 
-fn permissions(access: ExecutionAccess) -> Result<Value, &'static str> {
+fn permissions(access: ExecutionAccess, prompt: bool) -> Result<Value, &'static str> {
     match access {
         ExecutionAccess::ReadOnly => Ok(json!([
             {"action":"*","resource":"*","effect":"deny"},
             {"action":"read","resource":"*","effect":"allow"}
         ])),
         ExecutionAccess::FullAccess => Ok(json!([
-            {"action":"*","resource":"*","effect":"allow"}
+            {"action":"*","resource":"*","effect":if prompt { "ask" } else { "allow" }}
         ])),
         ExecutionAccess::WorkspaceWrite => Err("OPENCODE_WORKSPACE_SANDBOX_UNAVAILABLE"),
     }
@@ -299,7 +299,7 @@ mod tests {
         let workspace = std::env::current_dir().unwrap().canonicalize().unwrap();
         let other = std::env::temp_dir().canonicalize().unwrap();
         let id = "ses_test";
-        let rules = permissions(ExecutionAccess::ReadOnly).unwrap();
+        let rules = permissions(ExecutionAccess::ReadOnly, false).unwrap();
         let response = json!({"data":{
             "id":id, "permissions":rules, "location":{"directory":workspace}
         }});
@@ -310,7 +310,7 @@ mod tests {
             ("/data/permissions", Value::Null),
             (
                 "/data/permissions",
-                permissions(ExecutionAccess::FullAccess).unwrap(),
+                permissions(ExecutionAccess::FullAccess, false).unwrap(),
             ),
         ] {
             let mut changed = response.clone();
@@ -324,7 +324,7 @@ mod tests {
         child["data"]["parentID"] = json!("ses_parent");
         assert!(check_session(&child, id, &workspace, &rules).is_err());
         assert_eq!(
-            permissions(ExecutionAccess::WorkspaceWrite).unwrap_err(),
+            permissions(ExecutionAccess::WorkspaceWrite, false).unwrap_err(),
             "OPENCODE_WORKSPACE_SANDBOX_UNAVAILABLE"
         );
     }
@@ -429,6 +429,7 @@ mod tests {
                 &template,
                 &workspace,
                 access,
+                false,
                 session,
                 Instant::now(),
                 Duration::from_secs(40),
@@ -474,6 +475,7 @@ pub(super) fn prepare(
         &template,
         workspace,
         access,
+        false,
         Session::New("HiMind Mission"),
         started,
         timeout,
@@ -503,12 +505,13 @@ pub(super) fn bind(
     template: &Command,
     workspace: &Path,
     access: ExecutionAccess,
+    prompt: bool,
     session: Session<'_>,
     started: Instant,
     timeout: Duration,
     canceled: &mut dyn FnMut() -> Result<bool, Box<dyn Error>>,
 ) -> Result<String, Box<dyn Error>> {
-    let rules = permissions(access)?;
+    let rules = permissions(access, prompt)?;
     let expected_workspace = workspace.canonicalize()?;
     if let Session::Existing(id) = session {
         checked_id(id)?;

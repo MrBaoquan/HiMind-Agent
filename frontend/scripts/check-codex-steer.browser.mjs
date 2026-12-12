@@ -5,6 +5,7 @@ import { fileURLToPath } from 'node:url';
 import { createServer } from 'vite';
 import react from '@vitejs/plugin-react';
 import { chromium } from 'playwright';
+import { selectExecutor, showSessionDetails } from './fixtures/conversation-controls.mjs';
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const evidence = process.env.CODEX_STEER_EVIDENCE || resolve(root, '../target/conversation-ui/codex-steer/browser');
@@ -28,10 +29,7 @@ async function fixture(query = 'steer=1', provider = 'personal.codex') {
   const context = await browser.newContext({ viewport: { width: 1200, height: 850 } }); contexts.push(context);
   const page = await context.newPage(); page.on('pageerror', error => errors.push(error.message));
   await page.goto(`${url}?${query}`);
-  if (provider !== 'personal.codex') {
-    await page.getByRole('button', { name: '新建设置', exact: true }).click();
-    await page.getByRole('combobox', { name: '对话执行器', exact: true }).selectOption(provider);
-  }
+  if (provider !== 'personal.codex') await selectExecutor(page, provider);
   await page.getByRole('button', { name: '新建对话', exact: true }).click();
   const input = page.getByRole('textbox', { name: '消息', exact: true });
   await input.fill(original); await page.getByRole('button', { name: '发送', exact: true }).click();
@@ -63,11 +61,12 @@ try {
   assert.equal(submitted.expected, before.events[0].event.turn_id);
   assert.equal(after.events.at(-1).event.turn_id, submitted.expected);
   cases.push('empty-and-whitespace-drafts-cannot-steer', 'enter-keeps-running-draft-without-implicit-steer', 'explicit-steer-stays-in-original-turn-without-awaiting-new-start', 'successful-steer-clears-only-submitted-draft-and-restores-composer-focus');
-  await active.page.getByRole('button', { name: '会话设置', exact: true }).click();
-  await active.page.getByText('执行器能做什么', { exact: true }).click();
-  await active.page.getByText('当前连接未启用消息排队。', { exact: false }).waitFor();
-  assert.equal(await active.page.getByText('运行中可写草稿，主动追加到当前轮次。', { exact: false }).count(), 1);
-  await active.page.getByRole('button', { name: '会话设置', exact: true }).click();
+  await showSessionDetails(active.page);
+  const details = active.page.getByRole('region', { name: '会话详情', exact: true });
+  await details.getByText('详细能力', { exact: true }).click();
+  await details.getByText('当前连接未启用消息排队。', { exact: true }).waitFor();
+  assert.equal(await details.getByText('运行中可写草稿，主动追加到当前轮次。', { exact: true }).count(), 1);
+  await active.page.getByRole('button', { name: '关闭会话详情', exact: true }).click();
   await active.input.fill(addition);
   for (const [width, height] of [[360, 768], [1013, 675], [1440, 900]]) {
     await active.page.setViewportSize({ width, height });
@@ -93,12 +92,16 @@ try {
   await stopping.page.getByRole('button', { name: '停止本轮', exact: true }).click();
   const stopPending = stopping.page.getByRole('button', { name: '正在停止', exact: true });
   await stopPending.waitFor();
+  const stoppingLabel = stopping.page.getByText('正在等待执行器确认停止', { exact: true });
+  await stopping.page.locator('form.workspace-conversation-compose').getByRole('status').filter({ has: stoppingLabel }).waitFor();
+  assert.equal(await stoppingLabel.count(), 1);
   assert.equal(await stopPending.isDisabled(), true);
   assert.equal(await stopping.append.count(), 0);
   assert.equal(await stopping.input.inputValue(), addition);
   assert.equal(await stopping.input.isEditable(), true);
   await stopping.page.evaluate(() => window.dispatchEvent(new Event('fixture-finish-stop')));
   await stopping.page.getByText('本轮已停止', { exact: true }).waitFor();
+  await stoppingLabel.waitFor({ state: 'hidden' });
   cases.push('cancel-acknowledgement-blocks-steering-while-native-turn-settles');
 
   const expired = await fixture('steer=1&steer-expired=1');
@@ -113,6 +116,9 @@ try {
   const uncertain = await fixture('steer=1&steer-uncertain=1');
   await uncertain.input.fill(addition); await uncertain.append.click();
   await uncertain.page.getByRole('button', { name: '核对投递', exact: true }).waitFor();
+  const deliveryLabel = uncertain.page.getByText('有一项投递待核对', { exact: true });
+  await uncertain.page.locator('form.workspace-conversation-compose').getByRole('status').filter({ has: deliveryLabel }).waitFor();
+  assert.equal(await deliveryLabel.count(), 1);
   assert.equal(await uncertain.input.inputValue(), addition);
   const pending = await uncertain.page.evaluate(() => JSON.parse(localStorage.getItem('workspace-conversation-pending.v1:fixture-project')));
   assert.equal(pending.operation, 'steer'); assert.equal(pending.expected_turn_id, (await calls(uncertain.page))[0].expected);
@@ -120,7 +126,9 @@ try {
   await uncertain.page.getByRole('button', { name: '核对投递', exact: true }).waitFor();
   assert.equal((await calls(uncertain.page)).length, 1);
   assert.equal(await uncertain.append.isDisabled(), true);
+  assert.equal(await uncertain.input.isDisabled(), true, 'an uncertain steer keeps the draft and blocks another submission');
   await uncertain.page.getByRole('button', { name: '停止本轮', exact: true }).click();
+  await uncertain.page.getByRole('button', { name: '核对投递', exact: true }).waitFor();
   await uncertain.page.getByRole('button', { name: '核对投递', exact: true }).click();
   await uncertain.page.getByText('已追加到原轮次。', { exact: true }).waitFor();
   assert.equal((await calls(uncertain.page)).length, 1);

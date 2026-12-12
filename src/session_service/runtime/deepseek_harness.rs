@@ -37,6 +37,8 @@ use std::{
 pub(crate) use crate::runtime::acp::deepseek_harness::PROVIDER;
 pub(crate) const EXECUTION_ACCESS: &str = "read_only";
 
+mod approvals;
+pub(crate) mod commands;
 #[cfg(test)]
 mod executor_binding_tests;
 #[cfg(test)]
@@ -81,6 +83,31 @@ const MAX_FRAME_BYTES: usize = 1024 * 1024;
 const MODEL_OPERATION_TIMEOUT: Duration = Duration::from_secs(90);
 const MODEL_CONTROLLER_TIMEOUT: Duration = Duration::from_secs(100);
 
+pub(crate) fn discover_models(
+    backend: Backend,
+    workspace: &str,
+    instance: Option<&str>,
+) -> Result<Value, String> {
+    let result = (|| {
+        let workspace_path = Path::new(workspace);
+        if !workspace_path.is_dir() {
+            return Err("SESSION_WORKSPACE_INVALID".into());
+        }
+        let installation = Installation::discover_instance(backend, instance)?;
+        let mut process = Process::connect_with_deadline(
+            &installation,
+            workspace_path,
+            Some(Instant::now() + OPENCODE_ADMISSION_TIMEOUT),
+            ExecutionAccess::ReadOnly,
+            None,
+            None,
+        )?;
+        let config = read_default_model_config(&mut process, workspace)?;
+        Ok(json!(model_options(&config, backend)))
+    })();
+    result.map_err(|error| backend.error(error))
+}
+
 fn controller_timeout(operation: &str) -> Duration {
     match operation {
         "settings" | "set_model" => MODEL_CONTROLLER_TIMEOUT,
@@ -98,6 +125,7 @@ pub(crate) struct Request {
     pub expected_turn_id: Option<String>,
     pub model_id: Option<String>,
     pub execution_access: Option<String>,
+    pub catalog_revision: Option<String>,
 }
 
 impl Request {
@@ -106,6 +134,9 @@ impl Request {
     }
 
     fn validate_access_for(&self, backend: Backend) -> Result<(), String> {
+        if self.operation != "command" && self.catalog_revision.is_some() {
+            return Err("SESSION_COMMAND_INVALID".into());
+        }
         if self.operation == "create" {
             backend.access(self.execution_access.as_deref())?;
         } else if self.execution_access.is_some() {
@@ -183,6 +214,20 @@ pub(crate) fn owner_available(backend: Backend, workspace: &str, session_id: &st
         .is_some_and(|instance| {
             controller::is_available(&controller_key(backend, &instance), workspace)
         })
+}
+
+pub(crate) fn question_control(workspace: &str, input: Value) -> Result<Value, String> {
+    let session = input["session_id"].as_str().ok_or("SESSION_NOT_FOUND")?;
+    let ledger = LocalRunLedger::open_default().map_err(|_| "SESSION_INTERACTION_EXPIRED")?;
+    let instance = recorded_instance(&ledger, Backend::OpenCode, workspace, session)?;
+    let owner = controller::existing(&controller_key(Backend::OpenCode, &instance), workspace)
+        .ok_or("SESSION_INTERACTION_EXPIRED")?;
+    let timeout = if input["operation"] == "question.list" {
+        Duration::from_millis(250)
+    } else {
+        Duration::from_secs(3)
+    };
+    owner.call_with_timeout(input, timeout)
 }
 
 fn call_inner(
@@ -277,6 +322,7 @@ pub(crate) fn read_settings_for(
             expected_turn_id: None,
             model_id: None,
             execution_access: None,
+            catalog_revision: None,
         },
     )
 }
@@ -284,20 +330,24 @@ pub(crate) fn read_settings_for(
 type Reply = mpsc::Sender<Result<(), String>>;
 type Control = mpsc::SyncSender<Reply>;
 
-struct ActiveTurn {
-    turn: String,
-    cancel: Control,
+enum ActiveSession {
+    ReadingCommands,
+    Turn {
+        turn: String,
+        cancel: Control,
+        approvals: Arc<Mutex<approvals::Approvals>>,
+    },
 }
 
 struct Owner {
     installation: Installation,
     workspace: String,
     ledger: LocalRunLedger,
-    active: Mutex<HashMap<String, ActiveTurn>>,
+    active: Mutex<HashMap<String, ActiveSession>>,
 }
 
 impl Owner {
-    fn active_now(&self) -> Result<MutexGuard<'_, HashMap<String, ActiveTurn>>, String> {
+    fn active_now(&self) -> Result<MutexGuard<'_, HashMap<String, ActiveSession>>, String> {
         self.active.try_lock().map_err(|error| match error {
             TryLockError::WouldBlock => "SESSION_BUSY".into(),
             TryLockError::Poisoned(_) => "DEEPSEEK_HARNESS_OWNER_UNAVAILABLE".into(),
@@ -354,6 +404,32 @@ impl Owner {
     }
 
     fn dispatch(self: &Arc<Self>, payload: Value) -> Result<Value, String> {
+        if matches!(
+            payload["operation"].as_str(),
+            Some("question.list" | "question.answer")
+        ) {
+            if self.installation.backend() != Backend::OpenCode {
+                return Err("SESSION_INTERACTION_UNAVAILABLE".into());
+            }
+            let control: approvals::Control =
+                serde_json::from_value(payload).map_err(|_| "SESSION_INTERACTION_INVALID")?;
+            self.binding(Some(&control.session_id))?;
+            let active = self.active_now()?;
+            let Some(ActiveSession::Turn {
+                turn, approvals, ..
+            }) = active.get(&control.session_id)
+            else {
+                return Err("SESSION_INTERACTION_EXPIRED".into());
+            };
+            if turn != &control.turn_id {
+                return Err("SESSION_INTERACTION_EXPIRED".into());
+            }
+            let result = approvals
+                .lock()
+                .map_err(|_| "SESSION_INTERACTION_EXPIRED")?
+                .control(&control, &self.workspace);
+            return result;
+        }
         let request: Request =
             serde_json::from_value(payload).map_err(|_| "DEEPSEEK_HARNESS_REQUEST_INVALID")?;
         request.validate_access_for(self.installation.backend())?;
@@ -371,6 +447,24 @@ impl Owner {
         let id = &session.session_id;
         match request.operation.as_str() {
             "preview" => Ok(json!(preview::snapshot(id))),
+            "commands" => {
+                {
+                    let mut active = self.active_now()?;
+                    if active.contains_key(id) || active.len() >= 8 {
+                        return Err("SESSION_COMMAND_BUSY".into());
+                    }
+                    active.insert(id.clone(), ActiveSession::ReadingCommands);
+                }
+                let result = (|| {
+                    let access = self.access(&session)?;
+                    let (mut process, _) = self.open_session(&session, access, None, true)?;
+                    Ok(json!(process.collect_commands()?))
+                })();
+                if let Ok(mut active) = self.active.lock() {
+                    active.remove(id);
+                }
+                result
+            }
             "settings" | "set_model" => {
                 // A model operation owns this gate for its complete native
                 // exchange. Do not queue a second request past its UI timeout.
@@ -424,7 +518,11 @@ impl Owner {
             }
             "reconcile" => {
                 let active = self.active_now()?;
-                let live = active.contains_key(id);
+                let live = match active.get(id) {
+                    Some(ActiveSession::Turn { .. }) => true,
+                    Some(ActiveSession::ReadingCommands) => return Err("SESSION_BUSY".into()),
+                    None => false,
+                };
                 let recovered = if live {
                     false
                 } else {
@@ -443,20 +541,21 @@ impl Owner {
                 let (send, receive) = mpsc::channel();
                 {
                     let active = self.active_now()?;
-                    let turn = active
-                        .get(id)
-                        .filter(|entry| entry.turn == expected)
-                        .ok_or("DEEPSEEK_HARNESS_TURN_NOT_OWNED")?;
-                    turn.cancel
-                        .try_send(send)
-                        .map_err(|_| "DEEPSEEK_HARNESS_STOP_UNAVAILABLE")?;
+                    match active.get(id) {
+                        Some(ActiveSession::Turn { turn, cancel, .. }) if turn == expected => {
+                            cancel
+                                .try_send(send)
+                                .map_err(|_| "DEEPSEEK_HARNESS_STOP_UNAVAILABLE")?
+                        }
+                        _ => return Err("DEEPSEEK_HARNESS_TURN_NOT_OWNED".into()),
+                    }
                 }
                 receive
                     .recv_timeout(CANCEL_TIMEOUT + CONNECT_TIMEOUT + Duration::from_secs(1))
                     .map_err(|_| "DEEPSEEK_HARNESS_STOP_UNCONFIRMED")??;
                 Ok(accepted(expected))
             }
-            "send" => self.start(session, request),
+            "send" | "command" => self.start(session, request),
             _ => Err("DEEPSEEK_HARNESS_REQUEST_INVALID".into()),
         }
     }
@@ -511,7 +610,7 @@ impl Owner {
                 .ok_or("DEEPSEEK_HARNESS_SESSION_INVALID")?;
             (id.to_owned(), made)
         };
-        ensure_native_mode(&mut process, &native_id, &config)?;
+        ensure_native_mode(&mut process, &native_id, config)?;
         if session_policy || backend.close_after_create() {
             process.close_session(&native_id)?;
         }
@@ -531,6 +630,16 @@ impl Owner {
             .request_id
             .filter(|id| native_item_id(id).is_some())
             .ok_or("DEEPSEEK_HARNESS_REQUEST_INVALID")?;
+        let revision = if request.operation == "command" {
+            Some(
+                request
+                    .catalog_revision
+                    .filter(|value| commands::valid_revision(value))
+                    .ok_or("SESSION_COMMAND_INVALID")?,
+            )
+        } else {
+            None
+        };
         let turn = format!(
             "{}-{:x}",
             self.installation.backend().namespace(),
@@ -538,10 +647,15 @@ impl Owner {
         );
         let (cancel, control) = mpsc::sync_channel(1);
         let (delivered, receipt) = mpsc::channel();
+        let approvals = Arc::new(Mutex::new(approvals::Approvals::default()));
         let (access, native_lease) = {
             let mut active = self.active_now()?;
-            if active.contains_key(&session.session_id) {
-                return Err("SESSION_BUSY".into());
+            if let Some(operation) = active.get(&session.session_id) {
+                return Err(match operation {
+                    ActiveSession::ReadingCommands => "SESSION_COMMAND_CATALOG_READING",
+                    ActiveSession::Turn { .. } => "SESSION_BUSY",
+                }
+                .into());
             }
             if active.len() >= 8 {
                 return Err("DEEPSEEK_HARNESS_OWNER_BUSY".into());
@@ -557,9 +671,10 @@ impl Owner {
             let native_lease = native_write_lease(Path::new(&self.workspace), &turn, access)?;
             active.insert(
                 session.session_id.clone(),
-                ActiveTurn {
+                ActiveSession::Turn {
                     turn: turn.clone(),
                     cancel,
+                    approvals: approvals.clone(),
                 },
             );
             (access, native_lease)
@@ -572,6 +687,9 @@ impl Owner {
                 &queued,
                 &request_id,
                 &content,
+                revision.as_deref(),
+                request.model_id.as_deref(),
+                &approvals,
                 control,
                 &delivered,
                 access,
@@ -647,17 +765,13 @@ impl Owner {
         Ok(true)
     }
 
-    fn run(
+    fn open_session(
         &self,
         session: &SessionRuntimeReference,
-        turn: &str,
-        request_id: &str,
-        content: &str,
-        controls: mpsc::Receiver<Reply>,
-        delivered: &Reply,
         access: ExecutionAccess,
         native_lease: Option<&crate::workspace_lease::RuntimeLeaseGuard>,
-    ) -> Result<(), String> {
+        track_commands: bool,
+    ) -> Result<(Process, Value), String> {
         let native = &session.provider_session_id;
         let expected = self.expected_executor(session)?;
         let workspace = Path::new(&self.workspace);
@@ -680,9 +794,57 @@ impl Owner {
             )?;
             launch.validate_file()?;
         }
+        if track_commands {
+            process.commands_session = Some((session.session_id.clone(), native.clone()));
+        }
         let resumed = process.resume(&self.workspace, native)?;
-        ensure_native_mode(&mut process, native, &resumed)?;
-        if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+        let config = ensure_native_mode(&mut process, native, resumed)?;
+        Ok((process, config))
+    }
+
+    fn run(
+        &self,
+        session: &SessionRuntimeReference,
+        turn: &str,
+        request_id: &str,
+        content: &str,
+        catalog_revision: Option<&str>,
+        model_id: Option<&str>,
+        approvals: &Mutex<approvals::Approvals>,
+        controls: mpsc::Receiver<Reply>,
+        delivered: &Reply,
+        access: ExecutionAccess,
+        native_lease: Option<&crate::workspace_lease::RuntimeLeaseGuard>,
+    ) -> Result<(), String> {
+        let native = &session.provider_session_id;
+        let (mut process, config) = self
+            .open_session(session, access, native_lease, catalog_revision.is_some())
+            .map_err(|error| {
+                if catalog_revision.is_some() {
+                    "SESSION_COMMAND_CATALOG_UNAVAILABLE".into()
+                } else {
+                    error
+                }
+            })?;
+        if let Some(model_id) = model_id {
+            select_turn_model(&mut process, native, &config, model_id)?;
+        }
+        let prompt_text = if let Some(revision) = catalog_revision {
+            let catalog = process
+                .collect_commands()
+                .map_err(|_| "SESSION_COMMAND_CATALOG_UNAVAILABLE")?;
+            commands::authorize(&catalog, content, revision)?;
+            content.into()
+        } else {
+            commands::message_prompt(content)
+        };
+        if process
+            .deadline
+            .is_some_and(|deadline| Instant::now() >= deadline)
+        {
+            if catalog_revision.is_some() {
+                return Err("SESSION_COMMAND_CATALOG_UNAVAILABLE".into());
+            }
             return Err("DEEPSEEK_HARNESS_RPC_TIMEOUT".into());
         }
         process.deadline = None;
@@ -709,13 +871,13 @@ impl Owner {
         process.permission_session = Some(native.clone());
         let prompt = process.request(
             "session/prompt",
-            json!({"sessionId":native,"prompt":[{"type":"text","text":content}]}),
+            json!({"sessionId":native,"prompt":[{"type":"text","text":prompt_text}]}),
         )?;
         let _ = delivered.send(Ok(()));
         let deadline = Instant::now() + PROMPT_TIMEOUT;
         let mut cancel = None;
         let mut message = AssistantMessage::default();
-        let status = loop {
+        let (status, native_error_code) = loop {
             if Instant::now() >= deadline {
                 return Err("DEEPSEEK_HARNESS_TURN_TIMEOUT".into());
             }
@@ -735,11 +897,18 @@ impl Owner {
                     cancel = Some((reply, Instant::now() + CANCEL_TIMEOUT));
                 }
             }
+            let decisions = approvals
+                .lock()
+                .map_err(|_| "SESSION_INTERACTION_UNAVAILABLE")?
+                .drain(cancel.is_some());
+            for decision in decisions {
+                process.write(decision)?;
+            }
             let Some(row) = process.next(Duration::from_millis(75))? else {
                 continue;
             };
             if row["id"].as_u64() == Some(prompt) && row.get("method").is_none() {
-                break turn_result(&row);
+                break (turn_result(&row), row["error"]["code"].as_i64());
             }
             if row["method"] == "session/update" && row["params"]["sessionId"] == *native {
                 let update = &row["params"]["update"];
@@ -758,6 +927,20 @@ impl Owner {
                     self.settle_message(session, turn, &mut message)?;
                     self.record(session, turn, kind, id, payload)?;
                 }
+            } else if process.backend == Backend::OpenCode
+                && row["method"] == "session/request_permission"
+            {
+                let waiting = access == ExecutionAccess::FullAccess
+                    && cancel.is_none()
+                    && approvals
+                        .lock()
+                        .map_err(|_| "SESSION_INTERACTION_UNAVAILABLE")?
+                        .receive(&row, native);
+                if waiting {
+                    crate::session_service::changes::notify(&session.session_id);
+                } else if let Some(id) = row.get("id") {
+                    process.write(json!({"jsonrpc":"2.0","id":id,"result":{"outcome":{"outcome":"cancelled"}}}))?;
+                }
             } else {
                 process.reject_request(&row)?;
             }
@@ -771,7 +954,11 @@ impl Owner {
         self.ledger
             .set_session_stream_state(&session.session_id, "stopped")
             .map_err(|_| "DEEPSEEK_HARNESS_LEDGER_UNAVAILABLE")?;
-        self.record(session, turn, status.0, turn, json!({"outcome":status.1}))?;
+        let mut outcome = json!({"outcome":status.1});
+        if let Some(code) = native_error_code {
+            outcome["native_error_code"] = json!(code);
+        }
+        self.record(session, turn, status.0, turn, outcome)?;
         if let Some((reply, _)) = cancel {
             let _ = reply.send(if status.0 == "turn.canceled" {
                 Ok(())
@@ -901,13 +1088,13 @@ trait ModelConnection {
 fn ensure_native_mode(
     process: &mut impl ModelConnection,
     session_id: &str,
-    config: &Value,
-) -> Result<(), String> {
+    config: Value,
+) -> Result<Value, String> {
     if process.backend() != Backend::OpenCode {
-        return Ok(());
+        return Ok(config);
     }
-    if crate::runtime::acp::managed::opencode_build_mode(config)? {
-        return Ok(());
+    if crate::runtime::acp::managed::opencode_build_mode(&config)? {
+        return Ok(config);
     }
     let changed = process.model_rpc(
         "session/set_config_option",
@@ -915,6 +1102,32 @@ fn ensure_native_mode(
     )?;
     if !crate::runtime::acp::managed::opencode_build_mode(&changed).unwrap_or(false) {
         return Err("OPENCODE_NATIVE_MODE_UNCONFIRMED".into());
+    }
+    Ok(changed)
+}
+
+fn select_turn_model(
+    process: &mut impl ModelConnection,
+    session_id: &str,
+    config: &Value,
+    model: &str,
+) -> Result<(), String> {
+    if !model_options(config, process.backend())
+        .iter()
+        .any(|row| row["id"] == model)
+    {
+        return Err("SESSION_MODEL_UNAVAILABLE".into());
+    }
+    // Apply the durable choice to the actual prompt dispatch connection.
+    // An earlier resume may report the model but still use its default route.
+    let changed = process
+        .model_rpc(
+            "session/set_config_option",
+            json!({"sessionId":session_id,"configId":"model","value":model}),
+        )
+        .map_err(|_| "SESSION_TURN_MODEL_UNCONFIRMED")?;
+    if model_option(&changed).and_then(|entry| entry["currentValue"].as_str()) != Some(model) {
+        return Err("SESSION_TURN_MODEL_UNCONFIRMED".into());
     }
     Ok(())
 }
@@ -954,12 +1167,7 @@ fn inspect_model_settings(
             }
         }
         process.model_rpc("session/close", json!({"sessionId":session_id}))?;
-        let default = process.model_rpc("session/new", json!({"cwd":workspace,"mcpServers":[]}))?;
-        let default_id = default["sessionId"]
-            .as_str()
-            .and_then(native_item_id)
-            .ok_or("DEEPSEEK_HARNESS_SESSION_INVALID")?;
-        process.model_rpc("session/close", json!({"sessionId":default_id}))?;
+        let default = read_default_model_config(process, workspace)?;
         Ok(model_settings_for(&current, &default, backend))
     })();
     if setter_attempted {
@@ -967,6 +1175,19 @@ fn inspect_model_settings(
     } else {
         result
     }
+}
+
+fn read_default_model_config(
+    process: &mut impl ModelConnection,
+    workspace: &str,
+) -> Result<Value, String> {
+    let config = process.model_rpc("session/new", json!({"cwd":workspace,"mcpServers":[]}))?;
+    let id = config["sessionId"]
+        .as_str()
+        .and_then(native_item_id)
+        .ok_or("DEEPSEEK_HARNESS_SESSION_INVALID")?;
+    process.model_rpc("session/close", json!({"sessionId":id}))?;
+    Ok(config)
 }
 
 fn model_options(config: &Value, backend: Backend) -> Vec<Value> {
@@ -1073,6 +1294,8 @@ struct Process {
     executor: Option<SessionExecutorBinding>,
     access: ExecutionAccess,
     permission_session: Option<String>,
+    commands_session: Option<(String, String)>,
+    commands: Vec<commands::Command>,
     child: Child,
     tree: OwnedTree,
     input: Option<ChildStdin>,
@@ -1176,6 +1399,8 @@ impl Process {
             executor: None,
             access,
             permission_session: None,
+            commands_session: None,
+            commands: Vec::new(),
             child,
             tree,
             input: Some(input),
@@ -1272,9 +1497,34 @@ impl Process {
                     .cloned()
                     .ok_or_else(|| "DEEPSEEK_HARNESS_ACP_REJECTED".into());
             }
-            self.reject_request(&row)?;
+            self.observe_or_reject(&row)?;
         }
         Err("DEEPSEEK_HARNESS_RPC_TIMEOUT".into())
+    }
+
+    fn collect_commands(&mut self) -> Result<Vec<commands::Command>, String> {
+        // ACP sends the catalog as a notification, which can follow the resume reply.
+        let until = Instant::now() + Duration::from_millis(400);
+        let until = until.min(self.deadline.unwrap_or(until));
+        while let Some(remaining) = until.checked_duration_since(Instant::now()) {
+            let Some(row) = self.next(remaining)? else {
+                break;
+            };
+            self.observe_or_reject(&row)?;
+        }
+        Ok(std::mem::take(&mut self.commands))
+    }
+
+    fn observe_or_reject(&mut self, row: &Value) -> Result<(), String> {
+        if let Some(commands) = self
+            .commands_session
+            .as_ref()
+            .and_then(|(managed, native)| commands::update(row, managed, native))
+        {
+            self.commands = commands;
+            return Ok(());
+        }
+        self.reject_request(row)
     }
 
     fn reject_request(&mut self, row: &Value) -> Result<(), String> {
@@ -1528,6 +1778,8 @@ mod tests {
             executor: None,
             access: ExecutionAccess::ReadOnly,
             permission_session: None,
+            commands_session: None,
+            commands: Vec::new(),
             child,
             tree,
             input,
@@ -1674,6 +1926,8 @@ mod tests {
             executor: None,
             access: ExecutionAccess::ReadOnly,
             permission_session: None,
+            commands_session: None,
+            commands: Vec::new(),
             child,
             tree,
             input,
@@ -1791,6 +2045,31 @@ mod tests {
         assert_eq!(settings["can_change_model"], true);
         assert!(!settings.to_string().contains("never-project"));
         assert!(!settings.to_string().contains("private"));
+    }
+
+    #[test]
+    fn model_catalog_reads_native_options_and_closes_its_temporary_session() {
+        let native_id = r#"["deepseek-account","deepseek-flash"]"#;
+        let config = json!({
+            "sessionId": "temporary",
+            "configOptions": [{
+                "id": "model",
+                "category": "model",
+                "type": "select",
+                "currentValue": native_id,
+                "options": [{"value": native_id, "name": "DeepSeek Flash", "secret": "never-project"}]
+            }]
+        });
+        let mut fixture = ModelFixture {
+            replies: [Ok(config), Ok(json!({}))].into(),
+            methods: vec![],
+        };
+        let read = read_default_model_config(&mut fixture, "workspace").unwrap();
+        let options = model_options(&read, Backend::Harness);
+        assert_eq!(options[0]["id"], native_id);
+        assert_eq!(options[0]["label"], "DeepSeek Flash");
+        assert!(!options[0].to_string().contains("never-project"));
+        assert_eq!(fixture.methods, vec!["session/new", "session/close"]);
     }
 
     #[test]
@@ -1945,16 +2224,16 @@ mod tests {
         let build = json!({"configOptions":[{"id":"mode","currentValue":"build","options":[{"value":"build"}]}]});
         let plan = json!({"configOptions":[{"id":"mode","currentValue":"plan","options":[{"value":"build"}]}]});
         fixture.0.replies.push_back(Ok(build.clone()));
-        ensure_native_mode(&mut fixture, "native-session", &plan).unwrap();
+        ensure_native_mode(&mut fixture, "native-session", plan).unwrap();
         assert_eq!(
             fixture.0.methods.last().unwrap(),
             "session/set_config_option"
         );
         let calls = fixture.0.methods.len();
-        ensure_native_mode(&mut fixture, "native-session", &build).unwrap();
+        ensure_native_mode(&mut fixture, "native-session", build).unwrap();
         assert_eq!(fixture.0.methods.len(), calls);
         assert_eq!(
-            ensure_native_mode(&mut fixture, "native-session", &Value::Null).unwrap_err(),
+            ensure_native_mode(&mut fixture, "native-session", Value::Null).unwrap_err(),
             "OPENCODE_NATIVE_MODE_UNAVAILABLE"
         );
         assert_eq!(fixture.0.methods.len(), calls);
