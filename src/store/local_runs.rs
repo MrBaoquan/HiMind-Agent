@@ -49,7 +49,9 @@ fn unmatched_mission_delivery_start<'a>(
 #[cfg_attr(not(test), allow(dead_code))]
 pub(crate) mod mission_proposals;
 mod session_checkpoints;
+mod session_history_revert;
 mod session_requests;
+mod session_side_chats;
 pub(crate) use session_requests::SessionRequestRecord;
 pub(crate) mod channel_bindings;
 #[cfg(test)]
@@ -58,6 +60,7 @@ pub(crate) mod channel_records;
 pub(crate) mod channel_session_profiles;
 pub(crate) mod channel_work_queue;
 pub(crate) mod channel_workspace_grants;
+pub(crate) mod managed_session_inbox;
 mod personal_chat_selection;
 #[cfg(windows)]
 pub(crate) mod personal_index_files_reply;
@@ -75,6 +78,7 @@ pub(crate) mod personal_turn_control;
 pub(crate) mod personal_turn_control_reply;
 pub(crate) mod personal_workspace_check;
 mod session_catalog;
+mod session_catalog_snapshot;
 mod session_events;
 #[cfg(test)]
 mod session_execution_access_tests;
@@ -82,7 +86,10 @@ mod session_execution_access_tests;
 pub(crate) mod session_executor;
 #[cfg(test)]
 mod session_executor_tests;
+mod session_request_results;
+mod session_result_catalog;
 mod session_window;
+mod session_work_catalog;
 pub(crate) mod weixin_interrupt_grants;
 pub(crate) mod weixin_provisioning;
 pub(crate) mod weixin_respond_grants;
@@ -91,7 +98,7 @@ mod workflow_executor;
 mod workflow_executor_tests;
 
 pub(crate) const LOCAL_RUN_DB_FILE: &str = "local-runs.sqlite3";
-const SCHEMA_VERSION: i64 = 19;
+const SCHEMA_VERSION: i64 = 20;
 const DEFAULT_BUSY_TIMEOUT: Duration = Duration::from_secs(30);
 /// Workflow steps may block in a long model call without touching SQLite for
 /// several minutes. Keep a generous lease TTL; the renewal thread refreshes it
@@ -2111,6 +2118,28 @@ fn initialize_schema(connection: &Connection) -> Result<(), Box<dyn Error>> {
          CREATE TABLE IF NOT EXISTS managed_session_deletions(
             session_id TEXT PRIMARY KEY REFERENCES managed_sessions(session_id) ON DELETE CASCADE
          );
+         CREATE TABLE IF NOT EXISTS managed_session_side_chats(
+            session_id TEXT PRIMARY KEY REFERENCES managed_sessions(session_id) ON DELETE CASCADE,
+            source_id TEXT NOT NULL REFERENCES managed_sessions(session_id),
+            inherited_turns TEXT NOT NULL
+         );
+         CREATE INDEX IF NOT EXISTS idx_managed_side_chats_source ON managed_session_side_chats(source_id);
+         CREATE TABLE IF NOT EXISTS managed_session_branches(
+            session_id TEXT PRIMARY KEY REFERENCES managed_sessions(session_id) ON DELETE CASCADE,
+            source_id TEXT NOT NULL REFERENCES managed_sessions(session_id),
+            boundary_turn TEXT NOT NULL
+         );
+         CREATE INDEX IF NOT EXISTS idx_managed_branches_source ON managed_session_branches(source_id);
+         CREATE TABLE IF NOT EXISTS managed_session_history_revert(
+            session_id TEXT PRIMARY KEY REFERENCES managed_sessions(session_id) ON DELETE CASCADE,
+            request_id TEXT NOT NULL UNIQUE
+         );
+         CREATE TABLE IF NOT EXISTS managed_session_reverted_turns(
+            session_id TEXT NOT NULL REFERENCES managed_sessions(session_id) ON DELETE CASCADE,
+            turn_id TEXT NOT NULL,
+            request_id TEXT NOT NULL,
+            PRIMARY KEY(session_id,turn_id)
+         );
          CREATE TABLE IF NOT EXISTS managed_session_events(
             session_id TEXT NOT NULL REFERENCES managed_sessions(session_id) ON DELETE CASCADE,
             sequence INTEGER NOT NULL,
@@ -2208,6 +2237,7 @@ fn initialize_schema(connection: &Connection) -> Result<(), Box<dyn Error>> {
     channel_session_profiles::migrate(&transaction)?;
     weixin_provisioning::migrate(&transaction)?;
     channel_work_queue::migrate(&transaction)?;
+    managed_session_inbox::migrate(&transaction)?;
     channel_workspace_grants::migrate(&transaction)?;
     personal_mission_request_store::migrate(&transaction)?;
     personal_mission_query::migrate(&transaction)?;

@@ -56,8 +56,8 @@ try {
     assert.equal(await help.getAttribute('aria-current'), 'page');
     assert.equal(await tasks.getAttribute('aria-current'), null);
     await tasks.click();
-    await page.getByRole('heading', { name: 'tasks', exact: true }).waitFor();
-    assert.equal(await tasks.getAttribute('aria-current'), 'page');
+    await page.getByRole('heading', { name: 'work', exact: true }).waitFor();
+    assert.equal(await tasks.getAttribute('aria-current'), null, 'execution shortcut opens a filtered collection rather than selecting a primary page');
     await tasks.press('Tab');
     assert.equal(await help.evaluate(element => document.activeElement === element), true);
     assert.equal(await help.evaluate(element => getComputedStyle(element).outlineStyle), 'solid');
@@ -68,7 +68,8 @@ try {
     await help.click();
     assert.equal(await page.getByRole('menu').count(), 0);
     await page.emulateMedia({ reducedMotion: 'reduce' });
-    assert.equal(await tasks.locator('.busy-indicator').evaluate(element => getComputedStyle(element).animationName), 'none');
+    assert.equal(await tasks.locator('.busy-indicator').evaluate(element => getComputedStyle(element).animationName), 'spin',
+      'the shared busy indicator remains animated with reduced motion');
     await page.getByRole('button', { name: '结束任务', exact: true }).click();
     await page.waitForFunction(() => !document.querySelector('.app-status-chip.running'));
     assert.equal(await tasks.locator('.busy-indicator').count(), 0);

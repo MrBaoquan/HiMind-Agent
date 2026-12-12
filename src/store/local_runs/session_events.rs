@@ -9,6 +9,33 @@ pub(crate) struct ManagedHistoryEntry {
 }
 
 impl LocalRunLedger {
+    pub(crate) fn latest_session_context_usage(
+        &self,
+        reference: &crate::session_service::runtime::control::SessionRuntimeReference,
+    ) -> Result<Option<Value>, Box<dyn Error>> {
+        use crate::session_service::runtime::codex_events::CONTEXT_USAGE_EVENT;
+        let payload: Option<String> = self
+            .connection()?
+            .query_row(
+                "SELECT payload_json FROM managed_session_events WHERE session_id=?1
+             AND json_extract(payload_json,'$.event_type')=?2
+             ORDER BY sequence DESC LIMIT 1",
+                params![reference.session_id, CONTEXT_USAGE_EVENT],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let Some(payload) = payload else {
+            return Ok(None);
+        };
+        let event: SessionRuntimeEvent = serde_json::from_str(&payload)?;
+        if event.runtime_provider != reference.runtime_provider
+            || event.provider_session_id != reference.provider_session_id
+        {
+            return Ok(None);
+        }
+        Ok(Some(event.payload))
+    }
+
     pub(crate) fn failed_request_message(
         &self,
         reference: &crate::session_service::runtime::control::SessionRuntimeReference,
@@ -379,6 +406,9 @@ impl LocalRunLedger {
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let record = Self::append_session_event_in(&transaction, event)?;
         transaction.commit()?;
+        if let Some(record) = &record {
+            crate::session_service::changes::notify(&record.session_id);
+        }
         Ok(record)
     }
 

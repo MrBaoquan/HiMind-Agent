@@ -77,7 +77,7 @@ try {
     return {
       viewport: { width: innerWidth, height: innerHeight, documentWidth: document.documentElement.scrollWidth, bodyWidth: document.body.scrollWidth },
       theme: { className: document.documentElement.className, dataTheme: document.documentElement.dataset.theme },
-      header: rect('.workspace-conversations-toolbar'), sidebar: rect('.workspace-conversations-list'),
+      header: rect('.conversation-reading-header'), sidebar: rect('.workspace-conversations-list'),
       transcript: rect('.workspace-conversation-transcript'), composer: rect('.workspace-conversation-composer-card'),
       input: rect('.workspace-conversation-compose textarea'), action: rect('.workspace-conversation-send-action'),
       attachment: rect('[aria-label="添加附件"]'), thumbnail: rect('.workspace-conversation-thumbnail img'),
@@ -93,7 +93,7 @@ try {
     if (requireAttachment) assert.ok(measured.attachment?.hit, `${name}: attachment action is reachable`);
     assert.ok(measured.viewport.documentWidth <= measured.viewport.width, `${name}: no document horizontal overflow`);
     assert.ok(measured.viewport.bodyWidth <= measured.viewport.width, `${name}: no body horizontal overflow`);
-    assert.equal(measured.composer.radius, '24px', `${name}: composer radius`);
+    assert.equal(measured.composer.radius, '16px', `${name}: composer radius`);
     assert.equal(measured.composer.borderWidth, '1px', `${name}: composer border`);
     assert.equal(measured.action.width, 40, `${name}: action width`);
     assert.equal(measured.action.height, 40, `${name}: action height`);

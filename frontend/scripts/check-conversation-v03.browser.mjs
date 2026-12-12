@@ -5,6 +5,7 @@ import { fileURLToPath } from 'node:url';
 import react from '@vitejs/plugin-react';
 import { chromium } from 'playwright';
 import { createServer } from 'vite';
+import { sessionAction, sessionDetails, showSessionDetails, waitForSessionFocus } from './fixtures/conversation-controls.mjs';
 
 const root = fileURLToPath(new URL('../', import.meta.url));
 const evidence = process.env.CONVERSATION_V03_EVIDENCE || resolve(root, '../target/conversation-v03-browser');
@@ -45,11 +46,10 @@ const send = page => page.getByRole('button', { name: '发送', exact: true });
 const stop = page => page.getByRole('button', { name: '停止本轮', exact: true });
 const thumb = page => page.locator('.workspace-conversation-thumbnail img');
 const history = page => page.locator('.conversation-history-toggle');
-const settings = page => page.getByRole('button', { name: '会话设置', exact: true });
-const settingsPanel = page => page.getByRole('region', { name: '会话设置', exact: true });
+const settingsPanel = sessionDetails;
 const themeValues = {
-  light: { background: 'rgb(254, 254, 255)', history: 'rgb(245, 245, 248)', text: 'rgb(25, 25, 33)', border: 'rgb(231, 230, 237)', accent: 'rgb(83, 57, 232)' },
-  dark: { background: 'rgb(23, 23, 27)', history: 'rgb(30, 30, 36)', text: 'rgb(242, 241, 247)', border: 'rgb(52, 51, 60)', accent: 'rgb(184, 169, 255)' },
+  light: { background: 'rgb(254, 254, 255)', history: 'rgb(247, 247, 248)', text: 'rgb(25, 25, 33)', composerBorder: 'rgb(221, 221, 227)', accent: 'rgb(83, 57, 232)' },
+  dark: { background: 'rgb(23, 23, 27)', history: 'rgb(32, 32, 36)', text: 'rgb(242, 241, 247)', composerBorder: 'rgb(72, 72, 81)', accent: 'rgb(184, 169, 255)' },
 };
 
 function usePage(context) {
@@ -143,13 +143,13 @@ function assertGeometry(measured, theme, state) {
   assert.equal(page.background, palette.background, 'page background: ' + label);
   if (sidebar) assert.equal(sidebar.background, palette.history, 'history background: ' + label);
   assert.equal(input.color, palette.text, 'input text color: ' + label);
-  assert.equal(input.fontSize, '16px', 'input type scale: ' + label);
-  assert.equal(composer.radius, '24px', 'composer curvature: ' + label);
+  assert.equal(input.fontSize, '14px', 'input type scale: ' + label);
+  assert.equal(composer.radius, '16px', 'composer curvature follows the HiMind prototype: ' + label);
   assert.equal(composer.borderWidth, '1px', 'composer border width: ' + label);
-  assert.equal(composer.border, palette.border, 'composer border color: ' + label);
-  assert.equal(action.width, 40, 'action width: ' + label);
-  assert.equal(action.height, 40, 'action height: ' + label);
-  assert.ok(action.radius === '50%' || parseFloat(action.radius) >= 20, 'round action: ' + label);
+  assert.equal(composer.border, palette.composerBorder, 'composer border color: ' + label);
+  assert.equal(action.width, 32, 'action width: ' + label);
+  assert.equal(action.height, 32, 'action height: ' + label);
+  assert.ok(action.radius === '50%' || parseFloat(action.radius) >= 16, 'round action: ' + label);
   assert.ok(action.x - composer.x > composer.width / 2, 'action is in the lower right: ' + label);
   assert.ok(action.y >= input.bottom - 1, 'action is below the draft: ' + label);
   if (attachment) assert.ok(attachment.x - composer.x < 28 && attachment.bottom >= action.y + 30, 'attachment is in the lower left: ' + label);
@@ -246,10 +246,9 @@ async function openThread(page, title) {
 }
 
 async function openSettings(page) {
-  await settings(page).press('Enter');
-  await settingsPanel(page).getByRole('heading', { name: '会话设置', exact: true }).waitFor();
+  await showSessionDetails(page);
+  await settingsPanel(page).getByRole('heading', { name: '会话详情', exact: true }).waitFor();
   await settingsPanel(page).getByText(/existing-codex-model/).waitFor();
-  assert.equal(await page.locator('.conversation-settings-toggle').getAttribute('aria-expanded'), 'true');
   const capability = settingsPanel(page).locator('details').filter({ has: page.getByText('详细能力', { exact: true }) });
   assert.equal(await capability.getAttribute('open'), null, 'long capability details start folded');
   assert.equal(await settingsPanel(page).locator('details[aria-label="执行器实例记录"]').getAttribute('open'), null, 'instance details start folded');
@@ -428,8 +427,8 @@ try {
           await page.screenshot({ path: resolve(evidence, 'history-metadata-' + theme + '-' + width + '.png'), animations: 'disabled' });
           const measured = await page.locator('.workspace-conversations-list').evaluate(node => ({
             clientWidth: node.clientWidth, scrollWidth: node.scrollWidth, clientHeight: node.clientHeight, scrollHeight: node.scrollHeight,
-            rows: [...node.querySelectorAll(':scope > button')].map(button => {
-              const metadata = button.querySelector(':scope > span');
+            rows: [...node.querySelectorAll('.conversation-session-link')].map(button => {
+              const metadata = button.querySelector('.sr-only');
               return { buttonRight: button.getBoundingClientRect().right, metadataRight: metadata.getBoundingClientRect().right, provider: metadata.textContent };
             }),
           }));
@@ -448,14 +447,11 @@ try {
       try {
         const page = await usePage(context);
         await openFixture(page, url);
-        const menu = page.locator('.workspace-conversation-menu');
-        await menu.locator('summary').click();
-        await page.getByRole('button', { name: '重命名', exact: true }).click();
+        await (await sessionAction(page, '重命名')).click();
         const longTitle = 'Native permission acceptance R166. Use only this disposable acceptance sample and the exact new marker files';
         await page.getByRole('textbox', { name: '会话标题', exact: true }).fill(longTitle);
         await page.getByRole('button', { name: '保存标题', exact: true }).click();
         await page.getByRole('textbox', { name: '会话标题', exact: true }).waitFor({ state: 'hidden' });
-        if (await menu.getAttribute('open') !== null) await menu.locator('summary').click();
         for (const width of [1024, 900, 800, 768, 720, 640, 560, 420]) {
           await page.setViewportSize({ width, height: 900 });
           await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(() => requestAnimationFrame(resolve)))));
@@ -490,7 +486,7 @@ try {
         await screenshot(page, theme, 'settings', width === 1440 ? 'desktop' : width === 360 ? 'narrow' : undefined);
         await page.keyboard.press('Escape');
         await settingsPanel(page).waitFor({ state: 'hidden' });
-        assert.ok(await settings(page).evaluate(element => element === document.activeElement), 'settings Escape restores focus');
+        await waitForSessionFocus(page);
 
         if (width === 1440 || width === 360) {
           await message(page).fill(pastedDraft);

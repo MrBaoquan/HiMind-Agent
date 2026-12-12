@@ -68,8 +68,9 @@ export function opencodeAccessScope(access: string | undefined) {
     : '尚未确认工具权限。';
 }
 
-export function ManagedConversationSettings({ id, headingId, session, capabilities, executor, onClose }: {
-  id: string; headingId: string; session: ManagedSession; capabilities?: ManagedStatus['runtime_capabilities']; executor?: ManagedExecutorRecord; onClose: () => void;
+export function ManagedConversationSettings({ id, headingId, session, capabilities, executor, onModelApplied, onClose }: {
+  id: string; headingId: string; session: ManagedSession; capabilities?: ManagedStatus['runtime_capabilities']; executor?: ManagedExecutorRecord;
+  onModelApplied?: (settings: ManagedSettings) => void; onClose: () => void;
 }) {
   const [settings, setSettings] = useState<ManagedSettings | null>(null);
   const [loading, setLoading] = useState(true);
@@ -169,6 +170,7 @@ export function ManagedConversationSettings({ id, headingId, session, capabiliti
       if (value.session_id !== session.session_id || value.runtime_provider !== session.runtime_provider
         || value.current_model_id !== requestedModel || value.state === 'unavailable') throw new Error('Model selection was not confirmed');
       setSettings(value);
+      onModelApplied?.(value);
       setModelNotice('模型已应用');
     } catch {
       if (requestVersion.current === version) setModelIssue('未能确认模型已更新，当前选择已保留。请刷新设置核对后再试。');
@@ -178,11 +180,11 @@ export function ManagedConversationSettings({ id, headingId, session, capabiliti
   }
   return <section id={id} className="workspace-conversation-settings" aria-labelledby={headingId}>
     <header className="workspace-conversation-settings-toolbar">
-      <h3 id={headingId} ref={heading} tabIndex={-1} data-initial-focus>会话设置</h3>
+      <h3 id={headingId} ref={heading} tabIndex={-1} data-initial-focus>会话详情</h3>
       <div className="workspace-conversation-settings-actions">
         {!retired ? <button type="button" className="btn btn-icon" aria-label="刷新设置" title="刷新设置"
           disabled={loading || savingModel} onClick={() => setRefresh(value => value + 1)}><RefreshCw size={15} aria-hidden="true" /></button> : null}
-        <button type="button" className="btn btn-icon" aria-label="关闭会话设置" title="关闭会话设置"
+        <button type="button" className="btn btn-icon" aria-label="关闭会话详情" title="关闭会话详情"
           onClick={onClose}><X size={17} aria-hidden="true" /></button>
       </div>
     </header>
@@ -252,7 +254,10 @@ export function ManagedConversationSettings({ id, headingId, session, capabiliti
               : opencode ? <li>仅处理本轮会话权限请求，不处理协作提问。</li>
               : codex ? <li>原生审批请求会被拒绝。此处无法回应协作提问。</li>
               : <li>此处无法处理原生工具审批或协作提问。</li>}
-            <li>运行中可写草稿，不能排队或追加给当前轮次。</li>
+            <li>{codex && capabilities?.supports_turn_steer
+              ? '运行中可写草稿，主动追加到当前轮次。'
+              : '运行中可写草稿，完成后发送。'}</li>
+            {capabilities?.supports_message_queue === false ? <li>当前连接未启用消息排队。</li> : null}
             <li>可将文字交接为同项目的另一条对话草稿。</li>
             {codex ? <li>模型配置由 Codex 报告，不代表每轮实际调用。</li> : null}
           </ul>

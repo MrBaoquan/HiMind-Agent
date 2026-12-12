@@ -1,5 +1,8 @@
 import type { AgentActivityItem, MissionView, WorkflowCenterSnapshot } from '../services/agentApi';
-import { missionActionActor, missionDeliveryUncertain, missionResumeAction, missionRunningVerifications, missionNextAction, missionStalled, missionWait } from './missionView.ts';
+import { missionActionActor, missionDeliveryUncertain, missionResumeAction, missionRunningTasks, missionRunningVerifications, missionTaskActivity, missionNextAction, missionStalled, missionWait } from './missionView.ts';
+import { workTimestamp } from '../work/timestamp.ts';
+import { workLifecycle, type WorkLifecycle } from '../work/lifecycle.ts';
+import { activitySelectionKey } from '../work/dashboardHistory.ts';
 
 export const ENDED_STATUSES = new Set(['completed', 'succeeded', 'success', 'done', 'finished', 'failed', 'canceled', 'cancelled']);
 export type MissionTodo = { id: string; missionId: string; title: string; action: string; kind: 'assignment' | 'plan' | 'confirmation' | 'attention' | 'budget' | 'environment' | 'verification_resume'; cursor?: number; reason?: string; actor?: string };
@@ -28,6 +31,8 @@ export function executionTodoId(runId: string, stepId: string, kind: string) {
 }
 export function workflowNeedsUser(item: WorkflowCenterSnapshot['runs'][number]) {
   if (item.run.status !== 'waiting') return false;
+  const request = item.interaction_request;
+  if (request && (request.status !== 'pending' || !request.id || request.run_id !== item.run.run_id || request.step_id !== item.run.current_step_id)) return false;
   return ['approval', 'feedback', 'form', 'evidence'].includes(item.interaction_request?.kind || item.waiting_kind);
 }
 export function workflowWaitingNotification(item: WorkflowCenterSnapshot['runs'][number]) {
@@ -52,6 +57,18 @@ export function workspaceKey(value: string) {
 export type TaskProjection = { id: string; kind: 'mission' | 'activity'; mission?: MissionView; activity?: AgentActivityItem;
   title: string; workspace: string; client: string; method: string; trigger: string; status: string;
   updatedAt: string; needsUser: boolean; ended: boolean; search: string };
+export function taskLifecycle(row: TaskProjection, activities: AgentActivityItem[] = []): WorkLifecycle {
+  const mission = row.mission;
+  if (!mission) return row.status === 'pending' ? 'queued' : workLifecycle(row.status);
+  if (ENDED_STATUSES.has(mission.status)) return 'ended';
+  if (mission.status === 'active' || mission.status === 'waiting') {
+    if (missionRunningTasks(mission, activities).length || missionRunningVerifications(mission, activities).length) return 'running';
+    if (mission.status === 'waiting' || missionWait(mission) || mission.tasks.some(task => task.status === 'awaiting_verification' || missionTaskActivity(mission, task, activities)?.status === 'waiting')) return 'waiting';
+    if (mission.tasks.some(task => task.status === 'ready')) return 'ready';
+    return 'unknown';
+  }
+  return workLifecycle(mission.status);
+}
 export function projectTasks(missions: MissionView[], activities: AgentActivityItem[], statusActivities: AgentActivityItem[] = activities) {
   const missionIds = new Set(missions.map(m => m.mission_id));
   const byRun = new Map(activities.filter(a => a.workflow_run_id).map(a => [a.workflow_run_id!, a]));
@@ -84,7 +101,7 @@ export function projectTasks(missions: MissionView[], activities: AgentActivityI
       method: '协作任务', trigger: m.handoff?.source_client === 'agent-ui' ? 'Agent 中创建' : m.handoff ? '会话交接' : '', status: m.status, updatedAt: m.updated_at,
       needsUser: !ENDED_STATUSES.has(m.status) && (missionStalled(m) || Boolean(missionTodo(m, statusActivities)) || (related.get('mission:'+m.mission_id) || []).some(activityNeedsUser)), ended: ENDED_STATUSES.has(m.status),
       search: [m.mission_id, m.title, m.objective, m.workspace.root, m.handoff?.source_client, m.handoff?.context_summary].join(' ') })),
-    ...top.map(a => ({ id: 'activity:' + a.id, kind: 'activity' as const, activity: a, title: a.title,
+    ...top.map(a => ({ id: activitySelectionKey(a), kind: 'activity' as const, activity: a, title: a.title,
       workspace: a.workspace_root || '', client: clientLabel(a.source_client || (a.source === 'dashboard' ? '工作台' : '')),
       method: a.source === 'dashboard' ? '工作台任务' : a.workflow_run_id ? '工作流运行' : '技能运行',
       trigger: a.source === 'schedule' || a.trigger_kind === 'schedule' ? '定时触发' : '',
@@ -92,8 +109,8 @@ export function projectTasks(missions: MissionView[], activities: AgentActivityI
       needsUser: !ENDED_STATUSES.has(a.status) && (activityNeedsUser(a) || (related.get('activity:'+a.id) || []).some(activityNeedsUser)), ended: ENDED_STATUSES.has(a.status),
       search: [a.id, a.title, a.subtitle, a.detail, a.error, a.workspace_root, a.source_client].join(' ') })),
   ];
-  rows.sort((a,b) => (Date.parse(b.updatedAt) || 0) - (Date.parse(a.updatedAt) || 0));
+  rows.sort((a,b) => workTimestamp(b.updatedAt) - workTimestamp(a.updatedAt) || a.id.localeCompare(b.id));
   return { rows, related };
 }
-export type TaskListContext = { query: string; workspace: string; view: 'all' | 'attention' | 'running' | 'ended'; method: string; scrollTop: number };
+export type TaskListContext = { query: string; workspace: string; view: 'all' | 'attention' | 'running' | 'waiting' | 'ended'; kind?: 'mission' | 'activity'; method: string; scrollTop: number };
 export const EMPTY_TASK_CONTEXT: TaskListContext = { query:'', workspace:'', view:'all', method:'', scrollTop:0 };

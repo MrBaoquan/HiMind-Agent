@@ -24,17 +24,21 @@ pub(super) fn turn_state(
     head: u64,
 ) -> Result<Value, Box<dyn Error>> {
     let start: Option<(u64, Option<String>)> = connection.query_row(
-        "SELECT sequence,json_extract(payload_json,'$.turn_id') FROM managed_session_events
-         WHERE session_id=?1 AND sequence<=?2 AND json_extract(payload_json,'$.event_type')='turn.started'
+        "SELECT sequence,json_extract(payload_json,'$.turn_id') FROM managed_session_events e
+         WHERE e.session_id=?1 AND sequence<=?2 AND json_extract(payload_json,'$.event_type')='turn.started'
+         AND NOT EXISTS(SELECT 1 FROM managed_session_reverted_turns r
+             WHERE r.session_id=e.session_id AND r.turn_id=json_extract(e.payload_json,'$.turn_id'))
          ORDER BY sequence DESC LIMIT 1", params![id,head], |row| Ok((row.get(0)?,row.get(1)?)),
     ).optional()?;
     let (started, turn) = start.unwrap_or((0, None));
     let terminal: Option<(String,Option<String>)> = connection.query_row(
         "SELECT json_extract(payload_json,'$.event_type'),
          CASE WHEN json_extract(payload_json,'$.payload.outcome') IN ('unknown','authentication_required')
-         THEN json_extract(payload_json,'$.payload.outcome') ELSE NULL END FROM managed_session_events
-         WHERE session_id=?1 AND sequence>?2 AND sequence<=?3
+         THEN json_extract(payload_json,'$.payload.outcome') ELSE NULL END FROM managed_session_events e
+         WHERE e.session_id=?1 AND sequence>?2 AND sequence<=?3
          AND (?4 IS NULL OR json_extract(payload_json,'$.turn_id')=?4)
+         AND NOT EXISTS(SELECT 1 FROM managed_session_reverted_turns r
+             WHERE r.session_id=e.session_id AND r.turn_id=json_extract(e.payload_json,'$.turn_id'))
          AND json_extract(payload_json,'$.event_type') IN ('turn.completed','turn.canceled','turn.failed')
          ORDER BY sequence DESC LIMIT 1",params![id,started,head,turn],|row| Ok((row.get(0)?,row.get(1)?)),
     ).optional()?;
@@ -80,9 +84,11 @@ impl LocalRunLedger {
         } else {
             position
         };
+        let visible = "e.session_id=?1 AND NOT EXISTS(SELECT 1 FROM managed_session_reverted_turns r
+             WHERE r.session_id=e.session_id AND r.turn_id=json_extract(e.payload_json,'$.turn_id'))";
         let mut statement=transaction.prepare(&format!(
-            "SELECT sequence,observed_at,payload_json FROM managed_session_events
-             WHERE session_id=?1 AND sequence {comparison} ?2 AND sequence<=?3 ORDER BY sequence {order} LIMIT ?4"
+            "SELECT sequence,observed_at,payload_json FROM managed_session_events e
+             WHERE {visible} AND sequence {comparison} ?2 AND sequence<=?3 ORDER BY sequence {order} LIMIT ?4"
         ))?;
         let mut events = Vec::new();
         for row in statement.query_map(params![id, boundary, head, limit as u64], |row| {
@@ -112,12 +118,13 @@ impl LocalRunLedger {
             .last()
             .map(|event| event.sequence)
             .unwrap_or(position);
-        let has_previous: bool=transaction.query_row("SELECT EXISTS(SELECT 1 FROM managed_session_events WHERE session_id=?1 AND sequence<?2)",params![id,first],|row|row.get(0))?;
-        let has_more: bool=transaction.query_row("SELECT EXISTS(SELECT 1 FROM managed_session_events WHERE session_id=?1 AND sequence>?2 AND sequence<=?3)",params![id,last,head],|row|row.get(0))?;
+        let has_previous: bool=transaction.query_row(&format!("SELECT EXISTS(SELECT 1 FROM managed_session_events e WHERE {visible} AND sequence<?2)"),params![id,first],|row|row.get(0))?;
+        let has_more: bool=transaction.query_row(&format!("SELECT EXISTS(SELECT 1 FROM managed_session_events e WHERE {visible} AND sequence>?2 AND sequence<=?3)"),params![id,last,head],|row|row.get(0))?;
+        let history_revision = super::session_history_revert::history_revision(&transaction, id)?;
         let state = turn_state(&transaction, id, head)?;
         transaction.commit()?;
         Ok(
-            json!({"events":events,"cursor":format!("{id}:{last}"),"previous_cursor":format!("{id}:{first}"),"has_more":has_more,"has_previous":has_previous,"head_sequence":head,"turn_state":state}),
+            json!({"events":events,"cursor":format!("{id}:{last}"),"previous_cursor":format!("{id}:{first}"),"has_more":has_more,"has_previous":has_previous,"head_sequence":head,"history_revision":history_revision,"turn_state":state}),
         )
     }
 }

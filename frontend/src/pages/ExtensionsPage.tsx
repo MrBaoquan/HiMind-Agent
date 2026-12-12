@@ -1,7 +1,6 @@
 import { ExtensionSearch, ExtensionSearchProvider, extensionSearchLabel } from '../components/ExtensionSearch';
-import { useCallback, useEffect, useMemo, useRef, useState, type KeyboardEvent as ReactKeyboardEvent } from 'react';
+import { useCallback, useEffect, useId, useMemo, useRef, useState, type CSSProperties, type KeyboardEvent as ReactKeyboardEvent } from 'react';
 import {
-  ArrowLeft,
   CircleAlert,
   Download,
   FileText,
@@ -13,6 +12,9 @@ import {
   X,
 } from 'lucide-react';
 import { EmptyState, PageHeader, Pill, Tags } from '../components/Common';
+import { ModalSurface } from '../components/ModalSurface';
+import { PanelSplitter } from '../components/PanelSplitter';
+import { usePanelWidth } from '../components/usePanelWidth';
 import { ExtensionIcon } from '../components/ExtensionIcon';
 import { capabilityKindIcons } from '../components/ExtensionKindMark';
 import { ExtensionBatchUpdateDialog } from '../components/ExtensionBatchUpdateDialog';
@@ -458,7 +460,7 @@ export function ExtensionsPage({
   busyUnit: string;
   onRefresh: () => void;
   onInstallUnit: (unitKey: string, sourceId: string) => Promise<void>;
-  onOpenKind: (kind: ExtensionKind) => void;
+  onOpenKind: (kind: ExtensionKind, id?: string) => void;
   onPlanPlugin: (pluginId: string, version?: string, source?: string, artifactId?: string, sha256?: string) => Promise<PluginInstallPlan>;
   onInstallPlugin: (pluginId: string, version?: string, source?: string, artifactId?: string, sha256?: string) => Promise<void>;
   onPlanSkill: (skillId: string, version?: string, source?: string, artifactId?: string, sha256?: string) => Promise<SkillInstallPlan>;
@@ -512,6 +514,17 @@ export function ExtensionsPage({
   const [query, setQuery] = useState('');
   const [selectedKey, setSelectedKey] = useState('');
   const [detailOpen, setDetailOpen] = useState(false);
+  const detailId = useId();
+  const detailTitleId = useId();
+  const detailTrigger = useRef<HTMLButtonElement>(null);
+  const detailPane = usePanelWidth<HTMLElement>('himind.extensions.detail.width', { initial: 440, min: 370, max: 650, contentMin: 390 });
+  function closeDetail() {
+    setDetailOpen(false);
+    requestAnimationFrame(() => {
+      if (detailTrigger.current?.isConnected) detailTrigger.current.focus({ preventScroll: true });
+      else document.getElementById(`market-tab-${kindFilter}`)?.focus({ preventScroll: true });
+    });
+  }
   const [pluginPlan, setPluginPlan] = useState<PluginInstallPlan | null>(null);
   const [skillPlan, setSkillPlan] = useState<SkillInstallPlan | null>(null);
   const [planError, setPlanError] = useState('');
@@ -640,7 +653,8 @@ export function ExtensionsPage({
   }, [categoryFilter, entries, kindFilter, query, sourceFilter, stateFilter]);
   const kindCounts = useMemo(() => Object.fromEntries((['plugin', 'skill', 'workflow', 'expert', 'instruction'] as const).map(kind => [kind, entries.filter(entry => entry.kind === kind).length])) as Record<'plugin' | 'skill' | 'workflow' | 'expert' | 'instruction', number>, [entries]);
 
-  const selectedEntry = visibleEntries.find(entry => entry.key === selectedKey) || visibleEntries[0] || null;
+  const selectedEntry = detailOpen ? visibleEntries.find(entry => entry.key === selectedKey) : undefined;
+  const docked = Boolean(selectedEntry && detailPane.available >= 820);
   const availableCount = entries.filter(entry => !entry.installedVersion).length;
   const updateCount = entries.filter(entry => updatableVersion(entry)).length;
   const selectedBusyKey = selectedEntry?.key || '';
@@ -704,6 +718,31 @@ export function ExtensionsPage({
     if (entry.kind === 'instruction' && entry.instruction) { void runInstall(entry.key, () => onInstallInstructionPack(entry.id, candidate.version, candidate.artifactId, candidate.sha256)); }
   }
 
+  const installPlan = pluginPlan || skillPlan || planError ? <MarketPlanDialog
+    pluginPlan={pluginPlan}
+    skillPlan={skillPlan}
+    installTargets={installTargets}
+    onPickLocation={onPickSkillLocation}
+    error={planError}
+    busy={installing === selectedBusyKey}
+    onClose={() => { setPluginPlan(null); setSkillPlan(null); setPlanError(''); }}
+    onInstallPlugin={(item) => { setPluginPlan(null); void runInstall(entryIdentity('plugin', item.plugin_id, item.source || '', item.artifact_id || '', item.sha256 || ''), () => onInstallPlugin(item.plugin_id, item.version, item.source, item.artifact_id, item.sha256)); }}
+    onInstallSkill={(item, optionalIds, clients, location) => { setSkillPlan(null); void runInstall(entryIdentity('skill', item.skill_id, item.source || '', item.artifact_id || '', item.sha256 || ''), () => onInstallSkill(item.skill_id, item.version, optionalIds, item.source, item.artifact_id, item.sha256, clients, location)); }}
+  /> : null;
+  const detail = selectedEntry ? <section id={detailId} className="market-detail plugin-catalog-detail" aria-labelledby={detailTitleId}
+    onKeyDown={event => {
+      if (docked && !installPlan && !event.defaultPrevented && event.key === 'Escape') closeDetail();
+    }}>
+    <header className="market-detail-toolbar">
+      <span id={detailTitleId} tabIndex={-1} data-initial-focus>扩展详情</span>
+      <button type="button" className="btn btn-icon" aria-label="关闭扩展详情" onClick={closeDetail}><X size={16} aria-hidden="true" /></button>
+    </header>
+    <MarketDetail entry={selectedEntry} loadVersions={loadVersions}
+      installing={planBusy || installing === selectedBusyKey}
+      onInstall={version => installEntry(selectedEntry, version)}
+      onManage={() => { if (selectedEntry.kind !== 'instruction') onOpenKind(selectedEntry.kind, selectedEntry.id); }} />
+  </section> : null;
+
   return (
     <div className="plugin-page market-page">
       <PageHeader
@@ -712,7 +751,8 @@ export function ExtensionsPage({
       />
       {errors.length ? <div className="blocker market-load-errors"><CircleAlert size={18} /><div><strong>{errors.length === 1 ? `${errors[0].module}目录读取失败` : `部分目录数据读取失败（${errors.map(item => item.module).join('、')}）`}</strong>{errors.map(item => <span key={item.module}>{item.module}：{item.message}</span>)}</div></div> : null}
         {/* MCP 工具页签没有列表可铺，主从两栏会空掉半屏，所以整页切成单栏（mcp-mode）。 */}
-        <section className={`market-workspace${kindFilter === 'asset_pack' ? ' asset-pack-mode' : kindFilter === 'mcp' ? ' mcp-mode' : ' compact-master-detail'}${detailOpen ? ' detail-open' : ''}`}>
+        <section className={`market-workspace${kindFilter === 'asset_pack' ? ' asset-pack-mode' : kindFilter === 'mcp' ? ' mcp-mode' : ' adaptive-catalog'}${docked ? ' has-detail' : ''}`}
+          ref={detailPane.host} style={{ '--market-detail-width': `${detailPane.width}px` } as CSSProperties}>
           {/* 类型页签横跨两栏：它管的是整个市场的范围，不是左列表的筛选条件。
               挤在 43% 的左列里，五类能力就会折行，右半边还空着。 */}
           <div className="market-kind-bar">
@@ -765,7 +805,9 @@ export function ExtensionsPage({
                 const selected = selectedEntry?.key === key;
                 const badge = marketStateBadge(entry);
                 return (
-                  <button key={key} type="button" className={`market-item${selected ? ' selected' : ''}`} onClick={() => { setSelectedKey(key); setDetailOpen(true); }}>
+                  <button key={key} type="button" className={`market-item${selected ? ' selected' : ''}`}
+                    aria-expanded={selected} aria-controls={selected ? detailId : undefined}
+                    onClick={event => { detailTrigger.current = event.currentTarget; setSelectedKey(key); setDetailOpen(true); }}>
                     {/* 列表行的类型只靠这一格认：图标 + 颜色，文案交给页签和详情头部。 */}
                     <ExtensionIcon kind={entry.kind} name={entry.name} icon={entry.icon} label={marketKindLabels[entry.kind]} />
                   <span className="market-item-copy">
@@ -781,40 +823,17 @@ export function ExtensionsPage({
             </div>
             </>}
           </aside>
-          <main className="market-detail plugin-catalog-detail">
-            {kindFilter === 'mcp' ? (
-              // MCP 工具没有版本、依赖与制品签名，详情页那一套用不上，直接把获得面板铺上来。
-              <McpCatalogPanel mcp={mcp} query={query} onManage={onManageMcp} />
-            ) : (
-              <>
-                <button type="button" className="workspace-back" onClick={() => setDetailOpen(false)}><ArrowLeft size={15} />返回列表</button>
-                {selectedEntry ? (
-                  <MarketDetail
-                    entry={selectedEntry}
-                    loadVersions={loadVersions}
-                    installing={planBusy || installing === selectedBusyKey}
-                    onInstall={(version) => installEntry(selectedEntry, version)}
-                    onManage={() => { if (selectedEntry.kind !== 'instruction') onOpenKind(selectedEntry.kind); }}
-                  />
-                ) : <EmptyState icon={Store} title="选择一个扩展" text="查看功能、依赖、版本和安装状态。" />}
-              </>
-            )}
-          </main>
+          {kindFilter === 'mcp' ? <main className="market-detail plugin-catalog-detail">
+            <McpCatalogPanel mcp={mcp} query={query} onManage={onManageMcp} />
+          </main> : docked ? <>
+            <PanelSplitter label="调整扩展详情宽度" controls={detailId} width={detailPane.width} min={370} max={detailPane.max}
+              defaultWidth={440} side="right" onResize={detailPane.resize} onSave={detailPane.save} />
+            {detail}
+          </> : detail ? <ModalSurface className="market-detail-drawer" titleId={detailTitleId} onClose={closeDetail} dismissOnBackdrop
+            fallbackFocus={() => detailTrigger.current}>{detail}</ModalSurface> : null}
           </>}
         </section>
-      {pluginPlan || skillPlan || planError ? (
-        <MarketPlanDialog
-          pluginPlan={pluginPlan}
-          skillPlan={skillPlan}
-          installTargets={installTargets}
-          onPickLocation={onPickSkillLocation}
-          error={planError}
-          busy={installing === selectedBusyKey}
-          onClose={() => { setPluginPlan(null); setSkillPlan(null); setPlanError(''); }}
-          onInstallPlugin={(item) => { setPluginPlan(null); void runInstall(entryIdentity('plugin', item.plugin_id, item.source || '', item.artifact_id || '', item.sha256 || ''), () => onInstallPlugin(item.plugin_id, item.version, item.source, item.artifact_id, item.sha256)); }}
-          onInstallSkill={(item, optionalIds, clients, location) => { setSkillPlan(null); void runInstall(entryIdentity('skill', item.skill_id, item.source || '', item.artifact_id || '', item.sha256 || ''), () => onInstallSkill(item.skill_id, item.version, optionalIds, item.source, item.artifact_id, item.sha256, clients, location)); }}
-        />
-      ) : null}
+      {installPlan}
       <ExtensionBatchUpdateDialog
         open={batchOpen}
         onClose={() => setBatchOpen(false)}
@@ -968,7 +987,7 @@ function MarketDetail({ entry, loadVersions, installing, onInstall, onManage }: 
           <button type="button" className="btn" disabled={iconBusy} title="选择本机 PNG/WebP（64–1024px，不超过 256 KB）" onClick={() => void changeIcon()}><ImageUp size={15} />{iconBusy ? '处理中' : '更换图标'}</button>
           {displayIcon?.source === 'user' ? <button type="button" className="btn" disabled={iconBusy} title="移除本机覆盖，恢复作者图标或类型默认图标" onClick={() => void resetIcon()}><RotateCcw size={15} />恢复默认</button> : null}
           {/* 「管理」单独出现时看不出管的是什么；这个按钮实际跳去「我的能力」的对应页签。 */}
-          {installed ? <button type="button" className="btn" title="在「我的能力」里管理" onClick={onManage}>管理</button> : null}
+          {installed ? <button type="button" className="btn" onClick={onManage}>在已安装中管理</button> : null}
           {showHeaderInstall ? <button type="button" className={`btn${headerPrimary ? ' btn-primary' : ''}`} disabled={disabled} onClick={() => onInstall(entryCandidate)}><Download size={15} />{actionLabel}</button> : null}
         </div>
       </header>
@@ -1055,11 +1074,11 @@ function MarketPlanDialog({ pluginPlan, skillPlan, error, busy, installTargets, 
   const target = skillPlan ? { name: skillPlan.skill.name, version: skillPlan.skill.version } : pluginPlan ? { name: pluginPlan.plugin.name, version: pluginPlan.plugin.version } : null;
   const ready = skillPlan ? skillPlan.ready : Boolean(pluginPlan?.ready);
   const title = skillPlan ? '安装技能' : '安装插件';
+  const titleId = useId();
 
   return (
-    <div className="skill-dialog-backdrop">
-      <div className="skill-dialog skill-plan-dialog" role="dialog" aria-modal="true">
-        <div className="skill-dialog-head"><strong>{title}</strong><button className="btn btn-icon" onClick={onClose} aria-label="关闭"><X size={16} /></button></div>
+    <ModalSurface className="skill-dialog skill-plan-dialog market-install-dialog" titleId={titleId} onClose={onClose}>
+        <div className="skill-dialog-head"><strong id={titleId} tabIndex={-1} data-initial-focus>{title}</strong><button className="btn btn-icon" onClick={onClose} aria-label="关闭"><X size={16} /></button></div>
         {error ? <div className="skill-dialog-warning"><CircleAlert size={16} />{error}</div> : null}
         {target ? <div className="skill-plan-summary"><strong>{target.name} v{target.version}</strong><span>{ready ? '可以安装' : '当前无法安装'}</span></div> : null}
         {actions.length ? (
@@ -1084,8 +1103,7 @@ function MarketPlanDialog({ pluginPlan, skillPlan, error, busy, installTargets, 
           <button className="btn" onClick={onClose}>取消</button>
           <button className="btn btn-primary" disabled={!ready || busy} onClick={() => { if (skillPlan) onInstallSkill(skillPlan.skill, optionalIds, targets, location); else if (pluginPlan) onInstallPlugin(pluginPlan.plugin); }}><Download size={15} />确认安装</button>
         </div>
-      </div>
-    </div>
+    </ModalSurface>
   );
 }
 
