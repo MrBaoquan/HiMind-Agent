@@ -677,6 +677,12 @@ fn source_binding_blocker(source: &extension_projects::ExtensionSubmissionSource
         Some(
             json!({"code":"distribution_workspace_unavailable", "message":"已登记的扩展源码目录不可用，不能沿用旧发布目标。", "next_action":"恢复源码目录或通过正常工程入口重新关联后，再读取发布预览。"}),
         )
+    } else if let Some(error) = &source.catalog_binding_error {
+        Some(json!({
+            "code": "distribution_catalog_binding_invalid",
+            "message": error,
+            "next_action": "核对该工作区的 extensions.json，刷新扩展工程后再预览。"
+        }))
     } else {
         None
     }
@@ -1615,18 +1621,43 @@ mod tests {
             ..stale
         };
         ensure_source_binding(&active).unwrap();
+
+        let changed_catalog = extension_projects::ExtensionSubmissionSource {
+            workspace_available: true,
+            catalog_binding_error: Some("extensions.json 声明已变化".to_string()),
+            ..active
+        };
+        let blocker = source_binding_blocker(&changed_catalog).unwrap();
+        assert_eq!(blocker["code"], "distribution_catalog_binding_invalid");
+        assert_eq!(blocker["message"], "extensions.json 声明已变化");
+        assert!(ensure_source_binding(&changed_catalog)
+            .unwrap_err()
+            .to_string()
+            .contains("刷新扩展工程"));
     }
 
     #[test]
     fn publication_expectation_rejects_changed_candidate_or_destination() {
         let identity = json!({"candidate_sha256":"a".repeat(64),"targets":["github"],
-            "source":{"repository":"owner/repo","branch":"main","commit":"c".repeat(40)},
+            "source":{"repository":"owner/repo","branch":"main","commit":"c".repeat(40),
+                "distribution_id":"owner/repo","channel":"stable","catalog_id":"public"},
             "signing":{"key_id":"test-key"},"workflow_lock":"d".repeat(64)});
         let expected = PublicationExpectation {
             candidate_sha256:"a".repeat(64), preview_revision:publication_revision(&identity).unwrap()
         };
         verify_publication_expectation(&expected, &identity).unwrap();
-        for pointer in ["/candidate_sha256", "/targets/0", "/source/repository", "/source/branch", "/source/commit", "/signing/key_id", "/workflow_lock"] {
+        for pointer in [
+            "/candidate_sha256",
+            "/targets/0",
+            "/source/repository",
+            "/source/branch",
+            "/source/commit",
+            "/source/distribution_id",
+            "/source/channel",
+            "/source/catalog_id",
+            "/signing/key_id",
+            "/workflow_lock",
+        ] {
             let mut changed = identity.clone();
             *changed.pointer_mut(pointer).unwrap() = json!("changed");
             assert!(verify_publication_expectation(&expected, &changed).is_err(), "{pointer}");

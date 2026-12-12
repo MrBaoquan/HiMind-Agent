@@ -168,6 +168,7 @@ pub(crate) struct ExtensionSubmissionSource {
     pub distribution_id: String,
     pub channel: String,
     pub catalog_id: String,
+    pub catalog_binding_error: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -603,25 +604,38 @@ pub(crate) fn submission_source(
     let Some(record) = records.into_iter().find(|record| record.id == id) else {
         return Ok(ExtensionSubmissionSource::default());
     };
-    let unit_key = if !record.source_unit_key.trim().is_empty() {
-        record.source_unit_key.clone()
+    let workspace_available = record.workspace_path.is_dir();
+    let (distribution_id, channel, catalog_id, catalog_binding_error) = if record.source == "git_workspace"
+        && workspace_available
+    {
+        match crate::extension_workspace::publication_catalog_for_project(
+            &record.workspace_path,
+            kind.as_str(),
+            extension_id.trim(),
+            &record.source_repository,
+            &record.source_default_branch,
+        ) {
+            Ok(identity) => (
+                identity.distribution_id,
+                identity.channel,
+                identity.catalog_id,
+                None,
+            ),
+            Err(error) => (String::new(), String::new(), String::new(), Some(error.to_string())),
+        }
     } else {
-        crate::app::extension_source::local_source_workspaces()
-            .into_iter()
-            .find(|workspace| {
-                workspace.kind == kind.as_str()
-                    && workspace.extension_id == extension_id.trim()
-                    && workspace.repository == record.source_repository
-                    && workspace.subdirectory == record.source_subdirectory
-            })
-            .map(|workspace| workspace.unit_key)
-            .unwrap_or_default()
+        let unit_key = if record.source_unit_key.trim().is_empty() {
+            derive_unit_key(&record)
+        } else {
+            record.source_unit_key.clone()
+        };
+        let (distribution_id, channel, catalog_id) =
+            parse_distribution_unit_key(&unit_key, &record.source_repository);
+        (distribution_id, channel, catalog_id, None)
     };
-    let (distribution_id, channel, catalog_id) =
-        parse_distribution_unit_key(&unit_key, &record.source_repository);
     Ok(ExtensionSubmissionSource {
         project_registered: true,
-        workspace_available: record.workspace_path.is_dir(),
+        workspace_available,
         // 工作区允许填 `owner/repo` 简写（界面就是这么显示的），但控制面
         // 校验的是完整仓库 URL；提交前统一补齐，否则会得到 422。
         source_repository: normalize_repository_url(&record.source_repository),
@@ -636,6 +650,7 @@ pub(crate) fn submission_source(
         distribution_id,
         channel,
         catalog_id,
+        catalog_binding_error,
     })
 }
 
@@ -2766,7 +2781,7 @@ mod tests {
             fs::create_dir_all(plugin).unwrap();
             fs::write(
                 plugin.join("plugin.json"),
-                r#"{"id":"com.test.shared","name":"Shared","description":"Shared across workspaces","version":"1.0.0"}"#,
+                r#"{"id":"com.test.shared","name":"Shared","description":"Shared across workspaces","version":"1.0.0","storage":"managed-v1"}"#,
             )
             .unwrap();
         }

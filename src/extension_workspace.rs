@@ -102,6 +102,12 @@ struct Catalog {
     #[serde(default)]
     default_branch: String,
     #[serde(default)]
+    distribution_id: String,
+    #[serde(default)]
+    channel: String,
+    #[serde(default)]
+    catalog_id: String,
+    #[serde(default)]
     extensions: Vec<CatalogExtension>,
 }
 
@@ -586,6 +592,76 @@ pub(crate) fn metadata_for_path(path: &Path) -> Option<(String, String, String)>
         })
 }
 
+/// Read the publication identity from the current manifest of the exact
+/// registered aggregate member. A different checkout with the same ID cannot
+/// supply its destinations.
+pub(crate) fn publication_catalog_for_project(
+    path: &Path,
+    kind: &str,
+    id: &str,
+    repository: &str,
+    branch: &str,
+) -> Result<crate::app::extension_catalog::CatalogIdentity, Box<dyn std::error::Error>> {
+    let canonical = path.canonicalize()?;
+    let root = workspace_roots()
+        .into_iter()
+        .filter(|root| canonical.starts_with(root) && root.join(CATALOG_FILE).is_file())
+        .max_by_key(|root| root.components().count())
+        .ok_or("扩展源码工作区已取消登记")?;
+    let catalog = read_catalog(&root)?;
+    if catalog.repository != repository || catalog.default_branch != branch {
+        return Err("源码仓或分支声明已变化，请刷新扩展工程后重新预览".into());
+    }
+    if !catalog.extensions.iter().any(|entry| {
+        entry.kind == kind
+            && entry.id == id
+            && safe_child_path(&root, &entry.path).is_ok_and(|member| member == canonical)
+    }) {
+        return Err("extensions.json 不再声明此扩展源码目录，请重新登记后预览".into());
+    }
+    let distribution_id = if catalog.distribution_id.trim().is_empty() {
+        let repository = catalog.repository.trim();
+        let repository = repository.strip_prefix("github.com/").unwrap_or(repository);
+        crate::app::github_publisher::normalize_repository_slug(repository)
+            .unwrap_or_else(|_| repository.trim_end_matches(".git").to_string())
+            .to_ascii_lowercase()
+    } else {
+        catalog.distribution_id.trim().to_string()
+    };
+    let channel = catalog.channel.trim();
+    let catalog_id = catalog.catalog_id.trim();
+    for (value, max_len, allow_slash) in [
+        (distribution_id.as_str(), 160, true),
+        (channel, 64, false),
+        (catalog_id, 64, false),
+    ] {
+        if value.len() > max_len
+            || !value.bytes().all(|byte| {
+                byte.is_ascii_alphanumeric()
+                    || matches!(byte, b'.' | b'_' | b'-')
+                    || (allow_slash && byte == b'/')
+            })
+        {
+            return Err("extensions.json 分发目录身份格式无效".into());
+        }
+    }
+    Ok(crate::app::extension_catalog::CatalogIdentity {
+        distribution_id,
+        channel: if channel.is_empty() {
+            "stable"
+        } else {
+            channel
+        }
+        .into(),
+        catalog_id: if catalog_id.is_empty() {
+            "public"
+        } else {
+            catalog_id
+        }
+        .into(),
+    })
+}
+
 fn configured_root() -> Option<PathBuf> {
     // A stale launcher override must not mask a valid persisted MCP binding.
     let candidates = [
@@ -981,6 +1057,54 @@ mod tests {
                 .unwrap()
                 .as_nanos()
         ))
+    }
+
+    #[test]
+    fn publication_catalog_uses_current_exact_repository_member() {
+        let _lock = env_lock();
+        let root = unique_root("himind-publication-catalog");
+        let plugin = root.join("plugins/demo");
+        let repository = "https://github.com/example/extensions.git";
+        fs::create_dir_all(&plugin).unwrap();
+        fs::write(plugin.join("plugin.json"), r#"{"id":"com.test.demo"}"#).unwrap();
+        let _root = EnvGuard::set("HIMIND_EXTENSIONS_ROOT", &root);
+        let catalog_path = root.join(CATALOG_FILE);
+        let mut manifest = serde_json::json!({
+            "repository": repository,
+            "default_branch": "main",
+            "distribution_id": "extensions/creative",
+            "channel": "beta",
+            "catalog_id": "review",
+            "extensions": [{"type":"plugin","id":"com.test.demo","path":"plugins/demo"}]
+        });
+        let read = || {
+            publication_catalog_for_project(&plugin, "plugin", "com.test.demo", repository, "main")
+        };
+        fs::write(&catalog_path, manifest.to_string()).unwrap();
+        let declared = read().unwrap();
+        assert_eq!(declared.distribution_id, "extensions/creative");
+        assert_eq!(declared.channel, "beta");
+        assert_eq!(declared.catalog_id, "review");
+
+        manifest["catalog_id"] = serde_json::json!("public");
+        fs::write(&catalog_path, manifest.to_string()).unwrap();
+        assert_eq!(read().unwrap().catalog_id, "public");
+        manifest["default_branch"] = serde_json::json!("release");
+        fs::write(&catalog_path, manifest.to_string()).unwrap();
+        assert!(read().is_err());
+        manifest["default_branch"] = serde_json::json!("main");
+        manifest["catalog_id"] = serde_json::json!("wrong#catalog");
+        fs::write(&catalog_path, manifest.to_string()).unwrap();
+        assert!(read().is_err());
+        for field in ["distribution_id", "channel", "catalog_id"] {
+            manifest.as_object_mut().unwrap().remove(field);
+        }
+        fs::write(&catalog_path, manifest.to_string()).unwrap();
+        let fallback = read().unwrap();
+        assert_eq!(fallback.distribution_id, "example/extensions");
+        assert_eq!(fallback.channel, "stable");
+        assert_eq!(fallback.catalog_id, "public");
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
