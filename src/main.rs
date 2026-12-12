@@ -1351,7 +1351,7 @@ fn run_approval_cli(arguments: &[String]) -> Result<(), Box<dyn Error>> {
             );
             Ok(())
         }
-        _ => Err("usage: himind-agent approval ownership".into()),
+        _ => approval::cli::run(arguments),
     }
 }
 

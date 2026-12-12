@@ -492,7 +492,7 @@ fn preapproval_worker() {
         .unwrap();
     let request_input = json!({"schedule_id":current.id,"template_mission_id":template_id,"read_paths":["."],"write_paths":["src"],"max_tasks":2,"budget":budget,"expires_at":now+3600,"max_occurrences":2});
     let manager = ApprovalManager::global();
-    manager.update_profile("full_access", true).unwrap();
+    manager.update_profile("trusted", true).unwrap();
     let pending: AuthorizationRecord =
         serde_json::from_value(request_legacy_fixture(&request_input, now).unwrap()).unwrap();
     assert_eq!(pending.status, "awaiting_approval");
@@ -1388,7 +1388,7 @@ fn native_v2_contract_and_auto_confirmation(
     );
     request_input["contract_version"] = json!(NATIVE_POLICY);
     let manager = ApprovalManager::global();
-    manager.update_profile("full_access", true).unwrap();
+    manager.update_profile("trusted", true).unwrap();
     let pending: AuthorizationRecord =
         serde_json::from_value(request(&request_input, now).unwrap()).unwrap();
     assert_eq!(pending.status, "awaiting_approval");

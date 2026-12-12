@@ -92,7 +92,7 @@ pub enum ApprovalFactStatus {
     Interrupted,
 }
 
-/// The exact immutable contract reviewed by a person. Legacy approvals have no
+/// The exact immutable contract approved manually or by effective full access. Legacy approvals have no
 /// subject and cannot authorize future scheduled executions.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
@@ -136,9 +136,8 @@ pub struct ApprovalSettings {
     pub rules: HashMap<String, String>,
     pub timeout_seconds: u64,
     pub auto_start: bool,
-    /// Baseline interaction policy. Explicit capability rules continue to
-    /// take precedence, while the profile supplies the default for requests
-    /// that do not have a rule.
+    /// Effective full_access approves every local review, suspending stored
+    /// rules until expiry/revocation. Other profiles supply the rule default.
     #[serde(default = "default_approval_profile")]
     pub profile: String,
     /// Controls whether pending requests open the always-on-top popup.

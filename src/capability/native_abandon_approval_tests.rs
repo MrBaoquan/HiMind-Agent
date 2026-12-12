@@ -42,7 +42,7 @@ fn request(id: &str) -> Value {
 fn gateway(home: &Home) -> CapabilityGateway {
     assert_eq!(crate::store::paths::agent_home(), home.root);
     let manager = Arc::new(ApprovalManager::new());
-    manager.update_profile("full_access", true).unwrap();
+    manager.update_profile("trusted", true).unwrap();
     for key in ["*", "destructive_action", "mission.attempt.abandon"] {
         manager.update_rule(key, "auto_approve").unwrap();
     }
@@ -56,7 +56,7 @@ fn gateway(home: &Home) -> CapabilityGateway {
 }
 
 #[test]
-fn native_abandonment_gateway_requires_explicit_rejection_under_full_access() {
+fn native_abandonment_gateway_requires_explicit_rejection_under_trusted() {
     let _lock = crate::store::paths::test_env_lock();
     let home = Home::new();
     let gateway = gateway(&home);
@@ -181,7 +181,60 @@ fn native_abandonment_explicit_gate_preserves_other_full_access_policy() {
 }
 
 #[test]
-fn native_takeover_gateway_requires_exact_explicit_review_under_full_access() {
+fn full_access_approves_exact_native_disposition_for_all_local_adapters() {
+    let _lock = crate::store::paths::test_env_lock();
+    let home = Home::new();
+    let gateway = gateway(&home);
+    gateway
+        .approval_manager
+        .update_profile("full_access", true)
+        .unwrap();
+    let registry = gateway.build_registry_from_snapshot(None).unwrap();
+    for capability in ["mission.attempt.abandon", "mission.attempt.takeover"] {
+        let descriptor = &registry.get(capability).unwrap().descriptor;
+        for source in [
+            InvocationSource::Tauri,
+            InvocationSource::Mcp,
+            InvocationSource::LocalHttp,
+            InvocationSource::Cli,
+            InvocationSource::DashboardWorker,
+        ] {
+            let mut input = request("full-access-disposition");
+            if capability == "mission.attempt.takeover" {
+                input["schema_version"] = json!("mission.attempt.takeover.v2");
+            }
+            gateway
+                .approval_manager
+                .update_rule(capability, "auto_deny")
+                .unwrap();
+            assert!(gateway
+                .enforce_high_risk_approval(
+                    &InvocationContext::new(source, "full-access"),
+                    descriptor,
+                    &input
+                )
+                .unwrap()
+                .is_none());
+            let fact = gateway.approval_manager.list_recent_facts()[0].clone();
+            assert_eq!(fact.request_type, capability);
+            assert_eq!(fact.resolution_reason, "full_access_profile_auto_approved");
+            assert!(fact.description.contains("full-access-disposition"));
+            input["acknowledge_delivery_unknown"] = json!(false);
+            assert!(gateway
+                .enforce_high_risk_approval(
+                    &InvocationContext::new(source, "invalid-contract"),
+                    descriptor,
+                    &input
+                )
+                .is_err());
+        }
+    }
+    assert!(gateway.approval_manager.list_pending().is_empty());
+    assert!(!home.root.join("mission-runs.sqlite3").exists());
+}
+
+#[test]
+fn native_takeover_gateway_requires_exact_explicit_review_under_trusted() {
     let _lock = crate::store::paths::test_env_lock();
     let home = Home::new();
     let gateway = gateway(&home);

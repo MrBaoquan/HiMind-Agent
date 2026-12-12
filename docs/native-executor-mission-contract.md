@@ -37,6 +37,10 @@ HiMind 继续唯一持有 Mission/WorkflowRunner/LocalRun 等共享状态；原�
 
 ## 原生适配与成熟实现复用
 
+本机“完全放行”（2026-12-12 用户确认）是全部本机审批的明确全局授权。有效期间优先于单项、风险和通配规则，覆盖扩展来源安装/启用、外部写入、工作流、定时/通道合同及未知执行处置审核。已有且仍有效的待审请求自动通过，记录 `full_access_profile_auto_approved`，不伪称人工点击。关闭、到期或切换账号后恢复原规则；已拒绝、取消、过期和进程已退出的请求不复活。长期合同仍校验精确用途、版本与摘要，依赖完全放行的合同在授权失效后停止自动执行。
+
+设置入口为“设置 → 操作审批”，显示授权是否生效及有效期。已明确获得用户授权的本机自动化也可通过 `himind-agent approval profile full_access --confirmed --duration-seconds 0` 调用同一 setter（0 表示直到撤销）；`himind-agent approval profile` 读回有效状态与待审数量；`himind-agent approval profile balanced` 撤销。应使用目标实例的 profile 和 AgentHome，不修改审批事实文件。文件/签名校验、操作系统保护、远端组织权限及外部执行器自有审批由其原有所有者执行。
+
 优先复用现有 Workflow 原生 Codex/ACP 执行、权限映射、事件和持久运行账本；不从零建设第二套执行底座。原生 session 恢复、有限历史交接、新建 session 必须保持区别。
 
 已查阅参考为 T3 Code 的 MIT 提交 `d51d8c4766f6c8760d5db9428596b98c4f81eab1`：

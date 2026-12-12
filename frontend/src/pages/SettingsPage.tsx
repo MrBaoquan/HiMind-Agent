@@ -663,7 +663,8 @@ export function SettingsPage({
   const approvalProfile = (settings.profile === 'focus' ? 'balanced' : settings.profile || 'balanced') as ApprovalProfile;
   const profileOption = APPROVAL_PROFILE_OPTIONS.find(option => option.value === approvalProfile) || APPROVAL_PROFILE_OPTIONS[1];
   const exactRuleCount = exactApprovalRules.length;
-  const effectiveModes = { ...fallbackEffectiveModes(approvalProfile, settings.rules || {}), ...(settings.effective_modes || {}) };
+  const effectiveProfile = ['trusted', 'full_access'].includes(approvalProfile) && !settings.risk_acknowledged ? 'strict' : approvalProfile;
+  const effectiveModes = { ...fallbackEffectiveModes(effectiveProfile, settings.rules || {}), ...(settings.effective_modes || {}) };
   const changeApprovalProfile = (next: string) => {
     if (next === 'trusted' || next === 'full_access') {
       setPendingApprovalProfile(next);
@@ -727,10 +728,10 @@ export function SettingsPage({
               <div className="card-header"><span>当前策略</span><Pill kind={approvalProfile === 'trusted' || approvalProfile === 'full_access' ? 'warn' : approvalProfile === 'silent_deny' ? 'neutral' : 'success'}>{profileOption.label}</Pill></div>
               <div className="approval-settings-body">
                 <p className="approval-scope-summary">{independentMode || !settings.owner_user_id ? '设置与审批记录保存在本机。' : '设置与当前账号和这台电脑绑定。'} 其他工具直接执行的操作不经过这里。</p>
-                {approvalProfile === 'full_access' && settings.risk_acknowledged ? <div className="security-note compact approval-independent-note"><LockKeyhole size={16} /><span>受控操作不再询问，工作流确认步骤也跳过。<br />工作台侧授权与远程目录限制不受影响。</span></div> : null}
+                {approvalProfile === 'full_access' && settings.risk_acknowledged ? <div className="security-note compact approval-independent-note"><LockKeyhole size={16} /><span>所有本机审批自动通过，包括扩展安装、启用、工作流及定时/群聊合同；已有待审请求也会通过。<br />单项规则暂不生效，撤销或到期后恢复。文件校验、工作台权限与系统保护仍然有效。</span></div> : null}
 
                 <div className="approval-settings-group" data-setting="approval-profile">
-                  <div className="approval-group-heading"><strong>什么时候需要我确认</strong><span>单项例外会优先于整体设置</span></div>
+                  <div className="approval-group-heading"><strong>什么时候需要我确认</strong><span>{approvalProfile === 'full_access' && settings.risk_acknowledged ? '完全放行优先于所有单项规则' : '单项例外会优先于整体设置'}</span></div>
                   <ChoiceGroup className="approval-profile-grid" label="操作审批确认程度" value={approvalProfile} options={APPROVAL_PROFILE_OPTIONS} onChange={changeApprovalProfile} />
                   {(approvalProfile === 'trusted' || approvalProfile === 'full_access') && (settings.risk_acknowledged ? (
                     <div className="approval-trust-expired"><ShieldAlert size={14} />{approvalProfile === 'full_access' ? '完全放行授权' : '完全信任授权'}生效中{settings.risk_acknowledged_duration_seconds ? `，剩余约 ${formatTrustRemaining(settings.risk_acknowledged_remaining_seconds)}` : '（永久，直到撤销）'}</div>
@@ -742,7 +743,7 @@ export function SettingsPage({
                 <div className="settings-scope-links"><span>提醒方式不会改变审批规则。</span>{onNavigateSection ? <button type="button" className="btn btn-quiet" onClick={() => onNavigateSection('notifications')}>管理通知</button> : null}</div>
 
                 <div className="approval-settings-group approval-effective-group" data-setting="approval-effective">
-                  <div className="approval-group-heading"><strong>当前实际行为</strong><span>{exactRuleCount ? `另有 ${exactRuleCount} 条单项例外优先生效` : '没有额外的单项例外'}</span></div>
+                  <div className="approval-group-heading"><strong>当前实际行为</strong><span>{approvalProfile === 'full_access' && settings.risk_acknowledged ? '所有本机审批自动通过，单项规则保留待恢复' : exactRuleCount ? `另有 ${exactRuleCount} 条单项例外优先生效` : '没有额外的单项例外'}</span></div>
                   <div className="approval-effective-summary">
                     <ApprovalEffectiveItem icon={Search} label="查询与预览" mode={effectiveModes.read} />
                     <ApprovalEffectiveItem icon={PencilLine} label="新增与普通修改" mode={effectiveModes.write} />
@@ -1291,7 +1292,7 @@ function ApprovalTrustConfirmation({ profile, onClose, onConfirm }: { profile: '
             <div className="approval-trust-scope-item"><Database size={17} /><div><strong>工作台数据</strong><span>删除项目或记录、解除关联、替换人员、发布变更。</span></div></div>
             <div className="approval-trust-scope-item"><Globe2 size={17} /><div><strong>第三方工具</strong><span>{fullAccess ? '所有受控的第三方操作。' : '高风险的外部写入和集成操作。'}</span></div></div>
           </div>
-          <div className="approval-trust-boundaries"><LockKeyhole size={16} /><div><strong>策略边界</strong><span>{fullAccess ? '单项规则、系统保护目录和工作台权限仍然有效。' : <>普通查询、修改和高风险操作将自动放行。<br />最高风险操作仍会请求确认。</>}</span></div></div>
+          <div className="approval-trust-boundaries"><LockKeyhole size={16} /><div><strong>策略边界</strong><span>{fullAccess ? '所有本机审批及已有待审请求自动通过；单项规则在撤销或到期后恢复。文件校验、系统保护目录和工作台权限仍然有效。' : <>普通查询、修改和高风险操作将自动放行。<br />最高风险操作仍会请求确认。</>}</span></div></div>
           <div className="field-group approval-trust-duration">
             <label className="field-label" htmlFor="approval-trust-duration">授权有效期</label>
             <select id="approval-trust-duration" value={durationSeconds} onChange={event => setDurationSeconds(Number(event.target.value))}>
@@ -1394,15 +1395,15 @@ function approvalRuleValue(settings: ApprovalSettings, key: string): ApprovalRul
 
 function fallbackEffectiveModes(profile: ApprovalProfile, rules: Record<string, string>) {
   const resolve = (risk: 'R1' | 'R2' | 'R3' | 'R4'): 'manual' | 'auto_approve' | 'auto_deny' => {
+    if (profile === 'full_access') return 'auto_approve';
     const rank = Number(risk.slice(1));
     for (const key of [`risk:${risk}`, 'controlled_operation', '*']) {
       const mode = rules[key];
       if (mode === 'auto_deny') return 'auto_deny';
       if (mode === 'manual') return 'manual';
-      if (mode === 'auto_approve' && (rank < 3 || (rank === 3 && ['trusted', 'full_access'].includes(profile)) || (rank === 4 && profile === 'full_access'))) return 'auto_approve';
+      if (mode === 'auto_approve' && (rank < 3 || (rank === 3 && profile === 'trusted'))) return 'auto_approve';
     }
     if (profile === 'silent_deny') return 'auto_deny';
-    if (profile === 'full_access' && rank <= 4) return 'auto_approve';
     if (profile === 'trusted' && rank <= 3) return 'auto_approve';
     if (profile === 'relaxed' && rank <= 2) return 'auto_approve';
     if (profile === 'balanced' && rank <= 1) return 'auto_approve';

@@ -320,7 +320,9 @@ fn request_extension_source_review(
     status: &str,
     activation: bool,
 ) -> Result<(), Box<dyn Error>> {
-    if EXTENSION_REVIEW_BACKGROUND.get() {
+    if EXTENSION_REVIEW_BACKGROUND.get()
+        && !crate::approval::manager::ApprovalManager::global().is_full_access()
+    {
         return Err("此扩展来源需要用户确认，请在扩展管理中手动安装或启用".into());
     }
     let single_line = |value: &str| {

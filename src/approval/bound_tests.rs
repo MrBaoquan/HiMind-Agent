@@ -49,10 +49,10 @@ fn facts_reader_waits_for_the_durable_write() {
 }
 
 #[test]
-fn subject_review_stays_manual_under_full_access_and_exact_auto_rule() {
+fn subject_review_stays_manual_under_trusted_and_exact_auto_rule() {
     let root = home("manual");
     let manager = ApprovalManager::new_in(root.clone());
-    manager.update_profile("full_access", true).unwrap();
+    manager.update_profile("trusted", true).unwrap();
     manager
         .update_rule("schedule.mission.authorize", "auto_approve")
         .unwrap();
@@ -136,12 +136,12 @@ fn read_only_schedule_uses_effective_full_access_without_queuing_a_review() {
     let contract = subject(1);
     let fact = request(contract.clone());
     assert_eq!(fact.status, ApprovalFactStatus::Approved);
-    assert_eq!(fact.resolution_reason, READ_ONLY_SCHEDULE_AUTO_APPROVED);
+    assert_eq!(fact.resolution_reason, FULL_ACCESS_AUTO_APPROVED);
     assert_eq!(request(contract.clone()).id, fact.id);
     assert!(manager.list_pending().is_empty());
-    assert!(manager
+    manager
         .verify_subject_approval(&fact.id, &contract)
-        .is_err());
+        .unwrap();
     assert!(manager
         .verify_read_only_schedule_approval(&fact.id, &subject(2))
         .is_err());
@@ -165,6 +165,10 @@ fn read_only_schedule_uses_effective_full_access_without_queuing_a_review() {
     manager
         .update_rule(SCHEDULE_APPROVAL_KEY, "manual")
         .unwrap();
+    manager
+        .verify_read_only_schedule_approval(&fact.id, &contract)
+        .unwrap();
+    manager.update_profile("balanced", false).unwrap();
     assert!(manager
         .verify_read_only_schedule_approval(&fact.id, &contract)
         .is_err());

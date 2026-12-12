@@ -8478,14 +8478,15 @@ impl CapabilityGateway {
         input: &Value,
     ) -> Result<Option<ApprovalProof>, Box<dyn Error>> {
         let destructive_type = policy::destructive_request_type(&descriptor.id);
-        // Disposing of an unknown native attempt requires a fresh decision about this
-        // exact request, even under Full Access. Neither a profile/rule nor a
-        // reusable remote grant proves that the person reviewed this request.
+        // Preserve the exact request review. Effective full access approves it
+        // through the same durable policy; ordinary profiles need a new decision.
         if descriptor.id == "mission.attempt.abandon"
             || (descriptor.id == "mission.attempt.takeover"
                 && input["schema_version"] == "mission.attempt.takeover.v2")
         {
-            if context.source == crate::capability::types::InvocationSource::DashboardWorker {
+            if context.source == crate::capability::types::InvocationSource::DashboardWorker
+                && !self.approval_manager.is_full_access()
+            {
                 return Err(json!({
                     "code": "approval_required",
                     "capability_id": descriptor.id,
@@ -8504,7 +8505,7 @@ impl CapabilityGateway {
                 &descriptor.id,
                 format!("高风险操作审批：{}", descriptor.name),
                 format!(
-                    "能力：{}\n风险等级：R3\n目标：{}\n来源：{}\n\n本请求必须逐次人工确认；完全放行配置或已有授权不能代替本次决定。拒绝、超时或关闭审批窗口都会阻止实际执行。",
+                    "能力：{}\n风险等级：R3\n目标：{}\n来源：{}\n\n有效的完全放行会自动批准本请求；其他档位须逐次确认。拒绝、超时或关闭审批窗口都会阻止实际执行。",
                     descriptor.id, target, context.source.as_str()
                 ),
             )?;

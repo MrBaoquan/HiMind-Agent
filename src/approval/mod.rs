@@ -1,3 +1,4 @@
+pub(crate) mod cli;
 pub(crate) mod manager;
 pub(crate) mod ownership;
 pub(crate) mod policy;

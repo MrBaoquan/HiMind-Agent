@@ -12,12 +12,17 @@ const MAX_PENDING_APPROVALS: usize = 256;
 const SCHEDULE_APPROVAL_KEY: &str = "schedule.mission.authorize";
 pub(crate) const CHANNEL_ACTION_SUBJECT: &str = "channel.action.authorization";
 const READ_ONLY_SCHEDULE_AUTO_APPROVED: &str = "read_only_schedule_full_access_auto_approved";
+const FULL_ACCESS_AUTO_APPROVED: &str = "full_access_profile_auto_approved";
 const APPROVAL_FACT_POLL_INTERVAL: Duration = Duration::from_secs(1);
 pub(super) const MAX_APPROVAL_TEXT_BYTES: usize = 16 * 1024;
 
 #[cfg(test)]
 #[path = "bound_tests.rs"]
 mod bound_tests;
+
+#[cfg(test)]
+#[path = "full_access_tests.rs"]
+mod full_access_tests;
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct LogEntry {
@@ -41,8 +46,8 @@ pub struct ApprovalManager {
 }
 
 impl ApprovalManager {
-    /// Queue a purpose-bound manual review without holding a worker thread.
-    /// Profile/rule auto-approval is intentionally unavailable for a new grant.
+    /// Persist an exact, purpose-bound review without holding a worker thread.
+    /// Only effective full access can approve a new grant automatically.
     pub(crate) fn begin_subject_approval(
         &self,
         subject: ApprovalSubject,
@@ -97,14 +102,9 @@ impl ApprovalManager {
         }
         let bytes = serde_json::to_vec(&subject).map_err(|error| error.to_string())?;
         let id = format!("subject:{:x}", Sha256::digest(bytes));
-        let (status, reason) = match read_only_schedule.then(|| self.read_only_schedule_mode()) {
-            Some(ApprovalMode::AutoApprove) => (
-                ApprovalFactStatus::Approved,
-                READ_ONLY_SCHEDULE_AUTO_APPROVED,
-            ),
-            Some(ApprovalMode::AutoDeny) => {
-                (ApprovalFactStatus::Rejected, "local_rule_auto_denied")
-            }
+        let (status, reason) = match self.bound_approval_mode(request_type) {
+            ApprovalMode::AutoApprove => (ApprovalFactStatus::Approved, FULL_ACCESS_AUTO_APPROVED),
+            ApprovalMode::AutoDeny => (ApprovalFactStatus::Rejected, "local_rule_auto_denied"),
             _ => (ApprovalFactStatus::Pending, ""),
         };
         let _lock = crate::store::atomic_file::lock(&self.facts_path)
@@ -162,9 +162,9 @@ impl ApprovalManager {
         }
         drop(_lock);
         let outcome = match fact.status {
-            ApprovalFactStatus::Approved => "按本机完全放行策略批准只读定时合同",
-            ApprovalFactStatus::Rejected => "按本机审批策略拒绝只读定时合同",
-            _ => "等待定时任务合同审批",
+            ApprovalFactStatus::Approved => "按本机完全放行策略批准合同",
+            ApprovalFactStatus::Rejected => "按本机审批策略拒绝合同",
+            _ => "等待合同审批",
         };
         self.add_log("info", &format!("{outcome}: {}", fact.title));
         // The existing global queue discovers this durable fact; there is no
@@ -192,6 +192,7 @@ impl ApprovalManager {
         &self,
         approval_id: &str,
     ) -> Result<Option<ApprovalFact>, String> {
+        self.reconcile_full_access_pending()?;
         let _lock = crate::store::atomic_file::lock(&self.facts_path)
             .map_err(|error| format!("锁定审批事实失败: {error}"))?;
         Ok(load_subject_facts(&self.facts_path)?
@@ -226,10 +227,16 @@ impl ApprovalManager {
         }
         match fact.resolution_reason.as_str() {
             "user_approved" => Ok(fact),
+            FULL_ACCESS_AUTO_APPROVED => {
+                if !self.is_full_access() {
+                    return Err("合同的完全放行授权已失效，自动执行已停止".into());
+                }
+                Ok(fact)
+            }
             READ_ONLY_SCHEDULE_AUTO_APPROVED
                 if read_only_schedule && subject.kind == "schedule.mission.authorization" =>
             {
-                if !matches!(self.read_only_schedule_mode(), ApprovalMode::AutoApprove) {
+                if !self.is_full_access() {
                     return Err("只读定时合同的完全放行授权已失效，自动执行已停止".into());
                 }
                 Ok(fact)
@@ -238,9 +245,9 @@ impl ApprovalManager {
         }
     }
 
-    fn read_only_schedule_mode(&self) -> ApprovalMode {
+    fn bound_approval_mode(&self, request_type: &str) -> ApprovalMode {
         self.get_mode_for_key_with_source(
-            SCHEDULE_APPROVAL_KEY,
+            request_type,
             ApprovalMode::Manual,
             true,
             Some("R3"),
@@ -333,8 +340,8 @@ impl ApprovalManager {
         )
     }
 
-    /// Operations whose contract requires a new human decision must not
-    /// inherit a profile, wildcard or capability auto-approval rule.
+    /// Source reviews stay manual under ordinary profiles/rules. Effective
+    /// full access is the user's explicit choice to approve all local reviews.
     pub(crate) fn request_explicit_capability_approval(
         &self,
         capability_id: &str,
@@ -538,10 +545,10 @@ impl ApprovalManager {
             risk_level,
             false,
         );
-        // Requiring a fresh human approval must not weaken an effective deny
-        // policy. All callers without this override retain configured policy.
+        // Ordinary rules cannot skip this review. Effective full access is the
+        // explicit global approval; otherwise preserve a configured denial.
         let (mode, full_access_profile_auto_approved) =
-            if force_manual && !matches!(&configured.0, ApprovalMode::AutoDeny) {
+            if force_manual && !configured.1 && !matches!(&configured.0, ApprovalMode::AutoDeny) {
                 (ApprovalMode::Manual, false)
             } else {
                 configured
@@ -696,6 +703,9 @@ impl ApprovalManager {
     }
 
     pub fn list_pending(&self) -> Vec<ApprovalRequest> {
+        if let Err(error) = self.reconcile_full_access_pending() {
+            self.add_log("error", &format!("完全放行待审同步失败: {error}"));
+        }
         let mut result = Vec::new();
         let mut expired_ids = Vec::new();
         if let Ok(mut list) = self.pending.lock() {
@@ -734,7 +744,14 @@ impl ApprovalManager {
             .map(|request| request.id.clone())
             .collect::<HashSet<_>>();
         let now = unix_now();
-        for fact in self.load_latest_facts().unwrap_or_default() {
+        let facts = self.load_latest_facts().unwrap_or_default();
+        let pending_ids: HashSet<_> = facts
+            .iter()
+            .filter(|fact| fact.status == ApprovalFactStatus::Pending)
+            .map(|fact| fact.id.as_str())
+            .collect();
+        result.retain(|request| pending_ids.contains(request.id.as_str()));
+        for fact in facts {
             if fact.status != ApprovalFactStatus::Pending || known.contains(&fact.id) {
                 continue;
             }
@@ -781,6 +798,9 @@ impl ApprovalManager {
     }
 
     pub fn list_recent_facts(&self) -> Vec<ApprovalFact> {
+        if let Err(error) = self.reconcile_full_access_pending() {
+            self.add_log("error", &format!("完全放行待审同步失败: {error}"));
+        }
         self.load_latest_facts()
             .unwrap_or_default()
             .into_iter()
@@ -972,6 +992,8 @@ impl ApprovalManager {
             settings.notification_mode = "inbox".to_string();
         }
         persist_settings_locked(&self.settings_path, &settings)?;
+        drop(_file_lock);
+        self.reconcile_full_access_pending()?;
         Ok(())
     }
 
@@ -1093,14 +1115,8 @@ impl ApprovalManager {
             // authorization is not an account switch: the Agent is designed to
             // stay fully usable without the workbench, so the local posture
             // keeps applying there.
-            if !settings.owner_user_id.is_empty() || !settings.agent_id.is_empty() {
-                if let Some((agent_id, user_id)) =
-                    crate::api::oauth::persisted_authorization_identity(&self.identity_path)
-                {
-                    if agent_id != settings.agent_id || user_id != settings.owner_user_id {
-                        return (ApprovalMode::Manual, false);
-                    }
-                }
+            if !self.settings_identity_matches(&settings) {
+                return (ApprovalMode::Manual, false);
             }
             let profile = settings.profile.as_str();
             let elevated_approval = matches!(profile, "trusted" | "full_access")
@@ -1110,13 +1126,16 @@ impl ApprovalManager {
                     .unwrap_or(false);
             let full_access =
                 profile == "full_access" && settings.risk_acknowledgement_valid(unix_now());
+            // Full access overrides every local review and stored exception.
+            // Keep the rules intact so they resume when this grant ends.
+            if full_access {
+                return (ApprovalMode::AutoApprove, true);
+            }
             let silent_deny = profile == "silent_deny";
             let risk_key = risk_level.map(|risk| format!("risk:{risk}"));
             // Resolve rules from most-specific to least-specific. A rule at a
             // more specific level must win over broader rules in either
-            // direction: an exact `manual`/`auto_deny` remains a guard even
-            // under full_access, while an exact permitted `auto_approve` must
-            // not be shadowed by a broader `manual` rule.
+            // direction for profiles other than effective full access.
             for key in [
                 Some(request_key),
                 risk_key.as_deref(),
@@ -1137,12 +1156,6 @@ impl ApprovalManager {
                     }
                     _ => {}
                 }
-            }
-            // Full access is a single, explicit global choice: skip Agent
-            // confirmation for every risk tier. It does not bypass OS ACLs,
-            // Dashboard authorization, or capability-level hard rejection.
-            if full_access {
-                return (ApprovalMode::AutoApprove, true);
             }
             if silent_deny {
                 return (ApprovalMode::AutoDeny, false);
@@ -1170,6 +1183,94 @@ impl ApprovalManager {
         } else {
             (ApprovalMode::Manual, false)
         }
+    }
+
+    fn settings_identity_matches(&self, settings: &ApprovalSettings) -> bool {
+        if !settings.owner_user_id.is_empty() || !settings.agent_id.is_empty() {
+            if let Some((agent_id, user_id)) =
+                crate::api::oauth::persisted_authorization_identity(&self.identity_path)
+            {
+                return agent_id == settings.agent_id && user_id == settings.owner_user_id;
+            }
+        }
+        true
+    }
+
+    pub(crate) fn is_full_access(&self) -> bool {
+        self.get_mode_for_key_with_source(
+            "approval.full_access",
+            ApprovalMode::Manual,
+            true,
+            None,
+            true,
+        )
+        .1
+    }
+
+    /// Re-evaluate live pending requests when the global grant changes, also
+    /// across processes. Never rewrite a rejection, cancellation or expiry.
+    /// Holding settings through the fact write serializes this with revocation.
+    fn reconcile_full_access_pending(&self) -> Result<(), String> {
+        let (_settings_lock, settings) = self.lock_settings()?;
+        let now = unix_now();
+        if settings.profile != "full_access"
+            || !settings.risk_acknowledgement_valid(now)
+            || !self.settings_identity_matches(&settings)
+        {
+            return Ok(());
+        }
+        let _facts_lock = crate::store::atomic_file::lock(&self.facts_path)
+            .map_err(|error| format!("锁定审批事实失败: {error}"))?;
+        // An unreadable primary must not resurrect a pending backup request.
+        let mut facts = load_subject_facts(&self.facts_path)?;
+        let agent_home = self
+            .facts_path
+            .parent()
+            .unwrap_or_else(|| std::path::Path::new("."));
+        let mut approved = Vec::new();
+        for fact in &mut facts {
+            if fact.status != ApprovalFactStatus::Pending
+                || (fact.expires_at_unix != 0 && fact.expires_at_unix <= now)
+                || !approval_owner_is_alive(agent_home, &fact.owner_instance_id)
+            {
+                continue;
+            }
+            if let Some(subject) = &fact.subject {
+                use sha2::{Digest, Sha256};
+                validate_approval_subject(subject)?;
+                let expected_key = if subject.kind == CHANNEL_ACTION_SUBJECT {
+                    CHANNEL_ACTION_SUBJECT
+                } else {
+                    SCHEDULE_APPROVAL_KEY
+                };
+                let expected_id = format!(
+                    "subject:{:x}",
+                    Sha256::digest(serde_json::to_vec(subject).map_err(|e| e.to_string())?)
+                );
+                if fact.schema_version < 2
+                    || fact.request_type != expected_key
+                    || fact.id != expected_id
+                {
+                    return Err("待审合同绑定不匹配，不能自动批准".into());
+                }
+            }
+            fact.status = ApprovalFactStatus::Approved;
+            fact.resolved_at_unix = now;
+            fact.resolution_reason = FULL_ACCESS_AUTO_APPROVED.into();
+            approved.push(fact.title.clone());
+        }
+        if !approved.is_empty() {
+            persist_facts_locked(&self.facts_path, &facts)?;
+            if let Ok(mut cached) = self.facts.lock() {
+                *cached = facts;
+            }
+        }
+        drop(_facts_lock);
+        drop(_settings_lock);
+        for title in approved {
+            self.add_log("info", &format!("完全放行自动批准待审请求: {title}"));
+        }
+        Ok(())
     }
 
     fn append_pending_fact(&self, request: &ApprovalRequest) -> Result<(), String> {
@@ -1321,6 +1422,7 @@ impl ApprovalManager {
                 Ok(false) => {}
                 Err(error) => return Err(error),
             }
+            self.reconcile_full_access_pending()?;
             if let Some(fact) = self.latest_fact(id)? {
                 match fact.status {
                     ApprovalFactStatus::Approved => {
@@ -1410,6 +1512,15 @@ impl ApprovalManager {
                 continue;
             }
             last_fact_poll = Instant::now();
+            if let Err(error) = self.reconcile_full_access_pending() {
+                self.remove_pending(id);
+                let _ = self.resolve_fact(
+                    id,
+                    ApprovalFactStatus::Interrupted,
+                    "approval_policy_read_failed",
+                );
+                return Err(error);
+            }
             let fact = match self.latest_fact(id) {
                 Ok(fact) => fact,
                 Err(error) => {
@@ -1969,12 +2080,12 @@ mod destructive_tests {
     }
 
     #[test]
-    fn cross_instance_settings_explicit_rules_remain_authoritative() {
+    fn cross_instance_settings_explicit_rules_remain_authoritative_under_trusted() {
         let home = test_home("cross-instance-rules");
         let requester = ApprovalManager::new_in(home.clone());
         let desktop = ApprovalManager::new_in(home.clone());
         desktop
-            .update_profile_with_duration("full_access", true, Some(0))
+            .update_profile_with_duration("trusted", true, Some(0))
             .unwrap();
         desktop.update_rule("risk:R2", "auto_deny").unwrap();
         assert!(matches!(
@@ -2236,7 +2347,7 @@ mod destructive_tests {
     }
 
     #[test]
-    fn explicit_auto_approve_is_not_misattributed_to_full_access() {
+    fn full_access_remains_the_approval_source_even_with_explicit_auto_rule() {
         let home = test_home("full-access-explicit-auto-approve");
         let manager = ApprovalManager::new_in(home.clone());
         manager.update_profile("full_access", true).unwrap();
@@ -2251,7 +2362,7 @@ mod destructive_tests {
             .unwrap());
         assert_eq!(
             manager.list_recent_facts()[0].resolution_reason,
-            "local_rule_auto_approved"
+            "full_access_profile_auto_approved"
         );
         drop(manager);
         let _ = fs::remove_dir_all(home);
@@ -2271,13 +2382,23 @@ mod destructive_tests {
     }
 
     #[test]
-    fn explicit_manual_rule_overrides_full_access_profile() {
+    fn full_access_overrides_manual_rule_until_revoked() {
         let home = test_home("full-access-manual-exception");
         let manager = ApprovalManager::new_in(home.clone());
         manager.update_profile("full_access", true).unwrap();
         manager
             .update_rule("unsafe.system.delete", "manual")
             .unwrap();
+        assert!(matches!(
+            manager.get_mode_for_key(
+                "unsafe.system.delete",
+                ApprovalMode::Manual,
+                true,
+                Some("R4")
+            ),
+            ApprovalMode::AutoApprove
+        ));
+        manager.update_profile("balanced", false).unwrap();
         assert!(matches!(
             manager.get_mode_for_key(
                 "unsafe.system.delete",
