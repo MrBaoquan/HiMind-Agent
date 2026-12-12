@@ -31,12 +31,38 @@ impl LocalRunLedger {
         if !(1..=200).contains(&limit) || offset > 1_000_000 {
             return Err("SESSION_LIMIT_INVALID".into());
         }
+        self.session_catalog_read(
+            limit,
+            offset,
+            project_ids,
+            workspace,
+            query,
+            archived,
+            deleted,
+        )
+    }
+
+    // The legacy offset API and the desktop snapshot share the same SQL and
+    // public-session exclusions. A snapshot reads this metadata once, not one
+    // independently changing query per page.
+    pub(super) fn session_catalog_read(
+        &self,
+        limit: usize,
+        offset: usize,
+        project_ids: Option<&[String]>,
+        workspace: Option<&str>,
+        query: Option<&str>,
+        archived: Option<bool>,
+        deleted: bool,
+    ) -> Result<Value, Box<dyn Error>> {
         let query = query.unwrap_or("").trim().to_lowercase();
         if query.chars().count() > 200 {
             return Err("SESSION_QUERY_TOO_LONG".into());
         }
         let projects = project_ids.map(serde_json::to_string).transpose()?;
-        let connection = self.connection()?;
+        let mut connection = self.connection()?;
+        let transaction = connection.transaction()?;
+        let connection = &transaction;
         // Match with the registry's platform path semantics (including Unicode
         // case folding on Windows), rather than SQLite's ASCII-only lower().
         let matching_workspaces = if let Some(workspace) = workspace {
@@ -181,8 +207,14 @@ impl LocalRunLedger {
                     let unresolved_send = transaction.query_row(
                         "SELECT EXISTS(
                             SELECT 1 FROM managed_session_requests WHERE operation='send'
-                            AND state IN ('prepared','indeterminate')
+                            AND state IN ('prepared','queued','dispatching','indeterminate')
                             AND json_extract(payload_json,'$.session_id')=?1
+                        ) OR EXISTS(
+                            SELECT 1 FROM managed_session_inbox_control WHERE session_id=?1
+                            AND active_item_id IS NOT NULL AND active_turn_id IS NULL
+                            AND (active_owner IS NOT NULL OR paused_reason='delivery_unknown')
+                        ) OR EXISTS(
+                            SELECT 1 FROM managed_session_history_revert WHERE session_id=?1
                         )",
                         params![session_id],
                         |row| row.get::<_, bool>(0),

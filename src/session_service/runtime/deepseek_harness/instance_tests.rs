@@ -324,6 +324,11 @@ fn unavailable_selected_opencode_send_is_durably_rejected_before_prompt_and_neve
     let session = created["session"]["session_id"].as_str().unwrap();
     let ledger = LocalRunLedger::open_default().unwrap();
     let binding = ledger.session_executor_binding(session).unwrap();
+    let reference = ledger.get_public_session_binding(session).unwrap().unwrap();
+    let gateway = crate::capability::service::CapabilityGateway::new(
+        crate::Options::from_env(),
+        Default::default(),
+    );
     let events = ledger
         .session_event_window(session, 0, "after", 50)
         .unwrap();
@@ -356,29 +361,35 @@ fn unavailable_selected_opencode_send_is_durably_rejected_before_prompt_and_neve
         let id = format!("unavailable-send-{case}");
         let input =
             json!({"session_id":session,"content":"synthetic protocol only","request_id":id});
+        let admission = crate::session_service::invoke("managed_send", &input).unwrap();
+        assert_eq!(admission["delivery_state"], "queued");
+        assert!(admission["turn_id"].is_null());
         assert_eq!(
-            crate::session_service::invoke("managed_send", &input)
-                .unwrap_err()
-                .to_string(),
+            crate::session_service::advance_queued_session(&ledger, &reference, &gateway, true)
+                .unwrap_err(),
             expected
         );
         let rejected = ledger.session_request(&id).unwrap().unwrap();
         assert_eq!(rejected.state, "rejected");
+        let duplicate = crate::session_service::invoke("managed_send", &input).unwrap();
+        assert_eq!(duplicate["created"], false);
         assert_eq!(
-            crate::session_service::invoke("managed_send", &input)
-                .unwrap_err()
-                .to_string(),
-            "SESSION_REQUEST_REJECTED"
+            duplicate["inbox_item"]["item_id"],
+            admission["inbox_item"]["item_id"]
         );
 
         // Repairing the configuration cannot turn a replay into a fresh send.
         acp_profiles::upsert(profile(&fixture, "acp.selected-a", "native-a")).unwrap();
+        let duplicate = crate::session_service::invoke("managed_send", &input).unwrap();
+        assert_eq!(duplicate["created"], false);
         assert_eq!(
-            crate::session_service::invoke("managed_send", &input)
-                .unwrap_err()
-                .to_string(),
-            "SESSION_REQUEST_REJECTED"
+            duplicate["inbox_item"]["item_id"],
+            admission["inbox_item"]["item_id"]
         );
+        crate::session_service::invoke("managed_inbox_resume", &json!({"session_id":session}))
+            .unwrap();
+        crate::session_service::advance_queued_session(&ledger, &reference, &gateway, true)
+            .unwrap();
         let reopened = LocalRunLedger::open_default().unwrap();
         assert_eq!(
             serde_json::to_value(reopened.session_request(&id).unwrap().unwrap()).unwrap(),

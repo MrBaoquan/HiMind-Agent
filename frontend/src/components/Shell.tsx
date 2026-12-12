@@ -1,6 +1,7 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, type MouseEvent as ReactMouseEvent, type ReactNode, type RefObject } from 'react';
-import { Activity, AppWindow, Blocks, BookOpen, Cable, CalendarDays, CheckCircle2, ChevronDown, CircleAlert, CircleHelp, CircleUserRound, Clapperboard, Clock3, Database, Download, ExternalLink, Eye, EyeOff, FileCode2, FileText, FolderOpen, Info, LayoutDashboard, LayoutGrid, LogOut, Menu, MessageCircle, Minus, MonitorPlay, Music, Package, PanelLeftClose, PanelLeftOpen, Puzzle, Radar, RefreshCw, Search, Settings, Sparkles, Square, Star, Terminal, Video, Workflow, Wrench, X, type LucideIcon } from 'lucide-react';
+import { Activity, AppWindow, Blocks, BookOpen, Cable, CalendarDays, CheckCircle2, ChevronDown, CircleAlert, CircleHelp, CircleUserRound, Clapperboard, Clock3, Database, Download, ExternalLink, Eye, EyeOff, FileCode2, FileText, FolderOpen, Inbox, Info, LayoutDashboard, LayoutGrid, LogOut, Menu, MessageCircle, Minus, MonitorPlay, Music, Package, Puzzle, Radar, RefreshCw, Search, Settings, Sparkles, Square, Star, Terminal, Video, Workflow, Wrench, X, type LucideIcon } from 'lucide-react';
 import { BusyIndicator } from './BusyIndicator';
+import { ArrowLeft } from 'lucide-react';
 import { useModalFocus } from './useModalFocus';
 import type { NavigationTarget, PageKey } from '../types';
 import { pageLabel, visibleNavigationSections, primaryNavigationItems, navigationSectionForPage, type NavigationItem } from '../navigation';
@@ -10,6 +11,8 @@ import { shortRunId, taskElapsedSeconds, taskTypeLabel } from '../pages/taskView
 import { formatElapsedCn } from '../pages/workflowRunView';
 import { invoke } from '@tauri-apps/api/core';
 import { getCurrentWindow } from '@tauri-apps/api/window';
+import './ProductWorkspace.css';
+import { useAppTheme } from './useAppTheme';
 
 /**
  * 常驻运行条的数据：只取「第一条在跑的运行」做代表，数量用来提示后面还有。
@@ -44,6 +47,7 @@ type ShellProps = {
   currentPage: PageKey;
   approvalCount: number;
   workflowApprovalCount: number;
+  inboxComplete?: boolean;
   identity: DashboardIdentityStatus | null;
   dashboardEnabled: boolean;
   agentVersion: string;
@@ -55,6 +59,9 @@ type ShellProps = {
   activeRun: ActiveRunSummary | null;
   quickPluginViews: PluginQuickAccessView[];
   onNavigate: (target: NavigationTarget) => void;
+  onBack?: () => void;
+  onOpenSearch?: () => void;
+  backLabel?: string;
   onOpenPluginView: (pluginId: string, viewId: string) => void;
   onOpenSettings: () => void;
   onOpenDashboard: () => void;
@@ -314,7 +321,7 @@ function QuickAccessDialog({ views, favorites, hidden, usage, onToggleFavorite, 
 }
 type MenuKey = 'agent' | 'view' | 'help';
 
-function AppMenuBar({ currentPage, inboxCount, agentVersion, updateBusy, dashboardEnabled, currentTask, activeRunCount, sidebarCollapsed, sidebarTrigger, onToggleSidebar, onNavigate, onOpenDashboard, onOpenBuiltinAi, onCheckUpdate, onOpenAgentDirectory, onQuit }: Pick<ShellProps, 'currentPage' | 'agentVersion' | 'updateBusy' | 'dashboardEnabled' | 'currentTask' | 'activeRunCount' | 'onNavigate' | 'onOpenDashboard' | 'onOpenBuiltinAi' | 'onCheckUpdate' | 'onOpenAgentDirectory' | 'onQuit'> & { inboxCount: number; sidebarCollapsed: boolean; sidebarTrigger: RefObject<HTMLButtonElement | null>; onToggleSidebar: () => void }) {
+function AppMenuBar({ currentPage, inboxCount, inboxComplete = true, agentVersion, updateBusy, dashboardEnabled, currentTask, activeRunCount, drawerOpen, sidebarTrigger, onToggleSidebar, onNavigate, onBack, backLabel, onOpenSearch, onOpenDashboard, onOpenBuiltinAi, onCheckUpdate, onOpenAgentDirectory, onQuit }: Pick<ShellProps, 'currentPage' | 'inboxComplete' | 'agentVersion' | 'updateBusy' | 'dashboardEnabled' | 'currentTask' | 'activeRunCount' | 'onNavigate' | 'onBack' | 'backLabel' | 'onOpenSearch' | 'onOpenDashboard' | 'onOpenBuiltinAi' | 'onCheckUpdate' | 'onOpenAgentDirectory' | 'onQuit'> & { inboxCount: number; drawerOpen: boolean; sidebarTrigger: RefObject<HTMLButtonElement | null>; onToggleSidebar: () => void }) {
   const [openMenu, setOpenMenu] = useState<MenuKey | null>(null);
   const [aboutOpen, setAboutOpen] = useState(false);
   const menuBarRef = useRef<HTMLDivElement>(null);
@@ -364,7 +371,7 @@ function AppMenuBar({ currentPage, inboxCount, agentVersion, updateBusy, dashboa
     void invoke('window_toggle_maximize').catch(error => console.error('窗口最大化失败', error));
   };
   const menuBadge = (item: NavigationItem) => item.badgeKey === 'inbox' && inboxCount > 0 ? <span className="menu-badge">{inboxCount}</span> : null;
-  const taskCenterLabel = pageLabel('tasks');
+  const taskCenterLabel = '执行动态';
   // 状态入口同时覆盖两条执行线：工作台任务（currentTask）和本机工作流/技能运行。
   // 后者以前只有停在「工作流」页才看得见，切到别的页面就不知道还有东西在跑。
   const busyLabel = currentTask ? '执行中' : activeRunCount > 0 ? `${activeRunCount} 个运行中` : '';
@@ -374,25 +381,24 @@ function AppMenuBar({ currentPage, inboxCount, agentVersion, updateBusy, dashboa
       ? `${taskCenterLabel} · ${activeRunCount} 个任务运行中`
       : `${taskCenterLabel} · 当前没有执行中的任务`;
   const visibleSections = visibleNavigationSections({ dashboardEnabled });
-  const conversationMode = currentPage === 'builtin-ai';
-  const sidebarLabel = conversationMode ? '主导航' : sidebarCollapsed ? '展开侧栏' : '收缩侧栏';
+
   return (
     <>
-      <div className="app-menu-bar" ref={menuBarRef} aria-label="应用菜单" data-tauri-drag-region onDoubleClick={handleTitleBarDoubleClick}>
+      <div className="app-menu-bar" data-navigation-history={onBack ? 'true' : undefined} ref={menuBarRef} aria-label="应用菜单" data-tauri-drag-region onDoubleClick={handleTitleBarDoubleClick}>
         <button
           type="button"
           ref={sidebarTrigger}
           className="app-sidebar-toggle"
-          title={sidebarLabel}
-          aria-label={sidebarLabel}
+          title="主导航"
+          aria-label="主导航"
           aria-controls="shell-sidebar"
-          aria-haspopup={conversationMode ? 'dialog' : undefined}
-          aria-expanded={conversationMode ? !sidebarCollapsed : undefined}
-          aria-pressed={conversationMode ? undefined : sidebarCollapsed}
+          aria-haspopup="dialog"
+          aria-expanded={drawerOpen}
           onClick={onToggleSidebar}
         >
-          {conversationMode ? <Menu size={19} aria-hidden="true" /> : sidebarCollapsed ? <PanelLeftOpen size={16} aria-hidden="true" /> : <PanelLeftClose size={16} aria-hidden="true" />}
+          <Menu size={19} aria-hidden="true" />
         </button>
+        {onBack ? <button type="button" className="app-history-back" title={`${backLabel || '返回来源'} · Alt+←`} aria-label={backLabel || '返回来源'} onClick={() => runAction(onBack)}><ArrowLeft size={17} aria-hidden="true" /></button> : null}
         <div className="app-menu-brand" aria-label="HiMind Agent" data-tauri-drag-region>
           <span className="app-menu-brand-mark"><span /></span>
           <strong>HiMind Agent</strong>
@@ -413,7 +419,7 @@ function AppMenuBar({ currentPage, inboxCount, agentVersion, updateBusy, dashboa
           ) : null}
         </div>
 
-        <div className="app-menu-group">
+        <div className="app-menu-group app-view-menu">
           <button type="button" className={openMenu === 'view' ? 'active' : ''} onClick={() => toggleMenu('view')} aria-expanded={openMenu === 'view'}>
             查看 <ChevronDown size={13} aria-hidden="true" />
           </button>
@@ -424,14 +430,14 @@ function AppMenuBar({ currentPage, inboxCount, agentVersion, updateBusy, dashboa
                   {section.label ? <div className="app-menu-section-label">{section.label}</div> : null}
                   {section.items.map(item => {
                     const Icon = item.icon;
-                    return <button type="button" role="menuitem" key={item.key} onClick={() => runAction(() => onNavigate(item.key))}><Icon size={16} /><span>{item.label}</span>{menuBadge(item)}</button>;
+                    return <button type="button" role="menuitem" key={item.key} onClick={() => runAction(() => onNavigate(item.target || item.key))}><Icon size={16} /><span>{item.label}</span>{menuBadge(item)}</button>;
                   })}
                 </div>)}
             </div>
           ) : null}
         </div>
 
-        <div className="app-menu-group">
+        <div className="app-menu-group app-help-menu">
           <button type="button" className={openMenu === 'help' ? 'active' : ''} onClick={() => toggleMenu('help')} aria-expanded={openMenu === 'help'}>
             帮助 <ChevronDown size={13} aria-hidden="true" />
           </button>
@@ -444,22 +450,26 @@ function AppMenuBar({ currentPage, inboxCount, agentVersion, updateBusy, dashboa
         </div>
         <div className="app-menu-drag-space" aria-hidden="true" data-tauri-drag-region />
         <div className="app-title-actions" aria-label="任务与帮助">
+          {onOpenSearch ? <button type="button" className="app-inbox-button app-search-button" aria-label="全局查找" title="全局查找（Ctrl+K）" aria-keyshortcuts="Control+K Meta+K" onClick={() => runAction(onOpenSearch)}><Search size={15} /><span className="product-inbox-label">查找</span></button> : null}
+          <button type="button" className={`app-inbox-button${currentPage === 'inbox' ? ' active' : ''}`} onClick={() => runAction(() => onNavigate({ page: 'inbox', navigation: 'push' }))} title={inboxComplete ? `待处理 · ${inboxCount} 项` : `待处理 · 已读取 ${inboxCount} 项，部分来源暂未完整读取`} aria-label={inboxComplete ? `待处理，${inboxCount} 项` : `待处理，已读取 ${inboxCount} 项`} aria-current={currentPage === 'inbox' ? 'page' : undefined}>
+            <Inbox size={16} aria-hidden="true" /><span className="product-inbox-label">待处理</span><span className="app-inbox-count">{inboxComplete ? inboxCount : inboxCount ? `${inboxCount}+` : '…'}</span>
+          </button>
           <button
             type="button"
-            className={`app-status-chip${busyLabel ? ' running' : ''}${currentPage === 'tasks' ? ' active' : ''}`}
-            onClick={() => runAction(() => onNavigate('tasks'))}
+            className={`app-status-chip${busyLabel ? ' running' : ''}`}
+            onClick={() => runAction(() => onNavigate({ page: 'work', workView: 'running' }))}
             title={statusTitle}
             aria-label={busyLabel ? `${taskCenterLabel}，${busyLabel}` : taskCenterLabel}
-            aria-current={currentPage === 'tasks' ? 'page' : undefined}
           >
             <Activity size={16} strokeWidth={1.9} aria-hidden="true" />
+            <span className="product-task-label">执行动态</span>
             {busyLabel ? <span className="app-status-chip-state"><BusyIndicator size={12} /><span>{busyLabel}</span></span> : null}
           </button>
           <span className="app-task-status-announcement" role="status" aria-atomic="true">{statusTitle}</span>
           <button
             type="button"
             className={`app-help-button${currentPage === 'help' ? ' active' : ''}`}
-            onClick={() => runAction(() => onNavigate('help'))}
+            onClick={() => runAction(() => onNavigate({ page: 'help', navigation: 'push' }))}
             title="帮助中心 · 查看能做什么"
             aria-label="帮助中心"
             aria-current={currentPage === 'help' ? 'page' : undefined}
@@ -490,24 +500,20 @@ function AppMenuBar({ currentPage, inboxCount, agentVersion, updateBusy, dashboa
   );
 }
 
-export function Shell({ currentPage, approvalCount, workflowApprovalCount, identity, dashboardEnabled, agentVersion, updateBusy, currentTask, activeRunCount, activeRun, quickPluginViews, onNavigate, onOpenPluginView, onOpenSettings, onOpenDashboard, onOpenBuiltinAi, onCheckUpdate, onOpenAgentDirectory, onQuit, children }: ShellProps) {
+export function Shell({ currentPage, approvalCount, workflowApprovalCount, inboxComplete = true, identity, dashboardEnabled, agentVersion, updateBusy, currentTask, activeRunCount, activeRun, quickPluginViews, onNavigate, onBack, backLabel, onOpenSearch, onOpenPluginView, onOpenSettings, onOpenDashboard, onOpenBuiltinAi, onCheckUpdate, onOpenAgentDirectory, onQuit, children }: ShellProps) {
+  useAppTheme();
   const conversationMode = currentPage === 'builtin-ai';
-  const [conversationSidebarOpen, setConversationSidebarOpen] = useState(false);
-  const [wideNavigation, setWideNavigation] = useState(() => window.matchMedia('(min-width: 1024px)').matches);
+  const section = navigationSectionForPage(currentPage);
+  const [navigationOpen, setNavigationOpen] = useState(false);
+  const [wideNavigation, setWideNavigation] = useState(() => window.matchMedia('(min-width: 611px)').matches);
   useEffect(() => {
-    const media = window.matchMedia('(min-width: 1024px)');
+    const media = window.matchMedia('(min-width: 611px)');
     const sync = () => setWideNavigation(media.matches);
     sync();
     media.addEventListener('change', sync);
     return () => media.removeEventListener('change', sync);
   }, []);
-  const [sidebarCollapsed, setSidebarCollapsed] = useState(() => {
-    try {
-      return window.localStorage.getItem('himind.sidebar.collapsed') === '1';
-    } catch {
-      return false;
-    }
-  });
+
   const [accountMenuOpen, setAccountMenuOpen] = useState(false);
   const [quickAccessOpen, setQuickAccessOpen] = useState(false);
   const [favoriteQuickAccessKeys, setFavoriteQuickAccessKeys] = useState<string[]>(readQuickAccessFavorites);
@@ -558,28 +564,18 @@ export function Shell({ currentPage, approvalCount, workflowApprovalCount, ident
       contentRef.current?.querySelector<HTMLElement>('[data-conversation-entry]')?.focus({ preventScroll: true });
     }
   }, [currentPage]);
-  const drawerOpen = conversationMode && conversationSidebarOpen;
-  const conversationRail = conversationMode && wideNavigation;
-  const closeConversationSidebar = () => {
+  const drawerOpen = navigationOpen;
+  const closeNavigation = () => {
     setAccountMenuOpen(false);
-    setConversationSidebarOpen(false);
+    setNavigationOpen(false);
   };
-  useModalFocus(sidebarDrawer, drawerOpen, closeConversationSidebar, sidebarDrawerClose, sidebarTrigger);
-  useEffect(() => {
-    if (!conversationMode) setConversationSidebarOpen(false);
-  }, [conversationMode]);
+  useModalFocus(sidebarDrawer, drawerOpen, closeNavigation, sidebarDrawerClose, sidebarTrigger);
   useEffect(() => {
     const nav = sidebarNavRef.current;
     if (!nav) return;
     nav.querySelector<HTMLButtonElement>('button.active')?.scrollIntoView({ block: 'nearest' });
   }, [currentPage, dashboardEnabled]);
-  useEffect(() => {
-    try {
-      window.localStorage.setItem('himind.sidebar.collapsed', sidebarCollapsed ? '1' : '0');
-    } catch {
-      // Local storage may be unavailable in restricted webview profiles.
-    }
-  }, [sidebarCollapsed]);
+
   useEffect(() => {
     try {
       window.localStorage.setItem(QUICK_ACCESS_FAVORITES_KEY, JSON.stringify(favoriteQuickAccessKeys));
@@ -664,23 +660,22 @@ export function Shell({ currentPage, approvalCount, workflowApprovalCount, ident
   };
   // The rail is narrow, so the account row keeps a short name and a one-word
   // state while the wider account popover carries the fuller wording.
-  const accountName = dashboardEnabled ? (identity?.authorized ? identity.user_name || 'HiMind 账号' : 'HiMind 账号') : '本机运行';
+  const accountName = dashboardEnabled ? (identity?.authorized ? identity.user_name || 'HiMind 账号' : '登录') : '本机运行';
   const accountStatus = dashboardEnabled ? (identity?.authorized ? '已连接' : '未连接') : '服务就绪';
   const accountDetail = dashboardEnabled ? (identity?.authorized ? '当前工作台账号' : '尚未连接工作台账号') : '本机服务已就绪';
   const accountHealthy = !dashboardEnabled || Boolean(identity?.authorized);
   const accountInitial = dashboardEnabled && identity?.authorized ? (identity.user_name || '').trim().slice(0, 1) : '';
 
   return (
-    <div className={`shell${conversationMode ? ' conversation-shell' : ''}`}>
-      <AppMenuBar currentPage={currentPage} inboxCount={approvalCount + workflowApprovalCount} agentVersion={agentVersion} updateBusy={updateBusy} dashboardEnabled={dashboardEnabled} currentTask={currentTask} activeRunCount={activeRunCount} sidebarCollapsed={conversationMode ? !drawerOpen : sidebarCollapsed} sidebarTrigger={sidebarTrigger} onToggleSidebar={() => {
-        if (!conversationMode) setSidebarCollapsed(current => !current);
-        else if (drawerOpen) closeConversationSidebar();
-        else setConversationSidebarOpen(true);
-      }} onNavigate={onNavigate} onOpenDashboard={onOpenDashboard} onOpenBuiltinAi={onOpenBuiltinAi} onCheckUpdate={onCheckUpdate} onOpenAgentDirectory={onOpenAgentDirectory} onQuit={onQuit} />
-      <div className={`shell-body${drawerOpen && conversationRail ? ' conversation-drawer-over-rail' : ''}`}>
-        {drawerOpen ? <div className="conversation-nav-scrim" aria-hidden="true" onClick={closeConversationSidebar} /> : null}
-        <aside ref={sidebarDrawer} id="shell-sidebar" className={`sidebar${drawerOpen ? ' conversation-nav-drawer' : conversationRail ? ' collapsed conversation-nav-rail' : sidebarCollapsed && !conversationMode ? ' collapsed' : ''}`} hidden={conversationMode && !drawerOpen && !conversationRail} role={drawerOpen ? 'dialog' : undefined} aria-modal={drawerOpen || undefined} aria-label={drawerOpen ? '主导航' : undefined}>
-        {drawerOpen ? <header className="conversation-nav-head"><strong>HiMind Agent</strong><button ref={sidebarDrawerClose} type="button" className="btn btn-icon" aria-label="关闭主导航" onClick={closeConversationSidebar}><X size={17} aria-hidden="true" /></button></header> : null}
+    <div className={`shell product-workspace${conversationMode ? ' conversation-shell' : ''}`}>
+      <AppMenuBar currentPage={currentPage} inboxCount={approvalCount + workflowApprovalCount} inboxComplete={inboxComplete} agentVersion={agentVersion} updateBusy={updateBusy} dashboardEnabled={dashboardEnabled} currentTask={currentTask} activeRunCount={activeRunCount} drawerOpen={drawerOpen} sidebarTrigger={sidebarTrigger} onToggleSidebar={() => {
+        if (drawerOpen) closeNavigation();
+        else setNavigationOpen(true);
+      }} onNavigate={onNavigate} onBack={onBack} backLabel={backLabel} onOpenSearch={onOpenSearch} onOpenDashboard={onOpenDashboard} onOpenBuiltinAi={onOpenBuiltinAi} onCheckUpdate={onCheckUpdate} onOpenAgentDirectory={onOpenAgentDirectory} onQuit={onQuit} />
+      <div className={`shell-body${drawerOpen && wideNavigation ? ' product-drawer-over-rail' : ''}`}>
+        {drawerOpen ? <div className="product-nav-scrim" aria-hidden="true" onClick={closeNavigation} /> : null}
+        <aside ref={sidebarDrawer} id="shell-sidebar" className={`sidebar ${drawerOpen ? 'product-nav-drawer' : 'product-nav-rail'}`} hidden={!drawerOpen && !wideNavigation} role={drawerOpen ? 'dialog' : undefined} aria-modal={drawerOpen || undefined} aria-label={drawerOpen ? '主导航' : undefined}>
+        {drawerOpen ? <header className="product-nav-head"><strong>HiMind Agent</strong><button ref={sidebarDrawerClose} type="button" className="btn btn-icon" aria-label="关闭主导航" onClick={closeNavigation}><X size={17} aria-hidden="true" /></button></header> : null}
         <nav ref={sidebarNavRef} aria-label="主导航">
           <div className="sidebar-nav-group">
             {primaryNavigationItems.map(item => <button
@@ -689,7 +684,7 @@ export function Shell({ currentPage, approvalCount, workflowApprovalCount, ident
               className={item.pages.includes(currentPage) ? 'active' : ''}
               onClick={() => {
                 if (item.key === 'builtin-ai' && !conversationMode && !wideNavigation) focusConversationEntry.current = true;
-                if (drawerOpen) closeConversationSidebar();
+                if (drawerOpen) closeNavigation();
                 onNavigate(item.key);
               }}
               aria-current={item.pages.includes(currentPage) ? 'page' : undefined}
@@ -741,7 +736,7 @@ export function Shell({ currentPage, approvalCount, workflowApprovalCount, ident
         </div>
         </aside>
         <main className={`main${conversationMode ? ' builtin-ai-main' : ''}`} inert={drawerOpen}>
-          {!conversationMode && normalizedQuickPluginViews.length ? (
+          {normalizedQuickPluginViews.length ? (
             <div className="quick-access-bar" aria-label="快捷入口">
               <span className="quick-access-caption">快捷工具</span>
               <div className="quick-access-items" role="toolbar" aria-label="插件快捷入口">
@@ -797,10 +792,10 @@ export function Shell({ currentPage, approvalCount, workflowApprovalCount, ident
               returnFocusRef={quickAccessTriggerRef}
             />
           ) : null}
-          <div className="main-content" ref={contentRef}>
-            {(navigationSectionForPage(currentPage)?.items.length ?? 0) > 1 ? <nav className="section-navigation" aria-label={`${navigationSectionForPage(currentPage)?.label}导航`}>
-              {navigationSectionForPage(currentPage)?.items.filter(item => !item.visibleIf || item.visibleIf({ dashboardEnabled })).map(item => <button type="button" key={item.key} className={currentPage === item.key ? 'active' : ''} aria-current={currentPage === item.key ? 'page' : undefined} onClick={() => onNavigate(item.key)}>{item.label}{item.badgeKey === 'inbox' && approvalCount + workflowApprovalCount > 0 ? ` (${approvalCount + workflowApprovalCount})` : ''}</button>)}
+          {section && section.items.length > 1 ? <nav className="section-navigation" aria-label={`${section.label}导航`}>
+              {section.items.filter(item => !item.visibleIf || item.visibleIf({ dashboardEnabled })).map(item => <button type="button" key={item.key} className={currentPage === item.key ? 'active' : ''} aria-current={currentPage === item.key ? 'page' : undefined} onClick={() => onNavigate(item.target || item.key)}>{item.label}{item.badgeKey === 'inbox' && approvalCount + workflowApprovalCount > 0 ? ` (${approvalCount + workflowApprovalCount})` : ''}</button>)}
             </nav> : null}
+          <div className="main-content" ref={contentRef}>
             {currentPage === 'builtin-ai' ? null : dashboardEnabled && currentTask ? (
               <button type="button" className="current-task-strip" onClick={() => onNavigate('tasks')} title="查看我的任务">
                 <BusyIndicator size={15} />

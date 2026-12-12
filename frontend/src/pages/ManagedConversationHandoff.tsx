@@ -53,15 +53,21 @@ export function ManagedConversationHandoff({ projectId, source, close, stage }: 
     if (!target || !generated || !request.trim() || applying) return;
     setIssue(''); setApplying(true);
     try {
-      const [live, available] = await Promise.all([
+      const [live, available, sourceNow] = await Promise.all([
         managedSessions.get(target.session_id),
         managedSessions.list({ project_id: projectId, include_children: false, archived: false, limit: 100 }),
+        managedSessions.events(source.session_id, undefined, 'latest'),
       ]);
       if (!dialog.current?.open) return;
+      if ((sourceNow.history_revision ?? 0) !== (loaded?.page.history_revision ?? 0)
+        || conversationHandoff(source, sourceNow, request).history !== generated.history) {
+        setIssue('交接内容有更新。请重新读取来源记录并核对预览。');
+        return;
+      }
       if (live.session.session_id !== target.session_id || live.session.project_id !== projectId
         || live.session.runtime_provider !== target.runtime_provider || !available.sessions.some(session => session.session_id === targetId && session.project_id === projectId && !available.summaries[target.session_id]?.archived)) {
         setIssue('目标会话已无法核实，请重新选择。');
-      } else if (!live.turn_state || live.turn_state.active_turn || live.pending_input?.length) {
+      } else if (!live.turn_state || live.turn_state.active_turn || live.pending_input?.length || live.pending_revert) {
         setIssue('目标会话仍在运行、等待处理，或尚未报告状态。请选择其他会话。');
       } else {
         const reason = stage(live.session, generated.draft);
@@ -76,7 +82,7 @@ export function ManagedConversationHandoff({ projectId, source, close, stage }: 
     <p>交接文字到同项目的另一份草稿，确认后再发送。</p>
     <p>图片、文件权限、工具状态和审批仍留在原对话。</p>
     {issue ? <p role="alert">{issue}</p> : null}
-    {!loaded && issue ? <button type="button" className="btn" onClick={() => setReload(value => value + 1)}>重新读取</button> : null}
+    {issue ? <button type="button" className="btn" onClick={() => setReload(value => value + 1)}>重新读取</button> : null}
     {!loaded && !issue ? <p role="status"><BusyIndicator />读取可交接的记录…</p> : null}
     {loaded && !targets.length ? <p role="status">没有可接收交接的对话。请先在同一项目新建或恢复一个对话。</p> : null}
     {loaded?.catalog.next_cursor ? <p>目标列表仅显示最近 100 条对话。</p> : null}

@@ -12,8 +12,10 @@ Agent 向授权插件视图注入 `window.HiMindConversation` 会话 SDK。SDK �
 ## 执行与提案
 
 - 新对话优先使用已同步的 Codex Agent 网关，其次是已同步的 Claude Code Agent 网关。确定执行器后沿用该受管绑定，路由不可用时显示原因。Codex 使用文本建议模式。Claude Code 发送纯文本，沿用空工具与严格 MCP 配置，每轮经原生回执确认。通用受管会话支持的附件、工具和权限取决于客户端，此入口只提交文本。OpenCode、DeepSeek Harness ACP、外部历史与内置 DSH 均未接入此入口。
-- 为每轮生成一次 `requestId`，调用 `send({requestId, target, message})` 投递。可单次调用 `status({requestId, proposalSchema})`，或调用 `observe({requestId, proposalSchema}, {signal, onStatus})` 轮询。取消 `signal` 结束本地等待。用户请求停止时调用 `stop(requestId)`，随后等待终态。Agent 将完成事件与同一轮的回复匹配。
-- 如果 `HiMindConversation.observationError(error)` 识别为投递结果可能不明，保留会话 ID、请求 ID 和原目标，按原标识核对状态。观察上限到达时产生 `observation_timeout`，插件应提示用户核对原请求。当前两个插件在同一视图中保留会话，收起后可以重新展开。视图刷新后，历史仍可在 Agent 的项目对话中查看，插件面板从新会话开始。
+- 为每轮生成一次 `requestId`，调用 `send({requestId, target, message})` 持久入队，首次回执为 `queued`。执行器接受后，状态查询带回真实 `turn_id` 和可续接的 `cursor`。可单次调用 `status({requestId, proposalSchema})`，或调用 `observe({requestId, proposalSchema}, {signal, onStatus})` 持续观察。用户请求停止时调用 `stop(requestId)`，随后等待终态。Agent 将完成事件与同一轮的回复匹配。
+- `observe` 收到会话变化通知后按原请求回读状态。正在观察同一会话的请求共用宿主等待，宿主按插件、视图及会话校验范围。通知超时或不可用时，SDK 定期回读。取消观察或关闭面板只结束本地等待。
+- Codex 可以在当轮请求中提出结构化业务追问。`status` 返回本轮 `questions`，调用 `answerQuestion({requestId, turnId, interactionId, answers})` 提交文本或选项。宿主重新校验对象版本与当前轮次，每个原生请求只提交一次。默认面板会在恢复对话后显示仍有效的追问。提案会话限文本建议和业务澄清，命令审批及敏感输入仍由宿主拒绝。
+- 如果 `HiMindConversation.observationError(error)` 识别为投递结果可能不明，保留会话 ID、请求 ID 和原目标，按原标识核对状态。观察上限到达时产生 `observation_timeout`，插件应提示用户核对原请求。插件可用相同 `conversationId` 调用 `restore({after})` 继续观察之前的请求。默认面板按插件视图、目录和 `persistenceKey` 在本地记录会话 ID。未知投递用 `reconcile(requestId)` 核对，停止或失败后的队列用 `resume()` 继续。
 - 模型返回 `{schema, text}`，Agent 核验结构和长度。插件把响应与发起它的请求及已冻结目标关联，并自行呈现提案卡片、领域差异和审阅操作。模型输出不能指定能力、路径或写入。Agent 从不提供通用的“采纳”按钮，也不调用业务写接口。应用、版本冲突检测、拒绝和撤销均由插件的领域 API 及其审批策略负责。
 
 ## 首批适配
@@ -25,7 +27,7 @@ Agent 向授权插件视图注入 `window.HiMindConversation` 会话 SDK。SDK �
 
 现有 AI 粗剪使用时间线版本、转写、视频片段和媒体引用。首批复用通过素材检索验证，粗剪与收藏偏好的联动暂未接入。UI 能力由各插件逐步建设，两个插件可共享相同的上下文、会话、发送回执、事件状态及停止协议，同时使用各自界面呈现项目、素材和提案。
 
-旧版插件使用 `HiMindConversation.open`。SDK v2 以 `create` 提供会话控制，旧插件需要同步升级。业务提案与宿主能力继续使用 v1 协议。对于旧宿主，调用方通过检查 `HiMindConversation?.create` 提示当前版本是否支持插件对话。
+旧版插件使用 `HiMindConversation.open`。SDK v3 以 `create` 提供会话控制。`capabilities.queue`、`capabilities.restore`、`capabilities.resultCursor` 描述共享队列和恢复能力。业务提案与宿主能力继续使用 v1 协议。对于旧宿主，调用方通过检查 `HiMindConversation?.create` 提示当前版本是否支持插件对话。
 
 ## 可选的默认面板
 
@@ -46,6 +48,6 @@ const panel = mountConversationPanel(container, {
 
 - 插件决定入口、容器、展开和关闭。可传 `onClose` 显示收起按钮，调用 `focusInput()` 在展开时聚焦。目标变化时调用 `refreshTarget()` 刷新标签和提案按钮。卸载调用 `dispose()` 释放 DOM 和观察，运行中的会话继续由 Agent 管理。
 - `workspace` 可显式传入，默认使用插件视图的工作区。每轮在发送时读取 `getTarget()`。该函数返回 `{kind, id, version?, label?}` 或 `null`。展示用的 `label` 保留在组件本地。插件可传 `emptyTargetMessage` 和 `onMissingTarget`，指引用户选择上下文。
-- 面板呈现本视图中最近 30 轮、纯文本回复、提案、发送、停止与核对。投递不明时保留输入和原请求，待核对后更新。刷新视图会重新挂载一个新会话。
+- 面板恢复最近 30 轮并显示预览、结果、提案、排队和核对状态。排队项可编辑或取消，当前轮可以停止。`edit({requestId, revision, message})` 仅更新队列中的用户输入和消息版本。
 - 省略 `onReview` 时只展示回复及提案文本。提供回调时，用户点击才交付原轮的提案和版本。插件需在处理前重新校验领域格式和版本。回调失败可抛出面向用户的说明。
 - `inputLabel`、`placeholder`、`sendLabel`、`proposalTitle` 与 `reviewLabel` 可按场景配置。容器可用 `--himind-chat-surface`、`--himind-chat-text`、`--himind-chat-muted`、`--himind-chat-accent`、`--himind-chat-border`、`--himind-chat-radius` 等变量继承插件主题。插件也可直接接入 SDK 自行渲染。

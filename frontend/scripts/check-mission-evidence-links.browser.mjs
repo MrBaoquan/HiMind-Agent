@@ -1,0 +1,42 @@
+import assert from 'node:assert/strict';
+import { createRequire } from 'node:module';
+import { dirname, resolve } from 'node:path';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+import { writeFileSync } from 'node:fs';
+import { createServer } from 'vite';
+import react from '@vitejs/plugin-react';
+import { createRuntime } from './remediation/service-ui-runtime.mjs';
+const root = resolve(dirname(fileURLToPath(import.meta.url)), '..'), runtime = createRuntime('evidence-links', { shortTemporary: true });
+const require = createRequire(import.meta.url); const { chromium } = process.env.PLAYWRIGHT_MODULE ? await import(pathToFileURL(process.env.PLAYWRIGHT_MODULE).href) : require('playwright');
+const server = await createServer({ root, cacheDir: runtime.cache, configFile: false, plugins: [react()], server: { host: '127.0.0.1', port: 0 } });
+await server.listen(); const browser = await chromium.launch({ headless: true, channel: 'msedge' }); const page = await browser.newPage({ viewport: { width: 1013, height: 680 } });
+const checks = [], errors = []; page.on('pageerror', error => errors.push(error.message));
+try {
+  await page.goto(`http://127.0.0.1:${server.httpServer.address().port}/scripts/fixtures/mission-evidence-links.html`, { timeout: 120000, waitUntil: 'domcontentloaded' });
+  const overview = page.getByRole('region', { name: '交付概览', exact: true }).locator('[data-attempt-id="current"]');
+  for (const group of await page.getByRole('region', { name: '交付概览', exact: true }).locator('.mission-delivery-group').all()) if (!await group.evaluate(node => node.open)) await group.locator(':scope > summary').click();
+  await overview.waitFor();
+  await overview.getByRole('button', { name: '查看实现结果的来源运行', exact: true }).click();
+  await overview.getByRole('button', { name: '查看独立验收的来源运行', exact: true }).click();
+  assert.deepEqual(await page.evaluate(() => window.evidenceLinkClicks), ['current-impl', 'current-review']);
+  const entries = page.getByRole('region', { name: '当前尝试', exact: true }).locator('.mission-task-evidence-entries');
+  for (const summary of await entries.locator('summary').all()) await summary.click();
+  assert.deepEqual(await entries.locator('.mission-evidence-record').allTextContents(), await overview.locator('.mission-evidence-record').allTextContents());
+  assert.doesNotMatch(await entries.innerText(), /DECOY|旧尝试失败证据|old-impl|old-review/);
+  assert.match(await entries.innerText(), /未提供正文/);
+  checks.push('overview-and-task-row-share-exact-source-runs-without-decoy-plan-run-or-fabricated-body');
+  const missing = page.getByRole('region', { name: '缺少运行引用', exact: true });
+  for (const summary of await missing.locator('.mission-task-evidence-entry > summary').all()) await summary.click();
+  assert.equal(await missing.locator('[data-evidence-run-id]').count(), 0);
+  assert.match(await missing.innerText(), /未提供运行号/);
+  await page.evaluate(() => window.evidenceLinksFixture.setRejected(true));
+  await page.getByRole('region', { name: '当前尝试', exact: true }).locator('.mission-task-evidence > .mission-attempt-evidence > p').filter({ hasText: '本次验收未通过，保留失败证据' }).waitFor();
+  assert.match(await entries.innerText(), /当前核验失败正文/);
+  assert.doesNotMatch(await entries.innerText(), /DECOY/);
+  checks.push('missing-reference-has-no-open-action-and-rejected-verdict-retains-current-failure-evidence');
+  await page.screenshot({ path: resolve(runtime.directory, 'evidence-links.png'), fullPage: true });
+  assert.deepEqual(errors, []);
+  writeFileSync(resolve(runtime.directory, 'result.json'), JSON.stringify({ passed: true, coverage: 'real-evidence-components-no-run-load-or-submission', checks, errors }, null, 2));
+  console.log(JSON.stringify({ passed: true, checks, evidence: runtime.directory }));
+} catch (error) { await page.screenshot({ path: resolve(runtime.directory, 'failure.png') }).catch(() => {}); writeFileSync(resolve(runtime.directory, 'failure.txt'), String(error) + '\n' + JSON.stringify({ checks, errors })); throw error; }
+finally { await browser.close(); await server.close(); }

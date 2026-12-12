@@ -129,16 +129,20 @@ export function HelpCenterPage({ source = '', onClearSource, onOpenConversation 
         }}>{loadingMore ? '正在读取…' : '更多指南'}</button> : null}
       </nav>
       <article className="help-detail" aria-label="指南详情">
+        <div className="help-detail-toolbar">
         <button type="button" className="btn help-back" onClick={() => {
           setDetailOpen(false);
           requestAnimationFrame(() => listRef.current?.querySelector<HTMLButtonElement>('[aria-current="true"]')?.focus());
         }}><ArrowLeft size={14} aria-hidden="true" />返回列表</button>
+        {detail ? <div className="help-detail-heading">
+          <h2 ref={titleRef} tabIndex={-1}>{detail.title}</h2>
+          <small>{detail.source_name} · v{detail.source_version} · {statusLabel(detail)}</small>
+        </div> : null}
+        </div>
         {detailIssue ? <div role="alert" className="help-issue">{detailIssue}<button type="button" className="btn" onClick={() => setDetailRetry(value => value + 1)}>重新读取指南</button></div> : null}
         {!detail && !detailIssue ? <p role="status"><BusyIndicator />正在读取指南…</p> : null}
         {detail ? <>
-          <header className="help-detail-heading"><h2 ref={titleRef} tabIndex={-1}>{detail.title}</h2><p>{detail.summary}</p>
-            <small>{detail.source_name} · v{detail.source_version} · {statusLabel(detail)}</small>
-          </header>
+          <p className="help-detail-summary">{detail.summary}</p>
           {detail.blocked_reasons.length ? <div className="help-issue" role="status"><strong>使用前需要处理</strong><ul>{detail.blocked_reasons.map(reason => <li key={reason}>{reason}</li>)}</ul></div> : null}
           {detail.kind === 'task' ? <section className="help-task" aria-label="任务模板">
             <div className="help-task-context">

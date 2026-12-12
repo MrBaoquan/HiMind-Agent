@@ -1,0 +1,13 @@
+import assert from 'node:assert/strict';
+import { locateConversationRequest } from '../src/work/requestLocation.ts';
+import type { ManagedQuestionRequest } from '../src/services/managedSessions.ts';
+const questions:ManagedQuestionRequest[]=[{id:'first',turn_id:'turn',questions:[]},{id:'second',turn_id:'turn',questions:[]},{id:'other-turn',turn_id:'another',questions:[]}];
+assert.equal(locateConversationRequest(questions,'turn').question?.id,'first');
+const exact=locateConversationRequest(questions,'turn',{requestId:'second',turnId:'turn'});
+assert.equal(exact.state,'available');assert.equal(exact.question?.id,'second');
+assert.equal(locateConversationRequest(questions,'turn',{requestId:'gone',turnId:'turn'}).state,'expired');
+assert.equal(locateConversationRequest(questions,'turn',{requestId:'other-turn',turnId:'another'}).state,'expired');
+assert.equal(locateConversationRequest(undefined,'turn',{requestId:'first',turnId:'turn'}).state,'unknown');
+assert.equal(locateConversationRequest(undefined,undefined,{requestId:'first',turnId:'turn'}).state,'unknown');
+assert.equal(locateConversationRequest(questions,'',{requestId:'first',turnId:'turn'}).state,'expired');
+console.log('Request location: exact request/turn, legacy first request, expired target and unknown source states passed.');

@@ -5,6 +5,10 @@ use super::events::{native_item_id, SessionRuntimeEvent};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
+pub(crate) const CONTEXT_USAGE_EVENT: &str = "context.usage";
+pub(crate) const COMPACTION_STARTED: &str = "context.compaction.started";
+pub(crate) const COMPACTION_COMPLETED: &str = "context.compaction.completed";
+
 fn text(value: &str, max: usize) -> String {
     value.chars().take(max).collect()
 }
@@ -48,7 +52,11 @@ pub(super) fn project(message: &Value) -> Result<Option<SessionRuntimeEvent>, St
         .unwrap_or_default();
     if !matches!(
         method,
-        "turn/started" | "turn/completed" | "item/started" | "item/completed"
+        "turn/started"
+            | "turn/completed"
+            | "item/started"
+            | "item/completed"
+            | "thread/tokenUsage/updated"
     ) {
         return Ok(None);
     }
@@ -67,6 +75,21 @@ pub(super) fn project(message: &Value) -> Result<Option<SessionRuntimeEvent>, St
                 .and_then(Value::as_str)
         })
         .ok_or("CODEX_EVENT_INVALID")?;
+    if method == "thread/tokenUsage/updated" {
+        let usage = &params["tokenUsage"];
+        let bounded_tokens = |value: &Value| {
+            value
+                .as_u64()
+                .filter(|number| *number <= 9_007_199_254_740_991)
+        };
+        let Some(used) = bounded_tokens(&usage["last"]["totalTokens"]) else {
+            return Ok(None);
+        };
+        let window = bounded_tokens(&usage["modelContextWindow"]).filter(|number| *number > 0);
+        let payload = json!({"used_tokens":used,"window_tokens":window});
+        let identity = payload.to_string();
+        return observation(native, turn, CONTEXT_USAGE_EVENT, &identity, payload).map(Some);
+    }
     let mut content = String::new();
     let mut label = String::new();
     let mut outcome = String::new();
@@ -106,17 +129,43 @@ pub(super) fn project(message: &Value) -> Result<Option<SessionRuntimeEvent>, St
                 .ok_or("CODEX_EVENT_INVALID")?;
             let completed = method == "item/completed";
             let kind = match item_type {
+                "contextCompaction" if completed => COMPACTION_COMPLETED,
+                "contextCompaction" => COMPACTION_STARTED,
                 "userMessage" if completed => {
                     let parts = item.get("content").and_then(Value::as_array);
-                    content = item
-                        .get("content")
-                        .and_then(Value::as_array)
-                        .into_iter()
-                        .flatten()
-                        .filter(|part| part.get("type").and_then(Value::as_str) == Some("text"))
-                        .filter_map(|part| part.get("text").and_then(Value::as_str))
-                        .collect::<Vec<_>>()
-                        .join("\n");
+                    let mut visible_content = String::new();
+                    for part in parts.into_iter().flatten() {
+                        match part.get("type").and_then(Value::as_str) {
+                            Some("text") => {
+                                if let Some(text) = part.get("text").and_then(Value::as_str) {
+                                    if !visible_content.is_empty() {
+                                        visible_content.push('\n');
+                                    }
+                                    visible_content.push_str(text);
+                                }
+                            }
+                            Some("skill") => {
+                                if let Some(name) = part
+                                    .get("name")
+                                    .and_then(Value::as_str)
+                                    .filter(|name| super::codex_skills::valid_skill_name(name))
+                                {
+                                    if !visible_content.is_empty()
+                                        && !visible_content
+                                            .chars()
+                                            .last()
+                                            .is_some_and(char::is_whitespace)
+                                    {
+                                        visible_content.push(' ');
+                                    }
+                                    visible_content.push('$');
+                                    visible_content.push_str(name);
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    content = visible_content;
                     request_id = item.get("clientId").and_then(Value::as_str).filter(|id| {
                         !id.is_empty() && id.len() <= 512 && !id.chars().any(char::is_control)
                     });
@@ -244,7 +293,9 @@ pub(super) fn history(thread: &Value) -> Result<Vec<SessionRuntimeEvent>, String
             for method in ["item/started", "item/completed"] {
                 if method == "item/completed" {
                     let kind = item.get("type").and_then(Value::as_str).unwrap_or_default();
-                    if kind == "agentMessage" && turn["status"] == "inProgress" {
+                    if (kind == "agentMessage" && turn["status"] == "inProgress")
+                        || (kind == "contextCompaction" && turn["status"] != "completed")
+                    {
                         continue;
                     }
                     if matches!(
@@ -306,6 +357,30 @@ pub(super) fn snapshot(thread: &Value) -> Result<Value, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn context_usage_records_latest_window_without_cumulative_or_private_fields() {
+        let mut frame = json!({"method":"thread/tokenUsage/updated","params":{
+            "threadId":"thread-1","turnId":"turn-1",
+            "tokenUsage":{"last":{"totalTokens":9000},"total":{"totalTokens":91000},"modelContextWindow":128000}
+        }});
+        let event = project(&frame).unwrap().unwrap();
+        assert_eq!(event.event_type, CONTEXT_USAGE_EVENT);
+        assert_eq!(
+            event.payload,
+            json!({"used_tokens":9000,"window_tokens":128000})
+        );
+        assert_eq!(
+            project(&frame).unwrap().unwrap().provider_event_id,
+            event.provider_event_id
+        );
+        frame["params"]["tokenUsage"]["modelContextWindow"] = Value::Null;
+        let next = project(&frame).unwrap().unwrap();
+        assert_eq!(next.payload["window_tokens"], Value::Null);
+        assert_ne!(next.provider_event_id, event.provider_event_id);
+        frame["params"]["tokenUsage"]["last"]["totalTokens"] = json!(-1);
+        assert!(project(&frame).unwrap().is_none());
+    }
 
     #[test]
     fn notification_and_snapshot_events_have_identical_safe_identity_without_private_fields() {
@@ -378,5 +453,20 @@ mod tests {
         let saved = serde_json::to_string(&event).unwrap();
         assert!(!saved.contains(pixels));
         assert!(!saved.contains("base64"));
+    }
+
+    #[test]
+    fn user_skill_events_keep_the_skill_token_without_persisting_its_path() {
+        let notification = json!({"method":"item/completed","params":{"threadId":"native-1","turnId":"turn-skill","item":{
+            "type":"userMessage","id":"user-skill","clientId":"hm-skill-1","content":[
+                {"type":"text","text":"Review this "},
+                {"type":"skill","name":"review","path":"C:/private/.agents/skills/review/SKILL.md"}
+            ]
+        }}});
+        let event = project(&notification).unwrap().unwrap();
+        assert_eq!(event.payload["content"], "Review this $review");
+        assert!(!serde_json::to_string(&event)
+            .unwrap()
+            .contains("C:/private"));
     }
 }
