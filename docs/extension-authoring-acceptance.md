@@ -32,3 +32,9 @@ AI 对话是创作入口；内置 `com.himind.extension-development-tools` 1.6.0
 `system.capability.invoke` 允许路由到不同风险的能力，因此它的 MCP `readOnlyHint` 必须为 false。某些客户端即使允许只读具体工具，也会阻止此通用入口。不要为得到通过而把包装器错误标成只读，或削弱客户端审批。
 
 本轮 Codex CLI 0.150.1 在 never 审批策略下实测：Bootstrap search/describe/activate 可用，但通用 invoke 被客户端拒绝。复验在该次 MCP 进程环境中使用现有 `HIMIND_MCP_DEFAULT_ACTIVATE=extension.authoring.preflight`，使具体预检在初始化工具表中可见；模型随后实际调用只读的 `extension.authoring.preflight` 并收到正常业务阻断结果。配置只属于验收子进程，没有将新 MCP 注册写入生产客户端。使用此入口时仍核对工具 Schema、明确 workspace_root，并保留业务安装/激活审批。
+
+## 发布源码绑定
+
+候选存在不代表源码工程已登记或发布落点已选定。当前预览新增 `source_binding` 与结构化 `blockers`：未登记返回 `distribution_project_unregistered`，已登记目录不可用返回 `distribution_workspace_unavailable`；两者都不会将旧默认 Workbench 目标展示成明确选择。真正发布在共享入口先检查此绑定，再解析候选及凭据、访问目标。
+
+完成正常源登记后，通过 `extension.distribution.target.get` 刷新并核对具体 kind/ID/目标。GitHub 仓库、分支、源码提交号和授权缺失均显示为计划阻断。此修复不代替远端权限、签名或人工发布授权，也不修改已安装客户端。

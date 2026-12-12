@@ -3466,6 +3466,8 @@ export type GithubCatalogPreflight = {
 };
 
 export type DistributionPreview = {
+    source_binding?: { registered: boolean; workspace_available: boolean };
+    blockers?: { code: string; message: string; next_action: string }[];
     kind: string;
     id: string;
     version: string;

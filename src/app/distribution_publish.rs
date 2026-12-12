@@ -5,7 +5,7 @@
 //! 工作台提审带入 GitHub 的 tag 与摘要作为溯源；任一步失败进入部分完成状态。
 
 use serde::Serialize;
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::error::Error;
 use std::io::Read;
@@ -461,37 +461,29 @@ fn catalog_entry(
     entry[id_field] = json!(id);
     if kind == "plugin" {
         entry["review_status"] = json!("published");
-        entry["governance"] = json!(
-            manifest
-                .get("governance")
-                .and_then(Value::as_str)
-                .unwrap_or("optional")
-        );
+        entry["governance"] = json!(manifest
+            .get("governance")
+            .and_then(Value::as_str)
+            .unwrap_or("optional"));
         entry["permissions"] = manifest
             .get("permissions")
             .cloned()
             .unwrap_or_else(|| json!([]));
-        entry["view_count"] = json!(
-            manifest
-                .get("views")
-                .and_then(Value::as_array)
-                .map(Vec::len)
-                .unwrap_or(0)
-        );
+        entry["view_count"] = json!(manifest
+            .get("views")
+            .and_then(Value::as_array)
+            .map(Vec::len)
+            .unwrap_or(0));
     } else if kind == "skill" {
-        entry["supported_clients"] = json!(
-            manifest
-                .get("supported_clients")
-                .and_then(Value::as_array)
-                .cloned()
-                .unwrap_or_default()
-        );
-        entry["risk_summary"] = json!(
-            manifest
-                .get("risk_summary")
-                .and_then(Value::as_str)
-                .unwrap_or("read_only")
-        );
+        entry["supported_clients"] = json!(manifest
+            .get("supported_clients")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default());
+        entry["risk_summary"] = json!(manifest
+            .get("risk_summary")
+            .and_then(Value::as_str)
+            .unwrap_or("read_only"));
     } else {
         let lock = workflow_lock.ok_or("Workflow catalog entry requires extension-lock")?;
         entry["extension_lock"] = serde_json::from_slice(&std::fs::read(&lock.path)?)?;
@@ -611,13 +603,49 @@ fn hex_sha256(bytes: &[u8]) -> String {
 }
 
 /// 发布预览：不产生任何远端副作用，用于 UI 展示「这次会发到哪里、发什么」。
+fn source_binding_blocker(source: &extension_projects::ExtensionSubmissionSource) -> Option<Value> {
+    if !source.project_registered {
+        Some(
+            json!({"code":"distribution_project_unregistered", "message":"候选尚未登记源码工程，无法确认发布目标。", "next_action":"按仓库合同登记 extensions.json，再调用 extension.distribution.target.get 刷新并核对目标。"}),
+        )
+    } else if !source.workspace_available {
+        Some(
+            json!({"code":"distribution_workspace_unavailable", "message":"已登记的扩展源码目录不可用，不能沿用旧发布目标。", "next_action":"恢复源码目录或通过正常工程入口重新关联后，再读取发布预览。"}),
+        )
+    } else {
+        None
+    }
+}
+
+fn ensure_source_binding(
+    source: &extension_projects::ExtensionSubmissionSource,
+) -> Result<(), Box<dyn Error>> {
+    if let Some(blocker) = source_binding_blocker(source) {
+        return Err(format!(
+            "{}: {} {}",
+            blocker["code"].as_str().unwrap_or_default(),
+            blocker["message"].as_str().unwrap_or_default(),
+            blocker["next_action"].as_str().unwrap_or_default()
+        )
+        .into());
+    }
+    Ok(())
+}
+
 pub(crate) fn preview(
     kind: ExtensionProjectKind,
     id: &str,
     version: &str,
 ) -> Result<Value, Box<dyn Error>> {
-    let targets = extension_projects::effective_distribution_targets(kind, id);
     let source = extension_projects::submission_source(kind, id)?;
+    // A legacy default is not an explicit choice of destination. Keep the
+    // candidate reviewable, but do not present a guessed workbench target.
+    let binding_blocker = source_binding_blocker(&source);
+    let targets = if binding_blocker.is_none() {
+        extension_projects::effective_distribution_targets(kind, id)
+    } else {
+        Vec::new()
+    };
     let asset = resolve_asset(kind, id, version)?;
     let tag = github_publisher::tag_name(&asset.kind, &asset.id, &asset.version)?;
     let asset_file = github_publisher::asset_name(&asset.kind, &asset.id, &asset.version)?;
@@ -663,6 +691,12 @@ pub(crate) fn preview(
     let signature_configured = signature_status["configured"].as_bool().unwrap_or(false);
     let signature_required = targets.contains(&DistributionTarget::Github);
     let blockers = [
+        (signature_required && slug.is_empty()).then_some("github_repository_required"),
+        (signature_required && !account.authorized).then_some("github_account_required"),
+        (signature_required && source.source_default_branch.trim().is_empty())
+            .then_some("github_branch_required"),
+        (signature_required && source.source_commit.trim().is_empty())
+            .then_some("source_commit_required"),
         github_permission_error.map(|_| "github_permission_unverified"),
         github_repository
             .as_ref()
@@ -688,6 +722,8 @@ pub(crate) fn preview(
             "size_bytes": icon.size_bytes,
         })),
         "targets": targets.iter().map(|target| target.as_str()).collect::<Vec<_>>(),
+        "source_binding": {"registered":source.project_registered,"workspace_available":source.workspace_available},
+        "blockers": binding_blocker.into_iter().collect::<Vec<_>>(),
         "github": {
             "repository": slug,
             "branch": source.source_default_branch,
@@ -744,6 +780,10 @@ pub(crate) fn publish_with_scope(
     version: &str,
     scope: Option<&crate::api::distribution::WorkbenchSubmissionScope>,
 ) -> Result<Value, Box<dyn Error>> {
+    let source = extension_projects::submission_source(kind, id)?;
+    // This shared entry point covers CLI, UI and MCP. Reject before resolving
+    // candidates, credentials or making any target preflight/network request.
+    ensure_source_binding(&source)?;
     let targets = extension_projects::effective_distribution_targets(kind, id);
     let asset = resolve_asset(kind, id, version)?;
     let outcomes = run_distribution_targets(
@@ -1470,6 +1510,70 @@ fn freeze_or_reuse_release_manifest(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn distribution_source_binding_rejects_missing_and_stale_projects() {
+        let missing = extension_projects::ExtensionSubmissionSource::default();
+        assert_eq!(
+            source_binding_blocker(&missing).unwrap()["code"],
+            "distribution_project_unregistered"
+        );
+        assert!(ensure_source_binding(&missing)
+            .unwrap_err()
+            .to_string()
+            .contains("extensions.json"));
+        let stale = extension_projects::ExtensionSubmissionSource {
+            project_registered: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            source_binding_blocker(&stale).unwrap()["code"],
+            "distribution_workspace_unavailable"
+        );
+        assert!(ensure_source_binding(&stale).is_err());
+        let active = extension_projects::ExtensionSubmissionSource {
+            workspace_available: true,
+            ..stale
+        };
+        ensure_source_binding(&active).unwrap();
+    }
+
+    #[test]
+    fn distribution_source_binding_stops_publish_before_candidate_or_destination_access() {
+        struct RegistryEnv(Option<std::ffi::OsString>);
+        impl Drop for RegistryEnv {
+            fn drop(&mut self) {
+                match self.0.take() {
+                    Some(value) => std::env::set_var("HIMIND_EXTENSION_PROJECTS_FILE", value),
+                    None => std::env::remove_var("HIMIND_EXTENSION_PROJECTS_FILE"),
+                }
+            }
+        }
+        let _restore = RegistryEnv(std::env::var_os("HIMIND_EXTENSION_PROJECTS_FILE"));
+        let registry = std::env::temp_dir().join(format!(
+            "himind-unregistered-distribution-{}.json",
+            std::process::id()
+        ));
+        std::fs::write(&registry, "[]").unwrap();
+        std::env::set_var("HIMIND_EXTENSION_PROJECTS_FILE", &registry);
+        let options = crate::Options::from_env();
+        // No candidate exists, no credentials are provided and the old default
+        // would select Workbench. The binding error must win before all three.
+        let error = publish(
+            &options,
+            "",
+            ExtensionProjectKind::Plugin,
+            "com.example.unregistered-candidate",
+            "1.0.0",
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            error.contains("distribution_project_unregistered"),
+            "{error}"
+        );
+        std::fs::remove_file(registry).unwrap();
+    }
 
     #[test]
     fn github_only_never_requires_workbench_context() {

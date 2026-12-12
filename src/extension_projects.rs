@@ -159,6 +159,8 @@ pub(crate) struct AssociateExtensionProjectInput {
 
 #[derive(Debug, Clone, Default)]
 pub(crate) struct ExtensionSubmissionSource {
+    pub project_registered: bool,
+    pub workspace_available: bool,
     pub source_repository: String,
     pub source_default_branch: String,
     pub source_subdirectory: String,
@@ -618,6 +620,8 @@ pub(crate) fn submission_source(
     let (distribution_id, channel, catalog_id) =
         parse_distribution_unit_key(&unit_key, &record.source_repository);
     Ok(ExtensionSubmissionSource {
+        project_registered: true,
+        workspace_available: record.workspace_path.is_dir(),
         // 工作区允许填 `owner/repo` 简写（界面就是这么显示的），但控制面
         // 校验的是完整仓库 URL；提交前统一补齐，否则会得到 422。
         source_repository: normalize_repository_url(&record.source_repository),

@@ -665,6 +665,32 @@ pub(crate) fn distribution_publish(preview: &serde_json::Value) -> OperationPlan
         mutating: true,
     });
 
+    for blocker in preview
+        .get("blockers")
+        .and_then(serde_json::Value::as_array)
+        .into_iter()
+        .flatten()
+    {
+        if let Some(message) = blocker.get("message").and_then(serde_json::Value::as_str) {
+            plan.blocked_reasons.push(message.to_string());
+        }
+    }
+    if let Some(codes) = github.get("blockers").and_then(serde_json::Value::as_array) {
+        for code in codes.iter().filter_map(serde_json::Value::as_str) {
+            let message = match code {
+                "github_repository_required" => {
+                    Some("未绑定 GitHub 仓库；请在源码工程中关联明确的发布仓库")
+                }
+                "github_account_required" => Some("GitHub 账号尚未授权"),
+                "github_branch_required" => Some("发布分支尚未确定；请核对源码仓库合同"),
+                "source_commit_required" => Some("源码提交号缺失；请先提交候选对应的源码"),
+                _ => None,
+            };
+            if let Some(message) = message {
+                plan.blocked_reasons.push(message.to_string());
+            }
+        }
+    }
     if let Some(blocker) = github
         .get("dependency_blocker")
         .and_then(serde_json::Value::as_str)
@@ -924,5 +950,31 @@ mod tests {
             .blocked_reasons
             .iter()
             .any(|reason| reason.contains("GitHub 账号未授权")));
+    }
+
+    #[test]
+    fn publish_plan_blocks_unregistered_sources_and_missing_repository_facts() {
+        let unregistered = serde_json::json!({"kind":"plugin","id":"demo","version":"1.0.0","targets":[],
+            "blockers":[{"code":"distribution_project_unregistered","message":"候选尚未登记源码工程，无法确认发布目标。"}],"github":{},"workbench":{}});
+        let plan = distribution_publish(&unregistered);
+        assert!(!plan.ready);
+        assert!(plan.targets.is_empty());
+        assert!(plan
+            .blocked_reasons
+            .iter()
+            .any(|reason| reason.contains("尚未登记")));
+        let missing_repository = serde_json::json!({"kind":"plugin","id":"demo","version":"1.0.0","targets":["github"],
+            "github":{"authorized":true,"can_push":true,"signature_ready":true,"blockers":["github_repository_required","github_branch_required","source_commit_required"]},"workbench":{}});
+        let plan = distribution_publish(&missing_repository);
+        assert!(!plan.ready);
+        for expected in ["未绑定 GitHub 仓库", "发布分支尚未确定", "源码提交号缺失"]
+        {
+            assert!(
+                plan.blocked_reasons
+                    .iter()
+                    .any(|reason| reason.contains(expected)),
+                "{expected}"
+            );
+        }
     }
 }
