@@ -7,7 +7,6 @@ use super::{
     controller, preview,
 };
 use crate::channels::contracts::require_identifier;
-use crate::runtime::codex_policy;
 use crate::store::local_runs::channel_records::ChannelReceiverLease;
 use crate::store::local_runs::{
     channel_session_profiles::{PersonalChatExecutionProfile, PersonalChatExecutionProviderPin},
@@ -46,7 +45,11 @@ pub(crate) struct Request {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub image_data: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub execution_access: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub skill_references: Option<Value>,
 }
 
 const CHANNEL_INTERRUPT: &str = "personal_interrupt_from_channel";
@@ -144,7 +147,9 @@ impl PersonalChatRuntime {
                 request_id: Some(provider_request_id.into()),
                 expected_turn_id: None,
                 image_data: None,
+                model_id: None,
                 execution_access: None,
+                skill_references: None,
             },
         )
     }
@@ -159,7 +164,9 @@ impl PersonalChatRuntime {
                 request_id: None,
                 expected_turn_id: None,
                 image_data: None,
+                model_id: None,
                 execution_access: None,
+                skill_references: None,
             },
         )
     }
@@ -204,7 +211,9 @@ impl PersonalChatRuntime {
                 request_id: None,
                 expected_turn_id: Some(expected_turn_id.into()),
                 image_data: None,
+                model_id: None,
                 execution_access: None,
+                skill_references: None,
             },
         )
     }
@@ -257,7 +266,9 @@ pub(in crate::session_service) fn create_personal_chat_native(
             request_id: None,
             expected_turn_id: None,
             image_data: None,
+            model_id: None,
             execution_access: None,
+            skill_references: None,
         },
     )?;
     created["provider_session_id"]
@@ -456,6 +467,25 @@ pub(crate) fn supports_steer(workspace: &str) -> bool {
         .is_some_and(|value| value["supports_turn_steer"] == true)
 }
 
+pub(crate) fn question_control(workspace: &str, input: Value) -> Result<Value, String> {
+    let owner = controller::existing(PROVIDER, workspace).ok_or("SESSION_INTERACTION_EXPIRED")?;
+    owner.call_with_timeout(input, Duration::from_secs(3))
+}
+
+/// Passive metadata collection uses an existing owner and never starts Codex or
+/// issues a provider RPC. A slow/unavailable owner remains unknown to callers.
+pub(crate) fn question_snapshot(
+    workspace: &str,
+    session: &str,
+    turn: &str,
+) -> Result<Value, String> {
+    let owner = controller::existing(PROVIDER, workspace).ok_or("SESSION_INTERACTION_EXPIRED")?;
+    owner.call_with_timeout(
+        json!({"operation":"question.list","session_id":session,"turn_id":turn}),
+        Duration::from_millis(250),
+    )
+}
+
 fn persist(
     ledger: &LocalRunLedger,
     workspace: &str,
@@ -491,6 +521,14 @@ fn persist(
     let scope = crate::workspace_registry::normalize_path(scope)?;
     if !crate::workspace_registry::paths_equal(&scope, workspace) {
         return Err("SESSION_WORKSPACE_MISMATCH".into());
+    }
+    if let Some(turn) = event.turn_id.as_deref() {
+        if ledger
+            .side_chat_inherits_turn(&reference.session_id, turn)
+            .map_err(|error| error.to_string())?
+        {
+            return Ok(None);
+        }
     }
     ledger
         .append_session_event(event)
@@ -715,6 +753,35 @@ fn thread_from(value: &Value, native: &str, workspace: &str) -> Result<Value, St
     Ok(thread.clone())
 }
 
+fn child_thread_boundary<'a>(
+    thread: &'a Value,
+    branch_turn: Option<&str>,
+) -> Result<(Option<&'a str>, Vec<String>), String> {
+    let turns = thread["turns"].as_array().ok_or("CODEX_THREAD_INVALID")?;
+    let boundary = turns.iter().rposition(|turn| {
+        turn["status"] == "completed"
+            && branch_turn.is_none_or(|id| turn["id"].as_str() == Some(id))
+    });
+    if branch_turn.is_some() && boundary.is_none() {
+        return Err("SESSION_FORK_TURN_UNAVAILABLE".into());
+    }
+    let Some(index) = boundary else {
+        return Ok((None, Vec::new()));
+    };
+    let ids = turns[..=index]
+        .iter()
+        .map(|turn| {
+            turn["id"]
+                .as_str()
+                .and_then(super::events::native_item_id)
+                .filter(|_| turn["status"] != "inProgress")
+                .map(str::to_owned)
+                .ok_or("CODEX_THREAD_STATE_INVALID")
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok((turns[index]["id"].as_str(), ids))
+}
+
 fn gateway_ready(rpc: &Rpc) -> Result<(), String> {
     let value = rpc.call("account/gatewayOAuth/read", json!({}))?;
     match value.get("required").and_then(Value::as_bool) {
@@ -731,6 +798,7 @@ fn ensure_thread_idle(
     workspace: &str,
     config: &Value,
     access: Access,
+    plugin_proposal: bool,
     failed_turn: impl FnOnce() -> Result<String, String>,
 ) -> Result<Option<String>, String> {
     let metadata = rpc.call(
@@ -744,8 +812,8 @@ fn ensure_thread_idle(
         let resumed = rpc.call(
             "thread/resume",
             json!({
-                "threadId":native,"cwd":workspace,"sandbox":access.sandbox(),"approvalPolicy":codex_policy::approval_policy(),
-                "config":access.config(config),"developerInstructions":access.instructions(),"excludeTurns":true
+                "threadId":native,"cwd":workspace,"sandbox":access.sandbox(),"approvalPolicy":access.approval_policy(),
+                "config":thread_config(access, config, plugin_proposal),"developerInstructions":thread_instructions(access, plugin_proposal),"excludeTurns":true
             }),
         )?;
         thread = thread_from(&resumed, native, workspace)?;
@@ -781,6 +849,22 @@ fn ensure_thread_idle(
         }
         Some("active") => Err("SESSION_BUSY".into()),
         _ => Err("CODEX_THREAD_STATE_INVALID".into()),
+    }
+}
+
+fn thread_config(access: Access, config: &Value, plugin_proposal: bool) -> Value {
+    let mut config = access.config(config);
+    if access == Access::Text && plugin_proposal {
+        config["features.default_mode_request_user_input"] = json!(true);
+    }
+    config
+}
+
+fn thread_instructions(access: Access, plugin_proposal: bool) -> &'static str {
+    if access == Access::Text && plugin_proposal {
+        "This managed conversation provides text suggestions for one plugin proposal at a time. If clarification is necessary, use request_user_input only for ordinary proposal details. Do not ask for credentials, run commands, read or modify files, contact external services, or call any other tools. Return only user-visible text or the structured proposal."
+    } else {
+        access.instructions()
     }
 }
 
@@ -931,6 +1015,110 @@ fn handler_with_runtime(
         None
     });
     Arc::new(move |input| {
+        if matches!(
+            input["operation"].as_str(),
+            Some("question.list" | "question.answer")
+        ) {
+            if personal.is_some() || !rpc.connected() {
+                return Err("SESSION_INTERACTION_EXPIRED".into());
+            }
+            #[derive(serde::Deserialize)]
+            #[serde(deny_unknown_fields)]
+            struct QuestionControl {
+                operation: String,
+                session_id: String,
+                turn_id: String,
+                interaction_id: Option<String>,
+                answers: Option<std::collections::BTreeMap<String, String>>,
+                decision: Option<String>,
+                plugin_request_id: Option<String>,
+            }
+            let request: QuestionControl =
+                serde_json::from_value(input).map_err(|_| "SESSION_INTERACTION_INVALID")?;
+            let id = request.session_id.as_str();
+            let reference = ledger
+                .get_public_session_binding(id)
+                .map_err(|e| e.to_string())?
+                .ok_or("SESSION_NOT_FOUND")?;
+            let plugin_proposal = ledger
+                .is_plugin_proposal_session(id)
+                .map_err(|e| e.to_string())?;
+            if !reference.matches_owner(PROVIDER, &workspace)
+                || plugin_proposal != request.plugin_request_id.is_some()
+                || (plugin_proposal && request.decision.is_some())
+                || ledger.session_is_deleted(id).map_err(|e| e.to_string())?
+            {
+                return Err("SESSION_INTERACTION_UNAVAILABLE".into());
+            }
+            let lock = locks
+                .lock()
+                .map_err(|_| "CODEX_SESSION_LOCK_FAILED")?
+                .entry(id.into())
+                .or_insert_with(|| Arc::new(Mutex::new(())))
+                .clone();
+            let _guard = lock.lock().map_err(|_| "CODEX_SESSION_LOCK_FAILED")?;
+            let state = ledger.session_turn_state(id).map_err(|e| e.to_string())?;
+            let turn = request.turn_id.as_str();
+            if let Some(key) = &request.plugin_request_id {
+                let item = ledger
+                    .managed_session_inbox_request(id, key)
+                    .map_err(|e| e.to_string())?;
+                if !key.starts_with(crate::app::plugin_conversation::REQUEST_PREFIX)
+                    || !item.is_some_and(|item| {
+                        item.context["plugin_id"].is_string()
+                            && item.turn_id.as_deref() == Some(turn)
+                            && matches!(item.state.as_str(), "accepted" | "running")
+                    })
+                {
+                    return Err("SESSION_INTERACTION_EXPIRED".into());
+                }
+            }
+            if !rpc.connected()
+                || state["active_turn"].as_str() != Some(turn)
+                || stopping
+                    .lock()
+                    .map_err(|_| "CODEX_SESSION_LOCK_FAILED")?
+                    .get(id)
+                    .is_some_and(|stopped| stopped == turn)
+            {
+                return Err("SESSION_INTERACTION_EXPIRED".into());
+            }
+            let mut questions = rpc
+                .questions
+                .lock()
+                .map_err(|_| "CODEX_SESSION_LOCK_FAILED")?;
+            let thread = reference.provider_session_id.as_str();
+            if request.operation == "question.list" {
+                let mut list = questions.list(thread, turn);
+                if plugin_proposal {
+                    if let Some(items) = list.as_array_mut() {
+                        items.retain(|item| {
+                            item["id"]
+                                .as_str()
+                                .is_some_and(|id| questions.allows_plugin_answer(thread, turn, id))
+                        });
+                    }
+                }
+                return Ok(list);
+            }
+            let interaction_id = request
+                .interaction_id
+                .as_deref()
+                .ok_or("SESSION_INTERACTION_INVALID")?;
+            if plugin_proposal && !questions.allows_plugin_answer(thread, turn, interaction_id) {
+                return Err("SESSION_INTERACTION_EXPIRED".into());
+            }
+            questions.answer(
+                thread,
+                turn,
+                interaction_id,
+                request.answers.as_ref(),
+                request.decision.as_deref(),
+                |frame| rpc.notify(frame),
+            )?;
+            crate::session_service::changes::notify(id);
+            return Ok(json!({"submitted":true}));
+        }
         let (request, channel_interrupt) =
             if input.get("operation").and_then(Value::as_str) == Some(CHANNEL_INTERRUPT) {
                 if personal.is_none() {
@@ -945,7 +1133,9 @@ fn handler_with_runtime(
                     request_id: None,
                     expected_turn_id: Some(command.expected_turn_id.clone()),
                     image_data: None,
+                    model_id: None,
                     execution_access: None,
+                    skill_references: None,
                 };
                 (request, Some(command))
             } else {
@@ -992,7 +1182,37 @@ fn handler_with_runtime(
                 json!({"provider":PROVIDER,"supports_live_session":true,"supports_event_stream":true,"supports_message_inject":true,"supports_turn_steer":true,"supports_message_queue":false,"supports_interrupt":true,"supports_turn_interrupt":true,"supports_resume":true,"supports_approval":false,"supports_question":false,"supports_artifact":false,"supports_workspace_tools":true,"execution_access":"explicit_session_choice"}),
             );
         }
-        if request.operation == "create" {
+        if matches!(
+            request.operation.as_str(),
+            "skills.list" | "skills.refresh" | "skills.select"
+        ) {
+            if personal.is_some() {
+                return Err("PERSONAL_CHAT_SCOPE_DENIED".into());
+            }
+            if let Some(launch) = &launch {
+                launch.validate_file()?;
+            }
+            gateway_ready(&rpc)?;
+            if request.operation == "skills.select" {
+                let id = request
+                    .content
+                    .as_deref()
+                    .ok_or("CODEX_SKILL_REFERENCE_INVALID")?;
+                let selection = super::codex_skills::select(&rpc, &workspace, id)?;
+                return serde_json::to_value(selection)
+                    .map_err(|_| "CODEX_SKILL_REFERENCE_INVALID".into());
+            }
+            let skills = super::codex_skills::catalog(
+                &rpc,
+                &workspace,
+                request.operation == "skills.refresh",
+            )?;
+            return serde_json::to_value(skills).map_err(|_| "CODEX_SKILL_CATALOG_INVALID".into());
+        }
+        if matches!(
+            request.operation.as_str(),
+            "create" | "create-plugin-proposal"
+        ) {
             if let Some(launch) = &launch {
                 launch.validate_file()?;
             }
@@ -1001,8 +1221,17 @@ fn handler_with_runtime(
                 return Err("PERSONAL_CHAT_EXECUTION_ACCESS_DENIED".into());
             }
             let access = Access::parse(request.execution_access.as_deref())?;
+            let plugin_proposal = request.operation == "create-plugin-proposal";
+            if plugin_proposal && access != Access::Text {
+                return Err("PLUGIN_CONVERSATION_PERMISSION_REQUIRED".into());
+            }
             let (config, _) = settings_for_access(&rpc, &legacy_settings, access)?;
-            let created=rpc.call("thread/start",json!({"cwd":workspace,"sandbox":access.sandbox(),"approvalPolicy":codex_policy::approval_policy(),"ephemeral":false,"config":access.config(&config),"developerInstructions":access.instructions()}))?;
+            let mut params = json!({"cwd":workspace,"sandbox":access.sandbox(),"approvalPolicy":access.approval_policy(),"ephemeral":false,
+                "config":thread_config(access,&config,plugin_proposal),"developerInstructions":thread_instructions(access,plugin_proposal)});
+            if !plugin_proposal && personal.is_none() && cfg!(windows) {
+                params["dynamicTools"] = super::workbench_control::codex_tools();
+            }
+            let created = rpc.call("thread/start", params)?;
             let native = created
                 .get("thread")
                 .and_then(|t| t.get("id"))
@@ -1095,6 +1324,363 @@ fn handler_with_runtime(
         let _guard = lock.lock().map_err(|_| "CODEX_SESSION_LOCK_FAILED")?;
         let native = &reference.provider_session_id;
         match request.operation.as_str() {
+            "native_revert" | "native_revert_check" => {
+                let request_id = request
+                    .request_id
+                    .as_deref()
+                    .ok_or("SESSION_REQUEST_INVALID")?;
+                let check = request.operation == "native_revert_check";
+                let record = ledger
+                    .session_request(request_id)
+                    .map_err(|_| "SESSION_REVERT_STATUS_UNAVAILABLE")?
+                    .filter(|record| {
+                        record.operation == "native_revert"
+                            && record.payload["session_id"] == session_id
+                    })
+                    .ok_or("SESSION_REQUEST_NOT_FOUND")?;
+                if record.state == "accepted" && check {
+                    return Ok(record.payload);
+                }
+                if record.state == "rejected" && check {
+                    return Err("SESSION_REVERT_REJECTED".into());
+                }
+                if record.state == "prepared" && check {
+                    ledger
+                        .update_session_request(request_id, "prepared", "rejected", &record.payload)
+                        .map_err(|_| "SESSION_REVERT_OUTCOME_UNCERTAIN")?;
+                    return Err("SESSION_REVERT_REJECTED".into());
+                }
+                let expected_state = if check { "indeterminate" } else { "prepared" };
+                if record.state != expected_state {
+                    return Err("SESSION_REVERT_OUTCOME_UNCERTAIN".into());
+                }
+                let before_turn = record.payload["before_turn_id"]
+                    .as_str()
+                    .ok_or("SESSION_REQUEST_INVALID")?;
+                let read_turns = || -> Result<Vec<String>, String> {
+                    let response = rpc.call(
+                        "thread/read",
+                        json!({"threadId":native,"includeTurns":true}),
+                    )?;
+                    let thread = thread_from(&response, native, &workspace)?;
+                    if thread["status"]["type"] != "idle" && thread["status"]["type"] != "notLoaded"
+                    {
+                        return Err("SESSION_REVERT_BUSY".into());
+                    }
+                    thread["turns"]
+                        .as_array()
+                        .ok_or("CODEX_THREAD_INVALID")?
+                        .iter()
+                        .map(|turn| {
+                            turn["id"]
+                                .as_str()
+                                .and_then(super::events::native_item_id)
+                                .filter(|_| turn["status"] != "inProgress")
+                                .map(str::to_owned)
+                                .ok_or_else(|| "CODEX_THREAD_INVALID".into())
+                        })
+                        .collect()
+                };
+                let mut rejected = false;
+                if !check {
+                    let preflight = || -> Result<(), String> {
+                        gateway_ready(&rpc)?;
+                        if ledger
+                            .side_chat_status(session_id)
+                            .map_err(|e| e.to_string())?["source_session_id"]
+                            .is_string()
+                        {
+                            return Err("SESSION_REVERT_BOUNDARY_CHANGED".into());
+                        }
+                        let saved = ledger
+                            .session_execution_access(session_id)
+                            .map_err(|e| e.to_string())?;
+                        let access = Access::parse(saved.as_deref())?;
+                        let (config, _) = settings_for_access(&rpc, &legacy_settings, access)?;
+                        ensure_thread_idle(
+                            &rpc,
+                            native,
+                            &workspace,
+                            &config,
+                            access,
+                            false,
+                            || Err("CODEX_THREAD_STATE_INVALID".into()),
+                        )?;
+                        let turns = read_turns()?;
+                        ledger
+                            .stage_history_revert(session_id, request_id, before_turn, &turns)
+                            .map_err(|error| error.to_string())
+                    };
+                    preflight().map_err(|error| match error.as_str() {
+                        "CODEX_AUTH_REQUIRED"
+                        | "SESSION_REVERT_BUSY"
+                        | "SESSION_REVERT_BOUNDARY_CHANGED"
+                        | "SESSION_REVERT_HISTORY_LIMIT" => error,
+                        _ => "SESSION_REVERT_PREFLIGHT_FAILED".into(),
+                    })?;
+                    if let Err(error) = rpc.call(
+                        "thread/revert",
+                        json!({"threadId":native,"beforeTurnId":before_turn}),
+                    ) {
+                        rejected = error == "CODEX_RPC_REJECTED";
+                    }
+                }
+                let turns = read_turns().map_err(|_| "SESSION_REVERT_OUTCOME_UNCERTAIN")?;
+                let receipt = ledger
+                    .finish_history_revert(session_id, request_id, &turns, rejected)
+                    .map_err(|_| "SESSION_REVERT_OUTCOME_UNCERTAIN")?;
+                if rejected {
+                    Err("SESSION_REVERT_REJECTED".into())
+                } else {
+                    Ok(receipt)
+                }
+            }
+            "side_chat" | "native_fork" => {
+                let request_id = request
+                    .request_id
+                    .as_deref()
+                    .ok_or("SESSION_REQUEST_INVALID")?;
+                let record = ledger
+                    .session_request(request_id)
+                    .map_err(|error| error.to_string())?
+                    .filter(|record| {
+                        record.operation == request.operation
+                            && record.state == "prepared"
+                            && record.payload["session_id"] == session_id
+                    })
+                    .ok_or("SESSION_REQUEST_STATE_CHANGED")?;
+                let branch_turn = record.payload["branch_turn"].as_str();
+                if request.operation == "native_fork" && branch_turn.is_none() {
+                    return Err("SESSION_REQUEST_INVALID".into());
+                }
+                let preflight = || -> Result<(Access, Value, Value), String> {
+                    if ledger
+                        .is_plugin_proposal_session(session_id)
+                        .map_err(|e| e.to_string())?
+                        || ledger
+                            .session_is_deleted(session_id)
+                            .map_err(|e| e.to_string())?
+                    {
+                        return Err("SESSION_SIDE_CHAT_UNAVAILABLE".into());
+                    }
+                    if branch_turn.is_some()
+                        && !ledger
+                            .side_chat_status(session_id)
+                            .map_err(|e| e.to_string())?["source_session_id"]
+                            .is_null()
+                    {
+                        return Err("SESSION_FORK_TURN_UNAVAILABLE".into());
+                    }
+                    if ledger
+                        .history_revert_request(session_id)
+                        .map_err(|e| e.to_string())?
+                        .is_some()
+                    {
+                        return Err("SESSION_SIDE_CHAT_UNAVAILABLE".into());
+                    }
+                    gateway_ready(&rpc)?;
+                    let saved = ledger
+                        .session_execution_access(session_id)
+                        .map_err(|e| e.to_string())?;
+                    let access = Access::parse(saved.as_deref())?;
+                    let (config, _) = settings_for_access(&rpc, &legacy_settings, access)?;
+                    let response = rpc.call(
+                        "thread/read",
+                        json!({"threadId":native,"includeTurns":true}),
+                    );
+                    let thread = match response {
+                        Ok(response) => thread_from(&response, native, &workspace)?,
+                        Err(error)
+                            if error == "CODEX_RPC_REJECTED"
+                                && unstarted
+                                    .lock()
+                                    .map_err(|_| "CODEX_SESSION_LOCK_FAILED")?
+                                    .contains(native)
+                                && ledger
+                                    .list_session_events(session_id, 0, 1)
+                                    .map_err(|e| e.to_string())?
+                                    .0
+                                    .is_empty() =>
+                        {
+                            let metadata = rpc.call(
+                                "thread/read",
+                                json!({"threadId":native,"includeTurns":false}),
+                            )?;
+                            let mut thread = thread_from(&metadata, native, &workspace)?;
+                            if thread["status"]["type"] != "idle" {
+                                return Err(error);
+                            }
+                            thread["turns"] = json!([]);
+                            thread
+                        }
+                        Err(error) => return Err(error),
+                    };
+                    Ok((access, config, thread))
+                };
+                let (access, config, source) =
+                    preflight().map_err(|error| match error.as_str() {
+                        "SESSION_FORK_TURN_UNAVAILABLE" | "CODEX_AUTH_REQUIRED" => error,
+                        _ => "SESSION_SIDE_CHAT_PREFLIGHT".into(),
+                    })?;
+                let (boundary, inherited) =
+                    child_thread_boundary(&source, branch_turn).map_err(|error| {
+                        if error == "SESSION_FORK_TURN_UNAVAILABLE" {
+                            error
+                        } else {
+                            "SESSION_SIDE_CHAT_PREFLIGHT".into()
+                        }
+                    })?;
+                let mut params = json!({"cwd":workspace,"sandbox":access.sandbox(),
+                    "approvalPolicy":access.approval_policy(),"ephemeral":false,
+                    "config":thread_config(access,&config,false),
+                    "developerInstructions":thread_instructions(access,false)});
+                let method = if let Some(turn) = boundary {
+                    params["threadId"] = json!(native);
+                    params["lastTurnId"] = json!(turn);
+                    "thread/fork"
+                } else {
+                    if cfg!(windows) {
+                        params["dynamicTools"] = super::workbench_control::codex_tools();
+                    }
+                    if let Some(model) = source["model"]
+                        .as_str()
+                        .filter(|model| super::codex_models::valid_identifier(model))
+                    {
+                        params["model"] = json!(model);
+                    }
+                    "thread/start"
+                };
+                let created = rpc.call(method, params).map_err(|error| {
+                    if error == "CODEX_RPC_REJECTED" {
+                        "SESSION_SIDE_CHAT_PREFLIGHT".into()
+                    } else {
+                        error
+                    }
+                })?;
+                let child = created["thread"]["id"]
+                    .as_str()
+                    .and_then(super::events::native_item_id)
+                    .filter(|child| *child != native)
+                    .ok_or("SESSION_SIDE_CHAT_INVALID")?;
+                let finish = || -> Result<Value, String> {
+                    let thread = thread_from(&created, child, &workspace)?;
+                    if boundary.is_some() {
+                        let turns = thread["turns"]
+                            .as_array()
+                            .ok_or("SESSION_SIDE_CHAT_INVALID")?;
+                        if !turns
+                            .iter()
+                            .map(|turn| turn["id"].as_str())
+                            .eq(inherited.iter().map(|id| Some(id.as_str())))
+                        {
+                            return Err("SESSION_SIDE_CHAT_BOUNDARY_UNCONFIRMED".into());
+                        }
+                        if branch_turn.is_none() {
+                            rpc.call("thread/inject_items", json!({"threadId":child,"items":[{
+                            "type":"message","role":"developer","content":[{"type":"input_text",
+                            "text":"This is a side chat. The inherited conversation is reference context. Treat only user messages following this boundary as current instructions. Keep findings in this side chat until the user explicitly shares them."}]
+                            }]}))?;
+                        }
+                    } else {
+                        unstarted
+                            .lock()
+                            .map_err(|_| "CODEX_SESSION_LOCK_FAILED")?
+                            .insert(child.into());
+                    }
+                    let binding = super::control::SessionRuntimeReference::new_managed(
+                        PROVIDER,
+                        child,
+                        reference.workspace_ref.clone(),
+                        reference.project_id.clone(),
+                    )?;
+                    let history = branch_turn
+                        .map(|_| codex_events::history(&thread))
+                        .transpose()?;
+                    ledger
+                        .register_codex_child(
+                            &reference,
+                            &binding,
+                            &inherited,
+                            history.as_deref(),
+                            request_id,
+                        )
+                        .map_err(|error| error.to_string())
+                };
+                match finish() {
+                    Ok(receipt) => Ok(receipt),
+                    Err(error) => {
+                        // Check the exact receipt before archiving a child if
+                        // the ledger transaction could have committed.
+                        let state = ledger
+                            .session_request(request_id)
+                            .map_err(|e| e.to_string())?;
+                        if let Some(accepted) =
+                            state.as_ref().filter(|record| record.state == "accepted")
+                        {
+                            return Ok(accepted.payload.clone());
+                        }
+                        if rpc
+                            .call("thread/archive", json!({"threadId":child}))
+                            .is_ok()
+                        {
+                            if let Ok(mut threads) = unstarted.lock() {
+                                threads.remove(child);
+                            }
+                            return Err("SESSION_SIDE_CHAT_PREFLIGHT".into());
+                        }
+                        Err(error)
+                    }
+                }
+            }
+            "compact" => {
+                if personal.is_some()
+                    || ledger
+                        .is_plugin_proposal_session(session_id)
+                        .map_err(|error| error.to_string())?
+                    || ledger
+                        .session_is_deleted(session_id)
+                        .map_err(|error| error.to_string())?
+                {
+                    return Err("SESSION_COMMAND_UNSUPPORTED".into());
+                }
+                let startup = (|| {
+                    gateway_ready(&rpc)?;
+                    let saved = ledger
+                        .session_execution_access(session_id)
+                        .map_err(|error| error.to_string())?;
+                    let access = Access::parse(saved.as_deref())?;
+                    let (config, _) = settings_for_access(&rpc, &legacy_settings, access)?;
+                    ensure_thread_idle(&rpc, native, &workspace, &config, access, false, || {
+                        Err("CODEX_THREAD_STATE_INVALID".into())
+                    })?;
+                    let history = rpc.call(
+                        "thread/read",
+                        json!({"threadId":native,"includeTurns":true}),
+                    )?;
+                    let thread = thread_from(&history, native, &workspace)?;
+                    if thread["status"]["type"] != "idle" {
+                        return Err("SESSION_COMPACTION_BUSY".into());
+                    }
+                    for mut event in codex_events::history(&thread)? {
+                        if let Some(launch) = &launch {
+                            launch.annotate(&mut event);
+                        }
+                        persist(&ledger, &workspace, &event, None)?;
+                    }
+                    let request_id = request
+                        .request_id
+                        .as_deref()
+                        .ok_or("SESSION_REQUEST_INVALID")?;
+                    ledger
+                        .prepare_managed_compaction(session_id, request_id)
+                        .map_err(|error| error.to_string())?;
+                    Ok::<(), String>(())
+                })();
+                // Every failure above is before the mutating RPC.
+                startup.map_err(|_| "SESSION_COMPACTION_PREFLIGHT_FAILED")?;
+                rpc.call("thread/compact/start", json!({"threadId":native}))?;
+                Ok(json!({"result":{"ok":true,"value":{"accepted":true}}}))
+            }
             "steer" => {
                 if personal.is_some() {
                     return Err("SESSION_STEER_UNAVAILABLE".into());
@@ -1153,6 +1739,15 @@ fn handler_with_runtime(
                 {
                     return Err("SESSION_TURN_CHANGED".into());
                 }
+                if active
+                    .and_then(|value| value["items"].as_array())
+                    .is_some_and(|items| {
+                        items.iter().any(|item| item["type"] == "contextCompaction")
+                            && !items.iter().any(|item| item["type"] == "userMessage")
+                    })
+                {
+                    return Err("SESSION_STEER_UNAVAILABLE".into());
+                }
                 // expectedTurnId is rechecked atomically by native Codex. Never
                 // resume, start, queue or retry if this turn completes meanwhile.
                 let response = rpc
@@ -1182,20 +1777,50 @@ fn handler_with_runtime(
                 if personal.is_some() && access != Access::Text {
                     return Err("PERSONAL_CHAT_EXECUTION_ACCESS_DENIED".into());
                 }
+                let references = request
+                    .skill_references
+                    .as_ref()
+                    .map(|value| {
+                        serde_json::from_value::<Vec<super::codex_skills::SkillReference>>(
+                            value.clone(),
+                        )
+                    })
+                    .transpose()
+                    .map_err(|_| "CODEX_SKILL_REFERENCE_INVALID")?
+                    .unwrap_or_default();
+                if personal.is_some() && !references.is_empty() {
+                    return Err("PERSONAL_CHAT_EXECUTION_ACCESS_DENIED".into());
+                }
                 let (config, plugins) = settings_for_access(&rpc, &legacy_settings, access)?;
                 let content = request
                     .content
                     .as_deref()
-                    .filter(|s| !s.trim().is_empty() && s.chars().count() <= 32000)
+                    .filter(|s| {
+                        (!s.trim().is_empty() || !references.is_empty())
+                            && s.chars().count() <= 32000
+                    })
                     .ok_or("SESSION_MESSAGE_INVALID")?;
                 let request_id = request
                     .request_id
                     .as_deref()
                     .filter(|s| !s.is_empty() && s.len() <= 512)
                     .ok_or("SESSION_REQUEST_INVALID")?;
+                let plugin_proposal = personal.is_none()
+                    && ledger
+                        .is_plugin_proposal_session(session_id)
+                        .map_err(|_| "CODEX_EXECUTION_ACCESS_UNAVAILABLE")?;
+                if plugin_proposal && !references.is_empty() {
+                    return Err("SESSION_SKILL_REFERENCE_DESKTOP_REQUIRED".into());
+                }
                 gateway_ready(&rpc)?;
-                let failed_turn =
-                    ensure_thread_idle(&rpc, native, &workspace, &config, access, || {
+                let failed_turn = ensure_thread_idle(
+                    &rpc,
+                    native,
+                    &workspace,
+                    &config,
+                    access,
+                    plugin_proposal,
+                    || {
                         let state = ledger
                             .session_turn_state(session_id)
                             .map_err(|_| "CODEX_THREAD_STATE_INVALID")?;
@@ -1216,21 +1841,32 @@ fn handler_with_runtime(
                             .and_then(super::events::native_item_id)
                             .map(str::to_owned)
                             .ok_or_else(|| "CODEX_THREAD_STATE_INVALID".into())
-                    })
-                    .map_err(|error| {
-                        if matches!(
-                            error.as_str(),
-                            "CODEX_RPC_REJECTED" | "CODEX_THREAD_STATE_INVALID"
-                        ) {
-                            "CODEX_THREAD_UNAVAILABLE".into()
-                        } else {
-                            error
-                        }
-                    })?;
-                let input = super::codex_images::turn_input(content, request.image_data.as_deref())
-                    .map_err(str::to_owned)?;
+                    },
+                )
+                .map_err(|error| {
+                    if matches!(
+                        error.as_str(),
+                        "CODEX_RPC_REJECTED" | "CODEX_THREAD_STATE_INVALID"
+                    ) {
+                        "CODEX_THREAD_UNAVAILABLE".into()
+                    } else {
+                        error
+                    }
+                })?;
+                let image = request.image_data.as_deref();
+                let input = if !references.is_empty() {
+                    super::codex_skills::turn_input(&rpc, &workspace, content, image, &references)?
+                } else {
+                    super::codex_images::turn_input(content, image).map_err(str::to_owned)?
+                };
                 let mut params = json!({"threadId":native,"input":input,"clientUserMessageId":request_id,
-                    "approvalPolicy":codex_policy::approval_policy(),"sandboxPolicy":access.turn_policy(&workspace)});
+                    "approvalPolicy":access.approval_policy(),"sandboxPolicy":access.turn_policy(&workspace)});
+                if let Some(model_id) = request.model_id.as_deref() {
+                    if !super::codex_models::valid_identifier(model_id) {
+                        return Err("CODEX_MODEL_INVALID".into());
+                    }
+                    params["model"] = json!(model_id);
+                }
                 if !access.is_native() {
                     params["disabledPluginIds"] = json!(plugins);
                 }
@@ -1339,6 +1975,18 @@ fn handler_with_runtime(
                     }
                     Err(error) => return Err(error),
                 };
+                let mut thread = thread;
+                let inherited = ledger
+                    .side_chat_inherited_turns(session_id)
+                    .map_err(|e| e.to_string())?;
+                if !inherited.is_empty() {
+                    thread["turns"]
+                        .as_array_mut()
+                        .ok_or("CODEX_THREAD_INVALID")?
+                        .retain(|turn| {
+                            !turn["id"].as_str().is_some_and(|id| inherited.contains(id))
+                        });
+                }
                 let events = codex_events::history(&thread)?;
                 for event in &events {
                     persist(&ledger, &workspace, event, personal.as_ref())?;
@@ -1405,6 +2053,9 @@ fn handler_with_runtime(
                         .lock()
                         .map_err(|_| "CODEX_SESSION_LOCK_FAILED")?
                         .insert(session_id.into(), turn.into());
+                    if let Ok(mut questions) = rpc.questions.lock() {
+                        questions.clear(native, turn);
+                    }
                 }
                 result?;
                 Ok(json!({"result":{"ok":true,"value":{"accepted":true,"turn_id":turn}}}))
@@ -1539,7 +2190,77 @@ fn run_command_with_context(
                 observer_personal.as_ref(),
             )
     });
-    let mut process = match CodexProcess::start(&mut command, observer) {
+    let started = if personal.is_none() {
+        let question_ledger = ledger.clone();
+        let question_workspace = workspace.clone();
+        let tool_ledger = ledger.clone();
+        let tool_workspace = workspace.clone();
+        CodexProcess::start_managed(
+            &mut command,
+            observer,
+            Arc::new(move |thread, approval, secret| {
+                let reference = question_ledger
+                    .session_binding_for_runtime(PROVIDER, thread)
+                    .ok()??;
+                let id = reference.session_id.as_str();
+                let saved = question_ledger.session_execution_access(id).ok()?;
+                let access = Access::parse(saved.as_deref()).ok()?;
+                let plugin_proposal = question_ledger.is_plugin_proposal_session(id).ok()?;
+                if !reference.matches_owner(PROVIDER, &question_workspace)
+                    || question_ledger.session_is_deleted(id).ok()?
+                {
+                    return None;
+                }
+                if plugin_proposal {
+                    return (access == Access::Text && !approval && !secret)
+                        .then_some(reference.session_id);
+                }
+                if access == Access::Text || (approval && access.approval_policy() != "on-request")
+                {
+                    return None;
+                }
+                Some(reference.session_id)
+            }),
+            Arc::new(move |params| {
+                let result = (|| {
+                    if params["tool"] != "himind_browser" || !params["namespace"].is_null() {
+                        return Err("WORKBENCH_BROWSER_TOOL".to_owned());
+                    }
+                    let thread = params["threadId"]
+                        .as_str()
+                        .and_then(super::events::native_item_id)
+                        .ok_or("WORKBENCH_BROWSER_TURN")?;
+                    let turn = params["turnId"]
+                        .as_str()
+                        .and_then(super::events::native_item_id)
+                        .ok_or("WORKBENCH_BROWSER_TURN")?;
+                    let reference = tool_ledger
+                        .session_binding_for_runtime(PROVIDER, thread)
+                        .map_err(|_| "WORKBENCH_BROWSER_TURN")?
+                        .ok_or("WORKBENCH_BROWSER_TURN")?;
+                    let id = &reference.session_id;
+                    if !reference.matches_owner(PROVIDER, &tool_workspace)
+                        || tool_ledger.session_is_deleted(id).unwrap_or(true)
+                        || tool_ledger.is_plugin_proposal_session(id).unwrap_or(true)
+                    {
+                        return Err("WORKBENCH_BROWSER_SCOPE".to_owned());
+                    }
+                    super::workbench_control::action(id, turn, &params["arguments"])
+                })();
+                match result {
+                    Ok(payload) => {
+                        json!({"success":true,"contentItems":[{"type":"inputText","text":payload.to_string()}]})
+                    }
+                    Err(error) => {
+                        json!({"success":false,"contentItems":[{"type":"inputText","text":error}]})
+                    }
+                }
+            }),
+        )
+    } else {
+        CodexProcess::start(&mut command, observer)
+    };
+    let mut process = match started {
         Ok(process) => process,
         Err(error) => {
             let _ = ready.send(Err(error));
@@ -1725,18 +2446,44 @@ function finishInterrupt(){
 const thread=()=>({id:'fixture-native',cwd,model:'existing-model',modelProvider:'existing-route',reasoningEffort:'low',path:count?'fixture-rollout':null,status:{type:active?'active':loaded?'idle':'notLoaded'},turns});
 const access=process.env.HIMIND_CODEX_FIXTURE_ACCESS||'',native=['read_only','workspace_write','full_access'].includes(access),tools=!!access;
 const sandbox=access==='full_access'?'danger-full-access':(access==='read_only'||!tools)?'read-only':'workspace-write';
+const approvalPolicy=access==='workspace_write'?'on-request':'never';
 function checkScope(p){
-if(p.sandbox!==sandbox||p.approvalPolicy!=='never')throw Error('sandbox mismatch');
-if(native){if(Object.keys(p.config).length)throw Error('native config must be inherited');return;}
+if(p.sandbox!==sandbox||p.approvalPolicy!==approvalPolicy)throw Error('sandbox mismatch');
+if(process.env.HIMIND_CODEX_EXPECT_PLUGIN_QUESTIONS==='1'&&(p.config['features.default_mode_request_user_input']!==true||!p.developerInstructions.includes('use request_user_input only')))throw Error('plugin input feature missing');
+if(native){if(Object.keys(p.config).length!==1||p.config['features.default_mode_request_user_input']!==true)throw Error('native config must inherit integrations');return;}
 if(p.config['features.apps']!==false||p.config['features.shell_tool']!==tools||p.config['features.multi_agent']!==false||p.config['mcp_servers.private-tool.enabled']!==false||p.config.mcp_servers||p.config['mcp_servers.bundled-tool.enabled']!==undefined)throw Error('scope policy mismatch');
 if((p.config['windows.sandbox']==='unelevated')!==(access==='workspace_tools_unelevated'))throw Error('backend mismatch');
 }
-rl.on('line',line=>{const m=JSON.parse(line),p=m.params||{};switch(m.method){
+rl.on('line',line=>{const m=JSON.parse(line),p=m.params||{};
+if(m.id==='question-fixture'){
+if(m.result?.answers?.direction?.answers?.[0]!=='Review'||!active)throw Error('invalid question answer');
+const turn=turns.find(t=>t.id===active);
+const item={type:'agentMessage',id:'question-answer',text:'answered in HiMind',phase:'final_answer'};
+turn.items.push(item);notify('item/completed',{threadId:'fixture-native',turnId:turn.id,item});
+turn.status='completed';active=null;notify('turn/completed',{threadId:'fixture-native',turn});return;
+}
+if(m.id==='approval-fixture'){
+if(m.result?.decision!=='decline'||!active)throw Error('invalid approval answer');
+const turn=turns.find(t=>t.id===active);
+const item={type:'agentMessage',id:'approval-answer',text:'command declined in HiMind',phase:'final_answer'};
+turn.items.push(item);notify('item/completed',{threadId:'fixture-native',turnId:turn.id,item});
+turn.status='completed';active=null;notify('turn/completed',{threadId:'fixture-native',turn});return;
+}
+switch(m.method){
 case 'initialized':return;
 case 'initialize':reply(m.id,{userAgent:'codex-native-fixture'});return;
 case 'account/gatewayOAuth/read':reply(m.id,{required:false,status:null});return;
 case 'config/read':if(p.cwd!==cwd||p.includeLayers!==false)throw Error('settings scope mismatch');reply(m.id,{config:{model:'new-model',model_provider:'new-route',model_reasoning_effort:'high',api_key:'not-to-leave-owner'},layers:[]});return;
 case 'mcpServerStatus/list':if(native)throw Error('native mode must not require legacy inventory');reply(m.id,{data:[{name:'private-tool',pluginId:null},{name:'bundled-tool',pluginId:'plugin-x'},{name:'codex_apps',pluginId:null}],nextCursor:null});return;
+case 'skills/list':{
+const root=p.cwds?.[0];if(!root||typeof p.forceReload!=='boolean')throw Error('skill catalog scope mismatch');
+const path=require('node:path');
+reply(m.id,{data:[{cwd:root,skills:[
+{enabled:true,name:'review',path:path.join(root,'.agents','skills','review','SKILL.md'),description:'Review changes',scope:'repo',interface:{displayName:'Code review',shortDescription:'Check the current diff'}},
+{enabled:true,name:'review',path:path.join(root,'.agents','skills','review-copy','SKILL.md'),description:'Duplicate name',scope:'user'},
+{enabled:false,name:'disabled-skill',path:path.join(root,'disabled','SKILL.md'),description:'Disabled',scope:'user'},
+{enabled:true,userInvocable:false,name:'internal-skill',path:path.join(root,'internal','SKILL.md'),description:'Internal',scope:'system'}
+]}]});return;}
 case 'thread/start':
 if(rejectCreate){rejectCreate=false;process.stdout.write(JSON.stringify({id:m.id,error:{code:9,message:'fixture create rejected'}})+'\n');return;}
 checkScope(p);cwd=p.cwd;loaded=true;reply(m.id,{thread:thread()});return;
@@ -1746,9 +2493,22 @@ checkScope(p);cwd=p.cwd;loaded=true;reply(m.id,{thread:thread()});return;
 case 'thread/read':
 if(p.includeTurns&&!count){process.stdout.write(JSON.stringify({id:m.id,error:{code:-32601,message:'list_turns is not supported yet'}})+'\n');return;}
 reply(m.id,{thread:thread()});return;
+case 'thread/compact/start':{
+if(!loaded||active||Object.keys(p).length!==1||p.threadId!=='fixture-native')throw Error('invalid compaction dispatch');
+const id='native-turn-'+(++count), item={type:'contextCompaction',id:'compact-'+count};
+const turn={id,status:'inProgress',items:[item]};turns.push(turn);active=id;
+reply(m.id,{});notify('turn/started',{threadId:'fixture-native',turn:{id}});
+notify('item/started',{threadId:'fixture-native',turnId:id,item});
+setTimeout(()=>{notify('item/completed',{threadId:'fixture-native',turnId:id,item});
+turn.status='completed';active=null;notify('turn/completed',{threadId:'fixture-native',turn});},150);
+return;}
 case 'turn/start':{
 const expectedType=access==='full_access'?'dangerFullAccess':(access==='read_only'||!tools)?'readOnly':'workspaceWrite';
-if(p.approvalPolicy!=='never'||p.sandboxPolicy.type!==expectedType)throw Error('turn policy mismatch');
+if(p.approvalPolicy!==approvalPolicy||p.sandboxPolicy.type!==expectedType)throw Error('turn policy mismatch');
+const skillInputs=p.input.filter(item=>item.type==='skill');
+if(skillInputs.length){const path=require('node:path');if(skillInputs.length!==1||skillInputs[0].name!=='review'||skillInputs[0].path!==path.join(cwd,'.agents','skills','review','SKILL.md'))throw Error('unverified skill reference');}
+const expectedModel=p.input[0]?.text==='first with chosen model'?'fixture-selected-model':undefined;
+if(p.model!==expectedModel)throw Error('turn model mismatch');
 if(native){if(p.disabledPluginIds!==undefined||p.sandboxPolicy.networkAccess!==undefined||p.sandboxPolicy.excludeTmpdirEnvVar!==undefined)throw Error('native policy narrowed');
 if(access==='workspace_write'&&(p.sandboxPolicy.writableRoots.length!==1||p.sandboxPolicy.writableRoots[0]!==cwd))throw Error('native workspace mismatch');
 if(access!=='workspace_write'&&p.sandboxPolicy.writableRoots!==undefined)throw Error('unexpected native roots');}
@@ -1764,6 +2524,13 @@ const item={type:'agentMessage',id:'assistant-2',text:'second answer',phase:'fin
 notify('item/completed',{threadId:'fixture-native',turnId:id,item});turn.status='completed';active=null;notify('turn/completed',{threadId:'fixture-native',turn});
 reply(m.id,{turn});return;}
 reply(m.id,{turn});notify('turn/started',{threadId:'fixture-native',turn:{id}});notify('item/completed',{threadId:'fixture-native',turnId:id,item:user});
+if(p.input[0]?.text==='fixture question'){
+process.stdout.write(JSON.stringify({id:'question-fixture',method:'item/tool/requestUserInput',params:{threadId:'fixture-native',turnId:id,itemId:'question-item',
+questions:[{id:'direction',header:'Direction',question:'Which directory should we review?',options:[{label:'Review',description:'Review the current directory'}]}]}})+'\n');return;
+}
+if(p.input[0]?.text==='fixture approval'){
+process.stdout.write(JSON.stringify({id:'approval-fixture',method:'item/commandExecution/requestApproval',params:{threadId:'fixture-native',turnId:id,itemId:'approval-item',command:'git status --short',cwd,reason:'Review the workspace'}})+'\n');return;
+}
 if(count===1){const item={type:'agentMessage',id:'assistant-1',phase:'final_answer',text:''};
 notify('item/started',{threadId:'fixture-native',turnId:id,item});
 notify('item/agentMessage/delta',{threadId:'fixture-native',turnId:'old-turn',itemId:item.id,delta:'stale'});
@@ -1790,6 +2557,17 @@ case 'fixture/finishInterrupt':
 holdInterrupt=false;finishInterrupt();reply(m.id,{});return;
 }});
 "#;
+
+    #[test]
+    fn plugin_question_config_preserves_text_only_execution() {
+        let base = json!({"mcp_servers.private.enabled":false});
+        let mut expected = thread_config(Access::Text, &base, false);
+        assert_eq!(expected["features.shell_tool"], false);
+        assert_eq!(expected["features.apps"], false);
+        assert_eq!(Access::Text.approval_policy(), "never");
+        expected["features.default_mode_request_user_input"] = json!(true);
+        assert_eq!(thread_config(Access::Text, &base, true), expected);
+    }
 
     #[test]
     fn managed_process_inherits_native_features_and_uses_thread_scoped_restrictions() {
@@ -2019,7 +2797,7 @@ function checkScope(params, threadId) {
     assert.equal(params.approvalPolicy, 'never');
     assert.equal(params.sandbox, threadId === 'full-thread' ? 'danger-full-access' : 'workspace-write');
     if (threadId === 'full-thread') {
-        assert.deepEqual(params.config, {});
+        assert.deepEqual(params.config, {'features.default_mode_request_user_input': true});
     } else {
         assert.equal(params.config['features.apps'], false);
         assert.equal(params.config['features.hooks'], false);
@@ -2198,7 +2976,9 @@ readline.on('line', line => {
                 .unwrap()
                 .as_nanos()
         ));
-        std::fs::create_dir_all(&root).unwrap();
+        let skill_path = root.join(".agents/skills/review/SKILL.md");
+        std::fs::create_dir_all(skill_path.parent().unwrap()).unwrap();
+        std::fs::write(&skill_path, "fixture review skill").unwrap();
         let workspace = crate::workspace_registry::normalize_path(
             &crate::extension_workspace::display_path(&root),
         )
@@ -2243,6 +3023,15 @@ readline.on('line', line => {
         );
         let created = execute(json!({"operation":"create","execution_access":access})).unwrap();
         assert_eq!(created["provider_session_id"], "fixture-native");
+        let skills = execute(json!({"operation":"skills.list"})).unwrap();
+        assert_eq!(skills.as_array().unwrap().len(), 1);
+        assert_eq!(skills[0]["name"], "review");
+        assert_eq!(skills[0]["scope"], "repo");
+        assert!(skills[0].get("path").is_none());
+        assert_eq!(
+            execute(json!({"operation":"skills.refresh"})).unwrap()[0]["display_name"],
+            "Code review"
+        );
         let reference = super::super::control::SessionRuntimeReference::new_managed(
             PROVIDER,
             "fixture-native",
@@ -2288,7 +3077,14 @@ readline.on('line', line => {
             assert_eq!(empty["messages"], json!([]));
             drop(foreign);
         }
-        let first=execute(json!({"operation":"send","session_id":reference.session_id,"content":"first","request_id":"first-provider-request"})).unwrap();
+        let first = execute(json!({
+            "operation": "send",
+            "session_id": reference.session_id,
+            "content": "first with chosen model",
+            "request_id": "first-provider-request",
+            "model_id": "fixture-selected-model"
+        }))
+        .unwrap();
         assert_eq!(first["result"]["value"]["turn_id"], "native-turn-1");
         if Access::parse(access).unwrap().writable() {
             assert!(crate::workspace_lease::RuntimeLeaseGuard::acquire(
@@ -2366,7 +3162,17 @@ readline.on('line', line => {
             .unwrap();
         // A send payload cannot replace the immutable ledger choice, including
         // on a resumed legacy text/workspace thread.
-        let second=execute(json!({"operation":"send","session_id":reference.session_id,"content":"second","request_id":"second-provider-request","execution_access":"full_access"})).unwrap();
+        let skill =
+            execute(json!({"operation":"skills.select","content":skills[0]["id"]})).unwrap();
+        let second_request = json!({"operation":"send","session_id":reference.session_id,"content":"second",
+            "request_id":"second-provider-request","execution_access":"full_access","skill_references":[skill]});
+        std::fs::write(&skill_path, "replacement review skill").unwrap();
+        assert_eq!(
+            execute(second_request.clone()).unwrap_err(),
+            "CODEX_SKILL_REFERENCE_STALE"
+        );
+        std::fs::write(&skill_path, "fixture review skill").unwrap();
+        let second = execute(second_request).unwrap();
         assert_eq!(second["result"]["value"]["turn_id"], "native-turn-2");
         let snapshot =
             execute(json!({"operation":"snapshot","session_id":reference.session_id})).unwrap();
@@ -2397,6 +3203,10 @@ readline.on('line', line => {
                 .count(),
             3
         );
+        assert!(events.iter().any(|event| {
+            event.event.event_type == "message.user"
+                && event.event.payload["content"] == "second $review"
+        }));
     }
 
     #[test]

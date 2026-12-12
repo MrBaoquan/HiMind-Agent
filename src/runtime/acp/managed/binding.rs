@@ -11,6 +11,7 @@ use std::{path::Path, process::Command, time::Instant};
 
 pub(crate) struct Launch {
     pub command: Command,
+    prompt_for_permissions: bool,
     executable: Executable,
     pub binding: SessionExecutorBinding,
 }
@@ -127,6 +128,7 @@ impl Launch {
         binding.validate(installation.backend().provider())?;
         Ok(Self {
             command,
+            prompt_for_permissions: installation.prompts_for_permissions(),
             executable,
             binding,
         })
@@ -151,6 +153,7 @@ impl Launch {
             &self.command,
             workspace,
             access,
+            self.prompt_for_permissions,
             existing.map_or(opencode_session::Session::New("HiMind Session"), |id| {
                 opencode_session::Session::Existing(id)
             }),

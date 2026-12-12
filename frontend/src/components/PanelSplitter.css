@@ -1,0 +1,17 @@
+.panel-splitter {
+  position: relative;
+  z-index: 1;
+  justify-self: center;
+  inline-size: 12px;
+  min-block-size: 0;
+  cursor: col-resize;
+  touch-action: none;
+  user-select: none;
+}
+.panel-splitter::after {
+  position: absolute;
+  inset: 0 5px;
+  content: "";
+}
+.panel-splitter:is(:hover, :focus-visible, [data-dragging])::after { background: var(--primary); }
+.panel-splitter:focus-visible { outline: 0; }

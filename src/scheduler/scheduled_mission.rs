@@ -2110,6 +2110,10 @@ mod tests {
     fn read_only_occurrence_freezes_verified_result_and_reconciles_once() {
         let _lock = crate::store::paths::test_env_lock();
         let env = Environment::new();
+        let _catalog =
+            crate::session_service::runtime::codex_models::test_support::Environment::new(
+                &env.root.join("native-catalog-fixture"),
+            );
         let source = env.root.join("workspace");
         std::fs::write(source.join("fixture.txt"), "unchanged\n").unwrap();
         for args in [
@@ -2145,7 +2149,7 @@ mod tests {
             .unwrap();
         let store = MissionStore::open_default().unwrap();
         let id = linked.mission_id.as_str();
-        let model = "cli:codex:gpt-6.1-sol";
+        let model = "cli:codex:fixture";
         let roles = ["implementer", "reviewer"].map(|role_id| {
             json!({
                 "role_id":role_id,"executor":"personal.codex","label":role_id,

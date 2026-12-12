@@ -1,0 +1,18 @@
+:root[data-visual-style='graphite'], .appearance-style-preview[data-preview-style='graphite'] {
+  --color-canvas: light-dark(#f6f8f9, #12171c);
+  --color-sidebar: light-dark(#edf1f3, #192127);
+  --color-panel: light-dark(#ffffff, #1e272e);
+  --color-text: light-dark(#18252c, #eaf1f5);
+  --color-muted: light-dark(#4f626c, #acbcc6);
+  --color-divider: light-dark(#d6dfe3, #36454f);
+  --color-control-border: light-dark(#718087, #8598a3);
+  --color-selected: light-dark(#e0e8eb, #2e3e47);
+  --color-user-message: light-dark(#e0efec, #213e3b);
+  --color-accent: light-dark(#176861, #9adccb);
+  --color-on-accent: light-dark(#ffffff, #102d28);
+  --radius-control: 4px;
+  --radius-panel: 4px;
+  --radius-composer: 10px;
+  --shadow-panel: none;
+  --shadow-floating: 0 6px 20px #00000030;
+}

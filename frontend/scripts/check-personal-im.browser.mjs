@@ -52,11 +52,16 @@ const server = await createServer({
 function check(name) {
   checks.push(name);
   console.log('PASS', name);
+  const unchanged = JSON.stringify(Object.fromEntries(sources.map(file => [file, sha256(file)]))) === JSON.stringify(initialSourceHashes);
+  writeFileSync(resolve(evidence, 'progress.json'), JSON.stringify({ kind: 'browser-fixture-prefix', checks, source_sha256: initialSourceHashes, inputs_unchanged: unchanged, errors, blockedRequests }, null, 2));
+  assert.equal(unchanged, true, 'Source changed during the browser scenario');
 }
 
 async function createPage(browser, origin, providerCatalog = [], executionProviders = executionProviderCatalog, executionProvidersError = null) {
   const page = await browser.newPage({ viewport: { width: 760, height: 520 } });
   page.setDefaultTimeout(8_000);
+  // Vite's cold dependency build is not a product-action latency assertion.
+  page.setDefaultNavigationTimeout(120_000);
   page.on('pageerror', error => errors.push(error.message));
   await page.route('**/*', route => {
     if (new URL(route.request().url()).origin === origin) return route.continue();
@@ -72,6 +77,7 @@ async function createPage(browser, origin, providerCatalog = [], executionProvid
     window.personalImFixture = {
       calls,
       currentChatCalls: [],
+      workOpenCalls: [],
       currentChat: undefined,
       metadataCalls: [],
       executionProviderCalls: [],
@@ -87,6 +93,10 @@ async function createPage(browser, origin, providerCatalog = [], executionProvid
     };
     window.__TAURI_INTERNALS__ = {
       invoke(command, params) {
+        if (command === 'plugin:event|emit_to' || command === 'show_main_window') {
+          window.personalImFixture.workOpenCalls.push({ command, params });
+          return Promise.resolve();
+        }
         if (command === 'get_connector_states') return Promise.resolve([]);
         if (command === pairingCommand && params?.action?.operation === 'providers') {
           window.personalImFixture.metadataCalls.push(params.action);
@@ -197,10 +207,10 @@ async function measure(page, phase) {
 
 async function pairingScenario(page, url) {
   await page.goto(url);
-  await visible(page.getByRole('button', { name: '本机服务', exact: true }));
+  await visible(page.getByRole('button', { name: '消息通道', exact: true }));
   assert.deepEqual(await operations(page), []);
-  await page.getByRole('button', { name: '本机服务', exact: true }).click();
-  await page.getByRole('tab', { name: '个人消息', exact: true }).click();
+  await page.getByRole('button', { name: '消息通道', exact: true }).click();
+  await page.getByRole('tab', { name: '个人微信', exact: true }).click();
   const panel = panelFor(page);
   await visible(panel.getByText('正在读取微信账号'));
   await waitAction(page, 0, { operation: 'list' });
@@ -306,7 +316,8 @@ async function activationScenario(page, url) {
   await panel.getByLabel('此微信会话的执行 Provider').selectOption('personal.codex');
   assert.deepEqual(await page.evaluate(() => window.personalImFixture.executionProviderCalls), [{ operation: 'execution_providers' }]);
   await visible(panel.getByText('发送者已验证', { exact: true }));
-  await visible(panel.getByText('微信问答仅限个人会话，无工作区权限。'));
+  await visible(panel.getByText('配对、验证发送者并管理个人微信的会话授权。'));
+  assert.deepEqual(await operations(page, workspaceIpc), [], 'Viewing pairing must not grant workspace access');
   await actionable(activate);
   assert.deepEqual(await operations(page), ['list']);
   await activate.click();
@@ -333,8 +344,8 @@ async function activationScenario(page, url) {
   await reply(page, 3, { state: 'active', instance: activeCodex });
   await visible(panel.getByText('已启用', { exact: true }));
   await visible(panel.getByText('本会话执行 Provider：Codex（已固定）'));
-  await waitAction(page, 0, chatStateAction(), chatIpc);
-  await reply(page, 0, chatState(), undefined, chatIpc);
+  await visible(button(panel, '在工作中打开会话'));
+  assert.deepEqual(await operations(page, chatIpc), [], 'Activation keeps daily chat in Work');
   assert.equal(await activate.count(), 0);
   assert.equal(await button(panel, '验证发送者').count(), 0);
   assert(await button(panel, '扫码连接').isDisabled());
@@ -478,8 +489,27 @@ async function providerAvailabilityMatrixScenario(browser, origin, url) {
   }
 }
 
-async function conversationScenario(page, url) {
+async function workEntryScenario(page, url) {
   await page.goto(url + '?section=services&tab=personal-im');
+  await waitAction(page, 0, { operation: 'list' });
+  await reply(page, 0, { instances: [active] });
+  const panel = panelFor(page);
+  await button(panel, '在工作中打开会话').click();
+  await page.waitForFunction(() => window.personalImFixture.workOpenCalls.length === 2);
+  const calls = await page.evaluate(() => window.personalImFixture.workOpenCalls);
+  assert.equal(calls[0].command, 'plugin:event|emit_to');
+  assert.equal(calls[0].params.target.label, 'main');
+  assert.equal(calls[0].params.event, 'himind:personal-chat-navigate');
+  assert.deepEqual(calls[0].params.payload, { instanceId: active.instance_id, generation: active.generation });
+  assert.equal(calls[1].command, 'show_main_window');
+  assert.deepEqual(await operations(page, chatIpc), []);
+  assert.equal(await panel.getByRole('region', { name: '个人微信会话', exact: true }).count(), 0);
+  check('settings-work-entry-preserves-instance-generation-and-does-not-read-chat');
+}
+
+async function conversationScenario(page, url) {
+  // Chat moved to Work; keep this original transport/receipt regression isolated.
+  await page.goto(url + '?chat=component');
   const panel = panelFor(page);
   const conversation = panel.getByRole('region', { name: '个人微信会话' });
   const field = conversation.getByRole('textbox', { name: '消息' });
@@ -491,8 +521,6 @@ async function conversationScenario(page, url) {
   const transcript = conversation.getByRole('list', { name: '会话消息' });
   const event = (sequence, event_type, content) => ({ sequence, event: { event_type, payload: { content } } });
 
-  await waitAction(page, 0, { operation: 'list' });
-  await reply(page, 0, { instances: [active] });
   await waitAction(page, 0, readLatest, chatIpc);
   await reply(page, 0, undefined, 'PERSONAL_CHAT_SESSION_UNAVAILABLE', chatIpc);
   await visible(conversation.getByRole('alert').getByText('个人会话暂不可用。请刷新会话。'));
@@ -546,7 +574,7 @@ async function conversationScenario(page, url) {
   await conversation.getByRole('status').scrollIntoViewIfNeeded();
   await measure(page, 'conversation-interrupted');
   await page.screenshot({ path: resolve(evidence, 'conversation-interrupted-760x520.png') });
-  assert.deepEqual(await operations(page), ['list']);
+  assert.deepEqual(await operations(page), [], 'Standalone chat does not read pairing configuration');
   check('conversation-interrupt-targets-exact-live-turn');
 
   const nextSession = 'managed:synthetic-deepseek-session';
@@ -654,7 +682,7 @@ function disconnectUi(page) {
     confirm: button(confirmation, '确认断开'),
     cancel: button(confirmation, '取消'),
     refresh: button(panel, '刷新账号'),
-    chat: panel.getByRole('region', { name: '个人微信会话', exact: true }),
+    chat: panel.getByRole('button', { name: '在工作中打开会话', exact: true }),
   };
 }
 
@@ -669,9 +697,8 @@ async function mountDisconnectScenario(page, url, instance) {
   const ui = disconnectUi(page);
   await actionable(ui.disconnect);
   assert.deepEqual(await operations(page), ['list']);
-  await waitAction(page, 0, chatStateAction(), chatIpc);
-  await reply(page, 0, chatState(), undefined, chatIpc);
-  await visible(ui.chat.getByText('还没有消息。'));
+  await visible(ui.chat);
+  assert.deepEqual(await operations(page, chatIpc), [], 'Settings must not mount or read daily chat');
   return ui;
 }
 
@@ -773,8 +800,8 @@ async function settingsProviderScenario(browser, origin) {
   const page = await createPage(browser, origin, [settingsFixture]);
   try {
     await page.goto(origin + fixtureRoute);
-    await page.getByRole('button', { name: '本机服务', exact: true }).click();
-    await page.getByRole('tab', { name: '个人消息', exact: true }).click();
+    await page.getByRole('button', { name: '消息通道', exact: true }).click();
+    await page.getByRole('tab', { name: '个人微信', exact: true }).click();
     await waitAction(page, 0, { operation: 'list' });
     await reply(page, 0, { instances: [] });
     await visible(page.getByText('Fixture Loopback', { exact: true }));
@@ -926,8 +953,9 @@ async function controlPermissionScenario(page, url) {
 const sha256 = file => createHash('sha256').update(readFileSync(resolve(root, file))).digest('hex');
 const sources = [
   'scripts/check-personal-im.browser.mjs', 'scripts/fixtures/personal-im.tsx',
-  'src/components/PersonalImPanel.tsx', 'src/components/PersonalImPanel.css', 'src/components/PersonalImChat.tsx', 'src/services/personalIm.ts',
+  'src/components/PersonalImPanel.tsx', 'src/components/PersonalImPanel.css', 'src/components/PersonalImChat.tsx', 'src/services/personalIm.ts', 'src/services/personalChat.ts',
   'src/components/PersonalImWorkspaceGrants.tsx', 'src/components/ChannelSettingsFields.tsx', 'src/components/SettingsWindow.tsx', 'src/pages/SettingsPage.tsx', 'src/settingsModel.ts',
+  'src/settingsRoutes.ts', 'src/settingsCatalog.ts', 'src/work/personalChatNavigation.ts',
   'styles.css', 'package-lock.json',
 ];
 const initialSourceHashes = Object.fromEntries(sources.map(file => [file, sha256(file)]));
@@ -959,6 +987,7 @@ try {
     'sender-expired': () => runPageScenario(senderExpiredScenario),
     activation: () => runPageScenario(activationScenario),
     conversation: () => runPageScenario(conversationScenario),
+    'work-entry': () => runPageScenario(workEntryScenario),
     'list-error': () => runPageScenario(listErrorScenario),
     'receive-health': () => runPageScenario(receiveHealthScenario),
     disconnect: () => runPageScenario(disconnectScenario),

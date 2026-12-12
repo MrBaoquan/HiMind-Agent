@@ -18,6 +18,7 @@ assert.deepEqual(projection.related.get('mission:m1')?.map(i=>i.id),['bound','ve
 assert.deepEqual(projection.related.get('activity:root')?.map(i=>i.id),['child','grandchild']);
 for(const id of ['orphan','unknown','looks_like_mission_m1','cycle-a','cycle-b']) assert.ok(projection.rows.some(row=>row.id==='activity:'+id));
 assert.equal(projectTasks([], [run('orphan',{parent_run_id:'missing'})]).rows.length,1);
+assert.deepEqual(projectTasks([], [run('same'), run('same', { source: 'dashboard', workflow_run_id: undefined })]).rows.map(row => row.id).sort(), ['activity:same', 'dashboard-task:same'], 'Dashboard and local activities with the same raw ID retain distinct rows');
 for(const status of ['completed','failed','canceled']) {
  const row=projectTasks([mission(status)],[]).rows[0];
  assert.equal(row.ended,true);assert.equal(row.needsUser,false);assert.equal(missionTodo(mission(status)),null);
@@ -67,7 +68,7 @@ assert.equal(missionTodo(stalled),null, 'coordination gap is not proof that a us
 assert.ok(!missionNextAction(mission('completed')).includes('沉淀'));
 for(const kind of ['external','user','','unknown']) assert.equal(activityNeedsUser(run('r',{status:'waiting',pause_kind:kind})),false);
 for(const kind of ['approval','feedback','form','evidence']) assert.equal(activityNeedsUser(run('r',{status:'waiting',pause_kind:kind})),true);
-const waiting=(kind:string)=>({run:{status:'waiting'},waiting_kind:kind}) as WorkflowCenterSnapshot['runs'][number];
+const waiting=(kind:string)=>({run:{run_id:'sample-run',current_step_id:'sample-step',status:'waiting'},waiting_kind:kind}) as WorkflowCenterSnapshot['runs'][number];
 assert.equal(workflowNeedsUser(waiting('external_wait')),false);
 assert.equal(workflowNeedsUser(waiting('')),false);
 assert.equal(workflowNeedsUser(waiting('feedback')),true);
@@ -77,7 +78,7 @@ for (const [kind, action] of Object.entries({ approval: '审批', feedback: '反
   assert.equal(workflowWaitingNotification({ ...waiting(kind), workflow_name: '通知样本' }), `工作流“通知样本”正在等待${action}，请前往“待处理”处理。`);
 }
 assert.equal(workflowWaitingNotification({ ...waiting('approval'), interaction_request: { kind: 'external_wait' } } as WorkflowCenterSnapshot['runs'][number]), '');
-assert.equal(workflowWaitingNotification({ ...waiting('external_wait'), workflow_id: 'sample', interaction_request: { kind: 'form' } } as WorkflowCenterSnapshot['runs'][number]), '工作流“sample”正在等待填写信息，请前往“待处理”处理。');
+assert.equal(workflowWaitingNotification({ ...waiting('external_wait'), workflow_id: 'sample', interaction_request: { id:'sample-request', run_id:'sample-run', step_id:'sample-step', status:'pending', kind:'form' } } as WorkflowCenterSnapshot['runs'][number]), '工作流“sample”正在等待填写信息，请前往“待处理”处理。');
 for (const status of ['running', 'queued', 'succeeded', 'failed', 'canceled']) {
   assert.equal(workflowWaitingNotification({ ...waiting('approval'), run: { status } } as WorkflowCenterSnapshot['runs'][number]), '');
 }

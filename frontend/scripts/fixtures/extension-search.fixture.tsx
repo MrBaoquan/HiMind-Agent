@@ -21,6 +21,8 @@ const noop = () => {};
 const forbidden = async () => { throw new Error('Fixture disallows mutations'); };
 const props = values => ({ onRefresh: noop, onLoadPresets: async () => ({presets:[]}), ...values });
 const workspace = { root: 'C:/fixture', enabled: true };
+const alignment = new URLSearchParams(location.search).has('alignment');
+const alignmentWorkflows = [{ workflow_id: 'fixture.release', name: '发布前检查', version: '1.0.0', description: '构建验证与交付检查', source: 'local', managed: false }];
 const pack = { id: 'fixture.cover', name: '艺路 cover-key', version: '1.0.0', description: '封面艺术用途', tags: ['品牌'], path: 'C:/fixture/asset-packs/cover', source: 'workspace', license: 'fixture', installed: true, content_sha256: 'a'.repeat(64), resources: [] };
 let assetError = false;
 let assetPackCount = 1;
@@ -44,7 +46,7 @@ const installedPanels = {
   policy: () => <ManagedCapabilitiesPanel assetKind="all" desired={null} loading={false} error="" registry={null} skillStatus={null} />,
 };
 function App() {
-  const [page, setPage] = useState('installed');
+  const [page, setPage] = useState(alignment ? 'market' : 'installed');
   const [kind, setKind] = useState('asset_pack');
   const [query, setQuery] = useState('');
   window.extensionFixture = { setPage, setKind, setAssetError: value => { assetError = value; }, setAssetPackCount: value => { assetPackCount = value; } };
@@ -53,7 +55,7 @@ function App() {
     {page === 'installed' ? <InstalledPage kind={kind} counts={{plugin:1,skill:0,workflow:1,expert:1,instruction:7,mcp:1,asset_pack:1,policy:0}} dashboardEnabled onSelectKind={setKind}><Panel /></InstalledPage>
     : page === 'control' ? <div className="extension-search-toolbar"><ExtensionSearch query={query} onQueryChange={setQuery} label="搜索扩展" /></div>
     : page === 'standalone' ? <Panel />
-    : page === 'market' ? <ExtensionsPage {...props({ errors: [], plugins: [], installedPlugins: [], skills: [], installedSkills: [], workflows: [], installedWorkflows: [], units: [], instructionPacks: [], experts: [], expertCatalog: [], installTargets: [], workspace, extensionSources: { sources: [] }, extensionSourceSnapshot: null, extensionSourcesLoading: false, extensionSourcesError: '', openSourcesRequest: 0, openMcpRequest: 0, mcp })} />
+    : page === 'market' ? <ExtensionsPage {...props({ errors: [], plugins: [], installedPlugins: [], skills: [], installedSkills: [], workflows: alignment ? alignmentWorkflows : [], installedWorkflows: [], units: [], instructionPacks: [], experts: [], expertCatalog: [], installTargets: [], workspace, extensionSources: { sources: [] }, extensionSourceSnapshot: null, extensionSourcesLoading: false, extensionSourcesError: '', openSourcesRequest: 0, openMcpRequest: 0, onLoadWorkflowVersions: async () => [], mcp })} />
     : <ExtensionDevelopmentPage {...props({ dashboardEnabled: false, workspace, sources: [], workspaces: [{root:'C:/fixture',name:'fixture',available:true,valid:true,has_catalog:false,extension_count:0}], projects: [], remoteProjects: [], pluginDrafts: [], skillDrafts: [], workflowDrafts: [], expertDrafts: [], instructionDrafts: [], extensionActivations: [], pluginSubmissions: [], skillSubmissions: [], workflowSubmissions: [], availablePlugins: [], invitations: [], accountAuthorized: false, busyAction: '', loading: false })} />}
   </main></ConfirmProvider>;
 }

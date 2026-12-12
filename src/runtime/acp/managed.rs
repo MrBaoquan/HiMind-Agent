@@ -318,7 +318,8 @@ impl Installation {
             } => {
                 Backend::OpenCode.access(Some(access.as_str()))?;
                 let mut profile = profile.clone();
-                apply_opencode_profile_access(&mut profile, access)?;
+                let prompt = profile.permission_policy.trim() == "prompt";
+                apply_opencode_profile_access_with_prompt(&mut profile, access, prompt)?;
                 let mut command = Command::new(executable);
                 command.args(&profile.args).current_dir(workspace);
                 crate::runtime::process::remove_himind_secret_environment(&mut command);
@@ -337,6 +338,10 @@ impl Installation {
                 Ok(command)
             }
         }
+    }
+
+    pub(super) fn prompts_for_permissions(&self) -> bool {
+        matches!(&self.0, Installed::OpenCode { profile, .. } if profile.permission_policy.trim() == "prompt")
     }
 }
 
@@ -372,6 +377,14 @@ pub(super) fn apply_opencode_profile_access(
     profile: &mut AcpProfile,
     access: ExecutionAccess,
 ) -> Result<(), String> {
+    apply_opencode_profile_access_with_prompt(profile, access, false)
+}
+
+fn apply_opencode_profile_access_with_prompt(
+    profile: &mut AcpProfile,
+    access: ExecutionAccess,
+    prompt: bool,
+) -> Result<(), String> {
     // Command environment keys are case-insensitive on Windows. Workflow ACP
     // also trims profile keys at launch. Reject ambiguous aliases and replace
     // the single effective key, so env iteration can never widen the overlay.
@@ -382,7 +395,7 @@ pub(super) fn apply_opencode_profile_access(
         return Err("OPENCODE_PROFILE_INVALID".into());
     }
     let inherited = inherited.or_else(|| std::env::var("OPENCODE_CONFIG_CONTENT").ok());
-    let overlay = permission_overlay(inherited.as_deref(), access)?;
+    let overlay = permission_overlay(inherited.as_deref(), access, prompt)?;
     profile.env.retain(|key, _| !is_config_key(key));
     profile
         .env
@@ -390,7 +403,11 @@ pub(super) fn apply_opencode_profile_access(
     Ok(())
 }
 
-fn permission_overlay(content: Option<&str>, access: ExecutionAccess) -> Result<String, String> {
+fn permission_overlay(
+    content: Option<&str>,
+    access: ExecutionAccess,
+    prompt: bool,
+) -> Result<String, String> {
     Backend::OpenCode.access(Some(access.as_str()))?;
     let mut config = match content.filter(|value| !value.trim().is_empty()) {
         Some(value) if value.len() <= 1024 * 1024 => {
@@ -407,7 +424,9 @@ fn permission_overlay(content: Option<&str>, access: ExecutionAccess) -> Result<
                 {"action":"*","resource":"*","effect":"deny"},
                 {"action":"read","resource":"*","effect":"allow"}
             ]),
-            ExecutionAccess::FullAccess => json!([{"action":"*","resource":"*","effect":"allow"}]),
+            ExecutionAccess::FullAccess => {
+                json!([{"action":"*","resource":"*","effect":if prompt { "ask" } else { "allow" }}])
+            }
             ExecutionAccess::WorkspaceWrite => unreachable!("workspace access was rejected above"),
         },
     );
@@ -492,7 +511,12 @@ mod tests {
     fn process_overlay_preserves_integrations_and_changes_only_native_permissions() {
         let original = json!({"provider":{"test":{"name":"preserve"}},"plugins":["kept"],"mcp":{"test":{"enabled":true}},"permissions":[{"action":"*","resource":"*","effect":"allow"}]});
         let readonly: Value = serde_json::from_str(
-            &permission_overlay(Some(&original.to_string()), ExecutionAccess::ReadOnly).unwrap(),
+            &permission_overlay(
+                Some(&original.to_string()),
+                ExecutionAccess::ReadOnly,
+                false,
+            )
+            .unwrap(),
         )
         .unwrap();
         for key in ["provider", "plugins", "mcp"] {
@@ -503,17 +527,27 @@ mod tests {
             json!([{"action":"*","resource":"*","effect":"deny"},{"action":"read","resource":"*","effect":"allow"}])
         );
         let full: Value = serde_json::from_str(
-            &permission_overlay(Some(&original.to_string()), ExecutionAccess::FullAccess).unwrap(),
+            &permission_overlay(
+                Some(&original.to_string()),
+                ExecutionAccess::FullAccess,
+                false,
+            )
+            .unwrap(),
         )
         .unwrap();
         assert_eq!(full, original);
         for value in ["{broken", "[]", "null"] {
             assert_eq!(
-                permission_overlay(Some(value), ExecutionAccess::ReadOnly).unwrap_err(),
+                permission_overlay(Some(value), ExecutionAccess::ReadOnly, false).unwrap_err(),
                 "OPENCODE_PROFILE_INVALID"
             );
         }
-        assert!(permission_overlay(None, ExecutionAccess::WorkspaceWrite).is_err());
+        assert!(permission_overlay(None, ExecutionAccess::WorkspaceWrite, false).is_err());
+        let asked: Value = serde_json::from_str(
+            &permission_overlay(None, ExecutionAccess::FullAccess, true).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(asked["permissions"][0]["effect"], "ask");
     }
 
     #[test]

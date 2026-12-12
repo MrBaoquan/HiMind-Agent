@@ -65,7 +65,7 @@ pub(super) fn begin(
 }
 
 pub(super) fn append(session: &str, turn: &str, item: &str, delta: &str) {
-    if let Ok(mut entries) = cache().lock() {
+    let grew = if let Ok(mut entries) = cache().lock() {
         if let Some(entry) = entries.get_mut(session).filter(|entry| {
             entry.id == item && entry.text.turn_id == turn && entry.last_write.elapsed() < TTL
         }) {
@@ -75,7 +75,15 @@ pub(super) fn append(session: &str, turn: &str, item: &str, delta: &str) {
             }
             entry.text.content.push_str(&delta[..size]);
             entry.last_write = Instant::now();
+            size > 0
+        } else {
+            false
         }
+    } else {
+        false
+    };
+    if grew {
+        crate::session_service::changes::notify(session);
     }
 }
 

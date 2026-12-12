@@ -112,6 +112,16 @@ pub(crate) fn read_preview(workspace: &str, managed: &str) -> Option<preview::Pr
     serde_json::from_value(value).ok()
 }
 
+pub(crate) fn question_control(workspace: &str, input: Value) -> Result<Value, String> {
+    let owner = controller::existing(PROVIDER, workspace).ok_or("SESSION_INTERACTION_EXPIRED")?;
+    let timeout = if input["operation"] == "question.list" {
+        Duration::from_millis(250)
+    } else {
+        Duration::from_secs(3)
+    };
+    owner.call_with_timeout(input, timeout)
+}
+
 pub(crate) fn new_native_id() -> Result<String, String> {
     wire::session_uuid()
 }
@@ -147,6 +157,7 @@ pub(crate) fn creation_access(value: Option<&str>) -> Result<Option<String>, Str
 struct Live {
     turn: String,
     stop: mpsc::SyncSender<mpsc::Sender<Result<(), String>>>,
+    interactions: Arc<Mutex<super::claude_interactions::Interactions>>,
 }
 
 struct Owner {
@@ -429,6 +440,31 @@ impl Owner {
     }
 
     fn dispatch(self: &Arc<Self>, payload: Value) -> Result<Value, String> {
+        if matches!(
+            payload["operation"].as_str(),
+            Some("question.list" | "question.answer")
+        ) {
+            if self.personal.is_some() {
+                return Err("SESSION_INTERACTION_UNAVAILABLE".into());
+            }
+            let control: super::claude_interactions::Control = serde_json::from_value(payload)
+                .map_err(|_| "SESSION_INTERACTION_ANSWER_INVALID")?;
+            self.binding(Some(&control.session_id))?;
+            let active = self
+                .active
+                .lock()
+                .map_err(|_| "SESSION_INTERACTION_EXPIRED")?;
+            let live = active
+                .get(&control.session_id)
+                .filter(|live| live.turn == control.turn_id)
+                .ok_or("SESSION_INTERACTION_EXPIRED")?;
+            let result = live
+                .interactions
+                .lock()
+                .map_err(|_| "SESSION_INTERACTION_EXPIRED")?
+                .control(&control);
+            return result;
+        }
         if payload["operation"] == "create" {
             #[derive(Deserialize)]
             #[serde(deny_unknown_fields)]
@@ -545,7 +581,7 @@ impl Owner {
                     Some(&expected),
                 )?)
             };
-            let native_lease = (access == Access::Full)
+            let native_lease = matches!(access, Access::Full | Access::Approval)
                 .then(|| {
                     crate::workspace_lease::RuntimeLeaseGuard::acquire(
                         Path::new(&self.workspace),
@@ -570,11 +606,15 @@ impl Owner {
             let owned = self.clone();
             let work_id = session_id.clone();
             let work_turn = turn.clone();
+            let interactions = Arc::new(Mutex::new(
+                super::claude_interactions::Interactions::default(),
+            ));
             active.insert(
                 session_id,
                 Live {
                     turn: turn.clone(),
                     stop: signal,
+                    interactions: interactions.clone(),
                 },
             );
             thread::spawn(move || {
@@ -585,6 +625,7 @@ impl Owner {
                     &content,
                     cwd,
                     resume,
+                    &interactions,
                     control,
                     &delivered,
                     scope,
@@ -680,6 +721,7 @@ impl Owner {
         content: &str,
         cwd: PathBuf,
         resume: bool,
+        interactions: &Mutex<super::claude_interactions::Interactions>,
         control: mpsc::Receiver<mpsc::Sender<Result<(), String>>>,
         delivered: &mpsc::Sender<Result<(), String>>,
         scope: Option<claude_files::Scope>,
@@ -761,6 +803,16 @@ impl Owner {
                     let _ = reply.send(Err("CLAUDE_STOP_UNCONFIRMED".into()));
                 }
             }
+            if access == Access::Approval {
+                let stopping = stop.is_some() || terminal.is_some();
+                let replies = interactions
+                    .lock()
+                    .map_err(|_| "SESSION_INTERACTION_UNAVAILABLE")?
+                    .drain(stopping);
+                for reply in replies {
+                    process.write(reply)?;
+                }
+            }
             let row = match process.frames.recv_timeout(Duration::from_millis(75)) {
                 Ok(Ok(row)) => row,
                 Err(mpsc::RecvTimeoutError::Timeout) => {
@@ -782,7 +834,18 @@ impl Owner {
                 Err(error) if !accepted => return Err(error),
                 Err(_) => break,
             };
-            if let Some(denial) = wire::deny_interactive(&row)? {
+            let held = access == Access::Approval
+                && accepted
+                && stop.is_none()
+                && terminal.is_none()
+                && interactions
+                    .lock()
+                    .map_err(|_| "SESSION_INTERACTION_UNAVAILABLE")?
+                    .receive(&row, &self.workspace, turn)
+                    .unwrap_or(false);
+            if held {
+                crate::session_service::changes::notify(&s.session_id);
+            } else if let Some(denial) = wire::deny_interactive(&row)? {
                 process.write(denial)?;
             }
             match frame {
@@ -1408,6 +1471,7 @@ foreach ($frame in $frames) { [Console]::Out.WriteLine(($frame | ConvertTo-Json 
             Live {
                 turn: "owned".into(),
                 stop,
+                interactions: Default::default(),
             },
         );
         let request = json!({"operation":"reconcile", "session_id":session.session_id});

@@ -10,12 +10,13 @@ use std::process::Command;
 pub(super) const MAX_FRAME: usize = 1024 * 1024;
 
 pub(super) fn executable() -> Result<PathBuf, String> {
+    #[cfg(windows)]
+    const NPM_NATIVE: &str = "node_modules/@anthropic-ai/claude-code/bin/claude.exe";
     // Windows npm exposes a .cmd shim. Launch the native image directly so
     // prompts and paths never pass through a command interpreter.
     #[cfg(windows)]
     if let Some(roaming) = std::env::var_os("APPDATA") {
-        let bundled = PathBuf::from(roaming)
-            .join("npm/node_modules/@anthropic-ai/claude-code/bin/claude.exe");
+        let bundled = PathBuf::from(roaming).join("npm").join(NPM_NATIVE);
         if bundled.is_file() {
             return Ok(bundled);
         }
@@ -31,8 +32,20 @@ pub(super) fn executable() -> Result<PathBuf, String> {
         .into_iter()
         .flat_map(|path| std::env::split_paths(&path).collect::<Vec<_>>())
         .filter(|dir| dir.is_absolute())
-        .map(|dir| dir.join(name))
-        .find(|path| path.is_file())
+        .find_map(|dir| {
+            let direct = dir.join(name);
+            if direct.is_file() {
+                return Some(direct);
+            }
+            #[cfg(windows)]
+            {
+                let bundled = dir.join(NPM_NATIVE);
+                if bundled.is_file() {
+                    return Some(bundled);
+                }
+            }
+            None
+        })
         .ok_or_else(|| "CLAUDE_RUNTIME_UNAVAILABLE".into())
 }
 
@@ -64,7 +77,11 @@ pub(super) fn command(
         if resume { "--resume" } else { "--session-id" },
         session,
     ]);
-    if access == Access::Full {
+    if access == Access::Approval {
+        command.args(["--permission-prompt-tool", "stdio", "--setting-sources", "user", "--strict-mcp-config",
+            "--mcp-config", &config, "--settings",
+            r#"{"disableAllHooks":true,"permissions":{"ask":["Bash","Edit","Write","NotebookEdit"]}}"#]);
+    } else if access == Access::Full {
         // Inherit the native user's/project's integrations without forcing any
         // integration on. cwd organizes work; it is not a filesystem fence.
         command.args(["--setting-sources", "user,project,local", "--append-system-prompt",

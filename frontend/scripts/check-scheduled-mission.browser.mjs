@@ -238,7 +238,7 @@ try {
     const select = element.getBoundingClientRect();
     return { viewport: innerWidth, left: select.left, right: select.right, width: select.width, height: select.height };
   });
-  assert.ok(upgradeGeometry.left >= 0 && upgradeGeometry.right <= 321 && upgradeGeometry.width >= 24 && upgradeGeometry.height >= 24);
+  assert.ok(upgradeGeometry.left >= 0 && upgradeGeometry.right <= 321 && upgradeGeometry.width >= 24 && upgradeGeometry.height >= 24, JSON.stringify(upgradeGeometry));
   await page.screenshot({ path: resolve(evidence, 'legacy-schedule-upgrade-320.png'), fullPage: true });
   await page.setViewportSize({ width: 1024, height: 768 });
   await permission.selectOption('full_access');
